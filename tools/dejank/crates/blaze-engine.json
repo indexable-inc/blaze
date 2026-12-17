@@ -184,6 +184,38 @@
         "crates/blaze-engine/src/pages/headers.rs",
         "crates/blaze-engine/src/readers.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H301",
+      "severity": "P2",
+      "summary": "Check scheduler, table and page bounds in the safe-by-default sweep",
+      "mechanism": "Check graph sizes, worker slots and dependency counts before use. Bound table probes, speculative tail reservations and row access. Reject stale relay deadlines, missing read ranks and invalid page section positions. Validate self-contained iterator references and distinguish retired compact owners from unknown IDs. Propagate failures through fallible page paths and share one expect in require_whole_answer across encode, encode_planted, encode_at_bits and encode_par.",
+      "files": [
+        "crates/blaze-engine/src/action_sched.rs",
+        "crates/blaze-engine/src/cell_table.rs",
+        "crates/blaze-engine/src/cell_table_sim.rs",
+        "crates/blaze-engine/src/code_pool.rs",
+        "crates/blaze-engine/src/code_pool_relay.rs",
+        "crates/blaze-engine/src/delta_answer.rs",
+        "crates/blaze-engine/src/engine.rs",
+        "crates/blaze-engine/src/kinds.rs",
+        "crates/blaze-engine/src/last.rs",
+        "crates/blaze-engine/src/last_mem.rs",
+        "crates/blaze-engine/src/overlay.rs",
+        "crates/blaze-engine/src/pages.rs",
+        "crates/blaze-engine/src/pages/bep7.rs",
+        "crates/blaze-engine/src/pages/changes.rs",
+        "crates/blaze-engine/src/pages/headers.rs",
+        "crates/blaze-engine/src/pages/view.rs",
+        "crates/blaze-engine/src/project.rs",
+        "crates/blaze-engine/src/readers.rs",
+        "crates/blaze-engine/src/ready.rs",
+        "crates/blaze-engine/src/ready_sim.rs",
+        "crates/blaze-engine/src/runs.rs",
+        "crates/blaze-engine/src/shell_sim.rs",
+        "crates/blaze-engine/src/task_table.rs"
+      ]
     }
   ],
   "open": [
@@ -210,6 +242,7 @@
     "notes": "Core sans-IO incremental execution engine over blaze-own and blaze-id; intra-crate P0/P1 invariants hardened in #3890 (H17), canonical Kind::wire_byte + fallible try_encode_par landed in #3929 (H71), fallible ReaderIndexOverflow/try_* reader-index APIs + (blaze-drive, blaze-engine) seam hardening landed in #3958 (H94), panicking ReaderIndex/ReaderEdits wrappers retired in #4035 (H164), and deep cache-key/invalidation, concurrency, rollback, memory-retention, and Stage-0/wildcard sweep completed in H204. Remaining open items are the blaze-cli migration off pages::encode_par (crates/blaze-cli/src/engine_answer.rs:4691) and the v1 sim-kept.tapes refresh from #3885."
   },
   "conclusions": [
+    "H301 preserved the CLI signature of pages::encode_par. The four infallible wrappers can still panic on encoding failure. Migrating CLI callers to try_encode_par remains open. Static review only. No builds, compiler checks or tests ran.",
     "H273 static audit found no hash iteration or worker completion order reaching successful page bytes, dependency edges or persisted reader tables. Page and chunk results use their indices, reader edits preserve write precedence, and forward reads retain semantic order. The requested Stage-0 scan is clean. pages::encode_par retains its CLI signature. No compilation or tests ran.",
     "H246 reviewed workspace signatures and ARM64 publication and scheduling statically. Public signatures, including pages::encode_par, and atomic orderings are unchanged. No builds, compiler checks or tests ran.",
     "Bounded reader-index pages prevent seal OOM (#3837), Wave-2 intra-crate invariants are hardened (#3890), Kind::wire_byte + try_encode_par landed (#3929), fallible ReaderIndexOverflow try_* APIs + (blaze-drive, blaze-engine) seam hardening landed (#3958), panicking ReaderIndex/ReaderEdits wrappers were retired in #4035 (H164), and H204 closed remaining incremental cache-key/refusal/concurrency/rollback/memory-retention defects plus all Stage-0 slice APIs and finite-enum wildcards.",

@@ -23,8 +23,14 @@ pub trait Hashed: Copy + Eq {
     fn hash(&self) -> u64;
 }
 
-fn word(bytes: &[u8; 32]) -> u64 {
-    u64::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]])
+/// Select the low pointer-width bits, independent of host byte order.
+#[blaze::pure]
+fn home(hash: u64, mask: usize) -> usize {
+    let mut bytes = [0; core::mem::size_of::<usize>()];
+    for (dest, byte) in bytes.iter_mut().zip(hash.to_le_bytes()) {
+        *dest = byte;
+    }
+    usize::from_le_bytes(bytes) & mask
 }
 
 /// Fibonacci hashing: a counter's low bits spread over the word.
@@ -34,13 +40,13 @@ pub(crate) fn spread(x: u64) -> u64 {
 
 impl Hashed for Name {
     fn hash(&self) -> u64 {
-        word(&self.subject.0) ^ spread(self.kind.index() as u64)
+        blaze_hash::digest_word(&self.subject.0) ^ spread(u64::from(self.kind.wire_byte()) - 1)
     }
 }
 
 impl Hashed for Key {
     fn hash(&self) -> u64 {
-        word(&self.0.0)
+        blaze_hash::digest_word(&self.0.0)
     }
 }
 
@@ -62,7 +68,8 @@ const EMPTY: u8 = 0x80;
 
 #[inline]
 fn h2(hash: u64) -> u8 {
-    (hash >> 57) as u8
+    let [top, ..] = hash.to_be_bytes();
+    top >> 1
 }
 
 /// Width follows the dense entry count, independent of the number of buckets.
@@ -72,36 +79,51 @@ enum TableIndices<A: Allocator> {
 }
 
 impl<A: Allocator + Clone> TableIndices<A> {
-    fn at(&self, bucket: usize) -> usize {
+    fn at(&self, bucket: usize) -> Option<usize> {
         match self {
-            Self::U32(indices) => indices[bucket] as usize,
-            Self::Usize(indices) => indices[bucket],
+            Self::U32(indices) => match usize::try_from(*indices.get(bucket)?) {
+                Ok(entry) => Some(entry),
+                Err(_) => None,
+            },
+            Self::Usize(indices) => indices.get(bucket).copied(),
         }
     }
 
-    fn set(&mut self, bucket: usize, entry: usize) {
+    fn set(&mut self, bucket: usize, entry: usize) -> Option<()> {
         match self {
-            Self::U32(indices) if entry < u32::MAX as usize => indices[bucket] = entry as u32,
             Self::U32(indices) => {
-                // The first insertion beyond u32::MAX entries widens before
-                // the new control byte is published. Bucket positions stay put.
+                if let Ok(compact) = u32::try_from(entry) {
+                    if compact != u32::MAX {
+                        *indices.get_mut(bucket)? = compact;
+                        return Some(());
+                    }
+                }
+                // Widen before publishing the new control byte.
                 let mut wide = Vec::with_capacity_in(indices.len(), indices.allocator().clone());
                 for &index in indices.iter() {
-                    wide.push(index as usize);
+                    let Ok(index) = usize::try_from(index) else { return None };
+                    wide.push(index);
                 }
-                wide[bucket] = entry;
+                *wide.get_mut(bucket)? = entry;
                 *self = Self::Usize(wide);
             }
-            Self::Usize(indices) => indices[bucket] = entry,
+            Self::Usize(indices) => *indices.get_mut(bucket)? = entry,
         }
+        Some(())
     }
 
-    fn copy_bucket(&mut self, from: usize, to: usize) {
+    fn copy_bucket(&mut self, from: usize, to: usize) -> Option<()> {
         match self {
-            Self::U32(indices) => indices[to] = indices[from],
-            Self::Usize(indices) => indices[to] = indices[from],
+            Self::U32(indices) => *indices.get_mut(to)? = *indices.get(from)?,
+            Self::Usize(indices) => *indices.get_mut(to)? = *indices.get(from)?,
         }
+        Some(())
     }
+}
+
+enum Probe {
+    Found { bucket: usize, entry: usize },
+    Empty { bucket: usize, tag: u8 },
 }
 
 pub struct Table<K, V, A: Allocator + Clone> {
@@ -146,48 +168,44 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
         self.ops.set(self.ops.get().saturating_add(1));
     }
 
-    fn mask(&self) -> usize {
-        self.ctrl.len() - 1
-    }
-
-    /// The key's bucket, or the empty bucket it would go in. The table stays at or below 75% load,
-    /// so every probe terminates.
-    fn find(&self, key: &K) -> Result<usize, usize> {
+    /// Stop at the first empty bucket. Bound the walk even if the table's
+    /// private load invariant is broken.
+    fn find(&self, key: &K) -> Option<Probe> {
         let h = key.hash();
         let tag = h2(h);
-        let mask = self.mask();
-        let mut at = h as usize & mask;
-        loop {
+        let mask = self.ctrl.len().checked_sub(1)?;
+        let mut at = home(h, mask);
+        for _ in 0..self.ctrl.len() {
             self.tick();
-            let c = self.ctrl[at];
+            let c = *self.ctrl.get(at)?;
             if c == EMPTY {
-                return Err(at);
+                return Some(Probe::Empty { bucket: at, tag });
             }
             if c == tag {
-                let idx = self.indices.at(at);
-                if self.entries[idx].0 == *key {
-                    return Ok(at);
+                let entry = self.indices.at(at)?;
+                if self.entries.get(entry)?.0 == *key {
+                    return Some(Probe::Found { bucket: at, entry });
                 }
             }
-            at = (at + 1) & mask;
+            at = at.wrapping_add(1) & mask;
         }
+        None
     }
 
     pub fn get(&self, key: &K) -> Option<&V> {
         if self.entries.is_empty() {
             return None;
         }
-        let at = self.find(key).ok()?;
-        Some(&self.entries[self.indices.at(at)].1)
+        let Probe::Found { entry, .. } = self.find(key)? else { return None };
+        Some(&self.entries.get(entry)?.1)
     }
 
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         if self.entries.is_empty() {
             return None;
         }
-        let at = self.find(key).ok()?;
-        let idx = self.indices.at(at);
-        Some(&mut self.entries[idx].1)
+        let Probe::Found { entry, .. } = self.find(key)? else { return None };
+        Some(&mut self.entries.get_mut(entry)?.1)
     }
 
     pub fn contains_key(&self, key: &K) -> bool {
@@ -197,28 +215,25 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         // 75% load factor (`(len + 1) / cap > 3 / 4`).
         if self.entries.len() >= self.ctrl.len() / 4 * 3 {
-            self.grow();
+            self.grow()?;
         }
-        match self.find(&key) {
-            Ok(at) => {
-                let idx = self.indices.at(at);
-                Some(core::mem::replace(&mut self.entries[idx].1, value))
-            }
-            Err(at) => {
-                let tag = h2(key.hash());
-                self.indices.set(at, self.entries.len());
+        match self.find(&key)? {
+            Probe::Found { entry, .. } => Some(core::mem::replace(&mut self.entries.get_mut(entry)?.1, value)),
+            Probe::Empty { bucket, tag } => {
+                let slot = self.ctrl.get_mut(bucket)?;
+                self.indices.set(bucket, self.entries.len())?;
                 self.entries.push((key, value));
-                self.ctrl[at] = tag;
+                *slot = tag;
                 None
             }
         }
     }
 
-    fn grow(&mut self) {
-        let size = (self.ctrl.len() * 2).max(16);
+    fn grow(&mut self) -> Option<()> {
+        let size = self.ctrl.len().checked_mul(2)?.max(16);
         let target_entries = size / 4 * 3;
         if self.entries.capacity() < target_entries {
-            self.entries.reserve(target_entries - self.entries.len());
+            self.entries.reserve(target_entries.checked_sub(self.entries.len())?);
         }
         let mut ctrl = Vec::from_elem_in(EMPTY, size, self.alloc.clone());
         let mut indices = match &self.indices {
@@ -229,71 +244,68 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
         // Re-index existing entries in place without moving any `(K, V)` values.
         for (idx, (key, _)) in self.entries.iter().enumerate() {
             let h = key.hash();
-            let mut at = h as usize & mask;
-            loop {
+            let mut at = home(h, mask);
+            let bucket = (0..size).find_map(|_| {
                 self.tick();
-                if ctrl[at] == EMPTY {
-                    ctrl[at] = h2(h);
-                    indices.set(at, idx);
-                    break;
-                }
-                at = (at + 1) & mask;
-            }
+                let bucket = at;
+                at = at.wrapping_add(1) & mask;
+                (ctrl.get(bucket) == Some(&EMPTY)).then_some(bucket)
+            })?;
+            *ctrl.get_mut(bucket)? = h2(h);
+            indices.set(bucket, idx)?;
         }
         // Commit both arrays before dropping either old allocator.
         let _old_ctrl = core::mem::replace(&mut self.ctrl, ctrl);
         let _old_indices = core::mem::replace(&mut self.indices, indices);
+        Some(())
     }
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
-        if self.entries.is_empty() {
-            return None;
-        }
-        let at = self.find(key).ok()?;
-        let removed_idx = self.indices.at(at);
-        let last = self.entries.len() - 1;
+        let last = self.entries.len().checked_sub(1)?;
+        let Probe::Found { bucket: at, entry: removed_idx } = self.find(key)? else { return None };
         let moved = if removed_idx == last {
             None
         } else {
             // Refuse removal before mutation if a key changed its hash.
-            match self.find(&self.entries[last].0) {
-                Ok(bucket) if self.indices.at(bucket) == last => Some(bucket),
-                Ok(_) | Err(_) => panic!("table invariant violated: last entry has no matching bucket"),
+            match self.find(&self.entries.last()?.0)? {
+                Probe::Found { bucket, entry } if entry == last => Some(bucket),
+                Probe::Found { .. } | Probe::Empty { .. } => return None,
             }
         };
         // Backward shift over the compact ctrl/index arrays: each later bucket of the run moves
         // into the hole unless its home lies after the hole (cyclically), keeping probe chains
         // unbroken with no tombstones and without moving `(K, V)` payloads.
-        let mask = self.mask();
+        let mask = self.ctrl.len().checked_sub(1)?;
         self.shifts.clear();
         let mut hole = at;
-        let mut next = (at + 1) & mask;
-        loop {
+        let mut next = at.wrapping_add(1) & mask;
+        while next != at {
             self.tick();
-            let c = self.ctrl[next];
-            if c == EMPTY {
+            if *self.ctrl.get(next)? == EMPTY {
                 break;
             }
-            let idx = self.indices.at(next);
-            let home = self.entries[idx].0.hash() as usize & mask;
-            if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
+            let idx = self.indices.at(next)?;
+            let origin = home(self.entries.get(idx)?.0.hash(), mask);
+            if (next.wrapping_sub(origin) & mask) >= (next.wrapping_sub(hole) & mask) {
                 self.shifts.push(next);
                 hole = next;
             }
-            next = (next + 1) & mask;
+            next = next.wrapping_add(1) & mask;
         }
-        // All callbacks and allocations are complete. Patch the swap target first
-        // so a shifted bucket carries its new dense index along with it.
+        if next == at {
+            return None;
+        }
+        // All slots and dense indices have been checked before mutation.
         if let Some(bucket) = moved {
-            self.indices.copy_bucket(at, bucket);
+            self.indices.copy_bucket(at, bucket)?;
         }
         hole = at;
         for &next in self.shifts.iter() {
-            self.ctrl[hole] = self.ctrl[next];
-            self.indices.copy_bucket(next, hole);
+            *self.ctrl.get_mut(hole)? = *self.ctrl.get(next)?;
+            self.indices.copy_bucket(next, hole)?;
             hole = next;
         }
-        self.ctrl[hole] = EMPTY;
+        *self.ctrl.get_mut(hole)? = EMPTY;
         let (_, value) = self.entries.remove_swap(removed_idx);
         Some(value)
     }
@@ -375,20 +387,21 @@ mod tests {
 
     #[test]
     #[cfg(target_pointer_width = "64")]
-    fn widening_preserves_bucket_indices() {
+    fn widening_preserves_bucket_indices() -> Result<(), core::num::TryFromIntError> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut indices = TableIndices::U32(blaze_own::Vec::from_elem_in(0, 3, alloc));
-        let limit = u32::MAX as usize;
-        indices.set(0, limit - 1);
+        let limit = usize::try_from(u32::MAX)?;
+        assert_eq!(indices.set(0, limit - 1), Some(()));
         assert!(matches!(&indices, TableIndices::U32(_)));
-        indices.set(1, limit);
+        assert_eq!(indices.set(1, limit), Some(()));
         assert!(matches!(&indices, TableIndices::Usize(_)));
-        indices.set(2, limit + 1);
-        assert_eq!(indices.at(0), limit - 1);
-        assert_eq!(indices.at(1), limit);
-        assert_eq!(indices.at(2), limit + 1);
-        indices.copy_bucket(2, 0);
-        assert_eq!(indices.at(0), limit + 1);
+        assert_eq!(indices.set(2, limit + 1), Some(()));
+        assert_eq!(indices.at(0), Some(limit - 1));
+        assert_eq!(indices.at(1), Some(limit));
+        assert_eq!(indices.at(2), Some(limit + 1));
+        assert_eq!(indices.copy_bucket(2, 0), Some(()));
+        assert_eq!(indices.at(0), Some(limit + 1));
+        Ok(())
     }
 
     /// A model check against `BTreeMap`: any sequence of inserts and removes over a small key

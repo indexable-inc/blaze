@@ -34,11 +34,19 @@ use blaze_own::{LinearGuard, SharedAlloc, Vec};
 use crate::engine::SVec;
 
 /// The most writes a tail holds before it is sealed on its own (rule 18): a place is a `u32`.
-pub const TAIL_CAP: usize = u32::MAX as usize;
+pub const TAIL_CAP: usize = 0xffff_ffff;
 
 /// Tail buffer capacity retained after a seal (bytes): larger tails are released back to the
 /// allocator so a single heavy phase does not pin megabytes of idle scratch for the whole request.
 const TAIL_RETAIN_BYTES: usize = 64 * 1024;
+
+/// In a column sorted by key and then age, emit the last entry of each key.
+pub(crate) fn newest_by<'a, T, K: Eq>(entries: &'a [T], key: impl Fn(&T) -> K + 'a) -> impl Iterator<Item = &'a T> {
+    entries.windows(2).filter_map(move |pair| {
+        let [current, next] = pair else { return None };
+        (key(current) != key(next)).then_some(current)
+    }).chain(entries.last())
+}
 
 /// What a table holds and has cost: the profile's counters.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -75,23 +83,31 @@ impl<'a, K: Ord + Copy, V: Copy> Runs<'a, K, V> {
         Runs { alloc, runs: Vec::new_in(alloc), tail: Vec::new_in(alloc), allocations: 0, seals: 0 }
     }
 
-    /// Room in the tail for `writes` more, in one allocation when it has less (capped at
-    /// [`TAIL_CAP`]).
+    /// Limit speculative reservation to one retained buffer. Actual writes can
+    /// grow the tail up to [`TAIL_CAP`] before sealing.
     pub fn reserve(&mut self, writes: usize) {
-        let want = writes.min(TAIL_CAP - self.tail.len());
+        let limit = TAIL_RETAIN_BYTES / size_of::<(K, u32, V)>();
+        let len = self.tail.len();
+        let target = len.saturating_add(writes).min(limit);
         let had = self.tail.capacity();
-        self.tail.reserve(want);
-        self.allocations = self.allocations.saturating_add(u64::from(self.tail.capacity() != had));
+        if target > had {
+            // Keep geometric growth without letting reserve double past the retention limit.
+            let capacity = target.max(had.saturating_mul(2)).min(limit);
+            self.tail.reserve_exact(capacity - len);
+            self.allocations = self.allocations.saturating_add(1);
+        }
     }
 
     /// `key` holds `value` from now on.
     pub fn write(&mut self, key: K, value: V) {
-        if self.tail.len() >= TAIL_CAP {
-            self.seal();
-        }
+        let place = match u32::try_from(self.tail.len()) {
+            Ok(place) if place < u32::MAX => place,
+            Ok(_) | Err(_) => {
+                self.seal();
+                0
+            }
+        };
         let had = self.tail.capacity();
-        // Below `TAIL_CAP`, which is `u32::MAX`: the cast keeps every bit.
-        let place = self.tail.len() as u32;
         self.tail.push((key, place, value));
         self.allocations = self.allocations.saturating_add(u64::from(self.tail.capacity() != had));
     }
@@ -113,21 +129,22 @@ impl<'a, K: Ord + Copy, V: Copy> Runs<'a, K, V> {
             entries.sort_unstable_by_key(|entry| entry.1);
         });
         tail.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        let unique = 1 + tail.windows(2).filter(|pair| pair[0].0 != pair[1].0).count();
+        let unique = newest_by(&**tail, |entry| entry.0).count();
         let mut run: SVec<'a, (K, V)> = Vec::with_capacity_in(unique, self.alloc);
         self.allocations = self.allocations.saturating_add(1);
-        for group in tail.chunk_by(|a, b| a.0 == b.0) {
-            // Sorted by place within a key: the last is the newest write.
-            let newest = group[group.len() - 1];
+        for newest in newest_by(&**tail, |entry| entry.0) {
             run.push((newest.0, newest.2));
         }
         // Keep the old runs installed through every fallible merge. Removing
         // any suffix leaves room for the replacement without another growth.
         let mut keep = self.runs.len();
-        while keep > 0 && self.runs[keep - 1].len() <= run.len().saturating_mul(2) {
-            run = merged(&self.runs[keep - 1], &run, self.alloc);
+        for (at, older) in self.runs.iter().enumerate().rev() {
+            if older.len() > run.len().saturating_mul(2) {
+                break;
+            }
+            run = merged(older, &run, self.alloc);
             self.allocations = self.allocations.saturating_add(1);
-            keep -= 1;
+            keep = at;
         }
         let had = self.runs.capacity();
         self.runs.truncate(keep);
@@ -148,7 +165,7 @@ impl<'a, K: Ord + Copy, V: Copy> Runs<'a, K, V> {
         }
         for run in self.runs.iter().rev() {
             if let Ok(at) = run.binary_search_by(|entry| entry.0.cmp(key)) {
-                return Some(run[at].1);
+                return run.get(at).map(|entry| entry.1);
             }
         }
         None
@@ -161,17 +178,17 @@ impl<'a, K: Ord + Copy, V: Copy> Runs<'a, K, V> {
     pub fn each_in(&self, place: impl Fn(&K) -> Ordering, mut each: impl FnMut(&K, &V, u64)) {
         for (age, run) in (0u64..).zip(self.runs.iter()) {
             let from = run.partition_point(|entry| place(&entry.0) == Ordering::Less);
-            for entry in run[from..].iter() {
+            for entry in run.iter().skip(from) {
                 if place(&entry.0) != Ordering::Equal {
                     break;
                 }
                 each(&entry.0, &entry.1, age);
             }
         }
-        let base = self.runs.len() as u64 + 1;
+        let base = u64::try_from(self.runs.len()).unwrap_or(u64::MAX).saturating_add(1);
         for entry in self.tail.iter() {
             if place(&entry.0) == Ordering::Equal {
-                each(&entry.0, &entry.2, base + u64::from(entry.1));
+                each(&entry.0, &entry.2, base.saturating_add(u64::from(entry.1)));
             }
         }
     }
@@ -191,13 +208,16 @@ impl<'a, K: Ord + Copy, V: Copy> Runs<'a, K, V> {
 
     /// What the table holds and has cost so far.
     pub fn cost(&self) -> RunsCost {
-        let entries = self.runs.iter().map(|run| run.len()).sum::<usize>() + self.tail.len();
-        let bytes = self.runs.iter().map(|run| run.capacity() * size_of::<(K, V)>()).sum::<usize>()
-            + self.runs.capacity() * size_of::<SVec<'a, (K, V)>>()
-            + self.tail.capacity() * size_of::<(K, u32, V)>();
+        let mut entries = self.tail.len();
+        let mut bytes = self.runs.capacity().saturating_mul(size_of::<SVec<'a, (K, V)>>())
+            .saturating_add(self.tail.capacity().saturating_mul(size_of::<(K, u32, V)>()));
+        for run in self.runs.iter() {
+            entries = entries.saturating_add(run.len());
+            bytes = bytes.saturating_add(run.capacity().saturating_mul(size_of::<(K, V)>()));
+        }
         RunsCost {
-            entries: entries as u64,
-            bytes: bytes as u64,
+            entries: u64::try_from(entries).unwrap_or(u64::MAX),
+            bytes: u64::try_from(bytes).unwrap_or(u64::MAX),
             allocations: self.allocations,
             runs: u32::try_from(self.runs.len()).unwrap_or(u32::MAX),
             seals: self.seals,
@@ -206,27 +226,33 @@ impl<'a, K: Ord + Copy, V: Copy> Runs<'a, K, V> {
 }
 
 /// Two sorted runs, each key once, as one: of two equal keys the newer's entry is kept.
-fn merged<'a, K: Ord + Copy, V: Copy>(older: &[(K, V)], newer: &[(K, V)], alloc: SharedAlloc<'a>) -> SVec<'a, (K, V)> {
-    let mut out: SVec<'a, (K, V)> = Vec::with_capacity_in(older.len() + newer.len(), alloc);
-    let (mut i, mut j) = (0, 0);
-    while i < older.len() && j < newer.len() {
-        match older[i].0.cmp(&newer[j].0) {
+pub(crate) fn merged<'a, K: Ord + Copy, V: Copy>(older: &[(K, V)], newer: &[(K, V)], alloc: SharedAlloc<'a>) -> SVec<'a, (K, V)> {
+    let capacity = older.len().saturating_add(newer.len());
+    let mut out: SVec<'a, (K, V)> = Vec::with_capacity_in(capacity, alloc);
+    let mut left = older.iter().copied();
+    let mut right = newer.iter().copied();
+    let mut a = left.next();
+    let mut b = right.next();
+    while let (Some(old), Some(new)) = (a, b) {
+        match old.0.cmp(&new.0) {
             Ordering::Less => {
-                out.push(older[i]);
-                i += 1;
+                out.push(old);
+                a = left.next();
             }
             Ordering::Greater => {
-                out.push(newer[j]);
-                j += 1;
+                out.push(new);
+                b = right.next();
             }
             Ordering::Equal => {
-                out.push(newer[j]);
-                i += 1;
-                j += 1;
+                out.push(new);
+                a = left.next();
+                b = right.next();
             }
         }
     }
-    out.extend_from_slice(&older[i..]);
-    out.extend_from_slice(&newer[j..]);
+    if let Some(last) = a.or(b) {
+        out.push(last);
+    }
+    out.extend(left.chain(right));
     out
 }

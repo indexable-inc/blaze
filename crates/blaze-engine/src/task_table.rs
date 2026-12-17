@@ -57,6 +57,12 @@ const TOMBSTONE_BYTES: usize = TOMBSTONE_WORDS * 8;
 const NAME_BYTES: usize = 33;
 const COMPACT_CELL_BYTES: usize = 4 + 16;
 
+fn chunk_field<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], PagesError> {
+    let short = || PagesError::Short { page: ROOT_PAGE, at: crate::pages::bep7::sat_u32(at) };
+    let end = at.checked_add(N).ok_or_else(short)?;
+    bytes.get(at..end).ok_or_else(short)?.try_into().map_err(|_| short())
+}
+
 /// Stable 4-byte global identifier of a task `Name` in a [`TaskTable`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct TaskId(pub u32);
@@ -65,13 +71,13 @@ impl TaskId {
     /// Index of the [`TaskChunk`] holding this id (`id / 4096`).
     #[inline]
     pub fn chunk_index(self) -> usize {
-        usize::try_from(self.0).unwrap_or(usize::MAX) / TASK_CHUNK_SIZE
+        crate::pages::bep7::sat_usize(self.0) / TASK_CHUNK_SIZE
     }
 
     /// Slot within the [`TaskChunk`] holding this id (`id % 4096`).
     #[inline]
     pub fn slot_index(self) -> usize {
-        usize::try_from(self.0).unwrap_or(usize::MAX) % TASK_CHUNK_SIZE
+        crate::pages::bep7::sat_usize(self.0) % TASK_CHUNK_SIZE
     }
 
     /// Construct a [`TaskId`] from `(chunk_index, slot_index)`, returning `None` on overflow.
@@ -81,7 +87,7 @@ impl TaskId {
             return None;
         }
         let raw = chunk.checked_mul(TASK_CHUNK_SIZE)?.checked_add(slot)?;
-        u32::try_from(raw).ok().map(TaskId)
+        crate::pages::bep7::opt_u32(raw).map(TaskId)
     }
 }
 
@@ -204,7 +210,7 @@ impl<'a> TaskChunk<'a> {
         let bit_idx = slot % 64;
         self.tombstones
             .get(word_idx)
-            .is_some_and(|&word| (word & (1u64 << bit_idx)) != 0)
+            .map_or(false, |&word| (word & (1u64 << bit_idx)) != 0)
     }
 
     #[inline]
@@ -291,28 +297,13 @@ impl<'a> TaskChunk<'a> {
         if bytes.get(0..4) != Some(TASK_CHUNK_MAGIC.as_slice()) {
             return Err(PagesError::Magic { page: ROOT_PAGE });
         }
-        let idx_bytes = bytes.get(4..8).ok_or(PagesError::Short { page: ROOT_PAGE, at: 4 })?;
-        let index = u32::from_le_bytes([
-            idx_bytes.first().copied().unwrap_or(0),
-            idx_bytes.get(1).copied().unwrap_or(0),
-            idx_bytes.get(2).copied().unwrap_or(0),
-            idx_bytes.get(3).copied().unwrap_or(0),
-        ]);
+        let index = u32::from_le_bytes(chunk_field(bytes, 4)?);
         if index != expected_index {
             return Err(PagesError::Magic { page: ROOT_PAGE });
         }
-        let count_u16 = u16::from_le_bytes([
-            bytes.get(8).copied().unwrap_or(0),
-            bytes.get(9).copied().unwrap_or(0),
-        ]);
-        let live_count = u16::from_le_bytes([
-            bytes.get(10).copied().unwrap_or(0),
-            bytes.get(11).copied().unwrap_or(0),
-        ]);
-        let cell_count_u16 = u16::from_le_bytes([
-            bytes.get(12).copied().unwrap_or(0),
-            bytes.get(13).copied().unwrap_or(0),
-        ]);
+        let count_u16 = u16::from_le_bytes(chunk_field(bytes, 8)?);
+        let live_count = u16::from_le_bytes(chunk_field(bytes, 10)?);
+        let cell_count_u16 = u16::from_le_bytes(chunk_field(bytes, 12)?);
         for offset in [14u8, 15] {
             let at = u32::from(offset);
             let byte = *bytes.get(usize::from(offset)).ok_or(PagesError::Short { page: ROOT_PAGE, at })?;
@@ -349,13 +340,7 @@ impl<'a> TaskChunk<'a> {
         if count > 0 {
             for (w, slot_word) in tombstones.iter_mut().enumerate() {
                 let off = TASK_CHUNK_HEAD + w * 8;
-                let raw = bytes.get(off..off + 8).ok_or(PagesError::Short {
-                    page: ROOT_PAGE,
-                    at: crate::pages::bep7::sat_u32(off),
-                })?;
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(raw);
-                let word = u64::from_le_bytes(arr);
+                let word = u64::from_le_bytes(chunk_field(bytes, off)?);
                 *slot_word = word;
                 let base_slot = w * 64;
                 if base_slot >= count {
@@ -378,33 +363,20 @@ impl<'a> TaskChunk<'a> {
             return Err(PagesError::Count { page: ROOT_PAGE, count: u32::from(live_count) });
         }
         let mut names = Vec::with_capacity_in(count, alloc);
-        let names_tail = bytes.get(names_off..cells_off).unwrap_or(&[]);
-        for (i, chunk) in names_tail.chunks_exact(NAME_BYTES).enumerate() {
-            let kind_byte = chunk.first().copied().unwrap_or(0);
+        for at in (names_off..cells_off).step_by(NAME_BYTES) {
+            let [kind_byte] = chunk_field::<1>(bytes, at)?;
             let kind = Kind::from_wire_byte(kind_byte).ok_or(PagesError::Tag {
                 page: ROOT_PAGE,
-                at: crate::pages::bep7::sat_u32(names_off + i * NAME_BYTES),
+                at: crate::pages::bep7::sat_u32(at),
                 byte: kind_byte,
             })?;
-            let mut subject = [0u8; 32];
-            if let Some(src) = chunk.get(1..33) {
-                subject.copy_from_slice(src);
-            }
+            let subject = chunk_field(bytes, at.saturating_add(1))?;
             names.push(Name::new(kind, ContentId(subject)));
         }
         let mut cells = Vec::with_capacity_in(cell_count, alloc);
-        let cells_tail = bytes.get(cells_off..expected_len).unwrap_or(&[]);
-        for chunk in cells_tail.chunks_exact(COMPACT_CELL_BYTES) {
-            let of = u32::from_le_bytes([
-                chunk.first().copied().unwrap_or(0),
-                chunk.get(1).copied().unwrap_or(0),
-                chunk.get(2).copied().unwrap_or(0),
-                chunk.get(3).copied().unwrap_or(0),
-            ]);
-            let mut c = [0u8; 16];
-            if let Some(src) = chunk.get(4..20) {
-                c.copy_from_slice(src);
-            }
+        for at in (cells_off..expected_len).step_by(COMPACT_CELL_BYTES) {
+            let of = u32::from_le_bytes(chunk_field(bytes, at)?);
+            let c = chunk_field(bytes, at.saturating_add(4))?;
             cells.push((TaskId(of), Cell(c)));
         }
         Ok(Self {
@@ -455,7 +427,8 @@ struct KindIndex {
 
 #[inline(always)]
 fn subject_prefix32(subject: &[u8; 32]) -> u32 {
-    u32::from_be_bytes([subject[0], subject[1], subject[2], subject[3]])
+    let [a, b, c, d, ..] = *subject;
+    u32::from_be_bytes([a, b, c, d])
 }
 
 #[inline]
@@ -626,7 +599,9 @@ impl EditBase<'_> {
     fn save_slot(&mut self, id: TaskId, chunk: &TaskChunk<'_>) {
         self.save_tail(id.chunk_index(), chunk);
         let slot = id.slot_index();
-        self.slots.push((id, chunk.names[slot], chunk.is_tombstoned(slot)));
+        if let Some(&name) = chunk.names.get(slot) {
+            self.slots.push((id, name, chunk.is_tombstoned(slot)));
+        }
     }
 }
 
@@ -794,13 +769,14 @@ impl<'a> TaskTable<'a> {
         self.plant = plant;
     }
 
-    /// Reserves delta hash map capacity for upcoming incremental task and cell insertions.
+    /// Treat estimates as hints. Preallocate at most one chunk per stream
+    /// until inserts establish the actual number of distinct keys.
     pub fn reserve(&mut self, extra_tasks: usize, extra_cells: usize) {
         if extra_tasks > 0 {
-            self.name_to_id.reserve(extra_tasks);
+            self.name_to_id.reserve(extra_tasks.min(TASK_CHUNK_SIZE));
         }
         if extra_cells > 0 {
-            self.cell_to_no.reserve(extra_cells);
+            self.cell_to_no.reserve(extra_cells.min(CELL_CHUNK_SIZE));
         }
     }
 
@@ -975,7 +951,7 @@ impl<'a> TaskTable<'a> {
             let mut strictly_ascending = true;
             let mut prev: Option<Name> = None;
             for &name in names.iter() {
-                if prev.is_some_and(|p| name <= p) {
+                if prev.map_or(false, |p| name <= p) {
                     strictly_ascending = false;
                     break;
                 }
@@ -1008,7 +984,7 @@ impl<'a> TaskTable<'a> {
                 return Ok(());
             }
         }
-        self.name_to_id.reserve(names.len());
+        self.reserve(names.len(), 0);
         for &name in names.iter() {
             let _id = self.intern(name)?;
         }
@@ -1032,7 +1008,7 @@ impl<'a> TaskTable<'a> {
             let mut strictly_ascending = true;
             let mut prev: Option<(TaskId, Cell)> = None;
             for &pair in cells.iter() {
-                if prev.is_some_and(|p| pair <= p) {
+                if prev.map_or(false, |p| pair <= p) {
                     strictly_ascending = false;
                     break;
                 }
@@ -1069,7 +1045,7 @@ impl<'a> TaskTable<'a> {
                 return Err(PagesError::Count { page: ROOT_PAGE, count: of.0 });
             }
         }
-        self.cell_to_no.reserve(cells.len());
+        self.reserve(0, cells.len());
         for &(of, cell) in cells.iter() {
             let _cno = self.intern_cell_parts(of, cell)?;
         }
@@ -1215,7 +1191,7 @@ impl<'a> TaskTable<'a> {
                 return Ok(());
             }
         }
-        self.cell_to_no.reserve(cell_ids.len());
+        self.reserve(0, cell_ids.len());
         let mut last_of: Option<(Name, TaskId)> = None;
         for &cid in cell_ids.iter() {
             let of = match last_of {
@@ -1469,7 +1445,7 @@ impl<'a> TaskTable<'a> {
     /// Number of live (non-tombstoned) tasks.
     #[inline]
     pub fn live_count(&self) -> usize {
-        let prior = self.base.as_ref().map_or(0, |base| base.names.len() - base.retired.len());
+        let prior = self.base.as_ref().map_or(0, |base| base.names.len().saturating_sub(base.retired.len()));
         crate::pages::bep7::sat_usize(self.sorted_tasks_live)
             .saturating_add(self.name_to_id.len())
             .saturating_add(prior)
@@ -1595,7 +1571,12 @@ impl<'a> TaskTable<'a> {
         mut get: impl FnMut(Key) -> Got<'g>,
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, PagesError> {
-        let mut chunks = Vec::with_capacity_in(chunk_keys.len(), alloc);
+        // Validate the ID space before requesting any chunks. Grow only as
+        // records are verified, never from an untrusted key count.
+        if let Some(last) = chunk_keys.len().checked_sub(1) {
+            TaskId::from_parts(last, 0).ok_or(PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
+        }
+        let mut chunks = Vec::new_in(alloc);
         let mut total_live = 0usize;
         let mut total_cells = 0usize;
         let mut task_chunks_len = 0usize;
@@ -1771,8 +1752,7 @@ impl<'a> TaskTable<'a> {
         for (c_idx, chunk) in table.chunks.iter().take(table.cell_chunks_len).enumerate() {
             let start_slot = skip_cells.min(chunk.cells.len());
             skip_cells -= start_slot;
-            for (rel, &(of, cell)) in chunk.cells.get(start_slot..).unwrap_or(&[]).iter().enumerate() {
-                let slot = start_slot.saturating_add(rel);
+            for (slot, &(of, cell)) in chunk.cells.iter().enumerate().skip(start_slot) {
                 let cno = CellNo::from_parts(c_idx, slot)
                     .ok_or(PagesError::Count { page: ROOT_PAGE, count: u32::MAX })?;
                 if table.lookup_sorted_cell(of, cell).is_some() {
@@ -1961,21 +1941,25 @@ impl Drop for TaskEdit<'_, '_> {
         }
         // Restore overwritten slots before shortening either append stream.
         while let Some((id, name, tombstoned)) = base.slots.pop() {
-            let chunk = &mut table.chunks[id.chunk_index()];
-            let slot = id.slot_index();
-            chunk.names[slot] = name;
-            if tombstoned {
-                chunk.set_tombstone(slot);
-            } else {
-                chunk.clear_tombstone(slot);
+            if let Some(chunk) = table.chunks.get_mut(id.chunk_index()) {
+                let slot = id.slot_index();
+                if let Some(dst) = chunk.names.get_mut(slot) {
+                    *dst = name;
+                    if tombstoned {
+                        chunk.set_tombstone(slot);
+                    } else {
+                        chunk.clear_tombstone(slot);
+                    }
+                }
             }
         }
         while let Some(tail) = base.tails.pop() {
-            let chunk = &mut table.chunks[tail.index];
-            chunk.names.truncate(tail.names);
-            chunk.cells.truncate(tail.cells);
-            chunk.live_count = tail.live;
-            chunk.dirty = tail.dirty;
+            if let Some(chunk) = table.chunks.get_mut(tail.index) {
+                chunk.names.truncate(tail.names);
+                chunk.cells.truncate(tail.cells);
+                chunk.live_count = tail.live;
+                chunk.dirty = tail.dirty;
+            }
         }
         table.chunks.truncate(base.chunks);
     }

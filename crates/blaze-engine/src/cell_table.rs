@@ -8,9 +8,20 @@ use crate::engine::{CellId, SVec};
 /// Fold whole little-endian words of a subject or selector in wire order.
 #[inline(always)]
 pub(crate) fn fold_words(mut hash: u64, bytes: &[u8]) -> u64 {
-    for word in bytes.chunks(8) {
-        let part = u64::from_le_bytes(word.try_into().expect("whole digest word"));
+    let mut rest = bytes;
+    while let [a, b, c, d, e, f, g, h, tail @ ..] = rest {
+        let part = u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h]);
         hash = blaze_hash::fold_part(hash, part);
+        rest = tail;
+    }
+    // Fixed-width IDs always end on a word boundary. Zero-extend a partial
+    // final word for arbitrary byte slices.
+    if !rest.is_empty() {
+        let mut tail = [0; 8];
+        for (dst, &src) in tail.iter_mut().zip(rest) {
+            *dst = src;
+        }
+        hash = blaze_hash::fold_part(hash, u64::from_le_bytes(tail));
     }
     hash
 }
@@ -19,19 +30,24 @@ pub(crate) fn fold_words(mut hash: u64, bytes: &[u8]) -> u64 {
 // XORing the first subject word so suffix-only differences reach the bucket.
 fn tag(id: &CellId) -> u64 {
     let subject = &id.of.subject.0;
-    let hash = fold_words(0, &subject[8..]);
+    let [_, _, _, _, _, _, _, _, suffix @ ..] = subject;
+    let hash = fold_words(0, suffix);
     blaze_hash::digest_word(subject) ^ fold_words(hash, &id.cell.0)
 }
 
 // Equal tags, selectors and subject[8..] imply equal subject[0..8] by cancellation.
 // Together with the kind this checks every bit of CellId.
 fn same_remainder(a: &CellId, b: &CellId) -> bool {
-    a.of.kind == b.of.kind && a.cell == b.cell && a.of.subject.0[8..] == b.of.subject.0[8..]
+    a.of.kind == b.of.kind && a.cell == b.cell && a.of.subject.0.get(8..) == b.of.subject.0.get(8..)
 }
 
 #[inline(always)]
 fn home(tag: u64, mask: usize) -> usize {
-    (tag as usize) & mask
+    let mut low = [0; core::mem::size_of::<usize>()];
+    for (dst, src) in low.iter_mut().zip(tag.to_le_bytes()) {
+        *dst = src;
+    }
+    usize::from_le_bytes(low) & mask
 }
 
 #[derive(Clone, Copy)]
@@ -42,6 +58,19 @@ struct Slot {
 
 impl Slot {
     const EMPTY: Self = Self { tag: 0, row: usize::MAX };
+}
+
+// Both rebuild paths allocate at least twice as many slots as live rows.
+fn place(slots: &mut [Slot], entry: Slot) {
+    let mask = slots.len().saturating_sub(1);
+    let mut at = home(entry.tag, mask);
+    while let Some(slot) = slots.get_mut(at) {
+        if slot.row == usize::MAX {
+            *slot = entry;
+            return;
+        }
+        at = at.wrapping_add(1) & mask;
+    }
 }
 
 /// A dense cell column indexed by linear probing. An allocated slot array has power-of-two
@@ -70,18 +99,20 @@ impl<'a, V> CellTable<'a, V> {
     // On a populated slot array, find the exact entry or its first empty slot. The empty
     // half bounds the walk even when all the keys have the same tag.
     fn probe<const TAG_ONLY: bool>(&self, id: &CellId, tag: u64) -> Result<(usize, usize), usize> {
-        let mask = self.slots.len() - 1;
+        let mask = self.slots.len().saturating_sub(1);
         let mut at = home(tag, mask);
-        loop {
-            let slot = self.slots[at];
+        while let Some(slot) = self.slots.get(at) {
             if slot.row == usize::MAX {
                 return Err(at);
             }
-            if slot.tag == tag && (TAG_ONLY || same_remainder(&self.rows[slot.row].0, id)) {
+            if slot.tag == tag
+                && (TAG_ONLY || self.rows.get(slot.row).map_or(false, |row| same_remainder(&row.0, id)))
+            {
                 return Ok((at, slot.row));
             }
-            at = (at + 1) & mask;
+            at = at.wrapping_add(1) & mask;
         }
+        Err(at)
     }
 
     pub fn get(&self, id: &CellId) -> Option<&V> {
@@ -93,7 +124,7 @@ impl<'a, V> CellTable<'a, V> {
             return None;
         }
         let (_, row) = self.probe::<false>(id, tag(id)).ok()?;
-        Some(&mut self.rows[row].1)
+        Some(&mut self.rows.get_mut(row)?.1)
     }
 
     fn lookup<const TAG_ONLY: bool>(&self, id: &CellId) -> Option<&V> {
@@ -101,7 +132,7 @@ impl<'a, V> CellTable<'a, V> {
             return None;
         }
         let (_, row) = self.probe::<TAG_ONLY>(id, tag(id)).ok()?;
-        Some(&self.rows[row].1)
+        Some(&self.rows.get(row)?.1)
     }
 
     pub fn contains_key(&self, id: &CellId) -> bool {
@@ -110,15 +141,10 @@ impl<'a, V> CellTable<'a, V> {
 
     fn grow(&mut self) {
         // Slot size bounds any allocated length well below usize::MAX / 2.
-        let size = (self.slots.len() * 2).max(2);
-        let mask = size - 1;
+        let size = self.slots.len().saturating_mul(2).max(2);
         let mut slots = SVec::from_elem_in(Slot::EMPTY, size, *self.slots.allocator());
         for slot in self.slots.iter().filter(|slot| slot.row != usize::MAX) {
-            let mut at = home(slot.tag, mask);
-            while slots[at].row != usize::MAX {
-                at = (at + 1) & mask;
-            }
-            slots[at] = *slot;
+            place(&mut slots, *slot);
         }
         self.slots = slots;
     }
@@ -130,7 +156,7 @@ impl<'a, V> CellTable<'a, V> {
         }
         let at = loop {
             match self.probe::<false>(&id, tag) {
-                Ok((_, row)) => return Some(core::mem::replace(&mut self.rows[row].1, value)),
+                Ok((_, row)) => return Some(core::mem::replace(&mut self.rows.get_mut(row)?.1, value)),
                 Err(_) if self.len() == self.slots.len() / 2 => self.grow(),
                 Err(at) => break at,
             }
@@ -138,12 +164,13 @@ impl<'a, V> CellTable<'a, V> {
         let row = self.len();
         // Commit the row and slot together. If growing the optional order index
         // unwinds, its shorter length makes iter rebuild it from the live rows.
+        let slot = self.slots.get_mut(at)?;
         self.rows.push((id, value));
-        self.slots[at] = Slot { tag, row };
+        *slot = Slot { tag, row };
         // A cold answer is filled by the sorted fold. Keep its order as we append, so
         // encoding it needs no second sort. Unordered writes are sorted together at fold.
         if self.order.len() == row {
-            if self.order.last().map_or(true, |&last| self.rows[last].0 < id) {
+            if self.order.last().map_or(true, |&last| self.rows.get(last).map_or(false, |prev| prev.0 < id)) {
                 self.order.push(row);
             } else {
                 self.order.clear();
@@ -159,27 +186,31 @@ impl<'a, V> CellTable<'a, V> {
         let (mut hole, row) = self.probe::<false>(id, tag(id)).ok()?;
         // Resolve both slots before mutation. Backshifting copies the updated
         // row along with its tag even when the last cell crosses the hole.
-        let last = self.len() - 1;
+        let last = self.len().checked_sub(1)?;
         if row != last {
-            let moved = &self.rows[last].0;
-            let (at, indexed) = self.probe::<false>(moved, tag(moved))
-                .expect("CellTable::remove: last live cell has no slot");
-            assert_eq!(indexed, last, "CellTable::remove: last cell points to a different row");
-            self.slots[at].row = row;
+            let moved = &self.rows.last()?.0;
+            let (at, indexed) = self.probe::<false>(moved, tag(moved)).ok()?;
+            if indexed != last {
+                return None;
+            }
+            self.slots.get_mut(at)?.row = row;
         }
-        let mask = self.slots.len() - 1;
-        let mut next = (hole + 1) & mask;
-        while self.slots[next].row != usize::MAX {
-            let slot = self.slots[next];
+        let mask = self.slots.len().checked_sub(1)?;
+        let mut next = hole.wrapping_add(1) & mask;
+        loop {
+            let slot = *self.slots.get(next)?;
+            if slot.row == usize::MAX {
+                break;
+            }
             let slot_home = home(slot.tag, mask);
             // Shift a slot back if its probe from home crosses the hole, including wraparound.
             if (hole.wrapping_sub(slot_home) & mask) < (next.wrapping_sub(slot_home) & mask) {
-                self.slots[hole] = slot;
+                *self.slots.get_mut(hole)? = slot;
                 hole = next;
             }
-            next = (next + 1) & mask;
+            next = next.wrapping_add(1) & mask;
         }
-        self.slots[hole] = Slot::EMPTY;
+        *self.slots.get_mut(hole)? = Slot::EMPTY;
         self.order.clear();
         Some(self.rows.remove_swap(row).1)
     }
@@ -187,7 +218,7 @@ impl<'a, V> CellTable<'a, V> {
     fn sorted_index(&self) -> SVec<'a, usize> {
         let mut order = SVec::with_capacity_in(self.len(), *self.rows.allocator());
         order.extend(0..self.len());
-        order.sort_unstable_by(|&a, &b| self.rows[a].0.cmp(&self.rows[b].0));
+        order.sort_unstable_by_key(|&at| self.rows.get(at).map(|row| &row.0));
         order
     }
 
@@ -201,10 +232,7 @@ impl<'a, V> CellTable<'a, V> {
         // Newly assembled answers can also be iterated directly. Their iterator owns the
         // index until it is dropped. Point reads never build an index or take a lock.
         let scratch = (self.order.len() != self.len()).then(|| self.sorted_index());
-        (0..self.len()).map(move |at| {
-            let row = &self.rows[scratch.as_ref().unwrap_or(&self.order)[at]];
-            (&row.0, &row.1)
-        })
+        OrderedRows { table: self, scratch, remaining: 0..self.len() }
     }
 
     pub fn keys(&self) -> impl ExactSizeIterator<Item = &CellId> + DoubleEndedIterator {
@@ -216,6 +244,44 @@ impl<'a, V> CellTable<'a, V> {
         self.rows.iter_mut().map(|(id, value)| (&*id, value))
     }
 }
+
+// Both indexes are permutations of 0..rows.len(). Borrowing the table
+// prevents mutation while either end of the range is being consumed.
+struct OrderedRows<'t, 'a, V> {
+    table: &'t CellTable<'a, V>,
+    scratch: Option<SVec<'a, usize>>,
+    remaining: core::ops::Range<usize>,
+}
+
+impl<'t, 'a, V> OrderedRows<'t, 'a, V> {
+    fn entry(&self, at: usize) -> Option<(&'t CellId, &'t V)> {
+        let order = self.scratch.as_ref().unwrap_or(&self.table.order);
+        let (id, value) = self.table.rows.get(*order.get(at)?)?;
+        Some((id, value))
+    }
+}
+
+impl<'t, 'a, V> Iterator for OrderedRows<'t, 'a, V> {
+    type Item = (&'t CellId, &'t V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let at = self.remaining.next()?;
+        self.entry(at)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.remaining.size_hint()
+    }
+}
+
+impl<V> DoubleEndedIterator for OrderedRows<'_, '_, V> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let at = self.remaining.next_back()?;
+        self.entry(at)
+    }
+}
+
+impl<V> ExactSizeIterator for OrderedRows<'_, '_, V> {}
 
 impl<'a, V> CellTable<'a, Option<V>> {
     /// Drops `None` tombstones and unwraps `Some` entries into a dense [`CellTable<'a, V>`].
@@ -245,22 +311,18 @@ impl<'a, V> CellTable<'a, Option<V>> {
             return CellTable { slots: self.slots, rows, order: self.order };
         }
         let keep_order = self.order.len() == old_len;
-        let size = present.saturating_mul(2).next_power_of_two().max(2);
-        let mask = size - 1;
+        // Shrink from the existing power of two, keeping at least half the slots empty.
+        let mut size = self.slots.len();
+        while present <= size / 4 {
+            size /= 2;
+        }
         let mut slots = SVec::from_elem_in(Slot::EMPTY, size, alloc);
         let mut rows = SVec::with_capacity_in(present, alloc);
         let mut remap = if keep_order { SVec::from_elem_in(usize::MAX, old_len, alloc) } else { SVec::new_in(alloc) };
         for (old_row, (id, value)) in self.rows.into_iter().enumerate() {
             let Some(value) = value else { continue };
             let new_row = rows.len();
-            let t = tag(&id);
-            let mut at = home(t, mask);
-            while slots.get(at).is_some_and(|slot| slot.row != usize::MAX) {
-                at = (at + 1) & mask;
-            }
-            if let Some(slot) = slots.get_mut(at) {
-                *slot = Slot { tag: t, row: new_row };
-            }
+            place(&mut slots, Slot { tag: tag(&id), row: new_row });
             rows.push((id, value));
             if let Some(slot) = remap.get_mut(old_row) {
                 *slot = new_row;
@@ -269,8 +331,7 @@ impl<'a, V> CellTable<'a, Option<V>> {
         let order = if keep_order {
             let mut order = SVec::with_capacity_in(present, alloc);
             for &old_row in self.order.iter() {
-                let new_row = remap[old_row];
-                if new_row != usize::MAX {
+                if let Some(&new_row) = remap.get(old_row).filter(|&&row| row != usize::MAX) {
                     order.push(new_row);
                 }
             }
@@ -367,15 +428,15 @@ mod into_present_tests {
                 let mut src: CellTable<'_, Option<(ContentId, Gen)>> = CellTable::new_in(alloc);
                 let mut reference: CellTable<'_, (ContentId, Gen)> = CellTable::new_in(alloc);
                 let mut probes = SVec::with_capacity_in(size + 2, alloc);
-                for step in 0..size {
-                    let i = step as u64;
+                let count = u64::try_from(size).expect("simulation size fits u64");
+                for i in 0..count {
                     let id = make_key(seed, i);
                     let val = (ContentId::of("val", &i.to_le_bytes()), Gen(i + 1));
                     src.insert(id, Some(val));
                     reference.insert(id, val);
                     probes.push(id);
                 }
-                probes.push(make_key(seed, size as u64 + 17));
+                probes.push(make_key(seed, count + 17));
                 if finish_first {
                     src.finish_order();
                 }
@@ -408,20 +469,20 @@ mod into_present_tests {
         let alloc = blaze_own::testing::heap().shared();
         check(Config::cases(32), |tape: &Tape| -> Result<(), Broke> {
             let seed = tape.next_u64("seed");
-            let size = usize::try_from(tape.below(260, "table size")).unwrap_or(0);
+            let size = tape.index(260, "table size");
+            let count = u64::try_from(size).expect("simulation size fits u64");
             let mode = tape.index(4, "tombstone density");
             let finish_first = tape.coin("finish order before into_present");
             let mut src: CellTable<'_, Option<(ContentId, Gen)>> = CellTable::new_in(alloc);
             let mut reference: CellTable<'_, (ContentId, Gen)> = CellTable::new_in(alloc);
             let mut probes = SVec::with_capacity_in(size + 2, alloc);
-            for step in 0..size {
-                let i = step as u64;
+            for i in 0..count {
                 let id = make_key(seed, i);
                 let present = match mode {
                     0 => false,                  // all None
-                    1 => step == size / 2,       // single Some
+                    1 => i == count / 2,         // single Some
                     2 => tape.coin("present"),   // ~50% tombstones
-                    _ => step != 0,              // single None tombstone
+                    _ => i != 0,                 // single None tombstone
                 };
                 let entry = present.then(|| (ContentId::of("tomb", &i.to_le_bytes()), Gen(i + 1)));
                 src.insert(id, entry);
@@ -430,7 +491,7 @@ mod into_present_tests {
                 }
                 probes.push(id);
             }
-            probes.push(make_key(seed, size as u64 + 99));
+            probes.push(make_key(seed, count + 99));
             if finish_first {
                 src.finish_order();
             }

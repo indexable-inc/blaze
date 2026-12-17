@@ -397,7 +397,7 @@ fn stopped(request: u32, stop: Stop) -> Broken<ReadyBroken> {
         Error::Engine(EngineError::ReadAfterMerge { .. }) => ReadyBroken::ReadBeforeFinal { request, text },
         Error::Unplanned { .. } | Error::NeedAnswered { .. } => ReadyBroken::Unmeetable { request, text },
         Error::Stalled { .. } | Error::Cycle { .. } | Error::PendingLeft { .. } => ReadyBroken::Hang { request, text },
-        Error::NoWorkers | Error::BadLimit { .. } | Error::Engine(_) | Error::Refused { .. } | Error::OutOfTurn { .. }
+        Error::NoWorkers | Error::Accounting(_) | Error::BadLimit { .. } | Error::Engine(_) | Error::Refused { .. } | Error::OutOfTurn { .. }
         | Error::NotRunning { .. } | Error::EnteredTwice { .. } | Error::NoKind { .. } | Error::ParkedTooOften { .. }
         | Error::Unsettled { .. } | Error::Deadline { .. } | Error::Unrun { .. } | Error::Idle => ReadyBroken::Stopped { request, text },
     })

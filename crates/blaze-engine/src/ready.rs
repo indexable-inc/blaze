@@ -371,6 +371,7 @@ pub struct Parked {
 #[derive(Debug)]
 pub enum Error<'a> {
     NoWorkers,
+    Accounting(&'static str),
     /// R5: a limit below its least legal value ([`Limits::SMALLEST`]).
     BadLimit { limit: &'static str },
     /// The engine refused (a merge, a decision, a growth).
@@ -418,6 +419,7 @@ impl Error<'_> {
                 Error::Cycle { names: kept }
             }
             Error::NoWorkers => Error::NoWorkers,
+            Error::Accounting(what) => Error::Accounting(what),
             Error::BadLimit { limit } => Error::BadLimit { limit },
             Error::Engine(error) => Error::Engine(error),
             Error::Refused { name, refusal } => Error::Refused { name, refusal },
@@ -447,6 +449,7 @@ impl From<EngineError> for Error<'_> {
 impl fmt::Display for Error<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::Accounting(what) => write!(f, "ready driver cannot account for {what}"),
             Error::NoWorkers => f.write_str("the ready driver requires at least one worker"),
             Error::BadLimit { limit } => write!(f, "R5: the limit `{limit}` is below its least legal value (ready.rs `Limits::SMALLEST`, {:?})", Limits::SMALLEST),
             Error::Engine(error) if matches!(error, EngineError::ReadAfterMerge { .. }) => {
@@ -644,7 +647,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         }
         engine.ready_path()?;
         let alloc = options.alloc;
-        let mut free = Vec::with_capacity_in(options.workers, alloc);
+        let mut free = Vec::new_in(alloc);
+        free.try_reserve_exact(options.workers).map_err(|_| Error::Accounting("worker capacity"))?;
         for at in (0..options.workers).rev() {
             free.push(Worker(at));
         }
@@ -743,7 +747,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                 self.engine.grow(by, planned)?;
                 if self.to_grow.remove(&by) {
                     if let Some(into) = self.kinds.of(by.kind).and_then(|facts| facts.grows_into) {
-                        self.to_grow_into[into.index()] -= 1;
+                        let count = self.to_grow_into.get_mut(into.index()).ok_or(Error::Accounting("to_grow_into"))?;
+                        *count = count.checked_sub(1).ok_or(Error::Accounting("to_grow_into"))?;
                     }
                 }
                 self.open(out)
@@ -767,7 +772,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         let rounds = self.limits.open_rounds;
         let mut settled = None;
         for round in 1..=rounds {
-            self.take_candidates();
+            self.take_candidates()?;
             self.decide_held()?;
             self.demand()?;
             if !self.ready_set.is_empty() {
@@ -823,7 +828,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
 
     /// Gives the tick's next task to `worker`.
     fn start(&mut self, worker: Worker, out: &mut SVec<'_, Action>) -> Result<(), Error<'a>> {
-        let name = self.queue[self.next];
+        let name = *self.queue.get(self.next).ok_or(Error::Idle)?;
         self.next += 1;
         let entry = self.tasks.get_mut(&name).ok_or(Error::NotRunning { name, worker })?;
         self.ready_set.remove(&name);
@@ -848,7 +853,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         for proved in learned.finals.iter() {
             self.finals.insert(*proved);
         }
-        self.charge_run(name, took, matches!(ran, Ran::Need(_)));
+        self.charge_run(name, took, matches!(ran, Ran::Need(_)))?;
         let next = match ran {
             Ran::Done(outcome) => {
                 let mut buffer = Buffer::new_in(self.alloc);
@@ -932,49 +937,63 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
 
     /// Removes `name` from `held`, maintaining per-stage held counters in O(1).
     #[inline]
-    fn remove_held(&mut self, name: &Name) {
+    fn remove_held(&mut self, name: &Name) -> Result<(), Error<'a>> {
         if self.held.remove(name) {
-            match self.kinds.of(name.kind) {
-                Some(facts) => self.held_by_stage[facts.stage.index()] -= 1,
-                None => self.held_unknown -= 1,
-            }
+            let count = match self.kinds.of(name.kind) {
+                Some(facts) => self.held_by_stage.get_mut(facts.stage.index()).ok_or(Error::Accounting("held stage"))?,
+                None => &mut self.held_unknown,
+            };
+            *count = count.checked_sub(1).ok_or(Error::Accounting("held count"))?;
         }
+        Ok(())
     }
 
     /// Inserts `name` into `dormant`, maintaining per-stage dormant counters in O(1).
     #[inline]
-    fn insert_dormant(&mut self, name: Name) {
+    fn insert_dormant(&mut self, name: Name) -> Result<(), Error<'a>> {
         if self.dormant.insert(name) {
             if let Some(facts) = self.kinds.of(name.kind) {
-                self.dormant_by_stage[facts.stage.index()] += 1;
+                let count = self.dormant_by_stage.get_mut(facts.stage.index()).ok_or(Error::Accounting("dormant_by_stage"))?;
+                *count = count.checked_add(1).ok_or(Error::Accounting("dormant_by_stage"))?;
             }
         }
+        Ok(())
     }
 
     /// Removes `name` from `dormant`, maintaining per-stage dormant counters in O(1).
     #[inline]
-    fn remove_dormant(&mut self, name: &Name) {
+    fn remove_dormant(&mut self, name: &Name) -> Result<(), Error<'a>> {
         if self.dormant.remove(name) {
             if let Some(facts) = self.kinds.of(name.kind) {
-                self.dormant_by_stage[facts.stage.index()] -= 1;
+                let count = self.dormant_by_stage.get_mut(facts.stage.index()).ok_or(Error::Accounting("dormant_by_stage"))?;
+                *count = count.checked_sub(1).ok_or(Error::Accounting("dormant_by_stage"))?;
             }
         }
+        Ok(())
     }
 
     /// The engine's candidates, by name, into `held`.
-    fn take_candidates(&mut self) {
+    fn take_candidates(&mut self) -> Result<(), Error<'a>> {
         let kinds = self.kinds;
         let held = &mut self.held;
         let held_by_stage = &mut self.held_by_stage;
         let held_unknown = &mut self.held_unknown;
+        let mut valid = Ok(());
         self.engine.take_candidates(|name| {
             if held.insert(name) {
-                match kinds.of(name.kind) {
-                    Some(facts) => held_by_stage[facts.stage.index()] += 1,
-                    None => *held_unknown += 1,
+                let count = match kinds.of(name.kind) {
+                    Some(facts) => held_by_stage.get_mut(facts.stage.index()),
+                    None => Some(&mut *held_unknown),
+                };
+                if let Some(count) = count {
+                    // Each increment is bounded by the size of the held set.
+                    *count += 1;
+                } else {
+                    valid = Err(Error::Accounting("candidate stage"));
                 }
             }
         });
+        valid
     }
 
     /// Decides every held candidate of a stage no growth gates, lowest stage first (R4): entered
@@ -985,13 +1004,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             if self.held.is_empty() {
                 break;
             }
-            if self.held_by_stage[stage.index()] == 0 && self.held_unknown == 0 {
+            let held = *self.held_by_stage.get(stage.index()).ok_or(Error::Accounting("held stage"))?;
+            if held == 0 && self.held_unknown == 0 {
                 continue;
             }
             if self.gated(stage) {
                 continue;
             }
-            let mut names: SVec<'a, Name> = Vec::with_capacity_in(self.held_by_stage[stage.index()], self.alloc);
+            let mut names: SVec<'a, Name> = Vec::with_capacity_in(held, self.alloc);
             for name in self.held.iter() {
                 match self.kinds.of(name.kind) {
                     None => return Err(Error::NoKind { name: *name }),
@@ -1000,14 +1020,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                 }
             }
             for name in names.iter() {
-                self.remove_held(name);
+                self.remove_held(name)?;
                 match self.tasks.get(name).map(Entry::live) {
                     Some(true) => continue,
                     Some(false) => return Err(Error::EnteredTwice { name: *name }),
                     None => {}
                 }
                 if self.engine.made_row(*name)? {
-                    self.insert_dormant(*name);
+                    self.insert_dormant(*name)?;
                     continue;
                 }
                 self.enter_one(*name, stage)?;
@@ -1061,7 +1081,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                 None => mark.since = now,
                 Some(need) => *mark = Mark { need: *need, parked: previous.parked, since: now },
             }
-            self.charge_wait(name.kind, previous.need.of, now.0.saturating_sub(previous.since.0));
+            self.charge_wait(name.kind, previous.need.of, now.0.saturating_sub(previous.since.0))?;
         }
         found.sort_unstable();
         found.dedup();
@@ -1092,7 +1112,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         for name in dormant.iter() {
             let Some(facts) = self.kinds.of(name.kind) else { return Err(Error::NoKind { name: *name }) };
             if self.gated(facts.stage) {
-                self.insert_dormant(*name);
+                self.insert_dormant(*name)?;
                 continue;
             }
             changed = true;
@@ -1106,12 +1126,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
 
     /// Decides `name` and enters it when the engine says so (R2's one `admit`).
     fn enter_one(&mut self, name: Name, stage: Stage) -> Result<(), Error<'a>> {
-        self.remove_dormant(&name);
+        self.remove_dormant(&name)?;
         match self.engine.decide(name)? {
             Decision::Enter { task, cause } => {
                 admit(&mut self.tasks, task, cause, stage)?;
                 self.ready_set.insert(task.planned.name);
-                self.live_by_stage[stage.index()] += 1;
+                let count = self.live_by_stage.get_mut(stage.index()).ok_or(Error::Accounting("live_by_stage"))?;
+                *count = count.checked_add(1).ok_or(Error::Accounting("live_by_stage"))?;
                 Ok(())
             }
             Decision::Stands | Decision::OutOfScope => Ok(()),
@@ -1124,9 +1145,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
     fn grow_into_mask(&self) -> u8 {
         let mut mask = 0u8;
         // complexity-proof: fixed 7-stage array (`STAGES = 7`).
-        for stage in Stage::ALL {
-            if self.to_grow_into[stage.index()] != 0 {
-                mask |= 1u8 << stage.index();
+        for (idx, &count) in self.to_grow_into.iter().enumerate() {
+            if count != 0 {
+                mask |= 1u8 << idx;
             }
         }
         mask
@@ -1154,13 +1175,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         let mut live_or_held = 0u8;
         let mut all = 0u8;
         // complexity-proof: fixed 7-stage array (`STAGES = 7`).
-        for stage in Stage::ALL {
-            let idx = stage.index();
+        let counts = self.live_by_stage.iter().zip(&self.held_by_stage).zip(&self.dormant_by_stage);
+        for (idx, ((&live, &held), &dormant)) in counts.enumerate() {
             let bit = 1u8 << idx;
-            if self.live_by_stage[idx] != 0 || self.held_by_stage[idx] != 0 {
+            if live != 0 || held != 0 {
                 live_or_held |= bit;
                 all |= bit;
-            } else if self.dormant_by_stage[idx] != 0 {
+            } else if dormant != 0 {
                 all |= bit;
             }
         }
@@ -1195,7 +1216,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         for name in answered.iter() {
             let Some(entry) = self.tasks.get_mut(name) else { continue };
             if let TaskState::Answered(buffer) = core::mem::replace(&mut entry.state, TaskState::Merged) {
-                self.live_by_stage[entry.stage.index()] -= 1;
+                let count = self.live_by_stage.get_mut(entry.stage.index()).ok_or(Error::Accounting("live_by_stage"))?;
+                *count = count.checked_sub(1).ok_or(Error::Accounting("live_by_stage"))?;
                 entered.push((entry.task, entry.cause));
                 buffers.push(buffer);
                 merged.push(*name);
@@ -1206,7 +1228,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             return Ok(());
         }
         self.engine.merge_results(&entered, &mut buffers)?;
-        self.owe_growth(&merged);
+        self.owe_growth(&merged)?;
         Ok(())
     }
 
@@ -1221,25 +1243,28 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             let Some(entry) = self.tasks.get_mut(name) else { continue };
             if let TaskState::Answered(buffer) = core::mem::replace(&mut entry.state, TaskState::Merged) {
                 self.answered_set.remove(name);
-                self.live_by_stage[entry.stage.index()] -= 1;
+                let count = self.live_by_stage.get_mut(entry.stage.index()).ok_or(Error::Accounting("live_by_stage"))?;
+                *count = count.checked_sub(1).ok_or(Error::Accounting("live_by_stage"))?;
                 let one = [(entry.task, entry.cause)];
                 let mut buffers = [buffer];
                 self.engine.merge_results(&one, &mut buffers)?;
-                self.owe_growth(core::slice::from_ref(name));
+                self.owe_growth(core::slice::from_ref(name))?;
             }
         }
         Ok(true)
     }
 
     /// Each merged task whose kind grows owes one growth (R4).
-    fn owe_growth(&mut self, merged: &[Name]) {
+    fn owe_growth(&mut self, merged: &[Name]) -> Result<(), Error<'a>> {
         for name in merged.iter() {
             if let Some(into) = self.kinds.of(name.kind).and_then(|facts| facts.grows_into) {
                 if self.to_grow.insert(*name) {
-                    self.to_grow_into[into.index()] += 1;
+                    let count = self.to_grow_into.get_mut(into.index()).ok_or(Error::Accounting("to_grow_into"))?;
+                    *count = count.checked_add(1).ok_or(Error::Accounting("to_grow_into"))?;
                 }
             }
         }
+        Ok(())
     }
 
     /// The task parked longest, by name on a tie, with what it waits on now (R5).
@@ -1256,14 +1281,15 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
     }
 
     /// The account of `kind`, made on first use.
-    fn acc(&mut self, kind: Kind) -> &mut Acc<'a> {
+    fn acc(&mut self, kind: Kind) -> Result<&mut Acc<'a>, Error<'a>> {
         let alloc = self.alloc;
-        self.account[kind.index()].get_or_insert_with(|| Acc { kind, runs: 0, parks: 0, work: 0, parked: 0, waited: BTreeMap::new_in(alloc), largest: None })
+        let slot = self.account.get_mut(kind.index()).ok_or(Error::Accounting("kind index"))?;
+        Ok(slot.get_or_insert_with(|| Acc { kind, runs: 0, parks: 0, work: 0, parked: 0, waited: BTreeMap::new_in(alloc), largest: None }))
     }
 
     /// One run of `name` that took `took`, a park when it `needed`.
-    fn charge_run(&mut self, name: Name, took: Time, needed: bool) {
-        let acc = self.acc(name.kind);
+    fn charge_run(&mut self, name: Name, took: Time, needed: bool) -> Result<(), Error<'a>> {
+        let acc = self.acc(name.kind)?;
         acc.runs = acc.runs.saturating_add(1);
         acc.work = acc.work.saturating_add(took.0);
         if needed {
@@ -1277,14 +1303,15 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         if largest {
             acc.largest = Some((name, took.0));
         }
+        Ok(())
     }
 
     /// `waited` of a task of `kind` parked on a cell of `on` (rule 15).
-    fn charge_wait(&mut self, kind: Kind, on: Name, waited: u64) {
+    fn charge_wait(&mut self, kind: Kind, on: Name, waited: u64) -> Result<(), Error<'a>> {
         if waited == 0 {
-            return;
+            return Ok(());
         }
-        let acc = self.acc(kind);
+        let acc = self.acc(kind)?;
         acc.parked = acc.parked.saturating_add(waited);
         match acc.waited.get_mut(&on) {
             Some(time) => *time = time.saturating_add(waited),
@@ -1292,6 +1319,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                 acc.waited.insert(on, waited);
             }
         }
+        Ok(())
     }
 
     /// Where the request's wall went (rule 15), at the quiet step.
@@ -1353,8 +1381,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                 }
                 match visited.get(&of) {
                     Some(Some(from)) => {
-                        let mut names = Vec::with_capacity_in(path.len() - *from, self.alloc);
-                        for &(node, _) in &path[*from..] {
+                        let Some(cycle) = path.get(*from..) else { return Error::PendingLeft { name: of } };
+                        let mut names = Vec::with_capacity_in(cycle.len(), self.alloc);
+                        for &(node, _) in cycle {
                             names.push(node);
                         }
                         return Error::Cycle { names };

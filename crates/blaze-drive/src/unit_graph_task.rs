@@ -74,6 +74,7 @@ pub enum UnitGraphTaskError<'a> {
     Resolve(UnitError<'a>),
     Cfg(NotItsCfg),
     Passes,
+    TooManyNotFetched,
     /// The graph reached packages whose sources are refused for good (a checksum that is not
     /// the lock's, an archive that does not unpack, no manifest): no graph is made from the
     /// rest (blaze-unit-graph's `Pass::Partial`; states.md 35). Each `name version`, sorted
@@ -90,6 +91,7 @@ impl fmt::Display for UnitGraphTaskError<'_> {
             UnitGraphTaskError::Resolve(e) => write!(f, "{e}"),
             UnitGraphTaskError::Cfg(e) => write!(f, "{e}"),
             UnitGraphTaskError::Passes => write!(f, "the unit graph did not settle in {MOST_PASSES} passes"),
+            UnitGraphTaskError::TooManyNotFetched => write!(f, "the count of unfetched packages exceeded u32::MAX"),
             UnitGraphTaskError::Missing { packages, findings } => {
                 write!(f, "the unit graph reached {} package(s) whose sources could not be read, so no graph is made (rule 3):", packages.len())?;
                 for (i, package) in packages.iter().enumerate() {
@@ -244,12 +246,13 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
 
     fn finish_missing(&mut self, missing: &[LockId]) -> UnitGraphTaskError<'a> {
         let alloc = self.alloc;
-        let packages = with alloc = alloc {
-            Scratch::from_iter(missing.iter().map(|id| {
-                let locked = self.lock.package(*id);
-                blaze_own::format_in!(alloc, "{} {}", locked.name, locked.version)
-            }))
-        };
+        let mut packages = with alloc = alloc { Scratch::from_iter([]) };
+        for &id in missing {
+            let Some(locked) = self.lock.packages.get(id.index()) else {
+                return UnitGraphTaskError::InvalidLockId { id };
+            };
+            packages.push(blaze_own::format_in!(alloc, "{} {}", locked.name, locked.version));
+        }
         let findings = core::mem::replace(&mut self.findings, with alloc = alloc { Scratch::from_iter([]) });
         UnitGraphTaskError::Missing { packages, findings }
     }
@@ -267,10 +270,13 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
         let mut asks = with alloc = alloc { Scratch::from_iter([]) };
         let mut still_pending = with alloc = alloc { Scratch::from_iter([]) };
         for &id in needs {
+            if id.index() >= self.lock.packages.len() {
+                return Err(UnitGraphTaskError::InvalidLockId { id });
+            }
             let package = match self.sources.package_with(id, records) {
                 Ok(package) => Some(package),
                 Err(SourceError::NotFetched { key, .. }) if unheld.failed.binary_search(&ContentId(key)).is_ok() => {
-                    self.not_fetched += 1;
+                    self.not_fetched = self.not_fetched.checked_add(1).ok_or(UnitGraphTaskError::TooManyNotFetched)?;
                     None
                 }
                 Err(SourceError::NotFetched { key, .. }) if unheld.refused.binary_search(&ContentId(key)).is_err() => {
@@ -315,7 +321,7 @@ impl<'l, 'b, 'a> UnitGraphSession<'l, 'b, 'a> {
             if self.passes >= MOST_PASSES {
                 return Err(UnitGraphTaskError::Passes);
             }
-            self.passes += 1;
+            self.passes = self.passes.checked_add(1).ok_or(UnitGraphTaskError::Passes)?;
             match self.res.pass().map_err(UnitGraphTaskError::Resolve)? {
                 Pass::Done(graph) => {
                     if self.not_fetched > 0 {

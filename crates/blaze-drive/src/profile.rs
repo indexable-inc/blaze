@@ -85,28 +85,34 @@ pub struct Profile {
 impl Profile {
     /// An item settled under `conditions` conditions.
     pub fn conditions_seen(&mut self, conditions: u32) {
+        let [one, two, few, more] = &mut self.conditions_hist;
         let bucket = match conditions {
-            0 | 1 => 0,
-            2 => 1,
-            3 | 4 => 2,
-            _ => 3,
+            0 | 1 => one,
+            2 => two,
+            3 | 4 => few,
+            _ => more,
         };
-        self.conditions_hist[bucket] = self.conditions_hist[bucket].saturating_add(1);
+        *bucket = bucket.saturating_add(1);
     }
 
     /// A job settled after `entries` entries.
     pub fn entries_seen(&mut self, entries: u32) {
+        let [zero, one, two, three, four, eight, sixteen, more] = &mut self.entries_hist;
         let bucket = match entries {
-            0..=4 => entries as usize,
-            5..=8 => 5,
-            9..=16 => 6,
-            _ => 7,
+            0 => zero,
+            1 => one,
+            2 => two,
+            3 => three,
+            4 => four,
+            5..=8 => eight,
+            9..=16 => sixteen,
+            _ => more,
         };
-        self.entries_hist[bucket] = self.entries_hist[bucket].saturating_add(1);
+        *bucket = bucket.saturating_add(1);
     }
 
     pub fn of(&mut self, kind: Kind) -> &mut KindCounts {
-        &mut self.kinds[kind.index()]
+        kind.slot_mut(&mut self.kinds)
     }
 
     /// A run of `kind` took `ns`, as the caller measured it.
@@ -139,14 +145,19 @@ fn profile_totals_saturate() {
 /// file and, shortened, to the terminal.
 impl fmt::Display for Profile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for kind in Kind::ALL {
-            let k = self.kinds[kind.index()];
+        // Milliseconds with three decimals are integer microseconds. Round
+        // halfway cases to even without converting long counters to floats.
+        let micros = |ns: u64| {
+            let whole = ns / 1000;
+            whole + u64::from(ns % 1000 > 500 || (ns % 1000 == 500 && whole % 2 == 1))
+        };
+        for (kind, &k) in Kind::ALL.iter().zip(self.kinds.iter()) {
             if k == KindCounts::default() {
                 continue;
             }
             writeln!(
                 f,
-                "{:<12} standing {:>6} found {:>6} made {:>6} fetched {:>6} entries {:>6} needs {:>6} {:>9.3} ms",
+                "{:<12} standing {:>6} found {:>6} made {:>6} fetched {:>6} entries {:>6} needs {:>6} {:>5}.{:03} ms",
                 kind.name(),
                 k.standing,
                 k.found,
@@ -154,7 +165,7 @@ impl fmt::Display for Profile {
                 k.fetched,
                 k.entries,
                 k.needs,
-                k.ns as f64 / 1e6,
+                micros(k.ns) / 1000, micros(k.ns) % 1000,
             )?;
         }
         writeln!(
@@ -171,32 +182,41 @@ impl fmt::Display for Profile {
             self.segments_sealed,
             self.segments_checked,
         )?;
+        let gets = u128::from(self.store_probe_gets);
+        let probes = u128::from(self.store_probes) * 100;
+        let mean = if gets == 0 {
+            0
+        } else {
+            let whole = probes / gets;
+            let twice = (probes % gets) * 2;
+            whole + u128::from(twice > gets || (twice == gets && whole % 2 == 1))
+        };
         writeln!(
             f,
-            "store open   {:.3} ms; segments mapped {} of {} named; probes a get {:.2} mean, {} most ({} gets)",
-            self.store_open_ns as f64 / 1e6,
+            "store open   {}.{:03} ms; segments mapped {} of {} named; probes a get {}.{:02} mean, {} most ({} gets)",
+            micros(self.store_open_ns) / 1000, micros(self.store_open_ns) % 1000,
             self.store_mapped,
             self.store_named,
-            if self.store_probe_gets == 0 { 0.0 } else { self.store_probes as f64 / self.store_probe_gets as f64 },
+            mean / 100, mean % 100,
             self.store_probes_most,
             self.store_probe_gets,
         )?;
         writeln!(
             f,
-            "schedule     tasks {} batches {} steps {} in place {} coordinator {:.3} ms idle {:.3} ms; entries 0|1|2|3|4|5-8|9-16|more {:?}",
+            "schedule     tasks {} batches {} steps {} in place {} coordinator {}.{:03} ms idle {}.{:03} ms; entries 0|1|2|3|4|5-8|9-16|more {:?}",
             self.tasks,
             self.batches,
             self.steps,
             self.in_place,
-            self.coordinator_ns as f64 / 1e6,
-            self.idle_ns as f64 / 1e6,
+            micros(self.coordinator_ns) / 1000, micros(self.coordinator_ns) % 1000,
+            micros(self.idle_ns) / 1000, micros(self.idle_ns) % 1000,
             self.entries_hist,
         )?;
         writeln!(
             f,
-            "gate         start {:.3} ms verdict {:.3} ms checked beside {}; items by conditions 1|2|3-4|5+ {:?}",
-            self.start_ns as f64 / 1e6,
-            self.verdict_ns as f64 / 1e6,
+            "gate         start {}.{:03} ms verdict {}.{:03} ms checked beside {}; items by conditions 1|2|3-4|5+ {:?}",
+            micros(self.start_ns) / 1000, micros(self.start_ns) % 1000,
+            micros(self.verdict_ns) / 1000, micros(self.verdict_ns) % 1000,
             self.checked_beside,
             self.conditions_hist,
         )

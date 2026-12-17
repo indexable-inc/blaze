@@ -27,6 +27,7 @@ use blaze_hash::{DigestKey, DigestState, Map, MapOpts, fold_part};
 use blaze_own::{Alloc, BTreeMap, SharedAlloc, Vec};
 
 use crate::engine::{CellId, Plant, SMap, SVec};
+use crate::runs::newest_by;
 
 /// The bytes an edge needs at the least: a cell and a reader, as the engine names them.
 pub const FLOOR_BYTES_PER_EDGE: usize = size_of::<(CellId, Name)>();
@@ -104,7 +105,7 @@ pub(crate) fn name_order(name: Name) -> (u8, [u8; 32]) {
 
 /// Infallible constructors order their columns without requesting radix scratch.
 pub(crate) fn canonicalize_in_place<T: Ord>(values: &mut [T]) {
-    if values.windows(2).any(|pair| pair[0] > pair[1]) {
+    if values.iter().zip(values.iter().skip(1)).any(|(a, b)| a > b) {
         values.sort_unstable();
     }
 }
@@ -117,26 +118,10 @@ pub(crate) fn canonicalize<T: Ord, K: blaze_sort::RadixKey>(
 ) -> Result<(), ReaderIndexOverflow> {
     if values.len() < 1024 {
         canonicalize_in_place(values);
-    } else if values.windows(2).any(|pair| pair[0] > pair[1]) {
+    } else if values.iter().zip(values.iter().skip(1)).any(|(a, b)| a > b) {
         blaze_sort::sort_by_key_in(alloc, values, key).map_err(ReaderIndexOverflow::SortScratch)?;
     }
     Ok(())
-}
-
-pub(crate) fn dedup_sorted_copy<T: Copy + Eq>(vec: &mut blaze_own::cap::Vec<T>) {
-    let len = vec.len();
-    if len <= 1 {
-        return;
-    }
-    let slice = vec.as_mut_slice();
-    let mut write = 1usize;
-    for read in 1..len {
-        if slice[read] != slice[write - 1] {
-            slice[write] = slice[read];
-            write += 1;
-        }
-    }
-    vec.truncate(write);
 }
 
 /// Apply sorted, unique writes to sorted, unique readers. Make room at the
@@ -152,14 +137,19 @@ pub(crate) fn merge_readers<B: core::ops::DerefMut<Target = [Name]>>(
     let extra = edits.clone().filter(|&(_, add)| add).count();
     let len = base.len();
     if extra != 0 {
-        resize(base, len + extra, first);
-        base.copy_within(..len, extra);
+        // Both counts come from live, non-zero-sized columns. Resize fills
+        // the suffix with placeholders, which rotate to the front.
+        resize(base, len.saturating_add(extra), first);
+        let shift = extra.min(base.len());
+        base.rotate_right(shift);
     }
     let mut read = extra;
     let mut write = 0;
     for (reader, add) in edits {
-        while read < base.len() && base[read] < reader {
-            base[write] = base[read];
+        while let Some(&old) = base.get(read).filter(|&&name| name < reader) {
+            if let Some(slot) = base.get_mut(write) {
+                *slot = old;
+            }
             write += 1;
             read += 1;
         }
@@ -167,13 +157,18 @@ pub(crate) fn merge_readers<B: core::ops::DerefMut<Target = [Name]>>(
             read += 1;
         }
         if add {
-            base[write] = reader;
+            if let Some(slot) = base.get_mut(write) {
+                *slot = reader;
+            }
             write += 1;
         }
     }
-    let remaining = base.len() - read;
-    base.copy_within(read.., write);
-    resize(base, write + remaining, first);
+    if let Some(rest) = base.get_mut(write..) {
+        let gap = read.saturating_sub(write).min(rest.len());
+        rest.rotate_left(gap);
+        let final_len = base.len().saturating_sub(gap);
+        resize(base, final_len, first);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -220,7 +215,7 @@ impl<'a> EdgeRun<'a> {
         if let Some(page) = self.pages.last_mut().filter(|page| page.len() < EDGE_PAGE) {
             page.push(edge);
         } else {
-            let capacity = (self.limit - self.len).min(EDGE_PAGE);
+            let capacity = self.limit.saturating_sub(self.len).min(EDGE_PAGE);
             let mut page = Vec::with_capacity_in(capacity, *self.pages.allocator());
             page.push(edge);
             self.pages.push(page);
@@ -237,7 +232,7 @@ impl<'a> EdgeRun<'a> {
             self.pages
                 .iter()
                 .map(Vec::capacity)
-                .sum::<usize>()
+                .fold(0usize, usize::saturating_add)
                 .saturating_mul(COMPACT_EDGE_BYTES),
         )
     }
@@ -274,11 +269,11 @@ impl<'a> EdgeRun<'a> {
         EdgeSpan { run: self, start: 0, len: self.len }
     }
 
-    fn cell(&self, id: u32) -> EdgeSpan<'_> {
+    fn cell(&self, id: u32) -> Option<EdgeSpan<'_>> {
         let all = self.span();
-        let start = all.partition_point(|edge| edge_cell(edge) < id);
-        let end = all.partition_point(|edge| edge_cell(edge) <= id);
-        EdgeSpan { run: self, start, len: end - start }
+        let start = all.partition_point(|edge| edge_cell(edge) < id)?;
+        let end = all.partition_point(|edge| edge_cell(edge) <= id)?;
+        Some(EdgeSpan { run: self, start, len: end.checked_sub(start)? })
     }
 }
 
@@ -295,22 +290,20 @@ impl EdgeSpan<'_> {
         if at >= self.len {
             return None;
         }
-        self.run.get(self.start + at)
+        self.run.get(self.start.checked_add(at)?)
     }
 
-    fn partition_point(&self, before: impl Fn(CompactEdge) -> bool) -> usize {
+    fn partition_point(&self, before: impl Fn(CompactEdge) -> bool) -> Option<usize> {
         let (mut lo, mut hi) = (0, self.len);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            // mid < hi <= len and the span lies inside the run. Only its last page can be short.
-            let at = self.start + mid;
-            if before(self.run.pages[at / EDGE_PAGE][at % EDGE_PAGE]) {
+            if before(*self.get(mid)?) {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        lo
+        Some(lo)
     }
 }
 
@@ -495,7 +488,7 @@ impl<'a> ReaderEdits<'a> {
                     cells.binary_search_by(|cc| cc.of.cmp(&of_idx).then_with(|| cc.cell.cmp(&cell.cell))).ok()?,
                 )
                 .ok()?;
-                let slice = edges.cell(cell_idx);
+                let slice = edges.cell(cell_idx)?;
                 (slice.len != 0).then_some(Edits { slice: EditsSlice::Compact { edges: slice, names: names.as_slice() } })
             }
             EditsRepr::Flat(edits) => {
@@ -569,11 +562,19 @@ impl<'a> ReaderEdits<'a> {
                     // changes the validated page layout until the final truncate.
                     match &mut self.edits.repr {
                         EditsRepr::Compact { edges, .. } => {
-                            let edge = edges.pages[self.read / EDGE_PAGE][self.read % EDGE_PAGE];
-                            edges.pages[self.kept / EDGE_PAGE][self.kept % EDGE_PAGE] = edge;
+                            let edge = edges.get(self.read).copied();
+                            let slot = edges.pages.get_mut(self.kept / EDGE_PAGE)
+                                .and_then(|page| page.get_mut(self.kept % EDGE_PAGE));
+                            if let (Some(edge), Some(slot)) = (edge, slot) {
+                                *slot = edge;
+                            }
                         }
                         EditsRepr::Flat(edits) => {
-                            edits[self.kept] = edits[self.read];
+                            if let Some(edit) = edits.get(self.read).copied() {
+                                if let Some(slot) = edits.get_mut(self.kept) {
+                                    *slot = edit;
+                                }
+                            }
                         }
                     }
                 }
@@ -652,34 +653,11 @@ impl<'a> ReaderEdits<'a> {
         }
         match (older.repr, newer.repr) {
             (EditsRepr::Flat(left), EditsRepr::Flat(right)) => {
-                let mut out: SVec<'a, ((CellId, Name), bool)> = Vec::with_capacity_in(left.len().saturating_add(right.len()), alloc);
-                let (mut i, mut j) = (0usize, 0usize);
-                while let (Some(&a), Some(&b)) = (left.get(i), right.get(j)) {
-                    match a.0.cmp(&b.0) {
-                        Ordering::Less => {
-                            out.push(a);
-                            i += 1;
-                        }
-                        Ordering::Greater => {
-                            out.push(b);
-                            j += 1;
-                        }
-                        Ordering::Equal => {
-                            out.push(b);
-                            i += 1;
-                            j += 1;
-                        }
-                    }
-                }
-                if let Some(rest) = left.get(i..) {
-                    out.extend_from_slice(rest);
-                }
-                if let Some(rest) = right.get(j..) {
-                    out.extend_from_slice(rest);
-                }
-                Ok(ReaderEdits { repr: EditsRepr::Flat(out) })
+                Ok(ReaderEdits::from_sorted_flat(crate::runs::merged(&left, &right, alloc)))
             }
-            (left_repr, right_repr) => {
+            (left_repr @ EditsRepr::Compact { .. }, right_repr @ EditsRepr::Compact { .. })
+            | (left_repr @ EditsRepr::Compact { .. }, right_repr @ EditsRepr::Flat(_))
+            | (left_repr @ EditsRepr::Flat(_), right_repr @ EditsRepr::Compact { .. }) => {
                 let (e1, c1, n1) = into_compact_parts(left_repr, alloc)?;
                 let (e2, c2, n2) = into_compact_parts(right_repr, alloc)?;
                 merge_compact_edits(e1, c1, n1, e2, c2, n2, alloc, scratch)
@@ -905,8 +883,8 @@ impl<'e> Iterator for ReaderEditsIter<'e> {
                     end += 1;
                 }
                 let group = EdgeSpan { len: end, ..*edges };
-                edges.start += end;
-                edges.len -= end;
+                edges.start = edges.start.checked_add(end)?;
+                edges.len = edges.len.checked_sub(end)?;
                 let cc = *cells.get(usize::try_from(cell_idx).unwrap_or(usize::MAX))?;
                 let definer = *names.get(usize::try_from(cc.of).unwrap_or(usize::MAX))?;
                 Some((
@@ -922,8 +900,8 @@ impl<'e> Iterator for ReaderEditsIter<'e> {
                     end += 1;
                 }
                 // The first element exists and each increment passed get(end).
-                let (group, rest) = edits.split_at(end);
-                *edits = rest;
+                let group = (*edits).get(..end)?;
+                *edits = (*edits).get(end..)?;
                 Some((cell_id, Edits { slice: EditsSlice::Flat(group) }))
             }
         }
@@ -967,7 +945,7 @@ impl<'e> Edits<'e> {
         match self.slice {
             EditsSlice::Compact { edges, names } => {
                 let nr = u32::try_from(names.binary_search(reader).ok()?).ok()?;
-                let at = edges.partition_point(|edge| edge_reader(edge) < nr);
+                let at = edges.partition_point(|edge| edge_reader(edge) < nr)?;
                 let edge = *edges.get(at)?;
                 (edge_reader(edge) == nr).then_some(edge_reads(edge))
             }
@@ -1099,8 +1077,8 @@ impl<'a> Paired<'a> {
         let had_vec = self.names.capacity();
         self.names.push(name);
         self.name_map.insert(key, id);
-        self.allocations += u64::from(self.names.capacity() != had_vec);
-        self.allocations += u64::from(self.name_map.capacity() != had_map);
+        self.allocations = self.allocations.saturating_add(u64::from(self.names.capacity() != had_vec))
+            .saturating_add(u64::from(self.name_map.capacity() != had_map));
         Ok(id)
     }
 
@@ -1116,8 +1094,8 @@ impl<'a> Paired<'a> {
         let had_vec = self.cells.capacity();
         self.cells.push(key);
         self.cell_map.insert(key, cid);
-        self.allocations += u64::from(self.cells.capacity() != had_vec);
-        self.allocations += u64::from(self.cell_map.capacity() != had_map);
+        self.allocations = self.allocations.saturating_add(u64::from(self.cells.capacity() != had_vec))
+            .saturating_add(u64::from(self.cell_map.capacity() != had_map));
         Ok(cid)
     }
 
@@ -1128,11 +1106,11 @@ impl<'a> Paired<'a> {
 
     fn reserve_tail(&mut self, additional: usize) {
         let had = self.tail.capacity();
-        let wanted = self.tail.len() + additional.min(EDGE_PAGE - self.tail.len());
+        let wanted = self.tail.len().saturating_add(additional).min(EDGE_PAGE);
         if wanted > had {
             let capacity = wanted.max(had.saturating_mul(2)).clamp(4, EDGE_PAGE);
             self.tail.reserve_exact(capacity - self.tail.len());
-            self.allocations += 1;
+            self.allocations = self.allocations.saturating_add(1);
         }
     }
 
@@ -1145,7 +1123,7 @@ impl<'a> Paired<'a> {
         }
         let place = u32::try_from(self.tail.len()).map_err(|_| ReaderIndexOverflow::TailIndexOverflow(self.tail.len()))?;
         self.tail.push(try_tail_pack(cell, reader, reads, place)?);
-        self.writes += 1;
+        self.writes = self.writes.saturating_add(1);
         Ok(())
     }
 
@@ -1159,20 +1137,14 @@ impl<'a> Paired<'a> {
         } else {
             blaze_sort::sort(&mut self.tail);
         }
-        let unique = 1 + self
-            .tail
-            .windows(2)
-            .filter(|pair| pair.first().map(|&e| tail_pair_key(e)) != pair.get(1).map(|&e| tail_pair_key(e)))
-            .count();
+        let unique = newest_by(&self.tail, |&edge| tail_pair_key(edge)).count();
         let mut run = EdgeRun::new(unique, self.alloc);
-        self.allocations += 2;
-        for group in self.tail.chunk_by(|&a, &b| tail_pair_key(a) == tail_pair_key(b)) {
-            if let Some(&newest) = group.last() {
-                run.push(tail_into_compact(newest));
-            }
+        self.allocations = self.allocations.saturating_add(2);
+        for &newest in newest_by(&self.tail, |&edge| tail_pair_key(edge)) {
+            run.push(tail_into_compact(newest));
         }
         self.tail.clear();
-        self.allocations += push_run(&mut self.runs, run, self.alloc);
+        self.allocations = self.allocations.saturating_add(push_run(&mut self.runs, run, self.alloc));
         self.seals = self.seals.saturating_add(1);
         Ok(())
     }
@@ -1223,13 +1195,10 @@ impl<'a> Paired<'a> {
             na.cmp(&nb)
         });
         for (rank, &id) in name_order.iter().enumerate() {
-            let idx = usize::try_from(id).unwrap_or(usize::MAX);
-            if let Some(&name) = names.get(idx) {
-                sorted_names.push(name);
-            }
-            if let Some(slot) = name_rank.get_mut(idx) {
-                *slot = name_index(rank)?;
-            }
+            let missing = ReaderIndexOverflow::MissingRank(id);
+            let idx = usize::try_from(id).map_err(|_| missing)?;
+            sorted_names.push(*names.get(idx).ok_or(missing)?);
+            *name_rank.get_mut(idx).ok_or(missing)? = name_index(rank)?;
         }
         drop(name_order);
         drop(names);
@@ -1273,13 +1242,10 @@ impl<'a> Paired<'a> {
             });
         }
         for (rank, &id) in cell_order.iter().enumerate() {
-            let idx = usize::try_from(id).unwrap_or(usize::MAX);
-            if let Some(&cc) = cells.get(idx) {
-                sorted_cells.push(cc);
-            }
-            if let Some(slot) = cell_rank.get_mut(idx) {
-                *slot = cell_index(rank)?;
-            }
+            let missing = ReaderIndexOverflow::MissingRank(id);
+            let idx = usize::try_from(id).map_err(|_| missing)?;
+            sorted_cells.push(*cells.get(idx).ok_or(missing)?);
+            *cell_rank.get_mut(idx).ok_or(missing)? = cell_index(rank)?;
         }
         drop(cell_order);
         drop(cells);
@@ -1323,18 +1289,18 @@ impl<'a> Paired<'a> {
 /// Keep runs decreasing geometrically. A small retirement wave cannot
 /// repeatedly copy the large base. Return the number of column allocations.
 fn push_run<'a>(runs: &mut SVec<'a, EdgeRun<'a>>, mut run: EdgeRun<'a>, alloc: SharedAlloc<'a>) -> u64 {
-    let mut allocations = 0;
+    let mut allocations = 0u64;
     while let Some(older) = runs.pop() {
         if older.len() > run.len().saturating_mul(2) {
             runs.push(older);
             break;
         }
         run = merge_ranked_runs(older, run, alloc);
-        allocations += 1 + run.pages.len() as u64;
+        allocations = allocations.saturating_add(1).saturating_add(u64::try_from(run.pages.len()).unwrap_or(u64::MAX));
     }
     let had = runs.capacity();
     runs.push(run);
-    allocations + u64::from(runs.capacity() != had)
+    allocations.saturating_add(u64::from(runs.capacity() != had))
 }
 
 /// Already ranked pages need no fallible remapping.
@@ -1355,7 +1321,7 @@ fn merge_compact_runs<'a, E>(
     old_key: impl Fn(CompactEdge) -> Result<CompactEdge, E>,
     new_key: impl Fn(CompactEdge) -> Result<CompactEdge, E>,
 ) -> Result<EdgeRun<'a>, E> {
-    let mut out = EdgeRun::new(older.len() + newer.len(), alloc);
+    let mut out = EdgeRun::new(older.len().saturating_add(newer.len()), alloc);
     let mut left = older.pages.into_iter().flatten().map(old_key);
     let mut right = newer.pages.into_iter().flatten().map(new_key);
     let mut a = left.next().transpose()?;
@@ -1412,16 +1378,16 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
             let est_cells = (writes / 4).clamp(256, 65_536);
             let h1 = self.names.capacity();
             self.names.reserve(est_names);
-            self.allocations += u64::from(self.names.capacity() != h1);
+            self.allocations = self.allocations.saturating_add(u64::from(self.names.capacity() != h1));
             let h2 = self.name_map.capacity();
             self.name_map.reserve(est_names);
-            self.allocations += u64::from(self.name_map.capacity() != h2);
+            self.allocations = self.allocations.saturating_add(u64::from(self.name_map.capacity() != h2));
             let h3 = self.cells.capacity();
             self.cells.reserve(est_cells);
-            self.allocations += u64::from(self.cells.capacity() != h3);
+            self.allocations = self.allocations.saturating_add(u64::from(self.cells.capacity() != h3));
             let h4 = self.cell_map.capacity();
             self.cell_map.reserve(est_cells);
-            self.allocations += u64::from(self.cell_map.capacity() != h4);
+            self.allocations = self.allocations.saturating_add(u64::from(self.cell_map.capacity() != h4));
         }
     }
 
@@ -1468,22 +1434,21 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
         scratch.clear();
         let had = scratch.capacity();
         for (age, run) in (0u64..).zip(runs.iter()) {
-            let from = run.span().partition_point(|edge| edge_cell(edge) < cell_id);
+            let from = run.span().partition_point(|edge| edge_cell(edge) < cell_id)
+                .ok_or(ReaderIndexOverflow::InvalidEdge(run.len()))?;
             let mut at = from;
             while let Some(&edge) = run.get(at).filter(|&&edge| edge_cell(edge) == cell_id) {
                 at += 1;
                 scratch.push((edge_reader(edge), age, edge_reads(edge)));
             }
         }
-        *allocations += u64::from(scratch.capacity() != had);
+        *allocations = allocations.saturating_add(u64::from(scratch.capacity() != had));
         // Within a reader id, the newest write last.
         scratch.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        for group in scratch.chunk_by(|a, b| a.0 == b.0) {
-            if let Some(&(reader_id, _, reads)) = group.last() {
-                if let Some(&reader) = names.get(usize::try_from(reader_id).unwrap_or(usize::MAX)) {
-                    out.push((reader, reads));
-                }
-            }
+        for &(reader_id, _, reads) in newest_by(scratch, |write| write.0) {
+            let missing = ReaderIndexOverflow::MissingRank(reader_id);
+            let id = usize::try_from(reader_id).map_err(|_| missing)?;
+            out.push((*names.get(id).ok_or(missing)?, reads));
         }
         // Preserve exact ascending `Name` order (Rule 25).
         out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -1501,12 +1466,12 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
     }
 
     fn cost(&self) -> IndexCost {
-        let edges: usize = self.runs.iter().map(EdgeRun::len).sum::<usize>().saturating_add(self.tail.len());
+        let edges = self.runs.iter().map(EdgeRun::len).fold(self.tail.len(), usize::saturating_add);
         let runs_bytes: usize = self
             .runs
             .iter()
             .map(EdgeRun::bytes)
-            .sum::<usize>()
+            .fold(0usize, usize::saturating_add)
             .saturating_add(self.runs.capacity().saturating_mul(size_of::<EdgeRun<'a>>()))
             .saturating_add(self.tail.capacity().saturating_mul(size_of::<TailEdge>()));
         let intern_bytes: usize = self
@@ -1553,7 +1518,7 @@ impl<'a> ReaderIndex<'a> for Mapped<'a> {
     fn try_write(&mut self, id: CellId, reader: Name, reads: bool) -> Result<(), ReaderIndexOverflow> {
         let alloc = self.alloc;
         self.readers.entry(id).or_insert_with(|| BTreeMap::new_in(alloc)).insert(reader, reads);
-        self.writes += 1;
+        self.writes = self.writes.saturating_add(1);
         Ok(())
     }
 
@@ -1568,7 +1533,7 @@ impl<'a> ReaderIndex<'a> for Mapped<'a> {
     }
 
     fn try_finish(self, alloc: SharedAlloc<'a>) -> Result<ReaderEdits<'a>, ReaderIndexOverflow> {
-        let count: usize = self.readers.values().map(|delta| delta.len()).sum();
+        let count = self.readers.values().map(|delta| delta.len()).fold(0usize, usize::saturating_add);
         let mut edits: SVec<'a, ((CellId, Name), bool)> = Vec::with_capacity_in(count, alloc);
         for (id, delta) in self.readers.iter() {
             for (reader, reads) in delta.iter() {
@@ -1579,16 +1544,18 @@ impl<'a> ReaderIndex<'a> for Mapped<'a> {
     }
 
     fn cost(&self) -> IndexCost {
-        let cells = self.readers.len() as u64;
+        let cells = u64::try_from(self.readers.len()).unwrap_or(u64::MAX);
         let mut edges = 0u64;
         let nodes_for = |n: u64| n / NODE + u64::from(n % NODE != 0);
         let mut nodes = nodes_for(cells);
         for delta in self.readers.values() {
-            let n = delta.len() as u64;
-            edges += n;
-            nodes += nodes_for(n).max(1);
+            let n = u64::try_from(delta.len()).unwrap_or(u64::MAX);
+            edges = edges.saturating_add(n);
+            nodes = nodes.saturating_add(nodes_for(n).max(1));
         }
-        let bytes = edges * size_of::<(Name, bool)>() as u64 + cells * size_of::<(CellId, SMap<'a, Name, bool>)>() as u64;
+        let edge_bytes = u64::try_from(size_of::<(Name, bool)>()).unwrap_or(u64::MAX);
+        let cell_bytes = u64::try_from(size_of::<(CellId, SMap<'a, Name, bool>)>()).unwrap_or(u64::MAX);
+        let bytes = edges.saturating_mul(edge_bytes).saturating_add(cells.saturating_mul(cell_bytes));
         IndexCost { writes: self.writes, edges, bytes, allocations: nodes, phase_allocations_max: 0, runs: 0, seals: 0, exact: false }
     }
 }

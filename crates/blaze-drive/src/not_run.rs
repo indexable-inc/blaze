@@ -63,19 +63,19 @@ impl core::fmt::Display for NotRunError {
 pub fn by_cause(failures: &[TaskFailure], alloc: Alloc<'_>) -> Result<Vec<NotRun>, NotRunError> {
     let sorted = with alloc = alloc { waited_pairs(failures) }?;
     let pairs = LinearGuard::new(sorted, |v: Vec<(Cause, Name)>| v.drop_with(alloc));
-    let same_cause = |a: &(Cause, Name), b: &(Cause, Name)| a.0 == b.0;
-    let mut result = LinearGuard::new(
-        with alloc = alloc { Vec::with_capacity(pairs.chunk_by(same_cause).count()) },
-        |v: Vec<NotRun>| v.drop_with_alloc_elems(alloc),
-    );
-    for group in pairs.chunk_by(same_cause) {
-        let mut waited = with alloc = alloc { Vec::with_capacity(group.len()) };
-        for (_, name) in group {
-            if waited.last() != Some(name) {
-                with alloc = alloc { waited.push(*name); }
+    let mut result = LinearGuard::new(Vec::new(), |v: Vec<NotRun>| v.drop_with_alloc_elems(alloc));
+    let mut remaining = pairs.iter().copied().peekable();
+    while let Some((cause, name)) = remaining.next() {
+        let mut waited = Vec::new();
+        with alloc = alloc { waited.push(name); }
+        while matches!(remaining.peek(), Some(pair) if pair.0 == cause) {
+            if let Some((_, next)) = remaining.next() {
+                if waited.last() != Some(&next) {
+                    with alloc = alloc { waited.push(next); }
+                }
             }
         }
-        with alloc = alloc { result.push(NotRun { cause: group[0].0, waited }); }
+        with alloc = alloc { result.push(NotRun { cause, waited }); }
     }
     Ok(LinearGuard::dismiss(result))
 }
@@ -88,65 +88,62 @@ fn waited_pairs(failures: &[TaskFailure]) -> Result<Vec<(Cause, Name)>, NotRunEr
         Done(Cause),
     }
 
-    // (name, what it waited on), sorted by name: `None` for a failure of its own.
-    let mut on = LinearGuard::new(Vec::with_capacity(failures.len()), |v: Vec<(Name, Option<Name>)>| v.drop_with(alloc));
+    // Keep traversal state with its edge. The sorted edge array stays fixed
+    // throughout the walk, so the path can hold direct references to its cells.
+    type Edge = (Name, Option<Name>, core::cell::Cell<State>);
+    let mut on = LinearGuard::new(Vec::new(), |v: Vec<Edge>| v.drop_with(alloc));
     for failure in failures {
         let waited = match failure.why {
             Why::Waited { on } => Some(on),
             Why::NotBuilt | Why::Panicked { .. } | Why::Refused { .. } | Why::Changed => None,
         };
-        on.push((failure.name, waited));
+        on.push((failure.name, waited, core::cell::Cell::new(State::Unvisited)));
     }
-    // A chain entering a repeated name follows its own failure first, then the
-    // least waited-on name. Keep every reported edge for grouping below.
-    on.sort_unstable();
-    let mut state = LinearGuard::new(Vec::from_elem(State::Unvisited, on.len()), |v: Vec<State>| v.drop_with(alloc));
-    let mut path = LinearGuard::new(Vec::new(), |v: Vec<usize>| v.drop_with(alloc));
-    // (cause, waited task), one a waited failure.
-    let waited_count = on.iter().filter(|(_, w)| w.is_some()).count();
-    let mut pairs = LinearGuard::new(Vec::with_capacity(waited_count), |v: Vec<(Cause, Name)>| v.drop_with(alloc));
-    for i in 0..on.len() {
-        let (name, first) = on[i];
-        let Some(mut next) = first else {
-            state[i] = State::Done(Cause::Failed(name));
+    // Prefer a failure of its own, then the least waited-on name.
+    on.sort_unstable_by_key(|edge| (edge.0, edge.1));
+    let mut path = LinearGuard::new(Vec::new(), |v: Vec<&core::cell::Cell<State>>| v.drop_with(alloc));
+    let mut pairs = LinearGuard::new(Vec::new(), |v: Vec<(Cause, Name)>| v.drop_with(alloc));
+    for (name, first, state) in on.iter() {
+        let Some(mut next) = *first else {
+            state.set(State::Done(Cause::Failed(*name)));
             continue;
         };
-        let cause = match state[i] {
+        let cause = match state.get() {
             State::Done(cause) => cause,
-            State::Visiting => return Err(NotRunError::Cycle { at: name }),
+            State::Visiting => return Err(NotRunError::Cycle { at: *name }),
             State::Unvisited => {
                 path.clear();
-                path.push(i);
-                state[i] = State::Visiting;
+                path.push(state);
+                state.set(State::Visiting);
                 let resolved = loop {
-                    let j = on.partition_point(|(name, _)| *name < next);
-                    if j == on.len() || on[j].0 != next {
+                    let j = on.partition_point(|edge| edge.0 < next);
+                    let Some((_, after, target)) = on.get(j).filter(|edge| edge.0 == next) else {
                         break Cause::Dropped(next);
-                    }
-                    match state[j] {
+                    };
+                    match target.get() {
                         State::Done(cause) => break cause,
                         State::Visiting => return Err(NotRunError::Cycle { at: next }),
-                        State::Unvisited => match on[j].1 {
+                        State::Unvisited => match *after {
                             None => {
-                                let cause = Cause::Failed(on[j].0);
-                                state[j] = State::Done(cause);
+                                let cause = Cause::Failed(next);
+                                target.set(State::Done(cause));
                                 break cause;
                             }
-                            Some(after) => {
-                                state[j] = State::Visiting;
-                                path.push(j);
-                                next = after;
+                            Some(following) => {
+                                target.set(State::Visiting);
+                                path.push(target);
+                                next = following;
                             }
                         },
                     }
                 };
-                for &idx in path.iter() {
-                    state[idx] = State::Done(resolved);
+                for visited in path.iter() {
+                    visited.set(State::Done(resolved));
                 }
                 resolved
             }
         };
-        pairs.push((cause, name));
+        pairs.push((cause, *name));
     }
     pairs.sort_unstable();
     Ok(LinearGuard::dismiss(pairs))

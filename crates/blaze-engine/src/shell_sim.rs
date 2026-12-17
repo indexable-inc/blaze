@@ -414,7 +414,7 @@ fn judge_stop(request: u32, tape: &Tape, error: Error<'static>, same: &Result<Fi
         },
         Error::Engine(EngineError::ReadAfterMerge { .. }) => Err(oracle(ShellBroken::ReadBeforeFinal { request, text })),
         Error::Stalled { .. } | Error::Cycle { .. } | Error::PendingLeft { .. } => Err(oracle(ShellBroken::Hang { request, text })),
-        Error::NoWorkers | Error::BadLimit { .. } | Error::Engine(_) | Error::Refused { .. } | Error::OutOfTurn { .. }
+        Error::NoWorkers | Error::Accounting(_) | Error::BadLimit { .. } | Error::Engine(_) | Error::Refused { .. } | Error::OutOfTurn { .. }
         | Error::NotRunning { .. } | Error::EnteredTwice { .. } | Error::NoKind { .. } | Error::NeedAnswered { .. }
         | Error::Unplanned { .. } | Error::Unrun { .. } | Error::Idle => Err(oracle(ShellBroken::Stops { request, text: format!("{text}; the core with the same limits {}", told(same)) })),
     }
@@ -525,7 +525,7 @@ fn deadline_twin(
             Err(Broken::Oracle(match error {
                 Error::Engine(EngineError::ReadAfterMerge { .. }) => ShellBroken::ReadBeforeFinal { request: 0, text },
                 Error::Stalled { .. } | Error::Cycle { .. } | Error::PendingLeft { .. } => ShellBroken::Hang { request: 0, text },
-                Error::NoWorkers | Error::BadLimit { .. } | Error::Engine(_) | Error::Refused { .. } | Error::OutOfTurn { .. }
+                Error::NoWorkers | Error::Accounting(_) | Error::BadLimit { .. } | Error::Engine(_) | Error::Refused { .. } | Error::OutOfTurn { .. }
                 | Error::NotRunning { .. } | Error::EnteredTwice { .. } | Error::NoKind { .. } | Error::NeedAnswered { .. }
                 | Error::Unplanned { .. } | Error::ParkedTooOften { .. } | Error::Unsettled { .. } | Error::Deadline { .. }
                 | Error::Unrun { .. } | Error::Idle => ShellBroken::Stops { request: 0, text: format!("{text}, not at its deadline") },
@@ -764,6 +764,7 @@ impl Tally {
 fn variant(error: &Error<'_>) -> &'static str {
     match error {
         Error::NoWorkers => "NoWorkers",
+        Error::Accounting(_) => "Accounting",
         Error::BadLimit { .. } => "BadLimit",
         Error::Engine(EngineError::ReadAfterMerge { .. }) => "Engine(ReadAfterMerge)",
         Error::Engine(_) => "Engine",
