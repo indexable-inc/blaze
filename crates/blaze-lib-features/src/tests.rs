@@ -1,0 +1,125 @@
+use super::{FeatureCfg, FeatureSources, LibFeatures, LibFeaturesOpts, Listed, ScanError, Vector};
+use blaze_own::Alloc;
+
+struct Files(&'static [(&'static str, &'static str)]);
+
+impl FeatureSources<'static> for Files {
+    fn read(&self, path: &str) -> Option<&'static str> {
+        self.0.iter().find(|(p, _)| *p == path).map(|(_, text)| *text)
+    }
+}
+
+struct Disabled;
+
+impl FeatureCfg for Disabled {
+    fn eval(&self, predicate: &str) -> Option<bool> {
+        (predicate == "off").then_some(false)
+    }
+}
+
+fn listed<'a>(files: &'static [(&'static str, &'static str)], alloc: Alloc<'a>) -> Result<Listed<'static, 'a>, ScanError<'a>> {
+    let mut features = LibFeatures::new(LibFeaturesOpts { alloc });
+    features.scan_with::<Vector, _, _>(&Files(files), files[0].0, &Disabled)?;
+    Ok(features.listed(alloc))
+}
+
+#[test]
+fn nested_includes_set_the_file_and_module_directories() {
+    const TREE: &[(&str, &str)] = &[
+        ("/src/lib.rs", r#"mod inline { include!("sub/a.rs"); mod sibling; }"#),
+        ("/src/sub/a.rs", r#"include!("./deep/d.rs"); mod peer;"#),
+        ("/src/sub/deep/d.rs", r#"mod child; #[path = "../extra.rs"] mod extra;"#),
+        ("/src/sub/deep/child.rs", r#"#[stable(feature = "child")] pub struct Child;"#),
+        ("/src/sub/extra.rs", r#"#[stable(feature = "extra")] pub struct Extra;"#),
+        ("/src/sub/peer.rs", r#"#[stable(feature = "peer")] pub struct Peer;"#),
+        ("/src/inline/sibling.rs", r#"#[stable(feature = "sibling")] pub struct Sibling;"#),
+    ];
+    let found = listed(TREE, blaze_own::testing::heap().alloc()).expect("included modules");
+    assert_eq!(found.declared.as_slice(), &["child", "extra", "peer", "sibling"]);
+    assert_eq!(found.files, TREE.len());
+}
+
+#[test]
+fn include_and_path_decode_rust_strings() {
+    const TREE: &[(&str, &str)] = &[
+        ("/lib.rs", r##"include!["\x61.rs"]; include![r"a.rs"]; include![r#"\x61.rs"#];
+            #[path = "\u{62}\
+                .rs"] mod b;"##),
+        ("/a.rs", r#"#[stable(feature = "a")] pub struct A;"#),
+        (r"/\x61.rs", r#"#[stable(feature = "raw")] pub struct Raw;"#),
+        ("/b.rs", r#"#[stable(feature = "b")] pub struct B;"#),
+    ];
+    let alloc = blaze_own::testing::heap().alloc();
+    let found = listed(TREE, alloc).expect("decoded paths");
+    assert_eq!(found.declared.as_slice(), &["a", "b", "raw"]);
+    assert_eq!(found.files, 5);
+    const CRLF: &[(&str, &str)] = &[("/lib.rs", "include!(\"a\\\r\n\t.rs\");"), ("/a.rs", "")];
+    assert_eq!(listed(CRLF, alloc).expect("CRLF continuation").files, 2);
+    const RAW: &[(&str, &str)] = &[("/lib.rs", "include!(r\"a\r\n.rs\");"), ("/a\n.rs", "")];
+    assert_eq!(listed(RAW, alloc).expect("raw CRLF").files, 2);
+    for files in [
+        &[("/lib.rs", "include!(r\"a\r.rs\");")],
+        &[("/lib.rs", "include!(\"a\\\n\r.rs\");")],
+        &[("/lib.rs", r#"#[path = "a.rs"suffix] mod bad;"#)],
+        &[("/lib.rs", r#"include!["\q.rs"];"#)],
+        &[("/lib.rs", r#"#[path = "\xGG.rs"] mod bad;"#)],
+        &[("/lib.rs", r#"include!(br"a.rs");"#)],
+        &[("/lib.rs", r#"include!(c"a.rs");"#)],
+    ] {
+        assert!(matches!(listed(files, alloc), Err(ScanError::Unfollowed { .. })));
+    }
+}
+
+#[test]
+fn disabled_include_checks_groups_without_following_paths() {
+    let alloc = blaze_own::testing::heap().alloc();
+    const OFF: &[(&str, &str)] = &[("/lib.rs", r#"#[cfg(off)] include!["a.rs"]; #[cfg(off)] include![concat!("a", ".rs")];"#)];
+    assert_eq!(listed(OFF, alloc).expect("disabled include").files, 1);
+    for files in [
+        &[("/lib.rs", r#"#[cfg(off)] include!["a.rs");"#)],
+        &[("/lib.rs", r#"#[cfg(off)] include![concat!("a.rs"}];"#)],
+    ] {
+        assert!(matches!(listed(files, alloc), Err(ScanError::Text { .. })));
+    }
+}
+
+#[test]
+fn include_rejects_mismatched_closers_before_reading_the_file() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for files in [
+        &[("/lib.rs", r#"include!("a.rs"];"#)],
+        &[("/lib.rs", r#"include!["a.rs"};"#)],
+        &[("/lib.rs", r#"include!{"a.rs")"#)],
+    ] {
+        assert!(matches!(listed(files, alloc), Err(ScanError::Text { at: 15, .. })));
+    }
+}
+
+#[test]
+fn borrowed_scanner_needs_only_source_text_and_predicates() {
+    struct Fixture;
+    impl FeatureSources<'static> for Fixture {
+        fn read(&self, path: &str) -> Option<&'static str> {
+            match path {
+                "/lib.rs" => Some(r#"#[cfg(on)] include!["sub/a.rs",]; #[cfg(off)] mod missing;"#),
+                "/sub/a.rs" => Some(r#"#[unstable(feature = "local")] pub fn local() {}"#),
+                _ => None,
+            }
+        }
+    }
+    impl FeatureCfg for Fixture {
+        fn eval(&self, predicate: &str) -> Option<bool> {
+            match predicate {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            }
+        }
+    }
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut scanner = LibFeatures::new(LibFeaturesOpts { alloc });
+    scanner.scan_with::<Vector, _, _>(&Fixture, "/lib.rs", &Fixture).expect("borrowed input");
+    let found = scanner.listed(alloc);
+    assert_eq!(found.declared.as_slice(), &["local"]);
+    assert_eq!(found.files, 2);
+}

@@ -415,11 +415,6 @@ pub fn traits_exported_for<'a, N: Name, W: World<N>>(
     with alloc = alloc { traits_from(world, target, caller, false) }
 }
 
-/// Temporary target-local view for blaze-bootstrap's module_traits.
-pub fn traits_exported<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, alloc: Alloc<'a>) -> Result<GuardedVec<'a, ItemKey>, PathError> {
-    traits_exported_for(world, module, module, alloc)
-}
-
 fn require_scope<'w, N: Name, W: World<N>>(world: &'w W, origin: ItemKey, target: ItemKey, layer: Unheld) -> Result<W::Scope<'w>, PathError> {
     world.scope(target).ok_or(PathError { module: origin, at: 0, why: Why::NotRead { module: target, layer } })
 }

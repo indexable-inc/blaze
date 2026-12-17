@@ -88,6 +88,7 @@ crates/blaze-launch-rt	0	crates/blaze-base64,crates/blaze-blake3,crates/blaze-ch
 crates/blaze-launcher	0	crates/blaze-cas,crates/blaze-comptime,crates/blaze-comptime-sys,crates/blaze-core,crates/blaze-export,crates/blaze-hex,crates/blaze-ids,crates/blaze-keyed,crates/blaze-launch,crates/blaze-launch-rt,crates/blaze-own,crates/blaze-remote,crates/blaze-report,crates/blaze-sha256,crates/blaze-std,crates/blaze-sys,crates/blaze-text
 crates/blaze-leb128	0	crates/blaze-own
 crates/blaze-lex	0	crates/blaze-int,crates/blaze-memchr,crates/blaze-unicode
+crates/blaze-lib-features	0	crates/blaze-expand,crates/blaze-memchr,crates/blaze-own
 crates/blaze-lint	0	crates/blaze-blake3,crates/blaze-hash,crates/blaze-lex,crates/blaze-lint-defs,crates/blaze-memchr,crates/blaze-own,crates/blaze-std,crates/blaze-surface,crates/blaze-text,crates/blaze-zir,crates/edition
 crates/blaze-lint-defs	0	crates/blaze-ids,crates/blaze-own,crates/blaze-phf,crates/blaze-swiss,crates/edition
 crates/blaze-lir	0	crates/blaze-blake3,crates/blaze-cert,crates/blaze-format,crates/blaze-hash,crates/blaze-hex,crates/blaze-ids,crates/blaze-own,crates/blaze-sim
@@ -121,7 +122,7 @@ crates/blaze-report	0	crates/blaze-data,crates/blaze-hex,crates/blaze-json,crate
 crates/blaze-rng	0	-
 crates/blaze-roots	0	crates/blaze-blake3,crates/blaze-glob,crates/blaze-own
 crates/blaze-run	0	crates/blaze-blake3,crates/blaze-code,crates/blaze-format,crates/blaze-hash,crates/blaze-hex,crates/blaze-own,crates/blaze-sim
-crates/blaze-scope	0	crates/blaze-build-script,crates/blaze-columns,crates/blaze-expand,crates/blaze-format,crates/blaze-hash,crates/blaze-id,crates/blaze-ids,crates/blaze-leb128,crates/blaze-lock,crates/blaze-manifest,crates/blaze-memchr,crates/blaze-own,crates/blaze-surface,crates/blaze-toolchain,crates/blaze-unicode,crates/blaze-unit-graph,crates/blaze-zir,crates/blaze-zstd,crates/edition
+crates/blaze-scope	0	crates/blaze-build-script,crates/blaze-columns,crates/blaze-expand,crates/blaze-format,crates/blaze-hash,crates/blaze-id,crates/blaze-ids,crates/blaze-leb128,crates/blaze-lib-features,crates/blaze-lock,crates/blaze-manifest,crates/blaze-own,crates/blaze-surface,crates/blaze-toolchain,crates/blaze-unicode,crates/blaze-unit-graph,crates/blaze-zir,crates/blaze-zstd,crates/edition
 crates/blaze-screen	0	crates/blaze-report,crates/blaze-unicode
 crates/blaze-search	0	crates/blaze-blake3,crates/blaze-data,crates/blaze-hash,crates/blaze-json,crates/blaze-math,crates/blaze-own,crates/blaze-tab,crates/blaze-unicode
 crates/blaze-semver	0	crates/blaze-data,crates/blaze-own

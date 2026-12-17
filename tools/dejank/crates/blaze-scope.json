@@ -112,17 +112,6 @@
   "open": [
     {
       "severity": "P1",
-      "summary": "Migrate blaze-bootstrap (front.rs:4262) and remaining blaze-cli callers to caller-aware traits_exported_for and delete temporary traits_exported compatibility wrapper",
-      "files": [
-        "crates/blaze-bootstrap/src/front.rs",
-        "crates/blaze-cli/src/",
-        "crates/blaze-scope/src/resolve.rs",
-        "crates/blaze-scope/src/names.rs"
-      ],
-      "blocked_by": "H70"
-    },
-    {
-      "severity": "P1",
       "summary": "Wire blaze-ladder SurfaceNames::owner_cut + file_surface_placed/surface_key_placed and retain included-file boundaries in blaze-ladder/blaze-bootstrap body lowering",
       "files": [
         "crates/blaze-ladder/src/front2/surface_names.rs",
@@ -142,16 +131,16 @@
     }
   ],
   "placement": {
-    "optimal": false,
-    "split_candidates": [
-      "blaze-lib-features (architecture.json Split #5, crates/blaze-scope/src/lib_features.rs: core scanner decoupled behind FeatureSources/FeatureCfg + thin scope_adapter, ready for sub-crate extraction once Cargo.toml is free)"
-    ],
-    "notes": "All internal blaze-scope P0/P1s are closed through #4006 (H96). Only external caller migrations (traits_exported deletion blocked on H70, blaze-ladder placed surface/body-host wiring blocked on H82, blaze-world PackageBins migration) and the queued blaze-lib-features sub-crate extraction (Split #5, cut line isolated and ready) remain."
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "H172 moved the library feature walk into blaze-lib-features. Scope adapts SourceTexts and Cfg and retains its existing scanner methods and listing types."
   },
   "conclusions": [
     "Unit key collisions, trait glob visibility, and record/scanner P0s were closed in H9 (#3876).",
     "HeldBody::cut, ModuleOrigin, #[link] parsing, and caller-aware traits_exported_for landed in H27 (#3888).",
     "DepLookup failure preservation, TraitEntry shadowed-glob elimination, strict pub(in) alias rejection, complex impl/fn-ptr public_api traversal, cfg-aware Wasm imports, and scaling/directory hardening landed in H55 (#3928).",
-    "Additive surface::BodyAt placement APIs, nested include!/include_str!/include_bytes! path/coordinate/hygiene fidelity, and blaze-lib-features cut-line isolation landed in H96 (#4006); blaze-scope has zero remaining internal P0/P1s."
+    "Additive surface::BodyAt placement APIs, nested include!/include_str!/include_bytes! path/coordinate/hygiene fidelity, and blaze-lib-features cut-line isolation landed in H96 (#4006); blaze-scope has zero remaining internal P0/P1s.",
+    "H172 removed names::traits_exported and Names::traits_exported after confirming zero callers. Bootstrap uses traits_exported_for and ladder owns a separate NamesSource method.",
+    "H172 extracted the scanner and its input-independent tests into blaze-lib-features. The scope adapter preserves scan, scan_by, scan_with and the GuardedVec listing fields."
   ]
 }

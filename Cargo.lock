@@ -1352,6 +1352,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-lib-features"
+version = "0.0.0"
+dependencies = [
+ "blaze-expand",
+ "blaze-memchr",
+ "blaze-own",
+ "blaze-sim",
+]
+
+[[package]]
 name = "blaze-lint"
 version = "0.0.0"
 dependencies = [
@@ -1806,10 +1816,10 @@ dependencies = [
  "blaze-id",
  "blaze-ids",
  "blaze-leb128",
+ "blaze-lib-features",
  "blaze-lock",
  "blaze-manifest",
  "blaze-mem",
- "blaze-memchr",
  "blaze-own",
  "blaze-pack",
  "blaze-paths",
