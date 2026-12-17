@@ -1,8 +1,8 @@
 {
   "crate": "blaze-deflate",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3947,
+  "wave": 3,
+  "last_pr": 4066,
   "fixed": [
     {
       "pr": 3925,
@@ -30,6 +30,7 @@
   "conclusions": [
     "Huffman validation, terminal failure states, zlib window enforcement, gzip trailer checks, match-copy bounds, and SIMD guards are hardened by construction (#3925, H43).",
     "Cross-crate seam audit confirmed no direct blaze-parquet dependency and zero remaining P0/P1 issues (#3947, H92).",
-    "Miri-grade unsafe/SIMD audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks), portable core::simd match_len/adler_run tail/alignment/bounds guards, scalar equivalence, and overlapping LZ77 match-copy paths with zero findings."
+    "Miri-grade unsafe/SIMD audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks), portable core::simd match_len/adler_run tail/alignment/bounds guards, scalar equivalence, and overlapping LZ77 match-copy paths with zero findings.",
+    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066)."
   ]
 }

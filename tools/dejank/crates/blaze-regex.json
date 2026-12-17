@@ -1,8 +1,8 @@
 {
   "crate": "blaze-regex",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3947,
+  "wave": 3,
+  "last_pr": 4066,
   "fixed": [
     {
       "pr": 3925,
@@ -10,6 +10,19 @@
       "severity": "P1",
       "summary": "Reject malformed inline flags, propagate invalid NFA split-state errors, and remove Stage-0-incompatible let-chains in blaze-regex",
       "mechanism": "Rejected duplicate and incomplete inline flags during parsing, propagated invalid NFA split-state errors instead of ignoring them, and removed let-chains for Stage-0 mblaze compatibility.",
+      "files": [
+        "crates/blaze-regex/src/lib.rs",
+        "crates/blaze-regex/src/nfa.rs",
+        "crates/blaze-regex/src/parse.rs",
+        "crates/blaze-regex/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Index capture names, preflight repeat expansion, cache failed NFA searches, and bound multi-match work",
+      "mechanism": "Indexed capture-name uniqueness via BTreeSet in parse.rs, preflighted repeat expansion and cached failed searches in nfa.rs, bounded multi-match work in lib.rs, and added regression tests.",
       "files": [
         "crates/blaze-regex/src/lib.rs",
         "crates/blaze-regex/src/nfa.rs",
@@ -26,6 +39,7 @@
   },
   "conclusions": [
     "Escape parsing, inline-flag validation, compilation limits, and NFA execution budgets are verified clean with zero remaining P0/P1 issues (#3925, #3947).",
-    "Miri-grade unsafe/soundness audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks) and preserved empty-alternative priority and capture slots in greedy repetitions with nullable bodies in nfa.rs."
+    "Miri-grade unsafe/soundness audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks) and preserved empty-alternative priority and capture slots in greedy repetitions with nullable bodies in nfa.rs.",
+    "Wave-3 H188 audit hardened regex compile/match complexity bounds and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
   ]
 }

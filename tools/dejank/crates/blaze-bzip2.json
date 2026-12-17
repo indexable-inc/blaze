@@ -1,8 +1,8 @@
 {
   "crate": "blaze-bzip2",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3947,
+  "wave": 3,
+  "last_pr": 4066,
   "fixed": [
     {
       "pr": 3925,
@@ -19,6 +19,16 @@
         "crates/blaze-bzip2/src/testing.rs",
         "crates/blaze-bzip2/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Enforce remaining output budgets on reused bzip2 block buffers",
+      "mechanism": "Tightened decode.rs so reused block buffers strictly enforce remaining output limits without over-allocating or exceeding configured caps.",
+      "files": [
+        "crates/blaze-bzip2/src/decode.rs"
+      ]
     }
   ],
   "open": [],
@@ -28,6 +38,7 @@
     "notes": "Self-contained #![no_std] bzip2 decoder; Wave-2 hardening complete in H43 (#3925) and re-verified clean in H92 (#3947)."
   },
   "conclusions": [
-    "Deferred bounded block allocation, cumulative output limits, strict selector/alphabet rejection, inverse-BWT indexing, and CRC handling are verified clean with zero remaining P0/P1 issues (#3925, #3947)."
+    "Deferred bounded block allocation, cumulative output limits, strict selector/alphabet rejection, inverse-BWT indexing, and CRC handling are verified clean with zero remaining P0/P1 issues (#3925, #3947).",
+    "Wave-3 H188 audit hardened reused block buffer output budgets and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
   ]
 }

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-url",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3947,
+  "wave": 3,
+  "last_pr": 4066,
   "fixed": [
     {
       "pr": 3925,
@@ -27,6 +27,17 @@
         "crates/blaze-url/src/tests.rs",
         "crates/blaze-url/src/url.rs"
       ]
+    },
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Share URL target storage and lowercase schemes in place",
+      "mechanism": "Shared target storage with the original URL buffer and lowercased schemes in place in url.rs to avoid redundant allocation/copying, with regression tests.",
+      "files": [
+        "crates/blaze-url/src/tests.rs",
+        "crates/blaze-url/src/url.rs"
+      ]
     }
   ],
   "open": [],
@@ -37,6 +48,7 @@
   },
   "conclusions": [
     "Strict IPv6/embedded-IPv4 parsing, authority/percent-escape/fragment rules, and credential redaction in diagnostics are hardened by construction (#3925, #3947).",
-    "Cross-crate seam audit with blaze-semver confirmed no direct dependency or conversion mismatch (#3947, H92)."
+    "Cross-crate seam audit with blaze-semver confirmed no direct dependency or conversion mismatch (#3947, H92).",
+    "Wave-3 H188 audit hardened URL allocation bounds and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
   ]
 }

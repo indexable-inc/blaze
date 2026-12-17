@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cbor",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3947,
+  "wave": 3,
+  "last_pr": 4066,
   "fixed": [
     {
       "pr": 3925,
@@ -28,6 +28,18 @@
         "crates/blaze-cbor/src/tests.rs",
         "crates/blaze-cbor/src/value.rs"
       ]
+    },
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Account for unread ancestor siblings before accepting nested CBOR container lengths",
+      "mechanism": "Updated event.rs to subtract remaining unread ancestor siblings from available input bytes before validating nested container length prefixes, corrected value.rs allocation docs, and added regression tests.",
+      "files": [
+        "crates/blaze-cbor/src/event.rs",
+        "crates/blaze-cbor/src/tests.rs",
+        "crates/blaze-cbor/src/value.rs"
+      ]
     }
   ],
   "open": [],
@@ -39,6 +51,7 @@
   "conclusions": [
     "Dense valid CBOR arrays and maps are bounded by cumulative value (1,048,576) and payload (256 MiB) budgets enforced before UTF-8 scanning or container reservations (#3947, H92).",
     "Array/Map/Bytes/Text pre-reservations are bounded by remaining input bytes and capped against OOM bombs; failed reads and allocation refusals preserve decoder cursor offset (#3925, #3947).",
-    "Cross-crate follow-up (blaze-data): shared blaze_data::Build still uses infallible container allocations under arbitrary allocator exhaustion; CBOR value/payload budgets bound amplification."
+    "Cross-crate follow-up (blaze-data): shared blaze_data::Build still uses infallible container allocations under arbitrary allocator exhaustion; CBOR value/payload budgets bound amplification.",
+    "Wave-3 H188 audit closed nested container length amplification and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
   ]
 }

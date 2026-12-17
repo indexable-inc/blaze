@@ -1,8 +1,8 @@
 {
   "crate": "blaze-sqlite",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3935,
+  "wave": 3,
+  "last_pr": 4066,
   "fixed": [
     {
       "pr": 3909,
@@ -26,6 +26,16 @@
         "crates/blaze-sqlite/src/lib.rs",
         "crates/blaze-sqlite/src/tests/driver.rs"
       ]
+    },
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Harden SQLite FFI unsafe slice bounds, pre-allocations, error formatting, and schema lookup",
+      "mechanism": "Audited every unsafe FFI block in lib.rs, added slice-length validation, bounded error formatting and initial reservations, indexed schema table lookup, preserved reset diagnostics, and enabled explicit allocator_api feature gate.",
+      "files": [
+        "crates/blaze-sqlite/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -36,6 +46,7 @@
   },
   "conclusions": [
     "Numbered placeholders, list expansion, missing and out-of-range bindings, failed-rebind invalidation, reset clearing, nullable storage checks, and explicit-length binding verified across (blaze-sql, blaze-sqlite, blaze-pg) (#3909, #3935).",
-    "Double-quoted string literal fallback (DQS_DML/DQS_DDL) is disabled on open so quoted identifier resolution cannot silently fall back to string literals (#3935)."
+    "Double-quoted string literal fallback (DQS_DML/DQS_DDL) is disabled on open so quoted identifier resolution cannot silently fall back to string literals (#3935).",
+    "Wave-3 H188 audit verified all unsafe FFI invariants, bounded allocations/formatting, and eliminated quadratic schema lookup (#4066)."
   ]
 }

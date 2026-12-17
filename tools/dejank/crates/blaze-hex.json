@@ -1,9 +1,21 @@
 {
   "crate": "blaze-hex",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3935,
-  "fixed": [],
+  "wave": 3,
+  "last_pr": 4066,
+  "fixed": [
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Validate hex digits before allocating decoded output",
+      "mechanism": "Rejected invalid hex digits before allocating decoded buffers in lib.rs, with regression tests.",
+      "files": [
+        "crates/blaze-hex/src/lib.rs",
+        "crates/blaze-hex/src/tests.rs"
+      ]
+    }
+  ],
   "open": [],
   "placement": {
     "optimal": true,
@@ -11,6 +23,7 @@
     "notes": "Single canonical RFC 4648 section 8 hexadecimal codec shared across 61 workspace crates; audited clean in H49 (#3909) and synced in H75 (#3935)."
   },
   "conclusions": [
-    "Deep H49 audit (#3909) found zero P0/P1 encoding, decoding, odd-length, or invalid-digit defects in crates/blaze-hex/src/{lib.rs,tests.rs}; ledger synced in H75 (#3935)."
+    "Deep H49 audit (#3909) found zero P0/P1 encoding, decoding, odd-length, or invalid-digit defects in crates/blaze-hex/src/{lib.rs,tests.rs}; ledger synced in H75 (#3935).",
+    "Wave-3 H188 audit prevented allocation on invalid hex input and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
   ]
 }

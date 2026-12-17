@@ -1,8 +1,8 @@
 {
   "crate": "blaze-arrow-ipc",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3947,
+  "wave": 3,
+  "last_pr": 4066,
   "fixed": [
     {
       "pr": 3925,
@@ -16,6 +16,18 @@
         "crates/blaze-arrow-ipc/src/tests.rs",
         "crates/blaze-arrow-ipc/src/write.rs"
       ]
+    },
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Bound Arrow IPC schema strings, index dictionaries, linearize block overlap validation, and remove wildcards",
+      "mechanism": "Bounded repeated schema string walks in fb.rs; indexed dictionary lookups via blaze_hash::HashMap, added checked dictionary growth, aggregate buffer bounds, and linear-time radix-ordered block overlap validation in read.rs; replaced repeated dictionary searches and wildcard matches in write.rs.",
+      "files": [
+        "crates/blaze-arrow-ipc/src/fb.rs",
+        "crates/blaze-arrow-ipc/src/read.rs",
+        "crates/blaze-arrow-ipc/src/write.rs"
+      ]
     }
   ],
   "open": [],
@@ -27,6 +39,7 @@
   "conclusions": [
     "FlatBuffers table/vtable/vector bounds, depth cap (8), null physical dictionary indices, footer block uniqueness, and writer rollback are hardened by construction (#3925, H43).",
     "Cross-crate seam audit with blaze-parquet over shared blaze-columns types found zero interface mismatches (#3947, H92).",
-    "Miri-grade unsafe/soundness audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks), rejected nonempty zero-column batches, and preflighted dictionary delta text-byte overflow before mutating stream dictionaries in read.rs."
+    "Miri-grade unsafe/soundness audit (H119): verified #![forbid(unsafe_code)] (0 unsafe blocks), rejected nonempty zero-column batches, and preflighted dictionary delta text-byte overflow before mutating stream dictionaries in read.rs.",
+    "Wave-3 H188 audit linearized block overlap checks, bounded schema/dictionary allocations, and verified Stage-0/wildcard/#![forbid(unsafe_code)] hygiene (#4066)."
   ]
 }

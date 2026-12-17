@@ -1,8 +1,8 @@
 {
   "crate": "blaze-json",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3947,
+  "wave": 3,
+  "last_pr": 4066,
   "fixed": [
     {
       "pr": 3925,
@@ -11,6 +11,19 @@
       "summary": "Harden parser error terminality, numeric scanning/conversion, custom Base64 escaping, and pretty-print indentation in blaze-json",
       "mechanism": "Made parser errors terminal, bounded numeric scanning, returned typed float-conversion failures, escaped custom Base64 alphabets, and replaced pretty indentation with overflow-safe chunked writes.",
       "files": [
+        "crates/blaze-json/src/read.rs",
+        "crates/blaze-json/src/tests.rs",
+        "crates/blaze-json/src/write.rs"
+      ]
+    },
+    {
+      "pr": 4066,
+      "lane": "H188",
+      "severity": "P1",
+      "summary": "Cap decoded UTF-8 reservations and eliminate wildcard matches in JSON codec",
+      "mechanism": "Reserved validated decoded UTF-8 lengths and replaced remaining wildcard arms with explicit variant matches across read.rs and write.rs, corrected lib.rs allocation docs, and added regression tests.",
+      "files": [
+        "crates/blaze-json/src/lib.rs",
         "crates/blaze-json/src/read.rs",
         "crates/blaze-json/src/tests.rs",
         "crates/blaze-json/src/write.rs"
@@ -25,6 +38,7 @@
   },
   "conclusions": [
     "Parser terminality, bounded numeric scanning, typed float conversion, Base64 alphabet escaping, and overflow-safe pretty indentation are hardened by construction (#3925, H43).",
-    "Cross-crate seam audit with blaze-tab (dev-only compact serialization comparison) confirmed full API alignment with zero P0/P1 issues (#3947, H92)."
+    "Cross-crate seam audit with blaze-tab (dev-only compact serialization comparison) confirmed full API alignment with zero P0/P1 issues (#3947, H92).",
+    "Wave-3 H188 audit tightened JSON pre-allocation and exhaustiveness and verified Stage-0/#![forbid(unsafe_code)] hygiene (#4066)."
   ]
 }

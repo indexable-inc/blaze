@@ -1,8 +1,8 @@
 {
   "crate": "blaze-math",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3935,
+  "wave": 3,
+  "last_pr": 4066,
   "fixed": [
     {
       "pr": 3909,
@@ -39,6 +39,7 @@
   },
   "conclusions": [
     "Outward widening, reversed/NaN interval rejection, unbounded arithmetic, four-corner division, either denominator zero sign, odd/even power enclosure, subnormal midpoint rounding, extreme finite radius calculation, and scalar/SIMD NaN bit-pattern parity verified across (blaze-algebra, blaze-math) (#3909, #3935).",
-    "Bitwise sign operations intentionally preserve NaN payloads (#3935)."
+    "Bitwise sign operations intentionally preserve NaN payloads (#3935).",
+    "Wave-3 H188 audit verified bounded recursion, pre-allocation/complexity safety, Stage-0 mblaze hygiene, exhaustive enum matching, and unsafe/forbid(unsafe_code) invariants with zero P0/P1 findings (#4066)."
   ]
 }
