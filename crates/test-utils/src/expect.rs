@@ -7,11 +7,12 @@
 //! text of more lines loses its first newline and the common indent of its non-blank lines
 //! ([`trim_indent`]). An update writes the literal back in the same shape ([`format_patch`]):
 //! a raw string with one more `#` than any `"#..` in the text, its lines indented four spaces
-//! past the line of the `expect!`, unless the test said `indent(false)`.
+//! past the line of the call, unless the test said `indent(false)`. [`expect_text`] uses
+//! the same rules without the macro's extra brackets around raw strings.
 //!
 //! The parts that read and write text are pure functions over strings ([`locate`],
 //! [`format_patch`], [`Patchwork`]), so `tests` checks the round trip from a text to a literal
-//! and back; only [`Expect::assert_eq`] and [`ExpectFile::assert_eq`] touch the disk.
+//! and back. Only the assertion paths touch the disk.
 
 use core::{
     fmt,
@@ -29,7 +30,7 @@ use std::{
 use blaze_core::lock::Lock;
 
 const HELP: &str = "
-You can update all `expect!` tests by running:
+You can update all snapshot tests by running:
 
     env UPDATE_EXPECT=1 blaze test
 
@@ -83,7 +84,7 @@ pub struct ExpectFile {
     pub position: &'static str,
 }
 
-/// Where an `expect!` is written: `file!()`, `line!()` and `column!()` of its call.
+/// The source file and one-based coordinates of a snapshot call.
 #[derive(Debug, Clone, Copy)]
 pub struct Position {
     pub file: &'static str,
@@ -97,21 +98,48 @@ impl fmt::Display for Position {
     }
 }
 
+/// Compare a snapshot using the same indentation rules as [`Expect::assert_eq`].
+/// For `UPDATE_EXPECT=1`, pass a string literal directly to `expect_text`.
+#[track_caller]
+pub fn expect_text(expected: &str, actual: &str) {
+    let caller = core::panic::Location::caller();
+    let position = Position { file: caller.file(), line: caller.line(), column: caller.column() };
+    assert_inline(position, expected, actual, true, Syntax::Function);
+}
+
+/// Compare or update a snapshot relative to the calling source file.
+#[track_caller]
+pub fn expect_file_at(rel_path: &str, actual: &str) {
+    let position = core::panic::Location::caller().file();
+    ExpectFile { path: PathBuf::from(rel_path), position }.assert_eq(actual);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Syntax {
+    Macro,
+    Function,
+}
+
+#[track_caller]
+fn assert_inline(position: Position, data: &str, actual: &str, indent: bool, syntax: Syntax) {
+    let expected = trimmed(data);
+    if expected == actual {
+        return;
+    }
+    if update_expect() {
+        eprintln!("\x1b[1m\x1b[92mupdating\x1b[0m: {position}");
+        update_inline(position, indent, syntax, actual);
+        return;
+    }
+    fail(position.to_string(), &expected, actual);
+}
+
 impl Expect {
     /// Passes when `actual` is the expected text; else fails the test with a diff, or under
     /// `UPDATE_EXPECT` rewrites the literal to `actual`.
     #[track_caller]
     pub fn assert_eq(&self, actual: &str) {
-        let trimmed = self.trimmed();
-        if trimmed == actual {
-            return;
-        }
-        if update_expect() {
-            eprintln!("\x1b[1m\x1b[92mupdating\x1b[0m: {}", self.position);
-            update_inline(self, actual);
-            return;
-        }
-        fail(self.position.to_string(), &trimmed, actual);
+        assert_inline(self.position, self.data, actual, self.indent, Syntax::Macro);
     }
 
     /// [`Expect::assert_eq`] of `actual`'s `{:#?}` form and a newline.
@@ -128,10 +156,6 @@ impl Expect {
     /// The literal as written, before any trimming.
     pub fn data(&self) -> &str {
         self.data
-    }
-
-    fn trimmed(&self) -> String {
-        trimmed(self.data)
     }
 }
 
@@ -256,11 +280,11 @@ struct FileRuntime {
     patchwork: Patchwork,
 }
 
-fn update_inline(expect: &Expect, actual: &str) {
+fn update_inline(position: Position, indent: bool, syntax: Syntax, actual: &str) {
     let mut files = FILES.lock();
-    let file = files.entry(expect.position.file).or_insert_with(|| {
-        let path = to_abs_ws_path(Path::new(expect.position.file))
-            .unwrap_or_else(|error| panic!("{}: {error}", expect.position));
+    let file = files.entry(position.file).or_insert_with(|| {
+        let path = to_abs_ws_path(Path::new(position.file))
+            .unwrap_or_else(|error| panic!("{position}: {error}"));
         let original_text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) => panic!("can't read {} to update it: {error}", path.display()),
@@ -268,18 +292,18 @@ fn update_inline(expect: &Expect, actual: &str) {
         let patchwork = Patchwork::new(original_text.clone());
         FileRuntime { path, original_text, patchwork }
     });
-    let loc = locate(&file.original_text, expect.position)
-        .unwrap_or_else(|error| panic!("{error} at {}", expect.position));
+    let loc = locate_inline(&file.original_text, position, syntax)
+        .unwrap_or_else(|error| panic!("{error} at {position}"));
     if actual.contains('\n') && trim_indent(&format!("\n{actual}")) != actual {
-        panic!("inline snapshot at {} would lose common indentation; use expect_file!", expect.position);
+        panic!("inline snapshot at {position} would lose common indentation; use expect_file_at");
     }
-    let patch = format_patch(expect.indent.then_some(loc.line_indent), actual);
+    let patch = format_inline(indent.then_some(loc.line_indent), actual, syntax);
     let mut next = Patchwork {
         text: file.patchwork.text.clone(),
         indels: file.patchwork.indels.clone(),
     };
     next.patch(loc.literal_range.clone(), &patch).unwrap_or_else(|error| {
-        panic!("cannot patch {:?} at {}: {error:?}", loc.literal_range, expect.position)
+        panic!("cannot patch {:?} at {position}: {error:?}", loc.literal_range)
     });
     publish(&file.path, next.as_str(), Some(file.patchwork.as_str()));
     file.patchwork = next;
@@ -315,7 +339,7 @@ fn fail(position: String, expected: &str, actual: &str) -> ! {
     panic::resume_unwind(Box::new(()))
 }
 
-/// Where a literal is in a source text, and the indent of the line the `expect!` is on.
+/// Where a literal is in a source text, and the indent of the line the call is on.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Location {
     pub line_indent: usize,
@@ -326,12 +350,14 @@ pub struct Location {
 /// The literal of the `expect!` at `position` in `file`, the text `position.file` had when the
 /// test was compiled. Returns a diagnostic if the source no longer matches.
 pub fn locate(file: &str, position: Position) -> Result<Location, &'static str> {
-    let mut target = None;
+    locate_inline(file, position, Syntax::Macro)
+}
+
+fn call_at(file: &str, position: Position) -> Result<(&str, usize), &'static str> {
     let mut line_start = 0;
     for (i, line) in file.split_inclusive('\n').enumerate() {
         if u32::try_from(i + 1) == Ok(position.line) {
-            // `column` is the first character of the call: past it, the `!`, blanks and the
-            // macro's delimiter is the argument.
+            // The column counts characters, while the patch range counts bytes.
             let Ok(column) = usize::try_from(position.column) else {
                 return Err("invalid column")
             };
@@ -342,43 +368,52 @@ pub fn locate(file: &str, position: Position) -> Result<Location, &'static str> 
             let Some(call) = file.get(line_start + offset..) else {
                 return Err("invalid column")
             };
-            let Some((name, rest)) = call.split_once('!') else {
-                return Err("no `expect!` call")
-            };
-            let name = name.trim_end();
-            let rest = rest.trim_start();
-            if !(name == "expect" || name.ends_with("::expect"))
-                || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ':'))
-            {
-                return Err("no expect macro")
-            }
-            let mut argument = rest.chars();
+            let indent = line.chars().take_while(|&it| it == ' ').count();
+            return Ok((call, indent));
+        }
+        line_start += line.len();
+    }
+    Err("position past the end of the file")
+}
+
+fn locate_inline(file: &str, position: Position, syntax: Syntax) -> Result<Location, &'static str> {
+    let (call, line_indent) = call_at(file, position)?;
+    let (name, delimiter) = match syntax {
+        Syntax::Macro => ("expect", '!'),
+        Syntax::Function => ("expect_text", '('),
+    };
+    let (path, rest) = call.split_once(delimiter).ok_or("missing snapshot call delimiter")?;
+    let path = path.trim_end();
+    if path.rsplit("::").next() != Some(name)
+        || !path.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ':'))
+    {
+        return Err("unexpected snapshot call");
+    }
+    let (literal, literal_len, closing, diagnostic) = match syntax {
+        Syntax::Function => {
+            let literal = rest.trim_start();
+            let len = find_str_lit_len(literal).ok_or("expect_text requires a literal to update")?;
+            (literal, len, ',', "expected a comma after the expect_text literal")
+        }
+        Syntax::Macro => {
+            let mut argument = rest.trim_start().chars();
             let closing = match argument.next() {
                 Some('[') => ']',
                 Some('(') => ')',
                 Some('{') => '}',
                 Some(_) | None => return Err("missing expect delimiter"),
             };
-            let indent = line.chars().take_while(|&it| it == ' ').count();
-            target = Some((argument.as_str().trim_start(), indent, closing));
-            break;
+            let literal = argument.as_str().trim_start();
+            let len = locate_end(literal).ok_or("no closing delimiter for the `expect!`")?;
+            (literal, len, closing, "wrong closing delimiter for the `expect!`")
         }
-        line_start += line.len();
+    };
+    let tail = literal.get(literal_len..).ok_or("invalid literal length")?;
+    if !tail.trim_start().starts_with(closing) {
+        return Err(diagnostic);
     }
-    let Some((lit_to_eof_trimmed, line_indent, closing)) = target else {
-        return Err("position past the end of the file")
-    };
-    let literal_start = file.len() - lit_to_eof_trimmed.len();
-    let Some(literal_len) = locate_end(lit_to_eof_trimmed) else {
-        return Err("no closing delimiter for the `expect!`")
-    };
-    let Some(rest) = lit_to_eof_trimmed.get(literal_len..) else {
-        return Err("invalid literal length")
-    };
-    if !rest.trim_start().starts_with(closing) {
-        return Err("wrong closing delimiter for the `expect!`")
-    }
-    Ok(Location { line_indent, literal_range: literal_start..file.len() - rest.len() })
+    let start = file.len() - literal.len();
+    Ok(Location { line_indent, literal_range: start..file.len() - tail.len() })
 }
 
 /// The length of the argument starting `arg_start_to_eof`: `[` literal `]`, a literal, or none.
@@ -536,6 +571,10 @@ fn lit_kind_for_patch(patch: &str) -> StrLitKind {
 /// `[r#"..."#]` with enough `#`; a text of more lines starts on a new line, each non-blank line
 /// indented `desired_indent + 4` and the closing quote at `desired_indent`.
 pub fn format_patch(desired_indent: Option<usize>, patch: &str) -> String {
+    format_inline(desired_indent, patch, Syntax::Macro)
+}
+
+fn format_inline(desired_indent: Option<usize>, patch: &str, syntax: Syntax) -> String {
     let kind = lit_kind_for_patch(patch);
     let is_multiline = patch.contains('\n');
     // Rust raw strings permit at most 255 hashes and normalize CRLF in source.
@@ -566,7 +605,10 @@ pub fn format_patch(desired_indent: Option<usize>, patch: &str) -> String {
                 .is_some_and(|len| buf.try_reserve_exact(len).is_ok())
         });
     if let StrLitKind::Raw(n) = kind {
-        buf.push_str("[r");
+        if syntax == Syntax::Macro {
+            buf.push('[');
+        }
+        buf.push('r');
         buf.extend((0..n).map(|_| '#'));
     }
     buf.push('"');
@@ -592,7 +634,9 @@ pub fn format_patch(desired_indent: Option<usize>, patch: &str) -> String {
     buf.push('"');
     if let StrLitKind::Raw(n) = kind {
         buf.extend((0..n).map(|_| '#'));
-        buf.push(']');
+        if syntax == Syntax::Macro {
+            buf.push(']');
+        }
     }
     buf
 }
@@ -645,8 +689,8 @@ mod tests {
     use blaze_sim::{Broke, Config, Tape};
 
     use super::{
-        Patchwork, Position, TOO_FEW_HASHES, format_patch, literal_text, locate, trim_indent,
-        trimmed,
+        Patchwork, Position, Syntax, TOO_FEW_HASHES, expect_text, format_inline, format_patch,
+        literal_text, locate, locate_inline, trim_indent, trimmed,
     };
 
     #[test]
@@ -712,6 +756,39 @@ mod tests {
     fn stale_snapshot_with_mismatched_delimiters_is_rejected() {
         let pos = Position { file: "t.rs", line: 1, column: 1 };
         assert_eq!(locate("expect![[\"old\"])", pos), Err("wrong closing delimiter for the `expect!`"));
+    }
+
+    #[test]
+    fn function_updates_replace_only_the_first_literal() -> Result<(), String> {
+        expect_text("\n    a\n      b\n  ", "a\n  b\n");
+        let file = "λ(); test_utils::expect_text(\n    r#\"old, text\"#, &render(a, b));";
+        let position = Position { file: "t.rs", line: 1, column: 6 };
+        let loc = locate_inline(file, position, Syntax::Function)?;
+        let actual = "one\n\"#two\n";
+        let patch = format_inline(Some(loc.line_indent), actual, Syntax::Function);
+        let mut work = Patchwork::new(file.to_owned());
+        work.patch(loc.literal_range, &patch).map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            work.as_str(),
+            "λ(); test_utils::expect_text(\n    r##\"\n    one\n    \"#two\n\"##, &render(a, b));"
+        );
+        let again = locate_inline(work.as_str(), position, Syntax::Function)?;
+        let literal = work.as_str().get(again.literal_range).ok_or("missing literal")?;
+        assert_eq!(literal_text(literal).map(trimmed).as_deref(), Some(actual));
+        Ok(())
+    }
+
+    #[test]
+    fn function_updates_reject_nonliteral_or_stale_calls() {
+        let pos = Position { file: "t.rs", line: 1, column: 1 };
+        for source in [
+            "expect_text(expected, actual)",
+            "expect_text(\"old\".trim(), actual)",
+            "expect_text([\"old\"], actual)",
+            "other(\"old\", actual)",
+        ] {
+            assert!(locate_inline(source, pos, Syntax::Function).is_err());
+        }
     }
 
     #[test]

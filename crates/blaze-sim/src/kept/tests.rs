@@ -335,7 +335,7 @@ fn a_line_of_the_other_primitives_version_is_refused_not_replayed() {
     println!("other primitives: 1 refused, 0 replayed; replayed anyway: case {}", replay.case);
 }
 
-/// The crate's own `sim-kept.tapes` is compiled in by `sim_kept!`, named by the crate, and every
+/// The crate's own `sim-kept.tapes` is compiled in, named by the crate, and every
 /// line in it is kept for a test that exists: this is blaze-sim's ONE `all_known` call, and its
 /// list is the crate's tests that call `check_kept` on the file (none yet: a line added for a
 /// test goes with that test's path in this list).
@@ -343,7 +343,7 @@ fn a_line_of_the_other_primitives_version_is_refused_not_replayed() {
 /// Prints: `blaze-sim keeps 0 lines`
 #[test]
 fn the_crates_kept_file_is_compiled_in_and_every_line_is_known() {
-    const KEPT: File = sim_kept!();
+    const KEPT: File = File::embedded(env!("CARGO_PKG_NAME"), include_str!("../../sim-kept.tapes"));
     assert_eq!(KEPT.krate, KRATE);
     all_known(KEPT, &[]).expect("all kept tests are known");
     assert_eq!(paths(KEPT).count(), 0);

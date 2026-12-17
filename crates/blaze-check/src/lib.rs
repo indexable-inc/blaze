@@ -69,3 +69,4 @@ pub use explore::search::{
     Found, PriorityBudget, Refused, Runs, SCHEDULE_LINE, SCHEDULE_VERSION, Searched, Strategy,
     priority_runs,
 };
+pub use thread::thread_local_slot;

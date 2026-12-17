@@ -14,8 +14,7 @@
 //!
 //! Not a blanket over `Any`: `Vec<T, Global>` is `Any` (draw.rs), so `impl<T: Any, A> AnyIn<A>
 //! for T` would overlap `impl AnyIn<A> for Vec<T, A>` at `A = Global`. The leaf types are
-//! listed; a type of a user's that draws with no allocator is made one with
-//! [`any_in_by_any!`](crate::any_in_by_any).
+//! listed explicitly. Allocator-free types can delegate to `<Self as crate::Any>::any(tape, label)`.
 
 use core::alloc::Allocator;
 
@@ -28,28 +27,113 @@ pub const LONGEST: usize = 16;
 /// A type drawn in the allocator `A`, which the caller hands: calm is its simplest value.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be drawn in the allocator `{A}`: it is not `blaze_sim::AnyIn<{A}>`",
-    note = "a type with no allocator in it that is `blaze_sim::Any` is made one with `blaze_sim::any_in_by_any!(Type);`; a type with lists in it implements `AnyIn<A>` by drawing each field with `AnyIn::any_in(tape, label, alloc.clone())`"
+    note = "implement `AnyIn<A>` using `<Self as blaze_sim::Any>::any(tape, label)` for allocator-free types or draw each field with `AnyIn::any_in(tape, label, alloc.clone())`"
 )]
 pub trait AnyIn<A: Allocator>: Sized {
     fn any_in(tape: &Tape, label: &'static str, alloc: A) -> Self;
 }
 
-/// `AnyIn<A>` for every `A`, for types that hold no allocator: drawn by their `Any`. For a
-/// user's type, at the crate that defines it: `blaze_sim::any_in_by_any!(Point, Side);`.
-#[macro_export]
-macro_rules! any_in_by_any {
-    ($($ty:ty),+ $(,)?) => {
-        $(
-            impl<A: ::core::alloc::Allocator> $crate::AnyIn<A> for $ty {
-                fn any_in(tape: &$crate::Tape, label: &'static str, _alloc: A) -> $ty {
-                    <$ty as $crate::Any>::any(tape, label)
-                }
-            }
-        )+
-    };
+impl<A: Allocator> AnyIn<A> for bool {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
 }
 
-any_in_by_any!(bool, char, u8, u16, u32, u64, usize, u128, i8, i16, i32, i64, isize, i128, f32, f64, ());
+impl<A: Allocator> AnyIn<A> for char {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
+}
+
+impl<A: Allocator> AnyIn<A> for u8 {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
+}
+
+impl<A: Allocator> AnyIn<A> for u16 {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
+}
+
+impl<A: Allocator> AnyIn<A> for u32 {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
+}
+
+impl<A: Allocator> AnyIn<A> for u64 {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
+}
+
+impl<A: Allocator> AnyIn<A> for usize {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
+}
+
+impl<A: Allocator> AnyIn<A> for u128 {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
+}
+
+impl<A: Allocator> AnyIn<A> for i8 {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
+}
+
+impl<A: Allocator> AnyIn<A> for i16 {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
+}
+
+impl<A: Allocator> AnyIn<A> for i32 {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
+}
+
+impl<A: Allocator> AnyIn<A> for i64 {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
+}
+
+impl<A: Allocator> AnyIn<A> for isize {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
+}
+
+impl<A: Allocator> AnyIn<A> for i128 {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
+}
+
+impl<A: Allocator> AnyIn<A> for f32 {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
+}
+
+impl<A: Allocator> AnyIn<A> for f64 {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
+}
+
+impl<A: Allocator> AnyIn<A> for () {
+    fn any_in(tape: &Tape, label: &'static str, _alloc: A) -> Self {
+        <Self as crate::Any>::any(tape, label)
+    }
+}
 
 /// Tuples: each element in order, each handed its own copy of the allocator.
 impl<Al: Allocator + Clone, A: AnyIn<Al>> AnyIn<Al> for (A,) {

@@ -162,7 +162,7 @@ notes:
   [4] killed after the second write
 replay: BLAZE_SIM_TAPE='3 0*2 1 0*2 2'   (the case as found: BLAZE_SIM_SEED=41)
 blaze-sim keep: queue_keeps_messages v{} 3 0*2 1 0*2 2  # ????-??-?? the queue lost a message
-  add it to sim-kept.tapes beside the Cargo.toml of the crate holding {}, with today's date for ????-??-??, and replay it first with `blaze_sim::check_kept(config, blaze_sim::sim_kept!(), body)`",
+  add it to sim-kept.tapes beside the Cargo.toml of the crate holding {}, with today's date for ????-??-??, and pass the file from `blaze_sim::kept::File::embedded` to `blaze_sim::check_kept(config, kept, body)`",
         crate::kept::PRIMITIVES,
         at.file()
     );

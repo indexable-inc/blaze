@@ -71,8 +71,8 @@ pub mod check;
 // `#[macro_use]` on the three modules that define D165's exported macros (`plants!`, `kind_test!`,
 // `points!`): the crate's own tests (`mod tests`, declared after them) name the macros by textual
 // scope, since `crate::plants!` is refused inside the defining crate
-// (`macro_expanded_macro_exports_accessed_by_absolute_paths`; kept.rs records the same for
-// `sim_kept!`). Other crates name them as `blaze_sim::plants!`.
+// (`macro_expanded_macro_exports_accessed_by_absolute_paths`).
+// Other crates name them as `blaze_sim::plants!`.
 #[macro_use]
 pub mod control;
 pub mod differ;
@@ -102,6 +102,9 @@ pub mod text;
 mod tests;
 
 pub use check::{Outcome, check, check_given, search};
+/// Run a property in a plain `#[test]` using the same configuration and caller location as `check`.
+/// Name the test `kind_simulation` inside a module named after the property for tier selection.
+pub use check::check as check_prop;
 pub use kept::check_kept;
 pub use control::{
     ControlsFailed, Expect, MOST_PLANTS, NoPlant, Plant, Planted, Plants, Refusal, control,

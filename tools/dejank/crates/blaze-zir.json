@@ -1,9 +1,9 @@
 {
   "crate": "blaze-zir",
-  "lane": "H495",
+  "lane": "H506",
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
-    "src/lib.rs byte_enum! and src/record.rs columns! are local macro_rules! definitions. They share wire tags and column order across encoding and decoding. The wire schema also uses blaze_format::record!.",
+    "src/record.rs declares the wire schema with blaze_format::record!.",
     "src/scratch.rs implements core::ops::Deref and DerefMut for Guarded.",
     "src/lib.rs imports std for tests. src/tests.rs walks the source corpus with std::env and std::fs. src/tests.rs and src/body/feed.rs use std formatting."
   ],
@@ -296,6 +296,16 @@
         "crates/blaze-zir/tests/split.rs",
         "crates/blaze-zir/tests/zir_dst.rs"
       ]
+    },
+    {
+      "lane": "H506",
+      "severity": "P2",
+      "summary": "Remove byte_enum! and columns!, the last two local macro_rules! definitions.",
+      "mechanism": "Declare ZirTag and ItemKind with explicit byte conversions. Plan every column and root displacement before writing, preserving the UNFITZIR overflow marker and embedded buffer alignment.",
+      "files": [
+        "crates/blaze-zir/src/lib.rs",
+        "crates/blaze-zir/src/record.rs"
+      ]
     }
   ],
   "open": [
@@ -343,6 +353,7 @@
     "notes": "Canonical ZIR outline, digest, comptime expansion, and body lowering crate; zero open P0/P1 findings after Wave-2 (H31 #3901, H68 #3937)."
   },
   "conclusions": [
+    "H506 static review covered all 73 tag values and 32 ordinary columns plus the embedded surface record and names. Remaining macro_rules! text in src and tests is documentation or fixture input. No compilation or tests ran.",
     "H495 static audit and refactor only (Horde mode; no local builds, checks, or tests). Fixed 8 soundness bugs across match/guard recovery, match wire decoding, feed validation, metatype qualifiers/shadowing, truncated nested fn recovery, expansion origin hygiene, and f-string depth classification; added 17 unit tests; eliminated all .unwrap()/.expect() across crates/blaze-zir/{src,tests}/** (0 remaining). Review Part 2 extended the closure shadowing fixture, preserved simulator errors as Broke and used Debug for outline error details. Existing edition_2026_11_blockers (byte_enum!/columns! macro_rules!, Guarded Deref, test std usage) remain unchanged.",
     "H458 static audit/refactor only. No local builds, checks or tests ran. Reviewed #4290 across the workspace. No callers use the removed inst_flags::EXTENSION or match file_items::TokensRefused externally. blaze-scope still accepts TokenColumns results. BodyCx forwards the correct ExpandCx::blaze_edition signature, but blaze-ladder front2/body_host.rs still inherits the trait default None. The host is outside this lane. Remaining numeric cast spellings are parser inputs.",
     "H2 closed the Wave-1 ZIR/parser/lex seam P0s across body, comptime_item_for, fingerprint, header, and syntax (#3869).",

@@ -278,10 +278,20 @@ pub fn available_parallelism() -> io::Result<NonZero<usize>> {
     }
 }
 
-/// `std::thread::LocalKey`, made by [`thread_local!`](crate::thread_local).
+/// A thread-local key made by [`thread_local_slot`] or [`thread_local!`](crate::thread_local).
 pub struct LocalKey<T: 'static> {
     std: &'static std::thread::LocalKey<T>,
     init: fn() -> T,
+}
+
+/// Pair a native key with the same initializer for each model thread.
+/// Store the result in a distinct `static` per key. Its address identifies
+/// the slot in a model, while accesses outside a model use `std_key` directly.
+pub const fn thread_local_slot<T: 'static>(
+    std_key: &'static std::thread::LocalKey<T>,
+    init: fn() -> T,
+) -> LocalKey<T> {
+    LocalKey { std: std_key, init }
 }
 
 /// `std::thread::AccessError` (whose constructor is `std`'s own).
@@ -304,11 +314,6 @@ enum Local<T, V> {
 }
 
 impl<T: 'static> LocalKey<T> {
-    #[doc(hidden)]
-    pub const fn __new(std: &'static std::thread::LocalKey<T>, init: fn() -> T) -> LocalKey<T> {
-        LocalKey { std, init }
-    }
-
     /// The running model thread's value, made on its first use.
     fn local<V>(&'static self, input: V, init: impl FnOnce(V) -> T) -> Local<T, V> {
         let key = core::ptr::from_ref(self).addr();
@@ -456,33 +461,19 @@ impl<T: 'static> fmt::Debug for LocalKey<T> {
 #[macro_export]
 macro_rules! thread_local {
     () => {};
-    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $($init:tt)* }; $($rest:tt)*) => {
-        $crate::__thread_local_inner!($(#[$attr])* $vis $name, $t, { $($init)* });
-        $crate::thread_local!($($rest)*);
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $($init:tt)* } $(; $($rest:tt)*)?) => {
+        $crate::thread_local!($(#[$attr])* $vis static $name: $t = { $($init)* });
+        $($crate::thread_local!($($rest)*);)?
     };
-    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = const { $($init:tt)* }) => {
-        $crate::__thread_local_inner!($(#[$attr])* $vis $name, $t, { $($init)* });
-    };
-    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr; $($rest:tt)*) => {
-        $crate::__thread_local_inner!($(#[$attr])* $vis $name, $t, $init);
-        $crate::thread_local!($($rest)*);
-    };
-    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr) => {
-        $crate::__thread_local_inner!($(#[$attr])* $vis $name, $t, $init);
-    };
-}
-
-#[doc(hidden)]
-#[macro_export]
-macro_rules! __thread_local_inner {
-    ($(#[$attr:meta])* $vis:vis $name:ident, $t:ty, $init:expr) => {
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $t:ty = $init:expr $(; $($rest:tt)*)?) => {
         $(#[$attr])*
         $vis static $name: $crate::thread::LocalKey<$t> = {
             ::std::thread_local!(static STD: $t = $init);
             fn init() -> $t {
                 $init
             }
-            $crate::thread::LocalKey::__new(&STD, init)
+            $crate::thread_local_slot(&STD, init)
         };
+        $($crate::thread_local!($($rest)*);)?
     };
 }

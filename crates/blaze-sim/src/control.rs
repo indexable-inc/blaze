@@ -680,6 +680,6 @@ pub(crate) fn control_judged<P: Copy + Debug, A: Allocator>(
 
 // Declared after `plants!` so the tests name it by textual scope: `crate::plants!` is refused
 // inside the crate ("macro-expanded `macro_export` macros ... cannot be referred to by absolute
-// paths"), as kept.rs records for `sim_kept!`.
+// paths").
 #[cfg(test)]
 mod tests;
