@@ -510,7 +510,9 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
             let Some(entry) = slot_index(slot_idx).and_then(|i| self.slots.get_mut(i)) else {
                 return Err(HandleError::InvalidSlot { slot: slot_idx });
             };
-            debug_assert!(matches!(entry.state, SlotState::Vacant));
+            if !matches!(entry.state, SlotState::Vacant) {
+                return Err(HandleError::InvalidSlot { slot: slot_idx });
+            }
             entry.state = SlotState::Live { owner, value };
             self.live_count += 1;
             if self.plant.has(HandleTablePlant::ReclaimStaleSlotWithoutOwnerCheck) {

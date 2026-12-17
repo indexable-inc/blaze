@@ -167,7 +167,7 @@ impl<'a> Lower<'_, '_, 'a> {
                 if actual.len() != usize::from(args_len) || actual.len() != expected {
                     return Err(VerifyError::InvalidSpecDef { func }.into());
                 }
-                let mut args = Scratch::with_capacity(expected);
+                let mut args = Scratch::with_capacity(expected.min(4096));
                 for &arg in actual {
                     args.push(self.expr(arg, child)?);
                 }
@@ -335,7 +335,7 @@ pub fn prove_verify_pred_bv_lrat<'id, 'a>(
                     format_args!("Unfolding {name} exhausted fuel {fuel:?}"), alloc,
                 );
             }
-            let mut signed = with alloc = alloc { Scratch::with_capacity(ce.bv_values.len()) };
+            let mut signed = with alloc = alloc { Scratch::with_capacity(ce.bv_values.len().min(4096)) };
             with alloc = alloc {
                 for _ in ce.bv_values.as_slice() {
                     signed.push(width.signed);

@@ -250,7 +250,7 @@ struct SearchFrame<State> {
     linearized: OpMask,
     min_ret: usize,
     next_idx: usize,
-    chosen_op: Option<usize>,
+    chosen_op: Option<OpId>,
 }
 
 #[blaze::linear]
@@ -269,13 +269,10 @@ fn parse_history<Arg: Copy, Ret: Copy>(
     );
     let mut completed = OpMask::EMPTY;
 
-    let mut pos = 0usize;
-    while pos < history.len() {
-        match history[pos] {
+    for (pos, &event) in history.iter().enumerate() {
+        match event {
             HistoryEvent::Invoke { op_id, thread, arg } => {
-                let mut i = 0usize;
-                while i < ops.len() {
-                    let existing = ops.as_slice()[i];
+                for existing in ops.as_slice() {
                     if existing.op_id == op_id {
                         return Err(HistoryError::DuplicateInvoke { op_id });
                     }
@@ -286,7 +283,6 @@ fn parse_history<Arg: Copy, Ret: Copy>(
                             new_op: op_id,
                         });
                     }
-                    i += 1;
                 }
                 if ops.len() >= MAX_OPS {
                     return Err(HistoryError::TooManyOps { count: ops.len() + 1, max: MAX_OPS });
@@ -304,27 +300,19 @@ fn parse_history<Arg: Copy, Ret: Copy>(
                 .map_err(|_| HistoryError::AllocFailure)?;
             }
             HistoryEvent::Return { op_id, result } => {
-                let mut found: Option<usize> = None;
-                let mut i = 0usize;
-                while i < ops.len() {
-                    if ops.as_slice()[i].op_id == op_id {
-                        found = Some(i);
-                        break;
-                    }
-                    i += 1;
-                }
-                let Some(idx) = found else {
+                let Some((idx, op)) = ops.as_mut_slice().iter_mut().enumerate()
+                    .find(|(_, op)| op.op_id == op_id)
+                else {
                     return Err(HistoryError::ReturnWithoutInvoke { op_id });
                 };
-                if ops.as_slice()[idx].return_pos.is_some() {
+                if op.return_pos.is_some() {
                     return Err(HistoryError::DuplicateReturn { op_id });
                 }
-                ops.as_mut_slice()[idx].return_pos = Some(pos);
-                ops.as_mut_slice()[idx].ret = Some(result);
+                op.return_pos = Some(pos);
+                op.ret = Some(result);
                 completed.insert(idx);
             }
         }
-        pos += 1;
     }
 
     Ok((LinearGuard::dismiss(ops), completed))
@@ -336,16 +324,14 @@ fn compute_min_unlinearized_return<Arg, Ret>(
     linearized: OpMask,
 ) -> usize {
     let mut min_ret = usize::MAX;
-    let mut i = 0usize;
-    while i < ops.len() {
+    for (i, op) in ops.iter().enumerate() {
         if active.contains(i) && !linearized.contains(i) {
-            if let Some(rpos) = ops[i].return_pos {
+            if let Some(rpos) = op.return_pos {
                 if rpos < min_ret {
                     min_ret = rpos;
                 }
             }
         }
-        i += 1;
     }
     min_ret
 }
@@ -388,20 +374,14 @@ fn solve_wing_gong<S: SequentialSpec>(
 
     let mut steps = 0u64;
 
-    while !stack.is_empty() {
-        let top = stack.len() - 1;
-        let linearized = stack.as_slice()[top].linearized;
-        let min_ret = stack.as_slice()[top].min_ret;
-        let mut idx = stack.as_slice()[top].next_idx;
-
+    while let Some(frame) = stack.as_mut_slice().last_mut() {
+        let linearized = frame.linearized;
+        let min_ret = frame.min_ret;
         let mut pushed_child = false;
-        while idx < ops.len() {
-            let cur_idx = idx;
-            idx += 1;
+        for (cur_idx, op) in ops.iter().enumerate().skip(frame.next_idx) {
             if !active.contains(cur_idx) || linearized.contains(cur_idx) {
                 continue;
             }
-            let op = ops[cur_idx];
             // Wing-Gong minimality: `op` has no unlinearized real-time predecessor iff its
             // invocation precedes the earliest return among all unlinearized completed ops.
             if op.invoke_pos >= min_ret {
@@ -413,9 +393,7 @@ fn solve_wing_gong<S: SequentialSpec>(
             }
             steps += 1;
 
-            let Some((next_state, expected_ret)) =
-                spec.apply(&stack.as_slice()[top].state, op.arg)
-            else {
+            let Some((next_state, expected_ret)) = spec.apply(&frame.state, op.arg) else {
                 continue;
             };
             if let Some(observed_ret) = op.ret {
@@ -434,14 +412,10 @@ fn solve_wing_gong<S: SequentialSpec>(
                         .map_err(|_| HistoryError::AllocFailure)?,
                     move |v: CompactVec<OpId>| v.drop_with(alloc),
                 );
-                let mut f = 1usize;
-                while f < stack.len() {
-                    if let Some(op_i) = stack.as_slice()[f].chosen_op {
-                        order
-                            .try_push(ops[op_i].op_id)
-                            .map_err(|_| HistoryError::AllocFailure)?;
+                for ancestor in stack.as_slice() {
+                    if let Some(id) = ancestor.chosen_op {
+                        order.try_push(id).map_err(|_| HistoryError::AllocFailure)?;
                     }
-                    f += 1;
                 }
                 order
                     .try_push(op.op_id)
@@ -454,17 +428,9 @@ fn solve_wing_gong<S: SequentialSpec>(
             }
 
             // Memoize `(next_linearized, next_state)` to collapse redundant diamonds.
-            let mut already_seen = false;
-            let mut v_i = 0usize;
-            while v_i < visited.len() {
-                let entry = &visited.as_slice()[v_i];
-                if entry.0 == next_linearized && entry.1 == next_state {
-                    already_seen = true;
-                    break;
-                }
-                v_i += 1;
-            }
-            if already_seen {
+            if visited.as_slice().iter().any(|entry| {
+                entry.0 == next_linearized && entry.1 == next_state
+            }) {
                 continue;
             }
             if visited.len() < max_visited {
@@ -474,7 +440,7 @@ fn solve_wing_gong<S: SequentialSpec>(
             }
 
             let next_min_ret = compute_min_unlinearized_return(ops, active, next_linearized);
-            stack.as_mut_slice()[top].next_idx = idx;
+            frame.next_idx = cur_idx + 1;
             stack
                 .try_push(
                     SearchFrame {
@@ -482,7 +448,7 @@ fn solve_wing_gong<S: SequentialSpec>(
                         linearized: next_linearized,
                         min_ret: next_min_ret,
                         next_idx: 0,
-                        chosen_op: Some(cur_idx),
+                        chosen_op: Some(op.op_id),
                     },
                 )
                 .map_err(|_| HistoryError::AllocFailure)?;
@@ -580,14 +546,12 @@ pub fn check_linearizability<S: SequentialSpec>(
                 CompactVec::new(),
                 move |v: CompactVec<OpId>| v.drop_with(alloc),
             );
-            let mut k = 0usize;
-            while k < ops.len() {
+            for (k, op) in ops.as_slice().iter().enumerate() {
                 if minimal.contains(k) {
                     minimal_ops
-                        .try_push(ops.as_slice()[k].op_id)
+                        .try_push(op.op_id)
                         .map_err(|_| HistoryError::AllocFailure)?;
                 }
-                k += 1;
             }
 
             Ok(LinearizabilityOutcome::NonLinearizable(NonLinearizableWitness {
@@ -617,28 +581,19 @@ pub fn verify_linearization_proof<S: SequentialSpec>(
     let mut state = spec.initial_state();
     let mut order_pos = [usize::MAX; MAX_OPS];
 
-    let mut step = 0usize;
-    while step < order.len() {
-        let op_id = order[step];
-        let mut found: Option<usize> = None;
-        let mut i = 0usize;
-        while i < ops.len() {
-            if ops.as_slice()[i].op_id == op_id {
-                found = Some(i);
-                break;
-            }
-            i += 1;
-        }
-        let Some(idx) = found else {
+    for (step, &op_id) in order.iter().enumerate() {
+        let Some((idx, (op, position))) = ops.as_slice().iter()
+            .zip(order_pos.iter_mut())
+            .enumerate()
+            .find(|(_, (op, _))| op.op_id == op_id)
+        else {
             return Err(ProofCheckError::UnknownOp { op_id });
         };
         if seen.contains(idx) {
             return Err(ProofCheckError::DuplicateOp { op_id });
         }
         seen.insert(idx);
-        order_pos[idx] = step;
-
-        let op = ops.as_slice()[idx];
+        *position = step;
         let Some((next_state, expected_ret)) = spec.apply(&state, op.arg) else {
             return Err(ProofCheckError::SpecRejected { op_id });
         };
@@ -648,38 +603,27 @@ pub fn verify_linearization_proof<S: SequentialSpec>(
             }
         }
         state = next_state;
-        step += 1;
     }
 
     // Verify all completed operations were linearized.
-    let mut i = 0usize;
-    while i < ops.len() {
+    for (i, op) in ops.as_slice().iter().enumerate() {
         if completed.contains(i) && !seen.contains(i) {
-            return Err(ProofCheckError::MissingCompletedOp { op_id: ops.as_slice()[i].op_id });
+            return Err(ProofCheckError::MissingCompletedOp { op_id: op.op_id });
         }
-        i += 1;
     }
 
-    // Verify real-time precedence: if `a` returned before `b` invoked, `a` must appear before `b`.
-    let mut a = 0usize;
-    while a < ops.len() {
-        if let Some(ret_a) = ops.as_slice()[a].return_pos {
-            let pos_a = order_pos[a];
-            let mut b = 0usize;
-            while b < ops.len() {
-                if seen.contains(b) && ret_a < ops.as_slice()[b].invoke_pos {
-                    let pos_b = order_pos[b];
-                    if pos_a >= pos_b {
-                        return Err(ProofCheckError::RealTimeOrderViolated {
-                            earlier: ops.as_slice()[a].op_id,
-                            later: ops.as_slice()[b].op_id,
-                        });
-                    }
+    // A completed operation must precede every later invocation included in the proof.
+    for (a, &pos_a) in ops.as_slice().iter().zip(order_pos.iter()) {
+        if let Some(ret_a) = a.return_pos {
+            for (i, (b, &pos_b)) in ops.as_slice().iter().zip(order_pos.iter()).enumerate() {
+                if seen.contains(i) && ret_a < b.invoke_pos && pos_a >= pos_b {
+                    return Err(ProofCheckError::RealTimeOrderViolated {
+                        earlier: a.op_id,
+                        later: b.op_id,
+                    });
                 }
-                b += 1;
             }
         }
-        a += 1;
     }
 
     Ok(())

@@ -337,15 +337,13 @@ pub(crate) enum Plant {
 }
 
 /// Which part of the phase the next case belongs to.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Stage {
     /// Replaying the loaded corpus's tape `index`, oldest first.
     Replay { index: u32 },
     /// Fresh and mutated cases.
     Guide,
-    /// Shrinking a failure: `Guided::shrink` decides.
-    Shrink,
-    Done,
+    Shrink(Search),
+    Done(Verdict),
 }
 
 /// The mutation a case applies to a corpus tape.
@@ -377,7 +375,9 @@ pub struct Guided<'m> {
     config: GuidedConfig,
     layout: Layout,
     /// The caller's: the corpus's slots, the coverage seen, the proposed tape.
-    memory: &'m mut [u64],
+    corpus: &'m mut [u64],
+    seen: &'m mut [u64],
+    scratch: &'m mut [u64],
     rng: SplitMix64,
     /// Tapes the corpus holds, at most `corpus_tapes`.
     kept: u32,
@@ -394,9 +394,6 @@ pub struct Guided<'m> {
     discarded: u32,
     choices: u64,
     drew: bool,
-    /// The shrink of the first failure, from `Stage::Shrink` on.
-    shrink: Option<Search>,
-    verdict: Option<Verdict>,
     #[cfg(test)]
     plant: Plant,
 }
@@ -409,15 +406,21 @@ impl<'m> Guided<'m> {
     #[blaze::nonblocking]
     pub fn new(config: GuidedConfig, memory: &'m mut [u64]) -> Result<Guided<'m>, GuidedError> {
         let layout = Layout::of(&config)?;
+        let has = memory.len();
         let Some(used) = memory.get_mut(..layout.total) else {
-            return Err(GuidedError::Memory { needs: layout.total, has: memory.len() });
+            return Err(GuidedError::Memory { needs: layout.total, has });
         };
         used.fill(0);
+        // Layout::of checked both offsets and used has exactly layout.total words.
+        let (slots, scratch) = used.split_at_mut(layout.scratch_at);
+        let (corpus, seen) = slots.split_at_mut(layout.seen_at);
         let rng = SplitMix64::new(config.seed);
         let mut guided = Guided {
             config,
             layout,
-            memory,
+            corpus,
+            seen,
+            scratch,
             rng,
             kept: 0,
             oldest: 0,
@@ -430,8 +433,6 @@ impl<'m> Guided<'m> {
             discarded: 0,
             choices: 0,
             drew: false,
-            shrink: None,
-            verdict: None,
             #[cfg(test)]
             plant: Plant::None,
         };
@@ -453,7 +454,7 @@ impl<'m> Guided<'m> {
     ) -> Result<Guided<'m>, GuidedError> {
         let mut guided = Guided::new(config, memory)?;
         guided.load(bytes).map_err(GuidedError::Corpus)?;
-        if guided.kept > 0 && guided.stage == Stage::Guide {
+        if guided.kept > 0 && matches!(guided.stage, Stage::Guide) {
             guided.stage = Stage::Replay { index: 0 };
         }
         Ok(guided)
@@ -503,34 +504,27 @@ impl<'m> Guided<'m> {
     #[blaze::pure]
     #[blaze::nonblocking]
     pub fn next(&mut self) -> Next<'_> {
-        match self.stage {
-            Stage::Shrink => {
-                let next = self
-                    .shrink
-                    .as_mut()
-                    .expect("a guided phase that shrinks holds its search")
-                    .next();
+        if !self.ready && matches!(self.stage, Stage::Replay { .. } | Stage::Guide) {
+            if self.prepare().is_none() {
+                self.fail("blaze-sim: guided proposal exceeds its workspace");
+            } else {
+                self.ready = true;
+            }
+        }
+        match &mut self.stage {
+            Stage::Shrink(search) => {
+                let next = search.next();
                 self.ready = matches!(&next, Next::Run(_));
-                return next;
+                next
             }
-            Stage::Done => {
-                return Next::Done(
-                    self.verdict.as_ref().expect("a done guided phase holds its verdict"),
-                );
-            }
-            Stage::Replay { .. } | Stage::Guide => {}
+            Stage::Done(verdict) => Next::Done(verdict),
+            Stage::Replay { .. } | Stage::Guide => Next::Run(Proposal {
+                #[cfg(test)]
+                phase: Phase::Generate,
+                prefix: self.scratch.get(..self.len).unwrap_or_default(),
+                tail: self.tail.clone(),
+            }),
         }
-        if !self.ready {
-            self.prepare();
-            self.ready = true;
-        }
-        let at = self.layout.scratch_at;
-        Next::Run(Proposal {
-            #[cfg(test)]
-            phase: Phase::Generate,
-            prefix: &self.memory[at..at + self.len],
-            tail: self.tail.clone(),
-        })
     }
 
     /// What the case `next` proposed drew, how it ended, and what it covered (`coverage_words`
@@ -543,9 +537,8 @@ impl<'m> Guided<'m> {
         ended: Ended,
         coverage: &[u64],
     ) -> Result<(), GuidedError> {
-        match self.stage {
-            Stage::Shrink => {
-                let search = self.shrink.as_mut().ok_or(GuidedError::NotProposed)?;
+        match &mut self.stage {
+            Stage::Shrink(search) => {
                 if search.is_done() {
                     return Err(GuidedError::RanWhenDone);
                 }
@@ -556,7 +549,7 @@ impl<'m> Guided<'m> {
                 search.ran(record, ended);
                 return Ok(());
             }
-            Stage::Done => return Err(GuidedError::RanWhenDone),
+            Stage::Done(_) => return Err(GuidedError::RanWhenDone),
             Stage::Replay { .. } | Stage::Guide => {}
         }
         let expected = self.config.coverage_words;
@@ -566,23 +559,25 @@ impl<'m> Guided<'m> {
         if !self.ready {
             return Err(GuidedError::NotProposed);
         }
-        ended.check_record(record, self.config.most_choices);
-        let start = self.layout.scratch_at;
-        record.check_prefix(&self.memory[start..start + self.len]);
+        let prefix = self.scratch.get(..self.len).ok_or(GuidedError::NotProposed)?;
+        if let Err(message) = ended.check_record(record, self.config.most_choices)
+            .and_then(|()| record.check_prefix(prefix))
+        {
+            self.fail(message);
+            return Ok(());
+        }
         // Refuse an unrepresentable discovery before committing coverage or
         // advancing the corpus. A truncated prefix can reach different code.
         let cap = self.config.tape_choices;
         if record.choices.len() > words(cap) && !matches!(&ended, Ended::Failed(_)) {
-            let novel = coverage.iter().enumerate().any(|(i, &bits)| {
-                bits & !self.memory[self.layout.seen_at + i] != 0
-            });
+            let novel = coverage.iter().zip(self.seen.iter()).any(|(&bits, &seen)| bits & !seen != 0);
             if novel || matches!(self.stage, Stage::Replay { .. }) {
                 let len = record.choices.iter().rposition(|c| c.value != 0).map_or(0, |i| i + 1);
                 if len > words(cap) {
                     let tape = match self.stage {
                         Stage::Replay { index } => index,
                         Stage::Guide => self.kept.min(self.config.corpus_tapes - 1),
-                        Stage::Shrink | Stage::Done => unreachable!("only corpus cases are kept"),
+                        Stage::Shrink(_) | Stage::Done(_) => return Err(GuidedError::NotProposed),
                     };
                     return Err(GuidedError::Corpus(CorpusError::TapeTooLong {
                         tape, len: count_of(len), cap,
@@ -594,12 +589,11 @@ impl<'m> Guided<'m> {
         self.ran += 1;
         // Mutations may change the draw shape. A stored corpus replay must fit exactly.
         if matches!(self.stage, Stage::Replay { .. }) && (record.clamped != 0 || record.unused != 0) {
-            self.verdict = Some(Verdict::Misfit {
+            self.stage = Stage::Done(Verdict::Misfit {
                 clamped: record.clamped,
                 unused: record.unused,
                 ended,
             });
-            self.stage = Stage::Done;
             return Ok(());
         }
         self.choices += count_of(record.choices.len());
@@ -609,8 +603,7 @@ impl<'m> Guided<'m> {
                 let config = Config::cases(self.ran)
                     .shrink_runs(self.config.shrink_runs)
                     .most_choices(self.config.most_choices);
-                self.shrink = Some(Search::after_failure(config, record, failure, self.ran));
-                self.stage = Stage::Shrink;
+                self.stage = Stage::Shrink(Search::after_failure(config, record, failure, self.ran));
                 return Ok(());
             }
             Ended::Passed => self.passed += 1,
@@ -620,7 +613,10 @@ impl<'m> Guided<'m> {
         match self.stage {
             Stage::Replay { index } => {
                 let base = self.slot(index);
-                self.write_tape(base, record);
+                if let Err(message) = self.write_tape(base, record) {
+                    self.fail(message);
+                    return Ok(());
+                }
                 let next = index + 1;
                 self.stage = if next < self.kept { Stage::Replay { index: next } } else { Stage::Guide };
             }
@@ -630,10 +626,13 @@ impl<'m> Guided<'m> {
                 #[cfg(not(test))]
                 let keep = new;
                 if keep {
-                    self.keep(record);
+                    if let Err(message) = self.keep(record) {
+                        self.fail(message);
+                        return Ok(());
+                    }
                 }
             }
-            Stage::Shrink | Stage::Done => {}
+            Stage::Shrink(_) | Stage::Done(_) => {}
         }
         if self.ran == self.config.cases {
             self.finish();
@@ -666,14 +665,16 @@ impl<'m> Guided<'m> {
             return Err(CorpusError::Short { needs, has: out.len() });
         }
         let mut at = 0;
-        put(out, &mut at, CORPUS_FORM);
-        put(out, &mut at, u64::from(self.kept));
+        put(out, &mut at, CORPUS_FORM)?;
+        put(out, &mut at, u64::from(self.kept))?;
         for index in 0..self.kept {
             let base = self.slot(index);
             let len = self.len_at(base);
-            put(out, &mut at, count_of(len));
+            put(out, &mut at, count_of(len))?;
             for choice in 0..len {
-                put(out, &mut at, self.memory[base + 1 + 2 * choice]);
+                let value = self.corpus.get(base + 1 + 2 * choice)
+                    .ok_or(CorpusError::Cut { at, len: needs })?;
+                put(out, &mut at, *value)?;
             }
         }
         Ok(at)
@@ -704,10 +705,15 @@ impl<'m> Guided<'m> {
             };
             let base = self.layout.slot_words * words(tape);
             let len = words(len);
-            self.memory[base] = count_of(len);
-            for choice in 0..len {
-                self.memory[base + 1 + 2 * choice] = reader.take()?;
-                self.memory[base + 2 + 2 * choice] = u64::MAX;
+            let slot = self.corpus.get_mut(base..base + 1 + 2 * len)
+                .and_then(|slot| slot.split_first_mut())
+                .ok_or(CorpusError::TapeTooLong { tape, len: count_of(len), cap: most })?;
+            *slot.0 = count_of(len);
+            for pair in slot.1.chunks_exact_mut(2) {
+                if let [value, bound] = pair {
+                    *value = reader.take()?;
+                    *bound = u64::MAX;
+                }
             }
         }
         if reader.at != bytes.len() {
@@ -719,10 +725,10 @@ impl<'m> Guided<'m> {
     }
 
     /// Puts the next case in the scratch words and `tail`.
-    fn prepare(&mut self) {
+    fn prepare(&mut self) -> Option<()> {
         match self.stage {
             Stage::Replay { index } => {
-                self.len = self.copy_to_scratch(self.slot(index));
+                self.len = self.copy_to_scratch(self.slot(index))?;
                 self.tail = Tail::Calm;
             }
             Stage::Guide => {
@@ -730,33 +736,33 @@ impl<'m> Guided<'m> {
                     self.len = 0;
                     self.tail = Tail::Seeded(SplitMix64::new(self.rng.next_u64()));
                 } else {
-                    self.mutate();
+                    self.mutate()?;
                 }
             }
-            Stage::Shrink | Stage::Done => {}
+            Stage::Shrink(_) | Stage::Done(_) => {}
         }
+        self.scratch.get(..self.len).map(|_| ())
     }
 
     /// A mutation of a corpus tape into the scratch words, on a seeded tail.
-    fn mutate(&mut self) {
+    fn mutate(&mut self) -> Option<()> {
         let kept = self.kept;
         let pick = if self.rng.coin() { kept - 1 } else { below(&mut self.rng, kept) };
         let base = self.slot(pick);
-        let len = self.copy_to_scratch(base);
+        let len = self.copy_to_scratch(base)?;
         if len == 0 {
             // A calm tape: nothing to change but what follows it.
             self.len = 0;
             self.tail = Tail::Seeded(SplitMix64::new(self.rng.next_u64()));
-            return;
+            return Some(());
         }
         let at = if self.rng.coin() { len - 1 } else { self.rng.index(len) };
-        let scratch = self.layout.scratch_at;
-        let value = self.memory[scratch + at];
-        let most = self.memory[base + 2 + 2 * at];
+        let value = *self.scratch.get(at)?;
+        let most = *self.corpus.get(base + 2 + 2 * at)?;
         let mut new_len = len;
         match Mutation::of(self.rng.below(WEIGHTS)) {
             Mutation::Set => {
-                self.memory[scratch + at] = match most.checked_add(1) {
+                *self.scratch.get_mut(at)? = match most.checked_add(1) {
                     Some(bound) => self.rng.below(bound),
                     None => self.rng.next_u64(),
                 };
@@ -767,70 +773,74 @@ impl<'m> Guided<'m> {
                 let other = self.slot(other_pick);
                 let other_len = self.len_at(other);
                 for choice in at..other_len {
-                    self.memory[scratch + choice] = self.memory[other + 1 + 2 * choice];
+                    *self.scratch.get_mut(choice)? = *self.corpus.get(other + 1 + 2 * choice)?;
                 }
                 new_len = at.max(other_len);
             }
             Mutation::Raise => {
                 let step = 1 + self.rng.below(STEP);
-                self.memory[scratch + at] = value.saturating_add(step).min(most);
+                *self.scratch.get_mut(at)? = value.saturating_add(step).min(most);
             }
             Mutation::Lower => {
                 let step = 1 + self.rng.below(STEP);
-                self.memory[scratch + at] = value.saturating_sub(step);
+                *self.scratch.get_mut(at)? = value.saturating_sub(step);
             }
         }
         self.len = new_len;
         self.tail = Tail::Seeded(SplitMix64::new(self.rng.next_u64()));
+        Some(())
     }
 
     /// Adds `coverage` to what was seen; whether it set a bit no case set before.
     fn see(&mut self, coverage: &[u64]) -> bool {
-        let seen = self.layout.seen_at;
         let mut new = false;
-        for (word, &bits) in coverage.iter().enumerate() {
-            new |= bits & !self.memory[seen + word] != 0;
-            self.memory[seen + word] |= bits;
+        for (seen, &bits) in self.seen.iter_mut().zip(coverage) {
+            new |= bits & !*seen != 0;
+            *seen |= bits;
         }
         new
     }
 
     /// Keeps `record`'s tape in the corpus: in a free slot, else in the oldest's.
-    fn keep(&mut self, record: &Record) {
-        let base = if self.kept < self.config.corpus_tapes {
+    fn keep(&mut self, record: &Record) -> Result<(), &'static str> {
+        if self.kept < self.config.corpus_tapes {
+            self.write_tape(self.slot(self.kept), record)?;
             self.kept += 1;
-            self.slot(self.kept - 1)
         } else {
-            let base = self.slot(0);
+            self.write_tape(self.slot(0), record)?;
             self.oldest = (self.oldest + 1) % self.config.corpus_tapes;
-            base
-        };
-        self.write_tape(base, record);
+        }
+        Ok(())
     }
 
     /// Store only the non-calm prefix. Its length was checked before committing the case.
-    fn write_tape(&mut self, base: usize, record: &Record) {
-        let mut drawn = record.choices.len();
-        while drawn > 0 && record.choices[drawn - 1].value == 0 {
-            drawn -= 1;
+    fn write_tape(&mut self, base: usize, record: &Record) -> Result<(), &'static str> {
+        let len = record.choices.iter().rposition(|c| c.value != 0).map_or(0, |i| i + 1);
+        let Some((header, pairs)) = self.corpus.get_mut(base..base + self.layout.slot_words)
+            .and_then(|slot| slot.split_first_mut()) else {
+            return Err("blaze-sim: missing guided tape slot");
+        };
+        if len > pairs.len() / 2 {
+            return Err("blaze-sim: guided tape exceeds its slot");
         }
-        let len = drawn;
-        assert!(len <= words(self.config.tape_choices), "guided tape exceeds its slot");
-        self.memory[base] = count_of(len);
-        for (choice, drawn) in record.choices.as_slice()[..len].iter().enumerate() {
-            self.memory[base + 1 + 2 * choice] = drawn.value;
-            self.memory[base + 2 + 2 * choice] = drawn.most;
+        *header = count_of(len);
+        for (pair, drawn) in pairs.chunks_exact_mut(2).zip(record.choices.iter().take(len)) {
+            if let [value, bound] = pair {
+                *value = drawn.value;
+                *bound = drawn.most;
+            }
         }
+        Ok(())
     }
 
     /// The values of the slot at `base` into the scratch words; their count.
-    fn copy_to_scratch(&mut self, base: usize) -> usize {
+    fn copy_to_scratch(&mut self, base: usize) -> Option<usize> {
         let len = self.len_at(base);
-        let scratch = self.layout.scratch_at;
-        for choice in 0..len {
-            self.memory[scratch + choice] = self.memory[base + 1 + 2 * choice];
+        let pairs = self.corpus.get(base + 1..base + 1 + 2 * len)?;
+        for (word, value) in self.scratch.get_mut(..len)?.iter_mut().zip(pairs.iter().step_by(2)) {
+            *word = *value;
         }
-        len
+        Some(len)
     }
 
     /// The first word of the corpus's tape `index`, oldest first.
@@ -841,12 +851,25 @@ impl<'m> Guided<'m> {
     }
 
     /// The length the slot at `base` holds, which this phase wrote, at most `tape_choices`.
-    #[expect(
-        blaze::as_cast,
-        reason = "a slot's length is one this phase wrote, at most `tape_choices`, a `u32`, and a `usize` holds every `u32` on every target blaze builds for"
-    )]
     fn len_at(&self, base: usize) -> usize {
-        self.memory[base] as usize
+        let cap = words(self.config.tape_choices);
+        self.corpus.get(base).copied().map_or(0, |len| usize::try_from(len).unwrap_or(cap).min(cap))
+    }
+
+    fn fail(&mut self, message: &'static str) {
+        self.ready = false;
+        self.stage = Stage::Done(Verdict::Failed(crate::search::Failed {
+            seed: None,
+            case: self.ran.saturating_add(1),
+            cases: self.config.cases,
+            failure: crate::search::Failure {
+                origin: crate::search::Origin::Harness,
+                text: String::from(message),
+            },
+            first_len: 0,
+            least: Record::new(),
+            shrink_runs: 0,
+        }));
     }
 
     /// The verdict of a run with no failure: nothing drawn, nothing passed, or passed.
@@ -859,8 +882,7 @@ impl<'m> Guided<'m> {
         } else {
             Verdict::Passed(Passed { cases, discarded: self.discarded, choices: self.choices })
         };
-        self.verdict = Some(verdict);
-        self.stage = Stage::Done;
+        self.stage = Stage::Done(verdict);
     }
 }
 
@@ -883,18 +905,18 @@ impl Words<'_> {
 }
 
 /// `word` little-endian at `out[*at..]`, which the caller sized.
-fn put(out: &mut [u8], at: &mut usize, word: u64) {
-    out[*at..*at + 8].copy_from_slice(&word.to_le_bytes());
-    *at += 8;
+fn put(out: &mut [u8], at: &mut usize, word: u64) -> Result<(), CorpusError> {
+    let needs = *at + 8;
+    let has = out.len();
+    let bytes = out.get_mut(*at..needs).ok_or(CorpusError::Short { needs, has })?;
+    bytes.copy_from_slice(&word.to_le_bytes());
+    *at = needs;
+    Ok(())
 }
 
 /// Below `n`, drawn from `rng`.
-#[expect(
-    blaze::as_cast,
-    reason = "a draw below a `u32` is below `u32::MAX`, so it narrows back to `u32` exactly"
-)]
 fn below(rng: &mut SplitMix64, n: u32) -> u32 {
-    rng.below(u64::from(n)) as u32
+    u32::try_from(rng.below(u64::from(n))).unwrap_or(n.saturating_sub(1))
 }
 
 /// A `u32` bound as a count of words.

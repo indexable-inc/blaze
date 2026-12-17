@@ -17,6 +17,9 @@ use crate::model::{
     CausalHop, CausalRow, OverbroadCell, RootAttribution, StageCutoffStats, StageKind, TaskInput,
 };
 
+/// Bound speculative allocation without limiting the number of processed tasks.
+pub(crate) const INITIAL_ROWS: usize = 1024;
+
 /// Planted-bug seam for deterministic simulation controls (D165, Rule 43).
 ///
 /// Shipped entry points pass [`NoPlant`], compiling every plant check away to `false`.
@@ -121,9 +124,9 @@ impl<A: Allocator> CausalGraph<A> {
     // Imported rows can bypass attribution. A strict depth decrease proves termination,
     // even when the supplied parent pointers contain cycles.
     fn attributed_parent(&self, node: usize) -> Option<usize> {
-        let row = &self.rows[node];
+        let row = self.rows.get(node)?;
         let parent = valid_parent(row.parent_idx, node, self.len())?;
-        let ancestor = &self.rows[parent];
+        let ancestor = self.rows.get(parent)?;
         if row.task_idx.widen_to::<usize>() == node
             && ancestor.task_idx.widen_to::<usize>() == parent
             && row.root_idx == ancestor.root_idx
@@ -144,7 +147,7 @@ impl<A: Allocator> CausalGraph<A> {
         while let Some(parent) = self.attributed_parent(node) {
             node = parent;
         }
-        self.rows[node].is_root_at(node)
+        matches!(self.rows.get(node), Some(row) if row.is_root_at(node))
     }
 
     /// Allocator backing this graph's buffers.
@@ -230,7 +233,18 @@ impl<A: Allocator> CausalGraph<A> {
         ];
 
         for row in self.rows.iter() {
-            let slot = &mut stats[row.stage.index()];
+            let [units, scripts, outlines, names, heads, bodies, lints, codegen, test] = &mut stats;
+            let slot = match row.stage {
+                StageKind::Units => units,
+                StageKind::Scripts => scripts,
+                StageKind::Outlines => outlines,
+                StageKind::Names => names,
+                StageKind::Heads => heads,
+                StageKind::Bodies => bodies,
+                StageKind::Lints => lints,
+                StageKind::Codegen => codegen,
+                StageKind::Test => test,
+            };
             slot.entered = slot.entered.saturating_add(1);
             slot.total_dur_ns = slot.total_dur_ns.saturating_add(row.dur_ns);
             if row.identical {
@@ -363,7 +377,7 @@ impl<A: Allocator + Copy> CausalGraph<A> {
         });
 
         let keep = ranked.len().min(limit);
-        let mut out = Vec::with_capacity_in(keep, alloc);
+        let mut out = Vec::with_capacity_in(keep.min(crate::graph::INITIAL_ROWS), alloc);
         for (definer, cell, acc) in ranked.into_iter().take(keep) {
             let waste_pct = if acc.triggered_total == 0 {
                 0.0
@@ -396,7 +410,7 @@ impl<A: Allocator + Copy> CausalGraph<A> {
         let mut hops = Vec::new_in(alloc);
         let mut cur = task_idx.widen_to::<usize>();
         loop {
-            let row = &self.rows[cur];
+            let Some(row) = self.rows.get(cur) else { return Vec::new_in(alloc) };
             hops.push(CausalHop {
                 task_idx: row.task_idx,
                 task_id: row.task_id,
@@ -437,26 +451,32 @@ impl<A: Allocator + Copy> CausalGraph<A> {
         // Processing shallower buckets first resolves every parent before its children.
         let mut heads = Vec::from_elem_in(n, n, alloc);
         let mut next = Vec::from_elem_in(n, n, alloc);
-        for i in (0..n).rev() {
-            let depth = self.rows[i].depth.widen_to::<usize>();
-            if depth < n && self.rows[i].depth > self.rows[target].depth {
-                next[i] = heads[depth];
-                heads[depth] = i;
+        let Some(root) = self.rows.get(target) else { return Vec::new_in(alloc) };
+        for (i, (row, link)) in self.rows.iter().zip(next.iter_mut()).enumerate().rev() {
+            if row.depth > root.depth {
+                if let Some(head) = heads.get_mut(row.depth.widen_to::<usize>()) {
+                    *link = *head;
+                    *head = i;
+                }
             }
         }
 
         let mut inside = Vec::from_elem_in(false, n, alloc);
-        inside[target] = true;
+        let Some(seed) = inside.get_mut(target) else { return Vec::new_in(alloc) };
+        *seed = true;
         let mut cone = Vec::new_in(alloc);
         for mut node in heads {
             while node != n {
                 if let Some(parent) = self.attributed_parent(node) {
-                    if inside[parent] {
-                        inside[node] = true;
-                        cone.push(self.rows[node].task_idx);
+                    if inside.get(parent) == Some(&true) {
+                        let Some(slot) = inside.get_mut(node) else { return Vec::new_in(alloc) };
+                        let Some(row) = self.rows.get(node) else { return Vec::new_in(alloc) };
+                        *slot = true;
+                        cone.push(row.task_idx);
                     }
                 }
-                node = next[node];
+                let Some(&link) = next.get(node) else { return Vec::new_in(alloc) };
+                node = link;
             }
         }
         cone
@@ -486,22 +506,10 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
     if n == 0 {
         return CausalGraph::from_validated_rows(Vec::new_in(alloc));
     }
+    let invalid = || CausalGraph { rows: Vec::new_in(alloc), valid: false };
     if u32::try_from(n).is_err() {
-        return CausalGraph { rows: Vec::new_in(alloc), valid: false };
+        return invalid();
     }
-
-    // Pass 1: validate parent pointers, deterministically break cycles/invalid edges,
-    // and compute `root_idx` + `depth` in O(E) using an iterative 3-color walk.
-    let mut parents = Vec::with_capacity_in(n, alloc);
-    // Every reported duration sum is a subset of this nonnegative total.
-    let mut valid = true;
-    let mut total = Some(0u64);
-    for input in inputs {
-        total = total.and_then(|sum| sum.checked_add(input.dur_ns));
-        valid &= input.start_ns.checked_add(input.dur_ns).is_some();
-        parents.push(input.parent_idx);
-    }
-    valid &= total.is_some();
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Visit {
@@ -509,21 +517,55 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
         Active,
         Resolved,
     }
-    let mut state = Vec::from_elem_in(Visit::Unseen, n, alloc);
-    let mut order = Vec::with_capacity_in(n, alloc);
-    let mut root_idx = Vec::from_elem_in(0u32, n, alloc);
-    let mut depth = Vec::from_elem_in(0u32, n, alloc);
-    let mut path: Vec<usize, A> = Vec::new_in(alloc);
 
+    // Keep each task's traversal state and totals together so one checked
+    // lookup covers every field of the same task.
+    #[derive(Clone, Copy)]
+    struct Node {
+        state: Visit,
+        parent_idx: i32,
+        root_idx: u32,
+        depth: u32,
+        fanout_direct: u32,
+        fanout_total: u32,
+        wasted_descendants: u32,
+        subtree_dur_ns: u64,
+    }
+    let initial = n.min(crate::graph::INITIAL_ROWS);
+    let mut nodes = Vec::with_capacity_in(initial, alloc);
+    let mut valid = true;
+    let mut total = Some(0u64);
+    for input in inputs {
+        total = total.and_then(|sum| sum.checked_add(input.dur_ns));
+        valid &= input.start_ns.checked_add(input.dur_ns).is_some();
+        nodes.push(Node {
+            state: Visit::Unseen,
+            parent_idx: input.parent_idx,
+            root_idx: 0,
+            depth: 0,
+            fanout_direct: 0,
+            fanout_total: 0,
+            wasted_descendants: 0,
+            subtree_dur_ns: input.dur_ns,
+        });
+    }
+    valid &= total.is_some();
+
+    // Pass 1: break cycles and resolve roots and depths with a three-color walk.
+    let mut order = Vec::with_capacity_in(initial, alloc);
+    let mut path: Vec<usize, A> = Vec::new_in(alloc);
     for start in 0..n {
-        if state[start] != Visit::Unseen {
+        let Some(first) = nodes.get(start) else { return invalid() };
+        if first.state != Visit::Unseen {
             continue;
         }
         let mut cur = start;
         loop {
-            state[cur] = Visit::Active;
-            if let Some(parent) = valid_parent(parents[cur], cur, n) {
-                match state[parent] {
+            let Some(current) = nodes.get_mut(cur) else { return invalid() };
+            current.state = Visit::Active;
+            if let Some(parent) = valid_parent(current.parent_idx, cur, n) {
+                let Some(ancestor) = nodes.get(parent) else { return invalid() };
+                match ancestor.state {
                     Visit::Unseen => {
                         path.push(cur);
                         cur = parent;
@@ -537,78 +579,75 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
                 }
             }
             // A missing, invalid, self, or cycle-closing edge ends this path.
-            valid &= parents[cur] == -1;
-            parents[cur] = -1;
-            root_idx[cur] = cur.narrow_or_stop::<u32>();
-            state[cur] = Visit::Resolved;
+            let Some(current) = nodes.get_mut(cur) else { return invalid() };
+            let Ok(index) = u32::try_from(cur) else { return invalid() };
+            valid &= current.parent_idx == -1;
+            current.parent_idx = -1;
+            current.root_idx = index;
+            current.state = Visit::Resolved;
             break;
         }
 
-        // Only edges accepted by valid_parent enter path and order. Their parent
-        // indices stay unchanged, so both passes can recover the validated index.
         while let Some(node) = path.pop() {
-            let parent = parents[node].narrow_or_stop::<usize>();
-            root_idx[node] = root_idx[parent];
-            depth[node] = depth[parent].saturating_add(1);
-            state[node] = Visit::Resolved;
+            let Some(child) = nodes.get(node) else { return invalid() };
+            let Some(parent) = valid_parent(child.parent_idx, node, n) else { return invalid() };
+            let Some(&ancestor) = nodes.get(parent) else { return invalid() };
+            let Some(child) = nodes.get_mut(node) else { return invalid() };
+            child.root_idx = ancestor.root_idx;
+            child.depth = ancestor.depth.saturating_add(1);
+            child.state = Visit::Resolved;
             order.push(node);
         }
     }
 
     // Pass 2: reversing the resolution order visits every child before its parent.
-    let mut fanout_direct = Vec::from_elem_in(0u32, n, alloc);
-    let mut fanout_total = Vec::from_elem_in(0u32, n, alloc);
-    let mut wasted_descendants = Vec::from_elem_in(0u32, n, alloc);
-    let mut subtree_dur_ns = Vec::with_capacity_in(n, alloc);
-    for input in inputs {
-        subtree_dur_ns.push(input.dur_ns);
-    }
-
     let skip_parent = plant.has(CausalPlant::SkipParentAccumulation);
     let ignore_identical = plant.has(CausalPlant::IgnoreIdentical);
-
     while let Some(node) = order.pop() {
-        let parent = parents[node].narrow_or_stop::<usize>();
-        fanout_direct[parent] = fanout_direct[parent].saturating_add(1);
+        let Some(&child) = nodes.get(node) else { return invalid() };
+        let Some(input) = inputs.get(node) else { return invalid() };
+        let Some(parent) = valid_parent(child.parent_idx, node, n) else { return invalid() };
+        let Some(ancestor) = nodes.get_mut(parent) else { return invalid() };
+        ancestor.fanout_direct = ancestor.fanout_direct.saturating_add(1);
         if !skip_parent {
-            fanout_total[parent] = fanout_total[parent]
-                .saturating_add(1u32.saturating_add(fanout_total[node]));
-            subtree_dur_ns[parent] = subtree_dur_ns[parent].saturating_add(subtree_dur_ns[node]);
+            ancestor.fanout_total = ancestor.fanout_total
+                .saturating_add(1u32.saturating_add(child.fanout_total));
+            ancestor.subtree_dur_ns = ancestor.subtree_dur_ns.saturating_add(child.subtree_dur_ns);
         }
-        let self_wasted = if ignore_identical { 0u32 } else { u32::from(inputs[node].identical) };
-        let wasted_add = wasted_descendants[node].saturating_add(self_wasted);
-        wasted_descendants[parent] = wasted_descendants[parent].saturating_add(wasted_add);
+        let self_wasted = u32::from(!ignore_identical && input.identical);
+        let wasted_add = child.wasted_descendants.saturating_add(self_wasted);
+        ancestor.wasted_descendants = ancestor.wasted_descendants.saturating_add(wasted_add);
     }
 
     // Pass 3: materialize denormalized `CausalRow`s.
-    let mut rows = Vec::with_capacity_in(n, alloc);
-    for (i, input) in inputs.iter().enumerate() {
-        let r_idx = root_idx[i];
-        let r_label = inputs[r_idx.widen_to::<usize>()].label;
+    let mut rows = Vec::with_capacity_in(initial, alloc);
+    for (i, (input, node)) in inputs.iter().zip(nodes.iter()).enumerate() {
+        let Ok(task_idx) = u32::try_from(i) else { return invalid() };
+        let Some(root) = inputs.get(node.root_idx.widen_to::<usize>()) else { return invalid() };
         rows.push(CausalRow {
-            task_idx: i.narrow_or_stop::<u32>(),
+            task_idx,
             task_id: input.task_id,
             label: String::from_str_in(input.label, alloc),
             crate_name: String::from_str_in(input.crate_name, alloc),
             stage: input.stage,
             wave: input.wave,
             cause_kind: input.cause_kind,
-            parent_idx: parents[i],
+            parent_idx: node.parent_idx,
             definer_label: String::from_str_in(input.definer_label, alloc),
             cell_kind: String::from_str_in(input.cell_kind, alloc),
             was_digest: input.was_digest,
             now_digest: input.now_digest,
-            root_idx: r_idx,
-            root_label: String::from_str_in(r_label, alloc),
-            depth: depth[i],
+            root_idx: node.root_idx,
+            root_label: String::from_str_in(root.label, alloc),
+            depth: node.depth,
             identical: input.identical,
             cells_moved: input.cells_moved,
-            fanout_direct: fanout_direct[i],
-            fanout_total: fanout_total[i],
-            wasted_descendants: wasted_descendants[i],
+            fanout_direct: node.fanout_direct,
+            fanout_total: node.fanout_total,
+            wasted_descendants: node.wasted_descendants,
             start_ns: input.start_ns,
             dur_ns: input.dur_ns,
-            subtree_dur_ns: subtree_dur_ns[i],
+            subtree_dur_ns: node.subtree_dur_ns,
             worker_id: input.worker_id,
             failed: input.failed,
         });

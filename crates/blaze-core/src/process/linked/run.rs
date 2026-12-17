@@ -83,9 +83,8 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
     if link.parent_death == ParentDeath::Kernel {
         return Err(refuse(LinkOp::NoParentDeathSignal, 0));
     }
-    if link.inherit.len() > MOST_INHERITED {
-        return Err(refuse(LinkOp::TooManyDescriptors, 0));
-    }
+    let mut extra: [(RawFd, RawFd); MOST_INHERITED] = [(-1, -1); MOST_INHERITED];
+    let extra = extra.get_mut(..link.inherit.len()).ok_or_else(|| refuse(LinkOp::TooManyDescriptors, 0))?;
     // No confinement can be made here (the type has no value).
     #[cfg(not(target_os = "linux"))]
     if let Some(confine) = link.confine {
@@ -94,23 +93,22 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
     // Every target past 2 and named once; the copies go past the highest, so no `dup2` in the
     // child lands on a source a later one still reads (`spawn_with`).
     let mut highest: RawFd = 2;
-    for (at, &(_, target)) in link.inherit.iter().enumerate() {
+    for (at, (slot, &(_, target))) in extra.iter_mut().zip(link.inherit.iter()).enumerate() {
         let Ok(target) = RawFd::try_from(target) else { return Err(refuse(LinkOp::Target, 0)) };
-        let twice = link.inherit[..at].iter().any(|&(_, it)| RawFd::try_from(it) == Ok(target));
+        let twice = link.inherit.iter().take(at).any(|&(_, it)| RawFd::try_from(it) == Ok(target));
         if target < 3 || twice {
             return Err(refuse(LinkOp::Target, 0));
         }
+        slot.1 = target;
         highest = highest.max(target);
     }
     // The parent's copies, closed on exec and when this returns: the child has its own by then.
     let lowest = highest.checked_add(1).ok_or_else(|| refuse(LinkOp::Target, 0))?;
     let mut copies: [Option<OwnedFd>; MOST_INHERITED] = Default::default();
-    let mut extra: [(RawFd, RawFd); MOST_INHERITED] = [(-1, -1); MOST_INHERITED];
-    for (at, (fd, target)) in link.inherit.iter().enumerate() {
+    for ((slot, saved), (fd, _)) in extra.iter_mut().zip(&mut copies).zip(link.inherit.iter()) {
         let copy = copy_past(*fd, lowest).map_err(|error| refuse(LinkOp::Copy, os_of(&error)))?;
-        // `target` was checked to fit a `RawFd` above.
-        extra[at] = (copy.as_raw_fd(), *target as RawFd);
-        copies[at] = Some(copy);
+        slot.0 = copy.as_raw_fd();
+        *saved = Some(copy);
     }
     let program = super::super::spawn::Program {
         program: &command.program,
@@ -121,7 +119,7 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
     let start = super::super::spawn::streams::Start {
         arg0: link.arg0,
         streams: link.streams,
-        extra: &extra[..link.inherit.len()],
+        extra,
         group: link.own_group,
         session: false,
         parent_death: link.parent_death == ParentDeath::Kernel,

@@ -629,8 +629,9 @@ impl<'id> CodeDb<'id> {
             .ok_or(CodeDbError::UnknownItem { item_id, count })?;
         rec.spec_digest = new_spec_digest;
         self.invalidate_proof(item_id)?;
-        for index in 0..self.call_edges.len() {
-            let edge = self.call_edges.as_slice()[index];
+        let mut index = 0usize;
+        while let Some(&edge) = self.call_edges.as_slice().get(index) {
+            index += 1;
             if edge.callee == item_id {
                 self.invalidate_proof(edge.caller)?;
             }
@@ -819,20 +820,19 @@ impl<'id> CodeDb<'id> {
         let edges = incoming.as_slice();
         let mut next = Some(callee_id);
         let mut cursor = 0usize;
-        let root = usize::try_from(callee_id.0).map_err(|_| CodeDbError::UnknownItem {
-            item_id: callee_id,
-            count: self.item_count(),
-        })?;
-        visited[root] = true;
+        let count = self.item_count();
+        let unknown_root = CodeDbError::UnknownItem { item_id: callee_id, count };
+        let root = usize::try_from(callee_id.0).map_err(|_| unknown_root)?;
+        let visited = visited.as_mut_slice();
+        *visited.get_mut(root).ok_or(unknown_root)? = true;
         while let Some(target) = next {
             let start = edges.partition_point(|edge| edge.callee < target);
-            for edge in edges[start..].iter().take_while(|edge| edge.callee == target) {
-                let index = usize::try_from(edge.caller.0).map_err(|_| CodeDbError::UnknownItem {
-                    item_id: edge.caller,
-                    count: self.item_count(),
-                })?;
-                if !visited[index] {
-                    visited[index] = true;
+            for edge in edges.iter().skip(start).take_while(|edge| edge.callee == target) {
+                let unknown = CodeDbError::UnknownItem { item_id: edge.caller, count };
+                let index = usize::try_from(edge.caller.0).map_err(|_| unknown)?;
+                let seen = visited.get_mut(index).ok_or(unknown)?;
+                if !*seen {
+                    *seen = true;
                     with alloc = scratch { affected.try_push(edge.caller) }
                         .map_err(|_| CodeDbError::AllocFailure)?;
                 }

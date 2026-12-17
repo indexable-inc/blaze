@@ -103,7 +103,10 @@ pub struct World {
 /// How many changes not synced the file named `name` has: 0 when there is none.
 pub fn unsynced(disk: &Disk, name: u64) -> usize {
     match disk.find(name) {
-        Some(at) => disk.files[at].changes.len(),
+        Some(at) => match disk.files.get(at) {
+            Some(file) => file.changes.len(),
+            None => 0,
+        },
         None => 0,
     }
 }
@@ -154,8 +157,8 @@ fn renames(ask: &Ask, name: u64) -> bool {
 fn count(landed: &[bool]) -> usize {
     let mut landings = 0;
     let mut i = 0;
-    while i < landed.len() {
-        if landed[i] {
+    while let Some(land) = landed.get(i) {
+        if *land {
             landings += 1;
         }
         i += 1;
@@ -231,8 +234,9 @@ fn done_or_failed(told: &Told) -> bool {
 fn prefix(bytes: &[u8], count: usize) -> Vec<u8> {
     let mut out = Vec::new_in(Global);
     let mut i = 0;
-    while i < count && i < bytes.len() {
-        out.push(bytes[i]);
+    while i < count {
+        let Some(byte) = bytes.get(i) else { break };
+        out.push(*byte);
         i += 1;
     }
     out
@@ -257,15 +261,14 @@ fn copy_change(change: &Change) -> Change {
 fn copy_file(file: &File) -> File {
     let mut changes = Vec::new_in(Global);
     let mut i = 0;
-    while i < file.changes.len() {
-        let made = &file.changes[i];
+    while let Some(made) = file.changes.get(i) {
         changes.push(Made { change: copy_change(&made.change), epoch: made.epoch });
         i += 1;
     }
     let mut barriers = Vec::new_in(Global);
     i = 0;
-    while i < file.barriers.len() {
-        barriers.push(Barrier { covers: file.barriers[i].covers, epoch: file.barriers[i].epoch });
+    while let Some(barrier) = file.barriers.get(i) {
+        barriers.push(Barrier { covers: barrier.covers, epoch: barrier.epoch });
         i += 1;
     }
     File { name: file.name, durable: copy_bytes(&file.durable), changes, barriers }
@@ -292,14 +295,14 @@ fn copy_named(named: &Named) -> Named {
 fn copy_disk(disk: &Disk) -> Disk {
     let mut files = Vec::new_in(Global);
     let mut i = 0;
-    while i < disk.files.len() {
-        files.push(copy_file(&disk.files[i]));
+    while let Some(file) = disk.files.get(i) {
+        files.push(copy_file(file));
         i += 1;
     }
     let mut names = Vec::new_in(Global);
     i = 0;
-    while i < disk.names.len() {
-        names.push(copy_named(&disk.names[i]));
+    while let Some(named) = disk.names.get(i) {
+        names.push(copy_named(named));
         i += 1;
     }
     Disk { files, names, epoch: disk.epoch }
@@ -314,8 +317,8 @@ impl World {
     /// Where the effect `tag` is in [`World::asked`]; none when it is not in flight.
     pub fn find(&self, tag: u64) -> Option<usize> {
         let mut i = 0;
-        while i < self.asked.len() {
-            if self.asked[i].tag == tag {
+        while let Some(pending) = self.asked.get(i) {
+            if pending.tag == tag {
                 return Some(i);
             }
             i += 1;
@@ -341,7 +344,7 @@ impl World {
     /// Whether `tag` is in flight and `told` is an answer the kernel may give it now.
     pub fn allows(&self, tag: u64, told: &Told) -> bool {
         let Some(at) = self.find(tag) else { return false };
-        let asked = &self.asked[at];
+        let Some(asked) = self.asked.get(at) else { return false };
         match &asked.ask {
             Ask::Append { bytes, .. } => match told {
                 Told::Done => true,
@@ -400,11 +403,11 @@ impl World {
         // whose file the answer put there or took away is owed nothing from now on.
         let mut kept: Vec<usize> = Vec::new_in(Global);
         let mut i = 0;
-        while i < self.asked.len() {
-            match synced_name(&self.asked[i].ask) {
+        while let Some(pending) = self.asked.get_mut(i) {
+            match synced_name(&pending.ask) {
                 Some(name) => {
                     if done(told) && renames(&asked.ask, name) {
-                        self.asked[i].owed = 0;
+                        pending.owed = 0;
                     }
                     let had = there(&self.disk, name);
                     kept.push(unsynced(&self.disk, name) + added(&asked.ask, told, name, had));
@@ -416,12 +419,12 @@ impl World {
         self.complete(asked.ask, told);
         // What was made durable of each name, its first changes, is no longer owed.
         i = 0;
-        while i < self.asked.len() {
-            if let Some(name) = synced_name(&self.asked[i].ask) {
+        while let (Some(pending), Some(before)) = (self.asked.get_mut(i), kept.get(i)) {
+            if let Some(name) = synced_name(&pending.ask) {
                 let after = unsynced(&self.disk, name);
-                let durable = if kept[i] > after { kept[i] - after } else { 0 };
-                let owed = self.asked[i].owed;
-                self.asked[i].owed = if owed > durable { owed - durable } else { 0 };
+                let durable = if *before > after { *before - after } else { 0 };
+                let owed = pending.owed;
+                pending.owed = if owed > durable { owed - durable } else { 0 };
             }
             i += 1;
         }
@@ -505,12 +508,9 @@ impl World {
     /// sector lands twice.
     fn lands(&self, landings: &[Landing]) -> bool {
         let mut i = 0;
-        while i < landings.len() {
-            let landing = &landings[i];
-            if landing.ask >= self.asked.len() {
-                return false;
-            }
-            match &self.asked[landing.ask].ask {
+        while let Some(landing) = landings.get(i) {
+            let Some(pending) = self.asked.get(landing.ask) else { return false };
+            match &pending.ask {
                 Ask::WriteFrom { bytes, .. } => {
                     if landing.sector >= sectors(bytes.len()) {
                         return false;
@@ -530,7 +530,8 @@ impl World {
             }
             let mut j = 0;
             while j < i {
-                if landings[j].ask == landing.ask && landings[j].sector == landing.sector {
+                let Some(previous) = landings.get(j) else { return false };
+                if previous.ask == landing.ask && previous.sector == landing.sector {
                     return false;
                 }
                 j += 1;
@@ -549,15 +550,15 @@ impl World {
         }
         let mut disk = copy_disk(&self.disk);
         let mut i = 0;
-        while i < landings.len() {
-            if let Ask::WriteFrom { file, at, bytes } = &self.asked[landings[i].ask].ask {
+        while let Some(landing) = landings.get(i) {
+            if let Ask::WriteFrom { file, at, bytes } = &self.asked.get(landing.ask)?.ask {
                 // `Disk::land` with only this sector landed: the one change it writes is the
                 // sector's, at its offset, the last one shorter where the bytes end in it. A
                 // file not there lands nothing.
                 let mut mask: Vec<bool> = Vec::new_in(Global);
                 let mut sector = 0;
                 while sector < sectors(bytes.len()) {
-                    mask.push(sector == landings[i].sector);
+                    mask.push(sector == landing.sector);
                     sector += 1;
                 }
                 disk.land(*file, *at, bytes, &mask);
@@ -597,19 +598,19 @@ impl World {
             return false;
         }
         let mut i = 0;
-        while i < self.asked.len() {
+        while let Some(pending) = self.asked.get(i) {
             let mut j = i + 1;
-            while j < self.asked.len() {
-                if self.asked[i].tag == self.asked[j].tag {
+            while let Some(other) = self.asked.get(j) {
+                if pending.tag == other.tag {
                     return false;
                 }
                 j += 1;
             }
-            let owes = match synced_name(&self.asked[i].ask) {
+            let owes = match synced_name(&pending.ask) {
                 Some(name) => unsynced(&self.disk, name),
                 None => 0,
             };
-            if self.asked[i].owed > owes {
+            if pending.owed > owes {
                 return false;
             }
             i += 1;
@@ -671,19 +672,20 @@ fn synced_append(
         return None;
     }
     let Some(at) = world.disk.find(file) else { return None };
-    if !world.disk.files[at].only_appended() || world.disk.named(file) {
+    let appended = world.disk.files.get(at)?;
+    if !appended.only_appended() || world.disk.named(file) {
         return None;
     }
-    let before = world.disk.files[at].contents();
+    let before = appended.contents();
     if !world.ask(1, Ask::Sync { file }) {
         return None;
     }
     let mut i = 0;
-    while i < between.len() {
+    while let Some(effect) = between.get(i) {
         if !world.disk.small() {
             return None;
         }
-        match &between[i] {
+        match effect {
             Between::Append { bytes, failed_after } => {
                 if !world.ask(2, Ask::Append { file, bytes: copy_bytes(bytes) }) {
                     return None;

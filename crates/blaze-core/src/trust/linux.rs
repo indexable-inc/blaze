@@ -91,7 +91,12 @@ fn read_file<A: Allocator, S: Allocator>(path: &Path, roots: &mut Roots<A>, scra
     loop {
         match file.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => text.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                let Some(bytes) = chunk.get(..n) else {
+                    return Why::Unreadable(std::io::ErrorKind::InvalidData);
+                };
+                text.extend_from_slice(bytes);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Why::Unreadable(e.kind()),
         }

@@ -48,6 +48,15 @@ pub mod thread;
 #[cfg(test)]
 mod tests;
 
+/// Deliver a finding at a boundary whose contract requires unwinding, such as
+/// `model` or an infallible std shim. Keep the string payload for catch_unwind.
+#[cold]
+#[track_caller]
+pub(crate) fn fail(message: impl Into<String>) -> ! {
+    let message: String = message.into();
+    std::panic::panic_any(message)
+}
+
 pub use clock::MAX_THREADS;
 pub use explore::{Builder, model};
 pub use explore::search::{

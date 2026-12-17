@@ -335,10 +335,9 @@ impl Answer {
 
     /// The run, then the code, little-endian.
     pub fn to_bytes(self) -> [u8; Answer::LEN] {
-        let mut out = [0; Answer::LEN];
-        out[..8].copy_from_slice(&self.run.to_le_bytes());
-        out[8..].copy_from_slice(&self.code.to_le_bytes());
-        out
+        let [a, b, c, d, e, f, g, h] = self.run.to_le_bytes();
+        let [i, j, k, l] = self.code.to_le_bytes();
+        [a, b, c, d, e, f, g, h, i, j, k, l]
     }
 
     pub fn from_bytes(bytes: [u8; Answer::LEN]) -> Answer {
@@ -1156,11 +1155,18 @@ effects! {
     SyncExisting { file: FileName } => Call::Fsync,
 }
 
-/// Chunks needed to hold `len`, including a final partial chunk. Panics for zero width.
+/// Chunks needed to hold `len`, including a final partial chunk. Zero width yields zero for empty
+/// input and saturates for nonempty input, which no finite number of chunks can hold.
 #[blaze::pure]
 #[inline]
 pub const fn chunks_for(len: usize, chunk: usize) -> usize {
-    len / chunk + (len % chunk != 0) as usize
+    if len == 0 {
+        0
+    } else if chunk == 0 {
+        usize::MAX
+    } else {
+        1 + (len - 1) / chunk
+    }
 }
 
 /// Both ends of a positional transfer must fit a signed file offset. In particular,
@@ -1287,7 +1293,7 @@ impl Ancestors {
 
     /// How many folders above the root were granted.
     pub fn depth(&self) -> u8 {
-        u8::try_from(self.toward.len()).expect("cut to a u8 when answered")
+        u8::try_from(self.toward.len()).unwrap_or(u8::MAX)
     }
 
     /// The name, in the folder `up` above the root, of the folder on the way down to it.
@@ -2155,8 +2161,7 @@ pub trait Driver {
 /// [`Driver::wall_ns`] reads, and what code that stamps the real disk outside a driver (a
 /// start's look at its own executable, before any loop) compares those stamps with. A
 /// question on a loop asks its driver instead, so a simulation answers it. A reading before
-/// the epoch is a clock no stamp can be compared with: it panics, naming the reading, as a
-/// window measured from it would trust every stamp.
+/// the epoch returns zero so no nonnegative file timestamp can precede it.
 ///
 /// The clock from nowhere: it reaches the root itself. Its one home is
 /// [`system_wall_ns_in`], which takes the root of real-OS authority ([`Os`]); this form goes

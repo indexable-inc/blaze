@@ -860,17 +860,12 @@ fn solve_query_planted<'id>(
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
-struct TermId(u32);
+struct TermId(usize);
 
 impl TermId {
     #[inline]
     fn index(self) -> usize {
-        usize::try_from(self.0).expect("term ID fits usize")
-    }
-
-    #[inline]
-    fn from_index(index: usize) -> Self {
-        Self(u32::try_from(index).expect("term index is bounded by the u32 term cap"))
+        self.0
     }
 }
 
@@ -919,18 +914,9 @@ impl<'alloc> TermTable<'alloc> {
         self.terms.len()
     }
 
-    #[inline]
-    fn get(&self, id: TermId) -> Term {
-        self.terms[id.index()]
-    }
-
     fn intern(&mut self, term: Term, limit: u32) -> Result<TermId, UnknownReason> {
-        let mut i = 0;
-        while i < self.terms.len() {
-            if self.terms[i] == term {
-                return Ok(TermId::from_index(i));
-            }
-            i += 1;
+        if let Some(id) = self.find_term(term) {
+            return Ok(id);
         }
         // Keep a generous term cap derived from `max_nodes`.
         let max_terms = limit.saturating_mul(2).max(64);
@@ -941,7 +927,7 @@ impl<'alloc> TermTable<'alloc> {
                 limit: max_terms,
             }));
         }
-        let id = TermId(count);
+        let id = TermId(self.terms.len());
         self.terms.try_push(term).map_err(|_| UnknownReason::AllocFailure)?;
         Ok(id)
     }
@@ -1034,7 +1020,7 @@ impl<'alloc> TermTable<'alloc> {
         for (i, &term) in self.terms.as_slice().iter().enumerate() {
             if let Term::App { func: other, args_start: offset, args_len: len } = term {
                 if other == func && len == args_len && self.arguments(offset, len)? == tuple {
-                    existing = Some(TermId::from_index(i));
+                    existing = Some(TermId(i));
                     break;
                 }
             }
@@ -1080,14 +1066,7 @@ impl<'alloc> TermTable<'alloc> {
     }
 
     fn find_term(&self, term: Term) -> Option<TermId> {
-        let mut i = 0;
-        while i < self.terms.len() {
-            if self.terms[i] == term {
-                return Some(TermId::from_index(i));
-            }
-            i += 1;
-        }
-        None
+        self.terms.as_slice().iter().position(|&entry| entry == term).map(TermId)
     }
 
     /// Postorder arithmetic fold. Applications are atomic after term collection.
@@ -1197,10 +1176,9 @@ impl<'alloc> TermTable<'alloc> {
         ir: &VerifyIr<'_>,
         edges: &mut OwnVec<DiffEdge, Alloc<'alloc>>,
     ) -> Result<(), UnknownReason> {
-        let mut i = 0;
-        while i < self.terms.len() {
-            let tid = TermId::from_index(i);
-            match self.terms[i] {
+        for (i, &term) in self.terms.as_slice().iter().enumerate() {
+            let tid = TermId(i);
+            match term {
                 Term::Zero | Term::App { .. } | Term::Opaque(_) => {}
                 Term::Var(v) => {
                     let info = ir.var_info(v).map_err(UnknownReason::IrError)?;
@@ -1245,7 +1223,6 @@ impl<'alloc> TermTable<'alloc> {
                         .map_err(|_| UnknownReason::AllocFailure)?;
                 }
             }
-            i += 1;
         }
         Ok(())
     }
@@ -1270,19 +1247,21 @@ impl AffineExpr {
     }
 
     #[inline]
-    const fn single(term: TermId, coeff: i128) -> AffineExpr {
+    fn single(term: TermId, coeff: i128) -> AffineExpr {
         let mut terms = [(ZERO_TERM, 0); MAX_AFFINE_TERMS];
         if coeff == 0 || term.0 == 0 {
             AffineExpr { constant: 0, len: 0, terms }
         } else {
-            terms[0] = (term, coeff);
+            let [first, ..] = &mut terms;
+            *first = (term, coeff);
             AffineExpr { constant: 0, len: 1, terms }
         }
     }
 
     #[inline]
     fn active_terms(&self) -> &[(TermId, i128)] {
-        &self.terms[..self.len]
+        // The private length grows only after inserting into a free slot.
+        self.terms.split_at(self.len.min(MAX_AFFINE_TERMS)).0
     }
 
     fn scale(&mut self, factor: i128) -> Result<(), UnknownReason> {
@@ -1293,11 +1272,8 @@ impl AffineExpr {
         }
         self.constant =
             self.constant.checked_mul(factor).ok_or(UnknownReason::WeightOverflow)?;
-        let mut i = 0;
-        while i < self.len {
-            self.terms[i].1 =
-                self.terms[i].1.checked_mul(factor).ok_or(UnknownReason::WeightOverflow)?;
-            i += 1;
+        for (_, coefficient) in self.terms.iter_mut().take(self.len) {
+            *coefficient = coefficient.checked_mul(factor).ok_or(UnknownReason::WeightOverflow)?;
         }
         Ok(())
     }
@@ -1305,12 +1281,9 @@ impl AffineExpr {
     fn add_scaled(&mut self, other: &AffineExpr, factor: i128) -> Result<(), UnknownReason> {
         let dc = other.constant.checked_mul(factor).ok_or(UnknownReason::WeightOverflow)?;
         self.constant = self.constant.checked_add(dc).ok_or(UnknownReason::WeightOverflow)?;
-        let mut j = 0;
-        while j < other.len {
-            let (tid, oc) = other.terms[j];
+        for &(tid, oc) in other.active_terms() {
             let delta = oc.checked_mul(factor).ok_or(UnknownReason::WeightOverflow)?;
             self.add_term(tid, delta)?;
-            j += 1;
         }
         Ok(())
     }
@@ -1319,38 +1292,26 @@ impl AffineExpr {
         if delta == 0 || tid == ZERO_TERM {
             return Ok(());
         }
-        let mut i = 0;
-        while i < self.len {
-            if self.terms[i].0 == tid {
-                let next =
-                    self.terms[i].1.checked_add(delta).ok_or(UnknownReason::WeightOverflow)?;
-                if next == 0 {
-                    // Remove entry while preserving sorted order.
-                    let mut k = i;
-                    while k + 1 < self.len {
-                        self.terms[k] = self.terms[k + 1];
-                        k += 1;
-                    }
-                    self.len -= 1;
-                } else {
-                    self.terms[i].1 = next;
-                }
-                return Ok(());
+        let i = self.active_terms().partition_point(|&(id, _)| id < tid);
+        let tail = self.terms.get_mut(i..).ok_or(UnknownReason::NonDifferenceIncomplete)?;
+        let Some(first) = tail.first_mut() else {
+            return Err(UnknownReason::NonDifferenceIncomplete);
+        };
+        if i < self.len && first.0 == tid {
+            first.1 = first.1.checked_add(delta).ok_or(UnknownReason::WeightOverflow)?;
+            if first.1 == 0 {
+                tail.rotate_left(1);
+                self.len -= 1;
             }
-            if self.terms[i].0 > tid {
-                break;
-            }
-            i += 1;
+            return Ok(());
         }
         if self.len >= MAX_AFFINE_TERMS {
             return Err(UnknownReason::NonDifferenceIncomplete);
         }
-        let mut k = self.len;
-        while k > i {
-            self.terms[k] = self.terms[k - 1];
-            k -= 1;
+        let mut incoming = (tid, delta);
+        for slot in tail.iter_mut().take(self.len - i + 1) {
+            core::mem::swap(slot, &mut incoming);
         }
-        self.terms[i] = (tid, delta);
         self.len += 1;
         Ok(())
     }
@@ -1960,20 +1921,23 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
 
             // Disequality contradiction check against entailed equalities.
             if !self.plant_ignore_diseq {
-                let mut d_idx = 0;
-                while d_idx < state.diseqs.len() {
-                    let dq = state.diseqs[d_idx];
+                for &dq in state.diseqs.as_slice() {
                     let u = dq.from.index();
                     let v = dq.to.index();
-                    if scc[u] == scc[v] {
-                        let Some(actual) = dist[v].checked_sub(dist[u]) else {
+                    let (Some(su), Some(sv), Some(du), Some(dv)) = (
+                        scc.as_slice().get(u), scc.as_slice().get(v),
+                        dist.as_slice().get(u), dist.as_slice().get(v),
+                    ) else {
+                        return TaskOutcome::Unknown(UnknownReason::NonDifferenceIncomplete);
+                    };
+                    if su == sv {
+                        let Some(actual) = dv.checked_sub(*du) else {
                             return TaskOutcome::Unknown(UnknownReason::WeightOverflow);
                         };
                         if actual == dq.diff {
                             return TaskOutcome::Unsat;
                         }
                     }
-                    d_idx += 1;
                 }
             }
 
@@ -2010,24 +1974,27 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         if vals.try_reserve(n).is_err() {
             return TaskOutcome::Unknown(UnknownReason::AllocFailure);
         }
-        let zero_d = dist[ZERO_TERM.index()];
-        let mut vi = 0;
-        while vi < n {
-            let Some(v) = dist[vi].checked_sub(zero_d) else {
+        let Some(&zero_d) = dist.as_slice().get(ZERO_TERM.index()) else {
+            return TaskOutcome::Unknown(UnknownReason::NonDifferenceIncomplete);
+        };
+        for &distance in dist.as_slice() {
+            let Some(v) = distance.checked_sub(zero_d) else {
                 return TaskOutcome::Unknown(UnknownReason::WeightOverflow);
             };
             if vals.try_push(v).is_err() {
                 return TaskOutcome::Unknown(UnknownReason::AllocFailure);
             }
-            vi += 1;
         }
 
         // Split-on-demand for any disequality violated by the candidate model.
         if !self.plant_ignore_diseq {
-            let mut d_idx = 0;
-            while d_idx < state.diseqs.len() {
-                let dq = state.diseqs[d_idx];
-                let actual = match vals[dq.to.index()].checked_sub(vals[dq.from.index()]) {
+            for &dq in state.diseqs.as_slice() {
+                let (Some(to), Some(from)) = (
+                    vals.as_slice().get(dq.to.index()), vals.as_slice().get(dq.from.index()),
+                ) else {
+                    return TaskOutcome::Unknown(UnknownReason::NonDifferenceIncomplete);
+                };
+                let actual = match to.checked_sub(*from) {
                     Some(x) => x,
                     None => return TaskOutcome::Unknown(UnknownReason::WeightOverflow),
                 };
@@ -2049,7 +2016,6 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         scratch,
                     );
                 }
-                d_idx += 1;
             }
         }
 
@@ -2082,9 +2048,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 return outcome;
             }
             // If there is a linear `!=` literal, split it into `<` and `>` when feasible.
-            let mut gi = 0;
-            while gi < state.generals.len() {
-                if let GeneralLit::LinearNe { affine, rhs_val } = state.generals[gi] {
+            for (gi, &literal) in state.generals.as_slice().iter().enumerate() {
+                if let GeneralLit::LinearNe { affine, rhs_val } = literal {
                     // Evaluate under current vals; if violated, split `aff <= rhs-1` vs `-aff <= -(rhs+1)`.
                     let Some(value) = eval_affine(affine, vals.as_slice()) else {
                         return TaskOutcome::Unknown(UnknownReason::WeightOverflow);
@@ -2108,8 +2073,14 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                             Err(reason) => return TaskOutcome::Unknown(reason),
                         };
                         let mut s2 = state;
-                        s1.generals[gi] = GeneralLit::LinearLe { affine, rhs_bound: hi_b };
-                        s2.generals[gi] = GeneralLit::LinearLe { affine: neg_aff, rhs_bound: lo_b };
+                        let (Some(left), Some(right)) = (
+                            s1.generals.as_mut_slice().get_mut(gi),
+                            s2.generals.as_mut_slice().get_mut(gi),
+                        ) else {
+                            return TaskOutcome::Unknown(UnknownReason::NonDifferenceIncomplete);
+                        };
+                        *left = GeneralLit::LinearLe { affine, rhs_bound: hi_b };
+                        *right = GeneralLit::LinearLe { affine: neg_aff, rhs_bound: lo_b };
                         if queue
                             .try_push(TableauTask { goals: OwnVec::new_in(scratch), state: s2 })
                             .is_err()
@@ -2122,20 +2093,12 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         return TaskOutcome::Expanded;
                     }
                 }
-                gi += 1;
             }
         }
 
         // Sound fallback: never falsely claim Proved or return an unverified counterexample!
-        let mut has_nonlinear = false;
-        let mut gi = 0;
-        while gi < state.generals.len() {
-            if matches!(state.generals[gi], GeneralLit::NonLinear { .. }) {
-                has_nonlinear = true;
-                break;
-            }
-            gi += 1;
-        }
+        let has_nonlinear = state.generals.as_slice().iter()
+            .any(|literal| matches!(literal, GeneralLit::NonLinear { .. }));
         if has_nonlinear {
             TaskOutcome::Unknown(UnknownReason::NonLinear)
         } else {
@@ -2151,11 +2114,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         dist: &mut [i128],
     ) -> Result<bool, UnknownReason> {
         let n = dist.len();
-        let mut i = 0;
-        while i < n {
-            dist[i] = 0;
-            i += 1;
-        }
+        dist.fill(0);
         if edges.is_empty() {
             return Ok(true);
         }
@@ -2163,14 +2122,14 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let mut round = 0;
         while round < n {
             let mut relaxed = false;
-            let mut ei = 0;
-            while ei < edges.len() {
+            for e in edges {
                 self.charge(1)?;
-                let e = edges[ei];
                 let u = e.from.index();
                 let v = e.to.index();
-                let cand = dist[u].checked_add(e.weight).ok_or(UnknownReason::WeightOverflow)?;
-                if cand < dist[v] {
+                let cand = dist.get(u).ok_or(UnknownReason::NonDifferenceIncomplete)?
+                    .checked_add(e.weight).ok_or(UnknownReason::WeightOverflow)?;
+                let dst = dist.get_mut(v).ok_or(UnknownReason::NonDifferenceIncomplete)?;
+                if cand < *dst {
                     if round + 1 == n {
                         // Negative cycle detected on the `|V|`-th iteration!
                         if self.plant_skip_neg_cycle {
@@ -2178,10 +2137,9 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         }
                         return Ok(false);
                     }
-                    dist[v] = cand;
+                    *dst = cand;
                     relaxed = true;
                 }
-                ei += 1;
             }
             if !relaxed {
                 return Ok(true);
@@ -2201,11 +2159,18 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         scratch: Alloc<'alloc>,
     ) -> Result<(), UnknownReason> {
         let n = dist.len();
+        let missing = UnknownReason::NonDifferenceIncomplete;
+        // u32::MAX marks unvisited vertices, so component IDs must stay below it.
+        u32::try_from(n).map_err(|_| UnknownReason::AllocFailure)?;
+        if scc_out.len() != n {
+            return Err(missing);
+        }
+        let slots = n.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
         // Build CSR adjacency for forward & reverse 0-slack edges.
         let mut fwd_deg: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
         let mut rev_deg: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        fwd_deg.try_reserve(n + 1).map_err(|_| UnknownReason::AllocFailure)?;
-        rev_deg.try_reserve(n + 1).map_err(|_| UnknownReason::AllocFailure)?;
+        fwd_deg.try_reserve(slots).map_err(|_| UnknownReason::AllocFailure)?;
+        rev_deg.try_reserve(slots).map_err(|_| UnknownReason::AllocFailure)?;
         let mut i = 0;
         while i <= n {
             fwd_deg.try_push(0).map_err(|_| UnknownReason::AllocFailure)?;
@@ -2215,25 +2180,26 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
 
         // Every degree, prefix and cursor is bounded by the total tight edge count.
         let mut tight_count = 0u32;
-        let mut ei = 0;
-        while ei < edges.len() {
-            let e = edges[ei];
+        for e in edges {
             let u = e.from.index();
             let v = e.to.index();
-            if dist[u].checked_add(e.weight).ok_or(UnknownReason::WeightOverflow)? == dist[v] {
+            if dist.get(u).ok_or(missing)?.checked_add(e.weight)
+                .ok_or(UnknownReason::WeightOverflow)? == *dist.get(v).ok_or(missing)? {
                 tight_count = tight_count.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
-                fwd_deg[u + 1] += 1;
-                rev_deg[v + 1] += 1;
+                let fwd = fwd_deg.as_mut_slice().get_mut(u + 1).ok_or(missing)?;
+                let rev = rev_deg.as_mut_slice().get_mut(v + 1).ok_or(missing)?;
+                *fwd = fwd.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
+                *rev = rev.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
             }
-            ei += 1;
         }
 
         // Prefix sums.
-        let mut p = 0;
-        while p < n {
-            fwd_deg[p + 1] += fwd_deg[p];
-            rev_deg[p + 1] += rev_deg[p];
-            p += 1;
+        for degrees in [fwd_deg.as_mut_slice(), rev_deg.as_mut_slice()] {
+            let mut sum = 0u32;
+            for degree in degrees {
+                sum = sum.checked_add(*degree).ok_or(UnknownReason::AllocFailure)?;
+                *degree = sum;
+            }
         }
 
         let tight_count = usize::try_from(tight_count).map_err(|_| UnknownReason::AllocFailure)?;
@@ -2250,23 +2216,25 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
 
         let mut fwd_cur: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
         let mut rev_cur: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        fwd_cur.try_extend_from_slice(&fwd_deg[..n]).map_err(|_| UnknownReason::AllocFailure)?;
-        rev_cur.try_extend_from_slice(&rev_deg[..n]).map_err(|_| UnknownReason::AllocFailure)?;
+        fwd_cur.try_extend_from_slice(fwd_deg.as_slice().get(..n).ok_or(missing)?)
+            .map_err(|_| UnknownReason::AllocFailure)?;
+        rev_cur.try_extend_from_slice(rev_deg.as_slice().get(..n).ok_or(missing)?)
+            .map_err(|_| UnknownReason::AllocFailure)?;
 
-        ei = 0;
-        while ei < edges.len() {
-            let e = edges[ei];
+        for e in edges {
             let u = e.from.index();
             let v = e.to.index();
-            if dist[u].checked_add(e.weight).ok_or(UnknownReason::WeightOverflow)? == dist[v] {
-                let fp = usize::try_from(fwd_cur[u]).map_err(|_| UnknownReason::AllocFailure)?;
-                fwd_adj[fp] = e.to;
-                fwd_cur[u] += 1;
-                let rp = usize::try_from(rev_cur[v]).map_err(|_| UnknownReason::AllocFailure)?;
-                rev_adj[rp] = e.from;
-                rev_cur[v] += 1;
+            if dist.get(u).ok_or(missing)?.checked_add(e.weight)
+                .ok_or(UnknownReason::WeightOverflow)? == *dist.get(v).ok_or(missing)? {
+                let cursor = fwd_cur.as_mut_slice().get_mut(u).ok_or(missing)?;
+                let fp = usize::try_from(*cursor).map_err(|_| UnknownReason::AllocFailure)?;
+                *fwd_adj.as_mut_slice().get_mut(fp).ok_or(missing)? = e.to;
+                *cursor = cursor.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
+                let cursor = rev_cur.as_mut_slice().get_mut(v).ok_or(missing)?;
+                let rp = usize::try_from(*cursor).map_err(|_| UnknownReason::AllocFailure)?;
+                *rev_adj.as_mut_slice().get_mut(rp).ok_or(missing)? = e.from;
+                *cursor = cursor.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
             }
-            ei += 1;
         }
 
         // Pass 1: iterative DFS on forward graph to compute finish order.
@@ -2284,26 +2252,28 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
 
         let mut start = 0;
         while start < n {
-            if visited[start] == 0 {
-                visited[start] = 1;
+            let mark = visited.as_mut_slice().get_mut(start).ok_or(missing)?;
+            if *mark == 0 {
+                *mark = 1;
                 stack
-                    .try_push((TermId::from_index(start), fwd_deg[start]))
+                    .try_push((TermId(start), *fwd_deg.as_slice().get(start).ok_or(missing)?))
                     .map_err(|_| UnknownReason::AllocFailure)?;
                 while let Some((node, edge_pos)) = stack.pop() {
                     self.charge(1)?;
-                    let end = fwd_deg[node.index() + 1];
+                    let end = *fwd_deg.as_slice().get(node.index() + 1).ok_or(missing)?;
                     if edge_pos < end {
                         let offset = usize::try_from(edge_pos)
                             .map_err(|_| UnknownReason::AllocFailure)?;
-                        let next = fwd_adj[offset];
+                        let next = *fwd_adj.as_slice().get(offset).ok_or(missing)?;
                         stack
                             .try_push((node, edge_pos + 1))
                             .map_err(|_| UnknownReason::AllocFailure)?;
                         let next_index = next.index();
-                        if visited[next_index] == 0 {
-                            visited[next_index] = 1;
+                        let mark = visited.as_mut_slice().get_mut(next_index).ok_or(missing)?;
+                        if *mark == 0 {
+                            *mark = 1;
                             stack
-                                .try_push((next, fwd_deg[next_index]))
+                                .try_push((next, *fwd_deg.as_slice().get(next_index).ok_or(missing)?))
                                 .map_err(|_| UnknownReason::AllocFailure)?;
                         }
                     } else {
@@ -2315,49 +2285,44 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         }
 
         // Pass 2: iterative DFS on reversed graph in reverse finish order.
-        let mut c = 0;
-        while c < n {
-            scc_out[c] = u32::MAX;
-            c += 1;
-        }
+        scc_out.fill(u32::MAX);
         let mut comp_id = 0u32;
         let mut rev_stack: OwnVec<TermId, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        let mut oi = order.len();
-        while oi > 0 {
-            oi -= 1;
-            let root = order[oi];
+        for &root in order.as_slice().iter().rev() {
             let root_index = root.index();
-            if scc_out[root_index] == u32::MAX {
-                scc_out[root_index] = comp_id;
+            let mark = scc_out.get_mut(root_index).ok_or(missing)?;
+            if *mark == u32::MAX {
+                *mark = comp_id;
                 rev_stack.try_push(root).map_err(|_| UnknownReason::AllocFailure)?;
                 while let Some(u) = rev_stack.pop() {
                     self.charge(1)?;
                     let u_index = u.index();
-                    let mut pos = rev_deg[u_index];
-                    let end = rev_deg[u_index + 1];
+                    let mut pos = *rev_deg.as_slice().get(u_index).ok_or(missing)?;
+                    let end = *rev_deg.as_slice().get(u_index + 1).ok_or(missing)?;
                     while pos < end {
                         let offset =
                             usize::try_from(pos).map_err(|_| UnknownReason::AllocFailure)?;
-                        let nb = rev_adj[offset];
+                        let nb = *rev_adj.as_slice().get(offset).ok_or(missing)?;
                         let nb_index = nb.index();
-                        if scc_out[nb_index] == u32::MAX {
-                            scc_out[nb_index] = comp_id;
+                        let mark = scc_out.get_mut(nb_index).ok_or(missing)?;
+                        if *mark == u32::MAX {
+                            *mark = comp_id;
                             rev_stack.try_push(nb).map_err(|_| UnknownReason::AllocFailure)?;
                         }
                         pos += 1;
                     }
                 }
-                comp_id += 1;
+                comp_id = comp_id.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
             }
         }
         Ok(())
     }
 
     #[inline]
-    fn entailed_equal(a: TermId, b: TermId, dist: &[i128], scc: &[u32]) -> bool {
-        let ua = a.index();
-        let ub = b.index();
-        ua == ub || (scc[ua] == scc[ub] && dist[ua] == dist[ub])
+    fn entailed_equal(a: TermId, b: TermId, dist: &[i128], scc: &[u32]) -> Result<bool, UnknownReason> {
+        let entry = |id: TermId| scc.get(id.index()).zip(dist.get(id.index()))
+            .ok_or(UnknownReason::NonDifferenceIncomplete);
+        Ok(entry(a)? == entry(b)?)
     }
 
     /// Propagates congruence equalities (`a == b ==> len(a) == len(b)`, `f(a) == f(b)`,
@@ -2372,7 +2337,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let mut changed = false;
         let mut i = 0;
         while i < n {
-            let ti = self.terms.get(TermId::from_index(i));
+            let ti = *self.terms.terms.as_slice().get(i).ok_or(UnknownReason::NonDifferenceIncomplete)?;
             if !matches!(ti, Term::Len(_) | Term::App { .. }) {
                 i += 1;
                 continue;
@@ -2380,14 +2345,14 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             let mut j = i + 1;
             while j < n {
                 self.charge(1)?;
-                let tj = self.terms.get(TermId::from_index(j));
+                let tj = *self.terms.terms.as_slice().get(j).ok_or(UnknownReason::NonDifferenceIncomplete)?;
                 let congruent = match (ti, tj) {
                     (Term::Len(va), Term::Len(vb)) => {
                         match (
                             self.terms.find_term(Term::Var(va)),
                             self.terms.find_term(Term::Var(vb)),
                         ) {
-                            (Some(ta), Some(tb)) => Self::entailed_equal(ta, tb, dist, scc),
+                            (Some(ta), Some(tb)) => Self::entailed_equal(ta, tb, dist, scc)?,
                             (None, None | Some(_)) | (Some(_), None) => false,
                         }
                     }
@@ -2396,8 +2361,14 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         Term::App { func: f2, args_start: b, args_len: n2 },
                     ) if f1 == f2 && n1 == n2 => {
                         self.charge(u32::from(n1))?;
-                        self.terms.arguments(a, n1)?.iter().zip(self.terms.arguments(b, n2)?)
-                            .all(|(&x, &y)| Self::entailed_equal(x, y, dist, scc))
+                        let mut equal = true;
+                        for (&x, &y) in self.terms.arguments(a, n1)?.iter().zip(self.terms.arguments(b, n2)?) {
+                            if !Self::entailed_equal(x, y, dist, scc)? {
+                                equal = false;
+                                break;
+                            }
+                        }
+                        equal
                     }
                     (
                         Term::Zero | Term::Var(_) | Term::ConstAlias(_) | Term::ShiftAlias { .. }
@@ -2407,11 +2378,11 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     ) => false,
                 };
                 if congruent
-                    && !Self::entailed_equal(TermId::from_index(i), TermId::from_index(j), dist, scc)
+                    && !Self::entailed_equal(TermId(i), TermId(j), dist, scc)?
                 {
                     self.charge(1)?;
-                    let a = TermId::from_index(i);
-                    let b = TermId::from_index(j);
+                    let a = TermId(i);
+                    let b = TermId(j);
                     edges
                         .try_push(DiffEdge { from: a, to: b, weight: 0 })
                         .map_err(|_| UnknownReason::AllocFailure)?;
@@ -2438,10 +2409,9 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let intervals = self.compute_term_intervals(state.edges.as_slice(), scratch)?;
         let mut tightened = false;
 
-        let mut gi = 0;
-        while gi < state.generals.len() {
+        for &literal in state.generals.as_slice() {
             self.charge(1)?;
-            match state.generals[gi] {
+            match literal {
                 GeneralLit::LinearLe { affine, rhs_bound } => {
                     let iv = eval_affine_interval(affine, intervals.as_slice())?;
                     if let Some(lo) = iv.lo {
@@ -2451,14 +2421,12 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     }
                     // Backward tightening for each term `c_j * t_j <= rhs_bound - Σ_{i!=j} c_i * t_i`.
                     let active = affine.active_terms();
-                    let mut j = 0;
-                    while j < active.len() {
+                    for (j, &(tj, cj)) in active.iter().enumerate() {
                         let mut rest_lo: Option<i128> = Some(0);
-                        let mut k = 0;
-                        while k < active.len() {
+                        for (k, &(tk, ck)) in active.iter().enumerate() {
                             if k != j {
-                                let (tk, ck) = active[k];
-                                let term_iv = intervals[tk.index()].scale(ck)?;
+                                let term_iv = intervals.as_slice().get(tk.index())
+                                    .ok_or(UnknownReason::NonDifferenceIncomplete)?.scale(ck)?;
                                 rest_lo = match (rest_lo, term_iv.lo) {
                                     (Some(acc), Some(tlo)) => Some(acc.checked_add(tlo)
                                         .ok_or(UnknownReason::WeightOverflow)?),
@@ -2468,12 +2436,11 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                                     break;
                                 }
                             }
-                            k += 1;
                         }
                         if let Some(rlo) = rest_lo {
                             let rem = rhs_bound.checked_sub(rlo).ok_or(UnknownReason::WeightOverflow)?;
-                            let (tj, cj) = active[j];
-                            let cur = intervals[tj.index()];
+                            let cur = intervals.as_slice().get(tj.index())
+                                .ok_or(UnknownReason::NonDifferenceIncomplete)?;
                             // A negative coefficient yields -t <= floor(rem / -cj).
                             // Keep the quotient as the edge weight in either direction.
                             let magnitude = cj.checked_abs().ok_or(UnknownReason::WeightOverflow)?;
@@ -2491,7 +2458,6 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                                 tightened = true;
                             }
                         }
-                        j += 1;
                     }
                 }
                 GeneralLit::LinearNe { affine, rhs_val } => {
@@ -2519,7 +2485,6 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     }
                 }
             }
-            gi += 1;
         }
 
         if tightened { Ok(IntervalOutcome::Tightened) } else { Ok(IntervalOutcome::Stable) }
@@ -2549,19 +2514,18 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let mut r = 0;
         while r < n {
             let mut changed = false;
-            let mut ei = 0;
-            while ei < edges.len() {
+            for e in edges {
                 self.charge(1)?;
-                let e = edges[ei];
-                if let Some(du) = hi[e.from.index()] {
+                if let Some(du) = *hi.as_slice().get(e.from.index())
+                    .ok_or(UnknownReason::NonDifferenceIncomplete)? {
                     let cand = du.checked_add(e.weight).ok_or(UnknownReason::WeightOverflow)?;
-                    let dst = &mut hi[e.to.index()];
+                    let dst = hi.as_mut_slice().get_mut(e.to.index())
+                        .ok_or(UnknownReason::NonDifferenceIncomplete)?;
                     if dst.map_or(true, |cur| cand < cur) {
                         *dst = Some(cand);
                         changed = true;
                     }
                 }
-                ei += 1;
             }
             if !changed {
                 break;
@@ -2573,19 +2537,18 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         r = 0;
         while r < n {
             let mut changed = false;
-            let mut ei = 0;
-            while ei < edges.len() {
+            for e in edges {
                 self.charge(1)?;
-                let e = edges[ei];
-                if let Some(dv) = neg_lo[e.to.index()] {
+                if let Some(dv) = *neg_lo.as_slice().get(e.to.index())
+                    .ok_or(UnknownReason::NonDifferenceIncomplete)? {
                     let cand = dv.checked_add(e.weight).ok_or(UnknownReason::WeightOverflow)?;
-                    let dst = &mut neg_lo[e.from.index()];
+                    let dst = neg_lo.as_mut_slice().get_mut(e.from.index())
+                        .ok_or(UnknownReason::NonDifferenceIncomplete)?;
                     if dst.map_or(true, |cur| cand < cur) {
                         *dst = Some(cand);
                         changed = true;
                     }
                 }
-                ei += 1;
             }
             if !changed {
                 break;
@@ -2595,12 +2558,10 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
 
         let mut out: OwnVec<Interval, Alloc<'alloc>> = OwnVec::new_in(scratch);
         out.try_reserve(n).map_err(|_| UnknownReason::AllocFailure)?;
-        let mut k = 0;
-        while k < n {
-            let lo = neg_lo[k].map(|nl| nl.checked_neg().ok_or(UnknownReason::WeightOverflow))
+        for (&neg, &upper) in neg_lo.as_slice().iter().zip(hi.as_slice()) {
+            let lo = neg.map(|nl| nl.checked_neg().ok_or(UnknownReason::WeightOverflow))
                 .transpose()?;
-            out.try_push(Interval { lo, hi: hi[k] }).map_err(|_| UnknownReason::AllocFailure)?;
-            k += 1;
+            out.try_push(Interval { lo, hi: upper }).map_err(|_| UnknownReason::AllocFailure)?;
         }
         Ok(out)
     }
@@ -2658,7 +2619,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 self.budget.charge(1).map_err(|(used, limit)| {
                     UnknownReason::StepBudgetExhausted { used, limit }
                 })?;
-                if value(TermId::from_index(i))? != value(TermId::from_index(j))? {
+                if value(TermId(i))? != value(TermId(j))? {
                     match (ti, tj) {
                         (Term::Len(va), Term::Len(vb)) => {
                             let a = self.terms.find_term(Term::Var(va))
@@ -2683,7 +2644,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                                     equal = false;
                                     break;
                                 }
-                                if split.is_none() && !Self::entailed_equal(x, y, vals, scc) {
+                                if split.is_none() && !Self::entailed_equal(x, y, vals, scc)? {
                                     split = Some((x, y));
                                 }
                             }
@@ -2711,8 +2672,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         queue: &mut OwnVec<TableauTask<'alloc>, Alloc<'alloc>>,
         scratch: Alloc<'alloc>,
     ) -> TaskOutcome<'id> {
-        let mut idx = 0;
-        while idx < choices.len() {
+        for (idx, &choice) in choices.iter().enumerate() {
             if idx + 1 < choices.len() {
                 if let Err(reason) = self.reserve_branch() {
                     return TaskOutcome::Unknown(reason);
@@ -2722,7 +2682,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 Ok(s) => s,
                 Err(reason) => return TaskOutcome::Unknown(reason),
             };
-            if branch.edges.try_push(choices[idx]).is_err() {
+            if branch.edges.try_push(choice).is_err() {
                 return TaskOutcome::Unknown(UnknownReason::AllocFailure);
             }
             if queue
@@ -2731,7 +2691,6 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             {
                 return TaskOutcome::Unknown(UnknownReason::AllocFailure);
             }
-            idx += 1;
         }
         TaskOutcome::Expanded
     }
@@ -2820,9 +2779,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 return Some(TaskOutcome::Unknown(UnknownReason::AllocFailure));
             }
             let mut all_finite = true;
-            let mut i = 0;
-            while i < n {
-                let v = if use_hi { intervals[i].hi } else { intervals[i].lo };
+            for interval in intervals.as_slice() {
+                let v = if use_hi { interval.hi } else { interval.lo };
                 match v {
                     Some(x) => {
                         if vals.try_push(x).is_err() {
@@ -2834,30 +2792,34 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         break;
                     }
                 }
-                i += 1;
             }
             if !all_finite {
                 continue;
             }
             let candidate = || {
+                let value = |term: TermId| vals.as_slice().get(term.index()).copied()
+                    .ok_or(UnknownReason::NonDifferenceIncomplete);
+                let difference = |to, from| value(to)?.checked_sub(value(from)?)
+                    .ok_or(UnknownReason::WeightOverflow);
                 for edge in state.edges.as_slice() {
-                    if vals[edge.to.index()].checked_sub(vals[edge.from.index()])? > edge.weight {
-                        return Some(false);
+                    if difference(edge.to, edge.from)? > edge.weight {
+                        return Ok(false);
                     }
                 }
                 if !self.plant_ignore_diseq {
                     for dq in state.diseqs.as_slice() {
-                        if vals[dq.to.index()].checked_sub(vals[dq.from.index()])? == dq.diff {
-                            return Some(false);
+                        if difference(dq.to, dq.from)? == dq.diff {
+                            return Ok(false);
                         }
                     }
                 }
                 self.model_satisfies_generals(vals.as_slice(), state.generals.as_slice())
+                    .ok_or(UnknownReason::WeightOverflow)
             };
             match candidate() {
-                None => return Some(TaskOutcome::Unknown(UnknownReason::WeightOverflow)),
-                Some(false) => continue,
-                Some(true) => {}
+                Err(reason) => return Some(TaskOutcome::Unknown(reason)),
+                Ok(false) => continue,
+                Ok(true) => {}
             }
             if !self.plant_skip_congruence {
                 match self.find_congruence_model_conflict(vals.as_slice(), scc) {
@@ -2977,12 +2939,10 @@ fn eval_pruned_falsifies(
     goal: PredId,
     model: &Model<'_>,
 ) -> bool {
-    let mut i = 0;
-    while i < assumptions.len() {
-        if ir.eval_pred(assumptions[i], model) != Some(true) {
+    for &assumption in assumptions {
+        if ir.eval_pred(assumption, model) != Some(true) {
             return false;
         }
-        i += 1;
     }
     ir.eval_pred(goal, model) == Some(false)
 }
@@ -2996,25 +2956,17 @@ enum IntervalOutcome {
 
 fn eval_affine(affine: AffineExpr, vals: &[i128]) -> Option<i128> {
     let mut acc = affine.constant;
-    let active = affine.active_terms();
-    let mut i = 0;
-    while i < active.len() {
-        let (tid, c) = active[i];
-        let term = vals[tid.index()].checked_mul(c)?;
+    for &(tid, c) in affine.active_terms() {
+        let term = vals.get(tid.index())?.checked_mul(c)?;
         acc = acc.checked_add(term)?;
-        i += 1;
     }
     Some(acc)
 }
 
 fn eval_affine_interval(affine: AffineExpr, intervals: &[Interval]) -> Result<Interval, UnknownReason> {
     let mut acc = Interval::exact(affine.constant);
-    let active = affine.active_terms();
-    let mut i = 0;
-    while i < active.len() {
-        let (tid, c) = active[i];
-        acc = acc.add(intervals[tid.index()].scale(c)?)?;
-        i += 1;
+    for &(tid, c) in affine.active_terms() {
+        acc = acc.add(intervals.get(tid.index()).ok_or(UnknownReason::NonDifferenceIncomplete)?.scale(c)?)?;
     }
     Ok(acc)
 }

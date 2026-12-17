@@ -575,14 +575,11 @@ struct VcGen<'a, 'id> {
 impl<'a, 'id> VcGen<'a, 'id> {
     fn check_vc_cap(&self, count: usize) -> Result<(), VerifyError> {
         let limit = self.ir.limits().max_vcs;
-        if !matches!(u32::try_from(count), Ok(n) if n <= limit) {
-            let [b0, b1, b2, b3, ..] = count.to_le_bytes();
-            return Err(VerifyError::TooManyVcs {
-                count: u32::from_le_bytes([b0, b1, b2, b3]),
-                limit,
-            });
+        match u32::try_from(count) {
+            Ok(n) if n <= limit => Ok(()),
+            Ok(n) => Err(VerifyError::TooManyVcs { count: n, limit }),
+            Err(_) => Err(VerifyError::TooManyVcs { count: u32::MAX, limit }),
         }
-        Ok(())
     }
 
     fn entry_domain(
@@ -678,10 +675,8 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 items
                     .try_extend_from_slice(self.ir.seq_items(start, len))
                     .map_err(|_| VerifyError::AllocFailure)?;
-                let mut idx = items.len();
-                while idx > 0 {
-                    idx -= 1;
-                    obs = self.wp_stmt(items[idx], obs, depth + 1, alloc)?;
+                for &item in items.as_slice().iter().rev() {
+                    obs = self.wp_stmt(item, obs, depth + 1, alloc)?;
                 }
                 Ok(obs)
             }
@@ -815,37 +810,37 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 let mut combined: OwnVec<PendingOb, Alloc<'alloc>> = OwnVec::new_in(scratch_alloc);
 
                 // Merge shared post-branch obligations without doubling VC count.
-                let mut i = 0;
-                while i < orig_len {
+                let mut then_obs = then_out.as_slice().iter();
+                let mut else_obs = else_out.as_slice().iter();
+                // A short branch would silently discard a continuation if zipped.
+                for _ in 0..orig_len {
                     self.budget.step()?;
-                    let g_then = self.ir.implies(cond, then_out[i].pred, alloc)?;
-                    let g_else = self.ir.implies(not_cond, else_out[i].pred, alloc)?;
+                    let (Some(left), Some(right)) = (then_obs.next(), else_obs.next()) else {
+                        return Err(VerifyError::InvalidStmt { stmt: stmt_id, count: self.ir.stmt_count() });
+                    };
+                    let g_then = self.ir.implies(cond, left.pred, alloc)?;
+                    let g_else = self.ir.implies(not_cond, right.pred, alloc)?;
                     let both = self.ir.and(g_then, g_else, alloc)?;
                     combined
-                        .try_push(PendingOb { kind: then_out[i].kind, pred: both })
+                        .try_push(PendingOb { kind: left.kind, pred: both })
                         .map_err(|_| VerifyError::AllocFailure)?;
-                    i += 1;
                 }
                 // Branch-local obligations (checks/loops inside then or else).
-                let mut j = orig_len;
-                while j < then_out.len() {
+                for ob in then_obs {
                     self.budget.step()?;
                     self.check_vc_cap(combined.len() + 1)?;
-                    let g = self.ir.implies(cond, then_out[j].pred, alloc)?;
+                    let g = self.ir.implies(cond, ob.pred, alloc)?;
                     combined
-                        .try_push(PendingOb { kind: then_out[j].kind, pred: g })
+                        .try_push(PendingOb { kind: ob.kind, pred: g })
                         .map_err(|_| VerifyError::AllocFailure)?;
-                    j += 1;
                 }
-                let mut k = orig_len;
-                while k < else_out.len() {
+                for ob in else_obs {
                     self.budget.step()?;
                     self.check_vc_cap(combined.len() + 1)?;
-                    let g = self.ir.implies(not_cond, else_out[k].pred, alloc)?;
+                    let g = self.ir.implies(not_cond, ob.pred, alloc)?;
                     combined
-                        .try_push(PendingOb { kind: else_out[k].kind, pred: g })
+                        .try_push(PendingOb { kind: ob.kind, pred: g })
                         .map_err(|_| VerifyError::AllocFailure)?;
-                    k += 1;
                 }
                 Ok(combined)
             }
@@ -870,9 +865,7 @@ impl<'a, 'id> VcGen<'a, 'id> {
                     OwnVec::new_in(scratch_alloc);
                 let mut exit_map: OwnVec<(VarId, ExprId), Alloc<'alloc>> =
                     OwnVec::new_in(scratch_alloc);
-                let mut m = 0;
-                while m < modified.len() {
-                    let v = modified[m];
+                for &v in modified.as_slice() {
                     let v_iter = self.ir.add_synthetic_var(v, IntSort::Int, "_iter", alloc)?;
                     let v_iter_e = self.ir.var(v_iter, alloc)?;
                     iter_map.try_push((v, v_iter_e)).map_err(|_| VerifyError::AllocFailure)?;
@@ -880,7 +873,6 @@ impl<'a, 'id> VcGen<'a, 'id> {
                     let v_exit = self.ir.add_synthetic_var(v, IntSort::Int, "_exit", alloc)?;
                     let v_exit_e = self.ir.var(v_exit, alloc)?;
                     exit_map.try_push((v, v_exit_e)).map_err(|_| VerifyError::AllocFailure)?;
-                    m += 1;
                 }
 
                 // 3. Compute WP of loop body with target invariant (inductive step + body checks).
@@ -982,10 +974,8 @@ impl<'a, 'id> VcGen<'a, 'id> {
                 items
                     .try_extend_from_slice(self.ir.seq_items(start, len))
                     .map_err(|_| VerifyError::AllocFailure)?;
-                let mut i = 0;
-                while i < items.len() {
-                    self.collect_modified_vars(items[i], out, depth + 1, scratch_alloc)?;
-                    i += 1;
+                for &item in items.as_slice() {
+                    self.collect_modified_vars(item, out, depth + 1, scratch_alloc)?;
                 }
                 Ok(())
             }

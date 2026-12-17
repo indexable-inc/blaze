@@ -76,6 +76,9 @@ impl RunDirs {
     pub(super) fn make(&mut self, n: u64) -> io::Result<PathBuf> {
         let mut name = [0u8; 48];
         let name = name_of(std::process::id(), n, &mut name);
+        if name.is_empty() {
+            return Err(io::Error::other("could not format the run directory name"));
+        }
         // alloc: none once as many runs have ended as run at once; their paths are kept.
         let mut path = self.free.pop().unwrap_or_default();
         path.as_mut_os_string().clear();
@@ -94,7 +97,7 @@ impl RunDirs {
                 Err(error) => error,
             };
             tries += 1;
-            match error.raw_os_error().map(|it| it as u32) {
+            match error.raw_os_error().map(|it| u32::from_ne_bytes(it.to_ne_bytes())) {
                 // Left by a driver of this process id that ended before removing it.
                 Some(ERROR_ALREADY_EXISTS) if tries < 3 => self.remove_tree(),
                 // alloc: the first run's, once: `.blaze-spawn` and the root.
@@ -133,20 +136,34 @@ impl RunDirs {
     /// The directory `wide` names removed, with everything under it. A link inside (a junction,
     /// a symbolic link) is removed itself, never what it points at.
     fn remove_tree(&mut self) {
-        let at = self.wide.len();
-        self.wide.extend_from_slice(&[BACKSLASH, b'*' as u16, 0]);
+        // Keep only ancestor searches and path lengths, reusing one result buffer.
+        let mut parents: Vec<(Search, usize)> = Vec::new();
         // SAFETY: all zeros is a valid buffer for the call to fill.
         let mut found: WIN32_FIND_DATAW = unsafe { core::mem::zeroed() };
-        // SAFETY: a NUL-terminated pattern and a buffer to fill.
-        let find = unsafe { FindFirstFileW(self.wide.as_ptr(), &mut found) };
-        self.wide.truncate(at);
-        if !find.is_invalid() {
-            let search = Search(find);
+        'descend: loop {
+            let mut at = self.wide.len();
+            self.wide.extend_from_slice(&[BACKSLASH, b'*' as u16, 0]);
+            // SAFETY: a NUL-terminated pattern and a buffer to fill.
+            let find = unsafe { FindFirstFileW(self.wide.as_ptr(), &mut found) };
+            self.wide.truncate(at);
+            let mut current = (!find.is_invalid()).then(|| Search(find));
             loop {
-                let len =
-                    found.cFileName.iter().position(|&it| it == 0).unwrap_or(found.cFileName.len());
-                let name = &found.cFileName[..len];
-                if name != [b'.' as u16] && name != [b'.' as u16, b'.' as u16] {
+                let Some(search) = current.take() else {
+                    self.with_nul(|wide| {
+                        // SAFETY: a NUL-terminated path.
+                        unsafe { RemoveDirectoryW(wide) };
+                    });
+                    let Some((parent, len)) = parents.pop() else { break 'descend };
+                    at = len;
+                    self.wide.truncate(at);
+                    // SAFETY: the parent's search is still open.
+                    if unsafe { FindNextFileW(parent.0, &mut found) }.is_true() {
+                        current = Some(parent);
+                    }
+                    continue;
+                };
+                let name = found.cFileName.split(|&unit| unit == 0).next().unwrap_or_default();
+                if !name.is_empty() && name != [b'.' as u16] && name != [b'.' as u16, b'.' as u16] {
                     self.wide.push(BACKSLASH);
                     self.wide.extend_from_slice(name);
                     let attributes = found.dwFileAttributes;
@@ -154,12 +171,15 @@ impl RunDirs {
                         attributes & FILE_ATTRIBUTE_DIRECTORY != 0,
                         attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
                     ) {
-                        (true, false) => self.remove_tree(),
+                        (true, false) => {
+                            parents.push((search, at));
+                            continue 'descend;
+                        }
                         (true, true) => self.with_nul(|wide| {
                             // SAFETY: a NUL-terminated path.
                             unsafe { RemoveDirectoryW(wide) };
                         }),
-                        (false, _) => self.with_nul(|wide| {
+                        (false, false) | (false, true) => self.with_nul(|wide| {
                             // SAFETY: `wide` is NUL-terminated and borrowed across the call,
                             // which keeps no pointer to it; a missing NUL would read past it.
                             let deleted = unsafe { DeleteFileW(wide) }.is_true();
@@ -174,15 +194,11 @@ impl RunDirs {
                     self.wide.truncate(at);
                 }
                 // SAFETY: the search `FindFirstFileW` opened, and a buffer to fill.
-                if !unsafe { FindNextFileW(search.0, &mut found) }.is_true() {
-                    break;
+                if unsafe { FindNextFileW(search.0, &mut found) }.is_true() {
+                    current = Some(search);
                 }
             }
         }
-        self.with_nul(|wide| {
-            // SAFETY: a NUL-terminated path.
-            unsafe { RemoveDirectoryW(wide) };
-        });
     }
 
     /// `call` given `wide`, NUL-terminated for it.
@@ -195,27 +211,15 @@ impl RunDirs {
 
 /// `<pid>-<n>`, in `into`.
 fn name_of(pid: u32, n: u64, into: &mut [u8; 48]) -> &str {
-    let mut len = 0;
-    for (at, number) in [u64::from(pid), n].into_iter().enumerate() {
-        if at > 0 {
-            into[len] = b'-';
-            len += 1;
-        }
-        let mut digits = [0u8; 20];
-        let mut first = digits.len();
-        let mut rest = number;
-        loop {
-            first -= 1;
-            digits[first] = b'0' + (rest % 10) as u8;
-            rest /= 10;
-            if rest == 0 {
-                break;
-            }
-        }
-        into[len..len + digits.len() - first].copy_from_slice(&digits[first..]);
-        len += digits.len() - first;
+    use std::io::Write as _;
+    // At most 10 + 1 + 20 ASCII bytes. An empty name signals failure to make().
+    let mut rest: &mut [u8] = into;
+    if write!(&mut rest, "{pid}-{n}").is_err() {
+        return "";
     }
-    core::str::from_utf8(&into[..len]).expect("ASCII digits and a dash")
+    let remaining = rest.len();
+    let Some(name) = into.get(..into.len() - remaining) else { return "" };
+    core::str::from_utf8(name).unwrap_or("")
 }
 
 #[cfg(test)]

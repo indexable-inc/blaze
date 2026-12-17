@@ -57,6 +57,16 @@
       "files": [
         "crates/blaze-tool-prove/src/prove_command.rs"
       ]
+    },
+    {
+      "lane": "H312",
+      "summary": "Safe-by-default checked prover parsing/workspace access and capped preallocations across 3 modules.",
+      "mechanism": "Replaced unchecked token/expression/branch/workspace accesses and capped input-derived Vec preallocations in main.rs, prove_command.rs, and verification_body/ackermann.rs; replaced newly added is_some_and calls for Stage-0 compatibility (preserving the intentional core::ptr::from_ref Rust source-string prover fixture). Static review only; no builds, checks, or tests ran.",
+      "files": [
+        "crates/blaze-tool-prove/src/main.rs",
+        "crates/blaze-tool-prove/src/prove_command.rs",
+        "crates/blaze-tool-prove/src/verification_body/ackermann.rs"
+      ]
     }
   ],
   "open": [],
@@ -67,6 +77,7 @@
   },
   "conclusions": [
     "prove_command verifies all k-induction base certificates 0..k (#3870).",
-    "Wave-2 H22 audit cleared all P0/P1 arithmetic, overflow, initializer, and width-preservation soundness bugs (#3885)."
+    "Wave-2 H22 audit cleared all P0/P1 arithmetic, overflow, initializer, and width-preservation soundness bugs (#3885).",
+    "H312 safe-by-default audit hardened 3 prover modules and capped input-derived preallocations (static review only)."
   ]
 }

@@ -79,6 +79,25 @@
         "crates/blaze-pqc/src/hybrid.rs",
         "crates/blaze-pqc/src/hybrid_sig.rs"
       ]
+    },
+    {
+      "lane": "H312",
+      "summary": "Safe-by-default checked indexing, fallible AEAD sealing, and constant-time-preserving hardening across 12 modules.",
+      "mechanism": "Replaced production slice/array indexing and narrowing casts with checked accessors, array destructuring, and const-compatible slice splitting across AES-GCM, ChaCha20-Poly1305, Ed25519, X25519, NIST ECC, RSA, ML-KEM, ML-DSA, FrodoKEM, HQC, McEliece, and SLH-DSA while preserving constant-time execution; added fallible try_seal_in_place wired into channel.rs and kept infallible seal_in_place length checks before buffer mutation. Zero Stage-0 traps found. Static review only; no builds, checks, or tests ran.",
+      "files": [
+        "crates/blaze-pqc/src/aes_gcm.rs",
+        "crates/blaze-pqc/src/channel.rs",
+        "crates/blaze-pqc/src/ed25519_sign.rs",
+        "crates/blaze-pqc/src/frodokem.rs",
+        "crates/blaze-pqc/src/hqc.rs",
+        "crates/blaze-pqc/src/mceliece.rs",
+        "crates/blaze-pqc/src/ml_kem.rs",
+        "crates/blaze-pqc/src/mldsa65.rs",
+        "crates/blaze-pqc/src/nist_ecc.rs",
+        "crates/blaze-pqc/src/rsa.rs",
+        "crates/blaze-pqc/src/slh_dsa.rs",
+        "crates/blaze-pqc/src/x25519.rs"
+      ]
     }
   ],
   "open": [],
@@ -91,6 +110,7 @@
     "Constant-time comparison barriers, fenced zeroization, AES-GCM/HMAC bounds, single-use channel/hybrid handshakes, and DER/ECC/KEM/signature validation are hardened by construction (#3912).",
     "Cross-crate crypto seam verified (#3936): hmac.rs binds 32-byte SHA-256 (blaze-sha256) and 48-byte SHA-384 (blaze-ed25519::sha512), aes_gcm.rs binds 32-byte BLAKE3/SHA-256 multipart digests, and hybrid/hybrid_sig delegate Ed25519 verification to blaze-ed25519.",
     "Preserves #![forbid(unsafe_code)] with zero dependency on non-cryptographic blaze-rng (#3936).",
-    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936)."
+    "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936).",
+    "H312 safe-by-default audit hardened 12 crypto modules and wired fallible AEAD sealing into channel.rs with zero Stage-0 traps (static review only)."
   ]
 }

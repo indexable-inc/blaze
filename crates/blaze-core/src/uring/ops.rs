@@ -279,13 +279,12 @@ impl Ops {
         let id = self.hot.insert(hot);
         let at = id.index() as usize;
         // A slab grows by one slot at a time, so a new slot is the columns' next.
-        debug_assert!(at <= self.bufs.len());
-        if at == self.bufs.len() {
+        if let (Some(bytes), Some(record)) = (self.bufs.get_mut(at), self.cold.get_mut(at)) {
+            *bytes = buf;
+            *record = cold;
+        } else {
             self.bufs.push(buf);
             self.cold.push(cold);
-        } else {
-            self.bufs[at] = buf;
-            self.cold[at] = cold;
         }
         id
     }
@@ -316,34 +315,35 @@ impl Ops {
 
     /// The buffer of `id`, which is in flight.
     #[inline]
-    pub(super) fn buf(&self, id: Id) -> &Vec<u8> {
-        debug_assert!(self.contains(id));
-        &self.bufs[id.index() as usize]
+    pub(super) fn buf(&self, id: Id) -> Option<&Vec<u8>> {
+        self.hot.get(id)?;
+        self.bufs.get(id.index() as usize)
     }
 
     #[inline]
-    pub(super) fn buf_mut(&mut self, id: Id) -> &mut Vec<u8> {
-        debug_assert!(self.contains(id));
-        &mut self.bufs[id.index() as usize]
+    pub(super) fn buf_mut(&mut self, id: Id) -> Option<&mut Vec<u8>> {
+        self.hot.get(id)?;
+        self.bufs.get_mut(id.index() as usize)
     }
 
     #[inline]
-    pub(super) fn cold(&self, id: Id) -> &Cold {
-        debug_assert!(self.contains(id));
-        &self.cold[id.index() as usize]
+    pub(super) fn cold(&self, id: Id) -> Option<&Cold> {
+        self.hot.get(id)?;
+        self.cold.get(id.index() as usize)
     }
 
     #[inline]
-    pub(super) fn cold_mut(&mut self, id: Id) -> &mut Cold {
-        debug_assert!(self.contains(id));
-        &mut self.cold[id.index() as usize]
+    pub(super) fn cold_mut(&mut self, id: Id) -> Option<&mut Cold> {
+        self.hot.get(id)?;
+        self.cold.get_mut(id.index() as usize)
     }
 
     /// `id` taken out with its buffer and cold record; every handle to it is stale from now on.
     pub(super) fn remove(&mut self, id: Id) -> Option<(Hot, Vec<u8>, Cold)> {
-        let hot = self.hot.remove(id)?;
         let at = id.index() as usize;
-        Some((hot, mem::take(&mut self.bufs[at]), mem::replace(&mut self.cold[at], Cold::EMPTY)))
+        let (buf, cold) = (self.bufs.get_mut(at)?, self.cold.get_mut(at)?);
+        let hot = self.hot.remove(id)?;
+        Some((hot, mem::take(buf), mem::replace(cold, Cold::EMPTY)))
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (Id, &Hot)> {
@@ -384,12 +384,15 @@ impl Paths {
 
     /// The arena the next names go into.
     pub(super) fn begin(&mut self) -> u8 {
-        let (now, other) = (self.current as usize, 1 - self.current as usize);
-        if self.live[now] == 0 {
-            self.arenas[now].clear();
-        } else if self.arenas[now].len() >= TURN && self.live[other] == 0 {
-            self.arenas[other].clear();
-            self.current = other as u8;
+        let [a, b] = &mut self.arenas;
+        let [first, second] = self.live;
+        let (now, other, held, other_held) =
+            if self.current == 0 { (a, b, first, second) } else { (b, a, second, first) };
+        if held == 0 {
+            now.clear();
+        } else if now.len() >= TURN && other_held == 0 {
+            other.clear();
+            self.current ^= 1;
         }
         self.current
     }
@@ -397,15 +400,13 @@ impl Paths {
     /// The arena names are pushed into. Never read as a slice: the kernel writes into bytes of
     /// it (a request's `statx`) while other requests' names are read.
     pub(super) fn arena(&mut self, arena: u8) -> &mut RegionVec<u8> {
-        &mut self.arenas[arena as usize]
+        let [a, b] = &mut self.arenas;
+        if arena == 0 { a } else { b }
     }
 
     /// The address of byte `at` of `arena`, which is below its length.
-    pub(super) fn at(&self, arena: u8, at: u32) -> *mut u8 {
-        self.arenas[arena as usize]
-            .as_ptr_at(at as usize)
-            .expect("a name of a request in flight")
-            .as_ptr()
+    pub(super) fn at(&self, arena: u8, at: u32) -> Option<*mut u8> {
+        Some(self.arenas.get(usize::from(arena))?.as_ptr_at(at as usize)?.as_ptr())
     }
 
     /// The NUL-terminated name at `at` of `arena`, which a request put there.
@@ -415,20 +416,24 @@ impl Paths {
     /// `at` starts a name pushed NUL-terminated (`push_c` and the like) into `arena` by a
     /// request that still holds it, never a `statx` room: the scan runs to the first NUL, so
     /// from anywhere else it could run into bytes the kernel is writing, or past the arena.
-    pub(super) unsafe fn name(&self, arena: u8, at: u32) -> &CStr {
+    pub(super) unsafe fn name(&self, arena: u8, at: u32) -> Option<&CStr> {
         // SAFETY: as the caller says, `at` starts a NUL-terminated name the arena keeps until
         // its request ends (it is cleared only once none holds it); the kernel only reads
         // names, so nothing writes the bytes scanned while this borrows them.
-        unsafe { CStr::from_ptr(self.at(arena, at).cast()) }
+        Some(unsafe { CStr::from_ptr(self.at(arena, at)?.cast()) })
     }
 
     /// A request holds names of `arena` until [`Paths::release`].
     pub(super) fn hold(&mut self, arena: u8) {
-        self.live[arena as usize] += 1;
+        let [a, b] = &mut self.live;
+        let live = if arena == 0 { a } else { b };
+        *live = live.saturating_add(1);
     }
 
     pub(super) fn release(&mut self, arena: u8) {
-        self.live[arena as usize] -= 1;
+        let [a, b] = &mut self.live;
+        let live = if arena == 0 { a } else { b };
+        *live = live.saturating_sub(1);
     }
 
     /// Requests holding names, in each arena.
@@ -457,7 +462,8 @@ mod tests {
         for seed in 0..32 {
             let mut rng = crate::sim::Rng::new(seed);
             let mut ops = Ops::new(1 << 12).unwrap();
-            let mut model: Map<u64, (Id, u64, Vec<u8>, u64), FixedState, Global> = Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
+            let mut model: Map<u64, (Id, u64, Vec<u8>, u64), FixedState, Global> =
+                Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
             for next in 0..2_000u64 {
                 if model.is_empty() || (model.len() < 128 && rng.below(3) != 0) {
                     let bytes = next.to_le_bytes().to_vec();
@@ -477,8 +483,8 @@ mod tests {
             for (key, (id, of, bytes, at)) in &model {
                 let hot = ops.get(*id).expect("live");
                 assert_eq!(
-                    (hot.tag, hot.of, ops.buf(*id), ops.cold(*id).at),
-                    (Tag(*key), *of, bytes, *at)
+                    (hot.tag, hot.of, ops.buf(*id), ops.cold(*id).map(|cold| cold.at)),
+                    (Tag(*key), *of, Some(bytes), Some(*at))
                 );
             }
         }

@@ -383,11 +383,10 @@ struct Answers {
 
 impl Kernel<()> for Answers {
     fn once(&mut self, left: Option<Duration>) -> Result<Once<()>, CallError> {
-        if self.next >= self.answers.len() {
+        let Some(&answer) = self.answers.get(self.next) else {
             self.stopped = true;
             return Ok(Once::Ready(()));
-        }
-        let answer = self.answers[self.next];
+        };
         self.next += 1;
         if !self.world.allows(left, &answer) {
             self.stopped = true;

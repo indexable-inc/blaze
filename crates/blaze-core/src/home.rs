@@ -256,10 +256,11 @@ mod os {
         {
             return Err(failed("GetUserProfileDirectoryW"));
         }
-        let Some(end) = buffer.iter().position(|&it| it == 0).filter(|&end| end > 0) else {
+        let mut parts = buffer.split(|&it| it == 0);
+        let Some(path) = parts.next().filter(|path| !path.is_empty() && path.len() < units) else {
             return Err(NoRecord::Profile { call: "GetUserProfileDirectoryW", code: 0 });
         };
-        Ok(PathBuf::from(OsString::from_wide(&buffer[..end])))
+        Ok(PathBuf::from(OsString::from_wide(path)))
     }
 }
 

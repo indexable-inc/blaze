@@ -55,7 +55,8 @@ pub(crate) fn parse_uuid(source: &'static str, text: &[u8]) -> Result<Boot, NoBo
         let Some(digit) = blaze_hex::nibble(c) else {
             return Err(refuse("not a hex digit"));
         };
-        bytes[nibbles / 2] |= digit << if nibbles % 2 == 0 { 4 } else { 0 };
+        let byte = bytes.get_mut(nibbles / 2).ok_or_else(|| refuse("too many UUID digits"))?;
+        *byte |= digit << if nibbles % 2 == 0 { 4 } else { 0 };
         nibbles += 1;
     }
     Ok(Boot(bytes))
@@ -77,7 +78,11 @@ pub fn system() -> Result<Boot, NoBoot> {
         Ok(None) => return Err(refused(Errno::NoEnt)),
         Err(errno) => return Err(refused(errno)),
     };
-    parse_uuid(SOURCE, &buf[..len.min(buf.len())])
+    let text = buf.get(..len).ok_or_else(|| NoBoot {
+        source: SOURCE,
+        why: format!("sysctl returned {len} bytes for a {}-byte buffer", buf.len()),
+    })?;
+    parse_uuid(SOURCE, text)
 }
 
 /// The running machine's boot, read once by a native driver or bundle launcher.

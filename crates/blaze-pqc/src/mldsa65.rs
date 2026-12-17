@@ -193,12 +193,12 @@ const fn bit_rev8(mut x: u32) -> u32 {
 
 const fn build_zetas() -> [i32; N] {
     let mut table = [0i32; N];
-    let mut idx = 0usize;
+    let mut remaining: &mut [i32] = &mut table;
     let mut k = 0u32;
-    while idx < N {
+    while let [slot, rest @ ..] = remaining {
         let z = pow_mod_const(ZETA, bit_rev8(k));
-        table[idx] = to_centered_const((z * R_MOD_Q) % Q_U64);
-        idx += 1;
+        *slot = to_centered_const((z * R_MOD_Q) % Q_U64);
+        remaining = rest;
         k += 1;
     }
     table
@@ -618,7 +618,8 @@ fn sample_in_ball(c_tilde: &[u8; C_TILDE_LEN], out: &mut Poly) {
     for i in (N - TAU)..N {
         let j = loop {
             reader.read(&mut byte_buf);
-            let candidate = usize::from(byte_buf[0]);
+            let [byte] = byte_buf;
+            let candidate = usize::from(byte);
             if candidate <= i {
                 break candidate;
             }

@@ -126,7 +126,7 @@ impl Frameworks {
     fn bytes<'d>(&self, data: &'d Owned<'_>) -> &'d [u8] {
         // SAFETY: a live CFData, read within its length, borrowed for as long as it is held.
         unsafe {
-            let len = (self.data_get_length)(data.0).max(0) as usize;
+            let Ok(len) = usize::try_from((self.data_get_length)(data.0)) else { return &[] };
             let ptr = (self.data_get_byte_ptr)(data.0);
             if ptr.is_null() || len == 0 {
                 return &[];

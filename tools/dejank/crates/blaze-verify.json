@@ -75,6 +75,20 @@
         "crates/blaze-verify/src/tv_cert.rs",
         "crates/blaze-verify/src/vc.rs"
       ]
+    },
+    {
+      "lane": "H312",
+      "summary": "Safe-by-default checked proof/solver/VC/certificate indexing and bounded allocations across 7 modules.",
+      "mechanism": "Removed unchecked indexing and panicking conversions across codedb.rs, ir.rs, laws.rs, smtlib2.rs, solver.rs, tv_cert.rs, and vc.rs; bounded handle counts, checked BV64 masking, replaced newly added is_some_and calls for Stage-0 compatibility, and propagated missing solver entries as Unknown. Static review only; no builds, checks, or tests ran.",
+      "files": [
+        "crates/blaze-verify/src/codedb.rs",
+        "crates/blaze-verify/src/ir.rs",
+        "crates/blaze-verify/src/laws.rs",
+        "crates/blaze-verify/src/smtlib2.rs",
+        "crates/blaze-verify/src/solver.rs",
+        "crates/blaze-verify/src/tv_cert.rs",
+        "crates/blaze-verify/src/vc.rs"
+      ]
     }
   ],
   "open": [],
@@ -85,6 +99,7 @@
   },
   "conclusions": [
     "Unsafe deref proofs require DerefAccess bounds and k-induction seals all base LRAT certs 0..k (#3870).",
-    "Wave-2 H22 audit cleared all P0/P1 SMT encoding, loop-havoc, termination-fuel, pattern-budget, and callee-digest issues (#3885)."
+    "Wave-2 H22 audit cleared all P0/P1 SMT encoding, loop-havoc, termination-fuel, pattern-budget, and callee-digest issues (#3885).",
+    "H312 safe-by-default audit hardened 7 verification modules and propagated missing solver entries as Unknown with zero Stage-0 traps (static review only)."
   ]
 }

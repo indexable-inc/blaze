@@ -87,7 +87,11 @@ impl Fault {
     pub const ALL: [Fault; 3] = [Fault::IoFailures, Fault::Delays, Fault::Crashes];
 
     const fn bit(self) -> u8 {
-        1 << self as u8
+        match self {
+            Fault::IoFailures => 1,
+            Fault::Delays => 2,
+            Fault::Crashes => 4,
+        }
     }
 }
 
@@ -215,10 +219,10 @@ impl Plan {
     /// seeds leave out is zeroed after: leaving one out changes nothing else of a seed.
     pub fn of(seed: u64, seeds: &Seeds) -> Plan {
         let mut rng = Rng::new(seed ^ PLAN_SALT);
-        let fail_one_in = [0, 0, 4, 16, 64][rng.index(5)];
-        let latency_us = [0, 50, 200, 2_000, 50_000][rng.index(5)];
-        let crash_one_in = [0, 8, 32, 128, 512][rng.index(5)];
-        let cuts_most = 1 + rng.below(3) as u32;
+        let fail_one_in = [0, 0, 4, 16, 64].get(rng.index(5)).copied().unwrap_or(0);
+        let latency_us = [0, 50, 200, 2_000, 50_000].get(rng.index(5)).copied().unwrap_or(0);
+        let crash_one_in = [0, 8, 32, 128, 512].get(rng.index(5)).copied().unwrap_or(0);
+        let cuts_most = 1 + u32::try_from(rng.below(3)).unwrap_or(0);
         let on = |fault: Fault, drawn: u32| if seeds.injects(fault) { drawn } else { 0 };
         Plan {
             seed,
@@ -264,11 +268,12 @@ impl fmt::Write for Capped<'_> {
         while !text.is_char_boundary(keep) {
             keep -= 1;
         }
-        self.out.push_str(&text[..keep]);
+        let (prefix, rest) = text.split_at(keep);
+        self.out.push_str(prefix);
         // A character that did not fit whole ends the line's kept part.
         self.room = if keep < text.len() { 0 } else { self.room - keep };
         self.more = self.more.saturating_add(text.len() - keep);
-        self.hash.write(&text.as_bytes()[keep..]);
+        self.hash.write(rest.as_bytes());
         Ok(())
     }
 }

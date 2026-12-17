@@ -82,7 +82,8 @@ static TIMEBASE: AtomicU64 = AtomicU64::new(0);
 fn timebase() -> io::Result<(u32, u32)> {
     let known = TIMEBASE.load(Ordering::Relaxed);
     if known != 0 {
-        return Ok(((known >> 32) as u32, known as u32));
+        let [a, b, c, d, e, f, g, h] = known.to_be_bytes();
+        return Ok((u32::from_be_bytes([a, b, c, d]), u32::from_be_bytes([e, f, g, h])));
     }
     let mut base = Timebase::default();
     // SAFETY: a struct for the kernel to write.
@@ -121,7 +122,11 @@ pub(crate) fn process_age() -> io::Result<Duration> {
     // sys/resource.h: ri_proc_start_abstime is word 8 following the UUID in rusage_info_v4.
     const START_ABSTIME: usize = 8;
     // SAFETY: filled by the call that returned 0.
-    let began = unsafe { info.assume_init() }.words[START_ABSTIME];
+    let began = unsafe { info.assume_init() }
+        .words
+        .get(START_ABSTIME)
+        .copied()
+        .ok_or_else(|| io::Error::other("proc_pid_rusage: missing process start time"))?;
     let (numer, denom) = timebase()?;
     // SAFETY: a read of Mach's clock.
     let now = unsafe { mach_absolute_time() };

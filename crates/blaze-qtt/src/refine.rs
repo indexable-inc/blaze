@@ -115,8 +115,10 @@ impl LinExpr {
         }
         let mut vars = [VarId(0); MAX_LIN_TERMS];
         let mut coeffs = [0; MAX_LIN_TERMS];
-        vars[0] = v;
-        coeffs[0] = coeff;
+        let [first_var, ..] = &mut vars;
+        let [first_coeff, ..] = &mut coeffs;
+        *first_var = v;
+        *first_coeff = coeff;
         Self {
             constant: 0,
             vars,
@@ -136,14 +138,14 @@ impl LinExpr {
     #[inline]
     #[must_use]
     pub fn vars(&self) -> &[VarId] {
-        &self.vars[..usize::from(self.len)]
+        self.vars.get(..self.term_count()).unwrap_or(&[])
     }
 
     /// Slice of non-zero coefficients aligned with [`Self::vars`].
     #[inline]
     #[must_use]
     pub fn coeffs(&self) -> &[i128] {
-        &self.coeffs[..usize::from(self.len)]
+        self.coeffs.get(..self.term_count()).unwrap_or(&[])
     }
 
     /// Returns `Some(c)` if this expression has zero variable terms.
@@ -161,8 +163,10 @@ impl LinExpr {
     #[inline]
     #[must_use]
     pub const fn as_single_var(&self) -> Option<VarId> {
-        if self.len == 1 && self.constant == 0 && self.coeffs[0] == 1 {
-            Some(self.vars[0])
+        let [coeff, ..] = self.coeffs;
+        let [var, ..] = self.vars;
+        if self.len == 1 && self.constant == 0 && coeff == 1 {
+            Some(var)
         } else {
             None
         }
@@ -170,95 +174,55 @@ impl LinExpr {
 
     /// Normalized sum `self + other`.
     pub fn add_expr(&self, other: &Self) -> Result<Self, RefineError> {
-        let constant = self
-            .constant
-            .checked_add(other.constant)
-            .ok_or(RefineError::ArithmeticOverflow)?;
-        let mut out = Self::constant(constant);
-        let n_a = usize::from(self.len);
-        let n_b = usize::from(other.len);
-        let mut ia = 0usize;
-        let mut ib = 0usize;
-        let mut out_len = 0usize;
-
-        while ia < n_a || ib < n_b {
-            let (var, coeff) = if ia < n_a && (ib >= n_b || self.vars[ia] < other.vars[ib]) {
-                let pair = (self.vars[ia], self.coeffs[ia]);
-                ia += 1;
-                pair
-            } else if ib < n_b && (ia >= n_a || other.vars[ib] < self.vars[ia]) {
-                let pair = (other.vars[ib], other.coeffs[ib]);
-                ib += 1;
-                pair
-            } else {
-                let sum = self.coeffs[ia]
-                    .checked_add(other.coeffs[ib])
-                    .ok_or(RefineError::ArithmeticOverflow)?;
-                let var = self.vars[ia];
-                ia += 1;
-                ib += 1;
-                (var, sum)
-            };
-
-            if coeff != 0 {
-                if out_len >= MAX_LIN_TERMS {
-                    return Err(RefineError::TooManyTerms);
-                }
-                out.vars[out_len] = var;
-                out.coeffs[out_len] = coeff;
-                out_len += 1;
-            }
-        }
-        out.len = u8::try_from(out_len).map_err(|_| RefineError::TooManyTerms)?;
-        Ok(out)
+        self.merge(other, i128::checked_add)
     }
 
     /// Normalized difference `self - other` (cancels equal terms before negating so
     /// `i128::MIN - i128::MIN == 0` never overflows).
     pub fn sub_expr(&self, other: &Self) -> Result<Self, RefineError> {
-        let constant = self
-            .constant
-            .checked_sub(other.constant)
-            .ok_or(RefineError::ArithmeticOverflow)?;
+        self.merge(other, i128::checked_sub)
+    }
+
+    fn terms(&self) -> impl Iterator<Item = (VarId, i128)> + '_ {
+        self.vars().iter().copied().zip(self.coeffs().iter().copied())
+    }
+
+    fn merge(&self, other: &Self, combine: fn(i128, i128) -> Option<i128>) -> Result<Self, RefineError> {
+        let constant = combine(self.constant, other.constant).ok_or(RefineError::ArithmeticOverflow)?;
         let mut out = Self::constant(constant);
-        let n_a = usize::from(self.len);
-        let n_b = usize::from(other.len);
-        let mut ia = 0usize;
-        let mut ib = 0usize;
-        let mut out_len = 0usize;
-
-        while ia < n_a || ib < n_b {
-            let (var, coeff) = if ia < n_a && (ib >= n_b || self.vars[ia] < other.vars[ib]) {
-                let pair = (self.vars[ia], self.coeffs[ia]);
-                ia += 1;
-                pair
-            } else if ib < n_b && (ia >= n_a || other.vars[ib] < self.vars[ia]) {
-                let neg_c = other.coeffs[ib]
-                    .checked_neg()
-                    .ok_or(RefineError::ArithmeticOverflow)?;
-                let var = other.vars[ib];
-                ib += 1;
-                (var, neg_c)
-            } else {
-                let diff = self.coeffs[ia]
-                    .checked_sub(other.coeffs[ib])
-                    .ok_or(RefineError::ArithmeticOverflow)?;
-                let var = self.vars[ia];
-                ia += 1;
-                ib += 1;
-                (var, diff)
-            };
-
-            if coeff != 0 {
-                if out_len >= MAX_LIN_TERMS {
-                    return Err(RefineError::TooManyTerms);
+        let mut left = self.terms();
+        let mut right = other.terms();
+        let mut a = left.next();
+        let mut b = right.next();
+        loop {
+            let (var, x, y) = match (a, b) {
+                (None, None) => break,
+                (Some((v, x)), Some((w, y))) if v == w => {
+                    a = left.next();
+                    b = right.next();
+                    (v, x, y)
                 }
-                out.vars[out_len] = var;
-                out.coeffs[out_len] = coeff;
-                out_len += 1;
+                (Some((v, x)), None) => {
+                    a = left.next();
+                    (v, x, 0)
+                }
+                (Some((v, x)), Some((w, _))) if v < w => {
+                    a = left.next();
+                    (v, x, 0)
+                }
+                (None | Some(_), Some((w, y))) => {
+                    b = right.next();
+                    (w, 0, y)
+                }
+            };
+            let coeff = combine(x, y).ok_or(RefineError::ArithmeticOverflow)?;
+            if coeff != 0 {
+                let slot = out.term_count();
+                *out.vars.get_mut(slot).ok_or(RefineError::TooManyTerms)? = var;
+                *out.coeffs.get_mut(slot).ok_or(RefineError::TooManyTerms)? = coeff;
+                out.len += 1;
             }
         }
-        out.len = u8::try_from(out_len).map_err(|_| RefineError::TooManyTerms)?;
         Ok(out)
     }
 
@@ -276,18 +240,11 @@ impl LinExpr {
             .constant
             .checked_mul(k)
             .ok_or(RefineError::ArithmeticOverflow)?;
-        let mut out = Self::constant(constant);
-        let n = usize::from(self.len);
-        let mut idx = 0usize;
-        while idx < n {
-            let coeff = self.coeffs[idx]
-                .checked_mul(k)
-                .ok_or(RefineError::ArithmeticOverflow)?;
-            out.vars[idx] = self.vars[idx];
-            out.coeffs[idx] = coeff;
-            idx += 1;
+        let mut out = *self;
+        out.constant = constant;
+        for coeff in &mut out.coeffs {
+            *coeff = coeff.checked_mul(k).ok_or(RefineError::ArithmeticOverflow)?;
         }
-        out.len = self.len;
         Ok(out)
     }
 
@@ -308,13 +265,9 @@ impl LinExpr {
             return None;
         }
         let mut acc = self.constant;
-        let n = usize::from(self.len);
-        let mut idx = 0usize;
-        while idx < n {
-            let val = cex.get_or_zero(self.vars[idx]);
-            let prod = self.coeffs[idx].checked_mul(val)?;
+        for (var, coeff) in self.terms() {
+            let prod = coeff.checked_mul(cex.get_or_zero(var))?;
             acc = acc.checked_add(prod)?;
-            idx += 1;
         }
         Some(acc)
     }
@@ -452,7 +405,7 @@ impl PredArena {
             | RefPred::MulLe { .. } => {}
         }
         let id = u16::try_from(self.len).map_err(|_| RefineError::ArenaFull)?;
-        self.preds[self.len] = *pred;
+        *self.preds.get_mut(self.len).ok_or(RefineError::ArenaFull)? = *pred;
         self.len += 1;
         Ok(PredId(id))
     }
@@ -471,7 +424,7 @@ impl PredArena {
         let slot = self.len;
         let goal = self.alloc(pred)?;
         let result = discharge(self, assumptions, goal, names);
-        self.preds[slot] = RefPred::True;
+        *self.preds.get_mut(slot).ok_or(RefineError::ArenaFull)? = RefPred::True;
         self.len = slot;
         match result? {
             DischargeResult::Proved(_) => Ok(true),
@@ -490,7 +443,7 @@ impl PredArena {
     pub fn get(&self, id: PredId) -> Option<&RefPred> {
         let idx = usize::from(id.0);
         if idx < self.len {
-            Some(&self.preds[idx])
+            self.preds.get(idx)
         } else {
             None
         }
@@ -627,24 +580,18 @@ impl VarNames {
         if !is_valid_lean_ident(name) {
             return;
         }
-        let mut idx = 0usize;
-        while idx < self.len {
-            if self.ids[idx] != id && self.names[idx] == name {
+        if self.ids.iter().zip(&self.names).take(self.len).any(|(&key, &value)| key != id && value == name) {
+            return;
+        }
+        for (&key, value) in self.ids.iter().zip(&mut self.names).take(self.len) {
+            if key == id {
+                *value = name;
                 return;
             }
-            idx += 1;
         }
-        let mut slot = 0usize;
-        while slot < self.len {
-            if self.ids[slot] == id {
-                self.names[slot] = name;
-                return;
-            }
-            slot += 1;
-        }
-        if self.len < MAX_VAR_NAMES {
-            self.ids[self.len] = id;
-            self.names[self.len] = name;
+        if let Some((key, value)) = self.ids.get_mut(self.len).zip(self.names.get_mut(self.len)) {
+            *key = id;
+            *value = name;
             self.len += 1;
         }
     }
@@ -652,14 +599,8 @@ impl VarNames {
     /// Looks up the registered name for `id`, if any.
     #[must_use]
     pub fn get(&self, id: VarId) -> Option<&'static str> {
-        let mut idx = 0usize;
-        while idx < self.len {
-            if self.ids[idx] == id {
-                return Some(self.names[idx]);
-            }
-            idx += 1;
-        }
-        None
+        self.ids.iter().zip(&self.names).take(self.len)
+            .find_map(|(&key, &value)| (key == id).then_some(value))
     }
 }
 
@@ -719,17 +660,15 @@ impl Counterexample {
     /// Sets `var = val`. Exceeding capacity invalidates this valuation for verification.
     pub fn set(&mut self, var: VarId, val: i128) {
         let n = usize::from(self.len);
-        let mut idx = 0usize;
-        while idx < n {
-            if self.vars[idx] == var {
-                self.vals[idx] = val;
+        for (&key, value) in self.vars.iter().zip(&mut self.vals).take(n) {
+            if key == var {
+                *value = val;
                 return;
             }
-            idx += 1;
         }
-        if n < MAX_CEX_VARS {
-            self.vars[n] = var;
-            self.vals[n] = val;
+        if let Some((key, value)) = self.vars.get_mut(n).zip(self.vals.get_mut(n)) {
+            *key = var;
+            *value = val;
             self.len += 1;
         } else {
             self.overflowed = true;
@@ -739,15 +678,8 @@ impl Counterexample {
     /// Looks up the assigned value of `var`, if explicitly bound.
     #[must_use]
     pub fn get(&self, var: VarId) -> Option<i128> {
-        let n = usize::from(self.len);
-        let mut idx = 0usize;
-        while idx < n {
-            if self.vars[idx] == var {
-                return Some(self.vals[idx]);
-            }
-            idx += 1;
-        }
-        None
+        self.vars.iter().zip(&self.vals).take(self.len())
+            .find_map(|(&key, &value)| (key == var).then_some(value))
     }
 
     /// Looks up the assigned value of `var`, defaulting unbound variables to `0`.
@@ -807,7 +739,9 @@ impl LeanGoal {
     /// Deterministic Lean 4 identifier (e.g., `blaze_qtt_obligation_0123456789abcdef`).
     #[must_use]
     pub fn theorem_name_str(&self) -> &str {
-        let slice = &self.theorem_name[..usize::from(self.theorem_name_len)];
+        let Some(slice) = self.theorem_name.get(..usize::from(self.theorem_name_len)) else {
+            return "blaze_qtt_obligation";
+        };
         core::str::from_utf8(slice).unwrap_or("blaze_qtt_obligation")
     }
 
@@ -857,21 +791,19 @@ impl LeanGoal {
             collect_pred_vars(arena, a, &mut vars, &mut var_count, &mut visited);
         }
         collect_pred_vars(arena, self.goal_pred, &mut vars, &mut var_count, &mut visited);
-        if var_count > vars.len() {
+        let Some(vars) = vars.get_mut(..var_count) else {
             buf.truncated = true;
             return buf;
-        }
-        sort_vars(&mut vars[..var_count]);
+        };
+        vars.sort_unstable();
 
         if var_count > 0 {
             buf.push_str("forall (");
-            let mut idx = 0usize;
-            while idx < var_count {
+            for (idx, &var) in vars.iter().enumerate() {
                 if idx > 0 {
                     buf.push_byte(b' ');
                 }
-                push_var_name(&mut buf, vars[idx], names);
-                idx += 1;
+                push_var_name(&mut buf, var, names);
             }
             buf.push_str(" : Int), ");
         }
@@ -914,7 +846,7 @@ impl LeanObligationBuf {
         if self.truncated {
             return "";
         }
-        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
+        core::str::from_utf8(self.bytes.get(..self.len).unwrap_or(&[])).unwrap_or("")
     }
 
     /// True if the query mismatched its metadata or exceeded variable or output capacity.
@@ -925,8 +857,8 @@ impl LeanObligationBuf {
     }
 
     fn push_byte(&mut self, b: u8) {
-        if self.len < MAX_LEAN_BUF {
-            self.bytes[self.len] = b;
+        if let Some(slot) = self.bytes.get_mut(self.len) {
+            *slot = b;
             self.len += 1;
         } else {
             self.truncated = true;
@@ -950,15 +882,16 @@ impl LeanObligationBuf {
         }
         let mut digits = [0u8; 40];
         let mut count = 0usize;
-        while mag > 0 && count < digits.len() {
-            let rem = mag % 10;
-            digits[count] = b'0' + u8::try_from(rem).unwrap_or(0);
+        for digit in &mut digits {
+            if mag == 0 {
+                break;
+            }
+            *digit = b'0' + u8::try_from(mag % 10).unwrap_or(0);
             mag /= 10;
             count += 1;
         }
-        while count > 0 {
-            count -= 1;
-            self.push_byte(digits[count]);
+        for &digit in digits.iter().take(count).rev() {
+            self.push_byte(digit);
         }
     }
 
@@ -969,23 +902,8 @@ impl LeanObligationBuf {
         self.push_u128(val.unsigned_abs());
     }
 
-    fn push_u64(&mut self, mut val: u64) {
-        if val == 0 {
-            self.push_byte(b'0');
-            return;
-        }
-        let mut digits = [0u8; 20];
-        let mut count = 0usize;
-        while val > 0 && count < digits.len() {
-            let rem = val % 10;
-            digits[count] = b'0' + u8::try_from(rem).unwrap_or(0);
-            val /= 10;
-            count += 1;
-        }
-        while count > 0 {
-            count -= 1;
-            self.push_byte(digits[count]);
-        }
+    fn push_u64(&mut self, val: u64) {
+        self.push_u128(u128::from(val));
     }
 }
 
@@ -1108,25 +1026,19 @@ impl SolverContext {
         if let Some(node) = self.find_var_node(var) {
             return Some(node);
         }
-        if self.var_count >= MAX_DIFF_VARS {
+        let slot = self.var_count;
+        let Some(entry) = self.vars.get_mut(slot) else {
             self.overflowed.set(true);
             return None;
-        }
-        let slot = self.var_count;
-        self.vars[slot] = var;
+        };
+        *entry = var;
         self.var_count += 1;
         self.node_for_slot(slot)
     }
 
     fn find_var_node(&self, var: VarId) -> Option<u8> {
-        let mut idx = 0usize;
-        while idx < self.var_count {
-            if self.vars[idx] == var {
-                return self.node_for_slot(idx);
-            }
-            idx += 1;
-        }
-        None
+        self.vars.iter().take(self.var_count).position(|&v| v == var)
+            .and_then(|idx| self.node_for_slot(idx))
     }
 
     fn add_edge(&mut self, from: u8, to: u8, weight: i128) {
@@ -1136,39 +1048,39 @@ impl SolverContext {
             }
             return;
         }
-        if self.edge_count >= MAX_DIFF_EDGES {
+        let Some(entry) = self.edges.get_mut(self.edge_count) else {
             self.overflowed.set(true);
             return;
-        }
-        self.edges[self.edge_count] = DiffEdge { from, to, weight };
+        };
+        *entry = DiffEdge { from, to, weight };
         self.edge_count += 1;
     }
 
     /// Adds a linear inequality `expr <= 0` into the difference graph whenever representable.
     fn add_lin_le_zero(&mut self, expr: &LinExpr) {
-        match expr.len {
-            0 => {
+        match (expr.vars(), expr.coeffs()) {
+            ([], []) => {
                 if expr.constant > 0 {
                     self.contradiction = true;
                 }
             }
-            1 => {
-                let Some(node) = self.intern_var(expr.vars[0]) else {
+            ([v], [c]) => {
+                let Some(node) = self.intern_var(*v) else {
                     return;
                 };
-                let c = expr.coeffs[0];
+                let c = *c;
                 let (from, to) = if c > 0 { (0, node) } else { (node, 0) };
                 self.add_scaled_edge(from, to, c, expr.constant);
             }
-            2 => {
-                let Some(n0) = self.intern_var(expr.vars[0]) else {
+            ([v0, v1], [c, other]) => {
+                let Some(n0) = self.intern_var(*v0) else {
                     return;
                 };
-                let Some(n1) = self.intern_var(expr.vars[1]) else {
+                let Some(n1) = self.intern_var(*v1) else {
                     return;
                 };
-                let c = expr.coeffs[0];
-                if expr.coeffs[1].checked_neg() == Some(c) {
+                let c = *c;
+                if other.checked_neg() == Some(c) {
                     let (from, to) = if c > 0 { (n1, n0) } else { (n0, n1) };
                     self.add_scaled_edge(from, to, c, expr.constant);
                 }
@@ -1215,8 +1127,8 @@ impl SolverContext {
             }
             return;
         }
-        if self.pow2_count < MAX_MOD_FACTS {
-            self.pow2_exprs[self.pow2_count] = expr;
+        if let Some(entry) = self.pow2_exprs.get_mut(self.pow2_count) {
+            *entry = expr;
             self.pow2_count += 1;
         } else {
             self.overflowed.set(true);
@@ -1235,8 +1147,8 @@ impl SolverContext {
             }
             return;
         }
-        if self.mod_count < MAX_MOD_FACTS {
-            self.mod_facts[self.mod_count] = ModFact {
+        if let Some(entry) = self.mod_facts.get_mut(self.mod_count) {
+            *entry = ModFact {
                 expr,
                 modulus,
                 remainder: rem,
@@ -1251,11 +1163,11 @@ impl SolverContext {
         let definition = lhs.as_single_var().map(|v| (v, *rhs))
             .or_else(|| rhs.as_single_var().map(|v| (v, *lhs)));
         if let Some(pair) = definition {
-            if self.eq_count == MAX_MOD_FACTS {
+            let Some(entry) = self.eq_exprs.get_mut(self.eq_count) else {
                 self.overflowed.set(true);
                 return;
-            }
-            self.eq_exprs[self.eq_count] = pair;
+            };
+            *entry = pair;
             self.eq_count += 1;
         }
     }
@@ -1356,18 +1268,31 @@ impl SolverContext {
         let mut dist = [None::<i128>; MAX_DIFF_NODES];
         match source {
             None => dist.fill(Some(0i128)),
-            Some(src) => dist[usize::from(src)] = Some(0i128),
+            Some(src) => {
+                let Some(entry) = dist.get_mut(usize::from(src)) else {
+                    self.overflowed.set(true);
+                    return (false, dist);
+                };
+                *entry = Some(0);
+            }
         }
         for _ in 0..=self.var_count {
             let mut changed = false;
-            for edge in &self.edges[..self.edge_count] {
+            for edge in self.edges.iter().take(self.edge_count) {
                 let (u, v) = if reverse { (edge.to, edge.from) } else { (edge.from, edge.to) };
-                if let Some(d) = dist[usize::from(u)] {
+                let Some(&distance) = dist.get(usize::from(u)) else {
+                    self.overflowed.set(true);
+                    return (false, [None; MAX_DIFF_NODES]);
+                };
+                if let Some(d) = distance {
                     let Some(candidate) = d.checked_add(edge.weight) else {
                         self.overflowed.set(true);
                         return (false, [None; MAX_DIFF_NODES]);
                     };
-                    let dst = &mut dist[usize::from(v)];
+                    let Some(dst) = dist.get_mut(usize::from(v)) else {
+                        self.overflowed.set(true);
+                        return (false, [None; MAX_DIFF_NODES]);
+                    };
                     if dst.map_or(true, |prev| candidate < prev) {
                         *dst = Some(candidate);
                         changed = true;
@@ -1393,9 +1318,10 @@ impl SolverContext {
         if cycle || self.exhausted() {
             return (cycle, model);
         }
-        for idx in 1..=self.var_count {
-            match dist[idx].zip(dist[0]).and_then(|(v, base)| v.checked_sub(base)) {
-                Some(value) => model[idx] = value,
+        let [base, ..] = dist;
+        for (&distance, slot) in dist.iter().zip(&mut model).skip(1).take(self.var_count) {
+            match distance.zip(base).and_then(|(v, base)| v.checked_sub(base)) {
+                Some(value) => *slot = value,
                 None => {
                     self.overflowed.set(true);
                     return (false, [0; MAX_DIFF_NODES]);
@@ -1456,12 +1382,10 @@ impl SolverContext {
 
     fn model_to_cex(&self, potential: &[i128; MAX_DIFF_NODES]) -> Counterexample {
         let mut cex = Counterexample::empty();
-        let mut idx = 0usize;
-        while idx < self.var_count {
-            if potential[idx + 1] != 0 {
-                cex.set(self.vars[idx], potential[idx + 1]);
+        for (&var, &value) in self.vars.iter().zip(potential.iter().skip(1)).take(self.var_count) {
+            if value != 0 {
+                cex.set(var, value);
             }
-            idx += 1;
         }
         cex
     }
@@ -1473,11 +1397,12 @@ impl SolverContext {
         let (_, lo_dist) = self.shortest_paths(Some(0), true);
         let mut lo = [None; MAX_DIFF_VARS];
         let mut hi = [None; MAX_DIFF_VARS];
-        for idx in 0..self.var_count {
-            hi[idx] = hi_dist[idx + 1];
-            if let Some(bound) = lo_dist[idx + 1] {
-                lo[idx] = bound.checked_neg();
-                if lo[idx].is_none() {
+        let bounds = lo_dist.iter().zip(&hi_dist).skip(1);
+        for ((lower, upper), (&min, &max)) in lo.iter_mut().zip(&mut hi).zip(bounds).take(self.var_count) {
+            *upper = max;
+            if let Some(bound) = min {
+                *lower = bound.checked_neg();
+                if lower.is_none() {
                     self.overflowed.set(true);
                 }
             }
@@ -1487,22 +1412,23 @@ impl SolverContext {
         let mut round = 0usize;
         while round <= self.eq_count {
             let mut changed = false;
-            let mut eq_idx = 0usize;
-            while eq_idx < self.eq_count {
-                let (v, ref expr) = self.eq_exprs[eq_idx];
-                if let Some(node) = self.find_var_node(v) {
+            for (var, expr) in self.eq_exprs.iter().take(self.eq_count) {
+                if let Some(node) = self.find_var_node(*var) {
                     let slot = usize::from(node) - 1;
                     let (e_lo, e_hi) = self.eval_interval(expr, &lo, &hi);
-                    if let Some(new_lo) = e_lo.filter(|&new_lo| lo[slot].map_or(true, |cur| new_lo > cur)) {
-                        lo[slot] = Some(new_lo);
+                    let Some((lower, upper)) = lo.get_mut(slot).zip(hi.get_mut(slot)) else {
+                        self.overflowed.set(true);
+                        break;
+                    };
+                    if let Some(new_lo) = e_lo.filter(|&new_lo| lower.map_or(true, |cur| new_lo > cur)) {
+                        *lower = Some(new_lo);
                         changed = true;
                     }
-                    if let Some(new_hi) = e_hi.filter(|&new_hi| hi[slot].map_or(true, |cur| new_hi < cur)) {
-                        hi[slot] = Some(new_hi);
+                    if let Some(new_hi) = e_hi.filter(|&new_hi| upper.map_or(true, |cur| new_hi < cur)) {
+                        *upper = Some(new_hi);
                         changed = true;
                     }
                 }
-                eq_idx += 1;
             }
             if !changed {
                 break;
@@ -1534,15 +1460,11 @@ impl SolverContext {
     ) -> (Option<i128>, Option<i128>) {
         let mut min_acc = Some(expr.constant);
         let mut max_acc = Some(expr.constant);
-        let n = usize::from(expr.len);
-        let mut idx = 0usize;
-        while idx < n {
-            let var = expr.vars[idx];
-            let coeff = expr.coeffs[idx];
+        for (var, coeff) in expr.terms() {
             let (v_lo, v_hi) = match self.find_var_node(var) {
                 Some(node) => {
                     let slot = usize::from(node) - 1;
-                    (lo[slot], hi[slot])
+                    (lo.get(slot).copied().flatten(), hi.get(slot).copied().flatten())
                 }
                 None => (None, None),
             };
@@ -1553,7 +1475,6 @@ impl SolverContext {
                 min_acc = self.combine_scaled(min_acc, coeff, v_hi);
                 max_acc = self.combine_scaled(max_acc, coeff, v_lo);
             }
-            idx += 1;
         }
         (min_acc, max_acc)
     }
@@ -1575,11 +1496,7 @@ impl SolverContext {
 
         // Term-by-term modular evaluation over `expr = c0 + sum(c_i * v_i)`.
         let mut acc = expr.constant.rem_euclid(modulus);
-        let n = usize::from(expr.len);
-        let mut idx = 0usize;
-        while idx < n {
-            let var = expr.vars[idx];
-            let coeff = expr.coeffs[idx];
+        for (var, coeff) in expr.terms() {
             let coeff_mod = coeff.rem_euclid(modulus);
             if coeff_mod != 0 {
                 // If `g = gcd(coeff_mod, modulus)`, then `coeff_mod * var (mod modulus)` depends
@@ -1593,13 +1510,12 @@ impl SolverContext {
                 let term_rem = mul_residue(coeff_mod, var_rem, modulus);
                 acc = add_residue(acc, term_rem, modulus);
             }
-            idx += 1;
         }
         Some(acc)
     }
 
     fn transfer_mod(&self, expr: &LinExpr, modulus: i128, intervals: &Intervals) -> Option<i128> {
-        for fact in &self.mod_facts[..self.mod_count] {
+        for fact in self.mod_facts.iter().take(self.mod_count) {
             if fact.modulus % modulus == 0 {
                 let Ok(diff) = expr.sub_expr(&fact.expr) else {
                     self.overflowed.set(true);
@@ -1628,7 +1544,7 @@ impl SolverContext {
         //    then `var` is divisible by `modulus` (`var % modulus == 0`).
         if is_const_pow2(modulus)
             && self.find_var_node(var)
-                .and_then(|node| intervals.0[usize::from(node) - 1])
+                .and_then(|node| intervals.0.get(usize::from(node) - 1).copied().flatten())
                 .is_some_and(|v_lo| v_lo >= modulus)
             && self.has_pow2_fact(&var_expr)
         {
@@ -1643,7 +1559,7 @@ impl SolverContext {
 
     /// Shortest-path upper bound on `x_dst - x_src` in the difference graph.
     fn diff_upper_bound(&self, src: u8, dst: u8) -> Option<i128> {
-        self.shortest_paths(Some(src), false).1[usize::from(dst)]
+        self.shortest_paths(Some(src), false).1.get(usize::from(dst)).copied().flatten()
     }
 
     /// Returns `Some(c)` if difference logic or interval bounds prove `expr == c`.
@@ -1653,15 +1569,17 @@ impl SolverContext {
         }
         // Handle difference expressions `k * (v0 - v1) + c0` directly via graph shortest paths
         // (e.g., `x == y + 1` proves `x - y == 1` even when `x` and `y` have unbounded intervals).
-        if expr.len == 2 && expr.coeffs[1].checked_neg() == Some(expr.coeffs[0]) {
-            let n0 = self.find_var_node(expr.vars[0])?;
-            let n1 = self.find_var_node(expr.vars[1])?;
+        let [c, other, ..] = expr.coeffs;
+        let [v0, v1, ..] = expr.vars;
+        if expr.len == 2 && other.checked_neg() == Some(c) {
+            let n0 = self.find_var_node(v0)?;
+            let n1 = self.find_var_node(v1)?;
             if let (Some(upper), Some(rev)) = (
                 self.diff_upper_bound(n1, n0),
                 self.diff_upper_bound(n0, n1),
             ) {
                 if rev.checked_neg() == Some(upper) {
-                    return self.combine_scaled(Some(expr.constant), expr.coeffs[0], Some(upper));
+                    return self.combine_scaled(Some(expr.constant), c, Some(upper));
                 }
             }
         }
@@ -1679,11 +1597,9 @@ impl SolverContext {
     }
 
     fn has_pow2_fact(&self, goal_expr: &LinExpr) -> bool {
-        let mut idx = 0usize;
-        while idx < self.pow2_count {
-            let base = self.pow2_exprs[idx];
+        for base in self.pow2_exprs.iter().take(self.pow2_count) {
             // Direct equality: `goal_expr == base`.
-            let Ok(diff) = goal_expr.sub_expr(&base) else {
+            let Ok(diff) = goal_expr.sub_expr(base) else {
                 self.overflowed.set(true);
                 return false;
             };
@@ -1691,7 +1607,7 @@ impl SolverContext {
                 return true;
             }
             // Power-of-two scaling: `goal_expr == k * base` where `k` is a positive power of two.
-            match is_pow2_multiple(goal_expr, &base) {
+            match is_pow2_multiple(goal_expr, base) {
                 Ok(true) => return true,
                 Ok(false) => {}
                 Err(_) => {
@@ -1700,7 +1616,6 @@ impl SolverContext {
                     return false;
                 }
             }
-            idx += 1;
         }
         false
     }
@@ -1728,12 +1643,10 @@ fn mul_residue(mut a: i128, mut b: i128, modulus: i128) -> i128 {
 }
 
 fn register_expr_vars(ctx: &mut SolverContext, expr: &LinExpr) {
-    let mut idx = 0usize;
-    while idx < usize::from(expr.len) {
-        if ctx.intern_var(expr.vars[idx]).is_none() {
+    for &var in expr.vars() {
+        if ctx.intern_var(var).is_none() {
             return;
         }
-        idx += 1;
     }
 }
 
@@ -1766,8 +1679,8 @@ fn is_pow2_multiple(target: &LinExpr, base: &LinExpr) -> Result<bool, RefineErro
     if target.len != base.len || base.len == 0 {
         return Ok(false);
     }
-    let c_base = base.coeffs[0];
-    let c_target = target.coeffs[0];
+    let [c_base, ..] = base.coeffs;
+    let [c_target, ..] = target.coeffs;
     if c_target.checked_rem(c_base).ok_or(RefineError::ArithmeticOverflow)? != 0 {
         return Ok(false);
     }
@@ -1811,12 +1724,13 @@ pub fn discharge_simple(assumptions: &[RefPred], goal: &RefPred) -> Result<Disch
         | RefPred::MulEq { .. }
         | RefPred::MulLe { .. } => arena.alloc(pred),
     };
-    for (idx, pred) in assumptions.iter().enumerate() {
-        ids[idx] = alloc_atom(pred)?;
+    let ids = ids.get_mut(..assumptions.len()).ok_or(RefineError::ArenaFull)?;
+    for (slot, pred) in ids.iter_mut().zip(assumptions) {
+        *slot = alloc_atom(pred)?;
     }
     let goal_id = alloc_atom(goal)?;
     let names = VarNames::new();
-    discharge(&arena, &ids[..assumptions.len()], goal_id, &names)
+    discharge(&arena, ids, goal_id, &names)
 }
 
 /// Discharges `assumptions => goal` using linear normalization, difference-logic Bellman-Ford,
@@ -1843,18 +1757,18 @@ pub fn discharge(
     // Check reachable products before implication firing, contradiction or
     // disjunction short-circuiting can hide an unrepresentable constant.
     let mut reachable = [false; MAX_PREDS];
-    reachable[usize::from(goal.0)] = true;
+    *reachable.get_mut(usize::from(goal.0)).ok_or(RefineError::InvalidPredId)? = true;
     for &id in assumptions {
-        reachable[usize::from(id.0)] = true;
+        *reachable.get_mut(usize::from(id.0)).ok_or(RefineError::InvalidPredId)? = true;
     }
-    for index in (0..arena.len).rev() {
-        if reachable[index] {
-            match &arena.preds[index] {
+    for (index, pred) in arena.preds.iter().take(arena.len).enumerate().rev() {
+        if *reachable.get(index).ok_or(RefineError::InvalidPredId)? {
+            match pred {
                 RefPred::And(a, b) | RefPred::Or(a, b) | RefPred::Implies(a, b) => {
-                    reachable[usize::from(a.0)] = true;
-                    reachable[usize::from(b.0)] = true;
+                    *reachable.get_mut(usize::from(a.0)).ok_or(RefineError::InvalidPredId)? = true;
+                    *reachable.get_mut(usize::from(b.0)).ok_or(RefineError::InvalidPredId)? = true;
                 }
-                RefPred::Not(a) => reachable[usize::from(a.0)] = true,
+                RefPred::Not(a) => *reachable.get_mut(usize::from(a.0)).ok_or(RefineError::InvalidPredId)? = true,
                 RefPred::MulEq { lhs, rhs, .. } | RefPred::MulLe { lhs, rhs, .. } => {
                     if let (Some(a), Some(b)) = (lhs.as_constant(), rhs.as_constant()) {
                         if a.checked_mul(b).is_none() {
@@ -1878,7 +1792,7 @@ pub fn discharge(
     // Shared goals can expand exponentially under distinct implication contexts.
     // Bound both total visits and live recursion. Exhaustion is sticky across siblings.
     let mut fuel = MAX_PREDS * 16;
-    let res = discharge_inner(arena, &flat[..flat_len], goal, assumptions, goal, 0, 0, &mut fuel);
+    let res = discharge_inner(arena, flat.get(..flat_len).ok_or(RefineError::ArenaFull)?, goal, assumptions, goal, 0, 0, &mut fuel);
     if fuel == 0 {
         return Ok(make_lean_result(arena, assumptions, goal, LeanReason::SolverCapacityFallback));
     }
@@ -1894,10 +1808,11 @@ fn flatten_assumption(
 ) -> Result<(), RefineError> {
     let pred = arena.get(id).ok_or(RefineError::InvalidPredId)?;
     let index = usize::from(id.0);
-    if seen[index] {
+    let marked = seen.get_mut(index).ok_or(RefineError::InvalidPredId)?;
+    if *marked {
         return Ok(());
     }
-    seen[index] = true;
+    *marked = true;
     match *pred {
         RefPred::And(a, b) => {
             flatten_assumption(arena, a, out, len, seen)?;
@@ -1920,14 +1835,25 @@ fn flatten_assumption(
         | RefPred::Or(_, _)
         | RefPred::Not(_)
         | RefPred::Implies(_, _) => {
-            if *len == MAX_ASSUMPTIONS {
-                return Err(RefineError::ArenaFull);
-            }
-            out[*len] = id;
+            *out.get_mut(*len).ok_or(RefineError::ArenaFull)? = id;
             *len += 1;
         }
     }
     Ok(())
+}
+
+fn copy_facts(
+    ids: impl Iterator<Item = PredId>,
+    out: &mut [PredId; MAX_ASSUMPTIONS],
+    seen: &mut [bool; MAX_PREDS],
+) -> Option<usize> {
+    let mut len = 0;
+    for id in ids {
+        *out.get_mut(len)? = id;
+        *seen.get_mut(usize::from(id.0))? = true;
+        len += 1;
+    }
+    Some(len)
 }
 
 fn discharge_inner(
@@ -1954,23 +1880,34 @@ fn discharge_inner(
     // Fire each implication at most once per branch. Remove discharged rules
     // so splitting a derived disjunction cannot repeatedly reintroduce it.
     let mut facts = [PredId(0); MAX_ASSUMPTIONS];
-    let mut len = assumptions.len();
-    facts[..len].copy_from_slice(assumptions);
     let mut seen = [false; MAX_PREDS];
-    for id in assumptions {
-        seen[usize::from(id.0)] = true;
-    }
+    let Some(mut len) = copy_facts(assumptions.iter().copied(), &mut facts, &mut seen) else {
+        *fuel = 0;
+        return capacity();
+    };
     let mut i = 0;
     let mut premise_memo = [0u8; MAX_PREDS];
     while i < len {
-        if let Some(&RefPred::Implies(p, q)) = arena.get(facts[i]) {
-            let Some(satisfied) = premise_satisfied(arena, p, &facts[..len], &seen, &mut premise_memo, fuel, 0) else {
+        let Some(active) = facts.get(..len) else {
+            *fuel = 0;
+            return capacity();
+        };
+        if let Some(&RefPred::Implies(p, q)) = active.get(i).and_then(|&id| arena.get(id)) {
+            let Some(satisfied) = premise_satisfied(arena, p, active, &seen, &mut premise_memo, fuel, 0) else {
                 *fuel = 0;
                 return capacity();
             };
             if satisfied {
                 len -= 1;
-                facts[i] = facts[len];
+                let Some(&last) = facts.get(len) else {
+                    *fuel = 0;
+                    return capacity();
+                };
+                let Some(slot) = facts.get_mut(i) else {
+                    *fuel = 0;
+                    return capacity();
+                };
+                *slot = last;
                 if flatten_assumption(arena, q, &mut facts, &mut len, &mut seen).is_err() {
                     *fuel = 0;
                     return capacity();
@@ -1982,36 +1919,30 @@ fn discharge_inner(
         }
         i += 1;
     }
-    let assumptions = &facts[..len];
+    let Some(assumptions) = facts.get(..len) else {
+        *fuel = 0;
+        return capacity();
+    };
 
     // Split before decomposing goals. Each case may prove a different disjunct.
     {
-        let mut idx = 0usize;
-        while idx < assumptions.len() {
-            if let Some(&RefPred::Or(left, right)) = arena.get(assumptions[idx]) {
+        for (idx, &id) in assumptions.iter().enumerate() {
+            if let Some(&RefPred::Or(left, right)) = arena.get(id) {
                 if split_depth >= MAX_CASE_SPLITS {
                     *fuel = 0;
                     return capacity();
                 }
                 let mut left_assump = [PredId(0); MAX_ASSUMPTIONS];
-                let mut left_len = 0usize;
                 let mut left_seen = [false; MAX_PREDS];
-                let mut right_assump = [PredId(0); MAX_ASSUMPTIONS];
-                let mut right_len = 0usize;
-                let mut right_seen = [false; MAX_PREDS];
-                let mut j = 0usize;
-                while j < assumptions.len() {
-                    if j != idx {
-                        let id = assumptions[j];
-                        left_assump[left_len] = id;
-                        left_len += 1;
-                        left_seen[usize::from(id.0)] = true;
-                        right_assump[right_len] = id;
-                        right_len += 1;
-                        right_seen[usize::from(id.0)] = true;
-                    }
-                    j += 1;
-                }
+                let remaining = assumptions.iter().enumerate()
+                    .filter_map(|(j, &id)| (j != idx).then_some(id));
+                let Some(mut left_len) = copy_facts(remaining, &mut left_assump, &mut left_seen) else {
+                    *fuel = 0;
+                    return capacity();
+                };
+                let mut right_assump = left_assump;
+                let mut right_seen = left_seen;
+                let mut right_len = left_len;
                 if flatten_assumption(arena, left, &mut left_assump, &mut left_len, &mut left_seen).is_err() {
                     *fuel = 0;
                     return capacity();
@@ -2021,9 +1952,13 @@ fn discharge_inner(
                     return capacity();
                 }
 
+                let Some(left_facts) = left_assump.get(..left_len) else {
+                    *fuel = 0;
+                    return capacity();
+                };
                 let res_l = discharge_inner(
                     arena,
-                    &left_assump[..left_len],
+                    left_facts,
                     goal,
                     orig_assumptions,
                     orig_goal,
@@ -2031,9 +1966,13 @@ fn discharge_inner(
                     depth + 1,
                     fuel,
                 );
+                let Some(right_facts) = right_assump.get(..right_len) else {
+                    *fuel = 0;
+                    return capacity();
+                };
                 let res_r = discharge_inner(
                     arena,
-                    &right_assump[..right_len],
+                    right_facts,
                     goal,
                     orig_assumptions,
                     orig_goal,
@@ -2058,7 +1997,6 @@ fn discharge_inner(
                     DischargeResult::NeedsLeanObligation(g) => DischargeResult::NeedsLeanObligation(g),
                 };
             }
-            idx += 1;
         }
     }
 
@@ -2066,20 +2004,22 @@ fn discharge_inner(
     match *goal_pred {
         RefPred::Implies(p, q) => {
             let mut ext = [PredId(0); MAX_ASSUMPTIONS];
-            let mut ext_len = 0usize;
             let mut ext_seen = [false; MAX_PREDS];
-            for &a in assumptions {
-                ext[ext_len] = a;
-                ext_len += 1;
-                ext_seen[usize::from(a.0)] = true;
-            }
+            let Some(mut ext_len) = copy_facts(assumptions.iter().copied(), &mut ext, &mut ext_seen) else {
+                *fuel = 0;
+                return capacity();
+            };
             if flatten_assumption(arena, p, &mut ext, &mut ext_len, &mut ext_seen).is_err() {
                 *fuel = 0;
                 return capacity();
             }
+            let Some(extended) = ext.get(..ext_len) else {
+                *fuel = 0;
+                return capacity();
+            };
             return discharge_inner(
                 arena,
-                &ext[..ext_len],
+                extended,
                 q,
                 orig_assumptions,
                 orig_goal,
@@ -2188,10 +2128,10 @@ fn premise_satisfied(
     *fuel -= 1;
     let idx = usize::from(id.0);
     if idx < MAX_PREDS {
-        if seen[idx] {
+        if *seen.get(idx)? {
             return Some(true);
         }
-        match memo[idx] {
+        match *memo.get(idx)? {
             1 => return Some(false),
             2 => return Some(true),
             _ => {}
@@ -2230,7 +2170,7 @@ fn premise_satisfied(
         | RefPred::Implies(_, _) => facts.iter().any(|&fid| arena.get(fid) == Some(pred)),
     };
     if idx < MAX_PREDS {
-        memo[idx] = if result { 2 } else { 1 };
+        *memo.get_mut(idx)? = if result { 2 } else { 1 };
     }
     Some(result)
 }
@@ -2246,17 +2186,20 @@ fn solve_negation(
     let capacity = || make_lean_result(arena, orig_assumptions, orig_goal, LeanReason::SolverCapacityFallback);
     // General negation: check if `assumptions && inner` is contradictory.
     let mut ext = [PredId(0); MAX_ASSUMPTIONS];
-    ext[..assumptions.len()].copy_from_slice(assumptions);
-    let mut ext_len = assumptions.len();
     let mut ext_seen = [false; MAX_PREDS];
-    for &a in assumptions {
-        ext_seen[usize::from(a.0)] = true;
-    }
+    let Some(mut ext_len) = copy_facts(assumptions.iter().copied(), &mut ext, &mut ext_seen) else {
+        *fuel = 0;
+        return capacity();
+    };
     if flatten_assumption(arena, inner, &mut ext, &mut ext_len, &mut ext_seen).is_err() {
         *fuel = 0;
         return capacity();
     }
-    let ctx = build_solver_context(arena, &ext[..ext_len]);
+    let Some(extended) = ext.get(..ext_len) else {
+        *fuel = 0;
+        return capacity();
+    };
+    let ctx = build_solver_context(arena, extended);
     let (unsat, model) = ctx.bellman_ford_check();
     if ctx.exhausted() {
         *fuel = 0;
@@ -2767,20 +2710,16 @@ fn try_extremal_refute_or_lean(
 
     // Candidate maximizing `diff`: pick `hi[v]` when coeff > 0, `lo[v]` when coeff < 0.
     let mut corner = base_cex;
-    let n = usize::from(diff.len);
-    let mut idx = 0usize;
-    while idx < n {
-        let v = diff.vars[idx];
+    for (v, coeff) in diff.terms() {
         if let Some(node) = ctx.find_var_node(v) {
             let slot = usize::from(node) - 1;
-            let chosen = if diff.coeffs[idx] > 0 {
-                hi[slot].unwrap_or_else(|| base_cex.get_or_zero(v).saturating_add(1_000_000))
+            let chosen = if coeff > 0 {
+                hi.get(slot).copied().flatten().unwrap_or_else(|| base_cex.get_or_zero(v).saturating_add(1_000_000))
             } else {
-                lo[slot].unwrap_or_else(|| base_cex.get_or_zero(v).saturating_sub(1_000_000))
+                lo.get(slot).copied().flatten().unwrap_or_else(|| base_cex.get_or_zero(v).saturating_sub(1_000_000))
             };
             corner.set(v, chosen);
         }
-        idx += 1;
     }
     if verify_counterexample(arena, orig_assumptions, orig_goal, &corner) {
         return DischargeResult::Refuted(corner);
@@ -2829,9 +2768,7 @@ fn solve_mod_goal(
     // Try snapping each variable with a modular constraint to a satisfying residue >= base value.
     if ctx.mod_count > 0 {
         let mut snapped = cex;
-        let mut f_idx = 0usize;
-        while f_idx < ctx.mod_count {
-            let fact = ctx.mod_facts[f_idx];
+        for fact in ctx.mod_facts.iter().take(ctx.mod_count) {
             // record_mod stores positive moduli and canonical residues.
             if let Some(v) = fact.expr.as_single_var() {
                 let cur = snapped.get_or_zero(v);
@@ -2839,7 +2776,6 @@ fn solve_mod_goal(
                 let delta = (fact.remainder - cur_rem).rem_euclid(fact.modulus);
                 snapped.set(v, cur.saturating_add(delta));
             }
-            f_idx += 1;
         }
         if verify_counterexample(arena, orig_assumptions, orig_goal, &snapped) {
             return DischargeResult::Refuted(snapped);
@@ -2847,9 +2783,8 @@ fn solve_mod_goal(
     }
 
     // Try shifting a single unconstrained variable by +1 to find a concrete misalignment witness.
-    if expr.len >= 1 {
+    if let Some(&v0) = expr.vars().first() {
         let mut shifted = cex;
-        let v0 = expr.vars[0];
         shifted.set(v0, shifted.get_or_zero(v0).saturating_add(1));
         if verify_counterexample(arena, orig_assumptions, orig_goal, &shifted) {
             return DischargeResult::Refuted(shifted);
@@ -2882,8 +2817,12 @@ pub fn verify_counterexample(
     // Arena allocation is topological. Evaluate every node at most once, retaining
     // unknown for overflow without invalidating unrelated predicates.
     let mut values = [None; MAX_PREDS];
-    for (index, pred) in arena.preds[..arena.len].iter().enumerate() {
-        values[index] = eval_pred(pred, cex, &values);
+    for (index, pred) in arena.preds.iter().take(arena.len).enumerate() {
+        let result = eval_pred(pred, cex, &values);
+        let Some(slot) = values.get_mut(index) else {
+            return false;
+        };
+        *slot = result;
     }
     for &a in assumptions {
         if values.get(usize::from(a.0)) != Some(&Some(true)) {
@@ -2932,12 +2871,12 @@ fn eval_pred(pred: &RefPred, cex: &Counterexample, values: &[Option<bool>; MAX_P
             let prod = lhs.eval(cex)?.checked_mul(rhs.eval(cex)?)?;
             Some(prod <= bound.eval(cex)?)
         }
-        RefPred::And(a, b) => Some(values[usize::from(a.0)]? & values[usize::from(b.0)]?),
-        RefPred::Or(a, b) => Some(values[usize::from(a.0)]? | values[usize::from(b.0)]?),
-        RefPred::Not(a) => Some(!values[usize::from(a.0)]?),
+        RefPred::And(a, b) => Some(values.get(usize::from(a.0)).copied().flatten()? & values.get(usize::from(b.0)).copied().flatten()?),
+        RefPred::Or(a, b) => Some(values.get(usize::from(a.0)).copied().flatten()? | values.get(usize::from(b.0)).copied().flatten()?),
+        RefPred::Not(a) => Some(!values.get(usize::from(a.0)).copied().flatten()?),
         RefPred::Implies(a, b) => {
-            let pa = values[usize::from(a.0)]?;
-            let pb = values[usize::from(b.0)]?;
+            let pa = values.get(usize::from(a.0)).copied().flatten()?;
+            let pb = values.get(usize::from(b.0)).copied().flatten()?;
             Some(!pa || pb)
         }
     }
@@ -2955,9 +2894,11 @@ fn compute_obligation_name(
     // The arena is topologically ordered. Hash each node once, independently
     // of its index and whether its children are shared or duplicated.
     let mut hashes = [0u64; MAX_PREDS];
-    for (index, pred) in arena.preds[..arena.len].iter().enumerate() {
+    for (index, pred) in arena.preds.iter().take(arena.len).enumerate() {
         let digest = hash_pred(pred, &hashes);
-        hashes[index] = digest;
+        if let Some(slot) = hashes.get_mut(index) {
+            *slot = digest;
+        }
     }
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     for &a in assumptions {
@@ -2968,20 +2909,11 @@ fn compute_obligation_name(
     let mut name_buf = [0u8; 48];
     let prefix = b"blaze_qtt_obligation_";
     let mut pos = 0usize;
-    for &b in prefix {
-        name_buf[pos] = b;
+    let hex = hash.to_be_bytes().into_iter().flat_map(|b| [b >> 4, b & 15])
+        .map(|digit| if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) });
+    for (slot, byte) in name_buf.iter_mut().zip(prefix.iter().copied().chain(hex)) {
+        *slot = byte;
         pos += 1;
-    }
-    let hex_chars = b"0123456789abcdef";
-    let mut shift = 60u32;
-    loop {
-        let nibble = usize::from(u8::try_from((hash >> shift) & 0xf).unwrap_or(0));
-        name_buf[pos] = hex_chars[nibble];
-        pos += 1;
-        if shift == 0 {
-            break;
-        }
-        shift -= 4;
     }
     let theorem_name_len = u8::try_from(pos).unwrap_or(48);
     (name_buf, theorem_name_len, hash)
@@ -3020,20 +2952,17 @@ fn fnv_mix_i128(mut h: u64, val: i128) -> u64 {
 
 fn hash_lin(mut h: u64, expr: &LinExpr) -> u64 {
     h = fnv_mix_i128(fnv_mix(h, expr.len), expr.constant);
-    let n = usize::from(expr.len);
-    let mut idx = 0usize;
-    while idx < n {
-        for b in expr.vars[idx].0.to_le_bytes() {
+    for (var, coeff) in expr.terms() {
+        for b in var.0.to_le_bytes() {
             h = fnv_mix(h, b);
         }
-        h = fnv_mix_i128(h, expr.coeffs[idx]);
-        idx += 1;
+        h = fnv_mix_i128(h, coeff);
     }
     h
 }
 
 fn mix_child(mut h: u64, id: PredId, hashes: &[u64; MAX_PREDS]) -> u64 {
-    for byte in hashes[usize::from(id.0)].to_le_bytes() {
+    for byte in hashes.get(usize::from(id.0)).copied().unwrap_or_default().to_le_bytes() {
         h = fnv_mix(h, byte);
     }
     h
@@ -3091,25 +3020,19 @@ fn insert_unique_var(vars: &mut [VarId; MAX_DIFF_VARS], count: &mut usize, var: 
     if *count > vars.len() {
         return;
     }
-    let mut idx = 0usize;
-    while idx < *count {
-        if vars[idx] == var {
-            return;
-        }
-        idx += 1;
+    if vars.iter().take(*count).any(|&id| id == var) {
+        return;
     }
-    if *count < MAX_DIFF_VARS {
-        vars[*count] = var;
+    if let Some(slot) = vars.get_mut(*count) {
+        *slot = var;
     }
     // One past capacity signals that a binder would be missing.
     *count += 1;
 }
 
 fn collect_lin_vars(expr: &LinExpr, vars: &mut [VarId; MAX_DIFF_VARS], count: &mut usize) {
-    let mut idx = 0usize;
-    while idx < usize::from(expr.len) {
-        insert_unique_var(vars, count, expr.vars[idx]);
-        idx += 1;
+    for &var in expr.vars() {
+        insert_unique_var(vars, count, var);
     }
 }
 
@@ -3121,11 +3044,14 @@ fn collect_pred_vars(
     visited: &mut [bool; MAX_PREDS],
 ) {
     let index = usize::from(id.0);
-    if visited[index] {
+    let Some((marked, pred)) = visited.get_mut(index).zip(arena.get(id)) else {
+        *count = MAX_DIFF_VARS + 1;
+        return;
+    };
+    if *marked {
         return;
     }
-    visited[index] = true;
-    let pred = &arena.preds[index];
+    *marked = true;
     match pred {
         RefPred::True | RefPred::False => {}
         RefPred::Eq(a, b)
@@ -3163,24 +3089,14 @@ fn collect_pred_vars(
     }
 }
 
-fn sort_vars(slice: &mut [VarId]) {
-    let mut i = 1usize;
-    while i < slice.len() {
-        let mut j = i;
-        while j > 0 && slice[j - 1] > slice[j] {
-            slice.swap(j - 1, j);
-            j -= 1;
-        }
-        i += 1;
-    }
-}
-
 fn is_valid_lean_ident(s: &str) -> bool {
     let bytes = s.as_bytes();
-    if bytes.is_empty() || (bytes.len() >= 2 && bytes[0] == b'_' && bytes[1] == b'_') {
+    let Some(&first) = bytes.first() else {
+        return false;
+    };
+    if bytes.starts_with(b"__") {
         return false;
     }
-    let first = bytes[0];
     if !(first.is_ascii_alphabetic() || first == b'_') {
         return false;
     }
@@ -3211,10 +3127,7 @@ fn format_lin_lean(buf: &mut LeanObligationBuf, expr: &LinExpr, names: &VarNames
         return;
     }
     let mut first = true;
-    let mut idx = 0usize;
-    while idx < n {
-        let coeff = expr.coeffs[idx];
-        let var = expr.vars[idx];
+    for (var, coeff) in expr.terms() {
         if !first {
             if coeff >= 0 {
                 buf.push_str(" + ");
@@ -3231,7 +3144,6 @@ fn format_lin_lean(buf: &mut LeanObligationBuf, expr: &LinExpr, names: &VarNames
         }
         push_var_name(buf, var, names);
         first = false;
-        idx += 1;
     }
     if expr.constant != 0 {
         if expr.constant > 0 {

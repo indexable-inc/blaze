@@ -311,16 +311,16 @@ pub fn verify_termination_planted(
     // Processing each distinct prefix once therefore exhausts S+.
     let mut cursor = 0usize;
     while !skip && cursor < headers.len() {
-        let lhs = headers.as_slice()[cursor];
+        let &lhs = headers.as_slice().get(cursor).ok_or(SctFailure::SizeOverflow)?;
         charge(&mut work, direct_count)?;
         for d_idx in 0..direct_count {
-            let rhs = headers.as_slice()[d_idx];
+            let &rhs = headers.as_slice().get(d_idx).ok_or(SctFailure::SizeOverflow)?;
             if lhs.to == rhs.from {
                 compose_into(
-                    slice_of(cells.as_slice(), lhs),
+                    slice_of(cells.as_slice(), lhs)?,
                     lhs.from_arity,
                     lhs.to_arity,
-                    slice_of(cells.as_slice(), rhs),
+                    slice_of(cells.as_slice(), rhs)?,
                     rhs.to_arity,
                     &mut scratch,
                     &mut work,
@@ -344,7 +344,7 @@ pub fn verify_termination_planted(
     let mut idempotent_cycles_checked = 0u32;
     for &hdr in headers.as_slice() {
         if hdr.from == hdr.to {
-            let g_slice = slice_of(cells.as_slice(), hdr);
+            let g_slice = slice_of(cells.as_slice(), hdr)?;
             compose_into(
                 g_slice,
                 hdr.from_arity,
@@ -363,7 +363,7 @@ pub fn verify_termination_planted(
         }
     }
 
-    let direct_hdrs = &headers.as_slice()[..direct_count];
+    let direct_hdrs = headers.as_slice().get(..direct_count).ok_or(SctFailure::SizeOverflow)?;
     let digest = seal_sct_proof(program, direct_hdrs, cells.as_slice())?;
     Ok(TerminatingLoopProof {
         func_count,
@@ -374,9 +374,10 @@ pub fn verify_termination_planted(
 }
 
 #[inline]
-fn slice_of(cells: &[EdgeCell], hdr: GraphHeader) -> &[EdgeCell] {
+fn slice_of(cells: &[EdgeCell], hdr: GraphHeader) -> Result<&[EdgeCell], SctFailure> {
     // Headers are published only after the whole matrix has been appended.
-    &cells[hdr.offset..hdr.offset + hdr.len]
+    let end = hdr.offset.checked_add(hdr.len).ok_or(SctFailure::SizeOverflow)?;
+    cells.get(hdr.offset..end).ok_or(SctFailure::SizeOverflow)
 }
 
 fn charge(work: &mut usize, amount: usize) -> Result<(), SctFailure> {
@@ -399,12 +400,13 @@ fn insert_graph(
     let mut hi = order.len();
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        let prev = headers.as_slice()[order.as_slice()[mid]];
+        let &index = order.as_slice().get(mid).ok_or(SctFailure::SizeOverflow)?;
+        let &prev = headers.as_slice().get(index).ok_or(SctFailure::SizeOverflow)?;
         charge(work, 1)?;
         let mut cmp = (prev.from, prev.to).cmp(&(hdr.from, hdr.to));
         if cmp == core::cmp::Ordering::Equal {
             charge(work, candidate.len())?;
-            cmp = slice_of(cells.as_slice(), prev).cmp(candidate);
+            cmp = slice_of(cells.as_slice(), prev)?.cmp(candidate);
         }
         match cmp {
             core::cmp::Ordering::Less => lo = mid + 1,
@@ -416,11 +418,11 @@ fn insert_graph(
     if u32::try_from(index).map_err(|_| SctFailure::SizeOverflow)? >= limit {
         return Err(SctFailure::ClosureLimitExceeded { limit });
     }
-    charge(work, index - lo)?;
+    charge(work, index.checked_sub(lo).ok_or(SctFailure::SizeOverflow)?)?;
     cells.try_extend_from_slice(candidate).map_err(|_| SctFailure::AllocFailure)?;
     headers.try_push(hdr).map_err(|_| SctFailure::AllocFailure)?;
     order.try_push(index).map_err(|_| SctFailure::AllocFailure)?;
-    order.as_mut_slice()[lo..].rotate_right(1);
+    order.as_mut_slice().get_mut(lo..).ok_or(SctFailure::SizeOverflow)?.rotate_right(1);
     Ok(())
 }
 
@@ -451,8 +453,8 @@ fn compose_into(
             let mut acc = EdgeCell::None;
             let mut m = 0usize;
             while m < m_len {
-                let a = lhs[r * m_len + m];
-                let b = rhs[m * c_len + c];
+                let &a = lhs.get(r * m_len + m).ok_or(SctFailure::SizeOverflow)?;
+                let &b = rhs.get(m * c_len + c).ok_or(SctFailure::SizeOverflow)?;
                 acc = acc.merge(a.compose(b));
                 if acc == EdgeCell::Strict {
                     break;
@@ -497,7 +499,7 @@ fn seal_sct_proof(
         h.update(&hdr.to.0.to_le_bytes());
         h.update(&hdr.from_arity.to_le_bytes());
         h.update(&hdr.to_arity.to_le_bytes());
-        for &c in slice_of(cells, hdr) {
+        for &c in slice_of(cells, hdr)? {
             h.update(&[c.tag()]);
         }
     }

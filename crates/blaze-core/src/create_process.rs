@@ -49,8 +49,7 @@ pub fn wide_command_line(program: &[u16], args: &[Vec<u16>]) -> io::Result<Vec<u
             String::from_utf16_lossy(program)
         )));
     }
-    let mut line =
-        Vec::with_capacity(program.len() + 3 + args.iter().map(|it| it.len() + 3).sum::<usize>());
+    let mut line = Vec::with_capacity(program.len().saturating_add(3).min(4096));
     line.push(QUOTE);
     line.extend_from_slice(program);
     line.push(QUOTE);
@@ -97,10 +96,10 @@ fn push_arg(line: &mut Vec<u16>, arg: &[u16]) -> io::Result<()> {
 
 /// [`environment`] of names and values in code units.
 pub fn wide_environment(env: Vec<(Vec<u16>, Vec<u16>)>) -> io::Result<Vec<u16>> {
-    let mut by_name = Vec::with_capacity(env.len());
+    let mut by_name = Vec::with_capacity(env.len().min(512));
     for (given, (name, value)) in env.into_iter().enumerate() {
         // A name may start with `=` (cmd's `=C:`), and has none after.
-        if name.is_empty() || name.contains(&0) || name[1..].contains(&EQUALS) {
+        if name.is_empty() || name.contains(&0) || name.iter().skip(1).any(|&unit| unit == EQUALS) {
             // alloc: the error's message
             return Err(invalid(format!(
                 "the environment has a variable that can't be named: {}",
@@ -120,8 +119,7 @@ pub fn wide_environment(env: Vec<(Vec<u16>, Vec<u16>)>) -> io::Result<Vec<u16>> 
     }
     by_name.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     by_name.dedup_by(|later, kept| later.0 == kept.0);
-    let mut block =
-        Vec::with_capacity(by_name.iter().map(|it| it.2.len() + it.3.len() + 2).sum::<usize>() + 2);
+    let mut block = Vec::new();
     for (_, _, name, value) in by_name {
         block.extend(name);
         block.push(EQUALS);

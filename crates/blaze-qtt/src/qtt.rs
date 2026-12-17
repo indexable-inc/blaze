@@ -259,7 +259,7 @@ pub enum QttRhs {
         /// Right operand binding.
         rhs: BindingId,
     },
-    /// Function call whose parameter multiplicities `arg_qtys[i]` determine whether each argument
+    /// Function call whose parameter multiplicities `arg_qtys` determine whether each argument
     /// is evaluated in runtime context (`One`/`Many`) or erased proof context (`Zero`).
     Call {
         /// Deterministic callee function identifier.
@@ -286,9 +286,9 @@ impl QttRhs {
         }
         let mut args = [BindingId(0); MAX_QTT_CALL_ARGS];
         let mut arg_qtys = [Qty::Zero; MAX_QTT_CALL_ARGS];
-        for (idx, &(binding, qty)) in typed_args.iter().enumerate() {
-            args[idx] = binding;
-            arg_qtys[idx] = qty;
+        for ((arg, quantity), &(binding, qty)) in args.iter_mut().zip(&mut arg_qtys).zip(typed_args) {
+            *arg = binding;
+            *quantity = qty;
         }
         let arg_count = u8::try_from(typed_args.len()).map_err(|_| QttError::CapacityExceeded)?;
         Ok(Self::Call {
@@ -400,7 +400,7 @@ impl QttIr {
             self.capacity_exceeded = true;
             return Err(QttError::CapacityExceeded);
         }
-        self.params[self.param_count] = param;
+        *self.params.get_mut(self.param_count).ok_or(QttError::CapacityExceeded)? = param;
         self.param_count += 1;
         Ok(())
     }
@@ -411,7 +411,7 @@ impl QttIr {
             self.capacity_exceeded = true;
             return Err(QttError::CapacityExceeded);
         }
-        self.stmts[self.stmt_count] = stmt;
+        *self.stmts.get_mut(self.stmt_count).ok_or(QttError::CapacityExceeded)? = stmt;
         self.stmt_count += 1;
         Ok(())
     }
@@ -420,14 +420,14 @@ impl QttIr {
     #[inline]
     #[must_use]
     pub fn params(&self) -> &[QttParam] {
-        &self.params[..self.param_count]
+        self.params.split_at(self.param_count.min(self.params.len())).0
     }
 
     /// Slice of body statements.
     #[inline]
     #[must_use]
     pub fn stmts(&self) -> &[QttStmt] {
-        &self.stmts[..self.stmt_count]
+        self.stmts.split_at(self.stmt_count.min(self.stmts.len())).0
     }
 }
 
@@ -505,14 +505,7 @@ impl CheckState {
     }
 
     fn find_slot(&self, id: BindingId) -> Option<usize> {
-        let mut idx = 0usize;
-        while idx < self.count {
-            if self.ids[idx] == id {
-                return Some(idx);
-            }
-            idx += 1;
-        }
-        None
+        self.ids.iter().take(self.count).position(|&binding| binding == id)
     }
 
     fn declare(&mut self, id: BindingId, qty: Qty) -> Result<(), QttError> {
@@ -523,10 +516,10 @@ impl CheckState {
             return Err(QttError::CapacityExceeded);
         }
         let slot = self.count;
-        self.ids[slot] = id;
-        self.declared_qty[slot] = qty;
-        self.active[slot] = true;
-        self.usages[slot] = Qty::Zero;
+        *self.ids.get_mut(slot).ok_or(QttError::CapacityExceeded)? = id;
+        *self.declared_qty.get_mut(slot).ok_or(QttError::CapacityExceeded)? = qty;
+        *self.active.get_mut(slot).ok_or(QttError::CapacityExceeded)? = true;
+        *self.usages.get_mut(slot).ok_or(QttError::CapacityExceeded)? = Qty::Zero;
         self.count += 1;
         Ok(())
     }
@@ -535,10 +528,10 @@ impl CheckState {
         let Some(slot) = self.find_slot(id) else {
             return Err(QttError::UnknownBinding { binding: id });
         };
-        if !self.active[slot] {
+        if !*self.active.get(slot).ok_or(QttError::CapacityExceeded)? {
             return Err(QttError::UnknownBinding { binding: id });
         }
-        let avail = self.declared_qty[slot];
+        let avail = *self.declared_qty.get(slot).ok_or(QttError::CapacityExceeded)?;
         // Scale single use (One) by the surrounding context multiplicity (`ctx_qty * 1`).
         let delta = ctx_qty.mul(Qty::One);
         if delta.is_erased() {
@@ -558,13 +551,14 @@ impl CheckState {
         if self.diverged {
             return Ok(());
         }
-        let next_usage = self.usages[slot].add(delta);
+        let usage = self.usages.get_mut(slot).ok_or(QttError::CapacityExceeded)?;
+        let next_usage = (*usage).add(delta);
         if !avail.sub_compatible(next_usage) {
             // Since `avail` is `One` (as `Zero` already errored and `Many` is compatible with all),
             // exceeding `One` means `next_usage == Many` -> linear duplication.
             return Err(QttError::LinearDuplicated { binding: id });
         }
-        self.usages[slot] = next_usage;
+        *usage = next_usage;
         Ok(())
     }
 
@@ -572,36 +566,20 @@ impl CheckState {
         if self.diverged {
             return Ok(());
         }
-        let mut idx = 0usize;
-        while idx < self.count {
-            if self.active[idx]
-                && !outer_active[idx]
-                && self.declared_qty[idx] == Qty::One
-                && !Qty::One.sub_compatible(self.usages[idx])
+        for (idx, &id) in self.ids.iter().take(self.count).enumerate() {
+            if *self.active.get(idx).ok_or(QttError::CapacityExceeded)?
+                && !*outer_active.get(idx).ok_or(QttError::CapacityExceeded)?
+                && *self.declared_qty.get(idx).ok_or(QttError::CapacityExceeded)? == Qty::One
+                && !Qty::One.sub_compatible(*self.usages.get(idx).ok_or(QttError::CapacityExceeded)?)
             {
-                return Err(QttError::LinearDropped {
-                    binding: self.ids[idx],
-                });
+                return Err(QttError::LinearDropped { binding: id });
             }
-            idx += 1;
         }
         Ok(())
     }
 
     fn check_all_active_linear_consumed(&self) -> Result<(), QttError> {
-        let mut idx = 0usize;
-        while idx < self.count {
-            if self.active[idx]
-                && self.declared_qty[idx] == Qty::One
-                && !Qty::One.sub_compatible(self.usages[idx])
-            {
-                return Err(QttError::LinearDropped {
-                    binding: self.ids[idx],
-                });
-            }
-            idx += 1;
-        }
-        Ok(())
+        self.check_scoped_linear_drops(&[false; MAX_QTT_BINDINGS])
     }
 
     fn merge_arm_into_top_frame(&mut self) -> Result<(), QttError> {
@@ -609,44 +587,46 @@ impl CheckState {
             return Err(QttError::MalformedControlFlow);
         }
         let top_idx = self.frame_depth - 1;
-        let pre_active = self.frames[top_idx].pre_active;
+        let pre_active = self.frames.get(top_idx).ok_or(QttError::MalformedControlFlow)?.pre_active;
         self.check_scoped_linear_drops(&pre_active)?;
 
         if self.diverged {
             return Ok(());
         }
 
-        if !self.frames[top_idx].has_non_diverging_arm {
-            self.frames[top_idx].joined_usages = self.usages;
-            self.frames[top_idx].has_non_diverging_arm = true;
+        let frame = self.frames.get_mut(top_idx).ok_or(QttError::MalformedControlFlow)?;
+        if !frame.has_non_diverging_arm {
+            frame.joined_usages = self.usages;
+            frame.has_non_diverging_arm = true;
             return Ok(());
         }
 
-        let mut idx = 0usize;
-        while idx < self.count {
-            if pre_active[idx] {
-                let arm_a = self.frames[top_idx].joined_usages[idx];
-                let arm_b = self.usages[idx];
-                match self.declared_qty[idx] {
+        for (idx, (joined, &active)) in frame.joined_usages.iter_mut()
+            .zip(&pre_active)
+            .take(self.count)
+            .enumerate()
+        {
+            if active {
+                let arm_a = *joined;
+                let arm_b = *self.usages.get(idx).ok_or(QttError::CapacityExceeded)?;
+                match *self.declared_qty.get(idx).ok_or(QttError::CapacityExceeded)? {
                     Qty::One => {
                         if arm_a != arm_b {
                             return Err(QttError::LinearBranchMismatch {
-                                binding: self.ids[idx],
+                                binding: *self.ids.get(idx).ok_or(QttError::CapacityExceeded)?,
                                 arm_a_usage: arm_a,
                                 arm_b_usage: arm_b,
                             });
                         }
-                        self.frames[top_idx].joined_usages[idx] = arm_a;
                     }
                     Qty::Many => {
-                        self.frames[top_idx].joined_usages[idx] = arm_a.join(arm_b);
+                        *joined = arm_a.join(arm_b);
                     }
                     Qty::Zero => {
-                        self.frames[top_idx].joined_usages[idx] = Qty::Zero;
+                        *joined = Qty::Zero;
                     }
                 }
             }
-            idx += 1;
         }
         Ok(())
     }
@@ -671,7 +651,7 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
 
     for (position, &stmt) in ir.stmts().iter().enumerate() {
         if state.frame_depth != 0 {
-            let frame = &state.frames[state.frame_depth - 1];
+            let frame = state.frames.get(state.frame_depth - 1).ok_or(QttError::MalformedControlFlow)?;
             if frame.kind == BranchKind::Match
                 && frame.tag_start == tag_len
                 && !matches!(stmt, QttStmt::MatchArm { .. } | QttStmt::Nop)
@@ -710,7 +690,7 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
                         // A callee has one parameter layout, even across disjoint
                         // arms. Inconsistent annotations could erase a runtime
                         // argument at one site or weaken a linearity demand.
-                        for earlier in &ir.stmts()[..position] {
+                        for earlier in ir.stmts().iter().take(position) {
                             if let QttStmt::Let {
                                 rhs: QttRhs::Call {
                                     callee_id: prior,
@@ -722,18 +702,15 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
                             } = earlier
                             {
                                 if *prior == callee_id {
-                                    if *count != arg_count || quantities[..n] != arg_qtys[..n] {
+                                    if *count != arg_count || quantities.get(..n) != arg_qtys.get(..n) {
                                         return Err(QttError::MalformedControlFlow);
                                     }
                                     break;
                                 }
                             }
                         }
-                        let mut idx = 0usize;
-                        while idx < n {
-                            let eff_ctx = qty.mul(arg_qtys[idx]);
-                            state.use_binding(args[idx], eff_ctx, LeakSite::RuntimeCallArg)?;
-                            idx += 1;
+                        for (&arg, &arg_qty) in args.iter().zip(&arg_qtys).take(n) {
+                            state.use_binding(arg, qty.mul(arg_qty), LeakSite::RuntimeCallArg)?;
                         }
                     }
                     QttRhs::ProofWitness { subject } => {
@@ -774,7 +751,7 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
                     in_else: false,
                     tag_start: tag_len,
                 };
-                state.frames[state.frame_depth] = frame;
+                *state.frames.get_mut(state.frame_depth).ok_or(QttError::CapacityExceeded)? = frame;
                 state.frame_depth += 1;
             }
             QttStmt::Else => {
@@ -782,32 +759,36 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
                     return Err(QttError::MalformedControlFlow);
                 }
                 let top_idx = state.frame_depth - 1;
-                if state.frames[top_idx].kind != BranchKind::If || state.frames[top_idx].in_else {
+                let frame = state.frames.get(top_idx).ok_or(QttError::MalformedControlFlow)?;
+                if frame.kind != BranchKind::If || frame.in_else {
                     return Err(QttError::MalformedControlFlow);
                 }
                 state.merge_arm_into_top_frame()?;
-                state.frames[top_idx].in_else = true;
-                state.usages = state.frames[top_idx].pre_usages;
-                state.active = state.frames[top_idx].pre_active;
-                state.diverged = state.frames[top_idx].parent_diverged;
+                let frame = state.frames.get_mut(top_idx).ok_or(QttError::MalformedControlFlow)?;
+                frame.in_else = true;
+                state.usages = frame.pre_usages;
+                state.active = frame.pre_active;
+                state.diverged = frame.parent_diverged;
             }
             QttStmt::EndIf => {
                 if state.frame_depth == 0 {
                     return Err(QttError::MalformedControlFlow);
                 }
                 let top_idx = state.frame_depth - 1;
-                if state.frames[top_idx].kind != BranchKind::If {
+                let frame = state.frames.get(top_idx).ok_or(QttError::MalformedControlFlow)?;
+                if frame.kind != BranchKind::If {
                     return Err(QttError::MalformedControlFlow);
                 }
                 state.merge_arm_into_top_frame()?;
-                if !state.frames[top_idx].in_else {
+                let frame = state.frames.get(top_idx).ok_or(QttError::MalformedControlFlow)?;
+                if !frame.in_else {
                     // One-armed `if` has an implicit fall-through `else` arm with `pre_usages`.
-                    state.usages = state.frames[top_idx].pre_usages;
-                    state.active = state.frames[top_idx].pre_active;
-                    state.diverged = state.frames[top_idx].parent_diverged;
+                    state.usages = frame.pre_usages;
+                    state.active = frame.pre_active;
+                    state.diverged = frame.parent_diverged;
                     state.merge_arm_into_top_frame()?;
                 }
-                let frame = state.frames[top_idx];
+                let frame = state.frames.get(top_idx).ok_or(QttError::MalformedControlFlow)?;
                 state.frame_depth -= 1;
                 state.active = frame.pre_active;
                 if frame.has_non_diverging_arm {
@@ -833,7 +814,7 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
                     in_else: false,
                     tag_start: tag_len,
                 };
-                state.frames[state.frame_depth] = frame;
+                *state.frames.get_mut(state.frame_depth).ok_or(QttError::CapacityExceeded)? = frame;
                 state.frame_depth += 1;
             }
             QttStmt::MatchArm { tag } => {
@@ -841,34 +822,37 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
                     return Err(QttError::MalformedControlFlow);
                 }
                 let top_idx = state.frame_depth - 1;
-                if state.frames[top_idx].kind != BranchKind::Match {
+                let frame = state.frames.get(top_idx).ok_or(QttError::MalformedControlFlow)?;
+                if frame.kind != BranchKind::Match {
                     return Err(QttError::MalformedControlFlow);
                 }
-                let start = state.frames[top_idx].tag_start;
-                if tags[start..tag_len].contains(&tag) {
+                let start = frame.tag_start;
+                if tags.get(start..tag_len).ok_or(QttError::MalformedControlFlow)?.contains(&tag) {
                     return Err(QttError::MalformedControlFlow);
                 }
                 if tag_len > start {
                     state.merge_arm_into_top_frame()?;
                 }
-                tags[tag_len] = tag;
+                *tags.get_mut(tag_len).ok_or(QttError::CapacityExceeded)? = tag;
                 tag_len += 1;
-                state.usages = state.frames[top_idx].pre_usages;
-                state.active = state.frames[top_idx].pre_active;
-                state.diverged = state.frames[top_idx].parent_diverged;
+                let frame = state.frames.get(top_idx).ok_or(QttError::MalformedControlFlow)?;
+                state.usages = frame.pre_usages;
+                state.active = frame.pre_active;
+                state.diverged = frame.parent_diverged;
             }
             QttStmt::EndMatch => {
                 if state.frame_depth == 0 {
                     return Err(QttError::MalformedControlFlow);
                 }
                 let top_idx = state.frame_depth - 1;
-                if state.frames[top_idx].kind != BranchKind::Match
-                    || state.frames[top_idx].tag_start == tag_len
+                let frame = state.frames.get(top_idx).ok_or(QttError::MalformedControlFlow)?;
+                if frame.kind != BranchKind::Match
+                    || frame.tag_start == tag_len
                 {
                     return Err(QttError::MalformedControlFlow);
                 }
                 state.merge_arm_into_top_frame()?;
-                let frame = state.frames[top_idx];
+                let frame = state.frames.get(top_idx).ok_or(QttError::MalformedControlFlow)?;
                 tag_len = frame.tag_start;
                 state.frame_depth -= 1;
                 state.active = frame.pre_active;
@@ -902,14 +886,12 @@ pub fn check_qtt(ir: &QttIr) -> Result<QttCheckReport, QttError> {
     let mut ghost_bindings = 0usize;
     let mut linear_bindings = 0usize;
     let mut many_bindings = 0usize;
-    let mut idx = 0usize;
-    while idx < state.count {
-        match state.declared_qty[idx] {
+    for &qty in state.declared_qty.iter().take(state.count) {
+        match qty {
             Qty::Zero => ghost_bindings += 1,
             Qty::One => linear_bindings += 1,
             Qty::Many => many_bindings += 1,
         }
-        idx += 1;
     }
 
     Ok(QttCheckReport {
@@ -1065,14 +1047,14 @@ impl ErasedIr {
     #[inline]
     #[must_use]
     pub fn runtime_params(&self) -> &[ErasedParam] {
-        &self.runtime_params[..self.runtime_param_count]
+        self.runtime_params.split_at(self.runtime_param_count.min(self.runtime_params.len())).0
     }
 
     /// Slice of runtime-only statements.
     #[inline]
     #[must_use]
     pub fn runtime_stmts(&self) -> &[ErasedStmt] {
-        &self.runtime_stmts[..self.runtime_stmt_count]
+        self.runtime_stmts.split_at(self.runtime_stmt_count.min(self.runtime_stmts.len())).0
     }
 }
 
@@ -1098,7 +1080,7 @@ pub fn erase_ghost(ir: &QttIr) -> Result<ErasedIr, QttError> {
     for param in ir.params() {
         match param.qty {
             Qty::Zero => {
-                ghost_ids[ghost_id_count] = param.id;
+                *ghost_ids.get_mut(ghost_id_count).ok_or(QttError::CapacityExceeded)? = param.id;
                 ghost_id_count += 1;
                 ghost_bindings_erased += 1;
                 ghost_bytes_erased = ghost_bytes_erased
@@ -1106,7 +1088,7 @@ pub fn erase_ghost(ir: &QttIr) -> Result<ErasedIr, QttError> {
                     .ok_or(QttError::CapacityExceeded)?;
             }
             Qty::One => {
-                runtime_params[runtime_param_count] = ErasedParam {
+                *runtime_params.get_mut(runtime_param_count).ok_or(QttError::CapacityExceeded)? = ErasedParam {
                     id: param.id,
                     name: param.name,
                     qty: RuntimeQty::One,
@@ -1115,7 +1097,7 @@ pub fn erase_ghost(ir: &QttIr) -> Result<ErasedIr, QttError> {
                 runtime_param_count += 1;
             }
             Qty::Many => {
-                runtime_params[runtime_param_count] = ErasedParam {
+                *runtime_params.get_mut(runtime_param_count).ok_or(QttError::CapacityExceeded)? = ErasedParam {
                     id: param.id,
                     name: param.name,
                     qty: RuntimeQty::Many,
@@ -1127,10 +1109,11 @@ pub fn erase_ghost(ir: &QttIr) -> Result<ErasedIr, QttError> {
     }
 
     for &stmt in ir.stmts() {
-        match stmt {
-            QttStmt::Nop => {}
+        let erased = match stmt {
+            QttStmt::Nop => continue,
             QttStmt::ProofAssert { .. } => {
                 ghost_stmts_erased += 1;
+                continue;
             }
             QttStmt::Let {
                 dst,
@@ -1141,7 +1124,7 @@ pub fn erase_ghost(ir: &QttIr) -> Result<ErasedIr, QttError> {
             } => {
                 let runtime_qty = match qty {
                     Qty::Zero => {
-                        ghost_ids[ghost_id_count] = dst;
+                        *ghost_ids.get_mut(ghost_id_count).ok_or(QttError::CapacityExceeded)? = dst;
                         ghost_id_count += 1;
                         ghost_bindings_erased += 1;
                         ghost_stmts_erased += 1;
@@ -1166,15 +1149,14 @@ pub fn erase_ghost(ir: &QttIr) -> Result<ErasedIr, QttError> {
                         let mut kept_args = [BindingId(0); MAX_QTT_CALL_ARGS];
                         let mut kept_count = 0usize;
                         let n = usize::from(arg_count);
-                        let mut idx = 0usize;
-                        while idx < n {
-                            if arg_qtys[idx].is_erased() {
+                        let live = args.get(..n).ok_or(QttError::CapacityExceeded)?;
+                        for (&arg, &arg_qty) in live.iter().zip(&arg_qtys) {
+                            if arg_qty.is_erased() {
                                 ghost_call_args_erased += 1;
                             } else {
-                                kept_args[kept_count] = args[idx];
+                                *kept_args.get_mut(kept_count).ok_or(QttError::CapacityExceeded)? = arg;
                                 kept_count += 1;
                             }
-                            idx += 1;
                         }
                         let erased_count =
                             u8::try_from(kept_count).map_err(|_| QttError::CapacityExceeded)?;
@@ -1192,58 +1174,32 @@ pub fn erase_ghost(ir: &QttIr) -> Result<ErasedIr, QttError> {
                         });
                     }
                 };
-                runtime_stmts[runtime_stmt_count] = ErasedStmt::Let {
+                ErasedStmt::Let {
                     dst,
                     name,
                     qty: runtime_qty,
                     byte_size,
                     rhs: erased_rhs,
-                };
-                runtime_stmt_count += 1;
+                }
             }
-            QttStmt::Consume { binding } => {
-                runtime_stmts[runtime_stmt_count] = ErasedStmt::Consume { binding };
-                runtime_stmt_count += 1;
-            }
-            QttStmt::Store { addr, value } => {
-                runtime_stmts[runtime_stmt_count] = ErasedStmt::Store { addr, value };
-                runtime_stmt_count += 1;
-            }
-            QttStmt::If { cond } => {
-                runtime_stmts[runtime_stmt_count] = ErasedStmt::If { cond };
-                runtime_stmt_count += 1;
-            }
-            QttStmt::Else => {
-                runtime_stmts[runtime_stmt_count] = ErasedStmt::Else;
-                runtime_stmt_count += 1;
-            }
-            QttStmt::EndIf => {
-                runtime_stmts[runtime_stmt_count] = ErasedStmt::EndIf;
-                runtime_stmt_count += 1;
-            }
-            QttStmt::Match { scrutinee } => {
-                runtime_stmts[runtime_stmt_count] = ErasedStmt::Match { scrutinee };
-                runtime_stmt_count += 1;
-            }
-            QttStmt::MatchArm { tag } => {
-                runtime_stmts[runtime_stmt_count] = ErasedStmt::MatchArm { tag };
-                runtime_stmt_count += 1;
-            }
-            QttStmt::EndMatch => {
-                runtime_stmts[runtime_stmt_count] = ErasedStmt::EndMatch;
-                runtime_stmt_count += 1;
-            }
-            QttStmt::Return { value } => {
-                runtime_stmts[runtime_stmt_count] = ErasedStmt::Return { value };
-                runtime_stmt_count += 1;
-            }
-        }
+            QttStmt::Consume { binding } => ErasedStmt::Consume { binding },
+            QttStmt::Store { addr, value } => ErasedStmt::Store { addr, value },
+            QttStmt::If { cond } => ErasedStmt::If { cond },
+            QttStmt::Else => ErasedStmt::Else,
+            QttStmt::EndIf => ErasedStmt::EndIf,
+            QttStmt::Match { scrutinee } => ErasedStmt::Match { scrutinee },
+            QttStmt::MatchArm { tag } => ErasedStmt::MatchArm { tag },
+            QttStmt::EndMatch => ErasedStmt::EndMatch,
+            QttStmt::Return { value } => ErasedStmt::Return { value },
+        };
+        *runtime_stmts.get_mut(runtime_stmt_count).ok_or(QttError::CapacityExceeded)? = erased;
+        runtime_stmt_count += 1;
     }
 
-    let ghost_slice = &ghost_ids[..ghost_id_count];
+    let ghost_slice = ghost_ids.get(..ghost_id_count).ok_or(QttError::CapacityExceeded)?;
     audit_erased_ghost_refs(
-        &runtime_params[..runtime_param_count],
-        &runtime_stmts[..runtime_stmt_count],
+        runtime_params.get(..runtime_param_count).ok_or(QttError::CapacityExceeded)?,
+        runtime_stmts.get(..runtime_stmt_count).ok_or(QttError::CapacityExceeded)?,
         ghost_slice,
     )?;
 
@@ -1341,7 +1297,7 @@ impl RuntimeEvalOutcome {
     #[inline]
     #[must_use]
     pub fn stores_slice(&self) -> &[(i64, i64)] {
-        &self.stores[..self.store_count]
+        self.stores.split_at(self.store_count.min(self.stores.len())).0
     }
 }
 
@@ -1382,31 +1338,22 @@ impl EvalEnv {
     }
 
     fn set(&mut self, id: BindingId, val: i64) -> Result<(), QttError> {
-        let mut idx = 0usize;
-        while idx < self.len {
-            if self.ids[idx] == id {
-                return Err(QttError::DuplicateBindingId { binding: id });
-            }
-            idx += 1;
+        if self.ids.get(..self.len).ok_or(QttError::CapacityExceeded)?.contains(&id) {
+            return Err(QttError::DuplicateBindingId { binding: id });
         }
         if self.len >= MAX_QTT_BINDINGS {
             return Err(QttError::CapacityExceeded);
         }
-        self.ids[self.len] = id;
-        self.vals[self.len] = val;
+        *self.ids.get_mut(self.len).ok_or(QttError::CapacityExceeded)? = id;
+        *self.vals.get_mut(self.len).ok_or(QttError::CapacityExceeded)? = val;
         self.len += 1;
         Ok(())
     }
 
     fn get(&self, id: BindingId) -> Result<i64, QttError> {
-        let mut idx = 0usize;
-        while idx < self.len {
-            if self.ids[idx] == id {
-                return Ok(self.vals[idx]);
-            }
-            idx += 1;
-        }
-        Err(QttError::UnknownBinding { binding: id })
+        self.ids.iter().zip(&self.vals).take(self.len)
+            .find_map(|(&key, &value)| (key == id).then_some(value))
+            .ok_or(QttError::UnknownBinding { binding: id })
     }
 }
 
@@ -1471,15 +1418,15 @@ pub fn eval_qtt_runtime(
                         } => {
                             let mut rt_vals = [0i64; MAX_QTT_CALL_ARGS];
                             let mut rt_len = 0usize;
-                            let mut idx = 0usize;
-                            while idx < usize::from(arg_count) {
-                                if arg_qtys[idx].is_runtime() {
-                                    rt_vals[rt_len] = env.get(args[idx])?;
+                            let live = args.get(..usize::from(arg_count)).ok_or(QttError::CapacityExceeded)?;
+                            for (&arg, &arg_qty) in live.iter().zip(&arg_qtys) {
+                                if arg_qty.is_runtime() {
+                                    *rt_vals.get_mut(rt_len).ok_or(QttError::CapacityExceeded)? = env.get(arg)?;
                                     rt_len += 1;
                                 }
-                                idx += 1;
                             }
-                            eval_call_deterministic(callee_id, &rt_vals[..rt_len])?
+                            let values = rt_vals.get(..rt_len).ok_or(QttError::CapacityExceeded)?;
+                            eval_call_deterministic(callee_id, values)?
                         }
                         QttRhs::ProofWitness { subject } => {
                             return Err(QttError::GhostLeakToRuntime {
@@ -1498,10 +1445,9 @@ pub fn eval_qtt_runtime(
             }
             QttStmt::Store { addr, value } => {
                 if executing {
-                    if outcome.store_count >= MAX_EVAL_STORES {
-                        return Err(QttError::CapacityExceeded);
-                    }
-                    outcome.stores[outcome.store_count] = (env.get(addr)?, env.get(value)?);
+                    let store = outcome.stores.get_mut(outcome.store_count)
+                        .ok_or(QttError::CapacityExceeded)?;
+                    *store = (env.get(addr)?, env.get(value)?);
                     outcome.store_count += 1;
                 }
             }
@@ -1510,7 +1456,7 @@ pub fn eval_qtt_runtime(
                     return Err(QttError::CapacityExceeded);
                 }
                 let take_then = executing && env.get(cond)? != 0;
-                stack[depth] = EvalControl {
+                *stack.get_mut(depth).ok_or(QttError::CapacityExceeded)? = EvalControl {
                     parent_exec: executing,
                     active_exec: take_then,
                     matched_any: take_then,
@@ -1523,7 +1469,7 @@ pub fn eval_qtt_runtime(
                 if depth == 0 {
                     return Err(QttError::MalformedControlFlow);
                 }
-                let top = &mut stack[depth - 1];
+                let top = stack.get_mut(depth - 1).ok_or(QttError::MalformedControlFlow)?;
                 top.active_exec = top.parent_exec && !top.matched_any;
                 executing = top.active_exec;
             }
@@ -1532,7 +1478,7 @@ pub fn eval_qtt_runtime(
                     return Err(QttError::MalformedControlFlow);
                 }
                 depth -= 1;
-                let frame = stack[depth];
+                let frame = stack.get(depth).ok_or(QttError::MalformedControlFlow)?;
                 if matches!(stmt, QttStmt::EndMatch) && frame.parent_exec && !frame.matched_any {
                     return Err(QttError::MalformedControlFlow);
                 }
@@ -1543,7 +1489,7 @@ pub fn eval_qtt_runtime(
                     return Err(QttError::CapacityExceeded);
                 }
                 let val = if executing { env.get(scrutinee)? } else { 0 };
-                stack[depth] = EvalControl {
+                *stack.get_mut(depth).ok_or(QttError::CapacityExceeded)? = EvalControl {
                     parent_exec: executing,
                     active_exec: false,
                     matched_any: false,
@@ -1556,7 +1502,7 @@ pub fn eval_qtt_runtime(
                 if depth == 0 {
                     return Err(QttError::MalformedControlFlow);
                 }
-                let top = &mut stack[depth - 1];
+                let top = stack.get_mut(depth - 1).ok_or(QttError::MalformedControlFlow)?;
                 let hit = top.parent_exec && !top.matched_any && top.scrutinee_val == tag;
                 if hit {
                     top.matched_any = true;
@@ -1617,12 +1563,11 @@ pub fn eval_erased_runtime(
                         } => {
                             let mut rt_vals = [0i64; MAX_QTT_CALL_ARGS];
                             let n = usize::from(arg_count);
-                            let mut idx = 0usize;
-                            while idx < n {
-                                rt_vals[idx] = env.get(args[idx])?;
-                                idx += 1;
+                            let live = rt_vals.get_mut(..n).ok_or(QttError::CapacityExceeded)?;
+                            for (value, &arg) in live.iter_mut().zip(&args) {
+                                *value = env.get(arg)?;
                             }
-                            eval_call_deterministic(callee_id, &rt_vals[..n])?
+                            eval_call_deterministic(callee_id, live)?
                         }
                     };
                     env.set(dst, val)?;
@@ -1635,10 +1580,9 @@ pub fn eval_erased_runtime(
             }
             ErasedStmt::Store { addr, value } => {
                 if executing {
-                    if outcome.store_count >= MAX_EVAL_STORES {
-                        return Err(QttError::CapacityExceeded);
-                    }
-                    outcome.stores[outcome.store_count] = (env.get(addr)?, env.get(value)?);
+                    let store = outcome.stores.get_mut(outcome.store_count)
+                        .ok_or(QttError::CapacityExceeded)?;
+                    *store = (env.get(addr)?, env.get(value)?);
                     outcome.store_count += 1;
                 }
             }
@@ -1647,7 +1591,7 @@ pub fn eval_erased_runtime(
                     return Err(QttError::CapacityExceeded);
                 }
                 let take_then = executing && env.get(cond)? != 0;
-                stack[depth] = EvalControl {
+                *stack.get_mut(depth).ok_or(QttError::CapacityExceeded)? = EvalControl {
                     parent_exec: executing,
                     active_exec: take_then,
                     matched_any: take_then,
@@ -1660,7 +1604,7 @@ pub fn eval_erased_runtime(
                 if depth == 0 {
                     return Err(QttError::MalformedControlFlow);
                 }
-                let top = &mut stack[depth - 1];
+                let top = stack.get_mut(depth - 1).ok_or(QttError::MalformedControlFlow)?;
                 top.active_exec = top.parent_exec && !top.matched_any;
                 executing = top.active_exec;
             }
@@ -1669,7 +1613,7 @@ pub fn eval_erased_runtime(
                     return Err(QttError::MalformedControlFlow);
                 }
                 depth -= 1;
-                let frame = stack[depth];
+                let frame = stack.get(depth).ok_or(QttError::MalformedControlFlow)?;
                 if matches!(stmt, ErasedStmt::EndMatch) && frame.parent_exec && !frame.matched_any {
                     return Err(QttError::MalformedControlFlow);
                 }
@@ -1680,7 +1624,7 @@ pub fn eval_erased_runtime(
                     return Err(QttError::CapacityExceeded);
                 }
                 let val = if executing { env.get(scrutinee)? } else { 0 };
-                stack[depth] = EvalControl {
+                *stack.get_mut(depth).ok_or(QttError::CapacityExceeded)? = EvalControl {
                     parent_exec: executing,
                     active_exec: false,
                     matched_any: false,
@@ -1693,7 +1637,7 @@ pub fn eval_erased_runtime(
                 if depth == 0 {
                     return Err(QttError::MalformedControlFlow);
                 }
-                let top = &mut stack[depth - 1];
+                let top = stack.get_mut(depth - 1).ok_or(QttError::MalformedControlFlow)?;
                 let hit = top.parent_exec && !top.matched_any && top.scrutinee_val == tag;
                 if hit {
                     top.matched_any = true;

@@ -142,7 +142,8 @@ impl Reserve {
     /// submit first.
     pub fn new(key: FileName, room: u64, tag: Tag) -> (Reserve, Effect) {
         // alloc: the scratch file's name, once per reservation.
-        let tmp = FileName::new(&format!("{key}{PART}{}", tag.0)).expect("a key's name with a suffix is a name");
+        // The suffix has no separator and only extends the key's valid final part.
+        let tmp = FileName(format!("{key}{PART}{}", tag.0).into());
         // clone: a refcount, the name the effect carries.
         let ask = Effect::MapWrite { file: tmp.share(), len: room, tag };
         let reserve = Reserve {

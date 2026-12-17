@@ -157,9 +157,12 @@ impl Batch {
         Batch { bytes: Vec::new_in(Global), heads: Vec::new_in(Global) }
     }
 
-    /// An empty batch with room for `runs` runs of `bytes` bytes in all.
+    /// An empty batch with initial space capped at one full batch.
     pub fn with_capacity(runs: usize, bytes: usize) -> Batch {
-        Batch { bytes: Vec::with_capacity_in(bytes, Global), heads: Vec::with_capacity_in(runs, Global) }
+        Batch {
+            bytes: Vec::with_capacity_in(bytes.min(BATCH_MOST * RUN_MOST), Global),
+            heads: Vec::with_capacity_in(runs.min(BATCH_MOST), Global),
+        }
     }
 
     /// `datagram` to `peer` as a run of its own, with `ecn`, from the system's choice of
@@ -286,7 +289,10 @@ pub struct Slots {
 
 impl Slots {
     /// One datagram of any length: what a receive that wants one at a time asks.
-    pub const ONE: Slots = Slots { most: 1, size: DATAGRAM_MOST as u32 };
+    pub const ONE: Slots = {
+        assert!(DATAGRAM_MOST <= u32::MAX as usize);
+        Slots { most: 1, size: DATAGRAM_MOST as u32 }
+    };
 
     /// Why a receive into these is refused, if it is.
     pub fn refused(&self, coalesce: bool) -> Option<String> {

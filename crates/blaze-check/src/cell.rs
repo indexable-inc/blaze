@@ -79,12 +79,13 @@ impl Drop for Access {
     fn drop(&mut self) {
         let checked = rt::with(|rt| {
             let me = rt.current();
-            let (reads, writes) = &mut rt.cell_mut(self.obj).active[me];
+            let (reads, writes) = rt.cell_mut(self.obj)?.active.get_mut(me)
+                .ok_or_else(|| format!("blaze-check: invalid cell owner {me} at {}", self.at))?;
             if self.write {
-                *writes = writes.checked_sub(1).expect("blaze-check: unmatched cell write");
+                *writes = writes.checked_sub(1).ok_or("blaze-check: unmatched cell write")?;
                 rt.cell_write(self.obj, self.at)
             } else {
-                *reads = reads.checked_sub(1).expect("blaze-check: unmatched cell read");
+                *reads = reads.checked_sub(1).ok_or("blaze-check: unmatched cell read")?;
                 rt.cell_read(self.obj, self.at)
             }
         });
@@ -99,7 +100,7 @@ impl<T: ?Sized> UnsafeCell<T> {
         let checked = rt::with(|rt| {
             let obj = rt.object(&self.id, |_| Object::Cell(memory::Cell::new()));
             let me = rt.current();
-            for (other, &(reads, writes)) in rt.cell_mut(obj).active.iter().enumerate() {
+            for (other, &(reads, writes)) in rt.cell_mut(obj)?.active.iter().enumerate() {
                 if other != me && (writes != 0 || (write && reads != 0)) {
                     return Err(format!(
                         "data race: an UnsafeCell access at {at} by thread {me} overlaps \
@@ -107,13 +108,14 @@ impl<T: ?Sized> UnsafeCell<T> {
                     ));
                 }
             }
-            let count = if write {
+            if write {
                 rt.cell_write(obj, at)?;
-                &mut rt.cell_mut(obj).active[me].1
             } else {
                 rt.cell_read(obj, at)?;
-                &mut rt.cell_mut(obj).active[me].0
-            };
+            }
+            let (reads, writes) = rt.cell_mut(obj)?.active.get_mut(me)
+                .ok_or_else(|| format!("blaze-check: invalid cell owner {me} at {at}"))?;
+            let count = if write { writes } else { reads };
             *count = count.checked_add(1).ok_or_else(|| {
                 format!("blaze-check: cell callback count exhausted at {at} by thread {me}")
             })?;

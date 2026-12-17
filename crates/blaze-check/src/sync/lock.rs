@@ -49,7 +49,7 @@ fn acquire(id: &Id, at: At, what: &'static str, rw: Option<bool>) -> bool {
                     }
                     Some(write) => {
                         let obj = rt.rwlock(id);
-                        rt.rw_take(obj, write)
+                        rt.rw_take(obj, write)?
                     }
                 })
             },
@@ -85,7 +85,7 @@ fn try_acquire(id: &Id, at: At, what: &'static str, rw: Option<bool>) -> Option<
                 }
                 Some(write) => {
                     let obj = rt.rwlock(id);
-                    rt.rw_take(obj, write)
+                    rt.rw_take(obj, write)?
                 }
             })
         },
@@ -128,7 +128,7 @@ fn poison_access(id: &Id, rw: bool) {
 }
 
 fn uncontended() -> ! {
-    panic!("blaze-check: `std`'s lock under a model lock was held by another thread")
+    rt::stop("host lock held by another thread after model acquisition".into())
 }
 
 /// `std::sync::Mutex`.
@@ -239,17 +239,25 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for Mutex<T> {
     }
 }
 
+impl<'a, T: ?Sized> MutexGuard<'a, T> {
+    fn take_for_wait(&mut self) -> std::sync::MutexGuard<'a, T> {
+        self.guard.take().unwrap_or_else(|| rt::stop("mutex guard already waiting".into()))
+    }
+}
+
 impl<T: ?Sized> Deref for MutexGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.guard.as_deref().expect("a live guard holds the lock")
+        self.guard.as_deref()
+            .unwrap_or_else(|| rt::stop("mutex guard still waiting".into()))
     }
 }
 
 impl<T: ?Sized> DerefMut for MutexGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.guard.as_deref_mut().expect("a live guard holds the lock")
+        self.guard.as_deref_mut()
+            .unwrap_or_else(|| rt::stop("mutex guard still waiting".into()))
     }
 }
 
@@ -283,17 +291,30 @@ pub struct RwLock<T: ?Sized> {
 /// `std::sync::RwLockReadGuard`.
 #[must_use = "if unused the RwLock will immediately unlock"]
 pub struct RwLockReadGuard<'a, T: ?Sized + 'a> {
-    rwlock: &'a RwLock<T>,
-    guard: Option<std::sync::RwLockReadGuard<'a, T>>,
-    model: bool,
+    guard: std::sync::RwLockReadGuard<'a, T>,
+    _release: RwRelease<'a>,
 }
 
 /// `std::sync::RwLockWriteGuard`.
 #[must_use = "if unused the RwLock will immediately unlock"]
 pub struct RwLockWriteGuard<'a, T: ?Sized + 'a> {
-    rwlock: &'a RwLock<T>,
-    guard: Option<std::sync::RwLockWriteGuard<'a, T>>,
-    model: bool,
+    guard: std::sync::RwLockWriteGuard<'a, T>,
+    _release: RwRelease<'a>,
+}
+
+// Fields drop in declaration order. Both guard types must unlock the host
+// lock before this token makes the next model thread runnable.
+struct RwRelease<'a> {
+    id: Option<&'a Id>,
+    write: bool,
+}
+
+impl Drop for RwRelease<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            release(id, Some(self.write));
+        }
+    }
 }
 
 impl<T> RwLock<T> {
@@ -312,7 +333,10 @@ impl<T: ?Sized> RwLock<T> {
         guard: std::sync::RwLockReadGuard<'a, T>,
         model: bool,
     ) -> RwLockReadGuard<'a, T> {
-        RwLockReadGuard { rwlock: self, guard: Some(guard), model }
+        RwLockReadGuard {
+            guard,
+            _release: RwRelease { id: model.then_some(&self.id), write: false },
+        }
     }
 
     fn writer<'a>(
@@ -320,7 +344,10 @@ impl<T: ?Sized> RwLock<T> {
         guard: std::sync::RwLockWriteGuard<'a, T>,
         model: bool,
     ) -> RwLockWriteGuard<'a, T> {
-        RwLockWriteGuard { rwlock: self, guard: Some(guard), model }
+        RwLockWriteGuard {
+            guard,
+            _release: RwRelease { id: model.then_some(&self.id), write: true },
+        }
     }
 
     fn held_read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
@@ -432,15 +459,7 @@ impl<T: ?Sized> Deref for RwLockReadGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.guard.as_deref().expect("a live guard holds the lock")
-    }
-}
-
-impl<T: ?Sized> Drop for RwLockReadGuard<'_, T> {
-    fn drop(&mut self) {
-        if self.guard.take().is_some() && self.model {
-            release(&self.rwlock.id, Some(false));
-        }
+        &self.guard
     }
 }
 
@@ -448,21 +467,13 @@ impl<T: ?Sized> Deref for RwLockWriteGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.guard.as_deref().expect("a live guard holds the lock")
+        &self.guard
     }
 }
 
 impl<T: ?Sized> DerefMut for RwLockWriteGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.guard.as_deref_mut().expect("a live guard holds the lock")
-    }
-}
-
-impl<T: ?Sized> Drop for RwLockWriteGuard<'_, T> {
-    fn drop(&mut self) {
-        if self.guard.take().is_some() && self.model {
-            release(&self.rwlock.id, Some(true));
-        }
+        &mut self.guard
     }
 }
 
@@ -510,7 +521,7 @@ impl Condvar {
         spurious: bool,
     ) -> bool {
         // `std`'s lock goes first, as in `MutexGuard::drop`.
-        drop(guard.guard.take());
+        drop(guard.take_for_wait());
         let lock: &'a Mutex<T> = guard.mutex;
         let mutex = &lock.id;
         // An access of the condvar, so DPOR orders it with each notify; releasing, enqueueing
@@ -530,7 +541,7 @@ impl Condvar {
                 Ok(Some(condvar))
             },
         )
-        .expect("blaze-check: a model lock's guard used outside its model");
+        .unwrap_or_else(|| rt::stop("a model lock's guard used outside its model".into()));
         let timed_out = match waits {
             // A timed waiter stays runnable at its timeout event. A notify
             // first removes it from the queue, cancelling the timeout.
@@ -540,7 +551,7 @@ impl Condvar {
                 |_| Ok(Op { obj, kind: Kind::Opaque }),
                 |rt| Ok(rt.condvar_timeout(obj)),
             )
-            .expect("blaze-check: a timed waiter left its model"),
+            .unwrap_or_else(|| rt::stop("a timed waiter left its model".into())),
             Some(condvar) => {
                 if !rt::block(Wait::Notify(condvar)) {
                     rt::with(|rt| rt.condvar_timeout(condvar));
@@ -550,7 +561,7 @@ impl Condvar {
             None => false,
         };
         if !acquire(mutex, at, "Condvar::wait (lock again)", None) {
-            panic!("blaze-check: a model lock's guard used outside its model");
+            rt::stop("a model lock's guard used outside its model".into());
         }
         guard.guard = match lock.lock.try_lock() {
             Ok(it) => Some(it),
@@ -567,7 +578,7 @@ impl Condvar {
             return poisoned(guard);
         }
         let mutex = guard.mutex;
-        let inner = guard.guard.take().expect("a live guard holds the lock");
+        let inner = guard.take_for_wait();
         drop(guard);
         // wakes: the caller's notifier: this is std's `Condvar::wait` handed through when no model runs
         mutex.wrap(self.condvar.wait(inner), false)
@@ -607,7 +618,7 @@ impl Condvar {
             };
         }
         let mutex = guard.mutex;
-        let inner = guard.guard.take().expect("a live guard holds the lock");
+        let inner = guard.take_for_wait();
         drop(guard);
         match self.condvar.wait_timeout(inner, dur) {
             Ok((inner, out)) => Ok((mutex.guard(inner, false), WaitTimeoutResult(out.timed_out()))),
@@ -633,7 +644,7 @@ impl Condvar {
     {
         if !guard.model {
             let mutex = guard.mutex;
-            let inner = guard.guard.take().expect("a live guard holds the lock");
+            let inner = guard.take_for_wait();
             drop(guard);
             return match self.condvar.wait_timeout_while(inner, dur, condition) {
                 Ok((inner, out)) => {

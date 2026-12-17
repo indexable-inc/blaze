@@ -264,7 +264,7 @@ pub struct PollReady {
 /// Where the last whole message at the front of `bytes` ends (a work list over the prefixes).
 pub fn whole_messages(bytes: &[u8]) -> usize {
     let mut at = 0;
-    while let [a, b, c, d, ..] = &bytes[at..] {
+    while let Some([a, b, c, d, ..]) = bytes.get(at..) {
         let Ok(body_len) = usize::try_from(u32::from_be_bytes([*a, *b, *c, *d])) else {
             break;
         };

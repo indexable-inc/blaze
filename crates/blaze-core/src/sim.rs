@@ -156,6 +156,36 @@ pub use crate::world::disk::SECTOR;
 
 type EndId = blaze_mem::Handle<End>;
 
+#[derive(Debug)]
+struct Ends(Result<Slab<End>, blaze_mem::MemError>);
+
+impl Ends {
+    fn get(&self, id: EndId) -> Option<&End> {
+        match &self.0 {
+            Ok(ends) => ends.get(id),
+            Err(_) => None,
+        }
+    }
+
+    fn get_mut(&mut self, id: EndId) -> Option<&mut End> {
+        match &mut self.0 {
+            Ok(ends) => ends.get_mut(id),
+            Err(_) => None,
+        }
+    }
+
+    fn remove(&mut self, id: EndId) {
+        if let Ok(ends) = &mut self.0 {
+            ends.remove(id);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, Slab::len)
+    }
+}
+
 fn end_of(conn: Conn) -> EndId {
     EndId::from_bits(conn.0)
 }
@@ -338,7 +368,7 @@ fn keep_ordered(files: &[(&[u64], &[(usize, u64)])], names: Option<u64>, planted
         let mut newest = names;
         for ((stamps, _), (kept, upto)) in files.iter().zip(cut.iter()) {
             let reach = (*upto).max(*kept).min(stamps.len());
-            if let Some(most) = stamps[..reach].iter().max().copied() {
+            if let Some(most) = stamps.iter().take(reach).max().copied() {
                 newest = Some(newest.map_or(most, |it| it.max(most)));
             }
         }
@@ -465,7 +495,7 @@ impl SimFile {
     fn after(&self, count: usize) -> Vec<u8> {
         // clone: a crash, not an op: a copy of the bytes a tear mixes.
         let mut bytes = self.durable.clone();
-        for op in &self.ops[..count.min(self.ops.len())] {
+        for op in self.ops.iter().take(count) {
             op.apply(&mut bytes);
         }
         bytes
@@ -473,7 +503,7 @@ impl SimFile {
 
     /// Its length with its first `count` changes applied, without making its bytes.
     fn len_after(&self, count: usize) -> u64 {
-        self.ops[..count.min(self.ops.len())].iter().fold(self.durable.len() as u64, |len, op| match op {
+        self.ops.iter().take(count).fold(self.durable.len() as u64, |len, op| match op {
             Op::Append(more) => len + more.len() as u64,
             Op::At(at, more) | Op::Sectors(at, more) => len.max(at + more.len() as u64),
             Op::Cut(to) => *to,
@@ -482,8 +512,7 @@ impl SimFile {
 
     /// The bytes written to it that are only in memory: what a clone of it forces out.
     fn dirty(&self) -> u64 {
-        self.ops[self.back.min(self.ops.len())..]
-            .iter()
+        self.ops.iter().skip(self.back)
             .map(|op| match op {
                 Op::Append(more) | Op::At(_, more) | Op::Sectors(_, more) => more.len() as u64,
                 Op::Cut(_) => 0,
@@ -549,13 +578,24 @@ impl Op {
         match self {
             Op::Append(more) => bytes.extend_from_slice(more),
             Op::At(at, more) | Op::Sectors(at, more) => {
-                let at = *at as usize;
-                if bytes.len() < at + more.len() {
-                    bytes.resize(at + more.len(), 0);
+                let Ok(start) = usize::try_from(*at) else { return };
+                let Some(end) = start.checked_add(more.len()) else { return };
+                if bytes.len() < end {
+                    if isize::try_from(end).is_err() { return }
+                    bytes.resize(end, 0);
                 }
-                bytes[at..at + more.len()].copy_from_slice(more);
+                if let Some(dst) = bytes.get_mut(start..end) {
+                    dst.copy_from_slice(more);
+                }
             }
-            Op::Cut(len) => bytes.resize(usize::try_from(*len).expect("a representable cut"), 0),
+            Op::Cut(len) => {
+                // Effect submission checks this bound. A synthetic sparse file may exceed it.
+                if let Ok(len) = usize::try_from(*len) {
+                    if isize::try_from(len).is_ok() {
+                        bytes.resize(len, 0);
+                    }
+                }
+            }
         }
     }
 
@@ -574,9 +614,10 @@ pub fn appended_and_torn(durable: &[u8], appended: &[u8], after: &[u8]) -> bool 
     let mut from = durable.len();
     while from < after.len() {
         let to = ((from / SECTOR + 1) * SECTOR).min(after.len());
-        let new = &appended[from - durable.len()..to - durable.len()];
-        let landed = after[from..to].iter().zip(new).take_while(|(a, b)| a == b).count();
-        if after[from + landed..to].iter().any(|it| *it != 0) {
+        let Some(new) = appended.get(from - durable.len()..to - durable.len()) else { return false };
+        let Some(sector) = after.get(from..to) else { return false };
+        let landed = sector.iter().zip(new).take_while(|(a, b)| a == b).count();
+        if sector.iter().skip(landed).any(|it| *it != 0) {
             return false;
         }
         from = to;
@@ -711,7 +752,7 @@ pub struct Sim {
     later: Vec<Told>,
     programs: Map<PathBuf, Program, FixedState, Global>,
     listens: Tagged<Address>,
-    ends: Slab<End>,
+    ends: Ends,
     /// Receives waiting for bytes or a hang-up.
     receiving: Vec<Receiving>,
     /// A file's bytes with its unsynced changes applied, made for a read and kept for the next.
@@ -841,11 +882,7 @@ fn file_mut<'a>(
     files: &'a mut Map<FileName, SimFile, FixedState, Global>,
     name: &FileName,
 ) -> &'a mut SimFile {
-    if !files.contains_key(name) {
-        // clone: once per file new to the simulated disk, its key.
-        files.insert(name.share(), SimFile::default());
-    }
-    files.get_mut(name).expect("there now")
+    files.entry(name.share()).or_default()
 }
 
 // Shared patterns keep the dispatchers and their handlers exhaustive over Effect.
@@ -962,10 +999,7 @@ impl Sim {
             later: Vec::with_capacity(RESERVE),
             programs: Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None }),
             listens: Tagged::new(RESERVE),
-            ends: match Slab::new(MAX_ENDS, MemTag::Io) {
-                Ok(ends) => ends,
-                Err(error) => panic!("{error}"),
-            },
+            ends: Ends(Slab::new(MAX_ENDS, MemTag::Io)),
             receiving: Vec::with_capacity(RESERVE),
             // alloc: none until the first read of a file with unsynced changes.
             scratch: Vec::new(),
@@ -1017,10 +1051,7 @@ impl Sim {
     /// A new boot of the simulated machine: 16 bytes from the boots' generator.
     fn draw_boot(&mut self) -> crate::Boot {
         let (high, low) = (self.boots.next_u64(), self.boots.next_u64());
-        let mut bytes = [0u8; 16];
-        bytes[..8].copy_from_slice(&high.to_le_bytes());
-        bytes[8..].copy_from_slice(&low.to_le_bytes());
-        crate::Boot(bytes)
+        crate::Boot((u128::from(high) | (u128::from(low) << 64)).to_le_bytes())
     }
 
     /// How many files reads into memory opened, and how many descriptors closed, as a real
@@ -1067,7 +1098,7 @@ impl Sim {
     /// [`Done::Pressed`], `critical` as given, after a delay drawn as any completion's.
     pub fn press(&mut self, critical: bool) {
         for at in 0..self.pressures.len() {
-            let tag = self.pressures[at];
+            let Some(&tag) = self.pressures.get(at) else { break };
             self.tell(tag, Done::Pressed { critical }, Of::Op);
         }
     }
@@ -1110,7 +1141,7 @@ impl Sim {
                 "{at:?}: a connection of uid {uid} refused unread: this socket answers uid {SIM_USER} alone"
             )));
         }
-        let conn = self.new_end(None);
+        let conn = self.new_end(None)?;
         self.tell(listen, Done::Accepted { conn }, Of::Op);
         Ok(conn)
     }
@@ -1235,42 +1266,44 @@ impl Sim {
         self.pressures.clear();
         self.told.clear();
         self.listens.clear();
-        self.ends.clear();
+        if let Ok(ends) = &mut self.ends.0 {
+            ends.clear();
+        }
         self.receiving.clear();
         self.host_crash();
         self.crash_wakes();
         self.stamp_epochs();
         // By name, so the seed's numbers go to the same files whatever the table's order.
-        let mut files: Vec<(&FileName, &SimFile)> = Vec::with_capacity_in(self.files.len(), Global);
+        let mut files: Vec<(&FileName, &SimFile)> = Vec::with_capacity_in(self.files.len().min(RESERVE), Global);
         files.extend(self.files.iter());
         files.sort_unstable_by(cmp_sim_file);
         // What each file keeps of its changes not synced, drawn file by file: how many changes
         // whole, then (only where some are not) how many more may have landed in part. A file
         // with nothing unsynced draws one number, as before tears by sectors.
-        let mut drawn: Vec<(usize, usize)> = Vec::with_capacity_in(files.len(), Global);
+        let mut drawn: Vec<(usize, usize)> = Vec::with_capacity_in(files.len().min(RESERVE), Global);
         for (_, file) in &files {
             let all = file.ops.len();
-            let kept = self.rng.below(all as u64 + 1) as usize;
+            let kept = self.rng.index(all + 1);
             let upto = match kept < all {
-                true => kept + self.rng.below((all - kept) as u64 + 1) as usize,
+                true => kept + self.rng.index(all - kept + 1),
                 false => kept,
             };
             drawn.push((kept, upto));
         }
         // Which changes of names not synced are undone: any of them, each later one that
         // shares a name with one undone undone with it (a name's changes are kept in order).
-        let mut undone: Vec<bool> = Vec::with_capacity_in(self.names.len(), Global);
-        for (i, change) in self.names.iter().enumerate() {
-            let forced = (0..i).any(|earlier| undone[earlier] && self.names[earlier].named.shares(&change.named));
+        let mut undone: Vec<bool> = Vec::with_capacity_in(self.names.len().min(RESERVE), Global);
+        for change in &self.names {
+            let forced = undone.iter().zip(&self.names).any(|(&undo, earlier)| undo && earlier.named.shares(&change.named));
             undone.push(forced || self.rng.one_in(3));
         }
         // A barrier's promise: a change made after it completed, of a file's bytes or of a
         // name, is on the disk only if what it covers is.
         let names = self.names.iter().zip(&undone).filter(|(_, undone)| !**undone).map(|(change, _)| change.epoch).max();
-        let mut ordered: Vec<(&[u64], &[(usize, u64)])> = Vec::with_capacity_in(files.len(), Global);
-        ordered.extend(files.iter().map(|(_, file)| (&file.stamps[..], &file.barriers[..])));
+        let mut ordered: Vec<(&[u64], &[(usize, u64)])> = Vec::with_capacity_in(files.len().min(RESERVE), Global);
+        ordered.extend(files.iter().map(|(_, file)| (file.stamps.as_slice(), file.barriers.as_slice())));
         keep_ordered(&ordered, names, self.planted(host::Plant::BarriersNotKept), &mut drawn);
-        let mut cuts: Vec<Cut> = Vec::with_capacity_in(files.len(), Global);
+        let mut cuts: Vec<Cut> = Vec::with_capacity_in(files.len().min(RESERVE), Global);
         for ((name, _), (kept, upto)) in files.iter().zip(&drawn) {
             // clone: a crash, not an op: the name the cut is of.
             cuts.push(Cut { name: (*name).share(), kept: *kept, upto: *upto, torn: crate::world::disk::Torn::Nothing });
@@ -1296,7 +1329,7 @@ impl Sim {
             let len = usize::try_from(len).unwrap_or(usize::MAX);
             let count = crate::world::disk::sectors(len);
             // alloc: a crash, not an op: one bit for each sector of the file kept.
-            let mut landed: Vec<bool> = Vec::with_capacity_in(count, Global);
+            let mut landed: Vec<bool> = Vec::with_capacity_in(count.min(RESERVE), Global);
             match self.rng.one_in(3) {
                 true => landed.resize(count, true),
                 false => landed.extend((0..count).map(|_| self.rng.one_in(2))),
@@ -1313,7 +1346,7 @@ impl Sim {
         // The machine comes back as another boot.
         self.boot = self.draw_boot();
         for Cut { name, kept, torn, .. } in cuts.files {
-            let file = self.files.get_mut(&name).expect("a cut is of the files there are");
+            let Some(file) = self.files.get_mut(&name) else { continue };
             match torn {
                 crate::world::disk::Torn::Nothing => file.sync(kept),
                 crate::world::disk::Torn::Sectors { upto, len, landed } => {
@@ -1365,22 +1398,19 @@ impl Sim {
     /// would undo the later one), except a directory's change under which the later one is: a
     /// directory's sync makes the names in it durable, never its own ([`Named::kept_by`]).
     fn sync_names(&mut self, dir: &str) {
-        let mut synced: Vec<bool> = Vec::with_capacity_in(self.names.len(), Global);
+        let mut synced: Vec<bool> = Vec::with_capacity_in(self.names.len().min(RESERVE), Global);
         synced.extend(self.names.iter().map(|change| change.named.dir() == dir));
-        for i in (0..self.names.len()).rev() {
-            if synced[i] {
-                for earlier in 0..i {
-                    if self.names[earlier].named.kept_by(&self.names[i].named) {
-                        synced[earlier] = true;
+        for (i, change) in self.names.iter().enumerate().rev() {
+            if synced.get(i) == Some(&true) {
+                for (flag, earlier) in synced.iter_mut().zip(&self.names).take(i) {
+                    if earlier.named.kept_by(&change.named) {
+                        *flag = true;
                     }
                 }
             }
         }
-        let mut at = 0;
-        self.names.retain(|_| {
-            at += 1;
-            !synced[at - 1]
-        });
+        let mut flags = synced.into_iter();
+        self.names.retain(|_| !flags.next().unwrap_or(false));
     }
 
     /// The change of a name `named` made, in the epoch that is now: durable once its directory
@@ -1662,10 +1692,11 @@ impl Sim {
     /// `to` made with `from`'s contents, mode and blocks (its holes kept holes), durably: the
     /// simulation does not model shared blocks or a link's shared inode.
     fn copy(&mut self, from: &FileName, to: &FileName) {
-        let SimFile { mode, link, .. } = self.files[from];
+        let Some(source) = self.files.get(from) else { return };
+        let (mode, link) = (source.mode, source.link);
         // clone: the copy's own record of which sectors hold blocks
-        let blocks = self.files[from].blocks.clone();
-        let bytes = self.contents(from);
+        let blocks = source.blocks.clone();
+        let bytes = source.contents();
         self.made(to);
         *file_mut(&mut self.files, to) = SimFile { mode, link, blocks, ..SimFile::whole(bytes) };
         self.changed(to);
@@ -1778,7 +1809,7 @@ impl Sim {
         };
         let at = usize::try_from(at).unwrap_or(usize::MAX).min(bytes.len());
         // alloc: the read's payload, which the completion carries.
-        Ok(bytes[at..at.saturating_add(len).min(bytes.len())].to_vec())
+        Ok(bytes.iter().skip(at).take(len).copied().collect())
     }
 
     /// The files under `dir` and the directories they imply, as a disk would list them. As for
@@ -1789,12 +1820,11 @@ impl Sim {
     /// down and its other files (names relative to it, which must not start with that name:
     /// that is the root's side). Read by [`Effect::Ancestors`] and [`Effect::Above`].
     pub fn set_above(&mut self, levels: Vec<SimAbove>) {
-        for level in &levels {
-            assert!(
-                level.files.iter().all(|(name, _)| name.as_str().split('/').next() != Some(&*level.toward)),
-                "a folder above the root holds a file under {:?}, its way down to the root",
-                level.toward
-            );
+        // A conflicting entry belongs to the simulated root, never to the folders above it.
+        let mut levels = levels;
+        for level in &mut levels {
+            let toward = &*level.toward;
+            level.files.retain(|(name, _)| name.as_str().split('/').next() != Some(toward));
         }
         self.above = levels;
     }
@@ -1841,11 +1871,13 @@ impl Sim {
                     if name.rest().is_some_and(|dir| !it.is_under(dir) || it == dir) {
                         continue;
                     }
-                    let inner = &it.as_str()[start..];
-                    let entry = match inner.split_once('/') {
-                        Some((first, _)) => (FileName::new(first).expect("a part of a name"), meta(0, true)),
-                        None => (FileName::new(inner).expect("a name"), meta(bytes.len() as u64, false)),
+                    let Some(inner) = it.as_str().get(start..) else { return missing() };
+                    let (part, info) = match inner.split_once('/') {
+                        Some((first, _)) => (first, meta(0, true)),
+                        None => (inner, meta(bytes.len() as u64, false)),
                     };
+                    let Some(part) = FileName::new(part) else { return missing() };
+                    let entry = (part, info);
                     if !names.iter().any(|(had, _)| *had == entry.0) {
                         names.push(entry);
                     }
@@ -1865,22 +1897,19 @@ impl Sim {
         // Each name with its length and whether it is a directory, then its meta.
         // alloc: the names gathered, freed when the listing is made.
         let mut names: Vec<(FileName, u64, bool)> = Vec::new();
-        for (file, sim) in self.files.iter().filter(|(it, _)| dir.holds(it)) {
-            for (at, _) in file.as_str()[start..].match_indices('/') {
-                let inner = FileName::new(&file.as_str()[..start + at]).expect("a part of a name");
+        let files = self.files.iter().filter(|(it, _)| dir.holds(it)).map(|(file, sim)| (file, sim.len(), false));
+        let dirs = self.made_under(dir).map(|made| (made, 0, true));
+        for (file, len, is_dir) in files.chain(dirs) {
+            let Some(rest) = file.as_str().get(start..) else {
+                return Done::Failed(IoError(format!("{file}: invalid directory prefix")));
+            };
+            for (at, _) in rest.match_indices('/') {
+                let Some(inner) = file.as_str().get(..start + at).and_then(FileName::new) else {
+                    return Done::Failed(IoError(format!("{file}: invalid directory component")));
+                };
                 names.push((inner, 0, true));
             }
-            // clone: a name of the listing.
-            names.push((file.share(), sim.len(), false));
-        }
-        // A directory made is listed as a file's directories are, with those it is under.
-        for made in self.made_under(dir) {
-            for (at, _) in made.as_str()[start..].match_indices('/') {
-                let inner = FileName::new(&made.as_str()[..start + at]).expect("a part of a name");
-                names.push((inner, 0, true));
-            }
-            // clone: a name of the listing.
-            names.push((made.share(), 0, true));
+            names.push((file.share(), len, is_dir));
         }
         // Every directory is in `host.made` (`sim/host.rs`): one not there fails, empty or not.
         if !dir.name().map_or(true, |name| self.is_dir(name)) {
@@ -1890,7 +1919,7 @@ impl Sim {
         names.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
         names.dedup_by(|later, first| later.0 == first.0);
         // alloc: the listing, which the completion carries.
-        let mut listed: Vec<(FileName, Meta)> = Vec::with_capacity(names.len());
+        let mut listed: Vec<(FileName, Meta)> = Vec::with_capacity(names.len().min(RESERVE));
         for (name, len, is_dir) in names {
             let meta = self.disk.meta(&name, len, is_dir);
             listed.push((name, meta));
@@ -2116,7 +2145,7 @@ impl Sim {
             file_mut(&mut self.files, file);
             self.changed(file);
         }
-        let holders = self.locks.get(file).map_or(&[][..], Vec::as_slice);
+        let holders = self.locks.get(file).map_or(&[] as &[(Tag, LockMode)], Vec::as_slice);
         let outside = self.outside.get(file).copied();
         let free = match mode {
             LockMode::Exclusive => holders.is_empty() && outside.is_none(),
@@ -2154,7 +2183,7 @@ impl Sim {
         else {
             return false;
         };
-        let holders = self.locks.get_mut(&file).expect("found above");
+        let Some(holders) = self.locks.get_mut(&file) else { return false };
         holders.retain(|&(it, _)| it != lock);
         if holders.is_empty() {
             self.locks.remove(&file);
@@ -2281,7 +2310,7 @@ impl Sim {
             }
             Effect::WriteAt { file, at, mut bytes, .. } if fits > 0 => {
                 bytes.truncate(fits);
-                let sim = self.files.get_mut(&file).expect("looked up above");
+                let Some(sim) = self.files.get_mut(&file) else { return Err(full) };
                 sim.push_op(Op::At(at, bytes));
                 self.changed(&file);
             }
@@ -2289,7 +2318,7 @@ impl Sim {
             Effect::WriteFrom { file, at, from, cache, .. } if fits >= SECTOR => {
                 if let Ok(mut bytes) = Sim::bytes_of(&from, &file, at, cache) {
                     bytes.truncate(fits / SECTOR * SECTOR);
-                    let sim = self.files.get_mut(&file).expect("looked up above");
+                    let Some(sim) = self.files.get_mut(&file) else { return Err(full) };
                     sim.push_op(Op::Sectors(at, bytes));
                     self.changed(&file);
                 }
@@ -2394,7 +2423,7 @@ impl Sim {
             Some(held) => {
                 let from = usize::try_from(at).unwrap_or(usize::MAX).min(held.len());
                 // alloc: the read's bytes, as `Sim::read` makes them.
-                held[from..from.saturating_add(span.len()).min(held.len())].to_vec()
+                held.iter().skip(from).take(span.len()).copied().collect()
             }
             None => self.read(file, at, span.len())?,
         };
@@ -2403,7 +2432,13 @@ impl Sim {
             len = self.rng.index(len);
         }
         let read = u32::try_from(len).map_err(|_| IoError(format!("{file}: read length overflow")))?;
-        span.with_mut(|into| into[..len].copy_from_slice(&bytes[..len]));
+        span.with_mut(|into| {
+            let Some((dst, src)) = into.get_mut(..len).zip(bytes.get(..len)) else {
+                return Err(IoError(format!("{file}: read exceeds span")));
+            };
+            dst.copy_from_slice(src);
+            Ok(())
+        })?;
         self.bytes_read = self.bytes_read.saturating_add(u64::from(read));
         Ok(read)
     }
@@ -2419,20 +2454,18 @@ impl Sim {
     /// failed, or was in flight at a crash, leaves.
     fn land_some(&mut self, file: &FileName, at: u64, from: &Span, cache: Cache) {
         let Ok(bytes) = Sim::bytes_of(from, file, at, cache) else { return };
-        if !self.files.contains_key(file) {
-            return;
-        }
+        let Some(sim) = self.files.get_mut(file) else { return };
         let landed = some_sectors(at, &bytes, &mut self.rng);
         if landed.is_empty() {
             return;
         }
-        let sim = self.files.get_mut(file).expect("looked up above");
+
         // Each landed sector waits for a sync as a write from memory does: a crash before
         // one keeps it whole or not at all (`Op::Sectors`), never a prefix of it, which an
         // `Op::At` cut short would leave.
         sim.ops.extend(landed.into_iter().map(|op| match op {
             Op::At(at, sector) => Op::Sectors(at, sector),
-            op => op,
+            op @ (Op::Append(_) | Op::Sectors(_, _) | Op::Cut(_)) => op,
         }));
         self.changed(file);
     }
@@ -2462,15 +2495,19 @@ impl Sim {
         self.listens.iter().find(|(_, _, it)| *it == at).map(|(_, tag, _)| tag)
     }
 
-    fn new_end(&mut self, peer: Option<EndId>) -> Conn {
-        Conn(self.ends.insert(End { peer, ..End::default() }).to_bits())
+    fn new_end(&mut self, peer: Option<EndId>) -> Result<Conn, IoError> {
+        let ends = self.ends.0.as_mut()
+            .map_err(|error| IoError(format!("reserving simulated connections: {error}")))?;
+        ends.try_insert(End { peer, ..End::default() })
+            .map(|id| Conn(id.to_bits()))
+            .map_err(|error| IoError(format!("opening simulated connection: {error}")))
     }
 
     /// The sends held on `conn` ([`Sim::hold_sends`]) end, failed: its end hung up.
     fn let_go_sends(&mut self, conn: Conn) {
         let mut at = 0;
-        while at < self.held_sends.len() {
-            if self.held_sends[at].0 != conn {
+        while let Some((held, _, _)) = self.held_sends.get(at) {
+            if *held != conn {
                 at += 1;
                 continue;
             }
@@ -2485,8 +2522,7 @@ impl Sim {
     /// either end hung up.
     fn wake(&mut self) {
         let mut at = 0;
-        while at < self.receiving.len() {
-            let Receiving { end, most, .. } = self.receiving[at];
+        while let Some(&Receiving { end, most, .. }) = self.receiving.get(at) {
             let ready = self
                 .ends
                 .get(end)
@@ -2540,8 +2576,8 @@ impl Sim {
     /// [`SECTOR`] that differs from the file as an unsynced write from memory, in order.
     fn fold_drawn(&mut self) {
         let mut at = 0;
-        while at < self.drawn.len() {
-            let Some(bytes) = self.drawn[at].1.lock().take() else {
+        while let Some((_, drawn)) = self.drawn.get(at) {
+            let Some(bytes) = drawn.lock().take() else {
                 at += 1;
                 continue;
             };
@@ -2752,7 +2788,7 @@ impl Sim {
             Effect::Map { file, extent, .. } => {
                 let bytes = self.contents(&file);
                 let range = match extent {
-                    crate::Extent::Whole => Ok(&bytes[..]),
+                    crate::Extent::Whole => Ok(bytes.as_slice()),
                     // As a driver maps a range: inside the file, or refused naming it.
                     crate::Extent::Range { at, len } => at
                         .checked_add(len)
@@ -2867,6 +2903,14 @@ impl Sim {
             // Cut to nothing and grown to `len` zeros (a hole), unsynced; the bytes are
             // drawn into a buffer the task writes and folded in once it lets go.
             Effect::MapWrite { file, len, .. } => {
+                let Ok(size) = usize::try_from(len) else {
+                    return Done::Failed(IoError(format!("{file}: mapping size overflow")));
+                };
+                let mut bytes = Vec::new();
+                if let Err(error) = bytes.try_reserve_exact(size) {
+                    return Done::Failed(IoError(format!("{file}: mapping allocation: {error}")));
+                }
+                bytes.resize(size, 0);
                 self.made(&file);
                 let sim = file_mut(&mut self.files, &file);
                 sim.push_op(Op::Cut(0));
@@ -2877,7 +2921,7 @@ impl Sim {
                 // clone: the simulator's hold on the slot, to fold the bytes in later.
                 self.drawn.push((file, drawn.clone()));
                 // alloc: the mapping's bytes, which the task writes.
-                Done::MappedWrite(crate::MappingWrite::sim(vec![0; len as usize], drawn))
+                Done::MappedWrite(crate::MappingWrite::sim(bytes, drawn))
             }
             // Made beside it and renamed over it: a lock of the file it replaced is of that one.
             // Its directory synced after the rename (`fs.rs`'s `write_atomically`): the new
@@ -3106,8 +3150,13 @@ impl Sim {
                     return Done::Failed(IoError(format!("{b}: no such file")));
                 }
                 if a != b {
-                    let sim_a = self.files.remove(&a).expect("checked above");
-                    let sim_b = self.files.remove(&b).expect("checked above");
+                    let Some(sim_a) = self.files.remove(&a) else {
+                        return Done::Failed(IoError(format!("{a}: no such file")));
+                    };
+                    let Some(sim_b) = self.files.remove(&b) else {
+                        self.files.insert(a, sim_a);
+                        return Done::Failed(IoError(format!("{b}: no such file")));
+                    };
                     self.files.insert(a.share(), sim_b);
                     self.files.insert(b.share(), sim_a);
                     let locks_a = self.locks.remove(&a);
@@ -3183,7 +3232,7 @@ impl Sim {
                 // alloc: an error's message.
                 Done::Failed(IoError(format!("{from}: no such file")))
             }
-            Effect::CopyData { from, .. } if self.files[&from].link => {
+            Effect::CopyData { from, .. } if self.files.get(&from).is_some_and(|file| file.link) => {
                 // alloc: an error's message.
                 Done::Failed(IoError(format!("{from} {}", crate::CLONE_THROUGH_A_LINK)))
             }
@@ -3195,7 +3244,9 @@ impl Sim {
             // dirty pages included, so nothing is forced out (a clone forces them); its holes
             // stay holes, and the bytes copied are its data's, not its length.
             Effect::CopyData { from, to, .. } => {
-                let source = &self.files[&from];
+                let Some(source) = self.files.get(&from) else {
+                    return Done::Failed(IoError(format!("{from}: no such file")));
+                };
                 let (len, sector) = (source.len(), SECTOR as u64);
                 let bytes: u64 =
                     source.blocks.iter().map(|it| len.saturating_sub(it * sector).min(sector)).sum();
@@ -3212,7 +3263,7 @@ impl Sim {
                 // alloc: an error's message.
                 Done::Failed(IoError(format!("{from}: no such file")))
             }
-            Effect::Clone { from, .. } if self.files[&from].link => {
+            Effect::Clone { from, .. } if self.files.get(&from).is_some_and(|file| file.link) => {
                 // alloc: an error's message.
                 Done::Failed(IoError(format!("{from} {}", crate::CLONE_THROUGH_A_LINK)))
             }
@@ -3246,7 +3297,9 @@ impl Sim {
             Effect::Link { from, to, .. } => {
                 // clone: the second name's own record of the file: its durable bytes and the
                 // changes no sync covered yet.
-                let second = self.files[&from].clone();
+                let Some(second) = self.files.get(&from).cloned() else {
+                    return Done::Failed(IoError(format!("{from}: no such file")));
+                };
                 self.made(&to);
                 *file_mut(&mut self.files, &to) = second;
                 self.disk.linked(&from, &to, journal::Tree { files: &self.files, dirs: &self.host.made });
@@ -3303,22 +3356,19 @@ impl Sim {
             }
             Effect::List { dir, .. } => self.list(&dir),
             Effect::Private { dir, .. } => self.private(&dir),
-            Effect::Stamp { files, .. } if files.len() > crate::STAMP_MOST => {
-                let refused = crate::journal::stamp_rows(&files).expect_err("past the cap");
-                // alloc: the refusal's text, once.
-                Done::Failed(crate::IoError(refused.to_string()))
+            Effect::Stamp { files, .. } => {
+                if let Err(error) = crate::journal::stamp_rows(&files) {
+                    return Done::Failed(IoError(error.to_string()));
+                }
+                let mut stamps = Vec::new();
+                for name in files.iter() {
+                    let Some(name) = FileName::new(name) else {
+                        return Done::Failed(IoError(format!("invalid stamp name: {name}")));
+                    };
+                    stamps.push(self.disk.stamp(&name, journal::Tree { files: &self.files, dirs: &self.host.made }));
+                }
+                Done::Stamped(stamps)
             }
-            Effect::Stamp { files, .. } => Done::Stamped(
-                files
-                    .iter()
-                    .map(|name| {
-                        // alloc: a name of the batch as the simulated disk keys it.
-                        let name = FileName::new(name).expect("a Names entry is a name");
-                        self.disk.stamp(&name, journal::Tree { files: &self.files, dirs: &self.host.made })
-                    })
-                    // alloc: the stamps, which the completion carries.
-                    .collect(),
-            ),
             Effect::Entries { dir, .. } => match self.disk.entries(&dir, journal::Tree { files: &self.files, dirs: &self.host.made }) {
                 Ok(entries) => Done::Entries(Box::new(entries)),
                 Err(error) => Done::Failed(error),
@@ -3599,7 +3649,7 @@ impl Sim {
                 }
                 let at = match at {
                     Address::Inherited { at, .. } => Address::Unix(at),
-                    at => at,
+                    at @ (Address::Unix(_) | Address::Tcp(_)) => at,
                 };
                 match self.listening_at(&at) {
                     Some(_) => self.tell(
@@ -3630,15 +3680,24 @@ impl Sim {
                     return;
                 }
                 let done = match self.listening_at(&at) {
-                    _ if self.rng.one_in(u64::from(self.faults.fail_one_in)) => {
+                    Some(_) | None if self.rng.one_in(u64::from(self.faults.fail_one_in)) => {
                         self.fail(tag).done
                     }
                     None => Done::Failed(IoError(format!(
                         "{at:?}: nothing listens there: connection refused"
                     ))),
                     Some(listen) => {
-                        let mine = self.new_end(None);
-                        let theirs = self.new_end(Some(end_of(mine)));
+                        let mine = match self.new_end(None) {
+                            Ok(conn) => conn,
+                            Err(error) => return self.tell(tag, Done::Failed(error), Of::Op),
+                        };
+                        let theirs = match self.new_end(Some(end_of(mine))) {
+                            Ok(conn) => conn,
+                            Err(error) => {
+                                self.ends.remove(end_of(mine));
+                                return self.tell(tag, Done::Failed(error), Of::Op);
+                            }
+                        };
                         if let Some(end) = self.ends.get_mut(end_of(mine)) {
                             end.peer = Some(end_of(theirs));
                         }
@@ -4157,7 +4216,7 @@ impl Sim {
                     for op in landed {
                         let op = match op {
                             Op::At(off, sector) => Op::Sectors(off, sector),
-                            op => op,
+                            op @ (Op::Append(_) | Op::Sectors(_, _) | Op::Cut(_)) => op,
                         };
                         sim.push_op(op);
                     }
@@ -4356,8 +4415,9 @@ impl Driver for Sim {
             true => self.poll_with_wakes(out, before, until),
             false => self.poll_without_wakes(out, until),
         }
-        seeds::polled(self, &out[before..]);
-        out.len() - before
+        let delivered = out.get(before..).unwrap_or_default();
+        seeds::polled(self, delivered);
+        delivered.len()
     }
 
     fn in_flight(&self) -> usize {

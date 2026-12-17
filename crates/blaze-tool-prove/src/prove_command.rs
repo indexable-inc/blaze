@@ -174,7 +174,8 @@ const SUFFIXES: &[(&str, CicTy)] = &[
     ("isize", CicTy::Int(64)),
 ];
 
-const HEX: &[u8; 16] = b"0123456789abcdef";
+/// Bound speculative allocations without truncating proof inputs.
+const MAX_INITIAL_ITEMS: usize = 1024;
 
 /// Copies certificate axiom names into the report allocator.
 fn copy_axioms<'a>(
@@ -182,7 +183,7 @@ fn copy_axioms<'a>(
     alloc: Alloc<'a>,
 ) -> Scratch<'a, Guarded<'a, CapString>> {
     with alloc = alloc {
-        let mut copied = Scratch::with_capacity(axioms.len());
+        let mut copied = Scratch::with_capacity(axioms.len().min(MAX_INITIAL_ITEMS));
         for axiom in axioms {
             copied.push(copy_text(axiom.as_str(), alloc));
         }
@@ -384,7 +385,9 @@ fn parse_prove_args<'a, 'f>(
     args: &'a Args,
     frame: &'f Frame,
 ) -> Result<ProveCliArgs<'a, 'f>, CliError> {
-    let mut argv: Scratch<'f, &'a str> = with alloc = Alloc::of(frame) { Scratch::with_capacity(args.len()) };
+    let mut argv: Scratch<'f, &'a str> = with alloc = Alloc::of(frame) {
+        Scratch::with_capacity(args.len().min(MAX_INITIAL_ITEMS))
+    };
     with alloc = Alloc::of(frame) { argv.extend_from_iter(args.each()) };
     let erased = Erased::new(frame);
     let parsed = match bstd::cli::parse_in(
@@ -424,7 +427,7 @@ fn parse_prove_args<'a, 'f>(
     // This tool has no child command. Paths after the option terminator are targets too.
     let positionals = parsed.positionals();
     let mut paths: Scratch<'f, &'a str> =
-        with alloc = Alloc::of(frame) { Scratch::with_capacity(positionals.len()) };
+        with alloc = Alloc::of(frame) { Scratch::with_capacity(positionals.len().min(MAX_INITIAL_ITEMS)) };
     with alloc = Alloc::of(frame) { paths.extend_from_iter(positionals.iter().copied()) };
 
     Ok(ProveCliArgs {
@@ -450,8 +453,10 @@ fn parse_prove_args<'a, 'f>(
 fn bytes_to_hex<'a>(digest: &[u8; 32], alloc: Alloc<'a>) -> Guarded<'a, CapString> {
     let mut out = with alloc = alloc { guard(CapString::with_capacity(64), alloc) };
     for &b in digest {
-        with alloc = out.1 { out.0.push(char::from(HEX[usize::from(b >> 4)])) };
-        with alloc = out.1 { out.0.push(char::from(HEX[usize::from(b & 0x0f)])) };
+        for digit in [b >> 4, b & 0x0f] {
+            let ascii = if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) };
+            with alloc = out.1 { out.0.push(char::from(ascii)) };
+        }
     }
     out
 }
@@ -596,8 +601,8 @@ const fn max_signed_i128(width: u8) -> i128 {
 
 #[inline]
 pub(crate) const fn low_u64_of_i128(val: i128) -> u64 {
-    let b = val.to_le_bytes();
-    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    let [a, b, c, d, e, f, g, h, ..] = val.to_le_bytes();
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
 }
 
 #[inline]
@@ -628,7 +633,7 @@ pub(crate) fn format_bv_counterexample<'a>(
             with alloc = out.1 { out.0.push_str(", ") };
         }
         first = false;
-        if signed.is_some_and(|flags| flags[i]) {
+        if signed.and_then(|flags| flags.get(i)) == Some(&true) {
             let sv = sign_extend_u64(*raw_val, *width);
             with alloc = out.1 { format_into(&mut out.0, format_args!("{}={sv}", name.as_str())); }
         } else {
@@ -1222,7 +1227,7 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
         Self {
             func,
             b: BvBuilder::new_in(alloc),
-            param_vals: with alloc = alloc { Scratch::with_capacity(func.params.len()) },
+            param_vals: with alloc = alloc { Scratch::with_capacity(func.params.len().min(MAX_INITIAL_ITEMS)) },
             result_val: None,
             safety_goals: with alloc = alloc { Scratch::new() },
             check_overflow: false,
@@ -1240,7 +1245,7 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
     ) -> Result<Scratch<'a, LoweredBv>, CicTy> {
         let alloc = self.alloc;
         let count = if secrets.is_some() { self.func.params.len() } else { 0 };
-        let mut second = with alloc = alloc { Scratch::with_capacity(count) };
+        let mut second = with alloc = alloc { Scratch::with_capacity(count.min(MAX_INITIAL_ITEMS)) };
         for (i, param) in self.func.params.as_slice().iter().enumerate() {
             let secret = secrets.is_some_and(|mask| mask.get(i) == Some(&true));
             let (first, other) = if secret {
@@ -1312,9 +1317,7 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
             return Err(copy_text("internal error: self-composition branch count mismatch", alloc));
         }
         let mut goal = None;
-        for i in 0..first.len() {
-            let (pc1, c1) = first[i];
-            let (pc2, c2) = self.branch_conds[i];
+        for (&(pc1, c1), &(pc2, c2)) in first.as_slice().iter().zip(self.branch_conds.as_slice()) {
             let same_branch = self.b.pred_iff(c1, c2);
             let obligation = match (pc1, pc2) {
                 (Some(p1), Some(p2)) => {
@@ -1336,8 +1339,7 @@ impl<'r, 's, 'a> CicToBvLowerer<'r, 's, 'a> {
     }
 
     fn with_safety_goals(mut self, mut goal: Option<PredId>) -> BvBuilder<'a> {
-        for i in 0..self.safety_goals.len() {
-            let next = self.safety_goals[i];
+        for &next in self.safety_goals.as_slice() {
             goal = Some(match goal {
                 Some(prev) => self.b.pred_and(prev, next),
                 None => next,
@@ -1481,7 +1483,7 @@ fn bv_refutation<'a>(
 ) -> ObligationReport<'a> {
     // The solver emits integer variables in bind_params order, separately from booleans.
     // Source identifiers can themselves end in _1 or _2, so names cannot identify a pair.
-    let mut signed = with alloc = alloc { Scratch::with_capacity(ce.bv_values.len()) };
+    let mut signed = with alloc = alloc { Scratch::with_capacity(ce.bv_values.len().min(MAX_INITIAL_ITEMS)) };
     for (i, param) in func.params.as_slice().iter().enumerate() {
         if param.ty.bit_width().is_some() {
             with alloc = alloc { signed.push(param.ty.is_signed()) };
@@ -1987,8 +1989,7 @@ fn extract_blaze_trust_reason<'a>(
     let mut j = 0usize;
     let mut has_unsafe = false;
     let mut reason_str: Option<&str> = None;
-    while j < slice.len() {
-        let (k, text) = slice[j];
+    while let Some(&(k, text)) = slice.get(j) {
         if (k == SyntaxKind::UNSAFE_KW || (k == SyntaxKind::IDENT && text == "unsafe")) && !has_unsafe {
             has_unsafe = true;
             j += 1;
@@ -2011,8 +2012,8 @@ fn extract_blaze_trust_reason<'a>(
         } else {
             return None;
         }
-        if j < slice.len() {
-            if slice[j].0 == SyntaxKind::COMMA {
+        if let Some(&(separator, _)) = slice.get(j) {
+            if separator == SyntaxKind::COMMA {
                 j += 1;
             } else {
                 return None;
@@ -2717,7 +2718,7 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         let saved = self.shadowed.len();
         let result = self.lower_statements(stmt_list, allow_result, prefer_signed, depth + 1, function_body);
         // Unwind every binding, including repeated lets and partially lowered blocks.
-        for &(name, previous) in self.shadowed.as_slice()[saved..].iter().rev() {
+        for &(name, previous) in self.shadowed.as_slice().iter().skip(saved).rev() {
             with alloc = self.alloc {
                 if let Some(binding) = previous {
                     let _ = self.locals.0.insert(name, binding);
@@ -2860,7 +2861,7 @@ impl<'t, 's, 'a> ExprLowerer<'t, 's, 'a> {
         // CIC literals carry signedness but no width. A let annotation or
         // literal suffix is lost before the strict initializer check. Reject
         // arithmetic without a typed operand instead of evaluating it at 64 bits.
-        for &expr in &self.cic_fn.exprs.as_slice()[first_expr..] {
+        for &expr in self.cic_fn.exprs.as_slice().iter().skip(first_expr) {
             let operands = match expr {
                 CicExpr::BinOp { op: CicBinOp::Shl | CicBinOp::Shr, lhs, .. }
                 | CicExpr::UnOp { op: CicUnOp::Neg | CicUnOp::BitNot, arg: lhs } => (lhs, lhs),
@@ -3317,7 +3318,9 @@ fn lower_fn_node_with_options<'s, 'a>(
     let default_signed = any_signed && !any_unsigned;
 
     params.sort_unstable_by_key(|&(name, idx, _)| (name, idx));
-    if params.as_slice().windows(2).any(|pair| pair[0].0 != "_" && pair[0].0 == pair[1].0)
+    if params.as_slice().windows(2).any(|pair| {
+        matches!(pair, [left, right] if left.0 != "_" && left.0 == right.0)
+    })
         || params.as_slice().iter().any(|entry| Some(entry.0) == ret_name)
     {
         return (kind, Err(copy_text("ambiguous parameter or result binding", alloc)));
@@ -3694,7 +3697,7 @@ fn block_unconditionally_diverges(tree: &CstTree<'_, '_>, block_node: u32) -> bo
                 {
                     return true;
                 }
-                // A locally defined macro can shadow panic!, todo! or unreachable!.
+                // Local macros can shadow the standard diverging macros.
                 // Without expansion the spelling alone never establishes divergence.
             }
             proof_syntax!(types) | proof_syntax!(operators) | proof_syntax!(expressions) | proof_syntax!(literals)
@@ -4056,36 +4059,32 @@ fn collect_unsafe_blocks_rec<'s, 'a>(
 
     // Track `if cond { ... } else { ... }` branch conditions cleanly.
     if n.kind == SyntaxKind::IF_EXPR {
-        let mut exprs = [NO_NODE; 3];
-        let mut count = 0usize;
-        for c in tree.children(node) {
-            if tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)) {
-                if count < 3 {
-                    exprs[count] = c;
-                }
-                count += 1;
+        let mut exprs = tree.children(node)
+            .filter(|&c| matches!(tree.get(c), Some(ch) if is_expr_kind(ch.kind)));
+        if let (Some(cond), Some(then_branch)) = (exprs.next(), exprs.next()) {
+            let else_branch = exprs.next();
+            if exprs.next().is_some() {
+                return Err("unexpected extra expression in unsafe branch discovery");
             }
-        }
-        if count >= 2 {
-            let cond_src = node_source(tree, exprs[0]);
+            let cond_src = node_source(tree, cond);
             collect_unsafe_blocks_rec(
-                tree, exprs[0], Some(node), fn_start, callees, guards, locals, depth + 1, alloc, out,
+                tree, cond, Some(node), fn_start, callees, guards, locals, depth + 1, alloc, out,
             )?;
             let saved_g = guards.len();
             if !cond_src.is_empty() {
                 with alloc = alloc { guards.push(PathGuard { cond_src, negated: false }) };
             }
             collect_unsafe_blocks_rec(
-                tree, exprs[1], Some(node), fn_start, callees, guards, locals, depth + 1, alloc, out,
+                tree, then_branch, Some(node), fn_start, callees, guards, locals, depth + 1, alloc, out,
             )?;
             guards.truncate(saved_g);
-            if count >= 3 && exprs[2] != NO_NODE {
+            if let Some(otherwise) = else_branch {
                 let saved_else = guards.len();
                 if !cond_src.is_empty() {
                     with alloc = alloc { guards.push(PathGuard { cond_src, negated: true }) };
                 }
                 collect_unsafe_blocks_rec(
-                    tree, exprs[2], Some(node), fn_start, callees, guards, locals, depth + 1, alloc, out,
+                    tree, otherwise, Some(node), fn_start, callees, guards, locals, depth + 1, alloc, out,
                 )?;
                 guards.truncate(saved_else);
             }
@@ -4114,8 +4113,8 @@ fn collect_unsafe_blocks_rec<'s, 'a>(
                 }
             }
         }
-        let mut snapped_guards = with alloc = alloc { Scratch::with_capacity(guards.len()) };
-        let mut snapped_locals = with alloc = alloc { Scratch::with_capacity(locals.len()) };
+        let mut snapped_guards = with alloc = alloc { Scratch::new() };
+        let mut snapped_locals = with alloc = alloc { Scratch::new() };
         with alloc = alloc {
             snapped_guards.extend_from_slice(guards.as_slice());
             snapped_locals.extend_from_slice(locals.as_slice());
@@ -4182,19 +4181,11 @@ fn collect_unsafe_blocks_rec<'s, 'a>(
                 None
             };
             if let Some(if_id) = if_node {
-                let mut exprs = [NO_NODE; 3];
-                let mut count = 0usize;
-                for ic in tree.children(if_id) {
-                    if tree.get(ic).is_some_and(|ind| is_expr_kind(ind.kind)) {
-                        if count < 3 {
-                            exprs[count] = ic;
-                        }
-                        count += 1;
-                    }
-                }
-                if count == 2 && block_unconditionally_diverges(tree, exprs[1]) {
-                    let cond_src = node_source(tree, exprs[0]);
-                    if !cond_src.is_empty() {
+                let mut exprs = tree.children(if_id)
+                    .filter(|&ic| matches!(tree.get(ic), Some(ind) if is_expr_kind(ind.kind)));
+                if let (Some(cond), Some(then_branch), None) = (exprs.next(), exprs.next(), exprs.next()) {
+                    let cond_src = node_source(tree, cond);
+                    if !cond_src.is_empty() && block_unconditionally_diverges(tree, then_branch) {
                         with alloc = alloc { guards.push(PathGuard { cond_src, negated: true }) };
                     }
                 }
@@ -4451,7 +4442,7 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
                 return self.resolve_ptr_param(recv, depth + 1);
             }
         }
-        // `UnsafeCell::get(c)`, `core::ptr::from_ref(r)`, `core::ptr::from_mut(r)`, `NonNull::from(r)`
+        // Recognize source-level reference conversions and UnsafeCell access.
         if let Some(open) = s.find('(').filter(|_| s.ends_with(')')) {
             let raw_head = s.get(..open).unwrap_or("").trim();
             let head = last_path_segment(raw_head);
@@ -4657,7 +4648,7 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
             }
             SyntaxKind::BIN_EXPR => {
                 let mut op_kind = None;
-                let exprs = tree.binary_operands(node, |kind| {
+                let [left, right] = tree.binary_operands(node, |kind| {
                     if op_kind.is_none() && matches!(
                         kind,
                         SyntaxKind::AMP2 | SyntaxKind::PIPE2 | SyntaxKind::L_ANGLE
@@ -4669,8 +4660,8 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
                 })?;
                 let cmp = match op_kind? {
                     SyntaxKind::AMP2 | SyntaxKind::PIPE2 => {
-                        let l = self.lower_pred_node(tree, exprs[0], subst, depth + 1)?;
-                        let r = self.lower_pred_node(tree, exprs[1], subst, depth + 1)?;
+                        let l = self.lower_pred_node(tree, left, subst, depth + 1)?;
+                        let r = self.lower_pred_node(tree, right, subst, depth + 1)?;
                         return if op_kind == Some(SyntaxKind::AMP2) {
                             self.ir.and(l, r, self.branded).ok()
                         } else {
@@ -4689,8 +4680,8 @@ impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
                     | proof_syntax!(expressions) | proof_syntax!(literals) | proof_syntax!(patterns)
                     | proof_syntax!(statements) | proof_syntax!(declarations) | proof_syntax!(remaining) => return None,
                 };
-                let lhs = self.lower_expr_node(tree, exprs[0], subst, depth + 1)?;
-                let rhs = self.lower_expr_node(tree, exprs[1], subst, depth + 1)?;
+                let lhs = self.lower_expr_node(tree, left, subst, depth + 1)?;
+                let rhs = self.lower_expr_node(tree, right, subst, depth + 1)?;
                 self.ir.cmp(cmp, lhs, rhs, self.branded).ok()
             }
             proof_syntax!(types) | proof_syntax!(operators) | SyntaxKind::PATH_EXPR | SyntaxKind::IF_EXPR
@@ -5576,7 +5567,8 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
         }
         if let Some(next_i) = skip_rust_comment_or_literal(bytes, i) {
             if b != b'/' {
-                previous = &bytes[i..i + 1];
+                let Some(prefix) = bytes.get(i..i + 1) else { return true };
+                previous = prefix;
             }
             i = next_i;
             continue;
@@ -5626,7 +5618,7 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
             while bytes.get(i).is_some_and(|&c| is_ident_cont(i, c)) {
                 i += 1;
             }
-            let word = bytes.get(start..i).unwrap_or_default();
+            let Some(word) = bytes.get(start..i) else { return true };
             if (word == b"fn" && matches!(previous, b"spec" | b"proof"))
                 || (matches!(previous, b"law" | b"proof")
                     && matches!(before_previous, b"{" | b";" | b"}" | b"]"))
@@ -5668,8 +5660,9 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
                         while bytes.get(j).is_some_and(|&c| is_ident_cont(j, c)) {
                             j += 1;
                         }
+                        let Some(attr) = bytes.get(s2..j) else { return true };
                         if matches!(
-                            bytes.get(s2..j).unwrap_or_default(),
+                            attr,
                             b"theorem"
                                 | b"synthesize"
                                 | b"proof"
@@ -5688,7 +5681,8 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
 
         before_previous = previous;
         let end = if b == b'=' && bytes.get(i + 1) == Some(&b'>') { i + 2 } else { i + 1 };
-        previous = &bytes[i..end];
+        let Some(token) = bytes.get(i..end) else { return true };
+        previous = token;
         i = end;
     }
 
@@ -5905,7 +5899,7 @@ pub(crate) fn prove_source_text_with_db<'id, 'a, 's>(
             .and_then(|n| tree.find_token(n, SyntaxKind::IDENT, 0))
             .unwrap_or("<anonymous>");
 
-        let mut qual = with alloc = alloc { guard(CapString::with_capacity(display_path.len() + 2 + fn_name.len()), alloc) };
+        let mut qual = guard(CapString::new(), alloc);
         with alloc = qual.1 { qual.0.push_str(display_path) };
         with alloc = qual.1 { qual.0.push_str("::") };
         with alloc = qual.1 { qual.0.push_str(fn_name) };
@@ -6943,7 +6937,12 @@ fn dedup_sorted_by<T>(values: &mut blaze_own::cap::Vec<T>, mut same: impl FnMut(
     }
     let mut kept = 1;
     for read in 1..values.len() {
-        if !same(&values[kept - 1], &values[read]) {
+        // Both positions are in the original slice since 1 <= kept <= read < len.
+        let slice = values.as_slice();
+        let Some((last, next)) = slice.get(kept - 1).zip(slice.get(read)) else {
+            return;
+        };
+        if !same(last, next) {
             if kept != read {
                 values.swap(kept, read);
             }
@@ -6961,7 +6960,9 @@ fn compute_root_entries_hex<'f>(
     excluded_dirs: &[&str],
     frame: &'f Frame,
 ) -> Guarded<'f, CapString> {
-    let mut items: Scratch<'_, (bool, &str)> = with alloc = Alloc::of(frame) { Scratch::with_capacity(entries.len()) };
+    let mut items: Scratch<'_, (bool, &str)> = with alloc = Alloc::of(frame) {
+        Scratch::with_capacity(entries.len().min(4096))
+    };
     for (name, kind) in entries.iter() {
         match kind {
             EntryKind::Dir => {
@@ -7069,7 +7070,7 @@ impl<'f> ReceiptCollector<'f> {
 
 /// Normalizes a relative path by stripping empty / `.` components.
 fn clean_rel<'f>(raw: &str, frame: &'f Frame) -> Guarded<'f, CapString> {
-    let mut out = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(raw.len()), alloc) };
+    let mut out = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(raw.len().min(4096)), alloc) };
     for seg in raw.split('/').filter(|s| !s.is_empty() && *s != ".") {
         if !out.0.is_empty() {
             with alloc = out.1 { out.0.push('/') };
@@ -7088,7 +7089,8 @@ fn join_rel<'f>(base: &str, rel: &str, frame: &'f Frame) -> Guarded<'f, CapStrin
     if clean_r.0.is_empty() {
         return clean_rel(base, frame);
     }
-    let mut combined = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(base.len() + 1 + clean_r.0.len()), alloc) };
+    let capacity = base.len().saturating_add(1).saturating_add(clean_r.0.len()).min(4096);
+    let mut combined = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(capacity), alloc) };
     with alloc = combined.1 { combined.0.push_str(base) };
     with alloc = combined.1 { combined.0.push('/') };
     with alloc = combined.1 { combined.0.push_str(clean_r.0.as_str()) };
@@ -7662,7 +7664,7 @@ pub(crate) fn render_tcb_audit_tab<'f>(
     frame: &'f Frame,
 ) -> Guarded<'f, CapString> {
     let mut out = with alloc = Alloc::of(frame) {
-        guard(CapString::with_capacity(entries.len().saturating_mul(160) + 256), alloc)
+        guard(CapString::with_capacity(entries.len().min(256) * 160 + 256), alloc)
     };
     with alloc = out.1 { out.0.push_str("file\titem\tkind\treason\tblake3\n") };
     for entry in entries {
@@ -7722,7 +7724,7 @@ pub(crate) fn render_tcb_audit_json<'f>(
     frame: &'f Frame,
 ) -> Guarded<'f, CapString> {
     let mut out = with alloc = Alloc::of(frame) {
-        guard(CapString::with_capacity(entries.len().saturating_mul(220) + 256), alloc)
+        guard(CapString::with_capacity(entries.len().min(256) * 220 + 256), alloc)
     };
     with alloc = out.1 { out.0.push_str("{\"tcb_entries\":[") };
     for (idx, entry) in entries.iter().enumerate() {
@@ -8061,7 +8063,7 @@ fn probe_literal_members<'f>(
         consumed: usize,
     }
 
-    let mut index = with alloc = Alloc::of(frame) { Scratch::with_capacity(members.len()) };
+    let mut index = with alloc = Alloc::of(frame) { Scratch::with_capacity(members.len().min(4096)) };
     for (order, &dir) in members.iter().enumerate() {
         let leaf = dir.rsplit('/').next().unwrap_or(dir);
         with alloc = Alloc::of(frame) { index.push(Candidate { leaf, order, consumed: 0 }) };
@@ -8073,21 +8075,37 @@ fn probe_literal_members<'f>(
             continue;
         };
         let first = index.as_slice().partition_point(|entry| compare_pkg_names(entry.leaf, pkg).is_lt());
-        while !pending[slot].1 && first < index.len() {
-            let Some(entry) = index.get(first + index[first].consumed) else {
+        let candidates = index.as_mut_slice().get_mut(first..).ok_or(CliError::Text {
+            what: "invalid workspace candidate range",
+        })?;
+        while !pending.get(slot).ok_or(CliError::Text {
+            what: "invalid requested package slot",
+        })?.1 {
+            let Some(cursor) = candidates.first().map(|head| head.consumed) else {
+                break;
+            };
+            let Some(entry) = candidates.get(cursor) else {
                 break;
             };
             if !compare_pkg_names(entry.leaf, pkg).is_eq() {
                 break;
             }
-            let dir = members[entry.order];
-            index[first].consumed += 1;
+            let &dir = members.get(entry.order).ok_or(CliError::Text {
+                what: "invalid workspace member order",
+            })?;
+            // A successful lookup proves cursor < candidates.len().
+            candidates.first_mut().ok_or(CliError::Text {
+                what: "missing workspace candidate head",
+            })?.consumed = cursor + 1;
             let manifest = join_rel(dir, "Cargo.toml", frame);
             let Some(name) = read_manifest_pkg_name(cx, root, manifest.0.as_str(), frame)?
                 .filter(|name| compare_pkg_names(name, pkg).is_eq()) else { continue };
             let Ok(found) = pending.binary_search_by(|&(key, _)| key.cmp(name)) else { continue };
-            if !pending[found].1 {
-                pending[found].1 = true;
+            let (_, selected) = pending.get_mut(found).ok_or(CliError::Text {
+                what: "invalid matched package slot",
+            })?;
+            if !*selected {
+                *selected = true;
                 with alloc = Alloc::of(frame) { targets.push(dir) };
             }
         }
@@ -8179,7 +8197,7 @@ fn with_verify_layout<'f, T>(
                 LayoutNeed::Listing(dir) => {
                     let listing = crate::sweep::list_dir(cx, root, dir.as_str(), frame)?;
                     let entries: Option<Scratch<'f, LayoutEntry<'_>>> = listing.as_ref().map(|listing| {
-                        let mut out = with alloc = Alloc::of(frame) { Scratch::with_capacity(listing.dirs.len()) };
+                        let mut out = with alloc = Alloc::of(frame) { Scratch::with_capacity(listing.dirs.len().min(4096)) };
                         with alloc = Alloc::of(frame) { out.extend_from_iter(listing.entries().map(|(name, is_dir)| LayoutEntry { name, is_dir })) };
                         out
                     });
@@ -8337,11 +8355,11 @@ fn resolve_check_verify_scope<'a, 'f>(
         return Err(CliError::Text { what: "malformed verification workspace member list" });
     }
 
-    let mut target_dirs: Scratch<'f, &'f str> = with alloc = Alloc::of(frame) { Scratch::with_capacity(requested.len()) };
+    let mut target_dirs: Scratch<'f, &'f str> = with alloc = Alloc::of(frame) { Scratch::with_capacity(requested.len().min(4096)) };
     let mut excluded_dirs: Scratch<'f, &'f str> = with alloc = Alloc::of(frame) { Scratch::new() };
     if !requested.is_empty() {
         let mut selected_root = false;
-        let mut pending = with alloc = Alloc::of(frame) { Scratch::with_capacity(requested.len()) };
+        let mut pending = with alloc = Alloc::of(frame) { Scratch::with_capacity(requested.len().min(4096)) };
         for &pkg in requested {
             if root_pkg_name == Some(pkg) {
                 selected_root = true;
@@ -8368,8 +8386,11 @@ fn resolve_check_verify_scope<'a, 'f>(
                     let Ok(slot) = pending.binary_search_by(|&(key, _)| key.cmp(name)) else {
                         continue;
                     };
-                    if !pending[slot].1 {
-                        pending[slot].1 = true;
+                    let (_, selected) = pending.as_mut_slice().get_mut(slot).ok_or(CliError::Text {
+                        what: "invalid layout package slot",
+                    })?;
+                    if !*selected {
+                        *selected = true;
                         let dir_name = parent_rel(manifest_str(units, member.manifest.0)?);
                         selected_root |= dir_name == ws_start;
                         with alloc = Alloc::of(frame) { target_dirs.push(frame.alloc_str(dir_name)) };
@@ -8446,7 +8467,7 @@ fn compute_raw_verify_scope_hex<'a>(
     frame: &Frame,
     alloc: Alloc<'a>,
 ) -> Guarded<'a, CapString> {
-    let mut sorted: Scratch<'_, &str> = with alloc = Alloc::of(frame) { Scratch::with_capacity(packages.len()) };
+    let mut sorted: Scratch<'_, &str> = with alloc = Alloc::of(frame) { Scratch::with_capacity(packages.len().min(4096)) };
     for &p in packages {
         with alloc = Alloc::of(frame) { sorted.push(p) };
     }
@@ -8825,7 +8846,7 @@ fn try_incremental_verify_from_receipt<'f>(
     // Pre-fetch directory listings for any moved directories before verifying files so a
     // concurrent vanishing directory can cleanly abort to full walk without partial reports.
     let mut moved_listings: Scratch<'_, Entries> =
-        with alloc = Alloc::of(frame) { Scratch::with_capacity(moved_dirs.len()) };
+        with alloc = Alloc::of(frame) { Scratch::with_capacity(moved_dirs.len().min(4096)) };
     for &dir_idx in moved_dirs.as_slice() {
         let Some(dir_entry) = entries.get(dir_idx) else {
             return Ok(IncrementalVerifyOutcome::FallbackFullWalk { saw_receipt: true });
@@ -8864,7 +8885,7 @@ fn try_incremental_verify_from_receipt<'f>(
     let mut new_collector = ReceiptCollector::new(frame);
     if !moved_listings.is_empty() || root_changed_entries.is_some() {
         let mut known_dirs: Scratch<'_, &str> =
-            with alloc = Alloc::of(frame) { Scratch::with_capacity(live_dir_indices.len()) };
+            with alloc = Alloc::of(frame) { Scratch::with_capacity(live_dir_indices.len().min(4096)) };
         for &idx in live_dir_indices.as_slice() {
             if let Some(entry) = entries.get(idx) {
                 with alloc = Alloc::of(frame) { known_dirs.push(entry.path.as_str()) };
@@ -8873,7 +8894,7 @@ fn try_incremental_verify_from_receipt<'f>(
         known_dirs.sort_unstable();
 
         let mut known_files: Scratch<'_, &str> =
-            with alloc = Alloc::of(frame) { Scratch::with_capacity(live_file_indices.len()) };
+            with alloc = Alloc::of(frame) { Scratch::with_capacity(live_file_indices.len().min(4096)) };
         for &idx in live_file_indices.as_slice() {
             if let Some(entry) = entries.get(idx) {
                 with alloc = Alloc::of(frame) { known_files.push(entry.path.as_str()) };
@@ -8965,7 +8986,7 @@ fn write_clean_verify_receipt(
         .sort_unstable_by(|a, b| (a.kind.tag(), a.rel_path.0.as_str()).cmp(&(b.kind.tag(), b.rel_path.0.as_str())));
     dedup_sorted_by(&mut collector.entries, |a, b| a.kind == b.kind && a.rel_path.0.as_str() == b.rel_path.0.as_str());
 
-    let mut body = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(collector.entries.len().saturating_mul(96) + 256), alloc) };
+    let mut body = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(collector.entries.len().saturating_mul(96).saturating_add(256).min(65536)), alloc) };
     with alloc = body.1 { body.0.push_str(VERIFY_RECEIPT_HEADER) };
     with alloc = body.1 { body.0.push('\n') };
     with alloc = body.1 { body.0.push_str("scope ") };
@@ -9081,7 +9102,7 @@ fn open_or_create_export_dir(
         return Ok(root);
     }
     // Create each prefix segment via `make_dir_unsynced`, ignoring `Exists`.
-    let mut prefix = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(cleaned.0.len()), alloc) };
+    let mut prefix = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(cleaned.0.len().min(65536)), alloc) };
     for seg in cleaned.0.as_str().split('/') {
         if !prefix.0.is_empty() {
             with alloc = prefix.1 { prefix.0.push('/') };
@@ -9103,7 +9124,7 @@ fn sanitized_filename_with_ext<'f>(
     ext: &str,
     frame: &'f Frame,
 ) -> Guarded<'f, CapString> {
-    let mut name = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(item.len() + ext.len()), alloc) };
+    let mut name = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(item.len().saturating_add(ext.len()).min(65536)), alloc) };
     let mut prev_underscore = true;
     for ch in item.chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' {
@@ -9245,7 +9266,7 @@ pub(crate) fn render_json<'f>(
     counts: &SummaryCounts,
     frame: &'f Frame,
 ) -> Guarded<'f, CapString> {
-    let mut out = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(reports.len().saturating_mul(256) + 128), alloc) };
+    let mut out = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(reports.len().saturating_mul(256).saturating_add(128).min(65536)), alloc) };
     with alloc = out.1 { out.0.push_str("{\"obligations\":[") };
     for (idx, rep) in reports.iter().enumerate() {
         if idx > 0 {
@@ -9290,7 +9311,7 @@ pub(crate) fn render_agent<'f>(
     counts: &SummaryCounts,
     frame: &'f Frame,
 ) -> Guarded<'f, CapString> {
-    let mut out = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(reports.len().saturating_mul(160) + 96), alloc) };
+    let mut out = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(reports.len().saturating_mul(160).saturating_add(96).min(65536)), alloc) };
     for rep in reports {
         with alloc = out.1 {
             out.0.push_str(rep.status.label_upper());
@@ -9361,7 +9382,7 @@ pub(crate) fn render_person<'f>(
     use_color: bool,
     frame: &'f Frame,
 ) -> Guarded<'f, CapString> {
-    let mut out = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(reports.len().saturating_mul(160) + 128), alloc) };
+    let mut out = with alloc = Alloc::of(frame) { guard(CapString::with_capacity(reports.len().saturating_mul(160).saturating_add(128).min(65536)), alloc) };
     let max_item = reports
         .iter()
         .map(|r| r.item.0.len())

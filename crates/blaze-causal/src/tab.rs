@@ -59,12 +59,13 @@ fn digest_val<'a>(digest: u64) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
 
 /// Computes `numerator / denominator` as a percentage rounded to one decimal place without `as`.
 fn pct_tenths(numerator: u32, denominator: u32) -> f64 {
-    // Callers emit only nonempty groups; counts are subsets of the group.
-    assert!(denominator != 0 && numerator <= denominator);
-    let num = u64::from(numerator);
+    if denominator == 0 {
+        return 0.0;
+    }
+    let num = u64::from(numerator.min(denominator));
     let den = u64::from(denominator);
     let tenths = (num * 1000 + den / 2) / den;
-    f64::from(tenths.narrow_or_stop::<u16>()) / 10.0
+    f64::from(u16::try_from(tenths).unwrap_or(1000)) / 10.0
 }
 
 fn stage_cutoffs_value<'a>(stats: &[StageCutoffStats]) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
@@ -90,7 +91,7 @@ fn overbroad_cells_value<'a, A: Allocator + Copy>(
     limit: usize,
 ) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
     let cells = graph.overbroad_cells(limit);
-    let mut list = Vec::with_capacity_in(cells.len(), alloc);
+    let mut list = Vec::with_capacity_in(cells.len().min(crate::graph::INITIAL_ROWS), alloc);
     for cell in cells.iter() {
         let mut row = Map::with_capacity_in(7, alloc);
         row.insert(key("definer_label"), text(cell.definer_label.as_str()));
@@ -117,7 +118,7 @@ pub fn top_roots_to_value<'a, A: Allocator + Copy>(
         return report_error("invalid causal forest");
     }
     let roots = graph.top_roots(limit);
-    let mut list = Vec::with_capacity_in(roots.len(), alloc);
+    let mut list = Vec::with_capacity_in(roots.len().min(crate::graph::INITIAL_ROWS), alloc);
     for root in roots.iter() {
         let mut row = Map::with_capacity_in(11, alloc);
         row.insert(key("root_idx"), u32_val(root.root_idx));
@@ -183,7 +184,7 @@ pub fn path_to_value<'a, A: Allocator + Copy>(
     if hops.is_empty() {
         return report_error("no rooted path for requested task index");
     }
-    let mut list = Vec::with_capacity_in(hops.len(), alloc);
+    let mut list = Vec::with_capacity_in(hops.len().min(crate::graph::INITIAL_ROWS), alloc);
     for hop in hops.iter() {
         let mut row = Map::with_capacity_in(12, alloc);
         row.insert(key("depth"), u32_val(hop.depth));

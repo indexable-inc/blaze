@@ -43,18 +43,17 @@ pub(super) fn launch(warm: &Confined, n: u64) -> io::Result<Launched> {
     let (control, child_control) = process::pipe(false, n, "warm-in")?;
     let (answers, child_answers) = process::pipe(true, n, "warm-out")?;
     let stderr = driver_stderr()?;
-    let mut inherited = [handle_of(&child_control), handle_of(&child_answers), Handle::NULL];
-    let count = match &stderr {
-        Some(stderr) => {
-            inherited[2] = handle_of(stderr);
-            3
-        }
-        None => 2,
-    };
+    let inherited = [
+        handle_of(&child_control),
+        handle_of(&child_answers),
+        stderr.as_ref().map_or(Handle::NULL, handle_of),
+    ];
+    let count = if stderr.is_some() { 3 } else { 2 };
+    let handles = inherited.get(..count).ok_or_else(|| io::Error::other("bad handle count"))?;
     let launch =
         Launch { program: &warm.program, args: &warm.args, env: &warm.env, dir: &warm.dir };
     let flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
-    let (process, thread) = process::create(&launch, inherited, &inherited[..count], flags)?;
+    let (process, thread) = process::create(&launch, inherited, handles, flags)?;
     drop(thread);
     // Its ends are its own now.
     drop((child_control, child_answers, stderr));
@@ -151,7 +150,7 @@ impl Drop for Remote {
             unsafe {
                 DuplicateHandle(
                     self.launcher,
-                    Handle::from_raw(value as usize as *mut c_void),
+                    Handle::from_raw(value as *mut c_void),
                     Handle::NULL,
                     core::ptr::null_mut(),
                     0,
@@ -253,14 +252,15 @@ impl Cut {
     pub(super) fn next(&mut self, bytes: &mut &[u8]) -> Option<Answer> {
         if self.len == 0 {
             if let Some(record) = super::word::<{ Answer::LEN }>(bytes, 0) {
-                *bytes = &bytes[Answer::LEN..];
+                *bytes = bytes.get(Answer::LEN..)?;
                 return Some(Answer::from_bytes(record));
             }
         }
-        let take = (Answer::LEN - self.len).min(bytes.len());
-        self.carry[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+        let free = self.carry.get_mut(self.len..)?;
+        let take = free.len().min(bytes.len());
+        free.get_mut(..take)?.copy_from_slice(bytes.get(..take)?);
         self.len += take;
-        *bytes = &bytes[take..];
+        *bytes = bytes.get(take..)?;
         if self.len < Answer::LEN {
             return None;
         }

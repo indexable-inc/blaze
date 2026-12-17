@@ -97,8 +97,8 @@ impl Shared {
         let owned_path = path.to_path_buf();
         let words = map(&file, layout).map_err(io("mmap"))?;
         let shared = Shared { words, layout, path: owned_path };
-        for (word, &want) in initial.iter().enumerate().take(identity) {
-            let found = shared.words()[word].load(core::sync::atomic::Ordering::SeqCst);
+        for (word, (&want, mapped)) in initial.iter().zip(shared.words()).take(identity).enumerate() {
+            let found = mapped.load(core::sync::atomic::Ordering::SeqCst);
             if found != want {
                 return Err(error(SharedWhy::Identity { word, found, want }));
             }

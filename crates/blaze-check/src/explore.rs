@@ -57,45 +57,55 @@ impl Default for Builder {
 
 impl Builder {
     pub fn new() -> Builder {
-        let max_preemptions = match var::<String>("CHECK_MAX_PREEMPTIONS").as_deref() {
+        Self::from_env().unwrap_or_else(|why| crate::fail(why))
+    }
+
+    fn from_env() -> Result<Self, String> {
+        let max_preemptions = match var::<String>("CHECK_MAX_PREEMPTIONS")?.as_deref() {
             Some("none") => None,
-            Some(value) => Some(value.parse().unwrap_or_else(|_| {
-                panic!("blaze-check: invalid CHECK_MAX_PREEMPTIONS={value}")
-            })),
+            Some(value) => Some(value.parse().map_err(|_| {
+                format!("blaze-check: invalid CHECK_MAX_PREEMPTIONS={value}")
+            })?),
             None => Some(3),
         };
-        Builder {
+        Ok(Builder {
             max_preemptions,
-            max_branches: var("CHECK_MAX_BRANCHES").unwrap_or(10_000),
+            max_branches: var("CHECK_MAX_BRANCHES")?.unwrap_or(10_000),
             max_threads: MAX_THREADS,
-            stack_size: var("CHECK_STACK_SIZE").unwrap_or(1 << 20),
-            random: var("CHECK_RANDOM"),
-            seed: var("CHECK_SEED").unwrap_or(0),
-            pct_depth: var("CHECK_PCT_DEPTH").unwrap_or(3),
-            replay: var("CHECK_REPLAY"),
-        }
+            stack_size: var("CHECK_STACK_SIZE")?.unwrap_or(1 << 20),
+            random: var("CHECK_RANDOM")?,
+            seed: var("CHECK_SEED")?.unwrap_or(0),
+            pct_depth: var("CHECK_PCT_DEPTH")?.unwrap_or(3),
+            replay: var("CHECK_REPLAY")?,
+        })
     }
 
     /// Runs `f` under every execution the bounds allow; panics with a report at the first
     /// finding.
     #[track_caller]
     pub fn check<F: Fn() + 'static>(&self, f: F) {
-        assert!(
-            !coro::inside() && rt::explorer(|rt| rt.is_none()),
-            "blaze-check: `model` called inside a model"
-        );
-        assert!(self.replay.is_some() || self.random != Some(0), "blaze-check: zero random runs");
-        assert!(
-            self.replay.is_some() || self.random.is_none() || self.pct_depth > 0,
-            "blaze-check: zero PCT depth"
-        );
+        if let Err(report) = self.try_check(f) {
+            crate::fail(report);
+        }
+    }
+
+    fn try_check<F: Fn() + 'static>(&self, f: F) -> Result<(), String> {
+        if coro::inside() || rt::explorer(|rt| rt.is_some()) {
+            return Err(String::from("blaze-check: `model` called inside a model"));
+        }
+        if self.replay.is_none() && self.random == Some(0) {
+            return Err(String::from("blaze-check: zero random runs"));
+        }
+        if self.replay.is_none() && self.random.is_some() && self.pct_depth == 0 {
+            return Err(String::from("blaze-check: zero PCT depth"));
+        }
         let _one = MODELS.lock();
         // dyn: the test's closure, once per model (`coro::Job::Main`).
         let main: Rc<dyn Fn()> = Rc::new(move || {
             f();
             rt::thread_end();
         });
-        let _host = coro::Host::new();
+        let _host = coro::Host::new()?;
         let mut threads: Vec<Coroutine> = Vec::with_capacity(self.max_threads.min(MAX_THREADS));
         let (mode, mut seeds) = match (&self.replay, self.random) {
             (Some(_), Some(_) | None) => ("replay", None),
@@ -104,7 +114,7 @@ impl Builder {
         };
         let path = match &self.replay {
             Some(schedule) => Path::replay(schedule, self.max_branches)
-                .unwrap_or_else(|why| panic!("blaze-check: CHECK_REPLAY: {why}")),
+                .map_err(|why| format!("blaze-check: CHECK_REPLAY: {why}"))?,
             None => Path::new(Mode::Explore, self.max_preemptions, self.max_branches),
         };
         // alloc: the runtime, once per model
@@ -122,22 +132,25 @@ impl Builder {
                 let depth = self.pct_depth;
                 rt::explorer(|rt| installed(rt).path.random(run_seed, depth, steps));
             }
-            executions = executions.checked_add(1).expect("blaze-check: execution counter exhausted");
+            executions = executions.checked_add(1)
+                .ok_or("blaze-check: execution counter exhausted")?;
             let found = execute(&mut threads, coro::Job::Main(Rc::clone(&main)), self.stack_size);
             if self.replay.is_some() {
                 rt::explorer(|rt| {
                     let path = &installed(rt).path;
-                    assert!(
-                        path.replay_complete(),
-                        "blaze-check: CHECK_REPLAY diverged at branch {} of {}: {:?}",
-                        path.pos(), path.len(), found
-                    );
-                });
+                    if !path.replay_complete() {
+                        return Err(format!(
+                            "blaze-check: CHECK_REPLAY diverged at branch {} of {}: {:?}",
+                            path.pos(), path.len(), found
+                        ));
+                    }
+                    Ok(())
+                })?;
             }
             if let Some(found) = found {
                 let report =
                     rt::explorer(|rt| report(installed(rt), &found, executions, mode, run_seed));
-                panic!("{report}");
+                return Err(report);
             }
             let more = rt::explorer(|rt| {
                 let rt = installed(rt);
@@ -150,7 +163,7 @@ impl Builder {
                          clock, a random number, or a static an earlier execution changed?)"
                     ));
                 }
-                steps = steps.max(rt.path.pos() as u32);
+                steps = steps.max(u32::try_from(rt.path.pos()).unwrap_or(u32::MAX));
                 rt.end();
                 Ok(rt.path.step())
             });
@@ -162,10 +175,11 @@ impl Builder {
                     let report = rt::explorer(|rt| {
                         report(installed(rt), &found, executions, mode, run_seed)
                     });
-                    panic!("{report}");
+                    return Err(report);
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -176,18 +190,18 @@ pub fn model<F: Fn() + 'static>(f: F) {
     Builder::new().check(f);
 }
 
-fn var<T: FromStr>(name: &str) -> Option<T> {
+fn var<T: FromStr>(name: &str) -> Result<Option<T>, String> {
     match env::var(name) {
-        Ok(value) => Some(value.trim().parse().unwrap_or_else(|_| {
-            panic!("blaze-check: `{name}={value}` is not a value {name} takes")
-        })),
-        Err(env::VarError::NotPresent) => None,
-        Err(env::VarError::NotUnicode(_)) => panic!("blaze-check: `{name}` is not UTF-8"),
+        Ok(value) => value.trim().parse().map(Some).map_err(|_| {
+            format!("blaze-check: `{name}={value}` is not a value {name} takes")
+        }),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(format!("blaze-check: `{name}` is not UTF-8")),
     }
 }
 
 fn installed(rt: &mut Option<Box<Runtime>>) -> &mut Runtime {
-    rt.as_deref_mut().expect("blaze-check: the explorer's runtime is installed while it runs")
+    rt.as_deref_mut().unwrap_or_else(|| crate::fail("blaze-check: missing explorer runtime"))
 }
 
 /// Removes the runtime when the model ends, at a finding too.
@@ -200,14 +214,25 @@ impl Drop for Uninstall {
     }
 }
 
+fn start(threads: &mut Vec<Coroutine>, stack: usize, index: usize, job: coro::Job) -> Result<(), String> {
+    if index >= MAX_THREADS {
+        return Err(format!("blaze-check: invalid coroutine index {index}"));
+    }
+    while threads.len() <= index {
+        threads.push(Coroutine::new(stack, threads.len())?);
+    }
+    threads.get_mut(index)
+        .ok_or_else(|| format!("blaze-check: missing coroutine {index}"))?
+        .start(job)
+}
+
 /// One execution: the closure on thread 0, and every thread it spawns, each run while the
 /// schedule names it. `Some`: what it found.
 fn execute(threads: &mut Vec<Coroutine>, main: coro::Job, stack: usize) -> Option<String> {
     rt::explorer(|rt| installed(rt).begin());
-    if threads.is_empty() {
-        threads.push(Coroutine::new(stack, 0));
+    if let Err(why) = start(threads, stack, 0, main) {
+        return Some(why);
     }
-    threads[0].start(main);
     loop {
         let next = rt::explorer(|rt| {
             let rt = installed(rt);
@@ -215,11 +240,7 @@ fn execute(threads: &mut Vec<Coroutine>, main: coro::Job, stack: usize) -> Optio
                 return Err(found);
             }
             for (thread, job) in rt.spawned.drain(..) {
-                while threads.len() <= thread {
-                    let index = threads.len();
-                    threads.push(Coroutine::new(stack, index));
-                }
-                threads[thread].start(job);
+                start(threads, stack, thread, job)?;
             }
             Ok(rt.active)
         });
@@ -230,7 +251,10 @@ fn execute(threads: &mut Vec<Coroutine>, main: coro::Job, stack: usize) -> Optio
         };
         // The coroutine that comes back may be another than `active`: model threads switch
         // to each other (`rt::go_on`).
-        match threads[active].resume() {
+        let Some(running) = threads.get_mut(active) else {
+            return Some(format!("blaze-check: no coroutine for active thread {active}"));
+        };
+        match running.resume() {
             (_, Ran::Suspended | Ran::Finished(Ok(()))) => {}
             (last, Ran::Finished(Err(panic))) => {
                 let (thread, deferred) = rt::explorer(|rt| {

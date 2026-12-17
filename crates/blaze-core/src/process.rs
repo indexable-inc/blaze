@@ -514,10 +514,13 @@ fn cpu_duration(sec: i64, usec: i64) -> Duration {
 fn rusage_fields(rusage: &blaze_sys::posix::thread::rusage) -> (u64, Duration, Duration, u64, u64, u64, u64) {
     let count = |it: i64| u64::try_from(it).unwrap_or(0);
     let peak_rss = count(rusage.max_rss_kb).saturating_mul(1024);
-    let user = cpu_duration(rusage.user[0], rusage.user[1]);
-    let system = cpu_duration(rusage.system[0], rusage.system[1]);
+    let [user_sec, user_usec] = rusage.user;
+    let [system_sec, system_usec] = rusage.system;
+    let user = cpu_duration(user_sec, user_usec);
+    let system = cpu_duration(system_sec, system_usec);
     // `rest` is `ru_ixrss`..=`ru_nivcsw`: minflt=3, majflt=4, nvcsw=11, nivcsw=12.
-    (peak_rss, user, system, count(rusage.rest[3]), count(rusage.rest[4]), count(rusage.rest[11]), count(rusage.rest[12]))
+    let [_, _, _, minor, major, .., voluntary, involuntary] = rusage.rest;
+    (peak_rss, user, system, count(minor), count(major), count(voluntary), count(involuntary))
 }
 
 /// Extracts `(peak_rss, user, system, minor_faults, major_faults, nvcsw, nivcsw)` from `rusage`.
@@ -528,7 +531,8 @@ fn rusage_fields(rusage: &blaze_sys::posix::thread::rusage) -> (u64, Duration, D
     let user = cpu_duration(rusage.user.sec, i64::from(rusage.user.usec));
     let system = cpu_duration(rusage.system.sec, i64::from(rusage.system.usec));
     // `rest` is `ru_nswap`..=`ru_nivcsw`: nvcsw=6, nivcsw=7.
-    (peak_rss, user, system, count(rusage.minflt), count(rusage.majflt), count(rusage.rest[6]), count(rusage.rest[7]))
+    let [.., voluntary, involuntary] = rusage.rest;
+    (peak_rss, user, system, count(rusage.minflt), count(rusage.majflt), count(voluntary), count(involuntary))
 }
 
 /// Reaps `pid`, waiting until it has exited: its status and what it used. The one reap of a
@@ -617,7 +621,8 @@ pub(crate) fn communicate(
     if let Some(fd) = &stdin {
         crate::raw::set_nonblocking(fd.as_fd())?;
     }
-    let mut written = 0;
+    let mut remaining = input;
+    let invalid = || io::Error::other("invalid process pipe index or byte count");
     let mut outputs = [Some(stdout), Some(stderr)];
     // alloc: none until the process writes; what it writes is the exit's payload.
     let mut said: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
@@ -628,13 +633,13 @@ pub(crate) fn communicate(
         let mut which = [None; 3];
         let mut n = 0;
         if let Some(fd) = &stdin {
-            fds[n] = PollFd::new(Fd::new(fd.as_raw_fd()), PollEvents::OUT);
+            *fds.get_mut(n).ok_or_else(invalid)? = PollFd::new(Fd::new(fd.as_raw_fd()), PollEvents::OUT);
             n += 1;
         }
         for (at, fd) in outputs.iter().enumerate() {
             if let Some(fd) = fd {
-                fds[n] = PollFd::new(Fd::new(fd.as_raw_fd()), PollEvents::IN);
-                which[n] = Some(at);
+                *fds.get_mut(n).ok_or_else(invalid)? = PollFd::new(Fd::new(fd.as_raw_fd()), PollEvents::IN);
+                *which.get_mut(n).ok_or_else(invalid)? = Some(at);
                 n += 1;
             }
         }
@@ -642,12 +647,13 @@ pub(crate) fn communicate(
             let [stdout, stderr] = said;
             return Ok((stdout, stderr));
         }
-        match crate::raw::poll(&mut fds[..n], -1) {
+        let fds = fds.get_mut(..n).ok_or_else(invalid)?;
+        match crate::raw::poll(fds, -1) {
             Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         }
-        for (polled, which) in fds[..n].iter().zip(which) {
+        for (polled, which) in fds.iter().zip(which) {
             if polled.found() == PollEvents::NONE {
                 continue;
             }
@@ -655,9 +661,9 @@ pub(crate) fn communicate(
                 None => {
                     // Listed this round, so still open: only this arm closes it.
                     let Some(fd) = &stdin else { continue };
-                    let broken = match crate::raw::write(fd.as_fd(), &input[written..]) {
+                    let broken = match crate::raw::write(fd.as_fd(), remaining) {
                         Ok(wrote) => {
-                            written += wrote;
+                            remaining = remaining.get(wrote..).ok_or_else(invalid)?;
                             false
                         }
                         Err(error) => !matches!(
@@ -666,19 +672,19 @@ pub(crate) fn communicate(
                         ),
                     };
                     // Done, or the process is not reading (EPIPE and the rest): its input ends.
-                    if written == input.len() || broken || !polled.found().contains(PollEvents::OUT) {
+                    if remaining.is_empty() || broken || !polled.found().contains(PollEvents::OUT) {
                         stdin = None;
                     }
                 }
                 Some(at) => {
-                    let Some(fd) = &outputs[at] else { continue };
+                    let output = outputs.get_mut(at).ok_or_else(invalid)?;
+                    let Some(fd) = output.as_ref() else { continue };
                     match crate::raw::read(fd.as_fd(), &mut chunk) {
-                        Ok(0) => outputs[at] = None,
-                        Ok(read) => said[at].extend_from_slice(&chunk[..read]),
-                        Err(error) => match error.kind() {
-                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock => {}
-                            _ => outputs[at] = None,
-                        },
+                        Ok(0) => *output = None,
+                        Ok(read) => said.get_mut(at).ok_or_else(invalid)?
+                            .extend_from_slice(chunk.get(..read).ok_or_else(invalid)?),
+                        Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) => {}
+                        Err(_) => *output = None,
                     }
                 }
             }

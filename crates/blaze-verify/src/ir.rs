@@ -410,7 +410,7 @@ pub enum VerifyError {
     TooManyNodes { count: u32, limit: u32 },
     /// Exceeded `VerifyLimits::max_depth`.
     DepthExceeded { depth: u32, limit: u32 },
-    /// Exceeded `VerifyLimits::max_vcs`. Reports the low 32 bits of the attempted count.
+    /// Exceeded `VerifyLimits::max_vcs`. Reports the attempted count saturated at `u32::MAX`.
     TooManyVcs { count: u32, limit: u32 },
     /// Exceeded `VerifyLimits::max_steps` during VC generation.
     StepBudgetExhausted { used: u32, limit: u32 },
@@ -702,36 +702,35 @@ impl<'id> VerifyIr<'id> {
     /// Number of declared variables.
     #[inline]
     pub fn var_count(&self) -> u32 {
-        u32::try_from(self.vars.len()).expect("variable count is bounded by max_vars")
+        u32::try_from(self.vars.len()).unwrap_or(u32::MAX)
     }
 
     /// Number of declared uninterpreted functions.
     #[inline]
     pub fn func_count(&self) -> u32 {
-        u32::try_from(self.funcs.len()).expect("function count fits u32 handles")
+        u32::try_from(self.funcs.len()).unwrap_or(u32::MAX)
     }
 
     /// Number of expression nodes.
     #[inline]
     pub fn expr_count(&self) -> u32 {
-        u32::try_from(self.exprs.len()).expect("expression count is bounded by max_nodes")
+        u32::try_from(self.exprs.len()).unwrap_or(u32::MAX)
     }
 
     /// Number of predicate nodes.
     #[inline]
     pub fn pred_count(&self) -> u32 {
-        u32::try_from(self.preds.len()).expect("predicate count is bounded by max_nodes")
+        u32::try_from(self.preds.len()).unwrap_or(u32::MAX)
     }
 
     /// Number of statement nodes.
     #[inline]
     pub fn stmt_count(&self) -> u32 {
-        u32::try_from(self.stmts.len()).expect("statement count is bounded by max_nodes")
+        u32::try_from(self.stmts.len()).unwrap_or(u32::MAX)
     }
 
     fn total_nodes(&self) -> u32 {
-        u32::try_from(self.exprs.len() + self.preds.len() + self.stmts.len())
-            .expect("total node count is bounded by max_nodes")
+        self.expr_count().saturating_add(self.pred_count()).saturating_add(self.stmt_count())
     }
 
     fn check_node_cap(&self) -> Result<(), VerifyError> {
@@ -837,7 +836,8 @@ impl<'id> VerifyIr<'id> {
         let suffix_bytes = suffix.as_bytes();
         let mut idx_buf = [0u8; 12];
         let idx_len = format_u32_decimal(count, &mut idx_buf);
-        let total_len = base_len + suffix_bytes.len() + idx_len;
+        let digits = idx_buf.get(..idx_len).ok_or(VerifyError::AllocFailure)?;
+        let total_len = base_len.saturating_add(suffix_bytes.len()).saturating_add(idx_len);
         let name_len = u16::try_from(total_len)
             .map_err(|_| VerifyError::NameTooLong { len: total_len })?;
         let id = VarId(count);
@@ -845,11 +845,12 @@ impl<'id> VerifyIr<'id> {
             self.vars.try_reserve(1).map_err(|_| VerifyError::AllocFailure)?;
             self.names.try_reserve(total_len).map_err(|_| VerifyError::AllocFailure)?;
             for i in 0..base_len {
-                let b = self.names.as_slice()[base_start + i];
+                let index = base_start.checked_add(i).ok_or(VerifyError::AllocFailure)?;
+                let b = *self.names.as_slice().get(index).ok_or(VerifyError::AllocFailure)?;
                 self.names.try_push(b).map_err(|_| VerifyError::AllocFailure)?;
             }
             self.names.try_extend_from_slice(suffix_bytes).map_err(|_| VerifyError::AllocFailure)?;
-            self.names.try_extend_from_slice(&idx_buf[..idx_len])
+            self.names.try_extend_from_slice(digits)
                 .map_err(|_| VerifyError::AllocFailure)?;
             self.vars.try_push(VarInfo {
                 name_offset: offset,
@@ -870,6 +871,9 @@ impl<'id> VerifyIr<'id> {
         alloc: &BrandedAlloc<'id, Alloc<'_>>,
     ) -> Result<FuncSymId, VerifyError> {
         let count = self.func_count();
+        if count == u32::MAX {
+            return Err(VerifyError::AllocFailure);
+        }
         let (name_offset, name_len) = self.intern_name(name, alloc)?;
         let id = FuncSymId(count);
         with alloc = *alloc.alloc() {
@@ -947,7 +951,7 @@ impl<'id> VerifyIr<'id> {
             // Include the parameter itself as well as the preceding duplicate checks.
             let cost = u32::try_from(i + 1).map_err(|_| VerifyError::TooManyArguments { count: expected })?;
             checks.charge(cost).map_err(|(used, limit)| VerifyError::StepBudgetExhausted { used, limit })?;
-            if params[..i].contains(&param) {
+            if params.iter().take(i).any(|&previous| previous == param) {
                 return Err(VerifyError::InvalidVar { var: param, count: self.var_count() });
             }
         }
@@ -1865,21 +1869,19 @@ pub(crate) fn hash_sort(sort: IntSort, hasher: &mut blaze_blake3::Hasher) {
 }
 
 pub(crate) fn format_u32_decimal(mut n: u32, buf: &mut [u8; 12]) -> usize {
-    if n == 0 {
-        buf[0] = b'0';
-        return 1;
-    }
-    let mut tmp = [0u8; 12];
+    // A u32 needs at most ten digits. Write the units first, including for zero.
     let mut len = 0;
-    while n > 0 {
-        tmp[len] = b'0' + u8::try_from(n % 10).expect("decimal digit is below 10");
-        n /= 10;
+    for slot in buf.iter_mut() {
+        let [digit, ..] = (n % 10).to_le_bytes();
+        *slot = b'0' + digit;
         len += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
     }
-    let mut i = 0;
-    while i < len {
-        buf[i] = tmp[len - 1 - i];
-        i += 1;
+    if let Some(digits) = buf.get_mut(..len) {
+        digits.reverse();
     }
     len
 }

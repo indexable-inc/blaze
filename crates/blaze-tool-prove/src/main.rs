@@ -166,8 +166,7 @@ pub(crate) mod units {
         if parts.is_empty() {
             return Ok("");
         }
-        let total = parts.iter().map(|p| p.len()).sum::<usize>() + parts.len().saturating_sub(1);
-        let mut joined = blaze_own::String::with_capacity_in(total, frame);
+        let mut joined = blaze_own::String::with_capacity_in(manifest_path.len().min(4096), frame);
         for (idx, part) in parts.iter().enumerate() {
             if idx > 0 {
                 joined.push('/');
@@ -212,8 +211,9 @@ pub(crate) mod sweep {
                 None => return Ok(None),
             }
         };
-        let mut names = Vec::with_capacity_in(listed.len(), frame);
-        let mut dirs = Vec::with_capacity_in(listed.len(), frame);
+        let capacity = listed.len().min(4096);
+        let mut names = Vec::with_capacity_in(capacity, frame);
+        let mut dirs = Vec::with_capacity_in(capacity, frame);
         for idx in 0..listed.len() {
             let name = listed.name(idx);
             if matches!(name, ".git" | "target" | ".blaze") {
@@ -432,7 +432,7 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     }
 
     let frame = cx.frame();
-    let mut raw: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::with_capacity_in(args.len(), frame);
+    let mut raw: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::with_capacity_in(args.len().min(4096), frame);
     raw.extend(args.each());
     let erased = blaze_own::Erased::new(frame);
     let norm = normalize_tool_argv("prove", &["prove"], raw.as_slice(), erased.handle());

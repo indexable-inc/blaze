@@ -315,7 +315,7 @@ fn drive_observing<O: Outcome>(
     let tape = Tape::new(&[], Tail::Calm, search.most_choices());
     let mut record = Record::new();
     let most_runs = search.most_runs();
-    for _ in 0..=most_runs {
+    for runs in 0..=most_runs {
         let proposal = match search.next() {
             Next::Done(
                 verdict @ (Verdict::Passed(_)
@@ -329,6 +329,7 @@ fn drive_observing<O: Outcome>(
                 let verdict = verdict.clone();
                 return (verdict, search);
             }
+            Next::Run(_) if runs == most_runs => break,
             Next::Run(proposal) => proposal,
         };
         tape.reset(proposal.prefix, proposal.tail);
@@ -339,9 +340,7 @@ fn drive_observing<O: Outcome>(
         let ended = decide(&record, result, kept);
         search.ran(&record, ended);
     }
-    panic!(
-        "blaze-sim: the search proposed more than its {most_runs} runs (its cases, shrink runs and final run)"
-    )
+    (search.run_limit(), search)
 }
 
 /// Exhaustion takes precedence even if the body caught the panic and discarded the case.
@@ -508,14 +507,14 @@ fn search_on_board_observing<O: Outcome, P: Page>(
         return end_on_board(board, case, tally, verdict);
     }
     let mut search = Search::new(config);
-    let most_runs = search.most_runs();
-    for _ in 0..=most_runs {
+    for runs in 0..=seeds {
         let proposal = match search.next() {
             Next::Done(verdict) => {
                 let verdict = with_given(verdict.clone(), given_run, given_tally);
                 observed.clone_from(search.tally());
                 return end_on_board(board, case, tally, verdict);
             }
+            Next::Run(_) if runs == seeds => break,
             Next::Run(proposal) => proposal,
         };
         case += 1;
@@ -537,9 +536,11 @@ fn search_on_board_observing<O: Outcome, P: Page>(
         }
         search.ran(&record, ended);
     }
-    panic!(
-        "blaze-sim: the search on the case board proposed more than its {most_runs} runs (its cases and no shrink runs)"
-    )
+    Err(BoardError::OverCap {
+        what: "seed cases proposed on the case board",
+        value: u64::from(seeds) + 1,
+        cap: u64::from(seeds),
+    })
 }
 
 #[test]
@@ -657,15 +658,20 @@ struct OnBoard;
 
 impl OnBoard {
     /// The turn and the check's number, from 1 in the process; a second check on the board at
-    /// once panics naming the rule.
-    fn take() -> (OnBoard, u32) {
+    /// once is refused without disturbing the first check's turn.
+    fn take() -> Result<(OnBoard, u32), &'static str> {
         if on_board::BUSY.swap(true, Ordering::AcqRel) {
-            panic!(
+            return Err(
                 "blaze-sim: two checks at once on the case board (descriptor 4): a board tells one check's cases at a time, so under `blaze test` a test runs its checks one after another"
             );
         }
-        let check = on_board::CHECKS.fetch_add(1, Ordering::AcqRel) + 1;
-        (OnBoard, check)
+        let turn = OnBoard;
+        // BUSY serializes this counter. Dropping the turn on overflow releases BUSY.
+        let check = on_board::CHECKS.load(Ordering::Relaxed)
+            .checked_add(1)
+            .ok_or("case board check number overflow")?;
+        on_board::CHECKS.store(check, Ordering::Relaxed);
+        Ok((turn, check))
     }
 }
 
@@ -706,7 +712,9 @@ fn write_all_at(file: &File, mut bytes: &[u8], mut offset: u64) -> io::Result<()
                 "failed to write whole buffer to case board",
             ));
         }
-        bytes = &bytes[written..];
+        bytes = bytes.get(written..).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "case board write exceeded buffer")
+        })?;
         offset = offset
             .checked_add(written as u64)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "case board offset overflow"))?;
@@ -737,7 +745,9 @@ fn read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> io::Result
                 "failed to fill whole buffer from case board",
             ));
         }
-        buf = &mut buf[read..];
+        buf = buf.get_mut(read..).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "case board read exceeded buffer")
+        })?;
         offset = offset
             .checked_add(read as u64)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "case board offset overflow"))?;
@@ -820,10 +830,13 @@ fn check_on_board<O: Outcome>(
     };
     let mut head = [0u8; board::HEADER];
     let head_len = page_len.min(board::HEADER);
-    if let Err(error) = read_exact_at(&file, &mut head[..head_len], 0) {
+    let Some(header) = head.get_mut(..head_len) else {
+        board_refused("invalid header length", &head_len)
+    };
+    if let Err(error) = read_exact_at(&file, header, 0) {
         board_refused("its header did not read", &error);
     }
-    let shape = match Shape::open(&head[..head_len], page_len) {
+    let shape = match Shape::open(header, page_len) {
         Ok(shape) => shape,
         Err(error) => board_refused("its header", &error),
     };
@@ -835,7 +848,10 @@ fn check_on_board<O: Outcome>(
         Ok(plan) => plan,
         Err(error) => board_refused("its plan", &error),
     };
-    let (_turn, check) = OnBoard::take();
+    let (_turn, check) = match OnBoard::take() {
+        Ok(turn) => turn,
+        Err(error) => board_refused("cannot start check", &error),
+    };
     let declared = if check != shape.target_check {
         given_is_declared(&config.given, config.cases)
     } else {

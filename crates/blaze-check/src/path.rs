@@ -78,12 +78,17 @@ pub(crate) struct Schedule {
     start: u32,
 }
 
+fn branch_index(at: usize) -> u32 {
+    u32::try_from(at).unwrap_or_else(|_| crate::fail("blaze-check: branch position exceeds u32"))
+}
+
 /// [`Schedule::start`] of a branch at `at` running `active`, after the schedule `prev`.
 fn run_start(branches: &[Branch], at: u32, active: Option<usize>, prev: Option<u32>) -> u32 {
     let Some(prev) = prev else { return at };
-    match &branches[prev as usize] {
-        Branch::Schedule(before) if before.active() == active => before.start,
-        Branch::Schedule(_) | Branch::Load { .. } | Branch::Spurious(_) => at,
+    match branches.get(prev as usize) {
+        Some(Branch::Schedule(before)) if before.active() == active => before.start,
+        Some(Branch::Schedule(_) | Branch::Load { .. } | Branch::Spurious(_)) => at,
+        None => crate::fail("blaze-check: missing preceding branch"),
     }
 }
 
@@ -104,13 +109,11 @@ impl Schedule {
         if self.initial.is_some() && bound.is_some_and(|bound| self.preemptions >= bound) {
             return;
         }
-        if thread >= MAX_THREADS {
-            return;
-        }
+        let Some(mark) = self.threads.get_mut(thread) else { return };
         // A yielded thread cannot be chosen while another is runnable.
         // Backtrack through the alternatives that can make it runnable again.
-        if !matches!(self.threads[thread], Mark::Disabled | Mark::Yield) {
-            self.threads[thread].explore();
+        if !matches!(*mark, Mark::Disabled | Mark::Yield) {
+            mark.explore();
         } else {
             for mark in &mut self.threads {
                 mark.explore();
@@ -165,11 +168,16 @@ impl Pct {
         let lowest = depth.saturating_sub(1);
         let mut priority = [0; MAX_THREADS];
         for (at, it) in priority.iter_mut().enumerate() {
-            *it = lowest.checked_add(at).expect("PCT depth exceeds the priority range");
+            *it = lowest.checked_add(at)
+                .unwrap_or_else(|| crate::fail("PCT depth exceeds the priority range"));
         }
         rng.shuffle(&mut priority);
         drops.clear();
-        drops.extend((1..depth.max(1)).map(|_| 1 + rng.below(u64::from(steps.max(1))) as u32));
+        for _ in 1..depth {
+            let step = u32::try_from(rng.below(u64::from(steps.max(1))))
+                .unwrap_or_else(|_| crate::fail("blaze-check: invalid PCT drop"));
+            drops.push(step + 1);
+        }
         Pct { rng, priority, drops, steps: 0, lowest }
     }
 }
@@ -233,7 +241,9 @@ impl Path {
                 '0'..='7' | '.' => {
                     let mut threads = [Mark::Skip; MAX_THREADS];
                     if char != '.' {
-                        threads[char as usize - '0' as usize] = Mark::Active;
+                        let index = char as usize - '0' as usize;
+                        *threads.get_mut(index).ok_or_else(|| format!("invalid thread {char}"))? =
+                            Mark::Active;
                     }
                     let at = u32::try_from(branches.len())
                         .map_err(|_| String::from("schedule branch index exceeds u32"))?;
@@ -250,7 +260,11 @@ impl Path {
                     prev = Some(at);
                     Branch::Schedule(schedule)
                 }
-                'a'..='z' => Branch::Load { pos: char as u16 - 'a' as u16, len: 0 },
+                'a'..='z' => Branch::Load {
+                    pos: u16::try_from(u32::from(char) - u32::from('a'))
+                        .map_err(|_| String::from("invalid load letter"))?,
+                    len: 0,
+                },
                 '{' => {
                     // alloc: parsing a replayed path, once per model
                     let mut digits = String::new();
@@ -340,20 +354,24 @@ impl Path {
     }
 
     fn last_schedule(&self) -> Option<u32> {
-        self.branches.iter().rposition(|it| matches!(it, Branch::Schedule(_))).map(|at| at as u32)
+        self.branches.iter().rposition(|it| matches!(it, Branch::Schedule(_))).map(branch_index)
     }
 
     fn schedule(&self, at: u32) -> &Schedule {
-        match &self.branches[at as usize] {
-            Branch::Schedule(it) => it,
-            Branch::Load { .. } | Branch::Spurious(_) => unreachable!("a schedule's `prev` names a schedule"),
+        match self.branches.get(at as usize) {
+            Some(Branch::Schedule(it)) => it,
+            Some(Branch::Load { .. } | Branch::Spurious(_)) | None => {
+                crate::fail("blaze-check: invalid schedule link")
+            }
         }
     }
 
     fn schedule_mut(&mut self, at: u32) -> &mut Schedule {
-        match &mut self.branches[at as usize] {
-            Branch::Schedule(it) => it,
-            Branch::Load { .. } | Branch::Spurious(_) => unreachable!("a schedule's `prev` names a schedule"),
+        match self.branches.get_mut(at as usize) {
+            Some(Branch::Schedule(it)) => it,
+            Some(Branch::Load { .. } | Branch::Spurious(_)) | None => {
+                crate::fail("blaze-check: invalid schedule link")
+            }
         }
     }
 
@@ -369,12 +387,16 @@ impl Path {
             let mut threads = marks;
             let mut active = threads.iter().position(|&it| it == Mark::Active);
             if let Mode::Random(pct) = &mut self.mode {
-                let chosen = pct_choose(pct, eligibility.eligible());
+                let chosen = pct_choose(pct, eligibility.eligible(), self.pos)?;
                 if let Some(at) = active {
-                    threads[at] = Mark::Skip;
+                    let mark = threads.get_mut(at)
+                        .ok_or(Stuck::Nondeterministic(self.pos, "invalid active thread"))?;
+                    *mark = Mark::Skip;
                 }
                 if let Some(chosen) = chosen {
-                    threads[chosen] = Mark::Active;
+                    let mark = threads.get_mut(chosen)
+                        .ok_or(Stuck::Nondeterministic(self.pos, "invalid PCT choice"))?;
+                    *mark = Mark::Active;
                 }
                 active = chosen;
             } else if active.is_none() {
@@ -386,23 +408,25 @@ impl Path {
                             *mark = Mark::Skip;
                         }
                     }
-                    threads[at] = Mark::Active;
+                    let mark = threads.get_mut(at)
+                        .ok_or(Stuck::Nondeterministic(self.pos, "invalid yielder"))?;
+                    *mark = Mark::Active;
                     active = Some(at);
                 }
             }
             // Thread zero starts the model. Even the first branch may follow a block.
             let current = prev.map_or(Some(0), |at| self.schedule(at).active());
-            let initial = active.filter(|&it| Some(it) == current && marks[it] == Mark::Active)
-                .map(|it| it as u8);
+            let initial = active.filter(|&it| Some(it) == current && marks.get(it) == Some(&Mark::Active))
+                .map(crate::rt::thread_id);
             let preemptions = prev.map_or(0, |prev| self.schedule(prev).preemptions());
-            let start = run_start(&self.branches, self.branches.len() as u32, active, prev);
+            let start = run_start(&self.branches, branch_index(self.branches.len()), active, prev);
             self.push(Branch::Schedule(Schedule {
                 preemptions, initial, eligibility, threads, prev, start,
             }))?;
         }
         let at = self.pos;
         let replaying = matches!(self.mode, Mode::Replay | Mode::Prefix);
-        let Branch::Schedule(schedule) = &mut self.branches[at] else {
+        let Some(Branch::Schedule(schedule)) = self.branches.get_mut(at) else {
             return Err(Stuck::Nondeterministic(at, "a thread switch where the path has a load"));
         };
         if replaying {
@@ -448,13 +472,14 @@ impl Path {
         }
         if self.traversed() {
             let pos = match &mut self.mode {
-                Mode::Random(pct) => pct.rng.below(u64::from(len)) as u16,
+                Mode::Random(pct) => u16::try_from(pct.rng.below(u64::from(len)))
+                    .map_err(|_| Stuck::Nondeterministic(self.pos, "invalid load choice"))?,
                 Mode::Explore | Mode::Replay | Mode::Invalid | Mode::Prefix => 0,
             };
             self.push(Branch::Load { pos, len })?;
         }
         let at = self.pos;
-        match &mut self.branches[at] {
+        match self.branches.get_mut(at).ok_or(Stuck::Nondeterministic(at, "missing load branch"))? {
             Branch::Load { pos, len: known } if *known == 0 => {
                 if *pos >= len {
                     // alloc: a finding's or an error's text, made once, when the model stops
@@ -484,10 +509,10 @@ impl Path {
             self.push(Branch::Spurious(spur))?;
         }
         let at = self.pos;
-        match self.branches[at] {
+        match self.branches.get(at).ok_or(Stuck::Nondeterministic(at, "missing wake branch"))? {
             Branch::Spurious(spur) => {
                 self.pos += 1;
-                Ok(spur)
+                Ok(*spur)
             }
             Branch::Schedule(_) | Branch::Load { .. } => Err(Stuck::Nondeterministic(at, "a timed wait where the path has another branch")),
         }
@@ -501,12 +526,12 @@ impl Path {
             return;
         }
         let bound = self.bound;
-        let Some(point) =
-            self.branches[..=point].iter().rposition(|it| matches!(it, Branch::Schedule(_)))
+        let Some(point) = self.branches.iter().take(point.saturating_add(1))
+            .rposition(|it| matches!(it, Branch::Schedule(_)))
         else {
             return;
         };
-        let point = point as u32;
+        let point = branch_index(point);
         self.schedule_mut(point).backtrack(thread, bound);
         if bound.is_none() {
             return;
@@ -534,14 +559,15 @@ impl Path {
         while let Some(last) = self.branches.last_mut() {
             match last {
                 Branch::Schedule(schedule) => {
-                    if let Some(active) = schedule.active() {
-                        schedule.threads[active] = Mark::Visited;
+                    if let Some(active) = schedule.threads.iter_mut().find(|it| **it == Mark::Active) {
+                        *active = Mark::Visited;
                     }
-                    if let Some(next) = schedule.threads.iter().position(|&it| it == Mark::Pending)
+                    if let Some((next, mark)) = schedule.threads.iter_mut().enumerate()
+                        .find(|(_, it)| **it == Mark::Pending)
                     {
-                        schedule.threads[next] = Mark::Active;
+                        *mark = Mark::Active;
                         let prev = schedule.prev;
-                        let at = self.branches.len() as u32 - 1;
+                        let at = branch_index(self.branches.len()) - 1;
                         let start = run_start(&self.branches, at, Some(next), prev);
                         self.schedule_mut(at).start = start;
                         return true;
@@ -569,17 +595,17 @@ impl Path {
     /// thread switch, a letter per load (`a` the newest store; `{n}` past `z`), `+`/`-` per spurious
     /// wake choice. A finding before the first branch uses `@`. A branch limit appends `!`.
     pub(crate) fn trail(&self) -> String {
-        let mut out = String::with_capacity(self.pos);
+        let mut out = String::with_capacity(self.pos.min(1 << 16));
         if self.pos == 0 {
             out.push('@');
         }
-        for branch in &self.branches[..self.pos] {
+        for branch in self.branches.iter().take(self.pos) {
             match branch {
                 Branch::Schedule(schedule) => match schedule.active() {
-                    Some(at) => out.push((b'0' + at as u8) as char),
+                    Some(at) => out.push(char::from(b'0' + crate::rt::thread_id(at))),
                     None => out.push('.'),
                 },
-                Branch::Load { pos, .. } if *pos < 26 => out.push((b'a' + *pos as u8) as char),
+                Branch::Load { pos, .. } if *pos < 26 => out.push(char::from(b'a' + (*pos & 0xff) as u8)),
                 // alloc: a finding's replayable trail, made once, when the model stops
                 Branch::Load { pos, .. } => out.push_str(&format!("{{{pos}}}")),
                 Branch::Spurious(spur) => out.push(if *spur { '+' } else { '-' }),
@@ -594,20 +620,23 @@ impl Path {
 
 /// The enabled thread of highest priority, after this step's priority drop. A thread that
 /// yielded runs only when no other can, so a spin loop lets the others on.
-fn pct_choose(pct: &mut Pct, eligible: u8) -> Option<Tid> {
-    pct.steps = pct.steps.checked_add(1).expect("blaze-check: PCT step counter exhausted");
+fn pct_choose(pct: &mut Pct, eligible: u8, pos: usize) -> Result<Option<Tid>, Stuck> {
+    pct.steps = pct.steps.checked_add(1).ok_or(Stuck::TooLong(pos))?;
     let best = |pct: &Pct| {
-        (0..MAX_THREADS)
-            .filter(|&at| eligible & (1 << at) != 0)
-            .max_by_key(|&at| pct.priority[at])
+        pct.priority.iter().enumerate()
+            .filter(|(at, _)| eligible & (1 << *at) != 0)
+            .max_by_key(|(_, priority)| **priority)
+            .map(|(at, _)| at)
     };
-    let chosen = best(pct)?;
+    let Some(chosen) = best(pct) else { return Ok(None) };
     if pct.drops.contains(&pct.steps) {
-        pct.lowest -= 1;
-        pct.priority[chosen] = pct.lowest;
-        return best(pct);
+        pct.lowest = pct.lowest.checked_sub(1)
+            .ok_or(Stuck::Nondeterministic(pos, "PCT priority exhausted"))?;
+        *pct.priority.get_mut(chosen)
+            .ok_or(Stuck::Nondeterministic(pos, "invalid PCT thread"))? = pct.lowest;
+        return Ok(best(pct));
     }
-    Some(chosen)
+    Ok(Some(chosen))
 }
 
 #[cfg(test)]

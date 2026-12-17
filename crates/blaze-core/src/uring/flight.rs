@@ -34,11 +34,15 @@ pub(super) fn positional(at: u64, len: usize) -> io::Result<()> {
 /// Why a request failed, as its completion says it: called only for one that did.
 pub(super) fn error(res: i32) -> String {
     // alloc: an error path.
-    io::Error::from_raw_os_error(-res).to_string()
+    io::Error::from_raw_os_error(res.saturating_neg()).to_string()
 }
 
 pub(super) fn failed(res: i32) -> Option<Done> {
     Some(Done::Failed(IoError(error(res))))
+}
+
+fn invalid_request() -> Step {
+    Step::Ends(Some(Done::Failed(IoError("invalid io_uring request state".to_owned()))))
 }
 
 /// The descriptor of `fd`, or -1 for none.
@@ -50,7 +54,7 @@ pub(super) fn raw(fd: &Option<OwnedFd>) -> RawFd {
 /// its length, which is never zeroed first (the kernel's copy is the one pass over the bytes).
 pub(super) fn spare_of(bytes: &mut Vec<u8>) -> (u64, u32) {
     let spare = bytes.spare_capacity_mut();
-    (spare.as_mut_ptr() as u64, spare.len().min(u32::MAX as usize) as u32)
+    (spare.as_mut_ptr() as u64, u32::try_from(spare.len()).unwrap_or(u32::MAX))
 }
 
 /// `res` bytes the kernel read into `bytes`' spare capacity ([`spare_of`]) counted in its
@@ -70,7 +74,8 @@ pub(super) fn filled(bytes: &mut Vec<u8>, res: i32) -> bool {
 /// The asker's memory a [`Kind::ReadInto`] or [`Kind::WriteFrom`] reads into or writes from:
 /// its address and length, kept in its cold record's `names` (it has none).
 pub(super) fn memory_of(cold: &Cold) -> (u64, u32) {
-    (u64::from(cold.names[0]) | u64::from(cold.names[1]) << 32, cold.names[2])
+    let [low, high, len, ..] = cold.names;
+    (u64::from(low) | u64::from(high) << 32, len)
 }
 
 /// A read's `ioprio` at `IOPRIO_CLASS_IDLE` (`linux/ioprio.h`: the class in the bits from 13).
@@ -85,19 +90,25 @@ fn owed(hot: &Hot) -> usize {
 
 /// Retire a link even during teardown. A zero-copy result exchanges its send link for
 /// a notification when MORE is set. A previous notification cannot retire a later send.
-fn retire(hot: &mut Hot, link: usize, flags: u32) {
+fn retire(hot: &mut Hot, link: usize, flags: u32) -> bool {
+    if link >= LINKS {
+        return false;
+    }
     if hot.kind == Kind::Send && hot.flags & ZERO_COPY != 0 {
         if flags & CQE_F_NOTIF != 0 {
-            hot.notifs = hot.notifs.checked_sub(1).expect("a send owes this notification");
-            return;
+            let Some(count) = hot.notifs.checked_sub(1) else { return false };
+            hot.notifs = count;
+            return true;
         }
         if flags & CQE_F_MORE != 0 {
-            hot.notifs = hot.notifs.checked_add(1).expect("sent reserves a notification");
+            let Some(count) = hot.notifs.checked_add(1) else { return false };
+            hot.notifs = count;
         }
     } else if flags & CQE_F_MORE != 0 {
-        return;
+        return true;
     }
     hot.links &= !(1 << link);
+    true
 }
 
 /// Only these operations create process descriptors. In later phases even a successful
@@ -134,7 +145,7 @@ fn remaining_chain(sqes: &mut [Sqe], results: &[i32; LINKS]) -> usize {
         return n;
     }
     let Some(start) = sqes.iter().position(|sqe| {
-        results[(sqe.user_data & LINK_MASK) as usize] == -i32::from(Errno::Intr.raw())
+        results.get((sqe.user_data & LINK_MASK) as usize) == Some(&-i32::from(Errno::Intr.raw()))
     }) else {
         return n;
     };
@@ -170,38 +181,57 @@ impl Uring {
             return;
         }
         let mut sqes = [Sqe::default(); LINKS];
-        let n = self.sqes(id, &mut sqes);
-        if !self.waiting.is_empty() || !self.ring.push(&sqes[..n]) {
+        let chain = match self.sqes(id, &mut sqes) {
+            Ok(chain) => chain,
+            Err(error) => {
+                self.fail_unsubmitted(&error);
+                return;
+            }
+        };
+        if !self.waiting.is_empty() || !self.ring.push(chain) {
             self.waiting.push_back(id);
             return;
         }
-        self.asked(id, &sqes[..n]);
+        self.asked(id, chain);
     }
 
     /// The links of `sqes`, written to the ring for the request `id`, owed by the kernel.
     fn asked(&mut self, id: Id, sqes: &[Sqe]) {
         let links = sqes.iter().fold(0u8, |links, it| links | 1 << (it.user_data & LINK_MASK));
-        self.ops.get_mut(id).expect("a request in flight").links |= links;
+        if let Some(hot) = self.ops.get_mut(id) {
+            hot.links |= links;
+        } else {
+            self.fail_unsubmitted(&io::Error::other("missing submitted io_uring request"));
+        }
     }
 
     /// The request `id` taken out of its slot, and what it held let go: the file it used, its
     /// names, its buffer kept for the next, a spawn's part ended, a connection's use.
     pub(super) fn end(&mut self, id: Id) {
-        let (hot, buf, cold) = self.ops.remove(id).expect("a request in flight");
+        let Some((hot, buf, cold)) = self.ops.remove(id) else { return };
         match hot.kind {
             Kind::Read | Kind::Append | Kind::Sync | Kind::ReadInto | Kind::WriteFrom => {
                 unkeep(&mut self.kept, Handle::from_bits(hot.of));
             }
             Kind::Close => {}
-            Kind::Load | Kind::WriteAt | Kind::Write | Kind::Rename | Kind::Open
-            | Kind::Remove | Kind::Link | Kind::Clone | Kind::Map | Kind::Stat => {
+            Kind::Load
+            | Kind::WriteAt
+            | Kind::Write
+            | Kind::Rename
+            | Kind::Open
+            | Kind::Remove
+            | Kind::Link
+            | Kind::Clone
+            | Kind::Map
+            | Kind::Stat => {
                 self.path_end(&hot, cold);
             }
             Kind::Watch => {
-                let Watching { tree, buffer, mut flushes, .. } = self
-                    .watchings
-                    .remove(Handle::from_bits(hot.of))
-                    .expect("a watch's read's watching");
+                let Some(Watching { tree, buffer, mut flushes, .. }) =
+                    self.watchings.remove(Handle::from_bits(hot.of))
+                else {
+                    return;
+                };
                 self.give_back(buffer);
                 let spare = tree.end();
                 if self.trees.len() < SPARES {
@@ -232,37 +262,42 @@ impl Uring {
     }
 
     /// The SQEs the request `id` is, as it now stands, into `sqes`: one, or each link of a
-    /// chain. How many.
-    fn sqes(&mut self, id: Id, sqes: &mut [Sqe; LINKS]) -> usize {
-        let hot = self.ops.get(id).expect("a request in flight");
+    /// chain. Returns only the populated entries.
+    fn sqes<'a>(&mut self, id: Id, sqes: &'a mut [Sqe; LINKS]) -> io::Result<&'a [Sqe]> {
+        let invalid = || io::Error::other("invalid io_uring submission state");
+        let hot = self.ops.get(id).ok_or_else(invalid)?;
         if on_path(hot.kind) {
-            let n = self.path_sqes(id, sqes);
-            return remaining_chain(&mut sqes[..n], &self.ops.cold(id).results);
+            let n = self.path_sqes(id, sqes).ok_or_else(invalid)?;
+            let chain = sqes.get_mut(..n).ok_or_else(invalid)?;
+            let count = remaining_chain(chain, &self.ops.cold(id).ok_or_else(invalid)?.results);
+            return chain.get(..count).ok_or_else(invalid);
         }
-        let (cold, buf) = (self.ops.cold(id), self.ops.buf(id));
+        let (cold, buf) =
+            (self.ops.cold(id).ok_or_else(invalid)?, self.ops.buf(id).ok_or_else(invalid)?);
         let user_data = data(id, 0);
-        let done = hot.done as usize;
-        // Only destinations need a mutable pointer. A previous zero-copy send can
-        // still be reading the same allocation while we submit its remaining bytes.
-        let rest =
-            || (buf[done..].as_ptr() as u64, (buf.len() - done).min(u32::MAX as usize) as u32);
-        let kept = || {
-            self.kept.get(Handle::from_bits(hot.of)).expect("held by its request").fixed.target()
+        // Previous zero-copy sends may still read the same allocation.
+        let rest = || -> io::Result<(u64, u32)> {
+            let bytes = buf
+                .get(usize::try_from(hot.done).map_err(io::Error::other)?..)
+                .ok_or_else(invalid)?;
+            Ok((bytes.as_ptr() as u64, u32::try_from(bytes.len()).unwrap_or(u32::MAX)))
         };
-        let socket =
-            || self.conns.get(conn_of(Conn(hot.of))).expect("used by its request").socket.target();
+        let kept = || self.kept.get(Handle::from_bits(hot.of)).map(|it| it.fixed.target());
+        let socket = || self.conns.get(conn_of(Conn(hot.of))).map(|it| it.socket.target());
+        let [fd, _] = &cold.fds;
+        let first = sqes.first_mut().ok_or_else(invalid)?;
         // Every buffer and address below stays where it is until the request's last
         // completion: the columns and the slabs are reserved memory that never moves, and
         // what a request holds in them stays until it ends (`Uring::end`).
-        sqes[0] = match hot.kind {
+        *first = match hot.kind {
             Kind::Read => {
-                let (fd, flags) = kept();
-                let off = cold.at + buf.len() as u64;
-                let (addr, len) = spare_of(self.ops.buf_mut(id));
+                let (fd, flags) = kept().ok_or_else(invalid)?;
+                let off = cold.at.checked_add(buf.len() as u64).ok_or_else(invalid)?;
+                let (addr, len) = spare_of(self.ops.buf_mut(id).ok_or_else(invalid)?);
                 Sqe { opcode: OP_READ, flags, fd, off, addr, len, user_data, ..Sqe::default() }
             }
             Kind::Append => {
-                let ((fd, flags), (addr, len)) = (kept(), rest());
+                let ((fd, flags), (addr, len)) = (kept().ok_or_else(invalid)?, rest()?);
                 // The file's position, which is its end: it is open for appending.
                 Sqe {
                     opcode: OP_WRITE,
@@ -276,7 +311,7 @@ impl Uring {
                 }
             }
             Kind::Sync => {
-                let (fd, flags) = kept();
+                let (fd, flags) = kept().ok_or_else(invalid)?;
                 // `fsync_flags`: the data and the length alone for a barrier, which is all
                 // an ordering needs; everything of the inode for a sync.
                 let op_flags = if hot.flags & ops::DATA != 0 { IORING_FSYNC_DATASYNC } else { 0 };
@@ -285,7 +320,7 @@ impl Uring {
             // The asker's memory, which stays where it is until the request's last completion
             // (`Effect::ReadInto`'s and `Effect::WriteFrom`'s contract, `Spans::register`'s).
             Kind::ReadInto | Kind::WriteFrom => {
-                let (fd, flags) = kept();
+                let (fd, flags) = kept().ok_or_else(invalid)?;
                 let (addr, len) = memory_of(cold);
                 let opcode = if hot.kind == Kind::ReadInto { OP_READ } else { OP_WRITE };
                 let ioprio = if hot.kind == Kind::ReadInto && hot.flags & ops::IDLE != 0 {
@@ -298,24 +333,24 @@ impl Uring {
                     flags,
                     ioprio,
                     fd,
-                    off: cold.at + hot.done,
-                    addr: addr + hot.done,
-                    len: len - hot.done as u32,
+                    off: cold.at.checked_add(hot.done).ok_or_else(invalid)?,
+                    addr: addr.checked_add(hot.done).ok_or_else(invalid)?,
+                    len: len
+                        .checked_sub(u32::try_from(hot.done).map_err(io::Error::other)?)
+                        .ok_or_else(invalid)?,
                     user_data,
                     ..Sqe::default()
                 }
             }
             Kind::Watch => {
-                let watching = self
-                    .watchings
-                    .get_mut(Handle::from_bits(hot.of))
-                    .expect("a watch's read's watching");
+                let watching =
+                    self.watchings.get_mut(Handle::from_bits(hot.of)).ok_or_else(invalid)?;
                 Sqe {
                     opcode: OP_READ,
                     fd: watching.tree.raw(),
                     off: u64::MAX,
                     addr: watching.buffer.as_mut_ptr() as u64,
-                    len: watching.buffer.len() as u32,
+                    len: u32::try_from(watching.buffer.len()).map_err(io::Error::other)?,
                     user_data,
                     ..Sqe::default()
                 }
@@ -324,14 +359,11 @@ impl Uring {
                 Sqe { opcode: OP_ASYNC_CANCEL, fd: -1, addr: hot.of, user_data, ..Sqe::default() }
             }
             Kind::Exit => {
-                let spawn = self
-                    .spawns
-                    .get(Handle::from_bits(hot.of))
-                    .expect("an exit's spawn, in flight while it is");
+                let spawn = self.spawns.get(Handle::from_bits(hot.of)).ok_or_else(invalid)?;
                 Sqe {
                     opcode: OP_POLL_ADD,
                     fd: spawn.pidfd.as_raw_fd(),
-                    op_flags: PollEvents::IN.bits() as u32,
+                    op_flags: u32::try_from(PollEvents::IN.bits()).map_err(io::Error::other)?,
                     user_data,
                     ..Sqe::default()
                 }
@@ -340,30 +372,30 @@ impl Uring {
             // clears its event as it reports it, so each completion is one event.
             Kind::Pressure => Sqe {
                 opcode: OP_POLL_ADD,
-                fd: raw(&cold.fds[0]),
-                op_flags: PollEvents::PRI.bits() as u32,
+                fd: raw(fd),
+                op_flags: u32::try_from(PollEvents::PRI.bits()).map_err(io::Error::other)?,
                 user_data,
                 ..Sqe::default()
             },
             // A pipe has no position.
             Kind::Output => {
-                let fd = raw(&cold.fds[0]);
-                let output = self.ops.buf_mut(id);
+                let fd = raw(fd);
+                let output = self.ops.buf_mut(id).ok_or_else(invalid)?;
                 Sqe {
                     opcode: OP_READ,
                     fd,
                     off: u64::MAX,
                     addr: output.as_mut_ptr() as u64,
-                    len: output.len() as u32,
+                    len: u32::try_from(output.len()).map_err(io::Error::other)?,
                     user_data,
                     ..Sqe::default()
                 }
             }
             Kind::Input => {
-                let (addr, len) = rest();
+                let (addr, len) = rest()?;
                 Sqe {
                     opcode: OP_WRITE,
-                    fd: raw(&cold.fds[0]),
+                    fd: raw(fd),
                     off: u64::MAX,
                     addr,
                     len,
@@ -377,12 +409,9 @@ impl Uring {
                 opcode: OP_ACCEPT,
                 // One shot: a failed table install can end this listener immediately
                 // without leaving the kernel accepting process descriptors for a stale id.
-                fd: self
-                    .listeners
-                    .get(Handle::from_bits(hot.of))
-                    .expect("an accept's listener")
-                    .fd(),
-                op_flags: blaze_sys::posix::net::SOCK_CLOEXEC as u32,
+                fd: self.listeners.get(Handle::from_bits(hot.of)).ok_or_else(invalid)?.fd(),
+                op_flags: u32::try_from(blaze_sys::posix::net::SOCK_CLOEXEC)
+                    .map_err(io::Error::other)?,
                 // No file slot: the completion's result is the new descriptor.
                 splice_fd_in: 0,
                 user_data,
@@ -391,36 +420,31 @@ impl Uring {
             Kind::Accept => Sqe {
                 opcode: OP_ACCEPT,
                 ioprio: ACCEPT_MULTISHOT,
-                fd: self
-                    .listeners
-                    .get(Handle::from_bits(hot.of))
-                    .expect("an accept's listener")
-                    .fd(),
+                fd: self.listeners.get(Handle::from_bits(hot.of)).ok_or_else(invalid)?.fd(),
                 // No SOCK_CLOEXEC: a direct (fixed-slot) descriptor has no entry in the fd table to
                 // close on exec, and the kernel refuses the flag with a file slot (EINVAL,
                 // io_accept_prep), so the daemon could not listen on Linux at all.
                 op_flags: 0,
                 // Into a slot of the kernel's half of the table, which the completion names.
-                splice_fd_in: FILE_INDEX_ALLOC as i32,
+                splice_fd_in: i32::from_ne_bytes(FILE_INDEX_ALLOC.to_ne_bytes()),
                 user_data,
                 ..Sqe::default()
             },
             Kind::Connect => {
-                let connecting = self
-                    .connectings
-                    .get(Handle::from_bits(hot.of))
-                    .expect("a connect's connecting");
-                let (fd, flags) = connecting.socket.as_ref().expect("a connect's socket").target();
+                let connecting =
+                    self.connectings.get(Handle::from_bits(hot.of)).ok_or_else(invalid)?;
+                let (fd, flags) = connecting.socket.as_ref().ok_or_else(invalid)?.target();
                 if hot.phase == CONNECT_POLL {
-                    sqes[0] = Sqe {
+                    *first = Sqe {
                         opcode: OP_POLL_ADD,
                         flags,
                         fd,
-                        op_flags: PollEvents::OUT.bits() as u32,
+                        op_flags: u32::try_from(PollEvents::OUT.bits())
+                            .map_err(io::Error::other)?,
                         user_data,
                         ..Sqe::default()
                     };
-                    return 1;
+                    return Ok(core::slice::from_ref(first));
                 }
                 Sqe {
                     opcode: OP_CONNECT,
@@ -434,7 +458,7 @@ impl Uring {
                 }
             }
             Kind::Recv => {
-                let (fd, flags) = socket();
+                let (fd, flags) = socket().ok_or_else(invalid)?;
                 Sqe {
                     opcode: OP_RECV,
                     flags: flags | SQE_BUFFER_SELECT,
@@ -446,7 +470,7 @@ impl Uring {
                 }
             }
             Kind::Send => {
-                let ((fd, flags), (addr, len)) = (socket(), rest());
+                let ((fd, flags), (addr, len)) = (socket().ok_or_else(invalid)?, rest()?);
                 let opcode = if hot.flags & ZERO_COPY != 0 { OP_SEND_ZC } else { OP_SEND };
                 Sqe {
                     opcode,
@@ -460,12 +484,13 @@ impl Uring {
                 }
             }
             Kind::Shutdown => {
-                let (fd, flags) = socket();
+                let (fd, flags) = socket().ok_or_else(invalid)?;
                 Sqe {
                     opcode: OP_SHUTDOWN,
                     flags,
                     fd,
-                    len: blaze_sys::posix::net::SHUT_RDWR as u32,
+                    len: u32::try_from(blaze_sys::posix::net::SHUT_RDWR)
+                        .map_err(io::Error::other)?,
                     user_data,
                     ..Sqe::default()
                 }
@@ -479,9 +504,19 @@ impl Uring {
                 user_data,
                 ..Sqe::default()
             },
-            kind => unreachable!("{kind:?} is never asked of the kernel this way"),
+            Kind::WriteAt
+            | Kind::Write
+            | Kind::Rename
+            | Kind::Open
+            | Kind::Close
+            | Kind::Remove
+            | Kind::Link
+            | Kind::Clone
+            | Kind::Map
+            | Kind::Stat
+            | Kind::Load => return Err(invalid()),
         };
-        1
+        Ok(core::slice::from_ref(first))
     }
 
     /// Work for the effect `tag` was handed off the ring: the ring reads its wake until every
@@ -503,12 +538,18 @@ impl Uring {
                 self.waiting.pop_front();
                 continue;
             }
-            let n = self.sqes(id, &mut sqes);
-            if !self.ring.push(&sqes[..n]) {
+            let chain = match self.sqes(id, &mut sqes) {
+                Ok(chain) => chain,
+                Err(error) => {
+                    self.fail_unsubmitted(&error);
+                    return;
+                }
+            };
+            if !self.ring.push(chain) {
                 break;
             }
             self.waiting.pop_front();
-            self.asked(id, &sqes[..n]);
+            self.asked(id, chain);
         }
     }
 
@@ -553,12 +594,11 @@ impl Uring {
             hot.flags |= ABANDONED;
             match hot.kind {
                 Kind::Watch => {
-                    let watching = watchings
-                        .get_mut(Handle::from_bits(hot.of))
-                        .expect("a watch's read's watching");
-                    watching.stopping = true;
-                    watching.queued = false;
-                    ready.extend(watching.flushes.drain(..).map(failed));
+                    if let Some(watching) = watchings.get_mut(Handle::from_bits(hot.of)) {
+                        watching.stopping = true;
+                        watching.queued = false;
+                        ready.extend(watching.flushes.drain(..).map(failed));
+                    }
                     ready.push(failed(hot.tag));
                 }
                 // A spawn fails once, below; work off the ring still completes through its
@@ -588,9 +628,21 @@ impl Uring {
                     let done = Done::unsent(Vec::new(), &why); // alloc: none, an empty `Vec`.
                     ready.push(Completion { tag: hot.tag, done });
                 }
-                Kind::Read | Kind::Load | Kind::Append | Kind::WriteAt | Kind::Sync
-                | Kind::Write | Kind::Rename | Kind::Remove | Kind::Link | Kind::Clone
-                | Kind::Map | Kind::Stat | Kind::Pressure | Kind::Accept | Kind::Connect
+                Kind::Read
+                | Kind::Load
+                | Kind::Append
+                | Kind::WriteAt
+                | Kind::Sync
+                | Kind::Write
+                | Kind::Rename
+                | Kind::Remove
+                | Kind::Link
+                | Kind::Clone
+                | Kind::Map
+                | Kind::Stat
+                | Kind::Pressure
+                | Kind::Accept
+                | Kind::Connect
                 | Kind::Shutdown => ready.push(failed(hot.tag)),
             }
         }
@@ -623,7 +675,7 @@ impl Uring {
             self.spawns.iter().map(|(id, child)| (child.tag.0, id)).collect();
         radix::sort_copy_by_key(&mut spawns, |it| it.0);
         for (_, spawn) in spawns {
-            let mut spawn = self.spawns.remove(spawn).expect("in flight");
+            let Some(mut spawn) = self.spawns.remove(spawn) else { continue };
             if !spawn.exited {
                 _ = kill(spawn.pidfd.as_raw_fd());
             }
@@ -656,9 +708,9 @@ impl Uring {
             // and the normal completion path never sees a discarded CQE.
             drop(unsafe { OwnedFd::from_raw_fd(res) });
         } else if res >= 0 && hot.kind == Kind::Accept {
-            drop(self.table.accepted(res as u32));
+            drop(self.table.accepted(res.unsigned_abs()));
         } else if hot.kind == Kind::Recv && flags & CQE_F_BUFFER != 0 {
-            let bid = (flags >> CQE_BUFFER_SHIFT) as u16;
+            let bid = u16::try_from(flags >> CQE_BUFFER_SHIFT).unwrap_or(u16::MAX);
             if bid < RECV_BUFFERS {
                 self.provided.give(bid);
             }
@@ -675,7 +727,10 @@ impl Uring {
     pub(super) fn completed(&mut self, user_data: u64, res: i32, flags: u32) {
         let (id, link) = of_data(user_data);
         let Some(hot) = self.ops.get_mut(id) else { return };
-        retire(hot, link, flags);
+        if !retire(hot, link, flags) {
+            self.fail_unsubmitted(&io::Error::other("invalid io_uring link or notification count"));
+            return;
+        }
         if hot.flags & ABANDONED != 0 {
             let abandoned = *hot;
             self.discard_result(abandoned, res, flags);
@@ -686,7 +741,7 @@ impl Uring {
         if kind == Kind::Recv {
             let selected = flags & CQE_F_BUFFER != 0;
             if (selected && flags >> CQE_BUFFER_SHIFT >= u32::from(RECV_BUFFERS))
-                || (res > 0 && (!selected || res as usize > RECV_BUFFER))
+                || (res > 0 && (!selected || res.unsigned_abs() as usize > RECV_BUFFER))
             {
                 // A multishot receive can still be live. Abandon its storage along with
                 // the ring instead of recycling an unknown buffer or ending it early.
@@ -698,7 +753,16 @@ impl Uring {
             }
         }
         // A part of a batched read ends into its batch, told once the batch's last part is in.
-        let part = is_part.then(|| self.ops.cold(id).names[3]);
+        let part = if is_part {
+            let Some(cold) = self.ops.cold(id) else {
+                self.fail_unsubmitted(&io::Error::other("missing batched read record"));
+                return;
+            };
+            let [_, _, _, part, _] = cold.names;
+            Some(part)
+        } else {
+            None
+        };
         // A zero-copy send's result carries `CQE_F_MORE` for the notification that follows: it
         // is not a multishot request, and its step says when it is asked again.
         let more = flags & CQE_F_MORE != 0 && kind != Kind::Send;
@@ -719,7 +783,7 @@ impl Uring {
                 match (done, part) {
                     (Some(done), Some(index)) => self.read_part_ended(tag, index, done),
                     (Some(done), None) => self.ready.push(Completion { tag, done }),
-                    (None, _) => {}
+                    (None, None | Some(_)) => {}
                 }
                 self.end(id);
             }
@@ -728,21 +792,28 @@ impl Uring {
 
     /// `res` more bytes of the request `id` done; how many are, in all.
     pub(super) fn progress(&mut self, id: Id, res: i32) -> usize {
-        let hot = self.ops.get_mut(id).expect("a request in flight");
-        hot.done += res as u64;
-        hot.done as usize
+        let Some(hot) = self.ops.get_mut(id) else { return 0 };
+        hot.done = hot.done.saturating_add(u64::try_from(res).unwrap_or(0));
+        usize::try_from(hot.done).unwrap_or(usize::MAX)
     }
 
     /// What the result `res` of link `link` of the request `id` means for it.
     fn step(&mut self, id: Id, link: usize, res: i32, flags: u32) -> Step {
-        let hot = *self.ops.get(id).expect("a request in flight");
+        let Some(&hot) = self.ops.get(id) else { return invalid_request() };
         // These one-shot requests made no progress on EINTR. Linked operations,
         // cancellation and requests with outstanding notifications step separately.
         if res == -i32::from(Errno::Intr.raw())
             && matches!(
                 hot.kind,
-                Kind::Read | Kind::Append | Kind::ReadInto | Kind::WriteFrom | Kind::Sync
-                | Kind::Exit | Kind::Input | Kind::Output | Kind::Wake
+                Kind::Read
+                    | Kind::Append
+                    | Kind::ReadInto
+                    | Kind::WriteFrom
+                    | Kind::Sync
+                    | Kind::Exit
+                    | Kind::Input
+                    | Kind::Output
+                    | Kind::Wake
             )
         {
             return Step::Again;
@@ -753,7 +824,7 @@ impl Uring {
                 if res < 0 {
                     return Step::Ends(failed(res));
                 }
-                let bytes = self.ops.buf_mut(id);
+                let Some(bytes) = self.ops.buf_mut(id) else { return invalid_request() };
                 if res > 0 && filled(bytes, res) {
                     return Step::Again;
                 }
@@ -764,7 +835,8 @@ impl Uring {
                     return Step::Ends(failed(res));
                 }
                 let put = self.progress(id, res);
-                match (put < self.ops.buf(id).len(), res) {
+                let Some(bytes) = self.ops.buf(id) else { return invalid_request() };
+                match (put < bytes.len(), res) {
                     (false, _) => Step::Ends(Some(Done::Appended)),
                     (true, 0) => Step::Ends(failed(-i32::from(Errno::Io.raw()))),
                     (true, _) => Step::Again,
@@ -774,15 +846,22 @@ impl Uring {
                 if res < 0 {
                     return Step::Ends(failed(res));
                 }
-                let read = self.progress(id, res) as u64;
-                let (_, len) = memory_of(self.ops.cold(id));
+                let Ok(read) = u32::try_from(self.progress(id, res)) else {
+                    return invalid_request();
+                };
+                let Some(cold) = self.ops.cold(id) else { return invalid_request() };
+                let (_, len) = memory_of(cold);
                 // The end of the file: nothing more, or, around the page cache, a read that
                 // ended short of a whole block (the next, at an unaligned offset, is refused).
                 let ended = res == 0
-                    || (hot.flags & DIRECT != 0 && read % crate::DIRECT_ALIGN != 0);
-                match read < u64::from(len) && !ended {
-                    true => Step::Again,
-                    false => Step::Ends(Some(Done::ReadInto { len: read as u32 })),
+                    || (hot.flags & DIRECT != 0 && u64::from(read) % crate::DIRECT_ALIGN != 0);
+                if read > len {
+                    return invalid_request();
+                }
+                if read < len && !ended {
+                    Step::Again
+                } else {
+                    Step::Ends(Some(Done::ReadInto { len: read }))
                 }
             }
             Kind::WriteFrom => {
@@ -790,7 +869,8 @@ impl Uring {
                     return Step::Ends(failed(res));
                 }
                 let put = self.progress(id, res) as u64;
-                let (_, len) = memory_of(self.ops.cold(id));
+                let Some(cold) = self.ops.cold(id) else { return invalid_request() };
+                let (_, len) = memory_of(cold);
                 match (put < u64::from(len), res) {
                     (false, _) => Step::Ends(Some(Done::Written)),
                     (true, 0) => Step::Ends(failed(-i32::from(Errno::Io.raw()))),
@@ -799,11 +879,10 @@ impl Uring {
             }
             Kind::Sync if res < 0 => Step::Ends(failed(res)),
             Kind::Sync => {
-                let done = match (self.synced(Handle::from_bits(hot.of)), hot.flags & ops::DATA) {
-                    (Done::Synced, 0) => Done::Synced,
-                    (Done::Synced, _) => Done::Ordered,
-                    (failed, _) => failed,
-                };
+                let mut done = self.synced(Handle::from_bits(hot.of));
+                if hot.flags & ops::DATA != 0 && matches!(done, Done::Synced) {
+                    done = Done::Ordered;
+                }
                 Step::Ends(Some(done))
             }
             Kind::WriteAt
@@ -832,7 +911,9 @@ impl Uring {
                 let spawn = Handle::from_bits(hot.of);
                 let stderr = hot.flags & STDERR != 0;
                 if res > 0 {
-                    let Some(bytes) = self.ops.buf(id).get(..res as usize) else {
+                    let Some(bytes) =
+                        self.ops.buf(id).and_then(|buf| buf.get(..res.unsigned_abs() as usize))
+                    else {
                         self.spoil(spawn, "pipe read exceeds its io_uring buffer".to_owned());
                         return Step::Ends(None);
                     };
@@ -855,8 +936,9 @@ impl Uring {
                 if res == -i32::from(Errno::Pipe.raw()) {
                     return Step::Ends(None);
                 }
-                let len = self.ops.buf(id).len();
-                if res < 0 || (res == 0 && (hot.done as usize) < len) {
+                let Some(bytes) = self.ops.buf(id) else { return invalid_request() };
+                let len = bytes.len();
+                if res < 0 || (res == 0 && hot.done < len as u64) {
                     let why = if res < 0 { error(res) } else { error(-i32::from(Errno::Io.raw())) };
                     self.spoil(spawn, format!("writing its input: {why}")); // alloc: an error.
                     return Step::Ends(None);
@@ -871,17 +953,17 @@ impl Uring {
                 if res == -i32::from(Errno::Intr.raw())
                     || (hot.phase != CONNECT_POLL && res == -i32::from(Errno::InProgress.raw()))
                 {
-                    self.ops.get_mut(id).expect("a live connect").phase = CONNECT_POLL;
+                    let Some(live) = self.ops.get_mut(id) else { return invalid_request() };
+                    live.phase = CONNECT_POLL;
                     return Step::Again;
                 }
                 if res < 0 {
                     return Step::Ends(failed(res));
                 }
-                let connecting = self
-                    .connectings
-                    .get_mut(Handle::from_bits(hot.of))
-                    .expect("a connect's connecting");
-                let socket = connecting.socket.take().expect("a connect's socket");
+                let Some(connecting) = self.connectings.get_mut(Handle::from_bits(hot.of)) else {
+                    return invalid_request();
+                };
+                let Some(socket) = connecting.socket.take() else { return invalid_request() };
                 if hot.phase == CONNECT_POLL {
                     if let Err(errno) = crate::net::connect_result(Fd::new(socket.fd())) {
                         return Step::Ends(failed(-i32::from(errno.raw())));
@@ -903,7 +985,9 @@ impl Uring {
                 Step::Ends(None)
             }
             Kind::Send => self.sent(id, hot, res, flags),
-            Kind::Shutdown if res < 0 && res != -i32::from(Errno::NotConn.raw()) => Step::Ends(failed(res)),
+            Kind::Shutdown if res < 0 && res != -i32::from(Errno::NotConn.raw()) => {
+                Step::Ends(failed(res))
+            }
             Kind::Shutdown => Step::Ends(Some(Done::HungUp)),
         }
     }
@@ -921,12 +1005,17 @@ impl Uring {
     fn watched_read(&mut self, hot: Hot, res: i32) -> Step {
         let tag = hot.tag;
         let Uring { watchings, ready, watches, .. } = self;
-        let Watching { tree, buffer, stopping, flushes, journal, .. } =
-            watchings.get_mut(Handle::from_bits(hot.of)).expect("a watch's read's watching");
+        let Some(Watching { tree, buffer, stopping, flushes, journal, .. }) =
+            watchings.get_mut(Handle::from_bits(hot.of))
+        else {
+            watches.remove(&tag);
+            return invalid_request();
+        };
         match res {
             // Interrupted or cancelled for a flush. Drain any pending flush before rearming.
             _ if !*stopping
-                && (res == -i32::from(Errno::Canceled.raw()) || res == -i32::from(Errno::Intr.raw())) =>
+                && (res == -i32::from(Errno::Canceled.raw())
+                    || res == -i32::from(Errno::Intr.raw())) =>
             {
                 flushed(ready, tag, tree, buffer, flushes, journal.as_ref());
                 Step::Again
@@ -936,8 +1025,13 @@ impl Uring {
                 unflushed(ready, flushes);
                 Step::Ends(Some(Done::Unwatched))
             }
-            1.. if res as usize <= buffer.len() => {
-                let done = told(journal.as_ref(), tree.take(&buffer[..res as usize]));
+            1.. => {
+                let Some(bytes) = buffer.get(..res.unsigned_abs() as usize) else {
+                    watches.remove(&tag);
+                    unflushed(ready, flushes);
+                    return invalid_request();
+                };
+                let done = told(journal.as_ref(), tree.take(bytes));
                 ready.push(Completion { tag, done });
                 if !*stopping {
                     flushed(ready, tag, tree, buffer, flushes, journal.as_ref());
@@ -976,7 +1070,9 @@ impl Uring {
                 Err(error) => {
                     self.listens.remove(&tag);
                     // alloc: an error.
-                    let why = format!("putting an accepted connection in the ring's table of files: {error}");
+                    let why = format!(
+                        "putting an accepted connection in the ring's table of files: {error}"
+                    );
                     return Step::Ends(Some(Done::Failed(IoError(why))));
                 }
             };
@@ -1040,13 +1136,17 @@ impl Uring {
     /// `ConnectionAborted` accept. `Err`: the table could not take it (`Table::install`).
     fn admit_accepted(&mut self, hot: Hot, res: i32) -> io::Result<Option<Fixed>> {
         if hot.flags & UNIX_PEER == 0 {
-            return Ok(Some(self.table.accepted(res as u32)));
+            let slot = u32::try_from(res).map_err(io::Error::other)?;
+            return Ok(Some(self.table.accepted(slot)));
         }
         // SAFETY: a Unix listen's accept asks for no file slot (`sqes`, `splice_fd_in` 0), so its
         // result is a descriptor the kernel just made in this process's table, which nothing
         // else names: owning it here closes it exactly once.
         let fd = unsafe { OwnedFd::from_raw_fd(res) };
-        let listener = self.listeners.get(Handle::from_bits(hot.of)).expect("an accept's listener");
+        let listener = self
+            .listeners
+            .get(Handle::from_bits(hot.of))
+            .ok_or_else(|| io::Error::other("missing io_uring listener"))?;
         let refused = listener.admit(blaze_sys::Fd::new(fd.as_raw_fd())).is_err();
         // The planted bug of `a_foreign_peer_is_closed_unread_on_the_ring`: the check left out.
         #[cfg(test)]
@@ -1064,11 +1164,11 @@ impl Uring {
         let conn = Conn(hot.of);
         let more = flags & CQE_F_MORE != 0;
         if flags & CQE_F_BUFFER != 0 {
-            let bid = (flags >> CQE_BUFFER_SHIFT) as u16;
+            let bid = u16::try_from(flags >> CQE_BUFFER_SHIFT).unwrap_or(u16::MAX);
             let Uring { provided, conns, ready, .. } = self;
             if res > 0 {
                 if let Some(connection) = conns.get_mut(conn_of(conn)).filter(|c| !c.hung) {
-                    take_in(connection, provided.bytes(bid, res as usize), ready);
+                    take_in(connection, provided.bytes(bid, res.unsigned_abs() as usize), ready);
                 }
             }
             provided.give(bid);
@@ -1093,8 +1193,11 @@ impl Uring {
             return Step::Ends(None);
         }
         if connection.inbox.len() >= INBOX && !connection.pausing {
+            let Some(id) = connection.receiving else {
+                self.fail_unsubmitted(&io::Error::other("missing armed io_uring receive"));
+                return Step::Held;
+            };
             connection.pausing = true;
-            let id = connection.receiving.expect("an armed receive");
             self.cancel(id);
         }
         self.deliver(conn);
@@ -1104,18 +1207,21 @@ impl Uring {
     /// The send `id` completed with `res`. A zero-copy one ends once its last send's result and
     /// every notification are in, the kernel then done with the asker's pages.
     fn sent(&mut self, id: Id, hot: Hot, res: i32, flags: u32) -> Step {
-        let len = self.ops.buf(id).len() as u64;
+        let Some(bytes) = self.ops.buf(id) else { return invalid_request() };
+        let len = bytes.len();
         if hot.flags & ZERO_COPY == 0 {
             if res < 0 {
-                if -res == i32::from(Errno::Intr.raw()) || -res == i32::from(Errno::Again.raw()) {
+                if res == -i32::from(Errno::Intr.raw()) || res == -i32::from(Errno::Again.raw()) {
                     return Step::Again;
                 }
-                return self.unsent(id, -res);
+                return self.unsent(id, res.saturating_neg());
             }
-            return match (self.progress(id, res) < len as usize, res) {
+            return match (self.progress(id, res) < len, res) {
                 (false, _) => {
                     // Its bytes are the asker's again: the kernel reads them no more.
-                    let mut bytes = mem::take(self.ops.buf_mut(id));
+                    let Some(mut bytes) = self.ops.buf_mut(id).map(mem::take) else {
+                        return invalid_request();
+                    };
                     bytes.clear();
                     Step::Ends(Some(Done::Sent(bytes)))
                 }
@@ -1123,7 +1229,8 @@ impl Uring {
                 (true, _) => Step::Again,
             };
         }
-        let hot = self.ops.get_mut(id).expect("a request in flight");
+        let len = len as u64;
+        let Some(hot) = self.ops.get_mut(id) else { return invalid_request() };
         let mut errno = 0;
         if flags & CQE_F_NOTIF != 0 {
             // Only the first notification after hitting the limit resumes a short send.
@@ -1132,12 +1239,12 @@ impl Uring {
             }
         } else {
             if res > 0 {
-                hot.done += res as u64;
+                hot.done = hot.done.saturating_add(u64::from(res.unsigned_abs()));
             }
             errno = match res {
                 // No bytes sent. Keep any outstanding notification obligations below.
                 _ if res == -i32::from(Errno::Intr.raw()) => 0,
-                _ if res < 0 => -res,
+                _ if res < 0 => res.saturating_neg(),
                 0 if hot.done < len => i32::from(Errno::Io.raw()),
                 _ => 0,
             };
@@ -1149,15 +1256,21 @@ impl Uring {
         }
         let (finished, notifs) = (hot.flags & FINISHED != 0, hot.notifs);
         if errno != 0 {
-            self.ops.cold_mut(id).results[0] = errno;
+            let Some(cold) = self.ops.cold_mut(id) else { return invalid_request() };
+            let [result, ..] = &mut cold.results;
+            *result = errno;
         }
         if !finished || notifs != 0 {
             return Step::Held;
         }
-        self.zero_copy_sends += 1;
-        match self.ops.cold(id).results[0] {
+        self.zero_copy_sends = self.zero_copy_sends.saturating_add(1);
+        let Some(cold) = self.ops.cold(id) else { return invalid_request() };
+        let [result, ..] = cold.results;
+        match result {
             0 => {
-                let mut bytes = mem::take(self.ops.buf_mut(id));
+                let Some(mut bytes) = self.ops.buf_mut(id).map(mem::take) else {
+                    return invalid_request();
+                };
                 bytes.clear();
                 Step::Ends(Some(Done::Sent(bytes)))
             }
@@ -1167,7 +1280,7 @@ impl Uring {
 
     /// The send `id` ends failed with `errno`, its buffer handed back cleared.
     fn unsent(&mut self, id: Id, errno: i32) -> Step {
-        let bytes = mem::take(self.ops.buf_mut(id));
+        let Some(bytes) = self.ops.buf_mut(id).map(mem::take) else { return invalid_request() };
         Step::Ends(Some(Done::unsent(bytes, io::Error::from_raw_os_error(errno))))
     }
 
@@ -1177,10 +1290,10 @@ impl Uring {
         let Some(hot) = self.ops.get_mut(id) else { return };
         let (tag, kind, of) = (hot.tag, hot.kind, hot.of);
         if kind == Kind::Watch {
-            let watching = self
-                .watchings
-                .get_mut(Handle::from_bits(of))
-                .expect("a watch's read's watching");
+            let Some(watching) = self.watchings.get_mut(Handle::from_bits(of)) else {
+                self.fail_unsubmitted(&io::Error::other("missing watch during stop"));
+                return;
+            };
             if mem::replace(&mut watching.stopping, true) {
                 return;
             }
@@ -1190,7 +1303,8 @@ impl Uring {
             }
             hot.flags |= STOPPING;
         } else {
-            unreachable!("a watch's, a listen's or a memory pressure watch's request");
+            self.fail_unsubmitted(&io::Error::other("invalid io_uring request to stop"));
+            return;
         }
         let Some(at) = self.waiting.iter().position(|&it| it == id) else {
             self.cancel(id);
@@ -1199,10 +1313,10 @@ impl Uring {
         self.waiting.remove(at);
         let done = if kind == Kind::Watch {
             self.watches.remove(&tag);
-            let watching = self
-                .watchings
-                .get_mut(Handle::from_bits(of))
-                .expect("a watch's read's watching");
+            let Some(watching) = self.watchings.get_mut(Handle::from_bits(of)) else {
+                self.fail_unsubmitted(&io::Error::other("missing watch during stop"));
+                return;
+            };
             unflushed(&mut self.ready, &mut watching.flushes);
             Done::Unwatched
         } else if kind == Kind::Pressure {
@@ -1226,15 +1340,18 @@ impl Uring {
             return Err(io::Error::other(format!("nothing is watched as {watch:?}")));
         };
         let waiting = self.waiting.contains(&id);
-        let hot = self.ops.get(id).expect("a watch's read");
+        let hot =
+            self.ops.get(id).ok_or_else(|| io::Error::other("missing watch read during flush"))?;
         if hot.kind != Kind::Watch {
             // alloc: an error path.
             return Err(io::Error::other(format!(
                 "{watch:?} watches memory pressure, not a directory: there is nothing to flush"
             )));
         }
-        let Watching { tree, buffer, stopping, flushes, journal, .. } =
-            self.watchings.get_mut(Handle::from_bits(hot.of)).expect("a watch's read's watching");
+        let Watching { tree, buffer, stopping, flushes, journal, .. } = self
+            .watchings
+            .get_mut(Handle::from_bits(hot.of))
+            .ok_or_else(|| io::Error::other("missing watch during flush"))?;
         if *stopping {
             return Err(io::Error::other("the watch ended before the flush"));
         }
@@ -1280,15 +1397,19 @@ impl Uring {
             }
         };
         let sent = match self.walker() {
-            Ok(walker) => {
-                walker.inbox.try_send(Walking::Grow(tag, bits, grow)).map_err(|refused| {
-                    let Walking::Grow(_, _, grow) = refused.into_inner() else {
-                        unreachable!("the grow sent")
-                    };
-                    let why = io::Error::other("the thread that walks inotify's watches has ended");
-                    (grow, why)
-                })
-            }
+            Ok(walker) => match walker.inbox.try_send(Walking::Grow(tag, bits, grow)) {
+                Ok(()) => Ok(()),
+                Err(refused) => match refused.into_inner() {
+                    Walking::Grow(_, _, grow) => Err((
+                        grow,
+                        io::Error::other("the thread that walks inotify's watches has ended"),
+                    )),
+                    Walking::Start(_, _) => {
+                        self.fail_unsubmitted(&io::Error::other("wrong refused inotify request"));
+                        return;
+                    }
+                },
+            },
             Err(why) => Err((grow, why)),
         };
         match sent {
@@ -1347,7 +1468,10 @@ impl Uring {
     /// cancelled and the flushes answered as the cancel completes ([`flushed`]).
     pub(super) fn answer_flushes(&mut self, tag: Tag, handle: Handle<Watching>) {
         let Some(&id) = self.watches.get(&tag) else { return };
-        if self.ops.get(id).map_or(true, |hot| hot.kind != Kind::Watch || hot.of != handle.to_bits())
+        if self
+            .ops
+            .get(id)
+            .map_or(true, |hot| hot.kind != Kind::Watch || hot.of != handle.to_bits())
         {
             return;
         }
@@ -1372,11 +1496,10 @@ impl Uring {
             let gate = self.walk_gate.take();
             #[cfg(not(test))]
             let gate = ();
-            let walker =
-                Walker::new(Arc::clone(&self.root), Arc::clone(&self.offload.wake), gate)?;
+            let walker = Walker::new(Arc::clone(&self.root), Arc::clone(&self.offload.wake), gate)?;
             self.walker = Some(walker);
         }
-        Ok(self.walker.as_ref().expect("made above"))
+        self.walker.as_ref().ok_or_else(|| io::Error::other("missing inotify walker"))
     }
 
     pub(super) fn spawn(&mut self, tag: Tag, command: Box<Command>) -> io::Result<()> {
@@ -1386,7 +1509,7 @@ impl Uring {
         finish.waited_by(tag);
         let input = mem::take(&mut finish.command.stdin);
         let parts = 3 + usize::from(stdin.is_some());
-        let mut pending = Some(Spawning {
+        let mut pending = ManuallyDrop::new(Spawning {
             tag,
             pid,
             pidfd,
@@ -1399,10 +1522,14 @@ impl Uring {
         });
         // Slab allocation can fail after the child starts. Keep ownership until
         // try_insert_with has a slot, so even that path kills and reaps it.
-        let spawn = match self.spawns.try_insert_with(|_| pending.take().expect("one child")) {
+        let spawn = match self.spawns.try_insert_with(|_| {
+            // SAFETY: the slab calls its FnOnce only on success, after reserving the
+            // slot. On error it never called it, so only that arm still owns pending.
+            unsafe { ManuallyDrop::take(&mut pending) }
+        }) {
             Ok(spawn) => spawn,
             Err(error) => {
-                let child = pending.expect("no slot was allocated");
+                let child = ManuallyDrop::into_inner(pending);
                 drop((stdin, stdout, stderr));
                 let killed = kill(child.pidfd.as_raw_fd());
                 let reaped = child.finish.exited(child.pid, child.stdout, child.stderr).map(|_| ());
@@ -1463,8 +1590,8 @@ impl Uring {
                     let (front, back) = connection.inbox.as_slices();
                     let split = front.len().min(n);
                     // alloc: none once the asker's buffer has room for `n` more.
-                    into.extend_from_slice(&front[..split]);
-                    into.extend_from_slice(&back[..n - split]);
+                    into.extend_from_slice(front.split_at(split).0);
+                    into.extend_from_slice(back.split_at(n - split).0);
                     connection.inbox.drain(..n);
                     Done::Read(mem::take(into))
                 }
@@ -1601,7 +1728,10 @@ impl Uring {
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags((OpenFlags::NONBLOCK | OpenFlags::CLOSE_ON_EXEC).bits() as i32)
+            .custom_flags(
+                i32::try_from((OpenFlags::NONBLOCK | OpenFlags::CLOSE_ON_EXEC).bits())
+                    .map_err(io::Error::other)?,
+            )
             .open(&path)
             .map_err(|error| named(error, "opening the memory pressure file"))?;
         file.write_all(PSI_TRIGGER).map_err(|error| {
@@ -1609,7 +1739,7 @@ impl Uring {
                 error,
                 &format!(
                     "arming the PSI trigger {:?} on",
-                    String::from_utf8_lossy(&PSI_TRIGGER[..PSI_TRIGGER.len() - 1])
+                    String::from_utf8_lossy(PSI_TRIGGER.strip_suffix(b"\0").unwrap_or(PSI_TRIGGER))
                 ),
             )
         })?;
@@ -1642,7 +1772,8 @@ impl Uring {
         if res < 0 || res & gone != 0 {
             self.watches.remove(&hot.tag);
             let why = if res < 0 { error(res) } else { format!("poll said {res:#x}") }; // alloc: an error path.
-            let path = String::from_utf8_lossy(self.ops.buf(id));
+            let Some(bytes) = self.ops.buf(id) else { return invalid_request() };
+            let path = String::from_utf8_lossy(bytes);
             // alloc: an error path.
             let why = format!("watching memory pressure through the PSI trigger on {path}: {why}");
             return Step::Ends(Some(Done::Failed(IoError(why))));
@@ -1671,8 +1802,9 @@ fn take_in(connection: &mut Connection, mut bytes: &[u8], ready: &mut Vec<Comple
         }
         let n = (*most).min(RECV_MOST).min(bytes.len());
         // alloc: none once the asker's buffer has room for `n` more.
-        into.extend_from_slice(&bytes[..n]);
-        bytes = &bytes[n..];
+        let (taken, rest) = bytes.split_at(n);
+        into.extend_from_slice(taken);
+        bytes = rest;
         let (tag, into) = (*tag, mem::take(into));
         connection.recvs.pop_front();
         ready.push(Completion { tag, done: Done::Read(into) });
@@ -1723,10 +1855,10 @@ impl Drop for Uring {
             for (user_data, res, flags) in posted.drain(..) {
                 let (id, link) = of_data(user_data);
                 if let Some(hot) = self.ops.get_mut(id) {
-                    retire(hot, link, flags);
+                    let valid = retire(hot, link, flags);
                     let retired = *hot;
                     self.discard_result(retired, res, flags);
-                    if owed(&retired) == 0 {
+                    if valid && owed(&retired) == 0 {
                         self.ops.remove(id);
                     }
                 }
@@ -1743,7 +1875,9 @@ impl Drop for Uring {
         // alloc: the driver's drop, once.
         let spawns: Vec<Handle<Spawning>> = self.spawns.iter().map(|(it, _)| it).collect();
         for spawn in spawns {
-            _ = self.spawns.remove(spawn).expect("listed").end();
+            if let Some(child) = self.spawns.remove(spawn) {
+                _ = child.end();
+            }
         }
         if self.ops.iter().any(|(_, it)| it.kind != Kind::Cancel) {
             return;
@@ -1837,7 +1971,7 @@ mod completion_tests {
         let (fd, mut peer) = UnixStream::pair().unwrap();
         peer.set_nonblocking(true).unwrap();
         ring.completed(data(id, 0), fd.into_raw_fd(), 0);
-        assert!(ring.ops.cold(id).fds[0].is_some());
+        assert!(ring.ops.cold(id).is_some_and(|cold| cold.fds[0].is_some()));
         drop(ring.ops.remove(id));
         assert_eq!(peer.read(&mut [0]).unwrap(), 0);
     }

@@ -10,7 +10,7 @@
 //! sibling of that leaf.
 
 use std::{
-    ffi::{CStr, OsStr},
+    ffi::{CStr, CString, OsStr},
     fs::OpenOptions,
     io::{self, Read as _, Write as _},
     os::{
@@ -58,9 +58,7 @@ const EMPTYING: Duration = Duration::from_secs(10);
 
 pub(crate) struct Cgroup {
     /// Its directory, then [`PROCS`]: its cgroup.procs, NUL-terminated.
-    path: Vec<u8>,
-    /// How much of `path` is the directory.
-    dir: usize,
+    path: CString,
 }
 
 impl Cgroup {
@@ -78,12 +76,11 @@ impl Cgroup {
         path.clear();
         path.extend_from_slice(parent.as_os_str().as_bytes());
         write!(path, "/blaze-{}-{n}", blaze_sys::posix::thread::getpid())?;
-        if path.contains(&0) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a cgroup path with a NUL"));
-        }
-        let dir = path.len();
         path.extend_from_slice(PROCS);
-        let at = Path::new(OsStr::from_bytes(&path[..dir]));
+        let path = CString::from_vec_with_nul(path)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a cgroup path with a NUL"))?;
+        let at = Path::new(OsStr::from_bytes(path.as_bytes_with_nul().strip_suffix(PROCS)
+            .ok_or(io::ErrorKind::InvalidInput)?));
         if let Err(error) = std::fs::create_dir(at) {
             if error.kind() != io::ErrorKind::AlreadyExists {
                 return Err(named(
@@ -102,22 +99,20 @@ impl Cgroup {
                 // alloc: an error's message, made as it fails.
                 .map_err(|error| named(&error, &format!("making {} again", at.display())))?;
         }
-        let cgroup = Cgroup { path, dir };
+        let cgroup = Cgroup { path };
         cgroup.hold(limit)?;
         Ok(cgroup)
     }
 
     /// Its cgroup.procs, which the child writes "0" to before it execs.
     pub(crate) fn procs(&self) -> &CStr {
-        // Checked rather than `from_bytes_with_nul_unchecked`: one scan of a short path per
-        // spawn, against a fork.
-        CStr::from_bytes_with_nul(&self.path)
-            .expect("`new` refused a NUL in the directory and `PROCS` ends with one")
+        self.path.as_c_str()
     }
 
     /// Its directory.
     fn dir(&self) -> &Path {
-        Path::new(OsStr::from_bytes(&self.path[..self.dir]))
+        let bytes = self.path.as_bytes_with_nul();
+        Path::new(OsStr::from_bytes(bytes.strip_suffix(PROCS).unwrap_or(bytes)))
     }
 
     /// `f` of its file `name`, joined in the thread's scratch path.
@@ -198,16 +193,9 @@ impl Cgroup {
         }
         // Room for u64::MAX's 20 digits.
         let mut digits = [0u8; 20];
-        let len = {
-            let mut rest = &mut digits[..];
-            write!(rest, "{limit}")?;
-            20 - rest.len()
-        };
-        self.file("memory.max", |it| write(it, &digits[..len])).map_err(|error| {
-            match error.kind() {
-                io::ErrorKind::NotFound => not_enabled(),
-                _ => error,
-            }
+        let value = decimal(limit, &mut digits)?;
+        self.file("memory.max", |it| write(it, value)).map_err(|error| {
+            if error.kind() == io::ErrorKind::NotFound { not_enabled() } else { error }
         })?;
         match self.file("memory.swap.max", |it| write(it, b"0")) {
             Ok(()) => Ok(()),
@@ -301,7 +289,7 @@ impl Drop for Cgroup {
             let said = left.to_string();
             crate::lock::io_wait("a cgroup its end could not remove", &said, || ());
         }
-        let mut path = core::mem::take(&mut self.path);
+        let mut path = core::mem::take(&mut self.path).into_bytes_with_nul();
         path.clear();
         // A full queue gives the path back, dropped here: `SPARES` are kept already.
         _ = SPARE.push(path);
@@ -363,7 +351,7 @@ pub fn hold_own(ceiling: u64, throttle: Option<u64>) -> io::Result<OwnHeld> {
     // moment.
     let high = match throttle {
         Some(high) => decimal(high, &mut digits)?,
-        None => &b"max"[..],
+        None => b"max".as_slice(),
     };
     // alloc: once a ceiling is set
     write(&own.join("memory.high"), high)?;
@@ -391,10 +379,10 @@ pub fn hold_own(ceiling: u64, throttle: Option<u64>) -> io::Result<OwnHeld> {
 
 /// `value` in decimal, written into `digits` (room for `u64::MAX`'s 20).
 fn decimal(value: u64, digits: &mut [u8; 20]) -> io::Result<&[u8]> {
-    let mut rest = &mut digits[..];
+    let mut rest = digits.as_mut_slice();
     write!(rest, "{value}")?;
     let len = 20 - rest.len();
-    Ok(&digits[..len])
+    digits.get(..len).ok_or_else(|| io::ErrorKind::InvalidData.into())
 }
 
 /// Waits until `events` says `populated 0`, or until `deadline`.
@@ -405,7 +393,8 @@ fn wait_empty(events: &Path, deadline: Deadline, clock: &crate::wait::Monotonic)
         // A read also arms the poll below: kernfs wakes a poller of a file changed since it read.
         let Ok(n) = crate::raw::retry_io(|| file.read_at(&mut bytes, 0)) else { return };
         // alloc: none: the kernel writes ASCII, which is borrowed.
-        if !populated(&String::from_utf8_lossy(&bytes[..n])) {
+        let Some(contents) = bytes.get(..n) else { return };
+        if !populated(&String::from_utf8_lossy(contents)) {
             return;
         }
         if deadline.passed(clock.now()) {
@@ -627,8 +616,8 @@ fn cgroup2_mounts(mountinfo: &str) -> Vec<(String, PathBuf)> {
                 return None;
             }
             // alloc: once per process, finding and readying the parent cgroup.
-            let root = String::from_utf8_lossy(&unescape(fields[3])).into_owned();
-            let at = PathBuf::from(OsStr::from_bytes(&unescape(fields[4])));
+            let root = String::from_utf8_lossy(&unescape(fields.get(3)?)).into_owned();
+            let at = PathBuf::from(OsStr::from_bytes(&unescape(fields.get(4)?)));
             Some((root, at))
         })
         // alloc: once per process, finding and readying the parent cgroup.
@@ -646,12 +635,12 @@ fn relative<'a>(path: &'a str, root: &str) -> Option<&'a str> {
 /// A field of mountinfo with its octal escapes (`\040` for a space) undone.
 fn unescape(field: &str) -> Vec<u8> {
     let bytes = field.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Vec::with_capacity(bytes.len().min(4096));
     let mut at = 0;
-    while at < bytes.len() {
+    while let Some(&byte) = bytes.get(at) {
         let octal =
             bytes.get(at + 1..at + 4).filter(|it| it.iter().all(|b| (b'0'..=b'7').contains(b)));
-        match (bytes[at], octal) {
+        match (byte, octal) {
             (b'\\', Some(digits)) => {
                 out.push(digits.iter().fold(0u8, |n, d| n.wrapping_mul(8).wrapping_add(d - b'0')));
                 at += 4;
@@ -711,8 +700,9 @@ fn read_into<'a>(path: &Path, bytes: &'a mut [u8]) -> io::Result<&'a [u8]> {
     let mut file = std::fs::File::open(path)?;
     let mut n = 0;
     while n < bytes.len() {
-        match crate::raw::retry_io(|| file.read(&mut bytes[n..]))? {
-            0 => return Ok(&bytes[..n]),
+        let tail = bytes.get_mut(n..).ok_or(io::ErrorKind::InvalidData)?;
+        match crate::raw::retry_io(|| file.read(tail))? {
+            0 => return bytes.get(..n).ok_or_else(|| io::ErrorKind::InvalidData.into()),
             read => n += read,
         }
     }

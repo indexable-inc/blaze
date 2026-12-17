@@ -60,8 +60,8 @@ pub(super) fn open(wide: &[u16], access: Access) -> io::Result<OwnedHandle> {
 
 /// The whole file at `wide` (NUL-terminated, as [`sys::Paths`] makes it), read on the calling
 /// thread: opened for reading alone (not overlapped, so each read returns once done), its
-/// length asked, and read into a buffer one byte longer than that, so the read that comes back
-/// short is the end: open, length, one read and close for a file that does not grow meanwhile.
+/// length asked, and read into a buffer with room for one extra byte up to 8 MiB. A short
+/// read marks the end. Larger files grow the buffer as data arrives.
 /// The error is the system's, unnamed: the caller names the file.
 pub(super) fn read_whole(wide: &[u16]) -> io::Result<Vec<u8>> {
     let handle = sys::open_existing(
@@ -73,10 +73,10 @@ pub(super) fn read_whole(wide: &[u16]) -> io::Result<Vec<u8>> {
     let size = usize::try_from(size(raw)?).map_err(io::Error::other)?;
     // alloc: the bytes read, `Done::Read`'s payload, which the reads write in place.
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size.saturating_add(1)).map_err(io::Error::other)?;
+    bytes.try_reserve_exact(size.saturating_add(1).min(8 << 20)).map_err(io::Error::other)?;
     loop {
         if bytes.len() == bytes.capacity() {
-            // alloc: the file grew after its length was asked.
+            // alloc: the file exceeded the initial buffer.
             bytes.try_reserve(bytes.capacity().max(4096)).map_err(io::Error::other)?;
         }
         let room = (bytes.capacity() - bytes.len()).min(u32::MAX as usize);
@@ -88,7 +88,7 @@ pub(super) fn read_whole(wide: &[u16]) -> io::Result<Vec<u8>> {
             ReadFile(
                 raw,
                 bytes.spare_capacity_mut().as_mut_ptr().cast(),
-                room as u32,
+                u32::try_from(room).map_err(io::Error::other)?,
                 &mut got,
                 core::ptr::null_mut(),
             )
@@ -268,7 +268,11 @@ const UNIX_EPOCH_INTERVALS: u64 = 116_444_736_000_000_000;
 /// is some 3 * 10^17.
 fn file_time(modified_ns: u64) -> FILETIME {
     let intervals = modified_ns / 100 + UNIX_EPOCH_INTERVALS;
-    FILETIME { dwLowDateTime: intervals as u32, dwHighDateTime: (intervals >> 32) as u32 }
+    let [a, b, c, d, e, f, g, h] = intervals.to_le_bytes();
+    FILETIME {
+        dwLowDateTime: u32::from_le_bytes([a, b, c, d]),
+        dwHighDateTime: u32::from_le_bytes([e, f, g, h]),
+    }
 }
 
 /// The access and modification times of the file or directory at `wide` (NUL-terminated, as
@@ -350,7 +354,7 @@ fn attribute_tag(handle: &OwnedHandle) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
             sys::handle_of(handle),
             FileAttributeTagInfo,
             (&raw mut info).cast(),
-            core::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            u32::try_from(core::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>()).map_err(io::Error::other)?,
         )
     })?;
     Ok(info)
@@ -432,7 +436,7 @@ pub(crate) fn seal(path: &Path, mode: u32) -> io::Result<()> {
             sys::handle_of(&handle),
             FileBasicInfo,
             (&raw const basic).cast(),
-            core::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            u32::try_from(core::mem::size_of::<FILE_BASIC_INFO>()).map_err(io::Error::other)?,
         )
     })
     .map_err(named)
@@ -459,9 +463,9 @@ fn control<T, U>(
             sys::handle_of(handle),
             code,
             in_ptr,
-            in_len as u32,
+            u32::try_from(in_len).map_err(io::Error::other)?,
             out_ptr,
-            out_len as u32,
+            u32::try_from(out_len).map_err(io::Error::other)?,
             &mut returned,
             core::ptr::null_mut(),
         )
@@ -507,7 +511,7 @@ pub(crate) fn clone(from: &Path, to: &Path) -> io::Result<()> {
                 sys::handle_of(&target),
                 FileEndOfFileInfo,
                 (&raw const end).cast(),
-                size_of::<FILE_END_OF_FILE_INFO>() as u32,
+                u32::try_from(size_of::<FILE_END_OF_FILE_INFO>()).map_err(io::Error::other)?,
             )
         })?;
         let cluster = u64::from(integrity.ClusterSizeInBytes.max(1));

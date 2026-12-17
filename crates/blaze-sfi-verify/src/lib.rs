@@ -304,14 +304,15 @@ impl SfiVerifyError {
 #[inline]
 const fn bits_u8(w: u32, lsb: u32, width: u32) -> u8 {
     let mask = (1u32 << width) - 1;
-    ((w >> lsb) & mask).to_le_bytes()[0]
+    let [low, ..] = ((w >> lsb) & mask).to_le_bytes();
+    low
 }
 
 #[inline]
 const fn bits_u16(w: u32, lsb: u32, width: u32) -> u16 {
     let mask = (1u32 << width) - 1;
-    let b = ((w >> lsb) & mask).to_le_bytes();
-    u16::from_le_bytes([b[0], b[1]])
+    let [lo, hi, ..] = ((w >> lsb) & mask).to_le_bytes();
+    u16::from_le_bytes([lo, hi])
 }
 
 #[inline]
@@ -323,8 +324,8 @@ const fn bits_u32(w: u32, lsb: u32, width: u32) -> u32 {
 #[inline]
 const fn sign_extend_i64(val: u32, width: u32) -> i64 {
     let shift = 64 - width;
-    let b = val.to_le_bytes();
-    let v = u64::from_le_bytes([b[0], b[1], b[2], b[3], 0, 0, 0, 0]);
+    let [a, b, c, d] = val.to_le_bytes();
+    let v = u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]);
     i64::from_le_bytes((v << shift).to_le_bytes()) >> shift
 }
 
@@ -892,10 +893,10 @@ impl FrameScan {
         &mut self,
         words: &[u32],
         index: usize,
+        word: u32,
         inst: ArmInst,
         instruction_metered: bool,
     ) -> Result<(), SfiVerifyError> {
-        let word = words[index];
         let invalid = SfiVerifyError::InvalidSpUpdate { index, word };
         let bad_base = SfiVerifyError::DisallowedMemoryBase { index, word };
         let prologue = index < self.prologue_end;
@@ -1004,6 +1005,7 @@ fn next_interior(interior: bool, word: u32) -> bool {
 fn check_epilogue_targets(words: &[u32]) -> Result<(), SfiVerifyError> {
     const REACH: usize = 1 << 25;
     const CHECKPOINTS: usize = 1 << 16;
+    let too_large = SfiVerifyError::BlobTooLarge { len: words.len() };
     let mut interior = false;
     for (number, window) in words.chunks(REACH).enumerate() {
         let start = number * REACH;
@@ -1013,7 +1015,7 @@ fn check_epilogue_targets(words: &[u32]) -> Result<(), SfiVerifyError> {
         let mut bits = [0u8; CHECKPOINTS / 8];
         for (block, chunk) in window.chunks(stride).enumerate() {
             if interior {
-                bits[block / 8] |= 1 << (block % 8);
+                *bits.get_mut(block / 8).ok_or(too_large)? |= 1 << (block % 8);
             }
             for &word in chunk {
                 interior = next_interior(interior, word);
@@ -1021,16 +1023,18 @@ fn check_epilogue_targets(words: &[u32]) -> Result<(), SfiVerifyError> {
         }
         let first = start.saturating_sub(REACH);
         let last = words.len().min(end.saturating_add(REACH));
-        for (offset, &word) in words[first..last].iter().enumerate() {
+        let sources = words.get(first..last).ok_or(too_large)?;
+        for (offset, &word) in sources.iter().enumerate() {
             let Some(delta) = decode(word).and_then(branch_delta) else { continue };
             let index = first + offset;
-            let target = checked_target(words, index, delta)?;
+            let target = checked_target(words, index, word, delta)?;
             if !(start..end).contains(&target) {
                 continue;
             }
             let block = (target - start) / stride;
-            let mut inside = bits[block / 8] & (1 << (block % 8)) != 0;
-            for &prev in &words[start + block * stride..target] {
+            let byte = *bits.get(block / 8).ok_or(too_large)?;
+            let mut inside = byte & (1 << (block % 8)) != 0;
+            for &prev in window.get(block * stride..target - start).ok_or(too_large)? {
                 inside = next_interior(inside, prev);
             }
             if inside {
@@ -1041,7 +1045,7 @@ fn check_epilogue_targets(words: &[u32]) -> Result<(), SfiVerifyError> {
     Ok(())
 }
 
-fn checked_target(words: &[u32], index: usize, delta: i64) -> Result<usize, SfiVerifyError> {
+fn checked_target(words: &[u32], index: usize, word: u32, delta: i64) -> Result<usize, SfiVerifyError> {
     let target = branch_target(index, delta)
         .ok_or(SfiVerifyError::BlobTooLarge { len: words.len() })?;
     if let Ok(tgt) = usize::try_from(target) {
@@ -1049,21 +1053,22 @@ fn checked_target(words: &[u32], index: usize, delta: i64) -> Result<usize, SfiV
             return Ok(tgt);
         }
     }
-    Err(SfiVerifyError::BranchOutOfBounds { index, word: words[index], target })
+    Err(SfiVerifyError::BranchOutOfBounds { index, word, target })
 }
 
 struct MeteredBlock {
     start: usize,
+    word: u32,
     charged: usize,
     actual: usize,
 }
 
 impl MeteredBlock {
-    fn check_cost(&self, words: &[u32]) -> Result<(), SfiVerifyError> {
+    fn check_cost(&self) -> Result<(), SfiVerifyError> {
         if self.actual != self.charged {
             return Err(SfiVerifyError::WrongFuelCharge {
                 index: self.start,
-                word: words[self.start],
+                word: self.word,
                 charged: self.charged,
                 actual: self.actual,
             });
@@ -1082,6 +1087,7 @@ impl MeteredScan {
         &mut self,
         words: &[u32],
         i: usize,
+        word: u32,
         inst: ArmInst,
         cost: Option<u16>,
         target: Option<usize>,
@@ -1089,7 +1095,6 @@ impl MeteredScan {
         if i < self.entry {
             return Ok(());
         }
-        let word = words[i];
         if let Some(cost) = cost {
             if let Some(block) = &mut self.block {
                 if i.checked_sub(2).is_some_and(|prev| fuel_check_cost(words, prev, true).is_some()) {
@@ -1099,10 +1104,11 @@ impl MeteredScan {
                 }
             }
             if let Some(block) = &self.block {
-                block.check_cost(words)?;
+                block.check_cost()?;
             }
             self.block = Some(MeteredBlock {
                 start: i,
+                word,
                 charged: usize::from(cost),
                 actual: if i == self.entry { self.entry } else { 0 },
             });
@@ -1123,13 +1129,13 @@ impl MeteredScan {
         // Every tenant transfer, including narrow and immediate forms, costs one instruction.
         block.actual += 1;
         if block.actual > block.charged {
-            return block.check_cost(words);
+            return block.check_cost();
         }
 
         if let Some(target) = target {
             // The SLH branch can only leave the prepaid block by trapping. Its fallthrough
             // consumes the comparison flags, so no fuel guard may intervene before CSEL.
-            if words[target] == SFI_BOUNDS_BRK && is_slh_tenant_mem_at(words, i + 3) {
+            if words.get(target) == Some(&SFI_BOUNDS_BRK) && is_slh_tenant_mem_at(words, i + 3) {
                 return Ok(());
             }
             let continuation = target.checked_sub(2)
@@ -1148,7 +1154,7 @@ impl MeteredScan {
             return Err(SfiVerifyError::MissingFuelCharge { index, word: words.get(index).copied().unwrap_or(0) });
         }
         if target.is_some() || matches!(inst, ArmInst::Ret { .. } | ArmInst::Brk | ArmInst::Blr { .. }) {
-            block.check_cost(words)?;
+            block.check_cost()?;
             self.block = None;
         }
         Ok(())
@@ -1191,9 +1197,7 @@ fn verify_blob(
     policy: SfiVerifyPolicy,
     instruction_metered: bool,
 ) -> Result<VerifiedAarch64Blob<'_>, SfiVerifyError> {
-    if words.is_empty() {
-        return Err(SfiVerifyError::EmptyBlob);
-    }
+    let &w0 = words.first().ok_or(SfiVerifyError::EmptyBlob)?;
     let Ok(len_u64) = u64::try_from(words.len()) else {
         return Err(SfiVerifyError::BlobTooLarge { len: words.len() });
     };
@@ -1205,13 +1209,11 @@ fn verify_blob(
     match policy {
         SfiVerifyPolicy::Basic | SfiVerifyPolicy::Uxtw4GiB | SfiVerifyPolicy::AndMaskPht => {}
         SfiVerifyPolicy::Slh => {
-            let w0 = words[0];
             if !matches!(decode(w0), Some(ArmInst::BtiC)) {
                 return Err(SfiVerifyError::MissingEntryBtiC { word: w0 });
             }
         }
         SfiVerifyPolicy::Strict => {
-            let w0 = words[0];
             if !matches!(decode(w0), Some(ArmInst::BtiC)) {
                 return Err(SfiVerifyError::MissingEntryBtiC { word: w0 });
             }
@@ -1279,7 +1281,7 @@ fn verify_blob(
                 .ok_or(SfiVerifyError::BlobTooLarge { len: words.len() })?;
         }
 
-        frame.check(words, i, inst, instruction_metered)?;
+        frame.check(words, i, w, inst, instruction_metered)?;
 
         // Pinned ABI register preservation check (`x23, x24, x25, x26, x30`).
         let writes = written_gprs(inst);
@@ -1344,7 +1346,7 @@ fn verify_blob(
 
         // Branch target bounds, guard-interior non-bypass, and backedge fuel metering.
         let target = if let Some(delta) = branch_delta(inst) {
-            let tgt = checked_target(words, i, delta)?;
+            let tgt = checked_target(words, i, w, delta)?;
             if tgt < frame.prologue_end || is_guard_interior(words, tgt, policy, instruction_metered) {
                 return Err(SfiVerifyError::BranchIntoGuardInterior { index: i, word: w, target: tgt });
             }
@@ -1362,17 +1364,19 @@ fn verify_blob(
             None
         };
         if let Some(metering) = &mut metering {
-            metering.check(words, i, inst, fuel_cost, target)?;
+            metering.check(words, i, w, inst, fuel_cost, target)?;
         }
     }
     if let Some(MeteredScan { block: Some(_), .. }) = metering {
         let index = words.len() - 1;
-        return Err(SfiVerifyError::UnterminatedMeteredBlock { index, word: words[index] });
+        let &word = words.last().ok_or(SfiVerifyError::EmptyBlob)?;
+        return Err(SfiVerifyError::UnterminatedMeteredBlock { index, word });
     }
 
     if frame.depth != frame.frame_bytes {
         let index = words.len() - 1;
-        return Err(SfiVerifyError::InvalidSpUpdate { index, word: words[index] });
+        let &word = words.last().ok_or(SfiVerifyError::EmptyBlob)?;
+        return Err(SfiVerifyError::InvalidSpUpdate { index, word });
     }
     if frame.frame_bytes > 0 {
         check_epilogue_targets(words)?;

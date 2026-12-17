@@ -1,6 +1,7 @@
 //! Windows' waits: `GetQueuedCompletionStatusEx` for the IOCP driver, `WaitForSingleObject`
 //! for one handle, and a sleep.
 
+use core::sync::atomic::{AtomicU32, AtomicU64};
 use std::{convert::Infallible, io, time::Duration};
 
 use blaze_sys::windows::{
@@ -136,12 +137,12 @@ pub(crate) fn wait_shared(
     }
     // SAFETY: `word` is an aligned 8-byte `AtomicU64` on little-endian Windows, so its low
     // 4 bytes form a valid aligned `AtomicU32` for `WaitOnAddress`.
-    let low = unsafe { &*core::ptr::from_ref(word).cast::<core::sync::atomic::AtomicU32>() };
+    let low = unsafe { &*(word as *const AtomicU64).cast::<AtomicU32>() };
     until(what, clock, Some(deadline), |left| {
         match blaze_sys::windows::park(low, expected, ms(left)) {
             Ok(blaze_sys::windows::ParkOutcome::Woken) => Ok(Once::Ready(())),
             Ok(blaze_sys::windows::ParkOutcome::TimedOut) => Ok(Once::TimedOut),
-            Err(win) => Err(io::Error::from_raw_os_error(win.code() as i32)),
+            Err(win) => Err(io::Error::from_raw_os_error(i32::from_ne_bytes(win.code().to_ne_bytes()))),
         }
     })
 }
@@ -156,6 +157,6 @@ pub(crate) fn wake_shared(word: &core::sync::atomic::AtomicU64) {
     }
     // SAFETY: `word` is an aligned 8-byte `AtomicU64` on little-endian Windows; its low 4
     // bytes are the exact address passed to `WaitOnAddress` in `wait_shared`.
-    let low = unsafe { &*core::ptr::from_ref(word).cast::<core::sync::atomic::AtomicU32>() };
+    let low = unsafe { &*(word as *const AtomicU64).cast::<AtomicU32>() };
     blaze_sys::windows::unpark_all(low);
 }

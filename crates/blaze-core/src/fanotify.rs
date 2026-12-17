@@ -239,20 +239,20 @@ impl<V: Copy> Dirs<V> {
         self.len
     }
 
-    fn key_of(&self, entry: &Entry<V>) -> &[u8] {
-        &self.strings.bytes(entry.span)[..entry.key as usize]
+    fn key_of(&self, entry: &Entry<V>) -> Option<&[u8]> {
+        self.strings.bytes(entry.span).get(..entry.key as usize)
     }
 
-    fn name_of(&self, entry: &Entry<V>) -> &str {
-        core::str::from_utf8(&self.strings.bytes(entry.span)[entry.key as usize..])
-            .expect("pushed as a str")
+    fn name_of(&self, entry: &Entry<V>) -> Option<&str> {
+        let name = self.strings.bytes(entry.span).get(entry.key as usize..)?;
+        core::str::from_utf8(name).ok()
     }
 
     fn find(&self, key: &[u8]) -> Option<u32> {
         let mut at = *self.heads.get(&hash(key))?;
         while at != NONE {
-            let entry = &self.entries[at as usize];
-            if self.key_of(entry) == key {
+            let entry = self.entries.get(at as usize)?;
+            if self.key_of(entry)? == key {
                 return Some(at);
             }
             at = entry.next;
@@ -261,17 +261,22 @@ impl<V: Copy> Dirs<V> {
     }
 
     fn get(&self, key: &[u8]) -> Option<(V, &str)> {
-        let entry = &self.entries[self.find(key)? as usize];
-        Some((entry.value, self.name_of(entry)))
+        let entry = self.entries.get(self.find(key)? as usize)?;
+        Some((entry.value, self.name_of(entry)?))
     }
 
     /// `key` kept with `value` and `name`, in place of what it had.
     fn insert(&mut self, key: &[u8], value: V, name: &str) -> io::Result<()> {
+        if key.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid fanotify key"));
+        }
         let key_len = u32::try_from(key.len()).map_err(io::Error::other)?;
         let bytes = key.len().checked_add(name.len()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "fanotify key and path too long")
         })?;
-        self.remove(key);
+        if !self.remove(key) {
+            return Err(io::Error::other("invalid fanotify directory chain"));
+        }
         if self.strings.wasteful() {
             self.squeeze();
         }
@@ -281,45 +286,53 @@ impl<V: Copy> Dirs<V> {
         self.strings.reserve(bytes)?;
         let span = self.strings.push(key);
         let span = Span::joined(span, self.strings.push(name.as_bytes()));
-        let entry = Entry { span, key: key_len, next: NONE, value };
+        let hash = hash(key);
+        let head = self.heads.entry(hash).or_insert(NONE);
+        let entry = Entry { span, key: key_len, next: *head, value };
         let at = match self.free {
             NONE => self.entries.push_id(entry),
             at => {
-                self.free = self.entries[at as usize].next;
-                self.entries[at as usize] = entry;
+                let slot = self.entries.get_mut(at as usize)
+                    .ok_or_else(|| io::Error::other("invalid free directory slot"))?;
+                self.free = slot.next;
+                *slot = entry;
                 at
             }
         };
-        let head = self.heads.entry(hash(key)).or_insert(NONE);
-        self.entries[at as usize].next = *head;
         *head = at;
         self.len += 1;
         Ok(())
     }
 
-    fn remove(&mut self, key: &[u8]) {
+    /// Remove the key if present. False signals a corrupted chain.
+    fn remove(&mut self, key: &[u8]) -> bool {
         let hash = hash(key);
-        let Some(&first) = self.heads.get(&hash) else { return };
+        let Some(&first) = self.heads.get(&hash) else { return true };
         let (mut before, mut at) = (NONE, first);
         while at != NONE {
-            let entry = &self.entries[at as usize];
+            let Some(entry) = self.entries.get(at as usize) else { return false };
+            let Some(stored) = self.key_of(entry) else { return false };
             let next = entry.next;
-            if self.key_of(entry) != key {
+            if stored != key {
                 (before, at) = (at, next);
                 continue;
             }
             match (before, next) {
                 (NONE, NONE) => _ = self.heads.remove(&hash),
                 (NONE, next) => _ = self.heads.insert(hash, next),
-                (before, next) => self.entries[before as usize].next = next,
+                (before, next) => {
+                    let Some(prior) = self.entries.get_mut(before as usize) else { return false };
+                    prior.next = next;
+                }
             }
-            let span = core::mem::take(&mut self.entries[at as usize].span);
-            self.strings.free(span);
-            self.entries[at as usize].next = self.free;
+            let Some(entry) = self.entries.get_mut(at as usize) else { return false };
+            self.strings.free(core::mem::take(&mut entry.span));
+            entry.next = self.free;
             self.free = at;
             self.len -= 1;
-            return;
+            break;
         }
+        true
     }
 
     fn clear(&mut self) {
@@ -476,7 +489,7 @@ impl Fanotify {
         // Each directory above it, to the root, by path: no descriptor, two calls each.
         let mut above = dir.as_str();
         while !above.is_empty() {
-            above = above.rfind('/').map_or("", |at| &above[..at]);
+            above = above.rsplit_once('/').map_or("", |(parent, _)| parent);
             point.clear();
             join(point, root.as_os_str().as_bytes(), above.as_bytes());
             let c = c_path(path, point)?;
@@ -646,14 +659,15 @@ impl Fanotify {
         rel: &mut String,
     ) -> io::Result<Kind> {
         let Room { root, dir, mounts, known, link, .. } = &mut self.room;
-        let Some(mount) = mounts.iter().find(|it| it.fsid[..] == *fsid) else {
+        let Some(mount) = mounts.iter().find(|it| it.fsid.as_slice() == fsid) else {
             return Ok(Kind::Outside);
         };
         let found =
             open_by_handle(mount.fd.as_raw_fd(), kind, handle).and_then(|fd| path_of(&fd, link));
         match found {
             Ok(len) => {
-                let Ok(under) = Path::new(OsStr::from_bytes(&link[..len])).strip_prefix(&*root)
+                let path = link.get(..len).ok_or_else(|| io::Error::other("invalid readlink length"))?;
+                let Ok(under) = Path::new(OsStr::from_bytes(path)).strip_prefix(&*root)
                 else {
                     return Ok(Kind::Outside);
                 };
@@ -758,7 +772,7 @@ fn c_path<'a, A: Allocator>(into: &'a mut Vec<u8, A>, bytes: &[u8]) -> io::Resul
     into.clear();
     into.extend_from_slice(bytes);
     into.push(0);
-    CStr::from_bytes_with_nul(&into[..]).map_err(|_| {
+    CStr::from_bytes_with_nul(into.as_slice()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{}: a path with a NUL in it", String::from_utf8_lossy(bytes)),
@@ -786,7 +800,8 @@ fn read_mountinfo<A: Allocator>(into: &mut Vec<u8, A>) -> io::Result<u32> {
             into.resize((2 * into.len()).clamp(16 << 10, MOUNTINFO), 0);
         }
         calls += 1;
-        match file.read(&mut into[len..]) {
+        let tail = into.get_mut(len..).ok_or_else(|| io::Error::other("invalid mountinfo length"))?;
+        match file.read(tail) {
             Ok(0) => break,
             Ok(n) => len += n,
             // A signal before any byte was read: the read is asked again, as `read(2)` says.
@@ -820,7 +835,7 @@ fn mount_points<A: Allocator>(
         };
         point.clear();
         let mut at = 0;
-        while at < field.len() {
+        while let Some(&first) = field.get(at) {
             let escape = match field.get(at..at + 4) {
                 Some(&[b'\\', a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7']) => {
                     Some((a - b'0') << 6 | (b - b'0') << 3 | (c - b'0'))
@@ -833,21 +848,22 @@ fn mount_points<A: Allocator>(
                     at += 4;
                 }
                 None => {
-                    point.push(field[at]);
+                    point.push(first);
                     at += 1;
                 }
             }
         }
-        each(&point[..])?;
+        each(point.as_slice())?;
     }
     Ok(())
 }
 
 /// Whether `path` is under `dir` (both absolute, as bytes): `dir` then a `/` and more.
 fn is_under_bytes(path: &[u8], dir: &[u8]) -> bool {
-    match dir {
-        b"/" => path.len() > 1 && path[0] == b'/',
-        _ => path.strip_prefix(dir).is_some_and(|rest| rest.first() == Some(&b'/')),
+    if dir == b"/" {
+        path.len() > 1 && path.starts_with(b"/")
+    } else {
+        path.strip_prefix(dir).is_some_and(|rest| rest.starts_with(b"/"))
     }
 }
 
@@ -882,13 +898,12 @@ fn parse<'a>(bytes: &'a [u8], mut each: impl FnMut(u64, Record<'a>)) -> bool {
     let mut lost = false;
     let mut remaining = bytes;
     while !remaining.is_empty() {
-        let Some(head) = remaining.get(..METADATA) else { return true };
-        let len = u32::from_ne_bytes([head[0], head[1], head[2], head[3]]);
-        let Ok(len) = usize::try_from(len) else { return true };
-        let metadata_len = usize::from(u16::from_ne_bytes([head[6], head[7]]));
-        let mask = u64::from_ne_bytes([
-            head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
-        ]);
+        let Some(&[a, b, c, d, _, _, lo, hi, m0, m1, m2, m3, m4, m5, m6, m7, ..]) =
+            remaining.get(..METADATA)
+        else { return true };
+        let Ok(len) = usize::try_from(u32::from_ne_bytes([a, b, c, d])) else { return true };
+        let metadata_len = usize::from(u16::from_ne_bytes([lo, hi]));
+        let mask = u64::from_ne_bytes([m0, m1, m2, m3, m4, m5, m6, m7]);
         if metadata_len < METADATA || metadata_len > len || len > remaining.len() {
             return true;
         }
@@ -899,7 +914,7 @@ fn parse<'a>(bytes: &'a [u8], mut each: impl FnMut(u64, Record<'a>)) -> bool {
             continue;
         }
         let mut record = None;
-        let mut info = &event[metadata_len..];
+        let Some(mut info) = event.get(metadata_len..) else { return true };
         while !info.is_empty() {
             let Some(&[kind, _, lo, hi]) = info.get(..4) else { return true };
             let size = usize::from(u16::from_ne_bytes([lo, hi]));
@@ -926,17 +941,17 @@ fn parse<'a>(bytes: &'a [u8], mut each: impl FnMut(u64, Record<'a>)) -> bool {
 /// `struct file_handle`, and of a named record the name, NUL-terminated.
 fn fid(body: &[u8], named: bool) -> Option<Record<'_>> {
     let head = body.get(..16)?;
-    let fsid = &head[..8];
-    let size = u32::from_ne_bytes([head[8], head[9], head[10], head[11]]);
+    let fsid = head.get(..8)?;
+    let size = u32::from_ne_bytes(head.get(8..12)?.try_into().ok()?);
     let size = usize::try_from(size).ok()?;
     if size > MAX_HANDLE || size > body.len() - head.len() {
         return None;
     }
-    let kind = i32::from_ne_bytes([head[12], head[13], head[14], head[15]]);
+    let kind = i32::from_ne_bytes(head.get(12..)?.try_into().ok()?);
     let (key, rest) = body.split_at(head.len() + size);
-    let handle = &key[16..];
+    let handle = key.get(16..)?;
     let name = match named {
-        true => &rest[..rest.iter().position(|&it| it == 0)?],
+        true => rest.get(..rest.iter().position(|&it| it == 0)?)?,
         false => &[],
     };
     Some(Record { fsid, key, kind, handle, name })
@@ -950,23 +965,25 @@ struct Key {
 }
 
 impl Key {
-    #[expect(
-        blaze::narrowed_len,
-        reason = "`handle` is at most MAX_HANDLE (128) bytes: `Handle::bytes` slices to it and the \
-                  copy into the fixed KEY-byte array below would refuse more"
-    )]
     fn of(fsid: &[u8], kind: i32, handle: &[u8]) -> Key {
+        // An empty key can never be a record. Dirs::insert rejects it.
         let mut key = Key { bytes: [0; KEY], len: 0 };
-        let size = u32::try_from(handle.len()).expect("a handle of at most MAX_HANDLE bytes");
-        for part in [fsid, &size.to_ne_bytes()[..], &kind.to_ne_bytes()[..], handle] {
-            key.bytes[key.len..key.len + part.len()].copy_from_slice(part);
-            key.len += part.len();
+        let Ok(size) = u32::try_from(handle.len()) else { return key };
+        if fsid.len() != 8 || handle.len() > MAX_HANDLE {
+            return key;
         }
+        let mut dest = key.bytes.as_mut_slice();
+        for part in [fsid, size.to_ne_bytes().as_slice(), kind.to_ne_bytes().as_slice(), handle] {
+            if dest.write_all(part).is_err() {
+                return key;
+            }
+        }
+        key.len = KEY - dest.len();
         key
     }
 
     fn bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        self.bytes.get(..self.len).unwrap_or_default()
     }
 }
 
@@ -985,11 +1002,10 @@ fn fsid_at(path: &CStr) -> io::Result<[u8; 8]> {
 }
 
 fn fsid_of(stat: &linux::Statfs) -> [u8; 8] {
-    let words = stat.fsid;
-    let mut fsid = [0; 8];
-    fsid[..4].copy_from_slice(&words[0].to_ne_bytes());
-    fsid[4..].copy_from_slice(&words[1].to_ne_bytes());
-    fsid
+    let [first, second] = stat.fsid;
+    let [a, b, c, d] = first.to_ne_bytes();
+    let [e, f, g, h] = second.to_ne_bytes();
+    [a, b, c, d, e, f, g, h]
 }
 
 /// The handle of the directory open as `fd`, on the stack.
@@ -1029,7 +1045,7 @@ fn open_by_handle(mount: RawFd, kind: i32, bytes: &[u8]) -> io::Result<OwnedFd> 
 /// its bytes; `ESTALE` for one removed since.
 fn path_of(fd: &OwnedFd, link: &mut Vec<u8>) -> io::Result<usize> {
     let mut proc = [0u8; 32];
-    write!(&mut proc[..], "/proc/self/fd/{}\0", fd.as_raw_fd())?;
+    write!(proc.as_mut_slice(), "/proc/self/fd/{}\0", fd.as_raw_fd())?;
     let proc = CStr::from_bytes_until_nul(&proc).map_err(io::Error::other)?;
     if link.len() < PATH_MAX as usize {
         link.resize(PATH_MAX as usize, 0);
@@ -1050,7 +1066,7 @@ fn canonical(root: &Path, into: &mut PathBuf) -> io::Result<()> {
     blaze_mem::scratch::with_bytes(|c| {
         c.extend_from_slice(root.as_os_str().as_bytes());
         c.push(0);
-        let c = CStr::from_bytes_with_nul(&c[..])
+        let c = CStr::from_bytes_with_nul(c.as_slice())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
         let bytes = realpath_into(SysPath::new(c), &mut resolved)
             .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;

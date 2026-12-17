@@ -29,6 +29,14 @@
         "crates/blaze-ifc/src/taint.rs",
         "crates/blaze-ifc/src/tenant.rs"
       ]
+    },
+    {
+      "lane": "H312",
+      "summary": "Safe-by-default checked response slicing and invariant tenant-brand proofs in tenant.rs.",
+      "mechanism": "Replaced unchecked response slicing and redundant runtime assertions in tenant.rs with checked slicing and invariant tenant-brand proofs. Zero Stage-0 traps found. Static review only; no builds, checks, or tests ran.",
+      "files": [
+        "crates/blaze-ifc/src/tenant.rs"
+      ]
     }
   ],
   "open": [],
@@ -42,6 +50,7 @@
     "Cross-crate tuple audit in H76 (#3932) confirmed clean crate boundaries with zero P0/P1 mismatches and zero BrandedAlloc::new usage.",
     "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, synced in #3932).",
     "H240 static audit of all six source files found no signature mismatches against origin/main in blaze-blake3 hashing and XOF, blaze-pqc constant-time operations, AEAD and X-Wing, or blaze-sfi-verify policies, proof tokens and constants. No listed Stage-0 methods, let-chains, precise captures or allow attributes were present. No source changes, builds or tests.",
-    "H274. Reviewed all source and inline test code for the listed Stage-0 operations. No replacements or source changes. Static review only. No builds, checks or tests ran."
+    "H274. Reviewed all source and inline test code for the listed Stage-0 operations. No replacements or source changes. Static review only. No builds, checks or tests ran.",
+    "H312 safe-by-default audit hardened tenant.rs with zero Stage-0 traps (static review only)."
   ]
 }

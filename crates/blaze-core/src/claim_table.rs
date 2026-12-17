@@ -118,6 +118,7 @@ pub struct Claim<'t, A: Allocator> {
 /// A claim's slot and its abandonment path.
 struct Owned<'t, A: Allocator> {
     table: &'t ClaimTable<A>,
+    slot: &'t Slot,
     at: At,
     me: TaskId,
     /// Whether the slot is still this value's to end: cleared by the publish.
@@ -130,7 +131,7 @@ impl<A: Allocator> Drop for Owned<'_, A> {
             return;
         }
         // An unwind past the claim: published as abandoned, its waiters kept as orphans.
-        let slot = &self.table.slots[self.at.0 as usize];
+        let slot = self.slot;
         let head = self.table.close(slot, state(DONE, 0) | ABANDONED);
         if is_waiter(head) {
             slot.orphans.store(head, SeqCst);
@@ -155,9 +156,9 @@ impl<'t, A: Allocator> Claim<'t, A> {
     pub fn publish(self, value: u32) -> Woken<'t, A> {
         let Claim { mut owned } = self;
         owned.armed = false;
-        let slot = &owned.table.slots[owned.at.0 as usize];
+        let slot = owned.slot;
         let head = owned.table.close(slot, state(DONE, value));
-        Woken { rest: Rest { table: owned.table, at: Some(owned.at), next: head, scan: None } }
+        Woken { rest: Rest { table: owned.table, slot: Some(slot), next: head, scan: None } }
     }
 }
 
@@ -247,7 +248,7 @@ const fn tag_of(word: u64) -> u64 {
 }
 
 const fn low_of(word: u64) -> u32 {
-    word as u32
+    (word & u32::MAX as u64) as u32
 }
 
 const fn abandoned(word: u64) -> bool {
@@ -337,7 +338,7 @@ impl<A: Allocator> ClaimTable<A> {
     }
 
     fn task(&self, task: TaskId) -> Result<&TaskRow, ClaimError> {
-        self.tasks.get(task.0 as usize).ok_or(ClaimError::NoSuchTask { task, tasks: self.tasks.len() as u32 })
+        self.tasks.get(task.0 as usize).ok_or(ClaimError::NoSuchTask { task, tasks: u32::try_from(self.tasks.len()).unwrap_or(u32::MAX) })
     }
 
     fn slot(&self, at: At) -> Result<&Slot, ClaimError> {
@@ -351,10 +352,11 @@ impl<A: Allocator> ClaimTable<A> {
     /// The key's slot for `me`: taken if the key is new (`Mine`), else how it stands.
     pub fn claim(&self, key: Key, me: TaskId) -> Result<Claimed<'_, A>, ClaimError> {
         self.task(me)?;
-        let start = key.0[0] as u32 & self.mask;
+        let [first, ..] = key.0;
+        let start = low_of(first) & self.mask;
         for probe in 0..self.capacity() {
             let at = At(start.wrapping_add(probe) & self.mask);
-            let slot = &self.slots[at.0 as usize];
+            let slot = self.slot(at)?;
             let mut spins = 0;
             loop {
                 let word = slot.state.load(SeqCst);
@@ -377,7 +379,7 @@ impl<A: Allocator> ClaimTable<A> {
                             word.store(value, SeqCst);
                         }
                         slot.state.store(state(CLAIMED, me.0), SeqCst);
-                        return Ok(Claimed::Mine(Claim { owned: Owned { table: self, at, me, armed: true } }));
+                        return Ok(Claimed::Mine(Claim { owned: Owned { table: self, slot, at, me, armed: true } }));
                     }
                     RESERVING => {
                         spins += 1;
@@ -421,7 +423,7 @@ impl<A: Allocator> ClaimTable<A> {
             if edge == 0 {
                 return false;
             }
-            cur = At((edge - 1) as u32);
+            cur = At(low_of(edge - 1));
         }
         false
     }
@@ -483,7 +485,7 @@ impl<A: Allocator> ClaimTable<A> {
     /// (their re-claim finds [`Claimed::Abandoned`] or the published value). One pass over the
     /// slots.
     pub fn orphans(&self) -> Woken<'_, A> {
-        Woken { rest: Rest { table: self, at: None, next: NO_WAITER, scan: Some(0) } }
+        Woken { rest: Rest { table: self, slot: None, next: NO_WAITER, scan: Some(0) } }
     }
 
     /// The owners met walking from slot `at` (owner, its edge, ...), at most one per task row:
@@ -507,7 +509,7 @@ pub struct Woken<'t, A: Allocator> {
 struct Rest<'t, A: Allocator> {
     table: &'t ClaimTable<A>,
     /// The slot whose stack `next` is on.
-    at: Option<At>,
+    slot: Option<&'t Slot>,
     next: u64,
     /// For the orphans' take: the next slot to look at.
     scan: Option<u32>,
@@ -517,7 +519,7 @@ impl<A: Allocator> Rest<'_, A> {
     fn step(&mut self) -> Option<TaskId> {
         loop {
             if is_waiter(self.next) {
-                let task = TaskId((self.next - 1) as u32);
+                let task = TaskId(low_of(self.next - 1));
                 let row = self.table.tasks.get(task.0 as usize)?;
                 self.next = row.next.load(SeqCst);
                 row.waiting_on.store(0, SeqCst);
@@ -525,11 +527,12 @@ impl<A: Allocator> Rest<'_, A> {
             }
             let from = self.scan?;
             let found = (from..self.table.capacity()).find_map(|i| {
-                let head = self.table.slots[i as usize].orphans.swap(NO_WAITER, SeqCst);
-                is_waiter(head).then_some((i, head))
+                let slot = self.table.slots.get(i as usize)?;
+                let head = slot.orphans.swap(NO_WAITER, SeqCst);
+                is_waiter(head).then_some((i, slot, head))
             });
-            let (i, head) = found?;
-            self.at = Some(At(i));
+            let (i, slot, head) = found?;
+            self.slot = Some(slot);
             self.next = head;
             self.scan = Some(i + 1);
         }
@@ -539,8 +542,8 @@ impl<A: Allocator> Rest<'_, A> {
 impl<A: Allocator> Drop for Rest<'_, A> {
     fn drop(&mut self) {
         // An unwind before every task was handed out: the rest stays on its slot.
-        if let (true, Some(at)) = (is_waiter(self.next), self.at) {
-            self.table.slots[at.0 as usize].orphans.store(self.next, SeqCst);
+        if let (true, Some(slot)) = (is_waiter(self.next), self.slot) {
+            slot.orphans.store(self.next, SeqCst);
         }
     }
 }
@@ -578,7 +581,7 @@ impl<A: Allocator> Iterator for Chain<'_, A> {
         let owner = TaskId(low_of(word));
         let edge = self.table.tasks.get(owner.0 as usize)?.waiting_on.load(SeqCst);
         if edge != 0 {
-            self.cur = Some(At((edge - 1) as u32));
+            self.cur = Some(At(low_of(edge - 1)));
         }
         Some((at, owner))
     }

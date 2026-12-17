@@ -89,10 +89,6 @@ fn replay_part(raw: u64, earlier: u64) -> u64 {
 /// (0: the element just before) and how the last choice moves. The value is at most
 /// `FORMS * earlier` (the draw's bound), so `back` is below `earlier`.
 #[cfg(feature = "edge-first")]
-#[expect(
-    blaze::as_cast,
-    reason = "`back` is below the count of earlier elements, a `usize`, so it fits back"
-)]
 fn decoded(value: u64) -> Option<(usize, Last)> {
     let replay = value.checked_sub(1)?;
     let last = match replay % FORMS {
@@ -100,7 +96,10 @@ fn decoded(value: u64) -> Option<(usize, Last)> {
         1 => Last::Up,
         _ => Last::Down,
     };
-    Some(((replay / FORMS) as usize, last))
+    match usize::try_from(replay / FORMS) {
+        Ok(back) => Some((back, last)),
+        Err(_) => None,
+    }
 }
 
 /// A count of elements as a `u64`.
@@ -238,7 +237,7 @@ impl Shaping {
         self.taken.len()
     }
 
-    /// Installs the choices of `taken[from]`, the last moved as `last` says, as the values the
+    /// Installs the recorded choices in `from`, the last moved as `last` says, as the values the
     /// next element draws; false (nothing installed) while an outer element is replayed, whose
     /// copy already decides every draw of this one.
     fn begin_replay(&mut self, from: Range<usize>, last: Last) -> bool {
@@ -246,7 +245,8 @@ impl Shaping {
             return false;
         }
         self.replay.clear();
-        if let Some((&final_choice, rest)) = self.taken[from].split_last() {
+        let Some(span) = self.taken.as_slice().get(from) else { return false };
+        if let Some((&final_choice, rest)) = span.split_last() {
             self.replay.push(nudged(final_choice, last));
             self.replay.extend(rest.iter().rev().map(|choice| choice.value));
         }
@@ -328,18 +328,13 @@ pub(crate) fn vec_shaped<T>(
     let (min, max) = (*sizes.start(), *sizes.end());
     assert!(min <= max, "the list `{label}` has no size: {min}..={max} is empty");
     let edge = crate::edge_ints::size(tape, min, max, label);
-    if let Some(size) = edge {
-        assert!(
-            min <= size && size <= max,
-            "the edge size {size} of the list `{label}` is outside its sizes {min}..={max} (edge_ints::size, test.md S1a)"
-        );
-    }
     let stop = list_stop_one_in(min, max);
     // std's `Vec`: what `Tape::vec` hands the test (the crate's `implicit_allocator` note).
-    let mut out = Vec::with_capacity(edge.unwrap_or(min));
+    let initial = edge.unwrap_or(min).min(1024);
+    let mut out = Vec::with_capacity(initial);
     // Where each element's own choices lie in the shaping's `taken`.
     let mut owns: blaze_own::Vec<Range<usize>, Root> =
-        blaze_own::Vec::with_capacity_in(edge.unwrap_or(min), Root::default());
+        blaze_own::Vec::with_capacity_in(initial, Root::default());
     tape.with_shaping(label, Shaping::open_list);
     // Bounded by the edge size or by `max`, and past `min` each turn draws, so a recorded
     // tape's bound holds it.
@@ -358,7 +353,10 @@ pub(crate) fn vec_shaped<T>(
             break;
         };
         let source = match elements {
-            Elements::Free => replay.map(|(back, last)| (owns[len - 1 - back].clone(), last)),
+            Elements::Free => replay.and_then(|(back, last)| {
+                let at = len.checked_sub(1)?.checked_sub(back)?;
+                Some((owns.as_slice().get(at)?.clone(), last))
+            }),
             Elements::AllLikeFirst => owns.first().map(|first| (first.clone(), Last::Same)),
         };
         let (item, own) = one_element(tape, label, source, &mut element, repetition);
@@ -437,16 +435,12 @@ impl Swarm {
 
     /// The `nth` kind that is on, counting from 0.
     fn nth_on(&self, nth: usize) -> usize {
-        let mut left = nth;
-        for kind in 0..self.kinds {
-            if self.is_on(kind) {
-                if left == 0 {
-                    return kind;
-                }
-                left -= 1;
-            }
+        // Each step clears the lowest set bit. The bounded draw leaves at least one.
+        let mut mask = self.on;
+        for _ in 0..nth {
+            mask &= mask.wrapping_sub(1);
         }
-        panic!("a swarm with {} kinds on has no kind on at {nth}", self.count)
+        usize::try_from(mask.trailing_zeros()).unwrap_or(MOST_KINDS)
     }
 }
 

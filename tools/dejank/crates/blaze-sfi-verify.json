@@ -32,6 +32,14 @@
       "files": [
         "crates/blaze-sfi-verify/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H312",
+      "summary": "Safe-by-default checked instruction decoding, branch-target arithmetic, and checkpoint range validation.",
+      "mechanism": "Replaced unchecked instruction/slice indexing and narrowing conversions in lib.rs with checked_target, checked checkpoint bounds, and explicit error propagation. Zero Stage-0 traps found. Static review only; no builds, checks, or tests ran.",
+      "files": [
+        "crates/blaze-sfi-verify/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -44,6 +52,7 @@
     "H198 verified bit-for-bit parity of all 52 constants in constants_gen.rs against lean/BlazeAarch64/ExportConstants.lean and audited decode, FrameScan, MeteredScan, is_guard_interior, written_gprs, and policy checks in lib.rs against Armv8Isa.lean and BinaryVerifier.lean: fail-closed rejection of SVC/HVC/SMC/BRK/MSR/MRS/BR/BL/non-LR RET/unguarded BLR/atomics/pre-post writebacks and pinned ABI register writes verified with zero soundness gaps and full Stage-0/no_std/#![forbid(unsafe_code)] compliance.",
     "H100 formal-parity audit aligned Basic, Slh, and Strict bit-for-bit with lean/BlazeAarch64/BinaryVerifier.lean by rejecting unmodeled LDUR/STUR on SP across all five policies, enforcing checked arithmetic on proof counters and metered charges, and removing Stage-0 mblaze let-chains.",
     "Uxtw4GiB ([x26, wN, uxtw] + [x26, #0..=255] LDUR/STUR) and narrow AndMaskPht ([x26, xN] LSL guarded by and x25) remain explicitly scoped to those two non-default policies to preserve blaze-emit SFI test compatibility until Armv8Isa.lean models those addressing modes.",
-    "H274. Reviewed metering, fuel accumulation and instruction bounds. No listed Stage-0 calls or source changes. Static review only. No builds, checks or tests ran."
+    "H274. Reviewed metering, fuel accumulation and instruction bounds. No listed Stage-0 calls or source changes. Static review only. No builds, checks or tests ran.",
+    "H312 safe-by-default audit eliminated unchecked indexing and narrowing casts in lib.rs with zero Stage-0 traps (static review only)."
   ]
 }

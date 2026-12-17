@@ -124,11 +124,12 @@ impl TrapCode {
 
 // Reject duplicate or out-of-order assignments even in builds without tests.
 const _: () = {
-    let known = TrapCode::ALL_KNOWN;
-    let mut i = 1;
-    while i < known.len() {
-        assert!(known[i - 1].code() < known[i].code());
-        i += 1;
+    let mut known: &[TrapCode] = &TrapCode::ALL_KNOWN;
+    while let [first, rest @ ..] = known {
+        if let [second, ..] = rest {
+            assert!(first.code() < second.code());
+        }
+        known = rest;
     }
 };
 
@@ -201,7 +202,7 @@ impl FaultLine {
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        self.bytes.get(..self.len).unwrap_or(&self.bytes)
     }
 
     fn put(&mut self, text: &[u8]) {
@@ -283,11 +284,11 @@ pub fn format_fault_line(line: &mut FaultLine, ctx: &FaultContext) {
     let count = ctx.frame_count.min(MAX_FAULT_FRAMES);
     if count > 0 {
         line.put(b" frames=[");
-        for i in 0..count {
+        for (i, &frame) in ctx.frames.iter().take(count).enumerate() {
             if i > 0 {
                 line.put(b", ");
             }
-            line.put_hex_u64(ctx.frames[i]);
+            line.put_hex_u64(frame);
         }
         line.put(b"]");
     }
@@ -311,7 +312,7 @@ pub fn walk_fault_frames(
     let mut cur = fp;
     let mut last: Option<u64> = None;
     let mut n = 0usize;
-    while n < MAX_FAULT_FRAMES {
+    for frame in &mut frames {
         if cur == 0 || (cur & align_mask) != 0 {
             break;
         }
@@ -328,7 +329,7 @@ pub fn walk_fault_frames(
         if ret == 0 {
             break;
         }
-        frames[n] = ret;
+        *frame = ret;
         n += 1;
         last = Some(cur);
         cur = next;
@@ -420,7 +421,7 @@ mod native {
                 pc: ss.__pc,
                 lr: ss.__lr,
                 sp: ss.__sp,
-                x0: ss.__x[0],
+                x0: ss.__x.first().copied().unwrap_or(0),
                 fp: ss.__fp,
             }
         }
@@ -430,10 +431,10 @@ mod native {
             let mc = unsafe { &(*ctx.cast::<sig::ucontext_t>()).uc_mcontext };
             RegSnapshot {
                 pc: mc.pc,
-                lr: mc.regs[30],
+                lr: mc.regs.get(30).copied().unwrap_or(0),
                 sp: mc.sp,
-                x0: mc.regs[0],
-                fp: mc.regs[29],
+                x0: mc.regs.get(0).copied().unwrap_or(0),
+                fp: mc.regs.get(29).copied().unwrap_or(0),
             }
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -442,7 +443,7 @@ mod native {
             let mc = unsafe { &(*ctx.cast::<sig::ucontext_t>()).uc_mcontext };
             // `gregs` indices per arch/x86/include/uapi/asm/sigcontext.h:
             // REG_RBP = 10, REG_RAX = 13, REG_RSP = 15, REG_RIP = 16.
-            let reg = |idx: usize| mc.gregs.get(idx).copied().map_or(0, |value| value as u64);
+            let reg = |idx: usize| mc.gregs.get(idx).copied().map_or(0, |value| u64::from_ne_bytes(value.to_ne_bytes()));
             RegSnapshot {
                 pc: reg(16),
                 lr: 0,

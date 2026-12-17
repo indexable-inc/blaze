@@ -5,7 +5,13 @@
 
 use core::{fmt, panic::Location, sync::atomic::AtomicU64 as Id};
 
-use crate::rt::{self, Kind, Op, Runtime, locks::Found};
+use crate::rt::{self, At, Kind, Op, Runtime, locks::Found};
+
+enum Init {
+    Native,
+    Done,
+    Run,
+}
 
 pub struct OnceLock<T> {
     id: Id,
@@ -22,7 +28,7 @@ impl<T> OnceLock<T> {
     }
 
     fn done(&self) -> &T {
-        self.cell.get().expect("blaze-check: a once cell the model says is done holds a value")
+        self.cell.get().unwrap_or_else(|| rt::stop("completed once cell is empty".into()))
     }
 
     #[track_caller]
@@ -33,7 +39,7 @@ impl<T> OnceLock<T> {
             |rt| Ok(Op { obj: self.object(rt), kind: Kind::Read }),
             |rt| {
                 let obj = self.object(rt);
-                Ok(rt.once_look(obj, false))
+                rt.once_look(obj, false)
             },
         );
         match found {
@@ -50,20 +56,7 @@ impl<T> OnceLock<T> {
         self.cell.get_mut()
     }
 
-    #[track_caller]
-    pub fn set(&self, value: T) -> Result<(), T> {
-        let mut value = Some(value);
-        self.get_or_init(|| value.take().expect("an initializer runs once"));
-        match value {
-            None => Ok(()),
-            Some(value) => Err(value),
-        }
-    }
-
-    #[track_caller]
-    pub fn get_or_init<F: FnOnce() -> T>(&self, f: F) -> &T {
-        let at = Location::caller();
-        let mut f = Some(f);
+    fn begin(&self, at: At) -> Init {
         loop {
             let found = rt::op(
                 at,
@@ -75,43 +68,65 @@ impl<T> OnceLock<T> {
                 },
                 |rt| {
                     let obj = self.object(rt);
-                    Ok(rt.once_look(obj, true))
+                    rt.once_look(obj, true)
                 },
             );
             match found {
-                None => {
-                    let f = f.take().expect("an initializer runs once");
-                    return self.cell.get_or_init(f);
-                }
-                Some(Found::Done) => return self.done(),
-                Some(Found::Run) => {
-                    let f = f.take().expect("an initializer runs once");
-                    let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(f));
-                    // A concurrent get can still see an empty cell after the last
-                    // operation of the initializer and before publication.
-                    rt::op(
-                        at,
-                        "OnceLock::finish",
-                        |rt| Ok(Op { obj: self.object(rt), kind: Kind::Opaque }),
-                        |rt| {
-                            let obj = self.object(rt);
-                            rt.once_finish(obj, result.is_ok());
-                            Ok(())
-                        },
-                    )
-                    .expect("blaze-check: an initializer left its model");
-                    let value = match result {
-                        Ok(value) => value,
-                        Err(payload) => std::panic::resume_unwind(payload),
-                    };
-                    if self.cell.set(value).is_err() {
-                        panic!("blaze-check: a once cell was set while the model initialized it");
-                    }
-                    return self.done();
-                }
-                // Another thread initializes it: this one waited, and looks again.
+                None => return Init::Native,
+                Some(Found::Done) => return Init::Done,
+                Some(Found::Run) => return Init::Run,
+                // Another thread initializes it. Look again after the wait.
                 Some(Found::Empty) => {}
             }
+        }
+    }
+
+    fn finish(&self, at: At, result: std::thread::Result<T>) -> &T {
+        // A concurrent get can still see an empty cell after the last
+        // operation of the initializer and before publication.
+        let finished = rt::op(
+            at,
+            "OnceLock::finish",
+            |rt| Ok(Op { obj: self.object(rt), kind: Kind::Opaque }),
+            |rt| {
+                let obj = self.object(rt);
+                rt.once_finish(obj, result.is_ok());
+                Ok(())
+            },
+        );
+        if finished.is_none() {
+            rt::stop("an initializer left its model".into());
+        }
+        let value = match result {
+            Ok(value) => value,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        if self.cell.set(value).is_err() {
+            rt::stop("a once cell was set while the model initialized it".into());
+        }
+        self.done()
+    }
+
+    #[track_caller]
+    pub fn set(&self, value: T) -> Result<(), T> {
+        let at = Location::caller();
+        match self.begin(at) {
+            Init::Native => self.cell.set(value),
+            Init::Done => Err(value),
+            Init::Run => {
+                self.finish(at, Ok(value));
+                Ok(())
+            }
+        }
+    }
+
+    #[track_caller]
+    pub fn get_or_init<F: FnOnce() -> T>(&self, f: F) -> &T {
+        let at = Location::caller();
+        match self.begin(at) {
+            Init::Native => self.cell.get_or_init(f),
+            Init::Done => self.done(),
+            Init::Run => self.finish(at, std::panic::catch_unwind(core::panic::AssertUnwindSafe(f))),
         }
     }
 

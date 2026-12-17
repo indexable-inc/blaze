@@ -61,10 +61,19 @@ pub enum Ended {
 /// Installs, for this thread and those it starts, a seccomp filter that answers
 /// `io_uring_setup` with `ENOSYS` and allows every other call.
 ///
-/// # Panics
-///
-/// When the kernel refuses the filter.
+/// Ends the test subprocess with failure if the filter cannot be installed.
+#[allow(clippy::disallowed_methods, reason = "the test subprocess must not run unfiltered")]
 pub fn refuse_io_uring() {
+    if let Err(why) = install_filter() {
+        use std::io::Write as _;
+        _ = writeln!(std::io::stderr(), "failed: {why}");
+        std::process::exit(3);
+    }
+}
+
+fn install_filter() -> Result<(), String> {
+    let setup = u32::try_from(linux::nr::IO_URING_SETUP)
+        .map_err(|_| "io_uring_setup number exceeds the filter field".to_owned())?;
     let insn = |code, jt, jf, k| linux::SockFilter { code, jt, jf, k };
     let (load, jump, ret) = (
         net::BPF_LD | net::BPF_W | net::BPF_ABS,
@@ -74,32 +83,29 @@ pub fn refuse_io_uring() {
     let filter = [
         // The call's number, which is `io_uring_setup`'s or not.
         insn(load, 0, 0, 0),
-        insn(jump, 0, 1, linux::nr::IO_URING_SETUP as u32),
+        insn(jump, 0, 1, setup),
         insn(ret, 0, 0, net::SECCOMP_RET_ERRNO | u32::from(Errno::NoSys.raw())),
         insn(ret, 0, 0, net::SECCOMP_RET_ALLOW),
     ];
-    assert_eq!(linux::prctl(linux::Prctl::NoNewPrivs), Ok(()), "no_new_privs");
-    linux::seccomp_filter(&filter, linux::SeccompFlags::NONE).unwrap_or_else(|error| {
-        panic!("seccomp: {}", std::io::Error::from_raw_os_error(i32::from(error.raw())))
-    });
+    linux::prctl(linux::Prctl::NoNewPrivs).map_err(|error| format!("no_new_privs: {error:?}"))?;
+    linux::seccomp_filter(&filter, linux::SeccompFlags::NONE).map_err(|error| {
+        format!("seccomp: {}", std::io::Error::from_raw_os_error(i32::from(error.raw())))
+    })
 }
 
 /// What `io_uring_setup` answers this thread: the error's number.
 ///
-/// # Panics
-///
-/// When the call makes a ring.
+/// Returns `None` if the call unexpectedly makes a ring.
 pub fn io_uring_setup_errno() -> Option<i32> {
     let errno = linux::probe_setup_null();
-    assert_ne!(errno.raw(), 0, "io_uring_setup with no parameters made a ring");
-    Some(i32::from(errno.raw()))
+    (errno.raw() != 0).then_some(i32::from(errno.raw()))
 }
 
 fn message(panic: &(dyn core::any::Any + Send)) -> &str {
     match (panic.downcast_ref::<&str>(), panic.downcast_ref::<String>()) {
         (Some(it), _) => *it,
         (_, Some(it)) => it.as_str(),
-        _ => "a panic with no message",
+        (None, None) => "a panic with no message",
     }
 }
 
@@ -127,9 +133,11 @@ pub fn take_over(cases: &[Case]) {
     };
     let code = match run_case(move || {
         refuse_io_uring();
-        assert_eq!(io_uring_setup_errno(), Some(i32::from(Errno::NoSys.raw())), "the filter is not in force");
-        let waits = super::choose_from_env().unwrap_or_else(|refused| panic!("{refused}"));
-        (case.run)(waits)
+        if io_uring_setup_errno() != Some(i32::from(Errno::NoSys.raw())) {
+            return Err("the filter is not in force".to_owned());
+        }
+        let waits = super::choose_from_env().map_err(|refused| refused.to_string())?;
+        Ok((case.run)(waits))
     }) {
         Ok(said) => {
             println!("{said}");
@@ -143,21 +151,23 @@ pub fn take_over(cases: &[Case]) {
     std::process::exit(code)
 }
 
-fn run_case(case: impl FnOnce() -> String + UnwindSafe) -> Result<String, String> {
+fn run_case(case: impl FnOnce() -> Result<String, String> + UnwindSafe) -> Result<String, String> {
     // alloc: a failed case's message, once a process
-    catch_unwind(case).map_err(|panic| message(&*panic).to_owned())
+    catch_unwind(case).map_err(|panic| message(&*panic).to_owned())?
 }
 
 /// Runs this test binary again as a process that runs `case` under the filter
 /// ([`take_over`]), marked as the sandbox marks what it launches or not, and says how it ended
 /// within `within`. A process still running then is killed and is [`Ended::Hung`].
 ///
-/// # Panics
-///
-/// When the process cannot be started or waited for.
+/// Reports launch and wait errors as [`Ended::Failed`].
 #[allow(clippy::disallowed_methods, reason = "a test's child: this test binary, run again")]
 pub fn run(case: &'static str, marked: bool, within: Duration) -> Ended {
-    let exe = std::env::current_exe().unwrap_or_else(|why| panic!("this test binary's path: {why}"));
+    let failed = |said| Ended::Failed { code: None, said };
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(why) => return failed(format!("this test binary's path: {why}")),
+    };
     let mut command = std::process::Command::new(exe);
     command
         .env(CASE, case)
@@ -168,18 +178,29 @@ pub fn run(case: &'static str, marked: bool, within: Duration) -> Ended {
     if marked {
         command.env(super::SANDBOXED, "1");
     }
-    let mut child = command.spawn().unwrap_or_else(|why| panic!("starting the case `{case}`: {why}"));
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(why) => return failed(format!("starting the case `{case}`: {why}")),
+    };
     let clock = Monotonic::new();
     let deadline = Some(Deadline::after(clock.now(), within));
-    let pid = pid_t::try_from(child.id()).unwrap_or_else(|_| panic!("a pid past pid_t"));
     let what = "a test's case run again under a filter that refuses io_uring";
-    let waited =
-        super::exited(what, pid, deadline, &clock).unwrap_or_else(|why| panic!("`{case}`: {why}"));
-    let hung = waited == Waited::Deadline;
-    if hung {
-        child.kill().unwrap_or_else(|why| panic!("killing the hung case `{case}`: {why}"));
+    let waited = pid_t::try_from(child.id())
+        .map_err(|_| format!("`{case}`: a pid past pid_t"))
+        .and_then(|pid| super::exited(what, pid, deadline, &clock).map_err(|why| format!("`{case}`: {why}")));
+    let hung = matches!(waited, Ok(Waited::Deadline));
+    if hung || waited.is_err() {
+        if let Err(why) = child.kill() {
+            return failed(format!("killing `{case}` after {waited:?}: {why}"));
+        }
     }
-    let out = child.wait_with_output().unwrap_or_else(|why| panic!("reaping `{case}`: {why}"));
+    let out = match child.wait_with_output() {
+        Ok(out) => out,
+        Err(why) => return failed(format!("reaping `{case}` after {waited:?}: {why}")),
+    };
+    if let Err(why) = waited {
+        return failed(why);
+    }
     // alloc: a test's outcome
     let said =
         format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));

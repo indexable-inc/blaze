@@ -686,7 +686,8 @@ fn walk_pred<'a>(
                         if matches!(name, "bvshl" | "bvlshr" | "bvashr") {
                             // SMT defines oversized shifts. This slice has exactly
                             // BV64 operands and carries no dynamic count proof.
-                            let Expr::Const(count) = ir.expr(args[1]).map_err(map_verify_err)? else {
+                            let [_, rhs] = args else { return Err(invalid) };
+                            let Expr::Const(count) = ir.expr(*rhs).map_err(map_verify_err)? else {
                                 return Err(invalid);
                             };
                             if count < 0 || count >= i128::from(u64::BITS) {
@@ -695,7 +696,8 @@ fn walk_pred<'a>(
                         } else if matches!(name, "bvudiv" | "bvurem" | "bvsdiv" | "bvsrem") {
                             // SMT totalizes division. Without a definedness obligation
                             // only accept divisors that exclude zero and MIN / -1.
-                            let Expr::Const(divisor) = ir.expr(args[1]).map_err(map_verify_err)? else {
+                            let [_, rhs] = args else { return Err(invalid) };
+                            let Expr::Const(divisor) = ir.expr(*rhs).map_err(map_verify_err)? else {
                                 return Err(invalid);
                             };
                             if divisor == 0 || (matches!(name, "bvsdiv" | "bvsrem")
@@ -775,10 +777,7 @@ fn write_lia_int<W: Write>(w: &mut BoundedWriter<'_, W>, c: i128) -> Result<(), 
 }
 
 fn write_bv64_int<W: Write>(w: &mut BoundedWriter<'_, W>, c: i128) -> Result<(), SmtEmitError> {
-    let bytes = c.to_le_bytes();
-    let bits = u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]);
+    let bits = c & i128::from(u64::MAX);
     write!(w, "#x{bits:016x}").map_err(|_| SmtEmitError::WriteFailed)
 }
 

@@ -28,13 +28,10 @@ use blaze_own::Share;
 use crate::{DirName, FileName, Stamp};
 
 fn slice_text<'a>(bytes: &'a [u8], ends: &[u32], i: usize) -> &'a str {
-    let start = if i == 0 {
-        0
-    } else {
-        usize::try_from(ends[i - 1]).expect("listing name offset fits in usize")
-    };
-    let end = usize::try_from(ends[i]).expect("listing name end fits in usize");
-    core::str::from_utf8(&bytes[start..end]).expect("listing names are UTF-8")
+    let Some(&end) = ends.get(i) else { return "" };
+    let start = i.checked_sub(1).and_then(|at| ends.get(at)).copied().unwrap_or(0);
+    let Some(text) = bytes.get(start as usize..end as usize) else { return "" };
+    core::str::from_utf8(text).unwrap_or_default()
 }
 
 fn first_unordered(bytes: &[u8], ends: &[u32]) -> Option<usize> {
@@ -229,11 +226,12 @@ impl ListingBuilder {
             let mut order: Vec<u32, Global> = Vec::new_in(Global);
             order.try_reserve_exact(n).map_err(|_| refused(n * size_of::<u32>()))?;
             // `n` is at most MOST_ENTRIES, so each index fits.
-            order.extend((0..n).map(|i| u32::try_from(i).expect("MOST_ENTRIES fits in u32")));
+            let count = u32::try_from(n)
+                .map_err(|_| ListingError::TooManyEntries { dir: dir.share(), most: MOST_ENTRIES })?;
+            order.extend(0..count);
             order.sort_unstable_by(|&a, &b| {
-                let ai = usize::try_from(a).expect("u32 fits in usize");
-                let bi = usize::try_from(b).expect("u32 fits in usize");
-                slice_text(&name_bytes, &name_ends, ai).cmp(slice_text(&name_bytes, &name_ends, bi))
+                slice_text(&name_bytes, &name_ends, a as usize)
+                    .cmp(slice_text(&name_bytes, &name_ends, b as usize))
             });
             let mut sorted_bytes: Vec<u8, Global> = Vec::new_in(Global);
             sorted_bytes.try_reserve_exact(name_bytes.len()).map_err(|_| refused(name_bytes.len()))?;
@@ -242,12 +240,18 @@ impl ListingBuilder {
             let mut in_order: Vec<Stamp, Global> = Vec::new_in(Global);
             in_order.try_reserve_exact(n).map_err(|_| refused(n * size_of::<Stamp>()))?;
             for &at in &order {
-                let idx = usize::try_from(at).expect("u32 fits in usize");
+                let idx = at as usize;
                 let text = slice_text(&name_bytes, &name_ends, idx);
                 sorted_bytes.extend_from_slice(text.as_bytes());
-                let end = u32::try_from(sorted_bytes.len()).expect("MOST_NAME_BYTES < u32::MAX");
+                let end = u32::try_from(sorted_bytes.len()).map_err(|_| {
+                    ListingError::TooManyNameBytes { dir: dir.share(), most: MOST_NAME_BYTES }
+                })?;
                 sorted_ends.push(end);
-                in_order.push(stamps[idx]);
+                let stamp = stamps.get(idx).ok_or_else(|| ListingError::NotAName {
+                    dir: dir.share(),
+                    name: text.to_owned(),
+                })?;
+                in_order.push(*stamp);
             }
             if let Some(i) = first_unordered(&sorted_bytes, &sorted_ends) {
                 let twice = slice_text(&sorted_bytes, &sorted_ends, i);
@@ -299,11 +303,7 @@ impl Listing {
         slice_text(&self.name_bytes, &self.name_ends, i)
     }
 
-    /// Entry `i`'s own name.
-    ///
-    /// # Panics
-    ///
-    /// When `i >= len()`.
+    /// Entry `i`'s own name, or empty for an absent row.
     #[track_caller]
     pub fn leaf(&self, i: usize) -> Leaf<'_> {
         Leaf(self.name_at(i))
@@ -311,12 +311,12 @@ impl Listing {
 
     #[track_caller]
     pub fn stamp(&self, i: usize) -> Stamp {
-        self.stamps[i]
+        self.stamps.get(i).copied().unwrap_or(Stamp::UNKNOWN)
     }
 
     #[track_caller]
     pub fn kind(&self, i: usize) -> Kind {
-        self.kinds[i]
+        self.kinds.get(i).copied().unwrap_or(Kind::Unknown)
     }
 
     /// The stamps, in the names' order.
@@ -355,27 +355,30 @@ impl Listing {
     }
 
     /// Entry `i`'s name under the root (`dir/leaf`, or `leaf` in the root), made: for an
-    /// effect, which takes it owned.
+    /// effect, which takes it owned. Missing rows yield an overlength, unopenable component.
     #[track_caller]
     pub fn file(&self, i: usize) -> FileName {
-        let leaf = self.name_at(i);
-        let dir = self.dir.name().map_or("", |dir| dir.as_str());
         // alloc: one name made, the effect's.
-        let mut joined = String::with_capacity(dir.len() + 1 + leaf.len());
+        let mut joined = String::new();
         self.file_into(i, &mut joined);
-        FileName::new(&joined).expect("a directory's name and one part of a name are a name")
+        // An absent row must never name an existing file or its parent directory.
+        FileName::new(&joined).unwrap_or_else(|| FileName("?".repeat(FileName::JOINED_MOST + 1).into()))
     }
 
     /// Entry `i`'s name under the root (`dir/leaf`, or `leaf` in the root), written into
-    /// `into` (cleared first): read with no name made.
+    /// `into` (cleared first). Missing rows leave the buffer empty.
     #[track_caller]
     pub fn file_into<'s>(&self, i: usize, into: &'s mut String) -> &'s str {
         into.clear();
+        let leaf = self.name_at(i);
+        if leaf.is_empty() {
+            return into;
+        }
         if let Some(dir) = self.dir.name() {
             into.push_str(dir.as_str());
             into.push('/');
         }
-        into.push_str(self.name_at(i));
+        into.push_str(leaf);
         into
     }
 
@@ -406,14 +409,15 @@ impl Listing {
         for (i, &keep_row) in kept.iter().enumerate() {
             if keep_row {
                 next_bytes.extend_from_slice(self.name_at(i).as_bytes());
-                let end = u32::try_from(next_bytes.len()).expect("MOST_NAME_BYTES < u32::MAX");
+                // A subset of the bounded original. Leave the listing intact on overflow.
+                let Ok(end) = u32::try_from(next_bytes.len()) else { return };
                 next_ends.push(end);
             }
         }
-        let mut at = 0;
-        self.stamps.retain(|_| (kept[at], at += 1).0);
-        let mut at = 0;
-        self.kinds.retain(|_| (kept[at], at += 1).0);
+        let mut rows = kept.iter();
+        self.stamps.retain(|_| rows.next().copied().unwrap_or(false));
+        let mut rows = kept.iter();
+        self.kinds.retain(|_| rows.next().copied().unwrap_or(false));
         self.name_bytes = next_bytes;
         self.name_ends = next_ends;
     }

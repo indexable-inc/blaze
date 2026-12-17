@@ -61,8 +61,8 @@ pub(crate) fn random(len: usize) -> Done {
     let mut bytes = Vec::with_capacity(len);
     while bytes.len() < len {
         let word: u64 = std::random::random(..);
-        let take = (len - bytes.len()).min(8);
-        bytes.extend_from_slice(&word.to_le_bytes()[..take]);
+        let remaining = len - bytes.len();
+        bytes.extend(word.to_le_bytes().into_iter().take(remaining));
     }
     Done::Random(bytes)
 }
@@ -705,7 +705,7 @@ mod unix {
         ];
         match wait::readable(what, &mut fds, None, &Monotonic::new()) {
             Ok(Waited::Ready(_))
-                if fds[1].found() != PollEvents::NONE || fds[2].found() != PollEvents::NONE =>
+                if fds.iter().skip(1).any(|fd| fd.found() != PollEvents::NONE) =>
             {
                 Woke::Stopped
             }
@@ -944,9 +944,13 @@ mod unix {
                 }
             }
             let end = bytes.len().min(at.saturating_add(WRITE_MOST));
-            match crate::raw::write(fd, &bytes[at..end]) {
+            let Some(chunk) = bytes.get(at..end) else {
+                return Done::unsent(bytes, format_args!("writing {stream}: invalid output range"));
+            };
+            match crate::raw::write(fd, chunk) {
                 Ok(0) => return Done::unsent(bytes, format_args!("writing {stream}: zero progress")),
-                Ok(n) => at += n,
+                Ok(n) if n <= chunk.len() => at += n,
+                Ok(_) => return Done::unsent(bytes, format_args!("writing {stream}: invalid count")),
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -987,10 +991,18 @@ mod unix {
                 return Done::unread(into, format_args!("reserving standard input buffer: {error}"));
             }
             into.resize(kept + most, 0);
-            match crate::raw::read(fd, &mut into[kept..]) {
-                Ok(n) => {
+            let Some(dst) = into.get_mut(kept..) else {
+                into.truncate(kept);
+                return Done::unread(into, "reading the standard input: invalid buffer range");
+            };
+            match crate::raw::read(fd, dst) {
+                Ok(n) if n <= most => {
                     into.truncate(kept + n);
                     return Done::Read(into);
+                }
+                Ok(_) => {
+                    into.truncate(kept);
+                    return Done::unread(into, "reading the standard input: invalid byte count");
                 }
                 Err(error)
                     if matches!(

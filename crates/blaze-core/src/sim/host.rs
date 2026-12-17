@@ -313,7 +313,7 @@ impl Sim {
     /// makes it a name that has no address.
     pub fn name(&mut self, name: &str, addresses: &[IpAddr]) {
         self.host.names.retain(|(it, _)| it != name);
-        let mut kept = Vec::with_capacity_in(addresses.len(), std::alloc::Global);
+        let mut kept = Vec::with_capacity_in(addresses.len().min(4096), std::alloc::Global);
         kept.extend_from_slice(addresses);
         self.host.names.push((name.to_owned(), kept));
     }
@@ -489,7 +489,7 @@ impl Sim {
         let found = self.host.names.iter().find(|(it, _)| *it == name).map(|(_, ips)| ips);
         match found {
             Some(ips) if !ips.is_empty() => {
-                let mut addresses = Vec::with_capacity_in(ips.len(), std::alloc::Global);
+                let mut addresses = Vec::with_capacity_in(ips.len().min(4096), std::alloc::Global);
                 addresses.extend(ips.iter().map(|&ip| SocketAddr::new(ip, port)));
                 Done::Resolved(addresses)
             }
@@ -623,7 +623,7 @@ impl Sim {
             for _ in 0..copies {
                 let delay = super::latency(&mut self.rng, net.max_delay);
                 let at = self.now.saturating_add(delay);
-                let mut copy = Vec::with_capacity_in(bytes.len(), std::alloc::Global);
+                let mut copy = Vec::with_capacity_in(bytes.len().min(4096), std::alloc::Global);
                 copy.extend_from_slice(bytes);
                 self.host.flying.push(Flying { at, from_sock, from, to, ecn: head.ecn, multicast_loop, bytes: copy });
             }
@@ -637,8 +637,8 @@ impl Sim {
         };
         let local = self.host.socks.remove(at).local;
         let mut at = 0;
-        while at < self.host.receiving.len() {
-            if self.host.receiving[at].sock != sock.0 {
+        while let Some(request) = self.host.receiving.get(at) {
+            if request.sock != sock.0 {
                 at += 1;
                 continue;
             }
@@ -655,26 +655,21 @@ impl Sim {
     /// call takes what has arrived by then.
     fn serve_datagrams(&mut self) {
         let mut at = 0;
-        while at < self.host.receiving.len() {
-            let sock = self.host.receiving[at].sock;
-            let Some(index) = self.host.socks.iter().position(|it| it.id == sock) else {
+        while let Some(request) = self.host.receiving.get(at) {
+            let sock = request.sock;
+            let Some(bound) = self.host.socks.iter_mut().find(|it| it.id == sock && !it.inbox.is_empty()) else {
                 at += 1;
                 continue;
             };
-            if self.host.socks[index].inbox.is_empty() {
-                at += 1;
-                continue;
-            }
             let Receiving { tag, mut into, slots, .. } = self.host.receiving.remove(at);
-            let waiting = self.host.socks[index].inbox.len();
-            let most = (slots.most as usize).min(waiting);
+            let waiting = bound.inbox.len();
+            let most = usize::from(slots.most).min(waiting);
             let runs = 1 + self.rng.index(most);
             into.clear();
-            let bound = &mut self.host.socks[index];
             let options = bound.options;
             for _ in 0..runs {
                 let Some(first) = bound.inbox.pop_front() else { break };
-                let size = slots.size as usize;
+                let size = usize::try_from(slots.size).unwrap_or(usize::MAX);
                 let mut run = Head {
                     peer: first.from,
                     local: options.local_address.then_some(first.to.ip()),
@@ -684,9 +679,9 @@ impl Sim {
                     truncated: first.bytes.len() > size,
                 };
                 let kept = first.bytes.len().min(size);
-                into.bytes.extend_from_slice(&first.bytes[..kept]);
+                into.bytes.extend(first.bytes.iter().take(kept).copied());
                 // The retained length is capped by the u32 slot size.
-                run.len = kept as u32;
+                run.len = u32::try_from(kept).unwrap_or(slots.size);
                 run.segment = run.len;
                 // A coalescing socket takes the datagrams after it of the same length, from
                 // the same peer with the same codepoint, into the run, as UDP_GRO does; the
@@ -777,7 +772,7 @@ impl Sim {
     /// number of them, as a pipe gives what it holds; with nothing once it ended.
     fn serve_input(&mut self) {
         while let Some(first) = self.host.reading.first() {
-            let left = self.host.input.len() - self.host.input_at;
+            let left = self.host.input.len().saturating_sub(self.host.input_at);
             let most = first.most.min(RECV_MOST);
             if left == 0 && most > 0 && !self.host.input_ended {
                 break;
@@ -790,7 +785,7 @@ impl Sim {
             let Reading { tag, mut into, .. } = self.host.reading.remove(0);
             let start = self.host.input_at + skip;
             // alloc: none once the asker's buffer has room for what came.
-            into.extend_from_slice(&self.host.input[start..start + n]);
+            into.extend(self.host.input.iter().skip(start).take(n).copied());
             self.host.input_at = start + n;
             let at = self.now.saturating_add(self.delay()).max(self.host.read_told);
             self.host.read_told = at;
@@ -875,11 +870,11 @@ impl Sim {
     pub(super) fn make_parents(&mut self, file: &FileName, maker: Maker) -> usize {
         let mut made = 0;
         for (at, _) in file.as_str().match_indices('/') {
-            let dir = &file.as_str()[..at];
-            let Err(slot) = self.host.made.binary_search_by(|it| it.as_str().cmp(dir)) else {
+            let Some(prefix) = file.as_str().get(..at) else { break };
+            let Err(slot) = self.host.made.binary_search_by(|it| it.as_str().cmp(prefix)) else {
                 continue;
             };
-            let dir = FileName::new(dir).expect("a part of a name is a name");
+            let Some(dir) = FileName::new(prefix) else { break };
             // clone: the journal's own name of it, a refcount.
             self.host.made.insert(slot, dir.share());
             match maker {
@@ -887,7 +882,7 @@ impl Sim {
                     self.dir_named(super::Named::MadeDir { dir });
                     if !self.planted(Plant::MadeParentsNotSynced) {
                         // The parent's names synced: the folder's own name with them.
-                        self.sync_names(file.as_str()[..at].rsplit_once('/').map_or("", |(up, _)| up));
+                        self.sync_names(prefix.rsplit_once('/').map_or("", |(up, _)| up));
                     }
                 }
                 Maker::Outside => self.names.retain(|change| !change.named.touches(&dir)),
@@ -977,7 +972,7 @@ impl Sim {
     pub(super) fn file_above(&self, name: &FileName) -> Option<FileName> {
         let name = name.as_str();
         name.match_indices('/')
-            .map(|(at, _)| FileName::new(&name[..at]).expect("a part of a name is a name"))
+            .filter_map(|(at, _)| FileName::new(name.get(..at)?))
             .filter(|above| self.files.contains_key(above))
             .last()
     }
@@ -991,9 +986,9 @@ impl Sim {
         let made = made.as_str();
         let ends = made.match_indices('/').map(|(at, _)| at).chain([made.len()]);
         for end in ends {
-            let part = &made[..end];
-            let mut names = self.files.keys().chain(self.host.made.iter());
-            if let Some(other) = names.find(|it| it.as_str() != part && folded_one(it.as_str(), part)) {
+            let part = made.get(..end)?;
+            let names = self.files.keys().chain(self.host.made.iter());
+            if let Some(other) = names.filter(|it| it.as_str() != part && folded_one(it.as_str(), part)).min() {
                 return Some(other);
             }
         }
@@ -1025,7 +1020,9 @@ impl Sim {
             return Done::Failed(IoError(format!("{dir}: {other} {ONE_NAME_FOLDED}")));
         }
         if let Some((parent, _)) = dir.as_str().rsplit_once('/') {
-            let parent = FileName::new(parent).expect("a part of a name is a name");
+            let Some(parent) = FileName::new(parent) else {
+                return Done::Failed(IoError(format!("{dir}: invalid parent {parent}")));
+            };
             if self.files.contains_key(&parent) {
                 // alloc: an error's message.
                 return Done::Failed(IoError(format!(
@@ -1055,12 +1052,13 @@ impl Sim {
                 return Done::Failed(IoError(format!("{dir}: the directory is not empty")));
             }
             // alloc: a planted bug's, the names it removes.
-            let under: Vec<FileName> = self
+            let mut under: Vec<FileName> = self
                 .files
                 .keys()
                 .filter(|it| it.is_under(dir))
                 .cloned() // clone: a name removed below, out of the table it is a key of.
                 .collect();
+            under.sort_unstable();
             for file in under {
                 self.files.remove(&file);
                 self.unlink_locks(&file);

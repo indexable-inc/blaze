@@ -154,7 +154,7 @@ pub(crate) fn word_wait(
 /// one (`all`).
 pub(crate) fn word_wake(word: &AtomicU32, all: bool) {
     let count = match all {
-        true => i32::MAX as u32,
+        true => i32::MAX.unsigned_abs(),
         false => 1,
     };
     // A wake of a live aligned word cannot fail; the count woken is not needed.
@@ -226,7 +226,10 @@ fn ppoll_one(
     let mut fds = [linux::PollFd::new(Fd::new(fd), linux::PollEvents::from_bits(events))];
     match linux::ppoll(&mut fds, left.map(Timespec::from_duration), Some(linux::SigSet(WAITING_MASK))) {
         Ok(0) => Ok(Once::TimedOut),
-        Ok(_) => Ok(Once::Ready(fds[0].found().bits())),
+        Ok(_) => {
+            let [ready] = fds;
+            Ok(Once::Ready(ready.found().bits()))
+        }
         Err(Errno::Intr) => Ok(Once::Interrupted),
         // The kernel could not allocate for the call this time.
         Err(Errno::Again) => Ok(Once::Spurious),
@@ -294,7 +297,7 @@ pub(crate) fn wake_shared(word: &core::sync::atomic::AtomicU64) {
     // kernel by its address.
     let low = unsafe { core::sync::atomic::AtomicU32::from_ptr(word.as_ptr().cast::<u32>()) };
     // A wake of a live aligned word cannot fail; the count woken is not needed.
-    _ = linux::futex_wake_shared(low, i32::MAX as u32);
+    _ = linux::futex_wake_shared(low, i32::MAX.unsigned_abs());
 }
 
 impl ChildCalls for Kernel {

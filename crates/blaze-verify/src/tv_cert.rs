@@ -308,19 +308,27 @@ impl<W: Write> Write for BoundedWriter<'_, W> {
 
 fn validate_fn_name(name: &str) -> Result<(), TvCertError> {
     let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > 128 {
+    let (&first, rest) = bytes.split_first().ok_or(TvCertError::InvalidFnName)?;
+    if bytes.len() > 128 || !(first.is_ascii_alphabetic() || first == b'_') {
         return Err(TvCertError::InvalidFnName);
     }
-    let first = bytes[0];
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return Err(TvCertError::InvalidFnName);
-    }
-    for &b in &bytes[1..] {
+    for &b in rest {
         if !(b.is_ascii_alphanumeric() || b == b'_') {
             return Err(TvCertError::InvalidFnName);
         }
     }
     Ok(())
+}
+
+impl TvExprId {
+    fn index(self, count: usize) -> Result<usize, TvCertError> {
+        let invalid = TvCertError::InvalidExprId { id: self, count };
+        let index = usize::try_from(self.0).map_err(|_| invalid)?;
+        if index >= count {
+            return Err(invalid);
+        }
+        Ok(index)
+    }
 }
 
 fn validate_block(block: &TvAirBlock<'_>) -> Result<(), TvCertError> {
@@ -329,10 +337,7 @@ fn validate_block(block: &TvAirBlock<'_>) -> Result<(), TvCertError> {
     // with zero recursion and O(N) single-pass validation.
     for (idx, node) in block.exprs.iter().enumerate() {
         let check_child = |child: TvExprId| -> Result<(), TvCertError> {
-            let ci = child.0 as usize;
-            if ci >= count {
-                return Err(TvCertError::InvalidExprId { id: child, count });
-            }
+            let ci = child.index(count)?;
             if ci >= idx {
                 return Err(TvCertError::CyclicExprDag { id: child });
             }
@@ -356,13 +361,7 @@ fn validate_block(block: &TvAirBlock<'_>) -> Result<(), TvCertError> {
             }
         }
     }
-    let check_ref = |id: TvExprId| -> Result<(), TvCertError> {
-        if (id.0 as usize) >= count {
-            Err(TvCertError::InvalidExprId { id, count })
-        } else {
-            Ok(())
-        }
-    };
+    let check_ref = |id: TvExprId| id.index(count).map(|_| ());
     for inst in block.insts {
         match *inst {
             TvAirInst::Assign { rhs, .. } => check_ref(rhs)?,
@@ -386,6 +385,12 @@ fn validate_block(block: &TvAirBlock<'_>) -> Result<(), TvCertError> {
     Ok(())
 }
 
+fn cert_count(count: usize) -> Result<u32, TvCertError> {
+    u32::try_from(count).map_err(|_| TvCertError::BufferLimitExceeded {
+        limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
+    })
+}
+
 fn validate_certificate(cert: &TvCertificate<'_>) -> Result<(), TvCertError> {
     validate_fn_name(cert.fn_name)?;
     for count in [
@@ -393,18 +398,17 @@ fn validate_certificate(cert: &TvCertificate<'_>) -> Result<(), TvCertError> {
         cert.before_air.insts.len(), cert.after_air.insts.len(),
         cert.aarch64_words.len(), cert.reg_map.len(), cert.live_in.len(),
     ] {
-        if u32::try_from(count).is_err() {
-            return Err(TvCertError::BufferLimitExceeded { limit: u32::MAX as usize });
-        }
+        cert_count(count)?;
     }
     if cert.ret_reg > MAX_AARCH64_GPR {
         return Err(TvCertError::InvalidRegister { reg: cert.ret_reg });
     }
-    for (i, entry) in cert.reg_map.iter().enumerate() {
+    let mut entries = cert.reg_map.iter();
+    while let Some(entry) = entries.next() {
         if entry.reg > MAX_AARCH64_GPR {
             return Err(TvCertError::InvalidRegister { reg: entry.reg });
         }
-        for other in &cert.reg_map[i + 1..] {
+        for other in entries.as_slice() {
             if other.val_id == entry.val_id {
                 return Err(TvCertError::DuplicateRegMapVal { val_id: entry.val_id });
             }
@@ -416,7 +420,8 @@ fn validate_certificate(cert: &TvCertificate<'_>) -> Result<(), TvCertError> {
     for &val_id in cert.live_in {
         let entry = cert.reg_map.iter().find(|entry| entry.val_id == val_id)
             .ok_or(TvCertError::MissingRegister { val_id })?;
-        let live = &mut live_regs[usize::from(entry.reg)];
+        let live = live_regs.get_mut(usize::from(entry.reg))
+            .ok_or(TvCertError::InvalidRegister { reg: entry.reg })?;
         if *live {
             return Err(TvCertError::AliasedLiveRegister { reg: entry.reg });
         }
@@ -437,20 +442,20 @@ pub fn compute_tv_cert_digest(cert: &TvCertificate<'_>) -> Result<TvCertDigest, 
     validate_certificate(cert)?;
     let mut h = blaze_blake3::Hasher::new_derive_key(DOMAIN_TV_CERT_DIGEST);
     let name_bytes = cert.fn_name.as_bytes();
-    h.update(&(name_bytes.len() as u32).to_le_bytes());
+    h.update(&cert_count(name_bytes.len())?.to_le_bytes());
     h.update(name_bytes);
-    hash_block(&mut h, &cert.before_air);
-    hash_block(&mut h, &cert.after_air);
-    h.update(&(cert.aarch64_words.len() as u32).to_le_bytes());
+    hash_block(&mut h, &cert.before_air)?;
+    hash_block(&mut h, &cert.after_air)?;
+    h.update(&cert_count(cert.aarch64_words.len())?.to_le_bytes());
     for &w in cert.aarch64_words {
         h.update(&w.to_le_bytes());
     }
-    h.update(&(cert.reg_map.len() as u32).to_le_bytes());
+    h.update(&cert_count(cert.reg_map.len())?.to_le_bytes());
     for entry in cert.reg_map {
         h.update(&entry.val_id.to_le_bytes());
         h.update(&[entry.reg]);
     }
-    h.update(&(cert.live_in.len() as u32).to_le_bytes());
+    h.update(&cert_count(cert.live_in.len())?.to_le_bytes());
     for &v in cert.live_in {
         h.update(&v.to_le_bytes());
     }
@@ -467,8 +472,8 @@ pub fn compute_tv_cert_digest(cert: &TvCertificate<'_>) -> Result<TvCertDigest, 
     Ok(TvCertDigest(h.finalize()))
 }
 
-fn hash_block(h: &mut blaze_blake3::Hasher, block: &TvAirBlock<'_>) {
-    h.update(&(block.exprs.len() as u32).to_le_bytes());
+fn hash_block(h: &mut blaze_blake3::Hasher, block: &TvAirBlock<'_>) -> Result<(), TvCertError> {
+    h.update(&cert_count(block.exprs.len())?.to_le_bytes());
     for node in block.exprs {
         match *node {
             TvExprNode::Var(v) => {
@@ -520,7 +525,7 @@ fn hash_block(h: &mut blaze_blake3::Hasher, block: &TvAirBlock<'_>) {
             }
         }
     }
-    h.update(&(block.insts.len() as u32).to_le_bytes());
+    h.update(&cert_count(block.insts.len())?.to_le_bytes());
     for inst in block.insts {
         match *inst {
             TvAirInst::Assign { dst, rhs } => {
@@ -565,6 +570,7 @@ fn hash_block(h: &mut blaze_blake3::Hasher, block: &TvAirBlock<'_>) {
             h.update(&else_blk.to_le_bytes());
         }
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -585,10 +591,8 @@ fn emit_expr_iterative<W: Write>(
                 sp: &mut usize,
                 frame: ExprEmitFrame|
      -> Result<(), TvCertError> {
-        if *sp >= MAX_EMIT_STACK {
-            return Err(TvCertError::ExprDepthExceeded { limit: MAX_EMIT_STACK });
-        }
-        stack[*sp] = frame;
+        *stack.get_mut(*sp)
+            .ok_or(TvCertError::ExprDepthExceeded { limit: MAX_EMIT_STACK })? = frame;
         *sp += 1;
         Ok(())
     };
@@ -597,13 +601,13 @@ fn emit_expr_iterative<W: Write>(
 
     while sp > 0 {
         sp -= 1;
-        match stack[sp] {
+        match *stack.get(sp).ok_or(TvCertError::ExprDepthExceeded { limit: MAX_EMIT_STACK })? {
             ExprEmitFrame::Literal(lit) => {
                 w.write_str(lit).map_err(|_| map_write_err(w))?;
             }
             ExprEmitFrame::Eval(id) => {
                 let node = *exprs
-                    .get(id.0 as usize)
+                    .get(id.index(exprs.len())?)
                     .ok_or(TvCertError::InvalidExprId { id, count: exprs.len() })?;
                 match node {
                     TvExprNode::Var(v) => {
@@ -1112,8 +1116,16 @@ pub fn lower_pred_to_assume_hints(
 ) -> Result<AssumeLowerReport, TvCertError> {
     let mut budget = StepBudget::new(ir.limits().max_steps);
     let result = lower_pred_into(ir, pred, scope, witness, out, &mut budget);
-    out[result.as_ref().map_or(0, |report| report.emitted)..].fill(None);
+    remaining_hints(out, result.as_ref().map_or(0, |report| report.emitted))?.fill(None);
     result
+}
+
+fn remaining_hints(
+    out: &mut [Option<AssumeHint>],
+    emitted: usize,
+) -> Result<&mut [Option<AssumeHint>], TvCertError> {
+    let limit = out.len();
+    out.get_mut(emitted..).ok_or(TvCertError::HintBufferTooSmall { limit })
 }
 
 fn lower_pred_into(
@@ -1131,17 +1143,21 @@ fn lower_pred_into(
     if expected != Some(ProofDigest::predicate(ir, pred)?) {
         return Err(TvCertError::WitnessMismatch);
     }
-    let mut stack = [(PredId(0), false); MAX_PRED_STACK];
-    let mut sp: usize = 0;
-    stack[0] = (pred, false);
-    sp += 1;
+    let mut stack = [(pred, false); MAX_PRED_STACK];
+    let mut sp = 1usize;
+    let depth_error = TvCertError::ExprDepthExceeded { limit: MAX_PRED_STACK };
 
     let mut emitted = 0usize;
     let mut skipped_non_atomic = 0usize;
 
     while sp > 0 {
         sp -= 1;
-        let (pid, negated) = stack[sp];
+        let (pid, negated) = *stack.get(sp).ok_or(depth_error)?;
+        let mut push = |frame| -> Result<(), TvCertError> {
+            *stack.get_mut(sp).ok_or(depth_error)? = frame;
+            sp += 1;
+            Ok(())
+        };
         // A shared predicate DAG can expand past u32::MAX visits even at shallow depth.
         budget.charge(1).map_err(|(used, limit)| TvCertError::StepBudgetExhausted {
             used: used.saturating_add(1),
@@ -1152,45 +1168,26 @@ fn lower_pred_into(
             (Pred::False, false) | (Pred::True, true) => {
                 skipped_non_atomic += 1;
             }
-            (Pred::Not(inner), neg) => {
-                if sp >= MAX_PRED_STACK {
-                    return Err(TvCertError::ExprDepthExceeded { limit: MAX_PRED_STACK });
-                }
-                stack[sp] = (inner, !neg);
-                sp += 1;
-            }
+            (Pred::Not(inner), neg) => push((inner, !neg))?,
             (Pred::And(a, b), false) => {
-                if sp + 2 > MAX_PRED_STACK {
-                    return Err(TvCertError::ExprDepthExceeded { limit: MAX_PRED_STACK });
-                }
-                stack[sp] = (b, false);
-                stack[sp + 1] = (a, false);
-                sp += 2;
+                push((b, false))?;
+                push((a, false))?;
             }
             (Pred::Or(a, b), true) => {
-                if sp + 2 > MAX_PRED_STACK {
-                    return Err(TvCertError::ExprDepthExceeded { limit: MAX_PRED_STACK });
-                }
-                stack[sp] = (b, true);
-                stack[sp + 1] = (a, true);
-                sp += 2;
+                push((b, true))?;
+                push((a, true))?;
             }
             (Pred::Implies(a, b), true) => {
-                if sp + 2 > MAX_PRED_STACK {
-                    return Err(TvCertError::ExprDepthExceeded { limit: MAX_PRED_STACK });
-                }
-                stack[sp] = (b, true);
-                stack[sp + 1] = (a, false);
-                sp += 2;
+                push((b, true))?;
+                push((a, false))?;
             }
             (Pred::Cmp { op, lhs, rhs }, neg) => {
                 let eff_op = if neg { op.negate() } else { op };
                 match lower_atomic_cmp(ir, scope, eff_op, lhs, rhs)? {
                     Some(atom) => {
-                        if emitted >= out.len() {
-                            return Err(TvCertError::HintBufferTooSmall { limit: out.len() });
-                        }
-                        out[emitted] = Some(AssumeHint { scope, atom, witness });
+                        let limit = out.len();
+                        *out.get_mut(emitted).ok_or(TvCertError::HintBufferTooSmall { limit })? =
+                            Some(AssumeHint { scope, atom, witness });
                         emitted += 1;
                     }
                     None => {
@@ -1230,7 +1227,7 @@ pub fn lower_contract_to_assume_hints(
         )?;
         let ens = lower_pred_into(
             ir, contract.ensures, AssumeScope::PostCallEnsures, witness,
-            &mut out[req.emitted..], &mut budget,
+            remaining_hints(out, req.emitted)?, &mut budget,
         )?;
         // Each visit charges the shared budget before incrementing either count.
         Ok(AssumeLowerReport {
@@ -1239,7 +1236,7 @@ pub fn lower_contract_to_assume_hints(
             steps_used: budget.used(),
         })
     })();
-    out[result.as_ref().map_or(0, |report| report.emitted)..].fill(None);
+    remaining_hints(out, result.as_ref().map_or(0, |report| report.emitted))?.fill(None);
     result
 }
 
@@ -1279,12 +1276,12 @@ pub fn assume_hint_to_tv_inst(
     expr_len: &mut usize,
 ) -> Result<Option<TvAirInst>, TvCertError> {
     let mut push_expr = |node: TvExprNode| -> Result<TvExprId, TvCertError> {
-        if *expr_len >= exprs_out.len() {
-            return Err(TvCertError::ExprBufferTooSmall { limit: exprs_out.len() });
-        }
-        let id = TvExprId(u32::try_from(*expr_len)
-            .map_err(|_| TvCertError::ExprBufferTooSmall { limit: u32::MAX as usize })?);
-        exprs_out[*expr_len] = node;
+        let limit = exprs_out.len();
+        let slot = exprs_out.get_mut(*expr_len).ok_or(TvCertError::ExprBufferTooSmall { limit })?;
+        let id = TvExprId(u32::try_from(*expr_len).map_err(|_| TvCertError::ExprBufferTooSmall {
+            limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
+        })?);
+        *slot = node;
         *expr_len += 1;
         Ok(id)
     };

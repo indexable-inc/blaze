@@ -182,16 +182,13 @@ impl Sim {
     /// submitted by the test with [`crate::Driver::submit`] like any other, and its effects
     /// count in [`crate::Driver::in_flight`]. A process with deadlines of its own (a QUIC
     /// endpoint) arms them as timers, whose completions step it. A crash ends it with the
-    /// machine.
+    /// machine. Earlier registrations own overlapping tags.
     pub fn other_process(
         &mut self,
         tags: Range<u64>,
         step: impl FnMut(Duration, Completion, &mut Vec<Effect>) + Send + 'static,
     ) {
         let others = &mut self.wakes_mut().others;
-        if let Some(clash) = others.iter().find(|it| it.tags.start < tags.end && tags.start < it.tags.end) {
-            panic!("Sim::other_process: tags {tags:?} overlap another process's {:?}", clash.tags);
-        }
         others.push(Other { tags, step: Box::new_in(step, Global) });
     }
 
@@ -236,8 +233,8 @@ impl Sim {
         }
         let mut effects = Vec::new_in(Global);
         let mut at = from;
-        while at < out.len() {
-            let tag = out[at].tag.0;
+        while let Some(item) = out.get(at) {
+            let tag = item.tag.0;
             let Some(other) = wakes.others.iter_mut().find(|it| it.tags.contains(&tag)) else {
                 at += 1;
                 continue;

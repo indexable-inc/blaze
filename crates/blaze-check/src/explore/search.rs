@@ -276,14 +276,14 @@ fn parse_line(line: &str) -> Result<&str, Refused> {
 enum Plan {
     Dpor,
     Bounded(Bounded),
-    Priority { depth: usize, runs: Runs, seeds: Rng },
+    Priority { depth: u32, runs: Runs, seeds: Rng },
     Replay,
 }
 
 impl Builder {
     /// Runs `f` under `strategy` and says what it did: how many executions, and the first
-    /// finding with the line that replays it. Never panics at a finding (it panics only when
-    /// called inside a model, as [`Builder::check`] does).
+    /// finding with the line that replays it. Never panics at a finding. Nested searches
+    /// are rejected before taking the model lock.
     #[track_caller]
     pub fn search<F: Fn() + 'static>(&self, strategy: Strategy, f: F) -> Result<Searched, Refused> {
         self.search_planted(strategy, Plant::None, f)
@@ -316,7 +316,7 @@ impl Builder {
                 if depth == 0 || runs == Runs::Fixed(0) {
                     return Err(Refused::NoRuns);
                 }
-                let plan = Plan::Priority { depth: depth as usize, runs, seeds: Rng::new(seed) };
+                let plan = Plan::Priority { depth, runs, seeds: Rng::new(seed) };
                 (plan, Path::new(Mode::Explore, None, max))
             }
         };
@@ -332,17 +332,18 @@ fn drive<F: Fn() + 'static>(
     path: Path,
     f: F,
 ) -> Result<Searched, Refused> {
-    assert!(
-        !coro::inside() && rt::explorer(|rt| rt.is_none()),
-        "blaze-check: `search` called inside a model"
-    );
+    if coro::inside() || rt::explorer(|rt| rt.is_some()) {
+        return Err(Refused::BadSchedule {
+            why: String::from("blaze-check: `search` called inside a model"),
+        });
+    }
     let _one = MODELS.lock();
     // dyn: the test's closure, once per model (`coro::Job::Main`).
     let main: Rc<dyn Fn()> = Rc::new(move || {
         f();
         rt::thread_end();
     });
-    let _host = coro::Host::new();
+    let _host = coro::Host::new().map_err(|why| Refused::BadSchedule { why })?;
     // alloc: the model's coroutines, once per model
     let mut threads: Vec<Coroutine> = Vec::with_capacity(builder.max_threads.min(crate::MAX_THREADS));
     // alloc: the runtime, once per model
@@ -366,9 +367,11 @@ fn drive<F: Fn() + 'static>(
             run_seed = seeds.next_u64();
             // The first run has no drops: it measures the threads and steps.
             let depth = if executions == 0 { 1 } else { *depth };
-            rt::explorer(|rt| installed(rt).path.random(run_seed, depth, steps));
+            rt::explorer(|rt| installed(rt).path.random(run_seed, depth as usize, steps));
         }
-        executions = executions.checked_add(1).expect("blaze-check: execution counter exhausted");
+        executions = executions.checked_add(1).ok_or_else(|| Refused::BadSchedule {
+            why: String::from("execution counter exhausted"),
+        })?;
         let found = execute(&mut threads, coro::Job::Main(Rc::clone(&main)), builder.stack_size);
         if matches!(plan, Plan::Replay) {
             rt::explorer(|rt| {
@@ -393,14 +396,14 @@ fn drive<F: Fn() + 'static>(
             if pos < len {
                 return Err(Refused::NotDeterministic { execution: executions, branches: pos, before: len });
             }
-            let threads_run = rt.threads.len() as u32;
+            let threads_run = u32::try_from(rt.threads.len()).unwrap_or(u32::MAX);
             match &mut plan {
                 Plan::Dpor => {
                     rt.end();
                     Ok(rt.path.step())
                 }
                 Plan::Bounded(bounded) => {
-                    bounded.absorb(&rt.path);
+                    bounded.absorb(&rt.path).map_err(|why| Refused::BadSchedule { why })?;
                     rt.end();
                     if !bounded.next() {
                         return Ok(false);
@@ -417,7 +420,7 @@ fn drive<F: Fn() + 'static>(
                             Runs::Fixed(runs) => runs,
                             Runs::Chance { nines, cap } => {
                                 let needed =
-                                    priority_runs(threads_run, steps, *depth as u32, nines);
+                                    priority_runs(threads_run, steps, *depth, nines);
                                 // MAX is also the public estimator's overflow sentinel.
                                 if needed == u64::MAX || needed > cap {
                                     return Err(Refused::PriorityBudget { needed, cap });

@@ -49,7 +49,10 @@ pub(crate) fn private(dir: &Path, name: &FileName) -> io::Result<Option<(FileNam
     // clone: the listing's name of the store, a refcount.
     for (file, _) in super::list(dir, &crate::DirName::Named(name.share()))? {
         // alloc: once per file of the store, at its open
-        let path = dir.join(&file.as_str()[start..]);
+        let relative = file.as_str().get(start..).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid store-relative name")
+        })?;
+        let path = dir.join(relative);
         match os::under(&path, &gate) {
             Ok(Access::Alone) => {}
             Ok(access) => return Ok(Some((file, access))),
@@ -270,7 +273,7 @@ mod os {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "TokenUser probe returned no user"));
         }
         let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
+        if error.raw_os_error() != Some(i32::try_from(ERROR_INSUFFICIENT_BUFFER).map_err(io::Error::other)?) {
             return Err(error);
         }
         let room = len;

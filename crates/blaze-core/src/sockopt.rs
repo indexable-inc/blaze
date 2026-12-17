@@ -115,25 +115,30 @@ impl Congestion {
             return None;
         }
         let mut out = [0u8; CONGESTION_MOST];
-        let mut at = 0;
-        while at < bytes.len() {
-            let byte = bytes[at];
+        let mut tail: &mut [u8] = &mut out;
+        let mut remaining = bytes;
+        let mut len = 0u8;
+        while let [byte, rest @ ..] = remaining {
+            let byte = *byte;
             if !(byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-') {
                 return None;
             }
-            out[at] = byte;
-            at += 1;
+            let [slot, next @ ..] = tail else { return None };
+            *slot = byte;
+            tail = next;
+            remaining = rest;
+            len += 1;
         }
-        Some(Congestion { len: bytes.len() as u8, name: out })
+        Some(Congestion { len, name: out })
     }
 
     pub fn as_bytes(&self) -> &[u8] {
-        &self.name[..usize::from(self.len)]
+        self.name.get(..usize::from(self.len)).unwrap_or_default()
     }
 
     pub fn as_str(&self) -> &str {
         // Only ASCII is admitted by `new`.
-        core::str::from_utf8(self.as_bytes()).expect("a congestion name is ASCII")
+        core::str::from_utf8(self.as_bytes()).unwrap_or_default()
     }
 }
 
@@ -1000,8 +1005,8 @@ pub(crate) mod native {
     }
 
     /// The `int` a count of at most 2^31 - 1 is ([`super::check_tcp`] refused larger).
-    fn count(n: u32) -> c_int {
-        c_int::try_from(n).expect("a count was checked to fit an int")
+    fn count(n: u32) -> io::Result<c_int> {
+        c_int::try_from(n).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket option exceeds int"))
     }
 
     fn refused(refusal: super::Unavailable) -> io::Error {
@@ -1028,18 +1033,18 @@ pub(crate) mod native {
             set(Call::NoDelay, int(on))?;
         }
         if let (Some(Bytes(n)), true) = (o.recv_buffer.value(), wanted(Opt::RecvBuffer)) {
-            set(Call::RecvBuffer, count(n))?;
+            set(Call::RecvBuffer, count(n)?)?;
         }
         if let (Some(Bytes(n)), true) = (o.send_buffer.value(), wanted(Opt::SendBuffer)) {
-            set(Call::SendBuffer, count(n))?;
+            set(Call::SendBuffer, count(n)?)?;
         }
         match (o.keep_alive.value(), wanted(Opt::KeepAlive)) {
             (Some(KeepAlive::Off), true) => set(Call::KeepAliveOn, 0)?,
             (Some(KeepAlive::On { idle, interval, probes }), true) => {
                 set(Call::KeepAliveOn, 1)?;
-                set(Call::KeepIdle, count(idle.0))?;
-                set(Call::KeepInterval, count(interval.0))?;
-                set(Call::KeepCount, count(probes))?;
+                set(Call::KeepIdle, count(idle.0)?)?;
+                set(Call::KeepInterval, count(interval.0)?)?;
+                set(Call::KeepCount, count(probes)?)?;
             }
             (None, _) | (Some(_), false) => {}
         }
@@ -1058,7 +1063,7 @@ pub(crate) mod native {
             set(Call::ReusePort, int(on))?;
         }
         if let (Some(Bytes(n)), true) = (o.not_sent_low_water.value(), wanted(Opt::NotSentLowWater)) {
-            set(Call::NotSentLowWater, count(n))?;
+            set(Call::NotSentLowWater, count(n)?)?;
         }
         if let (Some(on), true, Side::Connect) = (o.quick_ack.value(), wanted(Opt::QuickAck), side) {
             set(Call::QuickAck, int(on))?;
@@ -1093,7 +1098,7 @@ pub(crate) mod native {
         if let (Some(fast), false) = (options.fast_open_listen.value(), skipped.contains(Opt::FastOpenListen)) {
             let value = match fast {
                 FastOpen::On => 1,
-                FastOpen::Queue(n) => count(n),
+                FastOpen::Queue(n) => count(n)?,
             };
             set_int(fd, knob_in(table, Call::FastOpenListen, v6)?, value)?;
         }
@@ -1171,7 +1176,8 @@ pub(crate) mod native {
                 crate::raw::retry_intr(|| blaze_sys::posix::io::poll(&mut fds, None))
                     .and_then(|_| crate::net::connect_result(socket))
             }
-            result => result,
+            Ok(()) => Ok(()),
+            Err(error) => Err(error),
         };
         result.map_err(|errno| os("connect", io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
         Ok(TcpStream::from(fd))
@@ -1199,10 +1205,10 @@ pub(crate) mod native {
             set(Call::ReusePort, int(on)).map_err(named)?;
         }
         if let (Some(Bytes(n)), true) = (t.recv_buffer.value(), wanted(Opt::RecvBuffer)) {
-            set(Call::RecvBuffer, count(n)).map_err(named)?;
+            set(Call::RecvBuffer, count(n).map_err(named)?).map_err(named)?;
         }
         if let (Some(Bytes(n)), true) = (t.send_buffer.value(), wanted(Opt::SendBuffer)) {
-            set(Call::SendBuffer, count(n)).map_err(named)?;
+            set(Call::SendBuffer, count(n).map_err(named)?).map_err(named)?;
         }
         if let (Some(dscp), true) = (t.dscp.value(), wanted(Opt::Dscp)) {
             set(Call::Tos, c_int::from(dscp.tos())).map_err(named)?;

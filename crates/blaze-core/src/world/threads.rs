@@ -144,7 +144,10 @@ enum Limit {
 /// of the script's readings or a deadline, each a `Duration`'s `as_nanos()`, so its seconds
 /// fit a `u64` and the division loses nothing.
 fn duration(ns: u128) -> Duration {
-    Duration::new((ns / 1_000_000_000) as u64, (ns % 1_000_000_000) as u32)
+    match (u64::try_from(ns / 1_000_000_000), u32::try_from(ns % 1_000_000_000)) {
+        (Ok(seconds), Ok(nanos)) => Duration::new(seconds, nanos),
+        (Err(_), _) | (_, Err(_)) => reject(format!("world clock outside Duration: {ns} ns")),
+    }
 }
 
 /// How long the scheduler waits for a thread given a step (or starting) to reach its next
@@ -164,19 +167,39 @@ const NOT_SCHEDULED: &str = "a schedule is only run where the atomics are the sc
      build they are std's and no schedule can order them. A proof reads this function (its model \
      is `Blaze.Threads.two`, lean/Blaze/Threads.lean); it does not call it";
 
+/// A schedule cannot be executed in this build or the runner refused a step.
+/// The proof entry points have no error return. Like a stopped worker they
+/// unwind, so no caller can mistake a refusal for an observed execution.
+/// A caller of `catch_unwind` can downcast its payload to this type.
+#[derive(Debug)]
+pub struct ScheduleError(pub String);
+
+#[cold]
+fn reject(message: String) -> ! {
+    // The test harness matches the diagnostic text of expected refusals.
+    #[cfg(not(test))]
+    let message = ScheduleError(message);
+    resume_unwind(Box::new_in(message, Global))
+}
+
 /// A thread of a run: 1 (`first`) or 2 (`second`), as the Lean model numbers them.
 type Who = u8;
 
 /// The place of thread `who` in the run's per-thread arrays.
-fn slot(who: Who) -> usize {
-    usize::from(who - 1)
+fn slot<T>([first, second]: &mut [T; 2], who: Who) -> &mut T {
+    match who {
+        1 => first,
+        2 => second,
+        invalid => reject(format!("invalid scheduler thread {invalid}")),
+    }
 }
 
 /// The name of thread `who`, for messages and the thread's own name.
 fn named(who: Who) -> &'static str {
     match who {
         1 => "thread 1 (`first`)",
-        _ => "thread 2 (`second`)",
+        2 => "thread 2 (`second`)",
+        invalid => reject(format!("invalid scheduler thread {invalid}")),
     }
 }
 
@@ -421,7 +444,7 @@ impl Run {
     /// first.
     fn arrive(&self, who: Who, pending: Pending) -> LockGuard<'_, Baton> {
         let mut baton = self.baton.lock();
-        baton.at[slot(who)] = At::Arrived(pending);
+        *slot(&mut baton.at, who) = At::Arrived(pending);
         if baton.turn == Some(who) {
             baton.turn = None;
         }
@@ -433,11 +456,11 @@ impl Run {
         }
         if baton.turn != Some(who) {
             drop(baton);
-            panic!(
+            reject(format!(
                 "blaze_core::world::threads::two: {} waited {THREAD_BOUND:?} for its step at an \
                  atomic operation and the scheduler neither gave it nor stopped the run",
                 named(who)
-            );
+            ));
         }
         baton
     }
@@ -470,11 +493,11 @@ impl Member {
         let mut baton = self.run.arrive(who, Pending::Op);
         let Ask::Go(pick) = baton.ask else {
             drop(baton);
-            panic!(
+            reject(format!(
                 "blaze_core::world::threads::two: {} was asked to look at a wait while it stands \
                  at an operation that is not one",
                 named(who)
-            );
+            ));
         };
         let weakly = baton.weakly.as_mut().map(|weakly| {
             weakly.step(who, word, |world, who, cell| {
@@ -523,7 +546,7 @@ impl Member {
                     Limit::At(deadline) => world.asleep_until(who, 0, cell, expected, Some(deadline)),
                     Limit::Never | Limit::Kernel => world.asleep(who, 0, cell, expected),
                 })?;
-                looked[slot(who)] = Some(asleep);
+                *slot(looked, who) = Some(asleep);
                 Ok(None)
             }
             Ask::Go(pick) => {
@@ -563,7 +586,7 @@ impl Member {
                     let asleep = !baton.woken.contains(&me)
                         && (baton.asleep.contains(&me) || word.load(Ordering::SeqCst) == expected)
                         && !due;
-                    baton.looked[slot(who)] = Some(asleep);
+                    *slot(&mut baton.looked, who) = Some(asleep);
                     continue;
                 }
                 Ask::Go(pick) => pick,
@@ -646,11 +669,11 @@ impl Member {
         let mut baton = self.run.arrive(who, Pending::Op);
         let Ask::Go(pick) = baton.ask else {
             drop(baton);
-            panic!(
+            reject(format!(
                 "blaze_core::world::threads::two: {} was asked to look at a wait while it stands \
                  at a wake or a reading of the clock",
                 named(who)
-            );
+            ));
         };
         // A run of `two_weak` asks nothing of `World.fits`.
         if let Some(cell) = cell {
@@ -677,12 +700,12 @@ impl Member {
         let mut baton = run.baton.lock();
         let exit = match exit {
             Ok(value) => {
-                baton.at[slot(who)] = At::Returned;
+                *slot(&mut baton.at, who) = At::Returned;
                 Exit::Returned(value)
             }
             Err(payload) if payload.is::<Stopped>() => Exit::Stopped,
             Err(payload) => {
-                baton.at[slot(who)] = At::Panicked;
+                *slot(&mut baton.at, who) = At::Panicked;
                 Exit::Panicked(payload)
             }
         };
@@ -741,7 +764,7 @@ fn start<'scope, 'env, T: Send + 'scope>(
         .name(String::from(name))
         .spawn_scoped(scope, move || member.top(body))
         .unwrap_or_else(|error| {
-            panic!("blaze_core::world::threads::two: starting {}: {error}", named(who))
+            reject(format!("blaze_core::world::threads::two: starting {}: {error}", named(who)))
         })
 }
 
@@ -753,17 +776,17 @@ fn drive(run: &Run, schedule: &[Step]) -> Standing {
     if let Some(late) = baton.at.iter().position(|at| *at == At::Starting) {
         let who = if late == 0 { 1 } else { 2 };
         drop(baton);
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::two: {} did not reach its first atomic operation or \
              return within {SCHEDULER_BOUND:?} of starting: it blocks on something that is not a \
              scheduled operation (a real lock, a channel, a sleep), which this world does not model",
             named(who)
-        );
+        ));
     }
     for (n, step) in schedule.iter().enumerate() {
         let who = if step.second { 2 } else { 1 };
         // A thread that has returned (or panicked) does nothing at its steps.
-        if !matches!(baton.at[slot(who)], At::Arrived(_)) {
+        if !matches!(*slot(&mut baton.at, who), At::Arrived(_)) {
             continue;
         }
         baton.turn = Some(who);
@@ -772,13 +795,13 @@ fn drive(run: &Run, schedule: &[Step]) -> Standing {
         run.signal.wait_while_for(&mut baton, |it| it.turn.is_some(), SCHEDULER_BOUND);
         if baton.turn.is_some() {
             drop(baton);
-            panic!(
+            reject(format!(
                 "blaze_core::world::threads::two: {} did not reach its next atomic operation or \
                  return within {SCHEDULER_BOUND:?} of step {n} of the schedule: it blocks on \
                  something that is not a scheduled operation (a real lock, a channel, a sleep), \
                  which this world does not model",
                 named(who)
-            );
+            ));
         }
         if let Some(refused) = baton.refused {
             return Standing::Refused(refused);
@@ -786,34 +809,36 @@ fn drive(run: &Run, schedule: &[Step]) -> Standing {
     }
     let mut stood = [Stood::Gone; 2];
     for who in [1, 2] {
-        stood[slot(who)] = match baton.at[slot(who)] {
+        let at = *slot(&mut baton.at, who);
+        *slot(&mut stood, who) = match at {
             At::Returned | At::Panicked => Stood::Gone,
             At::Arrived(Pending::Op) => Stood::Running,
             At::Arrived(Pending::Wait) => {
                 baton.turn = Some(who);
                 baton.ask = Ask::Look;
-                baton.looked[slot(who)] = None;
+                *slot(&mut baton.looked, who) = None;
                 run.signal.notify_all();
                 run.signal.wait_while_for(&mut baton, |it| it.turn.is_some(), SCHEDULER_BOUND);
                 if let Some(refused) = baton.refused {
                     return Standing::Refused(refused);
                 }
-                match baton.looked[slot(who)] {
+                let answer = *slot(&mut baton.looked, who);
+                match answer {
                     Some(true) => Stood::Asleep,
                     Some(false) => Stood::Running,
                     None => {
                         drop(baton);
-                        panic!(
+                        reject(format!(
                             "blaze_core::world::threads::two: {} did not answer whether its \
                              wait is asleep within {SCHEDULER_BOUND:?} of the schedule's end",
                             named(who)
-                        );
+                        ));
                     }
                 }
             }
             At::Starting => {
                 drop(baton);
-                panic!("blaze_core::world::threads::two: {} is starting after it arrived", named(who));
+                reject(format!("blaze_core::world::threads::two: {} is starting after it arrived", named(who)));
             }
         };
     }
@@ -827,10 +852,10 @@ fn ended<T>(exit: Exit<T>, stood: Stood, who: Who) -> Ended<T> {
         (Exit::Panicked(payload), _) => resume_unwind(payload),
         (Exit::Stopped, Stood::Running) => Ended::Running,
         (Exit::Stopped, Stood::Asleep) => Ended::Asleep,
-        (Exit::Stopped, Stood::Gone) => panic!(
+        (Exit::Stopped, Stood::Gone) => reject(format!(
             "blaze_core::world::threads::two: {} was stopped after the scheduler saw it end",
             named(who)
-        ),
+        )),
     }
 }
 
@@ -858,13 +883,13 @@ pub fn two<A: Send, B: Send>(
     #[blaze::consumes] second: impl FnOnce() -> B + Send,
 ) -> (Ended<A>, Ended<B>) {
     if cfg!(not(test)) {
-        panic!("blaze_core::world::threads::two: {NOT_SCHEDULED}");
+        reject(format!("blaze_core::world::threads::two: {NOT_SCHEDULED}"));
     }
     if ROLE.with_borrow(Option::is_some) {
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::two: called from a thread of a run of `two`: a run \
              inside a run is not modelled (`Blaze.Threads.turn` refuses it)"
-        );
+        ));
     }
     run_threads(Memory::Sequential, schedule, first, second)
 }
@@ -899,16 +924,16 @@ pub fn two_weak<A: Send, B: Send>(
     #[blaze::consumes] second: impl FnOnce() -> B + Send,
 ) -> (Ended<A>, Ended<B>) {
     if cfg!(not(test)) {
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::two_weak: {NOT_SCHEDULED} (in the weak world, \
              `Prog.valueWeak` of lean/Blaze/ThreadsWeak.lean)"
-        );
+        ));
     }
     if ROLE.with_borrow(Option::is_some) {
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::two_weak: called from a thread of a run: a run inside a \
              run is not modelled (`Blaze.Threads.turn` refuses it)"
-        );
+        ));
     }
     run_threads(Memory::Weak, schedule, first, second)
 }
@@ -949,12 +974,12 @@ fn run_threads<A: Send, B: Send>(
         }
     };
     LEFT.set(left);
-    let stood = match standing {
+    let [first_stood, second_stood] = match standing {
         Standing::Stood(stood) => stood,
         Standing::Refused(refused) => refuse(refused),
     };
-    let first = ended(one, stood[0], 1);
-    let second = ended(other, stood[1], 2);
+    let first = ended(one, first_stood, 1);
+    let second = ended(other, second_stood, 2);
     (first, second)
 }
 
@@ -962,7 +987,7 @@ fn run_threads<A: Send, B: Send>(
 fn refuse(Refused { who, cell, why }: Refused) -> ! {
     let who = named(who);
     match why {
-        Why::Unfit { cells } => panic!(
+        Why::Unfit { cells } => reject(format!(
             "blaze_core::world::threads::two: {who} touched the word at {cell:#x}, after which the \
              run's threads had touched {cells} words and used an ordering weaker than `SeqCst`: \
              this is not a run the world of threads models (its memory is sequentially \
@@ -970,24 +995,24 @@ fn refuse(Refused { who, cell, why }: Refused) -> ! {
              `World.fits`, docs/plan/design/proofs-for-sans-io.md, section 8); a run with \
              orderings weaker than `SeqCst` over more than one word is stated with `two_weak`, \
              the weak world (lean/Blaze/ThreadsWeak.lean)"
-        ),
-        Why::R1 { read } => panic!(
+        )),
+        Why::R1 { read } => reject(format!(
             "blaze_core::world::threads::two_weak: {who} wrote the word at {cell:#x} with an \
              ordering that does not release, after its relaxed read of the word at {read:#x}: \
              rule R1 of the weak world refuses it (that world has no promises, so a run that \
              could show load buffering is refused, not approximated; lean/Blaze/ThreadsWeak.lean)"
-        ),
-        Why::Lost => panic!(
+        )),
+        Why::Lost => reject(format!(
             "blaze_core::world::threads::two_weak: {who}'s step on the word at {cell:#x} found no \
              cell or message for it in the weak world: a rule of the runner is broken"
-        ),
-        Why::Outside { real, newest } => panic!(
+        )),
+        Why::Outside { real, newest } => reject(format!(
             "blaze_core::world::threads::two_weak: {who} found the word at {cell:#x} holding \
              {real}, but the newest message of its cell in the weak world holds {newest}: it was \
              written by something that is not a step of the run (`get_mut`, or std's operation \
              in a destructor of a thread that unwinds), or it is a new word at the address of one \
              dropped during the run; the weak world follows a word by its address for the whole run"
-        ),
+        )),
     }
 }
 
@@ -1000,14 +1025,14 @@ fn refuse(Refused { who, cell, why }: Refused) -> ! {
 /// else it panics. A real thread's park is `blaze_core::wait`.
 pub fn wait(word: &crate::atomic::AtomicU32, expected: u32, timed: bool) -> Woke {
     if cfg!(not(test)) {
-        panic!("blaze_core::world::threads::wait: {NOT_SCHEDULED}");
+        reject(format!("blaze_core::world::threads::wait: {NOT_SCHEDULED}"));
     }
     let Some(member) = here() else {
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::wait: called on a thread that is not one of a run's: a \
              wait and a wake of the threads world are only run by `two` (a real thread's park is \
              `blaze_core::wait`)"
-        );
+        ));
     };
     member.wait(Word::std(word), expected, if timed { Limit::Kernel } else { Limit::Never })
 }
@@ -1024,14 +1049,14 @@ pub fn wait(word: &crate::atomic::AtomicU32, expected: u32, timed: bool) -> Woke
 /// else it panics. A real thread's deadline wait is `blaze_core::wait`.
 pub fn wait_until(word: &crate::atomic::AtomicU32, expected: u32, deadline: Option<Duration>) -> Woke {
     if cfg!(not(test)) {
-        panic!("blaze_core::world::threads::wait_until: {NOT_SCHEDULED}");
+        reject(format!("blaze_core::world::threads::wait_until: {NOT_SCHEDULED}"));
     }
     let Some(member) = here() else {
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::wait_until: called on a thread that is not one of a \
              run's: a wait and a wake of the threads world are only run by `two` (a real \
              thread's park is `blaze_core::wait`)"
-        );
+        ));
     };
     let limit = match deadline {
         Some(deadline) => Limit::At(deadline.as_nanos()),
@@ -1049,17 +1074,17 @@ pub fn wait_until(word: &crate::atomic::AtomicU32, expected: u32, deadline: Opti
 /// any build but blaze-core's tests.
 pub fn clock(readings: &[Duration]) {
     if cfg!(not(test)) {
-        panic!("blaze_core::world::threads::clock: {NOT_SCHEDULED}");
+        reject(format!("blaze_core::world::threads::clock: {NOT_SCHEDULED}"));
     }
     if ROLE.with_borrow(Option::is_some) {
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::clock: called on a thread of a run of `two`: the script \
              of the clock's readings is installed by the thread that then calls `two`, before \
              the run"
-        );
+        ));
     }
     // The next reading last, so `now` takes it with `pop`.
-    let mut script = Vec::with_capacity_in(readings.len(), Global);
+    let mut script = Vec::with_capacity_in(readings.len().min(4096), Global);
     script.extend(readings.iter().rev().map(Duration::as_nanos));
     SCRIPT.set(Some(script));
 }
@@ -1072,14 +1097,14 @@ pub fn clock(readings: &[Duration]) {
 /// anywhere else it panics.
 pub fn now() -> Duration {
     if cfg!(not(test)) {
-        panic!("blaze_core::world::threads::now: {NOT_SCHEDULED}");
+        reject(format!("blaze_core::world::threads::now: {NOT_SCHEDULED}"));
     }
     let Some(member) = here() else {
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::now: called on a thread that is not one of a run's (or \
              one that unwinds): the world's clock moves only at a step of a run of `two`; after a \
              run, `time` reads where it was left"
-        );
+        ));
     };
     let who = member.who;
     let clock = member.op_with_world(None, |baton, _| {
@@ -1102,7 +1127,7 @@ pub fn now() -> Duration {
 /// any build but blaze-core's tests.
 pub fn time() -> Duration {
     if cfg!(not(test)) {
-        panic!("blaze_core::world::threads::time: {NOT_SCHEDULED}");
+        reject(format!("blaze_core::world::threads::time: {NOT_SCHEDULED}"));
     }
     let clock = match here() {
         Some(member) => {
@@ -1114,10 +1139,10 @@ pub fn time() -> Duration {
                 })
             })
         }
-        None if ROLE.with_borrow(Option::is_some) => panic!(
+        None if ROLE.with_borrow(Option::is_some) => reject(format!(
             "blaze_core::world::threads::time: called on a thread of a run of `two` while it \
              unwinds: the model has no steps after a thread ends"
-        ),
+        )),
         None => LEFT.get(),
     };
     duration(clock)
@@ -1131,14 +1156,14 @@ pub fn time() -> Duration {
 /// else it panics.
 pub fn wake(word: &crate::atomic::AtomicU32) -> bool {
     if cfg!(not(test)) {
-        panic!("blaze_core::world::threads::wake: {NOT_SCHEDULED}");
+        reject(format!("blaze_core::world::threads::wake: {NOT_SCHEDULED}"));
     }
     let Some(member) = here() else {
-        panic!(
+        reject(format!(
             "blaze_core::world::threads::wake: called on a thread that is not one of a run's: a \
              wait and a wake of the threads world are only run by `two` (a real thread's park is \
              `blaze_core::wait`)"
-        );
+        ));
     };
     member.wake(Word::std(word))
 }
@@ -1187,10 +1212,10 @@ impl Value for u32 {
 
     fn of_world(value: u64) -> u32 {
         u32::try_from(value).unwrap_or_else(|_| {
-            panic!(
+            reject(format!(
                 "blaze_core::world::threads::two_weak: a message of a `u32` word holds {value}, \
                  which no operation of a `u32` writes"
-            )
+            ))
         })
     }
 }
@@ -1208,19 +1233,19 @@ impl Value for u64 {
 impl Value for usize {
     fn to_world(self) -> u64 {
         u64::try_from(self).unwrap_or_else(|_| {
-            panic!(
+            reject(format!(
                 "blaze_core::world::threads::two_weak: a `usize` word holds {self}, which the weak \
                  world's `u64` messages cannot"
-            )
+            ))
         })
     }
 
     fn of_world(value: u64) -> usize {
         usize::try_from(value).unwrap_or_else(|_| {
-            panic!(
+            reject(format!(
                 "blaze_core::world::threads::two_weak: a message of a `usize` word holds {value}, \
                  which no operation of a `usize` writes"
-            )
+            ))
         })
     }
 }

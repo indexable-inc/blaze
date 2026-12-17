@@ -626,7 +626,7 @@ mod native {
     use super::{
         CancelToken, CommandInterruptOpts, EMERGENCY_TTY_RESTORE, INTERRUPT, SignalMode,
     };
-    use crate::run_signals::{self, By, Held, ParentSignals, Requests, SignalError};
+    use crate::run_signals::{self, By, Held, ParentSignals, Requests, SignalError, put_back};
 
     type Action = sig::sigaction;
 
@@ -660,12 +660,6 @@ mod native {
         action.sa_sigaction = handler;
         action.sa_flags = sig::SA_RESTART;
         action
-    }
-
-    fn put_back(signal: c_int, old: &Action) {
-        if let Err(error) = sigaction(signal, Some(old)) {
-            panic!("{error}: putting back a disposition this process read for it");
-        }
     }
 
     fn catch(
@@ -850,9 +844,11 @@ mod native {
             let tty_restore = opts.tty_restore.unwrap_or_else(stderr_is_tty);
             INTERRUPT.reset_state(tty_restore);
             // The holder serializes writers. Never recycle a generation.
-            let next = INTERRUPT.wake_generation.load(Ordering::SeqCst)
-                .checked_add(1)
-                .expect("command wake generation exhausted");
+            let Some(next) = INTERRUPT.wake_generation.load(Ordering::SeqCst).checked_add(1) else {
+                // All token generations are taken. A stale token must never become active again.
+                run_signals::release_holder();
+                return Err(SignalError::AlreadyHeld);
+            };
             INTERRUPT.wake_generation.store(next, Ordering::SeqCst);
             INTERRUPT.wake_read_fd.store(read_fd.as_raw_fd(), Ordering::SeqCst);
             INTERRUPT.wake_write_fd.store(write_fd.as_raw_fd(), Ordering::SeqCst);
@@ -905,8 +901,6 @@ mod native {
 
     impl Drop for CommandInterrupt {
         fn drop(&mut self) {
-            // A failed restore must not unwind past a published descriptor.
-            let mut restore_err = None;
             for (signal, saved) in [
                 #[cfg(target_os = "macos")]
                 (sig::SIGINFO, &self.info),
@@ -915,9 +909,7 @@ mod native {
                 (sig::SIGINT, &self.interrupt),
             ] {
                 let Some(old) = saved else { continue };
-                if let Err(error) = sigaction(signal, Some(old)) {
-                    restore_err.get_or_insert(error);
-                }
+                put_back(signal, old);
             }
             // Unpublish before waiting for outstanding users of either end.
             INTERRUPT.installed.store(false, Ordering::SeqCst);
@@ -934,9 +926,6 @@ mod native {
             INTERRUPT.reset_state(false);
             drop(self.wake_read.take());
             run_signals::release_holder();
-            if let Some(error) = restore_err {
-                panic!("{error}: putting back a disposition this process read for it");
-            }
         }
     }
 
@@ -1083,9 +1072,11 @@ mod fallback {
                 return Err(SignalError::AlreadyHeld);
             }
             INTERRUPT.reset_state(false);
-            let next = INTERRUPT.wake_generation.load(Ordering::SeqCst)
-                .checked_add(1)
-                .expect("command wake generation exhausted");
+            let Some(next) = INTERRUPT.wake_generation.load(Ordering::SeqCst).checked_add(1) else {
+                // All token generations are taken. A stale token must never become active again.
+                INTERRUPT.held.store(false, Ordering::SeqCst);
+                return Err(SignalError::AlreadyHeld);
+            };
             INTERRUPT.wake_generation.store(next, Ordering::SeqCst);
             INTERRUPT.installed.store(true, Ordering::SeqCst);
             Ok(CommandInterrupt(()))

@@ -139,7 +139,7 @@ pub fn start_linked(command: &Command, link: &Link<'_>) -> Result<Piped, LinkErr
 impl LinkedChild {
     /// Its process id; also its group's id where it leads one.
     pub fn pid(&self) -> u32 {
-        self.pid as u32
+        u32::from_ne_bytes(self.pid.to_ne_bytes())
     }
 
     /// The clock [`LinkedChild::wait_until`] reads: zero at its start.
@@ -326,7 +326,7 @@ fn watch_exit(pid: pid_t) -> io::Result<OwnedFd> {
     let kq = unsafe { OwnedFd::from_raw_fd(made.into_raw()) };
     crate::net::set_cloexec(kq.as_raw_fd())?;
     let change = Kevent {
-        ident: pid as usize,
+        ident: usize::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?,
         filter: Filter::PROC,
         flags: KeventFlags::ADD | KeventFlags::ONESHOT,
         fflags: NoteFlags::EXIT,

@@ -27,12 +27,13 @@ use crate::limb::{compute_n0_inv, u128_hi, u128_lo};
 
 /// Compare public curve constants during Montgomery parameter generation.
 const fn ge_const<const N: usize>(a: &[u64; N], b: &[u64; N]) -> bool {
-    let mut i = N;
-    while i > 0 {
-        i -= 1;
-        if a[i] != b[i] {
-            return a[i] > b[i];
+    let (mut lhs, mut rhs): (&[u64], &[u64]) = (a, b);
+    while let (Some((&x, xs)), Some((&y, ys))) = (lhs.split_last(), rhs.split_last()) {
+        if x != y {
+            return x > y;
         }
+        lhs = xs;
+        rhs = ys;
     }
     true
 }
@@ -40,13 +41,18 @@ const fn ge_const<const N: usize>(a: &[u64; N], b: &[u64; N]) -> bool {
 const fn sub_const<const N: usize>(a: &[u64; N], b: &[u64; N]) -> [u64; N] {
     let mut out = [0u64; N];
     let mut borrow = 0u64;
-    let mut i = 0usize;
-    while i < N {
-        let (d1, b1) = a[i].overflowing_sub(b[i]);
+    let (mut lhs, mut rhs): (&[u64], &[u64]) = (a, b);
+    let mut dst: &mut [u64] = &mut out;
+    while let (Some((&x, xs)), Some((&y, ys)), Some((word, rest))) =
+        (lhs.split_first(), rhs.split_first(), dst.split_first_mut())
+    {
+        let (d1, b1) = x.overflowing_sub(y);
         let (d2, b2) = d1.overflowing_sub(borrow);
-        out[i] = d2;
+        *word = d2;
         borrow = if b1 || b2 { 1 } else { 0 };
-        i += 1;
+        lhs = xs;
+        rhs = ys;
+        dst = rest;
     }
     out
 }
@@ -54,16 +60,18 @@ const fn sub_const<const N: usize>(a: &[u64; N], b: &[u64; N]) -> [u64; N] {
 /// Compute `2^k mod m` at compile time by repeated doubling.
 const fn pow2_mod_const<const N: usize>(m: &[u64; N], k: usize) -> [u64; N] {
     let mut cur = [0u64; N];
-    cur[0] = 1;
+    if let Some(low) = cur.first_mut() {
+        *low = 1;
+    }
     let mut step = 0usize;
     while step < k {
         let mut carry = 0u64;
-        let mut i = 0usize;
-        while i < N {
-            let next_carry = cur[i] >> 63;
-            cur[i] = (cur[i] << 1) | carry;
+        let mut words: &mut [u64] = &mut cur;
+        while let Some((word, rest)) = words.split_first_mut() {
+            let next_carry = *word >> 63;
+            *word = (*word << 1) | carry;
             carry = next_carry;
-            i += 1;
+            words = rest;
         }
         if carry != 0 || ge_const(&cur, m) {
             cur = sub_const(&cur, m);
@@ -76,7 +84,9 @@ const fn pow2_mod_const<const N: usize>(m: &[u64; N], k: usize) -> [u64; N] {
 /// Compute `m - 2` at compile time for Fermat inversion `a^(m - 2) mod m`.
 const fn sub_two_const<const N: usize>(m: &[u64; N]) -> [u64; N] {
     let mut two = [0u64; N];
-    two[0] = 2;
+    if let Some(low) = two.first_mut() {
+        *low = 2;
+    }
     sub_const(m, &two)
 }
 
@@ -93,7 +103,10 @@ impl<const N: usize> MontParams<N> {
     const fn new(m: [u64; N]) -> Self {
         Self {
             m,
-            n0_inv: compute_n0_inv(m[0]),
+            n0_inv: match m.first() {
+                Some(&low) => compute_n0_inv(low),
+                None => 0,
+            },
             r: pow2_mod_const(&m, 64 * N),
             r2: pow2_mod_const(&m, 128 * N),
             m_minus_2: sub_two_const(&m),
@@ -104,21 +117,14 @@ impl<const N: usize> MontParams<N> {
     fn ct_cond_sub(&self, a: &[u64; N], extra_carry: u64) -> [u64; N] {
         let mut diff = [0u64; N];
         let mut borrow = 0u64;
-        let mut i = 0usize;
-        while i < N {
-            let (d1, b1) = a[i].overflowing_sub(self.m[i]);
+        for ((dst, &x), &m) in diff.iter_mut().zip(a).zip(&self.m) {
+            let (d1, b1) = x.overflowing_sub(m);
             let (d2, b2) = d1.overflowing_sub(borrow);
-            diff[i] = d2;
+            *dst = d2;
             borrow = u64::from(b1) | u64::from(b2);
-            i += 1;
         }
         let sub_mask = Choice::from_u64_nz(extra_carry | (borrow ^ 1));
-        let mut out = [0u64; N];
-        let mut j = 0usize;
-        while j < N {
-            out[j] = sub_mask.select_u64(diff[j], a[j]);
-            j += 1;
-        }
+        let out = ct_select_limbs(sub_mask, diff, *a);
         zeroize_u64(&mut diff);
         out
     }
@@ -128,12 +134,10 @@ impl<const N: usize> MontParams<N> {
     fn add(&self, a: [u64; N], b: [u64; N]) -> [u64; N] {
         let mut sum = [0u64; N];
         let mut carry = 0u64;
-        let mut i = 0usize;
-        while i < N {
-            let total = u128::from(a[i]) + u128::from(b[i]) + u128::from(carry);
-            sum[i] = u128_lo(total);
+        for ((dst, &x), &y) in sum.iter_mut().zip(&a).zip(&b) {
+            let total = u128::from(x) + u128::from(y) + u128::from(carry);
+            *dst = u128_lo(total);
             carry = u128_hi(total);
-            i += 1;
         }
         let reduced = self.ct_cond_sub(&sum, carry);
         zeroize_u64(&mut sum);
@@ -145,24 +149,20 @@ impl<const N: usize> MontParams<N> {
     fn sub(&self, a: [u64; N], b: [u64; N]) -> [u64; N] {
         let mut diff = [0u64; N];
         let mut borrow = 0u64;
-        let mut i = 0usize;
-        while i < N {
-            let (d1, b1) = a[i].overflowing_sub(b[i]);
+        for ((dst, &x), &y) in diff.iter_mut().zip(&a).zip(&b) {
+            let (d1, b1) = x.overflowing_sub(y);
             let (d2, b2) = d1.overflowing_sub(borrow);
-            diff[i] = d2;
+            *dst = d2;
             borrow = u64::from(b1) | u64::from(b2);
-            i += 1;
         }
         let add_m = Choice::from_u64_nz(borrow);
         let mut carry = 0u64;
         let mut out = [0u64; N];
-        let mut j = 0usize;
-        while j < N {
-            let mj = add_m.select_u64(self.m[j], 0);
-            let total = u128::from(diff[j]) + u128::from(mj) + u128::from(carry);
-            out[j] = u128_lo(total);
+        for ((dst, &x), &m) in out.iter_mut().zip(&diff).zip(&self.m) {
+            let mj = add_m.select_u64(m, 0);
+            let total = u128::from(x) + u128::from(mj) + u128::from(carry);
+            *dst = u128_lo(total);
             carry = u128_hi(total);
-            j += 1;
         }
         zeroize_u64(&mut diff);
         out
@@ -173,39 +173,36 @@ impl<const N: usize> MontParams<N> {
         let mut t = [0u64; N];
         let mut t_hi = 0u64;
 
-        let mut i = 0usize;
-        while i < N {
+        for &word in &a {
             // Each multiply-add fits: (2^64 - 1)^2 + 2*(2^64 - 1) = 2^128 - 1.
-            let ai = u128::from(a[i]);
+            let ai = u128::from(word);
             let mut carry = 0u64;
-            let mut j = 0usize;
-            while j < N {
-                let prod = ai * u128::from(b[j]) + u128::from(t[j]) + u128::from(carry);
-                t[j] = u128_lo(prod);
+            for (dst, &bj) in t.iter_mut().zip(&b) {
+                let prod = ai * u128::from(bj) + u128::from(*dst) + u128::from(carry);
+                *dst = u128_lo(prod);
                 carry = u128_hi(prod);
-                j += 1;
             }
             let sum_hi = u128::from(t_hi) + u128::from(carry);
             let t_n = u128_lo(sum_hi);
             let t_n1 = u128_hi(sum_hi);
 
             // 2. u = t[0] * n0_inv mod 2^64; t = (t + u * m) >> 64
-            let u = u128::from(t[0].wrapping_mul(self.n0_inv));
-            let first = u * u128::from(self.m[0]) + u128::from(t[0]);
-            let mut red_carry = u128_hi(first);
-            let mut k = 1usize;
-            while k < N {
-                let prod = u * u128::from(self.m[k]) + u128::from(t[k]) + u128::from(red_carry);
-                t[k - 1] = u128_lo(prod);
-                red_carry = u128_hi(prod);
-                k += 1;
+            let mut words = t.iter_mut().zip(&self.m);
+            if let Some((mut prev, &m0)) = words.next() {
+                let u = u128::from(prev.wrapping_mul(self.n0_inv));
+                let mut red_carry = u128_hi(u * u128::from(m0) + u128::from(*prev));
+                for (current, &mk) in words {
+                    let prod = u * u128::from(mk) + u128::from(*current) + u128::from(red_carry);
+                    *prev = u128_lo(prod);
+                    red_carry = u128_hi(prod);
+                    prev = current;
+                }
+                let hi_sum = u128::from(t_n) + u128::from(red_carry);
+                *prev = u128_lo(hi_sum);
+                // Both summands are single carry bits. For reduced inputs the
+                // next accumulator is < b + m <= 2m, so one subtraction suffices.
+                t_hi = t_n1 + u128_hi(hi_sum);
             }
-            let hi_sum = u128::from(t_n) + u128::from(red_carry);
-            t[N - 1] = u128_lo(hi_sum);
-            // Both summands are single carry bits. For reduced inputs the
-            // next accumulator is < b + m <= 2m, so one subtraction suffices.
-            t_hi = t_n1 + u128_hi(hi_sum);
-            i += 1;
         }
         let reduced = self.ct_cond_sub(&t, t_hi);
         zeroize_u64(&mut t);
@@ -227,19 +224,18 @@ impl<const N: usize> MontParams<N> {
     #[inline]
     fn from_mont(&self, x_mont: [u64; N]) -> [u64; N] {
         let mut one = [0u64; N];
-        one[0] = 1;
+        if let Some(low) = one.first_mut() {
+            *low = 1;
+        }
         self.mont_mul(x_mont, one)
     }
 
     /// Constant-time modular inversion `a^(-1) mod m` in Montgomery form via Fermat's Little Theorem.
     fn mont_inv(&self, a_mont: [u64; N]) -> [u64; N] {
         let mut acc = self.r; // 1 in Montgomery form
-        let mut bit = 64 * N;
-        while bit > 0 {
-            bit -= 1;
+        for bit in bits_be(&self.m_minus_2) {
             acc = self.mont_sq(acc);
-            let limb = self.m_minus_2[bit >> 6];
-            let b = Choice::from_u64_nz((limb >> (bit & 63)) & 1);
+            let b = Choice::from_u64_nz(bit);
             let mut mul = self.mont_mul(acc, a_mont);
             acc = ct_select_limbs(b, mul, acc);
             zeroize_u64(&mut mul);
@@ -250,12 +246,10 @@ impl<const N: usize> MontParams<N> {
     /// Constant-time check that `x < m`.
     fn ct_lt_m(&self, x: &[u64; N]) -> Choice {
         let mut borrow = 0u64;
-        let mut i = 0usize;
-        while i < N {
-            let (d1, b1) = x[i].overflowing_sub(self.m[i]);
+        for (&word, &m) in x.iter().zip(&self.m) {
+            let (d1, b1) = word.overflowing_sub(m);
             let (_, b2) = d1.overflowing_sub(borrow);
             borrow = u64::from(b1) | u64::from(b2);
-            i += 1;
         }
         Choice::from_u64_nz(borrow)
     }
@@ -269,10 +263,8 @@ impl<const N: usize> MontParams<N> {
 #[inline]
 fn ct_select_limbs<const N: usize>(cond: Choice, if_true: [u64; N], if_false: [u64; N]) -> [u64; N] {
     let mut out = [0u64; N];
-    let mut i = 0usize;
-    while i < N {
-        out[i] = cond.select_u64(if_true[i], if_false[i]);
-        i += 1;
+    for ((dst, &x), &y) in out.iter_mut().zip(&if_true).zip(&if_false) {
+        *dst = cond.select_u64(x, y);
     }
     out
 }
@@ -280,10 +272,8 @@ fn ct_select_limbs<const N: usize>(cond: Choice, if_true: [u64; N], if_false: [u
 #[inline]
 fn ct_is_zero_limbs<const N: usize>(x: &[u64; N]) -> Choice {
     let mut acc = 0u64;
-    let mut i = 0usize;
-    while i < N {
-        acc |= x[i];
-        i += 1;
+    for &word in x {
+        acc |= word;
     }
     Choice::from_u64_nz(acc).not()
 }
@@ -291,40 +281,38 @@ fn ct_is_zero_limbs<const N: usize>(x: &[u64; N]) -> Choice {
 #[inline]
 fn ct_eq_limbs<const N: usize>(a: &[u64; N], b: &[u64; N]) -> Choice {
     let mut diff = 0u64;
-    let mut i = 0usize;
-    while i < N {
-        diff |= a[i] ^ b[i];
-        i += 1;
+    for (&x, &y) in a.iter().zip(b) {
+        diff |= x ^ y;
     }
     Choice::from_u64_nz(diff).not()
+}
+
+fn bits_be(words: &[u64]) -> impl Iterator<Item = u64> + '_ {
+    words.iter().rev().flat_map(|&word| (0..64).rev().map(move |bit| (word >> bit) & 1))
 }
 
 fn limbs_from_be_slice<const N: usize>(bytes: &[u8]) -> Option<[u64; N]> {
     if bytes.len() != N * 8 {
         return None;
     }
+    Some(decode_limbs(bytes))
+}
+
+/// Callers either validate the width or supply a curve-sized seed or HMAC tag.
+fn decode_limbs<const N: usize>(bytes: &[u8]) -> [u64; N] {
     let mut limbs = [0u64; N];
-    let mut i = 0usize;
-    while i < N {
-        let start = (N - 1 - i) * 8;
-        let chunk = bytes.get(start..start + 8)?;
+    for (dst, chunk) in limbs.iter_mut().zip(bytes.rchunks_exact(8)) {
         let mut arr = [0u8; 8];
         arr.copy_from_slice(chunk);
-        limbs[i] = u64::from_be_bytes(arr);
+        *dst = u64::from_be_bytes(arr);
         zeroize_bytes(&mut arr);
-        i += 1;
     }
-    Some(limbs)
+    limbs
 }
 
 fn limbs_to_be_bytes<const N: usize>(limbs: &[u64; N], out: &mut [u8]) {
-    let mut i = 0usize;
-    while i < N {
-        let start = (N - 1 - i) * 8;
-        if let Some(dst) = out.get_mut(start..start + 8) {
-            dst.copy_from_slice(&limbs[i].to_be_bytes());
-        }
-        i += 1;
+    for (dst, word) in out.rchunks_exact_mut(8).zip(limbs) {
+        dst.copy_from_slice(&word.to_be_bytes());
     }
 }
 
@@ -468,11 +456,9 @@ impl<const N: usize> Curve<N> {
     /// Constant-time scalar multiplication `[scalar]P` (double-and-add-always, zero secret branches).
     fn scalar_mul_ct(&self, scalar: &[u64; N], point: Point<N>) -> Point<N> {
         let mut acc = self.identity();
-        let mut bit = 64 * N;
-        while bit > 0 {
-            bit -= 1;
+        for bit in bits_be(scalar) {
             acc = self.add(acc, acc);
-            let b = Choice::from_u64_nz((scalar[bit >> 6] >> (bit & 63)) & 1);
+            let b = Choice::from_u64_nz(bit);
             let mut added = self.add(acc, point);
             acc = Self::ct_select_point(b, added, acc);
             added.wipe();
@@ -485,17 +471,13 @@ impl<const N: usize> Curve<N> {
         let g = self.generator();
         let g_plus_q = self.add(g, q);
         let mut acc = self.identity();
-        let mut bit = 64 * N;
-        while bit > 0 {
-            bit -= 1;
+        for (b1, b2) in bits_be(u1).zip(bits_be(u2)) {
             acc = self.add(acc, acc);
-            let b1 = (u1[bit >> 6] >> (bit & 63)) & 1;
-            let b2 = (u2[bit >> 6] >> (bit & 63)) & 1;
-            match (b1, b2) {
-                (1, 0) => acc = self.add(acc, g),
-                (0, 1) => acc = self.add(acc, q),
-                (1, 1) => acc = self.add(acc, g_plus_q),
-                _ => {}
+            match (b1 != 0, b2 != 0) {
+                (true, false) => acc = self.add(acc, g),
+                (false, true) => acc = self.add(acc, q),
+                (true, true) => acc = self.add(acc, g_plus_q),
+                (false, false) => {}
             }
         }
         acc
@@ -524,9 +506,13 @@ impl<const N: usize> Curve<N> {
         let Some((x, y)) = self.to_affine(pt) else {
             return false;
         };
-        out[0] = 0x04;
-        limbs_to_be_bytes(&x, &mut out[1..1 + coord_len]);
-        limbs_to_be_bytes(&y, &mut out[1 + coord_len..]);
+        let Some((tag, coords)) = out.split_first_mut() else {
+            return false;
+        };
+        *tag = 0x04;
+        let (x_bytes, y_bytes) = coords.split_at_mut(coord_len);
+        limbs_to_be_bytes(&x, x_bytes);
+        limbs_to_be_bytes(&y, y_bytes);
         true
     }
 
@@ -683,57 +669,42 @@ fn encode_ecdsa_der_sig<const N: usize>(
     r: &[u64; N],
     s: &[u64; N],
     out: &mut [u8; 104],
-) -> usize {
-    let width = N * 8;
+) -> Option<usize> {
     let mut r_be = [0u8; 48];
     let mut s_be = [0u8; 48];
-    limbs_to_be_bytes(r, &mut r_be[..width]);
-    limbs_to_be_bytes(s, &mut s_be[..width]);
+    let width = N.checked_mul(8)?;
+    let r_bytes = r_be.get_mut(..width)?;
+    let s_bytes = s_be.get_mut(..width)?;
+    limbs_to_be_bytes(r, r_bytes);
+    limbs_to_be_bytes(s, s_bytes);
 
-    fn strip(buf: &[u8]) -> &[u8] {
-        let mut start = 0usize;
-        while start + 1 < buf.len() && buf[start] == 0 {
-            start += 1;
+    // Both signature integers are nonzero. Lengths fit in DER short form.
+    let capacity = out.len();
+    let mut dst = out.iter_mut();
+    *dst.next()? = 0x30;
+    let seq_len = dst.next()?;
+    for bytes in [r_bytes, s_bytes] {
+        let start = bytes.iter().position(|&byte| byte != 0)?;
+        let value = bytes.get(start..)?;
+        let pad = (*value.first()? & 0x80) != 0;
+        *dst.next()? = 0x02;
+        *dst.next()? = match u8::try_from(value.len() + usize::from(pad)) {
+            Ok(n) => n,
+            Err(_) => return None,
+        };
+        if pad {
+            *dst.next()? = 0;
         }
-        &buf[start..]
+        for &byte in value {
+            *dst.next()? = byte;
+        }
     }
-    let r_sl = strip(&r_be[..width]);
-    let s_sl = strip(&s_be[..width]);
-    let r_pad = usize::from((r_sl[0] & 0x80) != 0);
-    let s_pad = usize::from((s_sl[0] & 0x80) != 0);
-
-    let r_len = r_sl.len() + r_pad;
-    let s_len = s_sl.len() + s_pad;
-    let seq_len = (2 + r_len) + (2 + s_len);
-
-    let mut pos = 0usize;
-    out[pos] = 0x30;
-    pos += 1;
-    out[pos] = u8::try_from(seq_len).unwrap_or(0);
-    pos += 1;
-
-    out[pos] = 0x02;
-    pos += 1;
-    out[pos] = u8::try_from(r_len).unwrap_or(0);
-    pos += 1;
-    if r_pad == 1 {
-        out[pos] = 0x00;
-        pos += 1;
-    }
-    out[pos..pos + r_sl.len()].copy_from_slice(r_sl);
-    pos += r_sl.len();
-
-    out[pos] = 0x02;
-    pos += 1;
-    out[pos] = u8::try_from(s_len).unwrap_or(0);
-    pos += 1;
-    if s_pad == 1 {
-        out[pos] = 0x00;
-        pos += 1;
-    }
-    out[pos..pos + s_sl.len()].copy_from_slice(s_sl);
-    pos += s_sl.len();
-    pos
+    let len = capacity - dst.len();
+    *seq_len = match u8::try_from(len - 2) {
+        Ok(n) => n,
+        Err(_) => return None,
+    };
+    Some(len)
 }
 
 /// Borrow the fixed-width scalar and any embedded public point directly from SEC1 DER.
@@ -810,7 +781,7 @@ impl<const N: usize> Curve<N> {
         // The caller supplies only one seed. Expand rejected inputs with a
         // domain-separated PRF instead of folding them onto small scalars.
         loop {
-            let mut scalar = limbs_from_be_slice::<N>(rand).expect("curve scalar width");
+            let mut scalar = decode_limbs::<N>(rand);
             let valid = self.is_valid_scalar(&scalar);
             zeroize_u64(&mut scalar);
             if valid {
@@ -904,7 +875,7 @@ pub fn p256_verify_ecdsa_sha256(public_key: &[u8], message: &[u8], sig_der: &[u8
 #[must_use]
 pub fn p256_verify_ecdsa_sha384(public_key: &[u8], message: &[u8], sig_der: &[u8]) -> bool {
     let digest = sha512::hash_384(message);
-    let Some(z) = limbs_from_be_slice::<4>(&digest[..32]) else {
+    let Some(z) = digest.get(..32).and_then(limbs_from_be_slice::<4>) else {
         return false;
     };
     P256.verify_ecdsa_der(public_key, z, sig_der)
@@ -925,7 +896,9 @@ pub fn p384_verify_ecdsa_sha384(public_key: &[u8], message: &[u8], sig_der: &[u8
 pub fn p384_verify_ecdsa_sha256(public_key: &[u8], message: &[u8], sig_der: &[u8]) -> bool {
     let digest = blaze_sha256::digest(message);
     let mut padded = [0u8; 48];
-    padded[16..].copy_from_slice(&digest);
+    for (dst, byte) in padded.iter_mut().skip(16).zip(digest) {
+        *dst = byte;
+    }
     let Some(z) = limbs_from_be_slice::<6>(&padded) else {
         return false;
     };
@@ -970,8 +943,7 @@ impl<const N: usize> Curve<N> {
             None
         } else {
             let mut out = [0u8; 104];
-            let len = encode_ecdsa_der_sig(&r, &s, &mut out);
-            Some((out, len))
+            encode_ecdsa_der_sig(&r, &s, &mut out).map(|len| (out, len))
         };
         zeroize_u64(&mut r);
         zeroize_u64(&mut s);
@@ -986,7 +958,7 @@ impl<const N: usize> Curve<N> {
         mut digest: [u8; B],
         mac: impl Fn(&[u8], &[&[u8]]) -> [u8; B],
     ) -> ([u8; 104], usize) {
-        let mut raw = limbs_from_be_slice::<N>(&digest).expect("curve digest width");
+        let mut raw = decode_limbs::<N>(&digest);
         let mut z = self.fq.reduce_limbs(&raw);
         zeroize_u64(&mut raw);
         limbs_to_be_bytes(&z, &mut digest);
@@ -1004,7 +976,7 @@ impl<const N: usize> Curve<N> {
 
         loop {
             v = mac(&k, &[&v]);
-            let mut nonce = limbs_from_be_slice::<N>(&v).expect("curve nonce width");
+            let mut nonce = decode_limbs::<N>(&v);
             let signature = self.sign_candidate(&nonce, &d_m, &z_m);
             zeroize_u64(&mut nonce);
             if let Some(result) = signature {
@@ -1093,8 +1065,9 @@ impl P256SigningKey {
             0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x27,
             0x30, 0x25, 0x02, 0x01, 0x01, 0x04, 0x20,
         ];
-        out[..35].copy_from_slice(&PREFIX);
-        out[35..].copy_from_slice(&self.scalar_be);
+        for (dst, &byte) in out.iter_mut().zip(PREFIX.iter().chain(&self.scalar_be)) {
+            *dst = byte;
+        }
         out
     }
 
