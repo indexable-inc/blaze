@@ -2,7 +2,7 @@
   "crate": "blaze-frost",
   "status": "dirty",
   "wave": 3,
-  "last_pr": 4057,
+  "last_pr": 4079,
   "fixed": [
     {
       "pr": 3914,
@@ -17,7 +17,7 @@
       ]
     },
     {
-      "pr": 4057,
+      "pr": 4079,
       "lane": "H221",
       "severity": "P2",
       "summary": "Enforce the two-signer minimum when constructing a signing package",
@@ -28,7 +28,7 @@
       ]
     },
     {
-      "pr": 4057,
+      "pr": 4079,
       "lane": "H221",
       "severity": "P2",
       "summary": "Reduce temporary secret copies and clear secret-bearing SHA-512 state",
