@@ -458,7 +458,7 @@ static const RealLeafTarget RUNG1_REAL_LEAVES[] = {
     { "crates/blaze-fixed/src/planted.rs", "" },
     { "crates/blaze-format-core/src/placed.rs", "" },
     { "crates/blaze-format-core/src/planted.rs", "" },
-    { "crates/parser/src/line_break.rs", "" },
+    { "tools/mblaze/tests/line_break_root.rs", "" },
     /* Wave E: 6 COMPLETE real multi-file Blaze crates -> strict ISO C99 .o */
     { "crates/blaze-fixed/src/lib.rs", "" },
     { "crates/edition/src/lib.rs", "" },
@@ -623,6 +623,8 @@ static bool run_case(
     } else if (tc->extern_mode == 3) {
         n = snprintf(ext_flags, sizeof(ext_flags),
                      "--extern blaze_rng=crates/blaze-rng/src/lib.rs "
+                     "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
+                     "--extern blaze_own=crates/blaze-own/src/lib.rs "
                      "--extern blaze_leb128=crates/blaze-leb128/src/lib.rs "
                      "--extern blaze_int=crates/blaze-int/src/lib.rs "
                      "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "

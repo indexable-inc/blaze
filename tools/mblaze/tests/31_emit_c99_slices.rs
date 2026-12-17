@@ -74,7 +74,52 @@ fn lane_total(input: Option<usize>, calls: &mut usize) -> usize {
     total
 }
 
+fn read_chunks(input: &[u8]) -> Result<(u16, u32), ()> {
+    let (head, tail) = input.split_first_chunk().ok_or(())?;
+    let head = u16::from_le_bytes(*head);
+    let last = tail.last_chunk().ok_or(())?;
+    Ok((head, u32::from_be_bytes(*last)))
+}
+
 fn main() {
+    let (low, high) = read_chunks(&[1u8, 2, 3, 4, 5, 6]).unwrap();
+    assert_eq!(low, 0x0201u16);
+    assert_eq!(high, 0x03040506u32);
+    let mut bytes = [b'A', b':', b'B', b':'];
+    bytes.make_ascii_lowercase();
+    assert!(bytes[1..].is_ascii());
+    assert_eq!(*bytes.first_mut().unwrap(), b'a');
+    let (first, tail) = bytes.split_first_mut().unwrap();
+    *first = b'c';
+    assert_eq!(tail[1], b'b');
+    bytes.rotate_left(1);
+    let mut fields = bytes.splitn(2, |&b| b == b':');
+    assert_eq!(fields.next().unwrap().len(), 0usize);
+    assert_eq!(fields.next().unwrap(), b"b:c");
+    assert!(fields.next().is_none());
+    assert!(bytes.splitn(0, |&b| b == b':').next().is_none());
+    let mut runs = 0usize;
+    for field in bytes.splitn(1, |&b| b == b':') {
+        runs += field.len();
+    }
+    assert_eq!(runs, 4usize);
+    let empty: &[u8] = &[];
+    assert_eq!(empty.splitn(2, |_| false).count(), 1usize);
+    assert!(bytes.splitn(2, |&b| b == b':').any(|field| field.len() == 3));
+    let borrowed = [&bytes, &bytes];
+    for arr in borrowed.iter() {
+        assert_eq!(arr.chunks_exact(2).len(), 2usize);
+        assert_eq!(arr.windows(3).count(), 2usize);
+    }
+    let mut kept = Vec::new();
+    kept.push(1u8);
+    kept.push(2u8);
+    kept.retain_mut(|item| {
+        *item += 1;
+        *item > 2
+    });
+    assert_eq!(kept.len(), 1usize);
+    assert_eq!(kept.pop().unwrap(), 3u8);
     let mut calls = 0usize;
     assert_eq!(lane_total(Some(12), &mut calls), 24usize);
     assert_eq!(calls, 1usize);
@@ -145,7 +190,8 @@ fn main() {
     assert_eq!(remainder.len(), 2usize);
     assert_eq!(remainder[0], b'a');
     let mut values: Vec<u8> = Vec::new();
-    assert!(values.try_reserve_exact(usize::MAX).is_err());
+    let refused: Result<(), alloc::collections::TryReserveError> = values.try_reserve_exact(usize::MAX);
+    assert!(refused.is_err());
     assert_eq!(values.capacity(), 0usize);
     assert!(values.try_reserve_exact(1usize).is_ok());
     assert!(values.capacity() >= 1usize);

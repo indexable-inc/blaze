@@ -88,6 +88,13 @@ fn strings() {
     assert!(owned.as_str() == "é");
     let from = String::from("blaze");
     assert!(from.as_str() == "blaze");
+    let multiline = String::from("first\nsecond");
+    let mut lines = multiline.lines();
+    assert!(lines.next() == Some("first"));
+    assert!(lines.next() == Some("second"));
+    assert!(lines.next().is_none());
+    assert!((&multiline).starts_with("first"));
+    assert!(String::from("  trimmed ").trim() == "trimmed");
     let converted: String = "rust".into();
     assert!(converted.as_str() == "rust");
     let mut formatted = String::new();

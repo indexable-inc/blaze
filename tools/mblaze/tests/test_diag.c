@@ -384,12 +384,15 @@ static void test_integer_match_coverage(char *mblaze) {
         "fn pair(x: Option<u32>, n: usize) -> u32 { match (x,n) {\n"
         "    (Some(v),1) => v, (_,0) | (_,2..) => 0, (None,1) if n == 1 => 1 } }\n"
         "fn payload(x: Option<u32>, n: usize) -> u32 { match (x,n) {\n"
-        "    (Some(0),1) => 1, (None,1) | (_,0) | (_,2..) => 0 } }\n";
+        "    (Some(0),1) => 1, (None,1) | (_,0) | (_,2..) => 0 } }\n"
+        /* The two variants cover different tuple slots. [(None, Some(1))] is missing. */
+        "fn crossed(xs: &[(Option<u8>, Option<u8>)]) -> u8 { match xs {\n"
+        "    [] | [_, _, ..] => 0, [(Some(_), _)] | [(_, None)] => 1 } }\n";
     char out[16384];
 
     run_mblaze(mblaze, resolve_bad, (char *[]){"--jsonl-errors", NULL}, out, sizeof(out));
-    expect_occurrences(out, "\"stage\":\"resolve\"", 4u);
-    expect_occurrences(out, "\"msg\":\"non-exhaustive match", 4u);
+    expect_occurrences(out, "\"stage\":\"resolve\"", 5u);
+    expect_occurrences(out, "\"msg\":\"non-exhaustive match", 5u);
 }
 
 int main(int argc, char **argv) {

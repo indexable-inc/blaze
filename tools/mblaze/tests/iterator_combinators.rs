@@ -202,6 +202,76 @@ fn repeated_byte(value: &u8) -> [u8; 2] { [*value, *value] }
 
 fn discard_byte(_value: &u8) {}
 
+fn numbered() -> core::iter::Map<core::ops::Range<u8>, fn(u8) -> Byte> {
+    let ctor: fn(u8) -> Byte = Byte;
+    (1u8..4u8).map(ctor)
+}
+
+struct Batch(u8);
+
+impl IntoIterator for Batch {
+    type Item = u8;
+    type IntoIter = Counter;
+
+    fn into_iter(self) -> Counter { Counter { front: 0, end: self.0 } }
+}
+
+struct Keys<'a, T, F> {
+    rows: &'a [T],
+    key: F,
+}
+
+impl<'a, T, K: PartialEq, F: FnMut(&T) -> K> Iterator for Keys<'a, T, F> {
+    type Item = K;
+
+    fn next(&mut self) -> Option<K> {
+        let (row, rest) = self.rows.split_first()?;
+        self.rows = rest;
+        Some((self.key)(row))
+    }
+}
+
+fn keys<'a, T, K: PartialEq, F: FnMut(&T) -> K>(rows: &'a [T], key: F) -> Keys<'a, T, F> {
+    Keys { rows, key }
+}
+
+fn adapters() {
+    let data = [1u8, 2, 3, 2];
+    assert!(keys(&data, |&v| v + 1).sum::<u8>() == 12);
+    let (at, _) = data.iter().enumerate().skip(1).rfind(|(_, x)| **x == 2).unwrap();
+    assert!(at == 3);
+    let slices: [&[u8]; 2] = [&[], &data];
+    assert!(slices.iter().filter(|part| !part.is_empty()).count() == 1);
+    let mut runs = "left*middle*right".rsplit('*');
+    assert!(runs.next().unwrap() == "right");
+    assert!(runs.rev().next().unwrap() == "left");
+    assert!("aλb".split('λ').rev().next().unwrap() == "b");
+    let mut rows = Vec::new();
+    rows.push((1u8, 2u8));
+    rows.push((3u8, 4u8));
+    let last: (u8, u8) = rows.into_iter().rev().next().unwrap();
+    assert!(last.0 == 3);
+    assert!((1u8..4u8).flat_map(|n| Batch(n)).sum::<u8>() == 4);
+    let mut iter = numbered();
+    assert!(iter.next().unwrap().0 == 1);
+    let mut bytes = [1u8, 2, 3];
+    for (i, x) in bytes.iter_mut().enumerate().rev() {
+        if i == 2 { *x = 4; }
+    }
+    assert!(bytes.iter().cycle().take(5).copied().sum::<u8>() == 10);
+    let mut stack = bytes.iter().rev();
+    assert!(stack.by_ref().take(2).copied().sum::<u8>() == 6);
+    assert!(stack.next() == Some(&1u8));
+    assert!(core::iter::repeat(4u8).take(2).sum::<u8>() == 8);
+    assert!((1u8..4u8).rev().scan(0u8, |sum, x| {
+        *sum += x;
+        Some(*sum)
+    }).sum::<u8>() == 14);
+    assert!(bytes.iter().flat_map(|x| -> Result<u8, u8> {
+        if *x == 2 { Err(0) } else { Ok(*x) }
+    }).sum::<u8>() == 5);
+}
+
 fn callables() {
     let bytes = [1u8, 2, 3];
     assert!(bytes.iter().map(read_byte).sum::<u8>() == 6);
@@ -221,10 +291,33 @@ fn callables() {
     }
 }
 
+fn split_unquoted(text: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    text.split(move |ch: char| {
+        if ch == '"' { quoted = !quoted; }
+        ch == '|' && !quoted
+    })
+}
+
+fn first_n<const N: usize>(text: &[u8]) -> Option<&[u8]> {
+    text.get(..N)
+}
+
 fn main() {
+    let mut pieces = split_unquoted("a|\"b|c\"|d");
+    assert!(pieces.next() == Some("a"));
+    assert!(pieces.next() == Some("\"b|c\""));
+    assert!(pieces.next() == Some("d"));
+    assert!(pieces.next().is_none());
+    let input = [1u8, 2, 3];
+    assert!(input.get(1..).and_then(first_n::<2>).is_some());
+    let bytes = [200u8, 50u8, 30u8];
+    assert!(bytes.iter().copied().fold(0u8, u8::saturating_add) == 255u8);
+    assert!(bytes.iter().map(|x| *x).try_fold(0u8, u8::checked_add).is_none());
     built_in_sources();
     ranges();
     custom();
     terminals();
     callables();
+    adapters();
 }

@@ -428,7 +428,7 @@ static const ChainTarget TARGETS[] = {
     { "Rung 1a", "crates/blaze-fixed/src/planted.rs",          true,  false, 0, false },
     { "Rung 2a", "crates/blaze-format-core/src/placed.rs",     true,  false, 0, false },
     { "Rung 2a", "crates/blaze-format-core/src/planted.rs",    true,  false, 0, false },
-    { "Rung 3a", "crates/parser/src/line_break.rs",            true,  false, 0, true  },
+    { "Rung 3a", "tests/line_break_root.rs",                   true,  true,  0, true  },
     { "Wave E",  "crates/blaze-fixed/src/lib.rs",              true,  false, 0, false },
     { "Wave E",  "crates/edition/src/lib.rs",                  true,  false, 0, false },
     { "Wave E",  "crates/blaze-unicode/src/lib.rs",            true,  false, 0, false },
@@ -672,6 +672,8 @@ int main(int argc, char **argv) {
         } else if (TARGETS[i].extern_mode == 4) {
             n = snprintf(ext_flags, sizeof(ext_flags),
                          "--extern blaze_rng=crates/blaze-rng/src/lib.rs "
+                         "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
+                         "--extern blaze_own=crates/blaze-own/src/lib.rs "
                          "--extern blaze_leb128=crates/blaze-leb128/src/lib.rs "
                          "--extern blaze_int=crates/blaze-int/src/lib.rs "
                          "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "

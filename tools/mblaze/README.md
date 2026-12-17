@@ -112,6 +112,11 @@ each crate separately with its dependencies and replay diagnostics in graph
 order. The compiler accepts `-j4`, `-j 4` and `--jobs 4`. The job count
 ranges from 1 through 1024 and defaults to one.
 
+From the repository root, run `mblaze --check --workspace tools/mblaze/tests/scope_driver`
+to check the generic scope walk without compiling all of bootstrap. The fixture
+calls `resolve_crates` with concrete source and worker types so Stage-0 checks
+generic bodies that a standalone `blaze-scope` check skips.
+
 `--print-graph-deps` extends each `--print-graph` row with tab-separated
 fields for direct dependency indices, crate directory and active features.
 Indices refer to zero-based output rows. Lists use commas.

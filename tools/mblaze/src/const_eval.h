@@ -491,5 +491,6 @@ bool mb_const_instantiate_struct(
 );
 const MbConstMonoEntry *mb_const_find_mono(const MbConstEnv *env, MbStr mangled_key);
 uint64_t mb_reflect_type_id(const MbType *ty);
+MbStr mb_reflect_field_name(MbArena *arena, const MbItem *def, const MbVariantDecl *variant, size_t index);
 
 #endif /* MBLAZE_CONST_EVAL_H */

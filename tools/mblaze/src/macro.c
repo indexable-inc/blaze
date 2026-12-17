@@ -2401,6 +2401,8 @@ static bool expand_builtin_macro(
     if (mb_str_eq_cstr(name, "addr_of") || mb_str_eq_cstr(name, "addr_of_mut")) {
         bool is_mut = mb_str_eq_cstr(name, "addr_of_mut");
         *handled_out = true;
+        /* Postfix operators bind to the pointer produced by the macro. */
+        tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
         tv_push(out, make_syn_tok(MB_TOK_AMP, "&", span));
         tv_push(out, make_syn_tok(MB_TOK_IDENT, "raw", span));
         tv_push(out, make_syn_tok(is_mut ? MB_TOK_KW_MUT : MB_TOK_KW_CONST, is_mut ? "mut" : "const", span));
@@ -2408,6 +2410,7 @@ static bool expand_builtin_macro(
         if (!expand_tokens_rec(arena, filename, args, arg_len, env, out, depth + 1u, err_out)) {
             return false;
         }
+        tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
         tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
         return true;
     }
