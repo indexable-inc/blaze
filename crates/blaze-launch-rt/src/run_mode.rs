@@ -4000,7 +4000,12 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         // Reserve one dedicated data tail page inside the same virtual reservation for
         // `blaze_poll_page` so PC-relative `adrp` (±4 GiB) / `pc32` (±2 GiB) from every placed
         // instruction reaches it by construction regardless of ASLR or huge in-process arenas.
+        #[cfg(not(all(windows, target_arch = "aarch64")))]
         let mut mapping = crate::drive::DeferredCode::unpublished(layout.whole, if cfg!(unix) { page } else { 0 })
+            .map_err(RunModeError::Sys)?;
+        // Shared::target may read any slot, including undeclared zero words.
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        let mut mapping = crate::drive::DeferredCode::unpublished_run(layout.whole, layout.address_words)
             .map_err(RunModeError::Sys)?;
         let code = mapping.code();
         let base = code.base();
