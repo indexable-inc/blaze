@@ -594,7 +594,7 @@ fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
     blob.try_resize(cursor, 0)
         .map_err(|cause| ChainError::Allocation { what: "chained page starts", cause })?;
     if !seg_plans.is_empty() {
-        let mut seg_done = LinearGuard::new(CapVec::from_elem(None, seg_plans.len()), move |v| v.drop_with(alloc));
+        let mut seg_done = LinearGuard::new(CapVec::<Option<bool>>::from_elem(None, seg_plans.len()), move |v| v.drop_with(alloc));
         let seg_plans_slice = seg_plans.as_slice();
         let seg_splits_slice = seg_splits.as_slice();
         let slots_slice = slots.as_slice();
