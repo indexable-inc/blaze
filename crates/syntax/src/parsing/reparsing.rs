@@ -571,6 +571,24 @@ impl Edit<'_> {
 
     fn block(&self, at: u32, reparser: Reparser, in_full: bool) -> Option<Unit> {
         let kind = self.kind(at);
+        // `at_pipe_match` can look past LOOKAHEAD for an arm arrow, even in
+        // the second brace pair of `if x |> match {} { ... }`. An edit may
+        // switch the first pair between a scrutinee block and an arm list.
+        if matches!(kind, BLOCK_EXPR | MATCH_ARM_LIST) {
+            let previous = |before: u32| {
+                (0..before).rev().find(|&it| self.is_leaf(it) && !self.kind(it).is_trivia())
+            };
+            let mut preceding = previous(at);
+            if let Some(close) = preceding.filter(|&it| self.kind(it) == T!['}']) {
+                preceding = self.tree.parent(close).and_then(previous);
+            }
+            if preceding.filter(|&it| self.kind(it) == T![match])
+                .and_then(previous)
+                .is_some_and(|it| self.kind(it) == T![|>])
+            {
+                return None;
+            }
+        }
         let range = self.new_range(self.tree.range(at))?;
         let lexed = LexedStr::new(self.edition, range.checked_slice(self.new_source)?);
         // An expression's parse looks into the block or list after it (a `{` after a path is
@@ -1240,6 +1258,24 @@ enum Foo {
             ";",
             105,
         )
+    }
+
+    #[test]
+    fn reparse_pipe_match_after_arm_arrow_changes() {
+        let edition = Edition::CURRENT;
+        for (prefix, suffix) in [
+            ("fn f() { if x |> match { Some(value)", " } {} {} }"),
+            ("fn f() { if x |> match {} { Some(value)", " } {} }"),
+        ] {
+            let parse = |tail: &str| SourceFile::parse(&format!("{prefix}{tail}{suffix}"), edition);
+            let range = TextRange::at(TextSize::of(prefix), TextSize::of(" => 1"));
+            let before = parse(" => 1");
+            let after = parse("");
+            assert!(before.errors().is_empty());
+            assert!(after.errors().is_empty());
+            check_same(&before.reparse(range, "", edition), &after);
+            check_same(&after.reparse(TextRange::empty(range.start()), " => 1", edition), &before);
+        }
     }
 
     #[test]

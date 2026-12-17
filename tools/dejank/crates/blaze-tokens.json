@@ -68,6 +68,15 @@
       "files": [
         "crates/blaze-tokens/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H337",
+      "severity": "P2",
+      "summary": "Cover pipe spacing in stored parser input",
+      "mechanism": "Round-trip PIPE and R_ANGLE words for |> and | > through the token builder, view and display, checking both parser JOINT and the joined column.",
+      "files": [
+        "crates/blaze-tokens/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -81,6 +90,7 @@
     "Cross-crate seam audit verified 7-bit extension mask parity across both parser views, edition agreement between words and contexts, balanced visible delimiters across invisible groups, and fragment-bit consistency on empty invisible groups (#3963).",
     "H183 static review found no remaining P0 or P1 issues. Hygiene and origin indexing and infallible range operations still require valid positions. No compilation or tests ran.",
     "H215 static review confirmed flat storage, bounded iterative nesting checks and no listed Stage-0 patterns. Added a slice Debug assertion without compiling or running tests.",
-    "H286 static review only. CompactVec columns use bump teardown. No nested vector or box teardown found."
+    "H286 static review only. CompactVec columns use bump teardown. No nested vector or box teardown found.",
+    "H337 static audit only. Existing parser words preserve |> spacing and the dot and keyword for postfix .match without a record change. Reviewed conversions, delimiter bounds, error paths, indexing and dead code. No lossy integer as casts or unsafe blocks found. Infallible context, origin and range accessors still require valid positions. No compilation or test execution."
   ]
 }

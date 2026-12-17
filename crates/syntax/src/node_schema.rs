@@ -495,6 +495,8 @@ macro_rules! syntax_nodes {
         $node! { MatchExpr MATCH_EXPR [HasAttrs]
             child expr: Expr;
             child match_arm_list: MatchArmList;
+            token dot_token: [.];
+            token pipe_gt_token: [|>];
             token match_token: [match];
         }
         $node! { MatchGuard MATCH_GUARD []

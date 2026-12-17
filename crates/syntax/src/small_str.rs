@@ -32,11 +32,10 @@ impl SmolStr {
     /// A copy of `text`: inline when it fits, else shared on the heap.
     pub fn new(text: impl AsRef<str>) -> SmolStr {
         let text = text.as_ref();
-        if text.len() <= INLINE {
+        if let (true, Ok(len)) = (text.len() <= INLINE, u8::try_from(text.len())) {
             let mut bytes = [0; INLINE];
             bytes[..text.len()].copy_from_slice(text.as_bytes());
-            // `text.len() <= INLINE`, which is under `u8::MAX`.
-            SmolStr(Repr::Inline { len: text.len() as u8, bytes })
+            SmolStr(Repr::Inline { len, bytes })
         } else {
             SmolStr(Repr::Heap(Arc::from_str_in(text, HELD)))
         }

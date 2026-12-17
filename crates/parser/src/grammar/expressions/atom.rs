@@ -1146,7 +1146,13 @@ fn match_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     assert!(p.at(T![match]));
     let m = p.start();
     p.bump(T![match]);
-    expr_no_struct(p);
+    let r = Restrictions { forbid_structs: true, match_scrutinee: true, ..Restrictions::EXPR };
+    expr_bp(p, None, r, 1);
+    finish_match(p, m)
+}
+
+/// Prefix, dot and pipe matches all have one direct scrutinee and arm list.
+pub(super) fn finish_match<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> CompletedMarker {
     if p.at(T!['{']) {
         match_arm_list(p);
     } else {

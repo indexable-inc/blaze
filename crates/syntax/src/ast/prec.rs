@@ -15,6 +15,8 @@ pub enum ExprPrecedence {
     Assign,
     // .. ..=
     Range,
+    // |>
+    Pipe,
     // ||
     LOr,
     // &&
@@ -23,8 +25,6 @@ pub enum ExprPrecedence {
     Compare,
     // ?:
     Coalesce,
-    // |>
-    Pipe,
     // |
     BitOr,
     // ^
@@ -58,8 +58,8 @@ impl ExprPrecedence {
             // jumps (as those are prefix operations as well)
             ExprPrecedence::Prefix => ExprPrecedence::Jump < self && self < ExprPrecedence::Prefix,
             ExprPrecedence::Jump | ExprPrecedence::Assign | ExprPrecedence::Range
-            | ExprPrecedence::LOr | ExprPrecedence::LAnd | ExprPrecedence::Compare
-            | ExprPrecedence::Coalesce | ExprPrecedence::Pipe | ExprPrecedence::BitOr
+            | ExprPrecedence::Pipe | ExprPrecedence::LOr | ExprPrecedence::LAnd
+            | ExprPrecedence::Compare | ExprPrecedence::Coalesce | ExprPrecedence::BitOr
             | ExprPrecedence::BitXor | ExprPrecedence::BitAnd | ExprPrecedence::Shift
             | ExprPrecedence::Sum | ExprPrecedence::Product | ExprPrecedence::Cast => self <= other,
         }
@@ -84,11 +84,11 @@ pub(crate) fn binary_precedence(op: Option<BinaryOp>) -> (ExprPrecedence, (u8, u
     match op {
         None => (P::Unambiguous, (0, 0)),
         Some(Assignment { .. }) => (P::Assign, (4, 3)),
-        Some(LogicOp(Or)) => (P::LOr, (7, 8)),
-        Some(LogicOp(And)) => (P::LAnd, (9, 10)),
-        Some(CmpOp(_)) => (P::Compare, (11, 11)),
-        Some(Coalesce) => (P::Coalesce, (14, 13)),
-        Some(Pipe) => (P::Pipe, (15, 16)),
+        Some(Pipe) => (P::Pipe, (7, 8)),
+        Some(LogicOp(Or)) => (P::LOr, (9, 10)),
+        Some(LogicOp(And)) => (P::LAnd, (11, 12)),
+        Some(CmpOp(_)) => (P::Compare, (13, 13)),
+        Some(Coalesce) => (P::Coalesce, (16, 15)),
         Some(ArithOp(BitOr)) => (P::BitOr, (17, 18)),
         Some(ArithOp(BitXor)) => (P::BitXor, (19, 20)),
         Some(ArithOp(BitAnd)) => (P::BitAnd, (21, 22)),
@@ -119,6 +119,8 @@ macro_rules! expression_precedence {
                 Expr::RangeExpr(..) => ExprPrecedence::Range,
 
                 Expr::BinExpr(e) => binary_precedence(e.op_kind()).0,
+                Expr::MatchExpr(e) if e.pipe_gt_token().is_some() => ExprPrecedence::Pipe,
+                Expr::MatchExpr(e) if e.is_postfix() => ExprPrecedence::Postfix,
                 Expr::CastExpr(_) => ExprPrecedence::Cast,
 
                 Expr::LetExpr(_) | Expr::PrefixExpr(_) | Expr::RefExpr(_) => ExprPrecedence::Prefix,
@@ -174,6 +176,8 @@ macro_rules! expression_precedence {
                 RangeExpr(_) => (5, 5),
 
                 BinExpr(e) => binary_precedence(e.op_kind()).1,
+                MatchExpr(e) if e.pipe_gt_token().is_some() => binary_precedence(Some(BinaryOp::Pipe)).1,
+                MatchExpr(e) if e.is_postfix() => (33, 0),
 
                 CastExpr(_) => (29, 30),
 
@@ -215,15 +219,6 @@ macro_rules! expression_precedence {
             matches!(self.binding_power(), (1.., 0))
         }
 
-        /// Returns `true` if this expression can't be a standalone statement.
-        fn requires_semi_to_be_stmt($($borrow)? self) -> bool {
-            use Expr::*;
-            !matches!(
-                self,
-                IfExpr(..) | MatchExpr(..) | BlockExpr(..) | WhileExpr(..) | LoopExpr(..) | ForExpr(..)
-            )
-        }
-
         /// Returns true if self is one of `return`, `break`, `continue` or `yield` with **no associated value**.
         pub fn is_ret_like_with_no_value($($borrow)? self) -> bool {
             use Expr::*;
@@ -255,6 +250,7 @@ macro_rules! expression_precedence {
             let mut current = self.clone();
             loop {
                 match current {
+                    MatchExpr(_) if !current.is_block_like() => {}
                     ForExpr(_) | IfExpr(_) | MatchExpr(_) | WhileExpr(_) => return true,
                     BinExpr(_) | RangeExpr(_) | BreakExpr(_) | ContinueExpr(_) | PrefixExpr(_)
                     | RefExpr(_) | ReturnExpr(_) | BecomeExpr(_) | YieldExpr(_) | YeetExpr(_)
@@ -366,7 +362,7 @@ macro_rules! expression_parens {
 
                 if let Some(next) = next {
                     innermost = next;
-                    if !innermost.requires_semi_to_be_stmt() {
+                    if innermost.is_block_like() {
                         return true;
                     }
                 } else {
@@ -424,6 +420,7 @@ macro_rules! expression_parens {
                     PrefixExpr(e) => e.expr(),
                     CastExpr(e) => e.expr(),
                     FieldExpr(e) => e.expr(),
+                    MatchExpr(e) if !curr.is_block_like() => e.expr(),
                     MethodCallExpr(e) => e.receiver(),
 
                     RefExpr(e) => e.expr(),
@@ -475,22 +472,23 @@ macro_rules! expression_parens {
                 }
             }
 
-            // A dot or question mark cannot begin the value of a jump.
-            // Parentheses and brackets can: `(return)()` differs from `return ()`.
+            // A dot can start an inferred variant, so a jump that takes an
+            // operand tries to consume even the dot of `(return).match {}`.
             if self.is_ret_like_with_no_value() && parent.is_postfix() {
-                return matches!(parent, Expr::CallExpr(_) | Expr::IndexExpr(_))
+                return (matches!(parent, Expr::CallExpr(_) | Expr::IndexExpr(_))
+                    || (matches!(parent, Expr::MatchExpr(_)) && !matches!(self, Expr::ContinueExpr(_))))
                     && self.is_ordered_before_parent_in_place_of(parent, place_of);
             }
 
-            // Keep parens when a ret-like expr is followed by `||` or `&&`.
-            // For `||`, removing parens could reparse as `<ret-like> || <closure>`.
+            // Keep parens when a ret-like expr is followed by `||`, `|>` or `&&`.
+            // A leading bar can start a closure in the jump's operand.
             // For `&&`, we avoid introducing `<ret-like> && <expr>` into a binary chain.
 
             let next_kind = || place_of_parent()
                 .and_then(|node| next_token_of($($borrow)? node))
                 .map(|token| token.kind());
             if self.precedence() == ExprPrecedence::Jump
-                && matches!(next_kind(), Some(T![||] | T![&&]))
+                && matches!(next_kind(), Some(T![||] | T![|>] | T![&&]))
             {
                 return true;
             }
@@ -561,6 +559,7 @@ macro_rules! expression_parens {
                     CastExpr(e) => e.as_token(),
                     FieldExpr(e) => e.dot_token(),
                     AwaitExpr(e) => e.dot_token(),
+                    MatchExpr(e) => e.dot_token().or_else(|| e.pipe_gt_token()),
                     BreakExpr(e) => e.break_token(),
                     CallExpr(e) => e.arg_list().and_then(|args| args.l_paren_token()),
                     ClosureExpr(e) => e.param_list().and_then(|params| params.l_paren_token()),
@@ -587,7 +586,6 @@ macro_rules! expression_parens {
                     | WhileExpr(_)
                     | ForExpr(_)
                     | LoopExpr(_)
-                    | MatchExpr(_)
                     | BlockExpr(_)
                     | RecordExpr(_)
                     | UnderscoreExpr(_)

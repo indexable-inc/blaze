@@ -202,7 +202,7 @@ impl FlatTree {
         }
         let header = bytes.get(at..).and_then(|tail| tail.get(..HEAD * 4))
             .ok_or(wrong("a record past the end of its bytes"))?;
-        if at % 8 != 0 || header.as_ptr() as usize % 8 != 0 {
+        if at % 8 != 0 || header.as_ptr().align_offset(8) != 0 {
             return Err(wrong("a column not aligned for its values"));
         }
         let mut head = [0u32; HEAD];

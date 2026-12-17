@@ -56,7 +56,7 @@ pub(super) fn refinement_expr<S: Sink>(p: &mut Parser<'_, S>) {
 /// `if let true = true && false` is parsed as `if (let true = true) && (true)`
 /// and not `if let true = (true && true)`.
 fn expr_let<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) {
-    expr_bp(p, None, r, 5);
+    expr_bp(p, None, r, 6);
 }
 
 pub(super) fn stmt<S: Sink>(p: &mut Parser<'_, S>, semicolon: Semicolon) {
@@ -287,6 +287,7 @@ pub(super) fn expr_block_contents<S: Sink>(p: &mut Parser<'_, S>) {
 #[derive(Clone, Copy)]
 struct Restrictions {
     forbid_structs: bool,
+    match_scrutinee: bool,
     forbid_gt: bool,
     prefer_stmt: bool,
     /// Whether a macro called with braces ends an expression where a statement may end.
@@ -296,6 +297,7 @@ struct Restrictions {
 impl Restrictions {
     const EXPR: Self = Self {
         forbid_structs: false,
+        match_scrutinee: false,
         forbid_gt: false,
         prefer_stmt: false,
         macro_ends_stmt: true,
@@ -324,26 +326,26 @@ fn current_op<S: Sink>(p: &Parser<'_, S>) -> (u8, SyntaxKind, Associativity) {
     const NOT_AN_OP: (u8, SyntaxKind, Associativity) = (0, T![@], Left);
     let op = p.current();
     if op == T![|] {
-        if p.at(T![||]) { return (3, T![||], Left); }
+        if p.at(T![||]) { return (4, T![||], Left); }
         if p.at(T![|=]) { return (1, T![|=], Right); }
-        if p.at(T![|>]) { return (7, T![|>], Left); }
+        if p.at(T![|>]) { return (3, T![|>], Left); }
         (8, op, Left)
     } else if op == T![?] && p.at(T![?:]) {
-        (6, T![?:], Right)
+        (7, T![?:], Right)
     } else if op == T![>] {
         if p.at(T![>>=]) { return (1, T![>>=], Right); }
         if p.at(T![>>])  { return (11, T![>>], Left); }
-        if p.at(T![>=])  { return (5, T![>=], Left); }
-        (5, op, Left)
+        if p.at(T![>=])  { return (6, T![>=], Left); }
+        (6, op, Left)
     } else if op == T![=] {
-        if p.at(T![==]) { return (5, T![==], Left); }
+        if p.at(T![==]) { return (6, T![==], Left); }
         if p.at(T![=>]) { return NOT_AN_OP; }
         (1, op, Right)
     } else if op == T![<] {
-        if p.at(T![<=])  { return (5, T![<=], Left); }
+        if p.at(T![<=])  { return (6, T![<=], Left); }
         if p.at(T![<<=]) { return (1, T![<<=], Right); }
         if p.at(T![<<])  { return (11, T![<<], Left); }
-        (5, op, Left)
+        (6, op, Left)
     } else if op == T![+] {
         if p.at(T![+=]) { return (1, T![+=], Right); }
         (12, op, Left)
@@ -356,7 +358,7 @@ fn current_op<S: Sink>(p: &Parser<'_, S>) -> (u8, SyntaxKind, Associativity) {
     } else if op == T![&] {
         if p.at(T![&=]) { return (1, T![&=], Right); }
         // If you update this, remember to update `expr_let()` too.
-        if p.at(T![&&]) { return (4, T![&&], Left); }
+        if p.at(T![&&]) { return (5, T![&&], Left); }
         (10, op, Left)
     } else if op == T![/] {
         if p.at(T![/=]) { return (1, T![/=], Right); }
@@ -369,7 +371,7 @@ fn current_op<S: Sink>(p: &Parser<'_, S>) -> (u8, SyntaxKind, Associativity) {
         if p.at(T![..])  { return (2, T![..], Left); }
         NOT_AN_OP
     } else if op == T![!] && p.at(T![!=]) {
-        (5, T![!=], Left)
+        (6, T![!=], Left)
     } else if op == T![-] {
         if p.at(T![-=]) { return (1, T![-=], Right); }
         (12, op, Left)
@@ -459,6 +461,13 @@ fn expr_bp_here<S: Sink>(
         p.bump(op);
         blocklike = BlockLike::NotBlock;
 
+        if op == T![|>] && at_pipe_match(p, r) {
+            p.bump(T![match]);
+            let matched = atom::finish_match(p, m);
+            (lhs, blocklike) = postfix_expr(p, matched, blocklike, true);
+            continue;
+        }
+
         if is_range {
             // test postfix_range
             // fn foo() {
@@ -494,6 +503,69 @@ fn expr_bp_here<S: Sink>(
         lhs = m.complete(p, if is_range { RANGE_EXPR } else { BIN_EXPR });
     }
     Some((lhs, blocklike))
+}
+
+/// In `x |> match { ... }` the pipe supplies the scrutinee. A block scrutinee
+/// in `x |> match { value } { ... }` still starts an ordinary prefix match.
+/// A top-level arm arrow in the first braces decides this immediately.
+fn at_pipe_match<S: Sink>(p: &Parser<'_, S>, r: Restrictions) -> bool {
+    if !p.at(T![match]) || !p.nth_at(1, T!['{']) {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut offset = 2;
+    let mut empty = true;
+    let mut checking_body = false;
+    loop {
+        let kind = p.peek_kind(offset);
+        if kind == EOF {
+            return true;
+        }
+        if depth == 0 && empty {
+            if kind == INNER_DOC_COMMENT {
+                offset += 1;
+                continue;
+            }
+            if kind == T![#] && p.nth_at(offset + 1, T![!]) && p.nth_at(offset + 2, T!['[']) {
+                depth = 1;
+                offset += 3;
+                continue;
+            }
+            empty = kind == T!['}'];
+        }
+        if kind.is_l_delimiter() {
+            depth += 1;
+        } else if kind.is_r_delimiter() {
+            if depth == 0 {
+                if kind != T!['}'] {
+                    return true;
+                }
+                if checking_body {
+                    // Reserve the second braces for the enclosing match or
+                    // condition unless a third group can fill that role.
+                    // Prefer the original prefix parse for `if x |> match {} {} {}`.
+                    return !((empty || r.match_scrutinee) && p.nth_at(offset + 1, T!['{']));
+                }
+                // An arrowless nonempty block starts a scrutinee, which may
+                // continue through operators or suffixes before its arm list.
+                if !empty || !p.nth_at(offset + 1, T!['{']) {
+                    return empty;
+                }
+                // In a condition the next braces may be the loop/if body.
+                // In an outer match they may instead be its arm list.
+                if !r.forbid_structs {
+                    return false;
+                }
+                checking_body = true;
+                offset += 2;
+                continue;
+            }
+            depth -= 1;
+        } else if depth == 0 && (!checking_body || !r.match_scrutinee) && p.nth_at(offset, T![=>]) {
+            return !checking_body;
+        }
+        offset += 1;
+    }
 }
 
 const LHS_FIRST: TokenSet =
@@ -662,6 +734,8 @@ fn postfix_dot_expr<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> (CompletedMark
         m.complete(p, AWAIT_EXPR)
     } else if p.eat(T![do]) {
         m.complete(p, DO_EXPR)
+    } else if p.eat(T![match]) {
+        atom::finish_match(p, m)
     } else if p.at(FLOAT_NUMBER) {
         let (ends_in_dot, field) = p.split_float(m);
         return (field.complete(p, FIELD_EXPR), ends_in_dot);

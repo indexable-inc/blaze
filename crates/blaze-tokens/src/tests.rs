@@ -514,6 +514,35 @@ fn digest_is_of_the_tokens_alone() {
     assert_ne!(li.digest(li.all()), digest, "local_inner changed and the digest did not");
 }
 
+#[test]
+fn pipe_spacing_survives_token_storage() {
+    let arena = testing::arena();
+    for (joint, expected) in [(true, "|>"), (false, "| >")] {
+        let mut builder = TokensBuilder::new();
+        let pipe = plain(SyntaxKind::PIPE) | if joint { parser::JOINT } else { 0 };
+        let gt = plain(SyntaxKind::R_ANGLE);
+        for (i, word, joined) in [(0, pipe, joint), (1, gt, false)] {
+            builder
+                .push(
+                    arena,
+                    NewToken {
+                        word,
+                        lexeme: None,
+                        joined,
+                        ctx: Ctx::root(Edition::E2021),
+                        origin: Origin::Input(i),
+                    },
+                )
+                .unwrap();
+        }
+        let tokens = Tokens::open(builder.finish(arena).unwrap()).unwrap();
+        assert_eq!(tokens.words(tokens.all()), &[pipe, gt]);
+        let mut text = Text::new();
+        tokens.shown(tokens.all(), &mut text).unwrap();
+        assert_eq!(text, expected);
+    }
+}
+
 /// `999` `.` `try_into` `(` `)` stays five words, and `shown` never prints the float `999.`:
 /// `999 .try_into()` with the `.` joined, `999 . try_into()` without. Prints
 /// `test tests::an_integer_and_a_dot_stay_two_tokens ... ok`.

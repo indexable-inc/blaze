@@ -150,6 +150,83 @@ fn pipe_operator_parses_left_associative_and_composes_with_elvis() {
 }
 
 #[test]
+fn postfix_match_keeps_the_receiver_and_chains_suffixes() {
+    let (tree, errors) = parse_tree(r#"
+        fn f() {
+            x.match { 0 => 1, _ => 2 };
+            x.foo().match { Some(v) => v, None => 0 }.bar();
+            x.0.match { _ => work() }.await.do? + 1;
+            #[outer] x.match { #![inner] #[arm] v if p(v) => v.match { _ => 1 }, _ => 2 };
+            match x.field { _ => x.r#match() };
+        }
+    "#);
+    assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
+    assert_eq!(tree.iter().filter(|it| *it == "MATCH_EXPR").count(), 6);
+    assert_eq!(tree.iter().filter(|it| *it == "MATCH_ARM_LIST").count(), 6);
+    assert!(has_run(&tree, &["DOT \".\"", "MATCH_KW \"match\""]));
+    assert!(has_run(&tree, &["METHOD_CALL_EXPR", "MATCH_EXPR", "METHOD_CALL_EXPR"]));
+    assert!(has_run(&tree, &[
+        "BIN_EXPR", "TRY_EXPR", "DO_EXPR", "AWAIT_EXPR", "MATCH_EXPR", "FIELD_EXPR",
+    ]));
+    assert!(has_run(&tree, &["MATCH_EXPR", "MATCH_KW \"match\""]));
+}
+
+#[test]
+fn postfix_match_missing_arms_recovers_at_semicolon() {
+    let (tree, errors) = parse_tree("fn f() { x.match; y.match { _ => 1 }; }");
+    assert!(errors.iter().any(|msg| msg == "expected `{`"), "{errors:#?}");
+    assert_eq!(tree.iter().filter(|it| *it == "MATCH_ARM_LIST").count(), 1);
+}
+
+#[test]
+fn joint_pipe_chains_calls_placeholders_and_match_arms() {
+    let (tree, errors) = parse_tree("fn f() { x|>f(a, _)|>match { _ => 1 }.bar() |> g; }");
+    assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
+    assert!(has_run(&tree, &["BIN_EXPR", "METHOD_CALL_EXPR", "MATCH_EXPR", "BIN_EXPR"]));
+    assert!(has_run(&tree, &["PIPE_GT \"|>\"", "MATCH_KW \"match\""]));
+    assert_eq!(tree.iter().filter(|it| *it == "UNDERSCORE_EXPR").count(), 1);
+
+    for value in ["y", "{ value }", "{ value }.method()", "{ value } + 1", "{}"] {
+        let text = format!("fn f() {{ x|>match {value} {{ _ => f }}; }}");
+        let (tree, errors) = parse_tree(&text);
+        assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
+        assert!(has_run(&tree, &["PIPE_GT \"|>\"", "MATCH_EXPR", "MATCH_KW \"match\""]));
+    }
+
+    for text in ["fn f() { x | > f; }", "fn f() { x |/**/> f; }"] {
+        let (tree, errors) = parse_tree(text);
+        assert!(!errors.is_empty(), "{tree:#?}");
+        assert!(!tree.iter().any(|it| it.starts_with("PIPE_GT")), "{tree:#?}");
+    }
+}
+
+#[test]
+fn match_suffixes_leave_the_condition_body_intact() {
+    let (tree, errors) = parse_tree(r#"
+        fn f() {
+            if x.match { true => true, false => false } {}
+            if x |> match { Some(v) if p(v) => true, _ => false } {}
+            if x|>match {} {}
+            if x|>match { #![inner] } { work(); }
+            if x|>match {} { _ => f } {}
+        }
+    "#);
+    assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
+    assert_eq!(tree.iter().filter(|it| *it == "IF_EXPR").count(), 5);
+    assert_eq!(tree.iter().filter(|it| *it == "MATCH_ARM_LIST").count(), 5);
+    assert!(has_run(&tree, &["PIPE_GT \"|>\"", "MATCH_KW \"match\""]));
+    assert!(has_run(&tree, &["PIPE_GT \"|>\"", "MATCH_EXPR", "MATCH_KW \"match\""]));
+
+    let (tree, errors) = parse_tree("fn f() { match x|>match {} { _ => 1 } }");
+    assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
+    assert!(has_run(&tree, &["PIPE_GT \"|>\"", "MATCH_KW \"match\""]));
+
+    let (tree, errors) = parse_tree("fn f() { if x|>match {} {} { work(); } }");
+    assert!(errors.is_empty(), "{errors:#?}\n{tree:#?}");
+    assert!(has_run(&tree, &["PIPE_GT \"|>\"", "MATCH_EXPR", "MATCH_KW \"match\""]));
+}
+
+#[test]
 fn errdefer_block_and_expr_and_contextual_ident() {
     let src = r#"
         fn load() -> Result<i32, ()> {

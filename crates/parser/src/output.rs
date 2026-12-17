@@ -223,10 +223,11 @@ impl Output {
 
     /// The low bit distinguishes error indices from other events.
     fn error_word(index: usize) -> Option<u32> {
-        if index > (u32::MAX >> Self::ERROR_SHIFT) as usize {
+        let Ok(index) = u32::try_from(index) else { return None };
+        if index > u32::MAX >> Self::ERROR_SHIFT {
             return None;
         }
-        Some((index as u32) << Self::ERROR_SHIFT)
+        Some(index << Self::ERROR_SHIFT)
     }
 
     pub(crate) fn error(&mut self, error: Message) {
