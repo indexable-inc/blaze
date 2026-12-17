@@ -1004,6 +1004,22 @@ fn margins() {
 }
 
 #[test]
+fn cursor_left_and_backspace_respect_the_left_margin() {
+    let mut t = fed(10, 5, b"\x1b[?69h\x1b[3;8s\x1b[?6h\x1b[2;3H\x1b[4D");
+    assert_eq!(cursor(&t), (2, 1));
+    t.feed(b"\x08");
+    assert_eq!(cursor(&t), (2, 1));
+    t.feed(b"\x1b[?6l\x1b[1;2H\x08");
+    assert_eq!(cursor(&t), (0, 0));
+}
+
+#[test]
+fn reverse_wrap_above_top_margin_stays_on_first_row() {
+    let t = fed(8, 5, b"\x1b[3;5r\x1b[?45h\x08");
+    assert_eq!(cursor(&t), (0, 0));
+}
+
+#[test]
 fn save_restore_cursor() {
     // Terminal.zig:1655 / 1671: position, style, origin, charset and pending wrap.
     let mut t = fed(5, 5, b"\x1b[1mABCDE\x1b7\x1b[0m\x1b[H\x1b(0\x1b8X");
@@ -1467,4 +1483,43 @@ fn resize_reflows_the_primary() {
     let mut t = fed(5, 3, b"ABCDEFGH\x1b[?7l");
     t.resize(3, 3);
     assert_eq!(text(&t), "ABC\nFGH");
+}
+
+#[test]
+fn huge_rep_combining_flood_and_oversized_osc_stay_bounded() {
+    // Huge REP without wrap stops at the right edge; with wrap stays bounded to screen scale.
+    let t = fed(6, 2, b"\x1b[?7lA\x1b[999999999b");
+    assert_eq!(text(&t), "AAAAAA");
+    assert_eq!(cursor(&t), (5, 0));
+
+    let t = fed(10, 4, b"A\x1b[999999999b");
+    assert!(t.screen().pages.total() <= 30);
+
+    // Zero-width combining mark flood in default mode is capped at 32 per cell.
+    let mut zalgo = alloc::vec![b'a'];
+    for _ in 0..200 {
+        zalgo.extend_from_slice("\u{0301}".as_bytes());
+    }
+    let t = fed(5, 2, &zalgo);
+    let c = cell(&t, 0, 0);
+    assert_eq!(t.screen().graphemes(c).len(), 32);
+
+    // Scroll-region inversions and 0x0 resize leave geometry valid.
+    let mut t = fed(6, 4, b"\x1b[4;2r\x1b[?69h\x1b[5;3s");
+    assert_eq!((t.region().top, t.region().bottom), (0, 3));
+    assert_eq!((t.region().left, t.region().right), (0, 5));
+    t.resize(0, 0);
+    assert_eq!((t.cols(), t.rows()), (1, 1));
+    t.feed(b"X");
+    assert_eq!(text(&t), "X");
+
+    // Oversized OSC increments strings_truncated and does not dispatch.
+    let mut t = fed(8, 2, b"\x1b]2;ok\x07");
+    assert_eq!(t.title(), b"ok");
+    let mut big_osc = alloc::vec![0x1b, b']', b'2', b';'];
+    big_osc.resize(4096, b'z');
+    big_osc.push(0x07);
+    t.feed(&big_osc);
+    assert_eq!(t.title(), b"ok");
+    assert_eq!(t.stats().0.strings_truncated, 1);
 }

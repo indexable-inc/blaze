@@ -358,26 +358,36 @@ impl<'a> ExtTable<'a> {
     }
 
     fn push_cp(&mut self, id: u32, cp: u32) -> Result<(), Refused> {
-        let e = self.entries.get_mut(screen_index(id)).ok_or(Refused::Ext)?;
-        if !e.occupied || e.len == u16::MAX {
+        let (occupied, len, cap) = {
+            let e = self.entries.get(screen_index(id)).ok_or(Refused::Ext)?;
+            (e.occupied, e.len, e.cap)
+        };
+        if !occupied || len == u16::MAX {
             return Err(Refused::Ext);
         }
-        if e.len == e.cap {
-            let cap = (e.cap.max(1)).saturating_mul(2);
+        if len == cap {
+            let new_cap = (cap.max(1)).saturating_mul(2);
+            if self.cps.len().saturating_add(usize::from(new_cap)) > MAX_GRAPHEME_SLOTS
+                && self.dead >= 4096.max(usize::from(new_cap))
+            {
+                self.compact_now()?;
+            }
             let start = self.cps.len();
-            if start + usize::from(cap) > MAX_GRAPHEME_SLOTS {
+            if start.saturating_add(usize::from(new_cap)) > MAX_GRAPHEME_SLOTS {
                 return Err(Refused::Ext);
             }
+            let e = self.entries.get_mut(screen_index(id)).ok_or(Refused::Ext)?;
             let end = e.start.checked_add(usize::from(e.len)).ok_or(Refused::Ext)?;
             if end > start {
                 return Err(Refused::Ext);
             }
-            with alloc = self.alloc { self.cps.try_resize(start + usize::from(cap), 0)?; };
+            with alloc = self.alloc { self.cps.try_resize(start + usize::from(new_cap), 0)?; };
             self.cps.copy_within(e.start..end, start);
             self.dead += usize::from(e.cap);
             e.start = start;
-            e.cap = cap;
+            e.cap = new_cap;
         }
+        let e = self.entries.get_mut(screen_index(id)).ok_or(Refused::Ext)?;
         let index = e.start.checked_add(usize::from(e.len)).ok_or(Refused::Ext)?;
         *self.cps.get_mut(index).ok_or(Refused::Ext)? = cp;
         e.len += 1;
@@ -397,8 +407,12 @@ impl<'a> ExtTable<'a> {
         if self.dead < 4096 || self.dead * 2 < self.cps.len() {
             return Ok(());
         }
+        self.compact_now()
+    }
+
+    fn compact_now(&mut self) -> Result<(), AllocFailure> {
         let alloc = self.alloc;
-        let cps = with alloc = alloc { Vec::try_with_capacity(self.cps.len() - self.dead)? };
+        let cps = with alloc = alloc { Vec::try_with_capacity(self.cps.len().saturating_sub(self.dead))? };
         let mut cps = LinearGuard::new(cps, move |v| v.drop_with(alloc));
         for e in self.entries.iter().filter(|e| e.cap != 0) {
             let len = usize::from(e.len);

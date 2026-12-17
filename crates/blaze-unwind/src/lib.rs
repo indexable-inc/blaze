@@ -502,6 +502,11 @@ fn each_fde(eh_frame: &[u8], eh_frame_at: u64, mut fde: impl FnMut(usize, u64) -
     eh_frame_at.checked_add(eh_frame.len().widen_to::<u64>()).ok_or(bad(eh_frame_at, 0))?;
     let mut at = 0usize;
     let mut cached = None;
+    let mut known_cies: [Option<(usize, Result<Cie, ()>)>; 16] = [None; 16];
+    let mut known_count = 0usize;
+    let mut all_cies_cached = true;
+    let mut last_older: [Option<(usize, Cie)>; 4] = [None; 4];
+    let mut last_older_next = 0usize;
     let mut invalid_cie = None;
     while at < eh_frame.len() {
         let length = read32(eh_frame, at).ok_or(bad(eh_frame_at, at))?;
@@ -529,6 +534,12 @@ fn each_fde(eh_frame: &[u8], eh_frame_at: u64, mut fde: impl FnMut(usize, u64) -
             if cie.is_err() && invalid_cie.is_none() {
                 invalid_cie = Some(at);
             }
+            if let Some(slot) = known_cies.get_mut(known_count) {
+                *slot = Some((at, cie.map_err(|_| ())));
+                known_count += 1;
+            } else {
+                all_cies_cached = false;
+            }
             cached = Some((at, cie));
         } else {
             let error = bad(eh_frame_at, at);
@@ -538,21 +549,46 @@ fn each_fde(eh_frame: &[u8], eh_frame_at: u64, mut fde: impl FnMut(usize, u64) -
                 Some((pos, Ok(info))) if pos == offset => Ok(info),
                 Some((pos, Err(_))) if pos == offset => Err(error),
                 Some((pos, _)) if offset < pos => {
-                    // An older CIE must start a record, even if an FDE body
-                    // contains bytes that would parse as a CIE.
-                    let mut cur = 0usize;
-                    while cur < offset {
-                        let len = read32(eh_frame, cur).ok_or(error)?;
-                        if len < 4 || len == u32::MAX {
+                    if let Some(&(_, info)) = last_older
+                        .iter()
+                        .flatten()
+                        .find(|&&(old_pos, _)| old_pos == offset)
+                    {
+                        Ok(info)
+                    } else if let Some((_, found)) = known_cies
+                        .get(..known_count)
+                        .unwrap_or_default()
+                        .iter()
+                        .flatten()
+                        .find(|&&(cie_pos, _)| cie_pos == offset)
+                    {
+                        found.map_err(|()| error)
+                    } else if all_cies_cached {
+                        // Every genuine prior CIE record fit in `known_cies`, so `offset`
+                        // cannot start a real CIE record.
+                        Err(error)
+                    } else {
+                        // An older CIE must start a record, even if an FDE body
+                        // contains bytes that would parse as a CIE.
+                        let mut cur = 0usize;
+                        while cur < offset {
+                            let len = read32(eh_frame, cur).ok_or(error)?;
+                            if len < 4 || len == u32::MAX {
+                                return Err(error);
+                            }
+                            let len = idx(len);
+                            cur = (cur + 4).checked_add(len).ok_or(error)?;
+                        }
+                        if cur != offset {
                             return Err(error);
                         }
-                        let len = idx(len);
-                        cur = (cur + 4).checked_add(len).ok_or(error)?;
+                        let info = read_cie(eh_frame.get(..pos).ok_or(error)?, offset, error)?;
+                        if let Some(slot) = last_older.get_mut(last_older_next) {
+                            *slot = Some((offset, info));
+                            last_older_next = (last_older_next + 1) % last_older.len();
+                        }
+                        Ok(info)
                     }
-                    if cur != offset {
-                        return Err(error);
-                    }
-                    read_cie(eh_frame.get(..pos).ok_or(error)?, offset, error)
                 }
                 Some(_) | None => return Err(error),
             }?;
@@ -865,5 +901,23 @@ mod tests {
             assert_eq!(&out[13..], &[25, 0, 0, 0, 17, 0, 0, 0]);
             out.free();
         }
+    }
+
+    #[test]
+    fn extended_dwarf64_and_repeated_older_cie_references_are_bounded() {
+        // 64-bit DWARF extended length marker (0xffff_ffff) is rejected.
+        assert_eq!(
+            eh_frame_hdr_len(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0], 0),
+            Err(UnwindInfoError::BadFde { at: 0 })
+        );
+        // Multiple FDEs after a later CIE referencing CIE #0 resolve from the CIE table.
+        let mut frame = [0u8; 17 + 17 + 20 + 20 + 4];
+        frame[..17].copy_from_slice(&FRAME[..17]); // CIE 0 at 0
+        frame[17..34].copy_from_slice(&FRAME[..17]); // CIE 1 at 17
+        frame[34..54].copy_from_slice(&FRAME[17..37]); // FDE 0 at 34
+        frame[38..42].copy_from_slice(&38u32.to_le_bytes()); // pointer -> CIE 0 at 0
+        frame[54..74].copy_from_slice(&FRAME[17..37]); // FDE 1 at 54
+        frame[58..62].copy_from_slice(&58u32.to_le_bytes()); // pointer -> CIE 0 at 0
+        assert_eq!(eh_frame_hdr_len(&frame, 0), Ok(28));
     }
 }

@@ -16,6 +16,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use blaze_launch::wire::run::{COMPLETION_FRAME_MAX, COMPLETION_PREFIX, PANIC_PAYLOAD_MAX, PanicPayload, TestCompletion};
 use blaze_launch_rt::run_mode::{Bind, BindError, Dlsym, End, STOPPED};
@@ -154,10 +155,56 @@ enum Sidecar {
 
 /// Decodes an even-length hex string into a `PathBuf` using a stack buffer (used for `store_hex=`
 /// so arbitrary Unix paths containing newlines or non-UTF-8 bytes survive line-oriented sidecars).
+/// Refuses empty paths or paths containing embedded NUL bytes.
 fn hex_path(hex: &str) -> Option<PathBuf> {
     let mut buf = [0u8; 4096];
     let len = blaze_hex::decode_into(hex.as_bytes(), &mut buf).ok()?;
-    Some(PathBuf::from(OsStr::from_bytes(buf.get(..len)?)))
+    let bytes = buf.get(..len)?;
+    if bytes.is_empty() || bytes.contains(&0) {
+        return None;
+    }
+    Some(PathBuf::from(OsStr::from_bytes(bytes)))
+}
+
+/// Strips control delimiters (`\n`, `\r`, `\0`) so `argv[0]` cannot inject extra key=value lines
+/// into the line-oriented telemetry `.meta` file.
+fn sanitize_meta_value(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if matches!(c, '\n' | '\r' | '\0') { ' ' } else { c })
+        .collect()
+}
+
+fn write_meta_file_nofollow(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use blaze_sys::posix::io::{OpenFlags, ftruncate, open};
+    use blaze_sys::posix::proc;
+    use std::os::fd::FromRawFd as _;
+
+    let name = CString::new(path.as_os_str().as_bytes())
+        .map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidInput, why))?;
+    let cpath = blaze_sys::Path::new(&name);
+    let flags = OpenFlags::WRITE
+        | OpenFlags::CLOSE_ON_EXEC
+        | OpenFlags::NO_FOLLOW
+        | OpenFlags::NONBLOCK
+        | OpenFlags::NO_CONTROLLING_TTY;
+    let error = |why: Errno| std::io::Error::from_raw_os_error(i32::from(why.raw()));
+    // Validate an existing inode (regular file, single link) before truncating it.
+    let fd = match retry_intr(|| open(cpath, flags | OpenFlags::CREATE | OpenFlags::EXCLUSIVE, 0o600)) {
+        Ok(fd) => fd,
+        Err(Errno::Exist) => {
+            let fd = retry_intr(|| open(cpath, flags, 0)).map_err(error)?;
+            let status = retry_intr(|| proc::stat_fd(fd.fd())).map_err(error)?;
+            if status.st_mode & proc::S_IFMT != proc::S_IFREG || status.st_nlink != 1 {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            retry_intr(|| ftruncate(fd.fd(), 0)).map_err(error)?;
+            fd
+        }
+        Err(why) => return Err(error(why)),
+    };
+    // SAFETY: `into_raw` transfers ownership of the newly opened descriptor to `File`.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd.into_raw()) };
+    file.write_all(content)
 }
 
 /// Capacity and tags of the in-binary stub configuration slot patched by `blaze test` when creating
@@ -1154,7 +1201,9 @@ fn run_mode(
                 Err(why) => stop(CANNOT_RUN, &format!("{}: the wall clock does not read: {why}", telemetry::VAR)),
             };
             let pid = blaze_sys::posix::thread::getpid();
-            if let Err(why) = std::fs::write(&meta_path, format!("pid={pid}\npackage={pkg}\nstarted_ms={now_ms}\n")) {
+            let safe_pkg = sanitize_meta_value(&pkg);
+            let meta_text = format!("pid={pid}\npackage={safe_pkg}\nstarted_ms={now_ms}\n");
+            if let Err(why) = write_meta_file_nofollow(&meta_path, meta_text.as_bytes()) {
                 stop(CANNOT_RUN, &format!("{}: the run's meta file {} could not be written: {why}", telemetry::VAR, meta_path.display()));
             }
             let Ok(cpath) = CString::new(path.into_vec()) else {
@@ -1422,6 +1471,68 @@ fn run_viewer_daemon(shared: blaze_own::SharedAlloc<'static>) -> ! {
     }
 }
 
+fn wait_for_viewer_poll(
+    mut elapsed: impl FnMut() -> Duration,
+    mut sleep: impl FnMut(Timespec) -> Result<(), Errno>,
+) -> Result<(), Errno> {
+    retry_intr(|| {
+        let remaining = Duration::from_millis(25).saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        sleep(Timespec::from_duration(remaining))
+    })
+}
+
+#[cfg(test)]
+mod viewer_tests {
+    use super::{Duration, Errno, wait_for_viewer_poll};
+
+    #[test]
+    fn interrupted_viewer_poll_sleeps_only_the_remaining_interval() {
+        let elapsed = std::cell::Cell::new(Duration::ZERO);
+        let mut requests = Vec::new();
+        let result = wait_for_viewer_poll(
+            || elapsed.get(),
+            |delay| {
+                requests.push(delay.nsec);
+                if requests.len() == 1 {
+                    elapsed.set(Duration::from_millis(9));
+                    return Err(Errno::Intr);
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(requests, [25_000_000, 16_000_000]);
+    }
+
+    #[test]
+    fn hex_path_and_meta_and_cache_dir_reject_injection_and_traversal() {
+        assert!(super::hex_path("").is_none());
+        assert!(super::hex_path("2f746d7000626164").is_none()); // "/tmp\0bad"
+        assert_eq!(
+            super::hex_path("2f746d702f6f6b").as_deref(),
+            Some(super::Path::new("/tmp/ok"))
+        );
+        assert_eq!(super::sanitize_meta_value("app\nstarted_ms=0\r\0"), "app started_ms=0  ");
+
+        let mut buf = [0u8; 4096];
+        let good = super::bundle_marker_cache_dir_for_home(Some(b"/Users/dev"), &mut buf);
+        assert_eq!(good, Some(b"/Users/dev/.blaze/bundle-verified".as_slice()));
+        for bad in [
+            Some(b"".as_slice()),
+            Some(b"relative/home".as_slice()),
+            Some(b"/Users/../etc".as_slice()),
+            Some(b"/Users/dev\0evil".as_slice()),
+        ] {
+            let mut fallback = [0u8; 4096];
+            let out = super::bundle_marker_cache_dir_for_home(bad, &mut fallback).expect("fallback");
+            assert!(out.starts_with(b"/tmp/blaze-bundle-verified-"));
+        }
+    }
+}
+
 /// Ensures the local loopback viewer daemon is running and opens `https://ix.dev/blaze/explore`
 /// (or local `/explore` when `BLAZE_EXPLORE_LOCAL=1`) ONLY when `active_viewers == 0`.
 fn ensure_viewer_and_open_explore() -> ! {
@@ -1429,7 +1540,7 @@ fn ensure_viewer_and_open_explore() -> ! {
     let mut active = blaze_launch_rt::viewer::probe_active_viewers(cfg.port);
     if active.is_none() {
         if let Ok(exe) = launcher_path() {
-            // A live viewer outlives this opener. Reap early exits during startup.
+            // A live viewer outlives this opener. Reap early exits or failed startups.
             let mut viewer = std::process::Command::new(exe)
                 .arg("--viewer")
                 .arg("--runs-dir")
@@ -1441,22 +1552,32 @@ fn ensure_viewer_and_open_explore() -> ! {
                 .stderr(std::process::Stdio::null())
                 .spawn()
                 .unwrap_or_else(|why| stop(CANNOT_RUN, &format!("could not start viewer: {why}")));
+            let reap_failed = |child: &mut std::process::Child| {
+                let _ = child.kill();
+                let _ = child.wait();
+            };
             // Bounded wait (20 * 25ms = 500ms) for the local viewer to bind.
             for _ in 0..20 {
-                // A sleep a signal cut short only shortens this bounded wait.
-                match nanosleep(Timespec { sec: 0, nsec: 25_000_000 }) {
-                    Ok(()) | Err(Errno::Intr) => {}
-                    Err(why) => stop(CANNOT_RUN, &format!("the wait for the local viewer to bind could not sleep: {why}")),
+                let start = Instant::now();
+                if let Err(why) = wait_for_viewer_poll(|| start.elapsed(), nanosleep) {
+                    reap_failed(&mut viewer);
+                    stop(CANNOT_RUN, &format!("the wait for the local viewer to bind could not sleep: {why}"));
                 }
                 active = blaze_launch_rt::viewer::probe_active_viewers(cfg.port);
                 match viewer.try_wait() {
                     Ok(Some(status)) if !status.success() => stop(CANNOT_RUN, &format!("viewer exited during startup: {status}")),
                     Ok(Some(_)) | Ok(None) => {}
-                    Err(why) => stop(CANNOT_RUN, &format!("could not check viewer status: {why}")),
+                    Err(why) => {
+                        reap_failed(&mut viewer);
+                        stop(CANNOT_RUN, &format!("could not check viewer status: {why}"));
+                    }
                 }
                 if active.is_some() {
                     break;
                 }
+            }
+            if active.is_none() {
+                reap_failed(&mut viewer);
             }
         }
     }
@@ -1587,12 +1708,14 @@ fn read_bundle_at(fd: Fd, mut at: u64, mut out: &mut [u8]) -> Result<(), BundleR
     Ok(())
 }
 
-fn bundle_marker_cache_dir(buf: &mut [u8; 4096]) -> Option<&[u8]> {
-    if let Some(home) = std::env::var_os("HOME") {
-        let h = home.as_os_str().as_bytes();
+fn bundle_marker_cache_dir_for_home<'a>(home: Option<&[u8]>, buf: &'a mut [u8; 4096]) -> Option<&'a [u8]> {
+    if let Some(h) = home {
         let suffix = b"/.blaze/bundle-verified";
+        let valid_home = h.starts_with(b"/")
+            && !h.contains(&0)
+            && !h.split(|&b| b == b'/').any(|part| part == b"..");
         let end = h.len().checked_add(suffix.len())?;
-        if !h.is_empty() && end < buf.len() {
+        if valid_home && end < buf.len() {
             buf.get_mut(..h.len())?.copy_from_slice(h);
             buf.get_mut(h.len()..end)?.copy_from_slice(suffix);
             return buf.get(..end);
@@ -1605,6 +1728,11 @@ fn bundle_marker_cache_dir(buf: &mut [u8; 4096]) -> Option<&[u8]> {
     buf.get_mut(..tmp.len())?.copy_from_slice(tmp);
     buf.get_mut(tmp.len()..end)?.copy_from_slice(&uid_hex);
     buf.get(..end)
+}
+
+fn bundle_marker_cache_dir(buf: &mut [u8; 4096]) -> Option<&[u8]> {
+    let home = std::env::var_os("HOME");
+    bundle_marker_cache_dir_for_home(home.as_ref().map(|h| h.as_os_str().as_bytes()), buf)
 }
 
 fn force_verify_bundle_requested() -> bool {

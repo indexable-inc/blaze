@@ -98,8 +98,9 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         let mut count = n.max(1);
         let region = self.region;
         let s = self.scr();
+        let left = if s.cursor.x < region.left { 0 } else { region.left };
         if wrap == Wrap::None {
-            s.cursor.x -= count.min(s.cursor.x);
+            s.cursor.x -= count.min(s.cursor.x - left);
             s.cursor.pending_wrap = false;
             return;
         }
@@ -108,12 +109,6 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
             s.cursor.pending_wrap = false;
         }
         let (top, bottom, right) = (region.top, region.bottom, region.right);
-        let left = if s.cursor.x < region.left { 0 } else { region.left };
-        if s.cursor.x == left && wrap == Wrap::Reverse && s.cursor.y <= top {
-            s.cursor.x = left;
-            s.cursor.y = top;
-            return;
-        }
         loop {
             let max = s.cursor.x - left;
             let amount = max.min(count);

@@ -628,10 +628,15 @@ pub fn keep_answer<S: Store>(
     match get(store, Kind::Answer, Doing::ReadingAnswer, &key)? {
         Some(held) if S::bytes(&held) == answer => Ok(Kept::Held),
         Some(_) => Err(Error::TwoAnswers { key }),
-        None => store
-            .put(Kind::Answer, key, answer)
-            .map(|()| Kept::Written)
-            .map_err(|error| Error::Store { doing: Doing::KeepingAnswer, key, error }),
+        None => match store.put(Kind::Answer, key, answer) {
+            Ok(()) => Ok(Kept::Written),
+            // Another writer may have kept an answer between the read and the put.
+            Err(error) => match get(store, Kind::Answer, Doing::ReadingAnswer, &key)? {
+                Some(held) if S::bytes(&held) == answer => Ok(Kept::Held),
+                Some(_) => Err(Error::TwoAnswers { key }),
+                None => Err(Error::Store { doing: Doing::KeepingAnswer, key, error }),
+            },
+        },
     }
 }
 

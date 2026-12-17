@@ -261,6 +261,12 @@ impl<'a> LoadingImage<'a> {
         if path.is_empty() || path.contains(&0) {
             return Err(ImageError::InvalidData);
         }
+        if t.medium == Medium::SharedMemory {
+            let inner = path.strip_prefix(b"/").unwrap_or(path);
+            if inner.is_empty() || inner.contains(&b'/') || inner == b"." || inner == b".." {
+                return Err(ImageError::InvalidData);
+            }
+        }
         Ok(Init::Waits(loading, io))
     }
 
@@ -275,9 +281,15 @@ impl<'a> LoadingImage<'a> {
         if path.len() > MAX_PATH_BYTES {
             return Err(ImageError::FilePathTooLong);
         }
-        if path.is_empty() || path.contains(&0)
+        if path.is_empty()
+            || path.contains(&0)
+            || !path.starts_with(b"/")
+            || path.split(|&b| b == b'/').any(|seg| seg == b"..")
+            || path == b"/proc"
             || path.starts_with(b"/proc/")
+            || path == b"/sys"
             || path.starts_with(b"/sys/")
+            || path == b"/dev"
             || (path.starts_with(b"/dev/") && !path.starts_with(b"/dev/shm/"))
         {
             return Err(ImageError::InvalidData);
@@ -861,5 +873,28 @@ mod tests {
         let cmd = with_payload(b"a=t,f=24,i=31", b"abc");
         let loading = ready(LoadingImage::init(&cmd, Media::DIRECT, None, alloc()));
         assert_eq!(loading.complete(None).unwrap_err(), ImageError::DimensionsRequired);
+    }
+
+    #[test]
+    fn shm_and_resolved_paths_reject_traversal() {
+        for bad_shm in [&b"/"[..], b"/..", b"/.", b"/../etc/passwd", b"/a/b"] {
+            let cmd = with_payload(b"a=t,f=24,t=s,s=1,v=1", bad_shm);
+            assert_eq!(
+                LoadingImage::init(&cmd, Media::ALL, None, alloc()).unwrap_err(),
+                ImageError::InvalidData
+            );
+        }
+        let cmd = temp_path_cmd(b't', b"x");
+        let (loading, _) = waits(LoadingImage::init(&cmd, Media::ALL, None, alloc()));
+        for bad_real in [
+            &b"relative/tty-graphics-protocol"[..],
+            b"/tmp/../etc/tty-graphics-protocol",
+            b"/proc",
+            b"/sys",
+            b"/dev",
+        ] {
+            let at = Resolved { real: bad_real, temp_dir: None, temp_dir_real: None };
+            assert_eq!(loading.resolved(at), Err(ImageError::InvalidData));
+        }
     }
 }

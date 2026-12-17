@@ -69,6 +69,16 @@
       ]
     },
     {
+      "lane": "H474",
+      "severity": "P2",
+      "summary": "Classify an answer stored by a competing writer after the initial lookup.",
+      "mechanism": "After a refused put, keep_answer rereads the key. Matching bytes return Kept::Held, different bytes return Error::TwoAnswers and an absent key preserves the put failure.",
+      "files": [
+        "crates/blaze-record/src/chain.rs",
+        "crates/blaze-record/src/tests.rs"
+      ]
+    },
+    {
       "lane": "H445",
       "severity": "P1",
       "summary": "Handle read-list length and fixed-width conversion failures explicitly.",
@@ -94,6 +104,7 @@
     "H320 static audit of all production modules covered panic paths and narrowing, unsafe code, allocation bounds, deterministic iteration, float ordering, exhaustive enum matches and Stage-0 compatibility. Public signatures and no_std preserved. No builds or tests ran.",
     "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Move the private filing table to cap::Vec. No compilation, lint execution or tests ran.",
     "H406 static audit. Repository search found only internal writer and Filing callers. The blaze-build-script reference in crates/blaze-build-script/src/host_tools.rs is documentation. Header fields and answer key lengths retain little-endian encoding without unchecked indexing. No builds or tests ran.",
-    "H445 static audit of all five source files and the manifest, which already selects blaze-2026.11. The external blaze-proc-macro consumer uses unchanged Kind, Store, Tally and Digest. Writer calls supply Alloc and handle WriteError. Guards free buffers through the allocating heap or FailAt handle, and Filing reserves before publication and frees through its own Erased allocator. Test-only alloc::vec::Vec is outside the LegacyVecInBlazeEdition name set. No build, lint or test ran."
+    "H445 static audit of all five source files and the manifest, which already selects blaze-2026.11. The external blaze-proc-macro consumer uses unchanged Kind, Store, Tally and Digest. Writer calls supply Alloc and handle WriteError. Guards free buffers through the allocating heap or FailAt handle, and Filing reserves before publication and frees through its own Erased allocator. Test-only alloc::vec::Vec is outside the LegacyVecInBlazeEdition name set. No build, lint or test ran.",
+    "H474 security and correctness audit hardened keep_answer concurrent-writer classification (Kept::Held vs Error::TwoAnswers) with regression test while preserving edition_2026_11_ready: true and strict read-list bounds. No builds or tests ran."
   ]
 }

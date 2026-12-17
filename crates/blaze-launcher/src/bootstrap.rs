@@ -78,6 +78,68 @@ impl fmt::Display for DriverError {
 
 impl core::error::Error for DriverError {}
 
+/// Normalizes trailing separators and `.` components off `home` (preserving root `/` and
+/// Windows drive roots like `C:\`) so `fs::symlink_metadata` inspects a symlinked home directory
+/// itself instead of dereferencing it via trailing `/` or `/.`.
+fn home_for_lstat(home: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in home.components() {
+        if matches!(component, std::path::Component::CurDir) && !normalized.as_os_str().is_empty() {
+            continue;
+        }
+        normalized.push(component.as_os_str());
+    }
+    if normalized.as_os_str().is_empty() {
+        return home.to_path_buf();
+    }
+    normalized
+}
+
+/// Opens a regular file without following leaf symlinks/reparse points or blocking on FIFOs, then
+/// reads strictly `expected_len` bytes (failing if the file grew or is shorter/non-regular).
+fn read_regular_exact_len(path: &Path, expected_len: u64) -> io::Result<std::vec::Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use blaze_sys::posix::io::OpenFlags;
+        let flags = OpenFlags::NO_FOLLOW
+            .with(OpenFlags::NONBLOCK)
+            .with(OpenFlags::CLOSE_ON_EXEC);
+        options.custom_flags(core::ffi::c_int::from_ne_bytes(flags.bits().to_ne_bytes()));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+    }
+    if !meta.is_file() || meta.len() != expected_len {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    let cap = usize::try_from(expected_len).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+    let mut bytes = std::vec::Vec::new();
+    bytes
+        .try_reserve_exact(cap)
+        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+    file.take(expected_len.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() != cap {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    Ok(bytes)
+}
+
 /// Rejects any symlink along `rel` under `home` (every existing ancestor component and leaf) so
 /// pre-planted symlinks inside `$BLAZE_HOME` can never redirect bootstrap writes or cleanup.
 fn ensure_no_symlink_components(
@@ -85,7 +147,8 @@ fn ensure_no_symlink_components(
     rel: &str,
     action: &'static str,
 ) -> Result<PathBuf, DriverError> {
-    match fs::symlink_metadata(home) {
+    let lstat_home = home_for_lstat(home);
+    match fs::symlink_metadata(&lstat_home) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(DriverError::SymlinkRefused { action });
         }
@@ -93,7 +156,7 @@ fn ensure_no_symlink_components(
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(detail) => return Err(DriverError::Io { action, detail }),
     }
-    let mut current = home.to_path_buf();
+    let mut current = lstat_home;
     for segment in rel.split('/') {
         current.push(segment);
         match fs::symlink_metadata(&current) {
@@ -120,13 +183,7 @@ impl LocalStoreView for OsLocalStoreView<'_> {
         else {
             return false;
         };
-        let Ok(meta) = fs::symlink_metadata(&full) else {
-            return false;
-        };
-        if !meta.is_file() || meta.len() != seg_meta.extent.len {
-            return false;
-        }
-        let Ok(bytes) = fs::read(&full) else {
+        let Ok(bytes) = read_regular_exact_len(&full, seg_meta.extent.len) else {
             return false;
         };
         seg_meta.verify_raw(&bytes).is_ok()
@@ -201,18 +258,18 @@ fn verify_existing_release_matches(src_dir: &Path, dst_dir: &Path) -> Result<(),
             action: "checking existing release manifest length",
         });
     }
-    let existing = File::open(&dst_manifest_path).map_err(|detail| DriverError::Io {
-        action: "opening existing release manifest for comparison",
-        detail,
+    let dst_manifest = read_regular_exact_len(&dst_manifest_path, expected_len).map_err(|detail| {
+        if detail.kind() == io::ErrorKind::InvalidData {
+            DriverError::ExistingReleaseMismatch {
+                action: "reading existing release manifest for comparison",
+            }
+        } else {
+            DriverError::Io {
+                action: "reading existing release manifest for comparison",
+                detail,
+            }
+        }
     })?;
-    let mut dst_manifest = std::vec::Vec::new();
-    existing
-        .take(expected_len.saturating_add(1))
-        .read_to_end(&mut dst_manifest)
-        .map_err(|detail| DriverError::Io {
-            action: "reading existing release manifest for comparison",
-            detail,
-        })?;
     if src_manifest != dst_manifest {
         return Err(DriverError::ExistingReleaseMismatch {
             action: "verifying existing immutable release directory",
@@ -323,23 +380,15 @@ fn execute_effect<A: Allocator>(
                     remove_file_if_present(&src)?;
                 }
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                    let meta = fs::symlink_metadata(&dst).map_err(|detail| DriverError::Io {
-                        action: "inspecting occupied BLPS segment path",
-                        detail,
-                    })?;
                     let staged = fs::metadata(&src).map_err(|detail| DriverError::Io {
                         action: "reading staged BLPS segment length",
                         detail,
                     })?;
-                    if !meta.is_file() || meta.len() != staged.len() {
-                        return Err(DriverError::Io {
-                            action: "occupied BLPS path is not a regular file of the expected length",
-                            detail: err,
-                        });
-                    }
-                    let bytes = fs::read(&dst).map_err(|detail| DriverError::Io {
-                        action: "reading occupied BLPS segment",
-                        detail,
+                    let bytes = read_regular_exact_len(&dst, staged.len()).map_err(|detail| {
+                        DriverError::Io {
+                            action: "reading occupied BLPS segment",
+                            detail,
+                        }
                     })?;
                     let existing = check_segment(&bytes).map_err(|why| {
                         DriverError::Core(BootstrapError::Bundle(
@@ -869,5 +918,36 @@ mod tests {
                 "symlinked ancestor MUST be refused loudly"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trailing_slash_symlink_home_and_leaf_symlink_reads_are_refused() {
+        let root = TempHome::new("trailing-symlink");
+        let real_home = root.0.join("real");
+        let link_home = root.0.join("link");
+        fs::create_dir_all(&real_home).expect("create real home");
+        std::os::unix::fs::symlink(&real_home, &link_home).expect("create symlink home");
+
+        let mut with_slash = std::string::String::from(link_home.to_str().expect("utf8"));
+        with_slash.push('/');
+        assert!(matches!(
+            ensure_no_symlink_components(Path::new(&with_slash), "releases/current", "test"),
+            Err(DriverError::SymlinkRefused { .. })
+        ));
+        let mut with_dot = with_slash;
+        with_dot.push('.');
+        assert!(matches!(
+            ensure_no_symlink_components(Path::new(&with_dot), "releases/current", "test"),
+            Err(DriverError::SymlinkRefused { .. })
+        ));
+
+        let real_file = real_home.join("seg");
+        let link_file = real_home.join("seg-link");
+        fs::write(&real_file, b"abcd").expect("write regular file");
+        std::os::unix::fs::symlink(&real_file, &link_file).expect("symlink regular file");
+        assert_eq!(read_regular_exact_len(&real_file, 4).expect("exact read"), b"abcd");
+        assert!(read_regular_exact_len(&real_file, 3).is_err());
+        assert!(read_regular_exact_len(&link_file, 4).is_err());
     }
 }
