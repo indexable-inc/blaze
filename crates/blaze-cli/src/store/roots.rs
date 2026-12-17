@@ -47,7 +47,7 @@
 //! made this run (it records every hit and every put as it answers them: the only way code
 //! reaches the store). Nothing else decides what the program root names.
 //!
-//! [`HomeCodeStore`]: crate::code_store::HomeCodeStore
+//! [`HomeCodeStore`]: blaze_cli_store_ops::code_store::HomeCodeStore
 
 use core::fmt;
 use core::marker::PhantomData;

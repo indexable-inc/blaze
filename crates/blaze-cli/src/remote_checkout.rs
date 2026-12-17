@@ -648,18 +648,7 @@ fn fetch_github_pack_v2_into_source_tree(
     Ok(tree)
 }
 
-/// Returns `true` only for explicit loopback plain-HTTP overrides (`http://127.0.0.1...`,
-/// `http://[::1]...`, `http://localhost...`) used in local E2E tests.
-pub(crate) fn is_loopback_http(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
-        return false;
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let local = |host: &str| host == "127.0.0.1" || host == "[::1]" || host.eq_ignore_ascii_case("localhost");
-    local(authority) || authority.rsplit_once(':').map_or(false, |(host, port)| {
-        local(host) && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
-    })
-}
+pub(crate) use blaze_cli_prebuilt::is_loopback_http;
 
 /// Resolves `crate:<name>[@version]` via the crates.io sparse index, verifies the `.crate`
 /// tarball SHA-256 against the index checksum before unpacking (Rule 74), and unpacks into
@@ -1540,7 +1529,7 @@ mod tests {
 
     #[test]
     fn ref_ttl_expires_without_sliding_and_offline_accepts_stale() {
-        let sha = blaze_git::Oid::parse_hex(SHA_40.as_bytes()).expect("oid");
+        let sha = blaze_git::Oid::parse_hex(SHA_40.as_bytes()).unwrap_or_else(|| panic!("oid"));
         let id = blaze_ids::ContentId([1; 32]);
         let record = ref_record(id, 1, sha);
         assert_eq!(read_ref(id, &record, REF_TTL_NS, false), Ok(Some(sha)));
@@ -1555,19 +1544,19 @@ mod tests {
     fn only_explicit_refresh_replaces_a_future_ref() {
         let alloc = blaze_own::testing::heap().alloc();
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-        let dir = io.need_fs().expect("fs").root();
+        let cx = io.cx(BUDGET, TASK_FRAME).unwrap_or_else(|e| panic!("root cx: {e:?}"));
+        let dir = io.need_fs().unwrap_or_else(|e| panic!("fs: {e:?}")).root();
         let id = blaze_ids::ContentId([1; 32]);
         let newest = blaze_git::Oid([2; 20]);
         let request = GitRequest { now: 1, ..GitRequest::default() };
-        let path = Path::new(&std::format!("ref-{id:x}")).expect("path");
-        publish_ref(&cx, &dir, id, GitRequest { now: 2, ..request }, newest, alloc).expect("newer response");
-        publish_ref(&cx, &dir, id, request, blaze_git::Oid([1; 20]), alloc).expect("late response");
-        let record = dir.map_read(&cx, &path).expect("record");
+        let path = Path::new(&std::format!("ref-{id:x}")).unwrap_or_else(|e| panic!("path: {e:?}"));
+        publish_ref(&cx, &dir, id, GitRequest { now: 2, ..request }, newest, alloc).unwrap_or_else(|e| panic!("newer response: {e:?}"));
+        publish_ref(&cx, &dir, id, request, blaze_git::Oid([1; 20]), alloc).unwrap_or_else(|e| panic!("late response: {e:?}"));
+        let record = dir.map_read(&cx, &path).unwrap_or_else(|e| panic!("record: {e:?}"));
         assert_eq!(read_ref(id, record.bytes(), 2, false), Ok(Some(newest)));
         let refreshed = blaze_git::Oid([3; 20]);
-        publish_ref(&cx, &dir, id, GitRequest { refresh: true, ..request }, refreshed, alloc).expect("refresh");
-        let record = dir.map_read(&cx, &path).expect("refreshed record");
+        publish_ref(&cx, &dir, id, GitRequest { refresh: true, ..request }, refreshed, alloc).unwrap_or_else(|e| panic!("refresh: {e:?}"));
+        let record = dir.map_read(&cx, &path).unwrap_or_else(|e| panic!("refreshed record: {e:?}"));
         assert_eq!(read_ref(id, record.bytes(), 1, false), Ok(Some(refreshed)));
     }
 
@@ -1580,76 +1569,76 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let mut store = MemStore::new(alloc);
-        let blob = store.write_object(ObjectKind::Blob, b"fn main() {}").expect("blob");
+        let blob = store.write_object(ObjectKind::Blob, b"fn main() {}").unwrap_or_else(|e| panic!("blob: {e:?}"));
         let mut scratch = with alloc = alloc { crate::guarded::Scratch::new() };
         let entries = [TreeBuildEntry { mode: 0o100755, name: b"main.rs", oid: blob }];
-        with alloc = alloc { encode_tree_into(&entries, &mut scratch) }.expect("tree");
-        let root = store.write_object(ObjectKind::Tree, scratch.as_slice()).expect("root");
+        with alloc = alloc { encode_tree_into(&entries, &mut scratch) }.unwrap_or_else(|e| panic!("tree: {e:?}"));
+        let root = store.write_object(ObjectKind::Tree, scratch.as_slice()).unwrap_or_else(|e| panic!("root: {e:?}"));
         let author = Signature { name: "Blaze", email: "blaze@ix.dev", timestamp: 1, tz: "+0000" };
         with alloc = alloc { encode_commit_into(root, &[], author, author, "demo", &mut scratch); }
-        let sha = store.write_object(ObjectKind::Commit, scratch.as_slice()).expect("commit");
+        let sha = store.write_object(ObjectKind::Commit, scratch.as_slice()).unwrap_or_else(|e| panic!("commit: {e:?}"));
         let mut pack = with alloc = alloc { crate::guarded::Scratch::new() };
-        write_pack_from_store_planted(&store, &[sha, root, blob], PackWriteOpts::FAST, alloc, &mut pack, blaze_own::planted::NoPlant).expect("pack");
+        write_pack_from_store_planted(&store, &[sha, root, blob], PackWriteOpts::FAST, alloc, &mut pack, blaze_own::planted::NoPlant).unwrap_or_else(|e| panic!("pack: {e:?}"));
 
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-        let dir = io.need_fs().expect("fs").root();
-        let spec = parse_remote_spec("github:acme/demo").expect("spec");
+        let cx = io.cx(BUDGET, TASK_FRAME).unwrap_or_else(|e| panic!("root cx: {e:?}"));
+        let dir = io.need_fs().unwrap_or_else(|e| panic!("fs: {e:?}")).root();
+        let spec = parse_remote_spec("github:acme/demo").unwrap_or_else(|e| panic!("spec: {e:?}"));
         let load = |oid| {
             let mut http = HttpClient::new(None, None, heap);
             fetch_github_pack_v2_into_source_tree(&cx, &dir, &mut http, spec, oid, true, heap)
         };
-        let path = |oid| make_path(pack_leaf(oid, alloc).as_str(), alloc).expect("path");
-        assert!(!has_cached_source(&cx, &dir, sha, alloc).expect("probe"));
+        let path = |oid| make_path(pack_leaf(oid, alloc).as_str(), alloc).unwrap_or_else(|e| panic!("path: {e:?}"));
+        assert!(!has_cached_source(&cx, &dir, sha, alloc).unwrap_or_else(|e| panic!("probe: {e:?}")));
         assert!(matches!(load(sha), Err(RemoteCheckoutError::Resolve { .. })));
-        dir.publish_synced(&cx, &path(sha), Content::bytes(pack.as_slice())).expect("publish");
-        assert!(has_cached_source(&cx, &dir, sha, alloc).expect("hit"));
-        drop(load(sha).expect("verify and persist"));
-        dir.remove(&cx, &path(sha), Durable::No).expect("evict pack");
-        assert!(has_cached_source(&cx, &dir, sha, alloc).expect("tree alone"));
-        let tree = load(sha).expect("warm offline hit without a PACK");
+        dir.publish_synced(&cx, &path(sha), Content::bytes(pack.as_slice())).unwrap_or_else(|e| panic!("publish: {e:?}"));
+        assert!(has_cached_source(&cx, &dir, sha, alloc).unwrap_or_else(|e| panic!("hit: {e:?}")));
+        drop(load(sha).unwrap_or_else(|e| panic!("verify and persist: {e:?}")));
+        dir.remove(&cx, &path(sha), Durable::No).unwrap_or_else(|e| panic!("evict pack: {e:?}"));
+        assert!(has_cached_source(&cx, &dir, sha, alloc).unwrap_or_else(|e| panic!("tree alone: {e:?}")));
+        let tree = load(sha).unwrap_or_else(|e| panic!("warm offline hit without a PACK: {e:?}"));
         assert_eq!(tree.base_file_count(), 1);
         let anchor = std::format!("{REMOTE_CHECKOUTS}/pack-{sha}");
-        ensure_dir_chain(&cx, &dir, &anchor, alloc).expect("anchor");
-        let checkout = dir.subdir(&Path::new(&anchor).expect("path"));
-        assert!(checkout.own_entries(&cx).expect("virtual").is_empty());
-        let residue = Path::new(".main.rs.0123456789abcdef.123.bstd-new").expect("temporary path");
-        checkout.publish_synced(&cx, &residue, Content::bytes(b"partial")).expect("interrupted write");
-        tree.prepare_native_inputs(&cx, &checkout, cx.frame()).expect("physical inputs");
-        assert!(checkout.stat(&cx, &residue).expect("check residue").is_none());
-        let source = Path::new("main.rs").expect("path");
+        ensure_dir_chain(&cx, &dir, &anchor, alloc).unwrap_or_else(|e| panic!("anchor: {e:?}"));
+        let checkout = dir.subdir(&Path::new(&anchor).unwrap_or_else(|e| panic!("path: {e:?}")));
+        assert!(checkout.own_entries(&cx).unwrap_or_else(|e| panic!("virtual: {e:?}")).is_empty());
+        let residue = Path::new(".main.rs.0123456789abcdef.123.bstd-new").unwrap_or_else(|e| panic!("temporary path: {e:?}"));
+        checkout.publish_synced(&cx, &residue, Content::bytes(b"partial")).unwrap_or_else(|e| panic!("interrupted write: {e:?}"));
+        tree.prepare_native_inputs(&cx, &checkout, cx.frame()).unwrap_or_else(|e| panic!("physical inputs: {e:?}"));
+        assert!(checkout.stat(&cx, &residue).unwrap_or_else(|e| panic!("check residue: {e:?}")).is_none());
+        let source = Path::new("main.rs").unwrap_or_else(|e| panic!("path: {e:?}"));
         #[cfg(unix)]
-        assert_eq!(checkout.look(&cx, &source).expect("script mode").mode & 0o111, 0o111);
-        assert_eq!(checkout.map_read(&cx, &source).expect("projected").bytes(), b"fn main() {}");
-        crate::print::ensure_checkout_ignore(&cx, &checkout).expect("engine state between runs");
-        tree.prepare_native_inputs(&cx, &checkout, cx.frame()).expect("verify existing");
-        checkout.remove(&cx, &source, Durable::No).expect("simulate missing unsynced file");
-        tree.prepare_native_inputs(&cx, &checkout, cx.frame()).expect("repopulate lost input");
-        assert_eq!(checkout.map_read(&cx, &source).expect("restored").bytes(), b"fn main() {}");
-        checkout.publish_unsynced(&cx, &source, Content::bytes(b"fn evil() {}"), Unsynced::No).expect("alter");
+        assert_eq!(checkout.look(&cx, &source).unwrap_or_else(|e| panic!("script mode: {e:?}")).mode & 0o111, 0o111);
+        assert_eq!(checkout.map_read(&cx, &source).unwrap_or_else(|e| panic!("projected: {e:?}")).bytes(), b"fn main() {}");
+        crate::print::ensure_checkout_ignore(&cx, &checkout).unwrap_or_else(|e| panic!("engine state between runs: {e:?}"));
+        tree.prepare_native_inputs(&cx, &checkout, cx.frame()).unwrap_or_else(|e| panic!("verify existing: {e:?}"));
+        checkout.remove(&cx, &source, Durable::No).unwrap_or_else(|e| panic!("simulate missing unsynced file: {e:?}"));
+        tree.prepare_native_inputs(&cx, &checkout, cx.frame()).unwrap_or_else(|e| panic!("repopulate lost input: {e:?}"));
+        assert_eq!(checkout.map_read(&cx, &source).unwrap_or_else(|e| panic!("restored: {e:?}")).bytes(), b"fn main() {}");
+        checkout.publish_unsynced(&cx, &source, Content::bytes(b"fn evil() {}"), Unsynced::No).unwrap_or_else(|e| panic!("alter: {e:?}"));
         match tree.prepare_native_inputs(&cx, &checkout, cx.frame()) {
             Err(CliError::Changed { paths }) => assert!(paths.ends_with("main.rs"), "{paths}"),
             Err(other) => panic!("unexpected checkout refusal: {other}"),
             Ok(()) => panic!("accepted a changed native input"),
         }
 
-        let other = blaze_git::Oid::parse_hex(SHA_40.as_bytes()).expect("other commit");
-        dir.publish_synced(&cx, &path(other), Content::bytes(pack.as_slice())).expect("wrong pack");
+        let other = blaze_git::Oid::parse_hex(SHA_40.as_bytes()).unwrap_or_else(|| panic!("other commit"));
+        dir.publish_synced(&cx, &path(other), Content::bytes(pack.as_slice())).unwrap_or_else(|e| panic!("wrong pack: {e:?}"));
         assert!(matches!(load(other), Err(RemoteCheckoutError::Unpack { .. })));
-        let record = make_path(tree_leaf(sha, alloc).as_str(), alloc).expect("tree path");
-        let original = dir.map_read(&cx, &record).expect("original tree");
-        dir.publish_synced(&cx, &record, Content::bytes(b"truncated")).expect("damage tree");
-        let damaged = dir.map_read(&cx, &record).expect("reader before repair");
+        let record = make_path(tree_leaf(sha, alloc).as_str(), alloc).unwrap_or_else(|e| panic!("tree path: {e:?}"));
+        let original = dir.map_read(&cx, &record).unwrap_or_else(|e| panic!("original tree: {e:?}"));
+        dir.publish_synced(&cx, &record, Content::bytes(b"truncated")).unwrap_or_else(|e| panic!("damage tree: {e:?}"));
+        let damaged = dir.map_read(&cx, &record).unwrap_or_else(|e| panic!("reader before repair: {e:?}"));
         assert!(matches!(load(sha), Err(RemoteCheckoutError::Resolve { .. })));
-        dir.publish_synced(&cx, &path(sha), Content::bytes(pack.as_slice())).expect("restore pack");
-        drop(load(sha).expect("repair tree"));
+        dir.publish_synced(&cx, &path(sha), Content::bytes(pack.as_slice())).unwrap_or_else(|e| panic!("restore pack: {e:?}"));
+        drop(load(sha).unwrap_or_else(|e| panic!("repair tree: {e:?}")));
         assert_eq!(damaged.bytes(), b"truncated");
-        assert_eq!(dir.map_read(&cx, &record).expect("repaired snapshot").bytes(), original.bytes());
-        let reader = dir.map_read(&cx, &path(sha)).expect("first reader");
-        dir.publish_synced(&cx, &path(sha), Content::bytes(b"truncated")).expect("replace");
+        assert_eq!(dir.map_read(&cx, &record).unwrap_or_else(|e| panic!("repaired snapshot: {e:?}")).bytes(), original.bytes());
+        let reader = dir.map_read(&cx, &path(sha)).unwrap_or_else(|e| panic!("first reader: {e:?}"));
+        dir.publish_synced(&cx, &path(sha), Content::bytes(b"truncated")).unwrap_or_else(|e| panic!("replace: {e:?}"));
         assert_eq!(reader.bytes(), pack.as_slice());
-        assert_eq!(load(sha).expect("repaired tree").base_file_count(), 1);
-        dir.remove(&cx, &record, Durable::No).expect("evict tree");
+        assert_eq!(load(sha).unwrap_or_else(|e| panic!("repaired tree: {e:?}")).base_file_count(), 1);
+        dir.remove(&cx, &record, Durable::No).unwrap_or_else(|e| panic!("evict tree: {e:?}"));
         assert!(matches!(load(sha), Err(RemoteCheckoutError::Unpack { .. })));
     }
 
@@ -1657,9 +1646,9 @@ mod tests {
     fn offline_crate_resolution_stops_before_home_or_registry_access() {
         let heap = blaze_own::testing::heap();
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-        let fs = io.need_fs().expect("sim fs");
-        let err = io.need_err().expect("sim err");
+        let cx = io.cx(BUDGET, TASK_FRAME).unwrap_or_else(|e| panic!("root cx: {e:?}"));
+        let fs = io.need_fs().unwrap_or_else(|e| panic!("sim fs: {e:?}"));
+        let err = io.need_err().unwrap_or_else(|e| panic!("sim err: {e:?}"));
         for raw in ["crate:demo", "crate:demo@1.2.3"] {
             let git = GitRequest { offline: true, ..GitRequest::default() };
             let result = prepare_inner(&cx, &fs, None, None, None, None, git, raw, &err, heap, cx.frame());
@@ -1739,12 +1728,12 @@ mod tests {
         assert!(s.as_str().contains("corrupt gzip trailer"), "{s}");
 
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let cx = io.cx(BUDGET, TASK_FRAME).unwrap_or_else(|e| panic!("root cx: {e:?}"));
         let fs_err_inner = io
             .need_fs()
-            .expect("sim fs")
+            .unwrap_or_else(|e| panic!("sim fs: {e:?}"))
             .root()
-            .open_read(&cx, &Path::new("missing/file.rs").expect("valid path"))
+            .open_read(&cx, &Path::new("missing/file.rs").unwrap_or_else(|e| panic!("valid path: {e:?}")))
             .expect_err("missing file must error");
         let sample_path = std::format!("{}/0123/Cargo.toml", blaze_paths::home::REMOTE_CHECKOUTS);
         let fs_err = RemoteCheckoutError::Fs {
@@ -1766,28 +1755,28 @@ mod tests {
     fn legacy_github_sentinel_cannot_replace_verified_pack() {
         let heap = blaze_own::testing::heap();
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
-        let fs = io.need_fs().expect("sim fs");
-        let err = io.need_err().expect("sim err");
-        let frame = Frame::new(Tag::Other).expect("frame");
+        let cx = io.cx(BUDGET, TASK_FRAME).unwrap_or_else(|e| panic!("root cx: {e:?}"));
+        let fs = io.need_fs().unwrap_or_else(|e| panic!("sim fs: {e:?}"));
+        let err = io.need_err().unwrap_or_else(|e| panic!("sim err: {e:?}"));
+        let frame = Frame::new(Tag::Other).unwrap_or_else(|e| panic!("frame: {e:?}"));
 
         // Pre-populate `<home>/.blaze/remote-checkouts/<SHA_40>/Cargo.toml` and sentinel.
         let checkouts = fs
-            .home(&cx, TEST_HOME, &Path::new(REMOTE_CHECKOUTS).expect("checkouts path"))
-            .expect("open sim checkouts dir");
-        let sha_dir = checkouts.subdir(&Path::new(SHA_40).expect("sha path"));
+            .home(&cx, TEST_HOME, &Path::new(REMOTE_CHECKOUTS).unwrap_or_else(|e| panic!("checkouts path: {e:?}")))
+            .unwrap_or_else(|e| panic!("open sim checkouts dir: {e:?}"));
+        let sha_dir = checkouts.subdir(&Path::new(SHA_40).unwrap_or_else(|e| panic!("sha path: {e:?}")));
         let manifest = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
         sha_dir
-            .publish_unsynced(&cx, &Path::new("Cargo.toml").expect("manifest"), Content::bytes(manifest), Unsynced::No)
-            .expect("write manifest");
+            .publish_unsynced(&cx, &Path::new("Cargo.toml").unwrap_or_else(|e| panic!("manifest: {e:?}")), Content::bytes(manifest), Unsynced::No)
+            .unwrap_or_else(|e| panic!("write manifest: {e:?}"));
         sha_dir
             .publish_unsynced(
                 &cx,
-                &Path::new(COMPLETE_SENTINEL).expect("sentinel"),
+                &Path::new(COMPLETE_SENTINEL).unwrap_or_else(|e| panic!("sentinel: {e:?}")),
                 Content::bytes(SHA_40.as_bytes()),
                 Unsynced::No,
             )
-            .expect("write sentinel");
+            .unwrap_or_else(|e| panic!("write sentinel: {e:?}"));
 
         let spec_raw = blaze_own::text::format(&frame, core::format_args!("github:acme/demo@{SHA_40}"));
         let located = prepare_inner(
@@ -1915,7 +1904,7 @@ mod tests {
                 let chunk = remaining.min(65_535);
                 let is_final = pos + chunk == tar.len();
                 gz.push(if is_final { 0x01 } else { 0x00 });
-                let len16 = u16::try_from(chunk).expect("chunk <= 65535");
+                let len16 = u16::try_from(chunk).unwrap_or_else(|e| panic!("chunk <= 65535: {e:?}"));
                 gz.extend_from_slice(&len16.to_le_bytes());
                 gz.extend_from_slice(&(!len16).to_le_bytes());
                 gz.extend_from_slice(&tar[pos..pos + chunk]);
@@ -1925,7 +1914,7 @@ mod tests {
                 }
             }
             gz.extend_from_slice(&crc32_ieee(&tar).to_le_bytes());
-            gz.extend_from_slice(&u32::try_from(tar.len()).expect("tar len u32").to_le_bytes());
+            gz.extend_from_slice(&u32::try_from(tar.len()).unwrap_or_else(|e| panic!("tar len u32: {e:?}")).to_le_bytes());
             gz
         }
 
@@ -1941,8 +1930,8 @@ mod tests {
         let mut hex_buf = [0u8; 64];
         let sha_hex = blaze_hex::encode_array_str::<32, 64>(&sha256, &mut hex_buf).to_owned();
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let port = listener.local_addr().expect("addr").port();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("bind loopback: {e:?}"));
+        let port = listener.local_addr().unwrap_or_else(|e| panic!("addr: {e:?}")).port();
         let base_url = std::format!("http://127.0.0.1:{port}");
         let index_body = std::format!(
             "{{\"name\":\"mini-cli\",\"vers\":\"1.2.3\",\"deps\":[],\"cksum\":\"{sha_hex}\",\"features\":{{}},\"yanked\":false}}\n"
@@ -1994,17 +1983,17 @@ mod tests {
 
         let home_dir = std::path::PathBuf::from(std::format!("/tmp/blaze-e2e-crate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home_dir);
-        std::fs::create_dir_all(&home_dir).expect("create crate e2e home");
-        let home_str = home_dir.to_str().expect("utf8 home");
+        std::fs::create_dir_all(&home_dir).unwrap_or_else(|e| panic!("create crate e2e home: {e:?}"));
+        let home_str = home_dir.to_str().unwrap_or_else(|| panic!("utf8 home"));
 
         let heap = blaze_own::testing::heap();
-        let io = bstd::test::native(home_dir.as_path()).expect("native io");
+        let io = bstd::test::native(home_dir.as_path()).unwrap_or_else(|e| panic!("native io: {e:?}"));
         let cx = io
             .cx(Duration::from_secs(180), TASK_FRAME)
-            .expect("native cx");
-        let fs = io.need_fs().expect("native fs");
-        let err = io.need_err().expect("native err");
-        let frame = Frame::new(Tag::Other).expect("frame");
+            .unwrap_or_else(|e| panic!("native cx: {e:?}"));
+        let fs = io.need_fs().unwrap_or_else(|e| panic!("native fs: {e:?}"));
+        let err = io.need_err().unwrap_or_else(|e| panic!("native err: {e:?}"));
+        let frame = Frame::new(Tag::Other).unwrap_or_else(|e| panic!("frame: {e:?}"));
 
         // 1st run: resolves latest 1.2.3 from sparse index, downloads .crate, verifies SHA-256,
         // unpacks into `<home>/.blaze/remote-checkouts/crate-mini-cli-1.2.3-<sha>`, writes sentinel!
@@ -2021,21 +2010,21 @@ mod tests {
             heap,
             &frame,
         )
-        .expect("crate:mini-cli loopback checkout must succeed");
+        .unwrap_or_else(|e| panic!("crate:mini-cli loopback checkout must succeed: {e:?}"));
         assert_eq!(dl_hits.load(Ordering::Relaxed), 1);
         assert!(located.at.contains(&std::format!("crate-mini-cli-1.2.3-{sha_hex}")), "{}", located.at);
 
         let mut got_manifest = Bytes::new_in(&frame, "read unpacked Cargo.toml");
         located
             .root
-            .read_all(&cx, &Path::new("Cargo.toml").expect("p"), &mut got_manifest)
-            .expect("read Cargo.toml");
+            .read_all(&cx, &Path::new("Cargo.toml").unwrap_or_else(|e| panic!("p: {e:?}")), &mut got_manifest)
+            .unwrap_or_else(|e| panic!("read Cargo.toml: {e:?}"));
         assert_eq!(got_manifest.as_slice(), manifest);
         assert!(
             located
                 .root
-                .stat(&cx, &Path::new(COMPLETE_SENTINEL).expect("sentinel"))
-                .expect("stat sentinel")
+                .stat(&cx, &Path::new(COMPLETE_SENTINEL).unwrap_or_else(|e| panic!("sentinel: {e:?}")))
+                .unwrap_or_else(|e| panic!("stat sentinel: {e:?}"))
                 .is_some(),
             "complete sentinel must exist for fail-closed remote sandbox"
         );
@@ -2054,7 +2043,7 @@ mod tests {
             heap,
             &frame,
         )
-        .expect("2nd run hits CAS without re-downloading");
+        .unwrap_or_else(|e| panic!("2nd run hits CAS without re-downloading: {e:?}"));
         assert_eq!(dl_hits.load(Ordering::Relaxed), 1, "2nd run must not re-download .crate");
 
         stop.store(true, Ordering::Release);

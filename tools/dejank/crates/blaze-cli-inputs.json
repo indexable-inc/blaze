@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-cli-inputs",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Data includes, unit graph payloads and signature identities supply inputs to multiple compiler stages."
+  },
+  "conclusions": [
+    "H530 moved data_include, graph_payload and signature here, with test-support for CLI fixtures.",
+    "H530 used static review only. No builds or tests ran."
+  ]
+}

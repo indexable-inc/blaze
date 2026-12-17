@@ -9,6 +9,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod bundle_hot;
 pub mod key;
 pub mod sketch;
 pub mod guard;

@@ -51,14 +51,61 @@ use crate::CliError;
 use crate::fetch::FetchEnv;
 use crate::store::Store;
 
-pub(crate) mod expansion_texts;
+pub(crate) use blaze_cli_records::expansion_texts;
 pub(crate) mod failed_call;
 pub(crate) mod module_missing;
 pub(crate) mod include_outside;
 pub(crate) mod test_marks;
 pub(crate) mod metered;
 mod scope;
-pub(crate) mod sections;
+
+pub(crate) mod sections {
+    pub(crate) use blaze_cli_records::sections::{
+        ALIGN, FORM, HEAD, MAGIC, SECTIONS, Section, Sections, SectionsError, cell_of, next_section, sections,
+    };
+
+    pub(crate) fn write(unresolved: u32, parts: [&[u8]; SECTIONS]) -> blaze_own::Box<[u8], super::Global> {
+        blaze_cli_records::sections::write(unresolved, parts, super::Global)
+    }
+
+    /// Tests: the one crate whose dependency payload, as a dependent read it from the store, is
+    /// kept for the test to look at ([`watch`]). Set by the one test that reads it.
+    #[cfg(test)]
+    pub(crate) static WATCHED: blaze_core::lock::Lock<Watched> =
+        blaze_core::lock::Lock::new("names.watched (tests)", Watched { krate: "", payload: std::vec::Vec::new() });
+
+    /// The crate a test watches and its payload once read.
+    #[cfg(test)]
+    pub(crate) struct Watched {
+        pub krate: &'static str,
+        pub payload: std::vec::Vec<u8>,
+    }
+
+    /// Tests: the first payload WRITTEN with a non-empty tests section, kept for the test to look at
+    /// ([`watch_tests`]). A test unit is no dependency of anything, so [`WATCHED`] never sees it.
+    #[cfg(test)]
+    pub(crate) static WATCHED_TESTS: blaze_core::lock::Lock<Watched> =
+        blaze_core::lock::Lock::new("names.watched_tests (tests)", Watched { krate: "", payload: std::vec::Vec::new() });
+
+    /// A payload as the names step wrote it: kept when its crate is the one watched and its tests
+    /// section is not empty (the crate's test unit, not its plain library).
+    #[cfg(test)]
+    pub(crate) fn watch_tests(krate: &str, payload: &[u8], tests: &[u8]) {
+        let mut watched = WATCHED_TESTS.lock();
+        if !watched.krate.is_empty() && watched.krate == krate && !tests.is_empty() && watched.payload.is_empty() {
+            watched.payload.extend_from_slice(payload);
+        }
+    }
+
+    /// A dependency's payload as read from the store: kept when its crate is the one watched.
+    #[cfg(test)]
+    pub(crate) fn watch(krate: &str, payload: &[u8]) {
+        let mut watched = WATCHED.lock();
+        if !watched.krate.is_empty() && watched.krate == krate && watched.payload.is_empty() {
+            watched.payload.extend_from_slice(payload);
+        }
+    }
+}
 
 // The subject and source domains name the payload's form ([`sections::FORM`] 6) and its producer:
 // an old home's records (form 1: exports then inner; form 2: no tests section; "3": form 3 by
@@ -2864,7 +2911,7 @@ fn make_world<'f>(
             sources.seed_dir(id, dir);
         }
         let mut fetched = Fetched { store: &mut sources, paths, lock: lock_whole, alloc: bump };
-        let mut packages = crate::proc_callers::Placing::new(&mut fetched, heap);
+        let mut packages = blaze_cli_core::proc_callers::Placing::new(&mut fetched, heap);
         let listed = {
             let _cx = cx.span("names: the crate list and the toolchain's packs opened");
             blaze_world::open_list(&mut shelf, env.toolchain, env.target.as_str(), graph, lock, &mut packages, bump).map_err(&world_err)?
@@ -3247,16 +3294,16 @@ fn names_reader_respects_virtual_files_and_absence() {
     use std::sync::Arc;
 
     let io = Io::simulated(SimWorld::new(73, Limits::USUAL));
-    let root = io.need_fs().expect("fs").root();
-    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
-    let at = Path::new("lib.rs").expect("path");
-    root.publish(&cx, &at, Content::bytes(b"disk"), Durable::No).expect("disk file");
-    let reader = Reader { cx, root: root.read_only(), frame: Frame::new(bstd::mem::Tag::Nameres).expect("frame") };
+    let root = io.need_fs().unwrap_or_else(|e| panic!("fs: {e:?}")).root();
+    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).unwrap_or_else(|e| panic!("context: {e:?}"));
+    let at = Path::new("lib.rs").unwrap_or_else(|e| panic!("path: {e:?}"));
+    root.publish(&cx, &at, Content::bytes(b"disk"), Durable::No).unwrap_or_else(|e| panic!("disk file: {e:?}"));
+    let reader = Reader { cx, root: root.read_only(), frame: Frame::new(bstd::mem::Tag::Nameres).unwrap_or_else(|e| panic!("frame: {e:?}")) };
     assert_eq!(reader.read("lib.rs"), Some(b"disk".as_slice()));
     let tree = Arc::new(SourceTree::new_virtual(blaze_own::testing::heap()));
     let _guard = ActiveSourceTreeGuard::enter(Some(Arc::clone(&tree)));
     assert_eq!(reader.read("lib.rs"), None);
-    tree.apply_workspace_edit("lib.rs", b"fn live() {}", None).expect("virtual file");
+    tree.apply_workspace_edit("lib.rs", b"fn live() {}", None).unwrap_or_else(|e| panic!("virtual file: {e:?}"));
     assert_eq!(reader.read("lib.rs"), Some(b"fn live() {}".as_slice()));
     assert_eq!(reader.read("./lib.rs"), None);
 }
@@ -3270,12 +3317,12 @@ mod unresolved_tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut message = std::vec::Vec::new_in(alloc);
         super::unresolved_args(&mut message, why, kind, segments, segment);
-        let args: std::vec::Vec<_> = core::str::from_utf8(&message).expect("diagnostic text").split('\x1f').collect();
+        let args: std::vec::Vec<_> = core::str::from_utf8(&message).unwrap_or_else(|e| panic!("diagnostic text: {e:?}")).split('\x1f').collect();
         let mut headline = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
         let mut label = crate::guarded::guard(blaze_own::cap::String::new(), alloc);
         let code = with alloc = alloc {
             say(Area::Cli, super::rule_of(why), &args, &mut headline.0, &mut label.0)
-        }.expect("unresolved wording");
+        }.unwrap_or_else(|e| panic!("unresolved wording: {e:?}"));
         assert_eq!(code, expected_code);
         assert_eq!(headline.as_str(), expected);
     }
@@ -3348,7 +3395,7 @@ mod unresolved_tests {
             let rule = rules[i];
             assert!(!rules[..i].contains(&rule), "{why:?} repeats rule {rule}");
             assert!(super::placed(rule), "{why:?} must be placed at its item");
-            let row = wording(Area::Cli, rule).expect("each unresolved reason has a wording row");
+            let row = wording(Area::Cli, rule).unwrap_or_else(|| panic!("each unresolved reason has a wording row"));
             message.clear();
             super::unresolved_args(&mut message, why, PathKind::Plain, &["f"], 0);
             assert_eq!(message.split(|b| *b == 0x1F).count(), usize::from(row.args), "{why:?}");
@@ -3399,8 +3446,8 @@ mod unresolved_tests {
         let kept_static = blaze_own::testing::heap().shared();
 
         let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(73, bstd::io::Limits::USUAL));
-        let cx = io.cx(bstd::test::BUDGET, 4 << 20).expect("root context");
-        let solve_frame = Frame::new(Tag::Nameres).expect("solve frame");
+        let cx = io.cx(bstd::test::BUDGET, 4 << 20).unwrap_or_else(|e| panic!("root context: {e:?}"));
+        let solve_frame = Frame::new(Tag::Nameres).unwrap_or_else(|e| panic!("solve frame: {e:?}"));
         let erased = Erased::new(&solve_frame);
         let bump = erased.bump();
         let prepares = Prepares::new_in(bump);
@@ -3415,16 +3462,16 @@ mod unresolved_tests {
             ResolveOpts { write_inner: false, ..ResolveOpts::default() },
             bump,
         )
-        .expect("resolve crate");
+        .unwrap_or_else(|e| panic!("resolve crate: {e:?}"));
         let waits = blaze_scope::waits_on::WaitsOn::of(done.names, &[], bump.alloc());
 
         let run_once = |w: u32, force_par: bool| {
-            let scratch = Frame::with_reserve(64 << 20, Tag::Expand).expect("scratch");
-            let solve_scratch = Frame::with_reserve(64 << 20, Tag::Nameres).expect("solve scratch");
+            let scratch = Frame::with_reserve(64 << 20, Tag::Expand).unwrap_or_else(|e| panic!("scratch: {e:?}"));
+            let solve_scratch = Frame::with_reserve(64 << 20, Tag::Nameres).unwrap_or_else(|e| panic!("solve scratch: {e:?}"));
             let metered = super::metered::Metered::new(&solve_frame, scratch, solve_scratch, super::metered::CallScratch::Reset);
             super::scope_record_mode(
                 &cx,
-                core::num::NonZeroU32::new(w).expect("non-zero workers"),
+                core::num::NonZeroU32::new(w).unwrap_or_else(|| panic!("non-zero workers")),
                 &done,
                 input.name,
                 true,
@@ -3434,7 +3481,7 @@ mod unresolved_tests {
                 kept_static,
                 force_par,
             )
-            .expect("scope_record")
+            .unwrap_or_else(|e| panic!("scope_record: {e:?}"))
         };
 
         let serial = run_once(1, false);
@@ -3508,8 +3555,8 @@ mod unresolved_tests {
         };
         let kept_static = blaze_own::testing::heap().shared();
         let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(79, bstd::io::Limits::USUAL));
-        let cx = io.cx(bstd::test::BUDGET, 4 << 20).expect("root context");
-        let solve_frame = Frame::new(Tag::Nameres).expect("solve frame");
+        let cx = io.cx(bstd::test::BUDGET, 4 << 20).unwrap_or_else(|e| panic!("root context: {e:?}"));
+        let solve_frame = Frame::new(Tag::Nameres).unwrap_or_else(|e| panic!("solve frame: {e:?}"));
         let erased = Erased::new(&solve_frame);
         let bump = erased.bump();
         let prepares = Prepares::new_in(bump);
@@ -3524,19 +3571,19 @@ mod unresolved_tests {
             ResolveOpts { write_inner: false, ..ResolveOpts::default() },
             bump,
         )
-        .expect("resolve large crate");
+        .unwrap_or_else(|e| panic!("resolve large crate: {e:?}"));
         let waits = blaze_scope::waits_on::WaitsOn::of(done.names, &[], bump.alloc());
 
         // Causal control (rule 23): a tight worker scratch cap below this crate's Section 3
         // (`items`) bump need fails cleanly via `panics-fail-one-job` (reproducing the former cap
         // failure), while the raised `CALL_SCRATCH` cap succeeds and matches the serial path.
         let Ok(tight_err) = crate::work::unwinding(|| {
-            let scratch = Frame::with_reserve(64 << 20, Tag::Expand).expect("scratch");
-            let solve_scratch = Frame::with_reserve(64 << 20, Tag::Nameres).expect("solve scratch");
+            let scratch = Frame::with_reserve(64 << 20, Tag::Expand).unwrap_or_else(|e| panic!("scratch: {e:?}"));
+            let solve_scratch = Frame::with_reserve(64 << 20, Tag::Nameres).unwrap_or_else(|e| panic!("solve scratch: {e:?}"));
             let metered = super::metered::Metered::new(&solve_frame, scratch, solve_scratch, super::metered::CallScratch::Reset);
             super::scope_record_with_scratch(
                 &cx,
-                core::num::NonZeroU32::new(4).expect("non-zero workers"),
+                core::num::NonZeroU32::new(4).unwrap_or_else(|| panic!("non-zero workers")),
                 &done,
                 input.name,
                 false,
@@ -3550,7 +3597,7 @@ mod unresolved_tests {
         }) else {
             panic!("worker scratch refusal must fail only the worker job, not unwind the caller");
         };
-        let err = tight_err.err().expect("256 KiB worker scratch must refuse this crate's large section encode");
+        let err = tight_err.err().unwrap_or_else(|| panic!("256 KiB worker scratch must refuse this crate's large section encode"));
         assert!(
             err.section == "items" || err.section == "names",
             "expected items or names section refusal under tight worker scratch, got `{}`: {}",
@@ -3565,12 +3612,12 @@ mod unresolved_tests {
 
         for has_surface in [false, true] {
             let run_once = |w: u32, force_par: bool| {
-                let scratch = Frame::with_reserve(64 << 20, Tag::Expand).expect("scratch");
-                let solve_scratch = Frame::with_reserve(64 << 20, Tag::Nameres).expect("solve scratch");
+                let scratch = Frame::with_reserve(64 << 20, Tag::Expand).unwrap_or_else(|e| panic!("scratch: {e:?}"));
+                let solve_scratch = Frame::with_reserve(64 << 20, Tag::Nameres).unwrap_or_else(|e| panic!("solve scratch: {e:?}"));
                 let metered = super::metered::Metered::new(&solve_frame, scratch, solve_scratch, super::metered::CallScratch::Reset);
                 super::scope_record_mode(
                     &cx,
-                    core::num::NonZeroU32::new(w).expect("non-zero workers"),
+                    core::num::NonZeroU32::new(w).unwrap_or_else(|| panic!("non-zero workers")),
                     &done,
                     input.name,
                     has_surface,
@@ -3580,7 +3627,7 @@ mod unresolved_tests {
                     kept_static,
                     force_par,
                 )
-                .expect("scope_record")
+                .unwrap_or_else(|e| panic!("scope_record: {e:?}"))
             };
             let serial = run_once(1, false);
             let parallel = run_once(4, true);
@@ -3594,7 +3641,7 @@ mod unresolved_tests {
     #[test]
     fn collect_dedup_script_units_computes_each_script_id_once_across_shared_targets() {
         use blaze_unit_graph::UnitId;
-        let scratch = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("scratch");
+        let scratch = bstd::mem::Frame::new(bstd::mem::Tag::Other).unwrap_or_else(|e| panic!("scratch: {e:?}"));
         // Simulate 134 crate targets (lib + bins + tests + benches) sharing UnitId(2),
         // plus 3 targets sharing UnitId(5).
         let mut entries = std::vec::Vec::new();
@@ -3616,7 +3663,7 @@ mod unresolved_tests {
             },
             |at, script_id, val| emitted.push((at, script_id, val)),
         )
-        .expect("ok");
+        .unwrap_or_else(|e| panic!("ok: {e:?}"));
         assert_eq!(compute_calls, std::vec![UnitId(2), UnitId(5)], "must compute each unique script_id exactly once");
         assert_eq!(emitted.len(), 137, "every target must still receive its emitted row");
         assert!(emitted[..134].iter().all(|&(_, id, v)| id == UnitId(2) && v == 20));
@@ -3632,7 +3679,7 @@ mod unresolved_tests {
         let lock_txt = "version = 4\n\n\
             [[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"unix_host_helper\"]\n\n\
             [[package]]\nname = \"unix_host_helper\"\nversion = \"0.1.0\"\n";
-        let lock = Lock::read(lock_txt.as_bytes(), alloc).expect("lock");
+        let lock = Lock::read(lock_txt.as_bytes(), alloc).unwrap_or_else(|e| panic!("lock: {e:?}"));
 
         let mk_unit = |pkg: u32, name: &str, kind: UnitKind<'static>, deps: &[(&str, u32)]| {
             let mut d = blaze_unit_graph::scratch(alloc);
@@ -3647,7 +3694,7 @@ mod unresolved_tests {
                 kind,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Target,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").unwrap_or_else(|e| panic!("2021: {e:?}")),
                 crate_name: Text::from_str_in(name, alloc),
                 root: Text::from_str_in(root, alloc),
                 features: blaze_unit_graph::scratch(alloc),
@@ -3669,11 +3716,11 @@ mod unresolved_tests {
         let d_v1 = blaze_proc_macro::script_unit::script_deps_digest(&host_graph, None, &lock, UnitId(0), |id| {
             (id == LockId(1)).then(|| std::string::String::from("helper-v1"))
         })
-        .expect("ok");
+        .unwrap_or_else(|e| panic!("ok: {e:?}"));
         let d_v2 = blaze_proc_macro::script_unit::script_deps_digest(&host_graph, None, &lock, UnitId(0), |id| {
             (id == LockId(1)).then(|| std::string::String::from("helper-v2"))
         })
-        .expect("ok");
+        .unwrap_or_else(|e| panic!("ok: {e:?}"));
         assert!(d_v1.is_some() && d_v2.is_some());
         // The module's subject is the graph's facts alone (script_modules.rs `subject`); the
         // deps digest is the lookup's own input (`ScriptModule::deps`), so it is the digest that
@@ -3705,7 +3752,7 @@ mod unresolved_tests {
                 kind,
                 for_host: true,
                 feature_side: blaze_unit_graph::HostFeatureSide::Host,
-                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                edition: edition::PackageEdition::of_manifest("2021").unwrap_or_else(|e| panic!("2021: {e:?}")),
                 crate_name: Text::from_str_in(name, alloc),
                 root: Text::from_str_in(root, alloc),
                 features: blaze_unit_graph::scratch(alloc),
@@ -3733,9 +3780,9 @@ mod unresolved_tests {
         let graph = UnitGraph { units, resolver: Resolver::V2, meta: blaze_unit_graph::scratch(alloc), left_out: blaze_unit_graph::scratch(alloc) };
 
         for side in [blaze_world::Side::Target, blaze_world::Side::Macro] {
-            let reader_sub = crate::scripts::name_of(&graph, UnitId(1), side, alloc).expect("reader subject").subject;
-            let mid_sub = crate::scripts::name_of(&graph, UnitId(3), side, alloc).expect("prettyplease subject").subject;
-            let base_sub = crate::scripts::name_of(&graph, UnitId(5), side, alloc).expect("base subject").subject;
+            let reader_sub = crate::scripts::name_of(&graph, UnitId(1), side, alloc).unwrap_or_else(|| panic!("reader subject")).subject;
+            let mid_sub = crate::scripts::name_of(&graph, UnitId(3), side, alloc).unwrap_or_else(|| panic!("prettyplease subject")).subject;
+            let base_sub = crate::scripts::name_of(&graph, UnitId(5), side, alloc).unwrap_or_else(|| panic!("base subject")).subject;
 
             // Only `wit-bindgen-rust` is in the initial `world.crates` scripts list; both direct
             // (`prettyplease`) and transitive (`base`) `links_closure` producers must be included

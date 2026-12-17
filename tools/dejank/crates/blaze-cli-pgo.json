@@ -12,6 +12,7 @@
   },
   "conclusions": [
     "H526 moved profile keys, sketches, guards and storage into this no_std library.",
-    "H526 used static review only. No builds or tests ran."
+    "H526 used static review only. No builds or tests ran.",
+    "H530 moved hot bundle symbol selection and call graph planning into bundle_hot. The code builder tracks the planner and profile store, and the LTO driver tracks the store."
   ]
 }

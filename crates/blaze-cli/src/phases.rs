@@ -508,7 +508,7 @@ pub(crate) struct SwarmStats;
 impl fmt::Display for SwarmStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let flight = crate::single_flight::snapshot_telemetry();
-        let cc = crate::native_cc_cache::snapshot_telemetry();
+        let cc = blaze_cli_core::native_cc_cache::snapshot_telemetry();
         for (name, count) in [
             ("single_flight_waited", flight.single_flight_waited),
             ("single_flight_saved_compiles", flight.single_flight_saved_compiles),

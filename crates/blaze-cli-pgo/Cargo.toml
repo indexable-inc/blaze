@@ -19,6 +19,7 @@ blaze-cas.workspace = true
 blaze-cli-core.workspace = true
 blaze-cli-ui.workspace = true
 blaze-core.workspace = true
+blaze-emit.workspace = true
 blaze-hash.workspace = true
 blaze-hex.workspace = true
 blaze-ids.workspace = true
@@ -28,6 +29,7 @@ blaze-launch.workspace = true
 blaze-lir.workspace = true
 blaze-own.workspace = true
 blaze-paths.workspace = true
+blaze-profile.workspace = true
 blaze-run.workspace = true
 blaze-std = { path = "../blaze-std", default-features = false }
 blaze-text.workspace = true

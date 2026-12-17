@@ -231,15 +231,15 @@ mod with_sandbox {
             let checkout = self.checkout.0.as_str();
             let files = if CrateGraph::toolchain(&self.list, krate) {
                 sandbox_files(PackageAt::Toolchain).map_err(|e| fail(format_args!("{e}")))?
-            } else if let Some(place) = self.package_of.0.get(krate).copied().flatten().and_then(|pkg_id| crate::proc_callers::placed_of(&self.placed.0, pkg_id)) {
-                crate::proc_callers::shown(place, checkout, self.heap.shared()).map_err(|e| fail(format_args!("{e}")))?
+            } else if let Some(place) = self.package_of.0.get(krate).copied().flatten().and_then(|pkg_id| blaze_cli_core::proc_callers::placed_of(&self.placed.0, pkg_id)) {
+                blaze_cli_core::proc_callers::shown(place, checkout, self.heap.shared()).map_err(|e| fail(format_args!("{e}")))?
             } else if self.list.member(krate) {
                 let dir = self.list.shown_from(krate).strip_prefix("/0/").unwrap_or("").trim_end_matches('/');
-                crate::proc_callers::shown(blaze_world::Place::Checkout { dir }, checkout, self.heap.shared())
+                blaze_cli_core::proc_callers::shown(blaze_world::Place::Checkout { dir }, checkout, self.heap.shared())
                     .map_err(|e| fail(format_args!("{e}")))?
             } else if let Some(rest) = self.list.shown_from(krate).strip_prefix("/0/") {
                 let dir = rest.trim_end_matches('/');
-                crate::proc_callers::shown(blaze_world::Place::Path { dir }, checkout, self.heap.shared())
+                blaze_cli_core::proc_callers::shown(blaze_world::Place::Path { dir }, checkout, self.heap.shared())
                     .map_err(|e| fail(format_args!("{e}")))?
             } else {
                 let shown_from = self.list.shown_from(krate);
@@ -262,15 +262,15 @@ mod with_sandbox {
                         return Err(fail(format_args!("the names world never placed its package, so a proc macro called in it cannot be shown its files")));
                     }
                 };
-                crate::proc_callers::shown(blaze_world::Place::Pack { view, dir }, checkout, self.heap.shared())
+                blaze_cli_core::proc_callers::shown(blaze_world::Place::Pack { view, dir }, checkout, self.heap.shared())
                     .map_err(|e| fail(format_args!("{e}")))?
             };
             let erased = blaze_own::Erased::new(&frame);
             let env = blaze_scope::crate_env::CrateEnv::of(self.list.env_facts(krate), erased.handle())
                 .map_err(|e| fail(format_args!("{e}")))?;
-            let package = crate::proc_env::unit_package(&env, files).map_err(|error| match error {
-                crate::proc_env::UnitPackageError::Env(why) => fail(format_args!("the variables a proc macro called in it is shown: {why}")),
-                crate::proc_env::UnitPackageError::Seen(why) => fail(format_args!("{why}")),
+            let package = blaze_cli_core::proc_env::unit_package(&env, files).map_err(|error| match error {
+                blaze_cli_core::proc_env::UnitPackageError::Env(why) => fail(format_args!("the variables a proc macro called in it is shown: {why}")),
+                blaze_cli_core::proc_env::UnitPackageError::Seen(why) => fail(format_args!("{why}")),
             })?;
             Ok(CallerPkg(Arc::new(package)))
         }

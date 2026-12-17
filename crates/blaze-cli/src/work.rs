@@ -6,6 +6,7 @@
 //! stages `check` runs ([`CHECK_STAGES`]).
 
 pub(crate) use blaze_cli_core::env::held_str;
+pub(crate) use blaze_cli_inputs::signature::parser_edition;
 use blaze_drive::{Input, Kind, Locate, Name, Part, TaskFailure, Want, Why};
 use crate::store::Store;
 use blaze_ids::ContentId;
@@ -1504,16 +1505,6 @@ pub(crate) fn item_holding<'o>(outline: &'o blaze_zir::file_items::Outline<'_>, 
     outline.items().iter().filter(|item| item.range.start <= offset && offset < item.range.end).min_by_key(|item| item.range.end - item.range.start)
 }
 
-/// The parser's edition of a part's edition byte.
-pub(crate) fn parser_edition(edition: Edition) -> parser::Edition {
-    match edition {
-        Edition::E2015 => parser::Edition::Edition2015,
-        Edition::E2018 => parser::Edition::Edition2018,
-        Edition::E2021 => parser::Edition::Edition2021,
-        Edition::E2024 => parser::Edition::Edition2024,
-    }
-}
-
 /// Why an outline did not come: a file it could not take as text (its task fails), or a path
 /// or read error, which stops the command (`CliError::Path`, `CliError::Fs`). `Send`, unlike
 /// `CliError`, so it crosses back from a pool worker.
@@ -1820,17 +1811,19 @@ mod tests {
     fn changed_binary_include_cannot_publish_under_the_swept_digest() {
         use bstd::fs::{Content, Durable};
         let io = Io::simulated(SimWorld::new(198, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
-        let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("ws").expect("path")).expect("workspace");
+        let cx = io.cx(BUDGET, TASK_FRAME).unwrap_or_else(|e| panic!("root context: {e:?}"));
+        let fs = io.need_fs().unwrap_or_else(|e| panic!("files: {e:?}"));
+        let workspace = Path::new("ws").unwrap_or_else(|e| panic!("path: {e:?}"));
+        let root = fs.open_dir(&cx, &workspace).unwrap_or_else(|e| panic!("workspace: {e:?}"));
         let slot = "asset.bin";
-        let path = Path::new(slot).expect("file path");
-        root.publish(&cx, &path, Content::bytes(b"\xff"), Durable::No).expect("write binary");
+        let path = Path::new(slot).unwrap_or_else(|e| panic!("file path: {e:?}"));
+        root.publish(&cx, &path, Content::bytes(b"\xff"), Durable::No).unwrap_or_else(|e| panic!("write binary: {e:?}"));
         let job = Job {
             name: Name::file(slot.as_bytes()), slot, flags: 0, edition: blaze_drive::record::DATA_FILE,
             expect: crate::data_include::data_out(b"\xff"), lints: None,
         };
         assert!(matches!(outline_file(&cx, &root, &job, cx.frame(), Global), Ok(Ok(_))));
-        root.publish(&cx, &path, Content::bytes(b"\xfe"), Durable::No).expect("change binary");
+        root.publish(&cx, &path, Content::bytes(b"\xfe"), Durable::No).unwrap_or_else(|e| panic!("change binary: {e:?}"));
         assert!(matches!(outline_file(&cx, &root, &job, cx.frame(), Global), Err(Unread::Changed)));
     }
 
@@ -1840,36 +1833,36 @@ mod tests {
         let text = "pub fn answer() -> u32 { 42 }";
         let digest = ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
         let outline = blaze_zir::file_items::outline(text, Edition::E2021, heap.alloc());
-        let encoded = outline.to_file_items(text, digest, heap.alloc()).expect("encode FileItems");
+        let encoded = outline.to_file_items(text, digest, heap.alloc()).unwrap_or_else(|e| panic!("encode FileItems: {e:?}"));
         let mut record = Record::new_in(Name::file(b"src/lib.rs"), Global);
         record.payload.extend_from_slice(&encoded);
         for _ in 0..3 {
-            assert_eq!(record.file_items().unwrap().unwrap().file(), digest);
+            assert!(matches!(record.file_items(), Ok(Ok(view)) if view.file() == digest));
         }
         assert_eq!(record.payload.validations(), 1);
 
-        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("copy frame");
-        let mut copy = record.clone_in(&frame).expect("copy record");
+        let frame = Frame::with_reserve(1 << 20, Tag::Other).unwrap_or_else(|e| panic!("copy frame: {e:?}"));
+        let mut copy = record.clone_in(&frame).unwrap_or_else(|e| panic!("copy record: {e:?}"));
         assert_eq!(copy.payload.validations(), 0);
-        assert_eq!(copy.file_items().unwrap().unwrap().file(), digest);
+        assert!(matches!(copy.file_items(), Ok(Ok(view)) if view.file() == digest));
         copy.payload[0] ^= 1;
         assert_eq!(copy.payload.validations(), 0);
-        assert!(copy.file_items().unwrap().is_err());
+        assert!(matches!(copy.file_items(), Ok(Err(_))));
         assert_eq!(copy.payload.validations(), 1);
         copy.payload[0] ^= 1;
-        assert_eq!(copy.file_items().unwrap().unwrap().file(), digest);
+        assert!(matches!(copy.file_items(), Ok(Ok(view)) if view.file() == digest));
         // Keep the envelope and schema intact but invalidate the root range.
         let at = core::mem::offset_of!(blaze_format::Header, root);
         copy.payload[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         assert!(blaze_format::header(&copy.payload).is_ok());
-        assert!(copy.file_items().unwrap().is_err());
+        assert!(matches!(copy.file_items(), Ok(Err(_))));
         copy.payload[at..at + 8].copy_from_slice(&encoded[at..at + 8]);
-        assert_eq!(copy.file_items().unwrap().unwrap().file(), digest);
+        assert!(matches!(copy.file_items(), Ok(Ok(view)) if view.file() == digest));
         copy.payload.truncate(blaze_format::HEADER_LEN);
-        assert!(copy.file_items().unwrap().is_err());
+        assert!(matches!(copy.file_items(), Ok(Err(_))));
 
-        let mut moved = record.into_held(&frame).expect("move record");
-        assert_eq!(moved.file_items().unwrap().unwrap().file(), digest);
+        let mut moved = record.into_held(&frame).unwrap_or_else(|e| panic!("move record: {e:?}"));
+        assert!(matches!(moved.file_items(), Ok(Ok(view)) if view.file() == digest));
         let Handed::Kept(payload) = &moved.handed else { panic!("expected a moved allocation") };
         assert_eq!(payload.validations(), 1);
         assert_eq!(moved.release_handed(), encoded.len());
@@ -1879,7 +1872,7 @@ mod tests {
     /// The `at`th generated id: distinct for each `at`.
     fn id(at: usize, salt: u8) -> ContentId {
         let mut id = [salt; 32];
-        id[..8].copy_from_slice(&u64::try_from(at).expect("generated id fits u64").to_le_bytes());
+        id[..8].copy_from_slice(&u64::try_from(at).unwrap_or_else(|e| panic!("generated id fits u64: {e:?}")).to_le_bytes());
         ContentId(id)
     }
 
@@ -1893,31 +1886,31 @@ mod tests {
     /// its mark grows past zero; drop the count in `failed_notes` and 1,000 lines come out.
     #[test]
     fn failed_tasks_keep_their_words_on_the_heap() {
-        let command = Frame::with_reserve(TASK_FRAME, Tag::Other).expect("the command's frame");
+        let command = Frame::with_reserve(TASK_FRAME, Tag::Other).unwrap_or_else(|e| panic!("the command's frame: {e:?}"));
         let mut failed = Failures::new_in(blaze_own::testing::heap().alloc());
         let words: std::vec::Vec<std::string::String> = (0..1_000).map(|at| format!("its words {at}")).collect();
         for (at, words) in words.iter().enumerate() {
             let failure = TaskFailure { name: Name::new(Kind::BodyCheck, id(at, 1)), why: Why::NotBuilt };
-            failed.keep(failure, Some(b"src/lib.rs"), Some(words.as_str())).expect("the heap takes a failure");
+            failed.keep(failure, Some(b"src/lib.rs"), Some(words.as_str())).unwrap_or_else(|e| panic!("the heap takes a failure: {e:?}"));
         }
         drop(words);
         assert_eq!(failed.len(), 1_000);
         assert_eq!(failed.get(999).and_then(|kept| kept.detail), Some("its words 999"), "the words outlive the task's own");
-        let lines = Frame::with_reserve(1 << 20, Tag::Other).expect("the drawing's frame");
+        let lines = Frame::with_reserve(1 << 20, Tag::Other).unwrap_or_else(|e| panic!("the drawing's frame: {e:?}"));
         let mut said = std::vec::Vec::new();
         failed_notes(&failed, &lines, &mut |line| {
             said.push(std::string::String::from(line));
             Ok(())
         })
-        .expect("the notes");
+        .unwrap_or_else(|e| panic!("the notes: {e:?}"));
         assert_eq!(said.len(), SAME_SHOWN + 1, "{said:#?}");
         for (at, line) in said.iter().take(SAME_SHOWN).enumerate() {
             assert!(line.starts_with("a task failed in src/lib.rs: ") && line.ends_with(&format!(": its words {at}")), "{line}");
         }
         assert_eq!(said[SAME_SHOWN], "and 996 more task(s) failed the same way");
         let failure = TaskFailure { name: Name::new(Kind::BodyCheck, id(1_000, 1)), why: Why::NotBuilt };
-        failed.keep(failure, Some(b"src/\xff.rs"), Some("still visible")).expect("keep a byte path");
-        let last = failed.iter().last().expect("the failure survives its unprintable path");
+        failed.keep(failure, Some(b"src/\xff.rs"), Some("still visible")).unwrap_or_else(|e| panic!("keep a byte path: {e:?}"));
+        let Some(last) = failed.iter().last() else { panic!("missing failure with unprintable path") };
         assert_eq!(last.path, None);
         assert_eq!(last.detail, Some("still visible"));
         assert_eq!(command.peak(), 0, "the command's frame took a failed task's bytes");
@@ -1926,20 +1919,20 @@ mod tests {
     /// Each `mod x;` of `text`, at `path`, to the file it names or the refusal.
     fn named(path: &str, owns_dir: bool, text: &str) -> std::vec::Vec<Result<std::string::String, &'static str>> {
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
-        let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+        let cx = io.cx(BUDGET, TASK_FRAME).unwrap_or_else(|e| panic!("a root context: {e:?}"));
         let frame = cx.frame();
         let erased = blaze_own::Erased::new(frame);
         let outline = blaze_zir::file_items::outline(text, Edition::E2024, erased.handle());
         let mut out = std::vec::Vec::new();
         for item in outline.items() {
             let ItemDetail::Mod { inline: false, path: attr } = item.detail else { continue };
-            let name = item.name.expect("a named mod");
+            let Some(name) = item.name else { panic!("expected a named mod") };
             let segment = match attr {
                 None => Segment::Slot(item.text(text, name)),
                 Some(attr) => Segment::Attr(item.text(text, attr)),
             };
             let file = module_file(path, owns_dir, text, &outline, item, segment, frame);
-            out.push(file.map(|file| std::string::String::from_utf8(file.as_slice().to_vec()).expect("UTF-8")));
+            out.push(file.map(|file| std::string::String::from_utf8(file.as_slice().to_vec()).unwrap_or_else(|e| panic!("UTF-8: {e:?}"))));
         }
         out
     }

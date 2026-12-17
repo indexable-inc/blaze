@@ -86,7 +86,7 @@ use crate::code_pool::{
     CodePool, MultiSuiteConfig, MultiSuiteError, MultiSuitePool, PoolClock, SuiteFront,
     ReachableWave, SuiteAsker, SuiteSource,
 };
-use crate::code_store::HomeCodeStore;
+use blaze_cli_store_ops::code_store::HomeCodeStore;
 use crate::guarded::Scratch;
 use crate::jit_test_runner::TestExecOutcome;
 use crate::run_names::{Found, TestRows, TestUnit};
@@ -456,7 +456,7 @@ impl fmt::Display for InstanceRefusal {
 /// Only a refusal of the requested instance belongs to its test. A broken shared record, a
 /// wire error, or an invariant of the parent stops the command; a names-record read that did
 /// not answer while one instance was made (`LazyRefusal::RecordsVoid`) is that test's. Keep the walk alive until the instance and item-relative site have been named.
-fn test_parent_error_places(places: &mut impl crate::run_fault::Places, cause: ParentError) -> OneError {
+fn test_parent_error_places(places: &mut impl crate::run_fault::Places<std::boxed::Box<str>>, cause: ParentError) -> OneError {
     let Some((symbol, location)) = instance_site(&cause) else { return OneError::Parent(cause) };
     let site = location.map(|(item, byte)| match places.site(item, byte) {
         Some(shown) => InstanceSite::Source(shown),
@@ -4402,7 +4402,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         mut read_record: R,
     ) -> Result<(), OneError>
     where
-        P: crate::run_fault::Places,
+        P: crate::run_fault::Places<std::boxed::Box<str>>,
         R: FnMut(&mut P, &blaze_launch::wire::RecordId, &mut bstd::mem::Bytes<'_>) -> Result<(), ParentError>,
     {
         let cx = self.cx;

@@ -295,7 +295,7 @@ mod tests {
         for folder in [
             blaze_paths::home::names::INFLIGHT,
             crate::git_replay::REPLAY_ROOT,
-            crate::native_cc_cache::CC_OBJECTS_ROOT,
+            blaze_cli_core::native_cc_cache::CC_OBJECTS_ROOT,
         ] {
             let path = std::format!("{}/{folder}", crate::clean::HOME_STORE);
             assert_eq!(row_of(Place::Home, &path).map(|row| row.scope), Some(Scope::Store));

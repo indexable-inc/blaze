@@ -189,9 +189,9 @@ pub(crate) fn units_of(parts: &[Part], whole: Name) -> std::vec::Vec<UnitPart, G
 pub(crate) struct Found {
     pub(crate) name: Name,
     pub(crate) chain: Option<u64>,
-    pub(crate) findings: std::vec::Vec<(u16, u32, u32, usize, usize)>,
-    pub(crate) words: std::vec::Vec<u8>,
-    pub(crate) fixes: std::vec::Vec<u8>,
+    pub(crate) findings: blaze_own::Vec<(u16, u32, u32, usize, usize), Global>,
+    pub(crate) words: blaze_own::Vec<u8, Global>,
+    pub(crate) fixes: blaze_own::Vec<u8, Global>,
 }
 
 /// One found-unit slice inside a validated `"BLF1"` payload (`Prior::raw`), zero-copy borrowed.

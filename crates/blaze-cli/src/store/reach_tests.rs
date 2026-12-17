@@ -39,7 +39,7 @@ use blaze_ladder::code_records::{CodeKey, CodeStore};
 
 use super::plain_place::{Facts, StoreAlloc, after_answer, config, open, test_cx};
 use super::roots::{CleanupLine, keep_program, keep_toolchain};
-use crate::code_store::HomeCodeStore;
+use blaze_cli_store_ops::code_store::HomeCodeStore;
 use crate::start_list::{self, Certificate, HEAD, ListName, ROW, Today};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);

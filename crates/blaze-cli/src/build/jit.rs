@@ -20,7 +20,7 @@ use bstd::out::Out;
 
 use crate::body_types::{SyncPackDirs, TreesSeen};
 use crate::code_pool::{CodePool, DepBodyIrPool, DepBodyIrWriteback, MAX_WORKERS};
-use crate::code_store::HomeCodeStore;
+use blaze_cli_store_ops::code_store::HomeCodeStore;
 use crate::compile_stats::CompileTopStats;
 use crate::engine_check::{DeclaredCalls, Standing};
 use crate::engine_records::EngineRecords;

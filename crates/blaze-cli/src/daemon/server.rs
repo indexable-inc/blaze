@@ -17,7 +17,7 @@ use bstd::cx::{CancelSource, CancelToken};
 use bstd::out::{Out, OutSink, Stream};
 use bstd::term::{Size, Tty};
 
-use super::protocol::{ClientMsg, DaemonStatus, Frame, OutputStream, ProtocolError, ServerMsg, handshake};
+use super::protocol::{ClientMsg, DaemonStatus, Frame, OutputStream, ProtocolError, ServerMsg, bytes as wire_bytes, handshake, text};
 use super::watch::{Coverage, DirtyWatchSet, OsWatcher};
 use super::{
     Endpoint, REFUSED, Request, Route, Target, client, invalid, owned, receive, route, secure_socket, send, verify_dir, verify_peer,
@@ -176,8 +176,8 @@ impl DaemonWarmState {
         let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         Ok(DaemonStatus {
             pid: std::process::id(),
-            build_id: endpoint.build_id.clone(),
-            store_id: endpoint.store_id.clone(),
+            build_id: text(&endpoint.build_id),
+            store_id: text(&endpoint.store_id),
             uptime_ms: millis(self.started.elapsed()),
             requests_served: self.requests,
             watched_roots, dirty_paths, full_rescan_roots,
@@ -290,7 +290,7 @@ impl Output {
         let mut guard = self.socket.lock().map_err(|_| io::Error::other("blazed output poisoned"))?;
         let socket = guard.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
         for chunk in bytes.chunks(32 * 1024) {
-            let frame = Frame::Server(ServerMsg::StreamChunk { stream, data: chunk.to_vec() });
+            let frame = Frame::Server(ServerMsg::StreamChunk { stream, data: wire_bytes(chunk) });
             if let Err(e) = self.send_frame(socket, &frame, cx) {
                 self.cancel.cancel();
                 *guard = None;
@@ -346,7 +346,7 @@ fn handle(
     let msg = request(socket)?;
     // A client can retire an incompatible instance. A rejection
     // never grants permission to run a command or inspect its state.
-    if !accepted && msg != ClientMsg::Shutdown {
+    if !accepted && !matches!(msg, ClientMsg::Shutdown) {
         return Err(invalid(ProtocolError::HandshakeMismatch));
     }
     let reply = match msg {
@@ -358,13 +358,17 @@ fn handle(
             socket.set_read_timeout(Some(TIMEOUT))?;
             let descriptors = super::protocol::receive_stdio(socket)?;
             Output::during(socket, cancel, |output| {
-                let result = state.prepare(endpoint, Path::new(&cwd), &argv)
+                let argv: Vec<String> = argv.into_iter().map(|arg| arg.as_str().to_owned()).collect();
+                let result = state.prepare(endpoint, Path::new(cwd.as_str()), &argv)
                     .map_err(|_| io::Error::other(Refused))
                     .and_then(|(cwd, selected)| {
                         let coverage = match &selected.target {
                             Target::Workspace => Some(state.coverage.clone()),
                             Target::Remote => None,
                         };
+                        let env_subset = env_subset.into_iter()
+                            .map(|(k, v)| (k.as_str().to_owned(), v.as_str().to_owned()))
+                            .collect();
                         let request = Request { route: selected, cwd, argv, env_subset, tty_cols, color, coverage };
                         run(request, output, descriptors)
                     });
@@ -374,13 +378,13 @@ fn handle(
                         ServerMsg::Exit { code }
                     }
                     Err(e) if e.get_ref().map_or(false, |source| source.is::<Refused>()) =>
-                        ServerMsg::Error { message: REFUSED.into() },
+                        ServerMsg::Error { message: text(REFUSED) },
                     Err(e) => {
                         // A failed command may have left process-wide cwd or stdio attached.
                         // Retire this generation even if sending the reply also fails.
                         let message = format!("blazed command failed: {e}");
                         state.command_error = Some(e);
-                        ServerMsg::Error { message }
+                        ServerMsg::Error { message: text(&message) }
                     }
                 }
             })?;

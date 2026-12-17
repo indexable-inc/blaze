@@ -4757,7 +4757,7 @@ mod tests {
         use blaze_core::FileName;
         use blaze_core::sim::{Faults, Sim};
         use blaze_ladder::code_records::{CodeClass, CodeStore, entry_of};
-        use crate::code_store::HomeCodeStore;
+        use blaze_cli_store_ops::code_store::HomeCodeStore;
         use crate::store::plain_place::{Facts, after_answer, config, open, test_cx};
 
         let run_case = |pin_code: bool| -> (usize, usize, usize) {

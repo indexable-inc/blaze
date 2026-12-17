@@ -1,8 +1,6 @@
-//! BLZD v3. The little-endian u32 body length includes the tag. Strings and
-//! lists have u32 lengths, raw stream bytes occupy the remainder of a frame.
-//! A decoding error terminates the connection. Never scan ahead for magic.
+//! Unix descriptor transfer and restoration for the BLZD transport.
 
-use core::fmt;
+use std::alloc::Global;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -10,13 +8,45 @@ use std::os::unix::net::UnixStream;
 use blaze_sys::Fd;
 use blaze_sys::posix::{io as fd, net};
 
-pub(super) const PROTOCOL_VERSION: u16 = 3;
-pub(super) const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-pub(super) const MAX_STR_LEN: usize = 1024 * 1024;
-pub(super) const MAX_ARGS: usize = 4097; // executable plus 4096 command words
-pub(super) const MAX_ENV_ENTRIES: usize = 512;
-const MAGIC: &[u8; 4] = b"BLZD";
-const HEADER: usize = 8;
+pub(super) use blaze_cli_daemon_wire::{
+    MAX_ARGS, MAX_ENV_ENTRIES, MAX_FRAME_BYTES, MAX_STR_LEN, OutputStream, PROTOCOL_VERSION, ProtocolError,
+};
+#[expect(unused_imports, reason = "the client treats all wire rejection reasons alike")]
+pub(super) use blaze_cli_daemon_wire::RejectReason;
+
+pub(super) type Frame = blaze_cli_daemon_wire::Frame<Global>;
+pub(super) type ClientMsg = blaze_cli_daemon_wire::ClientMsg<Global>;
+pub(super) type ServerMsg = blaze_cli_daemon_wire::ServerMsg<Global>;
+pub(super) type DaemonStatus = blaze_cli_daemon_wire::DaemonStatus<Global>;
+pub(super) type Decoder = blaze_cli_daemon_wire::Decoder<Global>;
+
+pub(super) fn encode_frame(frame: &Frame) -> Result<blaze_own::Vec<u8, Global>, ProtocolError> {
+    blaze_cli_daemon_wire::encode_frame(frame, Global)
+}
+
+pub(super) fn handshake(hello: &ClientMsg, build_id: &str, store_id: &str, pid: u32) -> Result<ServerMsg, ProtocolError> {
+    blaze_cli_daemon_wire::handshake(hello, build_id, store_id, pid, Global)
+}
+
+pub(super) fn text(value: &str) -> blaze_own::String<Global> {
+    blaze_own::String::from_str_in(value, Global)
+}
+
+pub(super) fn bytes(data: &[u8]) -> blaze_own::Vec<u8, Global> {
+    blaze_own::Vec::from_slice_in(data, Global)
+}
+
+pub(super) fn run_request(
+    cwd: &str, argv: &[String], env_subset: &[(String, String)], tty_cols: Option<u16>, color: bool,
+) -> ClientMsg {
+    ClientMsg::RunRequest {
+        cwd: text(cwd),
+        argv: blaze_own::Vec::from_iter_in(argv.iter().map(|arg| text(arg)), Global),
+        env_subset: blaze_own::Vec::from_iter_in(env_subset.iter().map(|(k, v)| (text(k), text(v))), Global),
+        tty_cols,
+        color,
+    }
+}
 
 // The guest launcher inherits native descriptors. A single byte after the
 // request carries exactly three rights, so a partial write cannot start it.
@@ -148,400 +178,5 @@ pub(super) fn with_stdio<T>(descriptors: [OwnedFd; 3], run: impl FnOnce() -> io:
     match result {
         Ok(result) => result,
         Err(payload) => std::panic::resume_unwind(payload),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Frame {
-    Client(ClientMsg),
-    Server(ServerMsg),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ClientMsg {
-    Hello { protocol_version: u16, build_id: String, store_id: String },
-    RunRequest {
-        cwd: String,
-        // v3 includes the caller's argv[0]. Git replay hashes the entire
-        // command line, so synthesizing "blaze" changes the replay key.
-        argv: Vec<String>,
-        env_subset: Vec<(String, String)>,
-        tty_cols: Option<u16>,
-        color: bool,
-    },
-    StdinChunk { data: Vec<u8> },
-    StdinEof,
-    Status,
-    Shutdown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ServerMsg {
-    HelloAck { protocol_version: u16, build_id: String, store_id: String, pid: u32 },
-    HelloReject { reason: RejectReason, daemon_build_id: String, daemon_protocol_version: u16 },
-    StreamChunk { stream: OutputStream, data: Vec<u8> },
-    Exit { code: i32 },
-    StatusReply(DaemonStatus),
-    ShutdownAck,
-    Error { message: String },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RejectReason {
-    ProtocolVersion,
-    BuildId,
-    StoreId,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OutputStream {
-    Stdout,
-    Stderr,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct DaemonStatus {
-    pub(super) pid: u32,
-    pub(super) build_id: String,
-    pub(super) store_id: String,
-    pub(super) uptime_ms: u64,
-    pub(super) requests_served: u64,
-    pub(super) watched_roots: u64,
-    pub(super) dirty_paths: u64,
-    pub(super) full_rescan_roots: u64,
-    pub(super) idle_timeout_ms: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ProtocolError {
-    BadMagic,
-    OversizedFrame,
-    UnexpectedEof,
-    InvalidTag(u8),
-    InvalidUtf8,
-    TooManyItems,
-    StringTooLong,
-    TrailingBytes,
-    UnexpectedMessage,
-    HandshakeMismatch,
-}
-
-impl fmt::Display for ProtocolError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "blazed protocol: {self:?}")
-    }
-}
-
-impl core::error::Error for ProtocolError {}
-
-pub(super) fn handshake(hello: &ClientMsg, build_id: &str, store_id: &str, pid: u32) -> Result<ServerMsg, ProtocolError> {
-    let ClientMsg::Hello { protocol_version, build_id: build, store_id: store } = hello else {
-        return Err(ProtocolError::UnexpectedMessage);
-    };
-    let reason = if *protocol_version != PROTOCOL_VERSION {
-        RejectReason::ProtocolVersion
-    } else if build != build_id {
-        RejectReason::BuildId
-    } else if store != store_id {
-        RejectReason::StoreId
-    } else {
-        return Ok(ServerMsg::HelloAck {
-            protocol_version: PROTOCOL_VERSION, build_id: build_id.into(), store_id: store_id.into(), pid,
-        });
-    };
-    Ok(ServerMsg::HelloReject {
-        reason,
-        daemon_build_id: build_id.into(),
-        daemon_protocol_version: PROTOCOL_VERSION,
-    })
-}
-
-struct Writer(Vec<u8>);
-
-impl Writer {
-    fn put(&mut self, bytes: &[u8]) -> Result<(), ProtocolError> {
-        if bytes.len() > HEADER + MAX_FRAME_BYTES - self.0.len() {
-            return Err(ProtocolError::OversizedFrame);
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(())
-    }
-
-    fn count(&mut self, n: usize, limit: usize) -> Result<(), ProtocolError> {
-        if n > limit {
-            return Err(ProtocolError::TooManyItems);
-        }
-        self.put(&u32::try_from(n).map_err(|_| ProtocolError::TooManyItems)?.to_le_bytes())
-    }
-
-    fn string(&mut self, s: &str) -> Result<(), ProtocolError> {
-        if s.len() > MAX_STR_LEN {
-            return Err(ProtocolError::StringTooLong);
-        }
-        self.count(s.len(), MAX_STR_LEN)?;
-        self.put(s.as_bytes())
-    }
-}
-
-pub(super) fn encode_frame(frame: &Frame) -> Result<Vec<u8>, ProtocolError> {
-    use Frame::{Client, Server};
-    let mut w = Writer(vec![0; HEADER + 1]);
-    let tag = match frame {
-        Client(ClientMsg::Hello { protocol_version, build_id, store_id }) => {
-            w.put(&protocol_version.to_le_bytes())?;
-            w.string(build_id)?;
-            w.string(store_id)?;
-            1
-        }
-        Client(ClientMsg::RunRequest { cwd, argv, env_subset, tty_cols, color }) => {
-            w.string(cwd)?;
-            w.count(argv.len(), MAX_ARGS)?;
-            for arg in argv {
-                w.string(arg)?;
-            }
-            w.count(env_subset.len(), MAX_ENV_ENTRIES)?;
-            for (key, value) in env_subset {
-                w.string(key)?;
-                w.string(value)?;
-            }
-            w.put(&[u8::from(tty_cols.is_some())])?;
-            if let Some(cols) = tty_cols {
-                w.put(&cols.to_le_bytes())?;
-            }
-            w.put(&[u8::from(*color)])?;
-            2
-        }
-        Client(ClientMsg::StdinChunk { data }) => {
-            w.put(data)?;
-            3
-        }
-        Client(ClientMsg::StdinEof) => 4,
-        Client(ClientMsg::Status) => 5,
-        Client(ClientMsg::Shutdown) => 6,
-        Server(ServerMsg::HelloAck { protocol_version, build_id, store_id, pid }) => {
-            w.put(&protocol_version.to_le_bytes())?;
-            w.string(build_id)?;
-            w.string(store_id)?;
-            w.put(&pid.to_le_bytes())?;
-            129
-        }
-        Server(ServerMsg::HelloReject { reason, daemon_build_id, daemon_protocol_version }) => {
-            w.put(&[match reason {
-                RejectReason::ProtocolVersion => 1,
-                RejectReason::BuildId => 2,
-                RejectReason::StoreId => 3,
-            }])?;
-            w.string(daemon_build_id)?;
-            w.put(&daemon_protocol_version.to_le_bytes())?;
-            130
-        }
-        Server(ServerMsg::StreamChunk { stream, data }) => {
-            w.put(&[match stream {
-                OutputStream::Stdout => 1,
-                OutputStream::Stderr => 2,
-            }])?;
-            w.put(data)?;
-            131
-        }
-        Server(ServerMsg::Exit { code }) => {
-            w.put(&code.to_le_bytes())?;
-            132
-        }
-        Server(ServerMsg::StatusReply(status)) => {
-            w.put(&status.pid.to_le_bytes())?;
-            w.string(&status.build_id)?;
-            w.string(&status.store_id)?;
-            for n in [
-                status.uptime_ms,
-                status.requests_served,
-                status.watched_roots,
-                status.dirty_paths,
-                status.full_rescan_roots,
-                status.idle_timeout_ms,
-            ] {
-                w.put(&n.to_le_bytes())?;
-            }
-            133
-        }
-        Server(ServerMsg::ShutdownAck) => 134,
-        Server(ServerMsg::Error { message }) => {
-            w.string(message)?;
-            135
-        }
-    };
-    let size = w.0.len().checked_sub(HEADER).ok_or(ProtocolError::UnexpectedEof)?;
-    let len = u32::try_from(size).map_err(|_| ProtocolError::OversizedFrame)?;
-    w.0.get_mut(..4).ok_or(ProtocolError::UnexpectedEof)?.copy_from_slice(MAGIC);
-    w.0.get_mut(4..HEADER).ok_or(ProtocolError::UnexpectedEof)?.copy_from_slice(&len.to_le_bytes());
-    *w.0.get_mut(HEADER).ok_or(ProtocolError::UnexpectedEof)? = tag;
-    Ok(w.0)
-}
-
-struct Reader<'a>(&'a [u8]);
-
-impl Reader<'_> {
-    fn fixed<const N: usize>(&mut self) -> Result<[u8; N], ProtocolError> {
-        let bytes = self.0.get(..N).ok_or(ProtocolError::UnexpectedEof)?
-            .try_into().map_err(|_| ProtocolError::UnexpectedEof)?;
-        self.0 = &self.0[N..];
-        Ok(bytes)
-    }
-
-    fn byte(&mut self) -> Result<u8, ProtocolError> {
-        Ok(self.fixed::<1>()?[0])
-    }
-
-    fn flag(&mut self) -> Result<bool, ProtocolError> {
-        match self.byte()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            tag => Err(ProtocolError::InvalidTag(tag)),
-        }
-    }
-
-    fn read_len(&mut self) -> Result<usize, ProtocolError> {
-        usize::try_from(u32::from_le_bytes(self.fixed()?)).map_err(|_| ProtocolError::OversizedFrame)
-    }
-
-    fn string(&mut self) -> Result<String, ProtocolError> {
-        let n = self.read_len()?;
-        if n > MAX_STR_LEN {
-            return Err(ProtocolError::StringTooLong);
-        }
-        let bytes = self.0.get(..n).ok_or(ProtocolError::UnexpectedEof)?;
-        self.0 = self.0.get(n..).ok_or(ProtocolError::UnexpectedEof)?;
-        Ok(core::str::from_utf8(bytes).map_err(|_| ProtocolError::InvalidUtf8)?.into())
-    }
-
-    fn list<T>(&mut self, limit: usize, mut item: impl FnMut(&mut Self) -> Result<T, ProtocolError>) -> Result<Vec<T>, ProtocolError> {
-        let n = self.read_len()?;
-        if n > limit {
-            return Err(ProtocolError::TooManyItems);
-        }
-        (0..n).map(|_| item(self)).collect()
-    }
-
-    fn tail(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.0).to_vec()
-    }
-}
-
-fn decode_body(bytes: &[u8]) -> Result<Frame, ProtocolError> {
-    use Frame::{Client, Server};
-    let mut r = Reader(bytes);
-    let frame = match r.byte()? {
-        1 => Client(ClientMsg::Hello {
-            protocol_version: u16::from_le_bytes(r.fixed()?),
-            build_id: r.string()?,
-            store_id: r.string()?,
-        }),
-        2 => Client(ClientMsg::RunRequest {
-            cwd: r.string()?,
-            argv: r.list(MAX_ARGS, Reader::string)?,
-            env_subset: r.list(MAX_ENV_ENTRIES, |r| Ok((r.string()?, r.string()?)))?,
-            tty_cols: if r.flag()? { Some(u16::from_le_bytes(r.fixed()?)) } else { None },
-            color: r.flag()?,
-        }),
-        3 => Client(ClientMsg::StdinChunk { data: r.tail() }),
-        4 => Client(ClientMsg::StdinEof),
-        5 => Client(ClientMsg::Status),
-        6 => Client(ClientMsg::Shutdown),
-        129 => Server(ServerMsg::HelloAck {
-            protocol_version: u16::from_le_bytes(r.fixed()?),
-            build_id: r.string()?,
-            store_id: r.string()?,
-            pid: u32::from_le_bytes(r.fixed()?),
-        }),
-        130 => Server(ServerMsg::HelloReject {
-            reason: match r.byte()? {
-                1 => RejectReason::ProtocolVersion,
-                2 => RejectReason::BuildId,
-                3 => RejectReason::StoreId,
-                tag => return Err(ProtocolError::InvalidTag(tag)),
-            },
-            daemon_build_id: r.string()?,
-            daemon_protocol_version: u16::from_le_bytes(r.fixed()?),
-        }),
-        131 => Server(ServerMsg::StreamChunk {
-            stream: match r.byte()? {
-                1 => OutputStream::Stdout,
-                2 => OutputStream::Stderr,
-                tag => return Err(ProtocolError::InvalidTag(tag)),
-            },
-            data: r.tail(),
-        }),
-        132 => Server(ServerMsg::Exit { code: i32::from_le_bytes(r.fixed()?) }),
-        133 => Server(ServerMsg::StatusReply(DaemonStatus {
-            pid: u32::from_le_bytes(r.fixed()?),
-            build_id: r.string()?,
-            store_id: r.string()?,
-            uptime_ms: u64::from_le_bytes(r.fixed()?),
-            requests_served: u64::from_le_bytes(r.fixed()?),
-            watched_roots: u64::from_le_bytes(r.fixed()?),
-            dirty_paths: u64::from_le_bytes(r.fixed()?),
-            full_rescan_roots: u64::from_le_bytes(r.fixed()?),
-            idle_timeout_ms: u64::from_le_bytes(r.fixed()?),
-        })),
-        134 => Server(ServerMsg::ShutdownAck),
-        135 => Server(ServerMsg::Error { message: r.string()? }),
-        tag => return Err(ProtocolError::InvalidTag(tag)),
-    };
-    if !r.0.is_empty() {
-        return Err(ProtocolError::TrailingBytes);
-    }
-    Ok(frame)
-}
-
-/// At most one partial frame. Body parsing runs once, even on single-byte feeds.
-#[derive(Default)]
-pub(super) struct Decoder {
-    bytes: Vec<u8>,
-    body_len: usize,
-}
-
-impl Decoder {
-    /// Maximum read without crossing the next header or body boundary.
-    pub(super) fn remaining(&self) -> usize {
-        HEADER + self.body_len - self.bytes.len()
-    }
-
-    /// Returns bytes consumed and at most one frame. Feed any remaining suffix again.
-    pub(super) fn feed(&mut self, bytes: &[u8]) -> Result<(usize, Option<Frame>), ProtocolError> {
-        let mut used = 0;
-        if self.body_len == 0 {
-            used = self.remaining().min(bytes.len());
-            self.bytes.extend_from_slice(bytes.get(..used).ok_or(ProtocolError::UnexpectedEof)?);
-            if self.bytes.len() < HEADER {
-                return Ok((used, None));
-            }
-            let mut header = Reader(&self.bytes);
-            if header.fixed::<4>()? != *MAGIC {
-                return Err(ProtocolError::BadMagic);
-            }
-            let n = header.read_len()?;
-            if n == 0 {
-                return Err(ProtocolError::UnexpectedEof);
-            }
-            if n > MAX_FRAME_BYTES {
-                return Err(ProtocolError::OversizedFrame);
-            }
-            self.body_len = n;
-        }
-        let tail = bytes.get(used..).ok_or(ProtocolError::UnexpectedEof)?;
-        let take = self.remaining().min(tail.len());
-        let end = used.checked_add(take).ok_or(ProtocolError::OversizedFrame)?;
-        self.bytes.extend_from_slice(tail.get(..take).ok_or(ProtocolError::UnexpectedEof)?);
-        if self.remaining() != 0 {
-            return Ok((end, None));
-        }
-        let frame = decode_body(self.bytes.get(HEADER..).ok_or(ProtocolError::UnexpectedEof)?)?;
-        self.bytes.clear();
-        self.body_len = 0;
-        Ok((end, Some(frame)))
-    }
-
-    #[cfg(test)]
-    pub(super) fn finish(&self) -> Result<(), ProtocolError> {
-        if self.bytes.is_empty() { Ok(()) } else { Err(ProtocolError::UnexpectedEof) }
     }
 }

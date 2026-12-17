@@ -24,7 +24,7 @@
 
 mod assemble;
 mod bundle;
-mod bundle_hot;
+pub(crate) use blaze_cli_pgo::bundle_hot;
 mod completeness;
 mod error;
 mod jit;
@@ -61,7 +61,7 @@ use bstd::task::{Task, TaskError, TaskWhy};
 
 use crate::body_types::{SyncPackDirs, TreesSeen};
 use crate::code_pool::{CodePool, DepBodyIrPool, DepBodyIrRecord, MAX_WORKERS};
-use crate::code_store::HomeCodeStore;
+use blaze_cli_store_ops::code_store::HomeCodeStore;
 use crate::compile_stats::{CompileTopStats, format_top_fn_tables};
 use crate::engine_check::{Standing, StoreMapped, check_for_start};
 use crate::engine_records::EngineRecords;

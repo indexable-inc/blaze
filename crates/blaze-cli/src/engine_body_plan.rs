@@ -137,16 +137,7 @@ pub(crate) fn source_at_views(source: ContentId, views: &[ViewKey]) -> ContentId
     h.finish()
 }
 
-/// One unit of the crate list, as a decision reads it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Unit {
-    /// Its `CrateScope` task's name.
-    pub(crate) name: Name,
-    /// The first 8 bytes of its crate key: whose cells a `NameCell` names.
-    pub(crate) prefix: [u8; 8],
-    /// Its cfg holds `test` (a test harness): ranked after every unit without.
-    pub(crate) test: bool,
-}
+pub(crate) use blaze_cli_records::unit::Unit;
 
 /// What one unit's records say of one file its module tree reaches.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1757,8 +1748,8 @@ mod tests {
         let mut empty = [0u8; HEADER_LEN];
         let offset = CHECKED_RECORD_MAGIC.len();
         empty[..offset].copy_from_slice(&CHECKED_RECORD_MAGIC);
-        empty[offset..offset + 4].copy_from_slice(&u32::try_from(COLS.len()).expect("column count").to_le_bytes());
-        let mut checked = decode(&empty, alloc).expect("empty checked record");
+        empty[offset..offset + 4].copy_from_slice(&u32::try_from(COLS.len()).unwrap_or_else(|e| panic!("column count: {e:?}")).to_le_bytes());
+        let mut checked = decode(&empty, alloc).unwrap_or_else(|e| panic!("empty checked record: {e:?}"));
         checked.needs.questions.extend_from_slice(&[
             Question::FnSig(ItemKey(1)),
             Question::Const(ItemKey(2)),
@@ -1766,8 +1757,8 @@ mod tests {
             Question::Closure(ItemKey(4), 0),
             Question::Coroutine(ItemKey(5), 0),
         ]);
-        let raw = encode(&checked, alloc).expect("encode body facts");
-        let reopened = decode(&raw, alloc).expect("decode body facts");
+        let raw = encode(&checked, alloc).unwrap_or_else(|e| panic!("encode body facts: {e:?}"));
+        let reopened = decode(&raw, alloc).unwrap_or_else(|e| panic!("decode body facts: {e:?}"));
         let mut found = with alloc = alloc { Scratch::new() };
         checked_references(&reopened, |key| with alloc = alloc { found.push(key) });
         assert_eq!(found.as_slice(), &[ItemKey(2), ItemKey(3), ItemKey(4), ItemKey(5)]);
@@ -1837,9 +1828,9 @@ mod tests {
                 let slot = Name::file(path.as_bytes());
                 all_files.push(slot);
                 if i % 2 == 0 {
-                    h0.push(rec::Held { file: i, slot, path: b"crate/src/lib.rs", entries: ContentId([u8::try_from(i).expect("test file fits u8"); 32]) });
+                    h0.push(rec::Held { file: i, slot, path: b"crate/src/lib.rs", entries: ContentId([u8::try_from(i).unwrap_or_else(|e| panic!("test file fits u8: {e:?}")); 32]) });
                 }
-                h1.push(rec::Held { file: i, slot, path: b"crate/src/lib.rs", entries: ContentId([u8::try_from(i).expect("test file fits u8"); 32]) });
+                h1.push(rec::Held { file: i, slot, path: b"crate/src/lib.rs", entries: ContentId([u8::try_from(i).unwrap_or_else(|e| panic!("test file fits u8: {e:?}")); 32]) });
             }
             let extra = Name::file(b"crate/src/only_u0_not_held.rs");
             all_files.push(extra);
@@ -1859,7 +1850,7 @@ mod tests {
                 not_held: Scratch::new(),
             });
             let bytes = writer.finish();
-            let view = rec::View::open(&bytes, g).expect("open members");
+            let view = rec::View::open(&bytes, g).unwrap_or_else(|e| panic!("open members: {e:?}"));
             let rc = blaze_own::Rc::new_in(view, g);
             let mut member_at = Scratch::with_capacity(2);
             member_at.extend_from_slice(&[0, 1]);
@@ -1899,7 +1890,7 @@ mod tests {
         }
 
         let src = "#![no_core]\npub fn outer() { struct Local; let _ = Local; }\n";
-        let frame = bstd::mem::Frame::with_reserve(16 << 20, bstd::mem::Tag::Nameres).expect("test frame");
+        let frame = bstd::mem::Frame::with_reserve(16 << 20, bstd::mem::Tag::Nameres).unwrap_or_else(|e| panic!("test frame: {e:?}"));
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let alloc = bump.alloc();
@@ -1922,20 +1913,20 @@ mod tests {
             script: None,
         };
         let texts = MemTexts(src);
-        let names = resolve_crates(&[input], Sysroot::default(), &texts, &BodiesPar, bump).expect("resolve_crates");
+        let names = resolve_crates(&[input], Sysroot::default(), &texts, &BodiesPar, bump).unwrap_or_else(|e| panic!("resolve_crates: {e:?}"));
         let c = names.krate(0);
         assert!(!c.bodies.is_empty(), "outer() must be held under BlockScopes::Bodies");
 
-        let hb_bytes = write_held_bodies(c, alloc).expect("write BZHB v2");
+        let hb_bytes = write_held_bodies(c, alloc).unwrap_or_else(|e| panic!("write BZHB v2: {e:?}"));
         let hb_key = ContentId::of("d189-test-hb", &hb_bytes);
         let tree_key = ContentId::of("d189-test-tree", c.tree_record);
         let fx_key = ContentId::of("d189-test-fx", b"fx");
         let task = Name::new(Kind::CrateScope, krate_key.0);
-        let held_count = u32::try_from(c.bodies.len()).expect("held count fits u32");
+        let held_count = u32::try_from(c.bodies.len()).unwrap_or_else(|e| panic!("held count fits u32: {e:?}"));
 
         // Plain record without parts yields None.
         let plain = write_plain_head(task, ContentId([1; 32]), ContentId([2; 32]), &[], 0, alloc);
-        let Stored::Whole(plain_whole) = open(&plain).expect("open plain") else { panic!("expected whole") };
+        let Stored::Whole(plain_whole) = open(&plain).unwrap_or_else(|e| panic!("open plain: {e:?}")) else { panic!("expected whole") };
         assert!(d189_parts_of(task, &plain_whole).is_none());
 
         // Listed record carries all three D189 part keys and held_count.
@@ -1946,8 +1937,8 @@ mod tests {
         ];
         let listed = Listed { parts: &parts, paths: &[], findings: &[] };
         let head = write_listed_head(task, ContentId([1; 32]), ContentId([2; 32]), &[], &listed, 0, alloc);
-        let Stored::Whole(whole) = open(&head).expect("open listed") else { panic!("expected whole") };
-        let parsed = d189_parts_of(task, &whole).expect("d189_parts_of extracts D189 parts");
+        let Stored::Whole(whole) = open(&head).unwrap_or_else(|e| panic!("open listed: {e:?}")) else { panic!("expected whole") };
+        let parsed = d189_parts_of(task, &whole).unwrap_or_else(|| panic!("d189_parts_of extracts D189 parts"));
         assert_eq!(parsed.held_bodies, Key(hb_key));
         assert_eq!(parsed.held_count, held_count);
         assert_eq!(parsed.tree_record, Key(tree_key));
@@ -1960,10 +1951,10 @@ mod tests {
             Err(error) => panic!("unexpected held bodies failure: {error}"),
             Ok(_) => panic!("accepted an incorrect held count"),
         }
-        let opened = OpenedHeldBodies::open_bytes(parsed, &hb_bytes, c.tree_record, bump).expect("open_bytes");
-        let names_bytes = encode_names(blaze_own::Arena::of(bump), c).expect("encode NamesRecord");
-        let names_rec = NamesRecord::open(VerifiedNames::check(aligned(&names_bytes, bump)).expect("check NamesRecord"));
-        let items_bytes = blaze_scope::items_record::encode(c, alloc).expect("encode ItemsRecord");
+        let opened = OpenedHeldBodies::open_bytes(parsed, &hb_bytes, c.tree_record, bump).unwrap_or_else(|e| panic!("open_bytes: {e:?}"));
+        let names_bytes = encode_names(blaze_own::Arena::of(bump), c).unwrap_or_else(|e| panic!("encode NamesRecord: {e:?}"));
+        let names_rec = NamesRecord::open(VerifiedNames::check(aligned(&names_bytes, bump)).unwrap_or_else(|e| panic!("check NamesRecord: {e:?}")));
+        let items_bytes = blaze_scope::items_record::encode(c, alloc).unwrap_or_else(|e| panic!("encode ItemsRecord: {e:?}"));
         let items_rec = blaze_scope::items_record::ItemsRecord::open_with_files(
             aligned(&items_bytes, bump),
             alloc,
@@ -1973,9 +1964,9 @@ mod tests {
                     .transpose()
             },
         )
-        .expect("open ItemsRecord");
+        .unwrap_or_else(|e| panic!("open ItemsRecord: {e:?}"));
         let files_slice = bump.alloc_slice_copy(c.files.as_slice());
-        let host = RecordHost::new(names_rec, items_rec, opened.tree_bytes(), c, files_slice, bump).expect("RecordHost::new");
+        let host = RecordHost::new(names_rec, items_rec, opened.tree_bytes(), c, files_slice, bump).unwrap_or_else(|e| panic!("RecordHost::new: {e:?}"));
         let deps = BodyDeps::of_names(&names, 0, alloc);
         let prepares = Prepares::new_in(bump);
 
@@ -1983,14 +1974,14 @@ mod tests {
         assert!(opened.held_body(held_key).is_some());
         let solved = opened
             .solve_body_scope(&host, held_key, &deps, input.into(), 0, &texts, prepares, &blaze_scope::task::Scratch::kept, bump)
-            .expect("solve_body_scope")
-            .expect("held body solved");
+            .unwrap_or_else(|e| panic!("solve_body_scope: {e:?}"))
+            .unwrap_or_else(|| panic!("held body solved"));
         assert!(!solved.blocks.is_empty(), "block scope must be solved from BZHB + BZMT records");
         let absent = blaze_id::ItemKey(ContentId([0xEE; 32]));
         assert!(
             opened
                 .solve_body_scope(&host, absent, &deps, input.into(), 0, &texts, prepares, &blaze_scope::task::Scratch::kept, bump)
-                .expect("absent returns Ok(None)")
+                .unwrap_or_else(|e| panic!("absent returns Ok(None): {e:?}"))
                 .is_none()
         );
     }
@@ -2060,8 +2051,8 @@ mod tests {
             "PartialReady must skip a deferred standing sibling root instead of failing Unoutlined"
         );
         let walked = reached_in_mode(&partial, swarm_root, OutlineReachMode::PartialReady, g)
-            .expect("PartialReady walks loaded swarm root")
-            .expect("swarm root is present in partial outlines");
+            .unwrap_or_else(|e| panic!("PartialReady walks loaded swarm root: {e:?}"))
+            .unwrap_or_else(|| panic!("swarm root is present in partial outlines"));
         let mut expected_walked = [swarm_root, swarm_ui];
         expected_walked.sort_unstable();
         assert_eq!(walked.as_slice(), expected_walked.as_slice());
@@ -2090,7 +2081,7 @@ mod tests {
         partial.sort_unstable_by_key(|one| one.name);
         let mut union = [swarm_root, swarm_found, swarm_ui];
         union.sort_unstable();
-        assert_eq!(reached_with_found(&partial, swarm_root, &seeds, g).expect("complete walk").as_slice(), union.as_slice());
+        assert_eq!(reached_with_found(&partial, swarm_root, &seeds, g).unwrap_or_else(|e| panic!("complete walk: {e:?}")).as_slice(), union.as_slice());
         let swarm_reacher = Reacher {
             unit: swarm_unit,
             root: swarm_root,

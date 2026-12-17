@@ -28,7 +28,6 @@ mod bin_shelf;
 mod body_types;
 mod boot_image;
 mod code_pool;
-mod code_store;
 pub(crate) use blaze_cli_core::{item_name, single_flight, split_pane_driver, test_sandbox};
 pub(crate) use blaze_cli_pgo::{guard as pgo_guard, sketch as pgo_sketch};
 pub(crate) use blaze_cli_source::{launcher_stub, source_io, toolchain};
@@ -40,7 +39,7 @@ mod clean;
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64"))
 ))]
 mod daemon;
-mod data_include;
+pub(crate) use blaze_cli_inputs::data_include;
 mod env_cmd;
 mod fast_run;
 mod fetch;
@@ -59,11 +58,8 @@ mod macro_files;
 mod macros;
 mod multi_target;
 mod probe_checker;
-mod proc_callers;
-mod proc_env;
 mod proc_runner;
 mod names;
-mod native_cc_cache;
 mod native_image;
 mod native_runner_c;
 mod native_sysroot;
@@ -104,7 +100,12 @@ mod layout;
 #[expect(dead_code, reason = "program.rs `run` calls run_program in the next step (wiring run-parent-io-1, 'Not wired')")]
 mod run_loop;
 // What a run that died on a fault or a trap says by name: the function's path, the trap's reason.
-mod run_fault;
+mod run_fault {
+    pub(crate) use blaze_cli_fault::run_fault::{Places, report};
+
+    pub(crate) type Named = blaze_cli_fault::run_fault::Named<Box<str>>;
+    pub(crate) type SiteShown = blaze_cli_fault::run_fault::SiteShown<Box<str>>;
+}
 mod run_ids;
 // `blaze run`'s live status line on stderr: blaze-screen's `RunStatus` driven by the run's events.
 mod run_line;
@@ -116,7 +117,7 @@ mod seal;
 // `blaze run`'s start list (run.md stage 7): one mutable root a (program, request shape).
 mod start_list;
 /// A head as a drive task (D114): its name, source and out.
-mod signature;
+pub(crate) use blaze_cli_inputs::signature;
 mod single_file;
 mod source_tree;
 mod store;
@@ -146,7 +147,7 @@ mod journal_ask {
 mod journal_helper;
 pub(crate) use blaze_cli_journal::journal_wire;
 mod graph;
-mod graph_payload;
+pub(crate) use blaze_cli_inputs::graph_payload;
 mod doctest;
 mod affected_tests;
 mod test_args;
@@ -156,7 +157,7 @@ mod test_cache;
 mod test_drive;
 mod test_loop;
 mod test_run;
-mod unbuilt_stub;
+pub(crate) use blaze_cli_fault::unbuilt_stub;
 mod units;
 mod unused_deps;
 mod native_module_compile;
