@@ -435,7 +435,7 @@ enum TemplateKind {
     Other,
 }
 
-static OPTION_BIT: [Option<u16>; crate::SYNTAX_KINDS] = crate::syntax_table(None, &[
+static OPTION_BIT: [Option<u16>; crate::SYNTAX_KINDS] = crate::syntax_table(Option::<u16>::None, &[
     (PURE_KW, Some(AsmForm::PURE)),
     (NOMEM_KW, Some(AsmForm::NOMEM)),
     (READONLY_KW, Some(AsmForm::READONLY)),
@@ -447,7 +447,7 @@ static OPTION_BIT: [Option<u16>; crate::SYNTAX_KINDS] = crate::syntax_table(None
     (MAY_UNWIND_KW, Some(AsmForm::MAY_UNWIND)),
 ]);
 
-static OPERAND_KIND: [Option<AsmKind>; crate::SYNTAX_KINDS] = crate::syntax_table(None, &[
+static OPERAND_KIND: [Option<AsmKind>; crate::SYNTAX_KINDS] = crate::syntax_table(Option::<AsmKind>::None, &[
     (IN_KW, Some(AsmKind::In)),
     (OUT_KW, Some(AsmKind::Out)),
     (LATEOUT_KW, Some(AsmKind::LateOut)),
