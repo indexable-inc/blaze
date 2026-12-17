@@ -466,9 +466,10 @@ mod termination {
 
         fn token(&self, random: &mut SplitMix64, edition: Edition) -> Token {
             let kind = self.kinds[random.index(self.kinds.len())];
-            let contextual = match kind {
-                SyntaxKind::IDENT => self.contextual[random.index(self.contextual.len())],
-                _ => SyntaxKind::EOF,
+            let contextual = if kind == SyntaxKind::IDENT {
+                self.contextual[random.index(self.contextual.len())]
+            } else {
+                SyntaxKind::EOF
             };
             (kind, contextual, edition, random.index(2) == 0, random.index(16) == 0)
         }
@@ -524,9 +525,10 @@ mod termination {
     fn fill(input: &mut Input, tokens: &[Token]) {
         input.clear();
         for (i, &(kind, contextual, edition, joint, fragment)) in tokens.iter().enumerate() {
-            match kind {
-                SyntaxKind::IDENT => input.push_ident(contextual, edition),
-                _ => input.push(kind, edition),
+            if kind == SyntaxKind::IDENT {
+                input.push_ident(contextual, edition);
+            } else {
+                input.push(kind, edition);
             }
             if joint {
                 input.was_joint();

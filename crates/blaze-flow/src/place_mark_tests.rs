@@ -14,14 +14,29 @@ use crate::flow::{FlowBuilder, PlaceMark, Proj, Span};
 const BYTES: usize = 1 << 14;
 const S: Span = Span { lo: 0, hi: 0 };
 
+#[test]
+fn a_field_cannot_claim_the_shared_deref_exemption() {
+    let inline = Inline::<BYTES>::new();
+    let mut b = FlowBuilder::new_in(2, 1, &inline);
+    let root = b.local(1);
+    b.project_in(root, Proj::Field(0), PlaceMark::SharedDeref);
+    let bb = b.block();
+    b.start(bb);
+    b.ret(S);
+    assert!(b.finish().is_err());
+}
+
 /// Prints `place_marks: ok` after the asserts.
 #[test]
 fn each_mark_is_its_own_fact() {
     let inline = Inline::<BYTES>::new();
     let mut b = FlowBuilder::new_in(2, 1, &inline);
     let root = b.local(1);
-    let elem = b.project_in(root, Proj::Index, PlaceMark::SliceElement);
+    let elem = b.project(root, Proj::Index);
+    assert_eq!(elem, b.project_in(root, Proj::Index, PlaceMark::SliceElement));
+    let unmarked = b.project(root, Proj::Field(0));
     let field = b.project_in(root, Proj::Field(0), PlaceMark::DropField);
+    assert_eq!(unmarked, field);
     let plain = b.project_in(root, Proj::Field(1), PlaceMark::None);
     let again = b.project_in(root, Proj::Index, PlaceMark::None);
     let old = b.project_marked(root, Proj::Field(2), true);

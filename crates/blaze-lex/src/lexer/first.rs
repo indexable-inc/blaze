@@ -169,7 +169,7 @@ impl Cursor<'_> {
             First::Slash => match self.bytes.get(self.pos) {
                 Some(b'/') => self.line_comment(),
                 Some(b'*') => self.block_comment(),
-                _ => TokenKind::Slash,
+                Some(_) | None => TokenKind::Slash,
             },
             First::Ident => self.ident_or_unknown_prefix(),
             First::R => match self.bytes.get(self.pos) {
@@ -187,7 +187,7 @@ impl Cursor<'_> {
                     }
                     TokenKind::Literal { kind: LiteralKind::RawStr { n_hashes }, suffix_start }
                 }
-                _ => self.ident_or_unknown_prefix(),
+                Some(_) | None => self.ident_or_unknown_prefix(),
             },
             First::K => match self.bytes.get(self.pos) {
                 Some(b'#') if is_id_start(self.second()) => {
@@ -195,7 +195,7 @@ impl Cursor<'_> {
                     self.eat_identifier();
                     TokenKind::ForcedKeywordIdent
                 }
-                _ => self.ident_or_unknown_prefix(),
+                Some(_) | None => self.ident_or_unknown_prefix(),
             },
             First::B => self.c_or_byte_string(Prefix::Byte),
             First::C => self.c_or_byte_string(Prefix::C),
@@ -210,7 +210,7 @@ impl Cursor<'_> {
                     self.pos += 1;
                     TokenKind::GuardedStrPrefix
                 }
-                _ => TokenKind::Pound,
+                Some(_) | None => TokenKind::Pound,
             },
             First::Minus => TokenKind::Minus,
             First::Quote => self.lifetime_or_char(),

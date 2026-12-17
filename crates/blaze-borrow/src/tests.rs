@@ -1003,8 +1003,8 @@ fn pin_box_dyn_future() {
     assert_eq!(set(&rec), pairs(&[(0, 100), (100, 1), (100, 2), (2, 100)]));
 }
 
-/// `fn f<'a, 'b>(x: &'a u8, y: &'b u16) -> impl Iterator<Item = &'a u8> + use<'a, 'b>`: the
-/// opaque has TWO own slots (its captures), invariant. CONTROL: an adapter that answers 1 for
+/// The opaque iterator yields `&'a u8` but explicitly captures both input lifetimes
+/// (`'a` and `'b`). It has two invariant slots. CONTROL: an adapter that answers 1 for
 /// an opaque makes the call refuse; an opaque whose captures are not filed is `Count`.
 #[test]
 fn opaque_has_its_captures_as_slots() {

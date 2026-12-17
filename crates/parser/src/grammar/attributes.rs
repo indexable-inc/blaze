@@ -152,21 +152,17 @@ fn cfg_meta<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
 fn finish_attr_meta<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
     paths::attr_path(p);
 
-    match p.current() {
-        T![=] if !p.at(T![=>]) && !p.at(T![==]) => {
-            p.bump(T![=]);
-            if expressions::expr(p).is_none() {
-                p.error("expected expression");
-            }
-            m.complete(p, KEY_VALUE_META);
+    if p.at(T![=]) && !p.at(T![=>]) && !p.at(T![==]) {
+        p.bump(T![=]);
+        if expressions::expr(p).is_none() {
+            p.error("expected expression");
         }
-        T!['('] | T!['['] | T!['{'] => {
-            items::token_tree(p);
-            m.complete(p, TOKEN_TREE_META);
-        }
-        _ => {
-            m.complete(p, PATH_META);
-        }
+        m.complete(p, KEY_VALUE_META);
+    } else if matches!(p.current(), T!['('] | T!['['] | T!['{']) {
+        items::token_tree(p);
+        m.complete(p, TOKEN_TREE_META);
+    } else {
+        m.complete(p, PATH_META);
     }
 }
 

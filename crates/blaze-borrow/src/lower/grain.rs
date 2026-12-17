@@ -384,12 +384,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         let arity = FactsArity { facts };
         let cols = Columns::new(self.tys, &arity, &arity);
         let mut stack = crate::lower::TyStack::new(t, self.alloc);
-        let mut steps = 0u32;
+        // Charge each visit before enqueueing it. A cyclic list with many
+        // siblings can otherwise fill the arena before the pop limit fires.
+        let mut remaining = MOST_POSITIONS - 1;
         while let Some(t) = stack.pop() {
-            steps += 1;
-            if steps > MOST_POSITIONS {
-                return self.refuse(Form::Bound, e);
-            }
             let node = self.node(t, e)?;
             let local = matches!(node, PNode::Closure { owner, .. } if owner == self.body.owner);
             let (expr, row, future_out) = if local {
@@ -408,6 +406,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     Err(u) if matches!(u.why, Why::BodyType | Why::Hole) => continue,
                     Err(u) => return self.uncounted(u, e),
                 };
+                let Some(left) = remaining.checked_sub(kids.len()) else { return self.refuse(Form::Bound, e) };
+                remaining = left;
                 for k in 0..kids.len() {
                     let Some(c) = kids.get(k) else { return self.refuse(Form::Malformed, e) };
                     stack.push(c);

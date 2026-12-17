@@ -322,44 +322,61 @@ enum Associativity {
 fn current_op<S: Sink>(p: &Parser<'_, S>) -> (u8, SyntaxKind, Associativity) {
     use Associativity::*;
     const NOT_AN_OP: (u8, SyntaxKind, Associativity) = (0, T![@], Left);
-    match p.current() {
-        T![|] if p.at(T![||])  => (3,  T![||],  Left),
-        T![|] if p.at(T![|=])  => (1,  T![|=],  Right),
-        T![|] if p.at(T![|>])  => (7,  T![|>],  Left),
-        T![|]                  => (8,  T![|],   Left),
-        T![?] if p.at(T![?:])  => (6,  T![?:],  Right),
-        T![>] if p.at(T![>>=]) => (1,  T![>>=], Right),
-        T![>] if p.at(T![>>])  => (11, T![>>],  Left),
-        T![>] if p.at(T![>=])  => (5,  T![>=],  Left),
-        T![>]                  => (5,  T![>],   Left),
-        T![=] if p.at(T![==])  => (5,  T![==],  Left),
-        T![=] if !p.at(T![=>]) => (1,  T![=],   Right),
-        T![<] if p.at(T![<=])  => (5,  T![<=],  Left),
-        T![<] if p.at(T![<<=]) => (1,  T![<<=], Right),
-        T![<] if p.at(T![<<])  => (11, T![<<],  Left),
-        T![<]                  => (5,  T![<],   Left),
-        T![+] if p.at(T![+=])  => (1,  T![+=],  Right),
-        T![+]                  => (12, T![+],   Left),
-        T![^] if p.at(T![^=])  => (1,  T![^=],  Right),
-        T![^]                  => (9,  T![^],   Left),
-        T![%] if p.at(T![%=])  => (1,  T![%=],  Right),
-        T![%]                  => (13, T![%],   Left),
-        T![&] if p.at(T![&=])  => (1,  T![&=],  Right),
+    let op = p.current();
+    if op == T![|] {
+        if p.at(T![||]) { return (3, T![||], Left); }
+        if p.at(T![|=]) { return (1, T![|=], Right); }
+        if p.at(T![|>]) { return (7, T![|>], Left); }
+        (8, op, Left)
+    } else if op == T![?] && p.at(T![?:]) {
+        (6, T![?:], Right)
+    } else if op == T![>] {
+        if p.at(T![>>=]) { return (1, T![>>=], Right); }
+        if p.at(T![>>])  { return (11, T![>>], Left); }
+        if p.at(T![>=])  { return (5, T![>=], Left); }
+        (5, op, Left)
+    } else if op == T![=] {
+        if p.at(T![==]) { return (5, T![==], Left); }
+        if p.at(T![=>]) { return NOT_AN_OP; }
+        (1, op, Right)
+    } else if op == T![<] {
+        if p.at(T![<=])  { return (5, T![<=], Left); }
+        if p.at(T![<<=]) { return (1, T![<<=], Right); }
+        if p.at(T![<<])  { return (11, T![<<], Left); }
+        (5, op, Left)
+    } else if op == T![+] {
+        if p.at(T![+=]) { return (1, T![+=], Right); }
+        (12, op, Left)
+    } else if op == T![^] {
+        if p.at(T![^=]) { return (1, T![^=], Right); }
+        (9, op, Left)
+    } else if op == T![%] {
+        if p.at(T![%=]) { return (1, T![%=], Right); }
+        (13, op, Left)
+    } else if op == T![&] {
+        if p.at(T![&=]) { return (1, T![&=], Right); }
         // If you update this, remember to update `expr_let()` too.
-        T![&] if p.at(T![&&])  => (4,  T![&&],  Left),
-        T![&]                  => (10, T![&],   Left),
-        T![/] if p.at(T![/=])  => (1,  T![/=],  Right),
-        T![/]                  => (13, T![/],   Left),
-        T![*] if p.at(T![*=])  => (1,  T![*=],  Right),
-        T![*]                  => (13, T![*],   Left),
-        T![.] if p.at(T![..=]) => (2,  T![..=], Left),
-        T![.] if p.at(T![..])  => (2,  T![..],  Left),
-        T![!] if p.at(T![!=])  => (5,  T![!=],  Left),
-        T![-] if p.at(T![-=])  => (1,  T![-=],  Right),
-        T![-]                  => (12, T![-],   Left),
-        T![as]                 => (14, T![as],  Left),
-
-        _                      => NOT_AN_OP
+        if p.at(T![&&]) { return (4, T![&&], Left); }
+        (10, op, Left)
+    } else if op == T![/] {
+        if p.at(T![/=]) { return (1, T![/=], Right); }
+        (13, op, Left)
+    } else if op == T![*] {
+        if p.at(T![*=]) { return (1, T![*=], Right); }
+        (13, op, Left)
+    } else if op == T![.] {
+        if p.at(T![..=]) { return (2, T![..=], Left); }
+        if p.at(T![..])  { return (2, T![..], Left); }
+        NOT_AN_OP
+    } else if op == T![!] && p.at(T![!=]) {
+        (5, T![!=], Left)
+    } else if op == T![-] {
+        if p.at(T![-=]) { return (1, T![-=], Right); }
+        (12, op, Left)
+    } else if op == T![as] {
+        (14, op, Left)
+    } else {
+        NOT_AN_OP
     }
 }
 
@@ -484,7 +501,7 @@ const LHS_FIRST: TokenSet =
 
 fn lhs<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMarker, BlockLike)> {
     let m;
-    let kind = match p.current() {
+    let kind = if p.at(T![&]) {
         // test ref_expr
         // fn foo() {
         //     // reference operator
@@ -497,77 +514,73 @@ fn lhs<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMark
         //     let _ = &raw const foo;
         //     let _ = &raw foo;
         // }
-        T![&] => {
-            m = p.start();
-            p.bump(T![&]);
-            if p.at_contextual_kw(T![raw]) {
-                if [T![mut], T![const]].contains(&p.nth(1)) {
-                    p.bump_remap(T![raw]);
-                    p.bump_any();
-                } else if p.nth_at(1, SyntaxKind::IDENT) {
-                    // we treat raw as keyword in this case
-                    // &raw foo;
-                    p.bump_remap(T![raw]);
-                }
-            } else if !p.eat(T![mut]) {
-                if uniq::at_expr(p) {
-                    // `&uniq expr` (`#![blaze::uniq]`): the `mut` of `&mut expr`, spelled `uniq`.
-                    p.bump_remap(T![mut]);
-                } else if p.at_contextual_kw(T![out])
-                    && matches!(p.nth(1), IDENT | T![self] | T![super] | T![crate] | T![Self])
-                {
-                    // `&out place`: write-only definite-init output reference borrow.
-                    p.bump_remap(T![out]);
-                }
+        m = p.start();
+        p.bump(T![&]);
+        if p.at_contextual_kw(T![raw]) {
+            if [T![mut], T![const]].contains(&p.nth(1)) {
+                p.bump_remap(T![raw]);
+                p.bump_any();
+            } else if p.nth_at(1, SyntaxKind::IDENT) {
+                // we treat raw as keyword in this case
+                // &raw foo;
+                p.bump_remap(T![raw]);
             }
-            REF_EXPR
+        } else if !p.eat(T![mut]) {
+            if uniq::at_expr(p) {
+                // `&uniq expr` (`#![blaze::uniq]`): the `mut` of `&mut expr`, spelled `uniq`.
+                p.bump_remap(T![mut]);
+            } else if p.at_contextual_kw(T![out])
+                && matches!(p.nth(1), IDENT | T![self] | T![super] | T![crate] | T![Self])
+            {
+                // `&out place`: write-only definite-init output reference borrow.
+                p.bump_remap(T![out]);
+            }
         }
+        REF_EXPR
+    } else if matches!(p.current(), T![*] | T![!] | T![-]) {
         // test unary_expr
         // fn foo() {
         //     **&1;
         //     !!true;
         //     --1;
         // }
-        T![*] | T![!] | T![-] => {
-            m = p.start();
-            p.bump_any();
-            PREFIX_EXPR
-        }
-        _ => {
-            // test full_range_expr
-            // fn foo() { xs[..]; }
-            // A single dot followed by a brace reaches atom_expr as a record opener.
-            for op in [T![..=], T![..]] {
-                if p.at(op) {
-                    m = p.start();
-                    p.bump(op);
+        m = p.start();
+        p.bump_any();
+        PREFIX_EXPR
+    } else {
+        // test full_range_expr
+        // fn foo() { xs[..]; }
+        // A single dot followed by a brace reaches atom_expr as a record opener.
+        for op in [T![..=], T![..]] {
+            if p.at(op) {
+                m = p.start();
+                p.bump(op);
 
-                    // test closure_range_method_call
-                    // fn foo() {
-                    //     || .. .method();
-                    //     || .. .field;
-                    // }
-                    let has_access_after = p.at(T![.]) && p.nth_at(1, SyntaxKind::IDENT);
-                    let struct_forbidden = r.forbid_structs && p.at(T!['{']);
-                    // NOTE: Similar logic `is_range` flag in expr_bp()
-                    if p.at_ts(EXPR_FIRST) && !has_access_after && !struct_forbidden {
-                        expr_bp(p, None, r, 2);
-                    }
-                    let cm = m.complete(p, RANGE_EXPR);
-                    return Some((cm, BlockLike::NotBlock));
+                // test closure_range_method_call
+                // fn foo() {
+                //     || .. .method();
+                //     || .. .field;
+                // }
+                let has_access_after = p.at(T![.]) && p.nth_at(1, SyntaxKind::IDENT);
+                let struct_forbidden = r.forbid_structs && p.at(T!['{']);
+                // NOTE: Similar logic `is_range` flag in expr_bp()
+                if p.at_ts(EXPR_FIRST) && !has_access_after && !struct_forbidden {
+                    expr_bp(p, None, r, 2);
                 }
+                let cm = m.complete(p, RANGE_EXPR);
+                return Some((cm, BlockLike::NotBlock));
             }
-
-            // test expression_after_block
-            // fn foo() {
-            //    let mut p = F{x: 5};
-            //    {p}.x = 10;
-            // }
-            let (lhs, blocklike) = atom::atom_expr(p, r)?;
-            let ends_stmt = r.ends_stmt(lhs.kind(), blocklike);
-            let (cm, block_like) = postfix_expr(p, lhs, blocklike, !ends_stmt);
-            return Some((cm, block_like));
         }
+
+        // test expression_after_block
+        // fn foo() {
+        //    let mut p = F{x: 5};
+        //    {p}.x = 10;
+        // }
+        let (lhs, blocklike) = atom::atom_expr(p, r)?;
+        let ends_stmt = r.ends_stmt(lhs.kind(), blocklike);
+        let (cm, block_like) = postfix_expr(p, lhs, blocklike, !ends_stmt);
+        return Some((cm, block_like));
     };
     // parse the interior of the unary expression
     expr_bp(p, None, r, 255);
@@ -803,16 +816,14 @@ fn path_expr<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> (CompletedMarke
     assert!(paths::is_path_start(p));
     let m = p.start();
     paths::expr_path(p);
-    match p.current() {
-        T!['{'] if !r.forbid_structs => {
-            record_expr_field_list(p);
-            (m.complete(p, RECORD_EXPR), BlockLike::NotBlock)
-        }
-        T![!] if !p.at(T![!=]) => {
-            let block_like = items::macro_call_after_excl(p);
-            (m.complete(p, MACRO_CALL).precede(p).complete(p, MACRO_EXPR), block_like)
-        }
-        _ => (m.complete(p, PATH_EXPR), BlockLike::NotBlock),
+    if p.at(T!['{']) && !r.forbid_structs {
+        record_expr_field_list(p);
+        (m.complete(p, RECORD_EXPR), BlockLike::NotBlock)
+    } else if p.at(T![!]) && !p.at(T![!=]) {
+        let block_like = items::macro_call_after_excl(p);
+        (m.complete(p, MACRO_CALL).precede(p).complete(p, MACRO_EXPR), block_like)
+    } else {
+        (m.complete(p, PATH_EXPR), BlockLike::NotBlock)
     }
 }
 
@@ -868,99 +879,92 @@ pub(crate) fn record_expr_field_list<S: Sink>(p: &mut Parser<'_, S>) {
         // }
         attributes::outer_attrs(p);
 
-        match p.current() {
-            IDENT | INT_NUMBER if p.nth_at(1, T![::]) => {
-                // test_err record_literal_missing_ellipsis_recovery
-                // fn main() {
-                //     S { S::default() };
-                //     S { 0::default() };
-                // }
-                m.abandon(p);
-                p.expect(T![..]);
-                expr(p);
-            }
-            IDENT | INT_NUMBER if p.nth_at(1, T![..]) => {
-                // test_err record_literal_before_ellipsis_recovery
-                // fn main() {
-                //     S { field ..S::default() }
-                //     S { 0 ..S::default() }
-                //     S { field .. }
-                //     S { 0 .. }
-                // }
+        let field = matches!(p.current(), IDENT | INT_NUMBER);
+        if field && p.nth_at(1, T![::]) {
+            // test_err record_literal_missing_ellipsis_recovery
+            // fn main() {
+            //     S { S::default() };
+            //     S { 0::default() };
+            // }
+            m.abandon(p);
+            p.expect(T![..]);
+            expr(p);
+        } else if field && p.nth_at(1, T![..]) {
+            // test_err record_literal_before_ellipsis_recovery
+            // fn main() {
+            //     S { field ..S::default() }
+            //     S { 0 ..S::default() }
+            //     S { field .. }
+            //     S { 0 .. }
+            // }
+            name_ref_or_index(p);
+            p.error("expected `:`");
+            m.complete(p, RECORD_EXPR_FIELD);
+        } else if field {
+            // test_err record_literal_field_eq_recovery
+            // fn main() {
+            //     S { field = foo }
+            //     S { 0 = foo }
+            // }
+            if p.nth_at(1, T![:]) {
                 name_ref_or_index(p);
-                p.error("expected `:`");
-                m.complete(p, RECORD_EXPR_FIELD);
+                p.bump(T![:]);
+            } else if p.nth_at(1, T![=]) {
+                name_ref_or_index(p);
+                p.err_and_bump("expected `:`");
             }
-            IDENT | INT_NUMBER => {
-                // test_err record_literal_field_eq_recovery
-                // fn main() {
-                //     S { field = foo }
-                //     S { 0 = foo }
-                // }
-                if p.nth_at(1, T![:]) {
-                    name_ref_or_index(p);
-                    p.bump(T![:]);
-                } else if p.nth_at(1, T![=]) {
-                    name_ref_or_index(p);
-                    p.err_and_bump("expected `:`");
-                }
+            expr(p);
+            m.complete(p, RECORD_EXPR_FIELD);
+        } else if p.at(T![..]) {
+            m.abandon(p);
+            p.bump(T![..]);
+
+            // test destructuring_assignment_struct_rest_pattern
+            // fn foo() {
+            //     S { .. } = S {};
+            // }
+
+            // test struct_initializer_with_defaults
+            // fn foo() {
+            //     let _s = S { .. };
+            // }
+
+            // We permit `.. }` on the left-hand side of a destructuring assignment
+            // or defaults values.
+            if !p.at(T!['}']) {
+                // Under `#![blaze::records]`, record literals permit multiple comma-separated
+                // `..expr` spreads and explicit fields in any order (`.{ ..a, ..b, c: 3 }`),
+                // while plain Rust FRU (`S { ..x, }`) and bare `..` followed by `,` keep
+                // their exact existing diagnostic.
+                let allow_comma = p.records_gate() && !p.at(T![,]);
                 expr(p);
-                m.complete(p, RECORD_EXPR_FIELD);
-            }
-            T![.] if p.at(T![..]) => {
-                m.abandon(p);
-                p.bump(T![..]);
 
-                // test destructuring_assignment_struct_rest_pattern
-                // fn foo() {
-                //     S { .. } = S {};
-                // }
+                if p.at(T![,]) && !allow_comma {
+                    // test_err comma_after_functional_update_syntax
+                    // fn foo() {
+                    //     S { ..x, };
+                    //     S { ..x, a: 0 }
+                    // }
 
-                // test struct_initializer_with_defaults
-                // fn foo() {
-                //     let _s = S { .. };
-                // }
+                    // test_err comma_after_default_values_syntax
+                    // fn foo() {
+                    //     S { .., };
+                    //     S { .., a: 0 }
+                    // }
 
-                // We permit `.. }` on the left-hand side of a destructuring assignment
-                // or defaults values.
-                if !p.at(T!['}']) {
-                    // Under `#![blaze::records]`, record literals permit multiple comma-separated
-                    // `..expr` spreads and explicit fields in any order (`.{ ..a, ..b, c: 3 }`),
-                    // while plain Rust FRU (`S { ..x, }`) and bare `..` followed by `,` keep
-                    // their exact existing diagnostic.
-                    let allow_comma = p.records_gate() && !p.at(T![,]);
-                    expr(p);
-
-                    if p.at(T![,]) && !allow_comma {
-                        // test_err comma_after_functional_update_syntax
-                        // fn foo() {
-                        //     S { ..x, };
-                        //     S { ..x, a: 0 }
-                        // }
-
-                        // test_err comma_after_default_values_syntax
-                        // fn foo() {
-                        //     S { .., };
-                        //     S { .., a: 0 }
-                        // }
-
-                        // Do not bump, so we can support additional fields after this comma.
-                        p.error("cannot use a comma after the base struct");
-                    }
+                    // Do not bump, so we can support additional fields after this comma.
+                    p.error("cannot use a comma after the base struct");
                 }
             }
-            T!['{'] => {
-                error_block(p, "expected a field");
-                m.abandon(p);
-            }
-            T!['}'] => {
-                p.error("expected identifier");
-                m.abandon(p);
-            }
-            _ => {
-                p.err_and_bump("expected identifier");
-                m.abandon(p);
-            }
+        } else if p.at(T!['{']) {
+            error_block(p, "expected a field");
+            m.abandon(p);
+        } else if p.at(T!['}']) {
+            p.error("expected identifier");
+            m.abandon(p);
+        } else {
+            p.err_and_bump("expected identifier");
+            m.abandon(p);
         }
         if !p.at(T!['}']) {
             p.expect(T![,]);

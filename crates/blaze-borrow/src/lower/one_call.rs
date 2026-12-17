@@ -2017,12 +2017,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             let call_args = if use_filtered {
                 &sc.filtered_args[..]
             } else {
-                match sc.args.split_at_checked(sc.inputs.len()) {
+                match sc.args.get(..sc.inputs.len()) {
                     // C-variadic trailing arguments (`...`, e.g. `libc::syscall(SYS_futex, &FD, op, max)`):
                     // `extern "C" fn(..., ...)` cannot bind any lifetime from `...` into its fixed
                     // parameters, return type, or where-clauses, and each trailing operand's borrow
                     // is already lowered and live at the call site before `call_in` runs.
-                    Some((fixed, rest)) if reify.is_none() && c_variadic && !rest.is_empty() => fixed,
+                    Some(fixed) if reify.is_none() && c_variadic => fixed,
                     Some(_) | None => &sc.args[..],
                 }
             };
@@ -2634,7 +2634,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         for i in 0..tkids.len() {
             let Some(ty) = tkids.get(i) else { return self.refuse(Form::Malformed, e) };
             let Ok(c) = heads.count(ty) else { return self.refuse(Form::CalleeValueUnknown, e) };
-            let Some((col, after)) = rest.split_at_checked(c.len()) else { return self.refuse(Form::SigUnaligned, e) };
+            if c.len() > rest.len() {
+                return self.refuse(Form::SigUnaligned, e);
+            }
+            let (col, after) = rest.split_at(c.len());
             inputs.push(Typed { ty, col });
             rest = after;
         }

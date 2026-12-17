@@ -219,9 +219,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     let mut found: Option<(PTy, &'b [Region])> = None;
                     for &pred in self.head_list(preds, e)? {
                         let Ok(pc) = heads.count(pred) else { return Ok(Err(AwaitUnrelated::NoWrittenReturn)) };
-                        let Some((pslots, next_rest)) = rest.split_at_checked(pc.len()) else {
+                        if pc.len() > rest.len() {
                             return Ok(Err(AwaitUnrelated::NoWrittenReturn));
-                        };
+                        }
+                        let (pslots, next_rest) = rest.split_at(pc.len());
                         rest = next_rest;
                         let predicate = self.head_node(pred, e)?;
                         // A subtrait can be the principal. The projection identifies Future::Output.

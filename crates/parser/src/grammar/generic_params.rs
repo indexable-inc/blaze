@@ -44,15 +44,16 @@ fn generic_param_list_here<S: Sink>(p: &mut Parser<'_, S>) {
 const GENERIC_PARAM_FIRST: TokenSet = TokenSet::new(&[IDENT, LIFETIME_IDENT, T![const]]);
 
 fn generic_param<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> bool {
-    match p.current() {
-        LIFETIME_IDENT => lifetime_param(p, m),
-        IDENT => type_param(p, m),
-        T![const] => const_param(p, m),
-        _ => {
-            m.abandon(p);
-            p.err_and_bump("expected generic parameter");
-            return false;
-        }
+    if p.at(LIFETIME_IDENT) {
+        lifetime_param(p, m);
+    } else if p.at(IDENT) {
+        type_param(p, m);
+    } else if p.at(T![const]) {
+        const_param(p, m);
+    } else {
+        m.abandon(p);
+        p.err_and_bump("expected generic parameter");
+        return false;
     }
     true
 }
@@ -161,48 +162,42 @@ fn type_bound<S: Sink>(p: &mut Parser<'_, S>) -> bool {
 fn type_bound_here<S: Sink>(p: &mut Parser<'_, S>) -> bool {
     let m = p.start();
     let has_paren = p.eat(T!['(']);
-    match p.current() {
-        LIFETIME_IDENT => lifetime(p),
-        // test for_binder_bound
-        // fn foo<T: for<'a> [const] async Trait>() {}
-        T![for] => {
-            types::for_binder(p);
-            if path_type_bound(p).is_err() {
-                m.abandon(p);
-                return false;
-            }
-        }
+    if p.at(LIFETIME_IDENT) {
+        lifetime(p);
+    } else if p.at(T![use]) && p.nth_at(1, T![<]) {
         // test precise_capturing
         // fn captures<'a: 'a, 'b: 'b, T>() -> impl Sized + use<'b, T, Self> {}
 
         // test_err precise_capturing_invalid
         // type T = impl use<self, 1>;
-        T![use] if p.nth_at(1, T![<]) => {
-            p.bump_any();
-            let m = p.start();
-            delimited(
-                p,
-                T![<],
-                T![>],
-                T![,],
-                || "expected identifier or lifetime".into(),
-                TokenSet::new(&[T![Self], IDENT, LIFETIME_IDENT]),
-                |p| {
-                    if p.at(LIFETIME_IDENT) {
-                        lifetime(p);
-                    } else {
-                        name_ref_or_upper_self(p);
-                    }
-                    true
-                },
-            );
-            m.complete(p, USE_BOUND_GENERIC_ARGS);
+        p.bump_any();
+        let m = p.start();
+        delimited(
+            p,
+            T![<],
+            T![>],
+            T![,],
+            || "expected identifier or lifetime".into(),
+            TokenSet::new(&[T![Self], IDENT, LIFETIME_IDENT]),
+            |p| {
+                if p.at(LIFETIME_IDENT) {
+                    lifetime(p);
+                } else {
+                    name_ref_or_upper_self(p);
+                }
+                true
+            },
+        );
+        m.complete(p, USE_BOUND_GENERIC_ARGS);
+    } else {
+        if p.at(T![for]) {
+            // test for_binder_bound
+            // fn foo<T: for<'a> [const] async Trait>() {}
+            types::for_binder(p);
         }
-        _ => {
-            if path_type_bound(p).is_err() {
-                m.abandon(p);
-                return false;
-            }
+        if path_type_bound(p).is_err() {
+            m.abandon(p);
+            return false;
         }
     }
     if has_paren {
@@ -330,41 +325,26 @@ pub(super) fn opt_where_clause_with_delegation<S: Sink>(
     }
 
     fn is_where_predicate<S: Sink>(p: &mut Parser<'_, S>) -> bool {
-        match p.current() {
-            LIFETIME_IDENT => true,
-            T![impl] => false,
-            // `where const { .. }`; a `const` before anything else starts no predicate.
-            T![const] => p.nth_at(1, T!['{']),
-            // `where { pos: f32, ..R }: Bound` under `#![blaze::records]`; never matches a fn body `{`.
-            T!['{'] => types::at_record_type_arg(p),
-            token => types::TYPE_FIRST.contains(token),
+        let kind = p.current();
+        if kind == T![const] {
+            p.nth_at(1, T!['{'])
+        } else if kind == T!['{'] {
+            types::at_record_type_arg(p)
+        } else {
+            kind != T![impl] && types::TYPE_FIRST.contains(kind)
         }
     }
 }
 
 fn where_predicate<S: Sink>(p: &mut Parser<'_, S>) {
     let m = p.start();
-    match p.current() {
-        LIFETIME_IDENT => {
+    if p.at(T![const]) && p.nth_at(1, T!['{']) {
+        // `where const { COND }` is checked for the comptime feature during lowering.
+        expressions::const_block(p);
+    } else {
+        if p.at(LIFETIME_IDENT) {
             lifetime(p);
-            if p.at(T![:]) {
-                bounds(p);
-            } else {
-                p.error("expected colon");
-            }
-        }
-        T![impl] => {
-            p.error("expected lifetime or type");
-        }
-        // `where const { COND }` (blaze's `#![feature(blaze_comptime)]`,
-        // docs/plan/design/ownership.md): the predicate is a `const` block, a `bool` over
-        // the generic parameters that holds when it evaluates to `true`. No Rust program has
-        // it: no type starts with `const`, so rustc refuses the token here. Lowering refuses
-        // it without the feature.
-        T![const] if p.nth_at(1, T!['{']) => {
-            expressions::const_block(p);
-        }
-        _ => {
+        } else {
             if p.at(T![for]) {
                 // test where_pred_for
                 // fn for_trait<F>()
@@ -373,14 +353,12 @@ fn where_predicate<S: Sink>(p: &mut Parser<'_, S>) {
                 // { }
                 types::for_binder(p);
             }
-
             types::type_(p);
-
-            if p.at(T![:]) {
-                bounds(p);
-            } else {
-                p.error("expected colon");
-            }
+        }
+        if p.at(T![:]) {
+            bounds(p);
+        } else {
+            p.error("expected colon");
         }
     }
     m.complete(p, WHERE_PRED);

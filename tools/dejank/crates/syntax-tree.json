@@ -70,6 +70,18 @@
         "crates/syntax-tree/src/utility_types.rs",
         "crates/syntax-tree/src/view.rs"
       ]
+    },
+    {
+      "lane": "H215",
+      "severity": "P1",
+      "summary": "Bound deep debug output, avoid lazy parsing on display and preserve checked image alignment",
+      "mechanism": "Show numeric depths beyond 64 levels, display contiguous source for plain cursors, and round image offsets with checked addition and masking. Static review only.",
+      "files": [
+        "crates/syntax-tree/src/cursor.rs",
+        "crates/syntax-tree/src/flat/image.rs",
+        "crates/syntax-tree/src/utility_types.rs",
+        "crates/syntax-tree/src/view/tests.rs"
+      ]
     }
   ],
   "open": [],

@@ -52,6 +52,7 @@ const MAX_EDGES: usize = 1 << 20;
 // The builder checks these limits before packing crate ranks, edge runs and
 // name offsets. The reader's decreasing stack stores crate ranks in u16.
 const _: () = assert!(MAX_CRATES <= u16::MAX as usize);
+const _: () = assert!(words_for(MAX_CRATES) <= 128);
 const _: () = assert!(MAX_EDGES <= u32::MAX as usize / MAX_EXTERN_NAME);
 
 /// An edition's year, as a crate row holds it.
@@ -411,24 +412,31 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
     // Kahn's order, the ready crate of least key first: a bit per rank.
     let mut remaining = ScratchVec::from_elem_in(0usize, n, alloc);
     let mut ready = ScratchVec::from_elem_in(0u64, words_for(n), alloc);
+    // One bit per nonempty word, so finding the least ready rank takes two bit scans.
+    let mut ready_words = 0u128;
     for p in 0..n {
         remaining[p] = starts[p + 1] - starts[p];
         if remaining[p] == 0 {
             let r = rank[p] as usize;
             ready[r / 64] |= 1 << (r % 64);
+            ready_words |= 1u128 << (r / 64);
         }
     }
     const UNPLACED: u32 = u32::MAX;
     let mut index = ScratchVec::from_elem_in(UNPLACED, n, alloc);
     let mut order: ScratchVec<'a, u32> = ScratchVec::with_capacity_in(n, alloc);
     for i in 0..n {
-        let Some(word) = ready.iter().position(|&it| it != 0) else {
+        if ready_words == 0 {
             let left = by_key.iter().find(|&&p| index[p as usize] == UNPLACED);
             let krate = crates[left.map_or(0, |&p| p as usize)].key;
             return Err(GraphError::Cycle { krate });
-        };
+        }
+        let word = ready_words.trailing_zeros() as usize;
         let r = word * 64 + ready[word].trailing_zeros() as usize;
         ready[word] &= ready[word] - 1;
+        if ready[word] == 0 {
+            ready_words &= ready_words - 1;
+        }
         let p = by_key[r] as usize;
         index[p] = i as u32;
         order.push(p as u32);
@@ -438,6 +446,7 @@ fn build_graph<'a>(crates: &[CrateInput<'_>]) -> Result<RecordBytes<'a>, GraphEr
             if remaining[d] == 0 {
                 let r = rank[d] as usize;
                 ready[r / 64] |= 1 << (r % 64);
+                ready_words |= 1u128 << (r / 64);
             }
         }
     }

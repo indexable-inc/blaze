@@ -37,6 +37,12 @@ pub trait Put {
         0
     }
 
+    /// Accept a measured run without replaying it. Return false without side effects to request the text.
+    #[doc(hidden)]
+    fn put_count(&mut self, _count: Count, _newlines: usize, _ends_line: bool) -> bool {
+        false
+    }
+
     /// Whether debug forms written here take `{:#?}`'s multi-line layout: false for a plain
     /// sink, true inside [`crate::Writes::debug_pretty`] and a `{:#?}` bridge, and inside each
     /// field of a pretty form (where the sink also indents). As `Formatter::alternate` reaches
@@ -48,6 +54,10 @@ pub trait Put {
 }
 
 impl<P: Put + ?Sized> Put for &mut P {
+    fn put_count(&mut self, count: Count, newlines: usize, ends_line: bool) -> bool {
+        (**self).put_count(count, newlines, ends_line)
+    }
+
     fn debug_depth(&self) -> usize {
         (**self).debug_depth()
     }
@@ -158,6 +168,12 @@ impl Count {
 }
 
 impl Put for Count {
+    fn put_count(&mut self, count: Count, _: usize, _: bool) -> bool {
+        self.bytes = self.bytes.saturating_add(count.bytes);
+        self.chars = self.chars.saturating_add(count.chars);
+        true
+    }
+
     #[inline]
     fn put_str(&mut self, text: &str) {
         self.bytes = self.bytes.saturating_add(text.len());

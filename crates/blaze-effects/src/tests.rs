@@ -456,9 +456,16 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
             f.stmt(term, (2, 3));
             f.body.blocks[1].kind = kind;
         }
+        0x8c | 0x8d => {
+            f.stmt(StmtKind::Defer(Block(1)), (1, 2));
+            f.stmt(StmtKind::Return, (2, 3));
+            if inst == 0x8c {
+                f.stmt(StmtKind::Goto(Block(0)), (3, 4));
+            }
+        }
         _ => panic!("no body k{inst:x}"),
     }
-    if !matches!(inst, 0x75 | 0x82) {
+    if !matches!(inst, 0x75 | 0x82 | 0x8c) {
         f.stmt(StmtKind::Return, (0, 0));
     }
     let Fixture { body, .. } = f;
@@ -989,6 +996,12 @@ fn contextual_drop_passes_the_contexts_reach_to_the_destructor() {
 #[test]
 fn an_unselected_back_edge_does_not_diverge() {
     assert_eq!(judged(0x74).row, EffectSet::PURE);
+}
+
+#[test]
+fn deferred_cleanup_can_close_a_cycle() {
+    assert_eq!(judged(0x8c).row, EffectSet::DIVERGE);
+    assert_eq!(judged(0x8d).row, EffectSet::PURE);
 }
 
 #[test]

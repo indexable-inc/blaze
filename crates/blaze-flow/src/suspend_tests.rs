@@ -64,6 +64,29 @@ fn a_local_used_after_the_suspension_is_saved() {
     assert!(!got.is_saved(Local(0)), "local _0, the return place, is never saved");
 }
 
+#[test]
+fn activation_after_resume_keeps_the_reservation_until_storage_dead() {
+    let mut b = FlowBuilder::new_in(3, 0, crate::test_alloc());
+    let o = b.origin(false);
+    b.mentions(2, o);
+    let (entry, resume, cancel) = (b.block(), b.block(), b.block());
+    b.start(entry);
+    b.assign(Place(1), Operand::Const, S);
+    let loan = b.borrow(Place(2), BorrowKind::TwoPhase, Place(1), o, S);
+    b.suspend(resume, cancel);
+    b.start(resume);
+    b.stmt(StmtKind::Activate(loan), S);
+    b.stmt(StmtKind::StorageDead(Local(2)), S);
+    b.ret(S);
+    b.start(cancel);
+    b.stmt(StmtKind::StorageDead(Local(2)), S);
+    b.ret(S);
+    let flow = finish(b);
+    let got = saved(&flow, crate::test_alloc()).expect("saved reservation");
+    assert!(got.is_saved(Local(1)));
+    assert!(got.is_saved(Local(2)));
+}
+
 /// `_1 = const; _2 = &_1; StorageDead(_1); suspend; return`.
 ///
 /// The Reference, "Destructors": "Each variable or temporary is associated to a drop scope. When

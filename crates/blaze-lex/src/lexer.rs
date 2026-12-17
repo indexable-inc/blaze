@@ -282,7 +282,7 @@ pub(crate) fn block_comment_end(cpu: Cpu, bytes: &[u8], from: usize) -> (usize, 
                     return (at, true);
                 }
             }
-            _ => {}
+            (Some(_) | None, Some(_) | None) => {}
         }
     }
 }
@@ -393,7 +393,7 @@ impl<'a> Cursor<'a> {
                     }
                     self.pos += c.len_utf8();
                 }
-                _ => return,
+                Some(_) | None => return,
             }
         }
     }
@@ -469,7 +469,7 @@ impl<'a> Cursor<'a> {
         let doc_style = match (self.bytes.get(self.pos), self.bytes.get(self.pos + 1)) {
             (Some(b'!'), _) => Some(DocStyle::Inner),
             (Some(b'/'), next) if next != Some(&b'/') => Some(DocStyle::Outer),
-            _ => None,
+            (Some(_) | None, Some(_) | None) => None,
         };
         self.eat_until(b'\n');
         TokenKind::LineComment { doc_style }
@@ -481,7 +481,7 @@ impl<'a> Cursor<'a> {
         let doc_style = match (self.bytes.get(self.pos), self.bytes.get(self.pos + 1)) {
             (Some(b'!'), _) => Some(DocStyle::Inner),
             (Some(b'*'), next) if !matches!(next, Some(b'*' | b'/')) => Some(DocStyle::Outer),
-            _ => None,
+            (Some(_) | None, Some(_) | None) => None,
         };
         let (end, terminated) = block_comment_end(self.cpu, self.bytes, self.pos);
         self.pos = end;
@@ -504,7 +504,7 @@ impl<'a> Cursor<'a> {
                     }
                     self.pos += c.len_utf8();
                 }
-                _ => break,
+                Some(_) | None => break,
             }
         }
         TokenKind::Whitespace
@@ -517,7 +517,7 @@ impl<'a> Cursor<'a> {
         match self.bytes.get(self.pos) {
             Some(b'#' | b'"' | b'\'') => TokenKind::UnknownPrefix,
             Some(&byte) if byte >= 0x80 && is_emoji(self.first()) => self.invalid_ident(),
-            _ => TokenKind::Ident,
+            Some(_) | None => TokenKind::Ident,
         }
     }
 
@@ -664,7 +664,7 @@ impl<'a> Cursor<'a> {
                 TokenKind::Literal { kind: LiteralKind::Char { terminated: true }, suffix_start: self.pos_within_token() }
             }
             Some(b'#') if !starts_with_number => TokenKind::UnknownPrefixLifetime,
-            _ => TokenKind::Lifetime { starts_with_number },
+            Some(_) | None => TokenKind::Lifetime { starts_with_number },
         }
     }
 
@@ -720,12 +720,12 @@ impl<'a> Cursor<'a> {
                     self.pos += n;
                     n
                 }
-                _ => {
+                Some(_) | None => {
                     self.pos += 1;
                     1
                 }
             },
-            _ => 0,
+            Some(_) | None => 0,
         };
         if self.bytes.get(self.pos) != Some(&b'"') {
             self.bump();
@@ -768,7 +768,8 @@ impl<'a> Cursor<'a> {
     }
 
     fn raw_double_quoted_string_scalar(&mut self) -> Option<u8> {
-        let mut n_start_hashes = 0u32;
+        // Oversized tokens are split only after scanning the full delimiter.
+        let mut n_start_hashes = 0usize;
         while self.first() == '#' {
             n_start_hashes += 1;
             self.bump();

@@ -18,27 +18,53 @@ fn at_clause_end<S: Sink>(p: &Parser<'_, S>) -> bool {
     matches!(p.current(), EOF | T!['{'] | T![;] | T!['}'])
 }
 
+/// Answers for each token in the last angle scan. A comparison such as
+/// `ensures < x < y` can otherwise rescan every later comma-separated predicate.
+#[derive(Default)]
+struct ClauseAngles {
+    base: usize,
+    qualified: Vec<bool>,
+}
+
 /// After a comma, predicate starters take precedence over calls, indexing,
 /// macro invocations and ambiguous infix operators on a clause name.
-fn starts_next_clause<S: Sink>(p: &Parser<'_, S>) -> bool {
+fn starts_next_clause<S: Sink>(p: &Parser<'_, S>, angles: &mut ClauseAngles) -> bool {
     if !at_clause_kw(p, 0) {
         return false;
     }
     // A qualified path starts a predicate, but `ensures < 5` continues one.
     if p.nth(1) == T![<] {
-        let mut depth = 1usize;
+        let open = p.token_index() + 1;
+        if let Some(&qualified) = angles.qualified.get(open - angles.base) {
+            return qualified;
+        }
+        angles.base = open;
+        angles.qualified.clear();
+        angles.qualified.push(false);
+        let mut nested = Vec::new();
         let mut offset = 2usize;
         loop {
             let kind = p.peek_kind(offset);
-            if matches!(kind, EOF | T!['{'] | T!['}'] | T![;]) || (depth == 1 && kind == T![,]) {
+            if matches!(kind, EOF | T!['{'] | T!['}'] | T![;]) {
                 return false;
             }
+            angles.qualified.push(false);
             if kind == T![<] {
-                depth += 1;
+                nested.push(Some(offset - 1));
+            } else if kind == T![,] {
+                // The comma rules out only its innermost opener. Keep its depth
+                // so the corresponding close cannot match an enclosing opener.
+                let Some(inner) = nested.last_mut() else { return false };
+                *inner = None;
             } else if kind == T![>] && !p.nth_at(offset - 1, T![->]) {
-                depth -= 1;
-                if depth == 0 {
-                    return p.nth_at(offset + 1, T![::]);
+                let qualified = p.nth_at(offset + 1, T![::]);
+                match nested.pop() {
+                    Some(Some(index)) => angles.qualified[index] = qualified,
+                    Some(None) => {}
+                    None => {
+                        angles.qualified[0] = qualified;
+                        return qualified;
+                    }
                 }
             }
             offset += 1;
@@ -50,6 +76,24 @@ fn starts_next_clause<S: Sink>(p: &Parser<'_, S>) -> bool {
         EOF | T!['{'] | T![;] | T!['}'] | T![,] | T![.] | T![+] | T![/] | T![%]
             | T![^] | T![|] | T![?] | T![as] | T![=] | T![>]
     ) && !p.nth_at(1, T![!=]) && !p.nth_at(1, T![&&])
+}
+
+#[test]
+fn nested_clause_angles_share_one_scan() {
+    let text = "ensures < x < y, ensures <A, B>::C, ensures <fn() -> T>::OK";
+    let edition = crate::Edition::CURRENT;
+    let input = crate::LexedStr::new(edition, text).to_input(edition);
+    let mut p = Parser::new(&input);
+    let mut angles = ClauseAngles::default();
+    let mut answers = Vec::new();
+    while !p.at(EOF) {
+        if at_clause_kw(&p, 0) {
+            answers.push(starts_next_clause(&p, &mut angles));
+            assert_eq!(angles.base, 1);
+        }
+        p.bump_any();
+    }
+    assert_eq!(answers, [false, false, true]);
 }
 
 /// The clause keyword the parser is at.
@@ -104,33 +148,34 @@ pub(super) fn follows_clause_keyword<S: Sink>(p: &Parser<'_, S>) -> bool {
 }
 
 /// The comma-separated expressions of a clause, up to the next clause or the body.
-fn expr_list<S: Sink>(p: &mut Parser<'_, S>) {
+fn expr_list<S: Sink>(p: &mut Parser<'_, S>, angles: &mut ClauseAngles) {
     if at_clause_end(p) {
         p.error("expected a contract expression");
         return;
     }
     loop {
         expressions::expr_no_struct(p);
-        if !p.eat(T![,]) || at_clause_end(p) || starts_next_clause(p) {
+        if !p.eat(T![,]) || at_clause_end(p) || starts_next_clause(p, angles) {
             break;
         }
     }
 }
 
 /// One clause: its keyword, then its expressions.
-fn clause<S: Sink>(p: &mut Parser<'_, S>, kw: SyntaxKind) {
+fn clause<S: Sink>(p: &mut Parser<'_, S>, kw: SyntaxKind, angles: &mut ClauseAngles) {
     let m = p.start();
     p.bump_remap(kw);
     // Clauses are part of the signature: parsed in full in an outline too.
-    p.in_full(expr_list);
+    p.in_full(|p| expr_list(p, angles));
     m.complete(p, SPEC_CLAUSE);
 }
 
 /// A function's clauses, between its where clause and its body.
 pub(super) fn fn_clauses<S: Sink>(p: &mut Parser<'_, S>) {
+    let mut angles = ClauseAngles::default();
     for kw in [T![requires], T![recommends], T![ensures], T![decreases]] {
         if p.at_contextual_kw(kw) {
-            clause(p, kw);
+            clause(p, kw, &mut angles);
         }
     }
     if at_clause_kw(p, 0) {
@@ -139,7 +184,7 @@ pub(super) fn fn_clauses<S: Sink>(p: &mut Parser<'_, S>) {
         let m = p.start();
         p.error("expected the function's body: clauses come in the order `requires`, `recommends`, `ensures`, `decreases`, each once");
         while let Some(kw) = clause_kw(p) {
-            clause(p, kw);
+            clause(p, kw, &mut angles);
         }
         m.complete(p, ERROR);
     }
@@ -147,6 +192,7 @@ pub(super) fn fn_clauses<S: Sink>(p: &mut Parser<'_, S>) {
 
 /// A loop's clauses, between its head and its body, in any order, as Verus takes them.
 pub(super) fn loop_clauses<S: Sink>(p: &mut Parser<'_, S>) {
+    let mut angles = ClauseAngles::default();
     loop {
         let kw = if p.at_contextual_kw(T![invariant]) {
             T![invariant]
@@ -157,7 +203,7 @@ pub(super) fn loop_clauses<S: Sink>(p: &mut Parser<'_, S>) {
         } else {
             break;
         };
-        clause(p, kw);
+        clause(p, kw, &mut angles);
     }
 }
 

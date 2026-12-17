@@ -224,26 +224,34 @@ pub(crate) fn reparser<S: Sink>(
     first_child: Option<SyntaxKind>,
     parent: Option<SyntaxKind>,
 ) -> Option<fn(&mut Parser<'_, S>)> {
-    let res = match node {
+    let res: fn(&mut Parser<'_, S>) = if node == BLOCK_EXPR {
         // An edit can turn a cleanup block into a constructor of the same name.
-        BLOCK_EXPR if parent == Some(DEFER_EXPR) || parent == Some(ERRDEFER_EXPR) => return None,
-        BLOCK_EXPR => expressions::block_expr,
-        // A record type's list (`#![blaze::records]`) is read from outside it where it is a
-        // generic argument (`types::at_record_type_arg`), so it is never parsed alone.
-        RECORD_FIELD_LIST => match parent? {
-            RECORD_TYPE => return None,
-            _ => items::record_field_list,
-        },
-        RECORD_EXPR_FIELD_LIST => items::record_expr_field_list,
-        VARIANT_LIST => items::variant_list,
-        MATCH_ARM_LIST => items::match_arm_list,
-        USE_TREE_LIST => items::use_tree_list,
-        EXTERN_ITEM_LIST => items::extern_item_list,
-        TOKEN_TREE if first_child? == T!['{'] => items::token_tree,
+        if matches!(parent, Some(DEFER_EXPR | ERRDEFER_EXPR)) {
+            return None;
+        }
+        expressions::block_expr
+    } else if node == RECORD_FIELD_LIST && parent? != RECORD_TYPE {
+        // A record type's list is read from outside it when it is a generic argument.
+        items::record_field_list
+    } else if node == RECORD_EXPR_FIELD_LIST {
+        items::record_expr_field_list
+    } else if node == VARIANT_LIST {
+        items::variant_list
+    } else if node == MATCH_ARM_LIST {
+        items::match_arm_list
+    } else if node == USE_TREE_LIST {
+        items::use_tree_list
+    } else if node == EXTERN_ITEM_LIST {
+        items::extern_item_list
+    } else if node == TOKEN_TREE && first_child? == T!['{'] {
+        items::token_tree
+    } else if node == ASSOC_ITEM_LIST && parent == Some(TRAIT) {
         // Only the impl header tells us if proof items are legal.
-        ASSOC_ITEM_LIST if parent == Some(TRAIT) => items::trait_item_list,
-        ITEM_LIST => items::item_list,
-        _ => return None,
+        items::trait_item_list
+    } else if node == ITEM_LIST {
+        items::item_list
+    } else {
+        return None;
     };
     Some(res)
 }
@@ -286,52 +294,41 @@ fn opt_visibility_inner<S: Sink>(p: &mut Parser<'_, S>, in_tuple_field: bool) ->
         return false;
     }
 
-    match p.nth(1) {
-        // test crate_visibility
-        // pub(crate) struct S;
-        // pub(self) struct S;
-        // pub(super) struct S;
+    // test crate_visibility
+    // pub(crate) struct S;
+    // pub(self) struct S;
+    // pub(super) struct S;
 
-        // test_err crate_visibility_empty_recover
-        // pub() struct S;
+    // test_err crate_visibility_empty_recover
+    // pub() struct S;
 
-        // test pub_parens_typepath
-        // struct B(pub (super::A));
-        // struct B(pub (crate::A,));
-        T![crate] | T![self] | T![super] | T![ident] | T![')']
-            if p.nth(2) != T![:]
-            // If we are in a tuple struct, then the parens following `pub`
-            // might be an tuple field, not part of the visibility. So in that
-            // case we don't want to consume an identifier.
+    // test pub_parens_typepath
+    // struct B(pub (super::A));
+    // struct B(pub (crate::A,));
 
-            // test pub_tuple_field
-            // struct MyStruct(pub (u32, u32));
-            // struct MyStruct(pub (u32));
-            // struct MyStruct(pub ());
-            && !(in_tuple_field && matches!(p.nth(1), T![ident] | T![')'])) =>
-        {
-            let m = p.start();
-            p.bump(T!['(']);
-            paths::vis_path(p);
-            p.expect(T![')']);
-            m.complete(p, VISIBILITY_INNER);
-            return true;
-        }
-        // test crate_visibility_in
-        // pub(in super::A) struct S;
-        // pub(in crate) struct S;
-        T![in] => {
-            let m = p.start();
-            p.bump(T!['(']);
-            p.bump(T![in]);
-            paths::vis_path(p);
-            p.expect(T![')']);
-            m.complete(p, VISIBILITY_INNER);
-            return true;
-        }
-        _ => {}
+    // test pub_tuple_field
+    // struct MyStruct(pub (u32, u32));
+    // struct MyStruct(pub (u32));
+    // struct MyStruct(pub ());
+
+    // test crate_visibility_in
+    // pub(in super::A) struct S;
+    // pub(in crate) struct S;
+    let next = p.nth(1);
+    // In tuple structs the parentheses may instead enclose a field type.
+    let plain = matches!(next, T![crate] | T![self] | T![super] | T![ident] | T![')'])
+        && p.nth(2) != T![:]
+        && !(in_tuple_field && matches!(next, T![ident] | T![')']));
+    if !plain && next != T![in] {
+        return false;
     }
-    false
+    let m = p.start();
+    p.bump(T!['(']);
+    p.eat(T![in]);
+    paths::vis_path(p);
+    p.expect(T![')']);
+    m.complete(p, VISIBILITY_INNER);
+    true
 }
 
 fn opt_rename<S: Sink>(p: &mut Parser<'_, S>) {
@@ -513,9 +510,14 @@ fn error_block<S: Sink>(p: &mut Parser<'_, S>, message: &'static str) {
     assert!(p.at(T!['{']));
     let m = p.start();
     p.error(message);
-    p.bump(T!['{']);
-    expressions::expr_block_contents(p);
-    p.eat(T!['}']);
+    if p.at_contextual_kw(LAZY_BODY) {
+        // The outline token already includes the closing brace.
+        p.bump_lazy(BLOCK_EXPR, 1);
+    } else {
+        p.bump(T!['{']);
+        expressions::expr_block_contents(p);
+        p.eat(T!['}']);
+    }
     m.complete(p, ERROR);
 }
 
@@ -537,19 +539,15 @@ fn error_let_stmt<S: Sink>(p: &mut Parser<'_, S>, message: &'static str) {
 /// (or breaks when the next token is outside its `FIRST` set, which never includes `}`), allowing
 /// enclosing blocks to close cleanly.
 fn depth_limit_error<S: Sink>(p: &mut Parser<'_, S>) {
-    match p.current() {
-        EOF | T!['}'] => {
-            p.error("recursion limit exceeded");
-        }
-        T!['{'] | T!['('] | T!['['] => {
-            let m = p.start();
-            p.error("recursion limit exceeded");
-            items::token_tree(p);
-            m.complete(p, ERROR);
-        }
-        _ => {
-            p.err_and_bump("recursion limit exceeded");
-        }
+    if matches!(p.current(), EOF | T!['}']) {
+        p.error("recursion limit exceeded");
+    } else if matches!(p.current(), T!['{'] | T!['('] | T!['[']) {
+        let m = p.start();
+        p.error("recursion limit exceeded");
+        items::token_tree(p);
+        m.complete(p, ERROR);
+    } else {
+        p.err_and_bump("recursion limit exceeded");
     }
 }
 
@@ -599,9 +597,10 @@ fn delimited<S: Sink>(
         let m = p.start();
         p.error("expected R_CURLY");
         while !p.at(EOF) && !p.at(T!['}']) {
-            match p.current() {
-                T!['{'] | T!['('] | T!['['] => items::token_tree(p),
-                _ => p.bump_any(),
+            if matches!(p.current(), T!['{'] | T!['('] | T!['[']) {
+                items::token_tree(p);
+            } else {
+                p.bump_any();
             }
         }
         m.complete(p, ERROR);

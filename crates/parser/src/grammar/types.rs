@@ -67,12 +67,10 @@ pub(super) fn type_maybe_refined<S: Sink>(p: &mut Parser<'_, S>) {
 
 /// Whether a contextual `pure` token starts a `pure fn(...)` pointer type.
 fn is_fn_ptr_after_pure<S: Sink>(p: &Parser<'_, S>) -> bool {
-    match p.nth(1) {
-        T![fn] => true,
-        T![unsafe] => matches!(p.nth(2), T![fn] | T![extern]),
-        T![extern] => p.nth(2) == T![fn] || (p.nth(2) == STRING && p.nth(3) == T![fn]),
-        _ => false,
-    }
+    p.nth(1) == T![fn]
+        || (p.nth(1) == T![unsafe] && matches!(p.nth(2), T![fn] | T![extern]))
+        || (p.nth(1) == T![extern]
+            && (p.nth(2) == T![fn] || (p.nth(2) == STRING && p.nth(3) == T![fn])))
 }
 
 /// Optional Blaze 2040 effect row (`! {Alloc, Fs, Net, Panic}`, `! {Alloc | E}`, `! {}`, or `! E`)
@@ -138,12 +136,9 @@ fn at_literal_union_member<S: Sink>(p: &Parser<'_, S>) -> bool {
     if !p.union_bar_gate() {
         return false;
     }
-    match p.current() {
-        STRING if !p.at_regex_string() => true,
-        INT_NUMBER | T![true] | T![false] => true,
-        T![-] => p.nth(1) == INT_NUMBER,
-        _ => false,
-    }
+    matches!(p.current(), INT_NUMBER | T![true] | T![false])
+        || (p.at(STRING) && !p.at_regex_string())
+        || (p.at(T![-]) && p.nth(1) == INT_NUMBER)
 }
 
 /// Parses one union member: a literal singleton (`"GET"`, `200`, `-1`, `true`, `false`) under
@@ -205,73 +200,47 @@ fn type_with_bounds_cond<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) -> 
 }
 
 fn type_with_bounds_cond_here<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) -> bool {
-    match p.current() {
-        T!['('] => {
-            paren_or_tuple_type(p);
-            true
-        }
-        T![!] => {
-            never_type(p);
-            true
-        }
-        T![*] => {
-            ptr_type(p);
-            true
-        }
-        T!['['] => {
-            array_or_slice_type(p);
-            true
-        }
-        T![&] => {
-            ref_type(p);
-            true
-        }
-        T![_] => {
-            infer_type(p);
-            true
-        }
-        T![unsafe] if p.nth_at(1, T![<]) => {
-            unsafe_binder_type(p);
-            true
-        }
-        T![fn] | T![unsafe] | T![extern] => fn_ptr_type(p),
-        IDENT if p.at_contextual_kw(T![pure]) && is_fn_ptr_after_pure(p) => fn_ptr_type(p),
-        T![for] => {
-            for_type(p, allow_bounds);
-            true
-        }
-        T![impl] => {
-            impl_trait_type(p);
-            true
-        }
-        T![dyn] => {
-            dyn_trait_type(p);
-            true
-        }
-        // Some path types are not allowed to have bounds (no plus)
-        T![<] => {
-            path_type_bounds(p, allow_bounds);
-            true
-        }
-        T![ident] if !p.current_edition().at_least_2018() && is_dyn_weak(p) => {
-            dyn_trait_type_weak(p);
-            true
-        }
-        _ if paths::is_path_start(p) => {
-            path_or_macro_type(p, allow_bounds);
-            true
-        }
-        LIFETIME_IDENT if p.nth_at(1, T![+]) => {
-            bare_dyn_trait_type(p);
-            true
-        }
-        T!['{'] if p.records_gate() => {
-            p.with_generic_closer(false, record_type);
-            true
-        }
-        T!['{'] => !p.err_recover("expected type, found `{`", TYPE_RECOVERY_SET),
-        _ => !p.err_recover("expected type", TYPE_RECOVERY_SET),
+    let kind = p.current();
+    if kind == T!['('] {
+        paren_or_tuple_type(p);
+    } else if kind == T![!] {
+        never_type(p);
+    } else if kind == T![*] {
+        ptr_type(p);
+    } else if kind == T!['['] {
+        array_or_slice_type(p);
+    } else if kind == T![&] {
+        ref_type(p);
+    } else if kind == T![_] {
+        infer_type(p);
+    } else if kind == T![unsafe] && p.nth_at(1, T![<]) {
+        unsafe_binder_type(p);
+    } else if matches!(kind, T![fn] | T![unsafe] | T![extern])
+        || (kind == IDENT && p.at_contextual_kw(T![pure]) && is_fn_ptr_after_pure(p))
+    {
+        return fn_ptr_type(p);
+    } else if kind == T![for] {
+        for_type(p, allow_bounds);
+    } else if kind == T![impl] {
+        impl_trait_type(p);
+    } else if kind == T![dyn] {
+        dyn_trait_type(p);
+    } else if kind == T![<] {
+        path_type_bounds(p, allow_bounds);
+    } else if kind == IDENT && !p.current_edition().at_least_2018() && is_dyn_weak(p) {
+        dyn_trait_type_weak(p);
+    } else if paths::is_path_start(p) {
+        path_or_macro_type(p, allow_bounds);
+    } else if kind == LIFETIME_IDENT && p.nth_at(1, T![+]) {
+        bare_dyn_trait_type(p);
+    } else if kind == T!['{'] && p.records_gate() {
+        p.with_generic_closer(false, record_type);
+    } else if kind == T!['{'] {
+        return !p.err_recover("expected type, found `{`", TYPE_RECOVERY_SET);
+    } else {
+        return !p.err_recover("expected type", TYPE_RECOVERY_SET);
     }
+    true
 }
 
 /// blaze, under `#![blaze::records]`: `fn open(opts: { create: bool = false, mode: u32 }) {}`
@@ -429,20 +398,19 @@ fn ptr_type<S: Sink>(p: &mut Parser<'_, S>) {
     let m = p.start();
     p.bump(T![*]);
 
-    match p.current() {
-        // test pointer_type_mut
-        // type M = *mut ();
-        // type C = *mut ();
-        T![mut] | T![const] => p.bump_any(),
-        _ => {
-            // test_err pointer_type_no_mutability
-            // type T = *();
-            p.error(
-                "expected mut or const in raw pointer type \
-                 (use `*mut T` or `*const T` as appropriate)",
-            );
-        }
-    };
+    // test pointer_type_mut
+    // type M = *mut ();
+    // type C = *mut ();
+    if matches!(p.current(), T![mut] | T![const]) {
+        p.bump_any();
+    } else {
+        // test_err pointer_type_no_mutability
+        // type T = *();
+        p.error(
+            "expected mut or const in raw pointer type \
+             (use `*mut T` or `*const T` as appropriate)",
+        );
+    }
 
     type_no_bounds(p);
     m.complete(p, PTR_TYPE);
@@ -454,30 +422,23 @@ fn array_or_slice_type<S: Sink>(p: &mut Parser<'_, S>) {
     p.bump(T!['[']);
 
     p.with_unions(true, type_);
-    let kind = match p.current() {
-        // test slice_type
-        // type T = [()];
-        T![']'] => {
-            p.bump(T![']']);
-            SLICE_TYPE
-        }
-
+    // test slice_type
+    // type T = [()];
+    let kind = if p.eat(T![']']) {
+        SLICE_TYPE
+    } else if p.eat(T![;]) {
         // test array_type
         // type T = [(); 92];
-        T![;] => {
-            p.bump(T![;]);
-            let m = p.start();
-            expressions::expr(p);
-            m.complete(p, CONST_ARG);
-            p.expect(T![']']);
-            ARRAY_TYPE
-        }
+        let m = p.start();
+        expressions::expr(p);
+        m.complete(p, CONST_ARG);
+        p.expect(T![']']);
+        ARRAY_TYPE
+    } else {
         // test_err array_type_missing_semi
         // type T = [() 92];
-        _ => {
-            p.error("expected `;` or `]`");
-            SLICE_TYPE
-        }
+        p.error("expected `;` or `]`");
+        SLICE_TYPE
     };
     m.complete(p, kind);
 }
@@ -604,19 +565,13 @@ pub(super) fn for_type<S: Sink>(p: &mut Parser<'_, S>, allow_bounds: bool) {
     assert!(p.at(T![for]));
     let m = p.start();
     for_binder(p);
-    match p.current() {
-        // test_err for_type_unsafe_binder
-        // type A = for<'a> unsafe<'b> &'a &'b ();
-        T![unsafe] if p.nth_at(1, T![<]) => {
-            p.error("expected a function pointer or path");
-        }
-        T![fn] | T![unsafe] | T![extern] => {}
-        IDENT if p.at_contextual_kw(T![pure]) && is_fn_ptr_after_pure(p) => {}
-        // OK: legacy trait object format
-        _ if paths::is_use_path_start(p) => {}
-        _ => {
-            p.error("expected a function pointer or path");
-        }
+    // test_err for_type_unsafe_binder
+    // type A = for<'a> unsafe<'b> &'a &'b ();
+    if (p.at(T![unsafe]) && p.nth_at(1, T![<]))
+        || !(matches!(p.current(), T![fn] | T![unsafe] | T![extern])
+            || paths::is_use_path_start(p))
+    {
+        p.error("expected a function pointer or path");
     }
     type_no_bounds(p);
     let completed = m.complete(p, FOR_TYPE);
@@ -868,30 +823,23 @@ fn const_set_arg<S: Sink>(p: &mut Parser<'_, S>) {
 }
 
 fn const_set_expr<S: Sink>(p: &mut Parser<'_, S>) {
-    match p.current() {
-        T!['['] => {
-            expressions::array_expr(p);
-        }
-        T![const] if p.nth_at(1, T!['{']) => {
-            expressions::const_block(p);
-        }
-        T!['{'] => {
-            expressions::block_expr(p);
-        }
-        T!['('] => {
-            let m = p.start();
-            p.bump(T!['(']);
-            expressions::expr(p);
-            p.expect(T![')']);
-            m.complete(p, PAREN_EXPR);
-        }
-        _ if paths::is_path_start(p) => {
-            let m = p.start();
-            paths::expr_path(p);
-            m.complete(p, PATH_EXPR);
-        }
-        _ => {
-            expressions::expr_no_struct(p);
-        }
+    if p.at(T!['[']) {
+        expressions::array_expr(p);
+    } else if p.at(T![const]) && p.nth_at(1, T!['{']) {
+        expressions::const_block(p);
+    } else if p.at(T!['{']) {
+        expressions::block_expr(p);
+    } else if p.at(T!['(']) {
+        let m = p.start();
+        p.bump(T!['(']);
+        expressions::expr(p);
+        p.expect(T![')']);
+        m.complete(p, PAREN_EXPR);
+    } else if paths::is_path_start(p) {
+        let m = p.start();
+        paths::expr_path(p);
+        m.complete(p, PATH_EXPR);
+    } else {
+        expressions::expr_no_struct(p);
     }
 }

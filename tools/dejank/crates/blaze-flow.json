@@ -65,6 +65,18 @@
         "crates/blaze-flow/src/suspend.rs",
         "crates/blaze-flow/src/view_borrows.rs"
       ]
+    },
+    {
+      "lane": "H215",
+      "severity": "P1",
+      "summary": "Preserve projection restrictions and coroutine reservations",
+      "mechanism": "Accumulate late projection marks and reject shared-deref exemptions on non-dereferences. Save reservation destinations used by activation after suspension and retain implicit storage until StorageDead. Reviewed loan conflicts, drop liveness, iterative graph walks and Stage-0 syntax statically. Regression fixtures added, uncompiled.",
+      "files": [
+        "crates/blaze-flow/src/flow.rs",
+        "crates/blaze-flow/src/place_mark_tests.rs",
+        "crates/blaze-flow/src/suspend.rs",
+        "crates/blaze-flow/src/suspend_tests.rs"
+      ]
     }
   ],
   "open": [],

@@ -90,11 +90,11 @@ const FLAGS: [u8; 256] = {
     let mut table = [0u8; 256];
     let mut b = 0;
     while b < 256 {
-        table[b] = match FIRST[b] {
-            SyntaxKind::IDENT => IDENT_RUN,
-            SyntaxKind::WHITESPACE => SPACE_RUN,
-            _ => 0,
-        };
+        if matches!(FIRST[b], SyntaxKind::IDENT) {
+            table[b] = IDENT_RUN;
+        } else if matches!(FIRST[b], SyntaxKind::WHITESPACE) {
+            table[b] = SPACE_RUN;
+        }
         b += 1;
     }
     table

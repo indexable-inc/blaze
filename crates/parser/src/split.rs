@@ -45,20 +45,20 @@ fn cuts(input: Tokens<'_>, start: usize, target: usize) -> Vec<usize> {
     let mut last = start;
     let mut depth = 0usize;
     for at in start..input.len() {
-        match input.kind(at) {
-            EOF => break,
-            T!['{'] if input.contextual_kind(at) == LAZY_BODY => (),
-            T!['('] | T!['['] | T!['{'] => {
+        let kind = input.kind(at);
+        if kind == EOF {
+            break;
+        }
+        let lazy = kind == T!['{'] && input.contextual_kind(at) == LAZY_BODY;
+        if !lazy {
+            if matches!(kind, T!['('] | T!['['] | T!['{']) {
                 depth += 1;
-                continue;
-            }
-            T![')'] | T![']'] => {
+            } else if matches!(kind, T![')'] | T![']'] | T!['}']) {
                 depth = depth.saturating_sub(1);
+            }
+            if !matches!(kind, T!['}'] | T![;]) {
                 continue;
             }
-            T!['}'] => depth = depth.saturating_sub(1),
-            T![;] => (),
-            _ => continue,
         }
         let next = at + 1;
         if depth == 0 && next - last >= target && next < input.len() {

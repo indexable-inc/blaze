@@ -294,9 +294,10 @@ impl Decls {
                 all.extend(args.iter().map(|&x| import(from, x, into)));
                 let all = into.intern_list(&all).unwrap_or_else(|e| panic!("{:?}'s trait arguments: {e:?}", i.item));
                 let tr = into.intern(PNode::ExTrait(*t, all)).unwrap_or_else(|e| panic!("{:?}'s trait reference: {e:?}", i.item));
-                let Some((theirs, rest)) = slots.split_at_checked(own) else {
+                if own > slots.len() {
                     panic!("{:?}'s trait column {slots:?} is shorter than the trait's {own} lifetimes", i.item)
-                };
+                }
+                let (theirs, rest) = slots.split_at(own);
                 let mut col: vec::Vec<Region> = theirs.to_vec();
                 col.extend_from_slice(&i.self_slots);
                 col.extend_from_slice(rest);

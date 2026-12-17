@@ -89,7 +89,7 @@ impl core::error::Error for OpenError {}
 /// Indexes are the view's own: token 0 is the first of its range, so a nested call's input is
 /// a view whose token `n` is the call's input token `n` ([`Origin::Input`]); [`Tokens::offset`]
 /// is where the view starts in its record.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Tokens<'a> {
     /// The view's words, then every word to the record's end and its pad.
     padded: &'a [u32],
@@ -106,6 +106,17 @@ pub struct Tokens<'a> {
     /// The record's whole groups column.
     groups: &'a [TokenRange],
     offset: usize,
+}
+
+// Even a one-token slice retains the padded suffix and the record's shared tables.
+// Dumping them for each slice makes diagnostics quadratic in the record size.
+impl fmt::Debug for Tokens<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tokens")
+            .field("offset", &self.offset)
+            .field("len", &self.len)
+            .finish()
+    }
 }
 
 impl<'a> Tokens<'a> {

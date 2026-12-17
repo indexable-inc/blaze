@@ -849,6 +849,12 @@ impl_cursor!(SyntaxToken, Token);
 
 impl fmt::Display for SyntaxNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Plain display needs only the source slice, even for unexpanded lazy bodies.
+        // Explicit padding and truncation still apply to each token individually.
+        if f.width().is_none() && f.precision().is_none() {
+            let text = self.text_range().checked_slice(self.0.tree().text()).ok_or(fmt::Error)?;
+            return f.write_str(text);
+        }
         self.preorder_with_tokens()
             .filter_map(|event| match event {
                 WalkEvent::Enter(NodeOrToken::Token(token)) => Some(token),

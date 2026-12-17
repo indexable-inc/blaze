@@ -1273,7 +1273,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let (fn_ty, fn_slots, outer_binder) = found?;
         let Ok(PNode::FnPtr(_, _)) = heads.node(fn_ty) else { return None };
         let Ok(crate::Kids::List(fn_kids)) = heads.kids(fn_ty) else { return None };
-        let (in_kids, rest_kids) = fn_kids.split_at_checked(n_inputs)?;
+        if n_inputs >= fn_kids.len() {
+            return None;
+        }
+        let (in_kids, rest_kids) = fn_kids.split_at(n_inputs);
         let (&out_kid, tail_kids) = rest_kids.split_first()?;
         if !tail_kids.is_empty() {
             return None;
@@ -1287,7 +1290,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         if in_len.checked_add(out_c.len())? != fn_slots.len() {
             return None;
         }
-        let (in_slots, out_slots) = fn_slots.split_at_checked(in_len)?;
+        let (in_slots, out_slots) = fn_slots.split_at(in_len);
         Some((in_slots, in_kids, out_slots, out_kid, outer_binder))
     }
 
@@ -1537,7 +1540,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let mut out_match: Option<(&'b [Region], Option<PTy>)> = None;
         for &bound in self.head_list(preds, e).ok()? {
             let Ok(bc) = heads.count(bound) else { return None };
-            let Some((bslots, after)) = rest.split_at_checked(bc.len()) else { return None };
+            if bc.len() > rest.len() {
+                return None;
+            }
+            let (bslots, after) = rest.split_at(bc.len());
             rest = after;
             let Ok(node) = heads.node(bound) else { continue };
             if let PNode::ExTrait(tr, _) = node {
@@ -2988,11 +2994,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     if idx >= kids.len() {
                         return Ok(None);
                     }
-                    let Some((_, mut rest)) = cur_slots.split_at_checked(own.len()) else { return Ok(None) };
+                    let Some(mut rest) = cur_slots.get(own.len()..) else { return Ok(None) };
                     for k in 0..=idx {
                         let Some(kid) = kids.get(k) else { return Ok(None) };
                         let Ok(kc) = heads.count(kid) else { return Ok(None) };
-                        let Some((kslots, next_rest)) = rest.split_at_checked(kc.len()) else { return Ok(None) };
+                        if kc.len() > rest.len() {
+                            return Ok(None);
+                        }
+                        let (kslots, next_rest) = rest.split_at(kc.len());
                         rest = next_rest;
                         if k == idx {
                             cur = kid;

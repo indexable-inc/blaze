@@ -20,34 +20,29 @@ pub(super) fn union<S: Sink>(p: &mut Parser<'_, S>, m: Marker) {
 fn struct_or_union<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_struct: bool) {
     name_r(p, ITEM_RECOVERY_SET);
     generic_params::opt_generic_param_list(p);
-    match p.current() {
-        T![where] => {
-            generic_params::opt_where_clause(p);
-            match p.current() {
-                T![;] => p.bump(T![;]),
-                T!['{'] => record_field_list(p),
-                _ => {
-                    //FIXME: special case `(` error message
-                    p.error("expected `;` or `{`");
-                }
-            }
+    if p.at(T![where]) {
+        generic_params::opt_where_clause(p);
+        if p.at(T!['{']) {
+            record_field_list(p);
+        } else if !p.eat(T![;]) {
+            p.error("expected `;` or `{`");
         }
-        T!['{'] => record_field_list(p),
+    } else if p.at(T!['{']) {
+        record_field_list(p);
+    } else if is_struct && p.at(T![;]) {
         // test unit_struct
         // struct S;
-        T![;] if is_struct => {
-            p.bump(T![;]);
-        }
+        p.bump(T![;]);
+    } else if is_struct && p.at(T!['(']) {
         // test tuple_struct
         // struct S(String, usize);
-        T!['('] if is_struct => {
-            tuple_field_list(p);
-            // test tuple_struct_where
-            // struct S<T>(T) where T: Clone;
-            generic_params::opt_where_clause(p);
-            p.expect(T![;]);
-        }
-        _ => p.error(if is_struct { "expected `;`, `{`, or `(`" } else { "expected `{`" }),
+        tuple_field_list(p);
+        // test tuple_struct_where
+        // struct S<T>(T) where T: Clone;
+        generic_params::opt_where_clause(p);
+        p.expect(T![;]);
+    } else {
+        p.error(if is_struct { "expected `;`, `{`, or `(`" } else { "expected `{`" });
     }
     m.complete(p, if is_struct { STRUCT } else { UNION });
 }
@@ -100,10 +95,10 @@ pub(crate) fn variant_list<S: Sink>(p: &mut Parser<'_, S>) {
             }
             return;
         }
-        match p.current() {
-            T!['{'] => record_field_list(p),
-            T!['('] => tuple_field_list(p),
-            _ => (),
+        if p.at(T!['{']) {
+            record_field_list(p);
+        } else if p.at(T!['(']) {
+            tuple_field_list(p);
         }
 
         // test variant_discriminant

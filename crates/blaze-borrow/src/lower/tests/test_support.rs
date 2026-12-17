@@ -68,7 +68,9 @@ pub(crate) fn witness_differs<A: Allocator + Copy>(p: &LoweredAsync<A>, w: &Lowe
     }
     let (ps, ws) = match (blaze_flow::saved(pf, alloc), blaze_flow::saved(wf, alloc)) {
         (Ok(a), Ok(b)) => (a, b),
-        _ => return Some(String::from_str_in("the saved analysis past its bound", alloc)),
+        (Err(_), Ok(_)) | (Ok(_), Err(_)) | (Err(_), Err(_)) => {
+            return Some(String::from_str_in("the saved analysis past its bound", alloc));
+        }
     };
     if ps.bits[..] != ws.bits[..] || ps.suspends != ws.suspends {
         return Some(format_in!(alloc, "saved {:?} vs {:?}", &ps.bits[..], &ws.bits[..]));

@@ -132,56 +132,68 @@ pub(super) fn atom_expr<S: Sink>(
         return Some((cm, blocklike));
     }
     let la = p.nth(1);
-    let done = match p.current() {
-        T!['('] => tuple_expr(p),
-        T!['['] => array_expr(p),
-        T![if] => if_expr(p),
-        T![let] => let_expr(p, r),
-        T![_] => {
-            // test destructuring_assignment_wildcard_pat
-            // fn foo() {
-            //     _ = 1;
-            //     Some(_) = None;
-            // }
-            let m = p.start();
-            p.bump(T![_]);
-            m.complete(p, UNDERSCORE_EXPR)
-        }
-        T![loop] => loop_expr(p, None),
-        T![while] => while_expr(p, None),
+    let kind = p.current();
+    let done = if kind == T!['('] {
+        tuple_expr(p)
+    } else if kind == T!['['] {
+        array_expr(p)
+    } else if kind == T![if] {
+        if_expr(p)
+    } else if kind == T![let] {
+        let_expr(p, r)
+    } else if kind == T![_] {
+        // test destructuring_assignment_wildcard_pat
+        // fn foo() {
+        //     _ = 1;
+        //     Some(_) = None;
+        // }
+        let m = p.start();
+        p.bump(T![_]);
+        m.complete(p, UNDERSCORE_EXPR)
+    } else if kind == T![loop] {
+        loop_expr(p, None)
+    } else if kind == T![while] {
+        while_expr(p, None)
+    } else if kind == T![try] {
         // test try_macro_fallback 2015
         // fn foo() { try!(Ok(())); }
-        T![try] => try_block_expr(p, None),
-        T![match] => match_expr(p),
-        T![return] => return_expr(p),
-        T![become] => become_expr(p),
-        T![yield] => yield_expr(p),
-        T![do] if p.nth_at_contextual_kw(1, T![yeet]) => yeet_expr(p),
-        T![continue] => continue_expr(p),
-        T![break] => break_expr(p, r),
-
-        LIFETIME_IDENT if la == T![:] => labeled_expr(p)?,
+        try_block_expr(p, None)
+    } else if kind == T![match] {
+        match_expr(p)
+    } else if kind == T![return] {
+        return_expr(p)
+    } else if kind == T![become] {
+        become_expr(p)
+    } else if kind == T![yield] {
+        yield_expr(p)
+    } else if kind == T![do] && p.nth_at_contextual_kw(1, T![yeet]) {
+        yeet_expr(p)
+    } else if kind == T![continue] {
+        continue_expr(p)
+    } else if kind == T![break] {
+        break_expr(p, r)
+    } else if kind == LIFETIME_IDENT && la == T![:] {
+        labeled_expr(p)?
+    } else if kind == T![const] && la == T![static] && p.nth(2) == T!['{'] {
         // `const static { .. }` (blaze's `#![feature(blaze_comptime)]`): a `const` block whose
         // body is evaluated with no const checking. No Rust program has it: rustc takes
         // `const static` only before a closure's `|`.
-        T![const] if la == T![static] && p.nth(2) == T!['{'] => {
-            let m = p.start();
-            p.bump(T![const]);
-            p.bump(T![static]);
-            stmt_list(p);
-            m.complete(p, BLOCK_EXPR)
-        }
+        let m = p.start();
+        p.bump(T![const]);
+        p.bump(T![static]);
+        stmt_list(p);
+        m.complete(p, BLOCK_EXPR)
+    } else if matches!(kind, T![const] | T![unsafe] | T![async] | T![gen]) && la == T!['{'] {
         // test effect_blocks
         // fn f() { unsafe { } }
         // fn f() { const { } }
         // fn f() { async { } }
         // fn f() { async move { } }
-        T![const] | T![unsafe] | T![async] | T![gen] if la == T!['{'] => {
-            let m = p.start();
-            p.bump_any();
-            stmt_list(p);
-            m.complete(p, BLOCK_EXPR)
-        }
+        let m = p.start();
+        p.bump_any();
+        stmt_list(p);
+        m.complete(p, BLOCK_EXPR)
+    } else if kind == T![async] && la == T![gen] && p.nth(2) == T!['{'] {
         // test gen_blocks 2024
         // pub fn main() {
         //     gen { yield ""; };
@@ -189,69 +201,63 @@ pub(super) fn atom_expr<S: Sink>(
         //     gen move { yield ""; };
         //     async gen move { yield ""; };
         // }
-        T![async] if la == T![gen] && p.nth(2) == T!['{'] => {
-            let m = p.start();
-            p.bump(T![async]);
-            p.eat(T![gen]);
-            stmt_list(p);
-            m.complete(p, BLOCK_EXPR)
-        }
-        T![async] | T![gen] if la == T![move] && p.nth(2) == T!['{'] => {
-            let m = p.start();
-            p.bump_any();
-            p.bump(T![move]);
-            stmt_list(p);
-            m.complete(p, BLOCK_EXPR)
-        }
-        T![async] if la == T![gen] && p.nth(2) == T![move] && p.nth(3) == T!['{'] => {
-            let m = p.start();
-            p.bump(T![async]);
-            p.bump(T![gen]);
-            p.bump(T![move]);
-            stmt_list(p);
-            m.complete(p, BLOCK_EXPR)
-        }
+        let m = p.start();
+        p.bump(T![async]);
+        p.eat(T![gen]);
+        stmt_list(p);
+        m.complete(p, BLOCK_EXPR)
+    } else if matches!(kind, T![async] | T![gen]) && la == T![move] && p.nth(2) == T!['{'] {
+        let m = p.start();
+        p.bump_any();
+        p.bump(T![move]);
+        stmt_list(p);
+        m.complete(p, BLOCK_EXPR)
+    } else if kind == T![async] && la == T![gen] && p.nth(2) == T![move] && p.nth(3) == T!['{'] {
+        let m = p.start();
+        p.bump(T![async]);
+        p.bump(T![gen]);
+        p.bump(T![move]);
+        stmt_list(p);
+        m.complete(p, BLOCK_EXPR)
+    } else if kind == T![.] && la == T!['{'] && p.records_gate() {
         // An explicit record value, including forms that also have a block spelling.
-        T![.] if la == T!['{'] && p.records_gate() => {
-            let m = p.start();
-            p.bump(T![.]);
-            record_expr_field_list(p);
-            m.complete(p, RECORD_EXPR)
-        }
+        let m = p.start();
+        p.bump(T![.]);
+        record_expr_field_list(p);
+        m.complete(p, RECORD_EXPR)
+    } else if kind == T![.] && la == IDENT && p.enum_literals_gate() {
         // An inferred enum variant literal (`edition = "blaze-2026.11"` / `#![blaze::enum_literals]`):
         // `.Variant`, `.Variant(args...)`, `.Variant { fields... }`.
         // Leading `.` followed by an identifier only occurs at the start of an atom; postfix
         // field access (`expr.foo`), tuple indexing (`expr.0`), range operators (`..`, `..=`), and
         // dot-brace records (`.{ .. }`) never reach this arm.
-        T![.] if la == IDENT && p.enum_literals_gate() => inferred_variant_expr(p, r),
+        inferred_variant_expr(p, r)
+    } else if kind == T!['{'] && at_record_value(p) {
         // blaze, under `#![blaze::records]`: `fn f() { open(p, { create: true, .. }); }`
         //
         // A record value: a struct literal's field list with no path before it.
-        T!['{'] if at_record_value(p) => {
-            let m = p.start();
-            record_expr_field_list(p);
-            m.complete(p, RECORD_EXPR)
-        }
-        T!['{'] => {
-            // test for_range_from
-            // fn foo() {
-            //    for x in 0 .. {
-            //        break;
-            //    }
-            // }
-            let m = p.start();
-            stmt_list(p);
-            m.complete(p, BLOCK_EXPR)
-        }
-
-        T![const] | T![static] | T![async] | T![move] | T![|] => closure_expr(p),
-        T![for] if la == T![<] => closure_expr(p),
-        T![for] => for_expr(p, None),
-
-        _ => {
-            p.err_and_bump("expected expression");
-            return None;
-        }
+        let m = p.start();
+        record_expr_field_list(p);
+        m.complete(p, RECORD_EXPR)
+    } else if kind == T!['{'] {
+        // test for_range_from
+        // fn foo() {
+        //    for x in 0 .. {
+        //        break;
+        //    }
+        // }
+        let m = p.start();
+        stmt_list(p);
+        m.complete(p, BLOCK_EXPR)
+    } else if matches!(kind, T![const] | T![static] | T![async] | T![move] | T![|])
+        || (kind == T![for] && la == T![<])
+    {
+        closure_expr(p)
+    } else if kind == T![for] {
+        for_expr(p, None)
+    } else {
+        p.err_and_bump("expected expression");
+        return None;
     };
     let blocklike =
         if BlockLike::is_blocklike(done.kind()) { BlockLike::Block } else { BlockLike::NotBlock };
@@ -695,11 +701,10 @@ pub(in crate::grammar) fn array_expr<S: Sink>(p: &mut Parser<'_, S>) -> Complete
 //     for<'a> move || {};
 // }
 fn closure_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
-    assert!(match p.current() {
-        T![const] | T![static] | T![async] | T![move] | T![|] => true,
-        T![for] => p.nth(1) == T![<],
-        _ => false,
-    });
+    assert!(
+        matches!(p.current(), T![const] | T![static] | T![async] | T![move] | T![|])
+            || (p.at(T![for]) && p.nth(1) == T![<])
+    );
 
     let m = p.start();
 
@@ -803,28 +808,27 @@ fn label<S: Sink>(p: &mut Parser<'_, S>) {
 fn labeled_expr<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
     let m = p.start();
     label(p);
-    Some(match p.current() {
-        T![loop] => loop_expr(p, Some(m)),
-        T![for] => for_expr(p, Some(m)),
-        IDENT if p.at_contextual_kw(T![inline]) && p.nth_at(1, T![for]) => {
-            inline_for_expr(p, Some(m))
-        }
-        T![while] => while_expr(p, Some(m)),
+    Some(if p.at(T![loop]) {
+        loop_expr(p, Some(m))
+    } else if p.at(T![for]) {
+        for_expr(p, Some(m))
+    } else if p.at(IDENT) && p.at_contextual_kw(T![inline]) && p.nth_at(1, T![for]) {
+        inline_for_expr(p, Some(m))
+    } else if p.at(T![while]) {
+        while_expr(p, Some(m))
+    } else if p.at(T!['{']) {
         // test labeled_block
         // fn f() { 'label: {}; }
-        T!['{'] => {
-            stmt_list(p);
-            m.complete(p, BLOCK_EXPR)
-        }
-        _ => {
-            // test_err misplaced_label_err
-            // fn main() {
-            //     'loop: impl
-            // }
-            p.error("expected a loop or block");
-            m.complete(p, ERROR);
-            return None;
-        }
+        stmt_list(p);
+        m.complete(p, BLOCK_EXPR)
+    } else {
+        // test_err misplaced_label_err
+        // fn main() {
+        //     'loop: impl
+        // }
+        p.error("expected a loop or block");
+        m.complete(p, ERROR);
+        return None;
     })
 }
 

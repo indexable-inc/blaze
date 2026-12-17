@@ -56,6 +56,7 @@
   "conclusions": [
     "Reflected Debug formatting in debug.rs is alignment-safe, avoids UnsafeCell/ManuallyDrop UB, bounds recursion to 64 frames, and propagates errors (#3926).",
     "Float/separator parsing, bounded edit distance, radix/padding formatting, and big-int arithmetic are overflow-safe and free of quadratic rescans (#3926).",
-    "H183 static review found no remaining P0 or P1 issues. Infallible writers retain their ASCII and allocation preconditions. No compilation or tests ran."
+    "H183 static review found no remaining P0 or P1 issues. Infallible writers retain their ASCII and allocation preconditions. No compilation or tests ran.",
+    "H215 preserved reflection depth and pretty layout during column measurement and reused measured UTF-8 counts in transparent counting sinks. Static review only."
   ]
 }

@@ -317,47 +317,47 @@ fn atom_pat<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenSet) -> Option<Co
         return builtin_pat(p);
     }
 
-    let m = match p.current() {
-        T![box] => box_pat(p),
-        T![ref] | T![mut] => ident_pat(p, true),
-        T![const] => const_block_pat(p),
-        IDENT => match p.nth(1) {
-            // Checks the token after an IDENT to see if a pattern is a path (Struct { .. }) or macro
-            // (T![x]).
-            T!['('] | T!['{'] | T![!] => path_or_macro_pat(p),
-            T![:] if p.nth_at(1, T![::]) => path_or_macro_pat(p),
-            _ => ident_pat(p, true),
-        },
-
+    let kind = p.current();
+    let m = if kind == T![box] {
+        box_pat(p)
+    } else if matches!(kind, T![ref] | T![mut]) {
+        ident_pat(p, true)
+    } else if kind == T![const] {
+        const_block_pat(p)
+    } else if kind == IDENT
+        && !matches!(p.nth(1), T!['('] | T!['{'] | T![!])
+        && !p.nth_at(1, T![::])
+    {
+        ident_pat(p, true)
+    } else if paths::is_path_start(p) {
         // test type_path_in_pattern
         // fn main() { let <_>::Foo = (); }
-        _ if paths::is_path_start(p) => path_or_macro_pat(p),
-        STRING if p.at_regex_string() => regex_pat(p),
-        _ if is_literal_pat_start(p) => literal_pat(p),
-
-        T![_] => wildcard_pat(p),
-        T![&] => ref_pat(p),
+        path_or_macro_pat(p)
+    } else if kind == STRING && p.at_regex_string() {
+        regex_pat(p)
+    } else if is_literal_pat_start(p) {
+        literal_pat(p)
+    } else if kind == T![_] {
+        wildcard_pat(p)
+    } else if kind == T![&] {
+        ref_pat(p)
+    } else if kind == T!['{'] && p.records_gate() {
         // blaze, under `#![blaze::records]`: `fn f() { let { a, b: x, .. } = r; }`
-        //
-        // A record pattern: a struct pattern's field list with no path before it. No pattern of
-        // Rust's starts with a `{`.
-        T!['{'] if p.records_gate() => {
-            let m = p.start();
-            record_pat_field_list(p);
-            m.complete(p, RECORD_PAT)
-        }
-        // blaze, under `edition = "blaze-2026.11"` / `#![blaze::enum_literals]`:
-        // `.Variant`, `.Variant(a, b)`, `.Variant { x, .. }`.
-        // Leading `..` and `..=` are handled in `pattern_single_r_here` before `atom_pat`.
-        T![.] if p.nth(1) == IDENT && p.enum_literals_gate() => inferred_variant_pat(p),
-        T!['('] => tuple_pat(p),
-        T!['['] => slice_pat(p),
-        T![!] => not_null_pat(p),
-
-        _ => {
-            p.err_recover("expected pattern", recovery_set);
-            return None;
-        }
+        let m = p.start();
+        record_pat_field_list(p);
+        m.complete(p, RECORD_PAT)
+    } else if kind == T![.] && p.nth(1) == IDENT && p.enum_literals_gate() {
+        // Leading `..` and `..=` were handled in `pattern_single_r_here`.
+        inferred_variant_pat(p)
+    } else if kind == T!['('] {
+        tuple_pat(p)
+    } else if kind == T!['['] {
+        slice_pat(p)
+    } else if kind == T![!] {
+        not_null_pat(p)
+    } else {
+        p.err_recover("expected pattern", recovery_set);
+        return None;
     };
 
     Some(m)
@@ -411,42 +411,33 @@ fn inferred_variant_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     let m = p.start();
     p.bump(T![.]);
     name_ref(p);
-    let kind = match p.current() {
-        T!['('] => {
-            tuple_pat_fields(p);
-            TUPLE_STRUCT_PAT
-        }
-        T!['{'] => {
-            record_pat_field_list(p);
-            RECORD_PAT
-        }
-        _ => PATH_PAT,
-    };
-    m.complete(p, kind)
+    finish_path_pat(p, m)
 }
 
 fn path_or_macro_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     assert!(paths::is_path_start(p));
     let m = p.start();
     paths::expr_path(p);
-    let kind = match p.current() {
-        T!['('] => {
-            tuple_pat_fields(p);
-            TUPLE_STRUCT_PAT
-        }
-        T!['{'] => {
-            record_pat_field_list(p);
-            RECORD_PAT
-        }
+    if p.at(T![!]) {
         // test marco_pat
         // fn main() {
         //     let m!(x) = 0;
         // }
-        T![!] => {
-            items::macro_call_after_excl(p);
-            return m.complete(p, MACRO_CALL).precede(p).complete(p, MACRO_PAT);
-        }
-        _ => PATH_PAT,
+        items::macro_call_after_excl(p);
+        return m.complete(p, MACRO_CALL).precede(p).complete(p, MACRO_PAT);
+    }
+    finish_path_pat(p, m)
+}
+
+fn finish_path_pat<S: Sink>(p: &mut Parser<'_, S>, m: Marker) -> CompletedMarker {
+    let kind = if p.at(T!['(']) {
+        tuple_pat_fields(p);
+        TUPLE_STRUCT_PAT
+    } else if p.at(T!['{']) {
+        record_pat_field_list(p);
+        RECORD_PAT
+    } else {
+        PATH_PAT
     };
     m.complete(p, kind)
 }
@@ -473,34 +464,30 @@ fn tuple_pat_fields<S: Sink>(p: &mut Parser<'_, S>) {
 //     let S { #[cfg(any())] x: 1 } = ();
 // }
 fn record_pat_field<S: Sink>(p: &mut Parser<'_, S>) {
-    match p.current() {
-        IDENT | INT_NUMBER if p.nth(1) == T![:] => {
-            name_ref_or_index(p);
-            p.bump(T![:]);
-            // test record_field_pat_leading_or
-            // fn foo() { let R { a: | 1 | 2 } = 0; }
-            pattern_top_guard(p);
-        }
+    let field = matches!(p.current(), IDENT | INT_NUMBER);
+    if field && p.nth(1) == T![:] {
+        name_ref_or_index(p);
+        p.bump(T![:]);
+        // test record_field_pat_leading_or
+        // fn foo() { let R { a: | 1 | 2 } = 0; }
+        pattern_top_guard(p);
+    } else if field && p.nth(1) == T![=] {
         // test_err record_pat_field_eq_recovery
         // fn main() {
         //     let S { field = foo };
         // }
-        IDENT | INT_NUMBER if p.nth(1) == T![=] => {
-            name_ref_or_index(p);
-            p.err_and_bump("expected `:`");
-            pattern(p);
-        }
-        T![box] => {
-            // FIXME: not all box patterns should be allowed
-            box_pat(p);
-        }
-        T![ref] | T![mut] | IDENT => {
-            ident_pat(p, false);
-        }
-        T!['}'] => p.error("expected identifier"),
-        _ => {
-            p.err_and_bump("expected identifier");
-        }
+        name_ref_or_index(p);
+        p.err_and_bump("expected `:`");
+        pattern(p);
+    } else if p.at(T![box]) {
+        // FIXME: not all box patterns should be allowed
+        box_pat(p);
+    } else if matches!(p.current(), T![ref] | T![mut] | IDENT) {
+        ident_pat(p, false);
+    } else if p.at(T!['}']) {
+        p.error("expected identifier");
+    } else {
+        p.err_and_bump("expected identifier");
     }
 }
 
@@ -520,20 +507,16 @@ fn record_pat_field_list<S: Sink>(p: &mut Parser<'_, S>) {
         let m = p.start();
         attributes::outer_attrs(p);
 
-        match p.current() {
-            // A trailing `..` is *not* treated as a REST_PAT.
-            T![.] if p.at(T![..]) => {
-                p.bump(T![..]);
-                m.complete(p, REST_PAT);
-            }
-            T!['{'] => {
-                error_block(p, "expected ident");
-                m.abandon(p);
-            }
-            _ => {
-                record_pat_field(p);
-                m.complete(p, RECORD_PAT_FIELD);
-            }
+        // A trailing `..` is *not* treated as a REST_PAT.
+        if p.at(T![..]) {
+            p.bump(T![..]);
+            m.complete(p, REST_PAT);
+        } else if p.at(T!['{']) {
+            error_block(p, "expected ident");
+            m.abandon(p);
+        } else {
+            record_pat_field(p);
+            m.complete(p, RECORD_PAT_FIELD);
         }
         if !p.at(T!['}']) {
             p.expect(T![,]);

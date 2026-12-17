@@ -111,7 +111,7 @@ fn explicit_record_literals_are_enabled_by_blaze_2026_11() {
         lexed.intersperse_trivia(&output, &mut |step| match step {
             StrStep::Enter { kind: SyntaxKind::RECORD_EXPR } => panic!("record parsed in {edition:?}"),
             StrStep::Error { .. } => error = true,
-            _ => {}
+            StrStep::Enter { .. } | StrStep::Exit | StrStep::Token { .. } => {}
         });
         assert!(error, "{edition:?} must reject the dot-brace opener");
     }

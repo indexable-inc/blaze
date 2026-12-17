@@ -126,23 +126,32 @@ impl Members {
         let after_arrow = core::mem::replace(&mut self.arrow, minus && kind == R_ANGLE);
         let ident = core::mem::replace(&mut self.ident, kind == IDENT);
         let at_member = self.depth == self.member;
-        match kind {
-            L_PAREN => self.open(PAREN),
-            L_BRACK => self.open(BRACKET),
-            R_PAREN => self.close(PAREN),
-            R_BRACK => self.close(BRACKET),
-            L_CURLY => self.open_curly(at_member),
-            R_CURLY => self.close_curly(),
-            LAZY_BODY => match at_member && self.state == State::Fn {
-                true => self.state = State::Start,
-                false => self.off = true,
-            },
-            IDENT if self.state == State::Fn && self.is_clause(&text[range.clone()]) => {
-                self.state = State::Other
+        if kind == L_PAREN {
+            self.open(PAREN);
+        } else if kind == L_BRACK {
+            self.open(BRACKET);
+        } else if kind == R_PAREN {
+            self.close(PAREN);
+        } else if kind == R_BRACK {
+            self.close(BRACKET);
+        } else if kind == L_CURLY {
+            self.open_curly(at_member);
+        } else if kind == R_CURLY {
+            self.close_curly();
+        } else if kind == LAZY_BODY {
+            if at_member && self.state == State::Fn {
+                self.state = State::Start;
+            } else {
+                self.off = true;
             }
-            _ if !at_member => (),
-            SEMICOLON => self.state = State::Start,
-            _ => self.state = self.at_member(kind, &text[range], minus, after_arrow, ident),
+        } else if kind == IDENT && self.state == State::Fn && self.is_clause(&text[range.clone()]) {
+            self.state = State::Other;
+        } else if at_member {
+            self.state = if kind == SEMICOLON {
+                State::Start
+            } else {
+                self.at_member(kind, &text[range], minus, after_arrow, ident)
+            };
         }
     }
 
@@ -166,49 +175,42 @@ impl Members {
         ident: bool,
     ) -> State {
         match self.state {
-            State::Start => match kind {
-                POUND | BANG | OUTER_DOC_COMMENT | INNER_DOC_COMMENT | PUB_KW | CONST_KW
-                | ASYNC_KW | UNSAFE_KW | EXTERN_KW | STRING | SHEBANG | FRONTMATTER => {
+            State::Start => {
+                if matches!(
+                    kind,
+                    POUND | BANG | OUTER_DOC_COMMENT | INNER_DOC_COMMENT | PUB_KW | CONST_KW
+                        | ASYNC_KW | UNSAFE_KW | EXTERN_KW | STRING | SHEBANG | FRONTMATTER
+                ) || (kind == IDENT && matches!(
+                    SyntaxKind::from_contextual_keyword(word, self.edition),
+                    Some(DEFAULT_KW | AUTO_KW | SAFE_KW | PURE_KW | COMPTIME_KW | SPEC_KW | PROOF_KW)
+                )) {
                     State::Start
-                }
-                IDENT
-                    if matches!(
-                        SyntaxKind::from_contextual_keyword(word, self.edition),
-                        Some(
-                            DEFAULT_KW | AUTO_KW | SAFE_KW | PURE_KW | COMPTIME_KW | SPEC_KW
-                            | PROOF_KW
-                        )
-                    ) =>
-                {
-                    State::Start
-                }
-                FN_KW => {
+                } else if kind == FN_KW {
                     self.angles = 0;
                     State::Fn
-                }
-                IMPL_KW | TRAIT_KW if self.member == 0 => {
+                } else if matches!(kind, IMPL_KW | TRAIT_KW) && self.member == 0 {
                     self.angles = 0;
                     State::Container
+                } else {
+                    State::Other
                 }
-                _ => State::Other,
-            },
-            State::Fn | State::Container => match kind {
-                L_ANGLE => {
+            }
+            State::Fn | State::Container => {
+                if kind == L_ANGLE {
                     self.angles += 1;
-                    self.state
-                }
-                // `->`'s `>`.
-                R_ANGLE if minus => self.state,
-                R_ANGLE if self.angles == 0 => State::Other,
-                R_ANGLE => {
+                } else if kind == R_ANGLE && !minus {
+                    // An arrow does not close an angle pair.
+                    if self.angles == 0 {
+                        return State::Other;
+                    }
                     self.angles -= 1;
-                    self.state
+                } else if (kind == EQ && self.state == State::Fn && self.angles == 0)
+                    || (kind == BANG && (ident || (self.state == State::Fn && !after_arrow && self.angles == 0)))
+                {
+                    return State::Other;
                 }
-                EQ if self.state == State::Fn && self.angles == 0 => State::Other,
-                BANG if ident => State::Other,
-                BANG if self.state == State::Fn && !after_arrow && self.angles == 0 => State::Other,
-                _ => self.state,
-            },
+                self.state
+            }
             State::Other => State::Other,
         }
     }
