@@ -95,8 +95,8 @@ fn view(tape: &Tape) -> View {
     // An eye 400 mm out, never straight above or below (the up direction is +z).
     let turn = tape.int_in(0..=359i64, "azimuth") as f64;
     let rise = tape.int_in(-60..=60i64, "elevation") as f64;
-    let (st, ct) = blaze_math::sin_cos(turn.to_radians());
-    let (sr, cr) = blaze_math::sin_cos(rise.to_radians());
+    let (st, ct) = blaze_math::sin_cos(turn * (core::f64::consts::PI / 180.0));
+    let (sr, cr) = blaze_math::sin_cos(rise * (core::f64::consts::PI / 180.0));
     let r = 400.0;
     let eye = [Length::mm(r * cr * ct), Length::mm(r * cr * st), Length::mm(r * sr)];
     let projection = if tape.coin("perspective") {

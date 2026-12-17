@@ -995,7 +995,7 @@ fn gyroid_booleans_and_picture_studio() {
 fn decimate_mesh_reduces_triangles_within_hausdorff_bound() {
     let mut model = Model::new(ModelOpts { alloc: heap(), .. });
     let s = model.graph().sphere(SphereOpts { radius: Length::mm(25.0), .. }).expect("sphere");
-    let (_, part) = model.add(PartOpts { solid: s, name: "ball", .. }).expect("add");
+    let (_, part) = model.add(PartOpts { solid: s, name: "ball" }).expect("add");
     let meshed = mesh_part(
         model.graph_ref(),
         &part,

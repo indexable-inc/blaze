@@ -1039,13 +1039,13 @@ pub(crate) fn spatial_index<'a>(boxes: impl Iterator<Item = Aabb3>, alloc: Alloc
         let span = bounds.hi - bounds.lo;
         let axis = if span.x >= span.y && span.x >= span.z { 0 } else if span.y >= span.z { 1 } else { 2 };
         let mid = nodes.len() / 2;
-        let (left, root, right) = nodes.select_nth_unstable_by(mid, |a, b| {
+        nodes.sort_unstable_by(|a, b| {
             a.bounds.center().to_array()[axis].total_cmp(&b.bounds.center().to_array()[axis])
                 .then(a.index.cmp(&b.index))
         });
-        root.subtree = bounds;
-        build(left);
-        build(right);
+        nodes[mid].subtree = bounds;
+        build(&mut nodes[..mid]);
+        build(&mut nodes[mid + 1..]);
     }
 
     let mut nodes = Vec::new_in(alloc);

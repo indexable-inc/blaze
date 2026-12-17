@@ -1493,13 +1493,13 @@ impl Anchor {
         }
         let split_x = hi.x - lo.x >= hi.y - lo.y;
         let mid = points.len() / 2;
-        let (left, root, right) = points.select_nth_unstable_by(mid, |a, b| {
+        points.sort_unstable_by(|a, b| {
             if split_x { a.point.x.total_cmp(&b.point.x) } else { a.point.y.total_cmp(&b.point.y) }
         });
-        root.lo = lo;
-        root.hi = hi;
-        Self::build(left);
-        Self::build(right);
+        points[mid].lo = lo;
+        points[mid].hi = hi;
+        Self::build(&mut points[..mid]);
+        Self::build(&mut points[mid + 1..]);
     }
 
     /// The minimum dot product over a rectangle occurs at the corner
@@ -1811,9 +1811,9 @@ fn build_nodes(
         };
         let mid = order.len() / 2;
         // The bounds pass resolved every face. Keep a total order and propagate
-        // any lookup failure even though the selection callback cannot return it.
+        // any lookup failure even though the comparator cannot return it.
         let mut failure = None;
-        order.select_nth_unstable_by(mid, |&i, &j| {
+        order.sort_unstable_by(|&i, &j| {
             match (center(i), center(j)) {
                 (Ok(a), Ok(b)) => a.total_cmp(&b).then(i.cmp(&j)),
                 (Err(e), Ok(_)) => { failure = Some(e); core::cmp::Ordering::Less }

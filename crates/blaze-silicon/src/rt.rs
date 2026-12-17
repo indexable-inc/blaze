@@ -92,8 +92,8 @@ fn valid_indices(bytes: &[u8], count: usize, stride: usize, limit: usize) -> boo
         return false;
     }
     bytes.chunks_exact(stride).take(count).all(|record| {
-        let Some(word) = record.last_chunk::<4>() else { return false };
-        usize::try_from(u32::from_ne_bytes(*word)).is_ok_and(|index| index < limit)
+        let [.., a, b, c, d] = record else { return false };
+        usize::try_from(u32::from_ne_bytes([*a, *b, *c, *d])).is_ok_and(|index| index < limit)
     })
 }
 

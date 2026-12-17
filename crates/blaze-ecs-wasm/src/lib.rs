@@ -188,7 +188,7 @@ unsafe impl Allocator for WasmAlloc {
         let st = unsafe { &mut *self.0 };
         // The incoming link is either the class head or the previous node's next.
         let mut link = st.free_lists.get_mut(cls).ok_or(AllocError)?;
-        while !link.is_null() && link.addr() % align != 0 {
+        while !link.is_null() && (*link as usize) % align != 0 {
             // SAFETY: each linked node is initialized, exclusive to this free
             // list, and disjoint from the link that points to it.
             link = unsafe { &mut (**link).next };
@@ -226,7 +226,7 @@ unsafe impl Allocator for WasmAlloc {
         let Some(head_slot) = st.free_lists.get_mut(cls) else { return };
         // Recover the full external WASM block, even if the client returned
         // a pointer reborrowed from a slice shorter than a FreeNode.
-        let node = ptr::with_exposed_provenance_mut::<FreeNode>(ptr.as_ptr().addr());
+        let node = ptr::with_exposed_provenance_mut::<FreeNode>(ptr.as_ptr() as usize);
         // SAFETY: memory_grow supplies external linear memory. The caller
         // relinquished this entire class block, at least 16 bytes in both
         // size and alignment, and no live allocation overlaps it.
@@ -282,8 +282,9 @@ impl Registry {
         // This is an integer token. Odd slot numbers are valid, and no
         // address, alignment or provenance is ever taken from the host.
         if token.is_null() { return None; }
-        let slot = self.slots.as_mut_slice().get_mut(token.addr() & 0xffff)?;
-        if usize::from(slot.generation) != token.addr() >> 16 {
+        let bits = token as usize;
+        let slot = self.slots.as_mut_slice().get_mut(bits & 0xffff)?;
+        if usize::from(slot.generation) != bits >> 16 {
             return None;
         }
         Some(slot)
@@ -296,7 +297,7 @@ impl Registry {
         if let Some(next) = slot.generation.checked_add(1) {
             slot.generation = next;
             slot.next = vacant;
-            self.vacant = Some(token.addr() & 0xffff);
+            self.vacant = Some((token as usize) & 0xffff);
         }
         OwnBox::into_inner(handle).free();
     }

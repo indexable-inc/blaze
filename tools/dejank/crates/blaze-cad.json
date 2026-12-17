@@ -1,7 +1,7 @@
 {
   "crate": "blaze-cad",
   "status": "clean",
-  "wave": 5,
+  "wave": 6,
   "last_pr": 4083,
   "fixed": [
     {
@@ -162,6 +162,7 @@
     "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive.",
     "H230 (#4083) audited bit-for-bit output determinism, cross-crate signature parity, and Stage-0 compatibility; fixed triangle-budget allocation termination and SVG coordinate/subpath-close parsing (source-only audit; build/tests deferred per Horde directive).",
     "H255 (P2) Replace 12 is_none_or calls and one div_ceil in CAD. Use map_or(true, ...) for fidelity and surface selection. Compute section cells with a u64 quotient and remainder flag before applying the one-cell minimum. Reviewed camera_fidelity.rs, fidelity.rs, place.rs, surface.rs.",
-    "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests."
+    "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests.",
+    "H279 Removed the redundant trailing .. from the mesh decimation test's PartOpts in tests.rs. In check.rs, spatial_index sorts nodes by center and index with sort_unstable_by, stores subtree bounds at the median and recurses on the slices excluding it. Static review only. No builds or tests ran."
   ]
 }

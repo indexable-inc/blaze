@@ -665,9 +665,9 @@ pub(crate) fn test_archive_dir() -> Result<ErrorMsg, ErrorMsg> {
     if created.is_null() {
         return Err(ErrorMsg::from_fmt(format_args!("mkdtemp failed with errno={}", last_errno())));
     }
-    let path = CStr::from_bytes_until_nul(&buf)
-        .map_err(|_| ErrorMsg::from_str_trunc("unterminated mkdtemp result"))?
-        .to_str()
+    let end = buf.iter().position(|&byte| byte == 0)
+        .ok_or_else(|| ErrorMsg::from_str_trunc("unterminated mkdtemp result"))?;
+    let path = core::str::from_utf8(&buf[..end])
         .map_err(|_| ErrorMsg::from_str_trunc("invalid UTF-8 in mkdtemp result"))?;
     Ok(ErrorMsg::from_str_trunc(path))
 }

@@ -230,7 +230,9 @@ mod tests {
         let mut dot_rough = 0.0;
         for i in 0..16 {
             let u1 = (i as f64 + 0.5) / 16.0;
-            let u2 = ((i as f64) * 0.6180339887).fract();
+            let x = (i as f64) * 0.6180339887;
+            // The sample index is nonnegative, so floor equals truncation.
+            let u2 = x - x.floor();
             let ls = sample_ggx_vndf(v, n, t, b, 0.05, 0.0, u1, u2);
             let lr = sample_ggx_vndf(v, n, t, b, 0.65, 0.0, u1, u2);
             dot_smooth += ls.dot(mirror);

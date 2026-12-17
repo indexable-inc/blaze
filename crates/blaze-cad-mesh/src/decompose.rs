@@ -247,7 +247,7 @@ impl<'s> SpatialIndex<'s> {
             }
             let mid = ids.len() / 2;
             // All IDs were resolved above against the same immutable view.
-            ids.select_nth_unstable_by(mid, |&i, &j| {
+            ids.sort_unstable_by(|&i, &j| {
                 match (bounds(i), bounds(j)) {
                     (Some(a), Some(b)) => a.centre()[axis].total_cmp(&b.centre()[axis]).then(i.cmp(&j)),
                     (None, Some(_)) => core::cmp::Ordering::Less,
