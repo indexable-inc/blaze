@@ -85,7 +85,10 @@ impl WorkflowMachine {
 
     fn next_req(&self) -> KvRequest {
         let op = ((self.acc ^ (self.step as u64)) % 3) as u8;
-        let key = (self.step as u32).wrapping_mul(17).wrapping_add(3);
+        let key = u32::try_from(self.step)
+            .expect("workflow step fits the key domain")
+            .wrapping_mul(17)
+            .wrapping_add(3);
         let arg = self.acc.rotate_left(7) ^ 0x9e37_79b9_7f4a_7c15;
         KvRequest { op, key, arg }
     }
@@ -121,9 +124,16 @@ impl DurableCodec for WorkflowMachine {
                 bytes[off + 7],
             ])
         };
+        let step = usize::try_from(r(0))
+            .map_err(|_| DurableError::CodecDecode { why: "step exceeds usize" })?;
+        let total_steps = usize::try_from(r(8))
+            .map_err(|_| DurableError::CodecDecode { why: "total_steps exceeds usize" })?;
+        if step > total_steps || u32::try_from(total_steps).is_err() {
+            return Err(DurableError::CodecDecode { why: "invalid workflow step range" });
+        }
         Ok(Self {
-            step: r(0) as usize,
-            total_steps: r(8) as usize,
+            step,
+            total_steps,
             acc: r(16),
             seed: r(24),
         })
@@ -293,6 +303,72 @@ fn capacity_precedes_io_and_zero_steps_captures_initial_state() {
 }
 
 #[test]
+fn an_event_cannot_hide_a_partial_record_from_live_recorders() {
+    let mut live = LiveKvHandler { salt: 1, calls: 0 };
+    let mut journal = DurableJournal::<4, 32>::new(WorkflowMachine::SCHEMA_HASH);
+    let machine = WorkflowMachine::new(1, 3);
+    journal.capture_state(42, &machine).unwrap();
+    journal.append(KvRequest::REQ_SCHEMA_HASH, JournalKind::Request, b"pending").unwrap();
+    journal.append(WorkflowMachine::SCHEMA_HASH, JournalKind::Event, b"event").unwrap();
+    assert!(journal.state_snapshot().is_empty());
+    assert_eq!(journal.suspend_point_id(), 0);
+    let opts = DriveOpts { max_steps: 2 };
+    let err = DriveError::Handler(DurableHandlerError::Durable(
+        DurableError::UnpairedRequest { seq: 0 },
+    ));
+    let mut rec = DurableRecorder::new(&mut live, &mut journal);
+    assert_eq!(drive(&mut rec, &mut (), machine.clone(), opts), Err(err));
+    assert_eq!(drive(&mut rec, &mut (), WorkflowMachine::new(0, 3), opts), Err(err));
+    assert_eq!(
+        drive_and_snapshot(&mut live, &mut (), machine, &mut journal, 43, Some(0), opts),
+        Err(err)
+    );
+    assert_eq!(live.calls, 0);
+    assert_eq!(journal.len(), 2);
+}
+
+#[test]
+fn reused_recorder_rejects_an_empty_run_after_a_failed_submission() {
+    let machine = WorkflowMachine::new(2, 3);
+    let mut script = crate::Script::<KvRequest, KvAnswer, 1>::with_capacity();
+    script.expect_answer(machine.next_req(), KvAnswer { value: 7 });
+    let mut journal = DurableJournal::<4, 32>::new(WorkflowMachine::SCHEMA_HASH);
+    let mut rec = DurableRecorder::new(&mut script, &mut journal);
+    let opts = DriveOpts { max_steps: 2 };
+    assert!(matches!(
+        drive(&mut rec, &mut (), machine, opts),
+        Err(DriveError::Handler(DurableHandlerError::Inner(
+            crate::ScriptError::UnexpectedRequest { step: 1, .. }
+        )))
+    ));
+    assert_eq!(
+        drive(&mut rec, &mut (), WorkflowMachine::new(0, 3), opts),
+        Err(DriveError::Handler(DurableHandlerError::Durable(
+            DurableError::UnpairedRequest { seq: 2 }
+        )))
+    );
+}
+
+#[test]
+fn hibernation_limit_applies_inside_the_replayed_prefix() {
+    let mut live = LiveKvHandler { salt: 1, calls: 0 };
+    let mut journal = DurableJournal::<5, 32>::new(WorkflowMachine::SCHEMA_HASH);
+    journal.append(WorkflowMachine::SCHEMA_HASH, JournalKind::Event, b"event").unwrap();
+    let machine = WorkflowMachine::new(2, 3);
+    let opts = DriveOpts { max_steps: 2 };
+    let mut rec = DurableRecorder::new(&mut live, &mut journal);
+    drive(&mut rec, &mut (), machine.clone(), opts).unwrap();
+    let mut replay = DurableReplayHandler::new(&mut live, &mut journal);
+    replay.set_hibernate_after_total(1);
+    assert_eq!(
+        drive(&mut replay, &mut (), machine, opts),
+        Err(DriveError::Handler(DurableHandlerError::Hibernated { steps_recorded: 1 }))
+    );
+    assert_eq!(replay.replayed_steps(), 1);
+    assert_eq!(live.calls, 2);
+}
+
+#[test]
 fn replay_preserves_stopped_request_and_grace_without_resubmission() {
     struct Stop;
     impl Handler<KvRequest> for Stop {
@@ -381,6 +457,18 @@ fn the_oracle_catches_corrupted_journal_bytes_and_planted_bugs() {
     journal.append(KvRequest::ANS_SCHEMA_HASH, JournalKind::Answer, &[1, 0, 0, 0, 0, 0, 0, 0]).unwrap();
     let mut wire = [0u8; 1024];
     let len = journal.encode_cbor(&mut wire).unwrap();
+    for cut in 0..len {
+        assert!(DurableJournal::<16, 64>::decode_cbor(&wire[..cut]).is_err());
+    }
+    // Hostile magic byte-string length overflows the reader offset on 64-bit
+    // and does not fit usize on narrower targets.
+    let mut oversized = [0xff; 10];
+    oversized[0] = 0x87;
+    oversized[1] = 0x5b;
+    assert!(matches!(
+        DurableJournal::<16, 64>::decode_cbor(&oversized),
+        Err(DurableError::Cbor { .. })
+    ));
 
     // 1. Corrupting a payload byte is caught by SHA-256 integrity check.
     let mut corrupted = wire;

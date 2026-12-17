@@ -84,12 +84,35 @@
         "crates/blaze-machine/src/tests/verified_race.rs",
         "crates/blaze-machine/src/tests/workflow.rs"
       ]
+    },
+    {
+      "lane": "H209",
+      "severity": "P1",
+      "summary": "Deep audit and hardening of all non-race.rs blaze-machine modules across drive, task_frame, lease, durable, buchi, graph, and script",
+      "mechanism": "Prevented premature child-run finalization and validated replay completion on forced cleanup abandonment (lib.rs); replaced frame_id/ring_id exhaustion and slot-accounting panics with typed errors, prevented Debug from touching DMA-busy TaskFrame storage, and added checked TaskFrame borrows and recoverable ticket completion (task_frame.rs, lease.rs); rejected malformed inherited history before live effects, enforced hibernation limits during replay, finalized exhausted cleanup, prevented stale-recorder acceptance after failed submission, and invalidated/preserved checkpoints properly (durable/handler.rs, durable/journal.rs); tightened Buchi lasso witness validation and product-index bounds (buchi.rs), escaped reserved Lean namespace names (graph.rs), and fixed Script overflow/cursor ordering (script.rs); verified zero unsafe blocks, Stage-0 compatibility, finite-enum exhaustiveness, and byte-identical race.rs.",
+      "files": [
+        "crates/blaze-machine/src/buchi.rs",
+        "crates/blaze-machine/src/durable/handler.rs",
+        "crates/blaze-machine/src/durable/journal.rs",
+        "crates/blaze-machine/src/durable/tests.rs",
+        "crates/blaze-machine/src/graph.rs",
+        "crates/blaze-machine/src/lease.rs",
+        "crates/blaze-machine/src/lib.rs",
+        "crates/blaze-machine/src/script.rs",
+        "crates/blaze-machine/src/task_frame.rs",
+        "crates/blaze-machine/src/tests/buchi.rs",
+        "crates/blaze-machine/src/tests/composition.rs",
+        "crates/blaze-machine/src/tests/graph.rs",
+        "crates/blaze-machine/src/tests/lease.rs",
+        "crates/blaze-machine/src/tests/record.rs",
+        "crates/blaze-machine/src/tests/task_frame.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P2",
-      "summary": "race.rs excluded from H52/H83/H122 scope (owned by HC12); sync status to clean after HC12 lands",
+      "summary": "race.rs excluded from H52/H83/H122/H209 scope (owned by HC12); sync status to clean after HC12 lands",
       "files": [
         "crates/blaze-machine/src/race.rs"
       ],
@@ -99,11 +122,11 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Active core sans-IO state machine crate with 14+ workspace consumers. All non-race.rs P0/P1 defects cleared (#3914, #3955) and durable/myhill_nerode/tests decomposed into cohesive submodules (#3971); race.rs strictly untouched for HC12."
+    "notes": "Active core sans-IO state machine crate with 14+ workspace consumers. All non-race.rs P0/P1 defects cleared (#3914, #3955, H209) and durable/myhill_nerode/tests decomposed into cohesive submodules (#3971); race.rs strictly untouched for HC12."
   },
   "conclusions": [
-    "Preserved #![no_std] and #![forbid(unsafe_code)] (zero unsafe blocks outside race.rs); removed let-chains, lint allowances, and finite-enum wildcards across all audited files (#3914, #3971).",
-    "TaskFrame cross-frame DMA completion (P0) and BufferRing cross-ring lease identity (P1) are closed by construction via unique atomic frame_id/ring_id tags while keeping TaskFrame::new const and LeasedBuf <= 12 bytes (#3914).",
-    "durable.rs, myhill_nerode.rs (with independent proof verifier in verify.rs), and tests.rs (41/41 tests) decomposed cleanly in H122 (#3971); crates/blaze-machine/src/race.rs remains strictly untouched for HC12."
+    "Preserved #![no_std] and #![forbid(unsafe_code)] (zero unsafe blocks outside race.rs); removed let-chains, lint allowances, and finite-enum wildcards across all audited files (#3914, #3971, H209).",
+    "TaskFrame cross-frame DMA completion (P0), BufferRing cross-ring lease identity (P1), ID exhaustion/slot-accounting panics, and DMA-busy Debug access are closed by construction while keeping TaskFrame::new const and LeasedBuf <= 12 bytes (#3914, H209).",
+    "durable.rs, myhill_nerode.rs (with independent proof verifier in verify.rs), and tests.rs decomposed cleanly in H122 (#3971), with H209 tightening durable replay/checkpoint/hibernation, Buchi witness validation, Lean keyword escaping, and Script/drive edge cases; crates/blaze-machine/src/race.rs remains strictly untouched for HC12."
   ]
 }

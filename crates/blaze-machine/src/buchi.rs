@@ -40,6 +40,9 @@ use crate::planted::{NoPlant, Planted, Plants};
 
 const NONE_U16: u16 = u16::MAX;
 const PROD_CAP: usize = MAX_GRAPH_STATES * 2;
+// Every worklist enqueues each dense index at most once. Even the largest product
+// index must fit below the sentinel used by parent links.
+const _: () = assert!(PROD_CAP <= 65_535);
 
 /// Fairness assumption ruling out unfair starvation/livelock cycles.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,7 +121,8 @@ impl LassoCounterexample {
     /// every [`FairnessRule`] in `spec`.
     pub fn verify(&self, graph: &MachineGraph<'_>, spec: &LivenessSpec<'_>) -> bool {
         let cycle = self.cycle.as_slice();
-        if cycle.is_empty() {
+        // Matching raw edge IDs alone could certify a cycle through undeclared states.
+        if cycle.is_empty() || validate_inputs(graph, spec, None, true).is_err() {
             return false;
         }
         let prefix = self.prefix.as_slice();
@@ -401,12 +405,22 @@ pub fn verify_buchi_liveness_with_terminals_planted<P: Planted<BuchiPlant>>(
     verify_liveness(graph, spec, Some(terminal_states), plant)
 }
 
-fn verify_liveness<P: Planted<BuchiPlant>>(
+struct LivenessInputs {
+    entry_idx: usize,
+    is_terminal: [bool; MAX_GRAPH_STATES],
+    is_accepting: [bool; MAX_GRAPH_STATES],
+    is_request: [bool; MAX_GRAPH_STATES],
+    weak_fair_escape: [bool; MAX_GRAPH_STATES],
+    accepting_states_count: u16,
+    fairness_rules_count: u16,
+}
+
+fn validate_inputs(
     graph: &MachineGraph<'_>,
     spec: &LivenessSpec<'_>,
     terminal_states: Option<&[StateId]>,
-    plant: P,
-) -> Result<LivenessProof, BuchiError> {
+    use_fairness: bool,
+) -> Result<LivenessInputs, BuchiError> {
     let n = graph.states.len();
     let accepting = spec.accepting_states.len();
     let fairness = spec.fairness.len();
@@ -475,7 +489,6 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
     }
 
     let mut weak_fair_escape = [false; MAX_GRAPH_STATES];
-    let use_fairness = !plant.has(BuchiPlant::IgnoreFairness);
     for rule in spec.fairness {
         match *rule {
             FairnessRule::StrongEdge { from, .. } => {
@@ -493,6 +506,35 @@ fn verify_liveness<P: Planted<BuchiPlant>>(
             }
         }
     }
+
+    Ok(LivenessInputs {
+        entry_idx,
+        is_terminal,
+        is_accepting,
+        is_request,
+        weak_fair_escape,
+        accepting_states_count,
+        fairness_rules_count,
+    })
+}
+
+fn verify_liveness<P: Planted<BuchiPlant>>(
+    graph: &MachineGraph<'_>,
+    spec: &LivenessSpec<'_>,
+    terminal_states: Option<&[StateId]>,
+    plant: P,
+) -> Result<LivenessProof, BuchiError> {
+    let n = graph.states.len();
+    let use_fairness = !plant.has(BuchiPlant::IgnoreFairness);
+    let LivenessInputs {
+        entry_idx,
+        is_terminal,
+        is_accepting,
+        is_request,
+        weak_fair_escape,
+        accepting_states_count,
+        fairness_rules_count,
+    } = validate_inputs(graph, spec, terminal_states, use_fairness)?;
 
     // -----------------------------------------------------------------------
     // Pass 1: 2-phase reachability (`Searching` = 0..n, `Tracking` = n..2n).

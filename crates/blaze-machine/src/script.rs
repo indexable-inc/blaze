@@ -202,6 +202,15 @@ where
 {
     type Error = ScriptError<Req>;
 
+    fn finish_run(&mut self) -> Result<(), Self::Error> {
+        // A script can span runs, so only explicit finish checks the suffix.
+        // Overflow invalidates even runs that never reached perform.
+        if self.overflowed != 0 {
+            return Err(ScriptError::CapacityExceeded { cap: N, dropped: self.overflowed });
+        }
+        Ok(())
+    }
+
     fn perform<Out>(
         &mut self,
         request: Req,
@@ -219,11 +228,12 @@ where
             // here so a failed final match cannot pass finish() or resume replay.
             return Err(ScriptError::Mismatch { step, expected: expect.request, actual: request });
         }
-        self.cursor += 1;
         let perf = match expect.outcome {
             Perform::Answered(ans) => Perform::Answered(ans.into()),
             Perform::Stopped(s) => Perform::Stopped(s),
         };
+        // Conversion can unwind. Commit only once the outcome is ready to deliver.
+        self.cursor += 1;
         Ok(deliver(perf))
     }
 }

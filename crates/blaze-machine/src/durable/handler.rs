@@ -72,7 +72,15 @@ where
     type Error = DurableHandlerError<H::Error>;
 
     fn finish_run(&mut self) -> Result<(), Self::Error> {
-        self.inner.finish_run().map_err(DurableHandlerError::Inner)
+        self.inner.finish_run().map_err(DurableHandlerError::Inner)?;
+        // A machine may terminate without ever calling perform.
+        if self.steps_recorded == 0 {
+            self.journal.validate_prefix::<Req>().map_err(DurableHandlerError::Durable)?;
+        } else {
+            // A later failed submission can leave a request after the last complete step.
+            self.journal.check_tail().map_err(DurableHandlerError::Durable)?;
+        }
+        Ok(())
     }
 
     fn discard(&mut self, request: Req) -> Result<(), Self::Error> {
@@ -84,6 +92,12 @@ where
         request: Req,
         deliver: impl FnOnce(Perform<Req::Answer<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
+        if self.steps_recorded == 0 {
+            if let Err(err) = self.journal.validate_prefix::<Req>() {
+                self.discard(request)?;
+                return Err(DurableHandlerError::Durable(err));
+            }
+        }
         if let Some(limit) = self.hibernate_after {
             if self.steps_recorded >= limit {
                 self.discard(request)?;
@@ -122,6 +136,91 @@ fn decode_stop(bytes: &[u8]) -> Result<Stopped, DurableError> {
     }
 }
 
+impl<const E: usize, const P: usize> DurableJournal<E, P> {
+    fn check_tail(&self) -> Result<(), DurableError> {
+        if let Some(last) = self.entries().last() {
+            if last.kind == JournalKind::Request {
+                return Err(DurableError::UnpairedRequest { seq: last.seq });
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_events<Req: DurableRequest>(&self, cursor: &mut usize) -> Result<(), DurableError> {
+        while let Some(entry) = self.entries().get(*cursor) {
+            if entry.kind != JournalKind::Event {
+                break;
+            }
+            // Old recorders omitted the stopped request. Never skip such
+            // an event and accidentally submit that request again.
+            if entry.schema_hash == stop_schema()
+                || (entry.schema_hash == Req::REQ_SCHEMA_HASH && entry.payload.len() == 13)
+            {
+                return Err(DurableError::ReplayDivergence { seq: entry.seq });
+            }
+            *cursor += 1;
+        }
+        Ok(())
+    }
+
+    fn read_step<Req: DurableRequest>(
+        &self,
+        cursor: &mut usize,
+        request: Option<&Req>,
+    ) -> Result<Option<Perform<Req::OwnedAnswer>>, DurableError> {
+        self.skip_events::<Req>(cursor)?;
+        let Some(req) = self.entries().get(*cursor) else {
+            return Ok(None);
+        };
+        if req.kind != JournalKind::Request {
+            return Err(DurableError::ReplayDivergence { seq: req.seq });
+        }
+        if req.schema_hash != Req::REQ_SCHEMA_HASH {
+            return Err(DurableError::SchemaMismatch {
+                expected: Req::REQ_SCHEMA_HASH,
+                actual: req.schema_hash,
+            });
+        }
+        if let Some(request) = request {
+            let mut buf = [0u8; P];
+            let len = request.encode_request(&mut buf)?;
+            if req.payload.as_slice() != encoded(&buf, len)? {
+                return Err(DurableError::ReplayDivergence { seq: req.seq });
+            }
+        }
+        let missing = DurableError::UnpairedRequest { seq: req.seq };
+        let ans = self.entries().get(*cursor + 1).ok_or(missing)?;
+        let bytes = ans.payload.as_slice();
+        match ans.kind {
+            JournalKind::Request => Err(missing),
+            JournalKind::Event => {
+                if ans.schema_hash != stop_schema() {
+                    return Err(missing);
+                }
+                Ok(Some(Perform::Stopped(decode_stop(bytes)?)))
+            }
+            JournalKind::Answer => {
+                for expected in [Req::ANS_SCHEMA_HASH, Req::OwnedAnswer::SCHEMA_HASH] {
+                    if ans.schema_hash != expected {
+                        return Err(DurableError::SchemaMismatch { expected, actual: ans.schema_hash });
+                    }
+                }
+                Ok(Some(Perform::Answered(Req::OwnedAnswer::decode_durable(bytes)?)))
+            }
+        }
+    }
+
+    // Check an inherited prefix once before extending it without replay. A later
+    // event must never hide an uncertain effect from a resumed recorder.
+    fn validate_prefix<Req: DurableRequest>(&self) -> Result<(), DurableError> {
+        let mut cursor = 0;
+        while self.read_step::<Req>(&mut cursor, None)?.is_some() {
+            cursor += 2;
+        }
+        Ok(())
+    }
+}
+
 fn record_step<H, Req, Out, const E: usize, const P: usize>(
     inner: &mut H,
     journal: &mut DurableJournal<E, P>,
@@ -135,11 +234,7 @@ where
     // Reserve both slots before IO. An uncertain effect (handler or answer
     // codec failure) leaves an unmatched Request, blocking automatic retries.
     let mut begin = || {
-        if let Some(last) = journal.entries().last() {
-            if last.kind == JournalKind::Request {
-                return Err(DurableError::UnpairedRequest { seq: last.seq });
-            }
-        }
+        journal.check_tail()?;
         if E - journal.len() < 2 {
             return Err(DurableError::JournalFull { cap: E });
         }
@@ -232,26 +327,7 @@ impl<'j, 'h, H, Req, Pl: Planted<DurablePlant>, const E: usize, const P: usize>
         }
     }
 
-    fn skip_events(&mut self) -> Result<(), DurableError>
-    where
-        Req: DurableRequest,
-    {
-        while let Some(entry) = self.journal.entries().get(self.cursor) {
-            if entry.kind != JournalKind::Event {
-                break;
-            }
-            // Old recorders omitted the stopped request. Never skip such
-            // an event and accidentally submit that request again.
-            if entry.schema_hash == stop_schema()
-                || (entry.schema_hash == Req::REQ_SCHEMA_HASH && entry.payload.len() == 13)
-            {
-                return Err(DurableError::ReplayDivergence { seq: entry.seq });
-            }
-            self.cursor += 1;
-        }
-        Ok(())
-    }
-
+    /// Count both replayed and live transitions toward the hibernation limit.
     pub fn set_hibernate_after_total(&mut self, total_steps: usize) {
         self.hibernate_after_total = Some(total_steps);
     }
@@ -281,7 +357,7 @@ where
     fn finish_run(&mut self) -> Result<(), Self::Error> {
         // A divergent terminal state still ends the inner handler's run.
         self.inner.finish_run().map_err(DurableHandlerError::Inner)?;
-        self.skip_events().map_err(DurableHandlerError::Durable)?;
+        self.journal.skip_events::<Req>(&mut self.cursor).map_err(DurableHandlerError::Durable)?;
         if let Some(entry) = self.journal.entries().get(self.cursor) {
             return Err(DurableHandlerError::Durable(DurableError::ReplayDivergence {
                 seq: entry.seq,
@@ -299,49 +375,19 @@ where
         request: Req,
         deliver: impl FnOnce(Perform<Req::Answer<'_>>) -> Out,
     ) -> Result<Out, Self::Error> {
-        let replay = (|| {
-            self.skip_events()?;
-            let Some(req) = self.journal.entries().get(self.cursor) else {
-                return Ok(None);
-            };
-            if req.kind != JournalKind::Request {
-                return Err(DurableError::ReplayDivergence { seq: req.seq });
+        let total = self.replayed_steps + self.live_steps;
+        if let Some(limit) = self.hibernate_after_total {
+            if total >= limit {
+                self.discard(request)?;
+                return Err(DurableHandlerError::Hibernated { steps_recorded: total });
             }
-            if !self.plant.has(DurablePlant::IgnoreReplayMismatch) {
-                if req.schema_hash != Req::REQ_SCHEMA_HASH {
-                    return Err(DurableError::SchemaMismatch {
-                        expected: Req::REQ_SCHEMA_HASH,
-                        actual: req.schema_hash,
-                    });
-                }
-                let mut buf = [0u8; P];
-                let len = request.encode_request(&mut buf)?;
-                if req.payload.as_slice() != encoded(&buf, len)? {
-                    return Err(DurableError::ReplayDivergence { seq: req.seq });
-                }
-            }
-            let missing = DurableError::UnpairedRequest { seq: req.seq };
-            let ans = self.journal.entries().get(self.cursor + 1).ok_or(missing)?;
-            let bytes = ans.payload.as_slice();
-            match ans.kind {
-                JournalKind::Request => Err(missing),
-                JournalKind::Event => {
-                    if ans.schema_hash != stop_schema() {
-                        return Err(missing);
-                    }
-                    Ok(Some(Perform::Stopped(decode_stop(bytes)?)))
-                }
-                JournalKind::Answer => {
-                    for expected in [Req::ANS_SCHEMA_HASH, Req::OwnedAnswer::SCHEMA_HASH] {
-                        if ans.schema_hash != expected {
-                            return Err(DurableError::SchemaMismatch { expected, actual: ans.schema_hash });
-                        }
-                    }
-                    Ok(Some(Perform::Answered(Req::OwnedAnswer::decode_durable(bytes)?)))
-                }
-            }
-        })();
-        match replay {
+        }
+        let check = if self.plant.has(DurablePlant::IgnoreReplayMismatch) {
+            None
+        } else {
+            Some(&request)
+        };
+        match self.journal.read_step(&mut self.cursor, check) {
             Err(err) => {
                 self.discard(request)?;
                 return Err(DurableHandlerError::Durable(err));
@@ -361,13 +407,6 @@ where
             Ok(None) => {}
         }
 
-        let total = self.replayed_steps + self.live_steps;
-        if let Some(limit) = self.hibernate_after_total {
-            if total >= limit {
-                self.discard(request)?;
-                return Err(DurableHandlerError::Hibernated { steps_recorded: total });
-            }
-        }
         let hibernate = &mut self.hibernate_after_total;
         let out = record_step(self.inner, self.journal, request, |perf| {
             if matches!(&perf, Perform::Stopped(_)) {
@@ -409,6 +448,8 @@ where
             },
         )));
     }
+    journal.validate_prefix::<M::Req>()
+        .map_err(|e| DriveError::Handler(DurableHandlerError::Durable(e)))?;
     if hibernate_after == Some(0) {
         journal.capture_state(suspend_point_id, &machine)
             .map_err(|e| DriveError::Handler(DurableHandlerError::Durable(e)))?;
@@ -432,6 +473,9 @@ where
                 if let Err(exhausted) = budget.charge(opts) {
                     handler.discard(request)
                         .map_err(|e| DriveError::Handler(DurableHandlerError::Inner(e)))?;
+                    if matches!(&exhausted, DriveError::Stopped(_)) {
+                        break Err(exhausted);
+                    }
                     return Err(exhausted);
                 }
                 let outcome = record_step(handler, journal, request, |perf| match perf {

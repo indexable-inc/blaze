@@ -538,8 +538,8 @@ pub trait Handler<R: Request> {
     /// Driver-level failure (e.g. script mismatch, handle leak on normal exit, watchdog trip).
     type Error;
 
-    /// Reclaim a request that never reached submission because the driver ran
-    /// out of fuel. Do not perform the requested IO or deliver an answer.
+    /// Reclaim a request that never reached submission (including exhaustion
+    /// of normal or cleanup fuel). Do not perform the requested IO or deliver an answer.
     /// Handlers for linear resources must discharge their obligations here,
     /// and wrappers must forward to the owner. Ordinary values need only drop.
     fn discard(&mut self, #[blaze::consumes] request: R) -> Result<(), Self::Error> {
@@ -547,8 +547,9 @@ pub trait Handler<R: Request> {
         Ok(())
     }
 
-    /// Validate the completed run on success, machine failure or explicit
-    /// abandonment. Replay handlers can reject an unconsumed history suffix.
+    /// Validate the completed run on success, machine failure, or abandonment
+    /// (including forced abandonment when cleanup fuel runs out). Replay
+    /// handlers can reject an unconsumed history suffix.
     /// Wrappers must forward this to the underlying handler.
     fn finish_run(&mut self) -> Result<(), Self::Error> {
         Ok(())
@@ -556,6 +557,8 @@ pub trait Handler<R: Request> {
 
     /// Performs `request` and invokes `deliver` with the typed [`Perform`] outcome (letting lent
     /// `&'s [u8]` answers live cleanly on the handler's stack/scratch frame without global alloc).
+    /// On failure the handler owns reclamation of `request`. Complete all fallible work before
+    /// calling `deliver` and return its linear output intact, as it may own the next request.
     fn perform<#[blaze::linear] Out>(
         &mut self,
         #[blaze::consumes] request: R,
@@ -652,10 +655,33 @@ where
     M: Machine<Ctx>,
     H: Handler<M::Req>,
 {
-    let mut turn = machine.start(cx);
+    let terminal = run_sub(&mut *handler, cx, machine, opts);
+    match &terminal {
+        Ok(_) | Err(DriveError::Machine(_) | DriveError::Stopped(_)) => {
+            handler.finish_run().map_err(DriveError::Handler)?;
+        }
+        Err(DriveError::Handler(_) | DriveError::StepBudgetExhausted { .. }) => {}
+    }
+    terminal
+}
+
+/// Run a [`Call`] child with its own step budget on the parent's handler.
+/// Only the outer [`drive`] finalizes the run. The parent may still need to
+/// consume further requests from the same replay history.
+pub fn run_sub<Child, Ctx, H>(
+    #[blaze::consumes] handler: &mut H,
+    cx: &mut Ctx,
+    #[blaze::consumes] child: Child,
+    opts: DriveOpts,
+) -> Result<Child::Out, DriveError<Child::Err, H::Error>>
+where
+    Child: Machine<Ctx>,
+    H: Handler<Child::Req>,
+{
+    let mut turn = child.start(cx);
     let mut budget = DriveBudget::Running { steps: 0 };
 
-    let terminal = loop {
+    loop {
         match turn {
             Turn::Done(out) => break Ok(out),
             Turn::Fail(err) => break Err(DriveError::Machine(err)),
@@ -682,25 +708,7 @@ where
                 };
             }
         }
-    };
-    handler.finish_run().map_err(DriveError::Handler)?;
-    terminal
-}
-
-/// Helper for composing a child [`Machine`] inside a parent [`Machine`] via [`Call`]: runs `child`
-/// to completion over the same `handler` (mapping `child`'s requests into `PReq` with `lift` and
-/// answers back with `lower`) without flattening `child`'s internal state enum into the parent.
-pub fn run_sub<Child, Ctx, H>(
-    handler: &mut H,
-    cx: &mut Ctx,
-    child: Child,
-    opts: DriveOpts,
-) -> Result<Child::Out, DriveError<Child::Err, H::Error>>
-where
-    Child: Machine<Ctx>,
-    H: Handler<Child::Req>,
-{
-    drive(handler, cx, child, opts)
+    }
 }
 
 // ---------------------------------------------------------------------------

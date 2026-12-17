@@ -2,6 +2,18 @@
 
 use super::*;
 
+#[test]
+fn truncated_recording_rejects_even_an_empty_run() {
+    let conn = ConnToken { slot: 0, generation: NonZeroU32::new(1).unwrap() };
+    let mut live = LiveTransportHandler { step: 0, cancel_at_step: None };
+    let mut recorder = RecordHandler::<_, TransportReq, TransportAns, 0>::with_capacity(&mut live);
+    recorder.perform(TransportReq::Close { conn }, |_| ()).unwrap();
+    let mut replay = recorder.into_script();
+    assert_eq!(replay.finish_run(), Err(ScriptError::CapacityExceeded { cap: 0, dropped: 1 }));
+    let mut source = FixedString::<128>::new();
+    assert!(recorder.emit_script_source(&mut source).is_err());
+}
+
 struct LiveTransportHandler {
     step: usize,
     cancel_at_step: Option<usize>,

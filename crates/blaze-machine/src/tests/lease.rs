@@ -2,6 +2,26 @@
 
 use super::*;
 
+#[test]
+fn zero_word_and_partial_word_rings_respect_capacity_on_discard() {
+    with_brand(|brand| {
+        let group = RingGroupId(7);
+        let mut empty = BufferRing::<0>::with_words(group, 0, brand).unwrap();
+        assert_eq!(empty.acquire_for_rx(0).unwrap_err(), LeaseError::RingEmpty);
+        let mut ring = BufferRing::<2>::with_words(group, 65, brand).unwrap();
+        let live: [LeasedBuf<'_>; 65] = core::array::from_fn(|index| {
+            let lease = ring.acquire_for_rx(u32::MAX).unwrap();
+            assert_eq!(usize::from(lease.buf_id().0), index);
+            lease
+        });
+        assert_eq!(ring.acquire_for_rx(1).unwrap_err(), LeaseError::RingEmpty);
+        for lease in live {
+            ring.discard(lease.into_return()).unwrap();
+        }
+        assert_eq!(ring.verify_drained(), Ok(()));
+    });
+}
+
 enum ReturnLeaseMachine<'io> {
     Start(LeasedBuf<'io>),
     Waiting,

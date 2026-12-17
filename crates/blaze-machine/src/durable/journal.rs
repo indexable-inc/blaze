@@ -105,6 +105,7 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
     }
 
     /// Appends one entry with the next strictly monotonic sequence number.
+    /// A new request invalidates the checkpoint before its effect can run.
     pub fn append(
         &mut self,
         schema_hash: SchemaHash,
@@ -128,6 +129,10 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
         }
         let _ = self.entries.push(JournalEntry { seq, schema_hash, kind, payload: buf });
         self.next_seq = next;
+        if kind == JournalKind::Request {
+            self.state_snapshot.clear();
+            self.suspend_point_id = 0;
+        }
         Ok(seq)
     }
 
@@ -171,6 +176,8 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
 
     /// Restores a [`DurableCodec`] machine state directly from this journal's snapshot slot,
     /// verifying `M::SCHEMA_HASH == self.machine_schema`.
+    /// Version 1 cannot distinguish an empty snapshot at ID zero from no snapshot.
+    /// Use a nonzero ID for empty states and check that ID before direct restore.
     pub fn restore_state<M: DurableCodec>(&self) -> Result<M, DurableError> {
         if M::SCHEMA_HASH != self.machine_schema {
             return Err(DurableError::SchemaMismatch {
@@ -257,7 +264,6 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
         let suspend_point_id = r.read_uint()?;
         let snapshot_slice = r.read_bytes()?;
         let mut journal = Self::new(machine_schema);
-        journal.set_snapshot(suspend_point_id, snapshot_slice)?;
 
         let count_u64 = r.read_array()?;
         let count = usize::try_from(count_u64)
@@ -305,6 +311,8 @@ impl<const MAX_ENTRIES: usize, const MAX_PAYLOAD: usize>
                 return Err(DurableError::IntegrityMismatch);
             }
         }
+        // The snapshot belongs to the end of the encoded history.
+        journal.set_snapshot(suspend_point_id, snapshot_slice)?;
         Ok(journal)
     }
 }
