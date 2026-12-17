@@ -664,11 +664,10 @@ fn proof_methods<'a>(
     core::iter::successors(first, move |&child| view.item_next_sibling(child))
         .filter_map(move |child| {
             let Ok(i) = usize::try_from(child) else { return None };
-            let (FnMode::Proof, mut signature) = crate::zir::verification_signature(view, i)? else {
+            let (FnMode::Proof, has_ensures) = crate::zir::verification_signature(view, i)? else {
                 return None;
             };
             let declaration = view.item_body_range.get(i)?.is_empty();
-            let has_ensures = signature.any(|k| k == SyntaxKind::ENSURES_KW);
             if role == ItemKind::Trait {
                 if !declaration || !has_ensures {
                     return None;
@@ -763,15 +762,15 @@ impl PatternDomainCheck {
         let mut dead_arms = crate::scratch_vec::<usize>(alloc);
         let missing_witness = match universe.domain {
             BuiltinDomainKind::IntInterval => {
-                check_intervals(universe.pattern, arm_patterns, parse_int_pat, &mut dead_arms)?
+                check_intervals(universe.pattern, arm_patterns, parse_int_pat, &mut *dead_arms)?
                     .map(DomainWitness::Int)
             }
             BuiltinDomainKind::Semver => {
-                check_intervals(universe.pattern, arm_patterns, parse_semver_pat, &mut dead_arms)?
+                check_intervals(universe.pattern, arm_patterns, parse_semver_pat, &mut *dead_arms)?
                     .map(sem_witness)
             }
             BuiltinDomainKind::Ipv4Cidr => {
-                check_intervals(universe.pattern, arm_patterns, parse_cidr_pat, &mut dead_arms)?
+                check_intervals(universe.pattern, arm_patterns, parse_cidr_pat, &mut *dead_arms)?
                     .map(|addr| DomainWitness::Ipv4(Ipv4Addr::from(addr)))
             }
         };

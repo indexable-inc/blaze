@@ -151,7 +151,7 @@ pub fn signature_header(limit: usize, identifier_len: usize, text_len: u64, main
     if blob_len > u32::MAX - u32::try_from(ALIGNMENT - 1).ok()? {
         return None;
     }
-    let mut header = [0; BLOB_HEADER + DIRECTORY_HEADER];
+    let mut header = [0u8; BLOB_HEADER + DIRECTORY_HEADER];
     let fields = [
         SUPER_BLOB,
         blob_len,

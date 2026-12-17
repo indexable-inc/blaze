@@ -196,7 +196,33 @@ fn try_call(drops: &Cell<u32>, arg: Option<u32>) -> Option<u32> {
     Some(callback(arg?))
 }
 
+struct Batch<'a> {
+    items: [Tracker<'a>; 1],
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        assert_eq!(self.items[0].last, 42);
+    }
+}
+
+fn borrowed_array_field() {
+    let drops = Cell::new(0u32);
+    {
+        let mut batch = Batch { items: [Tracker { drops: &drops, last: 0 }] };
+        for (item, value) in batch.items.iter_mut().zip([42u32]) {
+            item.last = value;
+        }
+        assert_eq!(drops.get(), 0);
+    }
+    assert_eq!(drops.get(), 1);
+}
+
 fn main() {
+    // Dropping a string emits a call to the C allocator in this scope.
+    let free = String::from("owned");
+    assert_eq!(free.len(), 5);
+    borrowed_array_field();
     let skipped = Cell::new(0u32);
     assert_eq!(try_call(&skipped, None), None);
     assert_eq!(skipped.get(), 1u32);

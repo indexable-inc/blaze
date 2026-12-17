@@ -862,7 +862,7 @@ fn spawn_with_attributes(
     }
     let env_ptr: *const c_void = match spec.environment {
         Some(block) => {
-            if !block.ends_with(&[0, 0]) {
+            if !matches!(block, [.., 0, 0]) {
                 return Err(WinError(super::foundation::ERROR_INVALID_PARAMETER));
             }
             block.as_ptr().cast()

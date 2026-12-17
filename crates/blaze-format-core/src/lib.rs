@@ -1025,7 +1025,7 @@ mod check_ctx {
     const MEMO_ENTRIES: usize = 2048;
     const UTF8_RANGES: usize = 64;
     pub(super) const KIND_REL: NonZeroU8 = NonZeroU8::MIN;
-    pub(super) const KIND_SLICE: NonZeroU8 = KIND_REL.saturating_add(1);
+    pub(super) const KIND_SLICE: NonZeroU8 = NonZeroU8::MAX;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct MemoKey {
