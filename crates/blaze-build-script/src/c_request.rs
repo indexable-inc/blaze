@@ -228,7 +228,7 @@ fn rule(error: &RequestError) -> RequestRule {
 pub fn to_spawn(argv_nul: &str, at: &CContext<'_>) -> Result<SpawnRequest, CRequestError> using alloc: Alloc<'_> {
     u32::try_from(argv_nul.len()).map_err(|_| CRequestError::TooLong)?;
     let mut start = 0usize;
-    let mut argument_count = 0;
+    let mut argument_count = 0usize;
     let mut program: Option<(ArgAt, &str)> = None;
     let sysroot = at.sysroot.path();
     if !(under(at.cwd, at.seen.mount()) || under(at.cwd, OUT) || under(at.cwd, sysroot))
@@ -239,8 +239,13 @@ pub fn to_spawn(argv_nul: &str, at: &CContext<'_>) -> Result<SpawnRequest, CRequ
         return Err(CRequestError::Request(RequestRule::Path));
     }
     for (index, text) in argv_nul.split('\0').enumerate() {
-        let place = ArgAt { index: index as u32, start: start as u32, end: (start + text.len()) as u32 };
-        start += text.len() + 1;
+        let end = start + text.len();
+        let place = ArgAt {
+            index: u32::try_from(index).map_err(|_| CRequestError::TooLong)?,
+            start: u32::try_from(start).map_err(|_| CRequestError::TooLong)?,
+            end: u32::try_from(end).map_err(|_| CRequestError::TooLong)?,
+        };
+        start = end + 1;
         if index == 0 {
             if text.is_empty() {
                 return Err(CRequestError::Empty);
@@ -280,11 +285,13 @@ pub fn to_spawn(argv_nul: &str, at: &CContext<'_>) -> Result<SpawnRequest, CRequ
     } else {
         at.tools.iter().find(|tool| tool.name.as_str() == name).ok_or(CRequestError::ToolNotPinned { program: place })?
     };
-    let mut tools = Vec::with_capacity(at.tools.len());
+    // Bound speculative allocation while retaining all validated entries.
+    const INITIAL_ENTRIES: usize = 1024;
+    let mut tools = Vec::with_capacity(at.tools.len().min(INITIAL_ENTRIES));
     for tool in at.tools {
         tools.push(own_tool(tool));
     }
-    let mut args = Vec::with_capacity(argument_count);
+    let mut args = Vec::with_capacity(argument_count.min(INITIAL_ENTRIES));
     for arg in argv_nul.split('\0').skip(1) {
         args.push(String::from_str(arg));
     }
@@ -293,7 +300,7 @@ pub fn to_spawn(argv_nul: &str, at: &CContext<'_>) -> Result<SpawnRequest, CRequ
     reads.push(own_input(&at.sysroot));
     let mut writes = Vec::with_capacity(1);
     writes.push(String::from_str(OUT));
-    let mut present = Vec::with_capacity(at.out_present.len());
+    let mut present = Vec::with_capacity(at.out_present.len().min(INITIAL_ENTRIES));
     for &(path, digest) in at.out_present {
         present.push((String::from_str(path), digest));
     }

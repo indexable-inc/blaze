@@ -418,6 +418,7 @@ impl ConfigType for IgnoreList {
 
     fn to_toml<'a>(&self, alloc: Alloc<'a>) -> Result<Value<Alloc<'a>>, NoTomlForm> {
         let paths: Vec<&str> = self
+            .sorted_paths()
             .into_iter()
             .map(|path| {
                 path.to_str()

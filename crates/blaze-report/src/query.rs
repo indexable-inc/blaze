@@ -31,7 +31,7 @@ pub struct Group<'s, 'a> {
 impl Group<'_, '_> {
     /// How many subjects it holds: a subject found twice (a body held by two units) once.
     pub fn count(&self) -> usize {
-        self.findings.chunk_by(|a, b| a.subject == b.subject).count()
+        crate::adjacent_runs(self.findings, |a, b| a.subject == b.subject).count()
     }
 
     /// Its line of the default view, by [`GROUP_RULE`]'s words: "2 bodies not checked because
@@ -55,7 +55,7 @@ impl Group<'_, '_> {
             2 => out.write_str(of),
             _ => {
                 let mut named = 0usize;
-                for one in findings.chunk_by(|a, b| a.subject == b.subject).filter_map(|run| run.first()).take(SHOWN) {
+                for one in crate::adjacent_runs(findings, |a, b| a.subject == b.subject).filter_map(|run| run.first()).take(SHOWN) {
                     if named > 0 {
                         out.write_str(", ")?;
                     }
@@ -74,7 +74,7 @@ impl Group<'_, '_> {
 
 /// The groups of a sorted slice ([`sort`]), in order: every finding with a cause, a group a key.
 pub fn groups<'s, 'a>(findings: &'s [Finding<'a>]) -> impl Iterator<Item = Group<'s, 'a>> {
-    findings.chunk_by(|a, b| a.key() == b.key()).filter_map(|run| {
+    crate::adjacent_runs(findings, |a, b| a.key() == b.key()).filter_map(|run| {
         Some(Group { key: run.first()?.key()?, findings: run })
     })
 }

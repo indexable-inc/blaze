@@ -231,7 +231,7 @@ impl<'a> Reader<'a> {
 
     #[inline]
     pub fn i8(&mut self) -> Result<i8, Error> {
-        self.u8().map(|byte| byte as i8)
+        self.u8().map(|byte| i8::from_ne_bytes([byte]))
     }
 
     #[inline]
@@ -437,6 +437,15 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Why a cursor write failed. The buffer is unchanged on error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PutError {
+    Length { len: usize },
+    EmbeddedNul { at: usize },
+    Padding { len: usize, multiple: usize },
+    Patch { at: usize, width: usize },
+}
+
 /// Appends little-endian fields: what a [`Reader`] reads, written.
 pub trait Put {
     fn put_u8(&mut self, value: u8);
@@ -454,21 +463,33 @@ pub trait Put {
     fn put_sleb(&mut self, value: i64);
     /// `bytes` as they are, no length.
     fn put_bytes(&mut self, bytes: &[u8]);
-    /// A `u32` length, then `bytes`. Panics past `u32::MAX` bytes: the format can't say so.
-    fn put_bytes_u32(&mut self, bytes: &[u8]);
+    /// A `u32` length, then `bytes`. Leaves the output unchanged past `u32::MAX` bytes.
+    fn put_bytes_u32(&mut self, bytes: &[u8]) -> Result<(), PutError> {
+        let len = u32::try_from(bytes.len()).map_err(|_| PutError::Length { len: bytes.len() })?;
+        self.put_u32(len);
+        self.put_bytes(bytes);
+        Ok(())
+    }
     /// A `u64` length, then `bytes`.
     fn put_bytes_u64(&mut self, bytes: &[u8]);
     /// An unsigned LEB128 length, then `bytes`.
     fn put_bytes_uleb(&mut self, bytes: &[u8]);
-    /// `bytes`, then a NUL. Panics when `bytes` holds one: [`Reader::cstr`] would stop there.
-    fn put_cstr(&mut self, bytes: &[u8]);
+    /// `bytes`, then a NUL. Leaves the output unchanged for an embedded NUL.
+    fn put_cstr(&mut self, bytes: &[u8]) -> Result<(), PutError> {
+        if let Some(at) = bytes.iter().position(|&byte| byte == 0) {
+            return Err(PutError::EmbeddedNul { at });
+        }
+        self.put_bytes(bytes);
+        self.put_u8(0);
+        Ok(())
+    }
     /// Zeros up to the next multiple of `multiple` bytes (not 0) of what is written.
-    fn pad_to(&mut self, multiple: usize);
+    fn pad_to(&mut self, multiple: usize) -> Result<(), PutError>;
     /// Writes `value` over the 4 bytes at `at`, written before: a length or an offset known
-    /// only once what follows it is. Panics past the end.
-    fn patch_u32(&mut self, at: usize, value: u32);
+    /// only once what follows it is. Leaves the output unchanged past the end.
+    fn patch_u32(&mut self, at: usize, value: u32) -> Result<(), PutError>;
     /// [`Put::patch_u32`] of 8 bytes.
-    fn patch_u64(&mut self, at: usize, value: u64);
+    fn patch_u64(&mut self, at: usize, value: u64) -> Result<(), PutError>;
 }
 
 /// [`Put`] for blaze's own `blaze_own::Vec<u8, A>`, the buffer in the caller's allocator that
@@ -501,7 +522,7 @@ impl<A: Allocator> Put for blaze_own::Vec<u8, A> {
 
     #[inline]
     fn put_i8(&mut self, value: i8) {
-        self.push(value as u8);
+        self.extend_from_slice(&value.to_ne_bytes());
     }
 
     #[inline]
@@ -535,16 +556,6 @@ impl<A: Allocator> Put for blaze_own::Vec<u8, A> {
     }
 
     #[inline]
-    fn put_bytes_u32(&mut self, bytes: &[u8]) {
-        let len = u32::try_from(bytes.len());
-        assert!(len.is_ok(), "at most u32::MAX bytes behind a u32 length");
-        if let Ok(len) = len {
-            self.put_u32(len);
-            self.extend_from_slice(bytes);
-        }
-    }
-
-    #[inline]
     fn put_bytes_u64(&mut self, bytes: &[u8]) {
         self.put_u64(crate::derive_record::usize_to_u64(bytes.len()));
         self.extend_from_slice(bytes);
@@ -557,33 +568,31 @@ impl<A: Allocator> Put for blaze_own::Vec<u8, A> {
     }
 
     #[inline]
-    fn put_cstr(&mut self, bytes: &[u8]) {
-        assert!(!bytes.contains(&0), "a C string holding a NUL");
-        self.extend_from_slice(bytes);
-        self.push(0);
+    fn pad_to(&mut self, multiple: usize) -> Result<(), PutError> {
+        let len = self.len();
+        let error = PutError::Padding { len, multiple };
+        let end = crate::writer::padded_len(len, multiple).ok_or(error)?;
+        self.try_reserve(end - len).map_err(|_| error)?;
+        self.resize(end, 0);
+        Ok(())
     }
 
     #[inline]
-    fn pad_to(&mut self, multiple: usize) {
-        self.resize(crate::writer::padded_len(self.len(), multiple), 0);
-    }
-
-    #[inline]
-    fn patch_u32(&mut self, at: usize, value: u32) {
+    fn patch_u32(&mut self, at: usize, value: u32) -> Result<(), PutError> {
         let dst = at.checked_add(4).and_then(|end| self.as_mut_slice().get_mut(at..end));
-        assert!(dst.is_some(), "patch_u32 out of bounds");
-        if let Some(slot) = dst {
-            slot.copy_from_slice(&value.to_le_bytes());
-        }
+        let bytes = value.to_le_bytes();
+        let slot = dst.ok_or(PutError::Patch { at, width: bytes.len() })?;
+        slot.copy_from_slice(&bytes);
+        Ok(())
     }
 
     #[inline]
-    fn patch_u64(&mut self, at: usize, value: u64) {
+    fn patch_u64(&mut self, at: usize, value: u64) -> Result<(), PutError> {
         let dst = at.checked_add(8).and_then(|end| self.as_mut_slice().get_mut(at..end));
-        assert!(dst.is_some(), "patch_u64 out of bounds");
-        if let Some(slot) = dst {
-            slot.copy_from_slice(&value.to_le_bytes());
-        }
+        let bytes = value.to_le_bytes();
+        let slot = dst.ok_or(PutError::Patch { at, width: bytes.len() })?;
+        slot.copy_from_slice(&bytes);
+        Ok(())
     }
 }
 
@@ -618,7 +627,7 @@ impl Put for alloc::vec::Vec<u8> {
 
     #[inline]
     fn put_i8(&mut self, value: i8) {
-        self.push(value as u8);
+        self.extend_from_slice(&value.to_ne_bytes());
     }
 
     #[inline]
@@ -652,16 +661,6 @@ impl Put for alloc::vec::Vec<u8> {
     }
 
     #[inline]
-    fn put_bytes_u32(&mut self, bytes: &[u8]) {
-        let len = u32::try_from(bytes.len());
-        assert!(len.is_ok(), "at most u32::MAX bytes behind a u32 length");
-        if let Ok(len) = len {
-            self.put_u32(len);
-            self.extend_from_slice(bytes);
-        }
-    }
-
-    #[inline]
     fn put_bytes_u64(&mut self, bytes: &[u8]) {
         self.put_u64(crate::derive_record::usize_to_u64(bytes.len()));
         self.extend_from_slice(bytes);
@@ -674,32 +673,30 @@ impl Put for alloc::vec::Vec<u8> {
     }
 
     #[inline]
-    fn put_cstr(&mut self, bytes: &[u8]) {
-        assert!(!bytes.contains(&0), "a C string holding a NUL");
-        self.extend_from_slice(bytes);
-        self.push(0);
+    fn pad_to(&mut self, multiple: usize) -> Result<(), PutError> {
+        let len = self.len();
+        let error = PutError::Padding { len, multiple };
+        let end = crate::writer::padded_len(len, multiple).ok_or(error)?;
+        self.try_reserve(end - len).map_err(|_| error)?;
+        self.resize(end, 0);
+        Ok(())
     }
 
     #[inline]
-    fn pad_to(&mut self, multiple: usize) {
-        self.resize(crate::writer::padded_len(self.len(), multiple), 0);
-    }
-
-    #[inline]
-    fn patch_u32(&mut self, at: usize, value: u32) {
+    fn patch_u32(&mut self, at: usize, value: u32) -> Result<(), PutError> {
         let dst = at.checked_add(4).and_then(|end| self.as_mut_slice().get_mut(at..end));
-        assert!(dst.is_some(), "patch_u32 out of bounds");
-        if let Some(slot) = dst {
-            slot.copy_from_slice(&value.to_le_bytes());
-        }
+        let bytes = value.to_le_bytes();
+        let slot = dst.ok_or(PutError::Patch { at, width: bytes.len() })?;
+        slot.copy_from_slice(&bytes);
+        Ok(())
     }
 
     #[inline]
-    fn patch_u64(&mut self, at: usize, value: u64) {
+    fn patch_u64(&mut self, at: usize, value: u64) -> Result<(), PutError> {
         let dst = at.checked_add(8).and_then(|end| self.as_mut_slice().get_mut(at..end));
-        assert!(dst.is_some(), "patch_u64 out of bounds");
-        if let Some(slot) = dst {
-            slot.copy_from_slice(&value.to_le_bytes());
-        }
+        let bytes = value.to_le_bytes();
+        let slot = dst.ok_or(PutError::Patch { at, width: bytes.len() })?;
+        slot.copy_from_slice(&bytes);
+        Ok(())
     }
 }

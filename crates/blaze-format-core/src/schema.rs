@@ -66,31 +66,20 @@ pub const fn schema_hash_of<T: 'static>() -> SchemaHash {
 /// Computes an 8-byte record tag combining a 4-byte `prefix` with the first 4 bytes of
 /// [`schema_hash_of::<T>()`].
 pub const fn schema_tag_of<T: 'static>(prefix: [u8; 4]) -> [u8; 8] {
-    let digest = schema_hash_of::<T>().0.0;
-    [
-        prefix[0],
-        prefix[1],
-        prefix[2],
-        prefix[3],
-        digest[0],
-        digest[1],
-        digest[2],
-        digest[3],
-    ]
+    let [a, b, c, d] = prefix;
+    let [e, f, g, h, ..] = schema_hash_of::<T>().0.0;
+    [a, b, c, d, e, f, g, h]
 }
 
 const IV: [u32; 8] = [
     0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
 ];
-const PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
 const CHUNK_START: u32 = 1;
 const CHUNK_END: u32 = 2;
 const PARENT: u32 = 4;
 const ROOT: u32 = 8;
 const DERIVE_KEY_CONTEXT: u32 = 32;
 const DERIVE_KEY_MATERIAL: u32 = 64;
-const BLOCK: usize = 64;
-const CHUNK: usize = 1024;
 
 #[derive(Clone, Copy)]
 enum Input<'a> {
@@ -99,77 +88,63 @@ enum Input<'a> {
     Parts(&'a [Part<'a>]),
 }
 
-const fn part_len(part: &Part<'_>) -> usize {
-    8 + match part {
-        Part::Str(it) => it.len(),
-        Part::U64(_) => 8,
-        Part::Schema(_) => 32,
-    }
-}
-
-const fn part_byte(part: &Part<'_>, at: usize) -> u8 {
-    if at < 8 {
-        return ((part_len(part) - 8) as u64).to_le_bytes()[at];
-    }
-    let at = at - 8;
-    match part {
-        Part::Str(it) => it.as_bytes()[at],
-        Part::U64(it) => it.to_le_bytes()[at],
-        Part::Schema(it) => it.0.0[at],
-    }
-}
-
-impl Input<'_> {
-    const fn len(&self) -> usize {
-        match self {
-            Input::Bytes(it) => it.len(),
-            Input::Parts(parts) => {
-                let (mut len, mut i) = (0, 0);
-                while i < parts.len() {
-                    len += part_len(&parts[i]);
-                    i += 1;
-                }
-                len
-            }
-        }
-    }
-}
-
-/// Reads an [`Input`] front to back, which is all BLAKE3 needs.
+/// Stream framed parts without summing their lengths into a machine word.
+/// A numeric part fits together with its length prefix in the pending word.
 struct Reader<'a> {
-    input: Input<'a>,
-    part: usize,
-    at: usize,
+    parts: &'a [Part<'a>],
+    bytes: &'a [u8],
+    pending: u128,
+    remaining: u8,
+    index: u64,
 }
 
-impl Reader<'_> {
-    const fn next(&mut self) -> u8 {
-        match self.input {
-            Input::Bytes(it) => {
-                self.at += 1;
-                it[self.at - 1]
+impl<'a> Reader<'a> {
+    const fn has_more(&self) -> bool {
+        self.remaining != 0 || !self.bytes.is_empty() || !self.parts.is_empty()
+    }
+
+    const fn next(&mut self) -> Option<u8> {
+        if self.remaining == 0 {
+            if let Some((&byte, rest)) = self.bytes.split_first() {
+                self.bytes = rest;
+                return Some(byte);
             }
-            Input::Parts(parts) => {
-                while self.at == part_len(&parts[self.part]) {
-                    self.part += 1;
-                    self.at = 0;
+            let Some((part, rest)) = self.parts.split_first() else {
+                return None;
+            };
+            self.parts = rest;
+            self.remaining = 8;
+            match part {
+                Part::Str(text) => {
+                    self.bytes = text.as_bytes();
+                    self.pending = text.len() as u128;
                 }
-                self.at += 1;
-                part_byte(&parts[self.part], self.at - 1)
+                Part::Schema(schema) => {
+                    self.bytes = &schema.0.0;
+                    self.pending = 32;
+                }
+                Part::U64(value) => {
+                    self.remaining = 16;
+                    self.pending = 8 | ((*value as u128) << 64);
+                }
             }
         }
+        let [low, ..] = self.pending.to_le_bytes();
+        self.pending >>= 8;
+        self.remaining -= 1;
+        Some(low)
     }
 }
 
-const fn g(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) {
-    state[a] = state[a].wrapping_add(state[b]).wrapping_add(x);
-    state[d] = (state[d] ^ state[a]).rotate_right(16);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_right(12);
-    state[a] = state[a].wrapping_add(state[b]).wrapping_add(y);
-    state[d] = (state[d] ^ state[a]).rotate_right(8);
-    state[c] = state[c].wrapping_add(state[d]);
-    state[b] = (state[b] ^ state[c]).rotate_right(7);
+const fn g(a: &mut u32, b: &mut u32, c: &mut u32, d: &mut u32, x: u32, y: u32) {
+    *a = (*a).wrapping_add(*b).wrapping_add(x);
+    *d = (*d ^ *a).rotate_right(16);
+    *c = (*c).wrapping_add(*d);
+    *b = (*b ^ *c).rotate_right(12);
+    *a = (*a).wrapping_add(*b).wrapping_add(y);
+    *d = (*d ^ *a).rotate_right(8);
+    *c = (*c).wrapping_add(*d);
+    *b = (*b ^ *c).rotate_right(7);
 }
 
 const fn compress(
@@ -178,56 +153,33 @@ const fn compress(
     counter: u64,
     len: u32,
     flags: u32,
-) -> [u32; 16] {
+) -> [u32; 8] {
+    let [v0, v1, v2, v3, v4, v5, v6, v7] = *cv;
+    let [i0, i1, i2, i3, ..] = IV;
+    let [a, b, c, d, e, f, g0, h] = counter.to_le_bytes();
     let mut state = [
-        cv[0],
-        cv[1],
-        cv[2],
-        cv[3],
-        cv[4],
-        cv[5],
-        cv[6],
-        cv[7],
-        IV[0],
-        IV[1],
-        IV[2],
-        IV[3],
-        counter as u32,
-        (counter >> 32) as u32,
-        len,
-        flags,
+        v0, v1, v2, v3, v4, v5, v6, v7, i0, i1, i2, i3,
+        u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g0, h]), len, flags,
     ];
-    let mut m = *block;
+    let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15] = &mut state;
+    let mut message = *block;
     let mut round = 0;
     while round < 7 {
-        g(&mut state, 0, 4, 8, 12, m[0], m[1]);
-        g(&mut state, 1, 5, 9, 13, m[2], m[3]);
-        g(&mut state, 2, 6, 10, 14, m[4], m[5]);
-        g(&mut state, 3, 7, 11, 15, m[6], m[7]);
-        g(&mut state, 0, 5, 10, 15, m[8], m[9]);
-        g(&mut state, 1, 6, 11, 12, m[10], m[11]);
-        g(&mut state, 2, 7, 8, 13, m[12], m[13]);
-        g(&mut state, 3, 4, 9, 14, m[14], m[15]);
-        let mut permuted = [0; 16];
-        let mut i = 0;
-        while i < 16 {
-            permuted[i] = m[PERMUTATION[i]];
-            i += 1;
-        }
-        m = permuted;
+        let [m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15] = message;
+        g(s0, s4, s8, s12, m0, m1);
+        g(s1, s5, s9, s13, m2, m3);
+        g(s2, s6, s10, s14, m4, m5);
+        g(s3, s7, s11, s15, m6, m7);
+        g(s0, s5, s10, s15, m8, m9);
+        g(s1, s6, s11, s12, m10, m11);
+        g(s2, s7, s8, s13, m12, m13);
+        g(s3, s4, s9, s14, m14, m15);
+        message = [m2, m6, m3, m10, m7, m0, m4, m13, m1, m11, m12, m5, m9, m14, m15, m8];
         round += 1;
     }
-    let mut i = 0;
-    while i < 8 {
-        state[i] ^= state[i + 8];
-        state[i + 8] ^= cv[i];
-        i += 1;
-    }
-    state
-}
-
-const fn first_eight(words: &[u32; 16]) -> [u32; 8] {
-    [words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]]
+    // Only the first eight output words are used by this 32-byte digest.
+    [*s0 ^ *s8, *s1 ^ *s9, *s2 ^ *s10, *s3 ^ *s11,
+     *s4 ^ *s12, *s5 ^ *s13, *s6 ^ *s14, *s7 ^ *s15]
 }
 
 /// A compression not yet run: the last one of a chunk or a parent, which is the root's when
@@ -242,121 +194,95 @@ struct Output {
 
 impl Output {
     const fn chaining_value(&self) -> [u32; 8] {
-        first_eight(&compress(&self.cv, &self.block, self.counter, self.len, self.flags))
+        compress(&self.cv, &self.block, self.counter, self.len, self.flags)
     }
 
     const fn root(&self) -> [u8; 32] {
         let words = compress(&self.cv, &self.block, 0, self.len, self.flags | ROOT);
         let mut out = [0; 32];
-        let mut i = 0;
-        while i < 32 {
-            out[i] = words[i / 4].to_le_bytes()[i % 4];
-            i += 1;
+        let mut dst: &mut [u8] = &mut out;
+        let mut src: &[u32] = &words;
+        while let ([a, b, c, d, tail @ ..], [word, rest @ ..]) = (dst, src) {
+            let [w, x, y, z] = word.to_le_bytes();
+            *a = w;
+            *b = x;
+            *c = y;
+            *d = z;
+            dst = tail;
+            src = rest;
         }
         out
     }
 }
 
-/// The next `len` bytes, at most a block, as words, zero-padded.
-const fn block_words(reader: &mut Reader<'_>, len: usize) -> [u32; 16] {
-    let mut bytes = [0u8; BLOCK];
-    let mut i = 0;
-    while i < len {
-        bytes[i] = reader.next();
-        i += 1;
-    }
-    let mut words = [0; 16];
-    let mut w = 0;
-    while w < 16 {
-        words[w] = u32::from_le_bytes([
-            bytes[4 * w],
-            bytes[4 * w + 1],
-            bytes[4 * w + 2],
-            bytes[4 * w + 3],
-        ]);
-        w += 1;
-    }
-    words
-}
-
-/// Chunk `index`, `len` bytes of it, from `reader`, up to its last compression.
-const fn chunk(
-    reader: &mut Reader<'_>,
-    index: u64,
-    len: usize,
-    key: &[u32; 8],
-    flags: u32,
-) -> Output {
-    let blocks = if len == 0 { 1 } else { len / BLOCK + if len % BLOCK == 0 { 0 } else { 1 } };
+/// Consume up to 16 blocks, retaining the last for potential root compression.
+const fn chunk(reader: &mut Reader<'_>, key: &[u32; 8], flags: u32) -> Output {
+    let index = reader.index;
+    reader.index = index.wrapping_add(1);
     let mut cv = *key;
-    let mut b = 0;
+    let mut start = CHUNK_START;
+    let mut blocks = 0;
     loop {
-        let start = if b == 0 { CHUNK_START } else { 0 };
-        let this = if b + 1 == blocks { len - b * BLOCK } else { BLOCK };
-        let words = block_words(reader, this);
-        if b + 1 == blocks {
-            return Output {
-                cv,
-                block: words,
-                counter: index,
-                len: this as u32,
-                flags: flags | start | CHUNK_END,
-            };
+        let mut block = [0u32; 16];
+        let mut words: &mut [u32] = &mut block;
+        let mut len = 0;
+        'fill: while let Some((word, rest)) = words.split_first_mut() {
+            let mut shift = 0;
+            while shift < 32 {
+                let Some(byte) = reader.next() else { break 'fill };
+                *word |= (byte as u32) << shift;
+                len += 1;
+                shift += 8;
+            }
+            words = rest;
         }
-        cv = first_eight(&compress(&cv, &words, index, BLOCK as u32, flags | start));
-        b += 1;
+        blocks += 1;
+        if blocks == 16 || !reader.has_more() {
+            return Output { cv, block, counter: index, len, flags: flags | start | CHUNK_END };
+        }
+        cv = compress(&cv, &block, index, len, flags | start);
+        start = 0;
     }
 }
 
-const fn parent(left: &[u32; 8], right: &[u32; 8], key: &[u32; 8], flags: u32) -> Output {
-    let mut block = [0; 16];
-    let mut i = 0;
-    while i < 8 {
-        block[i] = left[i];
-        block[i + 8] = right[i];
-        i += 1;
+/// Consume up to 2^height chunks. Each complete left subtree pairs with
+/// the next subtree of equal height, or the final shorter right subtree.
+const fn subtree(reader: &mut Reader<'_>, key: &[u32; 8], flags: u32, height: u32) -> Output {
+    let mut output = chunk(reader, key, flags);
+    let mut level = 0;
+    while level < height && reader.has_more() {
+        let [a, b, c, d, e, f, g, h] = output.chaining_value();
+        let [i, j, k, l, m, n, o, p] = subtree(reader, key, flags, level).chaining_value();
+        output = Output {
+            cv: *key,
+            block: [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p],
+            counter: 0,
+            len: 64,
+            flags: flags | PARENT,
+        };
+        level += 1;
     }
-    Output { cv: *key, block, counter: 0, len: BLOCK as u32, flags: flags | PARENT }
+    output
 }
 
 const fn hash(input: Input<'_>, key: &[u32; 8], flags: u32) -> [u8; 32] {
-    let len = input.len();
-    let chunks = if len == 0 { 1 } else { len / CHUNK + if len % CHUNK == 0 { 0 } else { 1 } };
-    let mut reader = Reader { input, part: 0, at: 0 };
-    let mut stack = [[0u32; 8]; 54];
-    let mut depth = 0;
-    let mut index = 0;
-    while index + 1 < chunks {
-        let mut cv = chunk(&mut reader, index as u64, CHUNK, key, flags).chaining_value();
-        let mut total = index as u64 + 1;
-        while total & 1 == 0 {
-            depth -= 1;
-            cv = parent(&stack[depth], &cv, key, flags).chaining_value();
-            total >>= 1;
-        }
-        stack[depth] = cv;
-        depth += 1;
-        index += 1;
+    let mut reader = Reader { parts: &[], bytes: &[], pending: 0, remaining: 0, index: 0 };
+    match input {
+        Input::Bytes(bytes) => reader.bytes = bytes,
+        Input::Parts(parts) => reader.parts = parts,
     }
-    let mut output = chunk(&mut reader, index as u64, len - index * CHUNK, key, flags);
-    while depth > 0 {
-        depth -= 1;
-        output = parent(&stack[depth], &output.chaining_value(), key, flags);
-    }
-    output.root()
+    // Even a slice of parts with repeated references fits in two length words.
+    subtree(&mut reader, key, flags, 2 * usize::BITS).root()
 }
 
 const fn words(bytes: &[u8; 32]) -> [u32; 8] {
     let mut words = [0; 8];
-    let mut i = 0;
-    while i < 8 {
-        words[i] = u32::from_le_bytes([
-            bytes[4 * i],
-            bytes[4 * i + 1],
-            bytes[4 * i + 2],
-            bytes[4 * i + 3],
-        ]);
-        i += 1;
+    let mut dst: &mut [u32] = &mut words;
+    let mut src: &[u8] = bytes;
+    while let ([word, tail @ ..], [a, b, c, d, rest @ ..]) = (dst, src) {
+        *word = u32::from_le_bytes([*a, *b, *c, *d]);
+        dst = tail;
+        src = rest;
     }
     words
 }

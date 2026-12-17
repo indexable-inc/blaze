@@ -399,7 +399,7 @@ pub(crate) fn render_planted(
 
 fn render_checked(out: &mut dyn Output<'_>, input: &Input<'_>, caps: Caps, plant: Plant) using alloc: Alloc<'_> {
     // Source order: by file, then where the primary span starts, then as given.
-    let mut order = Vec::with_capacity(input.findings.len());
+    let mut order = Vec::with_capacity(input.findings.len().min(256));
     order.extend_from_iter(input.findings.iter().enumerate());
     order.sort_unstable_by_key(|&(at, finding)| (finding.file, finding.primary.start, finding.primary.end, at));
     match caps.form {
@@ -657,8 +657,8 @@ pub fn closing_into(out: &mut dyn Output<'_>, closing: &Closing<'_>, caps: Caps)
             pen.out.int(closing.checked).str(files);
             pen.cols += digits(closing.checked) + files.len() as u32;
         });
-    let mut time = [0u8; 24];
-    let time = duration(&mut time, closing.nanos);
+    let time = duration(closing.nanos);
+    let time = time.as_str();
     fits = fits && part(&mut pen, time.len() as u32, &|pen| pen.put(Style::DIM, time, time.len() as u32));
     if let Some(changed) = closing.changed.filter(|_| fits) {
         match changed {
@@ -797,20 +797,10 @@ pub(crate) fn help_into(out: &mut dyn Output<'_>, words: &str, text: &[u8], fix:
     pen.prose(words, Style::PLAIN, Style::BOLD, u32::from(pen.cols != 0));
     pen.end();
     if let Some((number, before, removed, after, insert)) = lines {
-        let mut digits = [0u8; 10];
-        let mut n = number;
-        let mut at = digits.len();
-        loop {
-            at -= 1;
-            digits[at] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
-        let number = core::str::from_utf8(&digits[at..]).unwrap_or("?");
         for (sign, ink, middle) in [("-", Ink::Error, removed), ("+", Ink::Note, insert)] {
-            pen.put(Style::DIM, number, number.len() as u32);
+            pen.style(Style::DIM);
+            pen.out.int(number);
+            pen.cols = pen.cols.saturating_add(digits(number));
             pen.put(Style { fg: ink.colour(), ..Style::PLAIN }, " ", 1);
             pen.put(Style { fg: ink.colour(), ..Style::PLAIN }, sign, 1);
             pen.put(Style::PLAIN, " ", 1);
@@ -824,40 +814,21 @@ pub(crate) fn help_into(out: &mut dyn Output<'_>, words: &str, text: &[u8], fix:
 }
 
 /// `0.5 ms`, `1.1 ms`, `312 ms`, `2.4 s`, `95 s`: two or three figures.
-fn duration(buf: &mut [u8; 24], nanos: u64) -> &str {
+fn duration(nanos: u64) -> blaze_own::FixedString<24> {
     let (tenths, unit) = match nanos {
         ..100_000_000 => ((nanos + 50_000) / 100_000, " ms"),
         100_000_000..1_000_000_000 => ((nanos + 500_000) / 1_000_000 * 10, " ms"),
         _ => (nanos / 100_000_000 + u64::from(nanos % 100_000_000 >= 50_000_000), " s"),
     };
     let whole = tenths / 10;
-    let mut len = 0;
-    let mut put = |byte: u8| {
-        buf[len] = byte;
-        len += 1;
-    };
-    let mut digits = [0u8; 20];
-    let mut count = 0;
-    let mut n = whole;
-    loop {
-        digits[count] = b'0' + (n % 10) as u8;
-        count += 1;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    for at in (0..count).rev() {
-        put(digits[at]);
-    }
+    // At most 20 decimal digits and a three-byte unit. Only single digits get a fraction.
+    let mut buf = blaze_own::FixedString::<24>::new();
+    buf.int(whole);
     if whole < 10 {
-        put(b'.');
-        put(b'0' + (tenths % 10) as u8);
+        buf.str(".").int(tenths % 10);
     }
-    for &byte in unit.as_bytes() {
-        put(byte);
-    }
-    core::str::from_utf8(&buf[..len]).unwrap_or("")
+    buf.str(unit);
+    buf
 }
 
 pub(crate) fn digits(n: u32) -> u32 {

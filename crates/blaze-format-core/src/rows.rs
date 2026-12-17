@@ -53,7 +53,9 @@ pub fn prefix(key: &[u8]) -> u64 {
         return u64::from_be_bytes(head);
     }
     let mut word = [0u8; 8];
-    word[..key.len()].copy_from_slice(key);
+    for (slot, &byte) in word.iter_mut().zip(key) {
+        *slot = byte;
+    }
     u64::from_be_bytes(word)
 }
 
@@ -145,13 +147,13 @@ pub fn seek_from<'a>(
             // The inclusive span of the whole prefix space is 2^64. Its exact quotient
             // is the high half of the product, including for counts wider than u32.
             let offset = match (most - least).checked_add(1) {
-                None => ((u128::from(distance) * count as u128) >> u64::BITS) as usize,
+                None => (u128::from(distance) * count as u128) >> u64::BITS,
                 Some(span) => match u32::try_from(count) {
-                    Ok(n) => interpolated_offset(distance, span, n) as usize,
-                    Err(_) => ((u128::from(distance) * count as u128) / u128::from(span)) as usize,
+                    Ok(n) => u128::from(interpolated_offset(distance, span, n)),
+                    Err(_) => (u128::from(distance) * count as u128) / u128::from(span),
                 },
             };
-            lo + offset.min(count - 1)
+            lo + usize::try_from(offset).unwrap_or(count - 1).min(count - 1)
         } else if guesses + 1 == INTERPOLATIONS && hi - lo > 2 * FENCE && moved.is_some() {
             // The last guess's slot is a fence: guesses that all landed on one side of the key
             // leave the other end of the range where it began (the run's end, a whole run

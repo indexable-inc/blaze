@@ -77,6 +77,17 @@
       "files": [
         "crates/blaze-tar/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H316",
+      "severity": "P1",
+      "summary": "Remove unchecked indexing from tar headers, diagnostic names, decimal fields and padding.",
+      "mechanism": "Use checked header ranges and bounded iterators, saturate length conversions and interpret signed checksum bytes explicitly. Static audit of all six production rules found no remaining violations.",
+      "files": [
+        "crates/blaze-tar/src/error.rs",
+        "crates/blaze-tar/src/read.rs",
+        "crates/blaze-tar/src/write.rs"
+      ]
     }
   ],
   "open": [],

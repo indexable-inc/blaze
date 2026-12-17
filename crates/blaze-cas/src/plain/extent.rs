@@ -96,20 +96,20 @@ impl ExtentSpec {
         let mut out = [0; PREFIX];
         let (header, body) = out.split_at_mut(MANIFEST_HEADER_LEN);
         let (contract, edge) = body.split_at_mut(EXTENT_CONTRACT_LEN);
-        contract[..4].copy_from_slice(&EXTENT_CONTRACT_TAG);
-        contract[4] = EXTENT_CONTRACT_REV;
-        contract[5] = self.family.tag();
-        contract[8..40].copy_from_slice(&self.schema.0);
-        contract[40..].copy_from_slice(&self.logical.0);
+        contract.get_mut(..4).ok_or(ExtentError::InvalidSpec)?.copy_from_slice(&EXTENT_CONTRACT_TAG);
+        *contract.get_mut(4).ok_or(ExtentError::InvalidSpec)? = EXTENT_CONTRACT_REV;
+        *contract.get_mut(5).ok_or(ExtentError::InvalidSpec)? = self.family.tag();
+        contract.get_mut(8..40).ok_or(ExtentError::InvalidSpec)?.copy_from_slice(&self.schema.0);
+        contract.get_mut(40..).ok_or(ExtentError::InvalidSpec)?.copy_from_slice(&self.logical.0);
         edge.copy_from_slice(&ExtentEntry { extent: self.extent, startup: false }.encode());
         header.copy_from_slice(&UnifiedExtentManifest::encode(
             ExtentManifestMode::LocalStore, ManifestRole::StoreBundle, contract, edge,
-        ).expect("one validated store edge and a fixed-size contract"));
+        ).map_err(|_| ExtentError::InvalidSpec)?);
         Ok(out)
     }
 
     pub fn key(self) -> Result<Key, ExtentError> {
-        Ok(prefix_key(&self.encode()?))
+        prefix_key(&self.encode()?)
     }
 
     pub fn decode(prefix: &[u8]) -> Result<Self, ExtentError> {
@@ -123,24 +123,25 @@ impl ExtentSpec {
         let Ok(view) = UnifiedExtentManifest::decode(prefix) else { return None };
         let contract = view.contract;
         if view.header.mode != ExtentManifestMode::LocalStore || view.header.role != ManifestRole::StoreBundle
-            || view.header.count != 1 || contract.len() != EXTENT_CONTRACT_LEN || contract[..4] != EXTENT_CONTRACT_TAG
-            || contract[4] != EXTENT_CONTRACT_REV || contract[6..8] != [0; 2]
+            || view.header.count != 1 || contract.len() != EXTENT_CONTRACT_LEN || contract.get(..4)? != EXTENT_CONTRACT_TAG
+            || *contract.get(4)? != EXTENT_CONTRACT_REV || contract.get(6..8)? != [0; 2]
         {
             return None;
         }
-        let family = ExtentFamily::from_tag(contract[5])?;
+        let family = ExtentFamily::from_tag(*contract.get(5)?)?;
         let ExtentEntry { extent, startup } = view.entry(0)?;
         if startup || extent.kind != family.kind() || extent.alignment != STORE_EXTENT_ALIGNMENT {
             return None;
         }
-        let schema = ContentId(contract[8..40].try_into().expect("32 schema bytes"));
-        let logical = ContentId(contract[40..].try_into().expect("32 logical identity bytes"));
+        let schema = ContentId(*crate::prefix(contract.get(8..40)?)?);
+        let logical = ContentId(*crate::prefix(contract.get(40..)?)?);
         Some((Self { family, schema, logical, extent }, Key(ContentId(view.header.root))))
     }
 }
 
-fn prefix_key(prefix: &[u8; PREFIX]) -> Key {
-    Key(ContentId(ManifestHeader::parse(prefix).expect("just encoded a store bundle").root))
+fn prefix_key(prefix: &[u8; PREFIX]) -> Result<Key, ExtentError> {
+    let header = ManifestHeader::parse(prefix).map_err(|_| ExtentError::CorruptEnvelope)?;
+    Ok(Key(ContentId(header.root)))
 }
 
 /// The whole envelope is one ordinary BLPS record. In a run, include the
@@ -186,9 +187,9 @@ pub(super) fn seal_segment_parts(
         return Err(ExtentError::DigestMismatch);
     }
     let prefix = spec.encode()?;
-    let key = prefix_key(&prefix);
-    head[HEADER..HEADER + PREFIX].copy_from_slice(&prefix);
-    head[HEADER + PREFIX..].fill(0);
+    let key = prefix_key(&prefix)?;
+    head.get_mut(HEADER..HEADER + PREFIX).ok_or(ExtentError::LengthOverflow)?.copy_from_slice(&prefix);
+    head.get_mut(HEADER + PREFIX..).ok_or(ExtentError::LengthOverflow)?.fill(0);
     let described = format::seal_one(ns, key.0, EXTENT_TAG, head, data, tail).ok_or_else(|| ExtentError::LengthOverflow)?;
     Ok((key, described))
 }
@@ -250,7 +251,7 @@ impl ExtentLoc {
             return None;
         }
         let range = extent.checked_range(self.payload_at, map.len().widen_to::<u64>())?;
-        let verified = VerifiedExtentBytes(ExtentPayload { spec: self.spec, bytes: &map[range] });
+        let verified = VerifiedExtentBytes(ExtentPayload { spec: self.spec, bytes: map.get(range)? });
         Some(ExtentLend { verified, proof, file_offset: self.payload_at })
     }
 }
@@ -357,10 +358,12 @@ impl<'a> ExtentLend<'a> {
         self.spec.extent.matches_bytes(self.bytes)
     }
 
-    pub(super) fn reborrow<'b>(self, bytes: &'b [u8]) -> ExtentLend<'b> {
-        assert!(core::ptr::eq(self.bytes, bytes), "a lend must retain its mapped range");
+    pub(super) fn reborrow<'b>(self, bytes: &'b [u8]) -> Result<ExtentLend<'b>, ExtentError> {
+        if !core::ptr::eq(self.bytes, bytes) {
+            return Err(ExtentError::CorruptEnvelope);
+        }
         let verified = VerifiedExtentBytes(ExtentPayload { spec: self.spec, bytes });
-        ExtentLend { verified, proof: self.proof, file_offset: self.file_offset }
+        Ok(ExtentLend { verified, proof: self.proof, file_offset: self.file_offset })
     }
 }
 

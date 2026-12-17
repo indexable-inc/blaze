@@ -152,7 +152,12 @@ pub fn json_message(report: &Report) -> cap::String using alloc: Alloc<'_> {
 fn json_text(value: &Value<Alloc<'_>>) -> cap::String using alloc: Alloc<'_> {
     match blaze_json::to_string_in(value, JSON, alloc) {
         Ok(text) => cap::String::from_str(text.as_str()),
-        Err(error) => unreachable!("a report holds no bytes and no float, so JSON says all of it: {error}"),
+        Err(error) => {
+            use blaze_text::Writes;
+            let mut line = crate::frame::Buffer::new(alloc);
+            line.str(r#"{"reason":"blaze-report-error","error":"#).json_str(&error.to_string()).str("}");
+            cap::String::from_str(line.as_str())
+        }
     }
 }
 
@@ -223,7 +228,7 @@ fn boxed(
     atoms.of(text, caps, roots);
     let mut column = 0;
     // An atom and every one glued to it (no space between) stay together.
-    for run in atoms.list.chunk_by(|_, next| next.space == 0) {
+    for run in crate::adjacent_runs(&atoms.list, |_, next| next.space == 0) {
         let group: usize = run.iter().map(|it| it.width).sum();
         let mut space = run.first().map_or(0, |atom| atom.space);
         if column > 0 && column + space + group > room {

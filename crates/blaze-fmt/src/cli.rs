@@ -3,7 +3,7 @@
 
 use io::Error as IoError;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Write, stdout};
 use std::path::{Path, PathBuf};
 
@@ -735,7 +735,7 @@ struct GetOptsOptions {
     quiet: bool,
     verbose: bool,
     config_path: Option<PathBuf>,
-    inline_config: HashMap<String, String>,
+    inline_config: BTreeMap<String, String>,
     emit_mode: Option<EmitMode>,
     backup: bool,
     check: bool,
@@ -804,7 +804,7 @@ impl GetOptsOptions {
                 }
                 Ok((key.to_owned(), val.to_owned()))
             })
-            .collect::<Result<'_, HashMap<_, _>, _>>()?;
+            .collect::<Result<'_, BTreeMap<_, _>, _>>()?;
 
         options.check = matches.opt_present("check");
         if let Some(ref emit_str) = matches.opt_str("emit") {

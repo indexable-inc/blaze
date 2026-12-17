@@ -18,21 +18,21 @@
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::{align_of, size_of};
 
 // The `alloc` feature's two names, each once: the feature goes whole when its callers are ported
 // (tools/switches.txt).
 #[cfg(feature = "alloc")]
 use alloc::{alloc::Global, vec::Vec as AllocVec};
 
-use crate::{ALIGN, HEADER_LEN, Header, MAGIC, Record, SchemaHash, raw};
+use crate::{ALIGN, HEADER_LEN, LEN_AT, MAGIC, ROOT_AT, Record, SchemaHash, raw};
 
 /// Where a [`Writer`]'s buffer is allocated, which names the buffer: [`Own`]`<A>` for
 /// `blaze_own::Vec<u8, A>`, or (with the `alloc` feature) an allocator `A` for `alloc`'s
 /// `Vec<u8, A>`.
 pub trait WriterIn: Sized {
     type Buffer: WriteBuffer<In = Self>;
-    /// An empty buffer in this place, with room for `capacity` bytes.
+    /// An empty buffer in this place. The initial capacity is a hint.
     fn buffer(self, capacity: usize) -> Self::Buffer;
 }
 
@@ -56,7 +56,7 @@ pub struct Own<A>(pub A);
 impl<A: Allocator> WriterIn for Own<A> {
     type Buffer = blaze_own::Vec<u8, A>;
     fn buffer(self, capacity: usize) -> blaze_own::Vec<u8, A> {
-        blaze_own::Vec::with_capacity_in(capacity, self.0)
+        blaze_own::Vec::with_capacity_in(capacity.min(MAX_INITIAL_CAPACITY), self.0)
     }
 }
 
@@ -89,7 +89,7 @@ impl<A: Allocator> WriteBuffer for blaze_own::Vec<u8, A> {
 impl<A: Allocator> WriterIn for A {
     type Buffer = AllocVec<u8, A>;
     fn buffer(self, capacity: usize) -> AllocVec<u8, A> {
-        AllocVec::with_capacity_in(capacity, self)
+        AllocVec::with_capacity_in(capacity.min(MAX_INITIAL_CAPACITY), self)
     }
 }
 
@@ -130,6 +130,9 @@ pub struct Writer<P: WriterIn> {
 /// was made with before the opts existed. It changes no byte written, only when the buffer grows.
 pub const WRITER_CAPACITY: usize = 4096;
 
+// Capacity estimates can originate in wire lengths. Larger buffers grow as bytes arrive.
+const MAX_INITIAL_CAPACITY: usize = 1024 * 1024;
+
 /// What a [`Writer`] is made from ([`Writer::new`], rule 83 options-struct): every field is
 /// written at every use, `Writer::new(WriterOpts { schema, alloc: Own(frame), capacity: None })`.
 ///
@@ -143,20 +146,15 @@ pub struct WriterOpts<P> {
     pub schema: SchemaHash,
     /// Where the buffer is allocated ([`WriterIn`]): `Own(alloc)` for `blaze_own::Vec<u8, A>`.
     pub alloc: P,
-    /// Bytes room is made for at once: `None` for [`WRITER_CAPACITY`], `Some(n)` for `n` (at
-    /// least the header's). It changes no byte written.
+    /// Initial capacity hint, clamped between the header size and 1 MiB. Defaults to
+    /// [`WRITER_CAPACITY`]. It changes no byte written.
     pub capacity: Option<usize>,
 }
 
-fn align_up(at: usize, align: usize) -> usize {
-    assert!(align <= ALIGN, "a record aligned to more than {ALIGN} bytes");
-    padded_len(at, align)
-}
-
-pub(crate) fn padded_len(at: usize, multiple: usize) -> usize {
-    match at % multiple {
-        0 => at,
-        rem => at + (multiple - rem),
+pub(crate) fn padded_len(at: usize, multiple: usize) -> Option<usize> {
+    match at.checked_rem(multiple)? {
+        0 => Some(at),
+        rem => at.checked_add(multiple - rem),
     }
 }
 
@@ -164,7 +162,7 @@ impl<P: WriterIn> Writer<P> {
     /// The writer `opts` describe: its buffer in `opts.alloc`, its header naming `opts.schema`.
     /// [`Writer::finish`] hands back a `P::Buffer`.
     pub fn new(opts: WriterOpts<P>) -> Writer<P> {
-        let capacity = opts.capacity.unwrap_or(WRITER_CAPACITY).max(HEADER_LEN);
+        let capacity = opts.capacity.unwrap_or(WRITER_CAPACITY).clamp(HEADER_LEN, MAX_INITIAL_CAPACITY);
         Writer::with_buffer(opts.schema, opts.alloc.buffer(capacity))
     }
 
@@ -179,26 +177,35 @@ impl<P: WriterIn> Writer<P> {
         P: WriterIn<Buffer = B>,
     {
         bytes.clear();
-        let mut header = [0u8; HEADER_LEN];
-        header[..8].copy_from_slice(&MAGIC);
-        header[8..40].copy_from_slice(&schema.0.0);
-        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(&MAGIC);
+        bytes.extend_from_slice(&schema.0.0);
+        bytes.resize(HEADER_LEN, 0);
         debug_assert_eq!(bytes.len(), HEADER_LEN);
         Writer { bytes }
     }
 
     /// Where the next `T` pushed will be, from the buffer's start: what a record's [`Rel`]s
-    /// and [`Slice`]s are made from before it is pushed.
+    /// and [`Slice`]s are made from before it is pushed. An unsupported alignment yields
+    /// `u64::MAX`, outside the range of any buffer.
     ///
     /// [`Rel`]: crate::Rel
     /// [`Slice`]: crate::Slice
     pub fn next<T: Record>(&self) -> u64 {
-        crate::derive_record::usize_to_u64(align_up(self.bytes.len(), align_of::<T>()))
+        if align_of::<T>() > ALIGN {
+            return u64::MAX;
+        }
+        padded_len(self.bytes.len(), align_of::<T>())
+            .map(crate::derive_record::usize_to_u64)
+            .unwrap_or(u64::MAX)
     }
 
     /// Pads with zeros to a multiple of `align`, at most [`ALIGN`], and says where that is.
+    /// Returns `u64::MAX` without writing for zero or unsupported alignment.
     pub fn pad(&mut self, align: usize) -> u64 {
-        let at = align_up(self.bytes.len(), align);
+        if align == 0 || align > ALIGN {
+            return u64::MAX;
+        }
+        let Some(at) = padded_len(self.bytes.len(), align) else { return u64::MAX };
         self.bytes.resize(at, 0);
         crate::derive_record::usize_to_u64(at)
     }
@@ -206,7 +213,7 @@ impl<P: WriterIn> Writer<P> {
     /// Where `value` was written, from the buffer's start.
     pub fn push<T: Record>(&mut self, value: &T) -> u64 {
         let at = self.push_slice(core::slice::from_ref(value));
-        if size_of::<T>() == 0 {
+        if at != u64::MAX && size_of::<T>() == 0 {
             // A standalone record needs a position before the end for finish() and
             // strictly before the next Rel field, where offset zero means NONE.
             self.bytes.extend_from_slice(&[0]);
@@ -216,7 +223,9 @@ impl<P: WriterIn> Writer<P> {
 
     pub fn push_slice<T: Record>(&mut self, values: &[T]) -> u64 {
         let at = self.pad(align_of::<T>());
-        self.bytes.extend_from_slice(raw::bytes_of(values));
+        if at != u64::MAX {
+            self.bytes.extend_from_slice(raw::bytes_of(values));
+        }
         at
     }
 
@@ -234,20 +243,20 @@ impl<P: WriterIn> Writer<P> {
         self.push_slice(text.as_bytes())
     }
 
-    /// The buffer, with `root` as its root record.
+    /// The buffer, with `root` as its root record. An invalid root yields an empty buffer
+    /// so even a root inside the final alignment padding cannot pass header validation.
     pub fn finish(mut self, root: u64) -> P::Buffer {
-        assert!(
-            root >= crate::derive_record::usize_to_u64(HEADER_LEN)
-                && root < crate::derive_record::usize_to_u64(self.bytes.len()),
-            "the root is not a record of this buffer"
-        );
+        if root < crate::derive_record::usize_to_u64(HEADER_LEN)
+            || root >= crate::derive_record::usize_to_u64(self.bytes.len())
+        {
+            self.bytes.clear();
+            return self.bytes;
+        }
         let len = self.pad(ALIGN);
-        let at = offset_of!(Header, len);
-        if let Some(slot) = self.bytes.as_mut_slice().get_mut(at..at + 8) {
+        if let Some(slot) = self.bytes.as_mut_slice().get_mut(LEN_AT..ROOT_AT) {
             slot.copy_from_slice(&len.to_le_bytes());
         }
-        let at = offset_of!(Header, root);
-        if let Some(slot) = self.bytes.as_mut_slice().get_mut(at..at + 8) {
+        if let Some(slot) = self.bytes.as_mut_slice().get_mut(ROOT_AT..HEADER_LEN) {
             slot.copy_from_slice(&root.to_le_bytes());
         }
         self.bytes
@@ -315,16 +324,16 @@ impl<A: Allocator> AlignedIn<A> {
         Ok(AlignedIn { blocks, len: bytes.len() })
     }
 
-    /// [`Self::try_copy_from`], panicking if the allocation fails.
+    /// Copies through the allocator's infallible collection API. Use [`Self::try_copy_from`]
+    /// when allocation failure needs to be returned to the caller.
     pub fn copy_from(bytes: &[u8], alloc: A) -> AlignedIn<A> {
-        // Keep the allocator alive to report its refusal, as Vec::with_capacity_in does.
-        let mut blocks = blaze_own::Vec::new_in(alloc);
-        if let Err(failure) = raw::try_copy_into_blocks(bytes, &mut blocks) {
-            match blaze_own::alloc_ref::Describe::refusal(blocks.allocator()) {
-                Some(full) => panic!("blaze_own: {failure}: {full}"),
-                None => panic!("blaze_own: {failure}"),
+        let blocks = blaze_own::Vec::from_iter_in(bytes.chunks(ALIGN).map(|chunk| {
+            let mut block = Block([0; ALIGN]);
+            for (slot, byte) in block.0.iter_mut().zip(chunk) {
+                *slot = *byte;
             }
-        }
+            block
+        }), alloc);
         AlignedIn { blocks, len: bytes.len() }
     }
 }

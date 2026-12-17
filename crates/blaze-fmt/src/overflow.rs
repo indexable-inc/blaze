@@ -699,9 +699,7 @@ impl<'a> Context<'a> {
             .block()
             .indent
             .to_string_with_newline(self.context.config);
-        let mut result = String::with_capacity(
-            self.ident.len() + items_str.len() + 2 + indent_str.len() + nested_indent_str.len(),
-        );
+        let mut result = String::with_capacity(items_str.len().min(crate::MAX_INITIAL_CAPACITY));
         result.push_str(self.ident);
         result.push_str(prefix);
         let force_single_line = if self.context.config.style_edition() >= StyleEdition::Edition2024

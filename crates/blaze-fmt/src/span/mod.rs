@@ -23,6 +23,15 @@ pub use symbol::{Ident, Symbol, kw, sym};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
 pub struct BytePos(pub u32);
 
+impl BytePos {
+    pub(crate) fn checked_add(self, offset: usize) -> Option<Self> {
+        let Ok(offset) = u32::try_from(offset) else {
+            return None;
+        };
+        self.0.checked_add(offset).map(BytePos)
+    }
+}
+
 /// A character offset, counted in chars.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default)]
 pub struct CharPos(pub usize);
@@ -36,7 +45,7 @@ pub trait Pos {
 
 impl Pos for BytePos {
     fn from_usize(n: usize) -> BytePos {
-        BytePos(n as u32)
+        BytePos(u32::try_from(n).unwrap_or(u32::MAX))
     }
     fn to_usize(&self) -> usize {
         self.0 as usize
@@ -60,7 +69,7 @@ impl Pos for CharPos {
         CharPos(n as usize)
     }
     fn to_u32(&self) -> u32 {
-        self.0 as u32
+        u32::try_from(self.0).unwrap_or(u32::MAX)
     }
 }
 

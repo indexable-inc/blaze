@@ -626,7 +626,7 @@ impl<'a> ChainFormatter<'a> {
     fn new(chain: &'a Chain<'a>) -> Self {
         Self {
             children: &chain.children,
-            rewrites: Vec::with_capacity(chain.children.len() + 1),
+            rewrites: Vec::with_capacity(chain.children.len().min(crate::MAX_INITIAL_CAPACITY)),
             fits_single_line: false,
             child_count: chain.children.len(),
         }
@@ -908,8 +908,8 @@ impl<'a> ChainFormatter<'a> {
 /// them leaves an empty line, remove that line as well unless it is the first
 /// line (we need the first newline for detecting pre/post comment).
 fn trim_tries(s: &str) -> String {
-    let mut result = String::with_capacity(s.len());
-    let mut line_buffer = String::with_capacity(s.len());
+    let mut result = String::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
+    let mut line_buffer = String::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
     for (kind, rich_char) in CharClasses::new(s.chars()) {
         match rich_char.get_char() {
             '\n' => {

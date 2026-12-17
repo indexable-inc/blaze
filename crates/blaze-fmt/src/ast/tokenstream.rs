@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use core::hash::Hash;
 use core::mem;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, OnceLock};
 
 use crate::ast::token::{self, Delimiter, Token, TokenKind};
 use crate::span::{DUMMY_SP, Span};
@@ -139,8 +139,7 @@ pub enum Spacing {
 
 /// A shared empty token stream, used to avoid an unnecessary `Arc` allocation for every empty
 /// token stream.
-static EMPTY_TOKEN_STREAM: LazyLock<TokenStream> =
-    LazyLock::new(|| TokenStream(Arc::new(Vec::new())));
+static EMPTY_TOKEN_STREAM: OnceLock<TokenStream> = OnceLock::new();
 
 /// A `TokenStream` is an abstract sequence of tokens, organized into [`TokenTree`]s.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -272,11 +271,11 @@ impl TokenStream {
             }
         }
         if let Some((pos, comma, sp)) = suggestion {
-            let mut new_stream = Vec::with_capacity(self.0.len() + 1);
-            let parts = self.0.split_at(pos + 1);
-            new_stream.extend_from_slice(parts.0);
+            let mut new_stream = Vec::with_capacity(self.0.len().min(crate::MAX_INITIAL_CAPACITY));
+            let split = pos.checked_add(1)?;
+            new_stream.extend_from_slice(self.0.get(..split)?);
             new_stream.push(comma);
-            new_stream.extend_from_slice(parts.1);
+            new_stream.extend_from_slice(self.0.get(split..)?);
             return Some((TokenStream::new(new_stream), sp));
         }
         None
@@ -285,7 +284,8 @@ impl TokenStream {
 
 impl Default for TokenStream {
     fn default() -> TokenStream {
-        blaze_own::Share::share(&*EMPTY_TOKEN_STREAM)
+        let empty = EMPTY_TOKEN_STREAM.get_or_init(|| TokenStream(Arc::new(Vec::new())));
+        blaze_own::Share::share(empty)
     }
 }
 

@@ -240,7 +240,7 @@ impl Verified {
         checks.full = checks.full.saturating_add(1);
         let checked = format::check_segment_par(it.map.bytes(), par, alloc).and_then(|described| {
             (described.digest == it.seg.digest && described.namespace == it.seg.namespace && described.count == it.seg.count
-                && described.index_at == it.seg.index_at && format::temperature(it.map.bytes()) == it.seg.temperature)
+                && described.index_at == it.seg.index_at && format::temperature(it.map.bytes()) == Some(it.seg.temperature))
                 .then_some(())
                 .ok_or(StoreError::Layout { segment, what: "it is a whole segment, but not the one its generation names", at: 0 })
         });
@@ -304,9 +304,7 @@ impl Verified {
 
     /// Check the mapped envelope before the caller chooses its failure policy.
     pub(super) fn checked_extent_location(&self, entry: Entry) -> Option<ExtentLoc> {
-        let Ok(start) = entry.at.narrow::<usize>() else { return None };
-        let len = entry.len.widen_to::<usize>();
-        let record = self.bytes().get(start..)?.get(..len)?;
+        let record = self.checked_payload(&entry)?;
         checked_record(&self.seg, entry, record)
     }
 
@@ -324,9 +322,15 @@ impl Verified {
         sidecar::probe_segment(accel, self.run(), key)
     }
 
-    /// The payload `entry` (of this segment's index) places: no check, the segment is proved.
+    fn checked_payload(&self, entry: &Entry) -> Option<&[u8]> {
+        let Ok(start) = usize::try_from(entry.at) else { return None };
+        self.bytes().get(start..)?.get(..entry.len.widen_to::<usize>())
+    }
+
+    /// The segment proof covers every entry span. As in `Plain::got`, an
+    /// incompatible entry lends no bytes. Scrub reports a bad span separately.
     pub(crate) fn payload(&self, entry: &Entry) -> &[u8] {
-        &self.map.bytes()[entry.at as usize..(entry.at + u64::from(entry.len)) as usize]
+        self.checked_payload(entry).unwrap_or_default()
     }
 
     /// The caller's explicit ask, never a read's: every record's CRC-32C evaluated against its
@@ -341,14 +345,15 @@ impl Verified {
     /// (store-next.md). Findings go to `out`; returns the next entry and the bytes walked.
     pub(crate) fn scrub_from<B: Allocator>(&self, from: usize, budget: u64, out: &mut Vec<Corrupt, B>) -> (usize, u64) {
         let run = self.run();
-        let count = (run.len() / ENTRY).min(self.seg.count as usize);
+        let count = self.seg.count.widen_to::<usize>();
         let mut walked = 0u64;
         let mut i = from;
-        while i < count && (i == from || walked < budget) {
-            self.scrub_entry(run, i, out);
-            walked = walked
-                .saturating_add(u64::from(u32::from_le_bytes(run[i * ENTRY + 40..i * ENTRY + 44].try_into().expect("4 bytes"))))
-                .saturating_add(ENTRY as u64);
+        for row in run.chunks_exact(ENTRY).take(count).skip(from) {
+            if i > from && walked >= budget {
+                break;
+            }
+            let len = self.scrub_entry(row, out);
+            walked = walked.saturating_add(u64::from(len)).saturating_add(ENTRY as u64);
             i += 1;
         }
         (i, walked)
@@ -356,12 +361,15 @@ impl Verified {
 
     /// One entry of the index checked against its payload's CRC-32C, a finding to `out` when
     /// it fails.
-    fn scrub_entry<B: Allocator>(&self, run: &[u8], i: usize, out: &mut Vec<Corrupt, B>) {
-        let entry = match Entry::decode(&run[i * ENTRY..(i + 1) * ENTRY]) {
+    fn scrub_entry<B: Allocator>(&self, row: &[u8], out: &mut Vec<Corrupt, B>) -> u32 {
+        let entry = match Entry::decode(row) {
             Ok(entry) => entry,
             Err(what) => {
-                out.push(Corrupt { key: Key(blaze_ids::ContentId(run[i * ENTRY..i * ENTRY + 32].try_into().expect("32 bytes"))), pack: self.file.share(), what: CorruptWhy::Entry(what) });
-                return;
+                // The row is exactly ENTRY bytes. Even a damaged place leaves the
+                // key and declared length available for reporting and accounting.
+                let raw = Entry::read(row);
+                out.push(Corrupt { key: Key(raw.key), pack: self.file.share(), what: CorruptWhy::Entry(what) });
+                return raw.len;
             }
         };
         // Reject rotted offsets that overlap the header, violate alignment, overflow, or run past
@@ -369,20 +377,21 @@ impl Verified {
         let valid_span = entry.at >= HEADER as u64
             && entry.at % ALIGN == 0
             && entry.at.checked_add(u64::from(entry.len)).is_some_and(|end| end <= self.seg.index_at);
-        if !valid_span {
+        let Some(payload) = self.checked_payload(&entry).filter(|_| valid_span) else {
             out.push(Corrupt {
                 key: Key(entry.key),
                 pack: self.file.share(),
                 what: CorruptWhy::Entry("a rotted index entry's payload span lies outside the segment's payload area"),
             });
-            return;
-        }
-        if record_crc(&entry.key, entry.tag, self.payload(&entry)) != entry.crc {
+            return entry.len;
+        };
+        if record_crc(&entry.key, entry.tag, payload) != entry.crc {
             out.push(Corrupt {
                 key: Key(entry.key),
                 pack: self.file.share(),
                 what: CorruptWhy::Crc { len: entry.len, at: entry.at, crc: entry.crc },
             });
         }
+        entry.len
     }
 }

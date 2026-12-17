@@ -76,6 +76,27 @@
         "crates/blaze-format-core/src/verified_tests.rs",
         "crates/blaze-format-core/src/writer.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H316",
+      "severity": "P1",
+      "summary": "Harden record offsets, schema hashing, integer codecs, verification and writer bounds",
+      "mechanism": "Stream BLAKE3 parts with fixed array destructuring, reflect field offsets, check header and memo ranges, bound direct and indirect initial writer allocations and derive column lengths from actual values. Use checked modular slot lookup for Stage-0. Unrepresentable references fail verification. Short LEB outputs return zero. Invalid cursor writes return PutError and leave bytes unchanged. Keep compile-time layout rejection and test-only iterator assertions.",
+      "files": [
+        "crates/blaze-format-core/src/cursor.rs",
+        "crates/blaze-format-core/src/declared.rs",
+        "crates/blaze-format-core/src/derive_record.rs",
+        "crates/blaze-format-core/src/leb.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/offset.rs",
+        "crates/blaze-format-core/src/placed.rs",
+        "crates/blaze-format-core/src/raw.rs",
+        "crates/blaze-format-core/src/rows.rs",
+        "crates/blaze-format-core/src/schema.rs",
+        "crates/blaze-format-core/src/verified.rs",
+        "crates/blaze-format-core/src/writer.rs"
+      ]
     }
   ],
   "open": [
@@ -96,6 +117,7 @@
   "conclusions": [
     "ZST slice validation is O(1), standalone ZST records reserve a valid position byte, and Rel/Slice DAG verification uses a 64-slot #![no_std] pool with interval-cached UTF-8 checking (#3878, #3895, #3906).",
     "AlignedIn::try_copy_from provides fallible 16-byte-aligned block copying for untrusted wire decoders while preserving infallible copy_from refusal diagnostics (#3906).",
-    "Record::columns, Layout::columns, and FieldList::columns share one bounded visit budget without charging inline containers against reference depth and report allocation failures via ColumnError (#3906)."
+    "Record::columns, Layout::columns, and FieldList::columns share one bounded visit budget without charging inline containers against reference depth and report allocation failures via ColumnError (#3906).",
+    "H316 static audit of all six production rules. No build or test run. Schema-part framing still encodes lengths without separate variant tags, a wire-format design consideration outside this audit."
   ]
 }

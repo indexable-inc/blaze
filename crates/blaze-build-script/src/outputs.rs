@@ -727,7 +727,7 @@ impl<'b> Cursor<'b> {
 
     pub(crate) fn text(&mut self) -> Result<&'b str, RecordError> {
         let at = self.at;
-        let len = self.u32()? as usize;
+        let len = usize::try_from(self.u32()?).map_err(|_| RecordError::Short { at })?;
         core::str::from_utf8(self.take(len)?).map_err(|_| RecordError::NotUtf8 { at })
     }
 
@@ -947,7 +947,8 @@ impl<'b> OutputsRef<'b> {
         }
         let count_at = cur.at;
         let n = cur.u32()?;
-        if n != sections[11].1 {
+        let [.., (_, requests)] = sections;
+        if n != requests {
             return Err(RecordError::CInput { at: count_at });
         }
         let c_at = (cur.at, n);
@@ -963,7 +964,7 @@ impl<'b> OutputsRef<'b> {
         for _ in 0..n {
             let at = cur.at;
             let tree = c_tree_entry(bytes, &mut cur)?;
-            if tree.request >= sections[11].1 || last_request.is_some_and(|last| last >= tree.request)
+            if tree.request >= requests || last_request.is_some_and(|last| last >= tree.request)
                 || !(tree.cwd == "/" || tree.cwd.strip_prefix('/').is_some_and(valid_output_name))
             {
                 return Err(RecordError::CInput { at });
@@ -981,7 +982,8 @@ impl<'b> OutputsRef<'b> {
         // Walk the fixed-width index and the payload together. Verify each distinct
         // blob once, even if many states refer to it by digest.
         let mut index = cur;
-        let size = (n as usize).checked_mul(C_BYTES_ENTRY).ok_or(RecordError::Short { at: cur.at })?;
+        let count = usize::try_from(n).map_err(|_| RecordError::Short { at: cur.at })?;
+        let size = count.checked_mul(C_BYTES_ENTRY).ok_or(RecordError::Short { at: cur.at })?;
         let c_bytes = cur.take(size)?;
         let c_blobs = cur.at;
         let mut last: Option<&[u8]> = None;
@@ -1138,7 +1140,8 @@ impl<'b> OutputsRef<'b> {
     pub fn crate_digest(&self) -> blaze_ids::ContentId {
         let mut hasher = blaze_ids::Hasher::new(CRATE_VIEW);
         hasher.part(self.out_dir.as_bytes());
-        for (body, n) in [self.sections[0], self.sections[2], self.sections[10], self.stored_section] {
+        let [cfgs, _, env, .., files, _] = self.sections;
+        for (body, n) in [cfgs, env, files, self.stored_section] {
             hasher.update(&n.to_le_bytes()).part(body);
         }
         hasher.finish()
@@ -1183,9 +1186,10 @@ impl<'b> OutputsRef<'b> {
 
     /// The entries of `section`, which `open` checked.
     fn entries(&self, section: usize) -> impl Iterator<Item = Entry<'b>> + 'b {
-        let (bytes, n) = self.sections[section];
-        let mut cur = Cursor { bytes, at: 0 };
-        (0..n).map_while(move |_| entry(section, &mut cur).ok())
+        self.sections.get(section).copied().into_iter().flat_map(move |(bytes, n)| {
+            let mut cur = Cursor { bytes, at: 0 };
+            (0..n).map_while(move |_| entry(section, &mut cur).ok())
+        })
     }
 
     pub fn cfgs(&self) -> impl Iterator<Item = (&'b str, Option<&'b str>)> + 'b {
@@ -1296,10 +1300,12 @@ impl<'b> OutputsRef<'b> {
             out.c_trees.push(CTree { request: tree.request, cwd: own(tree.cwd), env });
         }
         for entry in self.c_bytes.chunks_exact(C_BYTES_ENTRY) {
-            let mut digest = [0; 32];
-            digest.copy_from_slice(&entry[..32]);
-            if let Some(bytes) = self.c_held(&digest) {
-                out.hold_c_bytes(digest, bytes, alloc);
+            if let Some(prefix) = entry.get(..32) {
+                let mut digest = [0; 32];
+                digest.copy_from_slice(prefix);
+                if let Some(bytes) = self.c_held(&digest) {
+                    out.hold_c_bytes(digest, bytes, alloc);
+                }
             }
         }
         out

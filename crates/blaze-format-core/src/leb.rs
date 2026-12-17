@@ -124,25 +124,11 @@ const fn continues(len: usize) -> u64 {
 /// and 10th after it. `signed` says whether a 10th byte extends bit 63 or holds it.
 #[inline]
 const fn encode(value: u64, len: usize, signed: bool) -> [u8; MAX_LEN] {
-    let word = (spread(value) | continues(len)).to_le_bytes();
-    let ninth = (value.to_le_bytes()[7] & 0x7f) | if len == MAX_LEN { 0x80 } else { 0 };
-    let tenth = match signed {
-        true => {
-            if (value as i64) < 0 {
-                0x7f
-            } else {
-                0
-            }
-        }
-        false => {
-            if (value as i64) < 0 {
-                1
-            } else {
-                0
-            }
-        }
-    };
-    [word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7], ninth, tenth]
+    let [a, b, c, d, e, f, g, h] = (spread(value) | continues(len)).to_le_bytes();
+    let [.., high] = value.to_le_bytes();
+    let ninth = (high & 0x7f) | if len == MAX_LEN { 0x80 } else { 0 };
+    let tenth = if high < 0x80 { 0 } else if signed { 0x7f } else { 1 };
+    [a, b, c, d, e, f, g, h, ninth, tenth]
 }
 
 /// What the writers append to: blaze's own `blaze_own::Vec<u8, A>`, and `alloc`'s `Vec<u8>`
@@ -209,7 +195,8 @@ impl<A: Allocator> Bytes for blaze_own::Vec<u8, A> {
 fn append<B: Bytes>(out: &mut B, bytes: &[u8; MAX_LEN], len: usize) {
     if len <= 8 && out.room() - out.filled() >= 8 {
         let start = out.filled();
-        out.append_slice(&bytes[..8]);
+        let [a, b, c, d, e, f, g, h, ..] = *bytes;
+        out.append_slice(&[a, b, c, d, e, f, g, h]);
         out.cut(start + len);
     } else if let Some(slice) = bytes.get(..len) {
         out.append_slice(slice);
@@ -219,7 +206,8 @@ fn append<B: Bytes>(out: &mut B, bytes: &[u8; MAX_LEN], len: usize) {
 #[inline]
 fn push_u64<B: Bytes>(out: &mut B, value: u64) {
     if value < 0x80 {
-        out.push_byte(value.to_le_bytes()[0]);
+        let [low, ..] = value.to_le_bytes();
+        out.push_byte(low);
         return;
     }
     let len = len_u64(value);
@@ -229,11 +217,12 @@ fn push_u64<B: Bytes>(out: &mut B, value: u64) {
 #[inline]
 fn push_i64<B: Bytes>(out: &mut B, value: i64) {
     if (-64..64).contains(&value) {
-        out.push_byte(value.to_le_bytes()[0] & 0x7f);
+        let [low, ..] = value.to_le_bytes();
+        out.push_byte(low & 0x7f);
         return;
     }
     let len = len_i64(value);
-    append(out, &encode(value as u64, len, true), len);
+    append(out, &encode(u64::from_le_bytes(value.to_le_bytes()), len, true), len);
 }
 
 /// DEPRECATED (the `alloc` feature): appends `value` unsigned to a vector on the global heap.
@@ -271,15 +260,15 @@ pub fn write_i64_in<A: Allocator>(out: &mut blaze_own::Vec<u8, A>, value: i64) {
 }
 
 /// Writes `value` unsigned at the start of `place`, touching only the bytes it takes, and says
-/// how many that is. Panics when `place` is shorter than [`len_u64`] of it.
+/// how many that is. Returns zero without writing when the destination is too short.
 #[inline]
 pub fn put_u64(place: &mut [u8], value: u64) -> usize {
     let len = len_u64(value);
     let encoded = encode(value, len, false);
-    assert!(place.len() >= len, "LEB128 buffer shorter than encoded length");
-    if let (Some(dst), Some(src)) = (place.get_mut(..len), encoded.get(..len)) {
-        dst.copy_from_slice(src);
-    }
+    let (Some(dst), Some(src)) = (place.get_mut(..len), encoded.get(..len)) else {
+        return 0;
+    };
+    dst.copy_from_slice(src);
     len
 }
 
@@ -287,11 +276,11 @@ pub fn put_u64(place: &mut [u8], value: u64) -> usize {
 #[inline]
 pub fn put_i64(place: &mut [u8], value: i64) -> usize {
     let len = len_i64(value);
-    let encoded = encode(value as u64, len, true);
-    assert!(place.len() >= len, "LEB128 buffer shorter than encoded length");
-    if let (Some(dst), Some(src)) = (place.get_mut(..len), encoded.get(..len)) {
-        dst.copy_from_slice(src);
-    }
+    let encoded = encode(u64::from_le_bytes(value.to_le_bytes()), len, true);
+    let (Some(dst), Some(src)) = (place.get_mut(..len), encoded.get(..len)) else {
+        return 0;
+    };
+    dst.copy_from_slice(src);
     len
 }
 
@@ -299,20 +288,20 @@ pub fn put_i64(place: &mut [u8], value: i64) -> usize {
 /// linker writes.
 #[inline]
 pub const fn padded_u32(value: u32) -> [u8; PADDED] {
-    let b = value.to_le_bytes();
-    let wide = u64::from_le_bytes([b[0], b[1], b[2], b[3], 0, 0, 0, 0]);
-    let word = (spread(wide) | continues(PADDED)).to_le_bytes();
-    [word[0], word[1], word[2], word[3], word[4]]
+    let [a, b, c, d] = value.to_le_bytes();
+    let wide = u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]);
+    let [a, b, c, d, e, ..] = (spread(wide) | continues(PADDED)).to_le_bytes();
+    [a, b, c, d, e]
 }
 
 /// `value` signed in exactly [`PADDED`] bytes, as [`padded_u32`].
 #[inline]
 pub const fn padded_i32(value: i32) -> [u8; PADDED] {
-    let b = value.to_le_bytes();
+    let [a, b, c, d] = value.to_le_bytes();
     let sign = if value < 0 { 0xffu8 } else { 0u8 };
-    let wide = u64::from_le_bytes([b[0], b[1], b[2], b[3], sign, sign, sign, sign]);
-    let word = (spread(wide) | continues(PADDED)).to_le_bytes();
-    [word[0], word[1], word[2], word[3], word[4]]
+    let wide = u64::from_le_bytes([a, b, c, d, sign, sign, sign, sign]);
+    let [a, b, c, d, e, ..] = (spread(wide) | continues(PADDED)).to_le_bytes();
+    [a, b, c, d, e]
 }
 
 /// Writes `value` unsigned in exactly `place.len()` bytes, 1 to [`MAX_LEN`]: the padded form a
@@ -324,7 +313,8 @@ pub fn put_padded_u64(place: &mut [u8], value: u64) -> Result<(), LebError> {
     }
     let last = place.len() - 1;
     for (at, byte) in place.iter_mut().enumerate() {
-        let bits = (value >> (7 * at).min(63)).to_le_bytes()[0] & 0x7f;
+        let [low, ..] = (value >> (7 * at).min(63)).to_le_bytes();
+        let bits = low & 0x7f;
         *byte = if at == last { bits } else { bits | 0x80 };
     }
     Ok(())
@@ -337,7 +327,8 @@ pub fn put_padded_i64(place: &mut [u8], value: i64) -> Result<(), LebError> {
     }
     let last = place.len() - 1;
     for (at, byte) in place.iter_mut().enumerate() {
-        let bits = (value >> (7 * at).min(63)).to_le_bytes()[0] & 0x7f;
+        let [low, ..] = (value >> (7 * at).min(63)).to_le_bytes();
+        let bits = low & 0x7f;
         *byte = if at == last { bits } else { bits | 0x80 };
     }
     Ok(())
@@ -358,7 +349,7 @@ fn decode_u64(rest: &[u8]) -> Result<(u64, usize), LebError> {
     let ends = !word & STOPS;
     if ends != 0 {
         let stop = ends.trailing_zeros();
-        return Ok((compact(word & (u64::MAX >> (63 - stop))), usize::from((stop / 8 + 1).to_le_bytes()[0])));
+        return Ok((compact(word & (u64::MAX >> (63 - stop))), usize::try_from(stop / 8 + 1).map_err(|_| LebError::Overflow)?));
     }
     let low = compact(word);
     let ninth = *rest.get(8).ok_or(LebError::Truncated)?;
@@ -378,7 +369,7 @@ fn decode_short(rest: &[u8]) -> Result<(u64, usize, u32), LebError> {
     for (at, &byte) in rest.iter().enumerate() {
         value |= u64::from(byte & 0x7f) << (7 * at);
         if byte < 0x80 {
-            return Ok((value, at + 1, 7 * (u32::try_from(at).unwrap_or(0) + 1)));
+            return Ok((value, at + 1, 7 * (u32::try_from(at).map_err(|_| LebError::Overflow)? + 1)));
         }
     }
     Err(LebError::Truncated)
@@ -394,7 +385,7 @@ fn decode_i64(rest: &[u8]) -> Result<(i64, usize), LebError> {
     }
     let Some(word) = crate::derive_record::read_le_array::<8>(rest, 0) else {
         let (value, len, bits) = decode_short(rest)?;
-        return Ok((((value << (64 - bits)) as i64) >> (64 - bits), len));
+        return Ok((i64::from_le_bytes((value << (64 - bits)).to_le_bytes()) >> (64 - bits), len));
     };
     let word = u64::from_le_bytes(word);
     let ends = !word & STOPS;
@@ -403,17 +394,17 @@ fn decode_i64(rest: &[u8]) -> Result<(i64, usize), LebError> {
         let len = stop / 8 + 1;
         let unused = 64 - 7 * len;
         let value = compact(word & (u64::MAX >> (63 - stop)));
-        return Ok((((value << unused) as i64) >> unused, usize::from(len.to_le_bytes()[0])));
+        return Ok((i64::from_le_bytes((value << unused).to_le_bytes()) >> unused, usize::try_from(len).map_err(|_| LebError::Overflow)?));
     }
     let low = compact(word);
     let ninth = *rest.get(8).ok_or(LebError::Truncated)?;
     if ninth < 0x80 {
-        return Ok(((((low | (u64::from(ninth) << 56)) << 1) as i64) >> 1, 9));
+        return Ok((i64::from_le_bytes(((low | (u64::from(ninth) << 56)) << 1).to_le_bytes()) >> 1, 9));
     }
     match *rest.get(9).ok_or(LebError::Truncated)? {
         tenth @ (0 | 0x7f) => {
             let high = (u64::from(ninth & 0x7f) << 56) | (u64::from(tenth & 1) << 63);
-            Ok(((low | high) as i64, 10))
+            Ok((i64::from_le_bytes((low | high).to_le_bytes()), 10))
         }
         _ => Err(LebError::Overflow),
     }
@@ -466,7 +457,7 @@ pub fn skip(bytes: &[u8], at: &mut usize) -> Result<(), LebError> {
                 [_, _] => return Err(LebError::Overflow),
                 _ => return Err(LebError::Truncated),
             },
-            ends => usize::from((ends.trailing_zeros() / 8 + 1).to_le_bytes()[0]),
+            ends => usize::try_from(ends.trailing_zeros() / 8 + 1).map_err(|_| LebError::Overflow)?,
         },
         None => rest.iter().position(|&byte| byte < 0x80).ok_or(LebError::Truncated)? + 1,
     };

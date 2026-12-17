@@ -701,7 +701,12 @@ pub fn decide(compile: &Compile<'_, '_>, snippet: &[u8]) -> Decided {
     let mut library = false;
     for &(at, name) in inner.features() {
         match blaze_surface::lang_features::lang(name) {
-            Some(Lang::Removed) => return Decided::Rejected(Rejection::RemovedFeature { at: at as u32, len: name.len() as u32 }),
+            Some(Lang::Removed) => {
+                let (Ok(at), Ok(len)) = (u32::try_from(at), u32::try_from(name.len())) else {
+                    return Decided::Open(Open::Text);
+                };
+                return Decided::Rejected(Rejection::RemovedFeature { at, len });
+            }
             Some(Lang::Accepted | Lang::Unstable) => {}
             None => library = true,
         }
@@ -960,7 +965,11 @@ fn library_features(snippet: &[u8], target: &str, needs: Needs, table: &Table<'_
             Some(false) => {
                 open.get_or_insert(Open::Feature { at });
             }
-            None if listed => return Err(Ok(Rejection::UnknownFeature { at: at as u32, len: name.len() as u32 })),
+            None if listed => {
+                let at = u32::try_from(at).map_err(|_| Err(Open::Text))?;
+                let len = u32::try_from(name.len()).map_err(|_| Err(Open::Text))?;
+                return Err(Ok(Rejection::UnknownFeature { at, len }));
+            }
             None => {
                 open.get_or_insert(Open::Features(needs));
             }

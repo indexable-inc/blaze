@@ -845,7 +845,7 @@ pub(crate) fn format_impl(
         let mut visitor = FmtVisitor::from_context(context);
         let item_indent = offset.block_only().block_indent(context.config);
         visitor.block_indent = item_indent;
-        visitor.last_pos = lo + BytePos(open_pos as u32);
+        visitor.last_pos = lo.checked_add(open_pos).unknown_error()?;
 
         visitor.visit_attrs(&item.attrs, ast::AttrStyle::Inner);
         visitor.visit_impl_items(items);
@@ -1198,7 +1198,7 @@ pub(crate) fn format_trait(
             } else {
                 body_lo - BytePos(1)
             };
-            let comment_lo = item.span.lo() + BytePos(lo as u32);
+            let comment_lo = item.span.lo().checked_add(lo).unknown_error()?;
             if comment_lo < comment_hi {
                 match recover_missing_comment_in_span(
                     mk_sp(comment_lo, comment_hi),
@@ -1255,7 +1255,7 @@ pub(crate) fn format_trait(
     if !items.is_empty() || contains_comment(snippet.get(open_pos..).unknown_error()?) {
         let mut visitor = FmtVisitor::from_context(context);
         visitor.block_indent = offset.block_only().block_indent(context.config);
-        visitor.last_pos = block_span.lo() + BytePos(open_pos as u32);
+        visitor.last_pos = block_span.lo().checked_add(open_pos).unknown_error()?;
 
         for item in items {
             visitor.visit_trait_item(item);

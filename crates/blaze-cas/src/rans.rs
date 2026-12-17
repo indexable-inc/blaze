@@ -3,6 +3,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
+use blaze_int::Int;
 use blaze_own::Vec;
 use core::alloc::Allocator;
 
@@ -22,7 +23,11 @@ pub enum Error {
 
 fn frequencies(input: &[u8]) -> [u32; 256] {
     let mut counts = [0u64; 256];
-    input.iter().for_each(|&byte| counts[usize::from(byte)] += 1);
+    for &byte in input {
+        if let Some(count) = counts.get_mut(usize::from(byte)) {
+            *count += 1;
+        }
+    }
     let present = counts.iter().filter(|&&count| count != 0).count() as u128;
     let budget = u128::from(TOTAL) - present;
     let mut prefix = 0u128;
@@ -32,7 +37,8 @@ fn frequencies(input: &[u8]) -> [u32; 256] {
             return 0;
         }
         prefix += u128::from(count);
-        let apportioned = (prefix * budget / input.len() as u128) as u32;
+        // prefix <= input.len(), so the quotient cannot exceed TOTAL.
+        let apportioned = (prefix * budget / input.len() as u128).saturate::<u32>();
         let frequency = 1 + apportioned - previous;
         previous = apportioned;
         frequency
@@ -59,11 +65,11 @@ pub fn encode<A: Allocator>(input: &[u8], alloc: A) -> Result<Vec<u8, A>, Error>
     let present = frequencies.iter().filter(|&&frequency| frequency != 0).count();
     let header = if present == 1 { 3 } else { 2 + present * 3 + LANES * 4 };
     let mut out = Vec::try_with_capacity_in(header, alloc).map_err(|_| Error::Allocation)?;
-    out.extend_from_slice(&(present as u16).to_le_bytes());
+    out.extend_from_slice(&u16::try_from(present).map_err(|_| Error::Model)?.to_le_bytes());
     for (symbol, &frequency) in frequencies.iter().enumerate().filter(|&(_, &frequency)| frequency != 0) {
-        out.push(symbol as u8);
+        out.push(u8::try_from(symbol).map_err(|_| Error::Model)?);
         if present > 1 {
-            out.extend_from_slice(&(frequency as u16).to_le_bytes());
+            out.extend_from_slice(&u16::try_from(frequency).map_err(|_| Error::Model)?.to_le_bytes());
         }
     }
     if present == 1 {
@@ -78,30 +84,29 @@ pub fn encode<A: Allocator>(input: &[u8], alloc: A) -> Result<Vec<u8, A>, Error>
     for group in input.chunks(LANES).rev() {
         let mut words = [0u8; LANES * 2];
         let mut len = 0;
-        let symbols: [usize; LANES] = core::array::from_fn(|lane| usize::from(group.get(lane).copied().unwrap_or(group[0])));
-        let frequencies = symbols.map(|symbol| frequencies[symbol]);
-        let starts = symbols.map(|symbol| starts[symbol]);
-        let reciprocals = symbols.map(|symbol| reciprocals[symbol]);
-        for lane in (0..group.len()).rev() {
-            if states[lane] >= (UPPER >> SCALE) * frequencies[lane] {
-                words[len..len + 2].copy_from_slice(&(states[lane] as u16).to_be_bytes());
+        for (state, &byte) in states.iter_mut().zip(group).rev() {
+            let symbol = usize::from(byte);
+            let frequency = *frequencies.get(symbol).ok_or(Error::Model)?;
+            let start = *starts.get(symbol).ok_or(Error::Model)?;
+            let reciprocal = *reciprocals.get(symbol).ok_or(Error::Model)?;
+            if *state >= (UPPER >> SCALE) * frequency {
+                let [lo, hi, ..] = state.to_le_bytes();
+                words.get_mut(len..len + 2).ok_or(Error::State)?.copy_from_slice(&[hi, lo]);
                 len += 2;
-                states[lane] >>= 16;
+                *state >>= 16;
             }
-        }
-        out.try_reserve(len).map_err(|_| Error::Allocation)?;
-        out.extend_from_slice(&words[..len]);
-        let advanced: [u32; LANES] = core::array::from_fn(|lane| {
-            let (state, frequency) = (states[lane], frequencies[lane]);
-            let quotient = ((u64::from(state) * reciprocals[lane]) >> 32) as u32;
-            let remainder = state - quotient * frequency;
+            let quotient = u32::try_from((u64::from(*state) * reciprocal) >> 32).map_err(|_| Error::State)?;
+            let remainder = *state - quotient * frequency;
             let correction = u32::from(remainder >= frequency);
-            ((quotient + correction) << SCALE) + remainder - correction * frequency + starts[lane]
-        });
-        states[..group.len()].copy_from_slice(&advanced[..group.len()]);
+            *state = ((quotient + correction) << SCALE) + remainder - correction * frequency + start;
+        }
+        let emitted = words.get(..len).ok_or(Error::State)?;
+        out.try_reserve(emitted.len()).map_err(|_| Error::Allocation)?;
+        out.extend_from_slice(emitted);
     }
-    out[header..].reverse();
-    for (bytes, state) in out[header - LANES * 4..header].chunks_exact_mut(4).zip(states) {
+    out.get_mut(header..).ok_or(Error::Length)?.reverse();
+    let initial = out.get_mut(header - LANES * 4..header).ok_or(Error::Length)?;
+    for (bytes, state) in initial.chunks_exact_mut(4).zip(states) {
         bytes.copy_from_slice(&state.to_le_bytes());
     }
     Ok(out)
@@ -119,7 +124,7 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
         if input.len() != 3 {
             return Err(Error::Length);
         }
-        output.fill(input[2]);
+        output.fill(*input.get(2).ok_or(Error::Length)?);
         return Ok(());
     }
     if !(2..=256).contains(&present) {
@@ -134,15 +139,15 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
     let mut symbols = [0u8; TOTAL as usize];
     let mut total = 0;
     let mut previous = None;
-    for entry in header_bytes[2..header - LANES * 4].chunks_exact(3) {
-        let symbol = entry[0];
-        let frequency = u32::from(u16::from_le_bytes([entry[1], entry[2]]));
+    let entries = header_bytes.get(2..header - LANES * 4).ok_or(Error::Length)?;
+    for &[symbol, lo, hi] in crate::byte_rows::<3>(entries).0 {
+        let frequency = u32::from(u16::from_le_bytes([lo, hi]));
         if frequency == 0 || total + frequency > TOTAL || previous.is_some_and(|last| last >= symbol) {
             return Err(Error::Model);
         }
         previous = Some(symbol);
-        frequencies[usize::from(symbol)] = frequency;
-        symbols[total as usize..(total + frequency) as usize].fill(symbol);
+        *frequencies.get_mut(usize::from(symbol)).ok_or(Error::Model)? = frequency;
+        symbols.get_mut(total as usize..(total + frequency) as usize).ok_or(Error::Model)?.fill(symbol);
         total += frequency;
     }
     if total != TOTAL {
@@ -160,15 +165,13 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
         return Err(Error::State);
     }
     for group in output.chunks_mut(LANES) {
-        let slots = states.map(|state| state & (TOTAL - 1));
-        let decoded = slots.map(|slot| symbols[slot as usize]);
-        let advanced: [u32; LANES] = core::array::from_fn(|lane| {
-            let symbol = usize::from(decoded[lane]);
-            frequencies[symbol] * (states[lane] >> SCALE) + slots[lane] - starts[symbol]
-        });
-        group.copy_from_slice(&decoded[..group.len()]);
-        for lane in 0..group.len() {
-            let mut state = advanced[lane];
+        for (lane, byte) in states.iter_mut().zip(group) {
+            let slot = *lane & (TOTAL - 1);
+            *byte = *symbols.get(slot as usize).ok_or(Error::Model)?;
+            let symbol = usize::from(*byte);
+            let frequency = *frequencies.get(symbol).ok_or(Error::Model)?;
+            let start = *starts.get(symbol).ok_or(Error::Model)?;
+            let mut state = frequency * (*lane >> SCALE) + slot - start;
             if state < LOWER {
                 let (word, rest) = crate::split_prefix::<2>(stream).ok_or(Error::Length)?;
                 state = (state << 16) | u32::from(u16::from_le_bytes(*word));
@@ -177,7 +180,7 @@ pub fn decode(input: &[u8], output: &mut [u8]) -> Result<(), Error> {
                 }
                 stream = rest;
             }
-            states[lane] = state;
+            *lane = state;
         }
     }
     if !stream.is_empty() {

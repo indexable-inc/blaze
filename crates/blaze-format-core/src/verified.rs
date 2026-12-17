@@ -115,7 +115,7 @@ impl<T: Record> Verified<T> {
     /// `T`.
     #[inline(always)]
     unsafe fn within<U: Record>(&self, end: usize) -> &Verified<U> {
-        let prefix = &self.checked_bytes[..end];
+        let (prefix, _) = self.checked_bytes.split_at(end);
         // SAFETY: the prefix starts where this proof's bytes start, the buffer's start (the
         // invariant's first point), and the caller says the `U` ending it holds the rest.
         unsafe { Verified::assume(prefix) }
@@ -161,7 +161,10 @@ impl<T: Record, O: Offset> Verified<Rel<T, O>> {
         }
         // The walk checked `HEADER_LEN <= target` and `target + size_of::<T>() <= field`, so
         // neither sum leaves `0..=Verified::at(self)`.
-        let target = (Verified::at(self) as i64 + offset.distance()) as usize;
+        let Ok(distance) = usize::try_from(offset.distance().unsigned_abs()) else {
+            return None;
+        };
+        let target = Verified::at(self).checked_sub(distance)?;
         // SAFETY: the invariant for a `Rel` (the module's comment): a nonzero offset was checked
         // to reach a `T` aligned for it, ending at or before this field and so inside these
         // bytes, which the deep check accepted.
@@ -177,13 +180,17 @@ impl<T: Record, O: Offset> Verified<Slice<T, O>> {
         if slice.is_empty() {
             return Items { bytes: &[], len: 0, of: PhantomData };
         }
-        let len = O::count(slice.len) as usize;
-        let start = (Verified::at(self) as i64 + slice.offset.distance()) as usize;
+        let len = slice.count();
+        // A nonempty slice points backwards by at most its field position.
+        let Ok(distance) = usize::try_from(slice.offset.distance().unsigned_abs()) else {
+            return Items { bytes: &[], len: 0, of: PhantomData };
+        };
+        let start = Verified::at(self) - distance;
         let end = start + len * size_of::<T>();
         // The invariant for a `Slice`: `len` `T`s from the target, ending at or before
         // this field and so inside these bytes (`end` is in range); `Items` holds them as its
         // last `len * size_of::<T>()` bytes, each aligned and accepted by the deep check.
-        let bytes = &self.checked_bytes[..end];
+        let (bytes, _) = self.checked_bytes.split_at(end);
         Items { bytes, len, of: PhantomData }
     }
 }
@@ -242,13 +249,7 @@ enum Found {
 
 impl Found {
     const fn assert(self) {
-        match self {
-            Found::Field => {}
-            Found::NotAStruct => panic!("a field of a record that is not a struct"),
-            Found::NoField => {
-                panic!("no field of the record has this type at this offset: name it by `field!`")
-            }
-        }
+        assert!(matches!(self, Found::Field), "no field of this type at this offset");
     }
 }
 
@@ -279,7 +280,11 @@ impl<S: 'static, F: 'static, const OFFSET: usize> FieldAt<S, F, OFFSET> {
 #[macro_export]
 macro_rules! field {
     ($verified:expr, $record:ty, $field:ident) => {
-        $crate::Verified::<$record>::field::<_, { ::core::mem::offset_of!($record, $field) }>(
+        $crate::Verified::<$record>::field::<_, {
+            $crate::declared::Reflected::<$record>::offset::<{
+                $crate::declared::Reflected::<$record>::COUNT
+            }>(::core::stringify!($field))
+        }>(
             $verified,
             |record: &$record| &record.$field,
         )
@@ -330,22 +335,20 @@ impl<'a, T: Record> Items<'a, T> {
     /// Item `index` as a proof, `None` past the end.
     #[inline]
     pub fn get(&self, index: usize) -> Option<&'a Verified<T>> {
-        match index < self.len {
-            true => {
-                let end = self.start() + (index + 1) * size_of::<T>();
-                // SAFETY: item `index` ends at `end`, inside the bytes; it is aligned and was
-                // accepted by the deep check (the invariant for a `Slice`), and the prefix
-                // starts at the buffer's start.
-                Some(unsafe { Verified::assume(&self.bytes[..end]) })
-            }
-            false => None,
-        }
+        self.iter().nth(index)
     }
 
     /// Each item as a proof, in order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &'a Verified<T>> + 'a {
-        let items = *self;
-        (0..items.len).map(move |index| items.get(index).expect("an index below the length"))
+        let start = self.start();
+        let bytes = self.bytes;
+        (0..self.len).map(move |index| {
+            let count = index + 1;
+            // The range covers only validated items, including zero-sized ones.
+            let (prefix, _) = bytes.split_at(start + count * size_of::<T>());
+            // SAFETY: the prefix ends after item count - 1 of the checked slice.
+            unsafe { Verified::assume(prefix) }
+        })
     }
 }
 

@@ -60,21 +60,19 @@ impl CodedSymbol {
         })
     }
 
-    fn from_wire(bytes: &[u8]) -> Self {
-        let mut key_sum = [0; 32];
-        key_sum.copy_from_slice(&bytes[8..40]);
+    fn from_wire(bytes: &[u8; SYMBOL_BYTES]) -> Self {
+        let [count, a, b, c, d, hash]: &[[u8; 8]; 6] = blaze_own::pod::cast_ref(bytes);
         Self {
-            count: i64::from_le_bytes(word(&bytes[..8])),
-            key_sum,
-            hash_sum: u64::from_le_bytes(word(&bytes[40..48])),
+            count: i64::from_le_bytes(*count),
+            key_sum: *blaze_own::pod::cast_ref(&[*a, *b, *c, *d]),
+            hash_sum: u64::from_le_bytes(*hash),
         }
     }
 }
 
-fn word<const N: usize>(bytes: &[u8]) -> [u8; N] {
-    let mut out = [0; N];
-    out.copy_from_slice(bytes);
-    out
+fn word(bytes: &Digest) -> u64 {
+    let [first, ..]: &[[u8; 8]; 4] = blaze_own::pod::cast_ref(bytes);
+    u64::from_le_bytes(*first)
 }
 
 /// An independently domain-separated 64-bit purity check.
@@ -82,7 +80,7 @@ pub fn hash_key(key: &Digest) -> u64 {
     if *key == [0; 32] {
         return 0;
     }
-    u64::from_le_bytes(word(&ContentId::of("blaze rateless IBLT purity 1", key).0[..8]))
+    word(&ContentId::of("blaze rateless IBLT purity 1", key).0)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,7 +132,7 @@ pub fn encode_batch(symbols: &[CodedSymbol], out: &mut Vec<u8, Alloc<'_>>) -> Re
         out.extend_from_slice(&symbol.key_sum);
         out.extend_from_slice(&symbol.hash_sum.to_le_bytes());
     }
-    let crc = crc32c::crc32c(&out[start..]);
+    let crc = crc32c::crc32c(out.get(start..).ok_or(Error::Frame)?);
     out.extend_from_slice(&crc.to_le_bytes());
     Ok(())
 }
@@ -147,23 +145,26 @@ pub struct Batch<'a> {
 
 impl<'a> Batch<'a> {
     pub fn decode(bytes: &'a [u8], max_symbols: usize) -> Result<Self, Error> {
-        let header = bytes.get(..HEADER_BYTES).ok_or(Error::Frame)?;
-        if &header[..4] != MAGIC || u32::from_le_bytes(word(&header[4..8])) != VERSION {
+        let header = crate::prefix::<HEADER_BYTES>(bytes).ok_or(Error::Frame)?;
+        let [magic, version, count]: &[[u8; 4]; 3] = blaze_own::pod::cast_ref(header);
+        if magic != MAGIC || u32::from_le_bytes(*version) != VERSION {
             return Err(Error::Frame);
         }
-        let count = usize::try_from(u32::from_le_bytes(word(&header[8..12]))).map_err(|_| Error::Frame)?;
+        let count = usize::try_from(u32::from_le_bytes(*count)).map_err(|_| Error::Frame)?;
         if count > max_symbols || batch_len(count)? != bytes.len() {
             return Err(Error::Frame);
         }
         let end = bytes.len() - CHECKSUM_BYTES;
-        if crc32c::crc32c(&bytes[..end]) != u32::from_le_bytes(word(&bytes[end..])) {
+        let (frame, checksum) = bytes.split_at(end);
+        let checksum = crate::prefix::<CHECKSUM_BYTES>(checksum).ok_or(Error::Frame)?;
+        if crc32c::crc32c(frame) != u32::from_le_bytes(*checksum) {
             return Err(Error::Frame);
         }
-        Ok(Self { body: &bytes[HEADER_BYTES..end] })
+        Ok(Self { body: frame.get(HEADER_BYTES..).ok_or(Error::Frame)? })
     }
 
     pub fn symbols(&self) -> impl ExactSizeIterator<Item = CodedSymbol> + '_ {
-        self.body.chunks_exact(SYMBOL_BYTES).map(CodedSymbol::from_wire)
+        crate::byte_rows::<SYMBOL_BYTES>(self.body).0.iter().map(CodedSymbol::from_wire)
     }
 }
 
@@ -177,7 +178,7 @@ pub struct RandomMapping {
 impl RandomMapping {
     pub fn new(key: &Digest) -> Self {
         let seed = ContentId::of("blaze rateless IBLT mapping 1", key);
-        Self { prng: u64::from_le_bytes(word(&seed.0[..8])) | 1, last_idx: 0 }
+        Self { prng: word(&seed.0) | 1, last_idx: 0 }
     }
 
     pub fn index(&self) -> u64 {
@@ -240,8 +241,8 @@ impl<'a> Schedule<'a> {
             if next != index {
                 break;
             }
-            cell = cell.combine(self.items[item], subtract)?;
-            if let Some(next) = self.mapping[item].advance() {
+            cell = cell.combine(*self.items.get(item).ok_or(Error::Corrupt)?, subtract)?;
+            if let Some(next) = self.mapping.get_mut(item).ok_or(Error::Corrupt)?.advance() {
                 self.next.push_pop((next, item));
             } else {
                 self.next.pop().ok_or(Error::Corrupt)?;
@@ -343,11 +344,11 @@ impl<'a> Decoder<'a> {
         self.cells.try_push(CodedSymbol::default()).map_err(|_| Error::Capacity)?;
         self.replace(index, cell)?;
         while let Some(index) = self.work.pop() {
-            let pure = self.cells[index];
+            let pure = *self.cells.get(index).ok_or(Error::Corrupt)?;
             // Previous peels may already have cleared this candidate.
             if pure.pure() {
                 self.peel(index, pure)?;
-                if self.cells[0].is_zero() && self.nonzero != 0 {
+                if self.cells.first().ok_or(Error::Corrupt)?.is_zero() && self.nonzero != 0 {
                     return Err(Error::Corrupt);
                 }
             }
@@ -356,7 +357,8 @@ impl<'a> Decoder<'a> {
     }
 
     fn replace(&mut self, index: usize, after: CodedSymbol) -> Result<(), Error> {
-        if !self.cells[index].is_zero() {
+        let cell = self.cells.get_mut(index).ok_or(Error::Corrupt)?;
+        if !cell.is_zero() {
             self.nonzero -= 1;
         }
         if !after.is_zero() {
@@ -365,7 +367,7 @@ impl<'a> Decoder<'a> {
                 self.work.try_push(index).map_err(|_| Error::Capacity)?;
             }
         }
-        self.cells[index] = after;
+        *cell = after;
         Ok(())
     }
 
@@ -379,7 +381,7 @@ impl<'a> Decoder<'a> {
         while mapping.index() < end {
             let visit = usize::try_from(mapping.index()).map_err(|_| Error::Capacity)?;
             found |= visit == index;
-            let residual = self.cells[visit].combine(pure, true)?;
+            let residual = self.cells.get(visit).ok_or(Error::Corrupt)?.combine(pure, true)?;
             self.replace(visit, residual)?;
             if mapping.advance().is_none() {
                 break;

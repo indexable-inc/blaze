@@ -29,7 +29,6 @@
 
 use core::cell::RefCell;
 use core::cmp::min;
-use std::collections::HashMap;
 use core::fmt;
 use std::io::{self, Write};
 use core::mem;
@@ -115,6 +114,10 @@ pub mod workspace;
 
 /// The rustfmt this crate follows; a rustfmt.toml's `required_version` is checked against it.
 pub(crate) const RUSTFMT_VERSION: &str = "1.11.0";
+
+// Limit speculative reservations in bytes for strings and elements for vectors.
+// Actual output can grow beyond this as it is produced.
+const MAX_INITIAL_CAPACITY: usize = 4096;
 
 /// The various errors that can occur during formatting. Note that not all of
 /// these can currently be propagated to clients.
@@ -279,7 +282,7 @@ impl blaze_own::LocalShare for FormatReport {}
 impl FormatReport {
     fn new() -> FormatReport {
         FormatReport {
-            internal: Rc::new(RefCell::new((HashMap::new(), ReportedErrors::default()))),
+            internal: Rc::new(RefCell::new((FormatErrorMap::new(), ReportedErrors::default()))),
             non_formatted_ranges: Vec::new(),
         }
     }
@@ -373,7 +376,7 @@ impl fmt::Display for FormatReport {
 fn format_snippet(snippet: &str, config: &Config, is_macro_def: bool) -> Option<FormattedSnippet> {
     let mut config = config.clone();
     panic::catch_unwind(|| {
-        let mut out: Vec<u8> = Vec::with_capacity(snippet.len());
+        let mut out: Vec<u8> = Vec::with_capacity(snippet.len().min(crate::MAX_INITIAL_CAPACITY));
         config.set().emit_mode(config::EmitMode::Stdout);
         config.set().verbose(Verbosity::Quiet);
         config.set().show_parse_errors(false);
@@ -419,7 +422,7 @@ fn format_code_block(
 
     fn enclose_in_main_block(s: &str, config: &Config) -> String {
         let indent = Indent::from_width(config, config.tab_spaces());
-        let mut result = String::with_capacity(s.len());
+        let mut result = String::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
         result.push_str(FN_MAIN_PREFIX);
         let mut need_indent = true;
         for (kind, line) in LineClasses::new(s) {
@@ -436,7 +439,7 @@ fn format_code_block(
 
     // Wrap the given code block with `fn main()` if it does not have one.
     let snippet = enclose_in_main_block(code_snippet, config);
-    let mut result = String::with_capacity(snippet.len());
+    let mut result = String::with_capacity(snippet.len().min(crate::MAX_INITIAL_CAPACITY));
     let mut is_first = true;
 
     // While formatting the code, ignore the config's newline style setting and always use "\n"

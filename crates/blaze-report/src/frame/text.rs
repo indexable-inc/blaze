@@ -175,16 +175,15 @@ pub(crate) fn escape(c: char, unicode: bool) -> ([u8; 12], u8, u32) {
             let len = picture.encode_utf8(&mut buf).len();
             return (buf, len as u8, 1);
         }
-        buf[0] = b'^';
-        buf[1] = if cp == 0x7f { b'?' } else { (cp as u8) + 0x40 };
-        return (buf, 2, 2);
+        let code = if cp == 0x7f { b'?' } else { (cp as u8) + 0x40 };
+        return ([b'^', code, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 2, 2);
     }
     // `\u{` hex `}`: at most 10 bytes.
-    buf[..3].copy_from_slice(b"\\u{");
     let bits = 32 - cp.leading_zeros();
     let digits = (bits / 4 + if bits % 4 != 0 { 1 } else { 0 }).max(1);
     let hex = (0..digits).rev().map(|at| blaze_hex::digit(((cp >> (at * 4)) & 0xf) as u8));
-    for (slot, byte) in buf.iter_mut().skip(3).zip(hex.chain(core::iter::once(b'}'))) {
+    let bytes = b"\\u{".iter().copied().chain(hex).chain(core::iter::once(b'}'));
+    for (slot, byte) in buf.iter_mut().zip(bytes) {
         *slot = byte;
     }
     let len = 4 + digits;
@@ -200,10 +199,8 @@ fn escape_text(bytes: &[u8; 12], len: u8) -> &str {
 
 /// `\xNN` for a byte that is not UTF-8.
 pub(crate) fn escape_byte(byte: u8) -> ([u8; 12], u8, u32) {
-    let mut buf = [0u8; 12];
-    buf[..2].copy_from_slice(b"\\x");
-    buf[2..4].copy_from_slice(&blaze_hex::byte_upper(byte));
-    (buf, 4, 4)
+    let [high, low] = blaze_hex::byte_upper(byte);
+    ([b'\\', b'x', high, low, 0, 0, 0, 0, 0, 0, 0, 0], 4, 4)
 }
 
 /// Cells for `bytes` (source text starting at file byte `base`, or a message when `base` is
@@ -245,12 +242,12 @@ pub(crate) fn push_cells<'t>(
                         push(cells, &mut col, byte, Show::Esc(buf, len), width, Class::Escape);
                     } else {
                         let Some(text) = cluster.get(inner..inner + c.len_utf8()) else { return col };
-                        let width = blaze_unicode::str_width(text) as u32;
+                        let width = u32::try_from(blaze_unicode::str_width(text)).unwrap_or(u32::MAX);
                         push(cells, &mut col, byte, Show::Str(text), width, class);
                     }
                 }
             } else {
-                let width = blaze_unicode::str_width(cluster) as u32;
+                let width = u32::try_from(blaze_unicode::str_width(cluster)).unwrap_or(u32::MAX);
                 push(cells, &mut col, byte, Show::Str(cluster), width, class);
             }
             offset += cluster.len();
@@ -277,7 +274,7 @@ pub(crate) fn safe_width(text: &str, unicode: bool) -> u32 {
                 });
             }
         } else {
-            width = width.saturating_add(blaze_unicode::str_width(cluster) as u32);
+            width = width.saturating_add(u32::try_from(blaze_unicode::str_width(cluster)).unwrap_or(u32::MAX));
         }
     }
     width
@@ -477,7 +474,7 @@ impl<'o, 'a> Pen<'o, 'a> {
         for cluster in blaze_unicode::graphemes(text) {
             if !cluster.contains('\t') && !cluster.chars().any(needs_escape) {
                 self.out.str(cluster);
-                self.cols = self.cols.saturating_add(blaze_unicode::str_width(cluster) as u32);
+                self.cols = self.cols.saturating_add(u32::try_from(blaze_unicode::str_width(cluster)).unwrap_or(u32::MAX));
                 continue;
             }
             for c in cluster.chars() {
@@ -563,7 +560,7 @@ impl<'o, 'a> Pen<'o, 'a> {
                 self.spaces(padding);
             }
             first = false;
-            self.put(Style::PLAIN, line, cols as u32);
+            self.put(Style::PLAIN, line, u32::try_from(cols).unwrap_or(u32::MAX));
         });
     }
 

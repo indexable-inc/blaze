@@ -72,7 +72,9 @@ fn file_read_exact_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> 
                 "failed to fill whole buffer on positioned read",
             ));
         }
-        out = &mut out[n..];
+        out = out.get_mut(n..).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "positioned read exceeded its buffer")
+        })?;
         at = at.checked_add(n as u64).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "positioned read offset overflow")
         })?;
@@ -388,7 +390,7 @@ impl<A: Allocator + Clone> Driven<Native, A> {
         // A staged mapping can be renamed after open_files passed it.
         open_for_pread(&self.root, &mut self.files, seg_id, &placed.file)?;
         let file = self.files.get(&placed.file).ok_or(StoreError::Unfinished { what: "opening a mapped segment for pread" })?;
-        let len = placed.len as usize;
+        let len = placed.len.widen_to::<usize>();
         out.try_reserve_exact(len.saturating_sub(out.len())).map_err(|e| StoreError::Io {
             doing: "allocating a record for pread",
             file: StoreFile::Segment { id: seg_id },
@@ -406,7 +408,9 @@ impl<A: Allocator + Clone> Driven<Native, A> {
     fn open_files(&mut self) -> Result<(), StoreError> {
         let count = self.core.mapped_count();
         for at in self.opened_maps..count {
-            let (seg_id, file) = self.core.mapped_segment_file(at);
+            let (seg_id, file) = self.core.mapped_segment_file(at).ok_or(StoreError::Unfinished {
+                what: "locating a mapped segment for pread",
+            })?;
             open_for_pread(&self.root, &mut self.files, seg_id, file)?;
             self.opened_maps = at + 1;
         }
@@ -510,7 +514,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         static NEXT_OWNER: blaze_own::CachePadded<AtomicU32> = blaze_own::CachePadded::new(AtomicU32::new(0));
         let previous = NEXT_OWNER.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1))
             .map_err(|_| StoreError::Other { what: "private segment owner space exhausted" })?;
-        self.core.set_stage_owner(previous + 1);
+        self.core.set_stage_owner(previous + 1)?;
         let it = &mut self;
         it.run_par("opening the plain store", par)?;
         if !it.core.ready() {
@@ -680,7 +684,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                 }
             }
         };
-        Ok(Some(self.core.mapped_at(map).lend_extent(loc, self.core.generation())?))
+        Ok(Some(self.core.try_mapped_at(map).ok_or(ExtentError::CorruptEnvelope)?.lend_extent(loc, self.core.generation())?))
     }
 
     pub fn core(&self) -> &Plain<A> {
@@ -822,7 +826,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         if lost.len() <= from {
             return;
         }
-        for lost in &lost[from..] {
+        for lost in lost.iter().skip(from) {
             blaze_trace::warn!(target: "blaze_cas::plain", file = %lost.file, records = ?lost.records, "lost in a power cut: {}", lost.why);
         }
         self.core.handed();
@@ -1431,7 +1435,10 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         // What is held is asked of every row, not of the mapped ones alone.
         self.map_all_for_maintenance()?;
         let alloc = self.core.alloc().clone();
-        let mut missing: Vec<RecordRef, &A> = Vec::with_capacity_in(keys.len(), &alloc);
+        let mut missing: Vec<RecordRef, &A> = Vec::new_in(&alloc);
+        missing.try_reserve_exact(keys.len()).map_err(|e| StoreError::Io {
+            doing: "allocating missing fetch records", file: StoreFile::Directory, error: format!("{} records: {e}", keys.len()),
+        })?;
         for ask in keys {
             match self.core.get_in(&[namespace], &Key(ask.key)) {
                 None => missing.push(*ask),
@@ -1444,7 +1451,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             }
         }
         missing.sort_unstable_by_key(|it| (it.key, it.tag.0));
-        if missing.windows(2).any(|pair| pair[0].key == pair[1].key && pair[0].tag != pair[1].tag) {
+        if missing.windows(2).any(|pair| matches!(pair, [a, b] if a.key == b.key && a.tag != b.tag)) {
             return Err(StoreError::Other { what: "one fetch requested different record kinds under the same key" });
         }
         missing.dedup_by(|a, b| a.key == b.key);
@@ -1463,7 +1470,10 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             segments.insert(it.segment.digest(), it.segment);
         }
         drop(missing);
-        let mut wanted = Vec::with_capacity_in(segments.len(), alloc);
+        let mut wanted = Vec::new_in(alloc);
+        wanted.try_reserve_exact(segments.len()).map_err(|e| StoreError::Io {
+            doing: "allocating fetch references", file: StoreFile::Directory, error: format!("{} segments: {e}", segments.len()),
+        })?;
         wanted.extend(segments.into_values());
         self.pull(source, verifier, namespace, &wanted)
     }
@@ -1477,7 +1487,10 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         adopted.try_reserve_exact(wanted.len()).map_err(|e| StoreError::Io {
             doing: "allocating fetched segment rows", file: StoreFile::Directory, error: format!("{} segments: {e}", wanted.len()),
         })?;
-        let mut ids = Vec::with_capacity_in(wanted.len(), self.core.alloc().clone());
+        let mut ids = Vec::new_in(self.core.alloc().clone());
+        ids.try_reserve_exact(wanted.len()).map_err(|e| StoreError::Io {
+            doing: "allocating fetched segment IDs", file: StoreFile::Directory, error: format!("{} segments: {e}", wanted.len()),
+        })?;
         let first = self.driver_tags() + 5;
         let write_tag = EffectTag(first);
         let barrier_tag = EffectTag(first + 1);
@@ -1511,7 +1524,9 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                 return Err(StoreError::Layout { segment, what: "the fetched index disagrees with its reference or signed record count", at: described.index_at });
             }
             let mut seg = Segment::of(&described, want.size());
-            seg.temperature = format::temperature(&bytes);
+            seg.temperature = format::temperature(&bytes).ok_or(StoreError::Layout {
+                segment, what: "missing segment footer", at: described.index_at,
+            })?;
             let temp = self.core.fresh_pull_temp()?;
             let write = Effect::WriteUnsynced { file: temp.share(), bytes, tag: write_tag };
             let barrier = Effect::Barrier { file: temp.share(), tag: barrier_tag };

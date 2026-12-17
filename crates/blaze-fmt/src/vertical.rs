@@ -5,7 +5,7 @@
 use core::cmp;
 
 use crate::ast;
-use crate::span::{BytePos, Span};
+use crate::span::Span;
 use crate::iter::IterExt;
 
 use crate::comment::{combine_strs_with_missing_comments, find_comment_end};
@@ -106,7 +106,7 @@ pub(crate) fn rewrite_with_alignment<T: AlignedItem>(
             // comma immediately follows a field can split a UTF-8 comment.
             if comment.starts_with("//") || comment.starts_with("/*") {
                 let leading = snippet.len() - comment.len();
-                after_comma + BytePos((leading + find_comment_end(comment)?) as u32)
+                after_comma.checked_add(leading.checked_add(find_comment_end(comment)?)?)?
             } else {
                 after_comma
             }

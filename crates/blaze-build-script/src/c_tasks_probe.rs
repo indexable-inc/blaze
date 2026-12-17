@@ -1456,7 +1456,8 @@ impl<'a> Table<'a> {
                 "rows" => 4,
                 _ => return Err(parse.shape("a key of comment, form, made_by, sources, rows")),
             };
-            if core::mem::replace(&mut seen[slot], true) {
+            let present = seen.get_mut(slot).ok_or_else(|| parse.shape("a known table key"))?;
+            if core::mem::replace(present, true) {
                 return Err(parse.error(TableWhy::TwoKeys));
             }
             match slot {
@@ -1493,7 +1494,7 @@ impl<'a> Table<'a> {
                 }
             }
         }
-        if !seen[1] || !seen[4] {
+        if !matches!(seen, [_, true, _, _, true]) {
             return Err(parse.shape("`form` and `rows`"));
         }
         if parse.reader.next().map_err(|e| TableError { at: e.at, why: TableWhy::Json(e.what) })?.is_some() {
@@ -1578,7 +1579,7 @@ impl<'b> Asked<'b, '_> {
 
 fn spellings<'a, 'p>(paths: &'p [(GuardedString<'_>, &'p str)], spawn: &Spawn<'p>) -> Scratch<'a, (&'p str, &'p str)>
 using alloc: Alloc<'a> {
-    let mut pairs = Scratch::with_capacity(paths.len() + 3);
+    let mut pairs = Scratch::with_capacity(paths.len().saturating_add(3));
     for (spelled, actual) in paths {
         pairs.push((spelled.as_str(), *actual));
     }
@@ -1681,17 +1682,15 @@ fn extension(path: &str) -> &str {
 
 fn push_decimal(out: &mut GuardedString<'_>, value: u32) {
     let mut digits = [0u8; 10];
-    let mut at = digits.len();
     let mut left = value;
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (left % 10) as u8;
+    for digit in digits.iter_mut().rev() {
+        *digit = b'0' + (left % 10) as u8;
         left /= 10;
         if left == 0 {
             break;
         }
     }
-    for digit in &digits[at..] {
+    for digit in digits.iter().skip_while(|&&byte| byte == 0) {
         out.push(char::from(*digit));
     }
 }

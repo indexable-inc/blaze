@@ -165,7 +165,7 @@ pub(crate) fn combine_strs_with_missing_comments(
         prev_str, next_str, span, shape
     );
 
-    let mut result = String::with_capacity(prev_str.len());
+    let mut result = String::with_capacity(prev_str.len().min(crate::MAX_INITIAL_CAPACITY));
     result.push_str(prev_str);
     let mut allow_one_line = !prev_str.contains('\n') && !next_str.contains('\n');
     let first_sep =
@@ -595,7 +595,7 @@ impl<'a> CommentRewrite<'a> {
         let indent_str = shape.indent.to_string_with_newline(config).to_string();
 
         let mut cr = CommentRewrite {
-            result: String::with_capacity(orig.len()),
+            result: String::with_capacity(orig.len().min(crate::MAX_INITIAL_CAPACITY)),
             code_block_buffer: String::with_capacity(128),
             is_prev_line_multi_line: false,
             code_block_attr: None,
@@ -625,7 +625,7 @@ impl<'a> CommentRewrite<'a> {
     }
 
     fn join_block(s: &str, sep: &str) -> String {
-        let mut result = String::with_capacity(s.len());
+        let mut result = String::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
         let mut iter = s.lines().peekable();
         while let Some(line) = iter.next() {
             result.push_str(line);
@@ -1761,7 +1761,7 @@ pub(crate) fn recover_comment_removed(
 }
 
 pub(crate) fn filter_normal_code(code: &str) -> String {
-    let mut buffer = String::with_capacity(code.len());
+    let mut buffer = String::with_capacity(code.len().min(crate::MAX_INITIAL_CAPACITY));
     LineClasses::new(code).for_each(|(kind, line)| {
         if !kind.is_comment() {
             buffer.push_str(&line);

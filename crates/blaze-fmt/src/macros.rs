@@ -459,7 +459,7 @@ pub(crate) fn rewrite_macro_def(
         vec![HeaderPart::new("macro_rules!", span.with_hi(pos))]
     } else {
         let macro_lo = context.snippet_provider.span_before(span, "macro");
-        let macro_hi = macro_lo + BytePos("macro".len() as u32);
+        let Some(macro_hi) = macro_lo.checked_add("macro".len()) else { return snippet };
         vec![
             HeaderPart::visibility(context, vis),
             HeaderPart::new("macro", mk_sp(macro_lo, macro_hi)),
@@ -528,7 +528,7 @@ pub(crate) fn rewrite_macro_def(
 // Substitute only complete, contiguous metavariables. Repetitions, escaped dollars and
 // intervening trivia need token-level handling, so leave those definitions intact.
 fn replace_names(input: &str) -> Option<(String, HashMap<&str, usize>)> {
-    let mut result = String::with_capacity(input.len());
+    let mut result = String::with_capacity(input.len().min(crate::MAX_INITIAL_CAPACITY));
     let mut names = HashMap::new();
     for (kind, (i, c)) in CharClasses::new(input.char_indices()) {
         if kind == FullCodeCharKind::Normal && c == '$' {
@@ -562,7 +562,7 @@ fn restore_names(body: String, mut names: HashMap<&str, usize>) -> Option<String
     if names.is_empty() {
         return Some(body);
     }
-    let mut restored = String::with_capacity(body.len());
+    let mut restored = String::with_capacity(body.len().min(crate::MAX_INITIAL_CAPACITY));
     let separator = |c| !blaze_unicode::is_xid_continue(c);
     for part in body.split_inclusive(separator) {
         if let Some(rest) = part.strip_prefix('z') {
@@ -614,7 +614,7 @@ fn dedent_macro_body(body: &str, indent: usize, config: &crate::config::Config) 
     if indent == 0 {
         return None;
     }
-    let mut out = String::with_capacity(body.len());
+    let mut out = String::with_capacity(body.len().min(crate::MAX_INITIAL_CAPACITY));
     let mut need_indent = true;
     for (i, (kind, line)) in LineClasses::new(body).enumerate() {
         let mut kept = line.as_str();
@@ -1617,7 +1617,7 @@ fn format_cfg_select(
     delim_token: Delimiter,
     ts: &TokenStream,
 ) -> RewriteResult {
-    let mut rewrite = String::with_capacity(context.snippet(span).len());
+    let mut rewrite = String::with_capacity(context.snippet(span).len().min(crate::MAX_INITIAL_CAPACITY));
     rewrite.push_str(name);
 
     let (opening_delim, closing_delim) = match delim_token {

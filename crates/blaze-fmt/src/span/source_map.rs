@@ -46,22 +46,28 @@ impl SourceFile {
         })
     }
 
-    fn new(name: FileName, src: String, original: Option<Arc<String>>, start_pos: BytePos) -> SourceFile {
+    fn new(
+        name: FileName,
+        src: String,
+        original: Option<Arc<String>>,
+        start_pos: BytePos,
+        source_len: u32,
+    ) -> SourceFile {
         let mut lines = vec![0];
         let mut continuations = vec![0];
         let mut extra = 0;
-        for (i, b) in src.bytes().enumerate() {
+        for (end, b) in (1..=source_len).zip(src.bytes()) {
             if b == b'\n' {
-                lines.push(i as u32 + 1);
+                lines.push(end);
             }
             extra += u32::from(b & 0xc0 == 0x80);
-            if (i + 1) % Self::BLOCK == 0 {
+            if end as usize % Self::BLOCK == 0 {
                 continuations.push(extra);
             }
         }
         SourceFile {
             name,
-            source_len: src.len() as u32,
+            source_len,
             src: Some(Arc::new(src)),
             original,
             start_pos,
@@ -252,7 +258,7 @@ impl SourceMap {
         let mut files = self.files.try_borrow_mut().map_err(|err| {
             io::Error::other(format!("cannot register {name} while source files are borrowed: {err}"))
         })?;
-        let file = Arc::new(SourceFile::new(name, src, original, start_pos));
+        let file = Arc::new(SourceFile::new(name, src, original, start_pos, size));
         files.push(share_arc(&file));
         self.by_name.borrow_mut().insert(file.name.clone(), share_arc(&file));
         self.used_address_space.set(next);

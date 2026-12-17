@@ -27,6 +27,19 @@
       "files": [
         "crates/blaze-profile/src/heat.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H316",
+      "severity": "P1",
+      "summary": "Check profile storage and tree access and make GC diagnostics deterministic",
+      "mechanism": "Check slab, radix and heat tree lookups and conversions. Validate manifest size against the wire limit before allocating, bound reclaim buffers and select the smallest invalid record hash. Six-rule static audit only. No builds or tests.",
+      "files": [
+        "crates/blaze-profile/src/dedup.rs",
+        "crates/blaze-profile/src/gc.rs",
+        "crates/blaze-profile/src/generation.rs",
+        "crates/blaze-profile/src/heat.rs"
+      ]
     }
   ],
   "open": [],

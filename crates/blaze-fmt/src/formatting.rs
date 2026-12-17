@@ -2,7 +2,7 @@
 
 // High level formatting functions.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use core::ops::Range;
 use std::time::Instant;
@@ -211,7 +211,7 @@ impl<'a, T: FormatHandler + 'a> FormatContext<'a, T> {
             blaze_own::LocalShare::local_share(&self.report),
         );
         visitor.skip_context.update_with_attrs(&self.krate.attrs);
-        visitor.buffer.reserve(snippet_provider.entire_snippet().len());
+        visitor.buffer.reserve(snippet_provider.entire_snippet().len().min(crate::MAX_INITIAL_CAPACITY));
         visitor.is_macro_def = is_macro_def;
         visitor.last_pos = snippet_provider.start_pos();
         visitor.skip_empty_lines(snippet_provider.end_pos());
@@ -371,7 +371,7 @@ impl FormattingError {
     }
 }
 
-pub(crate) type FormatErrorMap = HashMap<FileName, Vec<FormattingError>>;
+pub(crate) type FormatErrorMap = BTreeMap<FileName, Vec<FormattingError>>;
 
 #[derive(Default, Debug, PartialEq)]
 pub(crate) struct ReportedErrors {

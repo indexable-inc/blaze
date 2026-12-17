@@ -19,13 +19,15 @@ pub enum Width {
 
 pub struct RibbonFilter<A: Allocator> {
     bytes: Vec<u8, A>,
+    starts: usize,
+    width: usize,
 }
 
 #[derive(Clone, Copy)]
 pub struct RibbonFilterRef<'a> {
     starts: usize,
     width: usize,
-    planes: &'a [u8],
+    bytes: &'a [u8],
 }
 
 fn band(key: &[u8; 32], starts: usize) -> (usize, u128) {
@@ -33,6 +35,7 @@ fn band(key: &[u8; 32], starts: usize) -> (usize, u128) {
     // remain zero so even dependent equations are consistent without retries.
     let [position, low, high] = crate::index_words(key, BAND_SEED);
     let row = (u128::from(high) << 64) | u128::from(low) | 1;
+    // The high product is bounded by starts, which fits usize.
     (((u128::from(position) * starts as u128) >> 64) as usize, row)
 }
 
@@ -111,7 +114,7 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
                 Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => None,
             }
         })?;
-        Some(Self { bytes })
+        Some(Self { bytes, starts: band_starts(keys.len())?, width: width as usize })
     }
 
     /// Give the caller the encoded length to reserve its whole frame, then solve
@@ -129,7 +132,7 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
         frame.extend_from_slice(&starts.to_le_bytes());
         frame.push(BAND_TAG | width as u8);
         frame.resize(end, 0);
-        let bytes = &mut frame[prefix..];
+        let planes = frame.get_mut(prefix + HEADER..end)?;
         let mut pivots = match Vec::try_with_capacity_in(slots, alloc) {
             Ok(pivots) => pivots,
             Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => return None,
@@ -138,29 +141,31 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
         for key in keys {
             let (mut slot, mut row) = band(key, starts as usize);
             while row != 0 {
-                if pivots[slot] == 0 {
-                    pivots[slot] = row;
+                let pivot = pivots.get_mut(slot)?;
+                if *pivot == 0 {
+                    *pivot = row;
                     break;
                 }
-                row ^= pivots[slot];
+                row ^= *pivot;
                 let shift = row.trailing_zeros();
-                slot += shift as usize;
+                slot = slot.checked_add(shift as usize)?;
                 row = row.checked_shr(shift).unwrap_or(0);
             }
         }
         let mut seed = blaze_ids::b3::Hasher::new_derive_key("blaze homogeneous ribbon free variables 1");
         keys.iter().for_each(|key| { seed.update(key); });
-        seed.finalize_xof().fill(&mut bytes[HEADER..]);
+        seed.finalize_xof().fill(planes);
         let width = width as usize;
         for (slot, &row) in pivots.iter().enumerate().rev() {
             if row == 0 {
                 continue;
             }
             for bit in 0..width {
-                let parity = parity(&bytes[HEADER..], width, slot, row >> 1 << 1, bit)?;
-                let at = HEADER + (slot / 64 * width + bit) * 8 + slot % 64 / 8;
+                let parity = parity(planes, width, slot, row >> 1 << 1, bit)?;
+                let at = (slot / 64 * width + bit) * 8 + slot % 64 / 8;
                 let mask = 1 << (slot % 8);
-                bytes[at] = (bytes[at] & !mask) | (parity as u8 * mask);
+                let byte = planes.get_mut(at)?;
+                *byte = (*byte & !mask) | (u8::from(parity != 0) * mask);
             }
         }
         Some(frame)
@@ -171,14 +176,14 @@ impl<A: Allocator + Clone> RibbonFilter<A> {
     }
 
     pub fn as_ref(&self) -> RibbonFilterRef<'_> {
-        RibbonFilterRef::from_bytes(self.as_bytes()).expect("built Ribbon layout")
+        RibbonFilterRef { starts: self.starts, width: self.width, bytes: &self.bytes }
     }
 }
 
 fn parity(planes: &[u8], width: usize, slot: usize, row: u128, bit: usize) -> Option<u32> {
     let shift = slot % 64;
     let mut at = (slot / 64 * width + bit) * 8;
-    let mut mask = (row as u64) << shift;
+    let mut mask = ((row & u128::from(u64::MAX)) as u64) << shift;
     let mut rest = row >> (64 - shift);
     let mut matched = 0;
     loop {
@@ -187,7 +192,7 @@ fn parity(planes: &[u8], width: usize, slot: usize, row: u128, bit: usize) -> Op
         if rest == 0 {
             break;
         }
-        mask = rest as u64;
+        mask = (rest & u128::from(u64::MAX)) as u64;
         rest >>= 64;
         at += width * 8;
     }
@@ -198,11 +203,11 @@ impl<'a> RibbonFilterRef<'a> {
     pub fn from_bytes(bytes: &'a [u8]) -> Option<Self> {
         let starts = u32::from_le_bytes(*crate::prefix::<4>(bytes)?) as usize;
         let width = usize::from(bytes.get(4)?.checked_sub(BAND_TAG)?);
-        let planes = &bytes[HEADER..];
+        let planes = bytes.get(HEADER..)?;
         if !matches!(width, 8 | 10) || planes.len() != blocks(starts).checked_mul(width * 8)? {
             return None;
         }
-        Some(Self { starts, width, planes })
+        Some(Self { starts, width, bytes })
     }
 
     pub(crate) fn matches_sidecar(&self, count: usize) -> bool {
@@ -220,7 +225,8 @@ impl<'a> RibbonFilterRef<'a> {
         }
         let (slot, row) = band(key, self.starts);
         // Only an observed odd parity can rule out the key.
-        (0..self.width).all(|bit| parity(self.planes, self.width, slot, row, bit) != Some(1))
+        let Some(planes) = self.bytes.get(HEADER..) else { return true };
+        (0..self.width).all(|bit| parity(planes, self.width, slot, row, bit) != Some(1))
     }
 }
 

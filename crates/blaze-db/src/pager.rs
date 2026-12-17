@@ -211,7 +211,7 @@ impl Superblock {
         }
         // Slot zero starts blank. Its first prefix write may stop before
         // reaching the generation, leaving both mirrors entirely zero.
-        if txg == 0 && raw[16..].iter().all(|&byte| byte == 0) {
+        if txg == 0 && raw.get(16..).is_some_and(|tail| tail.iter().all(|&byte| byte == 0)) {
             return Err(DbError::CorruptSuperblock {
                 lba: expected_lba,
                 reason: "unwritten superblock frame",
@@ -224,26 +224,30 @@ impl Superblock {
         let raw = block.as_bytes();
         // Matching mirrors alone cannot authenticate the header. A bad
         // checksum here must stop recovery even if the other slot is valid.
-        if raw[128..160] != superblock_digest(&raw[..128]) {
+        let prefix = raw.get(..128).ok_or(DbError::CorruptSuperblock {
+            lba: expected_lba,
+            reason: "truncated superblock header",
+        })?;
+        if raw.get(128..160) != Some(superblock_digest(prefix).as_slice()) {
             return Err(DbError::CorruptSuperblock {
                 lba: expected_lba,
                 reason: "superblock BLAKE3 checksum mismatch",
             });
         }
-        if raw[0..8] != SUPERBLOCK_MAGIC {
+        if raw.get(..8) != Some(SUPERBLOCK_MAGIC.as_slice()) {
             return Err(DbError::CorruptSuperblock {
                 lba: expected_lba,
                 reason: "invalid superblock magic",
             });
         }
-        if raw[4052..4060] != SUPERBLOCK_TRAILER_MAGIC {
+        if raw.get(4052..4060) != Some(SUPERBLOCK_TRAILER_MAGIC.as_slice()) {
             return Err(DbError::CorruptSuperblock {
                 lba: expected_lba,
                 reason: "invalid superblock trailer magic",
             });
         }
         // The v2 digest ends before this reserved gap. Encoders always zero it.
-        if raw[160..4052].iter().any(|&byte| byte != 0) {
+        if !raw.get(160..4052).is_some_and(|gap| gap.iter().all(|&byte| byte == 0)) {
             return Err(DbError::CorruptSuperblock {
                 lba: expected_lba,
                 reason: "nonzero superblock padding",
@@ -405,7 +409,9 @@ struct ClockCache<A: Allocator> {
 
 impl<A: Allocator + Copy> ClockCache<A> {
     fn new(capacity: usize, alloc: A) -> Result<Self, DbError> {
-        let cap = capacity.max(1);
+        // The cache cannot contain more distinct pages than the volume bitmap.
+        let max_pages = usize::try_from(MAX_BITMAP_BLOCKS).map_err(|_| DbError::IntegerOverflow)?;
+        let cap = capacity.clamp(1, max_pages);
         let mut slots = Vec::try_with_capacity_in(cap, alloc)?;
         for _ in 0..cap {
             slots.try_push(CacheSlot::EMPTY).map_err(|_| DbError::AllocFailed)?;
@@ -1036,7 +1042,8 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         self.require_active()?;
         let pba = find_free_pba(self.working_bitmap.as_slice(), self.tx_first_free, self.capacity)
             .ok_or(DbError::OutOfSpace { needed: 1, capacity: self.capacity })?;
-        self.tx_slots.as_mut_slice()[pba.truncate_to::<usize>()] = TX_RESERVED;
+        *self.tx_slots.get_mut(pba.truncate_to::<usize>())
+            .ok_or(DbError::PageOutOfRange { page: pba, capacity: self.capacity })? = TX_RESERVED;
         self.tx_first_free = pba + 1;
         set_bitmap_bit(&mut self.working_bitmap, pba);
         if pba + 1 > self.tx_next_page {
@@ -1067,11 +1074,13 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
             return Err(DbError::CorruptPage { page: pba, reason: "retiring bitmap or free page" });
         }
         let idx = pba.truncate_to::<usize>();
-        match self.tx_slots.as_slice()[idx] {
+        let current = self.tx_slots.get_mut(idx)
+            .ok_or(DbError::PageOutOfRange { page: pba, capacity: self.capacity })?;
+        match *current {
             TX_RETIRED => return Ok(()),
             TX_UNUSED => {
                 self.tx_retired.try_push(pba).map_err(|_| DbError::AllocFailed)?;
-                self.tx_slots.as_mut_slice()[idx] = TX_RETIRED;
+                *current = TX_RETIRED;
                 return Ok(());
             }
             TX_RESERVED => {}
@@ -1082,11 +1091,13 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
                 }
                 let _ = self.dirty_pages.remove_swap(pos);
                 if let Some((moved, _)) = self.dirty_pages.get(pos) {
-                    self.tx_slots.as_mut_slice()[(*moved).truncate_to::<usize>()] = slot;
+                    *self.tx_slots.get_mut((*moved).truncate_to::<usize>())
+                        .ok_or(DbError::PageOutOfRange { page: *moved, capacity: self.capacity })? = slot;
                 }
             }
         }
-        self.tx_slots.as_mut_slice()[idx] = TX_UNUSED;
+        *self.tx_slots.get_mut(idx)
+            .ok_or(DbError::PageOutOfRange { page: pba, capacity: self.capacity })? = TX_UNUSED;
         clear_bitmap_bit(&mut self.working_bitmap, pba);
         self.tx_first_free = self.tx_first_free.min(pba);
         Ok(())
@@ -1120,12 +1131,14 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
             });
         }
         let idx = pba.truncate_to::<usize>();
-        if self.tx_slots.as_slice()[idx] != TX_RESERVED {
+        let current = self.tx_slots.get_mut(idx)
+            .ok_or(DbError::PageOutOfRange { page: pba, capacity: self.capacity })?;
+        if *current != TX_RESERVED {
             return Err(DbError::CorruptPage { page: pba, reason: "page already staged" });
         }
         let slot = u16::try_from(self.dirty_pages.len()).map_err(|_| DbError::IntegerOverflow)?;
         self.dirty_pages.try_push((pba, block)).map_err(|_| DbError::AllocFailed)?;
-        self.tx_slots.as_mut_slice()[idx] = slot;
+        *current = slot;
         Ok(())
     }
 
@@ -1141,14 +1154,17 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         let committed = bitmap_is_set(self.committed_bitmap.as_slice(), pba);
         // Retired committed pages stay allocated until publication for rollback,
         // but may no longer be copied into a new path in this transaction.
-        if self.is_in_tx() && self.tx_slots.as_slice()[pba.truncate_to::<usize>()] == TX_RETIRED {
+        let slot = if self.is_in_tx() {
+            Some(*self.tx_slots.get(pba.truncate_to::<usize>())
+                .ok_or(DbError::PageOutOfRange { page: pba, capacity: self.capacity })?)
+        } else {
+            None
+        };
+        if slot == Some(TX_RETIRED) {
             return Err(DbError::CorruptPage { page: pba, reason: "retired page" });
         }
         if !committed {
-            if !self.is_in_tx() {
-                return Err(DbError::CorruptPage { page: pba, reason: "free page" });
-            }
-            let slot = self.tx_slots.as_slice()[pba.truncate_to::<usize>()];
+            let slot = slot.ok_or(DbError::CorruptPage { page: pba, reason: "free page" })?;
             let (_, image) = self.dirty_pages.get(usize::from(slot))
                 .ok_or(DbError::CorruptPage { page: pba, reason: "free or unstaged page" })?;
             expected.verify_header(image)?;

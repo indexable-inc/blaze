@@ -31,7 +31,7 @@ impl<A: Allocator + Clone> Plain<A> {
         &self, seg: &Segment, key: Key, prefix: &[u8], payload: &[u8],
     ) -> Result<(), ExtentError> {
         if self.dropped.contains(&seg.id)
-            || self.by_id.get(&seg.id).is_some_and(|&i| self.maps[i].seg().digest != seg.digest)
+            || self.by_id.get(&seg.id).is_some_and(|&i| self.maps.get(i).map(|m| m.seg().digest) != Some(seg.digest))
         {
             return Err(ExtentError::Conflict);
         }
@@ -40,8 +40,8 @@ impl<A: Allocator + Clone> Plain<A> {
             let overlap = self.needles().iter().map(<[u8]>::len).max().unwrap_or(0).saturating_sub(1);
             let start = prefix.len().saturating_sub(overlap);
             let mut boundary = self.alloc_vec();
-            boundary.extend_from_slice(&prefix[start..]);
-            boundary.extend_from_slice(&payload[..payload.len().min(overlap)]);
+            boundary.extend_from_slice(prefix.get(start..).ok_or(ExtentError::LengthOverflow)?);
+            boundary.extend_from_slice(payload.get(..payload.len().min(overlap)).ok_or(ExtentError::LengthOverflow)?);
             let parts = [(0, prefix), (start, boundary.as_slice()), (prefix.len(), payload)];
             let first = parts.into_iter().filter_map(|(base, part)| {
                 self.machine_at(part).map(|(at, needle)| (base.widen_to::<u64>() + at, needle))

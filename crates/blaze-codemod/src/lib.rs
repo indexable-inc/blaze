@@ -43,6 +43,10 @@ const MAX_MATCH_STEPS: usize = 16_384;
 /// Maximum segments in a simple Rust path bound by a single metavariable (`$x` / `$ident`).
 const MAX_PATH_SEGMENTS: usize = 32;
 
+// Limit speculative allocation. Larger rewrites grow through fallible pushes.
+const INITIAL_EDIT_LIMIT: usize = 1024;
+const INITIAL_BYTE_LIMIT: usize = 64 * 1024;
+
 /// Canonical name of the built-in `using alloc: Alloc<'_>` container migration rule.
 pub const BUILTIN_MIGRATE_USING_ALLOC: &str = "migrate-using-alloc";
 
@@ -635,7 +639,7 @@ pub fn splice_span_edits<A: Allocator + Copy>(
     edits: &[SpanEdit<A>],
     alloc: A,
 ) -> Result<SpliceOutcome<A>, CodemodError> {
-    let mut entries = Vec::try_with_capacity_in(edits.len(), alloc)?;
+    let mut entries = Vec::try_with_capacity_in(edits.len().min(INITIAL_EDIT_LIMIT), alloc)?;
     let mut newlines = src.match_indices('\n').peekable();
     let mut line_start = 0;
     let mut line = 1u32;
@@ -713,14 +717,14 @@ fn splice_range<'a, A: Allocator + Copy, E>(
     };
     let mut order = Vec::new_in(alloc);
     if (1..edits.len()).any(|i| key(i - 1) > key(i)) {
-        order = Vec::try_with_capacity_in(edits.len(), alloc)?;
+        order = Vec::try_with_capacity_in(edits.len().min(INITIAL_EDIT_LIMIT), alloc)?;
         for i in 0..edits.len() {
             order.try_push(i).map_err(|r| r.why)?;
         }
         order.as_mut_slice().sort_unstable_by_key(|&i| key(i));
     }
 
-    let mut rewritten = String::try_with_capacity_in(range.len(), alloc)?;
+    let mut rewritten = String::try_with_capacity_in(range.len().min(INITIAL_BYTE_LIMIT), alloc)?;
     let mut cursor = range.start;
     for i in 0..edits.len() {
         let invalid = CodemodError::InvalidSpanEdit { byte_start: cursor, byte_end: range.end };
@@ -2054,7 +2058,7 @@ fn expand_string_rest_template<A: Allocator + Copy>(
     if u32::try_from(template.len()).is_err() {
         return Err(CodemodError::InputTooLong { bytes: template.len() });
     }
-    let mut out = String::try_with_capacity_in(template.len(), alloc)?;
+    let mut out = String::try_with_capacity_in(template.len().min(INITIAL_BYTE_LIMIT), alloc)?;
     let mut tokens = tokenize(template, FrontmatterAllowed::No, Cpu::BASELINE).peekable();
     let mut offset = 0usize;
     while let Some(token) = tokens.next() {
@@ -2639,7 +2643,8 @@ fn insert_use_line<A: Allocator + Copy>(
 ) -> Result<String<A>, CodemodError> {
     let plan = find_use_insertion(src);
     let extra = use_path.len().saturating_add(10);
-    let mut out = String::try_with_capacity_in(src.len().saturating_add(extra), alloc)?;
+    let capacity = src.len().saturating_add(extra).min(INITIAL_BYTE_LIMIT);
+    let mut out = String::try_with_capacity_in(capacity, alloc)?;
 
     // Follow the formatter's Auto convention for generated lines only.
     let newline = if src.split_once('\n').is_some_and(|(line, _)| line.ends_with('\r')) {

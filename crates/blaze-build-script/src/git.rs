@@ -228,7 +228,7 @@ impl StrftimeFormat {
     }
 
     pub fn pieces(&self) -> &[StrftimePiece] {
-        &self.pieces[..usize::from(self.len)]
+        self.pieces.split_at(usize::from(self.len).min(self.pieces.len())).0
     }
 }
 
@@ -341,7 +341,7 @@ impl LogFormat {
     }
 
     pub fn pieces(&self) -> &[Piece] {
-        &self.pieces[..usize::from(self.len)]
+        self.pieces.split_at(usize::from(self.len).min(self.pieces.len())).0
     }
 
     /// Whether a newline follows the commit ([`LogFormat::parse_terminated`]).
@@ -746,22 +746,20 @@ impl core::fmt::Display for Refused {
             Refused::DateMode => f.write_str("an unsupported `--date=` mode (answered: default, short, iso, iso-strict, unix, raw, format:<strftime>)"),
             Refused::DateFormat(bytes) => {
                 f.write_str("the `--date=format:` specifier `%")?;
-                if bytes[0] != 0 {
-                    write!(f, "{}", bytes[0] as char)?;
-                }
-                if bytes[1] != 0 {
-                    write!(f, "{}", bytes[1] as char)?;
+                for &byte in bytes {
+                    if byte != 0 {
+                        write!(f, "{}", char::from(byte))?;
+                    }
                 }
                 f.write_str("` (answered: %Y %m %d %e %H %M %S %z %:z %F %T %s %a %b %h %%)")
             }
             Refused::DateFormatTooLong => f.write_str("a `--date=format:` string longer than 32 pieces"),
             Refused::Placeholder(bytes) => {
                 f.write_str("the `log` placeholder `%")?;
-                if bytes[0] != 0 {
-                    write!(f, "{}", bytes[0] as char)?;
-                }
-                if bytes[1] != 0 {
-                    write!(f, "{}", bytes[1] as char)?;
+                for &byte in bytes {
+                    if byte != 0 {
+                        write!(f, "{}", char::from(byte))?;
+                    }
                 }
                 f.write_str("` (answered: %H %cI %ci %cs %ct %cd %aI %ai %as %at %ad %%)")
             }

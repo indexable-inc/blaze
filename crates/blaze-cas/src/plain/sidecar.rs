@@ -68,7 +68,8 @@ pub(crate) fn root_filter_digest(key: &ContentId) -> ContentId {
 }
 
 fn digest_prefix(key: &[u8; 32]) -> u64 {
-    u64::from_be_bytes(key[..8].try_into().expect("eight-byte digest prefix"))
+    let [a, b, c, d, e, f, g, h, ..] = *key;
+    u64::from_be_bytes([a, b, c, d, e, f, g, h])
 }
 
 pub(crate) struct SidecarBuilder {
@@ -89,7 +90,7 @@ impl SidecarBuilder {
     }
 
     pub(crate) fn with_width(count: usize, width: Width) -> Self {
-        Self { keys: Vec::with_capacity_in(count, SIDECAR_ALLOC), width }
+        Self { keys: Vec::with_capacity_in(count.min(PAR_MIN_KEYS), SIDECAR_ALLOC), width }
     }
 
     pub(crate) fn insert(&mut self, key: &[u8; 32]) {
@@ -111,7 +112,9 @@ impl SidecarBuilder {
 
     fn build_from_run(run: &[u8], digest: &ContentId, flags: u32) -> Vec<u8, Kept> {
         let count = run.len() / ENTRY;
-        let mut keys = Vec::with_capacity_in(count, SIDECAR_ALLOC);
+        let Ok(mut keys) = Vec::try_with_capacity_in(count, SIDECAR_ALLOC) else {
+            return Vec::new_in(SIDECAR_ALLOC);
+        };
         keys.extend((0..count).map(|row| format::key_at(run, row).0));
         Self::build(&keys, Width::Eight, count, flags, digest)
     }
@@ -123,7 +126,12 @@ impl SidecarBuilder {
         digest: &ContentId,
         par: &P,
     ) -> Vec<u8, Kept> {
-        let mut builder = Self::with_width(count, width);
+        if !Self::supports(count, width) { return Vec::new_in(SIDECAR_ALLOC); }
+        // A representable filter can still exceed the allocator's budget.
+        let Ok(keys) = Vec::try_with_capacity_in(count, SIDECAR_ALLOC) else {
+            return Vec::new_in(SIDECAR_ALLOC);
+        };
+        let mut builder = Self { keys, width };
         if count >= PAR_MIN_KEYS && par.workers() > 1 {
             let grain = ceil_ratio!(count, par.workers().saturating_mul(2)).max(1024);
             builder.keys.resize(count, [0; 32]);
@@ -151,7 +159,7 @@ impl SidecarBuilder {
             None
         };
         let learned = if flags != 0 && count >= 64 && hash.is_none() {
-            match RePgm::build_by(count, |i| digest_prefix(&keys[i]), 8, SIDECAR_ALLOC) {
+            match RePgm::try_build_by(count, |i| keys.get(i).map(digest_prefix), 8, SIDECAR_ALLOC) {
                 Ok(index) => Some(index),
                 Err(
                     RePgmError::Unsorted { .. }
@@ -165,21 +173,21 @@ impl SidecarBuilder {
         } else {
             None
         };
-        let ptrhash = hash.as_ref().map_or(&[][..], |(table, _)| table.as_bytes());
-        let repgm = learned.as_ref().map_or(&[][..], RePgm::as_bytes);
+        let ptrhash = hash.as_ref().map_or(&[] as &[u8], |(table, _)| table.as_bytes());
+        let repgm = learned.as_ref().map_or(&[] as &[u8], RePgm::as_bytes);
         let rows_len = if hash.is_some() {
             flags |= FLAG_HAS_ROWS;
-            count * 4
+            let Some(len) = count.checked_mul(4) else { return Vec::new_in(SIDECAR_ALLOC) };
+            len
         } else {
             0
         };
         let begin = |ribbon_len: usize| {
             use blaze_own::AllocFailure;
 
-            let fields = [count, ribbon_len, ptrhash.len(), repgm.len()];
-            if fields.iter().any(|&value| u32::try_from(value).is_err()) {
-                return None;
-            }
+            let [Ok(count), Ok(ribbon), Ok(hash), Ok(learned)] =
+                [count, ribbon_len, ptrhash.len(), repgm.len()].map(u32::try_from)
+            else { return None };
             let raw_len = RECORD_HEADER.checked_add(ribbon_len)?
                 .checked_add(ptrhash.len())?
                 .checked_add(rows_len)?
@@ -194,10 +202,8 @@ impl SidecarBuilder {
             record.extend_from_slice(&MAGIC);
             record.extend_from_slice(&VERSION.to_le_bytes());
             record.extend_from_slice(&digest.0);
-            for value in fields {
-                record.extend_from_slice(
-                    &u32::try_from(value).expect("segment sidecar field fits u32").to_le_bytes(),
-                );
+            for value in [count, ribbon, hash, learned] {
+                record.extend_from_slice(&value.to_le_bytes());
             }
             record.extend_from_slice(&flags.to_le_bytes());
             record.extend_from_slice(&[0; 4]);
@@ -212,16 +218,20 @@ impl SidecarBuilder {
             record.resize(rows_at + rows_len, 0);
             let table = table.as_ref();
             for (row, &hash) in hashes.iter().enumerate() {
-                let at = rows_at + table.index_hashed(hash) * 4;
-                record[at..at + 4].copy_from_slice(
-                    &u32::try_from(row).expect("segment row fits u32").to_le_bytes(),
-                );
+                let Some(dest) = table.index_hashed(hash).checked_mul(4)
+                    .and_then(|offset| rows_at.checked_add(offset))
+                    .and_then(|at| record.get_mut(at..))
+                    .and_then(|tail| tail.get_mut(..4))
+                else { return Vec::new_in(SIDECAR_ALLOC) };
+                let Ok(row) = u32::try_from(row) else { return Vec::new_in(SIDECAR_ALLOC) };
+                dest.copy_from_slice(&row.to_le_bytes());
             }
         }
         record.extend_from_slice(repgm);
         let raw_len = record.len();
-        let crc = record_crc(&record, raw_len);
-        record[CRC_AT..RECORD_HEADER].copy_from_slice(&crc.to_le_bytes());
+        let Some(crc) = checked_record_crc(&record, raw_len) else { return Vec::new_in(SIDECAR_ALLOC) };
+        let Some(field) = record.get_mut(CRC_AT..RECORD_HEADER) else { return Vec::new_in(SIDECAR_ALLOC) };
+        field.copy_from_slice(&crc.to_le_bytes());
         record.resize(round_up!(raw_len, ALIGN), 0);
         record
     }
@@ -231,8 +241,13 @@ fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(*crate::prefix::<4>(bytes.get(at..)?)?))
 }
 
+fn checked_record_crc(record: &[u8], raw_len: usize) -> Option<u32> {
+    Some(crc32c::extend(crc32c::crc32c(record.get(..CRC_AT)?), record.get(RECORD_HEADER..raw_len)?))
+}
+
+#[cfg(test)]
 fn record_crc(record: &[u8], raw_len: usize) -> u32 {
-    crc32c::extend(crc32c::crc32c(&record[..CRC_AT]), &record[RECORD_HEADER..raw_len])
+    checked_record_crc(record, raw_len).expect("complete test record")
 }
 
 /// Offset and layout of one framed record. A mapped handle borrows its shared mapping at use.
@@ -253,7 +268,7 @@ pub(crate) struct SidecarRef {
 impl SidecarRef {
     fn parse(bytes: &[u8], offset: usize, slot: usize) -> Option<(ContentId, Self)> {
         let head = bytes.get(offset..offset.checked_add(RECORD_HEADER)?)?;
-        if head[..4] != MAGIC || read_u32(head, 4)? != VERSION {
+        if !head.starts_with(&MAGIC) || read_u32(head, 4)? != VERSION {
             return None;
         }
         let mut layout = Self {
@@ -270,7 +285,7 @@ impl SidecarRef {
         };
         layout.record_len = layout.raw_len()?.checked_add(ALIGN - 1)? & !(ALIGN - 1);
         bytes.get(offset..offset.checked_add(layout.record_len)?)?;
-        Some((ContentId(*crate::prefix::<32>(&head[8..])?), layout))
+        Some((ContentId(*crate::prefix::<32>(head.get(8..)?)?), layout))
     }
 
     fn raw_len(self) -> Option<usize> {
@@ -312,7 +327,7 @@ impl SidecarRef {
             || (self.ptrhash_len != 0 && self.repgm_len != 0)
             || ((self.ptrhash_len != 0 || self.repgm_len != 0)
                 && (self.entry_count == 0 || self.flags & FLAG_SEALED_ACCEL == 0))
-            || record_crc(record, raw_len) != self.crc
+            || checked_record_crc(record, raw_len) != Some(self.crc)
             || record.get(raw_len..).map_or(true, |pad| pad.iter().any(|&byte| byte != 0))
         {
             return false;
@@ -707,7 +722,7 @@ impl SidecarIndex {
     }
 
     pub(super) fn root_digest(&self, key: &ContentId) -> ContentId {
-        *self.root_digests.get(&key.0).expect("manifest root indexed")
+        self.root_digests.get(&key.0).copied().unwrap_or_else(|| root_filter_digest(key))
     }
 
     /// Only a foreign generation needs a complete membership diff.
@@ -730,10 +745,13 @@ impl SidecarIndex {
     }
 
     pub(super) fn apply(&mut self, delta: SidecarDelta, mapped: impl Fn(u64) -> bool) {
-        for key in delta.roots.keys() {
-            let digest = *self.root_digests.get(key).or_else(|| delta.pending.0.get(key))
-                .expect("resolved root digest");
-            let refs = *delta.filters.get(&digest.0).expect("resolved root delta");
+        for (key, &(added, removed)) in delta.roots.iter() {
+            let digest = self.root_digests.get(key).or_else(|| delta.pending.0.get(key))
+                .copied().unwrap_or_else(|| root_filter_digest(&ContentId(*key)));
+            let refs = delta.filters.get(&digest.0).copied().unwrap_or_else(|| {
+                self.filter_refs.get(&digest.0).copied().unwrap_or(0)
+                    .saturating_add(added).saturating_sub(removed)
+            });
             if refs == 0 {
                 self.root_digests.remove(key);
                 self.filter_refs.remove(&digest.0);
@@ -771,7 +789,11 @@ impl SidecarIndex {
     }
 
     pub(super) fn missing(&self) -> impl Iterator<Item = (ContentId, bool)> + '_ {
-        self.missing_sidecar_segs.iter().map(|(digest, sealed)| (ContentId(*digest), *sealed))
+        // Backfill order determines the order of appended records.
+        let mut missing = Vec::with_capacity_in(self.missing_sidecar_segs.len(), SIDECAR_ALLOC);
+        missing.extend(self.missing_sidecar_segs.iter().map(|(digest, sealed)| (ContentId(*digest), *sealed)));
+        missing.sort_unstable_by_key(|&(digest, _)| digest);
+        missing.into_iter()
     }
 
     pub(super) fn drain_corrupt(&mut self, mapped: impl Fn(u64) -> bool) {

@@ -182,7 +182,13 @@ pub struct Lines<A: Allocator> {
 }
 
 impl<A: Allocator> Lines<A> {
+    /// Requests beyond the largest shipped emitter or addressable allocation
+    /// yield empty storage. Absent words read as zero and cannot be written.
     pub fn new_in(count: usize, alloc: A) -> Lines<A> {
+        let most = MOST_LANES.saturating_mul(Ring::<LINE>::words(MOST_LEN) / LINE);
+        if count > most.min(isize::MAX as usize / size_of::<Line>()) {
+            return Lines { lines: Vec::new_in(alloc) };
+        }
         let mut lines = Vec::with_capacity_in(count, alloc);
         for _ in 0..count {
             lines.push(Line::new());
@@ -197,20 +203,22 @@ impl<A: Allocator> Lines<A> {
 
     /// The line word `at` is in, and its place there.
     #[inline(always)]
-    fn word(&self, at: usize) -> &AtomicU64 {
-        &self.lines[at / LINE].0[at % LINE]
+    fn word(&self, at: usize) -> Option<&AtomicU64> {
+        self.lines.as_slice().get(at / LINE)?.0.get(at % LINE)
     }
 }
 
 impl<A: Allocator> Cells for Lines<A> {
     #[inline]
     fn load(&self, at: usize, order: Ordering) -> u64 {
-        self.word(at).load(order)
+        self.word(at).map_or(0, |word| word.load(order))
     }
 
     #[inline]
     fn store(&self, at: usize, value: u64, order: Ordering) {
-        self.word(at).store(value, order);
+        if let Some(word) = self.word(at) {
+            word.store(value, order);
+        }
     }
 
     #[inline]
@@ -303,18 +311,20 @@ pub fn push_ops<const W: usize, const P: usize>(
         return PushOps { ops, len: 0 };
     }
     let block = ring.block();
+    let [frontier, _, wait, rest @ ..] = &mut ops;
     if n % block == 0 {
-        ops[0] = Op::Store { at: ring.frontier(), value: n.saturating_add(block), order: Ordering::Relaxed };
+        *frontier = Op::Store { at: ring.frontier(), value: n.saturating_add(block), order: Ordering::Relaxed };
     }
     if plant.has(Plant::WaitForReader) && n >= ring.len {
         // The plant: do not overwrite an entry the reader has not passed.
-        ops[2] = Op::Await { at: ring.reader(), least: n + 1 - ring.len };
+        *wait = Op::Await { at: ring.reader(), least: n + 1 - ring.len };
     }
-    for (w, value) in payload.iter().enumerate() {
-        ops[3 + w] = Op::Store { at: ring.word(n, 1 + w), value: *value, order: Ordering::Relaxed };
+    for (w, (op, value)) in rest.iter_mut().zip(payload).enumerate() {
+        *op = Op::Store { at: ring.word(n, 1 + w), value: *value, order: Ordering::Relaxed };
     }
-    ops[3 + P] = Op::Store { at: ring.word(n, 0), value: stamp(n), order: Ordering::Relaxed };
-    ops[4 + P] = Op::Store { at: ring.head(), value: n + 1, order: Ordering::Release };
+    let Some([publish, head, ..]) = rest.get_mut(P..) else { return PushOps { ops, len: 0 } };
+    *publish = Op::Store { at: ring.word(n, 0), value: stamp(n), order: Ordering::Relaxed };
+    *head = Op::Store { at: ring.head(), value: n + 1, order: Ordering::Release };
     PushOps { ops, len: P + 5 }
 }
 
@@ -446,7 +456,12 @@ impl<const W: usize, const P: usize, S: Planted<Plant>> Drain<W, P, S> {
                 Ok(Step::Working)
             }
             Phase::Word(w) => {
-                self.words[w] = cells.load(ring.word(self.n, 1 + w), Ordering::Relaxed);
+                let Some(word) = self.words.get_mut(w) else {
+                    let from = self.n;
+                    self.advance();
+                    return Ok(Step::Got(Got::Lost { from, count: 1 }));
+                };
+                *word = cells.load(ring.word(self.n, 1 + w), Ordering::Relaxed);
                 if w + 1 < P {
                     self.phase = Phase::Word(w + 1);
                     return Ok(Step::Working);
@@ -587,16 +602,24 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
     /// reader's `Release` of the lane, which read the last producer's head, so this producer
     /// goes on from that head.
     pub fn claim(&self) -> Result<Producer<'_, A, W>, EmitterError> {
+        let shape_error = EmitterError::Shape { lanes: self.lanes(), len: self.len };
+        let stride = Ring::<W>::words(self.len) / LINE;
         for (index, state) in self.states.iter().enumerate() {
+            let lane = Lane(u32::try_from(index).map_err(|_| shape_error)?);
+            let ring = self.ring(lane);
+            let start = ring.base / LINE;
+            let lines = self.cells.lines.as_slice().get(start..start + stride).ok_or(shape_error)?;
+            let first = lines.first().ok_or(shape_error)?;
+            let [head, ..] = &first.0;
+            let frontier = first.0.get(FRONTIER).ok_or(shape_error)?;
             if state.compare_exchange(FREE, LIVE, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                let lane = Lane(index as u32);
-                let ring = self.ring(lane);
-                let next = self.cells.load(ring.head(), Ordering::Relaxed);
-                let start = ring.base / LINE;
-                let lines = &self.cells.lines.as_slice()[start..start + Ring::<W>::words(self.len) / LINE];
+                let next = head.load(Ordering::Relaxed);
                 // The first push opens its block whatever its number: the last producer's
                 // frontier was its own thread's.
-                return Ok(Producer { emitter: self, lines, mask: self.len - 1, block: ring.block(), lane, next, open: next });
+                return Ok(Producer {
+                    emitter: self, lines, state, head, frontier, mask: self.len - 1,
+                    block: ring.block(), lane, next, open: next,
+                });
             }
         }
         Err(EmitterError::Full { lanes: self.states.len() })
@@ -645,6 +668,9 @@ impl<A: Allocator, const W: usize> Emitter<A, W> {
 /// ends the lane (a `Release` store, so the reader that sees `Ended` sees every entry before).
 pub struct Producer<'e, A: Allocator, const W: usize> {
     emitter: &'e Emitter<A, W>,
+    state: &'e AtomicU64,
+    head: &'e AtomicU64,
+    frontier: &'e AtomicU64,
     /// The ring's own lines: its head slot, then its `len` slots, rounded up to whole lines.
     lines: &'e [Line],
     /// `len - 1`: a slot's number from an entry's.
@@ -677,23 +703,26 @@ impl<A: Allocator, const W: usize> Producer<'_, A, W> {
     pub fn push<const P: usize>(&mut self, payload: &[u64; P]) -> u64 {
         const { shape::<W, P>() };
         let n = self.next;
-        if n == self.open {
-            if n == u64::MAX {
-                return n;
-            }
-            self.open_block(n);
+        if n == u64::MAX {
+            return n;
         }
         // Slot zero holds the head. shape guarantees whole slots per line and P + 1 == W.
         let lines = self.lines;
         let index = 1 + (n & self.mask) as usize;
         let per_line = LINE / W;
         let start = (index % per_line) * W;
-        let slot = &lines[index / per_line].0[start..start + W];
-        for (word, value) in slot[1..].iter().zip(payload) {
+        let Some((marker, words)) = lines.get(index / per_line)
+            .and_then(|line| line.0.get(start..start + W))
+            .and_then(|slot| slot.split_first())
+        else { return u64::MAX };
+        if n == self.open {
+            self.open_block(n);
+        }
+        for (word, value) in words.iter().zip(payload) {
             word.store(*value, Ordering::Relaxed);
         }
-        slot[0].store(stamp(n), Ordering::Relaxed);
-        lines[0].0[0].store(n + 1, Ordering::Release);
+        marker.store(stamp(n), Ordering::Relaxed);
+        self.head.store(n + 1, Ordering::Release);
         self.next = n + 1;
         n
     }
@@ -703,7 +732,7 @@ impl<A: Allocator, const W: usize> Producer<'_, A, W> {
     fn open_block(&mut self, n: u64) {
         // The last partial block ends at MAX.
         let end = (n | (self.block - 1)).saturating_add(1);
-        self.lines[0].0[FRONTIER].store(end, Ordering::Relaxed);
+        self.frontier.store(end, Ordering::Relaxed);
         fence(Ordering::Release);
         self.open = end;
     }
@@ -711,7 +740,7 @@ impl<A: Allocator, const W: usize> Producer<'_, A, W> {
 
 impl<A: Allocator, const W: usize> Drop for Producer<'_, A, W> {
     fn drop(&mut self) {
-        self.emitter.states[self.lane.0 as usize].store(ENDED, Ordering::Release);
+        self.state.store(ENDED, Ordering::Release);
     }
 }
 

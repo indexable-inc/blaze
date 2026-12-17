@@ -15,6 +15,7 @@
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
 
+use blaze_int::Int;
 use blaze_own::Vec;
 use core::alloc::Allocator;
 use core::cmp::Ordering;
@@ -40,6 +41,9 @@ pub enum Error {
 
 pub struct RePgm<A: Allocator> {
     bytes: Vec<u8, A>,
+    split: usize,
+    len: usize,
+    epsilon: u16,
 }
 
 /// A validated image, borrowing unaligned bytes in place.
@@ -91,19 +95,21 @@ fn hull_push<A: Allocator>(
         }
         hull.truncate(hull.len() - 1);
     }
-    *cursor = (*cursor).min(hull.len() - 1);
+    *cursor = (*cursor).min(hull.len().checked_sub(1).ok_or(Error::InvalidLayout)?);
     hull.try_push(point).map_err(|_| Error::Allocation)
 }
 
-fn tangent(hull: &[Point], cursor: &mut usize, point: Point, improve: Ordering) -> Point {
-    while *cursor + 1 < hull.len() {
-        let next = hull[*cursor + 1].slope(point);
-        if next.cmp(hull[*cursor].slope(point)) == improve.reverse() {
+fn tangent(hull: &[Point], cursor: &mut usize, point: Point, improve: Ordering) -> Result<Point, Error> {
+    let mut iter = hull.get(*cursor..).ok_or(Error::InvalidLayout)?.iter();
+    let mut current = *iter.next().ok_or(Error::InvalidLayout)?;
+    for &next in iter {
+        if next.slope(point).cmp(current.slope(point)) == improve.reverse() {
             break;
         }
+        current = next;
         *cursor += 1;
     }
-    hull[*cursor]
+    Ok(current)
 }
 
 /// The two supporting chords delimit the feasible cone. Each tangent advances
@@ -154,10 +160,10 @@ impl<A: Allocator + Clone> Cone<A> {
                 return Ok(false);
             }
             if self.max.0.slope(upper).cmp(max).is_lt() {
-                self.max = (tangent(&self.lower, &mut self.lower_cursor, upper, Ordering::Less), upper);
+                self.max = (tangent(&self.lower, &mut self.lower_cursor, upper, Ordering::Less)?, upper);
             }
             if self.min.0.slope(lower).cmp(min).is_gt() {
-                self.min = (tangent(&self.upper, &mut self.upper_cursor, lower, Ordering::Greater), lower);
+                self.min = (tangent(&self.upper, &mut self.upper_cursor, lower, Ordering::Greater)?, lower);
             }
         }
         hull_push(&mut self.upper, &mut self.upper_cursor, upper, Ordering::Less)?;
@@ -165,20 +171,20 @@ impl<A: Allocator + Clone> Cone<A> {
         Ok(true)
     }
 
-    fn line(&self, first: Point, epsilon: u16) -> Line {
+    fn line(&self, first: Point, epsilon: u16) -> Result<Line, Error> {
         // The minimum feasible slope fixes the intercept at the upper end
         // of its supporting chord. For a negative slope, flattening at that
         // endpoint remains feasible because both rank bounds increase.
         let (anchor, end) = self.min;
         let slope = anchor.slope(end);
-        Line {
+        Ok(Line {
             key: first.x,
             anchor: anchor.x,
-            run: if slope.rise > 0 { slope.run as u64 } else { 1 },
-            rise: slope.rise.max(0) as u32,
-            anchor_rank: (anchor.y - i64::from(epsilon)) as u32,
-            rank: first.y as u32,
-        }
+            run: if slope.rise > 0 { u64::try_from(slope.run).map_err(|_| Error::TooLarge)? } else { 1 },
+            rise: u32::try_from(slope.rise.max(0)).map_err(|_| Error::TooLarge)?,
+            anchor_rank: u32::try_from(anchor.y - i64::from(epsilon)).map_err(|_| Error::TooLarge)?,
+            rank: u32::try_from(first.y).map_err(|_| Error::TooLarge)?,
+        })
     }
 }
 
@@ -191,32 +197,37 @@ struct Line {
     rank: u32,
 }
 
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"))
+fn read_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(*crate::prefix(bytes.get(at..)?)?))
 }
 
-fn u64_at(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"))
+fn u64_at(bytes: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(*crate::prefix(bytes.get(at..)?)?))
+}
+
+#[cfg(test)]
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    read_u32(bytes, at).expect("test field")
 }
 
 fn checksum(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for &byte in bytes[..CHECKSUM_AT].iter().chain(&bytes[HEADER..]) {
+    for &byte in bytes.iter().take(CHECKSUM_AT).chain(bytes.iter().skip(HEADER)) {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
     }
     hash
 }
 
 impl Line {
-    fn read(bytes: &[u8]) -> Self {
-        Self {
-            key: u64_at(bytes, 0),
-            anchor: u64_at(bytes, 8),
-            run: u64_at(bytes, 16),
-            rise: u32_at(bytes, 24),
-            anchor_rank: u32_at(bytes, 28),
-            rank: u32_at(bytes, 32),
-        }
+    fn read(bytes: &[u8]) -> Option<Self> {
+        Some(Self {
+            key: u64_at(bytes, 0)?,
+            anchor: u64_at(bytes, 8)?,
+            run: u64_at(bytes, 16)?,
+            rise: read_u32(bytes, 24)?,
+            anchor_rank: read_u32(bytes, 28)?,
+            rank: read_u32(bytes, 32)?,
+        })
     }
 
     fn write<A: Allocator>(&self, bytes: &mut Vec<u8, A>) -> Result<(), Error> {
@@ -234,8 +245,9 @@ impl Line {
         let eps = usize::from(epsilon);
         let delta = i128::from(key) - i128::from(self.anchor);
         let at = i128::from(self.anchor_rank) + i128::from(epsilon)
-            + (delta * i128::from(self.rise)).div_euclid(i128::from(self.run));
-        let at = at.clamp(i128::from(self.rank), (end - 1) as i128) as usize;
+            + (delta * i128::from(self.rise)).div_euclid(i128::from(self.run.max(1)));
+        let at = at.saturate::<usize>();
+        let at = at.max(self.rank as usize).min(end.saturating_sub(1));
         // Between adjacent keys the monotone prediction is bounded by the
         // predictions at both keys. The predecessor contributes the extra
         // possible insertion rank at the exclusive end of the window.
@@ -246,7 +258,7 @@ impl Line {
 fn fit<A: Allocator + Clone>(
     cone: &mut Cone<A>,
     len: usize,
-    mut key_at: impl FnMut(usize, &[u8]) -> u64,
+    mut key_at: impl FnMut(usize, &[u8]) -> Option<u64>,
     epsilon: u16,
     bytes: &mut Vec<u8, A>,
 ) -> Result<usize, Error> {
@@ -254,17 +266,17 @@ fn fit<A: Allocator + Clone>(
     let mut previous = 0;
     let mut segments = 0;
     for rank in 0..len {
-        let x = key_at(rank, bytes);
+        let x = key_at(rank, bytes).ok_or(Error::InvalidLayout)?;
         if rank != 0 && x <= previous {
             return Err(Error::Unsorted { index: rank });
         }
         previous = x;
-        let point = Point { x, y: rank as i64 };
+        let point = Point { x, y: i64::try_from(rank).map_err(|_| Error::TooLarge)? };
         let upper = Point { x, y: point.y + i64::from(epsilon) };
         let lower = Point { x, y: point.y - i64::from(epsilon) };
         if rank == 0 || !cone.extend(upper, lower)? {
             if rank != 0 {
-                cone.line(first, epsilon).write(bytes)?;
+                cone.line(first, epsilon)?.write(bytes)?;
                 segments += 1;
             }
             cone.reset(upper, lower)?;
@@ -272,7 +284,7 @@ fn fit<A: Allocator + Clone>(
         }
     }
     if len != 0 {
-        cone.line(first, epsilon).write(bytes)?;
+        cone.line(first, epsilon)?.write(bytes)?;
         segments += 1;
     }
     Ok(segments)
@@ -286,12 +298,22 @@ fn stride(count: usize) -> usize {
 impl<A: Allocator + Clone> RePgm<A> {
     /// Fit strictly increasing keys within the requested integer rank error.
     pub fn build(keys: &[u64], epsilon: u16, alloc: A) -> Result<Self, Error> {
-        Self::build_by(keys.len(), |i| keys[i], epsilon, alloc)
+        Self::try_build_by(keys.len(), |i| keys.get(i).copied(), epsilon, alloc)
     }
 
+    #[cfg(test)]
     pub(crate) fn build_by(
         len: usize,
         mut key_at: impl FnMut(usize) -> u64,
+        epsilon: u16,
+        alloc: A,
+    ) -> Result<Self, Error> {
+        Self::try_build_by(len, |i| Some(key_at(i)), epsilon, alloc)
+    }
+
+    pub(crate) fn try_build_by(
+        len: usize,
+        mut key_at: impl FnMut(usize) -> Option<u64>,
         epsilon: u16,
         alloc: A,
     ) -> Result<Self, Error> {
@@ -308,7 +330,10 @@ impl<A: Allocator + Clone> RePgm<A> {
             let mut size = fit(&mut cone, len, |i, _| key_at(i), epsilon, &mut bytes)?;
             let mut step = 1;
             loop {
-                directory.try_push((size as u32, step as u32)).map_err(|_| Error::Allocation)?;
+                directory.try_push((
+                    u32::try_from(size).map_err(|_| Error::TooLarge)?,
+                    u32::try_from(step).map_err(|_| Error::TooLarge)?,
+                )).map_err(|_| Error::Allocation)?;
                 if size <= ROOT {
                     break;
                 }
@@ -324,15 +349,17 @@ impl<A: Allocator + Clone> RePgm<A> {
                 start = next;
             }
         }
-        bytes[14..16].copy_from_slice(&(directory.len() as u16).to_le_bytes());
+        let layers = u16::try_from(directory.len()).map_err(|_| Error::TooLarge)?;
+        bytes.get_mut(14..16).ok_or(Error::InvalidHeader)?.copy_from_slice(&layers.to_le_bytes());
+        let split = bytes.len();
         bytes.try_reserve(directory.len() * DIRECTORY).map_err(|_| Error::Allocation)?;
         for &(size, step) in &directory {
             bytes.extend_from_slice(&size.to_le_bytes());
             bytes.extend_from_slice(&step.to_le_bytes());
         }
         let integrity = checksum(&bytes);
-        bytes[CHECKSUM_AT..HEADER].copy_from_slice(&integrity.to_le_bytes());
-        Ok(Self { bytes })
+        bytes.get_mut(CHECKSUM_AT..HEADER).ok_or(Error::InvalidHeader)?.copy_from_slice(&integrity.to_le_bytes());
+        Ok(Self { bytes, split, len, epsilon })
     }
 }
 
@@ -342,7 +369,10 @@ impl<A: Allocator> RePgm<A> {
     }
 
     pub fn as_view(&self) -> RePgmView<'_> {
-        RePgmView::from_verified_bytes(&self.bytes).expect("built RE-PGM header")
+        // Construction always writes HEADER bytes before recording the directory split.
+        let (body, directory) = self.bytes.split_at(self.split);
+        let (_, records) = body.split_at(HEADER);
+        RePgmView { records, directory, len: self.len, epsilon: self.epsilon }
     }
 }
 
@@ -352,22 +382,24 @@ impl<'a> RePgmView<'a> {
     }
 
     pub(crate) fn from_verified_bytes(bytes: &'a [u8]) -> Result<Self, Error> {
-        if bytes.len() < HEADER || &bytes[..8] != MAGIC {
+        if bytes.len() < HEADER || crate::prefix::<8>(bytes) != Some(MAGIC) {
             return Err(Error::InvalidHeader);
         }
-        let len = usize::try_from(u32_at(bytes, 8)).map_err(|_| Error::TooLarge)?;
-        let epsilon = u16::from_le_bytes([bytes[12], bytes[13]]);
-        let layers = usize::from(u16::from_le_bytes([bytes[14], bytes[15]]));
+        let len = usize::try_from(read_u32(bytes, 8).ok_or(Error::InvalidHeader)?).map_err(|_| Error::TooLarge)?;
+        let epsilon = u16::from_le_bytes(*crate::prefix(bytes.get(12..).ok_or(Error::InvalidHeader)?).ok_or(Error::InvalidHeader)?);
+        let layers = usize::from(u16::from_le_bytes(*crate::prefix(bytes.get(14..).ok_or(Error::InvalidHeader)?).ok_or(Error::InvalidHeader)?));
         let split = bytes.len().checked_sub(layers * DIRECTORY)
             .filter(|&at| at >= HEADER).ok_or(Error::InvalidLayout)?;
-        Ok(Self { records: &bytes[HEADER..split], directory: &bytes[split..], len, epsilon })
+        let (body, directory) = bytes.split_at(split);
+        let (_, records) = body.split_at(HEADER);
+        Ok(Self { records, directory, len, epsilon })
     }
 
     /// Validate the checksum, image layout and routing links. The caller supplies the
     /// original keys when querying a deserialized index.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self, Error> {
         let view = Self::from_verified_bytes(bytes)?;
-        if checksum(bytes) != u64_at(bytes, CHECKSUM_AT) {
+        if Some(checksum(bytes)) != u64_at(bytes, CHECKSUM_AT) {
             return Err(Error::InvalidChecksum);
         }
         if (view.len == 0) != (view.height() == 0) {
@@ -377,8 +409,8 @@ impl<'a> RePgmView<'a> {
         let mut child = Layer { records: &[] };
         let mut domain = view.len;
         for (i, entry) in view.directory.chunks_exact(DIRECTORY).enumerate() {
-            let count = u32_at(entry, 0) as usize;
-            let step = u32_at(entry, 4) as usize;
+            let count = read_u32(entry, 0).ok_or(Error::InvalidLayout)? as usize;
+            let step = read_u32(entry, 4).ok_or(Error::InvalidLayout)? as usize;
             if i == 0 {
                 if step != 1 {
                     return Err(Error::InvalidLayout);
@@ -399,16 +431,16 @@ impl<'a> RePgmView<'a> {
             let (records, tail) = rest.split_at(size);
             let layer = Layer { records };
             for j in 0..count {
-                let line = layer.line(j);
+                let line = layer.read_line(j).ok_or(Error::InvalidLayout)?;
                 let rank = line.rank as usize;
                 let end = layer.end(j, domain);
                 if (j == 0 && rank != 0) || rank >= end || end > domain
-                    || (j + 1 < count && line.key >= layer.key(j + 1))
+                    || (j + 1 < count && line.key >= layer.key(j + 1).ok_or(Error::InvalidLayout)?)
                     || line.run == 0 || line.anchor < line.key
-                    || (j + 1 < count && line.anchor >= layer.key(j + 1))
+                    || (j + 1 < count && line.anchor >= layer.key(j + 1).ok_or(Error::InvalidLayout)?)
                     || line.anchor_rank < line.rank || line.anchor_rank as usize >= end
-                    || (i != 0 && (line.key != child.key(rank * step)
-                        || line.anchor != child.key(line.anchor_rank as usize * step)))
+                    || (i != 0 && (Some(line.key) != child.key(rank * step)
+                        || Some(line.anchor) != child.key(line.anchor_rank as usize * step)))
                 {
                     return Err(Error::InvalidLayout);
                 }
@@ -429,30 +461,41 @@ impl<'a> RePgmView<'a> {
     /// Candidate key rows. The insertion rank may equal the exclusive end.
     /// Width is at most `2 * epsilon + 1`, including for absent keys.
     pub fn predict_range(&self, key: u64) -> Range<usize> {
+        // A malformed route cannot exclude any sorted key.
+        self.checked_range(key).unwrap_or(0..self.len)
+    }
+
+    fn checked_range(&self, key: u64) -> Result<Range<usize>, Error> {
         let mut rest = self.records;
         let mut parent: Option<(Layer<'_>, usize, usize)> = None;
         for entry in self.directory.rchunks_exact(DIRECTORY) {
-            let count = u32_at(entry, 0) as usize;
-            let start = rest.len() - count * SEGMENT;
-            let layer = Layer { records: &rest[start..] };
-            if key < layer.key(0) {
-                return 0..0;
+            let count = read_u32(entry, 0).ok_or(Error::InvalidLayout)? as usize;
+            let size = count.checked_mul(SEGMENT).ok_or(Error::InvalidLayout)?;
+            let start = rest.len().checked_sub(size).ok_or(Error::InvalidLayout)?;
+            let (tail, records) = rest.split_at(start);
+            let layer = Layer { records };
+            if key < layer.key(0).ok_or(Error::InvalidLayout)? {
+                return Ok(0..0);
             }
             let bracket = if let Some((above, index, step)) = parent {
                 let end = above.end(index, ceil_ratio!(count, step));
-                layer.bracket(key, &above.line(index), end, step, self.epsilon)
+                layer.bracket(key, &above.read_line(index).ok_or(Error::InvalidLayout)?, end, step, self.epsilon)
             } else {
                 0..count
             };
-            let index = upper_bound_by(bracket, |i| layer.key(i) <= key) - 1;
-            let line = layer.line(index);
+            let index = upper_bound_by(bracket, |i| layer.key(i).is_some_and(|v| v <= key)).checked_sub(1).ok_or(Error::InvalidLayout)?;
+            let line = layer.read_line(index).ok_or(Error::InvalidLayout)?;
             if start == 0 {
-                return line.window(key, layer.end(index, self.len), self.epsilon);
+                return Ok(line.window(key, layer.end(index, self.len), self.epsilon));
             }
-            parent = Some((layer, index, u32_at(entry, 4) as usize));
-            rest = &rest[..start];
+            let step = read_u32(entry, 4).ok_or(Error::InvalidLayout)? as usize;
+            if step == 0 {
+                return Err(Error::InvalidLayout);
+            }
+            parent = Some((layer, index, step));
+            rest = tail;
         }
-        0..0
+        Ok(0..0)
     }
 
     /// Exact insertion rank in sorted keys. Only a matching model guarantees a narrow search.
@@ -462,7 +505,10 @@ impl<'a> RePgmView<'a> {
         // Exclude a prefix or suffix only when its boundary proves it cannot contain the rank.
         let start = if start > 0 && keys.get(start - 1).is_some_and(|&v| v < key) { start } else { 0 };
         let end = if keys.get(end).is_some_and(|&v| v >= key) { end } else { keys.len() };
-        start + keys[start..end].partition_point(|&value| value < key)
+        match keys.get(start..end) {
+            Some(window) => start + window.partition_point(|&value| value < key),
+            None => keys.partition_point(|&value| value < key),
+        }
     }
 
     /// The number of indexed keys strictly smaller than `key`.
@@ -486,22 +532,27 @@ impl Layer<'_> {
         self.records.len() / SEGMENT
     }
 
-    fn key(self, i: usize) -> u64 {
-        u64_at(self.records, i * SEGMENT)
+    fn key(self, i: usize) -> Option<u64> {
+        u64_at(self.records, i.checked_mul(SEGMENT)?)
     }
 
+    fn read_line(self, i: usize) -> Option<Line> {
+        Line::read(self.records.get(i.checked_mul(SEGMENT)?..)?)
+    }
+
+    #[cfg(test)]
     fn line(self, i: usize) -> Line {
-        Line::read(&self.records[i * SEGMENT..][..SEGMENT])
+        self.read_line(i).expect("test line")
     }
 
     fn end(self, i: usize, domain: usize) -> usize {
-        if i + 1 == self.len() { domain } else { u32_at(self.records, (i + 1) * SEGMENT + 32) as usize }
+        self.read_line(i + 1).map_or(domain, |next| next.rank as usize)
     }
 
     fn bracket(self, key: u64, line: &Line, end: usize, step: usize, epsilon: u16) -> Range<usize> {
         let samples = line.window(key.saturating_add(1), end, epsilon);
-        let pivot = upper_bound_by(samples, |i| self.key(i * step) <= key) - 1;
-        let start = pivot * step;
+        let pivot = upper_bound_by(samples, |i| self.key(i.saturating_mul(step)).is_some_and(|v| v <= key)).saturating_sub(1);
+        let start = pivot.saturating_mul(step);
         start..start.saturating_add(step).min(self.len())
     }
 }

@@ -86,7 +86,7 @@ pub fn encode_built(payload: &[u8], out: &mut blaze_own::cap::Vec<u8>) using all
 /// The payload of a built record (a script run's payload form); `None` when `bytes` is not
 /// one.
 pub fn open_built(bytes: &[u8]) -> Option<&[u8]> {
-    bytes.strip_prefix(&BUILT_MAGIC[..])
+    bytes.strip_prefix(BUILT_MAGIC.as_slice())
 }
 
 /// What one crate's C tasks came to, as the command reports it (the first real run reads it):

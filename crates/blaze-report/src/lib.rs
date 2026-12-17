@@ -64,6 +64,24 @@ pub mod ui;
 #[cfg(test)]
 mod tests;
 
+/// Maximal runs of adjacent items joined by the view's grouping rule.
+fn adjacent_runs<'a, T>(mut items: &'a [T], joined: impl Fn(&T, &T) -> bool) -> impl Iterator<Item = &'a [T]> {
+    core::iter::from_fn(move || {
+        let (mut previous, tail) = items.split_first()?;
+        let mut len = 1;
+        for next in tail {
+            if !joined(previous, next) {
+                break;
+            }
+            previous = next;
+            len += 1;
+        }
+        let run = items.get(..len)?;
+        items = items.get(len..)?;
+        Some(run)
+    })
+}
+
 pub use render::{Caps, Roots, json, json_message, render, render_into, text_into};
 
 /// How bad it is.

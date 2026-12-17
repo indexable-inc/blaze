@@ -152,11 +152,11 @@ impl Env<'_> {
             vars.push((GuardedString::from_str_in(name, alloc), GuardedString::from_str_in(value, alloc)));
         }
         for (name, value) in job_vars(jobs, alloc) {
-            match vars.binary_search_by(|(n, _)| n.as_str().cmp(name)) {
-                // The keyed environment never holds a job variable (`env` sets none); a caller's
-                // own `Env` that did is overridden, as the last `export` would.
-                Ok(at) => vars[at].1 = value,
-                Err(at) => vars.insert_shift(at, (GuardedString::from_str_in(name, alloc), value)),
+            let at = vars.partition_point(|(n, _)| n.as_str() < name);
+            // Override any job variable supplied by the caller.
+            match vars.get_mut(at) {
+                Some((n, previous)) if n.as_str() == name => *previous = value,
+                Some(_) | None => vars.insert_shift(at, (GuardedString::from_str_in(name, alloc), value)),
             }
         }
         RunEnv { vars }
@@ -192,7 +192,7 @@ pub enum Jobs<'s> {
 /// crate's `Client::configure`: both spellings, for old and new make):
 /// `-j --jobserver-fds=fifo:<fifo> --jobserver-auth=fifo:<fifo>`.
 pub fn makeflags<'a>(fifo: &str, alloc: Alloc<'a>) -> GuardedString<'a> {
-    let mut out = GuardedString::with_capacity_in(2 * fifo.len() + 48, alloc);
+    let mut out = GuardedString::with_capacity_in(fifo.len().saturating_mul(2).saturating_add(48), alloc);
     out.push_str("-j --jobserver-fds=fifo:");
     out.push_str(fifo);
     out.push_str(" --jobserver-auth=fifo:");

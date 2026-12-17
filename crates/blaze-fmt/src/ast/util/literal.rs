@@ -37,9 +37,8 @@ pub fn escape_string_symbol(symbol: Symbol) -> Symbol {
     // Every byte preceding the first escape is printable ASCII.
     let (prefix, suffix) = s.split_at(position);
 
-    // We set the capacity to the original size + 1, because the resulting string will be at least
-    // one character larger than the original, because of escaping.
-    let mut escaped = String::with_capacity(s.len() + 1);
+    // Bound the initial reservation even for large literals.
+    let mut escaped = String::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
     escaped.push_str(prefix);
 
     // Don't use escape_default() here, because using it is slower than escaping manually.
@@ -134,7 +133,7 @@ impl LitKind {
                 // Vanilla strings are so common we optimize for the common case where no chars
                 // requiring special behaviour are present.
                 let symbol = if s.contains(['\\', '\r', '"']) {
-                    let mut buf = String::with_capacity(s.len());
+                    let mut buf = String::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
                     // Force-inlining here is aggressive but the closure is
                     // called on every char in the string, so it can be hot in
                     // programs with many long strings containing escapes.
@@ -159,7 +158,7 @@ impl LitKind {
             }
             token::ByteStr => {
                 let s = symbol.as_str();
-                let mut buf = Vec::with_capacity(s.len());
+                let mut buf = Vec::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
                 unescape_byte_str(s, |_, res| match res {
                     Ok(b) => buf.push(b),
                     Err(err) => report(err),
@@ -177,7 +176,7 @@ impl LitKind {
             }
             token::CStr => {
                 let s = symbol.as_str();
-                let mut buf = Vec::with_capacity(s.len());
+                let mut buf = Vec::with_capacity(s.len().min(crate::MAX_INITIAL_CAPACITY));
                 unescape_c_str(s, |_span, res| match res {
                     Ok(MixedUnit::Char(c)) => {
                         buf.extend_from_slice(c.get().encode_utf8(&mut [0; 4]).as_bytes())

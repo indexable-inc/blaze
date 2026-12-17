@@ -106,6 +106,7 @@ impl Show for Skip<'_> {
 /// A lock whose text cannot be made into a URL or a key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PlanRefused<'l> {
+    PackageIndex { line: u32, name: &'l str },
     Name { line: u32, name: &'l str },
     Version { line: u32, name: &'l str },
     Checksum { line: u32, name: &'l str },
@@ -116,6 +117,7 @@ pub enum PlanRefused<'l> {
 impl Show for PlanRefused<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         let (line, name, what) = match *self {
+            PlanRefused::PackageIndex { line, name } => (line, name, "a package index beyond 32 bits"),
             PlanRefused::Name { line, name } => (line, name, "a crate name that is not [A-Za-z0-9_-]{1,64}"),
             PlanRefused::Version { line, name } => (line, name, "a version that is not [0-9A-Za-z.+-]{1,64}"),
             PlanRefused::Checksum { line, name } => (line, name, "a checksum that is not 64 lowercase hex digits"),
@@ -216,7 +218,8 @@ pub fn plan_with_registries<'l, 'a, 'id>(
                     return Err(PlanRefused::Version { line, name });
                 }
                 let sha256 = hex32(hex.as_bytes()).ok_or(PlanRefused::Checksum { line, name })?;
-                units.push(Unit::Crate { package: LockId(at as u32), name, version, sha256 });
+                let index = u32::try_from(at).map_err(|_| PlanRefused::PackageIndex { line, name })?;
+                units.push(Unit::Crate { package: LockId(index), name, version, sha256 });
                 with alloc = registry_alloc { unit_registries.push(registry_url); }
             }
             LockSource::Git { url, commit, .. } => {

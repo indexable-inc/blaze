@@ -88,8 +88,8 @@ impl HeatError {
 // implies all counts fit in u32 and all weight sums fit in 95 bits.
 const LEAF: u32 = 1 << 31;
 
-fn index(node: u32) -> usize {
-    usize::try_from(node & !LEAF).expect("index originated from a vector length")
+fn index(node: u32) -> Result<usize, HeatError> {
+    usize::try_from(node & !LEAF).map_err(|_| HeatError::TooManySymbols)
 }
 
 struct Branch {
@@ -102,14 +102,17 @@ struct Branch {
 impl WeightedSymbol {
     fn rank(&self) -> [u8; 40] {
         let mut key = [0; 40];
-        key[..8].copy_from_slice(&(!self.weight).to_be_bytes());
-        key[8..].copy_from_slice(&self.symbol);
+        let bytes = (!self.weight).to_be_bytes().into_iter().chain(self.symbol);
+        for (slot, byte) in key.iter_mut().zip(bytes) {
+            *slot = byte;
+        }
         key
     }
 }
 
-fn direction(key: &[u8; 40], bit: u16) -> usize {
-    usize::from((key[usize::from(bit / 8)] >> (7 - bit % 8)) & 1)
+fn direction(key: &[u8; 40], bit: u16) -> Result<usize, HeatError> {
+    let byte = key.get(usize::from(bit / 8)).ok_or(HeatError::NonCanonicalSymbols)?;
+    Ok(usize::from((*byte >> (7 - bit % 8)) & 1))
 }
 
 fn split_bit(a: &[u8; 40], b: &[u8; 40]) -> Result<u16, HeatError> {
@@ -162,18 +165,29 @@ impl<'id> WeightedPatriciaTree<'id> {
     }
 
     fn branch(&self, node: u32) -> Option<&Branch> {
-        if node & LEAF == 0 { Some(&self.branches[index(node)]) } else { None }
+        if node & LEAF != 0 {
+            return None;
+        }
+        let Ok(i) = usize::try_from(node) else { return None };
+        self.branches.as_slice().get(i)
     }
 
+    fn checked_leaf(&self, node: u32) -> Result<WeightedSymbol, HeatError> {
+        if node & LEAF == 0 {
+            return Err(HeatError::NonCanonicalSymbols);
+        }
+        self.leaves.as_slice().get(index(node)?).copied().ok_or(HeatError::NonCanonicalSymbols)
+    }
+
+    #[cfg(test)]
     fn leaf(&self, node: u32) -> WeightedSymbol {
-        debug_assert_ne!(node & LEAF, 0);
-        self.leaves[index(node)]
+        self.checked_leaf(node).expect("test traversal reached a leaf")
     }
 
-    fn totals(&self, node: u32) -> (u128, u32) {
+    fn totals(&self, node: u32) -> Result<(u128, u32), HeatError> {
         match self.branch(node) {
-            Some(b) => (b.subtree_weight, b.subtree_count),
-            None => (u128::from(self.leaf(node).weight), 1),
+            Some(b) => Ok((b.subtree_weight, b.subtree_count)),
+            None => Ok((u128::from(self.checked_leaf(node)?.weight), 1)),
         }
     }
 
@@ -198,28 +212,28 @@ impl<'id> WeightedPatriciaTree<'id> {
         let key = item.rank();
         let mut node = root;
         while let Some(b) = self.branch(node) {
-            node = b.children[direction(&key, b.bit)];
+            node = *b.children.get(direction(&key, b.bit)?).ok_or(HeatError::NonCanonicalSymbols)?;
         }
-        let bit = split_bit(&key, &self.leaf(node).rank())?;
+        let bit = split_bit(&key, &self.checked_leaf(node)?.rank())?;
         let link = u32::try_from(self.branches.len()).map_err(|_| HeatError::TooManySymbols)?;
 
         // Splice immediately above the first node beyond the differing bit.
         let mut parent = None;
         node = root;
         while node & LEAF == 0 {
-            let b = &mut self.branches[index(node)];
+            let b = self.branches.as_mut_slice().get_mut(index(node)?)
+                .ok_or(HeatError::NonCanonicalSymbols)?;
             if b.bit >= bit {
                 break;
             }
             b.subtree_count += 1;
             b.subtree_weight += u128::from(item.weight);
-            let side = direction(&key, b.bit);
+            let side = direction(&key, b.bit)?;
             parent = Some((node, side));
-            node = b.children[side];
+            node = *b.children.get(side).ok_or(HeatError::NonCanonicalSymbols)?;
         }
-        let (weight, count) = self.totals(node);
-        let mut children = [node; 2];
-        children[direction(&key, bit)] = fresh;
+        let (weight, count) = self.totals(node)?;
+        let children = if direction(&key, bit)? == 0 { [fresh, node] } else { [node, fresh] };
         self.leaves.push(item);
         self.branches.push(Branch {
             bit,
@@ -228,7 +242,11 @@ impl<'id> WeightedPatriciaTree<'id> {
             subtree_count: count + 1,
         });
         match parent {
-            Some((p, side)) => self.branches[index(p)].children[side] = link,
+            Some((p, side)) => {
+                let child = self.branches.as_mut_slice().get_mut(index(p)?)
+                    .and_then(|b| b.children.get_mut(side)).ok_or(HeatError::NonCanonicalSymbols)?;
+                *child = link;
+            }
             None => self.root = Some(link),
         }
         Ok(())
@@ -236,41 +254,50 @@ impl<'id> WeightedPatriciaTree<'id> {
 
     // Distinct tags for empty, leaf and branch. Commit to ordered children
     // and the split bit, never to insertion-dependent slab addresses.
-    fn digest(&self, node: u32) -> [u8; 32] {
+    fn digest(&self, node: u32) -> Result<[u8; 32], HeatError> {
         if let Some(b) = self.branch(node) {
+            let [left, right] = b.children;
+            let fields = [2].into_iter().chain(b.bit.to_be_bytes())
+                .chain(self.digest(left)?).chain(self.digest(right)?);
             let mut bytes = [0; 67];
-            bytes[0] = 2;
-            bytes[1..3].copy_from_slice(&b.bit.to_be_bytes());
-            bytes[3..35].copy_from_slice(&self.digest(b.children[0]));
-            bytes[35..].copy_from_slice(&self.digest(b.children[1]));
-            blaze_blake3::hash(&bytes)
+            for (slot, byte) in bytes.iter_mut().zip(fields) {
+                *slot = byte;
+            }
+            Ok(blaze_blake3::hash(&bytes))
         } else {
             let mut bytes = [0; 41];
-            bytes[0] = 1;
-            bytes[1..].copy_from_slice(&self.leaf(node).rank());
-            blaze_blake3::hash(&bytes)
+            let fields = [1].into_iter().chain(self.checked_leaf(node)?.rank());
+            for (slot, byte) in bytes.iter_mut().zip(fields) {
+                *slot = byte;
+            }
+            Ok(blaze_blake3::hash(&bytes))
         }
     }
 
-    pub fn root_digest(&self) -> [u8; 32] {
+    fn checked_digest(&self) -> Result<[u8; 32], HeatError> {
         match self.root {
             Some(root) => self.digest(root),
-            None => blaze_blake3::hash(&[0]),
+            None => Ok(blaze_blake3::hash(&[0])),
         }
+    }
+
+    /// Tag 3 is reserved for an invalid tree, distinct from all valid encodings.
+    pub fn root_digest(&self) -> [u8; 32] {
+        self.checked_digest().unwrap_or_else(|_| blaze_blake3::hash(&[3]))
     }
 
     // Locate the last admitted leaf. Equality on either boundary keeps
     // the cutoff inside the left child, including ties in weight.
-    fn prefix(&self, mut node: u32, target: u128, cap: usize) -> (usize, u128, u64) {
+    fn prefix(&self, mut node: u32, target: u128, cap: usize) -> Result<(usize, u128, u64), HeatError> {
         if cap == 0 {
-            return (0, 0, 0);
+            return Ok((0, 0, 0));
         }
         let mut count = 0;
         let mut weight = 0;
         while let Some(b) = self.branch(node) {
             let [left, right] = b.children;
-            let (w, left_count) = self.totals(left);
-            let n = usize::try_from(left_count).expect("subtree fits leaf slab");
+            let (w, left_count) = self.totals(left)?;
+            let n = usize::try_from(left_count).map_err(|_| HeatError::TooManySymbols)?;
             if weight + w < target && count + n < cap {
                 count += n;
                 weight += w;
@@ -279,24 +306,26 @@ impl<'id> WeightedPatriciaTree<'id> {
                 node = left;
             }
         }
-        let last = self.leaf(node).weight;
-        (count + 1, weight + u128::from(last), last)
+        let last = self.checked_leaf(node)?.weight;
+        Ok((count + 1, weight + u128::from(last), last))
     }
 
     // One pending right sibling per split bit. Write directly into the
     // exact-size output allocation, without an intermediate growable vector.
-    fn prefix_symbols(&self, count: usize) -> impl ExactSizeIterator<Item = SymbolKey> + '_ {
+    fn write_prefix(&self, symbols: &mut [SymbolKey]) -> Result<(), HeatError> {
         let mut pending = FixedVec::<u32, 320>::new();
         let mut next = self.root;
-        (0..count).map(move |_| {
-            let mut node = next.expect("prefix count is bounded by the leaf count");
+        for symbol in symbols {
+            let mut node = next.ok_or(HeatError::NonCanonicalSymbols)?;
             while let Some(b) = self.branch(node) {
-                pending.push(b.children[1]).expect("strictly increasing split bits");
-                node = b.children[0];
+                let [left, right] = b.children;
+                pending.push(right).map_err(|_| HeatError::NonCanonicalSymbols)?;
+                node = left;
             }
             next = pending.pop();
-            self.leaf(node).symbol
-        })
+            *symbol = self.checked_leaf(node)?.symbol;
+        }
+        Ok(())
     }
 
     /// Select the shortest ranked prefix reaching coverage, subject to the
@@ -306,19 +335,24 @@ impl<'id> WeightedPatriciaTree<'id> {
         config: ParetoConfig,
         alloc: Alloc<'a>,
     ) -> Result<ParetoHotSet<'a>, HeatError> {
-        let total_weight = self.root.map_or(0, |node| self.totals(node).0);
+        let total_weight = match self.root {
+            Some(node) => self.totals(node)?.0,
+            None => 0,
+        };
         let target_weight = config.target(total_weight)?;
         let cap = config.max_hot_symbols.unwrap_or(self.leaves.len());
-        let (selected_count, selected_weight, cutoff_weight) = self.root.map_or(
-            (0, 0, 0),
-            |node| self.prefix(node, target_weight, cap),
-        );
+        let (selected_count, selected_weight, cutoff_weight) = match self.root {
+            Some(node) => self.prefix(node, target_weight, cap)?,
+            None => (0, 0, 0),
+        };
         let symbols = if selected_count == 0 {
             None
         } else {
-            let mut keys = AThinArcSlice::try_from_iter_in(self.prefix_symbols(selected_count), alloc)
+            let mut keys = AThinArcSlice::try_from_iter_in((0..selected_count).map(|_| [0u8; 32]), alloc)
                 .map_err(|_| HeatError::Allocation)?;
-            keys.get_mut_slice().expect("new index has a single owner").sort_unstable();
+            let slice = keys.get_mut_slice().ok_or(HeatError::Allocation)?;
+            self.write_prefix(slice)?;
+            slice.sort_unstable();
             Some(keys)
         };
         let stats = ParetoStats {
@@ -329,7 +363,7 @@ impl<'id> WeightedPatriciaTree<'id> {
             selected_weight,
             cutoff_weight,
             budget_capped: selected_weight < target_weight,
-            root_digest: self.root_digest(),
+            root_digest: self.checked_digest()?,
         };
         Ok(ParetoHotSet { symbols, stats })
     }

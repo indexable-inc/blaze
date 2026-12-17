@@ -35,10 +35,11 @@ const SEVERITIES: [&str; 3] = ["Error", "Warning", "Note"];
 
 impl<A: Allocator + Clone> ToValue<A> for Severity {
     fn to_value(&self, alloc: A) -> Value<A> {
+        let [error, warning, note] = SEVERITIES;
         let name = match self {
-            Severity::Error => SEVERITIES[0],
-            Severity::Warning => SEVERITIES[1],
-            Severity::Note => SEVERITIES[2],
+            Severity::Error => error,
+            Severity::Warning => warning,
+            Severity::Note => note,
         };
         Value::Text(blaze_own::String::from_str_in(name, alloc))
     }

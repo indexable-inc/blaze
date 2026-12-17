@@ -142,6 +142,45 @@
         "crates/blaze-fmt/src/getopts.rs",
         "crates/blaze-fmt/src/rustfmt_diff.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H316",
+      "severity": "P1",
+      "summary": "Check formatter offsets and diff arithmetic, bound reservations, stabilize output order and remove LazyLock.",
+      "mechanism": "Use checked BytePos offsets, validated Myers frontier allocation, saturating line counts and integer width scaling. Limit initial capacity hints to 4096, order diagnostics, file ranges, ignore paths and CLI overrides, and share the empty token stream through OnceLock.",
+      "files": [
+        "crates/blaze-fmt/src/ast/tokenstream.rs",
+        "crates/blaze-fmt/src/ast/util/literal.rs",
+        "crates/blaze-fmt/src/chains.rs",
+        "crates/blaze-fmt/src/cli.rs",
+        "crates/blaze-fmt/src/comment.rs",
+        "crates/blaze-fmt/src/config/config_type.rs",
+        "crates/blaze-fmt/src/config/file_lines.rs",
+        "crates/blaze-fmt/src/config/mod.rs",
+        "crates/blaze-fmt/src/config/options.rs",
+        "crates/blaze-fmt/src/emitter/json.rs",
+        "crates/blaze-fmt/src/expr.rs",
+        "crates/blaze-fmt/src/formatting.rs",
+        "crates/blaze-fmt/src/formatting/newline_style.rs",
+        "crates/blaze-fmt/src/ignore_path.rs",
+        "crates/blaze-fmt/src/imports.rs",
+        "crates/blaze-fmt/src/items.rs",
+        "crates/blaze-fmt/src/lib.rs",
+        "crates/blaze-fmt/src/lists.rs",
+        "crates/blaze-fmt/src/macros.rs",
+        "crates/blaze-fmt/src/overflow.rs",
+        "crates/blaze-fmt/src/parse/parser.rs",
+        "crates/blaze-fmt/src/parse/stream.rs",
+        "crates/blaze-fmt/src/rustfmt_diff.rs",
+        "crates/blaze-fmt/src/source_map.rs",
+        "crates/blaze-fmt/src/span/mod.rs",
+        "crates/blaze-fmt/src/span/source_map.rs",
+        "crates/blaze-fmt/src/string.rs",
+        "crates/blaze-fmt/src/types.rs",
+        "crates/blaze-fmt/src/utils.rs",
+        "crates/blaze-fmt/src/vertical.rs"
+      ]
     }
   ],
   "open": [
@@ -162,7 +201,8 @@
   "conclusions": [
     "Workspace member discovery/dedup in command.rs is expected O(M) and order-preserving (#3881).",
     "Full-crate sweep across parse/ast/span/source-map and formatter/CLI/config/emitter/modules completed with zero remaining in-crate P0/P1 findings and Stage-0 compatibility verified statically (#3941).",
-    "JSON emitter escaping uses blaze_json directly; parse/lower/lowered.txt hashes crate sources and is tracked as P2 for regeneration on next test run (#3941).",
-    "Cross-crate seam with blaze-codemod verified: UTF-8 source-map boundaries, BOM/CRLF preservation, and atomic file/backup staging agree cleanly (#3973)."
+    "JSON emitter escaping uses blaze_json directly. The test-only parse/lower/lowered.txt source fingerprints still require regeneration in a test-enabled run.",
+    "Cross-crate seam with blaze-codemod verified: UTF-8 source-map boundaries, BOM/CRLF preservation, and atomic file/backup staging agree cleanly (#3973).",
+    "H316 static review found no remaining production violations of the six requested rules. Parser expect calls return PResult. Test-only code was excluded and no compilation or tests ran."
   ]
 }

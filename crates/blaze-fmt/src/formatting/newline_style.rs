@@ -26,7 +26,7 @@ pub(crate) fn apply_newline_style(
         return;
     }
 
-    let mut transformed = String::with_capacity(formatted_text.len());
+    let mut transformed = String::with_capacity(formatted_text.len().min(crate::MAX_INITIAL_CAPACITY));
     let mut chars = formatted_text.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {

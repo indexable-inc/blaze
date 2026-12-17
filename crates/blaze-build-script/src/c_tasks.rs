@@ -388,14 +388,13 @@ const NOT_AN_OBJECT: &[&str] = &["-E", "-S", "-M", "-MM", "-?", "--version", "-d
 /// Reads the recorded spawn `text` (argv joined by NUL), the record's `request`-th, which saw
 /// the `OUT_DIR` state `state`.
 pub fn read<'a, 'b>(request: u32, state: u32, text: &'b str, roots: &GuestRoots<'_>, alloc: Alloc<'a>) -> Result<Request<'a, 'b>, RequestError> {
-    let refuse = |arg: usize, why: RequestWhy| RequestError { request, arg: arg as u32, why };
     let argv = with alloc = alloc {
         let mut argv = Scratch::new();
         argv.extend_from_iter(text.split('\0'));
         argv
     };
     let Some(program) = argv.first().copied().filter(|p| !p.is_empty()) else {
-        return Err(refuse(0, RequestWhy::Empty));
+        return Err(RequestError { request, arg: 0, why: RequestWhy::Empty });
     };
     match name_of(program) {
         "cc" | "clang" | "gcc" => compile(request, state, Driver::Clang, &argv, roots, alloc),
@@ -500,7 +499,7 @@ pub fn rooted(argv: &[&str], cwd: &str, out: &mut dyn core::fmt::Write) -> core:
 }
 
 fn compile<'a, 'b>(request: u32, state: u32, driver: Driver, argv: &[&'b str], roots: &GuestRoots<'_>, alloc: Alloc<'a>) -> Result<Request<'a, 'b>, RequestError> {
-    let refuse = |arg: usize, why: RequestWhy| RequestError { request, arg: arg as u32, why };
+    let refuse = |arg: usize, why: RequestWhy| RequestError { request, arg: u32::try_from(arg).unwrap_or(u32::MAX), why };
     let path = |at: usize, text: &'b str| -> Result<GuestRoot<'b>, RequestError> { roots.root_of(text).ok_or(refuse(at, RequestWhy::HostPath)) };
     // Response expansion happens before the driver sees even an early probe flag.
     if let Some(at) = argv.iter().position(|arg| arg.starts_with('@')) {
@@ -654,7 +653,7 @@ fn compile<'a, 'b>(request: u32, state: u32, driver: Driver, argv: &[&'b str], r
 }
 
 fn append<'a, 'b>(request: u32, argv: &[&'b str], roots: &GuestRoots<'_>) -> Result<Request<'a, 'b>, RequestError> using alloc: Alloc<'a> {
-    let refuse = |arg: usize, why: RequestWhy| RequestError { request, arg: arg as u32, why };
+    let refuse = |arg: usize, why: RequestWhy| RequestError { request, arg: u32::try_from(arg).unwrap_or(u32::MAX), why };
     let Some(&op) = argv.get(1) else { return Err(refuse(0, RequestWhy::ArOperation)) };
     let op = op.strip_prefix('-').unwrap_or(op);
     let (mut append, mut replace) = (false, false);
@@ -803,7 +802,8 @@ pub fn link_demand<'l>(outputs: &OutputsRef<'_>, lines: &mut dyn Iterator<Item =
     let mut candidates = GuardedVec::new();
     for &(_, (name, verbatim)) in first_mentions(&libraries).iter() {
         for &(_, dir) in dirs.iter() {
-            let mut file = GuardedString::with_capacity(dir.len() + name.len() + 6);
+            let capacity = dir.len().saturating_add(name.len()).saturating_add(6);
+            let mut file = GuardedString::with_capacity(capacity);
             if !dir.is_empty() {
                 file.push_str(dir);
                 file.push('/');
@@ -845,6 +845,7 @@ fn first_mentions<'a, T: Copy + Ord>(values: &[T]) -> GuardedVec<'a, (usize, T)>
 /// does, or the link refuses it by name (natives.rs `StaticNotFound`).
 pub fn plan<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, demand: &[&str], alloc: Alloc<'a>) -> Result<Plan<'a, 'b>, PlanError<'b>> {
     let mut counts = Counts::default();
+    let count = |n: usize| u32::try_from(n).map_err(|_| PlanError::TooMany { requests: n });
     // A refused compile is an error for both demanded objects and assumptions.
     with alloc = alloc {
         let mut compiles = Scratch::new();
@@ -855,7 +856,7 @@ pub fn plan<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, demand: &[
                 return Err(PlanError::TooMany { requests: outputs.c_requests().count() });
             }
             counts.requests += 1;
-            match read(at as u32, state, text, roots, alloc) {
+            match read(count(at)?, state, text, roots, alloc) {
                 Ok(Request::Object(compile)) => compiles.push((compile.output, compile.request, Ok(Some(compile)))),
                 Ok(Request::Archive(append)) => {
                     let Some(name) = append.archive.strip_prefix(outputs.out_dir()).and_then(|rest| rest.strip_prefix('/')) else {
@@ -929,7 +930,7 @@ pub fn plan<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, demand: &[
                             Err(error) => return Err(PlanError::Request { error: *error, text: request_text(outputs, error) }),
                             Ok(compile) => compile.take().ok_or(missing)?,
                         };
-                        let unit = units.len() as u32;
+                        let unit = count(units.len())?;
                         units.push(compile);
                         *slot = Some(unit);
                         unit
@@ -939,7 +940,7 @@ pub fn plan<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, demand: &[
             }
             archives.push(ArchivePlan { path, name, members: indices });
         }
-        let planned = units.len() as u32;
+        let planned = count(units.len())?;
         // The assumptions: compiles no `ar` request names, in spawn order.
         let mut named = Scratch::new();
         for (_, append) in appends.iter() {
@@ -956,9 +957,9 @@ pub fn plan<'a, 'b>(outputs: &OutputsRef<'b>, roots: &GuestRoots<'_>, demand: &[
             }
         }
         counts.objects = planned;
-        counts.archives = archives.len() as u32;
-        counts.assumed = units.len() as u32 - planned;
-        counts.unused = (compiles.len() - units.len()) as u32;
+        counts.archives = count(archives.len())?;
+        counts.assumed = count(units.len())? - planned;
+        counts.unused = count(compiles.len() - units.len())?;
         Ok(Plan { units, planned, archives, trees, counts })
     }
 }
@@ -1277,21 +1278,17 @@ pub const FILE_RECORD_MAGIC: &[u8; 5] = b"BCOB1";
 
 pub fn encode_file_record(file: FileRef) -> [u8; 45] {
     let mut out = [0u8; 45];
-    out[..5].copy_from_slice(FILE_RECORD_MAGIC);
-    out[5..37].copy_from_slice(&file.sha256);
-    out[37..].copy_from_slice(&file.len.to_le_bytes());
+    let bytes = FILE_RECORD_MAGIC.iter().copied().chain(file.sha256).chain(file.len.to_le_bytes());
+    for (slot, byte) in out.iter_mut().zip(bytes) {
+        *slot = byte;
+    }
     out
 }
 
 pub fn decode_file_record(bytes: &[u8]) -> Option<FileRef> {
     let rest = bytes.strip_prefix(FILE_RECORD_MAGIC.as_slice())?;
-    if rest.len() != 40 {
-        return None;
-    }
-    let mut sha256 = [0; 32];
-    let mut len = [0; 8];
-    sha256.copy_from_slice(&rest[..32]);
-    len.copy_from_slice(&rest[32..]);
+    let Ok(sha256) = rest.get(..32)?.try_into() else { return None };
+    let Ok(len) = rest.get(32..)?.try_into() else { return None };
     Some(FileRef { sha256, len: u64::from_le_bytes(len) })
 }
 
@@ -1346,15 +1343,9 @@ pub fn write_archive(members: &[(&str, &[u8])], out: &mut blaze_own::cap::Vec<u8
         if size as u64 > 9_999_999_999 || header_end.checked_add(size).ok_or(StoreFailed)? >= isize::MAX as usize {
             return Err(StoreFailed);
         }
-        let mut head = [b' '; 60];
-        put_field(&mut head[0..16], b"#1/", padded as u64);
-        put_field(&mut head[16..28], b"", 0);
-        put_field(&mut head[28..34], b"", 0);
-        put_field(&mut head[34..40], b"", 0);
-        put_octal(&mut head[40..48], 0o644);
-        put_field(&mut head[48..58], b"", size as u64);
-        head[58] = b'`';
-        head[59] = b'\n';
+        let mut head: [u8; 60] = *b"#1/             0           0     0     644               `\n";
+        put_field(head.get_mut(3..16).ok_or(StoreFailed)?, padded)?;
+        put_field(head.get_mut(48..58).ok_or(StoreFailed)?, size)?;
         out.extend_from_slice(&head);
         out.extend_from_slice(name.as_bytes());
         out.resize(data, 0);
@@ -1366,39 +1357,17 @@ pub fn write_archive(members: &[(&str, &[u8])], out: &mut blaze_own::cap::Vec<u8
     Ok(())
 }
 
-/// `prefix` then `value` in decimal, left-aligned, padded with spaces.
-fn put_field(field: &mut [u8], prefix: &[u8], value: u64) {
-    field[..prefix.len()].copy_from_slice(prefix);
-    let mut digits = [0u8; 20];
-    let mut n = value;
-    let mut len = 0;
+/// Write decimal digits left-aligned in a space-filled field.
+fn put_field(field: &mut [u8], mut n: usize) -> Result<(), StoreFailed> {
+    let mut used = 0;
     loop {
-        digits[len] = b'0' + (n % 10) as u8;
-        len += 1;
+        *field.get_mut(used).ok_or(StoreFailed)? = b'0' + (n % 10) as u8;
+        used += 1;
         n /= 10;
         if n == 0 {
-            break;
+            field.get_mut(..used).ok_or(StoreFailed)?.reverse();
+            return Ok(());
         }
-    }
-    for at in 0..len {
-        field[prefix.len() + at] = digits[len - 1 - at];
-    }
-}
-
-fn put_octal(field: &mut [u8], value: u32) {
-    let mut digits = [0u8; 11];
-    let mut n = value;
-    let mut len = 0;
-    loop {
-        digits[len] = b'0' + (n % 8) as u8;
-        len += 1;
-        n /= 8;
-        if n == 0 {
-            break;
-        }
-    }
-    for at in 0..len {
-        field[at] = digits[len - 1 - at];
     }
 }
 
@@ -1882,7 +1851,7 @@ pub fn run_crate<'a, 'b, C: CCompiler>(
         let mut objects = Scratch::with_capacity(plan.units.len());
         let mut objects_ran = 0;
         for (at, unit) in plan.units.iter().enumerate() {
-            let assumed = at as u32 >= plan.planned;
+            let assumed = at >= plan.planned as usize;
             let today = todays.of(unit.state);
             let file = match look(package, unit, toolchain, today, area, store, alloc)? {
                 Looked::Hit(file) => file.file(),

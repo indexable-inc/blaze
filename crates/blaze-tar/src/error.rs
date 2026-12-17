@@ -102,15 +102,18 @@ impl Name {
     pub const NONE: Name = Name { bytes: [0; 96], len: 0, cut: false };
 
     pub(crate) fn of(raw: &[u8]) -> Name {
-        let len = raw.len().min(96);
         let mut bytes = [0; 96];
-        bytes[..len].copy_from_slice(&raw[..len]);
-        Name { bytes, len: len as u8, cut: raw.len() > 96 }
+        let mut len = 0u8;
+        for (dst, &byte) in bytes.iter_mut().zip(raw) {
+            *dst = byte;
+            len += 1;
+        }
+        Name { bytes, len, cut: raw.len() > bytes.len() }
     }
 
     /// The name's bytes as kept.
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
+        self.bytes.get(..usize::from(self.len)).unwrap_or(&self.bytes)
     }
 }
 

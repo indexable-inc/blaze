@@ -39,6 +39,18 @@
         "crates/blaze-trace/src/record.rs",
         "crates/blaze-trace/src/ring.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H316",
+      "severity": "P1",
+      "summary": "Check trace storage and packed record handling",
+      "mechanism": "Bound ring allocation, stack growth and snapshot capacity hints. Check chunk, site and ring access, decode packed fields by byte and replace ptr::from_ref. Six-rule static audit only. No builds or tests.",
+      "files": [
+        "crates/blaze-trace/src/capture.rs",
+        "crates/blaze-trace/src/record.rs",
+        "crates/blaze-trace/src/ring.rs"
+      ]
     }
   ],
   "open": [],

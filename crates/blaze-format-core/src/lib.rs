@@ -85,7 +85,7 @@ use core::alloc::Allocator;
 use core::{
     fmt,
     marker::PhantomData,
-    mem::{align_of, offset_of, size_of},
+    mem::{align_of, size_of},
 };
 
 use blaze_ids::{ContentId, Fingerprint};
@@ -419,12 +419,16 @@ fn target<T>(
         return Err(bad);
     };
     // The bound is at most buffer.len(), so both endpoints fit usize.
-    let start = target as usize;
-    let Some(bytes) = buffer.get(start..end as usize) else {
+    let (Ok(start), Ok(end), Ok(count)) = (
+        usize::try_from(target), usize::try_from(end), usize::try_from(count),
+    ) else {
+        return Err(bad);
+    };
+    let Some(bytes) = buffer.get(start..end) else {
         return Err(bad);
     };
     match bytes.as_ptr() as usize % align_of::<T>() == 0 {
-        true => Ok(Destination { at: field_at, start, count: count as usize, bytes }),
+        true => Ok(Destination { at: field_at, start, count, bytes }),
         false => Err(bad),
     }
 }
@@ -448,11 +452,10 @@ impl<T, O: Offset> Rel<T, O> {
 
 impl<T> Rel<T> {
     /// [`Rel::between_as`] for the default `i32` offset, which reaches across any buffer under
-    /// 2 GiB: a plain value, as every writer of a record makes one. Panics, naming the
-    /// [`Unfit`], when the `T` was not written before the field or the buffer is 2 GiB or
-    /// more, as it always did.
+    /// 2 GiB: an unrepresentable edge
+    /// gets a positive offset that verification rejects, even for a zero-sized target.
     pub fn between(field_at: u64, target_at: u64) -> Rel<T> {
-        Rel::between_as(field_at, target_at).unwrap_or_else(|unfit| panic!("{unfit}"))
+        Rel::between_as(field_at, target_at).unwrap_or(Rel { offset: 1, of: PhantomData })
     }
 }
 
@@ -499,7 +502,7 @@ impl<T, O: Offset> Slice<T, O> {
 
     /// How many `T`s.
     pub fn count(&self) -> usize {
-        O::count(self.len) as usize
+        usize::try_from(O::count(self.len)).unwrap_or(usize::MAX)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -508,11 +511,11 @@ impl<T, O: Offset> Slice<T, O> {
 }
 
 impl<T> Slice<T> {
-    /// [`Slice::between_as`] for the default `i32` offset: a plain value, as [`Rel::between`]
-    /// is. Panics, naming the [`Unfit`], when the `T`s were not written before the field, or
-    /// the buffer is 2 GiB or more, or they are 2^32 or more, as it always did.
+    /// [`Slice::between_as`] for the default `i32` offset: an unrepresentable edge
+    /// gets a nonempty forward reference that verification rejects.
     pub fn between(field_at: u64, target_at: u64, len: usize) -> Slice<T> {
-        Slice::between_as(field_at, target_at, len).unwrap_or_else(|unfit| panic!("{unfit}"))
+        Slice::between_as(field_at, target_at, len)
+            .unwrap_or(Slice { offset: 1, len: 1, of: PhantomData })
     }
 }
 
@@ -675,11 +678,8 @@ pub const HEADER_LEN: usize = size_of::<Header>();
 
 const _: () = assert!(HEADER_LEN == 8 + 32 + 8 + 8, "the header has padding");
 
-fn read_u64(buffer: &[u8], at: usize) -> u64 {
-    let mut word = [0; 8];
-    word.copy_from_slice(&buffer[at..at + 8]);
-    u64::from_le_bytes(word)
-}
+const LEN_AT: usize = MAGIC.len() + size_of::<SchemaHash>();
+const ROOT_AT: usize = LEN_AT + size_of::<u64>();
 
 /// The header of `buffer`, checked: its magic, length, root offset, and that the buffer is at an
 /// address aligned to [`ALIGN`], which every record in it relies on.
@@ -690,18 +690,17 @@ pub fn header(buffer: &[u8]) -> Result<Header, FormatError> {
     if buffer.as_ptr() as usize % ALIGN != 0 {
         return Err(FormatError::Header("not at an address aligned to 16 bytes"));
     }
-    let mut magic = [0; 8];
-    magic.copy_from_slice(&buffer[..8]);
+    let short = || FormatError::Header("shorter than a header");
+    let magic = derive_record::read_le_array::<8>(buffer, 0).ok_or_else(short)?;
     if magic != MAGIC {
         return Err(FormatError::Header("a wrong magic"));
     }
-    let mut schema = [0; 32];
-    schema.copy_from_slice(&buffer[offset_of!(Header, schema)..offset_of!(Header, schema) + 32]);
+    let schema = derive_record::read_le_array(buffer, MAGIC.len()).ok_or_else(short)?;
     let header = Header {
         magic,
         schema: SchemaHash(ContentId(schema)),
-        len: read_u64(buffer, offset_of!(Header, len)),
-        root: read_u64(buffer, offset_of!(Header, root)),
+        len: derive_record::read_le_u64(buffer, LEN_AT).ok_or_else(short)?,
+        root: derive_record::read_le_u64(buffer, ROOT_AT).ok_or_else(short)?,
     };
     if header.len != buffer.len() as u64 {
         return Err(FormatError::Header("a length that is not the buffer's"));
@@ -738,12 +737,17 @@ pub fn open_as<R: Record>(buffer: &[u8], schema: SchemaHash) -> Result<&Verified
 /// [`open`] or [`open_as`] for `R` returned `Ok` for these same bytes, at this same address,
 /// earlier in this process, and they have not changed since.
 pub unsafe fn reopen<R: Record>(buffer: &[u8]) -> &Verified<R> {
-    let start = read_u64(buffer, offset_of!(Header, root)) as usize;
+    // Prior validation guarantees both conversions and the split. Keep the
+    // split bounds-checked even for callers violating this unsafe contract.
+    let root = derive_record::read_le_u64(buffer, ROOT_AT).unwrap_or(u64::MAX);
+    let start = usize::try_from(root).unwrap_or(usize::MAX);
+    let end = start.saturating_add(size_of::<R>());
+    let (prefix, _) = buffer.split_at(end);
     // SAFETY: `record_at::<R>` accepted the `R` at the header's root offset of these unchanged
     // bytes (the caller's promise): `start + size_of::<R>()` is inside the buffer, the `R` is
     // aligned for it and deeply checked, so `Verified`'s invariant holds for the buffer's prefix
     // up to the `R`'s end, the slice `record_at` gave `Verified::assume`.
-    unsafe { Verified::assume(&buffer[..start + size_of::<R>()]) }
+    unsafe { Verified::assume(prefix) }
 }
 
 /// The `R` at `at` in `buffer`, checked: past the header, inside the buffer, aligned for `R`,
@@ -932,7 +936,7 @@ mod check_ctx {
         fn index(self) -> usize {
             let hash = self.target ^ self.count.rotate_left(7) ^ usize::from(self.kind);
             let mixed = (hash as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            (mixed >> (u64::BITS - MEMO_ENTRIES.ilog2())) as usize
+            usize::try_from(mixed >> (u64::BITS - MEMO_ENTRIES.ilog2())).unwrap_or(0)
         }
     }
 
@@ -981,21 +985,21 @@ mod check_ctx {
 
         fn insert_range(&mut self, mut start: usize, mut end: usize) {
             let ranges = &mut self.utf8_ranges;
-            let mut first = ranges[..self.utf8_count].partition_point(|&(_, b)| b < start);
+            let Some(active) = ranges.get(..self.utf8_count) else { return };
+            let mut first = active.partition_point(|&(_, b)| b < start);
             let mut after = first;
-            while after < self.utf8_count && ranges[after].0 <= end {
-                start = start.min(ranges[after].0);
-                end = end.max(ranges[after].1);
+            while let Some(&(a, b)) = active.get(after) {
+                if a > end {
+                    break;
+                }
+                start = start.min(a);
+                end = end.max(b);
                 after += 1;
             }
             if first == after && self.utf8_count == UTF8_RANGES {
-                let mut smallest = 0;
-                for i in 1..UTF8_RANGES {
-                    if ranges[i].1 - ranges[i].0 < ranges[smallest].1 - ranges[smallest].0 {
-                        smallest = i;
-                    }
-                }
-                if end - start <= ranges[smallest].1 - ranges[smallest].0 {
+                let Some((smallest, &(a, b))) = active.iter().enumerate()
+                    .min_by_key(|&(_, &(a, b))| b - a) else { return };
+                if end - start <= b - a {
                     return;
                 }
                 ranges.copy_within(smallest + 1..self.utf8_count, smallest);
@@ -1006,8 +1010,10 @@ mod check_ctx {
                 after = first;
             }
             ranges.copy_within(after..self.utf8_count, first + 1);
-            self.utf8_count = self.utf8_count - (after - first) + 1;
-            ranges[first] = (start, end);
+            if let Some(slot) = ranges.get_mut(first) {
+                *slot = (start, end);
+                self.utf8_count = self.utf8_count - (after - first) + 1;
+            }
         }
     }
 
@@ -1103,15 +1109,17 @@ mod check_ctx {
                 Ok(true)
             })
         };
-        if join(&POOL[home])? {
-            guard.slot = Some(&POOL[home]);
+        let invalid_slot = || FormatError::Invalid { at, what: "invalid record check slot" };
+        let home_slot = POOL.get(home).ok_or_else(invalid_slot)?;
+        if join(home_slot)? {
+            guard.slot = Some(home_slot);
             return Ok(guard);
         }
 
         let _assigning = acquire(&ASSIGNING);
         let mut free = None;
         for i in 0..SLOTS {
-            let slot = &POOL[(home + i) % SLOTS];
+            let slot = POOL.get((home + i) % SLOTS).ok_or_else(invalid_slot)?;
             if join(slot)? {
                 guard.slot = Some(slot);
                 return Ok(guard);
@@ -1181,7 +1189,7 @@ mod check_ctx {
             let key = MemoKey { kind, target, count, schema: T::SCHEMA, ty: TypeId::of::<T>() };
             let index = key.index();
             let hit = slot.with(|inner| -> Result<bool, FormatError> {
-                if inner.occupied[index] && inner.memo[index] == key {
+                if inner.occupied.get(index) == Some(&true) && inner.memo.get(index) == Some(&key) {
                     return Ok(true);
                 }
                 inner.visits_left = inner.visits_left.checked_sub(count).ok_or(FormatError::Invalid {
@@ -1193,8 +1201,12 @@ mod check_ctx {
             if !hit {
                 validate()?;
                 slot.with(|inner| {
-                    inner.memo[index] = key;
-                    inner.occupied[index] = true;
+                    if let (Some(entry), Some(used)) =
+                        (inner.memo.get_mut(index), inner.occupied.get_mut(index))
+                    {
+                        *entry = key;
+                        *used = true;
+                    }
                 });
             }
             Ok(())
@@ -1217,7 +1229,7 @@ mod check_ctx {
             // Copy just the next intersecting proof. Even if another reader evicts it
             // while we validate the gap, this guard still borrows the unchanged bytes.
             let (a, b) = slot.with(|inner| -> Result<(usize, usize), FormatError> {
-                let ranges = &inner.utf8_ranges[..inner.utf8_count];
+                let ranges = inner.utf8_ranges.get(..inner.utf8_count).ok_or_else(invalid)?;
                 let next = ranges.partition_point(|&(_, b)| b <= cursor);
                 let (a, b) = ranges.get(next).copied().unwrap_or((end, end));
                 let gap = a.min(end).saturating_sub(cursor);

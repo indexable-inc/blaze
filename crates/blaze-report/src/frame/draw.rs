@@ -350,7 +350,7 @@ fn group(
     let mut cells: Vec<Cell<'_>> = Vec::new();
     // Endpoints are shown individually. Spans strictly crossing a line have identical
     // coverage, so only the earliest (focus) and strongest (ink) matter.
-    let mut events = Vec::with_capacity(marks.len());
+    let mut events = Vec::with_capacity(marks.len().min(256));
     for (index, mark) in marks.iter().enumerate() {
         events.push((mark.first, true, index));
         if mark.last > mark.first {
@@ -1256,7 +1256,7 @@ fn draw_callout(out: &mut dyn Output<'_>, fix: &FixBox<'_>, caps: Caps) using al
         }
         pen.spaces(lead as u32);
         if let Some(line) = body.get(range) {
-            pen.put(Style::PLAIN, line, cols as u32);
+            pen.put(Style::PLAIN, line, u32::try_from(cols).unwrap_or(u32::MAX));
         }
         if boxed {
             pen.spaces(inner.saturating_sub(lead + cols) as u32);

@@ -102,26 +102,45 @@ impl Verdict {
 
     /// Panics, at compile time where it is a constant, unless the declaration is sound.
     pub const fn assert(self) {
-        match self {
-            Verdict::Sound => {}
-            Verdict::NotAStruct => panic!("a record declared by its fields that is not a struct"),
-            Verdict::FieldCount => {
-                panic!("a record declared with more or fewer fields than its struct has")
+        assert!(self.is_sound(), "record declaration does not match its layout");
+    }
+}
+
+/// Compile-time field metadata for the record and projection macros. Keep the
+/// reflection feature inside this crate, even when the macro expands elsewhere.
+#[doc(hidden)]
+pub struct Reflected<S>(core::marker::PhantomData<S>);
+
+impl<S: 'static> Reflected<S> {
+    pub const COUNT: usize = TypeId::of::<S>().fields(0);
+
+    pub const fn offset<const N: usize>(name: &str) -> usize {
+        let fields = const {
+            assert!(N == Self::COUNT);
+            let mut entries = [("", 0usize); N];
+            let mut index = 0;
+            let mut remaining: &mut [(&str, usize)] = &mut entries;
+            while let [slot, rest @ ..] = remaining {
+                let field = TypeId::of::<S>().field(0, index);
+                *slot = (field.name(), field.offset());
+                remaining = rest;
+                index += 1;
             }
-            Verdict::FieldType => {
-                panic!("a record declared with a field type that is not its struct's field's")
+            entries
+        };
+        let name = match name.as_bytes() {
+            [b'r', b'#', ident @ ..] => ident,
+            ident => ident,
+        };
+        let mut remaining: &[(&str, usize)] = &fields;
+        while let [(field, offset), rest @ ..] = remaining {
+            if crate::derive_record::bytes_eq(field.as_bytes(), name) {
+                return *offset;
             }
-            Verdict::MisalignedField => {
-                panic!("a record with a misaligned field (e.g. #[repr(packed)]): every field must be aligned in the struct")
-            }
-            Verdict::Padding => panic!("a record with padding: order its fields by alignment"),
-            Verdict::UnsoundField => {
-                panic!("a record with a field whose own Declared layout is not sound")
-            }
-            Verdict::NotAByteEnum => {
-                panic!("a byte enum that is not a one-byte enum whose variants hold no fields")
-            }
+            remaining = rest;
         }
+        // Both record! and the projection's FieldAt reject this at compile time.
+        usize::MAX
     }
 }
 
@@ -476,7 +495,16 @@ macro_rules! record {
                 $crate::Part::U64($version),
                 $(
                     $crate::Part::Str(::core::stringify!($field)),
-                    $crate::Part::U64(::core::mem::offset_of!($name, $field) as u64),
+                    $crate::Part::U64({
+                        let offset = $crate::declared::Reflected::<$name>::offset::<{
+                            $crate::declared::Reflected::<$name>::COUNT
+                        }>(::core::stringify!($field));
+                        ::core::assert!(
+                            offset != ::core::primitive::usize::MAX,
+                            ::core::concat!("missing reflected field ", ::core::stringify!($field)),
+                        );
+                        offset as u64
+                    }),
                     $crate::Part::Schema(<$ty as $crate::Record>::SCHEMA),
                 )*
             ]);

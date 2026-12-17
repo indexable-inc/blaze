@@ -1478,7 +1478,10 @@ fn build_groups<A: Allocator + Copy, B: Allocator>(
         if pos == next {
             groups.try_push(Vec::new_in(alloc)).map_err(|_| DbError::AllocFailed)?;
         }
-        groups[pos].try_push(ri).map_err(|_| DbError::AllocFailed)?;
+        let group = groups.get_mut(pos).ok_or(DbError::CorruptRecord {
+            reason: "group position out of range",
+        })?;
+        group.try_push(ri).map_err(|_| DbError::AllocFailed)?;
     }
 
     Ok(groups)

@@ -72,8 +72,8 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             seal_segment_parts(ns, spec, &mut head, payload, footer)?
         };
         let mut seg = Segment::of(&desc, total);
-        seg.temperature = format::temperature(&tail);
-        self.check_record(&seg, key, &head[HEADER..], data)?;
+        seg.temperature = format::temperature(&tail).ok_or(ExtentError::CorruptEnvelope)?;
+        self.check_record(&seg, key, head.get(HEADER..).ok_or(ExtentError::CorruptEnvelope)?, data)?;
         self.write_pair(temp, [(0, head), (second.widen_to::<u64>(), tail)], || ())?;
         Ok((key, seg))
     }
@@ -97,10 +97,11 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
         let mut pending = [true; 2];
         for completion in self.own.drain(..) {
             let slot = usize::from(completion.tag.0 == first + 1);
-            if completion.tag.0 != first + slot.widen_to::<u64>() || !pending[slot] {
+            let outstanding = pending.get_mut(slot).ok_or(StoreError::Unfinished { what })?;
+            if completion.tag.0 != first + slot.widen_to::<u64>() || !*outstanding {
                 return Err(StoreError::Unfinished { what });
             }
-            pending[slot] = false;
+            *outstanding = false;
             if !matches!(completion.done, Done::Written) {
                 return Err(extent_io(what, temp, completion.done));
             }
@@ -172,11 +173,13 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             return Err(ExtentError::CorruptEnvelope);
         }
         let range = spec.extent.checked_range(STORE_EXTENT_ALIGNMENT, len).ok_or_else(|| ExtentError::LengthOverflow)?;
-        fill(&mut bytes[range.start..range.end])?;
+        fill(bytes.get_mut(range.clone()).ok_or(ExtentError::CorruptEnvelope)?)?;
         let (key, described) = seal_segment_in_place(ns, spec, bytes)?;
         let mut seg = Segment::of(&described, len);
-        seg.temperature = format::temperature(bytes);
-        self.check_record(&seg, key, &bytes[HEADER..range.start], &bytes[range])?;
+        seg.temperature = format::temperature(bytes).ok_or(ExtentError::CorruptEnvelope)?;
+        let prefix = bytes.get(HEADER..range.start).ok_or(ExtentError::CorruptEnvelope)?;
+        let payload = bytes.get(range).ok_or(ExtentError::CorruptEnvelope)?;
+        self.check_record(&seg, key, prefix, payload)?;
         drop(map);
         Ok((key, seg))
     }
@@ -192,12 +195,12 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
                 Probe::Hit(found) => {
                     let held = self.core.got(found);
                     // A merged record may include exactly one alignment pad.
-                    let len = prefix.len() + payload.len();
+                    let len = prefix.len().checked_add(payload.len()).ok_or(ExtentError::LengthOverflow)?;
                     let padded = record_len(payload.len().widen_to::<u64>(), true).map(|n| n.widen_to::<usize>());
                     if held.tag != EXTENT_TAG || self.core.placed(found).is_none()
                         || (held.bytes.len() != len && Some(held.bytes.len()) != padded)
-                        || !held.bytes.starts_with(prefix) || !held.bytes[prefix.len()..].starts_with(payload)
-                        || held.bytes[len..].iter().any(|&b| b != 0)
+                        || !held.bytes.strip_prefix(prefix).and_then(|rest| rest.strip_prefix(payload))
+                            .is_some_and(|pad| pad.iter().all(|&b| b == 0))
                     {
                         return Err(ExtentError::Conflict);
                     }

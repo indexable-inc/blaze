@@ -97,17 +97,18 @@ fn check_head(bytes: &[u8], kind: SegmentKind, fixed: usize, segment: u32) -> Re
     if bytes.len() < fixed {
         return Err(AnswerError::SegmentSize { segment, section: "head" });
     }
-    if bytes[..4] != SEGMENT_MAGIC {
+    if !bytes.starts_with(&SEGMENT_MAGIC) {
         return Err(AnswerError::Magic { segment });
     }
     let format = u32_at(bytes, 4);
     if format != FORMAT {
         return Err(AnswerError::Format { segment, found: format });
     }
-    if bytes[8] != kind.as_u8() {
-        return Err(AnswerError::SegmentKind { segment, found: bytes[8] });
+    let found = *bytes.get(8).ok_or(AnswerError::SegmentSize { segment, section: "head" })?;
+    if found != kind.as_u8() {
+        return Err(AnswerError::SegmentKind { segment, found });
     }
-    if bytes[9..16] != [0; 7] {
+    if bytes.get(9..16) != Some([0; 7].as_slice()) {
         return Err(AnswerError::Bounds { segment, section: "reserved head bytes", at: 9 });
     }
     Ok(Serial(u64_at(bytes, 16)))
@@ -122,18 +123,18 @@ fn cell_hash(definer: u32, cell: &[u8]) -> u64 {
 }
 
 fn count(bytes: &[u8], at: usize) -> usize {
-    usize::try_from(u32_at(bytes, at)).expect("u32 fits in usize")
+    u32_at(bytes, at) as usize
 }
 
 fn row_read_count(meta: u32) -> usize {
-    usize::try_from(meta & 0x00FF_FFFF).expect("u32 fits in usize")
+    (meta & 0x00FF_FFFF) as usize
 }
 
 // A constant read list stores only its base, even for 2^24 - 1 reads.
 fn add_reads(total: usize, meta: u32) -> Result<usize, AnswerError> {
     total.checked_add(row_read_count(meta)).ok_or(AnswerError::Cap {
         what: "reads a segment",
-        cap: u64::try_from(usize::MAX).expect("addressable count fits in u64"),
+        cap: usize::MAX as u64,
     })
 }
 
@@ -146,7 +147,8 @@ fn reads_fit(bytes: &[u8], meta: u32, limit: u32) -> bool {
     if n == 0 || u64::from(base) + (1u64 << width) <= u64::from(limit) {
         return true;
     }
-    base < limit && (0..n).all(|i| unpack(&bytes[4..], i, 0, width) < limit - base)
+    let Some(packed) = bytes.get(4..) else { return false };
+    base < limit && (0..n).all(|i| unpack(packed, i, 0, width) < limit - base)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -178,11 +180,11 @@ impl DictBuilder {
     }
 
     pub(crate) fn tasks(&self) -> u32 {
-        u32::try_from(self.kinds.len()).expect("task count fits in u32")
+        u32::try_from(self.kinds.len()).unwrap_or(u32::MAX)
     }
 
     pub(crate) fn cells(&self) -> u32 {
-        u32::try_from(self.cells.len()).expect("cell count fits in u32")
+        u32::try_from(self.cells.len()).unwrap_or(u32::MAX)
     }
 
     pub(crate) fn push_task(&mut self, name: Name) using alloc: Alloc<'_> {
@@ -190,10 +192,10 @@ impl DictBuilder {
         self.subjects.push(name.subject.0);
     }
 
-    pub(crate) fn name(&self, task: TaskId) -> Name {
-        let local = usize::try_from(task.0 - self.first_task).expect("u32 fits in usize");
-        let kind = Kind::from_u8(self.kinds[local]).expect("push_task stores a Kind");
-        Name { kind, subject: ContentId(self.subjects[local]) }
+    pub(crate) fn name(&self, task: TaskId) -> Option<Name> {
+        let local = task.0.checked_sub(self.first_task)? as usize;
+        let kind = Kind::from_u8(*self.kinds.get(local)?)?;
+        Some(Name { kind, subject: ContentId(*self.subjects.get(local)?) })
     }
 
     pub(crate) fn push_cell(&mut self, definer: TaskId, cell: Cell) using alloc: Alloc<'_> {
@@ -202,8 +204,8 @@ impl DictBuilder {
     }
 
     /// The definer of the builder's `local`th cell.
-    pub(crate) fn definer(&self, local: usize) -> TaskId {
-        TaskId(self.definers[local])
+    pub(crate) fn definer(&self, local: usize) -> Option<TaskId> {
+        self.definers.get(local).copied().map(TaskId)
     }
 
     /// A compacted dictionary can exceed a single allocation on 32-bit hosts
@@ -223,12 +225,16 @@ impl DictBuilder {
     pub(crate) fn encode(&self, serial: Serial) -> Vec<u8> using alloc: Alloc<'_> {
         let (n, m) = (self.kinds.len(), self.cells.len());
         let (tw, cw) = (filter_words(n), filter_words(m));
-        let at = dict_layout(n, tw, m, cw).expect("dictionary layout fits in usize");
-        let mut out = LinearGuard::new(Vec::with_capacity(at[8]), |v: Vec<u8>| v.drop_with(alloc));
+        // Commit checks the full layout before encoding. Limit speculative
+        // reservation to the first MiB even for a large in-memory dictionary.
+        let mut out = LinearGuard::new(Vec::new(), |v: Vec<u8>| v.drop_with(alloc));
+        if let Some([.., size]) = dict_layout(n, tw, m, cw) {
+            out.reserve(size.min(1 << 20));
+        }
         put_head(&mut out, SegmentKind::Dict, serial);
         let (tasks, cells) = (self.tasks(), self.cells());
-        let task_words = u32::try_from(tw).expect("task filter word count fits in u32");
-        let cell_words = u32::try_from(cw).expect("cell filter word count fits in u32");
+        let task_words = u32::try_from(tw).unwrap_or(u32::MAX);
+        let cell_words = u32::try_from(cw).unwrap_or(u32::MAX);
         for v in [self.first_task, tasks, task_words, self.first_cell, cells, cell_words] {
             put_u32(&mut out, v);
         }
@@ -237,14 +243,13 @@ impl DictBuilder {
             out.extend_from_slice(subject);
         }
         let mut sorted = LinearGuard::new(
-            Vec::with_capacity(n.max(m)),
+            Vec::with_capacity(n.max(m).min(1 << 18)),
             |v: Vec<u32>| v.drop_with(alloc),
         );
         sorted.extend_from_iter(0..tasks);
-        sorted.sort_unstable_by(|a, b| {
-            let a = usize::try_from(*a).expect("u32 fits in usize");
-            let b = usize::try_from(*b).expect("u32 fits in usize");
-            (self.kinds[a], &self.subjects[a]).cmp(&(self.kinds[b], &self.subjects[b]))
+        sorted.sort_unstable_by(|&a, &b| {
+            let key = |i: u32| (self.kinds.get(i as usize), self.subjects.get(i as usize));
+            key(a).cmp(&key(b))
         });
         for local in sorted.iter() {
             put_u32(&mut out, *local);
@@ -253,8 +258,8 @@ impl DictBuilder {
             Vec::from_elem(0, tw),
             |v: Vec<u64>| v.drop_with(alloc),
         );
-        for local in 0..n {
-            filter_set(&mut filter, task_hash(self.kinds[local], &self.subjects[local]));
+        for (&tag, bytes) in self.kinds.iter().zip(self.subjects.iter()) {
+            filter_set(&mut filter, task_hash(tag, bytes));
         }
         for word in filter.iter() {
             put_u64(&mut out, *word);
@@ -267,18 +272,17 @@ impl DictBuilder {
         }
         sorted.clear();
         sorted.extend_from_iter(0..cells);
-        sorted.sort_unstable_by(|a, b| {
-            let a = usize::try_from(*a).expect("u32 fits in usize");
-            let b = usize::try_from(*b).expect("u32 fits in usize");
-            (self.definers[a], &self.cells[a]).cmp(&(self.definers[b], &self.cells[b]))
+        sorted.sort_unstable_by(|&a, &b| {
+            let key = |i: u32| (self.definers.get(i as usize), self.cells.get(i as usize));
+            key(a).cmp(&key(b))
         });
         for local in sorted.iter() {
             put_u32(&mut out, *local);
         }
         filter.clear();
         filter.resize(cw, 0);
-        for local in 0..m {
-            filter_set(&mut filter, cell_hash(self.definers[local], &self.cells[local]));
+        for (&tag, bytes) in self.definers.iter().zip(self.cells.iter()) {
+            filter_set(&mut filter, cell_hash(tag, bytes));
         }
         for word in filter.iter() {
             put_u64(&mut out, *word);
@@ -322,7 +326,14 @@ pub struct DictView<'a> {
     pub(crate) first_cell: u32,
     pub(crate) cells: u32,
     cell_words: usize,
-    at: [usize; 9],
+    kinds: usize,
+    subjects: usize,
+    task_order: usize,
+    task_filter: usize,
+    definers: usize,
+    selectors: usize,
+    cell_order: usize,
+    cell_filter: usize,
 }
 
 impl<'a> DictView<'a> {
@@ -330,13 +341,14 @@ impl<'a> DictView<'a> {
         check_head(bytes, SegmentKind::Dict, DICT_HEAD, segment)?;
         let (first_task, tasks, tw) = (u32_at(bytes, HEAD), u32_at(bytes, HEAD + 4), count(bytes, HEAD + 8));
         let (first_cell, cells, cw) = (u32_at(bytes, HEAD + 12), u32_at(bytes, HEAD + 16), count(bytes, HEAD + 20));
-        let n = usize::try_from(tasks).expect("u32 fits in usize");
-        let m = usize::try_from(cells).expect("u32 fits in usize");
+        let n = tasks as usize;
+        let m = cells as usize;
         if tw != filter_words(n) || cw != filter_words(m) {
             return Err(AnswerError::SegmentSize { segment, section: "filters" });
         }
-        let at = dict_layout(n, tw, m, cw).ok_or(AnswerError::SegmentSize { segment, section: "columns" })?;
-        if at[8] != bytes.len() {
+        let [kinds, subjects, task_order, task_filter, definers, selectors, cell_order, cell_filter, end_offset] =
+            dict_layout(n, tw, m, cw).ok_or(AnswerError::SegmentSize { segment, section: "columns" })?;
+        if end_offset != bytes.len() {
             return Err(AnswerError::SegmentSize { segment, section: "columns" });
         }
         let end = u64::from(first_task) + u64::from(tasks);
@@ -344,57 +356,67 @@ impl<'a> DictView<'a> {
             return Err(AnswerError::Bounds { segment, section: "id ranges", at: 0 });
         }
         for local in 0..n {
-            if Kind::from_u8(bytes[at[0] + local]).is_none() {
+            if bytes.get(kinds + local).copied().and_then(Kind::from_u8).is_none() {
                 return Err(AnswerError::Bounds { segment, section: "task kinds", at: local });
             }
-            if count(bytes, at[2] + 4 * local) >= n {
+            if count(bytes, task_order + 4 * local) >= n {
                 return Err(AnswerError::Bounds { segment, section: "task sorted", at: local });
             }
         }
         for local in 0..m {
-            if u64::from(u32_at(bytes, at[4] + 4 * local)) >= end {
+            if u64::from(u32_at(bytes, definers + 4 * local)) >= end {
                 return Err(AnswerError::Bounds { segment, section: "cell definers", at: local });
             }
-            if count(bytes, at[6] + 4 * local) >= m {
+            if count(bytes, cell_order + 4 * local) >= m {
                 return Err(AnswerError::Bounds { segment, section: "cell sorted", at: local });
             }
         }
-        Ok(DictView { bytes, first_task, tasks, task_words: tw, first_cell, cells, cell_words: cw, at })
+        Ok(DictView {
+            bytes, first_task, tasks, task_words: tw, first_cell, cells, cell_words: cw,
+            kinds, subjects, task_order, task_filter, definers, selectors, cell_order, cell_filter,
+        })
     }
 
-    fn task_key(&self, local: usize) -> (u8, &'a [u8]) {
-        (self.bytes[self.at[0] + local], &self.bytes[self.at[1] + 32 * local..self.at[1] + 32 * local + 32])
+    fn task_key(&self, local: usize) -> Option<(u8, &'a [u8])> {
+        if local >= self.tasks as usize {
+            return None;
+        }
+        let start = self.subjects + 32 * local;
+        Some((*self.bytes.get(self.kinds + local)?, self.bytes.get(start..start + 32)?))
     }
 
-    fn cell_key(&self, local: usize) -> (u32, &'a [u8]) {
-        (u32_at(self.bytes, self.at[4] + 4 * local), &self.bytes[self.at[5] + 16 * local..self.at[5] + 16 * local + 16])
+    fn cell_key(&self, local: usize) -> Option<(u32, &'a [u8])> {
+        if local >= self.cells as usize {
+            return None;
+        }
+        let start = self.selectors + 16 * local;
+        Some((u32_at(self.bytes, self.definers + 4 * local), self.bytes.get(start..start + 16)?))
     }
 
     /// The name of the segment's `local`th task.
-    pub(crate) fn name(&self, local: usize) -> Name {
-        let (kind, subject) = self.task_key(local);
-        let kind = Kind::from_u8(kind).expect("a dictionary's kinds are checked at open");
-        Name { kind, subject: ContentId(arr(subject, 0)) }
+    pub(crate) fn name(&self, local: usize) -> Option<Name> {
+        let (kind, subject) = self.task_key(local)?;
+        Some(Name { kind: Kind::from_u8(kind)?, subject: ContentId(arr(subject, 0)) })
     }
 
     /// The definer and cell of the segment's `local`th cell.
-    pub(crate) fn cell(&self, local: usize) -> (TaskId, Cell) {
-        let (definer, cell) = self.cell_key(local);
-        (TaskId(definer), Cell(arr(cell, 0)))
+    pub(crate) fn cell(&self, local: usize) -> Option<(TaskId, Cell)> {
+        let (definer, cell) = self.cell_key(local)?;
+        Some((TaskId(definer), Cell(arr(cell, 0))))
     }
 
     /// The id of `name`, when this segment gave it.
     pub(crate) fn find_task(&self, name: &Name) -> Option<TaskId> {
-        let key = (name.kind.wire_byte(), &name.subject.0[..]);
-        if !filter_has(self.bytes, self.at[3], self.task_words, task_hash(key.0, key.1)) {
+        let key = (name.kind.wire_byte(), name.subject.0.as_slice());
+        if !filter_has(self.bytes, self.task_filter, self.task_words, task_hash(key.0, key.1)) {
             return None;
         }
-        let n = usize::try_from(self.tasks).expect("u32 fits in usize");
+        let n = self.tasks as usize;
         let (mut lo, mut hi) = (0, n);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let local = u32_at(self.bytes, self.at[2] + 4 * mid);
-            match self.task_key(usize::try_from(local).expect("u32 fits in usize")).cmp(&key) {
+            let local = u32_at(self.bytes, self.task_order + 4 * mid);
+            match self.task_key(local as usize)?.cmp(&key) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
                 core::cmp::Ordering::Equal => return Some(TaskId(self.first_task + local)),
@@ -405,16 +427,16 @@ impl<'a> DictView<'a> {
 
     /// The number of `(definer, cell)`, when this segment gave it.
     pub(crate) fn find_cell(&self, definer: TaskId, cell: &Cell) -> Option<CellNo> {
-        let key = (definer.0, &cell.0[..]);
-        if !filter_has(self.bytes, self.at[7], self.cell_words, cell_hash(key.0, key.1)) {
+        let key = (definer.0, cell.0.as_slice());
+        if !filter_has(self.bytes, self.cell_filter, self.cell_words, cell_hash(key.0, key.1)) {
             return None;
         }
-        let m = usize::try_from(self.cells).expect("u32 fits in usize");
+        let m = self.cells as usize;
         let (mut lo, mut hi) = (0, m);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let local = u32_at(self.bytes, self.at[6] + 4 * mid);
-            match self.cell_key(usize::try_from(local).expect("u32 fits in usize")).cmp(&key) {
+            let local = u32_at(self.bytes, self.cell_order + 4 * mid);
+            match self.cell_key(local as usize)?.cmp(&key) {
                 core::cmp::Ordering::Less => lo = mid + 1,
                 core::cmp::Ordering::Greater => hi = mid,
                 core::cmp::Ordering::Equal => return Some(CellNo(self.first_cell + local)),
@@ -424,29 +446,33 @@ impl<'a> DictView<'a> {
     }
 
     pub(crate) fn verify(&self, segment: u32) -> Result<(), AnswerError> {
-        let tasks = usize::try_from(self.tasks).expect("u32 fits in usize");
-        let cells = usize::try_from(self.cells).expect("u32 fits in usize");
+        let tasks = self.tasks as usize;
+        let cells = self.cells as usize;
         for local in 0..tasks {
-            let (kind, subject) = self.task_key(local);
-            if !filter_has(self.bytes, self.at[3], self.task_words, task_hash(kind, subject)) {
+            let (kind, subject) = self.task_key(local).ok_or(AnswerError::Bounds { segment, section: "task key", at: local })?;
+            if !filter_has(self.bytes, self.task_filter, self.task_words, task_hash(kind, subject)) {
                 return Err(AnswerError::FilterMissing { segment, section: "task", at: local });
             }
         }
         for local in 0..cells {
-            let (definer, selector) = self.cell_key(local);
-            if !filter_has(self.bytes, self.at[7], self.cell_words, cell_hash(definer, selector)) {
+            let (definer, selector) = self.cell_key(local).ok_or(AnswerError::Bounds { segment, section: "cell key", at: local })?;
+            if !filter_has(self.bytes, self.cell_filter, self.cell_words, cell_hash(definer, selector)) {
                 return Err(AnswerError::FilterMissing { segment, section: "cell", at: local });
             }
         }
         for mid in 1..tasks {
-            let (a, b) = (count(self.bytes, self.at[2] + 4 * (mid - 1)), count(self.bytes, self.at[2] + 4 * mid));
-            if self.task_key(a) >= self.task_key(b) {
+            let (a, b) = (count(self.bytes, self.task_order + 4 * (mid - 1)), count(self.bytes, self.task_order + 4 * mid));
+            let left = self.task_key(a).ok_or(AnswerError::Bounds { segment, section: "task key", at: a })?;
+            let right = self.task_key(b).ok_or(AnswerError::Bounds { segment, section: "task key", at: b })?;
+            if left >= right {
                 return Err(AnswerError::Unsorted { segment, section: "task sorted", at: mid });
             }
         }
         for mid in 1..cells {
-            let (a, b) = (count(self.bytes, self.at[6] + 4 * (mid - 1)), count(self.bytes, self.at[6] + 4 * mid));
-            if self.cell_key(a) >= self.cell_key(b) {
+            let (a, b) = (count(self.bytes, self.cell_order + 4 * (mid - 1)), count(self.bytes, self.cell_order + 4 * mid));
+            let left = self.cell_key(a).ok_or(AnswerError::Bounds { segment, section: "cell key", at: a })?;
+            let right = self.cell_key(b).ok_or(AnswerError::Bounds { segment, section: "cell key", at: b })?;
+            if left >= right {
                 return Err(AnswerError::Unsorted { segment, section: "cell sorted", at: mid });
             }
         }
@@ -546,7 +572,7 @@ impl RowsBuilder {
     pub(crate) fn encode(&mut self, serial: Serial) -> Result<Vec<u8>, AnswerError> using alloc: Alloc<'_> {
         let (n, t, r, d) = (self.recs.len(), self.tombs.len(), self.reads.len(), self.defines.len());
         if n > MAX_ROWS_PER_SEGMENT || t > MAX_ROWS_PER_SEGMENT {
-            return Err(AnswerError::Cap { what: "rows a segment", cap: u64::try_from(MAX_ROWS_PER_SEGMENT).expect("row cap fits in u64") });
+            return Err(AnswerError::Cap { what: "rows a segment", cap: MAX_ROWS_PER_SEGMENT as u64 });
         }
         let size_cap = |_| AnswerError::Cap { what: "read bytes or defines a segment", cap: u64::from(u32::MAX) };
         let read_bytes = u32::try_from(r).map_err(size_cap)?;
@@ -558,16 +584,20 @@ impl RowsBuilder {
         self.tombs.sort_unstable();
         let at = rows_layout(n, t, r, d).ok_or(AnswerError::Cap {
             what: "row segment bytes",
-            cap: u64::try_from(isize::MAX).expect("addressable byte count fits in u64"),
+            cap: isize::MAX as u64,
         })?;
-        let mut out = Vec::with_capacity(at[END]);
+        let mut out = LinearGuard::new(Vec::with_capacity(at.end), |v: Vec<u8>| v.drop_with(alloc));
         put_head(&mut out, SegmentKind::Rows, serial);
-        let row_count = u32::try_from(n).expect("row count fits in u32");
-        let tomb_count = u32::try_from(t).expect("tombstone count fits in u32");
+        let row_count = u32::try_from(n).map_err(size_cap)?;
+        let tomb_count = u32::try_from(t).map_err(size_cap)?;
         for v in [row_count, tomb_count, read_bytes, define_count] {
             put_u32(&mut out, v);
         }
         let recs = &self.recs;
+        let defines = |rec: &RowRec| {
+            self.defines.as_slice().get(rec.defines.0..rec.defines.1)
+                .ok_or(AnswerError::Bounds { segment: crate::ROOT, section: "defines", at: rec.defines.0 })
+        };
         for rec in recs.iter() {
             put_u32(&mut out, rec.head.task);
         }
@@ -589,7 +619,7 @@ impl RowsBuilder {
         }
         let mut offset = 0usize;
         for rec in recs.iter() {
-            put_u32(&mut out, u32::try_from(offset).expect("read offset fits in u32"));
+            put_u32(&mut out, u32::try_from(offset).map_err(size_cap)?);
             offset += rec.reads.1 - rec.reads.0;
         }
         for rec in recs.iter() {
@@ -598,7 +628,7 @@ impl RowsBuilder {
         let mut end = 0usize;
         for rec in recs.iter() {
             end += rec.defines.1 - rec.defines.0;
-            put_u32(&mut out, u32::try_from(end).expect("define offset fits in u32"));
+            put_u32(&mut out, u32::try_from(end).map_err(size_cap)?);
         }
         for rec in recs.iter() {
             out.extend_from_slice(&rec.head.source);
@@ -613,46 +643,58 @@ impl RowsBuilder {
             put_u32(&mut out, *tomb);
         }
         for rec in recs.iter() {
-            out.extend_from_slice(&self.reads[rec.reads.0..rec.reads.1]);
+            let reads = self.reads.as_slice().get(rec.reads.0..rec.reads.1)
+                .ok_or(AnswerError::Bounds { segment: crate::ROOT, section: "reads", at: rec.reads.0 })?;
+            out.extend_from_slice(reads);
         }
         for rec in recs.iter() {
-            for (cell, _) in self.defines[rec.defines.0..rec.defines.1].iter() {
+            for (cell, _) in defines(rec)? {
                 put_u32(&mut out, *cell);
             }
         }
         for rec in recs.iter() {
-            for (_, digest) in self.defines[rec.defines.0..rec.defines.1].iter() {
+            for (_, digest) in defines(rec)? {
                 out.extend_from_slice(digest);
             }
         }
-        Ok(out)
+        Ok(LinearGuard::dismiss(out))
     }
 }
 
-const TASK: usize = 0;
-const KEY: usize = 1;
-const OUT: usize = 2;
-const SERIAL: usize = 3;
-const FILE: usize = 4;
-const PHASE: usize = 5;
-const READS_AT: usize = 6;
-const READS_META: usize = 7;
-const DEFINES_END: usize = 8;
-const SOURCE: usize = 9;
-const FINDINGS: usize = 10;
-const RECORD: usize = 11;
-const TOMB: usize = 12;
-const READS: usize = 13;
-const DEF_CELL: usize = 14;
-const DEF_DIGEST: usize = 15;
-const END: usize = 16;
+#[derive(Clone, Copy)]
+struct RowsLayout {
+    task: usize,
+    key: usize,
+    out: usize,
+    serial: usize,
+    file: usize,
+    phase: usize,
+    reads_at: usize,
+    reads_meta: usize,
+    defines_end: usize,
+    source: usize,
+    findings: usize,
+    record: usize,
+    tomb: usize,
+    reads: usize,
+    def_cell: usize,
+    def_digest: usize,
+    end: usize,
+}
 
 /// Where each rows column starts, and the end (the column order of lib.rs, "The form").
-fn rows_layout(n: usize, t: usize, r: usize, d: usize) -> Option<[usize; 17]> {
-    column_layout(ROWS_HEAD, &[
+fn rows_layout(n: usize, t: usize, r: usize, d: usize) -> Option<RowsLayout> {
+    let [
+        task, key, out, serial, file, phase, reads_at, reads_meta, defines_end,
+        source, findings, record, tomb, reads, def_cell, def_digest, end,
+    ] = column_layout::<17>(ROWS_HEAD, &[
         (n, 4), (n, 32), (n, 32), (n, 8), (n, 4), (n, 4), (n, 4), (n, 4),
         (n, 4), (n, 32), (n, 4), (n, 32), (t, 4), (r, 1), (d, 4), (d, DIGEST_BYTES),
-    ])
+    ])?;
+    Some(RowsLayout {
+        task, key, out, serial, file, phase, reads_at, reads_meta, defines_end,
+        source, findings, record, tomb, reads, def_cell, def_digest, end,
+    })
 }
 
 /// One rows segment read in place: rows sorted by task, the tasks it retired, the read lists and
@@ -664,7 +706,7 @@ pub struct RowsView<'a> {
     t: usize,
     r: usize,
     read_count: usize,
-    at: [usize; 17],
+    at: RowsLayout,
 }
 
 /// Where a rows segment's bytes go, for the size test and the profile.
@@ -685,42 +727,45 @@ impl<'a> RowsView<'a> {
         let serial = check_head(bytes, SegmentKind::Rows, ROWS_HEAD, segment)?;
         let (n, t, r, d) = (count(bytes, HEAD), count(bytes, HEAD + 4), count(bytes, HEAD + 8), count(bytes, HEAD + 12));
         if n > MAX_ROWS_PER_SEGMENT || t > MAX_ROWS_PER_SEGMENT {
-            return Err(AnswerError::Cap { what: "rows a segment", cap: u64::try_from(MAX_ROWS_PER_SEGMENT).expect("row cap fits in u64") });
+            return Err(AnswerError::Cap { what: "rows a segment", cap: MAX_ROWS_PER_SEGMENT as u64 });
         }
         let at = rows_layout(n, t, r, d).ok_or(AnswerError::SegmentSize { segment, section: "columns" })?;
-        if at[END] != bytes.len() {
+        if at.end != bytes.len() {
             return Err(AnswerError::SegmentSize { segment, section: "columns" });
         }
         let mut read_end = 0usize;
         let mut read_count = 0usize;
         let mut last_define = 0usize;
         for i in 0..n {
-            if !valid_flags(Flags(bytes[at[PHASE] + 4 * i + 1])) {
+            let flags = bytes.get(at.phase + 4 * i + 1)
+                .ok_or(AnswerError::Bounds { segment, section: "row flags", at: i })?;
+            if !valid_flags(Flags(*flags)) {
                 return Err(AnswerError::Bounds { segment, section: "row flags", at: i });
             }
-            if u64_at(bytes, at[SERIAL] + 8 * i) > serial.0 {
+            if u64_at(bytes, at.serial + 8 * i) > serial.0 {
                 return Err(AnswerError::Bounds { segment, section: "row serial", at: i });
             }
-            let start = count(bytes, at[READS_AT] + 4 * i);
-            let meta = u32_at(bytes, at[READS_META] + 4 * i);
+            let start = count(bytes, at.reads_at + 4 * i);
+            let meta = u32_at(bytes, at.reads_meta + 4 * i);
             read_count = add_reads(read_count, meta)?;
             let (reads, width) = (row_read_count(meta), meta >> 24);
             if start != read_end || width > 32 || 4 + packed_bytes(reads, width) > r - start {
                 return Err(AnswerError::Bounds { segment, section: "reads", at: i });
             }
             read_end += 4 + packed_bytes(reads, width);
-            let list = &bytes[at[READS] + start..at[READS] + read_end];
+            let list = bytes.get(at.reads + start..at.reads + read_end)
+                .ok_or(AnswerError::Bounds { segment, section: "reads", at: i })?;
             // The writer emits a zero base for an empty list and packs low bits first.
-            let used = (reads * usize::try_from(width).expect("width <= 32")) % 8;
+            let used = (reads * width as usize) % 8;
             if (reads == 0 && (width != 0 || u32_at(list, 0) != 0))
-                || (used != 0 && list[list.len() - 1] >> used != 0)
+                || (used != 0 && list.last().map_or(true, |last| *last >> used != 0))
             {
                 return Err(AnswerError::Bounds { segment, section: "read padding", at: i });
             }
             if !reads_fit(list, meta, u32::MAX) {
                 return Err(AnswerError::Bounds { segment, section: "read cell", at: i });
             }
-            let define_end = count(bytes, at[DEFINES_END] + 4 * i);
+            let define_end = count(bytes, at.defines_end + 4 * i);
             if define_end < last_define || define_end > d {
                 return Err(AnswerError::Bounds { segment, section: "defines", at: i });
             }
@@ -742,67 +787,75 @@ impl<'a> RowsView<'a> {
 
     /// The index of `task`'s row here.
     pub(crate) fn find(&self, task: TaskId) -> Option<usize> {
-        search_u32(self.bytes, self.at[TASK], self.n, task.0).ok()
+        search_u32(self.bytes, self.at.task, self.n, task.0).ok()
     }
 
     /// Whether this segment retired `task`.
     pub(crate) fn retires(&self, task: TaskId) -> bool {
-        search_u32(self.bytes, self.at[TOMB], self.t, task.0).is_ok()
+        search_u32(self.bytes, self.at.tomb, self.t, task.0).is_ok()
     }
 
-    pub(crate) fn row(&self, i: usize) -> RowView<'_> {
-        RowView { seg: self, i }
+    pub(crate) fn row(&self, i: usize) -> Option<RowView<'_>> {
+        if i >= self.n {
+            return None;
+        }
+        let at = self.at.reads_at + 4 * i;
+        let start = count(self.bytes, at);
+        let end = if i + 1 < self.n { count(self.bytes, at + 4) } else { self.r };
+        let reads = self.bytes.get(self.at.reads + start..self.at.reads + end)?;
+        let packed = reads.get(4..)?;
+        Some(RowView { seg: self, i, reads, packed })
     }
 
     pub fn bytes(&self) -> RowsBytes {
         RowsBytes {
             rows: self.n,
-            fixed: self.at[SOURCE] - self.at[TASK],
-            cold: self.at[TOMB] - self.at[SOURCE],
+            fixed: self.at.source - self.at.task,
+            cold: self.at.tomb - self.at.source,
             reads: self.r,
             read_count: self.read_count,
-            defines: self.at[END] - self.at[DEF_CELL],
-            define_count: (self.at[DEF_DIGEST] - self.at[DEF_CELL]) / 4,
-            tombs: self.at[READS] - self.at[TOMB],
+            defines: self.at.end - self.at.def_cell,
+            define_count: (self.at.def_digest - self.at.def_cell) / 4,
+            tombs: self.at.reads - self.at.tomb,
         }
     }
 
     pub(crate) fn verify(&self, segment: u32, tasks: u32, cells: u32) -> Result<(), AnswerError> {
         for i in 0..self.t {
-            let task = u32_at(self.bytes, self.at[TOMB] + 4 * i);
+            let task = u32_at(self.bytes, self.at.tomb + 4 * i);
             if task >= tasks {
                 return Err(AnswerError::Bounds { segment, section: "tombs", at: i });
             }
-            if i > 0 && u32_at(self.bytes, self.at[TOMB] + 4 * (i - 1)) >= task {
+            if i > 0 && u32_at(self.bytes, self.at.tomb + 4 * (i - 1)) >= task {
                 return Err(AnswerError::Unsorted { segment, section: "tombs", at: i });
             }
         }
         let mut tomb = 0;
         for i in 0..self.n {
-            let row = self.row(i);
+            let row = self.row(i).ok_or(AnswerError::Bounds { segment, section: "reads", at: i })?;
             let task = row.task();
             if task.0 >= tasks || row.file().0 >= tasks {
                 return Err(AnswerError::Bounds { segment, section: "row task or file", at: i });
             }
-            if i > 0 && self.row(i - 1).task() >= task {
+            if i > 0 && u32_at(self.bytes, self.at.task + 4 * (i - 1)) >= task.0 {
                 return Err(AnswerError::Unsorted { segment, section: "rows", at: i });
             }
-            while tomb < self.t && u32_at(self.bytes, self.at[TOMB] + 4 * tomb) < task.0 {
+            while tomb < self.t && u32_at(self.bytes, self.at.tomb + 4 * tomb) < task.0 {
                 tomb += 1;
             }
-            if tomb < self.t && u32_at(self.bytes, self.at[TOMB] + 4 * tomb) == task.0 {
+            if tomb < self.t && u32_at(self.bytes, self.at.tomb + 4 * tomb) == task.0 {
                 return Err(AnswerError::TwoValues { task });
             }
-            if !reads_fit(row.read_bytes(), row.meta(), cells) {
+            if !reads_fit(row.reads, row.meta(), cells) {
                 return Err(AnswerError::Bounds { segment, section: "read cell", at: i });
             }
             let (start, end) = row.define_range();
             for j in start..end {
-                let cell = u32_at(self.bytes, self.at[DEF_CELL] + 4 * j);
+                let cell = u32_at(self.bytes, self.at.def_cell + 4 * j);
                 if cell >= cells {
                     return Err(AnswerError::Bounds { segment, section: "define cell", at: j });
                 }
-                if j > start && u32_at(self.bytes, self.at[DEF_CELL] + 4 * (j - 1)) >= cell {
+                if j > start && u32_at(self.bytes, self.at.def_cell + 4 * (j - 1)) >= cell {
                     return Err(AnswerError::Unsorted { segment, section: "defines", at: j });
                 }
             }
@@ -816,76 +869,74 @@ impl<'a> RowsView<'a> {
 #[derive(Clone, Copy)]
 pub struct RowView<'v> {
     seg: &'v RowsView<'v>,
+    reads: &'v [u8],
+    packed: &'v [u8],
     i: usize,
 }
 
 impl<'v> RowView<'v> {
-    fn field(&self, column: usize, width: usize) -> usize {
-        self.seg.at[column] + width * self.i
+    fn field(&self, column_start: usize, width: usize) -> usize {
+        column_start + width * self.i
     }
 
     pub fn task(&self) -> TaskId {
-        TaskId(u32_at(self.seg.bytes, self.field(TASK, 4)))
+        TaskId(u32_at(self.seg.bytes, self.field(self.seg.at.task, 4)))
     }
 
     /// The task's key: its kind's tool, its name and its source.
     pub fn key(&self) -> Key {
-        Key(ContentId(arr(self.seg.bytes, self.field(KEY, 32))))
+        Key(ContentId(arr(self.seg.bytes, self.field(self.seg.at.key, 32))))
     }
 
     /// The digest of what it made: equal bytes move no reader.
     pub fn out(&self) -> ContentId {
-        ContentId(arr(self.seg.bytes, self.field(OUT, 32)))
+        ContentId(arr(self.seg.bytes, self.field(self.seg.at.out, 32)))
     }
 
     /// The request that made it.
     pub fn serial(&self) -> Serial {
-        Serial(u64_at(self.seg.bytes, self.field(SERIAL, 8)))
+        Serial(u64_at(self.seg.bytes, self.field(self.seg.at.serial, 8)))
     }
 
     /// The file whose outline lists it (its outline task's id).
     pub fn file(&self) -> TaskId {
-        TaskId(u32_at(self.seg.bytes, self.field(FILE, 4)))
+        TaskId(u32_at(self.seg.bytes, self.field(self.seg.at.file, 4)))
     }
 
     /// Its phase's stage, as the engine numbers stages.
     pub fn stage(&self) -> u8 {
-        self.seg.bytes[self.field(PHASE, 4)]
+        let [stage, _] = u16_at(self.seg.bytes, self.field(self.seg.at.phase, 4)).to_le_bytes();
+        stage
     }
 
     pub fn flags(&self) -> Flags {
-        Flags(self.seg.bytes[self.field(PHASE, 4) + 1])
+        let [_, flags] = u16_at(self.seg.bytes, self.field(self.seg.at.phase, 4)).to_le_bytes();
+        Flags(flags)
     }
 
     /// Its phase's wave inside its stage.
     pub fn wave(&self) -> u16 {
-        u16_at(self.seg.bytes, self.field(PHASE, 4) + 2)
+        u16_at(self.seg.bytes, self.field(self.seg.at.phase, 4) + 2)
     }
 
     /// Its source (cold): what an owed task is planned again from.
     pub fn source(&self) -> ContentId {
-        ContentId(arr(self.seg.bytes, self.field(SOURCE, 32)))
+        ContentId(arr(self.seg.bytes, self.field(self.seg.at.source, 32)))
     }
 
     /// How many findings it made (cold): the findings themselves are in its record.
     pub fn findings(&self) -> u32 {
-        u32_at(self.seg.bytes, self.field(FINDINGS, 4))
+        u32_at(self.seg.bytes, self.field(self.seg.at.findings, 4))
     }
 
     /// The store key of the record its last entry made (cold): what a restart reads its result
     /// and findings from.
     pub fn record(&self) -> Key {
-        Key(ContentId(arr(self.seg.bytes, self.field(RECORD, 32))))
+        Key(ContentId(arr(self.seg.bytes, self.field(self.seg.at.record, 32))))
     }
 
     fn meta(&self) -> u32 {
-        u32_at(self.seg.bytes, self.field(READS_META, 4))
-    }
-
-    fn read_bytes(&self) -> &'v [u8] {
-        let start = count(self.seg.bytes, self.field(READS_AT, 4));
-        let end = if self.i + 1 < self.seg.n { count(self.seg.bytes, self.field(READS_AT, 4) + 4) } else { self.seg.r };
-        &self.seg.bytes[self.seg.at[READS] + start..self.seg.at[READS] + end]
+        u32_at(self.seg.bytes, self.field(self.seg.at.reads_meta, 4))
     }
 
     pub fn read_count(&self) -> usize {
@@ -894,19 +945,18 @@ impl<'v> RowView<'v> {
 
     /// The cells it read, in the order it read them (a cell read twice is listed twice).
     pub fn reads(&self) -> Reads<'v> {
-        let bytes = self.read_bytes();
-        Reads { packed: &bytes[4..], base: u32_at(bytes, 0), width: self.meta() >> 24, i: 0, n: self.read_count() }
+        Reads { packed: self.packed, base: u32_at(self.reads, 0), width: self.meta() >> 24, i: 0, n: self.read_count() }
     }
 
     /// The read list as stored (its count and width, its base and bits): copied whole by
     /// compaction.
     pub(crate) fn packed(&self) -> (u32, &'v [u8]) {
-        (self.meta(), self.read_bytes())
+        (self.meta(), self.reads)
     }
 
     fn define_range(&self) -> (usize, usize) {
-        let start = if self.i == 0 { 0 } else { count(self.seg.bytes, self.field(DEFINES_END, 4) - 4) };
-        (start, count(self.seg.bytes, self.field(DEFINES_END, 4)))
+        let start = if self.i == 0 { 0 } else { count(self.seg.bytes, self.field(self.seg.at.defines_end, 4) - 4) };
+        (start, count(self.seg.bytes, self.field(self.seg.at.defines_end, 4)))
     }
 
     pub fn define_count(&self) -> usize {
@@ -922,7 +972,7 @@ impl<'v> RowView<'v> {
             return (CellNo(u32::MAX), CellDigest::ABSENT);
         }
         let at = start + j;
-        (CellNo(u32_at(self.seg.bytes, self.seg.at[DEF_CELL] + 4 * at)), CellDigest(arr(self.seg.bytes, self.seg.at[DEF_DIGEST] + DIGEST_BYTES * at)))
+        (CellNo(u32_at(self.seg.bytes, self.seg.at.def_cell + 4 * at)), CellDigest(arr(self.seg.bytes, self.seg.at.def_digest + DIGEST_BYTES * at)))
     }
 
     /// The cells it defines and their digests, sorted by cell.
@@ -934,7 +984,7 @@ impl<'v> RowView<'v> {
     /// The digest it gives `cell`, when it defines it.
     pub fn digest_of(&self, cell: CellNo) -> Option<CellDigest> {
         let (start, end) = self.define_range();
-        let j = search_u32(self.seg.bytes, self.seg.at[DEF_CELL] + 4 * start, end - start, cell.0).ok()?;
+        let j = search_u32(self.seg.bytes, self.seg.at.def_cell + 4 * start, end - start, cell.0).ok()?;
         Some(self.define(j).1)
     }
 }
@@ -973,17 +1023,21 @@ impl ExactSizeIterator for Reads<'_> {}
 
 /// The segment of `kind` ([`SegmentKind::Cells`] or [`SegmentKind::OwedCells`]) of `moved`, each
 /// (cell, the serial it last moved at), ascending by cell.
-pub(crate) fn encode_cells(kind: SegmentKind, moved: &[(u32, u64)], serial: Serial) -> Vec<u8> using alloc: Alloc<'_> {
-    let mut out = Vec::with_capacity(CELLS_HEAD + 12 * moved.len());
+pub(crate) fn encode_cells(kind: SegmentKind, moved: &[(u32, u64)], serial: Serial) -> Result<Vec<u8>, AnswerError> using alloc: Alloc<'_> {
+    let count = u32::try_from(moved.len())
+        .map_err(|_| AnswerError::Cap { what: "moved cells", cap: u64::from(u32::MAX) })?;
+    let [_, bytes] = column_layout::<2>(CELLS_HEAD, &[(moved.len(), 12)])
+        .ok_or(AnswerError::SegmentSize { segment: crate::ROOT, section: "moved cells" })?;
+    let mut out = Vec::with_capacity(bytes);
     put_head(&mut out, kind, serial);
-    put_u32(&mut out, u32::try_from(moved.len()).expect("moved cell count fits in u32"));
+    put_u32(&mut out, count);
     for (cell, _) in moved.iter() {
         put_u32(&mut out, *cell);
     }
     for (_, at) in moved.iter() {
         put_u64(&mut out, *at);
     }
-    out
+    Ok(out)
 }
 
 /// One cells segment read in place: the serial each listed cell last moved at, as of its request.
@@ -1051,11 +1105,13 @@ pub(crate) fn encode_run(kind: SegmentKind, entries: &mut [(u32, u32, i32)], sum
     let mut kept = LinearGuard::new(Vec::new(), |v: Vec<u32>| v.drop_with(alloc));
     let size_cap = |_| AnswerError::Cap { what: "entries a run", cap: u64::from(u32::MAX) };
     let mut i = 0;
-    while i < entries.len() {
-        let (cell, task, _) = entries[i];
+    while let Some(&(cell, task, _)) = entries.get(i) {
         let mut sum = 0i32;
-        while i < entries.len() && entries[i].0 == cell && entries[i].1 == task {
-            sum = sum.checked_add(entries[i].2).ok_or(AnswerError::Bounds {
+        while let Some(&(next_cell, next_task, delta)) = entries.get(i) {
+            if (next_cell, next_task) != (cell, task) {
+                break;
+            }
+            sum = sum.checked_add(delta).ok_or(AnswerError::Bounds {
                 segment: crate::ROOT, section: "run posting sum", at: i,
             })?;
             i += 1;
@@ -1218,14 +1274,18 @@ impl<'a> RunView<'a> {
 // Owed tasks.
 
 /// The owed tasks segment of `tasks`, ascending.
-pub(crate) fn encode_owed(tasks: &[u32], serial: Serial) -> Vec<u8> using alloc: Alloc<'_> {
-    let mut out = Vec::with_capacity(IDS_HEAD + 4 * tasks.len());
+pub(crate) fn encode_owed(tasks: &[u32], serial: Serial) -> Result<Vec<u8>, AnswerError> using alloc: Alloc<'_> {
+    let count = u32::try_from(tasks.len())
+        .map_err(|_| AnswerError::Cap { what: "owed tasks", cap: u64::from(u32::MAX) })?;
+    let [_, bytes] = column_layout::<2>(IDS_HEAD, &[(tasks.len(), 4)])
+        .ok_or(AnswerError::SegmentSize { segment: crate::ROOT, section: "owed tasks" })?;
+    let mut out = Vec::with_capacity(bytes);
     put_head(&mut out, SegmentKind::Owed, serial);
-    put_u32(&mut out, u32::try_from(tasks.len()).expect("owed task count fits in u32"));
+    put_u32(&mut out, count);
     for task in tasks.iter() {
         put_u32(&mut out, *task);
     }
-    out
+    Ok(out)
 }
 
 /// One owed tasks segment read in place: the answer's owed tasks, ascending.
@@ -1277,7 +1337,7 @@ mod tests {
     fn owed_cells_require_zero_padding_and_a_past_or_current_movement() {
         let alloc = blaze_own::testing::heap().alloc();
         let kind = SegmentKind::OwedCells;
-        let bytes = with (alloc = alloc) { encode_cells(kind, &[(0, 1)], Serial(1)) };
+        let bytes = with (alloc = alloc) { encode_cells(kind, &[(0, 1)], Serial(1)) }.unwrap();
         let mut bytes = LinearGuard::new(bytes, |v: Vec<u8>| v.drop_with(alloc));
         assert!(CellsView::open(&bytes, kind, 0).is_ok());
         bytes[15] = 1;
@@ -1299,14 +1359,14 @@ mod tests {
         bytes[HEAD] = 1;
         bytes[HEAD + 8] = 5;
         let at = rows_layout(1, 0, 5, 0).unwrap();
-        bytes[at[READS_META]..at[READS_META] + 4].copy_from_slice(&[2, 0, 0, 1]);
-        bytes[at[READS] + 4] = 2; // reads 0, 1
+        bytes[at.reads_meta..at.reads_meta + 4].copy_from_slice(&[2, 0, 0, 1]);
+        bytes[at.reads + 4] = 2; // reads 0, 1
         assert!(RowsView::open(&bytes, 0).is_ok());
-        bytes[at[READS] + 4] |= 4;
+        bytes[at.reads + 4] |= 4;
         assert!(RowsView::open(&bytes, 0).is_err());
-        bytes[at[READS] + 4] = 2;
+        bytes[at.reads + 4] = 2;
         for flags in [Flags::UNMADE, 0x80] {
-            bytes[at[PHASE] + 1] = flags;
+            bytes[at.phase + 1] = flags;
             assert!(RowsView::open(&bytes, 0).is_err());
         }
     }

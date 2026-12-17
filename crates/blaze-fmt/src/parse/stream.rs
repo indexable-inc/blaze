@@ -18,7 +18,7 @@ use crate::ast::tokenstream::{TokenStream, TokenTree};
 use crate::ast::{self, ThinVec};
 use crate::parse::lower::{DelimIndex, Lower};
 use crate::parse::session::ParseSess;
-use crate::span::{BytePos, Ident, Span, kw};
+use crate::span::{Ident, Span, kw};
 
 /// What `eat`, `check` and `expect` look for: rustc's `ExpTokenPair` and `ExpKeywordPair`.
 #[derive(Clone, Copy)]
@@ -335,7 +335,8 @@ impl<'a> Parser<'a> {
                 return Err(self.err("a fragment that does not lex"));
             }
             let frag_end = lexed.text_range(last).end;
-            let end_pos = lo + BytePos(frag_end as u32);
+            let end_pos = lo.checked_add(frag_end)
+                .ok_or_else(|| self.err("fragment offset exceeds source map address space"))?;
             let Some((k, token)) = window.iter().enumerate().find(|(_, t)| t.span.hi() == end_pos)
             else {
                 return Err(self.err("a fragment ending inside a token"));
