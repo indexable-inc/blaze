@@ -487,7 +487,7 @@ pub fn intrinsic_effect_row(name: &str) -> Option<EffectSet> {
     }
 }
 
-/// Effect row of a known foreign (`extern "C"` / `"system"`) libc, POSIX, Linux, or Darwin
+/// Effect row of a known foreign (`extern "C"` / `"system"`) libc, POSIX, Linux, Darwin, or Windows
 /// symbol by its declared name.
 ///
 /// Known host contracts include capability use independently of blocking and allocation.
