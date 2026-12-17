@@ -47,6 +47,7 @@
     "H368 source review. No production numeric or pointer casts found in backoff, clock or platform yield paths.",
     "H407 changed SpinWait::within_on to return the observed Duration on timeout and removed its diagnostic label. Updated within and the ready case, and added deadline and overshoot cases. blaze-std re-exports SpinWait but no external within_on calls were found. Kept until for blaze-cli, within for blaze-core and busy for blaze-core and syntax-tree, including their panic contracts.",
     "H428 source audit retained the three externally used panic contracts and corrected stale caller documentation. No now_mono or wait_or_panic exists. No casts, unwrap or expect calls, unchecked indexing, std dependency or unsafe code found. SpinWait has a private field and derives only Default.",
-    "H456 reviewed both #4286 documentation hunks. Workspace searches confirm three SpinWait::within calls in blaze-core kqueue and uring tests and three busy calls in blaze-core iocp and spawn tests and syntax-tree flat. No signatures, platform gates or clock behavior changed. Static review only."
+    "H456 reviewed both #4286 documentation hunks. Workspace searches confirm three SpinWait::within calls in blaze-core kqueue and uring tests and three busy calls in blaze-core iocp and spawn tests and syntax-tree flat. No signatures, platform gates or clock behavior changed. Static review only.",
+    "H479 reviewed all backoff paths. SpinWait owns no lock, shared memory or guard. Callers synchronize in their predicates. Added a test for saturating relax at u32::MAX and the persistent park signal. No production defect found by inspection."
   ]
 }

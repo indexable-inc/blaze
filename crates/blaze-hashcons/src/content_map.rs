@@ -326,6 +326,34 @@ mod tests {
         assert_eq!(map.insert(Half(1, 1)), Ok(content_of(&Half(1, 1))));
     }
 
+    #[test]
+    fn refused_growth_preserves_existing_ids_and_allows_retry() -> Result<(), AllocFailure> {
+        let alloc = FailAt::never(TestHeap);
+        let mut map = ContentMap::<Blob, _>::with_capacity_in(1, &alloc)?;
+        let capacity = map.held.capacity();
+        let value = |n: usize| Blob(n.to_le_bytes().to_vec()); // alloc: test values
+        for n in 0..capacity {
+            let original = value(n);
+            let id = content_of(&original);
+            assert_eq!(map.insert(original), Ok(id));
+        }
+        alloc.fail_at(alloc.seen());
+        let id = content_of(&value(capacity));
+        assert!(matches!(
+            map.insert_claimed(id, value(capacity)),
+            Err(ContentInsertError::Allocation(AllocFailure::Refused { .. }))
+        ));
+        assert_eq!(map.len(), capacity);
+        assert!(!map.contains(&id));
+        for n in 0..capacity {
+            let original = value(n);
+            assert_eq!(map.get(&content_of(&original)), Some(&original));
+        }
+        assert_eq!(map.insert_claimed(id, value(capacity)), Ok(id));
+        assert_eq!(map.len(), capacity + 1);
+        Ok(())
+    }
+
     /// A map made with room allocates once, when it is made; inserts of values that own no
     /// memory, lookups and removes within the room allocate nothing.
     /// Counted in the map's own allocator (`testing::Counting`, which counts growths too), so

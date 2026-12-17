@@ -182,6 +182,25 @@ fn sort_by_key_moves_owned_items_stably_and_keys_each_once() {
 }
 
 #[test]
+fn cached_keys_visit_each_zst_and_order_signed_extremes() {
+    let mut calls = 0usize;
+    let mut units = [(); SMALL + 1];
+    Radix::SERIAL.sort_by_key(&mut units, |_| {
+        calls += 1;
+        calls
+    }).expect("zero-sized items");
+    assert_eq!(calls, units.len());
+
+    let mut keys = [0i64; SMALL + 2];
+    keys[0] = i64::MAX;
+    keys[SMALL + 1] = i64::MIN;
+    Radix::SERIAL.sort_by_key(&mut keys, |&key| signed_64(key)).expect("signed keys");
+    assert_eq!(keys[0], i64::MIN);
+    assert!(keys[1..=SMALL].iter().all(|&key| key == 0));
+    assert_eq!(keys[SMALL + 1], i64::MAX);
+}
+
+#[test]
 fn copy_by_key_sorts_by_a_packed_tuple() {
     let mut rng = Rng::new(4);
     for n in [3, 100, 5000] {

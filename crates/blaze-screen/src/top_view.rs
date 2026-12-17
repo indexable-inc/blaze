@@ -1379,7 +1379,7 @@ fn render_empty_fleet_row(
 ) -> fmt::Result {
     let vbar = if unicode { "│" } else { "|" };
     let inner = cols.saturating_sub(2);
-    let msg = "No active Blaze processes — run `blaze check|build|run|test` to monitor live";
+    let msg = "No active Blaze processes. Run `blaze check|build|run|test` to monitor live";
     let mut clipped = LineBuf::<96>::new();
     let w = truncate_display(&mut clipped, msg, inner)?;
     let left_pad = inner.saturating_sub(w) / 2;
@@ -1678,6 +1678,24 @@ mod tests {
         assert!(text.contains("a[2J"));
         assert_eq!(text.matches("cdir").count(), 2);
         assert!(text.split("\r\n").all(|line| !line.chars().any(char::is_control)));
+    }
+
+    #[test]
+    fn empty_ascii_fleet_fits_zero_tiny_and_full_frames() -> fmt::Result {
+        let view = TopView::new(TopViewOpts { unicode: false, ..TopViewOpts::DEFAULT });
+        for (cols, rows) in [(0, 12), (12, 0), (1, 1), (3, 6), (4, 12), (100, 16)] {
+            let mut out = LineBuf::<4096>::new();
+            view.render(cols, rows, &Terminal::PIPE, &Theme::GRUVBOX, &mut out)?;
+            let frame = out.as_str();
+            assert!(frame.is_ascii());
+            if cols == 0 || rows == 0 {
+                assert!(frame.is_empty());
+            } else {
+                assert_eq!(frame.split("\r\n").count(), usize::from(rows));
+                assert!(frame.split("\r\n").all(|line| line.len() <= usize::from(cols)));
+            }
+        }
+        Ok(())
     }
 
     #[test]

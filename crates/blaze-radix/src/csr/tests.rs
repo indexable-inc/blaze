@@ -121,7 +121,9 @@ fn no_rows_and_no_pairs() {
     assert_eq!(none.get(0), None);
     let empty = build::<u8, _>(0, std::iter::empty());
     assert_eq!((empty.rows(), empty.starts()), (0, &[0][..]));
+    assert_eq!(none, empty);
     let blank = build::<u8, _>(3, std::iter::empty());
+    assert_ne!(none, blank);
     assert_eq!(blank.starts(), &[0, 0, 0, 0]);
     assert!(blank.row(2).is_empty());
     let (starts, items) = blank.into_parts();
@@ -217,6 +219,36 @@ fn unwind_drops_only_placed_items_and_resets_the_columns() {
     assert_eq!((csr.rows(), csr.len()), (0, 0));
     drop(csr);
     assert_eq!(drops.get(), 6);
+}
+
+#[cfg(panic = "unwind")]
+#[test]
+fn failed_placement_drops_every_prefix_when_a_destructor_panics() {
+    struct Item<'a>(&'a Cell<usize>, bool);
+
+    impl Drop for Item<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+            assert!(!self.1, "first placed item failed to drop");
+        }
+    }
+
+    let calls = Cell::new(0usize);
+    let drops = Cell::new(0usize);
+    // Count two items per row, then leave a hole before the second row.
+    let pairs = [0u32, 1, 1, 0].into_iter().filter_map(|row| {
+        let call = calls.get() + 1;
+        calls.set(call);
+        if call == 8 { None } else { Some((row, Item(&drops, call == 5))) }
+    });
+    let mut starts = Vec::new();
+    let mut items = Vec::new();
+    let caught = catch_unwind(AssertUnwindSafe(|| {
+        group_into(2, pairs, &mut starts, &mut items, &mut Vec::new())
+    }));
+    assert!(caught.is_err());
+    assert!(starts.is_empty() && items.is_empty());
+    assert_eq!(drops.get(), 7);
 }
 
 #[test]

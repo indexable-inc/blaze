@@ -17,7 +17,7 @@ use blaze_own::{
 use blaze_text::{Put, Writes};
 
 use crate::policy::{
-    CapError, CapabilityPolicy, FixedPath, FsAccess, HostPattern, MAX_POLICY_RULES_PER_SECTION, NetKind,
+    CapError, CapabilityPolicy, FixedPath, FsAccess, HostPattern, NetKind,
 };
 
 /// Linux Landlock ABI version targeted (v4 adds TCP bind/connect network rules).
@@ -417,6 +417,8 @@ pub fn synthesize_linux_landlock<'id, A: Allocator>(
 }
 
 // Preserve first occurrence order even when several host patterns map to one port.
+// PolicyRules bounds each input section separately. A path list can combine
+// two full sections (filesystem and executable) plus the built-in shadow mask.
 fn collect_rules<T: Copy + Ord>(
     out: &mut CompactVec<T>,
     rules: impl Iterator<Item = Result<T, CapError>>,
@@ -424,13 +426,9 @@ fn collect_rules<T: Copy + Ord>(
     let mut seen = LinearGuard::new(BTreeSet::new(), |s: BTreeSet<T>| s.drop_with(alloc));
     for rule in rules {
         let rule = rule?;
-        if out.len() >= MAX_POLICY_RULES_PER_SECTION && !seen.contains(&rule) {
-            return Err(CapError::RuleLimitExceeded);
+        if seen.try_insert(rule).map_err(|r| CapError::Alloc(r.why))? {
+            out.try_push(rule).map_err(|r| CapError::Alloc(r.why))?;
         }
-        if !seen.try_insert(rule).map_err(|r| CapError::Alloc(r.why))? {
-            continue;
-        }
-        out.try_push(rule).map_err(|r| CapError::Alloc(r.why))?;
     }
     Ok(())
 }

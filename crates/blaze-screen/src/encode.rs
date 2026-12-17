@@ -23,6 +23,9 @@ use crate::test_tui::{TestTuiAction, encode_test_tui_action};
 /// it is. An erase is EL from the cursor: what the draw wrote, and nothing before it.
 pub fn encode_status(frame: &StatusFrame<'_>, terminal: &Terminal, out: &mut dyn fmt::Write) -> fmt::Result {
     match frame {
+        StatusFrame::Remote { cols: 0, .. } => Ok(()),
+        StatusFrame::Draw(line) if line.cols == 0 => Ok(()),
+        StatusFrame::DrawBlock(block) if block.cols == 0 => Ok(()),
         StatusFrame::Remote { label, cols, unicode } => {
             out.write_str("\x1b[?2026h\x1b[?7l\r\x1b[2K")?;
             let end = if *unicode { "…" } else { "..." };
@@ -460,13 +463,14 @@ pub(super) fn fitting_tail(text: &str, room: usize) -> &str {
     let mut remaining = columns(text);
     let mut tail = text;
     for cluster in blaze_unicode::graphemes(text) {
-        if remaining <= room {
+        // Skip bare path separators, never the base of a combining cluster.
+        if remaining <= room && cluster != ":" {
             break;
         }
         remaining = remaining.saturating_sub(cluster_width(cluster).unwrap_or(0));
         tail = tail.get(cluster.len()..).unwrap_or("");
     }
-    tail.trim_start_matches(':')
+    tail
 }
 
 /// `path` in `room` columns: whole when it fits, else its first segment, the ellipsis and as

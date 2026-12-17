@@ -297,6 +297,17 @@ fn twin(tape: &Tape) -> Result<(), Broke> {
 }
 
 #[test]
+fn packed_reads_bound_extreme_indices_and_ninth_byte_tails() {
+    let data = [0xffu8; 9];
+    assert_eq!(bits::get_bit(&data, 7, 64), u64::MAX);
+    assert_eq!(bits::get_bit(&data[..8], 7, 64), u64::MAX >> 7);
+    assert_eq!(bits::get(&data, usize::MAX, 64), 0);
+    assert_eq!(bits::get(&data, 0, 65), 0);
+    assert_eq!(bits::packed_len(usize::MAX, 64), usize::MAX);
+    assert_eq!(bits::packed_len(usize::MAX, 0), 0);
+}
+
+#[test]
 fn the_vector_unpack_equals_its_scalar_twin_at_every_alignment() {
     // The byte length fits even when 64 * n would overflow the bit counter.
     let n = usize::MAX / 64 + 1;

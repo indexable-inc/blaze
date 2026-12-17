@@ -401,8 +401,8 @@ fn exhaustive_sweep_holds_width_invariant_and_never_emits_ed_2j() {
     let plain_term = Terminal::PIPE;
     let color_term = truecolor_terminal(true, false);
 
-    let widths: [u16; 13] = [1, 2, 10, 30, 59, 60, 79, 80, 109, 110, 111, 140, 200];
-    let heights: [u16; 8] = [1, 5, 13, 14, 17, 18, 24, 40];
+    let widths: [u16; 14] = [0, 1, 2, 10, 30, 59, 60, 79, 80, 109, 110, 111, 140, 200];
+    let heights: [u16; 9] = [0, 1, 5, 13, 14, 17, 18, 24, 40];
 
     for cols in widths {
         for rows in heights {
@@ -425,6 +425,10 @@ fn exhaustive_sweep_holds_width_invariant_and_never_emits_ed_2j() {
                 for term in [&plain_term, &color_term] {
                     let raw = encode_frame(&frame, term);
                     let raw_str = raw.as_str();
+                    if cols == 0 || rows == 0 {
+                        assert!(raw_str.is_empty());
+                        continue;
+                    }
                     assert!(!raw_str.contains("\x1b[2J"), "ED \\x1b[2J emitted at {cols}x{rows}");
                     assert!(raw_str.contains("\x1b[?2026h") && raw_str.contains("\x1b[?2026l"));
                     let stripped = strip_escapes(raw_str);
@@ -540,6 +544,23 @@ fn resize_transitions_wide_medium_compact_and_back_to_wide() {
     assert!(raw_reenter.as_str().ends_with("\x1b[?2026l"));
     assert_eq!(raw_reenter.as_str().matches("\x1b[?2026h").count(), 1);
     assert_eq!(raw_reenter.as_str().matches("\x1b[?2026l").count(), 1);
+}
+
+#[test]
+fn crate_percent_and_bar_hold_back_together_until_workers_finish() {
+    let mut snap = DashboardSnapshot::EMPTY;
+    assert!(snap.push_crate(CrateProgress::active("busy", u32::MAX, u32::MAX, 500, 1)));
+    assert!(snap.push_crate(CrateProgress::active("finished", u32::MAX, u32::MAX, 500, 0)));
+    let mut status = dash_status(140, 24, false);
+    status.see(500, Step::Dashboard(&snap));
+    let frame = status.frame().expect("dashboard frame");
+    let raw = encode_frame(&frame, &Terminal::PIPE);
+    let plain = strip_escapes(raw.as_str());
+    let mut rows = plain.as_str().split("\r\n");
+    let busy = rows.find(|row| row.contains("busy")).expect("busy crate");
+    assert!(busy.contains("#######.  99%"));
+    let finished = rows.find(|row| row.contains("finished")).expect("finished crate");
+    assert!(finished.contains("######## 100%"));
 }
 
 #[test]

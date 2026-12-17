@@ -293,6 +293,27 @@ mod tests {
 
     crate::impl_slice_internable!(pub(crate) Wide, u8, u128);
 
+    #[cfg(not(blaze_check))]
+    #[test]
+    fn colliding_overaligned_zst_slices_keep_length_and_identity() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[repr(align(4096))]
+        struct Item;
+
+        let store = Slices::<u8, Item>::new();
+        let empty = store.intern(7, 1, &[]);
+        let three = store.intern(7, 1, &[Item; 3]);
+        let other = store.intern(7, 2, &[Item; 3]);
+        assert!(three != empty && three != other);
+        assert!(three == store.intern(7, 1, &[Item; 3]));
+        assert!(empty.get().slice.is_empty());
+        assert_eq!(three.get().slice.len(), 3);
+        for handle in [empty, three, other] {
+            assert_eq!(handle.get().slice.as_ptr().addr() % align_of::<Item>(), 0);
+        }
+        assert_eq!(store.len(), 3);
+    }
+
     /// A header smaller than the slice's alignment: the elements are still aligned.
     #[test]
     fn slices_are_aligned() {
