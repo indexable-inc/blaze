@@ -140,12 +140,11 @@ impl<'t, 'a> Parser<'t, 'a> {
     }
 
     fn take_while(&mut self, mut pred: impl FnMut(char) -> bool) -> &'t str {
-        let split_at = self
+        let (head, tail) = self
             .rest
-            .char_indices()
-            .find(|&(_, ch)| !pred(ch))
-            .map_or(self.rest.len(), |(idx, _)| idx);
-        let (head, tail) = self.rest.split_at(split_at);
+            .find(|ch| !pred(ch))
+            .and_then(|end| self.rest.split_at_checked(end))
+            .unwrap_or((self.rest, ""));
         self.rest = tail;
         head
     }
@@ -190,8 +189,10 @@ impl<'t, 'a> Parser<'t, 'a> {
     /// Attempts to consume `NEAR/N` (case-insensitive) or uppercase `NEAR`.
     fn consume_near(&mut self) -> Result<Option<u16>, ParseError> {
         let start_offset = self.offset();
-        let end = self.rest.find(is_keyword_boundary).unwrap_or(self.rest.len());
-        let (head, tail) = self.rest.split_at(end);
+        let (head, tail) = self.rest
+            .find(is_keyword_boundary)
+            .and_then(|end| self.rest.split_at_checked(end))
+            .unwrap_or((self.rest, ""));
         if head == "NEAR" {
             self.rest = tail;
             return Ok(Some(DEFAULT_NEAR_SLOP));
@@ -509,7 +510,7 @@ impl<'t, 'a> Parser<'t, 'a> {
         if colon_idx == 0 {
             return None;
         }
-        let (prefix, rest) = self.rest.split_at(colon_idx);
+        let (prefix, rest) = self.rest.split_at_checked(colon_idx)?;
         let after = rest.strip_prefix(':')?;
         // Double colon `std::fmt` is a Rust path term, not a field prefix!
         if after.starts_with(':') {

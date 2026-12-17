@@ -151,9 +151,9 @@ fn decode_png_visual_descriptor(bytes: &[u8], alloc: SharedAlloc<'_>) -> Option<
 
 #[inline]
 fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
-    let ai = a as i32;
-    let bi = b as i32;
-    let ci = c as i32;
+    let ai = i32::from(a);
+    let bi = i32::from(b);
+    let ci = i32::from(c);
     let p = ai + bi - ci;
     let pa = (p - ai).abs();
     let pb = (p - bi).abs();
@@ -168,13 +168,14 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
 }
 
 /// Reject an unrepresentable padded dispatch before packing any documents.
-fn packed_len(count: usize, stride: usize) -> Result<usize, DispatchError> {
+fn packed_capacity(count: usize, stride: usize) -> Result<usize, DispatchError> {
     let overflow = DispatchError::DocumentCountOverflow { count };
     let n = u32::try_from(count).map_err(|_| overflow)?;
     if Grid::cover(n, WORKGROUP_SIZE).total_threads().is_none() {
         return Err(DispatchError::Launch(LaunchError::GridOverflow));
     }
-    count.checked_mul(stride).ok_or(overflow)
+    // Reserve at most 1 MiB of 16-byte lanes up front. Larger batches grow as packed.
+    Ok(count.checked_mul(stride).ok_or(overflow)?.min(65_536))
 }
 
 /// Dispatches `bfind-gpu`'s `#[gpu::kernel]` [`bfind_gpu::cosine_similarity_64`] across `doc_descs`.
@@ -188,7 +189,7 @@ pub fn rank_similar_via_gpu<'a>(
     }
     let query_packed = pack_embedding_64(query_desc);
     let mut docs_packed: OwnVec<Vec4, SharedAlloc<'a>> =
-        OwnVec::try_with_capacity_in(packed_len(doc_descs.len(), COSINE_LANES)?, alloc)?;
+        OwnVec::try_with_capacity_in(packed_capacity(doc_descs.len(), COSINE_LANES)?, alloc)?;
     for desc in doc_descs.iter() {
         let packed = pack_embedding_64(desc);
         docs_packed.try_extend_from_slice(&packed)?;
@@ -205,7 +206,7 @@ pub fn screen_trigram_bloom_via_gpu<'a>(
     clauses_terms: &[&[&[u8]]],
     alloc: SharedAlloc<'a>,
 ) -> Result<OwnVec<u32, SharedAlloc<'a>>, DispatchError> {
-    if clauses_terms.len() > MAX_BLOOM_CLAUSES as usize {
+    if !matches!(u32::try_from(clauses_terms.len()), Ok(count) if count <= MAX_BLOOM_CLAUSES) {
         return Err(DispatchError::TooManyClauses {
             got: clauses_terms.len(),
             max: MAX_BLOOM_CLAUSES,
@@ -215,7 +216,7 @@ pub fn screen_trigram_bloom_via_gpu<'a>(
         return Ok(OwnVec::new_in(alloc));
     }
     let mut doc_blooms: OwnVec<UVec4, SharedAlloc<'a>> =
-        OwnVec::try_with_capacity_in(packed_len(doc_texts.len(), BLOOM_WORDS_UVEC4)?, alloc)?;
+        OwnVec::try_with_capacity_in(packed_capacity(doc_texts.len(), BLOOM_WORDS_UVEC4)?, alloc)?;
     for text in doc_texts.iter() {
         let [w0, w1] = pack_trigram_bloom_256(text);
         doc_blooms.try_extend_from_slice(&[w0, w1])?;
@@ -245,7 +246,7 @@ pub fn score_bm25_batch_via_gpu<'a>(
     }
     let params = pack_bm25_query_params(idf_exact, idf_prefix, k1, 0.0);
     let mut packed: OwnVec<Vec4, SharedAlloc<'a>> =
-        OwnVec::try_with_capacity_in(packed_len(docs_stats.len(), 1)?, alloc)?;
+        OwnVec::try_with_capacity_in(packed_capacity(docs_stats.len(), 1)?, alloc)?;
     for &(tf_exact, tf_prefix, dl_norm, path_prior) in docs_stats.iter() {
         packed.try_extend_from_slice(&[pack_bm25_doc_stats(tf_exact, tf_prefix, dl_norm, path_prior)])?;
     }

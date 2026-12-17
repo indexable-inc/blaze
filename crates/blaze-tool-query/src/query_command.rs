@@ -333,7 +333,7 @@ fn sanitize_single_line<'a>(raw: &str) -> Option<Guarded<'a, CapString>> using a
     if has_unsafe_control(raw) {
         return None;
     }
-    let mut out = guard(CapString::with_capacity(raw.len()), alloc);
+    let mut out = guard(CapString::with_capacity(raw.len().min(MAX_ERROR_BODY_BYTES)), alloc);
     let mut prev_ws = false;
     for ch in raw.chars() {
         if matches!(ch, '\r' | '\n' | '\t') {
@@ -816,7 +816,7 @@ fn command_with_transport_and_stdin(
         ));
     }
 
-    let mut body = blaze_own::String::with_capacity_in(expr.len(), alloc);
+    let mut body = blaze_own::String::with_capacity_in(expr.len().min(MAX_EXEC_EXPR_BYTES), alloc);
     encode_exec_body(
         &ExecRequestSpec { expr, format, fuel, branch, snap_id },
         Writer::new_in(&mut body, alloc),

@@ -74,10 +74,10 @@ const INITIAL_READ_BUF: usize = 256 << 10;
 const MAX_GITIGNORE_BYTES: usize = 128 << 10;
 
 /// Bounded header/tail read cap for video container metadata (NEVER reads multi-GB video streams!).
-const MAX_VIDEO_META_BYTES: usize = 256 << 10;
+const MAX_VIDEO_META_BYTES: u64 = 256 << 10;
 
 /// Bounded header/metadata read cap for PNG/JPEG images.
-const MAX_IMAGE_META_BYTES: usize = 256 << 10;
+const MAX_IMAGE_META_BYTES: u64 = 256 << 10;
 
 /// Bounded read cap for sidecar `.srt` / `.vtt` subtitle transcripts.
 const MAX_SUBTITLE_BYTES: usize = 512 << 10;
@@ -96,6 +96,11 @@ pub struct WalkConfig {
     pub include_hidden: bool,
     pub no_ignore: bool,
     pub gpu_filter: bool,
+}
+
+/// Convert in-memory counts to saturating statistics.
+fn count_u64(count: usize) -> u64 {
+    u64::try_from(count).unwrap_or(u64::MAX)
 }
 
 /// Summary statistics for a cold index build or incremental refresh.
@@ -527,7 +532,7 @@ fn process_directory(
             &task.rel_path,
             d_base,
             None,
-            task.depth as u32,
+            u32::from(task.depth),
             0,
             task.dir_mtime_secs,
             shared.now_secs,
@@ -541,7 +546,7 @@ fn process_directory(
                     basename: d_base,
                     parent: d_parent,
                     ext: None,
-                    depth: task.depth as u32,
+                    depth: u32::from(task.depth),
                     file_size: 0,
                     mtime_secs: task.dir_mtime_secs,
                     now_secs: shared.now_secs,
@@ -667,7 +672,7 @@ fn process_directory(
             child_rel,
             name,
             ext,
-            next_depth as u32,
+            u32::from(next_depth),
             ent.size,
             ent.mtime_secs,
             shared.now_secs,
@@ -687,7 +692,7 @@ fn process_directory(
             child_rel,
             name,
             ext,
-            next_depth as u32,
+            u32::from(next_depth),
             ent.size,
             ent.mtime_secs,
             shared.now_secs,
@@ -1102,8 +1107,8 @@ fn list_dir_entries<F: FnMut(RawEntry<'_>)>(dir_fd: Fd, buf: &mut [u8], mut put:
                     let kind = st.st_mode & S_IFMT;
                     is_dir = kind == S_IFDIR;
                     is_file = kind == S_IFREG;
-                    size = st.st_size.max(0) as u64;
-                    mtime_secs = st.st_mtime.max(0) as u64;
+                    size = st.st_size.max(0).unsigned_abs();
+                    mtime_secs = st.st_mtime.max(0).unsigned_abs();
                 }
                 put(RawEntry { name, is_dir, is_file, size, mtime_secs });
             }
@@ -1188,7 +1193,9 @@ pub fn map_index_storage(path: &Path) -> Result<IndexStorage, String> {
     bytes.try_reserve_exact(len)
         .map_err(|e| format!("{}: cannot allocate index snapshot: {e}", path.display()))?;
     bytes.extend_from_slice(&header);
-    (&mut file).take(meta.len() - HEADER_LEN as u64).read_to_end(&mut bytes)
+    let remaining = u64::try_from(len - HEADER_LEN)
+        .map_err(|_| format!("{}: invalid index length", path.display()))?;
+    (&mut file).take(remaining).read_to_end(&mut bytes)
         .map_err(|e| format!("{}: failed to read index: {e}", path.display()))?;
     let trailing = file.read(&mut [0u8; 1])
         .map_err(|e| format!("{}: cannot check index length: {e}", path.display()))?;
@@ -1369,7 +1376,7 @@ fn read_refresh_lock(
 
     let (mut file, meta) = open_regular_file(path)?;
     let mut bytes = [0u8; REFRESH_LOCK_PAYLOAD_LEN];
-    if meta.len() != REFRESH_LOCK_PAYLOAD_LEN as u64 {
+    if usize::try_from(meta.len()) != Ok(REFRESH_LOCK_PAYLOAD_LEN) {
         return Ok((None, meta));
     }
     file.read_exact(&mut bytes)?;
@@ -1786,16 +1793,16 @@ pub fn parallel_walk_and_build_index(
     }
 
     let build_stats = IndexBuildStats {
-        dirs_indexed: header.dir_count as u64,
-        files_indexed: header.file_count as u64,
+        dirs_indexed: u64::from(header.dir_count),
+        files_indexed: u64::from(header.file_count),
         content_files_indexed: header.total_files_indexed,
-        always_scan_files: header.always_scan_count as u64,
-        trigrams_count: header.trigram_count as u64,
+        always_scan_files: u64::from(header.always_scan_count),
+        trigrams_count: u64::from(header.trigram_count),
         index_bytes: index_bytes.len(),
         files_read: total_files_read,
         bytes_read: total_bytes_read,
         unchanged_reused: 0,
-        changed_reindexed: header.file_count as u64,
+        changed_reindexed: u64::from(header.file_count),
         deleted_removed: 0,
         hit_limit,
     };
@@ -1873,7 +1880,7 @@ fn process_directory_for_build(
         if let Some(cq) = shared.compiled {
             let q = &cq.legacy;
             let (d_parent, d_base) = split_path(&task.rel_path);
-            if (task.depth as u32) <= shared.query_max_depth
+            if u32::from(task.depth) <= shared.query_max_depth
                 && q.type_filter != TypeFilter::FilesOnly
                 && !shared.cfg.content_only
                 && cq.passes_fast_meta(
@@ -1881,7 +1888,7 @@ fn process_directory_for_build(
                     &task.rel_path,
                     d_base,
                     None,
-                    task.depth as u32,
+                    u32::from(task.depth),
                     0,
                     task.dir_mtime_secs,
                     shared.now_secs,
@@ -1896,7 +1903,7 @@ fn process_directory_for_build(
                         basename: d_base,
                         parent: d_parent,
                         ext: None,
-                        depth: task.depth as u32,
+                        depth: u32::from(task.depth),
                         file_size: 0,
                         mtime_secs: task.dir_mtime_secs,
                         now_secs: shared.now_secs,
@@ -2029,13 +2036,13 @@ fn process_directory_for_build(
         let (query_eligible, path_match) = match shared.compiled {
             Some(cq)
                 if cq.legacy.type_filter != TypeFilter::DirsOnly
-                    && (next_depth as u32) <= shared.query_max_depth
+                    && u32::from(next_depth) <= shared.query_max_depth
                     && cq.passes_fast_meta(
                         false,
                         child_rel,
                         name,
                         ext,
-                        next_depth as u32,
+                        u32::from(next_depth),
                         ent.size,
                         ent.mtime_secs,
                         shared.now_secs,
@@ -2057,7 +2064,7 @@ fn process_directory_for_build(
             if let Some(data) = read.and_then(|n| scratch.read_buf.get(..n)) {
                 let filled = data.len();
                 batch.files_read = batch.files_read.saturating_add(1);
-                batch.bytes_read = batch.bytes_read.saturating_add(filled as u64);
+                batch.bytes_read = batch.bytes_read.saturating_add(count_u64(filled));
                 batch.stats.total_files_read = batch.files_read;
                 batch.stats.total_bytes_read = batch.bytes_read;
                 read_data = Some(data);
@@ -2118,7 +2125,7 @@ fn process_directory_for_build(
                         child_rel,
                         name,
                         ext,
-                        next_depth as u32,
+                        u32::from(next_depth),
                         ent.size,
                         ent.mtime_secs,
                         shared.now_secs,
@@ -2137,7 +2144,7 @@ fn process_directory_for_build(
                         child_rel,
                         name,
                         ext,
-                        next_depth as u32,
+                        u32::from(next_depth),
                         ent.size,
                         ent.mtime_secs,
                         shared.now_secs,
@@ -2330,9 +2337,9 @@ pub fn incremental_refresh_index(
         }
     }
 
-    let unchanged_reused = all_kept.len() as u64;
-    let changed_reindexed = all_changed.len() as u64;
-    let old_count = old_view.file_count() as u64;
+    let unchanged_reused = count_u64(all_kept.len());
+    let changed_reindexed = count_u64(all_changed.len());
+    let old_count = count_u64(old_view.file_count());
     let deleted_removed = old_count.saturating_sub(unchanged_reused);
     let hit_limit = *shared.hit_limit_reason.lock().map_err(|_| "refresh limit lock poisoned")?;
 
@@ -2356,11 +2363,11 @@ pub fn incremental_refresh_index(
     write_index_atomic(index_path, new_bytes.as_slice())?;
 
     let stats = IndexBuildStats {
-        dirs_indexed: header.dir_count as u64,
-        files_indexed: header.file_count as u64,
+        dirs_indexed: u64::from(header.dir_count),
+        files_indexed: u64::from(header.file_count),
         content_files_indexed: header.total_files_indexed,
-        always_scan_files: header.always_scan_count as u64,
-        trigrams_count: header.trigram_count as u64,
+        always_scan_files: u64::from(header.always_scan_count),
+        trigrams_count: u64::from(header.trigram_count),
         index_bytes: new_bytes.len(),
         files_read,
         bytes_read,
@@ -2583,7 +2590,7 @@ fn process_directory_for_refresh(
             if let Some(filled) = read_file_at_fd_into(dir_fd, name, ReadSize::Exact(want), &mut scratch.read_buf, &mut pbuf)
             {
                 batch.files_read = batch.files_read.saturating_add(1);
-                batch.bytes_read = batch.bytes_read.saturating_add(filled as u64);
+                batch.bytes_read = batch.bytes_read.saturating_add(count_u64(filled));
                 let Some(data) = scratch.read_buf.get(..filled) else {
                     shared.record_limit("invalid read length");
                     break;
@@ -2681,8 +2688,8 @@ pub fn search_with_index(
     let t_path = Instant::now();
     let num_threads = resolve_threads(cfg.threads);
     let mut stats = CorpusStats::default();
-    stats.total_dirs_scanned = view.dir_count() as u64;
-    stats.total_files_scanned = view.file_count() as u64;
+    stats.total_dirs_scanned = count_u64(view.dir_count());
+    stats.total_files_scanned = count_u64(view.file_count());
 
     let needs_extra_file_pool = compiled.allows_termless_match
         || compiled.has_termless_branch
@@ -2717,7 +2724,7 @@ pub fn search_with_index(
                 let Some(d) = view.dir(di) else {
                     continue;
                 };
-                if (d.depth as u32) > cfg.max_depth {
+                if u32::from(d.depth) > cfg.max_depth {
                     continue;
                 }
                 let (d_parent, d_base) = split_path(d.rel_path);
@@ -2726,7 +2733,7 @@ pub fn search_with_index(
                     d.rel_path,
                     d_base,
                     None,
-                    d.depth as u32,
+                    u32::from(d.depth),
                     0,
                     d.dir_mtime_secs,
                     now_secs,
@@ -2742,7 +2749,7 @@ pub fn search_with_index(
                         basename: d_base,
                         parent: d_parent,
                         ext: None,
-                        depth: d.depth as u32,
+                        depth: u32::from(d.depth),
                         file_size: 0,
                         mtime_secs: d.dir_mtime_secs,
                         now_secs,
@@ -2800,7 +2807,7 @@ pub fn search_with_index(
                     };
                     (rp, d, 0, 0, FileClass::OtherText)
                 };
-                if (depth as u32) > cfg.max_depth {
+                if u32::from(depth) > cfg.max_depth {
                     continue;
                 }
                 let (_, basename) = split_path(rel_path);
@@ -2810,7 +2817,7 @@ pub fn search_with_index(
                     rel_path,
                     basename,
                     ext,
-                    depth as u32,
+                    u32::from(depth),
                     size,
                     mtime_secs,
                     now_secs,
@@ -2995,7 +3002,7 @@ pub fn search_with_index(
                 let Some(rec) = view.file(fid) else {
                     continue;
                 };
-                if (rec.depth as u32) > cfg.max_depth
+                if u32::from(rec.depth) > cfg.max_depth
                     || rec.size == 0
                     || rec.size > cfg.max_file_size
                 {
@@ -3011,7 +3018,7 @@ pub fn search_with_index(
                     rec.rel_path,
                     basename,
                     ext,
-                    rec.depth as u32,
+                    u32::from(rec.depth),
                     rec.size,
                     rec.mtime_secs,
                     now_secs,
@@ -3068,7 +3075,7 @@ pub fn search_with_index(
                 }
                 // Bit zero is the single path clause. Schedule likely matches first,
                 // retaining every negative because its contents can still match.
-                let mut prioritized = Vec::with_capacity(to_scan.len());
+                let mut prioritized = Vec::with_capacity(to_scan.len().min(4096));
                 for expected in [1, 0] {
                     for (&fid, &mask) in to_scan.iter().zip(masks.as_slice().iter()) {
                         if mask & 1 == expected {
@@ -3292,7 +3299,7 @@ fn scan_one_candidate(
         rec.rel_path,
         basename,
         ext,
-        rec.depth as u32,
+        u32::from(rec.depth),
         rec.size,
         rec.mtime_secs,
         now_secs,
@@ -3312,7 +3319,7 @@ fn scan_one_candidate(
 #[inline]
 pub fn elapsed_us(since: Instant) -> u64 {
     let d = since.elapsed();
-    d.as_secs().saturating_mul(1_000_000).saturating_add(d.subsec_micros() as u64)
+    d.as_secs().saturating_mul(1_000_000).saturating_add(u64::from(d.subsec_micros()))
 }
 
 #[inline]
@@ -3542,17 +3549,17 @@ fn evaluate_file_rich(
         if let Some(filled) = read_file_at_fd_into(dir_fd, open_rel, ReadSize::Exact(want), read_buf, pbuf) {
             if let Some(ref mut st) = stats_opt {
                 st.total_files_read = st.total_files_read.saturating_add(1);
-                st.total_bytes_read = st.total_bytes_read.saturating_add(filled as u64);
-                st.total_doc_len_sum = st.total_doc_len_sum.saturating_add(((filled / 5).max(1)) as u64);
+                st.total_bytes_read = st.total_bytes_read.saturating_add(count_u64(filled));
+                st.total_doc_len_sum = st.total_doc_len_sum.saturating_add(count_u64((filled / 5).max(1)));
             }
             loaded_len = Some(filled);
         }
     } else if want_image {
-        let want = usize::try_from(file_size.min(MAX_IMAGE_META_BYTES as u64)).ok()?;
+        let want = usize::try_from(file_size.min(MAX_IMAGE_META_BYTES)).ok()?;
         if let Some(filled) = read_file_at_fd_into(dir_fd, open_rel, ReadSize::Prefix(want), read_buf, pbuf) {
             if let Some(ref mut st) = stats_opt {
                 st.total_files_read = st.total_files_read.saturating_add(1);
-                st.total_bytes_read = st.total_bytes_read.saturating_add(filled as u64);
+                st.total_bytes_read = st.total_bytes_read.saturating_add(count_u64(filled));
             }
             loaded_len = Some(filled);
         }
@@ -3825,14 +3832,14 @@ fn evaluate_video_file(
     mut stats_opt: Option<&mut CorpusStats>,
     alloc: SharedAlloc<'static>,
 ) -> Option<RichEvalResult<'static>> {
-    let head_want = usize::try_from(file_size.min(MAX_VIDEO_META_BYTES as u64)).ok()?;
+    let head_want = usize::try_from(file_size.min(MAX_VIDEO_META_BYTES)).ok()?;
     let mut video_meta = None;
     if head_want > 0 {
         if let Some(file_fd) = open_file_beneath_no_symlinks(dir_fd, open_rel, pbuf) {
             if let Some(filled) = read_regular_bytes(file_fd.fd(), ReadSize::Prefix(head_want), read_buf) {
                 if let Some(ref mut st) = stats_opt {
                     st.total_files_read = st.total_files_read.saturating_add(1);
-                    st.total_bytes_read = st.total_bytes_read.saturating_add(filled as u64);
+                    st.total_bytes_read = st.total_bytes_read.saturating_add(count_u64(filled));
                 }
                 if let Ok(meta) = extract_video_metadata(read_buf.get(..filled)?, alloc) {
                     video_meta = Some(meta);
@@ -3843,9 +3850,9 @@ fn evaluate_video_file(
                 let missing_dims = video_meta
                     .as_ref()
                     .map_or(true, |m| m.duration_secs.is_none() && m.width.is_none());
-                if missing_dims && file_size > MAX_VIDEO_META_BYTES as u64 {
+                if missing_dims && file_size > MAX_VIDEO_META_BYTES {
                     if let Some((moov_off, moov_len)) = locate_aligned_mp4_moov(file_fd.fd(), file_size) {
-                        let read_len = usize::try_from(moov_len.min(MAX_VIDEO_META_BYTES as u64)).ok()?;
+                        let read_len = usize::try_from(moov_len.min(MAX_VIDEO_META_BYTES)).ok()?;
                         if read_len >= 8 {
                             if read_buf.len() < read_len {
                                 read_buf.resize(read_len, 0);
@@ -3853,7 +3860,7 @@ fn evaluate_video_file(
                             if let Ok(n) = pread(file_fd.fd(), read_buf.get_mut(..read_len)?, moov_off) {
                                 if n >= 8 {
                                     if let Some(ref mut st) = stats_opt {
-                                        st.total_bytes_read = st.total_bytes_read.saturating_add(n as u64);
+                                        st.total_bytes_read = st.total_bytes_read.saturating_add(count_u64(n));
                                     }
                                     if let Ok(moov_meta) = extract_video_metadata(read_buf.get(..n)?, alloc) {
                                         if moov_meta.duration_secs.is_some() || moov_meta.width.is_some() {
@@ -3958,7 +3965,7 @@ fn evaluate_video_file(
         }
         if let Some(dur) = vm.duration_secs {
             let mut ts = OwnString::new_in(alloc);
-            format_timestamp_ms((dur.max(0.0) * 1000.0) as u64, &mut ts);
+            format_timestamp_ms(bfind::whole_units(dur * 1000.0), &mut ts);
             let _ = write!(s, " · {}", ts.as_str());
         }
         if let Some(vc) = vm.video_codec {
@@ -4097,7 +4104,7 @@ fn walk_auxiliary(
                 return dirs;
             }
             if ent.is_dir && u32::from(child_depth) < cfg.max_depth
-                && (queue.len() as u64) < cfg.max_dirs - dirs
+                && u64::try_from(queue.len()).is_ok_and(|queued| queued < cfg.max_dirs - dirs)
             {
                 queue.push_back((rel, child_depth, Arc::clone(&ignores)));
             }
@@ -4166,8 +4173,8 @@ pub fn search_similar_images(
     let mut read_buf = vec![0u8; INITIAL_READ_BUF];
 
     if let Some(v) = view {
-        stats.total_dirs_scanned = v.dir_count() as u64;
-        stats.total_files_scanned = v.file_count() as u64;
+        stats.total_dirs_scanned = count_u64(v.dir_count());
+        stats.total_files_scanned = count_u64(v.file_count());
 
         for rec in v.files() {
             if img_entries.len() >= MAX_SIMILAR_IMAGES {
@@ -4183,7 +4190,7 @@ pub fn search_similar_images(
                 rec.rel_path,
                 base,
                 ext,
-                rec.depth as u32,
+                u32::from(rec.depth),
                 rec.size,
                 rec.mtime_secs,
                 now_secs,
@@ -4194,7 +4201,7 @@ pub fn search_similar_images(
             let want = usize::try_from(rec.size).map_err(|_| "image too large")?;
             if let Some(filled) = read_file_at_fd_into(root_fd, rec.rel_path, ReadSize::Exact(want), &mut read_buf, &mut pbuf) {
                 stats.total_files_read = stats.total_files_read.saturating_add(1);
-                stats.total_bytes_read = stats.total_bytes_read.saturating_add(filled as u64);
+                stats.total_bytes_read = stats.total_bytes_read.saturating_add(count_u64(filled));
                 if let Some(desc) = extract_visual_descriptor(read_buf.get(..filled).ok_or("invalid image read size")?, alloc) {
                     img_entries.push(ImgEntry {
                         rel_path: rec.rel_path.to_owned(),
@@ -4225,7 +4232,7 @@ pub fn search_similar_images(
             let Ok(want) = usize::try_from(ent.size) else { return true };
             if let Some(filled) = read_file_at_fd_into(dir_fd, name, ReadSize::Exact(want), &mut read_buf, &mut pbuf) {
                 stats.total_files_read = stats.total_files_read.saturating_add(1);
-                stats.total_bytes_read = stats.total_bytes_read.saturating_add(filled as u64);
+                stats.total_bytes_read = stats.total_bytes_read.saturating_add(count_u64(filled));
                 let Some(bytes) = read_buf.get(..filled) else { return true };
                 if let Some(desc) = extract_visual_descriptor(bytes, alloc) {
                     img_entries.push(ImgEntry {
@@ -4322,10 +4329,11 @@ pub fn load_signal_ledger(
     std::alloc::Layout::array::<bfind::signals::SignalEvent>(count)
         .map_err(|_| format!("{}: BSG1 events exceed address space", path.display()))?;
     let mut bytes = Vec::new();
-    bytes.try_reserve_exact(len)
+    bytes.try_reserve_exact(len.min(1 << 20))
         .map_err(|e| format!("{}: cannot allocate BSG1 buffer: {e}", path.display()))?;
     bytes.extend_from_slice(&header);
-    let remaining = meta.len().checked_sub(header.len() as u64).ok_or_else(invalid_length)?;
+    let remaining = u64::try_from(len.checked_sub(header.len()).ok_or_else(invalid_length)?)
+        .map_err(|_| invalid_length())?;
     (&mut file).take(remaining).read_to_end(&mut bytes)
         .map_err(|e| format!("{}: failed to read BSG1 signal ledger: {e}", path.display()))?;
     let trailing = file.read(&mut [0u8; 1])
@@ -4466,7 +4474,7 @@ pub fn inject_navboost_candidates(
                 let did = doc_id_for_rel_path(root_prefix, rec.rel_path);
                 if let Some(pos) = missing.iter().position(|&m| m == did) {
                     missing.swap_remove(pos);
-                    if (rec.depth as u32) > cfg.max_depth {
+                    if u32::from(rec.depth) > cfg.max_depth {
                         continue;
                     }
                     let (_, base) = split_path(rec.rel_path);
@@ -4476,7 +4484,7 @@ pub fn inject_navboost_candidates(
                         rec.rel_path,
                         base,
                         ext,
-                        rec.depth as u32,
+                        u32::from(rec.depth),
                         rec.size,
                         rec.mtime_secs,
                         now_secs,
@@ -4507,7 +4515,7 @@ pub fn inject_navboost_candidates(
                 let did = doc_id_for_rel_path(root_prefix, d.rel_path);
                 if let Some(pos) = missing.iter().position(|&m| m == did) {
                     missing.swap_remove(pos);
-                    if (d.depth as u32) > cfg.max_depth {
+                    if u32::from(d.depth) > cfg.max_depth {
                         continue;
                     }
                     let (_, base) = split_path(d.rel_path);
@@ -4516,7 +4524,7 @@ pub fn inject_navboost_candidates(
                         d.rel_path,
                         base,
                         None,
-                        d.depth as u32,
+                        u32::from(d.depth),
                         0,
                         d.dir_mtime_secs,
                         now_secs,
@@ -4572,9 +4580,9 @@ pub fn inject_navboost_candidates(
         let (kind, ext, size, class) = if ent.is_dir {
             (EntryKind::Dir, None, 0, FileClass::OtherText)
         } else {
-            (EntryKind::File, file_extension(name), st.st_size.max(0) as u64, classify_file(name))
+            (EntryKind::File, file_extension(name), st.st_size.max(0).unsigned_abs(), classify_file(name))
         };
-        let mtime_secs = st.st_mtime.max(0) as u64;
+        let mtime_secs = st.st_mtime.max(0).unsigned_abs();
         if compiled.passes_fast_meta(
             ent.is_dir, rel, name, ext, u32::from(depth), size, mtime_secs, now_secs, class,
         ) {

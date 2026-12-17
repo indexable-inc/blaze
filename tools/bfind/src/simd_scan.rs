@@ -1,7 +1,7 @@
 //! Ultra-fast SIMD-accelerated content scanner over `blaze_memchr` (NEON / SSE2 16-lane vectors).
 //!
 //! Architecture:
-//! 1. **Zero-alloc NUL binary check**: SIMD `memchr(0, &bytes[..512])` skips binary blobs in ~10 ns.
+//! 1. **Zero-alloc NUL binary check** uses SIMD `memchr` on up to 512 leading bytes.
 //! 2. **SIMD rarest-byte prefilter**: For each query term, scans `bytes` with `memchr2(anchor_lo, anchor_hi)`
 //!    (or `memchr` if case-sensitive). Non-matching files (99%+ of the tree) are rejected at memory
 //!    bandwidth (~50-80 GB/s on Apple Silicon) with ZERO allocations and ZERO line splitting!
@@ -68,9 +68,9 @@ impl TermContentHits {
     /// exact word hits dominate prefix hits, which dominate mid-word substrings.
     #[inline]
     pub fn weighted_tf(self) -> f32 {
-        (self.exact_word as f32) * 3.0
-            + (self.prefix_word as f32) * 0.75
-            + (self.substring as f32) * 0.20
+        crate::u32_to_f32(self.exact_word) * 3.0
+            + crate::u32_to_f32(self.prefix_word) * 0.75
+            + crate::u32_to_f32(self.substring) * 0.20
     }
 }
 
@@ -174,7 +174,7 @@ pub fn scan_content<'a>(
             );
             if hits.total() > 0 {
                 any_hit = true;
-                if (term.clause_id as usize) < 64 {
+                if term.clause_id < 64 {
                     matched_clause_mask |= 1u64 << term.clause_id;
                 }
                 *stack_hits.get_mut(ti)? = hits;
@@ -241,14 +241,14 @@ pub fn scan_content<'a>(
         if query.clause_count > 1 {
             for (idx, c) in candidates.iter().enumerate() {
                 let mut mask = 0u64;
-                if (c.clause_id as usize) < 64 {
+                if c.clause_id < 64 {
                     mask |= 1u64 << c.clause_id;
                 }
                 for other in candidates.iter().skip(idx + 1) {
                     if other.offset.saturating_sub(c.offset) > 120 {
                         break;
                     }
-                    if (other.clause_id as usize) < 64 {
+                    if other.clause_id < 64 {
                         mask |= 1u64 << other.clause_id;
                     }
                 }
@@ -304,7 +304,7 @@ pub fn scan_content<'a>(
         let mut found = false;
         for lc in line_cands.iter_mut().take(line_cands_len) {
             if lc.line_start == ls {
-                if (c.clause_id as usize) < 64 {
+                if c.clause_id < 64 {
                     lc.clause_mask |= 1u64 << c.clause_id;
                 }
                 if c.is_exact {
@@ -319,7 +319,7 @@ pub fn scan_content<'a>(
         }
         if !found && line_cands_len < line_cands.len() {
             let mut mask = 0u64;
-            if (c.clause_id as usize) < 64 {
+            if c.clause_id < 64 {
                 mask |= 1u64 << c.clause_id;
             }
             *line_cands.get_mut(line_cands_len)? = LineCand {
@@ -344,7 +344,7 @@ pub fn scan_content<'a>(
                 for_each_token(chunk.valid(), |tok, _, _, _| {
                     for term in query.terms.iter().take(term_count) {
                         if !term.is_stopword
-                            && (term.clause_id as usize) < 64
+                            && term.clause_id < 64
                             && (lc.clause_mask & (1u64 << term.clause_id)) == 0
                         {
                             let needle = term.lower.as_str();
@@ -360,7 +360,7 @@ pub fn scan_content<'a>(
         } else {
             for term in query.terms.iter().take(term_count) {
                 if !term.is_stopword
-                    && (term.clause_id as usize) < 64
+                    && term.clause_id < 64
                     && (lc.clause_mask & (1u64 << term.clause_id)) == 0
                 {
                     if has_term_simd(line_slice, term, query.case_sensitive) {
@@ -501,7 +501,7 @@ fn scan_cross_script_utf8(
                         hits.first_offset = u32::try_from(abs_start).unwrap_or(u32::MAX);
                     }
                     *any_hit = true;
-                    if (term.clause_id as usize) < 64 {
+                    if term.clause_id < 64 {
                         *matched_clause_mask |= 1u64 << term.clause_id;
                     }
                     if *cand_len < candidates.len()
@@ -534,7 +534,7 @@ fn scan_cross_script_utf8(
         scan_compound_term_simd(bytes, term, &mut hits, candidates, cand_len);
         if hits.total() > 0 {
             *any_hit = true;
-            if (term.clause_id as usize) < 64 {
+            if term.clause_id < 64 {
                 *matched_clause_mask |= 1u64 << term.clause_id;
             }
             *slot = hits;

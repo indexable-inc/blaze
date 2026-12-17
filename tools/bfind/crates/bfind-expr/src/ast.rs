@@ -214,10 +214,18 @@ pub enum QueryExpr<'a> {
     },
 }
 
+#[derive(Clone, Copy)]
+enum Join {
+    And,
+    Or,
+}
+
 impl<'a> QueryExpr<'a> {
     /// Constructs a [`QueryExpr::Term`] with precomputed ASCII lowercase text and rarest-byte SIMD anchor.
     pub fn term(raw_str: &str, fuzzy_max_dist: u8, boost: f32, alloc: SharedAlloc<'a>) -> Self {
-        Self::try_term(raw_str, fuzzy_max_dist, boost, alloc).expect("failed to allocate query term")
+        let raw = string_from_str(raw_str, alloc);
+        let lower = to_ascii_lowercase_in(raw_str, alloc);
+        Self::anchored_term(raw, lower, fuzzy_max_dist, boost)
     }
 
     pub(crate) fn try_term(
@@ -229,16 +237,30 @@ impl<'a> QueryExpr<'a> {
         let raw = OwnString::try_from_str_in(raw_str, alloc)?;
         let mut lower = raw.try_clone_in(alloc)?;
         lower.as_mut_str().make_ascii_lowercase();
+        Ok(Self::anchored_term(raw, lower, fuzzy_max_dist, boost))
+    }
+
+    fn anchored_term(
+        raw: OwnString<SharedAlloc<'a>>,
+        lower: OwnString<SharedAlloc<'a>>,
+        fuzzy_max_dist: u8,
+        boost: f32,
+    ) -> Self {
         let bytes = lower.as_bytes();
         let anchor_idx = pick_rarest_byte_index(bytes);
         let anchor_lo = bytes.get(anchor_idx).copied().unwrap_or(0);
         let anchor_hi = anchor_lo.to_ascii_uppercase();
-        Ok(Self::Term { raw, lower, anchor_idx, anchor_lo, anchor_hi, fuzzy_max_dist, boost })
+        Self::Term { raw, lower, anchor_idx, anchor_lo, anchor_hi, fuzzy_max_dist, boost }
     }
 
     /// Constructs a [`QueryExpr::Phrase`] from phrase text, splitting on ASCII whitespace into lowercase words.
     pub fn phrase(raw_text: &str, max_slop: u16, boost: f32, alloc: SharedAlloc<'a>) -> Self {
-        Self::try_phrase(raw_text, max_slop, boost, alloc).expect("failed to allocate query phrase")
+        let raw_lower = to_ascii_lowercase_in(raw_text.trim(), alloc);
+        let mut words = OwnVec::new_in(alloc);
+        for word in raw_lower.as_str().split_ascii_whitespace() {
+            words.push(string_from_str(word, alloc));
+        }
+        Self::Phrase { words, raw_lower, max_slop, boost }
     }
 
     pub(crate) fn try_phrase(
@@ -258,66 +280,75 @@ impl<'a> QueryExpr<'a> {
         Ok(Self::Phrase { words, raw_lower, max_slop, boost })
     }
 
-    /// Constructs a flattened conjunction, unwrapping single-element conjunctions.
+    /// Constructs a flattened conjunction, unwrapping single-element groups.
     pub fn and(items: OwnVec<QueryExpr<'a>, SharedAlloc<'a>>, alloc: SharedAlloc<'a>) -> Self {
-        Self::try_and(items, alloc).expect("failed to allocate query conjunction")
+        let mut flat = OwnVec::new_in(alloc);
+        for child in Self::flattened(items, Join::And) {
+            flat.push(child);
+        }
+        Self::group(flat, Self::And)
     }
 
     pub(crate) fn try_and(
-        items: OwnVec<QueryExpr<'a>, SharedAlloc<'a>>,
+        items: OwnVec<Self, SharedAlloc<'a>>,
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, AllocFailure> {
         let mut flat = OwnVec::new_in(alloc);
-        for item in items {
-            match item {
-                Self::And(children) => {
-                    for child in children {
-                        flat.try_push(child).map_err(|err| err.why)?;
-                    }
-                }
-                other @ (Self::Or(_) | Self::Not(_) | Self::Term { .. } | Self::Phrase { .. }
-                | Self::Regex { .. } | Self::Field { .. } | Self::Range(_) | Self::SimilarTo { .. }) => {
-                    flat.try_push(other).map_err(|err| err.why)?;
-                }
-            }
+        for child in Self::flattened(items, Join::And) {
+            flat.try_push(child).map_err(|err| err.why)?;
         }
-        if flat.len() == 1 {
-            if let Some(only) = flat.pop() {
-                return Ok(only);
-            }
-        }
-        Ok(Self::And(flat))
+        Ok(Self::group(flat, Self::And))
     }
 
-    /// Constructs a flattened disjunction, unwrapping single-element disjunctions.
+    /// Constructs a flattened disjunction, unwrapping single-element groups.
     pub fn or(items: OwnVec<QueryExpr<'a>, SharedAlloc<'a>>, alloc: SharedAlloc<'a>) -> Self {
-        Self::try_or(items, alloc).expect("failed to allocate query disjunction")
+        let mut flat = OwnVec::new_in(alloc);
+        for child in Self::flattened(items, Join::Or) {
+            flat.push(child);
+        }
+        Self::group(flat, Self::Or)
     }
 
     pub(crate) fn try_or(
-        items: OwnVec<QueryExpr<'a>, SharedAlloc<'a>>,
+        items: OwnVec<Self, SharedAlloc<'a>>,
         alloc: SharedAlloc<'a>,
     ) -> Result<Self, AllocFailure> {
         let mut flat = OwnVec::new_in(alloc);
-        for item in items {
-            match item {
-                Self::Or(children) => {
-                    for child in children {
-                        flat.try_push(child).map_err(|err| err.why)?;
-                    }
+        for child in Self::flattened(items, Join::Or) {
+            flat.try_push(child).map_err(|err| err.why)?;
+        }
+        Ok(Self::group(flat, Self::Or))
+    }
+
+    fn flattened(
+        items: OwnVec<Self, SharedAlloc<'a>>,
+        join: Join,
+    ) -> impl Iterator<Item = Self> {
+        items.into_iter().flat_map(move |item| {
+            let (single, children) = match (join, item) {
+                (Join::And, Self::And(children)) | (Join::Or, Self::Or(children)) => {
+                    (None, Some(children))
                 }
-                other @ (Self::And(_) | Self::Not(_) | Self::Term { .. } | Self::Phrase { .. }
-                | Self::Regex { .. } | Self::Field { .. } | Self::Range(_) | Self::SimilarTo { .. }) => {
-                    flat.try_push(other).map_err(|err| err.why)?;
-                }
+                (Join::Or, item @ Self::And(_))
+                | (Join::And, item @ Self::Or(_))
+                | (Join::And | Join::Or, item @ (Self::Not(_) | Self::Term { .. } | Self::Phrase { .. }
+                    | Self::Regex { .. } | Self::Field { .. } | Self::Range(_)
+                    | Self::SimilarTo { .. })) => (Some(item), None),
+            };
+            single.into_iter().chain(children.into_iter().flatten())
+        })
+    }
+
+    fn group(
+        mut items: OwnVec<Self, SharedAlloc<'a>>,
+        wrap: fn(OwnVec<Self, SharedAlloc<'a>>) -> Self,
+    ) -> Self {
+        if items.len() == 1 {
+            if let Some(only) = items.pop() {
+                return only;
             }
         }
-        if flat.len() == 1 {
-            if let Some(only) = flat.pop() {
-                return Ok(only);
-            }
-        }
-        Ok(Self::Or(flat))
+        wrap(items)
     }
 
     /// Wraps `inner` in [`QueryExpr::Not`].
@@ -334,18 +365,16 @@ impl<'a> QueryExpr<'a> {
     pub fn clone_in(&self, alloc: SharedAlloc<'a>) -> Self {
         match self {
             Self::And(items) => {
-                let mut out = OwnVec::new_in(alloc);
-                let _ = out.try_reserve(items.len());
+                let mut out = OwnVec::with_capacity_in(items.len().min(4096), alloc);
                 for item in items.iter() {
-                    let _ = out.try_push(item.clone_in(alloc));
+                    out.push(item.clone_in(alloc));
                 }
                 Self::And(out)
             }
             Self::Or(items) => {
-                let mut out = OwnVec::new_in(alloc);
-                let _ = out.try_reserve(items.len());
+                let mut out = OwnVec::with_capacity_in(items.len().min(4096), alloc);
                 for item in items.iter() {
-                    let _ = out.try_push(item.clone_in(alloc));
+                    out.push(item.clone_in(alloc));
                 }
                 Self::Or(out)
             }
@@ -362,10 +391,9 @@ impl<'a> QueryExpr<'a> {
                 }
             }
             Self::Phrase { words, raw_lower, max_slop, boost } => {
-                let mut w_out = OwnVec::new_in(alloc);
-                let _ = w_out.try_reserve(words.len());
+                let mut w_out = OwnVec::with_capacity_in(words.len().min(4096), alloc);
                 for w in words.iter() {
-                    let _ = w_out.try_push(string_from_str(w.as_str(), alloc));
+                    w_out.push(string_from_str(w.as_str(), alloc));
                 }
                 Self::Phrase {
                     words: w_out,

@@ -41,7 +41,7 @@ fn trace_location(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'_>) -> Result<(Dir<
     if cfg!(windows) && relative.contains(':') {
         return Err(CliError::Usage("blaze replay: nested drive names and alternate streams are unsupported"));
     }
-    let mut normalized = with alloc = alloc { guard(String::with_capacity(relative.len()), alloc) };
+    let mut normalized = guard(String::new(), alloc);
     with alloc = alloc {
         for part in relative.split(is_separator) {
             if part.is_empty() || part == "." {

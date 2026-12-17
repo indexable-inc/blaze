@@ -311,7 +311,7 @@ impl PipelineHost for CliPipelineHost<'_> {
         }
         let ws_dir = guard(resolve_workspace_root(self.cx, self.env).map_err(|err| pipeline_error(err))?, alloc);
         let schedule = interleaved_schedule_in(req.pairs, req.seed);
-        let mut obs = CompactVec::with_capacity(schedule.len());
+        let mut obs = CompactVec::new();
 
         for (pair_index, &order_ab) in schedule.iter().enumerate() {
             let (first_rev, first_side, second_rev, second_side) = if order_ab {
@@ -375,7 +375,7 @@ impl CliPipelineHost<'_> {
     ) -> ActionExecution using alloc: Alloc<'_> {
         let raw_alloc = self.heap.alloc();
         // Keep machine output clean and preserve arguments after the passthrough marker.
-        let mut final_argv: Scratch<'_, &str> = Scratch::with_capacity(argv_owned.len().saturating_add(2));
+        let mut final_argv: Scratch<'_, &str> = Scratch::new();
         let insert_at = argv_owned.iter().position(|w| w.as_ref() == "--").unwrap_or(argv_owned.len());
         final_argv.extend_from_iter(argv_owned.iter().take(insert_at).map(|w| w.as_ref()));
         final_argv.push("--color");
@@ -424,7 +424,7 @@ fn changed_paths(status: &str, diff: &str) -> Result<CompactVec<CompactString>, 
     }
     paths.as_mut_slice().sort_unstable();
     paths.dedup();
-    let mut out = CompactVec::with_capacity(paths.len());
+    let mut out = CompactVec::new();
     for &path in paths.iter() {
         out.push(CompactString::from_str(path));
     }
@@ -1005,7 +1005,7 @@ pub fn run(
     let raw_alloc = heap.alloc();
     let frame = blaze_own::Erased::new(cx.frame());
     let argv = with alloc = frame.handle() {
-        let mut argv = Scratch::with_capacity(args.len());
+        let mut argv = Scratch::new();
         argv.extend_from_iter(args.each());
         argv
     };
@@ -1124,7 +1124,9 @@ pub fn run(
         } else {
             // Read expression from stdin for `echo '...' | blaze eval`.
             use std::io::Read as _;
-            std::io::stdin().lock().take((MAX_SESSION_FRAME_BYTES + 1) as u64).read_to_string(&mut buf)
+            let limit = u64::try_from(MAX_SESSION_FRAME_BYTES + 1)
+                .map_err(|_| CliError::Usage("session frame limit exceeds the stdin read range"))?;
+            std::io::stdin().lock().take(limit).read_to_string(&mut buf)
                 .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
             Some(buf.as_str())
         }
@@ -1795,7 +1797,9 @@ fn run_interactive_repl(
             }
             let start = line.len();
             let remaining = MAX_SESSION_FRAME_BYTES + 1 - start;
-            let n = reader.by_ref().take(remaining as u64).read_line(&mut line)
+            let limit = u64::try_from(remaining)
+                .map_err(|_| CliError::Usage("remaining cell size exceeds the stdin read range"))?;
+            let n = reader.by_ref().take(limit).read_line(&mut line)
                 .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
             if line.len() > MAX_SESSION_FRAME_BYTES {
                 return Err(CliError::Usage("REPL cell exceeds the session frame limit"));
@@ -1896,7 +1900,7 @@ fn list_sessions(
         for c in cols {
             columns.push(CompactString::from_str(c));
         }
-        let mut rows = CompactVec::with_capacity(names.len());
+        let mut rows = CompactVec::new();
         for (name, has_snap) in names {
             let ping_res = match session_socket_rel(ws_hex, name) {
                 Ok(sock_rel) => {

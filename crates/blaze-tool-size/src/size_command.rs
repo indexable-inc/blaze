@@ -135,10 +135,21 @@ struct SizeDiff<'r, 'a> {
     symbols: Scratch<'a, Delta<'r>>,
 }
 
+fn bytes_as_f64(bytes: u64) -> f64 {
+    let [a, b, c, d, e, f, g, h] = bytes.to_le_bytes();
+    let low = u32::from_le_bytes([a, b, c, d]);
+    let high = u32::from_le_bytes([e, f, g, h]);
+    f64::from(high) * 4_294_967_296.0 + f64::from(low)
+}
+
 impl SizeDiff<'_, '_> {
     fn percent(&self) -> Option<f64> {
         let before = self.total.before?;
-        (before != 0).then(|| (self.total.bytes() as f64) * 100.0 / (before as f64))
+        let after = self.total.after.unwrap_or(0);
+        (before != 0).then(|| {
+            let percent = bytes_as_f64(after.abs_diff(before)) * 100.0 / bytes_as_f64(before);
+            if after < before { -percent } else { percent }
+        })
     }
 }
 
@@ -215,7 +226,7 @@ fn encode_json<'a>(value: &Value<Alloc<'a>>, alloc: Alloc<'a>) -> Result<blaze_o
     if !json.chars().any(|ch| matches!(ch, '\u{2500}'..='\u{257f}')) {
         return Ok(json);
     }
-    let mut escaped = blaze_own::String::with_capacity_in(json.len(), alloc);
+    let mut escaped = blaze_own::String::new_in(alloc);
     for ch in json.chars() {
         if matches!(ch, '\u{2500}'..='\u{257f}') {
             write!(escaped, "\\u{:04x}", u32::from(ch))
@@ -228,7 +239,7 @@ fn encode_json<'a>(value: &Value<Alloc<'a>>, alloc: Alloc<'a>) -> Result<blaze_o
 }
 
 fn report_rows_json<'a>(rows: &[Row], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-    let mut list = blaze_own::Vec::with_capacity_in(rows.len(), alloc);
+    let mut list = blaze_own::Vec::with_capacity_in(rows.len().min(MAX_REPORT_ROWS), alloc);
     for row in rows {
         list.push(object([
             ("name", text(row.name.as_str(), alloc)),
@@ -335,7 +346,7 @@ fn delta_json<'a>(row: &Delta<'_>, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
 }
 
 fn diff_rows_json<'a>(rows: &[Delta<'_>], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-    let mut list = blaze_own::Vec::with_capacity_in(rows.len(), alloc);
+    let mut list = blaze_own::Vec::with_capacity_in(rows.len().min(2 * MAX_REPORT_ROWS), alloc);
     for row in rows {
         list.push(delta_json(row, alloc));
     }
@@ -374,7 +385,7 @@ fn render_size_human<'a>(report: &SizeReport, caps: Caps, alloc: Alloc<'a>) -> R
     ] {
         writeln!(out, "\n{title}\n{:>12} {:>8}  Name", "Size", "% of file")?;
         for row in rows.iter().take(limit) {
-            let percent = row.bytes as f64 * 100.0 / report.total as f64;
+            let percent = bytes_as_f64(row.bytes) * 100.0 / bytes_as_f64(report.total);
             write!(out, "{:>12} {:>7.2}%  ", fmt_bytes(row.bytes), percent)?;
             write_name(&mut out, row.section.as_str(), row.name.as_str())?;
         }
@@ -440,7 +451,7 @@ fn file_location(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'_>) -> Result<(Dir<R
         return Err(CliError::Usage("blaze size: nested drive names and alternate streams are unsupported"));
     }
     let normalized = with alloc = alloc {
-        let mut normalized = guard(String::with_capacity(relative.len()), alloc);
+        let mut normalized = guard(String::new(), alloc);
         for part in relative.split(is_separator) {
             if part.is_empty() || part == "." {
                 continue;
@@ -489,7 +500,7 @@ fn read_input<T>(
         };
         return Err(CliError::Text { what });
     }
-    let reserve = size.checked_add(64 << 10).filter(|&n| n <= isize::MAX as usize).ok_or_else(oversized)?;
+    let reserve = size.checked_add(64 << 10).filter(|&n| isize::try_from(n).is_ok()).ok_or_else(oversized)?;
     // This command reads arbitrary binaries, which can exceed the normal request frame.
     // The input bytes die as soon as the parser has copied the names it needs.
     let input = Frame::with_reserve(reserve, Tag::Other)

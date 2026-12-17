@@ -116,8 +116,9 @@ impl<'a, T> Scratch<'a, T> {
         Self(guard(Vec::new(), alloc))
     }
 
+    /// Bound the initial reservation. Longer inputs grow the vector as items arrive.
     pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'a> {
-        Self(guard(Vec::with_capacity(capacity), alloc))
+        Self(guard(Vec::with_capacity(capacity.min(1024)), alloc))
     }
 
     pub fn into_inner(self) -> Guarded<'a, Vec<T>> {

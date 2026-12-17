@@ -42,13 +42,22 @@
       "files": [
         "crates/blaze-tool-env/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H331",
+      "severity": "P2",
+      "summary": "Remove full-range indexing of empty arrays.",
+      "mechanism": "Use empty slice defaults for absent embedded variables and home packages.",
+      "files": [
+        "crates/blaze-tool-env/src/lib.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Thin host driver over sans-IO #![no_std] blaze-env; Wave-3 H91 provenance and seam audit complete (#3924, #3948)."
+    "notes": "Thin host driver over sans-IO #![no_std] blaze-env; Wave-3 H91 provenance and seam audit complete (#3924, #3948). H331 static production audit. Remove full-range indexing of empty arrays."
   },
   "conclusions": [
     "Synthetic artifact receipts were removed in H41 (#3924); H91 closed remaining full-digest store path, capability/platform binding, bounded read, stored-byte verification, and generation/unlock seam gaps (#3948).",

@@ -171,7 +171,7 @@ impl AppName {
                 b'.' => return Err(AppNameError::DotNotAllowed),
                 _ => return Err(AppNameError::InvalidChar { at, byte }),
             };
-            if normalized.try_push(mapped as char).is_err() {
+            if normalized.try_push(char::from(mapped)).is_err() {
                 return Err(AppNameError::TooLong { len: raw.len(), max: APP_NAME_MAX_LEN });
             }
         }
@@ -822,7 +822,7 @@ pub(crate) fn plan_upload_delta<'a, 's, 'data>(
     for &digest in missing {
         requested.insert(digest, false);
     }
-    let mut unique_blobs = with alloc = alloc { Scratch::with_capacity(requested.len()) };
+    let mut unique_blobs = with alloc = alloc { Scratch::with_capacity(requested.len().min(snapshot.files.len())) };
     let mut synced_files = 0;
     let mut synced_bytes = 0u64;
     for file in snapshot.files.iter() {
@@ -848,7 +848,7 @@ pub(crate) fn plan_upload_delta<'a, 's, 'data>(
 }
 
 fn copy_bytes<'a>(bytes: &[u8]) -> Scratch<'a, u8> using alloc: Alloc<'a> {
-    let mut copy = Scratch::with_capacity(bytes.len());
+    let mut copy = Scratch::new();
     copy.extend_from_slice(bytes);
     copy
 }
@@ -1742,7 +1742,7 @@ pub(crate) fn format_services_status_in<'a>(
     filter: Option<&AppName>,
     alloc: Alloc<'a>,
 ) -> Scratch<'a, Guarded<'a, CapString>> {
-    let mut lines = with alloc = alloc { Scratch::with_capacity(resp.services.len().saturating_add(2)) };
+    let mut lines = with alloc = alloc { Scratch::with_capacity(resp.services.len().min(256) + 2) };
     let mut matched = 0usize;
     for svc in resp.services.iter() {
         if let Some(app) = filter {
@@ -2401,7 +2401,7 @@ pub(crate) fn command(
     // Snapshot + encoded uploads exceed TASK_FRAME even for valid projects.
     let alloc = heap.alloc();
 
-    let mut argv: OwnVec<&str, &Frame> = OwnVec::with_capacity_in(args.len(), frame);
+    let mut argv: OwnVec<&str, &Frame> = OwnVec::with_capacity_in(args.len().min(64), frame);
     argv.extend(args.each());
     let spec = BLAZE_APP;
     let parsed = match parse_in(&spec, argv.as_slice().get(1..).unwrap_or(&[]), alloc) {

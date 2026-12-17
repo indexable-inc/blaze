@@ -373,8 +373,8 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using al
         for (symbol, entry) in entries.chunks_exact(stride).enumerate() {
             let string_offset = index(le32(entry, 0)?)?;
             let raw_section = le16(entry, 6)?;
-            let name = if string_offset == 0 {
-                &[][..]
+            let name: &[u8] = if string_offset == 0 {
+                &[]
             } else {
                 string_at(strings, string_offset, &mut name_bytes)?
             };
@@ -423,11 +423,11 @@ fn pe<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using all
     table(optional, directories_at, index(le32(optional, directories_at - 4)?)?, 8)?;
     let num_symbols = index(le32(coff, 12)?)?;
     let symbols_at = index(le32(coff, 8)?)?;
-    let (entries, strings) = if symbols_at == 0 {
+    let (entries, strings): (&[u8], &[u8]) = if symbols_at == 0 {
         if num_symbols != 0 {
             return None;
         }
-        (&[][..], &[][..])
+        (&[], &[])
     } else {
         let entries = table(bytes, symbols_at, num_symbols, 18)?;
         let strings_at = symbols_at.checked_add(entries.len())?;

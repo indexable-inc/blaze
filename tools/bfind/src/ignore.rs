@@ -199,8 +199,9 @@ pub fn classify_file(basename: &str) -> FileClass {
     let Some(lower) = lower_buf.get_mut(..ext.len()) else {
         return FileClass::OtherText;
     };
-    lower.copy_from_slice(ext.as_bytes());
-    lower.make_ascii_lowercase();
+    for (dst, src) in lower.iter_mut().zip(ext.bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
     let Ok(ext_l) = core::str::from_utf8(lower) else {
         return FileClass::OtherText;
     };

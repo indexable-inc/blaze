@@ -43,13 +43,23 @@
       "files": [
         "crates/blaze-tool-codemod/src/codemod_command.rs"
       ]
+    },
+    {
+      "lane": "H331",
+      "severity": "P2",
+      "summary": "Bound argument vector reservations.",
+      "mechanism": "Limit initial capacity for both CLI argument vectors while retaining every argument.",
+      "files": [
+        "crates/blaze-tool-codemod/src/main.rs",
+        "crates/blaze-tool-codemod/src/codemod_command.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Thin CLI driver over blaze-codemod; Wave-3 H91 cross-crate seam audit complete (#3924, #3948)."
+    "notes": "Thin CLI driver over blaze-codemod; Wave-3 H91 cross-crate seam audit complete (#3924, #3948). H331 static production audit. Bound argument vector reservations."
   },
   "conclusions": [
     "All H41 P1 target, walk, UTF-8, atomic-write, and help issues fixed (#3924).",

@@ -37,6 +37,7 @@ const MAX_CONTEXT_BYTES: usize = 2 * 1024 * 1024;
 // Leave space in the request frame for indexes, import hints and rendering.
 const MAX_SOURCE_BYTES: usize = 8 << 20;
 const MAX_CONTEXT_HINTS: usize = 256;
+const INITIAL_PATH_BYTES: usize = 4096;
 
 fn read_source(cx: &Cx, dir: &Dir<ReadWrite>, path: &Path, out: &mut Bytes<'_>) -> Result<(), CliError> {
     let before = dir.look(cx, path)?;
@@ -142,11 +143,7 @@ fn read_absolute<'f>(
         let dir = fs.home(cx, "/", &checked_path(trimmed.trim_start_matches('/'))?)
             .map_err(|e| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&e)))?;
         let entry = read_dir_entry(cx, &dir, out)?;
-        let mut display = OwnString::with_capacity_in(trimmed.len() + 1 + entry.len(), frame);
-        display.push_str(trimmed);
-        display.push('/');
-        display.push_str(entry);
-        Ok(display)
+        Ok(join_rel(trimmed, entry, frame))
     }
 }
 
@@ -168,7 +165,7 @@ fn read_target_source<'f>(
         let display = read_absolute(cx, fs, raw, frame, out)?;
         return Ok((display, false));
     }
-    let mut clean = OwnString::with_capacity_in(raw.len(), frame);
+    let mut clean = OwnString::with_capacity_in(raw.len().min(INITIAL_PATH_BYTES), frame);
     for part in raw.split('/').filter(|p| !p.is_empty() && *p != ".") {
         if !clean.is_empty() {
             clean.push('/');
@@ -377,7 +374,7 @@ fn load_workspace_context<'f>(
         } else if !matches!(first, "core" | "alloc" | "std" | "self") {
             // Map Rust crate ident (`blaze_core`, `bstd`) to workspace crate folder (`crates/blaze-core`, `crates/blaze-std`).
             let folder_name = workspace_crate_folder(first, frame);
-            let mut ws_src = OwnString::with_capacity_in(7 + folder_name.len() + 4, frame);
+            let mut ws_src = OwnString::with_capacity_in(7 + folder_name.len().min(INITIAL_PATH_BYTES) + 4, frame);
             ws_src.push_str("crates/");
             ws_src.push_str(folder_name.as_str());
             ws_src.push_str("/src");
@@ -443,7 +440,7 @@ fn workspace_crate_folder<'f>(ident: &str, frame: &'f Frame) -> OwnString<&'f Fr
     if ident == "bstd" {
         return OwnString::from_str_in("blaze-std", frame);
     }
-    let mut out = OwnString::with_capacity_in(ident.len(), frame);
+    let mut out = OwnString::with_capacity_in(ident.len().min(INITIAL_PATH_BYTES), frame);
     for ch in ident.chars() {
         out.push(if ch == '_' { '-' } else { ch });
     }
@@ -454,7 +451,8 @@ fn join_rel<'f>(dir: &str, leaf: &str, frame: &'f Frame) -> OwnString<&'f Frame>
     if dir.is_empty() {
         return OwnString::from_str_in(leaf, frame);
     }
-    let mut out = OwnString::with_capacity_in(dir.len() + 1 + leaf.len(), frame);
+    let capacity = dir.len().saturating_add(leaf.len()).min(INITIAL_PATH_BYTES) + 1;
+    let mut out = OwnString::with_capacity_in(capacity, frame);
     out.push_str(dir);
     out.push('/');
     out.push_str(leaf);
@@ -466,7 +464,7 @@ fn clean_rel_path<'f>(raw: &str, frame: &'f Frame) -> OwnString<&'f Frame> {
     if raw.starts_with('/') || raw.contains('\\') || raw.split('/').any(|seg| seg == "..") {
         return OwnString::new_in(frame);
     }
-    let mut out = OwnString::with_capacity_in(raw.len(), frame);
+    let mut out = OwnString::with_capacity_in(raw.len().min(INITIAL_PATH_BYTES), frame);
     for seg in raw.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
@@ -539,7 +537,8 @@ pub(crate) fn run(
     } else {
         OwnVec::new_in(frame)
     };
-    let mut ctx_refs: OwnVec<ContextFile<'_>, &Frame> = OwnVec::with_capacity_in(loaded_ctx.len(), frame);
+    let mut ctx_refs: OwnVec<ContextFile<'_>, &Frame> =
+        OwnVec::with_capacity_in(loaded_ctx.len().min(MAX_CONTEXT_FILES), frame);
     for c in loaded_ctx.iter() {
         ctx_refs.push(ContextFile {
             path: c.path.as_str(),

@@ -18,10 +18,12 @@ pub const BLOOM_WORDS_UVEC4: usize = 2;
 /// Uses a Murmur3-style 32-bit bijective finalizer over the packed 24-bit trigram.
 #[inline]
 pub const fn trigram_bits(b0: u8, b1: u8, b2: u8) -> (u32, u32) {
-    let a = b0.to_ascii_lowercase() as u32;
-    let b = b1.to_ascii_lowercase() as u32;
-    let c = b2.to_ascii_lowercase() as u32;
-    let tri = a | (b << 8) | (c << 16);
+    let tri = u32::from_le_bytes([
+        b0.to_ascii_lowercase(),
+        b1.to_ascii_lowercase(),
+        b2.to_ascii_lowercase(),
+        0,
+    ]);
 
     let mut h = tri.wrapping_mul(0x9e37_79b1);
     h ^= h >> 16;
@@ -37,7 +39,7 @@ pub const fn trigram_bits(b0: u8, b1: u8, b2: u8) -> (u32, u32) {
 
 #[inline]
 fn set_bit_256(words: &mut [u32; 8], bit: u32) {
-    let word_idx = (bit >> 5) as usize;
+    let word_idx = blaze_int::idx(bit >> 5);
     let lane_bit = bit & 31;
     if let Some(slot) = words.get_mut(word_idx) {
         *slot |= 1u32 << lane_bit;
@@ -46,7 +48,8 @@ fn set_bit_256(words: &mut [u32; 8], bit: u32) {
 
 #[inline]
 const fn words_to_uvec4_pair(w: [u32; 8]) -> [UVec4; 2] {
-    [uvec4(w[0], w[1], w[2], w[3]), uvec4(w[4], w[5], w[6], w[7])]
+    let [a, b, c, d, e, f, g, h] = w;
+    [uvec4(a, b, c, d), uvec4(e, f, g, h)]
 }
 
 #[inline]
@@ -78,11 +81,13 @@ pub fn pack_trigram_bloom_256_nul_separated(bytes: &[u8]) -> [UVec4; 2] {
     // memchr_iter yields strictly increasing indices into this same slice.
     // Thus start <= nul_pos < bytes.len(), including adjacent separators.
     for nul_pos in blaze_memchr::memchr_iter(0, bytes) {
-        pack_trigram_words_into(&bytes[start..nul_pos], &mut words);
+        if let Some(segment) = bytes.get(start..nul_pos) {
+            pack_trigram_words_into(segment, &mut words);
+        }
         start = nul_pos + 1;
     }
-    if start < bytes.len() {
-        pack_trigram_words_into(&bytes[start..], &mut words);
+    if let Some(tail) = bytes.get(start..) {
+        pack_trigram_words_into(tail, &mut words);
     }
     words_to_uvec4_pair(words)
 }
@@ -107,8 +112,10 @@ pub fn clause_mask_256(terms: &[&[u8]]) -> [UVec4; 2] {
 /// required by `clause_mask`.
 #[inline]
 pub fn bloom_contains_256(doc: [UVec4; 2], clause_mask: [UVec4; 2]) -> bool {
-    let miss0 = clause_mask[0] ^ (doc[0] & clause_mask[0]);
-    let miss1 = clause_mask[1] ^ (doc[1] & clause_mask[1]);
+    let [d0, d1] = doc;
+    let [m0, m1] = clause_mask;
+    let miss0 = m0 ^ (d0 & m0);
+    let miss1 = m1 ^ (d1 & m1);
     let miss = miss0 | miss1;
     ((miss.x | miss.y) | (miss.z | miss.w)) == 0
 }

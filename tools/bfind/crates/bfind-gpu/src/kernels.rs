@@ -32,12 +32,12 @@ pub const BM25_LEN_NORM_EPS: f32 = 1e-6;
 #[inline]
 pub const fn pack_embedding_64(v: &[f32; COSINE_DIMS]) -> [Vec4; COSINE_LANES] {
     let mut out = [Vec4::splat(0.0); COSINE_LANES];
-    let mut i = 0usize;
-    // The input array has exactly four components for each output lane.
-    while i < COSINE_LANES {
-        let b = i * 4;
-        out[i] = vec4(v[b], v[b + 1], v[b + 2], v[b + 3]);
-        i += 1;
+    let mut components: &[f32] = v;
+    let mut lanes: &mut [Vec4] = &mut out;
+    while let ([x, y, z, w, rest @ ..], [lane, tail @ ..]) = (components, lanes) {
+        *lane = vec4(*x, *y, *z, *w);
+        components = rest;
+        lanes = tail;
     }
     out
 }

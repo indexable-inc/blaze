@@ -29,7 +29,7 @@ pub fn checkout<A: Allocator>(raw: Option<&str>, alloc: A) -> Result<Checkout, P
     if raw.starts_with('/') {
         return Err(refused(PathWhy::Rooted));
     }
-    let mut canonical = String::with_capacity_in(raw.len(), alloc);
+    let mut canonical = String::new_in(alloc);
     for part in raw.split('/').filter(|part| !part.is_empty() && *part != ".") {
         if !canonical.is_empty() {
             canonical.push('/');
@@ -124,7 +124,9 @@ pub fn walk_confined<E>(
                     .map_err(|_| Limit("checkout walk exhausted its frame"))?;
             }
         }
-        pending.as_mut_slice()[below..].reverse();
+        pending.as_mut_slice().get_mut(below..)
+            .ok_or(Limit("checkout walk lost pending folders"))?
+            .reverse();
         let Some(next) = pending.pop() else { return Ok(()) };
         current = next;
     }

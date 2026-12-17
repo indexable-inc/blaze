@@ -313,12 +313,11 @@ fn decode_query_cursor<'a, A: Allocator + Clone>(
     // onto each RRF branch so mandatory exclusions and filters apply identically across all branches.
     if !branches.is_empty() && !clauses.is_empty() {
         for branch in branches.as_mut_slice().iter_mut() {
-            let mut combined = OwnVec::new_in(alloc);
-            let _ = combined.try_reserve(1 + clauses.len());
+            let mut combined = OwnVec::with_capacity_in(1 + clauses.len().min(4096), alloc);
             let orig = core::mem::replace(&mut branch.expr, QueryExpr::And(OwnVec::new_in(alloc)));
-            let _ = combined.try_push(orig);
+            combined.push(orig);
             for clause in clauses.iter() {
-                let _ = combined.try_push(clause.clone_in(alloc));
+                combined.push(clause.clone_in(alloc));
             }
             branch.expr = QueryExpr::and(combined, alloc);
         }
@@ -651,10 +650,26 @@ fn decode_boost_weights<'a, A: Allocator + Clone>(
 fn decode_positive_f32<'a, A: Allocator + Clone>(
     cursor: &Cursor<'_, '_, A>,
 ) -> Result<f32, LocalErr<'a, A>> {
-    let val = cursor.f64_or_int()?;
-    let f = val as f32;
-    if !f.is_finite() || f <= 0.0 {
-        return Err(LocalErr::Shape(cursor.error(Shape::OutOfRange { ty: "positive finite f32" })));
+    positive_f32(cursor.f64_or_int()?).ok_or_else(|| {
+        LocalErr::Shape(cursor.error(Shape::OutOfRange { ty: "positive finite f32" }))
+    })
+}
+
+/// Round to nearest, ties to even, including subnormals at the bottom of the range.
+fn positive_f32(value: f64) -> Option<f32> {
+    let bits = value.to_bits();
+    let exponent = u32::try_from(bits >> 52).ok()?;
+    // Biased exponents for 2^-150 (half the least subnormal) through 2^127.
+    // The sign bit also excludes negative inputs here.
+    if !(873..=1150).contains(&exponent) {
+        return None;
     }
-    Ok(f)
+    let significand = (bits & ((1 << 52) - 1)) | (1 << 52);
+    let shift = 29 + 897_u32.saturating_sub(exponent);
+    let half = 1_u64 << (shift - 1);
+    let odd = (significand >> shift) & 1;
+    let rounded = (significand + (half - 1) + odd) >> shift;
+    let base = exponent.saturating_sub(897) << 23;
+    let f = f32::from_bits(base + u32::try_from(rounded).ok()?);
+    (f.is_finite() && f > 0.0).then_some(f)
 }

@@ -199,7 +199,8 @@ pub fn format_signal_ack<'a>(
                 insert_u64(&mut root, "dwell_ms", u64::from(ms), alloc);
             }
             insert_text(&mut root, "ledger_path", meta.ledger_path, alloc);
-            insert_u64(&mut root, "total_events", meta.total_events as u64, alloc);
+            let events = u64::try_from(meta.total_events).unwrap_or(u64::MAX);
+            insert_u64(&mut root, "total_events", events, alloc);
             let val = Value::Map(root);
             let mut out = OwnString::new_in(alloc);
             if format == OutputFormat::Tab {

@@ -330,7 +330,7 @@ pub fn parse_store_usage_json_to_table(
     for c in col_names {
         columns.push(CompactString::from_str(c));
     }
-    let mut rows = CompactVec::with_capacity(checked.len());
+    let mut rows = CompactVec::new();
     for &(path, kind, bytes, human, pct, records, reclaimable) in checked.iter() {
         let mut row = CompactVec::with_capacity(col_names.len());
         row.push(CellValue::Text(CompactString::from_str(path)));
@@ -553,7 +553,7 @@ pub mod pkg_selector {
                     add_member(full, &mut work_left)?;
                 }
             }
-            let mut out = Vec::with_capacity(dirs.0.len());
+            let mut out = Vec::with_capacity(dirs.0.len().min(MAX_WORKSPACE_MEMBERS));
             while let Some(dir) = dirs.0.pop_first() {
                 out.push(dir.dismiss().0);
             }

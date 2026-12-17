@@ -803,8 +803,14 @@ fn run_index_only(
         return ExitCode::FAILURE;
     }
     let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let size_mib = stats.index_bytes as f64 / (1024.0 * 1024.0);
-    let read_mib = stats.bytes_read as f64 / (1024.0 * 1024.0);
+    fn mib(bytes: u64) -> f64 {
+        let [a, b, c, d, e, f, g, h] = bytes.to_le_bytes();
+        let lo = u32::from_le_bytes([a, b, c, d]);
+        let hi = u32::from_le_bytes([e, f, g, h]);
+        f64::from(hi) * 4096.0 + f64::from(lo) / 1_048_576.0
+    }
+    let size_mib = mib(u64::try_from(stats.index_bytes).unwrap_or(u64::MAX));
+    let read_mib = mib(stats.bytes_read);
     let mut out = io::stdout().lock();
     let summary = writeln!(
         out,
@@ -991,7 +997,7 @@ fn run_multi_branch_search(
     };
 
     let mut branch_outcomes: Vec<(f32, bfind::rank::SearchOutcome<'static>)> =
-        Vec::with_capacity(compiled.branches.len());
+        Vec::with_capacity(compiled.branches.len().min(4096));
 
     // Open & verify the index ONCE across all branches when available; never swallow verification
     // or mapping failures by silently falling back to an unindexed walk (`no-fallback`).

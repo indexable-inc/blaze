@@ -48,7 +48,7 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean profiler CLI driver over blaze-profile and blaze-tool-rt; Wave-3 H91 seam audit complete (#3924, #3948)."
+    "notes": "Clean profiler CLI driver over blaze-profile and blaze-tool-rt; Wave-3 H91 seam audit complete (#3924, #3948). H331 static production audit. No production changes needed."
   },
   "conclusions": [
     "Trace/PID validation, RPC bounds, and deterministic snapshot selection hardened in H41 (#3924).",

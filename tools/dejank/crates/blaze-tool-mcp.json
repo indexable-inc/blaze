@@ -42,13 +42,22 @@
       "files": [
         "crates/blaze-tool-mcp/src/main.rs"
       ]
+    },
+    {
+      "lane": "H331",
+      "severity": "P2",
+      "summary": "Bound argument vector reservation.",
+      "mechanism": "Limit initial capacity for CLI arguments while retaining every argument.",
+      "files": [
+        "crates/blaze-tool-mcp/src/main.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Thin stdio MCP driver over sans-IO blaze-mcp and blaze-tool-repl; Batch-2 BrandedAlloc::scope migration and Wave-3 H91 seam audit complete (#3924, #3948)."
+    "notes": "Thin stdio MCP driver over sans-IO blaze-mcp and blaze-tool-repl; Batch-2 BrandedAlloc::scope migration and Wave-3 H91 seam audit complete (#3924, #3948). H331 static production audit. Bound argument vector reservation."
   },
   "conclusions": [
     "Zero BrandedAlloc::new or with_brand callers remain in blaze-tool-mcp (#3948).",

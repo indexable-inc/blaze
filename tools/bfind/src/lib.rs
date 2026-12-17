@@ -42,6 +42,47 @@ pub mod signals;
 pub mod simd_scan;
 pub mod tokenize;
 
+#[inline]
+fn u32_to_f32(n: u32) -> f32 {
+    let [a, b, c, d] = n.to_le_bytes();
+    f32::from(u16::from_le_bytes([c, d])) * 65_536.0 + f32::from(u16::from_le_bytes([a, b]))
+}
+
+#[inline]
+fn u64_to_f32(n: u64) -> f32 {
+    if let Ok(small) = u32::try_from(n) {
+        return u32_to_f32(small);
+    }
+    // Keep 32 significant bits and fold any discarded ones into the low bit.
+    // This preserves ties when the addition rounds to 24 significant bits.
+    let shift = 32 - n.leading_zeros();
+    let sticky = u32::from(n & ((1_u64 << shift) - 1) != 0);
+    let high = u32::try_from(n >> shift).unwrap_or(u32::MAX);
+    u32_to_f32(high | sticky) * f32::from_bits((127 + shift) << 23)
+}
+
+#[inline]
+fn usize_to_f32(n: usize) -> f32 {
+    u64_to_f32(u64::try_from(n).unwrap_or(u64::MAX))
+}
+
+/// Truncate a measurement to whole units, saturating at the u64 bounds.
+/// Negative values and NaN yield zero.
+#[inline]
+pub fn whole_units(value: f64) -> u64 {
+    if value.is_nan() || value < 1.0 {
+        return 0;
+    }
+    // Positive normal values have a 53-bit significand and exponent bias 1023.
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) - 1023;
+    if exponent >= 64 {
+        return u64::MAX;
+    }
+    let significand = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+    (significand << 11) >> (63 - exponent)
+}
+
 /// Round a byte or item count up to whole groups without overflowing.
 /// Empty input needs no groups. For nonempty input a zero group size
 /// cannot cover the input with any finite count, so saturate at `usize::MAX`.

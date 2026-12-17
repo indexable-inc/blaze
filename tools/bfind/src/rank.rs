@@ -13,6 +13,7 @@ use blaze_search::signals::{
     DEFAULT_FRECENCY_HALF_LIFE_MS, DEFAULT_NAVBOOST_HALF_LIFE_MS, SignalLedger,
 };
 
+use crate::{u32_to_f32, u64_to_f32, usize_to_f32};
 use crate::ignore::FileClass;
 use crate::query::{MAX_TERMS, Query};
 use crate::signals::doc_id_for_rel_path;
@@ -117,7 +118,7 @@ impl PathMatchSummary {
             if bm.kind > self.best_basename_kind {
                 self.best_basename_kind = bm.kind;
             }
-            if (term.clause_id as usize) < 64 {
+            if term.clause_id < 64 {
                 self.basename_clause_mask |= 1u64 << term.clause_id;
             }
         }
@@ -134,7 +135,7 @@ impl PathMatchSummary {
             if overall.kind > self.best_path_kind {
                 self.best_path_kind = overall.kind;
             }
-            if (term.clause_id as usize) < 64 {
+            if term.clause_id < 64 {
                 self.path_clause_mask |= 1u64 << term.clause_id;
             }
             if overall.kind >= MatchKind::ExactToken {
@@ -326,14 +327,14 @@ fn match_segment_cross_script(seg: &str, stem: &str, needle: &str, is_cjk: bool)
                 best = TokenMatch { kind: MatchKind::ExactToken, coverage: 1.0 };
             }
         } else if tok.len() > needle.len() && tok.starts_with(needle) {
-            let cov = (needle.len() as f32 / tok.len() as f32).clamp(0.1, 1.0);
+            let cov = (usize_to_f32(needle.len()) / usize_to_f32(tok.len())).clamp(0.1, 1.0);
             if best.kind < MatchKind::PrefixToken
                 || (best.kind == MatchKind::PrefixToken && cov > best.coverage)
             {
                 best = TokenMatch { kind: MatchKind::PrefixToken, coverage: cov };
             }
         } else if tok.len() > needle.len() && tok.contains(needle) {
-            let cov = (needle.len() as f32 / tok.len() as f32).clamp(0.1, 1.0);
+            let cov = (usize_to_f32(needle.len()) / usize_to_f32(tok.len())).clamp(0.1, 1.0);
             if best.kind < MatchKind::Substring
                 || (best.kind == MatchKind::Substring && cov > best.coverage)
             {
@@ -575,9 +576,9 @@ pub fn rank_and_diversify_with_signals<'a>(
     cfg: RankConfig,
     alloc: SharedAlloc<'a>,
 ) -> SearchOutcome<'a> {
-    let total_docs = (stats.total_files_scanned.saturating_add(stats.total_dirs_scanned)).max(1) as f32;
+    let total_docs = u64_to_f32(stats.total_files_scanned.saturating_add(stats.total_dirs_scanned).max(1));
     let avg_dl = if stats.total_files_read > 0 {
-        (stats.total_doc_len_sum as f32 / stats.total_files_read as f32).max(20.0)
+        (u64_to_f32(stats.total_doc_len_sum) / u64_to_f32(stats.total_files_read)).max(20.0)
     } else {
         120.0
     };
@@ -589,13 +590,13 @@ pub fn rank_and_diversify_with_signals<'a>(
     let mut idf_exact = [1.0f32; MAX_TERMS];
     let mut idf_any = [1.0f32; MAX_TERMS];
     for (idf, &df) in idf_exact.iter_mut().zip(&stats.df_exact).take(term_count) {
-        *idf = bm25_idf(total_docs, df as f32);
+        *idf = bm25_idf(total_docs, u64_to_f32(df));
     }
     for (idf, &df) in idf_any.iter_mut().zip(&stats.df_any).take(term_count) {
-        *idf = bm25_idf(total_docs, df as f32);
+        *idf = bm25_idf(total_docs, u64_to_f32(df));
     }
 
-    let sig_clauses = query.significant_clause_count().max(1) as f32;
+    let sig_clauses = f32::from(query.significant_clause_count().max(1));
     let now_ms = if signals.now_ms > 0 {
         signals.now_ms
     } else {
@@ -605,7 +606,7 @@ pub fn rank_and_diversify_with_signals<'a>(
     let has_ledger = signals.ledger.is_some_and(|l| !l.is_empty());
 
     let mut scored = OwnVec::new_in(alloc);
-    let _ = scored.try_reserve(candidates.len());
+    let _ = scored.try_reserve(candidates.len().min(4096));
 
     for cand in candidates.into_iter() {
         let mut score_res =
@@ -669,7 +670,7 @@ pub fn rank_and_diversify_with_signals<'a>(
             total: prelim_total,
         };
 
-        let _ = scored.try_push(RankedHit {
+        scored.push(RankedHit {
             kind: cand.kind,
             rel_path: cand.rel_path,
             project_bucket,
@@ -716,7 +717,7 @@ pub fn fuse_branches_rrf<'a>(
     for (branch_weight, outcome) in branch_results.iter() {
         let w = if branch_weight.is_finite() && *branch_weight > 0.0 { *branch_weight } else { 1.0 };
         for (rank_zero, hit) in outcome.all_ranked.iter().enumerate() {
-            let rank_one = (rank_zero + 1) as f32;
+            let rank_one = usize_to_f32(rank_zero + 1);
             let rrf_contrib = (w / (k + rank_one)) * RRF_SCALE;
 
             let mut key = OwnString::new_in(alloc);
@@ -1121,6 +1122,7 @@ fn diversify_ranked_hits<'a>(
         b.omitted_count
             .cmp(&a.omitted_count)
             .then_with(|| a.label.as_bytes().cmp(b.label.as_bytes()))
+            .then_with(|| (a.kind == ClusterKind::Project).cmp(&(b.kind == ClusterKind::Project)))
     });
 
     SearchOutcome {
@@ -1170,7 +1172,7 @@ fn score_one(
         // Compute average IDF of matched path terms (exact hits use high `idf_exact`,
         // prefix hits use lower `idf_any`!).
         let mut idf_sum = 0.0f32;
-        let mut idf_cnt = 0u32;
+        let mut idf_cnt = 0u16;
         for (i, (&exact, &any)) in idf_exact.iter().zip(idf_any).take(term_count).enumerate() {
             let bit = 1u64 << i;
             if (pm.exact_term_mask & bit) != 0 {
@@ -1181,7 +1183,7 @@ fn score_one(
                 idf_cnt += 1;
             }
         }
-        let mean_idf = if idf_cnt > 0 { (idf_sum / idf_cnt as f32).max(0.8) } else { 1.0 };
+        let mean_idf = if idf_cnt > 0 { (idf_sum / f32::from(idf_cnt)).max(0.8) } else { 1.0 };
 
         // Basename matches strongly dominate deep parent-only path matches.
         let bh = query.hints.boost;
@@ -1189,7 +1191,7 @@ fn score_one(
         // Multi-term / multi-alternative reinforcement in the same basename (e.g. `insta-story`
         // matching BOTH `insta` and `story` in `insta|story|stories`!).
         let multi_term_bonus = if pm.distinct_basename_terms >= 2 {
-            1.0 + 0.65 * (pm.distinct_basename_terms - 1) as f32
+            1.0 + 0.65 * f32::from(pm.distinct_basename_terms - 1)
         } else {
             1.0
         };
@@ -1198,18 +1200,18 @@ fn score_one(
         // Directory & shallow project prioritization (Andrew's #1 insight!).
         if cand.kind == EntryKind::Dir {
             // Shallow directories (depth 1-3) get a major boost; project roots get an extra 1.65x!
-            let depth_factor = 1.0 / (1.0 + 0.28 * (cand.depth.saturating_sub(1) as f32));
+            let depth_factor = 1.0 / (1.0 + 0.28 * f32::from(cand.depth.saturating_sub(1)));
             let root_boost = if cand.is_project_root { 1.65 } else { 1.0 };
             path_score *= 2.1 * depth_factor * root_boost * bh.dir;
         } else {
             // Files at shallower depth get a gentle tie-breaking boost.
-            let depth_factor = 1.0 / (1.0 + 0.08 * (cand.depth.saturating_sub(1) as f32));
+            let depth_factor = 1.0 / (1.0 + 0.08 * f32::from(cand.depth.saturating_sub(1)));
             path_score *= depth_factor;
         }
 
         if pm.phrase_hits > 0 {
             tags.has_phrase = true;
-            path_score += 25.0 * (pm.phrase_hits as f32) * bh.phrase;
+            path_score += 25.0 * u32_to_f32(pm.phrase_hits) * bh.phrase;
         }
     }
 
@@ -1222,7 +1224,7 @@ fn score_one(
         combined_clause_mask |= c.matched_clause_mask;
         let k1 = 1.2f32;
         let b = 0.75f32;
-        let dl_norm = 1.0 - b + b * (c.doc_len_approx as f32 / avg_dl);
+        let dl_norm = 1.0 - b + b * (u32_to_f32(c.doc_len_approx) / avg_dl);
 
         for ((hits, term), (&exact, &any)) in c.term_hits.iter()
             .zip(query.terms.iter())
@@ -1245,17 +1247,18 @@ fn score_one(
 
         // Line-level multi-term proximity boost (e.g. "Post an Instagram story" all on line 1!).
         if c.best_line_clauses >= 2 {
-            let prox = 1.0 + 0.85 * (c.best_line_clauses - 1) as f32;
+            let prox = 1.0 + 0.85 * f32::from(c.best_line_clauses - 1);
             content_score *= prox;
         }
         // Quoted phrase boost.
         if c.phrase_hits > 0 {
             tags.has_phrase = true;
-            content_score += 25.0 * (c.phrase_hits as f32) * query.hints.boost.phrase;
+            content_score += 25.0 * u32_to_f32(c.phrase_hits) * query.hints.boost.phrase;
         }
         // Early-in-file boost (title / header / docstring in first 20 lines!).
         if c.earliest_line <= 20 {
-            let early = 1.0 + 0.35 * (1.0 - (c.earliest_line.saturating_sub(1) as f32 / 20.0));
+            let offset = u32_to_f32(c.earliest_line.saturating_sub(1));
+            let early = 1.0 + 0.35 * (1.0 - offset / 20.0);
             content_score *= early;
         }
         content_score *= query.hints.boost.content;
@@ -1288,14 +1291,14 @@ fn score_one(
     // Count how many significant (non-stopword) query clauses were satisfied across path + content.
     let mut sig_matched_mask = 0u64;
     for t in query.terms.iter().take(term_count) {
-        if !t.is_stopword && (t.clause_id as usize) < 64 {
+        if !t.is_stopword && t.clause_id < 64 {
             let bit = 1u64 << t.clause_id;
             if (combined_clause_mask & bit) != 0 {
                 sig_matched_mask |= bit;
             }
         }
     }
-    let matched_sig = sig_matched_mask.count_ones() as f32;
+    let matched_sig = u32_to_f32(sig_matched_mask.count_ones());
     let coverage = (matched_sig / sig_clauses).clamp(0.0, 1.0);
     if sig_clauses > 1.0 {
         // Quadratic quorum boost: matching 3/3 terms gives 5.0x vs 1/3 giving 1.44x!
@@ -1307,7 +1310,7 @@ fn score_one(
         total *= cand.file_class.rank_prior();
     }
     if now_secs > 0 && cand.mtime_secs > 0 && now_secs >= cand.mtime_secs {
-        let age_days = (now_secs - cand.mtime_secs) as f32 / 86_400.0;
+        let age_days = u64_to_f32(now_secs - cand.mtime_secs) / 86_400.0;
         let recency = 1.0 + (0.15 * query.hints.boost.recency) / (1.0 + age_days / 30.0);
         total *= recency;
     }
@@ -1341,14 +1344,15 @@ pub fn ln_f32(x: f32) -> f32 {
     } else {
         (x.to_bits(), 127)
     };
-    let exp = ((bits >> 23) & 0xff) as i32 - bias;
+    let [exponent, ..] = (bits >> 23).to_le_bytes();
+    let exp = i16::from(exponent) - bias;
     // Normalize mantissa m into [1.0, 2.0).
     let m = f32::from_bits((bits & 0x007f_ffff) | (127 << 23));
     // Transform t = (m - 1) / (m + 1) in [0, 1/3) so ln(m) = 2 * (t + t^3/3 + t^5/5 + t^7/7).
     let t = (m - 1.0) / (m + 1.0);
     let t2 = t * t;
     let poly = t * (2.0 + t2 * (2.0 / 3.0 + t2 * (2.0 / 5.0 + t2 * (2.0 / 7.0))));
-    (exp as f32) * core::f32::consts::LN_2 + poly
+    f32::from(exp) * core::f32::consts::LN_2 + poly
 }
 
 fn increment_map<'a>(

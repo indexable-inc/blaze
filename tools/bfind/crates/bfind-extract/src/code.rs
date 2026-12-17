@@ -269,9 +269,9 @@ impl<'src> Lexer<'src> {
 
     fn consume_rest_of_line(&mut self) -> &'src [u8] {
         self.peeked = None;
-        match memchr(b'\n', self.rest) {
-            Some(pos) => {
-                let (line, tail) = self.rest.split_at(pos);
+        let rest = self.rest;
+        match memchr(b'\n', rest).and_then(|pos| rest.split_at_checked(pos)) {
+            Some((line, tail)) => {
                 self.rest = tail.strip_prefix(b"\n").unwrap_or(tail);
                 self.line_no = self.line_no.saturating_add(1);
                 self.at_line_start = true;
@@ -293,13 +293,13 @@ impl<'src> Lexer<'src> {
     fn skip_block_comment(&mut self, nested: bool) {
         let mut depth: usize = 1;
         while !self.rest.is_empty() && depth > 0 {
-            let next_pos = memchr2(b'*', b'/', self.rest);
-            let Some(pos) = next_pos else {
+            let rest = self.rest;
+            let marker = memchr2(b'*', b'/', rest);
+            let Some((skipped, tail)) = marker.and_then(|pos| rest.split_at_checked(pos)) else {
                 self.bump_newlines(self.rest);
                 self.rest = b"";
                 return;
             };
-            let (skipped, tail) = self.rest.split_at(pos);
             self.bump_newlines(skipped);
             if let Some(after) = tail.strip_prefix(b"*/") {
                 depth = depth.saturating_sub(1);
@@ -371,12 +371,13 @@ impl<'src> Lexer<'src> {
         let mut cur = self.rest;
         let mut scanned: usize = 0;
         while !cur.is_empty() {
-            let Some(pos) = memmem::find(cur, delim) else {
+            let marker = memmem::find(cur, delim);
+            let Some((before, tail)) = marker.and_then(|pos| cur.split_at_checked(pos)) else {
                 self.bump_newlines(cur);
                 self.rest = b"";
                 return start;
             };
-            let (before, tail) = cur.split_at(pos);
+            let pos = before.len();
             // Count consecutive trailing backslashes right before delimiter.
             let backslashes = before.iter().rev().take_while(|&&b| b == b'\\').count();
             self.bump_newlines(before);
@@ -413,7 +414,7 @@ impl<'src> Lexer<'src> {
                 self.rest = b"";
                 return Some(content_start);
             };
-            let (before, tail) = cur.split_at(pos);
+            let (before, tail) = cur.split_at_checked(pos)?;
             self.bump_newlines(before);
             let after_quote = tail.strip_prefix(b"\"").unwrap_or(b"");
             let trailing_hashes = after_quote.iter().take(hashes).filter(|&&b| b == b'#').count();
@@ -608,7 +609,7 @@ impl<'src> Lexer<'src> {
                         .iter()
                         .take_while(|&&ch| is_ident_continue(ch, self.lang))
                         .count();
-                    let (ident, after) = self.rest.split_at(len);
+                    let (ident, after) = self.rest.split_at_checked(len)?;
                     self.rest = after;
                     return Some(Token {
                         kind: TokenKind::Ident(ident),

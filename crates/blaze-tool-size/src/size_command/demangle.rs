@@ -284,13 +284,13 @@ fn punycode(name: &str, out: &mut String) -> Option<()> using alloc: Alloc<'_> {
         n = n.checked_add(index / count)?;
         index %= count;
         let Ok(at) = usize::try_from(index) else { return None };
-        // The remainder is at most len, and the full-buffer check left one slot.
-        chars.copy_within(at..len, at + 1);
         let ch = char::from_u32(n)?;
         if ch.is_control() {
             return None;
         }
-        *chars.get_mut(at)? = ch;
+        let insertion = chars.get_mut(at..=len)?;
+        *insertion.last_mut()? = ch;
+        insertion.rotate_right(1);
         len += 1;
         index += 1;
     }
@@ -301,15 +301,15 @@ fn punycode(name: &str, out: &mut String) -> Option<()> using alloc: Alloc<'_> {
 }
 
 fn adapt(delta: u32, count: u32, first: bool) -> u32 {
-    // The widened arithmetic covers the intermediate addition for any u32.
-    let mut delta = u64::from(delta) / if first { 700 } else { 2 };
-    delta += delta / u64::from(count);
+    // At most half of u32::MAX before adding at most another half (count >= 1).
+    let mut delta = delta / if first { 700 } else { 2 };
+    delta += delta / count;
     let mut k = 0;
     while delta > 455 {
         delta /= 35;
         k += 36;
     }
-    k + (36 * delta / (delta + 38)) as u32
+    k + 36 * delta / (delta + 38)
 }
 
 #[cfg(test)]

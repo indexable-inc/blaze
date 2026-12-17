@@ -1129,8 +1129,8 @@ fn run_os(
             if embedded.is_some_and(|h| !h.blaze_version.is_empty() && h.blaze_version != version) {
                 return Err(CliError::Usage("embedded home requires a different Blaze version"));
             }
-            let vars = embedded.map_or(&[][..], |h| h.vars.as_slice());
-            let home_packages = embedded.map_or(&[][..], |h| h.packages.as_slice());
+            let vars = embedded.map_or_else(Default::default, |h| h.vars.as_slice());
+            let home_packages = embedded.map_or_else(Default::default, |h| h.packages.as_slice());
             let packages = with alloc = arena.alloc() {
                 let mut rows = Scratch::new();
                 for &pkg in spec.packages.as_slice().iter().chain(home_packages) {
