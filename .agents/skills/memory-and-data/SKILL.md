@@ -1,38 +1,34 @@
 ---
 name: memory-and-data
-description: "How blaze holds memory and keeps what it computes: no allocation where none is needed, and one canonical 0-byte-stored-allocator container per family (`Vec<T>`, `String`, `Soa<C>`, `Map<K, V>`, `Set<K>`, `Buckets`, `Lists`, `BitCol`, `Box<T>`) taking `using alloc: Alloc<'_>` (via `Provide<Alloc<'_>>`) on growing methods, paired with `region tmp = Arena::new();` / `T in r` and automatic `DropWith<Alloc<'_>>` (0-instruction elision for `BumpAlloc` when `!needs_drop::<T>()`); never add new `Unmanaged*`, `Frame*`, `A*`/`B*`, or `<..., A: Allocator>` container duplicates (migrate existing ones toward unified `using alloc` types and delete duplicates); `Soa` + `BrandedIdx`, `Buckets`, `Lists`, `BitCol`/`SmallTagCol`, `packed_flags!`, and `archetypal!` for parallel columns/partitions/flags; footprint as the one measure reported and the kernel's limit as the one ceiling, with nothing admitting or throttling by memory; outputs as blaze-format records written once to the store, small ones read with pread into the task's frame and large plain arrays mapped read-only, the kernel's page cache the only cache; no state between requests that is not a record; persistence from one generic impl over `inline for`; bytes verified once per boot or fetch, never on each read; and caches keyed by code identity. Load before allocating, designing parallel arrays/SoA structs, adding a query result or anything persisted or kept between requests, touching blaze-mem, blaze-format, the store, the allocator or the memory ceiling, or caching a function's results. Finding where a build's memory went is the `debugging` skill."
+description: "Choose allocation lifetimes, cap containers, checked bstd values and deterministic storage. Load before allocating, designing parallel columns, parsing wire data, caching or persisting results, or changing blaze-mem, blaze-format, the store or memory accounting. Use debugging to locate memory costs."
 ---
 
 # Memory and durable data
 
 ## bump-allocate (rule 11)
 
-EVERY crate in blaze (compiler, runtime, tooling, shell, UI, config, parsers — not only compiler
-internals) MUST be `#![no_std]` on `bstd` and `blaze-own` with `#![deny(blaze::std_use)]`,
-`#![deny(blaze::implicit_allocator)]`, and `#![blaze::sans_io]` on every library core; only the
-thinnest OS/GPU host driver boundary touches OS APIs, and even there collections still prefer
-`bstd`/`blaze-own`. **Permanent unified container architecture
-(`docs/plan/design/using-alloc-unification.md`):** maintain **one canonical 0-byte-stored-allocator
-container per family** (`Vec<T>`, `String`, `Soa<C>`, `Map<K, V>`, `Set<K>`, `OrderMap<K, V>`,
-`OrderSet<K>`, `Buckets`, `Lists`, `BitCol`/`SmallTagCol`, `Box<T>`,
-`VecDeque<T>`/`FlatMap`/`BTreeMap`) taking **`using alloc: Alloc<'_>`** (backed by
-`Provide<Alloc<'_>>`) on growing/allocating methods, paired with **`region tmp = Arena::new();` / `T
-in r`** for lexical region binding and automatic **`DropWith<Alloc<'_>>`** teardown (**0-instruction
-drop elision** for `BumpAlloc` when `!needs_drop::<T>()`). **NEVER add new `Unmanaged*`, `Frame*`,
-`A*`/`B*`, or `<..., A: Allocator>` container duplicates** (`struct Foo<A: Allocator>`, `Vec<T, A>`,
-`String<A>`, `AVec`, `AString`, `ABox`, `BVec`, `FrameVec`, `UnmanagedVec`, `Alloc<'a>` fields) —
-migrate existing ones toward the unified `using alloc: Alloc<'_>` types and delete duplicates
-(`whole-ports`, `one-concept-one-home`), enforced structurally by `stored_alloc_adts` in
-`scripts/src/bin/ambient/sansio.rs` (`tools/ratchets/sans-io.txt`). First, don't allocate where a
-borrow, a fixed buffer or the caller's buffer does: borrow instead of `to_owned`, `clone` or
-`to_vec`; write text into the caller's sink with `blaze-text` (`Show`, `Writes::debug`, `text_in`,
-`frame_text_in`), never `core::fmt` (`format!`, `write!`, `derive(Debug)`; the `fmt` ratchet); use
-an array for a small `vec![..]`; pass an iterator on instead of `collect()`. Where an allocation is
-needed, allocate by lifetime and name the allocator/region: a collection that lives within one task
-uses the frame (`cx.frame()` / `region tmp = Arena::new();`), the request's lifetime uses the
-request's allocator, what outlives the request is a record and not heap (`outputs-are-records`), and
-no global allocator is reachable: the process heap is the `Heap` grant `main` names and passes down
-(D173; see `docs/plan/design/memory.md`). Never expose or call general `.leak()`: to freeze
+Keep library cores `#![no_std]` and `#![blaze::sans_io]` on bstd and blaze-own. Deny
+`blaze::std_use` and `blaze::implicit_allocator`. Keep OS and GPU calls in drivers.
+
+Use **one container per family**. The canonical `Vec<T>` is `blaze_own::cap::Vec<T>`
+(reexported as `bstd::cap::Vec`). It stores zero allocator bytes. Grow with
+`using alloc: Alloc<'_>` and tear down with `DropWith<Alloc<'_>>` from the same allocator.
+Keep that binding live across every exit, including `?`. Consume explicitly where automatic
+teardown is unavailable. For allocator identity across helpers,
+use `blaze_own::cap::BrandedVec<'id, T>` with the borrowed provider from `BrandedAlloc::scope`.
+An allocator brand proves no bounds. Default to checked `as_slice().get(i)` or an index
+branded for the current length (`BrandedIdx` for shared columns).
+
+**Retired at call sites** — never introduce or extend `UnmanagedVec`, `UnmanagedVecIdx`,
+`FrameVec`, `FrameVecIdx`, `RegionVec`, stored-allocator `blaze_own::Vec<T, A: Allocator>`,
+or parallel `A*`/`B*`, `Frame*` or `Unmanaged*` families. Port callers together and remove the
+old surface without a bridge. Preserve address stability where required. See the
+[container contract](../../../docs/plan/design/using-alloc-unification.md) for layout and provenance.
+
+Borrow, use a fixed buffer or pass an iterator before allocating. Write to the caller's sink
+with `blaze-text` instead of `core::fmt`. Choose storage by [lifetime](#the-model). Use
+`cx.frame()` for task scratch, the request allocator for request data and records for
+persistent results. Only `main` grants the process heap. Never expose or call general `.leak()`: to freeze
 bump-allocated storage into an arena-lifetime slice or reference, require `BumpAlloc` (`&Frame`,
 `ArenaLocal`, `&Inline`, `Bump<'a>`) and call `.into_bump_slice()`, `.into_bump_str()`,
 `Box::into_bump_ref()`, or `frame.alloc_str()` / `frame.alloc_slice_copy()`. Only intentional
@@ -45,7 +41,19 @@ keep an implied allocator says why with `#[expect(blaze::implicit_allocator, rea
 `scripts/src/bin/allocs.rs` holds each crate's `// alloc:` lines left to convert, its `expect`s and
 its lines naming `Global` to a list that only shrinks.
 
-See [docs/plan/design/using-alloc-unification.md](../../../docs/plan/design/using-alloc-unification.md).
+## Checked values at boundaries
+
+Use the [bstd safety packs 1–4](../../../docs/plan/design/using-alloc-unification.md#safety-packs-14)
+at the first unchecked input. Pass the resulting value to consumers.
+
+- `bstd::safety::{Align, FiniteF32, FiniteF64}` validate layout and numeric inputs.
+- Bound descent with `bstd::safety::Depth<MAX>` and reserve only after
+  `bstd::safety::WireSlice::checked_reserve_count` succeeds.
+- Keep absolute `bstd::safety::FileOffset` out of keys. Hash item-relative `RelSpan`.
+  Use `bstd::safety::{SliceSafeExt, IntNarrowExt}` for ranges, copies and narrowing.
+- Validate relative paths before publication. The launcher's `bootstrap_stream::SafeRelPath`
+  is local. Use `bstd::secret::SecretBytes<N>` for fixed secrets, `bstd::sync::{PublishedBool,
+  PublishedU64, PublishedUsize}` for scalar publication and `bstd::fs::Dir::publish` for atomic replacement.
 
 ## deterministic-output (rule 25)
 
@@ -82,7 +90,7 @@ it is a sign the structure it compensates for should go (`sota-first`). Live byt
 holds memory; the gap between footprint and live is memory freed but kept and is a bug to find an
 owner for, never a number to tune a threshold around.
 
-See [.agents/skills/memory-and-data/SKILL.md#the-model](../../../.agents/skills/memory-and-data/SKILL.md#the-model).
+See [the model](#the-model).
 
 ## outputs-are-records (rule 51)
 
@@ -188,18 +196,13 @@ Never pass or store bundles of three or more equal-length parallel `Vec` columns
 entity/node/block/row id, nor `K` separate same-type vectors for fixed-`K` partitions, nor
 `Vec<Vec<T>>`, nor parallel `Vec<bool>`/`Vec<u8>` flag columns. Separate parallel vectors duplicate
 `(ptr, len, cap)` headers, multiply allocator traffic and power-of-two doubling waste, and repeat
-bounds checks on every column access. Reach for the canonical 0-byte-stored-allocator `using alloc:
-Alloc<'_>` data-oriented primitives (migrating existing `Unmanaged*`/`Frame*`/`A*` duplicates toward
-them; never adding new duplicates, see `docs/plan/design/using-alloc-unification.md`): (1)
-**`Soa<C>`** (+ `soa!` + `BrandedIdx<'len>` / `with_soa_branded` / `with_soa_cols!`) — 16 B header,
+bounds checks on every column access. Use (1) **`Soa<C>`** (+ `soa!` + `BrandedIdx<'len>` / `with_soa_branded` / `with_soa_cols!`) — 16 B header,
 1 alignment-sorted slab, single length proof; (2) **`Buckets`** (`BucketCounts` / `BucketBuilder`) —
 1 contiguous backing buffer + `[u32; K]` section ends instead of `K` separate vectors; (3)
 **`Lists`** — flat CSR replacing `Vec<Vec<T>>`; (4) **`BitCol` / `SmallTagCol`** (wired into
 `BrandedBitCol`), **`bstd::packed_flags!`** for bitflags, and **`archetypal!`** for heterogeneous
 enum tables. Keep separate vectors only for genuinely different-length append logs, and wrap those
 in narrow push-only/drain-only views (`narrow-collection-views`).
-
-See [docs/plan/design/using-alloc-unification.md](../../../docs/plan/design/using-alloc-unification.md).
 
 ## The model
 

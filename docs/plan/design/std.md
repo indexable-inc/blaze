@@ -47,8 +47,10 @@ fn main(cx: &Cx, data: Dir<ReadWrite>, env: Env, api: Net, clock: Clock) -> Resu
 // charge cannot open files outside cfg, write, read other variables, dial other hosts,
 // run past its deadline, or allocate anywhere but its task's memory.
 fn charge(cx: &Cx, key: &StripeKey, api: &Net, cfg: &Dir<ReadOnly>) -> Result<(), Error> {
-    let mut body = Vec::new_in(cx.frame());                  // freed when the task ends
-    ..
+    with alloc = cx.frame() {
+        let mut body = std::cap::Vec::new();
+        ..
+    }
 }
 ```
 
@@ -87,10 +89,10 @@ on the backend (about 1 ns).
   `crates/blaze-std/src/fs/map_read.rs`) and never unmapped in the run (no TLB shootdown across
   128 cores). The page cache is the only cache: bstd keeps no buffer pool of its own (D117).
 
-**(b) Memory.** Frames stand (memory.md "Allocators by lifetime"; a bump is 2 ns, the top
-block grows in place). A table that grows while other things are allocated after it gets a
-region of its own in the frame (`Frame::table` over `RegionVec`): it never copies, leaves no
-hole and keeps stable u32 indexes. A refusal is typed (parallel.md items 6 and 7 stand;
+**(b) Memory.** Use [frame storage](memory.md) for scratch and
+[cap containers](using-alloc-unification.md) for growth. Keep checked indices across
+reallocation. A table requiring stable addresses must establish that separately.
+A refusal is typed (parallel.md items 6 and 7 stand;
 blaze-own has the `try_` forms). Data is columns with u32 indexes (blaze-own `Soa`, `Segs`;
 blaze-mem `Column`; core's `Listing`, `Names` stand). A path is a u32 id into the request's
 path table, with joined text only at the system call. No task copies a path, and no effect
@@ -192,8 +194,7 @@ learned). How it is applied:
 - **Two costs are two functions, or one whose result says which was paid**: `clone_to` and
   `copy_to`; `Published::how`; `Pushed::{Held, Wrote}`.
 - **A copy is named one** (`copy_to`, `copy_of`, `to_owned_in(alloc)`), and what does not copy
-  is `as_*` or a view. What allocates takes the allocator or returns a type that names it
-  (`Vec<T, &Frame>`, `Bytes<'a>`).
+  is `as_*` or a view. Growing operations declare `using alloc: Alloc<'_>`.
 - **All or an error is named `_all`** (`send_all`, `write_all`); what may do less returns how
   much. Nothing truncates, saturates or answers a question that was not asked: a call that
   cannot answer returns why (`Result`), or `None` only where "nothing there" is the whole
@@ -556,7 +557,7 @@ can still capture an outer `Cx` and wait through it, letting another task of the
 each slot carries an entered flag, checked in every build (not only debug: it is what makes the
 `&mut` sound under rustc); a second entry panics, failing that task.
 
-- `iter(&mut self)`, `into_iter(self)` and `take_all(&mut self) -> Vec<T, A>` read every slot
+- `iter(&mut self)`, `into_iter(self)` and `take_all(&mut self)` read every slot
   once no task can reach them: the exact total of counters after their scope joined.
 - `fold(&self, cx, init, visit, merge)` reads them while work runs: a visit per worker goes on
   that worker's pinned queue, which it runs between tasks (or while it waits, helping), so no
@@ -1135,7 +1136,7 @@ code is right on both kinds:
 
 | | unified memory (Apple silicon, integrated GPUs) | separate memory (a discrete card) |
 |---|---|---|
-| `Vec::new_in(gpu.alloc())`, `gpu.buffer(n)` | page-aligned memory both processors address | pinned host memory, with device memory behind it |
+| `gpu.buffer(n)` | page-aligned memory both processors address | pinned host memory, with device memory behind it |
 | the host writes it (`buf.host_mut()`) | writes the bytes the device will read | writes host memory and marks the range dirty |
 | `launch` | no copy | uploads the dirty ranges first |
 | the host reads a result (`buf.host(cx)`) | ready at once, no copy | a wait: downloads what the device changed |
@@ -1516,7 +1517,7 @@ parameter when records land; its cost and guarantee fields stay required.
 | `keys`, `procs`, `code`, `window`, `term`, `power`, `opener`, `automation` | every call takes `&Cx`; narrowing by typed name; `RawMode`, `Awake` linear | wait, authority, finishing | already explicit |
 | `path`, `url`, `name`, `env::VarName`, `net::HostPort` | checked constructors with a typed `Why`; `path!`/`var!`/`host!` at compile time | no lossy parse | already explicit |
 | `sort` | `sort::on(workers)`, `Serial` | which threads sort; no ambient pool | already explicit |
-| `map`, `set`, `hash` | one type per need ([Collections](#collections)); fixed seed; `KeyedMap::with_hasher_in(key, a)` for keys from outside | no per-process hasher seed; the allocator; which removal | `bstd::map::Map` named `HashMap` two ways |
+| `map`, `set`, `hash` | one type per need ([Collections](#collections)); fixed seed; `cap::Map::with_hasher(key)` for keys from outside | no per-process hasher seed; the allocator; which removal | `bstd::map::Map` named `HashMap` two ways |
 
 Left implicit, with what each waits for (none is hidden by a default a caller could have
 chosen otherwise today, and each is a row to close):
@@ -1546,49 +1547,18 @@ path, the host) and the kind. No catch-all `io::Error`, no error without its sub
 
 ## Memory is explicit
 
-There is no global heap in bstd. Every collection is made in an allocator its code was handed
-(`Vec::new_in(a)`, `HashMap::new_in(a)`, `String::new_in(a)`); `Vec::new()` does not exist. This is
-Zig's rule, and it buys what the plan needs: every byte belongs to a task or a named cache
-(section 6), `noalloc` is visible in a signature, and tests can count and fail allocations.
-
-| allocator | from | lives |
-|---|---|---|
-| `Frame` | `cx.frame()` | until the task ends; a bump pointer, freed whole |
-| `Arena` | `mem.arena("name", limit)` | until dropped; for a result that outlives its task |
-| `Cache` | `mem.cache("name", limit)` | until evicted; the one evictor may take entries back |
-
-`Mem` is a capability from `io.mem()`: it hands out named arenas and caches against the process's
-one memory budget ([memory](memory.md)). Every arena has
-a name and a limit, so "what holds the memory" always has an answer.
-
-**Running out is an outcome, not a crash.** An allocation over its limit or the budget fails the
-task with `Stopped::OutOfMemory { arena, asked }` through the same path as a panic (rule
-`panics-fail-one-job`); the process and the other tasks go on. Code that wants to handle it itself
-uses the `try_` forms (`try_push`, `try_reserve`), which return the error.
-
-No global allocator is reachable from a blaze crate: none links `alloc` (D173). The one
-`#[global_allocator]` static is the binary's foreign heap, for third-party code compiled in,
-counted by the meter as its own line.
+Use the [unified container model](using-alloc-unification.md). An empty
+`bstd::cap::Vec<T>` needs no allocation. Provide the task frame for scratch growth,
+the caller's allocator for returned storage and a record for persistent results.
+Use fallible growth to report allocation failure.
 
 ### One handle, not a type parameter
 
-The allocator is a value of one type, `Alloc<'a>` (blaze-own's `alloc_ref`), as Zig's is: one
-word, `Copy`, the address of an allocator whose first field is a header pointing at a table of
-its functions, borrowing that allocator for `'a`. `Erased::new(a).handle()` makes one of any
-allocator. A generic function is type-checked with its trait obligations at every call, compiled
-once per instantiation, and cannot be a plain function pointer or a stored task; a function over
-the handle is checked and compiled once.
-
-- A function that allocates takes `alloc: Alloc<'_>` (`Alloc<'a>` when its result holds it).
-- A type that owns collections holds them as `AVec<'a, T>`, `AString<'a>`, `ADeque`, `ABox`,
-  `ASortedMap`, `ABTreeMap`, `ASoa` (a `soa!` table is `Rows<Alloc<'a>>`) and takes the handle
-  once, in `new_in(alloc)`; a view that only borrows record bytes names no allocator at all.
-- A function or type is generic over `A: Allocator` only if it is collection library code (a
-  container over any allocator) or a measured hot loop, the measurement named in a comment
-  beside it (`examples/alloc_cost.rs` in blaze-own is the template); such a loop names `&Frame`.
-- Tests and a program's top may use `Alloc::global()`; nothing below the top names it.
-- `Alloc` is neither `Send` nor `Sync` (it may be a task's frame); a value that crosses threads
-  names a `Sync` allocator concretely, or takes a fresh handle on the other side.
+`blaze_own::Alloc<'a>` borrows an allocator. Supply it through `using alloc: Alloc<'_>`
+to growing methods and `DropWith<Alloc<'_>>` at teardown. Keep the same provider for the
+block's lifetime. A borrowed view needs no allocator.
+`Alloc` is neither `Send` nor `Sync`. To cross threads, pass a `SharedAlloc` backed by
+the same `Sync` allocator and call `SharedAlloc::local` on the receiving thread.
 
 The measurement behind the rule (blaze-own `examples/alloc_cost.rs`, release, Apple silicon,
 2026-11-15 21:45 PST, one run, this machine; handles hidden from the optimizer by `black_box`):
@@ -1607,32 +1577,14 @@ an allocator choice (bump over global) is worth ten times what the handle costs.
 
 ### Collections
 
-One type per need. Each is made with `new_in(alloc)` or `with_capacity_in(n, alloc)`; none has a
-`new()`, and none picks a hasher seed at run time. The names are the same in `bstd`, in
-`blaze-hash` and in the blaze edition's prelude (`HashMap`, not `Map`: `blaze_hash::Map` is the
-type generic over its hasher, which only the aliases below name).
+Use `bstd::cap::{Map, Set}` for lookup, `OrderMap` and `OrderSet` with deterministic
+insertion order for output, and `BTreeMap` for sorted keys. Select a keyed hash for
+untrusted input. The [container table](using-alloc-unification.md) lists the families.
+The measurements below use historical collection names.
 
-| need | type | what it is | what it costs |
-|---|---|---|---|
-| ordinary keys (ids, names, tuples, paths) | `map::HashMap<K, V, A>`, `set::HashSet<K, A>` | hashbrown on foldhash with one fixed seed | one hash, one probe; one allocation with room |
-| keys that are hashes already (a content id, a store key, a fingerprint) | `map::ByHash<K, V, A>`, `set::ByHashSet<K, A>` | the same table on the identity hasher: the key's first word places it | no hash at all |
-| values stored once, found by their content | `map::ContentMap<V, A>` (one owner); `blaze_hashcons::HashCons<T>` (shared between threads, a dense `Idx` and a handle that compares by address) | `insert(value) -> ContentId`, `get(&id) -> Option<&V>`; a `ByHash` on the BLAKE3 of the value under its type's domain | BLAKE3 once per insert, over the value; a lookup hashes nothing |
-| iteration that reaches an output, or entries named by position | `map::IndexMap<K, V, A>`, `set::IndexSet<K, A>` | entries dense in a vector in insertion order, and a table of `u32` indices; `swap_remove` (O(1), one entry moves) and `shift_remove` (O(n), order kept), no `remove` | a lookup is a hash map's plus one load; iteration is a vector's; two allocations with room |
-| sorted keys, range queries | `map::SortedMap<K, V, A>`, `set::SortedSet<K, A>` | `alloc`'s B-tree (`BTreeMap::new_in`: it takes an allocator on the pinned nightly, `allocator_ext`) | O(log n), a node per 11 entries |
-| dense ids whose slots are reused | `mem::Slab<T>` and `mem::Handle<T>` (blaze-mem) | `(index, generation)`: a stale handle is detected, not dereferenced; a `Slab` grows in place | a bounds check, one compare, one load; no hash |
-| keys an attacker may pick (names, paths and headers from outside) | `map::KeyedMap<K, V, A>`, `set::KeyedSet<K, A>` | the hash table on SipHash-1-3 under a `hash::SipKey` | SipHash per key, about 3 times foldhash on a short key |
-| shared between threads | `map::SharedMap<K, V>`, `map::SharedByHash<K, V>`, `set::SharedSet<K>` | papaya's lock-free tables; values are lent, never moved out | a read takes no lock and writes nothing shared |
-
-Decided, with the reason for each:
-
-- **A content map is two types, not one.** `ContentMap` has one owner, its allocator in the
-  type, removes, and no index. `HashCons` is shared (shards, lock-free reads), hands out a dense
-  `Idx`, never frees, and lives on the global heap. One type could not be both without paying
-  for the sharing in the single-owner case, which is the same split as `HashMap` and
-  `SharedMap`. They agree on what a value's id is (`content_of`: the type's `Domain`, then what
-  its `Content::hash_content` feeds), so a value keeps its id between them.
-- **The trust rule.** An id is trusted only where the map computed it. A value that arrives
-  with an id (from a file, a peer, a cache) goes in through `insert_claimed(id, value)`, which
+- **The trust rule.** An id is trusted only where the map computed it. For a value that arrives
+  with an id from a file, peer or cache, call `insert_claimed(id, value)` on
+  `bstd::map::ContentMap` (the `batteries` feature). The method
   hashes the value and returns `Mismatch { claimed, actual }` without storing when they differ.
   Two unequal values with one id stop the process naming the type: the type's `hash_content`
   leaves out something its `Eq` compares.
@@ -1645,15 +1597,14 @@ Decided, with the reason for each:
   allocator parameter, holds `usize` indices (twice the table), and offers `remove`, which
   hides which of the two removals a call meant. Equality here is of the order too, since the
   order is what a reader of the map sees.
-- **No sorted map of bstd's own.** `alloc`'s B-tree already takes its allocator; a second tree
-  would be a second home for one concept.
+- **Sorted keys.** `cap::BTreeMap<K, V>` delegates tree operations to `blaze_own::btree::RawBTree`.
 - **A fixed seed gives up resistance to chosen keys**, on purpose, for reproducible runs and a
   hash the compiler folds. Where the keys come from outside and the table grows with them, the
-  maker hands a key in: `KeyedMap::with_hasher_in(SipKey::random(), alloc)` for a table nothing
-  persists, or a key derived from the content (`id::index_key`) for one an image lays out, or a
-  key from `io.rng()` in code that takes capabilities. `SipKey` has no `Default`, so a keyed
-  table has no `new_in`: it cannot be made without its key. Iteration order of a keyed
-  `HashMap` differs by key; a keyed table whose order is read is `OrderMap<K, V, SipKey, A>`.
+  caller supplies a `SipKey` to `cap::Map::with_hasher(key)`. For a transient table,
+  `Io::sip_key` returns an `Option<SipKey>`. For a persisted image, derive the key from
+  its contents with `blaze_ids::index_key`. Iteration order can vary with the key. For insertion
+  order, construct a `cap::OrderMap<K, V, SipKey>` with `cap::OrderMap::with_hasher(key)`.
+  Both constructors leave allocation to growth.
 
 Proven by (`crates/blaze-hash/src/order_tests.rs`, `crates/blaze-hashcons/src/content_map.rs`):
 an ordered map equals a `Vec` of pairs under random inserts, both removals by key and by index,
@@ -1793,12 +1744,13 @@ later and worse. blaze's own crates are on `edition = "2024"` (decision D25) and
 To the front end the manifest value is two things (`edition::BlazeEdition`, the one home of
 every spelling): the Rust edition it fixes (2024, for the parser, name resolution and every
 manifest rule) and the crate attribute `#![blaze::edition = "2026.11"]` on each crate of the
-package but its build script and a proc-macro target. The attribute is the tracked input: a
+package. With `edition = "blaze-2026.11"`, the manifest loader rejects explicit build scripts
+and proc-macro targets. The attribute is the tracked input: a
 crate's key hashes its crate attributes, so no query result, record or object is shared
 between a crate with it and one without. A root file may write the attribute itself (a
 single-file program); two that disagree, or a version that is no edition's, are errors.
 
-**What changes under it, and nothing else:**
+**Selected edition defaults and entry rules**
 
 | | under the edition | built |
 |---|---|---|
@@ -1829,23 +1781,9 @@ whose call returned. The price is one system call a line, which is what Rust's l
 `println!` pays too; a program that wants fewer builds its
 text in an allocator and writes once.
 
-**Memory under the edition.** The prelude has `Vec` and `Box` (alloc's types, for
-`Vec::new_in(cx.frame())` and `Box::new_in(v, a)`; the allocator API needs no `#![feature]`
-in the crate), bstd's `String` (made in an allocator) and `format_in!`. It has no `vec!` and
-no `format!`, and `alloc` is not nameable without `extern crate alloc`. That is not
-enforcement: `Vec::new()` is a method of the same type, and it allocates from the global
-heap. Two things refuse it. `blaze check` denies `blaze::std_use` in a crate of the edition
-(its table has the global-heap rows: `Vec::new`, `Box::new`, `String::from`, `to_string`,
-`format!`, `vec!`, the collections), naming the explicit form; built. The build's own
-refusal is the `global_alloc` effect of S2 over every function the program reaches; S5g,
-not built, so `blaze build` and `blaze run` of a program that writes `Vec::new()` succeed
-today. A dependency of a Rust edition allocates from the global heap as before and still
-works; its bytes belong to no task and no arena, so the program's accounting ("every byte
-belongs to a task or a named cache") covers the edition's own code and bstd's handed-back
-memory only, and says so, until S5g's walk either proves the reached code allocates nothing
-or the crate is on the trusted list with its heap counted as one named arena. bstd itself
-still has about 128 global allocations, each with its `// alloc:` line (effects' buffers,
-errors' messages, once-per-world tables), until S4.
+**Memory under the edition.** The prelude still exports `std::vec::Vec` as `Vec`.
+Use `std::cap::Vec::new()` for an empty capability-based vector. Growth requires the caller's capability.
+The S5g restriction concerns access to the global allocator, including through dependencies.
 
 **Errors name the rule.** A `main` of the edition with a parameter that is no root, a root
 twice or out of order is refused at `main`, naming the parameter and `entry-takes-roots`. A
@@ -1910,7 +1848,7 @@ Interface first, bottom last, so nothing waits on the runtime and every step lan
 | S5c | The OS sandbox of a program derived from what `main` hands out | a program of the edition that never opens the network cannot, checked by the sandbox |
 | S5d | bstd ships with blaze and is given to every crate of the edition as `std` is given (`attach_std`), so the manifest's `bstd` line goes; `blaze_new::BSTD_SHIPS` and `ready::EDITION_SHIPS` turn on | `blaze new` then `blaze run` prints its line on a machine with no checkout of blaze; the release's install check uses it |
 | S5e | `Out` (and standard input) as effects of the drivers, with the context's deadline | `rt::write_out` is gone from S4's ban list |
-| S5g | No global heap in the edition, at build time: the `global_alloc` effect (S2) is an error in a crate of the edition over what it reaches, old-edition dependencies proved or trusted with their heap as one named arena | a program of the edition with `Vec::new()`, `Box::new`, `format!` or `extern crate alloc` + `vec!` fails `blaze build` naming the call path and `Vec::new_in(cx.frame())`; today only `blaze check` refuses it (`blaze::std_use`) |
+| S5g | No global heap in the edition, at build time: the `global_alloc` effect (S2) is an error in a crate of the edition over what it reaches, old-edition dependencies proved or trusted with their heap as one named arena | diagnose the call path reaching the global allocator and accept capability-backed growth |
 | S5f | A build script and a proc-macro target of an edition package take capabilities (`ready::CAPABILITIES_FOR_BUILD_SCRIPTS`) | they are of the edition, not Rust 2024 |
 | S6 | C dependencies as wasm, the registry, the migration (`blaze fix --edition`, which rewrites `main`, `std::` paths the table of `blaze::std_use` covers, and the manifest) | each has its own row when S5c is met |
 
