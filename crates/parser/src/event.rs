@@ -176,7 +176,8 @@ pub(crate) fn reserve_hint<T>(buffer: &mut Vec<T>, additional: usize) {
 /// and a `Start` and a `Finish` for each of the 1.05 nodes a token, about 3.1 events, so a
 /// cold list sized at 3.25 seldom doubles. Warm, this allocates nothing.
 pub(crate) fn event_capacity(tokens: usize) -> usize {
-    tokens.saturating_mul(13).div_ceil(4)
+    let scaled = tokens.saturating_mul(13);
+    scaled / 4 + usize::from(scaled % 4 != 0)
 }
 
 pub(crate) fn lend_events(tokens: usize) -> scratch::Lent<Events> {

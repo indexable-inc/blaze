@@ -67,6 +67,20 @@
         "crates/blaze-lex/src/lexer/first.rs",
         "crates/blaze-lex/src/utf8.rs"
       ]
+    },
+    {
+      "lane": "H243",
+      "severity": "P2",
+      "summary": "Preserve scalar boundaries and vector tails",
+      "mechanism": "Use checked block borrows, exact chunks with a padded remainder and character boundary walks. Reviewed integer conversions, Unicode, memchr and reference lexer APIs. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
+      "files": [
+        "crates/blaze-lex/src/classify.rs",
+        "crates/blaze-lex/src/lexer.rs",
+        "crates/blaze-lex/src/lexer/first.rs",
+        "crates/blaze-lex/src/monoid.rs",
+        "crates/blaze-lex/src/utf8.rs",
+        "crates/blaze-lex/src/vector.rs"
+      ]
     }
   ],
   "open": [],
@@ -85,5 +99,5 @@
     "H183 production-only static review found no remaining source-reachable P0/P1 within the reviewed paths. Syntax parsed with rustfmt. Type checking and runtime validation are pending Horde integration.",
     "H215 static review only. Comment and literal scans already use iterative or bounded traversal. Compilation and runtime checks remain pending."
   ],
-  "lane": "H215"
+  "lane": "H243"
 }

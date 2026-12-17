@@ -270,11 +270,12 @@ fn first_invalid<L: Lookup<N>, const N: usize>(lookup: L, bytes: &[u8]) -> Optio
     let zero = Simd::<u8, N>::splat(0);
     let high = Simd::<u8, N>::splat(0x80);
     let mut prev = zero;
-    let (blocks, tail) = bytes.as_chunks::<64>();
+    let blocks = bytes.chunks_exact(64);
+    let tail = blocks.remainder();
     let mut padded = [0u8; 64];
     padded[..tail.len()].copy_from_slice(tail);
-    let last = if tail.is_empty() { None } else { Some(&padded) };
-    for (index, block) in blocks.iter().chain(last).enumerate() {
+    let last = if tail.is_empty() { None } else { Some(&padded[..]) };
+    for (index, block) in blocks.chain(last).enumerate() {
         let mut any = zero;
         let mut at = 0;
         while at < 64 {

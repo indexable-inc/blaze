@@ -143,8 +143,10 @@ impl Iterator for Tokens<'_> {
                 return Some(token);
             }
         }
-        let limit = start.saturating_add(u32::MAX.widen_to::<usize>()).min(self.cursor.pos);
-        let end = self.cursor.text.floor_char_boundary(limit);
+        let mut end = start.saturating_add(u32::MAX.widen_to::<usize>()).min(self.cursor.pos);
+        while !self.cursor.text.is_char_boundary(end) {
+            end -= 1;
+        }
         let len = u32::try_from(end - start).unwrap_or(u32::MAX);
         self.cursor.start = end;
         Some(Token { kind: TokenKind::Unknown, len })
@@ -831,7 +833,7 @@ impl<'a> Cursor<'a> {
         let a_byte = Simd::<u8, 16>::splat(b'a');
         let five = Simd::<u8, 16>::splat(5);
         let under = Simd::<u8, 16>::splat(b'_');
-        while let Some(chunk) = self.bytes.get(self.pos..).and_then(<[u8]>::first_chunk::<16>) {
+        while let Some(chunk) = crate::vector::block_at::<16>(self.bytes, self.pos) {
             let v = Simd::<u8, 16>::from_array(*chunk);
             let is_digit = (v - zero).simd_le(nine);
             let is_af = ((v | lower) - a_byte).simd_le(five);

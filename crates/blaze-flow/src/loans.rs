@@ -675,7 +675,7 @@ impl<A: Allocator + Copy> LocalLoanBitTable<A> {
         for loc in 0..locals {
             let cnt = csr.row(loc).len();
             // Each nonempty word accounts for at least one distinct loan slot.
-            total_words += cnt.div_ceil(64);
+            total_words += crate::bits::words_for(cnt);
             word_offsets.push(total_words);
         }
         let tw = total_words;
@@ -1249,7 +1249,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         dl_places.push(qi as u32);
                     }
                 }
-                let pw = flow.places.len().div_ceil(64);
+                let pw = crate::bits::words_for(flow.places.len());
                 let mut cur_init = Vec::with_capacity_in(pw, alloc);
                 cur_init.resize(pw, 0u64);
                 let mut init_count = Vec::with_capacity_in(dl, alloc);
@@ -2199,7 +2199,7 @@ pub(crate) fn loan_parts_validated<A: Allocator + Copy>(
                     && facts.init.drop_may_run(flow, s, flow.local_place(local));
                 let def = uses_and_def(flow, &facts.init, t, drop_live, |l| used |= l == local);
                 if used {
-                    if best.is_none_or(|(bd, bs, _)| (d, t) < (bd, bs)) {
+                    if best.map_or(true, |(bd, bs, _)| (d, t) < (bd, bs)) {
                         best = Some((d, t, local));
                     }
                     continue;

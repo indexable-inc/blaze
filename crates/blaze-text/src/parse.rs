@@ -162,7 +162,7 @@ pub(crate) fn decimal_u64(bytes: &[u8]) -> Decimal64 {
             }
         }
     }
-    while let Some(chunk) = bytes.get(i..).and_then(|tail| tail.first_chunk::<8>()) {
+    while let Some(Ok(chunk)) = bytes.get(i..i + 8).map(<&[u8; 8]>::try_from) {
         match eight_digits(chunk) {
             Some(v) => acc = acc.wrapping_mul(100_000_000).wrapping_add(v),
             None => break,

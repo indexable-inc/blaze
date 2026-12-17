@@ -305,7 +305,7 @@ pub fn read_with_verification(
     let mut previous_end = TextSize::new(0);
     for node in tree.lazies() {
         if !tree.is_lazy(node) || tree.kind(node).0 != SyntaxKind::BLOCK_EXPR as u16
-            || tree.parent(node).is_none_or(|p| tree.kind(p).0 != SyntaxKind::FN as u16)
+            || tree.parent(node).map_or(true, |p| tree.kind(p).0 != SyntaxKind::FN as u16)
         {
             return Err(wrong("lazy node is not a function body"));
         }

@@ -589,7 +589,7 @@ impl<T: Copy + 'static> Table<T> {
     #[rustc_comptime]
     fn new(capacity: usize) -> Self {
         let bytes = size_of::<T>().checked_mul(capacity).expect("debug table size overflow");
-        assert!(bytes != 0 && bytes <= isize::MAX.cast_unsigned(), "invalid debug table size");
+        assert!(bytes != 0 && bytes <= usize::from_ne_bytes(isize::MAX.to_ne_bytes()), "invalid debug table size");
         // SAFETY: the nonempty allocation fits in isize, and T supplies its alignment.
         let at = unsafe { core::intrinsics::const_allocate(bytes, align_of::<T>()).cast::<T>() };
         assert!(!at.is_null(), "debug table allocation failed");

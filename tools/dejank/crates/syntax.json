@@ -108,6 +108,22 @@
         "crates/syntax/src/tests.rs",
         "crates/syntax/src/validation.rs"
       ]
+    },
+    {
+      "lane": "H243",
+      "severity": "P2",
+      "summary": "Preserve optional tree predicates and argument state",
+      "mechanism": "Use map_or and update comma tracking only for successfully cast expressions in both tree views. Reviewed parser sinks, syntax-tree image and lazy node contracts. Kept Rust syntax fixtures intact. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
+      "files": [
+        "crates/syntax/src/ast/expr_ext.rs",
+        "crates/syntax/src/ast/node_ext.rs",
+        "crates/syntax/src/ast/prec.rs",
+        "crates/syntax/src/ast/traits.rs",
+        "crates/syntax/src/image.rs",
+        "crates/syntax/src/parsing/reparsing.rs",
+        "crates/syntax/src/view/node_ext.rs",
+        "crates/syntax/src/view/traits.rs"
+      ]
     }
   ],
   "open": [],

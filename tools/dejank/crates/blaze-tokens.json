@@ -50,6 +50,15 @@
         "crates/blaze-tokens/src/view.rs",
         "crates/blaze-tokens/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H243",
+      "severity": "P2",
+      "summary": "Preserve joined column length at word boundaries",
+      "mechanism": "Compute the quotient plus one for a partial word. Reviewed parser input and token words, surface keys and format validation. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
+      "files": [
+        "crates/blaze-tokens/src/view.rs"
+      ]
     }
   ],
   "open": [],

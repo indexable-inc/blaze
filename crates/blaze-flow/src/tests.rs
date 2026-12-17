@@ -1501,7 +1501,7 @@ fn large_flow_stress_and_equivalence() {
     // Verify drop_kind & drop_may_run match brute-force `is_prefix` check stepped from block entry on all 200 drops.
     let st = inits(&flow, Plant::None, crate::test_alloc()).expect("inits converges");
     assert_eq!(st.reached.len(), flow.blocks.len());
-    let w = flow.places.len().div_ceil(64);
+    let w = crate::bits::words_for(flow.places.len());
     let mut cur_init = std::vec![0u64; w];
     let mut cur_uninit = std::vec![0u64; w];
     for &(s, p) in &drop_stmts {
@@ -2354,7 +2354,7 @@ fn block_grain_facts_equals_statement_level_oracle() {
             return false;
         }
         let range = flow.blocks[bi];
-        let w = flow.places.len().div_ceil(64);
+        let w = crate::bits::words_for(flow.places.len());
         let mut ci = std::vec![0u64; w];
         let mut cu = std::vec![0u64; w];
         f.init.copy_block_entry(&flow, blk, &mut ci, &mut cu);

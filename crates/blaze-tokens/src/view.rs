@@ -156,7 +156,7 @@ impl<'a> Tokens<'a> {
         length(Column::Contexts, ctxs.len(), n)?;
         length(Column::OriginValues, origin_values.len(), n)?;
         length(Column::OriginTags, origin_tags.len(), n)?;
-        length(Column::Joined, joined.len(), n.div_ceil(64))?;
+        length(Column::Joined, joined.len(), n / 64 + usize::from(n % 64 != 0))?;
         if padded[n..].iter().any(|&word| word != parser::Tokens::EOF_WORD) {
             return Err(OpenError::Invalid {
                 column: Column::Words,

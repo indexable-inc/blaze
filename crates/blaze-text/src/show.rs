@@ -73,7 +73,7 @@ impl Show for str {
 /// ask `to_str` and handle the refusal.
 impl Show for blaze_own::OsStr {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        for chunk in self.utf8_chunks() {
+        for chunk in blaze_own::OsStr::utf8_chunks(self) {
             out.put_str(chunk.valid());
             if !chunk.invalid().is_empty() {
                 out.put_str("\u{FFFD}");

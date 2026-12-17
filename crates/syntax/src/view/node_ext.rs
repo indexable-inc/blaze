@@ -932,7 +932,11 @@ impl<'t> ast::ArgList<'t> {
             if into_comma(it).is_some() {
                 if core::mem::take(&mut after_arg) { None } else { Some(None) }
             } else {
-                Some(ast::Expr::cast(it.into_node()?).inspect(|_| after_arg = true))
+                let expr = ast::Expr::cast(it.into_node()?);
+                if expr.is_some() {
+                    after_arg = true;
+                }
+                Some(expr)
             }
         })
     }

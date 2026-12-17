@@ -1714,7 +1714,7 @@ fn eval_const_scalar<F: EffectFacts>(
                     let src = operand_ty(body, operand);
                     if let Some((signed, bits)) = scalar_width(facts, src) {
                         if signed {
-                            v = sign_extend(v, bits).cast_unsigned();
+                            v = u128::from_ne_bytes(sign_extend(v, bits).to_ne_bytes());
                         }
                     } else if !matches!(body.tys.get(src), Some(PortableTy::Bool | PortableTy::Char)) {
                         return Ok(None);
@@ -1791,7 +1791,7 @@ fn eval_const_scalar<F: EffectFacts>(
                                 } else {
                                     sa.checked_rem(sb)?
                                 };
-                                Some(out.cast_unsigned() & mask)
+                                Some(u128::from_ne_bytes(out.to_ne_bytes()) & mask)
                             } else {
                                 let ua = a & mask;
                                 let ub = b & mask;
@@ -1822,10 +1822,10 @@ fn eval_const_scalar<F: EffectFacts>(
 
 fn sign_extend(bits_val: u128, width: u32) -> i128 {
     if width >= 128 {
-        bits_val.cast_signed()
+        i128::from_ne_bytes(bits_val.to_ne_bytes())
     } else {
         let shift = 128 - width;
-        (bits_val << shift).cast_signed() >> shift
+        i128::from_ne_bytes((bits_val << shift).to_ne_bytes()) >> shift
     }
 }
 
@@ -1886,17 +1886,17 @@ fn eval_checked_overflow<F: EffectFacts>(
                 } else {
                     sa.checked_mul(sb)
                 };
-                Ok(Some(res.is_none_or(|v| v < min || v > max)))
+                Ok(Some(res.map_or(true, |v| v < min || v > max)))
             } else {
                 let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
                 let a = l & mask;
                 let b = r & mask;
                 let overflow = if matches!(bop, BinOp::Add) {
-                    a.checked_add(b).is_none_or(|v| v > mask)
+                    a.checked_add(b).map_or(true, |v| v > mask)
                 } else if matches!(bop, BinOp::Sub) {
                     a < b
                 } else {
-                    a.checked_mul(b).is_none_or(|v| v > mask)
+                    a.checked_mul(b).map_or(true, |v| v > mask)
                 };
                 Ok(Some(overflow))
             }

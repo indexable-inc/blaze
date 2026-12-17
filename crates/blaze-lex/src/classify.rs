@@ -355,10 +355,10 @@ pub(crate) fn select<S: Selection<K>, const K: usize>(cpu: Cpu, block: &[u8; 64]
 /// end read as 0, which is in no class.
 #[inline(always)]
 pub(crate) fn select_at<S: Selection<K>, const K: usize>(cpu: Cpu, bytes: &[u8], at: usize) -> [u64; K] {
-    let rest = bytes.get(at..).unwrap_or_default();
-    match rest.first_chunk::<64>() {
+    match crate::vector::block_at::<64>(bytes, at) {
         Some(block) => select::<S, K>(cpu, block),
         None => {
+            let rest = bytes.get(at..).unwrap_or_default();
             let mut block = [0u8; 64];
             block[..rest.len()].copy_from_slice(rest);
             select::<S, K>(cpu, &block)

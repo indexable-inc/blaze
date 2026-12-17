@@ -82,6 +82,16 @@
         "crates/syntax-tree/src/utility_types.rs",
         "crates/syntax-tree/src/view/tests.rs"
       ]
+    },
+    {
+      "lane": "H243",
+      "severity": "P2",
+      "summary": "Bound kept hash reads and round tree columns safely",
+      "mechanism": "Check kept byte length before copying little-endian hashes, use shared ID word counts and round mark positions by quotient and remainder. Reviewed text ranges, byte views, rank and frame APIs. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
+      "files": [
+        "crates/syntax-tree/src/flat.rs",
+        "crates/syntax-tree/src/flat/image.rs"
+      ]
     }
   ],
   "open": [],

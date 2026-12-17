@@ -90,17 +90,17 @@ impl DropWith<Alloc<'_>> for FlowSafetyWitness {
 impl FlowSafetyWitness {
     #[inline]
     pub fn local_words(&self) -> usize {
-        self.num_locals.div_ceil(64)
+        crate::bits::words_for(self.num_locals)
     }
 
     #[inline]
     pub fn place_words(&self) -> usize {
-        self.num_places.div_ceil(64)
+        crate::bits::words_for(self.num_places)
     }
 
     #[inline]
     pub fn loan_words(&self) -> usize {
-        self.num_loans.div_ceil(64)
+        crate::bits::words_for(self.num_loans)
     }
 
     #[inline]
@@ -750,8 +750,8 @@ pub fn verify_safety_witness<F: Allocator>(
         return Err(FlowCertError::DimensionMismatch);
     }
     let (lw_loc, lw_plc, lw_loan, lw_pt) = (
-        num_locals.div_ceil(64), num_places.div_ceil(64),
-        num_loans.div_ceil(64), num_points.div_ceil(64),
+        crate::bits::words_for(num_locals), crate::bits::words_for(num_places),
+        crate::bits::words_for(num_loans), crate::bits::words_for(num_points),
     );
     let ol_len = num_points.checked_mul(num_origins).and_then(|x| x.checked_mul(lw_loan));
     if Some(witness.uninit_bits.len()) != num_points.checked_mul(lw_plc)
@@ -1373,10 +1373,10 @@ using alloc: Alloc<'a> {
         return Err(CandidateError::Emit(EmitWitnessError::EmptyFlow));
     }
 
-    let lw_loc = num_locals.div_ceil(64);
-    let lw_plc = num_places.div_ceil(64);
-    let lw_loan = num_loans.div_ceil(64);
-    let lw_pt = num_points.div_ceil(64);
+    let lw_loc = crate::bits::words_for(num_locals);
+    let lw_plc = crate::bits::words_for(num_places);
+    let lw_loan = crate::bits::words_for(num_loans);
+    let lw_pt = crate::bits::words_for(num_points);
 
     flow.validate().map_err(|_| CandidateError::Emit(EmitWitnessError::UnsafeFlow))?;
     let max_words = (isize::MAX as usize) / core::mem::size_of::<u64>();

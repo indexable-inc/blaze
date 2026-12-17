@@ -4300,7 +4300,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             let binds = part.iter().any(|s| !matches!(s, SigSlot::Late(None)));
             if let (Some(p), true) = (place, binds) {
                 let s = self.info(p);
-                if !s.exact || to_usize(s.len) != n || s.start.checked_add(s.len).is_none_or(|end| to_usize(end) > self.origs.len()) {
+                if !s.exact || to_usize(s.len) != n || s.start.checked_add(s.len).map_or(true, |end| to_usize(end) > self.origs.len()) {
                     return self.refuse(Form::ClosureCallUnaligned { arg: to_u32(i) }, e);
                 }
                 for (j, &slot) in part.iter().enumerate() {

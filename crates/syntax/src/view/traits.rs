@@ -147,7 +147,7 @@ pub fn block_may_start_with_inner_attr(block: &str, inner_docs: bool) -> bool {
                 None => return true,
             }
         } else {
-            return rest.chars().next().is_none_or(|c| c == '#' || !c.is_ascii());
+            return rest.chars().next().map_or(true, |c| c == '#' || !c.is_ascii());
         }
     }
 }

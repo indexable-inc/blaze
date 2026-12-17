@@ -217,7 +217,7 @@ const fn window2(bytes: &[u8]) -> (u64, u64) {
 #[inline(always)]
 fn window2_in(text: &[u8], start: usize, len: usize) -> Option<(u64, u64)> {
     let tail = text.get(start..)?;
-    match tail.first_chunk::<16>() {
+    match crate::byte_prefix::<16>(tail) {
         Some(sixteen) => {
             let raw = u128::from_le_bytes(*sixteen);
             let (mask_lo, mask_hi) = WINDOW2_MASKS[len];
@@ -343,7 +343,7 @@ const fn pair(bytes: &[u8], at: usize) -> u64 {
 /// has 8 bytes at `start`.
 #[inline(always)]
 fn window_in(text: &[u8], start: usize, len: usize) -> u64 {
-    match text.get(start..).and_then(<[u8]>::first_chunk::<8>) {
+    match text.get(start..).and_then(crate::byte_prefix::<8>) {
         Some(eight) => u64::from_le_bytes(*eight) & (u64::MAX >> (64 - 8 * len)),
         None => window(&text[start..start + len]),
     }

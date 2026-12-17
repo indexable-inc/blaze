@@ -322,7 +322,7 @@ impl<'a> LexedStr<'a> {
             names.push(blaze_phf::name_hash(name.as_bytes()));
         }
         let at = self.tokens.len();
-        if at.is_multiple_of(CHECKPOINT) {
+        if at % CHECKPOINT == 0 {
             // lex_with bounds the source. An oversized error has only checkpoint zero.
             self.checkpoints.push(start as u32);
         }

@@ -77,6 +77,27 @@
         "crates/blaze-flow/src/suspend.rs",
         "crates/blaze-flow/src/suspend_tests.rs"
       ]
+    },
+    {
+      "lane": "H243",
+      "severity": "P2",
+      "summary": "Round bit rows without addition overflow",
+      "mechanism": "Share quotient and remainder arithmetic across flow matrices, certificates and loan propagation. Check adjacent rows and preserve absent-limit behavior. Reviewed allocator, SoA and simulator calls. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
+      "files": [
+        "crates/blaze-flow/src/bits.rs",
+        "crates/blaze-flow/src/cert.rs",
+        "crates/blaze-flow/src/flow.rs",
+        "crates/blaze-flow/src/loans.rs",
+        "crates/blaze-flow/src/loans/components.rs",
+        "crates/blaze-flow/src/loans/filter.rs",
+        "crates/blaze-flow/src/loans/points.rs",
+        "crates/blaze-flow/src/loans/solver.rs",
+        "crates/blaze-flow/src/moves.rs",
+        "crates/blaze-flow/src/record.rs",
+        "crates/blaze-flow/src/semiring.rs",
+        "crates/blaze-flow/src/suspend.rs",
+        "crates/blaze-flow/src/tests.rs"
+      ]
     }
   ],
   "open": [],

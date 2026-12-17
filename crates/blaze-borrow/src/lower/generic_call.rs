@@ -195,7 +195,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 let Some(&(start, len, _)) = frame.param_span.get(&ip) else {
                     return Ok(None);
                 };
-                if start.checked_add(len).is_none_or(|end| end > pos_len) {
+                if start.checked_add(len).map_or(true, |end| end > pos_len) {
                     return Ok(None);
                 }
                 let Some(abs_start) = pos_base.checked_add(start) else { return Ok(None) };
@@ -222,7 +222,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 let Some(&(start, len, act_ty)) = frame.param_span.get(&ip) else {
                     return Ok(None);
                 };
-                if start.checked_add(len).is_none_or(|end| end > pos_len) {
+                if start.checked_add(len).map_or(true, |end| end > pos_len) {
                     return Ok(None);
                 }
                 let Some(abs_start) = pos_base.checked_add(start) else { return Ok(None) };

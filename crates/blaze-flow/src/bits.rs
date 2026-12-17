@@ -11,6 +11,13 @@ use crate::flow::{Block, Flow};
 /// (`524_288 * 8 B = 4 MiB` per table).
 pub(crate) const DENSE_WORD_LIMIT: usize = 524_288;
 
+/// Number of u64 words for a row, without rounding the bit count past usize::MAX.
+#[inline]
+#[blaze::pure]
+pub(crate) const fn words_for(bits: usize) -> usize {
+    bits / 64 + (bits % 64 != 0) as usize
+}
+
 /// Slice descriptor into a sparse [`BlockBits`] slab. The slab spans all rows,
 /// so even a table with 32-bit row and column counts can need wider offsets.
 #[derive(Clone, Copy, Default)]
@@ -34,7 +41,7 @@ fn word_mask(cols: usize, words: usize, w: usize) -> u64 {
     }
 }
 
-/// Block-grained rows of bits (`flow.blocks.len()` rows of `cols` bits each, `cols.div_ceil(64)`
+/// Block-grained rows of bits (`flow.blocks.len()` rows of `cols` bits each, `words_for(cols)`
 /// words a row).
 ///
 /// Row count is derived exclusively from [`Flow::blocks`] (or zero via [`Self::empty_in`]), and
@@ -83,13 +90,13 @@ impl<A: Allocator + Copy> BlockBits<A> {
     }
 
     fn new_with_mode(rows: usize, cols: usize, ones: bool, force_sparse: bool, alloc: A) -> BlockBits<A> {
-        let words = cols.div_ceil(64);
+        let words = words_for(cols);
         let sparse = if rows == 0 || words == 0 {
             false
         } else if force_sparse {
             true
         } else {
-            rows.checked_mul(words).is_none_or(|tw| tw > DENSE_WORD_LIMIT)
+            rows.checked_mul(words).map_or(true, |tw| tw > DENSE_WORD_LIMIT)
         };
         if sparse {
             let mut spans = Vec::with_capacity_in(rows, alloc);
@@ -1207,7 +1214,7 @@ pub struct Bits<A: Allocator> {
 #[cfg(test)]
 impl<A: Allocator> Bits<A> {
     pub fn new_in(rows: usize, cols: usize, alloc: A) -> Bits<A> {
-        let words = cols.div_ceil(64);
+        let words = words_for(cols);
         let mut data = Vec::with_capacity_in(rows * words, alloc);
         data.resize(rows * words, 0);
         Bits { words, data }
@@ -1314,7 +1321,7 @@ impl<A: Allocator + Copy> BitWorklist<A> {
         loop {
             let start = bits.len();
             levels.push(start);
-            let words = count.div_ceil(64);
+            let words = words_for(count);
             bits.resize(start + words, 0u64);
             if words == 1 {
                 break;

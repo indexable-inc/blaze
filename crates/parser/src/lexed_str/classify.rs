@@ -241,7 +241,7 @@ fn fill_batch4(batch: &[u8; 256], carry: &mut (u64, u64), out: &mut [Block; RING
 )))]
 #[inline(always)]
 fn fill_batch4(batch: &[u8; 256], carry: &mut (u64, u64), out: &mut [Block; RING_BLOCKS]) {
-    for (slot, chunk) in out.iter_mut().zip(batch.as_chunks::<64>().0) {
+    for (slot, chunk) in out.iter_mut().zip(batch.chunks_exact(64).map_while(crate::byte_prefix::<64>)) {
         *slot = finish(raw_block(chunk), carry);
     }
 }
@@ -408,7 +408,7 @@ impl<'a> Classes<'a> {
             return;
         }
 
-        if let Some(batch) = remaining.first_chunk::<256>() {
+        if let Some(batch) = crate::byte_prefix::<256>(remaining) {
             fill_batch4(batch, &mut carry, &mut self.ring);
             return;
         }
@@ -422,12 +422,14 @@ impl<'a> Classes<'a> {
         mut carry: (u64, u64),
         kernel: impl Fn(&[u8; 64]) -> Raw,
     ) {
-        let (chunks, rest) = remaining.as_chunks::<64>();
-        for (slot, chunk) in self.ring.iter_mut().zip(chunks) {
+        let chunks = remaining.chunks_exact(64);
+        let count = chunks.len();
+        let rest = chunks.remainder();
+        for (slot, chunk) in self.ring.iter_mut().zip(chunks.map_while(crate::byte_prefix::<64>)) {
             *slot = finish(kernel(chunk), &mut carry);
         }
-        if chunks.len() < RING_BLOCKS {
-            self.ring[chunks.len()] = finish_tail(rest, &mut carry);
+        if count < RING_BLOCKS {
+            self.ring[count] = finish_tail(rest, &mut carry);
         }
     }
 
@@ -530,7 +532,7 @@ mod x86 {
     #[target_feature(enable = "sse2")]
     pub(super) fn raw_sse2(chunk: &[u8; 64]) -> Raw {
         let mut out = [0u64; 6];
-        for (q, quarter) in chunk.as_chunks::<16>().0.iter().enumerate() {
+        for (q, quarter) in chunk.chunks_exact(16).enumerate() {
             // SAFETY: `quarter` is 16 readable bytes, the load's width, and `loadu` has no
             // alignment requirement.
             let v = unsafe { _mm_loadu_si128(quarter.as_ptr().cast()) };
@@ -596,13 +598,13 @@ mod x86 {
             table_avx2(&NIBBLES[2]),
             table_avx2(&NIBBLES[3]),
         ];
-        let (halves, _) = chunk.as_chunks::<32>();
-        // SAFETY: `halves[0]` and `halves[1]` are 32 readable bytes each, the load's width, and
+        let halves = chunk.split_at(32);
+        // SAFETY: `halves.0` and `halves.1` are 32 readable bytes each, the load's width, and
         // `loadu` has no alignment requirement.
         let (low, high) = unsafe {
             (
-                _mm256_loadu_si256(halves[0].as_ptr().cast()),
-                _mm256_loadu_si256(halves[1].as_ptr().cast()),
+                _mm256_loadu_si256(halves.0.as_ptr().cast()),
+                _mm256_loadu_si256(halves.1.as_ptr().cast()),
             )
         };
         let (lo, hi) = (half_avx2(low, &tables), half_avx2(high, &tables));
@@ -623,14 +625,14 @@ mod x86 {
             table_avx2(&NIBBLES[2]),
             table_avx2(&NIBBLES[3]),
         ];
-        for (slot, chunk) in out.iter_mut().zip(batch.as_chunks::<64>().0) {
-            let (halves, _) = chunk.as_chunks::<32>();
-            // SAFETY: `halves[0]` and `halves[1]` are 32 readable bytes each, the load's width,
+        for (slot, chunk) in out.iter_mut().zip(batch.chunks_exact(64).map_while(crate::byte_prefix::<64>)) {
+            let halves = chunk.split_at(32);
+            // SAFETY: `halves.0` and `halves.1` are 32 readable bytes each, the load's width,
             // and `loadu` has no alignment requirement.
             let (low, high) = unsafe {
                 (
-                    _mm256_loadu_si256(halves[0].as_ptr().cast()),
-                    _mm256_loadu_si256(halves[1].as_ptr().cast()),
+                    _mm256_loadu_si256(halves.0.as_ptr().cast()),
+                    _mm256_loadu_si256(halves.1.as_ptr().cast()),
                 )
             };
             let (lo, hi) = (half_avx2(low, &tables), half_avx2(high, &tables));
@@ -645,13 +647,13 @@ mod x86 {
     #[cfg(any(test, all(target_feature = "avx512bw", target_feature = "avx512vbmi")))]
     #[target_feature(enable = "avx512bw,avx512vbmi")]
     pub(super) fn raw_avx512(chunk: &[u8; 64]) -> Raw {
-        let (table, _) = CLASS.as_chunks::<64>();
-        // SAFETY: `table[0]` and `table[1]` are 64 readable bytes each, the load's width, and
+        let table = CLASS.split_at(64);
+        // SAFETY: Each slice provides at least 64 readable bytes for its load.
         // `loadu` has no alignment requirement.
         let (low, high) = unsafe {
             (
-                _mm512_loadu_si512(table[0].as_ptr().cast()),
-                _mm512_loadu_si512(table[1].as_ptr().cast()),
+                _mm512_loadu_si512(table.0.as_ptr().cast()),
+                _mm512_loadu_si512(table.1.as_ptr().cast()),
             )
         };
         // SAFETY: `chunk` is 64 readable bytes, as above.
@@ -680,17 +682,17 @@ mod x86 {
         carry: &mut (u64, u64),
         out: &mut [Block; RING_BLOCKS],
     ) {
-        let (table, _) = CLASS.as_chunks::<64>();
-        // SAFETY: `table[0]` and `table[1]` are 64 readable bytes each, the load's width, and
+        let table = CLASS.split_at(64);
+        // SAFETY: Each slice provides at least 64 readable bytes for its load.
         // `loadu` has no alignment requirement.
         let (low, high) = unsafe {
             (
-                _mm512_loadu_si512(table[0].as_ptr().cast()),
-                _mm512_loadu_si512(table[1].as_ptr().cast()),
+                _mm512_loadu_si512(table.0.as_ptr().cast()),
+                _mm512_loadu_si512(table.1.as_ptr().cast()),
             )
         };
         let special = _mm512_set1_epi8(SPECIAL_BIT as i8);
-        for (slot, chunk) in out.iter_mut().zip(batch.as_chunks::<64>().0) {
+        for (slot, chunk) in out.iter_mut().zip(batch.chunks_exact(64).map_while(crate::byte_prefix::<64>)) {
             // SAFETY: `chunk` is 64 readable bytes, as above.
             let v = unsafe { _mm512_loadu_si512(chunk.as_ptr().cast()) };
             let class = _mm512_permutex2var_epi8(low, v, high);
@@ -786,14 +788,14 @@ mod arm {
         #[target_feature(enable = "neon")]
         #[inline]
         fn load() -> Self {
-            let (table, _) = TABLE.as_chunks::<64>();
+            let table = TABLE.split_at(64);
             // SAFETY: the two halves each hold 64 bytes, and the weights and shifts
             // each hold 16. NEON loads accept unaligned pointers.
             unsafe {
                 let s = vld1q_s8(SHIFTS.as_ptr());
                 Self {
-                    low: vld1q_u8_x4(table[0].as_ptr()),
-                    high: vld1q_u8_x4(table[1].as_ptr()),
+                    low: vld1q_u8_x4(table.0.as_ptr()),
+                    high: vld1q_u8_x4(table.1.as_ptr()),
                     weights: vld1q_u8(WEIGHTS.as_ptr()),
                     shifts: [s, vsubq_s8(s, vdupq_n_s8(1)), vsubq_s8(s, vdupq_n_s8(2))],
                 }
@@ -802,25 +804,22 @@ mod arm {
 
         #[target_feature(enable = "neon")]
         #[inline]
-        fn quarter(&self, bytes: &[u8; 16]) -> uint8x16_t {
-            // SAFETY: the load reads exactly the given 16 bytes with no alignment requirement.
-            unsafe {
-                let v = vld1q_u8(bytes.as_ptr());
-                // Both TBX lookups retain the default for bytes >= 128.
-                let low = vqtbx4q_u8(vdupq_n_u8(paired(SPECIAL_BIT)), self.low, v);
-                vqtbx4q_u8(low, self.high, vsubq_u8(v, vdupq_n_u8(64)))
-            }
+        fn quarter(&self, v: uint8x16_t) -> uint8x16_t {
+            // Both TBX lookups retain the default for bytes >= 128.
+            let low = vqtbx4q_u8(vdupq_n_u8(paired(SPECIAL_BIT)), self.low, v);
+            vqtbx4q_u8(low, self.high, vsubq_u8(v, vdupq_n_u8(64)))
         }
 
         #[target_feature(enable = "neon")]
         #[inline]
         fn raw(&self, chunk: &[u8; 64]) -> Raw {
-            let (q, _) = chunk.as_chunks::<16>();
+            // SAFETY: the four unaligned loads cover exactly the 64-byte argument.
+            let q = unsafe { vld1q_u8_x4(chunk.as_ptr()) };
             let class = [
-                self.quarter(&q[0]),
-                self.quarter(&q[1]),
-                self.quarter(&q[2]),
-                self.quarter(&q[3]),
+                self.quarter(q.0),
+                self.quarter(q.1),
+                self.quarter(q.2),
+                self.quarter(q.3),
             ];
             let (ident, quote) = movemask_pair(&class, self.shifts[0], self.weights);
             let (space, slash_star) = movemask_pair(&class, self.shifts[1], self.weights);
@@ -842,7 +841,7 @@ mod arm {
         out: &mut [Block; RING_BLOCKS],
     ) {
         let tables = Tables::load();
-        for (slot, chunk) in out.iter_mut().zip(batch.as_chunks::<64>().0) {
+        for (slot, chunk) in out.iter_mut().zip(batch.chunks_exact(64).map_while(crate::byte_prefix::<64>)) {
             *slot = finish(tables.raw(chunk), carry);
         }
     }
@@ -857,16 +856,11 @@ mod arm {
                 let mut bytes = [paired(!bits); 64];
                 // Also exercise an unmodified comparison result (all bits set).
                 bytes[lane] = if bits == 0xff { bits } else { paired(bits) };
-                let (q, _) = bytes.as_chunks::<16>();
                 // SAFETY: NEON is enabled and each quarter has exactly 16 readable bytes.
                 unsafe {
                     let tables = Tables::load();
-                    let class = [
-                        vld1q_u8(q[0].as_ptr()),
-                        vld1q_u8(q[1].as_ptr()),
-                        vld1q_u8(q[2].as_ptr()),
-                        vld1q_u8(q[3].as_ptr()),
-                    ];
+                    let q = vld1q_u8_x4(bytes.as_ptr());
+                    let class = [q.0, q.1, q.2, q.3];
                     for k in 0..3 {
                         let mask = |bit: usize| {
                             let one = 1u64 << lane;
@@ -925,7 +919,7 @@ mod tests {
     #[test]
     fn every_kernel_classifies_as_the_scalar_one() {
         for text in &texts() {
-            for chunk in text.as_chunks::<64>().0 {
+            for chunk in text.chunks_exact(64).map_while(crate::byte_prefix::<64>) {
                 let expected = raw_scalar(chunk);
                 for (name, kernel) in kernels() {
                     assert_eq!(kernel(chunk), expected, "{name} on {chunk:?}");

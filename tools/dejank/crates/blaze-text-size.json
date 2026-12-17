@@ -20,6 +20,13 @@
       "summary": "Audit text arithmetic and UTF-8 range contracts",
       "mechanism": "Reviewed crates/blaze-text-size/src/lib.rs. Existing checked constructors, arithmetic and UTF-8 slicing already cover invalid input. No production change was needed.",
       "files": []
+    },
+    {
+      "lane": "H243",
+      "severity": "P3",
+      "summary": "Audit UTF-8 offsets and range interfaces",
+      "mechanism": "The manifest has no workspace dependencies. Reviewed core and alloc conversions and syntax-tree range use. No source change needed. Static review against origin/main found no cross-crate signature mismatch. No compilation or tests.",
+      "files": []
     }
   ],
   "open": [],

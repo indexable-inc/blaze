@@ -61,7 +61,7 @@ impl<A: Allocator + Copy> Walk<A> {
             let row = graph.row(origin.index());
             meter.charge(1 + row.len())?;
             for &next in row {
-                if restrict_to.is_none_or(|allowed| seen[next.index()] == allowed) {
+                if restrict_to.map_or(true, |allowed| seen[next.index()] == allowed) {
                     self.seed(seen, next, generation);
                 }
             }

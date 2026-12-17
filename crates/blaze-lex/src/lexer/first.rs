@@ -260,7 +260,10 @@ impl Cursor<'_> {
         // `lead` is a character boundary (the cursor steps by whole characters) holding a byte,
         // so a character starts there.
         let Some(c) = self.char_at(lead) else {
-            self.pos = self.text.ceil_char_boundary(self.pos);
+            self.pos = self.pos.min(self.text.len());
+            while !self.text.is_char_boundary(self.pos) {
+                self.pos += 1;
+            }
             return TokenKind::Unknown;
         };
         self.pos = lead + c.len_utf8();

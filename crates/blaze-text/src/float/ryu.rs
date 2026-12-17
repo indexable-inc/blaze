@@ -93,7 +93,7 @@ fn multiple_of_pow5(v: u64, p: i32) -> bool {
 
 #[inline]
 fn multiple_of_pow2(v: u64, p: i32) -> bool {
-    v & ((1u64 << p.cast_unsigned()) - 1) == 0
+    v & ((1u64 << u32::from_ne_bytes(p.to_ne_bytes())) - 1) == 0
 }
 
 /// `floor(m * mul / 2^j)`, for `64 <= j < 192`, `m < 2^55`, `mul < 2^126`.
@@ -103,21 +103,21 @@ fn mul_shift(m: u64, mul: u128, j: i32) -> u64 {
     let hi = mul >> 64;
     let b0 = u128::from(m) * lo;
     let b2 = u128::from(m) * hi;
-    (((b0 >> 64) + b2) >> (j - 64).cast_unsigned()).truncate_to::<u64>()
+    (((b0 >> 64) + b2) >> u32::from_ne_bytes((j - 64).to_ne_bytes())).truncate_to::<u64>()
 }
 
 fn table_index(i: i32) -> usize {
-    idx(i.cast_unsigned())
+    idx(u32::from_ne_bytes(i.to_ne_bytes()))
 }
 
 /// The shortest `(digits, exponent)` with `digits * 10^exponent` reading back as the float of
 /// `ieee_mantissa` and `ieee_exponent` (its fields; not zero, not infinite or NaN), the one
 /// nearest the exact value among them, an exact tie to the larger (as `core::fmt` does).
 pub(crate) fn shortest(ieee_mantissa: u64, ieee_exponent: u32, mantissa_bits: u32, bias: i32) -> (u64, i32) {
-    let mbits = mantissa_bits.cast_signed();
+    let mbits = i32::from_ne_bytes(mantissa_bits.to_ne_bytes());
     let (e2, m2) = match ieee_exponent {
         0 => (1 - bias - mbits - 2, ieee_mantissa),
-        _ => (ieee_exponent.cast_signed() - bias - mbits - 2, (1u64 << mantissa_bits) | ieee_mantissa),
+        _ => (i32::from_ne_bytes(ieee_exponent.to_ne_bytes()) - bias - mbits - 2, (1u64 << mantissa_bits) | ieee_mantissa),
     };
     let accept_bounds = m2 & 1 == 0;
 

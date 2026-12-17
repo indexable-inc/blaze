@@ -1143,7 +1143,7 @@ impl<A: Allocator + Copy> TempStack<A> {
     }
 
     fn local(&self, i: usize) -> Local {
-        if self.insertions.last().is_none_or(|x| x.logical < i) {
+        if self.insertions.last().map_or(true, |x| x.logical < i) {
             return self.locals[i - self.insertions.len()];
         }
         let n = self.insertions.partition_point(|x| x.logical < i);
@@ -1156,7 +1156,7 @@ impl<A: Allocator + Copy> TempStack<A> {
     fn index_of(&self, local: u32) -> Option<usize> {
         let &at = self.positions.get(local as usize)?;
         if self.locals.get(at) == Some(&Local(local)) {
-            if self.insertions.last().is_none_or(|x| x.physical <= at) {
+            if self.insertions.last().map_or(true, |x| x.physical <= at) {
                 return Some(at + self.insertions.len());
             }
             return Some(at + self.insertions.partition_point(|x| x.physical <= at));
@@ -3268,7 +3268,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             return self.refuse(Form::Malformed, e);
                         };
                         let len = self.npos_d(child, e)?;
-                        if len != width || off.checked_add(len).is_none_or(|end| end > pi.len) {
+                        if len != width || off.checked_add(len).map_or(true, |end| end > pi.len) {
                             return self.refuse(Form::Malformed, e);
                         }
                         info = PInfo { start: pi.start + off, len, exact: true, ..info };
@@ -3427,7 +3427,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         };
         let lifetimes = self.adt_facts(k, e)?.lifetimes;
         self.index_child_slots(adt_ty, l, lifetimes, of.len, e)?;
-        if lifetimes > of.len || of.start.checked_add(of.len).is_none_or(|end| end as usize > self.origs.len()) {
+        if lifetimes > of.len || of.start.checked_add(of.len).map_or(true, |end| end as usize > self.origs.len()) {
             return self.refuse(unaligned, e);
         }
         let want = self.npos_d(field_ty, e)?;
@@ -3450,7 +3450,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     let Some(&(off, n)) = self.child_slots.get(&adt_ty).and_then(|row| row.get(i as usize)) else {
                         return self.refuse(unaligned, e);
                     };
-                    if off.checked_add(n).is_none_or(|end| end > of.len) {
+                    if off.checked_add(n).map_or(true, |end| end > of.len) {
                         return self.refuse(unaligned, e);
                     }
                     for j in 0..n {
@@ -3939,7 +3939,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         continue;
                     }
                     for (i, &arg) in args.iter().enumerate() {
-                        if mask.is_none_or(|need| need[i]) {
+                        if mask.map_or(true, |need| need[i]) {
                             let start = if promoted { 0 } else { off.saturating_add(offsets[i]) };
                             stack.push((arg, start));
                         }
@@ -4571,7 +4571,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     fn run(&mut self) -> Result<(), Refusal> {
         let body = self.body;
         let root = body.root;
-        if !self.ck.captures.column::<0>().is_sorted() {
+        if self.ck.captures.column::<0>().windows(2).any(|pair| pair[0] > pair[1]) {
             return self.refuse(Form::Malformed, root);
         }
         self.start_body();
@@ -5192,7 +5192,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         bound: impl Fn(usize) -> bool,
         root: ExprId,
     ) -> Result<(), Refusal> {
-        if start.checked_add(len).is_none_or(|end| end as usize > self.origs.len()) {
+        if start.checked_add(len).map_or(true, |end| end as usize > self.origs.len()) {
             return self.refuse(Form::Malformed, root);
         }
         let start = start as usize;
@@ -5566,7 +5566,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 }
                 any = true;
                 match r.selected {
-                    Selected::Impl { imp, .. } if found.is_none_or(|f| f == imp) => found = Some(imp),
+                    Selected::Impl { imp, .. } if found.map_or(true, |f| f == imp) => found = Some(imp),
                     Selected::Impl { .. } => return Err(ProjectionUnbound::RowsDisagree),
                     // FROZEN path (D190): the sources the record now names read as before they
                     // were named (`Generic`, `NotImpl`).
@@ -7639,8 +7639,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             return not_object();
         }
         // Every wrapper and predicate offset below is bounded by its enclosing slot range.
-        if s.start.checked_add(s.len).is_none_or(|end| end as usize > self.origs.len())
-            || d.start.checked_add(d.len).is_none_or(|end| end as usize > self.origs.len())
+        if s.start.checked_add(s.len).map_or(true, |end| end as usize > self.origs.len())
+            || d.start.checked_add(d.len).map_or(true, |end| end as usize > self.origs.len())
         {
             return self.refuse(Form::Malformed, e);
         }
@@ -7969,7 +7969,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
         let mut mask: Vec<bool, A> = Vec::new_in(self.alloc);
         let walked = self.outlives_slots(root, len, captures_only, &mut mask, e)?;
-        if walked != len || start.checked_add(len).is_none_or(|end| end as usize > self.origs.len()) {
+        if walked != len || start.checked_add(len).map_or(true, |end| end as usize > self.origs.len()) {
             return self.refuse(Form::Malformed, e);
         }
         for (k, &component) in mask.iter().enumerate() {
@@ -8176,7 +8176,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 return this.refuse(Form::Malformed, e);
             };
             if base.len == 0 || base_end as usize > this.origs.len() || result_end as usize > this.origs.len()
-                || index.is_some_and(|i| i.start.checked_add(i.len).is_none_or(|end| end as usize > this.origs.len()))
+                || index.is_some_and(|i| i.start.checked_add(i.len).map_or(true, |end| end as usize > this.origs.len()))
             {
                 return this.refuse(Form::Malformed, e);
             }
@@ -10110,7 +10110,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             let Ok(op_lts) = op_lts_res else { return Ok(false) };
             let At::Place(cp) = callee_val.at else { return Ok(false) };
             let pi = self.info(cp);
-            if !pi.exact || peel_skip.checked_add(op_lts).is_none_or(|end| end > pi.len) {
+            if !pi.exact || peel_skip.checked_add(op_lts).map_or(true, |end| end > pi.len) {
                 return Ok(false);
             }
             for i in 0..op_lts {
@@ -11084,7 +11084,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     }
 
     fn local_is_immutable(&self, p: PatId) -> bool {
-        self.local_writes(p).is_none_or(|w| w.assigns.is_empty() && !w.compound && !w.raw_or_out && w.borrows == 0)
+        self.local_writes(p).map_or(true, |w| w.assigns.is_empty() && !w.compound && !w.raw_or_out && w.borrows == 0)
     }
 
     /// The same eight candidate patterns are direct for written lets and ADT fields.
@@ -11153,7 +11153,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         if matches!(self.body.pats.get(p.ix()), Some(Pat::Bind { ann, .. }) if ann.by_ref == Some(Mutbl::Mut)) {
             return false;
         }
-        self.local_writes(p).is_none_or(|w| !w.compound && !w.raw_or_out && w.borrows == 0 && (w.assigns.is_empty() || !w.captured))
+        self.local_writes(p).map_or(true, |w| !w.compound && !w.raw_or_out && w.borrows == 0 && (w.assigns.is_empty() || !w.captured))
     }
 
     /// Returns the unique initializer/scrutinee expression that introduces binding `p` (via

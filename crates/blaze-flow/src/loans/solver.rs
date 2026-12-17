@@ -646,7 +646,7 @@ fn lazy_traverse_loans<A: Allocator + Copy>(
     meter: &mut Meter,
     stats: &mut LazyTraversalStats,
 ) -> Result<(BTreeSet<(Point, Loan), A>, Vec<u64, A>), Exhausted> {
-    let words = flow.loans.len().div_ceil(64);
+    let words = crate::bits::words_for(flow.loans.len());
     let mut returned = Vec::from_elem_in(0u64, words, alloc);
     let mut invalid = BTreeSet::new_in(alloc);
 

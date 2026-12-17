@@ -253,7 +253,7 @@ pub fn classify(name: &str) -> BlazeAttr {
         let Some(d) = distance_within(name.as_bytes(), k.name.as_bytes(), NEAREST_DISTANCE) else {
             continue;
         };
-        if nearest.is_none_or(|(best, _)| d < best) {
+        if nearest.map_or(true, |(best, _)| d < best) {
             nearest = Some((d, i));
         }
     }

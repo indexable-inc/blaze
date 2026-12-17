@@ -171,7 +171,7 @@ impl Iterator for Nfd<'_> {
                         let (c, after) = self.part(at)?;
                         at = after;
                         let it = combining_class(c);
-                        if it > class && higher.is_none_or(|higher| it < higher) {
+                        if it > class && higher.map_or(true, |higher| it < higher) {
                             higher = Some(it);
                         }
                     }
