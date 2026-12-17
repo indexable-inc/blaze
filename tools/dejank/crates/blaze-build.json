@@ -450,6 +450,25 @@
         "crates/blaze-build/src/vtable.rs",
         "crates/blaze-build/src/vtable/tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H425",
+      "severity": "P1",
+      "summary": "Expose synthesized AIR nominal types to checked-body lowering, layout and schema hashing.",
+      "mechanism": "Intern borrowed definitions, resolve portable fields, reject occupied keys and bind checked arena keys to the same ADTs. Reject unrecorded calls before mutating typeck and verify KeyOf source identity. Add layout, resolver, schema, allocation refusal and checked-body LIR tests. Move Shape columns to cap::Vec and reuse tier record encoding.",
+      "files": [
+        "crates/blaze-build/src/body_layout.rs",
+        "crates/blaze-build/src/comptime_type.rs",
+        "crates/blaze-build/src/comptime_type/facts.rs",
+        "crates/blaze-build/src/comptime_type/tests.rs",
+        "crates/blaze-build/src/lib.rs",
+        "crates/blaze-build/src/schema_hash.rs",
+        "crates/blaze-build/src/synthetic_item.rs",
+        "crates/blaze-build/src/tests.rs",
+        "crates/blaze-build/src/tests/comptime_body.rs",
+        "crates/blaze-build/src/vtable.rs"
+      ]
     }
   ],
   "open": [],
@@ -610,6 +629,7 @@
     "notes": "Zero open in-crate P0/P1 findings remain after H36 (#3950), H114 (#4014), H181 (#4043), H212 (#4064), and H232 (#4094). Status remains dirty solely because placement.optimal is false pending 1-PR extraction of crates/blaze-air-lower (lower_lir.rs has zero upward crate:: edges over StageBLowerCx; body_lower/** consolidated its remaining upward crate:: boundary in body_lower.rs)."
   },
   "conclusions": [
+    "H425 source review only. Pass ComptimeAdts to Stage B and use the field table or its overlay for schema hashing. No ExpandCx or CompletionV1. Ladder and bootstrap use Shape methods. Retained LoweredAir columns read by ladder, generic executable ownership and the row/columns wire schema macros. lower_lir.rs has zero upward crate:: references.",
     "Volatile memory operations are never lowered to libc bulk routines in lower_lir.rs (#3865).",
     "Wave-2/3 cache keys, trait-object projection encoding, read-back bounds/unsized-tail checks, determinism, and concurrency hardening landed in H36 (#3950).",
     "u128 discriminants > i128::MAX, O(W + C) indexed coroutines_in/coroutine_expr, VerifiedAbiProjection (Tuple #1), and SealedShardView<'a, DependencyHeads> (Tuple #4) landed in H114 (#4014).",

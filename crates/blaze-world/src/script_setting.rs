@@ -182,6 +182,7 @@ pub(crate) fn scan_phases<'w, 'a>(
     let texts = ShelfTexts::new(&world.texts);
     let mut features = LibFeatures::new(LibFeaturesOpts { alloc });
     let mut out = GuardedVec::with_capacity_in(phases.len(), alloc);
+    let mut atoms = LinearGuard::new(Vec::new(), move |values| values.drop_with(alloc));
     for phase in phases {
         for &at in phase.crates.iter() {
             let krate = phase.krate(world, at).map_err(FeatureTableError::Key)?;
@@ -192,9 +193,11 @@ pub(crate) fn scan_phases<'w, 'a>(
             if matches!(texts.read(at, krate.input.root), Some(text) if !text.contains("staged_api")) {
                 continue;
             }
-            let mut atoms = GuardedVec::with_capacity_in(krate.input.cfg.len() + krate.input.features.len(), alloc);
-            atoms.extend_from_slice(krate.input.cfg);
-            atoms.extend_from_iter(krate.input.features.iter().map(|feature| ("feature", Some(*feature))));
+            atoms.clear();
+            with alloc = alloc {
+                atoms.extend_from_slice(krate.input.cfg);
+                atoms.extend_from_iter(krate.input.features.iter().map(|feature| ("feature", Some(*feature))));
+            }
             let cfg = blaze_scope::task::Cfg::from_atoms(&atoms, alloc);
             if let Err(why) = features.scan(&texts, at, krate.input.root, &cfg) {
                 return Err(FeatureTableError::Scan(ProbeTableError { triple, krate: krate.input.name, why }));

@@ -95,6 +95,7 @@
     "H292 reviewed source through #4144, including tests in src. The blaze_glob calls match their signatures. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran.",
     "H325 reviewed production source through #4160 against all six safety rules. Replaced ten is_some_and calls with map_or(false, ...), checked mount and read-list lookups, and kept the refused row alongside the full list. The unsafe_code forbid remains intact. No requested Stage-0 calls remain. No compilation or tests ran.",
     "H353 reviewed production source only. Removed the private vector type requirement from push_segments in path.rs and adapted mounts.rs. Both public APIs still write directly into caller-owned buffers. No private vector allocation or numeric or pointer cast required migration. No compilation or tests ran.",
-    "H393 kept normalize_into and Mounts::resolve vector signatures for blaze-std and blaze-proc-macro. blaze-std also matches SbplError::OutOfMemory exhaustively. No macros, allow attributes or blaze-std dependency. Static review only."
+    "H393 kept normalize_into and Mounts::resolve vector signatures for blaze-std and blaze-proc-macro. blaze-std also matches SbplError::OutOfMemory exhaustively. No macros, allow attributes or blaze-std dependency. Static review only.",
+    "H425 source audit only. Legacy vectors serve normalize_into and Mounts::resolve and their tests. Preserved the buffers used by blaze-std hermetic reporting and blaze-proc-macro native C tasks. No macro_rules! or CompletionV1."
   ]
 }

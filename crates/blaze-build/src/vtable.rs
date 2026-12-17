@@ -28,7 +28,7 @@ use blaze_ids::{ContentId, Hasher};
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
 use blaze_lir::func::Conv;
 use blaze_lir::{BlockKind, Builder, Flags, Full, IntCond, Op, Ty, Value};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, AllocFailure, cap::Vec as CapVec};
 use blaze_own::blaze_int::{Cast, idx};
 use blaze_typeck::{CheckError, ItemKey, List, PNode, PTy, PTys, PortableTys, UintTy};
 pub use crate::synthetic_item::{
@@ -80,13 +80,13 @@ impl ObjectSuper {
     }
 }
 
-/// Which arguments a trait of a table's tree is instantiated at, in [`Shape::tys`],
+/// Which arguments a trait of a table's tree is instantiated at, in the [`Shape`]'s type table,
 /// parameterized over the principal's `[Self = Param(0), principal args..]` (`Param(1)..`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TraitArgs {
     /// The principal: its own `[concrete, principal args..]`.
     Principal,
-    /// A supertrait: its arguments after `Self`, as a list in [`Shape::tys`] (`List::EMPTY`
+    /// A supertrait: its arguments after `Self`, as a list in the shape's type table (`List::EMPTY`
     /// when it has no generic arguments; `Self` is always the table's concrete type).
     At(List),
 }
@@ -137,6 +137,8 @@ pub enum Upcast {
 /// Why a table was not made, named.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum VtableError {
+    /// The allocator refused a shape column.
+    Allocation(AllocFailure),
     /// The world gave no [`ObjectTrait`] for this trait.
     NoTrait(ItemKey),
     /// A table past the byte offset limit (or its type table is full).
@@ -153,6 +155,7 @@ pub enum VtableError {
 impl fmt::Display for VtableError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            VtableError::Allocation(cause) => write!(f, "allocating vtable shape: {cause}"),
             VtableError::NoTrait(t) => write!(f, "trait {:#x}: no trait-object facts (its methods and supertraits)", t.0),
             VtableError::TooLarge => write!(f, "a vtable or its type table exceeds the representation limit"),
             VtableError::SuperArg { trait_, super_ } => {
@@ -181,12 +184,22 @@ fn table_bytes(body: usize, header: u32) -> Result<usize, VtableError> {
 /// The words after the header of `principal`'s tables, and which traits are its prefix.
 pub struct Shape<'a> {
     pub principal: ItemKey,
-    pub words: blaze_own::Vec<Word, Alloc<'a>>,
+    pub(crate) words: CapVec<Word>,
     /// The principal and its first supertrait chain: an upcast to one keeps the pointer.
-    pub prefix: blaze_own::Vec<ItemKey, Alloc<'a>>,
+    pub(crate) prefix: CapVec<ItemKey>,
     /// The composed supertrait argument types indexed by [`TraitArgs::At`], parameterized
     /// over the principal's `[Self = Param(0), principal args..]` (`Param(1)..`).
-    pub tys: PortableTys<'a>,
+    tys: PortableTys<'a>,
+}
+
+impl Drop for Shape<'_> {
+    fn drop(&mut self) {
+        // The type table owns the allocator shared by all three columns.
+        with alloc = self.tys.alloc() {
+            self.words.clear_and_free();
+            self.prefix.clear_and_free();
+        }
+    }
 }
 
 impl<'a> Shape<'a> {
@@ -196,24 +209,23 @@ impl<'a> Shape<'a> {
     /// composed arguments: `trait A: B<[u8]>` with `trait B<X>: C<Option<X>>` lays `C` out at
     /// `[Option<[u8]>]`.
     pub fn of<'f>(principal: ItemKey, facts: impl Fn(ItemKey) -> Option<ObjectTrait<'f>>, alloc: Alloc<'a>) -> Result<Shape<'a>, VtableError> {
-        let mut words = blaze_own::Vec::new_in(alloc);
-        let mut prefix = blaze_own::Vec::new_in(alloc);
-        let mut tys = PortableTys::new_in(alloc);
+        let mut shape = Shape { principal, words: CapVec::new(), prefix: CapVec::new(), tys: PortableTys::new_in(alloc) };
         // A trait object of auto traits alone (`dyn Send + Sync`, no principal trait) has no
         // methods and no supertrait pointers: its vtable is only the 3-word `[drop, size, align]`
         // header (the Reference, "Auto traits").
         if principal == AUTO_ONLY_PRINCIPAL || principal == WITNESS_LAYOUT_PRINCIPAL {
-            return Ok(Shape { principal, words, prefix, tys });
+            return Ok(shape);
         }
-        let mut seen = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        let Shape { words, prefix, tys, .. } = &mut shape;
+        let mut seen = crate::guarded::guard(CapVec::new(), alloc);
         let mut index = crate::instance::IndexSlots::new_in(alloc);
         let hash = |row: &(ItemKey, TraitArgs)| crate::instance::hash_item_key(row.0);
-        let mut stack = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
-        let mut copied = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
-        let mut parent_with_self = crate::guarded::guard(blaze_own::cap::Vec::new(), alloc);
+        let mut stack = crate::guarded::guard(CapVec::new(), alloc);
+        let mut copied = crate::guarded::guard(CapVec::new(), alloc);
+        let mut parent_with_self = crate::guarded::guard(CapVec::new(), alloc);
         with alloc = alloc {
-            seen.0.push((principal, TraitArgs::Principal));
-            stack.0.push((principal, 0, true, TraitArgs::Principal));
+            seen.0.try_push((principal, TraitArgs::Principal)).map_err(|r| VtableError::Allocation(r.why))?;
+            stack.0.try_push((principal, 0, true, TraitArgs::Principal)).map_err(|r| VtableError::Allocation(r.why))?;
         }
         while let Some(frame) = stack.0.last_mut() {
             let (t, next, first, at) = *frame;
@@ -233,7 +245,7 @@ impl<'a> Shape<'a> {
                             for &a in written {
                                 let c = tys.copy_from(o.tys, a, None).map_err(type_error)?;
                                 with alloc = alloc {
-                                    copied.0.push(c);
+                                    copied.0.try_push(c).map_err(|r| VtableError::Allocation(r.why))?;
                                 }
                             }
                         }
@@ -241,16 +253,16 @@ impl<'a> Shape<'a> {
                             parent_with_self.0.clear();
                             let self_ty = tys.intern(PNode::Param(0)).map_err(type_error)?;
                             with alloc = alloc {
-                                parent_with_self.0.push(self_ty);
+                                parent_with_self.0.try_push(self_ty).map_err(|r| VtableError::Allocation(r.why))?;
                             }
                             let own = tys.view().list(parent_list).map_err(type_error)?;
                             with alloc = alloc {
-                                parent_with_self.0.extend_from_slice(own);
+                                parent_with_self.0.try_extend_from_slice(own).map_err(VtableError::Allocation)?;
                             }
                             for &a in written {
                                 let c = tys.copy_from(o.tys, a, Some(&parent_with_self.0)).map_err(type_error)?;
                                 with alloc = alloc {
-                                    copied.0.push(c);
+                                    copied.0.try_push(c).map_err(|r| VtableError::Allocation(r.why))?;
                                 }
                             }
                         }
@@ -273,27 +285,31 @@ impl<'a> Shape<'a> {
                     }
                     None => {
                         with alloc = alloc {
-                            seen.0.push((s.trait_, TraitArgs::At(composed)));
+                            seen.0.try_push((s.trait_, TraitArgs::At(composed))).map_err(|r| VtableError::Allocation(r.why))?;
                             index.record_push(&seen.0, seen.0.len() - 1, key, hash);
-                            stack.0.push((s.trait_, 0, first && is_first, TraitArgs::At(composed)));
+                            stack.0.try_push((s.trait_, 0, first && is_first, TraitArgs::At(composed)))
+                                .map_err(|r| VtableError::Allocation(r.why))?;
                         }
                     }
                 }
                 continue;
             }
             stack.0.pop();
-            words.extend(o.methods.iter().filter_map(|m| match m.dispatch {
-                MethodDispatch::None => None,
-                MethodDispatch::Direct => Some(Word::Method { trait_: t, item: m.item, args: at, by_value: false }),
-                MethodDispatch::ByValueShim => Some(Word::Method { trait_: t, item: m.item, args: at, by_value: true }),
-            }));
-            match first {
-                true => prefix.push(t),
-                false => words.push(Word::Super { trait_: t, args: at }),
+            with alloc = alloc {
+                words.try_extend_from_iter(o.methods.iter().filter_map(|m| match m.dispatch {
+                    MethodDispatch::None => None,
+                    MethodDispatch::Direct => Some(Word::Method { trait_: t, item: m.item, args: at, by_value: false }),
+                    MethodDispatch::ByValueShim => Some(Word::Method { trait_: t, item: m.item, args: at, by_value: true }),
+                })).map_err(VtableError::Allocation)?;
+                if first {
+                    prefix.try_push(t).map_err(|r| VtableError::Allocation(r.why))?;
+                } else {
+                    words.try_push(Word::Super { trait_: t, args: at }).map_err(|r| VtableError::Allocation(r.why))?;
+                }
             }
         }
         table_bytes(words.len(), HEADER_WORDS)?;
-        Ok(Shape { principal, words, prefix, tys })
+        Ok(shape)
     }
 
     /// The slot (after the header) of method `item`, `None` when it has none.
@@ -312,7 +328,7 @@ impl<'a> Shape<'a> {
 
     /// How to upcast to supertrait `to`; `None` when `to` is not the principal or above it.
     pub fn upcast(&self, to: ItemKey) -> Option<Upcast> {
-        if self.prefix.scan_for(&to).is_some() {
+        if self.prefix.contains(&to) {
             return Some(Upcast::Prefix);
         }
         self.words
@@ -360,7 +376,7 @@ fn table_key(concrete: PTy, principal: ItemKey, args: &[PTy], shape: ContentId, 
         code.update(&mask.to_le_bytes());
     }
     let mut all = with alloc = scratch {
-        crate::guarded::guard(blaze_own::cap::Vec::with_capacity(1 + args.len()), scratch)
+        crate::guarded::guard(CapVec::with_capacity(1 + args.len()), scratch)
     };
     with alloc = scratch {
         all.0.push(concrete);
@@ -492,7 +508,7 @@ impl<A: Allocator + Copy> Vtable<A> {
         }
         bytes.resize(len, 0u8);
         let mut with_args = with alloc = scratch {
-            crate::guarded::guard(blaze_own::cap::Vec::with_capacity(1 + args.len()), scratch)
+            crate::guarded::guard(CapVec::with_capacity(1 + args.len()), scratch)
         };
         with alloc = scratch {
             with_args.0.push(concrete);
@@ -500,7 +516,7 @@ impl<A: Allocator + Copy> Vtable<A> {
         }
         let principal_args = ground.intern_list(&with_args.0).map_err(BuildError::Erasure)?;
         let shape_view = shape.tys.view();
-        let mut picked = crate::guarded::guard(blaze_own::cap::Vec::new(), scratch);
+        let mut picked = crate::guarded::guard(CapVec::new(), scratch);
         for (i, w) in shape.words.iter().enumerate() {
             let word_idx = u32::try_from(i).map_err(|_| BuildError::Malformed { what: "a vtable past 2^32 words" })?;
             if let Some((mask, _)) = witness {

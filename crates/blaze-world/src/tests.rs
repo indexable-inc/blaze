@@ -316,6 +316,77 @@ fn graphs_bypassing_manifest_layout_still_obey_blaze_editions() {
 }
 
 #[test]
+fn a_proc_macro_harness_cannot_lose_its_blaze_edition_to_the_rust_prelude() {
+    let lock = lock();
+    let mut store = store(lock);
+    for blaze in BlazeEdition::ALL {
+        let edition = PackageEdition { syntax: blaze.rust(), blaze: Some(blaze) };
+        let graph = fixture_graph([
+            unit(lock, "app", UnitKind::ProcMacro, true, RUST21, &[], None),
+            unit(lock, "app", UnitKind::Test { bin: None }, true, edition, &[], None),
+        ]);
+        assert!(matches!(listed_or(graph, lock, &mut store), Err(WorldError::BlazeEditionProcMacro { package: "app" })));
+    }
+}
+
+#[test]
+fn macro_side_shelf_rejects_a_blaze_proc_macro_before_opening_its_pack() {
+    use blaze_toolchain::record::{CrateIn, TargetIn, UnitIn};
+    use blaze_toolchain::{ImplicitSysroot, Role, ToolchainView, UnitKind as Kind};
+
+    let row = |name: &'static str, role| CrateIn {
+        name, version: "1", edition: "2024", lib: name, root: "lib.rs", dir: name,
+        role, pack_kind: 3, pack_len: 0, pack: [0; 32],
+    };
+    let crates = [
+        row("core", Role::Core), row("alloc", Role::Alloc), row("std", Role::Std),
+        row("proc_macro", Role::ProcMacro), row("bstd", Role::Bstd),
+        CrateIn { edition: "blaze-2027", ..row("derive", Role::Library) },
+    ];
+    let lib = |krate| UnitIn {
+        krate, kind: Kind::Lib, for_host: false, root: "lib.rs", features: &[], deps: &[], sysroot: ImplicitSysroot::None,
+    };
+    let target = [lib(0), lib(1), lib(2), lib(3), lib(4)];
+    let side = [
+        lib(0), lib(1), UnitIn { deps: &[("derive", 4)], ..lib(2) }, lib(3),
+        UnitIn { kind: Kind::ProcMacro, for_host: true, ..lib(5) },
+    ];
+    let targets = [
+        TargetIn { triple: TRIPLE, units: &target, cfg: &[] },
+        TargetIn { triple: blaze_scope::units::MACRO_TARGET, units: &side, cfg: &[] },
+    ];
+    let bytes: &'static [u8] = StdBox::leak(crate::fixture::manifest_bytes(&crates, &targets, g()).into_boxed_slice());
+    let view = ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)).expect("manifest");
+    let lock = lock();
+    let graph = fixture_graph([
+        unit(lock, "blz", UnitKind::ProcMacro, true, RUST21, &[], None),
+        unit(lock, "app", UnitKind::Lib, false, RUST21, &[("blz", 0)], None),
+    ]);
+    let result = crate::crate_list(graph, lock, view, TRIPLE, &mut store(lock), g());
+    assert!(matches!(result, Err(WorldError::BlazeEditionProcMacro { package: "derive" })));
+}
+
+#[test]
+fn member_and_fetched_library_keep_their_own_blaze_editions() {
+    let lock = lock();
+    let mut store = store(lock);
+    for blaze in BlazeEdition::ALL {
+        let edition = PackageEdition { syntax: blaze.rust(), blaze: Some(blaze) };
+        let graph = fixture_graph([
+            unit(lock, "util", UnitKind::Lib, false, edition, &[], None),
+            unit(lock, "app", UnitKind::Lib, false, BLAZE, &[("u", 0)], None),
+        ]);
+        let list = listed(graph, lock, &mut store);
+        let w = world(graph, lock, list, &mut store, checkout(), b()).unwrap_or_else(|e| panic!("{e}"));
+        for (name, expected) in [("util", blaze), ("app", BlazeEdition::Blaze2026_11)] {
+            let input = &w.crates.iter().find(|c| c.input.name == name).expect("library").input;
+            assert_eq!(input.implicit.std.blaze_edition(), Some(expected));
+            assert_eq!(input.implicit.prelude, blaze_unit_graph::Prelude::Blaze(expected));
+        }
+    }
+}
+
+#[test]
 fn the_inputs_hold_what_each_unit_is_given() {
     let w = made(&IN_ORDER);
     let names: StdVec<&str> = w.crates.iter().map(|c| c.input.name).collect();

@@ -1442,7 +1442,7 @@ fn cold_air_binds_generated_references_and_streams_the_same_record() {
     use crate::sink_bridge::select_stage_b_cold_direct_isel;
     use blaze_emit::opt::direct_isel::DirectIselOpts;
     use blaze_emit::opt::CallMode;
-    use blaze_tier::record::{encode, seal};
+    use blaze_tier::record::{encoded, seal};
     use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces};
 
     struct Resolved<'a>(&'a [Instance]);
@@ -1536,10 +1536,8 @@ fn cold_air_binds_generated_references_and_streams_the_same_record() {
     assert_eq!(streamed.emitted.targets.as_slice(), replayed.emitted.targets.as_slice());
     assert_eq!(streamed.emitted.relocs.as_slice(), replayed.emitted.relocs.as_slice());
     assert_eq!(streamed.emitted.code.as_slice(), replayed.emitted.code.as_slice());
-    let mut direct_bytes = blaze_own::Vec::new_in(alloc);
-    let mut replayed_bytes = blaze_own::Vec::new_in(alloc);
-    encode(&seal(streamed.emitted).expect("streamed record"), &mut direct_bytes);
-    encode(&seal(replayed.emitted).expect("replayed record"), &mut replayed_bytes);
+    let direct_bytes = encoded(&seal(streamed.emitted).expect("streamed record"), alloc);
+    let replayed_bytes = encoded(&seal(replayed.emitted).expect("replayed record"), alloc);
     assert_eq!(direct_bytes.as_slice(), replayed_bytes.as_slice());
 }
 
@@ -5515,3 +5513,4 @@ mod never_reads;
 mod track_caller;
 mod do_defer;
 mod mono_outline;
+mod comptime_body;

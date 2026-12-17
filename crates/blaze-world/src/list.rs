@@ -34,7 +34,7 @@ use blaze_fetch::PackView;
 use blaze_id::{ContentId, CrateItemKey};
 use blaze_manifest::lock::Lock;
 use blaze_build_script::guarded::{GuardedString, GuardedVec};
-use blaze_own::{Alloc, BTreeMap, BTreeSet, Bump};
+use blaze_own::{Alloc, BTreeMap, BTreeSet, Bump, DropWith, LinearGuard, cap::Vec};
 use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts, SeenRoot};
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::CrateInput;
@@ -221,6 +221,23 @@ pub fn crate_list<'w, P: Packages<'w>>(
     }
     let mut list = unit_crates(graph, lock, &members, view, triple, alloc).map_err(WorldError::Units)?;
     for c in list.crates.iter_mut() {
+        // Scope also gives a proc macro's library test harness Rust's prelude.
+        // Check its own graph edition, and shelf rows on the macro side that
+        // never pass through the target Toolchain::open.
+        if c.implicit.proc_macro {
+            match c.origin {
+                ListOrigin::Unit(id) => {
+                    let unit = graph.units.get(id.index()).ok_or_else(|| missing_unit(c.name, "proc macro", true))?;
+                    if unit.edition.forbids_scripts_and_proc_macros() {
+                        return Err(WorldError::BlazeEditionProcMacro { package: unit.name.as_str() });
+                    }
+                }
+                ListOrigin::Toolchain { krate, .. } => {
+                    let row = view.krate(krate);
+                    crate::toolchain::validate_proc_macro_edition(row.edition, || row.name)?;
+                }
+            }
+        }
         c.deps.sort_unstable();
         c.cfg.sort_unstable();
     }
@@ -402,7 +419,7 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
     for _ in 0..n {
         dependents.push(GuardedVec::new());
     }
-    let mut ready: GuardedVec<'w, u32> = GuardedVec::new();
+    let mut ready = LinearGuard::new(Vec::new(), move |ids| ids.drop_with(alloc));
     for (at, c) in (0..crate_count).zip(list.crates.iter()) {
         let mut count = 0;
         if index(at) >= first {
@@ -428,8 +445,8 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
     let served = served_units(graph, alloc);
     let mut subjects = BTreeMap::new_in(alloc);
     let mut keyed = 0usize;
-    let mut deps = GuardedVec::new();
-    let mut cfg_atoms = GuardedVec::new();
+    let mut deps = LinearGuard::new(Vec::new(), move |rows| rows.drop_with(alloc));
+    let mut cfg_atoms = LinearGuard::new(Vec::new(), move |rows| rows.drop_with(alloc));
     let mut key_bytes = GuardedVec::new();
     while let Some(at) = ready.pop() {
         let at = index(at);
@@ -694,7 +711,7 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
             side: Side::Target,
         });
     }
-    let mut deps = GuardedVec::new();
+    let mut deps = LinearGuard::new(Vec::new(), move |rows| rows.drop_with(alloc));
     for &p in order.iter() {
         let pend = pending.get(index(p)).ok_or_else(|| missing_unit("crate list", "pending crate", false))?;
         let c = list.crates.get(pend.at).ok_or_else(|| missing_unit("crate list", "listed crate", pend.side == Side::Macro))?;

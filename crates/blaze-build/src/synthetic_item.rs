@@ -1,4 +1,8 @@
 //! Crate-less item keys carried by instance names. Their values are part of the name encoding.
+//!
+//! Comptime nominal keys are content fingerprints, with no reserved bit prefix.
+//! Only the registering [`crate::ComptimeTypes`] can identify them. Treating
+//! arbitrary fingerprints as crate-less here would hide ordinary user items.
 
 use blaze_own::blaze_int::Cast;
 use blaze_typeck::ItemKey;

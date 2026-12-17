@@ -17,7 +17,7 @@ use blaze_build_script::guarded::GuardedVec;
 #[cfg(feature = "procs-run")]
 use blaze_id::CrateItemKey;
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
-use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::BitCol};
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, cap::{self, BitCol}};
 #[cfg(feature = "procs-run")]
 use blaze_proc_macro::hook::{AddError, ProcMacros};
 use blaze_proc_macro::module::{ClosureError, CrateId, LockedPackages, ModuleError, Source};
@@ -309,8 +309,8 @@ pub fn identify<D: AsRef<str>, A: core::alloc::Allocator + Copy>(
 /// Every `LockId` transitively depended on by `unit` in `graph` (normal deps and build scripts).
 fn unit_dep_packages<'a>(graph: &blaze_unit_graph::UnitGraph<'_>, unit: &Unit<'_>) -> Option<GuardedVec<'a, LockId>> using alloc: Alloc<'a> {
     let mut seen_units = LinearGuard::new(BitCol::from_elem(false, graph.units.len()), move |bits| bits.drop_with(alloc));
-    let mut stack = GuardedVec::new();
-    let mut enqueue = |unit: &Unit<'_>, stack: &mut GuardedVec<'a, UnitId>| -> Option<()> {
+    let mut stack = LinearGuard::new(cap::Vec::new(), move |ids| ids.drop_with(alloc));
+    let mut enqueue = |unit: &Unit<'_>, stack: &mut cap::Vec<UnitId>| -> Option<()> {
         for id in unit.deps.iter().map(|dep| dep.unit).chain(unit.build_script) {
             if seen_units.get(id.index())? {
                 continue;
@@ -421,7 +421,7 @@ pub fn register_macro_crates_with_probes<'u, A: core::alloc::Allocator + Copy>(
     let scratch = Erased::new(alloc);
     let cap = scratch.handle();
     let slots = with alloc = cap {
-        blaze_own::cap::Vec::try_from_elem(None::<PathPin>, lock.packages.len())
+        cap::Vec::try_from_elem(None::<PathPin>, lock.packages.len())
     };
     let slots = slots.map_err(|error| ProcsError::Store {
         at: modules.to_path_buf(),
@@ -503,8 +503,8 @@ pub fn register_macro_crates_with_probes<'u, A: core::alloc::Allocator + Copy>(
 fn needs_dep_probes<'a>(graph: &blaze_unit_graph::UnitGraph<'_>, root: &Unit<'_>) -> Option<bool> using alloc: Alloc<'a> {
     use blaze_unit_graph::UnitKind;
     let mut seen = LinearGuard::new(BitCol::from_elem(false, graph.units.len()), move |bits| bits.drop_with(alloc));
-    let mut stack = GuardedVec::new();
-    let mut enqueue = |current: &Unit<'_>, stack: &mut GuardedVec<'a, usize>| -> Option<bool> {
+    let mut stack = LinearGuard::new(cap::Vec::new(), move |ids| ids.drop_with(alloc));
+    let mut enqueue = |current: &Unit<'_>, stack: &mut cap::Vec<usize>| -> Option<bool> {
         if current.build_script.is_some() {
             return Some(true);
         }
