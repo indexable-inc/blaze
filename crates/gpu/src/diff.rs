@@ -57,7 +57,7 @@ pub enum DiffError {
     /// Reverse-mode AD encountered a `while` loop, dynamic `ForRange` bound, `break`/`continue`,
     /// or constant trip count exceeding [`MAX_UNROLL_ITERS`].
     UnboundedReverseLoop,
-    /// Fixed-capacity `#![no_std]` [`PrimalTape`] exceeded its statement, slot, branch, or phi limit.
+    /// Fixed-capacity [`PrimalTape`] exceeded its statement, slot, branch, phi or iteration limit.
     TapeOverflow,
 }
 
@@ -986,6 +986,9 @@ impl<'a> DiffArena<'a> {
     pub fn div(&mut self, a: SymId, b: SymId) -> Result<SymId, DiffError> {
         self.require_live(a)?;
         self.require_live(b)?;
+        if matches!(self.live_ty(a), IrTy::I32 | IrTy::U32) {
+            return self.binary(IrBinOp::Div, a, b);
+        }
         let res_ty = combine_arith_ty(self.live_ty(a), self.live_ty(b));
         if self.is_zero(a) {
             self.count_simplification();
@@ -1009,22 +1012,12 @@ impl<'a> DiffArena<'a> {
         self.push(SymNode::Binary(IrBinOp::Div, a, b), res_ty)
     }
 
-    /// Preserve floating primal operations. Algebraic identities such as zero times
-    /// an inactive tangent are reserved for explicit derivative construction.
+    /// Preserve primal operations, including integer zero divisors. Algebraic
+    /// identities for inactive tangents apply only during derivative construction.
     pub fn binary(&mut self, op: IrBinOp, a: SymId, b: SymId) -> Result<SymId, DiffError> {
         self.require_live(a)?;
         self.require_live(b)?;
         match op {
-            IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul | IrBinOp::Div
-                if is_diff_ty(self.live_ty(a)) || is_diff_ty(self.live_ty(b)) =>
-            {
-                let ty = combine_arith_ty(self.live_ty(a), self.live_ty(b));
-                self.push(SymNode::Binary(op, a, b), ty)
-            }
-            IrBinOp::Add => self.add(a, b),
-            IrBinOp::Sub => self.sub(a, b),
-            IrBinOp::Mul => self.mul(a, b),
-            IrBinOp::Div => self.div(a, b),
             IrBinOp::Eq
             | IrBinOp::Ne
             | IrBinOp::Lt
@@ -1033,7 +1026,8 @@ impl<'a> DiffArena<'a> {
             | IrBinOp::Ge
             | IrBinOp::And
             | IrBinOp::Or => self.push(SymNode::Binary(op, a, b), IrTy::Bool),
-            IrBinOp::Rem | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor
+            IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul | IrBinOp::Div
+            | IrBinOp::Rem | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor
             | IrBinOp::Shl | IrBinOp::Shr => {
                 let res_ty = combine_arith_ty(self.live_ty(a), self.live_ty(b));
                 self.push(SymNode::Binary(op, a, b), res_ty)
@@ -2616,6 +2610,7 @@ fn emit_return_deriv<'a>(
 // ============================================================================
 
 struct EvalFrame<'a> {
+    remaining_iterations: usize,
     primals: [(&'a str, EvalVal); 64],
     primal_len: usize,
     tangents: [(&'a str, Option<u8>, EvalVal); 128],
@@ -2625,6 +2620,7 @@ struct EvalFrame<'a> {
 impl<'a> EvalFrame<'a> {
     const fn new() -> Self {
         Self {
+            remaining_iterations: MAX_LOOP_ITERATIONS,
             primals: [("", EvalVal::F32(0.0)); 64],
             primal_len: 0,
             tangents: [("", None, EvalVal::F32(0.0)); 128],
@@ -2860,6 +2856,8 @@ fn eval_stmts<'a>(
                 match (s_val, e_val) {
                     (EvalVal::U32(sv), EvalVal::U32(ev)) => {
                         for k in sv..ev {
+                            frame.remaining_iterations = frame.remaining_iterations.checked_sub(1)
+                                .ok_or(DiffError::UnsupportedExpr("loop iteration limit"))?;
                             let mut loop_scope = *scope;
                             loop_scope.set(var, IrTy::U32, [VarDiff::Zero; 4])?;
                             frame.set_primal(var, EvalVal::U32(k))?;
@@ -2872,6 +2870,8 @@ fn eval_stmts<'a>(
                     }
                     (EvalVal::I32(sv), EvalVal::I32(ev)) => {
                         for k in sv..ev {
+                            frame.remaining_iterations = frame.remaining_iterations.checked_sub(1)
+                                .ok_or(DiffError::UnsupportedExpr("loop iteration limit"))?;
                             let mut loop_scope = *scope;
                             loop_scope.set(var, IrTy::I32, [VarDiff::Zero; 4])?;
                             frame.set_primal(var, EvalVal::I32(k))?;
@@ -3118,12 +3118,16 @@ fn eval_unary(op: IrUnaryOp, v: EvalVal) -> Result<EvalVal, DiffError> {
         (IrUnaryOp::Neg, EvalVal::Vec4(x)) => Ok(EvalVal::Vec4(-x)),
         (IrUnaryOp::Neg, EvalVal::I32(x)) => Ok(EvalVal::I32(x.wrapping_neg())),
         (IrUnaryOp::Not, EvalVal::Bool(b)) => Ok(EvalVal::Bool(!b)),
+        (IrUnaryOp::BitNot, EvalVal::U32(x)) => Ok(EvalVal::U32(!x)),
+        (IrUnaryOp::BitNot, EvalVal::I32(x)) => Ok(EvalVal::I32(!x)),
         (IrUnaryOp::Neg, EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
             | EvalVal::BoolVec4(_) | EvalVal::U32(_))
         | (IrUnaryOp::Not, EvalVal::F32(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
             | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_)
             | EvalVal::Vec2(_) | EvalVal::Vec3(_) | EvalVal::Vec4(_))
-        | (IrUnaryOp::BitNot, _) => Err(DiffError::UnsupportedExpr("eval unary")),
+        | (IrUnaryOp::BitNot, EvalVal::F32(_) | EvalVal::Bool(_) | EvalVal::BoolVec2(_)
+            | EvalVal::BoolVec3(_) | EvalVal::BoolVec4(_) | EvalVal::Vec2(_)
+            | EvalVal::Vec3(_) | EvalVal::Vec4(_)) => Err(DiffError::UnsupportedExpr("eval unary")),
     }
 }
 
@@ -3219,6 +3223,11 @@ fn eval_binary(op: IrBinOp, a: EvalVal, b: EvalVal) -> Result<EvalVal, DiffError
         (IrBinOp::Mul, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::U32(x.wrapping_mul(y))),
         (IrBinOp::Div, EvalVal::U32(x), EvalVal::U32(y)) if y != 0 => Ok(EvalVal::U32(x / y)),
         (IrBinOp::Rem, EvalVal::U32(x), EvalVal::U32(y)) if y != 0 => Ok(EvalVal::U32(x % y)),
+        (IrBinOp::BitAnd, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::U32(x & y)),
+        (IrBinOp::BitOr, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::U32(x | y)),
+        (IrBinOp::BitXor, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::U32(x ^ y)),
+        (IrBinOp::Shl, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::U32(x.wrapping_shl(y))),
+        (IrBinOp::Shr, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::U32(x.wrapping_shr(y))),
         (IrBinOp::Lt, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::Bool(x < y)),
         (IrBinOp::Le, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::Bool(x <= y)),
         (IrBinOp::Gt, EvalVal::U32(x), EvalVal::U32(y)) => Ok(EvalVal::Bool(x > y)),
@@ -3235,6 +3244,11 @@ fn eval_binary(op: IrBinOp, a: EvalVal, b: EvalVal) -> Result<EvalVal, DiffError
         (IrBinOp::Rem, EvalVal::I32(x), EvalVal::I32(y)) if y != 0 => {
             Ok(EvalVal::I32(x.wrapping_rem(y)))
         }
+        (IrBinOp::BitAnd, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::I32(x & y)),
+        (IrBinOp::BitOr, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::I32(x | y)),
+        (IrBinOp::BitXor, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::I32(x ^ y)),
+        (IrBinOp::Shl, EvalVal::I32(x), EvalVal::U32(y)) => Ok(EvalVal::I32(x.wrapping_shl(y))),
+        (IrBinOp::Shr, EvalVal::I32(x), EvalVal::U32(y)) => Ok(EvalVal::I32(x.wrapping_shr(y))),
         (IrBinOp::Lt, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x < y)),
         (IrBinOp::Le, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x <= y)),
         (IrBinOp::Gt, EvalVal::I32(x), EvalVal::I32(y)) => Ok(EvalVal::Bool(x > y)),
@@ -3316,6 +3330,9 @@ fn eval_construct(ty: IrTy, args: &[EvalVal]) -> Result<EvalVal, DiffError> {
                 return Err(DiffError::UnsupportedExpr("eval construct"));
             }
         }
+    }
+    if n != 1 && vec_len(ty).map(usize::from) != Some(n) {
+        return Err(DiffError::UnsupportedExpr("vector constructor width"));
     }
     match ty {
         IrTy::Vec2 => {
@@ -3469,8 +3486,33 @@ fn eval_call(name: &str, args: &[EvalVal]) -> Result<EvalVal, DiffError> {
             eval_binary(IrBinOp::Add, args[0], scaled)
         }
         ("fma", 3) => {
-            let prod = eval_binary(IrBinOp::Mul, args[0], args[1])?;
-            eval_binary(IrBinOp::Add, prod, args[2])
+            // Round once, including when the standalone product would overflow.
+            let mut width = 1;
+            let mut lanes = [[0.0; 4]; 3];
+            for (dst, &arg) in lanes.iter_mut().zip(args) {
+                let n = match arg {
+                    EvalVal::F32(x) => { *dst = [x; 4]; 1 }
+                    EvalVal::Vec2(v) => { *dst = [v.x, v.y, 0.0, 0.0]; 2 }
+                    EvalVal::Vec3(v) => { *dst = [v.x, v.y, v.z, 0.0]; 3 }
+                    EvalVal::Vec4(v) => { *dst = [v.x, v.y, v.z, v.w]; 4 }
+                    EvalVal::Bool(_) | EvalVal::BoolVec2(_) | EvalVal::BoolVec3(_)
+                    | EvalVal::BoolVec4(_) | EvalVal::U32(_) | EvalVal::I32(_) => {
+                        return Err(DiffError::UnsupportedExpr("eval fma operand"));
+                    }
+                };
+                if width != 1 && n != 1 && width != n {
+                    return Err(DiffError::UnsupportedExpr("eval fma width"));
+                }
+                width = width.max(n);
+            }
+            let lane = |i: usize| math::fma(lanes[0][i], lanes[1][i], lanes[2][i]);
+            match width {
+                1 => Ok(EvalVal::F32(lane(0))),
+                2 => Ok(EvalVal::Vec2(vec2(lane(0), lane(1)))),
+                3 => Ok(EvalVal::Vec3(vec3(lane(0), lane(1), lane(2)))),
+                4 => Ok(EvalVal::Vec4(vec4(lane(0), lane(1), lane(2), lane(3)))),
+                _ => Err(DiffError::UnsupportedExpr("eval fma width")),
+            }
         }
         ("smoothstep", 3) => match (args[0], args[1], args[2]) {
             (EvalVal::F32(e0), EvalVal::F32(e1), EvalVal::F32(x)) => {
@@ -3588,6 +3630,9 @@ pub const MAX_TAPE_STMTS: usize = 128;
 /// Maximum constant trip count allowed for bounded `ForRange` loops in reverse-mode AD.
 /// Loops with dynamic or larger bounds fail loudly with [`DiffError::UnboundedReverseLoop`].
 pub const MAX_UNROLL_ITERS: usize = 32;
+
+/// Aggregate loop budget per CPU gradient evaluation or reverse tape, including nested loops.
+const MAX_LOOP_ITERATIONS: usize = MAX_TAPE_STMTS * MAX_UNROLL_ITERS;
 
 /// Maximum number of parameters stored in [`BwdGrads`].
 pub const MAX_BWD_PARAMS: usize = 16;
@@ -4003,7 +4048,10 @@ fn eval_const_int(
         }
         IrExpr::Binary(op, lhs, rhs) => {
             let (a, ta) = eval_const_int(lhs, loop_consts, let_consts, next)?;
-            let (b, _) = eval_const_int(rhs, loop_consts, let_consts, next)?;
+            let (b, tb) = eval_const_int(rhs, loop_consts, let_consts, next)?;
+            if ta != tb {
+                return None;
+            }
             let res = match op {
                 IrBinOp::Add => a.checked_add(b)?,
                 IrBinOp::Sub => a.checked_sub(b)?,
@@ -4071,6 +4119,7 @@ pub struct PrimalTape<'a> {
     phis: [TapePhi; MAX_TAPE_PHIS],
     phi_len: usize,
     cond_count: u16,
+    remaining_iterations: usize,
     root_block: TapeBlock,
     ret_slot: Option<u16>,
     arena: DiffArena<'a>,
@@ -4100,6 +4149,7 @@ impl<'a> PrimalTape<'a> {
             phis: [TapePhi { phi_slot: 0, then_slot: 0, else_slot: 0 }; MAX_TAPE_PHIS],
             phi_len: 0,
             cond_count: 0,
+            remaining_iterations: MAX_LOOP_ITERATIONS,
             root_block: TapeBlock::EMPTY,
             ret_slot: None,
             arena: DiffArena::new(),
@@ -4558,14 +4608,20 @@ impl<'a> PrimalTape<'a> {
                     let Some((s_val, s_ty)) = eval_const_int(start, loop_consts, let_consts, next) else {
                         return Err(DiffError::UnboundedReverseLoop);
                     };
-                    let Some((e_val, _)) = eval_const_int(end, loop_consts, let_consts, next) else {
+                    let Some((e_val, e_ty)) = eval_const_int(end, loop_consts, let_consts, next) else {
                         return Err(DiffError::UnboundedReverseLoop);
                     };
+                    if s_ty != e_ty {
+                        return Err(DiffError::UnboundedReverseLoop);
+                    }
                     if e_val > s_val {
                         let trips = e_val.abs_diff(s_val);
                         if trips > MAX_UNROLL_ITERS as u64 {
                             return Err(DiffError::UnboundedReverseLoop);
                         }
+                        // Nested empty loops consume work without allocating tape statements.
+                        self.remaining_iterations = self.remaining_iterations
+                            .checked_sub(trips as usize).ok_or(DiffError::TapeOverflow)?;
                         let saved_loop_consts = *loop_consts;
                         for k in s_val..e_val {
                             let iter_scope_len = scope.len;
@@ -6401,6 +6457,46 @@ fn eval_tape_backward_block<'a>(
 // ============================================================================
 // Unit Tests
 // ============================================================================
+
+#[test]
+fn empty_loop_nests_consume_gradient_work_budget() {
+    fn repeat<'a>(var: &'a str, body: &'a [IrStmt<'a>]) -> IrStmt<'a> {
+        IrStmt::ForRange {
+            var,
+            start: IrExpr::LitU32(0),
+            end: IrExpr::LitU32(32),
+            body,
+        }
+    }
+    let inner = [repeat("k", &[])];
+    let middle = [repeat("j", &inner)];
+    let body = [repeat("i", &middle), IrStmt::Return(Some(IrExpr::Var("x")))];
+    let f = IrFn {
+        name: "empty_loops",
+        params: &[crate::emit::IrFnParam { name: "x", ty: IrTy::F32 }],
+        ret: IrTy::F32,
+        body: &body,
+    };
+    assert!(matches!(PrimalTape::record(&f), Err(DiffError::TapeOverflow)));
+    assert_eq!(
+        eval_symbolic_grad_fn(&f, "x", &[("x", EvalVal::F32(1.0))]),
+        Err(DiffError::UnsupportedExpr("loop iteration limit")),
+    );
+}
+
+#[test]
+fn cpu_primal_numeric_edges() {
+    use EvalVal::{F32, I32, U32};
+    let mut arena = DiffArena::new();
+    let zero = arena.lit_i32(0).unwrap();
+    let div = arena.binary(IrBinOp::Div, zero, zero).unwrap();
+    assert!(arena.eval(div, &[]).is_err());
+    assert_eq!(eval_binary(IrBinOp::Div, I32(i32::MIN), I32(-1)).unwrap(), I32(i32::MIN));
+    assert_eq!(eval_binary(IrBinOp::Shr, I32(-2), U32(33)).unwrap(), I32(-1));
+    assert_eq!(eval_binary(IrBinOp::Shl, U32(1), U32(32)).unwrap(), U32(1));
+    assert_eq!(eval_call("fma", &[F32(f32::MAX), F32(2.0), F32(-f32::MAX)]).unwrap(), F32(f32::MAX));
+    assert!(eval_construct(IrTy::Vec3, &[F32(1.0), F32(2.0)]).is_err());
+}
 
 #[cfg(test)]
 mod tests {

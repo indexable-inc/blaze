@@ -358,11 +358,25 @@ fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
     acc
 }
 
+// A negative infinity masks a key, even when it occupies the entire first tile.
+// Equal positive infinities share mass. NaNs still propagate through exp.
+#[inline]
+fn softmax_weight(score: f32, maximum: f32) -> f32 {
+    if score == f32::NEG_INFINITY {
+        0.0
+    } else if score == maximum {
+        1.0
+    } else {
+        exp(score - maximum)
+    }
+}
+
 /// Reference two-pass scaled dot-product attention `softmax((Q K^T) * scale) V` operating purely
 /// on caller-provided slices (zero heap allocations, `#![no_std]`).
 ///
 /// Shapes (row-major): `q: [seq_q, head_dim]`, `k: [seq_kv, head_dim]`, `v: [seq_kv, head_dim]`,
 /// `out: [seq_q, head_dim]`. When `causal` is `true`, keys with `j > i` are masked out.
+/// Negative-infinite scores have zero weight and positive-infinite maxima share mass.
 pub fn naive_attention_f32(
     q: &[f32],
     k: &[f32],
@@ -401,10 +415,12 @@ pub fn naive_attention_f32(
         // Pass 2: accumulate unnormalized softmax weights and weighted value vectors.
         let mut denom = 0.0f32;
         for (k_row, v_row) in keys.zip(v.chunks_exact(head_dim)) {
-            let p = exp(dot_slice(q_row, k_row) * scale - m_max);
+            let p = softmax_weight(dot_slice(q_row, k_row) * scale, m_max);
             denom += p;
-            for (o, &vj) in out_row.iter_mut().zip(v_row.iter()) {
-                *o += p * vj;
+            if p != 0.0 {
+                for (o, &vj) in out_row.iter_mut().zip(v_row.iter()) {
+                    *o += p * vj;
+                }
             }
         }
 
@@ -466,18 +482,26 @@ pub fn flash_attention_f32(
 
             // 2. Online-softmax rescaling of previous running statistics.
             let m_new = if m_i > m_tile { m_i } else { m_tile };
-            let alpha = if m_i == f32::NEG_INFINITY { 0.0 } else { exp(m_i - m_new) };
+            let alpha = softmax_weight(m_i, m_new);
             l_i *= alpha;
-            for o in out_row.iter_mut() {
-                *o *= alpha;
+            // Discard prior values when their mass vanishes. Multiplying
+            // infinity by zero would poison the new tile with NaNs.
+            if alpha == 0.0 && !l_i.is_nan() {
+                out_row.fill(0.0);
+            } else {
+                for o in out_row.iter_mut() {
+                    *o *= alpha;
+                }
             }
 
             // 3. Fused tile `P_tile @ V_tile` accumulation under `m_new`.
             for (k_row, v_row) in keys.by_ref().take(bc).zip(&mut values) {
-                let p = exp(dot_slice(q_row, k_row) * scale - m_new);
+                let p = softmax_weight(dot_slice(q_row, k_row) * scale, m_new);
                 l_i += p;
-                for (o, &vj) in out_row.iter_mut().zip(v_row.iter()) {
-                    *o += p * vj;
+                if p != 0.0 {
+                    for (o, &vj) in out_row.iter_mut().zip(v_row.iter()) {
+                        *o += p * vj;
+                    }
                 }
             }
             m_i = m_new;
@@ -492,4 +516,28 @@ pub fn flash_attention_f32(
         }
     }
     Ok(())
+}
+
+#[test]
+fn infinite_scores_agree_across_tile_boundaries() {
+    let inf = f32::INFINITY;
+    let keys = [-inf, 0.0, inf];
+    let values = [f32::NAN, inf, 5.0];
+    let mut out = [0.0];
+    naive_attention_f32(&[1.0], &keys, &values, &mut out, 1, 3, 1, 1.0, false).unwrap();
+    assert_eq!(out, [5.0]);
+    for bc in 1..=3 {
+        flash_attention_f32(&[1.0], &keys, &values, &mut out, 1, 3, 1, 1.0, false, bc).unwrap();
+        assert_eq!(out, [5.0]);
+    }
+    for (keys, expected) in [([-inf, 1.0, -inf], 4.0), ([inf, 0.0, inf], 3.0), ([-inf; 3], 0.0)] {
+        let values = [1.0, 4.0, 5.0];
+        let mut out = [0.0];
+        naive_attention_f32(&[1.0], &keys, &values, &mut out, 1, 3, 1, 1.0, false).unwrap();
+        assert_eq!(out, [expected]);
+        for bc in 1..=3 {
+            flash_attention_f32(&[1.0], &keys, &values, &mut out, 1, 3, 1, 1.0, false, bc).unwrap();
+            assert_eq!(out, [expected]);
+        }
+    }
 }

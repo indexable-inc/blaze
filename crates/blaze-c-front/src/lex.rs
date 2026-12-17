@@ -1166,6 +1166,9 @@ impl IntegerLiteral {
 }
 
 pub(crate) fn dialect_integer(bytes: &[u8], dialect: CDialect, lang: Lang) -> Option<IntegerLiteral> {
+    if lang == Lang::C && !dialect.is_c23() && bytes.contains(&b'\'') {
+        return None;
+    }
     let literal = decode_integer(bytes)?;
     if literal.bit_precise && (!dialect.is_c23() || lang == Lang::Cxx) {
         return None;
@@ -1379,7 +1382,8 @@ pub(crate) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: 
                     }
                     val
                 }
-                other => other as u32,
+                // An unknown escape must not silently change a #if branch.
+                _ => return None,
             }
         } else if start_quote != 0 && !current.is_ascii() {
             let Ok(text) = core::str::from_utf8(body.get(i..)?) else { return None };
@@ -1420,10 +1424,23 @@ fn integer_signed_range_depends_on_radix_and_suffix() {
     assert_eq!(parse_int_literal(b"0xffffffffffffffffLL"), Some((u64::MAX, true)));
     assert_eq!(parse_int_literal(b"0xffffffffffffffffwb"), None);
     assert_eq!(parse_int_literal(b"0xffffffffffffffffuwb"), Some((u64::MAX, true)));
+    assert_eq!(parse_int_literal(b"037777777777UL"), Some((u32::MAX as u64, true)));
+    assert_eq!(parse_int_literal(b"0b101LLu"), Some((5, true)));
+    assert_eq!(parse_int_literal(b"08"), None);
+    assert_eq!(parse_int_literal(b"1lL"), None);
+    assert_eq!(parse_int_literal(b"1uLu"), None);
+    assert!(dialect_integer(b"1'2", CDialect::C17, Lang::C).is_none());
+    let long = decode_integer(b"0xffffffffL");
+    assert_eq!(long.as_ref().and_then(|n| n.ordinary_type(true)), Some((false, true)));
+    assert_eq!(long.as_ref().and_then(|n| n.ordinary_type(false)), Some((true, false)));
 }
 
 #[test]
 fn character_escape_width_and_plain_char_promotion() {
+    assert_eq!(parse_char_literal(br"'\8'"), None);
+    assert_eq!(parse_char_literal(br"'\q'"), None);
+    assert_eq!(parse_target_char_literal(br"L'\xffffffff'", true, IntKind::Int), Some(-1));
+    assert_eq!(parse_target_char_literal(br"L'\x10000'", true, IntKind::UShort), None);
     assert_eq!(parse_target_char_literal(br"'\377'", true, IntKind::Int), Some(-1));
     assert_eq!(parse_target_char_literal(br"'\xff'", false, IntKind::Int), Some(255));
     assert_eq!(parse_target_char_literal(br"u8'\xff'", true, IntKind::Int), Some(255));

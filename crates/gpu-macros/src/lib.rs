@@ -89,7 +89,32 @@ pub fn derive_shader_struct(input: TokenStream) -> TokenStream {
 /// Compile a plain Rust GPU helper function to both runnable CPU Rust and `pub mod <name> { pub const IR: gpu::emit::IrFn }`.
 #[proc_macro_attribute]
 pub fn helper(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    if let Err(e) = check_input(&item) {
+        return e.into_tokens();
+    }
     ir::expand_helper(item)
+}
+
+// Bound the whole tree before collecting slices or lowering groups. Per-frame
+// limits alone allow many individually small groups to expand without bound.
+fn check_input(input: &TokenStream) -> Result<(), Error> {
+    let mut remaining = 65_536usize;
+    let mut stack = vec![input.clone().into_iter()];
+    while let Some(iter) = stack.last_mut() {
+        let Some(token) = iter.next() else {
+            let _ = stack.pop();
+            continue;
+        };
+        remaining = remaining.checked_sub(1)
+            .ok_or_else(|| Error::new(token.span(), "GPU macro input exceeds 65536 tokens"))?;
+        if let TokenTree::Group(group) = token {
+            if stack.len() > 64 {
+                return Err(Error::new(group.span(), "GPU macro input exceeds 64 nested groups"));
+            }
+            stack.push(group.stream().into_iter());
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -263,9 +288,7 @@ fn split_separator(tokens: &[TokenTree], separator: char) -> Option<(&[TokenTree
         } else if is_punct(token, '>') {
             angle_depth = angle_depth.saturating_sub(1);
         } else if angle_depth == 0 && is_punct(token, separator) {
-            let (head, rest) = tokens.split_at_checked(i)?;
-            let (sep, tail) = rest.split_first()?;
-            return Some((head, sep, tail));
+            return Some((tokens.get(..i)?, token, tokens.get(i + 1..)?));
         }
     }
     None
@@ -342,6 +365,7 @@ fn parse_kernel_attr(attr: TokenStream, what: &str, fallback_span: Span) -> Resu
     let usage = || {
         format!("{what}: write `#[gpu::kernel(threads = 64)]`, `(8, 8)`, `(4, 4, 4)` (with optional `, ir`)")
     };
+    check_input(&attr)?;
     let tokens: Vec<TokenTree> = attr.into_iter().collect();
     let parts = split_top_level_commas(&tokens);
     let mut found = None;
@@ -409,6 +433,7 @@ fn parse_kernel_attr(attr: TokenStream, what: &str, fallback_span: Span) -> Resu
 }
 
 fn parse_fn(item: TokenStream, attr: &str) -> Result<ParsedFn, Error> {
+    check_input(&item)?;
     let tokens: Vec<TokenTree> = item.into_iter().collect();
     if tokens.is_empty() {
         return Err(Error::new(Span::call_site(), format!("#[gpu::{attr}] expects a function")));
@@ -887,6 +912,7 @@ struct ParsedStruct {
 }
 
 fn parse_derive_input(input: TokenStream, derive_name: &str) -> Result<ParsedStruct, Error> {
+    check_input(&input)?;
     let tokens: Vec<TokenTree> = input.into_iter().collect();
     if tokens.is_empty() {
         return Err(Error::new(Span::call_site(), format!("#[derive(gpu::{derive_name})] expects a type definition")));

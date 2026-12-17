@@ -366,16 +366,23 @@ impl EntryDesc {
 /// family, and WebGPU's `maxComputeInvocationsPerWorkgroup` limit is at most it.
 pub const MAX_THREADS: u32 = 1024;
 
+pub(crate) const fn check_workgroup([x, y, z]: [u32; 3]) -> Result<(), &'static str> {
+    if x == 0 || y == 0 || z == 0 {
+        return Err("a kernel's workgroup has at least one thread on each axis");
+    }
+    if x > MAX_THREADS / y / z {
+        return Err("a kernel's workgroup holds at most 1024 threads (Metal's limit on every GPU family)");
+    }
+    Ok(())
+}
+
 /// What a stage may take and return; `#[gpu::vertex]`, `#[gpu::fragment]` and `#[gpu::kernel]`
 /// evaluate it on the entry they write, so a signature that breaks it fails to compile with the
 /// rule it broke.
 pub const fn check(e: &EntryDesc) -> Result<(), &'static str> {
     if let Stage::Compute { x, y, z } = e.stage {
-        if x == 0 || y == 0 || z == 0 {
-            return Err("a kernel's workgroup has at least one thread on each axis");
-        }
-        if x > MAX_THREADS / y / z {
-            return Err("a kernel's workgroup holds at most 1024 threads (Metal's limit on every GPU family)");
+        if let Err(reason) = check_workgroup([x, y, z]) {
+            return Err(reason);
         }
     }
     let mut i = 0;

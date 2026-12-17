@@ -369,7 +369,7 @@ fn eval_softmax(
         for (row_in, row_out) in input.chunks_exact(cols).zip(out.chunks_exact_mut(cols)) {
             let mut max_val = f32::NEG_INFINITY;
             for &x in row_in {
-                if x > max_val {
+                if x.is_nan() || x > max_val {
                     max_val = x;
                 }
             }
@@ -382,7 +382,8 @@ fn eval_softmax(
                 *dst = e;
                 sum += e;
             }
-            if sum > 0.0 {
+            // A NaN denominator invalidates every probability in this slice.
+            if sum != 0.0 {
                 let inv = 1.0 / sum;
                 for dst in row_out.iter_mut() {
                     *dst *= inv;
@@ -394,7 +395,7 @@ fn eval_softmax(
         for c in 0..cols {
             let mut max_val = f32::NEG_INFINITY;
             for &x in input.iter().skip(c).step_by(cols) {
-                if x > max_val {
+                if x.is_nan() || x > max_val {
                     max_val = x;
                 }
             }
@@ -407,7 +408,8 @@ fn eval_softmax(
                 *dst = e;
                 sum += e;
             }
-            if sum > 0.0 {
+            // A NaN denominator invalidates every probability in this slice.
+            if sum != 0.0 {
                 let inv = 1.0 / sum;
                 for dst in out.iter_mut().skip(c).step_by(cols) {
                     *dst *= inv;
@@ -558,13 +560,13 @@ fn eval_flash_attention(p: FlashEval<'_>) -> Result<Vec<f32>, EvalError> using a
                     }
                     let s = dot * scale;
                     *score_slot = s;
-                    if s > m_tile {
+                    if s.is_nan() || s > m_tile {
                         m_tile = s;
                     }
                 }
             }
 
-            let m_new = if m_i > m_tile { m_i } else { m_tile };
+            let m_new = if m_i.is_nan() || m_i > m_tile { m_i } else { m_tile };
             if m_new != f32::NEG_INFINITY {
                 let alpha = if m_i == f32::NEG_INFINITY { 0.0 } else { exp_f32(m_i - m_new) };
                 for slot in out_row.iter_mut() {

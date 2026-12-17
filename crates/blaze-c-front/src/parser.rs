@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-use blaze_c::{CSafetyMode, FrontState, NONE};
+use blaze_c::{CDialect, CSafetyMode, FrontState, NONE};
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, DropWith, LinearGuard, Refused};
 
@@ -13,7 +13,7 @@ use crate::ast::{
     Ast, AstError, BinaryOp, BuiltinTyKind, DeclFlags, MOST_DEPTH, NodeId, NodeKind, NodeRange,
     UnaryOp,
 };
-use crate::lex::{Keyword as K, TokenKind as T};
+use crate::lex::{Keyword as K, Lang, TokenKind as T};
 use crate::pp::{PpError, PpToken, Preprocessor, Sym};
 use crate::source::Span;
 
@@ -109,8 +109,8 @@ struct Parser<'a> {
     visible: &'a mut CompactVec<Option<bool>>,
     bindings: &'a mut CompactVec<Binding>,
     pack_markers: &'a mut CompactVec<NodeId>,
-    // Advances consume matched tokens only. The cursor is bounded by the
-    // length of the non-ZST PpToken slice, including at EOF.
+    // Each grammar loop consumes a token or exits. The preprocessor caps
+    // the output slice, and no production rewinds this cursor.
     pos: usize,
 }
 
@@ -166,6 +166,7 @@ pub(crate) fn infix(kind: T) -> Option<(BinaryOp, u8)> {
 #[derive(Clone, Copy)]
 struct Specifiers {
     ty: NodeId,
+    builtin: Option<BuiltinTyKind>,
     record: NodeId,
     span: Span,
     flags: u16,
@@ -187,8 +188,19 @@ enum DeclaratorMode {
     Abstract,
 }
 
+// A parenthesized expression keeps several production frames live at
+// once. Keep this stack budget separate from the iterative AST walk.
+pub(crate) const MAX_PARSE_DEPTH: usize = 64;
+
 fn check_depth(depth: usize) -> Result<(), ParseError> {
-    if depth > MOST_DEPTH {
+    if depth > MAX_PARSE_DEPTH {
+        return Err(AstError::DepthExceeded { max_depth: MAX_PARSE_DEPTH }.into());
+    }
+    Ok(())
+}
+
+fn check_chain(len: usize) -> Result<(), ParseError> {
+    if len > MOST_DEPTH {
         return Err(AstError::DepthExceeded { max_depth: MOST_DEPTH }.into());
     }
     Ok(())
@@ -618,14 +630,78 @@ impl Parser<'_> {
             }
         }
         let quals = flags & QUALIFIERS;
+        let mut builtin_kind = None;
         if ty.is_none() {
             let kind = (!builtin.is_empty()).then(|| builtin.kind()).flatten()
                 .ok_or_else(|| self.expected("C type specifier"))?;
             ty = self.ast.push_builtin_ty(kind, quals as u8, NONE, self.through_previous(span))?;
+            builtin_kind = Some(kind);
         } else if quals != 0 {
             ty = self.ast.push_qualified_ty(ty, quals as u8, self.through_previous(span))?;
         }
-        Ok(Specifiers { ty, record, span, flags, is_typedef, safety })
+        Ok(Specifiers { ty, builtin: builtin_kind, record, span, flags, is_typedef, safety })
+    }
+
+    fn strict_c(&self) -> bool {
+        self.pp.lang == Lang::C
+            && matches!(self.pp.dialect, CDialect::C11 | CDialect::C17 | CDialect::C23)
+    }
+
+    // Diagnose only literal bounds here. General constant expressions and
+    // target-dependent sizes need semantic evaluation by the layout provider.
+    fn check_literal_bound(&self, id: NodeId, allow_zero: bool) -> Result<Option<u64>, ParseError> {
+        let row = self.ast.get(id).ok_or(AstError::InvalidNode { id })?;
+        let negated = row.kind == NodeKind::ExprUnary && row.flags == UnaryOp::Neg as u16;
+        let positive = row.kind == NodeKind::ExprUnary && row.flags == UnaryOp::Plus as u16;
+        let operand = if negated || positive { NodeId(row.lhs) } else { id };
+        if let Some((value, unsigned)) = self.ast.int_lit_value(operand) {
+            if (value == 0 && !allow_zero) || (value != 0 && negated && !unsigned) {
+                return Err(self.expected(if allow_zero { "nonnegative bound" } else { "positive bound" }));
+            }
+            if negated && unsigned {
+                // Unary minus wraps at the literal's selected C integer width.
+                let literal = self.ast.get(operand).ok_or(AstError::InvalidNode { id: operand })?;
+                let mask = if literal.flags & 2 != 0 { u64::MAX } else { u64::from(u32::MAX) };
+                return Ok(Some(value.wrapping_neg() & mask));
+            }
+            return Ok(Some(value));
+        }
+        Ok(None)
+    }
+
+    fn check_bitfield(&self, spec: Specifiers, ty: NodeId, width: Option<u64>) -> Result<(), ParseError> {
+        use BuiltinTyKind as B;
+        if ty != spec.ty {
+            return Err(self.expected("integer bit-field type"));
+        }
+        let bits = match spec.builtin {
+            Some(B::Bool) => 1,
+            Some(B::Char | B::SChar | B::UChar) => 8,
+            Some(B::Short | B::UShort) => 16,
+            Some(B::Int | B::UInt) => 32,
+            Some(B::Long | B::ULong) => if self.pp.long_is_64 { 64 } else { 32 },
+            Some(B::LongLong | B::ULongLong) => 64,
+            Some(B::Int128 | B::UInt128) => 128,
+            Some(B::Void | B::Float | B::Double | B::LongDouble | B::Float16 | B::Float128) => {
+                return Err(self.expected("integer bit-field type"));
+            }
+            None => {
+                let mut row = self.ast.get(ty).ok_or(AstError::InvalidNode { id: ty })?;
+                if row.kind == NodeKind::TyAttributed {
+                    let base = NodeId(row.lhs);
+                    row = self.ast.get(base).ok_or(AstError::InvalidNode { id: base })?;
+                }
+                if row.kind != NodeKind::TyNamed {
+                    return Err(self.expected("integer bit-field type"));
+                }
+                return Ok(());
+            }
+            Some(B::BitIntSigned | B::BitIntUnsigned) => return Ok(()),
+        };
+        if self.pp.lang == Lang::C && width.is_some_and(|n| n > bits) {
+            return Err(self.expected("bit-field width within the declared type"));
+        }
+        Ok(())
     }
 
     fn record_type(
@@ -641,6 +717,7 @@ impl Parser<'_> {
         let is_union = word == K::Union;
         let mut decl = NodeId::NONE;
         if self.eat(T::LBrace) {
+            let mut has_named_field = false;
             let mut fields = LinearGuard::new(
                 CompactVec::new(),
                 |v: CompactVec<NodeId>| v.drop_with(alloc),
@@ -656,11 +733,21 @@ impl Parser<'_> {
                     } else {
                         self.object_declarator(spec.ty, DeclaratorMode::Named, depth + 1)?
                     };
+                    let field_ty = self.ast.get(ty).ok_or(AstError::InvalidNode { id: ty })?;
+                    if field_ty.kind == NodeKind::TyArray && field_ty.rhs == NONE {
+                        if is_union || !has_named_field || self.kind(0) != T::Semi || self.kind(1) != T::RBrace {
+                            return Err(self.expected("flexible array last in a struct after a named field"));
+                        }
+                    }
                     let width = if self.eat(T::Colon) {
-                        self.expression(CONDITIONAL, depth + 1)?
+                        let width = self.expression(CONDITIONAL, depth + 1)?;
+                        let bound = self.check_literal_bound(width, name.is_none())?;
+                        self.check_bitfield(spec, ty, bound)?;
+                        width
                     } else {
                         NodeId::NONE
                     };
+                    has_named_field |= !name.is_none();
                     let span = self.through_previous(spec.span);
                     let field = self.ast.push_field_decl(name, ty, width, span)?;
                     fields.try_push(field)?;
@@ -670,10 +757,13 @@ impl Parser<'_> {
                 }
                 self.require_token(T::Semi)?;
             }
+            if !has_named_field && self.strict_c() {
+                return Err(self.expected("named C record field"));
+            }
             let range = self.ast.push_list(fields.as_slice())?;
             let span = self.through_previous(start);
             decl = self.ast.push_record_decl(is_union, tag, range, span)?;
-            if let Some(pack) = self.record_pack(start_pos) {
+            if let Some(pack) = self.record_pack(start_pos)? {
                 let marker = self.ast.push_node(NodeKind::PragmaPack, 0, pack, NONE, span)?;
                 self.pack_markers.try_push(marker)?;
             }
@@ -684,17 +774,20 @@ impl Parser<'_> {
         Ok((ty, decl))
     }
 
-    fn record_pack(&self, start_pos: usize) -> Option<u32> {
+    fn record_pack(&self, start_pos: usize) -> Result<Option<u32>, ParseError> {
         let events = self.pp.pack_events();
         let start = events.partition_point(|event| event.token_index as usize <= start_pos);
         let previous = start.checked_sub(1)
             .and_then(|i| events.get(i))
             .and_then(|event| event.pack);
-        previous.or_else(|| {
-            events.get(start..)?.iter()
-                .take_while(|event| (event.token_index as usize) < self.pos)
-                .find_map(|event| event.pack)
-        })
+        // The AST can record one packing alignment per definition.
+        if events.iter().skip(start)
+            .take_while(|event| (event.token_index as usize) < self.pos)
+            .any(|event| event.pack != previous)
+        {
+            return Err(self.expected("constant packing throughout a record definition"));
+        }
+        Ok(previous)
     }
 
     fn declarator(
@@ -706,7 +799,7 @@ impl Parser<'_> {
         check_depth(depth)?;
         let start = ops.len();
         while self.kind(0) == T::Star {
-            check_depth(depth + ops.len())?;
+            check_chain(ops.len() + 1)?;
             let span = self.span();
             self.pos += 1;
             let quals = self.qualifiers();
@@ -734,18 +827,20 @@ impl Parser<'_> {
             let span = self.span();
             let op = match self.kind(0) {
                 T::LBracket => {
-                    check_depth(depth + ops.len())?;
+                    check_chain(ops.len() + 1)?;
                     self.pos += 1;
                     let len = if self.kind(0) == T::RBracket {
                         NodeId::NONE
                     } else {
-                        self.expression(ASSIGNMENT, depth + 1)?
+                        let len = self.expression(ASSIGNMENT, depth + 1)?;
+                        let _ = self.check_literal_bound(len, !self.strict_c())?;
+                        len
                     };
                     self.require_token(T::RBracket)?;
                     Derived::Array { len, span: self.through_previous(span) }
                 }
                 T::LParen => {
-                    check_depth(depth + ops.len())?;
+                    check_chain(ops.len() + 1)?;
                     self.pos += 1;
                     let (params, variadic) = self.parameters(depth + 1)?;
                     Derived::Function { params, variadic, span: self.through_previous(span) }
@@ -794,6 +889,10 @@ impl Parser<'_> {
             let adjust = index == 0 && matches!(mode, DeclaratorMode::Parameter);
             ty = match *op {
                 Derived::Pointer { quals, span } => self.ast.push_pointer_ty(ty, quals, span)?,
+                Derived::Array { len, .. } if index != 0 && len.is_none()
+                    && matches!(ops.get(index - 1), Some(Derived::Array { .. })) => {
+                    return Err(self.expected("complete array element type"));
+                }
                 Derived::Array { span, .. } if adjust => self.ast.push_pointer_ty(ty, 0, span)?,
                 Derived::Array { len, span } => self.ast.push_array_ty(ty, len, span)?,
                 Derived::Function { params, variadic, span } => {
@@ -1209,8 +1308,11 @@ impl Parser<'_> {
         check_depth(depth)?;
         let start = self.span();
         let mut lhs = self.prefix(depth)?;
+        let mut chain = 0;
         loop {
             if minimum <= CONDITIONAL && self.eat(T::Question) {
+                chain += 1;
+                check_chain(chain)?;
                 let yes = self.expression(COMMA, depth + 1)?;
                 self.require_token(T::Colon)?;
                 let no = self.expression(CONDITIONAL, depth + 1)?;
@@ -1223,6 +1325,8 @@ impl Parser<'_> {
             if rank < minimum {
                 break;
             }
+            chain += 1;
+            check_chain(chain)?;
             self.pos += 1;
             let rhs_minimum = rank + u8::from(rank != ASSIGNMENT);
             let rhs = self.expression(rhs_minimum, depth + 1)?;
@@ -1283,6 +1387,7 @@ impl Parser<'_> {
     fn postfix(&mut self, depth: usize) -> Result<NodeId, ParseError> using alloc: Alloc<'_> {
         let start = self.span();
         let mut expr = self.primary(depth)?;
+        let mut chain = 0;
         loop {
             expr = match self.kind(0) {
                 T::LParen => {
@@ -1332,6 +1437,8 @@ impl Parser<'_> {
                 | T::GtGtEq | T::Hash | T::HashHash | T::ColonColon | T::ArrowStar | T::DotStar
                 | T::Spaceship | T::Invalid => break,
             };
+            chain += 1;
+            check_chain(chain)?;
         }
         Ok(expr)
     }

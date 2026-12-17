@@ -39,6 +39,8 @@ pub enum EmitError {
     SpirvValidation(SpirvValidationError),
     /// The safety policy requires a loop guard that PTX emission cannot encode.
     PtxLoopFuelRequired,
+    /// Supplied uniform metadata is inconsistent with the binding or its byte layout.
+    InvalidUniformLayout { what: &'static str },
 }
 
 impl EmitError {
@@ -50,6 +52,7 @@ impl EmitError {
             Self::Lower(e) => e.describe(),
             Self::SpirvValidation(e) => e.describe(),
             Self::PtxLoopFuelRequired => "PTX emission cannot instrument required loop fuel",
+            Self::InvalidUniformLayout { what } => what,
         }
     }
 }
@@ -285,6 +288,48 @@ pub struct UniformLayoutSpec<'a> {
     pub fields: &'a [UniformFieldSpec<'a>],
 }
 
+impl UniformLayoutSpec<'_> {
+    // Field types are opaque hashes. The producer supplies target-specific alignments
+    // and strides. Check the resulting byte ranges independently of declaration order.
+    fn validate(&self, expected: UniformSchemaHash) -> Result<(), EmitError> using alloc: Alloc<'_> {
+        if self.schema_hash == UniformSchemaHash::NONE || self.schema_hash != expected {
+            return Err(EmitError::InvalidUniformLayout { what: "uniform binding schema mismatch" });
+        }
+        if !self.align.is_power_of_two() || self.size == 0 || self.size % self.align != 0 {
+            return Err(EmitError::InvalidUniformLayout {
+                what: "invalid uniform struct alignment or tail padding",
+            });
+        }
+        let mut ranges = Vec::with_capacity(self.fields.len());
+        for field in self.fields {
+            if !field.align.is_power_of_two()
+                || field.align > self.align
+                || field.offset % field.align != 0
+                || field.size == 0
+            {
+                ranges.free();
+                return Err(EmitError::InvalidUniformLayout {
+                    what: "invalid uniform field size or alignment",
+                });
+            }
+            let Some(end) = field.offset.checked_add(field.size).filter(|&end| end <= self.size) else {
+                ranges.free();
+                return Err(EmitError::InvalidUniformLayout {
+                    what: "uniform field exceeds struct size",
+                });
+            };
+            ranges.push((field.offset, end));
+        }
+        ranges.as_mut_slice().sort_unstable_by_key(|range| range.0);
+        let overlap = ranges.as_slice().windows(2).any(|pair| pair[0].1 > pair[1].0);
+        ranges.free();
+        if overlap {
+            return Err(EmitError::InvalidUniformLayout { what: "overlapping uniform fields" });
+        }
+        Ok(())
+    }
+}
+
 /// Owned zero-stored-allocator field entry inside [`UniformLayoutSnapshot`].
 #[blaze::linear]
 pub struct UniformFieldOwned {
@@ -458,6 +503,9 @@ pub fn compile_shader_blob(
     func_idx: usize,
     opts: ShaderBlobOpts<'_>,
 ) -> Result<CompiledShaderBlob, EmitError> using alloc: Alloc<'_> {
+    if let Some(layout) = opts.uniform_layout {
+        layout.validate(opts.uniform_schema_hash)?;
+    }
     let safe = verify_safe_gpu_air(module, verified, func_idx, opts.safety_policy)?;
     let safety_cert = *safe.cert();
     let emit_opts = GpuEmitOpts::new()
@@ -951,6 +999,37 @@ mod tests {
         SnapshotPair, UniformFieldDiffKind, UniformFieldSpec, UniformLayoutSpec, compile_shader_blob,
         diff_shader_and_const_blobs, diff_shader_blobs, hash_uniform_layout, pair_snapshots,
     };
+
+    #[test]
+    fn uniform_layout_checks_offsets_padding_and_schema() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let hash = super::UniformSchemaHash(1);
+            let vector = UniformFieldSpec {
+                name: "v", field_type_hash: 1, offset: 0, size: 12, align: 16,
+            };
+            let scalar = UniformFieldSpec {
+                name: "s", field_type_hash: 2, offset: 12, size: 4, align: 4,
+            };
+            let fields = [scalar, vector];
+            let layout = UniformLayoutSpec { schema_hash: hash, size: 16, align: 16, fields: &fields };
+            assert_eq!(layout.validate(hash), Ok(()));
+            assert!(layout.validate(super::UniformSchemaHash(2)).is_err());
+            assert!(UniformLayoutSpec { size: 20, ..layout }.validate(hash).is_err());
+            for bad in [
+                UniformFieldSpec { offset: 8, ..scalar },
+                UniformFieldSpec { offset: 13, ..scalar },
+                UniformFieldSpec { offset: u32::MAX - 3, ..scalar },
+                UniformFieldSpec { align: 0, ..scalar },
+                UniformFieldSpec { align: 3, ..scalar },
+            ] {
+                let invalid = [vector, bad];
+                assert!(UniformLayoutSpec { fields: &invalid, ..layout }.validate(hash).is_err());
+            }
+        }
+        counting.assert_empty();
+    }
 
     #[test]
     fn snapshot_pairs_preserve_first_matches_and_order_by_key() {

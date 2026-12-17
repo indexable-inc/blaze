@@ -256,7 +256,7 @@ enum Form {
     Opaque,
     /// Its fields, as the front end laid them out; `exact` when no byte was added that the C
     /// type does not have (so passing it by value is classified as C classifies it).
-    Fields { exact: bool },
+    Fields { exact: bool, contains_aligned: bool },
     /// Its bytes alone.
     Bytes,
 }
@@ -357,13 +357,17 @@ impl<'v, 'r> R<'v, 'r> {
             tag::ARRAY => {
                 let (size, align, exact) = self.layout(row.a, depth + 1)?;
                 match row.flags & tag::INCOMPLETE {
-                    0 => Some((size.checked_mul(join(row.b, row.c))?, align, exact)),
+                    0 => {
+                        let len = join(row.b, row.c);
+                        Some((size.checked_mul(len)?, align, exact && len != 0))
+                    }
                     _ => Some((0, align, false)),
                 }
             }
             tag::RECORD => {
                 let r = self.v.records[at(row.a)];
-                (r.complete == 1).then_some((r.size, u64::from(r.align), self.form[at(row.a)] == Form::Fields { exact: true }))
+                let exact = matches!(self.form[at(row.a)], Form::Fields { exact: true, .. });
+                (r.complete == 1).then_some((r.size, u64::from(r.align), exact))
             }
             tag::ENUM => match self.v.enums[at(row.a)].underlying {
                 NONE => None,
@@ -393,7 +397,7 @@ impl<'v, 'r> R<'v, 'r> {
         let record = (0..self.v.records.len()).any(|k| {
             named(self.rec_name[k])
                 && self.rec[k] == Status::Keep
-                && (!by_value || self.form[k] == Form::Fields { exact: true })
+                && (!by_value || matches!(self.form[k], Form::Fields { exact: true, .. }))
         });
         let enumeration = (0..self.v.enums.len()).any(|k| {
             named(self.enum_name[k]) && self.enums[k] == Status::Keep
@@ -470,13 +474,13 @@ impl<'v, 'r> R<'v, 'r> {
                 }
                 match (self.form[at(row.a)], by_value, call) {
                     (Form::Opaque, true, _) => return Err(fail(Unexpressed::IncompleteByValue)),
-                    (Form::Bytes | Form::Fields { exact: false }, true, true) => {
+                    (Form::Bytes | Form::Fields { exact: false, .. }, true, true) => {
                         return Err(fail(Unexpressed::ByValueNotExact));
                     }
                     (Form::Opaque, false, _)
-                    | (Form::Fields { exact: true }, _, _)
-                    | (Form::Bytes | Form::Fields { exact: false }, false, _)
-                    | (Form::Bytes | Form::Fields { exact: false }, true, false) => {}
+                    | (Form::Fields { exact: true, .. }, _, _)
+                    | (Form::Bytes | Form::Fields { exact: false, .. }, false, _)
+                    | (Form::Bytes | Form::Fields { exact: false, .. }, true, false) => {}
                 }
                 self.rec_ident(out, row.a)
             }
@@ -581,7 +585,10 @@ impl<'v, 'r> R<'v, 'r> {
         let union = r.kind == RecordKind::Union.byte();
         let little = self.v.abi.little_endian == 1;
         let pack = u64::from(r.pack);
-        let mut exact = true;
+        // Empty aggregates and bitfield storage have target-specific call
+        // classification that size and offsets alone cannot establish.
+        let mut exact = r.size != 0;
+        let mut contains_aligned = false;
         let mut cur = 0u64;
         let mut max_align = 1u64;
         let mut name = crate::scoped(String::new());
@@ -599,6 +606,7 @@ impl<'v, 'r> R<'v, 'r> {
         let mut ok = true;
         for (j, field) in fields.iter().enumerate() {
             let part = narrow(j).unwrap_or(NONE);
+            exact &= field.bitfield == 0;
             let (want, size, align, text) = match field.bitfield {
                 // The following field's recorded offset already includes the barrier.
                 1 if field.width == 0 => continue,
@@ -626,6 +634,30 @@ impl<'v, 'r> R<'v, 'r> {
                     (u64::from(unit.offset), u64::from(unit.size), align, (field_name, text))
                 }
                 _ => {
+                    // Follow by-value containment only. Rust forbids even
+                    // transitively aligned records inside packed records.
+                    let mut member = self.ty(self.resolve(field.ty));
+                    for _ in 0..MOST_DEPTH {
+                        if member.kind != tag::ARRAY && member.kind != tag::VA_LIST {
+                            break;
+                        }
+                        member = self.ty(self.resolve(member.a));
+                    }
+                    if member.kind == tag::ARRAY || member.kind == tag::VA_LIST {
+                        ok = false;
+                        break;
+                    }
+                    if member.kind == tag::RECORD {
+                        contains_aligned |= match self.form[at(member.a)] {
+                            Form::Fields { contains_aligned, .. } => contains_aligned,
+                            Form::Bytes => self.v.records[at(member.a)].align > 1,
+                            Form::Opaque => false,
+                        };
+                        if pack != 0 && contains_aligned {
+                            ok = false;
+                            break;
+                        }
+                    }
                     let mut field_name = crate::scoped(String::new());
                     match field.name {
                         NONE => append(&mut field_name, core::format_args!("__anon_{j}")),
@@ -830,7 +862,8 @@ impl<'v, 'r> R<'v, 'r> {
                 ty.as_str()
             ));
         }
-        Ok(Form::Fields { exact })
+        contains_aligned |= align > max_align;
+        Ok(Form::Fields { exact, contains_aligned })
     }
 
     /// The `repr` of record `k` in form `form`.
@@ -1536,7 +1569,7 @@ pub fn render<'a>(
     // A forward reference to a complete record must not permanently drop a call
     // before its fields have been visited. Propagate inexact layouts to a fixed point.
     for row in v.records.iter() {
-        r.form.push(if row.complete == 0 { Form::Opaque } else { Form::Fields { exact: true } });
+        r.form.push(if row.complete == 0 { Form::Opaque } else { Form::Fields { exact: true, contains_aligned: false } });
     }
     r.enums.resize(v.enums.len(), Status::Keep);
     r.typedefs.resize(v.typedefs.len(), Status::Keep);
@@ -1814,7 +1847,11 @@ pub fn render<'a>(
         .into_iter()
         .try_fold(0usize, usize::checked_add)
         .ok_or(RenderError::TooLarge)?;
-    for _round in 0..=total {
+    // A record can lose exactness, inherit explicit alignment and become
+    // byte storage before a dependency drops. Require a stable final pass.
+    let rounds = v.records.len().checked_mul(3).and_then(|extra| total.checked_add(extra))
+        .ok_or(RenderError::TooLarge)?;
+    for round in 0..=rounds {
         let mut changed = false;
         for k in 0..v.records.len() {
             if r.rec[k] != Status::Keep {
@@ -1887,6 +1924,9 @@ pub fn render<'a>(
         }
         if !changed {
             break;
+        }
+        if round == rounds {
+            return Err(RenderError::TooLarge);
         }
     }
 

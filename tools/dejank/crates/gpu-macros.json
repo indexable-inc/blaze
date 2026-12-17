@@ -35,6 +35,16 @@
         "crates/gpu-macros/src/ir.rs",
         "crates/gpu-macros/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H213",
+      "severity": "P1",
+      "summary": "Bound aggregate macro input and preserve signed literals and typed workgroup barriers.",
+      "mechanism": "Use stage-0 slice access, bound token trees before parsing, keep integer negation inside signed literals and recognize Uniform::<()>::workgroup_barrier(). Reject empty shader arrays, unsupported casts, inclusive loops, direct integer zero divisors and invalid literal shifts.",
+      "files": [
+        "crates/gpu-macros/src/ir.rs",
+        "crates/gpu-macros/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -45,6 +55,7 @@
   },
   "conclusions": [
     "H89 source audit — ShaderStruct and Varyings metadata alone cannot establish byte validity for a Pod implementation.",
-    "H185 source audit — Expression lowering accepts up to 1024 parser steps per expression. Resource operands must lower to named variables. The generated Pod and array length assertions are compile-time checks. No builds or tests were run."
+    "H185 source audit — Expression lowering accepts up to 1024 parser steps per expression. Resource operands must lower to named variables. The generated Pod and array length assertions are compile-time checks. No builds or tests were run.",
+    "H213 source audit — Each parsed input allows 65536 tokens and 64 nested groups. Generated gpu::check validates workgroup dimensions. Literal checks do not evaluate dynamic operands. No builds or tests were run."
   ]
 }

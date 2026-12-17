@@ -509,12 +509,44 @@ pub struct StagedBuf {
 }
 
 impl StagedBuf {
-    /// Total byte footprint across all pipeline stages.
+    /// Total bytes across all stages, or u64::MAX for an invalid span or overflow.
     #[inline]
     pub const fn footprint_bytes(&self) -> u64 {
-        (self.layout.span_elems() as u64)
+        let Some(span) = self.layout.checked_span_elems() else { return u64::MAX };
+        if span == 0 || self.elem_bytes == 0 || self.stages == 0 {
+            return u64::MAX;
+        }
+        (span as u64)
             .saturating_mul(self.elem_bytes as u64)
             .saturating_mul(self.stages as u64)
+    }
+
+    fn end_offset(&self, start: u64) -> u64 {
+        // Every power-of-two alignment compatible with the array stride
+        // divides its lowest set bit. Reserve padding before this buffer.
+        let stride = u64::from(self.elem_bytes);
+        let align = stride & stride.wrapping_neg();
+        if align == 0 {
+            return u64::MAX;
+        }
+        start.div_ceil(align).saturating_mul(align).saturating_add(self.footprint_bytes())
+    }
+}
+
+#[test]
+fn staged_capacity_includes_alignment_and_preceding_buffers() {
+    let mut target = TargetModel::CPU_NEON_SME;
+    target.shared_mem_bytes = 7;
+    target.tensor_mem_bytes = 7;
+    let layout = CuteLayout::row_major(1, 1);
+    for space in [SpaceKind::Shared, SpaceKind::TensorMem] {
+        let mut nest = LoopNest::new();
+        nest.stage_mem("byte", space, layout, 1, 1, &target).unwrap();
+        assert_eq!(
+            nest.stage_mem("word", space, layout, 4, 1, &target),
+            Err(RewriteError::SharedMemExceeded { required: 8, available: 7 })
+        );
+        assert_eq!(nest.num_buffers, 1);
     }
 }
 
@@ -630,13 +662,18 @@ impl LoopNest {
     /// Total staged workgroup-shared SRAM footprint, or `u64::MAX` for overflow or an
     /// invalid public buffer count.
     pub fn total_shared_bytes(&self) -> u64 {
+        self.staged_bytes(SpaceKind::Shared)
+    }
+
+    fn staged_bytes(&self, space: SpaceKind) -> u64 {
         let mut total = 0u64;
         let Some(active) = self.buffers.get(..usize::from(self.num_buffers)) else {
             return u64::MAX;
         };
-        for buf in active.iter().flatten() {
-            if buf.space == SpaceKind::Shared {
-                total = total.saturating_add(buf.footprint_bytes());
+        for slot in active {
+            let Some(buf) = slot else { return u64::MAX };
+            if buf.space == space {
+                total = buf.end_offset(total);
             }
         }
         total
@@ -793,7 +830,7 @@ impl LoopNest {
                         .check_bank_conflicts(elem_bytes, target.bank_config())
                         .map_err(RewriteError::BankConflict)?;
                 }
-                let required = self.total_shared_bytes().saturating_add(buf.footprint_bytes());
+                let required = buf.end_offset(self.total_shared_bytes());
                 if required > u64::from(target.shared_mem_bytes) {
                     return Err(RewriteError::SharedMemExceeded {
                         required,
@@ -802,7 +839,7 @@ impl LoopNest {
                 }
             }
             SpaceKind::TensorMem => {
-                let required = buf.footprint_bytes();
+                let required = buf.end_offset(self.staged_bytes(SpaceKind::TensorMem));
                 if required > u64::from(target.tensor_mem_bytes) {
                     return Err(RewriteError::SharedMemExceeded {
                         required,
@@ -1227,12 +1264,14 @@ pub fn bind_config(
     }
     let verified = verify_schedule(cfg.to_schedule(), target)?;
 
-    let staged_shared = nest.total_shared_bytes();
-    if staged_shared > u64::from(target.shared_mem_bytes) {
-        return Err(ScheduleError::SharedMemExceeded {
-            required: staged_shared,
-            available: target.shared_mem_bytes,
-        });
+    for (space, available) in [
+        (SpaceKind::Shared, target.shared_mem_bytes),
+        (SpaceKind::TensorMem, target.tensor_mem_bytes),
+    ] {
+        let required = nest.staged_bytes(space);
+        if required > u64::from(available) {
+            return Err(ScheduleError::SharedMemExceeded { required, available });
+        }
     }
     if target.banks > 0 {
         let bank_cfg = target.bank_config();

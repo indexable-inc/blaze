@@ -1383,15 +1383,9 @@ fn eval_abstract_expr_iter(
                 }
                 AbstractExpr::Scale(_, bits) => {
                     let (sa, va) = results.pop().ok_or(LaxEvalError::InvalidGraph)?;
-                    let factor = f32::from_bits(bits);
-                    let k = LaxVal::from_f32_dyadic(factor);
                     let mut out = buffer(va.len())?;
                     for &x in va.iter() {
-                        out.push(if x.is_neg_inf {
-                            if factor > 0.0 { LaxVal::NEG_INF } else { LaxVal::ZERO }
-                        } else {
-                            x.mul(k)
-                        });
+                        out.push(apply_lax_elem(ElemOp::Scale(bits), x, x, 0, 0)?);
                     }
                     results.push((sa, out));
                 }
@@ -1639,7 +1633,7 @@ fn eval_lax_node(
             );
             for (i, &x) in a.iter().enumerate() {
                 let y = lax_get(b, i)?;
-                out.push(apply_lax_elem(kind, x, y, i / cols, i % cols));
+                out.push(apply_lax_elem(kind, x, y, i / cols, i % cols)?);
             }
             Ok(LinearGuard::dismiss(out))
         }
@@ -1679,6 +1673,9 @@ fn eval_lax_node(
             let d = u32_to_usize(head_dim)?;
             let total = check_lax_elems(s.checked_mul(d).ok_or(LaxEvalError::InvalidGraph)?)?;
             if d == 0 || qv.len() != total || kv.len() != total || vv.len() != total {
+                return Err(LaxEvalError::InvalidGraph);
+            }
+            if !f32::from_bits(scale_bits).is_finite() {
                 return Err(LaxEvalError::InvalidGraph);
             }
             let scale = LaxVal::from_f32_dyadic(f32::from_bits(scale_bits));
@@ -1752,15 +1749,26 @@ fn eval_lax_node(
 }
 
 #[inline]
-fn apply_lax_elem(kind: ElemOp, x: LaxVal, y: LaxVal, row: usize, col: usize) -> LaxVal {
-    match kind {
+fn apply_lax_elem(
+    kind: ElemOp,
+    x: LaxVal,
+    y: LaxVal,
+    row: usize,
+    col: usize,
+) -> Result<LaxVal, LaxEvalError> {
+    Ok(match kind {
         ElemOp::Add => x.add(y),
         ElemOp::Sub => x.sub(y),
         ElemOp::Mul => x.mul(y),
         ElemOp::Scale(bits) => {
             let factor = f32::from_bits(bits);
+            // The mask sentinel only represents negative infinity. Neither
+            // NaN nor positive infinity has a finite-field image.
+            if !factor.is_finite() || (x.is_neg_inf && factor <= 0.0) {
+                return Err(LaxEvalError::InvalidGraph);
+            }
             if x.is_neg_inf {
-                if factor > 0.0 { LaxVal::NEG_INF } else { LaxVal::ZERO }
+                LaxVal::NEG_INF
             } else {
                 x.mul(LaxVal::from_f32_dyadic(factor))
             }
@@ -1774,7 +1782,7 @@ fn apply_lax_elem(kind: ElemOp, x: LaxVal, y: LaxVal, row: usize, col: usize) ->
             }
         }
         ElemOp::Cast => x,
-    }
+    })
 }
 
 fn eval_lax_reduce(
@@ -1826,7 +1834,7 @@ fn eval_lax_reduce(
                 let idx = (o * axis_len + a) * inner + inn;
                 let raw = lax_get(src, idx)?;
                 let v = match map_op {
-                    Some(op) => apply_lax_elem(op, raw, raw, idx / cols_2d, idx % cols_2d),
+                    Some(op) => apply_lax_elem(op, raw, raw, idx / cols_2d, idx % cols_2d)?,
                     None => raw,
                 };
                 acc = match reduce_op {
@@ -1891,7 +1899,7 @@ fn eval_lax_stencil2d(
                     let sx = boundary.resolve_index_wide(x_i64 + dx, w_u32);
                     let raw = lax_get(src, sy * width + sx)?;
                     let v = match fused_map {
-                        Some(op) => apply_lax_elem(op, raw, raw, sy, sx),
+                        Some(op) => apply_lax_elem(op, raw, raw, sy, sx)?,
                         None => raw,
                     };
                     acc = acc.add(v);
@@ -2621,5 +2629,24 @@ impl PrefixPruner {
         } else {
             PruneDecision::Keep { matched_subexprs: matched, min_ops_needed }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lax_rejects_unrepresentable_scales() {
+    for factor in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let op = ElemOp::Scale(factor.to_bits());
+        assert!(matches!(
+            apply_lax_elem(op, LaxVal::ONE, LaxVal::ONE, 0, 0),
+            Err(LaxEvalError::InvalidGraph)
+        ));
+    }
+    for factor in [0.0_f32, -0.0, -1.0] {
+        let op = ElemOp::Scale(factor.to_bits());
+        assert!(matches!(
+            apply_lax_elem(op, LaxVal::NEG_INF, LaxVal::NEG_INF, 0, 0),
+            Err(LaxEvalError::InvalidGraph)
+        ));
     }
 }

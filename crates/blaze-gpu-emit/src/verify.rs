@@ -573,7 +573,7 @@ fn verify_tile_annotation(
     } else {
         max_offset.checked_add(1).and_then(|n| n.checked_mul(elem.byte_width())).ok_or_else(bad)?
     };
-    if tile.shared_bytes < bytes {
+    if tile.shared_bytes < bytes || tile.shared_bytes % elem.byte_width() != 0 {
         return Err(bad());
     }
     Ok(())
@@ -682,7 +682,6 @@ fn verify_tables(module: &AirGpuModule) -> Result<(), GpuAirVerifyError> using a
         if !module.funcs.as_slice().iter().any(|f| f.root_region == region)
             || previous_tile.is_some_and(|id| id >= param.0)
             || tile.shared_bytes == 0
-            || tile.shared_bytes % elem.byte_width() != 0
         {
             return Err(invalid());
         }
@@ -960,6 +959,24 @@ fn verify_node(
         Ok(elem)
     };
 
+    // A literal index can be checked against the declared allocation before any
+    // backend narrows it or scales it to a byte address.
+    let checked_index = |buf: ValId, idx: ValId| {
+        let ty = require_val(module, region, in_scope, idx)?;
+        if let Some(AirGpuTy::Ptr { elem, space: AddrSpace::Shared }) = module.val_ty(buf) {
+            if let (Some(tile), Some(index)) = (module.shared_tile(buf), const_int_val(module, idx)) {
+                if index < 0 || index >= i128::from(tile.shared_bytes / elem.byte_width()) {
+                    return Err(GpuAirVerifyError::TypeMismatch {
+                        region,
+                        node: Some(node),
+                        what: "Constant shared-memory index outside allocation",
+                    });
+                }
+            }
+        }
+        Ok(ty)
+    };
+
     // Stream loops use the declared length directly, including zipped inputs and scan outputs.
     let check_extent = |buf, len: u32| {
         if let Some(AirGpuTy::Ptr { elem, space: AddrSpace::Shared }) = module.val_ty(buf) {
@@ -1055,6 +1072,21 @@ fn verify_node(
                     what: "Binary operands must be matching scalars accepted by the operation",
                 });
             }
+            if matches!(op, BinaryOp::Div | BinaryOp::Rem) {
+                let divisor = const_int_val(module, rhs);
+                let overflow = divisor == Some(-1)
+                    && const_int_val(module, lhs).is_some_and(|x| {
+                        (lt == AirGpuTy::I32 && x == i128::from(i32::MIN))
+                            || (lt == AirGpuTy::I64 && x == i128::from(i64::MIN))
+                    });
+                if divisor == Some(0) || overflow {
+                    return Err(GpuAirVerifyError::TypeMismatch {
+                        region,
+                        node: Some(node),
+                        what: "Integer division or remainder by zero or with overflowing quotient",
+                    });
+                }
+            }
             let out_ty = if op.is_comparison() { AirGpuTy::BOOL } else { lt };
             expect_out(0, out_ty, "Binary output type mismatch")?;
         }
@@ -1081,7 +1113,7 @@ fn verify_node(
 
         NodeKind::Load { buf, idx, state } | NodeKind::SoaField { base: buf, idx, state, .. } => {
             let base_ty = require_val(module, region, in_scope, buf)?;
-            let idx_ty = require_val(module, region, in_scope, idx)?;
+            let idx_ty = checked_index(buf, idx)?;
             let elem = if let AirGpuTy::Ptr { elem, .. } = base_ty {
                 idx_ty.scalar().is_some_and(ScalarTy::is_int).then_some(elem)
             } else if let AirGpuTy::Tensor { elem, .. } = base_ty {
@@ -1101,7 +1133,7 @@ fn verify_node(
 
         NodeKind::Store { buf, idx, val, state } => {
             let elem = writable_elem(buf)?;
-            let idx_ty = require_val(module, region, in_scope, idx)?;
+            let idx_ty = checked_index(buf, idx)?;
             if !idx_ty.scalar().is_some_and(ScalarTy::is_int) {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1133,7 +1165,7 @@ fn verify_node(
                     what: "Atomic*U32 base must be Global/Shared Ptr<u32>",
                 });
             };
-            let idx_ty = require_val(module, region, in_scope, idx)?;
+            let idx_ty = checked_index(buf, idx)?;
             if !idx_ty.scalar().is_some_and(ScalarTy::is_int) {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1166,7 +1198,7 @@ fn verify_node(
                     what: "Atomic*U64 base must be Global/Shared Ptr<u64>",
                 });
             };
-            let idx_ty = require_val(module, region, in_scope, idx)?;
+            let idx_ty = checked_index(buf, idx)?;
             if !idx_ty.scalar().is_some_and(ScalarTy::is_int) {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -1198,7 +1230,7 @@ fn verify_node(
                     what: "AtomicCasU32 base must be Global/Shared Ptr<u32>",
                 });
             };
-            let idx_ty = require_val(module, region, in_scope, idx)?;
+            let idx_ty = checked_index(buf, idx)?;
             if !idx_ty.scalar().is_some_and(ScalarTy::is_int) {
                 return Err(GpuAirVerifyError::TypeMismatch {
                     region,
@@ -2738,6 +2770,29 @@ pub fn verify_safe_gpu_air(
     let mut checked_memory_ops = 0u64;
     let mut shared_memory_bytes = 0u32;
 
+    // Lay out root arrays in declaration order before charging tile scratch.
+    for &p in module.region_params(func.root_region) {
+        if let Some(AirGpuTy::Ptr { space: AddrSpace::Shared, elem }) = module.val_ty(p) {
+            let tile = module.shared_tile(p).ok_or(GpuAirVerifyError::InvalidTypeOrTable {
+                what: "GPU AIR shared pointer requires an explicit allocation",
+            })?;
+            add_shared_bytes(
+                &mut shared_memory_bytes,
+                u64::from(tile.shared_bytes),
+                elem.byte_width(),
+                policy.max_shared_bytes,
+            )?;
+        }
+        if let Some(AirGpuTy::Tensor { tile: Some(tile), elem, .. }) = module.val_ty(p) {
+            add_shared_bytes(
+                &mut shared_memory_bytes,
+                u64::from(tile.shared_bytes),
+                elem.byte_width(),
+                policy.max_shared_bytes,
+            )?;
+        }
+    }
+
     let mut stack = LinearGuard::new(CompactVec::<SafeGpuFrame>::new(), |v| v.drop_with(alloc));
     push_safe_frame(&mut stack, func.root_region, Uniformity::Uniform, module, policy)?;
 
@@ -2839,9 +2894,11 @@ pub fn verify_safe_gpu_air(
                     } else {
                         u64::from(tile_m) * u64::from(tile_n) * u64::from(elem_bytes)
                     };
+                    let (size, align) = tile_layout(module, nid, tile_bytes, elem_bytes);
                     add_shared_bytes(
                         &mut shared_memory_bytes,
-                        tile_bytes.max(output_tile_bytes(module, nid)),
+                        size,
+                        align,
                         policy.max_shared_bytes,
                     )?;
                     push_safe_frame(&mut stack, body_region, ctrl_u, module, policy)?;
@@ -2857,9 +2914,11 @@ pub fn verify_safe_gpu_air(
                             * u64::from(tile_k)
                             * u64::from(elem_bytes)
                     };
+                    let (size, align) = tile_layout(module, nid, bytes, elem_bytes);
                     add_shared_bytes(
                         &mut shared_memory_bytes,
-                        bytes.max(output_tile_bytes(module, nid)),
+                        size,
+                        align,
                         policy.max_shared_bytes,
                     )?;
                 }
@@ -2878,9 +2937,11 @@ pub fn verify_safe_gpu_air(
                                 limit: policy.max_shared_bytes,
                             })?
                     };
+                    let (size, align) = tile_layout(module, nid, bytes, elem_bytes);
                     add_shared_bytes(
                         &mut shared_memory_bytes,
-                        bytes.max(output_tile_bytes(module, nid)),
+                        size,
+                        align,
                         policy.max_shared_bytes,
                     )?;
                 }
@@ -2937,33 +2998,6 @@ pub fn verify_safe_gpu_air(
         }
     }
 
-    // Charge each emitted allocation once, even when streams access only a prefix.
-    for &p in module.region_params(func.root_region) {
-        if let Some(AirGpuTy::Ptr { space: AddrSpace::Shared, .. }) = module.val_ty(p) {
-            let tile = module.shared_tile(p).ok_or(GpuAirVerifyError::InvalidTypeOrTable {
-                what: "GPU AIR shared pointer requires an explicit allocation",
-            })?;
-            add_shared_bytes(
-                &mut shared_memory_bytes,
-                u64::from(tile.shared_bytes),
-                policy.max_shared_bytes,
-            )?;
-        }
-        if let Some(AirGpuTy::Tensor { tile: Some(tile), .. }) = module.val_ty(p) {
-            add_shared_bytes(
-                &mut shared_memory_bytes,
-                u64::from(tile.shared_bytes),
-                policy.max_shared_bytes,
-            )?;
-        }
-    }
-
-    if shared_memory_bytes > policy.max_shared_bytes {
-        return Err(GpuAirVerifyError::SharedMemoryLimitExceeded {
-            bytes: shared_memory_bytes,
-            limit: policy.max_shared_bytes,
-        });
-    }
     if fuel_instrumented_loops > 0 && policy.loop_fuel == 0 {
         return Err(GpuAirVerifyError::ZeroLoopFuel);
     }
@@ -3004,8 +3038,21 @@ pub fn verify_safe_gpu_air(
     })
 }
 
-fn add_shared_bytes(total: &mut u32, bytes: u64, limit: u32) -> Result<(), GpuAirVerifyError> {
-    let sum = u64::from(*total)
+pub(crate) fn add_shared_bytes(
+    total: &mut u32,
+    bytes: u64,
+    alignment: u32,
+    limit: u32,
+) -> Result<(), GpuAirVerifyError> {
+    if !alignment.is_power_of_two() {
+        return Err(GpuAirVerifyError::InvalidTypeOrTable {
+            what: "GPU AIR shared allocation requires power-of-two scalar alignment",
+        });
+    }
+    // Round the starting offset in u64 so padding cannot wrap a u32 certificate.
+    let mask = u64::from(alignment - 1);
+    let offset = (u64::from(*total) + mask) & !mask;
+    let sum = offset
         .checked_add(bytes)
         .ok_or(GpuAirVerifyError::SharedMemoryLimitExceeded { bytes: u32::MAX, limit })?;
     if sum > u64::from(limit) {
@@ -3019,12 +3066,16 @@ fn add_shared_bytes(total: &mut u32, bytes: u64, limit: u32) -> Result<(), GpuAi
     Ok(())
 }
 
-fn output_tile_bytes(module: &AirGpuModule, node: NodeId) -> u64 {
+/// A reused tile must satisfy both input and output alignment, even when a
+/// narrower input occupies more bytes than its wider accumulator.
+fn tile_layout(module: &AirGpuModule, node: NodeId, bytes: u64, alignment: u32) -> (u64, u32) {
     module
         .node_outputs(node)
         .iter()
         .filter_map(|&val| match module.val_ty(val) {
-            Some(AirGpuTy::Tensor { tile: Some(tile), .. }) => Some(u64::from(tile.shared_bytes)),
+            Some(AirGpuTy::Tensor { tile: Some(tile), elem, .. }) => {
+                Some((u64::from(tile.shared_bytes), elem.byte_width()))
+            }
             Some(
                 AirGpuTy::Unit
                 | AirGpuTy::Scalar(_)
@@ -3039,8 +3090,9 @@ fn output_tile_bytes(module: &AirGpuModule, node: NodeId) -> u64 {
             )
             | None => None,
         })
-        .max()
-        .unwrap_or(0)
+        .fold((bytes, alignment), |(size, align), (out_size, out_align)| {
+            (size.max(out_size), align.max(out_align))
+        })
 }
 
 fn push_safe_frame(
@@ -3208,6 +3260,56 @@ fn static_for_trip_count(
         return None;
     };
     Some(count)
+}
+
+#[cfg(test)]
+#[test]
+fn constant_integer_division_rejects_zero_and_signed_overflow() {
+    use crate::gpu::{EffectMask, NumericPolicy};
+    use blaze_own::{Erased, testing::{Counting, TestHeap}};
+
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        for op in [BinaryOp::Div, BinaryOp::Rem] {
+            for divisor in [0, -1, 1] {
+                let mut m = AirGpuModule::new();
+                let root = m.create_region(RegionKind::FuncRoot, &[]);
+                let u = Uniformity::Uniform;
+                let pure = EffectMask::PURE;
+                let ports = [(AirGpuTy::I64, u, pure)];
+                let a = m.push_node(NodeKind::ConstI64(i64::MIN), pure, u, NumericPolicy::STRICT, &ports);
+                let b = m.push_node(NodeKind::ConstI64(divisor), pure, u, NumericPolicy::STRICT, &ports);
+                let lhs = m.node_outputs(a)[0];
+                let rhs = m.node_outputs(b)[0];
+                let c = m.push_node(
+                    NodeKind::Binary { op, lhs, rhs }, pure, u, NumericPolicy::STRICT, &ports,
+                );
+                m.seal_region(root, &[a, b, c], &[]);
+                m.push_func("division", root, true, [1, 1, 1]);
+                assert_eq!(verify_module(&m).is_ok(), divisor == 1);
+                m.free();
+            }
+        }
+    }
+    counting.assert_empty();
+}
+
+#[cfg(test)]
+#[test]
+fn shared_budget_includes_padding_before_each_allocation() {
+    let mut total = 4;
+    assert!(matches!(
+        add_shared_bytes(&mut total, 8, 8, 15),
+        Err(GpuAirVerifyError::SharedMemoryLimitExceeded { bytes: 16, limit: 15 })
+    ));
+    assert_eq!(total, 4);
+    assert!(add_shared_bytes(&mut total, 8, 8, 16).is_ok());
+    assert_eq!(total, 16);
+    assert!(add_shared_bytes(&mut total, 1, 3, 32).is_err());
+    total = u32::MAX;
+    assert!(add_shared_bytes(&mut total, 8, 8, u32::MAX).is_err());
+    assert_eq!(total, u32::MAX);
 }
 
 #[cfg(test)]

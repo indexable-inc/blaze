@@ -26,6 +26,9 @@ use crate::gpu::{
 /// IEEE-754 `f32` bits of `log2(e) = 1.44269504...` for `exp(x) = ex2(x * log2(e))`.
 const LOG2_E_F32_BITS: u32 = 0x3FB8_AA3B;
 
+/// Maximum static shared memory per CTA without dynamic-memory opt-in.
+pub(crate) const MAX_STATIC_SMEM_BYTES: u32 = 49_152;
+
 /// Target NVIDIA GPU SM architecture for direct PTX emission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum PtxTarget {
@@ -208,6 +211,11 @@ pub fn emit_ptx(
         let n = module.func_name(&func);
         if n.is_empty() { "air_gpu_kernel" } else { n }
     });
+    if !crate::valid_gpu_identifier(entry_name) {
+        return Err(LowerGpuError::UnsupportedOperation {
+            what: "PTX: invalid kernel entry identifier",
+        });
+    }
     let root = func.root_region;
     let root_params = module.region_params(root);
     let [wg_x, wg_y, wg_z] =
@@ -393,10 +401,19 @@ pub fn emit_ptx(
     push_u32(&mut out, wg_z);
     out.push_str("\n{\n");
 
+    let mut shared_bytes = 0u32;
     for &p in root_params {
         if let (Some(tile), Some(AirGpuTy::Ptr { elem, .. })) =
             (module.shared_tile(p), module.val_ty(p))
         {
+            crate::verify::add_shared_bytes(
+                &mut shared_bytes,
+                u64::from(tile.shared_bytes),
+                elem.byte_width(),
+                MAX_STATIC_SMEM_BYTES,
+            ).map_err(|_| LowerGpuError::UnsupportedOperation {
+                what: "PTX: aligned static shared memory exceeds 48 KiB per block",
+            })?;
             out.push_str("    .shared .align ");
             push_u32(&mut out, elem.byte_width());
             out.push_str(" .b8 shared_v");
@@ -1570,7 +1587,7 @@ fn emit_ptx_simple_node(
                     BinaryOp::Or => ("or.", b_ty),
                     BinaryOp::Xor => ("xor.", b_ty),
                     BinaryOp::Shl => ("shl.", b_ty),
-                    BinaryOp::Shr => ("shr.", if s.is_signed_int() { ptx_op_ty(s)? } else { b_ty }),
+                    BinaryOp::Shr => ("shr.", ptx_op_ty(s)?),
                     BinaryOp::Pow
                     | BinaryOp::Atan2
                     | BinaryOp::Eq
@@ -1584,13 +1601,17 @@ fn emit_ptx_simple_node(
                         });
                     }
                 };
-                // PTX shift counts are always u32. Saturate so a large u64
-                // count cannot wrap back into the valid 0..64 range.
-                let wide_shift = s.byte_width() == 8 && matches!(op, BinaryOp::Shl | BinaryOp::Shr);
-                if wide_shift {
-                    out.push_str("    cvt.sat.u32.u64 %r_tmp, ");
+                // PTX clamps excess counts. AIR uses the low five or six
+                // bits, and PTX requires a u32 count even for 64-bit data.
+                let shift = matches!(op, BinaryOp::Shl | BinaryOp::Shr);
+                if shift && s.byte_width() == 8 {
+                    out.push_str("    cvt.u32.u64 %r_tmp, ");
                     push_reg(out, module, rhs);
-                    out.push_str(";\n");
+                    out.push_str(";\n    and.b32 %r_tmp, %r_tmp, 63;\n");
+                } else if shift {
+                    out.push_str("    and.b32 %r_tmp, ");
+                    push_reg(out, module, rhs);
+                    out.push_str(", 31;\n");
                 }
                 out.push_str("    ");
                 out.push_str(mn);
@@ -1600,7 +1621,7 @@ fn emit_ptx_simple_node(
                 out.push_str(", ");
                 push_reg(out, module, lhs);
                 out.push_str(", ");
-                if wide_shift {
+                if shift {
                     out.push_str("%r_tmp");
                 } else {
                     push_reg(out, module, rhs);
@@ -2160,7 +2181,9 @@ mod tests {
         with alloc = erased.handle() {
             for (ty, op, expected) in [
                 (AirGpuTy::I64, BinaryOp::Shr, Some("shr.s64 %v2, %v0, %r_tmp;")),
-                (AirGpuTy::U64, BinaryOp::Shr, Some("shr.b64 %v2, %v0, %r_tmp;")),
+                (AirGpuTy::U64, BinaryOp::Shr, Some("shr.u64 %v2, %v0, %r_tmp;")),
+                (AirGpuTy::U32, BinaryOp::Shr, Some("shr.u32 %v2, %v0, %r_tmp;")),
+                (AirGpuTy::I32, BinaryOp::Shr, Some("shr.s32 %v2, %v0, %r_tmp;")),
                 (AirGpuTy::U64, BinaryOp::Shl, Some("shl.b64 %v2, %v0, %r_tmp;")),
                 (AirGpuTy::F32, BinaryOp::Rem, None),
                 (AirGpuTy::F32, BinaryOp::Pow, None),
@@ -2181,7 +2204,12 @@ mod tests {
                 let emitted = emit_ptx(&m, &verified, 0, PtxEmitOpts::new());
                 if let Some(instruction) = expected {
                     let ptx = emitted.expect("emit shift");
-                    assert!(ptx.as_str().contains("cvt.sat.u32.u64 %r_tmp, %v1;"));
+                    if ty == AirGpuTy::U64 || ty == AirGpuTy::I64 {
+                        assert!(ptx.as_str().contains("cvt.u32.u64 %r_tmp, %v1;"));
+                        assert!(ptx.as_str().contains("and.b32 %r_tmp, %r_tmp, 63;"));
+                    } else {
+                        assert!(ptx.as_str().contains("and.b32 %r_tmp, %v1, 31;"));
+                    }
                     assert!(ptx.as_str().contains(instruction));
                     ptx.free();
                 } else {
@@ -2212,6 +2240,41 @@ mod tests {
                 ));
                 m.free();
             }
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn static_shared_budget_includes_padding_before_wide_tiles() {
+        use crate::gpu::{CuteLayoutAnnotation, CuteTileAnnotation};
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut m = AirGpuModule::new();
+            let port = |elem| (
+                AirGpuTy::Ptr { elem, space: AddrSpace::Shared },
+                Uniformity::Uniform,
+                EffectMask::PURE,
+            );
+            let root = m.create_region(RegionKind::FuncRoot, &[
+                port(ScalarTy::U32), port(ScalarTy::U64), port(ScalarTy::U32),
+            ]);
+            for (i, shared_bytes) in [4, 8, MAX_STATIC_SMEM_BYTES - 12].into_iter().enumerate() {
+                let param = m.region_params(root)[i];
+                m.shared_tiles.push((param, CuteTileAnnotation {
+                    layout: CuteLayoutAnnotation::new_2d(1, 1, 1, 1),
+                    swizzle: None,
+                    shared_bytes,
+                }));
+            }
+            m.seal_region(root, &[], &[]);
+            m.push_func("padded", root, true, [1, 1, 1]);
+            let verified = verify_module(&m).expect("valid scalar tiles");
+            assert!(matches!(
+                emit_ptx(&m, &verified, 0, PtxEmitOpts::new()),
+                Err(LowerGpuError::UnsupportedOperation { .. })
+            ));
+            m.free();
         }
         counting.assert_empty();
     }

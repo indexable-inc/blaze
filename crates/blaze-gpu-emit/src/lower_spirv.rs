@@ -75,6 +75,7 @@ const OP_STORE: u16 = 62;
 const OP_ACCESS_CHAIN: u16 = 65;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
+const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
 const OP_CONVERT_F_TO_U: u16 = 109;
 const OP_CONVERT_F_TO_S: u16 = 110;
@@ -333,6 +334,7 @@ pub enum SpirvValidationError {
     ExcessiveBound { bound: u32 },
     ModuleTooLarge { words: usize },
     InsufficientStorage { word_offset: usize },
+    InvalidOperands { word_offset: usize, opcode: u16 },
     TruncatedInstruction {
         word_offset: usize,
         word_count: u32,
@@ -403,6 +405,7 @@ impl SpirvValidationError {
             Self::ExcessiveBound { .. } => "SPIR-V 1.6 validation failed: ID bound exceeds universal limit",
             Self::ModuleTooLarge { .. } => "SPIR-V 1.6 validation failed: word stream exceeds 32-bit indices",
             Self::InsufficientStorage { .. } => "SPIR-V 1.6 validation failed: cannot allocate validation tables",
+            Self::InvalidOperands { .. } => "SPIR-V 1.6 validation failed: malformed operands",
             Self::TruncatedInstruction { .. } => {
                 "SPIR-V 1.6 validation failed: truncated instruction"
             }
@@ -1336,14 +1339,29 @@ impl<'a> SpvCtx<'a> {
                 BinaryOp::Xor => {
                     emit_inst(self.sec_body, OP_BITWISE_XOR, &[dst_ty, res, l, r]);
                 }
-                BinaryOp::Shl => {
-                    emit_inst(self.sec_body, OP_SHIFT_LEFT_LOGICAL, &[dst_ty, res, l, r]);
+                BinaryOp::Shl | BinaryOp::Shr => {
+                    // SPIR-V leaves counts >= the base width undefined.
+                    let mask = match lhs_s {
+                        ScalarTy::I32 => SpvConstKey::I32(31),
+                        ScalarTy::U32 => SpvConstKey::U32(31),
+                        ScalarTy::I64 => SpvConstKey::I64(63),
+                        ScalarTy::U64 => SpvConstKey::U64(63),
+                        ScalarTy::I8 | ScalarTy::U8 | ScalarTy::I16 | ScalarTy::U16
+                        | ScalarTy::Bool | ScalarTy::Fp8 | ScalarTy::F16 | ScalarTy::Bf16
+                        | ScalarTy::F32 | ScalarTy::F64 => return Err(LowerGpuError::ProofMismatch),
+                    };
+                    let mask = self.intern_const(mask);
+                    let count = self.fresh_id();
+                    emit_inst(self.sec_body, OP_BITWISE_AND, &[dst_ty, count, r, mask]);
+                    let opcode = if op == BinaryOp::Shl {
+                        OP_SHIFT_LEFT_LOGICAL
+                    } else if signed {
+                        OP_SHIFT_RIGHT_ARITHMETIC
+                    } else {
+                        OP_SHIFT_RIGHT_LOGICAL
+                    };
+                    emit_inst(self.sec_body, opcode, &[dst_ty, res, l, count]);
                 }
-                BinaryOp::Shr => emit_inst(
-                    self.sec_body,
-                    if signed { OP_SHIFT_RIGHT_ARITHMETIC } else { OP_SHIFT_RIGHT_LOGICAL },
-                    &[dst_ty, res, l, r],
-                ),
                 BinaryOp::Eq => emit_inst(self.sec_body, OP_I_EQUAL, &[dst_ty, res, l, r]),
                 BinaryOp::Ne => {
                     emit_inst(self.sec_body, OP_I_NOT_EQUAL, &[dst_ty, res, l, r]);
@@ -2450,6 +2468,7 @@ fn emit_inst<const N: usize>(
     opcode: u16,
     operands: &[u32; N],
 ) using alloc: Alloc<'_> {
+    const { assert!(N <= 8) };
     let wc = usize_to_u32_sat(1 + N);
     out.push((wc << 16) | u32::from(opcode));
     out.extend_from_slice(operands);
@@ -2525,6 +2544,7 @@ fn result_id_slot(opcode: u16) -> Option<usize> {
         | OP_VARIABLE
         | OP_LOAD
         | OP_ACCESS_CHAIN
+        | OP_COMPOSITE_CONSTRUCT
         | OP_COMPOSITE_EXTRACT
         | OP_CONVERT_F_TO_U
         | OP_CONVERT_F_TO_S
@@ -2683,8 +2703,16 @@ pub fn validate_spirv(
     label_to_block.try_resize(bound_len, DEF_NONE)
         .map_err(|_| SpirvValidationError::InsufficientStorage { word_offset: 3 })?;
     // OpSwitch case literals have the selector's width. Propagate it from type to value IDs.
-    let mut wide_int = LinearGuard::new(CompactVec::<bool>::new(), |v| v.drop_with(alloc));
-    wide_int.try_resize(bound_len, false)
+    // Float constants also have literal widths, but cannot select a switch.
+    #[derive(Clone, Copy)]
+    enum Literal {
+        Other,
+        IntType(u8),
+        FloatType(u8),
+        IntValue(u8),
+    }
+    let mut literals = LinearGuard::new(CompactVec::<Literal>::new(), |v| v.drop_with(alloc));
+    literals.try_resize(bound_len, Literal::Other)
         .map_err(|_| SpirvValidationError::InsufficientStorage { word_offset: 3 })?;
 
     // Branch operands arrive in block order. Record each block's start so the CFG
@@ -2697,6 +2725,7 @@ pub fn validate_spirv(
         |v| v.drop_with(alloc),
     );
 
+    let mut string = LinearGuard::new(CompactVec::<u8>::new(), |v| v.drop_with(alloc));
     let mut at = 5usize;
     let mut prev_section = 0u8;
     let mut in_function = false;
@@ -2724,14 +2753,74 @@ pub fn validate_spirv(
         let inst = words.get(at..end).filter(|slice| !slice.is_empty()).ok_or(truncated)?;
         let storage = SpirvValidationError::InsufficientStorage { word_offset: at };
         let operand = |slot: usize| inst.get(slot).copied().ok_or(truncated);
-        // A result ID alone does not cover signedness, storage class or function type.
-        if (matches!(opcode, OP_TYPE_INT | OP_VARIABLE) && wc < 4)
-            || (opcode == OP_FUNCTION && wc < 5)
-        {
+        let invalid = SpirvValidationError::InvalidOperands { word_offset: at, opcode };
+        let (min, max) = match opcode {
+            OP_RETURN | OP_KILL | OP_UNREACHABLE | OP_FUNCTION_END => (1, 1),
+            OP_LABEL | OP_BRANCH | OP_RETURN_VALUE | OP_TYPE_VOID | OP_TYPE_BOOL
+            | OP_CAPABILITY => (2, 2),
+            OP_MEMORY_MODEL | OP_SELECTION_MERGE | OP_CONSTANT_TRUE | OP_CONSTANT_FALSE
+            | OP_FUNCTION_PARAMETER | OP_TYPE_RUNTIME_ARRAY | OP_TYPE_FLOAT => (3, 3),
+            OP_TYPE_INT | OP_TYPE_VECTOR | OP_TYPE_ARRAY | OP_TYPE_POINTER
+            | OP_CONTROL_BARRIER => (4, 4),
+            OP_FUNCTION => (5, 5),
+            OP_VARIABLE => (4, 5),
+            OP_BRANCH_CONDITIONAL => (4, 6),
+            OP_COMPOSITE_EXTRACT => (5, usize::MAX),
+            OP_ACCESS_CHAIN | OP_COMPOSITE_CONSTRUCT | OP_LOOP_MERGE => (4, usize::MAX),
+            OP_ATOMIC_I_ADD | OP_ATOMIC_U_MIN => (7, 7),
+            OP_ATOMIC_COMPARE_EXCHANGE => (9, 9),
+            _ => (1, usize::MAX),
+        };
+        if wc < min {
             return Err(truncated);
+        }
+        if wc > max || (opcode == OP_BRANCH_CONDITIONAL && wc == 5) {
+            return Err(invalid);
+        }
+        if matches!(opcode, OP_ENTRY_POINT | OP_EXTENSION | OP_EXT_INST_IMPORT) {
+            let start = if opcode == OP_ENTRY_POINT { 3 } else if opcode == OP_EXTENSION { 1 } else { 2 };
+            string.clear();
+            let mut terminated = false;
+            for &word in inst.get(start..).ok_or(truncated)? {
+                if terminated {
+                    return Err(invalid);
+                }
+                let bytes = word.to_le_bytes();
+                if let Some(n) = bytes.iter().position(|&b| b == 0) {
+                    if bytes.iter().skip(n).any(|&b| b != 0) {
+                        return Err(invalid);
+                    }
+                    string.try_extend_from_slice(bytes.get(..n).ok_or(truncated)?).map_err(|_| storage)?;
+                    terminated = true;
+                    // Only entry points may have interface IDs following the name.
+                    if opcode == OP_ENTRY_POINT {
+                        break;
+                    }
+                } else {
+                    string.try_extend_from_slice(&bytes).map_err(|_| storage)?;
+                }
+            }
+            if !terminated || core::str::from_utf8(string.as_slice()).is_err() {
+                return Err(invalid);
+            }
+        }
+        if matches!(opcode, OP_LOAD | OP_STORE) {
+            let base = if opcode == OP_LOAD { 4 } else { 3 };
+            let access = inst.get(base..).ok_or(truncated)?;
+            if let Some((&mask, args)) = access.split_first() {
+                // Logical GLSL450 supports Volatile, Aligned and Nontemporal.
+                if mask & !7 != 0 || (mask & 2 == 0 && !args.is_empty())
+                    || (mask & 2 != 0 && !matches!(args, [align] if align.is_power_of_two()))
+                {
+                    return Err(invalid);
+                }
+            }
         }
         inst_ord += 1;
 
+        if in_function && opcode != OP_VARIABLE && section_rank(opcode, false).is_some() {
+            return Err(invalid);
+        }
         if !in_function {
             let Some(rank) = section_rank(opcode, false) else {
                 return Err(SpirvValidationError::UnexpectedOpOutsideFunction {
@@ -2791,7 +2880,7 @@ pub fn validate_spirv(
             if def_block.as_slice().get(rid_idx).copied().unwrap_or(DEF_NONE) != DEF_NONE {
                 return Err(SpirvValidationError::DuplicateResultId { word_offset: at, id: rid });
             }
-            let wide = if slot == 2 {
+            let width = if slot == 2 {
                 let rty = operand(1)?;
                 if rty == 0 || rty >= bound {
                     return Err(SpirvValidationError::IdOutOfBounds {
@@ -2801,11 +2890,38 @@ pub fn validate_spirv(
                         bound,
                     });
                 }
-                *wide_int.as_slice().get(u32_to_usize(rty)).ok_or(truncated)?
+                let ty = *literals.as_slice().get(u32_to_usize(rty)).ok_or(truncated)?;
+                if opcode == OP_CONSTANT {
+                    let (Literal::IntType(count) | Literal::FloatType(count)) = ty else {
+                        return Err(invalid);
+                    };
+                    if wc != 3 + usize::from(count) {
+                        return Err(invalid);
+                    }
+                }
+                match ty {
+                    Literal::IntType(count) => Literal::IntValue(count),
+                    Literal::Other | Literal::IntValue(_) | Literal::FloatType(_) => Literal::Other,
+                }
+            } else if matches!(opcode, OP_TYPE_INT | OP_TYPE_FLOAT) {
+                let count = match operand(2)? {
+                    8 if opcode == OP_TYPE_INT => 1,
+                    16 | 32 => 1,
+                    64 => 2,
+                    _ => return Err(invalid),
+                };
+                if opcode == OP_TYPE_INT {
+                    if operand(3)? > 1 {
+                        return Err(invalid);
+                    }
+                    Literal::IntType(count)
+                } else {
+                    Literal::FloatType(count)
+                }
             } else {
-                opcode == OP_TYPE_INT && operand(2)? == 64
+                Literal::Other
             };
-            *wide_int.as_mut_slice().get_mut(rid_idx).ok_or(truncated)? = wide;
+            *literals.as_mut_slice().get_mut(rid_idx).ok_or(truncated)? = width;
             if opcode == OP_LABEL {
                 if !in_function {
                     return Err(SpirvValidationError::UnexpectedOpOutsideFunction {
@@ -2934,7 +3050,7 @@ pub fn validate_spirv(
                     for (off, target) in edges.iter_mut() {
                         let idx = u32_to_usize(*target);
                         let block = l2b.get(idx).copied().unwrap_or(DEF_NONE);
-                        if block == DEF_NONE
+                        if block == 0 || block == DEF_NONE
                             || def_order.as_slice().get(idx).copied().unwrap_or(0) < function_start
                         {
                             return Err(SpirvValidationError::MissingBlockLabel {
@@ -3078,8 +3194,10 @@ pub fn validate_spirv(
                 }
                 fn_uses.try_push((at, opcode, operand(1)?, cur_block, inst_ord)).map_err(|_| storage)?;
                 fn_edges.try_push((at, operand(2)?)).map_err(|_| storage)?;
-                let wide = wide_int.as_slice().get(u32_to_usize(operand(1)?)) == Some(&true);
-                let case_words = if wide { 3 } else { 2 };
+                let Some(&Literal::IntValue(count)) = literals.as_slice().get(u32_to_usize(operand(1)?)) else {
+                    return Err(invalid);
+                };
+                let case_words = 1 + usize::from(count);
                 if (wc - 3) % case_words != 0 {
                     return Err(SpirvValidationError::TruncatedInstruction {
                         word_offset: at,
@@ -3105,12 +3223,7 @@ pub fn validate_spirv(
                         OP_VARIABLE if wc > 4 => Some(4..5),
                         OP_LOAD | OP_COMPOSITE_EXTRACT => Some(3..4),
                         OP_STORE => Some(1..3),
-                        OP_ACCESS_CHAIN => {
-                            if wc < 4 {
-                                return Err(truncated);
-                            }
-                            Some(3..wc)
-                        }
+                        OP_ACCESS_CHAIN | OP_COMPOSITE_CONSTRUCT => Some(3..wc),
                         OP_EXT_INST => {
                             fn_uses.try_push((at, opcode, operand(3)?, cur_block, inst_ord)).map_err(|_| storage)?;
                             Some(5..wc)
@@ -3195,6 +3308,66 @@ mod tests {
     use crate::gpu::{EffectMask, NumericPolicy, RegionKind, SwitchArm, Uniformity};
     use crate::verify_module;
     use blaze_own::{Erased, testing::{Counting, TestHeap}};
+
+    #[test]
+    fn reject_malformed_strings_constants_and_memory_operands() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut words = LinearGuard::new(CompactVec::<u32>::new(), |v| v.drop_with(alloc));
+            words.extend_from_slice(&[SPIRV_MAGIC, SPIRV_VERSION_1_6, 0, 9, 0]);
+            emit_inst_str(&mut words, OP_EXTENSION, &[], "abcé", &[]).unwrap();
+            assert!(validate_spirv(words.as_slice()).is_ok());
+            for malformed in [0x0000_00c3, 0x0061_0062, 0x6161_6161] {
+                words.truncate(5);
+                emit_inst(&mut words, OP_EXTENSION, &[malformed]);
+                assert!(matches!(
+                    validate_spirv(words.as_slice()),
+                    Err(SpirvValidationError::InvalidOperands { opcode: OP_EXTENSION, .. })
+                ));
+            }
+            words.truncate(5);
+            emit_inst(&mut words, OP_TYPE_INT, &[1, 32, 2]);
+            assert!(matches!(
+                validate_spirv(words.as_slice()),
+                Err(SpirvValidationError::InvalidOperands { opcode: OP_TYPE_INT, .. })
+            ));
+            words.truncate(5);
+            emit_inst(&mut words, OP_TYPE_FLOAT, &[1, 64]);
+            emit_inst(&mut words, OP_CONSTANT, &[1, 2, 0]);
+            assert!(matches!(
+                validate_spirv(words.as_slice()),
+                Err(SpirvValidationError::InvalidOperands { opcode: OP_CONSTANT, .. })
+            ));
+            words.truncate(8);
+            emit_inst(&mut words, OP_CONSTANT, &[1, 2, 0, 0]);
+            emit_inst(&mut words, OP_TYPE_VOID, &[3]);
+            emit_inst(&mut words, OP_TYPE_FUNCTION, &[4, 3]);
+            emit_inst(&mut words, OP_FUNCTION, &[3, 5, 0, 4]);
+            emit_inst(&mut words, OP_LABEL, &[6]);
+            emit_inst(&mut words, OP_SELECTION_MERGE, &[7, 0]);
+            emit_inst(&mut words, OP_SWITCH, &[2, 7]);
+            assert!(matches!(
+                validate_spirv(words.as_slice()),
+                Err(SpirvValidationError::InvalidOperands { opcode: OP_SWITCH, .. })
+            ));
+            words.truncate(5);
+            emit_inst(&mut words, OP_TYPE_INT, &[1, 32, 0]);
+            emit_inst(&mut words, OP_CONSTANT, &[1, 8, 0]);
+            emit_inst(&mut words, OP_TYPE_POINTER, &[2, STORAGE_FUNCTION, 1]);
+            emit_inst(&mut words, OP_TYPE_VOID, &[3]);
+            emit_inst(&mut words, OP_TYPE_FUNCTION, &[4, 3]);
+            emit_inst(&mut words, OP_FUNCTION, &[3, 5, 0, 4]);
+            emit_inst(&mut words, OP_LABEL, &[6]);
+            emit_inst(&mut words, OP_VARIABLE, &[2, 7, STORAGE_FUNCTION]);
+            emit_inst(&mut words, OP_STORE, &[7, 8, 2, 3]);
+            assert!(matches!(
+                validate_spirv(words.as_slice()),
+                Err(SpirvValidationError::InvalidOperands { opcode: OP_STORE, .. })
+            ));
+        }
+        counting.assert_empty();
+    }
 
     #[test]
     fn reject_truncated_integer_type_and_label_initializer() {

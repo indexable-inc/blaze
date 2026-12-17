@@ -15,7 +15,7 @@ use crate::verify::{MAX_REGION_DEPTH, VerifiedGpuAir};
 use crate::gpu::{
     AddrSpace, AirGpuModule, AirGpuTy, BarrierScope, BinaryOp, CuteTileAnnotation, FusedSink,
     FusedStage, GpuBuiltinKind, MonoidOp, NodeId, NodeKind, NumericPolicy, RangeU32, RegionId,
-    ScalarTy, Shape, UnaryOp, ValDef, ValId,
+    ScalarTy, Shape, UnaryOp, ValId,
 };
 
 /// Target GPU shading language.
@@ -233,219 +233,28 @@ fn extract_elem_scalar(ty: AirGpuTy) -> Option<ScalarTy> {
     }
 }
 
-#[inline]
-fn is_zero_f32_node(module: &AirGpuModule, v: ValId) -> bool {
-    let Some(ValDef::NodeOutput { node, .. }) = module.val_defs().get(v.index()).copied() else {
-        return false;
-    };
-    matches!(module.node_kind(node), Some(NodeKind::ConstF32(0)))
-}
-
-#[inline]
-fn const_f32_bits(module: &AirGpuModule, v: ValId) -> Option<u32> {
-    let ValDef::NodeOutput { node, .. } = module.val_defs().get(v.index()).copied()? else {
+/// A pointwise Map cannot express a normalized row softmax. Match the actual
+/// result dataflow, since an unrelated zero or exp in the region proves nothing.
+fn classify_map_bridge_region(module: &AirGpuModule, body_region: RegionId) -> Option<CoopBridgeOp> {
+    let &[param] = module.region_params(body_region) else { return None };
+    let &[result] = module.region_results(body_region) else { return None };
+    let nodes = module.region_nodes(body_region);
+    if nodes.is_empty() && param == result {
+        return Some(CoopBridgeOp::Identity);
+    }
+    let &[zero, max] = nodes else { return None };
+    let NodeKind::ConstF32(0) = module.node_kind(zero)? else { return None };
+    let NodeKind::Binary { op: BinaryOp::Max, lhs, rhs } = module.node_kind(max)? else {
         return None;
     };
-    match module.node_kind(node)? {
-        NodeKind::ConstF32(bits) => Some(bits),
-        NodeKind::ConstI32(_)
-        | NodeKind::ConstU32(_)
-        | NodeKind::ConstI64(_)
-        | NodeKind::ConstBool(_)
-        | NodeKind::Unary { .. }
-        | NodeKind::Binary { .. }
-        | NodeKind::Select { .. }
-        | NodeKind::Load { .. }
-        | NodeKind::Store { .. }
-        | NodeKind::AtomicAddU32 { .. }
-        | NodeKind::AtomicMinU32 { .. }
-        | NodeKind::AtomicAddU64 { .. }
-        | NodeKind::AtomicMinU64 { .. }
-        | NodeKind::AtomicCasU32 { .. }
-        | NodeKind::SoaField { .. }
-        | NodeKind::GpuThreadId { .. }
-        | NodeKind::GpuBuiltin { .. }
-        | NodeKind::Barrier { .. }
-        | NodeKind::If { .. }
-        | NodeKind::Switch { .. }
-        | NodeKind::For { .. }
-        | NodeKind::While { .. }
-        | NodeKind::Source { .. }
-        | NodeKind::Map { .. }
-        | NodeKind::Filter { .. }
-        | NodeKind::Zip { .. }
-        | NodeKind::Reduce { .. }
-        | NodeKind::Scan { .. }
-        | NodeKind::Tile { .. }
-        | NodeKind::MatMulTile { .. }
-        | NodeKind::AttentionTile { .. }
-        | NodeKind::FusedPipeline { .. } => None,
-    }
-}
-
-/// Inspects a pure `Map` body region to classify a register-resident bridge (`Relu` or
-/// `ScaleSoftmax`, or `Identity`).
-fn classify_map_bridge_region(module: &AirGpuModule, body_region: RegionId) -> Option<CoopBridgeOp> {
-    let mut has_relu = false;
-    let mut has_exp = false;
-    let mut scale_bits = 1.0_f32.to_bits();
-
-    for &nid in module.region_nodes(body_region) {
-        match module.node_kind(nid)? {
-            NodeKind::Binary { op: BinaryOp::Max, lhs, rhs } => {
-                if is_zero_f32_node(module, lhs) || is_zero_f32_node(module, rhs) {
-                    has_relu = true;
-                }
-            }
-            NodeKind::Select { if_true, if_false, .. } => {
-                if is_zero_f32_node(module, if_true) || is_zero_f32_node(module, if_false) {
-                    has_relu = true;
-                }
-            }
-            NodeKind::Binary { op: BinaryOp::Mul, lhs, rhs } => {
-                if let Some(bits) =
-                    const_f32_bits(module, rhs).or_else(|| const_f32_bits(module, lhs))
-                {
-                    scale_bits = bits;
-                }
-            }
-            NodeKind::Unary { op: UnaryOp::Exp, .. } => {
-                has_exp = true;
-            }
-            NodeKind::ConstI32(_)
-            | NodeKind::ConstU32(_)
-            | NodeKind::ConstI64(_)
-            | NodeKind::ConstF32(_)
-            | NodeKind::ConstBool(_)
-            | NodeKind::Unary { .. }
-            | NodeKind::Binary { .. }
-            | NodeKind::Load { .. }
-            | NodeKind::Store { .. }
-            | NodeKind::AtomicAddU32 { .. }
-            | NodeKind::AtomicMinU32 { .. }
-            | NodeKind::AtomicAddU64 { .. }
-            | NodeKind::AtomicMinU64 { .. }
-            | NodeKind::AtomicCasU32 { .. }
-            | NodeKind::SoaField { .. }
-            | NodeKind::GpuThreadId { .. }
-            | NodeKind::GpuBuiltin { .. }
-            | NodeKind::Barrier { .. }
-            | NodeKind::If { .. }
-            | NodeKind::Switch { .. }
-            | NodeKind::For { .. }
-            | NodeKind::While { .. }
-            | NodeKind::Source { .. }
-            | NodeKind::Map { .. }
-            | NodeKind::Filter { .. }
-            | NodeKind::Zip { .. }
-            | NodeKind::Reduce { .. }
-            | NodeKind::Scan { .. }
-            | NodeKind::Tile { .. }
-            | NodeKind::MatMulTile { .. }
-            | NodeKind::AttentionTile { .. }
-            | NodeKind::FusedPipeline { .. } => {}
-        }
-    }
-
-    Some(if has_exp {
-        CoopBridgeOp::ScaleSoftmax { scale_bits }
-    } else if has_relu {
-        CoopBridgeOp::Relu
+    let z = module.first_output(zero)?;
+    if module.first_output(max)? == result
+        && ((lhs == param && rhs == z) || (lhs == z && rhs == param))
+    {
+        Some(CoopBridgeOp::Relu)
     } else {
-        CoopBridgeOp::Identity
-    })
-}
-
-/// Walks from a `Tile`'s `input` backwards through zero or more pure bridge nodes (`Map` / `Unary` /
-/// `Binary` / `Select`) until reaching `prev_out`, returning the classified [`CoopBridgeOp`].
-fn trace_chain_bridge(
-    module: &AirGpuModule,
-    mut cur: ValId,
-    prev_out: ValId,
-) -> Option<CoopBridgeOp> {
-    let mut bridge = CoopBridgeOp::Identity;
-    for _ in 0..8 {
-        if cur == prev_out {
-            return Some(bridge);
-        }
-        let ValDef::NodeOutput { node, .. } = module.val_defs().get(cur.index()).copied()? else {
-            return None;
-        };
-        match module.node_kind(node)? {
-            NodeKind::Map { input, body_region } => {
-                let detected = classify_map_bridge_region(module, body_region)?;
-                if detected != CoopBridgeOp::Identity {
-                    bridge = detected;
-                }
-                cur = input;
-            }
-            NodeKind::Unary { op: UnaryOp::Exp, arg } => {
-                if !matches!(bridge, CoopBridgeOp::ScaleSoftmax { .. }) {
-                    bridge = CoopBridgeOp::ScaleSoftmax { scale_bits: 1.0_f32.to_bits() };
-                }
-                cur = arg;
-            }
-            NodeKind::Binary { op: BinaryOp::Max, lhs, rhs } => {
-                if is_zero_f32_node(module, rhs) {
-                    bridge = CoopBridgeOp::Relu;
-                    cur = lhs;
-                } else if is_zero_f32_node(module, lhs) {
-                    bridge = CoopBridgeOp::Relu;
-                    cur = rhs;
-                } else {
-                    return None;
-                }
-            }
-            NodeKind::Binary { op: BinaryOp::Mul, lhs, rhs } => {
-                if let Some(bits) = const_f32_bits(module, rhs) {
-                    if matches!(bridge, CoopBridgeOp::ScaleSoftmax { .. }) {
-                        bridge = CoopBridgeOp::ScaleSoftmax { scale_bits: bits };
-                    }
-                    cur = lhs;
-                } else if let Some(bits) = const_f32_bits(module, lhs) {
-                    if matches!(bridge, CoopBridgeOp::ScaleSoftmax { .. }) {
-                        bridge = CoopBridgeOp::ScaleSoftmax { scale_bits: bits };
-                    }
-                    cur = rhs;
-                } else {
-                    return None;
-                }
-            }
-            NodeKind::ConstI32(_)
-            | NodeKind::ConstU32(_)
-            | NodeKind::ConstI64(_)
-            | NodeKind::ConstF32(_)
-            | NodeKind::ConstBool(_)
-            | NodeKind::Unary { .. }
-            | NodeKind::Binary { .. }
-            | NodeKind::Select { .. }
-            | NodeKind::Load { .. }
-            | NodeKind::Store { .. }
-            | NodeKind::AtomicAddU32 { .. }
-            | NodeKind::AtomicMinU32 { .. }
-            | NodeKind::AtomicAddU64 { .. }
-            | NodeKind::AtomicMinU64 { .. }
-            | NodeKind::AtomicCasU32 { .. }
-            | NodeKind::SoaField { .. }
-            | NodeKind::GpuThreadId { .. }
-            | NodeKind::GpuBuiltin { .. }
-            | NodeKind::Barrier { .. }
-            | NodeKind::If { .. }
-            | NodeKind::Switch { .. }
-            | NodeKind::For { .. }
-            | NodeKind::While { .. }
-            | NodeKind::Source { .. }
-            | NodeKind::Filter { .. }
-            | NodeKind::Zip { .. }
-            | NodeKind::Reduce { .. }
-            | NodeKind::Scan { .. }
-            | NodeKind::Tile { .. }
-            | NodeKind::MatMulTile { .. }
-            | NodeKind::AttentionTile { .. }
-            | NodeKind::FusedPipeline { .. } => return None,
-        }
+        None
     }
-    None
 }
 
 /// Detects a chained AIR `Tile` matmul-bridge-matmul pipeline (`len >= 2`) in function `func_idx`
@@ -459,22 +268,34 @@ pub fn detect_coop_matmul_chain(
 
     let mut stages = [CoopMatmulStage::EMPTY; MAX_COOP_CHAIN_STAGES];
     let mut stage_count = 0usize;
-    let mut prev_out: Option<ValId> = None;
-
-    for &nid in root_nodes {
+    // This specialized kernel implements exactly one input stream, its Tile
+    // chain, and one output. Never discard unrelated AIR effects or results.
+    let (&source, tail) = root_nodes.split_first()?;
+    let NodeKind::Source { elem: ScalarTy::F32, .. } = module.node_kind(source)? else {
+        return None;
+    };
+    let &[mut current, state] = module.node_outputs(source) else { return None };
+    let mut bridge_pending = false;
+    for &nid in tail {
         let kind = module.node_kind(nid)?;
-        if matches!(
-            kind,
-            NodeKind::MatMulTile { .. }
-                | NodeKind::AttentionTile { .. }
-                | NodeKind::Tile { cute_tile: Some(_), .. }
-        ) {
+        if let NodeKind::Map { input, body_region } = kind {
+            if bridge_pending || stage_count == 0 || input != current {
+                return None;
+            }
+            stages.get_mut(stage_count - 1)?.bridge_after =
+                classify_map_bridge_region(module, body_region)?;
+            current = module.first_output(nid)?;
+            bridge_pending = true;
+            continue;
+        }
+        let NodeKind::Tile { input, tile_m, tile_n, tile_k, cute_tile: None, body_region } = kind
+        else {
+            return None;
+        };
+        if input != current || !module.region_nodes(body_region).is_empty() {
             return None;
         }
-        let NodeKind::Tile { input, tile_m, tile_n, tile_k, cute_tile: None, .. } = kind
-        else {
-            continue;
-        };
+        bridge_pending = false;
         let m = u32::from(tile_m);
         let n = u32::from(tile_n);
         let k = u32::from(tile_k);
@@ -490,19 +311,11 @@ pub fn detect_coop_matmul_chain(
             return None;
         }
 
-        if let Some(p_out) = prev_out {
-            let bridge = trace_chain_bridge(module, input, p_out)?;
-            if stage_count == 0 || stage_count >= MAX_COOP_CHAIN_STAGES {
-                return None;
-            }
-            let prev = stages.get_mut(stage_count - 1)?;
-            // Direct left-input handoff requires matching M and stage[s-1].N == stage[s].K.
+        if stage_count != 0 {
+            let prev = stages.get(stage_count - 1)?;
             if prev.m != m || prev.n != k {
                 return None;
             }
-            prev.bridge_after = bridge;
-        } else if stage_count >= MAX_COOP_CHAIN_STAGES {
-            return None;
         }
 
         let slot = stages.get_mut(stage_count)?;
@@ -516,10 +329,12 @@ pub fn detect_coop_matmul_chain(
             bridge_after: CoopBridgeOp::Identity,
         };
         stage_count += 1;
-        prev_out = Some(out_val);
+        current = out_val;
     }
 
-    if stage_count < 2 {
+    if stage_count < 2 || bridge_pending
+        || module.region_results(func.root_region) != &[current, state]
+    {
         return None;
     }
 
@@ -559,6 +374,12 @@ pub fn emit_msl41_coop_chain(
         let n = module.func_name(&func);
         if n.is_empty() { "air_msl41_coop_chain" } else { n }
     });
+    if !crate::valid_gpu_identifier(entry_name) {
+        return Err(LowerGpuError::UnsupportedOperation {
+            what: "AIR->GPU: invalid kernel entry identifier",
+        });
+    }
+
     let stages = chain.stages();
     let has_softmax =
         stages.iter().any(|st| matches!(st.bridge_after, CoopBridgeOp::ScaleSoftmax { .. }));
@@ -679,7 +500,7 @@ pub fn emit_msl41_coop_chain(
                     out.push_str(".get_capacity(); ++_bz_i) {\n");
                     out.push_str("        _bz_ct_");
                     push_u32(&mut out, idx_u32);
-                    out.push_str("[_bz_i] = metal::max(_bz_ct_");
+                    out.push_str("[_bz_i] = metal::fmax(_bz_ct_");
                     push_u32(&mut out, idx_u32);
                     out.push_str("[_bz_i], ");
                     out.push_str(acc_ty);
@@ -804,6 +625,12 @@ fn emit_gpu(
         let n = module.func_name(&func);
         if n.is_empty() { "air_kernel" } else { n }
     });
+    if !crate::valid_gpu_identifier(entry_name) {
+        return Err(LowerGpuError::UnsupportedOperation {
+            what: "AIR->GPU: invalid kernel entry identifier",
+        });
+    }
+
     let root = func.root_region;
     let root_params = module.region_params(root);
     // Both ABIs allocate at most one binding per parameter. The WGSL root
@@ -2872,12 +2699,26 @@ fn emit_simple_stmt(
                         BinaryOp::Ge => " >= ",
                         BinaryOp::Min | BinaryOp::Max | BinaryOp::Pow | BinaryOp::Atan2 => " + ",
                     };
+                    let scalar = dst_ty.scalar().ok_or(LowerGpuError::ProofMismatch)?;
+                    let shift = matches!(op, BinaryOp::Shl | BinaryOp::Shr);
                     out.push_str("(");
-                    push_val(out, lhs);
+                    if lang == GpuLang::Msl && op == BinaryOp::Shl {
+                        // Unsigned arithmetic avoids signed left-shift overflow, including
+                        // signed promotion of narrow lanes. The declaration narrows back.
+                        out.push_str(if scalar.bit_width() == 64 { "ulong(" } else { "uint(" });
+                        push_val(out, lhs);
+                        out.push_str(")");
+                    } else {
+                        push_val(out, lhs);
+                    }
                     out.push_str(sym);
-                    if lang == GpuLang::Wgsl && dst_ty == AirGpuTy::I32
-                        && matches!(op, BinaryOp::Shl | BinaryOp::Shr)
-                    {
+                    if lang == GpuLang::Msl && shift {
+                        out.push_str("(uint(");
+                        push_val(out, rhs);
+                        out.push_str(") & ");
+                        push_u32(out, scalar.bit_width() - 1);
+                        out.push_str("u)");
+                    } else if lang == GpuLang::Wgsl && dst_ty == AirGpuTy::I32 && shift {
                         // AIR requires equal operand types. WGSL requires a u32 shift count.
                         out.push_str("u32(");
                         push_val(out, rhs);
@@ -4073,7 +3914,7 @@ mod tests {
     }
 
     #[test]
-    fn wgsl_signed_shifts_only_convert_the_count() {
+    fn signed_shifts_preserve_arithmetic_right_shift_and_bound_metal_counts() {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
@@ -4091,6 +3932,15 @@ mod tests {
                 super::emit_simple_stmt(&m, &mut out, kind, m.node_outputs(node), 0, super::GpuLang::Wgsl)
                     .expect("signed shift");
                 let expr = if op == BinaryOp::Shl { "(v0 << u32(v1))" } else { "(v0 >> u32(v1))" };
+                assert!(out.as_str().contains(expr));
+                out.clear();
+                super::emit_simple_stmt(&m, &mut out, kind, m.node_outputs(node), 0, super::GpuLang::Msl)
+                    .expect("Metal signed shift");
+                let expr = if op == BinaryOp::Shl {
+                    "(uint(v0) << (uint(v1) & 31u))"
+                } else {
+                    "(v0 >> (uint(v1) & 31u))"
+                };
                 assert!(out.as_str().contains(expr));
                 out.free();
             }
@@ -4302,7 +4152,7 @@ mod tests {
                 s.contains("get_left_input_cooperative_tensor"),
                 "missing Metal 4.1 direct left-input chaining:\n{s}"
             );
-            assert!(s.contains("metal::max("), "missing register-resident ReLU bridge:\n{s}");
+            assert!(s.contains("metal::fmax("), "missing register-resident ReLU bridge:\n{s}");
             assert!(
                 !s.contains("threadgroup "),
                 "direct cooperative_tensor chaining must have ZERO threadgroup spills:\n{s}"
@@ -4324,23 +4174,18 @@ mod tests {
             msl_via_emit.free();
             m_relu.free();
 
-            // 2. Matmul -> ScaleSoftmax -> Matmul (fused QK^T -> softmax -> PV).
+            // A pointwise scaled exponential has no normalization or row reduction.
             let m_attn = build_chained_tile_matmul(true);
-            let ver_attn = verify_module(&m_attn).expect("chained attention AIR verifies");
-            let attn_msl = emit_msl(&m_attn, &ver_attn, 0, opts41)
-                .expect("emit_msl lowers fused attention chain to MSL 4.1");
-            let sa = attn_msl.as_str();
-            assert!(braces_balanced(sa), "unbalanced braces in attention MSL 4.1:\n{sa}");
-            assert!(sa.contains("metal::execution_simdgroup> _bz_mm_1"));
-            assert!(sa.contains("if (!_bz_mm_1.is_compatible_as_left_input<float, float, float>(_bz_ct_0))"));
-            assert!(sa.contains("get_left_input_cooperative_tensor<float, float, float>(_bz_ct_0)"));
-            assert!(sa.contains("reduce_rows(scores, rows, reduction_operation::max"));
-            assert!(sa.contains("reduce_rows(scores, rows, reduction_operation::sum"));
-            assert!(sa.contains("decltype(t_lhs), decltype(t_rhs_0), Elem>()"));
-            assert_eq!(sa.matches("rows.map_iterator(it)").count(), 2);
-            assert!(!sa.contains("threadgroup "));
-
-            attn_msl.free();
+            let ver_attn = verify_module(&m_attn).expect("scaled exponential verifies");
+            assert!(detect_coop_matmul_chain(&m_attn, 0).is_none());
+            match emit_msl41_coop_chain(&m_attn, &ver_attn, 0, opts41) {
+                Err(LowerGpuError::UnsupportedMslCoopChain { .. }) => {}
+                Ok(unexpected) => {
+                    unexpected.free();
+                    panic!("pointwise exp cannot be lowered to softmax");
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
             m_attn.free();
         }
         assert_eq!(alloc_raw.live(), 0, "zero leaks");

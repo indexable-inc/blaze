@@ -87,11 +87,12 @@ impl<const N: usize> Chunks<N> {
         Self
     }
 
-    /// The disjoint element index range owned by `t`, if representable and nonempty.
+    /// The disjoint range owned by a first-row thread, if representable and nonempty.
     #[inline]
     pub const fn range_for(&self, t: &Thread) -> Option<Range<usize>> {
-        if N == 0 { return None; }
-        let Some(start) = (t.global().x as usize).checked_mul(N) else { return None };
+        let g = t.global();
+        if N == 0 || g.y != 0 || g.z != 0 { return None; }
+        let Some(start) = (g.x as usize).checked_mul(N) else { return None };
         let Some(end) = start.checked_add(N) else { return None };
         Some(start..end)
     }
@@ -120,7 +121,7 @@ impl<const W: u32, const H: u32> Tiles<W, H> {
     #[inline]
     pub const fn origin_for(&self, t: &Thread) -> Option<UVec2> {
         let g = t.global();
-        if W == 0 || H == 0 { return None; }
+        if W == 0 || H == 0 || g.z != 0 { return None; }
         let Some(x) = g.x.checked_mul(W) else { return None };
         let Some(y) = g.y.checked_mul(H) else { return None };
         Some(uvec2(x, y))
@@ -133,9 +134,9 @@ impl<const W: u32, const H: u32> Tiles<W, H> {
         if lx >= W || ly >= H {
             return None;
         }
-        let g = t.global();
-        let px = g.x as u64 * W as u64 + lx as u64;
-        let py = g.y as u64 * H as u64 + ly as u64;
+        let Some(origin) = self.origin_for(t) else { return None };
+        let px = origin.x as u64 + lx as u64;
+        let py = origin.y as u64 + ly as u64;
         pixel_index(px, py, width, height)
     }
 
@@ -403,8 +404,7 @@ impl<'a, T: Pod> Out<'a, T> {
     /// Writes `value` at `offset` within this thread's exclusive [`Chunks<N>`] slice.
     #[inline]
     pub fn write_chunk<const N: usize>(&self, t: &Thread, chunks: Chunks<N>, offset: usize, value: T) -> bool {
-        let g = t.global();
-        if g.y != 0 || g.z != 0 || offset >= N {
+        if offset >= N {
             return false;
         }
         let Some(range) = chunks.range_for(t) else { return false };
@@ -430,9 +430,6 @@ impl<'a, T: Pod> Out<'a, T> {
         height: u32,
         value: T,
     ) -> bool {
-        if t.global().z != 0 {
-            return false;
-        }
         let Some(idx) = tiles.index_for(t, lx, ly, width, height) else {
             return false;
         };
@@ -467,6 +464,15 @@ impl<'a, T: Pod> Out<'a, T> {
         unsafe { self.raw.write(idx, value) };
         true
     }
+}
+
+#[test]
+fn lower_dimensional_partitions_exclude_other_planes() {
+    let pos = uvec3(0, 0, 1);
+    let t = Thread::new_for_tests(pos, uvec3(0, 0, 0), pos);
+    assert_eq!(Chunks::<1>.range_for(&t), None);
+    assert_eq!(Tiles::<1, 1>.origin_for(&t), None);
+    assert_eq!(Tiles::<1, 1>.index_for(&t, 0, 0, 1, 1), None);
 }
 
 #[test]

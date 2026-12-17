@@ -3,8 +3,7 @@
 //!
 //! Both [`differentiate_reverse`] and [`differentiate_forward`] operate purely on structured compute
 //! nodes (`#![no_std]`, `#![forbid(unsafe_code)]`, explicit [`Alloc`]) and return a self-contained,
-//! verified [`ComputeGraph`] with algebraic simplification (`0 * x -> 0`, `1 * x -> x`,
-//! `x + 0 -> x`, `x - x -> 0`, scale constant folding).
+//! verified [`ComputeGraph`]. Structural zeros represent absent derivative paths.
 //!
 //! Because every differentiated graph is itself a valid [`ComputeGraph`], higher-order symbolic
 //! differentiation (e.g. reverse-over-reverse 2nd derivatives and forward-over-reverse exact
@@ -72,13 +71,13 @@ pub enum CotangentSeed {
     ExplicitInput,
 }
 
-/// Constant auxiliary matrix kind bound as an extra input slot when a differentiated compute graph
-/// needs matrix transposition (`I_k @ A^T = A^T`) or non-square row-sum broadcasting
-/// (`W @ 1_{c x c}`).
+/// Auxiliary input for a constant tensor, matrix transpose or sum broadcast.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AuxInputKind {
     /// Square `dim x dim` identity matrix (`1` on diagonal, `0` off-diagonal).
     Identity { dim: u32 },
+    /// Constant of any rank, independent of primal values including NaN and infinity.
+    Uniform { rank: u8, dims: [u32; 4], bits: u32 },
     /// `rows x cols` all-ones matrix (`1.0` everywhere).
     Ones { rows: u32, cols: u32 },
 }
@@ -88,6 +87,7 @@ impl AuxInputKind {
     pub const fn shape(self) -> Shape {
         match self {
             Self::Identity { dim } => Shape::d2(dim, dim),
+            Self::Uniform { rank, dims, .. } => Shape { rank, dims },
             Self::Ones { rows, cols } => Shape::d2(rows, cols),
         }
     }
@@ -115,6 +115,9 @@ pub fn fill_aux_matrix(kind: AuxInputKind) -> Result<Vec<f32>, EvalError> using 
                 }
             }
             Ok(buf)
+        }
+        AuxInputKind::Uniform { bits, .. } => {
+            Vec::try_from_elem(f32::from_bits(bits), len).map_err(EvalError::Allocation)
         }
         AuxInputKind::Ones { .. } => Vec::try_from_elem(1.0_f32, len).map_err(EvalError::Allocation),
     }
@@ -151,7 +154,7 @@ pub struct ReverseDiffResult {
     pub cotangent_slot: Option<u16>,
     /// Mapping from each primal input to its symbolic gradient [`ComputeNodeId`].
     pub input_grads: Vec<GradEntry>,
-    /// Constant auxiliary matrix inputs (if any) required by `self.graph`.
+    /// Constant auxiliary tensor inputs (if any) required by `self.graph`.
     pub aux_inputs: Vec<AuxInput>,
     /// Number of symbolic algebraic simplifications applied during differentiation.
     pub simplifications: u32,
@@ -185,7 +188,7 @@ impl ReverseDiffResult {
     }
 
     /// Evaluates the reverse-mode gradient graph on `primal_inputs`, automatically filling any
-    /// required auxiliary constant matrices and optional `cotangent` (defaulting to unit `1.0`s if
+    /// required auxiliary constant tensors and optional `cotangent` (defaulting to unit `1.0`s if
     /// `cotangent` is `None`).
     pub fn eval_f32(
         &self,
@@ -272,7 +275,7 @@ pub struct ForwardDiffResult {
     pub tangent_inputs: Vec<TangentInputEntry>,
     /// Primal & tangent output [`ComputeNodeId`] pairs.
     pub outputs: Vec<ForwardOutputEntry>,
-    /// Constant auxiliary matrix inputs (if any) required by `self.graph`.
+    /// Constant auxiliary tensor inputs (if any) required by `self.graph`.
     pub aux_inputs: Vec<AuxInput>,
     /// Number of symbolic algebraic simplifications applied during differentiation.
     pub simplifications: u32,
@@ -302,7 +305,7 @@ impl ForwardDiffResult {
 
     /// Evaluates the forward-mode JVP graph given `primal_inputs` and `tangent_inputs` (indexed
     /// parallel to `primal_inputs`, one tangent slice per primal input slot), automatically filling
-    /// any auxiliary constant matrices.
+    /// any auxiliary constant tensors.
     pub fn eval_f32(
         &self,
         primal_inputs: &[&[f32]],
@@ -388,8 +391,7 @@ fn map_graph_error(err: ComputeGraphError) -> DiffError {
 enum SymVal {
     /// Exact algebraic zero of the given shape/type (no compute node emitted until forced).
     Zero { shape: Shape, ty: ScalarTy, policy: NumericPolicy },
-    /// Uniform constant tensor holding `val` at every element (free rank/axis broadcast;
-    /// materialized on demand via `scale(exp(scale(anchor, 0.0)), val)`).
+    /// Numeric zero remains distinct from a structurally absent derivative.
     Uniform { val: f32, shape: Shape, ty: ScalarTy, policy: NumericPolicy },
     /// Materialized compute node inside the builder's `ComputeGraph`.
     Node(ComputeNodeId),
@@ -403,11 +405,7 @@ impl SymVal {
 
     #[inline]
     fn uniform(val: f32, shape: Shape, ty: ScalarTy, policy: NumericPolicy) -> Self {
-        if val == 0.0 {
-            Self::Zero { shape, ty, policy }
-        } else {
-            Self::Uniform { val, shape, ty, policy }
-        }
+        Self::Uniform { val, shape, ty, policy }
     }
 
     #[inline]
@@ -464,43 +462,24 @@ impl SymBuilder {
         })
     }
 
-    /// Extracts `(scale_factor, base_node)` if `id` is `ElemOp::Scale(s)` applied to `base_node`,
-    /// otherwise `(1.0, id)`.
-    fn decompose_scale(&self, id: ComputeNodeId) -> (f32, ComputeNodeId) {
-        if let Some(ComputeOp::Map {
-            inputs: [inner, _], arity: 1, kind: ElemOp::Scale(bits), ..
-        }) = self.graph.node(id).map(|node| node.op)
-        {
-            return (f32::from_bits(bits), inner);
-        }
-        (1.0, id)
-    }
-
-    /// Materializes any [`SymVal`] as a concrete [`ComputeNodeId`] in `self.graph`, using `anchor`
-    /// (which MUST have the same `Shape`) to derive zero/ones tensors without extra input slots.
+    /// Scaling an arbitrary primal by zero can yield negative zero or NaN.
     fn materialize(&mut self, v: SymVal, anchor: ComputeNodeId) -> Result<ComputeNodeId, DiffError> using alloc: Alloc<'_> {
-        Ok(match v {
-            SymVal::Node(id) => id,
-            SymVal::Zero { ty, policy, .. } => {
-                let zero = self.graph.scale(anchor, 0.0, policy);
-                let anchor_ty = self.graph.node(anchor).ok_or(DiffError::InvalidNode)?.ty;
-                if anchor_ty != ty { self.graph.cast(zero, ty, policy) } else { zero }
-            }
-            SymVal::Uniform { val, ty, policy, .. } => {
-                let zero = self.graph.scale(anchor, 0.0, policy);
-                let anchor_ty = self.graph.node(anchor).ok_or(DiffError::InvalidNode)?.ty;
-                let zero_typed =
-                    if anchor_ty != ty { self.graph.cast(zero, ty, policy) } else { zero };
-                if val == 0.0 {
-                    return Ok(zero_typed);
-                }
-                let ones = self.graph.exp(zero_typed, policy);
-                if val == 1.0 { ones } else { self.graph.scale(ones, val, policy) }
-            }
-        })
+        let (shape, ty, policy) = self.sym_meta(v)?;
+        let bits = match v {
+            SymVal::Node(id) => return Ok(id),
+            SymVal::Zero { .. } => 0,
+            SymVal::Uniform { val, .. } => val.to_bits(),
+        };
+        if self.graph.node(anchor).ok_or(DiffError::InvalidNode)?.shape != shape {
+            return Err(DiffError::InvalidNode);
+        }
+        self.get_or_add_aux(
+            AuxInputKind::Uniform { rank: shape.rank, dims: shape.dims, bits },
+            ty,
+            policy,
+        )
     }
 
-    /// Returns a cached auxiliary matrix input node (`Identity { dim }` or `Ones { rows, cols }`).
     fn get_or_add_aux(
         &mut self,
         kind: AuxInputKind,
@@ -520,14 +499,9 @@ impl SymBuilder {
         Ok(id)
     }
 
-    /// Symbolic scaling with constant folding (`0 * x -> 0`, `1 * x -> x`,
-    /// `s2 * (s1 * x) -> (s2 * s1) * x`).
+    /// Keep dynamic scales in order, including zero factors and intermediate rounding.
     fn scale(&mut self, v: SymVal, factor: f32, policy: NumericPolicy) -> Result<SymVal, DiffError> using alloc: Alloc<'_> {
-        let (shape, ty, v_policy) = self.sym_meta(v)?;
-        if factor == 0.0 {
-            self.simplifications += 1;
-            return Ok(SymVal::zero(shape, ty, policy));
-        }
+        let (shape, ty, _) = self.sym_meta(v)?;
         if factor == 1.0 {
             self.simplifications += 1;
             return Ok(v);
@@ -541,21 +515,7 @@ impl SymBuilder {
                 self.simplifications += 1;
                 SymVal::uniform(val * factor, shape, ty, policy)
             }
-            SymVal::Node(id) => {
-                let (s0, base) = self.decompose_scale(id);
-                if base != id {
-                    let combined = s0 * factor;
-                    self.simplifications += 1;
-                    if combined == 0.0 {
-                        return Ok(SymVal::zero(shape, ty, v_policy));
-                    }
-                    if combined == 1.0 {
-                        return Ok(SymVal::Node(base));
-                    }
-                    return Ok(SymVal::Node(self.graph.scale(base, combined, policy)));
-                }
-                SymVal::Node(self.graph.scale(id, factor, policy))
-            }
+            SymVal::Node(id) => SymVal::Node(self.graph.scale(id, factor, policy)),
         })
     }
 
@@ -565,8 +525,6 @@ impl SymBuilder {
         self.scale(v, -1.0, policy)
     }
 
-    /// Symbolic addition with algebraic simplification (`0 + b -> b`, `a + 0 -> a`,
-    /// `c1 + c2 -> c1+c2`, `s1*x + s2*x -> (s1+s2)*x`, `x + (-x) -> 0`).
     fn add(&mut self, a: SymVal, b: SymVal, policy: NumericPolicy) -> Result<SymVal, DiffError> using alloc: Alloc<'_> {
         Ok(match (a, b) {
             (SymVal::Zero { .. }, other) | (other, SymVal::Zero { .. }) => {
@@ -586,19 +544,11 @@ impl SymBuilder {
                 SymVal::Node(self.graph.map_binary(na, nb, ElemOp::Add, policy))
             }
             (SymVal::Node(na), SymVal::Node(nb)) => {
-                let (sa, ba) = self.decompose_scale(na);
-                let (sb, bb) = self.decompose_scale(nb);
-                if ba == bb {
-                    self.simplifications += 1;
-                    return self.scale(SymVal::Node(ba), sa + sb, policy);
-                }
                 SymVal::Node(self.graph.map_binary(na, nb, ElemOp::Add, policy))
             }
         })
     }
 
-    /// Symbolic subtraction with algebraic simplification (`a - 0 -> a`, `0 - b -> -b`,
-    /// `x - x -> 0`, `s1*x - s2*x -> (s1-s2)*x`).
     fn sub(&mut self, a: SymVal, b: SymVal, policy: NumericPolicy) -> Result<SymVal, DiffError> using alloc: Alloc<'_> {
         Ok(match (a, b) {
             (other, SymVal::Zero { .. }) => {
@@ -622,19 +572,11 @@ impl SymBuilder {
                 SymVal::Node(self.graph.map_binary(na, nb, ElemOp::Sub, policy))
             }
             (SymVal::Node(na), SymVal::Node(nb)) => {
-                let (sa, ba) = self.decompose_scale(na);
-                let (sb, bb) = self.decompose_scale(nb);
-                if ba == bb {
-                    self.simplifications += 1;
-                    return self.scale(SymVal::Node(ba), sa - sb, policy);
-                }
                 SymVal::Node(self.graph.map_binary(na, nb, ElemOp::Sub, policy))
             }
         })
     }
 
-    /// Symbolic elementwise multiplication with algebraic simplification (`0 * x -> 0`,
-    /// `c * x -> scale(x, c)`, `1 * x -> x`).
     fn mul(&mut self, a: SymVal, b: SymVal, policy: NumericPolicy) -> Result<SymVal, DiffError> using alloc: Alloc<'_> {
         let (shape, ty, _) = self.sym_meta(a)?;
         Ok(match (a, b) {
@@ -681,12 +623,11 @@ impl SymBuilder {
         Ok(SymVal::Node(self.graph.matmul(nl, nr, transpose_rhs, policy)))
     }
 
-    /// Exact `{0.0, 1.0}` lower-triangular mask (`col <= row => 1.0`, `col > row => 0.0`) built
-    /// purely from existing compute ops: `exp(causal_mask(scale(anchor, 0.0)))`.
-    fn lower_tri_mask(&mut self, anchor: ComputeNodeId, policy: NumericPolicy) -> ComputeNodeId using alloc: Alloc<'_> {
-        let zeros = self.graph.scale(anchor, 0.0, policy);
+    fn lower_tri_mask(&mut self, anchor: ComputeNodeId, policy: NumericPolicy) -> Result<ComputeNodeId, DiffError> using alloc: Alloc<'_> {
+        let node = self.graph.node(anchor).ok_or(DiffError::InvalidNode)?;
+        let zeros = self.materialize(SymVal::zero(node.shape, node.ty, policy), anchor)?;
         let masked = self.graph.causal_mask(zeros, policy);
-        self.graph.exp(masked, policy)
+        Ok(self.graph.exp(masked, policy))
     }
 
     /// Transposes a 2D matrix `x` of shape `[rows, cols]` to `[cols, rows]` via `I_cols @ x^T`.
@@ -713,10 +654,6 @@ impl SymBuilder {
 
     /// Exact 2D Softmax Jacobian-vector / vector-Jacobian product (the Softmax Jacobian is
     /// symmetric: `J^T v = J v = y * (v - sum_axis(y * v))`):
-    /// - If `v` is `Zero` or `Uniform` along the softmax axis, `y * (c - c) == 0` -> exact `Zero`!
-    /// - For square `[N, N]` tensors (`rows == cols`), uses `exp(scale(y, 0.0))` as the all-ones
-    ///   matrix with ZERO auxiliary inputs.
-    /// - For rectangular `[rows, cols]` tensors, uses a cached `AuxInputKind::Ones` matrix.
     fn softmax_deriv_2d(
         &mut self,
         y: ComputeNodeId,
@@ -731,7 +668,7 @@ impl SymBuilder {
         if shape.rank != 2 {
             // If `v` is uniform or zero, even 1D softmax derivative is identically zero because
             // sum_j softmax(x)_j = 1 is constant.
-            if matches!(v, SymVal::Zero { .. } | SymVal::Uniform { .. }) {
+            if v.is_zero() || matches!(v, SymVal::Uniform { val, .. } if val.is_finite()) {
                 self.simplifications += 1;
                 return Ok(SymVal::zero(shape, ty, policy));
             }
@@ -740,7 +677,7 @@ impl SymBuilder {
             ));
         }
 
-        if matches!(v, SymVal::Zero { .. } | SymVal::Uniform { .. }) {
+        if v.is_zero() {
             self.simplifications += 1;
             return Ok(SymVal::zero(shape, ty, policy));
         }
@@ -749,21 +686,13 @@ impl SymBuilder {
         let prod = self.graph.map_binary(y, nv, ElemOp::Mul, policy);
         let dot_bcast = if axis == 1 {
             // Row-wise sum broadcast: `prod [rows, cols] @ ones [cols, cols] -> [rows, cols]`.
-            let ones_cc = if rows == cols {
-                let z = self.graph.scale(y, 0.0, policy);
-                self.graph.exp(z, policy)
-            } else {
-                self.get_or_add_aux(AuxInputKind::Ones { rows: cols, cols }, ty, policy)?
-            };
+            let ones_cc =
+                self.get_or_add_aux(AuxInputKind::Ones { rows: cols, cols }, ty, policy)?;
             self.graph.matmul(prod, ones_cc, false, policy)
         } else {
             // Column-wise sum broadcast: `ones [rows, rows] @ prod [rows, cols] -> [rows, cols]`.
-            let ones_rr = if rows == cols {
-                let z = self.graph.scale(y, 0.0, policy);
-                self.graph.exp(z, policy)
-            } else {
-                self.get_or_add_aux(AuxInputKind::Ones { rows, cols: rows }, ty, policy)?
-            };
+            let ones_rr =
+                self.get_or_add_aux(AuxInputKind::Ones { rows, cols: rows }, ty, policy)?;
             self.graph.matmul(ones_rr, prod, false, policy)
         };
         let diff = self.graph.map_binary(nv, dot_bcast, ElemOp::Sub, policy);
@@ -894,7 +823,7 @@ fn clone_primal_node(
 /// returning a self-contained, verified [`ComputeGraph`] with gradients for every live primal
 /// [`ComputeOp::Input`].
 ///
-/// - Pass `CotangentSeed::Unit` for scalar or summed objectives (`d_out = 1.0`, zero extra input).
+/// - Pass `CotangentSeed::Unit` for scalar or summed objectives (`d_out = 1.0`, no runtime cotangent).
 /// - Pass `CotangentSeed::ExplicitInput` to bind an arbitrary upstream cotangent `d_out` at
 ///   [`ReverseDiffResult::cotangent_slot`].
 pub fn differentiate_reverse(
@@ -1044,7 +973,7 @@ pub fn differentiate_reverse(
                         adjoints[a.index()] = builder.add(adjoints[a.index()], contrib, policy)?;
                     }
                     ElemOp::NegInfMask => {
-                        let mask = builder.lower_tri_mask(pa, policy);
+                        let mask = builder.lower_tri_mask(pa, policy)?;
                         let contrib = builder.mul(dy, SymVal::Node(mask), policy)?;
                         adjoints[a.index()] = builder.add(adjoints[a.index()], contrib, policy)?;
                     }
@@ -1176,8 +1105,11 @@ pub fn differentiate_reverse(
                 // Remember `eval_fused_map_reduce` applies binary `ElemOp` as self-binary (`x op x`).
                 let contrib = match map_op {
                     ElemOp::Add => SymVal::uniform(2.0 * c, in_node.shape, in_node.ty, policy),
-                    ElemOp::Sub => SymVal::zero(in_node.shape, in_node.ty, policy),
-                    ElemOp::Mul => builder.scale(SymVal::Node(px), 2.0 * c, policy)?,
+                    ElemOp::Sub => SymVal::uniform(c - c, in_node.shape, in_node.ty, policy),
+                    ElemOp::Mul => {
+                        let term = builder.scale(SymVal::Node(px), c, policy)?;
+                        builder.add(term, term, policy)?
+                    }
                     ElemOp::Scale(bits) => {
                         SymVal::uniform(c * f32::from_bits(bits), in_node.shape, in_node.ty, policy)
                     }
@@ -1186,7 +1118,7 @@ pub fn differentiate_reverse(
                         builder.scale(SymVal::Node(ex), c, policy)?
                     }
                     ElemOp::NegInfMask => {
-                        let mask = builder.lower_tri_mask(px, policy);
+                        let mask = builder.lower_tri_mask(px, policy)?;
                         builder.scale(SymVal::Node(mask), c, policy)?
                     }
                     ElemOp::Cast => {
@@ -1232,10 +1164,9 @@ pub fn differentiate_reverse(
                 let d_logits =
                     builder.softmax_deriv_2d(flash.p, dp, 1, seq_len, seq_len, node.ty, policy)?;
 
-                // Causal mask (`P` is already zero on upper triangle, so `d_logits` is zero there,
-                // and applying `lower_tri_mask` guarantees exact zeroing even for degenerate inputs).
+                // Apply the causal mask to the score gradients.
                 let d_s_scaled = if flash.causal {
-                    let mask = builder.lower_tri_mask(flash.s_scaled, policy);
+                    let mask = builder.lower_tri_mask(flash.s_scaled, policy)?;
                     builder.mul(d_logits, SymVal::Node(mask), policy)?
                 } else {
                     d_logits
@@ -1320,7 +1251,7 @@ pub fn differentiate_reverse(
                 };
                 let contrib = match map_op {
                     ElemOp::Add => builder.scale(d_mapped, 2.0, policy)?,
-                    ElemOp::Sub => SymVal::zero(in_node.shape, in_node.ty, policy),
+                    ElemOp::Sub => builder.sub(d_mapped, d_mapped, policy)?,
                     ElemOp::Mul => {
                         let x_dm = builder.mul(SymVal::Node(px), d_mapped, policy)?;
                         builder.scale(x_dm, 2.0, policy)?
@@ -1331,7 +1262,7 @@ pub fn differentiate_reverse(
                         builder.mul(SymVal::Node(ex), d_mapped, policy)?
                     }
                     ElemOp::NegInfMask => {
-                        let mask = builder.lower_tri_mask(px, policy);
+                        let mask = builder.lower_tri_mask(px, policy)?;
                         builder.mul(d_mapped, SymVal::Node(mask), policy)?
                     }
                     ElemOp::Cast => {
@@ -1469,7 +1400,7 @@ pub fn differentiate_forward(
                     ElemOp::Scale(bits) => builder.scale(da, f32::from_bits(bits), policy)?,
                     ElemOp::Exp => builder.mul(SymVal::Node(primal_id), da, policy)?,
                     ElemOp::NegInfMask => {
-                        let mask = builder.lower_tri_mask(pa, policy);
+                        let mask = builder.lower_tri_mask(pa, policy)?;
                         builder.mul(da, SymVal::Node(mask), policy)?
                     }
                     ElemOp::Cast => {
@@ -1566,9 +1497,7 @@ pub fn differentiate_forward(
                 let px = primal_map[input.index()].ok_or(DiffError::InvalidNode)?;
                 let mapped_tangent = match map_op {
                     ElemOp::Add => builder.scale(dx, 2.0, policy)?,
-                    ElemOp::Sub => {
-                        SymVal::zero(graph.nodes()[input.index()].shape, node.ty, policy)
-                    }
+                    ElemOp::Sub => builder.sub(dx, dx, policy)?,
                     ElemOp::Mul => {
                         let x_dx = builder.mul(SymVal::Node(px), dx, policy)?;
                         builder.scale(x_dx, 2.0, policy)?
@@ -1579,7 +1508,7 @@ pub fn differentiate_forward(
                         builder.mul(SymVal::Node(ex), dx, policy)?
                     }
                     ElemOp::NegInfMask => {
-                        let mask = builder.lower_tri_mask(px, policy);
+                        let mask = builder.lower_tri_mask(px, policy)?;
                         builder.mul(dx, SymVal::Node(mask), policy)?
                     }
                     ElemOp::Cast => {
@@ -1616,7 +1545,7 @@ pub fn differentiate_forward(
                 let ds = builder.add(ds1, ds2, policy)?;
                 let ds_scaled = builder.scale(ds, flash.scale, policy)?;
                 let d_logits = if flash.causal {
-                    let mask = builder.lower_tri_mask(flash.s_scaled, policy);
+                    let mask = builder.lower_tri_mask(flash.s_scaled, policy)?;
                     builder.mul(ds_scaled, SymVal::Node(mask), policy)?
                 } else {
                     ds_scaled
@@ -1688,9 +1617,7 @@ pub fn differentiate_forward(
                 let px = primal_map[input.index()].ok_or(DiffError::InvalidNode)?;
                 let mapped_tangent = match map_op {
                     ElemOp::Add => builder.scale(dx, 2.0, policy)?,
-                    ElemOp::Sub => {
-                        SymVal::zero(graph.nodes()[input.index()].shape, node.ty, policy)
-                    }
+                    ElemOp::Sub => builder.sub(dx, dx, policy)?,
                     ElemOp::Mul => {
                         let x_dx = builder.mul(SymVal::Node(px), dx, policy)?;
                         builder.scale(x_dx, 2.0, policy)?
@@ -1701,7 +1628,7 @@ pub fn differentiate_forward(
                         builder.mul(SymVal::Node(ex), dx, policy)?
                     }
                     ElemOp::NegInfMask => {
-                        let mask = builder.lower_tri_mask(px, policy);
+                        let mask = builder.lower_tri_mask(px, policy)?;
                         builder.mul(dx, SymVal::Node(mask), policy)?
                     }
                     ElemOp::Cast => {

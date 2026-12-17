@@ -21,11 +21,7 @@ use blaze_hw_probe::SynthesizedSchedule;
 use crate::compute_gpu::{
     count_live_inputs, input_slot_of, policy_comment, reduction_stride, verify_direct_output,
 };
-use crate::lower_ptx::PtxTarget;
-
-/// Maximum static `.shared` memory budget per CTA in bytes (48 KiB portable floor across
-/// Ampere, Ada, Hopper, and Blackwell without requiring opt-in dynamic shared memory).
-const MAX_STATIC_SMEM_BYTES: u32 = 49_152;
+use crate::lower_ptx::{MAX_STATIC_SMEM_BYTES, PtxTarget};
 
 /// IEEE-754 `f32` bits of `log2(e) = 1.44269504...` for `exp(x) = ex2(x * log2(e))`.
 const LOG2_E_F32_BITS: u32 = 0x3FB8_AA3B;
@@ -193,6 +189,9 @@ pub fn emit_compute_ptx<W: Write>(
     opts: ComputePtxOpts,
     out: &mut W,
 ) -> fmt::Result {
+    if !crate::valid_gpu_identifier(name) {
+        return Err(fmt::Error);
+    }
     let ver = opts.target.ptx_version();
     let arch = opts.target.sm_arch();
 
@@ -843,12 +842,8 @@ fn emit_ptx_flash_attention<W: Write>(
     writeln!(out, "FA_KV_DONE:")?;
     writeln!(out, "    @!%p_row_ok bra FA_EXIT;")?;
     writeln!(out, "    setp.gt.f32     %p_has_l, %f_l, {};", PtxF32::from_bits(ZERO_F32_BITS))?;
-    writeln!(out, "    div.rn.f32      %f_inv_l, {}, %f_l;", PtxF32::from_bits(ONE_F32_BITS))?;
-    writeln!(
-        out,
-        "    selp.f32        %f_inv_l, %f_inv_l, {}, %p_has_l;",
-        PtxF32::from_bits(ZERO_F32_BITS)
-    )?;
+    writeln!(out, "    mov.f32         %f_inv_l, {};", PtxF32::from_bits(ZERO_F32_BITS))?;
+    writeln!(out, "    @%p_has_l div.rn.f32 %f_inv_l, {}, %f_l;", PtxF32::from_bits(ONE_F32_BITS))?;
     if use_reg_q {
         writeln!(out, "    @!%p_lane_ok bra FA_EXIT;")?;
         writeln!(out, "    mul.rn.f32      %f_acc, %f_acc, %f_inv_l;")?;
@@ -1073,12 +1068,8 @@ fn emit_ptx_softmax<W: Write>(
 
     // Pass 3: normalize.
     writeln!(out, "    setp.gt.f32     %p_has_sum, %f_sum, {};", PtxF32::from_bits(ZERO_F32_BITS))?;
-    writeln!(out, "    div.rn.f32      %f_inv_sum, {}, %f_sum;", PtxF32::from_bits(ONE_F32_BITS))?;
-    writeln!(
-        out,
-        "    selp.f32        %f_inv_sum, %f_inv_sum, {}, %p_has_sum;",
-        PtxF32::from_bits(ZERO_F32_BITS)
-    )?;
+    writeln!(out, "    mov.f32         %f_inv_sum, {};", PtxF32::from_bits(ZERO_F32_BITS))?;
+    writeln!(out, "    @%p_has_sum div.rn.f32 %f_inv_sum, {}, %f_sum;", PtxF32::from_bits(ONE_F32_BITS))?;
     writeln!(out, "    mov.u32         %r_col, 0;")?;
     writeln!(out, "SM_NORM_LOOP:")?;
     writeln!(out, "    setp.ge.u32     %p_done, %r_col, {slice_len};")?;
@@ -1321,6 +1312,10 @@ mod tests {
             });
             graph.set_output(out);
             let mut src = String::new();
+            assert!(emit_compute_ptx(
+                &graph, None, "bad\n.entry", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc),
+            ).is_err());
+            assert!(src.as_str().is_empty());
             emit_compute_ptx(&graph, None, "masked", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc)).unwrap();
             assert!(src.as_str().contains("%p_oob, %r_row, 5;"));
             assert!(src.as_str().contains("cvt.sat.u32.u64 %r_row, %rd_off;"));
@@ -1366,6 +1361,7 @@ mod tests {
                 } else {
                     result.unwrap();
                     assert!(src.as_str().contains("ex2.approx.f32 %f_e"));
+                    assert!(src.as_str().contains("@%p_has_sum div.rn.f32 %f_inv_sum,"));
                     assert!(!src.as_str().contains(".ftz."));
                 }
             }

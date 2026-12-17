@@ -2,7 +2,9 @@
 //! which clones a function gets, with which target features, and which one runs on a CPU.
 //!
 //! A level is written as a CPU of the target's table ([`crate::cpus`]: `x86-64-v3`) or as rustc's
-//! feature names, comma-separated (`avx512f,avx512vl`). A [`Plan`] is the levels of one function
+//! feature names, comma-separated (`avx512f,avx512vl`). Lists only add features. Repetitions
+//! are idempotent and signed compiler switches such as `+avx,-avx` are invalid.
+//! A [`Plan`] is the levels of one function
 //! in one unit: each level's set is the unit's with the level's, closed by what each implies; a
 //! level that adds nothing to the unit is dropped, so a unit already compiled for the machine it
 //! runs on has no clone. [`Plan::select`] picks the clone to run from the features at hand: those
@@ -98,6 +100,8 @@ pub enum Refusal<'a> {
     Allocation(AllocFailure),
     /// The requested feature table disagrees with the target triple.
     ArchMismatch { triple: &'a str, arch: TargetArch },
+    /// A feature in the baseline belongs to another architecture.
+    UnitFeature { triple: &'a str, name: &'static str },
     /// Level `at` (from 0) is empty, or names an empty feature (`"avx2,,fma"`).
     Empty { at: usize },
     /// `name`, in level `level`, is no CPU of the target and no target feature of its arch.
@@ -117,6 +121,10 @@ impl fmt::Display for Refusal<'_> {
             Refusal::ArchMismatch { triple, arch } => write!(
                 f,
                 "target `{triple}` cannot use the {arch:?} feature table for `#[blaze::multiversion]`"
+            ),
+            Refusal::UnitFeature { triple, name } => write!(
+                f,
+                "unit feature `{name}` is unavailable on target `{triple}`"
             ),
             Refusal::Empty { at } => write!(
                 f,
@@ -225,9 +233,8 @@ impl<A: Allocator + Clone> Plan<A> {
                 .or_else(|| name.strip_prefix("thumbv"))
                 .is_some_and(|v| v.as_bytes().first().is_some_and(u8::is_ascii_digit)
                     && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')) => TargetArch::Arm,
-            name if name.strip_prefix("riscv32")
-                .or_else(|| name.strip_prefix("riscv64"))
-                .is_some_and(|isa| isa.bytes().all(|b| b"iemafdcg".contains(&b))) => TargetArch::RiscV,
+            // The ISA suffix can include vector, versioned and multi-letter extensions.
+            name if name.starts_with("riscv32") || name.starts_with("riscv64") => TargetArch::RiscV,
             name => TargetArch::from_target_arch(name),
         };
         if expected != arch && (expected != TargetArch::Other || cpus.is_some()) {
@@ -238,18 +245,30 @@ impl<A: Allocator + Clone> Plan<A> {
             return Err(Refusal::TooMany { levels: levels.len() });
         }
         let unit = unit.implied_in(arch);
+        // Generic implication keeps foreign bits unchanged. They must never enter
+        // a clone as unchecked preconditions or disappear from its dispatch mask.
+        for feature in unit.iter() {
+            if arch.entry_of(feature).is_none() {
+                return Err(Refusal::UnitFeature { triple, name: feature.name() });
+            }
+        }
         let mut clones: OwnVec<Level<A>, A> =
             OwnVec::try_with_capacity_in(levels.len(), alloc.clone()).map_err(Refusal::Allocation)?;
         let mut names: FixedVec<&'a str, MOST_LEVELS> = FixedVec::new();
         for (at, &name) in levels.iter().enumerate() {
             let named = level_features(triple, cpus, arch, at, name)?;
-            let features = unit.union(&named).implied_in(arch);
+            let features = unit.union(&named.implied_in(arch));
             let added: TargetFeatureSet =
                 features.iter().filter(|it| !unit.contains(*it)).collect();
             // Check the closed delta for both CPU models and explicit lists. A target-wide
             // setting already present in the unit stays common to every clone.
             for feature in added.iter() {
-                if let Some(reason) = arch.entry_of(feature).and_then(|at| crate::INTERNAL_ONLY[at]) {
+                let entry = arch.entry_of(feature).ok_or(Refusal::Unknown {
+                    level: name,
+                    name: feature.name(),
+                    triple,
+                })?;
+                if let Some(reason) = crate::INTERNAL_ONLY[entry] {
                     return Err(Refusal::InternalOnly { level: name, name: feature.name(), reason });
                 }
             }
@@ -666,6 +685,26 @@ mod tests {
         assert!(arm.is_ok());
         let unit = baseline().with(feature("retpoline-indirect-calls"));
         assert!(plan(&unit, &["retpoline-indirect-calls,avx2"]).is_ok());
+    }
+
+    #[test]
+    fn dispatch_checks_the_baseline_and_requires_all_added_features() {
+        for (triple, arch, foreign) in [
+            (LINUX, TargetArch::X86, "neon"),
+            ("aarch64-apple-darwin", TargetArch::AArch64, "avx2"),
+            ("riscv64gcv-unknown-linux-gnu", TargetArch::RiscV, "simd128"),
+            ("wasm32-unknown-unknown", TargetArch::Wasm, "zba"),
+        ] {
+            let unit = TargetFeatureSet::of(&[feature(foreign)]);
+            let result = Plan::new_in(triple, arch, &unit, &[], a());
+            assert_eq!(result.unwrap_err(), Refusal::UnitFeature { triple, name: foreign });
+        }
+        for switches in ["+avx,-avx", "-avx,+avx", "avx,-avx"] {
+            assert!(matches!(plan(&baseline(), &[switches]), Err(Refusal::Unknown { .. })));
+        }
+        let reversed = plan_of(&baseline(), &["avx2", "avx,avx"]);
+        assert_eq!(reversed.select(&reversed.clones()[0].features), Selected::Clone(1));
+        assert_eq!(reversed.select(&subset(2)), Selected::Baseline);
     }
 
     #[test]

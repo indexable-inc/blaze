@@ -237,6 +237,15 @@ impl<'b> DeclsView<'b> {
             {
                 return Err(bad(Table::Records, k, "a name, namespace, header or byte out of range"));
             }
+            if row.complete == 0 {
+                if row.size != 0 || row.align != 0 || row.pack != 0
+                    || !fields.is_empty() || !units.is_empty() || !bases.is_empty()
+                {
+                    return Err(bad(Table::Records, k, "an incomplete record with a layout"));
+                }
+            } else if !RecordRow::valid_layout(row.size, row.align, row.pack) {
+                return Err(bad(Table::Records, k, "invalid size, alignment or packing"));
+            }
             for (j, unit) in units.iter().enumerate() {
                 if u64::from(unit.offset) + u64::from(unit.size) > row.size {
                     return Err(bad(Table::Units, at(row.units_start) + j, "a storage unit past the record"));
@@ -244,14 +253,19 @@ impl<'b> DeclsView<'b> {
             }
             for (j, field) in fields.iter().enumerate() {
                 let unit_ok = match field.bitfield {
-                    0 => field.unit == NONE && field.width == 0,
+                    0 => {
+                        let field_ty = TypeRow::resolved(self.types, self.typedefs, crate::TypeId(field.ty))
+                            .map_err(|_| bad(Table::Fields, at(row.fields_start) + j, "invalid field type"))?;
+                        field.unit == NONE && field.width == 0
+                            && RecordRow::valid_field(row.kind, row.size, field.offset_bits, field_ty, j, fields.len())
+                    }
                     1 => field.unit.checked_sub(row.units_start)
                         .and_then(|index| units.get(at(index)))
                         .is_some_and(|u| u.contains(field.offset_bits, field.width, field.name != NONE)),
                     _ => false,
                 };
                 if !opt_name(field.name) || !ty(field.ty) || !unit_ok {
-                    return Err(bad(Table::Fields, at(row.fields_start) + j, "a name, type or unit out of range"));
+                    return Err(bad(Table::Fields, at(row.fields_start) + j, "invalid name, type or field layout"));
                 }
             }
             for (j, base) in bases.iter().enumerate() {
