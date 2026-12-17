@@ -33,16 +33,19 @@ Never micro-optimize a broken protocol, tarball pipeline, or phase barrier ($\su
   - **Incremental & store invariance:** $T_{\text{inc}}(\Delta,\Pi) = O(|\text{Cone}_G(\Delta)|)$ — independent of enclosing crate size $|C|$, file size $|F|$, and total store size $|S_{\text{store}}|$.
 
 ### 1.3 Subtraction-First & Prevent-by-Construction
-Surrounding scaffolding (slow runners, duplicate workflows, sidecar scripts, legacy shims, Python wrappers) is mutable product surface, not fixed scenery. Absorb what is needed into `blaze`/`bstd` and delete the legacy layer in one whole-port ($<0$ LOC). Zero backward compatibility — LLMs rewrite callers trivially.
+Break public APIs freely across `bstd`, compiler crates, runtime and tools. Port every caller in one change. Delete duplicate paths, compatibility shims and deprecated wrappers so each invariant has one implementation.
 
-- **Four orthogonal PL unifications:** (1) one `using` capability lowering (`caller`/`alloc`/witnesses), (2) exhaustive IR subsets (zero `_ =>` classifier drift), (3) lossless union errors (`ErrA | ErrB`, zero lossy `map_err`), and (4) one `LinearObligation` + one `machine`.
-- **Primitives over compiler magic:** Prefer expressing library and ergonomic features in `bstd` via existing orthogonal primitives (`comptime`/`inline for`, `#[blaze::reflect]`, `using`, `machine`, `#[blaze::linear]`) rather than adding one-off compiler special cases. For example, auto-implementing `Debug`/`PartialEq`/`Eq`/`Hash`/`Clone`/`Copy` for all-`pub`-field structs belongs in `bstd` via comptime field reflection, not as six hardcoded derive generators in the compiler; only extend the compiler when `bstd` genuinely lacks a general primitive.
-- **Prevention ladder:** type/invariant $\to$ loud fail / deny lint / ambient ratchet $\to$ domain skill $\to$ `AGENTS.md` (last resort). Stop on the second fix in one week to the same mechanism and question whether the mechanism should exist.
+- **Allocator provenance.** The canonical `bstd::cap::Vec<T>` stores zero bytes of allocator state. Use `blaze_own::cap::BrandedVec<'id, T>` when the type must tie growth and teardown to the same allocator.
+- **Checked boundaries.** [bstd Safety Packs 1–4](docs/plan/design/using-alloc-unification.md#safety-packs-14) let callers validate once. Carry `Align`, finite floats and `RelSpan` inward. Bound recursion with `Depth<MAX>` and reservations with `WireSlice::checked_reserve_count`.
+- **Shared primitives.** Lower capabilities through `using`, preserve causes with `ErrA | ErrB`, match finite enums exhaustively and model linear obligations in `machine`. Extend the compiler only for a general primitive that `bstd` lacks.
+- **Prevention.** Prefer a type or invariant, then a deny lint or simulation oracle. If a failure recurs, reconsider the mechanism before adding another instruction.
 
 ### 1.4 Own & Dogfood the Whole Stack
-- **Pure Blaze (`edition = "blaze-2026.11"`):** `blaze` builds, checks, tests, and smokes everything — zero `cargo`, `rustc`, or Python. Default `blaze build` is lazy JIT + persisted `CodeRecord`s + PGO (`BPG1`); `--bundle` + PGO builds portable binaries/canaries; `--aot-experimental` is reserved for fast `blaze-fact-shim` smokes, milestone static drops, and broken-binary local recovery.
-- **Agent-native dual interfaces:** Optimize the typed callable core (`blaze repl`, `blaze eval --session`, `blaze_eval` MCP, `blaze-tab`/RPC) maximally for agents—even when out-of-distribution to human tools—and layer human-friendly terminal/CLI views strictly as a thin shell over that core without ever weakening agent power.
-- **3-tier execution & formal verification:** Tier 0 (`#[blaze::reflect]`, `inline for`, `#[blaze::soa]`) $\to$ Tier 1 (Lean-4-verified base-relative AArch64 SFI via `blaze-sfi-verify`, zero `SVC`, `x26`/`x23` `pal::ix`) $\to$ Tier 2 (`hvbox`/KVM/WHPX `DeterministicSentry`). Verification split: $99\%$ type-system proofs, $1\%$ `requires`/`ensures` (`crates/blaze-verify`), $0.01\%$ Lean 4 (zero-TCB checkers/tables only).
+
+- Use `blaze` for builds, checks, tests and smokes. Default to lazy JIT with persisted `CodeRecord`s and PGO. Expose one typed core through the REPL, RPC and thin terminal views.
+- [`edition = "blaze-2026.11"`](docs/plan/design/edition.md#safe-by-default) and later default to safe code. `BlazeEdition::denies_macros()` bans `macro_rules!` and procedural macros. [Expansion](docs/plan/design/proc-macros.md) enforces this when the caller supplies its Blaze edition. Use `#[blaze::reflect]` and `inline for` for traversal and [`comptime fn(...) -> Type`](docs/plan/design/comptime.md) for synthesis.
+- Pack 3 ships `blaze::no_macros_in_blaze_edition`, `blaze::lossy_map_err`, `blaze::ignored_fallible_result` and `blaze::unused_non_unit_return`.
+- ZIR lowers `x |> f(a)` to `f(x, a)` and `x |> f(a, _)` to `f(a, x)`. Both `x |> match { ... }` and `x.match { ... }` use `x` as the scrutinee.
 
 ### 1.5 Soft Checkpoints vs. Stall-Only Watchdogs
 Hard shell `timeout 600` / `timeout 900` repeatedly killed healthy, actively progressing builds right before completion. Separate the two concerns strictly:
