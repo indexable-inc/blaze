@@ -6,6 +6,7 @@
 //! Run with:
 //! `cargo run --release -p blaze-cad --example cabin -- target/cabin`
 
+#![forbid(unsafe_code)]
 #![feature(default_field_values)]
 
 use std::time::Instant;
@@ -126,18 +127,19 @@ fn build_cabin(model: &mut Model<'_>) -> Result<(), ModelError> {
     Ok(())
 }
 
-fn write_out(dir: &str, name: &str, bytes: &[u8]) {
-    std::fs::write(format!("{dir}/{name}"), bytes).expect(name);
-}
-
-fn main() -> Result<(), ModelError> {
+fn main() -> Result<(), String> {
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
-    let dir = std::env::args().nth(1).unwrap_or_else(|| String::from("target/cabin"));
-    std::fs::create_dir_all(&dir).expect("create output dir");
+    let dir = std::env::args_os().nth(1).map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("target/cabin"));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+
+    let write_out = |name: &str, bytes: &[u8]| {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
+    };
 
     let mut model = Model::new(ModelOpts { alloc, .. });
-    build_cabin(&mut model)?;
+    build_cabin(&mut model).map_err(|e| format!("build cabin: {e:?}"))?;
 
     let mut cache = PieceCache::new(PieceCacheOpts { alloc, .. });
     let t0 = Instant::now();
@@ -155,13 +157,13 @@ fn main() -> Result<(), ModelError> {
             ..
         },
         Some(&mut cache),
-    )?;
+    ).map_err(|e| format!("build asset: {e:?}"))?;
     let build_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     println!("=== Blaze CAD Game-Asset Cabin Report ({build_ms:.1} ms) ===");
     print!("{}", Shown(&asset.report));
 
-    write_out(&dir, "cabin.glb", &asset.glb[..]);
+    write_out("cabin.glb", &asset.glb[..])?;
 
     // WYSIWYG previews rendered directly from the ACTUAL exported, decimated, GPU-ready meshes!
     let view = View {
@@ -186,9 +188,9 @@ fn main() -> Result<(), ModelError> {
         &MATERIALS,
         view,
         MeshPictureOpts { alloc, scratch: alloc, supersample: 2, .. },
-    )?;
-    let mesh_png = png(&mesh_pic)?;
-    write_out(&dir, "cabin_mesh.png", &mesh_png[..]);
+    ).map_err(|e| format!("render mesh: {e:?}"))?;
+    let mesh_png = png(&mesh_pic).map_err(|e| format!("encode mesh PNG: {e:?}"))?;
+    write_out("cabin_mesh.png", &mesh_png[..])?;
 
     let wire_pic = asset.preview(
         &MATERIALS,
@@ -200,9 +202,9 @@ fn main() -> Result<(), ModelError> {
             supersample: 2,
             ..
         },
-    )?;
-    let wire_png = png(&wire_pic)?;
-    write_out(&dir, "cabin_wireframe.png", &wire_png[..]);
+    ).map_err(|e| format!("render wireframe: {e:?}"))?;
+    let wire_png = png(&wire_pic).map_err(|e| format!("encode wireframe PNG: {e:?}"))?;
+    write_out("cabin_wireframe.png", &wire_png[..])?;
 
     let parts_pic = asset.preview_part_colors(
         view,
@@ -212,13 +214,14 @@ fn main() -> Result<(), ModelError> {
             wireframe: Wireframe::Overlay { width_px: 0.9, colour: [30, 32, 38] },
             ..
         },
-    )?;
-    let parts_png = png(&parts_pic)?;
-    write_out(&dir, "cabin_parts.png", &parts_png[..]);
+    ).map_err(|e| format!("render parts: {e:?}"))?;
+    let parts_png = png(&parts_pic).map_err(|e| format!("encode parts PNG: {e:?}"))?;
+    write_out("cabin_parts.png", &parts_png[..])?;
     let preview_ms = t1.elapsed().as_secs_f64() * 1e3;
 
     println!(
-        "Wrote {dir}/cabin.glb ({} bytes, {} tris) + 3 exported-mesh previews in {preview_ms:.1} ms",
+        "Wrote {} ({} bytes, {} tris) + 3 exported-mesh previews in {preview_ms:.1} ms",
+        dir.join("cabin.glb").display(),
         asset.glb.len(),
         asset.triangles(),
     );

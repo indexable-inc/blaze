@@ -16,6 +16,9 @@
 //! ones only at a batch's end, where lanes go idle: a lane takes the next input the step after
 //! its last block, so mixed lengths cost little.
 
+#![forbid(unsafe_code)]
+
+use blaze_int::Int;
 use core::hint::black_box;
 // The clock: the example cannot run on bstd (bstd's facade depends on this crate: two copies).
 use std::time::Instant;
@@ -29,14 +32,14 @@ fn tape() -> (Vec<u8>, Vec<(usize, usize)>) {
     let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut next = move || {
         state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
-        (state >> 33) as usize
+        state >> 33
     };
     let mut bytes = Vec::new();
     let mut spans = Vec::with_capacity(INPUTS);
     for _ in 0..INPUTS {
-        let len = 50 + next() % 351;
+        let len = 50 + usize::try_from(next() % 351).expect("remainder below 351");
         let at = bytes.len();
-        bytes.extend((0..len).map(|_| next() as u8));
+        bytes.extend((0..len).map(|_| next().truncate_to::<u8>()));
         spans.push((at, len));
     }
     (bytes, spans)
@@ -45,13 +48,15 @@ fn tape() -> (Vec<u8>, Vec<(usize, usize)>) {
 /// Best of five runs of `f`, in seconds.
 fn best(mut f: impl FnMut()) -> f64 {
     f();
-    (0..5)
+    let seconds = (0..5)
         .map(|_| {
             let start = Instant::now();
             f();
             start.elapsed().as_secs_f64()
         })
-        .fold(f64::MAX, f64::min)
+        .fold(f64::MAX, f64::min);
+    assert!(seconds > 0.0, "measurement below clock resolution");
+    seconds
 }
 
 fn line(name: &str, seconds: f64, total: usize) -> String {

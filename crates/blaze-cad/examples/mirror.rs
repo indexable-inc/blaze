@@ -14,9 +14,10 @@
 //! Run:
 //!   cargo +nightly-2026-10-27 run --release -p blaze-cad --example mirror -- target/mirror
 
+#![forbid(unsafe_code)]
 #![feature(default_field_values)]
 
-use std::{path::PathBuf, process::exit};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use blaze_cad::prelude::*;
@@ -58,44 +59,45 @@ fn box_region(lo_mm: [f64; 3], hi_mm: [f64; 3]) -> FeatureRegion {
 
 /// Build a 45° French cleat rail along X (`width × depth × height`), beveled on its top-rear
 /// mating face (`+Y / +Z`) with two countersunk mounting holes along Y.
-fn make_french_cleat(g: &mut Graph<'_, blaze_own::planted::NoPlant>, width_mm: f64, depth_mm: f64, height_mm: f64) -> Solid<Bound> {
+fn make_french_cleat(g: &mut Graph<'_, blaze_own::planted::NoPlant>, width_mm: f64, depth_mm: f64, height_mm: f64) -> Result<Solid<Bound>, String> {
     let raw = g
         .cuboid(BoxOpts { size: mm3(width_mm, depth_mm, height_mm), .. })
-        .expect("cleat body");
+        .map_err(|err| format!("cleat body: {err:?}"))?;
     // Cut the 45-degree mating bevel across the full width using a rotated cutting block.
     let cutter_box = g
         .cuboid(BoxOpts { size: mm3(width_mm + 20.0, depth_mm * 2.0, height_mm * 2.0), .. })
-        .expect("cleat cutter");
+        .map_err(|err| format!("cleat cutter: {err:?}"))?;
     let cutter = g
         .place(
             cutter_box,
             Placement::shift(Length::ZERO, Length::mm(depth_mm * 0.5 + 4.0), Length::mm(height_mm * 0.5 + 4.0))
                 .then_after(&Placement::rotation(Axis::X, Angle::degrees(45.0))),
         )
-        .expect("place cleat cutter");
-    let beveled = g.difference(raw, cutter).expect("bevel cleat");
+        .map_err(|err| format!("place cleat cutter: {err:?}"))?;
+    let beveled = g.difference(raw, cutter).map_err(|err| format!("bevel cleat: {err:?}"))?;
 
     // Two mounting screw through-holes along Y.
     let mut cleat = beveled.weaken::<Bound>();
     for sx in [-width_mm * 0.34, width_mm * 0.34] {
         let bore = g
             .cylinder(CylinderOpts { radius: Length::mm(4.0), height: Length::mm(depth_mm + 16.0), .. })
-            .expect("cleat bore");
+            .map_err(|err| format!("cleat bore: {err:?}"))?;
         let bore = g
             .place(
                 bore,
                 Placement::shift(Length::mm(sx), Length::ZERO, Length::mm(-height_mm * 0.12))
                     .then_after(&Placement::rotation(Axis::X, Angle::degrees(90.0))),
             )
-            .expect("place cleat bore");
-        cleat = g.difference(cleat, bore).expect("cut cleat bore").weaken::<Bound>();
+            .map_err(|err| format!("place cleat bore: {err:?}"))?;
+        cleat = g.difference(cleat, bore).map_err(|err| format!("cut cleat bore: {err:?}"))?.weaken::<Bound>();
     }
-    cleat
+    Ok(cleat)
 }
 
-fn main() {
-    let out_dir = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "target/mirror".into()));
-    std::fs::create_dir_all(&out_dir).expect("create output dir");
+fn main() -> Result<(), String> {
+    let out_dir = PathBuf::from(std::env::args_os().nth(1).unwrap_or_else(|| "target/mirror".into()));
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|err| format!("create output dir: {err}"))?;
 
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
@@ -105,23 +107,26 @@ fn main() {
     let frame_outer = model
         .graph()
         .cuboid(BoxOpts { size: mm3(760.0, 44.0, 1040.0), round: Length::mm(6.0), .. })
-        .expect("frame outer");
+        .map_err(|err| format!("frame outer: {err:?}"))?;
     let window_cut = model
         .graph()
         .cuboid(BoxOpts { size: mm3(640.0, 80.0, 920.0), .. })
-        .expect("frame opening");
+        .map_err(|err| format!("frame opening: {err:?}"))?;
     let rabbet_cut = model
         .graph()
         .cuboid(BoxOpts { size: mm3(690.0, 26.0, 970.0), .. })
-        .expect("frame rabbet");
+        .map_err(|err| format!("frame rabbet: {err:?}"))?;
     let rabbet_cut = model
         .graph()
         .place(rabbet_cut, Placement::shift(Length::ZERO, Length::mm(12.0), Length::ZERO))
-        .expect("place rabbet");
-    let frame_hollow = model.graph().difference(frame_outer, window_cut).expect("hollow frame");
-    let frame_solid = model.graph().difference(frame_hollow, rabbet_cut).expect("rabbet frame");
-    let (frame_id, _) = model.add(PartOpts { solid: frame_solid, name: "frame" }).expect("add frame");
-    model.set_material(frame_id, MaterialRole(0)).expect("frame mat");
+        .map_err(|err| format!("place rabbet: {err:?}"))?;
+    let frame_hollow = model.graph().difference(frame_outer, window_cut)
+        .map_err(|err| format!("hollow frame: {err:?}"))?;
+    let frame_solid = model.graph().difference(frame_hollow, rabbet_cut)
+        .map_err(|err| format!("rabbet frame: {err:?}"))?;
+    let (frame_id, _) = model.add(PartOpts { solid: frame_solid, name: "frame" })
+        .map_err(|err| format!("add frame: {err:?}"))?;
+    model.set_material(frame_id, MaterialRole(0)).map_err(|err| format!("frame mat: {err:?}"))?;
 
     // Mark the front outer top bevel edge of the frame as a critical Bevel feature.
     model
@@ -141,14 +146,14 @@ fn main() {
                 ..
             }),
         )
-        .expect("mark frame bevel");
+        .map_err(|err| format!("mark frame bevel: {err:?}"))?;
 
     // 2. Mirror backing panel (`680 × 18 × 960 mm`) with 4 recessed keyhole mounting slots
     //    on the rear (+Y) face.
     let panel_box = model
         .graph()
         .cuboid(BoxOpts { size: mm3(680.0, 18.0, 960.0), .. })
-        .expect("mirror panel");
+        .map_err(|err| format!("mirror panel: {err:?}"))?;
     let keyhole_coords: [(&str, f64, f64); 4] = [
         ("keyhole_tl", -250.0, 360.0),
         ("keyhole_tr", 250.0, 360.0),
@@ -162,7 +167,7 @@ fn main() {
         let bore = model
             .graph()
             .cylinder(CylinderOpts { radius: Length::mm(7.0), height: Length::mm(30.0), .. })
-            .expect("keyhole bore");
+            .map_err(|err| format!("keyhole bore: {err:?}"))?;
         let bore = model
             .graph()
             .place(
@@ -170,24 +175,26 @@ fn main() {
                 Placement::shift(Length::mm(kx), Length::ZERO, Length::mm(kz))
                     .then_after(&Placement::rotation(Axis::X, Angle::degrees(90.0))),
             )
-            .expect("place keyhole bore");
+            .map_err(|err| format!("place keyhole bore: {err:?}"))?;
         let slot = model
             .graph()
             .cuboid(BoxOpts { size: mm3(7.0, 30.0, 20.0), .. })
-            .expect("keyhole slot");
+            .map_err(|err| format!("keyhole slot: {err:?}"))?;
         let slot = model
             .graph()
             .place(slot, Placement::shift(Length::mm(kx), Length::ZERO, Length::mm(kz + 10.0)))
-            .expect("place keyhole slot");
-        let keyhole = model.graph().union(bore, slot).expect("keyhole shape");
-        panel_solid = model.graph().difference(panel_solid, keyhole).expect("cut keyhole").weaken::<Bound>();
+            .map_err(|err| format!("place keyhole slot: {err:?}"))?;
+        let keyhole = model.graph().union(bore, slot).map_err(|err| format!("keyhole shape: {err:?}"))?;
+        panel_solid = model.graph().difference(panel_solid, keyhole)
+            .map_err(|err| format!("cut keyhole: {err:?}"))?.weaken::<Bound>();
     }
     let panel_placed = model
         .graph()
         .place(panel_solid, Placement::shift(Length::ZERO, Length::mm(8.0), Length::ZERO))
-        .expect("place panel");
-    let (panel_id, _) = model.add(PartOpts { solid: panel_placed, name: "mirror_panel" }).expect("add mirror panel");
-    model.set_material(panel_id, MaterialRole(1)).expect("panel mat");
+        .map_err(|err| format!("place panel: {err:?}"))?;
+    let (panel_id, _) = model.add(PartOpts { solid: panel_placed, name: "mirror_panel" })
+        .map_err(|err| format!("add mirror panel: {err:?}"))?;
+    model.set_material(panel_id, MaterialRole(1)).map_err(|err| format!("panel mat: {err:?}"))?;
 
     for &(kname, kx, kz) in &keyhole_coords {
         model
@@ -203,17 +210,18 @@ fn main() {
                     protect: FeatureProtect::Pinned,
                 }),
             )
-            .expect("mark keyhole");
+            .map_err(|err| format!("mark keyhole: {err:?}"))?;
     }
 
     // 3. Upper & lower 45-degree French cleats mounted on the back of the mirror assembly.
-    let cleat_raw = make_french_cleat(model.graph(), 500.0, 20.0, 64.0);
+    let cleat_raw = make_french_cleat(model.graph(), 500.0, 20.0, 64.0)?;
     let cleat_top = model
         .graph()
         .place(cleat_raw, Placement::shift(Length::ZERO, Length::mm(28.0), Length::mm(260.0)))
-        .expect("place upper cleat");
-    let (cleat_top_id, _) = model.add(PartOpts { solid: cleat_top, name: "cleat_upper" }).expect("add cleat_upper");
-    model.set_material(cleat_top_id, MaterialRole(2)).expect("cleat mat");
+        .map_err(|err| format!("place upper cleat: {err:?}"))?;
+    let (cleat_top_id, _) = model.add(PartOpts { solid: cleat_top, name: "cleat_upper" })
+        .map_err(|err| format!("add cleat_upper: {err:?}"))?;
+    model.set_material(cleat_top_id, MaterialRole(2)).map_err(|err| format!("cleat mat: {err:?}"))?;
     model
         .mark_feature(
             cleat_top_id,
@@ -227,14 +235,15 @@ fn main() {
                 ..
             }),
         )
-        .expect("mark cleat mating");
+        .map_err(|err| format!("mark cleat mating: {err:?}"))?;
 
     let cleat_bot = model
         .graph()
         .place(cleat_raw, Placement::shift(Length::ZERO, Length::mm(28.0), Length::mm(-260.0)))
-        .expect("place lower cleat");
-    let (cleat_bot_id, _) = model.add(PartOpts { solid: cleat_bot, name: "cleat_lower" }).expect("add cleat_lower");
-    model.set_material(cleat_bot_id, MaterialRole(2)).expect("cleat mat");
+        .map_err(|err| format!("place lower cleat: {err:?}"))?;
+    let (cleat_bot_id, _) = model.add(PartOpts { solid: cleat_bot, name: "cleat_lower" })
+        .map_err(|err| format!("add cleat_lower: {err:?}"))?;
+    model.set_material(cleat_bot_id, MaterialRole(2)).map_err(|err| format!("cleat mat: {err:?}"))?;
 
     // ---- Run A: Tight HeroAsset build with per-feature protection ----
     let t0 = Instant::now();
@@ -253,19 +262,15 @@ fn main() {
         },
         Some(&mut cache),
     )
-    .expect("build mirror asset");
+    .map_err(|err| format!("build mirror asset: {err:?}"))?;
     let build_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     println!("=== MIRROR ASSEMBLY (HeroAsset + Per-Feature Targets) ===");
     println!("build_time: {build_ms:.1} ms");
     println!("{}", Shown(&asset.report));
-    let proof = match asset.check_publish(PublishCheckOpts { require_non_empty_features: true, .. }) {
-        Ok(proof) => proof,
-        Err(err) => {
-            eprintln!("mirror assembly failed strict publish gate: {}", Shown(&err));
-            exit(1);
-        }
-    };
+    let proof = asset
+        .check_publish(PublishCheckOpts { require_non_empty_features: true, .. })
+        .map_err(|err| format!("mirror assembly failed strict publish gate: {}", Shown(&err)))?;
     println!(
         "publish_gate: PASS ({} parts, {}/{} features, {} tris)",
         proof.parts(),
@@ -274,7 +279,8 @@ fn main() {
         proof.written_triangles()
     );
 
-    std::fs::write(out_dir.join("mirror.glb"), asset.publish_glb(proof)).expect("write mirror.glb");
+    std::fs::write(out_dir.join("mirror.glb"), asset.publish_glb(proof))
+        .map_err(|err| format!("write mirror.glb: {err}"))?;
 
     let png_opts = blaze_cad_out::PngOpts {
         level: blaze_deflate::Level::Default,
@@ -303,14 +309,17 @@ fn main() {
 
     let pic_front = asset
         .preview(&MATERIALS, front_view, MeshPictureOpts { alloc, scratch: alloc, supersample: 2, .. })
-        .expect("render front");
-    std::fs::write(out_dir.join("mirror_front.png"), &pic_front.png(png_opts).expect("png")[..]).expect("write front");
+        .map_err(|err| format!("render front: {err:?}"))?;
+    let png = pic_front.png(png_opts).map_err(|err| format!("encode mirror_front.png: {err:?}"))?;
+    std::fs::write(out_dir.join("mirror_front.png"), &png[..])
+        .map_err(|err| format!("write front: {err}"))?;
 
     let pic_back_fid = asset
         .preview_fidelity(&MATERIALS, back_view, MeshPictureOpts { alloc, scratch: alloc, supersample: 2, .. })
-        .expect("render back fidelity");
-    std::fs::write(out_dir.join("mirror_back_fidelity.png"), &pic_back_fid.png(png_opts).expect("png")[..])
-        .expect("write back");
+        .map_err(|err| format!("render back fidelity: {err:?}"))?;
+    let png = pic_back_fid.png(png_opts).map_err(|err| format!("encode mirror_back_fidelity.png: {err:?}"))?;
+    std::fs::write(out_dir.join("mirror_back_fidelity.png"), &png[..])
+        .map_err(|err| format!("write back: {err}"))?;
 
     // ---- Run B: Intentionally starved budget to demonstrate missed-feature highlight in preview ----
     let tight_feats = [PartFeature::new(
@@ -343,21 +352,24 @@ fn main() {
         },
         None,
     )
-    .expect("build starved demo");
+    .map_err(|err| format!("build starved demo: {err:?}"))?;
     println!("=== STARVED DEMO (Missed Feature Auto-Highlight) ===");
     println!("missed_highlights: {}", starved.missed_highlights.len());
     println!("{}", Shown(&starved.report));
-    let blocked = starved
-        .check_publish(PublishCheckOpts { .. })
-        .expect_err("starved demo must be blocked by publish gate");
+    let blocked = match starved.check_publish(PublishCheckOpts { .. }) {
+        Ok(_) => return Err("starved demo must be blocked by publish gate".into()),
+        Err(blocked) => blocked,
+    };
     println!("publish_gate: BLOCKED ({})", Shown(&blocked));
 
     let pic_missed = starved
         .preview(&MATERIALS, front_view, MeshPictureOpts { alloc, scratch: alloc, supersample: 2, .. })
-        .expect("render missed highlight");
-    std::fs::write(out_dir.join("mirror_missed_highlight.png"), &pic_missed.png(png_opts).expect("png")[..])
-        .expect("write missed highlight");
+        .map_err(|err| format!("render missed highlight: {err:?}"))?;
+    let png = pic_missed.png(png_opts).map_err(|err| format!("encode mirror_missed_highlight.png: {err:?}"))?;
+    std::fs::write(out_dir.join("mirror_missed_highlight.png"), &png[..])
+        .map_err(|err| format!("write missed highlight: {err}"))?;
 
     println!("preview_time: {:.1} ms", t_prev.elapsed().as_secs_f64() * 1000.0);
     println!("wrote {}", out_dir.display());
+    Ok(())
 }

@@ -17,6 +17,7 @@
 //! `program`, so the move to `#[bstd::main]` waits on those two. The library it drives is
 //! sans-IO.
 
+#![forbid(unsafe_code)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::host_glue]
@@ -44,18 +45,20 @@ impl fmt::Display for Report<'_> {
 
 fn rec<'a>(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], alloc: Alloc<'a>) -> RecordBytes<'a> {
     let mut r = Emitted::new_in(alloc);
-    for &inst in code {
-        r.code.extend_from_slice(&inst.to_le_bytes());
-    }
-    for &(at, target) in sites {
-        let index = r.target(target);
-        r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
-        r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
-    }
-    for &(at, name) in outside {
-        let index = r.outside(name);
-        r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
-        r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
+    with alloc = alloc {
+        for &inst in code {
+            r.code.extend_from_slice(&inst.to_le_bytes());
+        }
+        for &(at, target) in sites {
+            let index = r.target(target);
+            r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+            r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
+        }
+        for &(at, name) in outside {
+            let index = r.outside(name);
+            r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: index, addend: 0 });
+            r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
+        }
     }
     if let Err(error) = declare(&mut r, &BasicDeclares) {
         panic!("the smoke program's record failed declare: {error}");
@@ -84,10 +87,16 @@ fn main() -> ExitCode {
     };
     // An entry that takes no grant yet (a plain `fn main`): the run's memory is one frame
     // taken from the OS here and handed down.
-    let frame = blaze_mem::Frame::with_reserve(1 << 30, blaze_mem::Tag::Other).expect("the entry's frame");
+    let frame = match blaze_mem::Frame::with_reserve(1 << 30, blaze_mem::Tag::Other) {
+        Ok(frame) => frame,
+        Err(error) => {
+            eprintln!("export_smoke: reserving entry frame: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
-    let func =|name: &str| Target { space: Space::Func, symbol: Symbol::of_name(name) };
+    let func = |name: &str| Target { space: Space::Func, symbol: Symbol::of_name(name) };
     // stp x29, x30, [sp, #-16]!; mov x29, sp; call second; call exit; ldp; ret.
     let main = rec(
         &[
@@ -136,11 +145,14 @@ fn main() -> ExitCode {
     };
     print!("{}", Report(&exported));
     let mut folder = FixedString::<64>::new();
-    write!(&mut folder, "blaze-export-smoke-{}", std::process::id()).unwrap();
+    if write!(&mut folder, "blaze-export-smoke-{}", std::process::id()).is_err() {
+        eprintln!("export_smoke: temporary folder name too long");
+        return ExitCode::FAILURE;
+    }
     let dir = std::env::temp_dir().join(folder.as_str());
     let path = dir.join("export-smoke");
-    let written = std::fs::create_dir_all(&dir)
-        .and_then(|()| std::fs::File::create(&path))
+    let written = std::fs::create_dir(&dir)
+        .and_then(|()| std::fs::File::create_new(&path))
         .and_then(|mut f| f.write_all(&file).map(|()| f))
         .and_then(|f| f.set_permissions(std::fs::Permissions::from_mode(0o755)));
     if let Err(error) = written {

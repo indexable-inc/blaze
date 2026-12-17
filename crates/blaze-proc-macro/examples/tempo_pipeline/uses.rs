@@ -56,13 +56,13 @@ impl Uses {
         if name == "_" || path.is_empty() {
             return;
         }
-        let path = path.to_vec();
         match self.by_name.get(name) {
             None => {
-                self.by_name.insert(name.to_owned(), Bound::Path(path));
+                self.by_name.insert(name.to_owned(), Bound::Path(path.to_vec()));
             }
-            Some(Bound::Path(was)) if *was == path => {}
-            Some(_) => {
+            Some(Bound::Path(was)) if was.as_slice() == path => {}
+            Some(Bound::Twice) => {}
+            Some(Bound::Path(_)) => {
                 self.by_name.insert(name.to_owned(), Bound::Twice);
             }
         }
@@ -102,21 +102,21 @@ impl Uses {
                     path.truncate(base);
                     closed = true;
                 }
-                TokenKind::Ident { .. } if stream.text_at(at) == "as" => {
-                    let alias = match list.get(at + 1).map(|t| t.kind) {
-                        Some(TokenKind::Ident { .. }) => stream.text_at(at + 1),
-                        // `as _` lexes as an identifier or as its own punctuation: no name either way.
-                        _ => "_",
-                    };
-                    if !closed && path.len() > base {
-                        self.bind(alias, without_self(&path));
+                TokenKind::Ident { raw: Raw::No, .. } if stream.text_at(at) == "as" => {
+                    at += 1;
+                    let alias = list.get(at).map(|t| t.kind);
+                    if !closed && path.len() > base && matches!(alias, Some(TokenKind::Ident { .. })) {
+                        self.bind(stream.text_at(at), without_self(&path));
                     }
                     closed = true;
-                    at += 1;
                 }
                 TokenKind::Ident { .. } if !stream.text_at(at).starts_with('$') => path.push(stream.text_at(at).to_owned()),
                 // Anything else (`$crate`, a stray `;` inside braces): not a tree this reads.
-                _ => return at,
+                TokenKind::Ident { .. }
+                | TokenKind::Literal { .. }
+                | TokenKind::Punct { .. }
+                | TokenKind::Open(Delim::Paren | Delim::Bracket | Delim::Invisible)
+                | TokenKind::Close(Delim::Paren | Delim::Bracket | Delim::Invisible | Delim::Brace) => return at,
             }
             at += 1;
         }
@@ -131,8 +131,7 @@ impl Uses {
         }
         let target = without_self(path);
         if let Some(name) = target.last() {
-            let name = name.clone();
-            self.bind(&name, target);
+            self.bind(name, target);
         }
     }
 }
@@ -141,7 +140,7 @@ impl Uses {
 fn without_self(path: &[String]) -> &[String] {
     match path.split_last() {
         Some((last, rest)) if last == "self" && !rest.is_empty() => rest,
-        _ => path,
+        Some(_) | None => path,
     }
 }
 

@@ -21,12 +21,14 @@
 //!
 //! Run with `examplerun.sh blaze-ladder census <dirs>`.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use blaze_zir::body::{Cfg, CfgAnswer, ZirBody};
 use blaze_own::Alloc;
 use blaze_surface::{Edition, ItemDetail};
+use blaze_zir::body::{Cfg, CfgAnswer, ZirBody};
 
 const EDITION: Edition = Edition::E2024;
 
@@ -109,6 +111,7 @@ impl Tally {
     }
 
     fn print(&self, title: &str) {
+        let percent = |part: usize, total: usize| (part as u128 * 100).checked_div(total as u128).unwrap_or(0);
         println!("### {title}\n");
         println!(
             "{} files ({} the outline refuses), {} items ({} turned off by `cfg`, not counted), {} pass every stage ({}%); {} fns, {} pass ({}%)\n",
@@ -117,10 +120,10 @@ impl Tally {
             self.items,
             self.cfg_out,
             self.clean,
-            (self.clean * 100).checked_div(self.items).unwrap_or(0),
+            percent(self.clean, self.items),
             self.fns,
             self.clean_fns,
-            (self.clean_fns * 100).checked_div(self.fns).unwrap_or(0),
+            percent(self.clean_fns, self.fns),
         );
         let mut rows: Vec<(&(Stage, String), &Cause)> = self.causes.iter().collect();
         rows.sort_by(|a, b| b.1.first.cmp(&a.1.first).then(b.1.all.cmp(&a.1.all)).then(a.0.cmp(b.0)));
@@ -142,11 +145,15 @@ fn rust_files(root: &Path) -> Vec<PathBuf> {
     let mut todo = vec![if src.is_dir() { src } else { root.to_path_buf() }];
     let mut out = Vec::new();
     while let Some(at) = todo.pop() {
-        let Ok(entries) = std::fs::read_dir(&at) else {
-            eprintln!("census: cannot read {}", at.display());
+        let entries = std::fs::read_dir(&at).unwrap_or_else(|error| {
+            eprintln!("census: {}: {error}", at.display());
             std::process::exit(2);
-        };
-        for entry in entries.flatten() {
+        });
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|error| {
+                eprintln!("census: {}: {error}", at.display());
+                std::process::exit(2);
+            });
             let path = entry.path();
             if path.is_dir() {
                 todo.push(path);
@@ -157,6 +164,19 @@ fn rust_files(root: &Path) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+/// The outline represents every byte offset as a u32.
+fn read_source(path: &Path) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|error| {
+        eprintln!("census: {}: {error}", path.display());
+        std::process::exit(2);
+    });
+    if u32::try_from(text.len()).is_err() {
+        eprintln!("census: {} exceeds the outline's u32 byte limit", path.display());
+        std::process::exit(2);
+    }
+    text
 }
 
 /// `path:line:col` of byte `at` of `text`.
@@ -180,23 +200,25 @@ fn seen(lowered: &ZirBody<'_, '_>, item_start: u32) -> Seen {
     if view.cfg_out() {
         return Seen::CfgOut;
     }
+    let located = |cause: String, range| match view.site(range) {
+        // A site lies inside the item, itself inside the u32-sized source.
+        Ok(site) => (cause, item_start + site.start),
+        Err(error) => (format!("{cause} (invalid site: {error:?})"), item_start),
+    };
     let mut out = Vec::new();
     for u in view.unhandled() {
         let kind = blaze_zir::syntax_kind(u.syntax);
         let name = blaze_ladder::refusal::syntax_name(kind).unwrap_or("an unnamed construct");
-        let cause = match u.why {
-            blaze_zir::body::form::Why::Kind => name.to_string(),
-            why => format!("{name} ({why:?})"),
+        let cause = if u.why == blaze_zir::body::form::Why::Kind {
+            name.to_string()
+        } else {
+            format!("{name} ({:?})", u.why)
         };
-        let at = view.site(u.range).map_or(0, |r| r.start);
-        out.push((cause, item_start + at));
+        out.push(located(cause, u.range));
     }
     for d in view.diags() {
         match d {
-            Ok(d) => {
-                let at = view.site(d.range).map_or(0, |r| r.start);
-                out.push((format!("blaze-zir's diagnostic {:?}", d.kind), item_start + at));
-            }
+            Ok(d) => out.push(located(format!("blaze-zir's diagnostic {:?}", d.kind), d.range)),
             Err(bad) => out.push((format!("a malformed record row in `{}`", bad.column), item_start)),
         }
     }
@@ -207,13 +229,7 @@ fn tally(root: &Path, alloc: Alloc<'_>) -> Tally {
     let mut t = Tally::default();
     for path in rust_files(root) {
         let shown = path.display().to_string();
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) => {
-                eprintln!("census: {shown}: {error}");
-                std::process::exit(2);
-            }
-        };
+        let text = read_source(&path);
         t.files += 1;
         let outline = blaze_zir::file_items::outline(&text, EDITION, alloc);
         let errors = outline.errors();
@@ -230,7 +246,16 @@ fn tally(root: &Path, alloc: Alloc<'_>) -> Tally {
                 | ItemDetail::Impl
                 | ItemDetail::TypeAlias
                 | ItemDetail::MacroCall { .. } => (false, false),
-                _ => continue,
+                ItemDetail::Mod { .. }
+                | ItemDetail::Use { .. }
+                | ItemDetail::ExternCrate { .. }
+                | ItemDetail::ExternBlock { .. }
+                | ItemDetail::MacroRules { .. }
+                | ItemDetail::MacroDef
+                | ItemDetail::Variant { .. }
+                | ItemDetail::Field { .. }
+                | ItemDetail::Error
+                | ItemDetail::Unhandled { .. } => continue,
             };
             let start = item.range.start;
             let mut refused: Vec<(Stage, String, u32)> = Vec::new();
@@ -245,7 +270,8 @@ fn tally(root: &Path, alloc: Alloc<'_>) -> Tally {
                 for &stage in stages {
                     let lowered = match stage {
                         Stage::Body => blaze_zir::body::lower_body(item_text, EDITION, &mut HostCfg, &mut blaze_zir::body::NoModule, alloc),
-                        _ => blaze_zir::body::lower_signature(item_text, EDITION, &mut HostCfg, alloc),
+                        Stage::Signature => blaze_zir::body::lower_signature(item_text, EDITION, &mut HostCfg, alloc),
+                        Stage::Outline => continue, // Already handled above.
                     };
                     let lowered = match lowered {
                         Ok(lowered) => lowered,
@@ -330,19 +356,16 @@ fn norm(ty: &str) -> String {
 
 /// Splits `text` at the first `sep` outside brackets.
 fn split_top<'t>(text: &'t str, sep: &str) -> Option<(&'t str, &'t str)> {
-    let mut depth = 0i32;
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'<' | b'[' | b'(' => depth += 1,
-            b'>' | b']' | b')' => depth -= 1,
+    let mut depth = 0isize;
+    for (i, ch) in text.char_indices() {
+        match ch {
+            '<' | '[' | '(' => depth += 1,
+            '>' | ']' | ')' => depth -= 1,
             _ => {}
         }
         if depth == 0 && text[i..].starts_with(sep) {
             return Some((&text[..i], &text[i + sep.len()..]));
         }
-        i += 1;
     }
     None
 }
@@ -370,7 +393,7 @@ fn wanted(list: &str) -> Vec<Wanted> {
         let rest = line.trim_start().trim_start_matches(|c: char| c.is_ascii_digit()).trim_start();
         let name = match rest.split_once("  ") {
             Some((kinds, name)) if !kinds.contains("::") && !kinds.starts_with('<') => name.trim(),
-            _ => rest.trim(),
+            Some(_) | None => rest.trim(),
         }
         .to_string();
         let mut w = Wanted { side, name: name.clone(), self_ty: None, trait_: None, module: None, fn_name: String::new() };
@@ -403,8 +426,7 @@ fn impl_head(sig: &str) -> Option<(String, Option<String>)> {
     let at = sig.find("impl")?;
     let mut rest = sig[at + 4..].trim_start();
     if rest.starts_with('<') {
-        let (_, after) = split_top(rest, ">").map(|(a, b)| (a, b)).unwrap_or(("", rest));
-        rest = after.trim_start();
+        rest = split_top(rest, ">")?.1.trim_start();
     }
     let rest = split_top(rest, "where").map_or(rest, |(a, _)| a);
     match split_top(rest, " for ") {
@@ -433,7 +455,8 @@ fn census_fn(shown: &str, text: &str, item: &blaze_surface::Item, outline_ok: bo
     for stage in [Stage::Signature, Stage::Body] {
         let lowered = match stage {
             Stage::Body => blaze_zir::body::lower_body(item_text, EDITION, &mut HostCfg, &mut blaze_zir::body::NoModule, alloc),
-            _ => blaze_zir::body::lower_signature(item_text, EDITION, &mut HostCfg, alloc),
+            Stage::Signature => blaze_zir::body::lower_signature(item_text, EDITION, &mut HostCfg, alloc),
+            Stage::Outline => continue, // Already handled above.
         };
         let Ok(lowered) = lowered else {
             return Some(Found { at: place(shown, text, start), stage: "lowering", cause: "a `cfg` this census does not answer".into() });
@@ -442,9 +465,10 @@ fn census_fn(shown: &str, text: &str, item: &blaze_surface::Item, outline_ok: bo
             Seen::Clean => {}
             Seen::CfgOut => return None,
             Seen::Refused(causes) => {
-                let (cause, at) = causes.into_iter().min_by_key(|c| c.1).expect("a refusal has a cause");
-                let stage = if cause.contains("macro call") { "expansion" } else { "lowering" };
-                return Some(Found { at: place(shown, text, at), stage, cause });
+                if let Some((cause, at)) = causes.into_iter().min_by_key(|c| c.1) {
+                    let stage = if cause.contains("macro call") { "expansion" } else { "lowering" };
+                    return Some(Found { at: place(shown, text, at), stage, cause });
+                }
             }
         }
     }
@@ -457,15 +481,15 @@ fn census_fn(shown: &str, text: &str, item: &blaze_surface::Item, outline_ok: bo
 
 /// The census of one measured list: per function, the first stage that refuses it and why.
 fn functions(list: &Path, roots: &[String], alloc: Alloc<'_>) {
-    let Ok(list) = std::fs::read_to_string(list) else {
-        eprintln!("census: cannot read {}", list.display());
+    let list = std::fs::read_to_string(list).unwrap_or_else(|error| {
+        eprintln!("census: {}: {error}", list.display());
         std::process::exit(2);
-    };
+    });
     let wanted = wanted(&list);
     let mut files = Vec::new();
     for root in roots {
         for path in rust_files(Path::new(root)) {
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let text = read_source(&path);
             files.push((path.display().to_string(), text));
         }
     }
@@ -484,7 +508,7 @@ fn functions(list: &Path, roots: &[String], alloc: Alloc<'_>) {
             let ok = outline.errors().is_empty();
             for item in items {
                 // An item's name and signature ranges are relative to the item's start.
-                let own = |of: &blaze_surface::Item, r: blaze_surface::Range| of.range.of(text).get(r.start as usize..r.end as usize);
+                let own = |of: &blaze_surface::Item, r: blaze_surface::Range| r.get(of.range.of(text));
                 if !matches!(item.detail, ItemDetail::Fn { .. }) || item.name.and_then(|r| own(item, r)) != Some(w.fn_name.as_str()) {
                     continue;
                 }
@@ -516,7 +540,7 @@ fn functions(list: &Path, roots: &[String], alloc: Alloc<'_>) {
         let hit = hit.unwrap_or_else(|| match (&w.trait_, w.side) {
             (Some(t), _) => Found { at: "-".into(), stage: "expansion", cause: format!("no written impl: `#[derive({t})]` or a blanket impl") },
             (None, "program") => Found { at: "-".into(), stage: "expansion", cause: "made by the edition's entry (no source in his main.rs)".into() },
-            _ => Found { at: "-".into(), stage: "outline", cause: "not found in the sources given".into() },
+            (None, _) => Found { at: "-".into(), stage: "outline", cause: "not found in the sources given".into() },
         });
         found.push(hit);
     }
@@ -542,16 +566,18 @@ fn functions(list: &Path, roots: &[String], alloc: Alloc<'_>) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() {
+    if args.is_empty() || (args[0] == "--fns" && args.len() < 3) {
         eprintln!("usage: census <crate dir or .rs file>... | census --fns <list> <crate dir or .rs file>...");
         std::process::exit(2);
     }
     // The program's one allocator, made here at its top and handed down: a frame, whose memory
     // comes from the OS (no global heap).
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).unwrap_or_else(|e| panic!("census: the frame: {e}"));
-    let erased = blaze_own::Erased::new(&frame);
-    let alloc = erased.handle();
-    if args[0] == "--fns" && args.len() > 2 {
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).unwrap_or_else(|error| {
+        eprintln!("census: the frame: {error}");
+        std::process::exit(2);
+    });
+    let alloc = Alloc::of(&frame);
+    if args[0] == "--fns" {
         functions(Path::new(&args[1]), &args[2..], alloc);
         return;
     }

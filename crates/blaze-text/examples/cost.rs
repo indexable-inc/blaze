@@ -1,10 +1,11 @@
 //! Nanoseconds per operation: blaze-text's writers and parsers against `core::fmt` and
-//! `str::parse`, on the same values into the same reused buffer. Run with
-//! `cargo run --release -p blaze-text --example cost`.
+//! `str::parse`, on the same values into the same reused buffer.
 //!
 //! Each figure has the loop's own cost taken off: the same loop with the same buffer clear and
 //! the same value load, writing nothing, is timed first and subtracted. Values come from a
 //! table indexed by `i & 1023`, so no generator or division runs in the timed loop.
+
+#![forbid(unsafe_code)]
 
 use core::{fmt::Write as _, hint::black_box};
 // The clock is std's: bstd's facade depends on blaze-text, so an example on bstd would link two
@@ -44,7 +45,7 @@ impl Bench {
 /// 1024 values with `digits` decimal digits each (0 for a spread of every length).
 fn ints(digits: u32, alloc: Alloc<'static>) -> Vec<u64, Alloc<'static>> {
     let mut x = 0x9E37_79B9_7F4A_7C15u64;
-    (0..1024u32)
+    (0..=MASK)
         .map(|i| {
             x ^= x << 13;
             x ^= x >> 7;
@@ -179,20 +180,27 @@ fn main() {
         },
     );
 
+    // The top 24 bits leave room for the increment in u32.
+    let progress = |i: usize| {
+        let [a, b, c, ..] = spread[i].to_be_bytes();
+        let done = u32::from_be_bytes([0, a, b, c]);
+        let all = done + 7;
+        (u64::from(done), u64::from(all), 100.0 * f64::from(done) / f64::from(all))
+    };
     // What call sites do: a line of mixed pieces.
     let names = ["blaze-drive", "reth-primitives", "a", "tempo-node-core-types"];
     bench.pair(
         "\"{}: {} of {} ({:.1}%)\"",
         |i| {
-            let (name, done, all) = (names[i & 3], spread[i] >> 40, (spread[i] >> 40) + 7);
-            let pct = 100.0 * f64::from(u32::try_from(done).unwrap_or(0)) / f64::from(u32::try_from(all).unwrap_or(1));
+            let name = names[i & 3];
+            let (done, all, pct) = progress(i);
             ours.clear();
             ours.str(black_box(name)).str(": ").int(done).str(" of ").int(all).str(" (").float_fixed(pct, 1).str("%)");
             black_box(ours.as_str());
         },
         |i| {
-            let (name, done, all) = (names[i & 3], spread[i] >> 40, (spread[i] >> 40) + 7);
-            let pct = 100.0 * f64::from(u32::try_from(done).unwrap_or(0)) / f64::from(u32::try_from(all).unwrap_or(1));
+            let name = names[i & 3];
+            let (done, all, pct) = progress(i);
             theirs.clear();
             let _ = write!(theirs, "{}: {} of {} ({:.1}%)", black_box(name), done, all, pct);
             black_box(theirs.as_str());
@@ -276,27 +284,27 @@ fn main() {
         };
         bench.pair(
             blaze_text::text_in(alloc, |out| out.str("u64 parse_all, ").str(length.as_str())).as_str(),
-            |i| _ = black_box(blaze_text::parse_all::<u64>(black_box(texts[i].as_str())).ok()),
-            |i| _ = black_box(black_box(texts[i].as_str()).parse::<u64>().ok()),
+            |i| _ = black_box(blaze_text::parse_all::<u64>(black_box(texts[i].as_str()))),
+            |i| _ = black_box(black_box(texts[i].as_str()).parse::<u64>()),
         );
         // A prefix: the number with text after it, against core on the number alone.
         let lines = written(&values, alloc, |text, x| _ = write!(text, "{x}, next"));
         bench.pair(
             blaze_text::text_in(alloc, |out| out.str("u64 parse, a prefix, ").str(length.as_str())).as_str(),
-            |i| _ = black_box(<u64 as Parse>::parse(black_box(lines[i].as_str())).ok()),
-            |i| _ = black_box(black_box(texts[i].as_str()).parse::<u64>().ok()),
+            |i| _ = black_box(<u64 as Parse>::parse(black_box(lines[i].as_str()))),
+            |i| _ = black_box(black_box(texts[i].as_str()).parse::<u64>()),
         );
     }
     let float_texts = written(&floats, alloc, |text, x| _ = write!(text, "{x:?}"));
     bench.pair(
         "f64 parse_all (the text is the token)",
-        |i| _ = black_box(blaze_text::parse_all::<f64>(black_box(float_texts[i].as_str())).ok()),
-        |i| _ = black_box(black_box(float_texts[i].as_str()).parse::<f64>().ok()),
+        |i| _ = black_box(blaze_text::parse_all::<f64>(black_box(float_texts[i].as_str()))),
+        |i| _ = black_box(black_box(float_texts[i].as_str()).parse::<f64>()),
     );
     bench.pair(
         "f64 parse, a prefix (shortest forms)",
-        |i| _ = black_box(<f64 as Parse>::parse(black_box(float_texts[i].as_str())).ok()),
-        |i| _ = black_box(black_box(float_texts[i].as_str()).parse::<f64>().ok()),
+        |i| _ = black_box(<f64 as Parse>::parse(black_box(float_texts[i].as_str()))),
+        |i| _ = black_box(black_box(float_texts[i].as_str()).parse::<f64>()),
     );
     println!();
 
@@ -304,7 +312,7 @@ fn main() {
     // longer text, as a parser meets them: where each crosses over.
     println!("vector (ours) against its scalar twin (core column):");
     for len in [4usize, 16, 64, 256] {
-        let text = (0..len).map(|i| b'a' + u8::try_from(i % 26).unwrap_or(0)).chain(*b"\"").collect_in(alloc);
+        let text = (b'a'..=b'z').cycle().take(len).chain(*b"\"").collect_in(alloc);
         bench.pair(
             blaze_text::text_in(alloc, |out| out.str("  next escape byte after ").int(len).str(" plain bytes")).as_str(),
             |_| _ = black_box(twins::next_special(black_box(&text))),

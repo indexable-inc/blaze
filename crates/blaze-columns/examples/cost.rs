@@ -13,6 +13,7 @@
 //! entry, a load whose address is known before the value's, so about a nanosecond. Last, the
 //! id dictionary on a synthetic set of `ModuleScope` id columns ([`scope_ids`]).
 
+#![forbid(unsafe_code)]
 #![expect(clippy::print_stdout, reason = "an example prints its measurements")]
 
 use std::collections::HashMap;
@@ -31,16 +32,18 @@ use rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
 /// Random gets a row times.
 const GETS: usize = 1 << 20;
 
-fn walk(dir: &Path, out: &mut std::vec::Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
+fn walk(dir: &Path, out: &mut std::vec::Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
         let path = entry.path();
-        if path.is_dir() {
-            walk(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            walk(&path, out)?;
+        } else if kind.is_file() && path.extension().is_some_and(|e| e == "rs") {
             out.push(path);
         }
     }
+    Ok(())
 }
 
 /// xorshift64*, for indices only.
@@ -52,7 +55,7 @@ impl Rng {
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
         let r = self.0.wrapping_mul(0x2545_f491_4f6c_dd1d);
-        usize::try_from(r % u64::try_from(n.max(1)).unwrap_or(1)).unwrap_or(0)
+        usize::try_from(r % u64::try_from(n.max(1)).expect("index bound fits u64")).expect("remainder fits usize")
     }
 }
 
@@ -61,31 +64,37 @@ fn indices(n: usize, count: usize) -> std::vec::Vec<usize> {
     (0..count).map(|_| rng.below(n)).collect()
 }
 
-fn deflated(bytes: &[u8], heap: &'static blaze_own::Heap) -> usize {
+fn deflated(bytes: &[u8], heap: &'static blaze_own::Heap) -> String {
     let mut out = Vec::new_in(heap.alloc());
     match blaze_deflate::deflate(bytes, blaze_deflate::Level::Default, heap.alloc(), &mut out) {
-        Ok(()) => out.len(),
-        Err(_) => 0,
+        Ok(()) => format!("{} bytes (ratio {:.2}, reference only)", out.len(), bytes.len() as f64 / out.len().max(1) as f64),
+        Err(e) => format!("refused: {e}"),
     }
 }
 
 fn ns(start: Instant, ops: usize) -> f64 {
-    let ops = u32::try_from(ops.max(1)).map_or(f64::from(u32::MAX), f64::from);
-    start.elapsed().as_secs_f64() * 1e9 / ops
+    start.elapsed().as_secs_f64() * 1e9 / ops.max(1) as f64
 }
 
 fn ints_column(name: &str, values: &[u64], heap: &'static blaze_own::Heap) {
     let n = values.len();
-    let max = values.iter().copied().max().unwrap_or(0);
+    let Some(max) = values.iter().copied().max() else {
+        println!("\n{name}: no values");
+        return;
+    };
     let wide = max > u64::from(u32::MAX);
+    let narrow: std::vec::Vec<u32> = if wide {
+        std::vec::Vec::new()
+    } else {
+        values.iter().map(|&v| u32::try_from(v).expect("maximum fits u32")).collect()
+    };
     let plain_bytes: std::vec::Vec<u8> = if wide {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
     } else {
-        values.iter().flat_map(|&v| u32::try_from(v).unwrap_or(0).to_le_bytes()).collect()
+        narrow.iter().flat_map(|v| v.to_le_bytes()).collect()
     };
     let at = indices(n, GETS);
     // The plain array's own get.
-    let narrow: std::vec::Vec<u32> = values.iter().map(|&v| u32::try_from(v).unwrap_or(0)).collect();
     let start = Instant::now();
     let mut sum = 0u64;
     for &i in &at {
@@ -93,19 +102,18 @@ fn ints_column(name: &str, values: &[u64], heap: &'static blaze_own::Heap) {
     }
     let plain_get = ns(start, at.len());
     core::hint::black_box(sum);
+    let zipped = deflated(&plain_bytes, heap);
     println!(
-        "\n{name}: {n} values, max {max}; plain {} bytes ({} a value), get {plain_get:.2} ns; deflate {} bytes (ratio {:.2}, reference only)",
+        "\n{name}: {n} values, max {max}; plain {} bytes ({} a value), get {plain_get:.2} ns; deflate {zipped}",
         plain_bytes.len(),
         if wide { 8 } else { 4 },
-        deflated(&plain_bytes, heap),
-        plain_bytes.len() as f64 / deflated(&plain_bytes, heap).max(1) as f64,
     );
     let (pfor, plain_for): (usize, usize) =
         values.chunks(BLOCK).map(pfor_estimate).fold((0, 0), |(a, b), (p, f)| (a + p, b + f));
     println!(
         "  patched FOR estimate: {pfor} bytes against FOR's {plain_for} ({:.1}% saved): exceptions {}",
         100.0 * (1.0 - pfor as f64 / plain_for.max(1) as f64),
-        if pfor * 100 < plain_for * 95 { "pay" } else { "do not pay" }
+        if (pfor as u128) * 100 < (plain_for as u128) * 95 { "pay" } else { "do not pay" }
     );
     println!(
         "  {:<14} {:>10} {:>7} {:>9} {:>10} {:>10} {:>9}",
@@ -177,13 +185,24 @@ fn ints_column(name: &str, values: &[u64], heap: &'static blaze_own::Heap) {
 
 fn strs_column(name: &str, strs: &[&[u8]], heap: &'static blaze_own::Heap) {
     let n = strs.len();
-    let total: usize = strs.iter().map(|s| s.len()).sum();
+    if n == 0 {
+        println!("\n{name}: no strings");
+        return;
+    }
+    let Some(total) = strs.iter().try_fold(0usize, |end, s| end.checked_add(s.len())) else {
+        println!("\n{name}: total string length exceeds usize");
+        return;
+    };
+    if u32::try_from(total).is_err() {
+        println!("\n{name}: string offsets exceed u32");
+        return;
+    };
     let distinct = strs.iter().collect::<std::collections::HashSet<_>>().len();
-    let mut plain = std::vec::Vec::with_capacity(total + 4 * (n + 1));
+    let mut plain = std::vec::Vec::new();
     let mut end = 0u32;
     plain.extend_from_slice(&0u32.to_le_bytes());
     for s in strs {
-        end += u32::try_from(s.len()).unwrap_or(0);
+        end += u32::try_from(s.len()).expect("total string bytes fit u32");
         plain.extend_from_slice(&end.to_le_bytes());
     }
     for s in strs {
@@ -191,9 +210,8 @@ fn strs_column(name: &str, strs: &[&[u8]], heap: &'static blaze_own::Heap) {
     }
     let zipped = deflated(&plain, heap);
     println!(
-        "\n{name}: {n} strings, {distinct} distinct, {total} bytes; plain {} bytes (u32 offsets and bytes); deflate {zipped} bytes (ratio {:.2}, reference only)",
-        plain.len(),
-        plain.len() as f64 / zipped.max(1) as f64
+        "\n{name}: {n} strings, {distinct} distinct, {total} bytes; plain {} bytes (u32 offsets and bytes); deflate {zipped}",
+        plain.len()
     );
     println!(
         "  {:<14} {:>10} {:>7} {:>9} {:>12} {:>9} {:>8}",
@@ -205,7 +223,7 @@ fn strs_column(name: &str, strs: &[&[u8]], heap: &'static blaze_own::Heap) {
         .map(|&s| (s.name().to_owned(), StrPolicy { only: Some(s), ..StrPolicy::RECORD }))
         .collect();
     rows.push(("chosen".to_owned(), StrPolicy::RECORD));
-    let mut buf = std::vec![0u8; 1 << 16];
+    let mut buf = std::vec![0u8; strs.iter().map(|s| s.len()).max().unwrap_or(0).max(1 << 16)];
     for (label, policy) in rows {
         let mut bytes = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(heap.alloc()));
         let start = Instant::now();
@@ -228,12 +246,12 @@ fn strs_column(name: &str, strs: &[&[u8]], heap: &'static blaze_own::Heap) {
         let mut sum = 0usize;
         let start = Instant::now();
         for &i in &at {
-            sum += view.get(i, &mut buf).map_or(0, <[u8]>::len);
+            sum = sum.wrapping_add(view.get(i, &mut buf).map_or(0, <[u8]>::len));
         }
         let get = ns(start, at.len());
         let start = Instant::now();
         for i in 0..n {
-            sum += view.get(i, &mut buf).map_or(0, <[u8]>::len);
+            sum = sum.wrapping_add(view.get(i, &mut buf).map_or(0, <[u8]>::len));
         }
         let scan = ns(start, n);
         core::hint::black_box(sum);
@@ -350,20 +368,20 @@ fn scope_ids(heap: &'static blaze_own::Heap) {
 fn kind_id(kind: &TokenKind, ids: &mut HashMap<String, u64>) -> u64 {
     let text = format!("{kind:?}");
     let name = text.split(['{', '(', ' ']).next().unwrap_or("").to_owned();
-    let next = u64::try_from(ids.len()).unwrap_or(0);
+    let next = u64::try_from(ids.len()).expect("usize fits u64");
     *ids.entry(name).or_insert(next)
 }
 
-fn main() {
+fn main() -> std::io::Result<()> {
     let heap = blaze_own::Heap::process();
     let Some(dir) = std::env::args().nth(1) else {
         println!("usage: cost <directory of .rs files>");
-        return;
+        return Ok(());
     };
     let mut files = std::vec::Vec::new();
-    walk(Path::new(&dir), &mut files);
+    walk(Path::new(&dir), &mut files)?;
     files.sort();
-    let sources: std::vec::Vec<String> = files.iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect();
+    let sources: std::vec::Vec<String> = files.iter().map(std::fs::read_to_string).collect::<std::io::Result<_>>()?;
     let mut names: std::vec::Vec<&[u8]> = std::vec::Vec::new();
     let (mut offsets, mut lines, mut kinds) = (std::vec::Vec::new(), std::vec::Vec::new(), std::vec::Vec::new());
     let mut ids = HashMap::new();
@@ -371,16 +389,16 @@ fn main() {
     for src in &sources {
         let mut at = 0usize;
         for token in tokenize(src, FrontmatterAllowed::No) {
-            let len = usize::try_from(token.len).unwrap_or(0);
+            let len = usize::try_from(token.len).expect("token length fits source");
             kinds.push(kind_id(&token.kind, &mut ids));
             if matches!(token.kind, TokenKind::Ident | TokenKind::RawIdent) {
                 names.push(&src.as_bytes()[at..at + len]);
-                offsets.push(base + u64::try_from(at).unwrap_or(0));
+                offsets.push(base + u64::try_from(at).expect("usize fits u64"));
             }
             at += len;
         }
-        lines.extend(src.split('\n').map(|l| u64::try_from(l.len()).unwrap_or(0)));
-        base += u64::try_from(src.len()).unwrap_or(0);
+        lines.extend(src.split('\n').map(|l| u64::try_from(l.len()).expect("usize fits u64")));
+        base += u64::try_from(src.len()).expect("usize fits u64");
     }
     println!(
         "{} files, {} bytes of source, {} tokens of {} kinds, {} identifiers, {} lines",
@@ -396,4 +414,5 @@ fn main() {
     ints_column("line lengths", &lines, heap);
     ints_column("token kinds", &kinds, heap);
     scope_ids(heap);
+    Ok(())
 }

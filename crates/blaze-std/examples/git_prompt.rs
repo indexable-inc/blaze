@@ -1,11 +1,12 @@
 //! Starship-class Git prompt and floor benchmark written 100% in `bstd` (`bstd::git`).
 //!
-//! Run from any Git repository root:
-//! `cargo +$(cat pins/toolchain) run --release -p blaze-std --features git --example git_prompt`
+//! Run the `git_prompt` example with the `git` feature from a Git repository root.
 
 #![feature(macro_attr)]
+#![forbid(unsafe_code)]
 
 use core::fmt::Write as _;
+use core::time::Duration;
 
 use bstd::{
     Cx,
@@ -24,8 +25,8 @@ fn main(cx: &Cx, fs: Fs, clock: Clock, mem: Mem, out: Out) -> Result<(), Error> 
         Ok(r) => r,
         Err(e) => {
             let mut msg = String::new_in(cx.frame());
-            let _ = write!(msg, "Repo::open failed: {e}");
-            let _ = out.line(cx, msg.as_str());
+            write!(msg, "Repo::open failed: {e}")?;
+            out.line(cx, msg.as_str())?;
             return Err(Error::new("Repo::open failed"));
         }
     };
@@ -37,18 +38,18 @@ fn main(cx: &Cx, fs: Fs, clock: Clock, mem: Mem, out: Out) -> Result<(), Error> 
     // Warm-up run + capture output & per-phase profile in its own bounded arena.
     let mut prof_line = String::new_in(cx.frame());
     {
-        let arena = mem.arena("git-warmup", 128 << 20).map_err(|_| Error::new("arena"))?;
+        let arena = mem.arena("git-warmup", 128 << 20)?;
         let erased = Erased::new(arena.alloc());
         let (status, t) = match repo.status_profiled(cx, &clock, StatusOpts::STARSHIP, erased.handle()) {
             Ok(s) => s,
             Err(e) => {
                 let mut msg = String::new_in(cx.frame());
-                let _ = write!(msg, "Repo::status failed: {e}");
-                let _ = out.line(cx, msg.as_str());
+                write!(msg, "Repo::status failed: {e}")?;
+                out.line(cx, msg.as_str())?;
                 return Err(Error::new("Repo::status failed"));
             }
         };
-        let _ = write!(
+        write!(
             prof_line,
             "profile(starship): rounds={} machine={}us read_files={}us(n={}) read_stat={}us(n={}) list_dirs={}us(n={}) stat_paths={}us(n={}) links={}us ranges={}us",
             t.rounds,
@@ -63,9 +64,9 @@ fn main(cx: &Cx, fs: Fs, clock: Clock, mem: Mem, out: Out) -> Result<(), Error> 
             t.stat_paths_count,
             t.read_links_us,
             t.read_ranges_us,
-        );
-        let _ = format_status(&status, &PromptStyle::STARSHIP, &mut prompt);
-        let _ = write!(
+        )?;
+        format_status(&status, &PromptStyle::STARSHIP, &mut prompt)?;
+        write!(
             summary,
             "branch={:?} state={:?} upstream={:?} conflicted={} staged={}(+{} ~{} -{} T{}) mod={} del={} tc={} untracked={} stashed={}",
             status.head.branch_name(),
@@ -82,15 +83,15 @@ fn main(cx: &Cx, fs: Fs, clock: Clock, mem: Mem, out: Out) -> Result<(), Error> 
             status.counts.typechanged,
             status.counts.untracked,
             status.counts.stashed,
-        );
+        )?;
     }
 
     // 1. Full Starship status (`UntrackedMode::Normal`, exact counts, ahead/behind).
-    let rounds = 5usize;
-    let mut full_us = [0u64; 5];
+    const ROUNDS: usize = 5;
+    let mut full = [Duration::ZERO; ROUNDS];
     let mut warm_starship_t = bstd::git::StatusTiming::default();
-    for slot in &mut full_us {
-        let arena = mem.arena("git-starship", 128 << 20).map_err(|_| Error::new("arena"))?;
+    for slot in &mut full {
+        let arena = mem.arena("git-starship", 128 << 20)?;
         let start = clock.now();
         {
             let erased = Erased::new(arena.alloc());
@@ -98,22 +99,22 @@ fn main(cx: &Cx, fs: Fs, clock: Clock, mem: Mem, out: Out) -> Result<(), Error> 
                 Ok((_, t)) => warm_starship_t = t,
                 Err(e) => {
                     let mut msg = String::new_in(cx.frame());
-                    let _ = write!(msg, "starship round failed: {e}");
-                    let _ = out.line(cx, msg.as_str());
+                    write!(msg, "starship round failed: {e}")?;
+                    out.line(cx, msg.as_str())?;
                     return Err(Error::new("starship round failed"));
                 }
             }
         }
         let end = clock.now();
-        *slot = end.since(start).unwrap_or_default().as_micros() as u64;
+        *slot = end.since(start).ok_or_else(|| Error::new("clock reversed during starship round"))?;
     }
-    full_us.sort_unstable();
+    full.sort_unstable();
 
     // 2. Fast `-uno` mode (`UntrackedMode::Off`).
-    let mut uno_us = [0u64; 5];
+    let mut uno = [Duration::ZERO; ROUNDS];
     let mut warm_uno_t = bstd::git::StatusTiming::default();
-    for slot in &mut uno_us {
-        let arena = mem.arena("git-uno", 128 << 20).map_err(|_| Error::new("arena"))?;
+    for slot in &mut uno {
+        let arena = mem.arena("git-uno", 128 << 20)?;
         let start = clock.now();
         {
             let erased = Erased::new(arena.alloc());
@@ -122,41 +123,42 @@ fn main(cx: &Cx, fs: Fs, clock: Clock, mem: Mem, out: Out) -> Result<(), Error> 
                 Ok((_, t)) => warm_uno_t = t,
                 Err(e) => {
                     let mut msg = String::new_in(cx.frame());
-                    let _ = write!(msg, "uno round failed: {e}");
-                    let _ = out.line(cx, msg.as_str());
+                    write!(msg, "uno round failed: {e}")?;
+                    out.line(cx, msg.as_str())?;
                     return Err(Error::new("uno round failed"));
                 }
             }
         }
         let end = clock.now();
-        *slot = end.since(start).unwrap_or_default().as_micros() as u64;
+        *slot = end.since(start).ok_or_else(|| Error::new("clock reversed during uno round"))?;
     }
-    uno_us.sort_unstable();
+    uno.sort_unstable();
 
     // 3. Fast presence-only mode (`StatusOpts::FAST_PRESENCE`).
-    let mut pres_us = [0u64; 5];
-    for slot in &mut pres_us {
-        let arena = mem.arena("git-presence", 128 << 20).map_err(|_| Error::new("arena"))?;
+    let mut presence = [Duration::ZERO; ROUNDS];
+    for slot in &mut presence {
+        let arena = mem.arena("git-presence", 128 << 20)?;
         let start = clock.now();
         {
             let erased = Erased::new(arena.alloc());
             if let Err(e) = repo.status(cx, StatusOpts::FAST_PRESENCE, erased.handle()) {
                 let mut msg = String::new_in(cx.frame());
-                let _ = write!(msg, "presence round failed: {e}");
-                let _ = out.line(cx, msg.as_str());
+                write!(msg, "presence round failed: {e}")?;
+                out.line(cx, msg.as_str())?;
                 return Err(Error::new("presence round failed"));
             }
         }
         let end = clock.now();
-        *slot = end.since(start).unwrap_or_default().as_micros() as u64;
+        *slot = end.since(start).ok_or_else(|| Error::new("clock reversed during presence round"))?;
     }
-    pres_us.sort_unstable();
+    presence.sort_unstable();
 
-    let _ = write!(line, "prompt: {prompt}");
+    write!(line, "prompt: {prompt}")?;
     out.line(cx, line.as_str())?;
     out.line(cx, summary.as_str())?;
+    out.line(cx, prof_line.as_str())?;
     prof_line.clear();
-    let _ = write!(
+    write!(
         prof_line,
         "warm(starship): rounds={} machine={}us read_files={}us(n={}) read_stat={}us(n={}) list_dirs={}us(n={}) stat_paths={}us(n={})",
         warm_starship_t.rounds,
@@ -169,10 +171,10 @@ fn main(cx: &Cx, fs: Fs, clock: Clock, mem: Mem, out: Out) -> Result<(), Error> 
         warm_starship_t.list_dirs_count,
         warm_starship_t.stat_paths_us,
         warm_starship_t.stat_paths_count,
-    );
+    )?;
     out.line(cx, prof_line.as_str())?;
     prof_line.clear();
-    let _ = write!(
+    write!(
         prof_line,
         "warm(uno):      rounds={} machine={}us read_files={}us(n={}) read_stat={}us(n={}) list_dirs={}us(n={}) stat_paths={}us(n={})",
         warm_uno_t.rounds,
@@ -185,20 +187,20 @@ fn main(cx: &Cx, fs: Fs, clock: Clock, mem: Mem, out: Out) -> Result<(), Error> 
         warm_uno_t.list_dirs_count,
         warm_uno_t.stat_paths_us,
         warm_uno_t.stat_paths_count,
-    );
+    )?;
     out.line(cx, prof_line.as_str())?;
 
     line.clear();
-    let _ = write!(
+    write!(
         line,
-        "median ({rounds} rounds): starship={}us ({:.2}ms) | uno={}us ({:.2}ms) | presence={}us ({:.2}ms)",
-        full_us[rounds / 2],
-        full_us[rounds / 2] as f64 / 1000.0,
-        uno_us[rounds / 2],
-        uno_us[rounds / 2] as f64 / 1000.0,
-        pres_us[rounds / 2],
-        pres_us[rounds / 2] as f64 / 1000.0,
-    );
+        "median ({ROUNDS} rounds): starship={}us ({:.2}ms) | uno={}us ({:.2}ms) | presence={}us ({:.2}ms)",
+        full[ROUNDS / 2].as_micros(),
+        full[ROUNDS / 2].as_secs_f64() * 1000.0,
+        uno[ROUNDS / 2].as_micros(),
+        uno[ROUNDS / 2].as_secs_f64() * 1000.0,
+        presence[ROUNDS / 2].as_micros(),
+        presence[ROUNDS / 2].as_secs_f64() * 1000.0,
+    )?;
     out.line(cx, line.as_str())?;
     Ok(())
 }

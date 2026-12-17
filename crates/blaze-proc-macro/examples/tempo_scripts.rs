@@ -25,7 +25,10 @@
 //! `<blaze store>/build-script/modules`, its work under `<blaze store>/native-work/tempo_scripts`;
 //! without it such a script is refused by name.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -58,11 +61,6 @@ const MACRO_TARGET: &str = "wasm32-wasip1";
 /// fixed value tells nothing apart that needs telling (blaze-world lib_features_record.rs).
 const ONE_RUN_TOOL: blaze_ids::ContentId = blaze_ids::ContentId([0; 32]);
 
-/// The runtime over the folder `store` (its compiled modules).
-fn script_runtime(store: &Path, fs_root: bstd::fs::Dir<bstd::fs::ReadWrite>) -> ScriptRuntime {
-    ScriptRuntime::new(store, fs_root).unwrap_or_else(|error| panic!("the script runtime: {error}"))
-}
-
 /// The installed toolchain's files (`$HOME/.blaze/toolchain`, by 64-hex name), read whole
 /// and kept for the run, as blaze-world's `names` example reads them.
 struct DirShelf(String);
@@ -80,8 +78,10 @@ impl blaze_toolchain::Shelf for DirShelf {
             Err(e) => Err(e),
         }
     }
-    fn read(&mut self, name: &str, _size: u64) -> Result<&'static [u8], std::io::Error> {
-        std::fs::read(format!("{}/{name}", self.0)).map(|bytes| &*Box::leak(bytes.into_boxed_slice()))
+    fn read(&mut self, name: &str, size: u64) -> Result<&'static [u8], std::io::Error> {
+        let mut bytes = Vec::new();
+        std::fs::File::open(format!("{}/{name}", self.0))?.take(size).read_to_end(&mut bytes)?;
+        Ok(Box::leak(bytes.into_boxed_slice()))
     }
 }
 
@@ -153,20 +153,34 @@ fn layout(anchor: &Path, alloc: Alloc<'static>) -> Result<blaze_manifest::layout
         for need in needs.iter() {
             match need {
                 Need::Manifest(path) => {
-                    let text = std::fs::read_to_string(anchor.join(path.as_str())).ok();
+                    let file = anchor.join(path.as_str());
+                    let text = match std::fs::read_to_string(&file) {
+                        Ok(text) => Some(text),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(e) => return Err(format!("{}: {e}", file.display())),
+                    };
                     reader.manifest(path, text.as_deref()).map_err(|e| format!("{}: {e}", path.as_str()))?;
                 }
                 Need::Listing(dir) => {
-                    let listed: Option<Vec<(String, bool)>> = std::fs::read_dir(anchor.join(dir.as_str())).ok().map(|listed| {
-                        let mut entries: Vec<(String, bool)> = listed
-                            .flatten()
-                            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_dir())))
-                            .collect();
-                        entries.sort();
-                        entries
-                    });
-                    let entries: Option<Vec<Entry<'_>>> = listed.as_ref().map(|l| l.iter().map(|(name, is_dir)| Entry { name, is_dir: *is_dir }).collect());
-                    reader.listing(dir, entries.as_deref());
+                    let folder = anchor.join(dir.as_str());
+                    let listed = match std::fs::read_dir(&folder) {
+                        Ok(listed) => listed,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            reader.listing(dir, None);
+                            continue;
+                        }
+                        Err(e) => return Err(format!("{}: {e}", folder.display())),
+                    };
+                    let mut names = Vec::new();
+                    for entry in listed {
+                        let entry = entry.map_err(|e| format!("{}: {e}", folder.display()))?;
+                        let name = entry.file_name().into_string().map_err(|_| format!("{}: non-UTF-8 filename", folder.display()))?;
+                        let kind = entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?;
+                        names.push((name, kind.is_dir()));
+                    }
+                    names.sort_unstable();
+                    let entries: Vec<Entry<'_>> = names.iter().map(|(name, is_dir)| Entry { name, is_dir: *is_dir }).collect();
+                    reader.listing(dir, Some(&entries));
                 }
             }
         }
@@ -192,18 +206,17 @@ impl Records<'static> for Folder {
     }
 }
 
-/// The module record of `name version`'s script in `store`: its folder.
 fn main() -> bstd::entry::Exit {
     bstd::entry::run_with(bstd::entry::Os::process(), run_tempo_scripts)
 }
 
-fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs::HomeError> {
+fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<bstd::entry::Status, String> {
     let args: Vec<String> = std::env::args().collect();
     let [_, checkout, fetch_store, store, wanted @ ..] = &args[..] else {
         eprintln!(
             "usage: tempo_scripts <checkout> <blaze-fetch store> <blaze store> [native <shelf> <sdk> <fact shim>] [dependents] [export <dir>] [<package>...] (no package: every script)"
         );
-        std::process::exit(2);
+        return Ok(bstd::entry::Status(2));
     };
     let (native_args, wanted) = match wanted {
         [first, shelf, sdk, shim, rest @ ..] if first == "native" => (Some((shelf.as_str(), sdk.as_str(), shim.as_str())), rest),
@@ -221,25 +234,26 @@ fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs
     };
     let (root, store) = (PathBuf::from(checkout), PathBuf::from(store));
     // The served root, resolved once (the argument may be relative: made absolute here).
-    let real_root = blaze_proc_macro::script_sandbox::RealRoot::resolve(&std::path::absolute(&root).expect("the checkout's absolute path")).expect("the checkout resolves");
+    let absolute = std::path::absolute(&root).map_err(|e| format!("{checkout}: {e}"))?;
+    let real_root = blaze_proc_macro::script_sandbox::RealRoot::resolve(&absolute).map_err(|e| e.to_string())?;
     // An entry that takes no grant yet (a plain `fn main`): the run's memory is one frame
     // taken from the OS here, kept for the process's life since the lock and the resolution
     // below are `'static`, and handed down.
     let frame: &'static blaze_mem::Frame =
-        Box::leak(Box::new(blaze_mem::Frame::with_reserve(1 << 36, blaze_mem::Tag::Usercode).expect("the entry's frame")));
+        Box::leak(Box::new(blaze_mem::Frame::with_reserve(1 << 36, blaze_mem::Tag::Usercode).map_err(|e| format!("entry frame: {e}"))?));
     let erased: &'static blaze_own::Erased<&'static blaze_mem::Frame> = Box::leak(Box::new(blaze_own::Erased::new(frame)));
     let alloc: Alloc<'static> = erased.handle();
     let bump: blaze_own::Bump<'static> = erased.bump();
-    let bytes = std::fs::read(root.join("Cargo.lock")).unwrap_or_else(|e| panic!("{}: {e}", root.join("Cargo.lock").display()));
+    let bytes = std::fs::read(root.join("Cargo.lock")).map_err(|e| format!("{}: {e}", root.join("Cargo.lock").display()))?;
     let lock: &'static Lock<'static> = match Lock::read(&bytes, alloc) {
         Ok(lock) => Box::leak(Box::new(lock)),
-        Err(e) => panic!("Cargo.lock: {e}"),
+        Err(e) => return Err(format!("Cargo.lock: {e}")),
     };
-    let ws = layout(&root, alloc).unwrap_or_else(|e| panic!("workspace layout: {e}"));
+    let ws = layout(&root, alloc).map_err(|e| format!("workspace layout: {e}"))?;
     let written = ws.resolver.as_ref().map(|(r, _)| r.as_str());
-    let resolver = Resolver::of(written, ws.root_edition).unwrap_or_else(|_| panic!("unknown resolver {written:?}"));
+    let resolver = Resolver::of(written, ws.root_edition).map_err(|_| format!("unknown resolver {written:?}"))?;
     let mut member_dirs: BTreeMap<LockId, String> = BTreeMap::new();
-    let mut roots = with alloc = alloc { blaze_unit_graph::Scratch::from_iter(core::iter::empty()) };
+    let mut roots = blaze_unit_graph::scratch(alloc);
     let mut members = Vec::new();
     // Each member's folder, checkout-relative: where the world finds a path package's files.
     let mut paths: Vec<blaze_world::CheckoutPath<'static>> = Vec::new();
@@ -251,36 +265,66 @@ fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs
             paths.push(blaze_world::CheckoutPath { id, dir: Box::leak(m.dir.as_str().to_owned().into_boxed_str()), kind: blaze_world::PathKind::Member });
         }
     }
-    let features = with alloc = alloc { blaze_unit_graph::Scratch::from_iter(core::iter::empty()) };
+    let features = blaze_unit_graph::scratch(alloc);
     let ask: &'static Ask<'static> =
         Box::leak(Box::new(Ask { roots, features, all_features: false, no_default_features: false, tests: false }));
     let target: &'static TargetDesc<'static> = Box::leak(Box::new(mac(alloc)));
     let mut res = Resolution::new(lock, target, target, ask, resolver, alloc);
     for (id, p) in members {
-        res.member(id, p).unwrap_or_else(|e| panic!("{e}"));
+        res.member(id, p).map_err(|e| e.to_string())?;
     }
     let folder = Folder { records: PathBuf::from(fetch_store).join("records") };
-    let mut sources = StoreSources::new(lock, folder, PackView::open_source_put, alloc).unwrap_or_else(|e| panic!("{e}"));
+    let mut sources = StoreSources::new(lock, folder, PackView::open_source_put, alloc).map_err(|e| e.to_string())?;
     let mut passes = 0;
     let graph: &'static UnitGraph<'static> = Box::leak(Box::new(loop {
         passes += 1;
-        assert!(passes <= 64, "no graph after 64 passes");
-        match res.pass().unwrap_or_else(|e| panic!("{e}")) {
+        if passes > 64 {
+            return Err("no graph after 64 passes".into());
+        }
+        match res.pass().map_err(|e| e.to_string())? {
             Pass::Done(graph) => break graph,
-            Pass::Partial(partial) => panic!("no unit graph: the manifests of {:?} are missing", partial.missing()),
+            Pass::Partial(partial) => return Err(format!("no unit graph: the manifests of {:?} are missing", partial.missing())),
             Pass::Need(needs) => {
                 for id in needs.iter() {
-                    let facts = sources.package(*id).unwrap_or_else(|e| panic!("{e}"));
-                    res.package(*id, Some(facts)).unwrap_or_else(|e| panic!("{e}"));
+                    let facts = sources.package(*id).map_err(|e| e.to_string())?;
+                    res.package(*id, Some(facts)).map_err(|e| e.to_string())?;
                 }
             }
         }
     }));
 
+    let units = &graph.units;
+    // `dependents`: for each package named, how many library units of the graph depend on its
+    // library, directly or through others (a work list over the reversed edges).
+    if dependents {
+        let mut status = bstd::entry::Status::OK;
+        for name in wanted {
+            let mut seen = vec![false; units.len()];
+            let mut work: Vec<usize> = (0..units.len()).filter(|i| units[*i].name.as_str() == name && matches!(units[*i].kind, UnitKind::Lib)).collect();
+            if work.is_empty() {
+                eprintln!("{name}: no library unit in the graph");
+                status = bstd::entry::Status::FAILED;
+                continue;
+            }
+            while let Some(at) = work.pop() {
+                for (i, unit) in units.iter().enumerate() {
+                    if !seen[i] && unit.deps.iter().any(|d| d.unit.index() == at) {
+                        seen[i] = true;
+                        work.push(i);
+                    }
+                }
+            }
+            let libs = (0..units.len()).filter(|i| seen[*i] && matches!(units[*i].kind, UnitKind::Lib | UnitKind::ProcMacro)).count();
+            let all = seen.iter().filter(|s| **s).count();
+            println!("{name}: {libs} library units depend on it ({all} units of any kind)");
+        }
+        return Ok(status);
+    }
+
     // The world of the graph, as `blaze check` makes it (blaze-world `open_list` and `world`):
     // the crate list, both sides' toolchain crates from the pinned toolchain, and their texts,
     // over which the probe tables are made.
-    let home = std::env::var("HOME").unwrap_or_else(|_| panic!("HOME is not set: the pinned toolchain is read from $HOME/{}", blaze_paths::home::TOOLCHAIN));
+    let home = std::env::var("HOME").map_err(|e| format!("HOME for the pinned toolchain: {e}"))?;
     let checkout: &'static blaze_world::Checkout = Box::leak(Box::new(blaze_world::Checkout::new(root.clone())));
     let world: &'static blaze_world::World<'static> = {
         let mut packages = blaze_world::Fetched { store: &mut sources, paths: &paths, lock, alloc: bump };
@@ -290,26 +334,28 @@ fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs
         Box::leak(Box::new(blaze_world::world(graph, lock, listed, &mut packages, checkout, bump).unwrap_or_else(|e| panic!("the world: {e}"))))
     };
 
-    let fs_root = blaze_proc_macro::record::open_fs_root_from_io(cx, &io, "/")?;
-    let runtime = script_runtime(&store, blaze_own::Share::share(&fs_root));
+    let fs_root = blaze_proc_macro::record::open_fs_root_from_io(cx, &io, "/").map_err(|e| e.to_string())?;
+    let runtime = ScriptRuntime::new(&store, blaze_own::Share::share(&fs_root)).map_err(|e| format!("the script runtime: {e}"))?;
     // `check`'s placement: C requests deferred; the bindgen class (D69's NATIVE_EVERY_MODE)
     // runs native with `native <shelf> <sdk> <fact shim>` (D112), and is refused by name
     // without it. The runner (the shim placed, the jobserver with a token for each core but the
     // script's own) is opened by the shared setup, as `blaze` opens it.
     let work = store.join("native-work/tempo_scripts");
-    let work = work.to_str().unwrap_or_else(|| panic!("{}: not UTF-8", work.display())).to_owned();
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let workers = u32::try_from(cores).ok().and_then(core::num::NonZeroU32::new).expect("a core count of 1 to 2^32 - 1");
+    let work = work.to_str().ok_or_else(|| format!("{}: not UTF-8", work.display()))?.to_owned();
     let native = match native_args {
         None => Err("no `native <shelf> <sdk> <fact shim>` was given"),
         Some((shelf, sdk, shim)) => {
-            let owned = native_setting(shelf, sdk, &work, TARGET, alloc).unwrap_or_else(|e| panic!("{e}"));
+            let cores = std::thread::available_parallelism().map_err(|e| format!("worker count: {e}"))?;
+            let workers = core::num::NonZeroU32::try_from(cores).map_err(|_| format!("too many workers: {cores}"))?;
+            let owned = native_setting(shelf, sdk, &work, TARGET, alloc).map_err(|e| e.to_string())?;
             println!("native: shelf {}, SDK {} (version {}), work {}", owned.shelf.as_str(), owned.sdk.as_str(), owned.sdk_version.as_str(), owned.work.as_str());
             Ok(NativeRunOpts { setting: owned, shim, workers, fs_root })
         }
     };
     let mut features = blaze_world::lib_features_record::FeatureMemory::new(alloc);
-    let setup = ScriptSetup::open_recorded(ScriptSetupOpts { world, target: TARGET, macro_target: MACRO_TARGET, native, spawn: None, alloc }, ONE_RUN_TOOL, &mut features).unwrap_or_else(|e| panic!("the scripts' setting: {e}"));
+    let order = links_order(graph).map_err(|e| e.to_string())?;
+    let setup = ScriptSetup::open_recorded(ScriptSetupOpts { world, target: TARGET, macro_target: MACRO_TARGET, native, spawn: None, alloc }, ONE_RUN_TOOL, &mut features)
+        .map_err(|e| format!("the scripts' setting: {e}"))?;
     println!("probe table: {} rows for {TARGET}, {} for {MACRO_TARGET}", setup.table.len(), setup.macro_table.len());
     match &setup.native {
         Ok(run) => println!("native: fact shim {}", run.shim),
@@ -330,49 +376,19 @@ fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs
         deps_digest: None,
         producer: None,
     };
-    let units = &graph.units;
     let mut trees: BTreeMap<LockId, (Tree, ScriptRoot)> = BTreeMap::new();
-    // `dependents`: for each package named, how many library units of the graph depend on its
-    // library, directly or through others (a work list over the reversed edges).
-    if dependents {
-        for name in wanted {
-            let mut seen = vec![false; units.len()];
-            let mut work: Vec<usize> = (0..units.len()).filter(|i| units[*i].name.as_str() == name && matches!(units[*i].kind, UnitKind::Lib)).collect();
-            while let Some(at) = work.pop() {
-                for (i, unit) in units.iter().enumerate() {
-                    if !seen[i] && unit.deps.iter().any(|d| d.unit.index() == at) {
-                        seen[i] = true;
-                        work.push(i);
-                    }
-                }
-            }
-            let libs = (0..units.len()).filter(|i| seen[*i] && matches!(units[*i].kind, UnitKind::Lib | UnitKind::ProcMacro)).count();
-            let all = seen.iter().filter(|s| **s).count();
-            println!("{name}: {libs} library units depend on it ({all} units of any kind)");
-        }
-        return Ok(());
-    }
-    // No package named: every build script of the graph.
-    let every: Vec<String> = if wanted.is_empty() {
-        let mut names: Vec<String> = units.iter().filter(|u| u.kind == UnitKind::BuildScript).map(|u| u.name.as_str().to_owned()).collect();
-        names.sort_unstable();
-        names.dedup();
-        names
-    } else {
-        wanted.to_vec()
-    };
     // Every script in `links` order: each run of a script's `links` closure is made before it,
     // and kept as its outputs RECORD with the tree its package was served, which is what the
     // command's `Script` task is handed of it.
-    let order = links_order(graph).unwrap_or_else(|e| panic!("{e}"));
     let mut runs: BTreeMap<UnitId, (GuardedVec<'_, u8>, Tree, ScriptRoot)> = BTreeMap::new();
-    for name in &every {
-        if !order.iter().any(|s| units[s.index()].name.as_str() == name) {
-            println!("{name}: no build-script unit in the graph");
+    let (mut ran_count, mut asked) = (0usize, 0usize);
+    for name in wanted {
+        if !order.iter().any(|s| units[s.index()].name.as_str() == name.as_str()) {
+            eprintln!("{name}: no build-script unit in the graph");
+            asked += 1;
         }
     }
-    let (mut ran_count, mut asked) = (0usize, 0usize);
-    for script in order.iter().copied().filter(|s| every.iter().any(|n| n == units[s.index()].name.as_str())) {
+    for script in order.iter().copied().filter(|s| wanted.is_empty() || wanted.iter().any(|n| n.as_str() == units[s.index()].name.as_str())) {
         asked += 1;
         let unit = &units[script.index()];
         let package = format!("{} {}", unit.name.as_str(), unit.version.as_str());
@@ -387,7 +403,7 @@ fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs
             .or_insert_with(|| match member_dirs.get(&unit.package) {
                 Some(dir) => (dir_tree(&real_root), ScriptRoot::member(dir).unwrap_or_else(|e| panic!("{package}: {e}"))),
                 None => {
-                    let (view, dir) = sources.files(unit.package).unwrap_or_else(|e| panic!("{e}"));
+                    let (view, dir) = sources.files(unit.package).unwrap_or_else(|e| panic!("{package}: {e}"));
                     // A fetched git source answers `git` from the lock's commit (D54).
                     let git = match &lock.packages[unit.package.index()].source {
                         LockSource::Git { commit, .. } => {
@@ -413,10 +429,9 @@ fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs
             given.push(GivenRun { script: input, links, outputs, tree: blaze_own::Share::share(tree), root: blaze_own::Share::share(root), direct });
         }
         // The one choice point (D112), made by the run itself: said here for the census.
-        if let Runner::Native { because } = placed(graph, script, setting.mode, alloc) {
-            let because = &units[because.index()];
-            println!("  native (its closure holds {} {}, D112)", because.name.as_str(), because.version.as_str());
-        }
+        let Runner::Native { because } = placed(graph, script, setting.mode, alloc);
+        let because = &units[because.index()];
+        println!("  native (its closure holds {} {}, D112)", because.name.as_str(), because.version.as_str());
         let started = Instant::now();
         let ran = match outputs_given(&runtime, &setting, graph, script, None, blaze_own::Share::share(&tree), blaze_own::Share::share(&folder), &given, alloc) {
             Ok(ran) => ran,
@@ -466,12 +481,10 @@ fn run_tempo_scripts(cx: &bstd::cx::Cx, io: bstd::io::Io) -> Result<(), bstd::fs
         }
     }
     println!("scripts: {ran_count} of {asked} ran");
-    if let Ok(run) = &setup.native
-        && let Err(error) = run.end()
-    {
-        println!("native: {error}");
+    if let Ok(run) = &setup.native {
+        run.end().map_err(|error| format!("native: {error}"))?;
     }
-    Ok(())
+    Ok(if ran_count == asked { bstd::entry::Status::OK } else { bstd::entry::Status::FAILED })
 }
 
 /// `export <dir>`: the run's outputs record written as `<dir>/<name>@<version>@<side>.outputs`
@@ -503,4 +516,3 @@ fn export_record(dir: &Path, store: &Path, unit: &blaze_unit_graph::Unit<'_>, fo
         println!("  exported stored file {} ({} bytes) as {}", file.name.as_str(), file.len, to.display());
     }
 }
-

@@ -11,11 +11,10 @@
 //! - `Stamp ROWS`: one [`Effect::Stamp`] of every file, whole and per row.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::print_stdout)]
 
-use std::{sync::Arc, time::Instant};
+use std::{io::Write, sync::Arc, time::Instant};
 
-use blaze_core::{Completion, Done, Driver, Effect, FileName, Names, Tag, wait::Deadline};
+use blaze_core::{Completion, Done, Driver, Effect, FileName, Names, STAMP_MOST, Tag, wait::Deadline};
 use blaze_own::Share;
 
 /// Submits `effects` and polls until each has completed; every one must have done.
@@ -38,25 +37,28 @@ fn stats(mut us: Vec<f64>) -> (f64, f64) {
     (us[us.len() / 2], us.iter().sum::<f64>() / us.len() as f64)
 }
 
-fn row(what: &str, per: &str, (median, mean): (f64, f64)) {
-    println!("{what:<14} {per:<9} median {median:>9.2} us   mean {mean:>9.2} us");
+fn row(what: &str, per: &str, (median, mean): (f64, f64)) -> std::io::Result<()> {
+    writeln!(std::io::stdout(), "{what:<14} {per:<9} median {median:>9.2} us   mean {mean:>9.2} us")
 }
 
-fn main() {
-    let dir = std::env::args().nth(1).expect("usage: stat_cost DIR [ROWS]");
-    let rows: usize = std::env::args().nth(2).map_or(870, |it| it.parse().expect("ROWS, a count"));
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::args().nth(1).ok_or("usage: stat_cost DIR [ROWS]")?;
+    let rows: usize = std::env::args().nth(2).map(|it| it.parse()).transpose()?.unwrap_or(870);
+    if !(1..=STAMP_MOST).contains(&rows) {
+        return Err(format!("ROWS must be between 1 and {STAMP_MOST}").into());
+    }
     let root = std::path::Path::new(&dir);
-    std::fs::create_dir_all(root.join("stat")).expect("a directory to measure in");
+    std::fs::create_dir_all(root.join("stat"))?;
     let mut names = Names::with_capacity(rows, rows * 16);
     let mut files = Vec::with_capacity(rows);
     for n in 0..rows {
         let name = FileName::new(&format!("stat/{n:05}.rs")).expect("a name");
-        std::fs::write(root.join(name.as_str()), b"fn f() {}\n").expect("a file to stat");
+        std::fs::write(root.join(name.as_str()), b"fn f() {}\n")?;
         names.push(&name);
         files.push(name);
     }
     let names = Arc::new(names);
-    let mut driver = blaze_core::native(root, 2).expect("the native driver");
+    let mut driver = blaze_core::native(root, 2)?;
     let mut done = Vec::with_capacity(64);
     let mut effects = Vec::with_capacity(64);
 
@@ -70,12 +72,12 @@ fn main() {
     for _ in 0..4 {
         for file in &files {
             let began = Instant::now();
-            let meta = std::fs::symlink_metadata(root.join(file.as_str())).expect("there");
+            let meta = std::fs::symlink_metadata(root.join(file.as_str()))?;
             us.push(began.elapsed().as_secs_f64() * 1e6);
             core::hint::black_box(meta);
         }
     }
-    row("lstat", "per stat", stats(core::mem::take(&mut us)));
+    row("lstat", "per stat", stats(core::mem::take(&mut us)))?;
 
     for file in files.iter().cycle().take(4000) {
         let began = Instant::now();
@@ -83,15 +85,20 @@ fn main() {
         round(&mut driver, &mut effects, &mut done);
         us.push(began.elapsed().as_secs_f64() * 1e6);
     }
-    row("one Stat", "per stat", stats(core::mem::take(&mut us)));
+    row("one Stat", "per stat", stats(core::mem::take(&mut us)))?;
 
     for chunk in files.chunks_exact(32).cycle().take(400) {
         let began = Instant::now();
-        effects.extend(chunk.iter().enumerate().map(|(at, file)| Effect::Stat { file: file.share(), tag: Tag(at as u64) }));
+        effects.extend((0u64..).zip(chunk).map(|(at, file)| Effect::Stat {
+            file: file.share(),
+            tag: Tag(at),
+        }));
         round(&mut driver, &mut effects, &mut done);
         us.push(began.elapsed().as_secs_f64() * 1e6 / 32.0);
     }
-    row("32 Stats", "per stat", stats(core::mem::take(&mut us)));
+    if !us.is_empty() {
+        row("32 Stats", "per stat", stats(core::mem::take(&mut us)))?;
+    }
 
     let mut per_row = Vec::with_capacity(400);
     for _ in 0..400 {
@@ -102,6 +109,7 @@ fn main() {
         us.push(whole);
         per_row.push(whole / rows as f64);
     }
-    row(&format!("Stamp {rows}"), "whole", stats(us));
-    row(&format!("Stamp {rows}"), "per row", stats(per_row));
+    row(&format!("Stamp {rows}"), "whole", stats(us))?;
+    row(&format!("Stamp {rows}"), "per row", stats(per_row))?;
+    Ok(())
 }

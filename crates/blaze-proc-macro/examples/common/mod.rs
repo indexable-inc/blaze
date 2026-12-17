@@ -1,6 +1,7 @@
 //! What the tempo examples share: the module store read through identities, a package's
 //! folder, a checkout's `.rs` files and a file's package.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use blaze_build_script::guarded::GuardedString;
@@ -11,8 +12,10 @@ use blaze_proc_macro::{
 };
 
 /// The expansion records under the folder `store`, reusing the entry's `fs_root` capability.
-pub fn expansion_records(fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>, store: &Path) -> Result<DirStore, bstd::fs::HomeError> {
-    DirStore::expansions_under(fs_root, store.to_str().unwrap_or("/"))
+pub fn expansion_records(fs_root: &bstd::fs::Dir<bstd::fs::ReadWrite>, store: &Path) -> io::Result<DirStore> {
+    let absolute = std::path::absolute(store)?;
+    let path = absolute.to_str().ok_or_else(|| io::Error::other("non-UTF-8 expansion store"))?;
+    DirStore::expansions_under(fs_root, path).map_err(|e| io::Error::other(e.to_string()))
 }
 
 /// Typed error returned from example entry points so failures exit non-zero cleanly without
@@ -21,7 +24,7 @@ pub struct RunError(pub GuardedString<'static>);
 
 impl RunError {
     pub fn new(alloc: blaze_own::Alloc<'static>, args: core::fmt::Arguments<'_>) -> Self {
-        let mut out = with alloc = alloc { GuardedString::new() };
+        let mut out = GuardedString::new_in(alloc);
         blaze_own::text::format_into(&mut out, args);
         Self(out)
     }
@@ -42,10 +45,15 @@ pub fn modules(
     alloc: blaze_own::Alloc<'static>,
 ) -> Result<Vec<ModuleRecord>, RunError> {
     let mut out = Vec::new();
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(store.join("proc-macro/modules")).expect("the module store").flatten().map(|it| it.path()).collect();
+    let root = store.join("proc-macro/modules");
+    let failed = |e: io::Error| RunError::new(alloc, format_args!("{}: {e}", root.display()));
+    let mut dirs = std::fs::read_dir(&root).map_err(failed)?
+        .map(|entry| entry.map(|it| it.path()))
+        .collect::<io::Result<Vec<_>>>().map_err(failed)?;
     dirs.sort();
     for dir in dirs {
-        let identity = std::fs::read_to_string(dir.join("identity")).expect("a module's identity");
+        let identity = std::fs::read_to_string(dir.join("identity"))
+            .map_err(|e| RunError::new(alloc, format_args!("identity in {}: {e}", dir.display())))?;
         let field = |name: &str| identity.lines().find_map(|line| line.strip_prefix(name).and_then(|it| it.strip_prefix(' '))).unwrap_or("").to_owned();
         let (name, version, checksum, git, files, features) =
             (field("name"), field("version"), field("checksum"), field("git"), field("files"), field("features"));
@@ -53,18 +61,21 @@ pub fn modules(
         // A path package's digest is computed here from the checkout as it is, never taken from
         // the identity: an edit to the macro crate reads as a missing module.
         let digest;
-        let (commit, path) = git.split_once(' ').unwrap_or(("", ""));
         let source = if !files.is_empty() {
-            let dir = package_dir(checkout, &name).expect("the path package in the checkout");
+            let dir = package_dir(checkout, &name)
+                .map_err(|e| RunError::new(alloc, format_args!("package {name}: {e}")))?;
             digest = package_files_digest_in(&dir, alloc)
                 .map_err(|e| RunError::new(alloc, format_args!("the path package's files: {e}")))?;
             Source::Path { files_sha256: digest.as_str() }
         } else if !git.is_empty() {
+            let (commit, path) = git.split_once(' ')
+                .ok_or_else(|| RunError::new(alloc, format_args!("invalid git identity in {}", dir.display())))?;
             Source::Git { commit, path }
         } else {
             Source::Registry { checksum: &checksum }
         };
-        let deps = locked.closure(&name, &version).expect("the macro crate's closure in the lock");
+        let deps = locked.closure(&name, &version)
+            .map_err(|e| RunError::new(alloc, format_args!("closure of {name} {version}: {e}")))?;
         let id = CrateId { name: &name, version: &version, source, deps: &deps, features: &features, compiler: "" };
         match read_module(store, &id) {
             // The identity of a record an older builder keyed otherwise now names another
@@ -81,64 +92,84 @@ pub fn modules(
 
 /// The folder of the package named `name` in the checkout: the one whose `Cargo.toml` says
 /// `name = "<name>"` in its `[package]`.
-pub fn package_dir(checkout: &Path, name: &str) -> Option<PathBuf> {
+pub fn package_dir(checkout: &Path, name: &str) -> io::Result<PathBuf> {
     let wanted = format!("name = {name:?}");
+    let mut visited = std::collections::HashSet::new();
     let mut stack = vec![checkout.to_owned()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
+        if !visited.insert(std::fs::canonicalize(&dir)?) {
+            continue;
+        }
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
             let path = entry.path();
+            let kind = std::fs::metadata(&path)?;
             let base = entry.file_name();
-            if path.is_dir() {
+            if kind.is_dir() {
                 if base != "target" && base != ".git" {
                     stack.push(path);
                 }
-            } else if base == "Cargo.toml"
-                && let Ok(text) = std::fs::read_to_string(&path)
-                && text.split("\n[").next().is_some_and(|package| package.lines().any(|line| line.trim() == wanted))
-            {
-                return Some(dir);
+            } else if kind.is_file() && base == "Cargo.toml" {
+                let text = std::fs::read_to_string(&path)?;
+                let mut package = false;
+                for line in text.lines().map(str::trim) {
+                    if line.starts_with('[') {
+                        package = line == "[package]";
+                    } else if package && line == wanted {
+                        return Ok(dir);
+                    }
+                }
             }
         }
     }
-    None
+    Err(io::Error::new(io::ErrorKind::NotFound, format!("package {name} under {}", checkout.display())))
 }
 
-/// Every `.rs` file under `root`, sorted, but in `target` and `.git`.
-pub fn sources(root: &Path) -> Vec<PathBuf> {
+/// Every `.rs` file under `root`, sorted, excluding `target` and `.git`.
+pub fn sources(root: &Path) -> io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    let mut stack = vec![root.to_owned()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
+    // Keep sibling aliases as distinct source paths, pruning only links back to ancestors.
+    let mut ancestors = Vec::new();
+    let mut stack = vec![(root.to_owned(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        ancestors.truncate(depth);
+        let canonical = std::fs::canonicalize(&dir)?;
+        if ancestors.contains(&canonical) {
+            continue;
+        }
+        ancestors.push(canonical);
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
             let path = entry.path();
+            let kind = std::fs::metadata(&path)?;
             let name = entry.file_name();
-            if path.is_dir() {
+            if kind.is_dir() {
                 if name != "target" && name != ".git" {
-                    stack.push(path);
+                    stack.push((path, ancestors.len()));
                 }
-            } else if path.extension().is_some_and(|it| it == "rs") {
+            } else if kind.is_file() && path.extension().is_some_and(|it| it == "rs") {
                 out.push(path);
             }
         }
     }
     out.sort();
-    out
+    Ok(out)
 }
 
 /// The package of `file`: its nearest manifest's folder, from the checkout's root, and the
 /// variables cargo gives its crate.
-pub fn package_of(root: &Path, file: &Path) -> Package {
+pub fn package_of(root: &Path, file: &Path) -> io::Result<Package> {
     let mut dir = file.parent();
     while let Some(at) = dir {
-        if at.join("Cargo.toml").exists() || at == root {
+        if at.join("Cargo.toml").try_exists()? || at == root {
             break;
         }
         dir = at.parent();
     }
     let dir = dir.unwrap_or(root);
-    let folder = dir.strip_prefix(root).unwrap_or(Path::new("")).to_string_lossy().into_owned();
-    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
+    let folder = dir.strip_prefix(root).map_err(io::Error::other)?
+        .to_str().ok_or_else(|| io::Error::other("non-UTF-8 package path"))?;
+    let manifest = std::fs::read_to_string(dir.join("Cargo.toml"))?;
     let name = manifest
         .lines()
         .find_map(|line| line.trim().strip_prefix("name").map(|it| it.trim().trim_start_matches('=').trim().trim_matches('"').to_owned()))
@@ -147,7 +178,8 @@ pub fn package_of(root: &Path, file: &Path) -> Package {
     // the path variable is the row's (src/sandbox/seen_env.rs).
     let files = Files::Member {
         workspace: root.to_path_buf(),
-        root: blaze_proc_macro::script_sandbox::ScriptRoot::member(&folder).unwrap_or_else(|e| panic!("{}: {e}", dir.display())),
+        root: blaze_proc_macro::script_sandbox::ScriptRoot::member(folder)
+            .map_err(|e| io::Error::other(format!("{}: {e}", dir.display())))?,
     };
     let mut env = vec![
         ("CARGO_MANIFEST_DIR".to_owned(), files.seen().to_string()),
@@ -156,7 +188,7 @@ pub fn package_of(root: &Path, file: &Path) -> Package {
     ];
     // The `[package]` keys cargo passes as `CARGO_PKG_*`, a `.workspace = true` one taken from
     // the root's `[workspace.package]`.
-    let root_manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap_or_default();
+    let root_manifest = std::fs::read_to_string(root.join("Cargo.toml"))?;
     let table = |text: &str, header: &str, key: &str| -> Option<String> {
         let body = text.split(&format!("\n{header}\n")).nth(1).or_else(|| text.strip_prefix(&format!("{header}\n")))?;
         let body = body.split("\n[").next()?;
@@ -187,6 +219,7 @@ pub fn package_of(root: &Path, file: &Path) -> Package {
         };
         env.push((var.to_owned(), value));
     }
-    let env = blaze_proc_macro::package_env::PackageEnv::set_only(env).unwrap_or_else(|e| panic!("the variables of `{folder}`: {e}"));
-    Package::new(files, env).unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+    let env = blaze_proc_macro::package_env::PackageEnv::set_only(env)
+        .map_err(|e| io::Error::other(format!("the variables of `{folder}`: {e}")))?;
+    Package::new(files, env).map_err(|e| io::Error::other(format!("{}: {e}", dir.display())))
 }

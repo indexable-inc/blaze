@@ -5,6 +5,7 @@
 //!
 //! `cargo run --release -p blaze-solve --features testing --example cost`
 
+#![forbid(unsafe_code)]
 #![feature(allocator_api)]
 
 use std::hint::black_box;
@@ -68,6 +69,10 @@ fn goals_per_sec(label: &str, w: &World, tys: &mut TestTys, env_clauses: &[Claus
         }
     }
     let dt = t0.elapsed().as_secs_f64();
+    if dt == 0.0 {
+        println!("{label}: elapsed time below clock resolution");
+        return;
+    }
     println!(
         "{label:<40} {:>12.0} goals/s  ({n} goals, {:.1} ms; frames {}, cache hits {}, fast path {})",
         n as f64 / dt,
@@ -78,7 +83,8 @@ fn goals_per_sec(label: &str, w: &World, tys: &mut TestTys, env_clauses: &[Claus
     );
 }
 
-fn fulfill<S: Strategy>(label: &str, n: u32, waves: u32, alloc: Alloc<'_>) -> u64 {
+fn fulfill<S: Strategy>(label: &str, n: u32, alloc: Alloc<'_>) -> u64 {
+    let waves = 100;
     let mut s = staggered(n, waves, |i| (i.wrapping_mul(2_654_435_761) >> 7) % waves).expect("load builds");
     let mut solver = Solver::new_in(alloc);
     let mut reads = OVec::new_in(alloc);
@@ -99,8 +105,8 @@ fn fulfill<S: Strategy>(label: &str, n: u32, waves: u32, alloc: Alloc<'_>) -> u6
     f.evaluations
 }
 
-fn prefilter_cost(len: usize, alloc: Alloc<'_>) {
-    let mut x: u64 = 0x9e37_79b9_7f4a_7c15 ^ len as u64;
+fn prefilter_cost(len: u32, alloc: Alloc<'_>) {
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15 ^ u64::from(len);
     let mut next = || {
         x ^= x << 13;
         x ^= x >> 7;
@@ -114,7 +120,7 @@ fn prefilter_cost(len: usize, alloc: Alloc<'_>) {
                 // A quarter wildcards, the rest over 16 heads: a realistic mix of blanket and
                 // concrete impls.
                 let r = next();
-                *b = if r % 4 == 0 { 0 } else { 1 + (r >> 8) as u8 % 16 };
+                *b = if r % 4 == 0 { 0 } else { 1 + (r.to_le_bytes()[1] & 15) };
             }
             fp
         })
@@ -125,7 +131,7 @@ fn prefilter_cost(len: usize, alloc: Alloc<'_>) {
     g[4] = 7;
     let mut cols = OVec::new_in(alloc);
     let stride = prefilter::columns_of(&fps, &mut cols);
-    let c = Columns { bytes: &cols, stride, len: len as u32 };
+    let c = Columns { bytes: &cols, stride, len };
     let iters = (4_000_000 / len.max(1)).max(1000);
     let mut out = OVec::new_in(alloc);
     let time = |f: &dyn Fn(&mut OVec<u32, Alloc<'_>>), out: &mut OVec<u32, Alloc<'_>>| {
@@ -134,12 +140,16 @@ fn prefilter_cost(len: usize, alloc: Alloc<'_>) {
             out.clear();
             f(black_box(out));
         }
-        t0.elapsed().as_secs_f64() * 1e9 / iters as f64
+        t0.elapsed().as_secs_f64() * 1e9 / f64::from(iters)
     };
     let s = time(&|o| prefilter::filter_scalar(black_box(&g), c, o), &mut out);
     let survivors = out.len();
     let v = time(&|o| prefilter::filter(black_box(&g), c, o), &mut out);
     assert_eq!(out.len(), survivors, "the vector form keeps what the scalar one keeps");
+    if v == 0.0 {
+        println!("prefilter bucket {len}: SIMD time below clock resolution");
+        return;
+    }
     println!(
         "prefilter bucket {len:>5}: scalar {s:>9.1} ns, simd {v:>9.1} ns, {:>5.1}x  ({survivors} survive)",
         s / v
@@ -149,12 +159,16 @@ fn prefilter_cost(len: usize, alloc: Alloc<'_>) {
 fn main() {
     // An entry that takes no grant yet (a plain `fn main`): the run's memory is one frame
     // taken from the OS here and handed down.
-    let frame = blaze_mem::Frame::with_reserve(1 << 36, blaze_mem::Tag::Solver).expect("the entry's frame");
+    let Some(reserve) = 1usize.checked_shl(36) else {
+        eprintln!("the solver benchmark requires a 64 GiB address range");
+        std::process::exit(1);
+    };
+    let frame = blaze_mem::Frame::with_reserve(reserve, blaze_mem::Tag::Solver).expect("the entry's frame");
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
     let w = world();
     let mut tys = TestTys::new();
-    // Ground: `Vec^d<u32>: Clone` for 200 depths; each needs d+1 impl steps cold.
+    // Ground: 200 goals cycling through eight depths, each needing d+1 impl steps cold.
     let ground: Vec<Pred> = (0..200).map(|d| { let t = nested(&mut tys, d % 8); clone_goal(&mut tys, t) }).collect();
     goals_per_sec("ground, cold (fresh solver per goal)", &w, &mut tys, &[], &ground, true, alloc);
     goals_per_sec("ground, warm (canonical cache)", &w, &mut tys, &[], &ground, false, alloc);
@@ -176,9 +190,13 @@ fn main() {
     goals_per_sec("generic, warm (canonical cache)", &w, &mut tys, &env, &generic, false, alloc);
 
     println!();
-    let a = fulfill::<Wake>("fulfill 10000, 100 waves, wake lists", 10_000, 100, alloc);
-    let b = fulfill::<Rescan>("fulfill 10000, 100 waves, rescan", 10_000, 100, alloc);
-    println!("rescan / wake evaluations: {:.1}x", b as f64 / a as f64);
+    let a = fulfill::<Wake>("fulfill 10000, 100 waves, wake lists", 10_000, alloc);
+    let b = fulfill::<Rescan>("fulfill 10000, 100 waves, rescan", 10_000, alloc);
+    if a == 0 {
+        println!("rescan / wake evaluations: undefined (no wake evaluations)");
+    } else {
+        println!("rescan / wake evaluations: {:.1}x", b as f64 / a as f64);
+    }
 
     println!();
     for len in [8, 64, 1024] {

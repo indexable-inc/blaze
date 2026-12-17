@@ -21,7 +21,7 @@
 //! `ContentId`'s shape, not `ContentId`: blaze-ids depends on this crate, so as a
 //! dev-dependency it would bring a second copy whose `PlainKey` is another trait.
 
-#![feature(allocator_api, min_specialization)]
+#![feature(min_specialization)]
 #![expect(clippy::print_stdout, reason = "an example prints its measurements")]
 
 use core::hash::BuildHasher;
@@ -38,8 +38,8 @@ use blaze_own::{Alloc, Heap, Vec};
 #[repr(transparent)]
 struct Digest([u8; 32]);
 
-// SAFETY: a transparent wrapper of a plain array with derived `Eq`; lifetime-free, as a
-// specialization trait's impl must be.
+// SAFETY: transparent [u8; 32] has no padding, pointers or lifetimes. All bytes
+// are initialized, and derived Eq and Hash use exactly those bytes.
 unsafe impl PlainKey for Digest {
     const UNIFORM: bool = true;
 }
@@ -106,16 +106,22 @@ fn shuffled<'a, T: Copy>(items: &[T], alloc: Alloc<'a>) -> Vec<T, Alloc<'a>> {
     let mut out = Vec::with_capacity_in(n, alloc);
     // Odd and not a multiple of five, so a unit modulo every size here (powers of ten): the
     // walk is a permutation.
-    let step = 0x9e37_79b9usize;
-    for at in 0..n {
-        out.push(items[at.wrapping_mul(step) % n]);
+    if n == 0 {
+        return out;
+    }
+    let step = 0x9e37_79b9usize % n;
+    let mut at = 0;
+    for _ in 0..n {
+        out.push(items[at]);
+        at = if at >= n - step { at - (n - step) } else { at + step };
     }
     out
 }
 
 /// ns a call of `look` over `keys`, best of five passes of about 2^22 calls.
 fn ns_each<T>(keys: &[T], mut look: impl FnMut(&T) -> bool) -> f64 {
-    let passes = ((1usize << 22) / keys.len().max(1)).max(1);
+    assert!(!keys.is_empty(), "a lookup pass needs keys");
+    let passes = ((1usize << 22) / keys.len()).max(1);
     let mut best = f64::MAX;
     for _ in 0..5 {
         let start = Instant::now();

@@ -12,7 +12,7 @@
 //! [--sample FILE SECS]`: with `--sample` the named macros' calls are expanded for SECS seconds
 //! while macOS `sample` writes this process's call tree to FILE.
 
-#![feature(allocator_api)]
+#![forbid(unsafe_code)]
 
 #[path = "rules_compare/compare.rs"]
 mod compare;
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use blaze_expand::{
-    Call, CallSite, Ctx, DefAt, DefSite, Edition, ExpandCx, Expanded, Export, HostAsk, HostError,
+    Call, CallSite, DefAt, DefSite, Edition, ExpandCx, Expanded, Export, HostAsk, HostError,
     HostWhy, IncludeAs, Included, LocalInner, MacroDefinition, NestedKind, Place, PlaceOf,
     Prepared, ProcCall, Produced, TokenKind, TokenStream, call_key, expand_prepared, find_calls,
     lex, prepare,
@@ -82,7 +82,7 @@ const DEPTH: u32 = 256;
 const MAX_PAIRS: usize = 600_000;
 
 fn site() -> CallSite {
-    CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: Ctx::root(Edition::E2021) }
+    CallSite::root(Edition::E2021)
 }
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -130,8 +130,14 @@ fn main() {
             "--reps" => reps = args.next().and_then(|it| it.parse().ok()).unwrap_or(reps),
             "--oracle" => blaze_expand::rules_oracle(true),
             "--sample" => {
-                let file = args.next().expect("--sample FILE SECS");
-                let secs = args.next().and_then(|it| it.parse().ok()).expect("--sample FILE SECS");
+                let (Some(file), Some(seconds)) = (args.next(), args.next()) else {
+                    eprintln!("expected --sample FILE SECS");
+                    std::process::exit(2);
+                };
+                let Ok(secs) = seconds.parse::<u64>() else {
+                    eprintln!("invalid --sample duration: {seconds}");
+                    std::process::exit(2);
+                };
                 sample = Some((file, secs));
             }
             _ => folder = Some(PathBuf::from(arg)),
@@ -178,7 +184,7 @@ fn main() {
                     let Some(name) = last_ident(stream, call.path.start, call.path.end) else { continue };
                     calls.push(CallAt { name, input: leak(input), depth: 0 });
                 }
-                _ => {}
+                NestedKind::Macro2 => {}
             }
         }
     }
@@ -237,7 +243,7 @@ fn main() {
                     queue.push_back(CallAt { name, input: leak(input), depth: call.depth + 1 });
                 }
             }
-            Ok(_) => {}
+            Ok(Expanded::NeedsExpanded(_)) => {}
         }
     }
     println!(
@@ -251,11 +257,22 @@ fn main() {
     );
 
     // The macros measured: the ones named, else the eight with the most input.
-    let mut chosen: Vec<usize> = match names.is_empty() {
-        false => names
-            .iter()
-            .map(|name| *by_name.get(name.as_str()).unwrap_or_else(|| panic!("no `macro_rules! {name}` in the folder")))
-            .collect(),
+    let chosen: Vec<usize> = match names.is_empty() {
+        false => {
+            let mut selected = Vec::new();
+            for name in &names {
+                let Some(&idx) = by_name.get(name.as_str()) else {
+                    eprintln!("no `macro_rules! {name}` in the folder");
+                    std::process::exit(2);
+                };
+                if rows[idx].calls.is_empty() {
+                    eprintln!("no calls of `{name}!` to measure");
+                } else if !selected.contains(&idx) {
+                    selected.push(idx);
+                }
+            }
+            selected
+        }
         true => {
             let mut all: Vec<usize> = (0..defs.len()).filter(|&idx| !rows[idx].calls.is_empty()).collect();
             all.sort_by_key(|&idx| (core::cmp::Reverse(rows[idx].input), idx));
@@ -263,7 +280,6 @@ fn main() {
             all
         }
     };
-    chosen.dedup();
     let once = |list: &[(usize, &'static TokenStream<'static>)]| {
         for &(idx, input) in list {
             let call = Call::fn_like(input, site());
@@ -272,6 +288,14 @@ fn main() {
         }
     };
     if let Some((file, secs)) = &sample {
+        if chosen.is_empty() {
+            eprintln!("rules_libc: no calls to sample");
+            std::process::exit(2);
+        }
+        let Some(duration) = secs.checked_add(2).map(Duration::from_secs) else {
+            eprintln!("--sample duration too long: {secs}");
+            std::process::exit(2);
+        };
         // For the sampling profiler: the chosen macros' expansions alone, for `secs` seconds.
         let pid = std::process::id().to_string();
         let mut child = std::process::Command::new("/usr/bin/sample")
@@ -280,9 +304,9 @@ fn main() {
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("`sample` starts");
-        let until = Instant::now() + Duration::from_secs(*secs + 2);
+        let start = Instant::now();
         let mut rounds = 0u64;
-        while Instant::now() < until {
+        while start.elapsed() < duration {
             for &idx in &chosen {
                 once(&rows[idx].calls);
             }

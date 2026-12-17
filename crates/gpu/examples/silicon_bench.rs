@@ -21,9 +21,9 @@
 
 use blaze_gpu_emit::gpu::{ComputeGraph, ComputeOp, NumericPolicy, ScalarTy, Shape};
 use blaze_gpu_emit::{
-    ANE_FP16_BYTES, AneTensorAbi, ComputePtxOpts, DeviceCostModel, Msl41ElemMode, MslTarget,
-    NpuCostModel, Placement, PlacementGoal, ane_input_abi, ane_output_abi, ane_tensor_abi_for,
-    check_npu_eligible, choose_placement_3way, cost_model_from_profile, emit_ane_mil,
+    ANE_FP16_BYTES, ANE_IOSURFACE_ROW_ALIGN, AneTensorAbi, ComputePtxOpts, DeviceCostModel,
+    Msl41ElemMode, MslTarget, NpuCostModel, Placement, PlacementGoal, ane_input_abi, ane_output_abi,
+    ane_tensor_abi_for, check_npu_eligible, choose_placement_3way, cost_model_from_profile, emit_ane_mil,
     emit_compute_msl, emit_compute_msl_for_target, emit_compute_ptx, msl_dispatch_grid,
     msl_dispatch_grid_for_target, optimize_graph,
 };
@@ -40,6 +40,7 @@ use blaze_silicon::ane::{
 use blaze_silicon::fp16::{f16_to_f32, f32_to_f16};
 use blaze_silicon::metal::MetalDevice;
 use blaze_silicon::probe_live::{LiveMetalProbeReport, probe_metal_gpu};
+use gpu::Pod as _;
 use gpu::layout::{
     LayoutConstraintKind, LayoutEdgeKind, LayoutGraph, LayoutNode, SpaceKind, infer_tile_layouts,
 };
@@ -122,6 +123,21 @@ struct TheoreticalFloorRow {
     max_err_str: String,
 }
 
+/// Check the largest host representation (FP32) before allocating or indexing a tensor.
+fn check_tensor_size(batch: u32, rows: u32, cols: u32) -> Result<(), String> {
+    let elems = u128::from(batch) * u128::from(rows) * u128::from(cols);
+    if elems == 0 || elems * 4 > isize::MAX as u128 {
+        return Err(format!("invalid tensor dimensions [{batch}, {rows}, {cols}]"));
+    }
+    Ok(())
+}
+
+fn check_matmul_size(batch: u32, m: u32, n: u32, k: u32) -> Result<(), String> {
+    check_tensor_size(batch, m, k)?;
+    check_tensor_size(batch, k, n)?;
+    check_tensor_size(batch, m, n)
+}
+
 /// Deterministic SplitMix64 `f32` matrix in `[-scale, +scale]` (no ambient RNG).
 fn deterministic_matrix(len: usize, mut seed: u64, scale: f32) -> Vec<f32> {
     let mut out = Vec::with_capacity(len);
@@ -202,8 +218,8 @@ fn max_abs_err_sampled_rows(
     }
     let mut worst = 0.0_f32;
     for (row, expected) in expected_rows {
-        let start = row * cols;
-        let end = start + cols;
+        let start = row.checked_mul(cols).ok_or("sampled row offset overflow")?;
+        let end = start.checked_add(cols).ok_or("sampled row end overflow")?;
         if end > actual.len() || expected.len() != cols {
             return Err(format!(
                 "sampled row {row} out of bounds (actual len={}, cols={cols}, expected len={})",
@@ -236,8 +252,8 @@ fn max_abs_err_f16_sampled_rows(
     }
     let mut worst = 0.0_f32;
     for (row, expected) in expected_rows {
-        let start = row * cols;
-        let end = start + cols;
+        let start = row.checked_mul(cols).ok_or("sampled row offset overflow")?;
+        let end = start.checked_add(cols).ok_or("sampled row end overflow")?;
         if end > actual_f16.len() || expected.len() != cols {
             return Err(format!(
                 "sampled fp16 row {row} out of bounds (actual len={}, cols={cols}, expected len={})",
@@ -263,8 +279,8 @@ fn max_abs_err_i32_sampled_rows(
 ) -> Result<u64, String> {
     let mut worst = 0u64;
     for (row, expected) in expected_rows {
-        let start = row * cols;
-        let end = start + cols;
+        let start = row.checked_mul(cols).ok_or("sampled row offset overflow")?;
+        let end = start.checked_add(cols).ok_or("sampled row end overflow")?;
         if end > actual.len() || expected.len() != cols {
             return Err(format!(
                 "sampled i32 row {row} out of bounds (actual len={}, cols={cols}, expected len={})",
@@ -353,27 +369,16 @@ fn cpu_attention_row_f32(
     out_row
 }
 
-fn median_u64(samples: &mut [u64]) -> u64 {
+fn best_and_median_u64(samples: &mut [u64]) -> Result<(u64, u64), String> {
     samples.sort_unstable();
+    let best = *samples.first().ok_or("no timing samples")?;
     let mid = samples.len() / 2;
-    if samples.len().is_multiple_of(2) && mid > 0 {
-        (samples[mid - 1] / 2) + (samples[mid] / 2)
+    let median = if samples.len().is_multiple_of(2) {
+        samples[mid - 1].midpoint(samples[mid])
     } else {
         samples[mid]
-    }
-}
-
-fn best_and_median_u64(samples: &mut [u64]) -> (u64, u64) {
-    samples.sort_unstable();
-    let best = samples.first().copied().unwrap_or(1).max(1);
-    let mid = samples.len() / 2;
-    let median = if samples.len().is_multiple_of(2) && mid > 0 {
-        (samples[mid - 1] / 2) + (samples[mid] / 2)
-    } else {
-        samples[mid]
-    }
-    .max(1);
-    (best, median)
+    };
+    Ok((best.max(1), median.max(1)))
 }
 
 fn pct_of_floor(achieved: f64, floor: f64) -> f64 {
@@ -392,8 +397,8 @@ fn flash_attn_physical_floor_tflops(
 ) -> f64 {
     // Total GEMM FLOPs = 4 * B * S^2 * D; total softmax exp2 ops = B * S^2.
     // Physical lower-bound time = t_gemm + t_sfu_exp2.
-    let flops = (4 * batch * seq_len * seq_len * head_dim) as f64;
-    let exp2_ops = (batch * seq_len * seq_len) as f64;
+    let exp2_ops = batch as f64 * seq_len as f64 * seq_len as f64;
+    let flops = 4.0 * exp2_ops * head_dim as f64;
     let t_gemm = flops / (gemm_tflops.max(1e-6) * 1e12);
     let t_exp2 = exp2_ops / (sfu_gexp2_per_sec.max(1e-6) * 1e9);
     flops / ((t_gemm + t_exp2) * 1e12)
@@ -471,31 +476,43 @@ fn cpu_attention_f32(
 fn synthesize_metal_schedules(
     spec: ProblemSpec,
     profile: &HardwareProfile,
-    max_threads_per_tg: u32,
+    max_threads_per_tg: u64,
     max_tg_mem_bytes: u64,
     flash_attn_dims: Option<(u32, u32)>,
 ) -> Result<(SynthesizedSchedule, SynthesizedSchedule), String> {
     let optimal = synthesize_schedule(spec, profile)
         .map_err(|e| format!("synthesize_schedule failed: {e}"))?;
 
-    let arena = Inline::<262_144>::new();
-    let erased = Erased::new(&arena);
+    // synth::enumerate_verified ranks every tile before truncation. Bound M/N/K
+    // choices, stages, DMA modes and consumer/producer warp counts respectively.
+    // Inline grows the newest vector in place. Keep its backing bytes off the stack.
+    const TOP_K: usize = 2048;
+    const RANKED: usize = (8usize * 8 * 6 * 4 * 2 * 4 * 3).next_power_of_two();
+    const BYTES: usize = RANKED * core::mem::size_of::<(u128, SynthesizedSchedule)>()
+        + TOP_K * core::mem::size_of::<SynthesizedSchedule>()
+        + core::mem::align_of::<(u128, SynthesizedSchedule)>();
+    static SCRATCH: std::sync::Mutex<Inline<BYTES>> = std::sync::Mutex::new(Inline::new());
+    let mut arena = SCRATCH.lock().map_err(|_| "schedule scratch lock poisoned")?;
+    arena.reset();
+    let erased = Erased::new(&*arena);
     let alloc = erased.handle();
-    let top = with alloc = alloc { synthesize_top_k_schedules(spec, profile, 2048) }
+    let top = with alloc = alloc { synthesize_top_k_schedules(spec, profile, TOP_K) }
         .map_err(|e| format!("synthesize_top_k_schedules failed: {e}"))?;
 
     let dispatch_sched = if let Some((seq_len, head_dim)) = flash_attn_dims {
-        let row_bytes = head_dim * 4;
+        let row_bytes = u64::from(head_dim) * 4;
         let src_bit = if row_bytes > 128 {
-            31 - row_bytes.leading_zeros()
+            row_bytes.ilog2()
         } else {
             7
         };
-        let fits_fa = |s: &SynthesizedSchedule, thread_cap: u32| -> bool {
+        let fits_fa = |s: &SynthesizedSchedule, thread_cap: u64| -> bool {
             let eff_tk = s.tile_k.min(seq_len.max(1));
-            let smem_bytes = 2 * u64::from(eff_tk) * u64::from(head_dim) * 4;
+            let smem_bytes = 8 * u128::from(eff_tk) * u128::from(head_dim);
             let swizzle_ok = u32::from(s.swizzle_shift) + u32::from(s.swizzle_bits) <= src_bit;
-            s.tile_m <= thread_cap && smem_bytes <= max_tg_mem_bytes && swizzle_ok
+            u64::from(s.tile_m) <= thread_cap
+                && smem_bytes <= u128::from(max_tg_mem_bytes)
+                && swizzle_ok
         };
         top.iter()
             .copied()
@@ -506,12 +523,10 @@ fn synthesize_metal_schedules(
                     .find(|s| fits_fa(s, max_threads_per_tg.min(256)))
             })
     } else {
-        let fits_mm = |s: &SynthesizedSchedule, thread_cap: u32| -> bool {
-            let threads = s.tile_m.saturating_mul(s.tile_n);
-            let smem_bytes = (u64::from(s.tile_m) * u64::from(s.tile_k)
-                + u64::from(s.tile_k) * u64::from(s.tile_n))
-                * 4;
-            threads > 0 && threads <= thread_cap && smem_bytes <= max_tg_mem_bytes
+        let fits_mm = |s: &SynthesizedSchedule, thread_cap: u64| -> bool {
+            let threads = u64::from(s.tile_m) * u64::from(s.tile_n);
+            let smem_bytes = 4 * u128::from(s.tile_k) * (u128::from(s.tile_m) + u128::from(s.tile_n));
+            threads > 0 && threads <= thread_cap && smem_bytes <= u128::from(max_tg_mem_bytes)
         };
         top.iter()
             .copied()
@@ -545,8 +560,8 @@ fn run_agx_archive_benchmark(
     let (m, n, k) = (512u32, 512u32, 512u32);
     let kernel_name = "air_matmul_512x512_agx_cache";
     let info = metal.info();
-    let max_threads_per_tg = info.max_threads_per_threadgroup as u32;
-    let max_tg_mem_bytes = info.max_threadgroup_memory_bytes as u64;
+    let max_threads_per_tg = info.max_threads_per_threadgroup;
+    let max_tg_mem_bytes = info.max_threadgroup_memory_bytes;
 
     let arena = Inline::<65_536>::new();
     let erased = Erased::new(&arena);
@@ -620,6 +635,18 @@ impl AneTensorSurface {
     fn new(abi: AneTensorAbi) -> Result<Self, String> {
         let total_bytes = usize::try_from(abi.total_bytes)
             .map_err(|_| "ANE IOSurface byte count exceeds the host address space")?;
+        let cols = abi.w as usize;
+        let stride_bytes = abi.row_stride_bytes as usize;
+        if cols == 0
+            || abi.elem_count == 0
+            || !abi.elem_count.is_multiple_of(cols)
+            || !abi.row_stride_bytes.is_multiple_of(ANE_IOSURFACE_ROW_ALIGN)
+            || abi.row_stride_bytes / ANE_FP16_BYTES < abi.w
+            || (abi.elem_count / cols).checked_mul(stride_bytes) != Some(total_bytes)
+            || total_bytes > (isize::MAX as usize) / 2
+        {
+            return Err(format!("invalid ANE FP16 surface layout: {abi:?}"));
+        }
         let buffer = IoSurfaceBuf::new_bytes(total_bytes).map_err(|err| err.to_string())?;
         Ok(Self { abi, buffer })
     }
@@ -667,11 +694,12 @@ fn run_matmul_benchmark(
     n: u32,
     k: u32,
 ) -> Result<BenchmarkRow, String> {
+    check_matmul_size(1, m, n, k)?;
     let workload = format!("MatMul {m}x{n}x{k}");
     let kernel_name = format!("air_matmul_{m}x{n}");
     let info = metal.info();
-    let max_threads_per_tg = info.max_threads_per_threadgroup as u32;
-    let max_tg_mem_bytes = info.max_threadgroup_memory_bytes as u64;
+    let max_threads_per_tg = info.max_threads_per_threadgroup;
+    let max_tg_mem_bytes = info.max_threadgroup_memory_bytes;
 
     // 1. Build Stage A AIR graph (FP16 tensor storage + FLASH_F32 numeric contract -> dual MSL + MIL).
     let arena = Inline::<65_536>::new();
@@ -782,10 +810,11 @@ fn run_matmul_benchmark(
         for slot in &mut cpu_ns_samples {
             let t0 = Instant::now();
             let tmp = cpu_matmul_f32(&a_data, &b_data, mu, nu, ku);
-            *slot = t0.elapsed().as_nanos() as u64;
+            *slot = u64::try_from(t0.elapsed().as_nanos())
+                .map_err(|_| "CPU timing exceeds u64 nanoseconds")?;
             core::hint::black_box(&tmp);
         }
-        let cpu_med_ns = median_u64(&mut cpu_ns_samples).max(1);
+        let cpu_med_ns = best_and_median_u64(&mut cpu_ns_samples)?.1;
         let cpu_ms = cpu_med_ns as f64 / 1e6;
         let cpu_gflops = flops / cpu_med_ns as f64;
         (Some(cpu_out), None, Some((cpu_ms, cpu_gflops)))
@@ -799,22 +828,22 @@ fn run_matmul_benchmark(
     let mut a_buf = metal
         .new_buffer_shared(a_data.len() * core::mem::size_of::<f32>())
         .map_err(|e| format!("{workload}: Metal a_buf alloc failed: {e}"))?;
-    a_buf.as_mut_slice::<f32>().copy_from_slice(&a_data);
+    a_buf.try_as_mut_slice::<f32>()
+        .map_err(|e| format!("{workload}: map a_buf: {e}"))?
+        .copy_from_slice(&a_data);
 
     let mut b_buf = metal
         .new_buffer_shared(b_data.len() * core::mem::size_of::<f32>())
         .map_err(|e| format!("{workload}: Metal b_buf alloc failed: {e}"))?;
-    b_buf.as_mut_slice::<f32>().copy_from_slice(&b_data);
+    b_buf.try_as_mut_slice::<f32>()
+        .map_err(|e| format!("{workload}: map b_buf: {e}"))?
+        .copy_from_slice(&b_data);
 
-    let mut c_buf = metal
+    let c_buf = metal
         .new_buffer_shared(mu * nu * core::mem::size_of::<f32>())
         .map_err(|e| format!("{workload}: Metal c_buf alloc failed: {e}"))?;
-    c_buf.as_mut_slice::<f32>().fill(0.0);
 
-    let mut root_buf = metal
-        .new_buffer_shared(core::mem::size_of::<AirMatMulRoot>())
-        .map_err(|e| format!("{workload}: Metal root_buf alloc failed: {e}"))?;
-    root_buf.as_mut_slice::<AirMatMulRoot>()[0] = AirMatMulRoot {
+    let root = AirMatMulRoot {
         in0: a_buf.gpu_address(),
         in1: b_buf.gpu_address(),
         out0: c_buf.gpu_address(),
@@ -823,6 +852,9 @@ fn run_matmul_benchmark(
         dim2: k,
         _pad: 0,
     };
+    let root_buf = metal
+        .new_buffer_from_bytes(root.as_bytes())
+        .map_err(|e| format!("{workload}: Metal root upload failed: {e}"))?;
 
     let resident = [&a_buf, &b_buf, &c_buf];
     let (threadgroups, threads_per_tg) = msl_dispatch_grid(&graph, Some(&dispatch_sched));
@@ -839,15 +871,18 @@ fn run_matmul_benchmark(
             .map_err(|e| format!("{workload}: Metal timed dispatch {i} failed: {e}"))?;
         *slot = timing.gpu_elapsed_ns;
     }
-    let gpu_med_ns = median_u64(&mut gpu_ns_samples).max(1);
+    let gpu_med_ns = best_and_median_u64(&mut gpu_ns_samples)?.1;
     let gpu_ms = gpu_med_ns as f64 / 1e6;
     let gpu_tflops = flops / (gpu_med_ns as f64 * 1e3);
 
-    let gpu_out = c_buf.as_slice::<f32>();
+    let gpu_out = c_buf
+        .try_as_slice::<f32>()
+        .map_err(|e| format!("{workload}: map c_buf: {e}"))?;
     let gpu_max_err = if let Some(expected) = cpu_out_full.as_deref() {
         max_abs_err(gpu_out, expected)?
     } else {
-        max_abs_err_sampled_rows(gpu_out, cpu_out_sampled.as_deref().unwrap_or(&[]), nu)?
+        let rows = cpu_out_sampled.as_deref().ok_or("missing CPU reference rows")?;
+        max_abs_err_sampled_rows(gpu_out, rows, nu)?
     };
     if gpu_max_err >= 1e-3 {
         return Err(format!(
@@ -887,7 +922,7 @@ fn run_matmul_benchmark(
             .map_err(|e| format!("{workload}: ANE timed evaluate {i} failed: {e}"))?;
         *slot = timing.elapsed_ns;
     }
-    let ane_med_ns = median_u64(&mut ane_ns_samples).max(1);
+    let ane_med_ns = best_and_median_u64(&mut ane_ns_samples)?.1;
     let ane_ms = ane_med_ns as f64 / 1e6;
     let ane_tflops = flops / (ane_med_ns as f64 * 1e3);
 
@@ -898,7 +933,8 @@ fn run_matmul_benchmark(
     let ane_max_err = if let Some(expected) = cpu_out_full.as_deref() {
         max_abs_err(&ane_out, expected)?
     } else {
-        max_abs_err_sampled_rows(&ane_out, cpu_out_sampled.as_deref().unwrap_or(&[]), nu)?
+        let rows = cpu_out_sampled.as_deref().ok_or("missing CPU reference rows")?;
+        max_abs_err_sampled_rows(&ane_out, rows, nu)?
     };
     if ane_max_err >= 5e-2 {
         return Err(format!(
@@ -930,12 +966,13 @@ fn run_flash_attention_benchmark(
     seq_len: u32,
     head_dim: u32,
 ) -> Result<BenchmarkRow, String> {
+    check_tensor_size(1, seq_len, head_dim)?;
     let workload = format!("FlashAttn S={seq_len} D={head_dim}");
     let kernel_name = format!("air_flash_attn_s{seq_len}_d{head_dim}");
     let scale = 1.0_f32 / (head_dim as f32).sqrt();
     let info = metal.info();
-    let max_threads_per_tg = info.max_threads_per_threadgroup as u32;
-    let max_tg_mem_bytes = info.max_threadgroup_memory_bytes as u64;
+    let max_threads_per_tg = info.max_threads_per_threadgroup;
+    let max_tg_mem_bytes = info.max_threadgroup_memory_bytes;
 
     // 1. Build unfused `MatMul(Q, K^T) -> Scale(1/sqrt(D)) -> Softmax -> MatMul(P, V)` Stage A graph
     //    and fuse via `optimize_graph` e-graph pass!
@@ -965,8 +1002,11 @@ fn run_flash_attention_benchmark(
             stats.flash_attention_fused
         ));
     }
-    let out_node =
-        graph.node(graph.outputs()[0]).ok_or_else(|| format!("{workload}: missing output node"))?;
+    let out_node = graph
+        .outputs()
+        .first()
+        .and_then(|&id| graph.node(id))
+        .ok_or_else(|| format!("{workload}: missing output node"))?;
     if !matches!(out_node.op, ComputeOp::FusedFlashAttention { .. }) {
         return Err(format!(
             "{workload}: expected fused output op to be FusedFlashAttention, got {:?}",
@@ -1079,10 +1119,11 @@ fn run_flash_attention_benchmark(
         for slot in &mut cpu_ns_samples {
             let t0 = Instant::now();
             let tmp = cpu_attention_f32(&q_data, &k_data, &v_data, su, du, scale);
-            *slot = t0.elapsed().as_nanos() as u64;
+            *slot = u64::try_from(t0.elapsed().as_nanos())
+                .map_err(|_| "CPU timing exceeds u64 nanoseconds")?;
             core::hint::black_box(&tmp);
         }
-        let cpu_med_ns = median_u64(&mut cpu_ns_samples).max(1);
+        let cpu_med_ns = best_and_median_u64(&mut cpu_ns_samples)?.1;
         let cpu_ms = cpu_med_ns as f64 / 1e6;
         let cpu_gflops = flops / cpu_med_ns as f64;
         (Some(cpu_out), None, Some((cpu_ms, cpu_gflops)))
@@ -1096,27 +1137,29 @@ fn run_flash_attention_benchmark(
     let mut q_buf = metal
         .new_buffer_shared(q_data.len() * core::mem::size_of::<f32>())
         .map_err(|e| format!("{workload}: Metal q_buf alloc failed: {e}"))?;
-    q_buf.as_mut_slice::<f32>().copy_from_slice(&q_data);
+    q_buf.try_as_mut_slice::<f32>()
+        .map_err(|e| format!("{workload}: map q_buf: {e}"))?
+        .copy_from_slice(&q_data);
 
     let mut k_buf = metal
         .new_buffer_shared(k_data.len() * core::mem::size_of::<f32>())
         .map_err(|e| format!("{workload}: Metal k_buf alloc failed: {e}"))?;
-    k_buf.as_mut_slice::<f32>().copy_from_slice(&k_data);
+    k_buf.try_as_mut_slice::<f32>()
+        .map_err(|e| format!("{workload}: map k_buf: {e}"))?
+        .copy_from_slice(&k_data);
 
     let mut v_buf = metal
         .new_buffer_shared(v_data.len() * core::mem::size_of::<f32>())
         .map_err(|e| format!("{workload}: Metal v_buf alloc failed: {e}"))?;
-    v_buf.as_mut_slice::<f32>().copy_from_slice(&v_data);
+    v_buf.try_as_mut_slice::<f32>()
+        .map_err(|e| format!("{workload}: map v_buf: {e}"))?
+        .copy_from_slice(&v_data);
 
-    let mut out_buf = metal
+    let out_buf = metal
         .new_buffer_shared(su * du * core::mem::size_of::<f32>())
         .map_err(|e| format!("{workload}: Metal out_buf alloc failed: {e}"))?;
-    out_buf.as_mut_slice::<f32>().fill(0.0);
 
-    let mut root_buf = metal
-        .new_buffer_shared(core::mem::size_of::<AirFlashAttnRoot>())
-        .map_err(|e| format!("{workload}: Metal root_buf alloc failed: {e}"))?;
-    root_buf.as_mut_slice::<AirFlashAttnRoot>()[0] = AirFlashAttnRoot {
+    let root = AirFlashAttnRoot {
         in0: q_buf.gpu_address(),
         in1: k_buf.gpu_address(),
         in2: v_buf.gpu_address(),
@@ -1126,6 +1169,9 @@ fn run_flash_attention_benchmark(
         dim2: 0,
         _pad: 0,
     };
+    let root_buf = metal
+        .new_buffer_from_bytes(root.as_bytes())
+        .map_err(|e| format!("{workload}: Metal root upload failed: {e}"))?;
 
     let resident = [&q_buf, &k_buf, &v_buf, &out_buf];
     let (threadgroups, threads_per_tg) = msl_dispatch_grid(&graph, Some(&dispatch_sched));
@@ -1142,15 +1188,18 @@ fn run_flash_attention_benchmark(
             .map_err(|e| format!("{workload}: Metal timed dispatch {i} failed: {e}"))?;
         *slot = timing.gpu_elapsed_ns;
     }
-    let gpu_med_ns = median_u64(&mut gpu_ns_samples).max(1);
+    let gpu_med_ns = best_and_median_u64(&mut gpu_ns_samples)?.1;
     let gpu_ms = gpu_med_ns as f64 / 1e6;
     let gpu_tflops = flops / (gpu_med_ns as f64 * 1e3);
 
-    let gpu_out = out_buf.as_slice::<f32>();
+    let gpu_out = out_buf
+        .try_as_slice::<f32>()
+        .map_err(|e| format!("{workload}: map out_buf: {e}"))?;
     let gpu_max_err = if let Some(expected) = cpu_out_full.as_deref() {
         max_abs_err(gpu_out, expected)?
     } else {
-        max_abs_err_sampled_rows(gpu_out, cpu_out_sampled.as_deref().unwrap_or(&[]), du)?
+        let rows = cpu_out_sampled.as_deref().ok_or("missing CPU reference rows")?;
+        max_abs_err_sampled_rows(gpu_out, rows, du)?
     };
     if gpu_max_err >= 1e-3 {
         return Err(format!(
@@ -1196,7 +1245,7 @@ fn run_flash_attention_benchmark(
             .map_err(|e| format!("{workload}: ANE timed evaluate {i} failed: {e}"))?;
         *slot = timing.elapsed_ns;
     }
-    let ane_med_ns = median_u64(&mut ane_ns_samples).max(1);
+    let ane_med_ns = best_and_median_u64(&mut ane_ns_samples)?.1;
     let ane_ms = ane_med_ns as f64 / 1e6;
     let ane_tflops = flops / (ane_med_ns as f64 * 1e3);
 
@@ -1207,7 +1256,8 @@ fn run_flash_attention_benchmark(
     let ane_max_err = if let Some(expected) = cpu_out_full.as_deref() {
         max_abs_err(&ane_out, expected)?
     } else {
-        max_abs_err_sampled_rows(&ane_out, cpu_out_sampled.as_deref().unwrap_or(&[]), du)?
+        let rows = cpu_out_sampled.as_deref().ok_or("missing CPU reference rows")?;
+        max_abs_err_sampled_rows(&ane_out, rows, du)?
     };
     if ane_max_err >= 2e-2 {
         return Err(format!(
@@ -1234,7 +1284,7 @@ fn run_flash_attention_benchmark(
 #[inline]
 fn fp8_e4m3_to_f32(bits: u8) -> f32 {
     let sign = if (bits & 0x80) != 0 { -1.0_f32 } else { 1.0_f32 };
-    let exp = ((bits >> 3) & 0x0F) as i32;
+    let exp = i32::from((bits >> 3) & 0x0F);
     let mant = (bits & 0x07) as f32;
     if exp == 0 {
         sign * (mant * 0.125_f32) * 2.0_f32.powi(-6)
@@ -1280,7 +1330,7 @@ enum FlashAttnBenchKind {
 
 /// Runs one Section-2 Metal 4.1 Neural Accelerator `MatMul` workload directly from
 /// `blaze_gpu_emit::emit_compute_msl_for_target(..., MslTarget::Msl41NeuralAccelerator, mode, ...)`,
-/// compiled with `MetalLanguageVersion::V4_0`, dispatched through Aaltonen's single-root-pointer
+/// compiled with `MetalLanguageVersion::V4_1`, dispatched through Aaltonen's single-root-pointer
 /// `[[buffer(0)]]`, and numerically verified on 16 sampled rows against an exact CPU oracle.
 fn run_msl41_matmul_benchmark(
     metal: &MetalDevice,
@@ -1291,6 +1341,11 @@ fn run_msl41_matmul_benchmark(
     kernel_name: &str,
 ) -> Result<TheoreticalFloorRow, String> {
     let (m, n, k) = dims;
+    check_matmul_size(1, m, n, k)?;
+    // Each generated INT8 product has magnitude at most 3 * 3.
+    if matches!(kind, MatMulBenchKind::Int8ToInt32) && i64::from(k) * 9 > i64::from(i32::MAX) {
+        return Err(format!("{workload}: INT8 dot product could overflow i32"));
+    }
     let (mode, scalar_ty, policy, elem_bytes, is_int_ops, floor, floor_label) = match kind {
         MatMulBenchKind::Fp32Strict => (
             Msl41ElemMode::Fp32Strict,
@@ -1419,17 +1474,20 @@ fn run_msl41_matmul_benchmark(
             let mut a_buf = metal
                 .new_buffer_shared(mu * ku * core::mem::size_of::<f32>())
                 .map_err(|e| format!("{workload}: Metal a_buf alloc failed: {e}"))?;
-            a_buf.as_mut_slice::<f32>().copy_from_slice(&a_data);
+            a_buf.try_as_mut_slice::<f32>()
+                .map_err(|e| format!("{workload}: map a_buf: {e}"))?
+                .copy_from_slice(&a_data);
 
             let mut b_buf = metal
                 .new_buffer_shared(ku * nu * core::mem::size_of::<f32>())
                 .map_err(|e| format!("{workload}: Metal b_buf alloc failed: {e}"))?;
-            b_buf.as_mut_slice::<f32>().copy_from_slice(&b_data);
+            b_buf.try_as_mut_slice::<f32>()
+                .map_err(|e| format!("{workload}: map b_buf: {e}"))?
+                .copy_from_slice(&b_data);
 
-            let mut c_buf = metal
+            let c_buf = metal
                 .new_buffer_shared(mu * nu * core::mem::size_of::<f32>())
                 .map_err(|e| format!("{workload}: Metal c_buf alloc failed: {e}"))?;
-            c_buf.as_mut_slice::<f32>().fill(0.0);
 
             (a_buf, b_buf, c_buf, Some(expected), None)
         }
@@ -1444,21 +1502,24 @@ fn run_msl41_matmul_benchmark(
             let mut a_buf = metal
                 .new_buffer_shared(mu * ku * core::mem::size_of::<u16>())
                 .map_err(|e| format!("{workload}: Metal a_buf(f16) alloc failed: {e}"))?;
-            for (dst, &src) in a_buf.as_mut_slice::<u16>().iter_mut().zip(a_data.iter()) {
+            let mapped = a_buf.try_as_mut_slice::<u16>()
+                .map_err(|e| format!("{workload}: map a_buf: {e}"))?;
+            for (dst, &src) in mapped.iter_mut().zip(a_data.iter()) {
                 *dst = f32_to_f16(src);
             }
 
             let mut b_buf = metal
                 .new_buffer_shared(ku * nu * core::mem::size_of::<u16>())
                 .map_err(|e| format!("{workload}: Metal b_buf(f16) alloc failed: {e}"))?;
-            for (dst, &src) in b_buf.as_mut_slice::<u16>().iter_mut().zip(b_data.iter()) {
+            let mapped = b_buf.try_as_mut_slice::<u16>()
+                .map_err(|e| format!("{workload}: map b_buf: {e}"))?;
+            for (dst, &src) in mapped.iter_mut().zip(b_data.iter()) {
                 *dst = f32_to_f16(src);
             }
 
-            let mut c_buf = metal
+            let c_buf = metal
                 .new_buffer_shared(mu * nu * core::mem::size_of::<u16>())
                 .map_err(|e| format!("{workload}: Metal c_buf(f16) alloc failed: {e}"))?;
-            c_buf.as_mut_slice::<u16>().fill(0);
 
             (a_buf, b_buf, c_buf, Some(expected), None)
         }
@@ -1473,21 +1534,24 @@ fn run_msl41_matmul_benchmark(
             let mut a_buf = metal
                 .new_buffer_shared(mu * ku * core::mem::size_of::<u16>())
                 .map_err(|e| format!("{workload}: Metal a_buf(bf16) alloc failed: {e}"))?;
-            for (dst, &src) in a_buf.as_mut_slice::<u16>().iter_mut().zip(a_data.iter()) {
+            let mapped = a_buf.try_as_mut_slice::<u16>()
+                .map_err(|e| format!("{workload}: map a_buf: {e}"))?;
+            for (dst, &src) in mapped.iter_mut().zip(a_data.iter()) {
                 *dst = f32_to_bf16_bits(src);
             }
 
             let mut b_buf = metal
                 .new_buffer_shared(ku * nu * core::mem::size_of::<u16>())
                 .map_err(|e| format!("{workload}: Metal b_buf(bf16) alloc failed: {e}"))?;
-            for (dst, &src) in b_buf.as_mut_slice::<u16>().iter_mut().zip(b_data.iter()) {
+            let mapped = b_buf.try_as_mut_slice::<u16>()
+                .map_err(|e| format!("{workload}: map b_buf: {e}"))?;
+            for (dst, &src) in mapped.iter_mut().zip(b_data.iter()) {
                 *dst = f32_to_bf16_bits(src);
             }
 
-            let mut c_buf = metal
+            let c_buf = metal
                 .new_buffer_shared(mu * nu * core::mem::size_of::<f32>())
                 .map_err(|e| format!("{workload}: Metal c_buf(f32) alloc failed: {e}"))?;
-            c_buf.as_mut_slice::<f32>().fill(0.0);
 
             (a_buf, b_buf, c_buf, Some(expected), None)
         }
@@ -1504,17 +1568,20 @@ fn run_msl41_matmul_benchmark(
             let mut a_buf = metal
                 .new_buffer_shared(mu * ku)
                 .map_err(|e| format!("{workload}: Metal a_buf(fp8) alloc failed: {e}"))?;
-            a_buf.as_mut_slice::<u8>().copy_from_slice(&a_bits);
+            a_buf.try_as_mut_slice::<u8>()
+                .map_err(|e| format!("{workload}: map a_buf: {e}"))?
+                .copy_from_slice(&a_bits);
 
             let mut b_buf = metal
                 .new_buffer_shared(ku * nu)
                 .map_err(|e| format!("{workload}: Metal b_buf(fp8) alloc failed: {e}"))?;
-            b_buf.as_mut_slice::<u8>().copy_from_slice(&b_bits);
+            b_buf.try_as_mut_slice::<u8>()
+                .map_err(|e| format!("{workload}: map b_buf: {e}"))?
+                .copy_from_slice(&b_bits);
 
-            let mut c_buf = metal
+            let c_buf = metal
                 .new_buffer_shared(mu * nu * core::mem::size_of::<u16>())
                 .map_err(|e| format!("{workload}: Metal c_buf(f16) alloc failed: {e}"))?;
-            c_buf.as_mut_slice::<u16>().fill(0);
 
             (a_buf, b_buf, c_buf, Some(expected), None)
         }
@@ -1529,26 +1596,26 @@ fn run_msl41_matmul_benchmark(
             let mut a_buf = metal
                 .new_buffer_shared(mu * ku * core::mem::size_of::<i8>())
                 .map_err(|e| format!("{workload}: Metal a_buf(i8) alloc failed: {e}"))?;
-            a_buf.as_mut_slice::<i8>().copy_from_slice(&a_data);
+            a_buf.try_as_mut_slice::<i8>()
+                .map_err(|e| format!("{workload}: map a_buf: {e}"))?
+                .copy_from_slice(&a_data);
 
             let mut b_buf = metal
                 .new_buffer_shared(ku * nu * core::mem::size_of::<i8>())
                 .map_err(|e| format!("{workload}: Metal b_buf(i8) alloc failed: {e}"))?;
-            b_buf.as_mut_slice::<i8>().copy_from_slice(&b_data);
+            b_buf.try_as_mut_slice::<i8>()
+                .map_err(|e| format!("{workload}: map b_buf: {e}"))?
+                .copy_from_slice(&b_data);
 
-            let mut c_buf = metal
+            let c_buf = metal
                 .new_buffer_shared(mu * nu * core::mem::size_of::<i32>())
                 .map_err(|e| format!("{workload}: Metal c_buf(i32) alloc failed: {e}"))?;
-            c_buf.as_mut_slice::<i32>().fill(0);
 
             (a_buf, b_buf, c_buf, None, Some(expected))
         }
     };
 
-    let mut root_buf = metal
-        .new_buffer_shared(core::mem::size_of::<AirMatMulRoot>())
-        .map_err(|e| format!("{workload}: Metal root_buf alloc failed: {e}"))?;
-    root_buf.as_mut_slice::<AirMatMulRoot>()[0] = AirMatMulRoot {
+    let root = AirMatMulRoot {
         in0: a_buf.gpu_address(),
         in1: b_buf.gpu_address(),
         out0: c_buf.gpu_address(),
@@ -1557,6 +1624,9 @@ fn run_msl41_matmul_benchmark(
         dim2: k,
         _pad: 0,
     };
+    let root_buf = metal
+        .new_buffer_from_bytes(root.as_bytes())
+        .map_err(|e| format!("{workload}: Metal root upload failed: {e}"))?;
 
     let resident = [&a_buf, &b_buf, &c_buf];
     for _ in 0..WARMUP_RUNS {
@@ -1572,7 +1642,7 @@ fn run_msl41_matmul_benchmark(
         *slot = timing.gpu_elapsed_ns;
     }
 
-    let (best_ns, med_ns) = best_and_median_u64(&mut gpu_ns_samples);
+    let (best_ns, med_ns) = best_and_median_u64(&mut gpu_ns_samples)?;
     let best_ms = best_ns as f64 / 1e6;
     let best_tops = ops / (best_ns as f64 * 1e3);
     let med_ms = med_ns as f64 / 1e6;
@@ -1582,8 +1652,8 @@ fn run_msl41_matmul_benchmark(
     let max_err_str = match kind {
         MatMulBenchKind::Fp32Strict => {
             let err = max_abs_err_sampled_rows(
-                c_buf.as_slice::<f32>(),
-                expected_f32.as_deref().unwrap_or(&[]),
+                c_buf.try_as_slice::<f32>().map_err(|e| format!("{workload}: map c_buf: {e}"))?,
+                expected_f32.as_deref().ok_or("missing CPU reference rows")?,
                 nu,
             )?;
             if err >= 1e-3 {
@@ -1595,8 +1665,8 @@ fn run_msl41_matmul_benchmark(
         }
         MatMulBenchKind::Fp32Relaxed => {
             let err = max_abs_err_sampled_rows(
-                c_buf.as_slice::<f32>(),
-                expected_f32.as_deref().unwrap_or(&[]),
+                c_buf.try_as_slice::<f32>().map_err(|e| format!("{workload}: map c_buf: {e}"))?,
+                expected_f32.as_deref().ok_or("missing CPU reference rows")?,
                 nu,
             )?;
             if err >= 5e-2 {
@@ -1608,8 +1678,8 @@ fn run_msl41_matmul_benchmark(
         }
         MatMulBenchKind::Fp16 | MatMulBenchKind::Fp8E4M3 => {
             let err = max_abs_err_f16_sampled_rows(
-                c_buf.as_slice::<u16>(),
-                expected_f32.as_deref().unwrap_or(&[]),
+                c_buf.try_as_slice::<u16>().map_err(|e| format!("{workload}: map c_buf: {e}"))?,
+                expected_f32.as_deref().ok_or("missing CPU reference rows")?,
                 nu,
             )?;
             if err >= 1e-1 {
@@ -1621,8 +1691,8 @@ fn run_msl41_matmul_benchmark(
         }
         MatMulBenchKind::Bf16ToFp32 => {
             let err = max_abs_err_sampled_rows(
-                c_buf.as_slice::<f32>(),
-                expected_f32.as_deref().unwrap_or(&[]),
+                c_buf.try_as_slice::<f32>().map_err(|e| format!("{workload}: map c_buf: {e}"))?,
+                expected_f32.as_deref().ok_or("missing CPU reference rows")?,
                 nu,
             )?;
             if err >= 1e-1 {
@@ -1634,8 +1704,8 @@ fn run_msl41_matmul_benchmark(
         }
         MatMulBenchKind::Int8ToInt32 => {
             let err = max_abs_err_i32_sampled_rows(
-                c_buf.as_slice::<i32>(),
-                expected_i32.as_deref().unwrap_or(&[]),
+                c_buf.try_as_slice::<i32>().map_err(|e| format!("{workload}: map c_buf: {e}"))?,
+                expected_i32.as_deref().ok_or("missing CPU reference rows")?,
                 nu,
             )?;
             if err != 0 {
@@ -1663,7 +1733,7 @@ fn run_msl41_matmul_benchmark(
 
 /// Runs one Section-2 Metal 4.1 `cooperative_tensor` FlashAttention-3 workload built from an
 /// unfused `QK^T -> Scale -> Softmax -> PV` Stage A graph fused by `optimize_graph`, compiled with
-/// `MetalLanguageVersion::V4_0`, and verified on 8 sampled rows of head 0 & head `batch - 1`.
+/// `MetalLanguageVersion::V4_1`, and verified on 8 sampled rows of head 0 & head `batch - 1`.
 fn run_msl41_flash_attn_benchmark(
     metal: &MetalDevice,
     probe: &LiveMetalProbeReport,
@@ -1673,6 +1743,7 @@ fn run_msl41_flash_attn_benchmark(
     kernel_name: &str,
 ) -> Result<TheoreticalFloorRow, String> {
     let (batch, seq_len, head_dim) = dims;
+    check_tensor_size(u32::from(batch), seq_len, head_dim)?;
     let (mode, scalar_ty, elem_bytes, input_scale, tol, floor, floor_label) = match kind {
         FlashAttnBenchKind::Fp32Strict => (
             Msl41ElemMode::Fp32Strict,
@@ -1749,8 +1820,11 @@ fn run_msl41_flash_attn_benchmark(
             stats.flash_attention_fused
         ));
     }
-    let out_node =
-        graph.node(graph.outputs()[0]).ok_or_else(|| format!("{workload}: missing output node"))?;
+    let out_node = graph
+        .outputs()
+        .first()
+        .and_then(|&id| graph.node(id))
+        .ok_or_else(|| format!("{workload}: missing output node"))?;
     if !matches!(out_node.op, ComputeOp::FusedFlashAttention { .. }) {
         return Err(format!(
             "{workload}: expected fused output op to be FusedFlashAttention, got {:?}",
@@ -1836,22 +1910,27 @@ fn run_msl41_flash_attn_benchmark(
             let mut q_buf = metal
                 .new_buffer_shared(total_elems * core::mem::size_of::<f32>())
                 .map_err(|e| format!("{workload}: Metal q_buf alloc failed: {e}"))?;
-            q_buf.as_mut_slice::<f32>().copy_from_slice(&q_data);
+            q_buf.try_as_mut_slice::<f32>()
+                .map_err(|e| format!("{workload}: map q_buf: {e}"))?
+                .copy_from_slice(&q_data);
 
             let mut k_buf = metal
                 .new_buffer_shared(total_elems * core::mem::size_of::<f32>())
                 .map_err(|e| format!("{workload}: Metal k_buf alloc failed: {e}"))?;
-            k_buf.as_mut_slice::<f32>().copy_from_slice(&k_data);
+            k_buf.try_as_mut_slice::<f32>()
+                .map_err(|e| format!("{workload}: map k_buf: {e}"))?
+                .copy_from_slice(&k_data);
 
             let mut v_buf = metal
                 .new_buffer_shared(total_elems * core::mem::size_of::<f32>())
                 .map_err(|e| format!("{workload}: Metal v_buf alloc failed: {e}"))?;
-            v_buf.as_mut_slice::<f32>().copy_from_slice(&v_data);
+            v_buf.try_as_mut_slice::<f32>()
+                .map_err(|e| format!("{workload}: map v_buf: {e}"))?
+                .copy_from_slice(&v_data);
 
-            let mut out_buf = metal
+            let out_buf = metal
                 .new_buffer_shared(total_elems * core::mem::size_of::<f32>())
                 .map_err(|e| format!("{workload}: Metal out_buf alloc failed: {e}"))?;
-            out_buf.as_mut_slice::<f32>().fill(0.0);
 
             (q_buf, k_buf, v_buf, out_buf)
         }
@@ -1859,37 +1938,39 @@ fn run_msl41_flash_attn_benchmark(
             let mut q_buf = metal
                 .new_buffer_shared(total_elems * core::mem::size_of::<u16>())
                 .map_err(|e| format!("{workload}: Metal q_buf(f16) alloc failed: {e}"))?;
-            for (dst, &src) in q_buf.as_mut_slice::<u16>().iter_mut().zip(q_data.iter()) {
+            let mapped = q_buf.try_as_mut_slice::<u16>()
+                .map_err(|e| format!("{workload}: map q_buf: {e}"))?;
+            for (dst, &src) in mapped.iter_mut().zip(q_data.iter()) {
                 *dst = f32_to_f16(src);
             }
 
             let mut k_buf = metal
                 .new_buffer_shared(total_elems * core::mem::size_of::<u16>())
                 .map_err(|e| format!("{workload}: Metal k_buf(f16) alloc failed: {e}"))?;
-            for (dst, &src) in k_buf.as_mut_slice::<u16>().iter_mut().zip(k_data.iter()) {
+            let mapped = k_buf.try_as_mut_slice::<u16>()
+                .map_err(|e| format!("{workload}: map k_buf: {e}"))?;
+            for (dst, &src) in mapped.iter_mut().zip(k_data.iter()) {
                 *dst = f32_to_f16(src);
             }
 
             let mut v_buf = metal
                 .new_buffer_shared(total_elems * core::mem::size_of::<u16>())
                 .map_err(|e| format!("{workload}: Metal v_buf(f16) alloc failed: {e}"))?;
-            for (dst, &src) in v_buf.as_mut_slice::<u16>().iter_mut().zip(v_data.iter()) {
+            let mapped = v_buf.try_as_mut_slice::<u16>()
+                .map_err(|e| format!("{workload}: map v_buf: {e}"))?;
+            for (dst, &src) in mapped.iter_mut().zip(v_data.iter()) {
                 *dst = f32_to_f16(src);
             }
 
-            let mut out_buf = metal
+            let out_buf = metal
                 .new_buffer_shared(total_elems * core::mem::size_of::<u16>())
                 .map_err(|e| format!("{workload}: Metal out_buf(f16) alloc failed: {e}"))?;
-            out_buf.as_mut_slice::<u16>().fill(0);
 
             (q_buf, k_buf, v_buf, out_buf)
         }
     };
 
-    let mut root_buf = metal
-        .new_buffer_shared(core::mem::size_of::<AirFlashAttnRoot>())
-        .map_err(|e| format!("{workload}: Metal root_buf alloc failed: {e}"))?;
-    root_buf.as_mut_slice::<AirFlashAttnRoot>()[0] = AirFlashAttnRoot {
+    let root = AirFlashAttnRoot {
         in0: q_buf.gpu_address(),
         in1: k_buf.gpu_address(),
         in2: v_buf.gpu_address(),
@@ -1899,6 +1980,9 @@ fn run_msl41_flash_attn_benchmark(
         dim2: u32::from(batch),
         _pad: 0,
     };
+    let root_buf = metal
+        .new_buffer_from_bytes(root.as_bytes())
+        .map_err(|e| format!("{workload}: Metal root upload failed: {e}"))?;
 
     let resident = [&q_buf, &k_buf, &v_buf, &out_buf];
     for _ in 0..WARMUP_RUNS {
@@ -1916,7 +2000,7 @@ fn run_msl41_flash_attn_benchmark(
 
     let ops =
         4.0 * f64::from(batch) * f64::from(seq_len) * f64::from(seq_len) * f64::from(head_dim);
-    let (best_ns, med_ns) = best_and_median_u64(&mut gpu_ns_samples);
+    let (best_ns, med_ns) = best_and_median_u64(&mut gpu_ns_samples)?;
     let best_ms = best_ns as f64 / 1e6;
     let best_tops = ops / (best_ns as f64 * 1e3);
     let med_ms = med_ns as f64 / 1e6;
@@ -1925,10 +2009,16 @@ fn run_msl41_flash_attn_benchmark(
 
     let err = match kind {
         FlashAttnBenchKind::Fp32Strict | FlashAttnBenchKind::Fp32Relaxed => {
-            max_abs_err_sampled_rows(out_buf.as_slice::<f32>(), &expected_rows, du)?
+            let output = out_buf
+                .try_as_slice::<f32>()
+                .map_err(|e| format!("{workload}: map out_buf: {e}"))?;
+            max_abs_err_sampled_rows(output, &expected_rows, du)?
         }
         FlashAttnBenchKind::Fp16 => {
-            max_abs_err_f16_sampled_rows(out_buf.as_slice::<u16>(), &expected_rows, du)?
+            let output = out_buf
+                .try_as_slice::<u16>()
+                .map_err(|e| format!("{workload}: map out_buf: {e}"))?;
+            max_abs_err_f16_sampled_rows(output, &expected_rows, du)?
         }
     };
     if err >= tol {
@@ -1960,6 +2050,7 @@ fn run_large_ane_matmul_benchmark(
     k: u32,
     workload: &str,
 ) -> Result<TheoreticalFloorRow, String> {
+    check_matmul_size(1, m, n, k)?;
     let arena = Inline::<65_536>::new();
     let erased = Erased::new(&arena);
     let alloc = erased.handle();
@@ -2036,7 +2127,7 @@ fn run_large_ane_matmul_benchmark(
     }
 
     let ops = 2.0 * f64::from(m) * f64::from(n) * f64::from(k);
-    let (best_ns, med_ns) = best_and_median_u64(&mut ane_ns_samples);
+    let (best_ns, med_ns) = best_and_median_u64(&mut ane_ns_samples)?;
     let best_ms = best_ns as f64 / 1e6;
     let best_tops = ops / (best_ns as f64 * 1e3);
     let med_ms = med_ns as f64 / 1e6;
@@ -2095,6 +2186,7 @@ fn run_batched_ane_matmul_benchmark(
     k: u32,
     workload: &str,
 ) -> Result<TheoreticalFloorRow, String> {
+    check_matmul_size(batch, m, n, k)?;
     let mil_src = emit_batched_ane_matmul_mil(batch, m, n, k);
     let a_abi = ane_tensor_abi_for(Shape::d4(1, batch, m, k));
     let b_abi = ane_tensor_abi_for(Shape::d4(1, batch, k, n));
@@ -2161,7 +2253,7 @@ fn run_batched_ane_matmul_benchmark(
     }
 
     let ops = 2.0 * f64::from(batch) * f64::from(m) * f64::from(n) * f64::from(k);
-    let (best_ns, med_ns) = best_and_median_u64(&mut ane_ns_samples);
+    let (best_ns, med_ns) = best_and_median_u64(&mut ane_ns_samples)?;
     let best_ms = best_ns as f64 / 1e6;
     let best_tops = ops / (best_ns as f64 * 1e3);
     let med_ms = med_ns as f64 / 1e6;
@@ -2197,7 +2289,7 @@ fn run_batched_ane_matmul_benchmark(
 /// `x: [1, C, 1, S] -> out: [1, C, 1, S]` using `@model_path/weights/weight.bin`.
 fn emit_ane_conv1x1_mil(c: u32, s: u32, layers: usize) -> String {
     use core::fmt::Write as _;
-    let mut mil = String::with_capacity(1024 + layers * 160);
+    let mut mil = String::with_capacity(1024);
     let _ = writeln!(mil, "program(1.3)");
     let _ = writeln!(
         mil,
@@ -2245,6 +2337,11 @@ fn run_ane_conv1x1_benchmark(
     layers: usize,
     workload: &str,
 ) -> Result<TheoreticalFloorRow, String> {
+    check_tensor_size(1, c, c)?;
+    check_tensor_size(1, c, s)?;
+    if layers == 0 {
+        return Err(format!("{workload}: expected at least one convolution layer"));
+    }
     let cu = c as usize;
     let su = s as usize;
     let mil = emit_ane_conv1x1_mil(c, s, layers);
@@ -2300,7 +2397,15 @@ fn run_ane_conv1x1_benchmark(
             }
             core::mem::swap(&mut cur, &mut next);
         }
-        expected_cols.push((col, cur.into_iter().map(|v| v as f32).collect()));
+        let mut expected = Vec::with_capacity(cu);
+        for value in cur {
+            let rounded = value as f32;
+            if !rounded.is_finite() {
+                return Err(format!("{workload}: CPU reference exceeds FP32 at column {col}"));
+            }
+            expected.push(rounded);
+        }
+        expected_cols.push((col, expected));
     }
 
     let prog = AneProgram::compile_mil_with_weights(&mil, &blob)
@@ -2326,7 +2431,7 @@ fn run_ane_conv1x1_benchmark(
     }
 
     let ops = (layers as f64) * 2.0 * f64::from(c) * f64::from(c) * f64::from(s);
-    let (best_ns, med_ns) = best_and_median_u64(&mut ane_ns_samples);
+    let (best_ns, med_ns) = best_and_median_u64(&mut ane_ns_samples)?;
     let best_ms = best_ns as f64 / 1e6;
     let best_tops = ops / (best_ns as f64 * 1e3);
     let med_ms = med_ns as f64 / 1e6;
@@ -2397,10 +2502,13 @@ fn run_all() -> Result<(), String> {
     // Wire Helion LateConfig + TileLang infer_tile_layouts + bind_config + Futhark FlattenedKernelSet
     // directly over the live-probed Metal `SynthesizedSchedule`.
     let live_target = TargetModel {
-        shared_mem_bytes: (dev.max_threadgroup_memory_bytes as u32)
-            .max(na_4096_sched.shared_bytes_used.min(u64::from(u32::MAX)) as u32)
-            .max(TargetModel::APPLE_M4.shared_mem_bytes),
-        max_threads_per_group: (dev.max_threads_per_threadgroup as u32)
+        shared_mem_bytes: u32::try_from(
+            dev.max_threadgroup_memory_bytes.max(na_4096_sched.shared_bytes_used),
+        )
+        .map_err(|_| "Metal threadgroup memory exceeds u32")?
+        .max(TargetModel::APPLE_M4.shared_mem_bytes),
+        max_threads_per_group: u32::try_from(dev.max_threads_per_threadgroup)
+            .map_err(|_| "Metal threadgroup thread limit exceeds u32")?
             .max(TargetModel::APPLE_M4.max_threads_per_group),
         ..TargetModel::APPLE_M4
     };

@@ -8,6 +8,7 @@
 //! beneath the folder it starts in (`root`, granted read and write; `.` is that folder itself);
 //! with a second argument, every finding is also written to that file beneath it.
 
+#![forbid(unsafe_code)]
 #![feature(allocator_api, macro_attr)]
 
 use core::{fmt::{self, Write}, num::{NonZeroU32, NonZeroUsize}};
@@ -162,25 +163,26 @@ impl File {
         rules: &RuleSet,
         out: &mut Findings<'a>,
         mut each: impl FnMut(usize, Scope, &Findings<'a>, blaze_lint::Run, blaze_lint::TestBits),
-    ) -> Vec<Scope> using alloc: Alloc<'a> {
-        let mut scopes = Vec::from_elem(self.scope(), self.units.len());
+    ) -> Result<Vec<Scope>, Error> using alloc: Alloc<'a> {
+        let mut scopes = LinearGuard::new(Vec::from_elem(self.scope(), self.units.len()), move |v| v.drop_with(alloc));
         // `variant-count`'s fact of the file, gathered once (one lex where the file has `enum`).
         let variants = match rules.runs(Rule::VariantCount) {
-            true => Variants::gather(&self.text, alloc).unwrap_or_else(|error| panic!("{}: {error:?}", self.path.as_str())),
+            true => Variants::gather(&self.text, alloc)
+                .map_err(|error| Error::new(format_in!(alloc, "{}: {error:?}", self.path.as_str()).as_str()))?,
             false => Variants::new_in(alloc),
         };
         for (at, &unit) in self.units.iter().enumerate() {
             let input = Unit { text: &self.text[unit.base as usize..unit.end as usize], holes: holes_in(unit, &self.holes), scope: scopes[at] };
             let linted = match lint_in(rules, &input, &variants, unit.base, alloc, out) {
                 Ok(linted) => linted,
-                Err(error) => panic!("{}: unit {at}: {error:?}", self.path.as_str()),
+                Err(error) => return Err(Error::new(format_in!(alloc, "{}: unit {at}: {error:?}", self.path.as_str()).as_str())),
             };
             for (&child, scope) in self.children(unit).iter().zip(linted.children.iter()) {
                 scopes[child as usize] = *scope;
             }
             each(at, scopes[at], out, linted.findings, linted.test_at_end);
         }
-        scopes
+        Ok(LinearGuard::dismiss(scopes))
     }
 }
 
@@ -233,7 +235,8 @@ fn walk(cx: &Cx, root: &Dir<ReadWrite>, start: Option<&Path>) -> Result<Vec<Vec<
             let next_dir = match listed.kind(i) {
                 EntryKind::Dir if name != "target" => Some(listed.path(i)?),
                 EntryKind::File if name.ends_with(".rs") => None,
-                _ => continue,
+                EntryKind::Dir | EntryKind::File | EntryKind::Link | EntryKind::Other
+                | EntryKind::Gone | EntryKind::Unknown => continue,
             };
             let mut sub = Vec::with_capacity(parts.len() + 1);
             for part in parts.iter() {
@@ -278,13 +281,14 @@ fn text_of(bytes: &[u8]) -> String using alloc: Alloc<'_> {
 }
 
 /// Seconds from `from` to now on the monotonic clock.
-fn seconds_since(clock: &Clock, from: Instant) -> f64 {
-    clock.now().since(from).expect("the monotonic clock does not go back").as_secs_f64()
+fn seconds_since(clock: &Clock, from: Instant) -> Result<f64, Error> {
+    let elapsed = clock.now().since(from).ok_or_else(|| Error::new("monotonic clock moved backwards"))?;
+    Ok(elapsed.as_secs_f64())
 }
 
 /// Runs `work` over every file, one file a task, on one worker (`one`) or on every worker of
 /// the scope; best of 3, and the sum of what `work` counted.
-fn timed(cx: &Cx, clock: &Clock, files: &[File], one: bool, work: &(dyn Fn(&File) -> usize + Sync)) -> Result<(f64, usize), Error> {
+fn timed(cx: &Cx, clock: &Clock, files: &[File], one: bool, work: &(dyn Fn(&File) -> Result<usize, Error> + Sync)) -> Result<(f64, usize), Error> {
     let mut fastest = f64::MAX;
     let mut total = 0;
     // One file a chunk, each chunk's task with a small frame: `work` allocates on the heap.
@@ -295,19 +299,24 @@ fn timed(cx: &Cx, clock: &Clock, files: &[File], one: bool, work: &(dyn Fn(&File
             if one {
                 scope.narrow_workers(NonZeroU32::MIN, Class::Foreground);
             }
-            par::reduce(cx, scope, files, grain, || 0, |sum, chunk: &[File]| sum + chunk.iter().map(work).sum::<usize>(), |a, b| a + b)
+            let combine = |a: Result<usize, Error>, b: Result<usize, Error>| {
+                a?.checked_add(b?).ok_or_else(|| Error::new("run: benchmark count overflow"))
+            };
+            par::reduce(cx, scope, files, grain, || Ok(0),
+                |sum, chunk: &[File]| chunk.iter().map(work).fold(sum, combine), combine)
         })??;
-        fastest = fastest.min(seconds_since(clock, start));
+        let counted = counted?;
+        fastest = fastest.min(seconds_since(clock, start)?);
         total = counted;
     }
     Ok((fastest, total))
 }
 
-fn lint_file(file: &File, heap: Heap) -> usize {
+fn lint_file(file: &File, heap: Heap, rules: &RuleSet) -> Result<usize, Error> {
     let alloc = heap.alloc();
     let mut out = Findings::new_in(alloc);
-    with alloc = alloc { file.lint_all(&RuleSet::ALL, &mut out, |_, _, _, _, _| {}).free(); }
-    out.list.len()
+    with alloc = alloc { file.lint_all(rules, &mut out, |_, _, _, _, _| {})?.free(); }
+    Ok(out.list.len())
 }
 
 /// `seconds` as milliseconds, for a line of `out`.
@@ -325,18 +334,19 @@ fn main(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadW
     with alloc = alloc { run(cx, out, args, clock, heap, root) }
 }
 
-fn mark_test_modules(files: &mut [File], none: &RuleSet) using alloc: Alloc<'_> {
-    let mut index = Map::with_capacity(files.len());
-    let mut tests = Vec::with_capacity(files.len());
+fn mark_test_modules(files: &mut [File], none: &RuleSet) -> Result<(), Error> using alloc: Alloc<'_> {
+    let mut index = LinearGuard::new(Map::with_capacity(files.len()), move |m: Map<&str, usize>| m.drop_with(alloc));
+    let mut tests = LinearGuard::new(Vec::with_capacity(files.len()), move |v: Vec<bool>| v.drop_with(alloc));
     for (i, file) in files.iter().enumerate() {
         index.insert(file.path.as_str(), i);
         tests.push(file.test);
     }
 
-    let mut marked = Set::new();
-    let mut test_mods = Set::new();
+    let mut marked = LinearGuard::new(Set::new(), move |s: Set<usize>| with alloc = alloc { s.free() });
+    let mut test_mods = LinearGuard::new(Set::new(), move |s: Set<usize>| with alloc = alloc { s.free() });
     let mut found = Findings::new_in(alloc);
-    for _round in 0..16 {
+    // Every non-final round marks at least one previously unmarked file.
+    for _round in 0..=files.len() {
         marked.clear();
         for (i, file) in files.iter().enumerate() {
             found.clear();
@@ -345,15 +355,15 @@ fn mark_test_modules(files: &mut [File], none: &RuleSet) using alloc: Alloc<'_> 
                 if tests[i] || scope.test != TestBits::NONE || at_end != TestBits::NONE {
                     test_mods.insert(at);
                 }
-            }).free();
+            })?.free();
             for (at, name) in file.mods.iter() {
                 if test_mods.contains(at) {
                     let (source, module) = module_files(&file.parts, name);
                     for candidate in [source.as_str(), module.as_str()] {
-                        if let Some(&j) = index.get(candidate)
-                            && !tests[j]
-                        {
-                            marked.insert(j);
+                        if let Some(&j) = index.get(candidate) {
+                            if !tests[j] {
+                                marked.insert(j);
+                            }
                         }
                     }
                     source.free();
@@ -368,13 +378,11 @@ fn mark_test_modules(files: &mut [File], none: &RuleSet) using alloc: Alloc<'_> 
             tests[i] = true;
         }
     }
-    index.free();
-    marked.free();
-    test_mods.free();
+    drop(index);
     for (i, &test) in tests.iter().enumerate() {
         files[i].test = test;
     }
-    tests.free();
+    Ok(())
 }
 
 fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWrite>) -> Result<(), Error> using alloc: Alloc<'static> {
@@ -398,7 +406,7 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
     // Which files are test code: a test path, or a module declared in test code (to a fixed
     // point, as the scripts' worklist does). No rule runs: only the test regions are read.
     let none = RuleSet::only(&[]);
-    mark_test_modules(&mut files, &none);
+    mark_test_modules(&mut files, &none)?;
 
     // The findings, counted per rule and kind; the per-line counts are what the scripts count.
     // With a second argument, every finding is also written there as `rule kind file line` (the
@@ -406,7 +414,9 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
     let dump_to = args.get(2);
     let mut dump = LinearGuard::new(dump_to.map(|_| String::new()), move |dump| dump.drop_with(alloc));
     let mut per_kind = LinearGuard::new(BTreeMap::new(), move |kinds: BTreeMap<(u16, &str, &str), (usize, usize)>| kinds.drop_with(alloc));
-    let mut seen_lines = Set::new();
+    let mut seen_lines = LinearGuard::new(Set::new(), move |s: Set<((u16, &str, &str), usize)>| {
+        with alloc = alloc { s.free() }
+    });
     let (mut units, mut fixes, mut bytes) = (0usize, 0usize, 0usize);
     for file in files.iter() {
         seen_lines.clear();
@@ -416,7 +426,8 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
         file.lint_all(&RuleSet::ALL, &mut found, |at, _, found, run, _| {
             let base = file.units[at].base as usize;
             for finding in &found.list[run.from as usize..run.to as usize] {
-                let line = file.text[..base + finding.range.start as usize].matches('\n').count();
+                let prefix = &file.text.as_bytes()[..base + finding.range.start as usize];
+                let line = blaze_memchr::memchr_iter(b'\n', prefix).count();
                 let rule = finding.rule();
                 let key = (rule.id(), rule.name(), finding.template.kind());
                 let distinct = usize::from(seen_lines.insert((key, line)));
@@ -432,9 +443,9 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
                         .expect("writing to a string cannot fail");
                 }
             }
-        }).free();
+        })?.free();
     }
-    seen_lines.free();
+    drop(seen_lines);
     if let (Some(dump), Some(to)) = (dump.as_ref(), dump_to) {
         root.publish(cx, &Path::new(to)?, Content::bytes(dump.as_bytes()), Durable::No)?;
     }
@@ -451,18 +462,16 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
     out.line(cx, format_args!("fixes available {fixes}"))?;
 
     let workers = cx.workers();
-    let (lex_one, tokens) = timed(cx, &clock, &files, true, &|f: &File| lex_floor(&f.text))?;
-    let (lint_one, found) = timed(cx, &clock, &files, true, &|f: &File| lint_file(f, heap))?;
-    let (lex_all, _) = timed(cx, &clock, &files, false, &|f: &File| lex_floor(&f.text))?;
-    let (lint_all, _) = timed(cx, &clock, &files, false, &|f: &File| lint_file(f, heap))?;
+    let (lex_one, tokens) = timed(cx, &clock, &files, true, &|f: &File| Ok(lex_floor(&f.text)))?;
+    let (lint_one, found) = timed(cx, &clock, &files, true, &|f: &File| lint_file(f, heap, &RuleSet::ALL))?;
+    let (lex_all, _) = timed(cx, &clock, &files, false, &|f: &File| Ok(lex_floor(&f.text)))?;
+    let (lint_all, _) = timed(cx, &clock, &files, false, &|f: &File| lint_file(f, heap, &RuleSet::ALL))?;
     // The pass with no rule: the lex of every unit's own runs, the block and test tracking, the
     // children's scopes. What the rules add is the rest.
-    let (bare_one, _) = timed(cx, &clock, &files, true, &|f: &File| {
-        let alloc = heap.alloc();
-        let mut found = Findings::new_in(alloc);
-        with alloc = alloc { f.lint_all(&none, &mut found, |_, _, _, _, _| {}).free(); }
-        0
-    })?;
+    let (bare_one, _) = timed(cx, &clock, &files, true, &|f: &File| lint_file(f, heap, &none))?;
+    if lex_one == 0.0 || lex_all == 0.0 {
+        return Err(Error::new("run: lexer time below clock resolution, use a larger input"));
+    }
     out.line(cx, format_args!("1 worker, no rule enabled: {}", Ms(bare_one)))?;
     out.line(cx, format_args!("tokens {tokens}  findings {found}"))?;
     out.line(cx, format_args!("1 worker:  lint {}  lex (floor) {}  ratio {:.2}", Ms(lint_one), Ms(lex_one), lint_one / lex_one))?;
@@ -479,12 +488,13 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
     };
     let mut kept = LinearGuard::new(Vec::with_capacity(largest.units.len()), move |kept| kept.drop_with(alloc));
     let mut found = Findings::new_in(alloc);
-    let old_variants = Variants::gather(&largest.text, alloc).unwrap_or_else(|error| panic!("{error:?}"));
+    let old_variants = Variants::gather(&largest.text, alloc)
+        .map_err(|error| Error::new(format_in!(cx.frame(), "{}: {error:?}", largest.path.as_str()).as_str()))?;
     let scopes = largest.lint_all(&RuleSet::ALL, &mut found, |u, scope, _, findings, _| {
         let unit = largest.units[u];
         let reads = old_variants.unit_key(unit.base, unit.end - unit.base, holes_in(unit, &largest.holes));
         kept.push(((largest.lint_bytes_key(unit), scope.key(), reads), findings.len()));
-    });
+    })?;
     let mut scopes = LinearGuard::new(scopes, move |scopes| scopes.drop_with(alloc));
     let mut edited = String::new();
     edited.push_str(&largest.text[..at]);
@@ -495,8 +505,8 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
     for part in largest.parts.iter() {
         parts.push(String::from_str(part.as_str()));
     }
-    let after = plan(cx, parts, edited)?;
-    let outlined = seconds_since(&clock, start);
+    let after = LinearGuard::new(plan(cx, parts, edited)?, move |file| file.drop_with(alloc));
+    let outlined = seconds_since(&clock, start)?;
     let mut found = Findings::new_in(alloc);
     // The edit adds no item, so unit `u` is the same entry before and after: a hit's children
     // start from the scopes the first run gave them, and a linted parent overwrites them.
@@ -504,7 +514,11 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
     let mut reused_findings = 0;
     let start = clock.now();
     // The file's `variant-count` fact is gathered again: an edit's cost includes it.
-    let variants = Variants::gather(&after.text, alloc).unwrap_or_else(|error| panic!("{error:?}"));
+    let variants = Variants::gather(&after.text, alloc)
+        .map_err(|error| Error::new(format_in!(cx.frame(), "{}: {error:?}", largest.path.as_str()).as_str()))?;
+    if after.units.len() != kept.len() {
+        return Err(Error::new("run: the benchmark edit changed the number of lint units"));
+    }
     for (u, &unit) in after.units.iter().enumerate() {
         let holes = holes_in(unit, &after.holes);
         let reads = variants.unit_key(unit.base, unit.end - unit.base, holes);
@@ -522,11 +536,11 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
                     scopes[child as usize] = *scope;
                 }
             }
-            Err(error) => panic!("{error:?}"),
+            Err(error) => return Err(Error::new(format_in!(cx.frame(), "{}: unit {u}: {error:?}", after.path.as_str()).as_str())),
         }
     }
-    let relint = seconds_since(&clock, start);
-    let printed = out.line(
+    let relint = seconds_since(&clock, start)?;
+    out.line(
         cx,
         format_args!(
             "one edit in {} ({} units): outline again {}, lint {} of {} units again in {:.1} us, findings now {}",
@@ -538,8 +552,6 @@ fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, root: Dir<ReadWr
             relint * 1e6,
             reused_findings + found.list.len()
         ),
-    );
-    after.drop_with(alloc);
-    printed?;
+    )?;
     Ok(())
 }

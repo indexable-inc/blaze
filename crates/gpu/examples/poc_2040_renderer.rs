@@ -54,6 +54,13 @@ const HEIGHT: usize = 360;
 const TILE_DIM: usize = 16;
 const MAX_BOUNCE_WAVES: u32 = 4;
 
+// SceneRoot packs both dimensions into one word, and dispatch uses nonzero tiles.
+const _: () = {
+    assert!(WIDTH > 0 && WIDTH <= u16::MAX as usize);
+    assert!(HEIGHT > 0 && HEIGHT <= u16::MAX as usize);
+    assert!(TILE_DIM > 0 && TILE_DIM <= u16::MAX as usize);
+};
+
 // Coarse enclosing AABB strictly containing the icosahedron, pedestal, and all 4 spheres.
 const SCENE_AABB_MIN: Vec3 = vec3(-3.2, -0.1, -2.3);
 const SCENE_AABB_MAX: Vec3 = vec3(3.0, 2.5, 1.6);
@@ -80,8 +87,8 @@ struct SceneRoot {
 
 #[inline]
 const fn split_gpu_addr(addr: GpuAddr) -> [u32; 2] {
-    let raw = addr.raw();
-    [raw as u32, (raw >> 32) as u32]
+    let [a, b, c, d, e, f, g, h] = addr.raw().to_le_bytes();
+    [u32::from_le_bytes([a, b, c, d]), u32::from_le_bytes([e, f, g, h])]
 }
 
 /// Encodes 8 `f32` procedural material parameters into a 256-bit (32-byte) `TexDesc256`.
@@ -121,11 +128,11 @@ struct Sphere {
 
 #[derive(Copy, Clone)]
 struct RayTask {
-    pixel_idx: u32,
+    pixel_idx: usize,
     origin: Vec3,
     dir: Vec3,
     throughput: Vec3,
-    depth: u8,
+    depth: u32,
 }
 
 impl Default for RayTask {
@@ -970,7 +977,7 @@ fn eval_floor_material(p: Vec3, t: f32, floor_params: &[f32; 8]) -> (Vec3, Vec3,
     // Subtle checker micro-contrast in dark obsidian floor tiles.
     let cx = floor(p.x * scale) as i32;
     let cz = floor(p.z * scale) as i32;
-    let checker = if ((cx + cz) & 1) == 0 { 1.0 } else { 0.72 };
+    let checker = if ((cx ^ cz) & 1) == 0 { 1.0 } else { 0.72 };
     let albedo = base_col * checker;
 
     let accent_mix = saturate(abs(p.z) * 0.06);
@@ -1054,7 +1061,7 @@ fn render_scene(
                             + cam_up * (ndc_y * tan_half_fov),
                     );
                     initial[count] = RayTask {
-                        pixel_idx: (py * WIDTH + px) as u32,
+                        pixel_idx: py * WIDTH + px,
                         origin: cam_pos,
                         dir,
                         throughput: Vec3::splat(1.0),
@@ -1082,7 +1089,7 @@ fn render_scene(
                         }
                     }
 
-                    let px_slot = &mut hdr_fb[task.pixel_idx as usize];
+                    let px_slot = &mut hdr_fb[task.pixel_idx];
 
                     if hit_floor {
                         let p = task.origin + task.dir * closest_t;
@@ -1103,7 +1110,7 @@ fn render_scene(
                         *px_slot += task.throughput * shaded;
 
                         // Spawn specular reflection ray off glossy cyber floor within foreground range.
-                        if task.depth + 1 < MAX_BOUNCE_WAVES as u8 && closest_t < 18.0 {
+                        if task.depth + 1 < MAX_BOUNCE_WAVES && closest_t < 18.0 {
                             let ndotv = saturate(dot(n, view_dir));
                             let fres = schlick_fresnel(ndotv, vec3(0.08, 0.09, 0.12))
                                 * (0.62 * grid_fade * fog);
@@ -1155,7 +1162,7 @@ fn render_scene(
                                 vec3(0.35, 0.92, 1.15) * (edge_glow * 0.75) + irid * 0.14;
                             *px_slot += task.throughput * (direct + emissive);
 
-                            if task.depth + 1 < MAX_BOUNCE_WAVES as u8 {
+                            if task.depth + 1 < MAX_BOUNCE_WAVES {
                                 let fres = schlick_fresnel(
                                     ndotv,
                                     lerp(vec3(0.18, 0.24, 0.35), irid, 0.55),
@@ -1188,7 +1195,7 @@ fn render_scene(
                             let emissive = vec3(0.18, 0.85, 1.00) * (trim * 0.85);
                             *px_slot += task.throughput * (direct + emissive);
 
-                            if task.depth + 1 < MAX_BOUNCE_WAVES as u8 {
+                            if task.depth + 1 < MAX_BOUNCE_WAVES {
                                 let fres = schlick_fresnel(ndotv, vec3(0.12, 0.14, 0.18));
                                 let refl_tp = task.throughput * fres * 0.45;
                                 if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.04 {
@@ -1228,7 +1235,7 @@ fn render_scene(
                                     );
                                     *px_slot += task.throughput * (direct * 0.35);
 
-                                    if task.depth + 1 < MAX_BOUNCE_WAVES as u8 {
+                                    if task.depth + 1 < MAX_BOUNCE_WAVES {
                                         let fres = schlick_fresnel(ndotv, albedo);
                                         let refl_tp = task.throughput * fres * 0.94;
                                         if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.03 {
@@ -1267,7 +1274,7 @@ fn render_scene(
                                     );
                                     *px_slot += task.throughput * direct;
 
-                                    if task.depth + 1 < MAX_BOUNCE_WAVES as u8 {
+                                    if task.depth + 1 < MAX_BOUNCE_WAVES {
                                         let fres = schlick_fresnel(ndotv, albedo);
                                         let refl_tp = task.throughput * fres * 0.78;
                                         if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.03 {
@@ -1299,7 +1306,7 @@ fn render_scene(
                                     );
                                     *px_slot += task.throughput * direct;
 
-                                    if task.depth + 1 < MAX_BOUNCE_WAVES as u8 {
+                                    if task.depth + 1 < MAX_BOUNCE_WAVES {
                                         let fres = schlick_fresnel(
                                             ndotv,
                                             lerp(vec3(0.14, 0.35, 0.42), albedo, 0.65),
@@ -1382,42 +1389,48 @@ fn adler32(data: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 
-fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) -> Result<(), &'static str> {
+    let len = i32::try_from(data.len()).map_err(|_| "PNG chunk exceeds 31-bit length")?;
+    out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(chunk_type);
     out.extend_from_slice(data);
     out.extend_from_slice(&crc32_ieee(chunk_type, data).to_be_bytes());
+    Ok(())
 }
 
-fn encode_png_rgb24(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
-    let w = width as usize;
-    let h = height as usize;
-    assert_eq!(rgb.len(), w * h * 3, "RGB24 buffer size must equal width * height * 3");
+fn encode_png_rgb24(w: usize, h: usize, rgb: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let width = i32::try_from(w).map_err(|_| "PNG width exceeds 31 bits")?;
+    let height = i32::try_from(h).map_err(|_| "PNG height exceeds 31 bits")?;
+    let stride = w.checked_mul(3).ok_or("RGB24 stride overflow")?;
+    if w == 0 || h == 0 || stride.checked_mul(h) != Some(rgb.len()) {
+        return Err("invalid RGB24 dimensions or buffer size");
+    }
 
     // Raw PNG scanlines: filter byte `0` (None) followed by `width * 3` RGB bytes per row.
-    let stride = w * 3;
-    let mut raw = Vec::with_capacity(h * (1 + stride));
+    let raw_len = rgb.len().checked_add(h).ok_or("PNG scanline size overflow")?;
+    let block_count = raw_len.div_ceil(65_535);
+    let zlib_len = raw_len.checked_add(block_count * 5 + 6).ok_or("zlib size overflow")?;
+    // One IDAT chunk, plus 57 bytes for the signature, headers, CRCs and IHDR data.
+    if zlib_len > i32::MAX as usize || zlib_len > isize::MAX as usize - 57 {
+        return Err("image too large for single-chunk PNG encoder");
+    }
+    let mut raw = Vec::with_capacity(raw_len);
     for row in rgb.chunks_exact(stride) {
         raw.push(0u8);
         raw.extend_from_slice(row);
     }
 
     // Zlib stream (RFC 1950) wrapping uncompressed DEFLATE stored blocks (RFC 1951).
-    let block_count = raw.len().div_ceil(65_535).max(1);
-    let mut zlib = Vec::with_capacity(2 + raw.len() + block_count * 5 + 4);
+    let mut zlib = Vec::with_capacity(zlib_len);
     zlib.push(0x78); // CMF: DEFLATE, 32 KiB window
     zlib.push(0x01); // FLG: no preset dict, FCHECK satisfies (0x7801 % 31 == 0)
 
-    let mut offset = 0usize;
-    while offset < raw.len() {
-        let end = (offset + 65_535).min(raw.len());
-        let is_final = end == raw.len();
-        let len = (end - offset) as u16;
-        zlib.push(u8::from(is_final));
+    for (i, block) in raw.chunks(65_535).enumerate() {
+        let len = u16::try_from(block.len()).map_err(|_| "DEFLATE block too large")?;
+        zlib.push(u8::from(i + 1 == block_count));
         zlib.extend_from_slice(&len.to_le_bytes());
         zlib.extend_from_slice(&(!len).to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..end]);
-        offset = end;
+        zlib.extend_from_slice(block);
     }
     zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
 
@@ -1432,10 +1445,10 @@ fn encode_png_rgb24(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     ihdr[10] = 0; // DEFLATE compression
     ihdr[11] = 0; // Adaptive filtering
     ihdr[12] = 0; // No interlace
-    push_png_chunk(&mut png, b"IHDR", &ihdr);
-    push_png_chunk(&mut png, b"IDAT", &zlib);
-    push_png_chunk(&mut png, b"IEND", &[]);
-    png
+    push_png_chunk(&mut png, b"IHDR", &ihdr)?;
+    push_png_chunk(&mut png, b"IDAT", &zlib)?;
+    push_png_chunk(&mut png, b"IEND", &[])?;
+    Ok(png)
 }
 
 // ---------------------------------------------------------------------------
@@ -2113,7 +2126,7 @@ inline void eval_floor_material(
 
     int cx = int(floor(p.x * scale));
     int cz = int(floor(p.z * scale));
-    float checker = (((cx + cz) & 1) == 0) ? 1.0f : 0.72f;
+    float checker = (((cx ^ cz) & 1) == 0) ? 1.0f : 0.72f;
     out_albedo = base_col * checker;
 
     float accent_mix = saturate(fabs(p.z) * 0.06f);
@@ -2415,14 +2428,16 @@ fn render_scene_metal(
     let info = device.info();
     let device_name = info.name.as_str().to_owned();
     let has_unified_memory = info.has_unified_memory;
-    let working_set_bytes = info.recommended_max_working_set_bytes as u64;
+    let working_set_bytes = info.recommended_max_working_set_bytes;
 
     // Buffer #1: packed triangle geometry (20 crystal + 18 pedestal = 38 triangles).
     let mut tri_buf = device
         .new_buffer_shared(tris.len() * core::mem::size_of::<MetalTriangle>())
         .map_err(|e| format!("failed to allocate Metal triangles buffer: {e}"))?;
     {
-        let dst = tri_buf.as_mut_slice::<MetalTriangle>();
+        let dst = tri_buf
+            .try_as_mut_slice::<MetalTriangle>()
+            .map_err(|e| format!("failed to map MetalTriangle buffer: {e}"))?;
         for (i, (tri, norm)) in tris.iter().zip(tri_normals.iter()).enumerate() {
             dst[i] = MetalTriangle {
                 v0: [tri.v0.x, tri.v0.y, tri.v0.z, 0.0],
@@ -2439,7 +2454,9 @@ fn render_scene_metal(
         .new_buffer_shared(spheres.len() * core::mem::size_of::<MetalSphere>())
         .map_err(|e| format!("failed to allocate Metal spheres buffer: {e}"))?;
     {
-        let dst = sph_buf.as_mut_slice::<MetalSphere>();
+        let dst = sph_buf
+            .try_as_mut_slice::<MetalSphere>()
+            .map_err(|e| format!("failed to map MetalSphere buffer: {e}"))?;
         for (i, sph) in spheres.iter().enumerate() {
             let (mat_kind, tex_id) = match sph.material {
                 SphereMaterial::MirrorChrome => (SPHERE_MAT_MIRROR_CHROME, 0),
@@ -2467,7 +2484,12 @@ fn render_scene_metal(
         .map_err(|e| format!("failed to upload Metal desc_heap buffer: {e}"))?;
 
     // Buffer #4: RGBA8 framebuffer in unified memory (`StorageModeShared`, zero-copy readback).
-    let fb_len = width * height * 4;
+    let fb_len = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        // The shader indexes RGBA bytes with a 32-bit uint.
+        .filter(|&bytes| bytes > 0 && u32::try_from(bytes).is_ok() && bytes <= isize::MAX as usize)
+        .ok_or_else(|| format!("invalid Metal framebuffer size {width}x{height}"))?;
     let fb_buf = device
         .new_buffer_shared(fb_len)
         .map_err(|e| format!("failed to allocate Metal framebuffer: {e}"))?;
@@ -2497,16 +2519,19 @@ fn render_scene_metal(
         sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
         scene_aabb_min: [SCENE_AABB_MIN.x, SCENE_AABB_MIN.y, SCENE_AABB_MIN.z, 0.0],
         scene_aabb_max: [SCENE_AABB_MAX.x, SCENE_AABB_MAX.y, SCENE_AABB_MAX.z, 0.0],
-        width: width as u32,
-        height: height as u32,
-        tri_count: tris.len() as u32,
-        sphere_count: spheres.len() as u32,
+        width: u32::try_from(width).map_err(|e| format!("invalid Metal width: {e}"))?,
+        height: u32::try_from(height).map_err(|e| format!("invalid Metal height: {e}"))?,
+        tri_count: u32::try_from(tris.len()).map_err(|e| format!("too many triangles: {e}"))?,
+        sphere_count: u32::try_from(spheres.len()).map_err(|e| format!("too many spheres: {e}"))?,
         tex_base_floor: scene_root.tex_base_floor,
         tex_base_gold: scene_root.tex_base_gold,
         tex_base_sky: scene_root.tex_base_sky,
         samples_per_pixel,
     };
-    root_buf.as_mut_slice::<MetalSceneRoot>()[0] = root_payload;
+    root_buf
+        .try_as_mut_slice::<MetalSceneRoot>()
+        .map_err(|e| format!("failed to map MetalSceneRoot buffer: {e}"))?
+        .copy_from_slice(&[root_payload]);
 
     let kernel = device
         .compile_msl(METAL_RENDER_2040_MSL, "render_2040_scene")
@@ -2534,8 +2559,10 @@ fn render_scene_metal(
     host_ns_samples.sort_unstable();
 
     // Zero-copy readback from unified memory RGBA8 -> RGB24 for PNG encoding.
-    let rgba = fb_buf.as_slice::<u8>();
-    let mut rgb = Vec::with_capacity(width * height * 3);
+    let rgba = fb_buf
+        .try_as_slice::<u8>()
+        .map_err(|e| format!("failed to map Metal framebuffer: {e}"))?;
+    let mut rgb = Vec::with_capacity(fb_len / 4 * 3);
     for px in rgba.chunks_exact(4) {
         rgb.push(px[0]);
         rgb.push(px[1]);
@@ -2596,7 +2623,7 @@ fn render_cpu_pixel(
     let mut hdr = Vec3::splat(0.0);
     let mut rays_traced = 0u64;
 
-    for depth in 0..MAX_BOUNCE_WAVES as u8 {
+    for depth in 0..MAX_BOUNCE_WAVES {
         rays_traced += 1;
         let ray = Ray { origin, dir, tmin: 1e-3, tmax: 90.0 };
         let tlas_hit = trace_tlas_unified(tlas, spheres, ray);
@@ -2625,7 +2652,7 @@ fn render_cpu_pixel(
             let shaded = lerp(horizon_sky, direct + emissive, fog);
             hdr += throughput * shaded;
 
-            if depth + 1 < MAX_BOUNCE_WAVES as u8 && closest_t < 18.0 {
+            if depth + 1 < MAX_BOUNCE_WAVES && closest_t < 18.0 {
                 let ndotv = saturate(dot(n, view_dir));
                 let fres =
                     schlick_fresnel(ndotv, vec3(0.08, 0.09, 0.12)) * (0.62 * grid_fade * fog);
@@ -2669,7 +2696,7 @@ fn render_cpu_pixel(
                 let emissive = vec3(0.35, 0.92, 1.15) * (edge_glow * 0.75) + irid * 0.14;
                 hdr += throughput * (direct + emissive);
 
-                if depth + 1 < MAX_BOUNCE_WAVES as u8 {
+                if depth + 1 < MAX_BOUNCE_WAVES {
                     let fres = schlick_fresnel(ndotv, lerp(vec3(0.18, 0.24, 0.35), irid, 0.55));
                     let refl_tp = throughput * fres * 0.85;
                     if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.03 {
@@ -2696,7 +2723,7 @@ fn render_cpu_pixel(
                 let emissive = vec3(0.18, 0.85, 1.00) * (trim * 0.85);
                 hdr += throughput * (direct + emissive);
 
-                if depth + 1 < MAX_BOUNCE_WAVES as u8 {
+                if depth + 1 < MAX_BOUNCE_WAVES {
                     let fres = schlick_fresnel(ndotv, vec3(0.12, 0.14, 0.18));
                     let refl_tp = throughput * fres * 0.45;
                     if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.04 {
@@ -2734,7 +2761,7 @@ fn render_cpu_pixel(
                         );
                         hdr += throughput * (direct * 0.35);
 
-                        if depth + 1 < MAX_BOUNCE_WAVES as u8 {
+                        if depth + 1 < MAX_BOUNCE_WAVES {
                             let fres = schlick_fresnel(ndotv, albedo);
                             let refl_tp = throughput * fres * 0.94;
                             if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.03 {
@@ -2765,7 +2792,7 @@ fn render_cpu_pixel(
                         );
                         hdr += throughput * direct;
 
-                        if depth + 1 < MAX_BOUNCE_WAVES as u8 {
+                        if depth + 1 < MAX_BOUNCE_WAVES {
                             let fres = schlick_fresnel(ndotv, albedo);
                             let refl_tp = throughput * fres * 0.78;
                             if refl_tp.x.max(refl_tp.y).max(refl_tp.z) > 0.03 {
@@ -2794,7 +2821,7 @@ fn render_cpu_pixel(
                         );
                         hdr += throughput * direct;
 
-                        if depth + 1 < MAX_BOUNCE_WAVES as u8 {
+                        if depth + 1 < MAX_BOUNCE_WAVES {
                             let fres =
                                 schlick_fresnel(ndotv, lerp(vec3(0.14, 0.35, 0.42), albedo, 0.65));
                             let refl_tp = throughput * fres * 0.84;
@@ -3152,7 +3179,13 @@ fn main() -> ExitCode {
             }
         };
 
-        let png_bytes = encode_png_rgb24(args.width as u32, args.height as u32, &rgb);
+        let png_bytes = match encode_png_rgb24(args.width, args.height, &rgb) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                drop(writeln!(std::io::stderr().lock(), "error: PNG encoding failed: {err}"));
+                return ExitCode::FAILURE;
+            }
+        };
         if let Err(err) = fs::write(&args.out_path, &png_bytes) {
             drop(writeln!(
                 std::io::stderr().lock(),
@@ -3194,7 +3227,13 @@ fn main() -> ExitCode {
     let (rgb, wl_stats) = render_scene(&scene_root, &desc_heap, &tlas, &tri_normals, &spheres);
 
     // Step 4: Zero-dep pure-Rust uncompressed-deflate PNG encoding + write to disk.
-    let png_bytes = encode_png_rgb24(WIDTH as u32, HEIGHT as u32, &rgb);
+    let png_bytes = match encode_png_rgb24(WIDTH, HEIGHT, &rgb) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            drop(writeln!(std::io::stderr().lock(), "error: PNG encoding failed: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
     if let Err(err) = fs::write(&args.out_path, &png_bytes) {
         drop(writeln!(std::io::stderr().lock(), "error: failed to write {}: {err}", args.out_path));
         return ExitCode::FAILURE;

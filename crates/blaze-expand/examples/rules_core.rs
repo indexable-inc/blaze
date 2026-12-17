@@ -11,8 +11,6 @@
 //! `examplerun.sh blaze-expand rules_core <rust-src>/library [--reps N] [--show N]
 //! [--check FILE | --record FILE] [--only]`
 
-#![feature(allocator_api)]
-
 #[path = "rules_compare/compare.rs"]
 mod compare;
 
@@ -23,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use blaze_expand::{
-    Call, CallSite, Ctx, DefAt, DefSite, Edition, ExpandCx, ExpandError, Expanded, Export,
+    Call, CallSite, DefAt, DefSite, Edition, ExpandCx, ExpandError, Expanded, Export,
     HostAsk, HostError, HostWhy, IncludeAs, Included, LocalInner, MacroDefinition, NestedKind,
     Place, PlaceOf, Prepared, ProcCall, Produced, TokenKind, TokenStream, call_key,
     expand_prepared, find_calls, lex, prepare,
@@ -36,25 +34,27 @@ struct Counting;
 
 static BYTES: AtomicU64 = AtomicU64::new(0);
 
-// SAFETY: forwards to `System`, counting.
+// SAFETY: every allocation operation delegates unchanged to System. The counter
+// uses only non-allocating, non-panicking atomic operations.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        // SAFETY: the caller's contract.
+        // SAFETY: forward the caller's valid nonzero layout and return System's pointer unchanged.
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: the caller's contract.
+        // SAFETY: this live pointer came from System with the caller's matching layout.
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        // SAFETY: the caller's contract.
+        // SAFETY: System zeroes the caller's valid nonzero layout on success.
         unsafe { System.alloc_zeroed(layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         BYTES.fetch_add(new_size.saturating_sub(layout.size()) as u64, Ordering::Relaxed);
-        // SAFETY: the caller's contract.
+        // SAFETY: System owns the live allocation. Its original layout and the
+        // caller's valid nonzero replacement size are passed through unchanged.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -108,7 +108,7 @@ struct CallAt {
 }
 
 fn site() -> CallSite {
-    CallSite { edition: Edition::E2024, panic_edition: Edition::E2024, ctx: Ctx::root(Edition::E2024) }
+    CallSite::root(Edition::E2024)
 }
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -213,7 +213,10 @@ fn main() {
                     NestedKind::MacroRules => {
                         let Some(name_at) = call.name else { continue };
                         let at = DefAt {
-                            site: DefSite { krate: CrateItemKey(ContentId([krate as u8 + 1; 32])), module: None },
+                            site: DefSite {
+                                krate: CrateItemKey(ContentId([u8::try_from(krate + 1).expect("three crates"); 32])),
+                                module: None,
+                            },
                             edition: Edition::E2024,
                             export: Export::Exported,
                             local_inner: LocalInner::No,
@@ -233,7 +236,7 @@ fn main() {
                         let Some(name) = last_ident(stream, call.path.start, call.path.end) else { continue };
                         calls.push(CallAt { krate, name, input: leak(input), file, depth: 0 });
                     }
-                    _ => {}
+                    NestedKind::Macro2 => {}
                 }
             }
         }
@@ -370,6 +373,10 @@ fn main() {
     if reps == 0 {
         return;
     }
+    if pairs.is_empty() {
+        eprintln!("rules_core: no calls to measure");
+        return;
+    }
     let run = |pairs: &[(usize, &'static TokenStream<'static>)]| {
         let bytes0 = BYTES.load(Ordering::Relaxed);
         let start = Instant::now();
@@ -383,8 +390,8 @@ fn main() {
                 n += 1;
             }
         }
-        let secs = start.elapsed().as_secs_f64();
-        let bytes = BYTES.load(Ordering::Relaxed) - bytes0;
+        let secs = start.elapsed().as_secs_f64().max(1e-9);
+        let bytes = BYTES.load(Ordering::Relaxed).wrapping_sub(bytes0);
         (n as f64 / secs, bytes as f64 / n as f64, secs)
     };
     if only {
@@ -416,7 +423,7 @@ fn main() {
             n += 1;
         }
     }
-    let floor_secs = start.elapsed().as_secs_f64();
+    let floor_secs = start.elapsed().as_secs_f64().max(1e-9);
     let exact: usize = results
         .iter()
         .map(|result| match result {
@@ -429,7 +436,7 @@ fn main() {
                     + exp.notes.len()
                     + exp.diagnostics.len() * size_of::<blaze_expand::Diagnostic>()
             }
-            _ => 0,
+            Ok(Expanded::NeedsExpanded(_)) | Err(_) => 0,
         })
         .sum();
     let floor_bytes = exact as f64 / results.len() as f64;
@@ -439,11 +446,15 @@ fn main() {
     println!(
         "  floor (write the output once; its tables at their lengths): {floor_rate:.0} expansions/s, {floor_bytes:.0} bytes a call"
     );
-    println!(
-        "  against the floor: {:.2}x its time, {:.2}x its bytes",
-        floor_rate / rate,
-        bytes / floor_bytes
-    );
+    if exact == 0 {
+        println!("  against the floor: {:.2}x its time, no output bytes to compare", floor_rate / rate);
+    } else {
+        println!(
+            "  against the floor: {:.2}x its time, {:.2}x its bytes",
+            floor_rate / rate,
+            bytes / floor_bytes
+        );
+    }
     // `--oracle`: both matchers on every arm tried; a difference fails the run.
     let [equal, different, exact, failed, calls] = blaze_expand::rules_oracle_counts();
     if calls > 0 {

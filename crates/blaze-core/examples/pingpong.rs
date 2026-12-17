@@ -1,8 +1,7 @@
 //! Round trips between two threads pinned to the CPUs named, through one cache line they
 //! spin on and through a channel one of them sleeps on: what handing work from one core to
 //! another costs. `cargo run --release -p blaze-core --example pingpong -- A B [ROUNDS]`
-#![allow(clippy::print_stdout)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -18,7 +17,7 @@ mod affinity {
             use blaze_sys::posix::thread::{cpu_set_t, set_affinity};
 
             let mut set = cpu_set_t::EMPTY;
-            set.insert(cpu);
+            assert!(set.insert(cpu), "CPU {cpu} exceeds the affinity mask");
             let pinned = set_affinity(&set);
             assert!(pinned.is_ok(), "pinning to CPU {cpu}: {pinned:?}");
         }
@@ -31,15 +30,16 @@ mod affinity {
 #[repr(align(128))]
 struct Line(AtomicU64);
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "measures the bare handoff of a cache line, which any bounded spin adds rounds to"
-)]
 fn spun(a: usize, b: usize, rounds: u64) -> Duration {
     let line = Line(AtomicU64::new(0));
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        // Neither side should spin forever if the other fails to pin.
+        pin(a);
+        let (ready, started) = blaze_core::chan::bounded(1);
+        let line = &line;
+        scope.spawn(move || {
             pin(b);
+            ready.send(()).expect("the timing thread is waiting");
             for round in 0..rounds {
                 while line.0.load(Ordering::Acquire) != 2 * round + 1 {
                     core::hint::spin_loop();
@@ -47,7 +47,7 @@ fn spun(a: usize, b: usize, rounds: u64) -> Duration {
                 line.0.store(2 * round + 2, Ordering::Release);
             }
         });
-        pin(a);
+        started.recv().expect("worker failed to pin");
         let start = Instant::now();
         for round in 0..rounds {
             line.0.store(2 * round + 1, Ordering::Release);
@@ -62,6 +62,7 @@ fn spun(a: usize, b: usize, rounds: u64) -> Duration {
 fn slept(a: usize, b: usize, rounds: u64) -> Duration {
     let (there, from_here) = blaze_core::chan::unbounded::<u64>();
     let (back, from_there) = blaze_core::chan::unbounded::<u64>();
+    pin(a);
     std::thread::scope(|scope| {
         scope.spawn(move || {
             pin(b);
@@ -71,7 +72,6 @@ fn slept(a: usize, b: usize, rounds: u64) -> Duration {
                 }
             }
         });
-        pin(a);
         let start = Instant::now();
         for round in 0..rounds {
             there.send(round).expect("the other thread is there");
@@ -83,19 +83,20 @@ fn slept(a: usize, b: usize, rounds: u64) -> Duration {
     })
 }
 
-fn main() {
-    let args: Vec<u64> = std::env::args()
-        .skip(1)
-        .map(|it| it.parse().expect("CPUs and rounds are numbers"))
-        .collect();
-    let [a, b, ..] = args[..] else {
-        panic!("usage: pingpong A B [ROUNDS]");
-    };
-    let rounds = args.get(2).copied().unwrap_or(1_000_000);
-    let (a, b) = (a as usize, b as usize);
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let mut args = std::env::args().skip(1);
+    let usage = "usage: pingpong A B [ROUNDS]";
+    let a: usize = args.next().ok_or(usage)?.parse()?;
+    let b: usize = args.next().ok_or(usage)?.parse()?;
+    let rounds: u64 = args.next().map(|n| n.parse()).transpose()?.unwrap_or(1_000_000);
+    if !(1..=u64::MAX / 2).contains(&rounds) {
+        return Err("ROUNDS must be positive and fit two handoffs per round".into());
+    }
     let per = |took: Duration, rounds: u64| took.as_nanos() as f64 / rounds as f64;
     let spin = per(spun(a, b, rounds), rounds);
     let sleep_rounds = (rounds / 10).max(1);
     let sleep = per(slept(a, b, sleep_rounds), sleep_rounds);
-    println!("cpus {a} {b}: round trip spinning {spin:.0} ns, through a channel {sleep:.0} ns");
+    writeln!(std::io::stdout(), "cpus {a} {b}: round trip spinning {spin:.0} ns, through a channel {sleep:.0} ns")?;
+    Ok(())
 }

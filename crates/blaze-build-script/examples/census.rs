@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 use blaze_fetch::{PackView, SourceId};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
-use blaze_own::{Alloc, CollectIn};
-use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Records, Resolution, Resolver, StoreSources, TargetDesc, UnitKind};
+use blaze_own::Alloc;
+use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Records, Resolution, Resolver, StoreSources, TargetDesc, UnitKind, scratch};
 
 /// `rustc --print cfg` for aarch64-apple-darwin, as blaze-unit-graph's example passes it.
 const MAC_CFG: &[(&str, Option<&str>)] = &[
@@ -81,7 +81,7 @@ fn mac(alloc: Alloc<'static>) -> TargetDesc<'static> {
     let cfg = MAC_CFG.iter().map(|(name, value)| match value {
         Some(v) => CfgAtom::pair(name, v, alloc),
         None => CfgAtom::flag(name, alloc),
-    }).collect_in(alloc);
+    });
     TargetDesc::new("aarch64-apple-darwin", cfg, alloc)
 }
 
@@ -122,21 +122,28 @@ fn layout(anchor: &Path, alloc: Alloc<'static>) -> Result<blaze_manifest::layout
 fn map(path: &Path) -> std::io::Result<&'static [u8]> {
     use std::os::fd::AsRawFd as _;
     let file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len() as usize;
+    let len = isize::try_from(file.metadata()?.len())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "record exceeds slice limit"))?
+        as usize;
     if len == 0 {
         return Ok(&[]);
     }
-    // SAFETY: a read-only private mapping of `len` bytes of an open file, which the store only
-    // ever replaces by a rename (the bytes under it never change); never unmapped, so the
-    // slice lives as long as the process.
+    // SAFETY: the descriptor stays open, the nonzero length comes from its metadata,
+    // and offset zero is page-aligned. The OS chooses the private read-only address.
     let ptr = unsafe { mmap(core::ptr::null_mut(), len, 1, 2, file.as_raw_fd(), 0) };
-    if ptr as isize == -1 {
+    if ptr.addr() == usize::MAX {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: mapped above, `len` bytes, readable for the rest of the process.
+    if ptr.is_null() {
+        return Err(std::io::Error::other("record mapped at address zero"));
+    }
+    // SAFETY: one non-null mapping of at most isize::MAX initialized bytes, aligned
+    // for u8. Store records are replaced by rename, never mutated or truncated in
+    // place. This process never unmaps the region or exposes a writable alias.
     Ok(unsafe { core::slice::from_raw_parts(ptr, len) })
 }
 
+// SAFETY: the 64-bit Darwin/Linux mmap ABI uses size_t, three ints and off_t.
 unsafe extern "C" {
     fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
 }
@@ -317,8 +324,9 @@ fn lex(text: &str) -> (String, Vec<String>) {
             i = j + 1;
             continue;
         }
-        code.push(b[i] as char);
-        i += 1;
+        let Some(ch) = text[i..].chars().next() else { break };
+        code.push(ch);
+        i += ch.len_utf8();
     }
     (code, strings)
 }
@@ -492,7 +500,7 @@ fn scan(files: &[(String, String)], seen: &mut Seen) {
             let arg: String = code[at..].chars().take_while(|c| *c != ')' && *c != '\n').collect();
             let what = match literal_at(&code, &strings, at) {
                 Some(lit) if arg.trim() == "\"\"" => lit.to_string(),
-                _ => arg.trim().to_string(),
+                Some(_) | None => arg.trim().to_string(),
             };
             seen.spawns.insert(format!("Command::new({what})"));
         }
@@ -624,9 +632,12 @@ fn main() {
             members.push((id, package));
         }
     }
-    let roots = members.iter().map(|(id, _)| *id).collect_in(alloc);
+    let mut roots = scratch(alloc);
+    for (id, _) in &members {
+        roots.push(*id);
+    }
     let ask: &'static Ask<'static> =
-        Box::leak(Box::new(Ask { roots, features: core::iter::empty().collect_in(alloc), all_features: false, no_default_features: false, tests: false }));
+        Box::leak(Box::new(Ask { roots, features: scratch(alloc), all_features: false, no_default_features: false, tests: false }));
     let target: &'static TargetDesc<'static> = Box::leak(Box::new(mac(alloc)));
     let mut res = Resolution::new(lock, target, target, ask, resolver, alloc);
     for (id, p) in members {
@@ -697,7 +708,8 @@ fn main() {
     }
     let mut native_rows = Vec::new();
     for at in &scripts {
-        let runner = blaze_build_script::native::runner(&graph, blaze_unit_graph::UnitId(*at as u32), alloc);
+        let id = blaze_unit_graph::UnitId(u32::try_from(*at).expect("unit graph index fits UnitId"));
+        let runner = blaze_build_script::native::runner(&graph, id, alloc);
         let blaze_build_script::native::Runner::Native { because } = runner else { continue };
         let mut seen = vec![false; units.len()];
         let mut stack = vec![*at];
@@ -742,7 +754,7 @@ fn main() {
         let src = match (member_dirs.get(&unit.package), dirs.get(&unit.package)) {
             (Some(dir), _) => Src::Dir(dir),
             (None, Some((view, dir))) => Src::Pack(*view, dir, alloc),
-            _ => {
+            (None, None) => {
                 println!("  {key}: no files (not in the store)");
                 continue;
             }
@@ -800,7 +812,7 @@ fn main() {
     // Packages of the lock the graph did not reach: how many have a build script.
     let (mut with, mut without, mut absent) = (0, 0, 0);
     for (n, _) in lock.packages.iter().enumerate() {
-        let id = LockId(n as u32);
+        let id = LockId(u32::try_from(n).expect("package index fits LockId"));
         if reached.contains(&id) {
             continue;
         }
@@ -811,7 +823,7 @@ fn main() {
         let src = match (member_dirs.get(&id), dirs.get(&id)) {
             (Some(dir), _) => Src::Dir(dir),
             (None, Some((view, dir))) => Src::Pack(*view, dir, alloc),
-            _ => {
+            (None, None) => {
                 absent += 1;
                 continue;
             }

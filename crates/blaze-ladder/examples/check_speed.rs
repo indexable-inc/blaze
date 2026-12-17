@@ -17,6 +17,7 @@
 //! and splits the time between the world's answers, hashing them and the rest; each pass prints
 //! the sums. Fills per round (the records front2 makes between rounds) are not counted.
 
+#![forbid(unsafe_code)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::host_glue]
@@ -77,7 +78,7 @@ enum Target<'n> {
 }
 
 struct Entry<'n> {
-    order: (u32, u32, u32, u64),
+    order: (u32, usize, usize, u64),
     target: Target<'n>,
     path: String,
     bytes: usize,
@@ -134,7 +135,7 @@ struct Mono(Instant);
 
 impl Clock for Mono {
     fn now_ns(&self) -> u64 {
-        self.0.elapsed().as_nanos() as u64
+        ns(self.0)
     }
 }
 
@@ -148,7 +149,7 @@ fn tally_lines(label: &str, recs: &[&Rec], out: &mut String) {
     let rounds: Vec<u64> = recs.iter().map(|r| r.tally.checks).collect();
     let mut hist = [0usize; 6];
     for &n in &rounds {
-        hist[(n.max(1) as usize - 1).min(5)] += 1;
+        hist[n.clamp(1, 6) as usize - 1] += 1;
     }
     out.push_str(&format!(
         "{label} rounds: {} checks for {} bodies; bodies by rounds 1:{} 2:{} 3:{} 4:{} 5:{} 6+:{}\n",
@@ -191,7 +192,7 @@ fn tally_lines(label: &str, recs: &[&Rec], out: &mut String) {
         ms(t.check_ns),
         ms(t.world_ns),
         ms(t.hash_ns),
-        ms(t.check_ns.saturating_sub(t.world_ns + t.hash_ns)),
+        ms(t.check_ns.saturating_sub(t.world_ns.saturating_add(t.hash_ns))),
         ms(t.convert_ns)
     ));
     let s = t.solve;
@@ -211,7 +212,7 @@ fn tally_lines(label: &str, recs: &[&Rec], out: &mut String) {
     ));
     out.push_str(&format!(
         "{label} checker phases: walk and rules (all less world answers, hashing, solver calls and fact fills; a fill's asks are taken off twice, so a lower bound) {}\n",
-        ms(t.check_ns.saturating_sub(t.world_ns + t.hash_ns + s.ns + t.convert_ns))
+        ms(t.check_ns.saturating_sub(t.world_ns.saturating_add(t.hash_ns).saturating_add(s.ns).saturating_add(t.convert_ns)))
     ));
 }
 
@@ -237,7 +238,7 @@ fn kinds(s: &Store<'_>) -> String {
 }
 
 fn ns(t: Instant) -> u64 {
-    t.elapsed().as_nanos() as u64
+    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 fn ms(n: u64) -> String {
@@ -258,8 +259,8 @@ fn maxrss_mb() -> f64 {
     #[cfg(target_os = "macos")]
     let b = ru.max_rss_bytes as f64;
     #[cfg(target_os = "linux")]
-    let b = (ru.max_rss_kb as f64) * 1000.0;
-    if cfg!(target_os = "macos") { b / 1e6 } else { b / 1e3 }
+    let b = ru.max_rss_kb as f64 * 1024.0;
+    b / 1e6
 }
 
 fn load() -> f64 {
@@ -267,12 +268,13 @@ fn load() -> f64 {
 }
 
 /// p-th percentile (nearest rank) of sorted values.
-fn pct(sorted: &[u64], p: f64) -> u64 {
+fn pct(sorted: &[u64], p: usize) -> u64 {
     if sorted.is_empty() {
         return 0;
     }
-    let i = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
-    sorted[i.clamp(1, sorted.len()) - 1]
+    let p = p.clamp(1, 100);
+    let i = (sorted.len() / 100) * p + ((sorted.len() % 100) * p).div_ceil(100);
+    sorted[i - 1]
 }
 
 fn dist(label: &str, mut v: Vec<u64>) -> String {
@@ -283,10 +285,10 @@ fn dist(label: &str, mut v: Vec<u64>) -> String {
         v.len(),
         ms(sum),
         us(if v.is_empty() { 0 } else { sum / v.len() as u64 }),
-        us(pct(&v, 50.0)),
-        us(pct(&v, 90.0)),
-        us(pct(&v, 99.0)),
-        us(pct(&v, 100.0))
+        us(pct(&v, 50)),
+        us(pct(&v, 90)),
+        us(pct(&v, 99)),
+        us(pct(&v, 100))
     )
 }
 
@@ -295,8 +297,8 @@ fn make<'n>(r: &mut Records<'_, 'n>, w: Want) -> bool {
     loop {
         match r.store.ensure(r.names, r.keys, w) {
             Ok(()) => return true,
-            Err(error) if lens < MOST_LENS && error.need_const().is_some() => {
-                let c = error.need_const().expect("matched a missing constant");
+            Err(error) if lens < MOST_LENS => {
+                let Some(c) = error.need_const() else { return false };
                 lens += 1;
                 if eval_len(r, c).is_err() {
                     return false;
@@ -339,16 +341,17 @@ fn one<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, st: &mut St<'n>, prepar
                 Target::Free(lib) => lower_fn(r.names, prepared, r.keys, r.store, lib),
                 Target::Member { container, name } => match r.keys.filed_member(checker_of(container), MemberKind::Fn, name) {
                     Some(k) if !r.store.fn_gaps.contains_key(&k) => lower_member(r.names, prepared, r.keys, r.store, k),
-                    _ => {
+                    Some(_) | None => {
                         rec.lower_ns = ns(l0);
                         return Outcome::LowerFail;
                     }
                 },
             };
-            let c = match &lowered {
-                Err(error) if lens < MOST_LENS && error.need_const().is_some() => error.need_const().expect("matched a missing constant"),
-                _ => break lowered,
-            };
+            let Err(error) = &lowered else { break lowered };
+            if lens >= MOST_LENS {
+                break lowered;
+            }
+            let Some(c) = error.need_const() else { break lowered };
             lens += 1;
             if eval_len(&mut r, c).is_err() {
                 rec.lower_ns = ns(l0);
@@ -378,11 +381,11 @@ fn one<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, st: &mut St<'n>, prepar
         rec.check_ns = ns(k0);
         match got {
             Ok(done) if done.diags.is_empty() => Outcome::Clean,
-            _ => Outcome::CheckFail,
+            Ok(_) | Err(_) => Outcome::CheckFail,
         }
     }));
     rec.outcome = got.unwrap_or(Outcome::Panic);
-    rec.heads_made = heads_of(&st.store) - h0;
+    rec.heads_made = heads_of(&st.store).saturating_sub(h0);
     rec.nodes_made = st.store.tys.len().saturating_sub(n0);
     rec
 }
@@ -418,49 +421,49 @@ fn pass_lines(label: &str, recs: &[Rec], out: &mut String) {
     ));
 }
 
-fn main() {
+fn main() -> Result<(), String> {
     // The program's one allocator, made at its top and handed down: a frame, whose memory comes
     // from the OS (no global heap). Each worker thread makes its own (below).
-    let held = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the program's frame");
+    let held = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).map_err(|e| format!("the program's frame: {e:?}"))?;
     let held_erased = blaze_own::Erased::new(&held);
     // The store's and the key map's tables are `'static` (front2 heads.rs `Store::new`, mod.rs
     // `Front2::new`), which a frame made here is not: until a tool's main is handed its heap,
     // the global allocator is the one it can name.
     let tables = blaze_own::Alloc::global();
     let start = Instant::now();
-    let args: Vec<String> = std::env::args().collect();
-    let cname = args.get(1).cloned().unwrap_or_else(|| "bstd".to_string());
+    let mut args = std::env::args().skip(1);
+    let cname = args.next().unwrap_or_else(|| "bstd".to_string());
     let mut threads = 0usize;
     let mut cap = usize::MAX;
-    let mut i = 2;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--threads" => threads = args.get(i + 1).and_then(|s| s.parse().ok()).expect("--threads N"),
-            "--cap" => cap = args.get(i + 1).and_then(|s| s.parse().ok()).expect("--cap M"),
-            other => panic!("unknown argument {other:?}: check_speed <crate> [--threads N] [--cap M]"),
-        }
-        i += 2;
+    while let Some(flag) = args.next() {
+        let value = match flag.as_str() {
+            "--threads" => &mut threads,
+            "--cap" => &mut cap,
+            other => return Err(format!("unknown argument {other:?}: check_speed <crate> [--threads N] [--cap M]")),
+        };
+        let raw = args.next().ok_or_else(|| format!("{flag} requires a value"))?;
+        *value = raw.parse().map_err(|e| format!("{flag} {raw:?}: {e}"))?;
     }
     let mut out = String::new();
     let threads_avail = std::thread::available_parallelism().map_or(0, |n| n.get());
     out.push_str(&format!("check_speed {cname}: cap {}, threads {threads}, cores {threads_avail}, load before {:.2}\n", if cap == usize::MAX { "none".to_string() } else { cap.to_string() }, load()));
 
     // Phase 0: names (not the subject).
-    let home = std::env::var("HOME").expect("HOME is set");
+    let home = std::env::var("HOME").map_err(|e| format!("HOME: {e}"))?;
     let shelf = format!("{home}/{}", blaze_paths::home::TOOLCHAIN);
     let t0 = Instant::now();
-    let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).unwrap_or_else(|e| panic!("the toolchain at {shelf}: {e}"));
+    let tc = Toolchain::open(&mut DirShelf::new(shelf.clone())).map_err(|e| format!("the toolchain at {shelf}: {e}"))?;
     let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
-    let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+    let edition = edition::PackageEdition::of_manifest(EDITION).map_err(|e| format!("edition {EDITION}: {e:?}"))?;
     let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
-    let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
+    let inputs = Inputs::new(&user, &tc).map_err(|e| format!("the crates: {e}"))?;
     let crates = inputs.crates();
-    let names: Names<'_> = inputs.resolve(&crates, held_erased.bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+    let names: Names<'_> = inputs.resolve(&crates, held_erased.bump()).map_err(|e| format!("resolve_crates: {e}"))?;
     out.push_str(&format!("phase names: toolchain opened and names resolved in {} (not the subject)\n", ms(ns(t0))));
     let sources = [SourceFile { path: "src/main.rs", text: MAIN }];
     let t0 = Instant::now();
-    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
-        let mut front = Front2::new(&names, &frame, &sources, tables).unwrap_or_else(|e| panic!("front2: {e}"));
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).map_err(|e| format!("the command's frame: {e:?}"))?;
+    let mut front = Front2::new(&names, &frame, &sources, tables).map_err(|e| format!("front2: {e}"))?;
     out.push_str(&format!("phase front2: Front2::new (keys filed, index) in {}\n", ms(ns(t0))));
     out.push_str(&format!(
         "sync: Names {} send {}; Front2 {} send {}; Store {} send {}; Buckets {} send {}; Consts {} send {}; Prepares {} send {}; Alloc {} send {}\n",
@@ -480,21 +483,21 @@ fn main() {
         SendP::<Alloc<'static>>::YES,
     ));
     let crate_names: Vec<&str> = crates.iter().map(|c| c.name).collect();
-    let Some(krate) = crate_names.iter().position(|n| *n == cname) else { panic!("no crate named {cname:?} among {crate_names:?}") };
+    let Some(krate) = crate_names.iter().position(|n| *n == cname) else { return Err(format!("no crate named {cname:?} among {crate_names:?}")) };
     let resolver = front.resolver;
     let cn = names.krate(krate);
     std::panic::set_hook(Box::new(|_| {}));
 
     // The crate's items, in file order (as the censuses).
-    let pos = |key: blaze_id::ItemKey, text: &str| -> (u32, u32, u32) {
+    let pos = |key: blaze_id::ItemKey, text: &str| -> (u32, usize, usize) {
         let mut k = key;
-        let mut inner: Option<u32> = None;
+        let mut inner: Option<usize> = None;
         let mut sub_text = text.as_ptr() as usize;
         for _ in 0..16 {
             let Some(p) = names.place(k) else { break };
             let Some((base, _)) = cn.outline_at(p.at) else { break };
             let b = base.as_ptr() as usize;
-            let off = if sub_text >= b && sub_text <= b + base.len() { (sub_text - b) as u32 } else { 0 };
+            let off = sub_text.checked_sub(b).filter(|&offset| offset <= base.len()).unwrap_or(0);
             match p.at {
                 At::File(f) => return (f, off, inner.map_or(0, |i| i + 1)),
                 At::Expansion(call) => {
@@ -507,8 +510,9 @@ fn main() {
         (u32::MAX, 0, inner.map_or(0, |i| i + 1))
     };
     let key_low = |k: blaze_id::ItemKey| -> u64 {
-        let s = format!("{k:x}");
-        u64::from_str_radix(&s[s.len().saturating_sub(16)..], 16).unwrap_or(0)
+        // The last 16 hex digits in ItemKey's display order.
+        let bytes = k.0.0;
+        u64::from_be_bytes([bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31]])
     };
     let items: Vec<(blaze_id::ItemKey, ItemDetail)> = names.items(krate).filter_map(|(k, _, _)| resolver.detail(k).map(|d| (k, d))).collect();
     let mut member_keys: BTreeSet<blaze_id::ItemKey> = BTreeSet::new();
@@ -520,30 +524,38 @@ fn main() {
         }
     }
     let mut entries: Vec<Entry<'_>> = Vec::new();
-    let mut head_items: Vec<((u32, u32, u32, u64), blaze_id::ItemKey, ItemDetail)> = Vec::new();
+    let mut head_items = Vec::new();
     for (k, d) in &items {
         if member_keys.contains(k) {
             continue;
         }
         let Some(it) = names.item_text(*k) else { continue };
         let (f, o, s) = pos(*k, it.text);
-        if matches!(d, ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union | ItemDetail::Trait | ItemDetail::TraitAlias | ItemDetail::Impl | ItemDetail::Fn { .. } | ItemDetail::Const { .. } | ItemDetail::Static { .. } | ItemDetail::TypeAlias) {
-            head_items.push(((f, o, s, key_low(*k)), *k, *d));
-        }
+        let (slot, want) = match d {
+            ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union => (0usize, Want::Adt(*k)),
+            ItemDetail::Trait => (1, Want::Head(*k)),
+            ItemDetail::TraitAlias => (2, Want::Head(*k)),
+            ItemDetail::Impl => (3, Want::Impl(*k)),
+            ItemDetail::Fn { .. } => (4, Want::Fn(*k)),
+            ItemDetail::Const { .. } => (5, Want::Fn(*k)),
+            ItemDetail::Static { .. } => (6, Want::Fn(*k)),
+            ItemDetail::TypeAlias => (7, Want::Head(*k)),
+            ItemDetail::Mod { .. } | ItemDetail::Use { .. } | ItemDetail::ExternCrate { .. }
+            | ItemDetail::ExternBlock { .. } | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef
+            | ItemDetail::MacroCall { .. } | ItemDetail::Variant { .. } | ItemDetail::Field { .. }
+            | ItemDetail::Error | ItemDetail::Unhandled { .. } => continue,
+        };
+        head_items.push(((f, o, s, key_low(*k)), slot, want, *d));
         let module = cn.path_of(it.module).unwrap_or("?");
-        match d {
-            ItemDetail::Fn { .. } if !it.text.trim_end().ends_with(';') => {
-                entries.push(Entry { order: (f, o, s, key_low(*k)), target: Target::Free(*k), path: format!("{module}::{}", it.name.unwrap_or("?")), bytes: it.text.len() });
+        if matches!(d, ItemDetail::Fn { .. }) && !it.text.trim_end().ends_with(';') {
+            entries.push(Entry { order: (f, o, s, key_low(*k)), target: Target::Free(*k), path: format!("{module}::{}", it.name.unwrap_or("?")), bytes: it.text.len() });
+        } else if matches!(d, ItemDetail::Impl | ItemDetail::Trait) {
+            let head = it.impl_header.map(|h| h.chars().take(60).map(|c| if c == '\n' { ' ' } else { c }).collect::<String>()).unwrap_or_else(|| format!("trait {}", it.name.unwrap_or("?")));
+            for m in names.members(*k).unwrap_or(&[]) {
+                let (ItemDetail::Fn { .. }, Some(name)) = (m.detail, m.name) else { continue };
+                let (f, o, s) = pos(*k, m.text);
+                entries.push(Entry { order: (f, o, s, key_low(m.key)), target: Target::Member { container: *k, name }, path: format!("{module}::<{head}>::{name}"), bytes: m.text.len() });
             }
-            ItemDetail::Impl | ItemDetail::Trait => {
-                let head = it.impl_header.map(|h| h.chars().take(60).map(|c| if c == '\n' { ' ' } else { c }).collect::<String>()).unwrap_or_else(|| format!("trait {}", it.name.unwrap_or("?")));
-                for m in names.members(*k).unwrap_or(&[]) {
-                    let (ItemDetail::Fn { .. }, Some(name)) = (m.detail, m.name) else { continue };
-                    let (f, o, s) = pos(*k, m.text);
-                    entries.push(Entry { order: (f, o, s, key_low(m.key)), target: Target::Member { container: *k, name }, path: format!("{module}::<{head}>::{name}"), bytes: m.text.len() });
-                }
-            }
-            _ => {}
         }
     }
     entries.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.path.cmp(&b.path)));
@@ -562,24 +574,14 @@ fn main() {
     let kinds_order = ["struct/enum/union", "trait", "trait alias", "impl", "fn", "const", "static", "type alias"];
     let mut by_kind: Vec<(u64, usize, usize)> = vec![(0, 0, 0); kinds_order.len()];
     let t0 = Instant::now();
-    for (_, k, d) in &head_items {
-        let k = *k;
+    for &(_, slot, want, d) in &head_items {
+        let k = want.key();
         let St { store, buckets, consts, .. } = &mut st;
-        let mut r = Records { names: &names, keys: &mut front.keys, index: &front.index, store, buckets, order: BuildOrder::AsAsked, consts: Some((consts, &prepared)) };
+        let mut r = Records { names: &names, keys: &mut front.keys, index: &front.index, store, buckets, order: BuildOrder::AsAsked, consts: Some((consts, prepared)) };
         let h0 = Instant::now();
-        let (slot, ok) = match catch_unwind(AssertUnwindSafe(|| match d {
-            ItemDetail::Struct | ItemDetail::Enum | ItemDetail::Union => (0, make(&mut r, Want::Adt(k))),
-            ItemDetail::Trait => (1, make(&mut r, Want::Head(k)) && make(&mut r, Want::Members(k))),
-            ItemDetail::TraitAlias => (2, make(&mut r, Want::Head(k))),
-            ItemDetail::Impl => (3, make(&mut r, Want::Impl(k))),
-            ItemDetail::Fn { .. } => (4, make(&mut r, Want::Fn(k))),
-            ItemDetail::Const { .. } => (5, make(&mut r, Want::Fn(k))),
-            ItemDetail::Static { .. } => (6, make(&mut r, Want::Fn(k))),
-            _ => (7, make(&mut r, Want::Head(k))),
-        })) {
-            Ok(x) => x,
-            Err(_) => (7, false),
-        };
+        let ok = catch_unwind(AssertUnwindSafe(|| {
+            make(&mut r, want) && (!matches!(d, ItemDetail::Trait) || make(&mut r, Want::Members(k)))
+        })).unwrap_or(false);
         let e = &mut by_kind[slot];
         e.0 += ns(h0);
         e.1 += 1;
@@ -614,14 +616,14 @@ fn main() {
     // Phase 2: pass A, every body over the heads' records.
     let tys_before = st.store.tys.len();
     let t0 = Instant::now();
-    let pass_a: Vec<Rec> = entries.iter().map(|e| one(&names, &mut front, &mut st, &prepared, e.target)).collect();
+    let pass_a: Vec<Rec> = entries.iter().map(|e| one(&names, &mut front, &mut st, prepared, e.target)).collect();
     out.push_str(&format!("phase pass A (records from the heads phase, kept between bodies): wall {}\n", ms(ns(t0))));
     pass_lines("A", &pass_a, &mut out);
     let rss_a = maxrss_mb();
     let nb = pass_a.len().max(1);
     out.push_str(&format!(
         "rss after A: {rss_a:.0} MB; table nodes made per body {:.1} ({} -> {}); store after A: {}\n",
-        (st.store.tys.len() - tys_before) as f64 / nb as f64,
+        st.store.tys.len().saturating_sub(tys_before) as f64 / nb as f64,
         tys_before,
         st.store.tys.len(),
         kinds(&st.store)
@@ -631,7 +633,7 @@ fn main() {
 
     // Phase 3: pass B, warm.
     let t0 = Instant::now();
-    let pass_b: Vec<Rec> = entries.iter().map(|e| one(&names, &mut front, &mut st, &prepared, e.target)).collect();
+    let pass_b: Vec<Rec> = entries.iter().map(|e| one(&names, &mut front, &mut st, prepared, e.target)).collect();
     out.push_str(&format!("phase pass B (warm: every record of pass A kept): wall {}\n", ms(ns(t0))));
     pass_lines("B", &pass_b, &mut out);
     let both = |r: &Rec| matches!(r.outcome, Outcome::Clean | Outcome::CheckFail);
@@ -657,11 +659,11 @@ fn main() {
         let e = &entries[i];
         let mut fresh = St::new(sized, front.frame, tables);
         let f0 = Instant::now();
-        let r = one(&names, &mut front, &mut fresh, &prepared, e.target);
+        let r = one(&names, &mut front, &mut fresh, prepared, e.target);
         let all = ns(f0);
         // Again over its own small records: warm, but a table of only what it needed. Against B
         // (warm over the whole crate's table) this tests whether the store table's size is a cost.
-        let w = one(&names, &mut front, &mut fresh, &prepared, e.target);
+        let w = one(&names, &mut front, &mut fresh, prepared, e.target);
         out.push_str(&format!(
             "  {} | warm over own records ({} table nodes) {} vs B over the crate's ({} nodes) {}\n",
             e.path,
@@ -700,7 +702,7 @@ fn main() {
         let e = &entries[i];
         let mut fresh = St::new(sized, front.frame, tables);
         let f0 = Instant::now();
-        let r = one(&names, &mut front, &mut fresh, &prepared, e.target);
+        let r = one(&names, &mut front, &mut fresh, prepared, e.target);
         let all = ns(f0);
         out.push_str(&format!(
             "cold {label}: {} ({} B): from empty records: container {} lower {} check {} all {}; heads made {}; buckets built {}; {}\n",
@@ -717,7 +719,7 @@ fn main() {
         let mut pre = St::new(sized, front.frame, tables);
         pre.buckets = Some(Buckets::new_in(&names, &front.index, tables));
         let f0 = Instant::now();
-        let r2 = one(&names, &mut front, &mut pre, &prepared, e.target);
+        let r2 = one(&names, &mut front, &mut pre, prepared, e.target);
         out.push_str(&format!(
             "cold {label} with buckets prebuilt: container {} lower {} check {} all {}; heads made {}\n",
             us(r2.container_ns),
@@ -726,7 +728,7 @@ fn main() {
             us(ns(f0)),
             heads_of(&pre.store)
         ));
-        let w = one(&names, &mut front, &mut pre, &prepared, e.target);
+        let w = one(&names, &mut front, &mut pre, prepared, e.target);
         out.push_str(&format!(
             "edit-loop floor for {label}: its warm check over its own records ({} table nodes) {} lower {}; over the crate's (B, {} nodes) check {} lower {}; cold/warm-own check ratio {:.0}x\n",
             pre.store.tys.len(),
@@ -761,25 +763,25 @@ fn main() {
             let per: Vec<(u64, u64, u64, usize, usize)> = std::thread::scope(|s| {
                 let hs: Vec<_> = (0..n)
                     .map(|t| {
-                        s.spawn(move || {
+                        std::thread::Builder::new().spawn_scoped(s, move || {
                             let f0 = Instant::now();
                             // This thread's own allocator, at its top: a frame is not `Sync`, so
                             // main's cannot be shared.
-                            let held = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the thread's frame");
+                            let held = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).map_err(|e| format!("thread {t} frame: {e:?}"))?;
                             let held_erased = blaze_own::Erased::new(&held);
                             // The `'static` tables' allocator (as main's `tables`): the handle is
                             // not `Send`, so each thread names its own.
                             let tables = blaze_own::Alloc::global();
-                            let tc = Toolchain::open(&mut DirShelf::new(shelf_r.clone())).unwrap_or_else(|e| panic!("the toolchain: {e}"));
+                            let tc = Toolchain::open(&mut DirShelf::new(shelf_r.clone())).map_err(|e| format!("the toolchain: {e}"))?;
                             let files = [("/hello-world/src/main.rs".to_string(), MAIN.to_string())];
-                            let edition = edition::PackageEdition::of_manifest(EDITION).expect("a known edition");
+                            let edition = edition::PackageEdition::of_manifest(EDITION).map_err(|e| format!("edition {EDITION}: {e:?}"))?;
                             let user = UserCrate { name: "hello_world", dir: "/hello-world/", root: "/hello-world/src/main.rs", files: &files, edition, panic: blaze_build::Panic::Unwind };
-                            let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("the crates: {e}"));
+                            let inputs = Inputs::new(&user, &tc).map_err(|e| format!("the crates: {e}"))?;
                             let crates = inputs.crates();
-                            let names: Names<'_> = inputs.resolve(&crates, held_erased.bump()).unwrap_or_else(|e| panic!("resolve_crates: {e}"));
+                            let names: Names<'_> = inputs.resolve(&crates, held_erased.bump()).map_err(|e| format!("resolve_crates: {e}"))?;
                             let srcs = [SourceFile { path: "src/main.rs", text: MAIN }];
-                            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("the command\x27s frame");
-                                let mut fr = Front2::new(&names, &frame, &srcs, tables).unwrap_or_else(|e| panic!("front2: {e}"));
+                            let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).map_err(|e| format!("thread {t} command frame: {e:?}"))?;
+                            let mut fr = Front2::new(&names, &frame, &srcs, tables).map_err(|e| format!("front2: {e}"))?;
                             let front_ns = ns(f0);
                             let prep = Prepares::new_in(held_erased.bump());
                             let mut st = St::new(fr.index.lang("sized"), fr.frame, tables);
@@ -792,17 +794,20 @@ fn main() {
                                     None => Target::Free(*k),
                                     Some(nm) => Target::Member { container: *k, name: nm.as_str() },
                                 };
-                                let r = one(&names, &mut fr, &mut st, &prep, target);
+                                let r = one(&names, &mut fr, &mut st, prep, target);
                                 low += r.lower_ns + r.container_ns;
                                 chk += r.check_ns;
                                 done += 1;
                             }
-                            (front_ns, low, chk, done, heads_of(&st.store))
-                        })
+                            Ok::<_, String>((front_ns, low, chk, done, heads_of(&st.store)))
+                        }).map_err(|e| format!("spawn thread {t}: {e}"))
                     })
-                    .collect();
-                hs.into_iter().map(|h| h.join().expect("a thread")).collect()
-            });
+                    .collect::<Result<Vec<_>, String>>()?;
+                hs.into_iter()
+                    .enumerate()
+                    .map(|(t, h)| h.join().map_err(|_| format!("thread {t} panicked"))?)
+                    .collect::<Result<Vec<_>, String>>()
+            })?;
             let wall = ns(t0);
             let done: usize = per.iter().map(|p| p.3).sum();
             let busiest = per.iter().map(|p| p.0 + p.1 + p.2).max().unwrap_or(0);
@@ -831,4 +836,5 @@ fn main() {
     out.push_str("not counted (no counter on this path): fills per round (the records front2 makes between rounds)\n");
     out.push_str(&format!("check_speed {cname}: done in {}; load after {:.2}; peak rss {:.0} MB\n", ms(ns(start)), load(), maxrss_mb()));
     print!("{out}");
+    Ok(())
 }
