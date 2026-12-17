@@ -3663,6 +3663,17 @@ fn rich_output<T>(path: &str, result: Result<T, impl core::fmt::Display>) -> Opt
     }
 }
 
+// Unsupported media can still match a path-only branch. Allocation failures
+// must reach rich_output so incomplete metadata cannot masquerade as absent.
+fn optional_metadata<T>(result: Result<T, MediaError>) -> Result<Option<T>, blaze_own::AllocFailure> {
+    match result {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(MediaError::AllocationFailed(error)) => Err(error),
+        Err(MediaError::TooShort | MediaError::InvalidSignature | MediaError::MalformedHeader
+            | MediaError::BoxLimitExceeded | MediaError::DecompressFailed | MediaError::InvalidDimensions) => Ok(None),
+    }
+}
+
 fn append_cue<'id>(
     path: &str,
     transcript: &mut BrandedVec<'id, u8>,
@@ -3711,17 +3722,8 @@ fn evaluate_file_rich_with_bytes(
     };
 
     // 2. Image metadata extraction (`bfind-extract::extract_image_metadata`)!
-    let image_meta = if is_image && compiled.needs_image_meta {
-        match preloaded_bytes.map(|bytes| extract_image_metadata(bytes, alloc)).transpose() {
-            Ok(image) => image,
-            Err(MediaError::AllocationFailed(error)) => {
-                crate::report(format_args!("{rel_path}: cannot allocate image metadata: {error}"));
-                return None;
-            }
-            // A malformed or unsupported image can still match a path-only branch.
-            Err(MediaError::TooShort | MediaError::InvalidSignature | MediaError::MalformedHeader
-                | MediaError::BoxLimitExceeded | MediaError::DecompressFailed | MediaError::InvalidDimensions) => None,
-        }
+    let image_meta = if let Some(bytes) = preloaded_bytes.filter(|_| is_image && compiled.needs_image_meta) {
+        rich_output(rel_path, optional_metadata(extract_image_metadata(bytes, alloc)))?
     } else {
         None
     };
@@ -3922,9 +3924,8 @@ fn evaluate_video_file(
                     st.total_files_read = st.total_files_read.saturating_add(1);
                     st.total_bytes_read = st.total_bytes_read.saturating_add(count_u64(filled));
                 }
-                if let Ok(meta) = extract_video_metadata(read_buf.get(..filled)?, alloc) {
-                    video_meta = Some(meta);
-                }
+                let head = extract_video_metadata(read_buf.get(..filled)?, alloc);
+                video_meta = rich_output(rel_path, optional_metadata(head))?;
                 // For non-faststart MP4/MOV files whose `moov` box follows a large `mdat`, walk
                 // actual top-level ISOBMFF box headers via bounded 16-byte `pread`s to locate the
                 // exact aligned `moov` box offset instead of slicing arbitrary mid-stream bytes!
@@ -3943,7 +3944,8 @@ fn evaluate_video_file(
                                     if let Some(ref mut st) = stats_opt {
                                         st.total_bytes_read = st.total_bytes_read.saturating_add(count_u64(n));
                                     }
-                                    if let Ok(moov_meta) = extract_video_metadata(read_buf.get(..n)?, alloc) {
+                                    let moov = extract_video_metadata(read_buf.get(..n)?, alloc);
+                                    if let Some(moov_meta) = rich_output(rel_path, optional_metadata(moov))? {
                                         if moov_meta.duration_secs.is_some() || moov_meta.width.is_some() {
                                             video_meta = Some(moov_meta);
                                         }
@@ -4770,6 +4772,18 @@ pub fn extract_git_cochange_groups(canonical_root: &Path, root_prefix: &str) -> 
 mod driver_tests {
     use super::*;
     use bfind::signals::ActorKind;
+
+    #[test]
+    fn metadata_allocation_failure_is_distinct_from_unsupported_media() {
+        let cause = blaze_own::AllocFailure::CapacityOverflow {
+            what: "metadata",
+            len: usize::MAX,
+            additional: 1,
+        };
+        assert_eq!(optional_metadata::<()>(Err(MediaError::AllocationFailed(cause))), Err(cause));
+        assert_eq!(optional_metadata::<()>(Err(MediaError::InvalidSignature)), Ok(None));
+        assert_eq!(optional_metadata(Ok(42)), Ok(Some(42)));
+    }
 
     #[test]
     fn worker_batches_preserve_record_order() {

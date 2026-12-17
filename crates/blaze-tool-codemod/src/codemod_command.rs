@@ -1,5 +1,5 @@
 //! `blaze codemod`: LLM-first syntax-aware Rust codemod CLI driver over `blaze-codemod`,
-//! `bstd::fs`, and `bstd::cli` (zero `unsafe`, zero `std::fs`, dry-run by default).
+//! `bstd::fs`, and `bstd::cli` (dry-run by default).
 //!
 //! Supported rewrite modes (mutually exclusive):
 //! - `--pattern <pat> --replace <tpl>` (`$x`, `$ident`, `$lit`, `$...args` metavariables)

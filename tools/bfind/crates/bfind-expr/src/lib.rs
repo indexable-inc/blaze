@@ -26,9 +26,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod ast;
 pub mod error;
 pub mod eval;

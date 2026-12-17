@@ -54,9 +54,9 @@ impl CodeDbQueryTransport for RecordingTransport {
         let Ok(header) = request.token.authorization_header() else {
             panic!("could not format authorization header");
         };
-        assert_eq!(header.as_str(), std::format!("Authorization: Bearer {TOKEN}"));
-        assert!(!std::format!("{request:?}").contains(TOKEN));
-        assert!(!std::format!("{request}").contains(TOKEN));
+        assert_eq!(header.as_str(), blaze_own::text::format(test_heap().shared(), format_args!("Authorization: Bearer {TOKEN}")).as_str());
+        assert!(!blaze_own::text::format(test_heap().shared(), format_args!("{request:?}")).as_str().contains(TOKEN));
+        assert!(!blaze_own::text::format(test_heap().shared(), format_args!("{request}")).as_str().contains(TOKEN));
         {
             let wire = request.to_http(test_heap().shared()).expect("HTTP request");
             assert_eq!(wire.method, blaze_http::Method::Post);
@@ -73,7 +73,7 @@ impl CodeDbQueryTransport for RecordingTransport {
                 name.as_str() == "Authorization"
                     && Some(value.as_str()) == header.as_str().strip_prefix("Authorization: ")
             }));
-            assert!(!std::format!("{wire:?}").contains(TOKEN));
+            assert!(!blaze_own::text::format(test_heap().shared(), format_args!("{wire:?}")).as_str().contains(TOKEN));
         }
         if let Some(err) = self.transport_err {
             return Err(err);
@@ -132,9 +132,11 @@ fn args(argv: &[&str]) -> Args {
     Args::from_list(ArgList::from_slices_in(argv, test_heap().shared()))
 }
 
-fn stdout(cx: &Cx, out: &Out, io: &Io) -> std::string::String {
+fn stdout(cx: &Cx, out: &Out, io: &Io) -> blaze_own::String<blaze_own::SharedAlloc<'static>> {
     out.flush(cx).expect("flush stdout");
-    std::string::String::from_utf8(io.script(|host| host.out.clone()).expect("stdout")).expect("utf8")
+    io.script(|host| {
+        blaze_own::String::from_str_in(core::str::from_utf8(&host.out).expect("utf8"), test_heap().shared())
+    }).expect("stdout")
 }
 
 #[test]
@@ -255,7 +257,7 @@ fn saved_login_and_environment_route_all_repl_queries_through_single_exec_endpoi
         let mut transport = RecordingTransport::default();
         let mut stdin = RefusingStdin;
         for &(query, format, body) in queries {
-            let mut argv = std::vec!["blaze", "query"];
+            let mut argv = blaze_own::Vec::from_array_in(["blaze", "query"], test_heap().shared());
             argv.extend_from_slice(query);
             transport.expected = Some(ExpectedRequest { body, format });
             let result = command_with_transport_and_stdin(
@@ -360,7 +362,7 @@ fn file_and_stdin_inputs_and_option_validation() {
     assert_eq!(transport.calls, 5);
 
     // Exact 32 KiB file succeeds (leading spaces trimmed before send); 32 KiB + 1 byte is refused.
-    let mut exact_limit = std::vec![b' '; MAX_EXEC_EXPR_BYTES - "entropy()".len()];
+    let mut exact_limit = blaze_own::Vec::from_elem_in(b' ', MAX_EXEC_EXPR_BYTES - "entropy()".len(), test_heap().shared());
     exact_limit.extend_from_slice(b"entropy()");
     assert_eq!(exact_limit.len(), MAX_EXEC_EXPR_BYTES);
     fs.root()
@@ -387,7 +389,7 @@ fn file_and_stdin_inputs_and_option_validation() {
     assert_eq!(ok_exact.expect("exact 32 KiB script"), Status::OK);
     assert_eq!(transport.calls, 6);
 
-    let over_limit = std::vec![b'a'; MAX_EXEC_EXPR_BYTES + 1];
+    let over_limit = blaze_own::Vec::from_elem_in(b'a', MAX_EXEC_EXPR_BYTES + 1, test_heap().shared());
     fs.root()
         .publish(
             &cx,
@@ -431,7 +433,7 @@ fn file_and_stdin_inputs_and_option_validation() {
             &mut empty_stdin,
         );
         if let Err(ref e) = err {
-            assert!(!std::format!("{e}").contains(TOKEN));
+            assert!(!blaze_own::text::format(test_heap().shared(), format_args!("{e}")).as_str().contains(TOKEN));
         }
         match err {
             Err(CliError::Usage(_)) => {}
@@ -652,7 +654,7 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
             &mut stdin,
         );
         assert_eq!(result.expect("transport error"), Status::FAILED);
-        assert!(!std::format!("{err} {err:?}").contains(TOKEN));
+        assert!(!blaze_own::text::format(test_heap().shared(), format_args!("{err} {err:?}")).as_str().contains(TOKEN));
     }
 
     let printed = stdout(&cx, &out, &io);

@@ -8,9 +8,6 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod checkout;
 pub mod cli_util;
 pub mod guarded;

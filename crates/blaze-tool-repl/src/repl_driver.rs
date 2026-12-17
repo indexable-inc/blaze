@@ -211,14 +211,14 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
     fn check_workspace(&self, cx: &Cx, fs: &Fs) -> Result<(), crate::CliError> {
         let root = fs.root();
         let base = Path::new(self.session_rel.0.as_str())?;
-        let src = base.join(&bstd::path!("src"));
+        let src = base.join(&Path::new("src")?);
         let entries = root.entries_confined(cx, &src)?
             .ok_or(crate::CliError::Usage("REPL source directory missing"))?;
         // Previously committed cells can be reused without a write.
         if entries.iter().any(|(name, kind)| name.ends_with(".rs") && kind != bstd::fs::EntryKind::File) {
             return Err(crate::CliError::Usage("expected regular REPL source files"));
         }
-        let manifest = root.look(cx, &base.join(&bstd::path!("Cargo.toml")))?;
+        let manifest = root.look(cx, &base.join(&Path::new("Cargo.toml")?))?;
         if !matches!(manifest.look.kind, bstd::fs::EntryKind::File | bstd::fs::EntryKind::Gone) {
             return Err(crate::CliError::Usage("expected a regular REPL manifest"));
         }
@@ -248,9 +248,11 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             if let Some(parent) = session_path.parent_str() {
                 ensure_dirs(cx, &root, parent)?;
             }
+            let src = Path::new("src")
+                .map_err(|e| crate::guarded::format_scratch(alloc, format_args!("invalid source path: {e}")))?;
             let session = root.make_dir_unsynced(cx, &session_path, Unsynced::No)
                 .map_err(|err| crate::guarded::format_scratch(alloc, format_args!("creating REPL workspace: {err}")))?;
-            if let Err(err) = session.make_dir_unsynced(cx, &bstd::path!("src"), Unsynced::No) {
+            if let Err(err) = session.make_dir_unsynced(cx, &src, Unsynced::No) {
                 if let Err(cleanup) = root.remove_dir_unsynced(cx, &session_path, Unsynced::No) {
                     bstd::error::ignored(cleanup, Ignore::CleanupCell);
                 }
@@ -375,7 +377,6 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             return resp;
         }
 
-        let raw_alloc = heap.alloc();
         self.eval_with_runner(
             cx,
             code,
@@ -384,10 +385,11 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             rng.next_u64(),
             |session, _phases| {
                 let out = crate::host::run_sibling_blaze_capture(
+                    host,
                     env,
                     &["run", "--quiet", session],
                     None,
-                    raw_alloc,
+                    heap.shared(),
                 )?;
                 Ok((out.exit_code, out.stdout, out.stderr))
             },
@@ -445,7 +447,14 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             }
         };
 
-        let stage = match session_dir.lock_exclusive(cx, &bstd::path!(".stage.lock")) {
+        let stage_path = match Path::new(".stage.lock") {
+            Ok(path) => path,
+            Err(err) => {
+                let msg = crate::guarded::format_scratch(alloc, format_args!("invalid stage lock path: {err}"));
+                return error_eval_response(self.turn(), msg.as_str(), "", "", elapsed_ms(phases, started));
+            }
+        };
+        let stage = match session_dir.lock_exclusive(cx, &stage_path) {
             Ok(lock) => lock,
             Err(err) => {
                 let msg = crate::guarded::format_scratch(alloc, format_args!("locking REPL workspace: {err}"));
@@ -1113,7 +1122,7 @@ mod tests {
                             let defs = core::str::from_utf8(bytes.as_slice()).expect("utf8");
                             assert!(defs.contains(expected_defs.expect("executable turn")));
                             // A later turn must restore even unchanged definitions.
-                            session_dir.remove_unsynced(&cx, &bstd::path!("src/defs.rs"), Unsynced::No)
+                            session_dir.remove_unsynced(&cx, &Path::new("src/defs.rs").expect("defs"), Unsynced::No)
                                 .expect("remove generated definitions");
                             let mut main = bstd::mem::Bytes::new_in(cx.frame(), "REPL entry point");
                             session_dir

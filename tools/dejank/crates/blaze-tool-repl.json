@@ -80,6 +80,15 @@
     "H331 static review covered all six production safety rules. No compilation was run.",
     "H360 static review (2026-12-17 UTC) covered 3 changed source files. Wildcard error mappings went from 16 to zero. No local compilation.",
     "H360 P2 (src/host.rs, src/repl_command.rs, src/repl_driver.rs). Use guarded session paths, markers and diagnostics. Report worker, socket, frame and decoding failures and distinguish a connection failure before request delivery.",
-    "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found."
+    "H411 No public legacy Vec, production panic or matching Pack 3–4 helper targets found.",
+    "H443 Migrated buffered input, session paths and maps, worker environment, cell delimiters, executable discovery, pipe buffers and errors, path and error macros. Static review only."
+  ],
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "crates/blaze-tool-repl/src/main.rs main calls run_with_heap_at(Os::process(), ...) and returns Exit, which does not implement Blaze entry Outcome.",
+    "crates/blaze-tool-repl/src/repl_command.rs resolve_workspace_root uses std::env::current_dir for the native process cwd. PWD can differ and the filesystem grant does not expose the host cwd.",
+    "crates/blaze-tool-repl/src/host.rs locate_sibling_blaze probes absolute executable candidates with std::path::Path::is_file. bstd Dir stat requires a granted root and a relative Path.",
+    "crates/blaze-tool-repl/src/host.rs read_sibling_pipe and capture_sibling require std::io, std::process, scoped threads, mpsc and catch_unwind with boxed panic payloads and std::string::String downcasts in worker_panic. The bstd process API has no equivalent concurrent stdin writer and bounded independent stdout and stderr drains with immediate kill and reap on pipe failure.",
+    "crates/blaze-tool-repl/src/lib.rs ToolInput::read_some retains std::io::stdin and Read for native Windows and WASI. blaze-core/src/host.rs refused rejects Effect::ReadStdin there."
   ]
 }

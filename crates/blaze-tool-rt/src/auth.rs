@@ -206,10 +206,19 @@ impl fmt::Display for AuthError {
     }
 }
 
-blaze_own::enum_from!(AuthError {
-    Env(EnvReadError),
-    Home(bstd::fs::HomeError),
-});
+impl From<EnvReadError> for AuthError {
+    #[inline]
+    fn from(value: EnvReadError) -> Self {
+        Self::Env(value)
+    }
+}
+
+impl From<bstd::fs::HomeError> for AuthError {
+    #[inline]
+    fn from(value: bstd::fs::HomeError) -> Self {
+        Self::Home(value)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AuthModePolicy {

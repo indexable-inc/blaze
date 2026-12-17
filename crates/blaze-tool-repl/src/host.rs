@@ -6,7 +6,7 @@ use core::fmt;
 
 use blaze_own::cap::{BTreeSet, CompactString, CompactVec, String, Vec};
 use blaze_own::fixed::FixedString;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, SharedAlloc};
 use blaze_repl::{CellValue, MAX_SESSION_FRAME_BYTES, OutputFormat, StoreUsageQuery, TableValue};
 use blaze_tool_rt::cli_util::{EnvReadError, format_usage_text};
 use blaze_tool_rt::guarded::{Guarded, Scratch, format_scratch, guard};
@@ -68,12 +68,29 @@ impl fmt::Display for CliError {
 
 impl core::error::Error for CliError {}
 
-blaze_own::enum_from!(CliError {
-    Missing(Missing),
-    Path(PathError),
-    Fs(FsError),
-    Out(OutError),
-});
+impl From<Missing> for CliError {
+    fn from(err: Missing) -> Self {
+        Self::Missing(err)
+    }
+}
+
+impl From<PathError> for CliError {
+    fn from(err: PathError) -> Self {
+        Self::Path(err)
+    }
+}
+
+impl From<FsError> for CliError {
+    fn from(err: FsError) -> Self {
+        Self::Fs(err)
+    }
+}
+
+impl From<OutError> for CliError {
+    fn from(err: OutError) -> Self {
+        Self::Out(err)
+    }
+}
 
 pub fn parse_error_to_cli(error: bstd::cli::CliError<'_>) -> CliError {
     CliError::UsageText(format_usage_text(&error))
@@ -145,21 +162,35 @@ pub mod store {
     }
 }
 
-/// Captured output from invoking the sibling core `blaze` binary.
-/// The MCP tool consumes these strings outside the allocator scope of the capture.
-pub struct SiblingBlazeOutput<'a> {
+// Both pipe readers transfer their buffers to the caller through the worker channel.
+type PipeText = blaze_own::String<SharedAlloc<'static>>;
+
+pub struct SiblingBlazeOutput {
     pub exit_code: i32,
-    pub stdout: Guarded<'a, String>,
-    pub stderr: Guarded<'a, String>,
+    pub stdout: PipeText,
+    pub stderr: PipeText,
+}
+
+fn pipe_error(alloc: SharedAlloc<'static>, args: fmt::Arguments<'_>) -> std::io::Error {
+    #[derive(Debug)]
+    struct Detail(PipeText);
+    impl fmt::Display for Detail {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0.as_str())
+        }
+    }
+    impl core::error::Error for Detail {}
+
+    std::io::Error::other(Detail(blaze_own::text::format(alloc, args)))
 }
 
 /// Locates the sibling core `blaze` binary beside `current_exe()`, in `$BLAZE_HOME/bin`, or on PATH.
 pub fn locate_sibling_blaze<'a>(
+    host: &bstd::host::Host,
     env: Option<&Env>,
 ) -> Result<Guarded<'a, String>, Guarded<'a, String>> using alloc: Alloc<'a> {
-    let exe = std::env::current_exe()
+    let exe = host.exe()
         .map_err(|e| format_scratch(alloc, format_args!("locating sibling tool: {e}")))?;
-    let exe_str = exe.to_str().ok_or_else(|| format_scratch(alloc, format_args!("tool path is not UTF-8")))?;
     let bh = blaze_home(env).map_err(|e| format_scratch(alloc, format_args!("reading BLAZE_HOME: {e}")))?;
     let uh = if bh.is_none() {
         user_home(env).map_err(|e| format_scratch(alloc, format_args!("reading home: {e}")))?
@@ -168,23 +199,38 @@ pub fn locate_sibling_blaze<'a>(
     };
     let path = blaze_tool_rt::cli_util::env_var(env, "PATH")
         .map_err(|e| format_scratch(alloc, format_args!("reading PATH: {e}")))?;
-    let mut candidates = candidate_paths(Some(exe_str), bh, uh, path, "blaze", EXE_SUFFIX, alloc);
+    let mut candidates = candidate_paths(Some(exe.as_ref()), bh, uh, path, "blaze", EXE_SUFFIX, alloc);
     candidates.take_first(|path| std::path::Path::new(path).is_file())
         .ok_or_else(|| format_scratch(alloc, format_args!("cannot locate core `blaze` binary{candidates}")))
 }
 
-fn read_sibling_pipe(pipe: impl std::io::Read, name: &str, max_bytes: usize) -> std::io::Result<std::string::String> {
-    use std::io::{Error, Read};
+fn read_sibling_pipe(
+    pipe: impl std::io::Read,
+    name: &str,
+    max_bytes: usize,
+    alloc: SharedAlloc<'static>,
+) -> std::io::Result<PipeText> {
+    use std::io::{Error, ErrorKind, Read};
 
-    let mut text = std::string::String::new();
     let limit = u64::try_from(max_bytes).map_err(Error::other)?;
     let mut bounded = pipe.take(limit.checked_add(1).ok_or_else(|| Error::other("invalid pipe limit"))?);
-    bounded.read_to_string(&mut text)
-        .map_err(|e| Error::other(format!("reading {name}: {e}")))?;
-    if text.len() > max_bytes {
-        return Err(Error::other(format!("{name} exceeds {max_bytes} bytes")));
+    let mut bytes = blaze_own::Vec::new_in(alloc);
+    let mut chunk = [0; 8192];
+    loop {
+        let n = match bounded.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(pipe_error(alloc, format_args!("reading {name}: {e}"))),
+        };
+        if n > max_bytes.saturating_sub(bytes.len()) {
+            return Err(pipe_error(alloc, format_args!("{name} exceeds {max_bytes} bytes")));
+        }
+        let part = chunk.get(..n).ok_or_else(|| Error::other("invalid pipe read count"))?;
+        bytes.try_extend_from_slice(part).map_err(Error::other)?;
     }
-    Ok(text)
+    blaze_own::String::from_utf8(bytes)
+        .map_err(|e| pipe_error(alloc, format_args!("reading {name}: {e}")))
 }
 
 /// Run the core process with bounded UTF-8 output on each pipe.
@@ -194,30 +240,31 @@ pub fn capture_sibling(
     argv: &[&str],
     input: Option<&[u8]>,
     max_bytes: usize,
-) -> std::io::Result<(i32, std::string::String, std::string::String)> {
+    alloc: SharedAlloc<'static>,
+) -> std::io::Result<(i32, PipeText, PipeText)> {
     use std::io::{Error, Write};
     use std::process::{Command, Stdio};
     use std::thread::Builder;
 
     enum Pipe {
         Written,
-        Stdout(std::string::String),
-        Stderr(std::string::String),
+        Stdout(PipeText),
+        Stderr(PipeText),
     }
 
-    fn worker_panic(payload: std::boxed::Box<dyn core::any::Any + Send>) -> Error {
+    fn worker_panic(alloc: SharedAlloc<'static>, payload: std::boxed::Box<dyn core::any::Any + Send>) -> Error {
         let message = payload.downcast_ref::<&str>().copied()
             .or_else(|| payload.downcast_ref::<std::string::String>().map(|s| s.as_str()));
         match message {
-            Some(detail) => Error::other(format!("sibling pipe worker panicked: {detail}")),
-            None => Error::other(format!("sibling pipe worker panicked with {:?}", payload.as_ref().type_id())),
+            Some(detail) => pipe_error(alloc, format_args!("sibling pipe worker panicked: {detail}")),
+            None => pipe_error(alloc, format_args!("sibling pipe worker panicked with {:?}", payload.as_ref().type_id())),
         }
     }
 
     // Report panics immediately. Other senders may be blocked on the child,
     // so waiting for channel disconnect alone can deadlock.
-    fn run_pipe(work: impl FnOnce() -> std::io::Result<Pipe>) -> std::io::Result<Pipe> {
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(worker_panic)?
+    fn run_pipe(alloc: SharedAlloc<'static>, work: impl FnOnce() -> std::io::Result<Pipe>) -> std::io::Result<Pipe> {
+        std::panic::catch_unwind(core::panic::AssertUnwindSafe(work)).map_err(|payload| worker_panic(alloc, payload))?
     }
 
     let mut child = Command::new(exe)
@@ -236,13 +283,13 @@ pub fn capture_sibling(
             let out_tx = tx.clone();
             let err_tx = tx.clone();
             out = Some(Builder::new().spawn_scoped(scope, move || {
-                out_tx.send(run_pipe(|| read_sibling_pipe(stdout, "stdout", max_bytes).map(Pipe::Stdout)))
+                out_tx.send(run_pipe(alloc, || read_sibling_pipe(stdout, "stdout", max_bytes, alloc).map(Pipe::Stdout)))
             })?);
             err = Some(Builder::new().spawn_scoped(scope, move || {
-                err_tx.send(run_pipe(|| read_sibling_pipe(stderr, "stderr", max_bytes).map(Pipe::Stderr)))
+                err_tx.send(run_pipe(alloc, || read_sibling_pipe(stderr, "stderr", max_bytes, alloc).map(Pipe::Stderr)))
             })?);
             writer = Some(Builder::new().spawn_scoped(scope, move || {
-                tx.send(run_pipe(|| {
+                tx.send(run_pipe(alloc, || {
                     let written = stdin.write_all(input.unwrap_or_default());
                     drop(stdin);
                     written.map(|()| Pipe::Written)
@@ -267,15 +314,15 @@ pub fn capture_sibling(
         // until every worker has sent its result and been explicitly joined.
         if let Err(cause) = &exchange {
             if let Err(kill) = child.kill() {
-                exchange = Err(Error::other(format!("{cause}; stopping sibling: {kill}")));
+                exchange = Err(pipe_error(alloc, format_args!("{cause}; stopping sibling: {kill}")));
             }
         }
         for worker in [out, err, writer].into_iter().flatten() {
-            let joined = worker.join().map_err(worker_panic)
+            let joined = worker.join().map_err(|payload| worker_panic(alloc, payload))
                 .and_then(|sent| sent.map_err(Error::other));
             if let Err(failure) = joined {
                 exchange = Err(match exchange {
-                    Err(cause) => Error::other(format!("{cause}; {failure}")),
+                    Err(cause) => pipe_error(alloc, format_args!("{cause}; {failure}")),
                     Ok(_) => failure,
                 });
             }
@@ -284,31 +331,28 @@ pub fn capture_sibling(
     });
     let (status, (stdout, stderr)) = match (child.wait(), result) {
         (Ok(status), result) => (status, result?),
-        (Err(wait), Err(cause)) => return Err(Error::other(format!("{cause}; reaping sibling: {wait}"))),
+        (Err(wait), Err(cause)) => return Err(pipe_error(alloc, format_args!("{cause}; reaping sibling: {wait}"))),
         (Err(wait), Ok(_)) => return Err(wait),
     };
-    let code = status.code().ok_or_else(|| Error::other(format!("sibling terminated: {status}")))?;
+    let code = status.code().ok_or_else(|| pipe_error(alloc, format_args!("sibling terminated: {status}")))?;
     Ok((code, stdout, stderr))
 }
 
 /// Executes the sibling core `blaze` binary with `argv` and optional `stdin_bytes`, returning
 /// its exit status and captured UTF-8 stdout/stderr.
-pub fn run_sibling_blaze_capture<'a>(
+pub fn run_sibling_blaze_capture(
+    host: &bstd::host::Host,
     env: Option<&Env>,
     argv: &[&str],
     stdin_bytes: Option<&[u8]>,
-    alloc: Alloc<'a>,
-) -> Result<SiblingBlazeOutput<'a>, Guarded<'a, String>> {
-    let exe = with alloc = alloc { locate_sibling_blaze(env) }?;
-    let (exit_code, stdout, stderr) = capture_sibling(exe.as_str(), argv, stdin_bytes, MAX_SESSION_FRAME_BYTES)
-        .map_err(|err| format_scratch(alloc, format_args!("running core `blaze` at `{}`: {err}", exe.as_str())))?;
-    with alloc = alloc {
-        Ok(SiblingBlazeOutput {
-            exit_code,
-            stdout: guard(String::from_str(&stdout), alloc),
-            stderr: guard(String::from_str(&stderr), alloc),
-        })
-    }
+    shared: SharedAlloc<'static>,
+) -> Result<SiblingBlazeOutput, PipeText> {
+    let exe = with alloc = shared.local() { locate_sibling_blaze(host, env) }
+        .map_err(|msg| PipeText::from_str_in(msg.as_str(), shared))?;
+    let (exit_code, stdout, stderr) =
+        capture_sibling(exe.as_str(), argv, stdin_bytes, MAX_SESSION_FRAME_BYTES, shared)
+            .map_err(|err| blaze_own::text::format(shared, format_args!("running core `blaze` at `{}`: {err}", exe.as_str())))?;
+    Ok(SiblingBlazeOutput { exit_code, stdout, stderr })
 }
 
 /// Converts `blaze store --json` output into a typed [`blaze_repl::TableValue`].
@@ -382,6 +426,8 @@ pub fn parse_store_usage_json_to_table(
 
 /// Runs sibling `blaze store --json` for `store.usage(...)` inside `blaze repl` / `blaze eval`.
 pub fn collect_store_usage_via_blaze(
+    shared: SharedAlloc<'static>,
+    host: &bstd::host::Host,
     env: Option<&Env>,
     query: &StoreUsageQuery,
     format: OutputFormat,
@@ -391,7 +437,7 @@ pub fn collect_store_usage_via_blaze(
     let by_s = query.by.as_str();
 
     let json_args = ["store", "--json", "-d", depth_s.0.as_str(), "--top", top_s.0.as_str(), "--by", by_s];
-    let json_out = run_sibling_blaze_capture(env, &json_args, None, alloc)
+    let json_out = run_sibling_blaze_capture(host, env, &json_args, None, shared)
         .map_err(|msg| CompactString::from_str(msg.as_str()))?;
     if json_out.exit_code != 0 {
         let detail = if !json_out.stderr.as_str().trim().is_empty() {
@@ -404,7 +450,7 @@ pub fn collect_store_usage_via_blaze(
 
     let tty_out = if format == OutputFormat::Tty {
         let tty_args = ["store", "-d", depth_s.0.as_str(), "--top", top_s.0.as_str(), "--by", by_s];
-        let out = run_sibling_blaze_capture(env, &tty_args, None, alloc)
+        let out = run_sibling_blaze_capture(host, env, &tty_args, None, shared)
             .map_err(|msg| CompactString::from_str(msg.as_str()))?;
         if out.exit_code != 0 || out.stdout.as_str().trim().is_empty() {
             return Err(CompactString::from_str(if out.stderr.as_str().trim().is_empty() {
@@ -604,10 +650,13 @@ mod tests {
 
     #[test]
     fn sibling_pipe_rejects_invalid_utf8_and_excess_bytes() {
-        assert!(read_sibling_pipe(&b"bad\xfe"[..], "stdout", MAX_SESSION_FRAME_BYTES).is_err());
-        let oversized = std::vec![b' '; MAX_SESSION_FRAME_BYTES + 1];
-        assert!(read_sibling_pipe(oversized.as_slice(), "stderr", MAX_SESSION_FRAME_BYTES).is_err());
-        assert!(read_sibling_pipe(&oversized[..MAX_SESSION_FRAME_BYTES], "stdout", MAX_SESSION_FRAME_BYTES).is_ok());
+        let shared = blaze_own::testing::heap().shared();
+        assert!(read_sibling_pipe(&b"bad\xfe"[..], "stdout", MAX_SESSION_FRAME_BYTES, shared).is_err());
+        let oversized = blaze_own::Vec::from_elem_in(
+            b' ', MAX_SESSION_FRAME_BYTES + 1, blaze_own::testing::heap().shared(),
+        );
+        assert!(read_sibling_pipe(oversized.as_slice(), "stderr", MAX_SESSION_FRAME_BYTES, shared).is_err());
+        assert!(read_sibling_pipe(&oversized[..MAX_SESSION_FRAME_BYTES], "stdout", MAX_SESSION_FRAME_BYTES, shared).is_ok());
     }
 
     #[test]

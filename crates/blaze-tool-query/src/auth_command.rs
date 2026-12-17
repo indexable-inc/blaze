@@ -99,10 +99,8 @@ fn login_redacts_secrets_and_logout_clears_saved_credentials() {
     let status = run_login(&sim_cx, &sim_args, &sim_fs, sim_env.as_ref(), &mut sim_rng, &sim_out)
         .expect("run_login");
     assert_eq!(status, Status::OK);
-    let printed = std::string::String::from_utf8(
-        sim_io.script(|host| host.out.clone()).expect("sim stdout"),
-    )
-    .expect("utf8");
+    let bytes = sim_io.script(|host| host.out.clone()).expect("sim stdout");
+    let printed = core::str::from_utf8(&bytes).expect("utf8");
     assert!(printed.contains("acme"));
     assert!(!printed.contains("SECRET_DO_NOT_LEAK"));
     assert!(!printed.contains("blz_tok_"));
@@ -113,7 +111,9 @@ fn login_redacts_secrets_and_logout_clears_saved_credentials() {
             .expect("resolve saved credentials")
     };
     assert!(resolve().is_some());
-    let logout = Args::from_list(bstd::args::ArgList::given(std::vec!["blaze".into(), "logout".into()]));
+    let logout = Args::from_list(bstd::args::ArgList::from_slices_in(
+        &["blaze", "logout"], blaze_own::testing::heap().shared(),
+    ));
     assert!(matches!(
         run_logout(&sim_cx, &logout, &sim_fs, None, &sim_out),
         Err(CliError::Tool(AuthError::NoHome))

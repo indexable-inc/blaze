@@ -250,7 +250,7 @@ impl PipelineHost for CliPipelineHost<'_> {
         query: &StoreUsageQuery,
         format: OutputFormat,
     ) -> Result<TableValue, CompactString> using alloc: Alloc<'_> {
-        crate::host::collect_store_usage_via_blaze(self.env, query, format)
+        crate::host::collect_store_usage_via_blaze(self.heap.shared(), self.host, self.env, query, format)
     }
 
     fn load_run_telemetry(&mut self) -> Result<RunTelemetry, CompactString> using alloc: Alloc<'_> {
@@ -366,7 +366,6 @@ impl CliPipelineHost<'_> {
         &mut self,
         argv_owned: &[impl AsRef<str>],
     ) -> ActionExecution using alloc: Alloc<'_> {
-        let raw_alloc = self.heap.alloc();
         // Keep machine output clean and preserve arguments after the passthrough marker.
         let mut final_argv: Scratch<'_, &str> = Scratch::new();
         let insert_at = argv_owned.iter().position(|w| w.as_ref() == "--").unwrap_or(argv_owned.len());
@@ -377,7 +376,7 @@ impl CliPipelineHost<'_> {
 
         let started = self.phases.now();
         let sub_args = final_argv.as_slice().get(1..).unwrap_or(&[]);
-        let result = crate::host::run_sibling_blaze_capture(self.env, sub_args, None, raw_alloc);
+        let result = crate::host::run_sibling_blaze_capture(self.host, self.env, sub_args, None, self.heap.shared());
         let wall_ms = self.phases.since(started) / 1_000_000;
 
         match result {
@@ -711,12 +710,15 @@ pub fn eval_pipeline_in_process(
 // File-backed `.blzrepl` snapshot IO + optional private 0600 Unix socket accelerator
 // ---------------------------------------------------------------------------
 
-fn session_home(env: Option<&Env>) -> Result<Option<std::string::String>, CliError> {
+fn session_home<'a>(
+    env: Option<&Env>,
+    alloc: Alloc<'a>,
+) -> Result<Option<crate::guarded::Guarded<'a, String>>, CliError> {
     if let Some(path) = crate::host::blaze_home(env)? {
-        return Ok(Some(path.trim_end_matches('/').to_owned()));
+        return Ok(Some(with alloc = alloc { guard(String::from_str(path.trim_end_matches('/')), alloc) }));
     }
     Ok(crate::user_home(env)?.map(|home| {
-        std::format!("{}/{}", home.trim_end_matches('/'), crate::store::HOME_FOLDER)
+        crate::guarded::format_scratch(alloc, format_args!("{}/{}", home.trim_end_matches('/'), crate::store::HOME_FOLDER))
     }))
 }
 
@@ -729,7 +731,8 @@ fn lock_session(
     socket: &str,
     connect_error: Option<NetError>,
 ) -> Result<bstd::fs::FileLock, CliError> {
-    let path = Path::new(&std::format!("{socket}.lock"))?;
+    let name = blaze_own::text::format(cx.frame(), format_args!("{socket}.lock"));
+    let path = Path::new(name.as_str())?;
     home.lock_exclusive(&cx.until(clock.after(PING_TIMEOUT)), &path).map_err(|err| {
         match connect_error {
             Some(cause) => CliError::UsageText(crate::format_usage_text(&format_args!(
@@ -965,7 +968,7 @@ fn try_spawn_session_worker(
 ) -> bool {
     let Ok(spawner) = host.spawner() else { return false };
     let Ok(exe) = host.exe() else { return false };
-    let mut vars = std::vec::Vec::new();
+    let mut vars = blaze_own::Vec::with_capacity_in(3, cx.frame());
     for key in ["HOME", "BLAZE_HOME", "PATH"] {
         match blaze_tool_rt::cli_util::env_var(env, key) {
             Ok(Some(value)) => vars.push((key, value)),
@@ -994,6 +997,7 @@ fn try_spawn_session_worker(
 pub fn run(
     cx: &Cx,
     args: &Args,
+    input: Option<&bstd::input::In>,
     fs: &Fs,
     env: Option<&Env>,
     net: Option<&bstd::net::Net>,
@@ -1116,7 +1120,7 @@ pub fn run(
     }
 
     // Determine code snippet for `-e` / `blaze eval <expr>`.
-    let mut buf = std::string::String::new();
+    let mut buf = Bytes::new_in(cx.frame(), "eval stdin");
     let eval_code = if let Some(expr) = parsed.opt("eval") {
         Some(expr)
     } else if sub == "eval" {
@@ -1126,12 +1130,21 @@ pub fn run(
             None
         } else {
             // Read expression from stdin for `echo '...' | blaze eval`.
-            use std::io::Read as _;
-            let limit = u64::try_from(MAX_SESSION_FRAME_BYTES + 1)
-                .map_err(|err| CliError::context("session frame limit exceeds the stdin read range", err))?;
-            std::io::stdin().lock().take(limit).read_to_string(&mut buf)
-                .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
-            Some(buf.as_str())
+            use bstd::io::ReadSome;
+            let mut input = crate::ToolInput(input.ok_or(bstd::io::Missing { capability: "input" })?);
+            while buf.len() <= MAX_SESSION_FRAME_BYTES {
+                let start = buf.len();
+                let remaining = MAX_SESSION_FRAME_BYTES + 1 - start;
+                let slot = buf.grow_zeroed(remaining.min(8192))
+                    .map_err(|err| CliError::context("reserving eval input", err))?;
+                let n = input.read_some(cx, slot)?;
+                buf.truncate(start + n);
+                if n == 0 {
+                    break;
+                }
+            }
+            Some(core::str::from_utf8(buf.as_slice())
+                .map_err(|err| CliError::context("eval input is not UTF-8", err))?)
         }
     } else {
         None
@@ -1194,6 +1207,7 @@ pub fn run(
     // file-backed `.blzrepl` persistence!).
     run_interactive_repl(
         cx,
+        input.ok_or(bstd::io::Missing { capability: "input" })?,
         session_name,
         &ws_hex,
         flag_reset,
@@ -1275,8 +1289,8 @@ fn eval_in_named_session(
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
     let raw_alloc = heap.alloc();
-    let home_path = session_home(env)?;
-    let home_text = home_path.as_deref();
+    let home_path = session_home(env, raw_alloc)?;
+    let home_text = home_path.as_ref().map(|path| path.as_str());
     let home = crate::store::Home::of_env(cx, fs, env)?;
     let home_dir = home.dir();
     ensure_private_repl_dir(cx, home_dir)?;
@@ -1415,8 +1429,8 @@ fn serve_session_worker(
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
     let raw_alloc = heap.alloc();
-    let home_path = session_home(env)?;
-    let home_text = home_path.as_deref();
+    let home_path = session_home(env, raw_alloc)?;
+    let home_text = home_path.as_ref().map(|path| path.as_str());
     let home = crate::store::Home::of_env(cx, fs, env)?;
     let home_dir = home.dir();
     ensure_private_repl_dir(cx, home_dir)?;
@@ -1633,15 +1647,18 @@ fn serve_session_worker(
 }
 
 // Keep lexical state across physical lines so a long cell is scanned only once.
-#[derive(Default)]
 struct CellBalance {
-    closers: std::vec::Vec<char>,
+    closers: blaze_own::Vec<char, blaze_own::SharedAlloc<'static>>,
     comments: usize,
     quoted: bool,
     raw_hashes: Option<usize>,
 }
 
 impl CellBalance {
+    fn new(heap: &'static Heap) -> Self {
+        Self { closers: blaze_own::Vec::new_in(heap.shared()), comments: 0, quoted: false, raw_hashes: None }
+    }
+
     fn needs_more(&mut self, line: &str) -> bool {
         let mut chars = line.chars().peekable();
         while let Some(c) = chars.next() {
@@ -1706,7 +1723,7 @@ impl CellBalance {
 #[cfg(test)]
 #[test]
 fn cell_balance_ignores_literals_lifetimes_and_nested_comments() {
-    let mut cell = CellBalance::default();
+    let mut cell = CellBalance::new(blaze_own::testing::heap());
     assert!(cell.needs_more("fn f<'a>() { // }\n"));
     assert!(cell.needs_more("/* /* */ } */ let c = '}'; let s = r##\"}\n"));
     assert!(cell.needs_more("\"# }\n"));
@@ -1720,6 +1737,7 @@ fn cell_balance_ignores_literals_lifetimes_and_nested_comments() {
 #[expect(clippy::too_many_arguments, reason = "interactive repl loop with explicit capabilities")]
 fn run_interactive_repl(
     cx: &Cx,
+    input: &bstd::input::In,
     session_name: Option<&str>,
     ws_hex: &[u8; blaze_repl::WORKSPACE_HASH_HEX_LEN],
     reset: bool,
@@ -1736,7 +1754,7 @@ fn run_interactive_repl(
     phases: &mut Phases,
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
-    use std::io::{BufRead as _, Read as _};
+    use bstd::io::{BufError, BufReader, BufReaderOpts};
 
     let raw_alloc = heap.alloc();
     let home = if session_name.is_some() {
@@ -1790,10 +1808,11 @@ fn run_interactive_repl(
             )?;
         }
 
-        let stdin = std::io::stdin();
-        let mut reader = std::io::BufReader::new(stdin.lock());
-        let mut line = std::string::String::new();
-        let mut balance = CellBalance::default();
+        let mut buf = [0; 8192];
+        let mut reader = BufReader::try_new(BufReaderOpts { inner: crate::ToolInput(input), buf: &mut buf })
+            .map_err(|_| CliError::Text { what: "empty REPL input buffer" })?;
+        let mut line = Bytes::new_in(cx.frame(), "REPL cell");
+        let mut balance = CellBalance::new(heap);
         let mut failed = false;
         loop {
             if is_tty {
@@ -1802,10 +1821,11 @@ fn run_interactive_repl(
             }
             let start = line.len();
             let remaining = MAX_SESSION_FRAME_BYTES + 1 - start;
-            let limit = u64::try_from(remaining)
-                .map_err(|err| CliError::context("remaining cell size exceeds the stdin read range", err))?;
-            let n = reader.by_ref().take(limit).read_line(&mut line)
-                .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
+            let n = reader.read_line(cx, remaining, &mut line).map_err(|err| match err {
+                BufError::Read(err) => err,
+                BufError::Full(err) => CliError::context("reading REPL cell", err),
+                BufError::TooLong { .. } => CliError::Usage("REPL cell exceeds the session frame limit"),
+            })?;
             if line.len() > MAX_SESSION_FRAME_BYTES {
                 return Err(CliError::Usage("REPL cell exceeds the session frame limit"));
             }
@@ -1815,13 +1835,16 @@ fn run_interactive_repl(
                 }
                 break;
             }
-            let command = start == 0 && line.trim_start().starts_with(':')
-                && !line.trim_start().starts_with("::");
-            let added = line.get(start..).ok_or(CliError::Text { what: "invalid REPL line boundary" })?;
+            let added = line.as_slice().get(start..).ok_or(CliError::Text { what: "invalid REPL line boundary" })?;
+            let added = core::str::from_utf8(added)
+                .map_err(|err| CliError::context("REPL input is not UTF-8", err))?;
+            let command = start == 0 && added.trim_start().starts_with(':')
+                && !added.trim_start().starts_with("::");
             if !command && balance.needs_more(added) {
                 continue;
             }
-            let trimmed = line.trim();
+            let trimmed = core::str::from_utf8(line.as_slice())
+                .map_err(|err| CliError::context("REPL cell is not UTF-8", err))?.trim();
             if trimmed.is_empty() {
                 line.clear();
                 continue;
@@ -1880,7 +1903,7 @@ fn list_sessions(
     let entries = home_dir.entries_confined(cx, &repl_folder)?;
     // Both file kinds come from the same directory snapshot. Avoid a separate
     // (potentially racing) stat for each session.
-    let mut names = std::collections::BTreeMap::new();
+    let mut names = guard(blaze_own::cap::BTreeMap::<&str, bool>::new(), raw_alloc);
     if let Some(entries) = &entries {
         for i in 0..entries.len() {
             if !matches!(entries.kind(i), EntryKind::File | EntryKind::Other) {
@@ -1893,7 +1916,13 @@ fn list_sessions(
             let snapshot = rest.strip_suffix(".blzrepl");
             if let Some(name) = snapshot.or_else(|| rest.strip_suffix(".sock")) {
                 if validate_session_name(name).is_ok() {
-                    *names.entry(name).or_insert(false) |= snapshot.is_some();
+                    if let Some(has_snap) = names.0.get_mut(name) {
+                        *has_snap |= snapshot.is_some();
+                    } else {
+                        with alloc = raw_alloc {
+                            let _previous = names.0.insert(name, snapshot.is_some());
+                        }
+                    }
                 }
             }
         }
@@ -1906,7 +1935,7 @@ fn list_sessions(
             columns.push(CompactString::from_str(c));
         }
         let mut rows = CompactVec::new();
-        for (name, has_snap) in names {
+        for (&name, &has_snap) in names.0.iter() {
             let ping_res = match session_socket_rel(ws_hex, name) {
                 Ok(sock_rel) => {
                     let ping = SessionRequest::Ping;

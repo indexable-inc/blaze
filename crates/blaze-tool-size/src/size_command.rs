@@ -342,7 +342,7 @@ fn delta_json<'a>(row: &Delta<'_>, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
         Value::Int(Int::from_i64(negative))
     } else {
         // The data model's integers cover u64 and i64. Keep wider negative deltas exact.
-        Value::Text(blaze_own::format_in!(alloc, "{bytes}"))
+        Value::Text(blaze_own::text::format(alloc, format_args!("{bytes}")))
     };
     object([
         ("name", text(row.name, alloc)),
@@ -719,7 +719,7 @@ mod tests {
         match run(&cx, &extra, &fs, None, &out, heap) {
             Err(CliError::Usage(_)) => {}
             Err(err) => {
-                let shown = std::format!("{err:?}");
+                let shown = format_scratch(alloc.local(), format_args!("{err:?}"));
                 bstd::error::ignored(err, TestIgnore::UnexpectedInAssert);
                 panic!("expected CliError::Usage, got Err({shown})");
             }

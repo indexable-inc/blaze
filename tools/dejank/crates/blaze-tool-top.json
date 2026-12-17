@@ -65,6 +65,10 @@
     "split_candidates": [],
     "notes": "Clean live-telemetry TUI CLI crate paired with blaze-tool-rt::monitor; Wave-3 H91 seam audit complete (#3924, #3948). H331 reviewed live slot and host sampling."
   },
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "crates/blaze-tool-top/src/main.rs — main() starts the process runtime via blaze_tool_rt::entry::main and returns Exit. The generated launcher accepts zero parameters but requires an Outcome return type, which Exit does not implement."
+  ],
   "conclusions": [
     "Corrupt slot handling, linear PID lookup, clock/terminal bounds, and telemetry error propagation landed in H41 (#3924).",
     "Serialized stale-slot cleanup, lock-file scan exclusion, process identity checks, and Ctrl-C exit 130 closed in H91 (#3948); zero open P0/P1 findings.",
@@ -74,6 +78,7 @@
     "H331 static review covered all six production safety rules. No compilation was run.",
     "H360 static review (2026-12-17 UTC) covered 2 changed source files. Wildcard error mappings went from 14 to zero. No local compilation.",
     "H360 P2 (src/live_slot.rs, src/top_command.rs). Guard live slot storage and terminal rendering. Use Scratch for live slots, write serialized snapshots directly and preserve sampling, terminal and encoding errors.",
-    "H411 ScopeGuard restores the alternate screen on interactive exit. Snapshot processes retain Value::List storage. No public panic targets found."
+    "H411 ScopeGuard restores the alternate screen on interactive exit. Snapshot processes retain Value::List storage. No public panic targets found.",
+    "H443 Reviewed monitor and live-slot paths including platform tests. No removable host standard library paths or casts."
   ]
 }

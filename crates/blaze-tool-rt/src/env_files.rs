@@ -179,11 +179,11 @@ mod tests {
         let io = bstd::Io::sim(41);
         let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
         let root = io.need_fs().expect("filesystem").root();
-        let path = bstd::path!("repo/blaze.lock");
+        let path = Path::new("repo/blaze.lock").expect("valid test path");
         let read = || read_opt_file::<Infallible>(&cx, &root, "repo/blaze.lock", cx.frame().arena());
         assert_eq!(read().expect("absent"), None);
         replace_synced(&cx, &root, &path, b"before").expect("first publish");
-        let reserved = bstd::path!("repo/.blaze-write.lock");
+        let reserved = Path::new("repo/.blaze-write.lock").expect("valid test path");
         assert!(replace_synced(&cx, &root, &reserved, b"replacement").is_err());
         assert!(replace_synced(&cx, &root.quota(1), &path, b"too long").is_err());
         assert_eq!(read().expect("retained"), Some("before"));

@@ -32,6 +32,7 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     let net = io.net();
     let host = io.need_host()?;
     let mut rng = io.need_rng()?;
+    let input = io.input();
     drop(io);
 
     let frame = cx.frame();
@@ -51,6 +52,7 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
     repl_command::run(
         cx,
         &norm_args,
+        input.as_ref(),
         &fs,
         env.as_ref(),
         net.as_ref(),

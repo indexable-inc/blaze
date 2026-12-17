@@ -194,17 +194,17 @@ impl<'a> HomeRoot<'a> {
             HomeRoot::BlazeHome(bh) => {
                 let base = bh.trim_end_matches(['/', blaze_paths::preferred_sep(bh)]);
                 if rel.is_empty() {
-                    bstd::mem::format_in!(frame, "{base}")
+                    blaze_own::text::format(frame, format_args!("{base}"))
                 } else {
-                    bstd::mem::format_in!(frame, "{base}/{rel}")
+                    blaze_own::text::format(frame, format_args!("{base}/{rel}"))
                 }
             }
             HomeRoot::UserHome(uh) => {
                 let base = uh.trim_end_matches(['/', blaze_paths::preferred_sep(uh)]);
                 if rel.is_empty() {
-                    bstd::mem::format_in!(frame, "{base}/{HOME_FOLDER}")
+                    blaze_own::text::format(frame, format_args!("{base}/{HOME_FOLDER}"))
                 } else {
-                    bstd::mem::format_in!(frame, "{base}/{HOME_FOLDER}/{rel}")
+                    blaze_own::text::format(frame, format_args!("{base}/{HOME_FOLDER}/{rel}"))
                 }
             }
         }

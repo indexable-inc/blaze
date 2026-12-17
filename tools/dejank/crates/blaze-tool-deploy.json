@@ -72,6 +72,12 @@
     "split_candidates": [],
     "notes": "Clean deploy CLI crate using blaze-tool-rt shared entry and auth primitives; Wave-3 H91 audit complete (#3924, #3948). H331 static production audit. Remove a byte cast and bound deployment reservations."
   },
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "crates/blaze-tool-deploy/src/main.rs — main() starts the runtime via blaze_tool_rt::entry::main and returns bstd::entry::Exit, which does not implement the generated entry's Outcome contract.",
+    "crates/blaze-tool-deploy/src/deploy.rs — tests::handle_mock_connection, tests::localhost_mock_server_incremental_three_deploys and tests::localhost_mock_server_v1_binary_deploy_status_and_rollback use std::net::{TcpListener, TcpStream}, std::io::{Read, Write} and std::thread::spawn. The real loopback fixtures need blocking host sockets and independently joined server threads. The bstd capability and task APIs have different lifecycles.",
+    "crates/blaze-tool-deploy/src/deploy.rs — tests::localhost_mock_server_incremental_three_deploys uses std::os::unix::fs::symlink under cfg(unix) to plant a real directory alias. bstd::fs::Dir has no equivalent link creation operation."
+  ],
   "conclusions": [
     "Upload integrity, hash verification, bearer-token redaction, and linear planning hardened in H41 (#3924).",
     "Shared exit handling, cancellation propagation, and flag validation closed in H91 (#3948); zero open P0/P1 findings.",
@@ -80,6 +86,7 @@
     "H252 reviewed confined walks, rollback probes, JSON limits and both HTTP transports. No signature or listed Stage-0 issues found by inspection.",
     "H360 static review (2026-12-17 UTC) covered 2 changed source files. Wildcard error mappings went from 9 to zero. No local compilation.",
     "H360 P2 (src/deploy.rs, src/main.rs). Share argument parsing and preserve deployment failure details. Use guarded storage for internal formatting, retain HTTP and JSON boundary types, and verify authenticated request order without recording tokens.",
-    "H411 Only blaze_http::Request headers and body require stored vectors. No public panic or exact Pack 3–4 match found. The reason filter retains printable escape payloads."
+    "H411 Only blaze_http::Request headers and body require stored vectors. No public panic or exact Pack 3–4 match found. The reason filter retains printable escape payloads.",
+    "H443 Guarded deploy diagnostics and redaction buffers now use the caller's allocator. Tests use blaze_own containers and formatting, core atomics and blaze_core locks and temporary directories. Static review only."
   ]
 }
