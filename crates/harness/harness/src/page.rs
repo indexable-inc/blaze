@@ -145,7 +145,7 @@ pub fn ico_png(bytes: &[u8]) -> Option<&[u8]> {
         };
         let (size, offset) = (le32(e + 8)?, le32(e + 12)?);
         let Some(data) = offset.checked_add(size).and_then(|end| bytes.get(offset..end)) else { continue };
-        if data.starts_with(b"\x89PNG\r\n\x1a\n") && best.is_none_or(|(w, _)| width > w) {
+        if data.starts_with(b"\x89PNG\r\n\x1a\n") && best.map_or(true, |(w, _)| width > w) {
             best = Some((width, data));
         }
     }

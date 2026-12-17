@@ -576,7 +576,7 @@ fn video(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
         "poster" => {
             sized(part, pic);
             shaped(part, pic_shape);
-            if part.entity().try_cloned::<&Picture>().is_none_or(|p| p.handle.as_str() != poster) {
+            if part.entity().try_cloned::<&Picture>().map_or(true, |p| p.handle.as_str() != poster) {
                 part.set(Picture { handle: poster.as_str().into() });
             }
         }

@@ -305,7 +305,7 @@ pub const CHIP_RADIUS: f32 = 3.0;
 /// span's carets are half of each room outside its glyphs.
 #[must_use]
 pub fn chip_room(units: &[u16], lo: usize, hi: usize, size: f32) -> (f32, f32) {
-    let spaced = |u: Option<&u16>| u.is_none_or(|&u| char::from_u32(u32::from(u)).is_some_and(char::is_whitespace));
+    let spaced = |u: Option<&u16>| u.map_or(true, |&u| char::from_u32(u32::from(u)).is_some_and(char::is_whitespace));
     let side = |spaced: bool| size * (CHIP_INSET_EM + if spaced { 0.0 } else { CHIP_GAP_EM });
     let before = if lo == 0 { 0.0 } else { side(spaced(units.get(lo - 1))) };
     (before, side(spaced(units.get(hi))))
@@ -411,7 +411,7 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
                 let n = run(&chars, i, c);
                 let before = i.checked_sub(1).map(|k| chars[k]);
                 let after = chars.get(i + n).copied();
-                let space = |ch: Option<char>| ch.is_none_or(char::is_whitespace);
+                let space = |ch: Option<char>| ch.map_or(true, char::is_whitespace);
                 // `_` inside a word (snake_case) is a letter; `*` with spaces both sides is a star.
                 let word = |ch: Option<char>| ch.is_some_and(char::is_alphanumeric);
                 let opens = !space(after) && (c == '*' || !word(before));
@@ -586,7 +586,7 @@ fn punct(c: char) -> bool {
 fn flanking(chars: &[char], i: usize, n: usize) -> (bool, bool) {
     let before = i.checked_sub(1).map(|k| chars[k]);
     let after = chars.get(i + n).copied();
-    let space = |ch: Option<char>| ch.is_none_or(char::is_whitespace);
+    let space = |ch: Option<char>| ch.map_or(true, char::is_whitespace);
     let loose = |ch: Option<char>| space(ch) || ch.is_some_and(punct);
     let left = !space(after) && (!after.is_some_and(punct) || loose(before));
     let right = !space(before) && (!before.is_some_and(punct) || loose(after));

@@ -85,7 +85,9 @@ fn bgra_size<T: TryFrom<u32>>(w: u32, h: u32) -> Result<(T, T), GpuError> {
         return Err(GpuError::BadSurface { w, h, at: 0 });
     };
     let pixels = u64::from(w) * u64::from(h);
-    if i32::try_from(w).is_err() || i32::try_from(h).is_err() || !isize::try_from(pixels).is_ok_and(|n| n <= isize::MAX / 4) {
+    if pixels > harness_mach::iosurface::MAX_FRAME_PIXELS as u64
+        || i32::try_from(w).is_err() || i32::try_from(h).is_err() || !isize::try_from(pixels).is_ok_and(|n| n <= isize::MAX / 4)
+    {
         return Err(GpuError::BadSurface { w, h, at: 0 });
     }
     Ok((width, height))
@@ -195,7 +197,7 @@ impl Gpu {
         let (w, h) = surface.size();
         let (width, height) = bgra_size(w, h)?;
         if surface.packed_bgra_id().is_none() {
-            return Err(GpuError::BadSurface { w, h, at: surface.as_ptr().addr() });
+            return Err(GpuError::BadSurface { w, h, at: surface.as_ptr() as usize });
         }
         // SAFETY: Surface owns a non-null IOSurfaceRef through this call. Metal retains the backing surface.
         let s: &IOSurfaceRef = unsafe { &*surface.as_ptr().cast::<IOSurfaceRef>() };
@@ -279,7 +281,7 @@ impl Ring {
         let slot = || -> Result<Slot, GpuError> {
             let surface = create_surface(w, h)?;
             if surface.size() != (w, h) {
-                return Err(GpuError::BadSurface { w, h, at: surface.as_ptr().addr() });
+                return Err(GpuError::BadSurface { w, h, at: surface.as_ptr() as usize });
             }
             let tex = gpu.wrap(&surface)?;
             Ok(Slot { surface, tex })

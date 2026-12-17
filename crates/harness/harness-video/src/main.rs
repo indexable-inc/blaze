@@ -65,7 +65,7 @@ use harness_native_flecs::prelude::*;
 #[cfg(target_os = "macos")]
 use harness_native_render::draw::Draw;
 #[cfg(target_os = "macos")]
-use harness_native_render::gpu::{Dest, Renderer, RendererError};
+use harness_native_render::gpu::{Dest, MAX_FRAME_PIXELS, Renderer, RendererError};
 #[cfg(target_os = "macos")]
 use harness_native_render::pack::Frame;
 #[cfg(target_os = "macos")]
@@ -122,7 +122,7 @@ enum VideoError<'a> {
     BadSound { path: Text, at: f32, dur: f32, freq: f32, amp: f32, pos: f32, sweep: f32 },
     BadMark { path: Text, start: f32, exit: f32, limit: f32 },
     FireTooLong { path: Text, dur: f32, limit: f32 },
-    WavTooLong { seconds: f32, rate: u32 },
+    MixTooLong { seconds: f32, rate: u32 },
     ManyMarks { paths: OwnVec<Text, Alloc<'static>> },
     /// The timeline's cues at a frame.
     Cues(CueErrors<'static>),
@@ -150,6 +150,11 @@ enum VideoError<'a> {
 #[cfg(target_os = "macos")]
 const USAGE: &str = "usage: harness-video SCENE OUT.mp4 | OUT.png AT | DIR/ EVERY | OUT.wav";
 
+// Each stereo f32 track can occupy 128 MiB. The mixer keeps multiple tracks live.
+// This also keeps the WAV size (36 + 4 * frames) within the RIFF u32 field.
+#[cfg(target_os = "macos")]
+const MAX_MIX_FRAMES: usize = 1 << 24;
+
 #[cfg(target_os = "macos")]
 impl Show for VideoError<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
@@ -169,7 +174,7 @@ impl Show for VideoError<'_> {
             }
             VideoError::OddPixels { scene, video, pw, ph } => {
                 out.str(scene).str(": Video ").debug(video).str(" is ").float(*pw).byte(b'x').float(*ph);
-                out.str(" pixels; expected even sides between 2 and 16384 for Metal 4:2:0");
+                out.str(" pixels; expected even sides between 2 and 16384 and at most ").int(MAX_FRAME_PIXELS).str(" pixels");
             }
             VideoError::BadSound { path, at, dur, freq, amp, pos, sweep } => {
                 out.show(path).str(": sound at ").float(*at).str(" for ").float(*dur).str(" s, ").float(*freq);
@@ -183,8 +188,8 @@ impl Show for VideoError<'_> {
             VideoError::FireTooLong { path, dur, limit } => {
                 out.show(path).str(": fire duration ").float(*dur).str(" s exceeds ").float(*limit).str(" s");
             }
-            VideoError::WavTooLong { seconds, rate } => {
-                out.float(*seconds).str(" s at ").int(*rate).str(" Hz exceeds the 32-bit stereo WAV size limit");
+            VideoError::MixTooLong { seconds, rate } => {
+                out.float(*seconds).str(" s at ").int(*rate).str(" Hz exceeds the mix limit of ").int(MAX_MIX_FRAMES).str(" frames");
             }
             VideoError::ManyMarks { paths } => {
                 out.int(paths.len()).str(" BlazeMarks (").join(paths.iter(), ", ").str("): the soundtrack follows one");
@@ -276,7 +281,9 @@ impl Stage {
         }
         let (pw, ph) = (video.width * video.scale, video.height * video.scale);
         // Match harness-native-render's crate-private gpu::TEXTURE_EDGE before allocating audio.
-        if [pw, ph].iter().any(|&x| !(2.0..=16_384.0).contains(&x) || x.fract() != 0.0 || x as u32 % 2 != 0) {
+        if [pw, ph].iter().any(|&x| !(2.0..=16_384.0).contains(&x) || x.fract() != 0.0 || x as u32 % 2 != 0)
+            || (pw as usize).checked_mul(ph as usize).map_or(true, |n| n > MAX_FRAME_PIXELS)
+        {
             return Err(VideoError::OddPixels { scene, video, pw, ph });
         }
         let mut painter = Painter::new(PainterOpts {
@@ -379,6 +386,10 @@ impl Stage {
         };
         if mark.is_none() && played.is_empty() {
             return Ok(None);
+        }
+        // Match soundtrack's conversion for both movie audio and standalone WAV.
+        if (self.video.seconds * sr as f32) as usize > MAX_MIX_FRAMES {
+            return Err(VideoError::MixTooLong { seconds: self.video.seconds, rate: sr });
         }
         let glints: &[f32] = if mark.is_some() { &glints } else { &[] };
         Ok(Some(harness_native_blaze::sound::soundtrack(sr, self.video.seconds, mark, glints, &played, 7)))
@@ -680,11 +691,6 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
     let want = match want {
         Want::Frames(frames) => frames,
         Want::Audio(path) => {
-            // Match soundtrack's f32-to-frame conversion before allocating the mix.
-            // wav_header stores 36 + 4 * frames in a 32-bit RIFF size field.
-            if (v.seconds * SR as f32) as usize > ((u32::MAX - 36) / 4) as usize {
-                return Err(VideoError::WavTooLong { seconds: v.seconds, rate: SR });
-            }
             let sound = stage.sound(SR)?.ok_or(VideoError::NoSoundtrack { scene })?;
             let wav = with alloc = alloc { harness_native_blaze::sound::wav_in(SR, &sound) };
             let written = write_file(cx, fs, path, wav.as_slice(), alloc);
@@ -852,5 +858,7 @@ mod tests {
         };
         assert_eq!(fade(&mut rings, 0), 1.0);
         assert_eq!(fade(&mut rings, 9), 0.0);
+        rings.video.seconds = 3600.0;
+        assert!(matches!(rings.sound(48_000), Err(VideoError::MixTooLong { .. })));
     }
 }

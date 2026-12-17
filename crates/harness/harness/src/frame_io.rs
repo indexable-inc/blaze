@@ -38,8 +38,14 @@ pub async fn read<R: AsyncRead + Unpin>(r: &mut R, alloc: H) -> io::Result<Optio
     }
     r.read_exact(&mut h[n..]).await?;
     let (t, len) = frame::check(&h).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let mut payload = Bytes::try_with_capacity_in(len, alloc).map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
-    payload.resize(len, 0);
-    r.read_exact(&mut payload).await?;
+    // A peer can send a valid header and then stall. Grow only as the body arrives.
+    let mut payload = Bytes::new_in(alloc);
+    while payload.len() < len {
+        let start = payload.len();
+        let chunk = (len - start).min(64 * 1024);
+        payload.try_reserve(chunk).map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+        payload.resize(start + chunk, 0);
+        r.read_exact(&mut payload[start..]).await?;
+    }
     Ok(Some((t, payload)))
 }

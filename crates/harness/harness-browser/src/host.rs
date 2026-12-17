@@ -42,6 +42,9 @@ pub type Text = blaze_own::String<Al>;
 
 /// A view's size when the opener names none, in points.
 pub const DEFAULT_SIZE: [u32; 2] = [1280, 800];
+const MAX_VIEWS: usize = 128;
+// Bound metadata retained by queued opens and copied into view lists.
+const MAX_OPEN_BYTES: usize = 256 * 1024;
 /// The scale a view renders at until the app says where it draws it (`AppUp::Resize`): CSS pixels, as headless
 /// Chromium screenshots them.
 pub const DEFAULT_SCALE: f32 = 1.0;
@@ -152,6 +155,9 @@ pub enum HostError {
     NoBrowserHost { view: u64 },
     UiView { conn: u64, act: &'static str, view: u64, url: Text },
     InvalidSize { w: u32, h: u32, url: Text },
+    TooManyViews,
+    OpenTooLong,
+    TooManyWaiters { view: u64 },
     /// A UI view's url has no origin it can be held to (ui.rs's words; its error borrows the url).
     UiUrl { shown: Text },
     Quitting { why: Text, url: Text },
@@ -193,6 +199,9 @@ impl Show for HostError {
                 .str(url)
                 .str("): it is a UI view, the app's own page"),
             Self::InvalidSize { w, h, url } => out.str("a view ").int(*w).str("x").int(*h).str(" points at ").str(url).str(" is outside the texture size range"),
+            Self::TooManyViews => out.str("the host already has ").int(MAX_VIEWS).str(" open views"),
+            Self::OpenTooLong => out.str("view URL and owner exceed ").int(MAX_OPEN_BYTES).str(" bytes"),
+            Self::TooManyWaiters { view } => out.str("128 requests already await view ").int(*view),
             Self::UiUrl { shown } => out.str(shown),
             Self::Quitting { why, url } => out.str("the host is quitting (").str(why).str("): no view opens for ").str(url),
             Self::OpenNotRunning { url } => out.str("opening ").str(url).str(": the host is not running"),
@@ -358,6 +367,7 @@ pub struct Host {
     // A rejected Dropped task must not keep a writer thread or connection permit alive.
     conns: BTreeMap<u64, blaze_own::arc::Weak<kernel::Replies, Al>, Al>,
     pages: BTreeMap<u64, Page, Al>,
+    queued_popups: usize,
     next_view: u64,
     cdp: CdpIds<Al>,
     app: Option<SendRight>,
@@ -593,6 +603,7 @@ fn try_start(config: Config) -> Result<(), StartError> {
             gpu,
             conns: BTreeMap::new_in(alloc),
             pages: BTreeMap::new_in(alloc),
+            queued_popups: 0,
             next_view: 1,
             cdp: CdpIds::new(alloc),
             app: None,
@@ -693,7 +704,8 @@ fn valid_size([w, h]: [u32; 2], scale: f32) -> bool {
         let pixels = n as f64 * f64::from(scale);
         n <= i32::MAX as u32 && (1.0..=16_384.0).contains(&pixels)
     };
-    fits(w) && fits(h)
+    let scaled = |n: u32| (f64::from(n) * f64::from(scale)).ceil();
+    fits(w) && fits(h) && scaled(w) * scaled(h) <= harness_mach::iosurface::MAX_FRAME_PIXELS as f64
 }
 
 /// Open a view: the page goes in the table first (CEF asks for its rect while it creates the browser), then the
@@ -709,6 +721,9 @@ fn valid_size([w, h]: [u32; 2], scale: f32) -> bool {
 /// `http://` or `https://`. The waiter is not answered (the caller answers the error).
 pub fn open(spec: OpenSpec) -> Result<u64, HostError> {
     let Some(alloc) = alloc() else { return Err(HostError::OpenNotRunning { url: spec.url }) };
+    if spec.url.len().saturating_add(spec.owner.as_ref().map_or(0, |owner| owner.len())) > MAX_OPEN_BYTES {
+        return Err(HostError::OpenTooLong);
+    }
     if !valid_size(spec.size, DEFAULT_SCALE) {
         return Err(HostError::InvalidSize { w: spec.size[0], h: spec.size[1], url: spec.url });
     }
@@ -723,6 +738,9 @@ pub fn open(spec: OpenSpec) -> Result<u64, HostError> {
     let view = with("opening a view", |h| {
         if let Some(why) = &h.quitting {
             return Err(HostError::Quitting { why: why.clone_in(alloc), url: spec.url.clone_in(alloc) });
+        }
+        if h.pages.len() >= MAX_VIEWS {
+            return Err(HostError::TooManyViews);
         }
         let view = h.next_view;
         h.next_view += 1;
@@ -871,6 +889,9 @@ fn kernel_msg(conn: u64, msg: KernelUp<Al>) {
                 let Some(p) = h.pages.get_mut(&view) else {
                     return refuse(h, Some(req), &HostError::AttachNone { conn, view });
                 };
+                if p.info.target.is_empty() && p.waiters.len() >= 128 {
+                    return refuse(h, Some(req), &HostError::TooManyWaiters { view });
+                }
                 p.attached.insert(conn);
                 if p.info.target.is_empty() {
                     p.waiters.push(Waiter::Kernel { conn, req });
@@ -986,6 +1007,7 @@ fn dropped(conn: u64, why: &str) {
 
 fn open_popup(opener: u64, url: Text) {
     let spec = with("a page's popup", |h| {
+        h.queued_popups -= 1;
         let p = h.pages.get(&opener)?;
         Some(OpenSpec {
             url: url.clone_in(h.alloc),
@@ -1267,7 +1289,19 @@ pub fn popup_requested(opener: u64, url: &str) {
     if is_ui(opener) {
         return ui_link(opener, Text::from_str_in(url, alloc));
     }
+    // CEF may deliver a burst of requests before the first posted task runs.
+    if url.len() > MAX_OPEN_BYTES || with("queueing a popup", |h| {
+        if h.pages.len() + h.queued_popups >= MAX_VIEWS {
+            return false;
+        }
+        h.queued_popups += 1;
+        true
+    }) != Some(true) {
+        eprintln!("harness-browser: view {opener}'s popup exceeds the URL or view limit");
+        return;
+    }
     if !poster.post(Cmd::OpenPopup { opener, url: Text::from_str_in(url, alloc) }) {
+        with("releasing a rejected popup", |h| h.queued_popups -= 1);
         eprintln!("harness-browser: view {opener}'s popup {url} is not opened: the host is stopping");
     }
 }
@@ -1438,7 +1472,7 @@ fn send_frame(link: &mut Link<'_>, view: u64, f: &mut Frames, slot: u8) -> Resul
 
 fn paint_view(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import: impl FnOnce() -> Result<Tex, GpuError>, w: u32, h: u32) -> Result<After, PaintError> {
     let gpu_err = |doing: &'static str| move |error: GpuError| PaintError::Gpu { view, doing, error };
-    if f.ring.as_ref().is_none_or(|r| (r.w, r.h) != (w, h)) {
+    if f.ring.as_ref().map_or(true, |r| (r.w, r.h) != (w, h)) {
         f.ring = None;
         let generation = f.next_generation;
         f.next_generation = f.next_generation.wrapping_add(1);

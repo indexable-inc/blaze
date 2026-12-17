@@ -8,7 +8,7 @@
 //! A driver over Metal and the app: every variable it reads comes from the config `main` read once (src/config.rs).
 use crate::app::App;
 use crate::config::Var;
-use crate::gpu::{Dest, Pass, Renderer};
+use crate::gpu::{Dest, MAX_FRAME_PIXELS, Pass, Renderer};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,8 +22,10 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
     let (w, h) = (1280.0_f32, 800.0_f32);
     // Reject empty or oversized Metal textures before the renderer tries to allocate them.
     let (width, height) = ((w * backing) as usize, (h * backing) as usize);
-    if !(1..=16_384).contains(&width) || !(1..=16_384).contains(&height) {
-        return Err(format!("HARNESS_NATIVE_SHOT_BACKING={backing}: invalid texture size {width}x{height}"));
+    if !(1..=16_384).contains(&width) || !(1..=16_384).contains(&height)
+        || width.checked_mul(height).map_or(true, |n| n > MAX_FRAME_PIXELS)
+    {
+        return Err(format!("HARNESS_NATIVE_SHOT_BACKING={backing}: invalid texture size {width}x{height} (maximum edge 16384, {MAX_FRAME_PIXELS} pixels)"));
     }
     let mut renderer =
         Renderer::compiled(objc2_metal::MTLCreateSystemDefaultDevice().ok_or("no Metal device")?, grants.alloc)

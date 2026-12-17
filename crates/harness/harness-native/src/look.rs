@@ -323,14 +323,14 @@ pub fn turn(e: EntityView<'_>) -> Option<f32> {
 /// Mark `part` shown only while `row` is hovered, unless `keep`.
 pub fn hover_show(part: EntityView<'_>, row: u64, keep: bool) {
     let want = HoverShow { row, keep, away: false };
-    if part.try_cloned::<&HoverShow>().is_none_or(|h| h.row != row || h.keep != keep || h.away) {
+    if part.try_cloned::<&HoverShow>().map_or(true, |h| h.row != row || h.keep != keep || h.away) {
         part.set(want);
     }
 }
 
 /// Set disclosure chevron `part` open or closed (its spring turns it).
 pub fn disclose(part: EntityView<'_>, open: bool) {
-    if part.try_cloned::<&Disclose>().is_none_or(|d| d.open != open) {
+    if part.try_cloned::<&Disclose>().map_or(true, |d| d.open != open) {
         if !part.has(Fold::id()) {
             part.set(Fold(Spring::at(f32::from(u8::from(open)))));
         }
@@ -392,7 +392,7 @@ pub fn show_glyph(part: EntityView<'_>, glyph: &str) {
     if part.has(Mark::id()) {
         part.remove(Mark::id());
     }
-    if part.try_cloned::<&Icon>().is_none_or(|i| i.glyph.as_str() != glyph) {
+    if part.try_cloned::<&Icon>().map_or(true, |i| i.glyph.as_str() != glyph) {
         part.set(Icon { glyph: glyph.into() });
     }
 }

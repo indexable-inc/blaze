@@ -698,7 +698,7 @@ pub(super) fn control(v: View<'_>, node: &Value, kind: &str, within: &Within, b:
                     t.text(sign);
                 }
                 // At a bound its sign has nowhere to go: faded, and it takes no press.
-                let moves = value.is_none_or(|v| to != v);
+                let moves = value.map_or(true, |v| to != v);
                 arm(s, h.as_deref().filter(|_| moves).map(|h| send(cell, h, num_value(to), a)).as_deref());
                 inert(s, h.is_some() && !moves);
             }
@@ -1268,7 +1268,7 @@ impl App {
             // press (`genui_pointer_down`), before focus reaches it.
             let settled = !went_down;
             if settled {
-                if let Some(f) = live.field.take_if(|f| focused.as_ref().is_none_or(|s| s.node != f.spec.node)) {
+                if let Some(f) = live.field.take_if(|f| focused.as_ref().map_or(true, |s| s.node != f.spec.node)) {
                     out.extend(retire_field(&mut live, f, a));
                 }
                 if let Some(s) = focused.as_ref().filter(|_| live.field.is_none()) {

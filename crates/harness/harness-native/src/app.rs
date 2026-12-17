@@ -1068,7 +1068,7 @@ impl App {
         let why = dev.try_cloned::<&model::LinkError>().map(|e| e.text.as_str().to_owned()).unwrap_or_default();
         let note = View::of(w.entity_from_id(self.ids.link_note)).text(&why);
         let h = if why.is_empty() { Sizing::fixed(0.0) } else { Sizing::FIT };
-        if note.entity().try_cloned::<&Size>().is_none_or(|s| s.h != h) {
+        if note.entity().try_cloned::<&Size>().map_or(true, |s| s.h != h) {
             note.set(Size { w: Sizing::GROW, h });
         }
         self.fill_side_courses(self.ids.side_new);
@@ -1700,7 +1700,7 @@ impl App {
         let w = self.world.world_ref();
         let want = self.palette.as_ref().map(|p| (p.mode, p.at, p.query.text.clone()));
         // The overlay on screen is no longer wanted (closed, or the other mode opened): it goes out on its springs.
-        if let Some((id, _)) = self.ids.palette.filter(|(_, mode)| want.as_ref().is_none_or(|(m, ..)| m != mode)) {
+        if let Some((id, _)) = self.ids.palette.filter(|(_, mode)| want.as_ref().map_or(true, |(m, ..)| m != mode)) {
             leave_overlay(View::of(w.entity_from_id(id)));
             self.ids.palette = None;
         }

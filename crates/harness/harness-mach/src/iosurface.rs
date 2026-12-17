@@ -11,6 +11,9 @@ use blaze_own::LinearGuard;
 
 use crate::SendRight;
 
+/// Maximum area of a shared or offscreen frame (8K DCI, 135 MiB in BGRA8).
+pub const MAX_FRAME_PIXELS: usize = 8192 * 4320;
+
 // SAFETY: IOSurfaceRef.h uses opaque references, size_t geometry and 32-bit
 // mach_port_t, OSType and IOSurfaceID values.
 #[link(name = "IOSurface", kind = "framework")]
@@ -56,7 +59,7 @@ impl Surface {
         unsafe { Self::from_owned(raw.as_ptr()) }
     }
 
-    /// Consume a Create or Copy result, releasing it if dimensions exceed u32.
+    /// Consume a Create or Copy result, releasing it if the frame exceeds the pixel budget.
     ///
     /// # Safety
     /// SAFETY: if non-null, `raw` is a live IOSurfaceRef whose +1 reference the caller gives up.
@@ -68,6 +71,9 @@ impl Surface {
         });
         // SAFETY: the retained surface has immutable dimensions throughout its lifetime.
         let (w, h) = unsafe { (IOSurfaceGetWidth(raw), IOSurfaceGetHeight(raw)) };
+        if w.checked_mul(h)? > MAX_FRAME_PIXELS {
+            return None;
+        }
         match (u32::try_from(w), u32::try_from(h)) {
             (Ok(w), Ok(h)) => Some(Self { raw: LinearGuard::dismiss(owned), size: (w, h) }),
             (Err(_), _) | (Ok(_), Err(_)) => None,
@@ -123,7 +129,8 @@ impl Surface {
             (IOSurfaceGetID(raw), IOSurfaceGetBytesPerRow(raw), IOSurfaceGetAllocSize(raw))
         };
         let span = stride.checked_mul(h as usize)?;
-        if id == 0 || stride < row || stride % 4 != 0 || span > capacity || span > isize::MAX as usize {
+        // Bound padded backing too, allowing up to twice the full packed frame.
+        if id == 0 || stride < row || stride % 4 != 0 || span > capacity || capacity > MAX_FRAME_PIXELS * 8 {
             return None;
         }
         Some(id)

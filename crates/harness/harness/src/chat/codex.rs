@@ -761,6 +761,22 @@ impl super::Adapter for Codex {
         core::mem::take(&mut self.out)
     }
 
+    fn check_turn(&self, text: &str, images: &[String]) -> Result<(), &'static str> {
+        if self.dead {
+            return Err("codex thread failed to start");
+        }
+        // Only paths are retained for pictures. Bound both tiny turns and large pastes.
+        let bytes = |s: &str, paths: &[String]| {
+            paths.iter().fold(s.len(), |n, path| n.saturating_add(path.len()))
+        };
+        if self.queue.len() >= 64 || self.queue.iter().fold(bytes(text, images), |n, (s, paths)| {
+            n.saturating_add(bytes(s, paths))
+        }) > harness_proto::frame::MAX_FRAME {
+            return Err("turn queue full");
+        }
+        Ok(())
+    }
+
     fn user(&mut self, text: &str, images: &[String]) -> Vec<String> {
         if self.dead {
             // The thread never started, so nothing would answer (the error said why); the turn ends when Codex exits.
@@ -796,6 +812,19 @@ mod tests {
 
     fn h() -> H {
         blaze_own::testing::heap().shared()
+    }
+
+    #[test]
+    fn queue_admission_requires_a_live_thread_and_space() {
+        let mut codex = Codex::new("/tmp", h());
+        for _ in 0..64 {
+            assert_eq!(codex.check_turn("next", &[]), Ok(()));
+            assert!(codex.user("next", &[]).is_empty());
+        }
+        assert_eq!(codex.check_turn("next", &[]), Err("turn queue full"));
+        codex.queue.clear();
+        codex.dead = true;
+        assert_eq!(codex.check_turn("next", &[]), Err("codex thread failed to start"));
     }
 
     /// The windows of the one `plan` event a line came to, field by field (SharedAlloc has no `PartialEq`, so the events

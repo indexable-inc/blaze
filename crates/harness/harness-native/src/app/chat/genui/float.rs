@@ -98,7 +98,7 @@ fn popover(v: View<'_>, node: &Value, menu: bool, kids: &[&Value], depth: usize,
     };
     // Open, its plate floats while its trigger is in view: one scrolled out of its Scroll (or the transcript) leaves no
     // plate hanging over what is there now; it comes back with the trigger, still open.
-    let shows = open && v.part(lead).is_none_or(|t| in_view(t.entity()));
+    let shows = open && v.part(lead).map_or(true, |t| in_view(t.entity()));
     let plate = if menu { "hn.GenMenuPlate" } else { "hn.GenFloat" };
     let head = if context { ("region", "hn.GenRegion") } else { ("trigger", "hn.GenTrigger") };
     let mut parts = vec![head]; // alloc: a float's two or three parts

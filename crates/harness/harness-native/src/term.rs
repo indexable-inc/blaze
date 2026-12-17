@@ -255,7 +255,7 @@ impl Grid {
     /// Columns and rows that fit in `w` x `h` points.
     #[must_use]
     pub fn fit(&self, w: f32, h: f32) -> (u16, u16) {
-        (((w / self.cw).floor() as u16).max(2), ((h / self.ch).floor() as u16).max(1))
+        harness_vt::bounded_grid(((w / self.cw).floor() as u16).max(2), (h / self.ch).floor() as u16)
     }
 
     /// The font chain for `text` in `style`: primary, Nerd symbols, Apple Color Emoji for emoji presentation, then

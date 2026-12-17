@@ -190,7 +190,7 @@ impl App {
         let y = self.tree.engine.report().y as f32;
         let moving = self.tree.engine.needs_frame() || self.tree.glide.is_some();
         self.tree.y = y;
-        if tree.try_cloned::<&ScrollState>().is_none_or(|s| (s.y - y).abs() > 0.001 || s.x != 0.0) {
+        if tree.try_cloned::<&ScrollState>().map_or(true, |s| (s.y - y).abs() > 0.001 || s.x != 0.0) {
             tree.set(ScrollState { x: 0.0, y });
         }
         if moving {

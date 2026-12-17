@@ -510,7 +510,7 @@ fn login_shell() -> Result<String> {
             if shell.is_null() {
                 break;
             }
-            let bytes = shell.addr().checked_sub(buf.as_ptr().addr())
+            let bytes = (shell as usize).checked_sub(buf.as_ptr() as usize)
                 .and_then(|offset| buf.get(offset..))
                 .ok_or_else(|| err!("login shell outside passwd buffer"))?;
             let name = std::ffi::CStr::from_bytes_until_nul(bytes)?;

@@ -266,7 +266,7 @@ impl Overlays {
             if p.corner != corner {
                 p.glass.setHidden(corner.is_none());
                 if let Some((at, r, a)) = corner {
-                    if p.corner.is_none_or(|c| c.0 != at) {
+                    if p.corner.map_or(true, |c| c.0 != at) {
                         p.glass.setFrame(at);
                     }
                     if let Some(l) = p.glass.layer() {

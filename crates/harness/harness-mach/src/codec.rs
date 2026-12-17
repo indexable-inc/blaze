@@ -157,7 +157,7 @@ impl<'a> DropWith<Alloc<'a>> for RecvBuf {
 
 impl RecvBuf {
     pub const LEN: usize = HEADER + BODY_COUNT + PORT_DESC * MAX_PORTS + LEN + MAX_BODY + TRAILER;
-    const WORDS: usize = Self::LEN.div_ceil(8);
+    const WORDS: usize = Self::LEN / 8 + (Self::LEN % 8 != 0) as usize;
 
     /// A zeroed buffer in `alloc` (one block of [`Self::LEN`] bytes, rounded up to words; a drain keeps one).
     pub fn new() -> Result<Self, AllocFailure> using alloc: Alloc<'_> {

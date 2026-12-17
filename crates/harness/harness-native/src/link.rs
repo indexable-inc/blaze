@@ -24,7 +24,7 @@ use std::io::Read;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, PoisonError};
 use core::time::Duration;
 
@@ -140,6 +140,7 @@ fn open(first: &Up, a: H) -> std::io::Result<UnixStream> {
     let path = sock();
     let mut s = UnixStream::connect(&path)?;
     s.set_read_timeout(Some(HELLO_WAIT))?;
+    s.set_write_timeout(Some(HELLO_WAIT))?;
     let mut out = up(&Up::Hello { schema: harness_proto::SCHEMA }, a)?;
     out.extend_from_slice(&up(first, a)?);
     std::io::Write::write_all(&mut s, &out)?;
@@ -195,8 +196,8 @@ fn request_within(r: Request, wait: Duration, a: H) -> std::io::Result<Result<Re
 
 /// The thread that sends the UI's events to the daemon, one at a time so they arrive in the order they happened (a
 /// slider's values while it is dragged), and the sender that feeds it.
-fn ui_sender(a: H) -> Sender<UiEvent> {
-    let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
+fn ui_sender(a: H) -> SyncSender<UiEvent> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<UiEvent>(256);
     if let Err(e) = std::thread::Builder::new()
         .name("harness-ui-events".into())
         .spawn(move || {
@@ -318,6 +319,20 @@ pub fn ensure_daemon(config: &crate::config::Config) -> Result<(), String> {
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+/// Pause only the reader on a full inbox. Recheck its generation after each wait so
+/// a hidden window cannot strand a detached reader or feed bytes into a new stream.
+fn post_stream(tx: &Mailbox, wake: &Wake, live: &dyn Fn() -> bool, mut msg: Msg) -> bool {
+    while live() {
+        match tx.try_send_stream(msg) {
+            Ok(()) => return true,
+            Err(pending) => msg = pending,
+        }
+        wake();
+        std::thread::sleep(Duration::from_millis(16));
+    }
+    false
+}
+
 /// Open the daemon's change feed: `watch` answers `watching`, then sends `Down::Changed` each time its sessions or runs
 /// change. None when the daemon is not there or refused it.
 fn watch_feed(a: H) -> Option<UnixStream> {
@@ -389,9 +404,9 @@ fn follow(
 pub struct Link {
     tx: Mailbox,
     wake: Wake,
-    /// The write half of each attach stream, by session id.
-    streams: Arc<Mutex<HashMap<u64, (u64, UnixStream)>>>,
-    poke: Sender<()>,
+    /// Serialize whole frames per socket. Readers and unrelated sessions never wait on a write.
+    streams: Arc<Mutex<HashMap<u64, (u64, Arc<Mutex<UnixStream>>)>>>,
+    poke: SyncSender<()>,
     /// The run outputs being followed, by (run, stage): a generation each one's reader threads check, so an unwatch (or a
     /// new watch of the same output) ends the old readers.
     run_watch: Arc<Mutex<HashMap<(u64, Option<u32>), u64>>>,
@@ -404,7 +419,7 @@ pub struct Link {
     run_bytes: Arc<Mutex<HashMap<(u64, Option<u32>), Arc<AtomicU64>>>>,
     /// The person's events on cells' UI (`Request::UiEvent`), in the order they happened, to the one thread that sends
     /// them ([`Link::ui_event`]).
-    ui: Sender<UiEvent>,
+    ui: SyncSender<UiEvent>,
     /// By agent kind, the models it last listed to the daemon (`list`'s `models`): what a chat whose own log has none
     /// picks from (chat/pick.rs).
     models: Arc<Mutex<Arc<BTreeMap<String, Vec<ModelChoice>>>>>,
@@ -446,7 +461,8 @@ impl Link {
     /// `config` names it ([`ensure_daemon`]).
     pub fn start(tx: Mailbox, wake: Wake, alloc: H, config: crate::config::Config) -> Self {
         let a = alloc;
-        let (poke, poked) = std::sync::mpsc::channel::<()>();
+        // One pending refresh covers every change since the last poll.
+        let (poke, poked) = std::sync::mpsc::sync_channel::<()>(1);
         let link = Self {
             tx: tx.clone(),
             wake: wake.clone(),
@@ -648,7 +664,7 @@ impl Link {
         // A generation per attach: a stream detached and attached again is not removed by the old reader as it ends.
         static GEN: AtomicU64 = AtomicU64::new(1);
         let generation = GEN.fetch_add(1, Ordering::Relaxed);
-        self.streams.lock().unwrap_or_else(PoisonError::into_inner).insert(id, (generation, w));
+        self.streams.lock().unwrap_or_else(PoisonError::into_inner).insert(id, (generation, Arc::new(Mutex::new(w))));
         let (tx, wake, streams) = (self.tx.clone(), self.wake.clone(), self.streams.clone());
         let counted = self.bytes.lock().unwrap_or_else(PoisonError::into_inner).entry(id).or_default().clone();
         if let Err(e) = std::thread::Builder::new()
@@ -672,6 +688,8 @@ impl Link {
                 };
                 // A chat's events, as whole frames, gathered while more are already read (a history comes as one batch).
                 let mut events = Vec::new();
+                let live = || streams.lock().unwrap_or_else(PoisonError::into_inner)
+                    .get(&id).is_some_and(|(g, _)| *g == generation);
                 while attached {
                     let got = frame_io::read(&mut s, a);
                     if let Ok(Some((T_EVENT, body))) = &got {
@@ -683,17 +701,23 @@ impl Link {
                     }
                     if !events.is_empty() {
                         counted.fetch_add(events.len() as u64, Ordering::Relaxed);
-                        tx.send(Msg::Data { id, bytes: core::mem::take(&mut events) });
+                        if !post_stream(&tx, &wake, &live, Msg::Data { id, bytes: core::mem::take(&mut events) }) {
+                            break;
+                        }
                     }
                     match got {
                         Ok(Some((T_EVENT, _))) => {}
                         Ok(Some((T_DATA, body))) => {
                             counted.fetch_add(body.len() as u64, Ordering::Relaxed);
-                            tx.send(Msg::Data { id, bytes: body.to_vec() });
+                            if !post_stream(&tx, &wake, &live, Msg::Data { id, bytes: body.to_vec() }) {
+                                break;
+                            }
                         }
                         Ok(Some((T_CBOR, body))) => match decode_down(&body, a) {
                             Ok(Down::Exit { code }) => {
-                                tx.send(Msg::Exit { id, code });
+                                if !post_stream(&tx, &wake, &live, Msg::Exit { id, code }) {
+                                    break;
+                                }
                             }
                             other => eprintln!("harness-native: attach {id}: {}", said(&other, a)),
                         },
@@ -727,11 +751,15 @@ impl Link {
     /// Detach from `id` (`Up::Detach` ends the attach; the session keeps running).
     pub fn detach(&self, id: u64) {
         let removed = self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
-        if let Some((_, mut s)) = removed {
-            if let Err(e) = up(&Up::Detach, self.alloc).and_then(|b| std::io::Write::write_all(&mut s, &b)) {
+        if let Some((_, writer)) = removed {
+            let mut s = writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let sent = up(&Up::Detach, self.alloc).and_then(|b| std::io::Write::write_all(&mut *s, &b));
+            let closed = s.shutdown(std::net::Shutdown::Both);
+            drop(s);
+            if let Err(e) = sent {
                 eprintln!("harness-native: detach {id}: {e}");
             }
-            if let Err(e) = s.shutdown(std::net::Shutdown::Both) {
+            if let Err(e) = closed {
                 eprintln!("harness-native: shutdown {id}: {e}");
             }
         }
@@ -740,13 +768,21 @@ impl Link {
     /// A partial write would consume the next frame's header as payload. Shut down
     /// both halves so the reader detaches this generation before reconnecting.
     fn write_attached(&self, id: u64, t: u8, bytes: &[u8]) {
-        if let Some((_, s)) = self.streams.lock().unwrap_or_else(PoisonError::into_inner).get_mut(&id) {
-            if let Err(e) = frame_io::write(s, t, bytes, self.alloc) {
-                eprintln!("harness-native: attach {id} writing frame {t}: {e}");
-                if bytes.len() > frame::MAX_FRAME {
-                    return; // Rejected before the first write.
+        let attached = self.streams.lock().unwrap_or_else(PoisonError::into_inner).get(&id).cloned();
+        if let Some((_, writer)) = attached {
+            let frame = match frame_io::encode(t, bytes, self.alloc) {
+                Ok(frame) => frame,
+                Err(e) => {
+                    eprintln!("harness-native: attach {id} encoding frame {t}: {e}");
+                    return;
                 }
-                if let Err(err) = s.shutdown(std::net::Shutdown::Both) {
+            };
+            let mut s = writer.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Err(e) = std::io::Write::write_all(&mut *s, &frame) {
+                let closed = s.shutdown(std::net::Shutdown::Both);
+                drop(s);
+                eprintln!("harness-native: attach {id} writing frame {t}: {e}");
+                if let Err(err) = closed {
                     eprintln!("harness-native: shutdown {id}: {err}");
                 }
             }
@@ -773,7 +809,7 @@ impl Link {
                 Ok(Ok(_)) => {}
                 Err(e) => eprintln!("harness-native: send {id}: {e}"),
             }
-            let _ = poke.send(());
+            let _ = poke.try_send(());
         });
     }
 
@@ -809,8 +845,8 @@ impl Link {
     /// listens for the cell's REPL) is logged naming the cell and handler.
     pub fn ui_event(&self, cell: &str, handler: &str, value: Value) {
         let ev = UiEvent { cell: cell.to_owned(), handler: handler.to_owned(), value };
-        if self.ui.send(ev).is_err() {
-            eprintln!("harness-native: ui event {cell} {handler}: the link's UI thread is gone");
+        if let Err(e) = self.ui.try_send(ev) {
+            eprintln!("harness-native: ui event {cell} {handler} rejected: {e}");
         }
     }
 
@@ -826,7 +862,7 @@ impl Link {
                 Ok(Err(e)) => eprintln!("harness-native: set-model {id} ({what}): {e}"),
                 Err(e) => eprintln!("harness-native: set-model {id} ({what}): {e}"),
             }
-            let _ = poke.send(());
+            let _ = poke.try_send(());
         });
     }
 
@@ -1011,7 +1047,7 @@ impl Link {
             };
             match request(r, a) {
                 Ok(Ok(Reply::Spawned { id })) => {
-                    let _ = poke.send(());
+                    let _ = poke.try_send(());
                     then(id);
                 }
                 Ok(Ok(r)) => eprintln!("harness-native: spawn {kind}: answered {}", describe(&r, a)),
@@ -1040,13 +1076,15 @@ impl Link {
                 let send = |err: bool, data: &str| {
                     if !data.is_empty() {
                         counted.fetch_add(data.len() as u64, Ordering::Relaxed);
-                        tx.send(Msg::RunData {
+                        let msg = Msg::RunData {
                             run,
                             stage,
                             err,
                             bytes: data.as_bytes().to_vec(),
-                        });
-                        wake();
+                        };
+                        if post_stream(&tx, &wake, &live, msg) {
+                            wake();
+                        }
                     }
                 };
                 if follow(run, stage, "ordered", &live, |v| {
@@ -1062,13 +1100,15 @@ impl Link {
                         follow(run, stage, "err", &current, |v| {
                             let data = text_of(v, "data");
                             if !data.is_empty() {
-                                tx.send(Msg::RunData {
+                                let msg = Msg::RunData {
                                     run,
                                     stage,
                                     err: true,
                                     bytes: data.as_bytes().to_vec(),
-                                });
-                                wake();
+                                };
+                                if post_stream(&tx, &wake, &current, msg) {
+                                    wake();
+                                }
                             }
                         }, a);
                     })
@@ -1128,7 +1168,7 @@ impl Link {
                 Ok(Err(e)) => eprintln!("harness-native: run_kill r{n}: {e}"),
                 Err(e) => eprintln!("harness-native: run_kill r{n}: {e}"),
             }
-            let _ = poke.send(());
+            let _ = poke.try_send(());
         });
     }
 
@@ -1141,7 +1181,7 @@ impl Link {
                 Err(e) => eprintln!("harness-native: kill {id}: {e}"),
             }
             // The daemon pushes the exit when it comes; an older one is polled again now.
-            let _ = poke.send(());
+            let _ = poke.try_send(());
         });
     }
 }

@@ -387,7 +387,7 @@ fn opportunities(units: &[u16], code: &[bool]) -> Vec<bool> {
         }
         if (class(prev) == Some(L::HY) || prev == Some(0x2010))
             && this == L::AL
-            && class(before(p - 1)).is_none_or(|a| ends(a) || matches!(a, L::GL | L::CB))
+            && class(before(p - 1)).map_or(true, |a| ends(a) || matches!(a, L::GL | L::CB))
         {
             opportunity[p] = false;
         }
@@ -596,7 +596,7 @@ impl Typesetter {
             // A grapheme is kerned once, after its last glyph in visual order (right to left its marks come before its
             // base): a mark sits on its base as though the base were not.
             let next = Some(k + 1).filter(|&j| j < infos.len());
-            let last = next.is_none_or(|j| grapheme(j) != grapheme(k));
+            let last = next.map_or(true, |j| grapheme(j) != grapheme(k));
             let kern = if last { f64::from(self.kern[idx]) } else { 0.0 };
             // A glyph's own advance is CoreText's; what shaping added to it (kerning, a mark's attachment) is HarfRust's.
             let (adv, space, added) = if pos.x_advance == 0 {

@@ -1099,7 +1099,7 @@ impl Para {
         let mut most: Option<usize> = None;
         for k in 0..n {
             let at = glyphs[k].idx;
-            if (start..end).contains(&at) && most.is_none_or(|m| m < at) && least[k] == at {
+            if (start..end).contains(&at) && most.map_or(true, |m| m < at) && least[k] == at {
                 cut[at - start] = k as u32;
             }
             most = Some(most.map_or(at, |m| m.max(at)));

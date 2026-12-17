@@ -66,6 +66,8 @@ pub struct Locator {
     _delegate: Retained<AnyObject>,
     /// Who waits for the fix: (connection, request).
     waiting: Vec<(u64, u64), Al>,
+    /// Count sleeping threads and queued timeout tasks even after an early fix.
+    timers: usize,
     /// The person has been asked (once a host: macOS asks once, then the answer is in System Settings).
     asked: bool,
 }
@@ -76,6 +78,7 @@ enum Refusal {
     DelegateTaken,
     NilObject { name: &'static str },
     NotRunning,
+    AtCapacity,
     Spawn(std::io::Error),
     ServicesOff,
     Restricted,
@@ -94,6 +97,7 @@ impl Show for Refusal {
             Self::NilObject { name } => out.str("Objective-C +new returned nil for ").str(name),
             Self::DelegateTaken => out.str("the Objective-C class HarnessBrowserLocationDelegate is already registered"),
             Self::NotRunning => out.str("the host is not running"),
+            Self::AtCapacity => out.str("64 location timers are already outstanding"),
             Self::Spawn(e) => out.str("spawning the thread that bounds the wait: ").put_display(e),
             Self::ServicesOff => out.str("Location Services is off for this Mac: turn it on in ").str(SETTINGS),
             Self::Restricted => out
@@ -168,7 +172,7 @@ fn manager() -> Result<Retained<AnyObject>, Refusal> {
     }
     let kept = manager.clone();
     host::with("keeping the locator", move |h| {
-        h.locator = Some(Locator { manager: kept, _delegate: delegate, waiting: Vec::new_in(h.alloc()), asked: false });
+        h.locator = Some(Locator { manager: kept, _delegate: delegate, waiting: Vec::new_in(h.alloc()), timers: 0, asked: false });
     })
     .ok_or(Refusal::NotRunning)?;
     Ok(manager)
@@ -188,6 +192,11 @@ pub fn request(conn: u64, req: u64) {
             refuse(h, conn, req, &Refusal::NotRunning);
             return None;
         };
+        if l.timers >= 64 {
+            refuse(h, conn, req, &Refusal::AtCapacity);
+            return None;
+        }
+        l.timers += 1;
         l.waiting.push((conn, req));
         Some((l.waiting.len() == 1, h.poster()))
     }).flatten() else {
@@ -199,6 +208,11 @@ pub fn request(conn: u64, req: u64) {
         poster.post(Cmd::LocationWaited { conn, req });
     });
     if let Err(e) = spawned {
+        host::with("releasing a failed location timer", |h| {
+            if let Some(l) = &mut h.locator {
+                l.timers -= 1;
+            }
+        });
         return fail(&Refusal::Spawn(e));
     }
     // One fix answers everyone: only the first of those waiting asks for it.
@@ -253,6 +267,7 @@ fn fail(why: &Refusal) {
 pub fn waited(conn: u64, req: u64) {
     let manager = host::with("ending a location wait", |h| {
         let l = h.locator.as_mut()?;
+        l.timers -= 1;
         let n = l.waiting.len();
         l.waiting.retain(|w| *w != (conn, req));
         (l.waiting.len() != n).then(|| l.manager.clone())

@@ -295,7 +295,9 @@ impl Player {
             self.seek(ZERO);
             self.prerolled = true;
         }
-        if pull {
+        // Do not grow the mapping queue while a window command still owns its
+        // oldest entry. AVPlayer supplies the current frame when we resume.
+        if pull && (self.frames.len() < KEEP_FRAMES || self.frames.front().is_some_and(|f| f.sampled.get() <= done)) {
             match cache {
                 Ok(cache) => self.pull(cache),
                 Err(why) => self.fail(format!("{}: {why}", self.src)),
@@ -329,9 +331,10 @@ impl Player {
         // GPU-only mapping does not lock or dereference the CPU base address.
         let stride = CVPixelBufferGetBytesPerRow(&buf);
         if w == 0 || h == 0 || CVPixelBufferIsPlanar(&buf)
+            || w.checked_mul(h).map_or(true, |n| n > crate::gpu::MAX_FRAME_PIXELS)
             || CVPixelBufferGetPixelFormatType(&buf) != kCVPixelFormatType_64RGBAHalf
             || stride % 8 != 0 || w > stride / 8
-            || stride.checked_mul(h).is_none_or(|size| size > isize::MAX as usize || size > CVPixelBufferGetDataSize(&buf))
+            || stride.checked_mul(h).map_or(true, |size| size > isize::MAX as usize || size > CVPixelBufferGetDataSize(&buf))
         {
             self.fail(format!("{}: invalid RGBA16Float frame ({w}x{h}, stride {stride})", self.src));
             return;
@@ -445,7 +448,7 @@ impl Videos {
             c.flush(0);
         }
         for spec in specs {
-            let stale = self.slots.get(&spec.key).is_none_or(|s| match &s.entry {
+            let stale = self.slots.get(&spec.key).map_or(true, |s| match &s.entry {
                 Entry::Live(p) => p.src != spec.src,
                 Entry::Broken { src, .. } => *src != spec.src,
             });

@@ -235,7 +235,7 @@ impl Show for IncomingError {
 pub struct CdpIds<A: Allocator + Clone> {
     alloc: A,
     next: i32,
-    /// The largest id handed out (i32::MAX: CEF takes a C int; smaller in tests, so ids wrap).
+    /// The largest id handed out, also the limit on pending requests.
     max: i32,
     /// host id -> (view, asker, or `None` once the asker's connection dropped)
     pending: BTreeMap<i32, (u64, Option<Asker>), A>,
@@ -278,7 +278,8 @@ fn head_id<S: Allocator + Clone>(message: &[u8], scratch: S) -> Result<Option<i6
 impl<A: Allocator + Clone> CdpIds<A> {
     #[must_use]
     pub fn new(alloc: A) -> Self {
-        Self::with_ids(i32::MAX, alloc)
+        // Disconnected clients can leave ids pending until a view closes.
+        Self::with_ids(65_536, alloc)
     }
 
     fn with_ids(max: i32, alloc: A) -> Self {
@@ -294,6 +295,9 @@ impl<A: Allocator + Clone> CdpIds<A> {
 
     /// A fresh host id: the next of 1..=max not pending. Bounded: at most `max` steps.
     fn take_id(&mut self) -> Result<i32, IdsPending> {
+        if self.pending.len() >= self.max as usize {
+            return Err(IdsPending { max: self.max });
+        }
         for _ in 0..self.max {
             let id = self.next;
             self.next = if self.next >= self.max { 1 } else { self.next + 1 };
@@ -524,12 +528,12 @@ mod tests {
     #[test]
     fn ids_wrap_and_skip_pending() {
         let mut c = Ids::new(TestHeap);
-        c.next = i32::MAX;
+        c.next = c.max;
         let a = sent(c.outgoing(1, 1, r#"{"id":1,"method":"X"}"#));
-        assert_eq!(sent_id(&a), i64::from(i32::MAX));
+        assert_eq!(sent_id(&a), i64::from(c.max));
         let b = sent(c.outgoing(1, 1, r#"{"id":2,"method":"X"}"#));
         assert_eq!(sent_id(&b), 1);
-        c.next = i32::MAX;
+        c.next = c.max;
         let d = sent(c.outgoing(1, 1, r#"{"id":3,"method":"X"}"#));
         assert_eq!(sent_id(&d), 2, "skips MAX and 1, both pending");
     }

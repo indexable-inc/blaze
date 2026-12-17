@@ -134,7 +134,7 @@ impl<'a> Formulas<'a> {
             let mut oldest: Option<(u64, usize, &str)> = None;
             for (s, set) in self.styles.iter().enumerate() {
                 for (k, (_, used)) in set.iter() {
-                    if oldest.is_none_or(|(u, _, _)| *used < u) {
+                    if oldest.map_or(true, |(u, _, _)| *used < u) {
                         oldest = Some((*used, s, k.as_str()));
                     }
                 }

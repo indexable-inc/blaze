@@ -627,7 +627,7 @@ impl App {
         if k.mods.cmd || k.composing {
             return false;
         }
-        if live(self.world.world_ref(), el).is_none_or(|e| On::of(e, self.shared).is_none_or(|o| !o.keys())) {
+        if live(self.world.world_ref(), el).map_or(true, |e| On::of(e, self.shared).map_or(true, |o| !o.keys())) {
             self.gen_prims.borrow_mut().keys = None;
             return false;
         }

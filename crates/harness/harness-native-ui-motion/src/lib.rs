@@ -286,7 +286,7 @@ pub fn install(world: WorldRef<'_>) {
                 return;
             }
             let k = m.id.as_str().to_owned();
-            if by.get(&k).is_none_or(|(id, _, _)| *e.id() > *id) {
+            if by.get(&k).map_or(true, |(id, _, _)| *e.id() > *id) {
                 by.insert(k, (*e.id(), e.try_cloned::<&Laid>(), m.jump));
             }
         });

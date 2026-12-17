@@ -49,6 +49,7 @@ pub enum Dest {
 const RINGS: usize = 8;
 /// Match the native screenshot driver's maximum 2D texture edge.
 pub(crate) const TEXTURE_EDGE: core::ops::RangeInclusive<usize> = 1..=16_384;
+pub use harness_mach::iosurface::MAX_FRAME_PIXELS;
 
 /// One target a frame draws: its draw list, where it goes, and whether the target is cleared first (`over`: drawn over
 /// what an earlier pass of the same frame left in it, as a shot lays a windowed overlay's picture over the window's).
@@ -430,7 +431,9 @@ impl Renderer {
     /// An offscreen destination (for screenshots), readable by [`Self::read`].
     /// Allocation failure is reported as [`RendererError::NoTarget`] on submission.
     pub fn offscreen(&self, w: usize, h: usize) -> Tex {
-        if !TEXTURE_EDGE.contains(&w) || !TEXTURE_EDGE.contains(&h) {
+        if !TEXTURE_EDGE.contains(&w) || !TEXTURE_EDGE.contains(&h)
+            || w.checked_mul(h).map_or(true, |n| n > MAX_FRAME_PIXELS)
+        {
             return self.failed_target.clone();
         }
         let d = texture_2d(PIXEL_FORMAT, w, h);
@@ -444,7 +447,7 @@ impl Renderer {
             self.rings.resize_with(which + 1, || None);
         }
         let need = core::mem::size_of_val(items).max(256);
-        if self.rings[which].as_ref().is_none_or(|r| r.cap < need) {
+        if self.rings[which].as_ref().map_or(true, |r| r.cap < need) {
             let limit = self.dev.maxBufferLength();
             if need > limit {
                 return Err(RendererError::Resource("ring exceeds device buffer limit"));
@@ -844,7 +847,8 @@ impl Renderer {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 frames_done.fetch_max(serial, core::sync::atomic::Ordering::Release);
                 // Release immediately, even if Metal keeps the block alive after this call.
-                drop(permit.lock().unwrap_or_else(|e| e.into_inner()).take());
+                let completed = permit.lock().unwrap_or_else(|e| e.into_inner()).take();
+                drop(completed);
                 // SAFETY: Metal lends its completed command buffer for this handler invocation.
                 let cb = unsafe { cb.as_ref() };
                 let ms = ((cb.GPUEndTime() - cb.GPUStartTime()) * 1000.0) as f32;
@@ -892,7 +896,7 @@ impl Renderer {
             return Vec::new();
         }
         let (w, h) = (t.width(), t.height());
-        let Some(len) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+        let Some(len) = w.checked_mul(h).filter(|&n| n <= MAX_FRAME_PIXELS).and_then(|n| n.checked_mul(4)) else {
             return Vec::new();
         };
         if len == 0 || len > isize::MAX as usize / core::mem::size_of::<f32>() {

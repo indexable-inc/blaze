@@ -29,8 +29,14 @@ use std::collections::{HashMap, HashSet};
 /// The content block that gives Claude the picture at `path`: its bytes, base64, under the media type its header names,
 /// in `a`. A picture that cannot be read by now (the daemon checked it as the message came) is a text block saying so,
 /// naming it.
-fn image_block(path: &str, a: H) -> Value {
-    let image = std::fs::read(path).map_err(|e| e.to_string()).and_then(|bytes| {
+fn image_block(path: &str, remaining: &mut u64, a: H) -> Value {
+    use std::io::Read;
+    let image = super::open_picture(path, remaining).map_err(|e| format!("{e:#}")).and_then(|(file, len)| {
+        let mut bytes = Vec::new();
+        let read = file.take(len).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if read as u64 != len {
+            return Err(format!("picture shortened while reading ({read} of {len} bytes)"));
+        }
         let media = super::picture_type(&bytes).ok_or_else(|| "not a PNG, JPEG, GIF or WebP picture".to_owned())?;
         base64(&bytes).map(|data| (media, data))
     });
@@ -555,7 +561,8 @@ impl super::Adapter for Claude {
         let a = self.a;
         // Each picture before the words, as Claude Code's own paste puts them: an image block of its bytes.
         let mut content = List::with_capacity_in(images.len() + 1, a);
-        content.extend(images.iter().map(|p| image_block(p, a)));
+        let mut remaining = super::PICTURE_BYTES;
+        content.extend(images.iter().map(|p| image_block(p, &mut remaining, a)));
         if !text.is_empty() || content.is_empty() {
             content.push(value!(in a; {"type": "text", "text": text}));
         }
