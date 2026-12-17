@@ -33,7 +33,7 @@ use bstd::cap::{Alloc, DropWith, Vec};
 use crate::signing::{Ed25519SigningKey, ct_eq_32, ct_is_zero_32};
 use crate::tlog::{
     self, InclusionProof, SignedTreeHead, SignerSignature, ThresholdError, ThresholdPolicy,
-    ThresholdProof, TlogError, verify_release_in_log, verify_threshold,
+    ThresholdProof, TlogError, verify_release_in_log, verify_threshold_parts,
 };
 
 /// Magic prefix for canonical Blaze bootstrap hop chains (`BZHC01`).
@@ -117,40 +117,38 @@ impl BootstrapHop {
     #[must_use]
     pub fn canonical_body(&self) -> [u8; HOP_BODY_LEN] {
         let mut out = [0u8; HOP_BODY_LEN];
-        out[0..4].copy_from_slice(&self.hop_index.to_le_bytes());
-        // Bytes 4..8 are reserved zeros for 8-byte alignment of all 32-byte digests.
-        out[8..40].copy_from_slice(&self.prev_hop_hash);
-        out[40..72].copy_from_slice(&self.compiler_hash);
-        out[72..104].copy_from_slice(&self.source_tree_hash);
-        out[104..136].copy_from_slice(&self.output_seed_hash);
-        out[136..168].copy_from_slice(&self.stage2_eq_3_hash);
-        out[168..200].copy_from_slice(&self.version_tag);
+        // The index and reserved zeros occupy the first eight bytes.
+        let header = u64::from(self.hop_index).to_le_bytes();
+        let fields = [
+            &self.prev_hop_hash,
+            &self.compiler_hash,
+            &self.source_tree_hash,
+            &self.output_seed_hash,
+            &self.stage2_eq_3_hash,
+            &self.version_tag,
+        ];
+        let bytes = header.iter().chain(fields.iter().flat_map(|field| field.iter()));
+        for (slot, &byte) in out.iter_mut().zip(bytes) {
+            *slot = byte;
+        }
         out
     }
 
     /// Decodes a canonical 200-byte hop body, rejecting non-zero reserved bytes or non-canonical
     /// `version_tag` encoding.
     pub fn decode_body(bytes: &[u8; HOP_BODY_LEN]) -> Result<Self, HopChainCodecError> {
-        if bytes[4..8] != [0u8; 4] {
+        let mut cursor = HopCursor::new(bytes);
+        let hop_index = cursor.take_u32()?;
+        if cursor.take_u32()? != 0 {
             return Err(HopChainCodecError::NonZeroReserved);
         }
-        let version_tag: [u8; 32] =
-            bytes[168..200].try_into().map_err(|_| HopChainCodecError::Truncated)?;
+        let prev_hop_hash = cursor.take_exact::<32>()?;
+        let compiler_hash = cursor.take_exact::<32>()?;
+        let source_tree_hash = cursor.take_exact::<32>()?;
+        let output_seed_hash = cursor.take_exact::<32>()?;
+        let stage2_eq_3_hash = cursor.take_exact::<32>()?;
+        let version_tag = cursor.take_exact::<32>()?;
         let _label = Self::validate_version_tag(&version_tag)?;
-
-        let hop_index = u32::from_le_bytes(
-            bytes[0..4].try_into().map_err(|_| HopChainCodecError::Truncated)?,
-        );
-        let prev_hop_hash: [u8; 32] =
-            bytes[8..40].try_into().map_err(|_| HopChainCodecError::Truncated)?;
-        let compiler_hash: [u8; 32] =
-            bytes[40..72].try_into().map_err(|_| HopChainCodecError::Truncated)?;
-        let source_tree_hash: [u8; 32] =
-            bytes[72..104].try_into().map_err(|_| HopChainCodecError::Truncated)?;
-        let output_seed_hash: [u8; 32] =
-            bytes[104..136].try_into().map_err(|_| HopChainCodecError::Truncated)?;
-        let stage2_eq_3_hash: [u8; 32] =
-            bytes[136..168].try_into().map_err(|_| HopChainCodecError::Truncated)?;
 
         Ok(Self {
             hop_index,
@@ -398,17 +396,6 @@ impl fmt::Display for HopChainCodecError {
     }
 }
 
-const HOP_SIGN_MSG_LEN: usize = HOP_SIGN_DOMAIN.len() + HOP_BODY_LEN;
-
-#[must_use]
-fn hop_signing_message(hop: &BootstrapHop) -> [u8; HOP_SIGN_MSG_LEN] {
-    let body = hop.canonical_body();
-    let mut msg = [0u8; HOP_SIGN_MSG_LEN];
-    msg[..HOP_SIGN_DOMAIN.len()].copy_from_slice(HOP_SIGN_DOMAIN);
-    msg[HOP_SIGN_DOMAIN.len()..].copy_from_slice(&body);
-    msg
-}
-
 /// Signs `hop` with every key in `signing_keys` over `HOP_SIGN_DOMAIN || canonical_body`.
 #[must_use]
 pub fn sign_bootstrap_hop(
@@ -418,19 +405,19 @@ pub fn sign_bootstrap_hop(
 using alloc: Alloc<'_>
 {
     let cap = alloc;
-    let msg = hop_signing_message(&hop);
+    let body = hop.canonical_body();
     let mut signatures = LinearGuard::new(Vec::<SignerSignature>::new(), |v| v.drop_with(cap));
     for key in signing_keys {
         signatures.push(SignerSignature {
             signer_pubkey: *key.public_key(),
-            signature: key.sign(&msg),
+            signature: key.sign_parts(&[HOP_SIGN_DOMAIN, &body]),
         });
     }
     SignedBootstrapHop { hop, signatures: LinearGuard::dismiss(signatures) }
 }
 
 /// Verifies a single [`SignedBootstrapHop`]'s canonical `version_tag` and M-of-N Ed25519 quorum
-/// against `policy` via [`crate::tlog::verify_threshold`].
+/// against `policy` via [`crate::tlog::verify_threshold_parts`].
 pub fn verify_signed_hop(
     signed: &SignedBootstrapHop,
     policy: &ThresholdPolicy,
@@ -445,8 +432,8 @@ pub fn verify_signed_hop(
             max: MAX_HOP_SIGNATURES,
         });
     }
-    let msg = hop_signing_message(&signed.hop);
-    verify_threshold(policy, &msg, signed.signatures.as_slice())
+    let body = signed.hop.canonical_body();
+    verify_threshold_parts(policy, &[HOP_SIGN_DOMAIN, &body], signed.signatures.as_slice())
         .map_err(|error| HopChainError::ThresholdFailed { hop_index: signed.hop.hop_index, error })
 }
 

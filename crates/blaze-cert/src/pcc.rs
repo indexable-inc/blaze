@@ -38,7 +38,6 @@ pub const K_INDUCTION_MAX_K: u32 = 1024;
 const WIRE_MAGIC: &str = "BLAZE-PCC-V1";
 const WIRE_END: &str = "END-BLAZE-PCC-V1";
 const EFFECT_FLAG_MASK: u8 = 0b0001_1111;
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// Producer-declared effect guarantees checked against the caller's policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -316,9 +315,9 @@ pub fn blake3_bytes(data: &[u8]) -> [u8; 32] {
 /// Encode a 32-byte digest as 64 lowercase ASCII hexadecimal digits.
 pub fn hex_encode_32(digest: &[u8; 32]) -> [u8; 64] {
     let mut bytes = [0; 64];
-    for (pair, &byte) in bytes.chunks_exact_mut(2).zip(digest) {
-        pair[0] = HEX_DIGITS[usize::from(byte >> 4)];
-        pair[1] = HEX_DIGITS[usize::from(byte & 0x0f)];
+    let nibbles = digest.iter().flat_map(|&byte| [byte >> 4, byte & 0x0f]);
+    for (digit, n) in bytes.iter_mut().zip(nibbles) {
+        *digit = if n < 10 { b'0' + n } else { b'a' + (n - 10) };
     }
     bytes
 }
@@ -357,7 +356,10 @@ fn hex_decode_32<'a>(hex: &str, field: &str) -> Result<[u8; 32], Guarded<'a, Str
         })
     };
     for (i, (byte, pair)) in out.iter_mut().zip(bytes.chunks_exact(2)).enumerate() {
-        *byte = (nibble(pair[0], i * 2)? << 4) | nibble(pair[1], i * 2 + 1)?;
+        let &[hi, lo] = pair else {
+            return Err(format_scratch(alloc, format_args!("pcc: incomplete hex pair in `{field}`")));
+        };
+        *byte = (nibble(hi, i * 2)? << 4) | nibble(lo, i * 2 + 1)?;
     }
     Ok(out)
 }
@@ -650,7 +652,7 @@ pub fn seal_k_induction_lrat<'a>(
     alloc: Alloc<'a>,
 ) -> KInductionEnvelope<'a> {
     with alloc = alloc {
-        let mut bases = guard(Vec::with_capacity(base_proofs.len()), alloc);
+        let mut bases = guard(Vec::with_capacity(base_proofs.len().min(blaze_int::idx(K_INDUCTION_MAX_K))), alloc);
         for &(depth, cnf, lrat) in base_proofs {
             bases.0.push(KInductionBaseProof {
                 depth,

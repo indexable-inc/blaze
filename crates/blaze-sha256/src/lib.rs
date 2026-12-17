@@ -130,25 +130,29 @@ impl Sha256 {
         Sha256 { state: INITIAL, pending: [0; 64], pending_len: 0, len: 0 }
     }
 
-    /// Panics before changing the state if the total bit count would exceed `u64::MAX`.
+    /// Processes every byte. At or above 2^64 bits (outside FIPS), the padding
+    /// encodes the bit count modulo 2^64.
     pub fn update(&mut self, mut bytes: &[u8]) -> &mut Sha256 {
-        let added = bytes.len() as u64;
-        assert!(added <= u64::MAX / 8 - self.len, "SHA-256 message too long");
-        self.len += added;
+        self.len = self.len.wrapping_add(bytes.len() as u64);
         if self.pending_len > 0 {
-            let take = (64 - self.pending_len).min(bytes.len());
-            self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&bytes[..take]);
-            self.pending_len += take;
-            bytes = &bytes[take..];
+            let room = self.pending.len().saturating_sub(self.pending_len);
+            let (input, rest) = bytes.split_at(room.min(bytes.len()));
+            for (dst, src) in self.pending.iter_mut().skip(self.pending_len).zip(input) {
+                *dst = *src;
+            }
+            self.pending_len += input.len();
+            bytes = rest;
             if self.pending_len < 64 {
                 return self;
             }
             compress(&mut self.state, &self.pending);
             self.pending_len = 0;
         }
-        let (blocks, rest) = bytes.split_at(bytes.len() - bytes.len() % 64);
-        compress(&mut self.state, blocks);
-        self.pending[..rest.len()].copy_from_slice(rest);
+        let rest = bytes.chunks_exact(64).remainder();
+        compress(&mut self.state, bytes);
+        for (dst, src) in self.pending.iter_mut().zip(rest) {
+            *dst = *src;
+        }
         self.pending_len = rest.len();
         self
     }
@@ -156,13 +160,19 @@ impl Sha256 {
     pub fn finish(&self) -> [u8; 32] {
         let mut state = self.state;
         // The rest, the bit 1, zeros and the length in bits, in one or two blocks.
-        let rest = &self.pending[..self.pending_len];
-        let mut tail = [0u8; 128];
-        tail[..rest.len()].copy_from_slice(rest);
-        tail[rest.len()] = 0x80;
-        let len = if rest.len() < 56 { 64 } else { 128 };
-        tail[len - 8..len].copy_from_slice(&(self.len * 8).to_be_bytes());
-        compress(&mut state, &tail[..len]);
+        let mut tail = [0u8; 64];
+        let prefix = self.pending.iter().take(self.pending_len).copied();
+        for (dst, byte) in tail.iter_mut().zip(prefix.chain(core::iter::once(0x80))) {
+            *dst = byte;
+        }
+        if self.pending_len >= 56 {
+            compress(&mut state, &tail);
+            tail.fill(0);
+        }
+        for (dst, byte) in tail.iter_mut().skip(56).zip(self.len.wrapping_mul(8).to_be_bytes()) {
+            *dst = byte;
+        }
+        compress(&mut state, &tail);
         let mut out = [0u8; 32];
         for (word, at) in state.iter().zip(out.chunks_exact_mut(4)) {
             at.copy_from_slice(&word.to_be_bytes());
@@ -188,7 +198,7 @@ impl Sha256 {
     expect(unsafe_code, reason = "calls the SHA intrinsics only when the target guarantees their features")
 )]
 fn compress(state: &mut [u32; 8], blocks: &[u8]) {
-    if blocks.is_empty() {
+    if blocks.len() < 64 {
         return;
     }
     #[cfg(all(
@@ -214,18 +224,26 @@ fn portable(state: &mut [u32; 8], blocks: &[u8]) {
     for block in blocks.chunks_exact(64) {
         let mut w = [0u32; 64];
         for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
-            *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            if let [a, b, c, d] = bytes {
+                *word = u32::from_be_bytes([*a, *b, *c, *d]);
+            }
         }
-        for t in 16..64 {
-            let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
-            let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
-            w[t] = w[t - 16].wrapping_add(s0).wrapping_add(w[t - 7]).wrapping_add(s1);
+        // Advance a 17-word window, writing the last word from the previous 16.
+        let mut schedule: &mut [u32] = &mut w;
+        while let Some((first, tail)) = schedule.split_first_mut() {
+            let [x, _, _, _, _, _, _, _, y, _, _, _, _, z, _, next, ..] = tail else {
+                break;
+            };
+            let s0 = x.rotate_right(7) ^ x.rotate_right(18) ^ (*x >> 3);
+            let s1 = z.rotate_right(17) ^ z.rotate_right(19) ^ (*z >> 10);
+            *next = first.wrapping_add(s0).wrapping_add(*y).wrapping_add(s1);
+            schedule = tail;
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for t in 0..64 {
+        for (&k, &word) in K.iter().zip(&w) {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let choice = (e & f) ^ (!e & g);
-            let t1 = h.wrapping_add(s1).wrapping_add(choice).wrapping_add(K[t]).wrapping_add(w[t]);
+            let t1 = h.wrapping_add(s1).wrapping_add(choice).wrapping_add(k).wrapping_add(word);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let majority = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(majority);
@@ -236,6 +254,27 @@ fn portable(state: &mut [u32; 8], blocks: &[u8]) {
         }
         wipe(&mut w);
     }
+}
+
+// Both hardware paths commit state only after the last block. If a lane cannot
+// be formed, the portable compressor can process the original input in full.
+#[cfg(all(
+    not(miri),
+    any(
+        all(target_arch = "aarch64", target_endian = "little", target_feature = "neon", any(test, target_feature = "sha2")),
+        all(
+            target_arch = "x86_64", target_feature = "sse2",
+            any(test, all(target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"))
+        )
+    )
+))]
+#[inline(always)]
+fn block_lanes(block: &[u8]) -> Option<[&[u8; 16]; 4]> {
+    let mut lanes = block.chunks_exact(16).map(<&[u8; 16]>::try_from);
+    let (Ok(a), Ok(b), Ok(c), Ok(d)) = (lanes.next()?, lanes.next()?, lanes.next()?, lanes.next()?) else {
+        return None;
+    };
+    Some([a, b, c, d])
 }
 
 // Built where the build enables the instructions, and in the tests, which run it where std
@@ -256,21 +295,21 @@ mod aarch64 {
 
     /// The four words at the start of `words`, as one vector.
     #[inline(always)]
-    fn words(words: &[u32]) -> uint32x4_t {
-        // SAFETY: the module requires NEON. The subslice supplies four initialized, aligned u32s.
-        unsafe { vld1q_u32(words[..4].as_ptr()) }
+    fn words(words: &[u32; 4]) -> uint32x4_t {
+        // SAFETY: the module requires NEON. The array supplies four initialized, aligned u32s.
+        unsafe { vld1q_u32(words.as_ptr()) }
     }
 
     #[inline(always)]
-    fn bytes(bytes: &[u8]) -> uint8x16_t {
-        // SAFETY: the module requires NEON. The subslice supplies 16 readable bytes at any alignment.
-        unsafe { vld1q_u8(bytes[..16].as_ptr()) }
+    fn bytes(bytes: &[u8; 16]) -> uint8x16_t {
+        // SAFETY: the module requires NEON. The array supplies 16 readable bytes at any alignment.
+        unsafe { vld1q_u8(bytes.as_ptr()) }
     }
 
     #[inline(always)]
-    fn store(out: &mut [u32], value: uint32x4_t) {
-        // SAFETY: the module requires NEON. The subslice exclusively borrows four writable u32s.
-        unsafe { vst1q_u32(out[..4].as_mut_ptr(), value) }
+    fn store(out: &mut [u32; 4], value: uint32x4_t) {
+        // SAFETY: the module requires NEON. The array exclusively borrows four writable u32s.
+        unsafe { vst1q_u32(out.as_mut_ptr(), value) }
     }
 
     /// # Safety
@@ -279,20 +318,32 @@ mod aarch64 {
     #[target_feature(enable = "sha2")]
     pub(super) unsafe fn compress(state: &mut [u32; 8], blocks: &[u8]) {
         let (lo, hi) = state.split_at_mut(4);
+        let (Ok(lo), Ok(hi)) = (<&mut [u32; 4]>::try_from(lo), <&mut [u32; 4]>::try_from(hi)) else {
+            return super::portable(state, blocks);
+        };
         let mut abcd = words(lo);
         let mut efgh = words(hi);
         for block in blocks.chunks_exact(64) {
+            let Some([a, b, c, d]) = super::block_lanes(block) else {
+                return super::portable(state, blocks);
+            };
             let (abcd_was, efgh_was) = (abcd, efgh);
             // Keep all four message-schedule vectors in SSA NEON registers (`v0..v31`) with
-            // unrolled round groups so the 64-round block loop never spills `w[0..4]` to stack.
-            let mut w0 = vreinterpretq_u32_u8(vrev32q_u8(bytes(block)));
-            let mut w1 = vreinterpretq_u32_u8(vrev32q_u8(bytes(&block[16..])));
-            let mut w2 = vreinterpretq_u32_u8(vrev32q_u8(bytes(&block[32..])));
-            let mut w3 = vreinterpretq_u32_u8(vrev32q_u8(bytes(&block[48..])));
+            // unrolled round groups so the 64-round block loop never spills the schedule to stack.
+            let mut w0 = vreinterpretq_u32_u8(vrev32q_u8(bytes(a)));
+            let mut w1 = vreinterpretq_u32_u8(vrev32q_u8(bytes(b)));
+            let mut w2 = vreinterpretq_u32_u8(vrev32q_u8(bytes(c)));
+            let mut w3 = vreinterpretq_u32_u8(vrev32q_u8(bytes(d)));
 
             macro_rules! round4 {
                 ($w:expr, $k_off:expr) => {{
-                    let mixed = vaddq_u32($w, self::words(&K[$k_off..]));
+                    let Some(constants) = K.get($k_off..$k_off + 4) else {
+                        return super::portable(state, blocks);
+                    };
+                    let Ok(constants) = <&[u32; 4]>::try_from(constants) else {
+                        return super::portable(state, blocks);
+                    };
+                    let mixed = vaddq_u32($w, self::words(constants));
                     let was = abcd;
                     abcd = vsha256hq_u32(abcd, efgh, mixed);
                     efgh = vsha256h2q_u32(efgh, was, mixed);
@@ -363,23 +414,23 @@ mod x86 {
     }
 
     #[inline(always)]
-    fn load(bytes: &[u8]) -> __m128i {
-        // SAFETY: the module requires SSE2. The subslice supplies 16 readable bytes at any alignment.
-        unsafe { _mm_loadu_si128(bytes[..16].as_ptr().cast()) }
+    fn load(bytes: &[u8; 16]) -> __m128i {
+        // SAFETY: the module requires SSE2. The array supplies 16 readable bytes at any alignment.
+        unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) }
     }
 
     #[inline(always)]
-    fn words(words: &[u32]) -> __m128i {
+    fn words(words: &[u32; 4]) -> __m128i {
         // SAFETY: the module requires SSE2. Four initialized u32s occupy 16 bytes without
         // padding, and loadu does not require vector alignment.
-        unsafe { _mm_loadu_si128(words[..4].as_ptr().cast()) }
+        unsafe { _mm_loadu_si128(words.as_ptr().cast()) }
     }
 
     #[inline(always)]
-    fn store(out: &mut [u32], value: __m128i) {
-        // SAFETY: the module requires SSE2. The subslice exclusively borrows 16 writable bytes.
+    fn store(out: &mut [u32; 4], value: __m128i) {
+        // SAFETY: the module requires SSE2. The array exclusively borrows 16 writable bytes.
         // Every bit pattern is valid for u32, and storeu does not require vector alignment.
-        unsafe { _mm_storeu_si128(out[..4].as_mut_ptr().cast(), value) }
+        unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), value) }
     }
 
     /// Intel's SHA extensions: the state as ABEF and CDGH, two rounds per `sha256rnds2`.
@@ -390,29 +441,38 @@ mod x86 {
     #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
     pub(super) unsafe fn compress(state: &mut [u32; 8], blocks: &[u8]) {
         let (lo, hi) = state.split_at_mut(4);
+        let (Ok(lo), Ok(hi)) = (<&mut [u32; 4]>::try_from(lo), <&mut [u32; 4]>::try_from(hi)) else {
+            return super::portable(state, blocks);
+        };
         let swap = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);
         let dcba = _mm_shuffle_epi32(words(lo), 0xb1);
         let efgh = _mm_shuffle_epi32(words(hi), 0x1b);
         let mut abef = _mm_alignr_epi8(dcba, efgh, 8);
         let mut cdgh = _mm_blend_epi16(efgh, dcba, 0xf0);
         for block in blocks.chunks_exact(64) {
+            let Some([a, b, c, d]) = super::block_lanes(block) else {
+                return super::portable(state, blocks);
+            };
             let (abef_was, cdgh_was) = (abef, cdgh);
             let mut words: [__m128i; 4] = [
-                _mm_shuffle_epi8(load(block), swap),
-                _mm_shuffle_epi8(load(&block[16..]), swap),
-                _mm_shuffle_epi8(load(&block[32..]), swap),
-                _mm_shuffle_epi8(load(&block[48..]), swap),
+                _mm_shuffle_epi8(load(a), swap),
+                _mm_shuffle_epi8(load(b), swap),
+                _mm_shuffle_epi8(load(c), swap),
+                _mm_shuffle_epi8(load(d), swap),
             ];
             for (group, constants) in K.chunks_exact(4).enumerate() {
-                let at = group % 4;
+                let Ok(constants) = <&[u32; 4]>::try_from(constants) else {
+                    return super::portable(state, blocks);
+                };
                 if group >= 4 {
                     let early = _mm_add_epi32(
-                        _mm_sha256msg1_epu32(words[at], words[(at + 1) % 4]),
-                        _mm_alignr_epi8(words[(at + 3) % 4], words[(at + 2) % 4], 4),
+                        _mm_sha256msg1_epu32(words[0], words[1]),
+                        _mm_alignr_epi8(words[3], words[2], 4),
                     );
-                    words[at] = _mm_sha256msg2_epu32(early, words[(at + 3) % 4]);
+                    words[0] = _mm_sha256msg2_epu32(early, words[3]);
                 }
-                let mixed = _mm_add_epi32(words[at], self::words(constants));
+                let mixed = _mm_add_epi32(words[0], self::words(constants));
+                words.rotate_left(1);
                 cdgh = _mm_sha256rnds2_epu32(cdgh, abef, mixed);
                 abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(mixed, 0x0e));
             }
@@ -456,10 +516,14 @@ impl HmacSha256 {
             let mut long_key = Sha256::new();
             let mut reduced = long_key.update(key).finish();
             long_key.clear();
-            block[..32].copy_from_slice(&reduced);
+            for (dst, src) in block.iter_mut().zip(&reduced) {
+                *dst = *src;
+            }
             wipe(&mut reduced);
         } else {
-            block[..key.len()].copy_from_slice(key);
+            for (dst, src) in block.iter_mut().zip(key) {
+                *dst = *src;
+            }
         }
         for byte in &mut block {
             *byte ^= 0x36;

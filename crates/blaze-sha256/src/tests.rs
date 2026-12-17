@@ -30,12 +30,21 @@ fn last_representable_byte_and_empty_update() {
 }
 
 #[test]
-#[should_panic(expected = "SHA-256 message too long")]
-fn update_rejects_unrepresentable_bit_length() {
+fn bit_length_wraps_without_losing_the_completed_block() {
     let mut hash = Sha256::new();
     hash.len = u64::MAX / 8 - 1;
     hash.pending_len = 62;
     hash.update(&[1, 2]);
+    assert_eq!((hash.len, hash.pending_len), (1u64 << 61, 0));
+
+    // At exactly 2^64 bits the final length field is zero.
+    let mut expected = Sha256::new();
+    let mut block = [0; 64];
+    block[62] = 1;
+    block[63] = 2;
+    expected.update(&block);
+    expected.len = 0;
+    assert_eq!(hash.finish(), expected.finish());
 }
 
 #[cfg(not(blaze_check))]

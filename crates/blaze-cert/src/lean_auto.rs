@@ -1126,14 +1126,16 @@ impl<'a> CcGraph<'a> {
         Ok(id)
     }
 
-    fn find(&mut self, mut x: u32) -> u32 {
-        while self.nodes.0[idx(x)].uf_parent != x {
-            let p = self.nodes.0[idx(x)].uf_parent;
-            let gp = self.nodes.0[idx(p)].uf_parent;
-            self.nodes.0[idx(x)].uf_parent = gp;
+    fn find(&mut self, mut x: u32) -> Result<u32, StepAbort> {
+        loop {
+            let p = self.nodes.0.get(idx(x)).ok_or(StepAbort::NoProof)?.uf_parent;
+            if p == x {
+                return Ok(x);
+            }
+            let gp = self.nodes.0.get(idx(p)).ok_or(StepAbort::NoProof)?.uf_parent;
+            self.nodes.0.get_mut(idx(x)).ok_or(StepAbort::NoProof)?.uf_parent = gp;
             x = gp;
         }
-        x
     }
 
     fn enqueue(&mut self, u: u32, v: u32, justify: CcJustify) {
@@ -1145,24 +1147,25 @@ impl<'a> CcGraph<'a> {
     }
 
     /// Re-root the proof tree containing `u` so that `u` becomes its root (`proof_parent = None`).
-    fn reroot_proof_tree(&mut self, alloc: Alloc<'a>, u: u32) {
+    fn reroot_proof_tree(&mut self, alloc: Alloc<'a>, u: u32) -> Result<(), StepAbort> {
         let mut chain = guard(Vec::new(), alloc);
         let mut cur = u;
-        while let Some(edge) = self.nodes.0[idx(cur)].proof_parent {
+        while let Some(edge) = self.nodes.0.get(idx(cur)).ok_or(StepAbort::NoProof)?.proof_parent {
             with alloc = chain.1 {
                 chain.0.push((cur, edge));
             }
             cur = edge.to;
         }
-        self.nodes.0[idx(u)].proof_parent = None;
+        self.nodes.0.get_mut(idx(u)).ok_or(StepAbort::NoProof)?.proof_parent = None;
         for (child, edge) in chain.0.as_slice() {
             // Reverse `child -> edge.to` into `edge.to -> child` with flipped direction.
-            self.nodes.0[idx(edge.to)].proof_parent = Some(CcEdge {
+            self.nodes.0.get_mut(idx(edge.to)).ok_or(StepAbort::NoProof)?.proof_parent = Some(CcEdge {
                 to: *child,
                 forward: !edge.forward,
                 justify: edge.justify,
             });
         }
+        Ok(())
     }
 
     fn saturate(
@@ -1175,7 +1178,7 @@ impl<'a> CcGraph<'a> {
         let initial_len = self.nodes.0.len();
         for i in 0..initial_len {
             state.tick()?;
-            let e = self.nodes.0[i].expr;
+            let e = self.nodes.0.get(i).ok_or(StepAbort::NoProof)?.expr;
             let Ok(w) = env.whnf(e) else { continue };
             if w == e {
                 continue;
@@ -1193,28 +1196,29 @@ impl<'a> CcGraph<'a> {
             changed = false;
             while let Some((u, v, justify)) = self.pending.0.pop() {
                 state.tick()?;
-                let ru = self.find(u);
-                let rv = self.find(v);
+                let ru = self.find(u)?;
+                let rv = self.find(v)?;
                 if ru == rv {
                     continue;
                 }
                 // Connect proof spanning trees (always acyclic because `ru != rv`).
-                self.reroot_proof_tree(alloc, u);
-                self.nodes.0[idx(u)].proof_parent = Some(CcEdge {
+                self.reroot_proof_tree(alloc, u)?;
+                self.nodes.0.get_mut(idx(u)).ok_or(StepAbort::NoProof)?.proof_parent = Some(CcEdge {
                     to: v,
                     forward: true,
                     justify,
                 });
                 // Union by rank.
-                let rank_u = self.nodes.0[idx(ru)].uf_rank;
-                let rank_v = self.nodes.0[idx(rv)].uf_rank;
+                let rank_u = self.nodes.0.get(idx(ru)).ok_or(StepAbort::NoProof)?.uf_rank;
+                let rank_v = self.nodes.0.get(idx(rv)).ok_or(StepAbort::NoProof)?.uf_rank;
                 if rank_u < rank_v {
-                    self.nodes.0[idx(ru)].uf_parent = rv;
+                    self.nodes.0.get_mut(idx(ru)).ok_or(StepAbort::NoProof)?.uf_parent = rv;
                 } else if rank_u > rank_v {
-                    self.nodes.0[idx(rv)].uf_parent = ru;
+                    self.nodes.0.get_mut(idx(rv)).ok_or(StepAbort::NoProof)?.uf_parent = ru;
                 } else {
-                    self.nodes.0[idx(rv)].uf_parent = ru;
-                    self.nodes.0[idx(ru)].uf_rank = rank_u.saturating_add(1);
+                    self.nodes.0.get_mut(idx(rv)).ok_or(StepAbort::NoProof)?.uf_parent = ru;
+                    self.nodes.0.get_mut(idx(ru)).ok_or(StepAbort::NoProof)?.uf_rank =
+                        rank_u.saturating_add(1);
                 }
                 changed = true;
             }
@@ -1224,14 +1228,16 @@ impl<'a> CcGraph<'a> {
             let n = self.nodes.0.len();
             for i in 0..n {
                 state.tick()?;
-                if let Some((f, a)) = self.nodes.0[i].app {
+                if let Some((f, a)) = self.nodes.0.get(i).ok_or(StepAbort::NoProof)?.app {
                     let node = u32::try_from(i).map_err(|_| StepAbort::NoProof)?;
-                    let rf = self.find(f);
-                    let ra = self.find(a);
+                    let rf = self.find(f)?;
+                    let ra = self.find(a)?;
                     let key = (rf, ra);
                     if let Some(&prev) = self.sig_table.get(&key) {
-                        if self.find(prev) != self.find(node) {
-                            let Some((pf, pa)) = self.nodes.0[idx(prev)].app else { continue };
+                        if self.find(prev)? != self.find(node)? {
+                            let (pf, pa) = self.nodes.0.get(idx(prev))
+                                .and_then(|node| node.app)
+                                .ok_or(StepAbort::NoProof)?;
                             with alloc = self.pending.1 {
                                 self.pending.0.push((
                                     prev,
@@ -1250,7 +1256,7 @@ impl<'a> CcGraph<'a> {
         Ok(())
     }
 
-    /// Reconstruct a real CIC equality proof of `Eq.{u} α nodes[src].expr nodes[dst].expr`
+    /// Reconstruct a real CIC equality proof of `Eq.{u} α src_expr dst_expr`
     /// from the proof spanning forest (if `src` and `dst` are in the same E-class).
     fn explain(
         &mut self,
@@ -1263,11 +1269,14 @@ impl<'a> CcGraph<'a> {
         if depth > 32 {
             return None;
         }
-        if self.find(src) != self.find(dst) {
+        let (Ok(src_root), Ok(dst_root)) = (self.find(src), self.find(dst)) else {
+            return None;
+        };
+        if src_root != dst_root {
             return None;
         }
-        let src_expr = self.nodes.0[idx(src)].expr;
-        let dst_expr = self.nodes.0[idx(dst)].expr;
+        let src_expr = self.nodes.0.get(idx(src))?.expr;
+        let dst_expr = self.nodes.0.get(idx(dst))?.expr;
         let alpha = env.infer_type(src_expr).ok()?;
         let u = env.infer_sort(alpha).ok()?;
 
@@ -1283,7 +1292,7 @@ impl<'a> CcGraph<'a> {
         loop {
             let pos = src_anc.0.len();
             src_pos.insert(cur, pos);
-            let edge = self.nodes.0[idx(cur)].proof_parent;
+            let edge = self.nodes.0.get(idx(cur))?.proof_parent;
             with alloc = src_anc.1 {
                 src_anc.0.push((cur, edge));
             }
@@ -1301,7 +1310,7 @@ impl<'a> CcGraph<'a> {
                 lca_idx_in_src = pos;
                 break;
             }
-            let edge = self.nodes.0[idx(cur)].proof_parent?;
+            let edge = self.nodes.0.get(idx(cur))?.proof_parent?;
             with alloc = dst_path.1 {
                 dst_path.0.push((cur, edge));
             }
@@ -1323,9 +1332,9 @@ impl<'a> CcGraph<'a> {
                     idx_env,
                     u,
                     alpha,
-                    self.nodes.0[idx(src)].expr,
-                    self.nodes.0[idx(from_n)].expr,
-                    self.nodes.0[idx(edge.to)].expr,
+                    src_expr,
+                    self.nodes.0.get(idx(from_n))?.expr,
+                    self.nodes.0.get(idx(edge.to))?.expr,
                     prev,
                     step_pf,
                 )?,
@@ -1351,9 +1360,9 @@ impl<'a> CcGraph<'a> {
                     idx_env,
                     u,
                     alpha,
-                    self.nodes.0[idx(src)].expr,
-                    self.nodes.0[idx(current_node)].expr,
-                    self.nodes.0[idx(child_n)].expr,
+                    src_expr,
+                    self.nodes.0.get(idx(current_node))?.expr,
+                    self.nodes.0.get(idx(child_n))?.expr,
                     prev,
                     step_pf,
                 )?,
@@ -1375,8 +1384,8 @@ impl<'a> CcGraph<'a> {
         justify: CcJustify,
         depth: u32,
     ) -> Option<ExprId> {
-        let from_e = self.nodes.0[idx(from)].expr;
-        let to_e = self.nodes.0[idx(to)].expr;
+        let from_e = self.nodes.0.get(idx(from))?.expr;
+        let to_e = self.nodes.0.get(idx(to))?.expr;
         match justify {
             CcJustify::Hyp { u, ty, proof } => {
                 if forward {
@@ -1392,10 +1401,10 @@ impl<'a> CcGraph<'a> {
                 } else {
                     (f2, a2, f1, a1)
                 };
-                let f_expr = self.nodes.0[idx(fa_f)].expr;
-                let g_expr = self.nodes.0[idx(gb_f)].expr;
-                let a_expr = self.nodes.0[idx(fa_a)].expr;
-                let b_expr = self.nodes.0[idx(gb_a)].expr;
+                let f_expr = self.nodes.0.get(idx(fa_f))?.expr;
+                let g_expr = self.nodes.0.get(idx(gb_f))?.expr;
+                let a_expr = self.nodes.0.get(idx(fa_a))?.expr;
+                let b_expr = self.nodes.0.get(idx(gb_a))?.expr;
 
                 let mut steps: Option<(ExprId, ExprId)> = None; // (mid_expr, proof_from_fa_to_mid)
                 // Step 1: `f a = g a` (if `f != g`)
@@ -2013,7 +2022,7 @@ fn try_congruence_closure<'a>(
 
     // 1. Direct equality closure: `goal = (lhs = rhs)` and `find(lhs) == find(rhs)`!
     if let Some((nl, nr)) = goal_nodes {
-        if cc.find(nl) == cc.find(nr) {
+        if cc.find(nl)? == cc.find(nr)? {
             if let Some(pf) = cc.explain(env, idx_env, nl, nr, 0) {
                 state.record(ProofStep::CongruenceClosure);
                 return Ok(Some(pf));
@@ -2027,13 +2036,13 @@ fn try_congruence_closure<'a>(
             ABTreeMap::new_in(env.alloc());
         let n = cc.nodes.0.len();
         for i in 0..n {
-            let e = cc.nodes.0[i].expr;
+            let e = cc.nodes.0.get(i).ok_or(StepAbort::NoProof)?.expr;
             let (head, _) = env.unpack_app_spine(e);
             let Expr::Const { name: c_name, .. } = env.expr(head) else { continue };
             let Some(DeclKind::Ctor { ind_name, ctor_idx, num_params: 0, .. }) =
                 env.decl_kind(c_name) else { continue };
             let node = u32::try_from(i).map_err(|_| StepAbort::NoProof)?;
-            let r = cc.find(node);
+            let r = cc.find(node)?;
             let Some(&(other_node, other_ind, other_idx)) = rep_to_ctor.get(&r) else {
                 rep_to_ctor.insert(r, (node, ind_name, ctor_idx));
                 continue;
@@ -2042,7 +2051,7 @@ fn try_congruence_closure<'a>(
                 continue;
             }
             let Some(eq_pf) = cc.explain(env, idx_env, other_node, node, 0) else { continue };
-            let lhs = cc.nodes.0[idx(other_node)].expr;
+            let lhs = cc.nodes.0.get(idx(other_node)).ok_or(StepAbort::NoProof)?.expr;
             let Ok(ind_ty) = env.infer_type(lhs) else { continue };
             let Ok(u) = env.infer_sort(ind_ty) else { continue };
             let Some(false_pf) = mk_ctor_ne_false(env, idx_env, u, ind_ty, lhs, e, eq_pf) else { continue };
@@ -2065,7 +2074,7 @@ fn try_congruence_closure<'a>(
             continue;
         }
         let Some(&h_arg_node) = cc.expr_to_node.get(&h_arg) else { continue };
-        if cc.find(h_arg_node) != cc.find(g_arg_node) {
+        if cc.find(h_arg_node)? != cc.find(g_arg_node)? {
             continue;
         }
         let Some(eq_pf) = cc.explain(env, idx_env, h_arg_node, g_arg_node, 0) else { continue };

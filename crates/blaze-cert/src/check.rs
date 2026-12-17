@@ -236,7 +236,7 @@ fn check_impl_header(step: StepId, impl_: Def, trait_: Def, h: ImplHeader<'_>) -
     Ok(())
 }
 
-/// A row's rule as the checker and the emitter share it ([`Checker::expect`]).
+/// A row's rule as the checker and the emitter share it ([`Checker::apply_rule`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowRule {
     Impl(Def),
@@ -319,7 +319,7 @@ impl<'a> Checker<'a> {
                 Step::Object { bound } => RowRule::Object(bound),
                 Step::AliasBound { bound } => RowRule::AliasBound(bound),
             };
-            self.expect(tys, &ask, &mut reads, env, step, goal, rule, &mut cost)?;
+            self.apply_rule(tys, &ask, &mut reads, env, step, goal, rule, &mut cost)?;
             self.nested_are(tys, view, step, &mut cost)?;
         }
         self.cycles(tys, view, &mut cost)?;
@@ -330,7 +330,7 @@ impl<'a> Checker<'a> {
     /// in order. `Impl` and `Normalize` take their arguments from `self.terms`. The one home of
     /// each rule's check: the checker runs it per row, the emitter (emit.rs) runs it to build
     /// the row, so a built row's nested steps are what the check will compare by construction.
-    pub(crate) fn expect<T: Tys, F: Facts>(
+    pub(crate) fn apply_rule<T: Tys, F: Facts>(
         &mut self,
         tys: &mut T,
         ask: &Ask<'_, F>,
@@ -407,7 +407,7 @@ impl<'a> Checker<'a> {
         Ok(())
     }
 
-    /// The arguments [`Checker::expect`] reads for an `Impl` or `Normalize` row.
+    /// The arguments [`Checker::apply_rule`] reads for an `Impl` or `Normalize` row.
     pub(crate) fn set_terms(&mut self, args: &[Ty]) {
         self.terms.0.clear();
         with alloc = self.alloc {
@@ -415,7 +415,7 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// The nested goals the last [`Checker::expect`] gave, in order.
+    /// The nested goals the last [`Checker::apply_rule`] gave, in order.
     pub(crate) fn expected(&self) -> &[Pred] {
         &self.expected.0
     }
@@ -938,7 +938,7 @@ impl<'a> Checker<'a> {
             }
             if !bindings.0.is_empty() {
                 for at in td.assoc {
-                    for &(_, args, _) in object_bindings(&bindings.0, at.def) {
+                    for &(_, args, _) in object_bindings(&bindings.0, at.def).map_err(solve(step))? {
                         if at.own_generics == 0 && idx(args.len) != tail.len() {
                             return Err(CheckError::ObjectProjections { step });
                         }
@@ -963,10 +963,8 @@ impl<'a> Checker<'a> {
             }
             // Different implicit lifetime prefixes can produce the same obligations.
             if i != 0 {
-                if base > self.expected.0.len() {
-                    return Err(refuse);
-                }
-                let (first, next) = self.expected.0.split_at(base);
+                let first = self.expected.0.get(..base).ok_or(refuse)?;
+                let next = self.expected.0.get(base..).ok_or(refuse)?;
                 if first.len() != next.len() {
                     return Err(refuse);
                 }
@@ -1170,10 +1168,10 @@ fn object_supertraits<T: Tys, F: Facts>(
     Ok(())
 }
 
-fn object_bindings(bindings: &[(Def, List, Ty)], item: Def) -> &[(Def, List, Ty)] {
+fn object_bindings(bindings: &[(Def, List, Ty)], item: Def) -> Result<&[(Def, List, Ty)], SolveError> {
     let start = bindings.partition_point(|b| b.0 < item);
-    let rest = &bindings[start..];
-    &rest[..rest.partition_point(|b| b.0 == item)]
+    let rest = bindings.get(start..).ok_or_else(|| SolveError::Malformed(bad_pred()))?;
+    rest.get(..rest.partition_point(|b| b.0 == item)).ok_or_else(|| SolveError::Malformed(bad_pred()))
 }
 
 /// An inference variable or a deferred alias may unify even when the terms differ.
@@ -1248,7 +1246,7 @@ fn replace_object_projections<T: Tys>(
             if args.len == 0 {
                 return Ok(None);
             }
-            let bucket = object_bindings(bindings, d);
+            let bucket = object_bindings(bindings, d)?;
             if bucket.is_empty()
                 || tys.shallow_resolve(tys.list_get(args, 0)) != object_at_depth(tys, &mut shift, self_ty, depth)?
             {

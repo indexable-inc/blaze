@@ -31,6 +31,15 @@
       "files": [
         "crates/blaze-rng/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H304",
+      "severity": "P1",
+      "summary": "Remove index conversion and closed-choice panics",
+      "mechanism": "Convert bounded draws through little-endian bytes and shuffle with disjoint checked access. Calls to choose! with an unconditional arm still return the arm type.",
+      "files": [
+        "crates/blaze-rng/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -47,6 +56,7 @@
     "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, H187).",
     "H223 static audit re-verified deterministic non-CSPRNG isolation, #![forbid(unsafe_code)], and zero Stage-0 traps.",
     "H248 static review of src including test modules verified workspace signatures against origin/main (dev blaze-alloc-count and blaze-sim). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. No recent slice or Option helpers required. No compilation or tests run.",
-    "H277 static Stage-0 sweep of all src files including test code found zero listed or additional unsupported methods. Unconditional forbid(unsafe_code) and deterministic SplitMix64 rejection sampling are unchanged. This generator is for non-cryptographic use."
+    "H277 static Stage-0 sweep of all src files including test code found zero listed or additional unsupported methods. Unconditional forbid(unsafe_code) and deterministic SplitMix64 rejection sampling are unchanged. This generator is for non-cryptographic use.",
+    "H304 static review of all six production safety rules found no remaining violations. Guarded-only choose! now returns Option and yields None when all guards are false. Follow-up outside src/** is required in crates/blaze-rng/tests/choose.rs: replace the catch_unwind panic assertion with an assertion that the guarded-only call returns None. No compilation or tests run."
   ]
 }

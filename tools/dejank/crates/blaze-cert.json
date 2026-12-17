@@ -144,6 +144,27 @@
       "files": [
         "crates/blaze-cert/src/check.rs"
       ]
+    },
+    {
+      "lane": "H304",
+      "severity": "P1",
+      "summary": "Check certificate indexing and bound initial allocation and expression traversal",
+      "mechanism": "Replaced 354 dynamic subscripts (337 element accesses and 17 slices). Capped initial Vec capacities (including CIC and CEGIS reservations at 1024 elements and the K-induction producer at K_INDUCTION_MAX_K), one string size estimate and one iterator reservation. Added an explicit depth budget to copy_reachable_node.",
+      "files": [
+        "crates/blaze-cert/src/bv_lrat.rs",
+        "crates/blaze-cert/src/check.rs",
+        "crates/blaze-cert/src/cic_solver.rs",
+        "crates/blaze-cert/src/cic_world.rs",
+        "crates/blaze-cert/src/coind_cegis.rs",
+        "crates/blaze-cert/src/derivation.rs",
+        "crates/blaze-cert/src/emit.rs",
+        "crates/blaze-cert/src/lean_auto.rs",
+        "crates/blaze-cert/src/lean_kernel.rs",
+        "crates/blaze-cert/src/pcc.rs",
+        "crates/blaze-cert/src/questions.rs",
+        "crates/blaze-cert/src/tv.rs",
+        "crates/blaze-cert/src/type_borrow_cert.rs"
+      ]
     }
   ],
   "open": [],
@@ -167,6 +188,7 @@
     "H277 blaze-solve supplies witness::Derivations choices and canon::Canon words. Emitter and Builder::finish write bcrt v1 for View::read and Checker::check. The 28-byte header holds magic, version and five counts. LE u32 goal, argument and nested ends and payload columns precede byte tags 0..7 (Impl, Env, Builtin, Auto, Object, AliasBound, Normalize, Coinductive), LE u32 goal, argument and nested words and LE u128 Def keys.",
     "H277 blaze-borrow lowers to blaze-flow Flow. FlowSafetyWitness and FlowSafetyProof are separate in-memory types. Neither crate writes BZTC01. TypeBorrowCert::seal_for_body and verify_type_borrow_cert share the blaze.cert.type_borrow.v1 NUL-terminated BLAKE3 domain, magic, LE u16 version 1, name, body digest, regions, locals, steps (tags 1..9) and alias edges with LE u64 lengths. The convenience seal hashes the function name for the body field.",
     "H277 blaze-lir cert_validate and semproof seal PccEnvelope through seal_bitvec_lrat or seal_coinductive_lrat. certified_opt serializes verified results. blaze-tool-prove seals BV and CIC and calls verify_any_pcc_wire. BLAZE-PCC-V1 v1 uses kind tags bitvec-lrat (1), coinductive-lrat (2) and cic-export (3) with CNF/LRAT, packed init/step or theorem/export payloads. coind_cegis seals KInductionEnvelope for BLAZE-KIND-V1 v1 with k ordered bases 0..k and one step.",
-    "H277 Both text formats match on version, kind or k, five effect bits, spec/impl/cert/envelope hex digests, byte-counted item and proof blocks and exact END trailers. BLAKE3 domains blaze.pcc.cert.v1, blaze.pcc.envelope.v1, blaze.kind.cert.v1 and blaze.kind.envelope.v1 end in NUL. Hash inputs use LE u32 versions/depths and LE u64 lengths. Verification checks digests, required effects and LRAT or Lean theorem replay. No digital signature or independent source-byte comparison is part of wire verification. No API or format drift found."
+    "H277 Both text formats match on version, kind or k, five effect bits, spec/impl/cert/envelope hex digests, byte-counted item and proof blocks and exact END trailers. BLAKE3 domains blaze.pcc.cert.v1, blaze.pcc.envelope.v1, blaze.kind.cert.v1 and blaze.kind.envelope.v1 end in NUL. Hash inputs use LE u32 versions/depths and LE u64 lengths. Verification checks digests, required effects and LRAT or Lean theorem replay. No digital signature or independent source-byte comparison is part of wire verification. No API or format drift found.",
+    "H304 static audit of all 23 production files found no remaining violations of the six safe-by-default rules. Public APIs, wire formats and constant-time digest comparisons are unchanged. No compilation or tests ran."
   ]
 }

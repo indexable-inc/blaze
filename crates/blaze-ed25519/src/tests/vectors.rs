@@ -18,9 +18,10 @@ fn sha512_last_whole_byte() {
 }
 
 #[test]
-#[should_panic(expected = "SHA-512 message must be shorter than 2^128 bits")]
-fn sha512_rejects_unrepresentable_bit_count() {
-    sha512::updated_byte_count(u128::MAX / 8, 1);
+fn sha512_wraps_bit_count_modulo_two_to_128() {
+    let max = u128::MAX / 8;
+    assert_eq!(sha512::updated_byte_count(max, 1), 0);
+    assert_eq!(sha512::updated_byte_count(max, 3), 2);
 }
 
 #[test]
@@ -189,6 +190,7 @@ fn the_eight_points_of_small_order() {
 
 #[test]
 fn the_base_point_has_order_l() {
+    assert!(matches!(Point::decode(&BASEPOINT_BYTES), Ok(point) if point.equals(&BASEPOINT)));
     assert_eq!(BASEPOINT.encode(), BASEPOINT_BYTES);
     assert!(!BASEPOINT.is_identity() && !BASEPOINT.is_small_order());
     assert!(BASEPOINT.is_torsion_free(), "[L]B is the identity");

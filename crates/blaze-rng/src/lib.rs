@@ -81,9 +81,18 @@ impl SplitMix64 {
     /// [`SplitMix64::below`] for an index into something `len` long.
     #[inline]
     pub fn index(&mut self, len: usize) -> usize {
-        let bound = u64::try_from(len).expect("SplitMix64 index bound exceeds u64");
-        // The draw is below the original usize bound, or zero for an empty range.
-        usize::try_from(self.below(bound)).expect("draw bounded by usize")
+        // Zero-extend the pointer-sized bound on 16-, 32- and 64-bit targets.
+        let mut bound = [0; 8];
+        for (dst, src) in bound.iter_mut().zip(len.to_le_bytes()) {
+            *dst = src;
+        }
+        // The draw is below len (or zero), so any higher bytes are zero.
+        let draw = self.below(u64::from_le_bytes(bound));
+        let mut index = 0usize.to_le_bytes();
+        for (dst, src) in index.iter_mut().zip(draw.to_le_bytes()) {
+            *dst = src;
+        }
+        usize::from_le_bytes(index)
     }
 
     /// In `start..end`, or `start` when the range is empty.
@@ -119,6 +128,7 @@ impl SplitMix64 {
     /// Uniform in `[0, 1)`, from the high 53 bits of a draw.
     #[inline]
     pub fn unit_f64(&mut self) -> f64 {
+        // Both integers are exactly representable in the 53-bit significand.
         (self.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
     }
 
@@ -139,8 +149,16 @@ impl SplitMix64 {
 
     /// `items` in an order of the seed's (Fisher-Yates, from the back).
     pub fn shuffle<T>(&mut self, items: &mut [T]) {
-        for at in (1..items.len()).rev() {
-            items.swap(at, self.index(at + 1));
+        let mut remaining = items;
+        while let Some((last, prefix)) = remaining.split_last_mut() {
+            if prefix.is_empty() {
+                break;
+            }
+            // Selecting the last element is the identity permutation.
+            if let Some(other) = prefix.get_mut(self.index(prefix.len() + 1)) {
+                core::mem::swap(last, other);
+            }
+            remaining = prefix;
         }
     }
 
@@ -160,8 +178,8 @@ pub use rng::{GAMMA, SplitMix64, mix};
 /// one always can be taken. An arm that is an `if` expression goes in braces.
 ///
 /// The list is all the bookkeeping: no count beside it and no number on an arm, so two
-/// changes that each add an arm merge without renumbering. It panics, naming itself, when no
-/// condition holds.
+/// changes that each add an arm merge without renumbering. With an unconditional arm this returns its
+/// arm type `T`. With only guarded arms this returns `Option<T>`, with `None` when all are closed.
 ///
 /// It is for other crates: its rules call each other through `$crate::choose!`, which rustc
 /// refuses where the call is inside blaze-rng (`macro_expanded_macro_exports_accessed_by_absolute_paths`:
@@ -170,32 +188,40 @@ pub use rng::{GAMMA, SplitMix64, mix};
 /// expression. Its test is tests/choose.rs.
 #[macro_export]
 macro_rules! choose {
-    // Each arm in turn moves to the lists of conditions and arms; one rule per form, since a
-    // matcher that took an optional `if` before an expression could not tell the two apart.
-    (@arms $rng:expr; [$($open:expr),+]; [$($arm:expr),+];) => {
+    // Keep the first unconditional arm as the final expression, retaining its slot
+    // in the draw order. With only guards, wrap each result and use None instead.
+    (@arms $rng:expr; []; [$($open:expr),+]; [$([$arm:expr]),+];) => {
+        $crate::choose!(@arms $rng; [::core::option::Option::None]; [$($open),+];
+            [$([::core::option::Option::Some($arm)]),+];)
+    };
+    (@arms $rng:expr; [$default:expr]; [$($open:expr),+]; [$([$($arm:expr)?]),+];) => {
         'chosen: {
             let open = [$($open),+];
-            let selection = $rng.arm(&open);
-            if let Some(chosen) = selection {
-                let mut arms = 0..;
+            let _selection = $rng.arm(&open);
+            let mut arms = 0usize..;
+            $(
+                let _position = arms.next();
                 $(
-                    if arms.next() == Some(chosen) {
+                    if _position == _selection {
                         break 'chosen $arm;
                     }
-                )+
-            }
-            panic!("choose! with no arm whose condition holds")
+                )?
+            )+
+            break 'chosen $default;
         }
     };
-    (@arms $rng:expr; [$($open:expr),*]; [$($arm:expr),*];
+    (@arms $rng:expr; $default:tt; [$($open:expr),*]; [$($arm:tt),*];
         if $can:expr => $next:expr $(, $($rest:tt)*)?) => {
-        $crate::choose!(@arms $rng; [$($open,)* $can]; [$($arm,)* $next]; $($($rest)*)?)
+        $crate::choose!(@arms $rng; $default; [$($open,)* $can]; [$($arm,)* [$next]]; $($($rest)*)?)
     };
-    (@arms $rng:expr; [$($open:expr),*]; [$($arm:expr),*]; $next:expr $(, $($rest:tt)*)?) => {
-        $crate::choose!(@arms $rng; [$($open,)* true]; [$($arm,)* $next]; $($($rest)*)?)
+    (@arms $rng:expr; []; [$($open:expr),*]; [$($arm:tt),*]; $next:expr $(, $($rest:tt)*)?) => {
+        $crate::choose!(@arms $rng; [$next]; [$($open,)* true]; [$($arm,)* []]; $($($rest)*)?)
+    };
+    (@arms $rng:expr; $default:tt; [$($open:expr),*]; [$($arm:tt),*]; $next:expr $(, $($rest:tt)*)?) => {
+        $crate::choose!(@arms $rng; $default; [$($open,)* true]; [$($arm,)* [$next]]; $($($rest)*)?)
     };
     ($rng:expr; $($arms:tt)+) => {
-        $crate::choose!(@arms $rng; []; []; $($arms)+)
+        $crate::choose!(@arms $rng; []; []; []; $($arms)+)
     };
 }
 

@@ -752,25 +752,23 @@ using alloc: Alloc<'a>
         }
 
         // RUP check: assume every literal in `step_lits` is FALSE and verify conflict via hints.
-        trail.0.clear();
+        let bad_var = || format_scratch(alloc, format_args!("LRAT step {id}: invalid variable slot"));
         for &lit in step_lits.0.as_slice() {
-            let v = tcb_lit_val(&vals.0, lit);
+            let v = tcb_lit_val(&vals.0, lit).ok_or_else(bad_var)?;
             if v == 1 {
-                tcb_undo(&mut vals.0, &mut trail.0);
                 return Err(format_scratch(
                     alloc,
                     format_args!("LRAT step {id}: tautological literal pair"),
                 ));
             }
             if v == 0 {
-                tcb_assign(&mut vals.0, &mut trail.0, -lit);
+                tcb_assign(&mut vals.0, &mut trail.0, -lit).ok_or_else(bad_var)?;
             }
         }
 
         let mut conflict = false;
         for &hint_id in step_hints.0.as_slice() {
             if conflict {
-                tcb_undo(&mut vals.0, &mut trail.0);
                 return Err(format_scratch(
                     alloc,
                     format_args!("LRAT step {id}: extra hint after conflict"),
@@ -778,7 +776,6 @@ using alloc: Alloc<'a>
             }
             let Some(&Some((start, len))) = clauses.0.get(idx(hint_id))
             else {
-                tcb_undo(&mut vals.0, &mut trail.0);
                 return Err(format_scratch(
                     alloc,
                     format_args!("LRAT step {id}: missing hint clause {hint_id}"),
@@ -795,9 +792,8 @@ using alloc: Alloc<'a>
                 ));
             };
             for &hlit in hint {
-                let v = tcb_lit_val(&vals.0, hlit);
+                let v = tcb_lit_val(&vals.0, hlit).ok_or_else(bad_var)?;
                 if v == 1 {
-                    tcb_undo(&mut vals.0, &mut trail.0);
                     return Err(format_scratch(
                         alloc,
                         format_args!("LRAT step {id}: satisfied hint {hint_id}"),
@@ -808,7 +804,6 @@ using alloc: Alloc<'a>
                         unit_lit = hlit;
                         unassigned = 1;
                     } else if hlit != unit_lit {
-                        tcb_undo(&mut vals.0, &mut trail.0);
                         return Err(format_scratch(
                             alloc,
                             format_args!("LRAT step {id}: non-unit hint {hint_id}"),
@@ -819,10 +814,10 @@ using alloc: Alloc<'a>
             if unassigned == 0 {
                 conflict = true;
             } else {
-                tcb_assign(&mut vals.0, &mut trail.0, unit_lit);
+                tcb_assign(&mut vals.0, &mut trail.0, unit_lit).ok_or_else(bad_var)?;
             }
         }
-        tcb_undo(&mut vals.0, &mut trail.0);
+        tcb_undo(&mut vals.0, &mut trail.0).ok_or_else(bad_var)?;
         if !conflict {
             return Err(format_scratch(
                 alloc,
@@ -848,7 +843,9 @@ using alloc: Alloc<'a>
         for &lit in step_lits.0.as_slice() {
             lit_pool.0.push(lit);
         }
-        clauses.0[idx(id)] = Some((start, len));
+        *clauses.0.get_mut(idx(id)).ok_or_else(|| {
+            format_scratch(alloc, format_args!("LRAT step {id}: invalid clause slot"))
+        })? = Some((start, len));
         max_id = id;
         steps_verified += 1;
         if step_lits.0.is_empty() {
@@ -866,24 +863,26 @@ using alloc: Alloc<'a>
 }
 
 #[inline]
-fn tcb_lit_val(vals: &[i8], lit: i32) -> i8 {
-    let v = vals[idx(lit.unsigned_abs())];
-    if lit > 0 { v } else { -v }
+fn tcb_lit_val(vals: &[i8], lit: i32) -> Option<i8> {
+    let v = *vals.get(idx(lit.unsigned_abs()))?;
+    Some(if lit > 0 { v } else { -v })
 }
 
 #[inline]
-fn tcb_assign(vals: &mut [i8], trail: &mut Vec<u32>, lit: i32) using alloc: Alloc<'_> {
+fn tcb_assign(vals: &mut [i8], trail: &mut Vec<u32>, lit: i32) -> Option<()> using alloc: Alloc<'_> {
     let var = lit.unsigned_abs();
-    vals[idx(var)] = if lit > 0 { 1 } else { -1 };
+    *vals.get_mut(idx(var))? = if lit > 0 { 1 } else { -1 };
     trail.push(var);
+    Some(())
 }
 
 #[inline]
-fn tcb_undo(vals: &mut [i8], trail: &mut Vec<u32>) {
+fn tcb_undo(vals: &mut [i8], trail: &mut Vec<u32>) -> Option<()> {
     for &var in trail.as_slice() {
-        vals[idx(var)] = 0;
+        *vals.get_mut(idx(var))? = 0;
     }
     trail.clear();
+    Some(())
 }
 
 fn parse_dimacs_header<'a>(line: &str) -> Result<(u32, u32), Guarded<'a, String>>
@@ -1301,10 +1300,8 @@ impl BitVec {
     fn from_const(val: u64, width: u8) -> Self {
         let mut out = Self::zero(width);
         let w = usize::from(width);
-        for i in 0..w {
-            if ((val >> i) & 1) != 0 {
-                out.bits[i] = Wire::TRUE;
-            }
+        for (i, bit) in out.bits.iter_mut().take(w).enumerate() {
+            *bit = Wire::from_bool(((val >> i) & 1) != 0);
         }
         out
     }
@@ -1313,8 +1310,8 @@ impl BitVec {
     fn as_const(&self) -> Option<u64> {
         let mut val = 0u64;
         let w = usize::from(self.width);
-        for i in 0..w {
-            match self.bits[i].as_const() {
+        for (i, bit) in self.bits.iter().take(w).enumerate() {
+            match bit.as_const() {
                 Some(true) => val |= 1u64 << i,
                 Some(false) => {}
                 None => return None,
@@ -1330,16 +1327,15 @@ fn push_u32(mut push: impl FnMut(char), mut n: u32) {
         return;
     }
     let mut buf = [0u8; 10];
-    let mut i = 0usize;
-    while n > 0 {
-        let digit = (n % 10).truncate_to::<u8>();
-        buf[i] = b'0' + digit;
+    for digit in &mut buf {
+        *digit = b'0' + (n % 10).truncate_to::<u8>();
         n /= 10;
-        i += 1;
+        if n == 0 {
+            break;
+        }
     }
-    while i > 0 {
-        i -= 1;
-        push(char::from(buf[i]));
+    for &digit in buf.iter().rev().skip_while(|&&d| d == 0) {
+        push(char::from(digit));
     }
 }
 
@@ -1382,8 +1378,7 @@ impl GateKey {
 
 struct GateTable<'a> {
     alloc: Alloc<'a>,
-    keys: Guarded<'a, Vec<GateKey>>,
-    vals: Guarded<'a, Vec<Lit>>,
+    entries: Guarded<'a, Vec<(GateKey, Lit)>>,
     len: usize,
 }
 
@@ -1393,74 +1388,65 @@ impl<'a> GateTable<'a> {
             let cap = 1024usize;
             Self {
                 alloc,
-                keys: guard(Vec::from_elem(GateKey::EMPTY, cap), alloc),
-                vals: guard(Vec::from_elem(Lit(0), cap), alloc),
+                entries: guard(Vec::from_elem((GateKey::EMPTY, Lit(0)), cap), alloc),
                 len: 0,
             }
         }
     }
 
     fn get(&self, key: GateKey) -> Option<Lit> {
-        let mask = self.keys.0.len() - 1;
+        let mask = self.entries.0.len().checked_sub(1)?;
         let mut slot = key.hash() & mask;
         loop {
-            let existing = self.keys.0[slot];
+            let &(existing, val) = self.entries.0.get(slot)?;
             if existing.tag == 0 {
                 return None;
             }
             if existing == key {
-                return Some(self.vals.0[slot]);
+                return Some(val);
             }
             slot = (slot + 1) & mask;
         }
     }
 
-    fn insert(&mut self, key: GateKey, val: Lit) {
-        // Once fresh_lit exceeds the solver limit, no new gates are valid.
+    fn insert(&mut self, key: GateKey, val: Lit) -> Option<()> {
         if self.len >= idx(MAX_LRAT_VARS) {
-            return;
+            return None;
         }
-        if (self.len + 1) * 10 >= self.keys.0.len() * 7 {
-            self.grow();
+        if (self.len + 1) * 10 >= self.entries.0.len() * 7 {
+            self.grow()?;
         }
-        let mask = self.keys.0.len() - 1;
+        let entry = Self::slot(self.entries.0.as_mut_slice(), key)?;
+        if entry.0.tag == 0 {
+            self.len += 1;
+        }
+        *entry = (key, val);
+        Some(())
+    }
+
+    fn slot(entries: &mut [(GateKey, Lit)], key: GateKey) -> Option<&mut (GateKey, Lit)> {
+        let mask = entries.len().checked_sub(1)?;
         let mut slot = key.hash() & mask;
         loop {
-            let existing = self.keys.0[slot];
-            if existing.tag == 0 {
-                self.keys.0[slot] = key;
-                self.vals.0[slot] = val;
-                self.len += 1;
-                return;
-            }
-            if existing == key {
-                self.vals.0[slot] = val;
-                return;
+            let existing = entries.get(slot)?.0;
+            if existing.tag == 0 || existing == key {
+                return entries.get_mut(slot);
             }
             slot = (slot + 1) & mask;
         }
     }
 
-    fn grow(&mut self) {
+    fn grow(&mut self) -> Option<()> {
         with alloc = self.alloc {
-            let new_cap = self.keys.0.len() * 2;
-            let mut new_keys = guard(Vec::from_elem(GateKey::EMPTY, new_cap), self.alloc);
-            let mut new_vals = guard(Vec::from_elem(Lit(0), new_cap), self.alloc);
-            let mask = new_cap - 1;
-            for i in 0..self.keys.0.len() {
-                let k = self.keys.0[i];
-                if k.tag == 0 {
-                    continue;
+            let cap = self.entries.0.len().checked_mul(2)?;
+            let mut entries = guard(Vec::from_elem((GateKey::EMPTY, Lit(0)), cap), self.alloc);
+            for &(key, val) in self.entries.0.as_slice() {
+                if key.tag != 0 {
+                    *Self::slot(entries.0.as_mut_slice(), key)? = (key, val);
                 }
-                let mut slot = k.hash() & mask;
-                while new_keys.0[slot].tag != 0 {
-                    slot = (slot + 1) & mask;
-                }
-                new_keys.0[slot] = k;
-                new_vals.0[slot] = self.vals.0[i];
             }
-            self.keys = new_keys;
-            self.vals = new_vals;
+            self.entries = entries;
+            Some(())
         }
     }
 }
@@ -1503,20 +1489,18 @@ impl<'a> BitBlaster<'a> {
                 clause_lits: guard(Vec::new(), alloc),
                 clause_spans: guard(Vec::new(), alloc),
                 gates: GateTable::new_in(alloc),
-                bv_var_bits: guard(Vec::with_capacity(num_bv), alloc),
-                bool_var_wires: guard(Vec::with_capacity(num_bool), alloc),
+                bv_var_bits: guard(Vec::with_capacity(num_bv.min(4096)), alloc),
+                bool_var_wires: guard(Vec::with_capacity(num_bool.min(4096)), alloc),
                 term_memo: guard(Vec::from_elem(None, b.terms.0.len()), alloc),
                 pred_memo: guard(Vec::from_elem(None, b.preds.0.len()), alloc),
                 divrem_cache: guard(Vec::new(), alloc),
                 overflowed: false,
             };
-            for i in 0..num_bv {
-                let width = b.bv_var_widths.0[i];
+            for &width in b.bv_var_widths.0.as_slice() {
                 let mut bv = BitVec::zero(width);
                 let w = usize::from(width);
-                for bit in 0..w {
-                    let lit = bb.fresh_lit();
-                    bv.bits[bit] = Wire::from_lit(lit);
+                for bit in bv.bits.iter_mut().take(w) {
+                    *bit = Wire::from_lit(bb.fresh_lit());
                 }
                 bb.bv_var_bits.0.push(bv);
             }
@@ -1551,7 +1535,10 @@ impl<'a> BitBlaster<'a> {
             for &l in lits {
                 let mut dup = false;
                 for k in 0..count {
-                    let prev = self.clause_lits.0[idx(start + k)];
+                    let Some(&prev) = self.clause_lits.0.get(idx(start + k)) else {
+                        self.overflowed = true;
+                        return;
+                    };
                     if prev == l {
                         dup = true;
                         break;
@@ -1603,7 +1590,7 @@ impl<'a> BitBlaster<'a> {
             return Wire::from_lit(z);
         }
         let z = self.fresh_lit();
-        self.gates.insert(key, z);
+        self.overflowed |= self.gates.insert(key, z).is_none();
         self.emit_clause(&[z.not(), x]);
         self.emit_clause(&[z.not(), y]);
         self.emit_clause(&[z, x.not(), y.not()]);
@@ -1644,7 +1631,7 @@ impl<'a> BitBlaster<'a> {
             cached
         } else {
             let fresh = self.fresh_lit();
-            self.gates.insert(key, fresh);
+            self.overflowed |= self.gates.insert(key, fresh).is_none();
             self.emit_clause(&[fresh.not(), x, y]);
             self.emit_clause(&[fresh.not(), x.not(), y.not()]);
             self.emit_clause(&[fresh, x.not(), y]);
@@ -1686,7 +1673,7 @@ impl<'a> BitBlaster<'a> {
             return Wire::from_lit(cached);
         }
         let z = self.fresh_lit();
-        self.gates.insert(key, z);
+        self.overflowed |= self.gates.insert(key, z).is_none();
         self.emit_clause(&[nc.not(), nt.not(), z]);
         self.emit_clause(&[nc.not(), nt, z.not()]);
         self.emit_clause(&[nc, ne.not(), z]);
@@ -1731,28 +1718,28 @@ impl<'a> BitBlaster<'a> {
         if c == Wire::FALSE {
             return self.mk_and(a, b);
         }
-        let mut arr = [Lit(a.0), Lit(b.0), Lit(c.0)];
-        if arr[0].0 > arr[1].0 {
-            arr.swap(0, 1);
+        let (mut x, mut y, mut t) = (Lit(a.0), Lit(b.0), Lit(c.0));
+        if x.0 > y.0 {
+            core::mem::swap(&mut x, &mut y);
         }
-        if arr[1].0 > arr[2].0 {
-            arr.swap(1, 2);
+        if y.0 > t.0 {
+            core::mem::swap(&mut y, &mut t);
         }
-        if arr[0].0 > arr[1].0 {
-            arr.swap(0, 1);
+        if x.0 > y.0 {
+            core::mem::swap(&mut x, &mut y);
         }
-        let key = GateKey { tag: 4, a: arr[0].0, b: arr[1].0, c: arr[2].0 };
+        let key = GateKey { tag: 4, a: x.0, b: y.0, c: t.0 };
         if let Some(cached) = self.gates.get(key) {
             return Wire::from_lit(cached);
         }
         let z = self.fresh_lit();
-        self.gates.insert(key, z);
-        self.emit_clause(&[arr[0].not(), arr[1].not(), z]);
-        self.emit_clause(&[arr[0].not(), arr[2].not(), z]);
-        self.emit_clause(&[arr[1].not(), arr[2].not(), z]);
-        self.emit_clause(&[arr[0], arr[1], z.not()]);
-        self.emit_clause(&[arr[0], arr[2], z.not()]);
-        self.emit_clause(&[arr[1], arr[2], z.not()]);
+        self.overflowed |= self.gates.insert(key, z).is_none();
+        self.emit_clause(&[x.not(), y.not(), z]);
+        self.emit_clause(&[x.not(), t.not(), z]);
+        self.emit_clause(&[y.not(), t.not(), z]);
+        self.emit_clause(&[x, y, z.not()]);
+        self.emit_clause(&[x, t, z.not()]);
+        self.emit_clause(&[y, t, z.not()]);
         Wire::from_lit(z)
     }
 
@@ -1790,9 +1777,9 @@ impl<'a> BitBlaster<'a> {
         let mut out = BitVec::zero(a.width);
         let mut carry = cin_init;
         let w = usize::from(a.width);
-        for i in 0..w {
-            let (s, c) = self.mk_full_adder(a.bits[i], b.bits[i], carry);
-            out.bits[i] = s;
+        for (dst, (&x, &y)) in out.bits.iter_mut().zip(a.bits.iter().zip(&b.bits)).take(w) {
+            let (s, c) = self.mk_full_adder(x, y, carry);
+            *dst = s;
             carry = c;
         }
         (out, carry)
@@ -1801,8 +1788,8 @@ impl<'a> BitBlaster<'a> {
     fn bv_not(&self, a: BitVec) -> BitVec {
         let mut out = BitVec::zero(a.width);
         let w = usize::from(a.width);
-        for i in 0..w {
-            out.bits[i] = a.bits[i].not();
+        for (dst, &bit) in out.bits.iter_mut().zip(&a.bits).take(w) {
+            *dst = bit.not();
         }
         out
     }
@@ -1815,10 +1802,8 @@ impl<'a> BitBlaster<'a> {
     fn bv_shl_const(&self, a: BitVec, shift: usize) -> BitVec {
         let mut out = BitVec::zero(a.width);
         let w = usize::from(a.width);
-        if shift < w {
-            for j in shift..w {
-                out.bits[j] = a.bits[j - shift];
-            }
+        for (dst, &bit) in out.bits.iter_mut().take(w).skip(shift).zip(&a.bits) {
+            *dst = bit;
         }
         out
     }
@@ -1826,10 +1811,8 @@ impl<'a> BitBlaster<'a> {
     fn bv_lshr_const(&self, a: BitVec, shift: usize) -> BitVec {
         let mut out = BitVec::zero(a.width);
         let w = usize::from(a.width);
-        if shift < w {
-            for j in 0..(w - shift) {
-                out.bits[j] = a.bits[j + shift];
-            }
+        for (dst, &bit) in out.bits.iter_mut().zip(a.bits.iter().take(w).skip(shift)) {
+            *dst = bit;
         }
         out
     }
@@ -1837,9 +1820,10 @@ impl<'a> BitBlaster<'a> {
     fn bv_ashr_const(&self, a: BitVec, shift: usize) -> BitVec {
         let mut out = BitVec::zero(a.width);
         let w = usize::from(a.width);
-        let sign = a.bits[w - 1];
-        for j in 0..w {
-            out.bits[j] = if shift < w && j + shift < w { a.bits[j + shift] } else { sign };
+        let sign = a.bits.iter().take(w).last().copied().unwrap_or(Wire::FALSE);
+        let shifted = a.bits.iter().take(w).skip(shift).copied().chain(core::iter::repeat(sign));
+        for (dst, bit) in out.bits.iter_mut().take(w).zip(shifted) {
+            *dst = bit;
         }
         out
     }
@@ -1862,44 +1846,23 @@ impl<'a> BitBlaster<'a> {
         let w_const = BitVec::from_const(w_u64, a.width);
         let in_range = self.bv_ult(b, w_const);
         let ovf = in_range.not();
-        let sign = a.bits[w - 1];
+        let sign = a.bits.iter().take(w).last().copied().unwrap_or(Wire::FALSE);
         let mut cur = a;
-        for stage in 0..s_bits {
+        for (stage, &sel) in b.bits.iter().take(s_bits).enumerate() {
             let step = 1usize << stage;
-            let sel = b.bits[stage];
-            let mut next = BitVec::zero(a.width);
-            for j in 0..w {
-                let shifted = match op {
-                    Shift::Shl => {
-                        if j >= step {
-                            cur.bits[j - step]
-                        } else {
-                            Wire::FALSE
-                        }
-                    }
-                    Shift::LShr => {
-                        if j + step < w {
-                            cur.bits[j + step]
-                        } else {
-                            Wire::FALSE
-                        }
-                    }
-                    Shift::AShr => {
-                        if j + step < w {
-                            cur.bits[j + step]
-                        } else {
-                            sign
-                        }
-                    }
-                };
-                next.bits[j] = self.mk_ite(sel, shifted, cur.bits[j]);
+            let shifted = match op {
+                Shift::Shl => self.bv_shl_const(cur, step),
+                Shift::LShr => self.bv_lshr_const(cur, step),
+                Shift::AShr => self.bv_ashr_const(cur, step),
+            };
+            for (bit, &other) in cur.bits.iter_mut().zip(&shifted.bits).take(w) {
+                *bit = self.mk_ite(sel, other, *bit);
             }
-            cur = next;
         }
         let fill = if op == Shift::AShr { sign } else { Wire::FALSE };
         let mut out = BitVec::zero(a.width);
-        for j in 0..w {
-            out.bits[j] = self.mk_ite(ovf, fill, cur.bits[j]);
+        for (dst, &bit) in out.bits.iter_mut().zip(&cur.bits).take(w) {
+            *dst = self.mk_ite(ovf, fill, bit);
         }
         out
     }
@@ -1918,7 +1881,7 @@ impl<'a> BitBlaster<'a> {
         }
         let mut acc = BitVec::zero(a.width);
         let w = usize::from(a.width);
-        for i in 0..w {
+        for i in 0..w.min(a.bits.len()) {
             if ((masked >> i) & 1) != 0 {
                 let shifted = self.bv_shl_const(a, i);
                 let (sum, _) = self.bv_add(acc, shifted, Wire::FALSE);
@@ -1937,10 +1900,10 @@ impl<'a> BitBlaster<'a> {
         }
         let mut acc = BitVec::zero(a.width);
         let w = usize::from(a.width);
-        for i in 0..w {
+        for (i, &multiplier) in b.bits.iter().take(w).enumerate() {
             let mut partial = BitVec::zero(a.width);
-            for j in i..w {
-                partial.bits[j] = self.mk_and(a.bits[j - i], b.bits[i]);
+            for (dst, &bit) in partial.bits.iter_mut().take(w).skip(i).zip(&a.bits) {
+                *dst = self.mk_and(bit, multiplier);
             }
             let (sum, _) = self.bv_add(acc, partial, Wire::FALSE);
             acc = sum;
@@ -1950,8 +1913,7 @@ impl<'a> BitBlaster<'a> {
 
     fn bv_udiv_urem(&mut self, lhs: BvId, rhs: BvId, a: BitVec, b: BitVec) -> (BitVec, BitVec) {
         with alloc = self.alloc {
-            for i in 0..self.divrem_cache.0.len() {
-                let (cl, cr, cq, crem) = self.divrem_cache.0[i];
+            for &(cl, cr, cq, crem) in self.divrem_cache.0.as_slice() {
                 if cl == lhs && cr == rhs {
                     return (cq, crem);
                 }
@@ -1967,8 +1929,8 @@ impl<'a> BitBlaster<'a> {
                     let k = idx(masked.trailing_zeros());
                     let q = self.bv_lshr_const(a, k);
                     let mut r = BitVec::zero(a.width);
-                    for j in 0..k.min(w) {
-                        r.bits[j] = a.bits[j];
+                    for (dst, &bit) in r.bits.iter_mut().zip(&a.bits).take(k.min(w)) {
+                        *dst = bit;
                     }
                     (q, r)
                 } else {
@@ -1988,30 +1950,27 @@ impl<'a> BitBlaster<'a> {
         let mut rem = BitVec::zero(a.width);
         // Perform `w` restoring division steps using a (w + 1)-bit subtractor (`cand - b_ext`).
         let mut b_not_ext = [Wire::TRUE; 65];
-        for j in 0..w {
-            b_not_ext[j] = b.bits[j].not();
+        for (dst, &bit) in b_not_ext.iter_mut().zip(&b.bits).take(w) {
+            *dst = bit.not();
         }
-        for rev_i in 0..w {
-            let bit_idx = w - 1 - rev_i;
+        for (quotient, &dividend) in q.bits.iter_mut().zip(&a.bits).take(w).rev() {
             let mut cand = [Wire::FALSE; 65];
-            cand[0] = a.bits[bit_idx];
-            for j in 0..w {
-                cand[j + 1] = rem.bits[j];
+            cand[0] = dividend;
+            for (dst, &bit) in cand.iter_mut().skip(1).zip(&rem.bits).take(w) {
+                *dst = bit;
             }
             let mut diff = [Wire::FALSE; 65];
             let mut carry = Wire::TRUE;
-            for j in 0..=w {
-                let (s, c) = self.mk_full_adder(cand[j], b_not_ext[j], carry);
-                diff[j] = s;
+            for (dst, (&x, &y)) in diff.iter_mut().zip(cand.iter().zip(&b_not_ext)).take(w + 1) {
+                let (s, c) = self.mk_full_adder(x, y, carry);
+                *dst = s;
                 carry = c;
             }
             // `carry == TRUE` iff `cand >= zext(b, w + 1)`.
-            q.bits[bit_idx] = carry;
-            let mut next_rem = BitVec::zero(a.width);
-            for j in 0..w {
-                next_rem.bits[j] = self.mk_ite(carry, diff[j], cand[j]);
+            *quotient = carry;
+            for (dst, (&x, &y)) in rem.bits.iter_mut().zip(diff.iter().zip(&cand)).take(w) {
+                *dst = self.mk_ite(carry, x, y);
             }
-            rem = next_rem;
         }
 
         if !check_zero {
@@ -2019,70 +1978,69 @@ impl<'a> BitBlaster<'a> {
         }
         // Handle `b == 0` -> `UDiv(a, 0) = 0`, `URem(a, 0) = a`.
         let mut any_b = Wire::FALSE;
-        for j in 0..w {
-            any_b = self.mk_or(any_b, b.bits[j]);
+        for &bit in b.bits.iter().take(w) {
+            any_b = self.mk_or(any_b, bit);
         }
         let b_is_zero = any_b.not();
-        let mut q_final = BitVec::zero(a.width);
-        let mut r_final = BitVec::zero(a.width);
-        for j in 0..w {
-            q_final.bits[j] = self.mk_and(any_b, q.bits[j]);
-            r_final.bits[j] = self.mk_ite(b_is_zero, a.bits[j], rem.bits[j]);
+        for ((quotient, remainder), &bit) in q.bits.iter_mut().zip(&mut rem.bits).zip(&a.bits).take(w) {
+            *quotient = self.mk_and(any_b, *quotient);
+            *remainder = self.mk_ite(b_is_zero, bit, *remainder);
         }
-        (q_final, r_final)
+        (q, rem)
     }
 
     fn bv_eq(&mut self, a: BitVec, b: BitVec) -> Wire {
         let w = usize::from(a.width);
         let mut acc = [Wire::TRUE; 64];
-        for i in 0..w {
-            acc[i] = self.mk_xor(a.bits[i], b.bits[i]).not();
+        for (dst, (&x, &y)) in acc.iter_mut().zip(a.bits.iter().zip(&b.bits)).take(w) {
+            *dst = self.mk_xor(x, y).not();
         }
         // Balanced reduction tree keeps circuit depth O(log w).
         let mut count = w;
         while count > 1 {
-            let mut next = 0usize;
-            let mut i = 0usize;
-            while i + 1 < count {
-                acc[next] = self.mk_and(acc[i], acc[i + 1]);
-                next += 1;
-                i += 2;
+            let previous = acc;
+            let mut bits = previous.iter().take(count);
+            count = 0;
+            for dst in &mut acc {
+                let Some(&x) = bits.next() else { break };
+                *dst = match bits.next() {
+                    Some(&y) => self.mk_and(x, y),
+                    None => x,
+                };
+                count += 1;
             }
-            if i < count {
-                acc[next] = acc[i];
-                next += 1;
-            }
-            count = next;
         }
-        if w == 0 { Wire::TRUE } else { acc[0] }
+        acc[0]
     }
 
     fn bv_ult(&mut self, a: BitVec, b: BitVec) -> Wire {
         let w = usize::from(a.width);
         let mut borrow = Wire::FALSE;
-        for i in 0..w {
-            borrow = self.mk_maj(a.bits[i].not(), b.bits[i], borrow);
+        for (&x, &y) in a.bits.iter().zip(&b.bits).take(w) {
+            borrow = self.mk_maj(x.not(), y, borrow);
         }
         borrow
     }
 
     fn bv_slt(&mut self, mut a: BitVec, mut b: BitVec) -> Wire {
-        let msb = usize::from(a.width) - 1;
-        a.bits[msb] = a.bits[msb].not();
-        b.bits[msb] = b.bits[msb].not();
+        let w = usize::from(a.width);
+        if let Some((x, y)) = a.bits.iter_mut().zip(&mut b.bits).take(w).last() {
+            *x = x.not();
+            *y = y.not();
+        }
         self.bv_ult(a, b)
     }
 
-    fn blast_term(&mut self, b: &BvBuilder<'_>, id: BvId) -> BitVec {
-        if let Some(cached) = self.term_memo.0[idx(id.0)] {
-            return cached;
+    fn blast_term(&mut self, b: &BvBuilder<'_>, id: BvId) -> Option<BitVec> {
+        if let Some(cached) = *self.term_memo.0.get(idx(id.0))? {
+            return Some(cached);
         }
-        let res = match b.terms.0[idx(id.0)].0 {
-            BvTerm::Var { idx: v, .. } => self.bv_var_bits.0[idx(v)],
+        let res = match b.terms.0.get(idx(id.0))?.0 {
+            BvTerm::Var { idx: v, .. } => *self.bv_var_bits.0.get(idx(v))?,
             BvTerm::Const { val, width } => BitVec::from_const(val, width),
             BvTerm::BinOp { op, lhs, rhs, width } => {
-                let a = self.blast_term(b, lhs);
-                let rhs_bv = self.blast_term(b, rhs);
+                let a = self.blast_term(b, lhs)?;
+                let rhs_bv = self.blast_term(b, rhs)?;
                 match op {
                     BvBinOp::Add => {
                         let (sum, _) = self.bv_add(a, rhs_bv, Wire::FALSE);
@@ -2103,22 +2061,22 @@ impl<'a> BitBlaster<'a> {
                     }
                     BvBinOp::BitAnd => {
                         let mut out = BitVec::zero(width);
-                        for i in 0..usize::from(width) {
-                            out.bits[i] = self.mk_and(a.bits[i], rhs_bv.bits[i]);
+                        for (i, dst) in out.bits.iter_mut().take(usize::from(width)).enumerate() {
+                            *dst = self.mk_and(*a.bits.get(i)?, *rhs_bv.bits.get(i)?);
                         }
                         out
                     }
                     BvBinOp::BitOr => {
                         let mut out = BitVec::zero(width);
-                        for i in 0..usize::from(width) {
-                            out.bits[i] = self.mk_or(a.bits[i], rhs_bv.bits[i]);
+                        for (i, dst) in out.bits.iter_mut().take(usize::from(width)).enumerate() {
+                            *dst = self.mk_or(*a.bits.get(i)?, *rhs_bv.bits.get(i)?);
                         }
                         out
                     }
                     BvBinOp::BitXor => {
                         let mut out = BitVec::zero(width);
-                        for i in 0..usize::from(width) {
-                            out.bits[i] = self.mk_xor(a.bits[i], rhs_bv.bits[i]);
+                        for (i, dst) in out.bits.iter_mut().take(usize::from(width)).enumerate() {
+                            *dst = self.mk_xor(*a.bits.get(i)?, *rhs_bv.bits.get(i)?);
                         }
                         out
                     }
@@ -2128,7 +2086,7 @@ impl<'a> BitBlaster<'a> {
                 }
             }
             BvTerm::UnOp { op, inner, width } => {
-                let a = self.blast_term(b, inner);
+                let a = self.blast_term(b, inner)?;
                 match op {
                     BvUnOp::Not => self.bv_not(a),
                     BvUnOp::Neg => {
@@ -2139,85 +2097,75 @@ impl<'a> BitBlaster<'a> {
                 }
             }
             BvTerm::Ite { cond, then_v, else_v, width } => {
-                let c = self.blast_pred(b, cond);
-                let tv = self.blast_term(b, then_v);
-                let ev = self.blast_term(b, else_v);
+                let c = self.blast_pred(b, cond)?;
+                let tv = self.blast_term(b, then_v)?;
+                let ev = self.blast_term(b, else_v)?;
                 let mut out = BitVec::zero(width);
-                for i in 0..usize::from(width) {
-                    out.bits[i] = self.mk_ite(c, tv.bits[i], ev.bits[i]);
+                for (i, dst) in out.bits.iter_mut().take(usize::from(width)).enumerate() {
+                    *dst = self.mk_ite(c, *tv.bits.get(i)?, *ev.bits.get(i)?);
                 }
                 out
             }
-            BvTerm::ZExt { inner, to_width } => {
-                let a = self.blast_term(b, inner);
+            BvTerm::ZExt { inner, to_width } | BvTerm::Trunc { inner, to_width } => {
+                let a = self.blast_term(b, inner)?;
                 let mut out = BitVec::zero(to_width);
-                let copy_n = usize::from(a.width.min(to_width));
-                for i in 0..copy_n {
-                    out.bits[i] = a.bits[i];
+                let n = usize::from(a.width.min(to_width));
+                for (dst, src) in out.bits.iter_mut().zip(a.bits.iter()).take(n) {
+                    *dst = *src;
                 }
                 out
             }
             BvTerm::SExt { inner, to_width } => {
-                let a = self.blast_term(b, inner);
+                let a = self.blast_term(b, inner)?;
                 let mut out = BitVec::zero(to_width);
-                let in_w = usize::from(a.width);
-                let dst_w = usize::from(to_width);
-                let sign = a.bits[in_w - 1];
-                for i in 0..dst_w {
-                    out.bits[i] = if i < in_w { a.bits[i] } else { sign };
-                }
-                out
-            }
-            BvTerm::Trunc { inner, to_width } => {
-                let a = self.blast_term(b, inner);
-                let mut out = BitVec::zero(to_width);
-                let copy_n = usize::from(a.width.min(to_width));
-                for i in 0..copy_n {
-                    out.bits[i] = a.bits[i];
+                let src = a.bits.get(..usize::from(a.width))?;
+                let sign = *src.last()?;
+                for (i, dst) in out.bits.iter_mut().take(usize::from(to_width)).enumerate() {
+                    *dst = src.get(i).copied().unwrap_or(sign);
                 }
                 out
             }
         };
-        self.term_memo.0[idx(id.0)] = Some(res);
-        res
+        *self.term_memo.0.get_mut(idx(id.0))? = Some(res);
+        Some(res)
     }
 
-    fn blast_pred(&mut self, b: &BvBuilder<'_>, id: PredId) -> Wire {
-        if let Some(cached) = self.pred_memo.0[idx(id.0)] {
-            return cached;
+    fn blast_pred(&mut self, b: &BvBuilder<'_>, id: PredId) -> Option<Wire> {
+        if let Some(cached) = *self.pred_memo.0.get(idx(id.0))? {
+            return Some(cached);
         }
-        let res = match b.preds.0[idx(id.0)].0 {
-            BvPred::BoolVar(v) => self.bool_var_wires.0[idx(v)],
+        let res = match b.preds.0.get(idx(id.0))?.0 {
+            BvPred::BoolVar(v) => *self.bool_var_wires.0.get(idx(v))?,
             BvPred::Const(c) => Wire::from_bool(c),
-            BvPred::Not(p) => self.blast_pred(b, p).not(),
+            BvPred::Not(p) => self.blast_pred(b, p)?.not(),
             BvPred::And(a, rhs) => {
-                let wa = self.blast_pred(b, a);
-                let wb = self.blast_pred(b, rhs);
+                let wa = self.blast_pred(b, a)?;
+                let wb = self.blast_pred(b, rhs)?;
                 self.mk_and(wa, wb)
             }
             BvPred::Or(a, rhs) => {
-                let wa = self.blast_pred(b, a);
-                let wb = self.blast_pred(b, rhs);
+                let wa = self.blast_pred(b, a)?;
+                let wb = self.blast_pred(b, rhs)?;
                 self.mk_or(wa, wb)
             }
             BvPred::Xor(a, rhs) => {
-                let wa = self.blast_pred(b, a);
-                let wb = self.blast_pred(b, rhs);
+                let wa = self.blast_pred(b, a)?;
+                let wb = self.blast_pred(b, rhs)?;
                 self.mk_xor(wa, wb)
             }
             BvPred::Implies(a, rhs) => {
-                let wa = self.blast_pred(b, a);
-                let wb = self.blast_pred(b, rhs);
+                let wa = self.blast_pred(b, a)?;
+                let wb = self.blast_pred(b, rhs)?;
                 self.mk_or(wa.not(), wb)
             }
             BvPred::Iff(a, rhs) => {
-                let wa = self.blast_pred(b, a);
-                let wb = self.blast_pred(b, rhs);
+                let wa = self.blast_pred(b, a)?;
+                let wb = self.blast_pred(b, rhs)?;
                 self.mk_xor(wa, wb).not()
             }
             BvPred::Cmp { op, lhs, rhs } => {
-                let a = self.blast_term(b, lhs);
-                let rhs_bv = self.blast_term(b, rhs);
+                let a = self.blast_term(b, lhs)?;
+                let rhs_bv = self.blast_term(b, rhs)?;
                 match op {
                     BvCmp::Eq => self.bv_eq(a, rhs_bv),
                     BvCmp::Ne => self.bv_eq(a, rhs_bv).not(),
@@ -2232,11 +2180,11 @@ impl<'a> BitBlaster<'a> {
                 }
             }
         };
-        self.pred_memo.0[idx(id.0)] = Some(res);
-        res
+        *self.pred_memo.0.get_mut(idx(id.0))? = Some(res);
+        Some(res)
     }
 
-    fn write_dimacs(&self, mut push: impl FnMut(char)) {
+    fn write_dimacs(&self, mut push: impl FnMut(char)) -> Option<()> {
         let num_clauses = count32(self.clause_spans.0.len());
         for ch in "p cnf ".chars() {
             push(ch);
@@ -2246,7 +2194,7 @@ impl<'a> BitBlaster<'a> {
         push_u32(&mut push, num_clauses);
         push('\n');
         for &(start, len) in self.clause_spans.0.as_slice() {
-            let slice = &self.clause_lits.0.as_slice()[idx(start)..idx(start + len)];
+            let slice = self.clause_lits.0.get(idx(start)..idx(start.checked_add(len)?))?;
             for &lit in slice {
                 push_i32(&mut push, lit.to_dimacs());
                 push(' ');
@@ -2254,6 +2202,7 @@ impl<'a> BitBlaster<'a> {
             push('0');
             push('\n');
         }
+        Some(())
     }
 }
 
@@ -2285,7 +2234,7 @@ const NOT_IN_HEAP: u32 = u32::MAX;
 impl<'a> VarHeap<'a> {
     fn new_in(num_vars: u32, alloc: Alloc<'a>) -> Self {
         with alloc = alloc {
-            let n = idx(num_vars);
+            let n = idx(num_vars).min(4096);
             let mut heap = guard(Vec::with_capacity(n), alloc);
             let mut pos = guard(Vec::with_capacity(n), alloc);
             for v in 0..num_vars {
@@ -2296,81 +2245,83 @@ impl<'a> VarHeap<'a> {
         }
     }
 
-    #[inline]
-    fn in_heap(&self, v: u32) -> bool {
-        self.pos.0[idx(v)] != NOT_IN_HEAP
-    }
-
-    fn insert(&mut self, v: u32, act: &[f64]) using alloc: Alloc<'_> {
-        if self.in_heap(v) {
-            return;
+    fn insert(&mut self, v: u32, act: &[f64]) -> Option<()> using alloc: Alloc<'_> {
+        let pos = self.pos.0.get_mut(idx(v))?;
+        if *pos != NOT_IN_HEAP {
+            return Some(());
         }
-        let slot = count32(self.heap.0.len());
+        let slot = self.heap.0.len();
         self.heap.0.push(v);
-        self.pos.0[idx(v)] = slot;
-        self.sift_up(idx(slot), act);
+        *pos = count32(slot);
+        self.sift_up(slot, act)
     }
 
-    fn increase(&mut self, v: u32, act: &[f64]) {
-        let p = self.pos.0[idx(v)];
+    fn increase(&mut self, v: u32, act: &[f64]) -> Option<()> {
+        let p = *self.pos.0.get(idx(v))?;
         if p != NOT_IN_HEAP {
-            self.sift_up(idx(p), act);
+            self.sift_up(idx(p), act)?;
         }
+        Some(())
     }
 
     fn pop_max(&mut self, act: &[f64]) -> Option<u32> {
         let top = *self.heap.0.as_slice().first()?;
         let last = self.heap.0.pop()?;
-        self.pos.0[idx(top)] = NOT_IN_HEAP;
+        *self.pos.0.get_mut(idx(top))? = NOT_IN_HEAP;
         if !self.heap.0.is_empty() {
-            self.heap.0[0] = last;
-            self.pos.0[idx(last)] = 0;
-            self.sift_down(0, act);
+            *self.heap.0.get_mut(0)? = last;
+            *self.pos.0.get_mut(idx(last))? = 0;
+            self.sift_down(0, act)?;
         }
         Some(top)
     }
 
-    fn sift_up(&mut self, mut i: usize, act: &[f64]) {
-        let v = self.heap.0[i];
-        let v_act = act[idx(v)];
+    fn sift_up(&mut self, mut i: usize, act: &[f64]) -> Option<()> {
+        let v = *self.heap.0.get(i)?;
+        let v_act = *act.get(idx(v))?;
         while i > 0 {
             let parent = (i - 1) >> 1;
-            let pv = self.heap.0[parent];
-            if v_act <= act[idx(pv)] {
+            let pv = *self.heap.0.get(parent)?;
+            if v_act <= *act.get(idx(pv))? {
                 break;
             }
-            self.heap.0[i] = pv;
-            self.pos.0[idx(pv)] = count32(i);
+            *self.heap.0.get_mut(i)? = pv;
+            *self.pos.0.get_mut(idx(pv))? = count32(i);
             i = parent;
         }
-        self.heap.0[i] = v;
-        self.pos.0[idx(v)] = count32(i);
+        *self.heap.0.get_mut(i)? = v;
+        *self.pos.0.get_mut(idx(v))? = count32(i);
+        Some(())
     }
 
-    fn sift_down(&mut self, mut i: usize, act: &[f64]) {
-        let v = self.heap.0[i];
-        let v_act = act[idx(v)];
+    fn sift_down(&mut self, mut i: usize, act: &[f64]) -> Option<()> {
+        let v = *self.heap.0.get(i)?;
+        let v_act = *act.get(idx(v))?;
         let len = self.heap.0.len();
         loop {
-            let left = (i << 1) + 1;
+            let left = i.checked_mul(2)?.checked_add(1)?;
             if left >= len {
                 break;
             }
-            let right = left + 1;
+            let right = left.checked_add(1)?;
             let mut best = left;
-            if right < len && act[idx(self.heap.0[right])] > act[idx(self.heap.0[left])] {
-                best = right;
+            if let Some(&rv) = self.heap.0.get(right) {
+                let lv = *self.heap.0.get(left)?;
+                if *act.get(idx(rv))? > *act.get(idx(lv))? {
+                    best = right;
+                }
             }
-            let bv = self.heap.0[best];
-            if act[idx(bv)] <= v_act {
+            let bv = *self.heap.0.get(best)?;
+            if *act.get(idx(bv))? <= v_act {
                 break;
             }
-            self.heap.0[i] = bv;
-            self.pos.0[idx(bv)] = count32(i);
+            *self.heap.0.get_mut(i)? = bv;
+            *self.pos.0.get_mut(idx(bv))? = count32(i);
             i = best;
         }
-        self.heap.0[i] = v;
-        self.pos.0[idx(v)] = count32(i);
+        *self.heap.0.get_mut(i)? = v;
+        *self.pos.0.get_mut(idx(v))? = count32(i);
+        Some(())
     }
 }
 
@@ -2412,7 +2363,7 @@ struct CdclSolver<'a> {
     next_lrat_id: u32,
     lrat_text: Guarded<'a, String>,
     conflicts: u32,
-    init_conflict: Option<u32>,
+    init_conflict: Result<Option<u32>, &'static str>,
 }
 
 impl<'a> CdclSolver<'a> {
@@ -2423,29 +2374,31 @@ impl<'a> CdclSolver<'a> {
         alloc: Alloc<'a>,
     ) -> Self {
         with alloc = alloc {
-            let nv = idx(num_vars);
+            // Oversized inputs fail in load_clauses before any literal is read.
+            let capacity = if num_vars <= MAX_LRAT_VARS { num_vars } else { 0 };
+            let nv = idx(capacity);
             let num_lits = nv * 2;
-            let mut watches = guard(Vec::with_capacity(num_lits), alloc);
+            let mut watches = guard(Vec::with_capacity(num_lits.min(4096)), alloc);
             for _ in 0..num_lits {
                 watches.0.push(guard(Vec::new(), alloc));
             }
             let mut solver = Self {
                 alloc,
                 num_vars,
-                clause_lits: guard(Vec::with_capacity(orig_lits.len() * 2 + 64), alloc),
-                clauses: guard(Vec::with_capacity(orig_spans.len() + 256), alloc),
+                clause_lits: guard(Vec::with_capacity(orig_lits.len().min(4096)), alloc),
+                clauses: guard(Vec::with_capacity(orig_spans.len().min(4096)), alloc),
                 watches,
                 assigns: guard(Vec::from_elem(0i8, nv), alloc),
                 saved_phase: guard(Vec::from_elem(false, nv), alloc),
                 level: guard(Vec::from_elem(0u32, nv), alloc),
                 reason: guard(Vec::from_elem(None, nv), alloc),
-                trail: guard(Vec::with_capacity(nv), alloc),
+                trail: guard(Vec::with_capacity(nv.min(4096)), alloc),
                 trail_pos: guard(Vec::from_elem(0u32, nv), alloc),
                 trail_lim: guard(Vec::new(), alloc),
                 qhead: 0,
                 activity: guard(Vec::from_elem(0.0f64, nv), alloc),
                 var_inc: 1.0,
-                order: VarHeap::new_in(num_vars, alloc),
+                order: VarHeap::new_in(capacity, alloc),
                 seen: guard(Vec::from_elem(false, nv), alloc),
                 seen_vars: guard(Vec::new(), alloc),
                 min_status: guard(Vec::from_elem(0u8, nv), alloc),
@@ -2454,43 +2407,63 @@ impl<'a> CdclSolver<'a> {
                 elim_mark: guard(Vec::from_elem(false, nv), alloc),
                 elim_vars: guard(Vec::new(), alloc),
                 elim_work: guard(Vec::new(), alloc),
-                next_lrat_id: count32(orig_spans.len()) + 1,
+                next_lrat_id: 1,
                 lrat_text: guard(String::with_capacity(4096), alloc),
                 conflicts: 0,
-                init_conflict: None,
+                init_conflict: Ok(None),
             };
+            solver.init_conflict = solver.load_clauses(orig_lits, orig_spans)
+                .ok_or("invalid original clause, literal or solver limit");
+            solver
+        }
+    }
 
-            // Load all original clauses (1-based LRAT IDs) before running initial BCP.
-            for (i, &(start, len)) in orig_spans.iter().enumerate() {
-                let lrat_id = count32(i) + 1;
-                let slice = &orig_lits[idx(start)..idx(start + len)];
-                let c_start = count32(solver.clause_lits.0.len());
+    // All original clauses must have 1-based LRAT IDs before initial propagation.
+    fn load_clauses(&mut self, orig_lits: &[Lit], orig_spans: &[(u32, u32)]) -> Option<Option<u32>> {
+        if self.num_vars > MAX_LRAT_VARS || orig_spans.len() > idx(MAX_LRAT_CLAUSES) {
+            return None;
+        }
+        with alloc = self.alloc {
+            let mut conflict = None;
+            for &(start, len) in orig_spans {
+                let lrat_id = self.next_lrat_id;
+                self.next_lrat_id = lrat_id.checked_add(1)?;
+                let slice = orig_lits.get(idx(start)..idx(start.checked_add(len)?))?;
+                let c_start = count32(self.clause_lits.0.len());
+                c_start.checked_add(len)?;
                 for &lit in slice {
-                    solver.clause_lits.0.push(lit);
+                    if lit.var() >= self.num_vars {
+                        return None;
+                    }
+                    self.clause_lits.0.push(lit);
                 }
-                let c_idx = count32(solver.clauses.0.len());
-                solver.clauses.0.push(ClauseMeta { start: c_start, len, lrat_id });
-                if solver.init_conflict.is_some() {
+                let c_idx = count32(self.clauses.0.len());
+                self.clauses.0.push(ClauseMeta { start: c_start, len, lrat_id });
+                if conflict.is_some() {
                     continue;
                 }
-                if len == 0 {
-                    solver.init_conflict = Some(c_idx);
-                } else if len == 1 {
-                    let unit = slice[0];
-                    let v = solver.lit_val(unit);
-                    if v < 0 {
-                        solver.init_conflict = Some(c_idx);
-                    } else if v == 0 {
-                        solver.enqueue(unit, Some(c_idx));
+                match slice {
+                    &[] => conflict = Some(c_idx),
+                    &[unit] => {
+                        let v = self.lit_val(unit)?;
+                        if v < 0 {
+                            conflict = Some(c_idx);
+                        } else if v == 0 {
+                            self.enqueue(unit, Some(c_idx))?;
+                        }
                     }
-                } else {
-                    let l0 = slice[0];
-                    let l1 = slice[1];
-                    solver.watches.0[idx(l0.0)].0.push(Watch { clause: c_idx, blocker: l1 });
-                    solver.watches.0[idx(l1.0)].0.push(Watch { clause: c_idx, blocker: l0 });
+                    &[l0, l1, ..] => self.watch_pair(c_idx, l0, l1)?,
                 }
             }
-            solver
+            Some(conflict)
+        }
+    }
+
+    fn watch_pair(&mut self, clause: u32, a: Lit, b: Lit) -> Option<()> {
+        with alloc = self.alloc {
+            self.watches.0.get_mut(idx(a.0))?.0.push(Watch { clause, blocker: b });
+            self.watches.0.get_mut(idx(b.0))?.0.push(Watch { clause, blocker: a });
+            Some(())
         }
     }
 
@@ -2500,21 +2473,23 @@ impl<'a> CdclSolver<'a> {
     }
 
     #[inline]
-    fn lit_val(&self, lit: Lit) -> i8 {
-        let v = self.assigns.0[idx(lit.var())];
-        if lit.is_neg() { -v } else { v }
+    fn lit_val(&self, lit: Lit) -> Option<i8> {
+        let v = *self.assigns.0.get(idx(lit.var()))?;
+        Some(if lit.is_neg() { -v } else { v })
     }
 
     #[inline]
-    fn enqueue(&mut self, lit: Lit, reason: Option<u32>) {
+    fn enqueue(&mut self, lit: Lit, reason: Option<u32>) -> Option<()> {
         with alloc = self.alloc {
             let var = lit.var();
             let pos = count32(self.trail.0.len());
-            self.assigns.0[idx(var)] = if lit.is_neg() { -1 } else { 1 };
-            self.level.0[idx(var)] = self.decision_level();
-            self.reason.0[idx(var)] = reason;
-            self.trail_pos.0[idx(var)] = pos;
+            let level = self.decision_level();
+            *self.assigns.0.get_mut(idx(var))? = if lit.is_neg() { -1 } else { 1 };
+            *self.level.0.get_mut(idx(var))? = level;
+            *self.reason.0.get_mut(idx(var))? = reason;
+            *self.trail_pos.0.get_mut(idx(var))? = pos;
             self.trail.0.push(lit);
+            Some(())
         }
     }
 
@@ -2526,12 +2501,12 @@ impl<'a> CdclSolver<'a> {
         while self.trail.0.len() > cut {
             let lit = self.trail.0.pop()?;
             let var = lit.var();
-            self.saved_phase.0[idx(var)] = !lit.is_neg();
-            self.assigns.0[idx(var)] = 0;
-            self.reason.0[idx(var)] = None;
+            *self.saved_phase.0.get_mut(idx(var))? = !lit.is_neg();
+            *self.assigns.0.get_mut(idx(var))? = 0;
+            *self.reason.0.get_mut(idx(var))? = None;
             let act = self.activity.0.as_slice();
             with alloc = self.alloc {
-                self.order.insert(var, act);
+                self.order.insert(var, act)?;
             }
         }
         self.qhead = cut;
@@ -2539,61 +2514,64 @@ impl<'a> CdclSolver<'a> {
         Some(())
     }
 
-    fn bump_var_activity(&mut self, v: u32) {
+    fn bump_var_activity(&mut self, v: u32) -> Option<()> {
         let vi = idx(v);
-        self.activity.0[vi] += self.var_inc;
-        if self.activity.0[vi] > 1e100 {
+        *self.activity.0.get_mut(vi)? += self.var_inc;
+        if *self.activity.0.get(vi)? > 1e100 {
             for a in self.activity.0.as_mut_slice() {
                 *a *= 1e-100;
             }
             self.var_inc *= 1e-100;
         }
         let act = self.activity.0.as_slice();
-        self.order.increase(v, act);
+        self.order.increase(v, act)
     }
 
     fn decay_var_activity(&mut self) {
         self.var_inc *= 1.0 / 0.95;
     }
 
-    fn propagate(&mut self) -> Option<u32> {
+    fn propagate(&mut self) -> Option<Option<u32>> {
         with alloc = self.alloc {
             while self.qhead < self.trail.0.len() {
-                let p = self.trail.0[self.qhead];
+                let p = *self.trail.0.get(self.qhead)?;
                 self.qhead += 1;
                 let false_lit = p.not();
                 let false_idx = idx(false_lit.0);
-                let mut ws = core::mem::replace(&mut self.watches.0[false_idx], guard(Vec::new(), self.alloc));
+                let mut ws = core::mem::replace(self.watches.0.get_mut(false_idx)?, guard(Vec::new(), self.alloc));
                 let mut i = 0usize;
                 let mut j = 0usize;
                 let mut conflict: Option<u32> = None;
 
                 while i < ws.0.len() {
-                    let w = ws.0[i];
+                    let w = *ws.0.get(i)?;
                     i += 1;
-                    if self.lit_val(w.blocker) > 0 {
-                        ws.0[j] = w;
+                    if self.lit_val(w.blocker)? > 0 {
+                        *ws.0.get_mut(j)? = w;
                         j += 1;
                         continue;
                     }
-                    let meta = self.clauses.0[idx(w.clause)];
+                    let meta = *self.clauses.0.get(idx(w.clause))?;
                     let start = idx(meta.start);
                     let len = idx(meta.len);
-                    if self.clause_lits.0[start] == false_lit {
+                    if len < 2 || start.checked_add(len)? > self.clause_lits.0.len() {
+                        return None;
+                    }
+                    if *self.clause_lits.0.get(start)? == false_lit {
                         self.clause_lits.0.swap(start, start + 1);
                     }
-                    let first = self.clause_lits.0[start];
-                    if self.lit_val(first) > 0 {
-                        ws.0[j] = Watch { clause: w.clause, blocker: first };
+                    let first = *self.clause_lits.0.get(start)?;
+                    if self.lit_val(first)? > 0 {
+                        *ws.0.get_mut(j)? = Watch { clause: w.clause, blocker: first };
                         j += 1;
                         continue;
                     }
                     let mut moved = false;
                     for k in 2..len {
-                        let cand = self.clause_lits.0[start + k];
-                        if self.lit_val(cand) >= 0 {
+                        let cand = *self.clause_lits.0.get(start + k)?;
+                        if self.lit_val(cand)? >= 0 {
                             self.clause_lits.0.swap(start + 1, start + k);
-                            self.watches.0[idx(cand.0)].0.push(Watch { clause: w.clause, blocker: first });
+                            self.watches.0.get_mut(idx(cand.0))?.0.push(Watch { clause: w.clause, blocker: first });
                             moved = true;
                             break;
                         }
@@ -2601,80 +2579,80 @@ impl<'a> CdclSolver<'a> {
                     if moved {
                         continue;
                     }
-                    ws.0[j] = Watch { clause: w.clause, blocker: first };
+                    *ws.0.get_mut(j)? = Watch { clause: w.clause, blocker: first };
                     j += 1;
-                    if self.lit_val(first) < 0 {
+                    if self.lit_val(first)? < 0 {
                         conflict = Some(w.clause);
                         self.qhead = self.trail.0.len();
                         while i < ws.0.len() {
-                            ws.0[j] = ws.0[i];
+                            *ws.0.get_mut(j)? = *ws.0.get(i)?;
                             i += 1;
                             j += 1;
                         }
                         break;
                     }
-                    self.enqueue(first, Some(w.clause));
+                    self.enqueue(first, Some(w.clause))?;
                 }
                 ws.0.truncate(j);
-                self.watches.0[false_idx] = ws;
+                *self.watches.0.get_mut(false_idx)? = ws;
                 if conflict.is_some() {
-                    return conflict;
+                    return Some(conflict);
                 }
             }
-            None
+            Some(None)
         }
     }
 
-    fn lit_redundant(&mut self, root: u32) -> bool {
+    fn lit_redundant(&mut self, root: u32) -> Option<bool> {
         with alloc = self.alloc {
-            if self.reason.0[idx(root)].is_none() {
-                return false;
+            if self.reason.0.get(idx(root))?.is_none() {
+                return Some(false);
             }
             let mut stack = guard(Vec::new(), self.alloc);
             let mut added = guard(Vec::new(), self.alloc);
             stack.0.push(root);
             while let Some(cur) = stack.0.pop() {
-                let Some(c_idx) = self.reason.0[idx(cur)] else {
+                let Some(c_idx) = *self.reason.0.get(idx(cur))? else {
                     for &u in added.0.as_slice() {
-                        self.min_status.0[idx(u)] = 0;
+                        *self.min_status.0.get_mut(idx(u))? = 0;
                     }
-                    self.min_status.0[idx(root)] = 2;
+                    *self.min_status.0.get_mut(idx(root))? = 2;
                     self.min_touched.0.push(root);
-                    return false;
+                    return Some(false);
                 };
-                let meta = self.clauses.0[idx(c_idx)];
+                let meta = *self.clauses.0.get(idx(c_idx))?;
                 let start = idx(meta.start);
-                let end = start + idx(meta.len);
+                let end = start.checked_add(idx(meta.len))?;
                 for pos in start..end {
-                    let q = self.clause_lits.0[pos];
+                    let q = *self.clause_lits.0.get(pos)?;
                     let u = q.var();
-                    if u == cur || self.level.0[idx(u)] == 0 || self.seen.0[idx(u)] {
+                    if u == cur || *self.level.0.get(idx(u))? == 0 || *self.seen.0.get(idx(u))? {
                         continue;
                     }
-                    let st = self.min_status.0[idx(u)];
+                    let st = *self.min_status.0.get(idx(u))?;
                     if st == 1 || st == 3 {
                         continue;
                     }
-                    if st == 2 || self.reason.0[idx(u)].is_none() {
+                    if st == 2 || self.reason.0.get(idx(u))?.is_none() {
                         for &a in added.0.as_slice() {
-                            self.min_status.0[idx(a)] = 0;
+                            *self.min_status.0.get_mut(idx(a))? = 0;
                         }
-                        self.min_status.0[idx(root)] = 2;
+                        *self.min_status.0.get_mut(idx(root))? = 2;
                         self.min_touched.0.push(root);
-                        return false;
+                        return Some(false);
                     }
-                    self.min_status.0[idx(u)] = 3;
+                    *self.min_status.0.get_mut(idx(u))? = 3;
                     added.0.push(u);
                     stack.0.push(u);
                 }
             }
             for &u in added.0.as_slice() {
-                self.min_status.0[idx(u)] = 1;
+                *self.min_status.0.get_mut(idx(u))? = 1;
                 self.min_touched.0.push(u);
             }
-            self.min_status.0[idx(root)] = 1;
+            *self.min_status.0.get_mut(idx(root))? = 1;
             self.min_touched.0.push(root);
-            true
+            Some(true)
         }
     }
 
@@ -2684,38 +2662,38 @@ impl<'a> CdclSolver<'a> {
             // Collect transitive closure over `reason[v]` for all non-kept variables reachable from
             // `c_conf` and `initial_elim`, then sort ascending by `trail_pos[v]`.
             for &lit in learned {
-                self.kept_mark.0[idx(lit.var())] = true;
+                *self.kept_mark.0.get_mut(idx(lit.var()))? = true;
             }
             self.elim_vars.0.clear();
             self.elim_work.0.clear();
 
-            let conf_meta = self.clauses.0[idx(c_conf)];
+            let conf_meta = *self.clauses.0.get(idx(c_conf))?;
             let conf_start = idx(conf_meta.start);
-            let conf_end = conf_start + idx(conf_meta.len);
+            let conf_end = conf_start.checked_add(idx(conf_meta.len))?;
             for pos in conf_start..conf_end {
-                let u = self.clause_lits.0[pos].var();
-                if !self.kept_mark.0[idx(u)] && !self.elim_mark.0[idx(u)] {
-                    self.elim_mark.0[idx(u)] = true;
+                let u = self.clause_lits.0.get(pos)?.var();
+                if !*self.kept_mark.0.get(idx(u))? && !*self.elim_mark.0.get(idx(u))? {
+                    *self.elim_mark.0.get_mut(idx(u))? = true;
                     self.elim_vars.0.push(u);
                     self.elim_work.0.push(u);
                 }
             }
             for &v in initial_elim {
-                if !self.kept_mark.0[idx(v)] && !self.elim_mark.0[idx(v)] {
-                    self.elim_mark.0[idx(v)] = true;
+                if !*self.kept_mark.0.get(idx(v))? && !*self.elim_mark.0.get(idx(v))? {
+                    *self.elim_mark.0.get_mut(idx(v))? = true;
                     self.elim_vars.0.push(v);
                     self.elim_work.0.push(v);
                 }
             }
             while let Some(v) = self.elim_work.0.pop() {
-                let c_idx = self.reason.0[idx(v)]?;
-                let meta = self.clauses.0[idx(c_idx)];
+                let c_idx = (*self.reason.0.get(idx(v))?)?;
+                let meta = *self.clauses.0.get(idx(c_idx))?;
                 let start = idx(meta.start);
-                let end = start + idx(meta.len);
+                let end = start.checked_add(idx(meta.len))?;
                 for pos in start..end {
-                    let u = self.clause_lits.0[pos].var();
-                    if u != v && !self.kept_mark.0[idx(u)] && !self.elim_mark.0[idx(u)] {
-                        self.elim_mark.0[idx(u)] = true;
+                    let u = self.clause_lits.0.get(pos)?.var();
+                    if u != v && !*self.kept_mark.0.get(idx(u))? && !*self.elim_mark.0.get(idx(u))? {
+                        *self.elim_mark.0.get_mut(idx(u))? = true;
                         self.elim_vars.0.push(u);
                         self.elim_work.0.push(u);
                     }
@@ -2725,7 +2703,10 @@ impl<'a> CdclSolver<'a> {
             // Sort eliminated variables by ascending trail position so every reason clause is
             // strictly unit when verified in order by the TCB LRAT checker.
             let tpos = self.trail_pos.0.as_slice();
-            self.elim_vars.0.as_mut_slice().sort_unstable_by_key(|&v| tpos[idx(v)]);
+            if self.elim_vars.0.iter().any(|&v| idx(v) >= tpos.len()) {
+                return None;
+            }
+            self.elim_vars.0.as_mut_slice().sort_unstable_by_key(|&v| tpos.get(idx(v)).copied());
 
             let lrat_id = self.next_lrat_id;
             if lrat_id > MAX_LRAT_MAX_ID {
@@ -2740,20 +2721,20 @@ impl<'a> CdclSolver<'a> {
             }
             self.lrat_text.0.push_str("0 ");
             for &v in self.elim_vars.0.as_slice() {
-                let rc = self.reason.0[idx(v)]?;
-                let rid = self.clauses.0[idx(rc)].lrat_id;
+                let rc = (*self.reason.0.get(idx(v))?)?;
+                let rid = self.clauses.0.get(idx(rc))?.lrat_id;
                 push_u32(|ch| self.lrat_text.0.push(ch), rid);
                 self.lrat_text.0.push(' ');
             }
-            let conf_lrat = self.clauses.0[idx(c_conf)].lrat_id;
+            let conf_lrat = self.clauses.0.get(idx(c_conf))?.lrat_id;
             push_u32(|ch| self.lrat_text.0.push(ch), conf_lrat);
             self.lrat_text.0.push_str(" 0\n");
 
             for &lit in learned {
-                self.kept_mark.0[idx(lit.var())] = false;
+                *self.kept_mark.0.get_mut(idx(lit.var()))? = false;
             }
             for &v in self.elim_vars.0.as_slice() {
-                self.elim_mark.0[idx(v)] = false;
+                *self.elim_mark.0.get_mut(idx(v))? = false;
             }
             Some(lrat_id)
         }
@@ -2772,17 +2753,17 @@ impl<'a> CdclSolver<'a> {
             let mut trail_idx = self.trail.0.len();
 
             loop {
-                let meta = self.clauses.0[idx(cur_clause)];
+                let meta = *self.clauses.0.get(idx(cur_clause))?;
                 let start = idx(meta.start);
-                let end = start + idx(meta.len);
+                let end = start.checked_add(idx(meta.len))?;
                 for pos in start..end {
-                    let q = self.clause_lits.0[pos];
+                    let q = *self.clause_lits.0.get(pos)?;
                     let v = q.var();
-                    if !self.seen.0[idx(v)] {
-                        self.seen.0[idx(v)] = true;
+                    if !*self.seen.0.get(idx(v))? {
+                        *self.seen.0.get_mut(idx(v))? = true;
                         self.seen_vars.0.push(v);
-                        self.bump_var_activity(v);
-                        let lv = self.level.0[idx(v)];
+                        self.bump_var_activity(v)?;
+                        let lv = *self.level.0.get(idx(v))?;
                         if lv == cur_level {
                             path_c += 1;
                         } else if lv > 0 {
@@ -2795,40 +2776,40 @@ impl<'a> CdclSolver<'a> {
                 let pivot = loop {
                     trail_idx = trail_idx.checked_sub(1)?;
                     let tlit = *self.trail.0.get(trail_idx)?;
-                    if self.seen.0[idx(tlit.var())] {
+                    if *self.seen.0.get(idx(tlit.var()))? {
                         break tlit;
                     }
                 };
                 path_c = path_c.checked_sub(1)?;
                 if path_c == 0 {
-                    learned.0[0] = pivot.not();
+                    *learned.0.get_mut(0)? = pivot.not();
                     break;
                 }
                 let pv = pivot.var();
                 resolved_vars.0.push(pv);
-                cur_clause = self.reason.0[idx(pv)]?;
+                cur_clause = (*self.reason.0.get(idx(pv))?)?;
             }
 
             // Iterative recursive clause minimization (1-UIP self-subsumption).
             self.min_touched.0.clear();
             let mut write_idx = 1usize;
             for read_idx in 1..learned.0.len() {
-                let lit = learned.0[read_idx];
+                let lit = *learned.0.get(read_idx)?;
                 let v = lit.var();
-                if self.lit_redundant(v) {
+                if self.lit_redundant(v)? {
                     resolved_vars.0.push(v);
                 } else {
-                    learned.0[write_idx] = lit;
+                    *learned.0.get_mut(write_idx)? = lit;
                     write_idx += 1;
                 }
             }
             learned.0.truncate(write_idx);
 
             for &u in self.min_touched.0.as_slice() {
-                self.min_status.0[idx(u)] = 0;
+                *self.min_status.0.get_mut(idx(u))? = 0;
             }
             for &v in self.seen_vars.0.as_slice() {
-                self.seen.0[idx(v)] = false;
+                *self.seen.0.get_mut(idx(v))? = false;
             }
             self.decay_var_activity();
 
@@ -2837,9 +2818,9 @@ impl<'a> CdclSolver<'a> {
                 0
             } else {
                 let mut max_i = 1usize;
-                let mut max_lv = self.level.0[idx(learned.0[1].var())];
-                for i in 2..learned.0.len() {
-                    let lv = self.level.0[idx(learned.0[i].var())];
+                let mut max_lv = *self.level.0.get(idx(learned.0.get(1)?.var()))?;
+                for (i, lit) in learned.0.iter().enumerate().skip(2) {
+                    let lv = *self.level.0.get(idx(lit.var()))?;
                     if lv > max_lv {
                         max_lv = lv;
                         max_i = i;
@@ -2854,21 +2835,23 @@ impl<'a> CdclSolver<'a> {
         }
     }
 
-    fn pick_branch_var(&mut self) -> Option<u32> {
-        loop {
-            let act = self.activity.0.as_slice();
-            let Some(v) = self.order.pop_max(act) else {
-                return None;
-            };
-            if self.assigns.0[idx(v)] == 0 {
-                return Some(v);
+    fn pick_branch_var(&mut self) -> Option<Option<u32>> {
+        while !self.order.heap.0.is_empty() {
+            let v = self.order.pop_max(self.activity.0.as_slice())?;
+            if *self.assigns.0.get(idx(v))? == 0 {
+                return Some(Some(v));
             }
         }
+        Some(None)
     }
 
     fn solve(mut self, max_conflicts: u32) -> SolveOutcome<'a> {
         with alloc = self.alloc {
-            if let Some(conf) = self.init_conflict {
+            let initial = match self.init_conflict {
+                Ok(conflict) => conflict,
+                Err(reason) => return SolveOutcome::Invalid(reason),
+            };
+            if let Some(conf) = initial {
                 if self.emit_lrat_step(&[], conf, &[]).is_none() {
                     return SolveOutcome::Invalid("invalid initial LRAT conflict");
                 }
@@ -2883,7 +2866,10 @@ impl<'a> CdclSolver<'a> {
             let mut conflicts_since_restart: u32 = 0;
 
             loop {
-                if let Some(conf) = self.propagate() {
+                let Some(propagated) = self.propagate() else {
+                    return SolveOutcome::Invalid("invalid watch, clause or literal during propagation");
+                };
+                if let Some(conf) = propagated {
                     if self.decision_level() == 0 {
                         if self.emit_lrat_step(&[], conf, &[]).is_none() {
                             return SolveOutcome::Invalid("invalid root LRAT conflict");
@@ -2916,13 +2902,17 @@ impl<'a> CdclSolver<'a> {
                     }
                     let c_idx = count32(self.clauses.0.len());
                     self.clauses.0.push(ClauseMeta { start: c_start, len: c_len, lrat_id });
-                    if c_len >= 2 {
-                        let l0 = learned.0[0];
-                        let l1 = learned.0[1];
-                        self.watches.0[idx(l0.0)].0.push(Watch { clause: c_idx, blocker: l1 });
-                        self.watches.0[idx(l1.0)].0.push(Watch { clause: c_idx, blocker: l0 });
+                    let Some(&first) = learned.0.first() else {
+                        return SolveOutcome::Invalid("empty learned clause");
+                    };
+                    if let Some(&second) = learned.0.get(1) {
+                        if self.watch_pair(c_idx, first, second).is_none() {
+                            return SolveOutcome::Invalid("invalid learned clause watches");
+                        }
                     }
-                    self.enqueue(learned.0[0], Some(c_idx));
+                    if self.enqueue(first, Some(c_idx)).is_none() {
+                        return SolveOutcome::Invalid("invalid learned unit");
+                    }
                 } else {
                     if conflicts_since_restart >= restart_limit {
                         if self.backtrack(0).is_none() {
@@ -2934,20 +2924,29 @@ impl<'a> CdclSolver<'a> {
                         continue;
                     }
                     match self.pick_branch_var() {
-                        Some(v) => {
+                        Some(Some(v)) => {
                             let trail_len = count32(self.trail.0.len());
                             self.trail_lim.0.push(trail_len);
-                            let lit = if self.saved_phase.0[idx(v)] {
+                            let Some(&phase) = self.saved_phase.0.get(idx(v)) else {
+                                return SolveOutcome::Invalid("invalid branch variable");
+                            };
+                            let lit = if phase {
                                 Lit::pos(v)
                             } else {
                                 Lit::neg(v)
                             };
-                            self.enqueue(lit, None);
+                            if self.enqueue(lit, None).is_none() {
+                                return SolveOutcome::Invalid("invalid branch literal");
+                            }
                         }
-                        None => {
-                            let mut model = guard(Vec::with_capacity(idx(self.num_vars)), self.alloc);
-                            for v in 0..idx(self.num_vars) {
-                                model.0.push(self.assigns.0[v] > 0);
+                        None => return SolveOutcome::Invalid("invalid branch heap"),
+                        Some(None) => {
+                            let mut model = guard(Vec::with_capacity(self.assigns.0.len().min(4096)), self.alloc);
+                            for &value in self.assigns.0.as_slice() {
+                                if value == 0 {
+                                    return SolveOutcome::Invalid("incomplete SAT model");
+                                }
+                                model.0.push(value > 0);
                             }
                             return SolveOutcome::Sat(model);
                         }
@@ -2959,8 +2958,9 @@ impl<'a> CdclSolver<'a> {
 }
 
 /// Classic Luby restart sequence (`1, 1, 2, 1, 1, 2, 4, 1, 1, 2, 1, 1, 2, 4, 8, ...`).
-fn luby(mut i: u32) -> u32 {
-    let mut size: u32 = 1;
+fn luby(index: u32) -> u32 {
+    let mut i = u64::from(index);
+    let mut size: u64 = 1;
     let mut seq: u32 = 0;
     while size < i + 1 {
         seq += 1;
@@ -3047,10 +3047,14 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
 
         let mut blaster = BitBlaster::new_in(b, opts.max_vars, alloc);
         for &assume in b.assumes.0.as_slice() {
-            let w = blaster.blast_pred(b, assume);
+            let Some(w) = blaster.blast_pred(b, assume) else {
+                return BvVerdict::Refused { reason: Guarded::from_str("invalid bit-blaster reference") };
+            };
             blaster.assert_true(w);
         }
-        let goal_wire = blaster.blast_pred(b, goal);
+        let Some(goal_wire) = blaster.blast_pred(b, goal) else {
+            return BvVerdict::Refused { reason: Guarded::from_str("invalid bit-blaster goal reference") };
+        };
         blaster.assert_true(goal_wire.not());
 
         if blaster.overflowed {
@@ -3097,8 +3101,11 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
                     }
                 };
                 // Emit directly into the certificate only when a proof is available.
-                let mut cnf_text = guard(String::with_capacity(blaster.clause_lits.0.len() * 6 + 32), alloc);
-                blaster.write_dimacs(|ch| cnf_text.0.push(ch));
+                let cap = blaster.clause_lits.0.len().min(4096) * 6 + 32;
+                let mut cnf_text = guard(String::with_capacity(cap), alloc);
+                if blaster.write_dimacs(|ch| cnf_text.0.push(ch)).is_none() {
+                    return BvVerdict::Refused { reason: Guarded::from_str("invalid DIMACS clause span") };
+                }
                 // Neither the solver nor the backward trimmer is trusted.
                 let num_proof_steps = match verify_lrat_text(cnf_text.as_str(), lrat_text.as_str()) {
                     Ok(steps) if steps == trim_stats.trimmed_steps => steps,
@@ -3129,14 +3136,15 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
                 })
             }
             SolveOutcome::Sat(model) => {
-                let mut bv_env = guard(Vec::with_capacity(b.bv_var_widths.0.len()), alloc);
-                let mut bv_values = guard(Vec::with_capacity(b.bv_var_widths.0.len()), alloc);
-                for i in 0..b.bv_var_widths.0.len() {
-                    let width = b.bv_var_widths.0[i];
-                    let bv = blaster.bv_var_bits.0[i];
+                let mut bv_env = guard(Vec::with_capacity(b.bv_var_widths.0.len().min(4096)), alloc);
+                let mut bv_values = guard(Vec::with_capacity(b.bv_var_widths.0.len().min(4096)), alloc);
+                for (i, &width) in b.bv_var_widths.0.iter().enumerate() {
+                    let Some(bv) = blaster.bv_var_bits.0.get(i) else {
+                        return BvVerdict::Refused { reason: Guarded::from_str("missing bitvector wires") };
+                    };
                     let mut val = 0u64;
-                    for bit in 0..usize::from(width) {
-                        let Some(is_true) = bv.bits[bit].model_value(model.0.as_slice()) else {
+                    for (bit, wire) in bv.bits.iter().take(usize::from(width)).enumerate() {
+                        let Some(is_true) = wire.model_value(model.0.as_slice()) else {
                             return BvVerdict::Refused { reason: Guarded::from_str("missing model bit") };
                         };
                         if is_true {
@@ -3144,18 +3152,28 @@ pub fn prove_bv<'a>(b: &BvBuilder<'a>, opts: BvOpts, alloc: Alloc<'a>) -> BvVerd
                         }
                     }
                     bv_env.0.push(val);
-                    let name = Guarded::from_str(&b.names.0.as_str()[b.bv_var_names.0[i].clone()]);
+                    let Some(name) = b.bv_var_names.0.get(i)
+                        .and_then(|range| b.names.0.as_str().get(range.clone()))
+                    else {
+                        return BvVerdict::Refused { reason: Guarded::from_str("invalid bitvector name") };
+                    };
+                    let name = Guarded::from_str(name);
                     bv_values.0.push((name, width, val));
                 }
-                let mut bool_env = guard(Vec::with_capacity(b.bool_var_names.0.len()), alloc);
-                let mut bool_values = guard(Vec::with_capacity(b.bool_var_names.0.len()), alloc);
-                for i in 0..b.bool_var_names.0.len() {
-                    let w = blaster.bool_var_wires.0[i];
+                let mut bool_env = guard(Vec::with_capacity(b.bool_var_names.0.len().min(4096)), alloc);
+                let mut bool_values = guard(Vec::with_capacity(b.bool_var_names.0.len().min(4096)), alloc);
+                for (i, range) in b.bool_var_names.0.iter().enumerate() {
+                    let Some(w) = blaster.bool_var_wires.0.get(i) else {
+                        return BvVerdict::Refused { reason: Guarded::from_str("missing boolean wire") };
+                    };
                     let Some(val) = w.model_value(model.0.as_slice()) else {
                         return BvVerdict::Refused { reason: Guarded::from_str("missing boolean model value") };
                     };
                     bool_env.0.push(val);
-                    let name = Guarded::from_str(&b.names.0.as_str()[b.bool_var_names.0[i].clone()]);
+                    let Some(name) = b.names.0.as_str().get(range.clone()) else {
+                        return BvVerdict::Refused { reason: Guarded::from_str("invalid boolean name") };
+                    };
+                    let name = Guarded::from_str(name);
                     bool_values.0.push((name, val));
                 }
                 // Self-check the counterexample against the exact concrete evaluator.

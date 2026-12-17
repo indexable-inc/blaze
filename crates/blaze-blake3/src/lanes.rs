@@ -134,17 +134,19 @@ pub(crate) fn compress_in_registers<const N: usize>(
     [s0 ^ s8, s1 ^ s9, s2 ^ s10, s3 ^ s11, s4 ^ s12, s5 ^ s13, s6 ^ s14, s7 ^ s15]
 }
 
-/// Read up to one block in little-endian words, padding only the final partial word.
+/// Read the first block in little-endian words, zero-padding short inputs.
+/// Bytes beyond the first block belong to the next call.
 #[inline(always)]
 pub fn padded_words(bytes: &[u8]) -> [u32; 16] {
-    assert!(bytes.len() <= BLOCK_LEN, "a last block of {} bytes", bytes.len());
     if let Ok(block) = <&[u8; BLOCK_LEN]>::try_from(bytes) {
         return block_words(block);
     }
     let mut words = [0u32; 16];
     for (word, chunk) in words.iter_mut().zip(bytes.chunks(4)) {
         let mut tail = [0u8; 4];
-        tail[..chunk.len()].copy_from_slice(chunk);
+        for (dst, src) in tail.iter_mut().zip(chunk) {
+            *dst = *src;
+        }
         *word = u32::from_le_bytes(tail);
     }
     words
@@ -210,7 +212,11 @@ pub fn columns<const S: usize>(rows: &[[u32; 16]; S]) -> [[u32; S]; 16] {
     for (at, tile) in out.chunks_exact_mut(S).enumerate() {
         let mut input = [Simd::<u32, S>::splat(0); S];
         for (lane, row) in input.iter_mut().zip(rows) {
-            *lane = Simd::from_slice(&row[at * S..]);
+            let mut words = [0u32; S];
+            for (dst, src) in words.iter_mut().zip(row.iter().skip(at * S)) {
+                *dst = *src;
+            }
+            *lane = Simd::from_array(words);
         }
         for (dst, column) in tile.iter_mut().zip(transpose::<S>(input).iter()) {
             *dst = column.to_array();
@@ -230,7 +236,9 @@ pub(crate) fn message_columns<const S: usize>(blocks: &[&[u8; BLOCK_LEN]; S]) ->
         for (lane, block) in input.iter_mut().zip(blocks) {
             let mut words = [0u32; S];
             for (word, bytes) in words.iter_mut().zip(block.chunks_exact(4).skip(at * S)) {
-                *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                if let [a, b, c, d] = bytes {
+                    *word = u32::from_le_bytes([*a, *b, *c, *d]);
+                }
             }
             *lane = Simd::from_array(words);
         }

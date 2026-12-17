@@ -57,7 +57,7 @@
 //!
 //! The field is five 51-bit limbs with 128-bit products (`field.rs`); the double-scalar
 //! multiplication is Straus's method with width-5 signed digits for the key and width-8 ones for
-//! the base point, whose 64 odd multiples the compiler computes from its encoding (`point.rs`).
+//! the base point, whose 64 odd multiples the compiler computes from its coordinates (`point.rs`).
 //! Measured and set against its floor in `examples/cost.rs`.
 //!
 //! `no_std`, no allocation, no recursion, no unsafe code, two dependencies (blaze-int, and
@@ -310,12 +310,13 @@ pub mod cost {
     /// bytes may be given) at the base point's.
     pub fn digits(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> ([i8; 256], [i8; 256]) {
         let mut hasher = crate::sha512::Sha512::new();
-        hasher.update(&signature[..32]);
+        let (r, s) = signature.split_at(32);
+        hasher.update(r);
         hasher.update(public_key);
         hasher.update(message);
         let k = scalar::reduce_wide(&hasher.finalize());
         let mut s_wide = [0u8; 64];
-        s_wide[..32].copy_from_slice(&signature[32..]);
+        s_wide.split_at_mut(32).0.copy_from_slice(s);
         let s = scalar::reduce_wide(&s_wide);
         (scalar::naf(&k, point::POINT_WIDTH), scalar::naf(&s, point::BASE_WIDTH))
     }

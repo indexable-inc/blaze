@@ -4,8 +4,8 @@
 //!
 //! The solver records only its CHOICE per framed goal (the candidate its merge kept); this
 //! module rebuilds each row from that choice with the checker's own rule function
-//! ([`Checker::expect`]): the impl's arguments by matching its header against the goal, and
-//! the row's nested goals as `expect` computes them. So a row's nested steps are what the
+//! ([`Checker::apply_rule`]): the impl's arguments by matching its header against the goal, and
+//! the row's nested goals as `apply_rule` computes them. So a row's nested steps are what the
 //! check compares, by construction, and every row is checked once as it is built (a solver
 //! choice the certificate cannot express is a typed [`NotCertifiable`], never a row that fails
 //! later). The rules and what each becomes:
@@ -13,7 +13,7 @@
 //! | solver rule | certificate |
 //! |---|---|
 //! | trait `Impl` | `Impl` |
-//! | trait `Env(i)` | `Env` (a `MetaSized` goal by a `Sized` clause: refused by `expect`) |
+//! | trait `Env(i)` | `Env` (a `MetaSized` goal by a `Sized` clause: refused by `apply_rule`) |
 //! | builtin `Sizedness`, `CopyClone` | `Builtin` Sized / MetaSized / CopyClone |
 //! | builtin `Certain(Yes)` | `Builtin` Error for the error type, childless `Auto` for pointer Unpin, or `Builtin` PointeeSized, Tuple, FnPtr, AnyType by lang |
 //! | structural `Auto` | `Auto` |
@@ -223,8 +223,9 @@ impl<'a> Emitter<'a> {
                 }
             }
             Err(e) => {
-                let count = &mut self.count.not_certifiable[e.reason()];
-                *count = count.saturating_add(1);
+                if let Some(count) = self.count.not_certifiable.get_mut(e.reason()) {
+                    *count = count.saturating_add(1);
+                }
             }
         }
         r
@@ -296,7 +297,7 @@ impl<'a> Emitter<'a> {
             };
             let ids = self.ids.0.get(top.ids_lo..).ok_or(missing)?;
             let s = b.push(&*tys, top.goal, by, ids).map_err(NotCertifiable::Build)?;
-            steps[tag(top.rule)] += 1;
+            *steps.get_mut(tag(top.rule)).ok_or(missing)? += 1;
             if b.rows() > MAX_EMIT_ROWS {
                 return Err(NotCertifiable::TooMany { rows: b.rows() });
             }
@@ -392,7 +393,7 @@ impl<'a> Emitter<'a> {
         let args = self.args.0.get(args_lo..args_hi).ok_or(NotCertifiable::NoChoice { goal })?;
         self.checker.set_terms(args);
         let mut cost = Cost::default();
-        self.checker.expect(tys, ask, &mut self.reads, &self.env.0, step, goal, rule, &mut cost).map_err(NotCertifiable::Refused)?;
+        self.checker.apply_rule(tys, ask, &mut self.reads, &self.env.0, step, goal, rule, &mut cost).map_err(NotCertifiable::Refused)?;
         let kids_lo = self.kids.0.len();
         with alloc = self.alloc {
             self.kids.0.extend_from_slice(self.checker.expected());

@@ -103,7 +103,7 @@ fn add_named_vars<'a>(
     alloc: Alloc<'a>,
 ) -> Guarded<'a, Vec<BvId>> {
     with alloc = alloc {
-        let mut out = guard(Vec::with_capacity(widths.len()), alloc);
+        let mut out = guard(Vec::with_capacity(widths.len().min(1024)), alloc);
         append_named_vars(b, prefix, widths, &mut out.0);
         out
     }
@@ -145,17 +145,12 @@ fn add_state_frames<'a>(
     frames
 }
 
-fn state_frame(states: &[BvId], width: usize, frame: usize) -> &[BvId] {
-    let start = width * frame;
-    &states[start..start + width]
-}
-
 fn extract_ce_param_values<'a>(
     ce: &BvCounterexample<'_>,
     params: &[(&str, u8)],
     alloc: Alloc<'a>,
 ) -> Option<Guarded<'a, Vec<u64>>> {
-    let mut vals = with alloc = alloc { guard(Vec::with_capacity(params.len()), alloc) };
+    let mut vals = with alloc = alloc { guard(Vec::with_capacity(params.len().min(1024)), alloc) };
     for (pos, &(name, width)) in params.iter().enumerate() {
         let value = lookup_bv(ce, name)
             .or_else(|| ce.bv_values.as_slice().get(pos).map(|entry| entry.2))?
@@ -750,6 +745,9 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
         return KIndVerdict::Refused { reason: format_scratch(alloc, format_args!("{reason}")) };
     }
 
+    let missing_frame = || KIndVerdict::Refused {
+        reason: format_scratch(alloc, format_args!("k-induction `{sys_name}` missing state frame")),
+    };
     let mut base_certs = with alloc = alloc { guard(Vec::with_capacity(idx(max_k)), alloc) };
     let mut k: u32 = 1;
     while k <= max_k {
@@ -759,31 +757,22 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
         // `Init(s_0) && Step(s_0, e_0, s_1) && ... && Step(s_{k-2}, e_{k-2}, s_{k-1}) => Inv(s_{k-1})`.
         let mut base_b = BvBuilder::new_in(alloc);
         let base_states = add_state_frames(&mut base_b, state_widths, k, alloc);
-        let init_pred = sys.init(
-            &mut base_b,
-            state_frame(base_states.0.as_slice(), state_widths.len(), 0),
-        );
+        let mut frames = base_states.0.as_slice().chunks_exact(state_widths.len());
+        let Some(mut current) = frames.next() else { return missing_frame() };
+        let init_pred = sys.init(&mut base_b, current);
         base_b.add_assume(init_pred);
 
         let mut step_j: u32 = 0;
         while step_j < base_depth {
             let ev_prefix = format_scratch(alloc, format_args!("e{step_j}::"));
             let ev_vars = add_named_vars(&mut base_b, ev_prefix.0.as_str(), event_widths, alloc);
-            let cur_s = idx(step_j);
-            let nxt_s = idx(step_j + 1);
-            let step_rel = sys.step(
-                &mut base_b,
-                state_frame(base_states.0.as_slice(), state_widths.len(), cur_s),
-                ev_vars.0.as_slice(),
-                state_frame(base_states.0.as_slice(), state_widths.len(), nxt_s),
-            );
+            let Some(next) = frames.next() else { return missing_frame() };
+            let step_rel = sys.step(&mut base_b, current, ev_vars.0.as_slice(), next);
+            current = next;
             base_b.add_assume(step_rel);
             step_j += 1;
         }
-        let base_goal = sys.invariant(
-            &mut base_b,
-            state_frame(base_states.0.as_slice(), state_widths.len(), idx(base_depth)),
-        );
+        let base_goal = sys.invariant(&mut base_b, current);
         base_b.set_goal(base_goal);
 
         match prove_bv(&base_b, opts, alloc) {
@@ -811,24 +800,19 @@ pub fn prove_coinductive_k_induction<'a, S: TransitionSystem>(
         let mut ind_b = BvBuilder::new_in(alloc);
         let ind_states = add_state_frames(&mut ind_b, state_widths, k + 1, alloc);
 
-        let mut j: u32 = 0;
-        while j < k {
-            let cur_s = idx(j);
-            let nxt_s = idx(j + 1);
-            let current = state_frame(ind_states.0.as_slice(), state_widths.len(), cur_s);
-            let next = state_frame(ind_states.0.as_slice(), state_widths.len(), nxt_s);
+        let mut frames = ind_states.0.as_slice().chunks_exact(state_widths.len());
+        let Some(mut current) = frames.next() else { return missing_frame() };
+        for j in 0..k {
+            let Some(next) = frames.next() else { return missing_frame() };
             let inv_j = sys.invariant(&mut ind_b, current);
             ind_b.add_assume(inv_j);
             let ev_prefix = format_scratch(alloc, format_args!("e{j}::"));
             let ev_vars = add_named_vars(&mut ind_b, ev_prefix.0.as_str(), event_widths, alloc);
             let step_j = sys.step(&mut ind_b, current, ev_vars.0.as_slice(), next);
             ind_b.add_assume(step_j);
-            j += 1;
+            current = next;
         }
-        let ind_goal = sys.invariant(
-            &mut ind_b,
-            state_frame(ind_states.0.as_slice(), state_widths.len(), idx(k)),
-        );
+        let ind_goal = sys.invariant(&mut ind_b, current);
         ind_b.set_goal(ind_goal);
 
         match prove_bv(&ind_b, opts, alloc) {
@@ -1305,7 +1289,7 @@ fn write_node_rust(
             let &name = param_names.get(idx(i)).ok_or(fmt::Error)?;
             // Only unambiguous raw identifiers may enter the generated expression.
             if matches!(name, "" | "_" | "crate" | "self" | "Self" | "super")
-                || name.as_bytes()[0].is_ascii_digit()
+                || name.as_bytes().first().is_some_and(u8::is_ascii_digit)
                 || !name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
                 || param_names.iter().enumerate().any(|(j, &n)| j != idx(i) && n == name)
             {
@@ -1341,11 +1325,11 @@ fn write_node_rust(
                 BvBinOp::UDiv => out.write_str("__a.checked_div(__b).unwrap_or(0)"),
                 BvBinOp::URem => out.write_str("__a.checked_rem(__b).unwrap_or(__a)"),
                 // Width-masking the operands and result handles shifts in [width, 64).
-                BvBinOp::Shl => out.write_str("__a.checked_shl(__b.min(64) as u32).unwrap_or(0)"),
-                BvBinOp::LShr => out.write_str("__a.checked_shr(__b.min(64) as u32).unwrap_or(0)"),
+                BvBinOp::Shl => out.write_str("if __b < 64 { __a << __b } else { 0u64 }"),
+                BvBinOp::LShr => out.write_str("if __b < 64 { __a >> __b } else { 0u64 }"),
                 BvBinOp::AShr => write!(
                     out,
-                    "(((__a ^ {sign}u64).wrapping_sub({sign}u64) as i64) >> __b.min(63)) as u64",
+                    "u64::from_le_bytes((i64::from_le_bytes((__a ^ {sign}u64).wrapping_sub({sign}u64).to_le_bytes()) >> __b.min(63)).to_le_bytes())",
                 ),
             }?;
             write!(out, ") & {mask}u64 }})")
@@ -1386,11 +1370,8 @@ impl<'a> SynthProgram<'a> {
             let Some(left) = fuel.checked_sub(1) else { return false };
             *fuel = left;
             let pos = idx(id);
-            if pos >= nodes.len() {
-                return false;
-            }
-            let (children, tail) = nodes.split_at(pos);
-            let node = tail[0];
+            let Some(&node) = nodes.get(pos) else { return false };
+            let Some(children) = nodes.get(..pos) else { return false };
             match node {
                 SynthExpr::Var(_) | SynthExpr::Const(_) => true,
                 SynthExpr::Un(_, a) => visit(children, a, next, fuel),
@@ -1501,27 +1482,28 @@ fn remap_children(
     pool: &[SynthExpr],
     remap: &mut [u32],
     out: &mut Vec<SynthExpr>,
-) -> SynthExpr using alloc: Alloc<'_> {
-    match expr {
+    depth: u8,
+) -> Option<SynthExpr> using alloc: Alloc<'_> {
+    Some(match expr {
         SynthExpr::Var(i) => SynthExpr::Var(i),
         SynthExpr::Const(v) => SynthExpr::Const(v),
         SynthExpr::Un(op, a) => {
-            let ma = copy_reachable_node(pool, a, remap, out);
+            let ma = copy_reachable_node(pool, a, remap, out, depth)?;
             SynthExpr::Un(op, ma)
         }
         SynthExpr::Bin(op, a, c) => {
-            let ma = copy_reachable_node(pool, a, remap, out);
-            let mc = copy_reachable_node(pool, c, remap, out);
+            let ma = copy_reachable_node(pool, a, remap, out, depth)?;
+            let mc = copy_reachable_node(pool, c, remap, out, depth)?;
             SynthExpr::Bin(op, ma, mc)
         }
         SynthExpr::Ite { cmp, lhs, rhs, then_e, else_e } => {
-            let ml = copy_reachable_node(pool, lhs, remap, out);
-            let mr = copy_reachable_node(pool, rhs, remap, out);
-            let mt = copy_reachable_node(pool, then_e, remap, out);
-            let me = copy_reachable_node(pool, else_e, remap, out);
+            let ml = copy_reachable_node(pool, lhs, remap, out, depth)?;
+            let mr = copy_reachable_node(pool, rhs, remap, out, depth)?;
+            let mt = copy_reachable_node(pool, then_e, remap, out, depth)?;
+            let me = copy_reachable_node(pool, else_e, remap, out, depth)?;
             SynthExpr::Ite { cmp, lhs: ml, rhs: mr, then_e: mt, else_e: me }
         }
-    }
+    })
 }
 
 fn copy_reachable_node(
@@ -1529,29 +1511,32 @@ fn copy_reachable_node(
     node_id: u32,
     remap: &mut [u32],
     out: &mut Vec<SynthExpr>,
-) -> u32 using alloc: Alloc<'_> {
+    depth: u8,
+) -> Option<u32> using alloc: Alloc<'_> {
     let pos = idx(node_id);
-    if remap[pos] != u32::MAX {
-        return remap[pos];
+    let saved = *remap.get(pos)?;
+    if saved != u32::MAX {
+        return Some(saved);
     }
-    let mapped = remap_children(pool[pos], pool, remap, out);
-    let new_id = len32(out.len()).unwrap_or(u32::MAX);
+    let mapped = remap_children(*pool.get(pos)?, pool, remap, out, depth.checked_sub(1)?)?;
+    let Ok(new_id) = len32(out.len()) else { return None };
     out.push(mapped);
-    remap[pos] = new_id;
-    new_id
+    *remap.get_mut(pos)? = new_id;
+    Some(new_id)
 }
 
 fn extract_minimal_program<'a>(
     pool: &[SynthExpr],
     candidate: SynthExpr,
     width: u8,
-) -> SynthProgram<'a> using alloc: Alloc<'a> {
+) -> Option<SynthProgram<'a>> using alloc: Alloc<'a> {
     let mut remap = guard(Vec::from_elem(u32::MAX, pool.len()), alloc);
     let mut nodes = guard(Vec::new(), alloc);
-    let root_expr = remap_children(candidate, pool, remap.0.as_mut_slice(), &mut nodes.0);
-    let root = len32(nodes.0.len()).unwrap_or(u32::MAX);
+    // Enumeration builds at most two edges from the candidate to a leaf.
+    let root_expr = remap_children(candidate, pool, remap.0.as_mut_slice(), &mut nodes.0, 2)?;
+    let Ok(root) = len32(nodes.0.len()) else { return None };
     nodes.0.push(root_expr);
-    SynthProgram { nodes, root, width }
+    Some(SynthProgram { nodes, root, width })
 }
 
 fn hash_signature(outs: &[u64]) -> u64 {
@@ -1578,65 +1563,66 @@ impl<'a> ObsEquivPool<'a> {
         with alloc = alloc {
             Self {
                 nodes: guard(Vec::with_capacity(512), alloc),
-                sig_data: guard(Vec::with_capacity(512usize.saturating_mul(stride)), alloc),
+                sig_data: guard(Vec::with_capacity(512 * stride.min(128)), alloc),
                 stride,
                 buckets: guard(Vec::from_elem(0u32, cap), alloc),
             }
         }
     }
 
-    fn sig_slice(&self, node_idx: usize) -> &[u64] {
-        let start = node_idx * self.stride;
-        &self.sig_data.0[start..start + self.stride]
+    fn sig_slice(&self, node_idx: usize) -> Option<&[u64]> {
+        let start = node_idx.checked_mul(self.stride)?;
+        self.sig_data.0.as_slice().get(start..start.checked_add(self.stride)?)
     }
 
-    fn grow_buckets(&mut self, alloc: Alloc<'a>) {
-        let new_cap = self.buckets.0.len() * 2;
-        let mask = new_cap - 1;
+    fn grow_buckets(&mut self, alloc: Alloc<'a>) -> Option<()> {
+        let new_cap = self.buckets.0.len().checked_mul(2)?;
+        let mask = new_cap.checked_sub(1)?;
         let mut next = with alloc = alloc { guard(Vec::from_elem(0u32, new_cap), alloc) };
-        let count = self.nodes.0.len();
-        let mut i = 0usize;
-        while i < count {
-            let h = hash_signature(self.sig_slice(i));
+        for i in 0..self.nodes.0.len() {
+            let h = hash_signature(self.sig_slice(i)?);
             let mut slot = h.truncate_to::<usize>() & mask;
-            while next.0[slot] != 0 {
+            while *next.0.as_slice().get(slot)? != 0 {
                 slot = (slot + 1) & mask;
             }
-            next.0[slot] = len32(i + 1).unwrap_or(u32::MAX);
-            i += 1;
+            let Ok(entry) = len32(i + 1) else { return None };
+            *next.0.as_mut_slice().get_mut(slot)? = entry;
         }
         self.buckets = next;
+        Some(())
     }
 
-    /// Insert `expr` with signature `outs` if no observationally equivalent expression exists.
-    /// Returns `true` if inserted, `false` if pruned as a duplicate.
-    fn try_insert(&mut self, expr: SynthExpr, outs: &[u64], alloc: Alloc<'a>) -> bool {
+    /// Insert a distinct signature. None refuses an invalid or oversized table.
+    fn try_insert(&mut self, expr: SynthExpr, outs: &[u64], alloc: Alloc<'a>) -> Option<bool> {
+        if outs.len() != self.stride {
+            return None;
+        }
         if self.stride == 0 {
             with alloc = alloc {
                 self.nodes.0.push(expr);
             }
-            return true;
+            return Some(true);
         }
-        if (self.nodes.0.len() + 1) * 2 >= self.buckets.0.len() {
-            self.grow_buckets(alloc);
+        let count = self.nodes.0.len().checked_add(1)?;
+        if count >= self.buckets.0.len() / 2 {
+            self.grow_buckets(alloc)?;
         }
-        let mask = self.buckets.0.len() - 1;
+        let mask = self.buckets.0.len().checked_sub(1)?;
         let h = hash_signature(outs);
         let mut slot = h.truncate_to::<usize>() & mask;
         loop {
-            let entry = self.buckets.0[slot];
+            let entry = *self.buckets.0.as_slice().get(slot)?;
             if entry == 0 {
-                let new_idx = self.nodes.0.len();
+                let Ok(id) = len32(count) else { return None };
+                *self.buckets.0.as_mut_slice().get_mut(slot)? = id;
                 with alloc = alloc {
                     self.nodes.0.push(expr);
                     self.sig_data.0.extend_from_slice(outs);
                 }
-                self.buckets.0[slot] = len32(new_idx + 1).unwrap_or(u32::MAX);
-                return true;
+                return Some(true);
             }
-            let existing = idx(entry - 1);
-            if self.sig_slice(existing) == outs {
-                return false;
+            if self.sig_slice(idx(entry - 1))? == outs {
+                return Some(false);
             }
             slot = (slot + 1) & mask;
         }
@@ -1651,13 +1637,13 @@ fn eval_expr_across_corpus(
     corpus_len: usize,
     pool: &ObsEquivPool<'_>,
     scratch_outs: &mut Vec<u64>,
-) using alloc: Alloc<'_> {
+) -> Option<()> using alloc: Alloc<'_> {
     scratch_outs.clear();
     let mask = width_mask(width);
     match expr {
         SynthExpr::Var(p) => {
             for row in corpus.chunks_exact(num_params.max(1)) {
-                let Some(&value) = row.get(idx(p)) else { return };
+                let value = *row.get(idx(p))?;
                 scratch_outs.push(value & mask);
             }
         }
@@ -1668,27 +1654,28 @@ fn eval_expr_across_corpus(
             }
         }
         SynthExpr::Un(op, a) => {
-            for &value in pool.sig_slice(idx(a)) {
+            for &value in pool.sig_slice(idx(a))? {
                 scratch_outs.push(eval_un_bv(op, value, width));
             }
         }
         SynthExpr::Bin(op, a, c) => {
-            let sa = pool.sig_slice(idx(a));
-            let sc = pool.sig_slice(idx(c));
+            let sa = pool.sig_slice(idx(a))?;
+            let sc = pool.sig_slice(idx(c))?;
             for (&left, &right) in sa.iter().zip(sc) {
                 scratch_outs.push(eval_bin_bv::<false>(op, left, right, width));
             }
         }
         SynthExpr::Ite { cmp, lhs, rhs, then_e, else_e } => {
-            let sl = pool.sig_slice(idx(lhs));
-            let sr = pool.sig_slice(idx(rhs));
-            let st = pool.sig_slice(idx(then_e));
-            let se = pool.sig_slice(idx(else_e));
+            let sl = pool.sig_slice(idx(lhs))?;
+            let sr = pool.sig_slice(idx(rhs))?;
+            let st = pool.sig_slice(idx(then_e))?;
+            let se = pool.sig_slice(idx(else_e))?;
             for ((&left, &right), (&t, &e)) in sl.iter().zip(sr).zip(st.iter().zip(se)) {
                 scratch_outs.push(if eval_cmp_bv(cmp, left, right, width) { t } else { e });
             }
         }
     }
+    Some(())
 }
 
 fn passes_corpus(
@@ -1831,7 +1818,7 @@ fn test_and_maybe_store<'a>(
 ) -> Option<SynthProgram<'a>> {
     *checked = checked.checked_add(1)?;
     with alloc = alloc {
-        eval_expr_across_corpus(expr, width, corpus, num_params, corpus_len, pool, scratch_outs);
+        eval_expr_across_corpus(expr, width, corpus, num_params, corpus_len, pool, scratch_outs)?;
     }
     if scratch_outs.len() != corpus_len {
         return None;
@@ -1845,17 +1832,16 @@ fn test_and_maybe_store<'a>(
         scratch_outs.as_slice(),
         eval_env,
     ) {
-        let program = with alloc = alloc {
+        return with alloc = alloc {
             extract_minimal_program(pool.nodes.0.as_slice(), expr, width)
         };
-        return Some(program);
     }
     *pruned = pruned.saturating_add(1);
     // Each insertion costs one candidate. At MAX no later candidate can
     // consume this entry. This keeps both one-based bucket IDs and the
     // remapped program root (at most the pool length) strictly below MAX.
     if store_in_pool && *checked < u32::MAX {
-        let inserted = pool.try_insert(expr, scratch_outs.as_slice(), alloc);
+        let inserted = pool.try_insert(expr, scratch_outs.as_slice(), alloc)?;
         if !inserted {
             *pruned = pruned.saturating_add(1);
         }
@@ -1877,7 +1863,7 @@ fn enumerate_candidate_for_corpus<'a>(
     let num_params = params.len();
     let mut pool = ObsEquivPool::new_in(corpus_len, alloc);
     let mut scratch_storage = with alloc = alloc {
-        guard(Vec::with_capacity(corpus_len), alloc)
+        guard(Vec::with_capacity(corpus_len.min(4096)), alloc)
     };
     let scratch_outs = &mut scratch_storage.0;
     let mut checked: u32 = 0;
@@ -1901,13 +1887,14 @@ fn enumerate_candidate_for_corpus<'a>(
     // ------------------------------------------------------------------------
     // Depth 0: parameters matching `out_width` + canonical constants `{0, 1, 2, mask}`.
     // ------------------------------------------------------------------------
-    let mut p = 0usize;
-    while p < num_params && checked < opts.max_candidates {
-        if params[p].1 == out_width {
+    for (p, &(_, width)) in params.iter().enumerate() {
+        if checked >= opts.max_candidates {
+            break;
+        }
+        if width == out_width {
             let pid = len32(p).unwrap_or(0);
             consider!(SynthExpr::Var(pid), store_d0);
         }
-        p += 1;
     }
 
     let seed_consts: [u64; 4] = [0, 1, 2, mask];
@@ -2078,7 +2065,7 @@ pub fn synthesize_verified_impl<'a, S: SynthSpec>(
         seed_initial_corpus(&eval_b, eval_req, params, eval_env, alloc);
 
     let param_names = with alloc = alloc {
-        let mut names = guard(Vec::with_capacity(num_params), alloc);
+        let mut names = guard(Vec::with_capacity(num_params.min(1024)), alloc);
         names.0.extend_from_iter(params.iter().map(|&(name, _)| name));
         names
     };
@@ -2708,7 +2695,7 @@ impl<'f, 's, 'a> DynamicBvSpec<'f, 's, 'a> {
                 }
             }
         }
-        let mut params = guard(Vec::with_capacity(spec_fn.params.len()), alloc);
+        let mut params = guard(Vec::with_capacity(spec_fn.params.len().min(1024)), alloc);
         for param in spec_fn.params.as_slice() {
             let Some(w) = param.ty.bit_width() else {
                 return Err(format_scratch(alloc, format_args!(

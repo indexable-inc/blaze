@@ -115,21 +115,24 @@ pub const IV: [u64; 8] = [
 fn compress(state: &mut [u64; 8], block: &[u8]) {
     let mut w = [0u64; 16];
     for (word, b) in w.iter_mut().zip(block.chunks_exact(8)) {
-        *word = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        if let &[a, b, c, d, e, f, g, h] = b {
+            *word = u64::from_be_bytes([a, b, c, d, e, f, g, h]);
+        }
     }
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
     for (t, k) in K.iter().enumerate() {
         let wt = if t < 16 {
-            w[t]
+            w[0]
         } else {
-            let w15 = w[(t + 1) % 16];
-            let w2 = w[(t + 14) % 16];
+            let w15 = w[1];
+            let w2 = w[14];
             let s0 = w15.rotate_right(1) ^ w15.rotate_right(8) ^ (w15 >> 7);
             let s1 = w2.rotate_right(19) ^ w2.rotate_right(61) ^ (w2 >> 6);
-            let next = w[t % 16].wrapping_add(s0).wrapping_add(w[(t + 9) % 16]).wrapping_add(s1);
-            w[t % 16] = next;
+            let next = w[0].wrapping_add(s0).wrapping_add(w[9]).wrapping_add(s1);
+            w[0] = next;
             next
         };
+        w.rotate_left(1);
         let big_s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
         let ch = (e & f) ^ (!e & g);
         let t1 = h.wrapping_add(big_s1).wrapping_add(ch).wrapping_add(*k).wrapping_add(wt);
@@ -181,9 +184,8 @@ impl Drop for Sha512 {
 /// The padding stores a bit count, so only 125 bits are available for whole bytes.
 pub(super) fn updated_byte_count(fed: u128, additional: usize) -> u128 {
     let bytes = blaze_int::Cast::<usize, u128>::widen(additional);
-    fed.checked_add(bytes)
-        .filter(|total| *total <= u128::MAX / 8)
-        .expect("SHA-512 message must be shorter than 2^128 bits")
+    // The infallible streaming API retains the low 128 bits of the bit length.
+    fed.wrapping_add(bytes) & (u128::MAX / 8)
 }
 
 impl Sha512 {
@@ -192,26 +194,30 @@ impl Sha512 {
     }
 
     /// Feeds `input`: whole blocks are compressed where they lie, with no copy.
-    /// Panics before changing the state if the message would reach 2^128 bits.
+    /// FIPS 180-4 requires fewer than 2^128 message bits. Longer streams encode the length modulo 2^128.
     pub fn update(&mut self, mut input: &[u8]) {
         self.fed = updated_byte_count(self.fed, input.len());
         if self.buffered > 0 {
             let take = (BLOCK_LEN - self.buffered).min(input.len());
-            self.buffer[self.buffered..self.buffered + take].copy_from_slice(&input[..take]);
+            let (prefix, rest) = input.split_at(take);
+            for (slot, &byte) in self.buffer.iter_mut().skip(self.buffered).zip(prefix) {
+                *slot = byte;
+            }
             self.buffered += take;
-            input = &input[take..];
+            input = rest;
             if self.buffered < BLOCK_LEN {
                 return;
             }
             compress(&mut self.state, &self.buffer);
-            self.buffered = 0;
         }
         let blocks = input.chunks_exact(BLOCK_LEN);
         let rest = blocks.remainder();
         for block in blocks {
             compress(&mut self.state, block);
         }
-        self.buffer[..rest.len()].copy_from_slice(rest);
+        for (slot, &byte) in self.buffer.iter_mut().zip(rest) {
+            *slot = byte;
+        }
         self.buffered = rest.len();
     }
 
@@ -240,13 +246,14 @@ impl Sha512 {
 
     fn finish_inner(&mut self) -> [u8; DIGEST_LEN] {
         let bits = self.fed * 8;
-        self.buffer[self.buffered] = 0x80;
-        self.buffer[self.buffered + 1..].fill(0);
+        for (i, byte) in self.buffer.iter_mut().skip(self.buffered).enumerate() {
+            *byte = if i == 0 { 0x80 } else { 0 };
+        }
         if self.buffered + 1 > BLOCK_LEN - 16 {
             compress(&mut self.state, &self.buffer);
             self.buffer.fill(0);
         }
-        self.buffer[BLOCK_LEN - 16..].copy_from_slice(&bits.to_be_bytes());
+        self.buffer.split_at_mut(BLOCK_LEN - 16).1.copy_from_slice(&bits.to_be_bytes());
         compress(&mut self.state, &self.buffer);
         let mut out = [0u8; DIGEST_LEN];
         for (bytes, word) in out.chunks_exact_mut(8).zip(&self.state) {
@@ -297,7 +304,7 @@ impl Sha384 {
         Sha384 { inner: Sha512 { state: IV_384, buffer: [0; BLOCK_LEN], buffered: 0, fed: 0 } }
     }
 
-    /// Panics before changing the state if the message would reach 2^128 bits.
+    /// FIPS 180-4 requires fewer than 2^128 message bits. Longer streams encode the length modulo 2^128.
     pub fn update(&mut self, input: &[u8]) {
         self.inner.update(input);
     }
@@ -305,7 +312,7 @@ impl Sha384 {
     pub fn finalize(self) -> [u8; SHA384_DIGEST_LEN] {
         let mut full = self.inner.finalize();
         let mut out = [0u8; SHA384_DIGEST_LEN];
-        out.copy_from_slice(&full[..SHA384_DIGEST_LEN]);
+        out.copy_from_slice(full.split_at(SHA384_DIGEST_LEN).0);
         crate::scrub_bytes(&mut full);
         out
     }

@@ -583,8 +583,9 @@ fn edge_values_for_width(width: u8) -> ([u64; 12], usize) {
     let mut len = 0usize;
     for raw in candidates {
         let v = raw & mask;
-        if !out[..len].contains(&v) {
-            out[len] = v;
+        if !out.iter().take(len).any(|&prior| prior == v) {
+            let Some(slot) = out.get_mut(len) else { break };
+            *slot = v;
             len += 1;
         }
     }
@@ -705,7 +706,7 @@ pub fn validate_air_refinement(
             };
         }
         1 => {
-            for &e0 in &edges[..edge_len] {
+            for &e0 in edges.iter().take(edge_len) {
                 let mut inputs = [0u64; MAX_AIR_PARAMS];
                 inputs[0] = e0;
                 if let Some(result) = check(width, &inputs) {
@@ -714,8 +715,8 @@ pub fn validate_air_refinement(
             }
         }
         2 => {
-            for &e0 in &edges[..edge_len] {
-                for &e1 in &edges[..edge_len] {
+            for &e0 in edges.iter().take(edge_len) {
+                for &e1 in edges.iter().take(edge_len) {
                     let mut inputs = [0u64; MAX_AIR_PARAMS];
                     inputs[0] = e0;
                     inputs[1] = e1;
@@ -727,7 +728,7 @@ pub fn validate_air_refinement(
         }
         3..=u8::MAX => {
             // Diagonal + single-parameter edge sweeps for 3..=8 parameters.
-            for &e in &edges[..edge_len] {
+            for &e in edges.iter().take(edge_len) {
                 let mut inputs = [0; MAX_AIR_PARAMS];
                 for slot in inputs.iter_mut().take(usize::from(params)) {
                     *slot = e;
@@ -738,7 +739,8 @@ pub fn validate_air_refinement(
                 if e != 0 {
                     for p in 0..usize::from(params) {
                         let mut single = [0; MAX_AIR_PARAMS];
-                        single[p] = e;
+                        let Some(slot) = single.get_mut(p) else { break };
+                        *slot = e;
                         if let Some(result) = check(width, &single) {
                             return result;
                         }

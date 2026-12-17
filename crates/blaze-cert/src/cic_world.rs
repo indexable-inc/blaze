@@ -148,7 +148,9 @@ pub fn prove_world_machine<'a>(
     let mut total_steps: u32 = 0;
     let mut total_fuel: u32 = 0;
 
-    for (idx_i, (label, obl)) in obligations.iter().enumerate() {
+    for ((label, obl), (name_slot, ty_slot)) in obligations.iter()
+        .zip(proved_names.iter_mut().zip(proved_tys.iter_mut()))
+    {
         let goal_ty = match lower_fn_to_prop_cic(&mut env, &prelude, obl) {
             Ok(g) => g,
             Err(e) => {
@@ -218,8 +220,8 @@ pub fn prove_world_machine<'a>(
             };
         }
 
-        proved_names[idx_i] = thm_name;
-        proved_tys[idx_i] = goal_ty;
+        *name_slot = thm_name;
+        *ty_slot = goal_ty;
     }
 
     // 4. Compose the 3 kernel-verified theorems with `prelude.machine_invariant_all_runs` into a

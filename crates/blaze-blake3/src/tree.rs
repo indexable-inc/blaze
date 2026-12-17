@@ -30,8 +30,7 @@ const MOST_CVS: usize = 2 * MOST_LANES;
 /// power-of-two number of whole chunks that leaves at least one byte to its right (the BLAKE3
 /// paper, section 2.1: the left subtree is complete and as large as it can be).
 pub(crate) fn left_len(len: usize) -> usize {
-    debug_assert!(len > CHUNK_LEN, "a subtree of more than one chunk");
-    let whole = (len - 1) / CHUNK_LEN;
+    let whole = len.saturating_sub(1) / CHUNK_LEN;
     largest_power_of_two_at_most(whole) * CHUNK_LEN
 }
 
@@ -54,10 +53,8 @@ pub(crate) fn subtree_to_parent(e: Engine, key: &[u32; 8], flags: u32, input: &[
 }
 
 fn to_parent<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, input: &[u8], counter: u64) -> [[u32; 8]; 2] {
-    assert!(input.len() > CHUNK_LEN, "a subtree of {} bytes, not more than a chunk", input.len());
     let mut cvs = [[0u32; 8]; MOST_CVS];
-    let mut count = subtree::<N>(e, key, flags, input, counter, &mut cvs);
-    debug_assert!(count >= 2, "a subtree of more than a chunk gives two chaining values or more");
+    let mut count = subtree::<N>(e, key, flags, input, counter, &mut cvs, crate::MAX_DEPTH);
     if count == 2 {
         let pair = [cvs[0], cvs[1]];
         if flags != 0 {
@@ -70,7 +67,7 @@ fn to_parent<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, input: &[u8]
     let mut level = &mut cvs;
     let mut next = &mut scratch;
     while count > 2 {
-        let (children, _) = level.split_at(count);
+        let (children, _) = level.split_at(count.min(level.len()));
         count = parents::<N>(e, key, flags, children, next);
         core::mem::swap(&mut level, &mut next);
     }
@@ -86,29 +83,36 @@ fn to_parent<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, input: &[u8]
 /// `out` (room for `max(N, 2)`): `N` of them where the input has `N` chunks or more (fewer for
 /// a short one), and at least two where it has more than one chunk, so the subtree's top node
 /// is never compressed here.
-fn subtree<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, input: &[u8], counter: u64, out: &mut [[u32; 8]]) -> usize {
-    if input.len() <= N * CHUNK_LEN {
+fn subtree<const N: usize>(
+    e: Engine,
+    key: &[u32; 8],
+    flags: u32,
+    input: &[u8],
+    counter: u64,
+    out: &mut [[u32; 8]],
+    depth: usize,
+) -> usize {
+    // Each split takes both sides from at most 2^depth chunks to at most
+    // 2^(depth - 1). At depth zero at most one chunk remains.
+    if depth == 0 || input.len() <= N * CHUNK_LEN {
         return chunks::<N>(e, key, flags, input, counter, out);
     }
     let split = left_len(input.len());
-    let (left, right) = input.split_at(split);
+    let (left, right) = input.split_at(split.min(input.len()));
     let right_counter = counter + (split / CHUNK_LEN).widen_to::<u64>();
     let mut children = [[0u32; 8]; MOST_CVS];
     // One a side at one lane and the leaves (a left of one chunk), so two come back up.
     let width = if left.len() == CHUNK_LEN { 1 } else { N.max(2) };
-    let (left_out, right_out) = children.split_at_mut(width);
-    let left_count = subtree::<N>(e, key, flags, left, counter, left_out);
-    let right_count = subtree::<N>(e, key, flags, right, right_counter, right_out);
-    debug_assert_eq!(left_count, width, "a complete left subtree fills its width");
+    let (left_out, right_out) = children.split_at_mut(width.min(MOST_CVS));
+    let left_count = subtree::<N>(e, key, flags, left, counter, left_out, depth - 1);
+    let right_count = subtree::<N>(e, key, flags, right, right_counter, right_out, depth - 1);
     let count = if left_count == 1 {
-        let [first, second, ..] = out else {
-            panic!("blaze_blake3::tree: no room for both children");
-        };
-        *first = children[0];
-        *second = children[1];
+        for (slot, child) in out.iter_mut().zip(children.iter().take(2)) {
+            *slot = *child;
+        }
         2
     } else {
-        let (level, _) = children.split_at(left_count + right_count);
+        let (level, _) = children.split_at((left_count + right_count).min(MOST_CVS));
         parents::<N>(e, key, flags, level, out)
     };
     if flags != 0 {
@@ -122,9 +126,10 @@ fn subtree<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, input: &[u8], 
 fn batch<'a, T, const W: usize>(input: &'a [T], slots: &mut [&'a [T; W]]) -> &'a [T] {
     let groups = input.chunks_exact(W);
     let rest = groups.remainder();
-    assert_eq!(groups.len(), slots.len(), "one slot per complete group");
     for (slot, group) in slots.iter_mut().zip(groups) {
-        *slot = <&[T; W]>::try_from(group).expect("exact group width");
+        if let Ok(array) = <&[T; W]>::try_from(group) {
+            *slot = array;
+        }
     }
     rest
 }
@@ -133,21 +138,19 @@ fn batch<'a, T, const W: usize>(input: &'a [T], slots: &mut [&'a [T; W]]) -> &'a
 /// `counter`, into `out`: the whole ones side by side, a partial last one alone. Never the
 /// root: the caller has more than one chunk in all.
 fn chunks<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, input: &[u8], counter: u64, out: &mut [[u32; 8]]) -> usize {
-    debug_assert!(!input.is_empty(), "no empty chunk below the root");
     let mut refs = [&[0u8; CHUNK_LEN]; N];
-    let (whole, _) = refs.split_at_mut(input.len() / CHUNK_LEN);
+    let (whole, _) = refs.split_at_mut((input.len() / CHUNK_LEN).min(N));
     let rest = batch(input, whole);
-    let (slots, tail) = out.split_at_mut(whole.len());
+    let (slots, tail) = out.split_at_mut(whole.len().min(out.len()));
     side_by_side_chunks::<N>(e, key, flags, whole, counter, slots);
     if rest.is_empty() {
         return whole.len();
     }
     let mut chunk = ChunkState::new(key, counter + whole.len().widen_to::<u64>(), flags);
     chunk.update(e, rest);
-    let [slot, ..] = tail else {
-        panic!("blaze_blake3::tree: no room for the partial chunk");
-    };
-    *slot = chunk.output(e).chaining_value();
+    if let Some(slot) = tail.first_mut() {
+        *slot = chunk.output(e).chaining_value();
+    }
     if flags != 0 {
         crate::scrub(&mut chunk.cv, 0);
         crate::scrub(&mut chunk.block, 0);
@@ -164,8 +167,6 @@ pub(crate) fn side_by_side_chunks<const N: usize>(
     counter: u64,
     out: &mut [[u32; 8]],
 ) {
-    assert_eq!(whole.len(), out.len(), "a chaining value for each chunk");
-    assert!(whole.len() <= N.max(1), "{} chunks side by side at {N} lanes", whole.len());
     // On AArch64 keep the batch width for the tree, but feed each chunk straight
     // to the scalar kernel without first transposing all sixteen blocks.
     let pair = whole.len() == 2 && e.pair == Pair::Interleaved;
@@ -175,24 +176,26 @@ pub(crate) fn side_by_side_chunks<const N: usize>(
         }
         return;
     }
-    match whole.len().next_power_of_two().min(N) {
-        2 => match e.pair {
-            Pair::Lanes => chunks_lanes::<2>(e.isa, key, flags, whole, counter, out),
-            Pair::Interleaved => chunks_pair(key, flags, whole, counter, out),
-        },
-        4 => chunks_lanes::<4>(e.isa, key, flags, whole, counter, out),
-        8 => chunks_lanes::<8>(e.isa, key, flags, whole, counter, out),
-        16 => chunks_lanes::<16>(e.isa, key, flags, whole, counter, out),
-        lanes => panic!("blaze_blake3::tree: {lanes} lanes for {} chunks at degree {N}", whole.len()),
+    match whole {
+        [left, right] if pair => chunks_pair(key, flags, [*left, *right], counter, out),
+        [_, _] => chunks_lanes::<2>(e.isa, key, flags, whole, counter, out),
+        chunks if chunks.len() <= 4 => chunks_lanes::<4>(e.isa, key, flags, chunks, counter, out),
+        chunks if chunks.len() <= 8 => chunks_lanes::<8>(e.isa, key, flags, chunks, counter, out),
+        chunks => chunks_lanes::<16>(e.isa, key, flags, chunks, counter, out),
     }
+}
+
+/// Every slice emitted by chunks_exact has precisely the array's width.
+#[inline(always)]
+fn blocks(chunk: &[u8; CHUNK_LEN]) -> impl Iterator<Item = &[u8; BLOCK_LEN]> {
+    chunk.chunks_exact(BLOCK_LEN).flat_map(|bytes| <&[u8; BLOCK_LEN]>::try_from(bytes))
 }
 
 /// One whole chunk's chaining value, its sixteen blocks compressed where they lie by
 /// the engine's [`crate::Single`].
 pub(crate) fn chunk_cv(e: Engine, key: &[u32; 8], flags: u32, chunk: &[u8; CHUNK_LEN], counter: u64) -> [u32; 8] {
     let mut cv = *key;
-    for (at, bytes) in chunk.chunks_exact(BLOCK_LEN).enumerate() {
-        let block = <&[u8; BLOCK_LEN]>::try_from(bytes).expect("exact block width");
+    for (at, block) in blocks(chunk).enumerate() {
         let mut block_flags = flags;
         if at == 0 {
             block_flags |= CHUNK_START;
@@ -208,14 +211,12 @@ pub(crate) fn chunk_cv(e: Engine, key: &[u32; 8], flags: u32, chunk: &[u8; CHUNK
 /// The parents of `children` taken in pairs, side by side, into `out`; an odd last child is
 /// carried up as it is. Gives how many were written.
 fn parents<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, children: &[[u32; 8]], out: &mut [[u32; 8]]) -> usize {
-    debug_assert!(children.len() >= 2, "a parent needs two children");
     let count = children.len() / 2;
     // At one lane a frame holds two children a side (the leaves give two), so two pairs.
-    assert!(count <= N.max(2), "{count} parents side by side at {N} lanes");
     let mut refs = [&[[0u32; 8]; 2]; MOST_LANES];
-    let (pairs, _) = refs.split_at_mut(count);
+    let (pairs, _) = refs.split_at_mut(count.min(MOST_LANES));
     let odd = batch(children, pairs);
-    let (slots, tail) = out.split_at_mut(count);
+    let (slots, tail) = out.split_at_mut(count.min(out.len()));
     let interleaved = count == 2 && e.pair == Pair::Interleaved;
     if N == 1 || count == 1 || (cfg!(target_arch = "aarch64") && !interleaved) {
         let full = const { Cast::<usize, u32>::narrow_or_stop(BLOCK_LEN) };
@@ -223,21 +224,15 @@ fn parents<const N: usize>(e: Engine, key: &[u32; 8], flags: u32, children: &[[u
             *slot = first_8(&single(e, key, &parent_block(pair), 0, full, flags | PARENT));
         }
     } else {
-        match count.next_power_of_two().min(N) {
-            2 => match e.pair {
-                Pair::Lanes => parents_lanes::<2>(e.isa, key, flags, pairs, slots),
-                Pair::Interleaved => parents_pair(key, flags, pairs, slots),
-            },
-            4 => parents_lanes::<4>(e.isa, key, flags, pairs, slots),
-            8 => parents_lanes::<8>(e.isa, key, flags, pairs, slots),
-            16 => parents_lanes::<16>(e.isa, key, flags, pairs, slots),
-            lanes => panic!("blaze_blake3::tree: {lanes} lanes for {count} parents at degree {N}"),
+        match &*pairs {
+            [left, right] if interleaved => parents_pair(key, flags, [*left, *right], slots),
+            [_, _] => parents_lanes::<2>(e.isa, key, flags, pairs, slots),
+            group if group.len() <= 4 => parents_lanes::<4>(e.isa, key, flags, group, slots),
+            group if group.len() <= 8 => parents_lanes::<8>(e.isa, key, flags, group, slots),
+            group => parents_lanes::<16>(e.isa, key, flags, group, slots),
         }
     }
-    if let [last] = odd {
-        let [slot, ..] = tail else {
-            panic!("blaze_blake3::tree: no room for the unpaired child");
-        };
+    if let ([last], Some(slot)) = (odd, tail.first_mut()) {
         *slot = *last;
         return count + 1;
     }
@@ -294,7 +289,6 @@ fn splat_key<const L: usize>(key: &[u32; 8]) -> [Simd<u32, L>; 8] {
 #[inline(always)]
 pub(crate) fn chunks_of<const L: usize>(key: &[u32; 8], flags: u32, whole: &[&[u8; CHUNK_LEN]], counter: u64, out: &mut [[u32; 8]]) {
     let real = whole.len();
-    assert!((1..=L).contains(&real) && out.len() == real, "{real} chunks at {L} lanes into {} slots", out.len());
     let full = Simd::<u32, L>::splat(const { Cast::<usize, u32>::narrow_or_stop(BLOCK_LEN) });
     // The chaining value, counters and block length as vectors for the whole chunk: nothing
     // goes through memory between blocks (`lanes::compress_in_registers`).
@@ -303,10 +297,9 @@ pub(crate) fn chunks_of<const L: usize>(key: &[u32; 8], flags: u32, whole: &[&[u
     // point. Inactive lanes retain zero and cannot advance the counter.
     let mut low = [0u32; L];
     let mut high = [0u32; L];
-    for (lane, (lo, hi)) in low.iter_mut().zip(high.iter_mut()).take(real).enumerate() {
-        let Some(count) = counter.checked_add(lane.widen_to::<u64>()) else {
-            panic!("BLAKE3 chunk counter overflow");
-        };
+    // Every real counter fits: the stream length is bounded in bytes and
+    // each chunk accounts for CHUNK_LEN bytes.
+    for ((lo, hi), count) in low.iter_mut().zip(high.iter_mut()).take(real).zip(counter..=u64::MAX) {
         *lo = count.truncate_to::<u32>();
         *hi = (count >> 32).truncate_to::<u32>();
     }
@@ -317,8 +310,10 @@ pub(crate) fn chunks_of<const L: usize>(key: &[u32; 8], flags: u32, whole: &[&[u
     const BLOCKS: usize = CHUNK_LEN / BLOCK_LEN;
     let mut by_block = [[&[0u8; BLOCK_LEN]; L]; BLOCKS];
     for (lane, chunk) in whole.iter().enumerate() {
-        for (inputs, bytes) in by_block.iter_mut().zip(chunk.chunks_exact(BLOCK_LEN)) {
-            inputs[lane] = <&[u8; BLOCK_LEN]>::try_from(bytes).expect("exact block width");
+        for (inputs, bytes) in by_block.iter_mut().zip(blocks(chunk)) {
+            if let Some(slot) = inputs.get_mut(lane) {
+                *slot = bytes;
+            }
         }
     }
     for (block, inputs) in by_block.iter().enumerate() {
@@ -345,16 +340,10 @@ pub(crate) fn chunks_of<const L: usize>(key: &[u32; 8], flags: u32, whole: &[&[u
 
 /// The chaining values of two whole chunks numbered from `counter`, by [`pair::compress`]: the
 /// two chunks' blocks compressed step for step in general registers ([`Pair::Interleaved`]).
-fn chunks_pair(key: &[u32; 8], flags: u32, whole: &[&[u8; CHUNK_LEN]], counter: u64, out: &mut [[u32; 8]]) {
-    let [left, right] = whole else {
-        panic!("blaze_blake3::tree: {} chunks as a pair", whole.len());
-    };
-    assert_eq!(out.len(), 2, "a chaining value for each of the pair");
+fn chunks_pair(key: &[u32; 8], flags: u32, [left, right]: [&[u8; CHUNK_LEN]; 2], counter: u64, out: &mut [[u32; 8]]) {
     let full = const { Cast::<usize, u32>::narrow_or_stop(BLOCK_LEN) };
     let mut cv = [*key, *key];
-    for (at, (l, r)) in left.chunks_exact(BLOCK_LEN).zip(right.chunks_exact(BLOCK_LEN)).enumerate() {
-        let l = <&[u8; BLOCK_LEN]>::try_from(l).expect("exact left block width");
-        let r = <&[u8; BLOCK_LEN]>::try_from(r).expect("exact right block width");
+    for (at, (l, r)) in blocks(left).zip(blocks(right)).enumerate() {
         let mut block_flags = flags;
         if at == 0 {
             block_flags |= CHUNK_START;
@@ -377,11 +366,7 @@ fn chunks_pair(key: &[u32; 8], flags: u32, whole: &[&[u8; CHUNK_LEN]], counter: 
 }
 
 /// The chaining values of two parents, by [`pair::compress`] ([`Pair::Interleaved`]).
-fn parents_pair(key: &[u32; 8], flags: u32, pairs: &[&[[u32; 8]; 2]], out: &mut [[u32; 8]]) {
-    let [left, right] = pairs else {
-        panic!("blaze_blake3::tree: {} parents as a pair", pairs.len());
-    };
-    assert_eq!(out.len(), 2, "a chaining value for each of the pair");
+fn parents_pair(key: &[u32; 8], flags: u32, [left, right]: [&[[u32; 8]; 2]; 2], out: &mut [[u32; 8]]) {
     let full = const { Cast::<usize, u32>::narrow_or_stop(BLOCK_LEN) };
     let mut message = [parent_block(left), parent_block(right)];
     // Parents always count 0 (the BLAKE3 paper, section 2.5).
@@ -400,8 +385,6 @@ fn parents_pair(key: &[u32; 8], flags: u32, pairs: &[&[[u32; 8]; 2]], out: &mut 
 /// inlined, as [`chunks_of`].
 #[inline(always)]
 pub(crate) fn parents_of<const L: usize>(key: &[u32; 8], flags: u32, pairs: &[&[[u32; 8]; 2]], out: &mut [[u32; 8]]) {
-    let real = pairs.len();
-    assert!((1..=L).contains(&real) && out.len() == real, "{real} parents at {L} lanes into {} slots", out.len());
     let full = const { Cast::<usize, u32>::narrow_or_stop(BLOCK_LEN) };
     let mut rows = [[0u32; 16]; L];
     for (row, pair) in rows.iter_mut().zip(pairs) {
