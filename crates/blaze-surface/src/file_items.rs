@@ -228,12 +228,13 @@ impl AttrSpan {
 /// nested items are the `fn`'s, as they are no entries); [`FileItemsView::flags`] answers for
 /// a file, [`flags_of_files`] for a list of them.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[repr(transparent)]
 pub struct ItemFlags(u8);
 
 // SAFETY: a value is its one byte, the same on every host and in every snapshot.
 unsafe impl Portable for ItemFlags {}
 
-// SAFETY: `#[repr(Rust)]` around one `u8`, a byte with no padding and no reference. `check`
+// SAFETY: `#[repr(transparent)]` over `u8`, one byte with no padding or reference. `check`
 // accepts exactly the bytes with no bit but the declared ones, so every byte it accepts is a
 // value; `PLAIN` stays false, so no byte is read unchecked.
 unsafe impl blaze_format::Record for ItemFlags {
@@ -988,7 +989,7 @@ impl OwnedFileItems {
     }
 
     pub fn view(&self) -> FileItemsView<'_> {
-        // SAFETY: copy_from ran FileItemsView::read (open_as for FileItemsRoot and
+        // SAFETY: copy_from ran FileItemsView::read (open for FileItemsRoot and
         // its schema) on this exact immutable range. Moving the owner never moves the allocation.
         unsafe { FileItemsView::reopen(self.as_bytes()) }
     }
@@ -1000,8 +1001,9 @@ impl<'a> FileItemsView<'a> {
     /// # Safety
     /// [Self::read] must have succeeded on this exact slice at the same address,
     /// without intervening writes, relocation, or remapping.
+    // SAFETY: the caller preserves read's layout, alignment and UTF-8 checks.
     pub unsafe fn reopen(bytes: &'a [u8]) -> Self {
-        // SAFETY: read called open_as for FileItemsRoot with FileItemsRoot::SCHEMA
+        // SAFETY: read called open for FileItemsRoot with FileItemsRoot::SCHEMA
         // on this identical immutable byte range at this address, as required above.
         let root = unsafe { blaze_format::reopen::<FileItemsRoot>(bytes) };
         let names = blaze_format::field!(root, FileItemsRoot, names).items().as_slice();

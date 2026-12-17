@@ -440,13 +440,16 @@ fn loan_conflicts<F: Allocator>(
         return false;
     }
     let (ra, rb) = (flow.place(row.place), flow.place(place));
-    if rb.depth < ra.depth && flow.is_prefix(place, row.place) {
+    if ra.local == rb.local && rb.depth < ra.depth
+        && places_overlap(flow, flow.ancestor(row.place, rb.depth), false, place, false)
+    {
         for d in (rb.depth + 1)..=ra.depth {
-            if flow.place(flow.ancestor(row.place, d)).of_shared_ref {
+            let step = flow.place(flow.ancestor(row.place, d));
+            if step.of_shared_ref || (!is_write && !is_deep && step.proj == Some(Proj::DerefBox)) {
                 return false;
             }
         }
-        if is_drop {
+        if is_drop && flow.is_prefix(place, row.place) {
             for d in (rb.depth + 1)..=ra.depth {
                 let step = flow.place(flow.ancestor(row.place, d));
                 if step.of_drop_type {
@@ -569,14 +572,10 @@ fn for_each_stmt_use<F: Allocator, A: Allocator>(
     };
     match flow.stmt(s).kind {
         StmtKind::Assign { dest, value } => {
-            match value {
-                Value::Use(op) => use_op(op),
-                Value::Borrow { place, .. } => f(flow.place(place).local),
-                Value::Aggregate(ops) => {
-                    for &op in flow.ops(ops) {
-                        use_op(op);
-                    }
-                }
+            if let Some(place) = flow.addressed_place(s) {
+                f(flow.place(place).local);
+            } else {
+                crate::moves::for_each_operand(flow, value, use_op);
             }
             if flow.place(dest).depth > 0 {
                 f(flow.place(dest).local);
@@ -651,7 +650,7 @@ fn is_subset_mid_in(subsets: &[(Stmt, Origin, Origin)], s: Stmt, o: Origin) -> b
     false
 }
 
-fn any_uninit_overlap<F: Allocator>(flow: &Flow<F>, uninit_row: &[u64], q: Place) -> bool {
+fn any_uninit_overlap<F: Allocator>(flow: &Flow<F>, uninit_row: &[u64], q: Place, deep: bool) -> bool {
     for (wi, &word) in uninit_row.iter().enumerate() {
         let mut bits = word & word_mask(wi, flow.places.len());
         let base = wi * 64;
@@ -661,7 +660,11 @@ fn any_uninit_overlap<F: Allocator>(flow: &Flow<F>, uninit_row: &[u64], q: Place
             let Ok(r_u32) = u32::try_from(base + off) else { return true };
             // read_uninit checks the current carrier separately. The original
             // parameter may have moved without invalidating caller storage.
-            if places_overlap(flow, Place(r_u32), false, q, false) && !flow.is_out_root(Place(r_u32)) {
+            let r = Place(r_u32);
+            // A pointer load needs its storage, never the subtree behind it.
+            if (deep || flow.last_deref_depth(r) <= flow.place(q).depth)
+                && places_overlap(flow, r, false, q, false) && !flow.is_out_root(r)
+            {
                 return true;
             }
         }
@@ -830,11 +833,13 @@ pub fn verify_safety_witness<F: Allocator>(
         };
         let read_uninit = |p| out_targets.read_uninit(flow, s, p,
             |root| bit_get(uninit_row, root.index()),
-            |q| any_uninit_overlap(flow, uninit_row, q));
+            |q| any_uninit_overlap(flow, uninit_row, q, true));
         // Check operands left-to-right (handling same-stmt move-then-use) and statement accesses.
         let ops_slice: &[Operand] = match &flow.stmts[si].kind {
             StmtKind::Assign { value: Value::Use(op), .. } => core::slice::from_ref(op),
-            StmtKind::Assign { value: Value::Aggregate(ops), .. } => flow.ops(*ops),
+            StmtKind::Assign { value: Value::Aggregate(ops), .. } => {
+                if flow.raw_address(s).is_some() { &[] } else { flow.ops(*ops) }
+            }
             StmtKind::Call { args, .. } => flow.ops(*args),
             StmtKind::Assign { value: Value::Borrow { .. }, .. }
             | StmtKind::StorageLive(_)
@@ -882,6 +887,25 @@ pub fn verify_safety_witness<F: Allocator>(
         }
         match flow.stmt(s).kind {
             StmtKind::Assign { dest, value } => {
+                if let Some((place, mutable)) = flow.raw_address(s) {
+                    check_address(place)?;
+                    if (mutable && flow.is_out_root(place)) || out_targets.alias_target(flow, s, place).is_err() {
+                        return Err(FlowCertError::UseAfterMoveOrUninit {
+                            point: su, local: flow.place(place).local.0,
+                        });
+                    }
+                    for pointer in flow.deref_pointers(place) {
+                        let uninit = out_targets.read_uninit(flow, s, pointer,
+                            |root| bit_get(uninit_row, root.index()),
+                            |q| any_uninit_overlap(flow, uninit_row, q, false));
+                        if uninit {
+                            return Err(FlowCertError::UseAfterMoveOrUninit {
+                                point: su, local: flow.place(pointer).local.0,
+                            });
+                        }
+                        check_live_loans(flow, witness, s, pointer, false, false, false, None, &mut loans_checked)?;
+                    }
+                }
                 if let Value::Borrow { kind, place, .. } = value {
                     let invalid = if kind == BorrowKind::Out {
                         // The destination may be uninitialized. Computing its address
@@ -891,7 +915,7 @@ pub fn verify_safety_witness<F: Allocator>(
                             Err(()) => true,
                             Ok(None) => false,
                             Ok(Some(target)) => flow.place(place).depth > 1
-                                && any_uninit_overlap(flow, uninit_row, target),
+                                && any_uninit_overlap(flow, uninit_row, target, true),
                         }
                     } else {
                         read_uninit(place)
@@ -957,7 +981,7 @@ pub fn verify_safety_witness<F: Allocator>(
                 check_live_loans(flow, witness, s, on, false, false, false, None, &mut loans_checked)?;
             }
             StmtKind::Return => {
-                if num_locals > 0 && any_uninit_overlap(flow, uninit_row, flow.local_place(Local(0))) {
+                if num_locals > 0 && any_uninit_overlap(flow, uninit_row, flow.local_place(Local(0)), true) {
                     return Err(FlowCertError::UseAfterMoveOrUninit { point: su, local: 0 });
                 }
                 // The obligation survives moving the pointer, so it is independent of
@@ -2031,7 +2055,9 @@ pub(crate) fn try_certify_linear_flow<F: Allocator>(flow: &Flow<F>) -> Option<Fl
             return None;
         }
         for s_raw in range.start..range.end {
-            if n >= MAX_STMTS {
+            // The compact path assumes no address escapes and only checks
+            // operand initialization. Delegate pointer prefixes to the full verifier.
+            if n >= MAX_STMTS || flow.raw_address(Stmt(s_raw)).is_some() {
                 return None;
             }
             let pos_u16 = u16::try_from(n).ok()?;

@@ -257,11 +257,14 @@ pub(super) const KERNEL: &str = "avx512vbmi";
     not(all(target_feature = "avx512bw", target_feature = "avx512vbmi"))
 ))]
 pub(super) const KERNEL: &str = "avx2";
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(target_feature = "avx2")))]
 pub(super) const KERNEL: &str = "sse2";
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(super) const KERNEL: &str = "neon";
-#[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "neon"))))]
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
+)))]
 pub(super) const KERNEL: &str = "scalar";
 
 /// The kernel this build has (see [`KERNEL`]).
@@ -281,10 +284,10 @@ fn raw_block(chunk: &[u8; 64]) -> Raw {
     // SAFETY: the crate is built for AVX2, the `cfg` above.
     unsafe { x86::raw_avx2(chunk) }
 }
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(target_feature = "avx2")))]
 #[inline(always)]
 fn raw_block(chunk: &[u8; 64]) -> Raw {
-    // SAFETY: SSE2 is part of every x86-64 target.
+    // SAFETY: this target explicitly enables SSE2, including OS support for XMM state.
     unsafe { x86::raw_sse2(chunk) }
 }
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -293,7 +296,10 @@ fn raw_block(chunk: &[u8; 64]) -> Raw {
     // SAFETY: the crate is built for NEON, the `cfg` above.
     unsafe { arm::raw_neon(chunk) }
 }
-#[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", target_feature = "neon"))))]
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "aarch64", target_feature = "neon"),
+)))]
 #[inline(always)]
 fn raw_block(chunk: &[u8; 64]) -> Raw {
     raw_scalar(chunk)
@@ -305,8 +311,10 @@ pub(super) fn kernels() -> Vec<(&'static str, fn(&[u8; 64]) -> Raw)> {
     let mut out: Vec<(&'static str, fn(&[u8; 64]) -> Raw)> = vec![("scalar", |c| raw_scalar(c))];
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: SSE2 is part of every x86-64 target.
-        out.push(("sse2", |c| unsafe { x86::raw_sse2(c) }));
+        if is_x86_feature_detected!("sse2") {
+            // SAFETY: listed only after SSE2 was detected.
+            out.push(("sse2", |c| unsafe { x86::raw_sse2(c) }));
+        }
         if is_x86_feature_detected!("avx2") {
             // SAFETY: listed only after `avx2` was detected.
             out.push(("avx2", |c| unsafe { x86::raw_avx2(c) }));
@@ -516,12 +524,8 @@ mod x86 {
     }
 
     /// [`super::raw_scalar`] on SSE2, 16 bytes per compare.
-    ///
-    /// # Safety
-    ///
-    /// The CPU has SSE2 (every x86-64 one does).
     #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn raw_sse2(chunk: &[u8; 64]) -> Raw {
+    pub(super) fn raw_sse2(chunk: &[u8; 64]) -> Raw {
         let mut out = [0u64; 6];
         for (q, quarter) in chunk.as_chunks::<16>().0.iter().enumerate() {
             // SAFETY: `quarter` is 16 readable bytes, the load's width, and `loadu` has no
@@ -577,12 +581,8 @@ mod x86 {
     }
 
     /// [`super::raw_scalar`] on AVX2 by [`NIBBLES`], 32 bytes per lookup.
-    ///
-    /// # Safety
-    ///
-    /// The CPU has AVX2 (the crate is built for it, or the caller detected it).
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn raw_avx2(chunk: &[u8; 64]) -> Raw {
+    pub(super) fn raw_avx2(chunk: &[u8; 64]) -> Raw {
         let tables = [
             table_avx2(&NIBBLES[0]),
             table_avx2(&NIBBLES[1]),
@@ -603,12 +603,8 @@ mod x86 {
     }
 
     /// [`raw_avx2`] over 4 consecutive 64-byte blocks (256 B), loading the nibble tables once.
-    ///
-    /// # Safety
-    ///
-    /// The CPU has AVX2 (the crate is built for it).
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn fill_batch4_avx2(
+    pub(super) fn fill_batch4_avx2(
         batch: &[u8; 256],
         carry: &mut (u64, u64),
         out: &mut [Block; RING_BLOCKS],
@@ -638,13 +634,8 @@ mod x86 {
     /// [`super::raw_scalar`] on AVX-512 VBMI: [`CLASS`]'s first 128 entries are two registers,
     /// and one two-table permute looks up all 64 bytes; a byte of 0x80 or more is
     /// [`SPECIAL_BIT`] alone, as in the table. Each class is then one `vptestmb`.
-    ///
-    /// # Safety
-    ///
-    /// The CPU has AVX-512BW and VBMI (the crate is built for them, or the caller detected
-    /// them).
     #[target_feature(enable = "avx512bw,avx512vbmi")]
-    pub(super) unsafe fn raw_avx512(chunk: &[u8; 64]) -> Raw {
+    pub(super) fn raw_avx512(chunk: &[u8; 64]) -> Raw {
         let (table, _) = CLASS.as_chunks::<64>();
         // SAFETY: `table[0]` and `table[1]` are 64 readable bytes each, the load's width, and
         // `loadu` has no alignment requirement.
@@ -673,12 +664,8 @@ mod x86 {
     }
 
     /// [`raw_avx512`] over 4 consecutive 64-byte blocks (256 B), loading the class tables once.
-    ///
-    /// # Safety
-    ///
-    /// The CPU has AVX-512BW and VBMI (the crate is built for them).
     #[target_feature(enable = "avx512bw,avx512vbmi")]
-    pub(super) unsafe fn fill_batch4_avx512(
+    pub(super) fn fill_batch4_avx512(
         batch: &[u8; 256],
         carry: &mut (u64, u64),
         out: &mut [Block; RING_BLOCKS],
@@ -752,34 +739,29 @@ mod arm {
     /// of each group have disjoint bits, so ADDP cannot carry between nibbles.
     /// In quarter q, lane i reaches quad 4*q + i/4, then byte 2*q + i/8
     /// of each half. On little-endian AArch64 its bit is 16*q + i.
-    ///
-    /// # Safety
-    /// The caller has NEON enabled.
-    #[inline(always)]
-    unsafe fn movemask_pair(
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn movemask_pair(
         class: &[uint8x16_t; 4],
         shifts: int8x16_t,
         weights: uint8x16_t,
     ) -> (u64, u64) {
-        // SAFETY: NEON is a caller precondition. All operations are register-only.
-        unsafe {
-            let pairs01 = vpaddq_u8(
-                vandq_u8(vshlq_u8(class[0], shifts), weights),
-                vandq_u8(vshlq_u8(class[1], shifts), weights),
-            );
-            let pairs23 = vpaddq_u8(
-                vandq_u8(vshlq_u8(class[2], shifts), weights),
-                vandq_u8(vshlq_u8(class[3], shifts), weights),
-            );
-            let quads = vpaddq_u8(pairs01, pairs23);
-            // Put A and B in the high nibble of the low and high halves respectively.
-            // Odd quads supply bits 4..7 of each output byte, even quads bits 0..3.
-            let a = vshlq_n_u8::<4>(quads);
-            let even = vuzp1q_u8(a, quads);
-            let odd = vuzp2q_u8(a, quads);
-            let both = vreinterpretq_u64_u8(vsriq_n_u8::<4>(odd, even));
-            (vgetq_lane_u64::<0>(both), vgetq_lane_u64::<1>(both))
-        }
+        let pairs01 = vpaddq_u8(
+            vandq_u8(vshlq_u8(class[0], shifts), weights),
+            vandq_u8(vshlq_u8(class[1], shifts), weights),
+        );
+        let pairs23 = vpaddq_u8(
+            vandq_u8(vshlq_u8(class[2], shifts), weights),
+            vandq_u8(vshlq_u8(class[3], shifts), weights),
+        );
+        let quads = vpaddq_u8(pairs01, pairs23);
+        // Put A and B in the high nibble of the low and high halves respectively.
+        // Odd quads supply bits 4..7 of each output byte, even quads bits 0..3.
+        let a = vshlq_n_u8::<4>(quads);
+        let even = vuzp1q_u8(a, quads);
+        let odd = vuzp2q_u8(a, quads);
+        let both = vreinterpretq_u64_u8(vsriq_n_u8::<4>(odd, even));
+        (vgetq_lane_u64::<0>(both), vgetq_lane_u64::<1>(both))
     }
 
     struct Tables {
@@ -790,10 +772,9 @@ mod arm {
     }
 
     impl Tables {
-        /// # Safety
-        /// The caller has NEON enabled.
-        #[inline(always)]
-        unsafe fn load() -> Self {
+        #[target_feature(enable = "neon")]
+        #[inline]
+        fn load() -> Self {
             let (table, _) = TABLE.as_chunks::<64>();
             // SAFETY: the two halves each hold 64 bytes, and the weights and shifts
             // each hold 16. NEON loads accept unaligned pointers.
@@ -808,10 +789,9 @@ mod arm {
             }
         }
 
-        /// # Safety
-        /// The caller has NEON enabled.
-        #[inline(always)]
-        unsafe fn quarter(&self, bytes: &[u8; 16]) -> uint8x16_t {
+        #[target_feature(enable = "neon")]
+        #[inline]
+        fn quarter(&self, bytes: &[u8; 16]) -> uint8x16_t {
             // SAFETY: the load reads exactly the given 16 bytes with no alignment requirement.
             unsafe {
                 let v = vld1q_u8(bytes.as_ptr());
@@ -821,50 +801,38 @@ mod arm {
             }
         }
 
-        /// # Safety
-        /// The caller has NEON enabled.
-        #[inline(always)]
-        unsafe fn raw(&self, chunk: &[u8; 64]) -> Raw {
+        #[target_feature(enable = "neon")]
+        #[inline]
+        fn raw(&self, chunk: &[u8; 64]) -> Raw {
             let (q, _) = chunk.as_chunks::<16>();
-            // SAFETY: the caller guarantees NEON for each quarter and mask reduction.
-            unsafe {
-                let class = [
-                    self.quarter(&q[0]),
-                    self.quarter(&q[1]),
-                    self.quarter(&q[2]),
-                    self.quarter(&q[3]),
-                ];
-                let (ident, quote) = movemask_pair(&class, self.shifts[0], self.weights);
-                let (space, slash_star) = movemask_pair(&class, self.shifts[1], self.weights);
-                let (newline, special) = movemask_pair(&class, self.shifts[2], self.weights);
-                [ident, space, newline, quote, slash_star, special]
-            }
+            let class = [
+                self.quarter(&q[0]),
+                self.quarter(&q[1]),
+                self.quarter(&q[2]),
+                self.quarter(&q[3]),
+            ];
+            let (ident, quote) = movemask_pair(&class, self.shifts[0], self.weights);
+            let (space, slash_star) = movemask_pair(&class, self.shifts[1], self.weights);
+            let (newline, special) = movemask_pair(&class, self.shifts[2], self.weights);
+            [ident, space, newline, quote, slash_star, special]
         }
     }
 
-    /// # Safety
-    /// The CPU has NEON (the crate is built for it, or the caller detected it).
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn raw_neon(chunk: &[u8; 64]) -> Raw {
-        // SAFETY: this function enables NEON.
-        unsafe { Tables::load().raw(chunk) }
+    pub(super) fn raw_neon(chunk: &[u8; 64]) -> Raw {
+        Tables::load().raw(chunk)
     }
 
-    /// # Safety
-    /// The CPU has NEON (the crate is built for it).
     #[cfg(target_feature = "neon")]
     #[target_feature(enable = "neon")]
-    pub(super) unsafe fn fill_batch4_neon(
+    pub(super) fn fill_batch4_neon(
         batch: &[u8; 256],
         carry: &mut (u64, u64),
         out: &mut [Block; RING_BLOCKS],
     ) {
-        // SAFETY: this function enables NEON for the table loads and all four blocks.
-        unsafe {
-            let tables = Tables::load();
-            for (slot, chunk) in out.iter_mut().zip(batch.as_chunks::<64>().0) {
-                *slot = finish(tables.raw(chunk), carry);
-            }
+        let tables = Tables::load();
+        for (slot, chunk) in out.iter_mut().zip(batch.as_chunks::<64>().0) {
+            *slot = finish(tables.raw(chunk), carry);
         }
     }
 

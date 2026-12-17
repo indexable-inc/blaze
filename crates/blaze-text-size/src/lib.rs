@@ -6,6 +6,7 @@
 //! The `Debug` forms (`5`, `2..7`) are the ones snapshot tests print, kept as text-size had them.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 

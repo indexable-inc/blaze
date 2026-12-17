@@ -236,9 +236,8 @@ fn source_reads_an_items_text_only_with_its_crates_proof() {
     assert_eq!(surface.signature_text(proof, key(1)), Ok("fn a()"));
     assert_eq!(surface.body_text(proof, key(1)), Ok("{}"));
     let other = CrateItemKey(ContentId([5; 32]));
-    // SAFETY: as above; the proof names another crate on purpose, to be refused.
-    let wrong = unsafe { HasText::assume(other) };
-    assert_eq!(surface.text(wrong, file(0)), Err(SurfaceError::WrongCrate { proof: other, krate: KRATE }));
+    let other_surface = MemSurface::new_in(other, blaze_own::testing::heap().alloc());
+    assert_eq!(other_surface.text(proof, file(0)), Err(SurfaceError::WrongCrate { proof: KRATE, krate: other }));
 }
 
 #[test]

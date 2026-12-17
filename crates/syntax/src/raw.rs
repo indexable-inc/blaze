@@ -1,4 +1,4 @@
-//! The crate's one unsafe module (docs/plan/design/unsafe.md): a text built straight into
+//! A text built straight into
 //! its shared allocation. The safe way, a `String` and then `Arc::<str>::from`, copies the
 //! whole file twice per edit and allocates twice; this copies it once.
 
@@ -35,21 +35,24 @@ pub(crate) fn spliced(source: &str, edits: &[(TextRange, &str)]) -> Text {
 /// [`joined`] of `parts`, which are walked twice: for the length, then to copy.
 fn joined_from<'a>(parts: impl Iterator<Item = &'a str> + Clone) -> Text {
     // clone: an iterator of borrowed parts, walked once for the length
-    let len = parts.clone().map(|it| it.len()).sum();
+    let len = parts
+        .clone()
+        .try_fold(0usize, |len, part| len.checked_add(part.len()))
+        .expect("joined text length exceeds usize");
     let mut bytes = Arc::<[u8]>::new_uninit_slice(len);
-    let out = Arc::get_mut(&mut bytes).expect("a new Arc has no other owner");
-    let mut at = 0;
+    let mut rest = Arc::get_mut(&mut bytes).expect("a new Arc has no other owner");
     for part in parts {
-        out[at..at + part.len()].write_copy_of_slice(part.as_bytes());
-        at += part.len();
+        let (out, tail) = rest.split_at_mut(part.len());
+        out.write_copy_of_slice(part.as_bytes());
+        rest = tail;
     }
-    assert_eq!(at, len, "every byte of the text is written");
-    // SAFETY: the loop wrote `out[0..len]`, all of it (the assert above); reading an
-    // unwritten byte would be undefined behavior.
+    assert!(rest.is_empty(), "every byte of the text is written");
+    // SAFETY: each split removes exactly the prefix written. Even a divergent
+    // iterator clone cannot leave a gap. On unwind we drop only MaybeUninit bytes.
     let bytes = unsafe { bytes.assume_init() };
-    // SAFETY: the bytes are whole `&str`s one after the other, so valid UTF-8, and `str` has
-    // the layout of `[u8]`, so the pointer from `into_raw` is a valid `Arc<str>` allocation.
-    // Bytes that were not UTF-8 would break every `str` method on the result.
+    // SAFETY: whole strings concatenate to UTF-8. The wide cast preserves provenance
+    // and byte length, str and [u8] have identical size and alignment, and from_raw
+    // reclaims the one strong count transferred by into_raw exactly once.
     let text: Arc<str> = unsafe { Arc::from_raw(Arc::into_raw(bytes) as *const str) };
     Text::from(text)
 }

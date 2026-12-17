@@ -306,14 +306,22 @@ impl<A: Allocator + Copy> OutTargets<A> {
                 };
                 match flow.stmt(Stmt(si)).kind {
                     StmtKind::Assign { dest, value } => {
+                        let raw = flow.raw_address(Stmt(si));
                         let def = match value {
                             Value::Use(op) => read(op),
                             Value::Aggregate(ops) => {
                                 let mut aggregate = OutDef::Plain;
-                                for &op in flow.ops(ops) {
-                                    // Observe every operand, even after finding an out reference.
-                                    if read(op) != OutDef::Plain {
+                                if let Some((place, _)) = raw {
+                                    // Raw pointers can escape but never designate definite out arguments.
+                                    if observe(place) != OutDef::Plain {
                                         aggregate = OutDef::EscapedOut;
+                                    }
+                                } else {
+                                    for &op in flow.ops(ops) {
+                                        // Observe every operand, even after finding an out reference.
+                                        if read(op) != OutDef::Plain {
+                                            aggregate = OutDef::EscapedOut;
+                                        }
                                     }
                                 }
                                 aggregate
@@ -346,20 +354,27 @@ impl<A: Allocator + Copy> OutTargets<A> {
                         };
                         // Resolve the address before consuming any moved operands.
                         let address = observe(dest);
-                        if let Value::Borrow {
-                            kind: BorrowKind::Mut | BorrowKind::TwoPhase | BorrowKind::Out, place, ..
-                        } = value {
+                        let writable = match value {
+                            Value::Borrow {
+                                kind: BorrowKind::Mut | BorrowKind::TwoPhase | BorrowKind::Out, place, ..
+                            } => Some(place),
+                            Value::Aggregate(_) => raw.and_then(|(place, mutable)| mutable.then_some(place)),
+                            Value::Use(_) | Value::Borrow { kind: BorrowKind::Shared | BorrowKind::Shallow, .. } => None,
+                        };
+                        if let Some(place) = writable {
                             let p = flow.place(place);
                             if p.parent.is_none() {
                                 let escaped = out_def(&row, p.local).escape();
                                 set_out(&mut row, p.local, escaped);
                             }
                         }
-                        for_each_operand(flow, value, |o| {
-                            if let Operand::Move(p) = o {
-                                kill(&mut row, p);
-                            }
-                        });
+                        if raw.is_none() {
+                            for_each_operand(flow, value, |o| {
+                                if let Operand::Move(p) = o {
+                                    kill(&mut row, p);
+                                }
+                            });
+                        }
                         let d = flow.place(dest);
                         if d.parent.is_none() {
                             set_out(&mut row, d.local, def);
@@ -551,11 +566,13 @@ pub(crate) fn for_each_init_effect<B: Allocator, C: Allocator>(
 ) {
     let dest = match flow.stmt(s).kind {
         StmtKind::Assign { dest, value } => {
-            for_each_operand(flow, value, |o| {
-                if let Operand::Move(p) = o {
-                    effect(p, false);
-                }
-            });
+            if flow.raw_address(s).is_none() {
+                for_each_operand(flow, value, |o| {
+                    if let Operand::Move(p) = o {
+                        effect(p, false);
+                    }
+                });
+            }
             dest
         }
         StmtKind::Call { args, dest } => {
@@ -606,13 +623,14 @@ fn for_each_observed_local<B: Allocator, C: Allocator>(
     };
     match flow.stmt(s).kind {
         StmtKind::Assign { dest, value } => {
-            for_each_operand(flow, value, |o| {
-                if let Operand::Copy(p) | Operand::Move(p) = o {
-                    observe(p);
-                }
-            });
-            if let Value::Borrow { place, .. } = value {
+            if let Some(place) = flow.addressed_place(s) {
                 observe(place);
+            } else {
+                for_each_operand(flow, value, |o| {
+                    if let Operand::Copy(p) | Operand::Move(p) = o {
+                        observe(p);
+                    }
+                });
             }
             if flow.place(dest).depth > 0 {
                 observe(dest);
@@ -905,7 +923,8 @@ impl<A: Allocator> Inits<A> {
     }
 }
 
-/// Calls `f` on each operand a value reads.
+/// Visits structural operands. Handle raw addresses before calling this:
+/// their aggregate edge is for reachability only.
 pub fn for_each_operand<A: Allocator>(flow: &Flow<A>, value: Value, mut f: impl FnMut(Operand)) {
     match value {
         Value::Use(o) => f(o),
@@ -1595,12 +1614,16 @@ pub fn check_moves<A: Allocator + Copy>(flow: &Flow<A>, alloc: A) -> Result<Vec<
 fn maybe_uninit_at<A: Allocator>(flow: &Flow<A>, st: &Inits<A>, blk: Block, stmt: Stmt, p: Place) -> bool {
     st.out_targets.read_uninit(flow, stmt, p,
         |root| st.place_state_at(flow, blk, stmt, root).1,
-        |q| storage_uninit_at(flow, st, blk, stmt, q))
+        |q| storage_uninit_at(flow, st, blk, stmt, q, true))
 }
 
-fn storage_uninit_at<A: Allocator>(flow: &Flow<A>, st: &Inits<A>, blk: Block, stmt: Stmt, p: Place) -> bool {
+fn storage_uninit_at<A: Allocator>(
+    flow: &Flow<A>, st: &Inits<A>, blk: Block, stmt: Stmt, p: Place, deep: bool,
+) -> bool {
     for &r in st.subtrees.subtree(p) {
-        if st.place_state_at(flow, blk, stmt, Place(r)).1 {
+        if st.place_state_at(flow, blk, stmt, Place(r)).1
+            && (deep || flow.last_deref_depth(Place(r)) <= flow.place(p).depth)
+        {
             return true;
         }
     }
@@ -1612,6 +1635,12 @@ fn storage_uninit_at<A: Allocator>(flow: &Flow<A>, st: &Inits<A>, blk: Block, st
         }
         cur = parent;
     }
+    moved_index_sibling(flow, st, blk, stmt, p, deep)
+}
+
+fn moved_index_sibling<A: Allocator>(
+    flow: &Flow<A>, st: &Inits<A>, blk: Block, stmt: Stmt, p: Place, deep: bool,
+) -> bool {
     // Guard against overlapping sibling projections (`ConstantIndex` / `Subslice` vs `Index`,
     // e.g. `let [row] = arr; &mut arr[0][...]`): check all uninitialized places of the same local
     // using `loans::overlap` so a moved-out array/slice element cannot be accessed via `Index`.
@@ -1619,7 +1648,9 @@ fn storage_uninit_at<A: Allocator>(flow: &Flow<A>, st: &Inits<A>, blk: Block, st
         let root = flow.local_place(flow.place(p).local);
         for &r in st.subtrees.subtree(root) {
             let rp = Place(r);
-            if st.place_state_at(flow, blk, stmt, rp).1 && index_slice_sibling_overlap(flow, rp, p)
+            if st.place_state_at(flow, blk, stmt, rp).1
+                && index_slice_sibling_overlap(flow, rp, p)
+                && (deep || flow.last_deref_depth(rp) <= flow.place(p).depth)
             {
                 return true;
             }
@@ -1742,7 +1773,36 @@ fn check_stmt<A: Allocator>(
 
     let dest = match flow.stmt(stmt).kind {
         StmtKind::Assign { dest, value } => {
-            for_each_operand(flow, value, |o| operand(o, &mut found));
+            if let Some((place, mutable)) = flow.raw_address(stmt) {
+                // The target may be uninitialized, but each pointer traversed
+                // to reach it must be initialized, including rebased aliases.
+                if (mutable && flow.is_out_root(place))
+                    || st.out_targets.alias_target(flow, stmt, place).is_err()
+                {
+                    found(place, MoveFindingKind::UseOfMoved);
+                }
+                // Check the original and rebased paths just as for other addresses.
+                // Only actual pointer loads need the additional overlap search.
+                let mut bad_prefix = false;
+                st.out_targets.for_each_pointer_prefix(flow, stmt, place, |parent| {
+                    if st.place_state_at(flow, blk, stmt, parent).1 {
+                        bad_prefix = true;
+                        found(parent, MoveFindingKind::UseOfMoved);
+                    }
+                });
+                if !bad_prefix {
+                    for pointer in flow.deref_pointers(place) {
+                        if st.out_targets.read_uninit(flow, stmt, pointer,
+                            |root| st.place_state_at(flow, blk, stmt, root).1,
+                            |q| storage_uninit_at(flow, st, blk, stmt, q, false))
+                        {
+                            found(pointer, MoveFindingKind::UseOfMoved);
+                        }
+                    }
+                }
+            } else {
+                for_each_operand(flow, value, |o| operand(o, &mut found));
+            }
             if let Value::Borrow { kind, place, .. } = value {
                 if (flow.is_out_root(place)
                     && matches!(kind, BorrowKind::Mut | BorrowKind::TwoPhase | BorrowKind::Out))
@@ -1757,7 +1817,7 @@ fn check_stmt<A: Allocator>(
                         Err(()) => true,
                         Ok(None) => false,
                         Ok(Some(target)) => flow.place(place).depth > 1
-                            && storage_uninit_at(flow, st, blk, stmt, target),
+                            && storage_uninit_at(flow, st, blk, stmt, target, true),
                     };
                     if invalid {
                         found(place, MoveFindingKind::UseOfMoved);
@@ -1847,14 +1907,7 @@ fn check_stmt<A: Allocator>(
                 moved_in_stmt.iter().any(|&mp| st.subtrees.is_prefix(mp, cur))
             };
             let cur_uninit = moved || st.place_state_at(flow, blk, stmt, cur).1
-                || (through && has_index_or_slice_proj(flow, cur) && {
-                    let root = flow.local_place(flow.place(cur).local);
-                    st.subtrees.subtree(root).iter().any(|&r| {
-                        let rp = Place(r);
-                        st.place_state_at(flow, blk, stmt, rp).1
-                            && index_slice_sibling_overlap(flow, rp, cur)
-                    })
-                });
+                || (through && moved_index_sibling(flow, st, blk, stmt, cur, false));
             if cur_uninit {
                 if through {
                     found(cur, MoveFindingKind::UseOfMoved);

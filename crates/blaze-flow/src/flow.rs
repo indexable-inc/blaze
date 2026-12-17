@@ -430,6 +430,9 @@ pub struct Flow<A: Allocator> {
     pub blocks: Vec<Ops, A>,
     pub stmt_block: Vec<Block, A>,
     pub operands: Vec<Operand, A>,
+    /// Sparse, in statement order. Raw pointer creation does not transfer
+    /// the source value or issue a loan. See [`Flow::raw_address`].
+    raw_addresses: Vec<(Stmt, Place, bool), A>,
     pub succ: Vec<Block, A>,
     pub loans: Vec<LoanRow, A>,
     /// `subset_base(from, into, Mid(stmt))`: the facts a statement makes (an assignment's,
@@ -455,6 +458,25 @@ pub struct Flow<A: Allocator> {
 }
 
 impl<A: Allocator> Flow<A> {
+    /// Source place and mutability of a raw address assignment, if any.
+    pub fn raw_address(&self, s: Stmt) -> Option<(Place, bool)> {
+        match self.raw_addresses.binary_search_by_key(&s, |row| row.0) {
+            Ok(i) => {
+                let (_, place, mutable) = self.raw_addresses[i];
+                Some((place, mutable))
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// A place whose storage must stay put, whether or not it carries a loan.
+    pub(crate) fn addressed_place(&self, s: Stmt) -> Option<Place> {
+        if let StmtKind::Assign { value: Value::Borrow { place, .. }, .. } = self.stmt(s).kind {
+            return Some(place);
+        }
+        self.raw_address(s).map(|(place, _)| place)
+    }
+
     /// Returns the 256-bit [`FieldMask`] for `Proj::Fields(idx)` (or [`FieldMask::ALL`] if out of range).
     #[inline]
     pub fn field_mask(&self, idx: u32) -> FieldMask {
@@ -514,6 +536,23 @@ impl<A: Allocator> Flow<A> {
     pub fn is_prefix(&self, a: Place, b: Place) -> bool {
         let (ra, rb) = (self.place(a), self.place(b));
         ra.local == rb.local && ra.depth <= rb.depth && self.ancestor(b, ra.depth) == a
+    }
+
+    /// Only the inputs of dereferences are loaded to compute a raw address.
+    pub(crate) fn deref_pointers(&self, mut p: Place) -> impl Iterator<Item = Place> + '_ {
+        core::iter::from_fn(move || loop {
+            let row = self.place(p);
+            p = row.parent?;
+            if matches!(row.proj, Some(Proj::Deref | Proj::DerefBox)) {
+                return Some(p);
+            }
+        })
+    }
+
+    /// Depth of the innermost dereference, or zero for inline storage.
+    /// A shallower pointer load cannot observe a move behind this boundary.
+    pub(crate) fn last_deref_depth(&self, p: Place) -> u32 {
+        self.deref_pointers(p).next().map_or(0, |parent| self.place(parent).depth + 1)
     }
 
     /// Whether the projections of `p` below depth `from` include a `Deref`.
@@ -715,9 +754,14 @@ impl<A: Allocator> Flow<A> {
                                 write!(f, " [{loan} in {o}]")?;
                             }
                             Value::Aggregate(ops) => {
-                                f.write_str("(")?;
-                                self.write_ops(ops, f)?;
-                                f.write_str(")")?;
+                                if let Some((place, mutable)) = self.raw_address(Stmt(s)) {
+                                    f.write_str(if mutable { "&raw mut " } else { "&raw const " })?;
+                                    self.write_place(place, f)?;
+                                } else {
+                                    f.write_str("(")?;
+                                    self.write_ops(ops, f)?;
+                                    f.write_str(")")?;
+                                }
                             }
                         }
                     }
@@ -808,6 +852,7 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
                 blocks: Vec::with_capacity_in(block_cap, alloc),
                 stmt_block: Vec::with_capacity_in(stmt_cap, alloc),
                 operands: Vec::with_capacity_in(stmt_cap, alloc),
+                raw_addresses: Vec::new_in(alloc),
                 succ: Vec::with_capacity_in(block_cap.saturating_mul(2), alloc),
                 loans: Vec::new_in(alloc),
                 subsets: Vec::new_in(alloc),
@@ -1003,6 +1048,16 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
 
     pub fn assign(&mut self, dest: Place, op: Operand, span: Span) -> Stmt {
         self.push(StmtKind::Assign { dest, value: Value::Use(op) }, span)
+    }
+
+    /// Produce a fresh pointer value. Only pointer prefixes of `place` need
+    /// initialization. The pointee itself is neither copied nor moved.
+    pub fn raw_address(&mut self, dest: Place, place: Place, mutable: bool, span: Span) -> Stmt {
+        // Linear reachability follows the aggregate edge. The side table
+        // distinguishes it from a runtime copy for flow analysis.
+        let s = self.aggregate(dest, &[Operand::Copy(place)], span);
+        self.flow.raw_addresses.push((s, place, mutable));
+        s
     }
 
     pub fn aggregate(&mut self, dest: Place, ops: &[Operand], span: Span) -> Stmt {

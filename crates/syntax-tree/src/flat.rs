@@ -841,12 +841,13 @@ impl FlatTree {
         let kinds = kinds.place(&mut block);
         let big = block.put(big);
         let marks = marks.place(&mut block);
+        let mut kept_bits = BitSliceMut::<usize>::from_words(bits.as_mut_in(&block));
         for n in 0..kept {
             let at = kept_at(n).0;
             let node = BitSlice::<usize>::from_words(&nodes[..]).contains(at as usize);
             debug_assert!(node, "element {at} is a node");
             let rank = rank_in(&nodes, &ranks, at as usize);
-            BitSliceMut::<usize>::from_words(&mut bits[..]).insert(rank);
+            kept_bits.insert(rank);
         }
         let mut before = 0;
         let kept_ranks = block.fill(kept_words, |word| {
@@ -1448,8 +1449,7 @@ impl FlatTree {
     /// `from` in its own.
     fn moved(mut self, source: Text, from: u32, to: u32) -> FlatTree {
         debug_assert!(self.lazy.is_none());
-        assert!(!self.block.is_held(), "a tree read in place is copied before it is written");
-        for mark in self.marks.iter_mut() {
+        for mark in self.marks.as_mut_in(&self.block) {
             *mark = *mark - from + to;
         }
         self.source = source;
@@ -1720,12 +1720,13 @@ impl FlatTree {
         self.kept_spliced(placed, splices, ancestors, kept, &mut spare.hashes);
         let columns = Columns { big: big.as_slice(), ..self.columns() };
         let mut tree = FlatTree::pack(source, columns, lazy, kept.len(), |n| kept[n]);
+        let words = tree.words.as_mut_in(&tree.block);
         for it in placed {
             let len = it.new_end - it.new_start;
-            let word = &mut tree.words[it.lo as usize];
+            let word = &mut words[it.lo as usize];
             *word = (*word & !(LONG << VALUE)) | len.min(LONG) << VALUE;
         }
-        for (mark, start) in tree.marks.iter_mut().enumerate() {
+        for (mark, start) in tree.marks.as_mut_in(&tree.block).iter_mut().enumerate() {
             let (from, to) = text_shift(placed, gap(placed, mark as u32 * MARK));
             *start = *start - from + to;
         }
@@ -1938,8 +1939,9 @@ impl FlatTree {
             marks: Made((len / MARK + 1) as usize, marks),
         };
         let mut tree = FlatTree::pack(source, columns, lazy, kept.len(), |n| kept[n]);
+        let words = tree.words.as_mut_in(&tree.block);
         for &(at, word) in patches.iter() {
-            tree.words[at as usize] = word;
+            words[at as usize] = word;
         }
         tree
     }

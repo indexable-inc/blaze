@@ -19,7 +19,7 @@
 //! statements walked in order), each joined by union:
 //! - maybe storage-live, forward: `StorageLive` gens, `StorageDead` kills; the arguments, and a
 //!   local with no storage statement anywhere in the body, are live from entry;
-//! - maybe borrowed, forward: a `Value::Borrow` of a place whose base is local `l` and whose
+//! - maybe borrowed, forward: a loan or raw address of a place whose base is local `l` and whose
 //!   projections hold no `Deref` gens `l` (a borrow through a pointer borrows memory outside the
 //!   local's storage); `StorageDead(l)` kills;
 //! - live by use, backward: a read gens (an operand, a borrowed place, a partly written
@@ -37,7 +37,7 @@ use blaze_own::Vec;
 use core::alloc::Allocator;
 
 use crate::bits::{self, BitWorklist, BlockBits};
-use crate::flow::{Block, Bound, Flow, Local, Operand, Place, Stmt, StmtKind, Value};
+use crate::flow::{Block, Bound, Flow, Local, Operand, Place, Stmt, StmtKind};
 use crate::moves::{Inits, for_each_operand, inits};
 use crate::record::Plant;
 
@@ -266,13 +266,14 @@ fn compute_conflicts<A: Allocator + Copy>(
                 }
                 StmtKind::Assign { dest, value } => {
                     mark_live(flow.place(dest).local, &ordinal, &mut cur, &mut matrix);
-                    for_each_operand(flow, value, |o| {
-                        if let Operand::Copy(p) | Operand::Move(p) = o {
-                            mark_live(flow.place(p).local, &ordinal, &mut cur, &mut matrix);
-                        }
-                    });
-                    if let Value::Borrow { place, .. } = value {
+                    if let Some(place) = flow.addressed_place(Stmt(s)) {
                         mark_live(flow.place(place).local, &ordinal, &mut cur, &mut matrix);
+                    } else {
+                        for_each_operand(flow, value, |o| {
+                            if let Operand::Copy(p) | Operand::Move(p) = o {
+                                mark_live(flow.place(p).local, &ordinal, &mut cur, &mut matrix);
+                            }
+                        });
                     }
                 }
                 StmtKind::Call { args, dest } => {
@@ -303,11 +304,17 @@ fn storage_step<A: Allocator>(flow: &Flow<A>, s: Stmt, row: &mut [u64]) {
 
 fn borrow_step<A: Allocator>(flow: &Flow<A>, s: Stmt, row: &mut [u64]) {
     match flow.stmt(s).kind {
-        StmtKind::Assign { value: Value::Borrow { place, .. }, .. } if !flow.deref_below(place, 0) => {
-            bits::put(row, flow.place(place).local.index(), true);
+        StmtKind::Assign { .. } => {
+            if let Some(place) = flow.addressed_place(s) {
+                if !flow.deref_below(place, 0) {
+                    bits::put(row, flow.place(place).local.index(), true);
+                }
+            }
         }
-        StmtKind::StorageDead(l) => bits::put(row, l.index(), false),
-        _ => {}
+        StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => bits::put(row, l.index(), false),
+        StmtKind::Call { .. } | StmtKind::Drop(_) | StmtKind::Activate(_) | StmtKind::Mention(_)
+        | StmtKind::Goto(_) | StmtKind::Switch { .. } | StmtKind::Return | StmtKind::Unreachable
+        | StmtKind::Suspend { .. } => {}
     }
 }
 
@@ -458,9 +465,10 @@ fn live_step<A: Allocator>(flow: &Flow<A>, init: &Inits<A>, s: Stmt, row: &mut [
     match flow.stmt(s).kind {
         StmtKind::Assign { dest, value } => {
             write(dest, row);
-            for_each_operand(flow, value, |o| read(o, row));
-            if let Value::Borrow { place, .. } = value {
+            if let Some(place) = flow.addressed_place(s) {
                 bits::put(row, local(place), true);
+            } else {
+                for_each_operand(flow, value, |o| read(o, row));
             }
             partly(dest, row);
         }

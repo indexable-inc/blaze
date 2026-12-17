@@ -12,8 +12,249 @@ use crate::flow::{BorrowKind, Flow, FlowBuilder, Local, Operand, Origin, Place, 
 use crate::loans::{BorrowFinding, Kept, LoanParts, TierOne, facts, tier_one, tier_two};
 use crate::moves::{DropKind, MoveFindingKind, MoveOut, check_moves, check_moves_planted, drop_kind, inits, move_out};
 use crate::record::{Plant, check as check_body};
+use crate::soundness_oracle::{DEFAULT_MAX_STATES, UbKind, explore_concrete_ub};
 
 const S: Span = Span { lo: 0, hi: 0 };
+
+#[test]
+fn raw_address_saves_the_base_only_for_its_current_storage_lifetime() {
+    let a = crate::test_alloc();
+    for mutable in [false, true] {
+        for (ended, projected) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut b = FlowBuilder::new_in(3, 0, a);
+            let (entry, park, resume, cancel) = (b.block(), b.block(), b.block(), b.block());
+            b.start(entry);
+            b.stmt(StmtKind::StorageLive(Local(1)), S);
+            b.assign(Place(1), Operand::Const, S);
+            let source = if projected { b.project(Place(1), Proj::Field(0)) } else { Place(1) };
+            let addr = b.raw_address(Place(2), source, mutable, S);
+            if ended {
+                b.stmt(StmtKind::StorageDead(Local(1)), S);
+                // Reuse the slot so the storage-live intersection alone cannot pass this test.
+                b.stmt(StmtKind::StorageLive(Local(1)), S);
+            }
+            b.goto(park, S);
+            b.start(park);
+            b.suspend(resume, cancel);
+            b.start(resume);
+            b.assign(Place(0), Operand::Copy(Place(2)), S);
+            b.ret(S);
+            b.start(cancel);
+            b.stmt(StmtKind::Unreachable, S);
+            let flow = b.finish().expect("raw pointer flow");
+            assert_eq!(flow.raw_address(addr), Some((source, mutable)));
+            let StmtKind::Assign { dest: Place(2), value: crate::Value::Aggregate(ops) } = flow.stmt(addr).kind else {
+                panic!("linear reachability requires an aggregate");
+            };
+            assert_eq!(flow.ops(ops), &[Operand::Copy(source)]);
+            assert!(flow.loans.is_empty());
+            let saved = crate::saved(&flow, a).expect("saved locals");
+            let plan = crate::saved_plan(&flow, a).expect("storage conflicts");
+            assert_eq!(saved.is_saved(Local(1)), !ended);
+            assert!(saved.is_saved(Local(2)));
+            assert_eq!(plan.locals.contains(&Local(1)), !ended);
+            if !ended {
+                assert_eq!(&plan.locals[..], &[Local(1), Local(2)]);
+                assert_ne!(plan.conflicts[0] & 2, 0, "pointer and target must not overlap");
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_address_preserves_the_linear_obligation_until_a_move() {
+    use crate::cert::{FlowCertError, certify_flow_with_linear};
+
+    let alloc = crate::test_alloc();
+    for consume in [false, true] {
+        let mut b = FlowBuilder::new_in(3, 1, alloc);
+        let entry = b.block();
+        b.start(entry);
+        b.raw_address(Place(2), Place(1), false, S);
+        b.assign(Place(0), if consume { Operand::Move(Place(1)) } else { Operand::Const }, S);
+        let exit = b.ret(S);
+        let flow = finish(b);
+        let mut text = String::new();
+        flow.print(&mut text).expect("print raw address");
+        assert!(text.contains("_2 = &raw const _1\n"));
+        let cert = with alloc = alloc { certify_flow_with_linear(&flow, &[Local(1)]) };
+        if consume {
+            assert!(cert.is_ok());
+        } else {
+            assert_eq!(cert.err(), Some(FlowCertError::LinearLeakAtExit { point: exit.0, local: 1 }));
+        }
+    }
+}
+
+#[test]
+fn raw_address_requires_initialized_pointer_prefixes_only() {
+    let a = crate::test_alloc();
+    for mutable in [false, true] {
+        for indirect in [false, true] {
+            let mut b = FlowBuilder::new_in(2, 0, a);
+            let entry = b.block();
+            b.start(entry);
+            b.stmt(StmtKind::StorageLive(Local(1)), S);
+            let source = if indirect { b.project(Place(1), Proj::Deref) } else { Place(1) };
+            b.raw_address(Place(0), source, mutable, S);
+            b.ret(S);
+            let flow = b.finish().expect("address of uninitialized storage");
+            let findings = check_moves(&flow, a).expect("move check");
+            assert_eq!(findings.is_empty(), !indirect);
+            let cert = with alloc = a { crate::cert::certify_flow(&flow) };
+            assert_eq!(cert.is_ok(), !indirect);
+            assert_eq!(explore_concrete_ub(&flow, DEFAULT_MAX_STATES, a).is_some(), indirect);
+            if indirect {
+                assert!(findings.iter().any(|f| f.place == Place(1) && f.kind == MoveFindingKind::UseOfMoved));
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_address_only_shallow_reads_dereferenced_pointers() {
+    use crate::cert::{FlowCertError, certify_flow};
+
+    let alloc = crate::test_alloc();
+    for mutable in [false, true] {
+        for kind in [BorrowKind::Shared, BorrowKind::Mut] {
+            for (indirect, borrow_pointee, projection) in [
+                (false, false, Proj::Deref),
+                (true, false, Proj::Deref),
+                (true, true, Proj::Deref),
+                (true, true, Proj::DerefBox),
+            ] {
+                let mut b = FlowBuilder::new_in(4, 1, alloc);
+                let r = Place(1);
+                let pointee = b.project(r, projection);
+                let origin = b.origin(false);
+                b.mentions(2, origin);
+                let entry = b.block();
+                b.start(entry);
+                let loan = b.borrow(Place(2), kind, if borrow_pointee { pointee } else { r }, origin, S);
+                let addr = b.raw_address(Place(3), if indirect { pointee } else { r }, mutable, S);
+                b.assign(Place(3), Operand::Move(Place(2)), S);
+                b.assign(Place(0), Operand::Const, S);
+                b.ret(S);
+                let flow = finish(b);
+                let mut accesses = Vec::new();
+                crate::loans::for_each_access(&flow, addr, |a| accesses.push((a.place, a.write, a.deep)));
+                if indirect {
+                    assert_eq!(accesses, [(r, false, false), (Place(3), true, false)]);
+                } else {
+                    assert_eq!(accesses, [(Place(3), true, false)]);
+                }
+                let rec = check_body(&flow, alloc).expect("borrow check");
+                assert!(rec.moves.is_empty());
+                let cert = with alloc = alloc { certify_flow(&flow) };
+                let ub = explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc);
+                if indirect && !borrow_pointee && kind == BorrowKind::Mut {
+                    assert_eq!(&rec.borrows[..], &[BorrowFinding::Invalidated {
+                        at: Point::start(addr), loan, span: S, returned: false,
+                    }]);
+                    assert_eq!(cert.err(), Some(FlowCertError::LoanConflict { point: addr.0, loan: loan.0 }));
+                    assert!(matches!(ub.expect("pointer read").kind, UbKind::MutAliasing { stmt, .. } if stmt == addr));
+                } else {
+                    assert!(rec.borrows.is_empty());
+                    assert!(cert.is_ok());
+                    assert!(ub.is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_address_of_moved_box_contents_still_has_a_live_pointer() {
+    let alloc = crate::test_alloc();
+    let mut b = FlowBuilder::new_in(3, 1, alloc);
+    let pointee = b.project(Place(1), Proj::DerefBox);
+    let entry = b.block();
+    b.start(entry);
+    b.assign(Place(2), Operand::Move(pointee), S);
+    b.raw_address(Place(0), pointee, false, S);
+    b.ret(S);
+    let flow = finish(b);
+    assert!(kinds(&flow).is_empty());
+    let cert = with alloc = alloc { crate::cert::certify_flow(&flow) };
+    assert!(cert.is_ok());
+    assert!(explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc).is_none());
+}
+
+#[test]
+fn raw_address_at_an_overlapping_index_requires_the_box_but_not_its_contents() {
+    use crate::cert::{FlowCertError, certify_flow};
+
+    let alloc = crate::test_alloc();
+    for in_pair in [false, true] {
+        for move_contents in [false, true] {
+            let mut b = FlowBuilder::new_in(3, 1, alloc);
+            let first = b.project(Place(1), Proj::ConstantIndex { offset: 0, min_length: 2, from_end: false });
+            let indexed = b.project(Place(1), Proj::Index);
+            let first_box = if in_pair { b.project(first, Proj::Field(0)) } else { first };
+            let pointer = if in_pair { b.project(indexed, Proj::Field(0)) } else { indexed };
+            let moved = if move_contents { b.project(first_box, Proj::DerefBox) } else { first_box };
+            let pointee = b.project(pointer, Proj::DerefBox);
+            let entry = b.block();
+            b.start(entry);
+            b.assign(Place(2), Operand::Move(moved), S);
+            let addr = b.raw_address(Place(0), pointee, false, S);
+            b.ret(S);
+            let flow = finish(b);
+            let cert = with alloc = alloc { certify_flow(&flow) };
+            let ub = explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc);
+            if move_contents {
+                assert!(kinds(&flow).is_empty());
+                assert!(cert.is_ok());
+                assert!(ub.is_none());
+            } else {
+                assert_eq!(kinds(&flow), [(addr, pointer, MoveFindingKind::UseOfMoved)]);
+                assert_eq!(cert.err(), Some(FlowCertError::UseAfterMoveOrUninit { point: addr.0, local: 1 }));
+                assert_eq!(ub.expect("index may be zero").kind,
+                    UbKind::UseAfterMoveOrUninit { stmt: addr, local: Local(1), cell: 0 });
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_address_at_an_overlapping_index_conflicts_only_with_a_mutable_loan_of_the_box() {
+    use crate::cert::{FlowCertError, certify_flow};
+
+    let alloc = crate::test_alloc();
+    for borrow_contents in [false, true] {
+        let mut b = FlowBuilder::new_in(4, 1, alloc);
+        let first = b.project(Place(1), Proj::ConstantIndex { offset: 0, min_length: 2, from_end: false });
+        let borrowed = if borrow_contents { b.project(first, Proj::DerefBox) } else { first };
+        let pointer = b.project(Place(1), Proj::Index);
+        let pointee = b.project(pointer, Proj::DerefBox);
+        let origin = b.origin(false);
+        b.mentions(2, origin);
+        let entry = b.block();
+        b.start(entry);
+        let loan = b.borrow(Place(2), BorrowKind::Mut, borrowed, origin, S);
+        let addr = b.raw_address(Place(3), pointee, false, S);
+        b.assign(Place(3), Operand::Move(Place(2)), S);
+        b.assign(Place(0), Operand::Const, S);
+        b.ret(S);
+        let flow = finish(b);
+        let rec = check_body(&flow, alloc).expect("borrow check");
+        assert!(rec.moves.is_empty());
+        let cert = with alloc = alloc { certify_flow(&flow) };
+        let ub = explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc);
+        if borrow_contents {
+            assert!(rec.borrows.is_empty());
+            assert!(cert.is_ok());
+            assert!(ub.is_none());
+        } else {
+            assert_eq!(&rec.borrows[..], &[BorrowFinding::Invalidated {
+                at: Point::start(addr), loan, span: S, returned: false,
+            }]);
+            assert_eq!(cert.err(), Some(FlowCertError::LoanConflict { point: addr.0, loan: loan.0 }));
+            assert!(matches!(ub.expect("index may be zero").kind, UbKind::MutAliasing { stmt, .. } if stmt == addr));
+        }
+    }
+}
 
 // ---------------------------------------------------------------- random flows from a tape
 
@@ -184,13 +425,21 @@ fn oracle_moves(flow: &Flow<blaze_own::Alloc<'static>>) -> Result<Found, Broke> 
         let mut seen = un.clone();
         match flow.stmt(s).kind {
             StmtKind::Assign { dest: d, value } => {
-                crate::moves::for_each_operand(flow, value, |o| {
-                    operand(&seen, o);
-                    if let Operand::Move(p) = o {
-                        set(&mut seen, p, true);
-                    }
-                    moved.push(o);
-                });
+                if let Some((source, _)) = flow.raw_address(s) {
+                    crate::moves::for_each_pointer_prefix(flow, source, |pointer| {
+                        if un[pointer.index()] {
+                            found.insert((at, pointer, MoveFindingKind::UseOfMoved));
+                        }
+                    });
+                } else {
+                    crate::moves::for_each_operand(flow, value, |o| {
+                        operand(&seen, o);
+                        if let Operand::Move(p) = o {
+                            set(&mut seen, p, true);
+                        }
+                        moved.push(o);
+                    });
+                }
                 if let crate::flow::Value::Borrow { place, .. } = value {
                     if maybe(&un, place) {
                         found.insert((at, place, MoveFindingKind::UseOfMoved));
@@ -1548,7 +1797,15 @@ fn stmt_level_check_moves_oracle(
         };
         let dest = match flow.stmt(stmt).kind {
             StmtKind::Assign { dest, value } => {
-                crate::moves::for_each_operand(flow, value, |o| operand(o, &mut found));
+                if let Some((source, _)) = flow.raw_address(stmt) {
+                    crate::moves::for_each_pointer_prefix(flow, source, |pointer| {
+                        if crate::bits::test(urow, pointer.index()) {
+                            found(pointer, MoveFindingKind::UseOfMoved);
+                        }
+                    });
+                } else {
+                    crate::moves::for_each_operand(flow, value, |o| operand(o, &mut found));
+                }
                 if let crate::Value::Borrow { place, .. } = value {
                     if crate::moves::maybe_uninit(flow, urow, place) {
                         found(place, MoveFindingKind::UseOfMoved);
@@ -2013,13 +2270,14 @@ fn block_grain_facts_equals_statement_level_oracle() {
         let local = |p: Place| flow.place(p).local;
         match flow.stmt(s).kind {
             StmtKind::Assign { dest, value } => {
-                for_each_operand(&flow, value, |op| {
-                    if let Operand::Copy(p) | Operand::Move(p) = op {
-                        used(local(p));
-                    }
-                });
-                if let Value::Borrow { place, .. } = value {
+                if let Some(place) = flow.addressed_place(s) {
                     used(local(place));
+                } else {
+                    for_each_operand(&flow, value, |op| {
+                        if let Operand::Copy(p) | Operand::Move(p) = op {
+                            used(local(p));
+                        }
+                    });
                 }
                 if flow.place(dest).depth > 0 {
                     used(local(dest));

@@ -10,9 +10,8 @@
 //! a block is freeing its bytes.
 //!
 //! A tree read in place (`image.rs`) borrows its columns from the bytes its block holds (a
-//! range of the mapped image), which are read-only: `flat.rs` writes a column only of a tree
-//! it has just packed (an edit's patches, a moved part's marks, on a fresh copy), never one
-//! read in place, which `FlatTree::moved` asserts ([`Block::is_held`]).
+//! range of the mapped image), which are read-only. [`Col::as_mut_in`] checks that a write
+//! targets the block's own allocation before forming a mutable slice.
 //!
 //! What the safe version costs: a `Box<[T]>` per column is twelve allocations and frees a tree
 //! instead of one, for every parse, every lazy node's part (most trees are small parts, where
@@ -27,7 +26,7 @@ use core::{
     hash::{Hash, Hasher},
     marker::PhantomData,
     mem::{align_of, needs_drop, size_of, size_of_val},
-    ops::{Deref, DerefMut},
+    ops::Deref,
     ptr::{self, NonNull},
     slice,
 };
@@ -79,7 +78,7 @@ const _: () = assert!(
 /// # Safety
 ///
 /// As [`Plain`], except that `Self` may have padding.
-pub(super) unsafe trait Viewable: Copy + 'static {}
+pub(super) unsafe trait Viewable: Copy + Send + Sync + 'static {}
 
 // SAFETY: `Plain`.
 unsafe impl Viewable for u32 {}
@@ -248,13 +247,13 @@ impl Block {
         let mut at = 0;
         for part in parts {
             assert!(part.len() <= len - at, "parts of more than the {len} values placed");
-            // SAFETY: `at + part.len() <= len` (the assert above), so slot `at` is in the room
-            // `place` gave for `len` `T`s or one past its end; past it would be out of bounds.
-            let to = unsafe { ptr.add(at) };
             // SAFETY: slots `at..at + part.len()` of the room `place` gave, aligned for `T`, past
             // every column placed before and in another allocation from any slice outside the
-            // block, so not overlapping `part`; no earlier part wrote them.
-            unsafe { ptr::copy_nonoverlapping(part.as_ptr(), to.as_ptr(), part.len()) };
+            // block, so not overlapping `part`; the assertion bounds the offset even for an
+            // empty part one past the end.
+            unsafe {
+                ptr::copy_nonoverlapping(part.as_ptr(), ptr.as_ptr().wrapping_add(at), part.len())
+            };
             at += part.len();
         }
         assert_eq!(at, len, "parts of fewer than the values placed");
@@ -266,12 +265,9 @@ impl Block {
         let ptr = self.place::<T>(len);
         for n in 0..len {
             let value = make(n);
-            // SAFETY: `n < len`: slot `n` is in the room `place` gave for `len` `T`s.
-            let slot = unsafe { ptr.add(n) };
-            // SAFETY: `slot` is aligned for `T` and no column overlaps it (`place`); what it held
-            // needs no drop (`place`'s assert), so overwriting it leaks nothing. If `make`
-            // panics, the column is never made and its slots are never read.
-            unsafe { slot.write(value) };
+            // SAFETY: `n < len` selects an aligned slot in the exclusive range from `place`.
+            // No value needs drop. If `make` panics, the column is never published.
+            unsafe { ptr.as_ptr().wrapping_add(n).write(value) };
         }
         Col { ptr, len, _of: PhantomData }
     }
@@ -297,7 +293,8 @@ pub(super) struct Col<T> {
     _of: PhantomData<T>,
 }
 
-// SAFETY: a column is `T`s its tree owns alone, as a `Box<[T]>` is.
+// SAFETY: placed values move with their tree as a Box<[T]> would. Borrowed values may
+// be shared with other trees, but Block::borrow requires Viewable, hence Sync.
 unsafe impl<T: Send> Send for Col<T> {}
 // SAFETY: as for `Send`: `&Col<T>` lends only `&[T]`.
 unsafe impl<T: Sync> Sync for Col<T> {}
@@ -323,19 +320,29 @@ impl<T> Deref for Col<T> {
         // SAFETY: the `len` `T`s at `ptr` were written by `put`, `put_joined` or `fill` (none
         // for `empty`), or are stored bytes that are a valid `T` whatever they hold (`borrow`,
         // `Viewable`), aligned, and stay allocated while this column lives (the module's
-        // invariant: a block holds the stored bytes it lends). They are written only through
-        // `&mut self`, and no other column overlaps them (`place`). A column moved out of its
-        // tree would read freed bytes here.
+        // invariant: a block holds the stored bytes it lends). Placed columns are disjoint
+        // and written only through `&mut self`. Borrowed columns are read-only.
         unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
 
-impl<T> DerefMut for Col<T> {
+impl<T> Col<T> {
+    /// Mutable access requires the block that owns this column's writable storage.
     #[inline]
-    fn deref_mut(&mut self) -> &mut [T] {
-        // SAFETY: as for `deref`; `&mut self` is the only way to these `T`s, as no other column
-        // overlaps them and a column is neither `Clone` nor `Copy`. A borrowed column is never
-        // written (the module's invariant): its bytes are shared, read-only.
+    pub(super) fn as_mut_in<'a>(&'a mut self, block: &'a Block) -> &'a mut [T] {
+        if self.len == 0 {
+            return &mut [];
+        }
+        let offset = self.ptr.addr().get().wrapping_sub(block.ptr.addr().get());
+        let bytes = size_of::<T>().checked_mul(self.len).expect("column size overflow");
+        assert!(
+            offset <= block.filled && bytes <= block.filled - offset,
+            "column outside writable storage"
+        );
+        // SAFETY: as for deref, the column is live, initialized and aligned. The range
+        // check excludes read-only image bytes, which cannot overlap the live allocation.
+        // Only place creates columns in it, disjoint and never cloned. Keep the original
+        // column pointer's provenance and borrow both the column and owner for the write.
         unsafe { slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
@@ -523,7 +530,7 @@ mod tests {
             assert_eq!(block.filled, block.size(), "seed {seed}");
             assert_eq!((&*a, &*b, &*c, &*d), (&words[..], &wide[..], &pairs[..], &kinds[..]));
             assert!(e.iter().enumerate().all(|(n, &it)| it == n as u64 * 3), "seed {seed}");
-            if let Some(first) = a.first_mut() {
+            if let Some(first) = a.as_mut_in(&block).first_mut() {
                 *first = 1;
                 assert_eq!((&*b, &*c), (&wide[..], &pairs[..]), "a write stays in its column");
             }
@@ -563,6 +570,29 @@ mod tests {
     fn a_column_past_the_room_is_refused() {
         let mut block = Block::new(room::<u32>(0, 3));
         let _ = block.put(&[1u32, 2, 3, 4]);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside writable storage")]
+    fn image_columns_cannot_be_borrowed_mutably() {
+        #[repr(align(4))]
+        struct Aligned([u8; 4]);
+        static WORD: Aligned = Aligned([0; 4]);
+        let mut block = Block::holding(4, Bytes::from_static(&WORD.0));
+        let mut owned = block.put(&[0u32]);
+        owned.as_mut_in(&block)[0] = 1;
+        let mut shared = block.borrow::<u32>(0, 1).expect("aligned stored word");
+        assert_eq!(shared[0], 0);
+        let _ = shared.as_mut_in(&block);
+    }
+
+    #[test]
+    fn empty_and_zero_sized_columns_need_no_allocation() {
+        let mut block = Block::new(0);
+        let mut empty = block.put::<u64>(&[]);
+        let mut units = block.fill(3, |_| ());
+        assert!(empty.as_mut_in(&block).is_empty());
+        assert_eq!(units.as_mut_in(&block).len(), 3);
     }
 
     /// A block holding stored bytes owns its allocation: made once and not freed while it

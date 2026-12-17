@@ -829,6 +829,23 @@ fn everything(tape: &Tape) -> Everything {
 }
 
 #[test]
+fn debug_reborrows_mutable_slices_and_preserves_pointer_metadata() {
+    let mut values = [10u32, 20, 30];
+    let slice = &mut values[1..];
+    debug_oracle(&slice).unwrap_or_else(|broke| panic!("{broke:?}"));
+    let wide = core::ptr::from_mut(&mut *slice);
+    let thin = wide.cast::<u32>();
+    debug_oracle(&thin).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&thin.cast_const()).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&wide).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&wide.cast_const()).unwrap_or_else(|broke| panic!("{broke:?}"));
+    slice[0] += 1;
+    assert_eq!(values[1], 21);
+    debug_oracle(&[(); 3]).unwrap_or_else(|broke| panic!("{broke:?}"));
+    debug_oracle(&[(); 0]).unwrap_or_else(|broke| panic!("{broke:?}"));
+}
+
+#[test]
 fn debug_form_matches_derive_debug() {
     for shape in &SHAPES {
         debug_oracle(shape).unwrap_or_else(|broke| panic!("{broke:?}"));

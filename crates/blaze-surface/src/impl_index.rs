@@ -789,6 +789,7 @@ impl<'a> DirectoryView<'a> {
 
     /// # Safety
     /// `Self::read` succeeded for this exact immutable slice at this address.
+    // SAFETY: the caller preserves the directory's validated bytes and alignment.
     pub unsafe fn trusted(buffer: &'a [u8]) -> Self {
         // SAFETY: read accepted this identical, unchanged range at the same address
         // with open_as::<DirectoryRoot>(buffer, DIRECTORY_SCHEMA).
@@ -868,6 +869,7 @@ impl<'a> BucketView<'a> {
 
     /// # Safety
     /// `Self::read` succeeded for this exact immutable slice at this address.
+    // SAFETY: the caller preserves the bucket's validated bytes and alignment.
     pub unsafe fn trusted(buffer: &'a [u8]) -> Result<Self, FormatError> {
         // SAFETY: read accepted this identical, unchanged range at the same address
         // with open_as::<BucketRoot>(buffer, BUCKET_SCHEMA).
@@ -970,6 +972,7 @@ impl<'a> NoImplsOfView<'a> {
 
     /// # Safety
     /// `Self::read` succeeded for this exact immutable slice at this address.
+    // SAFETY: the caller preserves the no-impls record's validated bytes and alignment.
     pub unsafe fn trusted(buffer: &'a [u8]) -> Self {
         // SAFETY: read accepted this identical, unchanged range at the same address
         // with open_as::<NoImplsRoot>(buffer, NO_IMPLS_SCHEMA).

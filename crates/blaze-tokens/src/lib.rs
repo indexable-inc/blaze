@@ -20,6 +20,7 @@
 //! blaze-scope, blaze-ladder), so no reader depends on the expander.
 
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(allocator_api, register_tool)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]

@@ -23,6 +23,7 @@ impl<'a> CrateRootView<'a> {
     /// earlier in this process, and they have not changed since. The one caller is
     /// blaze-scope's names record, whose `Verified` proof is made only by running `read` on the
     /// crate root it holds.
+    // SAFETY: the caller preserves the checked root, columns and UTF-8 strings in place.
     pub unsafe fn trusted(buffer: &'a [u8]) -> CrateRootView<'a> {
         // SAFETY: `read` began with `blaze_format::open::<CrateRootRoot>(buffer)`, which
         // returned `Ok` for these unchanged bytes at this address (the caller's promise).

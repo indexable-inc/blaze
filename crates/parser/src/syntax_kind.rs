@@ -4,7 +4,7 @@
 #[rustfmt::skip]
 mod generated;
 pub(crate) mod keywords;
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "checked conversion to the contiguous repr(u16) SyntaxKind")]
 mod raw;
 
 use crate::Edition;

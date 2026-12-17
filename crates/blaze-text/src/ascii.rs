@@ -1,5 +1,5 @@
 //! [`Ascii<N>`]: a stack buffer of ASCII bytes filled from either end, read as a `str` with no
-//! check. The one `unsafe` of the crate.
+//! check.
 //!
 //! The invariant: every byte in `bytes[start..end]` is below 0x80. It holds by construction:
 //! the only writes are [`Ascii::front`]/[`Ascii::back`], which assert the byte is ASCII (the

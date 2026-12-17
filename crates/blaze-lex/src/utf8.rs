@@ -70,7 +70,15 @@ pub fn validate(cpu: Cpu, bytes: &[u8]) -> Result<Utf8<'_>, Invalid> {
     match invalid {
         Some(valid_up_to) => Err(Invalid { valid_up_to }),
         None => {
-            // SAFETY: the check found no invalid sequence in `bytes`, so they are UTF-8.
+            // Catch a false acceptance in differential tests before it can create an invalid str.
+            #[cfg(test)]
+            assert!(core::str::from_utf8(bytes).is_ok(), "validator accepted invalid UTF-8");
+            // SAFETY: the scalar path checks lead ranges, restricted second bytes
+            // and every continuation. The vector path checks the same restrictions
+            // with pair tables and continuation masks, carrying the previous lanes
+            // across blocks. ASCII padding rejects partial tail sequences and
+            // `incomplete` catches truncation at an exact block boundary. Neither
+            // path changes the shared bytes between validation and this conversion.
             let text = unsafe { core::str::from_utf8_unchecked(bytes) };
             Ok(Utf8 { text })
         }

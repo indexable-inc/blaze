@@ -31,10 +31,9 @@
 //! Strings and characters are escaped exactly as `{:?}` escapes them, non-ASCII included
 //! (`char::escape_debug`: non-printable and grapheme-extending characters as `\u{..}`).
 //!
-//! Two traps of the pinned nightly, kept clear of. Reflection's `info()` panics the compiler
+//! The pinned nightly's reflection `info()` panics the compiler
 //! on every tuple (crates/blaze-std/src/own/raw.rs says where), so a tuple is known by its
-//! name (`(`) and never asked of `info()`. And a reference's pointee is asked its size before
-//! its kind, so a pointee that is a tuple is never asked of `info()` either.
+//! name (`(`) and never asked of `info()`. References use typed reborrows.
 
 use core::alloc::Allocator;
 use core::any::TypeId;
@@ -68,6 +67,57 @@ impl<T> Reflect for T {
     #[inline]
     fn reflect(&self, out: &mut dyn Put, plant: TextPlant) {
         sized(self, out, plant);
+    }
+}
+
+// Keep references and arrays typed while visiting their elements.
+trait Indirect {
+    fn visit(&self, out: &mut dyn Put, plant: TextPlant);
+}
+
+impl<T> Indirect for &T {
+    fn visit(&self, out: &mut dyn Put, plant: TextPlant) {
+        sized(*self, out, plant);
+    }
+}
+
+impl<T> Indirect for &mut T {
+    fn visit(&self, out: &mut dyn Put, plant: TextPlant) {
+        sized(&**self, out, plant);
+    }
+}
+
+impl Indirect for &str {
+    fn visit(&self, out: &mut dyn Put, _: TextPlant) {
+        str_debug(self, out);
+    }
+}
+
+impl Indirect for &mut str {
+    fn visit(&self, out: &mut dyn Put, _: TextPlant) {
+        str_debug(self, out);
+    }
+}
+
+impl<T> Indirect for &[T] {
+    fn visit(&self, out: &mut dyn Put, plant: TextPlant) {
+        let mut list = DebugList::new(out, b'[', b']');
+        for item in *self {
+            list.entry_with(|o| sized(item, o, plant));
+        }
+        list.finish();
+    }
+}
+
+impl<T> Indirect for &mut [T] {
+    fn visit(&self, out: &mut dyn Put, plant: TextPlant) {
+        (&**self).visit(out, plant);
+    }
+}
+
+impl<T, const N: usize> Indirect for [T; N] {
+    fn visit(&self, out: &mut dyn Put, plant: TextPlant) {
+        self.as_slice().visit(out, plant);
     }
 }
 
@@ -156,22 +206,15 @@ struct Parts {
 enum Form {
     /// The type's own [`DebugForm`].
     Own(DynMetadata<dyn DebugForm>),
-    /// A type's `core::fmt::Debug` impl when reflection cannot read its variants/fields.
+    /// The concrete type's `core::fmt::Debug` implementation.
     CoreDebug(DynMetadata<dyn core::fmt::Debug>),
     Bool,
     Char,
     Unsigned(usize),
     Signed(usize),
     Float(usize),
-    /// `&str` or `&mut str`.
-    Str,
-    /// `&[E]` or `&mut [E]`.
-    Slice { element: DynMetadata<dyn Reflect>, stride: usize },
-    /// `[E; len]`.
-    Array { element: DynMetadata<dyn Reflect>, stride: usize, len: usize },
-    /// `&U` or `&mut U`, `U` sized.
-    To(DynMetadata<dyn Reflect>),
-    /// A raw pointer or a function pointer: written as its address, as `{:?}` does.
+    Indirect(DynMetadata<dyn Indirect>),
+    /// A function pointer with the size of a data pointer.
     Address,
     Tuple(&'static [Field]),
     Struct(Parts),
@@ -179,9 +222,12 @@ enum Form {
 
 /// # Safety
 ///
-/// `at` points at a live value whose type `form` was read from.
+/// SAFETY: `at` must come from an aligned shared borrow of the exact type
+/// described by `form`, valid through all callbacks made by the walk.
 unsafe fn walk(form: Form, at: *const u8, out: &mut dyn Put, plant: TextPlant) {
-    // SAFETY (every read below): the form says what type is at `at`, and it is aligned for it.
+    // SAFETY: the caller pairs this borrow with its own reflected layout.
+    // Each vtable belongs to this type, primitive reads match its kind and
+    // width, and tuple offsets select live fields within the same allocation.
     unsafe {
         match form {
             Form::Own(own) => {
@@ -220,14 +266,11 @@ unsafe fn walk(form: Form, at: *const u8, out: &mut dyn Put, plant: TextPlant) {
             Form::Float(4) => _ = out.float_debug(at.cast::<f32>().read()),
             Form::Float(8) => _ = out.float_debug(at.cast::<f64>().read()),
             Form::Float(_) | Form::Signed(_) | Form::Unsigned(_) => panic!("unsupported numeric width"),
-            Form::Str => str_debug(&*at.cast::<*const str>().read(), out),
-            Form::Slice { element, stride } => {
-                let slice = at.cast::<*const [u8]>().read();
-                elements(slice.cast::<u8>(), slice.len(), stride, element, out, plant);
+            Form::Indirect(write) => {
+                let value = &*ptr::from_raw_parts::<dyn Indirect>(at.cast::<()>(), write);
+                value.visit(out, plant);
             }
-            Form::Array { element, stride, len } => elements(at, len, stride, element, out, plant),
-            Form::To(write) => field(at.cast::<*const u8>().read(), write, out, plant),
-            Form::Address => address(at.cast::<usize>().read(), out),
+            Form::Address => address(at.cast::<*const ()>().read_unaligned().addr(), out),
             // `()`: `core` writes it as the text `()`, not as a tuple of nothing.
             Form::Tuple([]) => out.put_str("()"),
             Form::Tuple(fields) => {
@@ -243,32 +286,11 @@ unsafe fn walk(form: Form, at: *const u8, out: &mut dyn Put, plant: TextPlant) {
     }
 }
 
-/// `[a, b]` from `len` elements `stride` bytes apart.
-///
-/// # Safety
-///
-/// `at` points at `len` live values of the type `write` is for, `stride` bytes apart.
-unsafe fn elements(
-    at: *const u8,
-    len: usize,
-    stride: usize,
-    write: DynMetadata<dyn Reflect>,
-    out: &mut dyn Put,
-    plant: TextPlant,
-) {
-    let mut list = DebugList::new(out, b'[', b']');
-    for i in 0..len {
-        // SAFETY: element `i` of `len`, per the caller.
-        list.entry_with(|o| unsafe { field(at.add(i * stride), write, o, plant) });
-    }
-    list.finish();
-}
-
 /// `Name`, `Name(a, b)` or `Name { x: a, y: b }` (or their pretty forms).
 ///
 /// # Safety
 ///
-/// `at` points at a live value with these parts.
+/// SAFETY: `at` points at a live shared value with these exact reflected parts.
 unsafe fn parts(at: *const u8, parts: Parts, out: &mut dyn Put, plant: TextPlant) {
     if parts.fields.is_empty() {
         out.put_str(parts.name);
@@ -326,7 +348,8 @@ fn field_name(name: &'static str, plant: TextPlant) -> &'static str {
 ///
 /// # Safety
 ///
-/// `at` points at a live, possibly packed value of the type `write` is for.
+/// SAFETY: `at` points at a live, possibly packed shared field of the type
+/// `write` is for, valid throughout the call.
 unsafe fn field(at: *const u8, write: DynMetadata<dyn Reflect>, out: &mut dyn Put, plant: TextPlant) {
     if at.addr() % write.align_of() != 0 {
         out.put_str("<unaligned>");
@@ -420,28 +443,24 @@ fn form_of(id: TypeId, name: &'static str, align: usize) -> Form {
         }
         refuse(name, "is a float of a width blaze-text writes no debug form for");
     }
-    if let TypeKind::Reference = kind {
-        return match id.points_to() {
-            Some(pointee) => pointee_form(pointee, name),
-            None => refuse(name, "is a reference reflection names no pointee for"),
+    if let TypeKind::Reference | TypeKind::Array = kind {
+        return match id.trait_info_of::<dyn Indirect>() {
+            Some(write) => Form::Indirect(write.get_vtable()),
+            None => refuse(name, "has no typed reference or array traversal"),
         };
     }
-    if let TypeKind::Pointer | TypeKind::FnPtr = kind {
+    if let TypeKind::FnPtr = kind {
+        if size != size_of::<*const ()>() {
+            refuse(name, "has a function address wider or narrower than a data pointer");
+        }
         return Form::Address;
-    }
-    if let TypeKind::Array = kind {
-        return match id.element_ty() {
-            Some(element) => {
-                let len = id.array_len();
-                Form::Array { element: reflect_of(element, name), stride: if len == 0 { 0 } else { size / len }, len }
-            }
-            None => refuse(name, "is an array reflection names no element type for"),
-        };
     }
     if let TypeKind::Struct = kind {
         let fields = fields_of(id, 0, name);
         return Form::Struct(Parts { align, name: short_name(name), fields, named: named(fields) });
     }
+    // Raw pointers reach core's Debug impl for every PointeeSized target,
+    // preserving wide metadata without assuming a pointer layout.
     if let Some(dbg) = id.trait_info_of::<dyn core::fmt::Debug>() {
         return Form::CoreDebug(dbg.get_vtable());
     }
@@ -489,54 +508,21 @@ fn refuse_enum(id: TypeId, name: &'static str) -> ! {
         panic!("{}", join(&[why, name, cannot, "`impl blaze_text::DebugForm for ", short_name(name), " { .. }`"]));
     }
     // `blaze_text::debug_variants!(Name { A, B, C });`
-    let room = 2 * count + 6;
-    let pieces = allocate::<&str>(room);
-    let mut n = 0;
-    n = push(pieces, room, n, why);
-    n = push(pieces, room, n, name);
-    n = push(pieces, room, n, cannot);
-    n = push(pieces, room, n, "`blaze_text::debug_variants!(");
-    n = push(pieces, room, n, short_name(name));
+    let room = count.checked_mul(2).expect("enum too large").checked_add(6).expect("enum too large");
+    let mut pieces = Table::new(room);
+    pieces.push(why);
+    pieces.push(name);
+    pieces.push(cannot);
+    pieces.push("`blaze_text::debug_variants!(");
+    pieces.push(short_name(name));
     let mut i = 0;
     while i < count {
-        n = push(pieces, room, n, if i == 0 { " { " } else { ", " });
-        n = push(pieces, room, n, id.variant(i).name());
+        pieces.push(if i == 0 { " { " } else { ", " });
+        pieces.push(id.variant(i).name());
         i += 1;
     }
-    n = push(pieces, room, n, " });`");
-    panic!("{}", join(keep(pieces, n)))
-}
-
-/// `piece` at `pieces[n]`, of `room`; the next `n`.
-#[rustc_comptime]
-fn push(pieces: *mut &'static str, room: usize, n: usize, piece: &'static str) -> usize {
-    assert!(n < room, "blaze-text: the refusal's pieces outgrew their room");
-    // SAFETY: `n < room`, the room `pieces` was allocated with.
-    unsafe { pieces.add(n).write(piece) };
-    n + 1
-}
-
-/// The form of a reference to `pointee`.
-#[rustc_comptime]
-fn pointee_form(pointee: TypeId, name: &'static str) -> Form {
-    // A sized pointee (perhaps a tuple, so asked its size first) is written by its own form.
-    if pointee.size().is_some() {
-        return Form::To(reflect_of(pointee, name));
-    }
-    let kind = &pointee.info().kind;
-    if let TypeKind::Str(_) = kind {
-        return Form::Str;
-    }
-    if let TypeKind::Slice = kind {
-        return match pointee.element_ty() {
-            Some(element) => match element.size() {
-                Some(stride) => Form::Slice { element: reflect_of(element, name), stride },
-                None => refuse(name, "is a slice of unsized elements"),
-            },
-            None => refuse(name, "is a slice reflection names no element type for"),
-        };
-    }
-    refuse(name, "points at a `dyn` or another unsized type: implement `blaze_text::DebugForm` for it")
+    pieces.push(" });`");
+    panic!("{}", join(pieces.keep()))
 }
 
 /// The vtable of [`Reflect`] for the sized type `id`, reached from the type `name`.
@@ -578,33 +564,51 @@ fn fields_of(id: TypeId, variant: usize, parent: &'static str) -> &'static [Fiel
     if count == 0 {
         return &[];
     }
-    let at = allocate::<Field>(count);
+    let mut fields = Table::new(count);
     let mut i = 0;
     while i < count {
         let field = id.field(variant, i);
-        let name = field.name();
-        // SAFETY: `at` holds `count` fields' room; `i < count`.
-        unsafe { at.add(i).write(Field { name, offset: field.offset(), write: reflect_of(field.type_id(), parent) }) };
+        fields.push(Field { name: field.name(), offset: field.offset(), write: reflect_of(field.type_id(), parent) });
         i += 1;
     }
-    keep(at, count)
+    fields.keep()
 }
 
-/// Room for `count` values in the compile-time heap.
-#[rustc_comptime]
-fn allocate<T>(count: usize) -> *mut T {
-    // SAFETY: a fresh compile-time allocation of `count` values' size at their alignment.
-    unsafe { core::intrinsics::const_allocate(size_of::<T>() * count, align_of::<T>()).cast::<T>() }
+/// Unique compile-time storage. Only the initialized prefix may be published.
+struct Table<T> {
+    at: *mut T,
+    capacity: usize,
+    len: usize,
 }
 
-/// The `count` values written at `at`, kept in the binary as a slice.
-#[rustc_comptime]
-fn keep<T>(at: *mut T, count: usize) -> &'static [T] {
-    // SAFETY: `at` is a compile-time allocation from `allocate`, its `count` values all
-    // written; made global, it is immutable and lives for the program.
-    unsafe {
-        let kept = core::intrinsics::const_make_global(at.cast::<u8>()).cast::<T>();
-        core::slice::from_raw_parts(kept, count)
+impl<T: Copy + 'static> Table<T> {
+    #[rustc_comptime]
+    fn new(capacity: usize) -> Self {
+        let bytes = size_of::<T>().checked_mul(capacity).expect("debug table size overflow");
+        assert!(bytes != 0 && bytes <= isize::MAX.cast_unsigned(), "invalid debug table size");
+        // SAFETY: the nonempty allocation fits in isize, and T supplies its alignment.
+        let at = unsafe { core::intrinsics::const_allocate(bytes, align_of::<T>()).cast::<T>() };
+        assert!(!at.is_null(), "debug table allocation failed");
+        Self { at, capacity, len: 0 }
+    }
+
+    #[rustc_comptime]
+    fn push(&mut self, item: T) {
+        assert!(self.len < self.capacity, "debug table full");
+        // SAFETY: this table owns the allocation. The checked next slot lies
+        // within it, is aligned for T, and has never been exposed by reference.
+        unsafe { self.at.add(self.len).write(item) };
+        self.len += 1;
+    }
+
+    #[rustc_comptime]
+    fn keep(self) -> &'static [T] {
+        // SAFETY: push initializes every element below len. Consuming the only
+        // writer freezes the allocation, and every element has a static lifetime.
+        unsafe {
+            let kept = core::intrinsics::const_make_global(self.at.cast::<u8>()).cast::<T>();
+            core::slice::from_raw_parts(kept, self.len)
+        }
     }
 }
 
@@ -1171,27 +1175,27 @@ fn refuse(name: &'static str, why: &'static str) -> ! {
 /// The pieces as one string, at compile time.
 #[rustc_comptime]
 fn join(pieces: &[&str]) -> &'static str {
-    let mut len = 0;
+    let mut len = 0usize;
     let mut i = 0;
     while i < pieces.len() {
-        len += pieces[i].len();
+        len = len.checked_add(pieces[i].len()).expect("debug message length overflow");
         i += 1;
     }
-    let at = allocate::<u8>(len);
-    let mut filled = 0;
+    if len == 0 {
+        return "";
+    }
+    let mut message = Table::new(len);
     let mut i = 0;
     while i < pieces.len() {
         let bytes = pieces[i].as_bytes();
         let mut j = 0;
         while j < bytes.len() {
-            // SAFETY: `filled < len`, the sum of the pieces' lengths.
-            unsafe { at.add(filled).write(bytes[j]) };
-            filled += 1;
+            message.push(bytes[j]);
             j += 1;
         }
         i += 1;
     }
-    match core::str::from_utf8(keep(at, len)) {
+    match core::str::from_utf8(message.keep()) {
         Ok(text) => text,
         Err(_) => "blaze-text: no debug form",
     }

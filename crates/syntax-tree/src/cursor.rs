@@ -205,12 +205,12 @@ impl Ref {
     /// [`inner`] of this cursor, the tree borrowed from the cursor: where its children are.
     #[inline]
     fn inner_tree(&self) -> (&FlatTree, u32) {
-        let (root, at) = inner(self.root, self.at);
-        // SAFETY: `root` is this cursor's root or a part's root its file's root owns, and this
-        // cursor counts that file's root, so `root` lives while `self` is borrowed; it is only
-        // read through shared references. A part's root freed under a live cursor into its
-        // file would be read after free.
-        (&*unsafe { root.as_ref() }.tree, at)
+        // Borrow the part through the file tree. No cursor escapes to need a part root.
+        let tree = self.tree();
+        match tree.is_lazy(self.at) {
+            true => (tree.part(self.at), 0),
+            false => (tree, self.at),
+        }
     }
 }
 
