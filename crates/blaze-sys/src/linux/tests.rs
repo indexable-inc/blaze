@@ -80,6 +80,7 @@ fn the_number_table_is_libcs() {
         ("GETDENTS64", libc::SYS_getdents64),
         ("IOCTL", libc::SYS_ioctl),
         ("MMAP", libc::SYS_mmap),
+        ("MREMAP", libc::SYS_mremap),
         ("MUNMAP", libc::SYS_munmap),
         ("MADVISE", libc::SYS_madvise),
         ("MPROTECT", libc::SYS_mprotect),
@@ -1749,7 +1750,7 @@ fn in_fresh_child(body: impl FnOnce() -> i32) -> i32 {
 /// reachable from here: its park is tested there).
 #[test]
 fn every_wait_form_parks_and_wakes_a_word() {
-    use super::probe::{Completion, ProbeRing, Sqe};
+    use super::probe::{Answer, Completion, ProbeRing, Sqe};
     use super::slot::{Wait, WaitForm};
     let facts = kernel_facts();
     for form in Wait::ALL {
@@ -1801,7 +1802,10 @@ fn every_wait_form_parks_and_wakes_a_word() {
                     assert!(got <= 1, "one request, {got} completions");
                     if let Some(done) = room.get(..got).and_then(<[Completion]>::first) {
                         // Woken (0), or the word had changed before the wait was queued.
-                        assert!(done.res == 0 || done.errno() == Errno::Again, "the ring wait ended with {}", done.res);
+                        assert!(
+                            matches!(done.answer(), Answer::Value(0) | Answer::Errno(Errno::Again)),
+                            "the ring wait ended with {}", done.res
+                        );
                     } else {
                         panic!("the ring wait took 5 s with no completion and the word {}", word.load(Ordering::Acquire));
                     }

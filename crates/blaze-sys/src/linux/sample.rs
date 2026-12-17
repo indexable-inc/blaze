@@ -208,7 +208,7 @@ const SI_TIMER: i32 = -2;
 
 /// Null → RESERVED → a static slot → null. RESERVED is deliberately misaligned for Slot.
 /// Only a committed pointer is readable by the signal handler.
-const RESERVED: *mut Slot = core::ptr::without_provenance_mut(1);
+const RESERVED: *mut Slot = 1usize as *mut Slot;
 static REGISTERED: [AtomicPtr<Slot>; SLOTS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; SLOTS];
 
 // Linux kernel timer IDs are nonnegative. Serialize registration and teardown without
@@ -243,7 +243,7 @@ pub fn install() -> Result<(), SampleError> {
     }
     let handler: Handler = on_tick;
     let action = super::signal::SigAction {
-        sa_sigaction: (handler as *const ()).expose_provenance(),
+        sa_sigaction: handler as *const () as usize,
         sa_flags: (SA_SIGINFO | SA_RESTART) as core::ffi::c_int,
         ..super::signal::SigAction::DEFAULT
     };
@@ -268,7 +268,7 @@ pub fn enter(slot: &'static Slot, every: Timespec) -> Result<(), SampleError> {
         return Err(SampleError::NotInstalled);
     }
     let here = core::hint::black_box(0u8);
-    let local = core::ptr::from_ref(&here).addr() as u64;
+    let local = core::ptr::from_ref(&here) as usize as u64;
     let Some((low, high)) = mapping_of(local)? else {
         return Err(SampleError::NoStack);
     };
@@ -330,7 +330,7 @@ fn register<
             Ok(()) => {
                 if slot.record_stack(tid as u32, low, high) {
                     slot.timer_token.store(token as u64, Ordering::Relaxed);
-                    cell.store(core::ptr::from_ref(slot).cast_mut(), Ordering::Release);
+                    cell.store(core::ptr::from_ref(slot) as *mut Slot, Ordering::Release);
                     slot.timer.store(timer.0, Ordering::Release);
                     return Ok(());
                 }
@@ -380,7 +380,7 @@ fn unregister<#[blaze::noalloc] #[blaze::nopanic] D: FnOnce(TimerId) -> Result<(
         slot.timer.store(timer, Ordering::Release);
         return Err(SampleError::Call { call: "timer_delete", errno });
     }
-    let me = core::ptr::from_ref(slot).cast_mut();
+    let me = core::ptr::from_ref(slot) as *mut Slot;
     for cell in registry {
         if cell.load(Ordering::Acquire) == me {
             // Only this owner can remove the slot while its timer is BUSY.
@@ -552,7 +552,7 @@ mod tests {
         assert_eq!(register(&registry, &SLOT, 3, (32, 64), PERIOD, create, arm, delete), Ok(()));
         assert_eq!(SLOT.marks().thread, 3);
         assert_eq!(SLOT.stack(), (32, 64));
-        assert_eq!(registry[0].load(Ordering::Acquire), core::ptr::from_ref(&SLOT).cast_mut());
+        assert_eq!(registry[0].load(Ordering::Acquire), core::ptr::from_ref(&SLOT) as *mut Slot);
         assert_eq!(unregister(&registry, &SLOT, |_| Err(Errno::Perm)), Err(SampleError::Call { call: "timer_delete", errno: Errno::Perm }));
         assert_eq!(SLOT.timer.load(Ordering::Acquire), 7);
         assert_eq!(unregister(&registry, &SLOT, delete), Ok(()));

@@ -25,10 +25,10 @@
 use core::ops::{Deref, DerefMut};
 use core::panic::Location;
 
-use blaze_own::alloc_ref::{Parent, Who};
+use blaze_own::alloc_ref::{Describe, Parent, Who};
 use blaze_own::{Box, SharedAlloc};
 
-use crate::{Frame, MemError, SharedBump, Tag};
+use crate::{Frame, MemError, OsError, SharedBump, Tag};
 
 /// What a child is: its name (what its [`Full`](blaze_own::alloc_ref::Full) says) and its share
 /// of its parent's bound. Both stated; no default.
@@ -187,12 +187,25 @@ impl Frame {
     /// the arena's workers then bump in its root lock-free, never touching this frame. (The
     /// root rounds its reservation up to whole granules, so it may hand out up to one granule
     /// past the share.) Refused when the share does not fit, or the kernel refuses the
-    /// reservation.
+    /// reservation, or `boxed_in` cannot hold the arena header.
     #[track_caller]
     pub fn shared_child<'a>(&self, opts: ChildOpts, tag: Tag, boxed_in: SharedAlloc<'a>) -> Result<SharedChild<'_, 'a>, MemError> {
         let lease = self.lease(opts)?;
         let bump = SharedBump::new_as(lease.bytes, tag, lease.who)?;
-        Ok(SharedChild { bump: Box::new_in(bump, boxed_in), lease })
+        // On refusal the returned bump drops its reservation before the lease
+        // restores the parent's share.
+        let bump = Box::try_new_in(bump, boxed_in).map_err(|_refused| {
+            if let Some(full) = boxed_in.refusal() {
+                return MemError::Exhausted {
+                    tag,
+                    reserved: full.bound,
+                    wanted: full.used.saturating_add(full.wanted),
+                };
+            }
+            let bytes = core::mem::size_of::<SharedBump>();
+            MemError::Reserve { tag, bytes, os: OsError::WholeRefused { bytes } }
+        })?;
+        Ok(SharedChild { bump, lease })
     }
 }
 

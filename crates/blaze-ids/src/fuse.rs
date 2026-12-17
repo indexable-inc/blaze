@@ -137,11 +137,11 @@ impl<A: Allocator + Clone> Fuse8<A> {
     /// saying why, unless its sizes are ones a build makes and its fingerprints are exactly as
     /// long as they say.
     pub fn decode_in(bytes: &[u8], alloc: A) -> Result<Fuse8<A>, FuseError> {
-        let Some((header, fingerprints)) = bytes.split_first_chunk::<HEADER>() else {
+        let Some((header, fingerprints)) = crate::split_prefix::<HEADER>(bytes) else {
             return Err(FuseError::ShortHeader);
         };
-        let (seed, rest) = header.split_first_chunk::<8>().ok_or(FuseError::ShortHeader)?;
-        let (length, count) = rest.split_first_chunk::<4>().ok_or(FuseError::ShortHeader)?;
+        let (seed, rest) = crate::split_prefix::<8>(header).ok_or(FuseError::ShortHeader)?;
+        let (length, count) = crate::split_prefix::<4>(rest).ok_or(FuseError::ShortHeader)?;
         let seed = u64::from_le_bytes(*seed);
         let segment_length = u32::from_le_bytes(*length);
         let segments = u32::from_le_bytes(count.try_into().map_err(|_| FuseError::ShortHeader)?);
@@ -162,6 +162,8 @@ impl<A: Allocator + Clone> Fuse8<A> {
 impl<A: Allocator> Fuse8<A> {
     /// Its encoding, appended to `out`: [`HEADER`] bytes, then the fingerprints.
     pub fn encode_into(&self, out: &mut OwnVec<u8, impl Allocator>) {
+        let additional = HEADER.checked_add(self.fingerprints.len()).expect("filter encoding size overflow");
+        out.reserve(additional);
         out.extend_from_slice(&self.header());
         out.extend_from_slice(&self.fingerprints);
     }

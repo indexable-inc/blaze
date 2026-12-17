@@ -236,7 +236,7 @@ impl ExtentEntry {
         if edge.len() != EXTENT_ENTRY_LEN {
             return Err(ManifestError::TableLength);
         }
-        let (tags, fields) = edge.split_first_chunk::<2>().ok_or(ManifestError::TableLength)?;
+        let (tags, fields) = crate::split_prefix::<2>(edge).ok_or(ManifestError::TableLength)?;
         let [startup, kind] = *tags;
         let startup = match startup {
             0 => false,
@@ -253,12 +253,12 @@ impl ExtentEntry {
             7 => ExtentKind::Metadata,
             _ => return Err(ManifestError::Kind),
         };
-        let (alignment, fields) = fields.split_first_chunk::<8>().ok_or(ManifestError::TableLength)?;
+        let (alignment, fields) = crate::split_prefix::<8>(fields).ok_or(ManifestError::TableLength)?;
         let alignment = u64::from_le_bytes(*alignment);
         if !alignment.is_power_of_two() {
             return Err(ManifestError::Alignment);
         }
-        let (len, id) = fields.split_first_chunk::<8>().ok_or(ManifestError::TableLength)?;
+        let (len, id) = crate::split_prefix::<8>(fields).ok_or(ManifestError::TableLength)?;
         let len = u64::from_le_bytes(*len);
         let id = ExtentId(id.try_into().map_err(|_| ManifestError::TableLength)?);
         Ok(Self { extent: ExtentRef { id, kind, alignment, len }, startup })
@@ -279,11 +279,11 @@ pub struct ManifestHeader {
 impl ManifestHeader {
     pub fn parse(bytes: &[u8]) -> Result<Self, ManifestError> {
         let h = bytes.get(..MANIFEST_HEADER_LEN).ok_or(ManifestError::Truncated)?;
-        let (magic, h) = h.split_first_chunk::<6>().ok_or(ManifestError::Truncated)?;
+        let (magic, h) = crate::split_prefix::<6>(h).ok_or(ManifestError::Truncated)?;
         if *magic != MANIFEST_MAGIC {
             return Err(ManifestError::Magic);
         }
-        let (tags, h) = h.split_first_chunk::<2>().ok_or(ManifestError::Truncated)?;
+        let (tags, h) = crate::split_prefix::<2>(h).ok_or(ManifestError::Truncated)?;
         let [mode, role] = *tags;
         let mode = match mode {
             1 => ExtentManifestMode::LocalStore,
@@ -300,13 +300,13 @@ impl ManifestHeader {
         if (mode == ExtentManifestMode::ProfileGraph) != (role == ManifestRole::Profile) {
             return Err(ManifestError::Mode);
         }
-        let (count, h) = h.split_first_chunk::<4>().ok_or(ManifestError::Truncated)?;
-        let (reserved, h) = h.split_first_chunk::<4>().ok_or(ManifestError::Truncated)?;
+        let (count, h) = crate::split_prefix::<4>(h).ok_or(ManifestError::Truncated)?;
+        let (reserved, h) = crate::split_prefix::<4>(h).ok_or(ManifestError::Truncated)?;
         if *reserved != [0; 4] {
             return Err(ManifestError::Reserved);
         }
         let count = u32::from_le_bytes(*count);
-        let (contract_len, root) = h.split_first_chunk::<8>().ok_or(ManifestError::Truncated)?;
+        let (contract_len, root) = crate::split_prefix::<8>(h).ok_or(ManifestError::Truncated)?;
         let contract_len = u64::from_le_bytes(*contract_len);
         let root = root.try_into().map_err(|_| ManifestError::Truncated)?;
         if contract_len > usize::MAX.widen_to::<u64>() {

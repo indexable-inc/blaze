@@ -64,7 +64,7 @@ fn array_under<const N: usize>(key: &ContextKey, inputs: [&[u8]; N]) -> [Content
 }
 
 /// [`ContentId::of_each`] under the context key `key`.
-fn each_under(key: &ContextKey, inputs: &[&[u8]], out: &mut [ContentId]) -> Result<(), CountMismatch> {
+pub(super) fn each_under(key: &ContextKey, inputs: &[&[u8]], out: &mut [ContentId]) -> Result<(), CountMismatch> {
     if inputs.len() != out.len() {
         return Err(CountMismatch { inputs: inputs.len(), digests: out.len() });
     }

@@ -189,7 +189,8 @@ pub(crate) unsafe fn fill<T>(table: Parts<T>, at: At<SLOTS>, hash: u64, value: T
 /// `from` holds `items` live values (initialized exactly where tagged live); `to` was made by
 /// [`allocate`] for `T` with every word empty and at least `items` of room
 /// (`limit(to.groups) >= items`), and does not overlap `from`. Both blocks are exclusively
-/// held. After success only `to` may be used for values, after unwind only `from`.
+/// held. Commit transfers ownership to `to`. On rollback or unwind, discard `to` without
+/// dropping the copies and keep `from` as the sole owner.
 pub(crate) unsafe fn rehash<T>(from: Parts<T>, items: usize, to: Parts<T>, mut hash_of: impl FnMut(&T) -> u64) -> usize {
     let mut live = Live::over(from.ctrl, from.groups, items);
     let mut moved = 0;
@@ -478,9 +479,21 @@ impl<T, A: Allocator> RawTable<T, A> {
         additional: usize,
         hasher: impl Fn(&T) -> u64,
     ) -> Result<(), AllocFailure> {
+        self.try_reserve_before(additional, &mut (), |_, value| hasher(value), |_| Ok(()))
+    }
+
+    /// Reserve companion storage after the last fallible table operation, while the
+    /// old table still owns every slot. The callback must preserve indices and hashes.
+    pub(crate) fn try_reserve_before<C>(
+        &mut self,
+        additional: usize,
+        context: &mut C,
+        hasher: impl Fn(&C, &T) -> u64,
+        before_commit: impl FnOnce(&mut C) -> Result<(), AllocFailure>,
+    ) -> Result<(), AllocFailure> {
         match growth_plan(self.items, self.growth_left, self.groups, additional)? {
-            None => Ok(()),
-            Some(capacity) => self.resize(capacity, hasher),
+            None => before_commit(context),
+            Some(capacity) => self.resize(capacity, context, hasher, before_commit),
         }
     }
 
@@ -496,7 +509,12 @@ impl<T, A: Allocator> RawTable<T, A> {
             Err(failure) => fail(failure),
         };
         if groups < self.groups {
-            if let Err(failure) = self.resize(min.max(self.items), hasher) {
+            if let Err(failure) = self.resize(
+                min.max(self.items),
+                &mut (),
+                |_, value| hasher(value),
+                |_| Ok(()),
+            ) {
                 fail(failure);
             }
         }
@@ -504,7 +522,13 @@ impl<T, A: Allocator> RawTable<T, A> {
 
     /// Makes the table again with room for `capacity` values, moving every value into the new
     /// allocation by its hash.
-    fn resize(&mut self, capacity: usize, hasher: impl Fn(&T) -> u64) -> Result<(), AllocFailure> {
+    fn resize<C>(
+        &mut self,
+        capacity: usize,
+        context: &mut C,
+        hasher: impl Fn(&C, &T) -> u64,
+        before_commit: impl FnOnce(&mut C) -> Result<(), AllocFailure>,
+    ) -> Result<(), AllocFailure> {
         let groups = groups_for(capacity)?;
         let growth_left = checked_limit(groups)
             .and_then(|room| room.checked_sub(self.items))
@@ -513,6 +537,7 @@ impl<T, A: Allocator> RawTable<T, A> {
         // can unwind after releasing the block, leaving stale pointers otherwise.
         let (old_ctrl, old_groups) = (self.ctrl, self.groups);
         if groups == 0 {
+            before_commit(context)?;
             self.ctrl = NonNull::dangling();
             self.slots = NonNull::dangling();
             self.groups = 0;
@@ -529,8 +554,11 @@ impl<T, A: Allocator> RawTable<T, A> {
         // SAFETY: `from` is the table, `held` live; the fresh block was just made by `allocate`
         // for `groups` groups (words empty, checked `limit(groups) >= held`), apart from
         // the table's; the table takes it below only once every value moved.
-        let moved = unsafe { rehash(from, held, Parts { ctrl, slots, groups }, &hasher) };
+        let moved = unsafe {
+            rehash(from, held, Parts { ctrl, slots, groups }, |value| hasher(context, value))
+        };
         debug_assert_eq!(moved, held);
+        before_commit(context)?;
         grown.finish();
         self.ctrl = ctrl;
         self.slots = slots;

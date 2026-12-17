@@ -424,7 +424,7 @@ impl<'p, T> Pooled<'p, T> {
     /// For guarded readers, unlink before retirement and keep the limbo and pool alive
     /// until those readers have finished.
     pub unsafe fn from_raw(pool: &'p Pool<T>, ptr: NonNull<T>) -> Pooled<'p, T> {
-        let offset = ptr.as_ptr().addr().wrapping_sub(pool.slots.base().as_ptr().addr());
+        let offset = (ptr.as_ptr() as usize).wrapping_sub(pool.slots.base().as_ptr() as usize);
         let index = offset / Pool::<T>::SIZE;
         assert!(
             offset % Pool::<T>::SIZE == 0 && index < pool.max as usize,

@@ -386,7 +386,7 @@ fn a_key_holds_this_threads_value() {
 #[test]
 fn the_stack_holds_a_local() {
     let local = 0u8;
-    let at = (&raw const local).addr();
+    let at = &raw const local as usize;
     let stack = this_thread_stack().unwrap();
     assert!(stack.low < at && at < stack.high, "{at:#x} outside {stack:x?}");
 }

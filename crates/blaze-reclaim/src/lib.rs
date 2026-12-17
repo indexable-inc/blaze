@@ -32,7 +32,13 @@
 // `Limbo<A>` with a named allocator; proven by the model-checker DST in `model.rs` (rule 43)
 // before it lands (wave-1124-sansio, W1 group a's report).
 
-use core::{cell::Cell, marker::PhantomData, mem::ManuallyDrop, num::NonZeroUsize, ptr};
+use core::{
+    cell::Cell,
+    marker::PhantomData,
+    mem::{ManuallyDrop, MaybeUninit, align_of},
+    num::NonZeroUsize,
+    ptr,
+};
 
 use crate::sync::{
     atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence},
@@ -279,7 +285,7 @@ pub unsafe fn park() -> Option<NonZeroUsize> {
         let slot = local.slot.take()?;
         local.depth.set(0);
         slot.parked.store(depth, Ordering::Relaxed);
-        NonZeroUsize::new(ptr::from_ref(slot).expose_provenance())
+        NonZeroUsize::new(slot as *const Slot as usize)
     })
 }
 
@@ -340,7 +346,7 @@ pub unsafe fn end_parked(parked: NonZeroUsize) {
 unsafe fn parked_slot(parked: NonZeroUsize) -> &'static Slot {
     // SAFETY: park exposed the provenance of this aligned Slot in FIRST or a
     // permanently linked Block. It remains initialized and shared only via atomics.
-    unsafe { &*ptr::with_exposed_provenance::<Slot>(parked.get()) }
+    unsafe { &*(parked.get() as *const Slot) }
 }
 
 /// Whether this thread is in a task.
@@ -450,14 +456,15 @@ impl Horizon {
 pub struct Limbo {
     // One owner retires values of several types (blaze-cas: a view, chunks and owned values).
     // dyn: boxed once per retire, on the writer's side, and only ever dropped.
-    held: Vec<(Grace, Box<dyn Send + Sync>)>,
-    // Minimum held grace, or None when empty. Recomputed on unwind if drop or allocation panics.
+    // Empty only during compaction, after moving a passed value to its owner.
+    held: Vec<(Grace, Option<Box<dyn Send + Sync>>)>,
+    // Minimum held grace, or None when empty. Recomputed on unwind if drop panics.
     min_grace: Option<Grace>,
     #[cfg(test)]
     held_visits: usize,
 }
 
-/// Restores `Limbo::min_grace` if `retain` or `extract_if` unwinds (panicking `Drop` or OOM).
+/// Restores `Limbo::min_grace` if a destructor unwinds during collection.
 struct MinSync<'a> {
     limbo: &'a mut Limbo,
     synced: bool,
@@ -494,20 +501,37 @@ impl Limbo {
     /// with `value` leaked, never freed under its readers.
     pub fn hold<T: Send + Sync + 'static>(&mut self, grace: Grace, value: T) {
         let value = ManuallyDrop::new(value);
-        // alloc: the list's room for one more, the owner's (charged to the tag its caller runs
-        // under), before the box, so the push below cannot fail
-        self.held.reserve(1);
-        // Keep the value protected until both allocations succeed. Writing the
-        // fresh box then transfers ownership without another allocation.
-        let storage = Box::<T>::new_uninit();
-        let boxed = Box::write(storage, ManuallyDrop::into_inner(value));
-        self.held.push((grace, boxed));
-        grace.include_in_min(&mut self.min_grace);
+        self.hold_with(|| (grace, ManuallyDrop::into_inner(value)));
     }
 
     /// Holds `value`, unlinked just now, under a grace of its own.
     pub fn retire(&mut self, value: impl Send + Sync + 'static) {
-        self.hold(Grace::start(), value);
+        let value = ManuallyDrop::new(value);
+        self.retire_with(|| ManuallyDrop::into_inner(value));
+    }
+
+    /// Reserves both allocations before calling `unlink`, then starts and returns
+    /// a grace for its result. The callback must return the old owner without unwinding
+    /// once it has published the replacement.
+    pub fn retire_with<T: Send + Sync + 'static>(&mut self, unlink: impl FnOnce() -> T) -> Grace {
+        self.hold_with(|| {
+            let value = ManuallyDrop::new(unlink());
+            (Grace::start(), ManuallyDrop::into_inner(value))
+        })
+    }
+
+    fn hold_with<T: Send + Sync + 'static>(&mut self, take: impl FnOnce() -> (Grace, T)) -> Grace {
+        // alloc: the writer owns both the list entry and the erased value.
+        self.held.reserve(1);
+        let mut storage = Box::new(MaybeUninit::<T>::uninit());
+        let (grace, value) = take();
+        storage.write(value);
+        // SAFETY: the unique box now holds an initialized T. MaybeUninit<T>
+        // has the same layout, and the reserved push cannot allocate.
+        let boxed = unsafe { Box::from_raw(Box::into_raw(storage).cast::<T>()) };
+        self.held.push((grace, Some(boxed)));
+        grace.include_in_min(&mut self.min_grace);
+        grace
     }
 
     /// Drops what has passed its grace; says how many values it dropped.
@@ -554,34 +578,30 @@ impl Limbo {
         if !horizon.passed(min) {
             return Passed(Vec::new());
         }
-        let mut sync = MinSync { limbo: self, synced: false };
-        let mut next_min = None;
-        #[cfg(test)]
-        let mut visits = 0usize;
-        // alloc: the passed values' list, dropped by the caller with its lock let go; charged to
-        // the tag it runs under, as the limbo's own list is
-        let values = sync
-            .limbo
-            .held
-            .extract_if(.., |(grace, _)| {
-                #[cfg(test)]
-                {
-                    visits += 1;
-                }
-                if horizon.passed(*grace) {
-                    return true;
-                }
-                grace.include_in_min(&mut next_min);
-                false
-            })
-            .map(|(_, value)| value)
-            .collect();
+        // alloc: reserve before removing anything. An allocation failure must
+        // leave all values held so their destructors cannot run under the lock.
+        let mut values = Vec::with_capacity(self.held.len());
         #[cfg(test)]
         {
-            sync.limbo.held_visits += visits;
+            self.held_visits += self.held.len();
         }
-        sync.limbo.min_grace = next_min;
-        sync.synced = true;
+        let mut next_min = None;
+        let mut kept = 0;
+        for read in 0..self.held.len() {
+            let (grace, value) = &mut self.held[read];
+            if horizon.passed(*grace) {
+                values.push(value.take().expect("a held retirement owns its value"));
+            } else {
+                grace.include_in_min(&mut next_min);
+                // Move survivors in order over the empty entries left by take.
+                if kept != read {
+                    self.held.swap(kept, read);
+                }
+                kept += 1;
+            }
+        }
+        self.held.truncate(kept);
+        self.min_grace = next_min;
         Passed(values)
     }
 
@@ -627,7 +647,7 @@ mod scale_128_tests {
         assert_eq!(SLOTS, 128);
         assert_eq!(align_of::<PaddedEpoch>(), 128);
         assert_eq!(align_of::<Slot>(), 128);
-        assert_eq!(ptr::from_ref(&EPOCH).addr() % 128, 0);
+        assert_eq!((&EPOCH as *const PaddedEpoch as usize) % 128, 0);
 
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(96));
         let mut handles = Vec::with_capacity(96);

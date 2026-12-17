@@ -281,13 +281,7 @@ impl<A: Allocator> PathBuf<A> {
     /// Extends it with `path` as std's `PathBuf::push` does on unix: a `path` with a root
     /// replaces it, and otherwise a `/` goes between unless it already ends in one or is empty.
     pub fn push(&mut self, path: impl AsRef<Path>) {
-        let path = path.as_ref();
-        if path.has_root() {
-            self.bytes.clear();
-        } else if self.bytes.last().is_some_and(|&last| last != b'/') {
-            self.bytes.push(b'/');
-        }
-        self.bytes.extend_from_slice(path.as_os_str().as_bytes());
+        self.push_host(blaze_own::HostPath::from_bytes(path.as_ref().as_os_str().as_bytes()));
     }
 
     /// Cuts it to its parent, as std's `PathBuf::pop` does; false when it has none.
@@ -307,10 +301,14 @@ impl<A: Allocator> PathBuf<A> {
         A: Clone,
     {
         let path = path.as_ref();
-        let mut out = PathBuf::with_capacity_in(
-            self.bytes.len() + 1 + path.as_os_str().len(),
-            self.allocator().clone(),
-        );
+        if path.has_root() {
+            return PathBuf::from_path_in(path, self.allocator().clone());
+        }
+        let capacity = self.bytes.len()
+            .checked_add(usize::from(self.bytes.last().is_some_and(|&last| last != b'/')))
+            .and_then(|len| len.checked_add(path.as_os_str().len()))
+            .expect("path length overflow");
+        let mut out = PathBuf::with_capacity_in(capacity, self.allocator().clone());
         out.bytes.extend_from_slice(&self.bytes);
         out.push(path);
         out
@@ -379,12 +377,16 @@ impl<A: Allocator> PathBuf<A> {
     /// [`PathBuf::push`] for a [`blaze_own::HostPath`]: a rooted `path` replaces it; otherwise
     /// a `/` goes between unless it already ends in one or is empty.
     pub fn push_host(&mut self, path: &blaze_own::HostPath) {
+        let bytes = path.as_bytes();
+        // Obtain all room before replacing the old path or appending a separator.
         if path.is_rooted() {
+            self.bytes.reserve(bytes.len().saturating_sub(self.bytes.len()));
             self.bytes.clear();
         } else if self.bytes.last().is_some_and(|&last| last != b'/') {
+            self.bytes.reserve(bytes.len().checked_add(1).expect("path length overflow"));
             self.bytes.push(b'/');
         }
-        self.bytes.extend_from_slice(path.as_bytes());
+        self.bytes.extend_from_slice(bytes);
     }
 
     #[inline]

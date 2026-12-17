@@ -11,7 +11,7 @@ use core::ffi::{c_int, c_uint, c_void};
 
 use crate::Errno;
 use crate::posix::io::TimeValue as time_value_t;
-use crate::posix::signal::errno;
+use crate::posix::signal::{errno, last_errno_or};
 
 /// `mach_port_t` (mach/port.h): a name of a port right in this task, a `natural_t`.
 ///
@@ -489,15 +489,6 @@ const _: () = {
     assert!(offset_of!(socket_fdinfo, psi) == 24);
 };
 
-/// The error of a libproc call that answered 0 or less: `errno`, which the caller cleared
-/// before the call, or [`Errno::Inval`] if the call set none (a refusal libproc did not name).
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn libproc_failed() -> Errno {
-    let error = errno();
-    if error.raw() == 0 { Errno::Inval } else { error }
-}
-
 /// How many [`proc_fdinfo`] entries to hold process `pid`'s descriptor list now:
 /// `proc_pidinfo(PROC_PIDLISTFDS)` with no buffer, which answers the table's length plus 20
 /// entries of slack, in bytes. [`Errno::Srch`] for no such process (or one that has exited),
@@ -511,7 +502,7 @@ pub fn proc_fd_list_capacity(pid: c_int) -> Result<usize, Errno> {
         proc_pidinfo(pid, crate::posix::proc::PROC_PIDLISTFDS, 0, core::ptr::null_mut(), 0)
     };
     if said <= 0 {
-        return Err(libproc_failed());
+        return Err(last_errno_or(Errno::Inval));
     }
     if said % FD_ENTRY_BYTES != 0 {
         return Err(Errno::Inval);
@@ -543,7 +534,7 @@ pub fn proc_list_fds(pid: c_int, into: &mut [proc_fdinfo]) -> Result<usize, Errn
         proc_pidinfo(pid, crate::posix::proc::PROC_PIDLISTFDS, 0, into.as_mut_ptr().cast(), bytes)
     };
     if said < 0 {
-        return Err(libproc_failed());
+        return Err(last_errno_or(Errno::Inval));
     }
     if said == 0 {
         let error = errno();
@@ -574,7 +565,7 @@ pub fn proc_fd_socket_info(pid: c_int, fd: c_int) -> Result<socket_fdinfo, Errno
         proc_pidfdinfo(pid, fd, crate::posix::proc::PROC_PIDFDSOCKETINFO, (&raw mut info).cast(), SIZE)
     };
     if said <= 0 {
-        return Err(libproc_failed());
+        return Err(last_errno_or(Errno::Inval));
     }
     if said != SIZE {
         return Err(Errno::Inval);
@@ -600,7 +591,7 @@ pub fn proc_fd_vnode_path(pid: c_int, fd: c_int) -> Result<vnode_fdinfowithpath,
         proc_pidfdinfo(pid, fd, crate::posix::proc::PROC_PIDFDVNODEPATHINFO, (&raw mut info).cast(), SIZE)
     };
     if said <= 0 {
-        return Err(libproc_failed());
+        return Err(last_errno_or(Errno::Inval));
     }
     if said != SIZE {
         return Err(Errno::Inval);
@@ -658,7 +649,7 @@ pub fn proc_task_info(pid: c_int) -> Result<proc_taskinfo, Errno> {
         proc_pidinfo(pid, crate::posix::proc::PROC_PIDTASKINFO as c_int, 0, (&raw mut info).cast(), SIZE)
     };
     if said <= 0 {
-        return Err(libproc_failed());
+        return Err(last_errno_or(Errno::Inval));
     }
     if said != SIZE {
         return Err(Errno::Inval);

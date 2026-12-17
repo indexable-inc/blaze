@@ -100,8 +100,10 @@ impl Hasher for Reference {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        if let Some((word, _)) = bytes.split_first_chunk::<8>() {
-            self.0 ^= u64::from_le_bytes(*word);
+        if let Some(prefix) = bytes.get(..8) {
+            let mut word = [0; 8];
+            word.copy_from_slice(prefix);
+            self.0 ^= u64::from_le_bytes(word);
         }
     }
 

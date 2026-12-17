@@ -181,7 +181,7 @@ impl Frame {
     pub(crate) fn holds(&self, ptr: core::ptr::NonNull<u8>, size: usize) -> bool {
         use super::{data, header};
 
-        let at = ptr.addr().get();
+        let at = ptr.as_ptr() as usize;
         let Some(end) = at.checked_add(size) else { return false };
         if self.window.0 <= at && end <= self.window.1 {
             return true;
@@ -190,10 +190,10 @@ impl Frame {
         while !block.is_null() {
             let head = header(block);
             let stop = match head.span.as_deref() {
-                Some(region) => region.base().addr().get() + region.committed(),
+                Some(region) => region.base().as_ptr() as usize + region.committed(),
                 None => head.end,
             };
-            if data(block).addr() <= at && end <= stop {
+            if data(block) as usize <= at && end <= stop {
                 return true;
             }
             block = head.next;

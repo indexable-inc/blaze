@@ -14,6 +14,7 @@ use core::ffi::{CStr, c_int, c_void};
 use core::mem::{MaybeUninit, offset_of, size_of};
 
 use crate::Errno;
+use crate::posix::signal::last_errno_or;
 pub(crate) use ffi::mach_port_deallocate;
 
 // ---------------------------------------------------------------------------------------------
@@ -403,13 +404,6 @@ const fn mach_kern_to_errno(kr: c_int) -> Errno {
         KERN_INVALID_ARGUMENT => Errno::Inval,
         _ => Errno::Io,
     }
-}
-
-#[blaze::noalloc]
-#[blaze::nopanic]
-fn last_errno_or(default: Errno) -> Errno {
-    let err = crate::posix::signal::errno();
-    if err.raw() == 0 { default } else { err }
 }
 
 #[blaze::noalloc]

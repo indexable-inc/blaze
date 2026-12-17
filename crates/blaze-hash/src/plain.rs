@@ -145,8 +145,8 @@ fn bytes_of_slice<T: PlainKey>(values: &[T]) -> &[u8] {
 #[inline(always)]
 fn hash_bytes(bytes: &[u8], uniform: bool) -> u64 {
     if uniform {
-        if let Some((word, _)) = bytes.split_first_chunk::<8>() {
-            return u64::from_le_bytes(*word);
+        if let Some((word, _)) = crate::fold::take_block::<8>(bytes) {
+            return u64::from_le_bytes(word);
         }
     }
     let mut word = [0u8; 8];

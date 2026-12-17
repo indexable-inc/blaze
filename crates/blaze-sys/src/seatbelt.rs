@@ -23,6 +23,7 @@ use core::ffi::{CStr, c_char, c_int, c_void};
 
 use crate::Errno;
 use crate::macos::RusageInfoV4;
+use crate::posix::signal::errno;
 
 /// Every symbol this module declares, with why and whether Apple declares it.
 pub const SYMBOLS: &[(&CStr, crate::macos::Api, &str)] = &[
@@ -43,7 +44,7 @@ pub const SYMBOLS: &[(&CStr, crate::macos::Api, &str)] = &[
 ];
 
 mod ffi {
-    use core::ffi::{c_char, c_int, c_void};
+    use core::ffi::{c_char, c_int};
 
     // SAFETY: Darwin libSystem C ABI. PIDs, signals, flavors and results are
     // 32-bit ints, flags are uint64_t and the sandbox error is a char **.
@@ -62,22 +63,6 @@ mod ffi {
         #[blaze::noalloc(trusted = "POSIX killpg C syscall")]
         #[blaze::nopanic(trusted = "POSIX killpg C syscall")]
         pub fn killpg(group: c_int, signal: c_int) -> c_int;
-        #[blaze::noalloc(trusted = "libproc C syscall")]
-        #[blaze::nopanic(trusted = "libproc C syscall")]
-        pub fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
-        #[blaze::noalloc(trusted = "libSystem thread-local errno pointer")]
-        #[blaze::nopanic(trusted = "libSystem thread-local errno pointer")]
-        #[blaze::nonblocking(trusted = "libSystem thread-local errno pointer never blocks")]
-        pub fn __error() -> *mut c_int;
-    }
-}
-
-#[inline(always)]
-fn last_errno() -> Errno {
-    // SAFETY: `__error` returns this thread's live `errno`.
-    match u16::try_from(unsafe { *ffi::__error() }) {
-        Ok(code) => Errno::from_raw(code),
-        Err(_) => Errno::Overflow,
     }
 }
 
@@ -87,7 +72,7 @@ fn last_errno() -> Errno {
 pub fn kill_group(group: i32, signal: i32) -> Result<(), Errno> {
     // SAFETY: two numbers, no memory.
     if unsafe { ffi::killpg(group, signal) } != 0 {
-        return Err(last_errno());
+        return Err(errno());
     }
     Ok(())
 }
@@ -100,8 +85,8 @@ pub fn child_usage(pid: i32) -> Result<RusageInfoV4, Errno> {
     const INFO_V4: c_int = 4;
     let mut info = RusageInfoV4 { uuid: [0; 16], words: [0; 35] };
     // SAFETY: `RUSAGE_INFO_V4` writes one `struct rusage_info_v4` (blaze-sys macos.rs's layout).
-    if unsafe { ffi::proc_pid_rusage(pid, INFO_V4, (&raw mut info).cast::<c_void>()) } != 0 {
-        return Err(last_errno());
+    if unsafe { crate::macos::cold::proc_pid_rusage(pid, INFO_V4, (&raw mut info).cast::<c_void>()) } != 0 {
+        return Err(errno());
     }
     Ok(info)
 }
@@ -121,7 +106,7 @@ pub fn group_pids(group: i32, out: &mut [i32]) -> Result<usize, Errno> {
     // the count written, or -1 on error with `errno` set.
     let count = unsafe { crate::macos::cold::proc_listpgrppids(group, out.as_mut_ptr().cast::<c_void>(), bytes) };
     if count < 0 {
-        return Err(last_errno());
+        return Err(errno());
     }
     let written = usize::try_from(count).map_err(|_| Errno::Overflow)?;
     if written > out.len() {

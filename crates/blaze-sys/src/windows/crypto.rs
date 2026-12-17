@@ -18,7 +18,7 @@ pub type HCERTSTORE = *mut c_void;
 pub type HCRYPTPROV_LEGACY = usize;
 
 /// `CERT_STORE_PROV_SYSTEM_W` (`(LPCSTR)10`, wincrypt.h): open a system certificate store by UTF-16 name.
-pub const CERT_STORE_PROV_SYSTEM_W: *const c_void = core::ptr::without_provenance(10);
+pub const CERT_STORE_PROV_SYSTEM_W: *const c_void = 10usize as *const c_void;
 
 /// `X509_ASN_ENCODING` (`0x00000001`, wincrypt.h): X.509 ASN.1 DER certificate encoding.
 pub const X509_ASN_ENCODING: u32 = 0x0000_0001;

@@ -6,6 +6,7 @@
 use std::{
     alloc::Layout,
     cell::Cell,
+    mem::size_of,
     rc::Rc,
     sync::{Arc, atomic::AtomicUsize, atomic::Ordering},
     thread,
@@ -173,7 +174,7 @@ fn filled(region: &Region, from: usize, to: usize) -> bool {
 #[test]
 fn a_small_huge_region_commits_base_pages() {
     let region = Region::reserve_pages(64 << 20, Pages::Transparent, Tag::Other).expect("reserve");
-    assert_eq!(region.base().as_ptr().addr() % HUGE_PAGE, 0, "a huge region starts on a huge page");
+    assert_eq!(region.base().as_ptr() as usize % HUGE_PAGE, 0, "a huge region starts on a huge page");
     assert_eq!(region.reserved() % HUGE_PAGE, 0, "and ends on one");
     region.ensure(100).expect("commit");
     assert!(
@@ -312,7 +313,7 @@ fn a_base_page_region_touched_sparsely_has_no_huge_pages_on_linux() {
     let mut region = Region::reserve_pages(64 << 20, Pages::Base, Tag::Other).expect("reserve");
     region.ensure(64 << 20).expect("commit");
     touch_sparsely(region.base().as_ptr(), 64 << 20);
-    let kib = anon_huge_kib(region.base().as_ptr().addr());
+    let kib = anon_huge_kib(region.base().as_ptr() as usize);
     assert_eq!(
         kib,
         0,
@@ -324,7 +325,7 @@ fn a_base_page_region_touched_sparsely_has_no_huge_pages_on_linux() {
     region.decommit_after(4 << 20).expect("decommit");
     region.ensure(64 << 20).expect("commit again");
     touch_sparsely(region.base().as_ptr(), 64 << 20);
-    let kib = anon_huge_kib(region.at(32 << 20).as_ptr().addr());
+    let kib = anon_huge_kib(region.at(32 << 20).as_ptr() as usize);
     assert_eq!(kib, 0, "a decommitted and recommitted base-page tail has {kib} KiB on huge pages");
     let snapshot = crate::tag::snapshot();
     assert!(
@@ -340,7 +341,7 @@ fn a_base_page_region_touched_sparsely_has_no_huge_pages_on_linux() {
 fn a_sparse_region_touched_sparsely_has_no_huge_pages_on_linux() {
     let region = Region::reserve_sparse(64 << 20, Tag::Other).expect("reserve");
     touch_sparsely(region.base().as_ptr(), 64 << 20);
-    let kib = anon_huge_kib(region.base().as_ptr().addr());
+    let kib = anon_huge_kib(region.base().as_ptr() as usize);
     assert_eq!(kib, 0, "a sparse region touched once per 2 MiB has {kib} KiB on huge pages");
 }
 
@@ -372,7 +373,7 @@ fn unadvised_memory_follows_the_process_opt_out_on_linux() {
     }
     .expect("mmap");
     touch_sparsely(base.as_ptr(), bytes);
-    let kib = anon_huge_kib(base.as_ptr().addr());
+    let kib = anon_huge_kib(base.as_ptr() as usize);
     // SAFETY: the mapping made above, no longer used.
     unsafe { blaze_sys::posix::io::munmap(base, bytes) }.expect("munmap");
     assert_eq!(
@@ -392,7 +393,7 @@ fn a_transparent_region_is_made_of_huge_pages_on_linux() {
     region.ensure(16 << 20).expect("commit");
     // SAFETY: `[0, 16 MiB)` is committed and this test owns it.
     unsafe { region.base().as_ptr().write_bytes(1, 16 << 20) };
-    let kib = anon_huge_kib(region.base().as_ptr().addr());
+    let kib = anon_huge_kib(region.base().as_ptr() as usize);
     assert!(
         kib >= 2 << 10,
         "16 MiB of a transparent region touched, {kib} KiB on huge pages: the kernel made none \
@@ -1366,7 +1367,7 @@ fn frame_inner_task_starts_in_the_rest_of_the_outer_chunk() {
         frame::task(Tag::Mir, |inner| {
             let value = inner.alloc(2u64);
             assert_eq!(inner.committed(), 0, "a small inner task takes no block of its own");
-            assert!(inner.contains(std::ptr::from_ref(value).cast()));
+            assert!(inner.contains((value as *const u64).cast()));
             let pushed = outer.alloc(3u64);
             assert!(
                 outer.committed() > held,

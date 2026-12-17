@@ -2,7 +2,7 @@
 //!
 //! Carves 64 KiB aligned sub-chunks ([`SUB_CHUNK`]) from 2 MiB chunks taken via [`chunks::take`].
 //! Every sub-chunk starts with a 64-byte cache-line-aligned [`SubChunkHeader`] recovered on
-//! `deallocate` in **one bitmask instruction** (`ptr.addr() & !(SUB_CHUNK - 1)`) — **zero
+//! `deallocate` in **one bitmask instruction** (`addr & !(SUB_CHUNK - 1)`) — **zero
 //! per-object headers**:
 //!
 //! - **Fast bump `allocate`**: aligns cursor in the active sub-chunk, increments `live`, and
@@ -25,7 +25,6 @@ use core::{
     fmt,
     marker::PhantomData,
     mem::{self, align_of, size_of},
-    num::NonZeroUsize,
     ptr::{self, NonNull},
 };
 
@@ -79,13 +78,12 @@ const fn is_oversized(layout: Layout) -> bool {
 
 #[inline(always)]
 fn dangling_for(layout: Layout) -> Result<NonNull<u8>, AllocError> {
-    let align = NonZeroUsize::new(layout.align()).ok_or(AllocError)?;
-    Ok(NonNull::without_provenance(align))
+    NonNull::new(layout.align() as *mut u8).ok_or(AllocError)
 }
 
 /// Intrusive 64-byte header at offset `0` of each 64 KiB sub-chunk.
 ///
-/// Recovered from any sub-chunk allocation pointer via `ptr.addr() & !(SUB_CHUNK - 1)`.
+/// Recovered from any sub-chunk allocation address via `addr & !(SUB_CHUNK - 1)`.
 #[repr(C, align(64))]
 struct SubChunkHeader {
     /// Owning 2 MiB chunk metadata at `chunk_base + 64`.
@@ -291,10 +289,10 @@ impl ChunkBump {
         let chunk = chunks::take(self.tag).map_err(|_| AllocError)?;
         let chunk_base = chunk.ptr();
         let chunk_index = chunk.index();
-        debug_assert!(chunk_base.addr().get() % SUB_CHUNK == 0);
+        debug_assert!(chunk_base.as_ptr() as usize % SUB_CHUNK == 0);
         // A caller may return a pointer reborrowed from just the payload. Expose the
         // mapping's provenance for header_from_ptr before handing out any payloads.
-        let _ = chunk_base.as_ptr().expose_provenance();
+        let _ = chunk_base.as_ptr() as usize;
 
         // SAFETY: `chunk_base` is a 64 KiB-aligned, 2 MiB-committed block owned by `self`;
         // bytes `64..128` are 64-byte aligned and reserved exclusively for `ChunkMeta`.
@@ -318,10 +316,9 @@ impl ChunkBump {
         Ok(meta_ptr)
     }
 
-    /// Activates one free 64 KiB sub-chunk from `avail_chunks` (taking a new 2 MiB chunk if none
-    /// have free sub-chunks) and sets it as `self.active`.
+    /// Prepares one free 64 KiB sub-chunk, taking a new 2 MiB chunk if needed.
     #[cold]
-    fn activate_sub_chunk(&self) -> Result<NonNull<SubChunkHeader>, AllocError> {
+    fn prepare_sub_chunk(&self) -> Result<NonNull<SubChunkHeader>, AllocError> {
         let meta_ptr = match self.avail_chunks.get() {
             Some(meta) => meta,
             None => self.take_new_chunk()?,
@@ -364,7 +361,6 @@ impl ChunkBump {
                 _pad2: [0; 36],
             });
         }
-        self.active.set(Some(sub_ptr));
         Ok(sub_ptr)
     }
 
@@ -428,7 +424,7 @@ impl ChunkBump {
     /// fit in the remaining bytes of `sub_ptr`.
     #[inline(always)]
     fn try_bump_in(&self, sub_ptr: NonNull<SubChunkHeader>, layout: Layout) -> Option<NonNull<[u8]>> {
-        // SAFETY: `sub_ptr` is the active `SubChunkHeader` exclusively owned by `self`.
+        // SAFETY: `sub_ptr` is an active or freshly prepared header exclusively owned by `self`.
         let sub = unsafe { sub_ptr.as_ref() };
         let cur = sub.cursor.get() as usize;
         let start = checked_align_up(cur, layout.align())?;
@@ -450,17 +446,17 @@ impl ChunkBump {
     }
 
     /// Recovers the 64 KiB-aligned [`SubChunkHeader`] from any sub-chunk allocation pointer in
-    /// one bitmask instruction (`ptr.addr() & !(SUB_CHUNK - 1)`).
+    /// one bitmask instruction (`addr & !(SUB_CHUNK - 1)`).
     ///
     /// This computes an address only. Dereferencing it requires a live, nonempty
     /// sub-chunk allocation, which pins the mapping exposed in `take_new_chunk`.
     #[inline(always)]
     fn header_from_ptr(ptr: NonNull<u8>) -> (NonNull<SubChunkHeader>, usize) {
-        let addr = ptr.addr().get();
+        let addr = ptr.as_ptr() as usize;
         let sub_addr = addr & !(SUB_CHUNK - 1);
         // Recover the provenance exposed in take_new_chunk, not the caller's
         // potentially narrower payload provenance. The live block pins the chunk.
-        let raw = ptr::with_exposed_provenance_mut::<SubChunkHeader>(sub_addr);
+        let raw = sub_addr as *mut SubChunkHeader;
         let sub_ptr = NonNull::new(raw).unwrap_or_else(|| crate::sync::abort());
         (sub_ptr, addr - sub_addr)
     }
@@ -469,7 +465,7 @@ impl ChunkBump {
     /// an active or live sealed sub-chunk's `[floor, cursor)` range owned by `self`.
     #[cfg(all(test, not(blaze_check)))]
     fn holds_sub_alloc(&self, ptr: NonNull<u8>, size: usize) -> bool {
-        let addr = ptr.addr().get();
+        let addr = ptr.as_ptr() as usize;
         let Some(end) = addr.checked_add(size) else {
             return false;
         };
@@ -477,7 +473,7 @@ impl ChunkBump {
         while let Some(meta_ptr) = cur {
             // SAFETY: every node in `all_chunks` is a live `ChunkMeta` owned by `self`.
             let meta = unsafe { meta_ptr.as_ref() };
-            let base = meta.chunk_base.addr().get();
+            let base = meta.chunk_base.as_ptr() as usize;
             if size != 0 && addr >= base && end <= base + CHUNK {
                 let sub_idx = (addr - base) / SUB_CHUNK;
                 if meta.free_mask.get() & (1u32 << sub_idx) != 0 {
@@ -552,22 +548,21 @@ unsafe impl Allocator for ChunkBump {
             if let Some(block) = self.try_bump_in(sub_ptr, layout) {
                 return Ok(block);
             }
-            // Active sub-chunk is full: seal it and reclaim immediately if somehow empty.
-            let empty = {
-                // SAFETY: a failed bump leaves this initialized header active until detached below.
-                let sub = unsafe { sub_ptr.as_ref() };
-                sub.sealed.set(true);
-                sub.live.get() == 0
-            };
-            self.active.set(None);
-            if empty {
-                self.reclaim_sub_chunk(sub_ptr);
-            }
         }
 
-        let sub_ptr = self.activate_sub_chunk()?;
-        // Guaranteed to succeed: `align_up(128, MAX_BUMP_ALIGN) + MAX_BUMP_SIZE <= SUB_CHUNK`.
-        self.try_bump_in(sub_ptr, layout).ok_or(AllocError)
+        // A failed refill leaves the old tail available for a smaller request or a LIFO free.
+        let sub_ptr = self.prepare_sub_chunk()?;
+        // The compile-time size and alignment bounds guarantee a fresh sub-chunk fits.
+        let block = self.try_bump_in(sub_ptr, layout).unwrap_or_else(|| crate::sync::abort());
+        if let Some(old) = self.active.replace(Some(sub_ptr)) {
+            // SAFETY: replace detached the live active header after any reentrant refill.
+            let sub = unsafe { old.as_ref() };
+            sub.sealed.set(true);
+            if sub.live.get() == 0 {
+                self.reclaim_sub_chunk(old);
+            }
+        }
+        Ok(block)
     }
 
     #[inline]
@@ -721,7 +716,7 @@ unsafe impl Allocator for ChunkBump {
             self.replace_oversized_bytes(old, block.len());
             return Ok(block);
         }
-        if !is_oversized(old) && !is_oversized(new) && ptr.addr().get() % new.align() == 0 {
+        if !is_oversized(old) && !is_oversized(new) && ptr.as_ptr() as usize % new.align() == 0 {
             let (sub_ptr, ptr_off) = Self::header_from_ptr(ptr);
             // SAFETY: the caller's live bump block pins its aligned header in the exposed mapping.
             let sub = unsafe { sub_ptr.as_ref() };
@@ -764,8 +759,8 @@ impl ExtendTop for ChunkBump {
         let Some(sub_ptr) = self.active.get() else {
             return Ok(None);
         };
-        let sub_addr = sub_ptr.addr().get();
-        let ptr_addr = ptr.addr().get();
+        let sub_addr = sub_ptr.as_ptr() as usize;
+        let ptr_addr = ptr.as_ptr() as usize;
         // SAFETY: `sub_ptr` is `self`'s live active `SubChunkHeader`.
         let sub = unsafe { sub_ptr.as_ref() };
         let floor_addr = sub_addr + sub.floor as usize;
@@ -870,7 +865,7 @@ mod tests {
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(live.len());
 
         for blk in live {
-            if blk.ptr.addr().get() % blk.layout.align() != 0 {
+            if blk.ptr.as_ptr() as usize % blk.layout.align() != 0 {
                 return Err(oracle(format!(
                     "block {:?} misaligned for {:?}",
                     blk.ptr, blk.layout
@@ -890,7 +885,7 @@ mod tests {
                         blk.ptr, blk.layout
                     )));
                 }
-                let start = blk.ptr.addr().get();
+                let start = blk.ptr.as_ptr() as usize;
                 let end = start + len;
                 ranges.push((start, end));
             }
@@ -1137,7 +1132,7 @@ mod tests {
         for _ in 0..64 {
             let ptr = bump.allocate(old).unwrap().cast::<u8>();
             let dirty = kept.allocate(new).unwrap();
-            let dirty_addr = dirty.cast::<u8>().addr();
+            let dirty_addr = dirty.cast::<u8>();
             // SAFETY: we own both blocks, return the dirty one once, then grow the
             // live bump allocation to a larger layout.
             let grown = unsafe {
@@ -1148,7 +1143,7 @@ mod tests {
             };
             assert!(grown.len() > new.size());
             assert_eq!(bump.live_bytes(), grown.len());
-            let reused = grown.cast::<u8>().addr() == dirty_addr;
+            let reused = grown.cast::<u8>() == dirty_addr;
             // SAFETY: the original bytes and the entire zeroed tail are initialized.
             let bytes = unsafe { grown.as_ref() };
             assert!(bytes[..old.size()].iter().all(|&byte| byte == 0xaa));
@@ -1189,7 +1184,7 @@ mod tests {
         // SAFETY: `p1` is live and exclusive for `l1`. All extensions grow at alignment 8.
         let ext = unsafe { ExtendTop::extend_top(&bump, p1, l1, l2) }.unwrap();
         let grown = ext.expect("top allocation must extend in place");
-        assert_eq!(grown.cast::<u8>().addr(), p1.addr());
+        assert_eq!(grown.cast::<u8>(), p1);
         let p1 = grown.cast::<u8>();
         assert_eq!(bump.live_allocs(), 1);
         assert_eq!(bump.live_bytes(), 256);
@@ -1207,7 +1202,7 @@ mod tests {
         // SAFETY: the declined extension left `p1` exclusive and live for `l2`.
         let ext2 = unsafe { ExtendTop::extend_top(&bump, p1, l2, l3) }.unwrap();
         let grown = ext2.expect("p1 is top again after LIFO free").cast::<u8>();
-        assert_eq!(grown.addr(), p1.addr());
+        assert_eq!(grown, p1);
         // SAFETY: the second extension returned this live block for `l3`.
         unsafe { bump.deallocate(grown, l3) };
         assert_eq!(bump.chunks_held(), 0);

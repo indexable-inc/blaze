@@ -156,18 +156,24 @@ fn query_page_size() -> Result<usize, PageSizeError> {
 /// `(raw_base, raw_len)` so [`release`] unmaps it in a single `munmap` instead of trimming the
 /// head and tail with two extra `munmap` syscalls (which on Linux also take the process's
 /// `mmap_lock` for writing and trigger cross-core TLB shootdowns).
-#[derive(Clone, Copy)]
 pub(crate) struct Reservation {
     /// The aligned usable start of the reservation.
     pub(crate) base: NonNull<u8>,
     /// The raw mapping start to pass to [`release`].
-    pub(crate) raw_base: NonNull<u8>,
+    raw_base: NonNull<u8>,
     /// The raw mapping length to pass to [`release`].
-    pub(crate) raw_len: usize,
+    raw_len: usize,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        // SAFETY: only this module creates the unique owner of the raw mapping.
+        // Its users retire all accesses before dropping it.
+        unsafe { release(self) };
+    }
 }
 
 impl Reservation {
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[inline]
     fn exact(base: NonNull<u8>, len: usize) -> Reservation {
         Reservation { base, raw_base: base, raw_len: len }
@@ -227,23 +233,19 @@ fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> OsResult<Reservation> {
     if bytes == 0 || padded > isize::MAX as usize {
         return Err(OsError::Overflow { bytes });
     }
-    // SAFETY: a fresh anonymous mapping at an address the kernel picks: it overlaps nothing the
-    // program holds.
-    let raw_base = timed(Kind::Reserve, || unsafe {
-        mmap_anonymous(None, padded, prot, MapFlags::NO_RESERVE)
+    // Own the mapping before the trailing timing hook or subsequent advice can unwind.
+    let mut res = timed(Kind::Reserve, || {
+        // SAFETY: the kernel picks a fresh range, disjoint from existing mappings.
+        unsafe { mmap_anonymous(None, padded, prot, MapFlags::NO_RESERVE) }
+            .map(|base| Reservation::exact(base, padded))
     })
-    .map_err(|code| refused_reservation(padded, prot, code))?
-    .cast::<u8>();
-    // blaze-sys rejects both the kernel error sentinel and a null mapping.
-    let aligned = crate::align::checked_align_up(raw_base.as_ptr().addr(), RESERVE_ALIGN);
-    let Some(addr) = aligned.and_then(core::num::NonZeroUsize::new) else {
-        // SAFETY: this fresh mapping has not been published or accessed.
-        unsafe { release(Reservation { base: raw_base, raw_base, raw_len: padded }) };
-        return Err(OsError::Overflow { bytes });
-    };
-    let base = raw_base.with_addr(addr);
+    .map_err(|code| refused_reservation(padded, prot, code))?;
+    let raw = res.raw_base.as_ptr();
+    let padding = crate::align::padding_for(raw as usize, RESERVE_ALIGN);
+    res.base = NonNull::new(raw.wrapping_add(padding)).ok_or(OsError::Overflow { bytes })?;
     #[cfg(target_os = "linux")]
     {
+        let base = res.base;
         let promote = huge && bytes > crate::HUGE_PAGE;
         advise_pages(base, bytes, promote);
         if promote && prot != Prot::NONE {
@@ -255,7 +257,7 @@ fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> OsResult<Reservation> {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = huge;
-    Ok(Reservation { base, raw_base, raw_len: padded })
+    Ok(res)
 }
 
 /// A refused reservation, named: on Linux a writable one is charged to the commit limit at once
@@ -480,11 +482,7 @@ pub(crate) fn reserve(bytes: usize, _huge: bool) -> OsResult<Reservation> {
 pub(crate) fn reserve_on(bytes: usize, huge: bool, node: u32) -> OsResult<Reservation> {
     let res = reserve(bytes, huge)?;
     // SAFETY: `[res.base, res.base + bytes)` is the reservation just made, which nothing else knows of.
-    if let Err(why) = unsafe { bind(res.base, bytes, node) } {
-        // SAFETY: the same reservation, released whole, unused.
-        unsafe { release(res) };
-        return Err(why);
-    }
+    unsafe { bind(res.base, bytes, node) }?;
     Ok(res)
 }
 
@@ -720,21 +718,7 @@ pub(crate) unsafe fn commit_reserved(
         publish();
         return Ok(());
     }
-    debug_assert!(ptr.as_ptr().addr() % crate::HUGE_PAGE == 0 && bytes % crate::HUGE_PAGE == 0);
-    struct Prepared {
-        base: NonNull<u8>,
-        bytes: usize,
-    }
-
-    impl Drop for Prepared {
-        fn drop(&mut self) {
-            // SAFETY: until moved, this private mapping has no other users.
-            // Cleanup can run from a timing hook's unwind, so do not meter it.
-            if let Err(code) = unsafe { munmap(self.base, self.bytes) } {
-                panic!("blaze-mem: munmap of {} prepared hugetlb bytes failed: {code:?}", self.bytes);
-            }
-        }
-    }
+    debug_assert!(ptr.as_ptr() as usize % crate::HUGE_PAGE == 0 && bytes % crate::HUGE_PAGE == 0);
 
     // Establish ownership inside the timed call, before its trailing hook.
     let mapping = timed(Kind::Reserve, || {
@@ -748,7 +732,7 @@ pub(crate) unsafe fn commit_reserved(
             )
         }
         .map_err(|code| OsError::Hugetlb { step: HugetlbStep::Map, bytes, code })?;
-        Ok::<Prepared, OsError>(Prepared { base, bytes })
+        Ok::<Reservation, OsError>(Reservation::exact(base, bytes))
     })?;
     let base = mapping.base;
     // SAFETY: the fresh mapping is private and unused until installation.
@@ -762,19 +746,10 @@ pub(crate) unsafe fn commit_reserved(
     timed(Kind::Populate, || unsafe { madvise(base, bytes, Advice::PopulateWrite) })
         .map_err(|code| OsError::Hugetlb { step: HugetlbStep::Populate, bytes, code })?;
 
-    const MREMAP_MAYMOVE: core::ffi::c_int = 1;
-    const MREMAP_FIXED: core::ffi::c_int = 2;
-    unsafe extern "C" {
-        fn mremap(old: *mut u8, old_len: usize, new_len: usize, flags: core::ffi::c_int, ...) -> *mut u8;
-    }
     timed(Kind::MapFixed, || {
         // SAFETY: the two huge-aligned ranges are disjoint and exclusively
-        // owned. FIXED takes the destination as the fifth argument. Moving
-        // preserves the populated pages, fork exclusion and placement policy.
-        let moved = unsafe {
-            mremap(base.as_ptr(), bytes, bytes, MREMAP_MAYMOVE | MREMAP_FIXED, ptr.as_ptr())
-        };
-        if moved != ptr.as_ptr() {
+        // owned. Moving preserves the populated pages, fork exclusion and placement policy.
+        if unsafe { blaze_sys::linux::mremap_fixed(base, bytes, ptr) }.is_err() {
             // The kernel may already have removed the destination mapping.
             crate::sync::abort();
         }
@@ -1012,7 +987,7 @@ pub(crate) unsafe fn decommit_zeroed(slice: &mut [u8]) -> Result<(), i32> {
             return Ok(());
         }
         let page = page_size();
-        let head = crate::align::padding_for(slice.as_ptr().addr(), page).min(slice.len());
+        let head = crate::align::padding_for(slice.as_ptr() as usize, page).min(slice.len());
         let (prefix, rest) = slice.split_at_mut(head);
         let body_len = crate::align::align_down(rest.len(), page);
         let (body, suffix) = rest.split_at_mut(body_len);
@@ -1159,7 +1134,7 @@ pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]
         let Some(entries) = iov.get_mut(..batch.len()) else { break };
         let mut want = 0usize;
         for (slot, range) in entries.iter_mut().zip(batch) {
-            let Some(addr) = base.as_ptr().addr().checked_add(range.start) else { return };
+            let Some(addr) = (base.as_ptr() as usize).checked_add(range.start) else { return };
             *slot = [addr, range.len()];
             let Some(total) = want.checked_add(range.len()) else { return };
             want = total;
@@ -1319,8 +1294,7 @@ fn probe_evict() -> OsResult<()> {
     } else {
         [0, 0]
     };
-    // SAFETY: the reservation just made, released whole, unused after.
-    unsafe { release(res) };
+    drop(res);
     // The refusal's code is not kept: `evict` reports the bytes it gave, and the text names the
     // call and the kernel's release (`OsError::EvictShort`'s display).
     if given != bytes {
@@ -1410,10 +1384,24 @@ pub(crate) fn system_release() -> &'static str {
 /// `res` is exactly what [`reserve`], [`reserve_sparse`] or [`reserve_on`] returned, and nothing
 /// uses the range again.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) unsafe fn release(res: Reservation) {
-    // SAFETY: the caller hands over the whole raw reservation, which nothing uses any more.
-    if let Err(code) = timed(Kind::Munmap, || unsafe { munmap(res.raw_base, res.raw_len) }) {
-        panic!("blaze-mem: munmap of {} reserved bytes failed: {code:?}", res.raw_len);
+unsafe fn release(res: &Reservation) {
+    struct Unmap<'a>(&'a Reservation);
+    impl Drop for Unmap<'_> {
+        fn drop(&mut self) {
+            let res = self.0;
+            // SAFETY: the only guard owns the release of this retired mapping.
+            if let Err(code) = unsafe { munmap(res.raw_base, res.raw_len) } {
+                panic!("blaze-mem: munmap of {} reserved bytes failed: {code:?}", res.raw_len);
+            }
+        }
+    }
+    // Even if the initial clock read unwinds, dropping the closure releases the
+    // mapping. During unwind avoid entering the failing meter a second time.
+    let unmap = Unmap(res);
+    if std::thread::panicking() {
+        drop(unmap);
+    } else {
+        timed(Kind::Munmap, || drop(unmap));
     }
 }
 
@@ -1496,7 +1484,7 @@ pub(crate) unsafe fn protect_read_write(_ptr: NonNull<u8>, _bytes: usize) -> OsR
 ///
 /// Pass the original reservation exactly once and exclude every subsequent access.
 #[cfg(windows)]
-pub(crate) unsafe fn release(res: Reservation) {
+unsafe fn release(res: &Reservation) {
     use blaze_sys::windows::memory::{MEM_RELEASE, VirtualFree};
     // SAFETY: MEM_RELEASE takes the original base and zero length. The caller
     // relinquishes the entire reservation and excludes subsequent access.
@@ -1509,7 +1497,7 @@ pub(crate) unsafe fn release(res: Reservation) {
 ///
 /// Pass the original reservation exactly once and exclude every subsequent access.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub(crate) unsafe fn release(res: Reservation) {
+unsafe fn release(res: &Reservation) {
     // A corrupt reservation cannot be handed to the allocator or safely unwound.
     let Ok(layout) = whole(res.raw_len) else { crate::sync::abort() };
     // SAFETY: the caller hands over exactly what `reserve` returned for `res.raw_len`, which

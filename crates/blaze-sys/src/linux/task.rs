@@ -800,7 +800,7 @@ pub fn umount2(target: Path<'_>, flags: UnmountFlags) -> Result<(), Errno> {
 #[blaze::nopanic]
 pub fn pivot_root(new_root: Path<'_>, put_old: Path<'_>) -> Result<(), Errno> {
     // SAFETY: both paths are live NUL-terminated strings read by the kernel and not kept.
-    raw::check(unsafe { raw::syscall2(nr::PIVOT_ROOT, new_root.as_ptr().addr(), put_old.as_ptr().addr()) }).map(|_| ())
+    raw::check(unsafe { raw::syscall2(nr::PIVOT_ROOT, new_root.as_ptr() as usize, put_old.as_ptr() as usize) }).map(|_| ())
 }
 
 // ---- priorities and load ------------------------------------------------------------------

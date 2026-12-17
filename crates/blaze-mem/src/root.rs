@@ -1284,14 +1284,14 @@ impl Root {
         let region = Region::reserve(small_req, opts.tag)?;
         let large_region = Region::reserve(large_req, opts.tag)?;
         assert!(
-            crate::align::is_aligned(region.base().addr().get(), MAX_ALIGN),
+            crate::align::is_aligned(region.base().as_ptr() as usize, MAX_ALIGN),
             "blaze_mem::Root ({}): the kernel's small reservation at {:p} is not aligned to {MAX_ALIGN} bytes, which \
              every region's granule is: offsets would not be aligned as addresses",
             opts.tag,
             region.base()
         );
         assert!(
-            crate::align::is_aligned(large_region.base().addr().get(), MAX_ALIGN),
+            crate::align::is_aligned(large_region.base().as_ptr() as usize, MAX_ALIGN),
             "blaze_mem::Root ({}): the kernel's large reservation at {:p} is not aligned to {MAX_ALIGN} bytes, which \
              every region's granule is: offsets would not be aligned as addresses",
             opts.tag,
@@ -1517,11 +1517,11 @@ impl Root {
     /// blocks, `[reserved/2, reserved)` for large extents), if it is in it: the same on every run
     /// of the same calls on one thread (see the module).
     pub fn offset_of(&self, ptr: NonNull<u8>) -> Option<usize> {
-        let small_at = ptr.addr().get().wrapping_sub(self.region.base().addr().get());
+        let small_at = (ptr.as_ptr() as usize).wrapping_sub(self.region.base().as_ptr() as usize);
         if small_at < self.region.reserved() {
             return Some(small_at);
         }
-        let large_at = ptr.addr().get().wrapping_sub(self.large_region.base().addr().get());
+        let large_at = (ptr.as_ptr() as usize).wrapping_sub(self.large_region.base().as_ptr() as usize);
         if large_at < self.large_region.reserved() {
             return Some(self.region.reserved() + large_at);
         }
@@ -1538,7 +1538,7 @@ impl Root {
     /// Offset of a small/medium block inside `self.region`; panics if given to the wrong allocator.
     #[track_caller]
     fn small_block_at(&self, ptr: NonNull<u8>) -> usize {
-        let at = ptr.addr().get().wrapping_sub(self.region.base().addr().get());
+        let at = (ptr.as_ptr() as usize).wrapping_sub(self.region.base().as_ptr() as usize);
         if at < self.region.reserved() {
             return at;
         }
@@ -1554,7 +1554,7 @@ impl Root {
     /// Offset of a large extent inside `self.large_region`; panics if given to the wrong allocator.
     #[track_caller]
     fn large_block_at(&self, ptr: NonNull<u8>) -> usize {
-        let at = ptr.addr().get().wrapping_sub(self.large_region.base().addr().get());
+        let at = (ptr.as_ptr() as usize).wrapping_sub(self.large_region.base().as_ptr() as usize);
         if at < self.large_region.reserved() {
             return at;
         }

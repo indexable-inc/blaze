@@ -64,7 +64,7 @@ pub fn extend(crc: u32, bytes: &[u8]) -> u32 {
 #[blaze::noalloc]
 fn portable(mut state: u32, bytes: &[u8]) -> u32 {
     let mut rem = bytes;
-    while let Some((word, rest)) = rem.split_first_chunk::<8>() {
+    while let Some((word, rest)) = crate::split_prefix::<8>(rem) {
         rem = rest;
         let v = u64::from_le_bytes(*word) ^ u64::from(state);
         let at = |k: u32| ((v >> (8 * k)) & 0xff) as usize;
@@ -183,7 +183,7 @@ fn combine(table: &Shift, a: u32, b: u32, c: u32) -> u32 {
 #[inline(always)]
 fn words(mut bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
     core::iter::from_fn(move || {
-        let (word, rest) = bytes.split_first_chunk::<8>()?;
+        let (word, rest) = crate::split_prefix::<8>(bytes)?;
         bytes = rest;
         Some(u64::from_le_bytes(*word))
     })
@@ -215,7 +215,7 @@ mod x86 {
         }
         let mut rem = bytes;
         let mut wide = u64::from(state);
-        while let Some((word, rest)) = rem.split_first_chunk::<8>() {
+        while let Some((word, rest)) = crate::split_prefix::<8>(rem) {
             rem = rest;
             wide = _mm_crc32_u64(wide, u64::from_le_bytes(*word));
         }
@@ -252,15 +252,15 @@ mod arm {
             }
         }
         let mut rem = bytes;
-        while let Some((word, rest)) = rem.split_first_chunk::<8>() {
+        while let Some((word, rest)) = crate::split_prefix::<8>(rem) {
             rem = rest;
             state = __crc32cd(state, u64::from_le_bytes(*word));
         }
-        if let Some((w, rest)) = rem.split_first_chunk::<4>() {
+        if let Some((w, rest)) = crate::split_prefix::<4>(rem) {
             state = __crc32cw(state, u32::from_le_bytes(*w));
             rem = rest;
         }
-        if let Some((h, rest)) = rem.split_first_chunk::<2>() {
+        if let Some((h, rest)) = crate::split_prefix::<2>(rem) {
             state = __crc32ch(state, u16::from_le_bytes(*h));
             rem = rest;
         }

@@ -1328,7 +1328,7 @@ mod tests {
             matches!(space.take(), Err(MemError::Exhausted { .. })),
             "past the space's count a carve is refused"
         );
-        let mut at: Vec<usize> = taken.iter().map(|local| space.segments.at(*local).addr().get()).collect();
+        let mut at: Vec<usize> = taken.iter().map(|local| space.segments.at(*local).as_ptr() as usize).collect();
         assert!(at.iter().all(|a| a % crate::os::RESERVE_ALIGN == 0));
         for &local in &taken {
             // SAFETY: the chunk is the test's, committed whole: its last byte is written.

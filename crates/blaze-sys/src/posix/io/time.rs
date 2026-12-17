@@ -333,12 +333,13 @@ impl Tm {
 #[blaze::nopanic]
 pub fn localtime(at: i64) -> Result<Tm, Errno> {
     let mut into = Tm::ZERO;
+    crate::posix::signal::set_errno(Errno::from_raw(0));
     // SAFETY: `at` and `into` are live locals the call reads and writes (`struct tm`, the
     // layout asserted above); the call keeps no pointer to either (`tm_zone` points at the C
     // library's own storage).
     let filled = unsafe { sys_time::localtime_r(&raw const at, &raw mut into) };
     if filled.is_null() {
-        return Err(Errno::Overflow);
+        return Err(crate::posix::signal::last_errno_or(Errno::Overflow));
     }
     Ok(into)
 }

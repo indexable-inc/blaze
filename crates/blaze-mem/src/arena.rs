@@ -33,6 +33,19 @@ use crate::{
     tag,
 };
 
+/// Bulk copy even for a slice of arbitrarily many zero-sized elements.
+#[inline]
+pub(crate) fn copy_into_slots<'a, T: Copy>(slots: &'a mut [MaybeUninit<T>], values: &[T]) -> &'a mut [T] {
+    assert_eq!(slots.len(), values.len());
+    let dst = slots.as_mut_ptr().cast::<T>();
+    // SAFETY: the exclusive destination cannot overlap the source. MaybeUninit<T>
+    // has T's layout and the copy initializes every slot before we expose it.
+    unsafe {
+        ptr::copy_nonoverlapping(values.as_ptr(), dst, values.len());
+        slice::from_raw_parts_mut(dst, values.len())
+    }
+}
+
 /// The unit an [`ArenaLocal`] takes from its arena.
 pub const BLOCK: usize = 64 << 10;
 
@@ -342,18 +355,18 @@ impl<'a> ArenaLocal<'a> {
     #[inline]
     pub fn try_alloc_layout(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {
         if layout.size() == 0 {
-            let align = core::num::NonZeroUsize::new(layout.align()).ok_or(MemError::TooLarge {
+            return NonNull::new(layout.align() as *mut u8).ok_or(MemError::TooLarge {
                 tag: self.arena.tag,
                 what: "an arena allocation's alignment",
                 wanted: layout.align(),
-            })?;
-            return Ok(NonNull::without_provenance(align));
+            });
         }
         if let Some(block) = NonNull::new(self.block.get()) {
             let used = self.used.get();
-            let from = block.addr().get().checked_add(used)
+            let base = block.as_ptr() as usize;
+            let from = base.checked_add(used)
                 .and_then(|at| crate::align::checked_align_up(at, layout.align()))
-                .and_then(|at| at.checked_sub(block.addr().get()));
+                .and_then(|at| at.checked_sub(base));
             if let Some(from) = from {
                 if let Some(end) = from.checked_add(layout.size()).filter(|&end| end <= BLOCK) {
                     self.used.set(end);
@@ -421,7 +434,7 @@ impl<'a> ArenaLocal<'a> {
     #[inline]
     #[track_caller]
     pub fn alloc_slice_copy<T: Copy>(&self, values: &[T]) -> &'a mut [T] {
-        self.alloc_uninit_slice::<T>(values.len()).write_copy_of_slice(values)
+        copy_into_slots(self.alloc_uninit_slice(values.len()), values)
     }
 
     #[inline]
@@ -435,8 +448,9 @@ impl<'a> ArenaLocal<'a> {
         for (i, slot) in slots.iter_mut().enumerate() {
             slot.write(f(i));
         }
-        // SAFETY: every element was just written.
-        unsafe { slots.assume_init_mut() }
+        // SAFETY: every slot was written. MaybeUninit<T> has T's layout, and
+        // the allocation remains exclusively borrowed for the returned slice.
+        unsafe { slice::from_raw_parts_mut(slots.as_mut_ptr().cast::<T>(), len) }
     }
 
     #[inline]

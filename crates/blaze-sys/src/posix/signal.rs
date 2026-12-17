@@ -368,7 +368,7 @@ const _: () = {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct sigval {
-    /// The value, as a pointer; `.addr()` for a number carried in it.
+    /// The value as a pointer. Cast to `usize` for a number carried in it.
     pub sival_ptr: *mut c_void,
 }
 
@@ -1072,6 +1072,16 @@ pub fn errno() -> Errno {
         Ok(raw) => Errno::from_raw(raw),
         Err(_) => Errno::Overflow,
     }
+}
+
+/// Read immediately after a failure that may leave `errno` unset. Clear it before the
+/// call so only a failure without a reported cause uses `default`.
+#[cfg(target_os = "macos")]
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub(crate) fn last_errno_or(default: Errno) -> Errno {
+    let error = errno();
+    if error.raw() == 0 { default } else { error }
 }
 
 /// The calling thread's `errno` set to `error`: what a C-shaped function returning -1 leaves for

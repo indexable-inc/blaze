@@ -292,7 +292,7 @@ pub unsafe fn start_on_stack<T>(
     let base = stack.as_mut_ptr().cast::<u8>();
     // It grows down from its end, which both ABIs want on 16 bytes; `FRAME` bytes below that
     // end are the trampoline's words, and the child's `sp` is their start.
-    let end = base.addr().checked_add(len).ok_or(StartFailed::StackTooSmall { len })?;
+    let end = (base as usize).checked_add(len).ok_or(StartFailed::StackTooSmall { len })?;
     let stack_size = len.checked_sub(end & 15)
         .and_then(|aligned| aligned.checked_sub(FRAME))
         .ok_or(StartFailed::StackTooSmall { len })?;
@@ -303,19 +303,19 @@ pub unsafe fn start_on_stack<T>(
     // `Launch<T>` at `sp + 16` (align 8) are aligned. Plain writes of initialized values into
     // uninitialized bytes.
     unsafe {
-        sp.cast::<usize>().write((launch_fn as *const ()).expose_provenance());
+        sp.cast::<usize>().write(launch_fn as *const () as usize);
         sp.add(16).cast::<Launch<T>>().write(Launch { entry, arg: core::ptr::from_mut(arg) });
     }
-    let sp_addr = sp.expose_provenance();
+    let sp_addr = sp as usize;
     let before = rt_sigprocmask(MaskHow::Set, SigSet(u64::MAX)).map_err(StartFailed::Mask)?;
     let mut pidfd: i32 = -1;
     let result = match form {
         StartProcess::Clone3 => {
             let args = CloneArgs {
                 flags: CLONE_VM | CLONE_VFORK | CLONE_PIDFD,
-                pidfd: core::ptr::from_mut(&mut pidfd).expose_provenance() as u64,
+                pidfd: core::ptr::from_mut(&mut pidfd) as usize as u64,
                 exit_signal: SIGCHLD,
-                stack: base.expose_provenance() as u64,
+                stack: base as usize as u64,
                 // `sp >= base` (above): the kernel starts the child at `stack + stack_size`,
                 // which is `sp`.
                 stack_size: stack_size as u64,
@@ -328,7 +328,7 @@ pub unsafe fn start_on_stack<T>(
             // `args`. The caller keeps `entry`'s contract.
             unsafe {
                 vfork_call(
-                    core::ptr::from_ref(&args).expose_provenance(),
+                    core::ptr::from_ref(&args) as usize,
                     size_of::<CloneArgs>(),
                     0,
                     0,
@@ -345,7 +345,7 @@ pub unsafe fn start_on_stack<T>(
                 vfork_call(
                     (CLONE_VM | CLONE_VFORK | CLONE_PIDFD | SIGCHLD) as usize,
                     sp_addr,
-                    core::ptr::from_mut(&mut pidfd).expose_provenance(),
+                    core::ptr::from_mut(&mut pidfd) as usize,
                     0,
                     0,
                     nr::CLONE,

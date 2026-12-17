@@ -31,7 +31,7 @@
 
 use core::{alloc::Allocator, fmt, mem::DropGuard, ops::Index};
 
-use blaze_own::Vec;
+use blaze_own::{AllocFailure, Vec};
 
 use crate::{Equivalent, KeyHash, cap::u32_usize, raw::RawTable};
 
@@ -59,6 +59,14 @@ fn held(at: usize) -> u32 {
     match u32::try_from(at) {
         Ok(u32::MAX) | Err(_) => panic!("an insertion-ordered table holds at most {} entries", u32::MAX),
         Ok(it) => it,
+    }
+}
+
+/// The last usable index is one below u32::MAX. Check before allocating either buffer.
+#[inline]
+fn check_room(len: usize, additional: usize) {
+    if additional > u32_usize(u32::MAX) - len {
+        crate::raw::fail(AllocFailure::CapacityOverflow { what: "OrderMap", len, additional });
     }
 }
 
@@ -97,6 +105,7 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
     #[inline]
     pub fn new(opts: OrderMapOpts<S, A>) -> Self {
         let capacity = opts.capacity.unwrap_or(0);
+        check_room(0, capacity);
         OrderMap {
             // clone: the allocator's handle, once per map: the entries and the table each hold one.
             entries: Vec::with_capacity_in(capacity, opts.alloc.clone()),
@@ -172,7 +181,7 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
     /// How many entries it holds without allocating again.
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.entries.capacity().min(self.table.capacity())
+        self.entries.capacity().min(self.table.capacity()).min(u32_usize(u32::MAX))
     }
 
     /// Removes every entry and keeps the memory.
@@ -184,8 +193,16 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
     /// Room for `additional` more entries.
     pub fn reserve(&mut self, additional: usize) {
         let OrderMap { entries, table, .. } = self;
-        entries.reserve(additional);
-        table.reserve(additional, |&at| linked(entries.get(u32_usize(at))).hash);
+        check_room(entries.len(), additional);
+        // Keep the replacement index private until the entries also have room.
+        if let Err(failure) = table.try_reserve_before(
+            additional,
+            entries,
+            |entries, &at| linked(entries.get(u32_usize(at))).hash,
+            |entries| entries.try_reserve(additional),
+        ) {
+            crate::raw::fail(failure);
+        }
     }
 
     /// The entry at `index` in insertion order.
@@ -359,11 +376,12 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
 
     /// A new entry at the end: its index.
     fn push(&mut self, hash: u64, key: K, value: V) -> usize {
+        if self.entries.len() == self.capacity() {
+            self.reserve(1);
+        }
         let OrderMap { entries, table, .. } = self;
         let at = entries.len();
         let index = held(at);
-        // A refused vector growth must not leave a published index past the end.
-        entries.reserve(1);
         table.insert_unique(hash, index, |&it| linked(entries.get(u32_usize(it))).hash);
         entries.push(Slot { hash, key, value });
         at
