@@ -49,7 +49,7 @@ pub const RWF_ATOMIC: u32 = 0x0000_0040;
 pub fn block_logical(fd: Fd) -> Result<u32, Errno> {
     let mut size: i32 = 0;
     // SAFETY: BLKSSZGET writes one `int` through the pointer given, a live `i32` here.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), BLKSSZGET, core::ptr::from_mut(&mut size) as usize) })?;
+    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), BLKSSZGET, core::ptr::addr_of_mut!(size) as usize) })?;
     u32::try_from(size).map_err(|_| Errno::Overflow)
 }
 
@@ -59,7 +59,7 @@ pub fn block_logical(fd: Fd) -> Result<u32, Errno> {
 pub fn block_physical(fd: Fd) -> Result<u32, Errno> {
     let mut size: u32 = 0;
     // SAFETY: BLKPBSZGET writes one `unsigned int` through the pointer given, a live `u32`.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), BLKPBSZGET, core::ptr::from_mut(&mut size) as usize) })?;
+    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), BLKPBSZGET, core::ptr::addr_of_mut!(size) as usize) })?;
     Ok(size)
 }
 
@@ -70,7 +70,7 @@ pub fn block_size(fd: Fd) -> Result<u64, Errno> {
     let mut size: u64 = 0;
     // SAFETY: BLKGETSIZE64 writes one `u64` (a `size_t` on the 64-bit targets blaze-sys
     // builds for) through the pointer given, a live `u64`.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), BLKGETSIZE64, core::ptr::from_mut(&mut size) as usize) })?;
+    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), BLKGETSIZE64, core::ptr::addr_of_mut!(size) as usize) })?;
     Ok(size)
 }
 
@@ -127,7 +127,7 @@ pub fn pwrite_flagged(fd: Fd, bytes: &[u8], at: u64, flags: u32) -> Result<usize
         raw::syscall6(
             nr::PWRITEV2,
             arg(fd),
-            core::ptr::from_ref(&one) as usize,
+            core::ptr::addr_of!(one) as usize,
             1,
             at as usize,
             0,
@@ -222,7 +222,8 @@ fn decimal(mut n: u32, into: &mut [u8; 10]) -> &[u8] {
     loop {
         at = at.saturating_sub(1);
         if let Some(slot) = into.get_mut(at) {
-            *slot = b'0'.wrapping_add((n % 10) as u8);
+            let [digit, ..] = (n % 10).to_le_bytes();
+            *slot = b'0'.wrapping_add(digit);
         }
         n /= 10;
         if n == 0 || at == 0 {

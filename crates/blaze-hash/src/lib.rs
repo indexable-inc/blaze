@@ -121,6 +121,53 @@
 extern crate std;
 
 use core::hash::BuildHasher;
+use guard::DropGuard;
+
+// Stage-0 lacks core::mem::DropGuard. Keep the payload private so only dismissal
+// or destruction can move it out, including when a table operation unwinds.
+mod guard {
+    use core::{mem::ManuallyDrop, ops::{Deref, DerefMut}};
+
+    pub(super) struct DropGuard<T, F: FnOnce(T)> {
+        inner: ManuallyDrop<(T, F)>,
+    }
+
+    impl<T, F: FnOnce(T)> DropGuard<T, F> {
+        pub(super) fn new(value: T, cleanup: F) -> Self {
+            Self { inner: ManuallyDrop::new((value, cleanup)) }
+        }
+
+        pub(super) fn dismiss(this: Self) -> T {
+            let mut guard = ManuallyDrop::new(this);
+            // SAFETY: the guard was consumed and its destructor disabled before
+            // taking the pair. The unused closure drops normally, even on unwind.
+            unsafe { ManuallyDrop::take(&mut guard.inner) }.0
+        }
+    }
+
+    impl<T, F: FnOnce(T)> Deref for DropGuard<T, F> {
+        type Target = T;
+
+        fn deref(&self) -> &T {
+            &self.inner.0
+        }
+    }
+
+    impl<T, F: FnOnce(T)> DerefMut for DropGuard<T, F> {
+        fn deref_mut(&mut self) -> &mut T {
+            &mut self.inner.0
+        }
+    }
+
+    impl<T, F: FnOnce(T)> Drop for DropGuard<T, F> {
+        fn drop(&mut self) {
+            // SAFETY: only an undismissed guard reaches Drop. Its pair is live
+            // and ManuallyDrop will not drop it again if cleanup unwinds.
+            let (value, cleanup) = unsafe { ManuallyDrop::take(&mut self.inner) };
+            cleanup(value);
+        }
+    }
+}
 
 pub mod adaptive;
 #[macro_use]

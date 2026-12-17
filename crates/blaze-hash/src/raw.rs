@@ -349,7 +349,7 @@ impl<T, A: Allocator> RawTable<T, A> {
 
     /// Whether a group's slots are at most two lines, so a prefetch loads them all before its
     /// word is read; wider groups prefetch only the slot the word's first tag match names.
-    const SLOTS_AHEAD: bool = size_of::<T>() <= 2 * LINE / SLOTS;
+    const SLOTS_AHEAD: bool = mem::size_of::<T>() <= 2 * LINE / SLOTS;
 
     /// Starts loading what a [`RawTable::find`] of `hash` reads first: the home group's word
     /// and, for a group of at most two lines, its slots. A hint: it reads nothing.
@@ -360,8 +360,8 @@ impl<T, A: Allocator> RawTable<T, A> {
         }
         let group = home(hash, self.groups);
         blaze_swiss::prefetch(self.ctrl.as_ptr().wrapping_add(group).cast_const());
-        if Self::SLOTS_AHEAD && size_of::<T>() > 0 {
-            let bytes = size_of::<T>() * SLOTS;
+        if Self::SLOTS_AHEAD && mem::size_of::<T>() > 0 {
+            let bytes = mem::size_of::<T>() * SLOTS;
             let first = self.slots.as_ptr().wrapping_add(group * SLOTS).cast::<u8>().cast_const();
             let mut offset = 0;
             while offset < bytes {
@@ -681,7 +681,7 @@ impl<T: Clone, A: Allocator + Clone> Clone for RawTable<T, A> {
 // inside T. PhantomData<T> keeps drop check active when owned values require it.
 unsafe impl<#[may_dangle] T, A: Allocator> Drop for RawTable<T, A> {
     fn drop(&mut self) {
-        let _slab = mem::DropGuard::new((self.ctrl, self.groups), |(ctrl, groups)| {
+        let _slab = crate::DropGuard::new((self.ctrl, self.groups), |(ctrl, groups)| {
             // SAFETY: the table owns this slab until the live walk finishes, even on unwind.
             unsafe { deallocate::<T, A>(ctrl, groups, &self.alloc) };
         });
@@ -697,9 +697,9 @@ unsafe impl<#[may_dangle] T, A: Allocator> Drop for RawTable<T, A> {
 /// Resume a destructive walk on unwind. Advance the cursor before each user destructor.
 #[inline]
 pub(crate) fn finish_on_unwind<C>(cursor: C, drain: impl Fn(&mut C)) {
-    let mut remaining = mem::DropGuard::new(cursor, |mut rest| drain(&mut rest));
+    let mut remaining = crate::DropGuard::new(cursor, |mut rest| drain(&mut rest));
     drain(&mut *remaining);
-    let _ = mem::DropGuard::dismiss(remaining);
+    let _ = crate::DropGuard::dismiss(remaining);
 }
 
 /// A new allocation being filled from `table` by [`RawTable::resize`]: dropped before
@@ -736,7 +736,7 @@ pub(crate) fn allocate<T, A: Allocator>(
     // SAFETY: the block holds `groups` words at its start, aligned for `u64` by the layout.
     unsafe { ctrl.as_ptr().write_bytes(0, groups) };
     // SAFETY: Layout::extend aligns offset for T inside this block or at its end for ZSTs.
-    let slots = unsafe { block.cast::<u8>().add(offset) }.cast::<T>();
+    let slots = unsafe { NonNull::new_unchecked(block.cast::<u8>().as_ptr().add(offset).cast::<T>()) };
     Ok((ctrl, slots))
 }
 

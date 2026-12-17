@@ -34,6 +34,7 @@
 //! library state: this crate's system calls, `_exit`. The tree's callers of `libc::fork` and
 //! whether each fits that are in lane N5's report.
 
+use core::mem::{align_of, size_of};
 use core::ffi::CStr;
 
 use super::{
@@ -66,7 +67,7 @@ pub fn waitpid(pid: i32, options: WaitOptions) -> Result<Option<(i32, i32)>, Err
         raw::syscall4(
             nr::WAIT4,
             pid as isize as usize,
-            core::ptr::from_mut(&mut status) as usize,
+            core::ptr::addr_of_mut!(status) as usize,
             options.bits() as usize,
             0,
         )
@@ -212,8 +213,8 @@ pub struct RemoteSlice {
 const _: () = {
     assert!(size_of::<RemoteSlice>() == 16);
     assert!(align_of::<RemoteSlice>() == 8);
-    assert!(core::mem::offset_of!(RemoteSlice, base) == 0);
-    assert!(core::mem::offset_of!(RemoteSlice, len) == 8);
+    assert!(abi_offset!(RemoteSlice, base) == 0);
+    assert!(abi_offset!(RemoteSlice, len) == 8);
 };
 
 /// `process_vm_readv(pid, local, remote, 0)`: bytes of process `pid` (this one too) at
@@ -293,22 +294,22 @@ pub struct Stat {
 const _: () = {
     assert!(size_of::<Stat>() == 144);
     assert!(align_of::<Stat>() == 8);
-    assert!(core::mem::offset_of!(Stat, st_dev) == 0);
-    assert!(core::mem::offset_of!(Stat, st_ino) == 8);
-    assert!(core::mem::offset_of!(Stat, st_nlink) == 16);
-    assert!(core::mem::offset_of!(Stat, st_mode) == 24);
-    assert!(core::mem::offset_of!(Stat, st_uid) == 28);
-    assert!(core::mem::offset_of!(Stat, st_gid) == 32);
-    assert!(core::mem::offset_of!(Stat, st_rdev) == 40);
-    assert!(core::mem::offset_of!(Stat, st_size) == 48);
-    assert!(core::mem::offset_of!(Stat, st_blksize) == 56);
-    assert!(core::mem::offset_of!(Stat, st_blocks) == 64);
-    assert!(core::mem::offset_of!(Stat, st_atime) == 72);
-    assert!(core::mem::offset_of!(Stat, st_atime_nsec) == 80);
-    assert!(core::mem::offset_of!(Stat, st_mtime) == 88);
-    assert!(core::mem::offset_of!(Stat, st_mtime_nsec) == 96);
-    assert!(core::mem::offset_of!(Stat, st_ctime) == 104);
-    assert!(core::mem::offset_of!(Stat, st_ctime_nsec) == 112);
+    assert!(abi_offset!(Stat, st_dev) == 0);
+    assert!(abi_offset!(Stat, st_ino) == 8);
+    assert!(abi_offset!(Stat, st_nlink) == 16);
+    assert!(abi_offset!(Stat, st_mode) == 24);
+    assert!(abi_offset!(Stat, st_uid) == 28);
+    assert!(abi_offset!(Stat, st_gid) == 32);
+    assert!(abi_offset!(Stat, st_rdev) == 40);
+    assert!(abi_offset!(Stat, st_size) == 48);
+    assert!(abi_offset!(Stat, st_blksize) == 56);
+    assert!(abi_offset!(Stat, st_blocks) == 64);
+    assert!(abi_offset!(Stat, st_atime) == 72);
+    assert!(abi_offset!(Stat, st_atime_nsec) == 80);
+    assert!(abi_offset!(Stat, st_mtime) == 88);
+    assert!(abi_offset!(Stat, st_mtime_nsec) == 96);
+    assert!(abi_offset!(Stat, st_ctime) == 104);
+    assert!(abi_offset!(Stat, st_ctime_nsec) == 112);
 };
 
 /// The kernel's `struct stat` (include/uapi/asm-generic/stat.h, aarch64): what `newfstatat`
@@ -361,22 +362,22 @@ pub struct Stat {
 const _: () = {
     assert!(size_of::<Stat>() == 128);
     assert!(align_of::<Stat>() == 8);
-    assert!(core::mem::offset_of!(Stat, st_dev) == 0);
-    assert!(core::mem::offset_of!(Stat, st_ino) == 8);
-    assert!(core::mem::offset_of!(Stat, st_mode) == 16);
-    assert!(core::mem::offset_of!(Stat, st_nlink) == 20);
-    assert!(core::mem::offset_of!(Stat, st_uid) == 24);
-    assert!(core::mem::offset_of!(Stat, st_gid) == 28);
-    assert!(core::mem::offset_of!(Stat, st_rdev) == 32);
-    assert!(core::mem::offset_of!(Stat, st_size) == 48);
-    assert!(core::mem::offset_of!(Stat, st_blksize) == 56);
-    assert!(core::mem::offset_of!(Stat, st_blocks) == 64);
-    assert!(core::mem::offset_of!(Stat, st_atime) == 72);
-    assert!(core::mem::offset_of!(Stat, st_atime_nsec) == 80);
-    assert!(core::mem::offset_of!(Stat, st_mtime) == 88);
-    assert!(core::mem::offset_of!(Stat, st_mtime_nsec) == 96);
-    assert!(core::mem::offset_of!(Stat, st_ctime) == 104);
-    assert!(core::mem::offset_of!(Stat, st_ctime_nsec) == 112);
+    assert!(abi_offset!(Stat, st_dev) == 0);
+    assert!(abi_offset!(Stat, st_ino) == 8);
+    assert!(abi_offset!(Stat, st_mode) == 16);
+    assert!(abi_offset!(Stat, st_nlink) == 20);
+    assert!(abi_offset!(Stat, st_uid) == 24);
+    assert!(abi_offset!(Stat, st_gid) == 28);
+    assert!(abi_offset!(Stat, st_rdev) == 32);
+    assert!(abi_offset!(Stat, st_size) == 48);
+    assert!(abi_offset!(Stat, st_blksize) == 56);
+    assert!(abi_offset!(Stat, st_blocks) == 64);
+    assert!(abi_offset!(Stat, st_atime) == 72);
+    assert!(abi_offset!(Stat, st_atime_nsec) == 80);
+    assert!(abi_offset!(Stat, st_mtime) == 88);
+    assert!(abi_offset!(Stat, st_mtime_nsec) == 96);
+    assert!(abi_offset!(Stat, st_ctime) == 104);
+    assert!(abi_offset!(Stat, st_ctime_nsec) == 112);
 };
 
 impl Stat {
@@ -432,7 +433,7 @@ pub fn fstatat(dir: Fd, path: Path<'_>, flags: AtFlags) -> Result<Stat, Errno> {
             nr::NEWFSTATAT,
             arg(dir),
             path.as_ptr() as usize,
-            core::ptr::from_mut(&mut status) as usize,
+            core::ptr::addr_of_mut!(status) as usize,
             flags.bits() as usize,
         )
     })?;
@@ -458,7 +459,7 @@ pub fn statfs(path: Path<'_>) -> Result<Statfs, Errno> {
     // SAFETY: `path` is a live NUL-terminated string the kernel reads; `stat` is a live `struct
     // statfs` (integers only, any bytes valid) it writes; it keeps neither.
     raw::check(unsafe {
-        raw::syscall2(nr::STATFS, path.as_ptr() as usize, core::ptr::from_mut(&mut stat) as usize)
+        raw::syscall2(nr::STATFS, path.as_ptr() as usize, core::ptr::addr_of_mut!(stat) as usize)
     })?;
     Ok(stat)
 }
@@ -550,9 +551,11 @@ pub fn realpath<'a>(path: Path<'_>, into: &'a mut [u8]) -> Result<&'a [u8], Real
     let flags = OpenFlags::PATH.with(OpenFlags::CLOSE_ON_EXEC);
     let file = super::openat(CWD, path, flags, 0).map_err(RealPathError::Path)?;
     let mut text = [0u8; PROC_FD_ROOM];
-    let len = proc_fd_name(file.fd().raw(), &mut text);
+    let fd = u32::try_from(file.fd().raw()).map_err(|_| RealPathError::Proc(Errno::BadF))?;
+    let len = proc_fd_name(fd, &mut text);
     let mut room = [0u8; PROC_FD_ROOM];
-    let link = Path::in_buffer(text.get(..len).unwrap_or(&[]), &mut room).map_err(RealPathError::Proc)?;
+    let name = text.get(..len).ok_or(RealPathError::Proc(Errno::Overflow))?;
+    let link = Path::in_buffer(name, &mut room).map_err(RealPathError::Proc)?;
     // `file` stays open across the read, so the name read is the one it was opened by; it is
     // closed when dropped, after.
     super::readlinkat(CWD, link, into).map_err(RealPathError::Proc)
@@ -562,7 +565,7 @@ pub fn realpath<'a>(path: Path<'_>, into: &'a mut [u8]) -> Result<&'a [u8], Real
 /// this process holds, so not negative and at most ten digits: 14 + 10 bytes fit.
 #[blaze::noalloc]
 #[blaze::nopanic]
-fn proc_fd_name(fd: i32, into: &mut [u8; PROC_FD_ROOM]) -> usize {
+fn proc_fd_name(fd: u32, into: &mut [u8; PROC_FD_ROOM]) -> usize {
     const PREFIX: &[u8] = b"/proc/self/fd/";
     let mut at = 0usize;
     while let (Some(&byte), Some(to)) = (PREFIX.get(at), into.get_mut(at)) {
@@ -572,10 +575,11 @@ fn proc_fd_name(fd: i32, into: &mut [u8; PROC_FD_ROOM]) -> usize {
     // The digits, last first, into their own room; then copied in order.
     let mut digits = [0u8; 10];
     let mut count = 0usize;
-    let mut n = fd as u32;
+    let mut n = fd;
     loop {
         if let Some(slot) = digits.get_mut(count) {
-            *slot = b'0'.wrapping_add((n % 10) as u8);
+            let [digit, ..] = (n % 10).to_le_bytes();
+            *slot = b'0'.wrapping_add(digit);
         }
         count = count.wrapping_add(1);
         n /= 10;
@@ -841,7 +845,7 @@ pub fn getpriority(which: PriorityOf, who: u32) -> Result<i32, Errno> {
     if !(1..=40).contains(&said) {
         return Err(Errno::Overflow);
     }
-    Ok(20i32.wrapping_sub(said as i32))
+    Ok(20i32.wrapping_sub(i32::try_from(said).map_err(|_| Errno::Overflow)?))
 }
 
 /// `setpriority(which, who, nice)`: the nice value set (the kernel clamps it to -20..=19).
@@ -1017,13 +1021,13 @@ pub struct Sysinfo {
 const _: () = {
     assert!(size_of::<Sysinfo>() == 112);
     assert!(align_of::<Sysinfo>() == 8);
-    assert!(core::mem::offset_of!(Sysinfo, uptime) == 0);
-    assert!(core::mem::offset_of!(Sysinfo, loads) == 8);
-    assert!(core::mem::offset_of!(Sysinfo, totalram) == 32);
-    assert!(core::mem::offset_of!(Sysinfo, freeswap) == 72);
-    assert!(core::mem::offset_of!(Sysinfo, procs) == 80);
-    assert!(core::mem::offset_of!(Sysinfo, totalhigh) == 88);
-    assert!(core::mem::offset_of!(Sysinfo, mem_unit) == 104);
+    assert!(abi_offset!(Sysinfo, uptime) == 0);
+    assert!(abi_offset!(Sysinfo, loads) == 8);
+    assert!(abi_offset!(Sysinfo, totalram) == 32);
+    assert!(abi_offset!(Sysinfo, freeswap) == 72);
+    assert!(abi_offset!(Sysinfo, procs) == 80);
+    assert!(abi_offset!(Sysinfo, totalhigh) == 88);
+    assert!(abi_offset!(Sysinfo, mem_unit) == 104);
 };
 
 impl Sysinfo {
@@ -1066,6 +1070,6 @@ pub fn sysinfo() -> Result<Sysinfo, Errno> {
     let mut info = Sysinfo::ZERO;
     // SAFETY: `info` is a live `struct sysinfo` (the layout asserted above) the kernel writes
     // and does not keep.
-    raw::check(unsafe { raw::syscall1(nr::SYSINFO, core::ptr::from_mut(&mut info) as usize) })?;
+    raw::check(unsafe { raw::syscall1(nr::SYSINFO, core::ptr::addr_of_mut!(info) as usize) })?;
     Ok(info)
 }

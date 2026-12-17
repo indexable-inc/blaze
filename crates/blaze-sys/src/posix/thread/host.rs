@@ -10,6 +10,7 @@
 //! libSystem's, declared here or through the cold table.
 
 use core::ffi::{c_char, c_int, c_long};
+use core::mem::{align_of, size_of};
 
 use crate::Errno;
 #[cfg(target_os = "macos")]
@@ -254,7 +255,7 @@ pub fn sysctl_bytes(name: &core::ffi::CStr, into: &mut [u8]) -> Result<Option<us
     // SAFETY: `name` is a live NUL-terminated string; `into` is live memory of `len` bytes the
     // call writes at most `len` of, and `len` is written back; nothing new is set (null, 0).
     let said = unsafe {
-        sysctlbyname(name.as_ptr(), into.as_mut_ptr().cast(), &raw mut len, core::ptr::null_mut(), 0)
+        sysctlbyname(name.as_ptr(), into.as_mut_ptr().cast(), core::ptr::addr_of_mut!(len), core::ptr::null_mut(), 0)
     };
     if said != 0 {
         let errno = errno();
@@ -302,8 +303,8 @@ impl utsname {
 const _: () = {
     assert!(size_of::<utsname>() == 1280);
     assert!(align_of::<utsname>() == 1);
-    assert!(core::mem::offset_of!(utsname, release) == 512);
-    assert!(core::mem::offset_of!(utsname, machine) == 1024);
+    assert!(abi_offset!(utsname, release) == 512);
+    assert!(abi_offset!(utsname, machine) == 1024);
 };
 
 #[cfg(target_os = "macos")]
@@ -333,7 +334,7 @@ pub fn system_name() -> Result<utsname, Errno> {
     {
         let mut name = utsname::ZERO;
         // SAFETY: `uname` writes one `struct utsname` (bytes only) into the live local given.
-        if unsafe { uname(&raw mut name) } != 0 {
+        if unsafe { uname(core::ptr::addr_of_mut!(name)) } != 0 {
             return Err(errno());
         }
         Ok(name)
@@ -379,13 +380,13 @@ impl passwd {
 const _: () = {
     assert!(size_of::<passwd>() == 48);
     assert!(align_of::<passwd>() == 8);
-    assert!(core::mem::offset_of!(passwd, pw_name) == 0);
-    assert!(core::mem::offset_of!(passwd, pw_passwd) == 8);
-    assert!(core::mem::offset_of!(passwd, pw_uid) == 16);
-    assert!(core::mem::offset_of!(passwd, pw_gid) == 20);
-    assert!(core::mem::offset_of!(passwd, pw_gecos) == 24);
-    assert!(core::mem::offset_of!(passwd, pw_dir) == 32);
-    assert!(core::mem::offset_of!(passwd, pw_shell) == 40);
+    assert!(abi_offset!(passwd, pw_name) == 0);
+    assert!(abi_offset!(passwd, pw_passwd) == 8);
+    assert!(abi_offset!(passwd, pw_uid) == 16);
+    assert!(abi_offset!(passwd, pw_gid) == 20);
+    assert!(abi_offset!(passwd, pw_gecos) == 24);
+    assert!(abi_offset!(passwd, pw_dir) == 32);
+    assert!(abi_offset!(passwd, pw_shell) == 40);
 };
 
 #[cfg(target_os = "linux")]
@@ -452,9 +453,9 @@ impl passwd {
 const _: () = {
     assert!(size_of::<passwd>() == 72);
     assert!(align_of::<passwd>() == 8);
-    assert!(core::mem::offset_of!(passwd, pw_uid) == 16);
-    assert!(core::mem::offset_of!(passwd, pw_dir) == 48);
-    assert!(core::mem::offset_of!(passwd, pw_shell) == 56);
+    assert!(abi_offset!(passwd, pw_uid) == 16);
+    assert!(abi_offset!(passwd, pw_dir) == 48);
+    assert!(abi_offset!(passwd, pw_shell) == 56);
 };
 
 #[cfg(target_os = "macos")]
@@ -512,8 +513,8 @@ pub struct rlimit {
 const _: () = {
     assert!(size_of::<rlimit>() == 16);
     assert!(align_of::<rlimit>() == 8);
-    assert!(core::mem::offset_of!(rlimit, rlim_cur) == 0);
-    assert!(core::mem::offset_of!(rlimit, rlim_max) == 8);
+    assert!(abi_offset!(rlimit, rlim_cur) == 0);
+    assert!(abi_offset!(rlimit, rlim_max) == 8);
 };
 
 /// `RLIMIT_NOFILE` (sys/resource.h): open descriptors, 7 on Linux
@@ -574,7 +575,7 @@ pub fn resource_limit(resource: c_int) -> Result<rlimit, Errno> {
     {
         let mut limit = rlimit::default();
         // SAFETY: `limit` is a live `struct rlimit` the call writes once.
-        if unsafe { getrlimit(resource, &raw mut limit) } != 0 {
+        if unsafe { getrlimit(resource, core::ptr::addr_of_mut!(limit)) } != 0 {
             return Err(errno());
         }
         Ok(limit)
@@ -617,7 +618,7 @@ pub fn process_rusage() -> Result<rusage, Errno> {
         let mut usage = rusage::default();
         // SAFETY: `getrusage` writes one `struct rusage` (`crate::macos::Rusage`, its layout,
         // checked against libc's in macos.rs's tests) into the live local given.
-        if unsafe { crate::macos::cold::getrusage(RUSAGE_SELF, (&raw mut usage).cast()) } != 0 {
+        if unsafe { crate::macos::cold::getrusage(RUSAGE_SELF, core::ptr::addr_of_mut!(usage).cast()) } != 0 {
             return Err(errno());
         }
         Ok(usage)

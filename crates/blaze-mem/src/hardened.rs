@@ -1,6 +1,6 @@
 //! Opt-in memory-hardening profile for allocations holding sensitive or untrusted data.
 //!
-//! Pure `#![no_std]` (`core` only, zero external dependencies):
+//! Memory hardening primitives
 //! - [`HardenedConfig`]: zero-overhead default [`HardenedConfig::OFF`] and full
 //!   [`HardenedConfig::STRICT`] preset (volatile zero-on-free, freed-memory poisoning,
 //!   hardware `PROT_NONE` guard pages / software redzone canaries, and bounded FIFO quarantine).
@@ -141,8 +141,8 @@ impl fmt::Display for HardenedError {
     }
 }
 
-impl core::error::Error for HardenedError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+impl std::error::Error for HardenedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Os(os) => Some(os),
             Self::ZeroSize | Self::Overflow { .. } | Self::UnalignedRange { .. } => None,
@@ -189,7 +189,7 @@ impl fmt::Display for Corruption {
     }
 }
 
-impl core::error::Error for Corruption {}
+impl std::error::Error for Corruption {}
 
 // ---------------------------------------------------------------------------
 // Volatile Secret Wiping & Freed-Memory Poisoning
@@ -389,8 +389,8 @@ impl GuardedSpan {
 
             let res = os::reserve(total, false).map_err(HardenedError::Os)?;
 
-            // SAFETY: `page < total`, so `res.base + page` stays within the fresh reservation.
-            let usable = unsafe { res.base.add(page) };
+            // `page < total`, so `res.base + page` stays within the fresh reservation.
+            let usable = crate::arena::offset(res.base, page);
 
             // Commit only the middle usable pages. On Windows `os::reserve` creates `MEM_RESERVE |
             // PAGE_NOACCESS`, so committing `[usable, usable + usable_len)` leaves both head and
@@ -402,8 +402,8 @@ impl GuardedSpan {
             // the leading and trailing guard pages explicitly `PROT_NONE`.
             #[cfg(unix)]
             {
-                // SAFETY: the checked total reserves one more page after the usable bytes.
-                let tail_guard = unsafe { usable.add(usable_len) };
+                // The checked total reserves one more page after the usable bytes.
+                let tail_guard = crate::arena::offset(usable, usable_len);
 
                 // SAFETY: `[res.base, res.base + page)` is the page-aligned head guard of our
                 // fresh mapping and nothing references it.
@@ -464,8 +464,8 @@ impl GuardedSpan {
     #[inline]
     #[must_use]
     pub fn tail_guard(&self) -> NonNull<u8> {
-        // SAFETY: allocate checked the full mapping size including a trailing guard page.
-        unsafe { self.usable.add(self.usable_len) }
+        // `allocate` checked the full mapping size including a trailing guard page.
+        crate::arena::offset(self.usable, self.usable_len)
     }
 
     /// Shared view of the usable read/write span.
@@ -584,7 +584,7 @@ pub const fn redzone_canary_byte(
     x ^= x >> 27;
     x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^= x >> 31;
-    let byte = (x & 0xFF) as u8;
+    let [byte, ..] = x.to_le_bytes();
     if byte == 0 { 0xA5 } else { byte }
 }
 
@@ -764,9 +764,9 @@ impl QuarantineEntry {
     #[inline]
     #[must_use]
     pub unsafe fn payload_ptr(self) -> NonNull<u8> {
-        // SAFETY: `self.redzone_len <= self.len` by construction, and caller guarantees `self.ptr`
+        // `self.redzone_len <= self.len` by construction, and caller guarantees `self.ptr`
         // points to a live allocation of at least `self.len` bytes.
-        unsafe { self.ptr.add(self.redzone_len) }
+        crate::arena::offset(self.ptr, self.redzone_len)
     }
 }
 
@@ -793,8 +793,8 @@ impl fmt::Display for QuarantineViolation {
     }
 }
 
-impl core::error::Error for QuarantineViolation {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+impl std::error::Error for QuarantineViolation {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.corruption)
     }
 }
@@ -975,7 +975,8 @@ impl<const N: usize> QuarantineRing<N> {
         if self.len == 0 || N == 0 {
             return None;
         }
-        let item = self.slots[self.head].take();
+        let Some(slot) = self.slots.get_mut(self.head) else { crate::sync::abort() };
+        let item = slot.take();
         self.head = (self.head + 1) % N;
         self.len -= 1;
         item
@@ -985,7 +986,8 @@ impl<const N: usize> QuarantineRing<N> {
     fn push_raw(&mut self, entry: QuarantineEntry) {
         debug_assert!(N > 0 && self.len < N);
         let tail = (self.head + self.len) % N;
-        self.slots[tail] = Some(entry);
+        let Some(slot) = self.slots.get_mut(tail) else { crate::sync::abort() };
+        *slot = Some(entry);
         self.len += 1;
     }
 }

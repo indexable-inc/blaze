@@ -68,9 +68,9 @@ impl fmt::Display for TableRefused {
     }
 }
 
-impl core::error::Error for TableRefused {
+impl std::error::Error for TableRefused {
     // dyn: `Error::source`'s own signature, on an error path.
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             TableRefused::Full { .. } => None,
             TableRefused::Memory { error, .. } => Some(error),
@@ -145,7 +145,8 @@ impl<'f, T> FrameTable<'f, T> {
     fn refused(&self, rows: usize, error: Option<MemError>) -> TableRefused {
         let asked = rows.saturating_mul(mem::size_of::<T>());
         // Keep the public 32-bit diagnostic field, as in the frame seal.
-        let frame = (self.frame.id & u64::from(u32::MAX)) as u32;
+        let [a, b, c, d, ..] = self.frame.id.to_le_bytes();
+        let frame = u32::from_le_bytes([a, b, c, d]);
         match error {
             None | Some(MemError::Exhausted { .. }) => TableRefused::Full {
                 tag: self.rows.tag(),
@@ -172,11 +173,11 @@ impl<'f, T> FrameTable<'f, T> {
         if index >= self.most {
             return Err(self.refused(index.saturating_add(1), None));
         }
+        let row = u32::try_from(index).map_err(|_| self.refused(index.saturating_add(1), None))?;
         match self.rows.try_push(value) {
             Ok(index) => {
                 self.peak = self.peak.max(index + 1);
-                // `index < most <= u32::MAX` (checked by `Frame::table`): the cast keeps it.
-                Ok(index as u32)
+                Ok(row)
             }
             Err(error) => Err(self.refused(index + 1, Some(error))),
         }

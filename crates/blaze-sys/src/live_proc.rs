@@ -47,6 +47,7 @@ impl HostMemTelemetry {
             Some(v) => v,
             None => 0,
         };
+        // TryFrom is not const. The percentage is bounded before narrowing.
         if pct > 100 { 100 } else { pct as u8 }
     }
 }
@@ -187,8 +188,9 @@ pub fn sample_host_mem() -> Result<HostMemTelemetry, Errno> {
     {
         const MEMINFO_BUF: usize = 8192;
         let mut buf = [0u8; MEMINFO_BUF];
-        let len = read_proc_file(crate::Path::new(c"/proc/meminfo"), &mut buf, 8)?;
-        Ok(parse_linux_proc_meminfo(buf.get(..len).unwrap_or(&[])))
+        let path = crate::Path::new(cstr!("/proc/meminfo"));
+        let len = read_proc_file(path, &mut buf, 8)?;
+        Ok(parse_linux_proc_meminfo(buf.get(..len).ok_or(Errno::Overflow)?))
     }
     #[cfg(not(any(
         target_os = "macos",
@@ -244,12 +246,13 @@ pub fn wall_clock_ms() -> u64 {
     ))]
     {
         match crate::posix::io::clock_gettime(crate::posix::io::ClockId::Realtime) {
-            Ok(ts) if ts.sec >= 0 && ts.nsec >= 0 => {
-                (ts.sec as u64)
-                    .saturating_mul(1_000)
-                    .saturating_add((ts.nsec as u64) / 1_000_000)
+            Ok(ts) => {
+                let (Ok(sec), Ok(nsec)) = (u64::try_from(ts.sec), u64::try_from(ts.nsec)) else {
+                    return 0;
+                };
+                sec.saturating_mul(1_000).saturating_add(nsec / 1_000_000)
             }
-            Ok(_) | Err(_) => 0,
+            Err(_) => 0,
         }
     }
     #[cfg(not(any(
@@ -268,24 +271,17 @@ pub fn wall_clock_ms() -> u64 {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn display_clock_hms(wall_ms: u64) -> (u8, u8, u8) {
+    let secs = wall_ms / 1_000;
     #[cfg(target_os = "macos")]
-    {
-        let epoch_secs = (wall_ms / 1_000) as i64;
+    if let Ok(epoch_secs) = i64::try_from(secs) {
         if let Ok(tm) = crate::posix::io::localtime(epoch_secs) {
-            let h = if tm.hour <= 0 { 0 } else if tm.hour >= 23 { 23 } else { tm.hour as u8 };
-            let m = if tm.min <= 0 { 0 } else if tm.min >= 59 { 59 } else { tm.min as u8 };
-            let s = if tm.sec <= 0 { 0 } else if tm.sec >= 59 { 59 } else { tm.sec as u8 };
-            return (h, m, s);
+            let bounded = |value: i32, limit: u8| u8::try_from(value.min(i32::from(limit))).unwrap_or(0);
+            return (bounded(tm.hour, 23), bounded(tm.min, 59), bounded(tm.sec, 59));
         }
     }
-    let secs_u64 = wall_ms / 1_000;
-    let day_secs = match secs_u64.checked_rem(86_400) {
-        Some(v) => v as u32,
-        None => 0,
-    };
-    let h = (day_secs / 3_600) as u8;
-    let m = ((day_secs % 3_600) / 60) as u8;
-    let s = (day_secs % 60) as u8;
+    let h = u8::try_from((secs / 3_600) % 24).unwrap_or(0);
+    let m = u8::try_from((secs / 60) % 60).unwrap_or(0);
+    let s = u8::try_from(secs % 60).unwrap_or(0);
     (h, m, s)
 }
 

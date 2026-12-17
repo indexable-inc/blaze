@@ -274,7 +274,7 @@ fn layout(head: &[u8]) -> Result<Load, VdsoError> {
         return Err(VdsoError::Malformed { what: HEADER });
     }
     // `e_machine` at 18, `e_phentsize` at 54.
-    if u16_at(head, 0, 18, HEADER)? != MACHINE || u16_at(head, 0, 54, HEADER)? != PHDR_SIZE as u16 {
+    if u16_at(head, 0, 18, HEADER)? != MACHINE || u64::from(u16_at(head, 0, 54, HEADER)?) != PHDR_SIZE {
         return Err(VdsoError::Malformed { what: HEADER });
     }
     // `e_phoff` at 32, `e_phnum` at 56.

@@ -147,21 +147,21 @@ impl PartWriter<'_> {
     }
 
     fn seq_head(&mut self, count: usize) {
-        let mut head = [0u8; 9];
-        head[0] = tag::SEQ;
-        head[1..].copy_from_slice(&count.widen_to::<u64>().to_le_bytes());
-        self.feed(&head);
+        self.scalar(tag::SEQ, count.widen_to::<u64>().to_le_bytes());
     }
 
     /// A tag and a fixed-width little-endian body of at most 16 bytes, fed as one write.
     fn scalar<const N: usize>(&mut self, tag: u8, body: [u8; N]) {
         // The widest body is a u128's: the split below is in bounds for every `N` that builds.
-        const { assert!(N <= 16) };
-        let mut b = [0u8; 17];
-        b[0] = tag;
-        for (to, from) in b.iter_mut().skip(1).zip(body) {
-            *to = from;
+        struct Width<const SIZE: usize>;
+        impl<const SIZE: usize> Width<SIZE> {
+            const CHECK: () = assert!(SIZE <= 16);
         }
+        let () = Width::<N>::CHECK;
+        let mut b = [0u8; 17];
+        let [kind, payload @ ..] = &mut b;
+        *kind = tag;
+        payload.split_at_mut(N).0.copy_from_slice(&body);
         let (written, _) = b.split_at(1 + N);
         self.feed(written);
     }
@@ -169,8 +169,9 @@ impl PartWriter<'_> {
     /// A tag, the length as u64 LE, the bytes: one write when it fits a block.
     fn framed(&mut self, tag: u8, bytes: &[u8]) {
         let mut b = [0u8; 64];
-        b[0] = tag;
-        b[1..9].copy_from_slice(&bytes.len().widen_to::<u64>().to_le_bytes());
+        let [kind, payload @ ..] = &mut b;
+        *kind = tag;
+        payload.split_at_mut(8).0.copy_from_slice(&bytes.len().widen_to::<u64>().to_le_bytes());
         let total = 9 + bytes.len();
         match b.get_mut(9..total) {
             Some(room) => {
@@ -180,7 +181,7 @@ impl PartWriter<'_> {
                 self.feed(written);
             }
             None => {
-                self.feed(&b[..9]);
+                self.feed(b.split_at(9).0);
                 self.feed(bytes);
             }
         }
@@ -189,8 +190,9 @@ impl PartWriter<'_> {
     /// A tag and a 32-byte id.
     fn id32(&mut self, tag: u8, id: &[u8; 32]) {
         let mut b = [0u8; 33];
-        b[0] = tag;
-        b[1..].copy_from_slice(id);
+        let [kind, body @ ..] = &mut b;
+        *kind = tag;
+        *body = *id;
         self.feed(&b);
     }
 
@@ -646,9 +648,10 @@ const fn row_byte(row: Row) -> u8 {
 impl<P: Producer> KeyPart for ProducerId<P> {
     fn put(&self, w: &mut PartWriter<'_>) {
         let mut b = [0u8; 34];
-        b[0] = tag::PRODUCER;
-        b[1] = row_byte(P::ROW);
-        b[2..].copy_from_slice(&self.id().0);
+        let [tag_byte, row, body @ ..] = &mut b;
+        *tag_byte = tag::PRODUCER;
+        *row = row_byte(P::ROW);
+        *body = self.id().0;
         w.feed(&b);
     }
 }

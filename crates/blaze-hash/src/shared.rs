@@ -80,7 +80,7 @@ mod sync {
     #[inline(always)]
     pub(super) fn wrote<T>(at: *const T) {
         #[cfg(blaze_check)]
-        blaze_check::cell::write(at.cast(), size_of::<T>());
+        blaze_check::cell::write(at.cast(), core::mem::size_of::<T>());
         _ = at;
     }
 
@@ -88,7 +88,7 @@ mod sync {
     #[inline(always)]
     pub(super) fn read<T>(at: *const T) {
         #[cfg(blaze_check)]
-        blaze_check::cell::read(at.cast(), size_of::<T>());
+        blaze_check::cell::read(at.cast(), core::mem::size_of::<T>());
         _ = at;
     }
 
@@ -96,7 +96,7 @@ mod sync {
     #[inline(always)]
     pub(super) fn freed<T>(at: *const T) {
         #[cfg(blaze_check)]
-        blaze_check::cell::free(at.cast(), size_of::<T>());
+        blaze_check::cell::free(at.cast(), core::mem::size_of::<T>());
         _ = at;
     }
 }
@@ -161,7 +161,7 @@ impl<T, A: Allocator> Allocation<T, A> {
     fn into_raw(boxed: Box<Self, A>) -> *mut T {
         let (raw, owner) = Box::into_raw_with_allocator(boxed);
         // SAFETY: the fresh box is exclusive and aligned for Self, including its owner field.
-        unsafe { (&raw mut (*raw).owner).write(MaybeUninit::new(owner)) };
+        unsafe { ptr::addr_of_mut!((*raw).owner).write(MaybeUninit::new(owner)) };
         raw.cast()
     }
 
@@ -171,7 +171,7 @@ impl<T, A: Allocator> Allocation<T, A> {
         let raw = value.cast::<Self>();
         // SAFETY: repr(C) places value at offset zero. Read only the initialized tail,
         // never forming a mutable reference over a reader's T. MaybeUninit skips its drop.
-        let owner = unsafe { (&raw const (*raw).owner).read().assume_init() };
+        let owner = unsafe { ptr::addr_of!((*raw).owner).read().assume_init() };
         // SAFETY: the original pointer, layout and allocator, now reunited.
         unsafe { Box::from_raw_in(raw, owner) }
     }
@@ -186,7 +186,7 @@ struct Entry<K, V> {
 
 impl<K, V> Drop for Entry<K, V> {
     fn drop(&mut self) {
-        sync::freed(ptr::from_ref(self));
+        sync::freed(self);
     }
 }
 
@@ -218,7 +218,9 @@ impl<K, V, A: Allocator> Table<K, V, A> {
     /// The mask is one less than the allocated length. Wrap once at the end.
     #[inline]
     fn probe(&self, hash: u64) -> impl Iterator<Item = &AtomicPtr<Entry<K, V>>> {
-        let (head, tail) = self.slots.split_at(hash as usize & self.mask);
+        let start = usize::try_from(hash & self.mask as u64)
+            .unwrap_or_else(|_| capacity_overflow(self.slots.len(), 1));
+        let (head, tail) = self.slots.split_at(start);
         tail.iter().chain(head)
     }
 
@@ -247,7 +249,7 @@ impl<K, V, A: Allocator> Table<K, V, A> {
     #[inline]
     fn prefetch_slot(&self, hash: u64) {
         if let Some(cell) = self.probe(hash).next() {
-            blaze_swiss::prefetch(ptr::from_ref(cell));
+            blaze_swiss::prefetch(cell);
         }
     }
 
@@ -302,7 +304,7 @@ const APPROX_FLUSH_USIZE: usize = 16;
 #[repr(align(128))]
 struct Padded<T>(T);
 
-const _: () = assert!(align_of::<Padded<AtomicUsize>>() == 128);
+const _: () = assert!(core::mem::align_of::<Padded<AtomicUsize>>() == 128);
 
 /// A shard's writer state, behind its lock.
 struct Writer {
@@ -521,7 +523,8 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Map<K, V, S, A, L> {
 
     // Map::new creates exactly SHARDS slots. Taking log2(SHARDS) high bits always fits.
     fn shard_of(&self, hash: u64) -> &Shard<K, V, A, L> {
-        let at = (hash >> (u64::BITS - SHARDS.trailing_zeros())) as usize;
+        let at = usize::try_from(hash >> (u64::BITS - SHARDS.trailing_zeros()))
+            .unwrap_or_else(|_| capacity_overflow(self.shards.len(), 1));
         self.shards.get(at).unwrap_or_else(|| capacity_overflow(self.shards.len(), 1))
     }
 
@@ -1142,7 +1145,7 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                     // An entry refusal leaves the old table in place. A table refusal
                     // drops the unpublished entry with its own allocator.
                     let fresh = Allocation::boxed(Entry { hash, key, value }, self.map.alloc.clone());
-                    sync::wrote(ptr::from_ref(&fresh.value));
+                    sync::wrote(&fresh.value);
                     let publish = if plant.has(Plant::RelaxedPublish) { Ordering::Relaxed } else { Ordering::Release };
                     let cell = cell.unwrap_or_else(|| room(shard, &mut writer, &self.map.alloc, hash));
                     let swap = || cell.swap(Allocation::into_raw(fresh), publish);
@@ -1259,7 +1262,7 @@ fn retire_entry<K: Send + Sync + 'static, V: Send + Sync + 'static, A: Allocator
     // freed), and leaks the box, so the test reads no memory that is really freed.
     if plant.has(Plant::FreeAtOnce) {
         let entry = take();
-        sync::freed(ptr::from_ref(&entry.value));
+        sync::freed(&entry.value);
         core::mem::forget(entry);
         return;
     }

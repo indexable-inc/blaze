@@ -11,6 +11,8 @@
 //!
 //! Each call returns the kernel's result as `Result<_, Errno>` ([`raw::check`]): no `errno`.
 
+use core::mem::size_of;
+
 use super::{
     fs::{OwnedFd, arg},
     net::{MSG_ZEROCOPY, MsgFlags},
@@ -51,7 +53,7 @@ pub fn socketpair(domain: i32, kind: i32, protocol: i32) -> Result<[OwnedFd; 2],
 #[blaze::nopanic]
 pub fn getsockname(socket: Fd) -> Result<(sockaddr_storage, u32), Errno> {
     let mut at = sockaddr_storage::ZERO;
-    let mut len = size_of::<sockaddr_storage>() as u32;
+    let mut len = u32::try_from(size_of::<sockaddr_storage>()).map_err(|_| Errno::Overflow)?;
     // SAFETY: `at` is a live `sockaddr_storage` and `len` (an `int` the kernel reads and
     // writes) its size; the kernel writes at most that many bytes of address, and the length,
     // and keeps neither pointer.
@@ -59,8 +61,8 @@ pub fn getsockname(socket: Fd) -> Result<(sockaddr_storage, u32), Errno> {
         raw::syscall3(
             nr::GETSOCKNAME,
             arg(socket),
-            core::ptr::from_mut(&mut at) as usize,
-            core::ptr::from_mut(&mut len) as usize,
+            core::ptr::addr_of_mut!(at) as usize,
+            core::ptr::addr_of_mut!(len) as usize,
         )
     })?;
     Ok((at, len))
@@ -115,7 +117,7 @@ pub unsafe fn getsockopt_raw(socket: Fd, level: i32, name: i32, into: *mut u8, l
             int(level),
             int(name),
             into as usize,
-            core::ptr::from_mut(&mut got) as usize,
+            core::ptr::addr_of_mut!(got) as usize,
         )
     })?;
     Ok(got.min(len))
@@ -139,7 +141,7 @@ pub unsafe fn sendmsg_header(socket: Fd, message: &msghdr, flags: MsgFlags) -> R
     // SAFETY: the ABI header and caller-provided nested inputs are readable through
     // return. Rejecting MSG_ZEROCOPY prevents deferred payload reads.
     raw::check(unsafe {
-        raw::syscall3(nr::SENDMSG, arg(socket), core::ptr::from_ref(message) as usize, flags.bits() as usize)
+        raw::syscall3(nr::SENDMSG, arg(socket), message as *const _ as usize, flags.bits() as usize)
     })
 }
 
@@ -161,7 +163,7 @@ pub unsafe fn recvmsg_header(socket: Fd, message: &mut msghdr, flags: MsgFlags) 
     // SAFETY: `message` is a live `struct user_msghdr` held exclusively, whose lengths and
     // flags the kernel writes; the caller's for its pointers; nothing is kept.
     raw::check(unsafe {
-        raw::syscall3(nr::RECVMSG, arg(socket), core::ptr::from_mut(message) as usize, flags.bits() as usize)
+        raw::syscall3(nr::RECVMSG, arg(socket), message as *mut _ as usize, flags.bits() as usize)
     })
 }
 
@@ -219,7 +221,7 @@ pub unsafe fn recvmmsg(
         return Err(Errno::Inval);
     };
     let timeout = match timeout {
-        Some(timeout) => core::ptr::from_mut(timeout) as usize,
+        Some(timeout) => timeout as *mut _ as usize,
         None => 0,
     };
     // SAFETY: `messages` is `count` live headers and `timeout` null or a live `Timespec`, all

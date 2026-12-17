@@ -304,10 +304,10 @@ impl<A: Allocator> PathBuf<A> {
         if path.has_root() {
             return PathBuf::from_path_in(path, self.allocator().clone());
         }
-        let capacity = self.bytes.len()
-            .checked_add(usize::from(self.bytes.last().is_some_and(|&last| last != b'/')))
-            .and_then(|len| len.checked_add(path.as_os_str().len()))
-            .expect("path length overflow");
+        // Each byte slice is at most isize::MAX, so both lengths and one separator
+        // fit in usize. The allocator still checks the resulting layout.
+        let separator = usize::from(self.bytes.last().is_some_and(|&last| last != b'/'));
+        let capacity = self.bytes.len() + separator + path.as_os_str().len();
         let mut out = PathBuf::with_capacity_in(capacity, self.allocator().clone());
         out.bytes.extend_from_slice(&self.bytes);
         out.push(path);
@@ -383,7 +383,7 @@ impl<A: Allocator> PathBuf<A> {
             self.bytes.reserve(bytes.len().saturating_sub(self.bytes.len()));
             self.bytes.clear();
         } else if self.bytes.last().is_some_and(|&last| last != b'/') {
-            self.bytes.reserve(bytes.len().checked_add(1).expect("path length overflow"));
+            self.bytes.reserve(bytes.len() + 1);
             self.bytes.push(b'/');
         }
         self.bytes.extend_from_slice(bytes);

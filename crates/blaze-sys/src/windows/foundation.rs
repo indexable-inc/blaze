@@ -4,6 +4,7 @@
 //! ([`Handle`], [`Handle::INVALID`], [`NTSTATUS`]).
 
 use core::ffi::c_void;
+use core::mem::{align_of, size_of};
 
 use super::{Bool, Handle, NTSTATUS, WinError};
 
@@ -251,7 +252,7 @@ pub const STATUS_PENDING: NTSTATUS = 0x0000_0103i32;
 /// `STATUS_COMMITMENT_LIMIT` (`0xC000012D`): the system's commit limit was reached.
 ///
 /// replaces windows_sys::Win32::Foundation::STATUS_COMMITMENT_LIMIT
-pub const STATUS_COMMITMENT_LIMIT: NTSTATUS = 0xC000012D_u32 as _;
+pub const STATUS_COMMITMENT_LIMIT: NTSTATUS = i32::from_ne_bytes(0xC000_012Du32.to_ne_bytes());
 
 /// `OBJ_CASE_INSENSITIVE` (`0x00000040`): case-insensitive NT object lookup (`OBJECT_ATTRIBUTES`).
 pub const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040u32;
@@ -304,20 +305,19 @@ pub union IO_STATUS_BLOCK_0 {
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<UNICODE_STRING>() == 16 && align_of::<UNICODE_STRING>() == 8);
-    assert!(offset_of!(UNICODE_STRING, Length) == 0);
-    assert!(offset_of!(UNICODE_STRING, MaximumLength) == 2);
-    assert!(offset_of!(UNICODE_STRING, Buffer) == 8);
+    assert!(abi_offset!(UNICODE_STRING, Length) == 0);
+    assert!(abi_offset!(UNICODE_STRING, MaximumLength) == 2);
+    assert!(abi_offset!(UNICODE_STRING, Buffer) == 8);
     assert!(size_of::<OBJECT_ATTRIBUTES>() == 48 && align_of::<OBJECT_ATTRIBUTES>() == 8);
-    assert!(offset_of!(OBJECT_ATTRIBUTES, Length) == 0);
-    assert!(offset_of!(OBJECT_ATTRIBUTES, RootDirectory) == 8);
-    assert!(offset_of!(OBJECT_ATTRIBUTES, ObjectName) == 16);
-    assert!(offset_of!(OBJECT_ATTRIBUTES, Attributes) == 24);
-    assert!(offset_of!(OBJECT_ATTRIBUTES, SecurityDescriptor) == 32);
-    assert!(offset_of!(OBJECT_ATTRIBUTES, SecurityQualityOfService) == 40);
+    assert!(abi_offset!(OBJECT_ATTRIBUTES, Length) == 0);
+    assert!(abi_offset!(OBJECT_ATTRIBUTES, RootDirectory) == 8);
+    assert!(abi_offset!(OBJECT_ATTRIBUTES, ObjectName) == 16);
+    assert!(abi_offset!(OBJECT_ATTRIBUTES, Attributes) == 24);
+    assert!(abi_offset!(OBJECT_ATTRIBUTES, SecurityDescriptor) == 32);
+    assert!(abi_offset!(OBJECT_ATTRIBUTES, SecurityQualityOfService) == 40);
     assert!(size_of::<IO_STATUS_BLOCK>() == 16 && align_of::<IO_STATUS_BLOCK>() == 8);
-    assert!(offset_of!(IO_STATUS_BLOCK, Information) == 8);
+    assert!(abi_offset!(IO_STATUS_BLOCK, Information) == 8);
 };
 
 /// `WAIT_OBJECT_0` (0): the object is signaled.
@@ -370,8 +370,8 @@ pub struct FILETIME {
 const _: () = {
     assert!(size_of::<FILETIME>() == 8);
     assert!(align_of::<FILETIME>() == 4);
-    assert!(core::mem::offset_of!(FILETIME, dwLowDateTime) == 0);
-    assert!(core::mem::offset_of!(FILETIME, dwHighDateTime) == 4);
+    assert!(abi_offset!(FILETIME, dwLowDateTime) == 0);
+    assert!(abi_offset!(FILETIME, dwHighDateTime) == 4);
 };
 
 // SAFETY: kernel32 uses WINAPI, pointer-sized HANDLE/HLOCAL, and 32-bit BOOL/DWORD.
@@ -493,7 +493,7 @@ pub(super) fn duplicate_handle(source: Handle, inherit: bool) -> Result<super::O
             current,
             source,
             current,
-            &raw mut dup,
+            core::ptr::addr_of_mut!(dup),
             0,
             Bool::from(inherit),
             DUPLICATE_SAME_ACCESS,

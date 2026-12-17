@@ -56,12 +56,6 @@ fn node(left: &Hash, right: &Hash) -> Hash {
     hasher.finish().0
 }
 
-/// Bit `at` of `key`, the most significant of its first byte first.
-fn bit(key: &Hash, at: u16) -> bool {
-    // Only called for distinct keys sharing the first `at` bits, so at < BITS.
-    key[usize::from(at / 8)] >> (7 - at % 8) & 1 == 1
-}
-
 /// The least and the greatest key that share `key`'s first `depth` bits.
 fn bounds(key: &Hash, depth: u16) -> (Hash, Hash) {
     let (mut low, mut high) = (*key, *key);
@@ -144,13 +138,16 @@ impl<A: Allocator + Clone> Keyed<A> {
             [] => EMPTY,
             [(_, leaf)] => *leaf,
             [(first, _), ..] => {
-                let split = leaves.partition_point(|(key, _)| !bit(key, depth));
+                // The lower child's last key partitions this sorted prefix by the next bit.
+                let low = bounds(first, depth).0;
+                let last_zero = bounds(&low, depth + 1).1;
+                let split = leaves.partition_point(|(key, _)| *key <= last_zero);
                 let (zeros, ones) = leaves.split_at(split);
                 let left = self.build(zeros, depth + 1);
                 let right = self.build(ones, depth + 1);
                 let hash = node(&left, &right);
                 self.hashed = self.hashed.saturating_add(64);
-                self.nodes.insert((depth, bounds(first, depth).0), hash);
+                self.nodes.insert((depth, low), hash);
                 hash
             }
         }

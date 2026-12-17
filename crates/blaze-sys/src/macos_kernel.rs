@@ -44,6 +44,7 @@
 
 use core::{
     ffi::{CStr, c_char, c_int, c_long, c_void},
+    mem::size_of,
     num::{NonZeroU32, NonZeroU64},
     sync::atomic::AtomicU32,
 };
@@ -345,7 +346,7 @@ impl Entry {
 /// [`MacFacts`] and a typed refusal, never a failed load.
 pub const KERNEL_ENTRIES: [Symbol; 10] = [
     Symbol {
-        name: c"__open_nocancel",
+        name: cstr!("__open_nocancel"),
         api: Api::Private,
         why: "the `open_nocancel` system call stub (398) with the mode always in a register: \
               `open` is a variadic C wrapper that reads the mode by `va_arg` and calls `__open`, \
@@ -354,7 +355,7 @@ pub const KERNEL_ENTRIES: [Symbol; 10] = [
               is what `open$NOCANCEL` reaches",
     },
     Symbol {
-        name: c"__read_nocancel",
+        name: cstr!("__read_nocancel"),
         api: Api::Private,
         why: "the `read_nocancel` system call stub (396), what `read$NOCANCEL` is: the plain \
               `read` is the cancellable call (3), whose kernel side tests pthread cancellation \
@@ -362,40 +363,40 @@ pub const KERNEL_ENTRIES: [Symbol; 10] = [
               private, in no SDK header",
     },
     Symbol {
-        name: c"__write_nocancel",
+        name: cstr!("__write_nocancel"),
         api: Api::Private,
         why: "the `write_nocancel` system call stub (397), what `write$NOCANCEL` is; no \
               cancellation test. Apple: private, in no SDK header",
     },
     Symbol {
-        name: c"__close_nocancel",
+        name: cstr!("__close_nocancel"),
         api: Api::Private,
         why: "the `close_nocancel` system call stub (399), what `close$NOCANCEL` is; a close \
               that is a cancellation point can be cancelled after the descriptor is freed, \
               which no caller of blaze's wants. Apple: private, in no SDK header",
     },
     Symbol {
-        name: c"__pread_nocancel",
+        name: cstr!("__pread_nocancel"),
         api: Api::Private,
         why: "the `pread_nocancel` system call stub, what `pread$NOCANCEL` is, without the cold \
               table's hop: the store's small-record read. Apple: private, in no SDK header",
     },
     Symbol {
-        name: c"__fcntl_nocancel",
+        name: cstr!("__fcntl_nocancel"),
         api: Api::Private,
         why: "the `fcntl_nocancel` system call stub (406), its argument a `long` in a register: \
               `fcntl` is a variadic C wrapper that switches on the command to read its argument. \
               Apple: private, in no SDK header",
     },
     Symbol {
-        name: c"__getpid",
+        name: cstr!("__getpid"),
         api: Api::Private,
         why: "the `getpid` system call stub under its own name, so the call skips the cold \
               table's `getpid` definition (on 27.2.1 `getpid` and `__getpid` are one address: \
               the only saving is the table's hop). Apple: private, in no SDK header",
     },
     Symbol {
-        name: c"__ulock_wait2",
+        name: cstr!("__ulock_wait2"),
         api: Api::Private,
         why: "the compare-and-wait under `os_sync_wait_on_address`, called with \
               `ULF_NO_ERRNO` so an error is the return value and `errno` is never written; a \
@@ -404,14 +405,14 @@ pub const KERNEL_ENTRIES: [Symbol; 10] = [
               `macos::ffi`; looked up here by name so no import is added",
     },
     Symbol {
-        name: c"__ulock_wake",
+        name: cstr!("__ulock_wake"),
         api: Api::Private,
         why: "the wake under `os_sync_wake_by_address_any`, with `ULF_NO_ERRNO`. Apple: \
               private; the documented face is os_sync_wake_by_address_any (macOS 14.4). Already \
               declared in `macos::ffi`; looked up here by name so no import is added",
     },
     Symbol {
-        name: c"mach_continuous_time",
+        name: cstr!("mach_continuous_time"),
         api: Api::Public,
         why: "the clock that counts sleep as a commpage read, scaled here by the timebase: \
               `clock_gettime(CLOCK_MONOTONIC_RAW)` reads the same clock behind a switch on the \
@@ -583,9 +584,10 @@ impl Calls for Kernel {
         } else {
             0
         };
+        let bits = c_int::from_ne_bytes(flags.bits().to_ne_bytes());
         // SAFETY: `path` is a live NUL-terminated string the call reads and does not keep; the
         // mode is a register argument the kernel reads only for `O_CREAT`.
-        let fd = int_said(unsafe { (self.open)(path.as_ptr().cast(), flags.bits() as c_int, mode) })?;
+        let fd = int_said(unsafe { (self.open)(path.as_ptr().cast(), bits, mode) })?;
         // SAFETY: the call returned a new descriptor to this call alone.
         Ok(unsafe { OwnedFd::from_raw(fd) })
     }
@@ -611,7 +613,7 @@ impl Calls for Kernel {
     fn status_flags(&self, fd: Fd) -> Result<OpenFlags, Errno> {
         // SAFETY: `F_GETFL` reads no argument and no memory.
         let flags = int_said(unsafe { (self.fcntl)(fd.raw(), F_GETFL, 0) })?;
-        Ok(OpenFlags::from_bits(flags as u32))
+        Ok(OpenFlags::from_bits(u32::from_ne_bytes(flags.to_ne_bytes())))
     }
 
     #[blaze::noalloc(trusted = "libsystem_kernel mach_continuous_time C fn pointer")]

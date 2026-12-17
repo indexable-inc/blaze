@@ -11,6 +11,7 @@
 //! ban list (sys.md, "Migration").
 
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
+use core::mem::size_of;
 
 /// Whether a symbol is in Apple's public headers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,64 +42,64 @@ const fn private(name: &'static CStr, why: &'static str) -> Symbol {
 /// Every symbol declared in [`ffi`], which the symbol test looks up.
 pub const SYMBOLS: &[Symbol] = &[
     private(
-        c"__ulock_wait2",
+        cstr!("__ulock_wait2"),
         "parking: a compare-and-wait on a 32-bit word with a nanosecond timeout, the futex of \
          macOS; the public `os_sync_wait_on_address_with_timeout` is macOS 14.4 and later, and \
          a pthread condition variable costs a mutex and two calls a park",
     ),
     private(
-        c"__ulock_wait",
+        cstr!("__ulock_wait"),
         "parking before macOS 11, which has no `__ulock_wait2`: the same wait with a \
          microsecond timeout",
     ),
-    private(c"__ulock_wake", "the wake of `__ulock_wait2`: one waiter or all, by address"),
+    private(cstr!("__ulock_wake"), "the wake of `__ulock_wait2`: one waiter or all, by address"),
     private(
-        c"kevent_qos",
+        cstr!("kevent_qos"),
         "the kqueue driver's submit and wait: `kevent64` with a QoS per event and \
          `KEVENT_FLAG_*` (no allocation in the kernel for the error path, a workloop's events); \
          `kevent` has neither",
     ),
     private(
-        c"kevent_id",
+        cstr!("kevent_id"),
         "workloops: a kqueue the kernel schedules a thread for by id, so a completion wakes \
          the worker that owns it and not a shared poller",
     ),
     private(
-        c"memorystatus_control",
+        cstr!("memorystatus_control"),
         "the process's footprint limit and pressure level, the number the kernel enforces \
          (rule one-memory-measure); no public call reads the limit",
     ),
     private(
-        c"os_unfair_lock_lock_with_options",
+        cstr!("os_unfair_lock_lock_with_options"),
         "a lock's slow path with `OS_UNFAIR_LOCK_ADAPTIVE_SPIN`: spins while the owner runs; \
          the public `os_unfair_lock_lock` parks at once",
     ),
-    public(c"os_unfair_lock_lock", "the lock under `blaze_core::lock`'s named locks"),
-    public(c"os_unfair_lock_trylock", "its try"),
-    public(c"os_unfair_lock_unlock", "its unlock"),
-    public(c"clonefile", "`Effect::Clone` by path: a copy-on-write clone on APFS"),
-    public(c"fclonefileat", "`Effect::Clone` from an open file to a name beneath a directory"),
-    public(c"lseek", "`Effect::CopyData` and `Effect::Prewarm`: `SEEK_DATA` (4) and `SEEK_HOLE` (3) find the data extents"),
-    public(c"pread", "`Effect::CopyData`: one extent read into the driver's one bounded buffer"),
-    public(c"pwrite", "`Effect::CopyData`: that buffer written at the same offset of the new file"),
+    public(cstr!("os_unfair_lock_lock"), "the lock under `blaze_core::lock`'s named locks"),
+    public(cstr!("os_unfair_lock_trylock"), "its try"),
+    public(cstr!("os_unfair_lock_unlock"), "its unlock"),
+    public(cstr!("clonefile"), "`Effect::Clone` by path: a copy-on-write clone on APFS"),
+    public(cstr!("fclonefileat"), "`Effect::Clone` from an open file to a name beneath a directory"),
+    public(cstr!("lseek"), "`Effect::CopyData` and `Effect::Prewarm`: `SEEK_DATA` (4) and `SEEK_HOLE` (3) find the data extents"),
+    public(cstr!("pread"), "`Effect::CopyData`: one extent read into the driver's one bounded buffer"),
+    public(cstr!("pwrite"), "`Effect::CopyData`: that buffer written at the same offset of the new file"),
     public(
-        c"fcopyfile",
+        cstr!("fcopyfile"),
         "`copy_to` between open files (`COPYFILE_DATA`); never where a clone was asked for",
     ),
     public(
-        c"fcntl",
+        cstr!("fcntl"),
         "`F_BARRIERFSYNC` (85: the file's bytes ordered before later writes, no drive-cache \
          flush) for `Durable::Started` and the journal's barrier, `F_FULLFSYNC` (51: through \
          the drive's cache) for `Durable::Yes`, `F_NOCACHE` (48) for large aligned writes",
     ),
-    public(c"renameatx_np", "`Effect::Rename` with `RENAME_EXCL` and `RENAME_SWAP`"),
-    public(c"openat", "opens, with `O_RESOLVE_BENEATH` (macOS 15) for a handle's"),
-    public(c"mach_absolute_time", "the monotonic clock: one read of the commpage, no call"),
-    public(c"mach_continuous_time", "the clock that counts sleep, for deadlines across it"),
-    public(c"getentropy", "the seed of `Io::rng` and of the maps' hasher"),
-    public(c"__error", "the thread's `errno`, read after a call that returned -1"),
-    public(c"dlsym", "the symbol test itself, and optional symbols by name"),
-    public(c"dlopen", "opening already-loaded libSystem for the cold symbol table in both AOT and JIT"),
+    public(cstr!("renameatx_np"), "`Effect::Rename` with `RENAME_EXCL` and `RENAME_SWAP`"),
+    public(cstr!("openat"), "opens, with `O_RESOLVE_BENEATH` (macOS 15) for a handle's"),
+    public(cstr!("mach_absolute_time"), "the monotonic clock: one read of the commpage, no call"),
+    public(cstr!("mach_continuous_time"), "the clock that counts sleep, for deadlines across it"),
+    public(cstr!("getentropy"), "the seed of `Io::rng` and of the maps' hasher"),
+    public(cstr!("__error"), "the thread's `errno`, read after a call that returned -1"),
+    public(cstr!("dlsym"), "the symbol test itself, and optional symbols by name"),
+    public(cstr!("dlopen"), "opening already-loaded libSystem for the cold symbol table in both AOT and JIT"),
 ];
 
 /// The private symbols of the [`cold`] table, each with why it and not a public call (rule
@@ -106,7 +107,7 @@ pub const SYMBOLS: &[Symbol] = &[
 /// with `RTLD_DEFAULT`, which finds the cold table's own definition first; `every_cold_symbol_exists`
 /// looks each up directly in `libSystem.B.dylib`, and `every_private_symbol_says_why` reads this list too.
 pub const COLD_PRIVATE: &[Symbol] = &[private(
-    c"thread_selfcounts",
+    cstr!("thread_selfcounts"),
     "the meter (blaze-meter, D169): this thread's instructions, cycles and user and system time \
      in one call (`THSC_TIME_CPI`, 3), read without a lock at every stretch's two ends; the \
      public `thread_info(THREAD_BASIC_INFO)` gives the times alone, microsecond-grained and \
@@ -264,7 +265,7 @@ pub mod cold {
     pub fn ioctl() -> unsafe extern "C" fn(c_int, core::ffi::c_ulong, ...) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         // SAFETY: libSystem remains loaded and sys/ioctl.h declares exactly this ABI.
-        unsafe { core::mem::transmute(resolve(&SLOT, c"ioctl")) }
+        unsafe { core::mem::transmute(resolve(&SLOT, cstr!("ioctl"))) }
     }
 
     // Keep these bindings private. Exporting the C names would interpose on
@@ -274,7 +275,7 @@ pub mod cold {
     pub(crate) fn fork() -> unsafe extern "C" fn() -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         // SAFETY: Darwin unistd.h declares pid_t fork(void), pid_t is int.
-        unsafe { core::mem::transmute(resolve(&SLOT, c"fork")) }
+        unsafe { core::mem::transmute(resolve(&SLOT, cstr!("fork"))) }
     }
 
     #[blaze::noalloc(trusted = "libSystem lookup uses no Rust allocator")]
@@ -282,7 +283,7 @@ pub mod cold {
     pub(crate) fn getppid() -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         // SAFETY: Darwin unistd.h declares pid_t getppid(void), pid_t is int.
-        let call: unsafe extern "C" fn() -> c_int = unsafe { core::mem::transmute(resolve(&SLOT, c"getppid")) };
+        let call: unsafe extern "C" fn() -> c_int = unsafe { core::mem::transmute(resolve(&SLOT, cstr!("getppid"))) };
         // SAFETY: getppid has no preconditions and libSystem stays loaded.
         unsafe { call() }
     }
@@ -293,7 +294,7 @@ pub mod cold {
     pub(crate) fn mach_vm_read_overwrite() -> unsafe extern "C" fn(u32, u64, u64, u64, *mut u64) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         // SAFETY: libSystem remains loaded and mach/mach_vm.h declares this ABI.
-        unsafe { core::mem::transmute(resolve(&SLOT, c"mach_vm_read_overwrite")) }
+        unsafe { core::mem::transmute(resolve(&SLOT, cstr!("mach_vm_read_overwrite"))) }
     }
 
     /// `RTLD_LAZY` (`<dlfcn.h>`): standard lazy binding flag for `dlopen`.
@@ -301,7 +302,7 @@ pub mod cold {
     /// `RTLD_NOLOAD` (`<dlfcn.h>`): return the handle of an already-loaded image without loading.
     const RTLD_NOLOAD: c_int = 0x10;
     /// Public umbrella library always loaded in every macOS process.
-    const LIBSYSTEM_PATH: &CStr = c"/usr/lib/libSystem.B.dylib";
+    const LIBSYSTEM_PATH: &CStr = cstr!("/usr/lib/libSystem.B.dylib");
 
     /// Look up `/usr/lib/libSystem.B.dylib` (already loaded in every macOS process). Using
     /// libSystem's handle directly skips this file's `#[unsafe(no_mangle)]` definitions in AOT
@@ -326,9 +327,9 @@ pub mod cold {
             Err(winner) => {
                 // RTLD_NOLOAD increments the reference count even on concurrent opens.
                 // SAFETY: our successful dlopen owns this handle and the literal has a NUL.
-                let close = unsafe { super::ffi::dlsym(handle, c"dlclose".as_ptr()) };
+                let close = unsafe { super::ffi::dlsym(handle, cstr!("dlclose").as_ptr()) };
                 if close.is_null() {
-                    binding_failed(c"dlclose");
+                    binding_failed(cstr!("dlclose"));
                 }
                 // SAFETY: dyld returned libSystem's non-null int dlclose(void *). Release
                 // only this thread's extra reference, leaving the published handle live.
@@ -337,7 +338,7 @@ pub mod cold {
                     call(handle)
                 };
                 if status != 0 {
-                    binding_failed(c"dlclose (extra libSystem reference)");
+                    binding_failed(cstr!("dlclose (extra libSystem reference)"));
                 }
                 winner
             }
@@ -385,13 +386,6 @@ pub mod cold {
         crate::posix::signal::abort()
     }
 
-    const fn name(text: &'static str) -> &'static CStr {
-        match CStr::from_bytes_with_nul(text.as_bytes()) {
-            Ok(name) => name,
-            Err(_) => panic!("a cold symbol's name holds a NUL"),
-        }
-    }
-
     // sys/cdefs.h __DARWIN_INODE64 and __DARWIN_ALIAS_I. Redirecting only the lookup
     // would still export a legacy ABI name that accepts smaller destination buffers.
     #[cfg(target_arch = "x86_64")]
@@ -427,7 +421,7 @@ pub mod cold {
                 #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
                 pub unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
                     static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-                    const SYMBOL: &CStr = name(concat!(symbol!($name), "\0"));
+                    const SYMBOL: &CStr = cstr!(symbol!($name));
                     let found = resolve(&SLOT, SYMBOL);
                     // SAFETY: `found` is the address of libSystem's symbol of this name, whose C
                     // type is the one declared here (each entry's header).
@@ -439,8 +433,8 @@ pub mod cold {
             )*
             /// Every symbol of the table, for `every_cold_symbol_exists`.
             pub const SYMBOLS: &[&CStr] = &[
-                $(name(concat!(symbol!($name), "\0"))),*,
-                c"openat", c"ioctl", c"mach_vm_read_overwrite", c"fork", c"getppid",
+                $(cstr!(symbol!($name))),*,
+                cstr!("openat"), cstr!("ioctl"), cstr!("mach_vm_read_overwrite"), cstr!("fork"), cstr!("getppid"),
             ];
         };
     }
@@ -459,7 +453,7 @@ pub mod cold {
         /// `O_CREAT` (fcntl.h).
         const O_CREAT: c_int = 0x200;
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-        let found = resolve(&SLOT, c"openat");
+        let found = resolve(&SLOT, cstr!("openat"));
         // SAFETY: resolved non-null openat has this variadic ABI. Read the caller's
         // mode only with O_CREAT. Darwin's unsigned 16-bit mode_t promotes to int.
         unsafe {
@@ -698,7 +692,7 @@ pub fn window_size(fd: crate::Fd) -> Result<crate::WindowSize, crate::Errno> {
     const TIOCGWINSZ: core::ffi::c_ulong = 0x4008_7468;
     let mut size = crate::types::Winsize::default();
     // SAFETY: TIOCGWINSZ writes one winsize into the aligned, exclusive local.
-    let said = unsafe { cold::ioctl()(fd.raw(), TIOCGWINSZ, &raw mut size) };
+    let said = unsafe { cold::ioctl()(fd.raw(), TIOCGWINSZ, core::ptr::addr_of_mut!(size)) };
     if said != 0 {
         return Err(crate::posix::signal::errno());
     }
@@ -730,7 +724,7 @@ pub fn thread_counts() -> Result<ThreadCounts, crate::Errno> {
     let mut counts = ThreadCounts::default();
     // SAFETY: `THSC_TIME_CPI` writes one `struct thsc_time_cpi` (four `uint64_t`s, the layout
     // above) into the buffer of the size given and keeps nothing.
-    let said = unsafe { cold::thread_selfcounts(TIME_CPI, (&raw mut counts).cast(), size_of::<ThreadCounts>()) };
+    let said = unsafe { cold::thread_selfcounts(TIME_CPI, core::ptr::addr_of_mut!(counts).cast(), size_of::<ThreadCounts>()) };
     if said != 0 {
         return Err(crate::posix::signal::errno());
     }
@@ -855,13 +849,13 @@ pub fn process_usage() -> Result<(Rusage, RusageInfoV4), crate::Errno> {
     let mut info = RusageInfoV4 { uuid: [0; 16], words: [0; 35] };
     // SAFETY: getrusage writes one LP64 rusage into the exclusive local. Timeval's
     // trailing padding is never interpreted as an integer.
-    let said = unsafe { cold::getrusage(SELF, (&raw mut usage).cast()) };
+    let said = unsafe { cold::getrusage(SELF, core::ptr::addr_of_mut!(usage).cast()) };
     if said != 0 {
         return Err(crate::posix::signal::errno());
     }
     // SAFETY: `RUSAGE_INFO_V4` writes one `struct rusage_info_v4` (the layout above) for the
     // pid given, this process's own.
-    let said = unsafe { cold::proc_pid_rusage(cold::getpid(), INFO_V4, (&raw mut info).cast()) };
+    let said = unsafe { cold::proc_pid_rusage(cold::getpid(), INFO_V4, core::ptr::addr_of_mut!(info).cast()) };
     if said != 0 {
         return Err(crate::posix::signal::errno());
     }
@@ -924,7 +918,7 @@ unsafe fn check_and_free_acl(acl: *mut c_void) -> Result<bool, crate::Errno> {
     }
     let mut entry: *mut c_void = core::ptr::null_mut();
     // SAFETY: `acl` is a live `acl_t`; `entry` is a live out-pointer.
-    let result = if unsafe { cold::acl_get_entry(acl, ACL_FIRST_ENTRY, &raw mut entry) } == 0 {
+    let result = if unsafe { cold::acl_get_entry(acl, ACL_FIRST_ENTRY, core::ptr::addr_of_mut!(entry)) } == 0 {
         Ok(true)
     } else {
         // On a fresh, valid Darwin ACL, index zero is invalid (EINVAL) only for an empty ACL.
@@ -952,7 +946,7 @@ pub fn sysctl_u32(name: &CStr) -> Result<Option<u32>, crate::Errno> {
     // SAFETY: `name` is a live NUL-terminated string; `value` is live memory of `len` bytes the
     // call writes at most `len` of, and `len` is written back; nothing new is set (null, 0).
     let said = unsafe {
-        cold::sysctlbyname(name.as_ptr(), (&raw mut value).cast(), &raw mut len, core::ptr::null_mut(), 0)
+        cold::sysctlbyname(name.as_ptr(), core::ptr::addr_of_mut!(value).cast(), core::ptr::addr_of_mut!(len), core::ptr::null_mut(), 0)
     };
     if said != 0 {
         let errno = crate::posix::signal::errno();

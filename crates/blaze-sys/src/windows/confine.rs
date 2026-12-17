@@ -4,6 +4,7 @@
 //! Zero ambient allocation, zero `core::fmt`, zero silent fallbacks (Rule 3, Rule 11, Rule 87).
 
 use core::ffi::c_void;
+use core::mem::{align_of, size_of};
 
 use super::foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER, check_bool,
@@ -76,16 +77,15 @@ pub struct SECURITY_CAPABILITIES {
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
-    use core::mem::offset_of;
     assert!(
         size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() == 4
             && align_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() == 4
     );
     assert!(size_of::<SECURITY_CAPABILITIES>() == 24 && align_of::<SECURITY_CAPABILITIES>() == 8);
-    assert!(offset_of!(SECURITY_CAPABILITIES, AppContainerSid) == 0);
-    assert!(offset_of!(SECURITY_CAPABILITIES, Capabilities) == 8);
-    assert!(offset_of!(SECURITY_CAPABILITIES, CapabilityCount) == 16);
-    assert!(offset_of!(SECURITY_CAPABILITIES, Reserved) == 20);
+    assert!(abi_offset!(SECURITY_CAPABILITIES, AppContainerSid) == 0);
+    assert!(abi_offset!(SECURITY_CAPABILITIES, Capabilities) == 8);
+    assert!(abi_offset!(SECURITY_CAPABILITIES, CapabilityCount) == 16);
+    assert!(abi_offset!(SECURITY_CAPABILITIES, Reserved) == 20);
 };
 
 /// `HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)` (`0x800700B7`): returned by
@@ -270,7 +270,7 @@ impl JobObject {
             SetInformationJobObject(
                 self.0,
                 JobObjectExtendedLimitInformation,
-                core::ptr::from_ref(&info).cast(),
+                core::ptr::addr_of!(info).cast(),
                 ext_size,
             )
         })?;
@@ -289,7 +289,7 @@ impl JobObject {
                 SetInformationJobObject(
                     self.0,
                     JobObjectBasicUIRestrictions,
-                    core::ptr::from_ref(&ui).cast(),
+                    core::ptr::addr_of!(ui).cast(),
                     ui_size,
                 )
             })?;
@@ -400,7 +400,7 @@ impl AppContainerSid {
                 description.as_ptr(),
                 cap_ptr,
                 cap_count,
-                &raw mut sid,
+                core::ptr::addr_of_mut!(sid),
             )
         };
         if hr < 0 {
@@ -422,7 +422,7 @@ impl AppContainerSid {
     pub fn derive_from_name(name: WideCStr<'_>) -> Result<AppContainerSid, WinError> {
         let mut sid: PSID = core::ptr::null_mut();
         // SAFETY: `name` is NUL-terminated UTF-16 (`WideCStr`) and `sid` is a live output pointer.
-        let hr = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &raw mut sid) };
+        let hr = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), core::ptr::addr_of_mut!(sid)) };
         if hr < 0 {
             return Err(win_error_from_hresult(hr));
         }

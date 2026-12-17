@@ -4,6 +4,8 @@
 //! [`recvmsg`], and no control message (a passed descriptor, credentials) is carried. Each is
 //! a field of [`MsgHdr`] left null, and gets its typed form when a driver needs it.
 
+use core::mem::size_of;
+
 use super::{
     fs::{OwnedFd, arg, owned},
     nr, raw,
@@ -156,9 +158,9 @@ impl SockAddr {
     #[blaze::nopanic]
     fn raw(&self) -> (usize, usize) {
         match self {
-            SockAddr::Unix(it) => (core::ptr::from_ref(it) as usize, size_of::<UnixAddr>()),
-            SockAddr::V4(it) => (core::ptr::from_ref(it) as usize, size_of::<V4Addr>()),
-            SockAddr::V6(it) => (core::ptr::from_ref(it) as usize, size_of::<V6Addr>()),
+            SockAddr::Unix(it) => (it as *const _ as usize, size_of::<UnixAddr>()),
+            SockAddr::V4(it) => (it as *const _ as usize, size_of::<V4Addr>()),
+            SockAddr::V6(it) => (it as *const _ as usize, size_of::<V6Addr>()),
         }
     }
 }
@@ -287,7 +289,7 @@ pub fn sendmsg(socket: Fd, parts: &[IoSlice<'_>], flags: MsgFlags) -> Result<usi
     // SAFETY: the initialized header points at parts.len() live iovecs of borrowed bytes.
     // No name/control pointers or deferred MSG_ZEROCOPY reads.
     raw::check(unsafe {
-        raw::syscall3(nr::SENDMSG, arg(socket), core::ptr::from_ref(&message) as usize, flags.bits() as usize)
+        raw::syscall3(nr::SENDMSG, arg(socket), core::ptr::addr_of!(message) as usize, flags.bits() as usize)
     })
 }
 
@@ -297,7 +299,7 @@ pub fn sendmsg(socket: Fd, parts: &[IoSlice<'_>], flags: MsgFlags) -> Result<usi
 #[blaze::nopanic]
 pub fn recvmsg(socket: Fd, parts: &mut [IoSliceMut<'_>], flags: MsgFlags) -> Result<usize, Errno> {
     // Input MSG_TRUNC may count discarded bytes, even an entire uncopied TCP read.
-    if flags.bits() & crate::posix::net::MSG_TRUNC as u32 != 0 {
+    if flags.bits() & u32::from_ne_bytes(crate::posix::net::MSG_TRUNC.to_ne_bytes()) != 0 {
         return Err(Errno::Inval);
     }
     let mut message = MsgHdr {
@@ -315,7 +317,7 @@ pub fn recvmsg(socket: Fd, parts: &mut [IoSliceMut<'_>], flags: MsgFlags) -> Res
     // memory this call holds exclusively and the kernel writes at most its length of; no
     // name and no control (null); nothing is kept.
     raw::check(unsafe {
-        raw::syscall3(nr::RECVMSG, arg(socket), core::ptr::from_mut(&mut message) as usize, flags.bits() as usize)
+        raw::syscall3(nr::RECVMSG, arg(socket), core::ptr::addr_of_mut!(message) as usize, flags.bits() as usize)
     })
 }
 
@@ -390,14 +392,14 @@ const IPPROTO_IPV6: usize = 41;
 #[blaze::noalloc]
 #[blaze::nopanic]
 const fn flag(on: bool) -> Result<[i32; 2], Errno> {
-    Ok([on as i32, 0])
+    Ok([if on { 1 } else { 0 }, 0])
 }
 
 /// An `int` option's value of `n`; [`Errno::Inval`] past `i32::MAX`, which no `int` holds.
 #[blaze::noalloc]
 #[blaze::nopanic]
-const fn count(n: u32) -> Result<[i32; 2], Errno> {
-    if n > i32::MAX as u32 { Err(Errno::Inval) } else { Ok([n as i32, 0]) }
+fn count(n: u32) -> Result<[i32; 2], Errno> {
+    Ok([i32::try_from(n).map_err(|_| Errno::Inval)?, 0])
 }
 
 impl SockOpt {
@@ -405,7 +407,7 @@ impl SockOpt {
     /// two) and its length.
     #[blaze::noalloc]
     #[blaze::nopanic]
-    const fn raw(self) -> Result<(usize, usize, [i32; 2], usize), Errno> {
+    fn raw(self) -> Result<(usize, usize, [i32; 2], usize), Errno> {
         const INT: usize = size_of::<i32>();
         const LINGER: usize = size_of::<[i32; 2]>();
         let (level, name, value, len) = match self {
@@ -428,7 +430,7 @@ impl SockOpt {
             SockOpt::UdpSegment(seg) => (
                 SOL_UDP,
                 crate::linux_net_abi::UDP_SEGMENT as usize,
-                Ok([seg as i32, 0]),
+                Ok([i32::from(seg), 0]),
                 INT,
             ),
             SockOpt::UdpGro(on) => (

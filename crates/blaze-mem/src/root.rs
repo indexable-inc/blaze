@@ -54,6 +54,7 @@
 use core::alloc::{AllocError, Allocator, Layout};
 use core::{
     fmt, hint,
+    mem::{align_of, size_of},
     ops::Range,
     ptr::{self, NonNull},
     sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicUsize, Ordering},
@@ -83,7 +84,7 @@ const STEPS: usize = 4;
 const TOP_SHIFT: u32 = if usize::BITS >= 64 { 46 } else { 29 };
 
 /// How many size classes a root has.
-pub const CLASSES: usize = SMALL_CLASSES + STEPS * (TOP_SHIFT - SMALL_SHIFT + 1) as usize;
+pub const CLASSES: usize = SMALL_CLASSES + STEPS * idx(TOP_SHIFT - SMALL_SHIFT + 1);
 
 /// The largest block a root gives.
 pub const LARGEST: usize = class_size(CLASSES - 1);
@@ -139,7 +140,7 @@ pub const fn class_of(size: usize) -> Option<usize> {
     let shift = usize::BITS - 1 - (size - 1).leading_zeros();
     let base = 1usize << shift;
     let step = crate::align::units_for(size - base, base / STEPS);
-    Some(SMALL_CLASSES + STEPS * (shift - SMALL_SHIFT) as usize + (step - 1))
+    Some(SMALL_CLASSES + STEPS * idx(shift - SMALL_SHIFT) + (step - 1))
 }
 
 /// Why a root refused a take (kept as [`Root::refused_why`] says).
@@ -512,7 +513,7 @@ const fn large_bin_of(len: usize) -> usize {
         return 0;
     }
     let msb = usize::BITS - 1 - len.leading_zeros();
-    let group = (msb - BIN_BASE_SHIFT) as usize;
+    let group = idx(msb - BIN_BASE_SHIFT);
     let sub = (len >> (msb - 1)) & 1;
     let bin = group * 2 + sub;
     if bin >= LARGE_BINS { LARGE_BINS - 1 } else { bin }
@@ -520,8 +521,8 @@ const fn large_bin_of(len: usize) -> usize {
 
 /// Minimum extent length of any extent stored in `bin`.
 const fn large_bin_min_size(bin: usize) -> usize {
-    let shift = BIN_BASE_SHIFT as usize + (bin / 2);
-    if shift >= usize::BITS as usize {
+    let shift = idx(BIN_BASE_SHIFT) + (bin / 2);
+    if shift >= idx(usize::BITS) {
         return usize::MAX;
     }
     let base = 1usize << shift;
@@ -1219,7 +1220,11 @@ pub struct Root {
     shards: [Shard; SHARDS],
 }
 
-const _: () = assert!(core::mem::offset_of!(Root, header) == 0);
+// repr(C) places header at zero and rounds every subsequent field offset up to
+// its type's alignment, including both arrays of cache-line-aligned elements.
+const _: () = assert!(align_of::<Padded<AtomicUsize>>() == 128);
+const _: () = assert!(align_of::<Padded<SpinMutex<Option<Refused>, crate::sync::OsYield>>>() == 128);
+const _: () = assert!(align_of::<Padded<LargeHeap>>() == 128);
 const _: () = assert!(align_of::<List>() == 128);
 const _: () = assert!(align_of::<Shard>() == 128);
 #[cfg(target_pointer_width = "64")]
@@ -1227,11 +1232,6 @@ const _: () = assert!(size_of::<Shard>() == 384);
 #[cfg(not(target_pointer_width = "64"))]
 const _: () = assert!(size_of::<Shard>() == 256);
 const _: () = assert!(align_of::<Root>() == 128);
-const _: () = assert!(core::mem::offset_of!(Root, carved) % 128 == 0);
-const _: () = assert!(core::mem::offset_of!(Root, refusal) % 128 == 0);
-const _: () = assert!(core::mem::offset_of!(Root, large) % 128 == 0);
-const _: () = assert!(core::mem::offset_of!(Root, lists) % 128 == 0);
-const _: () = assert!(core::mem::offset_of!(Root, shards) % 128 == 0);
 const _: () = assert!(size_of::<Root>() <= 64 << 10);
 const _: () = assert!(SHARDS.is_power_of_two() && LOCAL_CLASSES <= SMALL_MEDIUM_CLASSES);
 const _: () = assert!(SMALL_MEDIUM_CLASSES <= CLASSES);
@@ -1313,8 +1313,8 @@ impl Root {
                 rounds: YIELDS,
             })),
             large: Padded(LargeHeap::empty()),
-            lists: [const { List::EMPTY }; SMALL_MEDIUM_CLASSES],
-            shards: [const { Shard::EMPTY }; SHARDS],
+            lists: [List::EMPTY; SMALL_MEDIUM_CLASSES],
+            shards: [Shard::EMPTY; SHARDS],
         })
     }
 
@@ -1367,7 +1367,7 @@ impl Root {
         let place = this.large_region.at(start).cast::<Root>();
         // SAFETY: the newly committed tail is page-aligned, large enough for Root, and
         // outside every existing extent. Advancing both cursors keeps it out of future carves.
-        unsafe { place.write(this) };
+        unsafe { place.as_ptr().write(this) };
         // SAFETY: the place holds the root just written. Nothing can take it out or drop it (the
         // one path to it is this shared reference), so the regions it owns, whose pages hold it,
         // are never released: the reference is valid for the rest of the process, and the value
@@ -1584,7 +1584,8 @@ impl Root {
 
     #[inline]
     fn shard(&self, idx: usize) -> &Shard {
-        self.shards.get(idx & (SHARDS - 1)).unwrap_or(&self.shards[0])
+        let [first, ..] = &self.shards;
+        self.shards.get(idx & (SHARDS - 1)).unwrap_or(first)
     }
 
     /// Tracks whether more than one thread shard has accessed this root; switches small-class
@@ -1682,7 +1683,7 @@ impl Root {
         let link = self.region.at(at).cast::<usize>();
         // SAFETY: the lock publishes initialized links from push or push_chain. Each free
         // block is committed, GRAIN-aligned, at least GRAIN bytes and has no live owner.
-        let next = unsafe { link.read() };
+        let next = unsafe { link.as_ptr().read() };
         list.top.store(next, Ordering::Relaxed);
         Some(at)
     }
@@ -1698,7 +1699,7 @@ impl Root {
         let first_top = list.top.load(Ordering::Relaxed);
         let first_at = first_top.checked_sub(1)?;
         // SAFETY: the lock protects this committed, GRAIN-aligned block's initialized link.
-        let mut next_top = unsafe { self.region.at(first_at).cast::<usize>().read() };
+        let mut next_top = unsafe { self.region.at(first_at).cast::<usize>().as_ptr().read() };
         if max <= 1 || next_top == 0 {
             list.top.store(next_top, Ordering::Relaxed);
             return Some((first_at, 0, 0, 0));
@@ -1711,14 +1712,14 @@ impl Root {
         while rest_count < rest_limit && next_top != 0 {
             let Some(at) = next_top.checked_sub(1) else { break };
             // SAFETY: the next free block has the same aligned, initialized link under this lock.
-            next_top = unsafe { self.region.at(at).cast::<usize>().read() };
+            next_top = unsafe { self.region.at(at).cast::<usize>().as_ptr().read() };
             rest_tail_at = at;
             rest_count += 1;
         }
         list.top.store(next_top, Ordering::Relaxed);
         if rest_count > 0 {
             // SAFETY: `rest_tail_at` was just detached; its aligned link word is exclusively ours.
-            unsafe { self.region.at(rest_tail_at).cast::<usize>().write(0) };
+            unsafe { self.region.at(rest_tail_at).cast::<usize>().as_ptr().write(0) };
         }
         Some((first_at, rest_head_top, rest_tail_at, rest_count))
     }
@@ -1732,7 +1733,7 @@ impl Root {
         // SAFETY: the block is this root's, of this class (carved: committed, inside the
         // reservation, at least `GRAIN` bytes, aligned to `GRAIN`); its owner gave it back, so
         // nothing else reaches it; the list's lock is held, so no `pop` reads it meanwhile.
-        unsafe { link.write(next) };
+        unsafe { link.as_ptr().write(next) };
         list.top.store(at + 1, Ordering::Relaxed);
     }
 
@@ -1743,7 +1744,7 @@ impl Root {
         let old_top = list.top.load(Ordering::Relaxed);
         // SAFETY: `tail_at` is a committed, aligned link in a detached free chain owned by this
         // thread; under `list.lock` no reader reaches it until `list.top` publishes `head_top`.
-        unsafe { self.region.at(tail_at).cast::<usize>().write(old_top) };
+        unsafe { self.region.at(tail_at).cast::<usize>().as_ptr().write(old_top) };
         list.top.store(head_top, Ordering::Relaxed);
     }
 
@@ -1759,7 +1760,7 @@ impl Root {
         let top = head_slot.load(Ordering::Relaxed);
         let at = top.checked_sub(1)?;
         // SAFETY: `at` is a committed, aligned free block whose link the shard lock publishes.
-        let next = unsafe { self.region.at(at).cast::<usize>().read() };
+        let next = unsafe { self.region.at(at).cast::<usize>().as_ptr().read() };
         head_slot.store(next, Ordering::Relaxed);
         count_slot.store(count_slot.load(Ordering::Relaxed).saturating_sub(1), Ordering::Relaxed);
         Some(at)
@@ -1775,7 +1776,7 @@ impl Root {
         let old_head = head_slot.load(Ordering::Relaxed);
         // SAFETY: `tail_at` is the aligned link of a committed free chain owned by this
         // thread; joining it to `old_head` under `shard.lock` publishes it safely.
-        unsafe { self.region.at(tail_at).cast::<usize>().write(old_head) };
+        unsafe { self.region.at(tail_at).cast::<usize>().as_ptr().write(old_head) };
         head_slot.store(head_top, Ordering::Relaxed);
         count_slot.store(count_slot.load(Ordering::Relaxed).saturating_add(count), Ordering::Relaxed);
     }
@@ -1793,7 +1794,7 @@ impl Root {
             let _held = shard.lock(class, self.region.tag());
             let next = head_slot.load(Ordering::Relaxed);
             // SAFETY: `at` is a returned, committed block with a GRAIN-aligned word exclusively ours.
-            unsafe { self.region.at(at).cast::<usize>().write(next) };
+            unsafe { self.region.at(at).cast::<usize>().as_ptr().write(next) };
             head_slot.store(at + 1, Ordering::Relaxed);
             let count = count_slot.load(Ordering::Relaxed).saturating_add(1);
             if count >= high_water {
@@ -1806,13 +1807,13 @@ impl Root {
                 while flushed < flush && cur_top != 0 {
                     let Some(node_at) = cur_top.checked_sub(1) else { break };
                     // SAFETY: `node_at` has an initialized, aligned link protected by the shard lock.
-                    cur_top = unsafe { self.region.at(node_at).cast::<usize>().read() };
+                    cur_top = unsafe { self.region.at(node_at).cast::<usize>().as_ptr().read() };
                     flush_tail_at = node_at;
                     flushed += 1;
                 }
                 if flushed > 0 {
                     // SAFETY: `at` still names the aligned word written above under this shard lock.
-                    unsafe { self.region.at(at).cast::<usize>().write(cur_top) };
+                    unsafe { self.region.at(at).cast::<usize>().as_ptr().write(cur_top) };
                     count_slot.store(count - flushed, Ordering::Relaxed);
                     Some((flush_head_top, flush_tail_at))
                 } else {
@@ -1867,7 +1868,7 @@ impl Root {
                         let next_top = if i + 1 < count { start + (i + 1) * size + 1 } else { 0 };
                         // SAFETY: `[start, start + count * size)` was just carved and committed
                         // for this thread; start and each stride are multiples of GRAIN, which fits usize.
-                        unsafe { self.region.at(block_at).cast::<usize>().write(next_top) };
+                        unsafe { self.region.at(block_at).cast::<usize>().as_ptr().write(next_top) };
                     }
                     let head_top = start + size + 1;
                     let tail_at = start + extra * size;
@@ -1905,8 +1906,8 @@ impl Root {
                     return Ok(());
                 }
                 let need_free = state.live_blocks.saturating_add(extra);
-                let add_needed = (need_free - state.free_nodes) as usize;
-                let old_cap = state.node_cap as usize;
+                let add_needed = idx(need_free - state.free_nodes);
+                let old_cap = idx(state.node_cap);
                 let grow = add_needed.max(META_GROW_SLOTS);
                 let new_cap_usize =
                     old_cap.checked_add(grow).ok_or(Refused::Exhausted { wanted: usize::MAX })?;
@@ -1943,7 +1944,7 @@ impl Root {
                     // SAFETY: `off + size_of::<ExtentNode>() <= want_bytes <= meta.committed()`,
                     // `meta.base()` is 64 KiB aligned and `size_of::<ExtentNode>()` is a multiple
                     // of `align_of::<ExtentNode>()`, and the state guard excludes other writers.
-                    unsafe { meta.at(off).cast::<ExtentNode>().write(slot) };
+                    unsafe { meta.at(off).cast::<ExtentNode>().as_ptr().write(slot) };
                     head = idx;
                 }
                 let added = new_cap - state.node_cap;
@@ -2239,7 +2240,6 @@ impl Root {
             let mut warm_piece: Option<(usize, usize)> = None;
             let mut carved_added: Option<(usize, usize)> = None;
             let mut retained_nodes: [u32; 3] = [NONE_NODE; 3];
-            let mut retained_count: usize = 0;
             let mut extended = false;
 
             {
@@ -2266,8 +2266,7 @@ impl Root {
                         // Single trailing free neighbor covers the entire growth.
                         state.detach_extent(n1_idx);
                         if n1.purged != 0 {
-                            retained_nodes[0] = n1_idx;
-                            retained_count = 1;
+                            retained_nodes = [n1_idx, NONE_NODE, NONE_NODE];
                             purged_piece = Some((old_end, extra));
                         } else {
                             state.free_node(n1_idx);
@@ -2287,8 +2286,7 @@ impl Root {
                             state.carved = new_end;
                             self.large.0.carved.store(new_end, Ordering::Release);
                             if n1.purged != 0 {
-                                retained_nodes[0] = n1_idx;
-                                retained_count = 1;
+                                retained_nodes = [n1_idx, NONE_NODE, NONE_NODE];
                                 purged_piece = Some((n1.start, n1.len));
                                 carved_added = Some((prev_carved, new_end - prev_carved));
                             } else {
@@ -2306,9 +2304,7 @@ impl Root {
                             let take2 = extra - n1.len;
                             state.detach_extent(n1_idx);
                             state.detach_extent(n2_idx);
-                            retained_nodes[0] = n1_idx;
-                            retained_nodes[1] = n2_idx;
-                            retained_count = 2;
+                            retained_nodes = [n1_idx, n2_idx, NONE_NODE];
                             if n2.len > take2 {
                                 state.insert_extent(n2.start + take2, n2.len - take2, n2.purged);
                             }
@@ -2325,9 +2321,7 @@ impl Root {
                                 let prev_carved = state.carved;
                                 state.detach_extent(n1_idx);
                                 state.detach_extent(n2_idx);
-                                retained_nodes[0] = n1_idx;
-                                retained_nodes[1] = n2_idx;
-                                retained_count = 2;
+                                retained_nodes = [n1_idx, n2_idx, NONE_NODE];
                                 state.carved = new_end;
                                 self.large.0.carved.store(new_end, Ordering::Release);
                                 if n1.purged != 0 {
@@ -2346,8 +2340,13 @@ impl Root {
                     }
                 }
                 if carved_added.is_some() {
-                    retained_nodes[retained_count] = state.alloc_node();
-                    retained_count += 1;
+                    let [first, second, ..] = retained_nodes;
+                    let extra_node = state.alloc_node();
+                    retained_nodes = if second == NONE_NODE {
+                        [first, extra_node, NONE_NODE]
+                    } else {
+                        [first, second, extra_node]
+                    };
                 }
             }
 
@@ -2371,7 +2370,11 @@ impl Root {
             if let Some((p_start, p_len)) = purged_piece {
                 let result = self.large_region.reuse(p_start, p_len);
                 let state = &mut *self.large.0.lock(tag);
-                let retained = &retained_nodes[..retained_count];
+                let retained: &[u32] = match &retained_nodes {
+                    [one @ .., NONE_NODE, NONE_NODE] => one,
+                    [two @ .., NONE_NODE] => two,
+                    all => all,
+                };
                 if let Err(err) = result {
                     state.rollback_grow_in_place(
                         retained, (p_start, p_len), warm_piece, carved_added, &self.large.0.carved,

@@ -42,7 +42,13 @@ impl LtHash16 {
 
     pub fn from_le_bytes(bytes: [u8; LTHASH_BYTES]) -> Self {
         // LTHASH_BYTES is exactly twice the lane count.
-        Self(core::array::from_fn(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])))
+        let mut lanes = [0; LTHASH_LANES];
+        for (lane, pair) in lanes.iter_mut().zip(bytes.chunks_exact(2)) {
+            if let &[lo, hi] = pair {
+                *lane = u16::from_le_bytes([lo, hi]);
+            }
+        }
+        Self(lanes)
     }
 
     pub fn of_item(domain: &str, bytes: &[u8]) -> Self {

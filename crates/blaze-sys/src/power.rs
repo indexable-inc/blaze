@@ -14,7 +14,7 @@ pub enum PowerSource {
 pub fn performance_cores() -> Option<u32> {
     #[cfg(target_os = "macos")]
     {
-        crate::macos::sysctl_u32(c"hw.perflevel0.physicalcpu").ok().flatten().filter(|&n| n > 0)
+        crate::macos::sysctl_u32(cstr!("hw.perflevel0.physicalcpu")).ok().flatten().filter(|&n| n > 0)
     }
     #[cfg(not(target_os = "macos"))]
     None
@@ -61,15 +61,15 @@ mod image {
 
     impl Image {
         pub(crate) fn open(path: &CStr) -> Option<Self> {
-            if path != c"/System/Library/Frameworks/IOKit.framework/IOKit"
-                && path != c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
-                && path != c"/System/Library/Frameworks/Hypervisor.framework/Hypervisor"
+            if path != cstr!("/System/Library/Frameworks/IOKit.framework/IOKit")
+                && path != cstr!("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+                && path != cstr!("/System/Library/Frameworks/Hypervisor.framework/Hypervisor")
             {
                 return None;
             }
             // Keep the function pointer valid through Drop even if a plugin that
             // also exports dlclose unloads. The cold table holds libSystem for life.
-            let close = NonNull::new(crate::macos::cold::lookup(c"dlclose"))?;
+            let close = NonNull::new(crate::macos::cold::lookup(cstr!("dlclose")))?;
             // SAFETY: the resolved POSIX dlclose function has the Close signature.
             let close = unsafe { core::mem::transmute::<*mut c_void, Close>(close.as_ptr()) };
             // SAFETY: path is a NUL-terminated system framework path.
@@ -95,18 +95,18 @@ mod image {
 fn macos_power_source() -> Option<PowerSource> {
     use core::ffi::{CStr, c_char, c_void};
 
-    let io = Image::open(c"/System/Library/Frameworks/IOKit.framework/IOKit")?;
+    let io = Image::open(cstr!("/System/Library/Frameworks/IOKit.framework/IOKit"))?;
     let cf =
-        Image::open(c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")?;
+        Image::open(cstr!("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"))?;
 
     type CopyInfo = unsafe extern "C" fn() -> *const c_void;
     type ProvidingType = unsafe extern "C" fn(*const c_void) -> *const c_void;
     type GetCString = unsafe extern "C" fn(*const c_void, *mut c_char, isize, u32) -> u8;
     type Release = unsafe extern "C" fn(*const c_void);
-    let copy_info = io.symbol(c"IOPSCopyPowerSourcesInfo")?;
-    let providing_type = io.symbol(c"IOPSGetProvidingPowerSourceType")?;
-    let get_c_string = cf.symbol(c"CFStringGetCString")?;
-    let release = cf.symbol(c"CFRelease")?;
+    let copy_info = io.symbol(cstr!("IOPSCopyPowerSourcesInfo"))?;
+    let providing_type = io.symbol(cstr!("IOPSGetProvidingPowerSourceType"))?;
+    let get_c_string = cf.symbol(cstr!("CFStringGetCString"))?;
+    let release = cf.symbol(cstr!("CFRelease"))?;
     // SAFETY: the system symbols have the declared C ABI and both images remain open.
     // Copy returns owned info or null. The borrowed string is copied into a live buffer
     // with its exact capacity before the single release of non-null info.
@@ -116,16 +116,19 @@ fn macos_power_source() -> Option<PowerSource> {
             core::mem::transmute::<*mut c_void, ProvidingType>(providing_type.as_ptr());
         let get_c_string = core::mem::transmute::<*mut c_void, GetCString>(get_c_string.as_ptr());
         let release = core::mem::transmute::<*mut c_void, Release>(release.as_ptr());
+        let mut bytes = [0u8; 64];
+        let Ok(capacity) = isize::try_from(bytes.len()) else {
+            return None;
+        };
         let info = copy_info();
         if info.is_null() {
             return None;
         }
         let source = providing_type(info);
-        let mut bytes = [0u8; 64];
         const UTF8: u32 = 0x0800_0100;
         // The source is borrowed from info and used before releasing info.
         let copied = !source.is_null()
-            && get_c_string(source, bytes.as_mut_ptr().cast(), bytes.len() as isize, UTF8) != 0;
+            && get_c_string(source, bytes.as_mut_ptr().cast(), capacity, UTF8) != 0;
         release(info);
         if !copied {
             return None;
@@ -157,17 +160,29 @@ fn linux_power_source() -> PowerSource {
             .ok()?;
         let result = read(fd.fd(), buf);
         let _ = close(fd);
-        let bytes = buf.get(..result.ok()?)?;
-        Some(bytes.trim_ascii())
+        let mut bytes = buf.get(..result.ok()?)?;
+        while let [first, tail @ ..] = bytes {
+            if !first.is_ascii_whitespace() {
+                break;
+            }
+            bytes = tail;
+        }
+        while let [head @ .., last] = bytes {
+            if !last.is_ascii_whitespace() {
+                break;
+            }
+            bytes = head;
+        }
+        Some(bytes)
     }
 
     let mut buffer = [0; 32];
     let mut offline = false;
     for path in [
-        c"/sys/class/power_supply/AC/online",
-        c"/sys/class/power_supply/ACAD/online",
-        c"/sys/class/power_supply/ADP0/online",
-        c"/sys/class/power_supply/ADP1/online",
+        cstr!("/sys/class/power_supply/AC/online"),
+        cstr!("/sys/class/power_supply/ACAD/online"),
+        cstr!("/sys/class/power_supply/ADP0/online"),
+        cstr!("/sys/class/power_supply/ADP1/online"),
     ] {
         match probe(path, &mut buffer) {
             Some(b"1") => return PowerSource::Ac,
@@ -178,7 +193,7 @@ fn linux_power_source() -> PowerSource {
     if offline {
         return PowerSource::Battery;
     }
-    for path in [c"/sys/class/power_supply/BAT0/status", c"/sys/class/power_supply/BAT1/status"] {
+    for path in [cstr!("/sys/class/power_supply/BAT0/status"), cstr!("/sys/class/power_supply/BAT1/status")] {
         match probe(path, &mut buffer) {
             Some(status) if status.starts_with(b"Discharging") => return PowerSource::Battery,
             Some(b"Charging" | b"Full") => return PowerSource::Ac,

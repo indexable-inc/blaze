@@ -130,13 +130,13 @@ pub fn hash_plain<K: PlainKey>(key: &K) -> u64 {
     hash_bytes(bytes_of_slice(core::slice::from_ref(key)), K::UNIFORM)
 }
 
-/// The bytes of a slice of plain values, all `size_of_val(values)` of them.
+/// The bytes of a slice of plain values, all `core::mem::size_of_val(values)` of them.
 #[inline(always)]
 fn bytes_of_slice<T: PlainKey>(values: &[T]) -> &[u8] {
     // SAFETY: the slice pointer remains non-null and byte-aligned even for zero bytes.
     // The same borrow covers the entire byte range (at most isize::MAX bytes).
     // PlainKey guarantees initialized, padding-free elements and slices add no gaps.
-    unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size_of_val(values)) }
+    unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), core::mem::size_of_val(values)) }
 }
 
 /// [`hash_plain`]'s three paths on a key's bytes: one function, so an array key and its slice

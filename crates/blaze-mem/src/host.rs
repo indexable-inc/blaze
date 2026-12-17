@@ -108,8 +108,9 @@ impl ThpSetting {
     pub fn parse(text: &str) -> Option<ThpSetting> {
         #[cfg(target_os = "linux")]
         {
-            let path = c"/sys/kernel/mm/transparent_hugepage/defrag";
-            Self::from_settings(text, crate::os::read_setting(path, &mut [0; crate::os::SETTING_BYTES]))
+            const PATH: &core::ffi::CStr =
+                crate::os::setting_path(b"/sys/kernel/mm/transparent_hugepage/defrag\0");
+            Self::from_settings(text, crate::os::read_setting(PATH, &mut [0; crate::os::SETTING_BYTES]))
         }
         #[cfg(not(target_os = "linux"))]
         {

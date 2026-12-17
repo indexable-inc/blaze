@@ -19,6 +19,7 @@ use core::{
 
 /// The return addresses a sample keeps past its `pc`: 16 frames, 128 bytes.
 pub const FRAMES: usize = 16;
+const _: () = assert!(FRAMES <= u8::MAX as usize);
 
 /// The samples a ring keeps.
 pub const RING: usize = 1024;
@@ -138,7 +139,7 @@ fn walk_records<#[blaze::noalloc] #[blaze::nopanic] R: FnMut(u64) -> Option<(u64
             *slot = ret;
         }
     });
-    Walked { frames, depth: depth as u8, stop }
+    Walked { frames, depth: u8::try_from(depth).unwrap_or(u8::MAX), stop }
 }
 
 /// [`walk`] into a room of `room` frames the caller holds: `put(index, return_address)` for
@@ -253,7 +254,7 @@ impl Sample {
     #[blaze::noalloc]
     #[blaze::nopanic]
     pub fn frames(&self) -> &[u64] {
-        let depth = (self.depth as usize).min(FRAMES);
+        let depth = usize::from(self.depth).min(FRAMES);
         self.frames.get(..depth).unwrap_or(&self.frames)
     }
 }
@@ -326,7 +327,7 @@ impl Ring {
     }
 
     pub fn samples(&self) -> &[Sample] {
-        &self.samples[..self.len]
+        self.samples.get(..self.len).unwrap_or(&self.samples)
     }
 
     /// The ticks each kept sample stands for.

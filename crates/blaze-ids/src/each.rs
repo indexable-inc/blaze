@@ -68,19 +68,22 @@ pub(super) fn each_under(key: &ContextKey, inputs: &[&[u8]], out: &mut [ContentI
     if inputs.len() != out.len() {
         return Err(CountMismatch { inputs: inputs.len(), digests: out.len() });
     }
+    fill_slots(key, inputs, out);
+    Ok(())
+}
+
+/// The caller has checked or allocated exactly one slot per input.
+pub(super) fn fill_slots(key: &ContextKey, inputs: &[&[u8]], out: &mut [ContentId]) {
     hashed_many(inputs);
     let mut digests = [[0u8; 32]; BATCH];
     for (inputs, out) in inputs.chunks(BATCH).zip(out.chunks_mut(BATCH)) {
-        let digests = digests.get_mut(..inputs.len()).ok_or(CountMismatch {
-            inputs: inputs.len(),
-            digests: BATCH,
-        })?;
+        // chunks(BATCH) bounds this split by the fixed digest array's length.
+        let (digests, _) = digests.split_at_mut(inputs.len());
         blaze_blake3::derive_key_many(key, inputs, digests);
         for (slot, digest) in out.iter_mut().zip(digests.iter()) {
             *slot = ContentId(*digest);
         }
     }
-    Ok(())
 }
 
 #[cfg(all(test, not(blaze_check)))]

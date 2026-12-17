@@ -8,6 +8,7 @@
 //! own declaration and their own layout asserts.
 
 use core::ffi::c_void;
+use core::mem::{align_of, size_of};
 
 use super::{Bool, Handle, NTSTATUS};
 
@@ -381,36 +382,35 @@ pub struct KNONVOLATILE_CONTEXT_POINTERS_1_0 {
 // winnt.h, x64.
 #[cfg(target_arch = "x86_64")]
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<XSAVE_FORMAT>() == 512 && align_of::<XSAVE_FORMAT>() == 16);
-    assert!(offset_of!(XSAVE_FORMAT, MxCsr) == 24);
-    assert!(offset_of!(XSAVE_FORMAT, FloatRegisters) == 32);
-    assert!(offset_of!(XSAVE_FORMAT, XmmRegisters) == 160);
-    assert!(offset_of!(XSAVE_FORMAT, Reserved4) == 416);
+    assert!(abi_offset!(XSAVE_FORMAT, MxCsr) == 24);
+    assert!(abi_offset!(XSAVE_FORMAT, FloatRegisters) == 32);
+    assert!(abi_offset!(XSAVE_FORMAT, XmmRegisters) == 160);
+    assert!(abi_offset!(XSAVE_FORMAT, Reserved4) == 416);
     assert!(size_of::<CONTEXT_0_0>() == 416);
-    assert!(offset_of!(CONTEXT_0_0, Xmm0) == 160);
+    assert!(abi_offset!(CONTEXT_0_0, Xmm0) == 160);
     assert!(size_of::<CONTEXT_0>() == 512);
     assert!(size_of::<CONTEXT>() == 1232 && align_of::<CONTEXT>() == 16);
-    assert!(offset_of!(CONTEXT, ContextFlags) == 48);
-    assert!(offset_of!(CONTEXT, MxCsr) == 52);
-    assert!(offset_of!(CONTEXT, SegCs) == 56);
-    assert!(offset_of!(CONTEXT, EFlags) == 68);
-    assert!(offset_of!(CONTEXT, Dr0) == 72);
-    assert!(offset_of!(CONTEXT, Rax) == 120);
-    assert!(offset_of!(CONTEXT, Rsp) == 152);
-    assert!(offset_of!(CONTEXT, Rbp) == 160);
-    assert!(offset_of!(CONTEXT, R15) == 240);
-    assert!(offset_of!(CONTEXT, Rip) == 248);
-    assert!(offset_of!(CONTEXT, Anonymous) == 256);
-    assert!(offset_of!(CONTEXT, VectorRegister) == 768);
-    assert!(offset_of!(CONTEXT, VectorControl) == 1184);
-    assert!(offset_of!(CONTEXT, LastExceptionFromRip) == 1224);
+    assert!(abi_offset!(CONTEXT, ContextFlags) == 48);
+    assert!(abi_offset!(CONTEXT, MxCsr) == 52);
+    assert!(abi_offset!(CONTEXT, SegCs) == 56);
+    assert!(abi_offset!(CONTEXT, EFlags) == 68);
+    assert!(abi_offset!(CONTEXT, Dr0) == 72);
+    assert!(abi_offset!(CONTEXT, Rax) == 120);
+    assert!(abi_offset!(CONTEXT, Rsp) == 152);
+    assert!(abi_offset!(CONTEXT, Rbp) == 160);
+    assert!(abi_offset!(CONTEXT, R15) == 240);
+    assert!(abi_offset!(CONTEXT, Rip) == 248);
+    assert!(abi_offset!(CONTEXT, Anonymous) == 256);
+    assert!(abi_offset!(CONTEXT, VectorRegister) == 768);
+    assert!(abi_offset!(CONTEXT, VectorControl) == 1184);
+    assert!(abi_offset!(CONTEXT, LastExceptionFromRip) == 1224);
     assert!(size_of::<UNWIND_HISTORY_TABLE_ENTRY>() == 16);
-    assert!(offset_of!(UNWIND_HISTORY_TABLE_ENTRY, FunctionEntry) == 8);
+    assert!(abi_offset!(UNWIND_HISTORY_TABLE_ENTRY, FunctionEntry) == 8);
     assert!(size_of::<KNONVOLATILE_CONTEXT_POINTERS_0>() == 128);
     assert!(size_of::<KNONVOLATILE_CONTEXT_POINTERS_1>() == 128);
     assert!(size_of::<KNONVOLATILE_CONTEXT_POINTERS>() == 256);
-    assert!(offset_of!(KNONVOLATILE_CONTEXT_POINTERS, Anonymous2) == 128);
+    assert!(abi_offset!(KNONVOLATILE_CONTEXT_POINTERS, Anonymous2) == 128);
 };
 
 // ---- arm64 ---------------------------------------------------------------------------------------
@@ -531,28 +531,27 @@ pub struct KNONVOLATILE_CONTEXT_POINTERS {
 // winnt.h, ARM64.
 #[cfg(target_arch = "aarch64")]
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<ARM64_NT_NEON128>() == 16 && align_of::<ARM64_NT_NEON128>() == 8);
     assert!(size_of::<CONTEXT_0_0>() == 248);
-    assert!(offset_of!(CONTEXT_0_0, Fp) == 232);
-    assert!(offset_of!(CONTEXT_0_0, Lr) == 240);
+    assert!(abi_offset!(CONTEXT_0_0, Fp) == 232);
+    assert!(abi_offset!(CONTEXT_0_0, Lr) == 240);
     assert!(size_of::<CONTEXT_0>() == 248);
     assert!(size_of::<CONTEXT>() == 912 && align_of::<CONTEXT>() == 16);
-    assert!(offset_of!(CONTEXT, Cpsr) == 4);
-    assert!(offset_of!(CONTEXT, Anonymous) == 8);
-    assert!(offset_of!(CONTEXT, Sp) == 256);
-    assert!(offset_of!(CONTEXT, Pc) == 264);
-    assert!(offset_of!(CONTEXT, V) == 272);
-    assert!(offset_of!(CONTEXT, Fpcr) == 784);
-    assert!(offset_of!(CONTEXT, Fpsr) == 788);
-    assert!(offset_of!(CONTEXT, Bcr) == 792);
-    assert!(offset_of!(CONTEXT, Bvr) == 824);
-    assert!(offset_of!(CONTEXT, Wcr) == 888);
-    assert!(offset_of!(CONTEXT, Wvr) == 896);
+    assert!(abi_offset!(CONTEXT, Cpsr) == 4);
+    assert!(abi_offset!(CONTEXT, Anonymous) == 8);
+    assert!(abi_offset!(CONTEXT, Sp) == 256);
+    assert!(abi_offset!(CONTEXT, Pc) == 264);
+    assert!(abi_offset!(CONTEXT, V) == 272);
+    assert!(abi_offset!(CONTEXT, Fpcr) == 784);
+    assert!(abi_offset!(CONTEXT, Fpsr) == 788);
+    assert!(abi_offset!(CONTEXT, Bcr) == 792);
+    assert!(abi_offset!(CONTEXT, Bvr) == 824);
+    assert!(abi_offset!(CONTEXT, Wcr) == 888);
+    assert!(abi_offset!(CONTEXT, Wvr) == 896);
     assert!(size_of::<UNWIND_HISTORY_TABLE_ENTRY>() == 16);
-    assert!(offset_of!(UNWIND_HISTORY_TABLE_ENTRY, FunctionEntry) == 8);
+    assert!(abi_offset!(UNWIND_HISTORY_TABLE_ENTRY, FunctionEntry) == 8);
     assert!(size_of::<KNONVOLATILE_CONTEXT_POINTERS>() == 160);
-    assert!(offset_of!(KNONVOLATILE_CONTEXT_POINTERS, D8) == 96);
+    assert!(abi_offset!(KNONVOLATILE_CONTEXT_POINTERS, D8) == 96);
 };
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
@@ -581,26 +580,25 @@ impl Default for KNONVOLATILE_CONTEXT_POINTERS {
 // winnt.h: every processor (8-byte pointers on x86-64 and arm64).
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<M128A>() == 16 && align_of::<M128A>() == 16);
-    assert!(offset_of!(M128A, High) == 8);
+    assert!(abi_offset!(M128A, High) == 8);
     assert!(size_of::<EXCEPTION_RECORD>() == 152 && align_of::<EXCEPTION_RECORD>() == 8);
-    assert!(offset_of!(EXCEPTION_RECORD, ExceptionRecord) == 8);
-    assert!(offset_of!(EXCEPTION_RECORD, ExceptionAddress) == 16);
-    assert!(offset_of!(EXCEPTION_RECORD, NumberParameters) == 24);
-    assert!(offset_of!(EXCEPTION_RECORD, ExceptionInformation) == 32);
+    assert!(abi_offset!(EXCEPTION_RECORD, ExceptionRecord) == 8);
+    assert!(abi_offset!(EXCEPTION_RECORD, ExceptionAddress) == 16);
+    assert!(abi_offset!(EXCEPTION_RECORD, NumberParameters) == 24);
+    assert!(abi_offset!(EXCEPTION_RECORD, ExceptionInformation) == 32);
     assert!(size_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>() == 12);
     assert!(align_of::<IMAGE_RUNTIME_FUNCTION_ENTRY>() == 4);
-    assert!(offset_of!(IMAGE_RUNTIME_FUNCTION_ENTRY, EndAddress) == 4);
-    assert!(offset_of!(IMAGE_RUNTIME_FUNCTION_ENTRY, Anonymous) == 8);
+    assert!(abi_offset!(IMAGE_RUNTIME_FUNCTION_ENTRY, EndAddress) == 4);
+    assert!(abi_offset!(IMAGE_RUNTIME_FUNCTION_ENTRY, Anonymous) == 8);
     assert!(size_of::<IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY>() == 8);
     assert!(align_of::<IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY>() == 4);
-    assert!(offset_of!(IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY, Anonymous) == 4);
+    assert!(abi_offset!(IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY, Anonymous) == 4);
     assert!(size_of::<UNWIND_HISTORY_TABLE>() == 216 && align_of::<UNWIND_HISTORY_TABLE>() == 8);
-    assert!(offset_of!(UNWIND_HISTORY_TABLE, LocalHint) == 4);
-    assert!(offset_of!(UNWIND_HISTORY_TABLE, LowAddress) == 8);
-    assert!(offset_of!(UNWIND_HISTORY_TABLE, HighAddress) == 16);
-    assert!(offset_of!(UNWIND_HISTORY_TABLE, Entry) == 24);
+    assert!(abi_offset!(UNWIND_HISTORY_TABLE, LocalHint) == 4);
+    assert!(abi_offset!(UNWIND_HISTORY_TABLE, LowAddress) == 8);
+    assert!(abi_offset!(UNWIND_HISTORY_TABLE, HighAddress) == 16);
+    assert!(abi_offset!(UNWIND_HISTORY_TABLE, Entry) == 24);
 };
 
 // ---- Win32::System::Diagnostics::ToolHelp ------------------------------------------------------
@@ -631,11 +629,10 @@ pub struct THREADENTRY32 {
 
 // tlhelp32.h: the same on every Windows target (`DWORD`s and `LONG`s).
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<THREADENTRY32>() == 28 && align_of::<THREADENTRY32>() == 4);
-    assert!(offset_of!(THREADENTRY32, th32ThreadID) == 8);
-    assert!(offset_of!(THREADENTRY32, th32OwnerProcessID) == 12);
-    assert!(offset_of!(THREADENTRY32, dwFlags) == 24);
+    assert!(abi_offset!(THREADENTRY32, th32ThreadID) == 8);
+    assert!(abi_offset!(THREADENTRY32, th32OwnerProcessID) == 12);
+    assert!(abi_offset!(THREADENTRY32, dwFlags) == 24);
 };
 
 // ---- Functions -------------------------------------------------------------------------------

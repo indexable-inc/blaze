@@ -13,6 +13,7 @@
 //! Waiting on descriptors has no slot: blaze uses no epoll (`epoll_pwait2`, 5.11; `epoll_pwait`,
 //! 2.6.19); the ring waits on descriptors (`IORING_OP_POLL_ADD`).
 
+use core::mem::size_of;
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -160,8 +161,8 @@ struct FutexWaitv {
 // linux/futex.h: `struct futex_waitv` is 24 bytes, `uaddr` at 8 and `flags` at 16.
 const _: () = {
     assert!(size_of::<FutexWaitv>() == 24);
-    assert!(core::mem::offset_of!(FutexWaitv, uaddr) == 8);
-    assert!(core::mem::offset_of!(FutexWaitv, flags) == 16);
+    assert!(abi_offset!(FutexWaitv, uaddr) == 8);
+    assert!(abi_offset!(FutexWaitv, flags) == 16);
 };
 
 /// `FUTEX2_SIZE_U32 | FUTEX2_PRIVATE`.
@@ -209,7 +210,7 @@ impl WaitMany {
                     };
                     at_index = at_index.wrapping_add(1);
                 }
-                let timeout = at.as_ref().map_or(0, |it| core::ptr::from_ref(it) as usize);
+                let timeout = at.as_ref().map_or(0, |it| it as *const _ as usize);
                 // SAFETY: `waiters` is live, its first `words.len()` entries each name a live
                 // `u32` of this process the kernel only reads; the timespec (null for none) is
                 // a live local; the kernel keeps no pointer after the call.
@@ -270,9 +271,6 @@ pub enum CloseRange {
     ProcWalk,
 }
 
-/// `/proc/self/fd`.
-const PROC_SELF_FD: &core::ffi::CStr = c"/proc/self/fd";
-
 impl CloseRange {
     two_forms! {
         /// replaces libc::syscall(libc::SYS_close_range, 4, u32::MAX, 0) in blaze-launch-rt zygote.rs as the one choice
@@ -296,7 +294,8 @@ impl CloseRange {
             }
             CloseRange::ProcWalk => {
                 let flags = OpenFlags::READ.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC);
-                let dir = openat(super::CWD, Path::new(PROC_SELF_FD), flags, 0)?;
+                let path = Path::new(cstr!("/proc/self/fd"));
+                let dir = openat(super::CWD, path, flags, 0)?;
                 let own = dir.fd().raw();
                 loop {
                     let mut any = false;
@@ -408,7 +407,7 @@ impl StartProcess {
             StartProcess::Clone3 => {
                 let args = CloneArgs {
                     flags: CloneFlags::PIDFD.bits(),
-                    pidfd: core::ptr::from_mut(&mut pidfd) as u64,
+                    pidfd: core::ptr::addr_of_mut!(pidfd) as u64,
                     exit_signal: SIGCHLD,
                     ..CloneArgs::default()
                 };
@@ -429,7 +428,7 @@ impl StartProcess {
                         nr::CLONE,
                         CLONE_PIDFD | SIGCHLD as usize,
                         0,
-                        core::ptr::from_mut(&mut pidfd) as usize,
+                        core::ptr::addr_of_mut!(pidfd) as usize,
                         0,
                         0,
                     )
@@ -675,7 +674,7 @@ fn walk_beneath(dir: Fd, path: &[u8], flags: OpenFlags, mode: u32) -> Result<Own
     }
     // Every component was `.`: the directory itself.
     let at = held.as_ref().map_or(dir, OwnedFd::fd);
-    openat(at, Path::new(c"."), flags, mode)
+    openat(at, Path::new(cstr!(".")), flags, mode)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -845,7 +844,7 @@ struct Cachestat {
 const _: () = {
     assert!(size_of::<CachestatRange>() == 16);
     assert!(size_of::<Cachestat>() == 40);
-    assert!(core::mem::offset_of!(Cachestat, nr_dirty) == 8);
+    assert!(abi_offset!(Cachestat, nr_dirty) == 8);
 };
 
 /// How many pages of a file's range are in the page cache.
@@ -884,8 +883,8 @@ impl ResidentPages {
                     raw::syscall4(
                         nr::CACHESTAT,
                         arg(file),
-                        core::ptr::from_ref(&range) as usize,
-                        core::ptr::from_mut(&mut answer) as usize,
+                        core::ptr::addr_of!(range) as usize,
+                        core::ptr::addr_of_mut!(answer) as usize,
                         0,
                     )
                 })?;

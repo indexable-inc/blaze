@@ -3,6 +3,7 @@
 //! `GetUserProfileDirectoryW`.
 
 use core::ffi::c_void;
+use core::mem::{align_of, size_of};
 
 use super::{Bool, Handle, PWSTR, foundation::WIN32_ERROR};
 
@@ -174,37 +175,34 @@ impl Default for SECURITY_DESCRIPTOR {
 // winnt.h, x86-64 and arm64 Windows (8-byte pointers): identical.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<SECURITY_DESCRIPTOR>() == 40 && align_of::<SECURITY_DESCRIPTOR>() == 8);
-    assert!(offset_of!(SECURITY_DESCRIPTOR, Revision) == 0);
-    assert!(offset_of!(SECURITY_DESCRIPTOR, Control) == 2);
-    assert!(offset_of!(SECURITY_DESCRIPTOR, Owner) == 8);
-    assert!(offset_of!(SECURITY_DESCRIPTOR, Group) == 16);
-    assert!(offset_of!(SECURITY_DESCRIPTOR, Sacl) == 24);
-    assert!(offset_of!(SECURITY_DESCRIPTOR, Dacl) == 32);
+    assert!(abi_offset!(SECURITY_DESCRIPTOR, Revision) == 0);
+    assert!(abi_offset!(SECURITY_DESCRIPTOR, Control) == 2);
+    assert!(abi_offset!(SECURITY_DESCRIPTOR, Owner) == 8);
+    assert!(abi_offset!(SECURITY_DESCRIPTOR, Group) == 16);
+    assert!(abi_offset!(SECURITY_DESCRIPTOR, Sacl) == 24);
+    assert!(abi_offset!(SECURITY_DESCRIPTOR, Dacl) == 32);
 };
 
 // winnt.h: the same on every Windows target.
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<ACL>() == 8 && align_of::<ACL>() == 2);
-    assert!(offset_of!(ACL, AclSize) == 2);
-    assert!(offset_of!(ACL, AceCount) == 4);
+    assert!(abi_offset!(ACL, AclSize) == 2);
+    assert!(abi_offset!(ACL, AceCount) == 4);
 };
 
 // minwinbase.h and winnt.h, x86-64 and arm64 Windows (LLP64, 8-byte pointers): identical.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<SECURITY_ATTRIBUTES>() == 24 && align_of::<SECURITY_ATTRIBUTES>() == 8);
-    assert!(offset_of!(SECURITY_ATTRIBUTES, nLength) == 0);
-    assert!(offset_of!(SECURITY_ATTRIBUTES, lpSecurityDescriptor) == 8);
-    assert!(offset_of!(SECURITY_ATTRIBUTES, bInheritHandle) == 16);
+    assert!(abi_offset!(SECURITY_ATTRIBUTES, nLength) == 0);
+    assert!(abi_offset!(SECURITY_ATTRIBUTES, lpSecurityDescriptor) == 8);
+    assert!(abi_offset!(SECURITY_ATTRIBUTES, bInheritHandle) == 16);
     assert!(size_of::<SID_AND_ATTRIBUTES>() == 16 && align_of::<SID_AND_ATTRIBUTES>() == 8);
-    assert!(offset_of!(SID_AND_ATTRIBUTES, Sid) == 0);
-    assert!(offset_of!(SID_AND_ATTRIBUTES, Attributes) == 8);
+    assert!(abi_offset!(SID_AND_ATTRIBUTES, Sid) == 0);
+    assert!(abi_offset!(SID_AND_ATTRIBUTES, Attributes) == 8);
     assert!(size_of::<TOKEN_USER>() == 16);
-    assert!(offset_of!(TOKEN_USER, User) == 0);
+    assert!(abi_offset!(TOKEN_USER, User) == 0);
 };
 
 // SAFETY: securitybaseapi.h and aclapi.h use WINAPI, 32-bit BOOL/DWORD and

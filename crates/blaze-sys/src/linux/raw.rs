@@ -25,7 +25,9 @@ const LAST_VALUE: usize = usize::MAX - 4095;
 #[blaze::nopanic]
 pub(super) fn check(result: usize) -> Result<usize, Errno> {
     if result > LAST_VALUE {
-        Err(Errno::from_raw(result.wrapping_neg() as u16))
+        // The range check above bounds the negated error to 1..=4095.
+        let [lo, hi, ..] = result.wrapping_neg().to_le_bytes();
+        Err(Errno::from_raw(u16::from_le_bytes([lo, hi])))
     } else {
         Ok(result)
     }

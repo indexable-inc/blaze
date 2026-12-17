@@ -75,11 +75,30 @@ struct Counter {
     max_ns: AtomicU64,
 }
 
-const _: () = assert!(align_of::<Counter>() == 128);
+const _: () = assert!(core::mem::align_of::<Counter>() == 128);
 
-static COUNTERS: [Counter; KINDS.len()] = [const {
-    Counter { calls: AtomicU64::new(0), ns: AtomicU64::new(0), max_ns: AtomicU64::new(0) }
-}; KINDS.len()];
+impl Kind {
+    fn counter(self) -> &'static Counter {
+        static COUNTERS: [Counter; KINDS.len()] = [const {
+            Counter {
+                calls: AtomicU64::new(0),
+                ns: AtomicU64::new(0),
+                max_ns: AtomicU64::new(0),
+            }
+        }; KINDS.len()];
+        let [reserve, fixed, unmap, protect, purge, reuse, populate, advise] = &COUNTERS;
+        match self {
+            Kind::Reserve => reserve,
+            Kind::MapFixed => fixed,
+            Kind::Munmap => unmap,
+            Kind::Mprotect => protect,
+            Kind::Purge => purge,
+            Kind::Reuse => reuse,
+            Kind::Populate => populate,
+            Kind::Advise => advise,
+        }
+    }
+}
 
 /// What one kind of call came to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,7 +116,12 @@ pub struct Calls {
 #[inline]
 fn monotonic_ns() -> u64 {
     match clock_gettime(ClockId::Monotonic) {
-        Ok(now) => (now.sec as u64).saturating_mul(1_000_000_000).saturating_add(now.nsec as u64),
+        Ok(now) => {
+            // CLOCK_MONOTONIC returns nonnegative seconds and normalized nanoseconds.
+            let sec = u64::from_ne_bytes(now.sec.to_ne_bytes());
+            let nsec = u64::from_ne_bytes(now.nsec.to_ne_bytes());
+            sec.saturating_mul(1_000_000_000).saturating_add(nsec)
+        }
         Err(errno) => panic!("blaze-mem's syscall meter (syscalls.rs): clock_gettime(CLOCK_MONOTONIC) refused: {errno:?}"),
     }
 }
@@ -109,7 +133,7 @@ pub(crate) fn timed<R>(kind: Kind, call: impl FnOnce() -> R) -> R {
     let start = monotonic_ns();
     let got = call();
     let ns = monotonic_ns().saturating_sub(start);
-    let counter = &COUNTERS[kind as usize];
+    let counter = kind.counter();
     counter.calls.fetch_add(1, Ordering::Relaxed);
     counter.ns.fetch_add(ns, Ordering::Relaxed);
     counter.max_ns.fetch_max(ns, Ordering::Relaxed);
@@ -136,7 +160,7 @@ impl Kind {
 /// The counts so far, one per [`KINDS`] entry.
 pub fn snapshot() -> [(Kind, Calls); KINDS.len()] {
     KINDS.map(|kind| {
-        let counter = &COUNTERS[kind as usize];
+        let counter = kind.counter();
         (
             kind,
             Calls {

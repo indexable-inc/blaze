@@ -9,7 +9,11 @@
 
 #[cfg(target_os = "macos")]
 use core::ffi::{c_char, c_void};
-use core::ffi::{c_int, c_uint};
+#[cfg(target_os = "macos")]
+use core::mem::{align_of, size_of};
+use core::ffi::c_int;
+#[cfg(target_os = "linux")]
+use core::ffi::c_uint;
 
 #[cfg(target_os = "macos")]
 use super::said;
@@ -94,21 +98,21 @@ pub struct stat {
 const _: () = {
     assert!(size_of::<stat>() == 144);
     assert!(align_of::<stat>() == 8);
-    assert!(core::mem::offset_of!(stat, st_dev) == 0);
-    assert!(core::mem::offset_of!(stat, st_mode) == 4);
-    assert!(core::mem::offset_of!(stat, st_nlink) == 6);
-    assert!(core::mem::offset_of!(stat, st_ino) == 8);
-    assert!(core::mem::offset_of!(stat, st_uid) == 16);
-    assert!(core::mem::offset_of!(stat, st_gid) == 20);
-    assert!(core::mem::offset_of!(stat, st_rdev) == 24);
-    assert!(core::mem::offset_of!(stat, st_atime) == 32);
-    assert!(core::mem::offset_of!(stat, st_mtime) == 48);
-    assert!(core::mem::offset_of!(stat, st_mtime_nsec) == 56);
-    assert!(core::mem::offset_of!(stat, st_ctime) == 64);
-    assert!(core::mem::offset_of!(stat, st_size) == 96);
-    assert!(core::mem::offset_of!(stat, st_blocks) == 104);
-    assert!(core::mem::offset_of!(stat, st_blksize) == 112);
-    assert!(core::mem::offset_of!(stat, st_flags) == 116);
+    assert!(abi_offset!(stat, st_dev) == 0);
+    assert!(abi_offset!(stat, st_mode) == 4);
+    assert!(abi_offset!(stat, st_nlink) == 6);
+    assert!(abi_offset!(stat, st_ino) == 8);
+    assert!(abi_offset!(stat, st_uid) == 16);
+    assert!(abi_offset!(stat, st_gid) == 20);
+    assert!(abi_offset!(stat, st_rdev) == 24);
+    assert!(abi_offset!(stat, st_atime) == 32);
+    assert!(abi_offset!(stat, st_mtime) == 48);
+    assert!(abi_offset!(stat, st_mtime_nsec) == 56);
+    assert!(abi_offset!(stat, st_ctime) == 64);
+    assert!(abi_offset!(stat, st_size) == 96);
+    assert!(abi_offset!(stat, st_blocks) == 104);
+    assert!(abi_offset!(stat, st_blksize) == 112);
+    assert!(abi_offset!(stat, st_flags) == 116);
 };
 
 #[cfg(target_os = "macos")]
@@ -203,7 +207,7 @@ pub use crate::linux::task::fstat as stat_fd;
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn stat_at(dir: Fd, path: Path<'_>, flags: c_int) -> Result<stat, Errno> {
-    fstatat(dir, path, crate::linux::AtFlags::from_bits(flags as u32))
+    fstatat(dir, path, crate::linux::AtFlags::from_bits(u32::from_ne_bytes(flags.to_ne_bytes())))
 }
 
 /// `chown`'s open-file form, typed on both systems: the open file's owner and group set;
@@ -238,7 +242,7 @@ pub fn stat_fd(fd: Fd) -> Result<stat, Errno> {
     let mut status = stat::zeroed();
     // SAFETY: `status` is a live `struct stat` (the layout asserted above) the call writes and
     // does not keep.
-    said(unsafe { fstat(fd.raw(), &raw mut status) })?;
+    said(unsafe { fstat(fd.raw(), core::ptr::addr_of_mut!(status)) })?;
     Ok(status)
 }
 
@@ -251,7 +255,7 @@ pub fn stat_at(dir: Fd, path: Path<'_>, flags: c_int) -> Result<stat, Errno> {
     let mut status = stat::zeroed();
     // SAFETY: `path` is a live NUL-terminated string the call reads; `status` a live `struct
     // stat` (the layout asserted above) it writes; it keeps neither.
-    said(unsafe { fstatat(dir.raw(), path.as_ptr().cast(), (&raw mut status).cast(), flags) })?;
+    said(unsafe { fstatat(dir.raw(), path.as_ptr().cast(), core::ptr::addr_of_mut!(status).cast(), flags) })?;
     Ok(status)
 }
 
@@ -356,7 +360,7 @@ pub const PATH_MAX: c_int = 1024;
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn major(dev: dev_t) -> c_uint {
-    (((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff)) as c_uint
+    (((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000)) as c_uint
 }
 
 /// `minor(dev)` (sys/sysmacros.h, glibc): a device number's minor part.
@@ -365,7 +369,7 @@ pub const fn major(dev: dev_t) -> c_uint {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub const fn minor(dev: dev_t) -> c_uint {
-    ((dev & 0xff) | ((dev >> 12) & !0xff)) as c_uint
+    ((dev & 0xff) | ((dev >> 12) & 0xffff_ff00)) as c_uint
 }
 
 /// `makedev(major, minor)` (sys/sysmacros.h, glibc): a device number from its parts.
@@ -611,7 +615,7 @@ pub fn rename_at_ex(
             from.as_ptr().cast(),
             to_dir.raw(),
             to.as_ptr().cast(),
-            flags.bits() as c_uint,
+            flags.bits(),
         )
     })
     .map(drop);
@@ -694,17 +698,17 @@ pub struct statfs {
 const _: () = {
     assert!(size_of::<statfs>() == 2168);
     assert!(align_of::<statfs>() == 8);
-    assert!(core::mem::offset_of!(statfs, f_bsize) == 0);
-    assert!(core::mem::offset_of!(statfs, f_blocks) == 8);
-    assert!(core::mem::offset_of!(statfs, f_bavail) == 24);
-    assert!(core::mem::offset_of!(statfs, f_fsid) == 48);
-    assert!(core::mem::offset_of!(statfs, f_owner) == 56);
-    assert!(core::mem::offset_of!(statfs, f_type) == 60);
-    assert!(core::mem::offset_of!(statfs, f_flags) == 64);
-    assert!(core::mem::offset_of!(statfs, f_fstypename) == 72);
-    assert!(core::mem::offset_of!(statfs, f_mntonname) == 88);
-    assert!(core::mem::offset_of!(statfs, f_mntfromname) == 1112);
-    assert!(core::mem::offset_of!(statfs, f_flags_ext) == 2136);
+    assert!(abi_offset!(statfs, f_bsize) == 0);
+    assert!(abi_offset!(statfs, f_blocks) == 8);
+    assert!(abi_offset!(statfs, f_bavail) == 24);
+    assert!(abi_offset!(statfs, f_fsid) == 48);
+    assert!(abi_offset!(statfs, f_owner) == 56);
+    assert!(abi_offset!(statfs, f_type) == 60);
+    assert!(abi_offset!(statfs, f_flags) == 64);
+    assert!(abi_offset!(statfs, f_fstypename) == 72);
+    assert!(abi_offset!(statfs, f_mntonname) == 88);
+    assert!(abi_offset!(statfs, f_mntfromname) == 1112);
+    assert!(abi_offset!(statfs, f_flags_ext) == 2136);
 };
 
 #[cfg(target_os = "macos")]
@@ -762,7 +766,7 @@ pub fn stat_fs_fd(fd: Fd) -> Result<statfs, Errno> {
     let mut status = statfs::zeroed();
     // SAFETY: `status` is a live `struct statfs` (the layout asserted above) the call writes and
     // does not keep.
-    said(unsafe { fstatfs(fd.raw(), &raw mut status) })?;
+    said(unsafe { fstatfs(fd.raw(), core::ptr::addr_of_mut!(status)) })?;
     Ok(status)
 }
 
@@ -811,9 +815,9 @@ pub struct attrlist {
 const _: () = {
     assert!(size_of::<attrlist>() == 24);
     assert!(align_of::<attrlist>() == 4);
-    assert!(core::mem::offset_of!(attrlist, commonattr) == 4);
-    assert!(core::mem::offset_of!(attrlist, dirattr) == 12);
-    assert!(core::mem::offset_of!(attrlist, fileattr) == 16);
+    assert!(abi_offset!(attrlist, commonattr) == 4);
+    assert!(abi_offset!(attrlist, dirattr) == 12);
+    assert!(abi_offset!(attrlist, fileattr) == 16);
 };
 
 /// `ATTR_BIT_MAP_COUNT` (sys/attr.h): `attrlist.bitmapcount`.
@@ -989,10 +993,12 @@ pub fn advise_will_need(fd: Fd, offset: off_t, len: off_t) -> Result<(), Errno> 
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn allocate(fd: Fd, offset: off_t, len: off_t) -> Result<(), Errno> {
-    if offset < 0 || len <= 0 {
+    let offset = u64::try_from(offset).map_err(|_| Errno::Inval)?;
+    let len = u64::try_from(len).map_err(|_| Errno::Inval)?;
+    if len == 0 {
         return Err(Errno::Inval);
     }
-    fallocate(fd, FallocateFlags::NONE, offset as u64, len as u64)
+    fallocate(fd, FallocateFlags::NONE, offset, len)
 }
 
 // ---- extended attributes ----------------------------------------------------------------

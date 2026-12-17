@@ -155,9 +155,11 @@ const _: () = assert!(Tag::COUNT <= blaze_meter::TAGS, "raise blaze-meter's TAGS
 
 const _: () = {
     let mut i = 0;
-    while i < Tag::COUNT {
-        assert!(Tag::ALL[i] as usize == i, "Tag::ALL is in discriminant order");
+    let mut tags: &[Tag] = &Tag::ALL;
+    while let [tag, rest @ ..] = tags {
+        assert!(*tag as usize == i, "Tag::ALL is in discriminant order");
         i += 1;
+        tags = rest;
     }
 };
 
@@ -389,7 +391,7 @@ pub fn heap_churned(holder: Option<Tag>, allocated: u64, freed: u64) {
 }
 
 fn line(tag: Tag) -> &'static Line {
-    &LINES[tag.index()]
+    LINES.get(tag.index()).unwrap_or_else(|| crate::sync::abort())
 }
 
 fn as_u64(bytes: usize) -> u64 {
@@ -410,7 +412,7 @@ pub fn add(tag: Tag, bytes: usize) {
 /// what threads have not folded yet (`blocks::Class::fold`), reads 0, never a wrapped count.
 #[inline]
 fn live_of(raw: u64) -> u64 {
-    (raw as i64).max(0) as u64
+    if i64::try_from(raw).is_ok() { raw } else { 0 }
 }
 
 /// `high_water.fetch_max(now)`, with the read-modify-write only when `now` passes what it
@@ -480,7 +482,7 @@ impl Gathered {
     /// `bytes` more handed out to `tag`: what to add to its line now (0 while gathered).
     #[inline]
     pub(crate) fn allocated(&self, tag: Tag, bytes: u64) -> u64 {
-        let gathered = &self.allocated[tag.index()];
+        let gathered = self.allocated.get(tag.index()).unwrap_or_else(|| crate::sync::abort());
         // Account for an oversized peak directly, leaving prior bytes for the next fold.
         let Some(sum) = gathered.get().checked_add(bytes) else {
             return bytes;
@@ -496,7 +498,7 @@ impl Gathered {
     /// `bytes` of `tag` freed: what to take off its line now (0 while gathered).
     #[inline]
     pub(crate) fn freed(&self, tag: Tag, bytes: usize) -> usize {
-        let gathered = &self.freed[tag.index()];
+        let gathered = self.freed.get(tag.index()).unwrap_or_else(|| crate::sync::abort());
         let sum = gathered.get() + bytes;
         if sum < FREES_FOLD_AT {
             gathered.set(sum);
@@ -622,14 +624,14 @@ pub(crate) fn decommitted(bytes: usize) {
 /// so [`Snapshot::purged`] excludes them from the resident footprint.
 pub(crate) fn purged_add(bytes: usize) {
     if bytes != 0 {
-        PURGED.now.fetch_add(bytes as i64, Ordering::Relaxed);
+        PURGED.now.fetch_add(i64::from_ne_bytes(as_u64(bytes).to_ne_bytes()), Ordering::Relaxed);
     }
 }
 
 /// Reverses [`purged_add`] when `bytes` of purged memory are reused, decommitted, or released.
 pub(crate) fn purged_sub(bytes: usize) {
     if bytes != 0 {
-        PURGED.now.fetch_sub(bytes as i64, Ordering::Relaxed);
+        PURGED.now.fetch_sub(i64::from_ne_bytes(as_u64(bytes).to_ne_bytes()), Ordering::Relaxed);
     }
 }
 
@@ -766,7 +768,7 @@ pub struct Snapshot {
 
 impl Snapshot {
     pub fn get(&self, tag: Tag) -> Counters {
-        self.tags[tag.index()]
+        *self.tags.get(tag.index()).unwrap_or_else(|| crate::sync::abort())
     }
 
     /// What every tag holds, summed.

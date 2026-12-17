@@ -53,6 +53,7 @@
 #[cfg(target_os = "macos")]
 use core::ffi::c_long;
 use core::ffi::{c_int, c_ulong, c_void};
+use core::mem::{align_of, size_of};
 #[cfg(target_os = "linux")]
 use core::mem::MaybeUninit;
 
@@ -287,10 +288,10 @@ impl sigaction {
 const _: () = {
     assert!(size_of::<sigaction>() == 32);
     assert!(align_of::<sigaction>() == 8);
-    assert!(core::mem::offset_of!(sigaction, sa_sigaction) == 0);
-    assert!(core::mem::offset_of!(sigaction, sa_flags) == 8);
-    assert!(core::mem::offset_of!(sigaction, sa_restorer) == 16);
-    assert!(core::mem::offset_of!(sigaction, sa_mask) == 24);
+    assert!(abi_offset!(sigaction, sa_sigaction) == 0);
+    assert!(abi_offset!(sigaction, sa_flags) == 8);
+    assert!(abi_offset!(sigaction, sa_restorer) == 16);
+    assert!(abi_offset!(sigaction, sa_mask) == 24);
 };
 
 // macOS's `struct sigaction` (sys/signal.h), arm64.
@@ -298,9 +299,9 @@ const _: () = {
 const _: () = {
     assert!(size_of::<sigaction>() == 16);
     assert!(align_of::<sigaction>() == 8);
-    assert!(core::mem::offset_of!(sigaction, sa_sigaction) == 0);
-    assert!(core::mem::offset_of!(sigaction, sa_mask) == 8);
-    assert!(core::mem::offset_of!(sigaction, sa_flags) == 12);
+    assert!(abi_offset!(sigaction, sa_sigaction) == 0);
+    assert!(abi_offset!(sigaction, sa_mask) == 8);
+    assert!(abi_offset!(sigaction, sa_flags) == 12);
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -342,9 +343,9 @@ impl stack_t {
 const _: () = {
     assert!(size_of::<stack_t>() == 24);
     assert!(align_of::<stack_t>() == 8);
-    assert!(core::mem::offset_of!(stack_t, ss_sp) == 0);
-    assert!(core::mem::offset_of!(stack_t, ss_flags) == 8);
-    assert!(core::mem::offset_of!(stack_t, ss_size) == 16);
+    assert!(abi_offset!(stack_t, ss_sp) == 0);
+    assert!(abi_offset!(stack_t, ss_flags) == 8);
+    assert!(abi_offset!(stack_t, ss_size) == 16);
 };
 
 // macOS's `stack_t` (sys/_types/_sigaltstack.h), arm64.
@@ -352,9 +353,9 @@ const _: () = {
 const _: () = {
     assert!(size_of::<stack_t>() == 24);
     assert!(align_of::<stack_t>() == 8);
-    assert!(core::mem::offset_of!(stack_t, ss_sp) == 0);
-    assert!(core::mem::offset_of!(stack_t, ss_size) == 8);
-    assert!(core::mem::offset_of!(stack_t, ss_flags) == 16);
+    assert!(abi_offset!(stack_t, ss_sp) == 0);
+    assert!(abi_offset!(stack_t, ss_size) == 8);
+    assert!(abi_offset!(stack_t, ss_flags) == 16);
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -385,6 +386,8 @@ const _: () = {
 #[derive(Clone, Copy)]
 #[repr(C)]
 union SigFields {
+    // Match this union in place. Only bound scalars are read, since the
+    // kernel need not initialize the rest of either array.
     ints: [c_int; 28],
     words: [*mut c_void; 14],
 }
@@ -430,7 +433,10 @@ impl siginfo_t {
     #[blaze::nopanic]
     pub const unsafe fn si_pid(&self) -> pid_t {
         // SAFETY: the caller selects a sender or child record. Read only its initialized pid.
-        unsafe { self._sifields.ints[0] }
+        unsafe {
+            let SigFields { ints: [pid, ..] } = self._sifields;
+            pid
+        }
     }
 
     /// The sender's or the child's real uid (offset 20).
@@ -443,7 +449,10 @@ impl siginfo_t {
     #[blaze::nopanic]
     pub const unsafe fn si_uid(&self) -> uid_t {
         // SAFETY: sender and child records both initialize the uid at offset 20.
-        u32::from_ne_bytes(unsafe { self._sifields.ints[1] }.to_ne_bytes())
+        unsafe {
+            let SigFields { ints: [_, uid, ..] } = self._sifields;
+            u32::from_ne_bytes(uid.to_ne_bytes())
+        }
     }
 
     /// A `SIGCHLD`'s exit status or signal (offset 24).
@@ -456,7 +465,10 @@ impl siginfo_t {
     #[blaze::nopanic]
     pub const unsafe fn si_status(&self) -> c_int {
         // SAFETY: the caller selects a child record, which initializes status at offset 24.
-        unsafe { self._sifields.ints[2] }
+        unsafe {
+            let SigFields { ints: [_, _, status, ..] } = self._sifields;
+            status
+        }
     }
 
     /// A fault's address (offset 16).
@@ -470,7 +482,10 @@ impl siginfo_t {
     #[blaze::nopanic]
     pub const unsafe fn si_addr(&self) -> *mut c_void {
         // SAFETY: the caller guarantees the first word is initialized. No dereference.
-        unsafe { self._sifields.words[0] }
+        unsafe {
+            let SigFields { words: [addr, ..] } = self._sifields;
+            addr
+        }
     }
 
     /// A timer's or a queued signal's value (offset 24).
@@ -483,8 +498,10 @@ impl siginfo_t {
     #[blaze::nopanic]
     pub const unsafe fn si_value(&self) -> sigval {
         // SAFETY: the caller guarantees a complete sigval at offset 24. Read only that word.
-        let value = unsafe { self._sifields.words[1] };
-        sigval { sival_ptr: value }
+        unsafe {
+            let SigFields { words: [_, sival_ptr, ..] } = self._sifields;
+            sigval { sival_ptr }
+        }
     }
 }
 
@@ -603,10 +620,10 @@ impl siginfo_t {
 const _: () = {
     assert!(size_of::<siginfo_t>() == 128);
     assert!(align_of::<siginfo_t>() == 8);
-    assert!(core::mem::offset_of!(siginfo_t, si_signo) == 0);
-    assert!(core::mem::offset_of!(siginfo_t, si_errno) == 4);
-    assert!(core::mem::offset_of!(siginfo_t, si_code) == 8);
-    assert!(core::mem::offset_of!(siginfo_t, _sifields) == 16);
+    assert!(abi_offset!(siginfo_t, si_signo) == 0);
+    assert!(abi_offset!(siginfo_t, si_errno) == 4);
+    assert!(abi_offset!(siginfo_t, si_code) == 8);
+    assert!(abi_offset!(siginfo_t, _sifields) == 16);
     assert!(size_of::<SigFields>() == 112);
     assert!(align_of::<SigFields>() == 8);
 };
@@ -616,15 +633,15 @@ const _: () = {
 const _: () = {
     assert!(size_of::<siginfo_t>() == 104);
     assert!(align_of::<siginfo_t>() == 8);
-    assert!(core::mem::offset_of!(siginfo_t, si_signo) == 0);
-    assert!(core::mem::offset_of!(siginfo_t, si_errno) == 4);
-    assert!(core::mem::offset_of!(siginfo_t, si_code) == 8);
-    assert!(core::mem::offset_of!(siginfo_t, si_pid) == 12);
-    assert!(core::mem::offset_of!(siginfo_t, si_uid) == 16);
-    assert!(core::mem::offset_of!(siginfo_t, si_status) == 20);
-    assert!(core::mem::offset_of!(siginfo_t, si_addr) == 24);
-    assert!(core::mem::offset_of!(siginfo_t, si_value) == 32);
-    assert!(core::mem::offset_of!(siginfo_t, si_band) == 40);
+    assert!(abi_offset!(siginfo_t, si_signo) == 0);
+    assert!(abi_offset!(siginfo_t, si_errno) == 4);
+    assert!(abi_offset!(siginfo_t, si_code) == 8);
+    assert!(abi_offset!(siginfo_t, si_pid) == 12);
+    assert!(abi_offset!(siginfo_t, si_uid) == 16);
+    assert!(abi_offset!(siginfo_t, si_status) == 20);
+    assert!(abi_offset!(siginfo_t, si_addr) == 24);
+    assert!(abi_offset!(siginfo_t, si_value) == 32);
+    assert!(abi_offset!(siginfo_t, si_band) == 40);
 };
 
 /// `struct sigevent` (the kernel's include/uapi/asm-generic/siginfo.h; glibc's
@@ -667,10 +684,10 @@ impl sigevent {
 const _: () = {
     assert!(size_of::<sigevent>() == 64);
     assert!(align_of::<sigevent>() == 8);
-    assert!(core::mem::offset_of!(sigevent, sigev_value) == 0);
-    assert!(core::mem::offset_of!(sigevent, sigev_signo) == 8);
-    assert!(core::mem::offset_of!(sigevent, sigev_notify) == 12);
-    assert!(core::mem::offset_of!(sigevent, sigev_notify_thread_id) == 16);
+    assert!(abi_offset!(sigevent, sigev_value) == 0);
+    assert!(abi_offset!(sigevent, sigev_signo) == 8);
+    assert!(abi_offset!(sigevent, sigev_notify) == 12);
+    assert!(abi_offset!(sigevent, sigev_notify_thread_id) == 16);
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -729,20 +746,20 @@ pub struct ucontext_t {
 const _: () = {
     assert!(size_of::<mcontext_t>() == 4384);
     assert!(align_of::<mcontext_t>() == 16);
-    assert!(core::mem::offset_of!(mcontext_t, fault_address) == 0);
-    assert!(core::mem::offset_of!(mcontext_t, regs) == 8);
-    assert!(core::mem::offset_of!(mcontext_t, sp) == 256);
-    assert!(core::mem::offset_of!(mcontext_t, pc) == 264);
-    assert!(core::mem::offset_of!(mcontext_t, pstate) == 272);
-    assert!(core::mem::offset_of!(mcontext_t, __reserved) == 288);
+    assert!(abi_offset!(mcontext_t, fault_address) == 0);
+    assert!(abi_offset!(mcontext_t, regs) == 8);
+    assert!(abi_offset!(mcontext_t, sp) == 256);
+    assert!(abi_offset!(mcontext_t, pc) == 264);
+    assert!(abi_offset!(mcontext_t, pstate) == 272);
+    assert!(abi_offset!(mcontext_t, __reserved) == 288);
     assert!(size_of::<ucontext_t>() == 4560);
     assert!(align_of::<ucontext_t>() == 16);
-    assert!(core::mem::offset_of!(ucontext_t, uc_flags) == 0);
-    assert!(core::mem::offset_of!(ucontext_t, uc_link) == 8);
-    assert!(core::mem::offset_of!(ucontext_t, uc_stack) == 16);
-    assert!(core::mem::offset_of!(ucontext_t, uc_sigmask) == 40);
-    assert!(core::mem::offset_of!(ucontext_t, __unused) == 48);
-    assert!(core::mem::offset_of!(ucontext_t, uc_mcontext) == 176);
+    assert!(abi_offset!(ucontext_t, uc_flags) == 0);
+    assert!(abi_offset!(ucontext_t, uc_link) == 8);
+    assert!(abi_offset!(ucontext_t, uc_stack) == 16);
+    assert!(abi_offset!(ucontext_t, uc_sigmask) == 40);
+    assert!(abi_offset!(ucontext_t, __unused) == 48);
+    assert!(abi_offset!(ucontext_t, uc_mcontext) == 176);
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -824,15 +841,15 @@ pub struct ucontext_t {
 const _: () = {
     assert!(size_of::<mcontext_t>() == 256);
     assert!(align_of::<mcontext_t>() == 8);
-    assert!(core::mem::offset_of!(mcontext_t, gregs) == 0);
-    assert!(core::mem::offset_of!(mcontext_t, fpregs) == 184);
+    assert!(abi_offset!(mcontext_t, gregs) == 0);
+    assert!(abi_offset!(mcontext_t, fpregs) == 184);
     assert!(size_of::<ucontext_t>() == 304);
     assert!(align_of::<ucontext_t>() == 8);
-    assert!(core::mem::offset_of!(ucontext_t, uc_flags) == 0);
-    assert!(core::mem::offset_of!(ucontext_t, uc_link) == 8);
-    assert!(core::mem::offset_of!(ucontext_t, uc_stack) == 16);
-    assert!(core::mem::offset_of!(ucontext_t, uc_mcontext) == 40);
-    assert!(core::mem::offset_of!(ucontext_t, uc_sigmask) == 296);
+    assert!(abi_offset!(ucontext_t, uc_flags) == 0);
+    assert!(abi_offset!(ucontext_t, uc_link) == 8);
+    assert!(abi_offset!(ucontext_t, uc_stack) == 16);
+    assert!(abi_offset!(ucontext_t, uc_mcontext) == 40);
+    assert!(abi_offset!(ucontext_t, uc_sigmask) == 296);
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -937,34 +954,34 @@ pub struct ucontext_t {
 const _: () = {
     assert!(size_of::<__darwin_arm_exception_state64>() == 16);
     assert!(align_of::<__darwin_arm_exception_state64>() == 8);
-    assert!(core::mem::offset_of!(__darwin_arm_exception_state64, __far) == 0);
-    assert!(core::mem::offset_of!(__darwin_arm_exception_state64, __esr) == 8);
-    assert!(core::mem::offset_of!(__darwin_arm_exception_state64, __exception) == 12);
+    assert!(abi_offset!(__darwin_arm_exception_state64, __far) == 0);
+    assert!(abi_offset!(__darwin_arm_exception_state64, __esr) == 8);
+    assert!(abi_offset!(__darwin_arm_exception_state64, __exception) == 12);
     assert!(size_of::<__darwin_arm_thread_state64>() == 272);
     assert!(align_of::<__darwin_arm_thread_state64>() == 8);
-    assert!(core::mem::offset_of!(__darwin_arm_thread_state64, __x) == 0);
-    assert!(core::mem::offset_of!(__darwin_arm_thread_state64, __fp) == 232);
-    assert!(core::mem::offset_of!(__darwin_arm_thread_state64, __lr) == 240);
-    assert!(core::mem::offset_of!(__darwin_arm_thread_state64, __sp) == 248);
-    assert!(core::mem::offset_of!(__darwin_arm_thread_state64, __pc) == 256);
-    assert!(core::mem::offset_of!(__darwin_arm_thread_state64, __cpsr) == 264);
+    assert!(abi_offset!(__darwin_arm_thread_state64, __x) == 0);
+    assert!(abi_offset!(__darwin_arm_thread_state64, __fp) == 232);
+    assert!(abi_offset!(__darwin_arm_thread_state64, __lr) == 240);
+    assert!(abi_offset!(__darwin_arm_thread_state64, __sp) == 248);
+    assert!(abi_offset!(__darwin_arm_thread_state64, __pc) == 256);
+    assert!(abi_offset!(__darwin_arm_thread_state64, __cpsr) == 264);
     assert!(size_of::<__darwin_arm_neon_state64>() == 528);
     assert!(align_of::<__darwin_arm_neon_state64>() == 16);
-    assert!(core::mem::offset_of!(__darwin_arm_neon_state64, __fpsr) == 512);
-    assert!(core::mem::offset_of!(__darwin_arm_neon_state64, __fpcr) == 516);
+    assert!(abi_offset!(__darwin_arm_neon_state64, __fpsr) == 512);
+    assert!(abi_offset!(__darwin_arm_neon_state64, __fpcr) == 516);
     assert!(size_of::<__darwin_mcontext64>() == 816);
     assert!(align_of::<__darwin_mcontext64>() == 16);
-    assert!(core::mem::offset_of!(__darwin_mcontext64, __es) == 0);
-    assert!(core::mem::offset_of!(__darwin_mcontext64, __ss) == 16);
-    assert!(core::mem::offset_of!(__darwin_mcontext64, __ns) == 288);
+    assert!(abi_offset!(__darwin_mcontext64, __es) == 0);
+    assert!(abi_offset!(__darwin_mcontext64, __ss) == 16);
+    assert!(abi_offset!(__darwin_mcontext64, __ns) == 288);
     assert!(size_of::<ucontext_t>() == 56);
     assert!(align_of::<ucontext_t>() == 8);
-    assert!(core::mem::offset_of!(ucontext_t, uc_onstack) == 0);
-    assert!(core::mem::offset_of!(ucontext_t, uc_sigmask) == 4);
-    assert!(core::mem::offset_of!(ucontext_t, uc_stack) == 8);
-    assert!(core::mem::offset_of!(ucontext_t, uc_link) == 32);
-    assert!(core::mem::offset_of!(ucontext_t, uc_mcsize) == 40);
-    assert!(core::mem::offset_of!(ucontext_t, uc_mcontext) == 48);
+    assert!(abi_offset!(ucontext_t, uc_onstack) == 0);
+    assert!(abi_offset!(ucontext_t, uc_sigmask) == 4);
+    assert!(abi_offset!(ucontext_t, uc_stack) == 8);
+    assert!(abi_offset!(ucontext_t, uc_link) == 32);
+    assert!(abi_offset!(ucontext_t, uc_mcsize) == 40);
+    assert!(abi_offset!(ucontext_t, uc_mcontext) == 48);
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -1205,7 +1222,7 @@ pub fn get_action(signal: c_int) -> Result<sigaction, Errno> {
     let mut old = sigaction::DEFAULT;
     // SAFETY: no new action (null); `old` is a live `sigaction` the call writes and keeps no
     // pointer to.
-    check_status(unsafe { sigaction(signal, core::ptr::null(), &raw mut old) })?;
+    check_status(unsafe { sigaction(signal, core::ptr::null(), core::ptr::addr_of_mut!(old)) })?;
     Ok(old)
 }
 
@@ -1224,7 +1241,7 @@ pub unsafe fn set_action(signal: c_int, action: &sigaction) -> Result<sigaction,
     let mut old = sigaction::DEFAULT;
     // SAFETY: `action` and `old` are live `sigaction`s, read and written and not kept; the
     // handler's contract is the caller's.
-    check_status(unsafe { sigaction(signal, action, &raw mut old) })?;
+    check_status(unsafe { sigaction(signal, action, core::ptr::addr_of_mut!(old)) })?;
     Ok(old)
 }
 
@@ -1352,7 +1369,7 @@ pub fn reset_default(signal: c_int) -> Result<sigaction, Errno> {
 pub fn alt_stack() -> Result<stack_t, Errno> {
     let mut current = stack_t::DISABLED;
     // SAFETY: no new stack (null); `current` is a live `stack_t` the call writes.
-    check_status(unsafe { sigaltstack(core::ptr::null(), &raw mut current) })?;
+    check_status(unsafe { sigaltstack(core::ptr::null(), core::ptr::addr_of_mut!(current)) })?;
     Ok(current)
 }
 
@@ -1381,7 +1398,7 @@ pub unsafe fn set_alt_stack(stack: &stack_t) -> Result<(), Errno> {
 pub fn full_set() -> sigset_t {
     let mut set = SIGSET_EMPTY;
     // SAFETY: `set` is a live set the call writes; sigfillset cannot fail on a valid pointer.
-    unsafe { sigfillset(&raw mut set) };
+    unsafe { sigfillset(core::ptr::addr_of_mut!(set)) };
     set
 }
 
@@ -1404,7 +1421,7 @@ pub fn add_to_set(set: &mut sigset_t, signal: c_int) -> Result<(), Errno> {
 pub fn set_mask(how: c_int, set: &sigset_t) -> Result<sigset_t, Errno> {
     let mut before = SIGSET_EMPTY;
     // SAFETY: `set` and `before` are live sets, read and written and not kept.
-    check_status(unsafe { sigprocmask(how, set, &raw mut before) })?;
+    check_status(unsafe { sigprocmask(how, set, core::ptr::addr_of_mut!(before)) })?;
     Ok(before)
 }
 

@@ -21,6 +21,8 @@
 //! the slot's own ring (reserved before). The stopped worker may hold the allocator's lock or
 //! any other. Use only direct Mach calls and the slot while stopped.
 
+use core::mem::size_of;
+
 use crate::{
     posix::thread::{_dyld_get_image_vmaddr_slide, mach_task_self, pthread_mach_thread_np, pthread_self, this_thread_stack},
     sample::{Regs, SamplePlant, Slot, Stack, take_records},
@@ -45,8 +47,8 @@ struct RawState {
 /// `ARM_THREAD_STATE64` (mach/arm/thread_status.h).
 const ARM_THREAD_STATE64: i32 = 6;
 /// `ARM_THREAD_STATE64_COUNT`: the state's size in `natural_t` words.
-const STATE_COUNT: u32 = (size_of::<RawState>() / size_of::<u32>()) as u32;
-const _: () = assert!(STATE_COUNT == 68);
+const STATE_COUNT: u32 = 68;
+const _: () = assert!(size_of::<RawState>() == STATE_COUNT as usize * size_of::<u32>());
 /// `MACH_PORT_RIGHT_SEND` (mach/port.h).
 const MACH_PORT_RIGHT_SEND: u32 = 0;
 /// `KERN_FAILURE` (mach/kern_return.h) for a successful call with an incomplete answer.
@@ -152,7 +154,7 @@ pub fn sample(slot: &Slot, tick: u64) -> Result<Taken, Kern> {
     let mut count = STATE_COUNT;
     // SAFETY: `state` is an `arm_thread_state64_t` of `count` words for the kernel to fill; the
     // thread is suspended, so the state is the instant it stopped at.
-    let got = unsafe { thread_get_state(port, ARM_THREAD_STATE64, (&raw mut state).cast(), &mut count) };
+    let got = unsafe { thread_get_state(port, ARM_THREAD_STATE64, core::ptr::addr_of_mut!(state).cast(), &mut count) };
     let mut taken = Taken::Skipped;
     if got == 0 && count == STATE_COUNT {
         // On an alternate stack keep just the PC. Even an aligned, in-range FP
@@ -189,23 +191,23 @@ pub fn sample(slot: &Slot, tick: u64) -> Result<Taken, Kern> {
 #[blaze::nopanic]
 pub fn main_image_slide() -> u64 {
     // SAFETY: index 0 is always loaded (the main executable); the call reads dyld's table.
-    unsafe { _dyld_get_image_vmaddr_slide(0) as i64 as u64 }
+    u64::from_ne_bytes(unsafe { _dyld_get_image_vmaddr_slide(0) }.to_ne_bytes())
 }
 
 /// Every symbol this sampler uses, for the test.
 pub const SAMPLE_SYMBOLS: &[&core::ffi::CStr] = &[
-    c"mach_task_self_",
-    c"pthread_self",
-    c"pthread_mach_thread_np",
-    c"pthread_get_stackaddr_np",
-    c"pthread_get_stacksize_np",
-    c"mach_port_mod_refs",
-    c"mach_port_deallocate",
-    c"mach_vm_read_overwrite",
-    c"thread_suspend",
-    c"thread_resume",
-    c"thread_get_state",
-    c"_dyld_get_image_vmaddr_slide",
+    cstr!("mach_task_self_"),
+    cstr!("pthread_self"),
+    cstr!("pthread_mach_thread_np"),
+    cstr!("pthread_get_stackaddr_np"),
+    cstr!("pthread_get_stacksize_np"),
+    cstr!("mach_port_mod_refs"),
+    cstr!("mach_port_deallocate"),
+    cstr!("mach_vm_read_overwrite"),
+    cstr!("thread_suspend"),
+    cstr!("thread_resume"),
+    cstr!("thread_get_state"),
+    cstr!("_dyld_get_image_vmaddr_slide"),
 ];
 
 #[cfg(test)]

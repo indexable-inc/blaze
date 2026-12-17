@@ -298,7 +298,8 @@ impl ChunkMagazine {
             dst.set(src.get());
         }
         let keep = MAG_CAP - MAG_BATCH;
-        self.chunks[keep].set(chunk);
+        let Some(slot) = self.chunks.get(keep) else { crate::sync::abort() };
+        slot.set(chunk);
         self.len.set((keep + 1).narrow_or_stop::<u8>());
         spill
     }
@@ -633,7 +634,8 @@ pub(crate) fn give(chunk: Chunk, owner: Tag) {
             let len = usize::from(mag.len.get());
             if len == 0 {
                 mag.place.set(chunk_place.narrow_or_stop::<u8>());
-                mag.chunks[0].set(chunk);
+                let [first, ..] = &mag.chunks;
+                first.set(chunk);
                 mag.len.set(1);
                 return GiveMagOutcome::Kept;
             }
@@ -988,11 +990,12 @@ impl<const N: usize> Space<N> {
                 .map_or(0, |s| s.iter().take_while(|&&c| idx(c / per) == segment).count());
             let (seg_locals, tail) = rest.split_at(seg_len);
             rest = tail;
-            let mut ranges = [const { 0usize..0usize }; PURGE_BATCH];
+            const EMPTY_RANGE: Range<usize> = 0..0;
+            let mut ranges = [EMPTY_RANGE; PURGE_BATCH];
             let range_count = coalesce_chunk_ranges(seg_locals, per, &mut ranges);
 
             let region = self.segments.made(first);
-            let range_slice = &ranges[..range_count];
+            let Some(range_slice) = ranges.get(..range_count) else { crate::sync::abort() };
             // SAFETY: coalescing covers only relinquished or popped chunks in first's
             // segment. Purged pages go cold until reuse, then owners write before reading.
             let given = unsafe { region.purge_batch(range_slice) };

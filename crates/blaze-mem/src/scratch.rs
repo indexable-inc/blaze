@@ -42,9 +42,11 @@ pub struct Shelf<B: Shelved, const N: usize = DEPTH> {
 }
 
 impl<B: Shelved, const N: usize> Shelf<B, N> {
+    const EMPTY: Option<B> = None;
+
     /// An empty shelf: buffers join it as they come back.
     pub const fn new() -> Self {
-        Shelf { buffers: [const { None }; N], free: 0 }
+        Shelf { buffers: [Self::EMPTY; N], free: 0 }
     }
 
     /// The top buffer, if the shelf has one.
@@ -53,23 +55,23 @@ impl<B: Shelved, const N: usize> Shelf<B, N> {
             return None;
         }
         self.free -= 1;
-        self.buffers[self.free].take()
+        self.buffers.get_mut(self.free)?.take()
     }
 
     /// Shelves `buffer` on top. A full shelf (a buffer lent on another thread coming back
     /// here) keeps its `N` largest and frees the smallest.
     pub fn give(&mut self, buffer: B) {
-        if self.free < N {
-            self.buffers[self.free] = Some(buffer);
+        if let Some(slot) = self.buffers.get_mut(self.free) {
+            *slot = Some(buffer);
             self.free += 1;
             return;
         }
         let held = |slot: &Option<B>| slot.as_ref().map_or(0, Shelved::held);
-        let Some(smallest) = (0..N).min_by_key(|&at| held(&self.buffers[at])) else {
+        let Some(smallest) = self.buffers.iter_mut().min_by_key(|slot| held(slot)) else {
             return;
         };
-        if buffer.held() > held(&self.buffers[smallest]) {
-            self.buffers[smallest] = Some(buffer);
+        if buffer.held() > held(smallest) {
+            *smallest = Some(buffer);
         }
     }
 }

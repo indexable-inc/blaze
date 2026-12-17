@@ -52,18 +52,22 @@ impl Stack {
     /// Pops the top item, which the caller then holds alone.
     pub(crate) fn pop(&self, links: &impl Links) -> Option<u32> {
         let mut out = [NONE];
-        (self.pop_some(links, &mut out) != 0).then_some(out[0])
+        let taken = self.pop_some(links, &mut out);
+        let [item] = out;
+        (taken != 0).then_some(item)
     }
 
     /// Pushes `items` (none on any stack, held by the caller alone) with one compare-and-swap,
     /// `items[0]` on top.
     pub(crate) fn push_all(&self, items: &[u32], links: &impl Links) {
-        let Some((&last, _)) = items.split_last() else { return };
-        for pair in items.windows(2) {
-            debug_assert_ne!(pair[0], NONE);
-            links.link(pair[0]).store(pair[1], Ordering::Relaxed);
+        let Some((&first, rest)) = items.split_first() else { return };
+        let mut last = first;
+        for &next in rest {
+            debug_assert_ne!(last, NONE);
+            links.link(last).store(next, Ordering::Relaxed);
+            last = next;
         }
-        self.push_chain(items[0], last, links);
+        self.push_chain(first, last, links);
     }
 
     /// Pushes the chain from `first` to `last` with one compare-and-swap, `first` on top: items
@@ -91,9 +95,7 @@ impl Stack {
     /// Pops up to `out.len()` items from the top under one pop guard, top first, which
     /// the caller then holds alone. How many it popped.
     pub(crate) fn pop_some(&self, links: &impl Links, out: &mut [u32]) -> usize {
-        if out.is_empty() {
-            return 0;
-        }
+        let Some((first, rest)) = out.split_first_mut() else { return 0 };
         let _popper = self.popper.lock().unwrap_or_else(|stuck| {
             panic!("{} stalled after {} yields", stuck.name, stuck.rounds)
         });
@@ -102,11 +104,14 @@ impl Stack {
             if head == NONE {
                 return 0;
             }
-            out[0] = head;
+            *first = head;
             let mut taken = 1;
             let mut next = links.link(head).load(Ordering::Relaxed);
-            while taken < out.len() && next != NONE {
-                out[taken] = next;
+            for slot in rest.iter_mut() {
+                if next == NONE {
+                    break;
+                }
+                *slot = next;
                 taken += 1;
                 next = links.link(next).load(Ordering::Relaxed);
             }

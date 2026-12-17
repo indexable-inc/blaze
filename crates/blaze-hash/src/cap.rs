@@ -22,7 +22,7 @@ use core::{
     hint,
     iter::FusedIterator,
     marker::PhantomData,
-    mem::{self, DropGuard},
+    mem,
     ptr::NonNull,
     slice,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -35,6 +35,7 @@ use blaze_own::{
 use blaze_swiss::{At, Ctrl, DEAD, EMPTY, find, find_or_vacant, live_tag, vacant};
 
 use crate::{
+    DropGuard,
     Equivalent, FixedState, KeyHash,
     raw::{self, Live, SLOTS, WHAT, fail},
 };
@@ -120,7 +121,7 @@ pub(crate) unsafe fn slots_of<T>(ctrl: NonNull<u64>, groups: usize) -> NonNull<T
     };
     // SAFETY: raw::layout checked the padded control span and aligned the slab for T.
     // For ZSTs the offset may point one past the allocation.
-    unsafe { ctrl.cast::<u8>().add(offset).cast() }
+    unsafe { NonNull::new_unchecked(ctrl.cast::<u8>().as_ptr().add(offset).cast()) }
 }
 
 /// Drops all `items` live entries in `(ctrl, groups)` without freeing the slab.
@@ -300,7 +301,7 @@ macro_rules! compact_map_methods {
             let (ctrl, groups, items) = (self.ctrl, self.groups_usize(), self.len());
             self.items = 0;
             // Even if a destructor panics, no tag may still identify a dropped slot.
-            let _untag = core::mem::DropGuard::new(self, |map| {
+            let _untag = $crate::DropGuard::new(self, |map| {
                 for group in 0..groups {
                     map.set_word(group, Ctrl::<SLOTS>(0));
                 }
@@ -2495,7 +2496,8 @@ pub mod shared {
         #[inline]
         fn shard_for_hash(&self, hash: u64) -> &Shard<K, V, S> {
             // The high log2(SHARDS) bits fit in usize on every target.
-            let idx = (hash >> (u64::BITS - SHARDS.trailing_zeros())) as usize;
+            let idx = usize::try_from(hash >> (u64::BITS - SHARDS.trailing_zeros()))
+                .unwrap_or_else(|_| fail(AllocFailure::CapacityOverflow { what: WHAT, len: SHARDS, additional: 1 }));
             match self.shard_slice().get(idx) {
                 Some(shard) => shard,
                 None => fail(AllocFailure::CapacityOverflow { what: WHAT, len: SHARDS, additional: 1 }),

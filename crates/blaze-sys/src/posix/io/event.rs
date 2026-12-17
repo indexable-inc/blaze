@@ -49,11 +49,12 @@ pub struct PollFd {
 // poll.h, macOS arm64: `int fd; short events; short revents;`.
 #[cfg(target_os = "macos")]
 const _: () = {
+    use core::mem::{align_of, size_of};
     assert!(size_of::<PollFd>() == 8);
     assert!(align_of::<PollFd>() == 4);
-    assert!(core::mem::offset_of!(PollFd, fd) == 0);
-    assert!(core::mem::offset_of!(PollFd, events) == 4);
-    assert!(core::mem::offset_of!(PollFd, revents) == 6);
+    assert!(abi_offset!(PollFd, fd) == 0);
+    assert!(abi_offset!(PollFd, events) == 4);
+    assert!(abi_offset!(PollFd, revents) == 6);
 };
 
 #[cfg(target_os = "macos")]
@@ -104,7 +105,7 @@ pub(in crate::posix::io) fn poll_millis(timeout: Option<Timespec>) -> c_int {
     let whole = (left.sec as u64).saturating_mul(1_000);
     let part = (left.nsec as u64).saturating_add(999_999) / 1_000_000;
     let millis = whole.saturating_add(part);
-    if millis > c_int::MAX as u64 { c_int::MAX } else { millis as c_int }
+    c_int::try_from(millis).unwrap_or(c_int::MAX)
 }
 
 /// `poll` of `fds` for up to `timeout` (a length of time; no limit for `None`): how many
@@ -259,14 +260,15 @@ mod kq {
 
     // sys/event.h, macOS arm64 (`#pragma pack(4)`): 32 bytes, aligned 4.
     const _: () = {
+        use core::mem::{align_of, size_of};
         assert!(size_of::<Kevent>() == 32);
         assert!(align_of::<Kevent>() == 4);
-        assert!(core::mem::offset_of!(Kevent, ident) == 0);
-        assert!(core::mem::offset_of!(Kevent, filter) == 8);
-        assert!(core::mem::offset_of!(Kevent, flags) == 10);
-        assert!(core::mem::offset_of!(Kevent, fflags) == 12);
-        assert!(core::mem::offset_of!(Kevent, data) == 16);
-        assert!(core::mem::offset_of!(Kevent, udata) == 24);
+        assert!(abi_offset!(Kevent, ident) == 0);
+        assert!(abi_offset!(Kevent, filter) == 8);
+        assert!(abi_offset!(Kevent, flags) == 10);
+        assert!(abi_offset!(Kevent, fflags) == 12);
+        assert!(abi_offset!(Kevent, data) == 16);
+        assert!(abi_offset!(Kevent, udata) == 24);
     };
 
     /// `kqueue`: a new event queue (closed on exec by the system). replaces libc::kqueue.
@@ -288,7 +290,7 @@ mod kq {
     #[blaze::nopanic]
     pub fn kevent(kq: Fd, changes: &[Kevent], events: &mut [Kevent], timeout: Option<Timespec>) -> Result<usize, Errno> {
         let (changed, room) = (c_count(changes.len())?, c_count(events.len())?);
-        let timeout = timeout.as_ref().map_or(core::ptr::null(), |it| core::ptr::from_ref(it).cast::<c_void>());
+        let timeout = timeout.as_ref().map_or(core::ptr::null(), |it| (it as *const Timespec).cast::<c_void>());
         // SAFETY: `changes` is `changed` live `struct kevent`s the call reads and `events`
         // `room` it writes (the layout asserted above); the timespec, when given, is a live
         // `struct timespec` (two 64-bit integers, as `Timespec`); nothing is kept after the call.
@@ -322,7 +324,7 @@ mod kq {
         timeout: Option<Timespec>,
     ) -> Result<&'a mut [Kevent], Errno> {
         let (changed, room) = (c_count(changes.len())?, c_count(events.len())?);
-        let timeout = timeout.as_ref().map_or(core::ptr::null(), |it| core::ptr::from_ref(it).cast::<c_void>());
+        let timeout = timeout.as_ref().map_or(core::ptr::null(), |it| (it as *const Timespec).cast::<c_void>());
         // SAFETY: the checked counts match disjoint input and output slices.
         // MaybeUninit preserves Kevent layout and the kernel only writes the
         // output. The optional timespec stays live and no buffer is retained.

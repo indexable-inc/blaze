@@ -59,9 +59,9 @@ impl fmt::Display for MemError {
     }
 }
 
-impl core::error::Error for MemError {
+impl std::error::Error for MemError {
     // dyn: std's `Error::source`, on an error path.
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             MemError::Reserve { os, .. }
             | MemError::Commit { os, .. }
@@ -115,16 +115,37 @@ impl SettingText {
     }
 }
 
+/// Visit valid text and its following invalid sequence without allocating.
+/// A truncated final sequence is one invalid chunk, as in lossy UTF-8 decoding.
+pub(crate) fn write_utf8_chunks(
+    mut bytes: &[u8],
+    mut write_chunk: impl FnMut(&str, &[u8]) -> fmt::Result,
+) -> fmt::Result {
+    while !bytes.is_empty() {
+        match core::str::from_utf8(bytes) {
+            Ok(text) => return write_chunk(text, &[]),
+            Err(error) => {
+                let (valid, rest) = bytes.split_at(error.valid_up_to());
+                let (invalid, tail) = rest.split_at(error.error_len().unwrap_or(rest.len()));
+                write_chunk(core::str::from_utf8(valid).map_err(|_| fmt::Error)?, invalid)?;
+                bytes = tail;
+            }
+        }
+    }
+    Ok(())
+}
+
 impl fmt::Display for SettingText {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kept = self.len.min(SettingText::KEPT);
         f.write_str("\"")?;
-        for chunk in self.bytes.get(..kept).ok_or(fmt::Error)?.utf8_chunks() {
-            write!(f, "{}", chunk.valid().escape_debug())?;
-            for byte in chunk.invalid() {
+        write_utf8_chunks(self.bytes.get(..kept).ok_or(fmt::Error)?, |text, invalid| {
+            write!(f, "{}", text.escape_debug())?;
+            for byte in invalid {
                 write!(f, "\\x{byte:02x}")?;
             }
-        }
+            Ok(())
+        })?;
         if self.len > SettingText::KEPT {
             f.write_str("…")?;
         }
@@ -346,7 +367,7 @@ impl fmt::Display for OsError {
     }
 }
 
-impl core::error::Error for OsError {}
+impl std::error::Error for OsError {}
 
 /// What to do about a refused hugetlb step.
 #[cfg(unix)]

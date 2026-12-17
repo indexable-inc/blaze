@@ -50,7 +50,7 @@ unsafe fn ask<T: Copy>(fd: Fd, request: c_ulong, zero: T) -> Result<T, Errno> {
     let mut value = zero;
     // SAFETY: the caller pairs this synchronous _IOR with its all-bits-valid
     // output type. The exclusive local is aligned and lives through the call.
-    unsafe { crate::posix::io::ioctl(fd, request, (&raw mut value).cast()) }?;
+    unsafe { crate::posix::io::ioctl(fd, request, core::ptr::addr_of_mut!(value).cast()) }?;
     Ok(value)
 }
 

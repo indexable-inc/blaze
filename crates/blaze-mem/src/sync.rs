@@ -11,6 +11,47 @@ pub(crate) use blaze_check::sync::atomic;
 
 use blaze_own::spin::{OnceCell, OnceCellError, OnceCellOpts, SPIN_ROUNDS, Stuck, Yield};
 
+/// Roll back a pending allocator operation on error or unwind. Stage 0 lacks
+/// core's DropGuard. Our tokens are Copy, so disarming never needs unsafe moves.
+#[must_use]
+pub(crate) struct DropGuard<T: Copy, F: FnOnce(T)> {
+    token: T,
+    rollback: Option<F>,
+}
+
+impl<T: Copy, F: FnOnce(T)> DropGuard<T, F> {
+    pub(crate) fn new(token: T, rollback: F) -> Self {
+        Self { token, rollback: Some(rollback) }
+    }
+
+    pub(crate) fn dismiss(mut self) -> T {
+        self.rollback = None;
+        self.token
+    }
+}
+
+impl<T: Copy, F: FnOnce(T)> core::ops::Deref for DropGuard<T, F> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.token
+    }
+}
+
+impl<T: Copy, F: FnOnce(T)> core::ops::DerefMut for DropGuard<T, F> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.token
+    }
+}
+
+impl<T: Copy, F: FnOnce(T)> Drop for DropGuard<T, F> {
+    fn drop(&mut self) {
+        if let Some(rollback) = self.rollback.take() {
+            rollback(self.token);
+        }
+    }
+}
+
 /// How a spinning wait of this crate gives its thread up: blaze-sys's `sched_yield` on Unix
 /// (rule 75: the system call is blaze-sys's, named here once), the model checker's schedule
 /// point under `cfg(blaze_check)`, and nothing where there is no scheduler to ask (Windows until

@@ -17,7 +17,7 @@ use core::{
     fmt,
     marker::PhantomData,
     mem, slice,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use crate::{MemError, Region, Tag, error::fail};
@@ -30,7 +30,7 @@ struct Padded<T>(T);
 pub struct AppendVec<T> {
     region: Region,
     /// Elements published: every one below it is written and never written again.
-    len: Padded<AtomicUsize>,
+    len: Padded<AtomicU32>,
     /// Set while an append runs, so a second writer at once stops instead of racing.
     writing: Padded<AtomicBool>,
     max: usize,
@@ -73,7 +73,7 @@ impl<T> AppendVec<T> {
     fn over(region: Region, max: usize) -> Result<AppendVec<T>, MemError> {
         Ok(AppendVec {
             region,
-            len: Padded(AtomicUsize::new(0)),
+            len: Padded(AtomicU32::new(0)),
             writing: Padded(AtomicBool::new(false)),
             max,
             _owns: PhantomData,
@@ -91,7 +91,7 @@ impl<T> AppendVec<T> {
     /// Elements published.
     #[inline]
     pub fn len(&self) -> u32 {
-        self.len.0.load(Ordering::Acquire) as u32
+        self.len.0.load(Ordering::Acquire)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -155,7 +155,7 @@ impl<T> AppendVec<T> {
     /// The published elements.
     #[inline]
     pub fn as_slice(&self) -> &[T] {
-        let len = self.len.0.load(Ordering::Acquire);
+        let len = self.len() as usize;
         // SAFETY: the first `len` slots were written before the release store of `len` this
         // load synchronized with, are never written again through `&self`, and stay committed
         // for the column's life. Region bounds the reservation by isize::MAX and supplies
@@ -175,7 +175,7 @@ impl<T> AppendVec<T> {
 
     /// The elements, to change in place: `&mut self` says no reader is left.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        let len = *self.len.0.get_mut();
+        let len = *self.len.0.get_mut() as usize;
         // SAFETY: as for `as_slice`, and `&mut self` makes the borrow unique.
         unsafe { slice::from_raw_parts_mut(self.region.base().as_ptr().cast::<T>(), len) }
     }
@@ -188,12 +188,13 @@ pub struct Writer<'a, T> {
 }
 
 impl<T> Writer<'_, T> {
-    /// Room for `count` more values past the published length, committed: its start.
-    fn room(&self, count: usize) -> Result<usize, MemError> {
+    /// Room for `count` more values past the published length, committed: its start and end.
+    fn room(&self, count: usize) -> Result<(u32, u32), MemError> {
         let column = self.column;
         // Only the writer changes `len`, and the flag's acquire ordered this after the last
         // writer's store.
-        let len = column.len.0.load(Ordering::Relaxed);
+        let start = column.len.0.load(Ordering::Relaxed);
+        let len = start as usize;
         let end = len.checked_add(count).filter(|&end| end <= column.max).ok_or_else(|| {
             MemError::Exhausted {
                 tag: column.tag(),
@@ -201,8 +202,13 @@ impl<T> Writer<'_, T> {
                 wanted: len.saturating_add(count).saturating_mul(AppendVec::<T>::SIZE),
             }
         })?;
+        let published = u32::try_from(end).map_err(|_| MemError::TooLarge {
+            tag: column.tag(),
+            what: "a column's length",
+            wanted: end,
+        })?;
         column.region.ensure(end * AppendVec::<T>::SIZE)?;
-        Ok(len)
+        Ok((start, published))
     }
 
     /// Slot `index` of a room [`Writer::room`] gave.
@@ -211,12 +217,13 @@ impl<T> Writer<'_, T> {
     /// `room` gave, and `room` bounds `end <= max`, so `index <= max`; `max * SIZE` was checked
     /// not to overflow (`AppendVec::bytes`), so `index * SIZE` does not wrap, and `Region::at`
     /// holds it inside the reservation.
-    fn slot(&self, index: usize) -> *mut T {
+    fn slot(&self, index: u32) -> *mut T {
+        let index = index as usize;
         debug_assert!(index <= self.column.max);
         self.column.region.at(index * AppendVec::<T>::SIZE).cast::<T>().as_ptr()
     }
 
-    fn publish(&self, len: usize) {
+    fn publish(&self, len: u32) {
         // Release: the values' bytes are seen by a reader that sees the length.
         self.column.len.0.store(len, Ordering::Release);
     }
@@ -224,13 +231,13 @@ impl<T> Writer<'_, T> {
     /// Appends `value` and returns its index, readable by every thread from now on.
     #[inline]
     pub fn try_append(&mut self, value: T) -> Result<u32, MemError> {
-        let len = self.room(1)?;
+        let (len, end) = self.room(1)?;
         // SAFETY: the slot is committed (`room`), aligned (a page-aligned base plus a multiple
         // of `size_of::<T>()`), past the published length so no reader reaches it, and written
         // by this writer alone (the column's flag).
         unsafe { self.slot(len).write(value) };
-        self.publish(len + 1);
-        Ok(len as u32)
+        self.publish(end);
+        Ok(len)
     }
 
     /// Appends `value` and returns its index; stops when the reservation is used up or memory
@@ -249,13 +256,13 @@ impl<T> Writer<'_, T> {
     where
         T: Copy,
     {
-        let len = self.room(values.len())?;
+        let (len, end) = self.room(values.len())?;
         // SAFETY: `[len, len + values.len())` is committed (`room`), aligned, past the published
         // length and this writer's alone, so it overlaps neither `values` (a live borrow, so not
         // unpublished room) nor anything a reader reaches.
         unsafe { core::ptr::copy_nonoverlapping(values.as_ptr(), self.slot(len), values.len()) };
-        self.publish(len + values.len());
-        Ok(len as u32)
+        self.publish(end);
+        Ok(len)
     }
 
     /// As [`Writer::try_extend_from_slice`]; stops when the reservation is used up or memory
@@ -278,9 +285,9 @@ impl<T> Writer<'_, T> {
         count: usize,
         mut make: impl FnMut(usize) -> T,
     ) -> Result<u32, MemError> {
-        let len = self.room(count)?;
+        let (len, end) = self.room(count)?;
         let first = self.slot(len);
-        let mut initialized = mem::DropGuard::new(0usize, |n| {
+        let mut initialized = crate::sync::DropGuard::new(0usize, |n| {
             // SAFETY: only this writer can reach these unpublished, initialized slots.
             unsafe { core::ptr::slice_from_raw_parts_mut(first, n).drop_in_place() };
         });
@@ -289,9 +296,9 @@ impl<T> Writer<'_, T> {
             unsafe { first.add(at).write(make(at)) };
             *initialized += 1;
         }
-        mem::DropGuard::dismiss(initialized);
-        self.publish(len + count);
-        Ok(len as u32)
+        crate::sync::DropGuard::dismiss(initialized);
+        self.publish(end);
+        Ok(len)
     }
 
     /// As [`Writer::try_extend_with`]; stops when the reservation is used up or memory cannot

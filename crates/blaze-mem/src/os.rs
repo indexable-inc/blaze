@@ -298,13 +298,23 @@ pub(crate) fn host_memory_here(huge_pages: crate::host::HugeChoice) -> crate::Ho
     }
 }
 
+/// Validate procfs and sysfs path literals in their constant initializers.
+#[cfg(target_os = "linux")]
+pub(crate) const fn setting_path(bytes: &'static [u8]) -> &'static core::ffi::CStr {
+    match core::ffi::CStr::from_bytes_with_nul(bytes) {
+        Ok(path) => path,
+        Err(_) => panic!("kernel setting path must have one trailing NUL"),
+    }
+}
+
 /// `vm.overcommit_memory`, read here; [`Overcommit::Unread`](crate::host::Overcommit::Unread)
 /// when the file cannot be read or parsed.
 // to remove: callers pass HostMemory (bstd move).
 #[cfg(target_os = "linux")]
 fn overcommit_here() -> crate::host::Overcommit {
+    const PATH: &core::ffi::CStr = setting_path(b"/proc/sys/vm/overcommit_memory\0");
     let mut buffer = [0u8; SETTING_BYTES];
-    read_setting(c"/proc/sys/vm/overcommit_memory", &mut buffer)
+    read_setting(PATH, &mut buffer)
         .and_then(crate::host::Overcommit::parse)
         .unwrap_or(crate::host::Overcommit::Unread)
 }
@@ -346,8 +356,9 @@ fn overcommit_here() -> crate::host::Overcommit {
 // to remove: callers pass HostMemory (bstd move).
 #[cfg(target_os = "linux")]
 fn thp_here() -> crate::host::ThpSetting {
+    const PATH: &core::ffi::CStr = setting_path(b"/sys/kernel/mm/transparent_hugepage/enabled\0");
     let mut buffer = [0u8; SETTING_BYTES];
-    read_setting(c"/sys/kernel/mm/transparent_hugepage/enabled", &mut buffer)
+    read_setting(PATH, &mut buffer)
         .and_then(crate::host::ThpSetting::parse)
         .unwrap_or(crate::host::ThpSetting::Missing)
 }
@@ -662,7 +673,8 @@ pub(crate) unsafe fn commit(_ptr: NonNull<u8>, _bytes: usize) -> OsResult<()> {
 
 /// The sysfs file of the 2 MiB hugetlb pool's size.
 #[cfg(target_os = "linux")]
-const POOL: &core::ffi::CStr = c"/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages";
+const POOL: &core::ffi::CStr =
+    setting_path(b"/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages\0");
 
 /// Whether Linux makes transparent huge pages for a region advised `MADV_HUGEPAGE`: the
 /// setting is `always` or `madvise`, not `never`, and the kernel has them at all.
@@ -1345,7 +1357,10 @@ impl core::fmt::Display for SystemRelease {
         let (sysname, release) = (name.sysname.iter().copied(), name.release.iter().copied());
         // `c_char` is a byte: each is shown as the byte it is.
         #[cfg(target_os = "macos")]
-        let (sysname, release) = (name.sysname.iter().map(|&c| c as u8), name.release.iter().map(|&c| c as u8));
+        let (sysname, release) = (
+            name.sysname.iter().flat_map(|c| c.to_ne_bytes()),
+            name.release.iter().flat_map(|c| c.to_ne_bytes()),
+        );
         nul_ended(f, sysname)?;
         f.write_str(" ")?;
         nul_ended(f, release)
@@ -1362,13 +1377,13 @@ fn nul_ended(f: &mut core::fmt::Formatter<'_>, field: impl Iterator<Item = u8>) 
         *slot = byte;
         len += 1;
     }
-    for chunk in bytes.get(..len).ok_or(core::fmt::Error)?.utf8_chunks() {
-        f.write_str(chunk.valid())?;
-        if !chunk.invalid().is_empty() {
+    crate::error::write_utf8_chunks(bytes.get(..len).ok_or(core::fmt::Error)?, |text, invalid| {
+        f.write_str(text)?;
+        if !invalid.is_empty() {
             f.write_str("\u{FFFD}")?;
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

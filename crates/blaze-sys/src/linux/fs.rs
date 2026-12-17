@@ -1,5 +1,7 @@
 //! Files and names: what the file effects and the beneath-only opens use.
 
+use core::mem::{align_of, size_of};
+
 use super::{nr, raw};
 use crate::{Errno, Fd, Path, Timespec};
 
@@ -174,7 +176,7 @@ pub fn openat2(dir: Fd, path: Path<'_>, how: &OpenHow) -> Result<OwnedFd, Errno>
             nr::OPENAT2,
             arg(dir),
             path.as_ptr() as usize,
-            core::ptr::from_ref(how) as usize,
+            how as *const _ as usize,
             size_of::<OpenHow>(),
         )
     })
@@ -349,9 +351,9 @@ pub fn copy_file_range(from: Fd, from_at: u64, to: Fd, to_at: u64, len: u64) -> 
         raw::syscall6(
             nr::COPY_FILE_RANGE,
             arg(from),
-            core::ptr::from_mut(&mut from_at) as usize,
+            core::ptr::addr_of_mut!(from_at) as usize,
             arg(to),
-            core::ptr::from_mut(&mut to_at) as usize,
+            core::ptr::addr_of_mut!(to_at) as usize,
             len as usize,
             0,
         )
@@ -490,7 +492,8 @@ mod unlink_bits_tests {
 
 /// `MAX_HANDLE_SZ` (linux/fcntl.h): the most bytes a file handle has.
 /// replaces libc::MAX_HANDLE_SZ (a usize here)
-pub const MAX_HANDLE_SZ: usize = 128;
+pub const MAX_HANDLE_SZ: usize = HANDLE_CAPACITY as usize;
+const HANDLE_CAPACITY: u32 = 128;
 
 /// `struct file_handle` (linux/fcntl.h) with room for the largest handle (136 bytes): a file
 /// named by its file system's own key, which outlives every name and descriptor of it. What
@@ -511,15 +514,15 @@ pub struct FileHandle {
 const _: () = {
     assert!(size_of::<FileHandle>() == 8 + MAX_HANDLE_SZ);
     assert!(align_of::<FileHandle>() == 4);
-    assert!(core::mem::offset_of!(FileHandle, handle_bytes) == 0);
-    assert!(core::mem::offset_of!(FileHandle, handle_type) == 4);
-    assert!(core::mem::offset_of!(FileHandle, f_handle) == 8);
+    assert!(abi_offset!(FileHandle, handle_bytes) == 0);
+    assert!(abi_offset!(FileHandle, handle_type) == 4);
+    assert!(abi_offset!(FileHandle, f_handle) == 8);
 };
 
 impl FileHandle {
     /// No handle, with room for the largest: what [`name_to_handle_at`] fills.
     pub const EMPTY: FileHandle =
-        FileHandle { handle_bytes: MAX_HANDLE_SZ as u32, handle_type: 0, f_handle: [0; MAX_HANDLE_SZ] };
+        FileHandle { handle_bytes: HANDLE_CAPACITY, handle_type: 0, f_handle: [0; MAX_HANDLE_SZ] };
 
     /// The handle of kind `handle_type` whose bytes are `bytes` (an event's, a record's).
     /// [`Errno::Overflow`] for more than [`MAX_HANDLE_SZ`] bytes.
@@ -533,8 +536,7 @@ impl FileHandle {
             *dst = src;
             i = i.wrapping_add(1);
         }
-        // At most MAX_HANDLE_SZ (checked above): the cut keeps it.
-        handle.handle_bytes = bytes.len() as u32;
+        handle.handle_bytes = u32::try_from(bytes.len()).map_err(|_| Errno::Overflow)?;
         Ok(handle)
     }
 
@@ -573,8 +575,8 @@ pub fn name_to_handle_at(dir: Fd, path: Path<'_>, flags: AtFlags) -> Result<(Fil
             nr::NAME_TO_HANDLE_AT,
             arg(dir),
             path.as_ptr() as usize,
-            core::ptr::from_mut(&mut handle) as usize,
-            core::ptr::from_mut(&mut mount_id) as usize,
+            core::ptr::addr_of_mut!(handle) as usize,
+            core::ptr::addr_of_mut!(mount_id) as usize,
             flags.bits() as usize,
         )
     })?;
@@ -597,7 +599,7 @@ pub fn open_by_handle_at(mount: Fd, handle: &FileHandle, flags: OpenFlags) -> Re
     // SAFETY: the checked count fits the initialized array after the C header.
     // The kernel only reads the handle during the call and returns a fresh fd.
     owned(unsafe {
-        raw::syscall3(nr::OPEN_BY_HANDLE_AT, arg(mount), core::ptr::from_ref(handle) as usize, flags.bits() as usize)
+        raw::syscall3(nr::OPEN_BY_HANDLE_AT, arg(mount), handle as *const _ as usize, flags.bits() as usize)
     })
 }
 
@@ -782,11 +784,11 @@ pub struct Statx {
 // 0xa8..0xb4 after `stx_subvol` at 0xa0.
 const _: () = {
     assert!(size_of::<Statx>() == 256);
-    assert!(core::mem::offset_of!(Statx, mnt_id) == 0x90);
-    assert!(core::mem::offset_of!(Statx, subvol) == 0xa0);
-    assert!(core::mem::offset_of!(Statx, atomic_write_unit_min) == 0xa8);
-    assert!(core::mem::offset_of!(Statx, atomic_write_unit_max) == 0xac);
-    assert!(core::mem::offset_of!(Statx, atomic_write_segments_max) == 0xb0);
+    assert!(abi_offset!(Statx, mnt_id) == 0x90);
+    assert!(abi_offset!(Statx, subvol) == 0xa0);
+    assert!(abi_offset!(Statx, atomic_write_unit_min) == 0xa8);
+    assert!(abi_offset!(Statx, atomic_write_unit_max) == 0xac);
+    assert!(abi_offset!(Statx, atomic_write_segments_max) == 0xb0);
 };
 
 impl StatxTime {
@@ -865,7 +867,7 @@ pub fn statx(dir: Fd, path: Path<'_>, flags: AtFlags, mask: StatxMask) -> Result
             path.as_ptr() as usize,
             flags.bits() as usize,
             mask.bits() as usize,
-            core::ptr::from_mut(&mut stat) as usize,
+            core::ptr::addr_of_mut!(stat) as usize,
         )
     })?;
     Ok(stat)
@@ -923,7 +925,7 @@ impl<'a> Iterator for Entries<'a> {
     /// writes whole records, so that is the end of the buffer.
     fn next(&mut self) -> Option<Entry<'a>> {
         let ino = u64::from_ne_bytes(super::take::<8>(self.left, 0)?);
-        let reclen = u16::from_ne_bytes(super::take::<2>(self.left, 16)?) as usize;
+        let reclen = usize::from(u16::from_ne_bytes(super::take::<2>(self.left, 16)?));
         let kind = match *self.left.get(18)? {
             0 => EntryKind::Unknown,
             4 => EntryKind::Dir,
@@ -996,7 +998,7 @@ pub fn is_terminal(fd: Fd) -> bool {
 pub fn window_size(fd: Fd) -> Result<crate::WindowSize, Errno> {
     let mut size = crate::types::Winsize::default();
     // SAFETY: TIOCGWINSZ writes one `struct winsize` into the one given.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), TIOCGWINSZ, core::ptr::from_mut(&mut size) as usize) })?;
+    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), TIOCGWINSZ, core::ptr::addr_of_mut!(size) as usize) })?;
     Ok(crate::WindowSize { cols: size.cols, rows: size.rows })
 }
 
@@ -1039,7 +1041,7 @@ impl CloneRange {
 pub fn ficlonerange(to: Fd, range: &CloneRange) -> Result<(), Errno> {
     // SAFETY: `range` is a live `file_clone_range` the kernel reads and does not keep.
     raw::check(unsafe {
-        raw::syscall3(nr::IOCTL, arg(to), FICLONERANGE, core::ptr::from_ref(range) as usize)
+        raw::syscall3(nr::IOCTL, arg(to), FICLONERANGE, range as *const _ as usize)
     })
     .map(|_| ())
 }
@@ -1291,7 +1293,7 @@ pub fn fstatfs(fd: Fd) -> Result<Statfs, Errno> {
     let mut stat = Statfs::ZERO;
     // SAFETY: `stat` is a live `struct statfs` (integers only, any bytes valid) the kernel
     // writes and does not keep.
-    raw::check(unsafe { raw::syscall2(nr::FSTATFS, arg(fd), core::ptr::from_mut(&mut stat) as usize) })?;
+    raw::check(unsafe { raw::syscall2(nr::FSTATFS, arg(fd), core::ptr::addr_of_mut!(stat) as usize) })?;
     Ok(stat)
 }
 

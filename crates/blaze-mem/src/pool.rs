@@ -33,12 +33,13 @@ use crate::{
     MemError, Region, RegionVec, Tag,
     error::fail,
     stack::{LinkTable, Stack},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{abort, atomic::{AtomicU32, Ordering}},
     tag,
 };
 
+const BATCH_SLOTS: u32 = 64;
 /// Objects moved between a cache and the pool at once.
-pub const BATCH: usize = 64;
+pub const BATCH: usize = BATCH_SLOTS as usize;
 
 const CACHE: usize = 2 * BATCH;
 
@@ -97,21 +98,21 @@ impl<T> Pool<T> {
 
     /// Slots carved (and committed) at once: a batch, or as many as fit in 2 MiB when slots
     /// are large, so a pool of big slots commits no more than its first few objects need.
-    const CARVE: u32 = {
+    const CARVE: usize = {
         let fit = (2 << 20) / Self::SIZE;
         if fit < 1 {
             1
         } else if fit > BATCH {
-            BATCH as u32
+            BATCH
         } else {
-            fit as u32
+            fit
         }
     };
 
     /// A pool of at most `max` objects for `tag`, reserving their room and committing none.
     pub fn new(max: u32, tag: Tag) -> Result<Pool<T>, MemError> {
         let max = max.min(crate::stack::NONE - 1);
-        let max_batches = max / BATCH as u32 + SPARE_BATCHES;
+        let max_batches = max / BATCH_SLOTS + SPARE_BATCHES;
         let slot_bytes = (max as usize).checked_mul(Self::SIZE).ok_or(MemError::TooLarge {
             tag,
             what: "a pool's slot reservation",
@@ -174,11 +175,12 @@ impl<T> Pool<T> {
 
     /// Up to `BATCH` new slots, committed, their links made; their first index and count.
     fn carve(&self) -> Result<(u32, u32), MemError> {
+        let step = u32::try_from(Self::CARVE).unwrap_or_else(|_| abort());
         // SAFETY: this cursor uniquely dispenses slots in these two reservations.
         // Pool::new checked their capacities and CARVE and SIZE are positive.
         let (start, end) = unsafe {
             carve_committed(
-                &self.carved.0, Self::CARVE, self.max, &self.slots, Self::SIZE, &self.slot_links,
+                &self.carved.0, step, self.max, &self.slots, Self::SIZE, &self.slot_links,
             )
         }?;
         tag::allocated(self.tag, (end - start) as usize * Self::SIZE);
@@ -240,18 +242,24 @@ impl<'p, T> Cache<'p, T> {
         self.len
     }
 
-    /// Places `value` in a slot of the pool.
+    // A corrupt free list must stop before it can hand out an already owned slot.
     #[inline]
-    pub fn try_alloc(&mut self, value: T) -> Result<Pooled<'p, T>, MemError> {
+    fn take_slot(&mut self) -> Result<u32, MemError> {
         if self.len == 0 {
             self.refill()?;
         }
-        self.len -= 1;
-        let index = self.items[self.len];
+        self.len = self.len.checked_sub(1).unwrap_or_else(|| abort());
+        Ok(*self.items.get(self.len).unwrap_or_else(|| abort()))
+    }
+
+    /// Places `value` in a slot of the pool.
+    #[inline]
+    pub fn try_alloc(&mut self, value: T) -> Result<Pooled<'p, T>, MemError> {
+        let index = self.take_slot()?;
         let ptr = self.pool.slot(index);
         // SAFETY: a free slot is committed, aligned for `T`, holds no value and is held by
         // this cache alone; the `Pooled` made here becomes its one owner.
-        unsafe { ptr.write(value) };
+        unsafe { ptr.as_ptr().write(value) };
         Ok(Pooled { pool: self.pool, index, ptr })
     }
 
@@ -273,7 +281,7 @@ impl<'p, T> Cache<'p, T> {
         // SAFETY: `assert!` above proved `pooled` belongs to `self.pool`; the slot holds the
         // value `pooled` owned, read out once; `pooled` is forgotten, so it neither drops the
         // value nor returns the slot.
-        let value = unsafe { pooled.ptr.read() };
+        let value = unsafe { pooled.ptr.as_ptr().read() };
         self.keep(pooled.index);
         value
     }
@@ -289,7 +297,7 @@ impl<'p, T> Cache<'p, T> {
         if self.len == CACHE {
             self.spill();
         }
-        self.items[self.len] = index;
+        *self.items.get_mut(self.len).unwrap_or_else(|| abort()) = index;
         self.len += 1;
     }
 
@@ -300,15 +308,15 @@ impl<'p, T> Cache<'p, T> {
             // SAFETY: the batch was popped, so this cache holds it alone; its pusher wrote it
             // before the release push this pop synchronized with.
             let items = unsafe { pool.batch(batch).as_ref() }.items;
-            self.items[..BATCH].copy_from_slice(&items);
+            self.items.get_mut(..BATCH).unwrap_or_else(|| abort()).copy_from_slice(&items);
             self.len = BATCH;
             self.stash_descriptor(batch);
             return Ok(());
         }
-        while self.len < BATCH {
+        for slot in self.items.iter_mut().take(BATCH) {
             match pool.stray.pop(&pool.slot_links) {
                 Some(index) => {
-                    self.items[self.len] = index;
+                    *slot = index;
                     self.len += 1;
                 }
                 None => break,
@@ -330,10 +338,11 @@ impl<'p, T> Cache<'p, T> {
     fn stash_descriptor(&mut self, batch: u32) {
         if self.stashed == STASH {
             let pool = self.pool;
-            pool.empty.push_all(&self.stash[STASH - MOVE..], &pool.batch_links);
+            let tail = self.stash.get(STASH - MOVE..).unwrap_or_else(|| abort());
+            pool.empty.push_all(tail, &pool.batch_links);
             self.stashed = STASH - MOVE;
         }
-        self.stash[self.stashed] = batch;
+        *self.stash.get_mut(self.stashed).unwrap_or_else(|| abort()) = batch;
         self.stashed += 1;
     }
 
@@ -342,35 +351,38 @@ impl<'p, T> Cache<'p, T> {
     fn take_descriptor(&mut self) -> Result<u32, MemError> {
         if self.stashed == 0 {
             let pool = self.pool;
-            self.stashed = pool.empty.pop_some(&pool.batch_links, &mut self.stash[..MOVE]);
+            let first = self.stash.get_mut(..MOVE).unwrap_or_else(|| abort());
+            self.stashed = pool.empty.pop_some(&pool.batch_links, first);
             if self.stashed == 0 {
                 return pool.new_descriptor();
             }
         }
         self.stashed -= 1;
-        Ok(self.stash[self.stashed])
+        Ok(*self.stash.get(self.stashed).unwrap_or_else(|| abort()))
     }
 
     #[cold]
     fn spill(&mut self) {
         let pool = self.pool;
-        match self.take_descriptor() {
+        let descriptor = self.take_descriptor();
+        let start = self.len.checked_sub(BATCH).unwrap_or_else(|| abort());
+        let slots = self.items.get(start..self.len).unwrap_or_else(|| abort());
+        match descriptor {
             Ok(batch) => {
-                let mut items = [0; BATCH];
-                items.copy_from_slice(&self.items[self.len - BATCH..self.len]);
+                let items = slots.try_into().unwrap_or_else(|_| abort());
                 // SAFETY: the descriptor is this cache's alone (popped or carved), committed
                 // and aligned; the push below publishes it with a release store.
-                unsafe { pool.batch(batch).write(Batch { items }) };
+                unsafe { pool.batch(batch).as_ptr().write(Batch { items }) };
                 pool.full.push(batch, &pool.batch_links);
             }
             // Every descriptor is in use: the slots still go back, one at a time.
             Err(_) => {
-                for &index in &self.items[self.len - BATCH..self.len] {
+                for &index in slots {
                     pool.give_one(index);
                 }
             }
         }
-        self.len -= BATCH;
+        self.len = start;
     }
 }
 
@@ -379,11 +391,12 @@ impl<T> Drop for Cache<'_, T> {
         while self.len >= BATCH {
             self.spill();
         }
-        for &index in &self.items[..self.len] {
+        for &index in self.items.iter().take(self.len) {
             self.pool.give_one(index);
         }
         self.len = 0;
-        self.pool.empty.push_all(&self.stash[..self.stashed], &self.pool.batch_links);
+        let stash = self.stash.get(..self.stashed).unwrap_or_else(|| abort());
+        self.pool.empty.push_all(stash, &self.pool.batch_links);
         self.stashed = 0;
     }
 }
@@ -430,14 +443,15 @@ impl<'p, T> Pooled<'p, T> {
             offset % Pool::<T>::SIZE == 0 && index < pool.max as usize,
             "a pointer into another pool"
         );
-        Pooled { pool, index: index as u32, ptr }
+        let index = u32::try_from(index).unwrap_or_else(|_| abort());
+        Pooled { pool, index, ptr }
     }
 
     /// Takes the value out; the slot goes back to the pool.
     pub fn into_inner(self) -> T {
         let this = mem::ManuallyDrop::new(self);
         // SAFETY: the slot holds the value this owned, read out once; `this` is forgotten.
-        let value = unsafe { this.ptr.read() };
+        let value = unsafe { this.ptr.as_ptr().read() };
         this.pool.give_one(this.index);
         value
     }
@@ -463,7 +477,7 @@ impl<T> Drop for Pooled<'_, T> {
     fn drop(&mut self) {
         let _return_slot = ReturnToPool { pool: self.pool, index: self.index };
         // SAFETY: the slot holds this value, dropped once; the slot is returned after.
-        unsafe { self.ptr.drop_in_place() };
+        unsafe { self.ptr.as_ptr().drop_in_place() };
     }
 }
 
@@ -481,7 +495,7 @@ pub struct Counted<T> {
 }
 
 /// Owners past this abort, as `Arc` does: a count that wraps would free a value still held.
-const MAX_OWNERS: u32 = i32::MAX as u32;
+const MAX_OWNERS: u32 = u32::MAX >> 1;
 
 impl<'p, T> Cache<'p, Counted<T>> {
     /// Places `value` in a slot of the pool with one owner.
@@ -515,19 +529,15 @@ impl<'p, E: Clone, const N: usize> Cache<'p, Counted<[E; N]>> {
                 wanted: head.len(),
             });
         }
-        if self.len == 0 {
-            self.refill()?;
-        }
-        self.len -= 1;
-        let index = self.items[self.len];
+        let index = self.take_slot()?;
         let ptr = self.pool.slot(index);
         let slot = ptr.as_ptr();
         // SAFETY: the cache exclusively owns this committed, aligned Counted slot. Raw
         // projections do not read the uninitialized fields. The array covers N aligned
         // elements within that slot, non-null even for an empty array or ZST elements.
         let items = unsafe {
-            (&raw mut (*slot).owners).write(AtomicU32::new(1));
-            let array = (&raw mut (*slot).value).cast::<mem::MaybeUninit<E>>();
+            ptr::addr_of_mut!((*slot).owners).write(AtomicU32::new(1));
+            let array = ptr::addr_of_mut!((*slot).value).cast::<mem::MaybeUninit<E>>();
             core::slice::from_raw_parts_mut(array, N)
         };
         let mut written = Written { pool: self.pool, index, items, len: 0 };
@@ -566,7 +576,8 @@ struct Written<'p, E, T> {
 
 impl<E, T> Drop for Written<'_, E, T> {
     fn drop(&mut self) {
-        let items = self.items[..self.len].as_mut_ptr().cast::<E>();
+        let prefix = self.items.get_mut(..self.len).unwrap_or_else(|| abort());
+        let items = prefix.as_mut_ptr().cast::<E>();
         // SAFETY: len counts successfully initialized elements in this exclusive slice.
         // MaybeUninit<E> has E's size and alignment, also for a zero-length prefix.
         unsafe { ptr::slice_from_raw_parts_mut(items, self.len).drop_in_place() };
@@ -633,7 +644,7 @@ impl<'p, T> Shared<'p, T> {
             *this = cache.share(T::clone(this));
         }
         // Failure here means even a fresh slot has conflicting owners.
-        Shared::get_mut(this).unwrap_or_else(|| crate::sync::abort())
+        Shared::get_mut(this).unwrap_or_else(|| abort())
     }
 }
 
@@ -645,7 +656,7 @@ impl<T> Clone for Shared<'_, T> {
         if owners.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
             if n < MAX_OWNERS { Some(n + 1) } else { None }
         }).is_err() {
-            crate::sync::abort();
+            abort();
         }
         Shared { pool: self.pool, index: self.index, ptr: self.ptr }
     }
@@ -668,7 +679,7 @@ impl<T> Drop for Shared<'_, T> {
         // SAFETY: the count reached zero here, so this was the last owner, and the acquire half
         // ordered every other owner's reads before it: the value is dropped once, then the
         // slot returned.
-        unsafe { self.ptr.drop_in_place() };
+        unsafe { self.ptr.as_ptr().drop_in_place() };
     }
 }
 
@@ -745,14 +756,15 @@ impl<'p, T> Limbo<'p, T> {
         let grace = if self.len == 0 {
             grace
         } else {
-            grace.max(self.held[self.position(self.len - 1)].grace)
+            let last = self.held.get(self.position(self.len - 1)).unwrap_or_else(|| abort());
+            grace.max(last.grace)
         };
         let at = self.position(self.len);
         let entry = Retired { grace, index: pooled.index };
         if at == self.held.len() {
             self.held.push(entry);
         } else {
-            self.held[at] = entry;
+            *self.held.get_mut(at).unwrap_or_else(|| abort()) = entry;
         }
         self.len += 1;
     }
@@ -764,17 +776,20 @@ impl<'p, T> Limbo<'p, T> {
     }
 
     fn passed(&self, horizon: Horizon) -> usize {
-        let first = self.len.min(self.held.len() - self.head);
-        let count = self.held[self.head..self.head + first]
-            .partition_point(|entry| horizon.passed(entry.grace));
+        let held = self.held.as_slice();
+        let tail = held.get(self.head..).unwrap_or_else(|| abort());
+        let first = self.len.min(tail.len());
+        let live = tail.get(..first).unwrap_or_else(|| abort());
+        let count = live.partition_point(|entry| horizon.passed(entry.grace));
         if count < first {
             return count;
         }
-        first + self.held[..self.len - first].partition_point(|entry| horizon.passed(entry.grace))
+        let wrapped = held.get(..self.len - first).unwrap_or_else(|| abort());
+        first + wrapped.partition_point(|entry| horizon.passed(entry.grace))
     }
 
     fn pop_index(&mut self) -> u32 {
-        let index = self.held[self.head].index;
+        let index = self.held.get(self.head).unwrap_or_else(|| abort()).index;
         self.head = self.position(1);
         self.len -= 1;
         index
@@ -791,7 +806,7 @@ impl<'p, T> Limbo<'p, T> {
             // `Pooled` was forgotten), no reader can reach it once its grace has passed, and
             // `self.head` moved past it above so even if `T::drop` panics it is never dropped
             // twice; `_return_slot` returns the slot index on normal return and unwind alike.
-            unsafe { self.pool.slot(index).drop_in_place() };
+            unsafe { self.pool.slot(index).as_ptr().drop_in_place() };
         }
         passed
     }
@@ -806,8 +821,8 @@ impl<'p, T> Limbo<'p, T> {
     pub fn take_passed<const N: usize>(&mut self, horizon: Horizon) -> Passed<'p, T, N> {
         let passed = self.passed(horizon).min(N);
         let mut taken = Passed { pool: self.pool, indices: [0; N], len: 0, dropped: 0 };
-        for _ in 0..passed {
-            taken.indices[taken.len] = self.pop_index();
+        for slot in taken.indices.iter_mut().take(passed) {
+            *slot = self.pop_index();
             taken.len += 1;
         }
         taken
@@ -839,13 +854,13 @@ impl<T, const N: usize> Drop for Passed<'_, T, N> {
     fn drop(&mut self) {
         drain_on_drop(|| {
             while self.dropped < self.len {
-                let index = self.indices[self.dropped];
+                let index = *self.indices.get(self.dropped).unwrap_or_else(|| abort());
                 self.dropped += 1;
                 let _return_slot = ReturnToPool { pool: self.pool, index };
                 // SAFETY: the limbo handed the slot over with the value retired into it, past its
                 // grace (no reader can reach it), and moved its head past it, so only this drops it,
                 // once (`dropped` moved first).
-                unsafe { self.pool.slot(index).drop_in_place() };
+                unsafe { self.pool.slot(index).as_ptr().drop_in_place() };
             }
         });
     }
@@ -861,7 +876,7 @@ impl<T> Drop for Limbo<'_, T> {
                 let _return_slot = ReturnToPool { pool: self.pool, index };
                 // SAFETY: pop_index removed the sole owner before drop. Safe borrows ended
                 // before retirement; from_raw requires readers to finish before limbo teardown.
-                unsafe { self.pool.slot(index).drop_in_place() };
+                unsafe { self.pool.slot(index).as_ptr().drop_in_place() };
             }
         });
     }

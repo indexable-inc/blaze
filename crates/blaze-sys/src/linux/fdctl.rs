@@ -211,7 +211,7 @@ pub unsafe fn ioctl(fd: Fd, request: c_ulong, arg_ptr: *mut c_void) -> Result<c_
 pub fn fionbio(fd: Fd, on: bool) -> Result<(), Errno> {
     let mut on = c_int::from(on);
     // SAFETY: `FIONBIO` reads one `int`, a live local, and keeps no pointer to it.
-    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), FIONBIO as usize, (&raw mut on) as usize) }).map(|_| ())
+    raw::check(unsafe { raw::syscall3(nr::IOCTL, arg(fd), FIONBIO as usize, core::ptr::addr_of_mut!(on) as usize) }).map(|_| ())
 }
 
 // ---- preadv ----
@@ -321,7 +321,7 @@ pub enum MemfdExec {
 #[blaze::nopanic]
 pub fn probe_memfd_exec() -> Result<MemfdExec, Errno> {
     let flags = MemfdFlags::CLOSE_ON_EXEC.with(MemfdFlags::EXEC);
-    match memfd_create(Path::new(c"blaze-memfd-exec-probe"), flags) {
+    match memfd_create(Path::new(cstr!("blaze-memfd-exec-probe")), flags) {
         Ok(_fd) => Ok(MemfdExec::Supported),
         Err(Errno::Inval) => Ok(MemfdExec::LegacyKernel),
         Err(errno @ (Errno::Perm | Errno::Acces)) => Ok(MemfdExec::Denied(errno)),

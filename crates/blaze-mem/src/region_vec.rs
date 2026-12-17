@@ -148,10 +148,14 @@ impl<T> RegionVec<T> {
     #[inline]
     #[track_caller]
     pub fn push_id(&mut self, value: T) -> u32 {
-        if self.len >= u32::MAX as usize {
-            fail(&MemError::TooLarge { tag: self.tag(), what: "a u32 ID", wanted: self.len })
-        }
-        self.push(value) as u32
+        let index = match u32::try_from(self.len) {
+            Ok(index) if index < u32::MAX => index,
+            Ok(_) | Err(_) => {
+                fail(&MemError::TooLarge { tag: self.tag(), what: "a u32 ID", wanted: self.len })
+            }
+        };
+        self.push(value);
+        index
     }
 
     pub fn pop(&mut self) -> Option<T> {

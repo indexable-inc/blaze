@@ -8,7 +8,7 @@
 //! read past the end.
 
 use core::ffi::c_void;
-use core::mem::MaybeUninit;
+use core::mem::{MaybeUninit, align_of, size_of};
 
 use super::foundation::FILETIME;
 use super::io::{LPOVERLAPPED_COMPLETION_ROUTINE, OVERLAPPED, checked_count};
@@ -445,31 +445,29 @@ impl Default for WIN32_FIND_DATAW {
 // lay these out alike.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const _: () = {
-    use core::mem::offset_of;
-
     assert!(size_of::<BY_HANDLE_FILE_INFORMATION>() == 52);
     assert!(align_of::<BY_HANDLE_FILE_INFORMATION>() == 4);
-    assert!(offset_of!(BY_HANDLE_FILE_INFORMATION, dwFileAttributes) == 0);
-    assert!(offset_of!(BY_HANDLE_FILE_INFORMATION, ftCreationTime) == 4);
-    assert!(offset_of!(BY_HANDLE_FILE_INFORMATION, ftLastAccessTime) == 12);
-    assert!(offset_of!(BY_HANDLE_FILE_INFORMATION, ftLastWriteTime) == 20);
-    assert!(offset_of!(BY_HANDLE_FILE_INFORMATION, dwVolumeSerialNumber) == 28);
-    assert!(offset_of!(BY_HANDLE_FILE_INFORMATION, nFileSizeHigh) == 32);
-    assert!(offset_of!(BY_HANDLE_FILE_INFORMATION, nFileSizeLow) == 36);
-    assert!(offset_of!(BY_HANDLE_FILE_INFORMATION, nNumberOfLinks) == 40);
-    assert!(offset_of!(BY_HANDLE_FILE_INFORMATION, nFileIndexHigh) == 44);
-    assert!(offset_of!(BY_HANDLE_FILE_INFORMATION, nFileIndexLow) == 48);
+    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, dwFileAttributes) == 0);
+    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, ftCreationTime) == 4);
+    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, ftLastAccessTime) == 12);
+    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, ftLastWriteTime) == 20);
+    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, dwVolumeSerialNumber) == 28);
+    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, nFileSizeHigh) == 32);
+    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, nFileSizeLow) == 36);
+    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, nNumberOfLinks) == 40);
+    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, nFileIndexHigh) == 44);
+    assert!(abi_offset!(BY_HANDLE_FILE_INFORMATION, nFileIndexLow) == 48);
 
     assert!(size_of::<FILE_ATTRIBUTE_TAG_INFO>() == 8);
     assert!(align_of::<FILE_ATTRIBUTE_TAG_INFO>() == 4);
-    assert!(offset_of!(FILE_ATTRIBUTE_TAG_INFO, ReparseTag) == 4);
+    assert!(abi_offset!(FILE_ATTRIBUTE_TAG_INFO, ReparseTag) == 4);
 
     assert!(size_of::<FILE_BASIC_INFO>() == 40);
     assert!(align_of::<FILE_BASIC_INFO>() == 8);
-    assert!(offset_of!(FILE_BASIC_INFO, LastAccessTime) == 8);
-    assert!(offset_of!(FILE_BASIC_INFO, LastWriteTime) == 16);
-    assert!(offset_of!(FILE_BASIC_INFO, ChangeTime) == 24);
-    assert!(offset_of!(FILE_BASIC_INFO, FileAttributes) == 32);
+    assert!(abi_offset!(FILE_BASIC_INFO, LastAccessTime) == 8);
+    assert!(abi_offset!(FILE_BASIC_INFO, LastWriteTime) == 16);
+    assert!(abi_offset!(FILE_BASIC_INFO, ChangeTime) == 24);
+    assert!(abi_offset!(FILE_BASIC_INFO, FileAttributes) == 32);
 
     assert!(size_of::<FILE_END_OF_FILE_INFO>() == 8);
     assert!(align_of::<FILE_END_OF_FILE_INFO>() == 8);
@@ -479,38 +477,38 @@ const _: () = {
 
     assert!(size_of::<FILE_ID_BOTH_DIR_INFO>() == 112);
     assert!(align_of::<FILE_ID_BOTH_DIR_INFO>() == 8);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, FileIndex) == 4);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, CreationTime) == 8);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, LastWriteTime) == 24);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, ChangeTime) == 32);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, EndOfFile) == 40);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, AllocationSize) == 48);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, FileAttributes) == 56);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, FileNameLength) == 60);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, EaSize) == 64);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, ShortNameLength) == 68);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, ShortName) == 70);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, FileId) == 96);
-    assert!(offset_of!(FILE_ID_BOTH_DIR_INFO, FileName) == 104);
+    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, FileIndex) == 4);
+    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, CreationTime) == 8);
+    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, LastWriteTime) == 24);
+    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, ChangeTime) == 32);
+    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, EndOfFile) == 40);
+    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, AllocationSize) == 48);
+    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, FileAttributes) == 56);
+    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, FileNameLength) == 60);
+    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, EaSize) == 64);
+    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, ShortNameLength) == 68);
+    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, ShortName) == 70);
+    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, FileId) == 96);
+    assert!(abi_offset!(FILE_ID_BOTH_DIR_INFO, FileName) == 104);
 
     assert!(size_of::<FILE_ID_DESCRIPTOR_0>() == 16);
     assert!(align_of::<FILE_ID_DESCRIPTOR_0>() == 8);
     assert!(size_of::<FILE_ID_DESCRIPTOR>() == 24);
     assert!(align_of::<FILE_ID_DESCRIPTOR>() == 8);
-    assert!(offset_of!(FILE_ID_DESCRIPTOR, Type) == 4);
-    assert!(offset_of!(FILE_ID_DESCRIPTOR, Anonymous) == 8);
+    assert!(abi_offset!(FILE_ID_DESCRIPTOR, Type) == 4);
+    assert!(abi_offset!(FILE_ID_DESCRIPTOR, Anonymous) == 8);
 
     assert!(size_of::<FILE_ID_INFO>() == 24);
     assert!(align_of::<FILE_ID_INFO>() == 8);
-    assert!(offset_of!(FILE_ID_INFO, FileId) == 8);
+    assert!(abi_offset!(FILE_ID_INFO, FileId) == 8);
 
     assert!(size_of::<WIN32_FIND_DATAW>() == 592);
     assert!(align_of::<WIN32_FIND_DATAW>() == 4);
-    assert!(offset_of!(WIN32_FIND_DATAW, ftLastWriteTime) == 20);
-    assert!(offset_of!(WIN32_FIND_DATAW, nFileSizeHigh) == 28);
-    assert!(offset_of!(WIN32_FIND_DATAW, nFileSizeLow) == 32);
-    assert!(offset_of!(WIN32_FIND_DATAW, cFileName) == 44);
-    assert!(offset_of!(WIN32_FIND_DATAW, cAlternateFileName) == 564);
+    assert!(abi_offset!(WIN32_FIND_DATAW, ftLastWriteTime) == 20);
+    assert!(abi_offset!(WIN32_FIND_DATAW, nFileSizeHigh) == 28);
+    assert!(abi_offset!(WIN32_FIND_DATAW, nFileSizeLow) == 32);
+    assert!(abi_offset!(WIN32_FIND_DATAW, cFileName) == 44);
+    assert!(abi_offset!(WIN32_FIND_DATAW, cAlternateFileName) == 564);
 };
 
 // ---- Functions -------------------------------------------------------------------------------
@@ -731,13 +729,12 @@ pub struct FILE_NOTIFY_INFORMATION {
 }
 
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<FILE_DISPOSITION_INFO_EX>() == 4 && align_of::<FILE_DISPOSITION_INFO_EX>() == 4);
     assert!(size_of::<FILE_NOTIFY_INFORMATION>() == 16 && align_of::<FILE_NOTIFY_INFORMATION>() == 4);
-    assert!(offset_of!(FILE_NOTIFY_INFORMATION, NextEntryOffset) == 0);
-    assert!(offset_of!(FILE_NOTIFY_INFORMATION, Action) == 4);
-    assert!(offset_of!(FILE_NOTIFY_INFORMATION, FileNameLength) == 8);
-    assert!(offset_of!(FILE_NOTIFY_INFORMATION, FileName) == 12);
+    assert!(abi_offset!(FILE_NOTIFY_INFORMATION, NextEntryOffset) == 0);
+    assert!(abi_offset!(FILE_NOTIFY_INFORMATION, Action) == 4);
+    assert!(abi_offset!(FILE_NOTIFY_INFORMATION, FileNameLength) == 8);
+    assert!(abi_offset!(FILE_NOTIFY_INFORMATION, FileName) == 12);
 };
 
 // SAFETY: winbase.h pairs `FileDispositionInfoEx` with `FILE_DISPOSITION_INFO_EX` (one `u32`).
@@ -916,7 +913,7 @@ pub fn set_file_information<T: FileInformation>(file: Handle, info: &T) -> Resul
         SetFileInformationByHandle(
             file,
             T::CLASS,
-            core::ptr::from_ref(info).cast(),
+            (info as *const T).cast(),
             size,
         )
     }
@@ -981,7 +978,7 @@ fn change_lock(file: Handle, offset: u64, len: u64, lock: Option<LOCK_FILE_FLAGS
     let file = owned.handle();
     let event = private_event()?;
     let mut ov = private_operation(&event, offset);
-    let operation = &raw mut ov;
+    let operation = core::ptr::addr_of_mut!(ov);
     let (lo, hi) = split_u64(len);
     let result = match lock {
         // SAFETY: reserved is zero. The tagged private event suppresses IOCP
@@ -994,7 +991,7 @@ fn change_lock(file: Handle, offset: u64, len: u64, lock: Option<LOCK_FILE_FLAGS
     finish_lock(result.ok(), || {
         let mut bytes = 0;
         // SAFETY: wait on the exact operation submitted above before its stack frame ends.
-        unsafe { super::io::GetOverlappedResult(file, operation, &raw mut bytes, Bool::TRUE) }.ok()
+        unsafe { super::io::GetOverlappedResult(file, operation, core::ptr::addr_of_mut!(bytes), Bool::TRUE) }.ok()
     })
 }
 
@@ -1047,8 +1044,8 @@ fn synchronous_file(file: Handle) -> Result<super::OwnedHandle, WinError> {
     let status = unsafe {
         NtQueryInformationFile(
             owned.handle(),
-            &raw mut iosb,
-            core::ptr::from_mut(&mut mode).cast(),
+            core::ptr::addr_of_mut!(iosb),
+            core::ptr::addr_of_mut!(mode).cast(),
             4,
             FILE_MODE_INFORMATION,
         )
@@ -1069,7 +1066,10 @@ pub fn read_file_sync(file: Handle, dst: &mut [u8]) -> Result<usize, WinError> {
     let mut got = 0u32;
     // SAFETY: the checked synchronous duplicate cannot retain the writable prefix
     // of dst or the separate count output after this call with null OVERLAPPED.
-    unsafe { ReadFile(owned.handle(), dst.as_mut_ptr(), want, &raw mut got, core::ptr::null_mut()) }.ok()?;
+    unsafe {
+        ReadFile(owned.handle(), dst.as_mut_ptr(), want, core::ptr::addr_of_mut!(got), core::ptr::null_mut())
+    }
+    .ok()?;
     checked_count(got, want)
 }
 
@@ -1082,7 +1082,10 @@ pub fn write_file_sync(file: Handle, src: &[u8]) -> Result<usize, WinError> {
     let mut wrote = 0u32;
     // SAFETY: the checked synchronous duplicate cannot retain the readable prefix
     // of src or the separate count output after this call with null OVERLAPPED.
-    unsafe { WriteFile(owned.handle(), src.as_ptr(), want, &raw mut wrote, core::ptr::null_mut()) }.ok()?;
+    unsafe {
+        WriteFile(owned.handle(), src.as_ptr(), want, core::ptr::addr_of_mut!(wrote), core::ptr::null_mut())
+    }
+    .ok()?;
     checked_count(wrote, want)
 }
 
@@ -1151,7 +1154,7 @@ pub fn open_beneath(
     let oa = super::foundation::OBJECT_ATTRIBUTES {
         Length: obj_len,
         RootDirectory: dir,
-        ObjectName: &raw const name,
+        ObjectName: core::ptr::addr_of!(name),
         Attributes: super::foundation::OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
         SecurityDescriptor: core::ptr::null_mut(),
         SecurityQualityOfService: core::ptr::null_mut(),
@@ -1166,10 +1169,10 @@ pub fn open_beneath(
     // outputs and no optional allocation-size or EA buffers.
     let status = unsafe {
         NtCreateFile(
-            &raw mut out,
+            core::ptr::addr_of_mut!(out),
             access,
-            &raw const oa,
-            &raw mut iosb,
+            core::ptr::addr_of!(oa),
+            core::ptr::addr_of_mut!(iosb),
             core::ptr::null(),
             FILE_ATTRIBUTE_NORMAL,
             share,
@@ -1259,7 +1262,7 @@ impl<'a> PositionedIo<'a> {
     #[blaze::nopanic]
     fn transfer(&mut self, offset: u64, buffer: Transfer<'_>) -> Result<usize, WinError> {
         let mut operation = private_operation(&self.event, offset);
-        let operation = &raw mut operation;
+        let operation = core::ptr::addr_of_mut!(operation);
         let file = self.file.handle();
         let want;
         let call = match buffer {
@@ -1285,7 +1288,7 @@ impl<'a> PositionedIo<'a> {
         let mut done = 0u32;
         // SAFETY: this exact request succeeded or is pending. The file, exclusive
         // event, buffer and unmoved operation outlive the wait and done is writable.
-        unsafe { super::io::GetOverlappedResult(file, operation, &raw mut done, Bool::TRUE) }.ok()?;
+        unsafe { super::io::GetOverlappedResult(file, operation, core::ptr::addr_of_mut!(done), Bool::TRUE) }.ok()?;
         checked_count(done, want)
     }
 
@@ -1322,7 +1325,7 @@ pub fn flush_data_sync(file: Handle) -> Result<(), WinError> {
             FLUSH_FLAGS_FILE_DATA_SYNC_ONLY,
             core::ptr::null(),
             0,
-            &raw mut iosb,
+            core::ptr::addr_of_mut!(iosb),
         )
     };
     super::foundation::check_ntstatus(status)
@@ -1410,11 +1413,11 @@ pub fn duplicate_extents(
         super::io::DeviceIoControl(
             owned.handle(),
             super::io::FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-            core::ptr::from_ref(&req).cast(),
+            core::ptr::addr_of!(req).cast(),
             in_size,
             core::ptr::null_mut(),
             0,
-            &raw mut returned,
+            core::ptr::addr_of_mut!(returned),
             core::ptr::null_mut(),
         )
     })
@@ -1446,7 +1449,7 @@ pub fn open_null_device(writable: bool, inheritable: bool) -> Result<super::Owne
             nul_w.as_ptr(),
             access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &raw const sa,
+            core::ptr::addr_of!(sa),
             OPEN_EXISTING,
             0,
             Handle::NULL,

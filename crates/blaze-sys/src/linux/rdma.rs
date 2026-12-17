@@ -27,7 +27,8 @@ fn read_sysfs_file(dir_fd: crate::Fd, rel_path: Path<'_>, buf: &mut [u8]) -> usi
 #[blaze::nopanic]
 fn probe_uverbs_present() -> bool {
     let flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
-    let Ok(dir) = super::retry_intr(|| openat(CWD, Path::new(c"/dev/infiniband"), flags, 0)) else {
+    let path = Path::new(cstr!("/dev/infiniband"));
+    let Ok(dir) = super::retry_intr(|| openat(CWD, path, flags, 0)) else {
         return false;
     };
     let mut dirent_buf = [0u8; 4096];
@@ -123,7 +124,8 @@ mod tests {
 #[blaze::nopanic]
 fn probe_hyperv_vmbus() -> bool {
     let flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
-    super::retry_intr(|| openat(CWD, Path::new(c"/sys/bus/vmbus"), flags, 0)).is_ok()
+    let path = Path::new(cstr!("/sys/bus/vmbus"));
+    super::retry_intr(|| openat(CWD, path, flags, 0)).is_ok()
 }
 
 /// Probes `/sys/class/infiniband/` and `/dev/infiniband/uverbs*` using raw Linux syscalls and
@@ -133,7 +135,10 @@ fn probe_hyperv_vmbus() -> bool {
 #[blaze::nopanic]
 pub fn probe_rdma_device() -> Option<RdmaDeviceCap> {
     let dir_flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
-    let Ok(ib_dir) = super::retry_intr(|| openat(CWD, Path::new(c"/sys/class/infiniband"), dir_flags, 0)) else {
+    let path = Path::new(cstr!("/sys/class/infiniband"));
+    let board_path = Path::new(cstr!("board_id"));
+    let vendor_path = Path::new(cstr!("device/vendor"));
+    let Ok(ib_dir) = super::retry_intr(|| openat(CWD, path, dir_flags, 0)) else {
         return None;
     };
 
@@ -167,12 +172,11 @@ pub fn probe_rdma_device() -> Option<RdmaDeviceCap> {
             };
 
             let mut board_buf = [0u8; 64];
-            let board_len = read_sysfs_file(dev_dir.fd(), Path::new(c"board_id"), &mut board_buf);
+            let board_len = read_sysfs_file(dev_dir.fd(), board_path, &mut board_buf);
             let board = board_buf.get(..board_len).unwrap_or(&[]);
 
             let mut vendor_buf = [0u8; 32];
-            let vendor_len =
-                read_sysfs_file(dev_dir.fd(), Path::new(c"device/vendor"), &mut vendor_buf);
+            let vendor_len = read_sysfs_file(dev_dir.fd(), vendor_path, &mut vendor_buf);
             let vendor = vendor_buf.get(..vendor_len).unwrap_or(&[]);
 
             let kind = classify_infiniband_device(entry.name, board, vendor, is_hyperv);
@@ -185,7 +189,10 @@ pub fn probe_rdma_device() -> Option<RdmaDeviceCap> {
                 }
                 i = i.wrapping_add(1);
             }
-            cap.name_len = copy_len as u8;
+            let Ok(name_len) = u8::try_from(copy_len) else {
+                return None;
+            };
+            cap.name_len = name_len;
 
             let replace = match best {
                 None => true,

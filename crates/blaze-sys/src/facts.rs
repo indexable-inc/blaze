@@ -131,14 +131,15 @@ impl From<AuxvError> for AuxError {
 /// [`AuxError::Invalid`] unless `page_size` is a power of two and `clock_ticks` is not 0.
 #[blaze::noalloc]
 #[blaze::nopanic]
-const fn checked(page_size: u64, clock_ticks: u64) -> Result<(usize, u64), AuxError> {
-    if !page_size.is_power_of_two() || page_size > usize::MAX as u64 {
+fn checked(page_size: u64, clock_ticks: u64) -> Result<(usize, u64), AuxError> {
+    let page_size = usize::try_from(page_size).map_err(|_| AuxError::Invalid { field: "page_size" })?;
+    if !page_size.is_power_of_two() {
         return Err(AuxError::Invalid { field: "page_size" });
     }
     if clock_ticks == 0 {
         return Err(AuxError::Invalid { field: "clock_ticks" });
     }
-    Ok((page_size as usize, clock_ticks))
+    Ok((page_size, clock_ticks))
 }
 
 impl Aux {
@@ -233,14 +234,15 @@ impl Aux {
         use crate::linux::{CWD, OpenFlags, OpenHow, Resolve, fstatfs, openat, openat2, read, retry_intr, task};
         // The table supplies addresses used as data and code. Pin the procfs root.
         let flags = OpenFlags::PATH.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC);
-        let root = retry_intr(|| openat(CWD, crate::Path::new(c"/proc"), flags, 0)).map_err(AuxError::Proc)?;
+        let proc_dir = crate::Path::new(cstr!("/proc"));
+        let root = retry_intr(|| openat(CWD, proc_dir, flags, 0)).map_err(AuxError::Proc)?;
         const PROC_SUPER_MAGIC: i64 = 0x9fa0;
         let root_stat = retry_intr(|| task::fstat(root.fd())).map_err(AuxError::Proc)?;
         if retry_intr(|| fstatfs(root.fd())).map_err(AuxError::Proc)?.kind != PROC_SUPER_MAGIC || root_stat.st_ino != 1 {
             return Err(AuxError::Invalid { field: "procfs root" });
         }
         let flags = OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC).with(OpenFlags::NO_FOLLOW);
-        let path = crate::Path::new(c"self/auxv");
+        let path = crate::Path::new(cstr!("self/auxv"));
         let how = OpenHow::new(flags, 0, Resolve::NO_XDEV);
         let file = match retry_intr(|| openat2(root.fd(), path, &how)) {
             Ok(file) => file,

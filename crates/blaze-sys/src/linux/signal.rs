@@ -49,6 +49,7 @@
 //! sigaction`, `SA_RESTORER`), include/uapi/asm-generic/signal-defs.h, include/uapi/linux/
 //! signal.h (`SS_DISABLE`), include/uapi/asm-generic/signal.h (`stack_t`), kernel/signal.c.
 
+use core::mem::{align_of, size_of};
 use core::ffi::{c_int, c_uint, c_void};
 
 use super::{nr, raw, wait::SigSet};
@@ -107,11 +108,11 @@ impl SigAction {
 const _: () = {
     assert!(size_of::<SigAction>() == 32);
     assert!(align_of::<SigAction>() == 8);
-    assert!(core::mem::offset_of!(SigAction, sa_sigaction) == 0);
-    assert!(core::mem::offset_of!(SigAction, sa_flags) == 8);
-    assert!(core::mem::offset_of!(SigAction, sa_flags_high) == 12);
-    assert!(core::mem::offset_of!(SigAction, sa_restorer) == 16);
-    assert!(core::mem::offset_of!(SigAction, sa_mask) == 24);
+    assert!(abi_offset!(SigAction, sa_sigaction) == 0);
+    assert!(abi_offset!(SigAction, sa_flags) == 8);
+    assert!(abi_offset!(SigAction, sa_flags_high) == 12);
+    assert!(abi_offset!(SigAction, sa_restorer) == 16);
+    assert!(abi_offset!(SigAction, sa_mask) == 24);
     assert!(size_of::<SigSet>() == 8);
 };
 
@@ -140,9 +141,9 @@ impl Stack {
 const _: () = {
     assert!(size_of::<Stack>() == 24);
     assert!(align_of::<Stack>() == 8);
-    assert!(core::mem::offset_of!(Stack, ss_sp) == 0);
-    assert!(core::mem::offset_of!(Stack, ss_flags) == 8);
-    assert!(core::mem::offset_of!(Stack, ss_size) == 16);
+    assert!(abi_offset!(Stack, ss_sp) == 0);
+    assert!(abi_offset!(Stack, ss_flags) == 8);
+    assert!(abi_offset!(Stack, ss_size) == 16);
 };
 
 /// The restorer: `rt_sigreturn` (x86-64 15), never returning. Its bytes are glibc's
@@ -186,7 +187,7 @@ pub fn get_action(signal: u32) -> Result<SigAction, Errno> {
     // SAFETY: no new action (null); `old` is a live kernel `sigaction` the kernel writes and
     // keeps no pointer to; the set's size is the kernel's own.
     raw::check(unsafe {
-        raw::syscall4(nr::RT_SIGACTION, signal as usize, 0, core::ptr::from_mut(&mut old) as usize, size_of::<SigSet>())
+        raw::syscall4(nr::RT_SIGACTION, signal as usize, 0, core::ptr::addr_of_mut!(old) as usize, size_of::<SigSet>())
     })?;
     Ok(old)
 }
@@ -217,8 +218,8 @@ pub unsafe fn set_action(signal: u32, action: &SigAction) -> Result<SigAction, E
         raw::syscall4(
             nr::RT_SIGACTION,
             signal as usize,
-            core::ptr::from_ref(&new) as usize,
-            core::ptr::from_mut(&mut old) as usize,
+            core::ptr::addr_of!(new) as usize,
+            core::ptr::addr_of_mut!(old) as usize,
             size_of::<SigSet>(),
         )
     })?;
@@ -233,7 +234,7 @@ pub unsafe fn set_action(signal: u32, action: &SigAction) -> Result<SigAction, E
 pub fn alt_stack() -> Result<Stack, Errno> {
     let mut current = Stack::DISABLED;
     // SAFETY: no new stack (null); `current` is a live `stack_t` the kernel writes.
-    raw::check(unsafe { raw::syscall2(nr::SIGALTSTACK, 0, core::ptr::from_mut(&mut current) as usize) })?;
+    raw::check(unsafe { raw::syscall2(nr::SIGALTSTACK, 0, core::ptr::addr_of_mut!(current) as usize) })?;
     Ok(current)
 }
 
@@ -255,7 +256,7 @@ pub unsafe fn set_alt_stack(stack: &Stack) -> Result<Stack, Errno> {
     // SAFETY: `stack` and `before` are live `stack_t`s, read and written and not kept; the
     // memory `stack` names is the caller's.
     raw::check(unsafe {
-        raw::syscall2(nr::SIGALTSTACK, core::ptr::from_ref(stack) as usize, core::ptr::from_mut(&mut before) as usize)
+        raw::syscall2(nr::SIGALTSTACK, stack as *const _ as usize, core::ptr::addr_of_mut!(before) as usize)
     })?;
     Ok(before)
 }

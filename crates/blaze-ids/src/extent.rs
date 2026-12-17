@@ -47,9 +47,11 @@ pub struct ExtentId(pub [u8; 32]);
 impl ExtentId {
     fn header(kind: ExtentKind, alignment: u64, len: u64) -> [u8; 17] {
         let mut header = [0; 17];
-        header[0] = kind.tag();
-        header[1..9].copy_from_slice(&alignment.to_le_bytes());
-        header[9..].copy_from_slice(&len.to_le_bytes());
+        let [tag, fields @ ..] = &mut header;
+        *tag = kind.tag();
+        let (align, size) = fields.split_at_mut(8);
+        align.copy_from_slice(&alignment.to_le_bytes());
+        size.copy_from_slice(&len.to_le_bytes());
         header
     }
 
@@ -213,7 +215,7 @@ impl core::fmt::Display for ManifestError {
     }
 }
 
-impl core::error::Error for ManifestError {}
+impl std::error::Error for ManifestError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExtentEntry {
@@ -224,11 +226,12 @@ pub struct ExtentEntry {
 impl ExtentEntry {
     pub fn encode(self) -> [u8; EXTENT_ENTRY_LEN] {
         let mut edge = [0; EXTENT_ENTRY_LEN];
-        edge[0] = u8::from(self.startup);
-        edge[1] = self.extent.kind.tag();
-        edge[2..10].copy_from_slice(&self.extent.alignment.to_le_bytes());
-        edge[10..18].copy_from_slice(&self.extent.len.to_le_bytes());
-        edge[18..].copy_from_slice(self.extent.id.as_bytes());
+        let [startup, fields @ ..] = &mut edge;
+        *startup = u8::from(self.startup);
+        let header = ExtentId::header(self.extent.kind, self.extent.alignment, self.extent.len);
+        let (descriptor, id) = fields.split_at_mut(header.len());
+        descriptor.copy_from_slice(&header);
+        id.copy_from_slice(self.extent.id.as_bytes());
         edge
     }
 
@@ -309,12 +312,10 @@ impl ManifestHeader {
         let (contract_len, root) = crate::split_prefix::<8>(h).ok_or(ManifestError::Truncated)?;
         let contract_len = u64::from_le_bytes(*contract_len);
         let root = root.try_into().map_err(|_| ManifestError::Truncated)?;
-        if contract_len > usize::MAX.widen_to::<u64>() {
-            return Err(ManifestError::Overflow);
-        }
+        let len = usize::try_from(contract_len).map_err(|_| ManifestError::Overflow)?;
         let prefix_len = count.widen_to::<usize>().checked_mul(EXTENT_ENTRY_LEN)
             .and_then(|n| n.checked_add(MANIFEST_HEADER_LEN))
-            .and_then(|n| n.checked_add(contract_len.truncate_to::<usize>()))
+            .and_then(|n| n.checked_add(len))
             // A prefix must fit in a single byte slice, even on 32-bit hosts.
             .filter(|&n| isize::try_from(n).is_ok())
             .ok_or(ManifestError::Overflow)?;
@@ -347,19 +348,21 @@ impl<'a> UnifiedExtentManifest<'a> {
     pub fn encode(
         mode: ExtentManifestMode, role: ManifestRole, contract: &[u8], table: &[u8],
     ) -> Result<[u8; MANIFEST_HEADER_LEN], ManifestError> {
-        let count = table.len() / EXTENT_ENTRY_LEN;
-        if count > u32::MAX.widen_to::<usize>() {
-            return Err(ManifestError::Overflow);
-        }
+        let count = u32::try_from(table.len() / EXTENT_ENTRY_LEN)
+            .map_err(|_| ManifestError::Overflow)?;
         let mut h = [0; MANIFEST_HEADER_LEN];
-        h[..6].copy_from_slice(&MANIFEST_MAGIC);
-        h[6] = mode as u8;
-        h[7] = role as u8;
-        h[8..12].copy_from_slice(&count.truncate_to::<u32>().to_le_bytes());
-        h[16..24].copy_from_slice(&contract.len().widen_to::<u64>().to_le_bytes());
+        let (magic, fields) = h.split_at_mut(MANIFEST_MAGIC.len());
+        magic.copy_from_slice(&MANIFEST_MAGIC);
+        let (tags, fields) = fields.split_at_mut(2);
+        tags.copy_from_slice(&[mode as u8, role as u8]);
+        let (entries, fields) = fields.split_at_mut(4);
+        entries.copy_from_slice(&count.to_le_bytes());
+        let (_reserved, fields) = fields.split_at_mut(4);
+        let (len, _) = fields.split_at_mut(8);
+        len.copy_from_slice(&contract.len().widen_to::<u64>().to_le_bytes());
         ManifestHeader::parse(&h)?;
-        let root = Self::digest(&h[..24], contract, table)?;
-        h[24..].copy_from_slice(&root);
+        let (frame, root) = h.split_at_mut(24);
+        root.copy_from_slice(&Self::digest(frame, contract, table)?);
         Ok(h)
     }
 

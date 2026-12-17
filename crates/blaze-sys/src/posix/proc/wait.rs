@@ -175,7 +175,8 @@ pub struct Waited {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn wait_pid(pid: pid_t, options: WaitFlags) -> Result<Option<(pid_t, WaitStatus)>, Errno> {
-    let reaped = crate::linux::task::waitpid(pid, crate::linux::WaitOptions::from_bits(options.bits() as u32))?;
+    let flags = crate::linux::WaitOptions::from_bits(u32::from_ne_bytes(options.bits().to_ne_bytes()));
+    let reaped = crate::linux::task::waitpid(pid, flags)?;
     Ok(reaped.map(|(reaped, status)| (reaped, WaitStatus(status))))
 }
 
@@ -189,7 +190,7 @@ pub fn wait_pid(pid: pid_t, options: WaitFlags) -> Result<Option<(pid_t, WaitSta
     let mut status: c_int = 0;
     // SAFETY: waitpid borrows one writable int for the call. Only a positive
     // return reports a child. Unsupported flag combinations yield an error.
-    let reaped = said(unsafe { waitpid(pid, &raw mut status, options.bits()) })?;
+    let reaped = said(unsafe { waitpid(pid, core::ptr::addr_of_mut!(status), options.bits()) })?;
     Ok(match reaped {
         0 => None,
         reaped => Some((reaped, WaitStatus(status))),
@@ -206,7 +207,7 @@ pub fn wait_pid(pid: pid_t, options: WaitFlags) -> Result<Option<(pid_t, WaitSta
 pub fn wait_id(pid: pid_t, options: WaitFlags) -> Result<Option<Waited>, Errno> {
     crate::linux::waitid(
         crate::linux::Children::Pid(pid),
-        crate::linux::WaitOptions::from_bits(options.bits() as u32),
+        crate::linux::WaitOptions::from_bits(u32::from_ne_bytes(options.bits().to_ne_bytes())),
     )
 }
 
@@ -223,7 +224,7 @@ pub fn wait_id(pid: pid_t, options: WaitFlags) -> Result<Option<Waited>, Errno> 
     let mut info = crate::posix::signal::siginfo_t::ZERO;
     // SAFETY: the exclusive output has Darwin siginfo_t size and alignment. waitid
     // retains no pointer. Only SIGCHLD fields are read, after checking for a child.
-    said(unsafe { waitid(P_PID, id, (&raw mut info).cast(), options.bits()) })?;
+    said(unsafe { waitid(P_PID, id, core::ptr::addr_of_mut!(info).cast(), options.bits()) })?;
     let child = info.si_pid;
     if child == 0 {
         return Ok(None);
@@ -251,7 +252,7 @@ pub fn wait_usage(
     let mut usage = crate::macos::Rusage::default();
     // SAFETY: `status` (an `int`) and `usage` (a `struct rusage` of integers, the layout
     // `crate::macos::Rusage` asserts) are live locals the call writes and does not keep.
-    let reaped = said(unsafe { wait4(pid, &raw mut status, options.bits(), (&raw mut usage).cast()) })?;
+    let reaped = said(unsafe { wait4(pid, core::ptr::addr_of_mut!(status), options.bits(), core::ptr::addr_of_mut!(usage).cast()) })?;
     Ok(match reaped {
         0 => None,
         reaped => Some((reaped, WaitStatus(status), usage)),

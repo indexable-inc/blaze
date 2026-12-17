@@ -45,7 +45,7 @@ pub enum XdpSockOpt<'a> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 pub fn socket_xdp(flags: SockFlags) -> Result<OwnedFd, Errno> {
-    let sock_type = (SOCK_RAW as u32) | flags.bits();
+    let sock_type = u32::try_from(SOCK_RAW).map_err(|_| Errno::Inval)? | flags.bits();
     // SAFETY: `socket` takes integer domain/type/protocol arguments and dereferences no user memory.
     owned(unsafe { raw::syscall3(nr::SOCKET, AF_XDP as usize, sock_type as usize, 0) })
 }
@@ -65,24 +65,24 @@ pub unsafe fn setsockopt_xdp(socket: Fd, opt: XdpSockOpt<'_>) -> Result<(), Errn
     let (name, ptr, len): (i32, usize, usize) = match opt {
         XdpSockOpt::RxRing(n) => {
             count_word = n;
-            (XDP_RX_RING, core::ptr::from_ref(&count_word) as usize, size_of::<u32>())
+            (XDP_RX_RING, core::ptr::addr_of!(count_word) as usize, size_of::<u32>())
         }
         XdpSockOpt::TxRing(n) => {
             count_word = n;
-            (XDP_TX_RING, core::ptr::from_ref(&count_word) as usize, size_of::<u32>())
+            (XDP_TX_RING, core::ptr::addr_of!(count_word) as usize, size_of::<u32>())
         }
         XdpSockOpt::UmemReg(reg) => {
-            (XDP_UMEM_REG, core::ptr::from_ref(reg) as usize, size_of::<XdpUmemReg>())
+            (XDP_UMEM_REG, reg as *const _ as usize, size_of::<XdpUmemReg>())
         }
         XdpSockOpt::UmemFillRing(n) => {
             count_word = n;
-            (XDP_UMEM_FILL_RING, core::ptr::from_ref(&count_word) as usize, size_of::<u32>())
+            (XDP_UMEM_FILL_RING, core::ptr::addr_of!(count_word) as usize, size_of::<u32>())
         }
         XdpSockOpt::UmemCompletionRing(n) => {
             count_word = n;
             (
                 XDP_UMEM_COMPLETION_RING,
-                core::ptr::from_ref(&count_word) as usize,
+                core::ptr::addr_of!(count_word) as usize,
                 size_of::<u32>(),
             )
         }
@@ -102,7 +102,7 @@ pub unsafe fn setsockopt_xdp(socket: Fd, opt: XdpSockOpt<'_>) -> Result<(), Errn
 #[blaze::nopanic]
 pub fn getsockopt_xdp_mmap_offsets(socket: Fd) -> Result<XdpMmapOffsets, Errno> {
     let mut offsets = XdpMmapOffsets::default();
-    let mut len = size_of::<XdpMmapOffsets>() as u32;
+    let mut len = u32::try_from(size_of::<XdpMmapOffsets>()).map_err(|_| Errno::Overflow)?;
     // SAFETY: `offsets` is a live writable `XdpMmapOffsets` of `len` bytes and `len` is a live
     // writable `socklen_t` (`u32`); the kernel writes at most `len` bytes and retains neither pointer.
     raw::check(unsafe {
@@ -111,8 +111,8 @@ pub fn getsockopt_xdp_mmap_offsets(socket: Fd) -> Result<XdpMmapOffsets, Errno> 
             arg(socket),
             SOL_XDP as usize,
             XDP_MMAP_OFFSETS as usize,
-            core::ptr::from_mut(&mut offsets) as usize,
-            core::ptr::from_mut(&mut len) as usize,
+            core::ptr::addr_of_mut!(offsets) as usize,
+            core::ptr::addr_of_mut!(len) as usize,
         )
     })?;
     // The legacy layout omits each ring's flags word, shifting all later offsets.
@@ -132,7 +132,7 @@ pub fn bind_xdp(socket: Fd, addr: &SockaddrXdp) -> Result<(), Errno> {
         raw::syscall3(
             nr::BIND,
             arg(socket),
-            core::ptr::from_ref(addr) as usize,
+            addr as *const _ as usize,
             size_of::<SockaddrXdp>(),
         )
     })

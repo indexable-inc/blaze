@@ -10,6 +10,7 @@
 //! They are kept here, not in `nr.rs`'s table, only because this file was written beside it;
 //! moving the four numbers into the table (and its libc check) is the table owner's line.
 
+use core::mem::size_of;
 use core::{
     ffi::c_void,
     sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering},
@@ -41,8 +42,8 @@ mod numbers {
 
 const CLOCK_THREAD_CPUTIME_ID: usize = 3;
 const SIGEV_THREAD_ID: i32 = 4;
-const SA_SIGINFO: u64 = 0x4;
-const SA_RESTART: u64 = 0x1000_0000;
+const SA_SIGINFO: core::ffi::c_int = 0x4;
+const SA_RESTART: core::ffi::c_int = 0x1000_0000;
 
 /// A kernel timer's id.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,7 +57,10 @@ pub struct TimerId(pub i32);
 #[blaze::nonblocking]
 pub fn gettid() -> i32 {
     // SAFETY: `gettid` takes nothing, cannot fail, and reads `current->pid` without blocking.
-    unsafe { raw::syscall0_nonblocking(numbers::GETTID) as i32 }
+    let word = unsafe { raw::syscall0_nonblocking(numbers::GETTID) };
+    // The kernel returns a pid_t in the low 32 bits of the syscall register.
+    let [a, b, c, d, ..] = word.to_le_bytes();
+    i32::from_le_bytes([a, b, c, d])
 }
 
 /// The handler a sampling signal runs: the signal, its `siginfo_t`, its `ucontext_t`.
@@ -74,9 +78,9 @@ struct SigEvent {
 
 const _: () = {
     assert!(size_of::<SigEvent>() == 64);
-    assert!(core::mem::offset_of!(SigEvent, tid) == 16);
+    assert!(abi_offset!(SigEvent, tid) == 16);
     assert!(size_of::<ItimerSpec>() == 32);
-    assert!(core::mem::offset_of!(ItimerSpec, value) == 16);
+    assert!(abi_offset!(ItimerSpec, value) == 16);
 };
 
 /// A CPU-time timer of the calling thread that, on each expiry, sends `signal` to thread `tid`
@@ -90,7 +94,7 @@ pub fn timer_create_thread_cpu(signal: u32, tid: i32, value: usize) -> Result<Ti
     let mut id: i32 = 0;
     // SAFETY: `event` is a live `sigevent` the kernel reads; `id` a live `timer_t` it writes.
     raw::check(unsafe {
-        raw::syscall3(numbers::TIMER_CREATE, CLOCK_THREAD_CPUTIME_ID, core::ptr::from_ref(&event) as usize, (&raw mut id) as usize)
+        raw::syscall3(numbers::TIMER_CREATE, CLOCK_THREAD_CPUTIME_ID, core::ptr::addr_of!(event) as usize, core::ptr::addr_of_mut!(id) as usize)
     })?;
     Ok(TimerId(id))
 }
@@ -110,7 +114,7 @@ struct ItimerSpec {
 pub fn timer_settime(id: TimerId, every: Timespec) -> Result<(), Errno> {
     let spec = ItimerSpec { interval: every, value: every };
     // SAFETY: `spec` is a live `itimerspec` the kernel reads; no old value is asked for.
-    raw::check(unsafe { raw::syscall4(numbers::TIMER_SETTIME, id.0 as usize, 0, core::ptr::from_ref(&spec) as usize, 0) }).map(|_| ())
+    raw::check(unsafe { raw::syscall4(numbers::TIMER_SETTIME, id.0 as usize, 0, core::ptr::addr_of!(spec) as usize, 0) }).map(|_| ())
 }
 
 /// `timer_delete(id)`.
@@ -244,7 +248,7 @@ pub fn install() -> Result<(), SampleError> {
     let handler: Handler = on_tick;
     let action = super::signal::SigAction {
         sa_sigaction: handler as *const () as usize,
-        sa_flags: (SA_SIGINFO | SA_RESTART) as core::ffi::c_int,
+        sa_flags: SA_SIGINFO | SA_RESTART,
         ..super::signal::SigAction::DEFAULT
     };
     // SAFETY: on_tick has the three-argument SA_SIGINFO ABI and lives for the
@@ -268,7 +272,7 @@ pub fn enter(slot: &'static Slot, every: Timespec) -> Result<(), SampleError> {
         return Err(SampleError::NotInstalled);
     }
     let here = core::hint::black_box(0u8);
-    let local = core::ptr::from_ref(&here) as usize as u64;
+    let local = core::ptr::addr_of!(here) as usize as u64;
     let Some((low, high)) = mapping_of(local)? else {
         return Err(SampleError::NoStack);
     };
@@ -290,12 +294,13 @@ fn register<
     arm: A,
     delete: D,
 ) -> Result<(), SampleError> {
+    let thread = u32::try_from(tid).map_err(|_| SampleError::Call { call: "gettid", errno: Errno::Overflow })?;
     if slot.timer.compare_exchange(IDLE, BUSY, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return Err(SampleError::Entered);
     }
     // record_stack is irreversible. Defer it until all fallible timer work has succeeded.
     if slot.entered() || every == Timespec::ZERO {
-        let recorded = every == Timespec::ZERO && slot.record_stack(tid as u32, low, high);
+        let recorded = every == Timespec::ZERO && slot.record_stack(thread, low, high);
         slot.timer.store(IDLE, Ordering::Release);
         return if recorded { Ok(()) } else { Err(SampleError::Entered) };
     }
@@ -328,9 +333,9 @@ fn register<
         let failure = match arm(timer, every) {
             Err(errno) => SampleError::Call { call: "timer_settime", errno },
             Ok(()) => {
-                if slot.record_stack(tid as u32, low, high) {
+                if slot.record_stack(thread, low, high) {
                     slot.timer_token.store(token as u64, Ordering::Relaxed);
-                    cell.store(core::ptr::from_ref(slot) as *mut Slot, Ordering::Release);
+                    cell.store(slot as *const Slot as *mut Slot, Ordering::Release);
                     slot.timer.store(timer.0, Ordering::Release);
                     return Ok(());
                 }
@@ -380,7 +385,7 @@ fn unregister<#[blaze::noalloc] #[blaze::nopanic] D: FnOnce(TimerId) -> Result<(
         slot.timer.store(timer, Ordering::Release);
         return Err(SampleError::Call { call: "timer_delete", errno });
     }
-    let me = core::ptr::from_ref(slot) as *mut Slot;
+    let me = slot as *const Slot as *mut Slot;
     for cell in registry {
         if cell.load(Ordering::Acquire) == me {
             // Only this owner can remove the slot while its timer is BUSY.
@@ -397,7 +402,8 @@ fn unregister<#[blaze::noalloc] #[blaze::nopanic] D: FnOnce(TimerId) -> Result<(
 #[blaze::noalloc]
 fn mapping_of(address: u64) -> Result<Option<(u64, u64)>, SampleError> {
     let flags = super::OpenFlags::READ | super::OpenFlags::CLOSE_ON_EXEC;
-    let file = super::retry_intr(|| super::openat(super::CWD, Path::new(c"/proc/self/maps"), flags, 0))
+    let path = Path::new(cstr!("/proc/self/maps"));
+    let file = super::retry_intr(|| super::openat(super::CWD, path, flags, 0))
         .map_err(|errno| SampleError::Call { call: "openat /proc/self/maps", errno })?;
     let mut buf = [0u8; 4096];
     // Phase 0: the start's hex; 1: the end's; 2: the first permission; 3: the rest of the line.
@@ -458,7 +464,7 @@ const fn hex(byte: u8) -> Option<u64> {
 
 /// The handler: on the worker the timer belongs to, at an instant it was running.
 extern "C" fn on_tick(signal: i32, info: *mut c_void, context: *mut c_void) {
-    if signal != SIGPROF as i32 {
+    if u32::try_from(signal) != Ok(SIGPROF) {
         return;
     }
     // SAFETY: a `SA_SIGINFO` handler's `info` is the kernel's live `siginfo_t`; `si_code` is
@@ -485,7 +491,7 @@ extern "C" fn on_tick(signal: i32, info: *mut c_void, context: *mut c_void) {
     if timer < 0 || slot.timer.load(Ordering::Acquire) != timer || slot.timer_token.load(Ordering::Relaxed) != token as u64 {
         return;
     }
-    let me = gettid() as u32;
+    let Ok(me) = u32::try_from(gettid()) else { return };
     // SAFETY: the kernel's `ucontext_t` for this delivery.
     let at = unsafe { interrupted(context) };
     // SAFETY: the same live kernel context includes the saved alternate stack flags.

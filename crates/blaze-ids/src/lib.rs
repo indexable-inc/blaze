@@ -27,6 +27,7 @@ use blaze_swiss::{
     },
 };
 
+use blaze_int::Int;
 use crate::b3::ContextKey;
 
 pub mod b3;
@@ -147,7 +148,7 @@ impl ContentId {
     /// The first 128 bits, as a result's fingerprint.
     pub fn fingerprint(&self) -> Fingerprint {
         let mut low = [0; 16];
-        low.copy_from_slice(&self.0[..16]);
+        low.copy_from_slice(self.0.split_at(16).0);
         Fingerprint(u128::from_le_bytes(low))
     }
 }
@@ -161,7 +162,7 @@ impl fmt::Debug for ContentId {
 impl fmt::Display for ContentId {
     /// The first 12 hex digits, as git shows a short id.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&blaze_hex::Hex(&self.0[..6]), f)
+        fmt::Display::fmt(&blaze_hex::Hex(self.0.split_at(6).0), f)
     }
 }
 
@@ -188,7 +189,7 @@ pub fn index_key<'a>(
 ) -> blaze_hash::SipKey {
     let mut hasher = Hasher::new(domain);
     for value in values {
-        hasher.update(&(value.len() as u64).to_le_bytes()).update(value);
+        hasher.part(value);
     }
     let id = hasher.finish();
     blaze_hash::SipKey::new(id.first_word(), probe_hash(&id))
@@ -238,8 +239,10 @@ type DomainKeys = [Once<(&'static str, ContextKey)>; DOMAIN_SLOTS];
 /// a one-block hash. A name at a second address gets a slot of its own holding the same key, as
 /// the key is derived from the text.
 fn home(name: &str) -> usize {
-    let word = name.as_ptr() as usize as u64 ^ (name.len() as u64).rotate_right(16);
-    (word.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize & (DOMAIN_SLOTS - 1)
+    let word = (name.as_ptr() as usize).widen_to::<u64>() ^ name.len().widen_to::<u64>().rotate_right(16);
+    // Bits 40..51 select one of 2048 slots.
+    let [.., lo, hi, _] = word.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes();
+    usize::from(u16::from_le_bytes([lo, hi])) & (DOMAIN_SLOTS - 1)
 }
 
 /// [`b3::context_key`]`(domain)`, memoized while there is space in its probe window.
@@ -252,11 +255,10 @@ fn context_key(domain: &'static str) -> ContextKey {
 
 /// [`context_key`] in the table `slots`, which a model test makes fresh for each execution.
 fn context_key_in(slots: &DomainKeys, domain: &'static str) -> ContextKey {
-    let mut at = home(domain);
+    let (before, after) = slots.split_at(home(domain));
     // A saturated process-wide cache must neither scan the whole table on
     // every miss nor prevent new domains from being hashed.
-    for _ in 0..16 {
-        let slot = &slots[at];
+    for slot in after.iter().chain(before).take(16) {
         let (name, key) = match slot.get() {
             Some(entry) => entry,
             None => slot.get_or_init(|| (domain, b3::context_key(domain))),
@@ -264,7 +266,6 @@ fn context_key_in(slots: &DomainKeys, domain: &'static str) -> ContextKey {
         if core::ptr::eq(*name, domain) || *name == domain {
             return *key;
         }
-        at = (at + 1) & (DOMAIN_SLOTS - 1);
     }
     b3::context_key(domain)
 }
@@ -295,15 +296,17 @@ impl Hasher {
     /// A length-prefixed part, so `("ab", "c")` and `("a", "bc")` hash apart.
     pub fn part(&mut self, bytes: &[u8]) -> &mut Hasher {
         hashed(8 + bytes.len(), 0);
-        let len = (bytes.len() as u64).to_le_bytes();
+        let len = bytes.len().widen_to::<u64>().to_le_bytes();
         // A part that fits a block with its length goes in as one update, the length and the
         // bytes together: one call and one append to the hasher's held block, not two. The
         // bytes fed are the same, so the digest is.
         if bytes.len() <= 56 {
             let mut framed = [0u8; 64];
-            framed[..8].copy_from_slice(&len);
-            framed[8..8 + bytes.len()].copy_from_slice(bytes);
-            self.0.update(&framed[..8 + bytes.len()]);
+            let (written, _) = framed.split_at_mut(8 + bytes.len());
+            let (prefix, payload) = written.split_at_mut(8);
+            prefix.copy_from_slice(&len);
+            payload.copy_from_slice(bytes);
+            self.0.update(written);
         } else {
             self.0.update(&len);
             self.0.update(bytes);
@@ -337,9 +340,9 @@ impl Hasher {
 fn hashed_many(inputs: &[&[u8]]) {
     #[cfg(feature = "meter")]
     {
-        let bytes = inputs.iter().fold(0u64, |n, input| n.wrapping_add(input.len() as u64));
+        let bytes = inputs.iter().fold(0u64, |n, input| n.wrapping_add(input.len().widen_to::<u64>()));
         blaze_meter::add(blaze_meter::Count::Hashed, bytes);
-        blaze_meter::add(blaze_meter::Count::Digests, inputs.len() as u64);
+        blaze_meter::add(blaze_meter::Count::Digests, inputs.len().widen_to::<u64>());
     }
     #[cfg(not(feature = "meter"))]
     let _ = inputs;
@@ -350,8 +353,8 @@ fn hashed_many(inputs: &[&[u8]]) {
 fn hashed(bytes: usize, digests: usize) {
     #[cfg(feature = "meter")]
     {
-        blaze_meter::add(blaze_meter::Count::Hashed, bytes as u64);
-        blaze_meter::add(blaze_meter::Count::Digests, digests as u64);
+        blaze_meter::add(blaze_meter::Count::Hashed, bytes.widen_to::<u64>());
+        blaze_meter::add(blaze_meter::Count::Digests, digests.widen_to::<u64>());
     }
     #[cfg(not(feature = "meter"))]
     let _ = (bytes, digests);
@@ -367,7 +370,7 @@ pub struct Fingerprint(pub u128);
 
 impl fmt::Debug for Fingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:08x}", (self.0 >> 96) as u32)
+        write!(f, "{:08x}", self.0 >> 96)
     }
 }
 
@@ -521,11 +524,12 @@ impl Shards {
         // 2^31 is the largest power of two representable by a u32.
         assert!(workers.get() <= (1usize << 31) / Self::PER_WORKER, "a shard count below 2^32");
         let count = workers.get().next_power_of_two() * Self::PER_WORKER;
-        Shards(count as u32)
+        let [a, b, c, d, ..] = count.to_le_bytes();
+        Shards(u32::from_le_bytes([a, b, c, d]))
     }
 
     pub fn count(self) -> usize {
-        self.0 as usize
+        self.0.widen_to::<usize>()
     }
 }
 
@@ -569,15 +573,15 @@ struct Shard<A: Allocator + Clone> {
 /// Bits 64..128 of the ID: its probe's start (the low bits) and tag (the top seven). The shard
 /// was picked by bits 0..32, so these are independent of it, and an ID is already a hash.
 fn probe_hash(id: &ContentId) -> u64 {
-    let mut word = [0; 8];
-    word.copy_from_slice(&id.0[8..16]);
-    u64::from_le_bytes(word)
+    let [_, _, _, _, _, _, _, _, a, b, c, d, e, f, g, h, ..] = id.0;
+    u64::from_le_bytes([a, b, c, d, e, f, g, h])
 }
 
 fn chunk_of(raw: u32) -> (usize, usize) {
-    let biased = raw as usize / FIRST + 1;
-    let chunk = (usize::BITS - 1 - biased.leading_zeros()) as usize;
-    (chunk, raw as usize - FIRST * ((1 << chunk) - 1))
+    let raw = raw.widen_to::<usize>();
+    let biased = raw / FIRST + 1;
+    let chunk = (usize::BITS - 1 - biased.leading_zeros()).widen_to::<usize>();
+    (chunk, raw - FIRST * ((1 << chunk) - 1))
 }
 
 impl<T: Send + Sync, A: Allocator + Clone> Sharded<T, A> {
@@ -596,7 +600,7 @@ impl<T: Send + Sync, A: Allocator + Clone> Sharded<T, A> {
             });
         }
         Sharded {
-            slots: [const { Once::new() }; CHUNKS],
+            slots: core::array::from_fn(|_| Once::new()),
             next: AtomicU32::new(0),
             shards: made.into_boxed_slice(),
             mask: count - 1,
@@ -607,22 +611,29 @@ impl<T: Send + Sync, A: Allocator + Clone> Sharded<T, A> {
     /// Above every index handed out so far, by at most [`BLOCK`] per shard: what a column
     /// indexed by [`Idx`] is sized to.
     pub fn end(&self) -> usize {
-        self.next.load(Ordering::Acquire) as usize
+        self.next.load(Ordering::Acquire).widen_to::<usize>()
     }
 
-    fn slot(&self, raw: u32) -> Option<&(ContentId, T)> {
+    // Both caller-supplied indices and published index entries must identify live values.
+    #[track_caller]
+    fn slot(&self, raw: u32) -> &(ContentId, T) {
         let (chunk, at) = chunk_of(raw);
-        self.slots.get(chunk)?.get()?.get(at)?.get()
+        self.slots.get(chunk)
+            .and_then(|slot| slot.get())
+            .and_then(|slots| slots.get(at))
+            .and_then(|slot| slot.get())
+            .expect("interner index has no published value")
     }
 
     fn shard(&self, id: &ContentId) -> &Shard<A> {
         let [a, b, c, d, ..] = id.0;
-        &self.shards[u32::from_le_bytes([a, b, c, d]) as usize & self.mask]
+        let at = u32::from_le_bytes([a, b, c, d]).widen_to::<usize>() & self.mask;
+        self.shards.get(at).expect("shard mask exceeds allocated table")
     }
 
     /// The index of `id` in `shard`, taking no lock.
     fn probe(&self, shard: &Shard<A>, id: &ContentId) -> Option<Idx<T>> {
-        let is = |raw: u32| self.slot(raw).expect("an index entry before its value").0 == *id;
+        let is = |raw: u32| self.slot(raw).0 == *id;
         shard.index.find(probe_hash(id), is).map(Idx::from_raw)
     }
 }
@@ -659,8 +670,7 @@ impl<T: Send + Sync, A: Allocator + Clone + Send + Sync> Interner<T> for Sharded
         }
         let value = value();
         let shard = self.shard(&id);
-        let hash_of =
-            |raw: u32| probe_hash(&self.slot(raw).expect("an index entry before its value").0);
+        let hash_of = |raw: u32| probe_hash(&self.slot(raw).0);
         // The wait for a growth another writer is building, once the table is seven eighths
         // full: rare, as the growth starts at three quarters.
         let mut grown = Backoff::new("ids.sharded.growth");
@@ -670,7 +680,7 @@ impl<T: Send + Sync, A: Allocator + Clone + Send + Sync> Interner<T> for Sharded
                 return found;
             }
             let len = shard.len.load(Ordering::Relaxed);
-            let vacancy = match shard.index.vacancy(len as usize) {
+            let vacancy = match shard.index.vacancy(len.widen_to::<usize>()) {
                 Ok(vacancy) => vacancy,
                 Err(full) => {
                     drop(claimed);
@@ -686,7 +696,7 @@ impl<T: Send + Sync, A: Allocator + Clone + Send + Sync> Interner<T> for Sharded
             }
             let raw = claimed.next;
             let (chunk, at) = chunk_of(raw);
-            let slots = self.slots[chunk]
+            let slots = self.slots.get(chunk).expect("interner chunk outside u32 space")
                 // alloc: once per chunk of slots, each twice the last: amortized, never per intern
                 .get_or_init(|| {
                     let len = FIRST << chunk;
@@ -696,9 +706,8 @@ impl<T: Send + Sync, A: Allocator + Clone + Send + Sync> Interner<T> for Sharded
                     }
                     made.into_boxed_slice()
                 });
-            if slots[at].set((id, value)).is_err() {
-                unreachable!("index {raw} handed out twice");
-            }
+            let slot = slots.get(at).expect("index outside allocated interner chunk");
+            assert!(slot.set((id, value)).is_ok(), "index {raw} handed out twice");
             claimed.next += 1;
             let grow = vacancy.fill(probe_hash(&id), raw);
             shard.len.store(len + 1, Ordering::Relaxed);
@@ -715,11 +724,11 @@ impl<T: Send + Sync, A: Allocator + Clone + Send + Sync> Interner<T> for Sharded
     }
 
     fn get(&self, idx: Idx<T>) -> &T {
-        &self.slot(idx.raw()).expect("an index this interner did not hand out").1
+        &self.slot(idx.raw()).1
     }
 
     fn content(&self, idx: Idx<T>) -> ContentId {
-        self.slot(idx.raw()).expect("an index this interner did not hand out").0
+        self.slot(idx.raw()).0
     }
 
     /// No lock, no write and no allocation: a shard with no table yet holds nothing.
@@ -728,7 +737,7 @@ impl<T: Send + Sync, A: Allocator + Clone + Send + Sync> Interner<T> for Sharded
     }
 
     fn len(&self) -> usize {
-        self.shards.iter().map(|shard| shard.len.load(Ordering::Relaxed) as usize).sum()
+        self.shards.iter().map(|shard| shard.len.load(Ordering::Relaxed).widen_to::<usize>()).sum()
     }
 }
 

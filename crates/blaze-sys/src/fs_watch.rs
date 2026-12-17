@@ -484,7 +484,8 @@ mod imp {
             .map_err(|errno| WatchError::Sys { op: "open(O_EVTONLY)", errno })?;
 
             let change = io::Kevent {
-                ident: fd.fd().raw() as usize,
+                ident: usize::try_from(fd.fd().raw())
+                    .map_err(|_| WatchError::Sys { op: "kevent(descriptor)", errno: Errno::Overflow })?,
                 filter: io::Filter::VNODE,
                 flags: io::KeventFlags::ADD
                     .with(io::KeventFlags::CLEAR)
@@ -492,7 +493,8 @@ mod imp {
                     .with(io::KeventFlags::RECEIPT),
                 fflags: VNODE_NOTES,
                 data: 0,
-                udata: token.0 as usize,
+                udata: usize::try_from(token.0)
+                    .map_err(|_| WatchError::Sys { op: "kevent(watch token)", errno: Errno::Overflow })?,
             };
             let mut receipt = [MaybeUninit::<io::Kevent>::uninit(); 1];
             let got = io::kevent_uninit(self.kq.fd(), &[change], &mut receipt, Some(Timespec::ZERO))
@@ -1017,7 +1019,7 @@ mod imp {
                 }
                 // SAFETY: each operation has a private event and both its storage
                 // and the byte count remain live until the synchronous wait returns.
-                let done = unsafe { GetOverlappedResult(entry.dir.handle(), ov, &raw mut bytes, Bool::TRUE) };
+                let done = unsafe { GetOverlappedResult(entry.dir.handle(), ov, core::ptr::addr_of_mut!(bytes), Bool::TRUE) };
                 if !done.is_true() {
                     let err = WinError::last();
                     if err.code() != ERROR_OPERATION_ABORTED || !cancelled.is_true() {

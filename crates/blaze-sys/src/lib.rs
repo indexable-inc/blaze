@@ -98,6 +98,39 @@ pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
     include_bytes!("hv_windows_whpx.rs"),
 ];
 
+// Validate literals at compile time on Stage-0. An interior NUL rejects the
+// build and cannot introduce a runtime panic or a truncated OS argument.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+macro_rules! cstr {
+    ($text:expr) => {{
+        const VALUE: &core::ffi::CStr =
+            match core::ffi::CStr::from_bytes_with_nul(concat!($text, "\0").as_bytes()) {
+                Ok(value) => value,
+                Err(_) => panic!("interior NUL in C string literal"),
+            };
+        VALUE
+    }};
+}
+
+// Compute ABI offsets at compile time, including in socket address calculations.
+macro_rules! abi_offset {
+    ($ty:ty, $field:ident) => {{
+        const OFFSET: usize = {
+            let storage = core::mem::MaybeUninit::<$ty>::uninit();
+            let base = storage.as_ptr();
+            // SAFETY: Both byte pointers are in the same object. Taking a raw
+            // address neither reads uninitialized bytes nor borrows packed fields.
+            unsafe {
+                core::ptr::addr_of!((*base).$field)
+                    .cast::<u8>()
+                    .offset_from(base.cast::<u8>())
+                    .unsigned_abs()
+            }
+        };
+        OFFSET
+    }};
+}
+
 mod errno;
 #[macro_use]
 mod flags;
@@ -358,10 +391,10 @@ pub mod host {
                 matches!(crate::macos::sysctl_u32(name), Ok(Some(v)) if v != 0)
             };
             (
-                has(c"hw.optional.arm.FEAT_SME"),
-                has(c"hw.optional.arm.FEAT_SME2"),
-                has(c"hw.optional.arm.FEAT_CSSC"),
-                has(c"hw.optional.arm.FEAT_SHA3"),
+                has(cstr!("hw.optional.arm.FEAT_SME")),
+                has(cstr!("hw.optional.arm.FEAT_SME2")),
+                has(cstr!("hw.optional.arm.FEAT_CSSC")),
+                has(cstr!("hw.optional.arm.FEAT_SHA3")),
             )
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]

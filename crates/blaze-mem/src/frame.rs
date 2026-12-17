@@ -541,7 +541,7 @@ impl Frame {
             origin: Cell::new(0),
             reset_epoch: 0,
             mark_seq: Cell::new(0),
-            cuts: [const { Cell::new(Cut { used: 0, seq: 0 }) }; CUT_HISTORY],
+            cuts: core::array::from_fn(|_| Cell::new(Cut { used: 0, seq: 0 })),
             cuts_len: Cell::new(0),
         }
     }
@@ -767,9 +767,9 @@ impl Frame {
         } else {
             self.new_chunk()?
         };
-        let pending = mem::DropGuard::new(block, |block| self.release(block, false));
+        let pending = crate::sync::DropGuard::new(block, |block| self.release(block, false));
         self.reach(block, layout)?;
-        let block = mem::DropGuard::dismiss(pending);
+        let block = crate::sync::DropGuard::dismiss(pending);
         self.link_after_current(block);
         self.enter(block);
         Ok(())
@@ -789,7 +789,7 @@ impl Frame {
         }
         if let Some(region) = header(block).span.as_deref() {
             let before = region.committed();
-            let account = mem::DropGuard::new((), |()| {
+            let account = crate::sync::DropGuard::new((), |()| {
                 self.held.set(self.held.get() - before + region.committed());
             });
             region.ensure(end - block as usize)?;
@@ -905,12 +905,12 @@ impl Frame {
         } else {
             self.tail.set(prev);
         }
-        let pending = mem::DropGuard::new(block, |block| {
+        let pending = crate::sync::DropGuard::new(block, |block| {
             self.link_after_current(block);
             self.spans_ahead.set(self.spans_ahead.get() + span);
         });
         self.reach(block, layout)?;
-        let block = mem::DropGuard::dismiss(pending);
+        let block = crate::sync::DropGuard::dismiss(pending);
         self.link_after_current(block);
         self.enter(block);
         Ok(())
@@ -1040,7 +1040,8 @@ impl Frame {
     #[track_caller]
     #[expect(clippy::mut_from_ref, reason = "each call hands out fresh, disjoint memory")]
     pub fn alloc<T>(&self, value: T) -> &mut T {
-        self.alloc_uninit_slice::<T>(1)[0].write(value)
+        let [slot] = self.alloc_uninit_slice::<T>(1) else { crate::sync::abort() };
+        slot.write(value)
     }
 
     /// Copies `values` into the frame.
@@ -1131,7 +1132,7 @@ impl Frame {
         let used = self.used();
         // At offset zero the frame may have no backing yet, or lose it to trim.
         if used == 0 && self.origin.get() == 0 {
-            self.origin.set(ptr::from_ref(self) as usize);
+            self.origin.set(self as *const Self as usize);
         }
         Marker { frame: self.id, base: self.mark_base(used), used, reset_epoch: self.reset_epoch, seq }
     }
@@ -1175,8 +1176,9 @@ impl Frame {
             return;
         }
         let mut len = self.cuts_len.get();
-        while len != 0 {
-            let last = self.cuts[len - 1].get();
+        let Some(active) = self.cuts.get(..len) else { crate::sync::abort() };
+        for slot in active.iter().rev() {
+            let last = slot.get();
             if last.used < used {
                 if last.seq == seq {
                     return;
@@ -1189,13 +1191,15 @@ impl Frame {
         if len == CUT_HISTORY {
             // Extend the oldest cut through the second cut's sequence, never
             // forgetting an invalidation. Ordinary nested rollbacks only pop.
-            self.cuts[0].set(Cut { used: self.cuts[0].get().used, seq: self.cuts[1].get().seq });
+            let [first, second, ..] = &self.cuts;
+            first.set(Cut { used: first.get().used, seq: second.get().seq });
             len -= 1;
-            for i in 1..len {
-                self.cuts[i].set(self.cuts[i + 1].get());
+            for (dst, src) in self.cuts.iter().skip(1).zip(self.cuts.iter().skip(2)) {
+                dst.set(src.get());
             }
         }
-        self.cuts[len].set(Cut { used, seq });
+        let Some(slot) = self.cuts.get(len) else { crate::sync::abort() };
+        slot.set(Cut { used, seq });
         self.cuts_len.set(len + 1);
     }
 
@@ -1875,13 +1879,13 @@ pub(crate) fn thread_span_shard() -> usize {
             #[cfg(not(target_pointer_width = "64"))]
             const MUL: usize = 0x9e37_79b9;
             let anchor = 0u8;
-            let mixed = (ptr::from_ref(&anchor) as usize).wrapping_mul(MUL);
+            let mixed = (&anchor as *const u8 as usize).wrapping_mul(MUL);
             (mixed >> 16) & (SPAN_POOL_SHARDS - 1)
         })
 }
 
 fn span_pool_shard(idx: usize) -> MutexGuard<'static, SpanPool> {
-    let shard = SPANS_POOLED.get(idx & (SPAN_POOL_SHARDS - 1)).unwrap_or(&SPANS_POOLED[0]);
+    let Some(shard) = SPANS_POOLED.get(idx & (SPAN_POOL_SHARDS - 1)) else { crate::sync::abort() };
     // A panic while it was held left a consistent pool: each push and pop is one store each.
     shard.0.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -2430,7 +2434,7 @@ fn refuse_outer(outer: &Frame, starting: u64) -> ! {
     let owned = if seal == UNSEALED {
         let opened_at = outer.opened_at;
         let ended_on = outer.ended_on.get();
-        let here = STACK.try_with(|stack| ptr::from_ref(stack) as usize).unwrap_or(0);
+        let here = STACK.try_with(|stack| stack as *const Stack as usize).unwrap_or(0);
         let ended = match ended_on {
             0 => "ended by no task's end",
             on if on == here => "ended on this thread",
@@ -2485,7 +2489,7 @@ impl core::fmt::Display for Whereabouts {
 #[inline(never)]
 fn whereabouts(at: *const Frame) -> Whereabouts {
     let here = 0u8;
-    let sp = ptr::from_ref(&here) as usize;
+    let sp = &here as *const u8 as usize;
     let (by, side) = match (at as usize).checked_sub(sp) {
         Some(above) => (above, "above"),
         None => (sp - at as usize, "below"),
@@ -2554,7 +2558,7 @@ pub fn task<R>(tag: Tag, f: impl FnOnce(&Frame) -> R) -> R {
             let grew = outer_now.saturating_sub(self.outer_used);
             // Telemetry must never unwind before end_task restores the live TLS pointer.
             let held = self.below.saturating_add(self.frame.peak()).saturating_add(grew);
-            end_task(self.frame, outer.map_or(ptr::null(), ptr::from_ref), self.outer_below, held);
+            end_task(self.frame, outer.map_or(ptr::null(), |frame| frame as *const Frame), self.outer_below, held);
             let tag = self.frame.tag();
             tag::task_ended(tag, self.frame.peak(), self.frame.copied());
             grow::report(tag, self.frame.abandoned());
@@ -2608,7 +2612,7 @@ fn enter_task(frame: &Frame, below: usize) {
 fn end_task(frame: &Frame, outer: *const Frame, outer_below: usize, held: usize) {
     // A thread being torn down has no stack left to put back.
     _ = STACK.try_with(|stack| {
-        frame.ended_on.set(ptr::from_ref(stack) as usize);
+        frame.ended_on.set(stack as *const Stack as usize);
         stack.current.set(outer);
         stack.below.set(outer_below);
         if held > stack.peak.get() {

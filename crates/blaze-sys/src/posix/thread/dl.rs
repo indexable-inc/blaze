@@ -15,6 +15,7 @@
 #[cfg(target_os = "macos")]
 use core::ffi::CStr;
 use core::ffi::{c_char, c_int, c_void};
+use core::mem::{align_of, size_of};
 #[cfg(target_os = "macos")]
 use core::ptr::NonNull;
 
@@ -45,10 +46,10 @@ impl Dl_info {
 const _: () = {
     assert!(size_of::<Dl_info>() == 32);
     assert!(align_of::<Dl_info>() == 8);
-    assert!(core::mem::offset_of!(Dl_info, dli_fname) == 0);
-    assert!(core::mem::offset_of!(Dl_info, dli_fbase) == 8);
-    assert!(core::mem::offset_of!(Dl_info, dli_sname) == 16);
-    assert!(core::mem::offset_of!(Dl_info, dli_saddr) == 24);
+    assert!(abi_offset!(Dl_info, dli_fname) == 0);
+    assert!(abi_offset!(Dl_info, dli_fbase) == 8);
+    assert!(abi_offset!(Dl_info, dli_sname) == 16);
+    assert!(abi_offset!(Dl_info, dli_saddr) == 24);
 };
 
 /// `RTLD_DEFAULT` (dlfcn.h): the handle that searches every image in load order. -2 on macOS.
@@ -132,14 +133,14 @@ impl dl_phdr_info {
 const _: () = {
     assert!(size_of::<dl_phdr_info>() == 64);
     assert!(align_of::<dl_phdr_info>() == 8);
-    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_addr) == 0);
-    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_name) == 8);
-    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_phdr) == 16);
-    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_phnum) == 24);
-    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_adds) == 32);
-    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_subs) == 40);
-    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_tls_modid) == 48);
-    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_tls_data) == 56);
+    assert!(abi_offset!(dl_phdr_info, dlpi_addr) == 0);
+    assert!(abi_offset!(dl_phdr_info, dlpi_name) == 8);
+    assert!(abi_offset!(dl_phdr_info, dlpi_phdr) == 16);
+    assert!(abi_offset!(dl_phdr_info, dlpi_phnum) == 24);
+    assert!(abi_offset!(dl_phdr_info, dlpi_adds) == 32);
+    assert!(abi_offset!(dl_phdr_info, dlpi_subs) == 40);
+    assert!(abi_offset!(dl_phdr_info, dlpi_tls_modid) == 48);
+    assert!(abi_offset!(dl_phdr_info, dlpi_tls_data) == 56);
 };
 
 #[cfg(target_os = "linux")]
@@ -317,7 +318,7 @@ mod macos_dl {
         let mut info = Dl_info::ZERO;
         // SAFETY: `dladdr` reads only the loader's tables (never `address` itself) and writes one
         // `Dl_info` into the live local given; the strings it points to are the loader's.
-        let found = unsafe { dladdr(address, &raw mut info) };
+        let found = unsafe { dladdr(address, core::ptr::addr_of_mut!(info)) };
         if found == 0 { None } else { Some(info) }
     }
 

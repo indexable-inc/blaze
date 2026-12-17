@@ -2,6 +2,7 @@
 //! records, waits, fibers, thread-pool waits, NUMA, and the job objects a child runs in.
 
 use core::ffi::c_void;
+use core::mem::{align_of, size_of};
 
 use super::{
     Bool, Handle, PCWSTR, PWSTR, WinError,
@@ -272,40 +273,39 @@ const _: () = {
 // pointers and `SIZE_T`): identical.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
-    use core::mem::offset_of;
     assert!(size_of::<PROCESS_INFORMATION>() == 24 && align_of::<PROCESS_INFORMATION>() == 8);
-    assert!(offset_of!(PROCESS_INFORMATION, hProcess) == 0);
-    assert!(offset_of!(PROCESS_INFORMATION, hThread) == 8);
-    assert!(offset_of!(PROCESS_INFORMATION, dwProcessId) == 16);
-    assert!(offset_of!(PROCESS_INFORMATION, dwThreadId) == 20);
+    assert!(abi_offset!(PROCESS_INFORMATION, hProcess) == 0);
+    assert!(abi_offset!(PROCESS_INFORMATION, hThread) == 8);
+    assert!(abi_offset!(PROCESS_INFORMATION, dwProcessId) == 16);
+    assert!(abi_offset!(PROCESS_INFORMATION, dwThreadId) == 20);
     assert!(size_of::<STARTUPINFOW>() == 104 && align_of::<STARTUPINFOW>() == 8);
-    assert!(offset_of!(STARTUPINFOW, cb) == 0);
-    assert!(offset_of!(STARTUPINFOW, lpReserved) == 8);
-    assert!(offset_of!(STARTUPINFOW, dwFlags) == 60);
-    assert!(offset_of!(STARTUPINFOW, wShowWindow) == 64);
-    assert!(offset_of!(STARTUPINFOW, lpReserved2) == 72);
-    assert!(offset_of!(STARTUPINFOW, hStdInput) == 80);
-    assert!(offset_of!(STARTUPINFOW, hStdOutput) == 88);
-    assert!(offset_of!(STARTUPINFOW, hStdError) == 96);
+    assert!(abi_offset!(STARTUPINFOW, cb) == 0);
+    assert!(abi_offset!(STARTUPINFOW, lpReserved) == 8);
+    assert!(abi_offset!(STARTUPINFOW, dwFlags) == 60);
+    assert!(abi_offset!(STARTUPINFOW, wShowWindow) == 64);
+    assert!(abi_offset!(STARTUPINFOW, lpReserved2) == 72);
+    assert!(abi_offset!(STARTUPINFOW, hStdInput) == 80);
+    assert!(abi_offset!(STARTUPINFOW, hStdOutput) == 88);
+    assert!(abi_offset!(STARTUPINFOW, hStdError) == 96);
     assert!(size_of::<STARTUPINFOEXW>() == 112 && align_of::<STARTUPINFOEXW>() == 8);
-    assert!(offset_of!(STARTUPINFOEXW, lpAttributeList) == 104);
+    assert!(abi_offset!(STARTUPINFOEXW, lpAttributeList) == 104);
     assert!(size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() == 16);
-    assert!(offset_of!(JOBOBJECT_ASSOCIATE_COMPLETION_PORT, CompletionKey) == 0);
-    assert!(offset_of!(JOBOBJECT_ASSOCIATE_COMPLETION_PORT, CompletionPort) == 8);
+    assert!(abi_offset!(JOBOBJECT_ASSOCIATE_COMPLETION_PORT, CompletionKey) == 0);
+    assert!(abi_offset!(JOBOBJECT_ASSOCIATE_COMPLETION_PORT, CompletionPort) == 8);
     assert!(size_of::<JOBOBJECT_BASIC_LIMIT_INFORMATION>() == 64);
     assert!(align_of::<JOBOBJECT_BASIC_LIMIT_INFORMATION>() == 8);
-    assert!(offset_of!(JOBOBJECT_BASIC_LIMIT_INFORMATION, LimitFlags) == 16);
-    assert!(offset_of!(JOBOBJECT_BASIC_LIMIT_INFORMATION, MinimumWorkingSetSize) == 24);
-    assert!(offset_of!(JOBOBJECT_BASIC_LIMIT_INFORMATION, ActiveProcessLimit) == 40);
-    assert!(offset_of!(JOBOBJECT_BASIC_LIMIT_INFORMATION, Affinity) == 48);
-    assert!(offset_of!(JOBOBJECT_BASIC_LIMIT_INFORMATION, PriorityClass) == 56);
-    assert!(offset_of!(JOBOBJECT_BASIC_LIMIT_INFORMATION, SchedulingClass) == 60);
+    assert!(abi_offset!(JOBOBJECT_BASIC_LIMIT_INFORMATION, LimitFlags) == 16);
+    assert!(abi_offset!(JOBOBJECT_BASIC_LIMIT_INFORMATION, MinimumWorkingSetSize) == 24);
+    assert!(abi_offset!(JOBOBJECT_BASIC_LIMIT_INFORMATION, ActiveProcessLimit) == 40);
+    assert!(abi_offset!(JOBOBJECT_BASIC_LIMIT_INFORMATION, Affinity) == 48);
+    assert!(abi_offset!(JOBOBJECT_BASIC_LIMIT_INFORMATION, PriorityClass) == 56);
+    assert!(abi_offset!(JOBOBJECT_BASIC_LIMIT_INFORMATION, SchedulingClass) == 60);
     assert!(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() == 144);
-    assert!(offset_of!(JOBOBJECT_EXTENDED_LIMIT_INFORMATION, IoInfo) == 64);
-    assert!(offset_of!(JOBOBJECT_EXTENDED_LIMIT_INFORMATION, ProcessMemoryLimit) == 112);
-    assert!(offset_of!(JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobMemoryLimit) == 120);
-    assert!(offset_of!(JOBOBJECT_EXTENDED_LIMIT_INFORMATION, PeakProcessMemoryUsed) == 128);
-    assert!(offset_of!(JOBOBJECT_EXTENDED_LIMIT_INFORMATION, PeakJobMemoryUsed) == 136);
+    assert!(abi_offset!(JOBOBJECT_EXTENDED_LIMIT_INFORMATION, IoInfo) == 64);
+    assert!(abi_offset!(JOBOBJECT_EXTENDED_LIMIT_INFORMATION, ProcessMemoryLimit) == 112);
+    assert!(abi_offset!(JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobMemoryLimit) == 120);
+    assert!(abi_offset!(JOBOBJECT_EXTENDED_LIMIT_INFORMATION, PeakProcessMemoryUsed) == 128);
+    assert!(abi_offset!(JOBOBJECT_EXTENDED_LIMIT_INFORMATION, PeakJobMemoryUsed) == 136);
 };
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -583,7 +583,7 @@ pub fn current_thread_stack_limits() -> (usize, usize) {
     let mut low = 0usize;
     let mut high = 0usize;
     // SAFETY: `low` and `high` are live stack outputs written by `GetCurrentThreadStackLimits`.
-    unsafe { GetCurrentThreadStackLimits(&raw mut low, &raw mut high) };
+    unsafe { GetCurrentThreadStackLimits(core::ptr::addr_of_mut!(low), core::ptr::addr_of_mut!(high)) };
     (low, high)
 }
 
@@ -709,7 +709,7 @@ pub fn exit_process(code: u32) -> ! {
 pub fn process_exit_code(process: Handle) -> Result<Option<u32>, WinError> {
     let mut code = 0u32;
     // SAFETY: `code` is a live `u32` written by `GetExitCodeProcess`.
-    unsafe { GetExitCodeProcess(process, &raw mut code) }.ok()?;
+    unsafe { GetExitCodeProcess(process, core::ptr::addr_of_mut!(code)) }.ok()?;
     if code == STILL_ACTIVE { Ok(None) } else { Ok(Some(code)) }
 }
 
@@ -821,7 +821,7 @@ pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, W
         let mut needed = 0usize;
         // SAFETY: the null-list size probe writes only to the live SIZE_T output.
         let probe = unsafe {
-            InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, &raw mut needed)
+            InitializeProcThreadAttributeList(core::ptr::null_mut(), 1, 0, core::ptr::addr_of_mut!(needed))
         };
         if !probe.is_true() {
             let err = WinError::last();
@@ -836,7 +836,7 @@ pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, W
         // SAFETY: the exclusive pointer-aligned array holds at least `needed` bytes
         // and stays in place until the guard deletes the list. The size is a separate in/out.
         super::foundation::check_bool(unsafe {
-            InitializeProcThreadAttributeList(list_ptr, 1, 0, &raw mut needed)
+            InitializeProcThreadAttributeList(list_ptr, 1, 0, core::ptr::addr_of_mut!(needed))
         })?;
         _attr_guard = Some(AttrListGuard(list_ptr));
         // SAFETY: the list has one free slot. The nonempty HANDLE array is passed in
@@ -911,8 +911,8 @@ pub fn spawn_with_stdio(spec: SpawnStdio<'_>) -> Result<super::SpawnedProcess, W
             flags,
             env_ptr,
             dir_ptr,
-            core::ptr::from_ref(&startup).cast::<STARTUPINFOW>(),
-            &raw mut pi,
+            core::ptr::addr_of!(startup).cast::<STARTUPINFOW>(),
+            core::ptr::addr_of_mut!(pi),
         )
     })?;
     // SAFETY: `CreateProcessW` succeeded and returned newly created process and thread handles.
@@ -969,7 +969,7 @@ pub fn switch_to_thread() {
 pub fn numa_highest_node() -> Result<u32, WinError> {
     let mut highest = 0u32;
     // SAFETY: `highest` is a live `u32` the call writes; it keeps no pointer.
-    unsafe { GetNumaHighestNodeNumber(&raw mut highest) }.ok()?;
+    unsafe { GetNumaHighestNodeNumber(core::ptr::addr_of_mut!(highest)) }.ok()?;
     Ok(highest)
 }
 
@@ -1004,10 +1004,10 @@ pub fn get_process_times(process: Handle) -> Result<ProcessTimes, WinError> {
     super::foundation::check_bool(unsafe {
         GetProcessTimes(
             process,
-            &raw mut creation,
-            &raw mut exit,
-            &raw mut kernel,
-            &raw mut user,
+            core::ptr::addr_of_mut!(creation),
+            core::ptr::addr_of_mut!(exit),
+            core::ptr::addr_of_mut!(kernel),
+            core::ptr::addr_of_mut!(user),
         )
     })?;
     Ok(ProcessTimes {
@@ -1028,7 +1028,7 @@ pub fn get_system_times() -> Result<SystemTimes, WinError> {
     let mut user = zero;
     // SAFETY: all three `FILETIME` pointers are live stack outputs written by `GetSystemTimes`.
     super::foundation::check_bool(unsafe {
-        GetSystemTimes(&raw mut idle, &raw mut kernel, &raw mut user)
+        GetSystemTimes(core::ptr::addr_of_mut!(idle), core::ptr::addr_of_mut!(kernel), core::ptr::addr_of_mut!(user))
     })?;
     Ok(SystemTimes {
         idle_100ns: crate::win_pure::filetime_to_u64(idle.dwLowDateTime, idle.dwHighDateTime),

@@ -12,7 +12,7 @@ use core::{
     fmt,
     iter::FusedIterator,
     marker::PhantomData,
-    mem::{self, DropGuard},
+    mem,
     ptr::NonNull,
 };
 
@@ -20,6 +20,7 @@ use blaze_own::{AllocFailure, Brand, BrandedAlloc, DropWith, Refused};
 use blaze_swiss::{Ctrl, DEAD, EMPTY, find, find_or_vacant, live_tag};
 
 use crate::{
+    DropGuard,
     Equivalent, FixedState, KeyHash,
     raw::{self, Live, SLOTS, WHAT, fail},
 };
