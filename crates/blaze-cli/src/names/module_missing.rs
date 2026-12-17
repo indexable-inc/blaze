@@ -16,6 +16,7 @@
 //! line (engine_lines.rs, the `seen` fold).
 
 use blaze_own::SharedAlloc;
+use bstd::safety::IntNarrowExt;
 use blaze_scope::resolve::{CrateNames, NamesNote};
 use blaze_scope::task::{Loc, LowerNoteKind, WalkNote};
 
@@ -40,7 +41,7 @@ pub(crate) struct ModuleMissing {
 pub(crate) fn findings(c: &CrateNames<'_>, kept: SharedAlloc<'static>) -> blaze_own::Vec<ModuleMissing, SharedAlloc<'static>> {
     let mut own = blaze_own::Vec::new_in(kept);
     let mut push = |rule: u16, at: Loc, places: [&str; 2]| {
-        let Some(file) = c.files.get(at.file as usize).copied() else { return };
+        let Some(file) = c.files.get(bstd::int::idx(at.file)).copied() else { return };
         if !file.path.starts_with("/0/") {
             return;
         }
@@ -54,10 +55,10 @@ pub(crate) fn findings(c: &CrateNames<'_>, kept: SharedAlloc<'static>) -> blaze_
                 let entry = item.range.of(file.text);
                 range = match item.name {
                     Some(name) => {
-                        let head = entry.get(..name.start as usize).map_or("", str::trim_end);
+                        let head = entry.get(..bstd::int::idx(name.start)).map_or("", str::trim_end);
                         let start = match head.strip_suffix("mod") {
                             // The prefix cannot exceed name.start bytes.
-                            Some(before) => before.len() as u32,
+                            Some(before) => before.len().sat_u32(),
                             None => name.start,
                         };
                         (start, name.end)

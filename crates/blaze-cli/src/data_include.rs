@@ -85,7 +85,7 @@ pub(crate) fn data_includes<'t, 'f>(text: &'t str, frame: &'f Frame) -> Result<V
         if matches!(kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
             continue;
         }
-        let word = text.get(start as usize..end as usize).ok_or("include token is outside its source")?;
+        let word = text.get(bstd::int::idx(start)..bstd::int::idx(end)).ok_or("include token is outside its source")?;
         at = match (at, kind) {
             (At::Name { place }, TokenKind::Bang) => At::Bang { place },
             (At::Bang { place }, TokenKind::OpenParen) => At::Open { place, close: TokenKind::CloseParen },

@@ -431,7 +431,7 @@ mod pinned {
                         .map_err(|error| invalid(super::shard_refusal(error, "cannot read global shard extent")))?
                         .ok_or_else(|| invalid("missing global shard extent"))?;
                     verify_extent(&extent, ExtentFamily::PrivShard, entry.identity, key).map_err(invalid)?;
-                    Projection::Extent(extent.bytes as *const [u8])
+                    Projection::Extent(core::ptr::from_ref(extent.bytes))
                 }
                 ShardSlot::Record(key) => Projection::Record(key),
             };
@@ -439,10 +439,10 @@ mod pinned {
         }
         let owner = Arc::new_in(snap, alloc);
         projections.into_iter().map(|projection| {
-            let bytes = match projection {
+            let bytes: *const [u8] = match projection {
                 Projection::Extent(bytes) => bytes,
                 Projection::Record(key) => owner.get(&blaze_cas::Key(key.0)).map_err(PlaceError::Snapshot)?
-                    .ok_or_else(|| invalid("missing global shard record"))? as *const [u8],
+                    .ok_or_else(|| invalid("missing global shard record"))?,
             };
             Ok(Stored { _owner: owner.share(), bytes })
         }).collect()
@@ -802,7 +802,7 @@ impl Globals {
             }
             items.sort_unstable_by_key(|item| item.key);
             let buf = SealedShardBuf::new_in(&items, &[], alloc)
-                .map_err(|_| CliError::Text { what: "could not seal the closed dependency's head shard" })?;
+                .map_err(|error| super::EngineCheckError::Shard { what: "could not seal the closed dependency's head shard", error })?;
             drop(items);
             let identity = unit.identity.store_id();
             let key = generation(identity, buf.as_bytes());

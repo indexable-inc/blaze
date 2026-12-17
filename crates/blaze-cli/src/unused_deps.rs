@@ -36,6 +36,9 @@ use blaze_ids::ContentId;
 use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
 use blaze_manifest::layout;
 use blaze_own::Vec;
+// Layout and decoded members borrow different frames. Their nested vectors
+// must be covariant so collect can borrow either table for the same walk.
+use blaze_build_script::guarded::GuardedVec;
 use bstd::Cx;
 use bstd::fs::{Dir, ReadWrite};
 use bstd::mem::{Bytes, Frame};
@@ -111,7 +114,7 @@ impl UnusedDepLevel {
 /// different prefix sets can never collide under one key across target/bin switches or edits).
 pub(crate) fn semantic_deps_key(bytes: &[u8]) -> Key {
     let mut h = blaze_ids::Hasher::new(SEMANTIC_DEPS_DOMAIN);
-    h.update(&(bytes.len() as u64).to_le_bytes());
+    h.update(&(bstd::int::Cast::<usize, u64>::widen(bytes.len())).to_le_bytes());
     h.update(bytes);
     Key(h.finish())
 }
@@ -120,7 +123,7 @@ pub(crate) fn semantic_deps_key(bytes: &[u8]) -> Key {
 /// content-addressed `BSD1` CAS key (`Locate::Source(bsd1_key.0)`).
 pub(crate) fn semantic_deps_part_name(task_name: Name) -> Name {
     let mut h = blaze_ids::Hasher::new(SEMANTIC_DEPS_PART_DOMAIN);
-    h.update(&[task_name.kind as u8]);
+    h.update(&[task_name.kind.wire_byte()]);
     h.update(&task_name.subject.0);
     Name::new(task_name.kind, h.finish())
 }
@@ -304,7 +307,7 @@ pub(crate) fn encode_member_deps<A: core::alloc::Allocator>(
 pub(crate) fn decode_member_deps<'f>(
     mut bytes: &[u8],
     frame: &'f Frame,
-) -> Option<Vec<MemberDeps<'f>, &'f Frame>> {
+) -> Option<GuardedVec<'f, MemberDeps<'f>>> {
     let magic = bytes.get(..4)?;
     if magic != MEMBER_DEPS_MAGIC {
         return None;
@@ -316,7 +319,7 @@ pub(crate) fn decode_member_deps<'f>(
     if count > bytes.len() / 61 {
         return None;
     }
-    let mut out = Vec::with_capacity_in(count, frame);
+    let mut out = GuardedVec::with_capacity_in(count, frame.arena().alloc());
     for _ in 0..count {
         let manifest_path = read_str(&mut bytes, frame)?;
         let subj = bytes.get(..32)?.try_into().ok()?;
@@ -329,7 +332,7 @@ pub(crate) fn decode_member_deps<'f>(
         if bin_len > bytes.len() / 4 {
             return None;
         }
-        let mut bin_roots = Vec::with_capacity_in(bin_len, frame);
+        let mut bin_roots = GuardedVec::with_capacity_in(bin_len, frame.arena().alloc());
         for _ in 0..bin_len {
             bin_roots.push(read_str(&mut bytes, frame)?);
         }
@@ -348,7 +351,7 @@ pub(crate) fn decode_member_deps<'f>(
         if dev_len > bytes.len() / 4 {
             return None;
         }
-        let mut dev_roots = Vec::with_capacity_in(dev_len, frame);
+        let mut dev_roots = GuardedVec::with_capacity_in(dev_len, frame.arena().alloc());
         for _ in 0..dev_len {
             dev_roots.push(read_str(&mut bytes, frame)?);
         }
@@ -364,7 +367,7 @@ pub(crate) fn decode_member_deps<'f>(
         if dep_len > bytes.len() / 22 {
             return None;
         }
-        let mut deps = Vec::with_capacity_in(dep_len, frame);
+        let mut deps = GuardedVec::with_capacity_in(dep_len, frame.arena().alloc());
         for _ in 0..dep_len {
             let key = read_str(&mut bytes, frame)?;
             let package = read_str(&mut bytes, frame)?;
@@ -448,14 +451,14 @@ pub(crate) struct MemberDeps<'f> {
     pub(crate) dir: &'f str,
     pub(crate) package: &'f str,
     pub(crate) lib_root: Option<&'f str>,
-    pub(crate) bin_roots: Vec<&'f str, &'f Frame>,
+    pub(crate) bin_roots: GuardedVec<'f, &'f str>,
     pub(crate) has_build_script: bool,
     pub(crate) build_script_path: Option<&'f str>,
     pub(crate) has_refused_targets: bool,
-    pub(crate) dev_roots: Vec<&'f str, &'f Frame>,
+    pub(crate) dev_roots: GuardedVec<'f, &'f str>,
     /// Lint level configured via `[lints]` (and `[workspace.lints]` when `lints.workspace = true`).
     pub(crate) manifest_lint_level: Option<UnusedDepLevel>,
-    pub(crate) deps: Vec<DeclaredDep<'f>, &'f Frame>,
+    pub(crate) deps: GuardedVec<'f, DeclaredDep<'f>>,
 }
 
 /// Normalize a Cargo dependency key to its Rust crate identifier (`-` -> `_`) in `frame`.
@@ -591,7 +594,7 @@ pub(crate) fn parse_crate_root_lint_level(text: &str) -> Option<UnusedDepLevel> 
             loop {
                 let token = self.tokens.next()?;
                 let start = self.pos;
-                self.pos = start.saturating_add(token.len as usize);
+                self.pos = start.saturating_add(bstd::int::idx(token.len));
                 match token.kind {
                     TokenKind::Whitespace
                     | TokenKind::LineComment { .. }
@@ -727,8 +730,8 @@ pub(crate) fn extract_from_layout<'f>(
     texts: &blaze_own::FrameTexts<'_>,
     root_manifest_text: &str,
     frame: &'f Frame,
-) -> Vec<MemberDeps<'f>, &'f Frame> {
-    let mut out = Vec::with_capacity_in(units.members.len(), frame);
+) -> GuardedVec<'f, MemberDeps<'f>> {
+    let mut out = GuardedVec::with_capacity_in(units.members.len(), frame.arena().alloc());
     for member in units.members.iter() {
         let id = usize::try_from(member.manifest.0).unwrap_or(usize::MAX);
         if id >= paths.len() {
@@ -741,20 +744,20 @@ pub(crate) fn extract_from_layout<'f>(
         let package = frame.alloc_str(member.name.as_str());
         let lib_root: Option<&'f str> =
             member.lib.as_ref().map(|t| &*frame.alloc_str(t.root.as_str()));
-        let mut bin_roots: Vec<&'f str, &'f Frame> =
-            Vec::with_capacity_in(member.bins.len(), frame);
+        let mut bin_roots: GuardedVec<'f, &'f str> =
+            GuardedVec::with_capacity_in(member.bins.len(), frame.arena().alloc());
         for bin in member.bins.iter() {
             bin_roots.push(&*frame.alloc_str(bin.root.as_str()));
         }
         let build_script_path: Option<&'f str> =
             member.build.as_ref().map(|t| &*frame.alloc_str(t.root.as_str()));
-        let mut dev_roots: Vec<&'f str, &'f Frame> =
-            Vec::with_capacity_in(member.extras.len(), frame);
+        let mut dev_roots: GuardedVec<'f, &'f str> =
+            GuardedVec::with_capacity_in(member.extras.len(), frame.arena().alloc());
         for extra in member.extras.iter() {
             dev_roots.push(&*frame.alloc_str(extra.root.as_str()));
         }
         let manifest_lint_level = parse_manifest_lint_level(manifest_text, root_manifest_text);
-        let mut deps = Vec::new_in(frame);
+        let mut deps = GuardedVec::new_in(frame.arena().alloc());
         let blaze_ed = member.edition.blaze.is_some();
         for dep in member.dependencies.iter() {
             // Skip toolchain lines (`bstd` / `blaze-std` in blaze editions): `TOOLCHAIN_NAMED` owns those.
@@ -1173,7 +1176,7 @@ pub(crate) fn collect<'a>(
         .map_err(blaze_engine::EngineError::from)
         .map_err(crate::engine_check::EngineCheckError::Engine)?
         .map(|r| r.key);
-    let decoded: Option<Vec<MemberDeps<'_>, &Frame>> = match laid {
+    let decoded: Option<GuardedVec<'_, MemberDeps<'_>>> = match laid {
         Some(laid) => {
             if let Some(ukey) = units_key {
                 let key = member_deps_key(ukey);
@@ -1231,12 +1234,12 @@ pub(crate) fn collect<'a>(
                 Kind::Units | Kind::UnitGraph | Kind::CrateScope | Kind::Script | Kind::MacroModule
             )
         });
-    let mut dirs: Vec<(&str, usize), &Frame> = Vec::with_capacity_in(members.len(), frame);
-    dirs.extend(members.iter().enumerate().map(|(i, m)| (m.dir, i)));
+    let mut dirs: GuardedVec<'_, (&str, usize)> = GuardedVec::with_capacity_in(members.len(), frame.arena().alloc());
+    dirs.extend_from_iter(members.iter().enumerate().map(|(i, m)| (m.dir, i)));
     dirs.sort_unstable();
-    let mut dirty_members: Option<Vec<usize, &Frame>> = None;
+    let mut dirty_members: Option<GuardedVec<'_, usize>> = None;
     if leaf_only_incremental {
-        let mut dirty: Vec<usize, &Frame> = Vec::new_in(frame);
+        let mut dirty: GuardedVec<'_, usize> = GuardedVec::new_in(frame.arena().alloc());
         for &name in finished.entered.iter() {
             if name.kind != Kind::FileItems {
                 continue;
@@ -1258,15 +1261,15 @@ pub(crate) fn collect<'a>(
 
     // Partition once. Formerly each member scanned every outlined file, and
     // every such lookup in turn scanned every member to find the owner.
-    let mut incomplete: Vec<bool, &Frame> = Vec::with_capacity_in(members.len(), frame);
-    incomplete.extend(members.iter().map(|m| m.has_refused_targets));
+    let mut incomplete: GuardedVec<'_, bool> = GuardedVec::with_capacity_in(members.len(), frame.arena().alloc());
+    incomplete.extend_from_iter(members.iter().map(|m| m.has_refused_targets));
     let invalid_owner = || CliError::Text { what: "invalid member index while checking unused dependencies" };
     for &path in skipped_roots {
         if let Some(owner) = owner_member(path, &dirs) {
             *incomplete.get_mut(owner).ok_or_else(invalid_owner)? = true;
         }
     }
-    let mut files = Vec::with_capacity_in(outlined.len(), frame);
+    let mut files = GuardedVec::with_capacity_in(outlined.len(), frame.arena().alloc());
     for (i, one) in outlined.iter().enumerate() {
         let Ok(path) = core::str::from_utf8(&one.path) else { return Ok(false) };
         let Some(owner) = owner_member(path, &dirs) else { continue };
@@ -1286,7 +1289,7 @@ pub(crate) fn collect<'a>(
         }
     }
     files.sort_unstable();
-    let mut rows = Vec::with_capacity_in(crate_count, frame);
+    let mut rows = GuardedVec::with_capacity_in(crate_count, frame.arena().alloc());
     for r in 0..crate_count {
         if list.member(r) {
             rows.push((list.package(r), r));
@@ -1320,7 +1323,7 @@ pub(crate) fn collect<'a>(
                 .any(|d| matches!(d.kind, layout::DepKind::Normal | layout::DepKind::Dev));
             let has_build_deps = member.deps.iter().any(|d| d.kind == layout::DepKind::Build);
             let code_allowed = if has_code_deps {
-                let mut code_roots: Vec<&str, &Frame> = Vec::new_in(frame);
+                let mut code_roots: GuardedVec<'_, &str> = GuardedVec::new_in(frame.arena().alloc());
                 if let Some(lib) = member.lib_root {
                     code_roots.push(lib);
                 }
@@ -1340,7 +1343,7 @@ pub(crate) fn collect<'a>(
                 true
             };
             let build_allowed = if has_build_deps {
-                let mut build_roots: Vec<&str, &Frame> = Vec::new_in(frame);
+                let mut build_roots: GuardedVec<'_, &str> = GuardedVec::new_in(frame.arena().alloc());
                 if let Some(bp) = member.build_script_path {
                     build_roots.push(bp);
                 }
@@ -1376,7 +1379,7 @@ pub(crate) fn collect<'a>(
         }
 
         // Partition this member's checked crates in `CrateList` into Normal, Dev, and Build units.
-        let mut member_units: Vec<(usize, MemberUnitKind), &Frame> = Vec::new_in(frame);
+        let mut member_units: GuardedVec<'_, (usize, MemberUnitKind)> = GuardedVec::new_in(frame.arena().alloc());
         let mut has_dev_unit = false;
         let mut has_build_unit = false;
         for &(_, r) in member_rows {
@@ -1402,11 +1405,11 @@ pub(crate) fn collect<'a>(
         // Map each declared dependency to its exact target crate prefix(es) and crate-list rows
         // via `list.deps_named(r)` (deferring `dep_is_link_or_runtime_provider` to Step 3 so used
         // dependencies never trigger extra `CrateScope` header probes).
-        let mut dep_prefixes: Vec<Vec<[u8; 8], &Frame>, &Frame> =
-            Vec::with_capacity_in(member.deps.len(), frame);
-        let mut dep_rows: Vec<Vec<usize, &Frame>, &Frame> =
-            Vec::with_capacity_in(member.deps.len(), frame);
-        let mut dep_unmapped: Vec<bool, &Frame> = Vec::with_capacity_in(member.deps.len(), frame);
+        let mut dep_prefixes: GuardedVec<'_, GuardedVec<'_, [u8; 8]>> =
+            GuardedVec::with_capacity_in(member.deps.len(), frame.arena().alloc());
+        let mut dep_rows: GuardedVec<'_, GuardedVec<'_, usize>> =
+            GuardedVec::with_capacity_in(member.deps.len(), frame.arena().alloc());
+        let mut dep_unmapped: GuardedVec<'_, bool> = GuardedVec::with_capacity_in(member.deps.len(), frame.arena().alloc());
 
         // Index each edge once per applicable table. An explicit alias claims the
         // edge before the unrenamed dependency in the same package and table.
@@ -1426,7 +1429,7 @@ pub(crate) fn collect<'a>(
                 for &kind in tables {
                     let table = table_tag(kind);
                     let alias = renamed.contains(&(table, package, extern_name)).then_some(extern_name);
-                    edges.entry((table, package, alias)).or_insert_with(|| Vec::new_in(frame)).push(row);
+                    edges.entry((table, package, alias)).or_insert_with(|| GuardedVec::new_in(frame.arena().alloc())).push(row);
                 }
             }
         }
@@ -1435,10 +1438,10 @@ pub(crate) fn collect<'a>(
         for dep in member.deps.iter() {
             let key = (table_tag(dep.kind), dep.package, dep.renamed.then_some(dep.key_ident));
             let hits = edges.get(&key).map_or(&[][..], |rows| rows.as_slice());
-            let mut rows = Vec::from_slice_in(hits, frame);
+            let mut rows = GuardedVec::from_slice_in(hits, frame.arena().alloc());
             rows.sort_unstable();
             rows.dedup();
-            let mut prefixes = Vec::with_capacity_in(rows.len(), frame);
+            let mut prefixes = GuardedVec::with_capacity_in(rows.len(), frame.arena().alloc());
             for &row in rows.iter() {
                 prefixes.push(list.key(row).prefix());
             }
@@ -1470,8 +1473,8 @@ pub(crate) fn collect<'a>(
         }
 
         // Build deduplicated target prefix lists for code (Normal + Dev) and build (Build) crates.
-        let mut code_targets: Vec<[u8; 8], &Frame> = Vec::with_capacity_in(code_count, frame);
-        let mut build_targets: Vec<[u8; 8], &Frame> = Vec::with_capacity_in(build_count, frame);
+        let mut code_targets: GuardedVec<'_, [u8; 8]> = GuardedVec::with_capacity_in(code_count, frame.arena().alloc());
+        let mut build_targets: GuardedVec<'_, [u8; 8]> = GuardedVec::with_capacity_in(build_count, frame.arena().alloc());
         for (dep, (&unmapped, prefixes)) in
             member.deps.iter().zip(dep_unmapped.iter().zip(dep_prefixes.iter()))
         {
@@ -1488,18 +1491,18 @@ pub(crate) fn collect<'a>(
         build_targets.sort_unstable();
         build_targets.dedup();
 
-        let mut code_used: Vec<bool, &Frame> = Vec::with_capacity_in(code_targets.len(), frame);
-        code_used.extend(code_targets.iter().map(|_| false));
-        let mut build_used: Vec<bool, &Frame> = Vec::with_capacity_in(build_targets.len(), frame);
-        build_used.extend(build_targets.iter().map(|_| false));
+        let mut code_used: GuardedVec<'_, bool> = GuardedVec::with_capacity_in(code_targets.len(), frame.arena().alloc());
+        code_used.resize(code_targets.len(), false);
+        let mut build_used: GuardedVec<'_, bool> = GuardedVec::with_capacity_in(build_targets.len(), frame.arena().alloc());
+        build_used.resize(build_targets.len(), false);
 
         // 1. Check `CrateScope` `BSD1` semantic records for every crate unit of this member,
         //    and record the member's `CrateScope` record keys so Step 2 can enumerate ALL files
         //    of standing crates even when `outlined` holds only newly-edited files.
         let mut code_complete = true;
         let mut build_complete = true;
-        let mut member_scope_keys: Vec<(usize, MemberUnitKind, Key), &Frame> =
-            Vec::with_capacity_in(member_units.len(), frame);
+        let mut member_scope_keys: GuardedVec<'_, (usize, MemberUnitKind, Key)> =
+            GuardedVec::with_capacity_in(member_units.len(), frame.arena().alloc());
         for &(r, unit_kind) in member_units.iter() {
             let (targets, used, complete) = match unit_kind {
                 MemberUnitKind::Normal | MemberUnitKind::Dev => {
@@ -1549,7 +1552,7 @@ pub(crate) fn collect<'a>(
         let need_build_tasks = !build_targets.is_empty() && !all_used(&build_used);
         if need_code_tasks || need_build_tasks {
             let erased = blaze_own::Erased::new(frame);
-            let mut member_files: Vec<(Name, bool), &Frame> = Vec::new_in(frame);
+            let mut member_files: GuardedVec<'_, (Name, bool)> = GuardedVec::new_in(frame.arena().alloc());
             for &(r, unit_kind, scope_record_key) in member_scope_keys.iter() {
                 let is_build_unit = unit_kind == MemberUnitKind::Build;
                 if is_build_unit {
@@ -1751,7 +1754,7 @@ pub(crate) fn collect<'a>(
                     if let Some(cached) = code_level_cache {
                         cached
                     } else {
-                        let mut roots: Vec<&str, &Frame> = Vec::new_in(frame);
+                        let mut roots: GuardedVec<'_, &str> = GuardedVec::new_in(frame.arena().alloc());
                         if let Some(lib) = member.lib_root {
                             roots.push(lib);
                         }
@@ -1773,7 +1776,7 @@ pub(crate) fn collect<'a>(
                     if let Some(cached) = build_level_cache {
                         cached
                     } else {
-                        let mut roots: Vec<&str, &Frame> = Vec::new_in(frame);
+                        let mut roots: GuardedVec<'_, &str> = GuardedVec::new_in(frame.arena().alloc());
                         if let Some(bp) = member.build_script_path {
                             roots.push(bp);
                         }
@@ -1971,11 +1974,11 @@ mod tests {
     #[test]
     fn member_deps_bmd1_round_trips_and_rejects_corrupt_bytes() {
         let frame = bstd::test::expect_ok(Frame::with_reserve(1 << 20, bstd::mem::Tag::Other));
-        let mut bin_roots = Vec::new_in(&frame);
+        let mut bin_roots = GuardedVec::new_in(frame.arena().alloc());
         bin_roots.push("app/src/main.rs");
-        let mut dev_roots = Vec::new_in(&frame);
+        let mut dev_roots = GuardedVec::new_in(frame.arena().alloc());
         dev_roots.push("app/tests/it.rs");
-        let mut deps = Vec::new_in(&frame);
+        let mut deps = GuardedVec::new_in(frame.arena().alloc());
         deps.push(DeclaredDep {
             key: "blaze-std",
             package: "blaze-std",
@@ -2053,13 +2056,8 @@ mod tests {
 
         use crate::store::{CommandStore, Facts, Home, Store};
 
-        macro_rules! ok_must {
-            ($expr:expr, $msg:expr) => {
-                match $expr {
-                    Ok(v) => v,
-                    Err(e) => panic!("{}: {:?}", $msg, e),
-                }
-            };
+        fn ok_must<T, E: core::fmt::Debug>(result: Result<T, E>, message: &str) -> T {
+            result.expect(message)
         }
 
         let io = Io::simulated(SimWorld::new(41, Limits::USUAL));
@@ -2068,15 +2066,15 @@ mod tests {
         let err = io.need_err().expect("err");
         let clock = io.need_clock().expect("clock");
         let home =
-            ok_must!(Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))), "home");
+            ok_must(Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))), "home");
         let heap = blaze_own::testing::heap();
-        let lent = ok_must!(
+        let lent = ok_must(
             home.open_store(&Settings::default(), Facts { boot: Some(1), nonce: 41 }, heap.alloc()),
             "open store"
         );
         let frame = cx.frame();
         let erased = blaze_own::Erased::new(frame);
-        let mut store = ok_must!(
+        let mut store = ok_must(
             CommandStore::new(&cx, &lent, false, 0, None, clock, &err, erased.handle()),
             "command store"
         );
@@ -2109,7 +2107,7 @@ mod tests {
         // Put all three BSD1 records and their listed Signature BDR4 records into the SAME store.
         let mut head_record_keys = std::vec::Vec::new();
         for (k, bytes) in [(k_40, &bsd_40), (k_160, &bsd_160), (k_184, &bsd_184)] {
-            ok_must!(store.put(&cx, k, bytes.as_slice()), "put BSD1 without TwoValues");
+            ok_must(store.put(&cx, k, bytes.as_slice()), "put BSD1 without TwoValues");
             let part = blaze_drive::Part {
                 name: semantic_deps_part_name(sig_name),
                 locate: blaze_drive::Locate::Source(k.0),
@@ -2136,20 +2134,20 @@ mod tests {
                 core::slice::from_ref(&part),
                 sig_payload,
             );
-            ok_must!(
+            ok_must(
                 store.put_parts(&cx, rec_key, &[head.as_slice(), sig_payload]),
                 "put listed Signature BDR4 without TwoValues"
             );
             head_record_keys.push((rec_key, k));
         }
-        ok_must!(store.commit_puts(), "commit Heads wave 0");
+        ok_must(store.commit_puts(), "commit Heads wave 0");
         assert_ne!(head_record_keys[0].0, head_record_keys[1].0);
         assert_ne!(head_record_keys[0].0, head_record_keys[2].0);
 
         // Verify each Signature BDR4 record resolves back to its exact BSD1 payload.
         let mut kept: blaze_engine::SVec<'_, Key> = blaze_engine::SVec::new_in(heap.shared());
         let mut used_22 = [false; 22];
-        assert!(ok_must!(
+        assert!(ok_must(
             check_bdr4_part_semantic_deps(
                 &cx,
                 &mut store,
@@ -2180,7 +2178,7 @@ mod tests {
 
         let mut body_rec_keys = std::vec::Vec::new();
         for (k, bytes) in [(k_32, &bsd_32), (k_16, &bsd_16)] {
-            ok_must!(store.put(&cx, k, bytes.as_slice()), "put body BSD1 without TwoValues");
+            ok_must(store.put(&cx, k, bytes.as_slice()), "put body BSD1 without TwoValues");
             let mut brf2 = Vec::new_in(heap.alloc());
             crate::engine_body_facts::write_with_body_ir(
                 crate::engine_body_facts::Class::Clean,
@@ -2205,17 +2203,17 @@ mod tests {
                 brf2.len(),
                 heap.alloc(),
             );
-            ok_must!(
+            ok_must(
                 store.put_parts(&cx, rec_key, &[head.as_slice(), brf2.as_slice()]),
                 "put BRF2 Form 5 without TwoValues"
             );
             body_rec_keys.push(rec_key);
         }
-        ok_must!(store.commit_puts(), "commit Bodies wave 0");
+        ok_must(store.commit_puts(), "commit Bodies wave 0");
         assert_ne!(body_rec_keys[0], body_rec_keys[1]);
 
         let mut used_b3 = [false; 3];
-        assert!(ok_must!(
+        assert!(ok_must(
             check_body_facts_semantic_deps(
                 &cx,
                 &mut store,
@@ -2228,7 +2226,7 @@ mod tests {
         ));
         assert_eq!(used_b3, [true, true, true]);
         let mut used_b1 = [false; 3];
-        assert!(ok_must!(
+        assert!(ok_must(
             check_body_facts_semantic_deps(
                 &cx,
                 &mut store,
@@ -2244,8 +2242,8 @@ mod tests {
         // --- 3. Rule-25 deduplication: identical BSD1 payload re-put under same key succeeds.
         let bsd_16_dup = encode_semantic_deps(&b1, std::alloc::Global);
         assert_eq!(semantic_deps_key(&bsd_16_dup), k_16);
-        ok_must!(store.put(&cx, k_16, bsd_16_dup.as_slice()), "idempotent duplicate BSD1 put");
-        ok_must!(store.commit_puts(), "commit idempotent duplicate BSD1");
+        ok_must(store.put(&cx, k_16, bsd_16_dup.as_slice()), "idempotent duplicate BSD1 put");
+        ok_must(store.commit_puts(), "commit idempotent duplicate BSD1");
 
         // --- 4. BMD1 (`Units`): editing Cargo.toml changes `units_key` even with same `units_out`.
         let units_key_before = Key(ContentId([0x31; 32]));
@@ -2257,13 +2255,13 @@ mod tests {
         let legacy_key = {
             let mut h = blaze_ids::Hasher::new("blaze-cli semantic dep prefixes 1");
             h.update(SEMANTIC_DEPS_MAGIC);
-            h.update(&[sig_name.kind as u8]);
+            h.update(&[sig_name.kind.wire_byte()]);
             h.update(&sig_name.subject.0);
             h.update(&sig_out.0);
             Key(h.finish())
         };
-        ok_must!(store.put(&cx, legacy_key, bsd_40.as_slice()), "legacy first put");
-        ok_must!(store.flush_puts(), "legacy commit");
+        ok_must(store.put(&cx, legacy_key, bsd_40.as_slice()), "legacy first put");
+        ok_must(store.flush_puts(), "legacy commit");
         let conflict = match store.put(&cx, legacy_key, bsd_184.as_slice()) {
             Ok(()) => store.flush_puts(),
             Err(e) => Err(e),

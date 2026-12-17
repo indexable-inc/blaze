@@ -83,6 +83,8 @@
 //! floor: 0 with the job sources), signatures lowered, cells found in the table, freezes made
 //! twice by a race, and constants evaluated against distinct constants.
 
+use crate::guarded::Scratch;
+use blaze_ladder::Covariant;
 use core::cell::{Cell as LocalCell, RefCell};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
@@ -469,10 +471,10 @@ pub(crate) struct TrackedOwners<'a> {
     clock: &'a bstd::clock::Clock,
     /// Project reads relative to the frozen cell's crate, including recursive requests.
     interface_reads: bool,
-    stack: RefCell<Vec<(Want, bool), Alloc<'static>>>,
+    stack: RefCell<Covariant<'static, blaze_own::cap::Vec<(Want, bool)>>>,
     refusal: LocalCell<Option<&'static str>>,
     /// Absolute data-file indices read by constant evaluations in this ask.
-    data_owners: RefCell<Vec<(usize, Option<Want>), Alloc<'static>>>,
+    data_owners: RefCell<Covariant<'static, blaze_own::cap::Vec<(usize, Option<Want>)>>>,
     closed_depth: LocalCell<u32>,
     closed_started: LocalCell<Option<bstd::clock::Instant>>,
     dep_freeze_ns: LocalCell<u64>,
@@ -491,9 +493,9 @@ impl<'a> TrackedOwners<'a> {
             once,
             clock,
             interface_reads,
-            stack: RefCell::new(Vec::new_in(alloc)),
+            stack: RefCell::new(Covariant::new(blaze_own::cap::Vec::new(), alloc)),
             refusal: LocalCell::new(None),
-            data_owners: RefCell::new(Vec::new_in(alloc)),
+            data_owners: RefCell::new(Covariant::new(blaze_own::cap::Vec::new(), alloc)),
             closed_depth: LocalCell::new(0),
             closed_started: LocalCell::new(None),
             dep_freeze_ns: LocalCell::new(0),
@@ -541,7 +543,9 @@ impl ReadOwners for TrackedOwners<'_> {
         if !is_closed {
             self.inner.names.read(TableRead::Names(blaze_scope::names_cells::NameCell::Item { key: owner.key() }));
         }
-        self.stack.borrow_mut().push((owner, is_closed));
+        let mut stack = self.stack.borrow_mut();
+        let owner_alloc = stack.get().1;
+        with alloc = owner_alloc { stack.push((owner, is_closed)); }
     }
 
     fn leave(&self) {
@@ -1526,8 +1530,8 @@ impl<R: HeadRecords> HeadsOnce<R> {
             if self.member_impl_tables_count.load(Ordering::Relaxed) >= MOST_MEMBER_IMPL_TABLES {
                 return false;
             }
-            let mut rows = Vec::new_in(alloc);
-            if !NamesSource::each_impl_row(records, ci, &mut |row| rows.push(row)) {
+            let mut rows = with alloc = alloc { Scratch::new() };
+            if !NamesSource::each_impl_row(records, ci, &mut |row| with alloc = alloc { rows.push(row) }) {
                 return false;
             }
             let done = impl_tables_task(records, ci, &rows, alloc);
@@ -1917,7 +1921,7 @@ pub(crate) struct OnceConsts<'r, 'n> {
     unit: [u8; 8],
     owner_scope: Option<&'r OpenConstScope<'r, 'n>>,
     refusal: Option<&'r dyn Fn() -> Option<&'static str>>,
-    scopes: Vec<([u8; 8], &'n ConstScope<'n>, Option<&'n TableSet<'n>>, &'n Index<'n>), Alloc<'static>>,
+    scopes: Scratch<'static, ([u8; 8], &'n ConstScope<'n>, Option<&'n TableSet<'n>>, &'n Index<'n>)>,
     sources: Option<&'n dyn blaze_ladder::front2::body_host::BodySources>,
     texts: Option<&'n crate::job_texts::JobTexts<'n>>,
     owners: Option<&'r TrackedOwners<'r>>,
@@ -1952,7 +1956,7 @@ impl<'r, 'n> OnceConsts<'r, 'n> {
             unit,
             owner_scope: None,
             refusal: None,
-            scopes: Vec::new_in(once.heap.alloc()),
+            scopes: with alloc = once.heap.alloc() { Scratch::new() },
             sources: None,
             texts: None,
             owners: None,
@@ -2112,7 +2116,7 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
                         None
                     };
                     check_owner(&scope.opened)?;
-                    self.scopes.insert_shift(at, (unit, scope, tables, index));
+                    with alloc = self.once.heap.alloc() { self.scopes.insert_shift(at, (unit, scope, tables, index)); }
                     at
                 }
             };
@@ -2211,7 +2215,9 @@ impl<'n> ConstValues<'n> for OnceConsts<'_, 'n> {
         if data_after > data_before {
             if let Some(owners) = self.owners {
                 let (owner, _) = current.ok_or_else(|| refuse("constant evaluated outside a head"))?;
-                owners.data_owners.borrow_mut().extend((data_before..data_after).map(|at| (at, Some(owner))));
+                let mut data = owners.data_owners.borrow_mut();
+                let owner_alloc = data.get().1;
+                with alloc = owner_alloc { data.extend_from_iter((data_before..data_after).map(|at| (at, Some(owner)))); }
             }
         }
         if res.is_ok() && data_after == data_before {
@@ -2580,12 +2586,12 @@ pub(crate) fn one_head<'n, 's: 'n>(
     // Keep the task's full data reads above. Each recursive outcome owns only
     // the files read while evaluating that cell, independent of sibling order.
     let data_owners = job.tracked.data_owners.borrow();
-    let mut owned_data = Vec::with_capacity_in(data_cells.len(), job.g);
+    let mut owned_data = with alloc = job.g { Scratch::with_capacity(data_cells.len()) };
     for (offset, id) in data_cells.into_iter().enumerate() {
         let owner = data_owners.binary_search_by_key(&(data_mark + offset), |&(at, _)| at)
-            .map_or(Some(want), |at| data_owners.get(at).and_then(|row| row.1));
+            .map_or(Some(want), |at| data_owners.as_slice().get(at).and_then(|row| row.1));
         if let Some(owner) = owner {
-            owned_data.push((owner, id));
+            with alloc = job.g { owned_data.push((owner, id)); }
         }
     }
     owned_data.sort_unstable_by_key(|&(owner, _)| want_bytes(owner));
@@ -2624,20 +2630,20 @@ const UNPLANNED_DATA_CELL: &str = "a data file read while evaluating a head's co
 
 /// Data-file cells read via `include_str!`/`include_bytes!` while evaluating a head's constant
 /// since `from` in `job.texts.data` (rule 21: every read file enters the cell's read list).
-fn data_read_cells<'n>(job: &JobCx<'_, '_, 'n, '_, '_>, from: usize) -> Option<Vec<CellId, Alloc<'static>>> {
+fn data_read_cells<'n>(job: &JobCx<'_, '_, 'n, '_, '_>, from: usize) -> Option<Scratch<'static, CellId>> {
     let data = job.texts.data.borrow();
     let slice = data.get(from..).unwrap_or(&[]);
-    let mut out: Vec<CellId, Alloc<'static>> = Vec::with_capacity_in(slice.len(), job.g);
+    let mut out: Scratch<'static, CellId> = with alloc = job.g { Scratch::with_capacity(slice.len()) };
     for &(path, _, bytes) in slice {
         let file = CellId { of: Name::file(path.as_bytes()), cell: WHOLE };
         let seen = bytes.map_or_else(crate::data_include::absent_out, crate::data_include::data_out);
         if job.view.cell(&file) == seen {
-            out.push(file);
+            with alloc = job.g { out.push(file); }
             continue;
         }
         let data_cell = CellId { of: file.of, cell: crate::engine_tasks::DATA };
         if job.view.cell(&data_cell) == seen {
-            out.push(data_cell);
+            with alloc = job.g { out.push(data_cell); }
             continue;
         }
         return None;
@@ -2667,25 +2673,25 @@ fn publish_since<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owner
     let g = job.g;
     // one_head groups each owner's data reads once, before traversing the
     // recursive results. A sibling's includes never enter this cell's key.
-    let add_data = |want: Want, reads: &mut Vec<CellId, Alloc<'static>>| {
+    let add_data = |want: Want, reads: &mut Scratch<'static, CellId>| {
         if data_cells.is_empty() {
             return;
         }
         let key = want_bytes(want);
         let start = data_cells.partition_point(|&(owner, _)| want_bytes(owner) < key);
         let before = reads.len();
-        reads.extend(data_cells.iter().skip(start).take_while(|row| row.0 == want).map(|row| row.1));
+        with alloc = g { reads.extend_from_iter(data_cells.iter().skip(start).take_while(|row| row.0 == want).map(|row| row.1)); }
         if reads.len() != before {
             reads.sort_unstable();
             reads.dedup();
         }
     };
-    let mut gave_up: Vec<(Want, Cause, Option<Want>, Vec<Want, Alloc<'static>>), Alloc<'static>> = Vec::new_in(g);
+    let mut gave_up: Scratch<'static, (Want, Cause, Option<Want>, Scratch<'static, Want>)> = with alloc = g { Scratch::new() };
     for (w, failure, heads) in source.failures_from(fail_mark) {
         let Some((cause, needs)) = published(w, failure, job.records, g) else { continue };
-        let mut owned_heads = Vec::with_capacity_in(heads.len(), g);
-        owned_heads.extend_from_slice(heads);
-        gave_up.push((w, cause, needs, owned_heads));
+        let mut owned_heads = with alloc = g { Scratch::with_capacity(heads.len()) };
+        with alloc = g { owned_heads.extend_from_slice(heads); }
+        with alloc = g { gave_up.push((w, cause, needs, owned_heads)); }
     }
     for (want, cause, needs, heads) in gave_up.iter() {
         let mut reads = cell_reads(job, owners, *want, &[])?;
@@ -2693,8 +2699,8 @@ fn publish_since<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owner
         let entry = FailedEntry { want: *want, cause: *cause, needs: *needs, reads: &reads, heads };
         publish_head(job.once.local, job.refusal, Err(entry), g)?;
     }
-    let mut fresh: Vec<Want, Alloc<'static>> = Vec::new_in(g);
-    fresh.extend(source.frozen_from(mark).map(|(w, _)| w));
+    let mut fresh: Scratch<'static, Want> = with alloc = g { Scratch::new() };
+    with alloc = g { fresh.extend_from_iter(source.frozen_from(mark).map(|(w, _)| w)); }
     for w in fresh.iter().copied() {
         let (frozen, read) = source.cell(w).map_err(|_| "a cell its job's source froze could not be read back (front2 tables/head.rs `HeadCells::cell`)")?;
         // A CLOSED dependency's head (lane H9): valid by its key, read as its crate's `WHOLE`
@@ -2730,18 +2736,18 @@ fn publish_since<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owner
 
 /// Cell `w`'s own reads as cells, sorted, each once (module docs): its names reads by owner, its
 /// evaluation's, and the text cell of each constant `consts` holds.
-fn cell_reads<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owners<'s>, w: Want, consts: &[(LibKey, u128)]) -> Result<Vec<CellId, Alloc<'static>>, &'static str> {
+fn cell_reads<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owners<'s>, w: Want, consts: &[(LibKey, u128)]) -> Result<Scratch<'static, CellId>, &'static str> {
     let g = job.g;
     // Recursive and direct freezes of this cell use the same receiver
     // pointers. Preserve their lookup dependencies on hits and failures too.
     let pointers = (job.pointer_reads)(w)?;
-    let mut out: Vec<CellId, Alloc<'static>> = Vec::with_capacity_in(16 + consts.len() + pointers.len(), g);
-    out.extend_from_slice(pointers);
-    names_of(job, owners, job.names, w, &mut |id| out.push(id))?;
-    names_of(job, owners, job.evals, w, &mut |id| out.push(id))?;
+    let mut out: Scratch<'static, CellId> = with alloc = g { Scratch::with_capacity(16 + consts.len() + pointers.len()) };
+    with alloc = g { out.extend_from_slice(pointers); }
+    names_of(job, owners, job.names, w, &mut |id| with alloc = g { out.push(id) })?;
+    names_of(job, owners, job.evals, w, &mut |id| with alloc = g { out.push(id) })?;
     for (c, _) in consts.iter() {
         match text_cell(job.records, job.subjects, *c) {
-            Ok(Some(id)) => out.push(id),
+            Ok(Some(id)) => with alloc = g { out.push(id) },
             // A builtin type: no text, no cell (engine_head_consts.rs `text_cell`).
             Ok(None) => {}
             Err(unplaced) => {
@@ -2940,11 +2946,11 @@ fn cell_semantic_deps(
     want: Want,
     heads: &[Want],
     consts: &[(LibKey, u128)],
-) -> Vec<[u8; 8], Alloc<'static>> {
-    let mut out: Vec<[u8; 8], Alloc<'static>> = Vec::new_in(job.g);
+) -> Scratch<'static, [u8; 8]> {
+    let mut out: Scratch<'static, [u8; 8]> = with alloc = job.g { Scratch::new() };
     let mut push = |prefix: [u8; 8]| {
         if prefix != [0u8; 8] {
-            out.push(prefix);
+            with alloc = job.g { out.push(prefix); }
         }
     };
     for recorder in [job.names, job.evals] {
@@ -3029,8 +3035,8 @@ fn reads_from<'n, 's: 'n>(
     }
     let mut seen: blaze_hash::HashSet<[u8; WANT_BYTES], Alloc<'static>> = blaze_hash::HashSet::with_capacity_in(heads.len() + 1, g);
     seen.insert(want_bytes(want));
-    let mut next: Vec<Want, Alloc<'static>> = Vec::with_capacity_in(heads.len(), g);
-    next.extend_from_slice(heads);
+    let mut next: Scratch<'static, Want> = with alloc = g { Scratch::with_capacity(heads.len()) };
+    with alloc = g { next.extend_from_slice(heads); }
     while let Some(w) = next.pop() {
         if !seen.insert(want_bytes(w)) {
             continue;
@@ -3062,7 +3068,7 @@ fn reads_from<'n, 's: 'n>(
                 for id in made.cells.iter() {
                     push(*id);
                 }
-                next.extend_from_slice(made.members);
+                with alloc = g { next.extend_from_slice(made.members); }
                 continue;
             }
             // A head no head task holds (its reader is refused by name, `HeadAt::Unlisted`): its
@@ -3078,7 +3084,7 @@ fn reads_from<'n, 's: 'n>(
         for id in read.iter() {
             push(*id);
         }
-        next.extend_from_slice(read_heads);
+        with alloc = g { next.extend_from_slice(read_heads); }
     }
     Ok(())
 }
@@ -3093,11 +3099,11 @@ fn cover<'j, 'n, 's: 'n>(job: &JobCx<'j, '_, 'n, '_, '_>, owners: &mut Owners<'s
         return Ok(held);
     }
     let g = job.g;
-    let mut cells: Vec<CellId, Alloc<'static>> = Vec::new_in(g);
-    let mut members: Vec<Want, Alloc<'static>> = Vec::new_in(g);
+    let mut cells: Scratch<'static, CellId> = with alloc = g { Scratch::new() };
+    let mut members: Scratch<'static, Want> = with alloc = g { Scratch::new() };
     let mut seen: blaze_hash::HashSet<[u8; WANT_BYTES], Alloc<'static>> = blaze_hash::HashSet::new_in(g);
-    let mut next: Vec<Want, Alloc<'static>> = Vec::new_in(g);
-    next.push(w);
+    let mut next: Scratch<'static, Want> = with alloc = g { Scratch::new() };
+    with alloc = g { next.push(w); }
     while let Some(x) = next.pop() {
         if !seen.insert(want_bytes(x)) {
             continue;
@@ -3107,29 +3113,29 @@ fn cover<'j, 'n, 's: 'n>(job: &JobCx<'j, '_, 'n, '_, '_>, owners: &mut Owners<'s
         }
         // A closed dependency's head met by the walk (lane H9): its crate's `WHOLE`, not followed.
         if let Keyed::Closed { scope, .. } = job.once.shared.keyed(x) {
-            cells.push(CellId { of: scope, cell: WHOLE });
+            with alloc = g { cells.push(CellId { of: scope, cell: WHOLE }); }
             continue;
         }
         match owners.place(job.records, &head_cell_id(x), g) {
-            Some(HeadAt::Dependency(scope)) => cells.push(CellId { of: scope, cell: WHOLE }),
+            Some(HeadAt::Dependency(scope)) => with alloc = g { cells.push(CellId { of: scope, cell: WHOLE }) },
             None | Some(HeadAt::Cell { .. } | HeadAt::OfTheBody(_) | HeadAt::Unlisted { .. }) => {
-                members.push(x);
+                with alloc = g { members.push(x); }
                 continue;
             }
         }
         // A head another reader covered already: its cover whole (a kept cover has no members).
         if x != w {
             if let Some(held) = job.once.cover_of(x) {
-                cells.extend_from_slice(held.cells);
-                next.extend_from_slice(held.members);
+                with alloc = g { cells.extend_from_slice(held.cells); }
+                with alloc = g { next.extend_from_slice(held.members); }
                 continue;
             }
         }
         let Some((read, read_heads)) = job.once.read_of(x) else {
             return Err("a head a dependency head's freeze read is not in the request's table of heads (engine_heads_once.rs `cover`)");
         };
-        cells.extend(read.iter().map(|id| coarse(job.members, *id)));
-        next.extend_from_slice(read_heads);
+        with alloc = g { cells.extend_from_iter(read.iter().map(|id| coarse(job.members, *id))); }
+        with alloc = g { next.extend_from_slice(read_heads); }
     }
     cells.sort_unstable();
     cells.dedup();
@@ -3171,10 +3177,10 @@ fn alone<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owners<'s>, w
     let result = head_result(job, &source, want, made);
     // Every head its freeze read, through the heads they read in turn, and each constant whose
     // value a cell it read holds.
-    let mut seen: Vec<Want, Alloc<'static>> = Vec::new_in(g);
-    let mut next: Vec<Want, Alloc<'static>> = Vec::new_in(g);
-    let mut values: Vec<LibKey, Alloc<'static>> = Vec::new_in(g);
-    next.push(want);
+    let mut seen: Scratch<'static, Want> = with alloc = g { Scratch::new() };
+    let mut next: Scratch<'static, Want> = with alloc = g { Scratch::new() };
+    let mut values: Scratch<'static, LibKey> = with alloc = g { Scratch::new() };
+    with alloc = g { next.push(want); }
     while let Some(w) = next.pop() {
         if seen.contains(&w) {
             continue;
@@ -3183,7 +3189,7 @@ fn alone<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owners<'s>, w
             failed.get_or_insert("its head's freeze read more heads than a head task follows (engine_heads_once.rs `MOST_HEAD_READS`)");
             break;
         }
-        seen.push(w);
+        with alloc = g { seen.push(w); }
         let pointers = (job.pointer_reads)(w).map_err(|why| {
             failed.get_or_insert(why);
             Cause::new(crate::engine_head_notes::RootKind::Engine, why)
@@ -3192,10 +3198,10 @@ fn alone<'n, 's: 'n>(job: &JobCx<'_, '_, 'n, '_, '_>, owners: &mut Owners<'s>, w
             push(id);
         }
         if let Ok((_, read)) = source.cell(w) {
-            next.extend(read.heads.iter().copied());
-            values.extend(read.consts.iter().map(|(c, _)| *c));
+            with alloc = g { next.extend_from_iter(read.heads.iter().copied()); }
+            with alloc = g { values.extend_from_iter(read.consts.iter().map(|(c, _)| *c)); }
         } else if let Some((_, heads)) = source.failure(w) {
-            next.extend_from_slice(heads);
+            with alloc = g { next.extend_from_slice(heads); }
         }
     }
     job.once.shared.lowered.fetch_add(u64::from(source.lowered.saturating_add(source.eval_lowered)), Ordering::Relaxed);

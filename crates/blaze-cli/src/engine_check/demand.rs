@@ -1,6 +1,7 @@
 //! Request-local body demand. The outline walk operates on base names. Only production
 //! tasks, with their concrete views and source keys, enter the final partition.
 use super::{CheckScope, Frame, Kind, Name, Planned, SVec, ScopedUnits, SharedAlloc};
+use blaze_build_script::guarded::GuardedVec;
 use blaze_ids::ContentId;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -208,13 +209,13 @@ pub(super) struct ReachableSourceFile<'a> {
 
 /// Pure sans-IO result of [`compute_reachable_body_names`].
 pub(super) struct ReachablePlan<'a> {
-    pub(super) root_bases: blaze_own::Vec<Name, &'a Frame>,
+    pub(super) root_bases: GuardedVec<'a, Name>,
     /// Sorted, deduplicated base `Kind::BodyCheck` names reachable from entry + soundness roots.
-    pub(super) reachable_bases: blaze_own::Vec<Name, &'a Frame>,
+    pub(super) reachable_bases: GuardedVec<'a, Name>,
     /// Sorted, deduplicated set of ALL base `Kind::BodyCheck` names positively mapped to an
     /// outline item. Any planned task whose base name is absent from `mapped_bases` is retained
     /// conservatively (fail-closed — only positively-mapped unreachable items are pruned).
-    pub(super) mapped_bases: blaze_own::Vec<Name, &'a Frame>,
+    pub(super) mapped_bases: GuardedVec<'a, Name>,
 }
 
 /// Traits whose methods can be invoked implicitly by the compiler (drop glue, operators,
@@ -340,13 +341,14 @@ fn scan_idents_in_slice<'a>(slice: &'a str, emit: &mut impl FnMut(&'a str)) {
 /// Extracts `orig as alias` rename edges from a `use` item's text into `aliases` as `(alias, orig)`.
 fn extract_use_aliases<'a>(
     use_text: &'a str,
-    aliases: &mut blaze_own::Vec<(&'a str, &'a str), &Frame>,
+    aliases: &mut GuardedVec<'_, (&'a str, &'a str)>,
+    frame: &Frame,
     mut imported: impl FnMut(&'a str),
 ) {
     use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
     let mut pos = 0usize;
     let mut prev_ident: Option<&'a str> = None;
-    let mut prefixes: blaze_own::Vec<Option<&'a str>, &Frame> = blaze_own::Vec::new_in(*aliases.allocator());
+    let mut prefixes: GuardedVec<'_, Option<&'a str>> = GuardedVec::new_in(frame.arena().alloc());
     let mut saw_as = false;
     let mut in_path = false;
     for tok in tokenize(use_text, FrontmatterAllowed::No, Cpu::BASELINE) {
@@ -419,7 +421,7 @@ pub(super) fn parse_impl_header<'a>(
     frame: &Frame,
 ) -> ParsedImplHeader<'a> {
     use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
-    let mut tokens: blaze_own::Vec<(TokenKind, &'a str), &Frame> = blaze_own::Vec::new_in(frame);
+    let mut tokens: GuardedVec<'_, (TokenKind, &'a str)> = GuardedVec::new_in(frame.arena().alloc());
     let mut pos = 0usize;
     for tok in tokenize(sig, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = pos;
@@ -452,7 +454,7 @@ pub(super) fn parse_impl_header<'a>(
     if !found_impl {
         return ParsedImplHeader { trait_name: None, explicit_foreign: false, uncertain: true };
     }
-    let mut generic_params: blaze_own::Vec<&'a str, &Frame> = blaze_own::Vec::new_in(frame);
+    let mut generic_params: GuardedVec<'_, &'a str> = GuardedVec::new_in(frame.arena().alloc());
     let mut uncertain = false;
     if matches!(slice.get(idx), Some((TokenKind::Lt, _))) {
         let mut depth = 0u32;
@@ -615,15 +617,16 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
 
     let entry_file_name = Name::file(entry_root.as_bytes());
     let total_entries = files.iter().try_fold(0usize, |sum, file| sum.checked_add(file.view.len()))?;
-    let mut nodes: blaze_own::Vec<Node<'a>, &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
-    let mut by_ident: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
+    let alloc = frame.arena().alloc();
+    let mut nodes: GuardedVec<'f, Node<'a>> = GuardedVec::with_capacity_in(total_entries, alloc);
+    let mut by_ident: GuardedVec<'f, (&'a str, usize)> = GuardedVec::with_capacity_in(total_entries, alloc);
     let mut defined_types: HashSet<&'a str, &'f Frame> = HashSet::new_in(frame);
     let mut defined_traits = blaze_own::BTreeSet::new_in(frame);
     let mut imported = blaze_own::BTreeSet::new_in(frame);
-    let mut aliases_by_target: HashMap<&'a str, blaze_own::Vec<&'a str, &'f Frame>, &'f Frame> = HashMap::new_in(frame);
-    let mut use_aliases: blaze_own::Vec<(&'a str, &'a str), &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut impl_nodes: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
-    let mut mapped_bases: blaze_own::Vec<Name, &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
+    let mut aliases_by_target: HashMap<&'a str, GuardedVec<'f, &'a str>, &'f Frame> = HashMap::new_in(frame);
+    let mut use_aliases: GuardedVec<'f, (&'a str, &'a str)> = GuardedVec::new_in(alloc);
+    let mut impl_nodes: GuardedVec<'f, usize> = GuardedVec::with_capacity_in(total_entries, alloc);
+    let mut mapped_bases: GuardedVec<'f, Name> = GuardedVec::with_capacity_in(total_entries, alloc);
 
     // Step A: Build item table & symbol indexes from `FileItemsView` headers (0 body lexing!).
     for (fi, file) in files.iter().enumerate() {
@@ -696,7 +699,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                             scan_idents_in_slice(full, &mut |name| {
                                 if name != unraw {
                                     aliases_by_target.entry(name)
-                                        .or_insert_with(|| blaze_own::Vec::new_in(frame))
+                                        .or_insert_with(|| GuardedVec::new_in(alloc))
                                         .push(unraw);
                                 }
                             });
@@ -715,7 +718,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
                     if let Some(use_slice) = item.range.get(file.text) {
                         // Program demand can span crates. A same-named trait elsewhere
                         // in the input doesn't prove an imported trait is local.
-                        extract_use_aliases(use_slice, &mut use_aliases, |name| {
+                        extract_use_aliases(use_slice, &mut use_aliases, frame, |name| {
                             imported.insert((fi, name));
                         });
                     }
@@ -729,8 +732,8 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     mapped_bases.dedup();
     if mapped_bases.is_empty() {
         return Some(ReachablePlan {
-            root_bases: blaze_own::Vec::new_in(frame),
-            reachable_bases: blaze_own::Vec::new_in(frame),
+            root_bases: GuardedVec::new_in(alloc),
+            reachable_bases: GuardedVec::new_in(alloc),
             mapped_bases,
         });
     }
@@ -740,13 +743,13 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     use_aliases.sort_unstable();
     use_aliases.dedup();
     for &(alias, target) in &use_aliases {
-        aliases_by_target.entry(target).or_insert_with(|| blaze_own::Vec::new_in(frame)).push(alias);
+        aliases_by_target.entry(target).or_insert_with(|| GuardedVec::new_in(alloc)).push(alias);
     }
 
     // A header can wait for a type event iff it names a concrete local type
     // or an alias leading to one. Compute this once, even for cyclic renames.
-    let mut pending_types: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
-    pending_types.extend(defined_types.iter().copied());
+    let mut pending_types: GuardedVec<'f, &'a str> = GuardedVec::new_in(alloc);
+    pending_types.extend_from_iter(defined_types.iter().copied());
     let mut local_types = HashSet::new_in(frame);
     while let Some(name) = pending_types.pop() {
         if local_types.insert(name) {
@@ -759,11 +762,11 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     // Index `impl` blocks by header type/trait names (lexing ONLY the tiny impl signature!),
     // resolving trait aliases through `use_aliases` so `use core::ops::Drop as Cleanup; impl Cleanup for Guard`
     // is still classified as an implicit trait.
-    let mut impl_infos: blaze_own::Vec<ImplInfo, &'f Frame> = blaze_own::Vec::with_capacity_in(impl_nodes.len(), frame);
-    let mut impls_by_type: HashMap<&'a str, blaze_own::Vec<usize, &'f Frame>, &'f Frame> = HashMap::new_in(frame);
-    let mut impls_by_trait: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::with_capacity_in(impl_nodes.len(), frame);
+    let mut impl_infos: GuardedVec<'f, ImplInfo> = GuardedVec::with_capacity_in(impl_nodes.len(), alloc);
+    let mut impls_by_type: HashMap<&'a str, GuardedVec<'f, usize>, &'f Frame> = HashMap::new_in(frame);
+    let mut impls_by_trait: GuardedVec<'f, (&'a str, usize)> = GuardedVec::with_capacity_in(impl_nodes.len(), alloc);
     let mut header_types: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
-    let mut alias_stack: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::with_capacity_in(use_aliases.len() + 1, frame);
+    let mut alias_stack: GuardedVec<'f, &'a str> = GuardedVec::with_capacity_in(use_aliases.len() + 1, alloc);
     let mut alias_seen = blaze_own::BTreeSet::new_in(frame);
     for &node_id in impl_nodes.iter() {
         let node = nodes.get(node_id)?;
@@ -799,7 +802,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
         for &ident in &header_types {
             if local_types.contains(ident) {
                 has_local_type = true;
-                impls_by_type.entry(ident).or_insert_with(|| blaze_own::Vec::new_in(frame)).push(impl_idx);
+                impls_by_type.entry(ident).or_insert_with(|| GuardedVec::new_in(alloc)).push(impl_idx);
             }
         }
         impl_infos.push(ImplInfo {
@@ -813,15 +816,16 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     impls_by_trait.dedup();
 
     // Step B: Seed Wave 0 (entry points + linker/runtime soundness roots).
-    let mut visited_nodes = blaze_own::Vec::from_elem_in(false, nodes.len(), frame);
+    let mut visited_nodes = GuardedVec::with_capacity_in(nodes.len(), alloc);
+    visited_nodes.resize(nodes.len(), false);
     let mut visited_idents: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
     // Now the local closure doubles as the set of type events still to fire.
     let mut unreached_types = local_types;
-    let mut frontier: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::with_capacity_in(nodes.len(), frame);
-    let mut next_frontier: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::with_capacity_in(nodes.len(), frame);
-    let mut pending_idents: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
+    let mut frontier: GuardedVec<'f, usize> = GuardedVec::with_capacity_in(nodes.len(), alloc);
+    let mut next_frontier: GuardedVec<'f, usize> = GuardedVec::with_capacity_in(nodes.len(), alloc);
+    let mut pending_idents: GuardedVec<'f, &'a str> = GuardedVec::new_in(alloc);
 
-    let seed_node = |node_id: usize, visited_nodes: &mut [bool], frontier: &mut blaze_own::Vec<usize, &'f Frame>| {
+    let seed_node = |node_id: usize, visited_nodes: &mut [bool], frontier: &mut GuardedVec<'f, usize>| {
         if let Some(slot) = visited_nodes.get_mut(node_id).filter(|slot| !**slot) {
             *slot = true;
             frontier.push(node_id);
@@ -830,7 +834,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
 
     // Each side becomes ready at most once. An impl with no concrete local
     // type (including a blanket impl) has no type event to wait for.
-    let activate_impl = |info: &ImplInfo, visited: &mut [bool], wave: &mut blaze_own::Vec<usize, &'f Frame>| -> Option<()> {
+    let activate_impl = |info: &ImplInfo, visited: &mut [bool], wave: &mut GuardedVec<'f, usize>| -> Option<()> {
         if info.trait_ready && info.type_ready {
             let id = info.node_id;
             seed_node(id, visited, wave);
@@ -843,7 +847,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
         Some(())
     };
 
-    let mut entry_items = blaze_own::Vec::from_slice_in(entry_items, frame);
+    let mut entry_items = GuardedVec::from_slice_in(entry_items, alloc);
     entry_items.sort_unstable();
     let mut entry_file_has_bodies = false;
     let mut entry_fn_seeded = false;
@@ -904,7 +908,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
         return None;
     }
 
-    let mut root_bases = blaze_own::Vec::new_in(frame);
+    let mut root_bases = GuardedVec::new_in(alloc);
     for &id in &frontier {
         if let Some(name) = nodes.get(id)?.base_body_name {
             root_bases.push(name);
@@ -1008,7 +1012,7 @@ pub(super) fn compute_reachable_body_names<'a, 'f>(
     }
 
     // Step D: Collect sorted base `Kind::BodyCheck` names for every reached body-bearing node.
-    let mut reachable_bases: blaze_own::Vec<Name, &'f Frame> = blaze_own::Vec::new_in(frame);
+    let mut reachable_bases: GuardedVec<'f, Name> = GuardedVec::new_in(alloc);
     for (node, &visited) in nodes.iter().zip(visited_nodes.iter()) {
         if let Some(base_name) = node.base_body_name.filter(|_| visited) {
             reachable_bases.push(base_name);
@@ -1051,8 +1055,8 @@ fn impl_paths_distinguish_trait_qualification_from_nested_types() {
 #[test]
 fn raw_keywords_survive_alias_lookup_and_impl_indexing() {
     let frame = Frame::new(bstd::mem::Tag::Query).expect("frame");
-    let mut aliases = blaze_own::Vec::new_in(&frame);
-    extract_use_aliases("use crate::{r#as as r#type, r#match as invoke};", &mut aliases, |_| {});
+    let mut aliases = GuardedVec::new_in(frame.arena().alloc());
+    extract_use_aliases("use crate::{r#as as r#type, r#match as invoke};", &mut aliases, &frame, |_| {});
     aliases.sort_unstable();
     let mut called = blaze_own::Vec::new_in(&frame);
     scan_idents_in_slice("r#type(); invoke();", &mut |ident| {
@@ -1077,7 +1081,7 @@ fn raw_keywords_survive_alias_lookup_and_impl_indexing() {
 #[test]
 fn self_aliases_follow_nested_use_prefixes() {
     let frame = Frame::new(bstd::mem::Tag::Query).expect("frame");
-    let mut aliases = blaze_own::Vec::new_in(&frame);
-    extract_use_aliases("use foo::{Bar::{self as Baz, union as call}, self as parent};", &mut aliases, |_| {});
+    let mut aliases = GuardedVec::new_in(frame.arena().alloc());
+    extract_use_aliases("use foo::{Bar::{self as Baz, union as call}, self as parent};", &mut aliases, &frame, |_| {});
     assert_eq!(aliases.as_slice(), &[("Baz", "Bar"), ("call", "union"), ("parent", "foo")]);
 }

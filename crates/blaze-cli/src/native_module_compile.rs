@@ -51,7 +51,7 @@ use blaze_mem::{Arena, Frame, Tag};
 use blaze_own::arc::Weak as OwnWeak;
 use blaze_own::{Alloc, Arc as OwnArc, Bump, Erased, SharedAlloc, Vec as OwnVec};
 use blaze_proc_macro::include_reads::{ReadSet, Scope as ReadScope};
-use blaze_proc_macro::module::{Exported, NATIVE_MODULE_FILE, sha256_hex};
+use blaze_proc_macro::module::{NATIVE_MODULE_FILE, sha256_hex};
 use blaze_proc_macro::script::ScriptRuntime;
 use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, mem_tree_with_submodules};
 use blaze_proc_macro::script_unit::{self, Setting};
@@ -105,6 +105,15 @@ impl CompileMode {
             Self::ProcMacro => 1,
         }
     }
+}
+
+fn native_edition_bytes(edition: edition::PackageEdition) -> [u8; 2] {
+    let blaze = match edition.blaze {
+        None => 0,
+        Some(edition::BlazeEdition::Blaze2026_11) => 1,
+        Some(edition::BlazeEdition::Blaze2027) => 2,
+    };
+    [crate::units::syntax_of(edition.syntax).byte(), blaze]
 }
 
 type SharedEntryBytes = OwnArc<[u8], SharedAlloc<'static>>;
@@ -282,7 +291,7 @@ impl SharedNativeCodeCache {
             Err(err) => return Err(cache_error(path, err)),
         };
         let mut bytes = std::vec::Vec::new();
-        let limit = MAX_NATIVE_CODE_CACHE_FILE_BYTES as u64;
+        let limit = blaze_own::Int::widen_to::<u64>(MAX_NATIVE_CODE_CACHE_FILE_BYTES);
         file.take(limit + 1)
             .read_to_end(&mut bytes).map_err(|err| cache_error(path, err))?;
         let (entries, pointers) = decode_native_code_cache(path, &bytes, self.shared)
@@ -656,7 +665,7 @@ fn native_dep_code_cache_path(
     dep_key: CrateItemKey,
 ) -> PathBuf {
     let mut h = native_code_hasher(NATIVE_DEP_CODE_CACHE_DOMAIN, producers_digest, keys, lang_crates);
-    h.part(&[mode as u8]);
+    h.part(&[u8::from(mode == CompileMode::ProcMacro)]);
     if mode == CompileMode::ProcMacro {
         h.part(&blaze_blake3::hash(NATIVE_PROC_MACRO_SHIM.as_bytes()));
     }
@@ -1917,8 +1926,7 @@ pub(crate) fn dep_probe_identity_from_setting(
         }
         Some(blaze_proc_macro::probe_clang::CProbeSetting::Ready(ready)) => {
             let answerer_id = ready.answerer_id_in_cx(cx, alloc).map_err(|error| {
-                let mut msg = blaze_own::String::new_in(shared);
-                let _ = write!(msg, "computing live C-probe answerer identity: {error}");
+                let msg = blaze_own::text::format(shared, format_args!("computing live C-probe answerer identity: {error}"));
                 crate::scripts::ProbeSetupError::new(crate::scripts::ProbeErrorKind::AnswererIdentity, msg)
             })?;
             DepCProbeIdentity::Ready {
@@ -1940,13 +1948,11 @@ fn verify_dep_probe_unchanged(
     if current == expected {
         return Ok(());
     }
-    let mut msg = blaze_own::String::new_in(alloc);
-    let _ = write!(
-        msg,
+    let msg = blaze_own::text::format(alloc, format_args!(
         "live C-probe answerer or derived-fact pin identity changed during native self-compilation of {unit_name} (keyed {}, now {}); refusing to publish under stale key",
         expected.as_str(),
         current.as_str()
-    );
+    ));
     Err(SelfCompileError::HostToolUnavailable(msg.as_str().into()))
 }
 
@@ -1958,8 +1964,7 @@ fn revalidate_dep_probes(
     alloc: Alloc<'_>,
 ) -> Result<(), SelfCompileError> {
     let current = probes.dep_probe_identity_hex(cx).map_err(|e| {
-        let mut msg = blaze_own::String::new_in(alloc);
-        let _ = write!(msg, "revalidating live C-probe identity of {unit_name}: {e}");
+        let msg = blaze_own::text::format(alloc, format_args!("revalidating live C-probe identity of {unit_name}: {e}"));
         SelfCompileError::HostToolUnavailable(msg.as_str().into())
     })?;
     verify_dep_probe_unchanged(expected, current, unit_name, alloc)
@@ -1994,8 +1999,9 @@ pub(crate) fn unit_has_dep_build_scripts(
     shared: SharedAlloc<'static>,
 ) -> Result<bool, crate::scripts::ProbeSetupError> {
     if graph.units.get(root_unit.index()).is_none() {
-        let mut msg = blaze_own::String::new_in(shared);
-        let _ = write!(msg, "root unit {} out of range in UnitGraph (len {})", root_unit.0, graph.units.len());
+        let msg = blaze_own::text::format(shared, format_args!(
+            "root unit {} out of range in UnitGraph (len {})", root_unit.0, graph.units.len()
+        ));
         return Err(crate::scripts::ProbeSetupError::new(
             crate::scripts::ProbeErrorKind::RootUnitMissing,
             msg,
@@ -3216,6 +3222,8 @@ pub(crate) enum SelfCompileError {
     /// A module lease failed before compilation. Keep cancellation and wait-limit
     /// failures distinguishable from lock-file I/O without parsing diagnostics.
     Flight(crate::single_flight::FlightError),
+    ProcMacroNamesLimit,
+    ProcMacroBytesLimit,
     /// Any compilation, resolution, linking, validation, or publication failure.
     Failed(std::string::String),
 }
@@ -3354,6 +3362,12 @@ impl core::fmt::Display for SelfCompileError {
                         "unsupported native symbol `{symbol}` in `{module}` ({detail}; no rustc fallback, rules 1 & 3)"
                     )
                 }
+            }
+            SelfCompileError::ProcMacroNamesLimit => {
+                write!(f, "proc-macro catalog exceeds {MAX_PROC_MACRO_NAMES} macro and helper names")
+            }
+            SelfCompileError::ProcMacroBytesLimit => {
+                write!(f, "proc-macro catalog exceeds {MAX_PROC_MACRO_MACROS_BYTES} bytes")
             }
             SelfCompileError::TimedOut(msg) => f.write_str(msg.as_str()),
             SelfCompileError::Flight(error) => core::fmt::Display::fmt(error, f),
@@ -3783,16 +3797,27 @@ fn script_identity(
         "{}\nname {name}\nversion {version}\nfeatures {}\ntarget {}\n",
         script_unit::NATIVE_BOOTSTRAP_HEADER, sorted_features.join(","), crate::graph::TRIPLE,
     );
-    let _ = writeln!(text, "files {}", root.files_selector());
+    text.push_str("files ");
+    text.push_str(root.files_selector());
+    text.push('\n');
     if let ScriptRootSource::Fetched(hex) = root {
-        let _ = writeln!(text, "fetched-root {hex}");
+        text.push_str("fetched-root ");
+        text.push_str(hex);
+        text.push('\n');
     }
     if let Some(hex) = deps {
-        let _ = writeln!(text, "build-deps {hex}");
+        text.push_str("build-deps ");
+        text.push_str(hex);
+        text.push('\n');
     }
-    let _ = writeln!(text, "toolchain {}", blaze_toolchain::PINNED);
-    let _ = writeln!(text, "{}{producer}", script_unit::PRODUCED_ID_PREFIX);
-    let _ = writeln!(text, "{}", script_unit::NATIVE_SELF_LINE);
+    text.push_str("toolchain ");
+    text.push_str(&blaze_toolchain::PINNED.to_string());
+    text.push('\n');
+    text.push_str(script_unit::PRODUCED_ID_PREFIX);
+    text.push_str(producer);
+    text.push('\n');
+    text.push_str(script_unit::NATIVE_SELF_LINE);
+    text.push('\n');
     text
 }
 
@@ -3896,9 +3921,9 @@ fn ensure_proc_macro_unit(
         return Err(error);
     }
     let identity = identity.map_err(|e| {
-        let mut msg = blaze_own::String::new_in(heap.alloc());
-        let _ = write!(msg, "proc-macro dep {} {} features not identified: {e}", unit.name.as_str(), unit.version.as_str());
-        SelfCompileError::Failed(msg.as_str().into())
+        SelfCompileError::Failed(std::format!(
+            "proc-macro dep {} {} features not identified: {e}", unit.name.as_str(), unit.version.as_str()
+        ))
     })?;
     let frozen = dep_probes.freeze(cx, graph, pm_id, CompileMode::ProcMacro, heap)?;
     let identity = match frozen {
@@ -4048,10 +4073,73 @@ impl CompiledNative {
     }
 }
 
+// Match the reader in blaze-proc-macro/src/module.rs, including helper names.
+const MAX_PROC_MACRO_NAMES: usize = 65_536;
+const MAX_PROC_MACRO_MACROS_BYTES: usize = 8 * 1024 * 1024;
+
+/// Only a catalog measured from the borrowed exports can reach the staging transaction.
+struct MacroCatalog(crate::guarded::Guarded<'static, blaze_own::cap::String>);
+
+impl MacroCatalog {
+    fn encode(entries: &[blaze_scope::task::ProcHarnessEntry<'_>], alloc: Alloc<'static>) -> Result<Self, SelfCompileError> {
+        struct Budget(usize);
+
+        impl core::fmt::Write for Budget {
+            fn write_str(&mut self, text: &str) -> core::fmt::Result {
+                self.0 = self.0.checked_sub(text.len()).ok_or(core::fmt::Error)?;
+                Ok(())
+            }
+        }
+
+        let mut budget = Budget(MAX_PROC_MACRO_MACROS_BYTES);
+        Self::write(entries, &mut budget)?;
+        let bytes = MAX_PROC_MACRO_MACROS_BYTES - budget.0;
+        let text = with alloc = alloc { blaze_own::cap::String::try_with_capacity(bytes) }
+            .map_err(|why| SelfCompileError::StoreError(std::format!("allocating proc-macro catalog: {why:?}")))?;
+        let mut text = crate::guarded::guard(text, alloc);
+        Self::write(entries, &mut text)?;
+        Ok(Self(text))
+    }
+
+    fn write(
+        entries: &[blaze_scope::task::ProcHarnessEntry<'_>],
+        out: &mut impl core::fmt::Write,
+    ) -> Result<(), SelfCompileError> {
+        // Each counted name must occupy exactly one field in the module reader.
+        let invalid_name = |name: &str| {
+            name.is_empty() || name.bytes().any(|b| matches!(b, b' ' | b'\r' | b'\n' | b','))
+        };
+        let mut helpers_left = MAX_PROC_MACRO_NAMES.checked_sub(entries.len())
+            .ok_or(SelfCompileError::ProcMacroNamesLimit)?;
+        for (index, entry) in entries.iter().enumerate() {
+            if invalid_name(entry.macro_name) {
+                return Err(static_compile_err("invalid proc-macro name in export catalog"));
+            }
+            let kind = match entry.kind {
+                ProcKind::Derive => "derive",
+                ProcKind::Attr => "attr",
+                ProcKind::FnLike => "bang",
+            };
+            write!(out, "{index} {kind} {}", entry.macro_name).map_err(|core::fmt::Error| SelfCompileError::ProcMacroBytesLimit)?;
+            let mut separator = ' ';
+            for helper in blaze_scope::task::ProcAttr::helper_names(entry.helpers) {
+                if invalid_name(helper) {
+                    return Err(static_compile_err("invalid proc-macro helper name in export catalog"));
+                }
+                helpers_left = helpers_left.checked_sub(1).ok_or(SelfCompileError::ProcMacroNamesLimit)?;
+                write!(out, "{separator}{helper}").map_err(|core::fmt::Error| SelfCompileError::ProcMacroBytesLimit)?;
+                separator = ',';
+            }
+            out.write_char('\n').map_err(|core::fmt::Error| SelfCompileError::ProcMacroBytesLimit)?;
+        }
+        Ok(())
+    }
+}
+
 struct CompiledNative {
     bytes: std::vec::Vec<u8>,
     sidecar: std::vec::Vec<u8>,
-    macros: std::vec::Vec<Exported>,
+    macros: MacroCatalog,
     safety: PublishedSafety,
 }
 
@@ -4776,12 +4864,7 @@ fn compute_native_unit_keys<'a>(
                         UnitKind::IntegrationTest(_) => 8,
                     };
                     key_buf.push(kind_byte);
-                    key_buf.push(u.edition.syntax as u8);
-                    let blaze_ed = match u.edition.blaze {
-                        None => 0u8,
-                        Some(ed) => 1u8.saturating_add(ed as u8),
-                    };
-                    key_buf.push(blaze_ed);
+                    key_buf.extend_from_slice(&native_edition_bytes(u.edition));
                     key_buf.push(u8::from(u.build_script.is_some()));
                     key_buf.extend_from_slice(u.root.as_str().as_bytes());
                     key_buf.push(0);
@@ -5297,7 +5380,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
         heap,
     });
 
-    let mut exported_macros: std::vec::Vec<Exported> = std::vec::Vec::new();
+    let exported_macros;
     let mut kept_names: OwnVec<&'a [u8], Bump<'a>> = OwnVec::with_capacity_in(crates.len(), bump);
     let mut kept_names_proofs: OwnVec<names_record::Verified<'a>, Bump<'a>> =
         OwnVec::with_capacity_in(crates.len(), bump);
@@ -5368,28 +5451,14 @@ fn compile_unit_in<'a, 'tc: 'a>(
             solved
         };
 
-        if let (CompileMode::ProcMacro, Some(Solved::Solved(root_scope))) = (mode, solved.first()) {
-            for (idx, entry) in root_scope.names.proc_exports.iter().enumerate() {
-                let helper_list: std::vec::Vec<std::string::String> = entry
-                    .helpers
-                    .split(',')
-                    .filter_map(|helper| {
-                        let helper = helper.trim();
-                        if helper.is_empty() { None } else { Some(helper.to_owned()) }
-                    })
-                    .collect();
-                exported_macros.push(Exported {
-                    index: u32::try_from(idx).map_err(|_| static_compile_err("proc-macro export index exceeds u32"))?,
-                    kind: match entry.kind {
-                        blaze_surface::ProcKind::Derive => ProcKind::Derive,
-                        blaze_surface::ProcKind::Attr => ProcKind::Attr,
-                        blaze_surface::ProcKind::FnLike => ProcKind::FnLike,
-                    },
-                    name: entry.macro_name.to_owned(),
-                    helpers: helper_list,
-                });
+        let exports = match (mode, solved.first()) {
+            (CompileMode::ProcMacro, Some(Solved::Solved(root_scope))) => root_scope.names.proc_exports.as_slice(),
+            (CompileMode::ProcMacro, None | Some(Solved::Found { .. })) => {
+                return Err(static_compile_err("missing solved proc-macro root"));
             }
-        }
+            (CompileMode::BuildScript, _) => &[],
+        };
+        exported_macros = MacroCatalog::encode(exports, heap.alloc())?;
 
         // Freeze records into `frame` so `scope_frame` drops cleanly before native codegen.
         let _freeze_span = cx.span("native compile: freeze records");
@@ -5985,11 +6054,7 @@ impl<'a> NativeToolchainBodyIds<'a> {
         prod_h.id(producers.get::<blaze_ids::producer::Lowering>().id());
         prod_h.id(producers.get::<CodeBuilder>().id());
         prod_h.id(producers.get::<blaze_ids::producer::Whole>().id());
-        let blaze_ed = match builder.edition.blaze {
-            None => 0u8,
-            Some(ed) => 1u8.saturating_add(ed as u8),
-        };
-        prod_h.part(&[builder.edition.syntax as u8, blaze_ed]);
+        prod_h.part(&native_edition_bytes(builder.edition));
         let producers_digest = prod_h.finish();
 
         let toolchain_read = BodyRead {
@@ -6701,13 +6766,12 @@ fn compile_err_with(
     SelfCompileError::Failed(msg.as_str().into())
 }
 
-macro_rules! compile_err_display {
-    ($shared:expr, $prefix:expr, $err:expr) => {
-        compile_err_with($shared, |out| {
-            use blaze_text::{PutDisplay as _, Writes as _};
-            out.str($prefix).put_display($err)
-        })
-    };
+#[cold]
+fn compile_err_display(shared: SharedAlloc<'static>, prefix: &str, err: &dyn core::fmt::Display) -> SelfCompileError {
+    compile_err_with(shared, |out| {
+        use blaze_text::{PutDisplay as _, Writes as _};
+        out.str(prefix).put_display(err)
+    })
 }
 
 type NativePosition = Result<(u32, u32), PositionError>;
@@ -6931,7 +6995,7 @@ fn materialize_native_record<'r, E: core::fmt::Display>(
     }
     .map_err(|err| match err {
         MaterializeRecordError::Decode(why) => {
-            compile_err_display!(shared, "decode code record: ", &why)
+            compile_err_display(shared, "decode code record: ", &why)
         }
         MaterializeRecordError::Source { row, error } => compile_err_with(shared, |out| {
             use blaze_text::{PutDisplay as _, Writes as _};
@@ -6955,7 +7019,7 @@ fn materialize_native_record<'r, E: core::fmt::Display>(
             out.str("position offset ").put_display(&at).str(" out of bounds")
         }),
         MaterializeRecordError::Seal(why) => {
-            compile_err_display!(shared, "materialize code record seal: ", &why)
+            compile_err_display(shared, "materialize code record seal: ", &why)
         }
     })?;
     match out {
@@ -7012,11 +7076,11 @@ fn assemble_one_native_row<'r, E: core::fmt::Display>(
     let symbol = input.symbol;
     let entry_bytes = input.payload;
     let rec_bytes = statics::entry_record(entry_bytes)
-        .map_err(|why| compile_err_display!(shared, "decode entry record: ", &why))?;
+        .map_err(|why| compile_err_display(shared, "decode entry record: ", &why))?;
     let mut datums: OwnVec<NativeAssembledDatum<'r>, SharedAlloc<'static>> = OwnVec::new_in(shared);
     let mut decode_datum = |target, bytes: &'r [u8]| -> Result<(), SelfCompileError> {
         let view = DatumView::read(bytes)
-            .map_err(|why| compile_err_display!(shared, "decode datum record: ", &why))?;
+            .map_err(|why| compile_err_display(shared, "decode datum record: ", &why))?;
         if let Some(owner) = input.untrusted_owner {
             verify_untrusted_datum_no_outside(owner, module_name, &view)?;
         }
@@ -7031,7 +7095,7 @@ fn assemble_one_native_row<'r, E: core::fmt::Display>(
                 NativeAssembledRecord::Borrowed(view) => view,
                 NativeAssembledRecord::Materialized(bytes) => {
                     decoded = read_record(bytes.as_slice()).map_err(|why| {
-                        compile_err_display!(shared, "materialize code record read back: ", &why)
+                        compile_err_display(shared, "materialize code record read back: ", &why)
                     })?;
                     &decoded
                 }
@@ -7051,7 +7115,7 @@ fn assemble_one_native_row<'r, E: core::fmt::Display>(
     statics::each_vtable_datum(
         entry_bytes,
         |symbol, bytes| decode_datum(Target { space: Space::Vtable, symbol }, bytes),
-        |why| compile_err_display!(shared, "decode vtable entry: ", &why),
+        |why| compile_err_display(shared, "decode vtable entry: ", &why),
     )?;
     Ok(NativeAssembledRow { func, datums, touches_tls })
 }
@@ -7864,9 +7928,10 @@ fn emit_native_from_records<'a, 'p>(
         ok_rows.push(row_res?);
     }
 
-    let mut functions: OwnVec<RecordFunction<'_>, Alloc<'a>> =
-        OwnVec::with_capacity_in(results.len() + 2, alloc);
-    let mut data: OwnVec<Data<'_>, Alloc<'a>> = OwnVec::new_in(alloc);
+    let mut functions = with alloc = alloc { crate::guarded::Scratch::new() };
+    let mut data = with alloc = alloc { crate::guarded::Scratch::new() };
+    with alloc = alloc { functions.try_reserve(results.len().saturating_add(2)) }
+        .map_err(|why| SelfCompileError::StoreError(std::format!("reserving native functions: {why:?}")))?;
     let mut seen_data: Set<Target, FixedState, Alloc<'a>> =
         Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(results.len() / 4 + 8) });
 
@@ -7878,20 +7943,22 @@ fn emit_native_from_records<'a, 'p>(
             let view = match rec {
                 NativeAssembledRecord::Borrowed(view) => *view,
                 NativeAssembledRecord::Materialized(bytes) => read_record(bytes.as_slice())
-                    .map_err(|_| static_compile_err("materialize code record read back"))?,
+                    .map_err(|why| compile_err_display(shared_alloc, "materialize code record read back: ", &why))?,
             };
-            functions.push(RecordFunction { symbol: *symbol, record: view, tier: Tier::Fast });
+            with alloc = alloc { functions.push(RecordFunction { symbol: *symbol, record: view, tier: Tier::Fast }); }
         }
         for d in &assembled.datums {
             if seen_data.insert(d.target) {
-                data.push(Data {
+                let datum = Data {
                     target: d.target,
                     bytes: d.bytes,
                     align: d.align,
                     words: d.words.as_slice(),
                     outside: d.outside.as_slice(),
                     place: d.place,
-                });
+                };
+                with alloc = alloc { data.try_push(datum) }
+                    .map_err(|err| SelfCompileError::StoreError(std::format!("allocating native data: {:?}", err.why)))?;
             }
         }
     }
@@ -7905,7 +7972,7 @@ fn emit_native_from_records<'a, 'p>(
             let copy: &'a [u8] = bump.alloc_slice_copy(bytes.as_slice());
             let rec = statics::entry_record(copy).map_err(|why| std::format!("decode TLS {name} entry: {why}"))?;
             let record = read_record(rec).map_err(|why| std::format!("decode TLS {name} record: {why}"))?;
-            functions.push(RecordFunction { symbol, record, tier: Tier::Fast });
+            with alloc = alloc { functions.push(RecordFunction { symbol, record, tier: Tier::Fast }); }
         }
         Some(TlsRuntime { descriptor: tls_desc_sym, ender: tls_ender_sym })
     } else {
@@ -8239,30 +8306,12 @@ fn publish_proc_macro_module(
     identity: &str,
     dylib_bytes: &[u8],
     module_sha256: &str,
-    macros: &[Exported],
+    macros: &MacroCatalog,
     decls_global: &str,
     safety: PublishedSafety,
     sidecar: &[u8],
 ) -> Result<(), PublishModuleError> {
-    let mut macros_text = std::string::String::new();
-    for m in macros {
-        let kind_word = match m.kind {
-            ProcKind::Derive => "derive",
-            ProcKind::Attr => "attr",
-            ProcKind::FnLike => "bang",
-        };
-        if m.helpers.is_empty() {
-            let _ = writeln!(macros_text, "{} {kind_word} {}", m.index, m.name);
-        } else {
-            let _ = writeln!(
-                macros_text,
-                "{} {kind_word} {} {}",
-                m.index,
-                m.name,
-                m.helpers.join(",")
-            );
-        }
-    }
+    let macros_text = &macros.0;
     let digest_line = std::format!("{module_sha256}\n");
     let decls_line = std::format!("{decls_global}\n");
     let safety_line = safety.format_marker();
@@ -8324,6 +8373,42 @@ mod tests {
     use blaze_unit_graph::{HostFeatureSide, Scratch as GraphColumn, scratch, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
 
     #[test]
+    fn proc_macro_catalog_counts_helpers_and_exports_together() {
+        use super::{MAX_PROC_MACRO_NAMES, MacroCatalog, ProcKind, SelfCompileError};
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut helpers = "h,".repeat(MAX_PROC_MACRO_NAMES - 1);
+        let encode = |helpers: &str| MacroCatalog::encode(&[blaze_scope::task::ProcHarnessEntry {
+            kind: ProcKind::Derive, macro_name: "D", helpers, fn_name: "derive_d",
+        }], alloc);
+        let exact = encode(&helpers).expect("at the name limit");
+        assert!(exact.0.as_str().starts_with("0 derive D h,h,"));
+        helpers.push('h');
+        assert!(matches!(encode(&helpers), Err(SelfCompileError::ProcMacroNamesLimit)));
+        let raw = encode("r#as, other").expect("raw helper");
+        assert_eq!(raw.0.as_str(), "0 derive D as,other\n");
+        for malformed in ["a b", "a\rb", "a\nb", "a(b,c)"] {
+            assert!(matches!(encode(malformed), Err(SelfCompileError::Failed(_))));
+        }
+    }
+
+    #[test]
+    fn proc_macro_catalog_counts_wire_bytes_including_newline() {
+        use super::{MAX_PROC_MACRO_MACROS_BYTES, MacroCatalog, ProcKind, SelfCompileError};
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut name = "x".repeat(MAX_PROC_MACRO_MACROS_BYTES - "0 bang \n".len());
+        let encode = |macro_name: &str| MacroCatalog::encode(&[blaze_scope::task::ProcHarnessEntry {
+            kind: ProcKind::FnLike, macro_name, helpers: "", fn_name: "expand",
+        }], alloc);
+        let exact = encode(&name).expect("at the byte limit");
+        assert_eq!(exact.0.as_bytes().len(), MAX_PROC_MACRO_MACROS_BYTES);
+        name.push('x');
+        assert!(matches!(encode(&name), Err(SelfCompileError::ProcMacroBytesLimit)));
+        for malformed in ["", "a b", "a\rb", "a\nb", "a,b"] {
+            assert!(matches!(encode(malformed), Err(SelfCompileError::Failed(_))));
+        }
+    }
+
+    #[test]
     fn exact_script_flight_separates_build_dependencies() {
         use super::{CompiledNative, ensure_script_record, script_identity, sha256_hex};
 
@@ -8335,7 +8420,7 @@ mod tests {
             let digest = ensure_script_record(store.path(), id, || Ok(CompiledNative {
                 bytes: bytes.to_vec(),
                 sidecar: super::ReadSet::default().sidecar_bytes(|_| unreachable!()).expect("empty read set"),
-                macros: std::vec::Vec::new(),
+                macros: super::MacroCatalog::encode(&[], blaze_own::testing::heap().alloc()).expect("empty catalog"),
                 safety: PublishedSafety::NativeFfi,
             })).expect("publish distinct script");
             assert_eq!(digest, sha256_hex(bytes));
@@ -9212,7 +9297,8 @@ mod tests {
             let reads = super::NativeReads::new(None, dir.clone(), super::ReadSet::default()).expect("roots");
             assert_eq!(reads.read(&dir, "input").as_deref(), expected);
             super::publish_proc_macro_module(
-                &dir, &key, "identity", bytes, &super::sha256_hex(bytes), &[], "decls",
+                &dir, &key, "identity", bytes, &super::sha256_hex(bytes),
+                &super::MacroCatalog::encode(&[], blaze_own::testing::heap().alloc()).expect("empty catalog"), "decls",
                 PublishedSafety::NativeFfi, &reads.finish().expect("validated reads"),
             )
         };

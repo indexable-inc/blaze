@@ -645,12 +645,12 @@ pub(super) fn is_closed_lir_stub(tabled: ItemKey, name: &[u8], entry: &[u8], ids
     if !decl_ok || !ok {
         return false;
     }
-    let drop_impl_kind = blaze_ladder::code_records::reads::ReadKind::DropImpl as u8;
+    use blaze_ladder::code_records::reads::ReadKind;
     for row in view.reads() {
         let Ok((question, _)) = row else {
             return false;
         };
-        let is_drop_impl = question.first().copied() == Some(drop_impl_kind);
+        let is_drop_impl = question.first().copied().and_then(ReadKind::of) == Some(ReadKind::DropImpl);
         let Some(q_name) = question.get(9..) else {
             return false;
         };

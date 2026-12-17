@@ -609,8 +609,8 @@ fn save_local_opt_record<D: Driver>(
                     namespace: Namespace::LOCAL, held_namespace: Namespace::LOCAL,
                     two: blaze_keyed::store::TwoValues {
                         key: ptr.0, tag, held_tag: tag, held: blaze_keyed::store::Holder::Committed,
-                        len: Some(bytes.len() as u64), held_len: held.len() as u64,
-                        differs_at: Some(held.iter().zip(bytes).take_while(|(a, b)| a == b).count() as u64),
+                        len: Some(bstd::int::Cast::<usize, u64>::widen(bytes.len())), held_len: bstd::int::Cast::<usize, u64>::widen(held.len()),
+                        differs_at: Some(bstd::int::Cast::<usize, u64>::widen(held.iter().zip(bytes).take_while(|(a, b)| a == b).count())),
                     },
                 });
             }
@@ -621,7 +621,7 @@ fn save_local_opt_record<D: Driver>(
     // Keep small records packed. A dedicated mapping costs at least one
     // alignment unit. Never convert an existing binding behind a reader.
     if previous.is_none() && !matches!(kind, OptPointer::Dependencies)
-        && bytes.len() as u64 >= STORE_EXTENT_ALIGNMENT
+        && bstd::int::Cast::<usize, u64>::widen(bytes.len()) >= STORE_EXTENT_ALIGNMENT
     {
         read_record(bytes).map_err(|_| LentError::Store {
             doing: "validating optimized code before extent admission",

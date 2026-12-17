@@ -20,6 +20,7 @@ use core::fmt;
 use blaze_own::{Alloc, Erased};
 use blaze_scope::task::{ExpandPart, Par, Scratch, Stage};
 use bstd::mem::Frame;
+use bstd::int::Int;
 
 use crate::phases::byte_rows::Label;
 
@@ -114,7 +115,7 @@ impl<'f> Metered<'f> {
         let was = &self.slots[self.at.get()];
         let mut charged = was.get();
         // A rollback inside a stretch lowers `used`: it grew by nothing then.
-        charged.grown += used.saturating_sub(self.used.get()) as u64;
+        charged.grown += used.saturating_sub(self.used.get()).widen_to::<u64>();
         charged.abandoned += gone.saturating_sub(self.gone.get());
         was.set(charged);
         self.used.set(used);
@@ -123,7 +124,10 @@ impl<'f> Metered<'f> {
 
     /// [`super::resolve`]'s own stretch `outside` starts now.
     pub(crate) fn outside(&self, outside: Outside) {
-        self.enter(STAGES + PARTS + outside as usize);
+        self.enter(STAGES + PARTS + match outside {
+            Outside::Before => 0,
+            Outside::Record => 1,
+        });
     }
 
     /// Runs `work` in a rolled-back scope of the resolve's scratch frame (idle once the solve
@@ -149,8 +153,8 @@ impl<'f> Metered<'f> {
             *slot = cell.get();
         }
         // `finish` runs after the solve, no call open: the scratch is not borrowed.
-        let scratch_peak = self.scratch.borrow().peak() as u64;
-        ScopeBytes { slots, peak: self.frame.peak() as u64, abandoned: self.frame.abandoned().bytes, scratch_peak, scratch_calls: self.scratch_calls.get(), of }
+        let scratch_peak = self.scratch.borrow().peak().widen_to::<u64>();
+        ScopeBytes { slots, peak: self.frame.peak().widen_to::<u64>(), abandoned: self.frame.abandoned().bytes, scratch_peak, scratch_calls: self.scratch_calls.get(), of }
     }
 }
 
@@ -162,11 +166,45 @@ impl Par for Metered<'_> {
     }
 
     fn stage(&self, stage: Stage) {
-        self.enter(stage as usize);
+        self.enter(match stage {
+            Stage::Try => 0,
+            Stage::Files => 1,
+            Stage::Lower => 2,
+            Stage::Decls => 3,
+            Stage::Solve => 4,
+            Stage::Expand => 5,
+            Stage::Publish => 6,
+            Stage::Write => 7,
+            Stage::ReadList => 8,
+            Stage::NamesRecord => 9,
+            Stage::ItemsRecord => 10,
+            Stage::ExpansionsRecord => 11,
+            Stage::Decode => 12,
+            Stage::Done => 13,
+        });
     }
 
     fn expand_part(&self, part: ExpandPart, _macro_name: &str, _size: usize) {
-        self.enter(STAGES + part as usize);
+        self.enter(STAGES + match part {
+            ExpandPart::Find => 0,
+            ExpandPart::Kept => 1,
+            ExpandPart::Define => 2,
+            ExpandPart::LexInput => 3,
+            ExpandPart::Shape => 4,
+            ExpandPart::RunRules => 5,
+            ExpandPart::RunBuiltin => 6,
+            ExpandPart::RunDerive => 7,
+            ExpandPart::RunProc => 8,
+            ExpandPart::Keep => 9,
+            ExpandPart::Render => 10,
+            ExpandPart::Outline => 11,
+            ExpandPart::Lower => 12,
+            ExpandPart::Modules => 13,
+            ExpandPart::Tables => 14,
+            ExpandPart::Blocks => 15,
+            ExpandPart::Store => 16,
+            ExpandPart::End => 17,
+        });
     }
 
     fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {

@@ -17,6 +17,7 @@ use std::alloc::Global;
 use std::string::String;
 
 use blaze_drive::Input;
+use bstd::int::Int;
 use blaze_fetch::pack::PackView;
 use blaze_id::CrateItemKey;
 use blaze_own::{Alloc, Bump, BumpAlloc, Erased, Headed, Header, Share};
@@ -596,9 +597,9 @@ impl Par for FilePar<'_> {
                 return Ok(());
             }
             let n = files.len();
-            let mut cached_slots: blaze_own::Vec<Option<blaze_zir::file_items::Outline<'a>>, blaze_own::Alloc<'a>> =
-                blaze_own::Vec::with_capacity_in(n, alloc);
-            let mut misses: blaze_own::Vec<(usize, OutlineCacheKey), Global> = blaze_own::Vec::new_in(Global);
+            let mut cached_slots = blaze_scope::GuardedVec::new_in(alloc);
+            cached_slots.reserve(n);
+            let mut misses = blaze_scope::GuardedVec::new_in(self.heap.local());
             for (idx, &(path, text)) in files.iter().enumerate() {
                 let file_defaults = edition::default_extensions_for_path(path, defaults);
                 let key = OutlineCacheKey::of(text, edition, file_defaults);
@@ -629,7 +630,8 @@ impl Par for FilePar<'_> {
                     let scope = self.cx.scope();
                     scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
                     let helpers = par_workers.saturating_sub(1).min(miss_count.saturating_sub(1));
-                    let mut jobs = blaze_own::Vec::with_capacity_in(helpers, alloc);
+                    let mut jobs = blaze_scope::GuardedVec::new_in(alloc);
+                    jobs.reserve(helpers);
                     for _ in 0..helpers {
                         jobs.push(scope.may_overlap("names: outline module file", 64 << 10, move |_| {
                             let mut local: blaze_own::Vec<(usize, blaze_scope::resolve::SharedOutline<'static>), blaze_own::SharedAlloc<'static>> =
@@ -645,9 +647,9 @@ impl Par for FilePar<'_> {
                             Ok::<_, core::convert::Infallible>(local)
                         }));
                     }
-                    let mut miss_slots: blaze_own::Vec<Option<blaze_scope::resolve::SharedOutline<'static>>, blaze_own::SharedAlloc<'static>> =
-                        blaze_own::Vec::with_capacity_in(miss_count, heap);
-                    miss_slots.resize_with(miss_count, || None);
+                    let mut miss_slots = blaze_scope::GuardedVec::from_iter_in(
+                        (0..miss_count).map(|_| None), heap.local(),
+                    );
                     loop {
                         let m = next_ref.fetch_add(1, Ordering::Relaxed);
                         let Some(&(file_idx, _)) = misses_slice.get(m) else { break };
@@ -723,7 +725,8 @@ impl Par for FilePar<'_> {
         let scope = self.cx.scope();
         scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
         let helpers = par_workers.saturating_sub(1).min(n.saturating_sub(1));
-        let mut jobs = blaze_own::Vec::with_capacity_in(helpers, alloc);
+        let mut jobs = blaze_scope::GuardedVec::new_in(alloc);
+        jobs.reserve(helpers);
         for _ in 0..helpers {
             jobs.push(scope.may_overlap("names: outline module file", 64 << 10, move |_| {
                 let mut local: blaze_own::Vec<(usize, blaze_scope::resolve::SharedOutline<'static>), blaze_own::SharedAlloc<'static>> =
@@ -741,9 +744,7 @@ impl Par for FilePar<'_> {
             }));
         }
         // Caller participates immediately via atomic index stealing (zero per-file spawn wait).
-        let mut slots: blaze_own::Vec<Option<blaze_scope::resolve::SharedOutline<'static>>, blaze_own::SharedAlloc<'static>> =
-            blaze_own::Vec::with_capacity_in(n, heap);
-        slots.resize_with(n, || None);
+        let mut slots = blaze_scope::GuardedVec::from_iter_in((0..n).map(|_| None), heap.local());
         loop {
             let idx = next_ref.fetch_add(1, Ordering::Relaxed);
             let Some(&(path, text)) = files.get(idx) else {
@@ -1140,7 +1141,7 @@ fn resolve_single_pass(
                     (None, Some(full)) => std::format!("crate `{crate_name}`: resolving its names, its task frame is full (names/scope.rs `SCOPE_FRAME`): {full}"),
                     (None, None) => std::format!("crate `{crate_name}`: resolving its names panicked (its message is above) with {used} of its frame's {} bytes committed", frame.reserved()),
                 };
-                return SinglePass::Done(Resolution::Panicked { used: used as u64, words });
+                return SinglePass::Done(Resolution::Panicked { used: used.widen_to::<u64>(), words });
             }
         };
         (done, par.seen.into_inner())
@@ -1309,9 +1310,9 @@ fn resolve_single_pass(
     // items record to find its owner.
     let out = match out {
         Some(mut hasher) => {
-            hasher.update(&(read.len() as u64).to_le_bytes());
+            hasher.update(&(read.len().widen_to::<u64>()).to_le_bytes());
             for path in read.iter() {
-                hasher.update(&(path.len() as u64).to_le_bytes()).update(path.as_bytes());
+                hasher.update(&(path.len().widen_to::<u64>()).to_le_bytes()).update(path.as_bytes());
             }
             hasher.finish()
         }
@@ -1345,7 +1346,7 @@ fn oracle_crate(krate: &str, seen: Seen, names: Option<&blaze_scope::resolve::Cr
             OracleLinks::Differ
         }
     };
-    let modules = names.map_or(0, |names| (names.tree.modules.len() + names.made.len()) as u64);
+    let modules = names.map_or(0, |names| (names.tree.modules.len() + names.made.len()).widen_to::<u64>());
     OracleCrate { krate: blaze_own::String::from_str_in(krate, kept), cells: seen.cells, differences: seen.differences, waits: seen.waits, hops: seen.hops, modules, links, lines, blocks: None, blocks_line: None }
 }
 

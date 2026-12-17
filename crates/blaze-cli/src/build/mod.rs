@@ -235,7 +235,7 @@ pub(crate) fn command(
     phases: &mut Phases,
     heap: &'static blaze_own::Heap,
 ) -> Result<Status, CliError> {
-    let mut packages = Vec::new_in(cx.frame());
+    let mut packages = blaze_run::guarded::GuardedVec::new_in(cx.frame().arena().alloc());
     let mut flags = crate::parse_flags(args, |name| packages.push(name))?;
     check_export_flags(&flags)?;
     let target = flags.target_triple()?;
@@ -1560,7 +1560,7 @@ fn export_program_core<'f>(
     let edge_cache_hits = walk.edge_cache_hits();
     let walked_target_bodies = if standing.defer_target_bodies {
         let crate_count = blaze_world::crate_list::CrateGraph::len(list);
-        let mut walked_target_items: blaze_own::Vec<blaze_typeck::ItemKey, _> = blaze_own::Vec::new_in(alloc);
+        let mut walked_target_items = blaze_run::guarded::GuardedVec::new_in(alloc);
         for row in 0..walk.len() {
             let item = walk.tabled(row);
             let b = item.0.to_be_bytes();
@@ -1790,18 +1790,18 @@ fn export_program_core<'f>(
     let (bodies_checked, bodies_skipped_unreachable) = if standing.defer_target_bodies {
         if matches!(standing.demand, crate::engine_check::CheckDemand::AllWorkspaceBodies) {
             let drained = completeness.claimed_and_typed.saturating_add(completeness.reused);
-            let checked = (standing.bodies_checked as usize)
+            let checked = (bstd::int::idx(standing.bodies_checked))
                 .saturating_add(typed_misses.max(drained));
-            (checked, standing.bodies_skipped_unreachable as usize)
+            (checked, bstd::int::idx(standing.bodies_skipped_unreachable))
         } else {
             let target_skipped =
-                (standing.eager_target_bodies_skipped as usize).saturating_sub(walked_target_bodies);
-            let checked = (standing.bodies_checked as usize)
+                (bstd::int::idx(standing.eager_target_bodies_skipped)).saturating_sub(walked_target_bodies);
+            let checked = (bstd::int::idx(standing.bodies_checked))
                 .saturating_add(typed_misses.max(walked_target_bodies));
-            (checked, (standing.bodies_skipped_unreachable as usize).saturating_add(target_skipped))
+            (checked, (bstd::int::idx(standing.bodies_skipped_unreachable)).saturating_add(target_skipped))
         }
     } else {
-        (standing.bodies_checked as usize, standing.bodies_skipped_unreachable as usize)
+        (bstd::int::idx(standing.bodies_checked), bstd::int::idx(standing.bodies_skipped_unreachable))
     };
     Ok(ExportOutcome::Linked(ExportSummary {
         output: output_path,
@@ -1821,7 +1821,7 @@ fn export_program_core<'f>(
         phase_times,
         shared_front_stats,
         completeness,
-        eager_target_bodies_skipped: standing.eager_target_bodies_skipped as usize,
+        eager_target_bodies_skipped: bstd::int::idx(standing.eager_target_bodies_skipped),
         bodies_checked,
         bodies_skipped_unreachable,
         phase_telemetry,
@@ -1834,7 +1834,7 @@ fn format_build_phases_line(
     phase_times: ExportPhaseTimes,
     total_ns: u64,
     peak_rss_bytes: Option<u64>,
-) {
+) -> fmt::Result {
     let front_ms = phase_times.front_ns / 1_000_000;
     let walk_ms = phase_times.walk_ns / 1_000_000;
     let verify_ms = phase_times.verify_ns / 1_000_000;
@@ -1842,25 +1842,26 @@ fn format_build_phases_line(
     let link_ms = phase_times.link_ns / 1_000_000;
     let total_ms = total_ns / 1_000_000;
     if phase_times.verify_ns > 0 {
-        let _ = write!(
+        write!(
             out,
             "build phases: front={front_ms}ms walk={walk_ms}ms (verify={verify_ms}ms) lto={lto_ms}ms link={link_ms}ms total={total_ms}ms"
-        );
+        )?;
     } else {
-        let _ = write!(
+        write!(
             out,
             "build phases: front={front_ms}ms walk={walk_ms}ms lto={lto_ms}ms link={link_ms}ms total={total_ms}ms"
-        );
+        )?;
     }
     if let Some(bytes) = peak_rss_bytes {
         let mb_tenths = bytes.saturating_mul(10).saturating_add(512 * 1024) / (1024 * 1024);
-        let _ = write!(out, " peak_rss_mb={}.{}", mb_tenths / 10, mb_tenths % 10);
+        write!(out, " peak_rss_mb={}.{}", mb_tenths / 10, mb_tenths % 10)?;
     }
+    Ok(())
 }
 
 /// Formats fine-grained LTO sub-phase wall times, cache hit counters, tier counts, and pre-emit
 /// LIR dedup counts for `--stats`.
-fn format_lto_phases_line(out: &mut impl fmt::Write, t: ExportLtoTimes) {
+fn format_lto_phases_line(out: &mut impl fmt::Write, t: ExportLtoTimes) -> fmt::Result {
     let bfs_ms = t.bfs_ns / 1_000_000;
     let pgo_ms = t.pgo_ns / 1_000_000;
     let inline_ms = t.inline_ns / 1_000_000;
@@ -1869,7 +1870,7 @@ fn format_lto_phases_line(out: &mut impl fmt::Write, t: ExportLtoTimes) {
     let lir_total = t.lir_hits.saturating_add(t.lir_misses);
     let emit_total = t.emit_hits.saturating_add(t.emit_misses);
     let direct_total = t.direct_isel_hits.saturating_add(t.direct_isel_unsupported);
-    let _ = write!(
+    write!(
         out,
         "lto phases: bfs={bfs_ms}ms pgo={pgo_ms}ms inline={inline_ms}ms prep={prep_ms}ms emit={emit_ms}ms (lir_hit={}/{lir_total} emit_hit={}/{emit_total} lto_thin_cache_hits={} lto_thin_recompiled={} hot_opt={} mid_opt={} cold_fast={} direct_isel={}/{direct_total} lir_dedup={})",
         t.lir_hits,
@@ -1881,11 +1882,11 @@ fn format_lto_phases_line(out: &mut impl fmt::Write, t: ExportLtoTimes) {
         t.cold_fast_bodies,
         t.direct_isel_hits,
         t.pre_emit_lir_dedup_folded,
-    );
+    )
 }
 
 /// Formats fine-grained link/Mach-O/ELF export sub-phase wall times for `--stats`.
-fn format_link_phases_line(out: &mut impl fmt::Write, assemble_ns: u64, t: ExportLinkTimes, io_ns: u64) {
+fn format_link_phases_line(out: &mut impl fmt::Write, assemble_ns: u64, t: ExportLinkTimes, io_ns: u64) -> fmt::Result {
     let assemble_ms = assemble_ns / 1_000_000;
     let eh_room_ms = t.eh_room_ns / 1_000_000;
     let order_ms = t.order_ns / 1_000_000;
@@ -1897,14 +1898,14 @@ fn format_link_phases_line(out: &mut impl fmt::Write, assemble_ns: u64, t: Expor
     let uuid_ms = t.uuid_ns / 1_000_000;
     let sign_ms = t.sign_ns / 1_000_000;
     let io_ms = io_ns / 1_000_000;
-    let _ = write!(
+    write!(
         out,
         "link phases: assemble={assemble_ms}ms eh_room={eh_room_ms}ms order={order_ms}ms fold={fold_ms}ms reloc={reloc_ms}ms fixups={fixups_ms}ms eh={eh_ms}ms write={write_ms}ms uuid={uuid_ms}ms sign={sign_ms}ms io={io_ms}ms aot_io_backend={} aot_parallel_mmap_atoms={} aot_in_place_patched_atoms={} aot_full_relink_count={}",
         t.aot_io_backend.name(),
         t.aot_parallel_mmap_atoms,
         t.aot_in_place_patched_atoms,
         t.aot_full_relink_count,
-    );
+    )
 }
 
 const SLOW_STAGE_NS: u64 = 2_000_000_000;
@@ -1951,7 +1952,8 @@ fn print_summary(
     out.line(cx, format_args!("{}", summary_line.0.as_str()))?;
     if stats {
         let mut report = String::new_in(erased.handle());
-        let _ = summary.exported.report(&mut report);
+        let format_error = |fmt::Error| CliError::Text { what: "could not format build statistics" };
+        summary.exported.report(&mut report).map_err(format_error)?;
         for line in report.as_str().lines() {
             err.line(cx, format_args!("build: {line}"))?;
         }
@@ -1982,10 +1984,10 @@ fn print_summary(
             .flatten()
             .map(|(_, most)| most);
         let mut phase_line = String::new_in(erased.handle());
-        format_build_phases_line(&mut phase_line, summary.phase_times, wall_ns, peak_rss_bytes);
+        format_build_phases_line(&mut phase_line, summary.phase_times, wall_ns, peak_rss_bytes).map_err(format_error)?;
         err.line(cx, format_args!("{}", phase_line.as_str()))?;
         let mut lto_line = String::new_in(erased.handle());
-        format_lto_phases_line(&mut lto_line, summary.phase_times.lto_times);
+        format_lto_phases_line(&mut lto_line, summary.phase_times.lto_times).map_err(format_error)?;
         err.line(cx, format_args!("{}", lto_line.as_str()))?;
         let mut link_line = String::new_in(erased.handle());
         format_link_phases_line(
@@ -1993,13 +1995,12 @@ fn print_summary(
             summary.phase_times.assemble_ns,
             summary.phase_times.link_times,
             summary.phase_times.io_ns,
-        );
+        ).map_err(format_error)?;
         err.line(cx, format_args!("{}", link_line.as_str()))?;
         if let Some(snap) = summary.phase_telemetry.filter(|snap| snap.has_activity()) {
             let mut tick_line = String::new_in(erased.handle());
-            if crate::code_pool::format_profile_phase_line(&snap, "phase ticks: ", &mut tick_line).is_ok() {
-                err.line(cx, format_args!("{}", tick_line.as_str()))?;
-            }
+            crate::code_pool::format_profile_phase_line(&snap, "phase ticks: ", &mut tick_line).map_err(format_error)?;
+            err.line(cx, format_args!("{}", tick_line.as_str()))?;
         }
         match summary.delta_report {
             DeltaLinkReport::Patched { patched_fns, total_fns, touched_pages, relocated_fns } => {

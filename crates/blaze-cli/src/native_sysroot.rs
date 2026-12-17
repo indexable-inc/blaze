@@ -606,7 +606,8 @@ fn decode_stage_names_exp_blob(
         return None;
     }
     // Several calls can share one record. Every call must resolve and every record must be used.
-    let mut seen = OwnVec::with_capacity_in(rec_count, Global);
+    let heap = Erased::new(Global);
+    let mut seen = blaze_build_script::guarded::GuardedVec::with_capacity_in(rec_count, heap.handle());
     seen.resize(rec_count, false);
     let digest = stage_names_exp_digest(dir, expansions_out_domain, |key| {
         let pos = records.as_slice().binary_search_by_key(&key, |(k, _)| *k).ok()?;
@@ -1910,9 +1911,9 @@ impl Par for SysrootPar<'_> {
         let scope = self.cx.scope();
         scope.narrow_workers(self.workers, bstd::task::Class::Foreground);
         let helpers = par_workers.saturating_sub(1).min(n.saturating_sub(1));
-        let mut jobs = OwnVec::with_capacity_in(helpers, alloc);
+        let mut jobs = with alloc = alloc { crate::guarded::Scratch::with_capacity(helpers) };
         for _ in 0..helpers {
-            jobs.push(scope.may_overlap(
+            with alloc = alloc { jobs.push(scope.may_overlap(
                 "native sysroot: outline module file",
                 64 << 10,
                 move |_| {
@@ -1928,11 +1929,10 @@ impl Par for SysrootPar<'_> {
                     }
                     Ok::<_, core::convert::Infallible>(local)
                 },
-            ));
+            )); }
         }
-        let mut slots: OwnVec<Option<SharedOutline<'static>>, SharedAlloc<'static>> =
-            OwnVec::with_capacity_in(n, heap);
-        slots.resize_with(n, || None);
+        let mut slots = blaze_build_script::guarded::GuardedVec::with_capacity_in(n, heap.local());
+        slots.extend_from_iter((0..n).map(|_| None));
         loop {
             let idx = next_ref.fetch_add(1, Ordering::Relaxed);
             let Some(&(path, text)) = files.get(idx) else {
@@ -2535,16 +2535,17 @@ fn resolve_missing_sysroot_crates<'tc>(
     } else {
         let scope = cx.scope();
         let helpers = dag_workers.saturating_sub(1);
-        let mut handles = OwnVec::with_capacity_in(helpers, shared);
+        let alloc = shared.local();
+        let mut handles = with alloc = alloc { crate::guarded::Scratch::with_capacity(helpers) };
         for _ in 0..helpers {
-            handles.push(scope.may_overlap(
+            with alloc = alloc { handles.push(scope.may_overlap(
                 "native sysroot: resolve worker",
                 2 << 20,
                 |worker_cx: &Cx| -> Result<(), core::convert::Infallible> {
                     run_worker(worker_cx);
                     Ok(())
                 },
-            ));
+            )); }
         }
         run_worker(cx);
         let mut failed = None;

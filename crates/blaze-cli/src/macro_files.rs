@@ -35,6 +35,7 @@ use bstd::fs::{Dir, EntryKind, ReadWrite};
 use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_own::{FrameTexts, Vec};
 
 use crate::CliError;
@@ -240,8 +241,8 @@ pub(crate) fn read_row_with_flags(
     frame: &Frame,
 ) -> Result<(), CliError> {
     let cx = cx.span("macro files: read a member proc-macro crate's files whole, each with its stamp");
-    let mut folders: Vec<blaze_own::String<&Frame>, &Frame> = Vec::new_in(frame);
-    let mut rel_paths: Vec<blaze_own::String<&Frame>, &Frame> = Vec::new_in(frame);
+    let mut folders: GuardedVec<'_, blaze_own::String<&Frame>> = GuardedVec::new_in(blaze_own::Alloc::of(frame));
+    let mut rel_paths: GuardedVec<'_, blaze_own::String<&Frame>> = GuardedVec::new_in(blaze_own::Alloc::of(frame));
     folders.push(blaze_own::String::new_in(frame));
     while let Some(rel) = folders.pop() {
         let at = under_in(dir, rel.as_str(), frame);
@@ -325,7 +326,7 @@ pub(crate) fn copy_standing_rows(followed: &crate::sweep::Followed<'_>, dir: &st
             existing.insert((leaf.kind, to.path(leaf)));
         }
     }
-    let mut pending: Vec<(LeafKind, u8, &str, Option<Stamp>, ContentId), &Frame> = Vec::new_in(frame);
+    let mut pending = GuardedVec::new_in(blaze_own::Alloc::of(frame));
     for leaf in from.rows.iter() {
         let path = from.path(leaf);
         let included = match leaf.kind {
@@ -504,7 +505,7 @@ pub(crate) fn script_files_digest_in_dir<'f>(
     out_frame: &'f Frame,
     scratch: &Frame,
 ) -> Result<&'f str, CliError> {
-    let mut rel_paths: Vec<blaze_own::String<&Frame>, &Frame> = Vec::new_in(scratch);
+    let mut rel_paths: GuardedVec<'_, blaze_own::String<&Frame>> = GuardedVec::new_in(blaze_own::Alloc::of(scratch));
     let mut add_path = |rel: &str| {
         let norm = rel.trim_start_matches("./");
         if !norm.is_empty() {
@@ -523,7 +524,7 @@ pub(crate) fn script_files_digest_in_dir<'f>(
     if let Some((parent, _)) = script_rel.rsplit_once('/').filter(|(parent, _)| {
         !parent.is_empty() && *parent != "src" && !parent.starts_with("src/")
     }) {
-        let mut stack: Vec<blaze_own::String<&Frame>, &Frame> = Vec::new_in(scratch);
+        let mut stack: GuardedVec<'_, blaze_own::String<&Frame>> = GuardedVec::new_in(blaze_own::Alloc::of(scratch));
         stack.push(blaze_own::String::from_str_in(parent, scratch));
         while let Some(dir_rel) = stack.pop() {
             let at = under_in(dir, dir_rel.as_str(), scratch);
@@ -566,8 +567,8 @@ pub(crate) fn package_files_digest_in_dir<'f>(
     out_frame: &'f Frame,
     scratch: &Frame,
 ) -> Result<&'f str, CliError> {
-    let mut rel_paths: Vec<blaze_own::String<&Frame>, &Frame> = Vec::new_in(scratch);
-    let mut folders: Vec<blaze_own::String<&Frame>, &Frame> = Vec::new_in(scratch);
+    let mut rel_paths: GuardedVec<'_, blaze_own::String<&Frame>> = GuardedVec::new_in(blaze_own::Alloc::of(scratch));
+    let mut folders: GuardedVec<'_, blaze_own::String<&Frame>> = GuardedVec::new_in(blaze_own::Alloc::of(scratch));
     folders.push(blaze_own::String::new_in(scratch));
     while let Some(rel) = folders.pop() {
         let at = under_in(dir, rel.as_str(), scratch);

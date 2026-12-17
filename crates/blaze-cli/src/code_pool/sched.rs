@@ -248,11 +248,13 @@ impl BatchWalkDriver {
         let inbox_cap = NonZeroUsize::new(per_worker.saturating_mul(2)).unwrap_or(NonZeroUsize::MIN);
         let done_cap = NonZeroUsize::new(max_workers.saturating_mul(per_worker).max(16))
             .unwrap_or(NonZeroUsize::MIN);
-        let mut inboxes: Vec<PoolQueue<CompileRequest<S::Grant>>, SharedAlloc<'static>> =
-            Vec::with_capacity_in(max_workers, shared);
-        for _ in 0..max_workers {
-            inboxes.push(pool_queue("blaze code_pool: walk worker inbox", inbox_cap, shared));
-        }
+        let inboxes = with alloc = shared.local() {
+            let mut inboxes: Scratch<'_, PoolQueue<CompileRequest<S::Grant>>> = Scratch::with_capacity(max_workers);
+            for _ in 0..max_workers {
+                inboxes.push(pool_queue("blaze code_pool: walk worker inbox", inbox_cap, shared));
+            }
+            inboxes
+        };
         let done_ch =
             pool_queue::<WorkerDone<S::PendingBatch>>("blaze code_pool: walk done", done_cap, shared);
         let procs_relay = WorkerProcsRelay::new(max_workers, shared);
@@ -488,7 +490,7 @@ pub(super) fn demand_reserve(config: JitConfig) -> usize {
     if config.compile_workers < 2 {
         return 0;
     }
-    config.reserve_demand_workers.clamp(1, config.compile_workers - 1) as usize
+    bstd::int::idx(config.reserve_demand_workers.clamp(1, config.compile_workers - 1))
 }
 
 /// Typed coordinator-side failure of [`TieredJitPool`].
@@ -800,7 +802,7 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
         if self.compile_spawned == 0 {
             return Err(TieredJitError::NoCompileWorkers { wanted: 1, scope_workers: 0 });
         }
-        let slot = worker.0 as usize;
+        let slot = bstd::int::idx(worker.0);
         if slot >= self.compile_spawned {
             return Err(TieredJitError::InvalidCompileWorker {
                 worker: worker.0,
@@ -840,7 +842,7 @@ impl<'s, 'n, 't, G, B> TieredJitPool<'s, 'n, 't, G, B> {
         if self.tier_up_spawned == 0 {
             return Ok(false);
         }
-        let slot = worker.0 as usize;
+        let slot = bstd::int::idx(worker.0);
         let Some(ch) = self.channels.tier_up_inboxes.get(slot) else {
             return Err(TieredJitError::InvalidTierUpWorker {
                 worker: worker.0,
@@ -1169,7 +1171,7 @@ impl<'s, 't> CachedLirTierPool<'s, 't> {
         if self.spawned == 0 {
             return Ok(false);
         }
-        let slot = worker.0 as usize;
+        let slot = bstd::int::idx(worker.0);
         if slot >= self.spawned {
             return Err(TieredJitError::InvalidTierUpWorker {
                 worker: worker.0,

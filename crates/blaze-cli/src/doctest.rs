@@ -14,13 +14,14 @@
 //! - A `compile_fail` doctest that unexpectedly compiles FAILS loudly; any infrastructure refusal
 //!   is reported as `NOT RUN` (failing the run) and never silently reported green (Rule 3).
 
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use blaze_ids::{ContentId, Hasher};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass};
 use blaze_ladder::{Covariant, format_covariant};
 use blaze_own::Alloc;
 use blaze_own::cap::{String, Vec};
+use bstd::int::Int as _;
 use crate::guarded::{Guarded, Scratch, format_scratch, guard};
 use blaze_run::plan::{Filter, Ignored};
 use blaze_run::report::Format;
@@ -1121,7 +1122,7 @@ fn scan_external_mods<'s, 'f, 'a>(
     let mut words = tokenize(source, FrontmatterAllowed::No, Cpu::BASELINE)
         .filter_map(|token| {
             let start = end;
-            end += token.len as usize;
+            end += bstd::int::idx(token.len);
             if matches!(token.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
                 return None;
             }
@@ -1510,17 +1511,18 @@ struct ScratchGuard<'c, 'a> {
     cx: &'c Cx,
     root: &'c Dir<ReadWrite>,
     frame: &'c Frame,
-    rel_dir: &'a str,
+    path: Path,
+    error: &'a mut Option<bstd::fs::WalkError<core::convert::Infallible>>,
 }
 
 impl Drop for ScratchGuard<'_, '_> {
     fn drop(&mut self) {
-        if let Ok(path) = Path::new(self.rel_dir) {
-            let opts = RemoveAllOpts {
-                limits: WalkLimits { folders: 2048, entries: 16384, depth: 32 },
-                frame: self.frame,
-            };
-            let _ = self.root.remove_dir_all(self.cx, &path, opts, Durable::No);
+        let opts = RemoveAllOpts {
+            limits: WalkLimits { folders: 2048, entries: 16384, depth: 32 },
+            frame: self.frame,
+        };
+        if let Err(error) = self.root.remove_dir_all(self.cx, &self.path, opts, Durable::No) {
+            *self.error = Some(error);
         }
     }
 }
@@ -1590,7 +1592,7 @@ fn staged_case_id(
         .part(lib.pkg_dir.as_bytes())
         .part(dt.file.0.as_bytes())
         .id(&parent)
-        .part(&((dt.source_at - parent_at) as u64).to_le_bytes())
+        .part(&(dt.source_at - parent_at).widen_to::<u64>().to_le_bytes())
         .part(dt.raw_code.0.as_bytes())
         .part(dt.edition.as_str().as_bytes())
         .part(&toolchain.0)
@@ -1616,10 +1618,10 @@ fn parent_of(outline: &blaze_zir::file_items::Outline<'_>, source: &str, dt: &Do
     // Outlines list enclosing entries first. Reverse order picks the innermost entry,
     // including the method or field in an impl or struct, rather than its enclosing item.
     outline.items().iter().rev()
-        .find(|item| item.range.start as usize <= dt.source_at && dt.source_at < item.range.end as usize)
+        .find(|item| bstd::int::idx(item.range.start) <= dt.source_at && dt.source_at < bstd::int::idx(item.range.end))
         .map_or_else(
             || (ContentId::of("blaze doctest crate doc source 1", source.as_bytes()), 0),
-            |item| (item.hash, item.range.start as usize),
+            |item| (item.hash, bstd::int::idx(item.range.start)),
         )
 }
 
@@ -1745,12 +1747,13 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
         }
         None => "Cargo.lock",
     };
-    let root_lock_bytes: Option<std::vec::Vec<u8>> = {
-        let mut buf = bstd::mem::Bytes::new_in(frame, "doctest lockfile");
-        match root.read_all(cx, &Path::new(active_lock)?, &mut buf) {
-            Ok(_) => Some(buf.as_slice().to_vec()),
-            Err(_) => None,
-        }
+    let mut lock_buf = bstd::mem::Bytes::new_in(frame, "doctest lockfile");
+    let root_lock = match root.read_all(cx, &Path::new(active_lock)?, &mut lock_buf) {
+        Ok(_) => Some(core::str::from_utf8(lock_buf.as_slice()).map_err(|why| {
+            CliError::Program(crate::ManifestRefused::of(&format_args!("{active_lock}: {why}"), frame))
+        })?),
+        Err(error) if error.kind == bstd::fs::FsKind::NotFound => None,
+        Err(error) => return Err(error.into()),
     };
 
     for (lib, dt, parent, parent_at) in cases.iter() {
@@ -1782,7 +1785,8 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
         let deadline_ms = (test_args.deadline.0 / 1_000_000).max(1);
         let id = staged_case_id(lib, dt, *parent, *parent_at, toolchain, flags, deadline_ms);
         let case_rel = format_covariant(alloc, format_args!("{STAGED_PREFIX}{id:x}"));
-        let _guard = ScratchGuard { cx, root, frame, rel_dir: case_rel.as_str() };
+        let mut cleanup_error = None;
+        let guard = ScratchGuard { cx, root, frame, path: Path::new(case_rel.as_str())?, error: &mut cleanup_error };
         let verdict = execute_single_doctest(
             cx,
             fs,
@@ -1799,12 +1803,13 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
             id,
             lib,
             dt,
-            root_lock_bytes.as_deref(),
+            root_lock,
             &test_args,
             toolchain,
             alloc,
         );
 
+        drop(guard);
         match verdict {
             CaseVerdict::Passed { reused } => {
                 summary.passed = summary.passed.saturating_add(1);
@@ -1818,6 +1823,11 @@ pub(crate) fn run_doctests_for_checkout_with_toolchain(
                 summary.not_run = summary.not_run.saturating_add(1);
                 report_case_not_run(cx, out, test_args.format, name.0.as_str(), &reason)?;
             }
+        }
+        if let Some(error) = cleanup_error {
+            return Err(CliError::Program(crate::ManifestRefused::of(
+                &format_args!("removing doctest stage `{case_rel}`: {error}"), frame,
+            )));
         }
     }
 
@@ -1845,7 +1855,7 @@ fn execute_single_doctest(
     id: ContentId,
     lib: &LibDoctestTarget<'_>,
     dt: &Doctest<'_>,
-    root_lock_bytes: Option<&[u8]>,
+    root_lock: Option<&str>,
     test_args: &TestArgs<'_, '_>,
     toolchain: blaze_toolchain::ToolchainId,
     alloc: Alloc<'_>,
@@ -1867,40 +1877,37 @@ fn execute_single_doctest(
     // a standalone snippet (e.g. `compile_fail` or self-contained example) does not reference it.
     // Allowing `blaze::unused_dependency` here prevents `compile_fail` doctests that should fail
     // for compiling cleanly from falsely passing due to `error[unused-dependency]`.
-    let _ = write!(
-        manifest,
+    blaze_own::text::format_into(&mut manifest, format_args!(
         "[workspace]\n\n[package]\nname = \"{package}\"\nversion = \"0.0.0\"\nedition = \"{}\"\n\n[lints.blaze]\nunused_dependency = \"allow\"\n\n[dependencies]\n{} = {{ package = \"{}\", path = \"{}\" }}\n",
         dt.edition.as_str(),
         lib.crate_name.as_str(),
         lib.package.as_str(),
         rel_pkg.as_str(),
-    );
+    ));
     let manifest_rel = format_covariant(alloc, format_args!("{case_rel}/Cargo.toml"));
     if let Err(why) = publish_file(manifest_rel.as_str(), manifest.as_str().as_bytes()) {
         return CaseVerdict::NotRun(why);
     }
     let lock_rel = format_covariant(alloc, format_args!("{case_rel}/Cargo.lock"));
     let mut lock_text = Covariant::new(String::new(), alloc);
-    match root_lock_bytes.and_then(|b| core::str::from_utf8(b).ok()) {
+    match root_lock {
         Some(existing) => {
             with alloc = alloc { lock_text.push_str(existing); }
             if !lock_text.as_str().ends_with('\n') {
                 with alloc = alloc { lock_text.push('\n'); }
             }
-            let _ = write!(
-                lock_text,
+            blaze_own::text::format_into(&mut lock_text, format_args!(
                 "\n[[package]]\nname = \"{package}\"\nversion = \"0.0.0\"\ndependencies = [\n \"{}\",\n]\n",
                 lib.package.as_str(),
-            );
+            ));
         }
         None => {
-            let _ = write!(
-                lock_text,
+            blaze_own::text::format_into(&mut lock_text, format_args!(
                 "version = 4\n\n[[package]]\nname = \"{package}\"\nversion = \"0.0.0\"\ndependencies = [\n \"{}\",\n]\n\n[[package]]\nname = \"{}\"\nversion = \"{}\"\n",
                 lib.package.as_str(),
                 lib.package.as_str(),
                 lib.version.as_str(),
-            );
+            ));
         }
     }
     if let Err(why) = publish_file(lock_rel.as_str(), lock_text.as_str().as_bytes()) {
@@ -2148,7 +2155,7 @@ fn json_escape(input: &str) -> std::string::String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if c.is_control() => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+                blaze_own::text::format_into(&mut out, format_args!("\\u{:04x}", u32::from(c)));
             }
             c => out.push(c),
         }

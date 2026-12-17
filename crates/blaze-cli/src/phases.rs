@@ -278,7 +278,7 @@ impl Phases {
         let row = self.len.min(MOST - 1);
         self.mark(name);
         let used = frame.used();
-        self.held.phases[row] += used.saturating_sub(self.held.phase_at) as u64;
+        self.held.phases[row] += bstd::int::Cast::<usize, u64>::widen(used.saturating_sub(self.held.phase_at));
         self.held.phase_at = used;
         self.held.seen = (used, frame.reserved());
     }
@@ -318,7 +318,7 @@ impl Phases {
         let ns = self.held.kind_since.and_then(|since| now.since(since)).map_or(0, nanos);
         self.held.kind_since = Some(now);
         let used = frame.used();
-        let bytes = used.saturating_sub(self.held.kind_at) as u64;
+        let bytes = bstd::int::Cast::<usize, u64>::widen(used.saturating_sub(self.held.kind_at));
         self.held.kind_at = used;
         self.held.seen = (used, frame.reserved());
         self.charge(kind, bytes, ns);
@@ -450,9 +450,9 @@ impl Phases {
             err.line(cx, format_args!("blaze: {}", tally.lowerings))?;
         }
         if let Some(top) = self.top_compile.as_ref().filter(|top| !top.is_empty()) {
-            let erased = blaze_own::Erased::new(cx.frame());
-            let mut tables = blaze_own::String::new_in(erased.handle());
-            crate::compile_stats::format_top_fn_tables(&mut tables, top);
+            let mut tables = crate::guarded::guard(blaze_own::cap::String::new(), blaze_own::Alloc::of(cx.frame()));
+            crate::compile_stats::format_top_fn_tables(&mut tables, top)
+                .map_err(|_| crate::CliError::Text { what: "formatting the top functions by compile time" })?;
             for line in tables.as_str().lines() {
                 err.line(cx, format_args!("{line}"))?;
             }
@@ -711,7 +711,7 @@ impl fmt::Display for Phases {
             }
         }
         if let Some(top) = self.top_compile.as_ref().filter(|top| !top.is_empty()) {
-            crate::compile_stats::format_top_fn_tables(f, top);
+            crate::compile_stats::format_top_fn_tables(f, top)?;
         }
         if let Some(cleanup) = self.cleanup {
             writeln!(f, "{cleanup}")?;

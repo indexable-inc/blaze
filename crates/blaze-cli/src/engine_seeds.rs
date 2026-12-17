@@ -139,11 +139,11 @@ pub(crate) fn tool_of(tools: &Tools) -> Tool {
 /// checkout shares it), never a checkout's.
 pub(crate) fn root_name<'f>(tools: &Tools, frame: &'f Frame) -> blaze_own::String<&'f Frame> {
     use core::fmt::Write as _;
-    let mut input: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::new_in(frame);
+    let mut input = blaze_ids::Hasher::new(ROOT_DOMAIN);
     for tool in tools.0.iter() {
-        input.extend_from_slice(&tool.0.0);
+        input.update(&tool.0.0);
     }
-    let id = ContentId::of(ROOT_DOMAIN, &input);
+    let id = input.finish();
     let mut name = blaze_own::String::new_in(frame);
     name.push_str("engine-dependency-heads.");
     for byte in &id.0[..8] {
@@ -621,7 +621,7 @@ pub(crate) struct SeedCounts {
 /// The profile's line of the request's frozen heads.
 pub(crate) fn profile(counts: &SeedCounts, into: &mut blaze_own::String<&Frame>) {
     use core::fmt::Write as _;
-    let per = if counts.bodies.seeded == 0 { 0.0 } else { counts.bodies.rounds as f64 / f64::from(counts.bodies.seeded) };
+    let per = if counts.bodies.seeded == 0 { 0.0 } else { crate::metric(counts.bodies.rounds) / f64::from(counts.bodies.seeded) };
     let _ = writeln!(
         into,
         "heads: table of {} head tasks; member heads taken from the table: {}; heads not in it read {}, found in the store {}, frozen now {}, frozen twice {}; bodies seeded {}, bodies refused at a seed {}, refused at a seed for a constant: {}; {per:.2} rounds a seeded body",
@@ -1186,7 +1186,7 @@ impl<'p> RequestTable<'p> {
                 return Err("a member head record does not read as a whole record".into());
             };
             if view.name == name {
-                let base = (view.payload.as_ptr() as usize).checked_sub(bytes.as_ptr() as usize)
+                let base = view.payload.as_ptr().addr().checked_sub(bytes.as_ptr().addr())
                     .ok_or("invalid member payload offset")?;
                 return Ok((key, base, view.payload));
             }
@@ -1210,7 +1210,7 @@ impl<'p> RequestTable<'p> {
             let mut offsets = ShardOffsets::with_capacity_in(usize::try_from(count).map_err(|_| "invalid member head count")?, self.heap.shared());
             for row in 0..count {
                 let item = view.item(row).ok_or("missing row in validated workspace member head shard")?;
-                let at = (item.payload.as_ptr() as usize).checked_sub(frame.as_ptr() as usize).ok_or("invalid shard offset")?;
+                let at = item.payload.as_ptr().addr().checked_sub(frame.as_ptr().addr()).ok_or("invalid shard offset")?;
                 offsets.push((item.key.0, at, item.payload.len()));
             }
             Ok(offsets)
@@ -1394,8 +1394,9 @@ impl<'p> RequestTable<'p> {
     /// Mount the body's newly frozen closed dependencies for later stages. The
     /// command's answer commit owns the only write to the store.
     pub(crate) fn seal_into(&self, globals: &mut Globals) -> Result<(), CliError> {
-        let mut pending = blaze_own::Vec::with_capacity_in(self.fresh.len(), self.heap.alloc());
-        self.visit_pending(|entry| pending.push(entry));
+        let alloc = self.heap.alloc();
+        let mut pending = with alloc = alloc { crate::guarded::Scratch::with_capacity(self.fresh.len()) };
+        self.visit_pending(|entry| with alloc = alloc { pending.push(entry); });
         pending.sort_unstable_by_key(|entry| entry.0);
         globals.seal(&pending)
     }
@@ -1493,7 +1494,7 @@ impl<'p> RequestTable<'p> {
                 return Err(CliError::Text { what: "the dependency heads' root expired before merge (engine_seeds.rs `merge`)" });
             }
         } else if !self.added_listed.is_empty() || self.listed_from_root > 0 {
-            let mut keys: blaze_own::Vec<Key, Alloc<'static>> = blaze_own::Vec::with_capacity_in(self.listed_from_root + self.added_listed.len(), g);
+            let mut keys = with alloc = g { crate::guarded::Scratch::with_capacity(self.listed_from_root + self.added_listed.len()) };
             if let Some(existing) = store.named(root)? {
                 if existing.len() % 32 != 0 {
                     return Err(CliError::Text { what: "the dependency heads' root lists bytes that are no whole keys (engine_seeds.rs `root_name`)" });
@@ -1501,13 +1502,13 @@ impl<'p> RequestTable<'p> {
                 for chunk in existing.chunks_exact(32) {
                     let mut key = [0u8; 32];
                     key.copy_from_slice(chunk);
-                    keys.push(Key(ContentId(key)));
+                    with alloc = g { keys.push(Key(ContentId(key))); }
                 }
             } else if self.had_root && self.listed_from_root > 0 {
                 return Err(CliError::Text { what: "the dependency heads' root expired before merge (engine_seeds.rs `merge`)" });
             }
             if !self.added_listed.is_empty() {
-                keys.extend_from_slice(&self.added_listed);
+                with alloc = g { keys.extend_from_slice(&self.added_listed); }
                 keys.sort_unstable();
                 keys.dedup();
             }
@@ -1548,8 +1549,11 @@ impl<'p> RequestTable<'p> {
 /// froze it first): what the tests compare across worker counts.
 fn fresh_digest(fresh: &blaze_core::SharedMap<ContentId, Fresh, SharedAlloc<'static>>, alloc: Alloc<'static>) -> ContentId {
     let pinned = fresh.pin();
-    let mut each: blaze_own::Vec<([u8; WANT_BYTES], ContentId), Alloc<'static>> = blaze_own::Vec::with_capacity_in(pinned.len(), alloc);
-    each.extend(pinned.iter().map(|(_, one)| (want_bytes(one.cell), ContentId::of(CELL_DOMAIN, one.bytes))));
+    let mut each = with alloc = alloc {
+        let mut each = crate::guarded::Scratch::with_capacity(pinned.len());
+        each.extend_from_iter(pinned.iter().map(|(_, one)| (want_bytes(one.cell), ContentId::of(CELL_DOMAIN, one.bytes))));
+        each
+    };
     each.sort_unstable();
     let mut h = blaze_ids::Hasher::new(FRESH_DOMAIN);
     for (cell, digest) in each.iter() {

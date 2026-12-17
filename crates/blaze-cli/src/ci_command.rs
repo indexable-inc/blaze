@@ -18,6 +18,7 @@ use core::fmt::Write as _;
 use core::num::NonZeroU32;
 
 use blaze_own::{String, Vec};
+use crate::guarded::Scratch;
 use blaze_report::Severity;
 use blaze_report::frame::Choice;
 use blaze_report::frame::words::{self, Area, Kind as WordKind};
@@ -159,6 +160,9 @@ fn parse_color(word: &str) -> Result<Choice, CliError> {
 
 /// Parse arguments after `blaze ci`.
 pub(crate) fn parse_ci_args(args: &bstd::args::Args) -> Result<CiArgs<'_>, CliError> {
+    let workers = |raw: &str| raw.parse::<NonZeroU32>().map_err(|why| {
+        CliError::UsageText(crate::format_usage_text(&format_args!("--workers takes a count of at least 1: {why}")))
+    });
     let mut parsed = CiArgs::empty();
     let mut at = 2;
     while let Some(arg) = args.get(at) {
@@ -175,10 +179,10 @@ pub(crate) fn parse_ci_args(args: &bstd::args::Args) -> Result<CiArgs<'_>, CliEr
             "--allow-incomplete" => parsed.allow_incomplete = true,
             "--workers" => {
                 let raw = next_val("--workers takes a count of at least 1")?;
-                parsed.workers = Some(raw.parse::<NonZeroU32>().map_err(|_| CliError::Usage("--workers takes a count of at least 1"))?);
+                parsed.workers = Some(workers(raw)?);
             }
             _ if let Some(raw) = arg.strip_prefix("--workers=") => {
-                parsed.workers = Some(raw.parse::<NonZeroU32>().map_err(|_| CliError::Usage("--workers takes a count of at least 1"))?);
+                parsed.workers = Some(workers(raw)?);
             }
             "--power" => parsed.power = crate::parse_power(next_val("--power takes auto, eco, or max")?)?,
             _ if let Some(raw) = arg.strip_prefix("--power=") => parsed.power = crate::parse_power(raw)?,
@@ -365,19 +369,26 @@ fn collect_check_items<'f>(
     checked: &crate::engine_check::Checked,
     allow_incomplete: bool,
     frame: &'f Frame,
-) -> Result<(Vec<TodoItem<'f>, &'f Frame>, Summary), CliError> {
-    let mut items: Vec<TodoItem<'f>, &'f Frame> = Vec::new_in(frame);
+) -> Result<(Scratch<'f, TodoItem<'f>>, Summary), CliError> {
+    let mut items = with alloc = frame.arena().alloc() { Scratch::new() };
     let mut summary = Summary::default();
 
     // Group listed indices by file path so each file is read at most once into a scratch frame.
-    let mut indices: Vec<usize, &Frame> = Vec::with_capacity_in(shown.listed.len(), frame);
-    for i in 0..shown.listed.len() {
-        indices.push(i);
-    }
-    indices.sort_by_key(|&i| shown.listed.get(i).and_then(|l| l.path));
+    let mut indices = with alloc = frame.arena().alloc() {
+        let mut indices = Scratch::with_capacity(shown.listed.len());
+        indices.extend_from_iter(0..shown.listed.len());
+        indices
+    };
+    indices.as_mut_slice().sort_by_key(|&i| shown.listed.get(i).and_then(|l| l.path));
 
     let mut scratch = Frame::with_reserve(CI_FILE_FRAME, bstd::mem::Tag::Other)
-        .map_err(|_| CliError::Text { what: "blaze ci: could not reserve file frame" })?;
+        .map_err(|why| CliError::Text { what: match why {
+            bstd::mem::MemError::Reserve { .. } => "blaze ci: could not reserve file frame",
+            bstd::mem::MemError::Commit { .. } => "blaze ci: could not commit file frame memory",
+            bstd::mem::MemError::Exhausted { .. } => "blaze ci: exhausted the file frame",
+            bstd::mem::MemError::TooLarge { .. } => "blaze ci: file frame exceeds address space",
+            bstd::mem::MemError::Evict { .. } => "blaze ci: could not release file frame pages",
+        } })?;
     let policy = words::Policy { borrows_are_errors: crate::body_types::BORROWS_ARE_ERRORS };
 
     for run in crate::adjacent_runs(indices.as_slice(), |&a, &b| {
@@ -397,15 +408,19 @@ fn collect_check_items<'f>(
         let marks = text_opt.map_or(blaze_lint::RootMarks::NONE, |t| crate::lints::marks_of(t, t));
         // Index once per file. Repeatedly scanning the file prefix for every finding
         // and fix is quadratic on files with diagnostics on most lines.
-        let mut newlines = Vec::new_in(&scratch);
-        if let Some(text) = text_opt {
-            for (offset, byte) in text.bytes().enumerate() {
-                if byte == b'\n' {
-                    newlines.try_push(offset)
-                        .map_err(|_| CliError::Text { what: "blaze ci: file frame exhausted indexing lines" })?;
-                }
+        let newlines = with alloc = scratch.arena().alloc() {
+            let mut newlines = Scratch::new();
+            if let Some(text) = text_opt {
+                let offsets = text.match_indices('\n').map(|(offset, _)| offset);
+                newlines.try_extend_from_iter(offsets).map_err(|why| CliError::Text {
+                    what: match why {
+                        blaze_own::AllocFailure::CapacityOverflow { .. } => "blaze ci: line index exceeds address space",
+                        blaze_own::AllocFailure::Refused { .. } => "blaze ci: file frame exhausted indexing lines",
+                    },
+                })?;
             }
-        }
+            newlines
+        };
 
         for &idx in run {
             let Some(l) = shown.listed.get(idx) else {
@@ -479,7 +494,9 @@ fn collect_check_items<'f>(
             } else {
                 None
             };
-            items.push(TodoItem { kind, file, line, col, code, message, suggestion, command });
+            with alloc = frame.arena().alloc() {
+                items.push(TodoItem { kind, file, line, col, code, message, suggestion, command });
+            }
         }
     }
 
@@ -490,59 +507,65 @@ fn collect_check_items<'f>(
         summary.incomplete = extra_incomplete;
         if !allow_incomplete {
             let msg = format_in!(frame, "{extra_incomplete} item(s) could not be checked");
-            items.push(TodoItem {
-                kind: ItemKind::Incomplete,
-                file: "",
-                line: 0,
-                col: 0,
-                code: "unchecked-items",
-                message: frame.alloc_str(msg.as_str()),
-                suggestion: None,
-                command: Some("blaze check --each"),
-            });
+            with alloc = frame.arena().alloc() {
+                items.push(TodoItem {
+                    kind: ItemKind::Incomplete,
+                    file: "",
+                    line: 0,
+                    col: 0,
+                    code: "unchecked-items",
+                    message: frame.alloc_str(msg.as_str()),
+                    suggestion: None,
+                    command: Some("blaze check --each"),
+                });
+            }
         }
     } else if (checked.status == crate::UNCHECKED_ITEMS || checked.status == crate::INCOMPLETE)
         && summary.incomplete == 0
     {
         summary.incomplete = 1;
         if !allow_incomplete {
-            items.push(TodoItem {
-                kind: ItemKind::Incomplete,
-                file: "",
-                line: 0,
-                col: 0,
-                code: "unchecked-items",
-                message: "blaze check left items unchecked",
-                suggestion: None,
-                command: Some("blaze check --each"),
-            });
+            with alloc = frame.arena().alloc() {
+                items.push(TodoItem {
+                    kind: ItemKind::Incomplete,
+                    file: "",
+                    line: 0,
+                    col: 0,
+                    code: "unchecked-items",
+                    message: "blaze check left items unchecked",
+                    suggestion: None,
+                    command: Some("blaze check --each"),
+                });
+            }
         }
     }
     // An incomplete answer may also have a hard task failure. --allow-incomplete
     // must never turn that failed check into a passing CI verdict.
     if (checked.status == Status::FAILED || checked.failures != 0) && summary.errors == 0 {
         summary.errors = 1;
-        items.push(TodoItem {
-            kind: ItemKind::Error,
-            file: "",
-            line: 0,
-            col: 0,
-            code: "check-failed",
-            message: "blaze check exited with failure status",
-            suggestion: None,
-            command: Some("blaze check"),
-        });
+        with alloc = frame.arena().alloc() {
+            items.push(TodoItem {
+                kind: ItemKind::Error,
+                file: "",
+                line: 0,
+                col: 0,
+                code: "check-failed",
+                message: "blaze check exited with failure status",
+                suggestion: None,
+                command: Some("blaze check"),
+            });
+        }
     }
 
     // Deterministic ordering (rule 25).
-    items.sort_unstable_by(|a, b| {
+    items.as_mut_slice().sort_unstable_by(|a, b| {
         (a.kind, a.file, a.line, a.col, a.code, a.message).cmp(&(b.kind, b.file, b.line, b.col, b.code, b.message))
     });
     Ok((items, summary))
 }
 
 /// Escape a string for JSON (with enclosing quotes).
-fn write_json_str(out: &mut String<&Frame>, s: &str) {
+fn write_json_str(out: &mut String<&Frame>, s: &str) -> core::fmt::Result {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -552,12 +575,13 @@ fn write_json_str(out: &mut String<&Frame>, s: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (u32::from(c)) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
+                write!(out, "\\u{:04x}", u32::from(c))?;
             }
             c => out.push(c),
         }
     }
     out.push('"');
+    Ok(())
 }
 
 /// Build the structured [`bstd::data::Value`] for a `blaze ci` report.
@@ -649,7 +673,9 @@ pub(crate) fn render_btab<'f>(
     let alloc = erased.handle();
     let value = build_report_value(items, summary, allow_incomplete, alloc);
     let written = bstd::tab::write_pretty(&value, alloc)
-        .map_err(|_| CliError::Text { what: "blaze ci: failed to serialize todo.btab" })?;
+        .map_err(|error| match error.what {
+            bstd::tab::WriteWhat::TooDeep { .. } => CliError::Text { what: "blaze ci: todo.btab exceeds the serializer's nesting limit" },
+        })?;
     let mut out = String::with_capacity_in(written.len().saturating_add(1), frame);
     out.push_str(written.as_str());
     out.push('\n');
@@ -662,42 +688,42 @@ pub(crate) fn render_json<'f>(
     summary: &Summary,
     allow_incomplete: bool,
     frame: &'f Frame,
-) -> String<&'f Frame> {
+) -> Result<String<&'f Frame>, core::fmt::Error> {
     let status = if summary.passed(allow_incomplete) { "passed" } else { "failed" };
     let mut out = String::new_in(frame);
-    let _ = writeln!(out, "{{");
-    let _ = writeln!(out, "  \"schema\": 1,");
-    let _ = writeln!(out, "  \"status\": \"{status}\",");
-    let _ = writeln!(
+    writeln!(out, "{{")?;
+    writeln!(out, "  \"schema\": 1,")?;
+    writeln!(out, "  \"status\": \"{status}\",")?;
+    writeln!(
         out,
         "  \"summary\": {{ \"errors\": {}, \"warnings\": {}, \"unused_deps\": {}, \"format\": {}, \"test_failures\": {}, \"incomplete\": {} }},",
         summary.errors, summary.warnings, summary.unused_deps, summary.format, summary.test_failures, summary.incomplete
-    );
+    )?;
     if items.is_empty() {
-        let _ = writeln!(out, "  \"todo\": []");
+        writeln!(out, "  \"todo\": []")?;
     } else {
-        let _ = writeln!(out, "  \"todo\": [");
+        writeln!(out, "  \"todo\": [")?;
         for (i, item) in items.iter().enumerate() {
             out.push_str("    {\"kind\":");
-            write_json_str(&mut out, item.kind.name());
+            write_json_str(&mut out, item.kind.name())?;
             out.push_str(",\"file\":");
-            write_json_str(&mut out, item.file);
-            let _ = write!(out, ",\"line\":{},\"col\":{},\"code\":", item.line, item.col);
-            write_json_str(&mut out, item.code);
+            write_json_str(&mut out, item.file)?;
+            write!(out, ",\"line\":{},\"col\":{},\"code\":", item.line, item.col)?;
+            write_json_str(&mut out, item.code)?;
             out.push_str(",\"message\":");
-            write_json_str(&mut out, item.message);
+            write_json_str(&mut out, item.message)?;
             out.push_str(",\"suggestion\":");
             match item.suggestion {
                 Some(s) => {
-                    let _ = write!(out, "{{\"start_line\":{},\"end_line\":{},\"replacement\":", s.start_line, s.end_line);
-                    write_json_str(&mut out, s.replacement);
+                    write!(out, "{{\"start_line\":{},\"end_line\":{},\"replacement\":", s.start_line, s.end_line)?;
+                    write_json_str(&mut out, s.replacement)?;
                     out.push('}');
                 }
                 None => out.push_str("null"),
             }
             out.push_str(",\"command\":");
             match item.command {
-                Some(cmd) => write_json_str(&mut out, cmd),
+                Some(cmd) => write_json_str(&mut out, cmd)?,
                 None => out.push_str("null"),
             }
             out.push('}');
@@ -706,10 +732,10 @@ pub(crate) fn render_json<'f>(
             }
             out.push('\n');
         }
-        let _ = writeln!(out, "  ]");
+        writeln!(out, "  ]")?;
     }
-    let _ = writeln!(out, "}}");
-    out
+    writeln!(out, "}}")?;
+    Ok(out)
 }
 
 /// Escape message data per GitHub Actions workflow command spec (`%`, `\r`, `\n`).
@@ -743,24 +769,24 @@ pub(crate) fn escape_github_prop<'f>(s: &str, frame: &'f Frame) -> String<&'f Fr
 }
 
 /// Format one GitHub Actions workflow annotation line (`::error ...` / `::warning ...`).
-pub(crate) fn format_github_annotation<'f>(item: &TodoItem<'_>, frame: &'f Frame) -> String<&'f Frame> {
+pub(crate) fn format_github_annotation<'f>(item: &TodoItem<'_>, frame: &'f Frame) -> Result<String<&'f Frame>, core::fmt::Error> {
     let level = item.kind.github_level();
     let title = escape_github_prop(item.code, frame);
     let msg = escape_github_data(item.message, frame);
     let mut out = String::new_in(frame);
-    let _ = write!(out, "::{level} ");
+    write!(out, "::{level} ")?;
     if !item.file.is_empty() {
         let file = escape_github_prop(item.file, frame);
-        let _ = write!(out, "file={},", file.as_str());
+        write!(out, "file={},", file.as_str())?;
         if item.line > 0 {
-            let _ = write!(out, "line={},", item.line);
+            write!(out, "line={},", item.line)?;
             if item.col > 0 {
-                let _ = write!(out, "col={},", item.col);
+                write!(out, "col={},", item.col)?;
             }
         }
     }
-    let _ = write!(out, "title={}::{}", title.as_str(), msg.as_str());
-    out
+    write!(out, "title={}::{}", title.as_str(), msg.as_str())?;
+    Ok(out)
 }
 
 /// Render `.blaze/ci/github-review.json` with ready-to-post GitHub PR review comments (including
@@ -770,11 +796,11 @@ pub(crate) fn render_github_review<'f>(
     summary: &Summary,
     allow_incomplete: bool,
     frame: &'f Frame,
-) -> String<&'f Frame> {
+) -> Result<String<&'f Frame>, core::fmt::Error> {
     let mut out = String::new_in(frame);
     let passed = summary.passed(allow_incomplete);
-    let _ = writeln!(out, "{{");
-    let _ = writeln!(out, "  \"event\": \"COMMENT\",");
+    writeln!(out, "{{")?;
+    writeln!(out, "  \"event\": \"COMMENT\",")?;
     let body = if passed {
         format_in!(frame, "blaze ci passed (0 issues)")
     } else {
@@ -785,46 +811,41 @@ pub(crate) fn render_github_review<'f>(
         )
     };
     out.push_str("  \"body\": ");
-    write_json_str(&mut out, body.as_str());
+    write_json_str(&mut out, body.as_str())?;
     out.push_str(",\n");
 
-    let mut review_items: Vec<&TodoItem<'_>, &Frame> = Vec::new_in(frame);
-    for item in items.iter() {
-        if !item.file.is_empty() && item.suggestion.is_some() {
-            review_items.push(item);
-        }
-    }
-    if review_items.is_empty() {
-        let _ = writeln!(out, "  \"comments\": []");
+    let mut review_items = items.iter().filter(|item| !item.file.is_empty() && item.suggestion.is_some()).peekable();
+    if review_items.peek().is_none() {
+        writeln!(out, "  \"comments\": []")?;
     } else {
-        let _ = writeln!(out, "  \"comments\": [");
-        for (i, item) in review_items.iter().enumerate() {
+        writeln!(out, "  \"comments\": [")?;
+        while let Some(item) = review_items.next() {
             if let Some(sug) = item.suggestion {
                 out.push_str("    {\"path\":");
-                write_json_str(&mut out, item.file);
+                write_json_str(&mut out, item.file)?;
                 if sug.start_line < sug.end_line {
-                    let _ = write!(out, ",\"start_line\":{},\"start_side\":\"RIGHT\"", sug.start_line);
+                    write!(out, ",\"start_line\":{},\"start_side\":\"RIGHT\"", sug.start_line)?;
                 }
-                let _ = write!(out, ",\"line\":{},\"side\":\"RIGHT\",\"body\":", sug.end_line);
+                write!(out, ",\"line\":{},\"side\":\"RIGHT\",\"body\":", sug.end_line)?;
                 let mut comment_body = String::new_in(frame);
-                let _ = write!(comment_body, "**{}**: {}\n\n```suggestion\n", item.code, item.message);
+                write!(comment_body, "**{}**: {}\n\n```suggestion\n", item.code, item.message)?;
                 if !sug.replacement.is_empty() {
                     comment_body.push_str(sug.replacement);
                     comment_body.push('\n');
                 }
                 comment_body.push_str("```");
-                write_json_str(&mut out, comment_body.as_str());
+                write_json_str(&mut out, comment_body.as_str())?;
                 out.push('}');
-                if i + 1 < review_items.len() {
+                if review_items.peek().is_some() {
                     out.push(',');
                 }
                 out.push('\n');
             }
         }
-        let _ = writeln!(out, "  ]");
+        writeln!(out, "  ]")?;
     }
-    let _ = writeln!(out, "}}");
-    out
+    writeln!(out, "}}")?;
+    Ok(out)
 }
 
 /// Render Markdown summary for `$GITHUB_STEP_SUMMARY`.
@@ -835,7 +856,7 @@ pub(crate) fn render_step_summary<'f>(
     elapsed_ms: u64,
     todo_path: Option<&str>,
     frame: &'f Frame,
-) -> String<&'f Frame> {
+) -> Result<String<&'f Frame>, core::fmt::Error> {
     let passed = summary.passed(allow_incomplete);
     let badge = if passed { "PASSED" } else { "FAILED" };
     let check_ok = summary.errors == 0 && summary.warnings == 0 && (allow_incomplete || summary.incomplete == 0);
@@ -843,56 +864,56 @@ pub(crate) fn render_step_summary<'f>(
     let test_ok = summary.test_failures == 0;
 
     let mut out = String::new_in(frame);
-    let _ = writeln!(out, "## blaze ci: {badge} ({elapsed_ms} ms)\n");
-    let _ = writeln!(out, "| Phase | Status | Details |");
-    let _ = writeln!(out, "| --- | --- | --- |");
-    let _ = writeln!(
+    writeln!(out, "## blaze ci: {badge} ({elapsed_ms} ms)\n")?;
+    writeln!(out, "| Phase | Status | Details |")?;
+    writeln!(out, "| --- | --- | --- |")?;
+    writeln!(
         out,
         "| `check` | {} | {} error(s), {} warning(s), {} incomplete |",
         if check_ok { "pass" } else { "fail" },
         summary.errors,
         summary.warnings,
         summary.incomplete
-    );
-    let _ = writeln!(
+    )?;
+    writeln!(
         out,
         "| `unused-deps` | {} | {} unused dependency(ies) |",
         if udeps_ok { "pass" } else { "fail" },
         summary.unused_deps
-    );
+    )?;
     if summary.tests_ran {
-        let _ = writeln!(
+        writeln!(
             out,
             "| `test` | {} | {} passed, {} failed/unrun, {} ignored |",
             if test_ok { "pass" } else { "fail" },
             summary.tests_passed,
             summary.test_failures,
             summary.tests_ignored
-        );
+        )?;
     } else {
-        let _ = writeln!(out, "| `test` | skipped | not run |");
+        writeln!(out, "| `test` | skipped | not run |")?;
     }
     if let Some(path) = todo_path {
         out.push_str("\nTodo artifact: `");
         out.push_str(path);
-        let _ = writeln!(out, "` ({} item(s))", items.len());
+        writeln!(out, "` ({} item(s))", items.len())?;
     }
     if !items.is_empty() {
-        let _ = writeln!(out, "\n### Action items\n");
+        writeln!(out, "\n### Action items\n")?;
         let cap = items.len().min(25);
         for item in items.iter().take(cap) {
             if !item.file.is_empty() && item.line > 0 {
-                let _ = write!(out, "- **{}** `", item.kind.name());
-                let _ = writeln!(out, "{}:{}:{}` [{}]: {}", item.file, item.line, item.col, item.code, item.message);
+                write!(out, "- **{}** `", item.kind.name())?;
+                writeln!(out, "{}:{}:{}` [{}]: {}", item.file, item.line, item.col, item.code, item.message)?;
             } else {
-                let _ = writeln!(out, "- **{}** [{}]: {}", item.kind.name(), item.code, item.message);
+                writeln!(out, "- **{}** [{}]: {}", item.kind.name(), item.code, item.message)?;
             }
         }
         if items.len() > cap {
-            let _ = writeln!(out, "- ... and {} more item(s) in todo artifact", items.len() - cap);
+            writeln!(out, "- ... and {} more item(s) in todo artifact", items.len() - cap)?;
         }
     }
-    out
+    Ok(out)
 }
 
 /// Write bytes to `path` (checkout-relative or absolute via `fs.home`), optionally appending.
@@ -920,7 +941,14 @@ fn write_output_file(
         };
         let dir = fs
             .home(cx, base_abs, &Path::new(folder_rel)?)
-            .map_err(|_| CliError::Text { what: "could not open directory for CI output file" })?;
+            .map_err(|error| match error.why {
+                bstd::fs::HomeWhy::Fs(why) => CliError::Fs(why),
+                bstd::fs::HomeWhy::NotAbsolute => CliError::Text { what: "CI output base directory must be absolute" },
+                bstd::fs::HomeWhy::Dotted => CliError::Text { what: "CI output directory contains a dot or empty component" },
+                bstd::fs::HomeWhy::NotPrivate { .. } => CliError::Text { what: "CI output directory is not private" },
+                bstd::fs::HomeWhy::Open(_) => CliError::Text { what: "could not open filesystem for CI output" },
+                bstd::fs::HomeWhy::NoSecondTree => CliError::Text { what: "CI output requires a second filesystem tree" },
+            })?;
         let leaf = Path::new(file_part)?;
         if append {
             // Only a file that is not there is created; any other failure to open it is returned.
@@ -1014,6 +1042,7 @@ pub(crate) fn run(
         ci_args.fix,
         |ci, phases, rng| {
             let frame = ci.frame;
+            let report_error = |core::fmt::Error| CliError::Text { what: "blaze ci: could not format the report" };
             crate::check_cancelled()?;
             let (mut items, mut summary) = collect_check_items(cx, ci.checkout, ci.shown, ci.checked, ci_args.allow_incomplete, frame)?;
             summary.fixes_applied = ci.fixes_applied;
@@ -1026,7 +1055,7 @@ pub(crate) fn run(
                     out.line(cx, format_args!("applied {} fix(es) in {} file(s)", summary.fixes_applied, summary.files_fixed))?;
                 }
                 for item in items.iter() {
-                    let ann = format_github_annotation(item, frame);
+                    let ann = format_github_annotation(item, frame).map_err(report_error)?;
                     out.line(cx, ann.as_str())?;
                 }
                 out.line(cx, "::endgroup::")?;
@@ -1116,10 +1145,10 @@ pub(crate) fn run(
                                 command: Some("blaze test"),
                             };
                             if github_mode {
-                                let ann = format_github_annotation(&item, frame);
+                                let ann = format_github_annotation(&item, frame).map_err(report_error)?;
                                 out.line(cx, ann.as_str())?;
                             }
-                            items.push(item);
+                            with alloc = frame.arena().alloc() { items.push(item); }
                         }
                         if ts.check_errors > 0 && tf == 0 {
                             let msg = format_in!(frame, "the test build's check found {} error(s)", ts.check_errors);
@@ -1134,10 +1163,10 @@ pub(crate) fn run(
                                 command: Some("blaze test"),
                             };
                             if github_mode {
-                                let ann = format_github_annotation(&item, frame);
+                                let ann = format_github_annotation(&item, frame).map_err(report_error)?;
                                 out.line(cx, ann.as_str())?;
                             }
-                            items.push(item);
+                            with alloc = frame.arena().alloc() { items.push(item); }
                         }
                         if ts.failed > 0 {
                             let msg = format_in!(frame, "{} test(s) failed", ts.failed);
@@ -1152,10 +1181,10 @@ pub(crate) fn run(
                                 command: Some("blaze test"),
                             };
                             if github_mode {
-                                let ann = format_github_annotation(&item, frame);
+                                let ann = format_github_annotation(&item, frame).map_err(report_error)?;
                                 out.line(cx, ann.as_str())?;
                             }
-                            items.push(item);
+                            with alloc = frame.arena().alloc() { items.push(item); }
                         }
                         if ts.not_run > 0 {
                             let msg = format_in!(frame, "{} test(s) could not be run", ts.not_run);
@@ -1170,10 +1199,10 @@ pub(crate) fn run(
                                 command: Some("blaze test"),
                             };
                             if github_mode {
-                                let ann = format_github_annotation(&item, frame);
+                                let ann = format_github_annotation(&item, frame).map_err(report_error)?;
                                 out.line(cx, ann.as_str())?;
                             }
-                            items.push(item);
+                            with alloc = frame.arena().alloc() { items.push(item); }
                         }
                     }
                     Err(error) => {
@@ -1192,12 +1221,12 @@ pub(crate) fn run(
                             command: Some("blaze test"),
                         };
                         if github_mode {
-                            let ann = format_github_annotation(&item, frame);
+                            let ann = format_github_annotation(&item, frame).map_err(report_error)?;
                             out.line(cx, ann.as_str())?;
                         } else {
                             out.line(cx, format_args!("test_failure [test-runner-error] {}", item.message))?;
                         }
-                        items.push(item);
+                        with alloc = frame.arena().alloc() { items.push(item); }
                     }
                 }
             }
@@ -1211,20 +1240,20 @@ pub(crate) fn run(
             if let Some(path) = todo_path {
                 let text = match todo_format {
                     TodoKindFormat::Btab => render_btab(&items, &summary, ci_args.allow_incomplete, frame)?,
-                    TodoKindFormat::Json => render_json(&items, &summary, ci_args.allow_incomplete, frame),
+                    TodoKindFormat::Json => render_json(&items, &summary, ci_args.allow_incomplete, frame).map_err(report_error)?,
                 };
                 write_output_file(cx, fs, ci.checkout, path, text.as_bytes(), false)?;
             }
 
             // Write GitHub PR review JSON when in GitHub mode.
             if github_mode {
-                let review = render_github_review(&items, &summary, ci_args.allow_incomplete, frame);
+                let review = render_github_review(&items, &summary, ci_args.allow_incomplete, frame).map_err(report_error)?;
                 write_output_file(cx, fs, ci.checkout, DEFAULT_REVIEW_JSON, review.as_bytes(), false)?;
             }
 
             // Append Markdown step summary when $GITHUB_STEP_SUMMARY is set.
             if let Some(summary_path) = step_summary_path {
-                let md = render_step_summary(&items, &summary, ci_args.allow_incomplete, elapsed_ms, todo_path, frame);
+                let md = render_step_summary(&items, &summary, ci_args.allow_incomplete, elapsed_ms, todo_path, frame).map_err(report_error)?;
                 write_output_file(cx, fs, ci.checkout, summary_path, md.as_bytes(), true)?;
             }
 
@@ -1364,7 +1393,7 @@ mod tests {
             .expect("todo.btab must round-trip via bstd::tab::read");
         assert_eq!(parsed, expected);
 
-        let json = render_json(&items, &summary, false, &frame);
+        let json = render_json(&items, &summary, false, &frame).expect("render CI output");
         let json_s = json.as_str();
         assert!(json_s.contains("\"schema\": 1"));
         assert!(json_s.contains("\"status\": \"failed\""));
@@ -1421,11 +1450,11 @@ mod tests {
             suggestion: Some(Suggestion { start_line: 10, end_line: 10, replacement: "let x: u32 = 1;" }),
             command: Some("blaze check --fix 23456"),
         };
-        let ann = format_github_annotation(&item, &frame);
+        let ann = format_github_annotation(&item, &frame).expect("render CI output");
         assert_eq!(ann.as_str(), "::error file=a/b.rs,line=10,col=5,title=types::100%25 wrong%0Asecond line");
 
         let summary = Summary { errors: 1, ..Summary::default() };
-        let review = render_github_review(&[item], &summary, false, &frame);
+        let review = render_github_review(&[item], &summary, false, &frame).expect("render CI output");
         assert!(review.as_str().contains("\"path\":\"a/b.rs\""));
         assert!(review.as_str().contains("\"line\":10,\"side\":\"RIGHT\""));
         assert!(review.as_str().contains("```suggestion\\nlet x: u32 = 1;\\n```"));
@@ -1457,7 +1486,7 @@ mod tests {
             suggestion: None,
             command: None,
         };
-        let md = render_step_summary(&[item], &summary, false, 42, Some(".blaze/ci/todo.btab"), &frame);
+        let md = render_step_summary(&[item], &summary, false, 42, Some(".blaze/ci/todo.btab"), &frame).expect("render CI output");
         assert!(md.as_str().contains("## blaze ci: FAILED (42 ms)"));
         assert!(md.as_str().contains("| `unused-deps` | fail | 1 unused dependency(ies) |"));
         assert!(md.as_str().contains("| `test` | pass | 3 passed, 0 failed/unrun, 0 ignored |"));

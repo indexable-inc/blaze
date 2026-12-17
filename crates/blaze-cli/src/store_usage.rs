@@ -17,9 +17,11 @@ use core::fmt::Write as _;
 
 use blaze_cas::plain::{self, Entry, PlaceName, ENTRY, FOOTER, HEADER};
 use blaze_cli_spec::blaze_app::BLAZE_APP;
+use blaze_build_script::guarded::GuardedVec;
 use blaze_drive::Kind as DriveKind;
 use blaze_keyed::kind::{self as keyed_kind, Kind as _, ReservedTag, Tag as KeyedTag};
 use blaze_own::{Alloc, Erased, Heap, String, Vec};
+use bstd::int::Cast;
 use blaze_report::frame::{Background, Caps, Choice, Colour};
 use blaze_report::palette::{Depth, Ground, Token, sgr};
 use bstd::Cx;
@@ -117,7 +119,7 @@ pub(crate) struct UsageNode<'a> {
     pub bytes: u64,
     pub records: u64,
     pub reclaimable_bytes: u64,
-    pub children: Vec<UsageNode<'a>, Alloc<'a>>,
+    pub children: GuardedVec<'a, UsageNode<'a>>,
 }
 
 impl<'a> UsageNode<'a> {
@@ -139,7 +141,7 @@ impl<'a> UsageNode<'a> {
             bytes,
             records,
             reclaimable_bytes,
-            children: Vec::new_in(alloc),
+            children: GuardedVec::new_in(alloc),
         }
     }
 
@@ -256,11 +258,11 @@ pub(crate) fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc:
         child_count: usize,
         path_order: usize,
     }
-    let mut flat: Vec<FlatEntry, Alloc<'a>> = Vec::new_in(alloc);
+    let mut flat = GuardedVec::new_in(alloc);
     fn collect_flat(
         node: &UsageNode<'_>,
         parent: Option<usize>,
-        out: &mut Vec<FlatEntry, Alloc<'_>>,
+        out: &mut GuardedVec<'_, FlatEntry>,
     ) {
         let id = out.len();
         out.push(FlatEntry {
@@ -276,11 +278,11 @@ pub(crate) fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc:
     collect_flat(root, None, &mut flat);
 
     let n = flat.len();
-    let mut kept = Vec::new_in(alloc);
+    let mut kept = GuardedVec::new_in(alloc);
     kept.resize(n, false);
     kept[0] = true;
 
-    let mut kept_children_of = Vec::new_in(alloc);
+    let mut kept_children_of = GuardedVec::new_in(alloc);
     kept_children_of.resize(n, 0usize);
 
     let mut used_rows = 1usize;
@@ -401,8 +403,8 @@ pub(crate) fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc:
         let my_id = *cursor;
         *cursor += 1;
         let _ = my_id;
-        let old_children = core::mem::replace(&mut node.children, Vec::new_in(alloc));
-        let mut new_children = Vec::new_in(alloc);
+        let old_children = core::mem::replace(&mut node.children, GuardedVec::new_in(alloc));
+        let mut new_children = GuardedVec::new_in(alloc);
         let mut other_bytes = 0u64;
         let mut other_records = 0u64;
         let mut other_reclaimable = 0u64;
@@ -441,7 +443,7 @@ pub(crate) fn prune_to_top<'a>(root: &mut UsageNode<'a>, max_rows: usize, alloc:
                 bytes: other_bytes,
                 records: other_records,
                 reclaimable_bytes: other_reclaimable,
-                children: Vec::new_in(alloc),
+                children: GuardedVec::new_in(alloc),
             });
         }
 
@@ -467,28 +469,28 @@ pub(crate) fn fmt_dust_size_in<'a>(bytes: u64, alloc: Alloc<'a>) -> String<Alloc
     if bytes < KIB {
         let _ = write!(out, "{bytes}B");
     } else if bytes < MIB {
-        let v = bytes as f64 / KIB as f64;
+        let v = crate::metric(bytes) / crate::metric(KIB);
         if v < 9.95 {
             let _ = write!(out, "{v:.1}K");
         } else {
             let _ = write!(out, "{v:.0}K");
         }
     } else if bytes < GIB {
-        let v = bytes as f64 / MIB as f64;
+        let v = crate::metric(bytes) / crate::metric(MIB);
         if v < 9.95 {
             let _ = write!(out, "{v:.1}M");
         } else {
             let _ = write!(out, "{v:.0}M");
         }
     } else if bytes < TIB {
-        let v = bytes as f64 / GIB as f64;
+        let v = crate::metric(bytes) / crate::metric(GIB);
         if v < 9.95 {
             let _ = write!(out, "{v:.1}G");
         } else {
             let _ = write!(out, "{v:.0}G");
         }
     } else {
-        let v = bytes as f64 / TIB as f64;
+        let v = crate::metric(bytes) / crate::metric(TIB);
         let _ = write!(out, "{v:.1}T");
     }
     out
@@ -503,7 +505,7 @@ fn calc_pct(bytes: u64, total: u64, is_root: bool) -> u64 {
     let num = u128::from(bytes).saturating_mul(100);
     let den = u128::from(total);
     let rounded = (num + den / 2) / den;
-    (rounded.min(100)) as u64
+    Cast::<u128, u64>::saturate(rounded).min(100)
 }
 
 // ---------------------------------------------------------------------------
@@ -620,8 +622,8 @@ pub(crate) fn render_dust_tree<'a>(
 
     // 1. Walk tree in exact `dust` inverted bottom-up order (children above parent, smallest at
     //    top, largest right above parent, root `100%` on the very bottom row).
-    let mut rows: Vec<RenderedRow<'_, 'a>, Alloc<'a>> = Vec::new_in(alloc);
-    let mut ancestors: Vec<bool, Alloc<'a>> = Vec::new_in(alloc);
+    let mut rows = GuardedVec::new_in(alloc);
+    let mut ancestors = GuardedVec::new_in(alloc);
 
     #[expect(clippy::too_many_arguments, reason = "pure bottom-up tree layout walker")]
     fn walk<'n, 'a>(
@@ -629,10 +631,10 @@ pub(crate) fn render_dust_tree<'a>(
         depth: usize,
         sibling_idx: usize,
         parent_bytes: u64,
-        ancestors: &mut Vec<bool, Alloc<'a>>,
+        ancestors: &mut GuardedVec<'a, bool>,
         unicode: bool,
         alloc: Alloc<'a>,
-        rows: &mut Vec<RenderedRow<'n, 'a>, Alloc<'a>>,
+        rows: &mut GuardedVec<'a, RenderedRow<'n, 'a>>,
     ) {
         // Emit children ABOVE this node first.
         if !node.children.is_empty() {
@@ -872,7 +874,7 @@ fn proportional_cols(bytes: u64, total: u64, bar_w: usize, is_root: bool) -> usi
     if bytes == 0 {
         return 0;
     }
-    let num = u128::from(bytes).saturating_mul(bar_w as u128);
+    let num = u128::from(bytes).saturating_mul(Cast::<usize, u128>::widen(bar_w));
     let den = u128::from(total);
     usize::try_from(num.saturating_add(den / 2) / den).unwrap_or(bar_w).min(bar_w)
 }
@@ -995,7 +997,7 @@ pub(crate) fn render_json<'a>(
     );
     let _ = root_map.insert(
         String::from_str_in("depth", alloc),
-        Value::Int(Int::from_u64(opts.depth as u64)),
+        Value::Int(Int::from_u64(Cast::<usize, u64>::widen(opts.depth))),
     );
     let _ = root_map.insert(
         String::from_str_in("rows", alloc),
@@ -1011,18 +1013,17 @@ pub(crate) fn render_json<'a>(
 
 /// Semantic record kind buckets inside the active plain store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(usize)]
 enum RecordBucket {
-    CodeRecord = 0,
-    Air = 1,
-    Zir = 2,
-    Checked = 3,
-    Outline = 4,
-    Names = 5,
-    Pgo = 6,
-    NativeLib = 7,
-    Index = 8,
-    Other = 9,
+    CodeRecord,
+    Air,
+    Zir,
+    Checked,
+    Outline,
+    Names,
+    Pgo,
+    NativeLib,
+    Index,
+    Other,
 }
 
 impl RecordBucket {
@@ -1039,6 +1040,21 @@ impl RecordBucket {
         Self::Index,
         Self::Other,
     ];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::CodeRecord => 0,
+            Self::Air => 1,
+            Self::Zir => 2,
+            Self::Checked => 3,
+            Self::Outline => 4,
+            Self::Names => 5,
+            Self::Pgo => 6,
+            Self::NativeLib => 7,
+            Self::Index => 8,
+            Self::Other => 9,
+        }
+    }
 
     const fn label(self) -> &'static str {
         match self {
@@ -1184,7 +1200,7 @@ impl plain::ManifestReader for ManifestLogs<'_> {
         if self.entries.kind(index) != EntryKind::File {
             return None;
         }
-        if at.checked_add(len as u64)? > self.entries.len_of(index) {
+        if at.checked_add(Cast::<usize, u64>::widen(len))? > self.entries.len_of(index) {
             return Some(&[]);
         }
         let path = self.entries.path(index).ok()?;
@@ -1203,7 +1219,7 @@ pub(crate) fn inspect_store_head(
     entries: &Entries,
     index: usize,
 ) -> Option<plain::HeadInspection> {
-    if entries.kind(index) != EntryKind::File || entries.len_of(index) > plain::HEAD_LEN as u64 {
+    if entries.kind(index) != EntryKind::File || entries.len_of(index) > Cast::<usize, u64>::widen(plain::HEAD_LEN) {
         return None;
     }
     let path = entries.path(index).ok()?;
@@ -1223,7 +1239,7 @@ struct StoreScan<'a> {
     retired_segments: u64,
     other_form_bytes: u64,
     buckets: [BucketStats; RecordBucket::COUNT],
-    other_forms: Vec<(String<Alloc<'a>>, u64, u64), Alloc<'a>>,
+    other_forms: GuardedVec<'a, (String<Alloc<'a>>, u64, u64)>,
 }
 
 /// Read-only inspection of `$BLAZE_HOME/store`:
@@ -1247,7 +1263,7 @@ fn scan_store_dir<'a>(
         retired_segments: 0,
         other_form_bytes: 0,
         buckets: [BucketStats::default(); RecordBucket::COUNT],
-        other_forms: Vec::new_in(alloc),
+        other_forms: GuardedVec::new_in(alloc),
     };
 
     let this_place = PlaceName::THIS.as_str();
@@ -1270,8 +1286,8 @@ fn scan_store_dir<'a>(
                     legacy_bytes = legacy_bytes.saturating_add(len);
                     legacy_files += 1;
                 } else {
-                    scan.buckets[RecordBucket::Index as usize].bytes =
-                        scan.buckets[RecordBucket::Index as usize].bytes.saturating_add(len);
+                    let index = &mut scan.buckets[RecordBucket::Index.index()];
+                    index.bytes = index.bytes.saturating_add(len);
                 }
             }
             EntryKind::Dir => {
@@ -1288,10 +1304,9 @@ fn scan_store_dir<'a>(
                         scan.other_form_bytes = scan.other_form_bytes.saturating_add(dir_bytes);
                         scan.other_forms.push((String::from_str_in(name, alloc), dir_bytes, dir_files));
                     } else {
-                        scan.buckets[RecordBucket::Other as usize].bytes =
-                            scan.buckets[RecordBucket::Other as usize].bytes.saturating_add(dir_bytes);
-                        scan.buckets[RecordBucket::Other as usize].records =
-                            scan.buckets[RecordBucket::Other as usize].records.saturating_add(dir_files);
+                        let other = &mut scan.buckets[RecordBucket::Other.index()];
+                        other.bytes = other.bytes.saturating_add(dir_bytes);
+                        other.records = other.records.saturating_add(dir_files);
                     }
                 }
             }
@@ -1322,8 +1337,8 @@ fn scan_active_format_dir(
         .and_then(|index| inspect_store_head(cx, home, &entries, index))
         .and_then(|head| head.committed)
         .map(|summary| {
-            let mut active = Vec::with_capacity_in(summary.segment_count(), alloc);
-            active.extend(summary.active_segments());
+            let mut active = GuardedVec::with_capacity_in(summary.segment_count(), alloc);
+            active.extend_from_iter(summary.active_segments());
             active.sort_unstable();
             (summary.log, active)
         });
@@ -1345,10 +1360,9 @@ fn scan_active_format_dir(
                 let sub = entries.path(i)?;
                 let (b, f) = sum_dir_confined(cx, home, &sub, 2, visited)?;
                 scan.total_bytes = scan.total_bytes.saturating_add(b);
-                scan.buckets[RecordBucket::Other as usize].bytes =
-                    scan.buckets[RecordBucket::Other as usize].bytes.saturating_add(b);
-                scan.buckets[RecordBucket::Other as usize].records =
-                    scan.buckets[RecordBucket::Other as usize].records.saturating_add(f);
+                let other = &mut scan.buckets[RecordBucket::Other.index()];
+                other.bytes = other.bytes.saturating_add(b);
+                other.records = other.records.saturating_add(f);
             }
             continue;
         }
@@ -1367,8 +1381,8 @@ fn scan_active_format_dir(
             if manifest.as_ref().map_or(false, |(log, _)| *log != log_id) {
                 scan.reclaimable_bytes = scan.reclaimable_bytes.saturating_add(len);
             } else {
-                scan.buckets[RecordBucket::Index as usize].bytes =
-                    scan.buckets[RecordBucket::Index as usize].bytes.saturating_add(len);
+                let index = &mut scan.buckets[RecordBucket::Index.index()];
+                index.bytes = index.bytes.saturating_add(len);
             }
             continue;
         }
@@ -1402,8 +1416,8 @@ fn scan_active_format_dir(
         }
 
         // Auxiliary index files (`head`, `flip`, `bloom`, `ribbon`, `CACHEDIR.TAG`).
-        scan.buckets[RecordBucket::Index as usize].bytes =
-            scan.buckets[RecordBucket::Index as usize].bytes.saturating_add(len);
+        let index = &mut scan.buckets[RecordBucket::Index.index()];
+        index.bytes = index.bytes.saturating_add(len);
     }
     Ok(())
 }
@@ -1422,9 +1436,9 @@ fn inspect_segment_index(
     peek_buf: &mut Bytes<'_>,
     alloc: Alloc<'_>,
 ) {
-    if file_len < (HEADER + FOOTER) as u64 || file_len > plain::SEGMENT_MOST {
-        scan.buckets[RecordBucket::Other as usize].bytes =
-            scan.buckets[RecordBucket::Other as usize].bytes.saturating_add(file_len);
+    if file_len < Cast::<usize, u64>::widen(HEADER + FOOTER) || file_len > plain::SEGMENT_MOST {
+        let other = &mut scan.buckets[RecordBucket::Other.index()];
+        other.bytes = other.bytes.saturating_add(file_len);
         return;
     }
 
@@ -1434,32 +1448,32 @@ fn inspect_segment_index(
         .read_range_confined(cx, seg_path, 0, HEADER, head_buf)
         .is_ok_and(|n| n == HEADER);
     let foot_ok = home
-        .read_range_confined(cx, seg_path, file_len - FOOTER as u64, FOOTER, foot_buf)
+        .read_range_confined(cx, seg_path, file_len - Cast::<usize, u64>::widen(FOOTER), FOOTER, foot_buf)
         .is_ok_and(|n| n == FOOTER);
     if !head_ok || !foot_ok {
-        scan.buckets[RecordBucket::Other as usize].bytes =
-            scan.buckets[RecordBucket::Other as usize].bytes.saturating_add(file_len);
+        let other = &mut scan.buckets[RecordBucket::Other.index()];
+        other.bytes = other.bytes.saturating_add(file_len);
         return;
     }
 
     let Some(desc) = plain::describe(head_buf.as_slice(), foot_buf.as_slice(), file_len) else {
-        scan.buckets[RecordBucket::Other as usize].bytes =
-            scan.buckets[RecordBucket::Other as usize].bytes.saturating_add(file_len);
+        let other = &mut scan.buckets[RecordBucket::Other.index()];
+        other.bytes = other.bytes.saturating_add(file_len);
         return;
     };
 
     let mut payload_total = 0u64;
-    let mut drive_entries: Vec<(u64, u32), Alloc<'_>> = Vec::new_in(alloc);
+    let mut drive_entries = GuardedVec::new_in(alloc);
 
     // Stream compact 48-byte index entries in 64 KiB chunks (aligned to ENTRY = 48 bytes).
     const CHUNK_ENTRIES: usize = 1024;
-    let total_entries = desc.count as usize;
+    let total_entries = bstd::int::idx(desc.count);
     let mut done_entries = 0usize;
 
     while done_entries < total_entries {
         let batch = (total_entries - done_entries).min(CHUNK_ENTRIES);
         let want_bytes = batch * ENTRY;
-        let offset = desc.index_at + (done_entries as u64) * ENTRY as u64;
+        let offset = desc.index_at + Cast::<usize, u64>::widen(done_entries) * Cast::<usize, u64>::widen(ENTRY);
         idx_buf.clear();
         let read_ok = home
             .read_range_confined(cx, seg_path, offset, want_bytes, idx_buf)
@@ -1473,9 +1487,9 @@ fn inspect_segment_index(
             payload_total = payload_total.saturating_add(rec_len);
             scan.total_records += 1;
             if let Some(bucket) = classify_tag_direct(entry.tag) {
-                scan.buckets[bucket as usize].bytes =
-                    scan.buckets[bucket as usize].bytes.saturating_add(rec_len);
-                scan.buckets[bucket as usize].records += 1;
+                let stats = &mut scan.buckets[bucket.index()];
+                stats.bytes = stats.bytes.saturating_add(rec_len);
+                stats.records += 1;
             } else {
                 drive_entries.push((entry.at, entry.len));
             }
@@ -1488,16 +1502,16 @@ fn inspect_segment_index(
         let seg_budget = (*probes_left).min(MAX_DRIVE_PROBES_PER_SEGMENT);
         if seg_budget == 0 {
             let sum_bytes: u64 = drive_entries.iter().map(|&(_, l)| u64::from(l)).sum();
-            scan.buckets[RecordBucket::Checked as usize].bytes =
-                scan.buckets[RecordBucket::Checked as usize].bytes.saturating_add(sum_bytes);
-            scan.buckets[RecordBucket::Checked as usize].records += drive_entries.len() as u64;
+            let checked = &mut scan.buckets[RecordBucket::Checked.index()];
+            checked.bytes = checked.bytes.saturating_add(sum_bytes);
+            checked.records += Cast::<usize, u64>::widen(drive_entries.len());
         } else if drive_entries.len() <= seg_budget {
             // Exact classification for every drive entry!
             for &(at, len) in drive_entries.iter() {
                 let bucket = peek_drive_bucket(cx, home, seg_path, at, len, peek_buf);
-                scan.buckets[bucket as usize].bytes =
-                    scan.buckets[bucket as usize].bytes.saturating_add(u64::from(len));
-                scan.buckets[bucket as usize].records += 1;
+                let stats = &mut scan.buckets[bucket.index()];
+                stats.bytes = stats.bytes.saturating_add(u64::from(len));
+                stats.records += 1;
             }
             *probes_left = probes_left.saturating_sub(drive_entries.len());
         } else {
@@ -1507,7 +1521,7 @@ fn inspect_segment_index(
             let mut total_sample_bytes = 0u64;
             let mut total_sample_count = 0u64;
             let total_drive_bytes: u64 = drive_entries.iter().map(|&(_, l)| u64::from(l)).sum();
-            let total_drive_count = drive_entries.len() as u64;
+            let total_drive_count = Cast::<usize, u64>::widen(drive_entries.len());
 
             // Divide first so s * len cannot overflow. Both s and the
             // remainder are smaller than the 64-probe budget.
@@ -1517,8 +1531,8 @@ fn inspect_segment_index(
                 let idx = s * stride + s * remainder / seg_budget;
                 let Some(&(at, len)) = drive_entries.get(idx) else { break };
                 let bucket = peek_drive_bucket(cx, home, seg_path, at, len, peek_buf);
-                sample_bytes[bucket as usize] += u64::from(len);
-                sample_counts[bucket as usize] += 1;
+                sample_bytes[bucket.index()] += u64::from(len);
+                sample_counts[bucket.index()] += 1;
                 total_sample_bytes += u64::from(len);
                 total_sample_count += 1;
             }
@@ -1526,7 +1540,7 @@ fn inspect_segment_index(
 
             let mut assigned_bytes = 0u64;
             let mut assigned_counts = 0u64;
-            let mut largest_bucket = RecordBucket::Other as usize;
+            let mut largest_bucket = RecordBucket::Other.index();
             let mut largest_sample = 0u64;
             for b in 0..RecordBucket::COUNT {
                 if sample_bytes[b] > largest_sample {
@@ -1556,8 +1570,8 @@ fn inspect_segment_index(
 
     // Account for segment header + 16-byte alignment padding + index entries + footer cleanly.
     let framing = file_len.saturating_sub(payload_total);
-    scan.buckets[RecordBucket::Index as usize].bytes =
-        scan.buckets[RecordBucket::Index as usize].bytes.saturating_add(framing);
+    let index = &mut scan.buckets[RecordBucket::Index.index()];
+    index.bytes = index.bytes.saturating_add(framing);
 }
 
 fn peek_drive_bucket(
@@ -1888,12 +1902,12 @@ pub(crate) fn scan_blaze_home<'a>(
             }
         }
         StoreUsageBy::Kind => {
-            let mut kind_nodes: Vec<UsageNode<'a>, Alloc<'a>> = Vec::with_capacity_in(RecordBucket::COUNT, alloc);
+            let mut kind_nodes = GuardedVec::with_capacity_in(RecordBucket::COUNT, alloc);
             for bucket in RecordBucket::ALL {
                 let label = bucket.label();
                 let mut n = UsageNode::new(label, label, label, NodeKind::RecordKind, 0, 0, 0, alloc);
                 if let Some(ref s) = store_scan {
-                    let st = s.buckets[bucket as usize];
+                    let st = s.buckets[bucket.index()];
                     if st.bytes > 0 || st.records > 0 {
                         let mut p = String::from_str_in("store/", alloc);
                         p.push_str(label);
@@ -1970,7 +1984,7 @@ pub(crate) fn scan_blaze_home<'a>(
                     continue;
                 }
                 let bucket = home_bucket_semantic_kind(name);
-                kind_nodes[bucket as usize].push_child(UsageNode::new(
+                kind_nodes[bucket.index()].push_child(UsageNode::new(
                     name,
                     name,
                     bucket.label(),
@@ -2013,7 +2027,7 @@ fn build_store_semantic_node<'a>(scan: &StoreScan<'a>, alloc: Alloc<'a>) -> Usag
     );
 
     for bucket in RecordBucket::ALL {
-        let st = scan.buckets[bucket as usize];
+        let st = scan.buckets[bucket.index()];
         if st.bytes == 0 && st.records == 0 {
             continue;
         }
@@ -2113,8 +2127,8 @@ pub(crate) fn run(
     heap: &Heap,
 ) -> Result<Status, CliError> {
     let alloc = heap.alloc();
-    let mut argv = Vec::with_capacity_in(args.len().saturating_sub(1), alloc);
-    argv.extend(args.each().skip(1));
+    let mut argv = GuardedVec::with_capacity_in(args.len().saturating_sub(1), alloc);
+    argv.extend_from_iter(args.each().skip(1));
     let ParseOutcome::Matched(parsed) =
         parse_in(&BLAZE_APP, &argv, alloc).map_err(crate::parse_error_to_cli)?
     else {

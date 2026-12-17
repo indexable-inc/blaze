@@ -92,6 +92,13 @@ pub(crate) enum RanAs {
 }
 
 impl RanAs {
+    #[blaze::pure]
+    pub(crate) const fn wire_byte(self) -> u8 {
+        match self {
+            Self::Native => 2,
+        }
+    }
+
     /// How a script placed on `runner` runs: the one map from D112's choice point.
     pub(crate) fn of(runner: &Runner) -> RanAs {
         match runner {
@@ -126,11 +133,7 @@ pub(crate) fn placement(home_root: Option<crate::store::HomeRoot<'_>>, graph: &U
 /// byte `1`, or another first byte), so stale wasm script records cleanly recompute.
 pub(crate) fn payload_parts(payload: &[u8]) -> Option<(RanAs, &[u8])> {
     let (&first, record) = payload.split_first()?;
-    let ran_as = match first {
-        2 => RanAs::Native,
-        _ => return None,
-    };
-    Some((ran_as, record))
+    (first == RanAs::Native.wire_byte()).then_some((RanAs::Native, record))
 }
 
 /// The stored files of `outputs` as this command reads them: from the canonical home root's
@@ -393,7 +396,7 @@ pub(crate) fn parts(keys: impl Iterator<Item = (ContentId, ContentId, RanAs)>, s
     // holds the SDK's identity, never its folder (rules 21, 25).
     for (subject, crate_key, ran_as) in keys {
         let mut h = blaze_ids::Hasher::new(SOURCE_DOMAIN);
-        h.id(&subject).id(&crate_key).update(&[mode_byte(MODE), C_MODE as u8, ran_as as u8]);
+        h.id(&subject).id(&crate_key).update(&[mode_byte(MODE), match C_MODE { CMode::Deferred => 0, CMode::Built => 1 }, ran_as.wire_byte()]);
         let (bytes, len) = sdk_bytes(ran_as, sdk);
         h.update(&bytes[..len]);
         parts.push((Name::new(Kind::Script, subject), h.finish()));
@@ -471,7 +474,7 @@ pub(crate) struct Scripts<'f> {
     script_world: Option<&'f blaze_world::ScriptWorld<'f>>,
     /// (subject, script unit, side), sorted: each run a crate of the world reads, by the world's
     /// own subject (names.rs `Names::script_runs`): the runs a `Script` part can name.
-    by_subject: blaze_own::Vec<(ContentId, UnitId, Side), &'f Frame>,
+    by_subject: &'f [(ContentId, UnitId, Side)],
     sources: StoreSources<'f, 'f, 'f, SourcesDir<'f>>,
     lock: &'f Lock<'f>,
     /// Each checkout path package's lock entry, folder (checkout-relative), and kind (member vs
@@ -480,10 +483,10 @@ pub(crate) struct Scripts<'f> {
     /// Each fetched package's files as first located ([`files_of`]), sorted by lock id: a
     /// package's manifests are laid out once a command, not once for each job that runs its
     /// script or is served by it as a `links` producer (rule 77).
-    files: std::vec::Vec<(LockId, Files<'f>), Global>,
+    files: blaze_build_script::guarded::GuardedVec<'f, (LockId, Files<'f>)>,
     /// Memoized checkout path-package `files_digest` hex strings (in `frame`), sorted by `LockId`,
     /// so `script_deps_digest_with` hashes each path build-dependency at most once per command.
-    dep_files: blaze_own::Vec<(LockId, &'f str), &'f Frame>,
+    dep_files: blaze_build_script::guarded::GuardedVec<'f, (LockId, &'f str)>,
     /// The shared setups opened ([`Scripts::shared`]): 1 when a job was made ready, else 0.
     setups_opened: u32,
 }
@@ -756,7 +759,13 @@ impl<'f> Scripts<'f> {
         let folder = crate::fetch::sources_native(env, frame).ok_or(SetupError::NoHome)?;
         let dir = SourcesDir { folder: crate::work::held_str(folder.as_str(), frame), frame };
         let sources = StoreSources::new(lock, dir, blaze_fetch::pack::PackView::open_source_put, alloc).map_err(|error| SetupError::Sources(said(frame, format_args!("{error}"))))?;
-        Ok(Scripts { native_table: None, shared: None, graph_record, graph, script_world, by_subject, sources, lock, members, files: std::vec::Vec::new_in(Global), dep_files: blaze_own::Vec::new_in(frame), setups_opened: 0 })
+        Ok(Scripts {
+            native_table: None, shared: None, graph_record, graph, script_world,
+            by_subject: by_subject.into_bump_slice(), sources, lock, members,
+            files: blaze_build_script::guarded::GuardedVec::new_in(alloc),
+            dep_files: blaze_build_script::guarded::GuardedVec::new_in(Alloc::of(frame)),
+            setups_opened: 0,
+        })
     }
 
     /// The shared setups opened this command: 1 once a job was made ready to run, else 0.
@@ -2193,7 +2202,7 @@ struct Producer<'j> {
 /// the job's refusal, naming the package (a manifest of it refused, the manifest too).
 fn files_of<'f: 'j, 'j>(
     sources: &mut StoreSources<'f, 'f, 'f, SourcesDir<'f>>,
-    found: &mut std::vec::Vec<(LockId, Files<'f>), Global>,
+    found: &mut blaze_build_script::guarded::GuardedVec<'f, (LockId, Files<'f>)>,
     members: &'f [blaze_world::CheckoutPath<'f>],
     lock: &'f Lock<'f>,
     unit: &Unit<'_>,
@@ -2230,7 +2239,7 @@ fn files_of<'f: 'j, 'j>(
                 LockSource::Path | LockSource::Registry { .. } => None,
             };
             let files: Files<'f> = Files::Pack { view, dir: crate::work::held_str(dir.as_str(), frame), git };
-            found.insert(at, (unit.package, files));
+            found.insert_shift(at, (unit.package, files));
             Ok(files)
         }
         Err(error) => Err(Prepared::Said { what: "a build script's package has no fetched sources", words: said(jobs, format_args!("the build script of {} {}: {error}", unit.name.as_str(), unit.version.as_str())), hole: true }),
@@ -2620,7 +2629,7 @@ pub(crate) fn pooled(cx: &Cx, job: &ScriptJob<'_>, clock: &bstd::clock::Clock) -
     let mut unkept = None;
     let ran = crate::work::unwinding(|| run(cx, job, scratch, &mut checkout, &mut unkept));
     let (used, limit) = (scratch.peak(), scratch.reserved());
-    let did = ran.map_err(|crate::work::Panicked| blaze_drive::Why::Panicked { used: used as u64, limit: limit as u64 });
+    let did = ran.map_err(|crate::work::Panicked| blaze_drive::Why::Panicked { used: bstd::int::Cast::<usize, u64>::widen(used), limit: bstd::int::Cast::<usize, u64>::widen(limit) });
     // Only a kept record stands on its reads: a failure's, a panic's or an unkept record's are
     // not handed on.
     if !matches!(did, Ok(Ran::Made(_) | Ran::FastPath(_))) || unkept.is_some() {
@@ -2668,7 +2677,7 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     // its package is served: `script_unit::outputs_given` makes the `DEP_<LINKS>_*` pairs and
     // what each producer serves (brief S1), wasm or native alike, the one function the census's
     // exporter calls too (rule 30).
-    let mut given: std::vec::Vec<script_unit::GivenRun<'_>, Global> = std::vec::Vec::with_capacity(job.producers.len());
+    let mut given = blaze_build_script::guarded::GuardedVec::with_capacity_in(job.producers.len(), alloc);
     for producer in job.producers.iter() {
         let (links, dep) = (producer.links, producer.name);
         let opened = match payload_parts(producer.bytes) {
@@ -2869,7 +2878,7 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         return failed("a build script printed `cargo::error`", format_args!("the build script of {package} failed: cargo::error={}", error.as_str()), failed_hole || probed);
     }
     // The record's reads, in the run's frame until the record is made.
-    let mut reads: blaze_own::Vec<(Name, ContentId), &Frame> = blaze_own::Vec::with_capacity_in(ran.reads.len() + job.producers.len(), scratch);
+    let mut reads = blaze_build_script::guarded::GuardedVec::with_capacity_in(ran.reads.len() + job.producers.len(), alloc);
     // A member's tree is the checkout: what it read there is a read of today's file. A fetched
     // package's tree is its record, pinned by the lock in the graph's source: its reads (files,
     // listings, git facts from the lock's commit) are functions of that pin.
@@ -3107,7 +3116,7 @@ pub(crate) fn outputs_record(name: Name, reads: &[(Name, ContentId)], ran_as: Ra
     made.reads.extend_from_slice(reads);
     let heap = Erased::new(Global);
     let mut payload = blaze_build_script::guarded::GuardedVec::new_in(heap.handle());
-    payload.push(ran_as as u8);
+    payload.push(ran_as.wire_byte());
     outputs.encode_into(&mut payload);
     made.out = ContentId::of(OUT_DOMAIN, &payload[1..]);
     if let Err(error) = made.hand(blaze_own::CloneIn::clone_in(payload.as_slice(), Global)) {

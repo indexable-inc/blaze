@@ -132,11 +132,12 @@ impl Inputs {
         }
         let start = into.as_slice().len();
         let n = loader.read_source_bytes(cx, path, source.len, into)?;
-        if n as u64 != source.len || root.stat(cx, path)? != Some(source) {
-            return Err(error(FsKind::Moved { stated: source.len, read: n as u64 }));
+        let read = bstd::int::Cast::<usize, u64>::widen(n);
+        if read != source.len || root.stat(cx, path)? != Some(source) {
+            return Err(error(FsKind::Moved { stated: source.len, read }));
         }
         if let Some(stamp) = stamp {
-            let loaded = into.as_slice().get(start..).ok_or_else(|| error(FsKind::Moved { stated: source.len, read: n as u64 }))?;
+            let loaded = into.as_slice().get(start..).ok_or_else(|| error(FsKind::Moved { stated: source.len, read }))?;
             files.insert(path.as_str().to_owned(), (stamp, loaded.to_vec()));
         }
         self.reads.fetch_add(1, Ordering::Relaxed);

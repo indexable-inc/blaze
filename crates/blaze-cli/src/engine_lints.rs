@@ -1003,7 +1003,8 @@ impl LintsStage {
             relinted += one.relinted.len();
             for (rule, ..) in one.record.findings.iter() {
                 if let Some(rule) = crate::lints::rule_of(*rule) {
-                    found[rule as usize - 1] = found[rule as usize - 1].saturating_add(1);
+                    let slot = &mut found[usize::from(rule.id()) - 1];
+                    *slot = slot.saturating_add(1);
                 }
             }
         }
@@ -1013,7 +1014,7 @@ impl LintsStage {
         let _ = write!(into, "\nlints: {entered} tasks, {findings} findings; by rule:");
         let mut first = true;
         for rule in Rule::ALL {
-            let (sites, hits) = (cost.of(rule), found[rule as usize - 1]);
+            let (sites, hits) = (cost.of(rule), found[usize::from(rule.id()) - 1]);
             if sites == 0 && hits == 0 {
                 continue;
             }
@@ -1141,8 +1142,12 @@ impl LintsStage {
 fn lint_file_in(cx: &Cx, frame: &Frame, root: &Dir<ReadWrite>, job: &FileJob<'_>, under: &Under, rules: Option<&RuleSet>, counts: &mut LintCounts) -> Result<FileLinted, Why> {
     let refused = |what: &'static str| Why::Refused { what, rule: RULE };
     let path = core::str::from_utf8(job.text.path).map_err(|_| refused("its file's path is not UTF-8"))?;
-    let mut units: blaze_own::Vec<UnitPart, &Frame> = blaze_own::Vec::new_in(frame);
-    units.extend(iter_units(job.parts, job.task.planned.name));
+    let erased = blaze_own::Erased::new(frame);
+    let units = with alloc = erased.handle() {
+        let mut units = crate::guarded::Scratch::new();
+        units.extend_from_iter(iter_units(job.parts, job.task.planned.name));
+        units
+    };
     if let Some(in_hand) = job.in_hand {
         counts.files_read += 1;
         let text = core::str::from_utf8(in_hand).map_err(|_| refused("its file is not UTF-8"))?;
@@ -1210,10 +1215,11 @@ fn lint_text_in(
     };
     // lint_units_sparse calls chain_of only with indices into these entries.
     u32::try_from(entries.len()).map_err(|_| refused("too many lint items in one file"))?;
-    let chain_of = |at: usize| work::stored_item_chain(view, blaze_surface::ItemIndex(at as u32));
+    use bstd::safety::IntNarrowExt as _;
+    let chain_of = |at: usize| work::stored_item_chain(view, blaze_surface::ItemIndex(at.trunc_u32()));
     // 1. Each unit kept by its key (zero-copy slice from `prior`), or asked (linear merge over
     // sorted `units` and `prior`).
-    let mut found: blaze_own::Vec<MergedFound<'_>, &Frame> = blaze_own::Vec::new_in(frame);
+    let mut found = with alloc = alloc { crate::guarded::Scratch::new() };
     let mut asked: crate::guarded::Scratch<'_, AskedUnit> = with alloc = alloc {
         crate::guarded::Scratch::new()
     };
@@ -1230,7 +1236,7 @@ fn lint_text_in(
                 }
                 if let Some(kept) = prior.found.get(pf).filter(|entry| entry.name == unit.name) {
                     let body = prior.found_body(kept).ok_or_else(|| refused(UNREAD))?;
-                    found.push(MergedFound::Kept { name: kept.name, chain: kept.chain, body });
+                    with alloc = alloc { found.push(MergedFound::Kept { name: kept.name, chain: kept.chain, body }); }
                 }
             } else {
                 with alloc = alloc { asked.push((unit.name, unit.place)); }
@@ -1270,13 +1276,14 @@ fn lint_text_in(
             let Some(unit_found) = sparse.found else {
                 continue;
             };
-            found.push(MergedFound::Fresh(Found {
+            let fresh = MergedFound::Fresh(Found {
                 name: sparse.name,
                 chain: entry.map(|(at, _)| chain_of(at)),
                 findings: unit_found.findings,
                 words: unit_found.words,
                 fixes: unit_found.fixes,
-            }));
+            });
+            with alloc = alloc { found.push(fresh); }
         }
     }
     // 4. The file's record, its found units in name order (kept zero-copy or linted, identical bytes).

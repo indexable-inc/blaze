@@ -339,7 +339,7 @@ fn decode_envelope_impl<'a, A: Allocator + Copy>(
         .and_then(|s| s.try_into().ok())
         .ok_or(RecordCodecError::TooShort { len: stored.len() })?;
     let declared_u32 = u32::from_le_bytes(len_bytes);
-    let declared = usize::try_from(declared_u32).map_err(|_| RecordCodecError::OutputTooLarge { declared: usize::MAX, limit: max_bytes })?;
+    let declared = bstd::int::idx(declared_u32);
     if declared > max_bytes {
         return Err(RecordCodecError::OutputTooLarge { declared, limit: max_bytes });
     }

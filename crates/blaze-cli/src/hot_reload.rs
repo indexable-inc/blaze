@@ -45,6 +45,7 @@ const MAX_WALK_DIRS: usize = 256;
 #[derive(Debug)]
 pub(crate) enum HotReloadError {
     Watch(WatchError),
+    Rearm { path: PathBuf, why: WatchError },
     Io { path: PathBuf, why: std::io::ErrorKind },
     Syntax { path: PathBuf, line: usize, diagnostic: std::string::String },
     Source { path: PathBuf, why: SourceError },
@@ -57,6 +58,9 @@ impl fmt::Display for HotReloadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HotReloadError::Watch(err) => write!(f, "blaze run --live: {err}"),
+            HotReloadError::Rearm { path, why } => write!(
+                f, "blaze run --live: cannot rearm watch for {} ({why}); live reload disabled, restart required", path.display()
+            ),
             HotReloadError::Io { path, why } => {
                 write!(f, "blaze run --live: cannot inspect `{}` ({why:?})", path.display())
             }
@@ -166,7 +170,7 @@ pub(crate) fn inspect_source_functions(
             .map_err(|why| {
                 let (line, diagnostic) = match why {
                     ParseError::Syntax { byte, message } => {
-                        let line = src.bytes().take(byte as usize).filter(|&b| b == b'\n').count() + 1;
+                        let line = src.bytes().take(bstd::int::idx(byte)).filter(|&b| b == b'\n').count() + 1;
                         (line, message.into_owned())
                     }
                     other => (1, std::format!("{other:?}")),
@@ -180,7 +184,7 @@ pub(crate) fn inspect_source_functions(
     if let Some(error) = outline.errors().next() {
         return Err(HotReloadError::Syntax {
             path: path.to_path_buf(),
-            line: view.span_map().line_column(error.range.start).0 as usize,
+            line: bstd::int::idx(view.span_map().line_column(error.range.start).0),
             diagnostic: outline.message(&error).unwrap_or("outline error without a diagnostic message").into(),
         });
     }
@@ -190,7 +194,7 @@ pub(crate) fn inspect_source_functions(
         let missing_column = || HotReloadError::Syntax {
             path: path.to_path_buf(), line: 1, diagnostic: "incomplete function fingerprint columns".into(),
         };
-        if *file.item_kind.get(i).ok_or_else(missing_column)? != ItemKind::Fn as u8 {
+        if *file.item_kind.get(i).ok_or_else(missing_column)? != ItemKind::Fn.byte() {
             continue;
         }
         let name = view.item_name_text(i);
@@ -418,17 +422,29 @@ impl LiveReloadSession {
         self.watched_paths.get(&token).map(PathBuf::as_path)
     }
 
-    fn rearm_token(&mut self, token: WatchToken) {
-        let Some(path) = self.path_of(token).map(Path::to_path_buf) else {
-            return;
+    fn rearm_token(&mut self, token: WatchToken) -> Result<(), HotReloadError> {
+        let Some(path) = self.watched_paths.get(&token) else {
+            // An event queued before unwatch can outlive its token.
+            return Ok(());
         };
-        let Some(utf8) = path.to_str() else {
-            return;
-        };
-        let Ok(cpath) = CString::new(utf8) else {
-            return;
-        };
-        let _ = self.watcher.watch_path(blaze_sys::Path::new(&cpath), token);
+        if self.path_tokens.get(path) != Some(&token) {
+            return Ok(());
+        }
+        let invalid = || HotReloadError::Io { path: path.clone(), why: std::io::ErrorKind::InvalidInput };
+        let cpath = CString::new(path.to_str().ok_or_else(invalid)?).map_err(|_| invalid())?;
+        match self.watcher.watch_path(blaze_sys::Path::new(&cpath), token) {
+            Ok(()) => Ok(()),
+            Err(WatchError::Sys { errno: blaze_sys::Errno::NoEnt, .. }) => {
+                // Keep the path for the debounced deletion. A replacement before
+                // inspection must obtain a fresh watch through watch_single_path.
+                if !self.watcher.unwatch(token) {
+                    return Err(HotReloadError::WatchCoverage { what: "cannot retire a missing source watch" });
+                }
+                self.path_tokens.remove(path);
+                Ok(())
+            }
+            Err(why) => Err(HotReloadError::Rearm { path: path.clone(), why }),
+        }
     }
 
     /// Non-blockingly drains pending OS file events, re-arms any atomically replaced inodes,
@@ -456,7 +472,10 @@ impl LiveReloadSession {
             };
             for &ev in events {
                 if ev.needs_rearm {
-                    self.rearm_token(ev.token);
+                    if let Err(why) = self.rearm_token(ev.token) {
+                        self.watch_lost = true;
+                        return Err(why);
+                    }
                 }
                 self.debouncer.record(ev, now_ns);
             }
@@ -485,6 +504,7 @@ impl LiveReloadSession {
         let mut paths = std::vec::Vec::with_capacity(ready.len());
         for item in ready {
             if let Some(p) = self.path_of(item.token) {
+                let retired = self.path_tokens.get(p) != Some(&item.token);
                 if p.extension().and_then(|e| e.to_str()) == Some("rs") {
                     paths.push(p.to_path_buf());
                 } else {
@@ -504,6 +524,9 @@ impl LiveReloadSession {
                             }
                         }
                     }
+                }
+                if retired {
+                    self.watched_paths.remove(&item.token);
                 }
             }
         }
@@ -659,8 +682,12 @@ impl LiveReloadSession {
             // Directory notifications can introduce a file without a dedicated
             // watch. Watch it before parsing so the next save can repair errors.
             self.watch_single_path(path)?;
-        } else if let Some(token) = self.path_tokens.remove(path) {
-            self.watcher.unwatch(token);
+        } else if let Some(&token) = self.path_tokens.get(path) {
+            if !self.watcher.unwatch(token) {
+                self.watch_lost = true;
+                return Err(HotReloadError::WatchCoverage { what: "cannot retire a deleted source watch" });
+            }
+            self.path_tokens.remove(path);
             self.watched_paths.remove(&token);
         }
         let text = text.as_deref();
@@ -766,15 +793,17 @@ impl LiveReloadSession {
                     continue;
                 }
                 let mut at = 0;
-                for part in cand.code_bytes.chunks(BYTES_PART_MOST as usize) {
+                let chunk = usize::try_from(BYTES_PART_MOST).map_err(|_| WireError::Long { len: BYTES_PART_MOST })?;
+                let total = bstd::int::Cast::<usize, u64>::widen(cand.code_bytes.len());
+                for part in cand.code_bytes.chunks(chunk) {
                     Down::Bytes {
                         record: cand.record_id,
                         at,
-                        total: cand.code_bytes.len() as u64,
+                        total,
                         part,
                     }.encode(next, out)?;
                     next = next.wrapping_add(1);
-                    at += part.len() as u64;
+                    at += bstd::int::Cast::<usize, u64>::widen(part.len());
                 }
             }
             Down::PatchSlot { txn, binds: List::of(binds.as_slice()), together: patched > 1 }
@@ -815,7 +844,7 @@ impl LiveReloadSession {
                 let Some(info) = self.pending_txns.remove(&txn.0) else {
                     return std::format!("ignored unexpected hot-reload acknowledgement for transaction {}", txn.0);
                 };
-                if patched as usize != info.updates.len() {
+                if bstd::int::idx(patched) != info.updates.len() {
                     self.defer_edit(info.edit);
                     return std::format!("hot-reload transaction {} acknowledged {patched} of {} functions", txn.0, info.updates.len());
                 }

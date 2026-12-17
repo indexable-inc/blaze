@@ -51,10 +51,9 @@ pub(crate) const RULE: &str = "script_modules.rs";
 /// (rule 21). The files the module is compiled from key its lookup's source ([`part_source`]).
 pub(crate) fn subject(ran_as: RanAs, package: &str, version: &str, features: &[&str]) -> ContentId {
     let mut hasher = blaze_ids::Hasher::new(SUBJECT_DOMAIN);
-    hasher.update(&[ran_as as u8]);
+    hasher.update(&[ran_as.wire_byte()]);
     for field in [package, version].into_iter().chain(features.iter().copied()) {
-        hasher.update(&(field.len() as u64).to_le_bytes());
-        hasher.update(field.as_bytes());
+        hasher.part(field.as_bytes());
     }
     hasher.finish()
 }

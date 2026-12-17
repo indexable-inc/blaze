@@ -529,7 +529,7 @@ impl Batch {
         let (before, now) = self.cursors;
         // Taken::vouched reads the first checkout unit. An ambiguous stored
         // answer must never select a different start from the one it reads.
-        let mut checkout = stored.units().filter(|(kind, name, _)| *kind == Where::Checkout as u8 && name.is_empty());
+        let mut checkout = stored.units().filter(|(kind, name, _)| *kind == Where::Checkout.byte() && name.is_empty());
         !matches!(self.dirty, DirtySnapshot::FullRescan { .. })
             && (before != now || matches!(self.dirty, DirtySnapshot::Clean { .. }))
             && judge(Some(before), now, None, JournalPlant::None).is_none()

@@ -107,6 +107,7 @@ use crate::boot_image::{
     BootImageBuild, BootImageMissReason, BootImageOutcome, BootImagePublishOutcome,
     SLOT_FLAG_NO_TIERUP, SLOT_FLAG_OPT, OptOverride, opt_digest_of,
 };
+use blaze_run::guarded::GuardedVec;
 use crate::guarded::Scratch;
 use crate::code_pool::{
     BUILT_LIR_CACHE_MAGIC, BlzlirBodyCache, CachedLirTierPool, CachedLirWork, CodePool, CompileError,
@@ -329,7 +330,7 @@ fn hydrate_fleet_pgo<D: Driver>(
     bytes: &[u8],
     alloc: Alloc<'_>,
     stats: &mut FleetJumpStartStats,
-    warmed: &mut Vec<FleetBinding, Alloc<'_>>,
+    warmed: &mut GuardedVec<'_, FleetBinding>,
 ) -> Result<(), &'static str> {
     let mut records = with alloc = alloc { Scratch::new() };
     let verified = (|| {
@@ -439,11 +440,11 @@ fn seal_fleet_pgo<'a, D: Driver>(
     let pgo = lent.get(&pgo_rec).map_err(fleet_store_error)?
         .ok_or("fleet PGO record disappeared")?.bytes;
     crate::pgo_store::verify_pgo_record(pgo_rec, pgo, alloc).map_err(|_| "fleet PGO failed verification")?;
-    let mut keys = Vec::new_in(alloc);
+    let mut keys = GuardedVec::new_in(alloc);
     keys.extend_from_slice(pairs);
     keys.sort_unstable_by_key(|&(ptr, _)| ptr.0);
-    keys.dedup_by_key(|(ptr, _)| ptr.0);
-    let mut body = Vec::new_in(alloc);
+    keys.dedup_by(|a, b| a.0 == b.0);
+    let mut body = GuardedVec::new_in(alloc);
     body.extend_from_slice(b"BZFLPG02");
     body.extend_from_slice(&u32::try_from(pgo.len()).map_err(|_| "fleet PGO is too large")?.to_le_bytes());
     body.extend_from_slice(&0u32.to_le_bytes());
@@ -451,10 +452,10 @@ fn seal_fleet_pgo<'a, D: Driver>(
     body.extend_from_slice(pgo);
     // Pointer order is unrelated to dependency order. Reserve every BZSI row
     // before admitting any code, so the cap cannot strand an inlined caller.
-    let mut rows = Vec::with_capacity_in(keys.len(), alloc);
+    let mut rows = GuardedVec::with_capacity_in(keys.len(), alloc);
     let mut code_slots = 4096u32;
     let mut room = (16usize << 20).checked_sub(body.len()).ok_or("fleet profile exceeds the snapshot cap")?;
-    for (ptr, key) in keys {
+    for &(ptr, key) in keys.iter() {
         // A promoted function can supersede the inline manifest loaded on startup.
         // Publish the current selector even if the input also held an older version.
         let tag = ReservedTag::Code.tag();
@@ -491,7 +492,7 @@ fn seal_fleet_pgo<'a, D: Driver>(
     }
     let mut count = 0u32;
     let mut has_code = false;
-    for (ptr, key, bytes, manifest, size) in rows {
+    for &(ptr, key, bytes, manifest, size) in rows.iter() {
         if !manifest {
             if code_slots == 0 || size > room {
                 continue;
@@ -513,7 +514,7 @@ fn seal_fleet_pgo<'a, D: Driver>(
     if !has_code {
         return Ok(Vec::new_in(alloc));
     }
-    body[12..16].copy_from_slice(&count.to_le_bytes());
+    body.get_mut(12..16).ok_or("fleet snapshot header is truncated")?.copy_from_slice(&count.to_le_bytes());
     let reference = blaze_keyed::exec::RecordRef { key: snapshot, tag: ReservedTag::Drive.tag() };
     let segment = blaze_remote::segment::make(Namespace::PUBLIC, &[(reference, body.as_slice())], alloc)
         .map_err(|_| "fleet publication segment could not be sealed")?;
@@ -1429,7 +1430,8 @@ fn retain_warm_delta<D: Driver>(
             return Ok(false);
         }
         let added = [lent.index(&pins[..remaining]).map_err(OwnError::OptStore)?];
-        let mut indexes = Vec::with_capacity_in(raw.len() + 1, *lent.alloc());
+        let alloc = *lent.alloc();
+        let mut indexes = GuardedVec::with_capacity_in(raw.len() + 1, alloc);
         for &id in raw {
             indexes.push(CasKey(ContentId(id)));
         }
@@ -1608,7 +1610,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         // while still checking portable records via the same dependency-aware lookup.
         let machine = opt_machine(builder.isa);
         let mut fleet_stats = FleetJumpStartStats::default();
-        let mut fleet_warmed = Vec::new_in(alloc);
+        let mut fleet_warmed = GuardedVec::new_in(alloc);
         let mut fleet_hydrated = false;
         let missing_profile = match overrides.pgo_key {
             Some(program) if crate::pgo_store::load_pgo(lent, &program).map_err(OwnError::Pgo)?.is_none() => Some(program),
@@ -1734,7 +1736,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let mut boot_build = BootImageBuild::default();
         let mut boot_publish = BootImagePublishOutcome::Skipped;
         let mut refreshed_meta = false;
-        let mut boot_image_keys: Vec<(blaze_ids::ContentId, CasKey), _> = Vec::new_in(alloc);
+        let mut boot_image_keys = GuardedVec::new_in(alloc);
         let save_image = |key, bytes: &[u8]| -> Result<crate::boot_image::ImageKeys, crate::boot_image::BootImageError> {
             let image = blaze_launch_rt::bzex::ImageRecord::new(bytes);
             let record = CasKey(ContentId(image.extent().id.0));
@@ -1749,7 +1751,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         }
         let mut pre_opt_cas_keys = Covariant::new(CapVec::new(), alloc);
         let shared = heap.shared();
-        let startup_avail_cores = host.cores().get().min(cx.workers() as usize);
+        let startup_avail_cores = host.cores().get().min(bstd::int::idx(cx.workers()));
         let startup_jit_config =
             JitConfig::for_cores(startup_avail_cores, crate::code_pool::MAX_WORKERS, DEMAND_BOUND);
         let spec_limit = startup_jit_config.max_speculative_queued;
@@ -1873,7 +1875,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     boot_build.first_omission = checkpoint.and_then(|meta| meta.first_omission);
                     let checkpoint = checkpoint.filter(|_| fleet_warmed.is_empty());
                     let mut probes = Covariant::new(CapVec::new(), alloc);
-                    let mut previous = Vec::new_in(alloc);
+                    let mut previous = GuardedVec::new_in(alloc);
                     let mut base_keys = ByHash::new_in(alloc);
                     let direct = checkpoint.filter(|meta| {
                         existing.as_ref().map_or(false, |(keys, _)| {
@@ -1893,9 +1895,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                                     probes.push(CurrentSlotSpec { symbol_digest, code_key, desired_tier: PlacedTier::Sota });
                                 }
                                 if checkpoint.is_some() {
-                                    previous.push(PlacedSlotRecord {
-                                        symbol_digest, code_key, tier: PlacedTier::Fast, sota_scanned: false,
-                                    });
+                                    previous.push(PlacedSlotRecord { symbol_digest, code_key, tier: PlacedTier::Fast, sota_scanned: false });
                                 }
                             }
                         }
@@ -2083,10 +2083,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     }
                     if hit_head.is_none() {
                         let index = slot_index(lent, previous.map_or(today.name, |hint| hint.name))?;
-                        let mut frontier = Vec::new_in(alloc);
+                        let mut frontier = GuardedVec::new_in(alloc);
                         frontier.push(WireSymbol(fresh_head.line.symbol.0));
                         if let Some(index) = index {
-                            let mut hot = Vec::new_in(alloc);
+                            let mut hot = GuardedVec::new_in(alloc);
                             tier_table.for_each(&mut |sym, weight| {
                                 if weight >= crate::pgo_store::PGO_OPT_PROMOTE_THRESHOLD
                                     && sym != fresh_head.line.symbol.0
@@ -2099,9 +2099,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             hot.sort_unstable();
                             frontier.extend(hot.iter().take(spec_limit).map(|&(_, _, sym)| WireSymbol(sym)));
                         }
-                        let mut closed_placed: Vec<([u8; 32], crate::run_ids::Runnable, CodeKey), _> =
-                            Vec::with_capacity_in(closed_groups.len(), alloc);
-                        let mut closed_statics: Vec<[u8; 32], _> = Vec::new_in(alloc);
+                        let mut closed_placed = GuardedVec::with_capacity_in(closed_groups.len(), alloc);
+                        let mut closed_statics = GuardedVec::new_in(alloc);
                         for g in closed_groups.iter() {
                             closed_placed.push((g.code().symbol.0, crate::run_ids::Runnable::listed(g), g.code().key));
                             for d in g.view().data() {
@@ -2121,8 +2120,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             }
                             // Build a combined opt-first `BZEX01` slab containing closed groups +
                             // unchanged workspace overlay groups; edited functions stay stubbed.
-                            let mut combined_owned: Vec<crate::run_parent::OwnedGroup<'_>, _> =
-                                Vec::with_capacity_in(closed_groups.len() + unchanged_ws.len(), alloc);
+                            let mut combined_owned = GuardedVec::with_capacity_in(closed_groups.len() + unchanged_ws.len(), alloc);
                             let mut overlay_hash = Hasher::new("blaze-cli warm boot overlay key 2");
                             for g in closed_groups.iter() {
                                 let v = g.view();
@@ -2172,7 +2170,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             // onto that frontier to schedule changed and hot overrides.
                             let identity = warm_identity(geom);
                             let mut probes = Covariant::new(CapVec::new(), alloc);
-                            let mut previous = Vec::new_in(alloc);
+                            let mut previous = GuardedVec::new_in(alloc);
                             for symbol in frontier.iter() {
                                 let Some(row) = base_keys.get(&symbol.0) else { continue };
                                 let code_key = row.key.0.0;
@@ -2211,7 +2209,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             let opt_arg = (!pre_opt.is_empty()).then_some(&pre_opt);
                             let (img_front, img_store) = lazy.image_sources();
                             let mut img_buf = with alloc = alloc { Scratch::new() };
-                            let mut combined_groups = Vec::with_capacity_in(combined_owned.len() + unchanged_ws.len(), alloc);
+                            let mut combined_groups = GuardedVec::with_capacity_in(combined_owned.len() + unchanged_ws.len(), alloc);
                             for og in combined_owned.iter() {
                                 combined_groups.push(og.as_group());
                             }
@@ -2470,8 +2468,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // any `Down::Native`, `Down::Personality`, and start-list pre-placements).
     let mut opt_cas_keys = Covariant::new(CapVec::new(), alloc);
     let mut blzlir_cas_keys = Covariant::new(CapVec::new(), alloc);
-    let mut pending_typed_batches: Vec<WorkerTypedBatch, SharedAlloc<'static>> = Vec::new_in(shared);
-    let mut pending_dep_air: Vec<DepBodyIrRecord, SharedAlloc<'static>> = Vec::new_in(shared);
+    let mut pending_typed_batches: GuardedVec<'static, WorkerTypedBatch> = GuardedVec::new_in(shared.local());
+    let mut pending_dep_air: GuardedVec<'static, DepBodyIrRecord> = GuardedVec::new_in(shared.local());
     let mut hit_program_air = with alloc = alloc { Scratch::new() };
     drop(pre_front_span);
     let jit_loop_t0 = launch.clock.now().since_start();
@@ -2971,14 +2969,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // dropping `lazy`.
     lazy.image_sources().0.collect_loaded_opt_keys(&mut opt_cas_keys, &mut tier_table, brand_alloc);
     lazy.image_sources().0.collect_captured_blzlir_keys(&mut blzlir_cas_keys);
-    let mut first_need_opt: Vec<[u8; 32], Alloc<'_>> = Vec::new_in(alloc);
-    if lazy.image_sources().0.loaded_opt_count() > wire_preloaded {
-        lazy.image_sources().0.collect_loaded_opt_symbols(&mut first_need_opt);
-    }
-    let mut hot_opt_symbols: Vec<[u8; 32], Alloc<'_>> = Vec::new_in(alloc);
-    for sym in first_need_opt {
-        if !tier_table.is_loaded_opt(&sym) && needs.is_executed(&sym) {
-            hot_opt_symbols.push(sym);
+    let mut hot_opt_symbols = GuardedVec::new_in(alloc);
+    let front = lazy.image_sources().0;
+    if front.loaded_opt_count() > wire_preloaded {
+        for &sym in front.loaded_opt_symbols.borrow().keys() {
+            if !tier_table.is_loaded_opt(&sym) && needs.is_executed(&sym) {
+                hot_opt_symbols.push(sym);
+            }
         }
     }
     // Placement alone makes is_executed true. A warm promotion of an
@@ -2992,7 +2989,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     });
     hot_opt_symbols.sort_unstable();
     hot_opt_symbols.dedup();
-    let mut call_contexts = Vec::new_in(alloc);
+    let mut call_contexts = GuardedVec::new_in(alloc);
     if overrides.pgo_key.is_some() && !lazy.is_cold() {
         tier_table.for_each_counted_slot(|sym, calls| {
             if let Some(context) = lazy.witness_call_context(sym) {
@@ -3299,7 +3296,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                     LaunchHint { name: today.name, verified: run_verified_id }.save(lent, ptr)
                         .map_err(|why| OwnError::StartList(start_list::ListError::Store(why)))?;
                 }
-                let mut rows = Vec::new_in(alloc);
+                let mut rows = GuardedVec::new_in(alloc);
                 for group in needs.first().groups() {
                     let code = group.code;
                     if let Some((slot, key)) = needs.symbol_slot_key(&code.symbol.0) {
@@ -3331,7 +3328,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             .map_err(|_| OwnError::FleetJumpStart("fleet signing seed is invalid"))?;
         let path = Path::new(path).map_err(|_| OwnError::FleetJumpStart("fleet publication path is invalid"))?;
         let output = fs.open_dir(cx, &path).map_err(|_| OwnError::FleetJumpStart("fleet publication folder could not be opened"))?;
-        let mut pairs = Vec::new_in(alloc);
+        let mut pairs = GuardedVec::new_in(alloc);
         pairs.extend_from_slice(&pre_opt_cas_keys);
         pairs.extend_from_slice(&opt_cas_keys);
         let snapshot = fleet_snapshot_key(program, builder.isa, machine.features, crate::producers::lto_producer_id(&fleet_builder).map_err(OwnError::FleetJumpStart)?);
@@ -3346,7 +3343,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         use crate::store::roots::RootName;
         if let Some((key, record)) = today_warm_key.zip(boot_image_record) {
             let id = key.root_id();
-            let mut image_keys = Vec::new_in(*lent.alloc());
+            let mut image_keys = GuardedVec::with_capacity_in(boot_image_keys.len(), alloc);
             for &(_, pin) in boot_image_keys.iter() {
                 image_keys.push(pin);
             }
@@ -3506,7 +3503,7 @@ fn start_env<'e>(
 ) -> Result<(), OwnError> {
     let value = match form {
         EntryForm::Hosted => {
-            let mut pairs: Vec<(&str, &str), &Frame> = Vec::with_capacity_in(grants.len(), frame);
+            let mut pairs = GuardedVec::with_capacity_in(grants.len(), Alloc::of(frame));
             for (at, &(name, value)) in grants.iter().enumerate() {
                 if is_capability_grant_pair(name, value) {
                     continue;
@@ -3655,12 +3652,6 @@ impl<'a, 'l, F, D: Driver> TierUpFront<'a, 'l, F, D> {
                 tiers.bind_opt(alloc, ptr, rec);
             }
             with alloc = out.get().1 { out.push((ptr, rec)); }
-        }
-    }
-
-    fn collect_loaded_opt_symbols(&self, out: &mut Vec<[u8; 32], Alloc<'_>>) {
-        for &sym in self.loaded_opt_symbols.borrow().keys() {
-            out.push(sym);
         }
     }
 
@@ -4059,7 +4050,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
     }
 
     fn weights(&self) -> Option<&dyn PgoWeights> {
-        self.has_pgo_weights().then_some(self as &dyn PgoWeights)
+        self.has_pgo_weights().then_some::<&dyn PgoWeights>(self)
     }
 
     #[inline]
@@ -4097,7 +4088,7 @@ impl<'id, 't> SymbolTierTable<'id, 't> {
     }
 
     fn loaded_opt_len(&self) -> usize {
-        self.loaded_opt_count as usize
+        bstd::int::idx(self.loaded_opt_count)
     }
 
     fn mark_loaded_no_tierup(&mut self, alloc: &BrandedAlloc<'id, Alloc<'_>>, sym: [u8; 32]) {
@@ -4361,7 +4352,7 @@ fn image_matches_opt<'a>(
 ) -> Result<bool, OwnError> {
     // The image seal authenticates the header and slots, but does not prove
     // that the sorted opt digest describes the admitted slot records.
-    let mut signature = Vec::with_capacity_in(overrides.len(), alloc);
+    let mut signature = GuardedVec::with_capacity_in(overrides.len(), alloc);
     let mut slots_match = true;
     if !overrides.is_empty() {
         // Re-evaluate cold edges against the same baseline as the builder.
@@ -4693,8 +4684,8 @@ struct LiveTieredPool<'l, 's, 'p, 'n, 'h, 'b, 't> {
     wake: Option<blaze_own::Arc<WakePipe, SharedAlloc<'static>>>,
     pool: Option<TieredJitPool<'s, 'n, 't, crate::run_ids::Runnable, WorkerTypedBatch>>,
     cached_lir_pool: Option<CachedLirTierPool<'s, 't>>,
-    pending_typed: &'l mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
-    pending_dep_air: &'l mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
+    pending_typed: &'l mut GuardedVec<'static, WorkerTypedBatch>,
+    pending_dep_air: &'l mut GuardedVec<'static, DepBodyIrRecord>,
     next_row: usize,
 }
 
@@ -4726,7 +4717,7 @@ where
             return Ok(false);
         }
         let wake = self.ensure_wake()?;
-        let want = self.pool_config.tier_up_workers as usize;
+        let want = bstd::int::idx(self.pool_config.tier_up_workers);
         let started = CodePool::start_cached_lir_tier(
             self.cx,
             self.scope,
@@ -4785,7 +4776,7 @@ where
             self.heap,
         )
         .map_err(|err| tiered_jit_error([0; 32], err, self.heap.shared()))?;
-        let wanted = cfg.compile_workers as usize;
+        let wanted = bstd::int::idx(cfg.compile_workers);
         if started.compile_workers() < wanted {
             let spawned = started.compile_workers();
             started.join_and_drain(WALK_END_WAIT, |_| {}, |_| {})
@@ -4950,7 +4941,7 @@ where
         };
         // A lazy pool can start fewer optimizer workers than the scheduler
         // reserved. Settle this request without poisoning the symbol.
-        if worker.0 as usize >= pool.tier_up_workers() {
+        if bstd::int::idx(worker.0) >= pool.tier_up_workers() {
             return Ok(false);
         }
         pool.dispatch_tier_up(worker, work)
@@ -5751,8 +5742,8 @@ struct TieredRun<'s, 'r, 'a, 'm, 't, 'b, 'n, 'id, F: Front> {
     brand_alloc: &'s BrandedAlloc<'id, Alloc<'a>>,
     opt_cas_keys: &'s mut Covariant<'a, CapVec<(CasKey, CasKey)>>,
     blzlir_cas_keys: &'s mut Covariant<'a, CapVec<CasKey>>,
-    pending_typed_batches: &'s mut Vec<WorkerTypedBatch, SharedAlloc<'static>>,
-    pending_dep_air: &'s mut Vec<DepBodyIrRecord, SharedAlloc<'static>>,
+    pending_typed_batches: &'s mut GuardedVec<'static, WorkerTypedBatch>,
+    pending_dep_air: &'s mut GuardedVec<'static, DepBodyIrRecord>,
     hit_program_air: &'s mut Scratch<'a, CasKey>,
     live_reload: Option<LiveDriver<'s>>,
     alloc: Alloc<'a>,
@@ -5872,7 +5863,7 @@ where
 
     let ran = {
         let scope = cx.scope();
-        let avail_cores = host_cores.min(cx.workers() as usize);
+        let avail_cores = host_cores.min(bstd::int::idx(cx.workers()));
         let base_jit_config =
             JitConfig::for_cores(avail_cores, crate::code_pool::MAX_WORKERS, DEMAND_BOUND);
         let tier_up_inflight = base_jit_config.max_tier_up_inflight.max(MAX_INFLIGHT_TIERUP);
@@ -6322,7 +6313,7 @@ where
 type PendingCompiles<'a> = ByHash<[u8; 32], run_parent::PooledJob, Alloc<'a>>;
 
 fn compile_affinity(job: &run_parent::PooledJob) -> u64 {
-    job.order.tabled.0 as u64
+    bstd::int::Cast::<u128, u64>::truncate(job.order.tabled.0)
 }
 
 // Walk retains the immutable content key, even if the instance pointer moves.
@@ -8863,7 +8854,7 @@ mod tests {
         assert!(crate::pgo_store::load_pgo(&target, &program).expect("cold PGO").is_none());
 
         let mut stats = FleetJumpStartStats::default();
-        let mut warmed = Vec::new_in(alloc);
+        let mut warmed = blaze_run::guarded::GuardedVec::new_in(alloc);
         hydrate_fleet_pgo(
             &target, program, isa, reader.found(0).expect("verified publication"), alloc, &mut stats, &mut warmed,
         ).expect("hydrate fleet publication");
@@ -8926,7 +8917,7 @@ mod tests {
         snapshot.extend_from_slice(code.as_slice());
 
         let mut stats = FleetJumpStartStats::default();
-        let mut warmed = Vec::new_in(alloc);
+        let mut warmed = blaze_run::guarded::GuardedVec::new_in(alloc);
         for (byte, error) in [
             (48 + pgo.len() + 68, "fleet Tier-1 record failed verification"),
             (48, "fleet BPG3 record failed verification"),

@@ -35,6 +35,23 @@ use bstd::env::Env;
 use bstd::env::VarName;
 use bstd::out::Out;
 
+#[derive(Clone, Copy)]
+enum Ignore {
+    Redraw,
+    #[cfg(unix)]
+    Resize,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Ignore::Redraw => "split-pane-redraw: a failed live redraw must not interrupt the child's output stream",
+            #[cfg(unix)]
+            Ignore::Resize => "split-pane-resize: the child can still run with its previous terminal dimensions",
+        }
+    }
+}
+
 /// Maximum non-blocking PTY read chunks drained per loop turn (Rule 18 bounded turn).
 #[cfg(unix)]
 const MAX_DRAIN_CHUNKS_PER_TURN: usize = 64;
@@ -349,13 +366,15 @@ impl SplitPaneDriver {
                 Ok(0) => break,
                 Ok(n) => {
                     let mut sink = VecByteSink(&mut self.out_buf);
-                    let _ = self.pane.on_child_output(
+                    if let Err(why) = self.pane.on_child_output(
                         now_ms,
                         &buf[..n],
                         &self.workers,
                         &self.terminal,
                         &mut sink,
-                    );
+                    ) {
+                        bstd::error::ignored(why, Ignore::Redraw);
+                    }
                     self.flush_out();
                 }
                 Err(Errno::Again | Errno::Intr) => break,
@@ -433,10 +452,12 @@ impl JitDock for SplitPaneDriver {
                     &mut sink,
                 ) {
                     if let Some((child_sz, master)) = step.child_winsize.zip(self.pty_master.as_ref()) {
-                        let _ = blaze_sys::tty::set_winsize(
+                        if let Err(why) = blaze_sys::tty::set_winsize(
                             master.fd(),
                             WindowSize { rows: child_sz.rows, cols: child_sz.cols },
-                        );
+                        ) {
+                            bstd::error::ignored(why, Ignore::Resize);
+                        }
                     }
                 }
                 self.flush_out();
@@ -449,9 +470,9 @@ impl JitDock for SplitPaneDriver {
             None
         };
         let mut sink = VecByteSink(&mut self.out_buf);
-        let _ = self
-            .pane
-            .on_tick(now_ms, &self.workers, sampled.as_ref(), &self.terminal, &mut sink);
+        if let Err(why) = self.pane.on_tick(now_ms, &self.workers, sampled.as_ref(), &self.terminal, &mut sink) {
+            bstd::error::ignored(why, Ignore::Redraw);
+        }
         self.flush_out();
     }
 

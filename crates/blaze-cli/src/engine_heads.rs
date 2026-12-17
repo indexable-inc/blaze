@@ -77,6 +77,9 @@
 //! A head whose walk fails or that no entry covers is [`HeadAt::Unlisted`]: its reader is
 //! refused by name, never left to freeze it (rule 3).
 
+use bstd::int::Int;
+use crate::guarded::Scratch;
+use blaze_ladder::Covariant;
 use core::convert::Infallible;
 use core::num::NonZeroU32;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -475,9 +478,9 @@ impl<'p> OutlinedByPath<'p> {
             let Ok(at_u32) = u32::try_from(at) else { continue };
             match map.get_mut(one.path.as_slice()) {
                 Some((head, tail)) => {
-                    next[*tail as usize] = at_u32;
+                    next[bstd::int::idx(*tail)] = at_u32;
                     *tail = at_u32;
-                    if let Some(first) = outlined.get(*head as usize) {
+                    if let Some(first) = outlined.get(bstd::int::idx(*head)) {
                         aliases.push((one.name, first.name));
                     }
                 }
@@ -523,7 +526,7 @@ impl<'p> OutlinedByPath<'p> {
         }
         let mut cur = head;
         while cur != u32::MAX {
-            let idx = cur as usize;
+            let idx = bstd::int::idx(cur);
             if let Some(sibling) = outlined.get(idx) {
                 f(sibling.name);
             }
@@ -540,7 +543,7 @@ impl<'p> OutlinedByPath<'p> {
     fn any_in_chain(&self, head: u32, mut pred: impl FnMut(usize) -> bool) -> bool {
         let mut cur = head;
         while cur != u32::MAX {
-            let idx = cur as usize;
+            let idx = bstd::int::idx(cur);
             if pred(idx) {
                 return true;
             }
@@ -560,13 +563,13 @@ impl<'p> OutlinedByPath<'p> {
     }
 
     fn find_in_chain(&self, outlined: &[Outlined<'_>], (head, tail): (u32, u32), reach: &[Name], preferred: &[Name]) -> usize {
-        let first = head as usize;
+        let first = bstd::int::idx(head);
         if head == tail {
             return first;
         }
         let mut cur = head;
         while cur != u32::MAX {
-            let idx = cur as usize;
+            let idx = bstd::int::idx(cur);
             if let Some(one) = outlined.get(idx) {
                 if reach.binary_search(&one.name).is_ok() {
                     return idx;
@@ -577,7 +580,7 @@ impl<'p> OutlinedByPath<'p> {
         if !preferred.is_empty() {
             let mut cur = head;
             while cur != u32::MAX {
-                let idx = cur as usize;
+                let idx = bstd::int::idx(cur);
                 if let Some(one) = outlined.get(idx) {
                     if preferred.binary_search(&one.name).is_ok() {
                         return idx;
@@ -602,7 +605,7 @@ impl<'p> OutlinedByPath<'p> {
     ) -> usize {
         let (head, tail) = chain;
         if head == tail {
-            return head as usize;
+            return bstd::int::idx(head);
         }
         let reach = cached_reach
             .get_or_insert_with(|| crate::engine_body_plan::reached(outlined, member_root, g).unwrap_or_else(|_| with alloc = g { crate::guarded::Scratch::new() }));
@@ -1202,7 +1205,7 @@ impl HeadsStage {
         // Stopped while the head tasks ran (engine_status.rs): the crates' tables are not begun,
         // each refused and owed (no read), and the driver stops before the merge.
         if handles.board.stopping().is_some() {
-            handles.board.refused(Stage::Heads, tasks.len() as u64);
+            handles.board.refused(Stage::Heads, tasks.len().widen_to::<u64>());
             buffer.done.extend(tasks.iter().map(|task| crate::engine_tasks::failed(task, alloc)));
             return Ok(());
         }
@@ -1341,7 +1344,7 @@ impl HeadsStage {
         let mut worked: SVec<'p, (Result<Result<Worked<'p>, &'static str>, work::Panicked>, u64)> = SVec::with_capacity_in(jobs.len(), at_phase);
         if !jobs.is_empty() {
             let job_dispatch = ready_order(jobs.iter().map(|job| {
-                (impl_job_weight(job, g) as u64, handles.is_reachable(job.task.planned.name))
+                (impl_job_weight(job, g).widen_to::<u64>(), handles.is_reachable(job.task.planned.name))
             }), g)?;
             let scope = cx.scope();
             scope.narrow_workers(handles.workers, Class::Foreground);
@@ -2592,7 +2595,7 @@ pub(crate) fn in_split_order<'a, T>(arrived: SVec<'a, (u32, T)>, splits: usize, 
     slots.extend((0..splits).map(|_| None));
     let mut order: SVec<'a, u32> = SVec::with_capacity_in(arrived.len(), alloc);
     for (split, one) in arrived.into_iter() {
-        let Some(slot) = slots.get_mut(split as usize) else {
+        let Some(slot) = slots.get_mut(bstd::int::idx(split)) else {
             return Err(MergeError::Past { split, splits: count });
         };
         if slot.is_some() {
@@ -2607,7 +2610,7 @@ pub(crate) fn in_split_order<'a, T>(arrived: SVec<'a, (u32, T)>, splits: usize, 
     if plant == MergePlant::Arrival {
         let mut out: SVec<'a, T> = SVec::with_capacity_in(splits, alloc);
         for split in order.iter() {
-            if let Some(one) = slots.get_mut(*split as usize).and_then(Option::take) {
+            if let Some(one) = slots.get_mut(bstd::int::idx(*split)).and_then(Option::take) {
                 out.push(one);
             }
         }
@@ -2791,19 +2794,19 @@ pub(crate) struct Owners<'s> {
     listings: &'s Listings,
     /// The crates (by key prefix) asked of so far, sorted by prefix: each one's listing, or the
     /// words its listing was refused with ([`HeadAt::Unlisted`]).
-    filled: Vec<([u8; 8], Result<&'static Listing, ListingError>), Alloc<'static>>,
+    filled: Covariant<'static, blaze_own::cap::Vec<([u8; 8], Result<&'static Listing, ListingError>)>>,
 }
 
 impl<'s> Owners<'s> {
     /// `over`: the crates the readers' records are opened over, in their order; `listings`: the
     /// request's table ([`HeadsStage::listings`]).
     pub(crate) fn new(subjects: &'s Subjects, over: crate::run_names::ScopeCrates<'s, 's>, listings: &'s Listings, g: Alloc<'static>) -> Owners<'s> {
-        Owners { subjects, body_indexes: None, over, listings, filled: Vec::new_in(g) }
+        Owners { subjects, body_indexes: None, over, listings, filled: Covariant::new(blaze_own::cap::Vec::new(), g) }
     }
 
     /// Share the immutable file inventory and the member's reader-order prefix index.
     pub(crate) fn for_bodies(subjects: &'s SubjectDigests<'s>, over: crate::run_names::ScopeCrates<'s, 's>, listings: &'s Listings, g: Alloc<'static>, first: &'s FirstByPrefix) -> Owners<'s> {
-        Owners { subjects: subjects.rows, body_indexes: Some((subjects, first)), over, listings, filled: Vec::new_in(g) }
+        Owners { subjects: subjects.rows, body_indexes: Some((subjects, first)), over, listings, filled: Covariant::new(blaze_own::cap::Vec::new(), g) }
     }
 
     /// Pre-populates `prefix`'s already-built listing (e.g. `CrateSetup::listing`) so intra-crate
@@ -2811,7 +2814,8 @@ impl<'s> Owners<'s> {
     /// `SharedMap` lookups.
     pub(crate) fn seed_listing(&mut self, prefix: [u8; 8], listing: &'static Listing) {
         if let Err(at) = self.filled.binary_search_by_key(&prefix, |(p, _)| *p) {
-            self.filled.insert_shift(at, (prefix, Ok(listing)));
+            let owner = self.filled.get().1;
+            with alloc = owner { self.filled.insert_shift(at, (prefix, Ok(listing))); }
         }
     }
 
@@ -2853,7 +2857,7 @@ impl<'s> Owners<'s> {
         // shape, which the head tasks and the stretches share: engine_heads_once.rs `one_head`).
         let _ = g;
         if let Ok(at) = self.filled.binary_search_by_key(&prefix, |(p, _)| *p) {
-            if let Some(&(_, listing)) = self.filled.get(at) {
+            if let Some(&(_, listing)) = self.filled.as_slice().get(at) {
                 return Some(match listing {
                     Ok(listing) => listing.place(id, scope),
                     Err(why) => HeadAt::Unlisted { scope, why },
@@ -2862,7 +2866,8 @@ impl<'s> Owners<'s> {
         }
         let Some(one) = self.over.records(k).filter(|one| one.key == key) else {
             if let Err(at) = self.filled.binary_search_by_key(&prefix, |(p, _)| *p) {
-                self.filled.insert_shift(at, (prefix, Err(ListingError::Said(OVER_NOT_RECORDS))));
+                let owner = self.filled.get().1;
+                with alloc = owner { self.filled.insert_shift(at, (prefix, Err(ListingError::Said(OVER_NOT_RECORDS)))); }
             }
             return Some(HeadAt::Unlisted { scope, why: ListingError::Said(OVER_NOT_RECORDS) });
         };
@@ -2876,7 +2881,8 @@ impl<'s> Owners<'s> {
         let at = ListingKey { krate: key.0.0, subjects: digest.0 };
         if let Some(listing) = self.listings.get_cached(at) {
             if let Err(at) = self.filled.binary_search_by_key(&prefix, |(p, _)| *p) {
-                self.filled.insert_shift(at, (prefix, Ok(listing)));
+                let owner = self.filled.get().1;
+                with alloc = owner { self.filled.insert_shift(at, (prefix, Ok(listing))); }
             }
             return Some(listing.place(id, scope));
         }
@@ -2899,7 +2905,8 @@ impl<'s> Owners<'s> {
         let listing = registered.and_then(|()| self.listings.listing_with_cx(None, records, &one, k, at, self.subjects));
         // Linear in the crates this reader asked of (a scope's crates, once each).
         if let Err(at) = self.filled.binary_search_by_key(&prefix, |(p, _)| *p) {
-            self.filled.insert_shift(at, (prefix, listing));
+            let owner = self.filled.get().1;
+            with alloc = owner { self.filled.insert_shift(at, (prefix, listing)); }
         }
         Some(match listing {
             Ok(listing) => listing.place(id, scope),
@@ -3093,10 +3100,10 @@ pub(crate) struct Listing {
 impl Listing {
     /// Where the head read `id` of this crate is read from (`scope`: the crate's names record).
     fn place(&self, id: &CellId, scope: Name) -> HeadAt {
-        match self.by_sig.binary_search_by(|at| self.heads[*at as usize].sig.cmp(&id.of)) {
+        match self.by_sig.binary_search_by(|at| self.heads[bstd::int::idx(*at)].sig.cmp(&id.of)) {
             // The only part is the whole head (`WHOLE`, front2 head.rs `cell_id`).
             Ok(at) => {
-                let head = &self.heads[self.by_sig[at] as usize];
+                let head = &self.heads[bstd::int::idx(self.by_sig[at])];
                 HeadAt::Cell { cell: CellId { of: head.entry, cell: head.cell }, file: head.file }
             }
             // A body's own item: its subject is the checker key's bytes (front2 head.rs
@@ -3445,7 +3452,7 @@ impl Listings {
     }
 
     fn keep_bytes(&self, bytes: Vec<u8, SharedAlloc<'static>>) -> Result<crate::engine_heads_once::SliceRef, &'static str> {
-        let hint = bytes.as_ptr() as usize as u64 >> 6;
+        let hint = bytes.as_ptr().addr().widen_to::<u64>() >> 6;
         self.records.get_or_init(|| crate::engine_heads_once::SliceSlab::new(self.heap.shared()))
             .push_vec(hint, bytes).ok_or("the head listing byte slab is full")
     }
@@ -3620,8 +3627,8 @@ impl Listings {
         let from = subjects.partition_point(|one| one.prefix < prefix);
         let mine = &subjects[from..from + subjects[from..].iter().take_while(|one| one.prefix == prefix).count()];
         let items = records.items_record(k);
-        let mut files: Vec<listing_record::FileFacts, Alloc<'static>> = Vec::with_capacity_in(mine.len(), g);
-        files.extend(mine.iter().map(|one| file_facts(items, one)));
+        let mut files: Scratch<'static, listing_record::FileFacts> = with alloc = g { Scratch::with_capacity(mine.len()) };
+        with alloc = g { files.extend_from_iter(mine.iter().map(|one| file_facts(items, one))); }
         // The plant that takes the table away takes the store too (its control counts makes).
         let stores = self.plant != ListingsPlant::PerAsk;
         let join_key = match listing_record::directory_digest(&over.expansions) {
@@ -3668,7 +3675,7 @@ impl Listings {
         }
         // MADE: the walk (no text), then each file's part (parallelized when `walked.files.len() >= 8`).
         let before = Self::filed(records);
-        let walked = walk_crate(records, &over.expansions, k, g);
+        let walked = with alloc = g { walk_crate(records, &over.expansions, k) };
         let mut all = listing_record::Rows::new(g);
         with alloc = g { all.unlisted.extend_from_slice(&walked.unlisted); }
         if cx.is_some() && walked.files.len() >= 8 {
@@ -3683,17 +3690,17 @@ impl Listings {
                 faulted: bool,
             }
             let shared = self.heap.shared();
-            let mut file_slots = Vec::with_capacity_in(walked.files.len(), g);
+            let mut file_slots = with alloc = g { Scratch::with_capacity(walked.files.len()) };
             let mut pending: Vec<PendingPart<'n, '_>, SharedAlloc<'static>> = Vec::new_in(shared);
             for file in walked.files.iter().copied() {
                 let Ok(at) = mine.binary_search_by_key(&file, |one| one.file) else { continue };
                 let subject = &mine[at];
                 let heads = &walked.placed[walked.placed.partition_point(|one| one.0 < file)..walked.placed.partition_point(|one| one.0 <= file)];
                 let calls = &walked.calls[walked.calls.partition_point(|one| one.0 < file)..walked.calls.partition_point(|one| one.0 <= file)];
-                let mut placed: Vec<listing_record::PlacedHead<'n>, Alloc<'static>> = Vec::with_capacity_in(heads.len(), g);
-                placed.extend(heads.iter().map(|(_, one)| *one));
-                let mut called: Vec<listing_record::PlacedCall, Alloc<'static>> = Vec::with_capacity_in(calls.len(), g);
-                called.extend(calls.iter().map(|(_, one)| *one));
+                let mut placed: Scratch<'static, listing_record::PlacedHead<'n>> = with alloc = g { Scratch::with_capacity(heads.len()) };
+                with alloc = g { placed.extend_from_iter(heads.iter().map(|(_, one)| *one)); }
+                let mut called: Scratch<'static, listing_record::PlacedCall> = with alloc = g { Scratch::with_capacity(calls.len()) };
+                with alloc = g { called.extend_from_iter(calls.iter().map(|(_, one)| *one)); }
                 let part_key = join_key.map(|_| listing_record::part_key(&listing_record::PartKey { krate, file: files[at], heads: &placed, calls: &called }));
                 let slot = file_slots.len();
                 let mut queued_key: Option<Option<Key>> = None;
@@ -3706,25 +3713,25 @@ impl Listings {
                         Ok(rows) => {
                             self.hold_read(at, data, slot, false)?;
                             self.parts_read.fetch_add(1, Ordering::Relaxed);
-                            file_slots.push(Some(rows));
+                            with alloc = g { file_slots.push(Some(rows)); }
                         }
                         Err(_) => {
                             self.damaged.fetch_add(1, Ordering::Relaxed);
-                            file_slots.push(None);
+                            with alloc = g { file_slots.push(None); }
                             queued_key = Some(None);
                         }
                     },
                     Some((at, Found::Absent)) => {
-                        file_slots.push(None);
+                        with alloc = g { file_slots.push(None); }
                         queued_key = Some(Some(at));
                     }
                     Some((_, Found::NoStore)) => {
                         self.unstored.fetch_add(1, Ordering::Relaxed);
-                        file_slots.push(None);
+                        with alloc = g { file_slots.push(None); }
                         queued_key = Some(None);
                     }
                     None => {
-                        file_slots.push(None);
+                        with alloc = g { file_slots.push(None); }
                         queued_key = Some(None);
                     }
                 }
@@ -3852,10 +3859,10 @@ impl Listings {
                 let subject = &mine[at];
                 let heads = &walked.placed[walked.placed.partition_point(|one| one.0 < file)..walked.placed.partition_point(|one| one.0 <= file)];
                 let calls = &walked.calls[walked.calls.partition_point(|one| one.0 < file)..walked.calls.partition_point(|one| one.0 <= file)];
-                let mut placed: Vec<listing_record::PlacedHead<'n>, Alloc<'static>> = Vec::with_capacity_in(heads.len(), g);
-                placed.extend(heads.iter().map(|(_, one)| *one));
-                let mut called: Vec<listing_record::PlacedCall, Alloc<'static>> = Vec::with_capacity_in(calls.len(), g);
-                called.extend(calls.iter().map(|(_, one)| *one));
+                let mut placed: Scratch<'static, listing_record::PlacedHead<'n>> = with alloc = g { Scratch::with_capacity(heads.len()) };
+                with alloc = g { placed.extend_from_iter(heads.iter().map(|(_, one)| *one)); }
+                let mut called: Scratch<'static, listing_record::PlacedCall> = with alloc = g { Scratch::with_capacity(calls.len()) };
+                with alloc = g { called.extend_from_iter(calls.iter().map(|(_, one)| *one)); }
                 let part_key = join_key.map(|_| listing_record::part_key(&listing_record::PartKey { krate, file: files[at], heads: &placed, calls: &called }));
                 let stored = match part_key {
                     Some(at) => Some((at, self.stored(at)?)),
@@ -3937,11 +3944,11 @@ impl Listings {
     /// The answer writer visits every made record once, in key order.
     fn put_made(&self, cx: &Cx, store: &mut dyn crate::store::Store<'_>, ledger: &mut crate::engine_store::Ledger, stage: Stage) -> Result<u32, CliError> {
         let g = self.heap.alloc();
-        let mut puts: Vec<(Key, &[u8]), Alloc<'static>> = Vec::new_in(g);
-        puts.extend(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
+        let mut puts: Scratch<'static, (Key, &[u8])> = with alloc = g { Scratch::new() };
+        with alloc = g { puts.extend_from_iter(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
             (HeldKey::Record(key), HeldVal::Record(Held { bytes, made: true, .. })) => Some((*key, self.bytes(*bytes))),
             (HeldKey::Scope(_), _) | (HeldKey::Record(_), HeldVal::Record(Held { made: false, .. }) | HeldVal::Mapped { .. } | HeldVal::Scope(_)) => None,
-        }));
+        })); }
         puts.sort_unstable_by_key(|(key, _)| *key);
         for (key, bytes) in puts.iter() {
             let encoded = crate::store::record_codec::encode_selective_in(
@@ -3972,8 +3979,8 @@ impl Listings {
     /// The counts as they stand.
     pub(crate) fn counts(&self) -> ListingCounts {
         let g = self.heap.alloc();
-        let mut lists: Vec<([u8; 32], [u8; 32], ContentId), Alloc<'static>> = Vec::with_capacity_in(self.lists.len(), g);
-        lists.extend(self.lists.pin().iter().map(|(key, listing)| (key.krate, key.subjects, listing.digest)));
+        let mut lists: Scratch<'static, ([u8; 32], [u8; 32], ContentId)> = with alloc = g { Scratch::with_capacity(self.lists.len()) };
+        with alloc = g { lists.extend_from_iter(self.lists.pin().iter().map(|(key, listing)| (key.krate, key.subjects, listing.digest))); }
         lists.sort_unstable();
         let mut rows = blaze_ids::Hasher::new(LISTINGS_ROWS_DOMAIN);
         let mut each = ListingsShown::default();
@@ -3981,12 +3988,12 @@ impl Listings {
             rows.update(krate).update(subjects).update(&digest.0);
             each.push(ContentId(*krate), ContentId(*subjects), *digest);
         }
-        let mut joins: Vec<(Key, ContentId), Alloc<'static>> = Vec::new_in(g);
-        joins.extend(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
+        let mut joins: Scratch<'static, (Key, ContentId)> = with alloc = g { Scratch::new() };
+        with alloc = g { joins.extend_from_iter(self.held.pin().iter().filter_map(|(key, val)| match (key, val) {
             (HeldKey::Record(key), HeldVal::Record(held)) if held.join => Some((*key, listing_record::bytes_digest(self.bytes(held.bytes)))),
             (HeldKey::Record(key), HeldVal::Mapped { join_digest: Some(digest) }) => Some((*key, *digest)),
             (HeldKey::Scope(_), _) | (HeldKey::Record(_), HeldVal::Record(_) | HeldVal::Mapped { join_digest: None } | HeldVal::Scope(_)) => None,
-        }));
+        })); }
         joins.sort_unstable_by_key(|(key, _)| *key);
         let mut bytes = blaze_ids::Hasher::new(LISTINGS_BYTES_DOMAIN);
         for (key, digest) in joins.iter() {
@@ -4189,7 +4196,7 @@ const IN_A_BODY_DOMAIN: &str = "blaze-cli head declared in a body 1";
 /// body. `None`: none (a file's outline holds no such container). Bounded by the outline's
 /// entries: each step goes to a parent.
 fn holding_entry(outline: &blaze_zir::file_items::Outline<'_>, at: ItemIndex) -> Option<ItemIndex> {
-    let mut parent = outline.items().get(at.0 as usize)?.parent;
+    let mut parent = outline.items().get(bstd::int::idx(at.0))?.parent;
     for _ in 0..outline.items().len() {
         let up = parent?;
         if let Some(cover) = crate::signature::covering_entry(outline, up) {
@@ -4251,11 +4258,11 @@ fn place_by_row<'n>(records: &'n Records<'n>, k: usize, key: blaze_id::ItemKey) 
 /// walk tops in it. Each file's part is a function of its own rows here and its text's facts
 /// (engine_listing_record.rs `part_key`).
 struct Walked<'n> {
-    unlisted: Vec<(Name, &'static str), Alloc<'static>>,
-    placed: Vec<(u32, listing_record::PlacedHead<'n>), Alloc<'static>>,
-    calls: Vec<(u32, listing_record::PlacedCall), Alloc<'static>>,
+    unlisted: Scratch<'static, (Name, &'static str)>,
+    placed: Scratch<'static, (u32, listing_record::PlacedHead<'n>)>,
+    calls: Scratch<'static, (u32, listing_record::PlacedCall)>,
     /// Every file `placed` or `calls` names, sorted, once each.
-    files: Vec<u32, Alloc<'static>>,
+    files: Scratch<'static, u32>,
 }
 
 /// THE WALK of crate `k` of `records` (rule 30: the one listing of a crate's heads; the head
@@ -4267,16 +4274,16 @@ struct Walked<'n> {
 /// read); every call of the crate walked to the file entry it tops at. A head whose walk fails
 /// is listed unlisted with why, never left out (rule 3). What each file's entries make of these
 /// is [`file_rows`].
-fn walk_crate<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n>, k: usize, g: Alloc<'static>) -> Walked<'n> {
-    let mut unlisted: Vec<(Name, &'static str), Alloc<'static>> = Vec::new_in(g);
-    let mut keys: Vec<(blaze_id::ItemKey, blaze_id::ItemKey), Alloc<'static>> = Vec::new_in(g);
+fn walk_crate<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n>, k: usize) -> Walked<'n> using alloc: Alloc<'static> {
+    let mut unlisted: Scratch<'static, (Name, &'static str)> = Scratch::new();
+    let mut keys: Scratch<'static, (blaze_id::ItemKey, blaze_id::ItemKey)> = Scratch::new();
     NamesSource::each_item(records, k, &mut |key, module| keys.push((key, module)));
     let krate = NamesSource::crate_key(records, k);
     // (its text, its entry there, its enclosing module, want, the item's name, an impl fn's name).
-    let mut wanted: Vec<(At, u32, blaze_id::ItemKey, Want, &'n str, Option<&'n str>), Alloc<'static>> = Vec::new_in(g);
+    let mut wanted: Scratch<'static, (At, u32, blaze_id::ItemKey, Want, &'n str, Option<&'n str>)> = Scratch::new();
     // Each item's and member's block text key, with where its body is written
     // (body_types/covered.rs `BlockHomes`): a key no block has is never asked.
-    let mut blocks: Vec<(blaze_id::ItemKey, At, ItemIndex), Alloc<'static>> = Vec::new_in(g);
+    let mut blocks: Scratch<'static, (blaze_id::ItemKey, At, ItemIndex)> = Scratch::new();
     for (key, module) in keys.iter().copied() {
         let Ok(want) = by_origin::kind_of_lib(records, key).and_then(|kind| by_origin::item_want(records, kind)) else { continue };
         let Some(place) = place_by_row(records, k, key) else { continue };
@@ -4302,10 +4309,10 @@ fn walk_crate<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n>, k: usize
         }
     }
     blocks.sort_unstable_by_key(|(block, _, _)| *block);
-    blocks.dedup_by_key(|(block, _, _)| *block);
+    crate::guarded::dedup_sorted_by_key(&mut blocks, |(block, _, _)| *block);
     // (file, the head placed: the file entry it or its outermost call is at, module, want, name,
     // impl fn's name, the walk).
-    let mut placed: Vec<(u32, listing_record::PlacedHead<'n>), Alloc<'static>> = Vec::with_capacity_in(wanted.len(), g);
+    let mut placed: Scratch<'static, (u32, listing_record::PlacedHead<'n>)> = Scratch::with_capacity(wanted.len());
     for &(at, item, module, want, name, member) in wanted.iter() {
         match at {
             At::File(file) => placed.push((file, listing_record::PlacedHead { top: item, module, want, name, member, walk: None })),
@@ -4318,7 +4325,7 @@ fn walk_crate<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n>, k: usize
     // Every field in the order, so no order of the rows shows in a part's key (rule 25).
     placed.sort_unstable_by_key(|(file, one)| (*file, one.top, one.module, want_bytes(one.want), one.walk.map(|(steps, _)| steps), one.name, one.member, one.walk.map(|(_, by)| by)));
     // (file, the call: the file entry its outermost call is at, its key, its directory row).
-    let mut calls: Vec<(u32, listing_record::PlacedCall), Alloc<'static>> = Vec::with_capacity_in(texts.len(), g);
+    let mut calls: Scratch<'static, (u32, listing_record::PlacedCall)> = Scratch::with_capacity(texts.len());
     for at in 0..texts.len() {
         let Ok(call) = texts.call_at(at) else { continue };
         // A call whose walk fails (a call inside a body, whose text keeps no origins) is under
@@ -4334,9 +4341,9 @@ fn walk_crate<'n>(records: &'n Records<'n>, texts: &ExpansionTexts<'n>, k: usize
         }
     }
     calls.sort_unstable_by_key(|(file, one)| (*file, one.top, one.call));
-    let mut files: Vec<u32, Alloc<'static>> = Vec::with_capacity_in(placed.len() + calls.len(), g);
-    files.extend(placed.iter().map(|one| one.0));
-    files.extend(calls.iter().map(|one| one.0));
+    let mut files: Scratch<'static, u32> = Scratch::with_capacity(placed.len() + calls.len());
+    files.extend_from_iter(placed.iter().map(|one| one.0));
+    files.extend_from_iter(calls.iter().map(|one| one.0));
     files.sort_unstable();
     files.dedup();
     Walked { unlisted, placed, calls, files }
@@ -4457,9 +4464,9 @@ fn file_rows<'n>(
     if text.is_none() || edition.is_none() {
         return;
     }
-    let mut module_paths: Vec<Option<&'n str>, Alloc<'static>> = Vec::with_capacity_in(heads.len(), g);
+    let mut module_paths: Scratch<'static, Option<&'n str>> = with alloc = g { Scratch::with_capacity(heads.len()) };
     for &(_, one) in heads.iter() {
-        module_paths.push(NamesSource::module_path(records, one.module));
+        with alloc = g { module_paths.push(NamesSource::module_path(records, one.module)); }
     }
     file_rows_over(text, edition, subject, heads, module_paths.as_slice(), at_calls, plant, g, each);
 }
@@ -5465,10 +5472,10 @@ impl HeadsStage {
             let max_workers = handles.workers;
             // Plan both lists before spawning. The stable job indices still own the outputs.
             let setup_dispatch = ready_order(jobs.iter().map(|job| {
-                (job.tasks.len() as u64, job.tasks.iter().any(|task| handles.is_reachable(task.planned.name)))
+                (job.tasks.len().widen_to::<u64>(), job.tasks.iter().any(|task| handles.is_reachable(task.planned.name)))
             }), g)?;
             let closed_dispatch = ready_order(closed_jobs.iter().map(|(_, job)| {
-                (impl_job_weight(job, g) as u64, handles.is_reachable(job.task.planned.name))
+                (impl_job_weight(job, g).widen_to::<u64>(), handles.is_reachable(job.task.planned.name))
             }), g)?;
             let scope = cx.scope();
             scope.narrow_workers(handles.workers, Class::Foreground);
@@ -5684,12 +5691,12 @@ impl HeadsStage {
                     continue;
                 }
             }
-            while let Some(split) = splits.get(cursor).filter(|split| split.job as usize == at) {
+            while let Some(split) = splits.get(cursor).filter(|split| bstd::int::idx(split.job) == at) {
                 cursor += 1;
                 let (ran, ns) = worked.next().ok_or_else(|| CliError::Text {
                     what: "missing result for a planned head shard (engine_heads.rs)",
                 })?;
-                let tasks = job.tasks.get(split.from as usize..split.to as usize)
+                let tasks = job.tasks.get(bstd::int::idx(split.from)..bstd::int::idx(split.to))
                     .ok_or(CliError::Text { what: "head shard exceeds its crate's tasks" })?;
                 let each = u64::try_from(tasks.len()).unwrap_or(1).max(1);
                 let made = match ran {
@@ -5999,11 +6006,11 @@ pub(crate) fn ready_order(
         return Ok(order);
     }
     let mut dag = DagBuilder::new_in(g);
-    let mut roots = Vec::new_in(g);
+    let mut roots = with alloc = g { Scratch::new() };
     for (weight, reachable) in weights {
         let node = dag.add_node(weight);
         if reachable {
-            roots.push(node);
+            with alloc = g { roots.push(node); }
         }
     }
     let mode = if roots.is_empty() || roots.len() == tasks {
@@ -6014,7 +6021,7 @@ pub(crate) fn ready_order(
     let mut scheduler = dag.build_scheduler_with_mode(PriorityMode::CriticalPathLpt, mode)
         .map_err(EngineCheckError::Schedule)?;
     while let Some(node) = scheduler.poll_ready() {
-        order.push(node.0 as usize);
+        order.push(bstd::int::idx(node.0));
         scheduler.complete(node).map_err(EngineCheckError::Schedule)?;
     }
     scheduler.check_progress().map_err(EngineCheckError::Schedule)?;

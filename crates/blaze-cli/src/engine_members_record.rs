@@ -353,7 +353,7 @@ impl<'w> Writer<'w> {
             into.extend_from_slice(b);
         }
         fn name(into: &mut Vec<u8>, name: Name) using alloc: Alloc<'_> {
-            into.push(name.kind as u8);
+            into.push(name.kind.wire_byte());
             into.extend_from_slice(&name.subject.0);
         }
         {
@@ -460,7 +460,7 @@ impl<'w> Writer<'w> {
             }
             for entry in self.offsets.iter() {
                 let abs_off = payload_start_u32.saturating_add(entry.offset);
-                out.push(entry.key.kind as u8);
+                out.push(entry.key.kind.wire_byte());
                 out.extend_from_slice(&entry.key.subject.0);
                 out.extend_from_slice(&entry.at.to_le_bytes());
                 out.extend_from_slice(&abs_off.to_le_bytes());
@@ -591,7 +591,7 @@ fn decode_member_offset_entry(index_bytes: &[u8], idx: usize, base: usize) -> Re
 #[inline]
 fn encode_name_bytes(name: Name) -> [u8; NAME_LEN] {
     let mut out = [0u8; NAME_LEN];
-    out[0] = name.kind as u8;
+    out[0] = name.kind.wire_byte();
     out[1..].copy_from_slice(&name.subject.0);
     out
 }

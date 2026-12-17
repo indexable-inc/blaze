@@ -16,7 +16,6 @@
 //! 5. Body type & borrow checking (`ProjectWorld::each_body` + `check_borrows`).
 
 use core::cell::RefCell;
-use core::fmt::Write as _;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -286,14 +285,13 @@ impl BlazeProbeChecker {
                 rows.dedup();
                 let mut out = GuardedString::new_in(alloc);
                 for (name, val) in rows {
-                    match val {
-                        Some(v) => {
-                            let _ = writeln!(out, "{name}=\"{v}\"");
-                        }
-                        None => {
-                            let _ = writeln!(out, "{name}");
-                        }
+                    out.push_str(name);
+                    if let Some(value) = val {
+                        out.push_str("=\"");
+                        out.push_str(value);
+                        out.push('"');
                     }
+                    out.push('\n');
                 }
                 ProbeAnswer::Printed(out)
             }
@@ -369,7 +367,7 @@ impl BlazeProbeChecker {
         }
 
         let tc_crates = tc.crates();
-        let mut tc_packs: OwnVec<PackView<'_>, Bump<'_>> = OwnVec::with_capacity_in(tc_crates.len(), tc_bump);
+        let mut tc_packs = GuardedVec::with_capacity_in(tc_crates.len(), tc_erased.handle());
         for u in tc_crates.iter() {
             let bytes = tc.pack(u);
             match PackView::open_verified(bytes) {
@@ -443,7 +441,7 @@ impl BlazeProbeChecker {
 
         let tc_base = 1usize;
         let total_crates = tc_base + tc_crates.len();
-        let mut crates: OwnVec<CrateInput<'_>, Bump<'_>> = OwnVec::with_capacity_in(total_crates, check_bump);
+        let mut crates = GuardedVec::with_capacity_in(total_crates, check_erased.handle());
         crates.push(CrateInput {
             name: probe_name,
             key: probe_key,
@@ -1168,7 +1166,12 @@ fn probe_crate_key(c: &CompileProbe<'_, '_>, cfg: &[(&str, Option<&str>)]) -> Cr
     let mut h = Hasher::new(PROBE_CRATE_KEY_DOMAIN);
     h.part(c.target.as_bytes());
     h.part(c.crate_name.name().as_bytes());
-    h.update(&[c.edition as u8]);
+    h.update(&[match c.edition {
+        ProbeEdition::E2015 => 0,
+        ProbeEdition::E2018 => 1,
+        ProbeEdition::E2021 => 2,
+        ProbeEdition::E2024 => 3,
+    }]);
     h.part(c.source);
     for &(k, v) in cfg {
         h.part(k.as_bytes()).opt_part(v);

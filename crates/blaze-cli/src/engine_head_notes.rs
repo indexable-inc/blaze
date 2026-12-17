@@ -21,6 +21,7 @@
 //! When the body's words add a head or constant path, a fourth field keeps the original
 //! reason for grouping across heads.
 
+use bstd::int::{Int, idx};
 use core::fmt;
 
 use blaze_drive::Name;
@@ -306,7 +307,7 @@ pub(crate) fn print_grouped<'b>(cx: &Cx, blocks: impl Iterator<Item = (Name, &'b
         let first = &run[..NAMED.min(run.len())];
         print::note_from(cx, shown, frame, out, || {
             let mut h = blaze_ids::Hasher::new("blaze-cli rendered head group 1");
-            h.update(&(*count as u64).to_le_bytes()).part(why.as_bytes());
+            h.update(&count.widen_to::<u64>().to_le_bytes()).part(why.as_bytes());
             for (_, head) in first {
                 h.part(head.as_bytes());
             }
@@ -453,7 +454,7 @@ fn written_path<'n>(records: &'n Records<'n>, item: blaze_id::ItemKey, start: u3
     if matches!(records.detail_of(item)?, ItemDetail::Trait | ItemDetail::TraitAlias | ItemDetail::Impl) {
         return None;
     }
-    let text = records.signature_text_of(item)?.text.get(start as usize..end as usize)?;
+    let text = records.signature_text_of(item)?.text.get(idx(start)..idx(end))?;
     let spelled = !text.is_empty() && text.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | ':' | '<' | '>' | ',' | ' ' | '$' | '\'' | '&' | '(' | ')' | '[' | ']' | ';' | '=' | '\n'));
     (spelled && text.split("::").count() > at).then_some(text)
 }

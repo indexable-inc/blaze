@@ -362,10 +362,10 @@ pub(crate) fn preparse_world_outlines(
     clock: &Clock,
     cache: &PreparsedOutlines,
     heap: SharedAlloc<'static>,
-) -> PreparseOutcome {
+) -> Result<PreparseOutcome, crate::CliError> {
     let mut crate_source_bytes = Vec::from_elem_in(0u64, crates.len(), Global);
     if target_crates.is_empty() || crates.is_empty() {
-        return PreparseOutcome { crate_source_bytes, stats: cache.stats() };
+        return Ok(PreparseOutcome { crate_source_bytes, stats: cache.stats() });
     }
     let span = cx.span("engine: names wave-0 parallel outline pre-pass");
     let started = clock.now();
@@ -447,8 +447,9 @@ pub(crate) fn preparse_world_outlines(
                     *slot = slot.saturating_add(bytes);
                 }
             }
+            let mut joined = Ok(());
             for job in jobs {
-                if let Ok((local_work, local_bytes)) = job.join(&span) {
+                let result = job.join(&span).map(|(local_work, local_bytes)| {
                     for item in local_work {
                         work.push(item);
                     }
@@ -457,9 +458,10 @@ pub(crate) fn preparse_world_outlines(
                             *slot = slot.saturating_add(bytes);
                         }
                     }
-                }
+                });
+                joined = crate::engine_names::join_stop(joined, result.map_err(crate::CliError::Pool));
             }
-            let _ = scope.join(&span);
+            crate::engine_names::join_stop(joined, scope.join(&span).map_err(crate::CliError::Pool))?;
         } else {
             let mut local_bytes = Vec::new_in(Global);
             let mut scratch = Frame::new(Tag::Nameres).ok();
@@ -598,10 +600,11 @@ pub(crate) fn preparse_world_outlines(
                     frame.reset();
                 }
             }
+            let mut joined = Ok(());
             for job in jobs {
-                let _ = job.join(&span);
+                joined = crate::engine_names::join_stop(joined, job.join(&span).map_err(crate::CliError::Pool));
             }
-            let _ = scope.join(&span);
+            crate::engine_names::join_stop(joined, scope.join(&span).map_err(crate::CliError::Pool))?;
         } else {
             let mut scratch = Frame::new(Tag::Nameres).ok();
             for item in work_slice {
@@ -620,7 +623,7 @@ pub(crate) fn preparse_world_outlines(
         parsed_bytes.load(Ordering::Relaxed),
         elapsed_ns,
     );
-    PreparseOutcome { crate_source_bytes, stats: cache.stats() }
+    Ok(PreparseOutcome { crate_source_bytes, stats: cache.stats() })
 }
 
 // =================================================================================================

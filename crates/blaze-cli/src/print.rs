@@ -5,7 +5,8 @@
 
 use blaze_drive::condition::OVER_CAP_RULE;
 use blaze_drive::Print;
-use blaze_own::{Alloc, Vec, cap::String};
+use blaze_own::{Alloc, cap::String};
+use blaze_run::guarded::GuardedVec;
 use crate::guarded::{Guarded, guard};
 use blaze_report::Severity;
 use blaze_report::frame::plain::{self, Plain, PlainClosing, View};
@@ -55,29 +56,29 @@ pub struct Shown<'f> {
     /// The caller consumes stdout and status alone. Other callers (including fixes)
     /// receive the placed listing even on a certificate hit.
     pub(crate) output_only: bool,
-    pub(crate) replay_fixes: Vec<&'f str, &'f Frame>,
+    pub(crate) replay_fixes: GuardedVec<'f, &'f str>,
     /// The request's findings, placed in today's text, with their ids and fixes.
-    pub listed: Vec<Listed<'f>, &'f Frame>,
+    pub listed: GuardedVec<'f, Listed<'f>>,
     /// The ids of the findings printed with a fix: the plain closing line's command.
-    pub fixes: Vec<Id, &'f Frame>,
+    pub fixes: GuardedVec<'f, Id>,
     /// The checkout's absolute path: a frame's header links to `root/path`.
     root: &'f str,
     /// The files drawn in, by their name's subject: one count a file, whichever stage found it.
-    files: Vec<blaze_ids::ContentId, &'f Frame>,
+    files: GuardedVec<'f, blaze_ids::ContentId>,
     /// How many bodies said their types were not checked (body_types.rs): the types stage then
     /// did not run, whatever else was found (main.rs `close`).
     pub types_unchecked: u32,
     /// Each item the check could not check, with its cause (not_checked/items.rs `keep`): the
     /// cause lines, the summary line and the exit status (main.rs `close`). Its words are the
     /// listed finding's, borrowed: a row here is three borrows, nothing copied.
-    pub unchecked: Vec<crate::not_checked::items::Unchecked<'f>, &'f Frame>,
+    pub unchecked: GuardedVec<'f, crate::not_checked::items::Unchecked<'f>>,
     /// How many bodies said their moves and borrows were not checked (body_types.rs
     /// `BORROWS_NOT_CHECKED`): with `BORROWS_ARE_ERRORS`, the borrows stage then did not run.
     pub borrows_unchecked: u32,
     /// Each task not run because an input it reads could not be made (work.rs `NOT_RUN`), with
     /// its cause (not_checked/tasks.rs `keep`): one line a cause and the exit status (main.rs
     /// `close`); never drawn or counted one by one.
-    pub not_run: Vec<crate::not_checked::tasks::NotRun<'f>, &'f Frame>,
+    pub not_run: GuardedVec<'f, crate::not_checked::tasks::NotRun<'f>>,
     /// The command's lint step (lints.rs `lints_of`): a lint finding's level is its levels' at
     /// print time (rule 81), never stored. `Step::Rust` until the command sets it.
     pub lints: blaze_lint::Step,
@@ -111,15 +112,15 @@ impl<'f> Shown<'f> {
             quiet: false,
             quiet_when_clean: false,
             output_only: false,
-            replay_fixes: Vec::new_in(frame),
-            listed: Vec::new_in(frame),
-            fixes: Vec::new_in(frame),
+            replay_fixes: GuardedVec::new_in(frame.arena().alloc()),
+            listed: GuardedVec::new_in(frame.arena().alloc()),
+            fixes: GuardedVec::new_in(frame.arena().alloc()),
             root,
-            files: Vec::new_in(frame),
+            files: GuardedVec::new_in(frame.arena().alloc()),
             types_unchecked: 0,
-            unchecked: Vec::new_in(frame),
+            unchecked: GuardedVec::new_in(frame.arena().alloc()),
             borrows_unchecked: 0,
-            not_run: Vec::new_in(frame),
+            not_run: GuardedVec::new_in(frame.arena().alloc()),
             lints: blaze_lint::Step::Rust,
             each: false,
             verbose: false,
@@ -154,11 +155,17 @@ impl<'f> Shown<'f> {
         if self.view == View::Person && caps.form == Form::Frames && caps.hyperlinks {
             h.part(self.root.as_bytes());
         }
+        use blaze_report::frame::{Background, Colour};
+        // Keep the presentation key stable across changes to enum declaration order.
+        let view = match self.view { View::Person => 0, View::Agent => 1, View::Json => 2 };
+        let form = match caps.form { Form::Lines => 0, Form::Frames => 1 };
+        let colour = match caps.colour { Colour::None => 0, Colour::Ansi16 => 1, Colour::Ansi256 => 2, Colour::True => 3 };
+        let background = match caps.background { Background::Unknown => 0, Background::Dark => 1, Background::Light => 2 };
         h.part(self.command.as_bytes())
             .part(self.lints.name().as_bytes())
-            .update(&[self.view as u8, self.each as u8, self.verbose as u8, self.quiet as u8, caps.form as u8,
-                caps.colour as u8, caps.curly as u8, caps.underline_colour as u8,
-                caps.hyperlinks as u8, caps.unicode as u8, caps.background as u8])
+            .update(&[view, u8::from(self.each), u8::from(self.verbose), u8::from(self.quiet), form,
+                colour, u8::from(caps.curly), u8::from(caps.underline_colour),
+                u8::from(caps.hyperlinks), u8::from(caps.unicode), background])
             .update(&caps.width.to_le_bytes()).finish()
     }
 
@@ -207,7 +214,7 @@ fn placed_in<'f>(path: &'f str, text: &str, read: blaze_ids::ContentId, grammar:
     let start = place.saturating_add(range.0).min(len);
     let end = place.saturating_add(range.1).clamp(start, len);
     let (item, item_end, chain) = crate::fix::item_in(grammar, text, start);
-    let bytes = text.as_bytes().get(item as usize..item_end as usize)
+    let bytes = text.as_bytes().get(bstd::int::idx(item)..bstd::int::idx(item_end))
         .ok_or(CliError::Text { what: "finding item lies outside its source" })?;
     let relative = start.checked_sub(item).ok_or(CliError::Text { what: "finding starts before its item" })?;
     let id = Id::of(path.as_bytes(), chain, bytes, code, (relative, end - item))?;
@@ -221,7 +228,13 @@ fn placed_in<'f>(path: &'f str, text: &str, read: blaze_ids::ContentId, grammar:
                 Change { start: line_start, end: line_end, insert: "", reason: HelpKind::UnusedDependencyLine, args: [dep_key, ""], given: 1 }
             })
         }
-        (Area::Cli, rule) => crate::lints::rule_of(rule).and_then(|lint| crate::lints::fix_at(lint, text, start, end, frame, scratch)),
+        (Area::Cli, rule) => match crate::lints::rule_of(rule) {
+            Some(lint) => crate::lints::fix_at(lint, text, start, end, frame, scratch).map_err(|why| {
+                let (path, cut) = path_shown(path);
+                CliError::Draw(DrawError::LintFix { path, cut, start, why })
+            })?,
+            None => None,
+        },
         (Area::Drive | Area::Ladder | Area::Types, _) => None,
     };
     Ok(Listed { path: Some(path), about: finding.name, read, area, rule: finding.rule, words: message, item, start, end, id, fix })
@@ -374,21 +387,21 @@ struct OfEdition<'o, 'v> {
     /// Each item's (chain, order in the outline), sorted: made when the file holds more
     /// than one finding, so an item's chain is hashed once a file, not once a finding. The first
     /// of a chain in the outline's order is what `work::item_by_chain` finds.
-    chains: Option<Vec<(u64, usize), &'v Frame>>,
+    chains: Option<GuardedVec<'v, (u64, usize)>>,
     /// The file's tokens in this edition (parser `file_tokens`): each key token's and each plain
     /// comment's (start, length) from the file's start.
-    tokens: Option<(Vec<(u32, u32), &'v Frame>, Vec<(u32, u32), &'v Frame>)>,
+    tokens: Option<(GuardedVec<'v, (u32, u32)>, GuardedVec<'v, (u32, u32)>)>,
 }
 
 /// The range today of the item whose chain is `chain` in `outline` (`work::item_by_chain`),
 /// from the file's chain table when `many` findings ask, made once.
-fn item_range<'v>(outline: &blaze_zir::file_items::Outline<'_>, chains: &mut Option<Vec<(u64, usize), &'v Frame>>, text: &str, chain: u64, many: bool, file: &'v Frame) -> Option<blaze_surface::Range> {
+fn item_range<'v>(outline: &blaze_zir::file_items::Outline<'_>, chains: &mut Option<GuardedVec<'v, (u64, usize)>>, text: &str, chain: u64, many: bool, file: &'v Frame) -> Option<blaze_surface::Range> {
     if !many {
         return crate::work::item_by_chain(outline, text, chain);
     }
     let table = chains.get_or_insert_with(|| {
         let items = outline.items();
-        let mut table = Vec::with_capacity_in(items.len(), file);
+        let mut table = GuardedVec::with_capacity_in(items.len(), file.arena().alloc());
         table.extend(items.iter().enumerate().map(|(order, item)| (crate::work::item_chain(outline, item, text), order)));
         table.sort_unstable();
         table
@@ -482,6 +495,7 @@ pub enum DrawError {
     Unobserved { path: blaze_own::FixedString<PATH_SHOWN>, cut: bool },
     Rendered { at: usize, what: &'static str },
     MissingRender(blaze_drive::Key),
+    LintFix { path: blaze_own::FixedString<PATH_SHOWN>, cut: bool, start: u32, why: blaze_lint::LintError },
     /// A stored file section (engine_lines.rs BER2) stood by its key, and the file's listing
     /// today holds other ids than it stored: two values under one key, so the key misses an
     /// input (rule 21). Refused, never printed under the old lines.
@@ -518,6 +532,7 @@ impl core::fmt::Display for DrawError {
             DrawError::Unobserved { path, cut } => write!(f, "the checkout certificate has no file observation for diagnostic source `{}{}`", dots(cut), path.as_str()),
             DrawError::Rendered { at, what } => write!(f, "the rendered answer was refused at byte {at}: {what}"),
             DrawError::MissingRender(key) => write!(f, "the rendered answer root names missing record {key:?}"),
+            DrawError::LintFix { path, cut, start, why } => write!(f, "could not compute a fix for `{}{}` at byte {start}: {why:?}", dots(cut), path.as_str()),
             DrawError::SectionKey { path, cut } => write!(
                 f,
                 "the stored lines of `{}{}` stood by their key and its findings' ids today are others: the section's key misses an input (engine_lines.rs `section_key`, rule 21)",
@@ -573,7 +588,7 @@ pub(crate) fn adds_to_lists(finding: &Print<'_>) -> bool {
 /// listed, `fix::lengths`), and its fix where one is certain: today, the toolchain's crate
 /// named again in a manifest, its line deleted. A file at a time, whatever the order they came
 /// in: its text is read once and its outline made once for all its findings, in `scratch`.
-pub(crate) fn list_observing<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'_>], wanted: &[Wanted<'f>], scratch: &mut Scratch, frame: &'f Frame, into: &mut Vec<Listed<'f>, &'f Frame>, observe: impl Fn(&str, &[u8]) -> Result<(), CliError>) -> Result<(), CliError> {
+pub(crate) fn list_observing<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'_>], wanted: &[Wanted<'f>], scratch: &mut Scratch, frame: &'f Frame, into: &mut GuardedVec<'f, Listed<'f>>, observe: impl Fn(&str, &[u8]) -> Result<(), CliError>) -> Result<(), CliError> {
     list_some(cx, root, prints, wanted, scratch, frame, into, observe, |_| true)
 }
 
@@ -587,7 +602,7 @@ fn no_room() -> CliError {
 /// no id shown, no file read). What a file's stored section (engine_lines.rs BER2) stands in
 /// for is never read: its ids come from the section.
 #[expect(clippy::too_many_arguments, reason = "the listing's inputs, each a different one")]
-pub(crate) fn list_some<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'_>], wanted: &[Wanted<'f>], scratch: &mut Scratch, frame: &'f Frame, into: &mut Vec<Listed<'f>, &'f Frame>, observe: impl Fn(&str, &[u8]) -> Result<(), CliError>, only: impl Fn(Option<&str>) -> bool) -> Result<(), CliError> {
+pub(crate) fn list_some<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'_>], wanted: &[Wanted<'f>], scratch: &mut Scratch, frame: &'f Frame, into: &mut GuardedVec<'f, Listed<'f>>, observe: impl Fn(&str, &[u8]) -> Result<(), CliError>, only: impl Fn(Option<&str>) -> bool) -> Result<(), CliError> {
     let first = into.len();
     into.try_reserve(prints.len()).map_err(|_| no_room())?;
     let no_text = crate::fix::text_id(&[]);
@@ -610,7 +625,8 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
     let is_counted = |i: usize| matches!(wanted[i].place, Place::Counted);
     // The placed, by file (stable: a file's findings stay in the order they came), the
     // fileless first.
-    let mut order: Vec<usize, &Frame> = Vec::try_with_capacity_in(prints.len(), frame).map_err(|_| no_room())?;
+    let mut order = GuardedVec::new_in(frame.arena().alloc());
+    order.try_reserve(prints.len()).map_err(|_| no_room())?;
     order.extend((0..prints.len()).filter(|&i| !is_counted(i) && only(wanted[i].path)));
     order.sort_by_key(|&i| wanted[i].path);
     for run in crate::adjacent_runs(order.as_slice(), |&a, &b| wanted[a].path == wanted[b].path) {
@@ -690,7 +706,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
                                 // The file's one lex in this edition, kept for every place of it.
                                 if tokens.is_none() {
                                     placing.lexed = placing.lexed.saturating_add(1);
-                                    let (mut keys, mut comments) = (Vec::new_in(file), Vec::new_in(file));
+                                    let (mut keys, mut comments) = (GuardedVec::new_in(file.arena().alloc()), GuardedVec::new_in(file.arena().alloc()));
                                     parser::token_key::file_tokens(text, crate::work::parser_edition(edition), |start, len| keys.push((start, len)), |start, len| comments.push((start, len)))
                                         .map_err(|_| too_long())?;
                                     *tokens = Some((keys, comments));
@@ -857,6 +873,7 @@ fn finding_about<'f>(cx: &Cx, l: &Listed<'f>, text: &[u8], file: Option<&str>, s
         (None, Some(kind)) => kind.severity(policy),
         (None, None) => Severity::Error,
     };
+    let area = match l.area { Area::Cli => 0, Area::Drive => 1, Area::Ladder => 2, Area::Types => 3 };
     if unchecked {
         shown.types_unchecked += 1;
         crate::not_checked::items::keep(&mut shown.unchecked, l.path, l.words)?;
@@ -885,7 +902,7 @@ fn finding_about<'f>(cx: &Cx, l: &Listed<'f>, text: &[u8], file: Option<&str>, s
         let erased = blaze_own::Erased::new(frame);
         return out.block(cx, || {
             blaze_ids::Hasher::new("blaze-cli fileless drawing 2")
-                .update(&[l.about.kind as u8, l.area as u8]).update(&l.about.subject.0)
+                .update(&[l.about.kind.wire_byte(), area]).update(&l.about.subject.0)
                 .part(file.unwrap_or("").as_bytes())
                 .update(&l.rule.to_le_bytes()).part(l.id.as_str().as_bytes()).part(l.words).finish()
         }, || {
@@ -914,12 +931,21 @@ fn finding_about<'f>(cx: &Cx, l: &Listed<'f>, text: &[u8], file: Option<&str>, s
     let erased = blaze_own::Erased::new(frame);
     out.block(cx, || {
         let mut h = blaze_ids::Hasher::new("blaze-cli placed drawing 1");
+        let level = match severity { Severity::Error => 0, Severity::Warning => 1, Severity::Note => 2 };
         h.part(path.as_bytes()).update(&l.read.0).part(l.id.as_str().as_bytes())
-            .update(&[severity as u8, l.area as u8, frame_gap(shown) as u8])
+            .update(&[level, area, u8::from(frame_gap(shown))])
             .update(&l.rule.to_le_bytes()).update(&l.item.to_le_bytes())
             .update(&l.start.to_le_bytes()).update(&l.end.to_le_bytes()).part(l.words);
         if let Some(change) = l.fix {
-            h.update(&[change.reason as u8]).update(&change.start.to_le_bytes())
+            let reason = match change.reason {
+                HelpKind::NeverUsed => 0,
+                HelpKind::SpelledAlike => 1,
+                HelpKind::Tied => 2,
+                HelpKind::ToolchainLine => 3,
+                HelpKind::LintFix => 4,
+                HelpKind::UnusedDependencyLine => 5,
+            };
+            h.update(&[reason]).update(&change.start.to_le_bytes())
                 .update(&change.end.to_le_bytes()).part(change.insert.as_bytes());
             for arg in change.args() {
                 h.part(arg.as_bytes());

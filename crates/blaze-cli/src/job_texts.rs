@@ -501,7 +501,7 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
         let rest = path.strip_prefix('/')?;
         let (tree, inner) = rest.split_once('/')?;
         let tree: usize = tree.parse().ok()?;
-        if let Some((_, _, text)) = self.corrected.iter().find(|(t, p, _)| *t as usize == tree && *p == inner) {
+        if let Some((_, _, text)) = self.corrected.iter().find(|(t, p, _)| bstd::int::idx(*t) == tree && *p == inner) {
             return Some(text);
         }
         if tree != 0 {
@@ -532,7 +532,7 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
         let Some(rest) = path.strip_prefix('/') else { return Found::Absent };
         let Some((tree, inner)) = rest.split_once('/') else { return Found::Absent };
         let Ok(tree) = tree.parse::<usize>() else { return Found::Absent };
-        if tree != 0 || self.corrected.iter().any(|(t, p, _)| *t as usize == tree && *p == inner) {
+        if tree != 0 || self.corrected.iter().any(|(t, p, _)| bstd::int::idx(*t) == tree && *p == inner) {
             // A pack's file or a corrected text: tables, read in memory.
             return Found::of_table(self.read(krate, path));
         }

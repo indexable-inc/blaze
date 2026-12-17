@@ -16,6 +16,7 @@ use bstd::cx::Cx;
 use bstd::fs::{Dir, ReadWrite};
 use bstd::mem::{Bytes, Frame, TASK_FRAME};
 use bstd::path::Path;
+use bstd::safety::IntNarrowExt;
 
 use crate::CliError;
 
@@ -416,10 +417,13 @@ impl<A: Allocator + Copy> Record<A> {
 /// Check both offsets before extending the record so a refused path leaves it intact.
 fn append_path<A: Allocator>(bytes: &mut Vec<u8, A>, path: &[u8]) -> Result<(u32, u32), &'static str> {
     const TOO_LONG: &str = "record paths exceed the 32-bit offset range";
-    let at = u32::try_from(bytes.len()).map_err(|_| TOO_LONG)?;
-    let len = u32::try_from(path.len()).map_err(|_| TOO_LONG)?;
+    let at = bytes.len().try_u32().ok_or(TOO_LONG)?;
+    let len = path.len().try_u32().ok_or(TOO_LONG)?;
     let end = at.checked_add(len).ok_or(TOO_LONG)?;
-    bytes.try_extend_from_slice(path).map_err(|_| "record paths exceed the task allocation")?;
+    bytes.try_extend_from_slice(path).map_err(|why| match why {
+        blaze_own::AllocFailure::CapacityOverflow { .. } => "record paths exceed the address space",
+        blaze_own::AllocFailure::Refused { .. } => "record paths exceed the task allocation",
+    })?;
     Ok((at, end))
 }
 
@@ -578,7 +582,7 @@ pub(crate) fn payload<'f>(cx: &Cx, store: &mut dyn Store<'_>, input: &Input, int
     let payload = match blaze_drive::record::open(bytes.as_slice()) {
         Ok(blaze_drive::record::Stored::Whole(view)) => {
             let invalid = || CliError::Text { what: "record payload lies outside its store bytes" };
-            let at = (view.payload.as_ptr() as usize).checked_sub(bytes.as_slice().as_ptr() as usize).ok_or_else(invalid)?;
+            let at = view.payload.as_ptr().addr().checked_sub(bytes.as_slice().as_ptr().addr()).ok_or_else(invalid)?;
             let end = at.checked_add(view.payload.len()).filter(|end| *end <= bytes.len()).ok_or_else(invalid)?;
             at..end
         }
@@ -714,7 +718,10 @@ impl<'h> Failures<'h> {
             None => None,
         };
         with alloc = self.heap {
-            self.rows.try_reserve(1).map_err(|_| CliError::Text { what: FAILURES_REFUSED })?;
+            self.rows.try_reserve(1).map_err(|why| CliError::Text { what: match why {
+                blaze_own::AllocFailure::CapacityOverflow { .. } => "the failed tasks' rows exceed the address space",
+                blaze_own::AllocFailure::Refused { .. } => FAILURES_REFUSED,
+            } })?;
             self.rows.push(FailedRow { failure, path, detail });
         }
         Ok(())
@@ -723,11 +730,15 @@ impl<'h> Failures<'h> {
     /// `bytes` appended to the text, as their range there.
     fn text_of(&mut self, bytes: &[u8]) -> Result<(u32, u32), CliError> {
         let at = self.text.len();
-        let (Ok(from), Ok(to)) = (u32::try_from(at), u32::try_from(at + bytes.len())) else {
+        let end = at.checked_add(bytes.len()).ok_or(CliError::Text { what: "the failed tasks' words exceed the address space" })?;
+        let (Ok(from), Ok(to)) = (u32::try_from(at), u32::try_from(end)) else {
             return Err(CliError::Text { what: "the failed tasks' paths and words passed 4 GiB (work.rs `Failures`)" });
         };
         with alloc = self.heap {
-            self.text.try_extend_from_slice(bytes).map_err(|_| CliError::Text { what: FAILURES_REFUSED })?;
+            self.text.try_extend_from_slice(bytes).map_err(|why| CliError::Text { what: match why {
+                blaze_own::AllocFailure::CapacityOverflow { .. } => "the failed tasks' words exceed the address space",
+                blaze_own::AllocFailure::Refused { .. } => FAILURES_REFUSED,
+            } })?;
         }
         Ok((from, to))
     }
@@ -735,8 +746,15 @@ impl<'h> Failures<'h> {
     /// The `at`th failure kept, in the order kept.
     pub fn get(&self, at: usize) -> Option<Failed<'_>> {
         let row = self.rows.get(at)?;
-        let text = |range: Option<(u32, u32)>| range.and_then(|(at, to)| core::str::from_utf8(self.text.get(at as usize..to as usize)?).ok());
-        Some(Failed { path: text(row.path), failure: row.failure, detail: text(row.detail) })
+        let text = |range: Option<(u32, u32)>| {
+            let Some((at, to)) = range else { return Some(None) };
+            let bytes = self.text.get(bstd::int::idx(at)..bstd::int::idx(to))?;
+            // Paths arrive as arbitrary bytes. Only omit the unprintable field,
+            // since failed_notes groups failures by their original row index.
+            let Ok(value) = core::str::from_utf8(bytes) else { return Some(None) };
+            Some(Some(value))
+        };
+        Some(Failed { path: text(row.path)?, failure: row.failure, detail: text(row.detail)? })
     }
 
     /// Every failure kept, in the order kept.
@@ -813,7 +831,7 @@ pub(crate) fn failed_notes(failed: &Failures<'_>, lines: &Frame, each: &mut dyn 
             Some(path) => core::fmt::write(&mut words, format_args!("a task failed in {path}: {}", failure.failure)),
             None => core::fmt::write(&mut words, format_args!("a task failed: {}", failure.failure)),
         };
-        written.map_err(|_| CliError::Text { what: "a failed task's words" })?;
+        written.map_err(|core::fmt::Error| CliError::Text { what: "could not format a failed task's words" })?;
         if let Some(detail) = failure.detail {
             words.push_str(": ");
             words.push_str(detail);
@@ -1059,7 +1077,10 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                 return Ok(Ok(made));
             }
             let real = crate::sweep::real_path(slot, flags, scratch);
-            let path = core::str::from_utf8(&real).map_err(|_| Unread::Text("a path is not UTF-8"))?;
+            let path = core::str::from_utf8(&real).map_err(|why| Unread::Text(match why.error_len() {
+                None => "a path ends in an incomplete UTF-8 sequence",
+                Some(_) => "a path contains an invalid UTF-8 sequence",
+            }))?;
             let mut bytes = Bytes::new_in(scratch, "a source file");
             crate::sweep::read_checkout_file(cx, root, path, &mut bytes)?;
             let text = match verified_text(job, bytes.as_slice()) {
@@ -1250,7 +1271,14 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             }
             let record = outline
                 .to_file_items(text, job.expect, erased.handle())
-                .map_err(|_| Unread::Text("the outline is not one of its file"))?;
+                .map_err(|why| Unread::Text(match why {
+                    blaze_surface::BuildError::TooLarge { .. } => "an outline table exceeds its record limits",
+                    blaze_surface::BuildError::BadIndex { .. } => "an outline row refers to an invalid index",
+                    blaze_surface::BuildError::PastItem { .. } => "an outline byte range exceeds its item",
+                    blaze_surface::BuildError::Twice { .. } => "an outline has duplicate rows for a slot",
+                    blaze_surface::BuildError::Unknown { .. } => "an outline refers to a crate outside its graph",
+                    blaze_surface::BuildError::Disagrees { what, .. } => what,
+                }))?;
             let payload = Payload::new(Vec::from_slice_in(&record, held));
             let out = parts_out(&parts);
             Ok(Ok(Record {
@@ -1519,7 +1547,10 @@ pub(crate) enum Unread {
 fn verified_text<'b>(job: &Job<'_>, bytes: &'b [u8]) -> Result<&'b str, Unread> {
     let id = |read: &[u8]| ContentId::of(crate::sweep::FILE_DOMAIN, read);
     let verified = blaze_drive::verified::verify(job.name, bytes, job.expect, id, blaze_drive::verified::Plant::None).map_err(|_| Unread::Changed)?;
-    core::str::from_utf8(verified.bytes()).map_err(|_| Unread::Text("a source file is not UTF-8"))
+    core::str::from_utf8(verified.bytes()).map_err(|why| Unread::Text(match why.error_len() {
+        None => "a source file ends in an incomplete UTF-8 sequence",
+        Some(_) => "a source file contains an invalid UTF-8 sequence",
+    }))
 }
 
 impl From<Unread> for CliError {
@@ -1894,6 +1925,11 @@ mod tests {
             assert!(line.starts_with("a task failed in src/lib.rs: ") && line.ends_with(&format!(": its words {at}")), "{line}");
         }
         assert_eq!(said[SAME_SHOWN], "and 996 more task(s) failed the same way");
+        let failure = TaskFailure { name: Name::new(Kind::BodyCheck, id(1_000, 1)), why: Why::NotBuilt };
+        failed.keep(failure, Some(b"src/\xff.rs"), Some("still visible")).expect("keep a byte path");
+        let last = failed.iter().last().expect("the failure survives its unprintable path");
+        assert_eq!(last.path, None);
+        assert_eq!(last.detail, Some("still visible"));
         assert_eq!(command.peak(), 0, "the command's frame took a failed task's bytes");
     }
 

@@ -58,6 +58,7 @@ use blaze_launch::wire::run::COMPLETION_FRAME_MAX;
 use blaze_launch::wire::run::{Symbol, TestCompletion};
 use blaze_ladder::Covariant;
 use blaze_own::{Alloc, SharedAlloc, String, Vec, cap};
+use blaze_run::guarded::GuardedVec;
 use blaze_run::head::{Head, ReadDigest};
 use blaze_run::plan::{Address, NotKept};
 use blaze_run::postings::{FnName, ReadName};
@@ -69,6 +70,7 @@ use blaze_run::{Nanos, TestId};
 use blaze_scope::tests_record::TestsRecordError;
 use blaze_screen::Watch;
 use blaze_typeck::ItemKey;
+use bstd::int::Int as _;
 use bstd::Cx;
 use bstd::Deadline;
 use bstd::fs::{Dir, Durable, FsError, FsKind, ReadWrite};
@@ -869,20 +871,28 @@ impl<'w, 'a> TestTuiBridge<'w, 'a> {
         let mut target_buf = blaze_screen::LineBuf::<{ blaze_screen::SUITE_NAME_BYTES }>::new();
         let first_pkg = suite_meta.first().map(|m| m.package).unwrap_or("");
         let same_pkg = !first_pkg.is_empty() && suite_meta.iter().all(|m| m.package == first_pkg);
-        if same_pkg {
-            let _ = target_buf.write_str(first_pkg);
-        } else if !suite_meta.is_empty() {
-            let _ = write!(target_buf, "{} suites", suite_meta.len());
-        }
+        let target = if same_pkg {
+            first_pkg
+        } else if suite_meta.is_empty() {
+            ""
+        } else if write!(target_buf, "{} suites", suite_meta.len()).is_ok() {
+            target_buf.as_str()
+        } else {
+            "multiple suites"
+        };
         let mut tui = blaze_screen::TestTui::new(blaze_screen::TestTuiOpts {
             caps: blaze_screen::Caps { live: true, cols: 140, rows: 24, unicode: true },
             worker_slots,
-            target: target_buf.as_str(),
+            target,
         });
         for meta in suite_meta {
             let mut label = blaze_screen::LineBuf::<{ blaze_screen::SUITE_NAME_BYTES }>::new();
-            let _ = write!(label, "{}/{}", meta.package, meta.target);
-            let _ = tui.register_suite(label.as_str(), meta.total);
+            let name = if write!(label, "{}/{}", meta.package, meta.target).is_ok() {
+                label.as_str()
+            } else {
+                meta.target
+            };
+            tui.register_suite(name, meta.total);
         }
         // Seed initial reused / ignored counts settled during `prepare_suites_with_opts`.
         for entry in machine.entries() {
@@ -1170,7 +1180,7 @@ impl<'o> OutputStream<'o> {
 
     fn push(&mut self, bytes: &[u8]) {
         self.hasher.update(bytes);
-        self.total += bytes.len() as u64;
+        self.total += bytes.len().widen_to::<u64>();
         self.push_tail(bytes);
     }
 
@@ -1677,7 +1687,7 @@ impl<'b, R: RunOne, C: Fn() -> Nanos> OneEach<'b, R, C> {
 impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
     fn start(&mut self, suite: SuiteId, width: u32) -> Result<Start, RunError> {
         self.suite = suite;
-        self.width = width as usize;
+        self.width = bstd::int::idx(width);
         with alloc = self.alloc { self.pending.push(Item::Ready); }
         Ok(Start::Running)
     }
@@ -1882,7 +1892,7 @@ impl<R: RunOne, C: Fn() -> Nanos> Zygotes for OneEach<'_, R, C> {
 }
 
 fn test_row<'m>(tests: TestRows<'m>, row: u32) -> Result<blaze_scope::tests_record::TestRow<'m>, OneError> {
-    tests.row(row as usize).map_err(OneError::Record)?.ok_or(OneError::NoRow { row })
+    tests.row(bstd::int::idx(row)).map_err(OneError::Record)?.ok_or(OneError::NoRow { row })
 }
 
 /// The last segment `blaze_sim::kind_test!` gives a process test's path (blaze-sim kind.rs
@@ -1900,7 +1910,7 @@ const PROCESS_LEAF: &str = "kind_process";
 /// namespaces nest, so a process test there stays under the runner's sandbox.
 #[cfg(target_os = "macos")]
 fn confines_itself(tests: &TestRows<'_>, row: u32) -> Result<bool, OneError> {
-    let found = tests.row(row as usize).map_err(OneError::Record)?;
+    let found = tests.row(bstd::int::idx(row)).map_err(OneError::Record)?;
     let found = found.ok_or_else(|| OneError::NoRow { row })?;
     Ok(found.path.rsplit("::").next() == Some(PROCESS_LEAF))
 }
@@ -3242,7 +3252,8 @@ impl RunOne for Launched<'_, '_, '_, '_, '_, '_, '_, '_> {
         clear_marker().map_err(OneError::Capture)?;
         // The parent owns this file beside the child's writable directory. A child cannot
         // replace the evidence. Quiet tests create no file.
-        let mut stderr = StderrCapture { dir: suite_dir, path, prefix: Vec::new_in(&frame), spilled: false, bytes: 0 };
+        let prefix = GuardedVec::new_in(frame.arena().alloc());
+        let mut stderr = StderrCapture { dir: suite_dir, path, prefix, spilled: false, bytes: 0 };
         let result = self.run_captured(row, budget, output, signals, suite_dir, &mut stderr, &unwound_path, &frame).await;
         let removed = if stderr.spilled { stderr.dir.remove(self.cx, &stderr.path, Durable::No) } else { Ok(()) };
         #[cfg(target_os = "macos")]
@@ -3268,15 +3279,15 @@ impl RunOne for Launched<'_, '_, '_, '_, '_, '_, '_, '_> {
 struct StderrCapture<'d> {
     dir: &'d Dir<ReadWrite>,
     path: Path,
-    prefix: Vec<u8, &'d Frame>,
+    prefix: GuardedVec<'d, u8>,
     spilled: bool,
     bytes: u64,
 }
 
 impl StderrCapture<'_> {
     fn push(&mut self, cx: &Cx, bytes: &[u8]) -> Result<(), OneError> {
-        let end = self.bytes.checked_add(bytes.len() as u64).ok_or(OneError::CaptureBounds)?;
-        if !self.spilled && end <= OUTPUT_CAP as u64 {
+        let end = self.bytes.checked_add(bytes.len().widen_to::<u64>()).ok_or(OneError::CaptureBounds)?;
+        if !self.spilled && end <= OUTPUT_CAP.widen_to::<u64>() {
             self.prefix.extend_from_slice(bytes);
         } else {
             let file = if self.spilled {
@@ -3285,7 +3296,7 @@ impl StderrCapture<'_> {
                 self.dir.create(cx, &self.path)
             }.map_err(OneError::Capture)?;
             self.spilled = true;
-            let at = self.bytes - self.prefix.len() as u64;
+            let at = self.bytes - self.prefix.len().widen_to::<u64>();
             let wrote = file.write_at(cx, at, bytes, Durable::No);
             file.close(cx, Durable::No).map_err(OneError::Capture)?;
             wrote.map_err(OneError::Capture)?;
@@ -3295,21 +3306,21 @@ impl StderrCapture<'_> {
     }
 
     fn print(&self, cx: &Cx, err: &bstd::out::Out) -> Result<(), OneError> {
-        err.write_all(cx, &self.prefix).map_err(OneError::Diagnostic)?;
+        err.write_all(cx, self.prefix.as_slice()).map_err(OneError::Diagnostic)?;
         if !self.spilled {
             return Ok(());
         }
         let file = self.dir.open_read(cx, &self.path).map_err(OneError::Capture)?;
         let mut chunk = [0; 16 * 1024];
         let mut at = 0;
-        let spilled = self.bytes - self.prefix.len() as u64;
+        let spilled = self.bytes - self.prefix.len().widen_to::<u64>();
         while at < spilled {
             let n = file.read_into(&mut chunk, at).wait(cx).map_err(OneError::Capture)?;
             if n == 0 {
-                return Err(OneError::ShortCapture { read: self.prefix.len() as u64 + at, written: self.bytes });
+                return Err(OneError::ShortCapture { read: self.prefix.len().widen_to::<u64>() + at, written: self.bytes });
             }
             let bytes = chunk.get(..n).ok_or(OneError::CaptureBounds)?;
-            at = at.checked_add(n as u64).filter(|&end| end <= spilled).ok_or(OneError::CaptureBounds)?;
+            at = at.checked_add(n.widen_to::<u64>()).filter(|&end| end <= spilled).ok_or(OneError::CaptureBounds)?;
             err.write_all(cx, bytes).map_err(OneError::Diagnostic)?;
         }
         Ok(())
@@ -3317,21 +3328,21 @@ impl StderrCapture<'_> {
 
     /// Reads the last `min(self.bytes, OUTPUT_CAP)` bytes of captured stderr for panic message
     /// extraction after the child has exited and pipes have been drained.
-    fn tail_bytes<'a>(&self, cx: &Cx, frame: &'a Frame) -> Result<Vec<u8, &'a Frame>, OneError> {
-        let want_u64 = self.bytes.min(OUTPUT_CAP as u64);
+    fn tail_bytes<'a>(&self, cx: &Cx, alloc: Alloc<'a>) -> Result<Scratch<'a, u8>, OneError> {
+        let want_u64 = self.bytes.min(OUTPUT_CAP.widen_to::<u64>());
         let want = usize::try_from(want_u64).map_err(|_| OneError::CaptureBounds)?;
-        let mut buf = Vec::with_capacity_in(want, frame);
+        let mut buf = with alloc = alloc { Scratch::with_capacity(want) };
         if !self.spilled {
             let start = self.prefix.len().checked_sub(want).ok_or(OneError::CaptureBounds)?;
-            buf.extend_from_slice(self.prefix.get(start..).ok_or(OneError::CaptureBounds)?);
+            with alloc = alloc { buf.extend_from_slice(self.prefix.get(start..).ok_or(OneError::CaptureBounds)?); }
             return Ok(buf);
         }
-        let prefix_len_u64 = self.prefix.len() as u64;
+        let prefix_len_u64 = self.prefix.len().widen_to::<u64>();
         let start = self.bytes.saturating_sub(want_u64);
         let mut file_off = 0u64;
         if start < prefix_len_u64 {
             let prefix_start = usize::try_from(start).map_err(|_| OneError::CaptureBounds)?;
-            buf.extend_from_slice(self.prefix.get(prefix_start..).ok_or(OneError::CaptureBounds)?);
+            with alloc = alloc { buf.extend_from_slice(self.prefix.get(prefix_start..).ok_or(OneError::CaptureBounds)?); }
         } else {
             file_off = start - prefix_len_u64;
         }
@@ -3345,12 +3356,12 @@ impl StderrCapture<'_> {
         while read < remain {
             let take = (remain - read).min(chunk.len());
             let slice = chunk.get_mut(..take).ok_or(OneError::CaptureBounds)?;
-            let off = file_off.checked_add(read as u64).ok_or(OneError::CaptureBounds)?;
+            let off = file_off.checked_add(read.widen_to::<u64>()).ok_or(OneError::CaptureBounds)?;
             let n = file.read_into(slice, off).wait(cx).map_err(OneError::Capture)?;
             if n == 0 {
                 return Err(OneError::ShortCapture { read: prefix_len_u64.checked_add(off).ok_or(OneError::CaptureBounds)?, written: self.bytes });
             }
-            buf.extend_from_slice(slice.get(..n).ok_or(OneError::CaptureBounds)?);
+            with alloc = alloc { buf.extend_from_slice(slice.get(..n).ok_or(OneError::CaptureBounds)?); }
             read += n;
         }
         Ok(buf)
@@ -3479,7 +3490,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         };
         let codes = codes_guard.codes.as_mut().ok_or(OneError::PrefetchState { suite: self.suite, missing: "active code store" })?;
         // Its place in the relay, opened for this run and told its end however the run ends (D194).
-        let child = Child(self.child_base.checked_add(row as usize).ok_or(OneError::NoRow { row })?);
+        let child = Child(self.child_base.checked_add(bstd::int::idx(row)).ok_or(OneError::NoRow { row })?);
         let _asking = match self.codes {
             Some(code) => Some(code.asker(child).map_err(multi_suite_one_error)?),
             None => None,
@@ -3612,9 +3623,9 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         #[cfg(target_os = "macos")]
         let mut bin_socket_text: Option<String<&Frame>> = None;
         #[cfg(target_os = "macos")]
-        let mut bin_natives: Vec<crate::engine_native::NativeSend<'_>, &Frame> = Vec::new_in(frame);
+        let mut bin_natives: Scratch<'_, crate::engine_native::NativeSend<'_>> = with alloc = alloc { Scratch::new() };
         #[cfg(target_os = "macos")]
-        let mut bin_boot_images: Vec<&str, &Frame> = Vec::new_in(frame);
+        let mut bin_boot_images: Scratch<'_, &str> = with alloc = alloc { Scratch::new() };
         let mut _row_stubs = None;
         if let Some(bins_cell) = self.bins.filter(|_| self.expose_bins) {
             let bins_ref = bins_cell.borrow();
@@ -3633,8 +3644,8 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                 #[cfg(target_os = "macos")]
                 {
                     bin_socket_text = Some(String::from_str_in(bins_ref.socket_path(), frame));
-                    bin_natives.extend_from_slice(bins_ref.bin_natives());
-                    bin_boot_images.extend_from_slice(prepared.boot_images.as_slice());
+                    with alloc = alloc { bin_natives.extend_from_slice(bins_ref.bin_natives()); }
+                    with alloc = alloc { bin_boot_images.extend_from_slice(prepared.boot_images.as_slice()); }
                 }
                 _row_stubs = Some(prepared.guard);
             }
@@ -3658,7 +3669,9 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
             vars.push((blaze_launch::WARM_BOOT_IMAGE_ENV, path.as_str()));
             vars.push((blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV, digest.as_str()));
             #[cfg(target_os = "macos")]
-            bin_boot_images.push(path.as_str());
+            {
+                with alloc = alloc { bin_boot_images.push(path.as_str()); }
+            }
         }
         // D177: give every harnessed test a deterministic provider seed derived solely from its
         // item key (covered by `TestId`, rule 21) while leaving wall time on `:os` so `HashMap` /
@@ -3731,9 +3744,12 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                 frame,
                 alloc,
             )?;
-            let mut args = Vec::with_capacity_in(self.args.len() + 3, frame);
-            args.extend_from_slice(&["-p", profile.as_str(), self.launcher]);
-            args.extend_from_slice(self.args);
+            let args = with alloc = alloc {
+                let mut args = Scratch::with_capacity(self.args.len() + 3);
+                args.extend_from_slice(&["-p", profile.as_str(), self.launcher]);
+                args.extend_from_slice(self.args);
+                args
+            };
             let spec = RunSpec { program: SANDBOX_EXEC, arg0: None, args: args.as_slice(), env: vars.as_slice(), dir: self.place.dir, streams: Streams::PIPED, own_group: true, parent_death: ParentDeath::STRONGEST };
             signals.begin(Doing::Starting);
             self.spawner.start_served(cx, &spec).map_err(OneError::Start)?
@@ -4256,7 +4272,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                     let mut used = 0;
                     while used < buf.len() {
                         let rest = buf.get_mut(used..).ok_or(OneError::CaptureBounds)?;
-                        let n = file.read_into(rest, used as u64).wait(cx).map_err(OneError::Capture)?;
+                        let n = file.read_into(rest, used.widen_to::<u64>()).wait(cx).map_err(OneError::Capture)?;
                         if n == 0 {
                             break;
                         }
@@ -4270,7 +4286,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
             let completion = resolve_child_completion(protocol, ended, marker, self.tables);
             let mut lossy = Covariant::new(cap::String::new(), alloc);
             if matches!(completion, ChildCompletion::LegacyPanic) {
-                let tail = stderr.tail_bytes(cx, frame)?;
+                let tail = stderr.tail_bytes(cx, alloc)?;
                 with alloc = alloc {
                     for chunk in tail.utf8_chunks() {
                         lossy.push_str(chunk.valid());
@@ -4399,10 +4415,10 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
             let mut read = held;
             while read < wanted {
                 let slice = first.get_mut(read..wanted).ok_or(OneError::CaptureBounds)?;
-                let off = (read - held) as u64;
+                let off = (read - held).widen_to::<u64>();
                 let n = file.read_into(slice, off).wait(cx).map_err(OneError::Capture)?;
                 if n == 0 {
-                    return Err(OneError::ShortCapture { read: read as u64, written: stderr.bytes });
+                    return Err(OneError::ShortCapture { read: read.widen_to::<u64>(), written: stderr.bytes });
                 }
                 read = read.checked_add(n).filter(|&end| end <= wanted).ok_or(OneError::CaptureBounds)?;
             }
@@ -4619,7 +4635,7 @@ fn resolve_child_completion<'a>(
         Ok(done @ TestCompletion::NormalReturn) if code == 0 => ChildCompletion::Test(TestExecOutcome::from_completion(done, alloc)),
         Ok(done @ TestCompletion::Panicked(_)) if code == 101 => ChildCompletion::Test(TestExecOutcome::from_completion(done, alloc)),
         Ok(TestCompletion::NormalReturn | TestCompletion::Panicked(_)) | Err(_) => {
-            let torn = marker.len() as u64;
+            let torn = marker.len().widen_to::<u64>();
             ChildCompletion::Other(How::NoReport { code, torn })
         }
     }
@@ -4860,7 +4876,7 @@ impl fmt::Display for JsonString<'_> {
         for c in self.0.chars() {
             match c {
                 '"' | '\\' => write!(f, "\\{c}")?,
-                c if c < ' ' => write!(f, "\\u{:04x}", c as u32)?,
+                c if c < ' ' => write!(f, "\\u{:04x}", u32::from(c))?,
                 c => f.write_char(c)?,
             }
         }
@@ -5327,7 +5343,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
             }
             if specs.len() > 1 {
                 let mut path: String<blaze_own::Bump<'a>> = String::new_in(bump);
-                let _ = write!(path, "{}/{}/{}", unit.package, unit.target, row.path);
+                blaze_own::text::format_into(&mut path, format_args!("{}/{}/{}", unit.package, unit.target, row.path));
                 row.path = path.into_bump_str();
             }
             suite_selected = suite_selected.saturating_add(1);
@@ -6016,8 +6032,8 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
         return Err(one(OneError::NoLauncher { launcher: Box::from(launcher.as_str()), exe: Box::from(&*exe) }));
     }
     let spawner = host.spawner().map_err(DriveError::Missing)?;
-    let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(frame);
-    vars.extend(env.each());
+    let mut vars = with alloc = alloc { Scratch::new() };
+    with alloc = alloc { vars.extend_from_iter(env.each()); }
     let sock_nonce = u64::try_from(clock.now().since_start().as_nanos()).unwrap_or(0)
         ^ (u64::from(host.pid()).rotate_left(32));
     let bin_fronts = fronts.get(suites.len()..).unwrap_or(&[]);
@@ -6055,14 +6071,14 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
         None
     };
     let temps_root = home_root.format_subpath(TEMPS, frame);
-    let mut dirs = Vec::with_capacity_in(suites.len(), frame);
+    let mut dirs = with alloc = alloc { Scratch::with_capacity(suites.len()) };
     for (index, suite) in suites.iter().enumerate() {
         if suite.is_some() {
             let dir = LazySuiteDir::new(&mine, index);
             let temp = bstd::mem::format_in!(frame, "{}/{}/{index}", temps_root.as_str(), command.as_str());
-            dirs.push(Some((dir, temp)));
+            with alloc = alloc { dirs.push(Some((dir, temp))); }
         } else {
-            dirs.push(None);
+            with alloc = alloc { dirs.push(None); }
         }
     }
     // 3. Lazy per-suite `SuiteCache` shells (`load_verified` deferred until a suite runs a test),

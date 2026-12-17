@@ -20,7 +20,9 @@
 //! renamed over the old, the directory synced): a crash leaves each file old or new, never a part.
 
 use blaze_drive::Name;
+use bstd::int::Cast;
 use blaze_own::{Alloc, Vec};
+use blaze_run::guarded::GuardedVec;
 use blaze_report::frame::words::{Area, HelpKind};
 use bstd::cx::Cx;
 use bstd::fs::{Content, Dir, Durable, ReadWrite};
@@ -61,11 +63,12 @@ impl Id {
             n = n << 8 | u128::from(byte);
         }
         let mut full = [0u8; FULL];
+        let radix = Cast::<usize, u128>::widen(ALPHABET.len());
         for c in full.iter_mut() {
-            *c = ALPHABET[(n % ALPHABET.len() as u128) as usize];
-            n /= ALPHABET.len() as u128;
+            *c = ALPHABET[Cast::<u128, usize>::truncate(n % radix)];
+            n /= radix;
         }
-        Ok(Id { full, shown: SHORT as u8 })
+        Ok(Id { full, shown: Cast::<usize, u8>::truncate(SHORT) })
     }
 
     /// The id of a finding never drawn: one only counted under its cause (print.rs
@@ -108,7 +111,7 @@ impl Id {
     pub(crate) fn of_text(text: &str) -> Id {
         let mut full = [b'2'; FULL];
         full[..text.len()].copy_from_slice(text.as_bytes());
-        Id { full, shown: SHORT as u8 }
+        Id { full, shown: Cast::<usize, u8>::truncate(SHORT) }
     }
 }
 
@@ -122,18 +125,18 @@ impl core::fmt::Display for Id {
 /// shares with another finding's id. Findings with the same whole id are one finding printed
 /// twice (one per configuration): they share their length.
 pub(crate) fn lengths(listed: &mut [Listed<'_>], frame: &Frame) {
-    let mut order: Vec<&mut Id, &Frame> = Vec::with_capacity_in(listed.len(), frame);
+    let mut order: GuardedVec<'_, &mut Id> = GuardedVec::with_capacity_in(listed.len(), frame.arena().alloc());
     order.extend(listed.iter_mut().map(|row| &mut row.id).filter(|id| id.is_shown()));
     order.sort_unstable_by_key(|id| id.full);
     // Both neighbours constrain the whole run of identical ids.
     let mut rest = order.as_mut_slice();
-    let mut left = SHORT as u8;
+    let mut left = Cast::<usize, u8>::truncate(SHORT);
     while let Some((first, tail)) = rest.split_first_mut() {
         let n = tail.iter().take_while(|id| first.same(id)).count();
         let (same, later) = tail.split_at_mut(n);
-        let right = later.first().map_or(SHORT as u8, |next| {
+        let right = later.first().map_or(Cast::<usize, u8>::truncate(SHORT), |next| {
             let shared = first.full.iter().zip(next.full.iter()).take_while(|(x, y)| x == y).count();
-            u8::try_from(shared + 1).unwrap_or(FULL as u8)
+            u8::try_from(shared + 1).unwrap_or(Cast::<usize, u8>::truncate(FULL))
         });
         let shown = same.iter().fold(first.shown.max(left).max(right), |len, id| len.max(id.shown));
         first.shown = shown;
@@ -224,11 +227,11 @@ pub(crate) fn item_in(outline: Option<&blaze_zir::file_items::Outline<'_>>, text
     }
     // Only offsets representable in a finding can delimit its line. The listing
     // rejects larger files before placing a finding.
-    let bytes = &text.as_bytes()[..text.len().min(u32::MAX as usize)];
-    let at = (at as usize).min(bytes.len());
+    let bytes = &text.as_bytes()[..text.len().min(bstd::int::idx(u32::MAX))];
+    let at = bstd::int::idx(at).min(bytes.len());
     let start = bytes[..at].iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     let end = bytes[at..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| at + i + 1);
-    (start as u32, end as u32, 0)
+    (Cast::<usize, u32>::saturate(start), Cast::<usize, u32>::saturate(end), 0)
 }
 
 /// Why `--fix` wrote nothing: each names what it is about (rule 19).
@@ -305,17 +308,17 @@ impl Writer for InPlace {
 
 /// What `--fix` applied: the findings fixed, in file order.
 pub(crate) struct Applied<'f> {
-    pub fixed: Vec<Id, &'f Frame>,
+    pub fixed: GuardedVec<'f, Id>,
     pub files: u32,
 }
 
 /// The findings `selectors` choose, each with a fix, or the refusal.
-fn choose<'s, 'a, 'l, 'f>(listed: &'l [Listed<'f>], selectors: &[&'s str], frame: &'a Frame) -> Result<Vec<&'l Listed<'f>, &'a Frame>, Refusal<'s>> {
-    let mut chosen: Vec<&'l Listed<'f>, &'a Frame> = Vec::new_in(frame);
+fn choose<'s, 'a, 'l, 'f>(listed: &'l [Listed<'f>], selectors: &[&'s str], frame: &'a Frame) -> Result<GuardedVec<'a, &'l Listed<'f>>, Refusal<'s>> {
+    let mut chosen: GuardedVec<'a, &'l Listed<'f>> = GuardedVec::new_in(frame.arena().alloc());
     // Each finding contributes at most three labels, and each ID can match at
     // most FULL distinct prefixes. Visit a selector's matching range just once.
-    let mut labels = Vec::with_capacity_in(listed.len().saturating_mul(3), frame);
-    let mut by_id = Vec::with_capacity_in(listed.len(), frame);
+    let mut labels = GuardedVec::with_capacity_in(listed.len().saturating_mul(3), frame.arena().alloc());
+    let mut by_id = GuardedVec::with_capacity_in(listed.len(), frame.arena().alloc());
     for (at, finding) in listed.iter().enumerate() {
         labels.push(("all", at));
         labels.push((finding.code(), at));
@@ -327,7 +330,7 @@ fn choose<'s, 'a, 'l, 'f>(listed: &'l [Listed<'f>], selectors: &[&'s str], frame
     labels.sort_unstable();
     labels.dedup();
     by_id.sort_unstable_by_key(|&(at, finding)| (finding.id.full, at));
-    by_id.dedup_by_key(|row| row.1.id.full);
+    by_id.dedup_by(|a, b| a.1.id.full == b.1.id.full);
     let mut seen = blaze_own::BTreeSet::new_in(frame);
     for &selector in selectors {
         if !seen.insert(selector) {
@@ -394,7 +397,7 @@ pub(crate) fn apply<'f, 's, W: Writer>(cx: &Cx, root: &Dir<ReadWrite>, writer: &
     }
     // Each file as it is now must be the text the ids were made from: read once, here, and
     // kept for the write below (a finding holds its file's digest, never its text).
-    let mut texts: Vec<&[u8], &Frame> = Vec::new_in(frame);
+    let mut texts: GuardedVec<'_, &[u8]> = GuardedVec::new_in(frame.arena().alloc());
     let groups = || crate::adjacent_runs(chosen.as_slice(), |a, b| a.path == b.path);
     for group in groups() {
         let first = group.first().ok_or(CliError::Text { what: "empty file fix group" })?;
@@ -411,29 +414,29 @@ pub(crate) fn apply<'f, 's, W: Writer>(cx: &Cx, root: &Dir<ReadWrite>, writer: &
                 return Ok(Err(Refusal::NoFix { id: finding.id, code: finding.code() }));
             };
             let text = source.map_err(|_| CliError::Text { what: "a file to fix is not UTF-8" })?;
-            if text.get(change.start as usize..change.end as usize).is_none() {
+            if text.get(bstd::int::idx(change.start)..bstd::int::idx(change.end)).is_none() {
                 return Err(CliError::Text { what: "a fix's range is outside its file or splits a UTF-8 character" });
             }
         }
         texts.push(frame.alloc_slice_copy(now.as_slice()));
     }
-    let mut fixed = Vec::with_capacity_in(chosen.len(), frame);
+    let mut fixed = GuardedVec::with_capacity_in(chosen.len(), frame.arena().alloc());
     let files = u32::try_from(texts.len()).map_err(|_| CliError::Text { what: "too many files to fix" })?;
     let mut texts = texts.iter().copied();
     for group in groups() {
         let first = group.first().ok_or(CliError::Text { what: "empty file fix group" })?;
         let text = texts.next().ok_or(CliError::Text { what: "missing validated file for a fix" })?;
-        let mut bytes: Vec<u8, &Frame> = Vec::with_capacity_in(text.len(), frame);
+        let mut bytes: GuardedVec<'_, u8> = GuardedVec::with_capacity_in(text.len(), frame.arena().alloc());
         let mut from = 0usize;
         for finding in group {
             let Some(change) = finding.fix else { return Ok(Err(Refusal::NoFix { id: finding.id, code: finding.code() })) };
             // A fix's range is in the text its digest names, which `text` is.
-            let (Some(kept), true) = (text.get(from..change.start as usize), change.end as usize <= text.len()) else {
+            let (Some(kept), true) = (text.get(from..bstd::int::idx(change.start)), bstd::int::idx(change.end) <= text.len()) else {
                 return Err(CliError::Text { what: "a fix's range is outside its file" });
             };
             bytes.extend_from_slice(kept);
             bytes.extend_from_slice(change.insert.as_bytes());
-            from = change.end as usize;
+            from = bstd::int::idx(change.end);
             fixed.push(finding.id);
         }
         bytes.extend_from_slice(text.get(from..).ok_or(CliError::Text { what: "a fix's range is outside its file" })?);
@@ -462,19 +465,19 @@ pub(crate) fn checker_findings<'f>(
 ) -> Result<(), CliError> {
     use blaze_typeck::suggest::{Pick, PickError, Rules, pick};
     let invalid = || CliError::Text { what: "checker suggestion lies outside its item" };
-    let item_text = text.get(item as usize..item_end as usize).ok_or_else(invalid)?;
+    let item_text = text.get(bstd::int::idx(item)..bstd::int::idx(item_end)).ok_or_else(invalid)?;
     /// The item's text as `pick` reads names from it.
     struct ItemText<'t>(&'t [u8]);
     impl blaze_typeck::suggest::NameText for ItemText<'_> {
         fn bytes(&self, r: blaze_typeck::Range) -> Option<&[u8]> {
-            self.0.get(r.start as usize..r.end as usize)
+            self.0.get(bstd::int::idx(r.start)..bstd::int::idx(r.end))
         }
     }
     let names = ItemText(item_text);
     for hole in suggests.holes.iter() {
         let picked = pick(suggests, hole, &names, Rules::All, alloc)
             .map_err(|PickError::NotInText(_)| invalid())?;
-        let written = item_text.get(hole.at.start as usize..hole.at.end as usize).ok_or_else(invalid)?;
+        let written = item_text.get(bstd::int::idx(hole.at.start)..bstd::int::idx(hole.at.end)).ok_or_else(invalid)?;
         let start = item.checked_add(hole.at.start).ok_or_else(invalid)?;
         let end = item.checked_add(hole.at.end).ok_or_else(invalid)?;
         // `pick` trimmed the candidate to its name: `fix.from` is the bytes it inserts.
@@ -484,7 +487,7 @@ pub(crate) fn checker_findings<'f>(
             Pick::Nothing | Pick::Tied(..) => None,
         };
         let fix = if let Some((fix, (reason, ty))) = picked.fix(hole).zip(why) {
-            let bytes = item_text.get(fix.from.start as usize..fix.from.end as usize).ok_or_else(invalid)?;
+            let bytes = item_text.get(bstd::int::idx(fix.from.start)..bstd::int::idx(fix.from.end)).ok_or_else(invalid)?;
             let name = core::str::from_utf8(bytes).map_err(|_| CliError::Text { what: "checker suggestion splits a UTF-8 character" })?;
             let (args, given) = match ty {
                 Some(ty) => ([name, type_words(ty)], 2),

@@ -491,7 +491,7 @@ pub(crate) struct SyncLazyTrees<'f> {
     heap: &'static blaze_own::Heap,
     list: CrateList<'static>,
     slots: Vec<Once<Result<CachedPack, &'static str>>, blaze_own::SharedAlloc<'static>>,
-    refused: bstd::sync::PublishOnce<&'static str>,
+    refused: std::sync::OnceLock<&'static str>,
     checkout: CheckoutCache,
 }
 
@@ -508,7 +508,7 @@ impl<'f> SyncLazyTrees<'f> {
             heap,
             list,
             slots,
-            refused: bstd::sync::PublishOnce::new(),
+            refused: std::sync::OnceLock::new(),
             checkout: CheckoutCache::new(),
         }
     }
@@ -533,7 +533,7 @@ impl<'f> SyncLazyTrees<'f> {
             heap,
             list,
             slots,
-            refused: bstd::sync::PublishOnce::new(),
+            refused: std::sync::OnceLock::new(),
             checkout: CheckoutCache::new(),
         };
         Ok(blaze_own::Box::leak_static(blaze_own::Box::new_in(lazy, g)))
@@ -568,7 +568,7 @@ impl<'f> SyncLazyTrees<'f> {
         match got {
             Ok(pack) => Some((pack, newly_opened)),
             Err(why) => {
-                let _ = self.refused.set(*why);
+                self.refused.get_or_init(|| *why);
                 None
             }
         }
@@ -592,12 +592,11 @@ impl<'f> SyncLazyTrees<'f> {
     }
 
     fn record_pack_refusal(&self, why: &blaze_fetch::PackRefused) {
-        if self.refused.get().is_some() {
-            return;
-        }
-        let msg = blaze_text::text_in(self.heap.shared(), |out| blaze_text::Writes::show(out, why));
-        let leaked: &'static str = blaze_own::Box::leak_static(msg.into_boxed_str());
-        let _ = self.refused.set(leaked);
+        // Only the winning worker allocates the diagnostic kept for the program's lifetime.
+        self.refused.get_or_init(|| {
+            let msg = blaze_text::text_in(self.heap.shared(), |out| blaze_text::Writes::show(out, why));
+            blaze_own::Box::leak_static(msg.into_boxed_str())
+        });
     }
 
     /// Reads file `path` of pack `k` as UTF-8 text, decompressing and verifying UTF-8 at most
@@ -790,8 +789,8 @@ fn open_row_shared(cx: &Cx, from: PackHome<'_>, row: TreeRow, k: usize, dirs: &S
         PackOrigin::Shelf { digest } => (blaze_paths::home::names::TOOLCHAIN, digest, &dirs.shelf),
         PackOrigin::Source { key } => (blaze_paths::home::names::SOURCES, key.0, &dirs.sources),
     };
-    let hex = crate::fetch::key_hex(&ContentId(name));
-    let hex = core::str::from_utf8(&hex).map_err(|_| PackRefusal("a pack's name is not hex (fetch.rs `key_hex`)"))?;
+    let mut digits = [0; 64];
+    let hex = blaze_hex::encode_array_str(&name, &mut digits);
     let at = bstd::mem::format_in!(scratch, "tree {k} of the crate list, `<blaze_home>/{rel}/{hex}`");
     let dir_owned;
     let dir = match slot.get() {
@@ -830,8 +829,8 @@ pub(crate) fn open_row(cx: &Cx, from: PackHome<'_>, row: TreeRow, k: usize, dirs
         PackOrigin::Shelf { digest } => (blaze_paths::home::names::TOOLCHAIN, digest, &mut dirs.shelf),
         PackOrigin::Source { key } => (blaze_paths::home::names::SOURCES, key.0, &mut dirs.sources),
     };
-    let hex = crate::fetch::key_hex(&ContentId(name));
-    let hex = core::str::from_utf8(&hex).map_err(|_| "a pack's name is not hex (fetch.rs `key_hex`)")?;
+    let mut digits = [0; 64];
+    let hex = blaze_hex::encode_array_str(&name, &mut digits);
     let at = bstd::mem::format_in!(scratch, "tree {k} of the crate list, `<blaze_home>/{rel}/{hex}`");
     if dir.is_none() {
         *dir = Some(open_home_pack_dir(cx, from, rel, at.as_str(), scratch).map_err(|r| r.0)?);

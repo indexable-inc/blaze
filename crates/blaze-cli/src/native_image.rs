@@ -153,12 +153,13 @@ pub(crate) fn linked(list: &CrateList<'_>, r: usize) -> bool {
 /// handed or not, so one not handed is refused by the caller (engine_native.rs `NotHanded`).
 pub(crate) fn closure<'s>(list: &CrateList<'_>, root: usize, handed: &[[u8; 32]], scratch: &'s Frame) -> Vec<usize, &'s Frame> {
     let n = list.len();
-    let mut seen = Vec::with_capacity_in(n, scratch);
+    let alloc = blaze_own::Alloc::of(scratch);
+    let mut seen = blaze_build_script::guarded::GuardedVec::with_capacity_in(n, alloc);
     for _ in 0..n {
         seen.push(false);
     }
     let mut order = Vec::with_capacity_in(n, scratch);
-    let mut stack = Vec::with_capacity_in(n, scratch);
+    let mut stack = blaze_build_script::guarded::GuardedVec::with_capacity_in(n, alloc);
     stack.push((root, false));
     while let Some((r, finished)) = stack.pop() {
         if finished {

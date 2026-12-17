@@ -37,7 +37,7 @@ use blaze_keyed::store::Put;
 use blaze_ladder::body_ids::{EntryForm, Form, LIR_STUB_MAGIC};
 use blaze_ladder::code_records::{CodeClass, CodeKey, CodeStore, EntryError, EntryView, StoreError};
 use blaze_ladder::run::make_one::export_lto::BuiltLirView;
-use blaze_own::Vec as OwnVec;
+use blaze_run::guarded::GuardedVec;
 
 use crate::single_flight::{
     FlightError, FlightKey, FlightRunError, OsSingleFlight, SingleFlightLimits,
@@ -145,9 +145,9 @@ pub(crate) struct HomeCodeStore<'m, D: Driver> {
     /// toolchain-class write goes to `toolchain` instead (store/roots.rs `keep_toolchain`); a
     /// hit of either class is the program's too (a get does not know its class, and naming a
     /// toolchain record from the program root as well only keeps it longer).
-    reached: RefCell<std::vec::Vec<CasKey, StoreAlloc>>,
+    reached: RefCell<GuardedVec<'static, CasKey>>,
     /// The toolchain-class keys this run wrote: entries and pointers with their targets.
-    toolchain: std::vec::Vec<CasKey, StoreAlloc>,
+    toolchain: GuardedVec<'static, CasKey>,
     /// Generation of `lent` when this handle was opened: if no mid-walk commit or external flip
     /// moved past it, `ensure_persisted` takes an O(1) fast path.
     opened_gen: u64,
@@ -166,7 +166,7 @@ pub(crate) struct HomeCodeStore<'m, D: Driver> {
     /// into `lent_entries` (borrowing the newly committed segment mmap) on every mid-command
     /// commit so concurrent background GC cannot leave a `lent_pointers` target missing before
     /// `ensure_persisted` runs.
-    pending_puts: OwnVec<CasKey, StoreAlloc>,
+    pending_puts: GuardedVec<'static, CasKey>,
     /// Test-only switch for the DST planted-bug control (`SkipLentEntries`).
     #[cfg(test)]
     use_lent_entries: bool,
@@ -201,10 +201,11 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
             lent,
             flight_root: None,
             opened_gen,
-            reached: RefCell::new(std::vec::Vec::new_in(alloc)), toolchain: std::vec::Vec::new_in(alloc),
+            reached: RefCell::new(GuardedVec::new_in(alloc)),
+            toolchain: GuardedVec::new_in(alloc),
             lent_entries,
             lent_pointers,
-            pending_puts: OwnVec::new_in(alloc),
+            pending_puts: GuardedVec::new_in(alloc),
             #[cfg(test)]
             use_lent_entries: true,
             #[cfg(test)]
@@ -333,13 +334,13 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
             return Ok(0);
         }
         let alloc = *self.lent.alloc();
-        let mut entries: OwnVec<([u8; 32], &'m [u8]), StoreAlloc> = OwnVec::with_capacity_in(self.lent_entries.borrow().len(), alloc);
+        let mut entries = GuardedVec::with_capacity_in(self.lent_entries.borrow().len(), alloc);
         for (&raw, pin) in self.lent_entries.borrow().iter() {
             entries.push((raw, pin.bytes));
         }
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut restored = 0usize;
-        for (raw, bytes) in entries {
+        for &(raw, bytes) in entries.iter() {
             let cas = CasKey(ContentId(raw));
             let code = CodeKey(ContentId(raw));
             match self.lent.tag_of(&cas).map_err(|error| refused(code, error))? {
@@ -354,12 +355,12 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
                 }
             }
         }
-        let mut pointers: OwnVec<([u8; 32], CasKey), StoreAlloc> = OwnVec::with_capacity_in(self.lent_pointers.borrow().len(), alloc);
+        let mut pointers = GuardedVec::with_capacity_in(self.lent_pointers.borrow().len(), alloc);
         for (&raw, &target) in self.lent_pointers.borrow().iter() {
             pointers.push((raw, target));
         }
         pointers.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (raw, target) in pointers {
+        for &(raw, target) in pointers.iter() {
             let cas = CasKey(ContentId(raw));
             let code = CodeKey(ContentId(raw));
             let needs_point = match self.lent.pointed(ReservedTag::Code.tag(), &cas) {
@@ -381,7 +382,8 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
     /// The toolchain-class keys this run wrote, sorted, each once (the toolchain root's new
     /// index, store/roots.rs `keep_toolchain`).
     pub(crate) fn toolchain_made(&self) -> std::vec::Vec<CasKey, StoreAlloc> {
-        let mut keys = self.toolchain.clone();
+        let mut keys = std::vec::Vec::new_in(*self.lent.alloc());
+        keys.extend_from_slice(self.toolchain.as_slice());
         keys.sort_unstable();
         keys.dedup();
         keys
@@ -403,7 +405,8 @@ impl<'m, D: Driver> HomeCodeStore<'m, D> {
 
     /// The keys this run's code reached, sorted, each once (the program root's walk half).
     pub(crate) fn reached(&self) -> std::vec::Vec<CasKey, StoreAlloc> {
-        let mut keys = self.reached.borrow().clone();
+        let mut keys = std::vec::Vec::new_in(*self.lent.alloc());
+        keys.extend_from_slice(self.reached.borrow().as_slice());
         keys.sort_unstable();
         keys.dedup();
         keys

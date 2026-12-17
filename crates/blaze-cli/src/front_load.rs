@@ -473,7 +473,7 @@ const SLOT_IN_FLIGHT: u64 = 1;
 const SLOT_READY: u64 = 2;
 // wait_shared compares the low 32 bits of the aligned AtomicU64.
 const CONTENDED_WORD: u32 = 3;
-const SLOT_CONTENDED: u64 = CONTENDED_WORD as u64;
+const SLOT_CONTENDED: u64 = bstd::int::Cast::<u32, u64>::widen(CONTENDED_WORD);
 
 const PACK_OUTLINE_WAIT_LIMIT: core::time::Duration = core::time::Duration::from_secs(60);
 const CANCEL_INTERVAL: core::time::Duration = core::time::Duration::from_millis(1);
@@ -703,11 +703,11 @@ impl OwnedPackRecord {
             file, what: "aligned pack record exceeds allocation limit", why: OpenRefusal::Found,
         };
         let record_len = head_len.checked_add(raw.len()).ok_or_else(overflow)?;
-        let cap = record_len.checked_add(15).filter(|&n| n <= isize::MAX as usize).ok_or_else(overflow)?;
+        let cap = record_len.checked_add(15).filter(|&n| isize::try_from(n).is_ok()).ok_or_else(overflow)?;
         let mut bytes: Vec<u8, SharedAlloc<'static>> = Vec::try_with_capacity_in(cap, alloc).map_err(|_| {
             ItemsRecordError::FileItemsUnavailable { file, what: "could not allocate aligned pack record", why: OpenRefusal::Found }
         })?;
-        let start = (bytes.as_ptr() as usize).wrapping_neg() & 15;
+        let start = bytes.as_ptr().addr().wrapping_neg() & 15;
         bytes.resize(start, 0);
         bytes.extend_from_slice(head);
         bytes.extend_from_slice(raw);
@@ -1086,7 +1086,7 @@ impl SharedPackOutlines {
         krate: CrateItemKey,
         requests: impl Iterator<Item = Result<PackFile<'a>, ItemsRecordError>>,
     ) -> Result<(), ItemsRecordError> {
-        let mut cold = Vec::new_in(self.heap.shared());
+        let mut cold = with alloc = self.heap.alloc() { crate::guarded::Scratch::new() };
         let mut prepared = Ok(());
         let bound = cx.bound();
         for (at, next) in requests.enumerate() {
@@ -1117,7 +1117,7 @@ impl SharedPackOutlines {
             match prepare() {
                 Ok(None) if at == 0 => return Ok(()),
                 Ok(None) => {}
-                Ok(Some(job)) => cold.push(job),
+                Ok(Some(job)) => with alloc = self.heap.alloc() { cold.push(job) },
                 Err(error) => {
                     prepared = Err(error);
                     break;
@@ -1556,13 +1556,14 @@ impl<'r> ScopeRecords<'r> {
             store.put_local_batch_with_crc(cx, &batch)?;
         }
         drop(batch);
-        let mut tools = Vec::new_in(alloc);
-        let mut deps = Vec::new_in(alloc);
+        let (mut tools, mut deps) = with alloc = alloc {
+            (crate::guarded::Scratch::new(), crate::guarded::Scratch::new())
+        };
         for &(world_at, key) in log.pins.iter() {
             if world_at.map_or(false, &is_toolchain) {
-                tools.push(key);
+                with alloc = alloc { tools.push(key); }
             } else {
-                deps.push(key);
+                with alloc = alloc { deps.push(key); }
             }
         }
         let cache = |why| CliError::Start(StartError::Cache { what: "retaining run pack FileItems", why });
@@ -1626,14 +1627,14 @@ impl<'r> ScopeRecords<'r> {
             // Two runs of one launch can demand disjoint subsets. Preserve
             // prior indexes and let CAS merge any concurrent publisher's delta.
             let expected_base = lent.root_named(root.as_str());
-            let mut indexes = Vec::new_in(alloc);
+            let mut indexes = with alloc = alloc { crate::guarded::Scratch::new() };
             if let Some(key) = expected_base {
                 for &raw in read_keys(key, ReservedTag::IndexedRoot)? {
-                    indexes.push(blaze_cas::Key(ContentId(raw)));
+                    with alloc = alloc { indexes.push(blaze_cas::Key(ContentId(raw))); }
                 }
             }
             let added = [lent.index(&deps).map_err(cache)?];
-            indexes.extend_from_slice(&added);
+            with alloc = alloc { indexes.extend_from_slice(&added); }
             let union = blaze_cas::plain::IndexedRootUnion { indexes: &indexes, added: &added, expected_base };
             lent.root_through_union(root.as_str(), union, ROOT_LIFE_NS).map_err(cache)?;
         }
@@ -1827,15 +1828,17 @@ pub(crate) fn present(snapshot: &StoreSnapshot, one: &Unopened) -> Result<Result
 /// across overlapping dependency closures asks `EngineRecords` or `StoreSnapshot` at most once
 /// per unique crate per phase.
 pub(crate) struct CrateRecordsCache<'r> {
-    slots: Vec<Option<(Input, CrateRecords<'r>)>, Alloc<'static>>,
-    present: Vec<Option<Unopened>, Alloc<'static>>,
+    slots: crate::guarded::Scratch<'static, Option<(Input, CrateRecords<'r>)>>,
+    present: crate::guarded::Guarded<'static, blaze_own::cap::Vec<Option<Unopened>>>,
 }
 
 impl<'r> CrateRecordsCache<'r> {
     pub(crate) fn new(len: usize, alloc: Alloc<'static>) -> CrateRecordsCache<'r> {
-        let mut slots = Vec::with_capacity_in(len, alloc);
-        slots.resize(len, None);
-        CrateRecordsCache { slots, present: Vec::new_in(alloc) }
+        with alloc = alloc {
+            let mut slots = crate::guarded::Scratch::new();
+            slots.resize(len, None);
+            CrateRecordsCache { slots, present: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc) }
+        }
     }
 
     /// Read-only view of opened `(Input, CrateRecords)` slots indexed by world crate index.
@@ -1879,10 +1882,10 @@ impl<'r> CrateRecordsCache<'r> {
         at: usize,
         unreadable: Option<&'static str>,
     ) -> Result<Result<Unopened, crate::engine_bodies::CutWhy>, CliError> {
-        if self.present.is_empty() && !self.slots.is_empty() {
-            self.present.resize(self.slots.len(), None);
+        if self.present.0.is_empty() && !self.slots.is_empty() {
+            with alloc = self.present.1 { self.present.0.resize(self.slots.len(), None); }
         }
-        if let Some(cached) = self.present.get(at).copied().flatten() {
+        if let Some(cached) = self.present.0.get(at).copied().flatten() {
             return Ok(Ok(cached));
         }
         let scope_name = blaze_drive::key::crate_scope_name(&list.key(at));
@@ -1899,7 +1902,7 @@ impl<'r> CrateRecordsCache<'r> {
         let present = if names.live_names().sections(input).is_some() { Ok(Ok(())) } else { present(snapshot, &unopened) };
         match present {
             Ok(Ok(())) => {
-                if let Some(slot) = self.present.get_mut(at) {
+                if let Some(slot) = self.present.0.get_mut(at) {
                     *slot = Some(unopened);
                 }
                 Ok(Ok(unopened))

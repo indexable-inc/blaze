@@ -91,7 +91,7 @@ const PART_MAGIC: [u8; 8] = *b"BLZLSTP\x01";
 /// A name's bytes into a digest (its kind's wire byte, its subject): the one form both keys
 /// and every listing digest take (engine_heads.rs `subjects_digest` too).
 pub(crate) fn name_part(h: &mut Hasher, name: Name) {
-    h.part(&[name.kind as u8]).part(&name.subject.0);
+    h.part(&[name.kind.wire_byte()]).part(&name.subject.0);
 }
 
 /// One head of a listing: the entry whose head task freezes it, its cell there, its head
@@ -172,10 +172,10 @@ pub(crate) fn join<'r, 'a>(mut rows: Rows<'r, 'a>, alloc: Alloc<'a>) -> Joined<'
     };
     let heads = &rows.heads;
     by_sig.sort_unstable_by_key(|at| {
-        let one = &heads[*at as usize];
+        let one = &heads[bstd::int::idx(*at)];
         (one.sig, one.entry, one.file, one.cell)
     });
-    dedup_sorted_by_key(&mut by_sig, |at| heads[*at as usize].sig);
+    dedup_sorted_by_key(&mut by_sig, |at| heads[bstd::int::idx(*at)].sig);
     rows.unlisted.sort_unstable();
     dedup_sorted_by_key(&mut rows.unlisted, |(sig, _)| *sig);
     rows.calls.sort_unstable();
@@ -433,7 +433,7 @@ fn want_of(b: &[u8], at: usize) -> Result<Want, ListingRefused> {
 }
 
 fn put_name(into: &mut Vec<u8, impl core::alloc::Allocator>, name: Name) {
-    into.push(name.kind as u8);
+    into.push(name.kind.wire_byte());
     into.extend_from_slice(&name.subject.0);
 }
 
@@ -725,10 +725,10 @@ pub(crate) fn open_join<'r, 'a>(bytes: &'r [u8], check: Check, alloc: Alloc<'a>)
     if let Some(row) = (1..heads.len()).find(|at| (heads[at - 1].entry, heads[at - 1].cell, heads[at - 1].sig) >= (heads[*at].entry, heads[*at].cell, heads[*at].sig)) {
         return Err(ListingRefused::Order { what: "heads", row });
     }
-    if let Some(index) = by_sig.iter().copied().find(|at| *at as usize >= heads.len()) {
+    if let Some(index) = by_sig.iter().copied().find(|at| bstd::int::idx(*at) >= heads.len()) {
         return Err(ListingRefused::Index { index, heads: heads.len() });
     }
-    if let Some(row) = (1..by_sig.len()).find(|at| heads[by_sig[at - 1] as usize].sig >= heads[by_sig[*at] as usize].sig) {
+    if let Some(row) = (1..by_sig.len()).find(|at| heads[bstd::int::idx(by_sig[at - 1])].sig >= heads[bstd::int::idx(by_sig[*at])].sig) {
         return Err(ListingRefused::Order { what: "head-name index", row });
     }
     if let Some(row) = (1..rows.unlisted.len()).find(|at| rows.unlisted[at - 1].0 >= rows.unlisted[*at].0) {

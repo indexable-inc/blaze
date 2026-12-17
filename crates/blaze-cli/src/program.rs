@@ -294,7 +294,8 @@ fn profile_overflow(cx: &Cx, root: &Dir<ReadWrite>, which: BuiltinProfile, frame
     let root_manifest = crate::units::active_root_manifest(frame);
     let mut bytes = Bytes::new_in(frame, "the root manifest");
     crate::sweep::read_checkout_file(cx, root, root_manifest, &mut bytes)?;
-    let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "the root manifest is not UTF-8" })?;
+    let text = core::str::from_utf8(bytes.as_slice())
+        .map_err(|why| refused(&format_args!("the root manifest {root_manifest} is not UTF-8: {why}")))?;
     let erased = blaze_own::Erased::new(frame);
     let on = profile::overflow_checks(text, ManifestId(0), root_manifest, which, erased.handle()).map_err(|e| refused(&e))?;
     Ok(if on { OverflowChecks::On } else { OverflowChecks::Off })
@@ -320,7 +321,8 @@ fn profile_panic(cx: &Cx, root: &Dir<ReadWrite>, which: BuiltinProfile, frame: &
     let root_manifest = crate::units::active_root_manifest(frame);
     let mut bytes = Bytes::new_in(frame, "the root manifest");
     crate::sweep::read_checkout_file(cx, root, root_manifest, &mut bytes)?;
-    let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "the root manifest is not UTF-8" })?;
+    let text = core::str::from_utf8(bytes.as_slice())
+        .map_err(|why| refused(&format_args!("the root manifest {root_manifest} is not UTF-8: {why}")))?;
     let erased = blaze_own::Erased::new(frame);
     panic::panic_strategy(text, ManifestId(0), root_manifest, which, erased.handle()).map_err(|e| refused(&e))
 }

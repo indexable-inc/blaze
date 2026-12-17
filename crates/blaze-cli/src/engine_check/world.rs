@@ -1,8 +1,9 @@
 //! The coordinator appends columns between waves. Workers borrow an immutable view
 //! until the join. No frame packing, store lookup or drive-record decoding on this path.
 
+use bstd::int::idx;
 use blaze_build::compiled_world::{
-    CompiledWorldBuf, CompiledWorldBuilder, CompiledWorldView, HeadRow, NameRow, OutlineRow, WorldFormatError,
+    CompiledWorldBuf, CompiledWorldBuilder, CompiledWorldView, HeadRow, NameRow, OutlineRow,
     item_key_from_content_id,
 };
 use blaze_drive::{Key, Kind, Name, Part};
@@ -31,10 +32,6 @@ pub(crate) struct World<'a, Image = ()> {
     rows: &'a [(Key, Option<Part>)],
 }
 
-fn invalid(_: WorldFormatError) -> CliError {
-    CliError::Text { what: "invalid or oversized live compiler columns (engine_check/world.rs)" }
-}
-
 impl<'f> Builder<'f> {
     pub(super) fn new(heap: &'static Heap) -> Self {
         let alloc = heap.shared();
@@ -49,7 +46,7 @@ impl<'f> Builder<'f> {
     }
 
     pub(super) fn view(&mut self) -> Result<World<'_>, CliError> {
-        Ok(World { view: self.columns.view().map_err(invalid)?, rows: &self.rows })
+        Ok(World { view: self.columns.view().map_err(EngineCheckError::World)?, rows: &self.rows })
     }
 
     // The record identity includes the task key, observations and output. A re-entered
@@ -62,21 +59,22 @@ impl<'f> Builder<'f> {
             }
             return Ok(());
         }
+        let kind = u16::from(name.kind.wire_byte());
         let id = self.columns.push_outline(OutlineRow {
             item_key: item_key_from_content_id(key.0).0,
             content_hash: task.planned.source.fingerprint().0,
             parent_item: u32::MAX,
-            kind: name.kind as u16,
+            kind,
             ..OutlineRow::default()
-        }).map_err(invalid)?;
+        }).map_err(EngineCheckError::World)?;
         self.columns.push_name(NameRow {
             item_id: id.0, path_hash: name.subject.fingerprint().0, dense_target: id.0,
-            def_kind: name.kind as u16, ..NameRow::default()
-        }).map_err(invalid)?;
+            def_kind: kind, ..NameRow::default()
+        }).map_err(EngineCheckError::World)?;
         self.columns.push_head(HeadRow {
-            item_id: id.0, sig_hash: key.0.fingerprint().0, head_kind: name.kind as u16,
+            item_id: id.0, sig_hash: key.0.fingerprint().0, head_kind: kind,
             ..HeadRow::default()
-        }, payload).map_err(invalid)?;
+        }, payload).map_err(EngineCheckError::World)?;
         self.rows.push((key, part));
         Ok(())
     }
@@ -131,7 +129,7 @@ impl<'f> Builder<'f> {
         let alloc = self.heap.shared();
         let empty = Self::new(self.heap);
         let Self { columns, rows, .. } = core::mem::replace(self, empty);
-        Ok(Final { columns: columns.finish_in(alloc).map_err(invalid)?, rows })
+        Ok(Final { columns: columns.finish_in(alloc).map_err(EngineCheckError::World)?, rows })
     }
 
     pub(super) fn commit(
@@ -188,12 +186,12 @@ impl Final {
 impl<'a, Image> World<'a, Image> {
     pub(crate) fn head(&self, key: Key) -> Option<&'a [u8]> {
         let id = self.view.lookup_item(item_key_from_content_id(key.0))?;
-        (self.rows.get(id.0 as usize)?.0 == key).then(|| self.view.head_bytes(id))?
+        (self.rows.get(idx(id.0))?.0 == key).then(|| self.view.head_bytes(id))?
     }
 
     pub(super) fn part(&self, key: Key) -> Option<Part> {
         let id = self.view.lookup_item(item_key_from_content_id(key.0))?;
-        let &(full, part) = self.rows.get(id.0 as usize)?;
+        let &(full, part) = self.rows.get(idx(id.0))?;
         (full == key).then_some(part)?
     }
 }

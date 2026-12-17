@@ -108,7 +108,7 @@ fn entry_is_better<K: Ord>(
 
 impl<K: SketchKey, const CAP: usize> SpaceSavingSketch<K, CAP> {
     pub(crate) const fn new() -> Self {
-        const { assert!(CAP > 0 && CAP <= u16::MAX as usize) };
+        const { assert!(CAP > 0 && CAP <= bstd::int::Cast::<u16, usize>::widen(u16::MAX)) };
         Self {
             keys: [K::EMPTY; CAP],
             counts: [0; CAP],

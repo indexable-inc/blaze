@@ -49,7 +49,7 @@ pub(crate) fn signature_cell(entry: Name) -> Cell {
 }
 
 fn named_cell(domain: &'static str, name: Name) -> Cell {
-    let digest = blaze_ids::Hasher::new(domain).update(&[name.kind as u8]).id(&name.subject).finish();
+    let digest = blaze_ids::Hasher::new(domain).update(&[name.kind.wire_byte()]).id(&name.subject).finish();
     Cell(digest.fingerprint().0.to_le_bytes())
 }
 
@@ -85,7 +85,8 @@ fn item_cells_in<'a, A: core::alloc::Allocator + Copy>(
     scratch: A,
 ) -> Result<(), core::num::TryFromIntError> {
     use blaze_surface::ItemIndex;
-    let mut groups = blaze_own::Vec::with_capacity_in(member_hint, scratch);
+    let erased = blaze_own::Erased::new(scratch);
+    let mut groups = with alloc = erased.handle() { crate::guarded::Scratch::with_capacity(member_hint) };
     let mut last_owner: Option<(ItemIndex, Name)> = None;
     for (index, entry) in view.items().enumerate() {
         let at = ItemIndex(u32::try_from(index)?);
@@ -104,7 +105,7 @@ fn item_cells_in<'a, A: core::alloc::Allocator + Copy>(
                 }
             };
             let group = member_entry(owner, item.kind(), blaze_scope::task::unraw(entry.name));
-            groups.push((group, at.0, item.hash, signature));
+            with alloc = erased.handle() { groups.push((group, at.0, item.hash, signature)); }
         }
     }
     if !groups.is_empty() {

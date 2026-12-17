@@ -34,7 +34,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::ffi::CStr;
-use core::fmt::{self, Write as _};
+use core::fmt;
 use core::time::Duration;
 
 use blaze_engine::code_pool::Child;
@@ -333,6 +333,7 @@ enum Ignore {
     /// the guard's drop has no caller to give it to, and the path was made by this file and
     /// opened through the same conversion, so it cannot fail here unless it already failed there.
     CleanupPath,
+    CleanupUnlink,
     /// A `BootImageError` whose full formatted display message was captured into
     /// `BinServeWhy::BootImage` for propagation to the caller.
     BootImageReported,
@@ -341,6 +342,7 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::CleanupUnlink => "cleanup-unlink: a drop guard could not unlink its nonce-specific path",
             Ignore::CleanupPath => "cleanup-path: a cleanup guard's own /tmp/bzb path could not be made a C string in its drop, which has no caller; the same conversion made the path",
             Ignore::BootImageReported => "boot-image-reported: BootImageError was formatted into BinServeWhy::BootImage and propagated to the caller",
         }
@@ -355,7 +357,9 @@ fn remove_in_cleanup(path: &str, how: blaze_sys::posix::proc::Unlink, tables: Al
     use blaze_sys::posix::io::CWD;
     use blaze_sys::posix::proc::unlink_at;
     let removed = with_cstr(path, tables, |c| {
-        let _ = unlink_at(CWD, blaze_sys::Path::new(c), how);
+        if let Err(errno) = unlink_at(CWD, blaze_sys::Path::new(c), how) {
+            bstd::error::ignored(errno, Ignore::CleanupUnlink);
+        }
         Ok(())
     });
     match removed {
@@ -1472,7 +1476,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         })?;
 
         let mut store_hex = with alloc = alloc { Covariant::new(String::with_capacity(store.len().saturating_mul(2)), alloc) };
-        let _ = write!(store_hex, "{}", blaze_hex::Hex(store.as_bytes()));
+        blaze_own::text::format_into(&mut store_hex, format_args!("{}", blaze_hex::Hex(store.as_bytes())));
 
         let boot_geom = if cfg!(target_arch = "aarch64") {
             Some(crate::boot_image::Geometry::for_host().map_err(|why| BinStubError::BootImage {
@@ -1776,20 +1780,19 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             if bin.package != package {
                 continue;
             }
-            let mut base_config = Covariant::new(String::new(), self.alloc);
-            let _ = writeln!(base_config, "mode=run");
-            let _ = writeln!(base_config, "socket={}", self.sock_dir_guard.socket.as_str());
-            let _ = writeln!(base_config, "bin={id}");
-            let _ = writeln!(base_config, "store_hex={}", self.store_hex.as_str());
-            let _ = writeln!(base_config, "entry={}", bin.entry_line.as_str());
+            let mut base_config = format_covariant(self.alloc, format_args!(
+                "mode=run\nsocket={}\nbin={id}\nstore_hex={}\nentry={}\n",
+                self.sock_dir_guard.socket.as_str(), self.store_hex.as_str(), bin.entry_line.as_str(),
+            ));
             if let Some(send) = bin.native {
-                match send.load_mode {
-                    crate::engine_native::NativeLoadMode::Eager => {
-                        let _ = writeln!(base_config, "native={}", send.hex);
-                    }
-                    crate::engine_native::NativeLoadMode::Lazy => {
-                        let _ = writeln!(base_config, "native=lazy:{}", send.hex);
-                    }
+                let prefix = match send.load_mode {
+                    crate::engine_native::NativeLoadMode::Eager => "native=",
+                    crate::engine_native::NativeLoadMode::Lazy => "native=lazy:",
+                };
+                with alloc = self.alloc {
+                    base_config.push_str(prefix);
+                    base_config.push_str(send.hex);
+                    base_config.push('\n');
                 }
             }
             let active_boot = {
@@ -1842,7 +1845,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 with alloc = row_alloc {
                     env_pairs.push((env_k, env_v));
                 }
-                let _ = writeln!(bin_map, "{}\t{}", bin.guest_path.as_str(), host_path.as_str());
+                blaze_own::text::format_into(&mut bin_map, format_args!("{}\t{}\n", bin.guest_path.as_str(), host_path.as_str()));
             }
             #[cfg(target_os = "linux")]
             let _ = host_path;
@@ -2804,11 +2807,11 @@ fn prepare_shared_row_stub_files<'a, 'f>(
         guard.files.push(owned_text(sidecar_path.as_str(), tables));
     }
     let mut sidecar = Covariant::new(String::new(), alloc);
-    let _ = writeln!(sidecar, "owner={suite}:{row}");
+    blaze_own::text::format_into(&mut sidecar, format_args!("owner={suite}:{row}\n"));
     if let Some((image_hex, image_digest, image_gen)) = boot_image {
-        let _ = writeln!(sidecar, "image_hex={image_hex}");
-        let _ = writeln!(sidecar, "image_digest={image_digest}");
-        let _ = writeln!(sidecar, "image_gen={image_gen}");
+        blaze_own::text::format_into(&mut sidecar, format_args!("image_hex={image_hex}\n"));
+        blaze_own::text::format_into(&mut sidecar, format_args!("image_digest={image_digest}\n"));
+        blaze_own::text::format_into(&mut sidecar, format_args!("image_gen={image_gen}\n"));
     }
     write_small_file_posix(sidecar_path.as_str(), sidecar.as_bytes(), 0o600, tables)?;
     Ok(host_path)

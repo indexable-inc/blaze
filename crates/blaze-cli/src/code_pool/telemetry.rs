@@ -114,8 +114,20 @@ impl BuildPhase {
     }
 
     #[inline]
+    const fn byte(self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::Check => 1,
+            Self::Opt => 2,
+            Self::Codegen => 3,
+            Self::Commit => 4,
+            Self::Link => 5,
+        }
+    }
+
+    #[inline]
     pub(crate) const fn index(self) -> usize {
-        self as usize
+        bstd::int::Cast::<u8, usize>::widen(self.byte())
     }
 
     #[inline]
@@ -259,12 +271,12 @@ impl BuildTelemetry {
             total: CachePadded::new(AtomicU64::new(0)),
             phase_ns: core::array::from_fn(|_| CachePadded::new(AtomicU64::new(0))),
             phase_workers: core::array::from_fn(|_| CachePadded::new(AtomicU32::new(0))),
-            active_phase: AtomicU8::new(BuildPhase::Idle as u8),
+            active_phase: AtomicU8::new(BuildPhase::Idle.byte()),
             active_workers: AtomicU32::new(0),
             active_since_ns: AtomicU64::new(0),
             active_span: CachePadded::new(Lock::new("build.telemetry.active_span", SpanLabel::EMPTY)),
             stall_best_ns: CachePadded::new(AtomicU64::new(0)),
-            stall_best_phase: AtomicU8::new(BuildPhase::Idle as u8),
+            stall_best_phase: AtomicU8::new(BuildPhase::Idle.byte()),
             stall_best_span: CachePadded::new(Lock::new("build.telemetry.stall_span", SpanLabel::EMPTY)),
         }
     }
@@ -324,7 +336,7 @@ impl BuildTelemetry {
         self.active_workers.store(workers, Ordering::Relaxed);
         self.record_phase_workers(phase, workers);
         *self.active_span.lock() = SpanLabel::of(span);
-        self.active_phase.store(phase as u8, Ordering::Release);
+        self.active_phase.store(phase.byte(), Ordering::Release);
     }
 
     fn maybe_record_1c_stall(&self, phase: BuildPhase, span: SpanLabel, duration_ns: u64) {
@@ -340,7 +352,7 @@ impl BuildTelemetry {
                 Ordering::Relaxed,
             ) {
                 Ok(_) => {
-                    self.stall_best_phase.store(phase as u8, Ordering::Relaxed);
+                    self.stall_best_phase.store(phase.byte(), Ordering::Relaxed);
                     *self.stall_best_span.lock() = span;
                     return;
                 }

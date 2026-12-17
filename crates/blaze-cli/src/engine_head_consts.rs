@@ -16,6 +16,7 @@
 //! it consumed. A member file publishes those tokens under the item's stable chain. A macro
 //! or block module publishes its generated text under the expansion that contains the item.
 
+use blaze_ladder::Covariant;
 use blaze_drive::key::crate_scope_name;
 use blaze_engine::CellId;
 use blaze_id::ItemKey as LibKey;
@@ -160,7 +161,7 @@ pub(crate) fn lang_index<'n>(tables: Tables<'_, 'n>, reads: &dyn ReadSink, lang:
 /// the evaluator made until then (a superset of its own: never a read missed, rule 21). At
 /// most [`MOST_READS`] reads (rule 18); past it, [`EvalSink::reads`] refuses.
 pub(crate) struct EvalSink<'a> {
-    reads: core::cell::RefCell<blaze_own::Vec<TableRead, Alloc<'a>>>,
+    reads: core::cell::RefCell<Covariant<'a, blaze_own::cap::Vec<TableRead>>>,
     full: core::cell::Cell<bool>,
     /// The binding reads' cell keys, each derived once (front2 recorder.rs `ReadSink::binding`).
     binding_keys: core::cell::RefCell<blaze_scope::cell_key::BindingKeys<'a>>,
@@ -168,7 +169,7 @@ pub(crate) struct EvalSink<'a> {
 
 impl<'a> EvalSink<'a> {
     pub(crate) fn new(alloc: Alloc<'a>) -> EvalSink<'a> {
-        EvalSink { reads: core::cell::RefCell::new(blaze_own::Vec::new_in(alloc)), full: core::cell::Cell::new(false), binding_keys: core::cell::RefCell::new(blaze_scope::cell_key::BindingKeys::new_in(alloc)) }
+        EvalSink { reads: core::cell::RefCell::new(Covariant::new(blaze_own::cap::Vec::new(), alloc)), full: core::cell::Cell::new(false), binding_keys: core::cell::RefCell::new(blaze_scope::cell_key::BindingKeys::new_in(alloc)) }
     }
 
     /// How many reads it holds.
@@ -199,7 +200,8 @@ impl ReadSink for EvalSink<'_> {
             self.full.set(true);
             return;
         }
-        reads.push(read);
+        let owner = reads.get().1;
+        with alloc = owner { reads.push(read); }
     }
 
     fn binding(&self, module: LibKey, ns: blaze_surface::Namespace, name: &str) {

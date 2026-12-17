@@ -25,6 +25,7 @@ use blaze_ladder::code_records::CodeKey;
 use blaze_ids::ContentId;
 
 use core::fmt;
+use crate::guarded::Scratch;
 use core::time::Duration;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -246,7 +247,7 @@ impl<'a> SnapshotPack<'a> {
     ) -> Result<(ContentId, blaze_surface::FileItemsView<'a>), blaze_scope::items_record::ItemsRecordError> {
         use blaze_scope::items_record::{ItemsRecordError, OpenRefusal};
         let (found, payload) = crate::front_load::pack_payload(self.bytes, self.key, file, digest)?;
-        let range = (payload.as_ptr() as usize, payload.len());
+        let range = (payload.as_ptr().addr(), payload.len());
         let shard = &self.owner.pack_checks[(range.0 >> 4) % self.owner.pack_checks.len()];
         let existing = shard.read().get(&range).map(Share::share);
         let check = existing.unwrap_or_else(|| {
@@ -920,7 +921,9 @@ impl From<blaze_tool_rt::auth::AuthError> for CliError {
             AuthError::Endpoint(error) => remote_cas_client::to_cli_error(&error),
             error => {
                 let mut message = blaze_own::fixed::FixedString::new();
-                let _ = write!(&mut message, "{error}");
+                if write!(&mut message, "{error}").is_err() {
+                    return Self::Text { what: "Code DB authentication failed and its diagnostic exceeded 256 bytes" };
+                }
                 Self::RemoteCas(message)
             }
         }
@@ -1204,10 +1207,10 @@ pub struct CommandStore<'m, 'r, D: Driver, S: Sharing = ToolchainCrates> {
     sharing: S,
     /// The toolchain's crates by their `CrateScope` subjects, sorted ([`Store::toolchain_crates`]):
     /// their records go under the toolchain's root ([`CommandStore::keep_toolchain`]).
-    toolchain: std::vec::Vec<ContentId, Global>,
+    toolchain: Scratch<'static, ContentId>,
     /// The records of the toolchain alone this command read or put ([`Store::keep_with_toolchain`]),
     /// in the store's allocator: named by the toolchain's root at the answer's save.
-    toolchain_records: std::vec::Vec<Key, StoreAlloc>,
+    toolchain_records: Scratch<'static, Key>,
     remote: Option<Remote<'r>>,
     remote_cas: Option<remote_cas_client::RemoteCasRef<'r>>,
     mapped_all: bool,
@@ -1243,7 +1246,17 @@ impl<'m, 'r, D: Driver> CommandStore<'m, 'r, D, ToolchainCrates> {
             err.line(cx, format_args!("blaze: the store under the home's .blaze/{} names {named} segments, past {most}: its compaction is behind", plain_place::STORE_DIR))?;
         }
         // A trusted builder's blaze writes the public class `PUBLIC` whoever calls ([`TRUSTED_BUILDER`]).
-        Ok(CommandStore { place: PlainPlace::new(lent, public_writer || TRUSTED_BUILDER), sharing: ToolchainCrates::new(), toolchain: std::vec::Vec::new_in(Global), toolchain_records: std::vec::Vec::new_in(*lent.alloc()), remote, remote_cas: None, mapped_all: false, open_ns })
+        let store_alloc = *lent.alloc();
+        Ok(CommandStore {
+            place: PlainPlace::new(lent, public_writer || TRUSTED_BUILDER),
+            sharing: ToolchainCrates::new(),
+            toolchain: with alloc = store_alloc { Scratch::new() },
+            toolchain_records: with alloc = store_alloc { Scratch::new() },
+            remote,
+            remote_cas: None,
+            mapped_all: false,
+            open_ns,
+        })
     }
 }
 
@@ -1506,8 +1519,8 @@ pub(crate) fn after_answer_printed_with(
                 after.segments_written,
                 after.sealed,
                 after.compaction_slices,
-                commit_ns as f64 / 1e6,
-                ns(clock).saturating_sub(answered) as f64 / 1e6,
+                crate::metric(commit_ns) / 1e6,
+                crate::metric(ns(clock).saturating_sub(answered)) / 1e6,
             ),
         )?;
         // The cleanup the commit named (store/roots.rs `CleanupLine`), whole.
@@ -1557,11 +1570,12 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
             Err(PlaceError::Lent(lent @ blaze_cas::plain::LentError::TwoValues { .. })) => {
                 let held = self.place.get(key)?;
                 // A refusal alone joins the parts, to name the first differing byte.
-                let mut bytes = Vec::new_in(*self.place.lent().alloc());
+                let alloc = *self.place.lent().alloc();
+                let mut bytes = with alloc = alloc { Scratch::new() };
                 for part in parts {
-                    bytes.extend_from_slice(part);
+                    with alloc = alloc { bytes.extend_from_slice(part); }
                 }
-                let clash = Clash::of(held.map(|held| held.bytes), &bytes);
+                let clash = Clash::of(held.map(|held| held.bytes), bytes.as_slice());
                 Err(CliError::Store(StoreFailure::TwoValues { key, lent, clash }))
             }
             Err(error) => Err(error.into()),
@@ -1720,23 +1734,23 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
         }
         let _cx = cx.span("store: batched remote prefetch");
         let alloc = *self.place.lent().alloc();
-        let mut missing: std::vec::Vec<ContentId, StoreAlloc> = std::vec::Vec::with_capacity_in(keys.len(), alloc);
+        let mut missing = with alloc = alloc { Scratch::with_capacity(keys.len()) };
         for &key in keys {
             if !self.place.contains(key)? {
-                missing.push(key.0);
+                with alloc = alloc { missing.push(key.0); }
             }
         }
         if missing.is_empty() {
             return Ok(0);
         }
-        missing.sort_unstable();
+        missing.as_mut_slice().sort_unstable();
         missing.dedup();
 
-        let chunk_cap = usize::try_from(Limits::PUBLISHED.keys_most).unwrap_or(4096).max(1);
+        let chunk_cap = bstd::int::idx(Limits::PUBLISHED.keys_most).max(1);
         let mut fetched_total: u32 = 0;
 
         if self.remote.is_some() {
-            for chunk in missing.chunks(chunk_cap) {
+            for chunk in missing.as_slice().chunks(chunk_cap) {
                 let Some(remote) = &mut self.remote else { break };
                 let began = remote.now_ns();
                 let clock = remote.clock.clone();
@@ -1776,10 +1790,10 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
             }
         }
         if let Some(remote_cas) = self.remote_cas {
-            let mut cas_keys: std::vec::Vec<[u8; 32], StoreAlloc> = std::vec::Vec::with_capacity_in(missing.len(), alloc);
-            for &id in missing.iter() {
+            let mut cas_keys = with alloc = alloc { Scratch::with_capacity(missing.len()) };
+            for &id in missing.as_slice().iter() {
                 if !self.place.contains(Key(id))? {
-                    cas_keys.push(id.0);
+                    with alloc = alloc { cas_keys.push(id.0); }
                 }
             }
             if !cas_keys.is_empty() {
@@ -1823,22 +1837,22 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
     /// command that answers with them.
     pub fn keep_toolchain(&mut self, toolchain: blaze_toolchain::ToolchainId, records: &[Key]) -> Result<(), CliError> {
         let alloc = *self.place.lent().alloc();
-        let mut made = std::vec::Vec::with_capacity_in(records.len() + self.toolchain_records.len(), alloc);
-        made.extend(records.iter().map(|key| blaze_cas::Key(key.0)));
+        let mut made = with alloc = alloc { Scratch::with_capacity(records.len() + self.toolchain_records.len()) };
+        with alloc = alloc { made.extend_from_iter(records.iter().map(|key| blaze_cas::Key(key.0))); }
         // The records of the toolchain alone this command read or put (`keep_with_toolchain`):
         // sorted and once each, so an equal set is an equal index (rule 25).
-        let mut alone = std::vec::Vec::with_capacity_in(self.toolchain_records.len(), alloc);
-        alone.extend(self.toolchain_records.iter().map(|key| blaze_cas::Key(key.0)));
-        alone.sort_unstable();
+        let mut alone = with alloc = alloc { Scratch::with_capacity(self.toolchain_records.len()) };
+        with alloc = alloc { alone.extend_from_iter(self.toolchain_records.as_slice().iter().map(|key| blaze_cas::Key(key.0))); }
+        alone.as_mut_slice().sort_unstable();
         alone.dedup();
-        made.extend(alone);
-        let mut beside = std::vec::Vec::new_in(alloc);
+        with alloc = alloc { made.extend_from_slice(alone.as_slice()); }
+        let mut beside = with alloc = alloc { Scratch::new() };
         for record in records {
             if let Some(index) = self.place.beside(*record)? {
-                beside.push(index);
+                with alloc = alloc { beside.push(index); }
             }
         }
-        roots::keep_toolchain(self.place.lent(), toolchain, &made, &beside).map_err(|why| CliError::Store(StoreFailure::Root(why)))?;
+        roots::keep_toolchain(self.place.lent(), toolchain, made.as_slice(), beside.as_slice()).map_err(|why| CliError::Store(StoreFailure::Root(why)))?;
         Ok(())
     }
 
@@ -1892,7 +1906,7 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
     /// Whether `name` is a toolchain crate's record ([`Store::toolchain_crates`]): a
     /// `CrateScope`, `ImplBucket`, or closed `Signature` name of one of its subjects.
     pub fn is_toolchain(&self, name: Name) -> bool {
-        matches!(name.kind, Kind::CrateScope | Kind::ImplBucket | Kind::Signature) && self.toolchain.binary_search(&name.subject).is_ok()
+        matches!(name.kind, Kind::CrateScope | Kind::ImplBucket | Kind::Signature) && self.toolchain.as_slice().binary_search(&name.subject).is_ok()
     }
 }
 
@@ -1919,16 +1933,18 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
     }
 
     fn toolchain_crates(&mut self, subjects: &[ContentId]) {
-        self.toolchain.extend_from_slice(subjects);
-        self.toolchain.sort_unstable();
+        let alloc = *self.place.lent().alloc();
+        with alloc = alloc { self.toolchain.extend_from_slice(subjects); }
+        self.toolchain.as_mut_slice().sort_unstable();
         self.toolchain.dedup();
     }
 
     fn keep_with_toolchain(&mut self, key: Key) -> Result<(), CliError> {
         // keep_toolchain sorts and deduplicates the batch once at publication.
         let had = self.toolchain_records.len();
-        self.toolchain_records.try_reserve(1).map_err(|_| CliError::EngineCheck(crate::engine_check::EngineCheckError::Grow { what: "the store's records of the toolchain alone", had }))?;
-        self.toolchain_records.push(key);
+        let alloc = *self.place.lent().alloc();
+        with alloc = alloc { self.toolchain_records.try_reserve(1) }.map_err(|_| CliError::EngineCheck(crate::engine_check::EngineCheckError::Grow { what: "the store's records of the toolchain alone", had }))?;
+        with alloc = alloc { self.toolchain_records.push(key); }
         Ok(())
     }
 
@@ -2009,10 +2025,10 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
             return Ok(());
         }
         let par = CxPar::new(cx);
-        let mut batch: blaze_own::Vec<(blaze_cas::Key, blaze_keyed::kind::Tag, &[u8], u32), _> =
-            blaze_own::Vec::with_capacity_in(items.len(), *self.place.lent().alloc());
+        let alloc = *self.place.lent().alloc();
+        let mut batch = with alloc = alloc { Scratch::with_capacity(items.len()) };
         for &(key, tag, bytes, crc) in items {
-            batch.push((blaze_cas::Key(key.0), tag, bytes, crc));
+            with alloc = alloc { batch.push((blaze_cas::Key(key.0), tag, bytes, crc)); }
         }
         match PlainPlace::put_local_batch_with_crc_par(self.place.lent(), batch.as_slice(), &par) {
             Ok(_) => {
@@ -2100,7 +2116,7 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
                     r.bytes_used,
                     remote.kept,
                     remote.kept_bytes,
-                    remote.spent_ns as f64 / 1e6,
+                    crate::metric(remote.spent_ns) / 1e6,
                 ),
             )?;
         }
@@ -2203,7 +2219,10 @@ impl NamedOrigin {
             OriginAt::Folder(folder) => fetch(&mut reader, &mut FolderOrigin { cx, folder }, &mut now, &[key], alloc),
             OriginAt::Http(at) => fetch(&mut reader, &mut HttpOrigin::new(cx, at, clock), &mut now, &[key], alloc),
         }
-        .map_err(|_| "fleet cache batch failed")?;
+        .map_err(|error| match error {
+            BatchError::Busy => "fleet cache batch begun while another was in flight",
+            BatchError::TooManyKeys { .. } => "fleet cache batch exceeds the reader key limit",
+        })?;
         match reader.answer(0) {
             Answer::Found { tag, .. } => {
                 let bytes = reader.found(0).ok_or("fleet cache response lost its verified bytes")?;
@@ -2487,7 +2506,7 @@ impl HttpOrigin<'_> {
             url_buf.try_extend_from_slice(part).map_err(|_| OriginError::Unreadable)?;
         }
         let text = core::str::from_utf8(url_buf.as_slice()).map_err(|_| OriginError::Unreadable)?;
-        let len_u64 = u64::try_from(len).map_err(|_| OriginError::Unreadable)?;
+        let len_u64 = bstd::int::Cast::<usize, u64>::widen(len);
         let last = at.checked_add(len_u64.saturating_sub(1)).ok_or(OriginError::Unreadable)?;
         Ok(blaze_http::Request {
             method: blaze_http::Method::Get,
@@ -2657,7 +2676,9 @@ impl HttpOrigin<'_> {
         }
         let text = core::str::from_utf8(&self.url).map_err(|_| OriginError::Unreadable)?;
         let url = Url::parse(text).map_err(|_| OriginError::Unreadable)?;
-        let range = Range { first: at, last: Some(at + into.len() as u64 - 1) };
+        let offset = bstd::int::Cast::<usize, u64>::widen(into.len() - 1);
+        let last = at.checked_add(offset).ok_or(OriginError::Unreadable)?;
+        let range = Range { first: at, last: Some(last) };
         let request = Request { range: Some(range), ..Request::get(&url) };
         let cx = self.cx.until(Deadline::at(Duration::from_nanos(deadline_ns)));
         let mut body = cx.bytes();

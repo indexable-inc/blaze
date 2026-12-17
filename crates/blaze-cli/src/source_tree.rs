@@ -91,7 +91,7 @@ const VERIFIED_ROW: usize = 2 + 1 + 32 + 32 + 8;
 pub(crate) fn file_contribution(path: &str, bytes: &[u8], rust: bool) -> Digest {
     let mut hash = blaze_blake3::Hasher::new_derive_key(CONTRIBUTION_DOMAIN);
     hash.update(&[u8::from(rust)]);
-    hash.update(&(path.len() as u64).to_le_bytes());
+    hash.update(&(bstd::int::Cast::<usize, u64>::widen(path.len())).to_le_bytes());
     hash.update(path.as_bytes());
     hash.update(bytes);
     hash.finalize()
@@ -339,7 +339,7 @@ impl WorkspaceOverlay {
             );
             self.stats.overlay_delta_hits += 1;
             self.stats.drained_files += 1;
-            self.stats.drained_items += items.len() as u64;
+            self.stats.drained_items += bstd::int::Cast::<usize, u64>::widen(items.len());
             rows.push(DeltaRow {
                 #[cfg(test)]
                 path,
@@ -467,7 +467,7 @@ fn expand_pack_links(
     let mut aliases = BTreeMap::new();
     while let Some((alias, target)) = pending.pop() {
         if let Some(bytes) = files.get(&target) {
-            remaining = remaining.checked_sub(bytes.len() as u64)
+            remaining = remaining.checked_sub(bstd::int::Cast::<usize, u64>::widen(bytes.len()))
                 .ok_or_else(|| format!("Git working tree exceeds byte limit at {alias}"))?;
             if executables.contains(&target) {
                 executables.insert(alias.clone());
@@ -486,7 +486,7 @@ fn expand_pack_links(
             let path = join_rel(&alias, suffix);
             if path.len() > usize::from(limits.most_path)
                 || path.matches('/').count() > usize::from(limits.most_depth)
-                || files.len() + aliases.len() + pending.len() >= limits.most_files as usize
+                || files.len() + aliases.len() + pending.len() >= bstd::int::idx(limits.most_files)
             {
                 return Err(format!("Git symlink expansion exceeds tree limits at {alias}"));
             }
@@ -665,9 +665,9 @@ impl SourceTree {
         let (body, checksum) = bytes.split_at(bytes.len().checked_sub(32)?);
         let limits = blaze_git_fetch::TreeLimits::SHIPPED;
         let pack = blaze_git_fetch::PackLimits::SHIPPED;
-        let max_body = VERIFIED_HEADER as u64 + pack.most_total
-            + u64::from(limits.most_files) * (VERIFIED_ROW as u64 + u64::from(limits.most_path));
-        if body.len() < VERIFIED_HEADER || body.len() as u64 > max_body {
+        let max_body = bstd::int::Cast::<usize, u64>::widen(VERIFIED_HEADER) + pack.most_total
+            + u64::from(limits.most_files) * (bstd::int::Cast::<usize, u64>::widen(VERIFIED_ROW) + u64::from(limits.most_path));
+        if body.len() < VERIFIED_HEADER || bstd::int::Cast::<usize, u64>::widen(body.len()) > max_body {
             return None;
         }
         let mut rows = body.strip_prefix(VERIFIED_TREE)?
@@ -686,7 +686,7 @@ impl SourceTree {
         while !rows.is_empty() {
             let len = u16::from_le_bytes(take(&mut rows, 2)?.try_into().ok()?);
             let path = core::str::from_utf8(take(&mut rows, usize::from(len))?).ok()?;
-            if len > limits.most_path || files.len() >= limits.most_files as usize
+            if len > limits.most_path || files.len() >= bstd::int::idx(limits.most_files)
                 || files.last_key_value().map_or(false, |(prev, _)| prev.as_str() >= path)
                 || path.matches('/').count() > usize::from(limits.most_depth)
                 || path.contains(['\\', '\0'])
@@ -779,7 +779,7 @@ impl SourceTree {
                 let bytes = guard.overlay.lookup(&rel).ok_or_else(|| CliError::Changed { paths: rel.clone() })?;
                 if let Some(i) = existing {
                     buf.clear();
-                    if entries.len_of(i) != bytes.len() as u64
+                    if entries.len_of(i) != bstd::int::Cast::<usize, u64>::widen(bytes.len())
                         || root.read_all_confined(cx, &path, &mut buf)? != bytes.len()
                         || buf.as_slice() != bytes
                     {
@@ -950,7 +950,7 @@ impl SourceTree {
         // A local tree answers only files supplied explicitly by a caller.
         match self.lookup_visible_file(&guard, norm) {
             Lookup::Hit(Some((bytes, meta))) => Lookup::Hit(Some(virtual_file_meta(
-                bytes.len() as u64,
+                bstd::int::Cast::<usize, u64>::widen(bytes.len()),
                 &meta.content_id,
                 meta.stamp,
             ))),
@@ -1157,7 +1157,7 @@ impl SourceTree {
                             let id = crate::units::root_marks_gate_id(bytes);
                             Lookup::Hit((
                                 post_graph | root_marks,
-                                Some(meta.stamp.unwrap_or_else(|| virtual_stamp(bytes.len() as u64, &meta.content_id))),
+                                Some(meta.stamp.unwrap_or_else(|| virtual_stamp(bstd::int::Cast::<usize, u64>::widen(bytes.len()), &meta.content_id))),
                                 id,
                             ))
                         }
@@ -1186,7 +1186,7 @@ impl SourceTree {
                         .map(|(name, is_dir)| (name.as_str(), *is_dir));
                     let (flags, id) = sweep::listing_id(Some(filtered));
                     let stamp = if flags & sweep::ABSENT == 0 {
-                        Some(virtual_stamp(entries.len() as u64, &id))
+                        Some(virtual_stamp(bstd::int::Cast::<usize, u64>::widen(entries.len()), &id))
                     } else {
                         None
                     };
@@ -1208,7 +1208,7 @@ impl SourceTree {
             Lookup::Hit(Some((bytes, meta))) => {
                 let stamp = meta
                     .stamp
-                    .or_else(|| Some(virtual_stamp(bytes.len() as u64, &meta.content_id)));
+                    .or_else(|| Some(virtual_stamp(bstd::int::Cast::<usize, u64>::widen(bytes.len()), &meta.content_id)));
                 Lookup::Hit(Some((stamp, meta.content_id)))
             }
             Lookup::Hit(None) => Lookup::Hit(None),

@@ -507,9 +507,9 @@ fn framed<A: Allocator>(out: &mut Vec<u8, A>, body: impl FnOnce(&mut Vec<u8, A>)
     let len = out.len().checked_sub(start).ok_or(WireError::Field("frame writer shortened its output"))?;
     if len > MOST_FRAME {
         out.truncate(at);
-        return Err(WireError::Length(len as u64));
+        return Err(WireError::Length(bstd::int::Cast::<usize, u64>::widen(len)));
     }
-    let word = u32::try_from(len).map_err(|_| WireError::Length(len as u64))?;
+    let word = u32::try_from(len).map_err(|_| WireError::Length(bstd::int::Cast::<usize, u64>::widen(len)))?;
     out[at..start].copy_from_slice(&word.to_le_bytes());
     Ok(())
 }
@@ -639,7 +639,7 @@ pub(crate) fn encode_answer<'n, A: Allocator>(out: &mut Vec<u8, A>, answer: Answ
             cbor::uint(out, since.seq);
             cbor::uint(out, place.seq);
             cbor::bytes(out, journal.as_bytes());
-            cbor::array(out, names.len() as u64);
+            cbor::array(out, bstd::int::Cast::<usize, u64>::widen(names.len()));
             for name in names {
                 cbor::text(out, name);
             }

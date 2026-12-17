@@ -13,6 +13,7 @@ use blaze_ladder::run::special::run_roots;
 use blaze_own::{Alloc, Erased, SharedAlloc, String, ThinStr, Vec};
 use blaze_run::guarded::GuardedVec;
 use bstd::Cx;
+use bstd::int::Cast;
 use bstd::fs::Fs;
 use bstd::mem::Frame;
 use bstd::out::Out;
@@ -365,11 +366,11 @@ impl<'a> JitRootBudget<'a> {
         }
         // The profile pointer can move without changing the launcher slot.
         // Keep both it and the verified record target in this generation.
-        key.update(&(self.extra_keys.as_slice().len() as u64).to_le_bytes());
+        key.update(&Cast::<usize, u64>::widen(self.extra_keys.as_slice().len()).to_le_bytes());
         for record in self.extra_keys.as_slice() {
             key.id(&record.0);
         }
-        key.update(&(JIT_BUILD_PGO_WARMUP_BUDGET.max_frontier_steps as u64).to_le_bytes());
+        key.update(&Cast::<usize, u64>::widen(JIT_BUILD_PGO_WARMUP_BUDGET.max_frontier_steps).to_le_bytes());
         for candidate in candidates {
             key.update(&candidate.symbol);
         }
@@ -1346,7 +1347,7 @@ fn prepare_jit_launcher_geometry(
         LauncherPrefetchError::jit(format_args!("reading `{}` failed: {why}", launcher_path.as_str()), frame, shared)
     })?;
     let launcher_digest = crate::launcher_stub::template_digest(bytes.as_slice());
-    let size = bytes.len() as u64;
+    let size = Cast::<usize, u64>::widen(bytes.len());
     let geom = if let Some(hit) = crate::launcher_stub::read_geometry_sidecar(sidecar_path.as_str())
         .filter(|g| g.matches(&launcher_digest, bytes.as_slice()))
     {
@@ -1989,7 +1990,7 @@ pub(super) fn build_jit_program<'f>(
                         }
                         Ok(crate::launcher_stub::ClonePatchOutcome::NeedsFullWrite) => {
                             write_executable(cx, fs, output_path, launcher_bytes.as_slice(), heap)?;
-                            (launcher_bytes.len() as u64, false)
+                            (Cast::<usize, u64>::widen(launcher_bytes.len()), false)
                         }
                         Err(why) => {
                             return Err(box_err(
@@ -2001,7 +2002,7 @@ pub(super) fn build_jit_program<'f>(
                         }
                     }
                 } else {
-                    (launcher_bytes.len() as u64, true)
+                    (Cast::<usize, u64>::widen(launcher_bytes.len()), true)
                 }
             } else {
                 let blaze_exe = host.exe().map_err(|why| {
@@ -2066,7 +2067,7 @@ pub(super) fn build_jit_program<'f>(
                     )
                 })?;
                 write_executable(cx, fs, output_path, launcher_bytes.as_slice(), heap)?;
-                (launcher_bytes.len() as u64, false)
+                (Cast::<usize, u64>::widen(launcher_bytes.len()), false)
             }
         }
     };

@@ -44,6 +44,7 @@
 
 use core::time::Duration;
 
+use blaze_build_script::guarded::GuardedVec;
 use blaze_own::Vec;
 use bstd::clock::{Clock, Instant};
 use bstd::cx::Cx;
@@ -247,7 +248,7 @@ pub(crate) fn checkout_key(root: Option<&str>, _frame: &Frame) -> CheckoutKey {
 /// (the checkout unit's): else none is asked from (an ask from no place is refused `NoPlace`
 /// and issues one).
 fn paired_place(stored: Stored<'_>) -> Option<Place> {
-    let checkout = stored.units().any(|(at, name, _)| at == crate::journal_sweep::Where::Checkout as u8 && name.is_empty());
+    let checkout = stored.units().any(|(at, name, _)| at == crate::journal_sweep::Where::Checkout.byte() && name.is_empty());
     checkout.then(|| stored.helper_place()).flatten().and_then(|bytes| Place::decode(&bytes))
 }
 
@@ -670,8 +671,8 @@ pub(crate) fn read_frame<'b>(cx: &Cx, conn: &Conn, buf: &'b mut Bytes<'_>) -> Re
 /// both: the checkout's own entry (`""`) and blaze's cookie and socket folders, which each
 /// side writes for itself.
 pub(crate) struct Differ<'a, 'f> {
-    pub(crate) only_helper: Vec<&'a str, &'f Frame>,
-    pub(crate) only_replay: Vec<&'a str, &'f Frame>,
+    pub(crate) only_helper: GuardedVec<'f, &'a str>,
+    pub(crate) only_replay: GuardedVec<'f, &'a str>,
 }
 
 /// Names of blaze's own traffic, compared by neither side: the replay's and the helper's cookies
@@ -706,18 +707,19 @@ pub(crate) fn differ_planted<'a, 'f>(helper: &[&'a str], replay: impl Iterator<I
         DifferPlant::None => covered(sorted, path),
         DifferPlant::NamesOnly => sorted.binary_search(&path).is_ok(),
     };
-    let mut theirs: Vec<&'a str, &'f Frame> = Vec::new_in(frame);
-    theirs.extend(helper.iter().copied().filter(|name| compared(name)));
+    let scratch = blaze_own::Alloc::of(frame);
+    let mut theirs = GuardedVec::new_in(scratch);
+    theirs.extend_from_iter(helper.iter().copied().filter(|name| compared(name)));
     theirs.sort_unstable();
     theirs.dedup();
-    let mut ours: Vec<&'a str, &'f Frame> = Vec::new_in(frame);
-    ours.extend(replay.filter(|name| compared(name)));
+    let mut ours = GuardedVec::new_in(scratch);
+    ours.extend_from_iter(replay.filter(|name| compared(name)));
     ours.sort_unstable();
     ours.dedup();
-    let mut only_helper = Vec::new_in(frame);
-    only_helper.extend(theirs.iter().copied().filter(|name| !is_covered(&ours, name)));
-    let mut only_replay = Vec::new_in(frame);
-    only_replay.extend(ours.iter().copied().filter(|name| !is_covered(&theirs, name)));
+    let mut only_helper = GuardedVec::new_in(scratch);
+    only_helper.extend_from_iter(theirs.iter().copied().filter(|name| !is_covered(&ours, name)));
+    let mut only_replay = GuardedVec::new_in(scratch);
+    only_replay.extend_from_iter(ours.iter().copied().filter(|name| !is_covered(&theirs, name)));
     Differ { only_helper, only_replay }
 }
 

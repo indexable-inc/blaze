@@ -461,7 +461,7 @@ impl LauncherGeometry {
         if reserved != 0 {
             return None;
         }
-        let slot_end = slot_off.checked_add(STUB_SLOT_SIZE as u64)?;
+        let slot_end = slot_off.checked_add(bstd::int::Cast::<usize, u64>::widen(STUB_SLOT_SIZE))?;
         if slot_end > size {
             return None;
         }
@@ -494,7 +494,7 @@ impl LauncherGeometry {
         #[cfg(target_os = "macos")]
         {
             self.page_hashes_off != 0
-                && self.codesig_off >= self.slot_off.saturating_add(STUB_SLOT_SIZE as u64)
+                && self.codesig_off >= self.slot_off.saturating_add(bstd::int::Cast::<usize, u64>::widen(STUB_SLOT_SIZE))
                 && self.page_size.is_power_of_two()
                 && (1024..=65536).contains(&self.page_size)
         }
@@ -691,6 +691,34 @@ fn sidecar_temp<'a>(sidecar_path: &str, pid: u32) -> Guarded<'a, String> using a
     tmp
 }
 
+#[derive(Clone, Copy)]
+enum Ignore {
+    CleanupAfterFailure,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        "launcher-temp-cleanup: keep the staging failure when removing the failed temporary file also fails"
+    }
+}
+
+#[cfg(unix)]
+fn remove_staged(path: &str) -> Result<(), ReadFileError> {
+    use blaze_sys::posix::io::CWD;
+    use blaze_sys::posix::proc::{Unlink, unlink_at};
+    match with_cstr_path(path, |p| unlink_at(CWD, p, Unlink::File))? {
+        Ok(()) | Err(blaze_sys::Errno::NoEnt) => Ok(()),
+        Err(errno) => Err(ReadFileError::Os(errno)),
+    }
+}
+
+#[cfg(unix)]
+fn cleanup(path: &str) {
+    if let Err(error) = remove_staged(path) {
+        bstd::error::ignored(error, Ignore::CleanupAfterFailure);
+    }
+}
+
 /// Atomically writes a 128-byte [`LauncherGeometry`] sidecar via sibling temp + `rename_at`.
 #[cfg(unix)]
 pub(crate) fn write_geometry_sidecar(
@@ -700,20 +728,20 @@ pub(crate) fn write_geometry_sidecar(
     alloc: Alloc<'_>,
 ) -> Result<(), ReadFileError> {
     use blaze_sys::posix::io::{CWD, OpenFlags, openat};
-    use blaze_sys::posix::proc::{Unlink, rename_at, unlink_at};
+    use blaze_sys::posix::proc::rename_at;
 
     let path = with alloc = alloc { sidecar_temp(sidecar_path, pid) };
     let tmp = &path.0;
-    let _ = with_cstr_path(tmp.as_str(), |p| unlink_at(CWD, p, Unlink::File));
+    remove_staged(tmp.as_str())?;
     let flags = OpenFlags::WRITE
         .with(OpenFlags::CREATE)
-        .with(OpenFlags::TRUNCATE)
+        .with(OpenFlags::EXCLUSIVE)
         .with(OpenFlags::CLOSE_ON_EXEC);
     let fd = with_cstr_path(tmp.as_str(), |p| openat(CWD, p, flags, 0o644))?.map_err(ReadFileError::Os)?;
     let encoded = geom.encode();
     if let Err(errno) = pwrite_all(fd.fd(), &encoded, 0) {
         drop(fd);
-        let _ = with_cstr_path(tmp.as_str(), |p| unlink_at(CWD, p, Unlink::File));
+        cleanup(tmp.as_str());
         return Err(ReadFileError::Os(errno));
     }
     drop(fd);
@@ -722,11 +750,11 @@ pub(crate) fn write_geometry_sidecar(
     }) {
         Ok(Ok(Ok(()))) => Ok(()),
         Ok(Ok(Err(errno))) => {
-            let _ = with_cstr_path(tmp.as_str(), |p| unlink_at(CWD, p, Unlink::File));
+            cleanup(tmp.as_str());
             Err(ReadFileError::Os(errno))
         }
         Ok(Err(err)) | Err(err) => {
-            let _ = with_cstr_path(tmp.as_str(), |p| unlink_at(CWD, p, Unlink::File));
+            cleanup(tmp.as_str());
             Err(err)
         }
     }
@@ -747,7 +775,9 @@ pub(crate) fn write_geometry_sidecar(
     let encoded = geom.encode();
     std::fs::write(tmp.as_str(), encoded).map_err(|_| ReadFileError::Os(blaze_sys::Errno::Io))?;
     if std::fs::rename(tmp.as_str(), sidecar_path).is_err() {
-        let _ = std::fs::remove_file(tmp.as_str());
+        if let Err(error) = std::fs::remove_file(tmp.as_str()) {
+            bstd::error::ignored(error, Ignore::CleanupAfterFailure);
+        }
         return Err(ReadFileError::Os(blaze_sys::Errno::Io));
     }
     Ok(())
@@ -850,10 +880,10 @@ fn write_macho_delta(
     if !page.is_power_of_two() || !(1024..=65536).contains(&page) {
         return Err(ClonePatchError::Slot("invalid Mach-O hash page size"));
     }
-    let end = geom.slot_off.checked_add(STUB_SLOT_SIZE as u64)
+    let end = geom.slot_off.checked_add(bstd::int::Cast::<usize, u64>::widen(STUB_SLOT_SIZE))
         .ok_or(ClonePatchError::Slot("slot end overflow"))?;
     let hash_offset = |index: u64| {
-        index.checked_mul(blaze_export::sign::HASH as u64)
+        index.checked_mul(bstd::int::Cast::<usize, u64>::widen(blaze_export::sign::HASH))
             .and_then(|delta| geom.page_hashes_off.checked_add(delta))
             .and_then(|off| usize::try_from(off).ok())
             .ok_or(ClonePatchError::Slot("hash table offset overflow"))
@@ -890,7 +920,7 @@ pub(crate) fn clone_and_patch_launcher(
 ) -> Result<ClonePatchOutcome, ClonePatchError> {
     use blaze_sys::Errno;
     use blaze_sys::posix::io::{CWD, OpenFlags, openat};
-    use blaze_sys::posix::proc::{Unlink, change_mode, rename_at, unlink_at};
+    use blaze_sys::posix::proc::{change_mode, rename_at};
 
     if !geom.supports_fast_resign() {
         return Ok(ClonePatchOutcome::NeedsFullWrite);
@@ -911,16 +941,11 @@ pub(crate) fn clone_and_patch_launcher(
     let tmp = &path.0;
 
     // Clear any stale temp file from a crashed prior run (ignore only ENOENT).
-    match with_cstr_path(tmp.as_str(), |p| unlink_at(CWD, p, Unlink::File))
-        .map_err(|_| ClonePatchError::InvalidPath)?
-    {
-        Ok(()) | Err(Errno::NoEnt) => {}
-        Err(errno) => return Err(ClonePatchError::Clone(errno)),
-    }
-
-    let cleanup = |tmp_path: &str| {
-        let _ = with_cstr_path(tmp_path, |p| unlink_at(CWD, p, Unlink::File));
-    };
+    let clear_staged = || remove_staged(tmp.as_str()).map_err(|error| match error {
+        ReadFileError::InvalidPath => ClonePatchError::InvalidPath,
+        ReadFileError::Os(errno) => ClonePatchError::Clone(errno),
+    });
+    clear_staged()?;
 
     #[cfg(target_os = "macos")]
     let cloned = {
@@ -978,7 +1003,7 @@ pub(crate) fn clone_and_patch_launcher(
                 Err(errno) if ficlone_errno_falls_back_to_copy(errno) => {
                     drop(dst);
                     drop(src);
-                    cleanup(tmp.as_str());
+                    clear_staged()?;
                     copy_file_streaming(launcher_path, tmp.as_str())?;
                     false
                 }

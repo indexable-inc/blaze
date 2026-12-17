@@ -361,12 +361,12 @@ impl<'r> Current<'_, 'r> {
     }
 
     fn path_of(&self, test: TestId) -> Result<&'r str, LoopError> {
-        self.asked.get(self.row_of(test)? as usize).map(|row| row.path).ok_or(LoopError::UnknownTest { test })
+        self.asked.get(bstd::int::idx(self.row_of(test)?)).map(|row| row.path).ok_or(LoopError::UnknownTest { test })
     }
 
     fn owner(&self, test: TestId) -> Result<SuiteId, LoopError> {
         match self.owners {
-            Some(owners) => owners.get(self.row_of(test)? as usize).copied().ok_or(LoopError::UnknownTest { test }),
+            Some(owners) => owners.get(bstd::int::idx(self.row_of(test)?)).copied().ok_or(LoopError::UnknownTest { test }),
             None => Ok(self.suite),
         }
     }
@@ -522,8 +522,7 @@ pub(crate) struct TestLoop<'a, 'r> {
     listed: (u32, u32),
     checked: Option<u32>,
     /// The plan's effects of one call, translated at once.
-    // Plan's output parameter requires a managed vector. Reuse it across steps.
-    scratch: blaze_own::Vec<plan::Effect, Alloc<'a>>,
+    scratch: GuardedVec<'a, plan::Effect>,
     pub(crate) plant: Plant,
 }
 
@@ -549,7 +548,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
             fail_fast_skipped: 0,
             listed: (0, 0),
             checked: None,
-            scratch: blaze_own::Vec::new_in(alloc),
+            scratch: GuardedVec::new_in(alloc),
             plant: Plant::None,
         })
     }
@@ -598,7 +597,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         for pair in by_id.windows(2) {
             if pair[0].0 == pair[1].0 {
                 let (test, row) = pair[0];
-                let suite = *owners.get(row as usize).ok_or(LoopError::UnknownTest { test })?;
+                let suite = *owners.get(bstd::int::idx(row)).ok_or(LoopError::UnknownTest { test })?;
                 return Err(LoopError::TwoIds { suite, test });
             }
         }
@@ -838,8 +837,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
         // `old_key` to `now_key`; otherwise a later unfiltered run would falsely report
         // `Cached(Unchanged)` (rule 21).
         if !moved.is_empty() {
-            // Postings::tests_of writes directly into this managed buffer.
-            let mut named = blaze_own::Vec::new_in(alloc);
+            let mut named = GuardedVec::new_in(alloc);
             let mut unasked: Scratch<'_, TestId> = with alloc = alloc { Scratch::new() };
             for ask in moved {
                 named.clear();
@@ -928,7 +926,7 @@ impl<'a, 'r> TestLoop<'a, 'r> {
 
     /// Translates the plan's effects of one call. `ended` is the run whose end the plan judged.
     fn apply(&mut self, ended: Option<&TestEnded<'_>>, out: &mut Scratch<'a, Effect<'a>>) -> Result<(), LoopError> {
-        let mut effects = core::mem::replace(&mut self.scratch, blaze_own::Vec::new_in(self.alloc));
+        let mut effects = core::mem::replace(&mut self.scratch, GuardedVec::new_in(self.alloc));
         let mut result = Ok(());
         for effect in effects.iter() {
             result = self.one(*effect, ended, out);

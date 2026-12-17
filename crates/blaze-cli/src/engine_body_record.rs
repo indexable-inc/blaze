@@ -3,6 +3,8 @@
 //! The code pool opens cached dependency Stage A bodies in place from BZAIR01.
 //! The Bodies stage keeps the checked-body records used to prepare native instances.
 
+use bstd::int::Int;
+use crate::guarded::Scratch;
 use core::alloc::Allocator;
 use core::fmt;
 
@@ -53,7 +55,7 @@ pub(crate) fn body_ir_key(bytes: &[u8]) -> blaze_cas::Key {
     let mut h = blaze_ids::Hasher::new(BODY_IR_FORM);
     h.update(&typed_body::BZAIR_MAGIC)
         .update(&typed_body::BZAIR_VERSION.to_le_bytes())
-        .update(&(bytes.len() as u64).to_le_bytes())
+        .update(&bytes.len().widen_to::<u64>().to_le_bytes())
         .update(bytes);
     blaze_cas::Key(h.finish())
 }
@@ -163,7 +165,7 @@ const TYPED_FORM: &str = "blaze-cli engine typed body key 2";
 /// body's run facts ([`StoreTyped`]).
 pub(crate) fn typed_key(bytes: &[u8]) -> Key {
     let mut h = blaze_ids::Hasher::new(TYPED_FORM);
-    h.update(&(bytes.len() as u64).to_le_bytes()).update(bytes);
+    h.update(&bytes.len().widen_to::<u64>().to_le_bytes()).update(bytes);
     Key(h.finish())
 }
 
@@ -239,8 +241,8 @@ impl<'h> TypedFrom<'h> {
         StoreTyped {
             from: self,
             ids,
-            kept_program: blaze_own::Vec::new_in(self.alloc),
-            kept_toolchain: blaze_own::Vec::new_in(self.alloc),
+            kept_program: with alloc = self.alloc { Scratch::new() },
+            kept_toolchain: with alloc = self.alloc { Scratch::new() },
             persist_error: None,
         }
     }
@@ -460,8 +462,8 @@ impl SnapshotTyped<'_> {
 pub(crate) struct StoreTyped<'h> {
     from: TypedFrom<'h>,
     ids: crate::run_ids::ReadableRunIds<'h>,
-    kept_program: blaze_own::Vec<blaze_cas::Key, blaze_own::Alloc<'static>>,
-    kept_toolchain: blaze_own::Vec<blaze_cas::Key, blaze_own::Alloc<'static>>,
+    kept_program: Scratch<'static, blaze_cas::Key>,
+    kept_toolchain: Scratch<'static, blaze_cas::Key>,
     persist_error: Option<blaze_cas::plain::LentError>,
 }
 
@@ -589,10 +591,10 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
             },
             |dep_key, class| match class {
                 blaze_ladder::code_records::CodeClass::Program => {
-                    kept_program.push(blaze_cas::Key(dep_key.0));
+                    with alloc = self.from.alloc { kept_program.push(blaze_cas::Key(dep_key.0)); }
                 }
                 blaze_ladder::code_records::CodeClass::Toolchain if crate::store::TRUSTED_BUILDER => {
-                    kept_toolchain.push(blaze_cas::Key(dep_key.0));
+                    with alloc = self.from.alloc { kept_toolchain.push(blaze_cas::Key(dep_key.0)); }
                 }
                 blaze_ladder::code_records::CodeClass::Toolchain => {}
             },
@@ -617,8 +619,8 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
         match self.from.lent.tag_of(&cas_key) {
             Ok(Some(_)) => {
                 match class {
-                    CodeClass::Program => self.kept_program.push(cas_key),
-                    CodeClass::Toolchain if crate::store::TRUSTED_BUILDER => self.kept_toolchain.push(cas_key),
+                    CodeClass::Program => with alloc = self.from.alloc { self.kept_program.push(cas_key) },
+                    CodeClass::Toolchain if crate::store::TRUSTED_BUILDER => with alloc = self.from.alloc { self.kept_toolchain.push(cas_key) },
                     CodeClass::Toolchain => {}
                 }
                 return;
@@ -642,8 +644,8 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for StoreTyped<'_> {
         };
         match put_dep_typed_if_absent(self.from.lent, dep_key, class, encoded.as_slice()) {
             Ok(wrote) => match class {
-                CodeClass::Program => self.kept_program.push(cas_key),
-                CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => self.kept_toolchain.push(cas_key),
+                CodeClass::Program => with alloc = self.from.alloc { self.kept_program.push(cas_key) },
+                CodeClass::Toolchain if wrote || crate::store::TRUSTED_BUILDER => with alloc = self.from.alloc { self.kept_toolchain.push(cas_key) },
                 CodeClass::Toolchain => {}
             },
             Err(why) => self.keep_persist_error(why),

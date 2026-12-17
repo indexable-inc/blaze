@@ -104,7 +104,7 @@ impl Locality {
             return None;
         }
         Some(Self {
-            krate: (item.0 >> 64) as u64,
+            krate: bstd::int::Cast::<u128, u64>::truncate(item.0 >> 64),
             module: name.map_or(Module::File(outline.file_id), |row| Module::World(row.module_id)),
             source: positioned.then_some((outline.file_id, outline.span_start)),
             item: item.0,
@@ -113,7 +113,7 @@ impl Locality {
 
     fn source(item: ItemKey, path: &str, file: u32, place: u32) -> Self {
         Self {
-            krate: (item.0 >> 64) as u64,
+            krate: bstd::int::Cast::<u128, u64>::truncate(item.0 >> 64),
             module: path.rsplit_once("::").map_or(Module::File(file), |(m, _)| Module::Path(FixedState.hash_one(m))),
             source: Some((file, place)),
             item: item.0,
@@ -149,7 +149,7 @@ impl Locality {
         if let Some(location) = lookup(item) {
             return location;
         }
-        let krate = (item.0 >> 64) as u64;
+        let krate = bstd::int::Cast::<u128, u64>::truncate(item.0 >> 64);
         if job.enclosers.locals().contains(&item) {
             for &parent in job.enclosers.enclosers().iter().rev() {
                 if parent.0 >> 64 == item.0 >> 64 {
@@ -219,7 +219,7 @@ impl Worker<'_> {
 }
 
 fn wave_capacity(workers: u32) -> usize {
-    (workers as usize).saturating_mul(128).max(1024)
+    bstd::int::idx(workers).saturating_mul(128).max(1024)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -384,7 +384,7 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
 
     pub(crate) fn started(&mut self, worker: JitWorkerId) {
         if !self.cancelled {
-            let Some(slot) = self.workers.as_mut_slice().get_mut(worker.0 as usize) else {
+            let Some(slot) = self.workers.as_mut_slice().get_mut(bstd::int::idx(worker.0)) else {
                 return self.cancel();
             };
             slot.busy = true;
@@ -395,7 +395,7 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
         if self.cancelled {
             return;
         }
-        let Some(slot) = self.workers.as_mut_slice().get_mut(worker.0 as usize) else {
+        let Some(slot) = self.workers.as_mut_slice().get_mut(bstd::int::idx(worker.0)) else {
             return self.cancel();
         };
         slot.busy = false;
@@ -475,7 +475,7 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
     fn home(&self, location: Locality, workers: u32) -> JitWorkerId {
         let hash = FixedState.hash_one((location.krate, location.module));
         // Remainder is strictly below the u32 worker count.
-        JitWorkerId((hash % u64::from(workers.max(1))) as u32)
+        JitWorkerId(bstd::int::Cast::<u64, u32>::truncate(hash % u64::from(workers.max(1))))
     }
 
     // One coordinator owns all deques. No worker waits on a peer or holds
@@ -483,7 +483,7 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
     fn partition(&mut self, workers: u32, available: usize) {
         let alloc = self.items.1;
         with alloc = alloc {
-            while self.workers.len() < workers as usize {
+            while self.workers.len() < bstd::int::idx(workers) {
                 self.workers.push(Worker {
                     local: guard(VecDeque::new(), alloc),
                     active: Cluster::default(),
@@ -508,7 +508,7 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
             }
             let Some(rest) = rows.get(cluster.len..) else { return self.cancel() };
             rows = rest;
-            let Some(slot) = self.workers.as_mut_slice().get_mut(owner.0 as usize) else {
+            let Some(slot) = self.workers.as_mut_slice().get_mut(bstd::int::idx(owner.0)) else {
                 return self.cancel();
             };
             with alloc = alloc { slot.local.0.push_back(cluster); }
@@ -517,7 +517,7 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
     }
 
     fn next(&mut self, worker: JitWorkerId) -> Option<Key> {
-        let index = worker.0 as usize;
+        let index = bstd::int::idx(worker.0);
         loop {
             let local = self.workers.as_mut_slice().get_mut(index)?;
             if !local.has_tail() {
@@ -572,7 +572,7 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
                 if self.queued == 0 || sched.compile_idle_count() <= reserve {
                     return Ok(());
                 }
-                let Some(slot) = self.workers.as_slice().get(id as usize) else {
+                let Some(slot) = self.workers.as_slice().get(bstd::int::idx(id)) else {
                     self.cancel();
                     return Ok(());
                 };

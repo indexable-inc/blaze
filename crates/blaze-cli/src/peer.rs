@@ -50,6 +50,7 @@ use bstd::rng::Rng;
 use bstd::sync::CachePadded;
 
 use crate::CliError;
+use crate::guarded::Scratch;
 
 /// Maximum `.crate` archive size indexed/served (matches `blaze_fetch::Limits::REAL.crate_most`).
 const MAX_CRATE_BYTES: u64 = 256 << 20;
@@ -135,6 +136,9 @@ const CARGO_CACHE_IN_REGISTRY: &str = "cache";
 #[derive(Debug)]
 pub(crate) enum PeerError {
     Usage(&'static str),
+    Address { expected: &'static str, why: core::net::AddrParseError },
+    Number { expected: &'static str, why: core::num::ParseIntError },
+    Bind { option: &'static str, why: bstd::net::HostPortWhy },
     NoNet,
     NoCargoHome,
     CacheOpen(HomeError),
@@ -153,6 +157,9 @@ impl fmt::Display for PeerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PeerError::Usage(msg) => write!(f, "usage: blaze peer [--bind <ip>:0] [--udp-port 41729] [--idle-secs 1800] [--segments <dir>]: {msg}"),
+            PeerError::Address { expected, why } => write!(f, "blaze peer: {expected}: {why}"),
+            PeerError::Number { expected, why } => write!(f, "blaze peer: {expected}: {why}"),
+            PeerError::Bind { option, why } => write!(f, "blaze peer: {option} {}", why.says()),
             PeerError::NoNet => f.write_str("blaze peer: network capability is unavailable"),
             PeerError::NoCargoHome => f.write_str("blaze peer: neither CARGO_HOME nor HOME is set"),
             PeerError::CacheOpen(err) => write!(f, "blaze peer: could not open cargo registry cache: {err}"),
@@ -220,7 +227,9 @@ fn parse_args(args: &Args) -> Result<PeerConfig, PeerError> {
                 Some(v) => v,
                 None => next_val()?,
             };
-            let parsed: SocketAddr = raw.parse().map_err(|_| PeerError::Usage("--bind expects <ip>:<port> (e.g. 0.0.0.0:0 or 127.0.0.1:0)"))?;
+            let parsed: SocketAddr = raw.parse().map_err(|why| PeerError::Address {
+                expected: "--bind expects <ip>:<port> (e.g. 0.0.0.0:0 or 127.0.0.1:0)", why,
+            })?;
             bind_ip = parsed.ip();
             bind_port = parsed.port();
         } else if arg == "--udp-port" || arg.starts_with("--udp-port=") {
@@ -228,7 +237,9 @@ fn parse_args(args: &Args) -> Result<PeerConfig, PeerError> {
                 Some(v) => v,
                 None => next_val()?,
             };
-            let port = raw.parse::<u16>().map_err(|_| PeerError::Usage("--udp-port expects a port 1..=65535"))?;
+            let port = raw.parse::<u16>().map_err(|why| PeerError::Number {
+                expected: "--udp-port expects a port 1..=65535", why,
+            })?;
             if port == 0 {
                 return Err(PeerError::Usage("--udp-port must be 1..=65535"));
             }
@@ -238,14 +249,18 @@ fn parse_args(args: &Args) -> Result<PeerConfig, PeerError> {
                 Some(v) => v,
                 None => next_val()?,
             };
-            let ip: IpAddr = raw.parse().map_err(|_| PeerError::Usage("--udp-bind expects an IP address"))?;
+            let ip: IpAddr = raw.parse().map_err(|why| PeerError::Address {
+                expected: "--udp-bind expects an IP address", why,
+            })?;
             udp_ip = Some(ip);
         } else if arg == "--idle-secs" || arg.starts_with("--idle-secs=") {
             let raw = match arg.strip_prefix("--idle-secs=") {
                 Some(v) => v,
                 None => next_val()?,
             };
-            let secs = raw.parse::<u64>().map_err(|_| PeerError::Usage("--idle-secs expects a positive integer"))?;
+            let secs = raw.parse::<u64>().map_err(|why| PeerError::Number {
+                expected: "--idle-secs expects a positive integer", why,
+            })?;
             if secs == 0 {
                 return Err(PeerError::Usage("--idle-secs must be at least 1"));
             }
@@ -291,7 +306,7 @@ struct CrateEntry {
     len: u64,
 }
 
-type CrateIndex<'a> = OwnVec<([u8; 32], CrateEntry), &'a Frame>;
+type CrateIndex<'a> = Scratch<'a, ([u8; 32], CrateEntry)>;
 type CrateTable<'a> = &'a [([u8; 32], CrateEntry)];
 
 fn lookup_crate<'a>(table: CrateTable<'a>, digest: &[u8; 32]) -> Option<&'a CrateEntry> {
@@ -315,7 +330,7 @@ struct SegzEntry {
     kind: SegzKind,
 }
 
-type SegzIndex<'a> = OwnVec<(ContentId, SegzEntry), &'a Frame>;
+type SegzIndex<'a> = Scratch<'a, (ContentId, SegzEntry)>;
 type SegzTable<'a> = &'a [(ContentId, SegzEntry)];
 
 fn lookup_segz<'a>(table: SegzTable<'a>, digest: &ContentId) -> Option<&'a SegzEntry> {
@@ -500,9 +515,12 @@ fn scan_segz_dir<'a>(
     dir: &Dir<ReadOnly>,
     frame: &'a Frame,
 ) -> Result<SegzIndex<'a>, PeerError> {
-    let mut index = OwnVec::new_in(frame);
-    let mut worklist: OwnVec<(Option<Path>, u8), &'a Frame> = OwnVec::new_in(frame);
-    worklist.push((None, 0));
+    let mut index = with alloc = frame.arena().alloc() { SegzIndex::new() };
+    let mut worklist: Scratch<'a, (Option<Path>, u8)> = with alloc = frame.arena().alloc() {
+        let mut worklist = Scratch::new();
+        worklist.push((None, 0));
+        worklist
+    };
     while let Some((prefix, depth)) = worklist.pop() {
         let entries = match prefix.as_ref() {
             None => match dir.own_entries(cx) {
@@ -523,7 +541,7 @@ fn scan_segz_dir<'a>(
             let Ok(Some(meta)) = dir.stat(cx, &rel) else { continue };
             if meta.dir {
                 if depth < SEGZ_SCAN_DEPTH_MOST {
-                    worklist.push((Some(rel), depth + 1));
+                    with alloc = frame.arena().alloc() { worklist.push((Some(rel), depth + 1)); }
                 }
                 continue;
             }
@@ -536,7 +554,9 @@ fn scan_segz_dir<'a>(
                 let Ok(got) = file.read_into(&mut hdr, 0).wait(cx) else { continue };
                 let digest = ContentId(bytes);
                 if got == WIRE_HEADER && check_bzs1_public_header(&hdr, digest) {
-                    index.push((digest, SegzEntry { path: rel, len: meta.len, kind: SegzKind::PreEncoded }));
+                    with alloc = frame.arena().alloc() {
+                        index.push((digest, SegzEntry { path: rel, len: meta.len, kind: SegzKind::PreEncoded }));
+                    }
                 }
                 continue;
             }
@@ -555,21 +575,24 @@ fn scan_segz_dir<'a>(
                 let digest = ContentId(bytes);
                 if let Ok(desc) = check_segment(buf.as_slice()) {
                     if desc.namespace == Namespace::PUBLIC && desc.digest == digest {
-                        index.push((digest, SegzEntry { path: rel, len: meta.len, kind: SegzKind::RawBlps }));
+                        with alloc = frame.arena().alloc() {
+                            index.push((digest, SegzEntry { path: rel, len: meta.len, kind: SegzKind::RawBlps }));
+                        }
                     }
                 }
             }
         }
     }
     // Deterministic sort; prefer `PreEncoded` (`segz-`) over `RawBlps` (`seg-`) for the same digest.
-    index.sort_by(|(ka, ea), (kb, eb)| {
+    index.as_mut_slice().sort_by(|(ka, ea), (kb, eb)| {
         ka.cmp(kb).then_with(|| match (ea.kind, eb.kind) {
             (SegzKind::PreEncoded, SegzKind::RawBlps) => core::cmp::Ordering::Less,
             (SegzKind::RawBlps, SegzKind::PreEncoded) => core::cmp::Ordering::Greater,
             (SegzKind::PreEncoded, SegzKind::PreEncoded) | (SegzKind::RawBlps, SegzKind::RawBlps) => core::cmp::Ordering::Equal,
         })
     });
-    index.dedup_by_key(|(k, _)| *k);
+    let mut previous = None;
+    index.retain_mut(|(digest, _)| previous.replace(*digest) != Some(*digest));
     Ok(index)
 }
 
@@ -586,7 +609,7 @@ fn scan_cargo_cache<'a>(
         .map_err(PeerError::CacheOpen)?
         .read_only();
     let cache_path = Path::new(CARGO_CACHE_IN_REGISTRY)?;
-    let mut index = OwnVec::new_in(frame);
+    let mut index = with alloc = frame.arena().alloc() { CrateIndex::new() };
     let Some(folders) = registry.entries(cx, &cache_path)? else {
         return Ok((registry, index));
     };
@@ -617,11 +640,12 @@ fn scan_cargo_cache<'a>(
             }
             let digest = sha256(buf.as_slice());
             let len = u64::try_from(buf.as_slice().len()).unwrap_or(meta.len);
-            index.push((digest, CrateEntry { path: rel_path, len }));
+            with alloc = frame.arena().alloc() { index.push((digest, CrateEntry { path: rel_path, len })); }
         }
     }
-    index.sort_by_key(|(k, _)| *k);
-    index.dedup_by_key(|(k, _)| *k);
+    index.as_mut_slice().sort_by_key(|(k, _)| *k);
+    let mut previous = None;
+    index.retain_mut(|(digest, _)| previous.replace(*digest) != Some(*digest));
     Ok((registry, index))
 }
 
@@ -643,7 +667,7 @@ fn open_listener(
 ) -> Result<(Listener, u16, Option<Conn>), PeerError> {
     let host = ip_to_host_str(ip, frame);
     if port != 0 {
-        let hp = HostPort::new(host.as_str(), port).map_err(|_| PeerError::Usage("invalid --bind address"))?;
+        let hp = HostPort::new(host.as_str(), port).map_err(|error| PeerError::Bind { option: "--bind", why: error.why })?;
         let mut listener = net.listen(cx, &Addr::Tcp(hp)).map_err(|e| PeerError::Listen(e.kind))?;
         let probe_cx = cx.until(clock.after(Duration::from_millis(1)));
         match listener.accept(&probe_cx) {
@@ -652,7 +676,7 @@ fn open_listener(
                 return Ok((listener, port, None));
             }
             Err(err) => {
-                let _ = listener.close(&cx.until(clock.after(CLOSE_WAIT)));
+                close_server(cx, clock, listener, None, None);
                 return Err(PeerError::Listen(err.kind));
             }
         }
@@ -669,7 +693,7 @@ fn open_listener(
                 return Ok((listener, candidate, None));
             }
             Err(_) => {
-                let _ = listener.close(&cx.until(clock.after(CLOSE_WAIT)));
+                close_server(cx, clock, listener, None, None);
             }
         }
     }
@@ -684,7 +708,7 @@ fn open_udp(
     frame: &Frame,
 ) -> Result<(Datagrams, bool), PeerError> {
     let host = ip_to_host_str(ip, frame);
-    let hp = HostPort::new(host.as_str(), port).map_err(|_| PeerError::Usage("invalid --udp-bind / --udp-port"))?;
+    let hp = HostPort::new(host.as_str(), port).map_err(|error| PeerError::Bind { option: "--udp-bind / --udp-port", why: error.why })?;
     let join_mcast = matches!(ip, IpAddr::V4(v4) if !v4.is_loopback());
     if join_mcast {
         let opts = DgramOptions {
@@ -1176,7 +1200,7 @@ struct ServeCounts {
     unserved: AtomicU64,
     /// A connection answered 503 and closed: the worker queue was full or gone.
     turned_away: AtomicU64,
-    /// A batch of `HAS` / `HAS_SEGZ` replies whose send failed.
+    /// An HTTP error response or a batch of discovery replies whose send failed.
     replies_unsent: AtomicU64,
     /// A worker task that could not be started or ended in a failure ([`bstd::task::TaskError`]),
     /// or the scope's join.
@@ -1207,7 +1231,7 @@ impl fmt::Display for Served {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} held files answered 503 (their frame, read or BZS1 encoding failed), {} connections turned away with 503 (the worker queue full), {} reply batches not sent, {} workers not started or failed",
+            "{} held files answered 503 (their frame, read or BZS1 encoding failed), {} connections turned away with 503 (the worker queue full), {} HTTP error replies or discovery batches not sent, {} workers not started or failed",
             self.unserved, self.turned_away, self.replies_unsent, self.workers_failed
         )
     }
@@ -1217,7 +1241,9 @@ impl fmt::Display for Served {
 /// is the client's connection gone, which the caller then ends.
 fn answer_unserved(conn: &Conn, send_cx: &Cx, counts: &ServeCounts) {
     counts.unserved.fetch_add(1, Ordering::Relaxed);
-    let _ = conn.send_all(send_cx, error_response(503));
+    if conn.send_all(send_cx, error_response(503)).is_err() {
+        counts.replies_unsent.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// HTTP/1.1 keep-alive support (up to [`KEEP_ALIVE_REQUESTS_MOST`] sequential requests),
@@ -1276,7 +1302,9 @@ fn serve_conn(
                                 clean_eof = true;
                                 break PeerHttpRequest::BadRequest;
                             }
-                            let _ = conn.finish(&cx.until(clock.after(CLOSE_WAIT)));
+                            if let Err(why) = conn.finish(&cx.until(clock.after(CLOSE_WAIT))) {
+                                bstd::error::ignored(why, Ignore::SocketAtEnd);
+                            }
                             return;
                         }
                     }
@@ -1395,11 +1423,15 @@ fn serve_conn(
                 conn.send_all(&send_cx, resp).is_ok() && can_keep_alive
             }
             PeerHttpRequest::MethodNotAllowed => {
-                let _ = conn.send_all(&send_cx, error_response(405));
+                if conn.send_all(&send_cx, error_response(405)).is_err() {
+                    counts.replies_unsent.fetch_add(1, Ordering::Relaxed);
+                }
                 false
             }
             PeerHttpRequest::BadRequest | PeerHttpRequest::NeedMore => {
-                let _ = conn.send_all(&send_cx, error_response(400));
+                if conn.send_all(&send_cx, error_response(400)).is_err() {
+                    counts.replies_unsent.fetch_add(1, Ordering::Relaxed);
+                }
                 false
             }
         };
@@ -1408,7 +1440,9 @@ fn serve_conn(
             break;
         }
     }
-    let _ = conn.finish(&cx.until(clock.after(CLOSE_WAIT)));
+    if let Err(why) = conn.finish(&cx.until(clock.after(CLOSE_WAIT))) {
+        bstd::error::ignored(why, Ignore::SocketAtEnd);
+    }
 }
 
 fn send_segz_payload(
@@ -1505,7 +1539,9 @@ fn serve_loop_with_cache(
         .unwrap_or(0)
         .min(PEER_WORKERS_MOST);
     let mut conn_tx: Option<blaze_core::chan::Sender<Conn>> = None;
-    let mut worker_tasks: OwnVec<bstd::task::Task<'_, ()>, &Frame> = OwnVec::new_in(cx.frame());
+    let mut worker_tasks: Scratch<'_, bstd::task::Task<'_, ()>> = with alloc = cx.frame().arena().alloc() {
+        Scratch::with_capacity(PEER_WORKERS_MOST)
+    };
     if max_workers > 0 {
         let (tx, rx) = blaze_core::chan::bounded::<Conn>(PEER_QUEUE_CAP);
         let rx_ref: &blaze_core::chan::Receiver<Conn> = &*conn_rx.insert(rx);
@@ -1548,7 +1584,7 @@ fn serve_loop_with_cache(
                 Ok(())
             });
             match spawned_res {
-                Ok(task) => worker_tasks.push(task),
+                Ok(task) => with alloc = cx.frame().arena().alloc() { worker_tasks.push(task); },
                 // Fewer workers serve (none: the accept loop serves inline), counted.
                 Err(_) => {
                     counts.workers_failed.fetch_add(1, Ordering::Relaxed);
@@ -1569,8 +1605,12 @@ fn serve_loop_with_cache(
                     counts.turned_away.fetch_add(1, Ordering::Relaxed);
                     let send_cx = cx.until(clock.after(CLOSE_WAIT));
                     // A failed answer or close is the turned-away client's connection gone.
-                    let _ = conn.send_all(&send_cx, error_response(503));
-                    let _ = conn.finish(&send_cx);
+                    if conn.send_all(&send_cx, error_response(503)).is_err() {
+                        counts.replies_unsent.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if let Err(why) = conn.finish(&send_cx) {
+                        bstd::error::ignored(why, Ignore::SocketAtEnd);
+                    }
                 }
             }
         } else {
@@ -1808,7 +1848,9 @@ pub(crate) fn probe_lan_segz(
     }
     let send_cx = cx.until(clock.after(wait));
     if let Err(err) = udp.send(&send_cx, tx) {
-        let _ = udp.close(&cx.until(clock.after(CLOSE_WAIT)));
+        if let Err(why) = udp.close(&cx.until(clock.after(CLOSE_WAIT))) {
+            bstd::error::ignored(why, Ignore::SocketAtEnd);
+        }
         return Err(SegzFetchError::Net(err.kind));
     }
 
@@ -1846,7 +1888,7 @@ pub(crate) fn probe_lan_segz(
             }
         }
     }
-    let _ = udp.close(&cx.until(clock.after(CLOSE_WAIT)));
+    udp.close(&cx.until(clock.after(CLOSE_WAIT))).map_err(|error| SegzFetchError::Net(error.kind))?;
     Ok(best)
 }
 
@@ -1916,7 +1958,9 @@ impl SegzPeerConn {
             return (SegzPeerConn { peer, conn: None }, Err(SegzFetchError::BadResponse("peer connection already closed")));
         };
         let finish_conn = |c: Conn| {
-            let _ = c.finish(&cx.until(clock.after(CLOSE_WAIT)));
+            if let Err(why) = c.finish(&cx.until(clock.after(CLOSE_WAIT))) {
+                bstd::error::ignored(why, Ignore::SocketAtEnd);
+            }
         };
         let closed = || SegzPeerConn { peer, conn: None };
         if let Err(err) = conn.send_all(&conn_cx, req.as_str().as_bytes()) {
@@ -2067,7 +2111,9 @@ impl SegzPeerConn {
     pub(crate) fn finish(self, cx: &Cx, clock: &Clock) {
         let SegzPeerConn { peer: _, conn } = self;
         if let Some(conn) = conn {
-            let _ = conn.finish(&cx.until(clock.after(CLOSE_WAIT)));
+            if let Err(why) = conn.finish(&cx.until(clock.after(CLOSE_WAIT))) {
+                bstd::error::ignored(why, Ignore::SocketAtEnd);
+            }
         }
     }
 }
@@ -2125,7 +2171,7 @@ pub(crate) fn run(
             let segs = scan_segz_dir(cx, &opened, frame).map_err(CliError::Peer)?;
             (Some(opened), segs)
         }
-        None => (None, OwnVec::new_in(frame)),
+        None => (None, with alloc = frame.arena().alloc() { SegzIndex::new() }),
     };
     let (listener, tcp_port, first_conn) =
         open_listener(cx, net, clock, rng, cfg.bind_ip, cfg.bind_port, frame).map_err(CliError::Peer)?;

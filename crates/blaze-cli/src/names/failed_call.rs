@@ -59,7 +59,7 @@ where
         let at = c.tables.calls.get(call).map(|src| src.loc);
         let mut message = blaze_own::Vec::new_in(Global);
         let mut range = (0u32, 0u32);
-        let file = at.and_then(|loc| c.files.get(loc.file as usize).map(|file| (loc, *file)));
+        let file = at.and_then(|loc| c.files.get(bstd::int::idx(loc.file)).map(|file| (loc, *file)));
         match file.and_then(|(loc, file)| Some((loc, file, crate::work::item_holding(&file.outline, loc.offset)?))) {
             Some((loc, file, item)) => {
                 let text = file.text;
@@ -69,7 +69,7 @@ where
                     true => ("main", 0),
                     false => (path.rsplit("::").next().unwrap_or(path), from),
                 };
-                range = find_word(entry, word, search_from as usize).unwrap_or((from, from));
+                range = find_word(entry, word, bstd::int::idx(search_from)).unwrap_or((from, from));
                 message.extend_from_slice(file.path.trim_start_matches("/0/").as_bytes());
                 message.push(0x1F);
                 let chain = crate::work::item_chain(&file.outline, item, text);

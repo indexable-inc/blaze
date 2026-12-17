@@ -34,6 +34,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use blaze_drive::Name;
 use blaze_engine::{Phase, STAGES, SVec, Stage};
 use blaze_own::SharedAlloc;
+use bstd::int::{Int as _, idx};
+use crate::metric;
 
 /// How many of a phase's slowest tasks the profile names.
 pub(crate) const SLOWEST: usize = 5;
@@ -81,6 +83,17 @@ pub(crate) enum Coordinator {
 }
 
 impl Coordinator {
+    fn index(self) -> usize {
+        match self {
+            Self::Planning => 0,
+            Self::Filing => 1,
+            Self::Phase => 2,
+            Self::Merge => 3,
+            Self::Put => 4,
+            Self::Arena => 5,
+        }
+    }
+
     const COUNT: usize = 6;
     const ALL: [Coordinator; Coordinator::COUNT] = [Coordinator::Planning, Coordinator::Filing, Coordinator::Phase, Coordinator::Merge, Coordinator::Put, Coordinator::Arena];
 
@@ -328,7 +341,13 @@ impl<'a> Times<'a> {
             out.most = out.most.max(most);
             out.floor = out.floor.saturating_add(floor);
             out.floor_at_workers = out.floor_at_workers.saturating_add(largest.max(work / u64::from(workers.get())));
-            if let Some(slot) = out.by_step.get_mut(step as usize) {
+            let index = match step {
+                Step::BodiesRun => 0,
+                Step::HeadsTables => 1,
+                Step::HeadsSetup => 2,
+                Step::HeadsSplit => 3,
+            };
+            if let Some(slot) = out.by_step.get_mut(index) {
                 *slot = (slot.0.saturating_add(floor), slot.1.max(most), slot.2.saturating_add(1));
             }
         }
@@ -430,7 +449,7 @@ impl<'a> Times<'a> {
             realized: Chain::default(),
             classes: [0; CLASSES],
             buckets: [[0; LANES]; BUCKETS],
-            bucket: ceil_ns(window.duration(), BUCKETS as u64).max(1),
+            bucket: ceil_ns(window.duration(), BUCKETS.widen_to::<u64>()).max(1),
         };
         path.critical = chain(&nodes, &via, &ready, end_at, window, alloc);
         path.critical.length = cp.get(end_at).copied().unwrap_or(0);
@@ -497,7 +516,7 @@ impl<'a> Times<'a> {
             }
             let Some(span) = row.bounds else { continue };
             mine.clear();
-            mine.extend(own.iter().filter(|one| one.2 as usize == at).map(|one| one.1));
+            mine.extend(own.iter().filter(|one| idx(one.2) == at).map(|one| one.1));
             union(&mut mine);
             row.account = Some(account(&segments, span, Some(&mine[..]), own, other, ROW_WAITS, self.alloc));
         }
@@ -623,7 +642,7 @@ fn chain(nodes: &[Node], link: &[u32], ready: &[u64], end: usize, window: Interv
                 if one.names {
                     out.admission = out.admission.saturating_add(one.admitted.saturating_sub(ready_at));
                 }
-                at = producer as usize;
+                at = idx(producer);
             }
         }
     }
@@ -708,11 +727,15 @@ impl NamesPath {
         self.classes[class] = self.classes[class].saturating_add(len);
         let (from, to) = (span.start - origin, span.end - origin);
         let Ok(mut b) = usize::try_from(from / self.bucket) else { return };
-        while b < BUCKETS && (b as u64).saturating_mul(self.bucket) < to {
-            let lo = from.max((b as u64).saturating_mul(self.bucket));
-            let hi = to.min((b as u64 + 1).saturating_mul(self.bucket));
+        while b < BUCKETS {
+            let start = b.widen_to::<u64>().saturating_mul(self.bucket);
+            if start >= to {
+                break;
+            }
+            let lo = from.max(start);
+            let hi = to.min(start.saturating_add(self.bucket));
             for lane in 0..LANES {
-                self.buckets[b][lane] = self.buckets[b][lane].saturating_add(hi.saturating_sub(lo).saturating_mul(on[lane].max(0) as u64));
+                self.buckets[b][lane] = self.buckets[b][lane].saturating_add(hi.saturating_sub(lo).saturating_mul(on[lane].max(0).unsigned_abs()));
             }
             b += 1;
         }
@@ -764,7 +787,7 @@ fn segments<'a>(own: &[(Name, Interval, u32)], other: &[(Name, Interval, u32)], 
         if let Some((longest, _)) = other_on.iter().filter_map(|&at| other.get(at).map(|row| (at, row))).min_by_key(|(_, row)| (row.1.start, row.0)) {
             return Class::Other(longest);
         }
-        match Coordinator::ALL.iter().find(|what| coordinator_on[**what as usize] > 0) {
+        match Coordinator::ALL.iter().find(|what| coordinator_on[what.index()] > 0) {
             Some(what) => Class::Coordinator(*what),
             None => Class::Idle,
         }
@@ -785,7 +808,7 @@ fn segments<'a>(own: &[(Name, Interval, u32)], other: &[(Name, Interval, u32)], 
             0 => &mut own_on,
             1 => &mut other_on,
             _ => {
-                if let Some(slot) = coordinator.get(at).and_then(|row| coordinator_on.get_mut(row.0 as usize)) {
+                if let Some(slot) = coordinator.get(at).and_then(|row| coordinator_on.get_mut(row.0.index())) {
                     *slot = if starts { slot.saturating_add(1) } else { slot.saturating_sub(1) };
                 }
                 continue;
@@ -857,7 +880,7 @@ fn account(segments: &[(Interval, Class)], span: Interval, mine: Option<&[Interv
                 account.other += len;
                 if let Some(row) = other.get(at) { add(&mut waits, row.0, len); }
             }
-            Class::Coordinator(what) => account.coordinator[what as usize] += len,
+            Class::Coordinator(what) => account.coordinator[what.index()] += len,
             Class::Idle => account.unaccounted += len,
         }
     }
@@ -936,17 +959,18 @@ fn ceil_ns(ns: u64, parts: u64) -> u64 {
 }
 
 fn ms(ns: u64) -> f64 {
-    ns as f64 / 1e6
+    metric(ns) / 1e6
 }
 
 /// A task by what it is about (a path, a crate, a body's item), written into the text; `false`:
 /// it has no label, and its name is written instead.
 pub(crate) type Label<'l> = dyn Fn(Name, &mut dyn core::fmt::Write) -> bool + 'l;
 
-fn shown<W: core::fmt::Write>(text: &mut W, label: &Label<'_>, name: Name) {
+fn shown<W: core::fmt::Write>(text: &mut W, label: &Label<'_>, name: Name) -> core::fmt::Result {
     if !label(name, &mut *text) {
-        let _ = write!(text, "{name:?}");
+        write!(text, "{name:?}")?;
     }
+    Ok(())
 }
 
 /// The other stage of a Scripts or Names account.
@@ -955,38 +979,40 @@ fn other_of(stage: Stage) -> Stage {
 }
 
 /// `rows` as " (`a` 1.0 ms, `b` 2.0 ms)", nothing when there is none.
-fn named_rows<W: core::fmt::Write>(text: &mut W, label: &Label<'_>, rows: &[Option<(Name, u64)>]) {
+fn named_rows<W: core::fmt::Write>(text: &mut W, label: &Label<'_>, rows: &[Option<(Name, u64)>]) -> core::fmt::Result {
     for (at, (name, ns)) in rows.iter().flatten().enumerate() {
-        let _ = text.write_str(if at == 0 { " (" } else { ", " });
-        let _ = text.write_char('`');
-        shown(text, label, *name);
-        let _ = write!(text, "` {:.1} ms", ms(*ns));
+        text.write_str(if at == 0 { " (" } else { ", " })?;
+        text.write_char('`')?;
+        shown(text, label, *name)?;
+        write!(text, "` {:.1} ms", ms(*ns))?;
     }
     if rows.iter().any(Option::is_some) {
-        let _ = text.write_char(')');
+        text.write_char(')')?;
     }
+    Ok(())
 }
 
 /// The coordinator's named stretches of `account`: " (planning the next round 1.0 ms, ..)".
-fn coordinator_parts<W: core::fmt::Write>(text: &mut W, account: &Account) {
+fn coordinator_parts<W: core::fmt::Write>(text: &mut W, account: &Account) -> core::fmt::Result {
     let mut first = true;
     for what in Coordinator::ALL {
-        let ns = account.coordinator[what as usize];
+        let ns = account.coordinator[what.index()];
         if ns == 0 {
             continue;
         }
-        let _ = text.write_str(if first { " (" } else { ", " });
+        text.write_str(if first { " (" } else { ", " })?;
         first = false;
-        let _ = write!(text, "{} {:.1} ms", what.words(), ms(ns));
+        write!(text, "{} {:.1} ms", what.words(), ms(ns))?;
     }
     if !first {
-        let _ = text.write_char(')');
+        text.write_char(')')?;
     }
+    Ok(())
 }
 
 /// A chain's line: its tasks, its parts and its longest tasks.
-fn chain_line<W: core::fmt::Write>(text: &mut W, label: &Label<'_>, what: &str, chain: &Chain) {
-    let _ = write!(
+fn chain_line<W: core::fmt::Write>(text: &mut W, label: &Label<'_>, what: &str, chain: &Chain) -> core::fmt::Result {
+    write!(
         text,
         "  {what}: {} tasks, run {:.1} ms + queued for a slot {:.1} + producers ended to admitted {:.1} + before its first task {:.1} = {:.1} ms; its longest:",
         chain.tasks,
@@ -995,19 +1021,19 @@ fn chain_line<W: core::fmt::Write>(text: &mut W, label: &Label<'_>, what: &str, 
         ms(chain.admission),
         ms(chain.lead),
         ms(chain.run.saturating_add(chain.queued).saturating_add(chain.admission).saturating_add(chain.lead))
-    );
+    )?;
     for (name, ns) in chain.longest.iter().flatten() {
-        let _ = text.write_str(" `");
-        shown(text, label, *name);
-        let _ = write!(text, "` {:.1}", ms(*ns));
+        text.write_str(" `")?;
+        shown(text, label, *name)?;
+        write!(text, "` {:.1}", ms(*ns))?;
     }
-    let _ = writeln!(text);
+    writeln!(text)
 }
 
 /// The Names stage's critical path, the chain that ended it, what limited its wall and its
 /// timeline ([`NamesPath`]).
-fn names_path<W: core::fmt::Write>(text: &mut W, label: &Label<'_>, path: &NamesPath) {
-    let _ = writeln!(
+fn names_path<W: core::fmt::Write>(text: &mut W, label: &Label<'_>, path: &NamesPath) -> core::fmt::Result {
+    writeln!(
         text,
         "Names critical path (each Names task after its dependencies' Names tasks and its crate's Scripts task, as admitted; a Scripts task's run inside the Names window, its own producers not followed): {:.1} ms over {} tasks and {} edges ({} unmatched); wall {:.1} ms, wall / critical path {:.2}; the most at once {} of a width of {}",
         ms(path.critical.length),
@@ -1015,45 +1041,46 @@ fn names_path<W: core::fmt::Write>(text: &mut W, label: &Label<'_>, path: &Names
         path.edges,
         path.unmatched,
         ms(path.wall),
-        if path.critical.length == 0 { 0.0 } else { path.wall as f64 / path.critical.length as f64 },
+        if path.critical.length == 0 { 0.0 } else { metric(path.wall) / metric(path.critical.length) },
         path.most,
         path.width
-    );
-    chain_line(text, label, "the longest chain by run", &path.critical);
-    chain_line(text, label, "the chain that ended the stage (back from the last task through each one's latest-ending producer; sums to the wall)", &path.realized);
-    let _ = write!(text, "Names wall by what limited it:");
+    )?;
+    chain_line(text, label, "the longest chain by run", &path.critical)?;
+    chain_line(text, label, "the chain that ended the stage (back from the last task through each one's latest-ending producer; sums to the wall)", &path.realized)?;
+    write!(text, "Names wall by what limited it:")?;
     for (at, ns) in path.classes.iter().enumerate() {
-        let _ = write!(text, "{} {} {:.1} ms ({:.1}%)", if at == 0 { "" } else { ";" }, CLASS_WORDS[at], ms(*ns), if path.wall == 0 { 0.0 } else { *ns as f64 * 100.0 / path.wall as f64 });
+        write!(text, "{} {} {:.1} ms ({:.1}%)", if at == 0 { "" } else { ";" }, CLASS_WORDS[at], ms(*ns), if path.wall == 0 { 0.0 } else { metric(*ns) * 100.0 / metric(path.wall) })?;
     }
-    let _ = writeln!(text);
-    let _ = writeln!(text, "Names timeline ({} buckets of {:.1} ms: the mean Names tasks running, queued for a slot, ready but not admitted, blocked on a producer; Scripts tasks running)", BUCKETS, ms(path.bucket));
+    writeln!(text)?;
+    writeln!(text, "Names timeline ({} buckets of {:.1} ms: the mean Names tasks running, queued for a slot, ready but not admitted, blocked on a producer; Scripts tasks running)", BUCKETS, ms(path.bucket))?;
     for (at, lanes) in path.buckets.iter().enumerate() {
-        let start = at as u64 * path.bucket;
+        let start = at.widen_to::<u64>() * path.bucket;
         if start >= path.wall {
             break;
         }
-        let mean = |lane: usize| lanes[lane] as f64 / path.bucket as f64;
-        let _ = writeln!(
+        let mean = |lane: usize| metric(lanes[lane]) / metric(path.bucket);
+        writeln!(
             text,
             "  {:>8.1} s  run {:>5.1}  queued {:>5.1}  ready {:>5.1}  blocked {:>6.1}  scripts {:>5.1}",
-            start as f64 / 1e9,
+            metric(start) / 1e9,
             mean(LANE_RUNNING),
             mean(LANE_QUEUED),
             mean(LANE_READY),
             mean(LANE_BLOCKED),
             mean(LANE_SCRIPTS)
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// The profile's lines: a line a phase, a line a stage's totals, and each phase's slowest tasks
 /// named by `label` (a path, a crate), else by the task's name; each Scripts and Names row's wall
 /// accounted, each of the two stages' too, and each stage's largest task against its wall and
 /// its floor (rule 67, D167 (a)) for `workers`.
-pub(crate) fn write<W: core::fmt::Write>(times: &[PhaseTime], accounts: &Accounts, workers: NonZeroU32, label: &Label<'_>, text: &mut W) {
-    let _ = writeln!(text, "engine phase times (stage, wave: wall ms, task ms summed, merge ms, put ms, tasks timed; task ms / wall ms)");
+pub(crate) fn write<W: core::fmt::Write>(times: &[PhaseTime], accounts: &Accounts, workers: NonZeroU32, label: &Label<'_>, text: &mut W) -> core::fmt::Result {
+    writeln!(text, "engine phase times (stage, wave: wall ms, task ms summed, merge ms, put ms, tasks timed; task ms / wall ms)")?;
     for one in times.iter() {
-        let _ = writeln!(
+        writeln!(
             text,
             "  {:?} {:>4}: {:>10.1} {:>10.1} {:>8.1} {:>8.1} {:>7}; {:.1}",
             one.phase.stage,
@@ -1063,29 +1090,29 @@ pub(crate) fn write<W: core::fmt::Write>(times: &[PhaseTime], accounts: &Account
             ms(one.merge),
             ms(one.put),
             one.timed,
-            if one.wall == 0 { 0.0 } else { one.cpu as f64 / one.wall as f64 }
-        );
+            if one.wall == 0 { 0.0 } else { metric(one.cpu) / metric(one.wall) }
+        )?;
         for (name, ns) in one.slowest.iter().flatten() {
-            let _ = write!(text, "        {:>10.1} ms ", ms(*ns));
-            shown(text, label, *name);
-            let _ = writeln!(text);
+            write!(text, "        {:>10.1} ms ", ms(*ns))?;
+            shown(text, label, *name)?;
+            writeln!(text)?;
         }
         if let Some(account) = &one.account {
             let stage = one.phase.stage;
-            let _ = write!(text, "        wall {:.1} ms = its tasks {:.1} + other {stage:?} tasks {:.1} + {:?} tasks {:.1}", ms(account.sum()), ms(account.own), ms(account.same), other_of(stage), ms(account.other));
-            named_rows(text, label, &account.waits);
-            let _ = write!(text, " + coordinator {:.1}", ms(account.coordinated()));
-            coordinator_parts(text, account);
-            let _ = write!(text, " + unaccounted {:.1}", ms(account.unaccounted));
+            write!(text, "        wall {:.1} ms = its tasks {:.1} + other {stage:?} tasks {:.1} + {:?} tasks {:.1}", ms(account.sum()), ms(account.own), ms(account.same), other_of(stage), ms(account.other))?;
+            named_rows(text, label, &account.waits)?;
+            write!(text, " + coordinator {:.1}", ms(account.coordinated()))?;
+            coordinator_parts(text, account)?;
+            write!(text, " + unaccounted {:.1}", ms(account.unaccounted))?;
             if let Some((name, ns)) = one.queued_most.filter(|_| one.queued > 0) {
-                let _ = write!(text, "; its tasks queued for a worker {:.1} ms in all, the most `", ms(one.queued));
-                shown(text, label, name);
-                let _ = write!(text, "` {:.1} ms", ms(ns));
+                write!(text, "; its tasks queued for a worker {:.1} ms in all, the most `", ms(one.queued))?;
+                shown(text, label, name)?;
+                write!(text, "` {:.1} ms", ms(ns))?;
             }
-            let _ = writeln!(text);
+            writeln!(text)?;
         }
     }
-    let _ = writeln!(text, "engine stage times (stage: phases, wall ms, task ms summed, merge ms, put ms, tasks timed)");
+    writeln!(text, "engine stage times (stage: phases, wall ms, task ms summed, merge ms, put ms, tasks timed)")?;
     // Each stage's wall, task sum and largest task, for its floor line below.
     let mut floors: [(u64, u64, Option<(Name, u64)>); STAGES] = [(0, 0, None); STAGES];
     for (index, stage) in Stage::ALL.into_iter().enumerate() {
@@ -1110,45 +1137,45 @@ pub(crate) fn write<W: core::fmt::Write>(times: &[PhaseTime], accounts: &Account
         }
         if phases > 0 {
             let wall = bounds.map_or(0, Interval::duration);
-            let _ = writeln!(text, "  {stage:?}: {phases:>4} {:>10.1} {:>10.1} {:>8.1} {:>8.1} {:>7}", ms(wall), ms(cpu), ms(merge), ms(put), timed);
+            writeln!(text, "  {stage:?}: {phases:>4} {:>10.1} {:>10.1} {:>8.1} {:>8.1} {:>7}", ms(wall), ms(cpu), ms(merge), ms(put), timed)?;
             floors[index] = (wall, cpu, largest);
         }
     }
     let overlap = times.iter().find_map(|one| one.beside_scripts).unwrap_or(0);
-    let _ = writeln!(text, "Names ran {:.1} s beside Scripts", overlap as f64 / 1e9);
+    writeln!(text, "Names ran {:.1} s beside Scripts", metric(overlap) / 1e9)?;
     // Rule 67: each stage's floor. A task's ms is its thread's wall from its start to its end
     // (preemption in it), and a narrowed scope's jobs run on every pool worker and on the
     // joiner (blaze-std `Scope::narrow_workers` sets a count; `may_overlap` runs a job on
     // whichever thread starts it), so task ms over the workers is no lower bound: the bound
     // divides by the most that ran at once, measured. One line a stage that timed a task.
-    let ratio = |wall: u64, floor: u64| if floor == 0 { 0.0 } else { wall as f64 / floor as f64 };
+    let ratio = |wall: u64, floor: u64| if floor == 0 { 0.0 } else { metric(wall) / metric(floor) };
     for (index, stage) in Stage::ALL.into_iter().enumerate() {
         let (wall, cpu, largest) = floors[index];
         let Some((name, most)) = largest else { continue };
-        let _ = write!(text, "{stage:?} floor: largest task {:.1} ms `", ms(most));
-        shown(text, label, name);
-        let _ = write!(text, "`, wall {:.1} ms, wall / largest {:.2}", ms(wall), ratio(wall, most));
+        write!(text, "{stage:?} floor: largest task {:.1} ms `", ms(most))?;
+        shown(text, label, name)?;
+        write!(text, "`, wall {:.1} ms, wall / largest {:.2}", ms(wall), ratio(wall, most))?;
         if let Some(jobs) = &accounts.jobs[index] {
-            let _ = write!(
+            write!(
                 text,
                 "; {} jobs in {} barrier steps, {:.1} ms of thread time, the most at once {} (mean {:.1}), largest job {:.1} ms; floor = sum over steps of max(the step's largest job, its jobs' ms / the most of it at once) = {:.1} ms (",
                 jobs.jobs,
                 jobs.steps,
                 ms(jobs.work),
                 jobs.most,
-                if wall == 0 { 0.0 } else { jobs.work as f64 / wall as f64 },
+                if wall == 0 { 0.0 } else { metric(jobs.work) / metric(wall) },
                 ms(jobs.largest),
                 ms(jobs.floor)
-            );
+            )?;
             let mut first = true;
             for (step, (floor, most, steps)) in [Step::BodiesRun, Step::HeadsTables, Step::HeadsSetup, Step::HeadsSplit].into_iter().zip(jobs.by_step) {
                 if steps == 0 {
                     continue;
                 }
-                let _ = write!(text, "{}{} {:.1} ms, {} at once", if first { "" } else { "; " }, step.words(), ms(floor), most);
+                write!(text, "{}{} {:.1} ms, {} at once", if first { "" } else { "; " }, step.words(), ms(floor), most)?;
                 first = false;
             }
-            let _ = writeln!(
+            writeln!(
                 text,
                 "), wall / floor {:.2}; at {} workers the same sum would be {:.1} ms (wall / it {:.2}), no bound while {} jobs ran at once on thread time",
                 ratio(wall, jobs.floor),
@@ -1156,13 +1183,13 @@ pub(crate) fn write<W: core::fmt::Write>(times: &[PhaseTime], accounts: &Account
                 ms(jobs.floor_at_workers),
                 ratio(wall, jobs.floor_at_workers),
                 jobs.most
-            );
+            )?;
             continue;
         }
         let at_once = accounts.most[index];
         if let Some(path) = accounts.path.as_ref().filter(|_| stage == Stage::Names) {
             let floor = path.critical.length.max(ceil_ns(path.work, u64::from(path.most.max(1))));
-            let _ = writeln!(
+            writeln!(
                 text,
                 "; floor of the DAG = max(critical path {:.1}, task ms {:.1} / the most at once {}) = {:.1} ms, wall / floor {:.2} (task ms / {} workers {:.1})",
                 ms(path.critical.length),
@@ -1172,39 +1199,40 @@ pub(crate) fn write<W: core::fmt::Write>(times: &[PhaseTime], accounts: &Account
                 ratio(wall, floor),
                 workers.get(),
                 ms(path.work / u64::from(workers.get()))
-            );
+            )?;
             continue;
         }
         if at_once > 0 {
             let floor = most.max(ceil_ns(cpu, u64::from(at_once)));
-            let _ = writeln!(text, "; floor max(largest task, task ms {:.1} / the most at once {at_once}) = {:.1} ms, wall / floor {:.2}", ms(cpu), ms(floor), ratio(wall, floor));
+            writeln!(text, "; floor max(largest task, task ms {:.1} / the most at once {at_once}) = {:.1} ms, wall / floor {:.2}", ms(cpu), ms(floor), ratio(wall, floor))?;
             continue;
         }
         // No job or interval timed: how many ran at once is not known, so this is no bound.
         let spread = most.max(cpu / u64::from(workers.get()));
-        let _ = writeln!(text, "; max(largest task, task ms / {} workers) = {:.1} ms, wall / it {:.2} (not a bound: how many ran at once is not timed)", workers.get(), ms(spread), ratio(wall, spread));
+        writeln!(text, "; max(largest task, task ms / {} workers) = {:.1} ms, wall / it {:.2} (not a bound: how many ran at once is not timed)", workers.get(), ms(spread), ratio(wall, spread))?;
     }
     if let Some(path) = &accounts.path {
-        names_path(text, label, path);
+        names_path(text, label, path)?;
     }
     for (stage, account) in [(Stage::Scripts, &accounts.scripts), (Stage::Names, &accounts.names)] {
         let Some(account) = account else { continue };
         let wall = account.sum();
-        let _ = write!(text, "{stage:?} wall {:.1} ms = {stage:?} tasks ran {:.1} (one task alone {:.1}", ms(wall), ms(account.own), ms(account.alone));
-        named_rows(text, label, &account.alone_most);
-        let _ = write!(text, ") + waited on {:?} tasks {:.1}", other_of(stage), ms(account.other));
-        named_rows(text, label, &account.waits);
-        let _ = write!(text, " + coordinator {:.1}", ms(account.coordinated()));
-        coordinator_parts(text, account);
-        let _ = writeln!(text, " + unaccounted {:.1}", ms(account.unaccounted));
+        write!(text, "{stage:?} wall {:.1} ms = {stage:?} tasks ran {:.1} (one task alone {:.1}", ms(wall), ms(account.own), ms(account.alone))?;
+        named_rows(text, label, &account.alone_most)?;
+        write!(text, ") + waited on {:?} tasks {:.1}", other_of(stage), ms(account.other))?;
+        named_rows(text, label, &account.waits)?;
+        write!(text, " + coordinator {:.1}", ms(account.coordinated()))?;
+        coordinator_parts(text, account)?;
+        writeln!(text, " + unaccounted {:.1}", ms(account.unaccounted))?;
         if wall > 0 && account.unaccounted.saturating_mul(100) > wall {
-            let _ = writeln!(
+            writeln!(
                 text,
                 "UNACCOUNTED ({stage:?}): {:.1} ms of {:.1} ms wall ({:.1}%): no task of Scripts or Names ran and the coordinator was in no named stretch (engine_times.rs `Coordinator`)",
                 ms(account.unaccounted),
                 ms(wall),
-                account.unaccounted as f64 * 100.0 / wall as f64
-            );
+                metric(account.unaccounted) * 100.0 / metric(wall)
+            )?;
         }
     }
+    Ok(())
 }

@@ -32,6 +32,7 @@ use blaze_keyed::kind::{Namespace, ReservedTag, Tag};
 use blaze_keyed::store::StoreError;
 use bstd::cx::Cx;
 
+use crate::guarded::Scratch;
 use super::roots::{Answer, Rooted};
 
 /// The allocator the command's store lives in: the process's heap, as the handle `main` was
@@ -587,10 +588,11 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
             return Ok(0);
         }
         let tag = ReservedTag::Drive.tag();
-        let mut with_crc: blaze_own::Vec<(CasKey, Tag, &[u8], u32), StoreAlloc> = blaze_own::Vec::with_capacity_in(items.len(), *lent.alloc());
+        let alloc = *lent.alloc();
+        let mut with_crc = with alloc = alloc { Scratch::with_capacity(items.len()) };
         if items.len() >= 32 && par.workers() > 1 {
-            let mut crcs: blaze_own::Vec<u32, StoreAlloc> = blaze_own::Vec::with_capacity_in(items.len(), *lent.alloc());
-            crcs.resize(items.len(), 0);
+            let mut crcs = with alloc = alloc { Scratch::with_capacity(items.len()) };
+            with alloc = alloc { crcs.resize(items.len(), 0); }
             let partitions = par.workers().saturating_mul(2);
             let grain = (1 + (items.len() - 1) / partitions).max(8);
             par.for_each_mut_chunks(crcs.as_mut_slice(), grain, |start, chunk| {
@@ -600,14 +602,14 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
                     }
                 }
             });
-            for (&(key, bytes), crc) in items.iter().zip(crcs.into_iter()) {
-                with_crc.push((CasKey(key.0), tag, bytes, crc));
+            for (&(key, bytes), crc) in items.iter().zip(crcs.as_slice().iter().copied()) {
+                with alloc = alloc { with_crc.push((CasKey(key.0), tag, bytes, crc)); }
             }
         } else {
             for &(key, bytes) in items {
                 let cas_key = CasKey(key.0);
                 let crc = blaze_cas::plain::record_crc(&cas_key.0, tag, bytes);
-                with_crc.push((cas_key, tag, bytes, crc));
+                with alloc = alloc { with_crc.push((cas_key, tag, bytes, crc)); }
             }
         }
         Self::put_local_batch_with_crc_par(lent, with_crc.as_slice(), par)
@@ -642,7 +644,7 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
             let mut bytes = lent.uncommitted_bytes();
             let mut end = start;
             while end < items.len() && bytes <= watermark {
-                bytes = bytes.saturating_add(items[end].2.len() as u64);
+                bytes = bytes.saturating_add(bstd::int::Cast::<usize, u64>::widen(items[end].2.len()));
                 end += 1;
             }
             lent.put_batch_with_crc(Namespace::LOCAL, &items[start..end], par)
@@ -696,9 +698,10 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         if self.plant == PlacePlant::ForgetsPin {
             return Ok(Rooted::new(CasKey(blaze_ids::ContentId([0; 32]))));
         }
-        let mut cas = Vec::with_capacity_in(keys.len(), *self.lent.alloc());
-        cas.extend(keys.iter().map(|key| CasKey(key.0)));
-        Ok(Rooted::new(self.lent.root_for(name, &cas, ROOT_LIFE_NS)?))
+        let alloc = *self.lent.alloc();
+        let mut cas = with alloc = alloc { Scratch::with_capacity(keys.len()) };
+        with alloc = alloc { cas.extend_from_iter(keys.iter().map(|key| CasKey(key.0))); }
+        Ok(Rooted::new(self.lent.root_for(name, cas.as_slice(), ROOT_LIFE_NS)?))
     }
 
     /// [`PlainPlace::pin`] through index records: the root `name` names one index of `keys`
@@ -710,16 +713,17 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         if self.plant == PlacePlant::ForgetsPin {
             return Ok(Rooted::new(CasKey(blaze_ids::ContentId([0; 32]))));
         }
-        let mut cas = Vec::with_capacity_in(keys.len(), *self.lent.alloc());
-        cas.extend(keys.iter().map(|key| CasKey(key.0)));
-        let mut indexes = Vec::with_capacity_in(owners.len() + 1, *self.lent.alloc());
-        indexes.push(self.lent.index(&cas)?);
+        let alloc = *self.lent.alloc();
+        let mut cas = with alloc = alloc { Scratch::with_capacity(keys.len()) };
+        with alloc = alloc { cas.extend_from_iter(keys.iter().map(|key| CasKey(key.0))); }
+        let mut indexes = with alloc = alloc { Scratch::with_capacity(owners.len().saturating_add(1)) };
+        with alloc = alloc { indexes.push(self.lent.index(cas.as_slice())?); }
         for owner in owners {
             if let Some(beside) = self.beside(*owner)? {
-                indexes.push(beside);
+                with alloc = alloc { indexes.push(beside); }
             }
         }
-        Ok(Rooted::new(self.lent.root_through(name, &indexes, ROOT_LIFE_NS)?))
+        Ok(Rooted::new(self.lent.root_through(name, indexes.as_slice(), ROOT_LIFE_NS)?))
     }
 
     /// The unexpired root `name` renewed in O(1) for `life_ns` from the next commit without
@@ -742,9 +746,10 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     /// The index of the records `owner` was put with, filed beside it (blaze-cas
     /// `Plain::index_beside`): put with its owner, before any root names it.
     pub(crate) fn index_beside(&self, owner: Key, keys: &[Key]) -> Result<CasKey, PlaceError> {
-        let mut cas = Vec::with_capacity_in(keys.len(), *self.lent.alloc());
-        cas.extend(keys.iter().map(|key| CasKey(key.0)));
-        Ok(self.lent.index_beside(CasKey(owner.0), &cas)?)
+        let alloc = *self.lent.alloc();
+        let mut cas = with alloc = alloc { Scratch::with_capacity(keys.len()) };
+        with alloc = alloc { cas.extend_from_iter(keys.iter().map(|key| CasKey(key.0))); }
+        Ok(self.lent.index_beside(CasKey(owner.0), cas.as_slice())?)
     }
 
     /// Batch [`PlainPlace::index_beside`] for pre-sorted, pre-hashed inputs with known CRCs.

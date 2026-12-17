@@ -11,10 +11,10 @@
 //! - Deterministic content-addressed workspace under `<home>/.blaze/scripts/<stem>-<hash16>/`,
 //!   written only on content change so warm runs hit Blaze's cache immediately.
 
-use core::fmt::Write as _;
 
 use blaze_ids::Hasher;
-use blaze_own::{String as OwnString, Vec as OwnVec};
+use blaze_build_script::guarded::GuardedVec;
+use blaze_own::String as OwnString;
 use bstd::cx::Cx;
 use bstd::fs::{Content, Dir, Durable, Fs, FsKind, ReadWrite};
 use bstd::mem::{Bytes, Frame};
@@ -92,12 +92,13 @@ fn detect_edition(is_bl: bool, body: &str) -> &'static str {
 pub(crate) fn synthesize<'f>(stem: &str, is_bl: bool, raw_text: &str, frame: &'f Frame) -> Synthesized<'f> {
     let package_name = sanitize_package_name(stem, frame);
 
-    let mut lines: OwnVec<&str, &'f Frame> = OwnVec::new_in(frame);
+    let scratch = blaze_own::Alloc::of(frame);
+    let mut lines = GuardedVec::new_in(scratch);
     for line in raw_text.split('\n') {
         lines.push(line.strip_suffix('\r').unwrap_or(line));
     }
 
-    let mut out_lines: OwnVec<&str, &'f Frame> = OwnVec::with_capacity_in(lines.len(), frame);
+    let mut out_lines = GuardedVec::with_capacity_in(lines.len(), scratch);
     let mut remaining = lines.as_slice();
 
     // 1. Optional `#!...` shebang on line 0 (blanked to preserve line numbers).
@@ -136,7 +137,7 @@ pub(crate) fn synthesize<'f>(stem: &str, is_bl: bool, raw_text: &str, frame: &'f
         }
     }
 
-    out_lines.extend(remaining.iter().copied());
+    out_lines.extend_from_slice(remaining);
 
     let mut source = OwnString::with_capacity_in(raw_text.len(), frame);
     for (i, line) in out_lines.iter().enumerate() {
@@ -159,10 +160,14 @@ pub(crate) fn synthesize<'f>(stem: &str, is_bl: bool, raw_text: &str, frame: &'f
     } else {
         let edition = detect_edition(is_bl, source.as_str());
         manifest.push_str("[package]\n");
-        let _ = writeln!(manifest, "name = \"{}\"", package_name.as_str());
+        manifest.push_str("name = \"");
+        manifest.push_str(package_name.as_str());
+        manifest.push_str("\"\n");
         manifest.push_str("version = \"0.1.0\"\n");
         if !has_edition {
-            let _ = writeln!(manifest, "edition = \"{edition}\"");
+            manifest.push_str("edition = \"");
+            manifest.push_str(edition);
+            manifest.push_str("\"\n");
         }
         if !fm_trim.is_empty() {
             manifest.push('\n');
@@ -241,7 +246,7 @@ pub(crate) fn prepare<'f>(
     // Only identical workspace contents can share the two independently published files.
     let mut workspace = Hasher::new(SCRIPT_PATH_DOMAIN);
     for field in [key_str.as_bytes(), synth.manifest.as_bytes(), synth.source.as_bytes()] {
-        workspace.update(&(field.len() as u64).to_le_bytes()).update(field);
+        workspace.update(&bstd::int::Cast::<usize, u64>::widen(field.len()).to_le_bytes()).update(field);
     }
     let id = workspace.finish();
     let mut hex = OwnString::with_capacity_in(16, frame);

@@ -835,14 +835,14 @@ fn image_key(target: ImageTarget, producer: &ProducerId<Native>, crates: &[Crate
         }
         // Only the root crate's own build script has `rustc-link-arg` validated (natives.rs `link_line`).
         h.update(&[u8::from(idx == 0 && c.script.is_some())]);
-        h.update(&(c.package.len() as u64).to_le_bytes()).update(c.package.as_bytes());
-        h.update(&[c.links.kind as u8]).update(&c.links.subject.0).update(&native_links::table_digest(c.table).0);
+        h.update(&bstd::int::Cast::<usize, u64>::widen(c.package.len()).to_le_bytes()).update(c.package.as_bytes());
+        h.update(&[c.links.kind.wire_byte()]).update(&c.links.subject.0).update(&native_links::table_digest(c.table).0);
         match c.script {
             None => {
                 h.update(&[0]);
             }
             Some(script) => {
-                h.update(&[1, script.name.kind as u8]).update(&script.name.subject.0).update(&script.out.0);
+                h.update(&[1, script.name.kind.wire_byte()]).update(&script.name.subject.0).update(&script.out.0);
             }
         }
     }
@@ -979,15 +979,22 @@ fn prepare_crates<'r, 'm: 's, 's>(
     };
 
     // The crates handed in, by key, to check each crate the walk reaches against.
-    let mut handed: Vec<[u8; 32], &Frame> = Vec::with_capacity_in(closure.len(), scratch);
-    handed.extend(closure.iter().map(|c| c.key.0.0));
+    let erased = blaze_own::Erased::new(scratch);
+    let alloc = erased.handle();
+    let mut handed = with alloc = alloc {
+        let mut handed = crate::guarded::Scratch::with_capacity(closure.len());
+        handed.extend_from_iter(closure.iter().map(|c| c.key.0.0));
+        handed
+    };
     handed.sort_unstable();
 
     let order = native_image::closure(&list, root, &handed, scratch);
     // Each crate's script as it ran (the deferred record, when its C was deferred), read in
     // place before any crate's C runs: a reader's `OUT_DIR` spellings are found among them
     // (native_runner_c.rs `dep_out`).
-    let mut ran: Vec<(usize, ScriptIn<'m>), &'s Frame> = Vec::with_capacity_in(order.len(), scratch);
+    let mut ran: crate::guarded::Scratch<'_, (usize, ScriptIn<'m>)> = with alloc = alloc {
+        crate::guarded::Scratch::with_capacity(order.len())
+    };
     for r in order.iter().copied() {
         let package = list.name(r);
         if handed.binary_search(&list.key(r).0.0).is_err() {
@@ -997,9 +1004,11 @@ fn prepare_crates<'r, 'm: 's, 's>(
         let Some(name) = native_image::script_name(bytes) else { return Err(NativeError::ScriptKind { package: held(package, ask) }) };
         let Some(run) = names(name) else { return Err(NativeError::NoScript { package: held(package, ask), script: name }) };
         let payload = native_image::payload_in_place(cx, store, &run).map_err(NativeError::Store)?;
-        ran.push((r, ScriptIn { name, out: run.out, payload }));
+        with alloc = alloc { ran.push((r, ScriptIn { name, out: run.out, payload })); }
     }
-    let mut done: Vec<(usize, ScriptIn<'s>), &'s Frame> = Vec::with_capacity_in(ran.len(), scratch);
+    let mut done: crate::guarded::Scratch<'_, (usize, ScriptIn<'s>)> = with alloc = alloc {
+        crate::guarded::Scratch::with_capacity(ran.len())
+    };
     let deferred_total: u32 = if c_tasks.is_some() {
         let count = ran
             .iter()
@@ -1062,7 +1071,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
                 }
             }
         };
-        done.push((r, script));
+        with alloc = alloc { done.push((r, script)); }
     }
     // done was filled in reverse order, skipping crates without scripts.
     let mut scripts = done.iter().rev().copied().peekable();
@@ -1509,30 +1518,34 @@ fn image_in_with_payload<'s, 'w>(
     // Darwin needs the link line even for a hit. Reuse these same inputs on a miss.
     let erased = blaze_own::Erased::new(scratch);
     let alloc = erased.handle();
-    let mut tables = Vec::with_capacity_in(crates.len(), scratch);
-    let mut outputs = Vec::with_capacity_in(crates.len(), scratch);
+    let (mut tables, mut outputs) = with alloc = alloc {
+        (crate::guarded::Scratch::with_capacity(crates.len()), crate::guarded::Scratch::with_capacity(crates.len()))
+    };
     for c in crates.iter() {
         match native_links::open_table(c.table, alloc) {
-            Ok(Table::Links(links)) => tables.push(links),
+            Ok(Table::Links(links)) => with alloc = alloc { tables.push(links); },
             Ok(Table::Refused(words)) => return Err(NativeError::TableRefused { package: held(c.package, ask), words: held(words, ask) }),
             Err(why) => return Err(NativeError::TableForm { package: held(c.package, ask), why }),
         }
         match c.script {
-            None => outputs.push(None),
+            None => with alloc = alloc { outputs.push(None); },
             Some(script) => match native_image::script_outputs(script.payload, ask.home_root) {
                 Ok((opened, area)) => {
                     // Held in the scratch frame for as long as the link reads the outputs.
                     let area: &blaze_world::StoredFiles = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(area, scratch));
-                    outputs.push(Some((script.out, opened.with_area(area))));
+                    with alloc = alloc { outputs.push(Some((script.out, opened.with_area(area)))); }
                 }
                 Err(why) => return Err(NativeError::Script { package: held(c.package, ask), script: script.name, why }),
             },
         }
     }
-    let mut linked = Vec::with_capacity_in(crates.len(), scratch);
-    for ((c, &output), links) in crates.iter().zip(outputs.iter()).zip(tables.iter()) {
-        linked.push(ProgramCrate { package: c.package, outputs: output, links });
-    }
+    let linked = with alloc = alloc {
+        let mut linked = crate::guarded::Scratch::with_capacity(crates.len());
+        for ((c, &output), links) in crates.iter().zip(outputs.iter()).zip(tables.iter()) {
+            linked.push(ProgramCrate { package: c.package, outputs: output, links });
+        }
+        linked
+    };
     let resolved = match native_links::program_libraries(&linked, platform, &ask.producer, alloc) {
         Ok(asked) => stubs_read(&cx, &asked, sdk, ask, scratch)?,
         Err(error) => return Err(NativeError::Link { what: "the program's libraries", words: held(bstd::mem::format_in!(scratch, "{error:?}").as_str(), ask) }),
@@ -1562,13 +1575,16 @@ fn image_in_with_payload<'s, 'w>(
     // its script's run. Pure-Rust crates with empty link tables and no build script are omitted
     // so two programs sharing a native closure write identical record bytes under one key
     // (rule 21, rule 25).
-    let mut reads = Vec::with_capacity_in(crates.len() * 2, scratch);
-    for c in crates.iter().filter(|c| contributes_native(c)) {
-        reads.push((c.links, native_links::table_digest(c.table)));
-        if let Some(script) = c.script {
-            reads.push((script.name, script.out));
+    let reads = with alloc = alloc {
+        let mut reads = crate::guarded::Scratch::with_capacity(crates.len() * 2);
+        for c in crates.iter().filter(|c| contributes_native(c)) {
+            reads.push((c.links, native_links::table_digest(c.table)));
+            if let Some(script) = c.script {
+                reads.push((script.name, script.out));
+            }
         }
-    }
+        reads
+    };
     let encoded = crate::store::record_codec::encode_selective_in(image.as_slice(), NATIVE_IMAGE_MAX_BYTES, scratch)
         .map_err(|why| NativeError::Link { what: "compressing the program's native image", words: held(bstd::mem::format_in!(scratch, "{why}").as_str(), ask) })?;
     let stored_payload = encoded.as_slice();
@@ -1631,7 +1647,8 @@ struct ResolvedStubs<'s> {
 /// through `ask.fs` under the SDK's folder into `scratch` and parsed by blaze-native tbd.rs.
 /// Linux asks for none. A stub missing or unread is refused by name ([`NativeError::Stub`]).
 fn stubs_read<'s, 'w>(cx: &Cx, asked: &[Asked<'s>], sdk: Option<blaze_apple_sdk::Sdk<'_>>, ask: &NativeAsk<'w>, scratch: &'s Frame) -> Result<ResolvedStubs<'s>, NativeError<'w>> {
-    let mut entries = Vec::with_capacity_in(asked.len(), scratch);
+    let erased = blaze_own::Erased::new(scratch);
+    let mut entries = with alloc = erased.handle() { crate::guarded::Scratch::with_capacity(asked.len()) };
     let mut installs = Vec::with_capacity_in(asked.len(), scratch);
     for one in asked {
         let Source::Stub(at) = one.source else { continue };
@@ -1661,7 +1678,7 @@ fn stubs_read<'s, 'w>(cx: &Cx, asked: &[Asked<'s>], sdk: Option<blaze_apple_sdk:
         installs.push(at.linked(bytes.as_slice()).map_err(|why| refused(StubWhy::Form(why)))?);
         let mut entry = blaze_ids::Hasher::new("blaze-cli Darwin SDK relative stub and content 1");
         entry.part(at.folder().as_bytes()).part(file_name.as_str().as_bytes()).part(bytes.as_slice());
-        entries.push(entry.finish());
+        with alloc = erased.handle() { entries.push(entry.finish()); }
     }
     // program_libraries deduplicates by kind and name. Sort only the fixed-width hashes,
     // preserving the link order of the borrowed install names.
