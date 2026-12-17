@@ -76,7 +76,7 @@ impl<const N: usize, E: Copy> ErrorVariantSet<N, E> {
         spec: UnionFaultSpec,
         coverage: &mut UnionFaultCoverage<N>,
     ) -> Option<(usize, E)> {
-        if *coverage.site_id.get_or_insert(self.site_id) != self.site_id {
+        if !coverage.bind(self.site_id) {
             return None;
         }
         if spec == UnionFaultSpec::Sweep && coverage.counts.iter().all(|c| c.injected == u64::MAX) {
@@ -98,6 +98,13 @@ impl<const N: usize, E: Copy> ErrorVariantSet<N, E> {
         }
         self.record_reach(tape);
         Some((idx, error))
+    }
+
+    /// Force one slot without drawing. The driver accounts for coverage after the case ends.
+    pub(crate) fn forced_variant(&self, tape: &Tape, slot: usize) -> Option<(usize, E)> {
+        let error = *self.variants.get(slot)?;
+        self.record_reach(tape);
+        Some((slot, error))
     }
 
     fn draw(&self, tape: &Tape, spec: UnionFaultSpec, next: Option<usize>) -> Option<usize> {
@@ -177,6 +184,10 @@ impl<const N: usize> UnionFaultCoverage<N> {
     /// Bound by the first [`ErrorVariantSet::inject`] call. Manual counts leave it unchanged.
     pub fn site_id(&self) -> Option<FaultSiteId> {
         self.site_id
+    }
+
+    pub(crate) fn bind(&mut self, site: FaultSiteId) -> bool {
+        *self.site_id.get_or_insert(site) == site
     }
 
     /// Record a manual injection. Returns false if the slot is absent or its count is at `u64::MAX`.

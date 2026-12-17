@@ -243,6 +243,16 @@ pub fn search<O: Outcome>(config: Config, body: impl FnMut(&Tape) -> O) -> Verdi
     drive(Search::new(config), body)
 }
 
+/// Observe the driver's decision and seed (`None` for supplied tapes and shrink runs).
+pub(crate) fn search_with_case_observer<O: Outcome>(
+    config: Config,
+    body: impl FnMut(&Tape) -> O,
+    observe: impl FnMut(Option<u64>, &Ended),
+) -> Verdict {
+    config.observe.refused_without_driver();
+    drive_search(Search::new(config), body, observe).0
+}
+
 /// What `ObserveMode::Enforce` says of a run that passed: under `mode` Enforce, a passing
 /// `verdict` whose `tally` has "never varied" lines fails, and this is the text it fails with
 /// (D165), naming each label; `None` when the run is not failed by it.
@@ -301,13 +311,22 @@ fn drive<O: Outcome>(search: Search, body: impl FnMut(&Tape) -> O) -> Verdict {
 }
 
 /// `drive`, giving back the search with its verdict.
+fn drive_observing<O: Outcome>(
+    search: Search,
+    body: impl FnMut(&Tape) -> O,
+) -> (Verdict, Search) {
+    drive_search(search, body, |_, _| {})
+}
+
+/// Runs proposals on one tape and record, returning the search with its verdict.
 #[expect(
     blaze::std_use,
     reason = "the hook hands a body's panic to its search through this thread's kept panic: emptied before each run, taken after it"
 )]
-fn drive_observing<O: Outcome>(
+fn drive_search<O: Outcome>(
     mut search: Search,
     mut body: impl FnMut(&Tape) -> O,
+    mut observe: impl FnMut(Option<u64>, &Ended),
 ) -> (Verdict, Search) {
     install_hook();
     let _inside = Inside::enter();
@@ -331,12 +350,21 @@ fn drive_observing<O: Outcome>(
             Next::Run(_) if runs == most_runs => break,
             Next::Run(proposal) => proposal,
         };
+        // Before the first draw the stream state is exactly Search's generated seed.
+        let seed = match &proposal.tail {
+            // Only the planted KeepsNotSimpler bug seeds a shrink candidate.
+            #[cfg(test)]
+            Tail::Seeded(_) if proposal.phase != crate::search::Phase::Generate => None,
+            Tail::Seeded(stream) => Some(stream.state()),
+            Tail::Calm => None,
+        };
         tape.reset(proposal.prefix, proposal.tail);
         KEPT.with(|kept| kept.set(None));
         let result = panic::catch_unwind(AssertUnwindSafe(|| body(&tape)));
         let kept = KEPT.with(Cell::take);
         tape.finish(&mut record);
         let ended = decide(&record, result, kept);
+        observe(seed, &ended);
         search.ran(&record, ended);
     }
     (search.run_limit(), search)

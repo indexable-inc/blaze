@@ -26,7 +26,7 @@ use blaze_own::{Alloc, cap::{BTreeSet, Heap4}};
 
 use crate::guarded::{Guard, GuardedVec, guard};
 use crate::postings::{Ask, Postings};
-use crate::{Hex, Nanos, TestId};
+use crate::{Hex, Nanos, TestId, UnifiedDispatch};
 
 /// Where a result is filed: H(test id, asks, answers), computed by the driver.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -53,6 +53,21 @@ pub struct Asked<'r> {
     pub should_panic: ShouldPanic<'r>,
     /// `#[bench]`.
     pub bench: bool,
+}
+
+/// One test with its resolved dispatch and the metadata used by the planner.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UnifiedAsked<'r> {
+    pub dispatch: UnifiedDispatch,
+    pub path: &'r str,
+    pub ignore: Option<&'r str>,
+    pub should_panic: ShouldPanic<'r>,
+}
+
+impl<'r> UnifiedAsked<'r> {
+    pub const fn to_asked(&self) -> Asked<'r> {
+        self.dispatch.to_asked(self.path, self.ignore, self.should_panic)
+    }
 }
 
 /// Why a run's pass is not kept (test.md, "Not kept, refused, own"), each by name.
@@ -83,6 +98,41 @@ pub struct Kept {
     pub test: TestId,
     pub last: Last,
     pub micros: u64,
+}
+
+/// One kept result paired with the unified dispatch policy it passed under.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UnifiedKept {
+    pub kept: Kept,
+    pub dispatch: UnifiedDispatch,
+}
+
+trait KeptRows {
+    type Row;
+    fn split(row: &Self::Row) -> (Kept, Option<UnifiedDispatch>);
+
+    fn row(&self, i: usize) -> Kept
+    where
+        Self: core::ops::Index<usize, Output = Self::Row>,
+    {
+        Self::split(&self[i]).0
+    }
+}
+
+impl KeptRows for [Kept] {
+    type Row = Kept;
+
+    fn split(row: &Kept) -> (Kept, Option<UnifiedDispatch>) {
+        (*row, None)
+    }
+}
+
+impl KeptRows for [UnifiedKept] {
+    type Row = UnifiedKept;
+
+    fn split(row: &UnifiedKept) -> (Kept, Option<UnifiedDispatch>) {
+        (row.kept, Some(row.dispatch))
+    }
 }
 
 /// A test's last outcome, as the head holds it.
@@ -152,6 +202,21 @@ pub struct Config<'r> {
 }
 
 impl Config<'_> {
+    fn allows_bench(&self, bench: bool) -> bool {
+        !bench || self.benches
+    }
+
+    /// Prefilter for listings. Pass all entries to [`Plan::decide_unified`] to preserve
+    /// [`Outcome::Bench`] and [`Effect::Unsettle`] for disabled benchmarks.
+    pub fn matches_unified(
+        &self,
+        dispatch: &UnifiedDispatch,
+        path: &str,
+        ignore: Option<&str>,
+    ) -> bool {
+        self.allows_bench(dispatch.kind().is_bench()) && self.matches_test(path, ignore.is_some())
+    }
+
     /// Select a raw test path before computing its identity or qualifying its display name.
     pub fn matches_test(&self, path: &str, ignored: bool) -> bool {
         let named = match self.filter {
@@ -249,7 +314,8 @@ pub enum Outcome {
 pub enum Effect {
     /// Print this outcome. Kept passes come at once; failures as they end.
     Report { test: TestId, outcome: Outcome },
-    /// Answer the test's last asks now, look its address up, and call [`Plan::looked`].
+    /// Answer the test's last asks now and look its address up. For a unified request,
+    /// pass the filed dispatch to [`Plan::looked_unified`]. Otherwise call [`Plan::looked`].
     Look { test: TestId },
     /// Start the test's process; kill it if it has not ended by `deadline`.
     Start { test: TestId, deadline: Nanos },
@@ -329,6 +395,7 @@ enum State {
 #[derive(Clone, Copy, Debug)]
 struct Row<'r> {
     test: TestId,
+    dispatch: Option<UnifiedDispatch>,
     should_panic: ShouldPanic<'r>,
     /// Why it runs, once it is queued.
     missed: Missed,
@@ -383,6 +450,22 @@ impl<'a, 'r> Plan<'a, 'r> {
         })
     }
 
+    /// Plan every entry, including disabled benchmarks whose kept passes may need unsettling.
+    /// Answer [`Effect::Look`] with [`Self::looked_unified`]. Even when the head's policy
+    /// matches, undoing an edit can lead back to an address filed under a weaker policy.
+    pub fn decide_unified<E: Extend<Effect>>(
+        &mut self,
+        asked: &[UnifiedAsked<'r>],
+        kept: &[UnifiedKept],
+        moved: &[Ask],
+        postings: &Postings<'_>,
+        now: Nanos,
+        out: &mut E,
+    ) -> Result<(), PlanError> {
+        let entries = asked.iter().map(|one| (one.to_asked(), Some(one.dispatch)));
+        self.decide_iter(entries, kept, moved, postings, now, out)
+    }
+
     /// Decides every asked test: filtered out (counted, not reported), reported now (ignored, a
     /// bench, a kept pass), looked up, or queued to run; then starts what fits.
     ///
@@ -397,13 +480,34 @@ impl<'a, 'r> Plan<'a, 'r> {
         now: Nanos,
         out: &mut E,
     ) -> Result<(), PlanError> {
+        self.decide_iter(asked.iter().map(|&one| (one, None)), kept, moved, postings, now, out)
+    }
+
+    fn decide_iter<I, K, E>(
+        &mut self,
+        asked: I,
+        kept: &[K],
+        moved: &[Ask],
+        postings: &Postings<'_>,
+        now: Nanos,
+        out: &mut E,
+    ) -> Result<(), PlanError>
+    where
+        I: ExactSizeIterator<Item = (Asked<'r>, Option<UnifiedDispatch>)> + Clone,
+        [K]: KeptRows<Row = K>,
+        E: Extend<Effect>,
+    {
         if self.decided {
             return Err(PlanError::Decided);
         }
         self.decided = true;
-        for (at, (a, b)) in kept.iter().zip(kept.iter().skip(1)).enumerate() {
+        let split = <[K] as KeptRows>::split;
+        // The range keeps both adjacent indices in bounds, even for an empty head.
+        for i in 1..kept.len() {
+            let a = kept.row(i - 1);
+            let b = kept.row(i);
             if a.test >= b.test {
-                return Err(PlanError::HeadOrder { row: at + 1 });
+                return Err(PlanError::HeadOrder { row: i });
             }
         }
         // Expand each changed ask once, keeping only the least one per affected test for Missed.
@@ -425,19 +529,25 @@ impl<'a, 'r> Plan<'a, 'r> {
             }
         }
 
-        let kept_count = asked.iter().filter(|one| self.lets_through(one)).count();
+        let kept_count = asked.clone().filter(|(one, _)| self.lets_through(one)).count();
         self.rows.reserve(kept_count);
         self.by_test.reserve(kept_count);
-        for one in asked {
-            let head = match kept.binary_search_by(|row| row.test.cmp(&one.test)) {
-                Ok(row) => Some(*kept.get(row).ok_or(PlanError::HeadOrder { row })?),
-                Err(_) => None,
+        for (one, asked_dispatch) in asked {
+            let (head, kept_dispatch) = match kept.binary_search_by(|row| split(row).0.test.cmp(&one.test)) {
+                Ok(row) => {
+                    let (record, dispatch) = split(kept.get(row).ok_or(PlanError::HeadOrder { row })?);
+                    (Some(record), dispatch)
+                }
+                Err(_) => (None, None),
             };
             let candidate = candidates.get(&one.test).copied();
             // A kept pass of a test not decided here, whose asks moved, is unsettled so the head
             // stays valid at the new state.
             let unsettle = matches!((head, candidate), (Some(Kept { last: Last::Passed { .. }, .. }), Some(_)));
-            if !self.lets_through(one) {
+            let head = head.filter(|_| !matches!(
+                (asked_dispatch, kept_dispatch), (Some(a), Some(b)) if a != b
+            ));
+            if !self.lets_through(&one) {
                 self.filtered = self.filtered.saturating_add(1);
                 if unsettle {
                     out.extend([Effect::Unsettle { test: one.test }]);
@@ -452,8 +562,11 @@ impl<'a, 'r> Plan<'a, 'r> {
                 }
             }
             let priority = head.map_or(u64::MAX, |row| row.micros);
-            self.rows.push(Row { test: one.test, should_panic: one.should_panic, missed: Missed::NoRecord, priority, state: State::Done });
-            let not_run = match (one.bench && !self.config.benches, one.ignore.is_some() && self.config.ignored == Ignored::Skip) {
+            self.rows.push(Row {
+                test: one.test, dispatch: asked_dispatch, should_panic: one.should_panic,
+                missed: Missed::NoRecord, priority, state: State::Done,
+            });
+            let not_run = match (!self.config.allows_bench(one.bench), one.ignore.is_some() && self.config.ignored == Ignored::Skip) {
                 (true, _) => Some(Outcome::Bench),
                 (false, true) => Some(Outcome::Ignored),
                 (false, false) => None,
@@ -492,6 +605,19 @@ impl<'a, 'r> Plan<'a, 'r> {
     /// Apply the same selection as the suite prefilter and `blaze test --list`.
     pub fn lets_through(&self, one: &Asked<'_>) -> bool {
         self.config.matches_test(one.path, one.ignore.is_some())
+    }
+
+    /// Prefilter for listings. Use [`Self::decide_unified`] on the full request to preserve
+    /// [`Outcome::Bench`] and [`Effect::Unsettle`] for disabled benchmarks.
+    pub fn lets_through_unified(
+        &self,
+        dispatch: &UnifiedDispatch,
+        path: &str,
+        ignore: Option<&str>,
+        should_panic: ShouldPanic<'_>,
+    ) -> bool {
+        let asked = dispatch.to_asked(path, ignore, should_panic);
+        self.config.allows_bench(asked.bench) && self.lets_through(&asked)
     }
 
     fn look(&mut self, at: usize, test: TestId, missed: Missed, out: &mut impl Extend<Effect>) -> Result<(), PlanError> {
@@ -550,14 +676,49 @@ impl<'a, 'r> Plan<'a, 'r> {
         self.by_test.get(&test).copied()
     }
 
+    /// The dispatch requested for a selected unified test.
+    pub fn dispatch_of(&self, test: TestId) -> Option<UnifiedDispatch> {
+        self.rows.get(self.row_of(test)?)?.dispatch
+    }
+
+    /// Reuse a historical pass only if its filed dispatch matches the requested policy.
+    pub fn looked_unified(
+        &mut self,
+        test: TestId,
+        found_dispatch: Option<UnifiedDispatch>,
+        now: Nanos,
+        out: &mut impl Extend<Effect>,
+    ) -> Result<(), PlanError> {
+        let Some(at) = self.row_of(test) else { return Err(PlanError::NotLooking { test }) };
+        let row = self.rows.get(at).ok_or(PlanError::NotLooking { test })?;
+        let accepted = match (row.dispatch, found_dispatch) {
+            (Some(expected), Some(actual)) => expected == actual,
+            (None, Some(_)) | (Some(_), None) | (None, None) => false,
+        };
+        self.finish_looked(at, test, accepted, now, out)
+    }
+
     /// The answer to [`Effect::Look`]: whether a pass is filed at the address the test's last
-    /// asks answer now.
+    /// asks answer now. Unified rows require dispatch validation via [`Self::looked_unified`].
     pub fn looked(&mut self, test: TestId, found: bool, now: Nanos, out: &mut impl Extend<Effect>) -> Result<(), PlanError> {
         let Some(at) = self.row_of(test) else { return Err(PlanError::NotLooking { test }) };
+        let row = self.rows.get(at).ok_or(PlanError::NotLooking { test })?;
+        let accepted = found && row.dispatch.is_none();
+        self.finish_looked(at, test, accepted, now, out)
+    }
+
+    fn finish_looked(
+        &mut self,
+        at: usize,
+        test: TestId,
+        accepted: bool,
+        now: Nanos,
+        out: &mut impl Extend<Effect>,
+    ) -> Result<(), PlanError> {
         let row = self.rows.get_mut(at).ok_or(PlanError::NotLooking { test })?;
         let State::Looking { missed } = row.state else { return Err(PlanError::NotLooking { test }) };
         self.looking -= 1;
-        if found {
+        if accepted {
             row.state = State::Done;
             out.extend([Effect::Report { test, outcome: Outcome::Cached(Basis::Answers) }]);
         } else if self.fail_fast_triggered {
