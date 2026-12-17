@@ -450,6 +450,14 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, t: Ty) -> Result<(), Sol
     match tys.kind(t) {
         TyKind::Bool => out.push(header(T_BOOL, 0)),
         TyKind::Char => out.push(header(T_CHAR, 0)),
+        // Bits is public. Reject widths the decoder cannot read, including
+        // oversized signed constants that would decode as unsigned.
+        TyKind::Int(IntTy::Bits(w))
+        | TyKind::Uint(UintTy::Bits(w))
+        | TyKind::ConstValue(ValTy::Int(IntTy::Bits(w)), _)
+        | TyKind::ConstValue(ValTy::Uint(UintTy::Bits(w)), _) if !IntTy::is_arbitrary_width(w.get()) => {
+            return Err(SolveError::Malformed(Malformed::Canonical { at: out.len() as u32 }));
+        }
         TyKind::Int(i) => {
             out.push(header(T_INT, 0));
             out.push(i.code());
@@ -571,16 +579,8 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, t: Ty) -> Result<(), Sol
             out.push(i);
         }
         TyKind::ConstValue(t, v) => {
-            // The public Bits payload is NonZeroU8. An oversized signed
-            // width can otherwise encode as a valid unsigned width.
-            let code = t.code();
-            if matches!(t, ValTy::Int(IntTy::Bits(_)) | ValTy::Uint(UintTy::Bits(_)))
-                && ValTy::from_code(code) != Some(t)
-            {
-                return Err(SolveError::Malformed(Malformed::Canonical { at: out.len() as u32 }));
-            }
             out.push(header(T_CONST, 0));
-            out.push(code);
+            out.push(t.code());
             if let ValTy::Enum(d) = t {
                 push_def(out, d);
             }

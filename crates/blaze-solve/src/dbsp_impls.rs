@@ -612,7 +612,7 @@ impl<'storage> DbspImplIndex<'storage> {
         let batch = ZSet::consolidate(edits.map(ImplChange::entry))?;
         let batch = LinearGuard::new(batch, move |v: ZSet<ImplKey>| v.drop_with(alloc));
         let applied = stats.delta_impls_applied.checked_add(batch.len() as u64).ok_or(ZSetError::DeltaCountOverflow)?;
-        let mut retired = LinearGuard::new(Set::<Def>::new(), move |v: Set<Def>| v.drop_with(alloc));
+        let mut retired = LinearGuard::new(OrderSet::<Def>::new(), move |v: OrderSet<Def>| v.drop_with(alloc));
         let mut added = LinearGuard::new(OrderSet::<Def>::new(), move |v: OrderSet<Def>| v.drop_with(alloc));
         for ZEntry { key, weight } in batch.entries() {
             if key.head.0 != key.row.shape || matches!(key.head.0, Shape::AnyInt | Shape::AnyFloat) {
@@ -649,7 +649,7 @@ impl<'storage> DbspImplIndex<'storage> {
             OrderSet::<(TraitId, SelfHeadKey)>::new(),
             move |v: OrderSet<(TraitId, SelfHeadKey)>| v.drop_with(alloc),
         );
-        let mut blankets = LinearGuard::new(Set::<TraitId>::new(), move |v: Set<TraitId>| v.drop_with(alloc));
+        let mut blankets = LinearGuard::new(OrderSet::<TraitId>::new(), move |v: OrderSet<TraitId>| v.drop_with(alloc));
         for ZEntry { key, weight } in batch.entries() {
             let old = self.impl_weight(key.trait_id, key.head, &key.row);
             let next = old + weight;
@@ -699,7 +699,7 @@ impl<'storage> DbspImplIndex<'storage> {
     fn invalidate_impl_join(
         &mut self,
         touched: &OrderSet<(TraitId, SelfHeadKey)>,
-        blankets: &Set<TraitId>,
+        blankets: &OrderSet<TraitId>,
         headers: impl Iterator<Item = Def>,
     ) -> Set<u128> using alloc: Alloc<'storage> {
         let mut invalid = LinearGuard::new(Set::<u128>::new(), move |v: Set<u128>| v.drop_with(alloc));

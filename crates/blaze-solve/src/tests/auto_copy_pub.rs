@@ -237,6 +237,38 @@ fn auto_structural_pub_solver_cases() {
 }
 
 #[test]
+fn structural_defaults_require_their_lang_items() -> Result<(), crate::Stop> {
+    use crate::assembly::Goal;
+    use crate::error::{SolveError, Stop};
+    use crate::eval::Solver;
+    use crate::term::{List, Polarity, Pred, TyKind, TypingMode};
+    use crate::testing::{tys::TestTys, world::{World, def_of}};
+    use crate::tys::Tys;
+
+    // A unit struct has no field goals to hide a missing prerequisite.
+    for (declarations, name) in [
+        ("lang(blaze_debug) trait Debug\nauto_structural_pub struct Unit", "Debug"),
+        ("lang(sized) trait Sized\nlang(blaze_eq) trait Eq\nauto_structural_pub struct Unit", "Eq"),
+    ] {
+        let file = parse_file(declarations).expect("structural declarations");
+        let decls: std::vec::Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
+        let world = World::build(&decls).expect("structural world");
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut solver = Solver::new_in(alloc);
+        let mut tys = TestTys::new();
+        let mut reads = blaze_own::Vec::new_in(alloc);
+        let env = solver.env(&mut tys, &world, &[], &mut reads)?;
+        let unit = tys.mk(TyKind::Adt(def_of("adt", "Unit"), List::EMPTY))?;
+        let args = tys.mk_list(&[unit])?;
+        let pred = Pred::Trait { trait_: def_of("trait", name), args, polarity: Polarity::Positive };
+        let goal = Goal { env, pred, bound: 0 };
+        let answer = solver.evaluate(&mut tys, &world, TypingMode::Analysis, goal, &mut reads);
+        assert!(matches!(answer, Err(Stop::Error(SolveError::Malformed(_)))), "{name}: {answer:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn builtin_lifetimes_and_dyn_upcasts() {
     let cases = r#"
 case unsize_preserves_prefix = builtin.rs::step_struct_unsize
@@ -261,4 +293,25 @@ goal dyn Derived: Unsize<dyn Pending> => dyn_undecided
     run_text("builtin_lifetimes", &prelude, cases, &|_| true, &mut report).expect("cases parse");
     assert_eq!(report.cases, 3);
     assert!(report.failures.is_empty(), "{:#?}", report.failures);
+}
+
+#[test]
+fn auto_summary_rejects_late_lifetimes() {
+    // The third type argument is Rc<u8>. Treating slot two as the third type
+    // would prove Send for u8 instead, both directly and inside Wrapper.
+    let cases = r#"
+struct Last<A, B, C>(C)
+struct Wrapper<T>(Last<u8, 'static, u8, T>)
+case late_direct = structural.rs::step_auto_in
+goal Last<u8, 'static, u8, Rc<u8>>: Send => no
+case late_nested = auto_summary.rs::walk_field
+goal Wrapper<Rc<u8>>: Send => no
+"#;
+    let prelude = parse_file(PRELUDE).expect("prelude parses");
+    let mut report = Report::default();
+    run_text("late_lifetime", &prelude, cases, &|_| true, &mut report).expect("cases parse");
+    assert_eq!(report.failures.len(), 2, "{:#?}", report.failures);
+    for failure in report.failures {
+        assert!(failure.contains("stop Error(Malformed("), "{failure}");
+    }
 }

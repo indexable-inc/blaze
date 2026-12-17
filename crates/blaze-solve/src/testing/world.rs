@@ -2,7 +2,7 @@
 //! lowered into one portable table and the records `Facts` answers with, and the lowering of a
 //! case's goals into the arena.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::format;
 use std::string::{String, ToString};
 use std::vec::Vec;
@@ -1192,36 +1192,32 @@ impl World {
 
     /// `HAS_DROP` and the impl buckets, once every declaration is lowered.
     fn finish(&mut self) {
-        if let Some(&drop) = self.langs.get(&Lang::Drop) {
-            for i in self.impls.values() {
-                if i.trait_ != drop {
-                    continue;
-                }
-                let self_ty = self.table.lists[i.args.start as usize];
-                if let TyKind::Adt(d, _) = self.table.nodes[self_ty.0 as usize] {
-                    if let Some(a) = self.adts.get_mut(&d) {
+        let drop_trait = self.langs.get(&Lang::Drop).copied();
+        // Impls in a fixed order (by key), then bucketed per trait and shape.
+        let mut order: Vec<Def> = self.impls.keys().copied().collect();
+        order.sort();
+        let mut by_trait: BTreeMap<Def, Vec<(Def, Shape)>> = BTreeMap::new();
+        for d in order {
+            let i = &self.impls[&d];
+            let self_ty = self.table.lists[i.args.start as usize];
+            let kind = self.table.nodes[self_ty.0 as usize];
+            if drop_trait == Some(i.trait_) {
+                if let TyKind::Adt(adt, _) = kind {
+                    if let Some(a) = self.adts.get_mut(&adt) {
                         a.flags.0 |= AdtFlags::HAS_DROP;
                     }
                 }
             }
-        }
-        // Impls in a fixed order (by key), then bucketed per trait and shape.
-        let mut order: Vec<Def> = self.impls.keys().copied().collect();
-        order.sort();
-        let mut by_trait: HashMap<Def, Vec<(Def, Shape)>> = HashMap::new();
-        for d in order {
-            let i = &self.impls[&d];
-            let self_ty = self.table.lists[i.args.start as usize];
             // Filed as the solver asks (object_shape.rs): an object by its principal.
             let (nodes, lists) = (&self.table.nodes, &self.table.lists);
             let first = |l: List| if l.len > 0 { Some(nodes[lists[l.start as usize].0 as usize]) } else { None };
-            let shape = crate::object_shape::shape_with_principal(nodes[self_ty.0 as usize], first).unwrap_or(Shape::Blanket);
+            let shape = crate::object_shape::shape_with_principal(kind, first).unwrap_or(Shape::Blanket);
             by_trait.entry(i.trait_).or_default().push((d, shape));
         }
         for (tr, impls) in by_trait {
             // Append each impl in key order to its exact and numeric family buckets.
             // No pass over all impls per distinct head. Blanket candidates stay last.
-            let mut groups: HashMap<Shape, Vec<Def>> = HashMap::new();
+            let mut groups: BTreeMap<Shape, Vec<Def>> = BTreeMap::new();
             let mut blanket = Vec::new();
             for s in [Shape::Blanket, Shape::AnyInt, Shape::AnyFloat] {
                 groups.insert(s, Vec::new());

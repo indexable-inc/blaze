@@ -1176,8 +1176,8 @@ impl<'storage> IncrementalTraitSolver<'storage> {
 
         // Phase 0: Validate the entire consolidated delta before mutating any state (atomic).
         let mut activating = LinearGuard::new(
-            Set::<ImplId>::new(),
-            move |v: Set<ImplId>| v.drop_with(alloc),
+            OrderSet::<ImplId>::new(),
+            move |v: OrderSet<ImplId>| v.drop_with(alloc),
         );
         let mut retiring = LinearGuard::new(
             Set::<ImplId>::new(),
