@@ -33,13 +33,17 @@ impl<'a> ByteQueue<'a> {
     pub(crate) fn pop_front(&mut self) -> Option<u8> {
         self.0.0.pop_front()
     }
-}
 
-impl core::ops::Deref for ByteQueue<'_> {
-    type Target = VecDeque<u8>;
+    pub(crate) fn len(&self) -> usize {
+        self.0.0.len()
+    }
 
-    fn deref(&self) -> &Self::Target {
-        &self.0.0
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.0.is_empty()
+    }
+
+    pub(crate) fn iter(&self) -> blaze_own::cap::DequeIter<'_, u8> {
+        self.0.0.iter()
     }
 }
 
@@ -342,7 +346,8 @@ impl Eq for GuardedString<'_> {}
 
 impl fmt::Write for GuardedString<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        self.try_push_str(text).map_err(|_| fmt::Error)
+        // fmt::Write has a single failure code. Fallible callers use try_push_str directly.
+        if self.try_push_str(text).is_err() { Err(fmt::Error) } else { Ok(()) }
     }
 }
 

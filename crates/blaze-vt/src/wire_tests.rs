@@ -779,9 +779,9 @@ fn kitty_placeholder_cells() {
     let t = fed(10, 3, "\x1b[38;5;5m\u{10EEEE}\u{305}\u{305}x".as_bytes());
     let cells = t.kitty_cells();
     let s = t.screen();
-    let r = s.r(0) as u64;
+    let r = u64::try_from(s.r(0)).expect("first row fits u64");
     assert!(cells.row_flagged(r));
-    assert!(!cells.row_flagged(s.r(1) as u64));
+    assert!(!cells.row_flagged(u64::try_from(s.r(1)).expect("second row fits u64")));
     let c = cells.cell(crate::kitty::storage::ScreenPoint { row: r, col: 0 });
     assert_eq!(c.codepoint, '\u{10EEEE}');
     assert_eq!(c.fg, Color::Palette(5));

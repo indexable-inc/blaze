@@ -124,7 +124,7 @@ mod tests {
         refused(Down::Bytes { record: RecordId([1; 32]), at: 10, total: 9, part: &[1] }, "a part of a record's bytes that ends past its total");
         refused(Down::Bytes { record: RecordId([1; 32]), at: 5, total: 9, part: &[1; 5] }, "a part of a record's bytes that ends past its total");
         refused(Down::Bytes { record: RecordId([1; 32]), at: 0, total: BYTES_RECORD_MOST + 1, part: &[1] }, "a record's total longer than BYTES_RECORD_MOST (1 GiB)");
-        let long = std::vec![0u8; BYTES_PART_MOST as usize + 1];
-        refused(Down::Bytes { record: RecordId([1; 32]), at: 0, total: long.len() as u64, part: &long }, "a part of a record's bytes longer than BYTES_PART_MOST (4 MiB)");
+        let long = std::vec![0u8; usize::try_from(BYTES_PART_MOST).expect("4 MiB") + 1];
+        refused(Down::Bytes { record: RecordId([1; 32]), at: 0, total: crate::wide(long.len()), part: &long }, "a part of a record's bytes longer than BYTES_PART_MOST (4 MiB)");
     }
 }

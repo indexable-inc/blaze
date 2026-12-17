@@ -264,7 +264,7 @@ fn collect_probe_env<'s>(
     env_pairs: &mut CapVec<(&'s str, std::string::String)>,
     alloc: Alloc<'_>,
 ) -> Result<(), std::string::String> {
-    let Some(names) = probe_check::needed_env_names(snippet) else {
+    let Some(names) = (with alloc = alloc { probe_check::needed_env_names(snippet) }) else {
         return Err(format!("probe exceeds {} quoted names", probe_check::MOST_NAMES));
     };
     let bootstrap: &'s str = "RUSTC_BOOTSTRAP";
@@ -685,9 +685,9 @@ mod tests {
                 }
             }
         }
-        let mut bytes = std::vec::Vec::new();
+        let mut bytes = FixedVec::<u8, 2>::new();
         read_bounded(Input(0), 2, |chunk| {
-            bytes.extend_from_slice(chunk);
+            bytes.try_extend(chunk.iter().copied()).expect("within read budget");
             Ok(())
         }).expect("interrupted read");
         let error = read_bounded(Input(0), 2, |_| Err(io::ErrorKind::OutOfMemory.into()))

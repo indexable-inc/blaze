@@ -40,10 +40,10 @@ enum Op {
 }
 
 fn draw_op(tape: &Tape) -> Op {
-    let slot = tape.int_in(0..=15, "slot") as u32;
-    let dt = tape.int_in(0..=50, "dt") as u64;
+    let slot = u32::try_from(tape.int_in(0i32..=15, "slot")).expect("bounded draw");
+    let dt = u64::try_from(tape.int_in(0i32..=50, "dt")).expect("bounded draw");
     match tape.int_in(0..=9, "op") {
-        0..=3 => Op::Call { slot, delta: (tape.int_in(1..=4, "frame") as u64) * 16, dt },
+        0..=3 => Op::Call { slot, delta: u64::try_from(tape.int_in(1i32..=4, "frame")).expect("bounded draw") * 16, dt },
         4 | 5 => Op::TailCall { slot, dt },
         6 | 7 => Op::Return { dt },
         8 => Op::Unwind { drop_frames: tape.int_in(1..=4, "drop"), dt },
@@ -272,7 +272,7 @@ fn shadow_stack_refines_model_under_calls_tail_calls_and_unwinds() {
 fn shadow_stack_deep_recursion_overflows_cleanly_without_corrupting_lr() {
     let mut ops = Vec::new();
     for i in 0..(SHADOW_DEPTH + 16) {
-        ops.push(Op::Call { slot: (i % 8) as u32, delta: 16, dt: 1 });
+        ops.push(Op::Call { slot: u32::try_from(i % 8).expect("small index"), delta: 16, dt: 1 });
     }
     for _ in 0..(SHADOW_DEPTH + 16) {
         ops.push(Op::Return { dt: 1 });

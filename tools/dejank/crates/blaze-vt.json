@@ -1,5 +1,7 @@
 {
   "crate": "blaze-vt",
+  "edition_2026_11_ready": true,
+  "edition_2026_11_blockers": [],
   "status": "clean",
   "wave": 2,
   "last_pr": 4181,
@@ -193,6 +195,45 @@
         "crates/blaze-vt/src/terminal/dispatch.rs",
         "crates/blaze-vt/src/terminal/mod.rs"
       ]
+    },
+    {
+      "lane": "H445",
+      "severity": "P1",
+      "summary": "Remove VT edition blockers and review H406 allocator ownership and reply callers.",
+      "mechanism": "Use explicit Payload slices and Outline point and contour views. Account for glyph allocation capacity separately. Use checked conversions in tests, typed protocol errors, bounded palette and mode selection, and shared decimal encoding. Preserve low-byte SGR truncation and signed mouse draws.",
+      "files": [
+        "crates/blaze-vt/src/color.rs",
+        "crates/blaze-vt/src/dcs/tests.rs",
+        "crates/blaze-vt/src/input/key.rs",
+        "crates/blaze-vt/src/input/key_tests.rs",
+        "crates/blaze-vt/src/input/mod.rs",
+        "crates/blaze-vt/src/input/mouse.rs",
+        "crates/blaze-vt/src/inventory_tests.rs",
+        "crates/blaze-vt/src/kitty/apc.rs",
+        "crates/blaze-vt/src/kitty/command.rs",
+        "crates/blaze-vt/src/kitty/exec.rs",
+        "crates/blaze-vt/src/kitty/glyph/glossary.rs",
+        "crates/blaze-vt/src/kitty/glyph/glyf.rs",
+        "crates/blaze-vt/src/kitty/glyph/request.rs",
+        "crates/blaze-vt/src/kitty/image.rs",
+        "crates/blaze-vt/src/kitty/mod.rs",
+        "crates/blaze-vt/src/kitty/num.rs",
+        "crates/blaze-vt/src/kitty/storage.rs",
+        "crates/blaze-vt/src/kitty/unicode.rs",
+        "crates/blaze-vt/src/osc.rs",
+        "crates/blaze-vt/src/page.rs",
+        "crates/blaze-vt/src/parser.rs",
+        "crates/blaze-vt/src/reply.rs",
+        "crates/blaze-vt/src/screen.rs",
+        "crates/blaze-vt/src/screen_tests.rs",
+        "crates/blaze-vt/src/sgr.rs",
+        "crates/blaze-vt/src/snapshot.rs",
+        "crates/blaze-vt/src/snapshot_tests.rs",
+        "crates/blaze-vt/src/terminal/dispatch.rs",
+        "crates/blaze-vt/src/terminal/kitty.rs",
+        "crates/blaze-vt/src/terminal/modes.rs",
+        "crates/blaze-vt/src/wire_tests.rs"
+      ]
     }
   ],
   "open": [
@@ -225,6 +266,8 @@
     "H320 reviewed all 42 production Rust files. Allocation caps, deterministic ordering, no_std, forbid(unsafe_code) and public signatures are preserved. No explicit panic sites, unchecked input indexing, partial_cmp unwraps, finite-enum wildcard arms or listed Stage-0 traps found. Static review only. No builds or tests ran.",
     "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Migrate terminal and screen storage and replace silent casts. No compilation, lint execution or tests ran.",
     "H406 repository-wide source search found no external reply encoder calls. Snapshot and host reply transfers require a coordinated port. No blaze-std dependency. Static review only, no compilation or tests.",
-    "H406 retains scoped with alloc bindings for cap growth and map mutation. crates/parser/src/tests/regions_using.rs covers with_expr_bare_and_paren_forms under Edition::CURRENT, which crates/edition/src/lib.rs defines as Edition2024. crates/blaze-own/src/cap.rs requires the capability and provides no explicit try_push_in or try_extend_from_slice_in methods. Both reply destinations truncate to the starting length on allocation refusal."
+    "H406 retains scoped with alloc bindings for cap growth and map mutation. crates/parser/src/tests/regions_using.rs covers with_expr_bare_and_paren_forms under Edition::CURRENT, which crates/edition/src/lib.rs defines as Edition2024. crates/blaze-own/src/cap.rs requires the capability and provides no explicit try_push_in or try_extend_from_slice_in methods. Both reply destinations truncate to the starting length on allocation refusal.",
+    "H445 static review found no workspace use of Payload or Outline deref coercions outside blaze-vt. The harness-vt and blaze-shell host transfers remain unchanged. Reviewed H406 reply rollback, cap growth, map mutation, guard cleanup and page recycling against blaze-own. No external callsite mismatch found.",
+    "H445 marks the crate ready by source and manifest inspection only. Its normal dependencies are workspace paths. Test-only extern crate alloc and the retained host Vec types do not match LegacyVecInBlazeEdition in blaze-lint. No build or tests ran."
   ]
 }

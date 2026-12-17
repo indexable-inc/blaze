@@ -54,14 +54,14 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
                     b'A' => Charset::British,
                     _ => Charset::DecSpecial,
                 };
-                let slot = match esc.intermediates {
-                    [b'('] => Slot::G0,
-                    [b')'] => Slot::G1,
-                    [b'*'] => Slot::G2,
-                    [b'+'] => Slot::G3,
+                let [g0, g1, g2, g3] = &mut self.scr().charset.sets;
+                match esc.intermediates {
+                    [b'('] => *g0 = set,
+                    [b')'] => *g1 = set,
+                    [b'*'] => *g2 = set,
+                    [b'+'] => *g3 = set,
                     _ => return self.unsupported(),
-                };
-                self.scr().charset.sets[slot.index()] = set;
+                }
             }
             b'7' if none => self.save_cursor(),
             b'8' if none => self.restore_cursor(),
@@ -472,7 +472,10 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                 }
                 [b'>'] => match params {
                     [f] if *f > 31 => self.unsupported(),
-                    [f] => self.scr().kitty.push(f.to_le_bytes()[0]),
+                    [f] => {
+                        let [flags, _] = f.to_le_bytes();
+                        self.scr().kitty.push(flags);
+                    }
                     _ => self.scr().kitty.push(0),
                 },
                 [b'<'] => {
@@ -490,7 +493,8 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
                         3 => KittySet::Not,
                         _ => return self.unsupported(),
                     };
-                    self.scr().kitty.set(how, flags.to_le_bytes()[0]);
+                    let [flags, _] = flags.to_le_bytes();
+                    self.scr().kitty.set(how, flags);
                 }
                 _ => self.unsupported(),
             },

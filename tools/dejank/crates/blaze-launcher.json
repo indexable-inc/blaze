@@ -1,5 +1,12 @@
 {
   "crate": "blaze-launcher",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "The hosted binary in src/main.rs lacks #![no_std]. Both entry paths depend on Rust std, including bootstrap filesystem and CLI I/O in src/bootstrap.rs, process, socket, thread and viewer support in src/unix.rs, and std-backed bootstrap test fixtures.",
+    "Direct bstd paths remain in src/bootstrap_stream.rs (Unix SafeRelPath) and src/unix.rs (hosting, args, env, io, eintr_retry and the test ScopeGuard).",
+    "src/unix.rs still has unopted unsafe Unix ABI, descriptor, environment, callback and embedded-image operations. src/comptime.rs uses unsafe code for the child exit binding.",
+    "tests/run_mode.rs uses Rust std, bstd::test, unsafe blocks at lines 101 and 163 and casts at lines 260, 467, 737 and 777. This integration test is outside H445 write scope."
+  ],
   "status": "clean",
   "wave": 2,
   "last_pr": 4181,
@@ -115,6 +122,19 @@
         "crates/blaze-launcher/src/comptime.rs",
         "crates/blaze-launcher/src/unix.rs"
       ]
+    },
+    {
+      "lane": "H445",
+      "severity": "P1",
+      "summary": "Align cache-hit fixtures with authenticated streaming and remove source casts, unchecked production indexing and discarded error conversions.",
+      "mechanism": "Exercise verified cached frames, damaged frame magic at feed, mismatched SHA-256 at finish and abort cleanup independently. Use pointer addresses for alignment, share typed callback address conversions, split the fixed nonce buffer and bounds-check the volatile bundle marker. Report transport and argument allocation causes, retain ENOMEM and Frame at the protocol boundary, and use Timespec::from_duration for polling.",
+      "files": [
+        "crates/blaze-launcher/src/bootstrap.rs",
+        "crates/blaze-launcher/src/bootstrap_stream.rs",
+        "crates/blaze-launcher/src/comptime.rs",
+        "crates/blaze-launcher/src/main.rs",
+        "crates/blaze-launcher/src/unix.rs"
+      ]
     }
   ],
   "open": [],
@@ -124,6 +144,7 @@
     "notes": "Thin host launcher executable driving blaze-launch and blaze-launch-rt; clean after H39 (#3920) and H86 (#3966)."
   },
   "conclusions": [
+    "H445 static review of #4276 found no external Rust callers of this binary's private APIs. The Unix blaze-std dependency exports bstd and non-Unix bootstrap uses its native path validator. Checked borrowed CLI lifetimes, queue and manifest teardown, abort reuse, ScopeGuard, and the child Transport allocator and process-lifetime ownership. StreamBundleDecoder::feed_raw_segments verifies cached bytes before handing them to the callback. The corrected fixtures distinguish this check from the final transport pin. No builds, lint execution or tests ran.",
     "Exclusive store publication, FD 4 O_CLOEXEC, EINTR-safe framing, and checked bundle bounds were hardened in H39 (#3920).",
     "Additive completion-v1 NormalReturn/PanicPayload signaling and pre-opened O_NOFOLLOW marker files are ready for blaze-cli opt-in without breaking legacy callers (#3966).",
     "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt found zero remaining framing, FD, version, or signal mismatches (#3966).",

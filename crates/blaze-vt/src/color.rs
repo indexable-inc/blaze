@@ -78,18 +78,21 @@ fn from_hex(value: &[u8]) -> Result<u8, InvalidFormat> {
         _ => 0xFFFF,
     };
     // At most 0xFFFF * 255 / 1, so it fits; the quotient is at most 255.
-    u8::try_from(color * 255 / divisor).map_err(|_| InvalidFormat)
+    let Ok(channel) = u8::try_from(color * 255 / divisor) else { return Err(InvalidFormat) };
+    Ok(channel)
 }
 
 /// A float in 0.0–1.0, scaled to 0–255 and truncated (color.zig:596 `fromIntensity`).
 fn from_intensity(value: &[u8]) -> Result<u8, InvalidFormat> {
-    let s = core::str::from_utf8(value).map_err(|_| InvalidFormat)?;
-    let i: f64 = s.parse().map_err(|_| InvalidFormat)?;
+    let Ok(s) = core::str::from_utf8(value) else { return Err(InvalidFormat) };
+    let Ok(i) = s.parse::<f64>() else { return Err(InvalidFormat) };
     if i.is_nan() || !(0.0..=1.0).contains(&i) {
         return Err(InvalidFormat);
     }
     // Truncate only the fractional part, as Zig's @intFromFloat does.
-    u8::try_from(crate::kitty::num::trunc_u32(i * 255.0)).map_err(|_| InvalidFormat)
+    let intensity = crate::kitty::num::trunc_u32(i * 255.0);
+    let Ok(channel) = u8::try_from(intensity) else { return Err(InvalidFormat) };
+    Ok(channel)
 }
 
 /// `std.mem.trim`: strip any of `set` from both ends.
@@ -196,35 +199,28 @@ pub type Palette = [Rgb; 256];
 pub const DEFAULT_PALETTE: Palette = default_palette();
 
 const fn default_palette() -> Palette {
-    let mut p = [Rgb { r: 0, g: 0, b: 0 }; 256];
-    let mut i = 0;
-    while i < 16 {
-        p[i] = BASE16[i];
-        i += 1;
-    }
     const fn level(v: u8) -> u8 {
         if v == 0 { 0 } else { v * 40 + 55 }
     }
-    let mut r = 0;
-    while r < 6 {
-        let mut g = 0;
-        while g < 6 {
-            let mut b = 0;
-            while b < 6 {
-                p[i] = rgb(level(r), level(g), level(b));
-                i += 1;
-                b += 1;
-            }
-            g += 1;
+    let mut p = [rgb(0, 0, 0); 256];
+    let mut slots: &mut [Rgb] = &mut p;
+    let mut named: &[Rgb] = &BASE16;
+    let mut n = 0u8;
+    while let Some((slot, rest)) = slots.split_first_mut() {
+        slots = rest;
+        if let Some((color, tail)) = named.split_first() {
+            *slot = *color;
+            named = tail;
+        } else {
+            // The 216 cube entries count blue fastest, then green, then red.
+            *slot = if n < 216 {
+                rgb(level(n / 36), level(n / 6 % 6), level(n % 6))
+            } else {
+                let v = (n - 216) * 10 + 8;
+                rgb(v, v, v)
+            };
+            n += 1;
         }
-        r += 1;
-    }
-    let mut k: u8 = 0;
-    while k < 24 {
-        let v = k * 10 + 8;
-        p[i] = rgb(v, v, v);
-        i += 1;
-        k += 1;
     }
     p
 }
@@ -234,14 +230,23 @@ const fn default_palette() -> Palette {
 pub struct PaletteMask([u64; 4]);
 
 impl PaletteMask {
+    fn word<T>([a, b, c, d]: [T; 4], i: u8) -> T {
+        match i {
+            0..=63 => a,
+            64..=127 => b,
+            128..=191 => c,
+            192..=255 => d,
+        }
+    }
+
     pub fn set(&mut self, i: u8) {
-        self.0[usize::from(i >> 6)] |= 1 << (i & 63);
+        *Self::word(self.0.each_mut(), i) |= 1 << (i & 63);
     }
     pub fn unset(&mut self, i: u8) {
-        self.0[usize::from(i >> 6)] &= !(1 << (i & 63));
+        *Self::word(self.0.each_mut(), i) &= !(1 << (i & 63));
     }
     pub fn is_set(&self, i: u8) -> bool {
-        self.0[usize::from(i >> 6)] & (1 << (i & 63)) != 0
+        Self::word(self.0, i) & (1 << (i & 63)) != 0
     }
     pub fn count(&self) -> u32 {
         self.0.iter().map(|w| w.count_ones()).sum()
@@ -275,13 +280,18 @@ impl DynamicPalette {
     }
 
     pub fn set(&mut self, i: u8, color: Rgb) {
-        self.current[usize::from(i)] = color;
-        self.mask.set(i);
+        if let Some(slot) = self.current.get_mut(usize::from(i)) {
+            *slot = color;
+            self.mask.set(i);
+        }
     }
 
     pub fn reset(&mut self, i: u8) {
-        self.current[usize::from(i)] = self.original[usize::from(i)];
-        self.mask.unset(i);
+        let index = usize::from(i);
+        if let (Some(slot), Some(original)) = (self.current.get_mut(index), self.original.get(index)) {
+            *slot = *original;
+            self.mask.unset(i);
+        }
     }
 
     pub fn reset_all(&mut self) {
@@ -304,8 +314,10 @@ impl DynamicPalette {
     pub fn change_default(&mut self, def: Palette) {
         self.original = def;
         let mut current = def;
-        for i in self.mask.iter() {
-            current[usize::from(i)] = self.current[usize::from(i)];
+        for i in self.mask.iter().map(usize::from) {
+            if let (Some(slot), Some(&color)) = (current.get_mut(i), self.current.get(i)) {
+                *slot = color;
+            }
         }
         self.current = current;
     }
@@ -1542,9 +1554,9 @@ mod tests {
     fn encode_round_trips() {
         blaze_sim::check(blaze_sim::Config::cases(300), |tape| {
             let v = c(
-                tape.int_in(0..=255, "r") as u8,
-                tape.int_in(0..=255, "g") as u8,
-                tape.int_in(0..=255, "b") as u8,
+                u8::try_from(tape.int_in(0..=255i32, "r")).expect("8-bit red"),
+                u8::try_from(tape.int_in(0..=255i32, "g")).expect("8-bit green"),
+                u8::try_from(tape.int_in(0..=255i32, "b")).expect("8-bit blue"),
             );
             assert_eq!(parse(&rgb16(v)), Ok(v));
             assert_eq!(parse(&rgb8(v)), Ok(v));

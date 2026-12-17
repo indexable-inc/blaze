@@ -138,7 +138,7 @@ pub fn parse(value: &[u8]) -> Result<Grants<'_>, GrantsError> {
     if value.len() > MOST_BYTES {
         return Err(GrantsError::TooLong { len: value.len(), most: MOST_BYTES });
     }
-    let text = core::str::from_utf8(value).map_err(|_| GrantsError::NotText)?;
+    let Ok(text) = core::str::from_utf8(value) else { return Err(GrantsError::NotText) };
     let mut seen = [""; MOST_GRANTS];
     let mut len = 0;
     if !text.is_empty() {
@@ -186,5 +186,6 @@ pub fn format<'o>(grants: &[(&str, &str)], out: &'o mut [u8; MOST_BYTES]) -> Res
     }
     // Every byte written is a checked part's ASCII or a separator.
     let text = out.get(..len).ok_or(GrantsError::TooLong { len, most: MOST_BYTES })?;
-    core::str::from_utf8(text).map_err(|_| GrantsError::NotText)
+    let Ok(value) = core::str::from_utf8(text) else { return Err(GrantsError::NotText) };
+    Ok(value)
 }

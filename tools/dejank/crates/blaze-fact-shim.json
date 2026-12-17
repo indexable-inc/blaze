@@ -1,5 +1,11 @@
 {
   "crate": "blaze-fact-shim",
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "src/lib.rs is a host_glue library without #![no_std]. It uses Rust std filesystem, paths, streams, environment, process ID, strings, CString and Unix file extensions. Its public I/O and subject types expose Rust std.",
+    "src/print_cfg.rs uses Rust std BTreeMap, BTreeSet, Path, environment and String.",
+    "src/main.rs uses a hosted fn main and std::process::exit without #![no_std]. Cargo.toml declares the binary and enables the blaze-own std feature."
+  ],
   "status": "clean",
   "wave": 2,
   "last_pr": 4181,
@@ -81,6 +87,16 @@
       "files": [
         "crates/blaze-fact-shim/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H445",
+      "severity": "P1",
+      "summary": "Provide the Unix probe name collector with its required allocation capability and remove test heap vectors.",
+      "mechanism": "Bind the explicit allocator around needed_env_names in collect_probe_env. Use a two-byte FixedVec for the interrupted read and static argument slices for cfg probes.",
+      "files": [
+        "crates/blaze-fact-shim/src/lib.rs",
+        "crates/blaze-fact-shim/src/print_cfg.rs"
+      ]
     }
   ],
   "open": [
@@ -107,6 +123,7 @@
     "H289 static audit. Checked BLAZE_FACT_SHIM_RUN, pins, receipt digest, rpc/ready v1, 16-byte token, LE u64 timeout, req.fifo, BLZP_REQ1 (8 MiB) and BLZP_RES1 (2 MiB), LE u32 lengths and 32-byte key and digest against blaze-build-script and blaze-proc-macro native_facts. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
     "H320 static audit of all six safe-by-default rules. Reviewed all three production files. RPC environment reservations are limited to 256 entries and cfg output uses ordered collections. No builds or tests ran.",
     "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Use guarded argument, environment and file buffers and explicit length widening. No compilation, lint execution or tests ran.",
-    "H406 static audit. No external callers of RpcReadyError::describe_in found. ProbeBytes retains its allocator and releases its cap buffer on all exits. cap::Vec growth and decode_probes require with alloc bindings. The parser recognizes with and using across editions in crates/parser/src/syntax_kind/keywords.rs. No builds or tests ran."
+    "H406 static audit. No external callers of RpcReadyError::describe_in found. ProbeBytes retains its allocator and releases its cap buffer on all exits. cap::Vec growth and decode_probes require with alloc bindings. The parser recognizes with and using across editions in crates/parser/src/syntax_kind/keywords.rs. No builds or tests ran.",
+    "H445 static review of Unix and non-Unix paths, tests and blaze-proc-macro callers found no external use of the removed describe_in method. H406 changed collect_probe_env to an explicit allocator but needed_env_names still requires using alloc. Guarded references are dropped before their owners and File owns each opened descriptor. No casts, macro_rules definitions, unsafe blocks or unchecked production indexing found. The hosted library and binary prevent an edition flip. No builds or tests ran."
   ]
 }

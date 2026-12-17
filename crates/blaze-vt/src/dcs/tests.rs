@@ -255,7 +255,7 @@ fn inventory_8_anything_else_is_ignored() {
     ] {
         assert_eq!(hook(&mut h, inter, params, f), None);
         put_all(&mut h, b"#0;2;0;0;0~~");
-        assert_eq!(h.unhook(), None, "{inter:?} {params:?} {}", f as char);
+        assert_eq!(h.unhook(), None, "{inter:?} {params:?} {}", char::from(f));
     }
 }
 
@@ -338,7 +338,7 @@ fn parser() -> ControlParser<'static> {
 
 fn feed_none(c: &mut ControlParser<'_>, bytes: &[u8]) {
     for &b in bytes {
-        assert_eq!(c.put(b), Ok(None), "byte {:?}", b as char);
+        assert_eq!(c.put(b), Ok(None), "byte {:?}", char::from(b));
     }
 }
 

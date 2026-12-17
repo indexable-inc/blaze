@@ -964,20 +964,19 @@ pub const fn u64_to_i64(v: u64) -> i64 {
 
 /// Truncates a `u64` to its low 32 bits (`u32`) without `as` casts.
 pub const fn low_u32(v: u64) -> u32 {
-    let b = v.to_le_bytes();
-    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    let [a, b, c, d, ..] = v.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
 }
 
 /// Truncates a `u64` to its low 32 bits interpreted as signed `i32` (for Linux `fd` / `pid` args).
 pub const fn low_i32(v: u64) -> i32 {
-    let b = v.to_le_bytes();
-    i32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    i32::from_le_bytes(low_u32(v).to_le_bytes())
 }
 
 /// Zero-extends a `u32` to `u64` in `const` contexts.
 pub const fn u32_to_u64(v: u32) -> u64 {
-    let b = v.to_le_bytes();
-    u64::from_le_bytes([b[0], b[1], b[2], b[3], 0, 0, 0, 0])
+    let [a, b, c, d] = v.to_le_bytes();
+    u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
 }
 
 // ---------------------------------------------------------------------------
@@ -1272,58 +1271,80 @@ const _: () = {
     assert!(align_of::<LinuxStat>() == 8);
 };
 
+// Offsets and widths are ABI constants. Prove every field fits its fixed-size
+// record at instantiation, including the padding gaps between fields.
+pub(crate) fn put_field<const OFFSET: usize, const LEN: usize, const WIDTH: usize>(
+    dst: &mut [u8; LEN],
+    bytes: [u8; WIDTH],
+) {
+    const { assert!(OFFSET + WIDTH <= LEN) };
+    for (slot, byte) in dst.iter_mut().skip(OFFSET).take(WIDTH).zip(bytes) {
+        *slot = byte;
+    }
+}
+
+pub(crate) fn get_field<const OFFSET: usize, const LEN: usize, const WIDTH: usize>(src: &[u8; LEN]) -> [u8; WIDTH] {
+    const { assert!(OFFSET + WIDTH <= LEN) };
+    let mut bytes = [0; WIDTH];
+    for (slot, &byte) in bytes.iter_mut().zip(src.iter().skip(OFFSET).take(WIDTH)) {
+        *slot = byte;
+    }
+    bytes
+}
+
 impl LinuxStat {
     /// Serializes into the exact 128-byte little-endian AArch64 `struct stat` layout.
     pub fn to_le_bytes(&self) -> [u8; 128] {
         let mut buf = [0u8; 128];
-        buf[0..8].copy_from_slice(&self.st_dev.to_le_bytes());
-        buf[8..16].copy_from_slice(&self.st_ino.to_le_bytes());
-        buf[16..20].copy_from_slice(&self.st_mode.to_le_bytes());
-        buf[20..24].copy_from_slice(&self.st_nlink.to_le_bytes());
-        buf[24..28].copy_from_slice(&self.st_uid.to_le_bytes());
-        buf[28..32].copy_from_slice(&self.st_gid.to_le_bytes());
-        buf[32..40].copy_from_slice(&self.st_rdev.to_le_bytes());
-        buf[40..48].copy_from_slice(&self._pad1.to_le_bytes());
-        buf[48..56].copy_from_slice(&self.st_size.to_le_bytes());
-        buf[56..60].copy_from_slice(&self.st_blksize.to_le_bytes());
-        buf[60..64].copy_from_slice(&self._pad2.to_le_bytes());
-        buf[64..72].copy_from_slice(&self.st_blocks.to_le_bytes());
-        buf[72..80].copy_from_slice(&self.st_atime.to_le_bytes());
-        buf[80..88].copy_from_slice(&self.st_atime_nsec.to_le_bytes());
-        buf[88..96].copy_from_slice(&self.st_mtime.to_le_bytes());
-        buf[96..104].copy_from_slice(&self.st_mtime_nsec.to_le_bytes());
-        buf[104..112].copy_from_slice(&self.st_ctime.to_le_bytes());
-        buf[112..120].copy_from_slice(&self.st_ctime_nsec.to_le_bytes());
-        buf[120..124].copy_from_slice(&self._unused[0].to_le_bytes());
-        buf[124..128].copy_from_slice(&self._unused[1].to_le_bytes());
+        let [unused0, unused1] = self._unused;
+        put_field::<0, 128, 8>(&mut buf, self.st_dev.to_le_bytes());
+        put_field::<8, 128, 8>(&mut buf, self.st_ino.to_le_bytes());
+        put_field::<16, 128, 4>(&mut buf, self.st_mode.to_le_bytes());
+        put_field::<20, 128, 4>(&mut buf, self.st_nlink.to_le_bytes());
+        put_field::<24, 128, 4>(&mut buf, self.st_uid.to_le_bytes());
+        put_field::<28, 128, 4>(&mut buf, self.st_gid.to_le_bytes());
+        put_field::<32, 128, 8>(&mut buf, self.st_rdev.to_le_bytes());
+        put_field::<40, 128, 8>(&mut buf, self._pad1.to_le_bytes());
+        put_field::<48, 128, 8>(&mut buf, self.st_size.to_le_bytes());
+        put_field::<56, 128, 4>(&mut buf, self.st_blksize.to_le_bytes());
+        put_field::<60, 128, 4>(&mut buf, self._pad2.to_le_bytes());
+        put_field::<64, 128, 8>(&mut buf, self.st_blocks.to_le_bytes());
+        put_field::<72, 128, 8>(&mut buf, self.st_atime.to_le_bytes());
+        put_field::<80, 128, 8>(&mut buf, self.st_atime_nsec.to_le_bytes());
+        put_field::<88, 128, 8>(&mut buf, self.st_mtime.to_le_bytes());
+        put_field::<96, 128, 8>(&mut buf, self.st_mtime_nsec.to_le_bytes());
+        put_field::<104, 128, 8>(&mut buf, self.st_ctime.to_le_bytes());
+        put_field::<112, 128, 8>(&mut buf, self.st_ctime_nsec.to_le_bytes());
+        put_field::<120, 128, 4>(&mut buf, unused0.to_le_bytes());
+        put_field::<124, 128, 4>(&mut buf, unused1.to_le_bytes());
         buf
     }
 
     /// Serializes `self` into the exact 256-byte `struct statx` representation.
     pub fn to_statx_le_bytes(&self) -> [u8; 256] {
         let mut buf = [0u8; 256];
-        buf[0..4].copy_from_slice(&STATX_BASIC_STATS.to_le_bytes());
+        put_field::<0, 256, 4>(&mut buf, STATX_BASIC_STATS.to_le_bytes());
         let blksize = u32::try_from(self.st_blksize).unwrap_or(4096);
-        buf[4..8].copy_from_slice(&blksize.to_le_bytes());
+        put_field::<4, 256, 4>(&mut buf, blksize.to_le_bytes());
         // attributes [8..16] = 0
-        buf[16..20].copy_from_slice(&self.st_nlink.to_le_bytes());
-        buf[20..24].copy_from_slice(&self.st_uid.to_le_bytes());
-        buf[24..28].copy_from_slice(&self.st_gid.to_le_bytes());
-        let mode_bytes = self.st_mode.to_le_bytes();
-        buf[28..30].copy_from_slice(&[mode_bytes[0], mode_bytes[1]]);
+        put_field::<16, 256, 4>(&mut buf, self.st_nlink.to_le_bytes());
+        put_field::<20, 256, 4>(&mut buf, self.st_uid.to_le_bytes());
+        put_field::<24, 256, 4>(&mut buf, self.st_gid.to_le_bytes());
+        let [lo, hi, ..] = self.st_mode.to_le_bytes();
+        put_field::<28, 256, 2>(&mut buf, [lo, hi]);
         // spare0 [30..32] = 0
-        buf[32..40].copy_from_slice(&self.st_ino.to_le_bytes());
+        put_field::<32, 256, 8>(&mut buf, self.st_ino.to_le_bytes());
         let size = u64::try_from(self.st_size).unwrap_or(0);
-        buf[40..48].copy_from_slice(&size.to_le_bytes());
+        put_field::<40, 256, 8>(&mut buf, size.to_le_bytes());
         let blocks = u64::try_from(self.st_blocks).unwrap_or(0);
-        buf[48..56].copy_from_slice(&blocks.to_le_bytes());
+        put_field::<48, 256, 8>(&mut buf, blocks.to_le_bytes());
         // attributes_mask [56..64] = 0
         // STATX_BASIC_STATS excludes birth time. Leave [80..96] zero.
-        buf[64..80].copy_from_slice(&statx_ts(self.st_atime, self.st_atime_nsec));
-        buf[96..112].copy_from_slice(&statx_ts(self.st_ctime, self.st_ctime_nsec));
-        buf[112..128].copy_from_slice(&statx_ts(self.st_mtime, self.st_mtime_nsec));
-        buf[128..136].copy_from_slice(&statx_device(self.st_rdev));
-        buf[136..144].copy_from_slice(&statx_device(self.st_dev));
+        put_field::<64, 256, 16>(&mut buf, statx_ts(self.st_atime, self.st_atime_nsec));
+        put_field::<96, 256, 16>(&mut buf, statx_ts(self.st_ctime, self.st_ctime_nsec));
+        put_field::<112, 256, 16>(&mut buf, statx_ts(self.st_mtime, self.st_mtime_nsec));
+        put_field::<128, 256, 8>(&mut buf, statx_device(self.st_rdev));
+        put_field::<136, 256, 8>(&mut buf, statx_device(self.st_dev));
         buf
     }
 }
@@ -1337,9 +1358,9 @@ fn statx_device(dev: u64) -> [u8; 8] {
 
 fn statx_ts(sec: i64, nsec: i64) -> [u8; 16] {
     let mut dst = [0u8; 16];
-    dst[0..8].copy_from_slice(&sec.to_le_bytes());
+    put_field::<0, 16, 8>(&mut dst, sec.to_le_bytes());
     let nsec_u32 = u32::try_from(nsec).unwrap_or(0);
-    dst[8..12].copy_from_slice(&nsec_u32.to_le_bytes());
+    put_field::<8, 16, 4>(&mut dst, nsec_u32.to_le_bytes());
     dst
 }
 
@@ -1363,18 +1384,16 @@ const _: () = {
 impl LinuxEpollEvent {
     pub fn to_le_bytes(&self) -> [u8; 16] {
         let mut out = [0u8; 16];
-        out[0..4].copy_from_slice(&self.events.to_le_bytes());
-        out[8..16].copy_from_slice(&self.data.to_le_bytes());
+        put_field::<0, 16, 4>(&mut out, self.events.to_le_bytes());
+        put_field::<8, 16, 8>(&mut out, self.data.to_le_bytes());
         out
     }
 
     pub fn from_le_bytes(src: &[u8; 16]) -> LinuxEpollEvent {
         LinuxEpollEvent {
-            events: u32::from_le_bytes([src[0], src[1], src[2], src[3]]),
+            events: u32::from_le_bytes(get_field::<0, 16, 4>(src)),
             _pad: 0,
-            data: u64::from_le_bytes([
-                src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
-            ]),
+            data: u64::from_le_bytes(get_field::<8, 16, 8>(src)),
         }
     }
 }
@@ -1416,12 +1435,12 @@ impl LinuxUtsname {
 
     pub fn to_le_bytes(&self) -> [u8; 390] {
         let mut out = [0u8; 390];
-        out[0..65].copy_from_slice(&self.sysname);
-        out[65..130].copy_from_slice(&self.nodename);
-        out[130..195].copy_from_slice(&self.release);
-        out[195..260].copy_from_slice(&self.version);
-        out[260..325].copy_from_slice(&self.machine);
-        out[325..390].copy_from_slice(&self.domainname);
+        put_field::<0, 390, 65>(&mut out, self.sysname);
+        put_field::<65, 390, 65>(&mut out, self.nodename);
+        put_field::<130, 390, 65>(&mut out, self.release);
+        put_field::<195, 390, 65>(&mut out, self.version);
+        put_field::<260, 390, 65>(&mut out, self.machine);
+        put_field::<325, 390, 65>(&mut out, self.domainname);
         out
     }
 }
@@ -1461,20 +1480,21 @@ const _: () = {
 impl LinuxSysinfo {
     pub fn to_le_bytes(&self) -> [u8; 112] {
         let mut buf = [0u8; 112];
-        buf[0..8].copy_from_slice(&self.uptime.to_le_bytes());
-        buf[8..16].copy_from_slice(&self.loads[0].to_le_bytes());
-        buf[16..24].copy_from_slice(&self.loads[1].to_le_bytes());
-        buf[24..32].copy_from_slice(&self.loads[2].to_le_bytes());
-        buf[32..40].copy_from_slice(&self.totalram.to_le_bytes());
-        buf[40..48].copy_from_slice(&self.freeram.to_le_bytes());
-        buf[48..56].copy_from_slice(&self.sharedram.to_le_bytes());
-        buf[56..64].copy_from_slice(&self.bufferram.to_le_bytes());
-        buf[64..72].copy_from_slice(&self.totalswap.to_le_bytes());
-        buf[72..80].copy_from_slice(&self.freeswap.to_le_bytes());
-        buf[80..82].copy_from_slice(&self.procs.to_le_bytes());
-        buf[88..96].copy_from_slice(&self.totalhigh.to_le_bytes());
-        buf[96..104].copy_from_slice(&self.freehigh.to_le_bytes());
-        buf[104..108].copy_from_slice(&self.mem_unit.to_le_bytes());
+        let [load1, load5, load15] = self.loads;
+        put_field::<0, 112, 8>(&mut buf, self.uptime.to_le_bytes());
+        put_field::<8, 112, 8>(&mut buf, load1.to_le_bytes());
+        put_field::<16, 112, 8>(&mut buf, load5.to_le_bytes());
+        put_field::<24, 112, 8>(&mut buf, load15.to_le_bytes());
+        put_field::<32, 112, 8>(&mut buf, self.totalram.to_le_bytes());
+        put_field::<40, 112, 8>(&mut buf, self.freeram.to_le_bytes());
+        put_field::<48, 112, 8>(&mut buf, self.sharedram.to_le_bytes());
+        put_field::<56, 112, 8>(&mut buf, self.bufferram.to_le_bytes());
+        put_field::<64, 112, 8>(&mut buf, self.totalswap.to_le_bytes());
+        put_field::<72, 112, 8>(&mut buf, self.freeswap.to_le_bytes());
+        put_field::<80, 112, 2>(&mut buf, self.procs.to_le_bytes());
+        put_field::<88, 112, 8>(&mut buf, self.totalhigh.to_le_bytes());
+        put_field::<96, 112, 8>(&mut buf, self.freehigh.to_le_bytes());
+        put_field::<104, 112, 4>(&mut buf, self.mem_unit.to_le_bytes());
         buf
     }
 }
@@ -1494,19 +1514,15 @@ const _: () = {
 impl LinuxTimespec {
     pub fn to_le_bytes(&self) -> [u8; 16] {
         let mut out = [0u8; 16];
-        out[0..8].copy_from_slice(&self.tv_sec.to_le_bytes());
-        out[8..16].copy_from_slice(&self.tv_nsec.to_le_bytes());
+        put_field::<0, 16, 8>(&mut out, self.tv_sec.to_le_bytes());
+        put_field::<8, 16, 8>(&mut out, self.tv_nsec.to_le_bytes());
         out
     }
 
     pub fn from_le_bytes(src: &[u8; 16]) -> LinuxTimespec {
         LinuxTimespec {
-            tv_sec: i64::from_le_bytes([
-                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
-            ]),
-            tv_nsec: i64::from_le_bytes([
-                src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
-            ]),
+            tv_sec: i64::from_le_bytes(get_field::<0, 16, 8>(src)),
+            tv_nsec: i64::from_le_bytes(get_field::<8, 16, 8>(src)),
         }
     }
 
@@ -1543,16 +1559,14 @@ const _: () = {
 impl LinuxItimerspec {
     pub fn to_le_bytes(&self) -> [u8; 32] {
         let mut out = [0u8; 32];
-        out[0..16].copy_from_slice(&self.it_interval.to_le_bytes());
-        out[16..32].copy_from_slice(&self.it_value.to_le_bytes());
+        put_field::<0, 32, 16>(&mut out, self.it_interval.to_le_bytes());
+        put_field::<16, 32, 16>(&mut out, self.it_value.to_le_bytes());
         out
     }
 
     pub fn from_le_bytes(src: &[u8; 32]) -> LinuxItimerspec {
-        let mut a = [0u8; 16];
-        let mut b = [0u8; 16];
-        a.copy_from_slice(&src[0..16]);
-        b.copy_from_slice(&src[16..32]);
+        let a = get_field::<0, 32, 16>(src);
+        let b = get_field::<16, 32, 16>(src);
         LinuxItimerspec {
             it_interval: LinuxTimespec::from_le_bytes(&a),
             it_value: LinuxTimespec::from_le_bytes(&b),
@@ -1575,12 +1589,8 @@ const _: () = {
 impl LinuxIovec {
     pub fn from_le_bytes(src: &[u8; 16]) -> LinuxIovec {
         LinuxIovec {
-            iov_base: u64::from_le_bytes([
-                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
-            ]),
-            iov_len: u64::from_le_bytes([
-                src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
-            ]),
+            iov_base: u64::from_le_bytes(get_field::<0, 16, 8>(src)),
+            iov_len: u64::from_le_bytes(get_field::<8, 16, 8>(src)),
         }
     }
 }
@@ -1601,17 +1611,17 @@ const _: () = {
 impl LinuxPollfd {
     pub fn from_le_bytes(src: &[u8; 8]) -> LinuxPollfd {
         LinuxPollfd {
-            fd: i32::from_le_bytes([src[0], src[1], src[2], src[3]]),
-            events: i16::from_le_bytes([src[4], src[5]]),
-            revents: i16::from_le_bytes([src[6], src[7]]),
+            fd: i32::from_le_bytes(get_field::<0, 8, 4>(src)),
+            events: i16::from_le_bytes(get_field::<4, 8, 2>(src)),
+            revents: i16::from_le_bytes(get_field::<6, 8, 2>(src)),
         }
     }
 
     pub fn to_le_bytes(&self) -> [u8; 8] {
         let mut out = [0u8; 8];
-        out[0..4].copy_from_slice(&self.fd.to_le_bytes());
-        out[4..6].copy_from_slice(&self.events.to_le_bytes());
-        out[6..8].copy_from_slice(&self.revents.to_le_bytes());
+        put_field::<0, 8, 4>(&mut out, self.fd.to_le_bytes());
+        put_field::<4, 8, 2>(&mut out, self.events.to_le_bytes());
+        put_field::<6, 8, 2>(&mut out, self.revents.to_le_bytes());
         out
     }
 }
@@ -1689,27 +1699,19 @@ const _: () = {
 impl LinuxSigAction {
     pub fn to_le_bytes(&self) -> [u8; 32] {
         let mut out = [0u8; 32];
-        out[0..8].copy_from_slice(&self.sa_handler.to_le_bytes());
-        out[8..16].copy_from_slice(&self.sa_flags.to_le_bytes());
-        out[16..24].copy_from_slice(&self.sa_restorer.to_le_bytes());
-        out[24..32].copy_from_slice(&self.sa_mask.to_le_bytes());
+        put_field::<0, 32, 8>(&mut out, self.sa_handler.to_le_bytes());
+        put_field::<8, 32, 8>(&mut out, self.sa_flags.to_le_bytes());
+        put_field::<16, 32, 8>(&mut out, self.sa_restorer.to_le_bytes());
+        put_field::<24, 32, 8>(&mut out, self.sa_mask.to_le_bytes());
         out
     }
 
     pub fn from_le_bytes(src: &[u8; 32]) -> LinuxSigAction {
         LinuxSigAction {
-            sa_handler: u64::from_le_bytes([
-                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
-            ]),
-            sa_flags: u64::from_le_bytes([
-                src[8], src[9], src[10], src[11], src[12], src[13], src[14], src[15],
-            ]),
-            sa_restorer: u64::from_le_bytes([
-                src[16], src[17], src[18], src[19], src[20], src[21], src[22], src[23],
-            ]),
-            sa_mask: u64::from_le_bytes([
-                src[24], src[25], src[26], src[27], src[28], src[29], src[30], src[31],
-            ]),
+            sa_handler: u64::from_le_bytes(get_field::<0, 32, 8>(src)),
+            sa_flags: u64::from_le_bytes(get_field::<8, 32, 8>(src)),
+            sa_restorer: u64::from_le_bytes(get_field::<16, 32, 8>(src)),
+            sa_mask: u64::from_le_bytes(get_field::<24, 32, 8>(src)),
         }
     }
 }
@@ -1738,19 +1740,19 @@ impl LinuxWinsize {
 
     pub fn to_le_bytes(&self) -> [u8; 8] {
         let mut out = [0u8; 8];
-        out[0..2].copy_from_slice(&self.ws_row.to_le_bytes());
-        out[2..4].copy_from_slice(&self.ws_col.to_le_bytes());
-        out[4..6].copy_from_slice(&self.ws_xpixel.to_le_bytes());
-        out[6..8].copy_from_slice(&self.ws_ypixel.to_le_bytes());
+        put_field::<0, 8, 2>(&mut out, self.ws_row.to_le_bytes());
+        put_field::<2, 8, 2>(&mut out, self.ws_col.to_le_bytes());
+        put_field::<4, 8, 2>(&mut out, self.ws_xpixel.to_le_bytes());
+        put_field::<6, 8, 2>(&mut out, self.ws_ypixel.to_le_bytes());
         out
     }
 
     pub fn from_le_bytes(src: &[u8; 8]) -> LinuxWinsize {
         LinuxWinsize {
-            ws_row: u16::from_le_bytes([src[0], src[1]]),
-            ws_col: u16::from_le_bytes([src[2], src[3]]),
-            ws_xpixel: u16::from_le_bytes([src[4], src[5]]),
-            ws_ypixel: u16::from_le_bytes([src[6], src[7]]),
+            ws_row: u16::from_le_bytes(get_field::<0, 8, 2>(src)),
+            ws_col: u16::from_le_bytes(get_field::<2, 8, 2>(src)),
+            ws_xpixel: u16::from_le_bytes(get_field::<4, 8, 2>(src)),
+            ws_ypixel: u16::from_le_bytes(get_field::<6, 8, 2>(src)),
         }
     }
 }
@@ -1786,25 +1788,24 @@ impl LinuxTermios {
 
     pub fn to_le_bytes(&self) -> [u8; 36] {
         let mut out = [0u8; 36];
-        out[0..4].copy_from_slice(&self.c_iflag.to_le_bytes());
-        out[4..8].copy_from_slice(&self.c_oflag.to_le_bytes());
-        out[8..12].copy_from_slice(&self.c_cflag.to_le_bytes());
-        out[12..16].copy_from_slice(&self.c_lflag.to_le_bytes());
-        out[16] = self.c_line;
-        out[17..36].copy_from_slice(&self.c_cc);
+        put_field::<0, 36, 4>(&mut out, self.c_iflag.to_le_bytes());
+        put_field::<4, 36, 4>(&mut out, self.c_oflag.to_le_bytes());
+        put_field::<8, 36, 4>(&mut out, self.c_cflag.to_le_bytes());
+        put_field::<12, 36, 4>(&mut out, self.c_lflag.to_le_bytes());
+        put_field::<16, 36, 1>(&mut out, [self.c_line]);
+        put_field::<17, 36, 19>(&mut out, self.c_cc);
         out
     }
 
     pub fn from_le_bytes(src: &[u8; 36]) -> LinuxTermios {
-        let mut c_cc = [0u8; 19];
-        c_cc.copy_from_slice(&src[17..36]);
+        let [c_line] = get_field::<16, 36, 1>(src);
         LinuxTermios {
-            c_iflag: u32::from_le_bytes([src[0], src[1], src[2], src[3]]),
-            c_oflag: u32::from_le_bytes([src[4], src[5], src[6], src[7]]),
-            c_cflag: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
-            c_lflag: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
-            c_line: src[16],
-            c_cc,
+            c_iflag: u32::from_le_bytes(get_field::<0, 36, 4>(src)),
+            c_oflag: u32::from_le_bytes(get_field::<4, 36, 4>(src)),
+            c_cflag: u32::from_le_bytes(get_field::<8, 36, 4>(src)),
+            c_lflag: u32::from_le_bytes(get_field::<12, 36, 4>(src)),
+            c_line,
+            c_cc: get_field::<17, 36, 19>(src),
         }
     }
 }
@@ -1831,24 +1832,14 @@ const _: () = {
 impl LinuxMsghdr {
     pub fn from_le_bytes(src: &[u8; 56]) -> LinuxMsghdr {
         LinuxMsghdr {
-            msg_name: u64::from_le_bytes([
-                src[0], src[1], src[2], src[3], src[4], src[5], src[6], src[7],
-            ]),
-            msg_namelen: u32::from_le_bytes([src[8], src[9], src[10], src[11]]),
+            msg_name: u64::from_le_bytes(get_field::<0, 56, 8>(src)),
+            msg_namelen: u32::from_le_bytes(get_field::<8, 56, 4>(src)),
             _pad0: 0,
-            msg_iov: u64::from_le_bytes([
-                src[16], src[17], src[18], src[19], src[20], src[21], src[22], src[23],
-            ]),
-            msg_iovlen: u64::from_le_bytes([
-                src[24], src[25], src[26], src[27], src[28], src[29], src[30], src[31],
-            ]),
-            msg_control: u64::from_le_bytes([
-                src[32], src[33], src[34], src[35], src[36], src[37], src[38], src[39],
-            ]),
-            msg_controllen: u64::from_le_bytes([
-                src[40], src[41], src[42], src[43], src[44], src[45], src[46], src[47],
-            ]),
-            msg_flags: i32::from_le_bytes([src[48], src[49], src[50], src[51]]),
+            msg_iov: u64::from_le_bytes(get_field::<16, 56, 8>(src)),
+            msg_iovlen: u64::from_le_bytes(get_field::<24, 56, 8>(src)),
+            msg_control: u64::from_le_bytes(get_field::<32, 56, 8>(src)),
+            msg_controllen: u64::from_le_bytes(get_field::<40, 56, 8>(src)),
+            msg_flags: i32::from_le_bytes(get_field::<48, 56, 4>(src)),
             _pad1: 0,
         }
     }
@@ -1866,11 +1857,11 @@ pub fn encode_linux_dirent64<'a>(
     let name_bytes = name.as_bytes();
     let raw_len = 20usize.checked_add(name_bytes.len()).ok_or(EOVERFLOW)?;
     let aligned_len = raw_len.checked_add(7).ok_or(EOVERFLOW)? & !7usize;
-    let reclen = u16::try_from(aligned_len).map_err(|_| EOVERFLOW)?;
+    let Ok(reclen) = u16::try_from(aligned_len) else { return Err(EOVERFLOW) };
     if name_bytes.is_empty() || name_bytes.contains(&0) || name_bytes.contains(&b'/') {
         return Err(EINVAL);
     }
-    let mut out = GuardedVec::with_capacity(aligned_len).map_err(|_| ENOMEM)?;
+    let Ok(mut out) = GuardedVec::with_capacity(aligned_len) else { return Err(ENOMEM) };
     out.extend_from_slice(&ino.to_le_bytes());
     out.extend_from_slice(&next_off.to_le_bytes());
     out.extend_from_slice(&reclen.to_le_bytes());

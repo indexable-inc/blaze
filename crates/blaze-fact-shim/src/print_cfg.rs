@@ -259,11 +259,15 @@ mod tests {
 
     #[test]
     fn crate_name_and_cross_target_use_the_same_pinned_receipt() {
-        for args in [&["--print=cfg"][..], &["--target", WASM, "--print=cfg"]] {
+        for (args, named_args) in [
+            (["--print=cfg"].as_slice(), ["--print=cfg", "--crate-name", "foo"].as_slice()),
+            (
+                ["--target", WASM, "--print=cfg"].as_slice(),
+                ["--target", WASM, "--print=cfg", "--crate-name", "foo"].as_slice(),
+            ),
+        ] {
             let plain = probe(args, &[]);
-            let mut named = args.to_vec();
-            named.extend_from_slice(&["--crate-name", "foo"]);
-            let named = probe(&named, &[]);
+            let named = probe(named_args, &[]);
             assert!(plain.answered && named.answered);
             assert_eq!(plain.stdout.as_str(), named.stdout.as_str());
             assert_eq!(plain.subject.as_str(), named.subject.as_str());

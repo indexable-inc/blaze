@@ -395,7 +395,7 @@ fn each_case_of_no_image_is_refused_by_its_name() {
     assert_eq!(refused.why(), Why::ThreadLocal);
     assert_eq!(refused.record(), Some("app::LOCAL"), "{refused}");
     let refused =
-        of_one_static(Arch::X86_64, zeroes(Arch::X86_64, 8, LONGEST as u64 + 1, false, "app::LONG")).unwrap_err();
+        of_one_static(Arch::X86_64, zeroes(Arch::X86_64, 8, crate::wide(LONGEST) + 1, false, "app::LONG")).unwrap_err();
     assert_eq!(refused.why(), Why::Long);
     // And a static a page wide, of a page: an image.
     assert!(of_one_static(Arch::X86_64, zeroes(Arch::X86_64, 4096, 4096, false, "app::PAGE")).is_ok());
@@ -426,14 +426,14 @@ fn placement_refuses_impossible_ranges_before_growth() {
     let records = |id: &RecordId| p.records.iter().find(|it| it.0 == *id).map(|it| it.1);
     let why = lay(&p.input(), &records, &Bases::NONE).unwrap_err();
     assert!(matches!(why, ImageError::PastAddressSpace { of: "app::ZEROES", .. }));
-    let local = zeroes(Arch::Aarch64, 8, isize::MAX as u64, true, "app::LOCAL");
+    let local = zeroes(Arch::Aarch64, 8, u64::try_from(isize::MAX).expect("positive limit"), true, "app::LOCAL");
     assert!(matches!(of_one_static(Arch::Aarch64, local), Err(ImageError::PastAddressSpace { .. })));
 }
 
 #[test]
 fn decoded_addresses_and_thread_local_layouts_must_be_usable() {
     let mut image = program(0).lay(&Bases::NONE);
-    image.datums[0].1 = image.data.len() as u64;
+    image.datums[0].1 = crate::wide(image.data.len());
     let mut bytes = Vec::new();
     image.encode(&mut bytes);
     assert!(matches!(Image::decode(&bytes), Err(ImageError::OutOfRange { what: "a datum", .. })));

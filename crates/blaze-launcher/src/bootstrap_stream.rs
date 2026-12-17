@@ -950,8 +950,8 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
             }
         }
 
-        // Phase 3: stream wire segments, skipping already-cached segments (0 redundant writes)
-        // and decoding missing segments directly into 16 KiB page-aligned verified BLPS segments.
+        // Phase 3: the decoder verifies every frame. Only missing segments need
+        // a page-aligned BLPS staging write.
         if !remaining.is_empty() {
             let slice = remaining;
             self.sha256.update(slice);
@@ -1345,7 +1345,7 @@ mod tests {
     use blaze_keyed::kind::{CodeRecord, Kind as _, SpanTable, Tag};
     use blaze_own::{SharedAlloc, Vec as OwnVec};
     use blaze_remote::store_bundle::{
-        StoreBundleMeta, StoreBundleSummary, pack_store_bundle,
+        StoreBundleMeta, StoreBundleSummary, pack_store_bundle, parse_bundle_prefix,
     };
 
     use super::*;
@@ -1402,7 +1402,7 @@ mod tests {
                             );
                             assert_eq!(offset, expected_off, "chunk offsets must be contiguous");
                             assert_eq!(
-                                (bytes.as_ptr() as usize) % PAGE_SIZE,
+                                bytes.as_ptr().addr() % PAGE_SIZE,
                                 0,
                                 "segment chunk backing memory must be 16 KiB page-aligned"
                             );
@@ -1592,7 +1592,7 @@ mod tests {
             for (i, expected) in bytes.chunks(PAGE_SIZE).enumerate() {
                 let (offset, chunk) = chunks.next().expect("missing page");
                 assert_eq!(offset, u64::try_from(i * PAGE_SIZE).expect("file offset"));
-                assert_eq!((chunk.as_ptr() as usize) % PAGE_SIZE, 0);
+                assert_eq!(chunk.as_ptr().addr() % PAGE_SIZE, 0);
                 assert_eq!(chunk, expected);
             }
             assert!(chunks.next().is_none());
@@ -1678,7 +1678,7 @@ mod tests {
     }
 
     #[test]
-    fn already_cached_segments_skip_decode_and_write_zero_bytes() {
+    fn already_cached_segments_skip_materialization_and_write_zero_bytes() {
         let alloc = SharedAlloc::global();
         let (seg1, seg2, bundle, summary, sha256) = make_test_bundle();
         let d1 = check_segment(seg1.as_slice()).expect("seg1").digest;
@@ -1721,16 +1721,13 @@ mod tests {
             alloc,
         )
         .expect("try_new 2");
-        // A changed byte in a skipped frame changes the transport digest. SimFs requires
-        // the same immutable manifest as the pristine stream during release promotion.
-        let mut cached_wire = bundle.as_slice().to_vec();
-        *cached_wire.last_mut().expect("frame payload") ^= 0x80;
-        for piece in cached_wire.chunks(1024) {
+        // The decoder still authenticates cached frames before the callback.
+        for piece in bundle.as_slice().chunks(1024) {
             unpacker2.feed(piece, &fs).expect("feed 2");
             fs.apply(&mut unpacker2);
         }
         let done2 = unpacker2.finish().expect("finish 2");
-        assert_ne!(done2.sha256, done.sha256);
+        assert_eq!(done2.sha256, done.sha256);
         fs.apply(&mut unpacker2);
         assert_eq!(done2.segments_reused, 2);
         assert_eq!(done2.segments_written, 0);
@@ -1751,7 +1748,11 @@ mod tests {
         let p2 = store_segment_rel_path(segment_id_of(d2), alloc).expect("p2");
 
         // Flip 1 bit in magic, header target, header digest, directory entry, and wire payload.
-        let offsets = [0usize, 100usize, 32usize, BUNDLE_HEADER_LEN + 5, bundle.len() - 1];
+        let prefix = parse_bundle_prefix(bundle.as_slice(), StoreBundleLimits::DEFAULT, alloc)
+            .expect("verified bundle directory");
+        let last_frame = usize::try_from(prefix.entries.as_slice().last().expect("frame").wire_offset)
+            .expect("frame offset");
+        let offsets = [0usize, 100usize, 32usize, BUNDLE_HEADER_LEN + 5, last_frame, bundle.len() - 1];
         for off in offsets {
             let mut mutated = bundle.as_slice().to_vec();
             mutated[off] ^= 0x01;
@@ -1775,47 +1776,63 @@ mod tests {
             }
             if err.is_none() {
                 err = unpacker.finish().err();
-            } else {
-                unpacker.abort_effects().expect("abort");
-                fs.apply(&mut unpacker);
             }
             assert!(err.is_some(), "1-bit flip at offset {off} MUST be rejected loudly");
+            unpacker.abort_effects().expect("abort");
+            fs.apply(&mut unpacker);
+            assert!(fs.files.is_empty(), "abort must remove private staging files");
             assert_eq!(fs.segment_promotions, 0, "corrupt bundle must never promote segments");
             assert_eq!(fs.release_promotions, 0, "corrupt bundle must never promote release");
             assert_eq!(fs.current_flips, 0, "corrupt bundle must never flip current pointer");
             assert!(fs.current_pointer().is_none());
         }
 
-        // Flip 1 bit inside an ALREADY-CACHED segment payload: MUST still fail at finish() via
-        // the raw stream SHA-256 pin.
+        // A cache hit suppresses the staging write, never wire authentication.
         let mut cached_fs = SimFs::new();
         cached_fs.files.insert(std::string::String::from(p1.as_str()), seg1.as_slice().to_vec());
         cached_fs.files.insert(std::string::String::from(p2.as_str()), seg2.as_slice().to_vec());
-        let mut mutated_cached = bundle.as_slice().to_vec();
-        let last = mutated_cached.len() - 1;
-        mutated_cached[last] ^= 0x80;
+        let mut forged = bundle.as_slice().to_vec();
+        forged[last_frame] ^= 0x01;
+        let mut cached = BootstrapUnpacker::try_new(
+            ExpectedDigest::Blake3(summary.digest),
+            StoreBundleLimits::DEFAULT,
+            204,
+            alloc,
+        )
+        .expect("cached unpacker");
+        assert!(matches!(
+            cached.feed(&forged, &cached_fs),
+            Err(BootstrapError::Bundle(StoreBundleError::Wire { .. }))
+        ));
+        // A miss rejects the same frame and clears its queued writes too.
+        assert_eq!(cached.directory_plan().expect("cached directory").cached_segments, 2);
+        assert!(cached.next_effect().is_none());
+
+        // A valid stream with a bad transport pin must fail at finish.
+        let mut wrong_pin = sha256;
+        wrong_pin[0] ^= 0x80;
         let mut unpacker = BootstrapUnpacker::try_new(
-            ExpectedDigest::Both { blake3: summary.digest, sha256 },
+            ExpectedDigest::Both { blake3: summary.digest, sha256: wrong_pin },
             StoreBundleLimits::DEFAULT,
             202,
             alloc,
         )
         .expect("try_new cached");
-        for piece in mutated_cached.chunks(128) {
-            unpacker.feed(piece, &cached_fs).expect("cached wire skipped during feed");
+        for piece in bundle.as_slice().chunks(128) {
+            unpacker.feed(piece, &cached_fs).expect("verified cached frame");
             cached_fs.apply(&mut unpacker);
         }
-        assert!(
-            unpacker.finish().is_err(),
-            "1-bit corruption inside cached segment MUST fail bundle digest check at finish"
-        );
+        assert_eq!(cached_fs.staging_writes, 0);
+        assert!(matches!(
+            unpacker.finish(),
+            Err(BootstrapError::Sha256Mismatch { expected, computed })
+                if expected == wrong_pin && computed == sha256
+        ));
+        assert!(unpacker.next_effect().is_none());
         assert_eq!(cached_fs.current_flips, 0);
 
         // A forged wire SHA-256 cannot override the authenticated extent ID.
         // Inner `check_segment` / `decode_wire_segment` MUST catch it before any promotion!
-        let mut forged = bundle.as_slice().to_vec();
-        let last_idx = forged.len() - 1;
-        forged[last_idx] ^= 0x01;
         let forged_sha256 = blaze_sha256::digest(&forged);
 
         let mut forged_fs = SimFs::new();
@@ -1862,7 +1879,7 @@ mod tests {
         // 2. Trailing byte after bundle end.
         let mut trailing = bundle.as_slice().to_vec();
         trailing.push(0x42);
-        let mut fs = SimFs::new();
+        let fs = SimFs::new();
         let mut unpacker = BootstrapUnpacker::try_new(
             ExpectedDigest::Blake3(summary.digest),
             StoreBundleLimits::DEFAULT,

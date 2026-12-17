@@ -238,7 +238,8 @@ impl Parser {
         let cp = u32::from(c);
         if cp <= 0x0F {
             // `cp` is at most 0x0F, so it is the byte.
-            sink.execute(cp.to_le_bytes()[0]);
+            let [byte, ..] = cp.to_le_bytes();
+            sink.execute(byte);
         } else if cp == 0x1B {
             self.state = State::Escape;
             self.clear();

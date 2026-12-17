@@ -116,7 +116,8 @@ impl W<'_, '_> {
 pub(crate) fn decimal(mut v: u64, digits: &mut [u8; 20]) -> &[u8] {
     let mut start = 0;
     for (i, slot) in digits.iter_mut().enumerate().rev() {
-        *slot = b'0' + (v % 10).to_le_bytes()[0];
+        let [digit, ..] = (v % 10).to_le_bytes();
+        *slot = b'0' + digit;
         start = i;
         v /= 10;
         if v == 0 {

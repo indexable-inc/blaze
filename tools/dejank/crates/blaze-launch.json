@@ -179,6 +179,41 @@
         "crates/blaze-launch/src/wire/fault.rs",
         "crates/blaze-launch/src/wire/tier_up.rs"
       ]
+    },
+    {
+      "lane": "H445",
+      "severity": "P1",
+      "summary": "Restore Stage-0 heat decoding, remove test casts and avoid unchecked header indexing and lossy map_err closures.",
+      "mechanism": "Decode eight-byte chunks by slice pattern, copy each fixed stub field into its own half, and use index, wide, checked conversions, low bytes and signed displacements. Distinguish launch capacity overflow from allocator refusal and preserve field-specific decode and image errors.",
+      "files": [
+        "crates/blaze-launch/src/area.rs",
+        "crates/blaze-launch/src/bundle_archive.rs",
+        "crates/blaze-launch/src/frame.rs",
+        "crates/blaze-launch/src/grants.rs",
+        "crates/blaze-launch/src/image.rs",
+        "crates/blaze-launch/src/launch.rs",
+        "crates/blaze-launch/src/lib.rs",
+        "crates/blaze-launch/src/place.rs",
+        "crates/blaze-launch/src/record.rs",
+        "crates/blaze-launch/src/tests.rs",
+        "crates/blaze-launch/src/tests/fault_callers_wire.rs",
+        "crates/blaze-launch/src/tests/fault_regs_wire.rs",
+        "crates/blaze-launch/src/tests/fault_wire.rs",
+        "crates/blaze-launch/src/tests/grants.rs",
+        "crates/blaze-launch/src/tests/image.rs",
+        "crates/blaze-launch/src/tests/observe.rs",
+        "crates/blaze-launch/src/tests/record.rs",
+        "crates/blaze-launch/src/tests/run_wire.rs",
+        "crates/blaze-launch/src/tests/sim.rs",
+        "crates/blaze-launch/src/tests/telemetry.rs",
+        "crates/blaze-launch/src/tests/wire.rs",
+        "crates/blaze-launch/src/wire.rs",
+        "crates/blaze-launch/src/wire/bytes.rs",
+        "crates/blaze-launch/src/wire/cbor.rs",
+        "crates/blaze-launch/src/wire/fault.rs",
+        "crates/blaze-launch/src/wire/hot_patch.rs",
+        "crates/blaze-launch/src/wire/tier_up.rs"
+      ]
     }
   ],
   "open": [
@@ -216,6 +251,12 @@
     "H289 static audit. Verified deterministic CBOR with BE u32 length up to 16 MiB, patch 3, run 7, tier-up 4, hot-patch reply 1 and BT\\x01 tags 0/1/2 with BE u16 payload up to 4096. Checked launch-rt heat (16384 LE u32 pairs) against CLI BPG1 in BPG3 (12-byte header, 104-byte contexts), bztelem1 v2 (64-byte events, alignment 8), blazeimg v1 and record layout 1 tags 0..14 distinct from tier bzcode10 (104-byte header, 19 sections aligned to 8). BZBA01\\0\\0 v1 uses 80-byte header, 112-byte rows, 8-byte alignment, native kinds 0..2, eager bit 0, 64 natives, 512 MiB image and 256 MiB native budget. Entry flags use bits 3..5. No peer edit needed. No remaining requested Stage-0 traps found. No builds or tests ran.",
     "H320 static audit of all production modules covered panic paths and narrowing, unsafe code, allocation bounds, deterministic iteration, float ordering, exhaustive enum matches and Stage-0 compatibility. Public signatures and no_std preserved. No builds or tests ran.",
     "H348 static review after H320 (#4181) found zero remaining production numeric, character or raw-pointer as casts. Migrate private launch, observation, image and placement tables and replace silent casts. No compilation, lint execution or tests ran.",
-    "H406 source review only. Image fields use alloc::vec::Vec and alloc::string::String. Batch::drop releases both capability lists on refusal, and the launch owner releases reserved capacity. The private placement interner takes an explicit Alloc from pool and its inline test, binding it locally for growth. No public signature changed. No compilation or tests ran."
+    "H406 source review only. Image fields use alloc::vec::Vec and alloc::string::String. Batch::drop releases both capability lists on refusal, and the launch owner releases reserved capacity. The private placement interner takes an explicit Alloc from pool and its inline test, binding it locally for growth. No public signature changed. No compilation or tests ran.",
+    "H445 static review of H406 found no changed public signature or broken external caller. Checked pool and test allocator handles, guarded Items and Bytes sinks, Batch and Launch cleanup, and the CLI heat iterator. Replaced Stage-0-unsupported as_chunks. No internal macro definitions remain. The exported guest macro and Rust std test dependencies still block an edition flip. No compilation, lint execution or tests ran."
+  ],
+  "edition_2026_11_ready": false,
+  "edition_2026_11_blockers": [
+    "src/wire/run.rs exports blaze_test_entry! via macro_rules! and uses Rust std::panic::{catch_unwind,resume_unwind}. The single-argument form emits unsafe guest C callbacks. The launcher completion test in crates/blaze-launcher/src/unix.rs calls the two-argument form twice.",
+    "src/lib.rs applies no_std only outside tests. Tests use the Rust std prelude and explicit std collections, fmt, mem, panic handling, printing or vectors in src/tests/{fault_callers_wire,fault_regs_wire,fault_wire,observe,run_wire,sim,telemetry,wire}.rs and src/wire/{bytes,data,hot_patch,native,personality,thread_locals}.rs."
   ]
 }

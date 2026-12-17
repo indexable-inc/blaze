@@ -77,7 +77,7 @@ fn record_size(header: usize, instructions: usize) -> Result<(usize, u32), Frame
         .and_then(crate::bundle_archive::padded_len)
         .ok_or(FrameError::EntryTooLong)?;
     let payload = size.checked_sub(4).ok_or(FrameError::EntryTooLong)?;
-    let length = u32::try_from(payload).map_err(|_| FrameError::EntryTooLong)?;
+    let Ok(length) = u32::try_from(payload) else { return Err(FrameError::EntryTooLong) };
     Ok((size, length))
 }
 
@@ -148,10 +148,12 @@ pub fn write_entry<O: Bytes>(
     let fde_header = 4 + 4 + 8 + 8 + 1 + if personality.is_some() { 8 } else { 0 };
     let (fde_size, fde_len) = record_size(fde_header, unwind.fde.len())?;
     let back = fde.checked_add(4).ok_or(FrameError::EntryTooLong)?;
-    let back = u32::try_from(back).map_err(|_| FrameError::EntryTooLong)?;
+    let Ok(back) = u32::try_from(back) else { return Err(FrameError::EntryTooLong) };
     let end = fde.checked_add(fde_size).ok_or(FrameError::EntryTooLong)?;
     let total = end.checked_add(4).ok_or(FrameError::EntryTooLong)?;
-    isize::try_from(total).map_err(|_| FrameError::EntryTooLong)?;
+    if isize::try_from(total).is_err() {
+        return Err(FrameError::EntryTooLong);
+    }
     let length = out.as_mut_slice().get_mut(..4).ok_or(FrameError::EntryTooLong)?;
     length.copy_from_slice(&cie_len.to_le_bytes());
     out.extend_from_slice(unwind.cie);

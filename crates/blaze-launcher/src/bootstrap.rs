@@ -20,6 +20,7 @@ use blaze_cas::plain::check_segment;
 use blaze_ids::ContentId;
 use blaze_own::{DropWith, LinearGuard, SharedAlloc, cap::Vec as CapVec};
 
+use crate::write_stderr_line;
 use crate::bootstrap_stream::{
     BOOTSTRAP_USAGE, BootstrapArgs, BootstrapCliOutcome, BootstrapEffect, BootstrapError,
     BootstrapSummary, BootstrapUnpacker, LocalStoreView, BundleDirEntry, parse_bootstrap_args,
@@ -42,9 +43,11 @@ fn next_staging_nonce() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0u128, |d| d.as_nanos());
     let mut seed = [0u8; 32];
-    seed[0..8].copy_from_slice(&pid.to_le_bytes());
-    seed[8..16].copy_from_slice(&seq.to_le_bytes());
-    seed[16..32].copy_from_slice(&nanos.to_le_bytes());
+    let (process, timestamp) = seed.split_at_mut(16);
+    let (process_id, sequence) = process.split_at_mut(8);
+    process_id.copy_from_slice(&pid.to_le_bytes());
+    sequence.copy_from_slice(&seq.to_le_bytes());
+    timestamp.copy_from_slice(&nanos.to_le_bytes());
     let mixed = ContentId::of("blaze-launcher bootstrap staging nonce v1", &seed);
     crate::bootstrap_stream::segment_id_of(mixed)
 }
@@ -609,13 +612,6 @@ pub(crate) fn run_bootstrap_reader<R: io::Read, A: Allocator + Copy>(
     Ok(summary)
 }
 
-fn write_stderr_line(prefix: &str, body: &dyn fmt::Display) {
-    let mut stderr = io::stderr().lock();
-    if writeln!(stderr, "{prefix}{body}").is_err() {
-        // Process exits immediately after reporting its final diagnostic.
-    }
-}
-
 /// Entry point for `blaze-launcher bootstrap ...`. Never returns.
 pub(crate) fn run_from_cli(alloc: SharedAlloc<'static>) -> ! {
     std::process::exit(bootstrap_status(alloc));
@@ -629,8 +625,8 @@ fn bootstrap_status(alloc: SharedAlloc<'static>) -> i32 {
         match raw.into_string() {
             Ok(text) => {
                 let pushed = with alloc = local { owned_args.try_push(text) };
-                if pushed.is_err() {
-                    write_stderr_line("blaze-launcher bootstrap error: ", &"argument allocation failed");
+                if let Err(refused) = pushed {
+                    write_stderr_line("blaze-launcher bootstrap argument allocation failed: ", &refused.why);
                     return EXIT_FAILED;
                 }
             }

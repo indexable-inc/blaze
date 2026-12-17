@@ -797,7 +797,7 @@ pub fn split(bytes: &[u8]) -> Result<Option<(&[u8], usize)>, WireError> {
     if len > LONGEST_FRAME {
         return Err(WireError::Long { len: u64::from(len) });
     }
-    let len = usize::try_from(len).map_err(|_| WireError::Long { len: u64::from(len) })?;
+    let len = crate::index(len);
     let end = len.checked_add(4).ok_or(WireError::Long { len: crate::wide(len) })?;
     Ok(bytes.get(4..end).map(|item| (item, end)))
 }
@@ -888,7 +888,8 @@ fn tier(from: &mut Reader<'_>) -> Result<Tier, WireError> {
 /// A byte string of exactly 32 bytes.
 fn id(from: &mut Reader<'_>, what: &'static str) -> Result<[u8; 32], WireError> {
     let at = from.at();
-    <[u8; 32]>::try_from(from.bytes()?).map_err(|_| WireError::Range { at, what })
+    let Ok(value) = <[u8; 32]>::try_from(from.bytes()?) else { return Err(WireError::Range { at, what }) };
+    Ok(value)
 }
 
 /// [`id`], under the name the decoders use where `id` is the message's.

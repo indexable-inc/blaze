@@ -341,7 +341,7 @@ impl LogHeader {
             return Err(ReplayError::NonZeroReserved { value: reserved });
         }
         let initial_seed = read_u64_le(header_slice, 16)?;
-        let program_digest = read_array_32(header_slice, 24)?;
+        let program_digest = read_array::<32>(header_slice, 24)?;
         let header_digest = compute_header_digest(header_slice);
         Ok(Self { version, flags, initial_seed, program_digest, header_digest })
     }
@@ -463,7 +463,7 @@ pub enum ReplayError {
     /// Event body length did not match the exact bytes required by its variant fields.
     MalformedEventBody { seq: EventSeq, tag: u8 },
     /// `PanicMarker` message bytes were not valid UTF-8.
-    InvalidUtf8 { seq: EventSeq },
+    InvalidUtf8 { seq: EventSeq, cause: core::str::Utf8Error },
     /// Sealed trailer was truncated or malformed.
     MalformedTrailer { offset: usize },
     /// Sealed trailer `event_count` or `final_chain_hash` disagreed with the event stream.
@@ -533,8 +533,8 @@ impl fmt::Display for ReplayError {
             ReplayError::MalformedEventBody { seq, tag } => {
                 write!(f, "malformed BZRL01 event body for tag {tag} at {seq}")
             }
-            ReplayError::InvalidUtf8 { seq } => {
-                write!(f, "invalid UTF-8 in BZRL01 PanicMarker at {seq}")
+            ReplayError::InvalidUtf8 { seq, cause } => {
+                write!(f, "invalid UTF-8 in BZRL01 PanicMarker at {seq}: {cause}")
             }
             ReplayError::MalformedTrailer { offset } => {
                 write!(f, "malformed BZRSIG01 trailer at offset {offset}")
@@ -816,7 +816,7 @@ impl<S: LogSink> ReplayRecorder<S> {
     /// its assigned monotonic [`EventSeq`].
     pub fn record(&mut self, event: &BoundaryEvent<'_>) -> Result<EventSeq, ReplayError> {
         let (body_len, end) = self.checked_body_len(event)?;
-        let body_len_u32 = u32::try_from(body_len).map_err(|_| ReplayError::PayloadTooLarge { body_len })?;
+        let body_len_u32 = wire_len(body_len)?;
         let seq = EventSeq(self.next_seq);
         let next_seq = self.next_seq.checked_add(1).ok_or(ReplayError::SequenceOverflow)?;
 
@@ -1066,7 +1066,9 @@ impl<'a> VerifiedLog<'a> {
             let invalid = ReplayError::InvalidCheckpointOffset { offset, log_len: self.bytes.len() };
             let mut cursor = HEADER_LEN;
             while cursor < offset {
-                let len = usize::try_from(read_u32_le(self.bytes, cursor)?).map_err(|_| invalid)?;
+                let Ok(len) = usize::try_from(read_u32_le(self.bytes, cursor)?) else {
+                    return Err(invalid);
+                };
                 cursor = cursor.checked_add(RECORD_OVERHEAD)
                     .and_then(|start| start.checked_add(len))
                     .ok_or(invalid)?;
@@ -1116,7 +1118,7 @@ impl<'a> VerifiedLog<'a> {
         {
             return Err(ReplayError::InvalidCheckpointOffset { offset, log_len: self.bytes.len() });
         }
-        let prev_hash = read_array_32(self.bytes, offset - 32)?;
+        let prev_hash = read_array::<32>(self.bytes, offset - 32)?;
         let next_record_seq = read_u64_le(self.bytes, offset + 4)?;
         if prev_hash != chain_hash || next_record_seq != expected_seq {
             return Err(ReplayError::InvalidCheckpointOffset { offset, log_len: self.bytes.len() });
@@ -1217,8 +1219,9 @@ impl<'a> ReplayReader<'a> {
         if first_u32 == 0 || first_u32 > MAX_EVENT_BODY_LEN_U32 {
             return Err(ReplayError::InvalidBodyLength { offset: record_offset, body_len: first_u32 });
         }
-        let body_len = usize::try_from(first_u32)
-            .map_err(|_| ReplayError::InvalidBodyLength { offset: record_offset, body_len: first_u32 })?;
+        let Ok(body_len) = usize::try_from(first_u32) else {
+            return Err(ReplayError::InvalidBodyLength { offset: record_offset, body_len: first_u32 });
+        };
         let record_len = RECORD_OVERHEAD
             .checked_add(body_len)
             .ok_or(ReplayError::InvalidBodyLength { offset: record_offset, body_len: first_u32 })?;
@@ -1238,7 +1241,7 @@ impl<'a> ReplayReader<'a> {
 
         let body_end = record_len - 32;
         let body = record.get(12..body_end).ok_or(truncated)?;
-        let stored_chain_hash = read_array_32(record, body_end)?;
+        let stored_chain_hash = read_array::<32>(record, body_end)?;
 
         let mut hasher = Hasher::new_derive_key(DOMAIN_EVENT_CHAIN);
         hasher.update(&self.chain_hash);
@@ -1273,7 +1276,7 @@ impl<'a> ReplayReader<'a> {
             return Err(malformed);
         }
         let declared_events = read_u64_le(trailer, 12)?;
-        let declared_chain_hash = read_array_32(trailer, 20)?;
+        let declared_chain_hash = read_array::<32>(trailer, 20)?;
         let has_sig = *trailer.get(52).ok_or(malformed)?;
 
         let (signature, trailer_len, digest_offset) = match has_sig {
@@ -1282,8 +1285,8 @@ impl<'a> ReplayReader<'a> {
                 if remaining < TRAILER_SIGNED_LEN {
                     return Err(ReplayError::MalformedTrailer { offset });
                 }
-                let public_key = read_array_32(trailer, 53)?;
-                let signature = read_array_64(trailer, 85)?;
+                let public_key = read_array::<32>(trailer, 53)?;
+                let signature = read_array::<64>(trailer, 85)?;
                 (Some(BundleSignature { public_key, signature }), TRAILER_SIGNED_LEN, 149)
             }
             _ => return Err(ReplayError::MalformedTrailer { offset }),
@@ -1293,7 +1296,7 @@ impl<'a> ReplayReader<'a> {
             return Err(ReplayError::TrailingBytes { extra: remaining - trailer_len });
         }
 
-        let stored_digest = read_array_32(trailer, digest_offset)?;
+        let stored_digest = read_array::<32>(trailer, digest_offset)?;
         let expected_digest = compute_trailer_digest(
             &self.header.header_digest,
             declared_events,
@@ -1418,6 +1421,13 @@ fn emit_and_hash<S: LogSink>(sink: &mut S, hasher: &mut Hasher, bytes: &[u8]) ->
     sink.write_all(bytes)
 }
 
+fn wire_len(body_len: usize) -> Result<u32, ReplayError> {
+    let Ok(len) = u32::try_from(body_len) else {
+        return Err(ReplayError::PayloadTooLarge { body_len });
+    };
+    Ok(len)
+}
+
 fn write_and_hash_body<S: LogSink>(
     sink: &mut S,
     hasher: &mut Hasher,
@@ -1429,36 +1439,33 @@ fn write_and_hash_body<S: LogSink>(
             emit_and_hash(sink, hasher, &mono_ns.to_le_bytes())?;
         }
         BoundaryEvent::RngDraw { bytes } | BoundaryEvent::UserInput { bytes } => {
-            let len = u32::try_from(bytes.len()).map_err(|_| ReplayError::PayloadTooLarge { body_len: bytes.len() })?;
+            let len = wire_len(bytes.len())?;
             emit_and_hash(sink, hasher, &len.to_le_bytes())?;
             emit_and_hash(sink, hasher, bytes)?;
         }
         BoundaryEvent::NetRecv { conn_id: id, payload }
         | BoundaryEvent::ActorIngress { dst: id, payload } => {
-            let len =
-                u32::try_from(payload.len()).map_err(|_| ReplayError::PayloadTooLarge { body_len: payload.len() })?;
+            let len = wire_len(payload.len())?;
             emit_and_hash(sink, hasher, &id.to_le_bytes())?;
             emit_and_hash(sink, hasher, &len.to_le_bytes())?;
             emit_and_hash(sink, hasher, payload)?;
         }
         BoundaryEvent::SyscallReturn { nr, ret, out_bytes } => {
-            let len = u32::try_from(out_bytes.len())
-                .map_err(|_| ReplayError::PayloadTooLarge { body_len: out_bytes.len() })?;
+            let len = wire_len(out_bytes.len())?;
             emit_and_hash(sink, hasher, &nr.to_le_bytes())?;
             emit_and_hash(sink, hasher, &ret.to_le_bytes())?;
             emit_and_hash(sink, hasher, &len.to_le_bytes())?;
             emit_and_hash(sink, hasher, out_bytes)?;
         }
         BoundaryEvent::FsRead { path_hash, bytes } => {
-            let len = u32::try_from(bytes.len()).map_err(|_| ReplayError::PayloadTooLarge { body_len: bytes.len() })?;
+            let len = wire_len(bytes.len())?;
             emit_and_hash(sink, hasher, path_hash)?;
             emit_and_hash(sink, hasher, &len.to_le_bytes())?;
             emit_and_hash(sink, hasher, bytes)?;
         }
         BoundaryEvent::PanicMarker { site_hash, msg } => {
             let msg_bytes = msg.as_bytes();
-            let len = u32::try_from(msg_bytes.len())
-                .map_err(|_| ReplayError::PayloadTooLarge { body_len: msg_bytes.len() })?;
+            let len = wire_len(msg_bytes.len())?;
             emit_and_hash(sink, hasher, site_hash)?;
             emit_and_hash(sink, hasher, &len.to_le_bytes())?;
             emit_and_hash(sink, hasher, msg_bytes)?;
@@ -1512,7 +1519,7 @@ fn decode_event_body(seq: EventSeq, body: &[u8]) -> Result<BoundaryEvent<'_>, Re
             if rest.len() < 36 {
                 return Err(ReplayError::MalformedEventBody { seq, tag });
             }
-            let path_hash = read_array_32(rest, 0)?;
+            let path_hash = read_array::<32>(rest, 0)?;
             let bytes = decode_len_prefixed(seq, tag, rest, 32)?;
             Ok(BoundaryEvent::FsRead { path_hash, bytes })
         }
@@ -1524,9 +1531,9 @@ fn decode_event_body(seq: EventSeq, body: &[u8]) -> Result<BoundaryEvent<'_>, Re
             if rest.len() < 36 {
                 return Err(ReplayError::MalformedEventBody { seq, tag });
             }
-            let site_hash = read_array_32(rest, 0)?;
+            let site_hash = read_array::<32>(rest, 0)?;
             let raw = decode_len_prefixed(seq, tag, rest, 32)?;
-            let msg = core::str::from_utf8(raw).map_err(|_| ReplayError::InvalidUtf8 { seq })?;
+            let msg = core::str::from_utf8(raw).map_err(|cause| ReplayError::InvalidUtf8 { seq, cause })?;
             Ok(BoundaryEvent::PanicMarker { site_hash, msg })
         }
         _ => Err(ReplayError::UnknownEventTag { seq, tag }),
@@ -1546,7 +1553,9 @@ fn decode_len_prefixed(
         return Err(ReplayError::MalformedEventBody { seq, tag });
     }
     let len_u32 = read_u32_le(buf, offset)?;
-    let len = usize::try_from(len_u32).map_err(|_| ReplayError::MalformedEventBody { seq, tag })?;
+    let Ok(len) = usize::try_from(len_u32) else {
+        return Err(ReplayError::MalformedEventBody { seq, tag });
+    };
     let Some(payload_end) = len_end.checked_add(len) else {
         return Err(ReplayError::MalformedEventBody { seq, tag });
     };
@@ -1556,48 +1565,42 @@ fn decode_len_prefixed(
     buf.get(len_end..payload_end).ok_or(ReplayError::MalformedEventBody { seq, tag })
 }
 
+fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], ReplayError> {
+    let truncated = ReplayError::TruncatedHeader { available: bytes.len() };
+    let end = offset.checked_add(N).ok_or(truncated)?;
+    let slice = bytes.get(offset..end).ok_or(truncated)?;
+    let Ok(array) = slice.try_into() else {
+        return Err(truncated);
+    };
+    Ok(array)
+}
+
 fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16, ReplayError> {
-    let slice = bytes
-        .get(offset..offset.saturating_add(2))
-        .ok_or(ReplayError::TruncatedHeader { available: bytes.len() })?;
-    let arr: [u8; 2] = slice.try_into().map_err(|_| ReplayError::TruncatedHeader { available: bytes.len() })?;
-    Ok(u16::from_le_bytes(arr))
+    Ok(u16::from_le_bytes(read_array(bytes, offset)?))
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, ReplayError> {
-    let slice = bytes
-        .get(offset..offset.saturating_add(4))
-        .ok_or(ReplayError::TruncatedHeader { available: bytes.len() })?;
-    let arr: [u8; 4] = slice.try_into().map_err(|_| ReplayError::TruncatedHeader { available: bytes.len() })?;
-    Ok(u32::from_le_bytes(arr))
+    Ok(u32::from_le_bytes(read_array(bytes, offset)?))
 }
 
 fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, ReplayError> {
-    let slice = bytes
-        .get(offset..offset.saturating_add(8))
-        .ok_or(ReplayError::TruncatedHeader { available: bytes.len() })?;
-    let arr: [u8; 8] = slice.try_into().map_err(|_| ReplayError::TruncatedHeader { available: bytes.len() })?;
-    Ok(u64::from_le_bytes(arr))
+    Ok(u64::from_le_bytes(read_array(bytes, offset)?))
 }
 
 fn read_i64_le(bytes: &[u8], offset: usize) -> Result<i64, ReplayError> {
-    let slice = bytes
-        .get(offset..offset.saturating_add(8))
-        .ok_or(ReplayError::TruncatedHeader { available: bytes.len() })?;
-    let arr: [u8; 8] = slice.try_into().map_err(|_| ReplayError::TruncatedHeader { available: bytes.len() })?;
-    Ok(i64::from_le_bytes(arr))
+    Ok(i64::from_le_bytes(read_array(bytes, offset)?))
 }
 
-fn read_array_32(bytes: &[u8], offset: usize) -> Result<[u8; 32], ReplayError> {
-    let slice = bytes
-        .get(offset..offset.saturating_add(32))
-        .ok_or(ReplayError::TruncatedHeader { available: bytes.len() })?;
-    slice.try_into().map_err(|_| ReplayError::TruncatedHeader { available: bytes.len() })
-}
-
-fn read_array_64(bytes: &[u8], offset: usize) -> Result<[u8; 64], ReplayError> {
-    let slice = bytes
-        .get(offset..offset.saturating_add(64))
-        .ok_or(ReplayError::TruncatedHeader { available: bytes.len() })?;
-    slice.try_into().map_err(|_| ReplayError::TruncatedHeader { available: bytes.len() })
+#[test]
+fn panic_marker_reports_the_bad_message_byte() {
+    let mut body = [0u8; 1 + 32 + 4 + 2];
+    body[0] = TAG_PANIC_MARKER;
+    body[33..37].copy_from_slice(&2u32.to_le_bytes());
+    body[37..].copy_from_slice(&[b'a', 0xff]);
+    let error = decode_event_body(EventSeq(9), &body).expect_err("invalid message");
+    assert!(matches!(
+        error,
+        ReplayError::InvalidUtf8 { seq: EventSeq(9), cause }
+            if cause.valid_up_to() == 1 && cause.error_len() == Some(1)
+    ));
 }

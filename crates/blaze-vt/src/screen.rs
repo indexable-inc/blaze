@@ -192,7 +192,9 @@ impl<'a> StyleSet<'a> {
                 id
             }
             None => {
-                let id = u16::try_from(self.entries.len()).map_err(|_| Refused::Styles)?;
+                let Ok(id) = u16::try_from(self.entries.len()) else {
+                    return Err(Refused::Styles);
+                };
                 with alloc = self.alloc { self.free.try_reserve(self.entries.len())?; };
                 let entry = StyleEntry { style: *style, refs: u64::from(n) };
                 with alloc = self.alloc { self.entries.try_push(entry).map_err(|refused| refused.why)?; };
@@ -316,7 +318,9 @@ impl<'a> ExtTable<'a> {
         let id = match self.free.pop() {
             Some(id) => id,
             None => {
-                let id = u32::try_from(self.entries.len()).map_err(|_| Refused::Ext)?;
+                let Ok(id) = u32::try_from(self.entries.len()) else {
+                    return Err(Refused::Ext);
+                };
                 if id > MAX_EXT {
                     return Err(Refused::Ext);
                 }
@@ -491,7 +495,7 @@ impl<'a> LinkTable<'a> {
                     if l.uri.as_slice() == uri
                         && l.explicit.as_ref().is_some_and(|e| e.as_slice() == want)
                     {
-                        let index = u32::try_from(i).map_err(|_| Refused::Ext)?;
+                        let Ok(index) = u32::try_from(i) else { return Err(Refused::Ext) };
                         l.refs = l.refs.checked_add(1).ok_or(Refused::Ext)?;
                         return Ok(index);
                     }
@@ -527,7 +531,9 @@ impl<'a> LinkTable<'a> {
                 i
             }
             None => {
-                let index = u32::try_from(self.links.len()).map_err(|_| Refused::Ext)?;
+                let Ok(index) = u32::try_from(self.links.len()) else {
+                    return Err(Refused::Ext);
+                };
                 with alloc = alloc {
                     self.free.try_reserve(self.links.len())?;
                     self.links.try_reserve(1)?;
@@ -725,12 +731,25 @@ pub enum KittySet {
 }
 
 impl KittyFlagStack {
+    fn slot<T>([a, b, c, d, e, f, g, h]: [T; 8], idx: u8) -> T {
+        match idx & 7 {
+            0 => a,
+            1 => b,
+            2 => c,
+            3 => d,
+            4 => e,
+            5 => f,
+            6 => g,
+            _ => h,
+        }
+    }
+
     pub fn current(&self) -> KittyFlags {
-        self.flags[usize::from(self.idx & 7)]
+        Self::slot(self.flags, self.idx)
     }
     /// `CSI = v ; mode u`, `v` the protocol's integer.
     pub fn set(&mut self, mode: KittySet, v: u8) {
-        let f = &mut self.flags[usize::from(self.idx & 7)];
+        let f = Self::slot(self.flags.each_mut(), self.idx);
         let cur = f.bits();
         *f = KittyFlags::from_bits(match mode {
             KittySet::Set => v,
@@ -741,7 +760,7 @@ impl KittyFlagStack {
     /// `CSI > v u`.
     pub fn push(&mut self, v: u8) {
         self.idx = (self.idx + 1) & 7;
-        self.flags[usize::from(self.idx & 7)] = KittyFlags::from_bits(v);
+        *Self::slot(self.flags.each_mut(), self.idx) = KittyFlags::from_bits(v);
     }
     pub fn pop(&mut self, n: usize) {
         if n >= 8 {
@@ -749,7 +768,7 @@ impl KittyFlagStack {
             return;
         }
         for _ in 0..n {
-            self.flags[usize::from(self.idx & 7)] = KittyFlags::DISABLED;
+            *Self::slot(self.flags.each_mut(), self.idx) = KittyFlags::DISABLED;
             self.idx = self.idx.wrapping_sub(1) & 7;
         }
     }

@@ -2,6 +2,7 @@
 //! cells, the grid in cells and pixels) and [`PlaceholderCells`] for the unicode placeholder
 //! scan. The pixel size is the terminal's, so the adapter carries it beside the screen.
 
+use blaze_own::AllocFailure;
 use blaze_own::planted::Planted;
 
 use super::clamp_u16;
@@ -47,7 +48,12 @@ impl<P: Planted<VtPlant>> GraphicsScreen for KittyScreen<'_, '_, P> {
     fn track_cursor(&mut self) -> Result<PinId, TrackFailed> {
         let r = self.screen.cursor_r();
         let x = self.screen.cursor.x;
-        self.screen.track_pin(r, x).map(PinId).map_err(|_| TrackFailed)
+        match self.screen.track_pin(r, x) {
+            Ok(id) => Ok(PinId(id)),
+            Err(AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. }) => {
+                Err(TrackFailed)
+            }
+        }
     }
 
     fn untrack(&mut self, pin: PinId) {

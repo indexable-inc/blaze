@@ -31,7 +31,7 @@ fn a_fault_round_trips_and_a_cut_is_refused() {
                     at: with.then_some(spot(Placed::Code, 0x66, 0x3fc)),
                     code: None,
                     regs: None,
-                    address: 0x70_0000_6048 + j as u64,
+                    address: 0x70_0000_6048 + crate::wide(j),
                     touched: (with || i % 2 == 0).then_some(spot(kind, 0x51, 8)),
                     write: if with { Some(i % 2 == 1) } else { None },
                     callers: None,

@@ -8,10 +8,10 @@
 #![deny(blaze::sans_io_core)]
 
 use blaze_own::cap::{BTreeMap, Vec};
-use blaze_own::{ABTreeMap, ARc, Alloc, DropWith, LinearGuard};
+use blaze_own::{ABTreeMap, ARc, Alloc, AllocFailure, DropWith, LinearGuard, Refused};
 
 use crate::elf64::{LINUX_PAGE_SIZE, LINUX_USER_END, page_align_down, page_align_up};
-use crate::guarded::{ByteQueue, Guard, GuardedString, GuardedVec, guard};
+use crate::guarded::{ByteQueue, Guard, GuardedString, GuardedVec, InsertError, guard};
 use crate::linux_abi::{
     EACCES, EEXIST, EFAULT, EFBIG, EINVAL, EISDIR, ELOOP, ENAMETOOLONG, ENOENT, ENOMEM, ENOSPC,
     ENOTDIR, ENOTEMPTY, EOPNOTSUPP, EROFS, LinuxTermios, LinuxWinsize, MAP_ANONYMOUS,
@@ -99,13 +99,24 @@ pub enum PageFaultOutcome {
     OutOfMemory,
 }
 
+// Linux exposes one errno for both allocation limits and refused layouts.
+pub(crate) fn allocation_errno(why: AllocFailure) -> u16 {
+    match why {
+        AllocFailure::CapacityOverflow { .. } | AllocFailure::Refused { .. } => ENOMEM,
+    }
+}
+
+fn refused_errno<T>(refused: Refused<T>) -> u16 {
+    allocation_errno(refused.why)
+}
+
 /// A snapshot owns the sparse table and shares only the resident frames. Frame
 /// handles have ordinary drop glue so removal and table teardown release each share.
 pub(crate) struct ResidentPages<'a>(Guard<'a, BTreeMap<u64, ARc<'a, PageFrame>>>);
 
 impl<'a> ResidentPages<'a> {
     fn allocate_zeroed(&mut self, page: u64) -> Result<(), u16> {
-        let frame = ARc::try_new_in(PageFrame::zeroed(), self.0.1).map_err(|_| ENOMEM)?;
+        let frame = ARc::try_new_in(PageFrame::zeroed(), self.0.1).map_err(refused_errno)?;
         self.insert(page, frame)
     }
 
@@ -114,25 +125,21 @@ impl<'a> ResidentPages<'a> {
         let frame = self.0.0.get_mut(&page).ok_or(EFAULT)?;
         if ARc::get_mut(frame).is_none() {
             // Only replace the live share once its private copy exists.
-            *frame = ARc::try_new_in((**frame).clone(), alloc).map_err(|_| ENOMEM)?;
+            *frame = ARc::try_new_in((**frame).clone(), alloc).map_err(refused_errno)?;
             *splits = splits.saturating_add(1);
         }
         ARc::get_mut(frame).ok_or(EFAULT)
     }
 
     pub(crate) fn insert(&mut self, page: u64, frame: ARc<'a, PageFrame>) -> Result<(), u16> {
-        if self.contains_key(&page) {
+        if self.as_map().contains_key(&page) {
             return Err(EEXIST);
         }
         let inserted = with alloc = self.0.1 { self.0.0.try_insert(page, frame) };
-        inserted.map(|_| ()).map_err(|_| ENOMEM)
+        inserted.map(|_| ()).map_err(refused_errno)
     }
-}
 
-impl<'a> core::ops::Deref for ResidentPages<'a> {
-    type Target = BTreeMap<u64, ARc<'a, PageFrame>>;
-
-    fn deref(&self) -> &Self::Target {
+    pub(crate) fn as_map(&self) -> &BTreeMap<u64, ARc<'a, PageFrame>> {
         &self.0.0
     }
 }
@@ -147,7 +154,7 @@ impl Clone for ResidentPages<'_> {
 
 impl core::fmt::Debug for ResidentPages<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_map().entries(self.iter()).finish()
+        f.debug_map().entries(self.as_map().iter()).finish()
     }
 }
 
@@ -184,7 +191,7 @@ impl<'a> GuestAddressSpace<'a> {
     }
 
     pub fn resident_pages(&self) -> usize {
-        self.pages.len()
+        self.pages.as_map().len()
     }
 
     /// Finds the VMA covering `addr`, if any.
@@ -222,7 +229,7 @@ impl<'a> GuestAddressSpace<'a> {
             return Err(ENAMETOOLONG);
         }
         let aligned_len = page_align_up(len, LINUX_PAGE_SIZE).ok_or(ENOMEM)?;
-        let label = with alloc = self.alloc { GuardedString::try_from_str(label) }.map_err(|_| ENOMEM)?;
+        let label = with alloc = self.alloc { GuardedString::try_from_str(label) }.map_err(allocation_errno)?;
         let mut next_cursor = self.mmap_cursor;
         let addr = if (flags & MAP_FIXED) != 0 || (flags & MAP_FIXED_NOREPLACE) != 0 {
             if (start & (LINUX_PAGE_SIZE - 1)) != 0 {
@@ -267,7 +274,10 @@ impl<'a> GuestAddressSpace<'a> {
                 flags,
                 label,
             },
-        ).map_err(|_| ENOMEM)?;
+        ).map_err(|cause| match cause {
+            InsertError::Allocation(why) => allocation_errno(why),
+            InsertError::OutOfBounds { .. } => EINVAL,
+        })?;
         self.mmap_cursor = next_cursor;
         Ok(addr)
     }
@@ -288,7 +298,7 @@ impl<'a> GuestAddressSpace<'a> {
     fn remove_range(&mut self, start: u64, end: u64, max_remaining: usize) -> Result<(), u16> {
         let mut next_vmas = self.split_range(start, end, None, max_remaining)?;
         // A fixed replacement must be insertable before the old mapping goes away.
-        next_vmas.try_reserve(MAX_VMAS.saturating_sub(max_remaining)).map_err(|_| ENOMEM)?;
+        next_vmas.try_reserve(MAX_VMAS.saturating_sub(max_remaining)).map_err(allocation_errno)?;
         self.vmas = next_vmas;
         self.drop_pages_in_range(start, end);
         Ok(())
@@ -325,15 +335,15 @@ impl<'a> GuestAddressSpace<'a> {
     ) -> Result<GuardedVec<'a, Vma<'a>>, u16> {
         let extra = if protection.is_some() { 2 } else { 1 };
         let capacity = self.vmas.len().checked_add(extra).ok_or(ENOMEM)?.min(limit);
-        let mut next = GuardedVec::with_capacity_in(capacity, self.alloc).map_err(|_| ENOMEM)?;
+        let mut next = GuardedVec::with_capacity_in(capacity, self.alloc).map_err(allocation_errno)?;
         for vma in self.vmas.iter() {
             let mut append = |start, end, prot| -> Result<(), u16> {
                 if next.len() >= limit {
                     return Err(ENOMEM);
                 }
                 let label = with alloc = self.alloc { GuardedString::try_from_str(vma.label.as_str()) }
-                    .map_err(|_| ENOMEM)?;
-                next.try_push(Vma { start, end, prot, flags: vma.flags, label }).map_err(|_| ENOMEM)
+                    .map_err(allocation_errno)?;
+                next.try_push(Vma { start, end, prot, flags: vma.flags, label }).map_err(refused_errno)
             };
             if vma.end <= start || vma.start >= end || protection == Some(vma.prot) {
                 append(vma.start, vma.end, vma.prot)?;
@@ -445,7 +455,7 @@ impl<'a> GuestAddressSpace<'a> {
         let page_no = far >> PAGE_SHIFT;
         let page_va = page_align_down(far, LINUX_PAGE_SIZE);
 
-        if let Some(frame) = self.pages.get(&page_no) {
+        if let Some(frame) = self.pages.as_map().get(&page_no) {
             if is_write && ARc::strong_count(frame) > 1 {
                 if self.pages.writable(page_no, &mut self.cow_splits).is_err() {
                     return PageFaultOutcome::OutOfMemory;
@@ -455,7 +465,7 @@ impl<'a> GuestAddressSpace<'a> {
             return PageFaultOutcome::Resolved { page_va, cow_split: false, lazy_alloc: false };
         }
 
-        if self.pages.len() >= self.max_resident_pages {
+        if self.pages.as_map().len() >= self.max_resident_pages {
             return PageFaultOutcome::OutOfMemory;
         }
         if self.pages.allocate_zeroed(page_no).is_err() {
@@ -478,7 +488,8 @@ impl<'a> GuestAddressSpace<'a> {
         if data.is_empty() {
             return Ok(());
         }
-        let end = va.checked_add(u64::try_from(data.len()).map_err(|_| EFAULT)?).ok_or(EFAULT)?;
+        let Ok(length) = u64::try_from(data.len()) else { return Err(EFAULT) };
+        let end = va.checked_add(length).ok_or(EFAULT)?;
         let required = if check_vma_write { PROT_WRITE } else { 0 };
         if !self.covers_range(va, end, required) {
             return Err(EFAULT);
@@ -486,10 +497,11 @@ impl<'a> GuestAddressSpace<'a> {
         // One frame at most per touched page. Only count holes when the budget is tight.
         let first = va >> PAGE_SHIFT;
         let past_last = ((end - 1) >> PAGE_SHIFT) + 1;
-        let mut available = self.max_resident_pages.saturating_sub(self.pages.len());
-        if u64::try_from(available).map_err(|_| ENOMEM)? < past_last.checked_sub(first).ok_or(EFAULT)? {
+        let mut available = self.max_resident_pages.saturating_sub(self.pages.as_map().len());
+        let Ok(budget) = u64::try_from(available) else { return Err(ENOMEM) };
+        if budget < past_last.checked_sub(first).ok_or(EFAULT)? {
             for page in first..past_last {
-                if !self.pages.contains_key(&page) {
+                if !self.pages.as_map().contains_key(&page) {
                     available = available.checked_sub(1).ok_or(ENOMEM)?;
                 }
             }
@@ -497,8 +509,8 @@ impl<'a> GuestAddressSpace<'a> {
         // A later frame or COW allocation can still fail despite the page budget.
         // Make the entire range writable before copying the first guest byte.
         for page_no in first..past_last {
-            if !self.pages.contains_key(&page_no) {
-                if self.pages.len() >= self.max_resident_pages {
+            if !self.pages.as_map().contains_key(&page_no) {
+                if self.pages.as_map().len() >= self.max_resident_pages {
                     return Err(ENOMEM);
                 }
                 self.pages.allocate_zeroed(page_no)?;
@@ -510,14 +522,15 @@ impl<'a> GuestAddressSpace<'a> {
         let mut rem = data;
         while !rem.is_empty() {
             let page_no = cursor >> PAGE_SHIFT;
-            let page_off = usize::try_from(cursor & (LINUX_PAGE_SIZE - 1)).map_err(|_| EFAULT)?;
+            let Ok(page_off) = usize::try_from(cursor & (LINUX_PAGE_SIZE - 1)) else { return Err(EFAULT) };
             let take = rem.len().min(PAGE_SIZE_USIZE.checked_sub(page_off).ok_or(EFAULT)?);
             let page_end = page_off.checked_add(take).ok_or(EFAULT)?;
             let frame = self.pages.0.0.get_mut(&page_no).ok_or(EFAULT)?;
             let frame_mut = ARc::get_mut(frame).ok_or(EFAULT)?;
             frame_mut.bytes.get_mut(page_off..page_end).ok_or(EFAULT)?
                 .copy_from_slice(rem.get(..take).ok_or(EFAULT)?);
-            cursor = cursor.checked_add(u64::try_from(take).map_err(|_| EFAULT)?).ok_or(EFAULT)?;
+            let Ok(step) = u64::try_from(take) else { return Err(EFAULT) };
+            cursor = cursor.checked_add(step).ok_or(EFAULT)?;
             rem = rem.get(take..).ok_or(EFAULT)?;
         }
         Ok(())
@@ -529,7 +542,8 @@ impl<'a> GuestAddressSpace<'a> {
         if dst.is_empty() {
             return Ok(());
         }
-        let end = va.checked_add(u64::try_from(dst.len()).map_err(|_| EFAULT)?).ok_or(EFAULT)?;
+        let Ok(length) = u64::try_from(dst.len()) else { return Err(EFAULT) };
+        let end = va.checked_add(length).ok_or(EFAULT)?;
         if !self.covers_range(va, end, PROT_READ) {
             return Err(EFAULT);
         }
@@ -537,16 +551,17 @@ impl<'a> GuestAddressSpace<'a> {
         let mut out = dst;
         while !out.is_empty() {
             let page_no = cursor >> PAGE_SHIFT;
-            let page_off = usize::try_from(cursor & (LINUX_PAGE_SIZE - 1)).map_err(|_| EFAULT)?;
+            let Ok(page_off) = usize::try_from(cursor & (LINUX_PAGE_SIZE - 1)) else { return Err(EFAULT) };
             let take = out.len().min(PAGE_SIZE_USIZE.checked_sub(page_off).ok_or(EFAULT)?);
             let page_end = page_off.checked_add(take).ok_or(EFAULT)?;
             let chunk = out.get_mut(..take).ok_or(EFAULT)?;
-            if let Some(frame) = self.pages.get(&page_no) {
+            if let Some(frame) = self.pages.as_map().get(&page_no) {
                 chunk.copy_from_slice(frame.bytes.get(page_off..page_end).ok_or(EFAULT)?);
             } else {
                 chunk.fill(0);
             }
-            cursor = cursor.checked_add(u64::try_from(take).map_err(|_| EFAULT)?).ok_or(EFAULT)?;
+            let Ok(step) = u64::try_from(take) else { return Err(EFAULT) };
+            cursor = cursor.checked_add(step).ok_or(EFAULT)?;
             out = out.get_mut(take..).ok_or(EFAULT)?;
         }
         Ok(())
@@ -585,10 +600,11 @@ impl<'a> GuestAddressSpace<'a> {
             self.read_bytes(cursor, &mut b)?;
             let [byte] = b;
             if byte == 0 {
-                let s = core::str::from_utf8(bytes.as_slice()).map_err(|_| EINVAL)?;
-                return Ok(GuardedString::from_str_in(s, self.alloc));
+                let Ok(s) = core::str::from_utf8(bytes.as_slice()) else { return Err(EINVAL) };
+                let text = with alloc = alloc { GuardedString::try_from_str(s) };
+                return text.map_err(allocation_errno);
             }
-            with alloc = alloc { bytes.push(byte); }
+            with alloc = alloc { bytes.try_push(byte).map_err(refused_errno)?; }
             cursor = cursor.checked_add(1).ok_or(EFAULT)?;
         }
         Err(ENAMETOOLONG)
@@ -850,16 +866,16 @@ impl<'a> CowVfs<'a> {
         // the remaining path when substituting a target.
         let alloc = self.alloc;
         let mut pending = GuardedVec::new_in(alloc);
-        pending.try_push(raw_path).map_err(|_| ENOMEM)?;
+        pending.try_push(raw_path).map_err(refused_errno)?;
         if !base.is_empty() {
-            pending.try_push(base).map_err(|_| ENOMEM)?;
+            pending.try_push(base).map_err(refused_errno)?;
         }
         let mut current = LinearGuard::new(String::new(), move |s: String| s.drop_with(alloc));
         let mut followed = 0;
         while let Some(path) = pending.pop() {
             let part = match path.split_once('/') {
                 Some((part, rest)) => {
-                    pending.try_push(rest).map_err(|_| ENOMEM)?;
+                    pending.try_push(rest).map_err(refused_errno)?;
                     part
                 }
                 None => path,
@@ -880,8 +896,8 @@ impl<'a> CowVfs<'a> {
                 return Err(ENAMETOOLONG);
             }
             with alloc = alloc {
-                current.try_push('/').map_err(|_| ENOMEM)?;
-                current.try_push_str(part).map_err(|_| ENOMEM)?;
+                current.try_push('/').map_err(allocation_errno)?;
+                current.try_push_str(part).map_err(allocation_errno)?;
             }
             if pending.is_empty() && !follow_last_symlink {
                 break;
@@ -910,10 +926,10 @@ impl<'a> CowVfs<'a> {
                 return Err(EINVAL);
             }
             current.truncate(if target.starts_with('/') { 0 } else { parent_len });
-            pending.try_push(target).map_err(|_| ENOMEM)?;
+            pending.try_push(target).map_err(refused_errno)?;
         }
         let resolved = if current.is_empty() { "/" } else { current.as_str() };
-        with alloc = alloc { GuardedString::try_from_str(resolved) }.map_err(|_| ENOMEM)
+        with alloc = alloc { GuardedString::try_from_str(resolved) }.map_err(allocation_errno)
     }
 
     // Overlay files are dense. Bound growth, including holes, before allocating a copy.
@@ -1003,9 +1019,9 @@ impl<'a> CowVfs<'a> {
         Self::check_overlay_size(end.max(existing.bytes.len()))?;
         let (inode, mode) = (existing.inode, existing.mode);
         let mut bytes = with alloc = self.alloc { GuardedVec::try_from_slice(existing.bytes.as_slice()) }
-            .map_err(|_| ENOMEM)?;
+            .map_err(allocation_errno)?;
         if end > bytes.len() {
-            bytes.resize(end, 0).map_err(|_| ENOMEM)?;
+            bytes.resize(end, 0).map_err(allocation_errno)?;
         }
         bytes.as_mut_slice().get_mut(offset..end).ok_or(ENOSPC)?.copy_from_slice(data);
         self.overlay.insert(
@@ -1024,8 +1040,8 @@ impl<'a> CowVfs<'a> {
         let (inode, mode) = (existing.inode, existing.mode);
         let keep = new_len.min(existing.bytes.len());
         let prefix = existing.bytes.as_slice().get(..keep).ok_or(ENOSPC)?;
-        let mut bytes = with alloc = self.alloc { GuardedVec::try_from_slice(prefix) }.map_err(|_| ENOMEM)?;
-        bytes.resize(new_len, 0).map_err(|_| ENOMEM)?;
+        let mut bytes = with alloc = self.alloc { GuardedVec::try_from_slice(prefix) }.map_err(allocation_errno)?;
+        bytes.resize(new_len, 0).map_err(allocation_errno)?;
         self.overlay.insert(
             GuardedString::from_str_in(canonical, self.alloc),
             OverlaySlot::Present(with alloc = self.alloc {
@@ -1161,25 +1177,27 @@ impl<'a> CowVfs<'a> {
         let mut merged = LinearGuard::new(BTreeMap::new(), move |map: BTreeMap<&str, (u64, VfsEntryKind)>| map.drop_with(alloc));
         for (path, entry) in self.base.iter() {
             if let Some(child) = direct_child(dir_path, path.as_str()) {
-                with alloc = alloc { merged.try_insert(child, (entry.inode, entry.kind)).map_err(|_| ENOMEM)?; }
+                let _previous = with alloc = alloc { merged.try_insert(child, (entry.inode, entry.kind)) }
+                    .map_err(refused_errno)?;
             }
         }
         for (path, slot) in self.overlay.iter() {
             if let Some(child) = direct_child(dir_path, path.as_str()) {
                 match slot {
                     OverlaySlot::Present(entry) => {
-                        with alloc = alloc { merged.try_insert(child, (entry.inode, entry.kind)).map_err(|_| ENOMEM)?; }
+                        let _previous = with alloc = alloc { merged.try_insert(child, (entry.inode, entry.kind)) }
+                            .map_err(refused_errno)?;
                     }
                     OverlaySlot::Whiteout => {
-                        with alloc = alloc { merged.remove(child); }
+                        let _hidden = with alloc = alloc { merged.remove(child) };
                     }
                 }
             }
         }
-        let mut out = GuardedVec::with_capacity_in(merged.len(), alloc).map_err(|_| ENOMEM)?;
+        let mut out = GuardedVec::with_capacity_in(merged.len(), alloc).map_err(allocation_errno)?;
         for (name, (ino, kind)) in merged.iter() {
-            let name = with alloc = alloc { GuardedString::try_from_str(name) }.map_err(|_| ENOMEM)?;
-            out.try_push((name, *ino, *kind)).map_err(|_| ENOMEM)?;
+            let name = with alloc = alloc { GuardedString::try_from_str(name) }.map_err(allocation_errno)?;
+            out.try_push((name, *ino, *kind)).map_err(refused_errno)?;
         }
         Ok(out)
     }

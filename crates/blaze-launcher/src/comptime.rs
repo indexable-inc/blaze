@@ -16,7 +16,7 @@
 //! blaze-sys has no `dlsym` there and blaze-comptime-sys's `Real::dlsym` is required.
 
 use core::ffi::{c_char, c_int};
-use std::io::Write;
+use core::time::Duration;
 
 use blaze_comptime::wire::split_frame;
 use blaze_comptime::{Nanos, WireLimits};
@@ -92,15 +92,28 @@ pub struct Pipe {
 /// Monotonic nanoseconds, or the errno of the clock.
 fn mono() -> Result<u64, Errno> {
     let now = clock_gettime(ClockId::Monotonic)?;
-    let sec = u64::try_from(now.sec).map_err(|_| Errno::Inval)?;
-    let nsec = u64::try_from(now.nsec).map_err(|_| Errno::Inval)?;
-    sec.checked_mul(1_000_000_000)
-        .and_then(|s| s.checked_add(nsec))
+    if now.sec < 0 || now.nsec < 0 {
+        return Err(Errno::Inval);
+    }
+    now.sec.unsigned_abs().checked_mul(1_000_000_000)
+        .and_then(|s| s.checked_add(now.nsec.unsigned_abs()))
         .ok_or(Errno::Inval)
 }
 
 fn io(errno: Errno) -> TransportError {
     TransportError::Io { errno: i32::from(errno.raw()) }
+}
+
+// The child transport carries only a category or errno. Report the underlying
+// failure here, before it crosses that boundary.
+fn malformed_frame(why: blaze_comptime::wire::WireError) -> TransportError {
+    crate::write_stderr_line("blaze: invalid compile-time host frame: ", &format_args!("{why:?}"));
+    TransportError::Frame
+}
+
+fn frame_alloc(why: blaze_own::AllocFailure) -> TransportError {
+    crate::write_stderr_line("blaze: allocating compile-time host frame failed: ", &why);
+    io(Errno::NoMem)
 }
 
 impl Pipe {
@@ -113,21 +126,21 @@ impl Pipe {
         let bytes = self.chunk.get(self.pending.clone()).ok_or(TransportError::Frame)?;
         if into.is_empty() {
             // Coalesced whole frames need only one copy.
-            if let Some((body, took)) = split_frame(bytes, WireLimits::SHIPPED).map_err(|_| TransportError::Frame)? {
-                with alloc = alloc { into.try_extend_from_slice(body).map_err(|_| io(Errno::NoMem))?; }
+            if let Some((body, took)) = split_frame(bytes, WireLimits::SHIPPED).map_err(malformed_frame)? {
+                with alloc = alloc { into.try_extend_from_slice(body).map_err(frame_alloc)?; }
                 self.pending.start = self.pending.start.checked_add(took)
                     .filter(|end| *end <= self.pending.end)
                     .ok_or(TransportError::Frame)?;
                 return Ok(true);
             }
-            with alloc = alloc { into.try_extend_from_slice(bytes).map_err(|_| io(Errno::NoMem))?; }
+            with alloc = alloc { into.try_extend_from_slice(bytes).map_err(frame_alloc)?; }
             self.pending.start = self.pending.end;
             return Ok(false);
         }
-        with alloc = alloc { into.try_extend_from_slice(bytes).map_err(|_| io(Errno::NoMem))?; }
+        with alloc = alloc { into.try_extend_from_slice(bytes).map_err(frame_alloc)?; }
         self.pending.start = self.pending.end;
         let frame = into.as_mut_slice();
-        let Some((body, took)) = split_frame(frame, WireLimits::SHIPPED).map_err(|_| TransportError::Frame)? else {
+        let Some((body, took)) = split_frame(frame, WireLimits::SHIPPED).map_err(malformed_frame)? else {
             return Ok(false);
         };
         // The previous read did not complete this frame. All trailing bytes still live
@@ -165,10 +178,7 @@ impl Transport for Pipe {
             // Recheck the frame deadline and readiness after either syscall is interrupted.
             let received = retry_intr(|| {
                 let left = deadline.checked_sub(mono()?).filter(|&left| left > 0).ok_or(Errno::TimedOut)?;
-                let timeout = Timespec {
-                    sec: i64::try_from(left / 1_000_000_000).map_err(|_| Errno::Inval)?,
-                    nsec: i64::try_from(left % 1_000_000_000).map_err(|_| Errno::Inval)?,
-                };
+                let timeout = Timespec::from_duration(Duration::from_nanos(left));
                 let mut fds = [PollFd::new(self.fd, PollEvents::IN)];
                 if poll(&mut fds, Some(timeout))? == 0 {
                     return Ok(None);
@@ -197,7 +207,7 @@ impl Transport for Pipe {
 
     fn fault(&mut self, fault: ChildFault) -> ! {
         // The process ends below whether or not its last words could be written.
-        let _ = writeln!(std::io::stderr().lock(), "blaze: the compile-time program stopped: {fault:?}");
+        crate::write_stderr_line("blaze: the compile-time program stopped: ", &format_args!("{fault:?}"));
         exit_now(blaze_launch_rt::run_mode::STOPPED)
     }
 }

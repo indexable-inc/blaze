@@ -441,7 +441,7 @@ pub fn place<A: Allocator, O: Bytes>(
             }
             if index == initialized {
                 let past_end = refuse(&fixup, "pool entry past the end of the body", entry.at);
-                let offset = usize::try_from(entry.at).map_err(|_| past_end)?;
+                let Ok(offset) = usize::try_from(entry.at) else { return Err(past_end) };
                 let mut words = bytes.get_mut(offset..).ok_or(past_end)?.chunks_exact_mut(8);
                 let mut put = |word: u64| -> Result<(), PlaceError> {
                     words.next().ok_or(past_end)?.copy_from_slice(&word.to_le_bytes());
@@ -579,7 +579,7 @@ fn patch(arch: Arch, fixup: &Fixup, field: &mut [u8], value: u64, p: u64) -> Res
     let relative = i64::from_le_bytes(value.wrapping_sub(p).to_le_bytes());
     let x86 = arch == Arch::X86_64;
     let short = refuse(fixup, "incomplete fixup field", crate::wide(field.len()));
-    let width = usize::try_from(fixup.kind.width()).map_err(|_| short)?;
+    let Ok(width) = usize::try_from(fixup.kind.width()) else { return Err(short) };
     let field = field.get_mut(..width).ok_or(short)?;
     let word = read32(field);
     match fixup.kind {
@@ -665,7 +665,7 @@ mod tests {
         ];
         for n in [8, 9] {
             for (i, &(through, to)) in keys[..n].iter().enumerate() {
-                let entry = Entry { through, to, at: entries.len() as u64 };
+                let entry = Entry { through, to, at: crate::wide(entries.len()) };
                 assert_eq!(intern(&mut entries, &mut slots, entry, alloc), Ok(i));
                 assert_eq!(intern(&mut entries, &mut slots, entry, alloc), Ok(i));
             }
@@ -686,9 +686,9 @@ mod tests {
         let fixups: [Fixup; N * 2] = core::array::from_fn(|ordinal| {
             let i = ordinal.min(2 * N - 1 - ordinal);
             Fixup {
-                at: (ordinal * 4) as u32,
+                at: u32::try_from(ordinal * 4).expect("small index"),
                 kind: Kind::GotPcRel32,
-                to: To::Place(target(i) as u32),
+                to: To::Place(u32::try_from(target(i)).expect("small index")),
                 addend: -4,
             }
         });
@@ -696,7 +696,7 @@ mod tests {
             arch: Arch::X86_64,
             what: What::Code,
             align: 8,
-            size: bytes.len() as u64,
+            size: crate::wide(bytes.len()),
             bytes: &bytes,
             fixups: List::of(&fixups),
             places: List::of(&places),
@@ -707,8 +707,8 @@ mod tests {
         let alloc = blaze_own::testing::heap().alloc();
         let mut layout = pool(&record, alloc).expect("layout");
         assert_eq!(layout.entries.len(), N);
-        assert_eq!(layout.len, (N * 16) as u64);
-        let bounds: [Bound; N] = core::array::from_fn(|i| Bound::At(0x1000 + i as u64));
+        assert_eq!(layout.len, crate::wide(N * 16));
+        let bounds: [Bound; N] = core::array::from_fn(|i| Bound::At(0x1000 + crate::wide(i)));
         let mut out = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
         layout.len += 8;
         assert!(place(&record, &layout, 0x8000, &bounds, &[], &mut (&mut *out, alloc)).is_err());
@@ -717,13 +717,13 @@ mod tests {
         place(&record, &layout, 0x8000, &bounds, &[], &mut (&mut *out, alloc)).expect("placement");
         for i in 0..N {
             let cell = bytes.len() + i * 8;
-            assert_eq!(layout.entries[i].to, To::Place(target(i) as u32));
-            assert_eq!(layout.entries[i].at, cell as u64);
-            assert_eq!(out[cell..cell + 8], (0x1000 + target(i) as u64).to_le_bytes());
+            assert_eq!(layout.entries[i].to, To::Place(u32::try_from(target(i)).expect("small index")));
+            assert_eq!(layout.entries[i].at, crate::wide(cell));
+            assert_eq!(out[cell..cell + 8], (0x1000 + crate::wide(target(i))).to_le_bytes());
             for ordinal in [i, 2 * N - 1 - i] {
                 assert_eq!(layout.indices[ordinal], i);
                 let field = 4 * ordinal;
-                assert_eq!(field + 4 + read32(&out[field..]) as usize, cell);
+                assert_eq!(field + 4 + crate::index(read32(&out[field..])), cell);
             }
         }
     }

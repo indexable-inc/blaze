@@ -358,14 +358,14 @@ mod tests {
         ];
         for (idx, msg) in msgs.iter().enumerate() {
             let mut buf = std::vec::Vec::new();
-            msg.encode(idx as u64 + 1, &mut buf).expect("encode");
+            msg.encode(crate::wide(idx) + 1, &mut buf).expect("encode");
             let (item, took) = split(&buf).expect("split").expect("frame");
             assert_eq!(took, buf.len());
             assert!(is_hot_patch_frame(item));
             // These single-byte ids put the end of the "ph" key at offset 8.
             assert!(!is_hot_patch_frame(&item[..8]));
             assert_eq!(deterministic(item).map_err(|e| e.to_string()), Ok(()));
-            assert_eq!(HotPatchUp::decode(item), Ok((idx as u64 + 1, *msg)));
+            assert_eq!(HotPatchUp::decode(item), Ok((crate::wide(idx) + 1, *msg)));
             for cut in 0..item.len() {
                 assert!(HotPatchUp::decode(&item[..cut]).is_err());
             }

@@ -43,7 +43,7 @@ pub(crate) fn deterministic(bytes: &[u8]) -> Result<(), blaze_cbor::Error> {
 }
 
 fn bind(slot: u32, len: u64) -> Bind {
-    Bind { slot: Slot(slot), len, align: 16, tier: Tier::Zero, code: CodeId([slot as u8; 32]) }
+    Bind { slot: Slot(slot), len, align: 16, tier: Tier::Zero, code: CodeId([slot.to_le_bytes()[0]; 32]) }
 }
 
 fn edit(txn: u64, binds: &[Bind], together: bool) -> Edit<'_> {

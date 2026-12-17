@@ -838,7 +838,7 @@ fn impossible_page_offset_preserves_prompt_on_resize() {
     let s = t.screen_mut();
     s.set_semantic_content(SemanticSet::Prompt { continuation: false });
     s.resize(Resize {
-        cols: u32::MAX as usize,
+        cols: usize::try_from(u32::MAX).expect("at least 32-bit platform"),
         rows: 2,
         reflow: true,
         prompt_redraw: PromptRedraw::True,

@@ -359,7 +359,7 @@ fn read_around(from: &mut Reader<'_>) -> Result<Option<Around>, WireError> {
     let at = from.at();
     let read = from.bytes()?;
     let too_long = WireError::Range { at, what: "the code around the pc is at most 32 bytes" };
-    let len = u8::try_from(read.len()).map_err(|_| too_long)?;
+    let Ok(len) = u8::try_from(read.len()) else { return Err(too_long) };
     let mut bytes = [0u8; AROUND];
     bytes.get_mut(..read.len()).ok_or(too_long)?.copy_from_slice(read);
     from.key("start")?;
