@@ -128,15 +128,17 @@ pub(crate) fn encode<A: Allocator>(fields: &[(&str, &str)], out: &mut Vec<u8, A>
         let named = STATIC.iter().position(|&(n, _)| n == name);
         match (pair, named) {
             // Indexed field line, static: 1 1 index(6).
-            (Some(at), None | Some(_)) => put_int(out, 6, 0b1100_0000, at as u64),
+            (Some(at), None | Some(_)) => {
+                put_int(out, 6, 0b1100_0000, u64::try_from(at).unwrap_or(u64::MAX));
+            }
             // Literal with name reference, static, may be indexed: 0 1 0 1 index(4).
             (None, Some(at)) => {
-                put_int(out, 4, 0b0101_0000, at as u64);
+                put_int(out, 4, 0b0101_0000, u64::try_from(at).unwrap_or(u64::MAX));
                 put_string(out, value.as_bytes());
             }
             // Literal with literal name, no Huffman: 0 0 1 0 0 length(3).
             (None, None) => {
-                put_int(out, 3, 0b0010_0000, name.len() as u64);
+                put_int(out, 3, 0b0010_0000, u64::try_from(name.len()).unwrap_or(u64::MAX));
                 out.extend_from_slice(name.as_bytes());
                 put_string(out, value.as_bytes());
             }
@@ -382,7 +384,7 @@ fn put_int<A: Allocator>(out: &mut Vec<u8, A>, n: u32, flags: u8, value: u64) {
 
 /// A string with a 7-bit length prefix and no Huffman.
 fn put_string<A: Allocator>(out: &mut Vec<u8, A>, bytes: &[u8]) {
-    put_int(out, 7, 0, bytes.len() as u64);
+    put_int(out, 7, 0, u64::try_from(bytes.len()).unwrap_or(u64::MAX));
     out.extend_from_slice(bytes);
 }
 

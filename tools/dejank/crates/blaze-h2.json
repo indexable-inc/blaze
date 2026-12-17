@@ -1,9 +1,11 @@
 {
   "crate": "blaze-h2",
   "status": "clean",
-  "lane": "H314",
+  "lane": "H332",
   "wave": 4,
-  "last_pr": 4102,
+  "last_pr": 4165,
+  "zero_as_cast": true,
+  "blaze_edition_as_cast_ready": true,
   "fixed": [
     {
       "pr": 3913,
@@ -89,6 +91,13 @@
         "crates/blaze-h2/src/frame.rs",
         "crates/blaze-h2/src/hpack/huffman.rs"
       ]
+    },
+    {
+      "lane": "H332",
+      "severity": "P1",
+      "summary": "Found 0 production numeric, char or raw-pointer as casts. No source changes required.",
+      "mechanism": "Checked bare, qualified and parenthesized cast targets and raw pointers against blaze::blaze_edition_as_cast = Deny.",
+      "files": []
     }
   ],
   "open": [],
@@ -103,6 +112,7 @@
     "All 15 production modules hold zero panics, zero unchecked runtime indexing/slicing, bounded stream/output queues, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
     "H229 limits control floods and caps HPACK metadata independently of header bytes.",
     "H276 static audit. ControlFlood has error code and display coverage. No stale reset budget callers found. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran.",
-    "H314 static sign-off. All six production rules pass review. Unsafe code is forbidden and no listed Stage-0 traps appear in production or test sources. No compilation or tests ran."
+    "H314 static sign-off. All six production rules pass review. Unsafe code is forbidden and no listed Stage-0 traps appear in production or test sources. No compilation or tests ran.",
+    "H332 static audit only. Production code is ready for blaze::blaze_edition_as_cast = Deny. No direct indexing, explicit panic sites, unsafe code, allow attributes or known Stage-0 traps found. No local builds or tests ran."
   ]
 }
