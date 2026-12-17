@@ -284,6 +284,13 @@ enum Memo {
     NotYet,
 }
 
+/// Demand enters moving rows. At a stall, the same walk instead records
+/// parked producers that block finality through standing rows.
+enum Gather<'s> {
+    Moves(&'s mut CapVec<Name>),
+    Waits(&'s mut CapVec<Name>),
+}
+
 /// One row as the finality walk sees it, before its reads are followed.
 enum Local {
     /// Merged this request, proved final, or a row nothing moves (no plan, not run).
@@ -607,8 +614,7 @@ struct TickQueues<'a> {
     alloc: SharedAlloc<'a>,
     /// The open tick's tasks in name order, those from Ready::next on have no worker yet.
     queue: CapVec<Name>,
-    /// Free workers, lowest id last.
-    free: CapVec<Worker>,
+    workers: usize,
     /// Completion order for the planted control (c).
     completed: CapVec<Name>,
 }
@@ -617,7 +623,6 @@ impl Drop for TickQueues<'_> {
     fn drop(&mut self) {
         with alloc = self.alloc.local() {
             self.queue.clear_and_free();
-            self.free.clear_and_free();
             self.completed.clear_and_free();
         }
     }
@@ -684,13 +689,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         }
         engine.ready_path()?;
         let alloc = options.alloc;
-        let mut tick = TickQueues { alloc, queue: CapVec::new(), free: CapVec::new(), completed: CapVec::new() };
-        with alloc = alloc.local() {
-            tick.free.try_reserve_exact(options.workers)?;
-            for at in (0..options.workers).rev() {
-                tick.free.push(Worker(at));
-            }
-        }
+        let tick = TickQueues { alloc, queue: CapVec::new(), workers: options.workers, completed: CapVec::new() };
         Ok(Ready {
             engine,
             alloc,
@@ -842,7 +841,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                 let Some(TaskState::Waiting(_, mark)) = self.tasks.get(&name).map(|entry| &entry.state) else {
                     return Err(Error::PendingLeft { name });
                 };
-                return Err(self.stall(name, mark.need));
+                return Err(match self.cycle()? {
+                    Some(names) => Error::Cycle { names },
+                    None => Error::Stalled { name, read: mark.need },
+                });
             }
             if let Some(&name) = self.held.first().or(self.dormant.first()) {
                 return Err(Error::PendingLeft { name });
@@ -856,9 +858,16 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         }
         self.next = 0;
         self.state = State::Ticking { left: self.tick.queue.len() };
-        while self.next < self.tick.queue.len() {
-            let Some(worker) = self.tick.free.pop() else { break };
-            self.start(worker, out)?;
+        // The previous tick has closed, so every worker is free. Assign
+        // dense IDs anew, independent of the order in which they returned.
+        let runs = self.tick.workers.min(self.tick.queue.len());
+        out.try_reserve(runs)?;
+        let before = out.len();
+        for at in 0..runs {
+            if let Err(error) = self.start(Worker(at), out) {
+                out.truncate(before);
+                return Err(error);
+            }
         }
         Ok(Stepped::Going(self))
     }
@@ -869,7 +878,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         self.next += 1;
         let entry = self.tasks.get_mut(&name).ok_or(Error::NotRunning { name, worker })?;
         self.ready_set.remove(&name);
-        self.running_set.insert(name);
+        let _ = self.running_set.try_insert(name).map_err(|refused| refused.why)?;
         entry.state = TaskState::Running(worker);
         out.try_push(Action::Run { worker, task: entry.task }).map_err(|refused| refused.why)?;
         Ok(())
@@ -888,7 +897,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             return Err(Error::Engine(error));
         }
         for proved in learned.finals.iter() {
-            self.finals.insert(*proved);
+            let _ = self.finals.try_insert(*proved).map_err(|refused| refused.why)?;
         }
         self.charge_run(name, took, matches!(ran, Ran::Need(_)))?;
         let next = match ran {
@@ -896,6 +905,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                 let mut buffer = Buffer::new_in(self.alloc);
                 let findings = written.into_made(name, &mut buffer.made).map_err(|refusal| Error::Refused { name, refusal })?;
                 let (done, stands) = outcome.into_done(name, key, findings);
+                buffer.done.try_reserve_exact(1)?;
+                if stands == crate::engine::Stands::OwedNextRequest {
+                    buffer.owed.try_reserve_exact(1)?;
+                }
                 buffer.push(done, stands);
                 if self.plant.has(ReadyPlant::MergeInCompletionOrder) {
                     with alloc = self.alloc.local() { self.tick.completed.try_push(name).map_err(|refused| refused.why)? };
@@ -909,13 +922,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             self.running_set.remove(&name);
             match &next {
                 TaskState::Answered(_) => {
-                    self.answered_set.insert(name);
+                    let _ = self.answered_set.try_insert(name).map_err(|refused| refused.why)?;
                 }
                 TaskState::Waiting(..) => {
-                    self.waiting_set.insert(name);
+                    let _ = self.waiting_set.try_insert(name).map_err(|refused| refused.why)?;
                 }
                 TaskState::Ready => {
-                    self.ready_set.insert(name);
+                    let _ = self.ready_set.try_insert(name).map_err(|refused| refused.why)?;
                 }
                 TaskState::Running(_) | TaskState::Merged => {}
             }
@@ -924,8 +937,6 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         // The worker serves the tick's next task, or is free.
         if self.next < self.tick.queue.len() {
             self.start(worker, out)?;
-        } else {
-            with alloc = self.alloc.local() { self.tick.free.push(worker) };
         }
         let left = left.checked_sub(1).ok_or(Error::NotRunning { name, worker })?;
         if left > 0 {
@@ -950,7 +961,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                 }
             }
         }
-        self.absorb(&memo);
+        self.absorb(&memo)?;
         let (cap, now) = (self.limits.park_cap, self.now);
         let entry = self.tasks.get_mut(&name).ok_or(Error::NotRunning { name, worker })?;
         if entry.parks >= cap {
@@ -964,12 +975,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
     }
 
     /// Keeps what a memo proved final (R1).
-    fn absorb(&mut self, memo: &SMap<'a, Name, Memo>) {
+    fn absorb(&mut self, memo: &SMap<'a, Name, Memo>) -> Result<(), Error<'a>> {
         for (name, known) in memo.iter() {
             if matches!(known, Memo::Final) {
-                self.finals.insert(*name);
+                let _ = self.finals.try_insert(*name).map_err(|refused| refused.why)?;
             }
         }
+        Ok(())
     }
 
     /// Removes `name` from `held`, maintaining per-stage held counters in O(1).
@@ -988,7 +1000,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
     /// Inserts `name` into `dormant`, maintaining per-stage dormant counters in O(1).
     #[inline]
     fn insert_dormant(&mut self, name: Name) -> Result<(), Error<'a>> {
-        if self.dormant.insert(name) {
+        if self.dormant.try_insert(name).map_err(|refused| refused.why)? {
             if let Some(facts) = self.kinds.of(name.kind) {
                 let count = self.dormant_by_stage.get_mut(facts.stage.index()).ok_or(Error::Accounting("dormant_by_stage"))?;
                 *count = count.checked_add(1).ok_or(Error::Accounting("dormant_by_stage"))?;
@@ -1017,7 +1029,17 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         let held_unknown = &mut self.held_unknown;
         let mut valid = Ok(());
         self.engine.take_candidates(|name| {
-            if held.insert(name) {
+            if valid.is_err() {
+                return;
+            }
+            let inserted = match held.try_insert(name) {
+                Ok(inserted) => inserted,
+                Err(refused) => {
+                    valid = Err(Error::from(refused.why));
+                    return;
+                }
+            };
+            if inserted {
                 let count = match kinds.of(name.kind) {
                     Some(facts) => held_by_stage.get_mut(facts.stage.index()),
                     None => Some(&mut *held_unknown),
@@ -1094,14 +1116,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
                 };
                 let mut waits_on = None;
                 for read in needs.cells().iter() {
-                    if !facts.settled(read.of, &mut memo, Some(&mut found))? && waits_on.is_none() {
+                    if !facts.settled(read.of, &mut memo, Some(Gather::Moves(&mut found)))? && waits_on.is_none() {
                         waits_on = Some(*read);
                     }
                 }
                 with alloc = alloc.local() { looked.push((*name, waits_on)) };
             }
         }
-        self.absorb(&memo);
+        self.absorb(&memo)?;
         let (now, lost) = (self.now, self.loses_wakes());
         for (name, waits_on) in looked.iter() {
             let entry = self.tasks.get_mut(name).ok_or(Error::PendingLeft { name: *name })?;
@@ -1112,7 +1134,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
             match waits_on {
                 None if !lost => {
                     self.waiting_set.remove(name);
-                    self.ready_set.insert(*name);
+                    let _ = self.ready_set.try_insert(*name).map_err(|refused| refused.why)?;
                     entry.state = TaskState::Ready;
                 }
                 None => mark.since = now,
@@ -1167,7 +1189,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         match self.engine.decide(name)? {
             Decision::Enter { task, cause } => {
                 admit(&mut self.tasks, task, cause, stage)?;
-                self.ready_set.insert(task.planned.name);
+                let _ = self.ready_set.try_insert(task.planned.name).map_err(|refused| refused.why)?;
                 let count = self.live_by_stage.get_mut(stage.index()).ok_or(Error::Accounting("live_by_stage"))?;
                 *count = count.checked_add(1).ok_or(Error::Accounting("live_by_stage"))?;
                 Ok(())
@@ -1300,7 +1322,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
     fn owe_growth(&mut self, merged: &[Name]) -> Result<(), Error<'a>> {
         for name in merged.iter() {
             if let Some(into) = self.kinds.of(name.kind).and_then(|facts| facts.grows_into) {
-                if self.to_grow.insert(*name) {
+                if self.to_grow.try_insert(*name).map_err(|refused| refused.why)? {
                     let count = self.to_grow_into.get_mut(into.index()).ok_or(Error::Accounting("to_grow_into"))?;
                     *count = count.checked_add(1).ok_or(Error::Accounting("to_grow_into"))?;
                 }
@@ -1358,7 +1380,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         match acc.waited.get_mut(&on) {
             Some(time) => *time = time.saturating_add(waited),
             None => {
-                acc.waited.insert(on, waited);
+                let _ = acc.waited.try_insert(on, waited).map_err(|refused| refused.why)?;
             }
         }
         Ok(())
@@ -1405,59 +1427,66 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         })
     }
 
-    /// R5: why nothing can run while tasks wait: a cycle among them, named, else the first wait.
-    fn stall(&self, name: Name, read: CellId) -> Error<'a> {
-        // Active nodes record their stack depth. Close a node only after exploring
-        // every need, so a dead end cannot hide a cycle on a later edge.
+    /// Expand through standing rows, stopping at the first live task on
+    /// each branch. A cached loop alone is legal and contributes no edge.
+    fn blockers(&self, name: Name, edges: &mut CapVec<Name>) -> Result<(), Error<'a>> {
+        let Some(TaskState::Waiting(needs, _)) = self.tasks.get(&name).map(|entry| &entry.state) else {
+            return Err(Error::PendingLeft { name });
+        };
+        let facts = self.facts();
+        let mut memo = BTreeMap::new_in(self.alloc);
+        for need in needs.cells() {
+            if self.waiting_set.contains(&need.of) {
+                with alloc = self.alloc.local() { edges.try_push(need.of).map_err(|refused| refused.why)? };
+            } else {
+                let _ = facts.settled(need.of, &mut memo, Some(Gather::Waits(edges)))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// R5: active tasks record their stack depth. Explore every need before
+    /// closing a task, including indirect waits through the last answer.
+    fn cycle(&self) -> Result<Option<SVec<'a, Name>>, Error<'a>> {
         let mut visited: SMap<'a, Name, Option<usize>> = BTreeMap::new_in(self.alloc);
-        let mut path = guard_column(CapVec::new(), self.alloc.local());
+        let cap = self.alloc.local();
+        let mut path = guard_column(CapVec::new(), cap);
+        let mut edges = guard_column(CapVec::new(), cap);
         for start in self.waiting_set.iter() {
             if visited.contains_key(start) {
                 continue;
             }
-            visited.insert(*start, Some(0));
-            let pushed = with alloc = self.alloc.local() { path.try_push((*start, 0)) };
-            if let Err(refused) = pushed {
-                return Error::from(refused.why);
-            }
-            while let Some((at, next)) = path.last_mut() {
-                let Some(TaskState::Waiting(needs, _)) = self.tasks.get(at).map(|entry| &entry.state) else {
-                    return Error::PendingLeft { name: *at };
-                };
-                let Some(need) = needs.cells().get(*next) else {
-                    visited.insert(*at, None);
+            let _ = visited.try_insert(*start, Some(0)).map_err(|refused| refused.why)?;
+            self.blockers(*start, &mut edges)?;
+            with alloc = cap { path.try_push((*start, 0usize, 0usize)).map_err(|refused| refused.why)? };
+            while let Some((at, base, next)) = path.last_mut() {
+                let Some(&of) = edges.get(*next) else {
+                    let _ = visited.try_insert(*at, None).map_err(|refused| refused.why)?;
+                    edges.truncate(*base);
                     let _ = path.pop();
                     continue;
                 };
                 *next += 1;
-                let of = need.of;
-                if !self.waiting_set.contains(&of) {
-                    continue;
-                }
                 match visited.get(&of) {
                     Some(Some(from)) => {
-                        let Some(cycle) = path.get(*from..) else { return Error::PendingLeft { name: of } };
-                        let mut names = match Vec::try_with_capacity_in(cycle.len(), self.alloc) {
-                            Ok(names) => names,
-                            Err(error) => return Error::from(error),
-                        };
-                        for &(node, _) in cycle {
+                        let cycle = path.get(*from..).ok_or(Error::PendingLeft { name: of })?;
+                        let mut names = Vec::try_with_capacity_in(cycle.len(), self.alloc)?;
+                        for &(node, _, _) in cycle {
                             names.push(node);
                         }
-                        return Error::Cycle { names };
+                        return Ok(Some(names));
                     }
                     Some(None) => {}
                     None => {
-                        visited.insert(of, Some(path.len()));
-                        let pushed = with alloc = self.alloc.local() { path.try_push((of, 0)) };
-                        if let Err(refused) = pushed {
-                            return Error::from(refused.why);
-                        }
+                        let _ = visited.try_insert(of, Some(path.len())).map_err(|refused| refused.why)?;
+                        let base = edges.len();
+                        self.blockers(of, &mut edges)?;
+                        with alloc = cap { path.try_push((of, base, base)).map_err(|refused| refused.why)? };
                     }
                 }
             }
         }
-        Error::Stalled { name, read }
+        Ok(None)
     }
 }
 
@@ -1469,7 +1498,7 @@ fn admit<'a>(tasks: &mut SMap<'a, Name, Entry<'a>>, task: Task, cause: Cause, st
     if tasks.contains_key(&name) {
         return Err(Error::EnteredTwice { name });
     }
-    tasks.insert(name, Entry { task, cause, stage, state: TaskState::Ready, parks: 0 });
+    let _ = tasks.try_insert(name, Entry { task, cause, stage, state: TaskState::Ready, parks: 0 }).map_err(|refused| refused.why)?;
     Ok(())
 }
 
@@ -1494,7 +1523,7 @@ impl<'r, 'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Facts<'r, 'a, S, L, R>
     /// R1: whether `of`'s cells are final (the module's rule, as code), with `memo` the caller's
     /// own record of rows proved or found not final over these facts. With `found`, the walk goes
     /// on past the first row that is not final and gathers every row to enter on demand.
-    fn settled(&self, of: Name, memo: &mut SMap<'a, Name, Memo>, mut found: Option<&mut CapVec<Name>>) -> Result<bool, EngineError> {
+    fn settled(&self, of: Name, memo: &mut SMap<'a, Name, Memo>, mut found: Option<Gather<'_>>) -> Result<bool, EngineError> {
         // A kind no registered kind runs is never entered this request: its row is final when it
         // stands as the last answer stored it with nothing to move it, and never else (R5 then
         // refuses a Need of it as `Unplanned`). Of a kind the table stands (kinds.rs
@@ -1530,7 +1559,7 @@ impl<'r, 'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Facts<'r, 'a, S, L, R>
         let mut seen: SSet<'a, Name> = BTreeSet::new_in(self.alloc);
         let mut stack = guard_column(CapVec::new(), self.alloc.local());
         let mut reads = guard_column(CapVec::new(), self.alloc.local());
-        seen.insert(of);
+        let _ = seen.try_insert(of).map_err(|refused| refused.why)?;
         with alloc = self.alloc.local() { stack.try_push(of).map_err(|refused| refused.why)? };
         let mut all = true;
         while let Some(at) = stack.pop() {
@@ -1541,18 +1570,26 @@ impl<'r, 'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Facts<'r, 'a, S, L, R>
                     if !gather {
                         break;
                     }
+                    if let Some(Gather::Waits(edges)) = &mut found {
+                        if matches!(self.tasks.get(&at).map(|e| &e.state), Some(TaskState::Waiting(..))) {
+                            with alloc = self.alloc.local() { edges.try_push(at).map_err(|refused| refused.why)? };
+                        }
+                    }
                 }
                 Local::Moves => {
                     all = false;
                     match &mut found {
-                        Some(found) => with alloc = self.alloc.local() { found.try_push(at).map_err(|refused| refused.why)? },
+                        Some(Gather::Moves(names)) => with alloc = self.alloc.local() { names.try_push(at).map_err(|refused| refused.why)? },
+                        Some(Gather::Waits(_)) => {}
                         None => break,
                     }
                 }
                 Local::Stands => {
                     with alloc = self.alloc.local() { self.engine.producers_into(at, &mut reads)? };
                     for producer in reads.iter() {
-                        if *producer != at && kinds.of(producer.kind).is_some_and(|facts| facts.stage == stage) && seen.insert(*producer) {
+                        if *producer != at && kinds.of(producer.kind).is_some_and(|facts| facts.stage == stage)
+                            && seen.try_insert(*producer).map_err(|refused| refused.why)?
+                        {
                             with alloc = self.alloc.local() { stack.try_push(*producer).map_err(|refused| refused.why)? };
                         }
                     }
@@ -1561,10 +1598,10 @@ impl<'r, 'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Facts<'r, 'a, S, L, R>
         }
         if all {
             for name in seen.iter() {
-                memo.insert(*name, Memo::Final);
+                let _ = memo.try_insert(*name, Memo::Final).map_err(|refused| refused.why)?;
             }
         } else {
-            memo.insert(of, Memo::NotYet);
+            let _ = memo.try_insert(of, Memo::NotYet).map_err(|refused| refused.why)?;
         }
         Ok(all)
     }

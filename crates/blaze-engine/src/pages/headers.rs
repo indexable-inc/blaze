@@ -106,6 +106,10 @@ impl HeaderShardJob<'_, '_, '_> {
         let index = self.index;
         let page = bep7::sat_u32(index);
         let has_payload = shard_full(index);
+        if let Some(base) = self.base {
+            // Copied runs and record-only edits must never republish a bad row.
+            base.validate_rows()?;
+        }
         let base_table: &[u8] = self.base.map_or(&[], |b| b.table);
         let base_payload: &[u8] = self.base.map_or(&[], |b| b.payload);
         let base_count = base_table.len() / ENTRY;
@@ -124,20 +128,12 @@ impl HeaderShardJob<'_, '_, '_> {
         let payload_capacity = if has_payload { changes::wire_reserve::<u8>(base_payload.len()) } else { 0 };
         let mut payload = guarded_column(payload_capacity, alloc.local());
         let mut bi = 0usize;
-        // A head-only open does not rule out overlapping extents. Never let
-        // repeated references amplify a small payload into a large allocation.
-        let mut next_extent = 0;
-        let append_base = |payload: &mut CapVec<u8>, raw: &[u8], next: &mut usize| -> Result<usize, PagesError> {
+        let append_base = |payload: &mut CapVec<u8>, raw: &[u8]| -> Result<usize, PagesError> {
             let (old, len) = base_extent(raw, base_payload, page)?;
-            let (start, _) = extent_fields(raw, page)?;
-            if start < *next || has_payload != (len != 0) {
-                return Err(PagesError::Magic { page });
-            }
-            *next = start.checked_add(len).ok_or(PagesError::Magic { page })?;
             with alloc = alloc.local() { payload.extend_from_slice(old) };
             Ok(len)
         };
-        let emit_base_run = |table: &mut SVec<'a, u8>, payload: &mut CapVec<u8>, from: usize, to: usize, next: &mut usize| -> Result<(), PagesError> {
+        let emit_base_run = |table: &mut SVec<'a, u8>, payload: &mut CapVec<u8>, from: usize, to: usize| -> Result<(), PagesError> {
             if from >= to {
                 return Ok(());
             }
@@ -150,7 +146,7 @@ impl HeaderShardJob<'_, '_, '_> {
             }
             for raw in run.chunks_exact(ENTRY) {
                 let new_start = payload.len();
-                let old_len = append_base(payload, raw, next)?;
+                let old_len = append_base(payload, raw)?;
                 table.extend_from_slice(raw.get(..ENTRY - 8).ok_or(PagesError::Magic { page })?);
                 for field in [new_start, old_len] {
                     let offset = PagesError::wire_u32(page, "header offset", field)?;
@@ -172,7 +168,7 @@ impl HeaderShardJob<'_, '_, '_> {
                 }
                 bi += 1;
             }
-            emit_base_run(&mut table, &mut payload, run_start, bi, &mut next_extent)?;
+            emit_base_run(&mut table, &mut payload, run_start, bi)?;
             match *change {
                 HeaderChange::Set { name, row, record } => {
                     if matched.is_some() { bi += 1; }
@@ -201,7 +197,7 @@ impl HeaderShardJob<'_, '_, '_> {
                     };
                     bi += 1;
                     let new_start = payload.len();
-                    let old_len = append_base(&mut payload, raw, &mut next_extent)?;
+                    let old_len = append_base(&mut payload, raw)?;
                     table.extend_from_slice(raw.get(..ROW_FIXED).ok_or(PagesError::Magic { page })?);
                     table.push(u8::from(record.is_some()));
                     put_id(&mut table, &record.unwrap_or_default().0);
@@ -212,7 +208,7 @@ impl HeaderShardJob<'_, '_, '_> {
                 }
             }
         }
-        emit_base_run(&mut table, &mut payload, bi, base_count, &mut next_extent)?;
+        emit_base_run(&mut table, &mut payload, bi, base_count)?;
         let count = PagesError::wire_u32(page, "header count", (table.len() - 9) / ENTRY)?;
         if count == 0 {
             return Ok(HeaderShardBuilt { batch, index, key: Key::default(), bytes: SVec::new_in(alloc), crc: None, changed: false });
@@ -241,9 +237,7 @@ fn extent_fields(raw: &[u8], page: u32) -> Result<(usize, usize), PagesError> {
 }
 
 /// The payload bytes a base table entry `raw` (exactly [`ENTRY`] bytes) names, and their
-/// length. [`IndexedHeaders::open`] proves only the LAST entry's end, so an entry whose range
-/// leaves the payload (a writer's bug) is refused here, naming where it starts, rather than
-/// copied as empty bytes into the new durable shard.
+/// length, bounded by the admitted shard payload.
 fn base_extent<'p>(raw: &[u8], payload: &'p [u8], page: u32) -> Result<(&'p [u8], usize), PagesError> {
     let (start, len) = extent_fields(raw, page)?;
     let bytes = start
@@ -293,9 +287,8 @@ pub struct IndexedHeaders<'b> {
 }
 
 impl<'b> IndexedHeaders<'b> {
-    /// Shard `index`, its bytes proved by `sealed`: its head checked (form, index, that the
-    /// fixed-width table fits and its last row ends the payload), nothing hashed or walked (the
-    /// pages' module docs, "Checked once"). A lookup is a binary search of the table.
+    /// Check the searchable table and contiguous extents before binary search.
+    /// Decode each selected header and its planner payload on demand.
     pub fn open(sealed: Sealed<'b>, index: usize) -> Result<Self, PagesError> {
         let (key, bytes) = (sealed.key(), sealed.bytes());
         let page = u32::try_from(index).unwrap_or(ROOT_PAGE);
@@ -304,45 +297,45 @@ impl<'b> IndexedHeaders<'b> {
         let count = r.count(ENTRY)?;
         let table = r.take(count.checked_mul(ENTRY).ok_or(PagesError::Magic { page })?)?;
         let payload = bytes.get(r.at..).ok_or(PagesError::Magic { page })?;
-        let end = match table.chunks_exact(ENTRY).next_back() {
-            Some(last) => {
-                let (start, len) = extent_fields(last, page)?;
-                start.checked_add(len).ok_or(PagesError::Total { page, field: "header payload extent" })?
-            }
-            None => 0,
-        };
-        if end != payload.len() { return Err(PagesError::Trailing { page, at: bep7::sat_u32(r.at + end.min(payload.len())) }); }
-        Ok(Self { key, index, table, payload })
-    }
-
-    /// [`IndexedHeaders::open`], then every row walked: each entry's form, order, shard and
-    /// extent, and each full row against its header. For an explicit verify; the edit path
-    /// never walks.
-    pub fn open_whole(sealed: Sealed<'b>, index: usize) -> Result<Self, PagesError> {
-        let shard = Self::open(sealed, index)?;
-        let (table, payload) = (shard.table, shard.payload);
-        let page = u32::try_from(index).unwrap_or(ROOT_PAGE);
         let mut previous = None;
         let mut end = 0usize;
         for (at, raw) in table.chunks_exact(ENTRY).enumerate() {
-            let e = entry(raw, page)?;
-            if HeaderPages::slot(e.name) != Some(index) {
-                return Err(PagesError::Misplaced { page, section: "producer headers", name: e.name });
+            let name = Rd { bytes: raw, page, at: 0 }.name()?;
+            if HeaderPages::slot(name) != Some(index) {
+                return Err(PagesError::Misplaced { page, section: "producer headers", name });
             }
-            if previous.is_some_and(|name| name >= e.name) {
+            if previous.is_some_and(|last| last >= name) {
                 return Err(PagesError::Unsorted { page, section: "producer headers", at: bep7::sat_u32(9 + at * ENTRY) });
             }
-            previous = Some(e.name);
-            if e.start != end || e.len > payload.len() - end { return Err(PagesError::Short { page, at: bep7::sat_u32(end) }); }
-            end += e.len;
-            if full(e.name) {
-                shard.checked_row(&e)?;
-            } else if e.len != 0 {
+            previous = Some(name);
+            let (start, len) = extent_fields(raw, page)?;
+            if start != end || len > payload.len() - end {
+                return Err(PagesError::Short { page, at: bep7::sat_u32(end) });
+            }
+            if full(name) != (len != 0) {
                 return Err(PagesError::Magic { page });
             }
+            end += len;
         }
-        if end != payload.len() { return Err(PagesError::Trailing { page, at: bep7::sat_u32(9 + table.len() + end) }); }
+        if end != payload.len() { return Err(PagesError::Trailing { page, at: bep7::sat_u32(r.at + end) }); }
+        Ok(Self { key, index, table, payload })
+    }
+
+    /// Check every header and planner payload in addition to the table.
+    pub fn open_whole(sealed: Sealed<'b>, index: usize) -> Result<Self, PagesError> {
+        let shard = Self::open(sealed, index)?;
+        shard.validate_rows()?;
         Ok(shard)
+    }
+
+    fn validate_rows(&self) -> Result<(), PagesError> {
+        for raw in self.table.chunks_exact(ENTRY) {
+            let e = entry(raw, bep7::sat_u32(self.index))?;
+            if full(e.name) {
+                self.checked_row(&e)?;
+            }
+        }
+        Ok(())
     }
 
     fn checked_row(&self, e: &EntryAt) -> Result<StoredRow<'b>, PagesError> {
@@ -376,18 +369,16 @@ impl<'b> IndexedHeaders<'b> {
                 core::cmp::Ordering::Greater => hi = mid,
             }
         };
-        let e = entry(raw, page)?;
-        if HeaderPages::slot(name) != Some(self.index) {
-            return Err(PagesError::Misplaced { page, section: "producer headers", name });
-        }
-        if full(name) != (e.len != 0) { return Err(PagesError::Magic { page }); }
-        base_extent(raw, self.payload, page)?;
-        Ok(Some(e))
+        Ok(Some(entry(raw, page)?))
     }
 
     /// Validate the requested header without walking unrelated entries.
     pub fn try_get(&self, name: Name) -> Result<Option<Header>, PagesError> {
-        Ok(self.lookup(name)?.map(|e| e.header))
+        let Some(e) = self.lookup(name)? else { return Ok(None) };
+        if full(name) {
+            self.checked_row(&e)?;
+        }
+        Ok(Some(e.header))
     }
 
     /// Returns no header for missing or malformed entries. Use `try_get` for diagnostics.
@@ -402,7 +393,7 @@ impl<'b> IndexedHeaders<'b> {
     pub fn try_planner_row<'a>(&self, name: Name, alloc: SharedAlloc<'a>) -> Result<Option<Row<'a>>, PagesError> {
         if !full(name) { return Ok(None); }
         let Some(e) = self.lookup(name)? else { return Ok(None) };
-        Ok(Some(self.checked_row(&e)?.to_owned(alloc)))
+        self.checked_row(&e)?.try_to_owned(None, alloc, bep7::sat_u32(self.index)).map(Some)
     }
 
     /// Returns no row for missing or malformed payloads. Use `try_planner_row` for diagnostics.
@@ -495,7 +486,15 @@ impl HeaderPages {
     {
         let work = kept.answer.work();
         let mut next = match (work, last) {
-            (Some(_), Some(last)) => last.clone(),
+            (Some(_), Some(last)) => {
+                if let Some(error) = crate::LastAnswer::refusal(&kept.answer) {
+                    if let crate::LastError::Pages(error) = error {
+                        return Err(error);
+                    }
+                    return Err(PagesError::Base { serial: kept.answer.serial });
+                }
+                last.clone()
+            }
             (Some(_), None) => return Err(PagesError::Base { serial: kept.answer.serial }),
             (None, Some(_) | None) => {
                 kept.whole_answer()?;
@@ -723,7 +722,7 @@ impl Headers {
                 None => Ok(None),
             },
             (Headers::Current(_), None) | (Headers::Absent { .. }, Some(_) | None) => match page()? {
-                Some(page) => Ok(page.try_row(name, None)?.map(|row| row.to_owned(alloc))),
+                Some(page) => page.try_owned_row(name, None, alloc),
                 None => Ok(None),
             },
         }
@@ -787,9 +786,19 @@ mod cold_fast_path_tests {
         assert!(matches!(stale.header(name, |_| Ok(None), || Ok(None)), Err(PagesError::Missing { .. })));
 
         for (at, byte) in [
+            (9 + ENTRY, Kind::Units.wire_byte()),
+            (9 + ENTRY - 5, 255),
+            (9 + ENTRY - 4, 1),
+            (9 + ENTRY - 8, 1),
+        ] {
+            let mut bad = bytes;
+            bad[at] = byte;
+            let sealed = Sealed::hashed(content_key(&bad), &bad).expect("sealed malformed table");
+            assert!(IndexedHeaders::open(sealed, index).is_err());
+        }
+        for (at, byte) in [
             (9 + NAME + ID, 255),
             (9 + file, 0),
-            (9 + ENTRY - 5, 255),
             (payload + NAME + ID, 255),
             (payload + file, 0),
             (payload + NAME, 1),
@@ -799,9 +808,8 @@ mod cold_fast_path_tests {
             let sealed = Sealed::hashed(content_key(&bad), &bad).expect("sealed malformed headers");
             let shard = IndexedHeaders::open(sealed, index).expect("head still valid");
             assert!(shard.try_planner_row(name, alloc).is_err());
-            if at < payload {
-                assert!(shard.try_get(name).is_err());
-            }
+            assert!(shard.try_get(name).is_err());
+            assert!(shard.validate_rows().is_err());
         }
     }
 

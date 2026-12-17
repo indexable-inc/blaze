@@ -104,7 +104,7 @@ fn file_record<'a>(
     Ok(record)
 }
 
-fn put_member(bytes: &mut CapVec<u8>, name: Name, claim: Option<Claim>) using alloc: Alloc<'_> {
+pub(super) fn put_member(bytes: &mut CapVec<u8>, name: Name, claim: Option<Claim>) using alloc: Alloc<'_> {
     put_flat_name(bytes, name);
     bytes.push(u8::from(claim.is_some()));
     match claim {
@@ -1171,13 +1171,19 @@ fn read_owed(r: &mut Rd<'_>, root: &mut Root<'_>) -> Result<(), PagesError> {
     for _ in 0..r.count(OWED_TASK)? {
         let name = r.name()?;
         ordered(&mut prev, name, r.at - NAME, "owed tasks directory")?;
-        root.owed_tasks.insert(name, Planned { name, phase: r.phase()?, source: r.id()?, file: r.name()? });
+        let _old = root.owed_tasks.try_insert(name, Planned { name, phase: r.phase()?, source: r.id()?, file: r.name()? })
+            .map_err(|e| PagesError::allocation(ROOT_PAGE, "owed tasks", e.why))?;
     }
     let mut prev = None;
     for _ in 0..r.count(OWED_CELL)? {
         let id = r.cell_id()?;
         ordered(&mut prev, id, r.at - CELL_ID, "owed cells directory")?;
-        root.owed_cells.insert(id, Gen(r.u64()?));
+        let moved = Gen(r.u64()?);
+        if moved > root.serial {
+            return Err(PagesError::Total { page: ROOT_PAGE, field: "future generation" });
+        }
+        let _old = root.owed_cells.try_insert(id, moved)
+            .map_err(|e| PagesError::allocation(ROOT_PAGE, "owed cells", e.why))?;
     }
     if r.at != r.bytes.len() {
         return Err(PagesError::Trailing {
@@ -1220,7 +1226,8 @@ pub(super) fn read_flat_directory<'a>(
             1 => Some(r.id()?),
             tag => return Err(r.tag(tag)),
         };
-        root.files.insert(name, value);
+        let _old = root.files.try_insert(name, value)
+            .map_err(|e| PagesError::allocation(ROOT_PAGE, "file directory", e.why))?;
     }
     prev = None;
     for _ in 0..r.count(FILE_PLACE)? {
@@ -1235,19 +1242,22 @@ pub(super) fn read_flat_directory<'a>(
                 at: u32::try_from(at).unwrap_or(u32::MAX),
             });
         }
-        root.places.insert(file, place);
+        let _old = root.places.try_insert(file, place)
+            .map_err(|e| PagesError::allocation(ROOT_PAGE, "file places", e.why))?;
     }
     prev = None;
     for _ in 0..r.count(NAME)? {
         let n = r.name()?;
         ordered(&mut prev, n, r.at - NAME, "units directory")?;
-        root.units.push(n);
+        root.units.try_push(n)
+            .map_err(|e| PagesError::allocation(ROOT_PAGE, "units", e.why))?;
     }
     prev = None;
     for _ in 0..r.count(NAME + 4)? {
         let n = r.name()?;
         ordered(&mut prev, n, r.at - NAME, "findings directory")?;
-        root.findings.insert(n, r.u32()?);
+        let _old = root.findings.try_insert(n, r.u32()?)
+            .map_err(|e| PagesError::allocation(ROOT_PAGE, "findings", e.why))?;
     }
     read_owed(&mut r, &mut root)?;
     Ok(root)
@@ -1305,7 +1315,8 @@ pub(super) fn read_radix_directory<'a, 'g>(
                 1 => Some(sr.id()?),
                 tag => return Err(sr.tag(tag)),
             };
-            root.files.insert(name, value);
+            let _old = root.files.try_insert(name, value)
+                .map_err(|e| PagesError::allocation(ROOT_PAGE, "file directory", e.why))?;
         }
         if sr.at != sr.bytes.len() {
             return Err(PagesError::Trailing {
@@ -1335,7 +1346,8 @@ pub(super) fn read_radix_directory<'a, 'g>(
                     at: u32::try_from(at).unwrap_or(u32::MAX),
                 });
             }
-            root.places.insert(file, place);
+            let _old = root.places.try_insert(file, place)
+                .map_err(|e| PagesError::allocation(ROOT_PAGE, "file places", e.why))?;
         }
         if pr.at != pr.bytes.len() {
             return Err(PagesError::Trailing {
@@ -1356,13 +1368,15 @@ pub(super) fn read_radix_directory<'a, 'g>(
         for _ in 0..sr.count(NAME)? {
             let n = sr.name()?;
             ordered(&mut prev, n, sr.at - NAME, "units directory")?;
-            root.units.push(n);
+            root.units.try_push(n)
+                .map_err(|e| PagesError::allocation(ROOT_PAGE, "units", e.why))?;
         }
         prev = None;
         for _ in 0..sr.count(NAME + 4)? {
             let n = sr.name()?;
             ordered(&mut prev, n, sr.at - NAME, "findings directory")?;
-            root.findings.insert(n, sr.u32()?);
+            let _old = root.findings.try_insert(n, sr.u32()?)
+                .map_err(|e| PagesError::allocation(ROOT_PAGE, "findings", e.why))?;
         }
         if sr.at != sr.bytes.len() {
             return Err(PagesError::Trailing {
@@ -1879,12 +1893,20 @@ fn merge_one_reader_ids(
     Ok(Some(MergedReaderSpan { id, start, len, bloom_start }))
 }
 
-fn check_base_page(base: Option<&VerifiedPage<'_>>, key: Key, page: u32, compact: bool) -> Result<(), PagesError> {
+// A lazy store lookup may defer row validation. A merge consumes every
+// entry and may otherwise publish malformed bytes under a fresh key.
+fn check_base_page(
+    base: Option<&VerifiedPage<'_>>,
+    key: Key,
+    page: u32,
+    last: &Root<'_>,
+    tasks: Option<&TaskTable<'_>>,
+) -> Result<(), PagesError> {
     match base {
         None if key != Key::default() => Err(PagesError::Missing { page, key }),
         Some(p) if p.key != key => Err(PagesError::Digest { page, want: key, got: p.key }),
-        Some(p) if p.is_compact() != compact => Err(PagesError::Magic { page }),
-        None | Some(_) => Ok(()),
+        Some(p) => p.validate_for_merge(page, last.bits, tasks, last.serial),
+        None => Ok(()),
     }
 }
 
@@ -1893,7 +1915,7 @@ fn try_repage<'a, 'g, F>(
     kept: &Kept<'_>,
     last: &Root<'_>,
     source: &dyn StoredPages,
-    work: &Work<'_>,
+    promoted: &SMap<'_, CellId, Option<(ContentId, Gen)>>,
     get_record: &mut impl FnMut(Key) -> Got<'g>,
     run_pages: &mut Option<F>,
     alloc: SharedAlloc<'a>,
@@ -1901,6 +1923,7 @@ fn try_repage<'a, 'g, F>(
 where
     F: FnOnce(&[PageJob<'_, '_, '_, '_, '_>]) -> SVec<'a, PageBuilt<'a>>,
 {
+    let work = kept.answer.work().ok_or(PagesError::Base { serial: kept.answer.serial })?;
     let live = bep7::sat_usize(last.live_pages);
     if live > last.page_count() {
         return Err(PagesError::Total { page: ROOT_PAGE, field: "live pages" });
@@ -1915,7 +1938,7 @@ where
             let Some(page) = source.page_for(witness, Ask::Witness)? else {
                 return Err(PagesError::Missing { page: u32::try_from(idx).unwrap_or(u32::MAX), key: last_key });
             };
-            check_base_page(Some(page), last_key, bep7::sat_u32(idx), false)?;
+            check_base_page(Some(page), last_key, bep7::sat_u32(idx), last, None)?;
             with alloc = alloc.local() { old_pages.push(page) };
         }
     } else {
@@ -1936,12 +1959,16 @@ where
                 let Some(page) = source.page_for(witness, Ask::Witness)? else {
                     return Err(PagesError::Missing { page: u32::try_from(idx).unwrap_or(u32::MAX), key: last_key });
                 };
-                check_base_page(Some(page), last_key, bep7::sat_u32(idx), false)?;
+                check_base_page(Some(page), last_key, bep7::sat_u32(idx), last, None)?;
                 with alloc = alloc.local() { old_pages.push(page) };
             }
         }
     }
 
+    let old_bytes = old_pages.iter().try_fold(0u64, |n, page| n.checked_add(bep7::sat_u64(page.len())));
+    if old_pages.len() != live || old_bytes != Some(last.bytes) {
+        return Err(PagesError::Total { page: ROOT_PAGE, field: "page count or bytes" });
+    }
     let mut root = empty_directory(alloc);
     root.serial = work.serial();
     root.outlines = last.outlines;
@@ -2040,7 +2067,7 @@ where
             continue;
         }
         let base = source.page_for(file, Ask::File)?;
-        let old_members: &[u8] = base.map_or(&[], |page| page.file_members(file));
+        let old_members = prior_members(base, last, file, None)?;
         let count = replacement.and_then(|s| s.as_ref()).map(|names| names.len());
         let local = alloc.local();
         let mut record = file_record(file, last.bits, count, old_members, alloc)?;
@@ -2110,7 +2137,7 @@ where
         total = total.saturating_add(bep7::estimate_row_v7(row.defines.len(), row.reads.len(), false));
     }
     let kept_old_cells = old_cells.iter().filter(|(k, _, _)| !work.cells.contains_key(k)).count();
-    let new_cells = work.cells.iter().filter(|(_, v)| v.is_some()).count();
+    let new_cells = work.cells.iter().filter(|(_, v)| v.is_some()).count().saturating_add(promoted.len());
     let fixed = (bep7::CELL_ENTRY_V7_FULL + bep7::DICT_CELL).saturating_mul(kept_old_cells.saturating_add(new_cells))
         .saturating_add((bep7::OWED_CELL_V7 + bep7::DICT_CELL).saturating_mul(root.owed_cells.len()))
         .saturating_add((bep7::OWED_TASK_V7 + NAME).saturating_mul(root.owed_tasks.len()));
@@ -2201,7 +2228,14 @@ where
 
     // 2. CELLS
     {
-        let mut updates = work.cells.iter().peekable();
+        // Promotions and explicit edits are disjoint sorted columns.
+        let mut edits = work.cells.iter().peekable();
+        let mut stamps = promoted.iter().peekable();
+        let mut updates = core::iter::from_fn(|| match (edits.peek(), stamps.peek()) {
+            (Some(a), Some(b)) if b.0 < a.0 => stamps.next(),
+            (Some(_), _) => edits.next(),
+            (None, _) => stamps.next(),
+        }).peekable();
         for &(k, page, old_bytes) in old_cells.iter() {
             while let Some((&id, val)) = updates.next_if(|entry| *entry.0 < k) {
                 if let (Some((digest, moved)), Some(buf)) = (val, bufs.get_mut(usize::try_from(content_page_of(id.of, new_bits)).unwrap_or(0))) {
@@ -3126,6 +3160,24 @@ fn obligations<'w, 'm, 'a>(
     Ok(())
 }
 
+// An empty plan has an explicit FILES entry. Treating a missing entry like
+// an empty one would certify the wrong digest on a later obligation edit.
+fn prior_members<'p>(
+    base: Option<&VerifiedPage<'p>>,
+    last: &Root<'_>,
+    file: Name,
+    tasks: Option<&TaskTable<'_>>,
+) -> Result<&'p [u8], PagesError> {
+    let members = match base {
+        Some(page) => page.try_file_members(file, tasks)?,
+        None => None,
+    };
+    if members.is_some() != last.files.contains_key(&file) {
+        return Err(PagesError::Base { serial: last.serial });
+    }
+    Ok(members.unwrap_or(&[]))
+}
+
 /// Copy unchanged member claims from the file's page and record only dirty file shards in `dir`.
 fn file_changes<'w, 'm, 'a>(
     dir: &mut DirOverlay<'_, 'a>,
@@ -3148,7 +3200,7 @@ fn file_changes<'w, 'm, 'a>(
             continue;
         }
         let base = source.page_for(file, Ask::File)?;
-        let old_members: &[u8] = base.map_or(&[], |page| page.file_members_with_tasks(file, tasks));
+        let old_members = prior_members(base, last, file, tasks)?;
         let count = replacement.and_then(|s| s.as_ref()).map(|names| names.len());
         let local = delta.alloc.local();
         let mut record = file_record(file, last.bits, count, old_members, delta.alloc)?;
@@ -3211,7 +3263,7 @@ fn file_changes<'w, 'm, 'a>(
         let members = record.get(NAME + 4..).ok_or(PagesError::Magic { page: content_page_of(file, last.bits) })?;
         let unchanged = tasks.is_none()
             && last.files.contains_key(&file)
-            && base.is_some_and(|p| p.file_members_match_flat(file, members));
+            && base.is_some_and(|p| p.file_members_match_flat(file, members, None));
         if !unchanged {
             let slot = delta.file_slot(file);
             *slot = Some(LinearGuard::dismiss(record));
@@ -3338,7 +3390,7 @@ where
     for &name in kept.records.keys() {
         new_names.insert(name);
     }
-    let mut staged = tasks.edit();
+    let mut staged = tasks.edit()?;
     for name in new_names.iter() {
         let _ = staged.intern(*name)?;
     }
@@ -3364,7 +3416,7 @@ where
                 last.files.contains_key(&old.file) && !work.by_file.contains_key(&old.file)
             });
             if !retained {
-                let _ = staged.tombstone(name);
+                let _ = staged.tombstone(name)?;
             }
         }
     }
@@ -3372,18 +3424,28 @@ where
     let mut encoded = encode_changes_inner(kept, last, Some((staged.table(), chunk_keys)), alloc, &mut get_record, run_pages)?;
     // Drop callback captures before publishing in case a destructor unwinds.
     core::mem::drop(get_record);
-    // Insert dirty BEXT chunks before the final root record in durable order.
-    if !chunk_puts.is_empty() {
-        let root_rec = encoded.puts.pop();
-        for put in chunk_puts {
-            encoded.puts.push(put);
-        }
-        if let Some(r) = root_rec {
-            encoded.puts.push(r);
-        }
-    }
+    encoded.insert_chunk_puts(chunk_puts)?;
     staged.commit(&encoded.task_chunks)?;
     Ok(encoded)
+}
+
+impl<'a> Encoded<'a> {
+    // Keep the root last. Reserve before detaching it so a refusal leaves
+    // the prior puts intact and the caller can roll back its table edit.
+    fn insert_chunk_puts(&mut self, chunk_puts: SVec<'a, (Key, SVec<'a, u8>)>) -> Result<(), PagesError> {
+        if chunk_puts.is_empty() { return Ok(()); }
+        if self.puts.last().map(|put| put.0) != Some(self.root) {
+            return Err(PagesError::Base { serial: self.serial });
+        }
+        self.puts.try_reserve(chunk_puts.len())
+            .map_err(|why| PagesError::allocation(ROOT_PAGE, "task chunk publication", why))?;
+        let root_rec = self.puts.pop().ok_or(PagesError::Base { serial: self.serial })?;
+        for put in chunk_puts {
+            self.puts.push(put);
+        }
+        self.puts.push(root_rec);
+        Ok(())
+    }
 }
 
 fn encode_changes_inner<'a, 'g, G, F>(
@@ -3404,6 +3466,7 @@ where
     if let Some(error) = source.refusal() {
         return Err(error);
     }
+    kept.validate_audit()?;
     // A fold may span several requests but must start at the published base.
     if answer.invalid_page.load(core::sync::atomic::Ordering::Acquire)
         || work.base_serial() != last.serial
@@ -3414,6 +3477,16 @@ where
         return Err(PagesError::Base { serial: answer.serial });
     }
     last.validate_geometry()?;
+    if work.rows.values().flatten().any(|row| row.serial > answer.serial)
+        || work.cells.iter().any(|(_, value)| value.is_some_and(|(_, moved)| moved > answer.serial))
+        || work.owed_cells.values().any(|&moved| moved > answer.serial)
+        || kept.causes.values().any(|&(at, _)| at > answer.serial)
+    {
+        return Err(PagesError::Total { page: ROOT_PAGE, field: "future generation" });
+    }
+    if work.owed_tasks.iter().any(|(&name, plan)| name != plan.name) {
+        return Err(PagesError::Total { page: ROOT_PAGE, field: "owed task name" });
+    }
     let compact = last.compact;
     // Deleted task IDs have already been tombstoned in the output table. Read
     // old rows and file claims against the original table, including removals.
@@ -3424,6 +3497,44 @@ where
     let page_flags = if compact { PAGE_FLAG_COMPACT } else { 0 };
     let mut run_pages = Some(run_pages);
 
+    // A previously unread definition may have no CELLS entry. Persist its
+    // base stamp with the first reader, before choosing either merge path.
+    let mut promoted = SMap::new_in(alloc);
+    for (id, edits) in work.readers.iter() {
+        if work.cells.contains_key(&id) || !edits.iter().any(|(_, add)| add) {
+            continue;
+        }
+        let index = content_page_of(id.of, last.bits);
+        let base = source.page_for(id.of, Ask::Cell(id.cell))?;
+        if !last.is_radix() {
+            let key = *last.pages.get(bep7::sat_usize(index)).ok_or(PagesError::Magic { page: index })?;
+            if let Some(page) = base {
+                if page.key != key {
+                    return Err(PagesError::Digest { page: index, want: key, got: page.key });
+                }
+            } else if key != Key::default() {
+                return Err(PagesError::Missing { page: index, key });
+            }
+        }
+        let Some(page) = base else {
+            // Reads of absent cells are legal and need no movement stamp.
+            continue;
+        };
+        if page.page != index || page.is_compact() != compact {
+            return Err(PagesError::Magic { page: index });
+        }
+        if page.cell_prefix(&id, base_tasks).is_none() {
+            let stamp = answer.sparse_cell(page, &id, base_tasks).map_err(|error| {
+                if let crate::LastError::Pages(error) = error { error }
+                else { PagesError::Base { serial: last.serial } }
+            })?;
+            if let Some(value) = stamp {
+                let _old = promoted.try_insert(id, Some(value))
+                    .map_err(|e| PagesError::allocation(ROOT_PAGE, "first reader cell", e.why))?;
+            }
+        }
+    }
+
     if !compact {
         let added = estimate_added_bytes(kept, work, false);
         let half_bits = last.bits.saturating_sub(1).min(MOST_BITS - 1);
@@ -3431,7 +3542,7 @@ where
         if added > page_budget / 2
             && bits_kept_partitioned(last.bytes.saturating_add(added), Some(last.bits)) > last.bits
         {
-            if let Some(encoded) = try_repage(kept, last, source, work, get_record, &mut run_pages, alloc)? {
+            if let Some(encoded) = try_repage(kept, last, source, &promoted, get_record, &mut run_pages, alloc)? {
                 return Ok(encoded);
             }
         }
@@ -3488,7 +3599,7 @@ where
             delta.set_record(name, kept.records.get(&name).copied());
         }
     }
-    for (&id, value) in work.cells.iter() {
+    for (&id, value) in work.cells.iter().chain(promoted.iter()) {
         delta.set_cell(id, *value);
     }
     obligations(&mut dir, last, work, source, base_tasks, &mut delta, &mut files)?;
@@ -3517,7 +3628,7 @@ where
         for (&index, change) in delta.pages.iter() {
             let base = source.page_for(change.witness, Ask::Witness)?;
             let last_key = last.pages.get(usize::try_from(index).unwrap_or(usize::MAX)).copied().unwrap_or_default();
-            check_base_page(base, last_key, index, compact)?;
+            check_base_page(base, last_key, index, last, base_tasks)?;
             with alloc = alloc.local() { jobs.push(PageJob {
                 batch,
                 index,
@@ -3585,7 +3696,7 @@ where
                 .and_then(|s| s.keys.get(slot_idx))
                 .copied()
                 .unwrap_or_default();
-            check_base_page(base, last_key, index, compact)?;
+            check_base_page(base, last_key, index, last, base_tasks)?;
             with alloc = alloc.local() { jobs.push(PageJob {
                 batch,
                 index,
@@ -3646,4 +3757,179 @@ where
     encoded.changed_entries = changed_entries;
     encoded.changed_pages = changed_pages;
     Ok(encoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owed_tail_rejects_future_generation_truncation_and_refused_storage() {
+        let alloc = blaze_own::testing::heap().shared();
+        let id = named(Name::units());
+        let mut bytes = SVec::new_in(alloc);
+        put_count(&mut bytes, 0).expect("no tasks");
+        put_count(&mut bytes, 1).expect("one cell");
+        put_cell_id(&mut bytes, &id);
+        bytes.extend_from_slice(&7u64.to_le_bytes());
+        let mut root = empty_directory(alloc);
+        root.serial = Gen(6);
+        let read = |bytes: &[u8], root: &mut Root<'_>| {
+            read_owed(&mut Rd { bytes, at: 0, page: ROOT_PAGE }, root)
+        };
+        assert_eq!(read(&bytes, &mut root), Err(PagesError::Total { page: ROOT_PAGE, field: "future generation" }));
+        root.serial = Gen(7);
+        for cut in 0..bytes.len() {
+            assert!(matches!(read(&bytes[..cut], &mut root), Err(PagesError::Short { .. })));
+        }
+        assert!(root.owed_cells.is_empty());
+
+        let fail = blaze_own::testing::FailAt::at(alloc, 0);
+        let erased = Erased::new(&fail);
+        let mut retry = empty_directory(erased.shared());
+        retry.serial = Gen(7);
+        assert!(matches!(read(&bytes, &mut retry), Err(PagesError::Refused { field: "owed cells", .. })));
+        assert!(retry.owed_cells.is_empty());
+        assert_eq!(read(&bytes, &mut retry), Ok(()));
+        assert_eq!(retry.owed_cells.get(&id), Some(&Gen(7)));
+        bytes.push(0);
+        assert!(matches!(read(&bytes, &mut root), Err(PagesError::Trailing { .. })));
+    }
+
+    #[test]
+    fn compact_chunk_refusal_keeps_root_last_on_retry() {
+        let fail = blaze_own::testing::FailAt::never(blaze_own::testing::heap().shared());
+        let erased = Erased::new(&fail);
+        let alloc = erased.shared();
+        let mut encoded = encode(&Kept::new_in(alloc), None, alloc).expect("empty answer");
+        let count = encoded.puts.capacity();
+        let chunks = || {
+            let mut puts = SVec::new_in(alloc);
+            for _ in 0..count {
+                puts.push((content_key(&[]), SVec::new_in(alloc)));
+            }
+            puts
+        };
+        let pending = chunks();
+        fail.fail_at(fail.seen());
+        assert!(matches!(encoded.insert_chunk_puts(pending), Err(PagesError::Refused { field: "task chunk publication", .. })));
+        assert_eq!(encoded.puts.len(), 1);
+        assert_eq!(encoded.puts.last().map(|put| put.0), Some(encoded.root));
+        assert_eq!(encoded.insert_chunk_puts(chunks()), Ok(()));
+        assert_eq!(encoded.puts.len(), count + 1);
+        assert_eq!(encoded.puts.last().map(|put| put.0), Some(encoded.root));
+    }
+
+    #[test]
+    fn merge_checks_page_slot_depth_and_date_before_copying_entries() {
+        let alloc = blaze_own::testing::heap().shared();
+        let cell = EntrySource::OwedCellVal { id: named(Name::units()), moved: Gen(7) };
+        let mut sections: [&[EntrySource<'_, '_>]; SECTIONS] = [&[]; SECTIONS];
+        sections[OWED_CELLS] = core::slice::from_ref(&cell);
+        let shared = alloc;
+        let (bytes, _) = with alloc = alloc.local() {
+            bep7::encode_page_from_sources(1, 0, 0, None, sections, shared).expect("base page")
+        };
+        let key = content_key(&bytes);
+        let page = VerifiedPage::open(Sealed::hashed(key, &bytes).expect("seal"), 0, 1).expect("lazy page");
+        let mut root = empty_directory(alloc);
+        root.bits = 1;
+        root.serial = Gen(7);
+        assert_eq!(check_base_page(Some(&page), key, 0, &root, None), Ok(()));
+        assert!(matches!(check_base_page(Some(&page), key, 1, &root, None), Err(PagesError::Magic { .. })));
+        root.bits = 2;
+        assert!(matches!(check_base_page(Some(&page), key, 0, &root, None), Err(PagesError::Magic { .. })));
+        root.bits = 1;
+        root.serial = Gen(6);
+        assert!(matches!(check_base_page(Some(&page), key, 0, &root, None), Err(PagesError::Total { field: "future generation", .. })));
+    }
+
+    #[test]
+    fn file_claims_distinguish_missing_empty_duplicate_and_reversed_members() {
+        let alloc = blaze_own::testing::heap().shared();
+        let file = Name::units();
+        let first = Name::new(Kind::BodyCheck, ContentId([1; 32]));
+        let second = Name::new(Kind::BodyCheck, ContentId([2; 32]));
+        let mut root = empty_directory(alloc);
+        root.files.insert(file, None);
+        assert!(matches!(prior_members(None, &root, file, None), Err(PagesError::Base { .. })));
+        for members in [&[][..], &[first, second], &[first, first], &[second, first]] {
+            let mut flat = file_record(file, 1, Some(members.len()), &[], alloc).expect("file header");
+            let shared = alloc;
+            let result = with alloc = alloc.local() {
+                for &name in members {
+                    put_member(&mut flat, name, None);
+                }
+                let entry = EntrySource::FileFlat(flat.as_slice());
+                let mut sections: [&[EntrySource<'_, '_>]; SECTIONS] = [&[]; SECTIONS];
+                sections[FILES] = core::slice::from_ref(&entry);
+                bep7::encode_page_from_sources(1, 0, 0, None, sections, shared)
+            };
+            if members.is_empty() || members == &[first, second] {
+                let (bytes, _) = result.expect("ordered members");
+                let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
+                let page = VerifiedPage::open(sealed, 0, 1).expect("file page");
+                let old = prior_members(Some(&page), &root, file, None).expect("present file");
+                assert_eq!(old.len(), members.len() * bep7::FILE_MEMBER_V7);
+            } else {
+                assert!(matches!(result, Err(PagesError::Total { field: "strictly increasing file members", .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn delta_rejects_failed_audit_invalid_obligations_and_false_repage_totals() {
+        struct Empty;
+        impl StoredPages for Empty {
+            fn page(&self, _: Name) -> Result<Option<&VerifiedPage<'_>>, PagesError> { Ok(None) }
+            fn finding(&self, _: Name) -> Option<u32> { None }
+            fn refusal(&self) -> Option<PagesError> { None }
+            fn visit_rows(&self, _: &mut dyn FnMut(Name) -> Result<(), crate::LastError>) -> Result<(), crate::LastError> {
+                Ok(())
+            }
+        }
+
+        let alloc = blaze_own::testing::heap().shared();
+        let mut last = empty_directory(alloc);
+        last.bits = 1;
+        last.pages.resize(2, Key::default());
+        let mut kept = Kept::new_in(alloc);
+        let previous = Answer::from_pages(&Empty, Gen(0), alloc);
+        let overlay = crate::Overlay::new_in(previous, Gen(1), crate::Plant::None, alloc).expect("overlay");
+        let (mut answer, work) = overlay.into_parts();
+        answer.serial = work.serial();
+        answer.work = Some(work);
+        kept.answer = answer;
+        kept.answer.read_audit = Some(Err(crate::LastError::Pages(PagesError::Magic { page: 0 })));
+        assert!(matches!(encode_changes(&kept, &last, alloc, |_| None), Err(PagesError::Magic { page: 0 })));
+        assert!(matches!(
+            HeaderPages::encode(&kept, Some(&HeaderPages::default()), |_| Ok(None), alloc),
+            Err(PagesError::Magic { page: 0 })
+        ));
+        kept.answer.read_audit = None;
+        let file = Name::units();
+        let work = kept.answer.work.as_mut().expect("work");
+        work.owed_cells.insert(named(file), Gen(2));
+        assert!(matches!(encode_changes(&kept, &last, alloc, |_| None), Err(PagesError::Total { field: "future generation", .. })));
+        let work = kept.answer.work.as_mut().expect("work");
+        work.owed_cells.clear();
+        let plan = Planned { name: file, phase: Phase::new(Stage::Units, 0), source: file.subject, file };
+        work.owed_tasks.insert(Name::new(Kind::BodyCheck, file.subject), plan);
+        assert!(matches!(encode_changes(&kept, &last, alloc, |_| None), Err(PagesError::Total { field: "owed task name", .. })));
+        let work = kept.answer.work.as_mut().expect("work");
+        work.owed_tasks.clear();
+        // Enough added file bytes to force an exhaustive re-page walk.
+        let mut members = SVec::new_in(alloc);
+        for i in 0u32..4096 {
+            let mut subject = [0; 32];
+            for (byte, value) in subject.iter_mut().zip(i.to_be_bytes()) { *byte = value; }
+            members.push(Name::new(Kind::BodyCheck, ContentId(subject)));
+        }
+        work.by_file.insert(file, Some(members));
+        for (live, bytes) in [(0, 1), (1, 0)] {
+            last.live_pages = live;
+            last.bytes = bytes;
+            assert!(matches!(encode_changes(&kept, &last, alloc, |_| None), Err(PagesError::Total { field: "page count or bytes", .. })));
+        }
+    }
 }

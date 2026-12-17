@@ -326,7 +326,7 @@ impl<'a> CodePool<'a> {
             pool.worker_affinity.resize(opts.workers, [None; WORKER_AFFINITY_SLOTS]);
             for i in 0..opts.children {
                 pool.children.push(ChildState { slots: SMap::new_in(a), pending: VecDeque::new_in(a) });
-                pool.live.insert(Child(i));
+                pool.live.try_insert(Child(i)).map_err(|err| Error::Allocation { column: "live children", cause: err.why })?;
             }
         };
         Ok(pool)
@@ -380,6 +380,8 @@ impl<'a> CodePool<'a> {
     }
 
     fn claim(&mut self, key: CodeKey, out: &mut CapVec<Action>) -> Result<RowId, Error> using alloc: Alloc<'_> {
+        // Reserve in the caller's allocator before publishing a lookup in the pool.
+        out.try_reserve(1).map_err(|cause| Error::Allocation { column: "actions", cause })?;
         let id = self.rows.len();
         let a = self.opts.alloc;
         with alloc = a.local() {
@@ -402,6 +404,38 @@ impl<'a> CodePool<'a> {
         };
         Self::emit(out, Action::Lookup(key))?;
         Ok(id)
+    }
+
+    fn retract_lookup(&mut self, key: CodeKey, id: RowId) -> Result<(), Error> {
+        if self.rows.len().checked_sub(1) != Some(id)
+            || !self.rows.get(id).is_some_and(|row| row.key == key && row.state == State::Lookup)
+            || self.index.remove(&Probe { key, seed: self.opts.hash_seed }) != Some(id)
+        {
+            return Err(Error::InvalidRow(id));
+        }
+        self.rows.truncate(id);
+        Ok(())
+    }
+
+    // The relay answers Lookup with a miss in the same turn. If allocating the
+    // queue ticket failed, undo that fresh claim and its sole receipt together.
+    fn undo_relay_lookup(&mut self, child: Child, key: CodeKey, prior_slot: bool) -> Result<(), Error> {
+        let Some(id) = self.find(key) else { return Ok(()) };
+        let state = self.children.get(child.0).ok_or(Error::UnknownChild(child))?;
+        let demands = self.demands.checked_sub(1).ok_or(Error::InvalidRow(id))?;
+        if state.pending.len() != 1 || state.pending.front().map(|pair| pair.0) != Some(id) {
+            return Err(Error::InvalidRow(id));
+        }
+        self.retract_lookup(key, id)?;
+        let state = self.children.get_mut(child.0).ok_or(Error::UnknownChild(child))?;
+        self.waiting.remove(&child);
+        self.outstanding.remove(&id);
+        state.pending.clear();
+        if !prior_slot {
+            state.slots.remove(&key);
+        }
+        self.demands = demands;
+        Ok(())
     }
 
     fn live(&self, child: Child) -> Result<(), Error> {
@@ -433,15 +467,16 @@ impl<'a> CodePool<'a> {
             Event::Free(worker) => match self.workers.get_mut(worker.0) {
                 Some(state @ WorkerState::Unavailable { .. }) => {
                     let warm = matches!(*state, WorkerState::Unavailable { warm: true });
-                    *state = WorkerState::Free;
                     // Prefer most-recently-warm workers (MRU) so serial JIT demands reuse
                     // already-hydrated `LazyProgram`/body caches instead of cold-starting every
                     // worker in round-robin order; cold workers stay at the back in id order.
-                    if warm {
-                        self.idle.push_front(worker);
+                    let pushed = if warm {
+                        self.idle.try_push_front(worker)
                     } else {
-                        self.idle.push_back(worker);
-                    }
+                        self.idle.try_push_back(worker)
+                    };
+                    pushed.map_err(|err| Error::Allocation { column: "idle workers", cause: err.why })?;
+                    *state = WorkerState::Free;
                 }
                 Some(WorkerState::Busy { .. } | WorkerState::Free) | None => return Err(Error::WorkerNotAvailable(worker)),
             },
@@ -468,9 +503,9 @@ impl<'a> CodePool<'a> {
                         if row.demanded || !row.sponsors.is_empty() {
                             self.await_producer(id, producer, out)?;
                         } else {
+                            Self::emit(out, Action::Cancel(key))?;
                             self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?.state = State::Dormant(Some(producer));
                             self.frontier.remove(&id);
-                            Self::emit(out, Action::Cancel(key))?;
                         }
                     }
                 }
@@ -508,19 +543,73 @@ impl<'a> CodePool<'a> {
     fn demand(&mut self, child: Child, thread: Thread, key: CodeKey, affinity: Affinity, out: &mut CapVec<Action>) -> Result<(), Error> using alloc: Alloc<'_> {
         self.live(child)?;
         self.check_demand_limit(child, key)?;
-        self.demands += 1;
-        let id = match self.find(key) {
+        self.children.get_mut(child.0).ok_or(Error::UnknownChild(child))?.pending.try_reserve(1)
+            .map_err(|cause| Error::Allocation { column: "pending demands", cause })?;
+        let known = self.find(key);
+        let before = out.len();
+        let id = match known {
             Some(id) => id,
             None => self.claim(key, out)?,
         };
         let state = self.children.get_mut(child.0).ok_or(Error::UnknownChild(child))?;
-        let next = Slot(state.slots.len());
-        let slot = *state.slots.entry(key).or_insert(next);
-        if state.pending.is_empty() {
-            self.waiting.insert(child);
-        }
-        state.pending.push_back((id, Demand { child, thread, key, slot }));
         let row = self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?;
+        let next = Slot(state.slots.len());
+        let previous = state.slots.get(&key).copied();
+        let slot = previous.unwrap_or(next);
+        let mut new_caller = false;
+        let mut new_outstanding = false;
+        // Stage only insertions. Rollback removes just the new memberships,
+        // preserving earlier demands from the same child or for the same key.
+        let mut stage = || -> Result<(), Error> {
+            if previous.is_none() {
+                state.slots.try_insert(key, slot).map_err(|err| Error::Allocation { column: "child slots", cause: err.why })?;
+            }
+            if state.pending.is_empty() {
+                self.waiting.try_insert(child).map_err(|err| Error::Allocation { column: "waiters", cause: err.why })?;
+            }
+            new_caller = row.callers.try_insert(child).map_err(|err| Error::Allocation { column: "callers", cause: err.why })?;
+            if !row.demanded && row.state.outcome().is_none() {
+                new_outstanding = self.outstanding.try_insert(id).map_err(|err| Error::Allocation { column: "outstanding", cause: err.why })?;
+            }
+            if !row.demanded && matches!(row.state, State::Queued(_) | State::Dormant(None)) {
+                let ticket = self.next_ticket;
+                let next = ticket.checked_add(1).ok_or(Error::TicketExhausted)?;
+                self.queue.try_insert((false, ticket, id)).map_err(|err| Error::Allocation { column: "queue", cause: err.why })?;
+                if let State::Queued(old) = row.state {
+                    self.queue.remove(&(true, old, id));
+                }
+                self.next_ticket = next;
+                row.state = State::Queued(ticket);
+                row.affinity_skips = 0;
+            } else if let State::Dormant(Some(producer)) = row.state {
+                Self::emit(out, Action::AwaitProducer { key, producer })?;
+                row.state = State::WaitingForProducer(producer);
+            } else if row.state.outcome().is_some() && state.pending.is_empty() {
+                out.try_reserve(1).map_err(|cause| Error::Allocation { column: "actions", cause })?;
+            }
+            Ok(())
+        };
+        if let Err(error) = stage() {
+            if previous.is_none() {
+                state.slots.remove(&key);
+            }
+            if state.pending.is_empty() {
+                self.waiting.remove(&child);
+            }
+            if new_caller {
+                row.callers.remove(&child);
+            }
+            if new_outstanding {
+                self.outstanding.remove(&id);
+            }
+            if known.is_none() {
+                out.truncate(before);
+                self.retract_lookup(key, id)?;
+            }
+            return Err(error);
+        }
+        self.demands += 1;
+        state.pending.push_back((id, Demand { child, thread, key, slot }));
         if row.affinity.is_none() {
             row.affinity = Some(affinity);
         }
@@ -528,20 +617,12 @@ impl<'a> CodePool<'a> {
             self.frontier.remove(&id);
             row.sponsors.clear();
             row.demanded = true;
-            if row.state.outcome().is_none() {
-                self.outstanding.insert(id);
-            }
-            if let State::Queued(ticket) = row.state {
-                self.queue.remove(&(true, ticket, id));
-                self.queue_miss(id)?;
-            }
         }
         #[cfg(test)]
         if self.plant == Plant::DoubleOwner && matches!(self.rows.get(id).ok_or(Error::InvalidRow(id))?.state, State::Building(_)) {
             self.queue_miss(id)?;
         }
-        if self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?.callers.insert(child) {
-            self.resume(id, out)?;
+        if new_caller {
             self.expand(id, child, out)?;
         }
         if self.rows.get(id).ok_or(Error::InvalidRow(id))?.state.outcome().is_some() {
@@ -584,22 +665,39 @@ impl<'a> CodePool<'a> {
             if !known.is_some_and(|id| self.frontier.contains(&id)) && self.frontier.len() == self.opts.frontier {
                 continue;
             }
+            let before = out.len();
             let id = match known {
                 Some(id) => id,
-                None if self.spec_claims < self.opts.demands => {
-                    self.spec_claims += 1;
-                    self.claim(key, out)?
-                }
+                None if self.spec_claims < self.opts.demands => self.claim(key, out)?,
                 None => continue,
             };
-            self.frontier.insert(id);
-            let row = self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?;
-            row.sponsors.insert(child);
+            let mut added_frontier = false;
+            let mut added_sponsor = false;
+            let mut stage = || -> Result<(), Error> {
+                added_frontier = self.frontier.try_insert(id).map_err(|err| Error::Allocation { column: "frontier", cause: err.why })?;
+                let row = self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?;
+                added_sponsor = row.sponsors.try_insert(child).map_err(|err| Error::Allocation { column: "sponsors", cause: err.why })?;
+                self.resume(id, out)
+            };
+            if let Err(error) = stage() {
+                if added_frontier {
+                    self.frontier.remove(&id);
+                }
+                if known.is_none() {
+                    out.truncate(before);
+                    self.retract_lookup(key, id)?;
+                } else if added_sponsor {
+                    self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?.sponsors.remove(&child);
+                }
+                return Err(error);
+            }
+            if known.is_none() {
+                self.spec_claims += 1;
+            }
             #[cfg(test)]
             if self.plant == Plant::EnterHint {
-                row.demanded = true;
+                self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?.demanded = true;
             }
-            self.resume(id, out)?;
         }
         Ok(())
     }
@@ -615,8 +713,8 @@ impl<'a> CodePool<'a> {
 
     fn await_producer(&mut self, id: RowId, producer: Producer, out: &mut CapVec<Action>) -> Result<(), Error> using alloc: Alloc<'_> {
         let row = self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?;
-        row.state = State::WaitingForProducer(producer);
         Self::emit(out, Action::AwaitProducer { key: row.key, producer })?;
+        row.state = State::WaitingForProducer(producer);
         Ok(())
     }
 
@@ -624,10 +722,11 @@ impl<'a> CodePool<'a> {
         let row = self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?;
         if row.demanded || !row.sponsors.is_empty() {
             let ticket = self.next_ticket;
-            self.next_ticket = ticket.checked_add(1).ok_or(Error::TicketExhausted)?;
+            let next = ticket.checked_add(1).ok_or(Error::TicketExhausted)?;
+            self.queue.try_insert((!row.demanded, ticket, id)).map_err(|err| Error::Allocation { column: "queue", cause: err.why })?;
+            self.next_ticket = next;
             row.state = State::Queued(ticket);
             row.affinity_skips = 0;
-            self.queue.insert((!row.demanded, ticket, id));
         } else {
             row.state = State::Dormant(None);
             self.frontier.remove(&id);
@@ -636,6 +735,19 @@ impl<'a> CodePool<'a> {
     }
 
     fn settle(&mut self, id: RowId, state: State, out: &mut CapVec<Action>) -> Result<(), Error> using alloc: Alloc<'_> {
+        // A single completion can unblock a prefix of several children's
+        // receipts. Reserve all replies before relinquishing the owner's row.
+        let mut replies = 0usize;
+        for &caller in self.rows.get(id).ok_or(Error::InvalidRow(id))?.callers.iter() {
+            let child = self.children.get(caller.0).ok_or(Error::UnknownChild(caller))?;
+            for &(pending, _) in child.pending.iter() {
+                if pending != id && self.rows.get(pending).ok_or(Error::InvalidRow(pending))?.state.outcome().is_none() {
+                    break;
+                }
+                replies = replies.checked_add(1).ok_or(Error::Capacity("replies"))?;
+            }
+        }
+        out.try_reserve(replies).map_err(|cause| Error::Allocation { column: "actions", cause })?;
         let row = self.rows.get_mut(id).ok_or(Error::InvalidRow(id))?;
         row.state = state;
         row.sponsors.clear();
@@ -704,6 +816,8 @@ impl<'a> CodePool<'a> {
             if self.idle.is_empty() {
                 break;
             }
+            // No worker may become busy without a Build action for its driver.
+            out.try_reserve(1).map_err(|cause| Error::Allocation { column: "actions", cause })?;
             let mut selected = first;
             let head = self.rows.get(head_id).ok_or(Error::InvalidRow(head_id))?;
             if !speculative && head.affinity_skips < MAX_AFFINITY_SKIPS
@@ -763,8 +877,8 @@ impl<'a> CodePool<'a> {
                 if plant == Plant::LostRefusal && result.is_err() {
                     break;
                 }
-                child.pending.pop_front();
                 Self::reply(demand, result, out)?;
+                child.pending.pop_front();
             }
             if child.pending.is_empty() {
                 self.waiting.remove(&caller);
@@ -790,6 +904,9 @@ impl<'a> CodePool<'a> {
 
     fn exit(&mut self, child: Child, out: &mut CapVec<Action>) -> Result<(), Error> using alloc: Alloc<'_> {
         self.live(child)?;
+        // At most one cancellation per speculative row. Do not detach the
+        // child until the driver can receive every withdrawal.
+        out.try_reserve(self.frontier.len()).map_err(|cause| Error::Allocation { column: "actions", cause })?;
         self.live.remove(&child);
         self.waiting.remove(&child);
         let state = self.children.get_mut(child.0).ok_or(Error::UnknownChild(child))?;
@@ -833,7 +950,7 @@ impl<'a> CodePool<'a> {
 
     fn reopen(&mut self, child: Child) -> Result<(), Error> {
         let state = self.children.get_mut(child.0).ok_or(Error::UnknownChild(child))?;
-        if !self.live.insert(child) {
+        if !self.live.try_insert(child).map_err(|err| Error::Allocation { column: "live children", cause: err.why })? {
             return Err(Error::ChildAlreadyLive(child));
         }
         state.slots.clear();

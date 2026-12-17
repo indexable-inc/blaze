@@ -445,6 +445,56 @@ fn cold_demands_match_serial_execution() {
 }
 
 #[test]
+fn refused_actions_do_not_claim_work_or_consume_a_worker() -> Result<(), Error> {
+    let mut pool = CodePool::new(Options {
+        alloc: alloc(), hash_seed: 3, children: 1, workers: 2, frontier: 1, demands: 1, deadline: Time(10),
+    })?;
+    let k = key(GOOD_INPUT);
+    let w = Worker(0);
+    let demand = Event::Demand { child: Child(0), thread: Thread(1), key: k, affinity: Affinity(0) };
+    let cap = alloc().local();
+    let mut out = crate::last::guard_column(CapVec::new(), cap);
+    let fail = blaze_own::testing::FailAt::never(alloc());
+    let erased = blaze_own::Erased::new(&fail);
+    let mut refused = crate::last::guard_column(CapVec::new(), erased.handle());
+    let mut reject = |pool: &mut CodePool<'_>, event: Event<'_>| {
+        fail.fail_at(fail.seen());
+        let result = with alloc = erased.handle() { pool.step(Time(1), event, &mut refused) };
+        assert!(matches!(result, Err(Error::Allocation { column: "actions", .. })));
+        assert!(refused.is_empty());
+    };
+    with alloc = cap {
+        reject(&mut pool, demand);
+        assert!(pool.find(k).is_none());
+        pool.step(Time(1), demand, &mut out)?;
+        assert_eq!(out.as_slice(), &[Action::Lookup(k)]);
+        out.clear();
+        pool.step(Time(1), Event::Looked { key: k, result: Ok(None) }, &mut out)?;
+        reject(&mut pool, Event::Free(w));
+        pool.step(Time(1), Event::Tick, &mut out)?;
+        assert_eq!(out.as_slice(), &[Action::Build { worker: w, key: k, speculative: false }]);
+        out.clear();
+        let hint = key(LEFT);
+        pool.step(Time(1), Event::Direct { worker: w, key: k, callees: &[hint] }, &mut out)?;
+        out.clear();
+        pool.step(Time(1), Event::Looked { key: hint, result: Ok(None) }, &mut out)?;
+        reject(&mut pool, Event::Finished { worker: w, key: k, result: Finished::Refused(Cause::Build(k.0)) });
+        assert_eq!(pool.next_wait(), Some((Wait::Build { key: k, worker: w }, Time(10))));
+        let need = Event::Finished { worker: w, key: k, result: Finished::Need(Graph::producer(k)) };
+        reject(&mut pool, need);
+        assert_eq!(pool.next_wait(), Some((Wait::Build { key: k, worker: w }, Time(10))));
+        pool.step(Time(1), need, &mut out)?;
+        assert_eq!(out.as_slice(), &[Action::AwaitProducer { key: k, producer: Graph::producer(k) }]);
+        out.clear();
+        reject(&mut pool, Event::Exited(Child(0)));
+        pool.step(Time(1), Event::Exited(Child(0)), &mut out)?;
+        assert_eq!(out.as_slice(), &[Action::Cancel(hint)]);
+        assert!(pool.queue.is_empty() && pool.frontier.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_producer_wait_keeps_the_request_deadline() {
     let deadline = Time(10);
     let mut pool = CodePool::new(Options {

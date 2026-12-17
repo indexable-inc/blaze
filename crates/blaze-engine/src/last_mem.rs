@@ -33,12 +33,28 @@ pub(crate) fn compact_digest(
     tasks: &crate::TaskTable<'_>,
     id: &CellId,
     prefix: [u8; 16],
+    base: Gen,
 ) -> Result<ContentId, PagesError> {
-    let full = page.row_define_of_with_tasks(id.of, id.cell, Some(tasks)).unwrap_or(ABSENT);
+    let full = checked_definition(page, id, Some(tasks), base)?.unwrap_or(ABSENT);
     if crate::pages::digest_prefix16(&full) != prefix {
         return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "cell definition digest" });
     }
     Ok(full)
+}
+
+fn checked_definition(
+    page: &VerifiedPage<'_>,
+    id: &CellId,
+    tasks: Option<&crate::TaskTable<'_>>,
+    base: Gen,
+) -> Result<Option<ContentId>, PagesError> {
+    let Some((digest, serial)) = page.try_row_define_of_with_tasks(id.of, id.cell, tasks)? else {
+        return Ok(None);
+    };
+    if serial > base {
+        return Err(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "future definition generation" });
+    }
+    Ok(Some(digest))
 }
 
 /// The driver's immutable, request-local page directory. An implementation retains each
@@ -179,6 +195,20 @@ impl<'a> Answer<'a> {
         LastError::Pages(error)
     }
 
+    // A folded answer can have a newer serial than the immutable pages it shadows.
+    fn stored_serial(&self) -> Gen {
+        self.work.as_ref().map_or(self.serial, Work::base_serial)
+    }
+
+    fn check_stored_generation(&self, serial: Gen) -> Result<(), LastError> {
+        if serial > self.stored_serial() {
+            return Err(self.page_refusal(PagesError::Total {
+                page: crate::pages::ROOT_PAGE, field: "generation newer than stored answer",
+            }));
+        }
+        Ok(())
+    }
+
     fn entry(&self, name: Name) -> Result<Option<Entry<'_, 'a>>, LastError> {
         if let Some(slot) = self.work.as_ref().and_then(|work| work.rows.get(&name)) {
             return Ok(slot.as_ref().map(Entry::Owned));
@@ -195,6 +225,9 @@ impl<'a> Answer<'a> {
             None
         };
         let row = page.try_row(name, tasks).map_err(|error| self.page_refusal(error))?;
+        if let Some(stored) = row {
+            self.check_stored_generation(stored.facts.serial)?;
+        }
         Ok(row.map(|row| Entry::Stored(row, tasks)))
     }
 
@@ -211,7 +244,11 @@ impl<'a> Answer<'a> {
             return owned(row).map(Some);
         }
         let Some(source) = self.stored else { return Ok(None) };
-        Ok(source.header(name).map_err(|error| self.page_refusal(error))?.map(|header| (header.facts, header.reads, header.defines)))
+        let Some(header) = source.header(name).map_err(|error| self.page_refusal(error))? else {
+            return Ok(None);
+        };
+        self.check_stored_generation(header.facts.serial)?;
+        Ok(Some((header.facts, header.reads, header.defines)))
     }
 
     /// A point read after applying the request's changes. An owed plan alone has no row.
@@ -264,21 +301,37 @@ impl<'a> Answer<'a> {
         Ok(())
     }
 
-    fn cell_moved_at(&self, id: &CellId) -> Result<Option<Gen>, LastError> {
-        if let Some(slot) = self.work.as_ref().and_then(|work| work.cells.get(id)) {
-            return Ok(slot.map(|(_, at)| at));
-        }
-        if let Some(&(_, at)) = self.cells.get(id) {
-            return Ok(Some(at));
-        }
-        let Some(page) = self.page(id.of, Ask::Cell(id.cell))? else {
+    // A sparse answer may omit CELLS for an unread definition. Recover its
+    // digest, but never invent a movement time for an existing reader.
+    pub(crate) fn sparse_cell(
+        &self, page: &VerifiedPage<'_>, id: &CellId, tasks: Option<&crate::TaskTable<'_>>,
+    ) -> Result<Option<(ContentId, Gen)>, LastError> {
+        let Some(digest) = checked_definition(page, id, tasks, self.stored_serial()).map_err(|error| self.page_refusal(error))? else {
             return Ok(None);
         };
-        if page.is_compact() {
-            let tasks = self.task_table()?;
-            return Ok(page.cell_prefix(id, Some(tasks)).map(|(_, moved_at)| moved_at));
+        if digest == ABSENT {
+            return Ok(None);
         }
-        Ok(page.cell(id).map(|(_, at)| at))
+        if let Some(readers) = self.page(crate::pages::readers_slot(id), Ask::Readers)? {
+            // Untouched compact pages can still name retired readers. Only
+            // live readers need a stamp, and an unknown id is never retired.
+            let observed = if readers.is_compact() {
+                let table = self.task_table()?;
+                let mut ids = readers.readers_ids(id, Some(table));
+                ids.any(|raw| {
+                    let task = crate::TaskId(raw);
+                    table.is_live(task) || table.raw_name_of(task).is_none()
+                }) || !ids.is_empty()
+            } else {
+                !readers.readers_ids(id, None).is_empty()
+            };
+            if observed {
+                return Err(self.page_refusal(PagesError::Total {
+                    page: crate::pages::ROOT_PAGE, field: "missing cell generation",
+                }));
+            }
+        }
+        Ok(Some((digest, self.stored_serial())))
     }
 
     fn cell_entry(&self, id: &CellId) -> Result<Option<(ContentId, Gen)>, LastError> {
@@ -294,20 +347,34 @@ impl<'a> Answer<'a> {
         if page.is_compact() {
             let tasks = self.task_table()?;
             let Some((prefix, moved_at)) = page.cell_prefix(id, Some(tasks)) else {
-                return Ok(None);
+                return self.sparse_cell(page, id, Some(tasks));
             };
+            self.check_stored_generation(moved_at)?;
             // Compact `BEP9` stores a 16-byte BLAKE3 prefix in `CELLS`; recover the full 32-byte
-            // digest from the definer's `Cell`-sorted `ROWS.defines` in O(log D) without decoding
-            // `row_facts_v7`.
-            let full = compact_digest(page, tasks, id, prefix).map_err(|error| self.page_refusal(error))?;
+            // digest from the definer's sorted `ROWS.defines` after checking its generation.
+            let full = compact_digest(page, tasks, id, prefix, self.stored_serial()).map_err(|error| self.page_refusal(error))?;
             return Ok(Some((full, moved_at)));
         }
-        Ok(page.cell(id))
+        self.full_cell(page, id)
+    }
+
+    fn full_cell(&self, page: &VerifiedPage<'_>, id: &CellId) -> Result<Option<(ContentId, Gen)>, LastError> {
+        let Some((digest, at)) = page.cell(id) else {
+            return self.sparse_cell(page, id, None);
+        };
+        self.check_stored_generation(at)?;
+        let definition = checked_definition(page, id, None, self.stored_serial()).map_err(|error| self.page_refusal(error))?;
+        if definition.is_some_and(|defined| defined != digest) {
+            return Err(self.page_refusal(PagesError::Total {
+                page: crate::pages::ROOT_PAGE, field: "cell definition digest",
+            }));
+        }
+        Ok(Some((digest, at)))
     }
 
     /// Presence in the cell table, including an explicitly stored absent digest.
     pub fn has_cell(&self, id: &CellId) -> Result<bool, LastError> {
-        Ok(self.cell_moved_at(id)?.is_some())
+        Ok(self.cell_entry(id)?.is_some())
     }
 
     pub fn current_owed_tasks(&self) -> &SMap<'a, Name, Planned> {
@@ -525,6 +592,7 @@ impl<'a> LastAnswer for Answer<'a> {
             return Ok(Some(None));
         };
         let mut facts = stored.facts;
+        self.check_stored_generation(facts.serial)?;
         if let Some(planned) = self.current_owed_tasks().get(&task) {
             facts.phase = planned.phase;
             facts.file = planned.file;
@@ -605,40 +673,17 @@ impl<'a> LastAnswer for Answer<'a> {
     /// A read list is in read order (engine.rs invariant 9), or canonical cell order on compact
     /// generation-checked rows: the cell is found by a binary search, O(log reads).
     fn read_of(&self, task: Name, cell: CellId) -> Result<ReadOf, LastError> {
-        if let Some(slot) = self.work.as_ref().and_then(|work| work.rows.get(&task)) {
-            return Ok(match slot {
-                Some(row) => {
-                    let (seen, compared) = row.try_read_of(&cell)?;
-                    ReadOf { found: seen.map_or(Found::NotRead, Found::Saw), compared }
-                }
-                None => ReadOf { found: Found::NotRead, compared: 0 },
-            });
-        }
-        if let Some(row) = self.rows.get(&task) {
-            let (seen, compared) = row.try_read_of(&cell)?;
-            return Ok(ReadOf { found: seen.map_or(Found::NotRead, Found::Saw), compared });
-        }
-        let Some(page) = self.page(task, Ask::Row)? else {
-            return Ok(ReadOf { found: Found::NotRead, compared: 0 });
-        };
-        if page.is_gen_reads() {
-            let tasks = if page.is_compact() || page.is_global_delta() {
-                Some(self.task_table()?)
-            } else {
-                None
-            };
-            return Ok(match page.row_read_of_gen_with_tasks(task, &cell, tasks) {
-                Some((row_serial, Some(_), compared)) => {
-                    ReadOf { found: Found::ReadAt(Serial(row_serial.0)), compared }
-                }
-                Some((_, None, compared)) => ReadOf { found: Found::NotRead, compared },
-                None => ReadOf { found: Found::NotRead, compared: 0 },
-            });
-        }
-        let tasks = if page.is_compact() { Some(self.task_table()?) } else { None };
-        let row = page.try_row(task, tasks).map_err(|error| self.page_refusal(error))?;
-        Ok(match row {
-            Some(row) => {
+        Ok(match self.entry(task)? {
+            Some(Entry::Owned(row)) => {
+                let (seen, compared) = row.try_read_of(&cell)?;
+                ReadOf { found: seen.map_or(Found::NotRead, Found::Saw), compared }
+            }
+            Some(Entry::Stored(row, Some(tasks))) if row.is_gen_reads() => {
+                let (position, compared) = row.read_of_gen(&cell, tasks);
+                let found = position.map_or(Found::NotRead, |_| Found::ReadAt(Serial(row.facts.serial.0)));
+                ReadOf { found, compared }
+            }
+            Some(Entry::Stored(row, _)) => {
                 let (seen, compared) = row.read_of(&cell);
                 ReadOf { found: seen.map_or(Found::NotRead, Found::Saw), compared }
             }
@@ -680,13 +725,16 @@ impl<'a> LastAnswer for Answer<'a> {
             let Ok(tasks) = self.task_table() else {
                 return false;
             };
-            let Some((prefix, _)) = page.cell_prefix(&cell, Some(tasks)) else {
-                return *want == ABSENT;
+            let Some((prefix, at)) = page.cell_prefix(&cell, Some(tasks)) else {
+                return match self.sparse_cell(page, &cell, Some(tasks)) {
+                    Ok(value) => value.map_or(ABSENT, |(digest, _)| digest) == *want,
+                    Err(_) => false,
+                };
             };
-            if prefix != crate::pages::digest_prefix16(want) {
+            if self.check_stored_generation(at).is_err() || prefix != crate::pages::digest_prefix16(want) {
                 return false;
             }
-            return match compact_digest(page, tasks, &cell, prefix) {
+            return match compact_digest(page, tasks, &cell, prefix, self.stored_serial()) {
                 Ok(full) => full == *want,
                 Err(error) => {
                     self.page_refusal(error);
@@ -694,7 +742,10 @@ impl<'a> LastAnswer for Answer<'a> {
                 }
             };
         }
-        page.cell(&cell).map_or(ABSENT, |(digest, _)| digest) == *want
+        match self.full_cell(page, &cell) {
+            Ok(value) => value.map_or(ABSENT, |(digest, _)| digest) == *want,
+            Err(_) => false,
+        }
     }
 
     fn digest(&self, cell: CellId) -> CellDigest {
@@ -707,9 +758,10 @@ impl<'a> LastAnswer for Answer<'a> {
     }
 
     fn moved(&self, cell: CellId) -> Serial {
-        match self.cell_moved_at(&cell).ok().flatten() {
-            Some(at) => Serial(at.0),
-            None => Serial(self.current_owed_cells().get(&cell).map_or(0, |at| at.0)),
+        match self.cell_entry(&cell) {
+            Ok(Some((_, at))) => Serial(at.0),
+            Ok(None) => Serial(self.current_owed_cells().get(&cell).map_or(0, |at| at.0)),
+            Err(_) => Serial(u64::MAX),
         }
     }
 
@@ -833,7 +885,9 @@ impl<'a> LastAnswer for Answer<'a> {
             out.try_extend_from_iter(names.iter().copied())?;
         } else if let Some(page) = self.page(file, Ask::File)? {
             if page.is_compact() {
-                out.try_extend_from_iter(page.file_tasks_with_tasks(file, self.task_table()?))?;
+                let tasks = self.task_table()?;
+                let _ = page.try_file_members(file, Some(tasks)).map_err(|error| self.page_refusal(error))?;
+                out.try_extend_from_iter(page.file_tasks_with_tasks(file, tasks))?;
                 crate::readers::canonicalize(&mut out, alloc, |&name| crate::readers::name_order(name))?;
             } else {
                 out.try_extend_from_iter(page.file_tasks(file))?;
@@ -872,7 +926,9 @@ impl<'a> LastAnswer for Answer<'a> {
         let mut out = try_guarded_column(0, alloc)?;
         if let Some(page) = self.page(file, Ask::File)? {
             if page.is_compact() {
-                let (cap, members) = page.file_member_keys_with_tasks_counted(file, self.task_table()?);
+                let tasks = self.task_table()?;
+                let _ = page.try_file_members(file, Some(tasks)).map_err(|error| self.page_refusal(error))?;
+                let (cap, members) = page.file_member_keys_with_tasks_counted(file, tasks);
                 out.try_reserve(cap)?;
                 for (name, page_key) in members {
                     let key = match row_key(name) {

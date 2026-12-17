@@ -458,6 +458,11 @@ fn open_in<'a>(bytes: &'a [u8], payload: Option<&'a [u8]>) -> Result<Stored<'a>,
 trait Row<'a>: Sized {
     const LEAST: usize;
     fn read(r: &mut Reader<'a>) -> Result<Self, WireError>;
+
+    // Check relationships once at open, never on replay of immutable rows.
+    fn validate(&self, _previous: Option<&Self>, _r: &Reader<'a>) -> Result<(), WireError> {
+        Ok(())
+    }
 }
 
 impl<'a> Row<'a> for Name {
@@ -465,6 +470,13 @@ impl<'a> Row<'a> for Name {
 
     fn read(r: &mut Reader<'a>) -> Result<Self, WireError> {
         r.name()
+    }
+
+    fn validate(&self, previous: Option<&Self>, r: &Reader<'a>) -> Result<(), WireError> {
+        if matches!(previous, Some(prev) if prev >= self) {
+            return Err(r.error(WireWhy::Unsorted));
+        }
+        Ok(())
     }
 }
 
@@ -482,6 +494,13 @@ impl<'a> Row<'a> for (Name, Cell) {
     fn read(r: &mut Reader<'a>) -> Result<Self, WireError> {
         Ok((r.name()?, read_cell(r)?))
     }
+
+    fn validate(&self, previous: Option<&Self>, r: &Reader<'a>) -> Result<(), WireError> {
+        if matches!(previous, Some(prev) if prev >= self) {
+            return Err(r.error(WireWhy::Unsorted));
+        }
+        Ok(())
+    }
 }
 
 impl<'a> Row<'a> for CellRead {
@@ -489,6 +508,14 @@ impl<'a> Row<'a> for CellRead {
 
     fn read(r: &mut Reader<'a>) -> Result<Self, WireError> {
         Ok(CellRead { name: r.name()?, cell: read_cell(r)?, saw: r.id()? })
+    }
+
+    fn validate(&self, previous: Option<&Self>, r: &Reader<'a>) -> Result<(), WireError> {
+        // The digest is a value, never a tie breaker for duplicate keys.
+        if matches!(previous, Some(prev) if (prev.name, prev.cell) >= (self.name, self.cell)) {
+            return Err(r.error(WireWhy::Unsorted));
+        }
+        Ok(())
     }
 }
 
@@ -525,6 +552,13 @@ impl<'a> Row<'a> for PathOf<'a> {
         };
         Ok(PathOf { name, module, path: r.bytes()? })
     }
+
+    fn validate(&self, _previous: Option<&Self>, r: &Reader<'a>) -> Result<(), WireError> {
+        if self.name != Name::file(self.path) {
+            return Err(WireError { what: "drive file path identity", ..r.error(WireWhy::Magic) });
+        }
+        Ok(())
+    }
 }
 
 impl<'a> Row<'a> for Finding<'a> {
@@ -532,6 +566,13 @@ impl<'a> Row<'a> for Finding<'a> {
 
     fn read(r: &mut Reader<'a>) -> Result<Self, WireError> {
         Ok(Finding { rule: r.u16()?, start: r.u32()?, end: r.u32()?, message: r.bytes()? })
+    }
+
+    fn validate(&self, _previous: Option<&Self>, r: &Reader<'a>) -> Result<(), WireError> {
+        if self.start > self.end {
+            return Err(WireError { what: "drive finding range", ..r.error(WireWhy::Unsorted) });
+        }
+        Ok(())
     }
 }
 
@@ -548,8 +589,11 @@ impl<'a, T: Row<'a>> Rows<'a, T> {
     fn read(r: &mut Reader<'a>, bytes: &'a [u8]) -> Result<Self, WireError> {
         let left = r.count(T::LEAST)?;
         let start = r.position();
+        let mut previous = None;
         for _ in 0..left {
-            T::read(r)?;
+            let row = T::read(r)?;
+            row.validate(previous.as_ref(), r)?;
+            previous = Some(row);
         }
         let rows = bytes.get(start..r.position()).ok_or(r.error(WireWhy::Short))?;
         Ok(Self { bytes: rows, left, item: core::marker::PhantomData })
@@ -586,7 +630,7 @@ impl<'a, T: Row<'a>> Iterator for Rows<'a, T> {
 impl<'a, T: Row<'a>> ExactSizeIterator for Rows<'a, T> {}
 
 impl<'a> WholeView<'a> {
-    /// The read list, sorted by name.
+    /// The read list in producer order. Native records retain link order.
     pub fn reads(&self) -> impl ExactSizeIterator<Item = (Name, ContentId)> + 'a {
         self.reads
     }
@@ -672,6 +716,90 @@ mod head_tests {
         bytes[edition + 31] = 1;
         assert!(matches!(open(bytes), Err(err) if err.why == WireWhy::Pad));
         assert!(matches!(open_parts(bytes, &[]), Err(err) if err.why == WireWhy::Pad));
+    }
+
+    #[test]
+    fn shape_names_and_cell_keys_must_increase_strictly() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let name = Name::units();
+        let a = (name, ContentId([1; 32]));
+        let b = (Name::unit_graph(), ContentId([2; 32]));
+        for reads in [[a, a], [b, a]] {
+            let bytes = with alloc = alloc { write_shape(name, &reads, &[]) };
+            assert!(matches!(open(&bytes), Err(err) if err.why == WireWhy::Unsorted));
+        }
+        let first = CellRead { name, cell: Cell([1; CELL_BYTES]), saw: a.1 };
+        let second = CellRead { cell: Cell([2; CELL_BYTES]), ..first };
+        let conflict = CellRead { saw: b.1, ..first };
+        for cells in [[first, first], [first, conflict], [second, first], [first, second]] {
+            let shape = with alloc = alloc { write_shape(name, &[a, b], &cells) };
+            let whole = Whole {
+                name, source: a.1, out: b.1, reads: &[b, a], cells: &cells, parts: &[],
+                paths: &[], findings: &[], payload: &[], split: None,
+            };
+            let head = with alloc = alloc { write_whole(&whole, 0) };
+            if cells == [first, second] {
+                assert!(matches!(open(&shape), Ok(Stored::Shape(view)) if view.names().eq([a.0, b.0])));
+                assert!(matches!(open(&head), Ok(Stored::Whole(view)) if view.cells().eq(cells) && view.reads().eq([b, a])));
+            } else {
+                assert!(matches!(open(&shape), Err(err) if err.why == WireWhy::Unsorted));
+                assert!(matches!(open_parts(&head, &[]), Err(err) if err.why == WireWhy::Unsorted));
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_must_name_its_file_and_finding_ranges_must_be_ordered() {
+        let heap = blaze_own::testing::heap();
+        let name = Name::file(b"a.rs");
+        let part = Part { name, locate: Locate::File { edition: 3 }, place: 0 };
+        let zero = ContentId([0; 32]);
+        let path = PathOf { name, path: b"a.rs", module: true };
+        let finding = Finding { rule: 1, start: 4, end: 4, message: b"here" };
+        for (row, span, error) in [
+            (path, finding, None),
+            (PathOf { path: b"b.rs", ..path }, finding, Some(WireWhy::Magic)),
+            (path, Finding { start: 5, ..finding }, Some(WireWhy::Unsorted)),
+        ] {
+            let listed = Listed { parts: &[part], paths: &[row], findings: &[span] };
+            let head = write_listed_head(name, zero, zero, &[], &listed, 0, heap.alloc());
+            assert_eq!(open(&head).err().map(|err| err.why), error);
+            assert_eq!(open_parts(&head, &[]).err().map(|err| err.why), error);
+        }
+    }
+
+    #[test]
+    fn whole_and_split_records_reject_every_torn_prefix_and_extra_bytes() {
+        let heap = blaze_own::testing::heap();
+        let zero = ContentId([0; 32]);
+        let payload = b"payload";
+        let bytes = write_plain(Name::units(), zero, zero, &[], payload, heap.alloc());
+        let (head, body) = bytes.split_at(bytes.len() - payload.len());
+        for cut in 0..bytes.len() {
+            assert!(open(&bytes[..cut]).is_err());
+            if cut < head.len() {
+                assert!(open_parts(&head[..cut], body).is_err());
+            } else {
+                assert!(open_parts(head, &body[..cut - head.len()]).is_err());
+            }
+        }
+        let mut extended = alloc::vec::Vec::from(bytes.as_slice());
+        extended.push(0);
+        assert!(matches!(open(&extended), Err(err) if err.why == WireWhy::Trailing));
+        assert!(matches!(open_parts(&bytes, body), Err(err) if err.why == WireWhy::Trailing));
+        extended[0] ^= 1;
+        assert!(matches!(open(&extended), Err(err) if err.why == WireWhy::Magic));
+
+        let mut corrupt = alloc::vec::Vec::from(head);
+        // Magic, whole tag, owner name, source, output, split variable.
+        let reads = MAGIC.len() + 1 + NAME_BYTES + 32 + 32 + 4;
+        corrupt[reads..reads + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(open_parts(&corrupt, body), Err(err) if err.why == WireWhy::Count(u32::MAX)));
+        corrupt[MAGIC.len() + 1] = 0;
+        assert!(matches!(open_parts(&corrupt, body), Err(err) if err.why == WireWhy::Kind(0)));
+        corrupt[MAGIC.len()] = 0;
+        assert!(matches!(open_parts(&corrupt, body), Err(err) if err.why == WireWhy::Tag(0)));
     }
 
     #[test]

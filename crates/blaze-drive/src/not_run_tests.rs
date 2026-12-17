@@ -77,3 +77,19 @@ fn a_ring_of_waits_is_refused() {
     let refused = by_cause(&failures, alloc).map(|v| v.drop_with_alloc_elems(alloc)).expect_err("a ring");
     assert_eq!(refused, NotRunError::Cycle { at: a });
 }
+
+#[test]
+fn a_secondary_wait_cannot_hide_a_ring() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let dropped = name(Kind::CrateScope, 0);
+    let a = name(Kind::CrateScope, 1);
+    let b = name(Kind::CrateScope, 2);
+    for back in [a, b] {
+        let mut failures = [waited(a, dropped), waited(a, b), waited(b, back)];
+        for _ in 0..2 {
+            let result = by_cause(&failures, alloc).map(|groups| groups.drop_with_alloc_elems(alloc));
+            assert_eq!(result, Err(NotRunError::Cycle { at: back }));
+            failures.reverse();
+        }
+    }
+}

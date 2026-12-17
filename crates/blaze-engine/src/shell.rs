@@ -132,7 +132,7 @@ pub struct Job<'a> {
     worker: Worker,
     task: Task,
     end: End<'a>,
-    began: Time,
+    began: Option<Time>,
     ended: Time,
 }
 
@@ -144,7 +144,7 @@ enum End<'a> {
 
 impl<'a> Job<'a> {
     fn new(worker: Worker, task: Task) -> Job<'a> {
-        Job { worker, task, end: End::Unrun, began: Time(0), ended: Time(0) }
+        Job { worker, task, end: End::Unrun, began: None, ended: Time(0) }
     }
 
     pub fn task(&self) -> &Task {
@@ -158,7 +158,7 @@ impl<'a> Job<'a> {
 
     /// When the run started and ended on the pool's clock.
     pub fn timed(&mut self, began: Time, ended: Time) {
-        self.began = began;
+        self.began = Some(began);
         self.ended = ended;
     }
 
@@ -178,6 +178,12 @@ impl<'a> Job<'a> {
         !matches!(self.end, End::Unrun)
     }
 
+    // A worker can be interrupted between returning its result and stamping it.
+    // Zero is a valid clock reading, so it cannot stand in for a missing stamp.
+    fn duration(&self) -> Option<Time> {
+        self.ended.0.checked_sub(self.began?.0).map(Time)
+    }
+
     /// The cells the run said it needs, when it parked: what a pool's tracing names.
     pub fn needs(&self) -> Option<&[CellId]> {
         match &self.end {
@@ -190,7 +196,7 @@ impl<'a> Job<'a> {
     /// `panicked`.
     fn returned(self, alloc: SharedAlloc<'a>, panicked: &mut SVec<'a, Name>) -> Result<Returned<'a>, Error<'a>> {
         let name = self.task.planned.name;
-        let took = Time(self.ended.0.saturating_sub(self.began.0));
+        let took = self.duration().ok_or(Error::Unrun { name })?;
         let (ran, out, learned) = match self.end {
             End::Ran { ran, out, learned } => (ran, out, learned),
             End::Panicked => {
@@ -288,10 +294,17 @@ where
         }
         // A job left unrun: the deadline passed before it could start (the core names the wait
         // once the runs that happened are stepped), else the pool broke its contract.
-        let unrun = jobs.iter().find(|job| !job.ran()).map(|job| job.task.planned.name);
-        jobs.retain_mut(|job| job.ran());
-        // Completion order on the pool's clock; R3 makes it no matter to the answer.
-        jobs.sort_unstable_by(|b, a| (a.ended.0, a.began.0, a.task.planned.name).cmp(&(b.ended.0, b.began.0, b.task.planned.name)));
+        let mut unrun: Option<Name> = None;
+        jobs.retain_mut(|job| {
+            let complete = job.ran() && job.duration().is_some();
+            if !complete {
+                let name = job.task.planned.name;
+                unrun = Some(unrun.map_or(name, |first| first.min(name)));
+            }
+            complete
+        });
+        // Tied refusals are observable. Break ties by name regardless of worker starts.
+        jobs.sort_unstable_by(|b, a| (a.ended.0, a.task.planned.name).cmp(&(b.ended.0, b.task.planned.name)));
         let mut going = Stepped::Going(ready);
         // Pop in completion order, leaving unprocessed jobs owned by the guard on error.
         while let Some(job) = jobs.pop() {

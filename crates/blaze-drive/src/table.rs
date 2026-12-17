@@ -513,6 +513,38 @@ mod tests {
     }
 
     #[test]
+    fn refused_growth_keeps_every_dense_entry_reachable() {
+        use blaze_own::testing::{FailAt, heap};
+
+        let mut offset = 0;
+        loop {
+            let failing = FailAt::never(heap().alloc());
+            let mut table = Table::new_in(&failing);
+            for key in 0..12u32 {
+                assert_eq!(table.insert(key, key), Ok(None));
+            }
+            failing.fail_at(failing.seen() + offset);
+            let inserted = table.insert(12, 12);
+            if inserted == Ok(None) {
+                assert!(offset > 0);
+                break;
+            }
+            assert!(matches!(inserted, Err(super::TableError::Alloc(_))));
+            assert_eq!(table.len(), 12);
+            assert_eq!(table.get(&12), None);
+            assert!(table.iter().map(|(&k, &v)| (k, v)).eq((0..12).map(|k| (k, k))));
+            for key in 0..12 {
+                assert_eq!(table.get(&key), Some(&key));
+            }
+            assert_eq!(table.remove(&3), Some(3));
+            assert_eq!(table.get(&11), Some(&11));
+            assert_eq!(table.insert(3, 3), Ok(None));
+            assert_eq!(table.insert(12, 12), Ok(None));
+            offset += 1;
+        }
+    }
+
+    #[test]
     fn compact_table_respects_75_percent_load_and_take_all() {
         let mut table: Table<u64, u64, Alloc<'static>> = Table::new_in(blaze_own::testing::heap().alloc());
         // 12 entries fit in a 16-bucket table at 75% load factor without growing to 32.

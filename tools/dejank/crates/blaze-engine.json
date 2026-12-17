@@ -329,6 +329,42 @@
         "crates/blaze-engine/src/shell_sim.rs",
         "crates/blaze-engine/src/task_table.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H468",
+      "severity": "P1",
+      "summary": "Reject inconsistent persisted answers and preserve task, reader and worker state on refusal",
+      "mechanism": "Validate page indexes, extents, generations, definitions, reverse edges and directory claims before reuse. Preserve the committed generation across delta rollup and reject invalid views. Stage compound task edits, reader merges, stale counts and pool admissions before publication. Follow blocked dependencies through cached rows, reject late reads and incomplete worker timestamps, and stabilize worker assignment and scheduler priorities.",
+      "files": [
+        "crates/blaze-engine/src/action_sched.rs",
+        "crates/blaze-engine/src/cell_table.rs",
+        "crates/blaze-engine/src/cell_table_sim.rs",
+        "crates/blaze-engine/src/code_pool.rs",
+        "crates/blaze-engine/src/code_pool_relay.rs",
+        "crates/blaze-engine/src/code_pool_relay_sim.rs",
+        "crates/blaze-engine/src/code_pool_sim.rs",
+        "crates/blaze-engine/src/delta_answer.rs",
+        "crates/blaze-engine/src/engine.rs",
+        "crates/blaze-engine/src/kinds.rs",
+        "crates/blaze-engine/src/last_mem.rs",
+        "crates/blaze-engine/src/last_sim.rs",
+        "crates/blaze-engine/src/overlay.rs",
+        "crates/blaze-engine/src/pages.rs",
+        "crates/blaze-engine/src/pages/bep7.rs",
+        "crates/blaze-engine/src/pages/changes.rs",
+        "crates/blaze-engine/src/pages/headers.rs",
+        "crates/blaze-engine/src/pages/view.rs",
+        "crates/blaze-engine/src/pages_sim.rs",
+        "crates/blaze-engine/src/project.rs",
+        "crates/blaze-engine/src/readers.rs",
+        "crates/blaze-engine/src/ready.rs",
+        "crates/blaze-engine/src/ready_sim.rs",
+        "crates/blaze-engine/src/shell.rs",
+        "crates/blaze-engine/src/shell_sim.rs",
+        "crates/blaze-engine/src/sim.rs",
+        "crates/blaze-engine/src/task_table.rs"
+      ]
     }
   ],
   "open": [
@@ -355,6 +391,7 @@
     "notes": "Core sans-IO incremental execution engine over blaze-own and blaze-id; intra-crate P0/P1 invariants hardened in #3890 (H17), canonical Kind::wire_byte + fallible try_encode_par landed in #3929 (H71), fallible ReaderIndexOverflow/try_* reader-index APIs + (blaze-drive, blaze-engine) seam hardening landed in #3958 (H94), panicking ReaderIndex/ReaderEdits wrappers retired in #4035 (H164), and deep cache-key/invalidation, concurrency, rollback, memory-retention, and Stage-0/wildcard sweep completed in H204. Remaining open items are the blaze-cli migration off pages::encode_par (crates/blaze-cli/src/engine_answer.rs:4691) and the v1 sim-kept.tapes refresh from #3885."
   },
   "conclusions": [
+    "H468 preserves the pages::encode_par signature. DeltaJournal::record_full_rollup takes a borrowed FoldedDelta and returns a typed error on stale confirmation. Live reader merges retain prior runs until commit and page admission performs additional validation. Static review only. No builds or tests ran.",
     "H436 found 0 numeric or pointer as casts in production and 0 in tests, removed 0. Static review of #4267 found lint issues and no compile or callsite type mismatch. No external DeltaRecord uses found. The CLI retains encode_par, encode_at_bits and encode_planted. Test-only extern crate std remains for real threads, Instant, shared job locking, OnceLock, catch_unwind and the ignored page benchmark report. Keep explicit derives for Rust 2024 until the edition change enables redundant_auto_derive. No builds, compiler checks or tests ran.",
     "H390 changes 37 public callable signatures including 2 ReaderIndex methods, plus 13 existing public types counted once each. Removed 111 map_err(|_| ...) sites and added 11 contextual conversions for a net reduction of 100. Handled 1 ignored scheduler Result. Replaced 0 macros and removed 0 allow attributes. External callers retain encode_par, encode_at_bits, encode_planted and after_with. Static review only.",
     "H347 found no production numeric or pointer casts. The source scan includes simulations. Public pages::encode_par remains unchanged. Runs::into_sorted copies a single sealed run into the public SVec. Static review only. No compilation or tests ran.",
@@ -372,6 +409,10 @@
     {
       "lane": "H436",
       "summary": "Replace TaskEdit and DeltaRecord dereferencing with explicit reads and migrate test oracles to alloc and core"
+    },
+    {
+      "lane": "H468",
+      "summary": "Reject inconsistent persisted answers and preserve task, reader and worker state on refusal"
     }
   ]
 }

@@ -703,8 +703,7 @@ impl<'b> StoredRow<'b> {
             let defines = list(&mut r, definitions, DEFINE_V8_COMPACT)?;
             let reads_byte_len = bep7::sat_usize(r.u32()?);
             let reads = r.take(reads_byte_len)?;
-            // Every LEB128 varint occupies at least one byte; reject declared reads that cannot
-            // fit in O(1) without turning lazy `try_row` lookups into O(reads) scans.
+            // Each LEB128 varint occupies at least one byte.
             if reads.len() < observations {
                 return Err(PagesError::Short {
                     page,
@@ -903,33 +902,24 @@ impl<'b> StoredRow<'b> {
     }
 
     pub fn to_owned<'a>(&self, alloc: SharedAlloc<'a>) -> Row<'a> {
-        let f = self.facts;
-        let reads = self.reads();
-        let mut by_cell = SVec::with_capacity_in(wire_reserve::<u32>(reads.len()), alloc);
-        let mut reads_vec = SVec::with_capacity_in(wire_reserve::<(CellId, ContentId)>(reads.len()), alloc);
-        for (at, read) in reads.enumerate() {
-            by_cell.push(u32::try_from(self.position(at)).unwrap_or(u32::MAX));
-            reads_vec.push(read);
-        }
-        let defs = self.defines();
-        let mut defines_vec = SVec::with_capacity_in(wire_reserve::<(Cell, ContentId)>(defs.len()), alloc);
-        for def in defs {
-            defines_vec.push(def);
-        }
-        Row {
-            key: f.key,
-            phase: f.phase,
-            file: f.file,
-            source: f.source,
-            out: f.out,
-            serial: f.serial,
-            findings: f.findings,
-            failed: f.failed,
-            inline: f.inline,
-            by_cell,
-            reads: reads_vec,
-            defines: defines_vec,
-        }
+        self.to_owned_with_blooms(None, alloc, |_, _| {})
+    }
+
+    pub(super) fn try_to_owned<'a>(
+        &self,
+        tasks: Option<&TaskTable<'_>>,
+        alloc: SharedAlloc<'a>,
+        page: u32,
+    ) -> Result<Row<'a>, PagesError> {
+        // The checked columns bound every push, including the compact read
+        // count. Acquire all three buffers before publishing any row.
+        let by_cell = SVec::try_with_capacity_in(self.reads_count, alloc)
+            .map_err(|why| PagesError::allocation(page, "row index", why))?;
+        let reads = SVec::try_with_capacity_in(self.reads_count, alloc)
+            .map_err(|why| PagesError::allocation(page, "row reads", why))?;
+        let defines = SVec::try_with_capacity_in(self.defines().len(), alloc)
+            .map_err(|why| PagesError::allocation(page, "row definitions", why))?;
+        Ok(self.fill_row(tasks, by_cell, reads, defines, |_, _| {}))
     }
 
     /// Materializes a compact generation-checked row into an owned [`Row`] using `tasks` (filling
@@ -945,22 +935,37 @@ impl<'b> StoredRow<'b> {
         &self,
         tasks: Option<&TaskTable<'_>>,
         alloc: SharedAlloc<'a>,
+        on_bloom: impl FnMut(CellId, ModBloom),
+    ) -> Row<'a> {
+        let count = if tasks.is_some() && self.global_delta { self.reads_count } else { self.reads().len() };
+        self.fill_row(
+            tasks,
+            SVec::with_capacity_in(wire_reserve::<u32>(count), alloc),
+            SVec::with_capacity_in(wire_reserve::<(CellId, ContentId)>(count), alloc),
+            SVec::with_capacity_in(wire_reserve::<(Cell, ContentId)>(self.defines().len()), alloc),
+            on_bloom,
+        )
+    }
+
+    fn fill_row<'a>(
+        &self,
+        tasks: Option<&TaskTable<'_>>,
+        mut by_cell: SVec<'a, u32>,
+        mut reads_vec: SVec<'a, (CellId, ContentId)>,
+        mut defines_vec: SVec<'a, (Cell, ContentId)>,
         mut on_bloom: impl FnMut(CellId, ModBloom),
     ) -> Row<'a> {
-        let Some(tasks) = tasks.filter(|_| self.global_delta) else {
-            // The validated wire positions already give the search order.
-            let row = self.to_owned(alloc);
-            for (read_idx, bloom) in self.bloom_runs() {
-                if let Some(&(cid, _)) = row.reads.get(usize::from(read_idx)) {
-                    on_bloom(cid, bloom);
-                }
-            }
-            return row;
-        };
         let f = self.facts;
-        let mut reads_vec = SVec::with_capacity_in(wire_reserve::<(CellId, ContentId)>(self.reads_len()), alloc);
-        for cid in self.gen_reads_with_tasks(tasks) {
-            reads_vec.push((cid, blaze_drive::key::ABSENT));
+        if let Some(table) = tasks.filter(|_| self.global_delta) {
+            for (at, cid) in (0u32..).zip(self.gen_reads_with_tasks(table)) {
+                by_cell.push(at);
+                reads_vec.push((cid, blaze_drive::key::ABSENT));
+            }
+        } else {
+            for (at, read) in self.reads().enumerate() {
+                by_cell.push(u32::try_from(self.position(at)).unwrap_or(u32::MAX));
+                reads_vec.push(read);
+            }
         }
         // `bloom_runs` indices refer to wire-order reads (sorted by `CellNo` in BEP9 delta mode),
         // so map them to `CellId` before restoring canonical `CellId` order.
@@ -969,15 +974,12 @@ impl<'b> StoredRow<'b> {
                 on_bloom(cid, bloom);
             }
         }
-        // BEP9 delta-varint encodes `ROWS.reads` in ascending `CellNo(u32)` order; across
-        // incremental commits append-only `CellNo` assignment does not match `CellId` order,
-        // so restore canonical `CellId` order before building `by_cell`.
-        reads_vec.sort_unstable_by_key(|&(cid, _)| cid);
-        // The checked wire count fits u32. The sorted reads are their own index.
-        let by_cell = SVec::from_iter_in((0u32..).zip(reads_vec.iter()).map(|(at, _)| at), alloc);
-        let defs = self.defines();
-        let mut defines_vec = SVec::with_capacity_in(wire_reserve::<(Cell, ContentId)>(defs.len()), alloc);
-        for def in defs {
+        // Compact CellNo order can differ from CellId order across commits.
+        // The sorted reads are their own index.
+        if self.global_delta {
+            reads_vec.sort_unstable_by_key(|&(cid, _)| cid);
+        }
+        for def in self.defines() {
             defines_vec.push(def);
         }
         Row {
@@ -1143,6 +1145,50 @@ fn check_cell_ref(
     }
 }
 
+/// Establish the ordering required for binary search once per page,
+/// independently of the observations a point digest lookup does not need.
+fn check_definitions(
+    r: &mut Rd<'_>,
+    dicts: PageDicts<'_>,
+    row_name_or_id: u32,
+    global_delta: bool,
+    definitions: usize,
+) -> Result<(), PagesError> {
+    let page = r.page;
+    let at = bep7::sat_u32(r.at);
+    let unsorted = || PagesError::Unsorted { page, section: "rows", at };
+    let n_ids = dicts.ids_count();
+    if global_delta {
+        let defines = list(r, definitions, DEFINE_V8_COMPACT)?;
+        let mut prev_cell: Option<&[u8]> = None;
+        for chunk in defines.chunks_exact(DEFINE_V8_COMPACT) {
+            let cell_slice = chunk.get(..CELL).unwrap_or(&[]);
+            let _dig_idx = check_idx(word(chunk.get(CELL..).unwrap_or(&[])), n_ids, page)?;
+            if prev_cell.map_or(false, |last| last >= cell_slice) {
+                return Err(unsorted());
+            }
+            prev_cell = Some(cell_slice);
+        }
+        return Ok(());
+    }
+    let n_cells = dicts.cells_count();
+    let defines = list(r, definitions, DEFINE_V7)?;
+    let mut prev_def: Option<(u32, Cell)> = None;
+    for chunk in defines.chunks_exact(DEFINE_V7) {
+        let cell_idx = check_idx(word(chunk), n_cells, page)?;
+        let _dig_idx = check_idx(word(chunk.get(IDX..).unwrap_or(&[])), n_ids, page)?;
+        let (definer_idx, cell) = dicts.cell_of_idx(cell_idx);
+        if definer_idx != row_name_or_id {
+            return Err(PagesError::Magic { page });
+        }
+        if prev_def.map_or(false, |(idx, selector)| idx >= cell_idx || selector >= cell) {
+            return Err(unsorted());
+        }
+        prev_def = Some((cell_idx, cell));
+    }
+    Ok(())
+}
+
 fn read_row_v7<'b>(
     r: &mut Rd<'b>,
     row_name_or_id: u32,
@@ -1155,7 +1201,6 @@ fn read_row_v7<'b>(
     let start_u32 = u32::try_from(start).unwrap_or(u32::MAX);
     let global_delta = (page_flags & PAGE_FLAG_GLOBAL_CELLS_DELTA) != 0;
     let gen_reads = (page_flags & PAGE_FLAG_GEN_READS) != 0;
-    let n_cells = dicts.cells_count();
     let n_ids = dicts.ids_count();
     let _key_idx = check_idx(r.u32()?, n_ids, page)?;
     let _phase = r.phase()?;
@@ -1187,17 +1232,8 @@ fn read_row_v7<'b>(
         at: start_u32,
     };
 
+    check_definitions(r, dicts, row_name_or_id, global_delta, definitions)?;
     if global_delta {
-        let defines = list(r, definitions, DEFINE_V8_COMPACT)?;
-        let mut prev_cell: Option<&[u8]> = None;
-        for chunk in defines.chunks_exact(DEFINE_V8_COMPACT) {
-            let cell_slice = chunk.get(..CELL).unwrap_or(&[]);
-            let _dig_idx = check_idx(word(chunk.get(CELL..).unwrap_or(&[])), n_ids, page)?;
-            if prev_cell.map_or(false, |last| last >= cell_slice) {
-                return Err(unsorted());
-            }
-            prev_cell = Some(cell_slice);
-        }
         let reads_byte_len = bep7::sat_usize(r.u32()?);
         let reads_start_at = r.at;
         let mut vbytes = r.take(reads_byte_len)?;
@@ -1235,25 +1271,10 @@ fn read_row_v7<'b>(
         return Ok(());
     }
 
-    let defines = list(r, definitions, DEFINE_V7)?;
     let read_stride = if gen_reads { READ_V7_GEN } else { READ_V7_FULL };
     let reads = list(r, observations, read_stride)?;
     let by_cell = list(r, if !gen_reads && (flags & INDEXED) != 0 { observations } else { 0 }, IDX)?;
     let bloom_runs = read_bloom_runs(r, flags, observations)?;
-
-    let mut prev_def: Option<(u32, Cell)> = None;
-    for chunk in defines.chunks_exact(DEFINE_V7) {
-        let cell_idx = check_idx(word(chunk), n_cells, page)?;
-        let _dig_idx = check_idx(word(chunk.get(IDX..).unwrap_or(&[])), n_ids, page)?;
-        let (definer_idx, cell) = dicts.cell_of_idx(cell_idx);
-        if definer_idx != row_name_or_id {
-            return Err(PagesError::Magic { page });
-        }
-        if prev_def.map_or(false, |(idx, selector)| idx >= cell_idx || selector >= cell) {
-            return Err(unsorted());
-        }
-        prev_def = Some((cell_idx, cell));
-    }
 
     let mut prev_read: Option<(u32, CellId)> = None;
     for at in 0..observations {
@@ -1426,6 +1447,15 @@ impl<'b> VerifiedPage<'b> {
         }
     }
 
+    fn restore_cell(&self, kept: &mut Kept<'_>, id: CellId, value: (ContentId, Gen)) -> Result<(), PagesError> {
+        if kept.answer.cells.contains_key(&id) {
+            return Err(PagesError::Total { page: self.page, field: "duplicate cell" });
+        }
+        let _old = kept.answer.cells.try_insert(id, value)
+            .map_err(|why| PagesError::allocation(self.page, "restored cell", why))?;
+        Ok(())
+    }
+
     pub(super) fn restore<'r>(
         &self,
         kept: &mut Kept<'r>,
@@ -1441,24 +1471,28 @@ impl<'b> VerifiedPage<'b> {
             // a narrow row hint behind after the filter was cleared.
             let owned = self.materialize_row(b, None, alloc)?;
             if owned.findings > 0 || owned.failed {
-                kept.answer.with_findings.insert(n);
+                let _ = kept.answer.with_findings.try_insert(n)
+                    .map_err(|refused| PagesError::allocation(page, "restored finding", refused.why))?;
             }
-            kept.answer.rows.insert(n, owned);
+            let _ = kept.answer.rows.try_insert(n, owned)
+                .map_err(|refused| PagesError::allocation(page, "restored row", refused.why))?;
         }
         for b in self.entries(CELLS) {
             let cid = cell_at(word(b))?;
             let value = self.cell_value(b).ok_or(PagesError::Total { page, field: "cell value" })?;
-            kept.answer.cells.insert(cid, value);
+            self.restore_cell(kept, cid, value)?;
         }
         for b in self.entries(OWED_CELLS) {
             let cid = cell_at(word(b))?;
             let moved = Gen(Rd { bytes: b, at: IDX, page }.u64()?);
-            kept.answer.owed_cells.insert(cid, moved);
+            let _ = kept.answer.owed_cells.try_insert(cid, moved)
+                .map_err(|refused| PagesError::allocation(page, "restored owed cell", refused.why))?;
         }
         for b in self.entries(OWED_TASKS) {
             let n = name_at(word(b))?;
             if let Some(plan) = self.decode_plan(b, n, None)? {
-                kept.answer.owed_tasks.insert(n, plan);
+                let _ = kept.answer.owed_tasks.try_insert(n, plan)
+                    .map_err(|refused| PagesError::allocation(page, "restored owed task", refused.why))?;
             }
         }
         for b in self.entries(FILES) {
@@ -1466,42 +1500,25 @@ impl<'b> VerifiedPage<'b> {
             let members = b.get(8..).unwrap_or(&[]);
             let mut names = SVec::new_in(alloc);
             for member in members.chunks_exact(FILE_MEMBER_V7) {
-                names.push(name_at(word(member))?);
+                names.try_push(name_at(word(member))?)
+                    .map_err(|refused| PagesError::allocation(page, "restored file member", refused.why))?;
             }
-            kept.answer.by_file.insert(f, names);
+            let _ = kept.answer.by_file.try_insert(f, names)
+                .map_err(|refused| PagesError::allocation(page, "restored file", refused.why))?;
         }
         for b in self.entries(CAUSES) {
             let n = name_at(word(b))?;
             let c = read_cause_v7(&mut Rd { bytes: b, at: IDX, page }, self.dicts, false, None)?;
-            kept.causes.insert(n, c);
+            let _ = kept.causes.try_insert(n, c)
+                .map_err(|refused| PagesError::allocation(page, "restored cause", refused.why))?;
         }
         for b in self.entries(RECORDS) {
             let idx = Rd { bytes: b, at: IDX, page }.u32()?;
             let digest = self.dicts.get_id(idx).ok_or(PagesError::Count { page, count: idx })?;
-            kept.records.insert(name_at(word(b))?, Key(digest));
+            let _ = kept.records.try_insert(name_at(word(b))?, Key(digest))
+                .map_err(|refused| PagesError::allocation(page, "restored record", refused.why))?;
         }
-        for b in self.entries(READERS) {
-            let id = cell_at(word(b))?;
-            let (ids, blooms) = Self::split_readers_entry(b, false);
-            match blooms {
-                Some(bs) => {
-                    for (raw_idx, bloom) in ids.iter().zip(bs.iter()) {
-                        let reader = name_at(raw_idx)?;
-                        with alloc = alloc.local() { reader_pairs.push((id, reader)) };
-                        if bloom != ModBloom::ALL {
-                            kept.answer.reader_blooms.insert((id, reader), bloom);
-                        }
-                    }
-                }
-                None => {
-                    for raw_idx in ids.iter() {
-                        let reader = name_at(raw_idx)?;
-                        with alloc = alloc.local() { reader_pairs.push((id, reader)) };
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.restore_readers(kept, reader_pairs, None, alloc)
     }
 
     /// Restores a compact `BEP9` page into `kept` and `reader_pairs` using `tasks`.
@@ -1519,26 +1536,30 @@ impl<'b> VerifiedPage<'b> {
             // Restore current filters from READERS as in the self-contained form.
             let owned = self.materialize_row(b, Some(tasks), alloc)?;
             if owned.findings > 0 || owned.failed {
-                kept.answer.with_findings.insert(n);
+                let _ = kept.answer.with_findings.try_insert(n)
+                    .map_err(|refused| PagesError::allocation(page, "restored finding", refused.why))?;
             }
-            kept.answer.rows.insert(n, owned);
+            let _ = kept.answer.rows.try_insert(n, owned)
+                .map_err(|refused| PagesError::allocation(page, "restored row", refused.why))?;
         }
         for b in self.entries(CELLS) {
             // Untouched pages may retain a retired slot. Restoring its raw name
             // would attach its digest and generation to a re-interned task.
             let Some(cid) = tasks.cell_id_of(CellNo(word(b))) else { continue };
             let value = self.cell_value(b).ok_or(PagesError::Total { page, field: "cell value" })?;
-            kept.answer.cells.insert(cid, value);
+            self.restore_cell(kept, cid, value)?;
         }
         for b in self.entries(OWED_CELLS) {
             let Some(cid) = tasks.cell_id_of(CellNo(word(b))) else { continue };
             let moved = Gen(Rd { bytes: b, at: IDX, page }.u64()?);
-            kept.answer.owed_cells.insert(cid, moved);
+            let _ = kept.answer.owed_cells.try_insert(cid, moved)
+                .map_err(|refused| PagesError::allocation(page, "restored owed cell", refused.why))?;
         }
         for b in self.entries(OWED_TASKS) {
             let Some(n) = tasks.name_of(TaskId(word(b))) else { continue };
             if let Some(plan) = self.decode_plan(b, n, Some(tasks))? {
-                kept.answer.owed_tasks.insert(n, plan);
+                let _ = kept.answer.owed_tasks.try_insert(n, plan)
+                    .map_err(|refused| PagesError::allocation(page, "restored owed task", refused.why))?;
             }
         }
         for b in self.entries(FILES) {
@@ -1547,98 +1568,85 @@ impl<'b> VerifiedPage<'b> {
             let mut names = SVec::new_in(alloc);
             for m in members.chunks_exact(FILE_MEMBER_V7) {
                 if let Some(mn) = tasks.name_of(TaskId(word(m))) {
-                    names.push(mn);
+                    names.try_push(mn)
+                        .map_err(|refused| PagesError::allocation(page, "restored file member", refused.why))?;
                 }
             }
             names.sort_unstable();
-            kept.answer.by_file.insert(f, names);
+            let _ = kept.answer.by_file.try_insert(f, names)
+                .map_err(|refused| PagesError::allocation(page, "restored file", refused.why))?;
         }
         for b in self.entries(CAUSES) {
             let Some(n) = tasks.name_of(TaskId(word(b))) else { continue };
             let c = read_cause_v7(&mut Rd { bytes: b, at: IDX, page }, self.dicts, global_delta, Some(tasks))?;
-            kept.causes.insert(n, c);
+            let _ = kept.causes.try_insert(n, c)
+                .map_err(|refused| PagesError::allocation(page, "restored cause", refused.why))?;
         }
         for b in self.entries(RECORDS) {
             if let Some(n) = tasks.name_of(TaskId(word(b))) {
                 let idx = Rd { bytes: b, at: IDX, page }.u32()?;
                 let digest = self.dicts.get_id(idx).ok_or(PagesError::Count { page, count: idx })?;
-                kept.records.insert(n, Key(digest));
+                let _ = kept.records.try_insert(n, Key(digest))
+                    .map_err(|refused| PagesError::allocation(page, "restored record", refused.why))?;
             }
         }
-        for b in self.entries(READERS) {
-            let Some(id) = tasks.cell_id_of(CellNo(word(b))) else { continue };
-            let (ids, blooms) = Self::split_readers_entry(b, global_delta);
-            match blooms {
-                Some(bs) => {
-                    for (raw_tid, bloom) in ids.iter().zip(bs.iter()) {
-                        if let Some(reader) = tasks.name_of(TaskId(raw_tid)) {
-                            with alloc = alloc.local() { reader_pairs.push((id, reader)) };
-                            if bloom != ModBloom::ALL {
-                                kept.answer.reader_blooms.insert((id, reader), bloom);
-                            }
-                        }
-                    }
-                }
-                None => {
-                    for raw_tid in ids.iter() {
-                        if let Some(reader) = tasks.name_of(TaskId(raw_tid)) {
-                            with alloc = alloc.local() { reader_pairs.push((id, reader)) };
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.restore_readers(kept, reader_pairs, Some(tasks), alloc)
     }
 
-    /// Checks the head and, for self-contained pages, references consumed by the
-    /// name and record iterators. A bad reader must not truncate a traversal or shift the parallel
-    /// Bloom column. Compact pages resolve live names through the external task table.
-    pub fn open(sealed: Sealed<'b>, page: u32, bits: u8) -> Result<Self, PagesError> {
-        let view = Self::open_head(sealed, page, bits)?;
-        if !view.is_compact() {
-            for section in [ROWS, RECORDS, FILES, READERS] {
-                let from = *view.first.get(section).ok_or(PagesError::Magic { page })?;
-                let to = *view.first.get(section + 1).ok_or(PagesError::Magic { page })?;
-                for j in from..to {
-                    let mut r = Rd { bytes: view.try_entry(j)?, at: 0, page };
-                    let owner = r.u32()?;
-                    if section == READERS {
-                        check_cell_ref(owner, view.dicts, false, None, page)?;
-                    } else {
-                        check_name_or_task(owner, view.dicts, None, page)?;
-                    }
-                    if section == ROWS {
-                        // Only the key is needed here. Decode the row on lookup.
-                        continue;
-                    }
-                    if section == RECORDS {
-                        check_idx(r.u32()?, view.dicts.ids_count(), page)?;
-                        if r.at != r.bytes.len() {
-                            return Err(PagesError::Trailing { page, at: bep7::sat_u32(r.at) });
-                        }
-                        continue;
-                    }
-                    let count = bep7::sat_usize(r.u32()?);
-                    let stride = if section == FILES {
-                        FILE_MEMBER_V7
-                    } else {
-                        r.take(READER_HEAD_V7 - 2 * IDX)?;
-                        IDX
-                    };
-                    for member in list(&mut r, count, stride)?.chunks_exact(stride) {
-                        check_name_or_task(word(member), view.dicts, None, page)?;
-                        if section == FILES && member.get(IDX) == Some(&1) {
-                            check_idx(word(member.get(5..).unwrap_or(&[])), view.dicts.ids_count(), page)?;
-                            check_idx(word(member.get(12..).unwrap_or(&[])), view.dicts.ids_count(), page)?;
-                        }
-                    }
-                    if section == FILES && r.at != r.bytes.len() {
-                        return Err(PagesError::Trailing { page, at: bep7::sat_u32(r.at) });
+    fn restore_readers<'r>(
+        &self,
+        kept: &mut Kept<'r>,
+        pairs: &mut CapVec<(CellId, Name)>,
+        tasks: Option<&TaskTable<'_>>,
+        alloc: SharedAlloc<'r>,
+    ) -> Result<(), PagesError> {
+        let page = self.page;
+        let before = pairs.len();
+        let result = self.entries(READERS).try_for_each(|entry| {
+            let raw = word(entry);
+            let id = match tasks {
+                Some(table) => {
+                    let Some(id) = table.cell_id_of(CellNo(raw)) else { return Ok(()) };
+                    id
+                }
+                None => self.dicts.cell_id(raw).ok_or(PagesError::Count { page, count: raw })?,
+            };
+            let (ids, mut blooms) = Self::split_readers_entry(entry, self.is_global_delta());
+            for raw in ids {
+                // Retired slots still occupy a position in the Bloom column.
+                let bloom = blooms.as_mut().and_then(|column| column.next()).filter(|b| *b != ModBloom::ALL);
+                let reader = match tasks {
+                    Some(table) => table.name_of(TaskId(raw)),
+                    None => Some(self.dicts.name(raw).ok_or(PagesError::Count { page, count: raw })?),
+                };
+                if let Some(name) = reader {
+                    let pair = (id, name);
+                    with alloc = alloc.local() { pairs.try_push(pair) }
+                        .map_err(|refused| PagesError::allocation(page, "reader pair", refused.why))?;
+                    if let Some(filter) = bloom {
+                        let _old = kept.answer.reader_blooms.try_insert(pair, filter)
+                            .map_err(|refused| PagesError::allocation(page, "reader bloom", refused.why))?;
                     }
                 }
             }
+            Ok(())
+        });
+        if result.is_err() {
+            // Whole-page validation places each cell on exactly one reader page.
+            for pair in pairs.iter().skip(before) {
+                let _old = kept.answer.reader_blooms.remove(pair);
+            }
+            pairs.truncate(before);
         }
+        result
+    }
+
+    /// Validate searchable dictionaries, entry boundaries and columns used
+    /// by infallible iterators. Resolve compact references with the task table
+    /// and decode individual rows, owed plans and causes at lookup.
+    pub fn open(sealed: Sealed<'b>, page: u32, bits: u8) -> Result<Self, PagesError> {
+        let view = Self::open_head(sealed, page, bits)?;
+        view.validate_entries(bits, None, false)?;
         Ok(view)
     }
 
@@ -1733,11 +1741,53 @@ impl<'b> VerifiedPage<'b> {
         tasks: Option<&TaskTable<'_>>,
     ) -> Result<Self, PagesError> {
         let view = Self::open_head(sealed, page, bits)?;
-        let is_task_table = view.is_compact();
-        let global_delta = view.is_global_delta();
-        if is_task_table != tasks.is_some() {
+        view.validate_whole(page, bits, tasks)?;
+        Ok(view)
+    }
+
+    pub(super) fn validate_for_merge(
+        &self,
+        page: u32,
+        bits: u8,
+        tasks: Option<&TaskTable<'_>>,
+        serial: Gen,
+    ) -> Result<(), PagesError> {
+        self.validate_whole(page, bits, tasks)?;
+        self.validate_serial(serial)
+    }
+
+    fn validate_whole(
+        &self,
+        page: u32,
+        bits: u8,
+        tasks: Option<&TaskTable<'_>>,
+    ) -> Result<(), PagesError> {
+        if self.page != page || self.bytes.get(PAGE_MAGIC.len()) != Some(&bits) || self.is_compact() != tasks.is_some() {
             return Err(PagesError::Magic { page });
         }
+        self.validate_entries(bits, tasks, true)
+    }
+
+    /// A page may predate its root, but it cannot contain a future event.
+    pub(super) fn validate_serial(&self, root: Gen) -> Result<(), PagesError> {
+        let cell_digest = if self.is_compact() { CELL_PREFIX_LEN } else { IDX };
+        for (section, at) in [(ROWS, 5 * IDX + 3), (CELLS, IDX + cell_digest), (OWED_CELLS, IDX), (CAUSES, IDX)] {
+            for bytes in self.entries(section) {
+                let mut r = Rd { bytes, at, page: self.page };
+                if Gen(r.u64()?) > root {
+                    return Err(PagesError::Total { page: self.page, field: "future generation" });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_entries(&self, bits: u8, tasks: Option<&TaskTable<'_>>, whole: bool) -> Result<(), PagesError> {
+        let view = self;
+        let page = self.page;
+        let is_task_table = view.is_compact();
+        let global_delta = view.is_global_delta();
+        let external = is_task_table && tasks.is_none();
         let bytes = view.bytes;
         let dicts = view.dicts;
         let page_flags = view.page_flags;
@@ -1824,30 +1874,50 @@ impl<'b> VerifiedPage<'b> {
                     });
                 }
                 let key_idx = r.u32()?;
-                let (expected_page, reported) = if is_cell_key {
-                    let cid = check_cell_ref(key_idx, dicts, global_delta, eff_tasks, page)?;
-                    let expected = if section == READERS {
-                        readers_page_of(&cid, bits)
-                    } else {
-                        content_page_of(cid.of, bits)
-                    };
-                    (expected, cid.of)
+                if external {
+                    if (section == READERS) != (page >= (1u32 << (bits - 1))) {
+                        return Err(PagesError::Magic { page });
+                    }
                 } else {
-                    let n = check_name_or_task(key_idx, dicts, eff_tasks, page)?;
-                    (content_page_of(n, bits), n)
-                };
-                if expected_page != page {
-                    return Err(PagesError::Misplaced {
-                        page,
-                        section: section_name,
-                        name: reported,
-                    });
+                    let (expected_page, reported) = if is_cell_key {
+                        let cid = check_cell_ref(key_idx, dicts, global_delta, eff_tasks, page)?;
+                        let expected = if section == READERS {
+                            readers_page_of(&cid, bits)
+                        } else {
+                            content_page_of(cid.of, bits)
+                        };
+                        (expected, cid.of)
+                    } else {
+                        let n = check_name_or_task(key_idx, dicts, eff_tasks, page)?;
+                        (content_page_of(n, bits), n)
+                    };
+                    if expected_page != page {
+                        return Err(PagesError::Misplaced {
+                            page,
+                            section: section_name,
+                            name: reported,
+                        });
+                    }
                 }
                 if prev_key.map_or(false, |last| last >= key_idx) {
                     return Err(unsorted(start));
                 }
                 prev_key = Some(key_idx);
                 match section {
+                    ROWS | OWED_TASKS | CAUSES if !whole => {
+                        let end = view.try_start(j + 1)?;
+                        if end < r.at || end > bytes.len() {
+                            return Err(PagesError::Starts { page, entry: bep7::sat_u32(j) });
+                        }
+                        // Short fixed fields are diagnosed by the selected lookup.
+                        if section == ROWS && end - start >= ROW_FIXED_V7 {
+                            let mut fields = Rd { bytes: view.try_entry(j)?, at: ROW_FIXED_V7 - 8, page };
+                            let definitions = bep7::sat_usize(fields.u32()?);
+                            let _observations = fields.u32()?;
+                            check_definitions(&mut fields, dicts, key_idx, global_delta, definitions)?;
+                        }
+                        r.at = end;
+                    }
                     ROWS => read_row_v7(&mut r, key_idx, dicts, page_flags, eff_tasks, start)?,
                     CELLS => {
                         if cell_prefix16 {
@@ -1878,7 +1948,9 @@ impl<'b> VerifiedPage<'b> {
                         for _ in 0..count {
                             let at = r.at;
                             let m_idx = r.u32()?;
-                            let _ = check_name_or_task(m_idx, dicts, eff_tasks, page)?;
+                            if !external {
+                                check_name_or_task(m_idx, dicts, eff_tasks, page)?;
+                            }
                             if prev_member.map_or(false, |last| last >= m_idx) {
                                 return Err(unsorted(at));
                             }
@@ -1917,6 +1989,9 @@ impl<'b> VerifiedPage<'b> {
                     }
                     READERS => {
                         let count = bep7::sat_usize(r.u32()?);
+                        if count == 0 {
+                            return Err(PagesError::Count { page, count: 0 });
+                        }
                         let rflags = r.u8()?;
                         if rflags & !(READER_FLAG_BLOOMS | READER_FLAG_SPARSE_BLOOMS) != 0
                             || (rflags & (READER_FLAG_BLOOMS | READER_FLAG_SPARSE_BLOOMS))
@@ -1949,7 +2024,9 @@ impl<'b> VerifiedPage<'b> {
                                         .and_then(|v| v.checked_add(delta))
                                         .ok_or_else(|| unsorted(vstart))?,
                                 };
-                                let _ = check_name_or_task(reader_id, dicts, eff_tasks, page)?;
+                                if !external {
+                                    check_name_or_task(reader_id, dicts, eff_tasks, page)?;
+                                }
                                 prev_reader = Some(reader_id);
                             }
                             if !vbytes.is_empty() {
@@ -2004,7 +2081,7 @@ impl<'b> VerifiedPage<'b> {
                 at: u32::try_from(r.at).unwrap_or(u32::MAX),
             });
         }
-        Ok(view)
+        Ok(())
     }
 
     pub(super) fn entries(&self, section: usize) -> impl Iterator<Item = &'b [u8]> + '_ {
@@ -2099,7 +2176,7 @@ impl<'b> VerifiedPage<'b> {
     }
 
     /// Decode the selected entry on demand. Validate references before exposing
-    /// exact-size definition and read iterators. Compact reads stay lazy.
+    /// iterators. A malformed compact delta must not shorten the read set.
     pub fn try_row(
         &self,
         wanted: Name,
@@ -2108,15 +2185,9 @@ impl<'b> VerifiedPage<'b> {
         let t = self.lookup_tasks(tasks)?;
         let Some(b) = self.try_find_name_with_tasks(ROWS, wanted, t)? else { return Ok(None) };
         let row = StoredRow::from_checked_v7(b, self.dicts, self.page_flags, t, self.page)?;
-        if row.global_delta {
-            for chunk in row.defines.chunks_exact(DEFINE_V8_COMPACT) {
-                check_idx(word(chunk.get(CELL..).unwrap_or(&[])), self.dicts.ids_count(), self.page)?;
-            }
-        } else {
-            let mut r = Rd { bytes: b, at: 0, page: self.page };
-            let owner = r.u32()?;
-            read_row_v7(&mut r, owner, self.dicts, self.page_flags, t, 0)?;
-        }
+        let mut r = Rd { bytes: b, at: 0, page: self.page };
+        let owner = r.u32()?;
+        read_row_v7(&mut r, owner, self.dicts, self.page_flags, t, 0)?;
         Ok(Some(row))
     }
 
@@ -2145,10 +2216,7 @@ impl<'b> VerifiedPage<'b> {
         alloc: SharedAlloc<'a>,
     ) -> Result<Row<'a>, PagesError> {
         let stored = StoredRow::from_checked_v7(b, self.dicts, self.page_flags, tasks, self.page)?;
-        let row = match tasks {
-            Some(table) => stored.to_owned_with_tasks(table, alloc),
-            None => stored.to_owned(alloc),
-        };
+        let row = stored.try_to_owned(tasks, alloc, self.page)?;
         if stored.global_delta && row.reads.iter().zip(row.reads.iter().skip(1)).any(|(a, b)| a.0 == b.0) {
             return Err(PagesError::Total { page: self.page, field: "duplicate compact read" });
         }
@@ -2174,26 +2242,30 @@ impl<'b> VerifiedPage<'b> {
         self.find_name_with_tasks(ROWS, wanted, t).is_some()
     }
 
-    /// Looks up a single defined cell digest on `wanted`'s row without decoding `row_facts_v7`.
+    /// Look up a definition after validating the fixed fields and column bounds.
+    pub(crate) fn try_row_define_of_with_tasks(
+        &self,
+        wanted: Name,
+        target_cell: Cell,
+        tasks: Option<&TaskTable<'_>>,
+    ) -> Result<Option<(ContentId, Gen)>, PagesError> {
+        let tasks = self.lookup_tasks(tasks)?;
+        let Some(b) = self.try_find_name_with_tasks(ROWS, wanted, tasks)? else { return Ok(None) };
+        let row = StoredRow::from_checked_v7(b, self.dicts, self.page_flags, tasks, self.page)?;
+        Ok(row.define_of(target_cell).map(|digest| (digest, row.facts.serial)))
+    }
+
+    /// Look up a single defined cell digest on `wanted`'s row.
     pub fn row_define_of_with_tasks(
         &self,
         wanted: Name,
         target_cell: Cell,
         tasks: Option<&TaskTable<'_>>,
     ) -> Option<ContentId> {
-        let t = if self.is_compact() { tasks } else { None };
-        let b = self.find_name_with_tasks(ROWS, wanted, t)?;
-        let global_delta = self.is_global_delta();
-        let definitions = bep7::sat_usize(word(b.get(ROW_FIXED_V7 - 8..)?));
-        let tail = b.get(ROW_FIXED_V7..)?;
-        let stride = if global_delta { DEFINE_V8_COMPACT } else { DEFINE_V7 };
-        let defines = tail.get(..definitions.checked_mul(stride)?)?;
-        search_defines_v7(defines, self.dicts, global_delta, target_cell)
+        self.try_row_define_of_with_tasks(wanted, target_cell, tasks).unwrap_or(None).map(|pair| pair.0)
     }
 
-    /// Searches a generation-checked row's `reads` for `target` and returns its `serial`, match
-    /// position, and comparisons without decoding `row_facts_v7`. Returns `None` if `wanted` has
-    /// no row on this page or if this page does not use `PAGE_FLAG_GEN_READS`.
+    /// Search a generation-checked row and return its serial, match position and comparisons.
     pub fn row_read_of_gen_with_tasks(
         &self,
         wanted: Name,
@@ -2203,24 +2275,10 @@ impl<'b> VerifiedPage<'b> {
         if !self.is_gen_reads() {
             return None;
         }
-        let t = if self.is_compact() { tasks } else { None };
-        let b = self.find_name_with_tasks(ROWS, wanted, t)?;
-        let row_serial = serial(b.get(23..)?)?;
-        let global_delta = self.is_global_delta();
-        let definitions = bep7::sat_usize(word(b.get(ROW_FIXED_V7 - 8..)?));
-        let observations = bep7::sat_usize(word(b.get(ROW_FIXED_V7 - 4..)?));
-        let tail = b.get(ROW_FIXED_V7..)?;
-        let reads = if global_delta {
-            let after_defs = tail.get(definitions.checked_mul(DEFINE_V8_COMPACT)?..)?;
-            let reads_byte_len = bep7::sat_usize(word(after_defs));
-            if reads_byte_len < observations { return None; }
-            after_defs.get(IDX..)?.get(..reads_byte_len)?
-        } else {
-            let after_defs = tail.get(definitions.checked_mul(DEFINE_V7)?..)?;
-            after_defs.get(..observations.checked_mul(READ_V7_GEN)?)?
-        };
-        let (pos, compared) = search_reads_gen_v7(reads, observations, self.dicts, global_delta, target, tasks);
-        Some((row_serial, pos, compared))
+        let tasks = tasks?;
+        let row = self.row_with_tasks(wanted, tasks)?;
+        let (pos, compared) = row.read_of_gen(target, tasks);
+        Some((row.facts.serial, pos, compared))
     }
 
     pub fn cell(&self, wanted: &CellId) -> Option<(ContentId, Gen)> {
@@ -2296,15 +2354,23 @@ impl<'b> VerifiedPage<'b> {
 
     /// Why `wanted` last reran, `None` when the page holds no cause for it.
     pub fn cause(&self, wanted: Name) -> Result<Option<(Gen, Cause)>, PagesError> {
-        let Some(b) = self.try_find_name_with_tasks(CAUSES, wanted, None)? else { return Ok(None) };
-        read_cause_v7(&mut Rd { bytes: b, at: IDX, page: self.page }, self.dicts, false, None).map(Some)
+        self.try_cause(wanted, None)
     }
 
     /// Looks up `wanted`'s cause on either a compact `TaskTable` or self-contained `BEP9` page.
     pub fn cause_with_tasks(&self, wanted: Name, tasks: &TaskTable<'_>) -> Result<Option<(Gen, Cause)>, PagesError> {
-        let t = self.lookup_tasks(Some(tasks))?;
+        self.try_cause(wanted, Some(tasks))
+    }
+
+    fn try_cause(&self, wanted: Name, tasks: Option<&TaskTable<'_>>) -> Result<Option<(Gen, Cause)>, PagesError> {
+        let t = self.lookup_tasks(tasks)?;
         let Some(b) = self.try_find_name_with_tasks(CAUSES, wanted, t)? else { return Ok(None) };
-        read_cause_v7(&mut Rd { bytes: b, at: IDX, page: self.page }, self.dicts, self.is_global_delta(), t).map(Some)
+        let mut r = Rd { bytes: b, at: IDX, page: self.page };
+        let cause = read_cause_v7(&mut r, self.dicts, self.is_global_delta(), t)?;
+        if r.at != b.len() {
+            return Err(PagesError::Trailing { page: self.page, at: bep7::sat_u32(r.at) });
+        }
+        Ok(Some(cause))
     }
 
     pub(crate) fn try_record(
@@ -2451,9 +2517,8 @@ impl<'b> VerifiedPage<'b> {
         }
     }
 
-    /// Zero-alloc Bloom-filtered forward wake directly over this `BEP9` `READERS` page's SoA
-    /// columns: pushes every live reader `Name` for which `delta.mask.is_none() || (bloom & mask) != 0`
-    /// onto `out`.
+    /// Append matching live readers, including every unfiltered reader even
+    /// when the change mask is empty. Restore the output length on refusal.
     pub fn wake_with_mask(
         &self,
         delta: CellDelta,
@@ -2471,20 +2536,15 @@ impl<'b> VerifiedPage<'b> {
                 self.dicts.name(raw)
             }
         };
-        match (delta.mask, blooms_opt) {
-            (Some(mask), Some(blooms)) => {
-                for (raw_id, bloom) in ids.iter().zip(blooms.iter()) {
-                    if bloom.intersects(mask) {
-                        if let Some(name) = resolve(raw_id) {
-                            out.try_push(name).map_err(|refused| refused.why)?;
-                        }
-                    }
-                }
-            }
-            (None, Some(_)) | (None, None) | (Some(_), None) => {
-                for raw_id in ids.iter() {
-                    if let Some(name) = resolve(raw_id) {
-                        out.try_push(name).map_err(|refused| refused.why)?;
+        let before = out.len();
+        let mut blooms = blooms_opt;
+        for raw_id in ids {
+            let filter = blooms.as_mut().and_then(|column| column.next()).filter(|b| *b != ModBloom::ALL);
+            if delta.wakes_bloom(filter) {
+                if let Some(name) = resolve(raw_id) {
+                    if let Err(refused) = out.try_push(name) {
+                        out.truncate(before);
+                        return Err(refused.why);
                     }
                 }
             }
@@ -2545,7 +2605,7 @@ impl<'b> VerifiedPage<'b> {
             return false;
         }
         let t = if self.is_compact() { tasks } else { None };
-        !self.file_members_with_tasks(wanted, t).is_empty()
+        self.find_name_with_tasks(FILES, wanted, t).is_some()
     }
 
     /// All live members of `wanted`'s stored file plan with each standing member's certified key
@@ -2600,6 +2660,27 @@ impl<'b> VerifiedPage<'b> {
         self.find_name(FILES, wanted).and_then(|b| b.get(8..)).unwrap_or(&[])
     }
 
+    pub(crate) fn try_file_members(
+        &self,
+        wanted: Name,
+        tasks: Option<&TaskTable<'_>>,
+    ) -> Result<Option<&'b [u8]>, PagesError> {
+        let tasks = self.lookup_tasks(tasks)?;
+        let Some(entry) = self.try_find_name_with_tasks(FILES, wanted, tasks)? else { return Ok(None) };
+        let mut r = Rd { bytes: entry, at: IDX, page: self.page };
+        let count = r.count(FILE_MEMBER_V7)?;
+        let members = list(&mut r, count, FILE_MEMBER_V7)?;
+        if r.at != entry.len() {
+            return Err(PagesError::Trailing { page: self.page, at: bep7::sat_u32(r.at) });
+        }
+        if let Some(table) = tasks {
+            for member in members.chunks_exact(FILE_MEMBER_V7) {
+                check_name_or_task(word(member), self.dicts, Some(table), self.page)?;
+            }
+        }
+        Ok(Some(members))
+    }
+
     pub(super) fn file_members_with_tasks(&self, wanted: Name, tasks: Option<&TaskTable<'_>>) -> &'b [u8] {
         self.find_name_with_tasks(FILES, wanted, tasks).and_then(|b| b.get(8..)).unwrap_or(&[])
     }
@@ -2633,17 +2714,23 @@ impl<'b> VerifiedPage<'b> {
 
     /// Check whether `wanted`'s stored `BEP9` file members equal the freshly built flat staging
     /// slice `flat_members` (without allocating).
-    pub(super) fn file_members_match_flat(&self, wanted: Name, flat_members: &[u8]) -> bool {
-        let v7 = self.file_members(wanted);
+    pub(super) fn file_members_match_flat(&self, wanted: Name, flat_members: &[u8], tasks: Option<&TaskTable<'_>>) -> bool {
+        let v7 = self.file_members_with_tasks(wanted, tasks);
         let count = v7.len() / FILE_MEMBER_V7;
         if count != flat_members.len() / FILE_MEMBER {
             return false;
         }
-        for (vm, fm) in v7.chunks_exact(FILE_MEMBER_V7).zip(flat_members.chunks_exact(FILE_MEMBER)) {
+        for (stored, fm) in v7.chunks_exact(FILE_MEMBER_V7).zip(flat_members.chunks_exact(FILE_MEMBER)) {
             let Some(member) = name(fm) else { return false };
-            if self.dicts.name(word(vm)) != Some(member) {
-                return false;
-            }
+            // Compact pages sort by TaskId, while the digest sorts by Name.
+            let vm = match tasks {
+                Some(table) => {
+                    let Some(found) = self.member_v7(v7, member, Some(table)) else { return false };
+                    found
+                }
+                None if self.dicts.name(word(stored)) == Some(member) => stored,
+                None => return false,
+            };
             let standing = vm.get(4).copied().unwrap_or(0);
             if standing != fm.get(NAME).copied().unwrap_or(0) {
                 return false;
@@ -2693,6 +2780,147 @@ mod field_tests {
         page.restore_compact(&tasks, &mut kept, &mut pairs, alloc).expect("restore");
         assert_eq!(page.cell_prefix(&id, Some(&tasks)), None);
         assert!(kept.answer.cells.is_empty());
+    }
+
+    #[test]
+    fn restoring_a_cell_refuses_future_generations_duplicates_and_allocation_failure() {
+        let shared = blaze_own::testing::heap().shared();
+        let id = CellId { of: Name::new(Kind::Units, ContentId([1; ID])), cell: Cell([2; CELL]) };
+        let digest = ContentId([3; ID]);
+        let entry = bep7::EntrySource::CellVal { id, digest, moved: Gen(2) };
+        let mut sections: [&[bep7::EntrySource<'_, '_>]; SECTIONS] = [&[]; SECTIONS];
+        sections[CELLS] = core::slice::from_ref(&entry);
+        let (bytes, _) = with alloc = shared.local() {
+            bep7::encode_page_from_sources(1, 0, 0, None, sections, shared).expect("cell page")
+        };
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).expect("valid");
+        assert!(matches!(page.validate_for_merge(0, 1, None, Gen(1)), Err(PagesError::Total { field: "future generation", .. })));
+        page.validate_for_merge(0, 1, None, Gen(2)).expect("current");
+        let fail = blaze_own::testing::FailAt::never(shared);
+        let erased = blaze_own::Erased::new(&fail);
+        let arena = erased.shared();
+        let mut kept = Kept::new_in(arena);
+        let mut pairs = guarded_column(0, arena.local());
+        fail.fail_at(fail.seen());
+        assert!(matches!(page.restore(&mut kept, &mut pairs, arena), Err(PagesError::Refused { .. })));
+        assert!(kept.answer.cells.is_empty());
+        page.restore(&mut kept, &mut pairs, arena).expect("retry");
+        assert!(matches!(page.restore(&mut kept, &mut pairs, arena), Err(PagesError::Total { field: "duplicate cell", .. })));
+        assert_eq!(kept.answer.cells.get(&id), Some(&(digest, Gen(2))));
+    }
+
+    #[test]
+    fn lazy_cause_lookup_rejects_trailing_bytes() {
+        let shared = blaze_own::testing::heap().shared();
+        let name = Name::new(Kind::Units, ContentId([1; ID]));
+        let entry = bep7::EntrySource::CauseVal { name, serial: Gen(1), cause: Cause::New };
+        let mut sections: [&[bep7::EntrySource<'_, '_>]; SECTIONS] = [&[]; SECTIONS];
+        sections[CAUSES] = core::slice::from_ref(&entry);
+        let (mut bytes, _) = with alloc = shared.local() {
+            bep7::encode_page_from_sources(1, 0, 0, None, sections, shared).expect("cause page")
+        };
+        bytes.push(7);
+        let len = u32::try_from(bytes.len()).expect("small page");
+        bytes[HEAD_V7 + IDX..HEAD_V7 + 2 * IDX].copy_from_slice(&len.to_le_bytes());
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).expect("valid head");
+        assert!(matches!(page.cause(name), Err(PagesError::Trailing { .. })));
+        assert!(matches!(page.validate_for_merge(0, 1, None, Gen(1)), Err(PagesError::Trailing { .. })));
+    }
+
+    #[test]
+    fn reader_admission_and_wake_preserve_filter_alignment_and_retry() {
+        let shared = blaze_own::testing::heap().shared();
+        let id = CellId { of: Name::new(Kind::Units, ContentId([1; ID])), cell: Cell([2; CELL]) };
+        let names = [Name::new(Kind::BodyCheck, ContentId([2; ID])), Name::new(Kind::BodyCheck, ContentId([3; ID]))];
+        let blooms = [ModBloom::ALL, ModBloom(4)];
+        let entry = bep7::EntrySource::ReadersNames { id, names: &names, blooms: Some(&blooms) };
+        let mut sections: [&[bep7::EntrySource<'_, '_>]; SECTIONS] = [&[]; SECTIONS];
+        sections[READERS] = core::slice::from_ref(&entry);
+        let (bytes, _) = with alloc = shared.local() {
+            bep7::encode_page_from_sources(1, 1, 0, None, sections, shared).expect("reader page")
+        };
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
+        let page = VerifiedPage::open(sealed, 1, 1).expect("valid");
+        let fail = blaze_own::testing::FailAt::never(shared);
+        let erased = blaze_own::Erased::new(&fail);
+        let cap = erased.handle();
+        let mut out = guarded_column(2, cap);
+        with alloc = cap {
+            page.wake_with_mask(CellDelta::masked(id, 0), None, &mut out).expect("unfiltered reader");
+            assert_eq!(out.as_slice(), &[names[0]]);
+            fail.fail_at(fail.seen());
+            assert!(page.wake_with_mask(CellDelta::all(id), None, &mut out).is_err());
+            assert_eq!(out.as_slice(), &[names[0]]);
+            page.wake_with_mask(CellDelta::all(id), None, &mut out).expect("retry");
+            assert_eq!(out.as_slice(), &[names[0], names[0], names[1]]);
+        }
+        let arena = erased.shared();
+        let mut kept = Kept::new_in(arena);
+        let mut pairs = guarded_column(0, arena.local());
+        fail.fail_at(fail.seen());
+        assert!(matches!(page.restore(&mut kept, &mut pairs, arena), Err(PagesError::Refused { .. })));
+        assert!(pairs.is_empty());
+        assert!(kept.answer.reader_blooms.is_empty());
+        let mut pairs = guarded_column(2, arena.local());
+        fail.fail_at(fail.seen());
+        assert!(matches!(page.restore(&mut kept, &mut pairs, arena), Err(PagesError::Refused { field: "reader bloom", .. })));
+        assert!(pairs.is_empty());
+        assert!(kept.answer.reader_blooms.is_empty());
+        page.restore(&mut kept, &mut pairs, arena).expect("retry reader page");
+        assert_eq!(pairs.as_slice(), &[(id, names[0]), (id, names[1])]);
+        assert_eq!(kept.answer.reader_blooms.get(&(id, names[1])), Some(&ModBloom(4)));
+        let start = page.start(0);
+        for (at, byte) in [(start + IDX, 0), (start + 8, 3), (start + 9, 1), (start + READER_HEAD_V7 + IDX, 1)] {
+            let mut bad = bytes.clone();
+            bad[at] = byte;
+            let sealed = Sealed::hashed(content_key(&bad), &bad).expect("sealed");
+            assert!(VerifiedPage::open(sealed, 1, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn compact_file_members_distinguish_invalid_absent_and_retired_slots() {
+        let shared = blaze_own::testing::heap().shared();
+        let file = Name::new(Kind::FileItems, ContentId([1; ID]));
+        let member = Name::new(Kind::BodyCheck, ContentId([2; ID]));
+        let mut tasks = TaskTable::new_in(shared);
+        let _file = tasks.intern(file).expect("file");
+        let _member = tasks.intern(member).expect("member");
+        let mut flat = SVec::new_in(shared);
+        put_name(&mut flat, file);
+        bep7::put_idx(&mut flat, 1);
+        put_name(&mut flat, member);
+        flat.resize(NAME + IDX + FILE_MEMBER, 0);
+        let entry = bep7::EntrySource::FileFlat(&flat);
+        let mut sections: [&[bep7::EntrySource<'_, '_>]; SECTIONS] = [&[]; SECTIONS];
+        sections[FILES] = core::slice::from_ref(&entry);
+        let (mut bytes, _) = with alloc = shared.local() {
+            bep7::encode_page_from_sources(1, 0, bep7::PAGE_FLAG_COMPACT, Some(&tasks), sections, shared).expect("file page")
+        };
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).expect("valid");
+        assert!(page.try_file_members(member, Some(&tasks)).expect("missing").is_none());
+        let _retired = tasks.tombstone(member).expect("retired");
+        assert!(page.try_file_members(file, Some(&tasks)).expect("historical").is_some());
+        let at = page.start(0) + 2 * IDX;
+        bytes[at..at + IDX].copy_from_slice(&u32::MAX.to_le_bytes());
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).expect("external table");
+        assert!(matches!(page.try_file_members(file, Some(&tasks)), Err(PagesError::Count { .. })));
+        bytes[at + IDX] = 2;
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
+        assert!(matches!(VerifiedPage::open(sealed, 0, 1), Err(PagesError::Tag { .. })));
+
+        // An explicit empty plan still belongs to this file.
+        bytes.truncate(at);
+        bytes[at - IDX..at].copy_from_slice(&0u32.to_le_bytes());
+        bytes[HEAD_V7 + IDX..HEAD_V7 + 2 * IDX].copy_from_slice(&u32::try_from(at).expect("small page").to_le_bytes());
+        let sealed = Sealed::hashed(content_key(&bytes), &bytes).expect("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).expect("empty plan");
+        assert!(page.has_file_with_tasks(file, Some(&tasks)));
+        assert_eq!(page.try_file_members(file, Some(&tasks)), Ok(Some(&[][..])));
     }
 
     #[test]
@@ -2879,6 +3107,47 @@ mod field_tests {
         let sealed = Sealed::hashed(content_key(&compact_missing_read), &compact_missing_read).expect("sealed");
         let page = VerifiedPage::open(sealed, 0, 1).expect("head valid");
         assert!(matches!(page.try_row(wanted, Some(&table)), Err(PagesError::Short { .. })));
+
+        // A byte count alone cannot prove a complete varint or a valid cell.
+        compact_missing_read.push(0x80);
+        compact_missing_read[compact_body + ROW_FIXED_V7] = 1;
+        let len = u32::try_from(compact_missing_read.len()).expect("small page");
+        compact_missing_read[HEAD_V7 + IDX..HEAD_V7 + 2 * IDX].copy_from_slice(&len.to_le_bytes());
+        for (byte, expected_short) in [(0x80, true), (0, false)] {
+            compact_missing_read[compact_body + compact_size] = byte;
+            let sealed = Sealed::hashed(content_key(&compact_missing_read), &compact_missing_read).expect("sealed");
+            let page = VerifiedPage::open(sealed, 0, 1).expect("head valid");
+            if expected_short {
+                assert!(matches!(page.try_row(wanted, Some(&table)), Err(PagesError::Short { .. })));
+            } else {
+                assert!(matches!(page.try_row(wanted, Some(&table)), Err(PagesError::Count { .. })));
+            }
+        }
+
+        // Definition lookup must never binary-search a duplicate key.
+        compact_missing_read.resize(compact_body + compact_size + 2 * DEFINE_V8_COMPACT, 0);
+        compact_missing_read[obs_off] = 0;
+        compact_missing_read[obs_off - IDX] = 2;
+        compact_missing_read[compact_body + ROW_FIXED_V7] = 0;
+        let len = u32::try_from(compact_missing_read.len()).expect("small page");
+        compact_missing_read[HEAD_V7 + IDX..HEAD_V7 + 2 * IDX].copy_from_slice(&len.to_le_bytes());
+        let sealed = Sealed::hashed(content_key(&compact_missing_read), &compact_missing_read).expect("sealed");
+        assert!(matches!(VerifiedPage::open(sealed, 0, 1), Err(PagesError::Unsorted { .. })));
+        compact_missing_read[compact_body + ROW_FIXED_V7 + DEFINE_V8_COMPACT] = 1;
+        let sealed = Sealed::hashed(content_key(&compact_missing_read), &compact_missing_read).expect("sealed");
+        let page = VerifiedPage::open(sealed, 0, 1).expect("unique definitions");
+        let fail = blaze_own::testing::FailAt::at(alloc, 0);
+        let erased = blaze_own::Erased::new(&fail);
+        assert!(matches!(
+            page.try_owned_row(wanted, Some(&table), erased.shared()),
+            Err(PagesError::Refused { field: "row definitions", .. }),
+        ));
+        let row = page.try_owned_row(wanted, Some(&table), erased.shared()).expect("retry").expect("row");
+        assert_eq!(row.defines.len(), 2);
+        assert_eq!(
+            page.try_row_define_of_with_tasks(wanted, Cell([0; CELL]), Some(&table)),
+            Ok(Some((ContentId([0; ID]), Gen(0)))),
+        );
 
         // 3. Both admission and lazy lookup reject a corrupt interior start.
         let body = bep7::body_start_v7(2, 2, 0, 1).expect("two entries");

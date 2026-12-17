@@ -621,6 +621,14 @@ enum IndexVec {
 }
 
 impl IndexVec {
+    fn try_column(len: usize, compact: bool) -> Result<Self, blaze_own::AllocFailure> using alloc: Alloc<'_> {
+        if compact {
+            Ok(Self::U32(CapVec::try_with_capacity(len)?))
+        } else {
+            Ok(Self::Usize(CapVec::try_with_capacity(len)?))
+        }
+    }
+
     fn release(&mut self, alloc: Alloc<'_>) {
         match self {
             Self::U32(v) => replace_linear(v, CapVec::new()).drop_with(alloc),
@@ -715,10 +723,19 @@ impl<'a> Readers<'a> {
         out
     }
 
+    fn compact_slots(cells: usize) -> bool {
+        u32::try_from(cells).map_or(false, |len| len < u32::MAX)
+    }
+
     /// At least half the slots stay empty. A CellId occupies more than four
     /// bytes, so even rounding twice the key count up to a power of two fits.
+    fn slot_count(cells: usize) -> Option<usize> {
+        if cells == 0 { return Some(0); }
+        cells.checked_mul(2).and_then(usize::checked_next_power_of_two)
+    }
+
     fn reindex(&mut self) {
-        let compact = u32::try_from(self.keys.len()).map_or(false, |len| len < u32::MAX);
+        let compact = Self::compact_slots(self.keys.len());
         if compact != matches!(&self.slots, IndexVec::U32(_)) {
             self.slots.release(self.alloc.local());
             self.slots = if compact {
@@ -739,7 +756,7 @@ impl<'a> Readers<'a> {
         if keys.is_empty() {
             return;
         }
-        let Some(size) = keys.len().checked_mul(2).and_then(usize::checked_next_power_of_two) else {
+        let Some(size) = Self::slot_count(keys.len()) else {
             return;
         };
         with alloc = alloc { slots.resize(size, empty) }
@@ -846,26 +863,32 @@ impl<'a> Readers<'a> {
         Self::from_sorted_pairs(&pairs, alloc)
     }
 
+    fn distinct_cells(pairs: &[(CellId, Name)]) -> usize {
+        pairs.iter().zip(pairs.iter().skip(1))
+            .filter(|(a, b)| a.0 != b.0).count().saturating_add(usize::from(!pairs.is_empty()))
+    }
+
     fn from_sorted_pairs(pairs: &[(CellId, Name)], alloc: SharedAlloc<'a>) -> Self {
-        let distinct_cells = pairs.iter().zip(pairs.iter().skip(1))
-            .filter(|(a, b)| a.0 != b.0).count().saturating_add(usize::from(!pairs.is_empty()));
-        let mut readers = Self::with_capacity(distinct_cells, pairs.len(), alloc);
-        with alloc = alloc.local() {
+        Self::with_capacity(Self::distinct_cells(pairs), pairs.len(), alloc).fill_sorted(pairs)
+    }
+
+    fn fill_sorted(mut self, pairs: &[(CellId, Name)]) -> Self {
+        with alloc = self.alloc.local() {
             for &(cell, reader) in pairs {
-                if readers.keys.last() != Some(&cell) {
-                    if !readers.keys.is_empty() {
-                        readers.ends.push_end(readers.items.len());
+                if self.keys.last() != Some(&cell) {
+                    if !self.keys.is_empty() {
+                        self.ends.push_end(self.items.len());
                     }
-                    readers.keys.push(cell);
+                    self.keys.push(cell);
                 }
-                readers.items.push(reader);
+                self.items.push(reader);
             }
-            if !readers.keys.is_empty() {
-                readers.ends.push_end(readers.items.len());
+            if !self.keys.is_empty() {
+                self.ends.push_end(self.items.len());
             }
         }
-        readers.reindex();
-        readers
+        self.reindex();
+        self
     }
 
     /// Rebuilds a canonical CSR reverse index from every row's reads in `rows`.
@@ -886,6 +909,31 @@ impl<'a> Readers<'a> {
         crate::readers::canonicalize_in_place(pairs);
         pairs.dedup();
         Self::from_sorted_pairs(pairs, alloc)
+    }
+
+    /// Restore from scratch pairs. Reserve all four columns under one owner
+    /// before filling, including the final widths of both index columns.
+    pub(crate) fn try_from_cap_pairs(
+        pairs: &mut CapVec<(CellId, Name)>,
+        alloc: SharedAlloc<'a>,
+    ) -> Result<Self, blaze_own::AllocFailure> {
+        crate::readers::canonicalize_in_place(pairs);
+        pairs.dedup();
+        let cells = Self::distinct_cells(pairs);
+        let slots = Self::slot_count(cells).ok_or(blaze_own::AllocFailure::CapacityOverflow {
+            what: "reader slots", len: cells, additional: cells,
+        })?;
+        let mut out = Self::new_in(alloc);
+        let cap = alloc.local();
+        with alloc = cap {
+            out.keys.try_reserve_exact(cells)?;
+            out.items.try_reserve_exact(pairs.len())?;
+            out.ends.release(cap);
+            out.ends = IndexVec::try_column(cells, u32::try_from(pairs.len()).is_ok())?;
+            out.slots.release(cap);
+            out.slots = IndexVec::try_column(slots, Self::compact_slots(cells))?;
+        }
+        Ok(out.fill_sorted(pairs))
     }
 
     /// Inserts a single `(cell, reader)` edge while preserving sorted CSR invariants.
@@ -1606,7 +1654,8 @@ impl<L: LastAnswer> View<'_, '_, L> {
             return None;
         }
         match self.overlay.first_moved(name, false) {
-            Ok((None, _)) => Some(row),
+            // Another worker may already have invalidated this view.
+            Ok((None, _)) => (!self.overlay.refused()).then_some(row),
             Ok((Some(_), _)) => None,
             Err(_) => {
                 self.overlay.refuse();
@@ -2403,8 +2452,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     }
 
     /// Whether `name`'s row is the last answer's and nothing this request can move it: it stands
-    /// in the last answer, is owed nothing, the scope does not run it, and, when an edited file
-    /// plans it today, today's plan keys it as the row is keyed and no read of the row moved.
+    /// in the last answer, is owed nothing, the scope does not run it, its key matches today's
+    /// plan and no read of the row moved, even for an unedited file.
     /// What the ready driver answers a read of a kind it registers no [`TaskKind`] for (ready.rs
     /// R1): such a row is never entered, so its cells are final as stored. A row with none of
     /// these (no row, owed, run by the scope, keyed otherwise today, or a read moved) is not: a
@@ -2422,15 +2471,11 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             return Ok(false);
         }
         let Some(row) = self.view.row(name)? else { return Ok(false) };
-        match self.planned.get(&name) {
-            Some(planned) => {
-                if self.scope.runs(planned) || row.key != self.tools.key(planned.name, &planned.source) {
-                    return Ok(false);
-                }
-                Ok(self.view.first_moved(name, false)?.0.is_none())
-            }
-            None => Ok(!self.scope.runs(&row.planned(name))),
+        let planned = self.planned.get(&name).copied().unwrap_or(row.planned(name));
+        if self.scope.runs(&planned) || row.key != self.tools.key(name, &planned.source) {
+            return Ok(false);
         }
+        Ok(self.view.first_moved(name, false)?.0.is_none())
     }
 
     /// [`Engine::stands_unrun`] for a name of a STOOD kind (kinds.rs `KindTable::stood`): also
@@ -2443,6 +2488,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// task the request would run: not final (R5 refuses its Need as `Unplanned`).
     pub fn stands_or_absent(&self, name: Name) -> Result<bool, EngineError> {
         if self.view.owed(name).is_none() && !self.planned.contains_key(&name) && self.view.row(name)?.is_none() {
+            self.view.check_last()?;
             return Ok(true);
         }
         self.stands_unrun(name)
@@ -2586,9 +2632,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             if one.file != by {
                 return Err(EngineError::GrownForeign { by, name: one.name });
             }
-            if self.planned.get(&one.name).is_some_and(|prior| self.scratch.body_members.contains_key(&prior.file)) {
-                return Err(EngineError::TwoValues { name: one.name });
-            }
+            self.validate_owner(one)?;
             if one.phase <= after {
                 return Err(EngineError::GrownLate { by, name: one.name, phase: one.phase, passed: after });
             }
@@ -2759,9 +2803,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             if one.file != file {
                 return Err(EngineError::FiledForeign { file, name: one.name });
             }
-            if self.planned.get(&one.name).is_some_and(|prior| self.scratch.body_members.contains_key(&prior.file)) {
-                return Err(EngineError::TwoValues { name: one.name });
-            }
+            self.validate_owner(one)?;
             let passed = if one.phase.stage < Stage::Heads { self.passed } else { self.file_passed.get(&file).copied() };
             if one.name != file {
                 if let Some(passed) = passed.filter(|&passed| one.phase <= passed) {
@@ -3382,6 +3424,25 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         };
         stage.entered = stage.entered.saturating_add(1);
         stage.identical = stage.identical.saturating_add(u32::from(identical));
+    }
+
+    // Unedited files retain their members without entries in self.planned.
+    // Retirement removes both the owed plan and the row. Inline rows alone
+    // have no file membership to conflict with a new plan.
+    fn validate_owner(&self, plan: &Planned) -> Result<(), EngineError> {
+        let name = plan.name;
+        let owner = match self.planned.get(&name).copied().or_else(|| self.view.owed(name)) {
+            Some(prior) => Some(prior.file),
+            None => {
+                let row = self.view.row(name)?;
+                self.view.check_last()?;
+                row.filter(|row| !row.inline).map(|row| row.file)
+            }
+        };
+        if owner.is_some_and(|file| file != plan.file) {
+            return Err(EngineError::TwoValues { name });
+        }
+        Ok(())
     }
 
     fn planned_of(&self, name: Name) -> Result<Option<Planned>, EngineError> {
@@ -4415,6 +4476,27 @@ mod readers_csr_tests {
             } else {
                 EngineError::OutOfTurn
             }));
+        }
+    }
+
+    #[test]
+    fn reader_restore_refuses_each_column_and_retries_from_scratch() {
+        let heap = crate::sim::alloc();
+        let a = (cell(1, 0), reader(3));
+        let b = (cell(2, 0), reader(4));
+        for at in 0..4 {
+            let fail = blaze_own::testing::FailAt::at(heap, at);
+            let erased = blaze_own::Erased::new(&fail);
+            let mut pairs = guarded_column(3, heap.local());
+            with alloc = heap.local() { pairs.extend_from_slice(&[b, a, b]) }
+            assert!(matches!(Readers::try_from_cap_pairs(&mut pairs, erased.shared()),
+                Err(blaze_own::AllocFailure::Refused { .. })));
+            let restored = Readers::try_from_cap_pairs(&mut pairs, erased.shared()).expect("retry after refusal");
+            assert_eq!(restored.len(), 2);
+            assert_eq!(restored.edges(), 2);
+            for (id, name) in [a, b] {
+                assert_eq!(restored.get(&id), Some(core::slice::from_ref(&name)));
+            }
         }
     }
 

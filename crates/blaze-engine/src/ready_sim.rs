@@ -704,3 +704,91 @@ fn ready_answers_as_the_phase_driver() {
 fn every_ready_plant_is_caught_by_its_invariant() {
     controls(SimConfig::cases(300), |tape, plant: ReadyControl| histories(tape, plant.planted()));
 }
+
+fn outline(number: u8) -> Planned {
+    let name = Name::new(Kind::FileItems, ContentId([number; 32]));
+    Planned { name, phase: crate::Phase::new(Stage::Outlines, 0), source: sim::TOOL.0, file: Name::units() }
+}
+
+fn outline_driver(last: Answer<'static>, plan: &[Planned]) -> Ready<'static, crate::Everything, Answer<'static>, crate::Paired<'static>, ReadyPlant> {
+    let edit = Edit { files: &[(Name::units(), plan)] };
+    let engine = Engine::new_in(
+        Tools([sim::TOOL; key::KINDS]), last, &edit, crate::Everything, EnginePlant::None, alloc(),
+    ).expect("outline edit");
+    let kinds = KindTable::new(&[KindFacts { kind: Kind::FileItems, stage: Stage::Outlines, grows_into: None }]).expect("kind");
+    let limits = Limits { tick: 2, ..Limits::SHIPPED };
+    Ready::new(engine, Options { alloc: alloc(), workers: 2, kinds, limits }, ReadyPlant::None).expect("ready")
+}
+
+fn wait_for(worker: usize, reader: Name, producer: Name) -> Event<'static, 'static> {
+    let id = CellId { of: producer, cell: Cell([0; 16]) };
+    Event::Ran(Returned {
+        worker: Worker(worker), name: reader,
+        ran: Ran::Need(crate::kinds::Needs::new(id, alloc()).expect("one need")),
+        out: Out::new_in(alloc()), took: Time(1), learned: Learned::nothing(alloc()),
+    })
+}
+
+#[test]
+fn cached_read_closes_a_new_wait_cycle() {
+    let mut last = Answer::new_in(alloc());
+    let old = crate::Gen(1);
+    last.serial = old;
+    let a = outline(1);
+    let b = outline(2);
+    let read = CellId { of: a.name, cell: Cell([0; 16]) };
+    let mut reads = Vec::new_in(alloc());
+    reads.push((read, key::ABSENT));
+    let mut by_cell = Vec::new_in(alloc());
+    by_cell.push(0);
+    let row = Row {
+        key: Tools([sim::TOOL; key::KINDS]).key(b.name, &b.source),
+        phase: b.phase, file: b.name, source: b.source, out: b.source, serial: old,
+        defines: Vec::new_in(alloc()), reads, by_cell, findings: 0, inline: false, failed: false,
+    };
+    let _ = last.rows.insert(b.name, row);
+    last.readers.insert(read, b.name);
+    let mut members = Vec::new_in(alloc());
+    members.push(b.name);
+    let _ = last.by_file.insert(b.name, members);
+    let ready = outline_driver(last, &[a]);
+    let mut actions = guard_column(CapVec::new(), alloc().local());
+    let start = with alloc = alloc().local() { ready.step(Time(0), Event::Start, &mut actions) };
+    let Stepped::Going(ready) = start.expect("start A") else { panic!("A must run") };
+    let event = wait_for(0, a.name, b.name);
+    let result = with alloc = alloc().local() { ready.step(Time(1), event, &mut actions) };
+    assert!(matches!(result, Err(Error::Cycle { names }) if names.as_slice() == &[a.name]));
+}
+
+#[test]
+fn next_tick_workers_ignore_completion_order() {
+    let [a, b, c, d] = [outline(1), outline(2), outline(3), outline(4)];
+    for order in [[(0, a), (1, b)], [(1, b), (0, a)]] {
+        let ready = outline_driver(Answer::new_in(alloc()), &[d, b, a, c]);
+        let mut actions = guard_column(CapVec::new(), alloc().local());
+        let mut step = with alloc = alloc().local() { ready.step(Time(0), Event::Start, &mut actions) }.expect("start");
+        actions.clear();
+        for (worker, reader) in order {
+            let Stepped::Going(ready) = step else { panic!("two ticks") };
+            let event = wait_for(worker, reader.name, c.name);
+            step = with alloc = alloc().local() { ready.step(Time(1), event, &mut actions) }.expect("park");
+        }
+        assert!(matches!(actions.as_slice(), [
+            Action::Run { worker: Worker(0), task: first },
+            Action::Run { worker: Worker(1), task: second },
+        ] if first.planned.name == c.name && second.planned.name == d.name));
+    }
+}
+
+#[test]
+fn refused_tick_leaves_no_partial_actions() {
+    let ready = outline_driver(Answer::new_in(alloc()), &[outline(1), outline(2)]);
+    let fail = blaze_own::testing::FailAt::never(alloc());
+    let erased = blaze_own::Erased::new(&fail);
+    let cap = erased.handle();
+    let mut actions = guard_column(with alloc = cap { CapVec::with_capacity(1) }, cap);
+    fail.fail_at(fail.seen());
+    let result = with alloc = cap { ready.step(Time(0), Event::Start, &mut actions) };
+    assert!(matches!(result, Err(Error::Engine(_))));
+    assert!(actions.is_empty());
+}

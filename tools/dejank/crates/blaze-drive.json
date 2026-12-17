@@ -136,6 +136,21 @@
         "crates/blaze-drive/src/view_tests.rs",
         "crates/blaze-drive/src/wire.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H468",
+      "severity": "P1",
+      "summary": "Reject ambiguous BDR4 records, hidden wait cycles and conflicting lock bindings",
+      "mechanism": "Validate shape and cell key ordering, file identities and finding ranges during open. Walk every wait edge and reject duplicate, mismatched or non-path bindings before resolution. Add torn-record and allocation refusal coverage.",
+      "files": [
+        "crates/blaze-drive/src/not_run.rs",
+        "crates/blaze-drive/src/not_run_tests.rs",
+        "crates/blaze-drive/src/record.rs",
+        "crates/blaze-drive/src/table.rs",
+        "crates/blaze-drive/src/unit_graph_task.rs",
+        "crates/blaze-drive/src/wire.rs"
+      ]
     }
   ],
   "open": [
@@ -162,6 +177,7 @@
     "notes": "H13 (#3879) and H45 (#3902) fixes landed, Wave-3 clean sign-off recorded (#3943), and H204 hardened verification bypass gating, unit-graph session/lock validation, cycle reporting, saturating profile counters, view holder bounds, and exhaustive Stage-0-clean matches."
   },
   "conclusions": [
+    "H468 preserves producer order for whole reads and keeps Encoded dereferencing for the CLI. BDR4 does not carry an independent payload checksum. Static review only. No builds or tests ran.",
     "H436 found 0 numeric or pointer as casts in production and 0 in tests, removed 0. Static review of #4267 found lint issues and no compile or callsite type mismatch. Zero std:: uses or extern crate std remain. Encoded still implements Deref for blaze-cli front_load.rs:393 and engine_answer.rs:7154, blocking the edition change. not_checked.rs:57 still reports NotRunError::Alloc as a cycle. Keep explicit derives for Rust 2024 until the edition change enables redundant_auto_derive. No builds, compiler checks or tests ran.",
     "H390 changes 4 public callable signatures and 2 existing error enums (NotRunError and WireWhy). TableError is new. Removed 4 map_err(|_| ...) sites, 0 macros and 0 allow attributes. No ignored Result was found. External callers need no signature restoration. Static review only.",
     "H347 found no production numeric or pointer casts. The source scan includes test modules. Public task fields, fetch index and Table::take_all retain their allocator-bearing types. Static review only. No compilation or tests ran.",
@@ -180,6 +196,10 @@
     {
       "lane": "H436",
       "summary": "Move test imports to alloc and preserve wire error context"
+    },
+    {
+      "lane": "H468",
+      "summary": "Reject ambiguous BDR4 records, hidden wait cycles and conflicting lock bindings"
     }
   ]
 }

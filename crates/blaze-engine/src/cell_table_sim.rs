@@ -58,6 +58,24 @@ enum Compare {
 
 const DIFFERS: &str = "cell lookup differs from the tree";
 
+#[test]
+fn insertion_refusal_never_publishes_a_partial_cell() {
+    let id = key(1, 0);
+    for at in 0..3 {
+        let fail = blaze_own::testing::FailAt::at(alloc(), at);
+        let erased = blaze_own::Erased::new(&fail);
+        let mut table = CellTable::new_in(erased.shared());
+        assert!(table.try_insert(id, 7).is_err());
+        assert_eq!(table.get(&id), None);
+        assert_eq!(table.iter().len(), 0);
+        assert_eq!(table.try_insert(id, 8), Ok(None));
+        fail.fail_at(fail.seen());
+        assert_eq!(table.try_insert(id, 9), Ok(Some(8)));
+        assert_eq!(table.iter().next(), Some((&id, &9)));
+        assert_eq!(table.remove(&id), Some(9));
+    }
+}
+
 fn compare(table: &CellTable<'_, Value>, tree: &SMap<'_, CellId, Value>, id: CellId, how: Compare) -> Result<(), Broke> {
     let got = match how {
         Compare::FullKey => table.get(&id),

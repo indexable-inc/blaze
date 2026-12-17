@@ -1000,8 +1000,16 @@ fn collect_entry_v8(
             if members.len() % FILE_MEMBER != 0 || sat_usize(view::word(b.get(NAME..).ok_or("file count")?)) != count {
                 return Err(EntryError::Invalid("file member count"));
             }
+            // The root hashes the flat Name order even when the compact
+            // page later reorders these members by TaskId.
+            let mut previous = None;
             for m in members.chunks_exact(FILE_MEMBER) {
-                dicts.add_name(view::name(m).ok_or("file member name")?);
+                let member = view::name(m).ok_or("file member name")?;
+                if previous.is_some_and(|last| last >= member) {
+                    return Err(EntryError::Invalid("strictly increasing file members"));
+                }
+                previous = Some(member);
+                dicts.add_name(member);
                 if m.get(NAME).copied() == Some(1) {
                     dicts.add_id(view::id(m.get(NAME + 1..).unwrap_or(&[])));
                     dicts.add_id(view::id(m.get(NAME + 1 + ID + 3..).unwrap_or(&[])));
@@ -1025,6 +1033,7 @@ fn collect_entry_v8(
             (RECORD_V7, PreEncoded::None)
         }
         EntrySource::ReadersNames { id, names, blooms } => {
+            if names.is_empty() { return Err(EntryError::Invalid("empty reader list")); }
             if blooms.map_or(false, |bs| bs.len() != names.len()) { return Err(EntryError::Invalid("reader bloom count")); }
             if global_delta {
                 let t = tasks.ok_or("compact task table")?;
@@ -1039,12 +1048,18 @@ fn collect_entry_v8(
                 );
             }
             dicts.add_cell(id);
+            let mut previous = None;
             for &name in names.iter() {
+                if previous.is_some_and(|last| last >= name) {
+                    return Err(EntryError::Invalid("strictly increasing readers"));
+                }
+                previous = Some(name);
                 dicts.add_name(name);
             }
             (readers_len_v7(names.len(), blooms.is_some()), PreEncoded::None)
         }
         EntrySource::ReadersIds { ids, blooms, .. } => {
+            if ids.is_empty() { return Err(EntryError::Invalid("empty reader list")); }
             if blooms.map_or(false, |bs| bs.len() != ids.len()) { return Err(EntryError::Invalid("reader bloom count")); }
             // Raw TaskIds cannot index a page-local name dictionary.
             if !global_delta { return Err(EntryError::Invalid("compact reader IDs")); }
@@ -1926,8 +1941,14 @@ mod wire_tests {
         let name = Name::new(blaze_drive::key::Kind::Units, ContentId([8; 32]));
         let id = CellId { of: name, cell: blaze_drive::cells::Cell([9; 16]) };
         let names = [name];
+        let duplicates = [name, name];
+        let reversed = [name, Name::new(blaze_drive::key::Kind::Units, ContentId([7; 32]))];
         let ids = [TaskId(0)];
         for (entry, expected) in [
+            (EntrySource::ReadersNames { id, names: &[], blooms: None }, "empty reader list"),
+            (EntrySource::ReadersIds { id, ids: &[], blooms: None }, "empty reader list"),
+            (EntrySource::ReadersNames { id, names: &duplicates, blooms: None }, "strictly increasing readers"),
+            (EntrySource::ReadersNames { id, names: &reversed, blooms: None }, "strictly increasing readers"),
             (EntrySource::ReadersNames { id, names: &names, blooms: Some(&[]) }, "reader bloom count"),
             (EntrySource::ReadersIds { id, ids: &ids, blooms: Some(&[]) }, "reader bloom count"),
             (EntrySource::ReadersIds { id, ids: &ids, blooms: None }, "compact reader IDs"),

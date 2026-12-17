@@ -354,6 +354,158 @@ fn answer(rows: &BTreeMap<u64, u64>, seed: u64, serial: u64) -> Kept<'static> {
     kept
 }
 
+#[test]
+fn whole_publication_rejects_poison_and_future_or_misnamed_entries() {
+    let mut kept = answer(&BTreeMap::from([(0, 4)]), 7, 2);
+    let task = name(Kind::ModuleScope, 7, 0);
+    let encode = |kept: &Kept<'_>| crate::pages::encode(kept, None, alloc());
+    let error = PagesError::Magic { page: 0 };
+    kept.answer.read_audit = Some(Err(crate::LastError::Pages(error)));
+    assert_eq!(encode(&kept).err(), Some(error));
+    kept.answer.read_audit = None;
+    kept.answer.serial = Gen(1);
+    assert!(matches!(encode(&kept), Err(PagesError::Total { field: "future generation", .. })));
+    kept.answer.serial = Gen(2);
+    let row = kept.answer.rows.get(&task).expect("one row");
+    let plan = crate::RowFacts::of(row).planned(task);
+    kept.answer.owed_tasks.insert(name(Kind::ModuleScope, 7, 1), plan);
+    assert!(matches!(encode(&kept), Err(PagesError::Total { field: "owed task name", .. })));
+}
+
+#[test]
+fn exhaustive_restore_rejects_mixed_directories_and_missing_absent_wakeups() {
+    // Version nine observes its own absent selector. Its first definition
+    // must still wake this task even though no cell record exists yet.
+    let mut kept = answer(&BTreeMap::from([(0, 9)]), 7, 2);
+    let task = name(Kind::ModuleScope, 7, 0);
+    kept.answer.rows.get_mut(&task).expect("one row").reads[0].1 = blaze_drive::key::ABSENT;
+    for compact in [false, true] {
+        let encoded = if compact {
+            crate::pages::encode_compact(&kept, &mut crate::TaskTable::new_in(alloc()), None, alloc())
+        } else {
+            crate::pages::encode(&kept, None, alloc())
+        }.expect("two live pages");
+        let get = |key| encoded.puts.iter().find(|p| p.0 == key).map(|p| Sealed::hashed(key, &p.1));
+        let mut root = crate::pages::decode_root(get(encoded.root).expect("root").expect("seal"), alloc()).expect("directory");
+        let restore = |root: &crate::pages::Root<'_>| crate::pages::decode_at(root, get, alloc());
+        assert!(restore(&root).is_ok());
+        root.serial = Gen(1);
+        assert!(matches!(restore(&root), Err(PagesError::Total { field: "future generation", .. })));
+        root.serial = Gen(2);
+        root.outlines = 1;
+        assert!(matches!(restore(&root), Err(PagesError::Total { field: "row summary", .. })));
+        root.outlines = 0;
+        root.findings.insert(task, 1);
+        assert!(matches!(restore(&root), Err(PagesError::Total { field: "row summary", .. })));
+        root.findings.remove(&task);
+        root.units.push(task);
+        assert!(matches!(restore(&root), Err(PagesError::Total { field: "row summary", .. })));
+        root.units.clear();
+        root.files.insert(task, None);
+        assert!(matches!(restore(&root), Err(PagesError::Total { field: "file directory", .. })));
+        root.files.remove(&task);
+        let file = name(Kind::FileItems, 7, 0);
+        let original = root.files.insert(file, None).expect("one file");
+        assert!(matches!(restore(&root), Err(PagesError::Total { field: "file directory", .. })));
+        root.files.insert(file, original);
+        let readers = get(root.pages[1]).expect("readers").expect("seal");
+        root.pages[1] = Key::default();
+        root.live_pages -= 1;
+        root.bytes -= sat_u64(readers.bytes().len());
+        assert!(matches!(restore(&root), Err(PagesError::Total { field: "missing reverse edge", .. })));
+    }
+    kept.answer.readers = crate::engine::Readers::new_in(alloc());
+    let mut table = crate::TaskTable::new_in(alloc());
+    assert!(matches!(
+        crate::pages::encode_compact(&kept, &mut table, None, alloc()),
+        Err(PagesError::Total { field: "missing reverse edge", .. })
+    ));
+    assert_eq!((table.total_slots(), table.cell_count()), (0, 0));
+}
+
+#[test]
+fn restore_checks_individual_file_claims_even_without_a_directory_digest() {
+    let mut kept = answer(&BTreeMap::from([(0, 4), (7, 4)]), 7, 2);
+    let file = name(Kind::FileItems, 7, 0);
+    let owed = name(Kind::ModuleScope, 7, 7);
+    let plan = crate::RowFacts::of(kept.answer.rows.get(&owed).expect("member")).planned(owed);
+    kept.answer.owed_tasks.insert(owed, plan);
+    for compact in [false, true] {
+        let mut table = crate::TaskTable::new_in(alloc());
+        let encoded = if compact {
+            crate::pages::encode_compact(&kept, &mut table, None, alloc())
+        } else {
+            crate::pages::encode(&kept, None, alloc())
+        }.expect("partial file");
+        let get = |key| encoded.puts.iter().find(|p| p.0 == key).map(|p| Sealed::hashed(key, &p.1));
+        let mut root = crate::pages::decode_root(get(encoded.root).expect("root").expect("seal"), alloc()).expect("directory");
+        assert_eq!(root.files.get(&file), Some(&None));
+        let original = get(root.pages[0]).expect("content").expect("seal");
+        let page = crate::pages::VerifiedPage::open(original, 0, root.bits).expect("page");
+        let tasks = compact.then_some(&table);
+        let members = page.try_file_members(file, tasks).expect("members").expect("file");
+        let mut bad = Vec::from_slice_in(original.bytes(), alloc());
+        let start = bad.windows(members.len()).position(|window| window == members).expect("members on page");
+        // Change only the standing member's wave, keeping the row and file summary intact.
+        let width = members.len() / 2;
+        let standing = if members[4] == 1 { start } else { start + width };
+        bad[standing + 10] ^= 1;
+        let replacement = content_key(&bad);
+        root.pages[0] = replacement;
+        let restore = crate::pages::decode_at(&root, |key| {
+            if key == replacement { Some(Sealed::hashed(key, &bad)) } else { get(key) }
+        }, alloc());
+        assert!(matches!(restore, Err(PagesError::Total { field: "file member claim", .. })));
+    }
+}
+
+#[test]
+fn compact_encoding_cannot_certify_a_stale_observation() {
+    let mut kept = answer(&BTreeMap::from([(0, 1)]), 7, 2);
+    let task = name(Kind::ModuleScope, 7, 0);
+    let id = CellId { of: task, cell: Cell([0; 16]) };
+    let (current, moved) = *kept.answer.cells.get(&id).expect("defined cell");
+    let mut tasks = crate::TaskTable::new_in(alloc());
+    assert!(matches!(
+        crate::pages::encode_compact(&kept, &mut tasks, None, alloc()),
+        Err(PagesError::Total { field: "stale compact observation", .. })
+    ));
+    assert_eq!((tasks.total_slots(), tasks.cell_count()), (0, 0));
+    kept.answer.rows.get_mut(&task).expect("one row").serial = Gen(1);
+    let encoded = crate::pages::encode_compact(&kept, &mut tasks, None, alloc()).expect("move after observation");
+    let get = |key| encoded.puts.iter().find(|p| p.0 == key).map(|p| Sealed::hashed(key, &p.1));
+    let restored = decode(encoded.root, get, alloc()).expect("restore debt");
+    assert!(restored.answer.owed_tasks.contains_key(&task));
+    let row = kept.answer.rows.get_mut(&task).expect("one row");
+    row.serial = moved;
+    row.reads[0].1 = current;
+    assert!(crate::pages::encode_compact(&kept, &mut tasks, None, alloc()).is_ok());
+}
+
+#[test]
+fn sparse_definitions_need_move_stamps_only_when_observed() {
+    let mut kept = answer(&BTreeMap::from([(0, 4)]), 7, 2);
+    let task = name(Kind::ModuleScope, 7, 0);
+    let id = CellId { of: task, cell: Cell([0; 16]) };
+    let (digest, _) = kept.answer.cells.remove(&id).expect("one definition");
+    for compact in [false, true] {
+        let encoded = if compact {
+            crate::pages::encode_compact(&kept, &mut crate::TaskTable::new_in(alloc()), None, alloc())
+        } else {
+            crate::pages::encode(&kept, None, alloc())
+        }.expect("sparse producer");
+        let get = |key| encoded.puts.iter().find(|p| p.0 == key).map(|p| Sealed::hashed(key, &p.1));
+        let restored = decode(encoded.root, get, alloc()).expect("unobserved cell");
+        assert_eq!(restored.answer.cells.get(&id), Some(&(digest, Gen(2))));
+    }
+    kept.answer.readers.insert(id, task);
+    assert!(matches!(crate::pages::encode(&kept, None, alloc()),
+        Err(PagesError::Total { field: "missing cell generation", .. })));
+    kept.answer.cells.insert(id, (blaze_drive::key::ABSENT, Gen(2)));
+    assert!(matches!(crate::pages::encode(&kept, None, alloc()),
+        Err(PagesError::Total { field: "cell definition digest", .. })));
+}
+
 fn writes(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let seed = sat_u64(tape.index(1 << 16, "seed"));
     let mut rows: BTreeMap<u64, u64> = (0..sat_u64(tape.index(1200, "rows"))).map(|i| (i, i)).collect();
@@ -1455,7 +1607,7 @@ fn control_skip_generation_bump_is_caught() {
         SimConfig::cases(200),
         CompactBug::None,
         CompactBug::SkipGenerationBump,
-        "generation check stale row",
+        "stale compact observation",
         compact_bep7_dst,
     );
 }
