@@ -29,7 +29,7 @@ use blaze_typeck::zir::{ArgAt, ConstGapWhy, ConstTerm, LetLayer, LetPeel, Refuse
 use blaze_typeck::{ExprId, ItemKey, Name, OwnTys, PTy, PortableTys};
 use blaze_zir::body::by_name::{ByName, MacroNames, NoMacro, NotExpanded, PathAt, Resolved};
 use blaze_zir::body::expand::MacroLookupError;
-use blaze_zir::body::{ZirBody, ZirBodyView, form as lf};
+use blaze_zir::body::{TextAt, ZirBody, ZirBodyView, form as lf};
 
 use super::check::{BodyScope, MOST_PROGRESS_ROUNDS, MOST_ROUNDS};
 use super::const_words::identifiers;
@@ -167,7 +167,7 @@ pub enum BodyError {
     /// The names library holds no text for the item (a member of a trait or an impl, a
     /// variant), or no crate for its key.
     NoText(LibKey),
-    /// Its lowering asked for a `cfg` the crate's atoms do not answer.
+    /// Its lowering needs cfg atoms, or refused malformed input without any atoms.
     Cfg(LibKey),
     /// Its generic parameters could not be read from its signature.
     Generics { item: LibKey, why: Why },
@@ -217,6 +217,12 @@ const _: () = {
 impl BodyError {
     /// Length needed by type conversion or by a head the body requested.
     pub fn need_const(&self) -> Option<LibKey> {
+        if matches!(self, Self::Convert { refused: Refused::Bad(_) | Refused::Text(_), .. }) {
+            return None;
+        }
+        if matches!(self, Self::Convert { refused: Refused::Check(error), .. } if super::consts::table_infrastructure(error)) {
+            return None;
+        }
         if let Self::Convert { why: Some(Why::NeedConst(key, _)), .. } = self {
             return Some(*key);
         }
@@ -232,7 +238,7 @@ impl core::fmt::Display for BodyError {
             BodyError::NoText(k) => write!(f, "fn {k:x}: the names library holds no text for it (a member of a trait or an impl is lowered by `lower_member`)"),
             BodyError::NoHead(k) => write!(f, "member fn {k:?}: its head is not in the store, and no want makes it (it is no fn or constant of a trait or impl whose head front2 made)"),
             BodyError::NoBody(k) => write!(f, "fn {k:?}: its text has no body (a required trait method, an intrinsic or a foreign fn)"),
-            BodyError::Cfg(k) => write!(f, "fn {k:x}: its lowering asks for a `cfg` the crate does not answer"),
+            BodyError::Cfg(k) => write!(f, "fn {k:x}: lowering needs unanswered cfg atoms or found malformed input"),
             BodyError::Generics { item, why } => write!(f, "fn {item:x}: its generic parameters: {why:?}"),
             BodyError::Record { item, owner, why } => write!(f, "body {owner:?} (in the text of {item:x}): its lowered record: {why:?}"),
             BodyError::Lowered { item, findings } => {
@@ -775,7 +781,10 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
         let range = view.site(at)?;
         let text = view.text_at(at)?.trim();
         match self.builder.array_len(&self.env, text, range) {
-            Ok(n) => u64::try_from(n).map_err(|_| Refused::Form { what: "an array repeat length past `usize`", range }),
+            Ok(n) => blaze_own::blaze_int::Cast::<u128, u64>::narrow(n).map_err(|cause| {
+                self.failed = Some(Why::Program(format!("array repeat length: {cause}").into_boxed_str(), range));
+                Refused::Form { what: "an array repeat length past `usize`", range }
+            }),
             Err(why) => {
                 self.failed = Some(why);
                 Err(Refused::Form { what: "an array repeat length", range })
@@ -1569,7 +1578,7 @@ fn const_gap(why: &Why, written: &str) -> Option<ConstGapWhy> {
         Why::ConstPath(text, _) => blaze_typeck::zir::GapText::quote(written, text).map(ConstGapWhy::AnonInBody),
         Why::Need(..) | Why::Unsupported(..) | Why::UnsupportedIn(..) | Why::Program(..) | Why::Resolve(..) | Why::NoCheckerType(..)
         | Why::AssocNotFound(..) | Why::AssocAmbiguous(..) | Why::TwoPrincipals(..) | Why::TypeMacro(..) | Why::PatternType(..)
-        | Why::NeedConst(..) | Why::Regions(..) => None,
+        | Why::NeedConst(..) | Why::Regions(..) | Why::Infrastructure(..) => None,
     }
 }
 
@@ -1618,7 +1627,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
             Why::ConstPath(..) => view.text_at(written)?,
             Why::Need(..) | Why::Unsupported(..) | Why::UnsupportedIn(..) | Why::Program(..) | Why::Resolve(..) | Why::NoCheckerType(..)
             | Why::AssocNotFound(..) | Why::AssocAmbiguous(..) | Why::TwoPrincipals(..) | Why::TypeMacro(..) | Why::PatternType(..)
-            | Why::NeedConst(..) | Why::Regions(..) => "",
+            | Why::NeedConst(..) | Why::Regions(..) | Why::Infrastructure(..) => "",
         };
         let Some(gap) = const_gap(why, text) else { return Err(refused) };
         if let Some(at) = at {
@@ -2470,7 +2479,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         Some(ValuesFail::Head(error)) => return Err(BodyError::Head { item, error }),
         None => {}
     }
-    let lowered = lowered.map_err(|_| BodyError::Cfg(item))?;
+    let lowered = lowered.map_err(|need| BodyError::Head { item, error: HeadError::lowering(item, need.atoms.as_slice()) })?;
     // The body converter reads the mode from the view's copy of the header.
     // Restore the signature's erased mode here so borrow checking and code
     // selection see the same mode as type checking, including for ghost fn.
@@ -2483,6 +2492,8 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     // The calls whose finding is a program error ([`call_error`]): each also stays a
     // finding below, so a lowering with any other finding is refused exactly as before.
     let mut calls: Vec<CallError, Global> = Vec::new_in(Global);
+    let record = |why: Why| BodyError::Record { item, owner, why };
+    let malformed = |cause| record(Why::body_source(item, cause));
     for m in expand.findings() {
         if call_error(&m.why) {
             // At its site (rule 71): the call itself, or the outermost call in the item's text
@@ -2490,7 +2501,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             // the lowering's own note of it is mapped to below. Before, the raw range (past the
             // item's text) never equalled that site, so the note stayed a finding of its own and
             // an unset `env!` a macro wrote printed "not checked" (check_body_env.rs, t82).
-            let at = view.call_site(m.at).map_err(|t| BodyError::Record { item, owner, why: Why::from(t) })?;
+            let at = view.call_site(m.at).map_err(malformed)?;
             calls.push(CallError { at, path: Box::from(m.path.as_str()), why: format!("{}", m.why).into_boxed_str() });
         }
         let cause = match &m.why {
@@ -2510,9 +2521,8 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         };
         findings.push(BodyFinding::Macro { at: m.at, path: Box::from(m.path.as_str()), why: format!("{}", m.why).into_boxed_str(), cause });
     }
-    let record = |why: Why| BodyError::Record { item, owner, why };
     for u in view.unhandled() {
-        let range = view.site(u.range).map_err(|t| record(Why::from(t)))?;
+        let range = view.site(u.range).map_err(malformed)?;
         // ZIR marks a refusal during lookup as NotExpanded and one during expansion as
         // ExpansionFailed. Drop the duplicate note only at a reported program error.
         if matches!(u.why, lf::Why::ExpansionFailed | lf::Why::NotExpanded) && calls.iter().any(|c| c.at == range) {
@@ -2521,8 +2531,8 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
         findings.push(BodyFinding::Unhandled { syntax: blaze_zir::syntax_kind(u.syntax), why: u.why, range });
     }
     for d in view.diags() {
-        let d = d.map_err(|b| record(Why::from(b)))?;
-        let range = view.site(d.range).map_err(|t| record(Why::from(t)))?;
+        let d = d.map_err(|row| malformed(TextAt::Row(row)))?;
+        let range = view.site(d.range).map_err(malformed)?;
         findings.push(BodyFinding::Diag { kind: d.kind, range });
     }
     if view.cfg_out() {
@@ -2744,6 +2754,11 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             }
             Ok(any_new)
         };
+        let conversion_error = |refused, why| {
+            // Own the spelling so it outlives the lowering and store.
+            let expanded_type = expanded_type.map(|at| view.text_at(at).map(Box::<str>::from));
+            BodyError::Convert { item, refused, why, expanded_type }
+        };
         match converted {
             Ok(b) => {
                 if !head_needs.is_empty() || !region_needs.is_empty() {
@@ -2781,6 +2796,10 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
             // A fn whose text has no body (an intrinsic's or a foreign fn's declaration, met
             // before its head was made): the table's to say how it is called, never a lowering.
             Err(Refused::NoBody) => return Err(BodyError::NoBody(owner)),
+            // A malformed record cannot be repaired by making a pending head.
+            Err(refused @ (Refused::Bad(_) | Refused::Text(_))) => return Err(conversion_error(refused, failed)),
+            Err(refused @ Refused::Check(error)) if super::consts::table_infrastructure(&error) =>
+                return Err(conversion_error(refused, failed)),
             Err(refused) => match failed {
                 // Lowered again into a finished table: a head it lacks cannot be added there.
                 Some(why @ Why::Need(_)) if again_now => return Err(BodyError::Convert { item, refused, why: Some(why), expanded_type: None }),
@@ -2798,11 +2817,7 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
                         break;
                     }
                 }
-                why => {
-                    // Own the spelling in `Box<str>` so it outlives the lowering and store.
-                    let expanded_type = expanded_type.map(|at| view.text_at(at).map(Box::<str>::from));
-                    return Err(BodyError::Convert { item, refused, why, expanded_type });
-                }
+                why => return Err(conversion_error(refused, why)),
             },
         }
     }
@@ -3996,7 +4011,7 @@ pub fn from_value<'a>(x: &'a [u32]) -> &'a S<'a> {
                     return Err(refused);
                 };
                 let text = "pub(crate) fn new(x: &'a [u32]) -> &'a S<'a> { unsafe { &*(x as *const [u32] as *const u32 as *const S<'a>) } }";
-                let tokens = lex(text, Edition::E2024, alloc).map_err(|_| refused)?;
+                let tokens = crate::must_ok(lex(text, Edition::E2024, alloc), "lex the attribute fixture's output");
                 Ok(crate::proc_macro_fixture::produced(tokens, alloc, Transparency::Transparent))
             }
         }

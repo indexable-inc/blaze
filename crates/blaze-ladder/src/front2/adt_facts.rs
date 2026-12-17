@@ -1221,6 +1221,7 @@ fn hash_refusal(h: &mut StableHasher, why: AdtFactsRefusal) {
                         WhyClass::ConstPath => h.tag(10),
                         WhyClass::NeedConst => h.tag(11),
                         WhyClass::Regions => h.tag(12),
+                        WhyClass::Infrastructure => h.tag(13),
                     }
                     h.tag(u8::from(at.is_some()));
                     if let Some((lo, hi)) = at { h.u32(lo); h.u32(hi); }

@@ -830,6 +830,16 @@
         "crates/blaze-cli/src/units.rs",
         "crates/blaze-cli/src/unused_deps.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H566a1",
+      "severity": "P1",
+      "summary": "Show infrastructure failures in head diagnostics.",
+      "mechanism": "Render the cause carried by Why::Infrastructure in why_words.",
+      "files": [
+        "crates/blaze-cli/src/engine_head_notes.rs"
+      ]
     }
   ],
   "open": [

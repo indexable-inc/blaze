@@ -682,26 +682,34 @@ fn find<'n, S: NamesSource<'n>>(
 /// waited-on sibling leaf finishes (rule 18).
 const MOST_REMAKE_STEPS: u32 = 64;
 
-/// Ensures `want` for a waiting impl constant being remade, evaluating any constants its head
-/// needs through `eval_const`.
+/// Ensures a waiting impl constant's dependency, returning only a program refusal for filing.
 fn ensure_for_remake<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
-    want: super::heads::Want,
+    item: ItemKey,
+    dep: LibKey,
     steps: &mut u32,
     eval_const: &mut dyn FnMut(&mut Records<'_, 'n, S>, LibKey) -> Result<(), ConstFail>,
-) -> Result<(), super::types::Why> {
+) -> Result<Option<super::types::Why>, ConstFail> {
     use super::heads::HeadError;
     use super::types::Why;
     loop {
-        match r.store.ensure(r.names, r.keys, want) {
-            Ok(()) => return Ok(()),
-            Err(HeadError::Item(_, why)) if *steps < MOST_REMAKE_STEPS => {
-                let Why::NeedConst(c, range) = *why else { return Err(*why) };
-                *steps += 1;
-                eval_const(r, c).map_err(|err| Why::ConstPath(std::format!("{err}").into_boxed_str(), range))?;
+        match r.store.ensure(r.names, r.keys, super::heads::Want::Head(dep)) {
+            Ok(()) => return Ok(None),
+            Err(error) if super::consts::head_infra_error(&error).is_some() => {
+                return Err(ConstFail::Body { item, error: super::body::BodyError::Head { item: dep, error } });
             }
-            Err(HeadError::Item(_, why)) => return Err(*why),
-            Err(err) => return Err(Why::Program(std::format!("{err}").into_boxed_str(), blaze_surface::Range::new(0, 0))),
+            Err(HeadError::Item(_, why)) if *steps < MOST_REMAKE_STEPS => {
+                let Why::NeedConst(c, range) = *why else { return Ok(Some(*why)) };
+                *steps += 1;
+                if let Err(err) = eval_const(r, c) {
+                    if err.infra_head_error().is_some() {
+                        return Err(err);
+                    }
+                    return Ok(Some(Why::ConstPath(std::format!("{err}").into_boxed_str(), range)));
+                }
+            }
+            Err(HeadError::Item(_, why)) => return Ok(Some(*why)),
+            Err(err) => return Ok(Some(Why::Program(std::format!("{err}").into_boxed_str(), blaze_surface::Range::new(0, 0)))),
         }
     }
 }
@@ -716,7 +724,9 @@ fn remake_waiting<'n, S: NamesSource<'n>>(
     eval_const: &mut dyn FnMut(&mut Records<'_, 'n, S>, LibKey) -> Result<(), ConstFail>,
 ) -> Result<(), ConstFail> {
     use super::types::Why;
-    let due = r.store.take_const_waits(need);
+    // Nested evaluation skips this leaf: it is Running during find, or already
+    // answered/refused during file. Only Asked leaves start another remake.
+    let due = r.store.pending_const_waits(need);
     for (mk, w) in due {
         let failed = |source| {
             let error = super::heads::HeadError::rows(super::heads::Want::Impl(w.impl_), source);
@@ -724,44 +734,42 @@ fn remake_waiting<'n, S: NamesSource<'n>>(
         };
         let mut steps = 0u32;
         loop {
-            match r.store.remake_const(r.names, r.keys, w, mk) {
+            let why = match r.store.remake_const(r.names, r.keys, w, mk) {
                 Ok(()) => {
-                    r.store.fn_gaps.remove(&mk);
+                    r.store.finish_const_wait(mk);
                     break;
                 }
                 Err(Why::Need(dep)) if steps < MOST_REMAKE_STEPS => {
                     steps += 1;
-                    match ensure_for_remake(r, super::heads::Want::Head(dep), &mut steps, eval_const) {
-                        Ok(()) => continue,
-                        Err(why) => {
-                            r.store.record_remake_refusal(mk, w, why).map_err(failed)?;
-                            break;
-                        }
+                    match ensure_for_remake(r, mk, dep, &mut steps, eval_const)? {
+                        None => continue,
+                        Some(why) => why,
                     }
                 }
                 Err(Why::NeedConst(c, range)) if steps < MOST_REMAKE_STEPS => {
                     steps += 1;
                     match eval_const(r, c) {
                         Ok(()) => continue,
+                        Err(err) if err.infra_head_error().is_some() => return Err(err),
                         Err(err) => {
                             if let Some((target, out_err)) = propagate_target.as_mut() {
-                                if *target == mk && (err.infra_head_error().is_some() || super::const_open::needed_first(&err).is_some()) {
+                                if *target == mk && super::const_open::needed_first(&err).is_some() {
                                     r.store.record_remake_refusal(mk, w, Why::NeedConst(c, range)).map_err(failed)?;
                                     **out_err = Some(err);
                                     break;
                                 }
                             }
-                            let why = Why::ConstPath(std::format!("{err}").into_boxed_str(), range);
-                            r.store.record_remake_refusal(mk, w, why).map_err(failed)?;
-                            break;
+                            Why::ConstPath(std::format!("{err}").into_boxed_str(), range)
                         }
                     }
                 }
-                Err(why) => {
-                    r.store.record_remake_refusal(mk, w, why).map_err(failed)?;
-                    break;
-                }
+                Err(why) => why,
+            };
+            if let Some(error) = super::consts::why_infra_head_error(&why, w.impl_) {
+                return Err(ConstFail::Body { item: mk, error: super::body::BodyError::Head { item: w.impl_, error } });
             }
+            r.store.record_remake_refusal(mk, w, why).map_err(failed)?;
+            break;
         }
     }
     Ok(())
@@ -776,7 +784,8 @@ fn file<'n, S: NamesSource<'n>>(
 ) -> Result<(), ConstFail> {
     let state = match out {
         Ok(Some((bits, ty))) => {
-            r.store.maps.file_bits(need, bits);
+            // Delay recording the result in the proof batch until the remake commits.
+            r.store.maps.const_bits.insert(need, bits);
             State::Answered(ty)
         }
         Ok(None) => State::NotLeaf,
@@ -793,7 +802,29 @@ fn file<'n, S: NamesSource<'n>>(
     // constant's type named it while it was evaluated) are made now, with its value or its
     // refusal in the text, evaluating any anonymous constant expressions (such as
     // `Row::COUNT - 1`) that substituting the leaf produces.
-    remake_waiting(r, need, None, eval_const)
+    if let Err(error) = remake_waiting(r, need, None, eval_const) {
+        // The outcome had to be visible to sibling rows. Withdraw only this
+        // leaf's provisional data, preserving nested evaluations and finished rows.
+        let maps = &mut r.store.maps;
+        let table = maps.inherents.get_mut();
+        match state {
+            State::Answered(_) => {
+                maps.const_bits.remove(&need);
+            }
+            State::Refused => {
+                if let Some(refusals) = &mut table.refusals {
+                    refusals.retain_mut(|(key, _)| *key != need);
+                }
+            }
+            State::NotLeaf | State::Asked | State::Running => {}
+        }
+        table.set(need, State::Asked);
+        return Err(error);
+    }
+    if matches!(state, State::Answered(_)) {
+        r.store.maps.noted_const_result(need);
+    }
+    Ok(())
 }
 
 /// Answers the leaf under need key `c` and every other asked leaf with no answer yet (one round

@@ -861,15 +861,13 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                 return verdict;
             }
         }
-        let view = lowered.lowered.view();
-        let spell = match Spelling::of(&view) {
+        let spell = match Spelling::of_body(&lowered) {
             Ok(s) => s,
             Err(why) => {
                 verdict.refused = Some(Refused::Spell(why));
                 return verdict;
             }
         };
-        let scope = lowered.scope(&spell);
         // The read list as facts (front2 reads.rs), for every outcome: the list of the run
         // that finished, or the questions of the last round of a check that stopped.
         let module = checker_of(lowered.module);
@@ -878,7 +876,10 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
         let written = lowered.typeck.view(blaze_typeck::PTys::EMPTY);
         let mut asked = Asked::new_in(alloc);
         let rounds = Cost::enter(cost, Part::Rounds);
-        let checked = super::body_reads::check_body_filed_as(&mut r, &*lowered, &scope, None, Some(&mut asked), stalls);
+        let checked = {
+            let scope = lowered.scope(&spell);
+            super::body_reads::check_body_filed_as(&mut r, &*lowered, &scope, None, Some(&mut asked), stalls)
+        };
         drop(rounds);
         let _reads = Cost::enter(cost, Part::Reads);
         // The buckets as the check left them: what each impl question read, per crate, kept to
@@ -921,6 +922,8 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
                         });
                     }
                 }
+                // Release the spelling table's borrowed text before publishing mutates the body.
+                drop(spell);
                 for f in done.findings.iter() {
                     with alloc = alloc { verdict.findings.push(lint_finding(&r, f)); }
                 }
@@ -1804,7 +1807,7 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
         }
         let is_intrinsic = is_intrinsic || (head.qualifiers.typing().0 & blaze_typeck::TypeAttrs::INTRINSIC != 0);
         if is_intrinsic || !head.has_body {
-            match head.effects {
+            match head.authority.effects() {
                 ItemRow::Declared(Declared::Bound(row) | Declared::Exact(row))
                 | ItemRow::Trusted { bound: row, .. } => {
                     let from = if is_intrinsic { RowFrom::Intrinsic } else { RowFrom::Trusted };
@@ -1980,7 +1983,7 @@ impl<'n, S: NamesSource<'n>> super::effects_driver::EffectProvider for ProjectEf
         use super::effects_driver::{EffectNeed, FnEffectSummary};
         if let Some(head) = self.r.store.fns.get(&key) {
             return Ok(Answer::Have(Some(FnEffectSummary {
-                declared: head.effects,
+                declared: head.authority.effects(),
                 param_effects: &head.effect_type_params,
                 pointer_bounds: &head.fn_ptr_effects,
                 inputs: &head.inputs,
@@ -2244,7 +2247,7 @@ impl super::effects_driver::EffectBodies for ProjectEffectBodies<'_, '_, '_> {
                     .store
                     .fns
                     .get(&key)
-                    .map_or(blaze_effects::EffectSet::HOST_ALL, |head| declared_unseen_row(head.effects)),
+                    .map_or(blaze_effects::EffectSet::HOST_ALL, |head| declared_unseen_row(head.authority.effects())),
                 EffectInst::Closure { .. } => blaze_effects::EffectSet::HOST_ALL,
             };
             let summary = blaze_effects::Summary::unseen(row, blaze_effects::Unseen::NoBody);
@@ -2262,7 +2265,7 @@ impl super::effects_driver::EffectBodies for ProjectEffectBodies<'_, '_, '_> {
         let summary = match inst {
             EffectInst::Item { key, .. } => match self.store.fns.get(&key) {
                 Some(head) => FnEffectSummary {
-                    declared: head.effects,
+                    declared: head.authority.effects(),
                     param_effects: &head.effect_type_params,
                     pointer_bounds: &head.fn_ptr_effects,
                     inputs: &head.inputs,
@@ -3465,7 +3468,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
         .and_then(|lib| r.names.crate_of(lib))
         .or_else(|| r.names.crate_of(body.module))
         .and_then(|owner_krate| r.names.blaze_edition(owner_krate));
-    let declared = super::effects_driver::effective_declared(owner_head.effects, owner_blaze_edition);
+    let declared = super::effects_driver::effective_declared(owner_head.authority.effects(), owner_blaze_edition);
     let has_owner_param_bounds = !owner_head.effect_type_params.is_empty();
     let has_any_bounded_callee = done
         .callees
@@ -3498,7 +3501,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
     let mut closure_roots = 0..closure_rows.len();
     let owner_inst = EffectInst::item(body.owner);
     let mut root_inst = owner_inst;
-    let mut root_row = owner_head.effects;
+    let mut root_row = owner_head.authority.effects();
     let crates = EffectCrates::of(r);
     let unsafe_cell = r.index.lang("unsafe_cell").map(checker_of);
     let owned_box = r.index.lang("owned_box").map(checker_of);
@@ -3833,8 +3836,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                             super::inline_for::expand_concrete_body(r, prepared, &mut callee_body)
                                 .map_err(EffectBodyRefusal::Check)?;
                         }
-                        let callee_view = callee_body.lowered.view();
-                        let spell = Spelling::of(&callee_view).map_err(EffectBodyRefusal::Spell)?;
+                        let spell = Spelling::of_body(&callee_body).map_err(EffectBodyRefusal::Spell)?;
                         let scope = callee_body.scope(&spell);
                         let callee_done = super::check::check_body(r, &callee_body, &scope).map_err(EffectBodyRefusal::Check)?;
                         if !callee_done.diags.is_empty() {

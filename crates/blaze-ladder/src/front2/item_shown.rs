@@ -1016,7 +1016,7 @@ pub fn head_error_shown<'n, S: NamesSource<'n>>(names: S, e: &HeadError) -> Stri
     let item = |k: LibKey| ItemShown::of_lib(names, k);
     match e {
         HeadError::NoText(k) => format!("the names library holds no text for item {}", item(*k)),
-        HeadError::Cfg(k) => format!("item {} asks for cfg atoms its crate's set does not answer", item(*k)),
+        HeadError::Cfg(k) => format!("item {} could not be lowered due to malformed input or unanswered cfg atoms", item(*k)),
         HeadError::NotAHead(k, what) => format!("item {} is {what}: no head is made for it under that want", item(*k)),
         HeadError::Cycle(ks) => {
             let mut out = String::from("these items need each other's heads in a cycle: [");
@@ -1035,7 +1035,10 @@ pub fn head_error_shown<'n, S: NamesSource<'n>>(names: S, e: &HeadError) -> Stri
             want_shown(names, dependency.need)
         ),
         HeadError::Key(c) => format!("{c}"),
-        HeadError::Item(k, why) => format!("item {}: {why:?}", item(*k)),
+        HeadError::Item(k, why) => match why.as_ref() {
+            super::types::Why::Infrastructure(detail) => format!("item {}: {detail}", item(*k)),
+            other => format!("item {}: {other:?}", item(*k)),
+        },
         HeadError::Seed { dependency } => format!(
             "{} needs {}, whose frozen head could not be filed (the seed holds why)",
             want_shown(names, dependency.by),

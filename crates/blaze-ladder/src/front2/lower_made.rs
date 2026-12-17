@@ -59,8 +59,7 @@ pub enum Needed {
 /// error (a refusal that stays: a real one). A `Need` of the item itself is the cycle error.
 fn need_of(store_need: impl Fn(LibKey) -> Want, e: &BodyError) -> Option<Result<(LibKey, Needed), BodyError>> {
     match e {
-        BodyError::Convert { item, why: Some(Why::NeedConst(c, _)), .. } => Some(Ok((*item, Needed::Const(*c)))),
-        BodyError::Head { item, error } => error.need_const().map(|c| Ok((*item, Needed::Const(c)))),
+        BodyError::Convert { item, .. } | BodyError::Head { item, .. } => e.need_const().map(|c| Ok((*item, Needed::Const(c)))),
         BodyError::Generics { item, why: Why::NeedConst(c, _) } => Some(Ok((*item, Needed::Const(*c)))),
         BodyError::Generics { item, why: Why::Need(k) } if k == item => {
             let mut ks = Vec::with_capacity_in(1, Global);
@@ -70,7 +69,7 @@ fn need_of(store_need: impl Fn(LibKey) -> Want, e: &BodyError) -> Option<Result<
         BodyError::Generics { item, why: Why::Need(k) } => Some(Ok((*item, Needed::Head(store_need(*k))))),
         BodyError::NoText(_) | BodyError::Cfg(_) | BodyError::Generics { .. }
         | BodyError::Record { .. } | BodyError::Lowered { .. } | BodyError::Calls { .. }
-        | BodyError::Convert { .. } | BodyError::Rounds { .. } | BodyError::Table { .. }
+        | BodyError::Rounds { .. } | BodyError::Table { .. }
         | BodyError::PatternName { .. } | BodyError::Traits { .. } | BodyError::NoHead(_)
         | BodyError::NoBody(_) | BodyError::Const { .. } | BodyError::Made { .. } => None,
     }

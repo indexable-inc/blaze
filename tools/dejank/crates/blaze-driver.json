@@ -29,6 +29,18 @@
       "files": [
         "crates/blaze-driver/src/world_hooks.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H566a1",
+      "severity": "P1",
+      "summary": "Distinguish calling and defining editions and bind effect rows to capability evidence.",
+      "mechanism": "CallerEdition selects CTFE policy and CalleeEdition resolves unmarked effects. FnAuthority derives capabilities from the complete head and inherits its open row, using parameters and explicit empty clause together.",
+      "files": [
+        "crates/blaze-driver/src/edition.rs",
+        "crates/blaze-driver/src/lib.rs",
+        "crates/blaze-driver/src/world_hooks.rs"
+      ]
     }
   ],
   "open": [],

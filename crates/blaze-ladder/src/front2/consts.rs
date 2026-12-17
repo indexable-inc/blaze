@@ -36,8 +36,8 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::{ContentId, Hasher};
 use blaze_scope::body_macros::Prepares;
-use blaze_typeck::zir::TypeckBody;
-use blaze_zir::body::ZirBodyView;
+use blaze_typeck::zir::{Refused, TypeckBody};
+use blaze_zir::body::{TextAt, ZirBodyView};
 use blaze_own::Alloc;
 use super::source::NamesSource;
 use blaze_typeck as tc;
@@ -45,7 +45,7 @@ use blaze_typeck::{Checked, ExprId, Fetch, ItemKey, List, Missing, PatId, Portab
 
 use super::body::{BodyError, lower_fn, lower_member};
 use super::check::{CheckFail, Records, check_body};
-use super::heads::Store;
+use super::heads::{HeadError, Infrastructure, Store};
 use super::index::Index;
 use super::keys::Keys;
 use super::spell::Spelling;
@@ -209,6 +209,24 @@ fn integer_operand(text: &str, ty: tc::PNode) -> Option<u128> {
     portable_bits(ty, if invert { mask(!value, bits) } else { value })
 }
 
+/// A failed source read or an index outside the literal table's u32 domain.
+#[derive(Debug)]
+enum LiteralError {
+    Source(TextAt),
+    Overflow(blaze_own::blaze_int::Narrowed),
+}
+
+impl LiteralError {
+    fn in_body(self, body: &super::body::Body<'_>) -> ConstFail {
+        let item = body.owner;
+        let error = match self {
+            Self::Source(cause) => HeadError::infrastructure(body.item, Infrastructure::BodySource { item: body.item, cause }),
+            Self::Overflow(cause) => return ConstFail::body_table(item, tc::CheckError::Limit(tc::Limit::Narrowed(cause))),
+        };
+        ConstFail::Body { item, error: BodyError::Head { item: body.item, error } }
+    }
+}
+
 /// The first failure encountered while preparing a body for interpretation.
 pub enum RequiredBodyCause {
     Lower(BodyError),
@@ -344,29 +362,43 @@ pub enum ConstFail {
 }
 
 impl ConstFail {
-    /// Returns the underlying infrastructure [`super::heads::HeadError`] (`NoText`, `Cfg`, or
-    /// `Filed`) if this constant-evaluation failure was caused by missing/unreadable compiler
-    /// metadata rather than a user program or const-eval refusal. Infrastructure errors must never
+    fn body_table(owner: ItemKey, error: tc::CheckError) -> Self {
+        Self::Check { item: owner, error: CheckFail::Check { owner, error } }
+    }
+
+    /// Recover the typed cause of unreadable metadata or failed compiler storage.
+    /// Infrastructure errors must never
     /// be swallowed into `Maps::anon_failed` or cached as a permanent `AliasGap` in `BZFZ`.
     pub(super) fn infra_head_error(&self) -> Option<super::heads::HeadError> {
         match self {
-            Self::RequiredBody { cause, .. } => match cause {
+            Self::RequiredBody { needed, cause, .. } => match cause {
                 RequiredBodyCause::Lower(error) => body_infra_head_error(error),
                 RequiredBodyCause::Check(error) => check_infra_head_error(error),
-                RequiredBodyCause::Spelling(why) => why_infra_head_error(why),
-                RequiredBodyCause::Diagnostic(_) | RequiredBodyCause::Literal => None,
+                RequiredBodyCause::Spelling(why) => why_infra_head_error(why, super::anon::body_need_key(*needed)),
+                RequiredBodyCause::Diagnostic(_) => None,
+                RequiredBodyCause::Literal => Some(body_metadata_error(*needed, "unreadable lowered literal")),
             },
             Self::Body { error, .. } => body_infra_head_error(error),
             Self::Check { error, .. } => check_infra_head_error(error),
-            Self::Spelling { why, .. } => why_infra_head_error(why),
+            Self::Spelling { item, why } => why_infra_head_error(why, super::anon::body_need_key(*item)),
             Self::QPathKey { clash, .. } if matches!(&clash.cause, super::keys::KeyFailure::Rows(_)) => Some(super::heads::HeadError::key(clash.clone())),
-            Self::Diag { .. } | Self::Literal { .. } | Self::MissingRecord { .. } | Self::UnknownIntrinsic { .. } | Self::Eval(..) | Self::Try(..)
+            Self::Literal { item } => Some(body_metadata_error(*item, "unreadable lowered literal")),
+            Self::Diag { .. } | Self::MissingRecord { .. } | Self::UnknownIntrinsic { .. } | Self::Eval(..) | Self::Try(..)
             | Self::Steps { .. } | Self::Nested { .. } | Self::NotUsize { .. } | Self::TooManyLengths { .. } | Self::AdtRow { .. }
             | Self::TraitConstNoSelf { .. } | Self::NoImplConst { .. } | Self::NoTraitConst { .. } | Self::QPathType { .. }
             | Self::QPathCycle { .. } | Self::QPathDepth { .. } | Self::QPathKey { .. } | Self::NotConstBlock { .. }
             | Self::NotPromoted { .. } | Self::Projection { .. } | Self::SelectConst { .. } | Self::NotConstFn { .. }
             | Self::Purity { .. } | Self::UnstableConstFn { .. } | Self::FnFact { .. } | Self::Cycle { .. } => None,
         }
+    }
+
+    fn file_anonymous(self, maps: &mut super::heads::Maps, key: LibKey) -> Result<(), Self> {
+        if self.infra_head_error().is_some() || super::const_open::needed_first(&self).is_some() {
+            return Err(self);
+        }
+        maps.noted_const_result(key);
+        maps.anon_failed.insert(key, format!("{self}").into_boxed_str());
+        Ok(())
     }
 
     fn required_by<'n, S: NamesSource<'n>>(self, r: &Records<'_, 'n, S>, constant: ItemKey, needed: ItemKey) -> Self {
@@ -491,19 +523,19 @@ fn cycle_of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, chain: &[ItemKey]) -
 /// the row (the Reference, "Constant evaluation": an array type's length is a const context,
 /// evaluated as a constant item is, to any depth).
 pub(super) fn head_infra_error(error: &super::heads::HeadError) -> Option<super::heads::HeadError> {
-    use super::heads::HeadError;
     match error {
         HeadError::NoText(k) => Some(HeadError::NoText(*k)),
         HeadError::Cfg(k) => Some(HeadError::Cfg(*k)),
         HeadError::Filed { location, what } => Some(HeadError::filed(location.0, location.1, what)),
-        HeadError::Item(_, why) => why_infra_head_error(why),
+        HeadError::Item(item, why) => why_infra_head_error(why, *item),
         HeadError::Key(clash) if matches!(&clash.cause, super::keys::KeyFailure::Rows(_)) => Some(HeadError::Key(clash.clone())),
         HeadError::NotAHead(..) | HeadError::Cycle(..) | HeadError::NeedMade { .. } | HeadError::Key(..) | HeadError::Seed { .. } => None,
     }
 }
 
-pub(super) fn why_infra_head_error(why: &Why) -> Option<super::heads::HeadError> {
+pub(super) fn why_infra_head_error(why: &Why, owner: LibKey) -> Option<super::heads::HeadError> {
     match why {
+        Why::Infrastructure(detail) => Some(super::heads::HeadError::item(detail.key(owner), Why::Infrastructure(detail.clone()))),
         Why::Resolve(crate::resolve::ResolveError::NoText { key }, _) => Some(super::heads::HeadError::NoText(*key)),
         Why::Need(..) | Why::Unsupported(..) | Why::UnsupportedIn(..) | Why::Program(..) | Why::Resolve(..) | Why::NoCheckerType(..)
         | Why::AssocNotFound(..) | Why::AssocAmbiguous(..) | Why::TwoPrincipals(..) | Why::TypeMacro(..) | Why::PatternType(..)
@@ -511,29 +543,79 @@ pub(super) fn why_infra_head_error(why: &Why) -> Option<super::heads::HeadError>
     }
 }
 
-pub(super) fn body_infra_head_error(error: &BodyError) -> Option<super::heads::HeadError> {
-    use super::heads::HeadError;
+pub(super) fn body_infra_head_error(error: &BodyError) -> Option<HeadError> {
     match error {
         BodyError::NoText(k) => Some(HeadError::NoText(*k)),
         BodyError::Cfg(k) => Some(HeadError::Cfg(*k)),
         BodyError::Head { error, .. } => head_infra_error(error),
-        BodyError::Generics { why, .. } | BodyError::Record { why, .. } => why_infra_head_error(why),
-        BodyError::Convert { why: Some(why), .. } => why_infra_head_error(why),
+        BodyError::Generics { item, why } | BodyError::Record { item, why, .. } => why_infra_head_error(why, *item),
+        // A written type's refusal cannot explain away an unreadable ZIR row or range.
+        BodyError::Convert { item, refused: Refused::Bad(row), .. } => Some(HeadError::infrastructure(*item,
+            Infrastructure::BodySource { item: *item, cause: TextAt::Row(*row) },
+        )),
+        BodyError::Convert { item, refused: Refused::Text(cause), .. } => Some(HeadError::infrastructure(*item,
+            Infrastructure::BodySource { item: *item, cause: *cause },
+        )),
+        BodyError::Convert { item, refused: Refused::Check(error), .. } if table_infrastructure(error) =>
+            Some(HeadError::infrastructure(*item, Infrastructure::BodyTable { item: *item, cause: Box::new(*error) })),
+        BodyError::Convert { item, why: Some(why), .. } => why_infra_head_error(why, *item),
         BodyError::PatternName { error: crate::resolve::ResolveError::NoText { key }, .. } => Some(HeadError::NoText(*key)),
         BodyError::Const { error, .. } => error.infra_head_error(),
+        BodyError::Table { item, error } =>
+            Some(HeadError::infrastructure(*item, Infrastructure::BodyTable { item: *item, cause: Box::new(*error) })),
         BodyError::Lowered { .. } | BodyError::Calls { .. } | BodyError::Convert { .. } | BodyError::Rounds { .. }
-        | BodyError::Table { .. } | BodyError::PatternName { .. } | BodyError::Traits { .. } | BodyError::NoHead(..)
+        | BodyError::PatternName { .. } | BodyError::Traits { .. } | BodyError::NoHead(..)
         | BodyError::NoBody(..) | BodyError::Made { .. } => None,
     }
+}
+
+// A checker key alone cannot identify the enclosing library item. Use the
+// required-body request key, which projects back to the original owner.
+fn body_metadata_error(owner: ItemKey, what: &'static str) -> super::heads::HeadError {
+    let want = super::heads::Want::Fn(super::anon::body_need_key(owner));
+    super::heads::HeadError::filed(want, super::head_record::HeadAt::Fn(owner), what)
+}
+
+// OwnTys::view also validates the split in the base's record-name column.
+pub(super) fn table_infrastructure(error: &tc::CheckError) -> bool {
+    matches!(error,
+        tc::CheckError::Malformed(tc::Malformed::Overlay { .. } | tc::Malformed::List { column: "types.record_names", .. })
+        | tc::CheckError::Limit(tc::Limit::Table | tc::Limit::Allocation(_) | tc::Limit::SoaLayoutAllocation
+            | tc::Limit::Narrowed(_) | tc::Limit::Interner)
+    )
 }
 
 pub(super) fn check_infra_head_error(error: &CheckFail) -> Option<super::heads::HeadError> {
     match error {
         CheckFail::Head { error, .. } => head_infra_error(error),
         CheckFail::Const { error, .. } => error.infra_head_error(),
-        CheckFail::Gap { .. } | CheckFail::NothingToFill { .. } | CheckFail::Buckets { .. } | CheckFail::Tables { .. }
+        CheckFail::Check { owner, error } if table_infrastructure(error) => {
+            let item = super::anon::body_need_key(*owner);
+            Some(HeadError::infrastructure(item, Infrastructure::BodyTable { item, cause: Box::new(*error) }))
+        }
+        CheckFail::Frame { owner, error } => {
+            use blaze_mem::MemError;
+            // MemError is not Clone, but every field is Copy. Keep the full typed
+            // cause when projecting a borrowed failure into an owned diagnostic.
+            let cause = match *error {
+                MemError::Reserve { tag, bytes, os } => MemError::Reserve { tag, bytes, os },
+                MemError::Commit { tag, bytes, os } => MemError::Commit { tag, bytes, os },
+                MemError::Exhausted { tag, reserved, wanted } => MemError::Exhausted { tag, reserved, wanted },
+                MemError::TooLarge { tag, what, wanted } => MemError::TooLarge { tag, what, wanted },
+                MemError::Evict { tag, os } => MemError::Evict { tag, os },
+            };
+            Some(HeadError::infrastructure(super::anon::body_need_key(*owner),
+                Infrastructure::Frame { owner: *owner, cause: cause.into() },
+            ))
+        }
+        CheckFail::Tables { owner, error } => Some(HeadError::infrastructure(super::anon::body_need_key(*owner),
+            Infrastructure::ImplTables { owner: *owner, cause: Box::new(error.clone()) },
+        )),
+        CheckFail::Buckets { owner, error: super::buckets::Unfilled::Rows(error) } =>
+            Some(HeadError::rows(super::heads::Want::Fn(super::anon::body_need_key(*owner)), *error)),
+        CheckFail::Gap { .. } | CheckFail::NothingToFill { .. } | CheckFail::Buckets { .. }
         | CheckFail::ImplQuestion { .. } | CheckFail::Check { .. } | CheckFail::Diags { .. } | CheckFail::Rounds { .. }
-        | CheckFail::Resolve { .. } | CheckFail::ReadsDiffer { .. } | CheckFail::InlineFor { .. } | CheckFail::Frame { .. } => None,
+        | CheckFail::Resolve { .. } | CheckFail::ReadsDiffer { .. } | CheckFail::InlineFor { .. } => None,
     }
 }
 
@@ -573,15 +655,16 @@ impl<'n> LitTable<'n> {
     /// Every literal of `body`, read where it was written (`ZirBodyView::text_at`), never at its site.
     /// `alloc`: kept with the checked body in [`Consts`] past the body's check, so the store's
     /// own allocator (`store.tys.alloc()`), never the per-body scratch.
-    fn of(view: &ZirBodyView<'_>, body: &TypeckBody, item: ItemKey, source: &'n str, alloc: Alloc<'static>) -> Result<Self, ConstFail> {
+    fn of(view: &ZirBodyView<'_>, body: &TypeckBody, source: &'n str, alloc: Alloc<'static>) -> Result<Self, LiteralError> {
         let text = if view.expansion_keys.is_empty() && core::ptr::eq(view.item(), source) {
             Cow::Borrowed(source)
         } else {
             Cow::Owned(String::new())
         };
         let mut t = LitTable { text, exprs: (Vec::new_in(alloc), Vec::new_in(alloc)), pats: (Vec::new_in(alloc), Vec::new_in(alloc)) };
-        let put = |text: &mut Cow<'n, str>, range: blaze_zir::body::BodyRange| -> Result<Range, ConstFail> {
-            let s = view.text_at(range).map_err(|_| ConstFail::Literal { item })?;
+        let index = |value| blaze_own::blaze_int::len32(value).map_err(LiteralError::Overflow);
+        let put = |text: &mut Cow<'n, str>, range: blaze_zir::body::BodyRange| -> Result<Range, LiteralError> {
+            let s = view.text_at(range).map_err(LiteralError::Source)?;
             if let Cow::Borrowed(_) = text {
                 if let Some(raw) = view.item_relative(range) {
                     return Ok(Range { start: raw.start, end: raw.end });
@@ -590,24 +673,26 @@ impl<'n> LitTable<'n> {
             // If a synthetic expansion has no expansion key, preserve all
             // preceding source offsets by materializing the borrowed text.
             let text = text.to_mut();
-            let start = u32::try_from(text.len()).map_err(|_| ConstFail::Literal { item })?;
+            let start = index(text.len())?;
             text.push_str(s);
-            let end = u32::try_from(text.len()).map_err(|_| ConstFail::Literal { item })?;
+            let end = index(text.len())?;
             Ok(Range { start, end })
         };
         let typed = body.view(tc::PTys::EMPTY);
         for (i, e) in body.exprs.iter().enumerate() {
             if let tc::Expr::Lit(_) = e {
-                let id = ExprId(u32::try_from(i).map_err(|_| ConstFail::Literal { item })?);
-                let r = put(&mut t.text, view.expr_range(typed.source_expr(id)).map_err(|_| ConstFail::Literal { item })?)?;
+                let id = ExprId(index(i)?);
+                let range = view.expr_range(typed.source_expr(id)).map_err(TextAt::Row).map_err(LiteralError::Source)?;
+                let r = put(&mut t.text, range)?;
                 t.exprs.0.push(id);
                 t.exprs.1.push(r);
             }
         }
         for (i, p) in body.pats.iter().enumerate() {
             if let tc::Pat::Lit(_) | tc::Pat::NegLit(_) = p {
-                let id = PatId(u32::try_from(i).map_err(|_| ConstFail::Literal { item })?);
-                let r = put(&mut t.text, view.pat_range(typed.source_pat(id)).map_err(|_| ConstFail::Literal { item })?)?;
+                let id = PatId(index(i)?);
+                let range = view.pat_range(typed.source_pat(id)).map_err(TextAt::Row).map_err(LiteralError::Source)?;
+                let r = put(&mut t.text, range)?;
                 t.pats.0.push(id);
                 t.pats.1.push(r);
             }
@@ -638,8 +723,8 @@ fn literal_ranges_borrow_only_the_lowered_source() {
     let item = crate::must_some(pair, "fixture constant");
     let body = crate::must_ok(lower_fn(names, prepared, &mut keys, &mut store, item), "lower PAIR");
     let view = body.lowered.view();
-    let direct = crate::must_ok(LitTable::of(&view, &body.typeck, body.owner, view.item(), a()), "source literals");
-    let rewritten = crate::must_ok(LitTable::of(&view, &body.typeck, body.owner, "different source", a()), "rewritten literals");
+    let direct = crate::must_ok(LitTable::of(&view, &body.typeck, view.item(), a()), "source literals");
+    let rewritten = crate::must_ok(LitTable::of(&view, &body.typeck, "different source", a()), "rewritten literals");
     assert!(matches!(&direct.text, Cow::Borrowed(_)));
     assert!(matches!(&rewritten.text, Cow::Owned(_)));
     assert_eq!(direct.exprs.0.len(), 2);
@@ -649,6 +734,101 @@ fn literal_ranges_borrow_only_the_lowered_source() {
         assert_eq!(direct.lend().expr(id), Some(expected));
         assert_eq!(rewritten.lend().expr(id), Some(expected));
     }
+    // A signature has no expression ranges for the checked body's literals.
+    let mut cfg = super::heads::CrateCfg::atoms_only(&[]);
+    let signature = crate::must_ok(
+        blaze_zir::body::lower_signature("fn empty() {}", blaze_zir::body::Edition::E2024, &mut cfg, a()),
+        "empty signature",
+    );
+    let error = crate::must_some(LitTable::of(&signature.view(), &body.typeck, view.item(), a()).err(), "missing literal row");
+    assert!(matches!(&error, LiteralError::Source(TextAt::Row(blaze_zir::body::BadRow { column: "expr_ranges", .. }))));
+    let first = crate::must_some(direct.exprs.0.first(), "first literal");
+    let source = body.typeck.view(tc::PTys::EMPTY).source_expr(*first);
+    let row = crate::must_some(signature.view().expr_range(source).err(), "missing literal expression");
+    let range = crate::must_ok(view.expr_range(source), "first literal range");
+    let other = TextAt::OtherView(range);
+    let malformed = TextAt::Malformed(range);
+    for (failure, expected) in [(error, TextAt::Row(row)), (LiteralError::Source(other), other), (LiteralError::Source(malformed), malformed)] {
+        let failure = failure.in_body(&body);
+        assert!(matches!(failure.infra_head_error(), Some(HeadError::Item(key, why))
+            if key == body.item && matches!(why.as_ref(), Why::Infrastructure(detail)
+                if matches!(detail.as_ref(), Infrastructure::BodySource { cause, .. } if *cause == expected))));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_conversion_never_files_an_anonymous_refusal() {
+    let owner = ItemKey(7);
+    let key = super::anon::need_key(owner);
+    let mut maps = super::heads::Maps::new_in(super::tables::head_tests::a());
+    let row = blaze_zir::body::BadRow { column: "expr_ranges", tag: 0 };
+    for refused in [Refused::Bad(row), Refused::Text(TextAt::Row(row)), Refused::Check(tc::CheckError::Limit(tc::Limit::Table))] {
+        let convert = || BodyError::Convert {
+            item: key, refused, why: Some(Why::NeedConst(key, blaze_surface::Range::new(0, 0))), expanded_type: None,
+        };
+        assert!(convert().need_const().is_none());
+        let direct = ConstFail::Body { item: owner, error: convert() };
+        let required = ConstFail::RequiredBody {
+            constant: ItemKey(8), expression: tc::zir::GapText::EMPTY, needed: owner, shown: None,
+            cause: RequiredBodyCause::Lower(convert()),
+        };
+        for failure in [direct, required] {
+            assert!(failure.infra_head_error().is_some());
+            assert!(failure.file_anonymous(&mut maps, key).is_err());
+            assert!(!maps.anon_failed.contains_key(&key));
+        }
+    }
+    let diagnostic = ConstFail::Diag { item: owner, code: Box::from("E0308") };
+    assert!(diagnostic.file_anonymous(&mut maps, key).is_ok());
+    assert!(maps.anon_failed.contains_key(&key));
+}
+
+#[cfg(test)]
+#[test]
+fn malformed_constant_metadata_survives_required_body_wrapping() {
+    let owner = ItemKey(7);
+    let overlay = || tc::CheckError::Malformed(tc::Malformed::Overlay { base: 2, have: 1 });
+    let required = |cause| ConstFail::RequiredBody {
+        constant: ItemKey(8), expression: tc::zir::GapText::EMPTY, needed: owner, shown: None, cause,
+    };
+    assert!(ConstFail::body_table(owner, overlay()).infra_head_error().is_some());
+    assert!(required(RequiredBodyCause::Check(CheckFail::Check { owner, error: overlay() })).infra_head_error().is_some());
+    assert!(required(RequiredBodyCause::Literal).infra_head_error().is_some());
+    assert!(required(RequiredBodyCause::Diagnostic(Box::from("E0308"))).infra_head_error().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn table_and_scratch_failures_retain_the_cause_and_never_file_a_refusal() {
+    let owner = ItemKey(7);
+    let item = super::anon::body_need_key(owner);
+    let mut maps = super::heads::Maps::new_in(super::tables::head_tests::a());
+    let narrowed = blaze_own::blaze_int::Narrowed {
+        value: blaze_own::blaze_int::Value::Unsigned(1 << 32), from: "u64", to: "u32",
+    };
+    for limit in [
+        tc::Limit::Table, tc::Limit::SoaLayoutAllocation, tc::Limit::Narrowed(narrowed),
+        tc::Limit::Allocation(blaze_own::AllocFailure::CapacityOverflow { what: "table", len: usize::MAX, additional: 1 }),
+    ] {
+        let error = tc::CheckError::Limit(limit);
+        let lower = ConstFail::Body { item: owner, error: BodyError::Table { item, error } };
+        for failure in [lower, ConstFail::body_table(owner, error)] {
+            assert!(matches!(failure.infra_head_error(), Some(HeadError::Item(key, why))
+                if key == item && matches!(why.as_ref(), Why::Infrastructure(detail)
+                    if matches!(detail.as_ref(), Infrastructure::BodyTable { cause, .. } if **cause == error))));
+            assert!(failure.file_anonymous(&mut maps, item).is_err());
+        }
+    }
+    let error = blaze_mem::MemError::Exhausted { tag: blaze_mem::Tag::Infer, reserved: 1, wanted: 2 };
+    let failure = ConstFail::Check { item: owner, error: CheckFail::Frame { owner, error } };
+    assert!(matches!(failure.infra_head_error(), Some(HeadError::Item(key, why))
+        if key == item && matches!(why.as_ref(), Why::Infrastructure(detail)
+            if matches!(detail.as_ref(), Infrastructure::Frame { owner: got, cause }
+                if *got == owner && matches!(cause.as_ref(),
+                    blaze_mem::MemError::Exhausted { tag: blaze_mem::Tag::Infer, reserved: 1, wanted: 2 })))));
+    assert!(failure.file_anonymous(&mut maps, item).is_err());
+    assert!(!maps.anon_failed.contains_key(&item));
 }
 
 /// One checked owner body the evaluator reads: its types in its own table (`tys`). Shared across
@@ -822,6 +1002,9 @@ struct ConstsWorld<'w, 'c, 'n, S> {
     records: &'w [Evaluated],
     tables: Option<&'w ConstsIndex<'n>>,
     prechecked: Option<PrecheckedBody<'w, 'c, 'n>>,
+    /// Fetch can signal only Missing. Return a malformed overlay to the
+    /// evaluation step before it retries a need or publishes a record.
+    table_error: core::cell::OnceCell<(ItemKey, tc::CheckError)>,
     /// The last trait's constant [`ConstWorld::resolve`] asked the solver for and had refused
     /// (const_select.rs): the step's typed refusal when the evaluation stops there.
     selected: core::cell::Cell<Option<super::const_select::ConstSelectRefused>>,
@@ -1183,10 +1366,14 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
             Some(entry) => (entry.owner, Some(entry.root), entry.skip_adjusts),
             None => (item, None, None),
         };
+        let malformed = |error| {
+            let _first_error = self.table_error.get_or_init(|| (owner, error));
+            Missing
+        };
         if let Some(pre) = self.prechecked {
             if pre.owner == owner {
                 if let Some(pl) = self.tables.and_then(|t| t.prechecked_lits.get(&owner)) {
-                    let tys = pre.body.tys.view(&self.store.tys).map_err(|_| Missing)?;
+                    let tys = pre.body.tys.view(&self.store.tys).map_err(malformed)?;
                     let mut view = pre.body.typeck.view(tys);
                     if let Some(root) = root_override {
                         view.root = root;
@@ -1200,7 +1387,7 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
         }
         let &idx = self.tables.and_then(|t| t.body_by_key.get(&owner)).ok_or(Missing)?;
         let b = self.bodies.get(idx).ok_or(Missing)?;
-        let tys = b.tys.view(&self.store.tys).map_err(|_| Missing)?;
+        let tys = b.tys.view(&self.store.tys).map_err(malformed)?;
         let mut view = b.typeck.view(tys);
         // A const block's or promoted borrow's body: its owner's, evaluated from the root (const_at.rs).
         if let Some(root) = root_override {
@@ -1646,9 +1833,9 @@ impl<'n> Consts<'n> {
         let Some(trait_) = self.trait_of_const(&*r, declared) else {
             return Err(ConstFail::TraitConstNoSelf { item: declared, constant: declared });
         };
-        let full = |_| ConstFail::Eval(Box::from("the constant evaluator's type table is full"));
-        let self_arg = ground.intern(self_ty).map_err(full)?;
-        let args = ground.intern_list(&[self_arg]).map_err(full)?;
+        let table_error = |error| ConstFail::body_table(declared, error);
+        let self_arg = ground.intern(self_ty).map_err(table_error)?;
+        let args = ground.intern_list(&[self_arg]).map_err(table_error)?;
         super::const_select::select_made(r, declared, trait_, args, ground, alloc)
     }
 
@@ -1850,12 +2037,8 @@ impl<'n> Consts<'n> {
                 let row = self.record_by_key(key).ok_or(ConstFail::MissingRecord { item, key })?;
                 (int_of(&row.record), self.body_prim_ty(item))
             }
-            Err(e) if !anonymous || super::const_open::needed_first(&e).is_some() || e.infra_head_error().is_some() => return Err(e),
-            Err(e) => {
-                r.store.maps.noted_const_result(c);
-                r.store.maps.anon_failed.insert(c, format!("{e}").into_boxed_str());
-                return Ok(());
-            }
+            Err(e) if anonymous => return e.file_anonymous(&mut r.store.maps, c),
+            Err(e) => return Err(e),
         };
         match bits {
             Some(bits) => {
@@ -1991,6 +2174,7 @@ impl<'n> Consts<'n> {
                 records: &self.records,
                 tables: self.index.as_ref(),
                 prechecked: active_pre,
+                table_error: core::cell::OnceCell::new(),
                 selected: core::cell::Cell::new(None),
                 project: super::const_project::ProjectAsk::new(r.buckets.as_ref()),
                 alloc,
@@ -2032,6 +2216,10 @@ impl<'n> Consts<'n> {
             };
             let asked = world.project.into_asked();
             let inputs = r.store.maps.finish_capture(capture);
+            if let Some((owner, error)) = world.table_error.into_inner() {
+                out = Err(ConstFail::body_table(owner, error));
+                break;
+            }
             let step = match answer {
                 Ok(Answer::Done(rec)) => {
                     let key = self.insert_record(alloc, blaze_build::Instance { item: n.item, args: n.args }, rec, inputs);
@@ -2194,7 +2382,7 @@ impl<'n> Consts<'n> {
         let alloc = r.store.work_alloc();
         if let Some(pre) = prechecked.filter(|p| p.owner == owner) {
             first_diag(owner, pre.checked)?;
-            let tv = pre.body.typeck.view(body_types(&pre.body.tys, r.store)?);
+            let tv = pre.body.typeck.view(body_types(owner, &pre.body.tys, r.store)?);
             let exec = tc::CheckedExecBody::from_published(&tv, pre.checked)
                 .ok_or_else(|| ConstFail::Eval("unprojected prechecked constant owner".into()))?;
             let has_lits = self.index.as_ref().is_some_and(|ix| ix.prechecked_lits.contains_key(&owner));
@@ -2202,7 +2390,7 @@ impl<'n> Consts<'n> {
                 let view = pre.body.lowered.view();
                 let text = pre.body.expanded_text.or_else(|| owner_text(r, owner))
                     .ok_or(ConstFail::Body { item: owner, error: BodyError::NoHead(owner) })?;
-                let lits = LitTable::of(&view, &pre.body.typeck, owner, text, r.store.tys.alloc())?;
+                let lits = LitTable::of(&view, &pre.body.typeck, text, r.store.tys.alloc()).map_err(|error| error.in_body(pre.body))?;
                 let hash = hash_text(text);
                 if build.is_none() && !pre.checked.closures.is_empty() {
                     let generics = r.store.fns.get(&owner).map_or(0, |h| h.parent + h.own);
@@ -2270,8 +2458,7 @@ impl<'n> Consts<'n> {
                 .map_err(|error| ConstFail::Check { item, error })?;
         }
         let mut checked = {
-            let view = lowered.lowered.view();
-            let spell = Spelling::of(&view).map_err(|why| ConstFail::Spelling { item, why })?;
+            let spell = Spelling::of_body(&lowered).map_err(|why| ConstFail::Spelling { item, why })?;
             let scope = lowered.scope(&spell);
             check_body(r, &lowered, &scope).map_err(|error| ConstFail::Check { item, error })?
         };
@@ -2301,7 +2488,7 @@ impl<'n> Consts<'n> {
                 }
             }
             let text = owner_text(r, item).ok_or(ConstFail::Body { item, error: BodyError::NoHead(item) })?;
-            let lits = LitTable::of(&view, &lowered.typeck, item, text, r.store.tys.alloc())?;
+            let lits = LitTable::of(&view, &lowered.typeck, text, r.store.tys.alloc()).map_err(|error| error.in_body(&lowered))?;
             (lits, text)
         };
         // Its closures' facts, by the build's one rule (`run::ClosureTable::add`): a closure
@@ -2310,7 +2497,7 @@ impl<'n> Consts<'n> {
         if !checked.closures.is_empty() {
             let alloc = r.store.work_alloc();
             let generics = r.store.fns.get(&item).map_or(0, |h| h.parent + h.own);
-            let tys = body_types(&lowered.tys, r.store)?;
+            let tys = body_types(item, &lowered.tys, r.store)?;
             let view = lowered.typeck.view(tys);
             let exec = tc::CheckedExecBody::from_published(&view, &checked)
                 .ok_or_else(|| ConstFail::Eval("unprojected constant owner".into()))?;
@@ -2320,8 +2507,8 @@ impl<'n> Consts<'n> {
     }
 }
 
-fn body_types<'a>(tys: &'a tc::OwnTys<'_>, store: &'a Store<'_>) -> Result<tc::PTys<'a>, ConstFail> {
-    tys.view(&store.tys).map_err(|e| ConstFail::Eval(format!("constant body type table: {e:?}").into_boxed_str()))
+fn body_types<'a>(owner: ItemKey, tys: &'a tc::OwnTys<'_>, store: &'a Store<'_>) -> Result<tc::PTys<'a>, ConstFail> {
+    tys.view(&store.tys).map_err(|error| ConstFail::body_table(owner, error))
 }
 
 fn first_diag(item: ItemKey, checked: &Checked<'_>) -> Result<(), ConstFail> {
@@ -2352,7 +2539,9 @@ fn resolve_body_root(owner: ItemKey, at: BodyRoot, typeck: &TypeckBody, checked:
             return Ok(id);
         }
         let Ok(i) = typeck.source_exprs.binary_search(&id) else { return Err(error) };
-        u32::try_from(i).map(ExprId).map_err(|_| error)
+        blaze_own::blaze_int::len32(i).map(ExprId).map_err(|cause| {
+            ConstFail::body_table(owner, tc::CheckError::Limit(tc::Limit::Narrowed(cause)))
+        })
     };
     let at = match at {
         BodyRoot::Block(block) => BodyRoot::Block(dense(block, ConstFail::NotConstBlock { owner, block })?),

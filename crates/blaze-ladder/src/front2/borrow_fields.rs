@@ -1973,9 +1973,8 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                         self.owner_clauses_incomplete = true;
                     }
                 }
-                if let Err(error) = r.store.ensure_assoc_regions(r.names, r.keys, lib) {
+                if let Err(error) = r.store.ensure_assoc_regions_checked(r.names, r.keys, lib) {
                     self.owner_clauses_incomplete = true;
-                    let error = crate::front2::heads::HeadError::rows(Want::Members(lib), error);
                     super::note_unread(&mut self.unread, FactUnread::Unmade {
                         item: tr, why: AdtUnmade::Head(super::HeadClass::of(&error)), what: "a conditional Copy supertrait's associated regions",
                     });

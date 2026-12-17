@@ -30,6 +30,8 @@ use crate::resolve::{Kind, Ns, Paths, ResolveError};
 /// Why a written type has no portable type yet.
 #[derive(Debug)]
 pub enum Why {
+    /// Evidence of a front-end failure owned by this error.
+    Infrastructure(Box<super::heads::Infrastructure>),
     /// The head of this item (an ADT's generics, a trait's generics, defaults and associated
     /// types) is needed first: lower it, then run this again.
     Need(LibKey),
@@ -125,9 +127,21 @@ pub struct AliasRegions {
     pub slots: OwnedVec<'static, AliasSlot>,
 }
 
+impl Why {
+    pub(super) fn body_source(item: LibKey, cause: TextAt) -> Self {
+        Self::Infrastructure(Box::new(super::heads::Infrastructure::BodySource { item, cause }))
+    }
+}
+
 impl From<super::rows::RowsError> for Why {
     fn from(error: super::rows::RowsError) -> Self {
-        program(format!("{error}"), Range::new(0, 0))
+        Self::Infrastructure(Box::new(super::heads::Infrastructure::Rows(error)))
+    }
+}
+
+impl From<blaze_own::blaze_int::Narrowed> for Why {
+    fn from(error: blaze_own::blaze_int::Narrowed) -> Self {
+        Self::Infrastructure(Box::new(super::heads::Infrastructure::Narrowed(error)))
     }
 }
 

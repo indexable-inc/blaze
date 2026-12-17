@@ -824,7 +824,7 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
         };
         // Legacy bodies skip check_effect_rows in typeck. Keep the same
         // guarantee for recursive calls as for calls from another item.
-        Ok(Some(callee.callee_effect_row(head.front_function())))
+        Ok(Some(blaze_driver::edition::CalleeEdition::new(callee).callee_effect_row(head.front_function())))
     }
     fn fn_using_caps(&self, _: Seal, item: ItemKey) -> Fetch<Option<blaze_air::const_eval_seam::ConstUsingCaps>> {
         // Both World tracking flags stay false. An absent row or withheld
