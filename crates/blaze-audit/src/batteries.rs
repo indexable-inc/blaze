@@ -330,10 +330,6 @@ fn text(s: &str) -> Value<Global> {
     s.to_value(Global)
 }
 
-fn texts(items: &[String]) -> Value<Global> {
-    Value::List(blaze_own::Vec::from_iter_in(items.iter().map(|it| text(it)), Global))
-}
-
 impl ToValue<Global> for BatteryFinding {
     fn to_value(&self, _: Global) -> Value<Global> {
         let mut map = Map::with_capacity_in(10, Global);
@@ -346,7 +342,7 @@ impl ToValue<Global> for BatteryFinding {
         put(&mut map, "std_drop_in", Value::Bool(self.std_drop_in));
         put(&mut map, "note", text(self.note));
         put(&mut map, "exclusive_transitive_count", self.exclusive_transitive_count.to_value(Global));
-        put(&mut map, "required_by", texts(&self.required_by));
+        put(&mut map, "required_by", crate::report::texts(&self.required_by));
         Value::Map(map)
     }
 }

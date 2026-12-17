@@ -33,7 +33,8 @@ use core::ops::Range;
 
 use blaze_c::CDialect;
 use blaze_data::{Cursor, FromValue, ShapeError, Value};
-use blaze_own::{Alloc, BTreeMap, String, Vec};
+use blaze_own::cap::BrandedVec;
+use blaze_own::{Alloc, BTreeMap, BrandedAlloc, LinearGuard, String, Vec};
 use blaze_toml::{Document, Item};
 
 pub use blaze_c::CSafetyMode;
@@ -601,14 +602,20 @@ fn read_c_unit<'a>(
         })
     })?;
     if defines.len() > 1 {
-        let mut names = Vec::with_capacity_in(defines.len().min(crate::MAX_INITIAL_CAPACITY), alloc);
-        names.extend(defines.iter().enumerate().map(|(index, define)| (define.name.as_str(), index)));
-        names.sort_unstable();
-        for (left, right) in names.iter().zip(names.iter().skip(1)) {
-            if left.0 == right.0 {
-                return Err(c.field(DEFINES)?.index(right.1)?.invalid("C definition", &Says("name already defined")));
+        BrandedAlloc::scope(alloc, |cx| {
+            let names = BrandedVec::with_capacity_in(cx, defines.len().min(crate::MAX_INITIAL_CAPACITY));
+            let mut names = LinearGuard::new(names, |v| v.free(cx));
+            for (index, define) in defines.iter().enumerate() {
+                names.push(cx, (define.name.as_str(), index));
             }
-        }
+            names.sort_unstable();
+            for (left, right) in names.iter().zip(names.iter().skip(1)) {
+                if left.0 == right.0 {
+                    return Err(c.field(DEFINES)?.index(right.1)?.invalid("C definition", &Says("name already defined")));
+                }
+            }
+            Ok(())
+        })?;
     }
     let link_libs = read_c_list(c, table, LINK_LIBS, |entry, text| {
         if text.is_empty() || !text.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-')) {

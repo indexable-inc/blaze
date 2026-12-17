@@ -24,6 +24,7 @@ use alloc::alloc::Global;
 use core::fmt::Write as _;
 
 use blaze_data::{Map, ToValue, Value};
+use blaze_own::CollectIn;
 
 use crate::policy::{Accept, Severity};
 
@@ -65,8 +66,8 @@ fn opt_text(text: &Option<String>) -> Value<Global> {
     text.as_deref().to_value(Global)
 }
 
-fn texts(texts: &[String]) -> Value<Global> {
-    Value::List(blaze_own::Vec::from_iter_in(texts.iter().map(|it| text(it)), Global))
+pub(crate) fn texts(items: &[String]) -> Value<Global> {
+    Value::List(items.iter().map(|item| text(item)).collect_in(Global))
 }
 
 impl ToValue<Global> for Severity {

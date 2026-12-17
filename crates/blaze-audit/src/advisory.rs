@@ -33,6 +33,7 @@ use blaze_semver::VersionReq;
 use blaze_toml::Item;
 
 use crate::date::Date;
+use crate::report::texts;
 
 /// The largest advisory file read: 256 KiB. Real ones are a few KiB; the largest some tens.
 pub const MOST_ADVISORY_BYTES: usize = 256 << 10;
@@ -243,15 +244,6 @@ fn text_value(text: &str) -> Value<Global> {
     Value::Text(blaze_own::String::from_str_in(text, Global))
 }
 
-/// A TOML list of `items`.
-fn strings(items: &[String]) -> Value<Global> {
-    let mut out = blaze_own::Vec::new_in(Global);
-    for item in items {
-        out.push(text_value(item));
-    }
-    Value::List(out)
-}
-
 /// `key = value` into `table`, when there is a value.
 fn put(table: &mut Map<Global>, key: &str, value: Option<Value<Global>>) {
     if let Some(value) = value {
@@ -411,7 +403,7 @@ impl Advisory {
         // Every table's keys are put in sorted order: the writer keeps insertion order, and
         // a render is the same bytes for the same advisory.
         let text = |it: &Option<String>| it.as_deref().map(text_value);
-        let list = |it: &[String]| (!it.is_empty()).then(|| strings(it));
+        let list = |it: &[String]| (!it.is_empty()).then(|| texts(it));
         let mut head = Map::new_in(Global);
         put(&mut head, "aliases", list(&self.aliases));
         put(&mut head, "categories", list(&self.categories));
@@ -435,7 +427,7 @@ impl Advisory {
             // `functions` is sorted by path.
             let mut functions = Map::new_in(Global);
             for (path, ranges) in &self.functions {
-                put(&mut functions, path, Some(strings(ranges)));
+                put(&mut functions, path, Some(texts(ranges)));
             }
             put(&mut affected, "functions", Some(Value::Map(functions)));
         }
@@ -445,7 +437,7 @@ impl Advisory {
         }
         if self.informational.is_none() || !self.patched.is_empty() || !self.unaffected.is_empty() {
             let mut versions = Map::new_in(Global);
-            put(&mut versions, "patched", Some(strings(&self.patched)));
+            put(&mut versions, "patched", Some(texts(&self.patched)));
             put(&mut versions, "unaffected", list(&self.unaffected));
             put(&mut doc, "versions", Some(Value::Map(versions)));
         }
