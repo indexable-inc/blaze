@@ -216,7 +216,7 @@ impl App {
                 let now = self.learn.borrow().run.as_ref().and_then(|r| r.view().map(|v| v.order.to_vec())).unwrap_or_default();
                 // Reject malformed orders before applying even the first move.
                 let mut seen = vec![false; now.len()];
-                if order.len() != now.len() || order.iter().any(|&i| i >= seen.len() || core::mem::replace(&mut seen[i], true)) {
+                if order.len() != now.len() || order.iter().any(|&i| seen.get_mut(i).map_or(true, |slot| core::mem::replace(slot, true))) {
                     eprintln!("harness-native: learn: the page's order {order:?} is not a permutation of {now:?}");
                     return;
                 }

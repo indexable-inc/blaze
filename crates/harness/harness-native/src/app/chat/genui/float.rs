@@ -121,7 +121,7 @@ fn popover(v: View<'_>, node: &Value, menu: bool, kids: &[&Value], depth: usize,
         let events: Vec<(String, Value)> = toggle.iter().filter(|_| !hover).map(|h| (h.clone(), Value::Bool(!open))).collect();
         arm(trigger, (!events.is_empty()).then(|| sends(cell, &events, b.fx.shared())).as_deref());
         b.next = Within::Trigger(events);
-        children(trigger, &kids[..kids.len().min(1)], depth + 1, b);
+        children(trigger, kids.get(..1).unwrap_or_default(), depth + 1, b);
     }
     let Some(f) = v.part("float") else { return };
     let gap = view::prefab(v.entity().world(), "hn.GenFloat").and_then(|p| p.try_cloned::<&Side>()).map_or(0.0, |s| s.dy);
@@ -136,9 +136,9 @@ fn popover(v: View<'_>, node: &Value, menu: bool, kids: &[&Value], depth: usize,
     };
     match (context, v.part("at")) {
         (true, Some(at)) => {
-            let off = b.live.as_deref().and_then(|l| l.context.get(&id).copied()).unwrap_or_default();
+            let [dx, dy] = b.live.as_deref().and_then(|l| l.context.get(&id).copied()).unwrap_or_default();
             let r = trigger.entity().try_cloned::<&Laid>().unwrap_or_default();
-            let point = Laid { x: r.x + off[0], y: r.y + off[1], w: 0.0, h: 0.0 };
+            let point = Laid { x: r.x + dx, y: r.y + dy, w: 0.0, h: 0.0 };
             if at.entity().try_cloned::<&Laid>() != Some(point) {
                 at.set(point);
             }

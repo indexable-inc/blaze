@@ -303,7 +303,7 @@ const DEVICE: DeviceAttributes<'static> = DeviceAttributes {
 #[must_use]
 pub fn bounded_grid(cols: u16, rows: u16) -> (u16, u16) {
     let cols = cols.clamp(1, 2048);
-    let max_rows = (1_048_576 / u32::from(cols)).min(4096) as u16;
+    let max_rows = u16::try_from(1_048_576 / u32::from(cols)).unwrap_or(u16::MAX).min(4096);
     (cols, rows.clamp(1, max_rows))
 }
 
@@ -487,8 +487,9 @@ impl Term {
     #[must_use]
     pub fn scrollbar(&self) -> Scrollbar {
         let pages = &self.term.screen().pages;
-        let (total, rows) = (pages.total() as u64, pages.rows() as u64);
-        let offset = (pages.active_top() - self.scrollback()) as u64;
+        let total = u64::try_from(pages.total()).unwrap_or(u64::MAX);
+        let rows = u64::try_from(pages.rows()).unwrap_or(u64::MAX);
+        let offset = u64::try_from(pages.active_top() - self.scrollback()).unwrap_or(u64::MAX);
         Scrollbar { total, offset, len: rows }
     }
 
@@ -614,16 +615,17 @@ impl Term {
         ((r0, c0), (r1, c1)): ((i64, u16), (i64, u16)),
     ) -> Result<String<Alloc<'static>>, TermError> {
         let pages = &self.term.screen().pages;
-        let top = pages.active_top() as i64;
-        let last = pages.rows() as i64 - 1;
+        let top = i64::try_from(pages.active_top()).unwrap_or(i64::MAX);
+        let last = i64::try_from(pages.rows()).unwrap_or(i64::MAX) - 1;
         if r1 < -top || r0 > last {
             return Ok(String::new_in(self.alloc.local()));
         }
-        let start = if r0 < -top { (0, 0) } else { ((top + r0) as usize, usize::from(c0)) };
+        let page_row = |r| usize::try_from(top.saturating_add(r)).unwrap_or(0);
+        let start = if r0 < -top { (0, 0) } else { (page_row(r0), usize::from(c0)) };
         let end = if r1 > last {
             (pages.total() - 1, pages.cols())
         } else {
-            ((top + r1) as usize, usize::from(c1) + 1)
+            (page_row(r1), usize::from(c1) + 1)
         };
         self.read_text(start, end, true, self.alloc.local())
     }
@@ -643,12 +645,14 @@ impl Term {
             let to = if r == r1 { c1.min(cells.len()) } else { cells.len() };
             let from = if r == r0 { c0.min(to) } else { 0 };
             let begin = out.len();
-            for &cell in &cells[from..to] {
+            for &cell in cells.iter().take(to).skip(from) {
                 self.append_cell(&mut out, cell, " ")?;
             }
             if r == r1 || !join_wraps || !pages.row(r).wrap {
-                let end = begin + out[begin..].trim_end().len();
-                out.truncate(end);
+                if let Some(line) = out.as_str().get(begin..) {
+                    let end = begin + line.trim_end().len();
+                    out.truncate(end);
+                }
                 if r != r1 {
                     out.try_push('\n')?;
                 }
@@ -712,13 +716,14 @@ impl Term {
             mods,
             consumed_mods: KeyMods::NONE,
             composing: false,
-            utf8: text.map_or(&[][..], str::as_bytes),
+            utf8: text.unwrap_or_default().as_bytes(),
             unshifted_codepoint: unshifted,
         };
         let opts: EncodeOpts = self.term.input_opts(Platform::MacOs, OptionAsAlt::False);
-        let mut size = key::max_len(&event);
+        // Start small even for long input. Only grow after the encoder fills the buffer.
+        let mut size = key::max_len(&event).min(4096);
+        let mut out = Vec::try_with_capacity_in(size, alloc)?;
         loop {
-            let mut out = Vec::try_with_capacity_in(size, alloc)?;
             out.resize(size, 0);
             // On BufferFull discard the partial escape sequence and retry the whole key.
             match key::encode(&event, &opts, &mut out) {
@@ -727,7 +732,10 @@ impl Term {
                     out.truncate(n);
                     return Ok(out);
                 }
-                Err(_) => size = size.saturating_mul(2).max(1),
+                Err(_) => {
+                    size = size.saturating_mul(2).max(1);
+                    out.try_reserve(size - out.len())?;
+                }
             }
         }
     }
@@ -739,7 +747,7 @@ fn push_cp(s: &mut String<Alloc<'_>>, cp: u32) -> Result<(), AllocFailure> {
 
 /// `bytes` as text in `alloc`, each invalid sequence as U+FFFD (std's `from_utf8_lossy`).
 fn lossy_in<'o>(bytes: &[u8], alloc: Alloc<'o>) -> Result<String<Alloc<'o>>, TermError> {
-    let mut s = String::try_with_capacity_in(bytes.len(), alloc)?;
+    let mut s = String::try_with_capacity_in(bytes.len().min(4096), alloc)?;
     for chunk in bytes.utf8_chunks() {
         s.try_push_str(chunk.valid())?;
         if !chunk.invalid().is_empty() {

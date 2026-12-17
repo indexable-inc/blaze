@@ -5,7 +5,7 @@
 use super::*;
 
 /// The tier-3 elements and the props each takes on the wire.
-const PROPS: [(&str, &[&str]); 29] = [
+pub(super) const PROPS: [(&str, &[&str]); 29] = [
     ("Grid", &["columns", "fit", "gap", "pad"]),
     ("Stack", &["align"]),
     ("Layer", &["anchor", "x", "y", "z", "onClick"]),
@@ -44,20 +44,10 @@ const PROPS: [(&str, &[&str]); 29] = [
     ("DropZone", &["label", "onDrop"]),
 ];
 
-pub(super) const TIER3: [&str; 29] = {
-    let mut out = [""; 29];
-    let mut i = 0;
-    while i < 29 {
-        out[i] = PROPS[i].0;
-        i += 1;
-    }
-    out
-};
-
 /// A Layer's anchors, and where a Stack puts its children that have none (its `align`).
 pub(super) const ANCHORS: [&str; 9] = ["top-left", "top", "top-right", "left", "center", "right", "bottom-left", "bottom", "bottom-right"];
 /// The most a Scroll is tall (points), the most tabs and menu items, the longest title or label, the most skeleton lines.
-pub(super) const MAX_SCROLL_H: f64 = 600.0;
+pub(super) const MAX_SCROLL_H: f32 = 600.0;
 const MAX_TABS: usize = 20;
 const MAX_ITEMS: usize = 50;
 const MAX_TITLE: usize = 200;
@@ -95,7 +85,7 @@ pub(super) fn check(node: &Value, within: &Within, a: crate::proto::H) -> Option
     let kind = at(node, "type").as_str().unwrap_or("");
     let p = at(node, "props");
     let kids: &[Value] = at(node, "children").as_list().unwrap_or(&[]);
-    let names = PROPS.iter().find(|(k, _)| *k == kind).map_or(&[][..], |(_, n)| *n);
+    let names: &[&str] = PROPS.iter().find(|(k, _)| *k == kind).map(|(_, n)| *n).unwrap_or(&[]);
     if let Value::Map(m) = p {
         if let Some((k, _)) = m.iter().find(|(k, _)| !names.contains(k) && !super::common::COMMON.contains(k)) {
             let said: String = k.chars().take(32).collect();

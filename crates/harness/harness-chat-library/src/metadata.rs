@@ -179,9 +179,10 @@ fn optional_bytes<A: Allocator + Copy>(path: &std::path::Path, shown: &str, allo
         if n == 0 {
             break;
         }
-        bytes.extend_from_slice(&chunk[..n]);
+        let part = chunk.get(..n).ok_or_else(|| fail(shown, MetadataWhy::TooLarge { most: LIMIT }, alloc))?;
+        bytes.extend_from_slice(part);
     }
-    if bytes.len() as u64 > LIMIT {
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > LIMIT {
         return Err(fail(shown, MetadataWhy::TooLarge { most: LIMIT }, alloc));
     }
     Ok(Some(bytes))
@@ -249,7 +250,7 @@ fn codex_sqlite<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A
     while let Some(r) = rows.next().map_err(|e| sql(e.into()))? {
         let s = |i| text_at(r, i).map(|t| String::from_str_in(t, alloc)).map_err(sql);
         let updated: i64 = r.get(5).map_err(|e| sql(e.into()))?;
-        let meta = SessionMetadata { title: s(1)?, cwd: s(2)?, model: s(3)?, effort: s(4)?, updated_ms: updated.max(0) as u64 };
+        let meta = SessionMetadata { title: s(1)?, cwd: s(2)?, model: s(3)?, effort: s(4)?, updated_ms: u64::try_from(updated).unwrap_or(0) };
         let id = text_at(r, 0).map_err(sql)?;
         all.insert(text_in(alloc, |o| o.str("codex:").str(id)), meta);
     }

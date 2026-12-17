@@ -257,26 +257,20 @@ impl Chord {
 /// Caret notation to bytes: `^[` escape, `^?` DEL, `^@`..`^_` the control characters; anything else as is.
 #[must_use]
 pub fn caret(s: &str) -> Vec<u8> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'^' && i + 1 < b.len() {
-            let c = b[i + 1].to_ascii_uppercase();
-            match c {
-                b'?' => out.push(0x7f),
-                b'@'..=b'_' => out.push(c - b'@'),
-                _ => {
-                    out.push(b'^');
-                    i += 1;
-                    continue;
-                }
+    let mut bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(s.len().min(4096));
+    while let Some((&byte, rest)) = bytes.split_first() {
+        let (decoded, remaining) = if let (b'^', Some((&next, tail))) = (byte, rest.split_first()) {
+            match next.to_ascii_uppercase() {
+                b'?' => (0x7f, tail),
+                c @ b'@'..=b'_' => (c - b'@', tail),
+                _ => (byte, rest),
             }
-            i += 2;
         } else {
-            out.push(b[i]);
-            i += 1;
-        }
+            (byte, rest)
+        };
+        out.push(decoded);
+        bytes = remaining;
     }
     out
 }

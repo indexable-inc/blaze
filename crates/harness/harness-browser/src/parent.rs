@@ -67,7 +67,7 @@ pub fn watch(pid: i32, poster: Poster, alloc: Al) -> Result<(), WatchError> {
     retry_interrupted(|| unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })
         .map_err(|error| WatchError::CloseOnExec { pid, error })?;
     let change = libc::kevent {
-        ident: pid as libc::uintptr_t,
+        ident: libc::uintptr_t::try_from(pid).map_err(|_| WatchError::InvalidPid { pid })?,
         filter: libc::EVFILT_PROC,
         flags: libc::EV_ADD | libc::EV_ONESHOT,
         fflags: libc::NOTE_EXIT,
@@ -87,7 +87,9 @@ pub fn watch(pid: i32, poster: Poster, alloc: Al) -> Result<(), WatchError> {
             let event = retry_interrupted(|| unsafe { libc::kevent(kq.as_raw_fd(), core::ptr::null(), 0, &mut out, 1, core::ptr::null()) });
             let why = blaze_text::text_in(alloc, |o| match event {
                 Ok(1) if out.flags & libc::EV_ERROR != 0 => {
-                    let error = std::io::Error::from_raw_os_error(out.data as i32);
+                    let error = i32::try_from(out.data)
+                        .map(std::io::Error::from_raw_os_error)
+                        .unwrap_or_else(|_| std::io::ErrorKind::InvalidData.into());
                     o.str("daemon watch (pid ").int(pid).str(") reported EV_ERROR: ").put_display(&error)
                 }
                 Ok(1) => o.str("the daemon (pid ").int(pid).str(") exited"),

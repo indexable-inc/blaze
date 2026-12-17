@@ -305,6 +305,13 @@ extern "C-unwind" fn did_update(_this: &AnyObject, _cmd: Sel, _manager: *mut Any
         let Some((at, accuracy, altitude, vertical, secs)) = fix.filter(|f| f.1 >= 0.0) else {
             return fail(&Refusal::NoValidFix);
         };
+        if !secs.is_finite() {
+            return fail(&Refusal::NoValidFix);
+        }
+        // Truncate in milliseconds before conversion. Rounding seconds to nanoseconds first
+        // can advance a fix just below a millisecond boundary. Use only the integer field.
+        let millis = (secs.max(0.0) * 1000.0).trunc();
+        let at_ms = Duration::try_from_secs_f64(millis).map_or(u64::MAX, |whole| whole.as_secs());
         host::with("answering the location requests", |h| {
             for (conn, req) in take_waiting(h) {
                 h.to_conn(
@@ -315,7 +322,7 @@ extern "C-unwind" fn did_update(_this: &AnyObject, _cmd: Sel, _manager: *mut Any
                         longitude: at.longitude,
                         accuracy_m: accuracy,
                         altitude_m: (vertical > 0.0).then_some(altitude),
-                        at_ms: (secs * 1000.0).max(0.0) as u64,
+                        at_ms,
                     },
                 );
             }

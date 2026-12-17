@@ -14,7 +14,7 @@ use blaze_own::{Alloc, String, Vec};
 use blaze_text::{Put, Show, Shown, Writes};
 use harness_native_flecs::MemberError;
 use harness_native_flecs::prelude::*;
-use harness_native_ui_node_api::Node;
+use harness_native_ui_node_api::{Node, narrow_f32};
 use harness_native_ui_timeline_api::Cue;
 
 /// One cue as found: the node it moves and its member, split at `dot` into the component and the path inside it.
@@ -28,9 +28,9 @@ struct Found {
 
 impl Found {
     /// The member as `(component, path inside it)`.
-    fn parts(&self) -> (&str, &str) {
+    fn parts(&self) -> Option<(&str, &str)> {
         let member = self.c.member.as_str();
-        (&member[..self.dot], &member[self.dot + 1..])
+        Some((member.get(..self.dot)?, member.get(self.dot.checked_add(1)?..)?))
     }
 }
 
@@ -140,30 +140,33 @@ pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(),
     found.sort_unstable_by(|a, b| {
         a.node.cmp(&b.node).then_with(|| a.parts().cmp(&b.parts())).then(a.c.at.total_cmp(&b.c.at)).then(a.cue.cmp(&b.cue))
     });
-    let mut i = 0;
-    while i < found.len() {
-        let first = &found[i];
-        let end = i + found[i..].iter().take_while(|f| f.node == first.node && f.parts() == first.parts()).count();
-        let cues = &found[i..end];
-        let value = match cues.iter().rev().find(|f| f.c.at <= time) {
+    let mut cues = found.iter().peekable();
+    while let Some(first) = cues.next() {
+        let mut active = (first.c.at <= time).then_some(first);
+        while let Some(next) = cues.next_if(|f| f.node == first.node && f.c.member.as_str() == first.c.member.as_str()) {
+            if next.c.at <= time {
+                active = Some(next);
+            }
+        }
+        let value = match active {
             Some(f) => {
                 let k = if f.c.dur <= 0.0 { 1.0 } else { f.c.ease.at((time - f.c.at) / f.c.dur) };
                 // Opposite finite endpoints can overflow an f32 subtraction.
                 // Weight both endpoints so k == 1 lands exactly on the target.
                 let k = f64::from(k);
-                (f64::from(f.c.from) * (1.0 - k) + f64::from(f.c.to) * k) as f32
+                narrow_f32(f64::from(f.c.from) * (1.0 - k) + f64::from(f.c.to) * k)
             }
             None => first.c.from,
         };
-        let (component, path) = first.parts();
-        if let Err(refused) = set(world, first.node, component, path, value) {
+        let result = first.parts().ok_or(Refused::NotDotted)
+            .and_then(|(component, path)| set(world, first.node, component, path, value));
+        if let Err(refused) = result {
             errors.push(CueError {
                 cue: blaze_text::text_in(alloc, |o| o.show(&world.entity_from_id(first.cue).path())),
                 member: String::from_str_in(first.c.member.as_str(), alloc),
                 refused,
             });
         }
-        i = end;
     }
     if errors.is_empty() { Ok(()) } else { Err(CueErrors(errors)) }
 }

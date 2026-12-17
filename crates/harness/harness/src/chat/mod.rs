@@ -178,7 +178,7 @@ pub fn picture_type(head: &[u8]) -> Option<&'static str> {
         Some("image/jpeg")
     } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
         Some("image/gif")
-    } else if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+    } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP".as_slice()) {
         Some("image/webp")
     } else {
         None
@@ -187,6 +187,7 @@ pub fn picture_type(head: &[u8]) -> Option<&'static str> {
 
 // Leave room for base64 expansion and JSON when the adapter sends a turn.
 const PICTURE_BYTES: u64 = 32 << 20;
+const MAX_PICTURES: usize = 64;
 
 fn open_picture(path: &str, remaining: &mut u64) -> err::Result<(std::fs::File, u64)> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -204,7 +205,7 @@ fn open_picture(path: &str, remaining: &mut u64) -> err::Result<(std::fs::File, 
 /// message with one that is not is refused before it is recorded. The error names the path and what is wrong with it.
 pub fn check_pictures(images: &[String]) -> err::Result<()> {
     use std::io::Read;
-    ensure!(images.len() <= 64, "a message takes at most 64 pictures");
+    ensure!(images.len() <= MAX_PICTURES, "a message takes at most {MAX_PICTURES} pictures");
     let mut remaining = PICTURE_BYTES;
     for p in images {
         if !p.starts_with('/') {
@@ -213,7 +214,7 @@ pub fn check_pictures(images: &[String]) -> err::Result<()> {
         let mut head = [0u8; 12];
         let (mut file, _) = open_picture(p, &mut remaining)?;
         let n = file.read(&mut head).with_context(|| format!("reading picture {p}"))?;
-        if picture_type(&head[..n]).is_none() {
+        if head.get(..n).and_then(picture_type).is_none() {
             bail!("{p} is not a PNG, JPEG, GIF or WebP picture");
         }
     }
@@ -330,22 +331,24 @@ impl Store {
             if ev.body.partial() {
                 self.partials.entry(b.to_owned()).or_default().push((at, ev.body.starts()));
             } else if matches!(ev.body, Body::ToolDetail(_)) {
-                if let Some(i) = self.details.insert(b.to_owned(), at) {
-                    self.replay[i] = None;
+                if let Some(previous) = self.details.insert(b.to_owned(), at).and_then(|i| self.replay.get_mut(i)) {
+                    *previous = None;
                 }
             } else if ev.body.whole() {
                 for (i, starts) in self.partials.remove(b).unwrap_or_default() {
-                    if slot.is_none() && starts {
-                        slot = Some(i);
+                    if let Some(partial) = self.replay.get_mut(i) {
+                        if slot.is_none() && starts {
+                            slot = Some(i);
+                        }
+                        *partial = None;
                     }
-                    self.replay[i] = None;
                 }
             }
         }
         self.transcript.apply(ev);
         if matches!(&ev.body, Body::Context(_)) { self.context_updated_ms = ev.ts; }
-        match slot {
-            Some(i) => self.replay[i] = Some(frame),
+        match slot.and_then(|i| self.replay.get_mut(i)) {
+            Some(entry) => *entry = Some(frame),
             None => self.replay.push(Some(frame)),
         }
     }
@@ -382,7 +385,8 @@ pub struct Chat {
 }
 
 pub(crate) fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 impl Chat {
@@ -405,7 +409,8 @@ impl Chat {
         let l = log::read(&bytes, a).map_err(|e| err!("{}: {e}", path.display()))?;
         let file = std::fs::OpenOptions::new().append(true).open(&path)?;
         if let Some((at, len)) = l.torn {
-            file.set_len(l.end as u64).with_context(|| format!("cutting the torn tail off {}", path.display()))?;
+            let end = u64::try_from(l.end).with_context(|| format!("invalid log offset {} in {}", l.end, path.display()))?;
+            file.set_len(end).with_context(|| format!("cutting the torn tail off {}", path.display()))?;
             eprintln!("{oid} chat: {len} bytes at {at} of its log are a torn frame (a crash mid-append); cut off");
         }
         let mut store = Store {
@@ -626,9 +631,10 @@ impl Chat {
     /// The conversation as plain text, its last [`SCREEN_LINES`] lines.
     pub fn screen(&self) -> String {
         let history: Vec<Arc<[u8]>> = self.store.lock().replay.iter().flatten().cloned().collect();
-        let out = text_of_frames(history.iter().map(|f| &f[..]), self.a);
-        let lines: Vec<&str> = out.lines().collect();
-        lines[lines.len().saturating_sub(SCREEN_LINES)..].join("\n") + "\n"
+        let out = text_of_frames(history.iter().map(|f| f.as_ref()), self.a);
+        let mut lines: Vec<&str> = out.lines().rev().take(SCREEN_LINES).collect();
+        lines.reverse();
+        lines.join("\n") + "\n"
     }
 }
 
@@ -641,7 +647,8 @@ pub fn text_of_frames<'f>(frames: impl IntoIterator<Item = &'f [u8]>, a: H) -> S
             if let Ok(ev) = harness_proto::cbor::decode::<Event, H>(payload, a) {
                 out.push_str(&text_of(&ev, a));
             }
-            rest = &rest[used..];
+            let Some(tail) = rest.get(used..) else { break };
+            rest = tail;
         }
     }
     out
@@ -682,7 +689,7 @@ pub fn text_of(ev: &Event, a: H) -> String {
         Body::Note { text } => format!("({text})\n"),
         Body::Error { text } => format!("error: {text}\n"),
         Body::TurnEnd { stop, duration_ms, .. } => {
-            let secs = duration_ms.unwrap_or(0) as f64 / 1000.0;
+            let secs = std::time::Duration::from_millis(duration_ms.unwrap_or(0)).as_secs_f64();
             let what = if stop == "end_turn" { String::new() } else { format!("{stop} \u{00B7} ") };
             format!("({what}{secs:.1}s)\n")
         }

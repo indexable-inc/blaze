@@ -22,6 +22,7 @@ use crate::{MAX_BODY, MAX_PORTS, SendError};
 
 /// The message id every harness message carries (`'hbrw'`), checked on receive.
 pub const MSG_ID: i32 = 0x6862_7277;
+const MSG_ID_WORD: u32 = u32::from_ne_bytes(MSG_ID.to_ne_bytes());
 
 const HEADER: usize = 24;
 const BODY_COUNT: usize = 4;
@@ -31,7 +32,7 @@ const LEN: usize = 4;
 const TRAILER: usize = 64;
 
 const MACH_MSGH_BITS_COMPLEX: u32 = 0x8000_0000;
-const MACH_MSG_TYPE_COPY_SEND: u32 = 19;
+const MACH_MSG_TYPE_COPY_SEND: u8 = 19;
 const MACH_MSG_TYPE_PORT_SEND: u8 = 17;
 const MACH_MSG_PORT_DESCRIPTOR: u8 = 0;
 
@@ -44,33 +45,33 @@ fn pad4(n: usize) -> usize {
 pub fn encode(dest: u32, ports: &[u32], body: &[u8]) -> Result<Vec<u32>, SendError> using alloc: Alloc<'_> {
     // Public callers need not have gone through SendRight::send. Bound both
     // counts before padding, multiplying or narrowing to Mach's u32 fields.
+    let too_big = SendError::TooBig { body: body.len(), ports: ports.len() };
     if ports.len() > MAX_PORTS || body.len() > MAX_BODY {
-        return Err(SendError::TooBig { body: body.len(), ports: ports.len() });
+        return Err(too_big);
     }
     let size = HEADER + BODY_COUNT + PORT_DESC * ports.len() + LEN + pad4(body.len());
+    let wire_size = u32::try_from(size).map_err(|_| too_big)?;
+    let count = u32::try_from(ports.len()).map_err(|_| too_big)?;
+    let body_len = u32::try_from(body.len()).map_err(|_| too_big)?;
     let mut words = Vec::try_with_capacity(size / 4).map_err(|why| SendError::NoMemory { why })?;
-    let bits = MACH_MSG_TYPE_COPY_SEND | MACH_MSGH_BITS_COMPLEX;
-    for w in [bits, size as u32, dest, 0, 0, MSG_ID as u32, ports.len() as u32] {
+    let bits = u32::from(MACH_MSG_TYPE_COPY_SEND) | MACH_MSGH_BITS_COMPLEX;
+    for w in [bits, wire_size, dest, 0, 0, MSG_ID_WORD, count] {
         words.push(w);
     }
     for &p in ports {
         words.push(p);
         words.push(0);
         // pad2 (u16), disposition (u8), type (u8), as the struct's bitfields lay out on a little-endian Mac.
-        words.push(u32::from_ne_bytes([0, 0, MACH_MSG_TYPE_COPY_SEND as u8, MACH_MSG_PORT_DESCRIPTOR]));
+        words.push(u32::from_ne_bytes([0, 0, MACH_MSG_TYPE_COPY_SEND, MACH_MSG_PORT_DESCRIPTOR]));
     }
-    words.push(body.len() as u32);
-    let mut chunks = body.chunks_exact(4);
-    for c in &mut chunks {
-        words.push(u32::from_ne_bytes([c[0], c[1], c[2], c[3]]));
+    words.push(body_len);
+    for chunk in body.chunks(4) {
+        let mut bytes = [0u8; 4];
+        for (dst, &src) in bytes.iter_mut().zip(chunk) {
+            *dst = src;
+        }
+        words.push(u32::from_ne_bytes(bytes));
     }
-    let rest = chunks.remainder();
-    if !rest.is_empty() {
-        let mut last = [0u8; 4];
-        last[..rest.len()].copy_from_slice(rest);
-        words.push(u32::from_ne_bytes(last));
-    }
-    debug_assert_eq!(words.len() * 4, size, "encode: the words written are the size the header says");
     Ok(words)
 }
 
@@ -112,7 +113,7 @@ impl Show for DecodeError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
             Self::Short { at } => _ = out.str("cut short at byte ").int(at),
-            Self::Id { id } => _ = out.str("its id is 0x").hex(id).str(", not harness's 0x").hex(MSG_ID as u32),
+            Self::Id { id } => _ = out.str("its id is 0x").hex(id).str(", not harness's 0x").hex(MSG_ID_WORD),
             Self::NotComplex => _ = out.str("it is not a complex message"),
             Self::HeaderRights => _ = out.str("its header carries an unexpected reply or voucher right"),
             Self::Descriptors { n } => _ = out.str("it carries ").int(n).str(" descriptors, over ").int(MAX_PORTS),
@@ -157,7 +158,7 @@ impl<'a> DropWith<Alloc<'a>> for RecvBuf {
 
 impl RecvBuf {
     pub const LEN: usize = HEADER + BODY_COUNT + PORT_DESC * MAX_PORTS + LEN + MAX_BODY + TRAILER;
-    const WORDS: usize = Self::LEN / 8 + (Self::LEN % 8 != 0) as usize;
+    const WORDS: usize = (Self::LEN + 7) / 8;
 
     /// A zeroed buffer in `alloc` (one block of [`Self::LEN`] bytes, rounded up to words; a drain keeps one).
     pub fn new() -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
@@ -190,10 +191,8 @@ impl RecvBuf {
 }
 
 fn word(b: &[u8], at: usize) -> Result<u32, DecodeError> {
-    match b.get(at..at + 4) {
-        Some(c) => Ok(u32::from_ne_bytes([c[0], c[1], c[2], c[3]])),
-        None => Err(DecodeError::Short { at }),
-    }
+    let bytes = b.get(at..at.saturating_add(4)).ok_or(DecodeError::Short { at })?;
+    Ok(u32::from_ne_bytes(bytes.try_into().map_err(|_| DecodeError::Short { at })?))
 }
 
 fn byte(b: &[u8], at: usize) -> Result<u8, DecodeError> {
@@ -203,16 +202,16 @@ fn byte(b: &[u8], at: usize) -> Result<u8, DecodeError> {
 /// Read a message laid out as [`encode`] does (the bytes from its header on). The body borrows from `b`.
 pub fn decode(b: &[u8]) -> Result<Decoded<'_>, DecodeError> {
     let bits = word(b, 0)?;
-    let size = word(b, 4)? as usize;
+    let size = usize::try_from(word(b, 4)?).map_err(|_| DecodeError::Short { at: 4 })?;
     let b = b.get(..size).ok_or(DecodeError::Short { at: size })?;
     let id = word(b, 20)?;
-    if id != MSG_ID as u32 {
+    if id != MSG_ID_WORD {
         return Err(DecodeError::Id { id });
     }
     if bits & MACH_MSGH_BITS_COMPLEX == 0 {
         return Err(DecodeError::NotComplex);
     }
-    let n = word(b, HEADER)? as usize;
+    let n = usize::try_from(word(b, HEADER)?).map_err(|_| DecodeError::Short { at: HEADER })?;
     if n > MAX_PORTS {
         return Err(DecodeError::Descriptors { n });
     }
@@ -235,7 +234,7 @@ pub fn decode(b: &[u8]) -> Result<Decoded<'_>, DecodeError> {
         ports.push(name).map_err(|_| DecodeError::Descriptors { n })?;
     }
     let at = HEADER + BODY_COUNT + PORT_DESC * n;
-    let len = word(b, at)? as usize;
+    let len = usize::try_from(word(b, at)?).map_err(|_| DecodeError::Short { at })?;
     if len > MAX_BODY || at + LEN + len > size {
         return Err(DecodeError::BodyPast { len, size });
     }
@@ -244,10 +243,11 @@ pub fn decode(b: &[u8]) -> Result<Decoded<'_>, DecodeError> {
         return Err(DecodeError::Size { expected, size });
     }
     let end = at + LEN + len;
-    if let Some(offset) = b[end..].iter().position(|&v| v != 0) {
+    let padding = b.get(end..).ok_or(DecodeError::BodyPast { len, size })?;
+    if let Some(offset) = padding.iter().position(|&v| v != 0) {
         return Err(DecodeError::Padding { at: end + offset });
     }
-    let body = &b[at + LEN..end];
+    let body = b.get(at + LEN..end).ok_or(DecodeError::BodyPast { len, size })?;
     Ok(Decoded { body, ports })
 }
 

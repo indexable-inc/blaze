@@ -10,7 +10,7 @@
 
 use blaze_math::{expf, powf};
 use harness_native_flecs::prelude::*;
-use harness_native_ui_look_api::cube;
+use harness_native_ui_look_api::{cube, glyph_count_f32};
 
 /// How a cue's progress (0 to 1 in time) maps to its value's (0 to 1 from `from` to `to`).
 #[derive(Layout, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -95,7 +95,7 @@ impl GlyphsIn {
     /// own ink) at frame time `time`.
     #[must_use]
     pub fn of(&self, i: usize, time: f32) -> (f32, f32, f32) {
-        let since = time - self.at - i as f32 * self.per;
+        let since = time - self.at - glyph_count_f32(i) * self.per;
         let t = since / self.dur.max(1e-6);
         let p = self.ease.at(t);
         let heat = if self.cool > 0.0 { 1.0 - Ease::InOut.at(since / self.cool) } else { 0.0 };

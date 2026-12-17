@@ -72,17 +72,19 @@ impl Default for Ring {
 
 impl Ring {
     fn push(&mut self, x: f32) {
-        self.v[self.at] = x;
+        let Some(slot) = self.v.get_mut(self.at) else { return };
+        *slot = x;
         self.at = (self.at + 1) % RING;
         self.n = (self.n + 1).min(RING);
     }
 
     fn last(&self) -> f32 {
-        if self.n == 0 { 0.0 } else { self.v[(self.at + RING - 1) % RING] }
+        if self.n == 0 { 0.0 } else { self.v.get((self.at + RING - 1) % RING).copied().unwrap_or_default() }
     }
 
     fn ordered(&self) -> Vec<f32> {
-        (0..self.n).map(|i| self.v[(self.at + RING - self.n + i) % RING]).collect()
+        let start = (self.at + RING - self.n) % RING;
+        self.v.iter().cycle().skip(start).take(self.n).copied().collect()
     }
 
     /// The `q` quantile (0 to 1) of what it holds.
@@ -92,7 +94,8 @@ impl Ring {
             return 0.0;
         }
         v.sort_by(f32::total_cmp);
-        v[((v.len() - 1) as f32 * q).round() as usize]
+        let rank = super::whole((super::count(v.len() - 1) * q.clamp(0.0, 1.0)).round());
+        v.get(usize::try_from(rank).unwrap_or(0)).copied().unwrap_or_default()
     }
 }
 
@@ -183,8 +186,8 @@ fn mb(b: f64) -> String {
 }
 
 fn rate(d: (u64, u64)) -> String {
-    let n = d.0 + d.1;
-    if n == 0 { "-".into() } else { format!("{:.1}%", d.0 as f64 * 100.0 / n as f64) }
+    let n = super::wide(d.0) + super::wide(d.1);
+    if n == 0.0 { "-".into() } else { format!("{:.1}%", super::wide(d.0) * 100.0 / n) }
 }
 
 impl App {
@@ -342,14 +345,14 @@ impl App {
                 (Some(sid), _) => (format!("s{sid}"), sid, self.link.session_bytes(sid)),
                 (None, Some((n, k))) => (
                     k.map_or(format!("r{n}"), |k| format!("r{n}.{k}")),
-                    n << 8 | u64::from(k.map_or(255, |k| k.min(254) as u8)),
+                    n << 8 | u64::from(k.map_or(255, |k| k.min(254))),
                     self.link.run_bytes(n, k),
                 ),
                 (None, None) => ("-".into(), 0, 0),
             };
             let bps = match s.prev.pty {
                 Some((k, b, t)) if k == key && now > t => {
-                    bytes.saturating_sub(b) as f64 / (now - t).as_secs_f64()
+                    super::wide(bytes.saturating_sub(b)) / (now - t).as_secs_f64()
                 }
                 Some(_) | None => 0.0,
             };
@@ -361,7 +364,7 @@ impl App {
                 f64::from((self.grid.cw * self.grid.scale).round()),
                 f64::from((self.grid.ch * self.grid.scale).round()),
                 mb(bps),
-                mb(bytes as f64),
+                mb(super::wide(bytes)),
             );
         }
         let link = w.lookup(model::LOCAL).target(model::Link::id(), 0).map_or(0, |t| *t.id());
@@ -376,11 +379,12 @@ impl App {
         };
         let rtt = self.link.rtt_ms().map_or("-".into(), |r| format!("{r:.2} ms"));
         let pid = self.link.daemon_pid().map_or("-".into(), |p| p.to_string());
-        let rss = rss_bytes().map_or("-".into(), |b| mb(b as f64));
+        let rss = rss_bytes().map_or("-".into(), |b| mb(super::wide(b)));
         let pointer = self.pointer_line();
         let top = f64::from(self.chrome.strip / self.zoom());
         let f = |v: f32| Prop::Float(f64::from(v));
-        let n = |v: usize| Prop::Float(v as f64);
+        let n = |v: usize| Prop::Float(super::wide(u64::try_from(v).unwrap_or(u64::MAX)));
+        let [panels, glyphs, sprites] = s.draws;
         node.props(
             "hn.Stats",
             &[
@@ -396,12 +400,12 @@ impl App {
                 ("state", Prop::Str(state)),
                 ("asked", n(asked)),
                 ("why", Prop::Str(&why)),
-                ("ents", n(w.alive_count() as usize)),
+                ("ents", n(usize::try_from(w.alive_count()).unwrap_or(usize::MAX))),
                 ("nodes", n(nodes)),
                 ("laid", n(laid)),
-                ("panels", n(s.draws[0])),
-                ("glyphs", n(s.draws[1])),
-                ("sprites", n(s.draws[2])),
+                ("panels", n(panels)),
+                ("glyphs", n(glyphs)),
+                ("sprites", n(sprites)),
                 ("atlas", Prop::Float(f64::from(self.paint.borrow().cache.fill()) * 100.0)),
                 ("glyph_hit", Prop::Str(&glyph_hit)),
                 ("shape_hit", Prop::Str(&shape_hit)),
@@ -433,22 +437,24 @@ impl App {
         let hot = pick(e.lookup_child("hot").and_then(|h| h.try_cloned::<&Fill>()));
         let budget = e.try_cloned::<&StatsSpark>().map_or(16.67, |s| s.budget_ms).max(0.1);
         let flat = Shape { radius: 0.0, n: 4.0, border: 0.0, feather: 0.0 };
-        let bw = r[2] / RING as f32;
+        let [left, top, width, height] = r;
+        let bw = width / super::count(RING);
         let full = 2.0 * budget;
         let n = self.stats.spark.len();
         for (i, v) in self.stats.spark.iter().enumerate() {
-            let h = (v / full).clamp(0.0, 1.0) * r[3];
-            let x = r[0] + r[2] - (n - i) as f32 * bw;
+            let h = (v / full).clamp(0.0, 1.0) * height;
+            let x = left + width - super::count(n - i) * bw;
             d.panel(panel_from(
                 if *v > budget { hot } else { ok },
                 [0.0; 4],
                 flat,
-                [x, r[1] + r[3] - h.max(0.5), (bw - 0.5).max(0.5), h.max(0.5)],
+                [x, top + height - h.max(0.5), (bw - 0.5).max(0.5), h.max(0.5)],
                 alpha,
             ));
         }
-        let line = [ok[0], ok[1], ok[2], ok[3] * 0.35];
-        d.panel(panel_from(line, [0.0; 4], flat, [r[0], r[1] + r[3] * 0.5, r[2], 0.5], alpha));
+        let [red, green, blue, opacity] = ok;
+        let line = [red, green, blue, opacity * 0.35];
+        d.panel(panel_from(line, [0.0; 4], flat, [left, top + height * 0.5, width, 0.5], alpha));
     }
 
     /// The focused terminal's scrollback lines, from its draw (the parser's one reader) while the overlay is shown.

@@ -231,7 +231,7 @@ fn dragged_paths(pb: &NSPasteboard) -> Vec<String> {
 }
 
 fn not_found() -> NSRange {
-    NSRange::new(NSNotFound as NSUInteger, 0)
+    NSRange::new(NSNotFound.unsigned_abs(), 0)
 }
 
 /// Run `f` on the window's state, unless it is in use (an event during a frame).
@@ -260,9 +260,22 @@ static UNSEEN: AtomicBool = AtomicBool::new(false);
 /// How long a wake out of sight waits before its step, so a burst of messages is one step.
 const UNSEEN_STEP: core::time::Duration = core::time::Duration::from_millis(100);
 
+fn after(secs: f64, work: impl FnOnce() + Send + 'static) {
+    let Ok(delay) = core::time::Duration::try_from_secs_f64(secs) else {
+        eprintln!("harness-native: invalid window delay {secs}s");
+        return;
+    };
+    let Ok(when) = dispatch2::DispatchTime::try_from(delay) else {
+        eprintln!("harness-native: window delay {secs}s exceeds dispatch range");
+        return;
+    };
+    if let Err(e) = DispatchQueue::main().after(when, work) {
+        eprintln!("harness-native: could not schedule window callback at {secs}s: {e:?}");
+    }
+}
+
 fn step_unseen_soon() {
-    let when = dispatch2::DispatchTime::try_from(UNSEEN_STEP).expect("a short delay");
-    let _ = DispatchQueue::main().after(when, || callback(step_unseen));
+    after(UNSEEN_STEP.as_secs_f64(), || callback(step_unseen));
 }
 
 /// One step of the app with nothing drawn, out of sight: it takes the daemon's messages as a frame would. Then asleep
@@ -282,7 +295,7 @@ fn step_without_drawable() {
     let stepped = with(|st| {
         st.link.setPaused(true);
         let now = objc2_quartz_core::CACurrentMediaTime();
-        let dt = st.last.map_or(1.0 / 120.0, |l| (now - l).clamp(0.0, 0.1)) as f32;
+        let dt = crate::narrow(st.last.map_or(1.0 / 120.0, |l| (now - l).clamp(0.0, 0.1)));
         st.last = Some(now);
         let renderer = &st.renderer;
         let _ = st.app.frame(st.points, st.backing, dt, &mut |x, y, w, h, b| renderer.upload_atlas(x, y, w, h, b));
@@ -338,10 +351,7 @@ static FRAMES_DRAWN: AtomicU64 = AtomicU64::new(0);
 /// on by the time slept (den-native's `mascot_rest`), unless a frame was drawn meanwhile (their clocks ran with it).
 fn arm_kip_nap(secs: f64) {
     let at = FRAMES_DRAWN.load(Ordering::SeqCst);
-    let Ok(when) = dispatch2::DispatchTime::try_from(core::time::Duration::from_secs_f64(secs.clamp(0.05, 60.0))) else {
-        return;
-    };
-    let _ = DispatchQueue::main().after(when, move || callback(|| {
+    after(secs.clamp(0.05, 60.0), move || callback(|| {
         if FRAMES_DRAWN.load(Ordering::SeqCst) != at {
             return;
         }
@@ -356,10 +366,7 @@ fn arm_kip_nap(secs: f64) {
 /// away, unless a frame was drawn meanwhile (that frame armed the next wake itself, if one is still due).
 fn arm_linger(secs: f64) {
     let at = FRAMES_DRAWN.load(Ordering::SeqCst);
-    let Ok(when) = dispatch2::DispatchTime::try_from(core::time::Duration::from_secs_f64(secs.clamp(0.02, 60.0))) else {
-        return;
-    };
-    let _ = DispatchQueue::main().after(when, move || callback(|| {
+    after(secs.clamp(0.02, 60.0), move || callback(|| {
         if FRAMES_DRAWN.load(Ordering::SeqCst) != at {
             return;
         }
@@ -376,9 +383,9 @@ fn arm_linger(secs: f64) {
 fn screen_headroom(view: &NSView) -> Headroom {
     let Some(screen) = view.window().and_then(|w| w.screen()) else { return Headroom::SDR };
     Headroom {
-        current: screen.maximumExtendedDynamicRangeColorComponentValue() as f32,
-        potential: screen.maximumPotentialExtendedDynamicRangeColorComponentValue() as f32,
-        reference: screen.maximumReferenceExtendedDynamicRangeColorComponentValue() as f32,
+        current: crate::narrow(screen.maximumExtendedDynamicRangeColorComponentValue()),
+        potential: crate::narrow(screen.maximumPotentialExtendedDynamicRangeColorComponentValue()),
+        reference: crate::narrow(screen.maximumReferenceExtendedDynamicRangeColorComponentValue()),
     }
 }
 
@@ -391,8 +398,7 @@ const HEADROOM_WATCH: core::time::Duration = core::time::Duration::from_millis(5
 /// only if it moved (the frame re-arms this when it idles again), unless a frame was drawn meanwhile.
 fn arm_headroom_watch() {
     let at = FRAMES_DRAWN.load(Ordering::SeqCst);
-    let when = dispatch2::DispatchTime::try_from(HEADROOM_WATCH).expect("a short delay");
-    let _ = DispatchQueue::main().after(when, move || callback(|| {
+    after(HEADROOM_WATCH.as_secs_f64(), move || callback(|| {
         if FRAMES_DRAWN.load(Ordering::SeqCst) != at {
             return;
         }
@@ -416,8 +422,7 @@ fn arm_headroom_watch() {
 
 /// F3's overlay is shown and the app idle: wake once in its tick (about 4 Hz), no sooner.
 fn arm_stats_tick() {
-    let when = dispatch2::DispatchTime::try_from(crate::app::STATS_TICK).expect("a short delay");
-    let _ = DispatchQueue::main().after(when, || callback(|| {
+    after(crate::app::STATS_TICK.as_secs_f64(), || callback(|| {
         with(|st| {
             st.app.stats_wake();
             st.link.setPaused(false);
@@ -427,9 +432,7 @@ fn arm_stats_tick() {
 
 /// Hover help owns one short deadline while the view is idle. A generation makes a late callback inert.
 fn arm_tooltip(generation: u64, secs: f64) {
-    let when = dispatch2::DispatchTime::try_from(core::time::Duration::from_secs_f64(secs))
-        .expect("hover help's bounded dwell");
-    let _ = DispatchQueue::main().after(when, move || callback(|| {
+    after(secs, move || callback(|| {
         if with(|st| st.app.tooltip_woke(generation)).unwrap_or(false) { wake(); }
     }));
 }
@@ -570,7 +573,12 @@ define_class!(
         fn run_action(&self, sender: Option<&AnyObject>) {
             callback(|| {
                 let Some(sender) = sender.and_then(|s| s.downcast_ref::<NSMenuItem>()) else { return };
-                let id = sender.tag() as u64;
+                // Menu tags carry opaque entity bits, including the high bit.
+                let bits = usize::from_ne_bytes(sender.tag().to_ne_bytes());
+                let Ok(id) = u64::try_from(bits) else {
+                    eprintln!("harness-native: menu tag {bits} exceeds entity range");
+                    return;
+                };
                 if let Some(Outcome::Selector(sel)) = with(|st| st.app.run_action(id, None)) {
                     if !send_selector(self.mtm(), &sel) {
                         eprintln!("harness-native: unhandled menu action {sel:?}");
@@ -609,7 +617,7 @@ define_class!(
             callback(|| {
                 let p = self.convertPoint_fromView(info.draggingLocation(), None);
                 let paths = dragged_paths(&info.draggingPasteboard());
-                let took = with(|st| st.app.genui_files_dropped(p.x as f32, p.y as f32, &paths)).unwrap_or(false);
+                let took = with(|st| st.app.genui_files_dropped(crate::narrow(p.x), crate::narrow(p.y), &paths)).unwrap_or(false);
                 wake();
                 took
             })
@@ -764,11 +772,11 @@ define_class!(
                 with(|st| st.inside = true);
                 self.pointer_move(event);
                 let ev = crate::app::Wheel {
-                    dx: event.scrollingDeltaX() as f32,
-                    dy: event.scrollingDeltaY() as f32,
+                    dx: crate::narrow(event.scrollingDeltaX()),
+                    dy: crate::narrow(event.scrollingDeltaY()),
                     precise: event.hasPreciseScrollingDeltas(),
-                    phase: event.phase().0 as usize,
-                    momentum: event.momentumPhase().0 as usize,
+                    phase: event.phase().0,
+                    momentum: event.momentumPhase().0,
                     inverted: event.isDirectionInvertedFromDevice(),
                 };
                 let m = mods_of(event.modifierFlags());
@@ -1032,8 +1040,8 @@ define_class!(
         #[unsafe(method(characterIndexForPoint:))]
         fn character_index(&self, _point: NSPoint) -> NSUInteger {
             try_callback(|| {
-                NSNotFound as NSUInteger
-            }).unwrap_or_else(|| NSNotFound as NSUInteger)
+                NSNotFound.unsigned_abs()
+            }).unwrap_or_else(|| NSNotFound.unsigned_abs())
         }
     }
 
@@ -1059,7 +1067,7 @@ impl HarnessView {
     /// Files carried over the view: a copy when a generated DropZone is under them, else nothing.
     fn files_over(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
         let p = self.convertPoint_fromView(info.draggingLocation(), None);
-        let takes = with(|st| st.app.genui_files_over(Some((p.x as f32, p.y as f32)))).unwrap_or(false);
+        let takes = with(|st| st.app.genui_files_over(Some((crate::narrow(p.x), crate::narrow(p.y))))).unwrap_or(false);
         wake();
         if takes { NSDragOperation::Copy } else { NSDragOperation::None }
     }
@@ -1070,7 +1078,8 @@ impl HarnessView {
         let panel = NSColorPanel::sharedColorPanel(self.mtm());
         panel.setShowsAlpha(false);
         // Its colour first, so setting it is not sent back as a pick.
-        panel.setColor(&NSColor::colorWithSRGBRed_green_blue_alpha(rgb[0], rgb[1], rgb[2], 1.0));
+        let [r, g, b] = rgb;
+        panel.setColor(&NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0));
         let target: &AnyObject = self;
         // SAFETY: the view lives as long as the window (the app's), and genuiColorChanged: is its method above.
         unsafe {
@@ -1121,14 +1130,14 @@ impl HarnessView {
     fn pointer_down(&self, event: &NSEvent, b: Button) {
         let p = self.local(event);
         let m = mods_of(event.modifierFlags());
-        with(|st| st.app.pointer_down(p.x as f32, p.y as f32, b, event.clickCount(), m));
+        with(|st| st.app.pointer_down(crate::narrow(p.x), crate::narrow(p.y), b, event.clickCount(), m));
         wake();
     }
 
     fn pointer_up(&self, event: &NSEvent, b: Button) {
         let p = self.local(event);
         let m = mods_of(event.modifierFlags());
-        with(|st| st.app.pointer_up(p.x as f32, p.y as f32, b, m));
+        with(|st| st.app.pointer_up(crate::narrow(p.x), crate::narrow(p.y), b, m));
         wake();
     }
 
@@ -1136,7 +1145,7 @@ impl HarnessView {
         let p = self.local(event);
         let m = mods_of(event.modifierFlags());
         let pulses = with(|st| {
-            st.app.pointer_move(p.x as f32, p.y as f32, m);
+            st.app.pointer_move(crate::narrow(p.x), crate::narrow(p.y), m);
             st.app.take_haptics()
         });
         play(&pulses.unwrap_or_default());
@@ -1217,17 +1226,17 @@ impl HarnessView {
                 st.app.headroom = headroom;
                 st.app.poke();
             }
-            let dt = st.last.map_or(1.0 / 120.0, |l| (t - l).clamp(0.0, 0.1)) as f32;
+            let dt = crate::narrow(st.last.map_or(1.0 / 120.0, |l| (t - l).clamp(0.0, 0.1)));
             st.last = Some(t);
-            (st.points, st.backing) = ((points.width as f32, points.height as f32), backing as f32);
+            (st.points, st.backing) = ((crate::narrow(points.width), crate::narrow(points.height)), crate::narrow(backing));
             // The screen the windowed overlays are kept on, before layout places them.
             if let Some(room) = overlay::screen_room(&st.window, self) {
                 st.app.set_screen(room);
             }
             let renderer = &st.renderer;
             let draw = st.app.frame(
-                (points.width as f32, points.height as f32),
-                backing as f32,
+                st.points,
+                st.backing,
                 dt,
                 &mut |x, y, w, h, b| renderer.upload_atlas(x, y, w, h, b),
             );
@@ -1238,9 +1247,9 @@ impl HarnessView {
             let built = objc2_quartz_core::CACurrentMediaTime();
             // The open overlays into their own windows, drawn in the same command buffer as the window.
             let floats = st.app.take_floats();
-            let dests = st.overlays.prepare(&st.window, &floats, st.app.zoom(), backing as f32);
+            let dests = st.overlays.prepare(&st.window, &floats, st.app.zoom(), st.backing);
             let mut drawn: Vec<bool> = dests.iter().map(Option::is_some).collect(); // alloc: a flag per open overlay
-            let mut passes = Vec::with_capacity(1 + floats.len()); // alloc: the window's pass and one per open overlay
+            let mut passes = Vec::with_capacity(1 + floats.len().min(64)); // alloc: the window's pass and one per open overlay
             passes.push(gpu::Pass { draw: &draw, dest, over: false });
             for (f, d) in floats.iter().zip(dests) {
                 if let Some(dest) = d {
@@ -1344,8 +1353,13 @@ fn bench_clock(view: &Retained<HarnessView>, hz: f64) -> Retained<objc2_foundati
     let block = block2::RcBlock::new(move |_: core::ptr::NonNull<objc2_foundation::NSTimer>| callback(|| {
         let Some((paused, texture)) = with(|st| {
             let size = st.layer.drawableSize();
-            let (w, h) = (size.width.max(1.0) as usize, size.height.max(1.0) as usize);
-            let mut tex = tex.borrow_mut();
+            if !DRAWABLE_EDGE.contains(&size.width) || !DRAWABLE_EDGE.contains(&size.height) {
+                return None;
+            }
+            let (Ok(w), Ok(h)) = (usize::try_from(crate::whole(size.width)), usize::try_from(crate::whole(size.height))) else {
+                return None;
+            };
+            let Ok(mut tex) = tex.try_borrow_mut() else { return None };
             let texture = match tex.as_ref() {
                 Some(t) if objc2_metal::MTLTexture::width(&**t) == w
                     && objc2_metal::MTLTexture::height(&**t) == h => t.clone(),
@@ -1353,12 +1367,12 @@ fn bench_clock(view: &Retained<HarnessView>, hz: f64) -> Retained<objc2_foundati
             };
             // At the rate the link is asked for (the calm rate while only a dot breathes), as the link would call.
             let want = f64::from(st.link.preferredFrameRateRange().preferred).clamp(1.0, hz);
-            (
+            Some((
                 st.link.isPaused()
                     || objc2_quartz_core::CACurrentMediaTime() - last.get() < 1.0 / want - 0.5 / hz,
                 texture,
-            )
-        }) else {
+            ))
+        }).flatten() else {
             return;
         };
         if paused {
@@ -1465,7 +1479,7 @@ fn shift_window(st: &mut State) {
         }
         Some(at) => window.setFrameOrigin(NSPoint::new(at.x + dx, at.y)),
     }
-    st.app.set_window_moved((dx / zoom) as f32);
+    st.app.set_window_moved(crate::narrow(dx / zoom));
 }
 
 /// Play trackpad pulses through AppKit's NSHapticFeedbackManager (`defaultPerformer`, `performFeedbackPattern:
@@ -1557,8 +1571,8 @@ fn chrome(window: &NSWindow, log: bool) -> Chrome {
         eprintln!("harness-native: chrome strip={strip} lights_right={right}");
     }
     Chrome {
-        strip: strip as f32,
-        title_x: if right > 0.0 { (right + TITLE_GAP) as f32 } else { 0.0 },
+        strip: crate::narrow(strip),
+        title_x: if right > 0.0 { crate::narrow(right + TITLE_GAP) } else { 0.0 },
     }
 }
 
@@ -1567,9 +1581,7 @@ fn chrome(window: &NSWindow, log: bool) -> Chrome {
 /// a Space (and the screen); `windowChromeChanged:` handles its exit the same way.
 fn chrome_test(_window: &NSWindow) {
     fn later(secs: f64, f: fn(&NSWindow)) {
-        let when = dispatch2::DispatchTime::try_from(core::time::Duration::from_secs_f64(secs))
-            .expect("a short delay");
-        let _ = DispatchQueue::main().after(when, move || callback(|| {
+        after(secs, move || callback(|| {
             let w = with(|st| (st.window.clone(), st.app.config().is_set(crate::config::Var::ChromeLog)));
             if let Some((w, log)) = w {
                 f(&w);
@@ -1619,7 +1631,7 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
         let [x, y, w, h] = rect;
         // Keep the origin representable in window-server coordinates and each
         // dimension within the renderer's maximum 2D texture edge even at 1x.
-        if fields.next().is_some() || !(x as f32).is_finite() || !(y as f32).is_finite()
+        if fields.next().is_some() || ![x, y].iter().all(|v| v.abs() <= f64::from(f32::MAX))
             || !DRAWABLE_EDGE.contains(&w) || !DRAWABLE_EDGE.contains(&h)
         {
             return Err("HARNESS_NATIVE_FRAME requires finite x,y and sizes in 1..=16384".into());
@@ -2044,7 +2056,11 @@ fn main_menu(
             let it = item(mtm, &l.title, sel, &key);
             it.setKeyEquivalentModifierMask(mask);
             if l.selector.is_none() {
-                it.setTag(l.action as isize);
+                let Ok(bits) = usize::try_from(l.action) else {
+                    eprintln!("harness-native: action {} exceeds menu tag width", l.action);
+                    continue;
+                };
+                it.setTag(isize::from_ne_bytes(bits.to_ne_bytes()));
                 if let Some(t) = target {
                     // SAFETY: the item holds a weak target implementing runAction: with one sender.
                     unsafe { it.setTarget(Some(t)) };

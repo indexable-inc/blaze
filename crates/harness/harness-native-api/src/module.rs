@@ -121,9 +121,8 @@ pub unsafe fn take_panic(buf: *mut u8, cap: usize) -> usize {
         // potentially uninitialized caller storage or touch the unused tail.
         let mut message = [0u8; 1024];
         let len = hyperion_panic::take(&mut message);
-        let copied = len.min(cap);
-        if copied != 0 {
-            assert!(!buf.is_null() && copied <= message.len());
+        let copied = len.min(cap).min(message.len());
+        if copied != 0 && !buf.is_null() {
             // SAFETY: the fresh local array cannot overlap the caller's exclusive
             // buffer. Both have at least copied bytes, with byte alignment.
             unsafe { core::ptr::copy_nonoverlapping(message.as_ptr(), buf, copied) };
@@ -148,10 +147,11 @@ macro_rules! module {
         // name and dependency table live for the lifetime of the image.
         #[unsafe(export_name = concat!("den_module_manifest_", $name))]
         pub static DEN_MODULE_MANIFEST: $crate::module::Manifest =
-            $crate::module::manifest_with_deps(match ::core::ffi::CStr::from_bytes_with_nul(concat!($name, "\0").as_bytes()) {
-                Ok(c) => c,
-                Err(_) => panic!("a module name has no NUL"),
-            }, DEN_MODULE_DEPS);
+            match ::core::ffi::CStr::from_bytes_with_nul(concat!($name, "\0").as_bytes()) {
+                Ok(c) => $crate::module::manifest_with_deps(c, DEN_MODULE_DEPS),
+                // An interior NUL would identify the wrong module. Reject the image at the magic check.
+                Err(_) => $crate::module::Manifest { magic: 0, ..$crate::module::manifest(c"") },
+            };
 
         /// # Safety
         /// Pass the compatible host's live `World::as_ptr` on its world thread

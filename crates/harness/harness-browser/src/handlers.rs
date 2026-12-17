@@ -62,7 +62,7 @@ fn main_display() -> Option<Rect> {
         CGDisplayBounds(display)
     };
     ((1.0..=f64::from(i32::MAX)).contains(&r.w) && (1.0..=f64::from(i32::MAX)).contains(&r.h))
-        .then(|| Rect { x: 0, y: 0, width: r.w as i32, height: r.h as i32 })
+        .then(|| Rect { x: 0, y: 0, width: host::cef_coordinate(r.w), height: host::cef_coordinate(r.h) })
 }
 
 // ---------------------------------------------------------------- the app and the browser process
@@ -98,7 +98,7 @@ wrap_app! {
                 cl.append_switch(Some(&CefString::from("disable-notifications")));
                 // UseKeychainKeyProvider: os_crypt_async's Keychain provider, kept off with the mock keychain above. The
                 // fourth is added only with unpacked extensions.
-                let mut off: [&str; 4] = ["SystemNotifications", "NativeNotifications", "UseKeychainKeyProvider", ""];
+                let off = ["SystemNotifications", "NativeNotifications", "UseKeychainKeyProvider", "DisableLoadExtensionCommandLineSwitch"];
                 let mut n_off = 3;
                 let alloc = self.alloc;
                 let dirs = match crate::extensions::unpacked_dirs(&mut StdDisk, &self.dir, alloc) {
@@ -119,8 +119,7 @@ wrap_app! {
                     }
                     cl.append_switch_with_value(Some(&CefString::from("load-extension")), Some(&CefString::from(list.as_str())));
                     // Chromium 137+ ignores --load-extension unless this feature is off.
-                    off[3] = "DisableLoadExtensionCommandLineSwitch";
-                    n_off = 4;
+                    n_off = off.len();
                 }
                 // Chromium reads one --disable-features: keep what is there (CEF's or the caller's) and add ours to it.
                 let name = CefString::from("disable-features");

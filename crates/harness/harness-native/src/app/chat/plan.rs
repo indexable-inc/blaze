@@ -19,8 +19,8 @@ pub(super) fn shown(windows: &[PlanWindow]) -> Option<&PlanWindow> {
 }
 
 /// A share used as a whole percentage, 0 to 100.
-fn pct(used: f64) -> u32 {
-    (used * 100.0).round().clamp(0.0, 100.0) as u32
+fn pct(used: f64) -> u64 {
+    crate::app::whole((used * 100.0).round().clamp(0.0, 100.0))
 }
 
 /// The bar's words for window `w`: "79% of week", "8% of 5h".
@@ -64,9 +64,9 @@ impl Clock {
     fn local(secs: u64) -> Option<Self> {
         let tm = crate::app::archive::local_time(secs)?;
         Some(Self {
-            day: (secs as i64).checked_add(i64::from(tm.tm_gmtoff))?.div_euclid(86_400),
-            wday: tm.tm_wday.clamp(0, 6) as usize,
-            mon: tm.tm_mon.clamp(0, 11) as usize,
+            day: i64::try_from(secs).ok()?.checked_add(i64::from(tm.tm_gmtoff))?.div_euclid(86_400),
+            wday: usize::try_from(tm.tm_wday.clamp(0, 6)).ok()?,
+            mon: usize::try_from(tm.tm_mon.clamp(0, 11)).ok()?,
             mday: tm.tm_mday,
             hour: tm.tm_hour,
             min: tm.tm_min,
@@ -100,8 +100,8 @@ fn reset_words(at: Clock, now: Clock) -> String {
     match at.day - now.day {
         ..=0 => format!("at {time}"),
         1 => format!("tomorrow at {time}"),
-        2..=6 => format!("{} {time}", DAYS[at.wday]),
-        _ => format!("{} {}", MONTHS[at.mon], at.mday),
+        2..=6 => format!("{} {time}", DAYS.get(at.wday).copied().unwrap_or("?")),
+        _ => format!("{} {}", MONTHS.get(at.mon).copied().unwrap_or("?"), at.mday),
     }
 }
 
@@ -163,7 +163,7 @@ pub(in crate::app) fn fill_plan(slot: View<'_>, windows: &[PlanWindow], agent: &
         let Some(bar) = track.part("fill") else { return };
         // As long as the share used, a dot (the bar's own height) at the least once any is used.
         let (full, tall) = (size.w.value, size.h.value);
-        let long = if s.used > 0.0 { (full * s.used as f32).clamp(tall, full) } else { 0.0 };
+        let long = if s.used > 0.0 { (full * crate::app::scalar(s.used)).max(tall).min(full) } else { 0.0 };
         let fill = Size { w: Sizing::fixed(long), h: Sizing::fixed(tall) };
         if bar.entity().try_cloned::<&Size>() != Some(fill) {
             bar.set(fill);
@@ -182,10 +182,10 @@ impl App {
         let chats = self.chats.borrow();
         // A few windows, once a frame for the chat in view, in the app's allocator.
         chats
-            .values()
-            .filter(|t| t.agent == kind && !t.plan.is_empty())
-            .max_by_key(|t| t.plan_at)
-            .map_or_else(|| blaze_own::Vec::new_in(self.wire_alloc()), |t| t.plan.clone())
+            .iter()
+            .filter(|(_, t)| t.agent == kind && !t.plan.is_empty())
+            .max_by_key(|(sid, t)| (t.plan_at, **sid))
+            .map_or_else(|| blaze_own::Vec::new_in(self.wire_alloc()), |(_, t)| t.plan.clone())
     }
 
     /// For an offscreen shot (shot.rs `HARNESS_NATIVE_SHOT_PLAN`): every chat's status bar shows the plan `spec` says, as
@@ -208,7 +208,7 @@ fn shot_plan(spec: &str, now: u64, alloc: super::wire::Al) -> Result<blaze_own::
         let used: f64 = share.parse().map_err(|_| bad())?;
         let later = if name == "5h" { 2 * 3_600 } else { 3 * 86_400 };
         let name = super::wire::Str::from_str_in(name, alloc);
-        out.push(PlanWindow { name, used, resets_at: Some(now + later), warn: limited || used >= PlanWindow::WARN, limited });
+        out.push(PlanWindow { name, used, resets_at: now.checked_add(later), warn: limited || used >= PlanWindow::WARN, limited });
     }
     Ok(out)
 }

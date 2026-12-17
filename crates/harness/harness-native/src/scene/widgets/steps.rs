@@ -1,18 +1,12 @@
 //! Turn step prefabs (`hn::Step*`, `hn::StepKind.*`, ported from `scene/widgets/steps.flecs`).
 
 use crate::look::HoverShow;
+use crate::scene::tokens::{tok, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Action, Cursor, Pointer, Pressable, Tooltip};
 use harness_native_ui_layout_api::{Align, AlignSelf, FixedSize, Flex, FlexAxis, Justify, Padding, Size, Sizing};
 use harness_native_ui_look_api::{Fill, HoverLook, PressLook, Shape, TextStyle};
 use harness_native_ui_text_api::Icon;
-
-fn tok(w: WorldRef<'_>, name: &str) -> f32 {
-    w.try_var::<f32>(name)
-        .or_else(|| w.try_var::<f64>(name).map(|v| v as f32))
-        .or_else(|| w.try_var::<i32>(name).map(|v| v as f32))
-        .unwrap_or_else(|| panic!("missing numeric token {name}"))
-}
 
 fn hover_of(f: Fill, pad: f32, radius: f32) -> HoverLook {
     HoverLook { dark: f.dark, light: f.light, pad, radius }
@@ -23,14 +17,14 @@ fn press_of(f: Fill) -> PressLook {
 }
 
 pub fn build(w: WorldRef<'_>) {
-    let tone_ink = w.var::<Fill>("tone_ink");
-    let tone_ink_muted = w.var::<Fill>("tone_ink_muted");
-    let tone_ink_faint = w.var::<Fill>("tone_ink_faint");
-    let tone_error = w.var::<Fill>("tone_error");
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_hover = w.var::<Fill>("tone_hover");
-    let tone_press = w.var::<Fill>("tone_press");
-    let tone_accent = w.var::<Fill>("tone_accent");
+    let tone_ink = tone(w, "tone_ink");
+    let tone_ink_muted = tone(w, "tone_ink_muted");
+    let tone_ink_faint = tone(w, "tone_ink_faint");
+    let tone_error = tone(w, "tone_error");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_hover = tone(w, "tone_hover");
+    let tone_press = tone(w, "tone_press");
+    let tone_accent = tone(w, "tone_accent");
 
     let chat_line_word_gap = tok(w, "chat_line_word_gap");
     let chat_tool_h = tok(w, "chat_tool_h");

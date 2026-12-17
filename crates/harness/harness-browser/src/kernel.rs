@@ -232,6 +232,7 @@ impl Drop for ConnectionPermit {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn connection_limit_recovers_exactly_one_slot_on_drop() {
     let mut slots: [Option<ConnectionPermit>; MAX_CONNECTIONS] =
@@ -341,7 +342,8 @@ impl Frames {
         let mut chunk = [0u8; READ_CHUNK];
         // Bounded: each pass reads at least one byte or ends, and `split` refuses a frame past MAX_FRAME.
         loop {
-            if let Some((t, payload, used)) = frame::split(&self.buf[self.start..]).map_err(|error| KernelError::Frame { conn, error })? {
+            let rest = self.buf.get(self.start..).ok_or(KernelError::MidFrame { conn, have: self.buf.len() })?;
+            if let Some((t, payload, used)) = frame::split(rest).map_err(|error| KernelError::Frame { conn, error })? {
                 if t != frame::T_CBOR {
                     return Err(KernelError::Type { conn, t });
                 }
@@ -363,7 +365,8 @@ impl Frames {
             if n == 0 {
                 return if self.buf.is_empty() { Ok(None) } else { Err(KernelError::MidFrame { conn, have: self.buf.len() }) };
             }
-            self.buf.extend_from_slice(&chunk[..n]);
+            let bytes = chunk.get(..n).ok_or(KernelError::Read { conn, error: std::io::ErrorKind::InvalidData.into() })?;
+            self.buf.extend_from_slice(bytes);
         }
     }
 }

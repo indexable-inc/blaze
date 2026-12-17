@@ -8,6 +8,7 @@
 //! first message), its flame sinks and it fades: never there or gone in a frame. The host draws it at its calm rate while it is
 //! in view. In the light appearance it draws nothing: a lit lantern on paper is no light at all.
 use crate::draw::Draw;
+use crate::numeric::{to_f32, to_u32, to_u8, to_usize};
 use crate::pack::ImageInst;
 use std::rc::Rc;
 
@@ -28,7 +29,7 @@ fn hash(n: u32) -> f32 {
     h ^= h >> 15;
     h = h.wrapping_mul(0x2C1B_3C6D);
     h ^= h >> 12;
-    (h >> 8) as f32 / (1u32 << 24) as f32
+    to_f32(h >> 8) / 16_777_216.0
 }
 
 /// The flame's level at `step`: full mostly, a little low sometimes, a dip now and then.
@@ -44,41 +45,40 @@ fn flame(step: u32) -> f32 {
 fn render(f: f32) -> Vec<u8> {
     const BAYER: [[f32; 4]; 4] = [[0.0, 8.0, 2.0, 10.0], [12.0, 4.0, 14.0, 6.0], [3.0, 11.0, 1.0, 9.0], [15.0, 7.0, 13.0, 5.0]];
     let mut px = vec![0u8; W * H * 4]; // alloc: one small picture a step of the flame
-    let mut put = |x: usize, y: usize, c: [f32; 3], a: f32| {
-        let at = (y * W + x) * 4;
-        px[at..at + 4].copy_from_slice(&[c[0].clamp(0.0, 255.0) as u8, c[1].clamp(0.0, 255.0) as u8, c[2].clamp(0.0, 255.0) as u8, (a * 255.0) as u8]);
-    };
-    let (top, foot) = ((CY - RY) as usize, (CY + RY) as usize);
-    for y in 0..H {
-        for x in 0..W {
-            let (dx, dy) = (x as f32 + 0.5 - CX, y as f32 + 0.5 - CY);
-            let dither = (BAYER[y % 4][x % 4] + 0.5) / 16.0;
+    let (top, foot) = (to_usize(CY - RY), to_usize(CY + RY));
+    for (y, (row, pattern)) in px.chunks_exact_mut(W * 4).zip(BAYER.iter().cycle()).enumerate() {
+        for (x, (pixel, &threshold)) in row.chunks_exact_mut(4).zip(pattern.iter().cycle()).enumerate() {
+            let mut put = |[r, g, b]: [f32; 3], a: f32| {
+                pixel.copy_from_slice(&[to_u8(r), to_u8(g), to_u8(b), to_u8(a * 255.0)]);
+            };
+            let (dx, dy) = (to_f32(x) + 0.5 - CX, to_f32(y) + 0.5 - CY);
+            let dither = (threshold + 0.5) / 16.0;
             let body = (dx / RX).powi(2) + (dy / RY).powi(2);
             // The cord it hangs by, its caps, its tassel.
             let cord = (x == 35 || x == 36) && y < top.saturating_sub(3);
             let cap = dx.abs() < 6.5 && ((y + 3 >= top && y < top) || (y > foot && y <= foot + 3));
             let tassel = (x == 35 || x == 36) && y > foot + 3 && y <= foot + 11;
             if cord {
-                put(x, y, [58.0, 52.0, 48.0], 1.0);
+                put([58.0, 52.0, 48.0], 1.0);
             } else if cap {
-                put(x, y, if dx.abs() > 5.0 || y + 3 == top || y == foot + 3 { [34.0, 28.0, 26.0] } else { [58.0, 46.0, 40.0] }, 1.0);
+                put(if dx.abs() > 5.0 || y + 3 == top || y == foot + 3 { [34.0, 28.0, 26.0] } else { [58.0, 46.0, 40.0] }, 1.0);
             } else if tassel {
-                put(x, y, if y > foot + 8 { [150.0, 44.0, 40.0] } else { [186.0, 60.0, 50.0] }, 1.0);
+                put(if y > foot + 8 { [150.0, 44.0, 40.0] } else { [186.0, 60.0, 50.0] }, 1.0);
             } else if body <= 1.0 {
                 // The paper: brightest round the flame in its middle, redder toward its edge; a rib every fourth row.
                 let glow = ((1.0 - body).sqrt() * f * 4.0 + dither * 0.9).floor().clamp(0.0, 4.0) / 4.0;
-                let (dim, lit) = ([176.0, 78.0, 44.0], [255.0, 222.0, 150.0]);
                 let rib = if (y + 1) % 4 == 0 { 0.86 } else { 1.0 };
-                put(x, y, [0, 1, 2].map(|k| (dim[k] + (lit[k] - dim[k]) * glow) * rib), 1.0);
+                let channels = [(176.0, 255.0), (78.0, 222.0), (44.0, 150.0)];
+                put(channels.map(|(dim, lit)| (dim + (lit - dim) * glow) * rib), 1.0);
             } else {
                 // Its halo, falling off from the paper, and the pool of light on the ground under it; both dithered.
                 let d = ((dx / (RX + 20.0)).powi(2) + (dy / (RY + 20.0)).powi(2)).sqrt();
                 let halo = ((1.0 - d).max(0.0).powf(1.6) * f * 4.6 + dither - 0.25).floor().clamp(0.0, 4.0) / 4.0 * 0.3;
-                let (gx, gy) = (dx / 27.0, (y as f32 + 0.5 - (H as f32 - 6.0)) / 4.6);
+                let (gx, gy) = (dx / 27.0, (to_f32(y) + 0.5 - (to_f32(H) - 6.0)) / 4.6);
                 let pool = ((1.0 - (gx * gx + gy * gy)).max(0.0) * f * 3.4 + dither - 0.3).floor().clamp(0.0, 3.0) / 3.0 * 0.3;
                 let a = halo.max(pool);
                 if a > 0.0 {
-                    put(x, y, [255.0, 176.0, 92.0], a);
+                    put([255.0, 176.0, 92.0], a);
                 }
             }
         }
@@ -111,8 +111,9 @@ impl Lanterns {
     pub fn paint(&mut self, d: &mut Draw, id: u64, on: bool, lit: f32, paint: crate::paint::PicturePaint) {
         let crate::paint::PicturePaint { rect, alpha, dark, sc, time } = paint;
         let cell = (TEXEL * sc).round().max(1.0) / sc;
-        let (w, h) = (W as f32 * cell, H as f32 * cell);
-        if !dark || rect[2] < w || rect[3] < h * 1.2 {
+        let [x, y, width, height] = rect;
+        let (w, h) = (to_f32(W) * cell, to_f32(H) * cell);
+        if !dark || width < w || height < h * 1.2 {
             return;
         }
         let since = match self.seen.iter_mut().find(|s| s.0 == id) {
@@ -137,21 +138,21 @@ impl Lanterns {
         if show <= 0.0 {
             return;
         }
-        let f = flame((time.max(0.0) * FPS) as u32) * stand;
+        let f = flame(to_u32(time.max(0.0) * FPS)) * stand;
         // In twelfths, so a lighting or a going out is a dozen pictures, not one a frame.
-        let key = (f * 12.0).round() as u32;
+        let key = to_u32((f * 12.0).round());
         let texels = match self.made.iter().find(|(k, _)| *k == key) {
             Some((_, p)) => p.clone(),
             None => {
-                let p: Rc<[u8]> = render(key as f32 / 12.0).into();
+                let p: Rc<[u8]> = render(to_f32(key) / 12.0).into();
                 self.made.push((key, p.clone())); // alloc: at most thirteen pictures, one a flame level
                 p
             }
         };
         self.live = true;
         let snap = |v: f32| (v * sc).round() / sc;
-        let at = [snap(rect[0] + (rect[2] - w) * 0.5), snap(rect[1] + (rect[3] - h) * 0.42), w, h];
-        d.image(ImageInst { rect: at, size: [W as f32, H as f32, alpha * show, 0.0], clip: [0.0; 4], clipx: [0.0; 4], light: [0.0; 4], hdr: [0.0; 4] }, texels);
+        let at = [snap(x + (width - w) * 0.5), snap(y + (height - h) * 0.42), w, h];
+        d.image(ImageInst { rect: at, size: [to_f32(W), to_f32(H), alpha * show, 0.0], clip: [0.0; 4], clipx: [0.0; 4], light: [0.0; 4], hdr: [0.0; 4] }, texels);
     }
 
     /// After a frame: whether a lantern was painted in it (the host keeps drawing, at its calm rate). With none

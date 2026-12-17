@@ -2,6 +2,7 @@
 //!
 //! Replaces external C Flecs script templates with zero-parser typed Rust template functions over `blaze-ecs`.
 use crate::EntityView;
+use crate::migrate::{signed_float, unsigned_float};
 use blaze_text::{Put, Show, Shown, Writes};
 use core::fmt;
 
@@ -74,8 +75,8 @@ impl OwnedProp {
             (PropKind::Uint, Prop::Uint(v)) => Some(Self::Uint(v)),
             (PropKind::Uint, Prop::Int(v)) => u64::try_from(v).ok().map(Self::Uint),
             (PropKind::Float, Prop::Float(v)) => Some(Self::Float(v)),
-            (PropKind::Float, Prop::Int(v)) => Some(Self::Float(v as f64)),
-            (PropKind::Float, Prop::Uint(v)) => Some(Self::Float(v as f64)),
+            (PropKind::Float, Prop::Int(v)) => Some(Self::Float(signed_float(v))),
+            (PropKind::Float, Prop::Uint(v)) => Some(Self::Float(unsigned_float(v))),
             (PropKind::Bool, Prop::Bool(b)) => Some(Self::Bool(b)),
             (PropKind::Str, Prop::Int(_) | Prop::Uint(_) | Prop::Float(_) | Prop::Bool(_))
             | (PropKind::Int | PropKind::Uint, Prop::Str(_) | Prop::Float(_) | Prop::Bool(_))
@@ -93,7 +94,7 @@ pub struct PropValues {
 
 impl PropValues {
     pub(crate) fn from_defaults(defs: &'static [PropDef]) -> Self {
-        let mut entries = std::vec::Vec::with_capacity(defs.len());
+        let mut entries = std::vec::Vec::with_capacity(defs.len().min(64));
         for d in defs {
             entries.push((d.name, OwnedProp::from_prop(d.default)));
         }
@@ -170,17 +171,17 @@ impl PropValues {
             .find(|(k, _)| *k == name)
             .and_then(|(_, v)| match *v {
                 OwnedProp::Float(x) => Some(x),
-                OwnedProp::Int(n) => Some(n as f64),
-                OwnedProp::Uint(n) => Some(n as f64),
+                OwnedProp::Int(n) => Some(signed_float(n)),
+                OwnedProp::Uint(n) => Some(unsigned_float(n)),
                 OwnedProp::Str(_) | OwnedProp::Bool(_) => None,
             })
             .unwrap_or(0.0)
     }
 
-    /// Read an `f32` prop by name (0.0 if missing or wrong type).
+    /// Read an `f32` prop by name (0.0 if missing, wrong type or outside finite range).
     #[must_use]
     pub fn f32(&self, name: &str) -> f32 {
-        self.f64(name) as f32
+        blaze_ecs::guarded::f64_to_f32_no_cast(self.f64(name)).unwrap_or(0.0)
     }
 
     /// Read a `bool` prop by name (false if missing or wrong type).

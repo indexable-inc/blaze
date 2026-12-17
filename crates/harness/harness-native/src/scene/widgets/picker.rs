@@ -1,24 +1,11 @@
 //! New-object picker row native template (`hn::PickRow`, ported from `scene/widgets/picker.flecs`).
 
+use crate::scene::tokens::{tok, tok_i32};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::Action;
 use harness_native_ui_layout_api::{Size, Sizing};
 use harness_native_ui_look_api::{Fill, TextStyle};
 use harness_native_ui_text_api::{Icon, Mark, Text};
-
-fn tok(w: WorldRef<'_>, name: &str) -> f32 {
-    w.try_var::<f32>(name)
-        .or_else(|| w.try_var::<f64>(name).map(|v| v as f32))
-        .or_else(|| w.try_var::<i32>(name).map(|v| v as f32))
-        .unwrap_or_else(|| panic!("missing numeric token {name}"))
-}
-
-fn tok_i32(w: WorldRef<'_>, name: &str) -> i32 {
-    w.try_var::<i32>(name)
-        .or_else(|| w.try_var::<f32>(name).map(|v| v as i32))
-        .or_else(|| w.try_var::<f64>(name).map(|v| v as i32))
-        .unwrap_or_else(|| panic!("missing integer token {name}"))
-}
 
 static PICK_ROW_PROPS: &[PropDef] = &[
     PropDef { name: "obj", kind: PropKind::Uint, default: Prop::Uint(0) },

@@ -46,7 +46,7 @@ impl Gesture {
     /// The pointer moved to `pointer` (x, from where the sidebar's left rests).
     pub fn update(&mut self, pointer: f32, limits: Limits) -> Update {
         let max = limits.max.max(0.0);
-        let min = limits.min.clamp(0.0, max);
+        let min = limits.min.max(0.0).min(max);
         let requested = pointer + self.offset;
         let latch = limits.latch.max(0.0).min(min / 3.0);
         let boundary = min / 2.0;

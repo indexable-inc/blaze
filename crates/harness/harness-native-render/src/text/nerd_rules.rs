@@ -198,7 +198,7 @@ impl Constraint {
         if self.size == Size::None && self.align_x == Align::None {
             return group.x;
         }
-        let span = m.face_w + f64::from(min_w - 1) * m.cell_w;
+        let span = m.face_w + f64::from(min_w.saturating_sub(1)) * m.cell_w;
         let start = self.pad_left * m.face_w;
         let end = span - group.w - self.pad_right * m.face_w;
         match self.align_x {
@@ -243,7 +243,10 @@ pub fn nerd(cp: u32) -> Option<Constraint> {
     let table = &super::nerd::RANGES;
     let i = table.partition_point(|r| r.1 < cp);
     let &(a, _, k) = table.get(i)?;
-    (a <= cp).then(|| super::nerd::CONSTRAINTS[usize::from(k) - 1])
+    if cp < a {
+        return None;
+    }
+    super::nerd::CONSTRAINTS.get(usize::from(k).checked_sub(1)?).copied()
 }
 
 #[cfg(test)]

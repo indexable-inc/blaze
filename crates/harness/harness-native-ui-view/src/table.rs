@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use harness_native_api::HoverAmt;
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Action, Tooltip};
-use harness_native_ui_layout_api::{AlignmentGuide, Flex, Intrinsic, Justify, ScrollState, Size, SizeKind, Sizing};
+use harness_native_ui_layout_api::{AlignmentGuide, Flex, Intrinsic, Justify, ScrollState, Size, SizeKind, Sizing, count_f32};
 use harness_native_ui_look_api::TextStyle;
 use harness_native_ui_text_api::TextRange;
 use harness_native_ui_node_api::Laid;
@@ -152,7 +152,7 @@ impl Table {
     /// Where column `c`'s cells sit, `Auto` resolved from what they hold.
     #[must_use]
     pub fn align(&self, c: usize) -> Align {
-        match self.cols[c].align {
+        match self.cols.get(c).map_or(Align::Start, |col| col.align) {
             Align::Auto => {
                 let kinds = || {
                     self.rows.iter().filter_map(|r| r.get(c)).filter(|x| !(x.text.is_empty() || (x.kind == Kind::Dim && x.text == "null")))
@@ -167,14 +167,14 @@ impl Table {
                     Align::Start
                 }
             }
-            a => a,
+            a @ (Align::Start | Align::Center | Align::End) => a,
         }
     }
 
     fn head_markdown(&self) -> String {
         let names: Vec<String> = self.cols.iter().map(|c| c.name.replace('|', "\\|")).collect();
-        let rule: Vec<&str> = (0..self.cols.len())
-            .map(|c| match self.cols[c].align {
+        let rule: Vec<&str> = self.cols.iter()
+            .map(|col| match col.align {
                 Align::Start => ":--",
                 Align::Center => ":-:",
                 Align::End => "--:",
@@ -240,7 +240,8 @@ pub fn find(text: &str, query: &str) -> Option<(u32, u32)> {
         if byte <= start {
             from = units;
         }
-        units = units.checked_add(ch.len_utf16() as u32)?;
+        let Ok(len) = u32::try_from(ch.len_utf16()) else { return None };
+        units = units.checked_add(len)?;
         byte += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
         if byte >= end {
             return Some((from, units));
@@ -306,14 +307,13 @@ impl Width {
 /// zero; the shares sum to `room` unless every column fits whole.
 #[must_use]
 pub fn allot(needs: &[f32], room: f32) -> Vec<f32> {
-    let mut order: Vec<usize> = (0..needs.len()).collect(); // alloc: one table's few columns
-    order.sort_by(|&a, &b| needs[a].total_cmp(&needs[b]).then(a.cmp(&b)));
-    let mut out = vec![0.0; needs.len()]; // alloc: one table's few columns
+    let mut out = needs.to_vec(); // alloc: one table's few columns
+    let mut order: Vec<_> = out.iter_mut().collect(); // alloc: one table's few columns
+    order.sort_by(|a, b| a.total_cmp(b));
     let mut left = room.max(0.0);
-    for (k, &c) in order.iter().enumerate() {
-        let give = needs[c].min(left / (order.len() - k) as f32);
-        out[c] = give;
-        left -= give;
+    for (k, width) in order.into_iter().enumerate() {
+        *width = (*width).min(left / count_f32(needs.len() - k));
+        left -= *width;
     }
     out
 }
@@ -374,9 +374,9 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
     let pad = head_row.entity().try_cloned::<&harness_native_ui_layout_api::Padding>().map_or(0.0, |p| p.l + p.r);
     // What shows across: the sideways scroll's width as last laid (none before the first layout).
     let view_w = scroll.entity().try_cloned::<&Laid>().map_or(0.0, |l| l.w);
-    let measured: Vec<(f32, f32)> = (0..n)
-        .map(|c| {
-            let head = if data.head { measure(&data.cols[c].name, &head_style, false) } else { 0.0 };
+    let measured: Vec<(f32, f32)> = data.cols.iter().enumerate()
+        .map(|(c, col)| {
+            let head = if data.head { measure(&col.name, &head_style, false) } else { 0.0 };
             let widest = (0..shown.min(MEASURED_ROWS))
                 .map(|r| {
                     let cell = data.cell(r, c);
@@ -388,24 +388,24 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
         .collect();
     // The long columns split what the short ones and the gaps leave of what shows across.
     let needs: Vec<f32> = measured.iter().map(|&(h, x)| Width::need(h, x, em)).collect();
-    let long: Vec<usize> = (0..n).filter(|&c| !Width::short(needs[c], em)).collect();
+    let long: Vec<f32> = needs.iter().copied().filter(|&need| !Width::short(need, em)).collect();
     let short_w: f32 = needs.iter().copied().filter(|&need| Width::short(need, em)).sum();
-    let left = view_w - pad - gap * n.saturating_sub(1) as f32 - short_w;
-    let shares = allot(&long.iter().map(|&c| needs[c]).collect::<Vec<_>>(), left);
-    let mut by_column = vec![0.0; n];
-    for (c, share) in long.into_iter().zip(shares) {
-        by_column[c] = share;
-    }
-    let widths: Vec<Width> = (0..n)
-        .map(|c| Width::of(measured[c].0, measured[c].1, em, by_column[c]))
+    let gaps = gap * count_f32(n.saturating_sub(1));
+    let left = view_w - pad - gaps - short_w;
+    let mut shares = allot(&long, left).into_iter();
+    let widths: Vec<Width> = measured.into_iter().zip(&needs)
+        .map(|((head, widest), &need)| {
+            let share = if Width::short(need, em) { 0.0 } else { shares.next().unwrap_or(0.0) };
+            Width::of(head, widest, em, share)
+        })
         .collect();
     // Stacked: every row a record, nothing cut (the module's doc). The grid's parts are then empty and no height.
     let stack = t.part("stack");
-    let whole = needs.iter().sum::<f32>() + gap * n.saturating_sub(1) as f32 + pad;
+    let whole = needs.iter().sum::<f32>() + gaps + pad;
     let stacked = stack.is_some() && stacks(n, shown, whole, view_w);
     set_size(scroll, Size { w: Sizing::GROW, h: if stacked { Sizing::fixed(0.0) } else { Sizing::FIT } });
     let key_style = style_of(w, &format!("{look}Field"), "key");
-    let key_w = (0..n).map(|c| measure(&data.cols[c].name, &key_style, false)).fold(0.0, f32::max).min(14.0 * em);
+    let key_w = data.cols.iter().map(|col| measure(&col.name, &key_style, false)).fold(0.0, f32::max).min(14.0 * em);
     let (field, field_md) = (format!("{look}Field"), format!("{look}FieldMd"));
     if let Some(stack) = stack {
         let rows = (0..if stacked { shown } else { 0 }).flat_map(|r| {
@@ -429,13 +429,13 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
                 x.text(if cell.text.is_empty() { "\u{2014}" } else { &cell.text });
             }
             let Some(fields) = v.part("fields") else { return };
-            let each = (1..n).map(|c| {
+            let each = data.cols.iter().enumerate().skip(1).map(|(c, col)| {
                 let pf = if data.cell(r, c).kind == Kind::Markdown { field_md.as_str() } else { field.as_str() };
-                (format!("f{c}"), pf, c)
+                (format!("f{c}"), pf, (c, col))
             });
-            for_each_of(fields, each, |f, c, _| {
+            for_each_of(fields, each, |f, (c, col), _| {
                 if let Some(k) = f.part("key") {
-                    k.text(&data.cols[c].name);
+                    k.text(&col.name);
                     set_size(k, Size { w: Sizing::fixed(key_w), h: Sizing::FIT });
                 }
                 if let Some(x) = f.part("value") {
@@ -454,14 +454,15 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
         })
         .collect();
     // As wide as the room, never narrower than every column's floor: past that the table scrolls sideways.
-    let least = widths.iter().map(|w| w.floor).sum::<f32>() + gap * n.saturating_sub(1) as f32 + pad;
+    let least = widths.iter().map(|w| w.floor).sum::<f32>() + gaps + pad;
     set_size(inner, Size { w: Sizing { kind: SizeKind::Grow, value: 1.0, min: least, max: 0.0 }, h: Sizing::FIT });
     let scroll_x = keep_scroll(scroll, inner);
     let shape = |v: View<'_>, c: usize| {
-        set_size(v, widths[c].size());
+        let Some((&width, &align)) = widths.get(c).zip(aligns.get(c)) else { return };
+        set_size(v, width.size());
         let mut f = v.entity().try_cloned::<&Flex>().unwrap_or_default();
-        if f.justify != aligns[c] {
-            f.justify = aligns[c];
+        if f.justify != align {
+            f.justify = align;
             v.entity().set(f);
         }
     };
@@ -473,10 +474,11 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
         set_size(head_row, Size { w: Sizing::GROW, h: Sizing::fixed(0.0) });
         set_size(rule, Size { w: Sizing::GROW, h: Sizing::fixed(0.0) });
     }
-    let heads = (0..if data.head && !stacked { n } else { 0 }).map(|c| (format!("c{c}"), head_pf.as_str(), c));
-    for_each_of(head_row, heads, |v, c, _| {
+    let heads = data.cols.iter().enumerate().take(if data.head && !stacked { n } else { 0 })
+        .map(|(c, col)| (format!("c{c}"), head_pf.as_str(), (c, col)));
+    for_each_of(head_row, heads, |v, (c, col), _| {
         if let Some(x) = v.part("text") {
-            x.text(&data.cols[c].name);
+            x.text(&col.name);
         }
         shape(v, c);
     });
@@ -544,19 +546,20 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
         });
     };
     let first = open.map_or(shown, |o| o + 1);
-    lazy_for_each(body, "ui.TableRow", first as u32, |i| format!("r{i}"), |row, i, fresh| fill_row(row, i as usize, fresh));
-    lazy_for_each(rest, "ui.TableRow", (shown - first) as u32, |i| format!("r{}", first + i as usize), |row, i, fresh| {
-        fill_row(row, first + i as usize, fresh);
-    });
+    for (parent, offset, count) in [(body, 0, first), (rest, first, shown - first)] {
+        let row_index = |i: u32| offset.saturating_add(usize::try_from(i).unwrap_or(usize::MAX));
+        lazy_for_each(parent, "ui.TableRow", u32::try_from(count).unwrap_or(u32::MAX), |i| format!("r{}", row_index(i)), |row, i, fresh| {
+            fill_row(row, row_index(i), fresh);
+        });
+    }
     // The open row as a record below it: each field's name, then its value whole, wrapped.
-    let fields: Vec<(String, &str, (usize, usize))> = open
+    let fields = open
         .into_iter()
-        .flat_map(|o| (0..n).map(move |c| (o, c)))
-        .map(|(o, c)| {
+        .flat_map(|o| data.cols.iter().enumerate().map(move |(c, col)| (o, c, col)))
+        .map(|(o, c, col)| {
             let pf = if data.cell(o, c).kind == Kind::Markdown { field_md.as_str() } else { field.as_str() };
-            (format!("f{c}"), pf, (o, c))
-        })
-        .collect();
+            (format!("f{c}"), pf, (o, c, col))
+        });
     // As wide as what shows across, not the rows' whole width, and held in view as they scroll sideways under it: its words
     // wrap where they can be read.
     let open_w = if view_w > 0.0 { Sizing::fixed(view_w) } else { Sizing::GROW };
@@ -565,9 +568,9 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
     if open_node.entity().try_cloned::<&AlignmentGuide>().unwrap_or_default() != pin {
         open_node.set(pin);
     }
-    for_each_of(open_node, fields, |v, (o, c), _| {
+    for_each_of(open_node, fields, |v, (o, c, col), _| {
         if let Some(k) = v.part("key") {
-            k.text(&data.cols[c].name);
+            k.text(&col.name);
             set_size(k, Size { w: Sizing::fixed(key_w), h: Sizing::FIT });
         }
         if let Some(x) = v.part("value") {
@@ -608,7 +611,7 @@ pub fn row_under(e: EntityView<'_>) -> Option<(EntityView<'_>, usize)> {
     let row = core::iter::successors(Some(e), |n| n.parent()).take(6).find(|n| {
         n.parent().is_some_and(|p| matches!(p.name().as_str(), "body" | "rest") && p.parent().is_some_and(|i| i.name() == "inner"))
     })?;
-    let r = row.name().strip_prefix('r')?.parse().ok()?;
+    let Ok(r) = row.name().strip_prefix('r')?.parse::<usize>() else { return None };
     Some((table_of(row)?, r))
 }
 

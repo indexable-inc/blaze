@@ -214,7 +214,7 @@ pub(super) struct Browser {
     /// The pane's left edge while it is dragged (drag.rs).
     drag: Option<drag::Grab>,
     /// The UI views, by the key the app named each with.
-    ui: HashMap<String, UiView>,
+    ui: BTreeMap<String, UiView>,
     /// What UI views' pages posted (`AppDown::Message`) since the last [`App::ui_messages`].
     ui_inbox: Vec<(u64, String)>, // alloc: the messages between two drains
     /// What the Mach link's buffers and each message's bytes are made in (the app's heap, main thread only).
@@ -260,7 +260,7 @@ impl Browser {
             popup: None,
             go: None,
             drag: None,
-            ui: HashMap::new(),
+            ui: BTreeMap::new(),
             ui_inbox: Vec::new(),
             alloc,
             shared,
@@ -470,7 +470,7 @@ fn address(typed: &str) -> String {
         let q: String = t
             .bytes()
             .map(|b| match b {
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => char::from(b).to_string(),
                 b' ' => "+".into(),
                 _ => format!("%{b:02X}"),
             })
@@ -1003,7 +1003,7 @@ impl App {
                 b.listed = true;
                 // Whatever the app held that the host no longer lists is gone with it. The host lists a view before it
                 // answers its open (host.rs `open`), so a view just opened is never mistaken for a gone one.
-                let gone: Vec<u64> = b.opened.values().chain(b.popup.iter()).chain(b.watched.iter()).copied().filter(|v| !b.views.contains_key(v)).collect(); // alloc: rarely any
+                let gone: BTreeSet<u64> = b.opened.values().chain(b.popup.iter()).chain(b.watched.iter()).copied().filter(|v| !b.views.contains_key(v)).collect(); // alloc: rarely any
                 b.opened.retain(|_, v| b.views.contains_key(v));
                 if b.popup.is_some_and(|p| !b.views.contains_key(&p)) {
                     b.popup = None;
@@ -1227,8 +1227,11 @@ impl App {
             return;
         }
         // A card (hn.GenBrowser): its shape follows the page's, its press opens the pane on it.
-        if let Some(i) = info.filter(|i| i.size[0] > 0 && i.size[1] > 0) {
-            set_if(e, harness_native_ui_layout_api::Aspect { ratio: i.size[0] as f32 / i.size[1] as f32 });
+        if let Some([width, height]) = info.map(|i| i.size) {
+            if width > 0 && height > 0 {
+                let ratio = crate::app::scalar(f64::from(width) / f64::from(height));
+                set_if(e, harness_native_ui_layout_api::Aspect { ratio });
+            }
         }
         let Some(card) = e.parent().map(View::of).filter(|c| c.part("meta").is_some()) else { return };
         if let Some(v) = view {
@@ -1402,7 +1405,8 @@ impl App {
             self.browser.up(&AppUp::Watch { view, on: true });
         }
         for (view, l) in boxes.into_iter().filter(|(_, l)| l.w >= 1.0 && l.h >= 1.0) {
-            let at = (l.w.round() as u32, l.h.round() as u32, scale.to_bits());
+            let pixels = |size: f32| u32::try_from(crate::app::whole(size.round())).unwrap_or(u32::MAX);
+            let at = (pixels(l.w), pixels(l.h), scale.to_bits());
             if self.browser.sized.get(&view) != Some(&at) {
                 self.browser.sized.insert(view, at);
                 self.browser.up(&AppUp::Resize { view, w: at.0, h: at.1, scale });
@@ -1478,7 +1482,8 @@ impl App {
             self.browser.menu = false;
             self.browser_focus(Some(node));
             self.browser.grab = Some((node, view));
-            self.browser_pointer(view, l, PointerKind::Down, button, clicks.clamp(1, 255) as u8, m);
+            let clicks = u8::try_from(clicks.max(1)).unwrap_or(u8::MAX);
+            self.browser_pointer(view, l, PointerKind::Down, button, clicks, m);
             return true;
         }
         let w = self.world.world_ref();
@@ -1509,7 +1514,7 @@ impl App {
             Button::Left | Button::None | Button::WheelUp | Button::WheelDown => 0,
         };
         if let Some(l) = self.browser_box(node) {
-            let clicks = self.press.0.clamp(1, 255) as u8;
+            let clicks = u8::try_from(self.press.0.max(1)).unwrap_or(u8::MAX);
             self.browser_pointer(view, l, PointerKind::Up, button, clicks, m);
         }
         true
@@ -1649,7 +1654,10 @@ impl App {
         let Some(view) = self.focused_view() else { return false };
         let ev = match text {
             Some(s) if !s.is_empty() => {
-                let n = s.encode_utf16().count() as u32;
+                let Ok(n) = u32::try_from(s.encode_utf16().count()) else {
+                    eprintln!("harness-native: browser composition exceeds the UTF-16 selection range");
+                    return false;
+                };
                 self.browser.marked = Some(s.to_owned());
                 Ime::Set { text: self.browser.text(s), sel: [n, n], replace: None }
             }
@@ -1680,7 +1688,7 @@ impl App {
         let view = self.focused_view()?;
         let l = self.browser_box(self.browser.focus?)?;
         let z = self.zoom();
-        Some(self.browser.ime_rect.get(&view).map(|r| [(l.x + r[0]) * z, (l.y + r[1]) * z, r[2] * z, r[3] * z]))
+        Some(self.browser.ime_rect.get(&view).map(|&[x, y, w, h]| [(l.x + x) * z, (l.y + y) * z, w * z, h * z]))
     }
 }
 

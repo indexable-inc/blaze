@@ -125,7 +125,7 @@ define_class!(
                 let Some(p) = self.point(touches) else { return };
                 let _ = with(|st| {
                     st.touch = Some((p, p, false));
-                    st.app.pointer_move(p.x as f32, p.y as f32, KeyMods::default());
+                    st.app.pointer_move(crate::narrow(p.x), crate::narrow(p.y), KeyMods::default());
                 });
                 // A touch anywhere brings the keyboard's owner back.
                 let _ = self.becomeFirstResponder();
@@ -146,7 +146,7 @@ define_class!(
                     let phase = if scrolling { CHANGED } else { BEGAN };
                     st.touch = Some((from, p, true));
                     // The content follows the finger: natural scrolling's deltas.
-                    let ev = Wheel { dx: (p.x - last.x) as f32, dy: (p.y - last.y) as f32, precise: true, phase, momentum: 0, inverted: true };
+                    let ev = Wheel { dx: crate::narrow(p.x - last.x), dy: crate::narrow(p.y - last.y), precise: true, phase, momentum: 0, inverted: true };
                     st.app.scroll_wheel(ev, KeyMods::default());
                 });
             });
@@ -165,8 +165,8 @@ define_class!(
                         st.app.scroll_wheel(Wheel { dx: 0.0, dy: 0.0, precise: true, phase: ENDED, momentum: 0, inverted: true }, m);
                     } else {
                         // A tap: a click where it began.
-                        st.app.pointer_down(from.x as f32, from.y as f32, Button::Left, 1, m);
-                        st.app.pointer_up(p.x as f32, p.y as f32, Button::Left, m);
+                        st.app.pointer_down(crate::narrow(from.x), crate::narrow(from.y), Button::Left, 1, m);
+                        st.app.pointer_up(crate::narrow(p.x), crate::narrow(p.y), Button::Left, m);
                     }
                 });
             });
@@ -282,7 +282,7 @@ impl HarnessView {
             fit(st);
             let bounds = self.bounds();
             let scale = self.contentScaleFactor();
-            let (w, h) = (bounds.size.width as f32, bounds.size.height as f32);
+            let (w, h) = (crate::narrow(bounds.size.width), crate::narrow(bounds.size.height));
             let pixels = CGSize::new((bounds.size.width * scale).round(), (bounds.size.height * scale).round());
             let drawable_edge = 1.0..=16_384.0;
             if !w.is_finite() || !h.is_finite() || w < 1.0 || h < 1.0
@@ -291,13 +291,13 @@ impl HarnessView {
                 return;
             }
             st.layer.setDrawableSize(pixels);
-            let dt = st.last.map_or(1.0 / 120.0, |l| (now - l).clamp(0.0, 0.1)) as f32;
+            let dt = crate::narrow(st.last.map_or(1.0 / 120.0, |l| (now - l).clamp(0.0, 0.1)));
             st.last = Some(now);
             // No title strip: the view begins under the status bar (`fit`).
             st.app.set_chrome(Chrome { strip: 0.0, title_x: 0.0 });
             st.app.set_screen([0.0, 0.0, w, h]);
             let renderer = &st.renderer;
-            let draw = st.app.frame((w, h), scale as f32, dt, &mut |x, y, w, h, b| renderer.upload_atlas(x, y, w, h, b));
+            let draw = st.app.frame((w, h), crate::narrow(scale), dt, &mut |x, y, w, h, b| renderer.upload_atlas(x, y, w, h, b));
             // What floats in its own window on the Mac is drawn over the frame here, where layout placed it.
             let floats: Vec<crate::draw::Draw> = st
                 .app
@@ -310,7 +310,7 @@ impl HarnessView {
                 })
                 .collect(); // alloc: the frame's open overlays, none or one or two
             let Some(drawable) = st.layer.nextDrawable() else { return };
-            let mut passes = Vec::with_capacity(1 + floats.len()); // alloc: the view's pass and one per open overlay
+            let mut passes = Vec::with_capacity(1 + floats.len().min(64)); // alloc: the view's pass and one per open overlay
             passes.push(Pass { draw: &draw, dest: Dest::Drawable(drawable.clone()), over: false });
             passes.extend(floats.iter().map(|f| Pass { draw: f, dest: Dest::Drawable(drawable.clone()), over: true }));
             if let Err(e) = st.renderer.render_passes(&passes) {

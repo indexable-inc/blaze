@@ -195,7 +195,7 @@ pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, 
         msg_send![objc_alloc, initWithRequest: &*r]
     };
     let Some(search) = search else { return refuse_now(conn, req, &Refusal::InitFailed) };
-    let limit = (limit as usize).clamp(1, MAX_PLACES);
+    let limit = usize::try_from(limit).unwrap_or(MAX_PLACES).clamp(1, MAX_PLACES);
     let query = Text::from_str_in(query, alloc);
     let convert = move |response: *mut AnyObject, error: *mut AnyObject| {
         if response.is_null() {

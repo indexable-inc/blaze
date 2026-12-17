@@ -226,9 +226,10 @@ impl MapPin {
         // SAFETY: MKPointAnnotation's designated init consumes the allocation with its ivars set.
         let this: Option<Retained<Self>> = unsafe { msg_send![super(this), init] };
         let this = this?;
+        let [latitude, longitude] = at;
         // SAFETY: MKPointAnnotation's own setters: a CLLocationCoordinate2D by value, and NSStrings it copies.
         unsafe {
-            let _: () = msg_send![&*this, setCoordinate: Coordinate { latitude: at[0], longitude: at[1] }];
+            let _: () = msg_send![&*this, setCoordinate: Coordinate { latitude, longitude }];
             if !title.is_empty() {
                 let _: () = msg_send![&*this, setTitle: &*NSString::from_str(title)];
             }
@@ -759,11 +760,15 @@ impl Maps {
                 Some(i) => i,
                 None => {
                     let Some(card) = self.make(host, m.id) else { continue };
+                    let i = self.cards.len();
                     self.cards.push(card);
-                    self.cards.len() - 1
+                    i
                 }
             };
-            let card = &mut self.cards[at];
+            let Some(card) = self.cards.get_mut(at) else {
+                eprintln!("harness-native: maps: card {} missing after insertion", m.id);
+                continue;
+            };
             if !z.is_finite() || z <= 0.0 || !m.radius.is_finite() || m.radius < 0.0
                 || !m.rect.iter().chain(m.seen.iter()).all(|v| v.is_finite())
             {
@@ -775,8 +780,8 @@ impl Maps {
             }
             // The card's box and the part of it to be seen, in the content view's points (window points: view points at
             // the zoom, from the main view's flipped ones).
-            let local = |r: [f32; 4]| {
-                NSRect::new(NSPoint::new(f64::from(r[0]) * z, f64::from(r[1]) * z), NSSize::new(f64::from(r[2]) * z, f64::from(r[3]) * z))
+            let local = |[x, y, w, h]: [f32; 4]| {
+                NSRect::new(NSPoint::new(f64::from(x) * z, f64::from(y) * z), NSSize::new(f64::from(w) * z, f64::from(h) * z))
             };
             let seen = self.main.convertRect_toView(local(m.seen), Some(host));
             let full = self.main.convertRect_toView(local(m.rect), Some(host));
@@ -902,10 +907,10 @@ fn show(card: &mut Card, places: &Places, delegate: &MapDelegate) {
             let _: () = msg_send![&*card.map, addAnnotation: &**pin];
         }
         let size = card.map.bounds().size;
-        let (center, span) = places.region(size.width, size.height);
+        let ([latitude, longitude], [latitude_delta, longitude_delta]) = places.region(size.width, size.height);
         let region = Region {
-            center: Coordinate { latitude: center[0], longitude: center[1] },
-            span: Span { latitude_delta: span[0], longitude_delta: span[1] },
+            center: Coordinate { latitude, longitude },
+            span: Span { latitude_delta, longitude_delta },
         };
         let _: () = msg_send![&*card.map, setRegion: region, animated: false];
     }

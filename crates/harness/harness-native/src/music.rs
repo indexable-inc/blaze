@@ -28,6 +28,22 @@ const ROOT: f32 = 110.0;
 /// The most voices sounding at once (the oldest gives way).
 const VOICES: usize = 48;
 
+/// Draw a 24-bit fraction for either synth, leaving the other state free to borrow.
+fn rand(rng: &mut u64) -> f32 {
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    crate::unsigned_f32(*rng >> 40) / 16_777_216.0
+}
+
+fn pick(rng: &mut u64, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let n = crate::unsigned_f32(u64::try_from(len).unwrap_or(u64::MAX));
+    usize::try_from(crate::whole(f64::from(rand(rng) * n))).unwrap_or(usize::MAX) % len
+}
+
 /// A recipe for one note.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Instrument {
@@ -155,7 +171,7 @@ impl Voice {
     /// The voice's next sample and whether it has ended.
     fn next(&mut self, noise: f32) -> (f32, bool) {
         let i = &*self.inst;
-        let t = self.t as f32 / SR;
+        let t = crate::unsigned_f32(u64::from(self.t)) / SR;
         // A scene can request a hold that saturates the u32 sample counter.
         // Retire that voice at the last representable sample.
         if self.t == u32::MAX {
@@ -169,14 +185,19 @@ impl Voice {
         let bend = if i.fm > 0.0 { i.fm * (-t * i.fm_decay).exp() * (self.phase * i.fm_ratio).sin() } else { 0.0 };
         let mut s = 0.0;
         for (k, (ratio, level)) in i.partials.iter().enumerate() {
-            let dies = if i.damp > 0.0 { (-t * i.damp * k as f32).exp() } else { 1.0 };
+            let dies = if i.damp > 0.0 {
+                let partial = crate::unsigned_f32(u64::try_from(k).unwrap_or(u64::MAX));
+                (-t * i.damp * partial).exp()
+            } else {
+                1.0
+            };
             s += level * dies * (self.phase * ratio + bend).sin();
         }
         if i.noise > 0.0 {
             s += i.noise * (-t * i.noise_decay).exp() * (noise - self.last);
             self.last = noise;
         }
-        let held = self.hold as f32 / SR;
+        let held = crate::unsigned_f32(u64::from(self.hold)) / SR;
         let since = if i.hold { (t - held).max(0.0) } else { t };
         let env = (t / i.attack.max(0.0005)).min(1.0) * (-since * i.decay).exp();
         (s * env, since * i.decay.max(0.05) > 7.0)
@@ -202,20 +223,24 @@ impl Room {
     fn next(&mut self, x: f32) -> [f32; 2] {
         self.at = self.at.wrapping_add(1);
         let mut out = [0.0; 2];
-        for (side, o) in out.iter_mut().enumerate() {
+        for (((combs, damp), passes), o) in self.combs.iter_mut().zip(&mut self.damp).zip(&mut self.passes).zip(&mut out) {
             let mut s = 0.0;
-            for (k, line) in self.combs[side].iter_mut().enumerate() {
-                let i = self.at % line.len();
-                let y = line[i];
-                self.damp[side][k] = y * 0.72 + self.damp[side][k] * 0.28;
-                line[i] = x + self.damp[side][k] * 0.86;
-                s += y;
+            for (line, d) in combs.iter_mut().zip(damp) {
+                let i = self.at % line.len().max(1);
+                if let Some(sample) = line.get_mut(i) {
+                    let y = *sample;
+                    *d = y * 0.72 + *d * 0.28;
+                    *sample = x + *d * 0.86;
+                    s += y;
+                }
             }
-            for line in &mut self.passes[side] {
-                let i = self.at % line.len();
-                let y = line[i];
-                line[i] = s + y * 0.5;
-                s = y - s * 0.5;
+            for line in passes {
+                let i = self.at % line.len().max(1);
+                if let Some(sample) = line.get_mut(i) {
+                    let y = *sample;
+                    *sample = s + y * 0.5;
+                    s = y - s * 0.5;
+                }
             }
             *o = s * 0.2;
         }
@@ -246,7 +271,7 @@ pub struct RainSource {
 }
 
 /// The longest an ear waits for a sound the other heard first, in samples (about 0.7 ms: a head's width).
-const HEAD: usize = 34;
+const HEAD: u16 = 34;
 
 /// A source as it plays: its drops, its wash's filters, and the last samples it made, for the later ear.
 struct Falling {
@@ -274,7 +299,8 @@ impl Falling {
         let ear = |right: bool| {
             let toward = if right { side } else { -side };
             // The far ear hears it later, quieter, and duller (the head's shadow); from behind both are a little duller.
-            let late = if toward < 0.0 { (-toward * HEAD as f32) as usize } else { 0 };
+            let delay = crate::whole(f64::from(-toward * f32::from(HEAD)));
+            let late = usize::from(u16::try_from(delay).unwrap_or(HEAD).min(HEAD));
             let level = near * (0.62 + 0.38 * toward);
             let open = (0.85 - 0.6 * (-toward).max(0.0) - 0.25 * behind - 0.03 * at.distance).clamp(0.08, 1.0);
             (late, level, open)
@@ -298,20 +324,23 @@ impl Falling {
             if d.1 == u32::MAX {
                 continue;
             }
-            let t = d.1 as f32 / SR;
+            let t = crate::unsigned_f32(u64::from(d.1)) / SR;
             let dies = (-t * a.ring).exp();
             s += 0.5 * dies * (TAU * d.0 * (1.0 + a.bend * (1.0 - dies)) * t).sin();
             d.1 = if dies < 0.002 { u32::MAX } else { d.1 + 1 };
         }
         let s = s * a.gain;
         self.head = (self.head + 1) % self.line.len();
-        self.line[self.head] = s;
+        if let Some(sample) = self.line.get_mut(self.head) {
+            *sample = s;
+        }
         let mut out = [0.0; 2];
-        for (side, o) in out.iter_mut().enumerate() {
-            let (late, level, open) = self.ears[side];
-            let heard = self.line[(self.head + self.line.len() - late) % self.line.len()];
-            self.shade[side] += (heard - self.shade[side]) * open;
-            *o = self.shade[side] * level;
+        for (((late, level, open), shade), o) in self.ears.into_iter().zip(&mut self.shade).zip(&mut out) {
+            let i = (self.head + self.line.len() - late) % self.line.len();
+            if let Some(&heard) = self.line.get(i) {
+                *shade += (heard - *shade) * open;
+                *o = *shade * level;
+            }
         }
         (out, s * self.room)
     }
@@ -344,31 +373,24 @@ impl Rain {
         !self.sources.is_empty() && (self.want > 0.0 || self.level > 0.0005)
     }
 
-    fn rand(&mut self) -> f32 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        (self.rng >> 40) as f32 / (1u64 << 24) as f32
-    }
-
     /// Add the rain's next `out.len()` frames to `out`.
     pub fn render(&mut self, out: &mut [[f32; 2]]) {
         if !self.playing() {
             return;
         }
-        for frame in out {
+        for [left, right] in out {
             self.level += (self.want - self.level) * 0.000_02;
-            let (mut ears, mut send) = ([0.0f32; 2], 0.0f32);
-            for k in 0..self.sources.len() {
-                let (noise, chance, pick) = (self.rand() * 2.0 - 1.0, self.rand(), self.rand());
-                let (e, r) = self.sources[k].next(noise, chance, pick);
-                ears[0] += e[0];
-                ears[1] += e[1];
-                send += r;
+            let (mut l, mut r, mut send) = (0.0f32, 0.0f32, 0.0f32);
+            for source in &mut self.sources {
+                let noise = rand(&mut self.rng) * 2.0 - 1.0;
+                let ([a, b], room) = source.next(noise, rand(&mut self.rng), rand(&mut self.rng));
+                l += a;
+                r += b;
+                send += room;
             }
-            let wet = self.room.next(send);
-            frame[0] += self.level * (ears[0] + wet[0]);
-            frame[1] += self.level * (ears[1] + wet[1]);
+            let [wet_l, wet_r] = self.room.next(send);
+            *left += self.level * (l + wet_l);
+            *right += self.level * (r + wet_r);
         }
     }
 }
@@ -439,7 +461,7 @@ impl Band {
 
     /// The songs the band plays, one after another (it starts on one of them by its seed).
     pub fn set_songs(&mut self, songs: Vec<Song>) {
-        self.song = if songs.is_empty() { 0 } else { (self.rand() * songs.len() as f32) as usize % songs.len() };
+        self.song = pick(&mut self.rng, songs.len());
         self.left = songs.get(self.song).map_or(0, |s| s.bars);
         self.songs = songs;
     }
@@ -488,38 +510,35 @@ impl Band {
         self.next.is_some() || !self.voices.is_empty() || !self.players.is_empty()
     }
 
-    fn rand(&mut self) -> f32 {
-        self.rng ^= self.rng << 13;
-        self.rng ^= self.rng >> 7;
-        self.rng ^= self.rng << 17;
-        (self.rng >> 40) as f32 / (1u64 << 24) as f32
-    }
-
     /// The pitch of step `degree` of `scale` (past its end: the octaves above; below 0: those below), `octave` up, in
     /// the key `transpose` semitones from A.
     fn pitch(scale: &[i32], degree: i64, octave: i32, transpose: i32) -> f32 {
         // Scene values span i32. Widen before adding degrees and octaves,
         // including the extra scale length used by arpeggios.
-        let n = scale.len().max(1) as i64;
-        let offset = scale.get(degree.rem_euclid(n) as usize).copied().unwrap_or(0);
+        let n = i64::try_from(scale.len().max(1)).unwrap_or(i64::MAX);
+        let offset = scale.get(usize::try_from(degree.rem_euclid(n)).unwrap_or(usize::MAX)).copied().unwrap_or(0);
         let semis = i64::from(transpose) + i64::from(offset) + 12 * (degree.div_euclid(n) + i64::from(octave));
-        ROOT * 2f32.powf(semis as f32 / 12.0)
+        ROOT * 2f32.powf(crate::signed_f32(semis) / 12.0)
     }
 
     /// A new motif for the lead: mostly rests, notes on the stronger steps, each a step or two from the last.
     fn compose(&mut self) {
-        let mut at = 2i32;
-        for i in 0..self.motif.len() {
+        let mut at = 2i8;
+        let steps = [-2i8, -1, -1, 1, 1, 2, 3];
+        for (i, note) in self.motif.iter_mut().enumerate() {
             let chance = if i % 4 == 0 { 0.62 } else if i % 2 == 0 { 0.3 } else { 0.08 };
-            self.motif[i] = if self.rand() < chance {
-                at = (at + [-2, -1, -1, 1, 1, 2, 3][(self.rand() * 7.0) as usize % 7]).clamp(-2, 9);
-                Some(at as i8)
+            *note = if rand(&mut self.rng) < chance {
+                let delta = steps.get(pick(&mut self.rng, steps.len())).copied().unwrap_or(0);
+                at = (at + delta).clamp(-2, 9);
+                Some(at)
             } else {
                 None
             };
         }
         // It ends at home.
-        self.motif[2 * STEPS - 4] = Some(0);
+        if let Some(last) = self.motif.get_mut(2 * STEPS - 4) {
+            *last = Some(0);
+        }
     }
 
     /// One step of the bar: what each player plays on it.
@@ -530,9 +549,9 @@ impl Band {
             if self.quiet > 0 {
                 self.quiet -= 1;
                 if self.quiet == 0 && self.songs.len() > 1 {
-                    let step = 1 + (self.rand() * (self.songs.len() - 1) as f32) as usize % (self.songs.len() - 1);
+                    let step = 1 + pick(&mut self.rng, self.songs.len() - 1);
                     self.song = (self.song + step) % self.songs.len();
-                    self.left = self.songs[self.song].bars;
+                    self.left = self.songs.get(self.song).map_or(0, |s| s.bars);
                     self.bar = 0;
                     self.compose();
                     self.cast();
@@ -567,9 +586,9 @@ impl Band {
                 self.compose();
             } else if self.bar % 2 == 0 {
                 // The motif again, one note changed.
-                let i = (self.rand() * self.motif.len() as f32) as usize % self.motif.len();
-                if let Some(d) = self.motif[i] {
-                    self.motif[i] = Some((i32::from(d) + if self.rand() < 0.5 { 1 } else { -1 }).clamp(-2, 9) as i8);
+                let i = pick(&mut self.rng, self.motif.len());
+                if let Some(Some(d)) = self.motif.get_mut(i) {
+                    *d = (*d + if rand(&mut self.rng) < 0.5 { 1 } else { -1 }).clamp(-2, 9);
                 }
             }
             for p in &mut self.players {
@@ -590,47 +609,49 @@ impl Band {
             return;
         }
         let (step, bar) = (self.step, self.bar);
-        let root = i64::from(self.chords[bar % self.chords.len()]);
+        let Some(&degree) = self.chords.get(bar % self.chords.len()) else { return };
+        let root = i64::from(degree);
         let chord = [root, root + 2, root + 4];
         let beat = 60.0 / self.tempo.max(30.0);
-        let len = self.scale.len() as i64;
+        let Ok(len) = i64::try_from(self.scale.len()) else { return };
+        let Ok(step_tag) = u8::try_from(step) else { return };
         let key = self.songs.get(self.song).map_or(0, |s| s.transpose);
-        for k in 0..self.players.len() {
-            let (role, on, chance) = {
-                let p = &self.players[k];
-                (p.part.role, p.part.steps.contains(&(step as u8)), p.part.chance)
-            };
-            let motif = if role == Role::Motif { self.motif[(bar % 2) * STEPS + step] } else { None };
+        for p in &mut self.players {
+            let (role, on, chance) = (p.part.role, p.part.steps.contains(&step_tag), p.part.chance);
+            let motif = if role == Role::Motif { self.motif.get((bar % 2) * STEPS + step).copied().flatten() } else { None };
             if !(on || motif.is_some()) || (role == Role::Motif && motif.is_none()) {
                 continue;
             }
-            if chance < 1.0 && self.rand() >= chance {
+            if chance < 1.0 && rand(&mut self.rng) >= chance {
                 continue;
             }
-            let pick = (self.rand() * 3.0) as usize % 3;
-            let p = &mut self.players[k];
+            let choice = pick(&mut self.rng, chord.len());
             let (part, level) = (&p.part, p.level);
             if level < 0.003 {
                 continue;
             }
             let accent = if step % 4 == 0 { 1.0 } else { 0.7 };
-            let hold = (part.beats * beat * SR) as u32;
-            let mut notes: [Option<(f32, f32)>; 3] = [None; 3];
-            match role {
+            let hold = u32::try_from(crate::whole(f64::from(part.beats * beat * SR))).unwrap_or(u32::MAX);
+            let pitch = |d| Self::pitch(&self.scale, d, part.octave, key);
+            let solo = |hz, pan| [Some((hz, pan)), None, None];
+            let notes = match role {
                 Role::Chord => {
-                    for (j, d) in chord.iter().enumerate() {
-                        notes[j] = Some((Self::pitch(&self.scale, *d, part.octave, key), part.pan + [-0.5, 0.0, 0.5][j]));
-                    }
+                    let [a, b, c] = chord.map(pitch);
+                    [Some((a, part.pan - 0.5)), Some((b, part.pan)), Some((c, part.pan + 0.5))]
                 }
-                Role::Root => notes[0] = Some((Self::pitch(&self.scale, root, part.octave, key), part.pan)),
+                Role::Root => solo(pitch(root), part.pan),
                 Role::Arp => {
-                    let d = chord[p.n % 3] + len * ((p.n / 3) % 2) as i64;
-                    notes[0] = Some((Self::pitch(&self.scale, d, part.octave, key), if p.n % 2 == 0 { -0.35 } else { 0.35 }));
+                    let d = chord.get(p.n % 3).copied().unwrap_or(root) + if (p.n / 3) % 2 == 0 { 0 } else { len };
+                    solo(pitch(d), if p.n % 2 == 0 { -0.35 } else { 0.35 })
                 }
-                Role::Motif => notes[0] = motif.map(|d| (Self::pitch(&self.scale, root + i64::from(d), part.octave, key), part.pan)),
-                Role::Sparkle => notes[0] = Some((Self::pitch(&self.scale, chord[pick], part.octave, key), part.pan + pick as f32 * 0.5 - 0.5)),
-                Role::Hit => notes[0] = Some((part.hz, part.pan)),
-            }
+                Role::Motif => [motif.map(|d| (pitch(root + i64::from(d)), part.pan)), None, None],
+                Role::Sparkle => {
+                    let d = chord.get(choice).copied().unwrap_or(root);
+                    let pan = part.pan + f32::from(u8::try_from(choice).unwrap_or(1)) * 0.5 - 0.5;
+                    solo(pitch(d), pan)
+                }
+                Role::Hit => solo(part.hz, part.pan),
+            };
             p.n += 1;
             let inst = part.instrument.clone();
             let amp = level * if matches!(role, Role::Chord) { 1.0 } else { accent };
@@ -648,7 +669,7 @@ impl Band {
         if !self.playing() {
             return;
         }
-        for frame in out {
+        for [left, right] in out {
             if self.wait <= 0.0 {
                 self.tick();
                 self.wait += 60.0 / self.tempo.max(30.0) / 4.0 * SR;
@@ -659,19 +680,19 @@ impl Band {
                 }
             }
             self.wait -= 1.0;
-            let noise = self.rand() * 2.0 - 1.0;
-            let (mut dry, mut send) = ([0.0f32; 2], 0.0f32);
+            let noise = rand(&mut self.rng) * 2.0 - 1.0;
+            let (mut dry_l, mut dry_r, mut send) = (0.0f32, 0.0f32, 0.0f32);
             self.voices.retain_mut(|v| {
                 let (s, ended) = v.next(noise);
                 let s = s * v.amp;
-                dry[0] += s * (0.5 - 0.4 * v.pan);
-                dry[1] += s * (0.5 + 0.4 * v.pan);
+                dry_l += s * (0.5 - 0.4 * v.pan);
+                dry_r += s * (0.5 + 0.4 * v.pan);
                 send += s * v.inst.room;
                 !ended
             });
-            let wet = self.room.next(send);
-            frame[0] += dry[0] + wet[0];
-            frame[1] += dry[1] + wet[1];
+            let [wet_l, wet_r] = self.room.next(send);
+            *left += dry_l + wet_l;
+            *right += dry_r + wet_r;
         }
     }
 }

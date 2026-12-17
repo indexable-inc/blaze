@@ -194,8 +194,9 @@ impl P010 {
     /// `w x h`) and `chroma` (`RG16Unorm`, `w/2 x h/2`), and wait for it, so `src` can be drawn over next.
     pub fn convert(&self, src: &Tex, luma: &Tex, chroma: &Tex) -> Result<(), HdrError> {
         let sizes = [(luma.width(), luma.height()), (chroma.width(), chroma.height())];
-        let (w, h) = (self.w as usize, self.h as usize);
-        if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 || w > i32::MAX as usize || h > i32::MAX as usize {
+        let w = usize::try_from(self.w).unwrap_or(usize::MAX);
+        let h = usize::try_from(self.h).unwrap_or(usize::MAX);
+        if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 || i32::try_from(w).is_err() || i32::try_from(h).is_err() {
             return Err(HdrError::InvalidDimensions { w, h });
         }
         let actual = (src.width(), src.height());
@@ -203,7 +204,8 @@ impl P010 {
             return Err(HdrError::SourceSize { actual, w, h });
         }
         if sizes != [(w, h), (w / 2, h / 2)] {
-            return Err(HdrError::Planes { luma: sizes[0], chroma: sizes[1], w, h });
+            let [luma, chroma] = sizes;
+            return Err(HdrError::Planes { luma, chroma, w, h });
         }
         let device = self.queue.device();
         for (role, texture, expected, usage) in [
@@ -257,7 +259,7 @@ impl P010 {
             );
         }
         enc.dispatchThreads_threadsPerThreadgroup(
-            MTLSize { width: (self.w / 2) as usize, height: (self.h / 2) as usize, depth: 1 },
+            MTLSize { width: w / 2, height: h / 2, depth: 1 },
             MTLSize { width: tg, height: limit / tg, depth: 1 },
         );
         enc.endEncoding();

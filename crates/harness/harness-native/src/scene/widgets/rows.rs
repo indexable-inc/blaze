@@ -1,13 +1,14 @@
 //! Sidebar row native templates: `hn::ObjRow`, `hn::RunRow`, and `hn::ArchiveRow`
 //! (ported from `scene/widgets/rows.flecs`).
 
-use super::row::indent;
 use crate::app::script::ClickAct;
+use super::row::indent;
 use crate::look::HoverShow;
+use crate::scene::tokens::{tok, tok_i32, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Action, Tooltip};
 use harness_native_ui_layout_api::{Align, FixedSize, Flex, FlexAxis, Justify, Overlay, Padding, Size, Sizing};
-use harness_native_ui_look_api::{Edge, Fill, Inks, TextStyle};
+use harness_native_ui_look_api::{Edge, Inks, TextStyle};
 use harness_native_ui_text_api::{Icon, Text};
 
 static OBJ_ROW_PROPS: &[PropDef] = &[
@@ -81,28 +82,28 @@ fn keep_child_order(parent: EntityView<'_>, preferred: &[&str]) {
 
 fn apply_obj_row(e: EntityView<'_>, props: &PropValues) {
     let w = e.world();
-    let tree_row_h = w.var::<f32>("tree_row_h");
-    let tree_pad = w.var::<f32>("tree_pad");
-    let indent_step = w.var::<f32>("indent_step");
-    let tree_gutter = w.var::<f32>("tree_gutter");
-    let tree_pad_r = w.var::<f32>("tree_pad_r");
-    let tree_gap = w.var::<f32>("tree_gap");
-    let size_row = w.var::<f32>("size_row");
-    let line_row = w.var::<f32>("line_row");
-    let weight_tree_on = w.var::<i32>("weight_tree_on");
-    let weight_tree = w.var::<i32>("weight_tree");
-    let tree_under_gap = w.var::<f32>("tree_under_gap");
-    let tree_under_dot = w.var::<f32>("tree_under_dot");
+    let tree_row_h = tok(w, "tree_row_h");
+    let tree_pad = tok(w, "tree_pad");
+    let indent_step = tok(w, "indent_step");
+    let tree_gutter = tok(w, "tree_gutter");
+    let tree_pad_r = tok(w, "tree_pad_r");
+    let tree_gap = tok(w, "tree_gap");
+    let size_row = tok(w, "size_row");
+    let line_row = tok(w, "line_row");
+    let weight_tree_on = tok_i32(w, "weight_tree_on");
+    let weight_tree = tok_i32(w, "weight_tree");
+    let tree_under_gap = tok(w, "tree_under_gap");
+    let tree_under_dot = tok(w, "tree_under_dot");
 
-    let tone_ink_strong = w.var::<Fill>("tone_ink_strong");
-    let tone_ink_muted = w.var::<Fill>("tone_ink_muted");
-    let tone_ink = w.var::<Fill>("tone_ink");
-    let tone_ink_faint = w.var::<Fill>("tone_ink_faint");
-    let tone_accent = w.var::<Fill>("tone_accent");
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_well = w.var::<Fill>("tone_well");
-    let tone_selection_focus = w.var::<Fill>("tone_selection_focus");
-    let tone_selection = w.var::<Fill>("tone_selection");
+    let tone_ink_strong = tone(w, "tone_ink_strong");
+    let tone_ink_muted = tone(w, "tone_ink_muted");
+    let tone_ink = tone(w, "tone_ink");
+    let tone_ink_faint = tone(w, "tone_ink_faint");
+    let tone_accent = tone(w, "tone_accent");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_well = tone(w, "tone_well");
+    let tone_selection_focus = tone(w, "tone_selection_focus");
+    let tone_selection = tone(w, "tone_selection");
 
     let obj = props.u64("obj");
     let name_str = props.str("name");
@@ -245,21 +246,21 @@ fn apply_obj_row(e: EntityView<'_>, props: &PropValues) {
 
 fn apply_run_row(e: EntityView<'_>, props: &PropValues) {
     let w = e.world();
-    let tree_run_h = w.var::<f32>("tree_run_h");
-    let tree_pad = w.var::<f32>("tree_pad");
-    let indent_step = w.var::<f32>("indent_step");
-    let tree_gutter = w.var::<f32>("tree_gutter");
-    let tree_pad_r = w.var::<f32>("tree_pad_r");
+    let tree_run_h = tok(w, "tree_run_h");
+    let tree_pad = tok(w, "tree_pad");
+    let indent_step = tok(w, "indent_step");
+    let tree_gutter = tok(w, "tree_gutter");
+    let tree_pad_r = tok(w, "tree_pad_r");
 
-    let tone_ink_strong = w.var::<Fill>("tone_ink_strong");
-    let tone_ink = w.var::<Fill>("tone_ink");
-    let tone_ink_muted = w.var::<Fill>("tone_ink_muted");
-    let tone_error = w.var::<Fill>("tone_error");
-    let tone_ink_faint = w.var::<Fill>("tone_ink_faint");
-    let tone_accent = w.var::<Fill>("tone_accent");
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_selection_focus = w.var::<Fill>("tone_selection_focus");
-    let tone_selection = w.var::<Fill>("tone_selection");
+    let tone_ink_strong = tone(w, "tone_ink_strong");
+    let tone_ink = tone(w, "tone_ink");
+    let tone_ink_muted = tone(w, "tone_ink_muted");
+    let tone_error = tone(w, "tone_error");
+    let tone_ink_faint = tone(w, "tone_ink_faint");
+    let tone_accent = tone(w, "tone_accent");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_selection_focus = tone(w, "tone_selection_focus");
+    let tone_selection = tone(w, "tone_selection");
 
     let obj = props.u64("obj");
     let name_str = props.str("name");
@@ -336,9 +337,9 @@ fn apply_run_row(e: EntityView<'_>, props: &PropValues) {
 
 fn apply_archive_row(e: EntityView<'_>, props: &PropValues) {
     let w = e.world();
-    let tree_icon = w.var::<f32>("tree_icon");
-    let tone_ink_strong = w.var::<Fill>("tone_ink_strong");
-    let tone_ink_muted = w.var::<Fill>("tone_ink_muted");
+    let tree_icon = tok(w, "tree_icon");
+    let tone_ink_strong = tone(w, "tone_ink_strong");
+    let tone_ink_muted = tone(w, "tone_ink_muted");
 
     let selected = props.bool("selected");
 

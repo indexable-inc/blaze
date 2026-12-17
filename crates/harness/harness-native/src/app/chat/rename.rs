@@ -181,7 +181,8 @@ impl App {
     /// the window is key, blinking as the terminal's cursor does.
     pub(in crate::app) fn rename_caret(&self, row: View<'_>, [caret, anchor, lo, hi]: [u32; 4]) {
         let (Some(n), Some(r)) = (row.part("name"), self.rename.as_ref()) else { return };
-        let blink = self.look.themes[usize::from(self.dark)].blink;
+        let [light, dark] = &self.look.themes;
+        let blink = if self.dark { dark.blink } else { light.blink };
         let te = n.entity().try_cloned::<&TextEdit>().unwrap_or_default();
         let next = TextEdit { caret, anchor, mark_lo: lo, mark_hi: hi, focused: self.focused, blink, since: r.since, ..te };
         if next != te {

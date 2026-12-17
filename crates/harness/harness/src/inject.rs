@@ -51,8 +51,9 @@ fn cursor_confirm(s: &Session, text: &str) -> Result<()> {
 fn cursor_input(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().collect();
     let top = lines.iter().rposition(|l| l.trim_start().starts_with("▄▄▄"))?;
-    let bottom = top + 1 + lines[top + 1..].iter().position(|l| l.trim_start().starts_with("▀▀▀"))?;
-    Some(lines[top + 1..bottom].join(" ").trim().trim_start_matches('→').to_string())
+    let body = lines.get(top + 1..)?;
+    let bottom = body.iter().position(|l| l.trim_start().starts_with("▀▀▀"))?;
+    Some(body.get(..bottom)?.join(" ").trim().trim_start_matches('→').to_string())
 }
 
 fn squash(s: &str) -> String {

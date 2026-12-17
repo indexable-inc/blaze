@@ -39,7 +39,11 @@ impl Glide {
         let p = (now - self.start) / span;
         (p < 1.0).then(|| {
             let e = 1.0 - (1.0 - p.max(0.0)).powi(3);
-            core::array::from_fn(|i| from[i] + (to[i] - from[i]) * e)
+            let mut tail = from;
+            for (v, goal) in tail.iter_mut().zip(to) {
+                *v += (goal - *v) * e;
+            }
+            tail
         })
     }
 
@@ -50,10 +54,11 @@ impl Glide {
             return;
         }
         let tail = self.tail(now, span).or(self.to);
-        let centre = |b: [f32; 4]| (b[0] + b[2] * 0.5, b[1] + b[3] * 0.5);
+        let centre = |[x, y, w, h]: [f32; 4]| (x + w * 0.5, y + h * 0.5);
+        let [_, _, _, height] = rest;
         self.from = tail.filter(|t| {
             let ((ax, ay), (bx, by)) = (centre(*t), centre(rest));
-            (ax - bx).hypot(ay - by) > rest[3]
+            (ax - bx).hypot(ay - by) > height
         });
         self.to = Some(rest);
         self.start = now;
@@ -99,13 +104,15 @@ impl Carets {
         let (g, seen) = self.glides.entry(node).or_default();
         *seen = true;
         g.track(b.rest, now, span);
-        let at = |r: [f32; 4]| [b.at.0 + r[0], b.at.1 + r[1], r[2], r[3]];
+        let at = |[x, y, w, h]: [f32; 4]| [b.at.0 + x, b.at.1 + y, w, h];
         let to = at(b.rest);
         let from = g.from.filter(|_| sweeps && g.active(now, span)).map_or([0.0; 4], at);
         let mut bound = to;
-        if from[2] > 0.0 {
-            let (x0, y0) = (to[0].min(from[0]), to[1].min(from[1]));
-            let (x1, y1) = ((to[0] + to[2]).max(from[0] + from[2]), (to[1] + to[3]).max(from[1] + from[3]));
+        let [fx, fy, fw, fh] = from;
+        if fw > 0.0 {
+            let [x, y, w, h] = to;
+            let (x0, y0) = (x.min(fx), y.min(fy));
+            let (x1, y1) = ((x + w).max(fx + fw), (y + h).max(fy + fh));
             bound = [x0, y0, x1 - x0, y1 - y0];
         }
         PanelInst {

@@ -1,18 +1,19 @@
 //! Provider capability glyph prefabs (ported from `scene/widgets/model_icons.flecs`).
 
+use crate::scene::tokens::{tok, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_layout_api::{Padding, Size, Sizing};
-use harness_native_ui_look_api::{Fill, Stroke};
+use harness_native_ui_look_api::Stroke;
 use harness_native_ui_text_api::{Mark, Vector};
 
 pub fn build(w: WorldRef<'_>) {
-    let chat_pick_gap = w.var::<f32>("chat_pick_gap");
-    let model_icon_size = w.var::<f32>("model_icon_size");
-    let model_icon_stroke = w.var::<f32>("model_icon_stroke");
+    let chat_pick_gap = tok(w, "chat_pick_gap");
+    let model_icon_size = tok(w, "model_icon_size");
+    let model_icon_stroke = tok(w, "model_icon_stroke");
 
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_kind_claude = w.var::<Fill>("tone_kind_claude");
-    let tone_kind_codex = w.var::<Fill>("tone_kind_codex");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_kind_claude = tone(w, "tone_kind_claude");
+    let tone_kind_codex = tone(w, "tone_kind_codex");
 
     let ui_row = w.lookup("ui::Row");
     let ui_node = w.lookup("ui::Node");

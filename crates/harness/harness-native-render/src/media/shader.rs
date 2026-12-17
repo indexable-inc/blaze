@@ -20,7 +20,7 @@
 //! Completion is polled: each prepare reads the in-flight command buffer's `status` (and its GPU start and end times once
 //! completed). A completion block keeps video mappings alive independently of the element.
 use core::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use core::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -36,6 +36,7 @@ use objc2_metal::*;
 use super::video::{Frame, Videos};
 use super::{FORGET_SECS, Input, ShaderSpec, Status};
 use crate::gpu::{Dev, PIXEL_FORMAT, ShaderError, ShaderWhy, Tex};
+use crate::numeric::{to_f32, to_f64};
 
 /// The prelude's vertex and fragment entries (the kernel's binding layout). One place, so a rename is one edit.
 pub const ENTRIES: (&str, &str) = ("den_vs", "den_fs");
@@ -150,8 +151,8 @@ pub(crate) struct Shaders {
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     /// 1x1 transparent: a missing input.
     blank: Tex,
-    /// By msl_key.
-    pipes: HashMap<u64, PipeSlot>,
+    /// Poll pipeline completions and timeouts in stable msl_key order.
+    pipes: BTreeMap<u64, PipeSlot>,
     /// By element key.
     elements: HashMap<u64, Element>,
     /// By path.
@@ -190,7 +191,7 @@ fn rgba8(dev: &Dev, w: usize, h: usize, px: &[u8]) -> Result<Tex, String> {
 
 /// A picture to render into: `w` by `h`, PIXEL_FORMAT, private to the GPU.
 fn target(dev: &Dev, w: u32, h: u32) -> Option<Tex> {
-    let d = crate::gpu::texture_2d(PIXEL_FORMAT, w as usize, h as usize);
+    let d = crate::gpu::texture_2d(PIXEL_FORMAT, usize::try_from(w).ok()?, usize::try_from(h).ok()?);
     d.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
     d.setStorageMode(MTLStorageMode::Private);
     dev.newTextureWithDescriptor(&d)
@@ -216,8 +217,8 @@ fn pipeline(dev: &Dev, lib: &ProtocolObject<dyn MTLLibrary>) -> Result<Pso, Stri
 
 /// `pixels` at resolution `level`, each side at least 1 and at most [`MAX_SIDE`].
 fn scaled_size(pixels: [u32; 2], level: u32) -> [u32; 2] {
-    let side = |p: u32| ((p.clamp(1, MAX_SIDE) as f32) / (1u32 << level) as f32).round().clamp(1.0, MAX_SIDE as f32) as u32;
-    [side(pixels[0]), side(pixels[1])]
+    let divisor = 1u32 << level.min(MAX_LEVEL);
+    pixels.map(|p| ((p.clamp(1, MAX_SIDE) + divisor / 2) / divisor).max(1))
 }
 
 /// The ShaderFrame for a picture `size` texels of a box `pixels` big: size.xy the picture's, the scale (pixels a point)
@@ -227,15 +228,19 @@ fn scaled_data(data: &[f32], pixels: [u32; 2], size: [u32; 2]) -> Vec<f32> {
     if d.len() < MIN_FLOATS {
         d.resize(MIN_FLOATS, 0.0);
     }
-    let fx = size[0] as f32 / pixels[0].max(1) as f32;
-    let fy = size[1] as f32 / pixels[1].max(1) as f32;
-    d[0] = size[0] as f32;
-    d[1] = size[1] as f32;
-    d[2] *= fx;
-    // (-1, -1): not over it, whatever the scale.
-    if !(d[4] < 0.0 && d[5] < 0.0) {
-        d[4] *= fx;
-        d[5] *= fy;
+    let [pw, ph] = pixels;
+    if let [w, h, scale, _, x, y, ..] = d.as_mut_slice() {
+        let [width, height] = size;
+        *w = to_f32(width);
+        *h = to_f32(height);
+        let fx = *w / to_f32(pw.max(1));
+        let fy = *h / to_f32(ph.max(1));
+        *scale *= fx;
+        // (-1, -1): not over it, whatever the scale.
+        if !(*x < 0.0 && *y < 0.0) {
+            *x *= fx;
+            *y *= fy;
+        }
     }
     d
 }
@@ -286,7 +291,7 @@ impl Element {
         if self.times.len() < MIN_SAMPLES {
             return;
         }
-        let mean = self.times.iter().sum::<f64>() / self.times.len() as f64;
+        let mean = self.times.iter().sum::<f64>() / to_f64(self.times.len());
         if mean > BUDGET_MS {
             if self.level < MAX_LEVEL {
                 self.level += 1;
@@ -314,7 +319,7 @@ impl Shaders {
             queue,
             sampler,
             blank,
-            pipes: HashMap::new(),
+            pipes: BTreeMap::new(),
             elements: HashMap::new(),
             photos: HashMap::new(),
         })
@@ -390,7 +395,11 @@ impl Shaders {
         // Straight RGBA, sRGB-encoded bytes (photo.rs un-premultiplies CoreGraphics's output), sampled as RGBA8Unorm so the
         // shader sees the values as the UI's colours are: encoded, not linearised.
         let tex = crate::photo::decode(std::path::Path::new(path), None, false)
-            .and_then(|ph| rgba8(&self.dev, ph.w as usize, ph.h as usize, &ph.rgba).map_err(|e| format!("{path}: {e}")));
+            .and_then(|ph| {
+                let w = usize::try_from(ph.w).map_err(|_| format!("{path}: width overflow"))?;
+                let h = usize::try_from(ph.h).map_err(|_| format!("{path}: height overflow"))?;
+                rgba8(&self.dev, w, h, &ph.rgba).map_err(|e| format!("{path}: {e}"))
+            });
         let version = self.photos.get(path).map_or(1, |p| p.version + 1);
         self.photos.insert(path.to_owned(), Photo { tex: tex.clone(), mtime: stamp, checked: Instant::now(), version });
         (tex, version)
@@ -413,7 +422,10 @@ impl Shaders {
                 Input::Surface(k) => {
                     if let Some(e) = self.elements.get(k) {
                         // A shader's latest finished picture (its own: the previous frame); premultiplied, as stored.
-                        let tex = e.front.map_or_else(|| self.blank.clone(), |i| e.pictures[i].tex.clone());
+                        let tex = match e.front {
+                            Some(i) => e.pictures.get(i).ok_or_else(|| format!("shader {k} lost picture {i}"))?.tex.clone(),
+                            None => self.blank.clone(),
+                        };
                         Bound { tex, version: e.version, frame: None }
                     } else if let Some((f, version)) = videos.frame(*k) {
                         Bound { tex: f.tex.clone(), version, frame: Some(f) }
@@ -481,7 +493,11 @@ impl Shaders {
             if st == MTLCommandBufferStatus::Completed {
                 if matches!(pslot.pipe, Pipe::Ready(_)) {
                     let ms = (f.cmd.GPUEndTime() - f.cmd.GPUStartTime()) * 1000.0;
-                    el.pictures[f.picture].level = f.level;
+                    let Some(picture) = el.pictures.get_mut(f.picture) else {
+                        el.status = Status::Failed(format!("missing completed shader picture {}", f.picture));
+                        return;
+                    };
+                    picture.level = f.level;
                     el.front = Some(f.picture);
                     el.version += 1;
                     el.shown = f.data;
@@ -526,15 +542,16 @@ impl Shaders {
             return;
         }
         let versions: Vec<u64> = bound.iter().map(|b| b.version).collect();
-        let front_level = el.front.map(|i| el.pictures[i].level);
+        let front_level = el.front.and_then(|i| el.pictures.get(i)).map(|p| p.level);
         // Its own picture (feedback) changes with every render, and a playing video's with every frame, so freshness asks
         // only that a video's picture showed some frame of it.
-        let moving = |i: usize| match spec.textures[i] {
-            Input::Surface(k) => k == spec.key || videos.has(k),
+        let moving = |input: &Input| match input {
+            Input::Surface(k) => *k == spec.key || videos.has(*k),
             Input::None | Input::Photo(_) => false,
         };
         let inputs_fresh = el.shown_inputs.len() == versions.len()
-            && (0..versions.len()).all(|i| el.shown_inputs[i] == versions[i] || (moving(i) && el.shown_inputs[i] > 0));
+            && el.shown_inputs.iter().zip(&versions).zip(&spec.textures)
+                .all(|((&shown, &version), input)| shown == version || (shown > 0 && moving(input)));
         el.fresh = front_level == Some(el.level) && el.shown == spec.data && inputs_fresh;
         let need = !el.fresh || el.shown_inputs != versions;
         if !need {
@@ -550,35 +567,42 @@ impl Shaders {
         let free = |p: &Picture| {
             p.sampled.get() <= done && !bound.iter().any(|b| core::ptr::eq(&*b.tex, &*p.tex))
         };
-        let fits = |p: &Picture| (p.tex.width() as u32, p.tex.height() as u32) == (size[0], size[1]);
-        let pick = (0..el.pictures.len()).find(|&i| Some(i) != el.front && free(&el.pictures[i]) && fits(&el.pictures[i]));
+        let [w, h] = size;
+        let fits = |p: &Picture| u32::try_from(p.tex.width()) == Ok(w) && u32::try_from(p.tex.height()) == Ok(h);
+        let pick = el.pictures.iter().enumerate().find_map(|(i, p)| (Some(i) != el.front && free(p) && fits(p)).then_some(i));
         let pick = match pick {
             Some(i) => i,
             None => {
-                let stale = (0..el.pictures.len()).find(|&i| Some(i) != el.front && free(&el.pictures[i]));
-                if stale.is_none() && el.pictures.len() >= PICTURES {
+                let full = el.pictures.len() >= PICTURES;
+                let stale = el.pictures.iter_mut().enumerate().find(|(i, p)| Some(*i) != el.front && free(p));
+                if stale.is_none() && full {
                     // Every picture is shown or still sampled: wait a frame.
                     return;
                 }
-                let Some(tex) = target(&self.dev, size[0], size[1]) else {
-                    el.status = Status::Failed(format!("Metal made no {}x{} picture for the shader", size[0], size[1]));
+                let Some(tex) = target(&self.dev, w, h) else {
+                    el.status = Status::Failed(format!("Metal made no {w}x{h} picture for the shader"));
                     return;
                 };
                 let p = Picture { tex, level: el.level, sampled: Cell::new(0) };
                 match stale {
-                    Some(i) => {
-                        el.pictures[i] = p;
+                    Some((i, stale)) => {
+                        *stale = p;
                         i
                     }
                     None => {
+                        let i = el.pictures.len();
                         el.pictures.push(p);
-                        el.pictures.len() - 1
+                        i
                     }
                 }
             }
         };
+        let Some(picture) = el.pictures.get(pick) else {
+            el.status = Status::Failed(format!("missing target shader picture {pick}"));
+            return;
+        };
         let data = scaled_data(&spec.data, spec.pixels, size);
-        match render(&self.queue, &self.dev, pso, &self.sampler, &el.pictures[pick].tex, &data, &bound, &self.blank) {
+        match render(&self.queue, &self.dev, pso, &self.sampler, &picture.tex, &data, &bound, &self.blank) {
             Ok(cmd) => {
                 el.flight = Some(Flight {
                     cmd,
@@ -596,7 +620,7 @@ impl Shaders {
     /// `key`'s latest finished picture, marked drawn by window frame `serial`.
     pub(crate) fn front(&self, key: u64, serial: u64) -> Option<&Tex> {
         let e = self.elements.get(&key)?;
-        let p = &e.pictures[e.front?];
+        let p = e.pictures.get(e.front?)?;
         p.sampled.set(serial);
         Some(&p.tex)
     }

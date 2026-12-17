@@ -204,14 +204,16 @@ impl Overlays {
                 p.id = 0;
             }
         }
-        let mut out = Vec::with_capacity(floats.len()); // alloc: one drawable per open overlay, a frame
+        let mut out = Vec::with_capacity(floats.len().min(64)); // alloc: one drawable per open overlay, a frame
         for f in floats {
             let z = f64::from(zoom);
+            let [x, y, width, height] = f.rect;
+            let [_, _, plate_width, plate_height] = f.plate;
             // Reject invalid layout before giving AppKit a frame.
             if !zoom.is_finite() || zoom <= 0.0 || !backing.is_finite() || backing <= 0.0
                 || !f.rect.iter().all(|v| v.is_finite())
-                || f.rect[2] <= 0.0 || f.rect[3] <= 0.0
-                || (f.glass && (!f.plate.iter().all(|v| v.is_finite()) || f.plate[2] < 0.0 || f.plate[3] < 0.0
+                || width <= 0.0 || height <= 0.0
+                || (f.glass && (!f.plate.iter().all(|v| v.is_finite()) || plate_width < 0.0 || plate_height < 0.0
                     || !f.radius.is_finite() || f.radius < 0.0 || !f.alpha.is_finite()))
             {
                 eprintln!("harness-native: overlay {}: invalid geometry for Metal layer", f.id);
@@ -221,25 +223,23 @@ impl Overlays {
             let at = match self.panels.iter().position(|p| p.id == f.id) {
                 Some(i) => i,
                 None => match self.panels.iter().position(|p| p.id == 0 && !p.shown).or_else(|| self.panels.iter().position(|p| p.id == 0)) {
-                    Some(i) => {
-                        self.panels[i].id = f.id;
-                        i
-                    }
+                    Some(i) => i,
                     None => {
                         let Some(p) = self.make(mtm, f.id) else {
                             eprintln!("harness-native: overlay {}: view initialization returned nil", f.id);
                             out.push(None);
                             continue;
                         };
+                        let i = self.panels.len();
                         self.panels.push(p);
-                        self.panels.len() - 1
+                        i
                     }
                 },
             };
             // The rect in the main view's points (window points: view points at the zoom), then on the screen.
             let local = NSRect::new(
-                NSPoint::new(f64::from(f.rect[0]) * z, f64::from(f.rect[1]) * z),
-                NSSize::new(f64::from(f.rect[2]) * z, f64::from(f.rect[3]) * z),
+                NSPoint::new(f64::from(x) * z, f64::from(y) * z),
+                NSSize::new(f64::from(width) * z, f64::from(height) * z),
             );
             let frame = window.convertRectToScreen(self.main.convertRect_toView(local, None));
             let pixels = CGSize::new(
@@ -255,7 +255,12 @@ impl Overlays {
                 out.push(None);
                 continue;
             }
-            let p = &mut self.panels[at];
+            let Some(p) = self.panels.get_mut(at) else {
+                eprintln!("harness-native: overlay {}: missing panel", f.id);
+                out.push(None);
+                continue;
+            };
+            p.id = f.id;
             // Help is visually present but never a native input surface. Reused menu panels restore input here.
             p.panel.setIgnoresMouseEvents(f.ignores_mouse);
             // The glass where the plate is drawn this frame and as faded as it is (a plain container, so up from the bottom).
@@ -435,7 +440,7 @@ pub fn screen_room(window: &NSWindow, view: &NSView) -> Option<[f32; 4]> {
     let vis = if full { screen.frame() } else { screen.visibleFrame() };
     // The view is flipped: the rect comes back from its top-left corner.
     let r = view.convertRect_fromView(window.convertRectFromScreen(vis), None);
-    Some([r.origin.x as f32, r.origin.y as f32, r.size.width as f32, r.size.height as f32])
+    Some([r.origin.x, r.origin.y, r.size.width, r.size.height].map(crate::narrow))
 }
 
 /// A point of `event` (in whichever of the app's windows it came to) in `view`'s own points.
@@ -445,6 +450,6 @@ pub fn local(view: &NSView, event: &NSEvent) -> NSPoint {
         (Some(from), Some(to)) if !core::ptr::eq(&*from, &*to) => {
             view.convertPoint_fromView(to.convertPointFromScreen(from.convertPointToScreen(at)), None)
         }
-        (Some(_), Some(_)) | (Some(_), None) | (None, _) => view.convertPoint_fromView(at, None),
+        (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) | (None, None) => view.convertPoint_fromView(at, None),
     }
 }

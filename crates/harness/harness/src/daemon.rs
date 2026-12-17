@@ -362,7 +362,7 @@ impl Session {
             ended_ms: ended.map(|(_, ms)| ms),
             exit: self.exit.lock().map(i64::from),
             status: Some(proto::text(ended.map_or("running", |(s, _)| s), a)),
-            attached: self.attached.load(Ordering::Relaxed) as u64,
+            attached: u64::try_from(self.attached.load(Ordering::Relaxed)).unwrap_or(u64::MAX),
             cols: Some(cols),
             rows: Some(rows),
             busy: self.busy.load(Ordering::Relaxed),
@@ -507,7 +507,7 @@ impl Daemon {
         Session::chat(
             id, &row.kind, row.name.as_deref().map(str::to_owned), row.label.as_deref().map(str::to_owned), row.parent,
             row.cwd.as_deref().unwrap_or("/").to_owned(), proto::owned_all(&row.argv), row.created_ms.unwrap_or(0),
-            Arc::new(c), Some((status, ended)), row.exit.map(|c| c as i32), heap,
+            Arc::new(c), Some((status, ended)), row.exit.map(i32::try_from).transpose().context("invalid session exit code")?, heap,
         )
     }
 
@@ -515,7 +515,7 @@ impl Daemon {
     pub fn list(&self, a: H) -> List<SessionInfo> {
         // Reading a session's title may wait on its chat log or terminal.
         let sessions: Vec<Arc<Session>> = self.sessions.lock().values().cloned().collect();
-        let mut out = List::with_capacity_in(sessions.len(), a);
+        let mut out = List::with_capacity_in(sessions.len().min(1024), a);
         for s in sessions {
             out.push(s.info(a));
         }
@@ -669,18 +669,23 @@ impl Daemon {
                     Ok(n) => n,
                 };
                 // Every byte the PTY produced, so the transcript outlives the daemon.
-                if let Err(e) = raw.write_all(&buf[..n]) {
+                let Some(chunk) = buf.get(..n) else {
+                    eprintln!("session {id}: PTY read exceeded buffer");
+                    s.kill();
+                    break;
+                };
+                if let Err(e) = raw.write_all(chunk) {
                     eprintln!("session {id} pty stream: {e}");
                 }
                 // An OSC in the chunk may set the title `list` reports: compare it around the feed (only then).
-                let osc = buf[..n].windows(2).any(|w| w == b"\x1b]");
+                let osc = chunk.windows(2).any(|w| w == b"\x1b]");
                 let (f, retitled) = {
                     let mut term = s.term.lock();
                     let before = osc.then(|| term.title_bytes().to_vec());
                     if let Some(look) = &mut look {
                         look.apply(&mut term, now_ns());
                     }
-                    let f = match queries::filter(&buf[..n], &mut term, alloc) {
+                    let f = match queries::filter(chunk, &mut term, alloc) {
                         Ok(f) => f,
                         Err(e) => {
                             eprintln!("session {id}: the PTY's output could not be held: {e:?}; the PTY is not read further");
@@ -712,7 +717,7 @@ impl Daemon {
             if let Err(e) = &st {
                 eprintln!("session {id}: waiting for PTY child: {e}");
             }
-            let code = st.as_ref().map(|st| st.exit_code() as i32).unwrap_or(-1);
+            let code = st.as_ref().map(|st| i32::try_from(st.exit_code()).unwrap_or(-1)).unwrap_or(-1);
             let signalled = st.as_ref().is_ok_and(|st| st.signal().is_some());
             let status = if signalled || s.killed.load(Ordering::Relaxed) { "killed" } else { "exited" };
             let ended = now_ms();
@@ -1181,7 +1186,9 @@ fn read_agent_line(r: &mut impl std::io::BufRead, line: &mut String) -> std::io:
     use std::io::BufRead;
     let limit = harness_proto::frame::MAX_FRAME;
     line.clear();
-    let n = r.take(limit as u64 + 1).read_line(line)?;
+    let budget = u64::try_from(limit).ok().and_then(|n| n.checked_add(1))
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "agent frame limit overflow"))?;
+    let n = r.take(budget).read_line(line)?;
     if n > limit {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "agent line exceeds the frame limit"));
     }
@@ -1333,7 +1340,7 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     // left running are lost; older runs get indexed, finished objects compacted, transcripts mirrored.
     STARTED_MS.get_or_init(now_ms);
     db::mark_lost_sessions();
-    let next = db::max_session_id().context("reading the last session id")? + 1;
+    let next = db::max_session_id().context("reading the last session id")?.checked_add(1).context("session IDs exhausted")?;
     std::thread::spawn(move || {
         runs::backfill(a);
         archive::compact_pending();
@@ -1740,10 +1747,17 @@ async fn send_history(w: &mut tokio::net::unix::OwnedWriteHalf, history: &[Arc<[
 fn uuid_v4() -> Result<String> {
     let mut b = [0u8; 16];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    Ok(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]))
+    let [_, _, _, _, _, _, version, _, variant, ..] = &mut b;
+    *version = (*version & 0x0f) | 0x40;
+    *variant = (*variant & 0x3f) | 0x80;
+    let mut uuid = String::with_capacity(36);
+    for (i, byte) in b.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            uuid.push('-');
+        }
+        uuid.push_str(&format!("{byte:02x}"));
+    }
+    Ok(uuid)
 }
 
 #[cfg(test)]

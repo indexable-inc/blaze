@@ -161,8 +161,8 @@ impl App {
                 let mut order = Vec::new();
                 main.entity().each_child(|c| order.push(*c.id()));
                 order.retain(|&c| c != n.id());
-                if let Some(at) = order.iter().position(|&c| c == p) {
-                    order[at] = n.id();
+                if let Some(slot) = order.iter_mut().find(|c| **c == p) {
+                    *slot = n.id();
                 }
                 pe.destruct();
                 main.entity().set_child_order(&order);
@@ -445,12 +445,13 @@ impl App {
                 self.link.resize(sid, cols, rows);
             }
         }
-        let gone: Vec<(u64, (u64, Option<u32>))> = self
+        let mut gone: Vec<(u64, (u64, Option<u32>))> = self
             .watching
             .iter()
             .filter(|(e, _)| !shown_runs.contains_key(e))
             .map(|(&e, &r)| (e, r))
             .collect();
+        gone.sort_unstable();
         for (e, (n, stage)) in gone {
             self.watching.remove(&e);
             self.link.unwatch_run(n, stage);
@@ -477,15 +478,16 @@ impl App {
     fn scroll(&self, t: u64) -> usize {
         self.shown_by(t)
             .and_then(|e| self.world.entity_from_id(e).try_cloned::<&model::Term>())
-            .map_or(0, |tm| tm.scroll as usize)
+            .map_or(0, |tm| usize::try_from(tm.scroll).unwrap_or(usize::MAX))
     }
 
     fn set_scroll(&mut self, t: u64, s: usize) {
         if let Some(e) = self.shown_by(t) {
             let o = self.world.entity_from_id(e);
             if let Some(mut tm) = o.try_cloned::<&model::Term>() {
-                if tm.scroll as usize != s {
-                    tm.scroll = s as u32;
+                let scroll = u32::try_from(s).unwrap_or(u32::MAX);
+                if tm.scroll != scroll {
+                    tm.scroll = scroll;
                     o.set(tm);
                 }
             }
@@ -517,7 +519,8 @@ impl App {
         // The alternate screen has no history, so no scroller.
         let bar = Some(parser.scrollbar()).filter(|_| !parser.alternate_screen());
         let history = if self.stats_shown() { parser.history() } else { 0 };
-        let snap = term::snapshot(parser, &self.look.themes[usize::from(self.dark)]);
+        let [light, dark] = &self.look.themes;
+        let snap = term::snapshot(parser, if self.dark { dark } else { light });
         parser.set_scrollback(0);
         drop(map);
         let snap = match snap {
@@ -528,9 +531,10 @@ impl App {
             }
         };
         self.stats_history(t, history);
-        let moved = shown as i64 != st.shift;
+        let shift = i64::try_from(shown).unwrap_or(i64::MAX);
+        let moved = shift != st.shift;
         st.top = g.y;
-        st.shift = shown as i64;
+        st.shift = shift;
         (st.total, st.len) = bar.map_or((0, 0), |b| (b.total, b.len));
         st.row = self.feed_term_scroller(t, bar, moved, gripped);
         self.put(t, st);
@@ -544,13 +548,14 @@ impl App {
             .filter(|s| focus && !s.is_empty());
         let sel = self.get::<TermSelection>(t).get();
         let select = harness_native_render::select::Look::of(self.world.world_ref());
+        let [light, dark] = &self.look.themes;
         let paint = term::Paint {
             origin: (g.x, st.top),
             scale: sc,
             focused: focus && self.focused && self.palette.is_none(),
             sel,
             scroll: shown,
-            theme: &self.look.themes[usize::from(self.dark)],
+            theme: if self.dark { dark } else { light },
             time: self.time,
             marked: marked.as_deref(),
             select: &select,
@@ -584,7 +589,7 @@ impl App {
         }
         let Some(s) = te.try_cloned::<&ScrollState>().filter(|_| st.row > 0.0 && st.total > st.len) else { return true };
         let top = st.total - st.len;
-        let offset = ((s.y / st.row).round().max(0.0) as u64).min(top);
+        let offset = super::whole((s.y / st.row).round()).min(top);
         let back = usize::try_from(top - offset).unwrap_or(0);
         if back != self.scroll(t) {
             self.set_scroll(t, back);
@@ -602,8 +607,8 @@ impl App {
         let Some(l) = te.try_cloned::<&Laid>().filter(|l| l.h > 0.0) else { return 0.0 };
         let (h, y, row) = match bar.filter(|b| b.len > 0 && b.total > b.len) {
             Some(b) => {
-                let row = l.h / b.len as f32;
-                (b.total as f32 * row, b.offset as f32 * row, row)
+                let row = l.h / super::scalar(super::wide(b.len));
+                (super::scalar(super::wide(b.total)) * row, super::scalar(super::wide(b.offset)) * row, row)
             }
             None => (l.h, 0.0, 0.0),
         };
@@ -660,9 +665,14 @@ impl App {
     fn pointer_cell(&self, t: u64, clamp: bool) -> Option<(i64, u16)> {
         let (x, y) = self.pointer_grid(t, clamp)?;
         let (cols, rows) = self.input_of(t).size;
-        let col = x.floor().clamp(0.0, f32::from(cols.max(1) - 1)) as u16;
-        let row = y.floor().clamp(0.0, f32::from(rows.max(1) - 1)) as i64;
-        Some((row, col))
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let cell = |v: f32, n: u16| {
+            let end = n.saturating_sub(1);
+            u16::try_from(super::whole(v)).unwrap_or(end).min(end)
+        };
+        Some((i64::from(cell(y, rows)), cell(x, cols)))
     }
 
     /// Whether the pointer goes to `t`'s program: it turned a mouse mode on, and Shift is not held to select instead.
@@ -897,7 +907,8 @@ impl App {
             // Each axis spans at most u16::MAX cells. Keep both moves in one frame.
             let mut out = Vec::new();
             let mut step = |code: u16, n: i64, keys: &mut term::Keys| {
-                out.extend(keys.press(code, &modes).repeat(n.unsigned_abs() as usize))
+                let cells = u16::try_from(n.unsigned_abs()).unwrap_or(u16::MAX);
+                out.extend(keys.press(code, &modes).repeat(usize::from(cells)))
             };
             step(if row > crow { term::DOWN } else { term::UP }, row - crow, &mut self.keys);
             step(if col > ccol { term::RIGHT } else { term::LEFT }, col - ccol, &mut self.keys);
@@ -905,19 +916,22 @@ impl App {
         } else {
             let d = (row - crow) * cols + (col - ccol);
             let key = self.keys.press(if d > 0 { term::RIGHT } else { term::LEFT }, &modes);
-            self.send_repeated(t, &key, d.unsigned_abs() as usize);
+            self.send_repeated(t, &key, usize::try_from(d.unsigned_abs()).unwrap_or(usize::MAX));
         }
     }
 
     /// Screen row `s` of `t` (negative: history) as the terminal holds it.
     fn row_at(&self, t: u64, s: i64) -> Option<harness_vt::Row<'static>> {
         self.with_parser(t, |p| {
-            p.set_scrollback(usize::try_from(-s).unwrap_or(0));
-            let n = p.scrollback() as i64;
+            p.set_scrollback(usize::try_from(s.saturating_neg()).unwrap_or(0));
+            let n = i64::try_from(p.scrollback()).unwrap_or(i64::MAX);
             let read = p.rows();
             p.set_scrollback(0);
             match read {
-                Ok((rows, _)) => usize::try_from(s + n).ok().and_then(|i| rows.into_iter().nth(i)),
+                Ok((rows, _)) => match usize::try_from(s.saturating_add(n)) {
+                    Ok(i) => rows.into_iter().nth(i),
+                    Err(_) => None,
+                },
                 Err(e) => {
                     eprintln!("harness-native: terminal {t}: row {s} could not be read: {}", blaze_text::Shown(&e));
                     None
@@ -936,7 +950,7 @@ impl App {
                 .map(|row| {
                     let cells: Vec<&str> = row.cells.iter().map(|c| c.text.as_str()).collect();
                     let (a, b) = term::word_span(&cells, usize::from(at.1));
-                    ((at.0, a as u16), (at.0, b as u16))
+                    ((at.0, u16::try_from(a).unwrap_or(u16::MAX)), (at.0, u16::try_from(b).unwrap_or(u16::MAX)))
                 })
                 .unwrap_or((at, at)),
             Unit::Line => {
@@ -972,7 +986,7 @@ impl App {
         if rows == 0 {
             return;
         }
-        let all = ((-(input.history as i64), 0), (i64::from(rows) - 1, cols.saturating_sub(1)));
+        let all = ((-i64::try_from(input.history).unwrap_or(i64::MAX), 0), (i64::from(rows) - 1, cols.saturating_sub(1)));
         self.put(
             t,
             TermSelection { sel: Some(all), selecting: false, unit: Unit::Cell, anchor: all },
@@ -1004,7 +1018,7 @@ impl App {
             }
             st.wheel -= n;
             self.put(t, st);
-            let count = n.abs() as usize;
+            let count = usize::try_from(super::whole(n.abs())).unwrap_or(usize::MAX);
             if report {
                 let b = if n > 0.0 { Button::WheelUp } else { Button::WheelDown };
                 self.report_mouse(t, b, MouseAct::Press, m, count);
@@ -1014,13 +1028,13 @@ impl App {
             }
             return;
         }
-        let max = input.history as f32;
-        let s = (self.scroll(t) as f32 + st.frac + lines).clamp(0.0, max);
+        let max = super::count(input.history);
+        let s = (super::count(self.scroll(t)) + st.frac + lines).clamp(0.0, max);
         let s = if precise { s } else { s.round() };
         let whole = s.floor();
         st.frac = s - whole;
         self.put(t, st);
-        self.set_scroll(t, whole as usize);
+        self.set_scroll(t, usize::try_from(super::whole(whole)).unwrap_or(usize::MAX));
     }
 
     /// Typing into the focused terminal: its selection goes and it scrolls to the bottom.
@@ -1223,9 +1237,10 @@ impl App {
         let c = self.get::<TermCursor>(t);
         let st = self.get::<TermScroll>(t);
         let z = self.zoom();
-        let col = f32::from(c.col) + self.marked().as_deref().map_or(0, term::columns) as f32;
+        let col = f32::from(c.col) + super::count(self.marked().as_deref().map_or(0, term::columns));
         let x = g.x + col * self.grid.cw;
-        let y = st.top + (i64::from(c.row) + st.shift) as f32 * self.grid.ch;
+        let row = usize::from(c.row).saturating_add(usize::try_from(st.shift).unwrap_or(0));
+        let y = st.top + super::count(row) * self.grid.ch;
         Some([x * z, y * z, self.grid.cw * z, self.grid.ch * z])
     }
 

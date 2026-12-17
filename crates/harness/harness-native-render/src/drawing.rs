@@ -20,6 +20,7 @@ use blaze_own::{Alloc, Vec};
 pub use harness_native_kip::model::hex_colour;
 
 use crate::draw::Draw;
+use crate::numeric::to_f32;
 use crate::pack::{LineInst, PathInst};
 use crate::vector::Seg;
 
@@ -97,7 +98,7 @@ impl<'a> Drawings<'a> {
         } else {
             own
         };
-        self.arts[index].as_ref().map(Some).map_err(String::as_str)
+        self.arts.get(index).ok_or("missing drawing for known name")?.as_ref().map(Some).map_err(String::as_str)
     }
 }
 
@@ -112,11 +113,12 @@ impl Art<'_> {
     /// and dropped once drawn. Err when it flattens to more points than [`MAX_POINTS`].
     pub fn emit(&self, d: &mut Draw, rect: [f32; 4], alpha: f32, sc: f32, scratch: Alloc<'_>) -> Result<(), String> {
         let [vx, vy, vw, vh] = self.view;
-        let (bw, bh) = (f64::from(rect[2].max(0.0)), f64::from(rect[3].max(0.0)));
+        let [x, y, w, h] = rect;
+        let (bw, bh) = (f64::from(w.max(0.0)), f64::from(h.max(0.0)));
         let s = (bw / vw).min(bh / vh);
-        let ox = f64::from(rect[0]) + (bw - vw * s) * 0.5 - vx * s;
-        let oy = f64::from(rect[1]) + (bh - vh * s) * 0.5 - vy * s;
-        let to = |p: [f64; 2]| [(ox + p[0] * s) as f32, (oy + p[1] * s) as f32];
+        let ox = f64::from(x) + (bw - vw * s) * 0.5 - vx * s;
+        let oy = f64::from(y) + (bh - vh * s) * 0.5 - vy * s;
+        let to = |[x, y]: [f64; 2]| [to_f32(ox + x * s), to_f32(oy + y * s)];
         let tol = 0.25 / sc.max(0.1);
         let mut budget = MAX_POINTS;
         for layer in self.layers.iter() {
@@ -131,7 +133,7 @@ impl Art<'_> {
                 d.path(inst);
             }
             if let Some((ink, w)) = layer.stroke {
-                let w = (w * s) as f32;
+                let w = to_f32(w * s);
                 for r in rings.iter() {
                     LineInst::stroke(&r.pts, r.closed, w, (ink, ink), alpha, |l| d.line(l));
                 }
@@ -151,29 +153,26 @@ pub fn parse<'a>(svg: &str, alloc: Alloc<'a>) -> Result<Art<'a>, String> {
     let mut attrs: [(&str, &str); MAX_ATTRS] = [("", ""); MAX_ATTRS];
     let mut rest = svg;
     while let Some(at) = rest.find('<') {
-        rest = &rest[at..];
+        rest = rest.get(at..).ok_or("invalid tag offset")?;
         // A comment, a declaration or a closing tag: past it.
         if let Some((open, close)) = [("<!--", "-->"), ("<?", "?>"), ("</", ">")].into_iter().find(|(o, _)| rest.starts_with(o)) {
-            let end = rest.find(close).ok_or_else(|| format!("unclosed {open}"))?;
-            rest = &rest[end + close.len()..];
+            rest = rest.split_once(close).ok_or_else(|| format!("unclosed {open}"))?.1;
             continue;
         }
         let end = tag_end(rest).ok_or("an unclosed tag")?;
-        let (tag, after) = (&rest[1..end], &rest[end + 1..]);
-        rest = after;
+        let tag = rest.get(1..end).ok_or("invalid tag")?;
+        rest = rest.get(end + 1..).ok_or("invalid tag end")?;
         let tag = tag.strip_suffix('/').unwrap_or(tag);
-        let name_end = tag.find(|c: char| c.is_ascii_whitespace()).unwrap_or(tag.len());
-        let name = &tag[..name_end];
-        let n_attrs = attributes(&tag[name_end..], &mut attrs)?;
-        let attrs = &attrs[..n_attrs];
+        let (name, fields) = tag.split_once(|c: char| c.is_ascii_whitespace()).unwrap_or((tag, ""));
+        let n_attrs = attributes(fields, &mut attrs)?;
+        let attrs = attrs.get(..n_attrs).ok_or("invalid attribute count")?;
         let attr = |k: &str| attrs.iter().find(|(n, _)| *n == k).map(|(_, v)| *v);
         let num = |k: &str| -> Result<f64, String> {
             attr(k).map_or(Ok(0.0), |v| v.trim().parse::<f64>().map_err(|_| format!("<{name}> {k}=\"{v}\" is not a number")))
         };
         if name == "title" {
             // A title's words are not drawn: past them to its close.
-            let close = rest.find("</title>").ok_or("<title> is not closed")?;
-            rest = &rest[close + "</title>".len()..];
+            rest = rest.split_once("</title>").ok_or("<title> is not closed")?.1;
             continue;
         }
         for (k, v) in attrs {
@@ -242,7 +241,7 @@ pub fn parse<'a>(svg: &str, alloc: Alloc<'a>) -> Result<Art<'a>, String> {
         let opacity = attr("opacity").map(|_| num("opacity")).transpose()?.unwrap_or(1.0);
         let faded = |ink: Option<[f32; 4]>, k: &str| -> Result<Option<[f32; 4]>, String> {
             let a = attr(k).map(|_| num(k)).transpose()?.unwrap_or(1.0) * opacity;
-            Ok(ink.map(|c| [c[0], c[1], c[2], c[3] * a as f32]).filter(|c| c[3] > 0.0))
+            Ok(ink.map(|[r, g, b, alpha]| [r, g, b, alpha * to_f32(a)]).filter(|[_, _, _, alpha]| *alpha > 0.0))
         };
         let fill = match attr("fill") {
             Some(f) => colour(f)?,
@@ -290,15 +289,15 @@ fn attributes<'s>(mut s: &'s str, out: &mut [(&'s str, &'s str); MAX_ATTRS]) -> 
         if s.is_empty() {
             return Ok(n);
         }
-        let eq = s.find('=').ok_or_else(|| format!("attribute {s:?} has no value"))?;
-        let name = s[..eq].trim();
-        let v = s[eq + 1..].trim_start();
+        let (name, v) = s.split_once('=').ok_or_else(|| format!("attribute {s:?} has no value"))?;
+        let name = name.trim();
+        let v = v.trim_start();
         let q = v.chars().next().filter(|c| matches!(c, '"' | '\'')).ok_or_else(|| format!("attribute {name} is not quoted"))?;
-        let end = v[1..].find(q).ok_or_else(|| format!("attribute {name} is not closed"))?;
+        let (value, rest) = v.strip_prefix(q).and_then(|v| v.split_once(q)).ok_or_else(|| format!("attribute {name} is not closed"))?;
         let slot = out.get_mut(n).ok_or_else(|| format!("a tag has more than {MAX_ATTRS} attributes"))?;
-        *slot = (name, &v[1..1 + end]);
+        *slot = (name, value);
         n += 1;
-        s = &v[end + 2..];
+        s = rest;
     }
 }
 
@@ -308,7 +307,7 @@ fn colour(v: &str) -> Result<Option<[f32; 4]>, String> {
     // One hex digit `c` doubled (`#rgb`'s `c` is `cc`).
     let digit = |c: u8| -> Result<f32, String> {
         let d = char::from(c).to_digit(16).ok_or_else(|| format!("colour {v:?} is not hex"))?;
-        Ok((d * 17) as f32 / 255.0)
+        Ok(to_f32(d * 17) / 255.0)
     };
     Ok(Some(match v {
         "none" | "transparent" => return Ok(None),
@@ -320,8 +319,8 @@ fn colour(v: &str) -> Result<Option<[f32; 4]>, String> {
                 [r, g, b, 1.0]
             }
             Some(h) if h.len() == 3 && h.is_ascii() => {
-                let b = h.as_bytes();
-                [digit(b[0])?, digit(b[1])?, digit(b[2])?, 1.0]
+                let [r, g, b] = h.as_bytes() else { return Err(format!("invalid short colour {v:?}")) };
+                [digit(*r)?, digit(*g)?, digit(*b)?, 1.0]
             }
             Some(_) | None => return Err(format!("colour {v:?}: the drawing reader reads #rgb, #rrggbb, none, white and black")),
         },

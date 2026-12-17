@@ -8,7 +8,7 @@
 extern crate std;
 
 use harness_native_flecs::prelude::*;
-use harness_native_ui_layout_api::{Padding, Size};
+use harness_native_ui_layout_api::{Padding, Size, count_f32, floor_usize};
 use harness_native_ui_look_api::Fill;
 use harness_native_ui_spring_api::{Spring, Tune};
 
@@ -351,13 +351,13 @@ impl Paced {
     /// `n` units shown, at rest (what was there before it began to grow).
     #[must_use]
     pub fn at(n: usize) -> Self {
-        Self { shown: n as f32 }
+        Self { shown: count_f32(n) }
     }
 
     /// One frame `dt` seconds long in which `have` units have come: how many show now. A text that shrank shows what it
     /// has; one caught up stays caught up.
     pub fn step(&mut self, have: usize, pace: Pace, dt: f32) -> usize {
-        let have_f = have as f32;
+        let have_f = count_f32(have);
         if have_f <= self.shown {
             self.shown = have_f;
             return have;
@@ -367,13 +367,13 @@ impl Paced {
         let even = (behind / pace.lag.max(1e-3)).clamp(minimum, pace.max.max(minimum));
         let rate = even.max(behind / pace.most.max(1e-3));
         self.shown = (self.shown + rate * dt.max(0.0)).min(have_f);
-        (self.shown as usize).min(have)
+        floor_usize(self.shown).min(have)
     }
 
     /// Whether it shows all of `have`.
     #[must_use]
     pub fn caught_up(&self, have: usize) -> bool {
-        self.shown >= have as f32
+        self.shown >= count_f32(have)
     }
 }
 

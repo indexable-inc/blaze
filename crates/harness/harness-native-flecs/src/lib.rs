@@ -60,6 +60,8 @@ pub mod prelude {
 /// Run a callback on a borrowed component (`get::<&T>` or `get::<&mut T>`).
 pub trait Get<R> {
     fn try_get<Q: Access>(self, f: impl FnOnce(Q::Out<'_>) -> R) -> Option<R>;
+    /// Borrow a required component. Failure terminates the host with a diagnostic.
+    /// Use `try_get` if the component or borrow may be unavailable.
     fn get<Q: Access>(self, f: impl FnOnce(Q::Out<'_>) -> R) -> R;
 }
 
@@ -105,9 +107,8 @@ impl IntoId for u64 {
 
 impl<T: ComponentId> IntoId for Comp<T> {
     fn into_id(self, core: &mut WorldCore) -> ResolvedId {
-        match core.resolve_comp::<T>() {
-            Some(idx) => {
-                let c = &core.comps[idx];
+        match core.resolve_comp::<T>().and_then(|idx| core.comps.get(idx)) {
+            Some(c) => {
                 ResolvedId::Component { cid: c.cid, entity: c.entity }
             }
             None => ResolvedId::Null,
@@ -265,7 +266,7 @@ impl WorldCore {
     // Dense and sparse getters may first borrow the entire column as a slice.
     // Distinct entities can therefore conflict, even without prefab inheritance.
     pub(crate) fn can_borrow(&self, idx: usize, mutable: bool) -> bool {
-        self.can_borrow_type(self.comps[idx].type_id, mutable)
+        self.comps.get(idx).is_some_and(|c| self.can_borrow_type(c.type_id, mutable))
     }
 
     fn can_borrow_type(&self, ty: core::any::TypeId, mutable: bool) -> bool {
@@ -300,13 +301,7 @@ impl<T: ComponentId> Access for &T {
     const MUT: bool = false;
 
     fn resolved(core: &mut WorldCore) -> ResolvedId {
-        match core.resolve_comp::<T>() {
-            Some(idx) => {
-                let c = &core.comps[idx];
-                ResolvedId::Component { cid: c.cid, entity: c.entity }
-            }
-            None => ResolvedId::Null,
-        }
+        T::id().into_id(core)
     }
 
     fn ptr(core: &mut WorldCore, entity: EcsEntity) -> Option<*mut T> {
@@ -314,7 +309,8 @@ impl<T: ComponentId> Access for &T {
         if !core.can_borrow(idx, false) {
             return None;
         }
-        let p = (core.comps[idx].get_inherited_ptr)(core.ecs(), entity, core.alloc);
+        let get = core.comps.get(idx)?.get_inherited_ptr;
+        let p = get(core.ecs(), entity, core.alloc);
         (!p.is_null()).then_some(p.cast())
     }
 
@@ -333,13 +329,7 @@ impl<T: ComponentId> Access for &mut T {
     const MUT: bool = true;
 
     fn resolved(core: &mut WorldCore) -> ResolvedId {
-        match core.resolve_comp::<T>() {
-            Some(idx) => {
-                let c = &core.comps[idx];
-                ResolvedId::Component { cid: c.cid, entity: c.entity }
-            }
-            None => ResolvedId::Null,
-        }
+        T::id().into_id(core)
     }
 
     fn ptr(core: &mut WorldCore, entity: EcsEntity) -> Option<*mut T> {
@@ -347,7 +337,8 @@ impl<T: ComponentId> Access for &mut T {
         if !core.can_borrow(idx, true) {
             return None;
         }
-        let p = (core.comps[idx].get_mut_ptr)(core.ecs_mut(), entity);
+        let get = core.comps.get(idx)?.get_mut_ptr;
+        let p = get(core.ecs_mut(), entity);
         (!p.is_null()).then_some(p.cast())
     }
 

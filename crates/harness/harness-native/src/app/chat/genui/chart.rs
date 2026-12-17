@@ -5,6 +5,7 @@
 //! a single series its `tone` (the accent unless said). Colours never come from the data.
 use super::canvas::{Rgba2, Shape, ink, put_shape, tip};
 use super::*;
+use crate::app::{count, scalar};
 use harness_native_ui_text_api::VectorFit;
 
 /// The most series a chart draws (the palette's slots), the most points of all its series, and the most bars.
@@ -70,8 +71,8 @@ fn pairs(v: &Value) -> Option<Vec<[f64; 2]>> {
         .iter()
         .map(|p| {
             let a = p.as_list()?;
-            match a[..] {
-                [ref x, ref y] => Some([x.as_f64()?, y.as_f64()?]),
+            match a {
+                [x, y] => Some([x.as_f64()?, y.as_f64()?]),
                 _ => None,
             }
         })
@@ -225,7 +226,7 @@ fn plot(v: View<'_>, data: Plot<'_>, b: &mut Budget<'_, '_>) -> Result<(), Strin
         let top = (0..n).map(|i| series.iter().map(|s| s.v.get(i).copied().unwrap_or(0.0)).sum::<f64>()).fold(0.0, f64::max);
         (0.0, top)
     } else {
-        let all = series.iter().flat_map(|s| s.v.iter().copied().chain(s.xy.iter().map(|p| p[1])));
+        let all = series.iter().flat_map(|s| s.v.iter().copied().chain(s.xy.iter().map(|[_, y]| *y)));
         let (a, z) = all.fold((f64::MAX, f64::MIN), |(a, z), x| (a.min(x), z.max(x)));
         // Bars and areas stand on 0.
         if kind == "bar" || kind == "area" { (a.min(0.0), z.max(0.0)) } else { (a, z) }
@@ -239,18 +240,18 @@ fn plot(v: View<'_>, data: Plot<'_>, b: &mut Budget<'_, '_>) -> Result<(), Strin
         t -= step;
     }
     let faint = ink(world, "faint", 1.0)?;
-    let y = |x: f64| (hi - x) as f32;
+    let y = |x: f64| scalar(hi - x);
     // x of a scatter's points.
     let (xlo, xhi, xstep) = if scatter {
-        let (a, z) = series.iter().flat_map(|s| s.xy.iter().map(|p| p[0])).fold((f64::MAX, f64::MIN), |(a, z), x| (a.min(x), z.max(x)));
+        let (a, z) = series.iter().flat_map(|s| s.xy.iter().map(|[x, _]| *x)).fold((f64::MAX, f64::MIN), |(a, z), x| (a.min(x), z.max(x)));
         nice(a, z)
     } else {
         (0.0, 0.0, 1.0)
     };
     let view = if scatter {
-        [xlo as f32, 0.0, (xhi - xlo).max(1e-9) as f32, span as f32]
+        [scalar(xlo), 0.0, scalar((xhi - xlo).max(1e-9)), scalar(span)]
     } else {
-        [-0.5, 0.0, n.max(1) as f32, span as f32]
+        [-0.5, 0.0, count(n.max(1)), scalar(span)]
     };
     let shape = |d: String| {
         let mut s = Shape::new(d, view);
@@ -262,9 +263,10 @@ fn plot(v: View<'_>, data: Plot<'_>, b: &mut Budget<'_, '_>) -> Result<(), Strin
     let mut items: Vec<Item> = Vec::new(); // alloc: this frame's marks of one chart
     // Gridlines through each tick, the quietest ink.
     let mut grid = String::new();
-    let (gx0, gx1) = (view[0], view[0] + view[2]);
-    for i in 0..ticks.len() {
-        grid.push_str(&format!("M{gx0} {}H{gx1}", y(hi - step * i as f64)));
+    let [gx0, _, width, _] = view;
+    let gx1 = gx0 + width;
+    for (i, _) in (0u32..).zip(&ticks) {
+        grid.push_str(&format!("M{gx0} {}H{gx1}", y(hi - step * f64::from(i))));
     }
     let mut g = shape(grid);
     g.stroke = faint;
@@ -279,17 +281,18 @@ fn plot(v: View<'_>, data: Plot<'_>, b: &mut Budget<'_, '_>) -> Result<(), Strin
             .collect();
         if head.is_empty() { vals.join(" · ") } else { format!("{head}: {}", vals.join(" · ")) }
     };
-    let frac = |x: f64| ((x - lo) / span).clamp(0.0, 1.0) as f32;
+    let frac = |x: f64| scalar(((x - lo) / span).clamp(0.0, 1.0));
     match kind {
         "bar" if series.len() == 1 => {
-            for (i, x) in series[0].v.iter().enumerate() {
-                items.push(Item::Bar { h: frac(*x), ink: series[0].ink, tip: tip_of(i) });
+            let first = series.first().ok_or("a bar chart needs a series")?;
+            for (i, x) in first.v.iter().enumerate() {
+                items.push(Item::Bar { h: frac(*x), ink: first.ink, tip: tip_of(i) });
             }
         }
         "bar" | "stacked" => {
             let stack = kind == "stacked";
             for i in 0..n {
-                let vals: Vec<(f32, Rgba2)> = series.iter().map(|s| (s.v.get(i).copied().unwrap_or(0.0) as f32, s.ink)).collect();
+                let vals: Vec<(f32, Rgba2)> = series.iter().map(|s| (scalar(s.v.get(i).copied().unwrap_or(0.0)), s.ink)).collect();
                 let h = if stack { frac(vals.iter().map(|p| f64::from(p.0)).sum()) } else { 1.0 };
                 let parts = if stack {
                     // Top first, down a column: the first series sits on the baseline.
@@ -301,7 +304,7 @@ fn plot(v: View<'_>, data: Plot<'_>, b: &mut Budget<'_, '_>) -> Result<(), Strin
             }
         }
         "line" | "area" => {
-            let fo = prop(node, "fillOpacity").as_f64().map_or(if series.len() > 1 { 0.14 } else { 0.22 }, |f| f.clamp(0.0, 1.0)) as f32;
+            let fo = prop(node, "fillOpacity").as_f64().map_or(if series.len() > 1 { 0.14 } else { 0.22 }, |f| scalar(f.clamp(0.0, 1.0)));
             for s in series {
                 if s.v.is_empty() {
                     continue;
@@ -340,8 +343,8 @@ fn plot(v: View<'_>, data: Plot<'_>, b: &mut Budget<'_, '_>) -> Result<(), Strin
             let eps = (xhi - xlo).max(1e-9) * 1e-3;
             for s in series {
                 let mut d = String::new();
-                for p in &s.xy {
-                    d.push_str(&format!("M{} {}h{eps}", p[0], y(p[1])));
+                for [px, py] in &s.xy {
+                    d.push_str(&format!("M{px} {}h{eps}", y(*py)));
                 }
                 let mut dots = shape(d);
                 dots.stroke = Some(s.ink);
@@ -516,7 +519,7 @@ fn segments(v: View<'_>, slices: Vec<(String, f64)>, unit: &str, b: &mut Budget<
         view::for_each_of(bar, parts.iter().enumerate().map(|(i, p)| (format!("s{i}"), "hn.GenSegment", p)), |sv, (_, value, k), _| {
             ink_on(sv, *k);
             // As long as its share; a sliver keeps a hairline of weight so it still shows.
-            let w = Size { w: Sizing { value: ((*value / total) as f32).max(0.002), min: 3.0, ..Sizing::GROW }, h: Sizing::GROW };
+            let w = Size { w: Sizing { value: scalar(*value / total).max(0.002), min: 3.0, ..Sizing::GROW }, h: Sizing::GROW };
             if sv.entity().try_cloned::<&Size>() != Some(w) {
                 sv.set(w);
             }
@@ -535,12 +538,13 @@ fn slices_of(node: &Value, kind: &str, labels: &[String]) -> Result<Vec<(String,
     let data = prop(node, "data").as_list().ok_or_else(|| format!("<Chart kind=\"{kind}\"> data is not a list: data={{[{{label: 'a', value: 3}}]}}"))?;
     let mut slices: Vec<(String, f64)> = Vec::new(); // alloc: this frame's slices of one pie
     for (i, d) in data.iter().enumerate() {
-        let (label, value) = match d {
-            Value::Map(o) => (
+        let (label, value) = if let Value::Map(o) = d {
+            (
                 o.get("label").and_then(Value::as_str).map_or_else(|| labels.get(i).cloned().unwrap_or_default(), str::to_owned),
                 o.get("value").and_then(Value::as_f64),
-            ),
-            x => (labels.get(i).cloned().unwrap_or_default(), x.as_f64()),
+            )
+        } else {
+            (labels.get(i).cloned().unwrap_or_default(), d.as_f64())
         };
         let value = value.filter(|x| x.is_finite()).ok_or_else(|| format!("<Chart kind=\"{kind}\"> slice {i} has no number value: {{label, value}}"))?;
         if value < 0.0 {
@@ -627,10 +631,11 @@ fn pie(v: View<'_>, node: &Value, kind: &str, slices: Vec<(String, f64)>, unit: 
         }
         let center = if donut {
             // The total alone, big, its unit (or the caption) under it: the hole is only so wide.
-            let big = match prop(node, "center") {
-                Value::Null if unit == "%" => with_unit(total, unit),
-                Value::Null => short(total),
-                c => super::super::cell_text(c),
+            let center = prop(node, "center");
+            let big = if matches!(center, Value::Null) {
+                if unit == "%" { with_unit(total, unit) } else { short(total) }
+            } else {
+                super::super::cell_text(center)
             };
             let caption = words(node, "caption");
             let caption = if caption.is_empty() && unit != "%" { unit.to_string() } else { caption };

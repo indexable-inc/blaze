@@ -541,8 +541,8 @@ impl Mailbox {
             Slot::Runs => w.runs,
             Slot::None => None,
         };
-        if let Some(i) = waiting {
-            w.msgs[i] = msg;
+        if let Some(pending) = waiting.and_then(|i| w.msgs.get_mut(i)) {
+            *pending = msg;
             return;
         }
         let i = w.msgs.len();
@@ -814,16 +814,17 @@ fn fingerprint<A: core::alloc::Allocator>(items: &[Value<A>], keys: &[&str], sta
 /// `v` into `h` by its structure: a tag a kind, lengths before contents, a map's entries by key (so key order is not a
 /// change). An absent field hashes as `null`, as the old text form (`null`) did.
 fn hash_value<A: core::alloc::Allocator>(h: Fnv1a64, v: Option<&Value<A>>) -> Fnv1a64 {
+    let length = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     match v {
         None | Some(Value::Null) => h.byte(0),
         Some(Value::Bool(b)) => h.byte(1).byte(u8::from(*b)),
-        Some(Value::Int(n)) => h.byte(2).u128_le(n.as_i128() as u128),
+        Some(Value::Int(n)) => h.byte(2).bytes(&n.as_i128().to_le_bytes()),
         Some(Value::Float(f)) => h.byte(3).u64_le(f.to_bits()),
-        Some(Value::Text(t)) => h.byte(4).u64_le(t.len() as u64).str(t.as_str()),
-        Some(Value::Bytes(b)) => h.byte(5).u64_le(b.len() as u64).bytes(b),
-        Some(Value::List(l)) => l.iter().fold(h.byte(6).u64_le(l.len() as u64), |h, x| hash_value(h, Some(x))),
+        Some(Value::Text(t)) => h.byte(4).u64_le(length(t.len())).str(t.as_str()),
+        Some(Value::Bytes(b)) => h.byte(5).u64_le(length(b.len())).bytes(b),
+        Some(Value::List(l)) => l.iter().fold(h.byte(6).u64_le(length(l.len())), |h, x| hash_value(h, Some(x))),
         Some(Value::Map(m)) => {
-            m.sorted().fold(h.byte(7).u64_le(m.len() as u64), |h, (k, x)| hash_value(h.u64_le(k.len() as u64).str(k), Some(x)))
+            m.sorted().fold(h.byte(7).u64_le(length(m.len())), |h, (k, x)| hash_value(h.u64_le(length(k.len())).str(k), Some(x)))
         }
     }
 }
@@ -832,7 +833,8 @@ fn hash_value<A: core::alloc::Allocator>(h: Fnv1a64, v: Option<&Value<A>>) -> Fn
 /// the report's gaps). The core functions take `now_ms` as a value; this is what their callers pass.
 #[must_use]
 pub fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// The `ArchiveRule` system: each session and run (not a stage) gets [`Archived`] exactly when the rule holds.
@@ -971,7 +973,12 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
         Msg::Data { id, bytes } => {
             let Some(e) = by_id.get(&id).map(|&e| w.entity_from_id(e)).filter(|e| e.is_alive()) else { return };
             if e.has(ChatMode::id()) {
-                let fed = chats.borrow_mut().entry(id).or_insert_with(|| chat::Transcript::new_in(idx.heap)).feed(&bytes);
+                let Ok(mut transcripts) = chats.try_borrow_mut() else {
+                    e.set(LinkError { text: "chat is busy; could not apply the stream frame".into() });
+                    return;
+                };
+                let fed = transcripts.entry(id).or_insert_with(|| chat::Transcript::new_in(idx.heap)).feed(&bytes);
+                drop(transcripts);
                 // A frame that is not an event, or a refused header (the rest of its bytes dropped), is named on the
                 // object, not passed over: the first of them, and how many were skipped.
                 if !fed.skipped.is_empty() || fed.dropped.is_some() {
@@ -994,7 +1001,10 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
                 return;
             }
             let mut t = e.try_cloned::<&Term>().unwrap_or(Term { cols: 80, rows: 24, scroll: 0, seq: 0 });
-            let mut map = terms.borrow_mut();
+            let Ok(mut map) = terms.try_borrow_mut() else {
+                e.set(LinkError { text: "terminal is busy; could not apply the stream frame".into() });
+                return;
+            };
             let p = match map.entry(id) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => match idx.term(&t) {
@@ -1003,6 +1013,7 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
                 },
             };
             p.feed(&bytes);
+            drop(map);
             t.seq = t.seq.wrapping_add(1);
             e.set(t);
         }
@@ -1022,7 +1033,10 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
             };
             let Some(e) = ent.map(|&e| w.entity_from_id(e)).filter(|e| e.is_alive()) else { return };
             let mut t = e.try_cloned::<&Term>().unwrap_or(Term { cols: 80, rows: 24, scroll: 0, seq: 0 });
-            let mut map = run_terms.borrow_mut();
+            let Ok(mut map) = run_terms.try_borrow_mut() else {
+                e.set(LinkError { text: "run terminal is busy; could not apply the stream frame".into() });
+                return;
+            };
             let key = *e.id();
             let p = match map.entry(key) {
                 Entry::Occupied(entry) => entry.into_mut(),
@@ -1036,6 +1050,7 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
                 },
             };
             p.feed(&plain_output(&bytes, err, alloc));
+            drop(map);
             t.seq = t.seq.wrapping_add(1);
             e.set(t);
         }
@@ -1045,7 +1060,7 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
 /// A run's output for a terminal parser: it is a program's plain output, not a terminal's, so a bare newline also
 /// returns the carriage; stderr is tinted red.
 fn plain_output<'a>(bytes: &[u8], err: bool, alloc: Alloc<'a>) -> blaze_own::Vec<u8, Alloc<'a>> {
-    let mut out = blaze_own::Vec::with_capacity_in(bytes.len() + 32, alloc);
+    let mut out = blaze_own::Vec::with_capacity_in(bytes.len().min(64 * 1024) + 32, alloc);
     if err {
         out.extend_from_slice(b"\x1b[38;2;235;107;107m");
     }
@@ -1096,13 +1111,13 @@ fn set_times(e: EntityView<'_>, start: Option<u64>, end: Option<u64>) {
 }
 
 fn set_code(e: EntityView<'_>, code: Option<i64>) {
-    match code {
-        Some(c) => {
-            if e.try_cloned::<&ExitCode>() != Some(ExitCode { code: c as i32 }) {
-                e.set(ExitCode { code: c as i32 });
+    match code.map(i32::try_from) {
+        Some(Ok(code)) => {
+            if e.try_cloned::<&ExitCode>() != Some(ExitCode { code }) {
+                e.set(ExitCode { code });
             }
         }
-        None => {
+        None | Some(Err(_)) => {
             if e.has(ExitCode::id()) {
                 e.remove(ExitCode::id());
             }
@@ -1170,8 +1185,7 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[Record], p
         if stages.len() < 2 {
             continue;
         }
-        for (k, s) in stages.iter().enumerate() {
-            let k = k as u32;
+        for (k, s) in (0..=u32::MAX).zip(stages.iter()) {
             seen_stages.insert((n, k));
             let c = match idx.stages.get(&(n, k)).map(|&c| w.entity_from_id(c)).filter(|c| c.is_alive()) {
                 Some(c) => c,
@@ -1198,26 +1212,29 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[Record], p
     let paging = w.try_get::<&History>(|h| h.0).unwrap_or_default();
     let floor = runs.last().and_then(run_number)
         .filter(|_| !matches!(paging, Paging::AwaitingPoll | Paging::Recent(_)));
+    // Destruction feeds the world's reusable IDs. Keep hash bucket order out of that sequence.
+    let mut gone = blaze_own::Vec::new_in(idx.alloc);
     idx.runs.retain(|n, e| {
         let keep = seen.contains(n) || w.entity_from_id(*e).has(Paged::id()) || floor.is_some_and(|b| *n < b);
         if !keep {
-            let e = w.entity_from_id(*e);
-            if e.is_alive() {
-                e.destruct();
-            }
+            gone.push(*e);
         }
         keep
     });
     idx.stages.retain(|key, c| {
         let keep = seen_stages.contains(key) || (idx.runs.contains_key(&key.0) && !seen.contains(&key.0));
         if !keep {
-            let c = w.entity_from_id(*c);
-            if c.is_alive() {
-                c.destruct();
-            }
+            gone.push(*c);
         }
         keep
     });
+    gone.sort_unstable();
+    for id in gone {
+        let e = w.entity_from_id(id);
+        if e.is_alive() {
+            e.destruct();
+        }
+    }
 }
 
 /// Bring the objects in line with the daemon's list: new sessions made, gone ones deleted, each one's components and
@@ -1252,10 +1269,7 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
             e.add((Status::id(), status));
         }
         if let Some(code) = int(s, "exit") {
-            let code = ExitCode { code: code as i32 };
-            if e.try_cloned::<&ExitCode>() != Some(code) {
-                e.set(code);
-            }
+            set_code(e, Some(code));
         }
         let name = session_name(s, alloc);
         if e.try_cloned::<&Name>().map_or(true, |n| n.s.as_str() != name.as_str()) {
@@ -1323,6 +1337,7 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
             gone.push(*id);
         }
     }
+    gone.sort_unstable();
     for id in gone {
         if let Some(e) = by_id.remove(&id) {
             let e = w.entity_from_id(e);
@@ -1358,7 +1373,7 @@ pub fn session_name<'a, A: core::alloc::Allocator>(s: &Value<A>, alloc: Alloc<'a
     };
     if let Some(n) = order.into_iter().find_map(named) {
         // Its words, each run of white space one space.
-        let mut out = blaze_own::String::with_capacity_in(n.len(), alloc);
+        let mut out = blaze_own::String::with_capacity_in(n.len().min(4096), alloc);
         for (i, word) in n.split_whitespace().enumerate() {
             if i > 0 {
                 out.push_str(" ");
@@ -1558,7 +1573,7 @@ pub fn archived_in<'b>(world: WorldRef<'_>, alloc: Alloc<'b>) -> blaze_own::Vec<
         }
     });
     by_end.sort_unstable();
-    let mut out = blaze_own::Vec::with_capacity_in(by_end.len(), alloc);
+    let mut out = blaze_own::Vec::with_capacity_in(by_end.len().min(4096), alloc);
     for (_, e) in by_end {
         out.push(e);
     }

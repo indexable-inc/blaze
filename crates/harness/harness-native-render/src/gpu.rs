@@ -10,6 +10,7 @@
 //! slots gated by a semaphore per slot; the tiny uniforms go by setBytes.
 pub use crate::draw::*;
 use crate::media::Media;
+use crate::numeric::{to_f32, to_f64, to_u8, to_usize};
 use crate::pack::{GlyphInst, ImageInst, LineInst, PanelInst, PathInst, SpriteInst, SurfaceInst};
 use block2::RcBlock;
 use bytemuck::Pod;
@@ -31,8 +32,9 @@ pub const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
 pub const FRAMES: usize = 3;
 
 /// Convert a compile-time `gpu::Slot` index to Metal's `usize` binding index.
-pub(crate) const fn slot_index(index: u32) -> usize {
-    index as usize
+pub(crate) fn slot_index(index: u32) -> usize {
+    // Metal platforms have at least 32-bit pointers.
+    usize::try_from(index).unwrap_or(usize::MAX)
 }
 
 pub type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
@@ -286,7 +288,8 @@ impl Renderer {
         sd.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
         sd.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
         let sampler = dev.newSamplerStateWithDescriptor(&sd).ok_or(RendererError::NoSampler)?;
-        let ad = texture_2d(MTLPixelFormat::RGBA8Unorm, ATLAS_SIZE as usize, ATLAS_SIZE as usize);
+        let edge = usize::try_from(ATLAS_SIZE).map_err(|_| RendererError::NoAtlas)?;
+        let ad = texture_2d(MTLPixelFormat::RGBA8Unorm, edge, edge);
         ad.setUsage(MTLTextureUsage::ShaderRead);
         let atlas = dev.newTextureWithDescriptor(&ad).ok_or(RendererError::NoAtlas)?;
         let marker = texture_2d(MTLPixelFormat::RGBA8Unorm, 1, 1);
@@ -306,8 +309,8 @@ impl Renderer {
             };
             b.filter(|buf| buf.length() >= bytes.len()).ok_or(RendererError::NoOutlineBuffer(which))
         };
-        let curves = fixed("curves", bytemuck::cast_slice(&marks.curves[..]))?;
-        let bands = fixed("bands", bytemuck::cast_slice(&marks.bands[..]))?;
+        let curves = fixed("curves", bytemuck::cast_slice(marks.curves.as_slice()))?;
+        let bands = fixed("bands", bytemuck::cast_slice(marks.bands.as_slice()))?;
         let media = Rc::new(RefCell::new(Media::new(&dev)?));
         Ok(Self {
             panel: pipeline(&dev, &lib, "panel_vs", "panel_fs")?,
@@ -354,17 +357,21 @@ impl Renderer {
     /// Upload glyph pixels (premultiplied RGBA) into the atlas.
     /// An invalid upload is rejected and reported by the next render.
     pub fn upload_atlas(&self, x: u32, y: u32, w: u32, h: u32, bytes: &[u8]) {
+        let [Ok(x), Ok(y), Ok(w), Ok(h), Ok(edge)] = [x, y, w, h, ATLAS_SIZE].map(usize::try_from) else {
+            self.atlas_error.set(Some(RendererError::InvalidDraw("glyph atlas dimensions")));
+            return;
+        };
         let region = MTLRegion {
-            origin: MTLOrigin { x: x as usize, y: y as usize, z: 0 },
-            size: MTLSize { width: w as usize, height: h as usize, depth: 1 },
+            origin: MTLOrigin { x, y, z: 0 },
+            size: MTLSize { width: w, height: h, depth: 1 },
         };
         // The public atlas handle may have been replaced since construction.
-        if x > ATLAS_SIZE || w > ATLAS_SIZE - x || y > ATLAS_SIZE || h > ATLAS_SIZE - y
-            || bytes.len() != (w * h * 4) as usize
+        if x > edge || w > edge - x || y > edge || h > edge - y
+            || bytes.len() != w * h * 4
             || self.atlas.textureType() != MTLTextureType::Type2D || self.atlas.isFramebufferOnly()
             || self.atlas.pixelFormat() != MTLPixelFormat::RGBA8Unorm
             || !matches!(self.atlas.storageMode(), MTLStorageMode::Shared | MTLStorageMode::Managed)
-            || self.atlas.width() < (x + w) as usize || self.atlas.height() < (y + h) as usize
+            || self.atlas.width() < x + w || self.atlas.height() < y + h
         {
             self.atlas_error.set(Some(RendererError::InvalidDraw("glyph atlas upload")));
             return;
@@ -391,7 +398,7 @@ impl Renderer {
                 region,
                 0,
                 NonNull::from(bytes).cast(),
-                w as usize * 4,
+                w * 4,
             )
         };
     }
@@ -399,9 +406,10 @@ impl Renderer {
     /// A picture's texture: `w` by `h` texels of `bytes` each: straight RGBA8 (4), or an HDR picture's RGBA half floats
     /// (8, `ImageInst::texel_bytes`).
     fn picture(&self, image: &ImageInst, px: &[u8]) -> Result<Tex, RendererError> {
-        let (w, h, bytes) = (image.size[0] as usize, image.size[1] as usize, image.texel_bytes());
+        let [width, height, ..] = image.size;
+        let (w, h, bytes) = (to_usize(width), to_usize(height), image.texel_bytes());
         if !TEXTURE_EDGE.contains(&w) || !TEXTURE_EDGE.contains(&h)
-            || w as f32 != image.size[0] || h as f32 != image.size[1]
+            || to_f32(w) != width || to_f32(h) != height
             || !matches!(bytes, 4 | 8)
             || w.checked_mul(h).and_then(|n| n.checked_mul(bytes)) != Some(px.len())
         {
@@ -444,10 +452,13 @@ impl Renderer {
 
     fn ring<T: Pod>(&mut self, which: usize, slot: usize, items: &[T]) -> Result<Buf, RendererError> {
         if self.rings.len() <= which {
-            self.rings.resize_with(which + 1, || None);
+            let len = which.checked_add(1).ok_or(RendererError::InvalidDraw("ring count"))?;
+            self.rings.try_reserve(len - self.rings.len()).map_err(|_| RendererError::Resource("ring allocation"))?;
+            self.rings.resize_with(len, || None);
         }
         let need = core::mem::size_of_val(items).max(256);
-        if self.rings[which].as_ref().map_or(true, |r| r.cap < need) {
+        let ring = self.rings.get_mut(which).ok_or(RendererError::Resource("ring index"))?;
+        if ring.as_ref().map_or(true, |r| r.cap < need) {
             let limit = self.dev.maxBufferLength();
             if need > limit {
                 return Err(RendererError::Resource("ring exceeds device buffer limit"));
@@ -460,9 +471,9 @@ impl Renderer {
                         .ok_or(RendererError::Resource("ring buffer"))
                 })
                 .collect::<Result<_, _>>()?;
-            self.rings[which] = Some(Ring { bufs, cap });
+            *ring = Some(Ring { bufs, cap });
         }
-        let buf = self.rings[which].as_ref().and_then(|r| r.bufs.get(slot)).ok_or(RendererError::Resource("ring slot"))?.clone();
+        let buf = ring.as_ref().and_then(|r| r.bufs.get(slot)).ok_or(RendererError::Resource("ring slot"))?.clone();
         let bytes = bytemuck::cast_slice::<T, u8>(items);
         if buf.length() < need || buf.storageMode() != MTLStorageMode::Shared {
             return Err(RendererError::Resource("shared ring capacity"));
@@ -518,9 +529,10 @@ impl Renderer {
         // A failed or unwinding submission releases only its own slot. A later frame
         // cannot reuse another slot even if completion handlers run out of order.
         let ring_slot = self.slot;
-        let permit = self.sem[ring_slot].try_acquire(DispatchTime::FOREVER)
+        let permit = self.sem.get(ring_slot).ok_or(RendererError::Resource("ring semaphore slot"))?
+            .try_acquire(DispatchTime::FOREVER)
             .map_err(|_| RendererError::Resource("ring semaphore"))?;
-        self.atlas_readers[ring_slot].set(false);
+        self.atlas_readers.get(ring_slot).ok_or(RendererError::Resource("atlas reader slot"))?.set(false);
         let cmd = self.queue.commandBuffer().ok_or(RendererError::NoCommandBuffer)?;
         // Media steps first (renders sent, frames pulled), then each Surface samples its latest finished picture.
         let media_rc = self.media.clone();
@@ -545,12 +557,19 @@ impl Renderer {
         // handler, so the ring slot is released and sampled media is unpinned.
         let encoded = passes.iter().enumerate().try_for_each(|(pass_no, pass)| {
             let draw = pass.draw;
-            let base = pass_no * RINGS;
+            let base = pass_no.checked_mul(RINGS).ok_or(RendererError::InvalidDraw("pass count"))?;
+            if [
+                draw.panels.len(), draw.glyphs.len(), draw.lines.len(), draw.sprites.len(),
+                draw.images.len(), draw.paths.len(), draw.surfaces.len(), draw.kips.len(),
+            ].into_iter().any(|n| u32::try_from(n).is_err()) {
+                return Err(RendererError::InvalidDraw("instance count exceeds Metal limit"));
+            }
             if draw.images.len() != draw.texels.len() || draw.surfaces.len() != draw.surface_keys.len() {
                 return Err(RendererError::InvalidDraw("missing or excess image texels or surface keys"));
             }
             for g in &draw.glyphs {
-                if !g.kind[3].is_finite() || (g.kind[3] > 0.5 && !self.outlines.contains(&g.gdata)) {
+                let [.., outline] = g.kind;
+                if !outline.is_finite() || (outline > 0.5 && !self.outlines.contains(&g.gdata)) {
                     return Err(RendererError::InvalidDraw("glyph kind or outline band header"));
                 }
             }
@@ -558,7 +577,7 @@ impl Renderer {
                 let [first, count, ..] = path.shape;
                 let end = f64::from(first) + f64::from(count);
                 if first < 0.0 || count < 0.0 || first.fract() != 0.0 || count.fract() != 0.0
-                    || end > draw.edges.len() as f64 || end > f64::from(u32::MAX)
+                    || end > to_f64(draw.edges.len()) || end > f64::from(u32::MAX)
                 {
                     return Err(RendererError::InvalidDraw("path edge range"));
                 }
@@ -577,7 +596,8 @@ impl Renderer {
                 .map(|(inst, key)| {
                     let mut inst = *inst;
                     if let Some((_, size)) = media.texture(*key) {
-                        inst.uv = cover_uv(inst.rect, inst.shape[3] != 0.0, size);
+                        let [.., cover] = inst.shape;
+                        inst.uv = cover_uv(inst.rect, cover != 0.0, size);
                         // How its texels encode light (an HDR video's PQ or HLG), so the pass brings it into the frame's range.
                         inst.hdr = media.encoding(*key);
                     }
@@ -602,13 +622,12 @@ impl Renderer {
             ca.setTexture(Some(&target));
             ca.setStoreAction(MTLStoreAction::Store);
             ca.setLoadAction(if pass.over { MTLLoadAction::Load } else { MTLLoadAction::Clear });
-            let c = draw.clear;
-            let a = f64::from(c[3]);
+            let [red, green, blue, a] = draw.clear.map(f64::from);
             // Premultiplied, as every pipeline's blend and the layer's compositing take colour.
             ca.setClearColor(MTLClearColor {
-                red: f64::from(c[0]) * a,
-                green: f64::from(c[1]) * a,
-                blue: f64::from(c[2]) * a,
+                red: red * a,
+                green: green * a,
+                blue: blue * a,
                 alpha: a,
             });
             if let Some(enc) = cmd.renderCommandEncoderWithDescriptor(&rp) {
@@ -617,15 +636,16 @@ impl Renderer {
                     if sg.count == 0 {
                         return Ok(());
                     }
-                    let end = (sg.first as usize).checked_add(sg.count as usize)
+                    let first = usize::try_from(sg.first).map_err(|_| RendererError::InvalidDraw("segment start"))?;
+                    let count = usize::try_from(sg.count).map_err(|_| RendererError::InvalidDraw("segment count"))?;
+                    let end = first.checked_add(count)
                         .ok_or(RendererError::InvalidDraw("segment range overflow"))?;
                     if matches!(sg.kind, SegKind::Image | SegKind::Surface) && sg.count != 1 {
                         return Err(RendererError::InvalidDraw("multiple instances for a single texture"));
                     }
                     let (pso, vs_frame, vs_insts, fs_frame, buf, stride, available) = match sg.kind {
                         SegKind::Kip => {
-                            let lo = sg.first as usize;
-                            let kips = draw.kips.get(lo..end).ok_or(RendererError::InvalidDraw("Kip segment range"))?;
+                            let kips = draw.kips.get(first..end).ok_or(RendererError::InvalidDraw("Kip segment range"))?;
                             self.kips.draw(&enc, &draw.frame, kips);
                             return Ok(());
                         }
@@ -696,14 +716,15 @@ impl Renderer {
                     if end > available || end > buf.length() / stride {
                         return Err(RendererError::InvalidDraw("segment exceeds uploaded instances"));
                     }
-                    let offset = sg.first as usize * stride;
+                    let offset = first * stride;
                     if offset % 4 != 0 || fb.is_empty() || fb.len() > 4096 {
                         return Err(RendererError::InvalidDraw("instance alignment or frame size"));
                     }
                     // A Surface with nothing finished to show yet (a shader building or on its first render, a video before
                     // its first frame) draws nothing.
                     let live = match sg.kind {
-                        SegKind::Surface => match media.texture(draw.surface_keys[sg.first as usize]) {
+                        SegKind::Surface => match media.texture(*draw.surface_keys.get(first)
+                            .ok_or(RendererError::InvalidDraw("surface key"))?) {
                             Some((t, _)) => Some(&**t),
                             None => return Ok(()),
                         },
@@ -762,13 +783,14 @@ impl Renderer {
                                 );
                             }
                             SegKind::Image => {
+                                let tex = texs.get(first).ok_or(RendererError::InvalidDraw("image texture"))?;
                                 enc.setFragmentBuffer_offset_atIndex(
                                     Some(buf),
                                     offset,
                                     slot_index(shaders::image_fs::insts.index),
                                 );
                                 enc.setFragmentTexture_atIndex(
-                                    Some(&texs[sg.first as usize]),
+                                    Some(tex),
                                     slot_index(shaders::image_fs::tex.index),
                                 );
                                 enc.setFragmentSamplerState_atIndex(
@@ -789,7 +811,7 @@ impl Renderer {
                                 );
                             }
                             SegKind::Glyph => {
-                                self.atlas_readers[ring_slot].set(true);
+                                self.atlas_readers.get(ring_slot).ok_or(RendererError::Resource("atlas reader slot"))?.set(true);
                                 enc.setFragmentTexture_atIndex(
                                     Some(&self.atlas),
                                     slot_index(shaders::glyph_fs::atlas.index),
@@ -814,7 +836,7 @@ impl Renderer {
                             MTLPrimitiveType::TriangleStrip,
                             0,
                             4,
-                            sg.count as usize,
+                            count,
                         );
                     }
                     Ok(())
@@ -851,7 +873,7 @@ impl Renderer {
                 drop(completed);
                 // SAFETY: Metal lends its completed command buffer for this handler invocation.
                 let cb = unsafe { cb.as_ref() };
-                let ms = ((cb.GPUEndTime() - cb.GPUStartTime()) * 1000.0) as f32;
+                let ms = to_f32((cb.GPUEndTime() - cb.GPUStartTime()) * 1000.0);
                 gpu_ms.store(ms.max(0.0).to_bits(), core::sync::atomic::Ordering::Relaxed);
             }));
             if let Err(payload) = result {
@@ -884,7 +906,7 @@ impl Renderer {
     /// Read an offscreen texture back as tightly packed RGBA8 bytes, extended range clipped to SDR.
     /// Invalid or unreadable targets return no pixels.
     pub fn read(&self, t: &Tex) -> Vec<u8> {
-        self.read_float(t).into_iter().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8).collect()
+        self.read_float(t).into_iter().map(|v| to_u8((v.clamp(0.0, 1.0) * 255.0).round())).collect()
     }
 
     /// Read an offscreen texture back as it is: RGBA floats, sRGB-encoded and extended (past 1.0 is brighter than SDR
@@ -899,7 +921,7 @@ impl Renderer {
         let Some(len) = w.checked_mul(h).filter(|&n| n <= MAX_FRAME_PIXELS).and_then(|n| n.checked_mul(4)) else {
             return Vec::new();
         };
-        if len == 0 || len > isize::MAX as usize / core::mem::size_of::<f32>() {
+        if len == 0 || len > isize::MAX.unsigned_abs() / core::mem::size_of::<f32>() {
             return Vec::new();
         }
         let mut v = vec![0u16; len];
@@ -923,8 +945,9 @@ impl Renderer {
 /// The part of a `size` texture a Surface shows over `rect` (points): with `cover`, the middle of it at the box's aspect
 /// (cropped, never stretched); without, all of it.
 fn cover_uv(rect: [f32; 4], cover: bool, size: [u32; 2]) -> [f32; 4] {
-    let (bw, bh) = (rect[2].max(1e-3), rect[3].max(1e-3));
-    let (tw, th) = (size[0].max(1) as f32, size[1].max(1) as f32);
+    let [_, _, width, height] = rect;
+    let (bw, bh) = (width.max(1e-3), height.max(1e-3));
+    let [tw, th] = size.map(|v| to_f32(v.max(1)));
     if !cover {
         return [0.0, 0.0, 1.0, 1.0];
     }

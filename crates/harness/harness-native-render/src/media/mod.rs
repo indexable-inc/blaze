@@ -233,7 +233,7 @@ impl Media {
             .front(key, self.serial)
             .or_else(|| self.videos.front(key, self.serial))
             .or_else(|| self.browsers.front(key, self.serial))?;
-        Some((t, [t.width() as u32, t.height() as u32]))
+        Some((t, [u32::try_from(t.width()).ok()?, u32::try_from(t.height()).ok()?]))
     }
 
     /// How what [`Media::texture`] gives for `key` encodes light, as `SurfaceInst::hdr`: an HDR video frame's PQ or HLG

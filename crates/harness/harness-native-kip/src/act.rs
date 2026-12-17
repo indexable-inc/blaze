@@ -73,7 +73,7 @@ fn lowered<'b>(w: &str, buf: &'b mut [u8; LONGEST_WORD]) -> Option<&'b str> {
 /// What VoiceOver says of a Kip asked for `words`: who it is and what it does first (`Kip, waving`).
 #[must_use]
 pub fn spoken(words: &str) -> Spoken {
-    Spoken(moods(words)[0])
+    Spoken(moods(words).first().copied().unwrap_or(Mood::Wave))
 }
 
 /// [`spoken`]'s words, written by [`Show`].
@@ -140,9 +140,9 @@ impl Act {
     /// after a one-shot.
     pub fn settle(&mut self, kip: &mut Mascot) {
         self.started = true;
-        self.at = self.steps.len() - 1;
+        self.at = self.steps.len().saturating_sub(1);
         self.until = kip.time();
-        let last = self.steps[self.at];
+        let last = self.steps.last().copied().unwrap_or(Mood::Idle);
         kip.set_mood(if last.one_shot() { Mood::Idle } else { last });
     }
 
@@ -155,7 +155,7 @@ impl Act {
     }
 
     fn begin(&mut self, kip: &mut Mascot) {
-        let m = self.steps[self.at];
+        let m = self.steps.get(self.at).copied().unwrap_or(Mood::Idle);
         let length = kip.tuning.clip(m).length;
         if m.one_shot() {
             // A one-shot plays over idle: a wave with a hand still at its chin would be two moods at once.

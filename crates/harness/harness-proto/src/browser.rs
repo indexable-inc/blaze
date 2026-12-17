@@ -37,7 +37,7 @@ pub const DIR: &str = "browser";
 #[must_use]
 pub fn dir<A: Allocator>(home: &HostPath, alloc: A) -> Vec<u8, A> {
     let home = home.as_bytes();
-    let mut out = Vec::with_capacity_in(home.len() + 1 + DIR.len(), alloc);
+    let mut out = Vec::with_capacity_in(home.len().min(4096) + 1 + DIR.len(), alloc);
     out.extend_from_slice(home);
     if !home.ends_with(b"/") {
         out.push(b'/');

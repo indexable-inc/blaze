@@ -13,7 +13,7 @@
 //! The host asks [`Kips::wake`] after each frame: every frame while one moves fast (a hop, a wave, a crossfade), a calm
 //! rate while one only breathes or springs, else how long until the next blink or fidget, when it calls [`Kips::rest`]
 //! with the time that went by.
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use harness_native_flecs::prelude::*;
 use harness_native_kip::act::{self, Act};
@@ -59,7 +59,7 @@ pub enum Wake {
 /// The Kips of one painter.
 #[derive(Default)]
 pub struct Kips {
-    ones: HashMap<u64, One>,
+    ones: BTreeMap<u64, One>,
     /// The painter's frame (counted by [`Kips::end_frame`]) and the setup read in it.
     frame: u64,
     setup: Option<(u64, Option<Setup>)>,
@@ -91,7 +91,7 @@ pub fn setup(w: WorldRef<'_>) -> Result<Option<Setup>, String> {
     }
     inks.sort_by(|a, b| a.name.cmp(&b.name));
     let mut clips = [Clip { blend: 0.0, speed: 1.0, amount: 1.0, length: 0.0 }; 7];
-    for (i, mood) in Mood::ALL.into_iter().enumerate() {
+    for (clip, mood) in clips.iter_mut().zip(Mood::ALL) {
         let c = w
             .try_lookup(&format!("{LOOK}::{}", mood.name()))
             .and_then(|e| e.try_cloned::<&MascotClip>())
@@ -105,7 +105,7 @@ pub fn setup(w: WorldRef<'_>) -> Result<Option<Setup>, String> {
                 c.length
             ));
         }
-        clips[i] = Clip { blend: c.blend, speed: c.speed, amount: c.amount, length: c.length };
+        *clip = Clip { blend: c.blend, speed: c.speed, amount: c.amount, length: c.length };
     }
     if mm.breath_hz <= 0.0
         || mm.blink_min <= 0.0
@@ -239,26 +239,32 @@ impl Kips {
         // Under Reduce Motion (the window keeps it in step with AppKit's) he rests still, blinking only.
         one.kip.reduce_motion = harness_native_api::reduced(w);
         // His clock runs only while he is painted frame after frame: off screen it stopped.
-        let dt = if one.seen + 1 == frame { (time - one.time).clamp(0.0, 0.25) } else { 0.0 };
+        let dt = if one.seen.wrapping_add(1) == frame { (time - one.time).clamp(0.0, 0.25) } else { 0.0 };
         one.seen = frame;
         one.time = time;
-        let tall = tall_of(k) * if laid[2] > 0.0 { rect[2] / laid[2] } else { 1.0 };
+        let [_, _, laid_width, _] = laid;
+        let [x, y, width, height] = rect;
+        let tall = tall_of(k) * if laid_width > 0.0 { width / laid_width } else { 1.0 };
         let stand = match e.try_cloned::<&KipStand>() {
-            Some(s) => [rect[0] + s.x * rect[2] + s.dx, rect[1] + s.y * rect[3] + s.dy],
+            Some(s) => [x + s.x * width + s.dx, y + s.y * height + s.dy],
             None => harness_native_kip::feet(&ch, rect, tall, k.centre),
         };
         one.kip.set_height(tall);
-        if (one.kip.at()[0] - stand[0]).abs() > 0.01 || (one.kip.at()[1] - stand[1]).abs() > 0.01 {
+        let [sx, sy] = stand;
+        let [kx, ky] = one.kip.at();
+        if (kx - sx).abs() > 0.01 || (ky - sy).abs() > 0.01 {
             one.kip.place(stand);
         }
         if !one.act.started() {
             if k.settle { one.act.settle(&mut one.kip) } else { one.act.play(&mut one.kip) }
         }
         // The pointer on him: his box, or where he stands on another's edge (his own height about his feet).
-        let p = w.try_get::<&PointerState>(|p| [p.x, p.y]).filter(|p| p[0] >= 0.0 && p[1] >= 0.0);
+        let p = w.try_get::<&PointerState>(|p| [p.x, p.y]).filter(|&[px, py]| px >= 0.0 && py >= 0.0);
         let cell = tall / ch.rig.height.max(1.0);
-        let body = [stand[0] - (ch.rig.half_width + 1.0) * cell, stand[1] - tall, (2.0 * ch.rig.half_width + 2.0) * cell, tall];
-        let over = p.is_some_and(|p| p[0] >= body[0] && p[0] < body[0] + body[2] && p[1] >= body[1] && p[1] < body[1] + body[3]);
+        let left = sx - (ch.rig.half_width + 1.0) * cell;
+        let top = sy - tall;
+        let span = (2.0 * ch.rig.half_width + 2.0) * cell;
+        let over = p.is_some_and(|[px, py]| px >= left && px < left + span && py >= top && py < top + tall);
         if over && !one.over && one.act.done(&one.kip) {
             one.act.play(&mut one.kip);
         }
@@ -287,8 +293,8 @@ impl Kips {
     /// After a frame: what the Kips painted in it want next, and the frame counted on.
     pub fn end_frame(&mut self) -> Wake {
         let frame = self.frame;
-        self.frame += 1;
-        self.ones.retain(|_, o| frame - o.seen.min(frame) < FORGET);
+        self.frame = self.frame.wrapping_add(1);
+        self.ones.retain(|_, o| frame.wrapping_sub(o.seen) < FORGET);
         let shown = || self.ones.values().filter(|o| o.seen == frame);
         if shown().next().is_none() {
             return Wake::None;
@@ -305,7 +311,7 @@ impl Kips {
     /// While nothing was drawn, `secs` went by: the clocks of the Kips last in view move on. Whether one is due to blink or
     /// fidget now.
     pub fn rest(&mut self, secs: f64) -> bool {
-        let last = self.frame.saturating_sub(1);
+        let last = self.frame.wrapping_sub(1);
         let mut due = false;
         for o in self.ones.values_mut().filter(|o| o.seen == last) {
             o.kip.resume(secs);
@@ -317,8 +323,6 @@ impl Kips {
     /// For a shot or a test: each Kip by its node, with the mood he shows now and the act he was asked for.
     #[must_use]
     pub fn shown(&self) -> Vec<(u64, Mood, Vec<Mood>)> {
-        let mut out: Vec<_> = self.ones.iter().map(|(id, o)| (*id, o.kip.mood(), o.act.steps().to_vec())).collect();
-        out.sort_by_key(|k| k.0);
-        out
+        self.ones.iter().map(|(id, o)| (*id, o.kip.mood(), o.act.steps().to_vec())).collect()
     }
 }

@@ -253,7 +253,7 @@ impl core::fmt::Display for ConfigError {
 /// a copy beside the app it drives, src/shot.rs).
 #[derive(Clone)]
 pub struct Config {
-    /// Each variable's value by `var as usize`; `None` when it is unset.
+    /// Each variable's value in `Var::ALL` order, `None` when it is unset.
     values: [Option<String<SharedAlloc<'static>>>; Var::COUNT],
     /// The daemon's home, `$HARNESS_HOME` or `$HOME/.harness`, made once.
     harness_home: String<SharedAlloc<'static>>,
@@ -262,14 +262,11 @@ pub struct Config {
 impl Config {
     /// The configuration `lookup` gives for each variable's name (a test's table, a shot's), its text in `alloc`.
     pub fn from_lookup<'v>(alloc: SharedAlloc<'static>, mut lookup: impl FnMut(&'static str) -> Option<&'v str>) -> Config {
-        let mut values = [const { None }; Var::COUNT];
-        for var in Var::ALL {
-            values[var as usize] = lookup(var.name()).map(|v| String::from_str_in(v, alloc));
-        }
-        let harness_home = match &values[Var::HarnessHome as usize] {
-            Some(h) => String::from_str_in(h.as_str(), alloc),
+        let values = Var::ALL.map(|var| lookup(var.name()).map(|v| String::from_str_in(v, alloc)));
+        let harness_home = match Self::value(&values, Var::HarnessHome) {
+            Some(h) => String::from_str_in(h, alloc),
             None => {
-                let home = values[Var::Home as usize].as_ref().map_or("", |h| h.as_str());
+                let home = Self::value(&values, Var::Home).unwrap_or("");
                 blaze_text::text_in(alloc, |out| out.str(home).str("/.harness"))
             }
         };
@@ -299,16 +296,21 @@ impl Config {
         }
     }
 
+    fn value<'a>(values: &'a [Option<String<SharedAlloc<'static>>>], var: Var) -> Option<&'a str> {
+        let index = Var::ALL.iter().position(|v| *v == var)?;
+        Some(values.get(index)?.as_ref()?.as_str())
+    }
+
     /// `var`'s value; `None` when it is unset.
     #[must_use]
     pub fn get(&self, var: Var) -> Option<&str> {
-        self.values[var as usize].as_ref().map(|v| v.as_str())
+        Self::value(&self.values, var)
     }
 
     /// Whether `var` is set (to anything, empty included: `var_os(..).is_some()`).
     #[must_use]
     pub fn is_set(&self, var: Var) -> bool {
-        self.values[var as usize].is_some()
+        self.get(var).is_some()
     }
 
     /// Whether `var` is set to exactly `value`.

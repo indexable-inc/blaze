@@ -45,7 +45,8 @@ pub fn read<R: Read + ?Sized>(r: &mut R, alloc: H) -> io::Result<Option<(u8, Byt
         let chunk = (len - start).min(64 * 1024);
         payload.try_reserve(chunk).map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
         payload.resize(start + chunk, 0);
-        r.read_exact(&mut payload[start..])?;
+        let tail = payload.get_mut(start..).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid frame body offset"))?;
+        r.read_exact(tail)?;
     }
     Ok(Some((t, payload)))
 }

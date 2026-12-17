@@ -314,7 +314,7 @@ fn browser_main(args: &args::Args, alloc: host::Al) -> Result<i32, MainError> {
     let home_bytes = blaze_own::HostPath::from_bytes(home_text.as_bytes());
     let dir_bytes = harness_proto::browser::dir(home_bytes, alloc);
     let dir = PathBuf::from(std::ffi::OsStr::from_bytes(&dir_bytes));
-    let mut home = blaze_own::Vec::with_capacity_in(home_text.len(), alloc);
+    let mut home = blaze_own::Vec::with_capacity_in(home_text.len().min(4096), alloc);
     home.extend_from_slice(home_text.as_bytes());
     let config = host::Config { home, dir: dir_bytes, daemon_pid, alloc };
     std::fs::create_dir_all(&dir).map_err(|error| MainError::CreateDir { path: dir.clone(), error })?;

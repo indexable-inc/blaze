@@ -27,7 +27,7 @@ use harness_native_api::{APP, HoverAmt};
 use harness_native_render::draw::Draw;
 use harness_native_render::media::{Input, Media, ShaderSpec, Spec as MediaSpec, Status, VideoSpec, VideoState};
 use harness_native_ui_input_api::Hovered;
-use harness_native_ui_layout_api::{Aspect, SizeKind};
+use harness_native_ui_layout_api::Aspect;
 use harness_native_ui_node_api::Laid;
 use harness_native_ui_motion_api::Pose;
 use harness_native_ui_text_api::{Picture, Surface};
@@ -130,7 +130,7 @@ pub(super) fn wire(node: &Value) -> Result<Wire<'_>, String> {
     };
     let (animate, pointer) = (flag("animate")?, flag("pointer")?);
     let list = |name: &str| match at(p, name) {
-        Value::Null => Ok(&[][..]),
+        Value::Null => Ok::<&[Value], String>(&[]),
         Value::List(a) => Ok(a.as_slice()),
         v => Err(format!("<Shader> {name} is {}, not a list", control::describe(v))),
     };
@@ -149,14 +149,14 @@ pub(super) fn wire(node: &Value) -> Result<Wire<'_>, String> {
     for (i, u) in us.iter().enumerate() {
         let name = name_of("uniforms", i, u)?;
         let lanes = match at(u, "lanes").as_u64() {
-            Some(n @ 1..=4) => n as usize,
+            Some(n @ 1..=4) => usize::try_from(n).map_err(|_| format!("<Shader> uniform {name} lanes exceed usize"))?,
             Some(_) | None => return Err(format!("<Shader> uniform \u{201C}{name}\u{201D} lanes is {}, not 1 to 4", control::describe(at(u, "lanes")))),
         };
         let mut value = [0.0f32; 4];
         match at(u, "value") {
             Value::List(a) if a.len() == 4 && a.iter().all(|x| x.as_f64().is_some_and(f64::is_finite)) => {
                 for (lane, x) in value.iter_mut().zip(a.iter()).take(lanes) {
-                    *lane = x.as_f64().unwrap_or(0.0) as f32;
+                    *lane = crate::app::scalar(x.as_f64().unwrap_or(0.0));
                 }
             }
             v => return Err(format!("<Shader> uniform \u{201C}{name}\u{201D} value is {}, not 4 numbers", control::describe(v))),
@@ -279,7 +279,7 @@ impl Surfaces {
     }
 
     /// Shader `e`'s state, made or brought up to date with its wire props.
-    fn shader(&mut self, e: u64, w: &Wire<'_>) -> &mut ShaderEl {
+    fn shader(&mut self, e: u64, w: &Wire<'_>) -> Option<&mut ShaderEl> {
         let fresh = || {
             El::Shader(ShaderEl {
                 msl: Rc::from(w.msl),
@@ -302,7 +302,7 @@ impl Surfaces {
             // An entity is made from one prefab: a key that was a video's is a new element.
             *el = fresh();
         }
-        let El::Shader(s) = el else { unreachable!("made a shader above") };
+        let El::Shader(s) = el else { return None };
         if s.msl_key != w.key {
             s.msl = Rc::from(w.msl);
             s.msl_key = w.key;
@@ -315,12 +315,12 @@ impl Surfaces {
         }
         s.animate = w.animate;
         s.pointer = w.pointer;
-        s
+        Some(s)
     }
 
     /// Video `e`'s state, made from `node`'s props the first time (paused as the wire says, else unless it autoplays; a
     /// `currentTime` asked as a seek) and after that following the wire's changes only. `at` is the playhead Media has.
-    fn video(&mut self, e: u64, cell: &str, node: &Value, at_time: Option<f64>) -> &mut VideoEl {
+    fn video(&mut self, e: u64, cell: &str, node: &Value, at_time: Option<f64>) -> Option<&mut VideoEl> {
         let p = at(node, "props");
         let wire_paused = at(p, "paused").as_bool();
         let wire_time = at(p, "currentTime").as_f64().filter(|t| t.is_finite() && *t >= 0.0);
@@ -352,7 +352,7 @@ impl Surfaces {
                 }),
             );
         }
-        let Some(El::Video(v)) = self.els.get_mut(&e) else { unreachable!("made a video above") };
+        let El::Video(v) = self.els.get_mut(&e)? else { return None };
         if !made {
             if v.wire_paused != wire_paused {
                 v.wire_paused = wire_paused;
@@ -382,7 +382,7 @@ impl Surfaces {
         v.on_ended = text("onEnded");
         v.on_play = text("onPlay");
         v.on_pause = text("onPause");
-        v
+        Some(v)
     }
 }
 
@@ -420,7 +420,7 @@ pub(super) fn element(v: View<'_>, node: &Value, kind: &str, b: &mut Budget<'_, 
 
 /// `node`'s `aspect` (width over height), when said.
 fn aspect(node: &Value) -> Option<f32> {
-    prop(node, "aspect").as_f64().filter(|a| a.is_finite() && *a > 0.0).map(|a| a as f32)
+    prop(node, "aspect").as_f64().filter(|a| a.is_finite()).map(crate::app::scalar).filter(|a| *a > 0.0)
 }
 
 fn sized(v: View<'_>, want: Size) {
@@ -462,7 +462,11 @@ fn shader(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     let status = b.live.as_deref().and_then(|l| l.surf.media.as_ref()).and_then(|m| m.borrow().status(e));
     let mut problem = None;
     if let Some(live) = b.live.as_deref_mut() {
-        problem.clone_from(&live.surf.shader(e, &w).problem);
+        let Some(state) = live.surf.shader(e, &w) else {
+            eprintln!("harness-native: genui: entity {e} lost its shader state");
+            return;
+        };
+        problem.clone_from(&state.problem);
         if let Some(Status::Failed(why)) = &status {
             // Drawn as a refusal from the next frame on (genui.rs `refusal`).
             if live.surf.failed.len() >= MAX_FAILED {
@@ -506,7 +510,7 @@ fn shader(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
 
 /// `m:ss` (`h:mm:ss` from an hour), whole seconds.
 fn clock(secs: f64) -> String {
-    let s = if secs.is_finite() { secs.max(0.0) as u64 } else { 0 };
+    let s = if secs.is_finite() { crate::app::whole(secs) } else { 0 };
     let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
@@ -516,7 +520,7 @@ fn video(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     let cell = b.cell;
     let media = b.live.as_deref().and_then(|l| l.surf.media.clone());
     let st: VideoState = media.as_ref().and_then(|m| m.borrow().video(e)).unwrap_or_default();
-    let natural = st.size.filter(|(w, h)| *w > 0 && *h > 0).map_or(VIDEO_SHAPE, |(w, h)| w as f32 / h as f32);
+    let natural = st.size.filter(|(w, h)| *w > 0 && *h > 0).map_or(VIDEO_SHAPE, |(w, h)| crate::app::scalar(f64::from(w) / f64::from(h)));
     let cover = prop(node, "fit").as_str() == Some("cover");
     let a = aspect(node);
     let shape = a.unwrap_or(natural);
@@ -530,15 +534,14 @@ fn video(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     };
     // The picture: covering the box, or contained in it in its own shape (a box of another shape said by `aspect` alone,
     // with no size, is laid out in that shape and the picture stretched to it).
-    let (pic, pic_shape) = match (cover, size.w.kind, size.h.kind) {
-        (true, ..) => (size, shape),
-        (false, SizeKind::Fixed, SizeKind::Fixed) => {
+    let (pic, pic_shape) = match (cover, wd, ht) {
+        (true, ..) | (false, None, None) => (size, shape),
+        (false, Some(_), _) => {
             let (bw, bh) = (size.w.value, size.h.value);
             let (w, h) = if bw / bh.max(1e-3) > natural { (bh * natural, bh) } else { (bw, bw / natural) };
             (Size { w: fixed(w), h: fixed(h) }, natural)
         }
-        (false, _, SizeKind::Fixed) => (Size { w: Sizing::FIT, h: size.h }, natural),
-        (false, ..) => (size, shape),
+        (false, None, Some(_)) => (Size { w: Sizing::FIT, h: size.h }, natural),
     };
     sized(v, size);
     // Its controls show on hover (its own hover spring, stepped by the Hover system) and while paused.
@@ -549,7 +552,10 @@ fn video(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
     let (paused, muted, played, scrub) = match b.live.as_deref_mut() {
         Some(live) => {
             let scrub = control::slide_value(live, e);
-            let el = live.surf.video(e, cell, node, Some(st.time));
+            let Some(el) = live.surf.video(e, cell, node, Some(st.time)) else {
+                eprintln!("harness-native: genui: entity {e} lost its video state");
+                return;
+            };
             (el.paused, el.muted, el.played || st.playing, scrub)
         }
         None => (prop(node, "paused").as_bool().unwrap_or(prop(node, "autoplay") != &Value::Bool(true)), prop(node, "muted") != &Value::Bool(false), false, None),
@@ -605,7 +611,7 @@ fn video(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
                 arm(m, Some(&format!("media:mute:{e}")));
             }
             let at = scrub.unwrap_or(st.time);
-            let frac = if st.duration > 0.0 { (at / st.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+            let frac = if st.duration > 0.0 { crate::app::scalar((at / st.duration).clamp(0.0, 1.0)) } else { 0.0 };
             if let Some(rail) = plate.part("rail") {
                 // A Grow of 0 counts as 1: the empty side keeps a sliver of weight instead.
                 for (side, w) in [("fill", frac), ("rest", 1.0 - frac)] {
@@ -631,7 +637,7 @@ fn video(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) {
 
 /// The key of the hidden player that plays shader `shader`'s texture slot `slot` (a video file it samples).
 fn player_key(shader: u64, slot: usize) -> u64 {
-    PLAYER_BIT | ((slot as u64 & 0xF) << 48) | (shader & 0xFFFF_FFFF_FFFF)
+    PLAYER_BIT | (u64::try_from(slot & 0xF).unwrap_or(0) << 48) | (shader & 0xFFFF_FFFF_FFFF)
 }
 
 /// Resolve the cell's Shaders against its ids, once the whole cell is filled: each uniform's lanes (an `@id`'s live
@@ -645,16 +651,16 @@ pub(super) fn resolve(b: &mut Budget<'_, '_>) {
     for &e in &b.shaders {
         let Some(El::Shader(s)) = live.surf.els.get_mut(&e) else { continue };
         let mut problem: Option<String> = None;
-        let mut slots = Vec::with_capacity(s.uniforms.len());
+        let mut slots = Vec::with_capacity(s.uniforms.len().min(MAX_UNIFORMS));
         for u in &s.uniforms {
             let Some(id) = &u.from else {
                 slots.push(u.value);
                 continue;
             };
             let x = match b.ids.get(id) {
-                Some(Ref::Value(x)) => Some(*x as f32),
-                Some(Ref::Video(k)) => Some(m.as_ref().and_then(|m| m.video(*k)).map_or(0.0, |st| st.time as f32)),
-                Some(r) => {
+                Some(Ref::Value(x)) => Some(crate::app::scalar(*x)),
+                Some(Ref::Video(k)) => Some(m.as_ref().and_then(|m| m.video(*k)).map_or(0.0, |st| crate::app::scalar(st.time))),
+                Some(r @ (Ref::Image(_) | Ref::Shader(_))) => {
                     problem.get_or_insert_with(|| {
                         format!(
                             "uniform \u{201C}{}\u{201D} reads @{id}, {}: a uniform reads a Slider, NumberField, Toggle, Checkbox or Video",
@@ -671,7 +677,7 @@ pub(super) fn resolve(b: &mut Budget<'_, '_>) {
             };
             slots.push(x.map_or(u.value, |x| [x, 0.0, 0.0, 0.0]));
         }
-        let mut inputs = Vec::with_capacity(s.textures.len());
+        let mut inputs = Vec::with_capacity(s.textures.len().min(MAX_TEXTURES));
         let mut players = Vec::new();
         for (slot, (name, t)) in s.textures.iter().enumerate() {
             let input = match t {
@@ -804,7 +810,8 @@ impl App {
                     }
                     // Device pixels, each side at most MAX_PX (a bigger box renders at fewer pixels a point).
                     let sc = scale.min(MAX_PX / l.w).min(MAX_PX / l.h).max(1e-3);
-                    let px = [(l.w * sc).round().clamp(1.0, MAX_PX) as u32, (l.h * sc).round().clamp(1.0, MAX_PX) as u32];
+                    let [width, height] = [l.w, l.h].map(|side| (side * sc).round().max(1.0).min(MAX_PX));
+                    let px = [width, height].map(|side| u32::try_from(crate::app::whole(side)).unwrap_or(1));
                     let inside = pointer.x >= l.x && pointer.x < l.x + l.w && pointer.y >= l.y && pointer.y < l.y + l.h;
                     let over = inside && hovered.iter().any(|h| *h == pic_id || *h == e);
                     if s.pointer && visible && (over != s.over || (over && moved)) {
@@ -816,8 +823,8 @@ impl App {
                     } else {
                         [-1.0, -1.0, 0.0, 0.0]
                     };
-                    let mut data = Vec::with_capacity(8 + 4 * s.slots.len().max(1));
-                    data.extend_from_slice(&[px[0] as f32, px[1] as f32, sc, s.time]);
+                    let mut data = Vec::with_capacity(8 + 4 * s.slots.len().clamp(1, MAX_UNIFORMS));
+                    data.extend_from_slice(&[width, height, sc, s.time]);
                     data.extend_from_slice(&at);
                     for slot in &s.slots {
                         data.extend_from_slice(slot);

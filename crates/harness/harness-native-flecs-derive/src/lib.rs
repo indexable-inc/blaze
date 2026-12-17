@@ -62,12 +62,12 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
                     .named
                     .iter()
                     .map(|f| {
-                        let id = f.ident.as_ref().expect("named field");
+                        let id = f.ident.as_ref().ok_or_else(|| syn::Error::new_spanned(f, "missing field name"))?;
                         let ty = &f.ty;
                         let n = id.to_string();
-                        quote!(#p::Field { name: #p::raw_name(#n), offset: ::core::mem::offset_of!(#name, #id), ty: <#ty as #p::Layout>::RECIPE })
+                        Ok(quote!(#p::Field { name: #p::raw_name(#n), offset: ::core::mem::offset_of!(#name, #id), ty: <#ty as #p::Layout>::RECIPE }))
                     })
-                    .collect(),
+                    .collect::<syn::Result<_>>()?,
                 Fields::Unnamed(f) => f
                     .unnamed
                     .iter()
@@ -93,6 +93,9 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
                 )?;
                 for item in repr {
                     if let Some(id) = item.path().get_ident() {
+                        if matches!(id.to_string().as_str(), "u128" | "i128") {
+                            return Err(syn::Error::new_spanned(id, "reflected enum tags must fit in 64 bits"));
+                        }
                         if matches!(id.to_string().as_str(), "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" | "usize" | "isize") {
                             width = quote!(::core::mem::size_of::<::core::primitive::#id>());
                         }
@@ -104,6 +107,8 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
                     return ::core::option::Option::None;
                 }
             });
+            // Enum constants store the discriminant's bits in a signed 64-bit slot.
+            // The repr check above excludes wider tags, including in generated goldens.
             let consts = e.variants.iter().map(|v| {
                 let vi = &v.ident;
                 let n = vi.to_string();
@@ -143,14 +148,16 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
                         arms.push(quote!(#name::#vi => (#i, ::core::ptr::null())));
                     }
                     Fields::Unnamed(f) if f.unnamed.len() == 1 => {
-                        let ty = &f.unnamed[0].ty;
+                        let field = f.unnamed.first().ok_or_else(|| syn::Error::new_spanned(v, "missing variant payload"))?;
+                        let ty = &field.ty;
                         proof.push(quote!(#p::layout_proof::<#ty>()?;));
                         described.push(quote!(#p::Variant { name: #n, data: ::core::option::Option::Some(<#ty as #p::Layout>::RECIPE) }));
                         arms.push(quote!(#name::#vi(x) => (#i, ::core::ptr::from_ref(x).cast())));
                     }
                     Fields::Named(f) if f.named.len() == 1 => {
-                        let field = f.named[0].ident.as_ref().expect("named field");
-                        let ty = &f.named[0].ty;
+                        let payload = f.named.first().ok_or_else(|| syn::Error::new_spanned(v, "missing variant payload"))?;
+                        let field = payload.ident.as_ref().ok_or_else(|| syn::Error::new_spanned(payload, "missing field name"))?;
+                        let ty = &payload.ty;
                         proof.push(quote!(#p::layout_proof::<#ty>()?;));
                         described.push(quote!(#p::Variant { name: #n, data: ::core::option::Option::Some(<#ty as #p::Layout>::RECIPE) }));
                         arms.push(quote!(#name::#vi { #field } => (#i, ::core::ptr::from_ref(#field).cast())));

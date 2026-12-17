@@ -9,6 +9,7 @@
 //!
 //! A sans-IO core over RaTeX: [`Formulas`] is the memory of what was typeset, owned by whoever sets words (the painter,
 //! the chat) and handed in; nothing is kept per thread.
+use crate::numeric::to_f32;
 use blaze_hash::{Fnv1a64, HashMap};
 use blaze_own::{Alloc, Rc, String, Vec};
 use blaze_text::{Put, Show, Shown, Writes};
@@ -120,10 +121,11 @@ impl<'a> Formulas<'a> {
     /// The source did not parse, or was empty, or came out too large to draw ([`MathError`]).
     pub fn typeset(&mut self, tex: &str, display: bool) -> Formula<'a> {
         let tex = tex.trim();
-        let style = usize::from(display);
-        self.now += 1;
+        let [text, big] = &mut self.styles;
+        let style = if display { big } else { text };
+        self.now = self.now.saturating_add(1);
         let now = self.now;
-        if let Some((done, used)) = self.styles[style].get_mut(tex) {
+        if let Some((done, used)) = style.get_mut(tex) {
             *used = now;
             return done.clone();
         }
@@ -134,17 +136,22 @@ impl<'a> Formulas<'a> {
             let mut oldest: Option<(u64, usize, &str)> = None;
             for (s, set) in self.styles.iter().enumerate() {
                 for (k, (_, used)) in set.iter() {
-                    if oldest.map_or(true, |(u, _, _)| *used < u) {
-                        oldest = Some((*used, s, k.as_str()));
+                    let candidate = (*used, s, k.as_str());
+                    if oldest.map_or(true, |prior| candidate < prior) {
+                        oldest = Some(candidate);
                     }
                 }
             }
             if let Some((_, s, k)) = oldest {
                 let k = String::from_str_in(k, alloc);
-                self.styles[s].remove(k.as_str());
+                if let Some(set) = self.styles.get_mut(s) {
+                    set.remove(k.as_str());
+                }
             }
         }
-        self.styles[style].insert(String::from_str_in(tex, alloc), (done.clone(), now));
+        let [text, big] = &mut self.styles;
+        let style = if display { big } else { text };
+        style.insert(String::from_str_in(tex, alloc), (done.clone(), now));
         done
     }
 }
@@ -177,23 +184,26 @@ fn build<'a>(tex: &str, display: bool, alloc: Alloc<'a>) -> Result<Typeset<'a>, 
                 let id = Katex::parse(font)
                     .filter(|f| !matches!(f, Katex::CjkRegular | Katex::CjkFallback | Katex::EmojiFallback))
                     .unwrap_or(Katex::MainRegular);
-                Item::Glyph { font: id, ch: katex_ttf_glyph_char(id, *char_code), at: [*x as f32, *y as f32], em: *scale as f32, ink: ink(*color) }
+                Item::Glyph { font: id, ch: katex_ttf_glyph_char(id, *char_code), at: [to_f32(*x), to_f32(*y)], em: to_f32(*scale), ink: ink(*color) }
             }
             DisplayItem::Line { x, y, width, thickness, color, .. } => {
-                Item::Rule { rect: [*x as f32, (*y - *thickness * 0.5) as f32, *width as f32, *thickness as f32], ink: ink(*color) }
+                Item::Rule { rect: [to_f32(*x), to_f32(*y - *thickness * 0.5), to_f32(*width), to_f32(*thickness)], ink: ink(*color) }
             }
             DisplayItem::Rect { x, y, width, height, color } => {
-                Item::Rule { rect: [*x as f32, *y as f32, *width as f32, *height as f32], ink: ink(*color) }
+                Item::Rule { rect: [to_f32(*x), to_f32(*y), to_f32(*width), to_f32(*height)], ink: ink(*color) }
             }
             DisplayItem::Path { x, y, commands, fill, color } => {
+                if commands.len() > MAX_ITEMS {
+                    return Err(MathError::TooMany { items: commands.len() });
+                }
                 let mut segs = Vec::with_capacity_in(commands.len(), alloc);
                 segs.extend(commands.iter().map(seg));
                 let key = shape_key(&segs);
-                Item::Path { at: [*x as f32, *y as f32], segs, fill: *fill, ink: ink(*color), key }
+                Item::Path { at: [to_f32(*x), to_f32(*y)], segs, fill: *fill, ink: ink(*color), key }
             }
         });
     }
-    let set = Typeset { width: list.width as f32, height: list.height as f32, depth: list.depth as f32, items };
+    let set = Typeset { width: to_f32(list.width), height: to_f32(list.height), depth: to_f32(list.depth), items };
     if !(set.width.is_finite() && set.height.is_finite() && set.depth.is_finite()) || set.width <= 0.0 {
         return Err(MathError::NothingToDraw);
     }
@@ -204,7 +214,7 @@ fn build<'a>(tex: &str, display: bool, alloc: Alloc<'a>) -> Result<Typeset<'a>, 
 /// (the painter caches a drawn outline by it).
 #[must_use]
 pub fn shape_key(segs: &[PathSeg]) -> u64 {
-    let pts = |h: Fnv1a64, ps: &[[f32; 2]]| ps.iter().fold(h, |h, p| h.u32_le(p[0].to_bits()).u32_le(p[1].to_bits()));
+    let pts = |h: Fnv1a64, ps: &[[f32; 2]]| ps.iter().fold(h, |h, &[x, y]| h.u32_le(x.to_bits()).u32_le(y.to_bits()));
     segs.iter()
         .fold(Fnv1a64::new(), |h, s| match *s {
             PathSeg::Move(p) => pts(h.byte(0), &[p]),
@@ -218,11 +228,11 @@ pub fn shape_key(segs: &[PathSeg]) -> u64 {
 
 fn seg(c: &PathCommand) -> PathSeg {
     match *c {
-        PathCommand::MoveTo { x, y } => PathSeg::Move([x as f32, y as f32]),
-        PathCommand::LineTo { x, y } => PathSeg::Line([x as f32, y as f32]),
-        PathCommand::QuadTo { x1, y1, x, y } => PathSeg::Quad([x1 as f32, y1 as f32], [x as f32, y as f32]),
+        PathCommand::MoveTo { x, y } => PathSeg::Move([to_f32(x), to_f32(y)]),
+        PathCommand::LineTo { x, y } => PathSeg::Line([to_f32(x), to_f32(y)]),
+        PathCommand::QuadTo { x1, y1, x, y } => PathSeg::Quad([to_f32(x1), to_f32(y1)], [to_f32(x), to_f32(y)]),
         PathCommand::CubicTo { x1, y1, x2, y2, x, y } => {
-            PathSeg::Cubic([x1 as f32, y1 as f32], [x2 as f32, y2 as f32], [x as f32, y as f32])
+            PathSeg::Cubic([to_f32(x1), to_f32(y1)], [to_f32(x2), to_f32(y2)], [to_f32(x), to_f32(y)])
         }
         PathCommand::Close => PathSeg::Close,
     }

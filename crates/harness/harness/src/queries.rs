@@ -16,30 +16,30 @@ pub struct Filtered<'a> {
 /// where the app asked. blaze-vt answers each query itself (configured in harness-vt to give the replies the daemon
 /// always gave); anything it would answer that is not stripped here is left to the attached client, as before.
 pub fn filter<'a>(chunk: &[u8], term: &mut harness_vt::Term, alloc: Alloc<'a>) -> Result<Filtered<'a>, AllocFailure> {
-    let mut out = Vec::try_with_capacity_in(chunk.len(), alloc)?;
+    let mut out = Vec::try_with_capacity_in(chunk.len().min(64 * 1024), alloc)?;
     let mut replies = Vec::new_in(alloc);
     let mut start = 0;
     let mut i = 0;
-    while i < chunk.len() {
-        if chunk[i] == 0x1b {
-            if let Some(len) = query_len(&chunk[i..]) {
-                let seg = &chunk[start..i];
+    while let Some(&byte) = chunk.get(i) {
+        if byte == 0x1b {
+            let rest = chunk.get(i..).unwrap_or_default();
+            if let Some(q) = query_len(rest).and_then(|len| rest.get(..len)) {
+                let seg = chunk.get(start..i).unwrap_or_default();
                 term.feed(seg);
                 out.try_extend_from_slice(seg)?;
-                let q = &chunk[i..i + len];
                 let r = term.query(q);
                 // No kitty keyboard protocol: clients send legacy keys, so apps must fall back (after the DA1 reply).
                 if q != b"\x1b[?u" {
                     replies.try_extend_from_slice(&r)?;
                 }
-                i += len;
+                i += q.len();
                 start = i;
                 continue;
             }
         }
         i += 1;
     }
-    let seg = &chunk[start..];
+    let seg = chunk.get(start..).unwrap_or_default();
     term.feed(seg);
     out.try_extend_from_slice(seg)?;
     Ok(Filtered { out, replies })
@@ -61,10 +61,10 @@ fn query_len(s: &[u8]) -> Option<usize> {
     if let Some(mut rest) = s.strip_prefix(b"\x1b]4;") {
         loop {
             let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
-            if digits == 0 || !rest[digits..].starts_with(b";?") {
-                break;
+            if digits == 0 {
+                return None;
             }
-            rest = &rest[digits + 2..];
+            rest = rest.get(digits..)?.strip_prefix(b";?")?;
             if let Some(after) = rest.strip_prefix(b";") {
                 rest = after;
                 continue;
@@ -80,9 +80,9 @@ fn query_len(s: &[u8]) -> Option<usize> {
         }
     }
     // DECRQM: ESC [ ? <digits> $ p
-    if s.starts_with(b"\x1b[?") {
-        let digits = s[3..].iter().take_while(|b| b.is_ascii_digit()).count();
-        if digits > 0 && s[3 + digits..].starts_with(b"$p") {
+    if let Some(rest) = s.strip_prefix(b"\x1b[?") {
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && rest.get(digits..)?.starts_with(b"$p") {
             return Some(3 + digits + 2);
         }
     }

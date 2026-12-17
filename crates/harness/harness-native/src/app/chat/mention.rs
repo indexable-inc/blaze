@@ -121,11 +121,7 @@ fn from_git(z: &str) -> Vec<Place> {
     let mut dirs: BTreeSet<&str> = BTreeSet::new();
     let mut places: Vec<Place> = Vec::new(); // alloc: one directory's index, kept FRESH
     for f in z.split('\0').filter(|f| !f.is_empty()).take(INDEX_MAX) {
-        let mut at = 0;
-        while let Some(i) = f[at..].find('/') {
-            dirs.insert(&f[..at + i + 1]);
-            at += i + 1;
-        }
+        dirs.extend(f.match_indices('/').filter_map(|(i, _)| f.get(..=i)));
         places.push(Place { path: f.to_owned(), dir: false });
     }
     places.extend(dirs.into_iter().map(|d| Place { path: d.to_owned(), dir: true }));
@@ -164,12 +160,12 @@ pub(super) fn token(d: &Draft) -> Option<(usize, &str)> {
     if d.caret != d.anchor || d.marked.is_some() {
         return None;
     }
-    if !d.text[d.caret..].chars().next().map_or(true, char::is_whitespace) {
+    if !d.text.get(d.caret..)?.chars().next().map_or(true, char::is_whitespace) {
         return None;
     }
-    let before = &d.text[..d.caret];
+    let before = d.text.get(..d.caret)?;
     let start = before.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
-    Some((start, before[start..].strip_prefix('@')?))
+    Some((start, before.get(start..)?.strip_prefix('@')?))
 }
 
 /// How well `q` names `path` (higher is better), or None: every character of `q` in order, case-insensitively. A match
@@ -177,8 +173,7 @@ pub(super) fn token(d: &Draft) -> Option<(usize, &str)> {
 /// then runs; a deeper or longer path a little less.
 fn score(q: &str, path: &str) -> Option<i64> {
     let trimmed = path.trim_end_matches('/');
-    let name_at = trimmed.rfind('/').map_or(0, |i| i + 1);
-    let name = &trimmed[name_at..];
+    let name = trimmed.rsplit('/').next()?;
     let lower = |s: &str| s.to_lowercase();
     let (ql, nl) = (lower(q), lower(name));
     let pl = lower(trimmed);
@@ -204,8 +199,8 @@ fn score(q: &str, path: &str) -> Option<i64> {
     if !path.ends_with('/') {
         s += 1;
     }
-    let depth = trimmed.matches('/').count() as i64;
-    Some(s * 16 - depth * 8 - trimmed.len() as i64)
+    let depth = i64::try_from(trimmed.matches('/').count()).ok()?;
+    s.checked_mul(16)?.checked_sub(depth.checked_mul(8)?)?.checked_sub(i64::try_from(trimmed.len()).ok()?)
 }
 
 /// `q` (lowercase) as a subsequence of `text` (lowercase): a point a character, more at a word's start and in a run.
@@ -213,11 +208,13 @@ fn search_in(q: &str, text: &str) -> Option<i64> {
     let chars: Vec<char> = text.chars().collect(); // alloc: one path, while a query is typed
     let (mut at, mut s, mut prev) = (0usize, 0i64, None::<usize>);
     for c in q.chars() {
-        let i = (at..chars.len()).find(|&i| chars[i] == c)?;
-        let start = i == 0 || matches!(chars[i - 1], '/' | '_' | '-' | '.' | ' ');
+        let i = at + chars.get(at..)?.iter().position(|&ch| ch == c)?;
+        let start = i == 0 || matches!(chars.get(i - 1).copied(), Some('/' | '_' | '-' | '.' | ' '));
         s += 1 + if start { 6 } else { 0 } + if prev == Some(i.wrapping_sub(1)) { 4 } else { 0 };
         // A gap since the last match costs a little (at most 3), so a run beats the same letters strewn about.
-        s -= prev.map_or(0, |p| (i - p - 1).min(3) as i64);
+        if let Some(p) = prev {
+            s -= i64::try_from((i - p - 1).min(3)).ok()?;
+        }
         prev = Some(i);
         at = i + 1;
     }
@@ -241,7 +238,7 @@ pub(super) fn rank(places: &[Place], q: &str) -> Vec<Place> {
 /// with the rest, folders first (dotfiles once the rest starts with `.`); `home` stands for `~`.
 fn browse(q: &str, home: &str) -> Result<Vec<Place>, String> {
     let (folder, rest) = match q.rfind('/') {
-        Some(i) => (&q[..=i], &q[i + 1..]),
+        Some(i) => q.get(..=i).zip(q.get(i + 1..)).ok_or_else(|| "Invalid folder boundary".to_owned())?,
         None => (q, ""),
     };
     let folder = if folder == "~" { "~/" } else { folder };
@@ -309,17 +306,16 @@ pub(super) fn image_size(path: &str) -> Option<(u32, u32)> {
     let mut head = Vec::new(); // alloc: a picture's header, once a preview
     std::fs::File::open(path).ok()?.take(64 << 10).read_to_end(&mut head).ok()?;
     if png {
-        let be = |i: usize| head.get(i..i + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+        let be = |i: usize| head.get(i..i + 4)?.try_into().ok().map(u32::from_be_bytes);
         return (head.starts_with(b"\x89PNG")).then(|| Some((be(16)?, be(20)?))).flatten();
     }
     // A JPEG's size is in its first start-of-frame segment (SOF0..SOF15 less DHT, JPG and DAC).
     let mut i = 2;
-    while i + 9 < head.len() && head[i] == 0xFF {
-        let marker = head[i + 1];
-        let len = usize::from(u16::from_be_bytes([head[i + 2], head[i + 3]]));
+    while let Some(&[0xFF, marker, hi, lo, _, h0, h1, w0, w1, _, ..]) = head.get(i..) {
+        let len = usize::from(u16::from_be_bytes([hi, lo]));
         if (0xC0..=0xCF).contains(&marker) && ![0xC4, 0xC8, 0xCC].contains(&marker) {
-            let h = u32::from(u16::from_be_bytes([head[i + 5], head[i + 6]]));
-            let w = u32::from(u16::from_be_bytes([head[i + 7], head[i + 8]]));
+            let h = u32::from(u16::from_be_bytes([h0, h1]));
+            let w = u32::from(u16::from_be_bytes([w0, w1]));
             return Some((w, h));
         }
         i += 2 + len;
@@ -336,7 +332,7 @@ fn read_preview(path: &str, lines: usize, cols: usize, entries: usize) -> Previe
     match super::peek::peek_place(path, lines, entries) {
         super::peek::Peeked::Text(t) => {
             // Each line with its tabs as four spaces, cut to `cols` characters.
-            let mut cut = CapString::with_capacity(t.len());
+            let mut cut = CapString::with_capacity(t.len().min(16 << 10));
             for (i, l) in t.lines().enumerate() {
                 if i > 0 {
                     cut.push('\n');
@@ -348,7 +344,7 @@ fn read_preview(path: &str, lines: usize, cols: usize, entries: usize) -> Previe
             t.drop_with(alloc);
             Preview::Peeked(super::peek::Peeked::Text(cut))
         }
-        other => Preview::Peeked(other),
+        other @ (super::peek::Peeked::Folder { .. } | super::peek::Peeked::Note(_)) => Preview::Peeked(other),
     }
 }
 
@@ -443,10 +439,9 @@ impl App {
                 vmenu::light(v.entity(), hot == Some(i));
                 v.action(&format!("chat:mention:{sid}:{i}"));
                 let trimmed = p.path.trim_end_matches('/');
-                let (folder, name) = match trimmed.rfind('/') {
-                    Some(k) => (&p.path[..=k], &p.path[k + 1..]),
-                    None => ("", p.path.as_str()),
-                };
+                let (folder, name) = trimmed.rfind('/')
+                    .and_then(|k| p.path.get(..=k).zip(p.path.get(k + 1..)))
+                    .unwrap_or(("", p.path.as_str()));
                 if let Some(icon) = v.part("lead").and_then(|l| l.part("icon")) {
                     icon.drawing(files::drawing(files::kind_at(trimmed, p.dir)));
                 }
@@ -486,9 +481,12 @@ impl App {
         let preview = match (p, real.as_deref()) {
             (Some(p), Some(real)) => {
                 // As many as fit under the path: more would push the box's words up over it.
-                let fit = |h: f32| (look.image_h / h.max(1.0)).floor().max(1.0) as usize;
-                let (lines, cols, entries) = (fit(look.line), look.cols as usize, fit(look.entry));
-                let cache = m.previews.get_or_insert_with(|| LinearGuard::new((HashMap::new(), self.alloc), drop_previews as fn(PreviewCache)));
+                let fit = |h: f32| usize::try_from(crate::app::whole((look.image_h / h.max(1.0)).max(1.0))).unwrap_or(usize::MAX);
+                let (lines, cols, entries) = (fit(look.line), usize::try_from(look.cols).unwrap_or(usize::MAX), fit(look.entry));
+                let cache = m.previews.get_or_insert_with(|| {
+                    let release: fn(PreviewCache) = drop_previews;
+                    LinearGuard::new((HashMap::new(), self.alloc), release)
+                });
                 let alloc = cache.1;
                 Some(&*cache.0.entry(p.path.clone()).or_insert_with(|| {
                     with alloc = alloc { read_preview(real, lines, cols, entries) }
@@ -517,8 +515,9 @@ impl App {
             }
             Some(Preview::Image { path, w: iw, h: ih }) => {
                 // Drawn whole in the box, as large as fits.
-                let k = (box_w / *iw as f32).min(box_h / *ih as f32).min(1.0);
-                let (dw, dh) = ((*iw as f32 * k).round(), (*ih as f32 * k).round());
+                let (iw, ih) = (crate::app::scalar(f64::from(*iw)), crate::app::scalar(f64::from(*ih)));
+                let k = (box_w / iw).min(box_h / ih).min(1.0);
+                let (dw, dh) = ((iw * k).round(), (ih * k).round());
                 let size = Size {
                     w: Sizing { kind: SizeKind::Fixed, value: dw, min: 0.0, max: 0.0 },
                     h: Sizing { kind: SizeKind::Fixed, value: dh, min: 0.0, max: 0.0 },

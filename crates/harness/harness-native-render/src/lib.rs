@@ -7,6 +7,7 @@
 //!
 //! Apple only (Metal): off Apple targets the crate is empty, so blaze's workspace check and tests on Linux pass over it.
 #![cfg(target_vendor = "apple")]
+use harness_native_blaze::numeric;
 pub mod arrive;
 pub mod atlas;
 pub mod block;

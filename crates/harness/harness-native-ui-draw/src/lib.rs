@@ -40,7 +40,9 @@ pub fn install(world: WorldRef<'_>) {
         let Some(frame) = it.world().try_get::<&Paint>(|p| p.frame) else { return };
         let level = e.try_cloned::<&Layer>().map_or_else(Default::default, |l| l.level);
         let z = e.try_cloned::<&Z>().map_or(0.0, |z| z.z);
-        let stack = Stack { frame, level, z, root: *e.id() as u32, window: 0 };
+        // Only the entity index participates in root order, excluding the generation.
+        let [a, b, c, d, ..] = e.id().to_le_bytes();
+        let stack = Stack { frame, level, z, root: u32::from_le_bytes([a, b, c, d]), window: 0 };
         walk(e, 1.0, Affine::ID, (None, [0.0; 2]), 0, stack, &mut 0);
     });
 }
@@ -206,7 +208,7 @@ fn walk(
         if e.try_cloned::<&Painted>() != Some(next) {
             e.set(next);
         }
-        *seq += 1;
+        *seq = seq.saturating_add(1);
     }
     // A clipping node cuts its children (not itself) to its rectangle, inside any clip it is already in.
     let inner = if e.has(Clip::id()) { Some(seen.within(clip)) } else { clip };

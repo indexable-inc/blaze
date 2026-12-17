@@ -117,16 +117,17 @@ pub fn head(t: u8, len: usize) -> [u8; HEAD] {
 /// # Errors
 /// A type this schema does not have (naming the JSON protocol's), or a length past the limit.
 pub fn check(h: &[u8; HEAD]) -> Result<(u8, usize), FrameError> {
-    let len = u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize;
-    match h[0] {
+    let [t, a, b, c, d] = *h;
+    match t {
         T_DATA | T_CBOR | T_EVENT => {}
         t @ (1 | 3 | 4) => return Err(FrameError::JsonProtocol { t }),
         t => return Err(FrameError::UnknownType { t }),
     }
+    let len = usize::try_from(u32::from_be_bytes([a, b, c, d])).map_err(|_| FrameError::TooLong { len: usize::MAX })?;
     if len > MAX_FRAME {
         return Err(FrameError::TooLong { len });
     }
-    Ok((h[0], len))
+    Ok((t, len))
 }
 
 /// The first whole frame in `buf`: its type, its payload, and how many bytes it took; `Ok(None)` while `buf` holds only

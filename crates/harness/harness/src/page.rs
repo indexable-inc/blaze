@@ -34,28 +34,27 @@ pub type PageMeta = harness_proto::peek::PageMeta<H>;
 /// meta description; the image made absolute against `url`. In `a`.
 #[must_use]
 pub fn meta(url: &str, html: &str, a: H) -> PageMeta {
-    let head = &html[..html.find("</head>").unwrap_or(html.len()).min(html.len())];
+    let head = html.split_once("</head>").map_or(html, |(head, _)| head);
     let mut props: BTreeMap<String, String> = BTreeMap::new();
     let mut rest = head;
-    while let Some(i) = rest.find("<meta") {
-        let tag_end = rest[i..].find('>').map_or(rest.len(), |e| i + e);
-        let tag = &rest[i..tag_end];
+    while let Some((_, tail)) = rest.split_once("<meta") {
+        let (tag, next) = tail.split_once('>').unwrap_or((tail, ""));
+        rest = next;
+        if !tag.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
+            continue;
+        }
         let key = attr(tag, "property").or_else(|| attr(tag, "name")).map(|k| k.to_ascii_lowercase());
         if let (Some(k), Some(v)) = (key, attr(tag, "content")) {
             props.entry(k).or_insert_with(|| entities(&v));
-        }
-        rest = &rest[tag_end.min(rest.len())..];
-        if rest.is_empty() {
-            break;
         }
     }
     let first = |keys: &[&str]| keys.iter().find_map(|k| props.get(*k).filter(|v| !v.trim().is_empty())).map(|v| v.trim().to_owned());
     let title = first(&["og:title", "twitter:title"]).or_else(|| {
         let lower = head.to_ascii_lowercase();
         let s = lower.find("<title")?;
-        let open = s + lower[s..].find('>')? + 1;
-        let close = open + lower[open..].find("</title")?;
-        Some(entities(head[open..close].trim()))
+        let open = s + lower.get(s..)?.find('>')? + 1;
+        let close = open + lower.get(open..)?.find("</title")?;
+        Some(entities(head.get(open..close)?.trim()))
     });
     let description = first(&["og:description", "twitter:description", "description"]).unwrap_or_default();
     let image = first(&["og:image", "og:image:url", "twitter:image"]).and_then(|i| absolute(url, &i)).unwrap_or_default();
@@ -75,13 +74,13 @@ pub fn meta(url: &str, html: &str, a: H) -> PageMeta {
 /// then the site's `/favicon.ico`. SVG and mask icons are left out: the app draws PNG and JPEG.
 #[must_use]
 pub fn icons(url: &str, html: &str) -> Vec<String> {
-    let head = &html[..html.find("</head>").unwrap_or(html.len())];
+    let head = html.split_once("</head>").map_or(html, |(head, _)| head);
     let lower = head.to_ascii_lowercase();
     let mut found: Vec<(u8, i64, usize, String)> = Vec::new();
     let mut from = 0;
-    while let Some(i) = lower[from..].find("<link").map(|i| from + i) {
-        let end = lower[i..].find('>').map_or(lower.len(), |e| i + e);
-        let tag = &head[i..end];
+    while let Some(i) = lower.get(from..).and_then(|s| s.find("<link")).map(|i| from + i) {
+        let end = lower.get(i..).and_then(|s| s.find('>')).map_or(lower.len(), |e| i + e);
+        let Some(tag) = head.get(i..end) else { break };
         from = end;
         let (Some(rel), Some(href)) = (attr(tag, "rel"), attr(tag, "href")) else { continue };
         let rel = rel.to_ascii_lowercase();
@@ -107,7 +106,7 @@ pub fn icons(url: &str, html: &str) -> Vec<String> {
             .max()
             .unwrap_or(0);
         if let Some(abs) = absolute(url, &entities(&href)) {
-            found.push((rank, -size, found.len(), abs));
+            found.push((rank, size.saturating_neg(), found.len(), abs));
         }
     }
     found.sort();
@@ -130,8 +129,8 @@ pub fn icons(url: &str, html: &str) -> Vec<String> {
 /// not an ICO or holds only bitmaps.
 #[must_use]
 pub fn ico_png(bytes: &[u8]) -> Option<&[u8]> {
-    let le16 = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
-    let le32 = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let le16 = |at: usize| Some(usize::from(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?)));
+    let le32 = |at: usize| usize::try_from(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?)).ok();
     if le16(0)? != 0 || le16(2)? != 1 {
         return None;
     }
@@ -156,20 +155,20 @@ pub fn ico_png(bytes: &[u8]) -> Option<&[u8]> {
 fn attr(tag: &str, name: &str) -> Option<String> {
     let lower = tag.to_ascii_lowercase();
     let mut from = 0;
-    while let Some(i) = lower[from..].find(name).map(|i| from + i) {
+    while let Some(i) = lower.get(from..)?.find(name).map(|i| from + i) {
         from = i + name.len();
-        let before_ok = i == 0 || lower.as_bytes()[i - 1].is_ascii_whitespace();
-        let after = lower[from..].trim_start();
+        let before_ok = i == 0 || lower.as_bytes().get(i - 1)?.is_ascii_whitespace();
+        let after = lower.get(from..)?.trim_start();
         if !before_ok || !after.starts_with('=') {
             continue;
         }
         let at = tag.len() - after.len() + 1;
-        let v = tag[at..].trim_start();
+        let v = tag.get(at..)?.trim_start();
         let q = v.chars().next()?;
         if q != '"' && q != '\'' {
             return Some(v.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or_default().to_owned());
         }
-        return v[1..].find(q).map(|e| v[1..1 + e].to_owned());
+        return v.strip_prefix(q)?.split_once(q).map(|(value, _)| value.to_owned());
     }
     None
 }
@@ -189,7 +188,7 @@ fn cut(s: &str, max: usize) -> String {
     while !s.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}…", &s[..end])
+    format!("{}…", s.get(..end).unwrap_or_default())
 }
 
 /// `url`'s host.
@@ -368,6 +367,7 @@ mod tests {
     #[test]
     fn reads_the_card() {
         let html = r#"<html><head><title>Fallback &amp; more</title>
+            <metaproperty="og:title" content="not a meta tag">
             <meta property="og:title" content="Builds &amp; caches">
             <meta name='description' content='Plain description'>
             <meta content="blaze" property="og:site_name" />

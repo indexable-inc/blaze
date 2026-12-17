@@ -97,6 +97,7 @@ async fn main() -> Result<()> {
     let a: H = blaze_own::Heap::process().shared();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
+    let tail = |i: usize| args.get(i..).unwrap_or_default();
     match args.first().map(String::as_str) {
         None => open_app(None),
         Some(kind @ ("claude" | "codex" | "cursor" | "shell")) => {
@@ -106,7 +107,7 @@ async fn main() -> Result<()> {
                 .await?
                 .req(Request::Spawn {
                     kind: proto::text(kind, a),
-                    args: proto::texts(&args[1..], a),
+                    args: proto::texts(tail(1), a),
                     parent: None,
                     cwd: Some(proto::text(&cwd, a)),
                     prompt: None,
@@ -122,7 +123,7 @@ async fn main() -> Result<()> {
             open_app(Some(id))
         }
         Some("tui") => match args.get(1).map(String::as_str) {
-            Some(kind @ ("claude" | "codex" | "cursor" | "shell")) => client::run(Some((kind.to_string(), args[2..].to_vec())), a).await,
+            Some(kind @ ("claude" | "codex" | "cursor" | "shell")) => client::run(Some((kind.to_string(), tail(2).to_vec())), a).await,
             Some(_) | None => client::run(None, a).await,
         },
         Some("daemon") => daemon::run(blaze_own::Heap::process()).await,
@@ -136,14 +137,14 @@ async fn main() -> Result<()> {
         }
         Some("send") => {
             let id: u64 = arg(1).parse()?;
-            let text = proto::text(&args[2..].join(" "), a);
+            let text = proto::text(&tail(2).join(" "), a);
             client::Ctl::connect(a).await?.req(Request::Send { id, text, raw: false, submit: None, images: proto::List::new_in(a) }).await?;
             Ok(())
         }
         Some("set-model") => {
             let id: u64 = arg(1).parse().map_err(|e| err!("harness set-model: {:?} is not a session id: {e}", arg(1)))?;
             let (mut model, mut effort): (Option<&str>, Option<&str>) = (None, None);
-            let mut rest = args[2..].iter();
+            let mut rest = args.iter().skip(2);
             while let Some(flag) = rest.next() {
                 let slot = match flag.as_str() {
                     "--model" => &mut model,
@@ -158,7 +159,7 @@ async fn main() -> Result<()> {
         }
         Some("rename") => {
             let id: u64 = arg(1).parse().map_err(|e| err!("harness rename: {:?} is not a session id: {e}", arg(1)))?;
-            let title = proto::text(&args[2..].join(" "), a);
+            let title = proto::text(&tail(2).join(" "), a);
             client::Ctl::connect(a).await?.req(Request::Rename { id, title }).await?;
             Ok(())
         }
@@ -182,7 +183,7 @@ async fn main() -> Result<()> {
             if args.len() < 2 {
                 bail!("usage: harness run '<cmd>'");
             }
-            std::process::exit(run_cmd(args[1..].join(" "), a).await?)
+            std::process::exit(run_cmd(tail(1).join(" "), a).await?)
         }
         Some("runs") => {
             let limit: usize = args.get(1).map(|a| a.parse()).transpose()?.unwrap_or(20);
@@ -317,7 +318,7 @@ async fn run_cmd(cmd: String, a: H) -> Result<i32> {
     let m = client::Ctl::connect(a).await?.record(Request::Runs(RunReq::RunStatus { id: proto::text(&id, a) })).await?;
     let jm = J::of(&m);
     let code = match (jm.k("exit_code").i64(), jm.k("signal").str()) {
-        (Some(c), _) => c as i32,
+        (Some(c), Some(_) | None) => i32::try_from(c).map_err(|e| err!("{id}: invalid exit code {c}: {e}"))?,
         (None, Some(_)) => 128 + 15,
         (None, None) => 1,
     };

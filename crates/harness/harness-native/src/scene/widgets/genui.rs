@@ -2,6 +2,7 @@
 
 use crate::app::chat::GenFeel;
 use crate::look::{ShowAfter, Sweep};
+use crate::scene::tokens::{tok, tok_i32, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::{Action, Cursor, Hoverable, Pointer, Pressable, Tooltip};
 use harness_native_ui_layout_api::{
@@ -12,20 +13,6 @@ use harness_native_ui_look_api::{Edge, Fill, HoverLook, Inks, Lift, PressLook, S
 use harness_native_ui_motion_api::{Animate, FromEdge, Motion, Pose, Transition, TransitionKind};
 use harness_native_ui_node_api::{Clip, Layer, Level, Placed, Windowed};
 use harness_native_ui_text_api::{Icon, Surface, Text, TextEdit, TextRange, Vector};
-
-fn tok(w: WorldRef<'_>, name: &str) -> f32 {
-    w.try_var::<f32>(name)
-        .or_else(|| w.try_var::<f64>(name).map(|v| v as f32))
-        .or_else(|| w.try_var::<i32>(name).map(|v| v as f32))
-        .unwrap_or_else(|| panic!("missing numeric token {name}"))
-}
-
-fn tok_i32(w: WorldRef<'_>, name: &str) -> i32 {
-    w.try_var::<i32>(name)
-        .or_else(|| w.try_var::<f32>(name).map(|v| v as i32))
-        .or_else(|| w.try_var::<f64>(name).map(|v| v as i32))
-        .unwrap_or_else(|| panic!("missing integer token {name}"))
-}
 
 fn edge_of(f: Fill) -> Edge {
     Edge { dark: f.dark, light: f.light }
@@ -52,21 +39,21 @@ pub fn build(w: WorldRef<'_>) {
 }
 
 fn build_core_and_charts(w: WorldRef<'_>) {
-    let tone_ink = w.var::<Fill>("tone_ink");
-    let tone_ink_muted = w.var::<Fill>("tone_ink_muted");
-    let tone_ink_faint = w.var::<Fill>("tone_ink_faint");
-    let tone_error = w.var::<Fill>("tone_error");
-    let tone_accent = w.var::<Fill>("tone_accent");
-    let tone_success = w.var::<Fill>("tone_success");
-    let tone_warning = w.var::<Fill>("tone_warning");
-    let tone_wash = w.var::<Fill>("tone_wash");
-    let tone_success_wash = w.var::<Fill>("tone_success_wash");
-    let tone_warning_wash = w.var::<Fill>("tone_warning_wash");
-    let tone_error_wash = w.var::<Fill>("tone_error_wash");
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_raised = w.var::<Fill>("tone_raised");
-    let tone_card = w.var::<Fill>("tone_card");
-    let tone_line_strong = w.var::<Fill>("tone_line_strong");
+    let tone_ink = tone(w, "tone_ink");
+    let tone_ink_muted = tone(w, "tone_ink_muted");
+    let tone_ink_faint = tone(w, "tone_ink_faint");
+    let tone_error = tone(w, "tone_error");
+    let tone_accent = tone(w, "tone_accent");
+    let tone_success = tone(w, "tone_success");
+    let tone_warning = tone(w, "tone_warning");
+    let tone_wash = tone(w, "tone_wash");
+    let tone_success_wash = tone(w, "tone_success_wash");
+    let tone_warning_wash = tone(w, "tone_warning_wash");
+    let tone_error_wash = tone(w, "tone_error_wash");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_raised = tone(w, "tone_raised");
+    let tone_card = tone(w, "tone_card");
+    let tone_line_strong = tone(w, "tone_line_strong");
 
     let chat_block_half = tok(w, "chat_block_half");
     let gen_gap = tok(w, "gen_gap");
@@ -130,7 +117,7 @@ fn build_core_and_charts(w: WorldRef<'_>) {
         ("series7", "tone_series7"),
         ("series8", "tone_series8"),
     ] {
-        gen_tone.child(name).set(w.var::<Fill>(var));
+        gen_tone.child(name).set(tone(w, var));
     }
 
     w.prefab("hn::GenColumn")
@@ -394,27 +381,27 @@ fn build_core_and_charts(w: WorldRef<'_>) {
 }
 
 fn build_controls(w: WorldRef<'_>) {
-    let tone_card = w.var::<Fill>("tone_card");
-    let tone_raised = w.var::<Fill>("tone_raised");
-    let tone_well = w.var::<Fill>("tone_well");
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_hover = w.var::<Fill>("tone_hover");
-    let tone_press = w.var::<Fill>("tone_press");
-    let tone_line = w.var::<Fill>("tone_line");
-    let tone_line_strong = w.var::<Fill>("tone_line_strong");
-    let tone_ink = w.var::<Fill>("tone_ink");
-    let tone_ink_strong = w.var::<Fill>("tone_ink_strong");
-    let tone_ink_muted = w.var::<Fill>("tone_ink_muted");
-    let tone_ink_faint = w.var::<Fill>("tone_ink_faint");
-    let tone_accent = w.var::<Fill>("tone_accent");
-    let tone_on_accent = w.var::<Fill>("tone_on_accent");
-    let tone_error = w.var::<Fill>("tone_error");
-    let tone_error_wash = w.var::<Fill>("tone_error_wash");
-    let tone_success = w.var::<Fill>("tone_success");
-    let tone_success_wash = w.var::<Fill>("tone_success_wash");
-    let tone_warning = w.var::<Fill>("tone_warning");
-    let tone_warning_wash = w.var::<Fill>("tone_warning_wash");
-    let tone_knob = w.var::<Fill>("tone_knob");
+    let tone_card = tone(w, "tone_card");
+    let tone_raised = tone(w, "tone_raised");
+    let tone_well = tone(w, "tone_well");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_hover = tone(w, "tone_hover");
+    let tone_press = tone(w, "tone_press");
+    let tone_line = tone(w, "tone_line");
+    let tone_line_strong = tone(w, "tone_line_strong");
+    let tone_ink = tone(w, "tone_ink");
+    let tone_ink_strong = tone(w, "tone_ink_strong");
+    let tone_ink_muted = tone(w, "tone_ink_muted");
+    let tone_ink_faint = tone(w, "tone_ink_faint");
+    let tone_accent = tone(w, "tone_accent");
+    let tone_on_accent = tone(w, "tone_on_accent");
+    let tone_error = tone(w, "tone_error");
+    let tone_error_wash = tone(w, "tone_error_wash");
+    let tone_success = tone(w, "tone_success");
+    let tone_success_wash = tone(w, "tone_success_wash");
+    let tone_warning = tone(w, "tone_warning");
+    let tone_warning_wash = tone(w, "tone_warning_wash");
+    let tone_knob = tone(w, "tone_knob");
 
     let gen_inert_fade = tok(w, "gen_inert_fade");
     let size_caption = tok(w, "size_caption");
@@ -881,17 +868,17 @@ fn build_controls(w: WorldRef<'_>) {
 }
 
 fn build_layout_and_floats(w: WorldRef<'_>) {
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_hover = w.var::<Fill>("tone_hover");
-    let tone_press = w.var::<Fill>("tone_press");
-    let tone_line = w.var::<Fill>("tone_line");
-    let tone_line_strong = w.var::<Fill>("tone_line_strong");
-    let tone_raised = w.var::<Fill>("tone_raised");
-    let tone_scrim = w.var::<Fill>("tone_scrim");
-    let tone_ink = w.var::<Fill>("tone_ink");
-    let tone_ink_muted = w.var::<Fill>("tone_ink_muted");
-    let tone_accent = w.var::<Fill>("tone_accent");
-    let tone_error = w.var::<Fill>("tone_error");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_hover = tone(w, "tone_hover");
+    let tone_press = tone(w, "tone_press");
+    let tone_line = tone(w, "tone_line");
+    let tone_line_strong = tone(w, "tone_line_strong");
+    let tone_raised = tone(w, "tone_raised");
+    let tone_scrim = tone(w, "tone_scrim");
+    let tone_ink = tone(w, "tone_ink");
+    let tone_ink_muted = tone(w, "tone_ink_muted");
+    let tone_accent = tone(w, "tone_accent");
+    let tone_error = tone(w, "tone_error");
 
     let gen_gap = tok(w, "gen_gap");
     let gen_split_hit = tok(w, "gen_split_hit");
@@ -1316,30 +1303,30 @@ fn build_layout_and_floats(w: WorldRef<'_>) {
 }
 
 fn build_media_and_misc(w: WorldRef<'_>) {
-    let tone_ground = w.var::<Fill>("tone_ground");
-    let tone_card = w.var::<Fill>("tone_card");
-    let tone_well = w.var::<Fill>("tone_well");
-    let tone_wash = w.var::<Fill>("tone_wash");
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_hover = w.var::<Fill>("tone_hover");
-    let tone_press = w.var::<Fill>("tone_press");
-    let tone_line = w.var::<Fill>("tone_line");
-    let tone_line_strong = w.var::<Fill>("tone_line_strong");
-    let tone_ink = w.var::<Fill>("tone_ink");
-    let tone_ink_strong = w.var::<Fill>("tone_ink_strong");
-    let tone_ink_muted = w.var::<Fill>("tone_ink_muted");
-    let tone_ink_faint = w.var::<Fill>("tone_ink_faint");
-    let tone_accent = w.var::<Fill>("tone_accent");
-    let tone_accent_wash = w.var::<Fill>("tone_accent_wash");
-    let tone_on_accent = w.var::<Fill>("tone_on_accent");
-    let tone_error = w.var::<Fill>("tone_error");
-    let tone_selection_focus = w.var::<Fill>("tone_selection_focus");
-    let tone_knob = w.var::<Fill>("tone_knob");
-    let tone_gen_video_bar = w.var::<Fill>("tone_gen_video_bar");
-    let tone_gen_video_ink = w.var::<Fill>("tone_gen_video_ink");
-    let tone_gen_video_ink_hover = w.var::<Fill>("tone_gen_video_ink_hover");
-    let tone_gen_video_fill = w.var::<Fill>("tone_gen_video_fill");
-    let tone_gen_video_track = w.var::<Fill>("tone_gen_video_track");
+    let tone_ground = tone(w, "tone_ground");
+    let tone_card = tone(w, "tone_card");
+    let tone_well = tone(w, "tone_well");
+    let tone_wash = tone(w, "tone_wash");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_hover = tone(w, "tone_hover");
+    let tone_press = tone(w, "tone_press");
+    let tone_line = tone(w, "tone_line");
+    let tone_line_strong = tone(w, "tone_line_strong");
+    let tone_ink = tone(w, "tone_ink");
+    let tone_ink_strong = tone(w, "tone_ink_strong");
+    let tone_ink_muted = tone(w, "tone_ink_muted");
+    let tone_ink_faint = tone(w, "tone_ink_faint");
+    let tone_accent = tone(w, "tone_accent");
+    let tone_accent_wash = tone(w, "tone_accent_wash");
+    let tone_on_accent = tone(w, "tone_on_accent");
+    let tone_error = tone(w, "tone_error");
+    let tone_selection_focus = tone(w, "tone_selection_focus");
+    let tone_knob = tone(w, "tone_knob");
+    let tone_gen_video_bar = tone(w, "tone_gen_video_bar");
+    let tone_gen_video_ink = tone(w, "tone_gen_video_ink");
+    let tone_gen_video_ink_hover = tone(w, "tone_gen_video_ink_hover");
+    let tone_gen_video_fill = tone(w, "tone_gen_video_fill");
+    let tone_gen_video_track = tone(w, "tone_gen_video_track");
 
     let gen_glide_omega = tok(w, "gen_glide_omega");
     let gen_glide_zeta = tok(w, "gen_glide_zeta");
@@ -1859,7 +1846,7 @@ fn build_media_and_misc(w: WorldRef<'_>) {
         ("w10", "tone_gen_wheel_10"),
         ("w11", "tone_gen_wheel_11"),
     ] {
-        wheel.child(name).set(w.var::<Fill>(var));
+        wheel.child(name).set(tone(w, var));
     }
 
     w.prefab("hn::GenDropZone")
@@ -1972,15 +1959,15 @@ fn build_media_and_misc(w: WorldRef<'_>) {
 }
 
 fn build_questions(w: WorldRef<'_>) {
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_wash = w.var::<Fill>("tone_wash");
-    let tone_hover = w.var::<Fill>("tone_hover");
-    let tone_press = w.var::<Fill>("tone_press");
-    let tone_line = w.var::<Fill>("tone_line");
-    let tone_line_strong = w.var::<Fill>("tone_line_strong");
-    let tone_ink_strong = w.var::<Fill>("tone_ink_strong");
-    let tone_ink_muted = w.var::<Fill>("tone_ink_muted");
-    let tone_ink_faint = w.var::<Fill>("tone_ink_faint");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_wash = tone(w, "tone_wash");
+    let tone_hover = tone(w, "tone_hover");
+    let tone_press = tone(w, "tone_press");
+    let tone_line = tone(w, "tone_line");
+    let tone_line_strong = tone(w, "tone_line_strong");
+    let tone_ink_strong = tone(w, "tone_ink_strong");
+    let tone_ink_muted = tone(w, "tone_ink_muted");
+    let tone_ink_faint = tone(w, "tone_ink_faint");
 
     let question_gap = tok(w, "question_gap");
     let question_max_w = tok(w, "question_max_w");

@@ -113,7 +113,10 @@ impl Surface {
         if w == 0 || h == 0 {
             return None;
         }
-        let row = (w as usize).checked_mul(4)?;
+        let (Ok(width), Ok(height)) = (usize::try_from(w), usize::try_from(h)) else {
+            return None;
+        };
+        let row = width.checked_mul(4)?;
         let raw = self.as_ptr();
         // SAFETY: self owns a live IOSurfaceRef. These queries read immutable
         // metadata only, without mapping or borrowing shared pixels.
@@ -128,7 +131,7 @@ impl Surface {
             }
             (IOSurfaceGetID(raw), IOSurfaceGetBytesPerRow(raw), IOSurfaceGetAllocSize(raw))
         };
-        let span = stride.checked_mul(h as usize)?;
+        let span = stride.checked_mul(height)?;
         // Bound padded backing too, allowing up to twice the full packed frame.
         if id == 0 || stride < row || stride % 4 != 0 || span > capacity || capacity > MAX_FRAME_PIXELS * 8 {
             return None;

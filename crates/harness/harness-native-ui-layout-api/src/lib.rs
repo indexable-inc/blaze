@@ -7,6 +7,49 @@
 use harness_native_flecs::prelude::*;
 use harness_native_ui_spring_api::Spring;
 
+/// Round a row, column or glyph count to the nearest layout coordinate, ties to even.
+#[must_use]
+pub fn count_f32(count: usize) -> f32 {
+    if let Ok(small) = u16::try_from(count) {
+        return f32::from(small);
+    }
+    // Normalize the leading one to bit 63. Keep 24 significant bits and round
+    // once, letting a carry out of the significand increment the exponent.
+    let n = u64::try_from(count).unwrap_or(u64::MAX);
+    let zeros = n.leading_zeros();
+    let normalized = n << zeros;
+    let [hi, mid, lo, ..] = normalized.to_be_bytes();
+    let significant = u32::from_be_bytes([0, hi, mid, lo]);
+    let remainder = normalized & ((1 << 40) - 1);
+    let half = 1 << 39;
+    let round_up = remainder > half || (remainder == half && significant & 1 != 0);
+    let rounded = significant + u32::from(round_up);
+    f32::from_bits(((63 - zeros + 126) << 23) + rounded)
+}
+
+/// Whole nonnegative items in a measured span. NaN and negatives yield zero,
+/// and counts too large for the host saturate at its largest index.
+#[must_use]
+pub fn floor_usize(span: f32) -> usize {
+    if span.is_nan() || span < 1.0 {
+        return 0;
+    }
+    let bits = span.to_bits();
+    let exponent = (bits >> 23) - 127;
+    if exponent >= usize::BITS {
+        return usize::MAX;
+    }
+    let significant = u64::from((bits & 0x7f_ffff) | (1 << 23));
+    let count = if exponent < 23 { significant >> (23 - exponent) } else { significant << (exponent - 23) };
+    usize::try_from(count).unwrap_or(usize::MAX)
+}
+
+/// Whole nonnegative items in a measured span, saturated to a lazy range's count.
+#[must_use]
+pub fn floor_u32(span: f32) -> u32 {
+    u32::try_from(floor_usize(span)).unwrap_or(u32::MAX)
+}
+
 /// Which way a container lays its children: along a row, down a column, or on top of one another (`ZStack`: placed across
 /// by its `Flex.align` and down by its `Flex.justify`).
 #[derive(Layout, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -216,6 +259,13 @@ pub enum ScrollAxis {
 }
 
 impl ScrollAxis {
+    fn select(self, [x, y]: [f32; 2]) -> f32 {
+        match self {
+            Self::X => x,
+            Self::Y => y,
+        }
+    }
+
     /// 0 across, 1 down: the index into `[w, h]` pairs.
     #[must_use]
     pub const fn index(self) -> usize {
@@ -325,7 +375,8 @@ impl ScrollerAxis {
     /// Where the knob starts along the axis.
     #[must_use]
     pub fn knob_at(&self, axis: ScrollAxis) -> f32 {
-        self.knob[axis.index()]
+        let [x, y, ..] = self.knob;
+        axis.select([x, y])
     }
 
     /// The scroll that puts the knob's start at `at` along the axis (clamped to the content).
@@ -338,8 +389,7 @@ impl ScrollerAxis {
 /// Whether a scroll `view` (`[w, h]`) over content `extent` moves along `axis`.
 #[must_use]
 pub fn overflows(view: [f32; 2], extent: [f32; 2], axis: ScrollAxis) -> bool {
-    let a = axis.index();
-    extent[a] > view[a] + 0.5
+    axis.select(extent) > axis.select(view) + 0.5
 }
 
 /// Lay out `axis` of the overlay scroller `c` of a scroll laid at `laid` (`[x, y, w, h]`) over content `extent`, scrolled
@@ -360,15 +410,15 @@ pub fn scroller_axis(c: &Scroller, laid: [f32; 4], extent: [f32; 2], scroll: [f3
     };
     let strip = c.wide + 2.0 * c.inset;
     let corner = if overflows(view, extent, other) { strip } else { 0.0 };
-    let a = axis.index();
     let thick = c.thin + (c.wide - c.thin) * wide.clamp(0.0, 1.0);
-    let (lead, len) = ([x, y][a], view[a]);
+    let (lead, len) = (axis.select([x, y]), axis.select(view));
+    let content = axis.select(extent);
     let start = lead + c.inset;
     let room = (len - corner - 2.0 * c.inset).max(0.0);
-    let max = extent[a] - len;
-    let rest = (room * len / extent[a]).max(c.min.min(room)).min(room);
+    let max = content - len;
+    let rest = (room * len / content).max(c.min.min(room)).min(room);
     let travel = room - rest;
-    let s = scroll[a];
+    let s = axis.select(scroll);
     let over = if s < 0.0 { -s } else { (s - max).max(0.0) };
     let knob_len = (rest - over).max(thick.min(room));
     let at = if s <= 0.0 {
@@ -680,4 +730,30 @@ pub fn register(world: &World) {
     world.component::<SafeAreaPadding>().writable();
     world.component::<ViewThatFits>().writable().aliased();
     world.component::<AnchoredTo>().add_trait::<flecs::Exclusive>().on_delete_target(flecs::Cleanup::Remove);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_rounds_once_at_halfway_and_exponent_boundaries() {
+        assert_eq!(count_f32(0), 0.0);
+        assert_eq!(count_f32(65_536), 65_536.0);
+        assert_eq!(count_f32(16_777_217), 16_777_216.0);
+        assert_eq!(count_f32(16_777_219), 16_777_220.0);
+        assert_eq!(count_f32(33_554_431), 33_554_432.0);
+        assert_eq!(floor_usize(count_f32(usize::MAX)), usize::MAX);
+    }
+
+    #[test]
+    fn span_floors_and_saturates() {
+        assert_eq!(floor_usize(f32::NAN), 0);
+        assert_eq!(floor_usize(f32::NEG_INFINITY), 0);
+        assert_eq!(floor_usize(0.99), 0);
+        assert_eq!(floor_usize(2.75), 2);
+        assert_eq!(floor_usize(16_777_218.0), 16_777_218);
+        assert_eq!(floor_usize(f32::INFINITY), usize::MAX);
+        assert_eq!(floor_u32(4_294_967_296.0), u32::MAX);
+    }
 }

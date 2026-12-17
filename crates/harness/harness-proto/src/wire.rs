@@ -16,6 +16,9 @@ use core::alloc::Allocator;
 use blaze_data::{Cursor, Fields, FromValue, Map, Shape, ShapeError, ToValue, Value};
 use blaze_own::{DefaultIn, String, Vec};
 
+/// Limit speculative allocation for incoming collections. Grow as entries are decoded.
+pub(crate) const INITIAL_ENTRIES: usize = 256;
+
 /// Copy protocol text into `alloc`.
 #[must_use]
 pub fn text<A: Allocator>(s: &str, alloc: A) -> String<A> {
@@ -31,7 +34,7 @@ pub fn opt_text<A: Allocator>(s: Option<&str>, alloc: A) -> Option<String<A>> {
 /// Copy a list and its strings into `alloc`.
 #[must_use]
 pub fn texts<S: AsRef<str>, A: Allocator + Clone>(v: &[S], alloc: A) -> Vec<String<A>, A> {
-    let mut out = Vec::with_capacity_in(v.len(), alloc.clone());
+    let mut out = Vec::with_capacity_in(v.len().min(INITIAL_ENTRIES), alloc.clone());
     for s in v {
         out.push(text(s.as_ref(), alloc.clone()));
     }
@@ -176,11 +179,7 @@ pub(crate) fn single<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'sta
 }
 
 fn single_value<A: Allocator + Clone>(c: &Cursor<'_, '_, A>) -> Result<f32, ShapeError<A>> {
-    let x = c.f64_or_int()? as f32;
-    if !x.is_finite() {
-        return Err(c.error(Shape::OutOfRange { ty: "f32" }));
-    }
-    Ok(x)
+    bstd::ecs::guarded::f64_to_f32_no_cast(c.f64_or_int()?).ok_or_else(|| c.error(Shape::OutOfRange { ty: "f32" }))
 }
 
 /// A pair of `u32`s, written as a list of two (`[u32; 2]`).
@@ -226,7 +225,7 @@ pub(crate) fn unknown_tag<A: Allocator + Clone>(c: &Cursor<'_, '_, A>, key: &'st
 pub(crate) fn rest<A: Allocator + Clone>(c: &Cursor<'_, '_, A>, consumed: &[&str]) -> Result<Map<A>, ShapeError<A>> {
     let map = c.map()?;
     let alloc = c.alloc().clone();
-    let mut out = Map::with_capacity_in(map.len(), alloc.clone());
+    let mut out = Map::with_capacity_in(map.len().min(INITIAL_ENTRIES), alloc.clone());
     for (key, value) in map.iter() {
         if !consumed.contains(&key) {
             out.insert(text(key, alloc.clone()), value.copy_in(alloc.clone()));
@@ -260,7 +259,8 @@ macro_rules! names {
 
         impl<A: ::core::alloc::Allocator + ::core::clone::Clone> ::blaze_data::FromValue<A> for $ty {
             fn from_value(c: &::blaze_data::Cursor<'_, '_, A>) -> ::core::result::Result<Self, ::blaze_data::ShapeError<A>> {
-                c.one_of(Self::NAMES).map(|i| Self::ALL[i])
+                let i = c.one_of(Self::NAMES)?;
+                Self::ALL.get(i).copied().ok_or_else(|| c.error(::blaze_data::Shape::UnknownVariant))
             }
         }
     };

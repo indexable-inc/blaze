@@ -48,15 +48,14 @@ enum Line<'c> {
 
 /// The plate's lines for `c`: the head and the donut, and opened (`open`) a row a part and the foot.
 fn lines(plate: View<'_>, c: &ContextUse, agent: &str, open: bool, pointer: (f32, f32)) {
-    let mut slot = 0;
+    let mut inks = INKS.iter().copied().cycle();
     let inked = c.parts.iter().map(|p| {
         let ink = if !p.of.is_empty() {
             ""
         } else if p.estimate == ContextPart::REST {
             REST_INK
         } else {
-            slot += 1;
-            INKS[(slot - 1) % INKS.len()]
+            inks.next().unwrap_or(REST_INK)
         };
         (p, ink)
     });
@@ -129,17 +128,16 @@ struct Slice<'c> {
 /// The donut's slices for `c`: one for each part of the whole that holds tokens, its share of the window after the ones
 /// before it, in its row's ink. They never pass the ring's end (claude's own counts can sum a little past its total).
 fn slices_of(c: &ContextUse) -> Vec<Slice<'_>> {
-    let mut slot = 0;
+    let mut inks = INKS.iter().copied().cycle();
     let mut at = 0.0_f64;
     let mut out = Vec::new(); // alloc: a dozen slices, while the popover is up
     for p in c.parts.iter().filter(|p| p.of.is_empty()) {
         let ink = if p.estimate == ContextPart::REST {
             REST_INK
         } else {
-            slot += 1;
-            INKS[(slot - 1) % INKS.len()]
+            inks.next().unwrap_or(REST_INK)
         };
-        let f = (p.tokens as f64 / c.window as f64).min(1.0 - at);
+        let f = (crate::app::wide(p.tokens) / crate::app::wide(c.window.max(1))).min(1.0 - at);
         if p.tokens > 0 && f > 0.0 {
             out.push(Slice { part: p, ink, from: at, to: at + f });
         }
@@ -196,7 +194,7 @@ fn ring_path(a: f64, b: f64) -> String {
 
 /// `n` as a share of `of`: `12%`, `<1%` for a part that holds less than half a percent.
 fn share(n: u64, of: u64) -> String {
-    let f = n as f64 * 100.0 / of.max(1) as f64;
+    let f = crate::app::wide(n) * 100.0 / crate::app::wide(of.max(1));
     if n > 0 && f < 0.5 { "<1%".to_owned() } else { format!("{:.0}%", f.min(100.0)) }
 }
 

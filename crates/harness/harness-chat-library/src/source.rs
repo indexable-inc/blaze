@@ -228,7 +228,7 @@ pub(crate) use harness_proto::log::MAGIC;
 
 /// `base/rest` in `alloc` (no second `/` when `base` ends with one).
 pub(crate) fn join_in<A: Allocator>(base: &str, rest: &str, alloc: A) -> String<A> {
-    let mut out = String::with_capacity_in(base.len() + 1 + rest.len(), alloc);
+    let mut out = String::with_capacity_in(base.len().saturating_add(1).saturating_add(rest.len()).min(4096), alloc);
     out.push_str(base);
     if !base.ends_with('/') {
         out.push('/');
@@ -246,7 +246,7 @@ pub(crate) fn file_name(path: &str) -> &str {
 pub(crate) fn parent(path: &str) -> Option<&str> {
     match path.trim_end_matches('/').rfind('/') {
         Some(0) => Some("/"),
-        Some(i) => Some(&path[..i]),
+        Some(i) => path.get(..i),
         None => None,
     }
 }
@@ -256,7 +256,7 @@ pub(crate) fn file_stem(path: &str) -> &str {
     let name = file_name(path);
     match name.rfind('.') {
         None | Some(0) => name,
-        Some(i) => &name[..i],
+        Some(i) => name.get(..i).unwrap_or(name),
     }
 }
 
@@ -416,7 +416,7 @@ fn fail<A: Allocator + Copy>(path: &str, why: SourceWhy<A>, alloc: A) -> SourceE
 
 /// `bytes` as text, each byte that is no UTF-8 as U+FFFD.
 pub(crate) fn lossy_in<A: Allocator>(bytes: &[u8], alloc: A) -> String<A> {
-    let mut out = String::with_capacity_in(bytes.len(), alloc);
+    let mut out = String::with_capacity_in(bytes.len().min(4096), alloc);
     for chunk in bytes.utf8_chunks() {
         out.push_str(chunk.valid());
         if !chunk.invalid().is_empty() {
@@ -429,7 +429,7 @@ pub(crate) fn lossy_in<A: Allocator>(bytes: &[u8], alloc: A) -> String<A> {
 fn modified<A: Allocator + Copy>(m: &std::fs::Metadata, path: &str, alloc: A) -> Result<u64, SourceError<A>> {
     let t = m.modified().map_err(|e| fail(path, SourceWhy::Stat(Os::of(&e)), alloc))?;
     let since = t.duration_since(std::time::UNIX_EPOCH).map_err(|_| fail(path, SourceWhy::BeforeEpoch, alloc))?;
-    Ok(since.as_millis().min(u128::from(u64::MAX)) as u64)
+    Ok(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Discover only transcript files. Symlinks are not traversed; credentials are never opened.
@@ -542,9 +542,10 @@ fn read_line<A: Allocator>(reader: &mut impl std::io::BufRead, line: &mut Vec<u8
             Some(i) if i < room => (i + 1, true),
             Some(_) | None => (buf.len().min(room), false),
         };
-        line.extend_from_slice(&buf[..end]);
+        let part = buf.get(..end).ok_or(std::io::ErrorKind::InvalidData)?;
+        line.extend_from_slice(part);
         reader.consume(end);
-        read += end as u64;
+        read += u64::try_from(end).map_err(|_| std::io::ErrorKind::InvalidData)?;
         if done || read >= most {
             return Ok(read);
         }
@@ -591,7 +592,7 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
         Err(e) => return Err(fail(path, SourceWhy::Read { at: Place::Byte(0), os: Os::of(&e) }, alloc)),
     }
     state.harness_header(&magic).map_err(|e| fail(path, SourceWhy::Parse(e), alloc))?;
-    let mut at = MAGIC.len() as u64;
+    let mut at = u64::try_from(MAGIC.len()).unwrap_or(u64::MAX);
     let mut payload = Vec::new_in(alloc); // one CBOR frame, reused and bounded by frame::MAX_FRAME
     loop {
         let mut head = [0u8; harness_proto::frame::HEAD];
@@ -601,8 +602,10 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(fail(path, SourceWhy::Read { at: Place::Byte(at), os: Os::of(&e) }, alloc)),
         }
-        let len = state.harness_head(&head, at).map_err(|e| fail(path, SourceWhy::Parse(e), alloc))?;
-        if at + head.len() as u64 + len as u64 > MAX_SOURCE {
+        let (ty, len) = state.harness_head(&head, at).map_err(|e| fail(path, SourceWhy::Parse(e), alloc))?;
+        let frame_len = u64::try_from(head.len().saturating_add(len)).unwrap_or(u64::MAX);
+        let next = at.saturating_add(frame_len);
+        if next > MAX_SOURCE {
             return Err(fail(path, SourceWhy::GrewPast { at: Place::Byte(at), most: MAX_SOURCE }, alloc));
         }
         payload.resize(len, 0);
@@ -611,8 +614,8 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(fail(path, SourceWhy::Read { at: Place::Byte(at), os: Os::of(&e) }, alloc)),
         }
-        state.harness_event(head[0], &payload, at).map_err(|e| fail(path, SourceWhy::Parse(e), alloc))?;
-        at += head.len() as u64 + len as u64;
+        state.harness_event(ty, &payload, at).map_err(|e| fail(path, SourceWhy::Parse(e), alloc))?;
+        at = next;
     }
     state.finish().map_err(|e| fail(path, SourceWhy::Parse(e), alloc))
 }

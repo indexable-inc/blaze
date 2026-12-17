@@ -6,6 +6,7 @@
 use read_fonts::model::Source;
 
 use crate::math::PathSeg;
+use crate::numeric::{to_i32, to_u32};
 
 pub use super::font_mac::Font;
 
@@ -111,12 +112,16 @@ impl Bitmap {
         {
             return None;
         }
-        let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
-        let (x0, y0) = (x0 as i32, y0 as i32);
-        let mut buf = vec![0u8; w * h * if colour { 4 } else { 1 }];
-        draw(RasterTarget { buf: &mut buf, w, h, x0, y0, scale, offset });
+        let (w, h) = (to_u32(x1 - x0), to_u32(y1 - y0));
+        let (x0, y0) = (to_i32(x0), to_i32(y0));
+        let (Ok(width), Ok(height)) = (usize::try_from(w), usize::try_from(h)) else {
+            return None;
+        };
+        let bytes = width.checked_mul(height)?.checked_mul(if colour { 4 } else { 1 })?;
+        let mut buf = vec![0u8; bytes];
+        draw(RasterTarget { buf: &mut buf, w: width, h: height, x0, y0, scale, offset });
         let rgba = if colour { buf } else { buf.iter().flat_map(|&c| [c; 4]).collect() };
-        Some(Self { left: x0, top: y1 as i32, w: w as u32, h: h as u32, colour, rgba })
+        Some(Self { left: x0, top: to_i32(y1), w, h, colour, rgba })
     }
 }
 
@@ -138,7 +143,8 @@ pub fn raster_glyph(font: &Font, glyph: u16, scale: f32, subx: f64) -> Bitmap {
 /// A formula's outline (`segs`, in ems from its origin, y down) at `scale` pixels to the em, `subx` of a pixel right
 /// of the grid, filled (each piece on its own, so overlaps do not cancel) or stroked `stroke` ems wide.
 pub fn raster_outline(segs: &[PathSeg], fill: bool, stroke: f32, scale: f32, subx: f64) -> Bitmap {
-    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    let (mut left, mut right) = (f32::MAX, f32::MIN);
+    let (mut top, mut bottom) = (f32::MAX, f32::MIN);
     for s in segs {
         let (points, n) = match *s {
             PathSeg::Move(a) | PathSeg::Line(a) => ([a; 3], 1),
@@ -146,24 +152,24 @@ pub fn raster_outline(segs: &[PathSeg], fill: bool, stroke: f32, scale: f32, sub
             PathSeg::Cubic(a, b, c) => ([a, b, c], 3),
             PathSeg::Close => ([[0.0; 2]; 3], 0),
         };
-        for p in &points[..n] {
-            for k in 0..2 {
-                lo[k] = lo[k].min(p[k]);
-                hi[k] = hi[k].max(p[k]);
-            }
+        for &[x, y] in points.iter().take(n) {
+            left = left.min(x);
+            right = right.max(x);
+            top = top.min(y);
+            bottom = bottom.max(y);
         }
     }
-    if lo[0] > hi[0] {
+    if left > right {
         return Bitmap::EMPTY;
     }
     let reach = if fill { 0.0 } else { stroke * 0.5 };
     let s = f64::from(scale);
     // Formula y increases down, bitmap y increases up.
     let bounds = [
-        f64::from(lo[0] - reach) * s + subx,
-        -f64::from(hi[1] + reach) * s,
-        f64::from(hi[0] + reach) * s + subx,
-        -f64::from(lo[1] - reach) * s,
+        f64::from(left - reach) * s + subx,
+        -f64::from(bottom + reach) * s,
+        f64::from(right + reach) * s + subx,
+        -f64::from(top - reach) * s,
     ];
     Bitmap::raster(bounds, [s; 2], [subx, 0.0], crate::draw::ATLAS_SIZE, false, |target| {
         fill_outline(segs, fill, stroke, target)

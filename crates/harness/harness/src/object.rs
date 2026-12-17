@@ -217,7 +217,7 @@ fn known(id: &str, a: H) -> Result<Value> {
 
 fn sig_num(v: Option<&Value>) -> Result<i32> {
     if let Some(n) = v.and_then(Value::as_i64) {
-        return Ok(n as i32);
+        return i32::try_from(n).map_err(|e| err!("invalid signal {n}: {e}"));
     }
     let s = v.and_then(Value::as_str).unwrap_or("TERM").to_ascii_uppercase();
     Ok(match s.trim_start_matches("SIG") {
@@ -311,7 +311,7 @@ pub fn rpc(d: &Daemon, id: &str, method: &str, args: &Value, handle: impl Fn(Req
                     runs::run_wait(&r, ja.k("timeout_ms").u64(), a)?;
                     info(d, &r, a).map(Reply::Record)
                 }
-                "read" => rec(read(&r, ja.k("stage").u64().map(|k| k as usize), args, a)?),
+                "read" => rec(read(&r, ja.k("stage").u64().map(usize::try_from).transpose()?, args, a)?),
                 m => bail!("{id} (proc) has no method {m:?} (stdin close_stdin kill signal interrupt info wait read)"),
             }
         }
@@ -331,7 +331,7 @@ fn read(id: &str, stage: Option<usize>, args: &Value, a: H) -> Result<Value> {
         stage,
         ja.k("stream").str().unwrap_or(harness_proto::msg::DEFAULT_STREAM),
         ja.k("offset").u64().unwrap_or(0),
-        ja.k("max_bytes").u64().map(|n| n as usize),
+        ja.k("max_bytes").u64().map(usize::try_from).transpose()?,
         ja.k("wait_ms").u64().unwrap_or(0),
         a,
     )

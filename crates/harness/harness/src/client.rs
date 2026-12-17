@@ -37,16 +37,19 @@ impl Ctl {
         match recv(&mut self.stream, a).await? {
             Down::Reply(reply) => Ok(reply),
             Down::Error { error } => bail!("{error}"),
-            m => bail!("harnessd answered a request with {}", proto::describe(&m, a)),
+            m @ (Down::Hello { .. } | Down::Exit { .. } | Down::Changed { .. } | Down::Ui { .. }) => {
+                bail!("harnessd answered a request with {}", proto::describe(&m, a))
+            }
         }
     }
 
     /// `list`'s sessions.
     pub async fn list(&mut self, all: bool, chats: bool) -> Result<proto::List<SessionInfo>> {
-        match self.req(Request::List { all, chats }).await? {
-            Reply::Sessions { sessions, .. } => Ok(sessions),
-            r => bail!("harnessd answered list with {}", proto::describe(&r, self.a)),
-        }
+        let reply = self.req(Request::List { all, chats }).await?;
+        let Reply::Sessions { sessions, .. } = reply else {
+            bail!("harnessd answered list with {}", proto::describe(&reply, self.a))
+        };
+        Ok(sessions)
     }
 
     /// A request whose reply is an open record (runs, objects), in `self.a`.
@@ -54,7 +57,10 @@ impl Ctl {
         match self.req(r).await? {
             Reply::Record(m) => Ok(proto::Value::Map(m)),
             Reply::Ok => Ok(blaze_data::value!(in self.a; {"ok": true})),
-            r => bail!("harnessd answered with {} where a record belongs", proto::describe(&r, self.a)),
+            r @ (Reply::Spawned { .. } | Reply::Sessions { .. } | Reply::Daemon { .. } | Reply::Last { .. }
+                | Reply::Screen { .. } | Reply::Attached { .. } | Reply::Watching | Reply::Listening
+                | Reply::Browser { .. } | Reply::Github { .. } | Reply::GithubChecks { .. } | Reply::Page { .. }
+                | Reply::Aside { .. }) => bail!("harnessd answered with {} where a record belongs", proto::describe(&r, self.a)),
         }
     }
 }
@@ -116,7 +122,9 @@ pub async fn hello(s: &mut UnixStream, a: H) -> Result<()> {
         Down::Hello { schema, .. } if schema == harness_proto::SCHEMA => Ok(()),
         Down::Hello { schema, .. } => bail!("harnessd speaks harness schema {schema}, this client {}", harness_proto::SCHEMA),
         Down::Error { error } => bail!("harnessd refused the connection: {error}"),
-        m => bail!("harnessd answered the hello with {}", proto::describe(&m, a)),
+        m @ (Down::Reply(_) | Down::Exit { .. } | Down::Changed { .. } | Down::Ui { .. }) => {
+            bail!("harnessd answered the hello with {}", proto::describe(&m, a))
+        }
     }
 }
 
@@ -236,9 +244,10 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
             let Reply::Spawned { id } = r else { bail!("harnessd answered spawn with {}", proto::describe(&r, a)) };
             Some(id)
         }
-        None => match ctl.req(Request::Last).await? {
-            Reply::Last { id } => id,
-            r => bail!("harnessd answered last with {}", proto::describe(&r, a)),
+        None => {
+            let reply = ctl.req(Request::Last).await?;
+            let Reply::Last { id } = reply else { bail!("harnessd answered last with {}", proto::describe(&reply, a)) };
+            id
         },
     };
 
@@ -259,7 +268,11 @@ pub async fn run(spawn: Option<(String, Vec<String>)>, a: H) -> Result<()> {
                     break;
                 }
             };
-            if ktx.blocking_send(buf[..n].to_vec()).is_err() {
+            let Some(input) = buf.get(..n) else {
+                eprintln!("reading terminal input: invalid byte count {n}");
+                break;
+            };
+            if ktx.blocking_send(input.to_vec()).is_err() {
                 break;
             }
         }
@@ -304,9 +317,15 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
     let (cols, rows) = term_size();
     send(&mut stream, &Up::Req(Request::Attach { id, cols: Some(cols), rows: Some(rows), events: false }), a).await?;
     match recv(&mut stream, a).await? {
-        Down::Reply(Reply::Attached { .. }) => {}
+        Down::Reply(reply) => {
+            if !matches!(reply, Reply::Attached { .. }) {
+                bail!("harnessd answered attach with {}", proto::describe(&Down::Reply(reply), a))
+            }
+        }
         Down::Error { error } => bail!("{error}"),
-        m => bail!("harnessd answered attach with {}", proto::describe(&m, a)),
+        m @ (Down::Hello { .. } | Down::Exit { .. } | Down::Changed { .. } | Down::Ui { .. }) => {
+            bail!("harnessd answered attach with {}", proto::describe(&m, a))
+        }
     }
     let (mut r, mut w) = stream.into_split();
     let mut stdout = tokio::io::stdout();
@@ -331,9 +350,12 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
         tokio::select! {
             f = frames.recv() => match f.transpose()? {
                 Some((T_DATA, b)) => { stdout.write_all(&b).await?; stdout.flush().await?; }
-                Some((T_CBOR, b)) => match decode_down(&b, a)? {
-                    Down::Exit { code } => return Ok(AttachEnd::Exited(code)),
-                    m => bail!("harnessd sent {} on an attach stream", proto::describe(&m, a)),
+                Some((T_CBOR, b)) => {
+                    let message = decode_down(&b, a)?;
+                    let Down::Exit { code } = message else {
+                        bail!("harnessd sent {} on an attach stream", proto::describe(&message, a))
+                    };
+                    return Ok(AttachEnd::Exited(code));
                 },
                 Some((t, _)) => bail!("harnessd sent a frame of type {t} on a terminal attach stream"),
                 None => bail!("daemon closed the attach stream"),
@@ -341,7 +363,10 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
             k = ui.keys.recv() => {
                 let k = k.ok_or_else(|| err!("stdin closed"))?;
                 if let Some(pos) = k.iter().position(|&b| b == DETACH) {
-                    if pos > 0 { frame_io::write(&mut w, T_DATA, &k[..pos], a).await?; }
+                    if pos > 0 {
+                        let input = k.get(..pos).ok_or_else(|| err!("invalid terminal detach position {pos}"))?;
+                        frame_io::write(&mut w, T_DATA, input, a).await?;
+                    }
                     send(&mut w, &Up::Detach, a).await?;
                     return Ok(AttachEnd::Detached);
                 }
@@ -488,10 +513,14 @@ async fn tree(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
                 }
             }
             b"c" | b"x" | b"u" | b"s" => {
-                let kind = match key[0] { b'c' => "claude", b'x' => "codex", b'u' => "cursor", _ => "shell" };
+                let kind = match key.as_slice() { b"c" => "claude", b"x" => "codex", b"u" => "cursor", _ => "shell" };
                 match ui.ctl.req(spawn(kind)).await {
-                    Ok(Reply::Spawned { id }) => return Ok(Some(id)),
-                    Ok(r) => *status = format!("spawn {kind}: harnessd answered {}", proto::describe(&r, a)),
+                    Ok(reply) => {
+                        if let Reply::Spawned { id } = reply {
+                            return Ok(Some(id));
+                        }
+                        *status = format!("spawn {kind}: harnessd answered {}", proto::describe(&reply, a));
+                    }
                     Err(e) => *status = format!("spawn {kind}: {e:#}"),
                 }
             }

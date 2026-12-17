@@ -169,7 +169,11 @@ pub fn serve(Listener(l, socket): Listener, on: impl Fn(Ask) + Send + 'static) -
                 let mut buf = [0u8; LINE_MOST];
                 let mut got = 0;
                 while got < buf.len() {
-                    match s.read(&mut buf[got..]) {
+                    let Some(tail) = buf.get_mut(got..) else {
+                        eprintln!("harness-native: launch request exceeded its buffer");
+                        continue 'clients;
+                    };
+                    match s.read(tail) {
                         Ok(0) => continue 'clients,
                         Ok(n) => got += n,
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -178,15 +182,20 @@ pub fn serve(Listener(l, socket): Listener, on: impl Fn(Ask) + Send + 'static) -
                             continue 'clients;
                         }
                     }
-                    if buf[..got].contains(&b'\n') {
+                    if buf.get(..got).is_some_and(|line| line.contains(&b'\n')) {
                         break;
                     }
                 }
-                if !buf[..got].ends_with(b"\n") {
+                let Some(line) = buf.get(..got).filter(|line| line.ends_with(b"\n")) else {
+                    eprintln!("harness-native: incomplete launch request");
                     continue;
-                }
-                if let Some(a) = core::str::from_utf8(&buf[..got]).ok().and_then(Ask::parse) {
-                    on(a);
+                };
+                match core::str::from_utf8(line) {
+                    Ok(text) => match Ask::parse(text) {
+                        Some(a) => on(a),
+                        None => eprintln!("harness-native: invalid launch request"),
+                    },
+                    Err(e) => eprintln!("harness-native: invalid launch request encoding: {e}"),
                 }
             }
         })

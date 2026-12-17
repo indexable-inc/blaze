@@ -234,10 +234,8 @@ impl<'s, 'a> Load<'s, 'a> {
                 continue;
             }
             let Some((k, v)) = line.split_once('=') else { continue };
-            let (k, mut v) = (k.trim(), v.trim());
-            if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-                v = &v[1..v.len() - 1];
-            }
+            let (k, v) = (k.trim(), v.trim());
+            let v = v.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(v);
             if k == "config-file" {
                 self.includes_left = self.includes_left.checked_sub(1).ok_or(LoadError::TooManyIncludes)?;
                 let (optional, p) = v.strip_prefix('?').map_or((false, v), |p| (true, p));
@@ -279,7 +277,7 @@ impl<'s, 'a> Load<'s, 'a> {
     fn line(&mut self, k: &str, v: &str) -> Result<(), LoadError> {
         match self.state {
             State::Layers { layer, .. } => {
-                let layer = &mut self.layers[usize::from(layer)];
+                let layer = self.layers.get_mut(usize::from(layer)).ok_or(LoadError::Unasked)?;
                 self.config.apply(layer, k, v, self.alloc)?;
             }
             State::Themes { .. } => {
@@ -319,14 +317,15 @@ impl<'s, 'a> Load<'s, 'a> {
                         self.state = State::Themes { layer, half: half + 1, place: 0 };
                         continue;
                     }
+                    let current = self.layers.get(usize::from(layer)).ok_or(LoadError::Unfinished)?;
                     if half == 2 {
-                        let colors = self.layers[usize::from(layer)].colors;
+                        let colors = current.colors;
                         self.config.dark.overlay(&colors);
                         self.config.light.overlay(&colors);
                         self.state = if layer == 0 { State::Themes { layer: 1, half: 0, place: 0 } } else { State::Done };
                         continue;
                     }
-                    let name = match &self.layers[usize::from(layer)].theme {
+                    let name = match &current.theme {
                         Some((dark, light)) => if half == 0 { dark.as_ref() } else { light.as_ref() },
                         None => None,
                     };

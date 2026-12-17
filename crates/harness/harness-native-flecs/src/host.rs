@@ -1,4 +1,4 @@
-//! Host-image marker and panic rethrow helper for native ECS modules.
+//! Host-image marker and module boundary error reporting.
 use core::sync::atomic::{AtomicBool, Ordering};
 
 static HOST: AtomicBool = AtomicBool::new(false);
@@ -13,11 +13,14 @@ pub fn is_host() -> bool {
     HOST.load(Ordering::Relaxed)
 }
 
-/// Re-raise, in the host, a panic that a module boundary caught.
-pub(crate) fn rethrow() {
+/// Copy a caught module failure into the host's checked error channel.
+pub(crate) fn module_failed() -> bool {
     let mut buf = [0u8; 1024];
     let n = hyperion_panic::take(&mut buf);
-    if n != 0 {
-        panic!("{}", blaze_text::Shown(blaze_own::OsStr::from_bytes(&buf[..n.min(buf.len())])));
+    if n == 0 {
+        return false;
     }
+    let bytes = buf.get(..n).unwrap_or(&buf);
+    crate::checked::record_error(-1, &String::from_utf8_lossy(bytes));
+    true
 }

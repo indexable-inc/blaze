@@ -45,6 +45,7 @@ use objc2_metal::{MTLCommandBuffer, MTLPixelFormat, MTLTexture};
 use super::{FORGET_SECS, VideoSpec, VideoState};
 use crate::gpu::{Dev, Tex};
 use crate::hdr::{Transfer, WHITE_NITS};
+use crate::numeric::{to_f32, to_f64, to_u32};
 
 /// Recent mappings kept by a live player. Window and shader commands independently
 /// retain the CoreVideo resources they sample until GPU completion.
@@ -134,7 +135,7 @@ fn secs(t: CMTime) -> Option<f64> {
     if !flags.contains(CMTimeFlags::Valid) || flags.intersects(CMTimeFlags::ImpliedValueFlagsMask) {
         return None;
     }
-    (t.timescale > 0).then(|| t.value as f64 / f64::from(t.timescale))
+    (t.timescale > 0).then(|| to_f64(t.value) / f64::from(t.timescale))
 }
 
 const ZERO: CMTime = CMTime { value: 0, timescale: 1, flags: CMTimeFlags::Valid, epoch: 0 };
@@ -334,7 +335,7 @@ impl Player {
             || w.checked_mul(h).map_or(true, |n| n > crate::gpu::MAX_FRAME_PIXELS)
             || CVPixelBufferGetPixelFormatType(&buf) != kCVPixelFormatType_64RGBAHalf
             || stride % 8 != 0 || w > stride / 8
-            || stride.checked_mul(h).map_or(true, |size| size > isize::MAX as usize || size > CVPixelBufferGetDataSize(&buf))
+            || stride.checked_mul(h).map_or(true, |size| isize::try_from(size).is_err() || size > CVPixelBufferGetDataSize(&buf))
         {
             self.fail(format!("{}: invalid RGBA16Float frame ({w}x{h}, stride {stride})", self.src));
             return;
@@ -375,8 +376,11 @@ impl Player {
     fn state(&self) -> VideoState {
         // SAFETY: both main-thread objects are retained and return values by copy.
         let (control, size) = unsafe { (self.player.timeControlStatus(), self.item.presentationSize()) };
-        let natural = (size.width >= 1.0 && size.height >= 1.0).then(|| (size.width.round() as u32, size.height.round() as u32));
-        let mapped = self.frames.back().map(|f| (f.tex.width() as u32, f.tex.height() as u32));
+        let natural = (size.width.is_finite() && size.height.is_finite() && size.width >= 1.0 && size.height >= 1.0)
+            .then(|| (to_u32(size.width.round()), to_u32(size.height.round())));
+        let mapped = self.frames.back().and_then(|f| {
+            Some((u32::try_from(f.tex.width()).ok()?, u32::try_from(f.tex.height()).ok()?))
+        });
         VideoState {
             ready: self.ready(),
             time: self.time(),
@@ -572,11 +576,20 @@ fn encoding(buf: &CVPixelBuffer) -> [f32; 4] {
     let bytes = |v: Option<CFRetained<objc2_core_foundation::CFType>>| v.and_then(|v| v.downcast_ref::<CFData>().map(CFData::to_vec));
     // MaxCLL: two big-endian u16, MaxCLL then MaxFALL, in cd/m² (CTA-861.3). Mastering display colour volume: six u16
     // primaries, two u16 white point, then max and min luminance as big-endian u32 in 0.0001 cd/m² (SMPTE ST 2086).
-    let max_cll = bytes(cll).filter(|b| b.len() >= 2).map(|b| f32::from(u16::from_be_bytes([b[0], b[1]])));
-    let mastering_max = bytes(mastering)
-        .filter(|b| b.len() >= 20)
-        .map(|b| u32::from_be_bytes([b[16], b[17], b[18], b[19]]) as f32 * 0.0001);
+    let max_cll = bytes(cll).and_then(|b| {
+        let [hi, lo, ..] = b.as_slice() else { return None };
+        Some(f32::from(u16::from_be_bytes([*hi, *lo])))
+    });
+    let mastering_max = bytes(mastering).and_then(|b| {
+        let [a, b, c, d, ..] = b.get(16..)? else { return None };
+        Some(to_f32(u32::from_be_bytes([*a, *b, *c, *d])) * 0.0001)
+    });
     let nits = max_cll.filter(|n| *n > 0.0).or(mastering_max.filter(|n| *n > 0.0));
     let peak = nits.map_or(0.0, |n| n / WHITE_NITS);
-    [transfer as u32 as f32, peak, if is(&primaries, bt2020) { 1.0 } else { 0.0 }, 0.0]
+    let signal = match transfer {
+        Transfer::Srgb => 0.0,
+        Transfer::Pq => 1.0,
+        Transfer::Hlg => 2.0,
+    };
+    [signal, peak, if is(&primaries, bt2020) { 1.0 } else { 0.0 }, 0.0]
 }

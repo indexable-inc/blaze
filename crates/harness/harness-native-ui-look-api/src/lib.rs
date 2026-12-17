@@ -16,6 +16,27 @@ pub fn cube(x: f32) -> f32 {
     x * x * x
 }
 
+// Both halves convert exactly. Only their sum rounds to the nearest representable value.
+fn word_f32(value: u32) -> f32 {
+    let [a, b, c, d] = value.to_le_bytes();
+    f32::from(u16::from_le_bytes([c, d])) * 65_536.0 + f32::from(u16::from_le_bytes([a, b]))
+}
+
+/// A glyph count for animation timing. Preserve a sticky bit below the 24 significant bits
+/// so a count larger than one word still rounds correctly at a halfway point.
+#[must_use]
+pub fn glyph_count_f32(mut count: usize) -> f32 {
+    let mut scale = 1.0;
+    loop {
+        if let Ok(word) = u32::try_from(count) {
+            return word_f32(word) * scale;
+        }
+        // At least 33 bits remain on entry. Keep at least 26 (24 plus guard and sticky).
+        count = (count >> 7) | usize::from(count & 127 != 0);
+        scale *= 128.0;
+    }
+}
+
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rgba {
     pub r: f32,
@@ -270,7 +291,13 @@ impl Sheen {
     /// golden-ratio share of the cycle (Fibonacci hashing of its low bits), so neighbours land far apart.
     #[must_use]
     pub fn offset(&self, id: u64) -> f32 {
-        let scattered = if self.scatter { (id as u32).wrapping_mul(0x9E37_79B9) as f32 / 4_294_967_296.0 } else { 0.0 };
+        let scattered = if self.scatter {
+            let [a, b, c, d, ..] = id.to_le_bytes();
+            let hash = u32::from_le_bytes([a, b, c, d]).wrapping_mul(0x9E37_79B9);
+            word_f32(hash) / 4_294_967_296.0
+        } else {
+            0.0
+        };
         (self.phase + scattered).rem_euclid(1.0) * self.cycle()
     }
 
@@ -282,7 +309,7 @@ impl Sheen {
             return None;
         }
         let n = self.bands.clamp(1, Self::MAX_BANDS);
-        let u = (t - k as f32 * self.period / n as f32).rem_euclid(self.cycle()) / self.period;
+        let u = (t - word_f32(k) * self.period / word_f32(n)).rem_euclid(self.cycle()) / self.period;
         if u >= 1.0 {
             return None;
         }

@@ -40,8 +40,7 @@ impl Search {
                 self.query.pop();
             }
             Edit::EraseWord => {
-                let t = self.query.trim_end().len();
-                let cut = self.query[..t].char_indices().rfind(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
+                let cut = self.query.trim_end().char_indices().rfind(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
                 self.query.truncate(cut);
             }
             Edit::Clear => self.query.clear(),
@@ -67,16 +66,23 @@ impl Search {
 #[must_use]
 pub fn score(query: &str, text: &str) -> Option<u32> {
     let mut score = 0u32;
-    let mut prev: Option<usize> = None;
-    let chars: Vec<char> = text.chars().collect(); // alloc: one row's words, while a query is typed
-    let mut at = 0;
+    let mut chars = text.chars();
+    let mut word_start = true;
+    let mut consecutive = false;
     for q in query.chars().filter(|c| !c.is_whitespace()) {
         let q = q.to_lowercase().next().unwrap_or(q);
-        let i = (at..chars.len()).find(|&i| chars[i].to_lowercase().next() == Some(q))?;
-        let word_start = i == 0 || !chars[i - 1].is_alphanumeric();
-        score += 1 + if word_start { 8 } else { 0 } + if prev == Some(i.wrapping_sub(1)) { 4 } else { 0 };
-        prev = Some(i);
-        at = i + 1;
+        loop {
+            let ch = chars.next()?;
+            let matched = ch.to_lowercase().next() == Some(q);
+            if matched {
+                score = score.saturating_add(1 + 8 * u32::from(word_start) + 4 * u32::from(consecutive));
+            }
+            word_start = !ch.is_alphanumeric();
+            consecutive = matched;
+            if matched {
+                break;
+            }
+        }
     }
     Some(score)
 }
@@ -101,7 +107,7 @@ pub fn filter<T>(query: &str, rows: Vec<Entry<T>>) -> Vec<Entry<T>> {
     if query.trim().is_empty() {
         return rows;
     }
-    let mut out: Vec<Entry<T>> = Vec::with_capacity(rows.len()); // alloc: the open menu's rows, once a frame
+    let mut out: Vec<Entry<T>> = Vec::new(); // alloc: the open menu's rows, once a frame
     let mut head: Option<String> = None;
     let mut found: Vec<(u32, usize, Entry<T>)> = Vec::new(); // alloc: one section's matches
     let flush = |out: &mut Vec<Entry<T>>, head: &mut Option<String>, found: &mut Vec<(u32, usize, Entry<T>)>| {

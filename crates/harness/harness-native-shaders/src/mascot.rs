@@ -85,27 +85,39 @@ pub struct MeshV {
     pub uv: Vec2,
 }
 
+// The shader IR lowers `read` to an array access. The vertex clamps the part and ink
+// to the uniform layout, and the CPU path also checks the resulting row with gpu::at.
+trait UniformRows {
+    fn read(&self, row: u32) -> Vec4;
+}
+
+impl<const N: usize> UniformRows for [Vec4; N] {
+    fn read(&self, row: u32) -> Vec4 {
+        at(self, row)
+    }
+}
+
 #[gpu::vertex(ir)]
 pub fn mascot_vs(vid: VertexIndex, mf: &MascotFrame, verts: &[MascotVertex]) -> MeshV {
     let v = at(verts, vid.get());
-    let p = (v.pos.w as i32).clamp(0i32, 23i32) as u32;
+    let p = to_u32(v.pos.w.max(0.0).min(23.0));
     let q = vec4(v.pos.x, v.pos.y, v.pos.z, 1.0);
     let base = p * 3u32;
     let c = vec3(
-        dot(mf.parts[base as usize], q),
-        dot(mf.parts[(base + 1u32) as usize], q),
-        dot(mf.parts[(base + 2u32) as usize], q),
+        dot(mf.parts.read(base), q),
+        dot(mf.parts.read(base + 1u32), q),
+        dot(mf.parts.read(base + 2u32), q),
     );
     let n0 = face_normal(v.info.x.min(5u32));
     let n = vec3(
-        dot(mf.normals[base as usize].xyz(), n0),
-        dot(mf.normals[(base + 1u32) as usize].xyz(), n0),
-        dot(mf.normals[(base + 2u32) as usize].xyz(), n0),
+        dot(mf.normals.read(base).xyz(), n0),
+        dot(mf.normals.read(base + 1u32).xyz(), n0),
+        dot(mf.normals.read(base + 2u32).xyz(), n0),
     );
     MeshV {
         pos: Position(vec4(c.x, c.y, c.z, 1.0)),
         normal: Flat(normalize(n)),
-        color: Flat(mf.inks[v.info.y.min(15u32) as usize]),
+        color: Flat(mf.inks.read(v.info.y.min(15u32))),
         ao: to_f32(v.info.z) / 3.0,
         uv: face_uv(v.info.w & 3u32),
     }

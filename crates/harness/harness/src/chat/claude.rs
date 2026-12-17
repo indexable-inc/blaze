@@ -34,7 +34,7 @@ fn image_block(path: &str, remaining: &mut u64, a: H) -> Value {
     let image = super::open_picture(path, remaining).map_err(|e| format!("{e:#}")).and_then(|(file, len)| {
         let mut bytes = Vec::new();
         let read = file.take(len).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        if read as u64 != len {
+        if u64::try_from(read).map_err(|e| format!("invalid picture length: {e}"))? != len {
             return Err(format!("picture shortened while reading ({read} of {len} bytes)"));
         }
         let media = super::picture_type(&bytes).ok_or_else(|| "not a PNG, JPEG, GIF or WebP picture".to_owned())?;
@@ -411,7 +411,7 @@ fn models(answer: J<'_>, a: H) -> List<ModelChoice> {
         .filter(|m| !m.id.is_empty())
         .collect();
     let aliased = |m: &ModelChoice| m.id == "default" && all.iter().any(|o| o.id != "default" && !m.model.is_empty() && o.model == m.model);
-    let mut kept = List::with_capacity_in(all.len() + OFFERED.len(), a);
+    let mut kept = List::with_capacity_in(all.len().min(256) + OFFERED.len(), a);
     kept.extend(all.iter().filter(|m| !aliased(m)).cloned());
     for &(model, name, about) in OFFERED {
         if !kept.iter().any(|m| m.model == model || m.id == model) {
@@ -472,8 +472,10 @@ fn plan(info: J<'_>, a: H) -> Option<Body> {
         }
     }
     keyed.sort_by_key(|&(k, _)| (window_rank(k), k));
-    let mut windows = List::with_capacity_in(keyed.len(), a);
-    windows.extend(keyed.into_iter().map(|(_, w)| w));
+    let mut windows = List::with_capacity_in(keyed.len().min(64), a);
+    for (_, w) in keyed {
+        windows.push(w);
+    }
     (!windows.is_empty()).then_some(Body::Plan { windows })
 }
 
@@ -560,9 +562,11 @@ impl super::Adapter for Claude {
     fn user(&mut self, text: &str, images: &[String]) -> Vec<String> {
         let a = self.a;
         // Each picture before the words, as Claude Code's own paste puts them: an image block of its bytes.
-        let mut content = List::with_capacity_in(images.len() + 1, a);
+        let mut content = List::with_capacity_in(images.len().min(super::MAX_PICTURES) + 1, a);
         let mut remaining = super::PICTURE_BYTES;
-        content.extend(images.iter().map(|p| image_block(p, &mut remaining, a)));
+        for path in images {
+            content.push(image_block(path, &mut remaining, a));
+        }
         if !text.is_empty() || content.is_empty() {
             content.push(value!(in a; {"type": "text", "text": text}));
         }

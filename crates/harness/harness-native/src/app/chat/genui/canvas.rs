@@ -4,6 +4,7 @@
 //! pass (harness-native-render vector.rs, the `Vector` paint). Inks are tones and series slots (`hn.GenTone`), never
 //! colours. Den's Canvas (den/repl/src/ui/types.ts `CanvasProps`, `ShapeProps`), drawn with harness's primitives.
 use super::*;
+use crate::app::{count, scalar};
 use harness_native_ui_layout_api::Aspect;
 use harness_native_ui_look_api::{Rgba, Stroke};
 use harness_native_ui_input_api::{Action, HitBox, Hoverable};
@@ -22,13 +23,15 @@ pub(super) const IDENTITY: Affine = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 /// `outer` after `inner`: a point goes through `inner`, then `outer` (a Group's transform round its child's).
 pub(super) fn compose(p: Affine, c: Affine) -> Affine {
+    let [pa, pb, pc, pd, pe, pf] = p;
+    let [ca, cb, cc, cd, ce, cf] = c;
     [
-        p[0] * c[0] + p[2] * c[1],
-        p[1] * c[0] + p[3] * c[1],
-        p[0] * c[2] + p[2] * c[3],
-        p[1] * c[2] + p[3] * c[3],
-        p[0] * c[4] + p[2] * c[5] + p[4],
-        p[1] * c[4] + p[3] * c[5] + p[5],
+        pa * ca + pc * cb,
+        pb * ca + pd * cb,
+        pa * cc + pc * cd,
+        pb * cc + pd * cd,
+        pa * ce + pc * cf + pe,
+        pb * ce + pd * cf + pf,
     ]
 }
 
@@ -64,16 +67,17 @@ pub(super) struct Link {
 }
 
 /// Pose `p` as a transform: scaled and turned about the user origin, then moved.
-fn place(p: [f32; 5]) -> Affine {
-    let (sn, cs) = p[3].to_radians().sin_cos();
-    [cs * p[2], sn * p[2], -sn * p[2], cs * p[2], p[0], p[1]]
+fn place([x, y, scale, degrees, _]: [f32; 5]) -> Affine {
+    let (sn, cs) = degrees.to_radians().sin_cos();
+    [cs * scale, sn * scale, -sn * scale, cs * scale, x, y]
 }
 
 /// A chain's transform and opacity with each level at the pose `at(level)` gives.
-fn fold(chain: &[Link], at: impl Fn(usize) -> [f32; 5]) -> (Affine, f32) {
+fn fold(chain: &[Link], at: impl Fn(usize, &Link) -> [f32; 5]) -> (Affine, f32) {
     chain.iter().enumerate().fold((IDENTITY, 1.0), |(m, a), (i, l)| {
-        let p = at(i);
-        (compose(m, compose(place(p), l.pre)), a * p[4].clamp(0.0, 1.0))
+        let p = at(i, l);
+        let [.., opacity] = p;
+        (compose(m, compose(place(p), l.pre)), a * opacity.clamp(0.0, 1.0))
     })
 }
 
@@ -133,24 +137,27 @@ impl Shape {
 pub(super) fn put_shape(v: View<'_>, s: &Shape) {
     let m = if s.m == IDENTITY { [0.0; 6] } else { s.m };
     // A transform whose first four are all 0 reads as none; nudge one so a shape scaled to nothing stays nothing.
-    let m = if m[..4].iter().all(|x| *x == 0.0) && s.m != IDENTITY { [1e-9, 0.0, 0.0, 1e-9, m[4], m[5]] } else { m };
+    let [ma, mb, mc, md, me, mf] = m;
+    let (ma, md) = if [ma, mb, mc, md] == [0.0; 4] && s.m != IDENTITY { (1e-9, 1e-9) } else { (ma, md) };
+    let [view_x, view_y, view_w, view_h] = s.view;
+    let [inset_l, inset_t, inset_r, inset_b] = s.inset;
     let want = Vector {
         d: s.d.as_str().into(),
-        view_x: s.view[0],
-        view_y: s.view[1],
-        view_w: s.view[2],
-        view_h: s.view[3],
+        view_x,
+        view_y,
+        view_w,
+        view_h,
         fit: s.fit,
-        ma: m[0],
-        mb: m[1],
-        mc: m[2],
-        md: m[3],
-        me: m[4],
-        mf: m[5],
-        inset_l: s.inset[0],
-        inset_t: s.inset[1],
-        inset_r: s.inset[2],
-        inset_b: s.inset[3],
+        ma,
+        mb,
+        mc,
+        md,
+        me,
+        mf,
+        inset_l,
+        inset_t,
+        inset_r,
+        inset_b,
         stroke_w: s.width,
         stroke_fixed: s.fixed,
         even_odd: s.even_odd,
@@ -205,31 +212,36 @@ pub(super) fn ink(world: WorldRef<'_>, name: &str, opacity: f32) -> Result<Optio
 }
 
 fn num(node: &Value, name: &str) -> Option<f32> {
-    prop(node, name).as_f64().filter(|v| v.is_finite()).map(|v| v as f32)
+    num_of(prop(node, name))
 }
 
 /// A transform prop: `[a, b, c, d, e, f]`.
 fn matrix(node: &Value, name: &str) -> Result<Affine, String> {
-    match prop(node, name) {
-        Value::Null => Ok(IDENTITY),
-        Value::List(a) if a.len() == 6 && a.iter().all(|x| x.as_f64().is_some_and(f64::is_finite)) => {
-            let n: Vec<f32> = a.iter().map(|x| x.as_f64().unwrap_or(0.0) as f32).collect();
-            Ok([n[0], n[1], n[2], n[3], n[4], n[5]])
-        }
-        v => Err(format!("{name}={v:?} is not a transform: six numbers [a, b, c, d, e, f]")),
+    let v = prop(node, name);
+    if matches!(v, Value::Null) {
+        return Ok(IDENTITY);
     }
+    let invalid = || format!("{name}={v:?} is not a transform: six numbers [a, b, c, d, e, f]");
+    let mut matrix = IDENTITY;
+    let values = v.as_list().filter(|a| a.len() == matrix.len()).ok_or_else(invalid)?;
+    for (component, value) in matrix.iter_mut().zip(values) {
+        *component = num_of(value).ok_or_else(invalid)?;
+    }
+    Ok(matrix)
 }
 
 /// A Canvas's view box: `[x, y, w, h]` or `"x y w h"`; None when not given.
 fn view_box(node: &Value) -> Result<Option<[f32; 4]>, String> {
-    let nums: Vec<f32> = match prop(node, "view") {
+    let nums: Option<Vec<f32>> = match prop(node, "view") {
         Value::Null => return Ok(None),
-        Value::Text(s) => s.split([' ', ',']).filter(|t| !t.is_empty()).filter_map(|t| t.parse().ok()).collect(),
-        Value::List(a) => a.iter().filter_map(Value::as_f64).map(|x| x as f32).collect(),
-        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_) => Vec::new(),
+        Value::Text(s) => s.split([' ', ',']).filter(|t| !t.is_empty()).take(5).map(|t| t.parse().ok()).collect(),
+        Value::List(a) => a.iter().take(5).map(|v| {
+            v.as_f64().filter(|x| x.abs() <= f64::from(f32::MAX)).map(scalar)
+        }).collect(),
+        Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_) => None,
     };
-    match nums[..] {
-        [x, y, w, h] if w > 0.0 && h > 0.0 && [x, y, w, h].iter().all(|v| v.is_finite()) => Ok(Some([x, y, w, h])),
+    match nums.as_deref() {
+        Some(&[x, y, w, h]) if w > 0.0 && h > 0.0 && [x, y, w, h].iter().all(|v| v.is_finite()) => Ok(Some([x, y, w, h])),
         _ => Err(format!("view={:?} is not a view box: four numbers, x y width height, the last two above 0", prop(node, "view"))),
     }
 }
@@ -275,10 +287,9 @@ fn path_of(node: &Value, alloc: blaze_own::Alloc<'static>) -> Result<(String, bo
                 Value::Text(s) => s.split([' ', ',']).filter(|t| !t.is_empty()).filter_map(|t| t.parse().ok()).collect(),
                 Value::List(a) => a
                     .iter()
-                    .flat_map(|p| match p {
-                        Value::List(xy) => xy.iter().filter_map(Value::as_f64).map(|x| x as f32).collect::<Vec<_>>(),
-                        x => x.as_f64().map(|x| x as f32).into_iter().collect(),
-                    })
+                    .flat_map(|p| p.as_list().unwrap_or_else(|| std::slice::from_ref(p)))
+                    .filter_map(Value::as_f64)
+                    .map(scalar)
                     .collect(),
                 Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_) | Value::Map(_) => Vec::new(),
             };
@@ -289,9 +300,10 @@ fn path_of(node: &Value, alloc: blaze_own::Alloc<'static>) -> Result<(String, bo
                 return Err(format!("<{kind}> has {} points: it draws at most {MAX_POINTS}", pts.len() / 2));
             }
             let closed = prop(node, "closed").as_bool().unwrap_or(false);
-            let mut d = String::with_capacity(pts.len() * 8); // alloc: the path data the shape's Vector keeps
-            for (i, p) in pts.chunks(2).enumerate() {
-                d.push_str(&format!("{}{} {}", if i == 0 { 'M' } else { 'L' }, p[0], p[1]));
+            let mut d = String::with_capacity(pts.len().min(2 * MAX_POINTS) * 8); // alloc: the path data the shape's Vector keeps
+            for (i, pair) in pts.chunks_exact(2).enumerate() {
+                let [x, y] = pair else { return Err(format!("<{kind}> needs pairs of points")) };
+                d.push_str(&format!("{}{x} {y}", if i == 0 { 'M' } else { 'L' }));
             }
             if closed {
                 d.push('Z');
@@ -335,7 +347,7 @@ fn flatten(
             flatten(world, kids, &links, view, out, depth + 1, alloc)?;
             continue;
         }
-        let (own, _) = fold(&links, |i| links[i].pose);
+        let (own, _) = fold(&links, |_, link| link.pose);
         // The poses' opacity is folded in as they spring ([`canvas`]); these are the inks' own.
         let fill_op = num(node, "fillOpacity").unwrap_or(1.0);
         let stroke_op = num(node, "strokeOpacity").unwrap_or(1.0);
@@ -396,13 +408,13 @@ pub(super) fn canvas(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) -> Resul
     let (w, h) = (points(node, "width"), points(node, "height"));
     let size = match (w, h, view) {
         (Some(w), Some(h), _) => Size { w: Sizing::fixed(w), h: Sizing::fixed(h) },
-        (Some(w), None, Some(vb)) => Size { w: Sizing::fixed(w), h: Sizing::fixed(w * vb[3] / vb[2]) },
-        (None, Some(h), Some(vb)) => Size { w: Sizing::fixed(h * vb[2] / vb[3]), h: Sizing::fixed(h) },
+        (Some(w), None, Some([_, _, vw, vh])) => Size { w: Sizing::fixed(w), h: Sizing::fixed(w * vh / vw) },
+        (None, Some(h), Some([_, _, vw, vh])) => Size { w: Sizing::fixed(h * vw / vh), h: Sizing::fixed(h) },
         (Some(w), None, None) => Size { w: Sizing::fixed(w), h: Sizing::fixed(160.0) },
         (None, Some(h), None) => Size { w: Sizing::GROW, h: Sizing::fixed(h) },
         // A view box alone: drawn at one point a unit, up to the room's width, keeping its shape.
-        (None, None, Some(vb)) => {
-            let w = vb[2].clamp(16.0, 640.0);
+        (None, None, Some([_, _, vw, _])) => {
+            let w = vw.clamp(16.0, 640.0);
             Size { w: Sizing { kind: SizeKind::Grow, value: 1.0, min: 0.0, max: w }, h: Sizing::FIT }
         }
         (None, None, None) => Size { w: Sizing::GROW, h: Sizing::fixed(160.0) },
@@ -412,7 +424,7 @@ pub(super) fn canvas(v: View<'_>, node: &Value, b: &mut Budget<'_, '_>) -> Resul
     }
     // Kept to its view box's shape when only that sizes it.
     let aspect = match (w, h, view) {
-        (None, None, Some(vb)) => Some(Aspect { ratio: vb[2] / vb[3] }),
+        (None, None, Some([_, _, vw, vh])) => Some(Aspect { ratio: vw / vh }),
         (Some(_), _, _) | (None, Some(_), _) | (None, None, None) => None,
     };
     match aspect {
@@ -487,42 +499,40 @@ fn sprung(e: EntityView<'_>, s: &Shape, now: f32, tune: Tune) -> (Affine, f32, b
     let dt = if fresh { 0.0 } else { (now - sp.at).clamp(0.0, 0.1) };
     let hot = e.try_cloned::<&harness_native_api::HoverAmt>().map_or(0.0, |h| h.spring.x.clamp(0.0, 1.0));
     let hover = prop(&s.node, "hover");
-    let target = |i: usize| {
-        let mut p = s.chain[i].pose;
+    let target = |i: usize, link: &Link| {
+        let mut p = link.pose;
         if i + 1 == s.chain.len() && hot > 0.0 {
-            for (j, k) in ["x", "y", "scale", "rotate", "opacity"].iter().enumerate() {
+            for (value, k) in p.iter_mut().zip(["x", "y", "scale", "rotate", "opacity"]) {
                 if let Some(h) = num_of(at(hover, k)) {
-                    p[j] += (h - p[j]) * hot;
+                    *value += (h - *value) * hot;
                 }
             }
         }
         p
     };
     let mut going = false;
-    for i in 0..n {
-        let t = target(i);
-        for j in 0..5 {
-            let spr = &mut sp.lv[i][j];
+    for (i, (level, link)) in sp.lv.iter_mut().zip(&s.chain).enumerate() {
+        for (spr, t) in level.iter_mut().zip(target(i, link)) {
             if fresh || tune.omega <= 0.0 {
-                *spr = Spring::at(t[j]);
-            } else if harness_native_api::settle(spr, t[j], tune, dt) {
+                *spr = Spring::at(t);
+            } else if harness_native_api::settle(spr, t, tune, dt) {
                 going = true;
             } else {
-                *spr = Spring::at(t[j]);
+                *spr = Spring::at(t);
             }
         }
     }
-    sp.n = n as u8;
+    sp.n = u8::try_from(n).unwrap_or(u8::MAX);
     sp.at = now;
     if e.try_cloned::<&ShapeSprings>() != Some(sp) {
         e.set(sp);
     }
-    let (m, a) = fold(&s.chain, |i| if i < n { sp.lv[i].map(|x| x.x) } else { target(i) });
+    let (m, a) = fold(&s.chain, |i, link| sp.lv.get(i).map_or_else(|| target(i, link), |level| level.map(|x| x.x)));
     (m, a, going)
 }
 
 fn num_of(v: &Value) -> Option<f32> {
-    v.as_f64().filter(|x| x.is_finite()).map(|x| x as f32)
+    v.as_f64().filter(|x| x.is_finite()).map(scalar)
 }
 
 /// `v`'s onClick (a Canvas's or a shape's), sending its `value` (null when it has none).
@@ -560,7 +570,7 @@ fn shape_input(sv: View<'_>, s: &Shape, cell: &str, a: crate::proto::H, room: La
 fn bounds(s: &Shape, room: Laid, alloc: blaze_own::Alloc<'static>) -> Option<HitBox> {
     let mut pts: Vec<[f32; 2]> = Vec::new(); // alloc: one shape's outline points, dropped
     if let Some(t) = &s.text {
-        let w = t.s.chars().count() as f32 * t.size * 0.6;
+        let w = count(t.s.chars().count()) * t.size * 0.6;
         let x0 = t.x - w * f32::from(t.anchor) * 0.5;
         pts.extend([[x0, t.y - t.size], [x0 + w, t.y + t.size * 0.3]]);
     }
@@ -568,17 +578,19 @@ fn bounds(s: &Shape, room: Laid, alloc: blaze_own::Alloc<'static>) -> Option<Hit
         use harness_native_render::vector::Seg;
         for seg in harness_native_render::vector::segments(&s.d, alloc).ok()? {
             match seg {
-                Seg::Move(p) | Seg::Line(p) => pts.push([p[0] as f32, p[1] as f32]),
-                Seg::Quad(a, p) => pts.extend([[a[0] as f32, a[1] as f32], [p[0] as f32, p[1] as f32]]),
-                Seg::Cubic(a, c, p) => pts.extend([a, c, p].map(|q| [q[0] as f32, q[1] as f32])),
+                Seg::Move(p) | Seg::Line(p) => pts.push(p.map(scalar)),
+                Seg::Quad(a, p) => pts.extend([a.map(scalar), p.map(scalar)]),
+                Seg::Cubic(a, c, p) => pts.extend([a, c, p].map(|q| q.map(scalar))),
                 Seg::Close => {}
             }
         }
     }
-    let m = s.m;
-    let (bw, bh) = ((room.w - s.inset[0] - s.inset[2]).max(0.0), (room.h - s.inset[1] - s.inset[3]).max(0.0));
-    let [vx, vy, vw, vh] = if s.view[2] > 0.0 && s.view[3] > 0.0 { s.view } else { [0.0, 0.0, bw.max(1e-6), bh.max(1e-6)] };
-    let (mut sx, mut sy, mut ox, mut oy) = (bw / vw, bh / vh, s.inset[0], s.inset[1]);
+    let [ma, mb, mc, md, me, mf] = s.m;
+    let [left, top, right, bottom] = s.inset;
+    let (bw, bh) = ((room.w - left - right).max(0.0), (room.h - top - bottom).max(0.0));
+    let [_, _, width, height] = s.view;
+    let [vx, vy, vw, vh] = if width > 0.0 && height > 0.0 { s.view } else { [0.0, 0.0, bw.max(1e-6), bh.max(1e-6)] };
+    let (mut sx, mut sy, mut ox, mut oy) = (bw / vw, bh / vh, left, top);
     if s.fit == VectorFit::Meet {
         let k = sx.min(sy);
         (ox, oy) = (ox + (bw - vw * k) * 0.5, oy + (bh - vh * k) * 0.5);
@@ -587,7 +599,7 @@ fn bounds(s: &Shape, room: Laid, alloc: blaze_own::Alloc<'static>) -> Option<Hit
     let pad = s.width * 0.5 * sx.max(sy).max(1.0);
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for [x, y] in pts {
-        let (ux, uy) = (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
+        let (ux, uy) = (ma * x + mc * y + me, mb * x + md * y + mf);
         let (px, py) = (ox + (ux - vx) * sx, oy + (uy - vy) * sy);
         (x0, y0, x1, y1) = (x0.min(px), y0.min(py), x1.max(px), y1.max(py));
     }

@@ -7,6 +7,7 @@
 //! byte and what was wrong there.
 use blaze_own::{Alloc, Vec};
 use blaze_text::{Put, Show, Shown, Writes};
+use crate::numeric::to_u32;
 
 /// One element of a path, every point absolute (user units, y down).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,9 +87,7 @@ struct Lexer<'a> {
 
 impl Lexer<'_> {
     fn skip(&mut self) {
-        while self.i < self.s.len()
-            && (self.s[self.i].is_ascii_whitespace() || self.s[self.i] == b',')
-        {
+        while self.s.get(self.i).is_some_and(|&b| b.is_ascii_whitespace() || b == b',') {
             self.i += 1;
         }
     }
@@ -131,10 +130,10 @@ impl Lexer<'_> {
             }
         }
         self.i = i;
-        core::str::from_utf8(&self.s[start..i])
-            .ok()
-            .and_then(|t| blaze_text::parse_all::<f64>(t).ok())
-            .ok_or(PathError { at: start, why: PathWhy::BadNumber })
+        let invalid = || PathError { at: start, why: PathWhy::BadNumber };
+        let bytes = self.s.get(start..i).ok_or_else(invalid)?;
+        let text = core::str::from_utf8(bytes).map_err(|_| invalid())?;
+        blaze_text::parse_all::<f64>(text).map_err(|_| invalid())
     }
 
     fn flag(&mut self) -> Result<bool, PathError> {
@@ -166,12 +165,13 @@ pub fn segments<'a>(d: &str, alloc: Alloc<'a>) -> Result<Vec<Seg, Alloc<'a>>, Pa
     loop {
         let rel = cmd.is_ascii_lowercase();
         let up = cmd.to_ascii_uppercase();
-        let base = if rel { cur } else { [0.0, 0.0] };
+        let [x, y] = cur;
+        let [bx, by] = if rel { cur } else { [0.0, 0.0] };
         let pt = |lx: &mut Lexer<'_>| -> Result<[f64; 2], PathError> {
-            Ok([base[0] + lx.number()?, base[1] + lx.number()?])
+            Ok([bx + lx.number()?, by + lx.number()?])
         };
         let reflect = |kind: u8| match last_c {
-            Some((k, c)) if k == kind => [2.0 * cur[0] - c[0], 2.0 * cur[1] - c[1]],
+            Some((k, [cx, cy])) if k == kind => [2.0 * x - cx, 2.0 * y - cy],
             Some(_) | None => cur,
         };
         match up {
@@ -193,14 +193,12 @@ pub fn segments<'a>(d: &str, alloc: Alloc<'a>) -> Result<Vec<Seg, Alloc<'a>>, Pa
                 last_c = None;
             }
             b'H' => {
-                let x = lx.number()? + if rel { cur[0] } else { 0.0 };
-                cur = [x, cur[1]];
+                cur = [lx.number()? + bx, y];
                 out.push(Seg::Line(cur));
                 last_c = None;
             }
             b'V' => {
-                let y = lx.number()? + if rel { cur[1] } else { 0.0 };
-                cur = [cur[0], y];
+                cur = [x, lx.number()? + by];
                 out.push(Seg::Line(cur));
                 last_c = None;
             }
@@ -281,7 +279,7 @@ pub fn flatten<'a>(
             *total += 1;
         }
     };
-    let dist = |a: [f32; 2], b: [f32; 2]| f64::from((a[0] - b[0]).hypot(a[1] - b[1]));
+    let dist = |[ax, ay]: [f32; 2], [bx, by]: [f32; 2]| f64::from((ax - bx).hypot(ay - by));
     for s in segs {
         match *s {
             Seg::Move(p) => {
@@ -301,13 +299,14 @@ pub fn flatten<'a>(
                     push(&mut cur, to(at), &mut total, &mut cut);
                 }
                 // A quadratic's deviation from its chord is a quarter of |p0 - 2c + p1|; n pieces divide it by n^2.
-                let (a, cc, b) = (to(at), to(c), to(p));
-                let dev = f64::from((a[0] - 2.0 * cc[0] + b[0]).hypot(a[1] - 2.0 * cc[1] + b[1])) * 0.25;
-                let n = ((dev / tol).sqrt().ceil() as usize).clamp(1, 256);
+                let ([ax, ay], [cx, cy], [bx, by]) = (to(at), to(c), to(p));
+                let dev = f64::from((ax - 2.0 * cx + bx).hypot(ay - 2.0 * cy + by)) * 0.25;
+                let n = to_u32((dev / tol).sqrt().ceil()).clamp(1, 256);
+                let ([ax, ay], [cx, cy], [px, py]) = (at, c, p);
                 for i in 1..=n {
-                    let t = i as f64 / n as f64;
+                    let t = f64::from(i) / f64::from(n);
                     let u = 1.0 - t;
-                    let q = [0, 1].map(|k| u * u * at[k] + 2.0 * u * t * c[k] + t * t * p[k]);
+                    let q = [(ax, cx, px), (ay, cy, py)].map(|(a, c, p)| u * u * a + 2.0 * u * t * c + t * t * p);
                     push(&mut cur, to(q), &mut total, &mut cut);
                 }
                 at = p;
@@ -320,12 +319,13 @@ pub fn flatten<'a>(
                 // The control polygon bounds the curve; its excess over the chord bounds the flattening error.
                 let poly = dist(a, k1) + dist(k1, k2) + dist(k2, b);
                 let dev = (poly - dist(a, b)).max(0.0);
-                let n = ((dev / tol).sqrt().ceil() as usize).min(255) + 1;
+                let n = to_u32((dev / tol).sqrt().ceil()).min(255) + 1;
+                let ([ax, ay], [bx, by], [cx, cy], [px, py]) = (at, c1, c2, p);
                 for i in 1..=n {
-                    let t = i as f64 / n as f64;
+                    let t = f64::from(i) / f64::from(n);
                     let u = 1.0 - t;
-                    let q = [0, 1].map(|k| {
-                        u * u * u * at[k] + 3.0 * u * u * t * c1[k] + 3.0 * u * t * t * c2[k] + t * t * t * p[k]
+                    let q = [(ax, bx, cx, px), (ay, by, cy, py)].map(|(a, b, c, p)| {
+                        u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * p
                     });
                     push(&mut cur, to(q), &mut total, &mut cut);
                 }
@@ -353,7 +353,8 @@ fn arc_cubics(
     b: [f64; 2],
     out: &mut Vec<Seg, Alloc<'_>>,
 ) {
-    let (mut rx, mut ry) = (r[0].abs(), r[1].abs());
+    let [mut rx, mut ry] = r.map(f64::abs);
+    let ([ax, ay], [bx, by]) = (a, b);
     if a == b {
         return;
     }
@@ -362,7 +363,7 @@ fn arc_cubics(
         return;
     }
     let (sn, cs) = rot_deg.to_radians().sin_cos();
-    let (hx, hy) = ((a[0] - b[0]) * 0.5, (a[1] - b[1]) * 0.5);
+    let (hx, hy) = ((ax - bx) * 0.5, (ay - by) * 0.5);
     let (x1, y1) = (cs * hx + sn * hy, -sn * hx + cs * hy);
     let lam = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry);
     if lam > 1.0 {
@@ -378,7 +379,7 @@ fn arc_cubics(
     }
     let (cxp, cyp) = (co * rx * y1 / ry, -co * ry * x1 / rx);
     let (cx, cy) =
-        (cs * cxp - sn * cyp + (a[0] + b[0]) * 0.5, sn * cxp + cs * cyp + (a[1] + b[1]) * 0.5);
+        (cs * cxp - sn * cyp + (ax + bx) * 0.5, sn * cxp + cs * cyp + (ay + by) * 0.5);
     let angle = |ux: f64, uy: f64, vx: f64, vy: f64| (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
     let t1 = angle(1.0, 0.0, (x1 - cxp) / rx, (y1 - cyp) / ry);
     let mut dt = angle((x1 - cxp) / rx, (y1 - cyp) / ry, (-x1 - cxp) / rx, (-y1 - cyp) / ry);
@@ -387,8 +388,8 @@ fn arc_cubics(
     } else if sweep && dt < 0.0 {
         dt += core::f64::consts::TAU;
     }
-    let n = (dt.abs() / core::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
-    let step = dt / n as f64;
+    let n = to_u32((dt.abs() / core::f64::consts::FRAC_PI_2).ceil()).clamp(1, 4);
+    let step = dt / f64::from(n);
     let k = 4.0 / 3.0 * (step / 4.0).tan();
     // A point of the ellipse at parameter t, and its derivative.
     let at = |t: f64| {
@@ -401,12 +402,13 @@ fn arc_cubics(
     };
     let mut p0 = a;
     for i in 0..n {
-        let (ta, tb) = (t1 + step * i as f64, t1 + step * (i + 1) as f64);
+        let (ta, tb) = (t1 + step * f64::from(i), t1 + step * f64::from(i + 1));
         let p3 = if i + 1 == n { b } else { at(tb) };
-        let (da, db) = (dir(ta), dir(tb));
+        let ([dax, day], [dbx, dby]) = (dir(ta), dir(tb));
+        let ([x0, y0], [x3, y3]) = (p0, p3);
         out.push(Seg::Cubic(
-            [p0[0] + k * da[0], p0[1] + k * da[1]],
-            [p3[0] - k * db[0], p3[1] - k * db[1]],
+            [x0 + k * dax, y0 + k * day],
+            [x3 - k * dbx, y3 - k * dby],
             p3,
         ));
         p0 = p3;

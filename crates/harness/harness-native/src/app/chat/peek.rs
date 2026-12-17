@@ -257,7 +257,7 @@ impl App {
             c.rect = new.rect;
         }
         if let Some((c, _)) = &st.peek.hot {
-            let hot = InlineHot { tag: c.index as u32, pressed: self.pointer.down };
+            let hot = InlineHot { tag: u32::try_from(c.index).unwrap_or(u32::MAX), pressed: self.pointer.down };
             let e = w.entity_from_id(c.node);
             if e.try_cloned::<&InlineHot>() != Some(hot) {
                 e.set(hot);
@@ -291,7 +291,8 @@ impl App {
         let shown = open.as_ref().map(|_| [("anchor", "hn.ChatPeekAnchor", ()), ("card", "hn.ChatPeek", ())]);
         view::for_each_of(slot, shown.into_iter().flatten(), |_, (), _| {});
         let (Some(c), Some(anchor), Some(card)) = (open, slot.part("anchor"), slot.part("card")) else { return };
-        let laid = Laid { x: c.rect[0], y: c.rect[1], w: c.rect[2], h: c.rect[3] };
+        let [x, y, w, h] = c.rect;
+        let laid = Laid { x, y, w, h };
         if anchor.entity().try_cloned::<&Laid>() != Some(laid) {
             anchor.set(laid);
         }
@@ -359,7 +360,7 @@ impl App {
             new = !seen_refs.is_empty();
             p.refs = refs;
             // Each page once (the link keeps what it was told): its chip's favicon, its card ready for a hover.
-            let mut asks = with alloc = alloc { CapVec::with_capacity(urls.len()) };
+            let mut asks = with alloc = alloc { CapVec::with_capacity(urls.len().min(PAGES_MAX)) };
             with alloc = alloc { asks.extend_from_iter(urls.iter().map(Said::as_str)) }
             self.link.pages(&asks);
             asks.drop_with(alloc);
@@ -514,12 +515,11 @@ impl App {
                 let size = node.entity().try_cloned::<&TextStyle>().unwrap_or_default().size;
                 let inset = size * CHIP_INSET_EM;
                 for (index, t) in m.tags.iter().enumerate() {
-                    let hit = spans_of(&lay, t.start, t.end).into_iter().find(|r| {
-                        let (x0, y0) = (l.x + r[0] - inset, l.y + r[1]);
-                        x >= x0 && x < x0 + r[2] + 2.0 * inset && y >= y0 && y < y0 + r[3]
+                    let hit = spans_of(&lay, t.start, t.end).into_iter().find_map(|[left, top, width, height]| {
+                        let (x0, y0, w) = (l.x + left - inset, l.y + top, width + 2.0 * inset);
+                        (x >= x0 && x < x0 + w && y >= y0 && y < y0 + height).then_some([x0, y0, w, height])
                     });
-                    if let Some(r) = hit {
-                        let rect = [l.x + r[0] - inset, l.y + r[1], r[2] + 2.0 * inset, r[3]];
+                    if let Some(rect) = hit {
                         found = Some(Chip { node: node.id(), index, tag: t.tag.clone(), rect });
                         break;
                     }
@@ -571,8 +571,9 @@ impl App {
                         page_view = Some(view.unwrap_or(PageView { url: url.as_str().into(), key: 0, ready: false }));
                     }
                     Ok(target) => {
-                        let n = crate::look::width(w, "inline_peek_lines") as usize;
-                        let entries = crate::look::width(w, "inline_peek_entries") as usize;
+                        let limit = |name| usize::try_from(crate::app::whole(crate::look::width(w, name))).unwrap_or(usize::MAX);
+                        let n = limit("inline_peek_lines");
+                        let entries = limit("inline_peek_entries");
                         let file_alloc = st.peek.alloc;
                         let peeked = &*st.peek.files.get_or_insert_with(target.as_str(), |path| {
                             with alloc = file_alloc { (said(path, file_alloc), peek_place(path, n, entries)) }
@@ -597,7 +598,7 @@ impl App {
                             }
                             Peeked::Note(note) => lines.push(("why", "hn.PeekMeta", Line::Words(said(note, alloc)))),
                             Peeked::Folder { entries, more } => {
-                                let mut copy = CapVec::with_capacity(entries.len());
+                                let mut copy = CapVec::with_capacity(entries.len().min(256));
                                 for (k, d, name) in entries.iter() {
                                     copy.push((said(k, alloc), *d, said(name, alloc)));
                                 }
@@ -1133,7 +1134,7 @@ fn unread(path: &str, why: &std::io::Error, alloc: Alloc<'_>) -> Peeked {
 
 /// `bytes` as text, each run that is not UTF-8 one U+FFFD (as `String::from_utf8_lossy`).
 fn lossy(bytes: &[u8]) -> Said using alloc: Alloc<'_> {
-    let mut out = Said::with_capacity(bytes.len());
+    let mut out = Said::with_capacity(bytes.len().min(16 << 10));
     for chunk in bytes.utf8_chunks() {
         out.push_str(chunk.valid());
         if !chunk.invalid().is_empty() {
@@ -1168,7 +1169,7 @@ pub(super) fn peek_place(target: &str, n: usize, entries: usize) -> Peeked using
     // Bounded: FILE_PEEK_BYTES, more for a line further in (a window's worth a 200 lines, at most 64), never the whole of
     // a large file. A std `Vec`: `Read::read_to_end` fills one (the driver seam).
     let mut buf = Vec::new();
-    let limit = FILE_PEEK_BYTES * (1 + from as u64 / 200).min(64);
+    let limit = FILE_PEEK_BYTES * (1 + u64::try_from(from).unwrap_or(u64::MAX) / 200).min(64);
     if let Err(e) = f.take(limit).read_to_end(&mut buf) {
         return unread(path, &e, alloc);
     }
@@ -1215,7 +1216,7 @@ fn folder(path: &str, n: usize) -> Peeked using alloc: Alloc<'_> {
     all.sort_unstable_by(|(fb, b), (fa, a)| fa.cmp(fb).then_with(|| folded(a).cmp(folded(b))).then_with(|| a.cmp(b)));
     let more = all.len().saturating_sub(n);
     let take = all.len().min(n);
-    let mut entries = CapVec::with_capacity(take);
+    let mut entries = CapVec::with_capacity(take.min(256));
     for (i, (file, name)) in core::iter::from_fn(|| all.pop()).take(take).enumerate() {
         let drawing = files::drawing(files::kind_at(&name, !file));
         entries.push((text_in(alloc, |o| o.str("e").int(i)), drawing, name));

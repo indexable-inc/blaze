@@ -4,6 +4,7 @@
 //! glyphs and formula outlines for the atlas. Shaping, breaking, bidi, carets and hits are den's own (text/shaper.rs).
 use super::font::{FontSource, RasterTarget};
 use crate::math::PathSeg;
+use crate::numeric::to_f32;
 use objc2_core_foundation::{
     CFArray, CFData, CFDictionary, CFNumber, CFRange, CFRetained, CFString, CFType,
     CGFloat, CGPoint, CGRect, CGSize,
@@ -219,47 +220,48 @@ impl FontSource for Font {
 
     fn size(&self) -> f32 {
         // SAFETY: a plain getter on a live font.
-        unsafe { self.0.size() as f32 }
+        to_f32(unsafe { self.0.size() })
     }
 
     fn ascent(&self) -> f32 {
         // SAFETY: a plain metric getter.
-        unsafe { self.0.ascent() as f32 }
+        to_f32(unsafe { self.0.ascent() })
     }
 
     fn descent(&self) -> f32 {
         // SAFETY: a plain metric getter.
-        unsafe { self.0.descent() as f32 }
+        to_f32(unsafe { self.0.descent() })
     }
 
     fn cap_height(&self) -> f32 {
         // SAFETY: a plain metric getter.
-        unsafe { self.0.cap_height() as f32 }
+        to_f32(unsafe { self.0.cap_height() })
     }
 
     fn x_height(&self) -> f32 {
         // SAFETY: a plain metric getter.
-        unsafe { self.0.x_height() as f32 }
+        to_f32(unsafe { self.0.x_height() })
     }
 
     fn underline_thickness(&self) -> f32 {
         // SAFETY: a plain metric getter.
-        unsafe { self.0.underline_thickness() as f32 }
+        to_f32(unsafe { self.0.underline_thickness() })
     }
 
     fn glyph(&self, ch: char) -> u16 {
         let mut units = [0u16; 2];
-        let n = ch.encode_utf16(&mut units).len();
+        let Ok(n) = isize::try_from(ch.encode_utf16(&mut units).len()) else { return 0 };
         let mut glyphs = [0u16; 2];
         // SAFETY: both buffers hold two units and at most `n` (one or two) are read and written.
         let found = unsafe {
             self.0.glyphs_for_characters(
                 NonNull::from(&mut units).cast(),
                 NonNull::from(&mut glyphs).cast(),
-                n as isize,
+                n,
             )
         };
-        if found { glyphs[0] } else { 0 }
+        let [first, _] = glyphs;
+        if found { first } else { 0 }
     }
 
     /// The font's own advance with Apple's tracking for the size, which is not always the `trak` table as HarfRust reads
@@ -291,9 +293,11 @@ impl FontSource for Font {
             let data = unsafe {
                 ct.get().table(u32::from_be_bytes(tag.to_be_bytes()), CTFontTableOptions(0))
             }?;
-            Some(Blob::from(Arc::new(SharedTable(data)) as Arc<dyn AsRef<[u8]> + Send + Sync>))
+            let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(SharedTable(data));
+            Some(Blob::from(bytes))
         };
-        Some((Source::from(Arc::new(tables) as Arc<dyn Fn(Tag) -> Option<Blob> + Send + Sync>), 0))
+        let reader: Arc<dyn Fn(Tag) -> Option<Blob> + Send + Sync> = Arc::new(tables);
+        Some((Source::from(reader), 0))
     }
 
     /// `kCTFontFeatureSettingsAttribute`'s OpenType settings.
@@ -322,7 +326,9 @@ impl FontSource for Font {
             {
                 let tag = tag.to_string();
                 if let (Ok(t), Some(v)) = (<[u8; 4]>::try_from(tag.as_bytes()), value.as_i64()) {
-                    out.push((u32::from_be_bytes(t), v as u32));
+                    if let Ok(value) = u32::try_from(v) {
+                        out.push((u32::from_be_bytes(t), value));
+                    }
                 }
             }
         }
@@ -335,7 +341,8 @@ impl FontSource for Font {
         // SAFETY: a plain getter on a live font.
         if let Some(dict) = unsafe { self.0.variation() } {
             let n = dict.len();
-            if n == 0 {
+            // The OpenType fvar axis count is a u16.
+            if n == 0 || n > usize::from(u16::MAX) {
                 return out;
             }
             let (mut keys, mut values) = (vec![core::ptr::null(); n], vec![core::ptr::null(); n]);
@@ -351,10 +358,14 @@ impl FontSource for Font {
                 let k = k.downcast_ref::<CFNumber>().and_then(CFNumber::as_i64);
                 let v = v.downcast_ref::<CFNumber>().and_then(CFNumber::as_f64);
                 if let (Some(k), Some(v)) = (k, v) {
-                    out.push((k as u32, v as f32));
+                    if let Ok(tag) = u32::try_from(k) {
+                        out.push((tag, to_f32(v)));
+                    }
                 }
             }
         }
+        // CFDictionary enumeration order is unspecified.
+        out.sort_unstable_by_key(|&(tag, _)| tag);
         out
     }
 
@@ -404,7 +415,7 @@ impl Font {
     /// The line gap the font asks for below its descent, points.
     pub fn leading(&self) -> f32 {
         // SAFETY: a plain metric getter.
-        unsafe { self.0.leading() as f32 }
+        to_f32(unsafe { self.0.leading() })
     }
 
     /// The font's table `tag`, as CoreText hands it over.
@@ -445,7 +456,12 @@ impl Font {
             if n <= 0 {
                 continue;
             }
-            let mut glyphs = vec![0u16; n as usize];
+            let Ok(count) = usize::try_from(n) else { return Vec::new() };
+            // This routine shapes a single grapheme. Reject excessive runs before allocating.
+            if count > usize::from(u16::MAX).saturating_sub(out.len()) {
+                return Vec::new();
+            }
+            let mut glyphs = vec![0u16; count];
             // SAFETY: the buffer holds the run's glyph count.
             unsafe {
                 run.glyphs(
@@ -520,8 +536,11 @@ fn context(buf: &mut [u8], w: usize, h: usize, px: usize) -> Option<Bitmap<'_>> 
     thread_local! {
         static SPACES: (Option<CFRetained<CGColorSpace>>, Option<CFRetained<CGColorSpace>>) = (CGColorSpace::new_device_rgb(), CGColorSpace::new_device_gray());
     }
-    let (space, info) =
-        SPACES.with(|(rgb, gray)| if px == 4 { (rgb.clone(), 1) } else { (gray.clone(), 7) });
+    let Ok((space, info)) =
+        SPACES.try_with(|(rgb, gray)| if px == 4 { (rgb.clone(), 1) } else { (gray.clone(), 7) })
+    else {
+        return None;
+    };
     let space = space?;
     // SAFETY: the checked, nonempty extent fits the slice. RGB+alpha uses four
     // bytes and alpha-only uses one. Bitmap keeps the exclusive borrow until
@@ -546,7 +565,7 @@ pub fn fill_outline(segs: &[PathSeg], fill: bool, stroke: f32, target: RasterTar
     CGContext::set_gray_stroke_color(Some(&ctx), 1.0, 1.0);
     CGContext::translate_ctm(Some(&ctx), tx - f64::from(x0), ty - f64::from(y0));
     CGContext::scale_ctm(Some(&ctx), sx, -sy);
-    let pt = |p: [f32; 2]| (f64::from(p[0]), f64::from(p[1]));
+    let pt = |[x, y]: [f32; 2]| (f64::from(x), f64::from(y));
     let mut open = false;
     let finish = |ctx: &CGContext, open: &mut bool| {
         if *open {

@@ -25,7 +25,8 @@ impl<A: core::alloc::Allocator + Clone> blaze_data::ToValue<A> for Emotion {
 impl<A: core::alloc::Allocator + Clone> blaze_data::FromValue<A> for Emotion {
     fn from_value(c: &blaze_data::Cursor<'_, '_, A>) -> Result<Self, blaze_data::ShapeError<A>> {
         let names = Self::ALL.map(Self::name);
-        c.one_of(&names).map(|i| Self::ALL[i])
+        let i = c.one_of(&names)?;
+        Self::ALL.get(i).copied().ok_or_else(|| c.error(blaze_data::Shape::NoIndex { len: names.len() }))
     }
 }
 

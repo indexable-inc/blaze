@@ -164,7 +164,7 @@ impl<A: Allocator> core::error::Error for CourseError<A> {}
 /// the span from its first `{` to its last `}`.
 fn json_span(text: &str) -> &str {
     match (text.find('{'), text.rfind('}')) {
-        (Some(a), Some(b)) if a < b => &text[a..=b],
+        (Some(a), Some(b)) if a < b => text.get(a..=b).unwrap_or(text),
         (Some(_), Some(_)) | (None, _) | (Some(_), None) => text,
     }
 }
@@ -247,7 +247,7 @@ impl<A: Allocator + Copy> Lesson<A> {
         if !self.steps.iter().any(|s| s.check_id().is_some()) {
             return Err(CourseError::NoCheck { lesson: lesson() });
         }
-        let mut seen: Vec<&str, A> = Vec::with_capacity_in(self.steps.len(), alloc);
+        let mut seen: Vec<&str, A> = Vec::with_capacity_in(self.steps.len().min(STEPS_MAX), alloc);
         for s in self.steps.iter() {
             if let Some(id) = s.check_id() {
                 if id.trim().is_empty() {

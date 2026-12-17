@@ -1,6 +1,6 @@
 //! [`World`] (owning host world backed by `blaze-ecs`) and [`WorldRef`] (lightweight `Copy` handle).
 use crate::checked::record_error;
-use crate::engine::{ResolvedId, WorldCore};
+use crate::engine::{ResolvedId, WorldCore, fatal_error};
 use crate::flecs::{self, FlecsTrait, TraitKind};
 use crate::query::{QueryBuilder, QueryTuple};
 use crate::script::{PropDef, TemplateApplyFn};
@@ -39,7 +39,9 @@ impl<'a> WorldRef<'a> {
     #[must_use]
     pub unsafe fn from_ptr(p: *mut core::ffi::c_void) -> Self {
         let cell = p.cast::<RefCell<WorldCore>>();
-        assert!(!cell.is_null() && cell.is_aligned(), "WorldRef::from_ptr: invalid pointer");
+        if cell.is_null() || !cell.is_aligned() {
+            fatal_error("WorldRef::from_ptr: invalid pointer");
+        }
         // SAFETY: the caller guarantees the original shared cell's provenance,
         // lifetime and thread affinity. RefCell arbitrates all interior borrows.
         Self::from_cell(unsafe { &*cell })
@@ -120,11 +122,14 @@ impl<'a> WorldRef<'a> {
         drop(previous);
     }
 
-    /// Read a typed scene variable, panicking with its name if absent or wrong type.
+    /// Read a required scene variable. Use [`Self::try_var`] for recoverable lookups.
+    /// A missing or mistyped required variable terminates the host with a diagnostic.
     #[must_use]
     pub fn var<T: VarValue>(self, name: &str) -> T {
-        self.try_var::<T>(name)
-            .unwrap_or_else(|| panic!("scene variable `{name}` ({}) is not defined", core::any::type_name::<T>()))
+        match self.try_var::<T>(name) {
+            Some(value) => value,
+            None => fatal_error(&format!("scene variable `{name}` ({}) is not defined", core::any::type_name::<T>())),
+        }
     }
 
     /// Read a typed scene variable if defined with type `T`.
@@ -188,14 +193,17 @@ impl<'a> WorldRef<'a> {
     /// Register component `T` (idempotent).
     pub fn component<T: ComponentId>(self) -> ComponentView<'a> {
         let mut core_mut = self.core.borrow_mut();
-        let idx = core_mut.register_comp::<T>();
-        let entity = core_mut.comps[idx].entity;
-        ComponentView { core: self.core, comp_idx: idx, entity }
+        let comp_idx = core_mut.register_comp::<T>();
+        let entity = comp_idx.and_then(|idx| core_mut.comps.get(idx)).map_or(EcsEntity::NULL, |c| c.entity);
+        ComponentView { core: self.core, comp_idx, entity }
     }
 
     /// [`component`](Self::component) verifying its world name matches `T::NAME`.
     pub fn component_named<T: ComponentId>(self, name: &str) -> ComponentView<'a> {
-        assert_eq!(name, T::NAME, "a component's world name is its type's name");
+        if name != T::NAME {
+            record_error(-1, &format!("component name {name} does not match {}", T::NAME));
+            return ComponentView { core: self.core, comp_idx: None, entity: EcsEntity::NULL };
+        }
         self.component::<T>()
     }
 
@@ -205,7 +213,8 @@ impl<'a> WorldRef<'a> {
         let mut core_mut = self.core.borrow_mut();
         core_mut
             .resolve_comp::<T>()
-            .map_or(Entity(0), |idx| Entity(core_mut.comps[idx].entity.raw()))
+            .and_then(|idx| core_mut.comps.get(idx))
+            .map_or(Entity(0), |c| Entity(c.entity.raw()))
     }
 
     /// Set singleton component `v` (stored on `T`'s own component entity).
@@ -240,8 +249,7 @@ impl<'a> WorldRef<'a> {
     /// Run all scheduled systems once in phase order with timestep `dt`.
     pub fn progress_time(self, dt: f32) -> bool {
         let more = WorldCore::progress_time(self.core, dt.max(f32::MIN_POSITIVE));
-        host::rethrow();
-        more
+        !host::module_failed() && more
     }
 
     /// Run a single system entity once with timestep `dt`.
@@ -250,7 +258,7 @@ impl<'a> WorldRef<'a> {
             return;
         }
         WorldCore::run_system(self.core, EcsEntity::from_raw(system.0), dt);
-        host::rethrow();
+        host::module_failed();
     }
 
     /// Serve a Blaze ECS Explorer HTTP request directly against the underlying `blaze_ecs::World`.
@@ -262,7 +270,12 @@ impl<'a> WorldRef<'a> {
         let (w_alloc, cap) = {
             let mut world = self.core.borrow_mut();
             // The generic Explorer can access any component outside the typed borrow tracker.
-            assert!(world.active_borrows.is_empty(), "Explorer called during a component borrow");
+            if !world.active_borrows.is_empty() {
+                record_error(-1, "Explorer called during a component borrow");
+                let mut out = blaze_own::Vec::new_in(alloc);
+                out.try_extend_from_slice(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n")?;
+                return Ok(out);
+            }
             let w_alloc = world.alloc;
             let cap = with alloc = w_alloc {
                 blaze_ecs_explorer::handle_http_request(world.ecs_mut(), raw_http)?
@@ -283,7 +296,7 @@ impl<'a> WorldRef<'a> {
 /// A registered component handle for declaring Flecs 4.2 relationship and instantiation traits.
 pub struct ComponentView<'a> {
     core: &'a RefCell<WorldCore>,
-    comp_idx: usize,
+    comp_idx: Option<usize>,
     entity: EcsEntity,
 }
 
@@ -291,6 +304,8 @@ impl ComponentView<'_> {
     /// Declare trait `F` on this component/relationship.
     pub fn add_trait<F: FlecsTrait>(self) -> Self {
         let mut core_mut = self.core.borrow_mut();
+        let Some(idx) = self.comp_idx else { return self };
+        let Some(component) = core_mut.comps.get(idx) else { return self };
         let b = core_mut.ecs().builtins();
         let alloc = core_mut.alloc;
         let tag = match F::TRAIT {
@@ -301,7 +316,7 @@ impl ComponentView<'_> {
             TraitKind::Traversable => b.traversable,
             TraitKind::DontFragment => b.dont_fragment,
             TraitKind::Sparse => {
-                let mark = core_mut.comps[self.comp_idx].mark_sparse;
+                let mark = component.mark_sparse;
                 if let Err(error) = mark(core_mut.ecs_mut(), alloc) {
                     record_error(-1, &format!("register sparse component: {error}"));
                     return self;
@@ -309,7 +324,7 @@ impl ComponentView<'_> {
                 b.sparse
             }
             TraitKind::CanToggle => {
-                let mark = core_mut.comps[self.comp_idx].mark_toggleable;
+                let mark = component.mark_toggleable;
                 if let Err(error) = mark(core_mut.ecs_mut(), alloc) {
                     record_error(-1, &format!("register toggleable component: {error}"));
                     return self;
@@ -324,9 +339,13 @@ impl ComponentView<'_> {
                 } else {
                     OnInstantiate::Copy
                 };
-                let set_inst = core_mut.comps[self.comp_idx].set_on_instantiate;
+                let set_inst = component.set_on_instantiate;
                 match set_inst(core_mut.ecs_mut(), policy, alloc) {
-                    Ok(_) => core_mut.comps[self.comp_idx].on_instantiate = policy,
+                    Ok(_) => {
+                        if let Some(component) = core_mut.comps.get_mut(idx) {
+                            component.on_instantiate = policy;
+                        }
+                    }
                     Err(error) => record_error(-1, &format!("register OnInstantiate policy: {error}")),
                 }
                 return self;
@@ -350,10 +369,12 @@ impl ComponentView<'_> {
 
     /// `(With, id)`: adding this component automatically attaches `id`.
     pub fn with(self, id: impl IntoId) -> Self {
+        let Some(idx) = self.comp_idx else { return self };
         let mut core_mut = self.core.borrow_mut();
         let req = id.into_id(&mut core_mut);
         if req != ResolvedId::Null {
-            let cid = core_mut.comps[self.comp_idx].cid;
+            let Some(component) = core_mut.comps.get(idx) else { return self };
+            let cid = component.cid;
             let trigger = ResolvedId::Component { cid, entity: self.entity };
             let required = core_mut.with_rules.entry(trigger).or_default();
             if !required.contains(&req) {
@@ -365,6 +386,9 @@ impl ComponentView<'_> {
 
     /// `(OneOf, parent)`: targets of this relationship must be children of `parent`.
     pub fn one_of(self, parent: impl IntoId) -> Self {
+        if self.comp_idx.is_none() {
+            return self;
+        }
         let mut core_mut = self.core.borrow_mut();
         if let Some(scope) = parent.into_id(&mut core_mut).as_entity() {
             let alloc = core_mut.alloc;
@@ -381,12 +405,14 @@ impl ComponentView<'_> {
 
     /// Make this component a child of `parent` while keeping its bare name resolvable as an alias.
     pub fn child_of_aliased(self, parent: impl IntoId) -> Self {
+        let Some(idx) = self.comp_idx else { return self };
         let mut core_mut = self.core.borrow_mut();
         let Some(p) = parent.into_id(&mut core_mut).as_entity().filter(|&p| core_mut.is_alive(p)) else {
             record_error(-1, "child_of_aliased requires a live parent");
             return self;
         };
-        let name = core_mut.comps[self.comp_idx].name;
+        let Some(component) = core_mut.comps.get(idx) else { return self };
+        let name = component.name;
         if let Err(error) = core_mut.reparent(self.entity, p) {
             record_error(-1, &format!("reparent aliased component: {error}"));
             return self;
@@ -397,8 +423,10 @@ impl ComponentView<'_> {
 
     /// Register this component's bare name as a root-level alias.
     pub fn aliased(self) -> Self {
+        let Some(idx) = self.comp_idx else { return self };
         let mut core_mut = self.core.borrow_mut();
-        let name = core_mut.comps[self.comp_idx].name;
+        let Some(component) = core_mut.comps.get(idx) else { return self };
+        let name = component.name;
         core_mut.aliases.insert(name.to_owned(), self.entity);
         self
     }
@@ -416,6 +444,9 @@ impl ComponentView<'_> {
 
     /// `(OnDeleteTarget, action)` cleanup policy when a relationship target is deleted.
     pub fn on_delete_target(self, action: flecs::Cleanup) -> Self {
+        if self.comp_idx.is_none() {
+            return self;
+        }
         let mut core_mut = self.core.borrow_mut();
         let policy = WorldCore::apply_cleanup(action);
         let alloc = core_mut.alloc;
@@ -429,6 +460,7 @@ impl ComponentView<'_> {
 
     /// Allow external/agent world edits to write this component (clears [`crate::HOST_OWNED`]).
     pub fn writable(self) -> Self {
+        let Some(idx) = self.comp_idx else { return self };
         let mut core_mut = self.core.borrow_mut();
         let host_tag = core_mut.host_owned_tag;
         let alloc = core_mut.alloc;
@@ -438,7 +470,9 @@ impl ComponentView<'_> {
                 return self;
             }
         }
-        core_mut.comps[self.comp_idx].host_owned = false;
+        if let Some(component) = core_mut.comps.get_mut(idx) {
+            component.host_owned = false;
+        }
         self
     }
 
@@ -463,8 +497,17 @@ impl World {
     /// Construct a new host ECS world over `blaze-ecs` using an explicit `Alloc<'static>`.
     #[must_use]
     pub fn init_host_in(alloc: Alloc<'static>) -> Self {
+        match Self::try_init_host_in(alloc) {
+            Ok(world) => world,
+            Err(error) => fatal_error(&format!("ECS initialization failed: {error}")),
+        }
+    }
+
+    /// Try to initialize a host world, reporting ECS construction failures.
+    pub fn try_init_host_in(alloc: Alloc<'static>) -> Result<Self, crate::FlecsError> {
+        let core = WorldCore::try_new(alloc)?;
         host::mark_host();
-        Self { core: WorldCore::new(alloc) }
+        Ok(Self { core })
     }
 
     #[must_use]

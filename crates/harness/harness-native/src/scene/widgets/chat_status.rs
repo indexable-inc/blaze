@@ -1,18 +1,12 @@
 //! Chat status vocabulary (`hn::chat_status`, ported from `scene/widgets/chat_status.flecs`).
 
 use crate::look::Breath;
+use crate::scene::tokens::{tok, tone};
 use harness_native_flecs::prelude::*;
 use harness_native_ui_input_api::Tooltip;
 use harness_native_ui_look_api::{Fill, Stroke};
 use harness_native_ui_spring_api::Spring;
 use harness_native_ui_text_api::{Icon, Vector};
-
-fn tok(w: WorldRef<'_>, name: &str) -> f32 {
-    w.try_var::<f32>(name)
-        .or_else(|| w.try_var::<f64>(name).map(|v| v as f32))
-        .or_else(|| w.try_var::<i32>(name).map(|v| v as f32))
-        .unwrap_or_else(|| panic!("missing numeric token {name}"))
-}
 
 fn stroke_of(f: Fill) -> Stroke {
     Stroke { dark: f.dark, light: f.light }
@@ -21,11 +15,11 @@ fn stroke_of(f: Fill) -> Stroke {
 pub fn build(w: WorldRef<'_>) {
     let _ = w.module("hn::chat_status");
 
-    let tone_clear = w.var::<Fill>("tone_clear");
-    let tone_ink_muted = w.var::<Fill>("tone_ink_muted");
-    let tone_ink_faint = w.var::<Fill>("tone_ink_faint");
-    let tone_success = w.var::<Fill>("tone_success");
-    let tone_error = w.var::<Fill>("tone_error");
+    let tone_clear = tone(w, "tone_clear");
+    let tone_ink_muted = tone(w, "tone_ink_muted");
+    let tone_ink_faint = tone(w, "tone_ink_faint");
+    let tone_success = tone(w, "tone_success");
+    let tone_error = tone(w, "tone_error");
 
     let chat_think_stroke = tok(w, "chat_think_stroke");
     let breath_floor = tok(w, "breath_floor");
