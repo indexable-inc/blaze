@@ -4,7 +4,6 @@
 use core::ffi::c_int;
 use std::sync::Mutex;
 
-use blaze_own::Vec;
 use blaze_text::{Put, Show, Writes};
 use cef::*;
 
@@ -73,7 +72,7 @@ wrap_app! {
         // `$HARNESS_HOME/browser` (its `extensions` directory names the unpacked extensions to load). A plain comment:
         // cef's `wrap_*!` field matcher (`$field_vis:vis $field_name:ident : $field_type:ty`) takes no attribute, and
         // a `///` is `#[doc]`.
-        dir: Vec<u8, Al>,
+        dir: blaze_own::Box<[u8], Al>,
         alloc: Al,
     }
 
@@ -191,7 +190,7 @@ impl Show for StartTwice {
 /// The browser process's app, carrying `config` to the host's start.
 pub fn app(config: host::Config) -> App {
     let alloc = config.alloc;
-    let dir = config.dir.clone_in(alloc);
+    let dir = config.dir.clone();
     HostApp::new(HostProcess::new(blaze_own::Arc::new_in(Mutex::new(Some(config)), alloc)), dir, alloc)
 }
 

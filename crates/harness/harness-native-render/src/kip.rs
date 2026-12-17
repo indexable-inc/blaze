@@ -72,7 +72,7 @@ impl Mascots {
         }
         let mut msl = blaze_own::String::new_in(scratch);
         harness_native_shaders::emit_msl(&shaders::MODULE, &mut msl)
-            .map_err(|_| ShaderError { shader: SHADER, why: ShaderWhy::Emit })?;
+            .map_err(|core::fmt::Error| ShaderError { shader: SHADER, why: ShaderWhy::Emit })?;
         let lib = library(dev, SHADER, msl.as_str())?;
         let made = |desc: &MTLRenderPipelineDescriptor, vs: &'static str, fs: &'static str| {
             dev.newRenderPipelineStateWithDescriptor_error(desc)

@@ -186,13 +186,13 @@ mod tests {
     #[test]
     fn hover_help_dwell_and_stale_deadlines() {
         // Deterministic virtual-frame schedules exercise the same core as the native one-shot.
-        for frames in 1..128 {
+        for frames in 1_u8..128 {
             let mut d = Dwell::default();
             d.observe(Some((1, "Title\nDetail")), 0.0);
             let (old, _) = d.arm().expect("one dwell deadline");
             assert!(d.arm().is_none(), "idle must not poll or rearm");
             for _ in 0..frames {
-                d.observe(Some((1, "Title\nDetail")), DWELL * 0.9 / frames as f32);
+                d.observe(Some((1, "Title\nDetail")), DWELL * 0.9 / f32::from(frames));
                 assert!(!d.visible, "help opened before the dwell");
             }
             d.observe(Some((1, "Changed detail")), 0.0);

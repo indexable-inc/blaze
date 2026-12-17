@@ -4,6 +4,35 @@ use blaze_json::Limits;
 
 use crate::{Record, RUN_KEYS, STAGE_KEYS, bridge, fingerprint, session_name};
 
+#[derive(harness_native_flecs::Layout)]
+#[repr(i8)]
+enum SignedTag {
+    Low = i8::MIN,
+    Next,
+}
+
+#[derive(harness_native_flecs::Layout)]
+#[repr(u64)]
+enum WideTag {
+    High = u64::MAX,
+}
+
+#[test]
+fn enum_recipes_and_goldens_share_discriminant_bits() {
+    use harness_native_flecs::__private::{Layout, Recipe};
+    use harness_native_flecs::migrate::golden_of;
+
+    fn check<T: Layout>(name: &str, expected: &[(&str, i64)]) {
+        let Recipe::Enum { consts, .. } = T::RECIPE else { panic!("expected an enum recipe") };
+        assert_eq!(*consts, expected);
+        let golden = golden_of(env!("CARGO_PKG_NAME"), name).expect("registered layout");
+        assert!(golden.fields.iter().map(|field| (field.name, field.at)).eq(expected.iter().copied()));
+    }
+
+    check::<SignedTag>("SignedTag", &[("Low", -128), ("Next", -127)]);
+    check::<WideTag>("WideTag", &[("High", -1)]);
+}
+
 const CHAT: &str = r#"{"id": 1, "kind": "claude", "mode": "chat", "status": "running"}"#;
 const NAMED: &str = r#"{"id": 7, "kind": "shell", "label": "  build   the\tsite ", "status": "exited", "exit": 0, "created_ms": 1764000000000}"#;
 const SUB: &str = r#"{"id": 9, "kind": "codex", "parent": 7, "name": "reviewer", "title": "codex — ~/x"}"#;

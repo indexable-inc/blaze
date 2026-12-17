@@ -38,8 +38,10 @@ pub enum ParseWhy<A: Allocator> {
     NotObject,
     /// A `timestamp` that is text but no RFC 3339 time.
     Timestamp(TimeError),
-    /// A `timestamp` that is neither milliseconds nor RFC 3339 text, or is before 1970.
+    /// A `timestamp` that is neither milliseconds nor RFC 3339 text.
     TimestampNotTime,
+    /// A valid RFC 3339 date outside the representable event timeline.
+    TimestampRange { millis: i128, error: core::num::TryFromIntError },
     /// A harness log without its `harness-chat/1` header.
     NoHeader,
     Frame(FrameError),
@@ -68,6 +70,9 @@ impl<A: Allocator> Show for ParseError<A> {
             ParseWhy::Timestamp(e) => _ = out.show(&self.at).str(": timestamp: ").put_display(e),
             ParseWhy::TimestampNotTime => {
                 _ = out.show(&self.at).str(": timestamp is neither milliseconds since 1970 nor an RFC 3339 time after it");
+            }
+            ParseWhy::TimestampRange { millis, error } => {
+                _ = out.show(&self.at).str(": timestamp in milliseconds ").int(*millis).str(": ").put_display(error);
             }
             ParseWhy::NoHeader => _ = out.str(" has no harness-chat/1 header"),
             ParseWhy::Frame(e) => _ = out.show(&self.at).str(": ").show(e),
@@ -267,7 +272,8 @@ impl<'s, A: Allocator + Copy> State<'s, A> {
         }
         let Some(text) = at.as_str() else { return Err(self.fail(ParseWhy::TimestampNotTime)) };
         let time = DateTime::parse_rfc3339(text).map_err(|e| self.fail(ParseWhy::Timestamp(e)))?;
-        u64::try_from(time.to_unix_nanos().div_euclid(1_000_000)).map_err(|_| self.fail(ParseWhy::TimestampNotTime))
+        let millis = time.to_unix_nanos().div_euclid(1_000_000);
+        u64::try_from(millis).map_err(|error| self.fail(ParseWhy::TimestampRange { millis, error }))
     }
 
     fn claude(&mut self, row: &Value<A>, n: usize) -> Result<(), ParseError<A>> {

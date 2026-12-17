@@ -207,10 +207,9 @@ mod tests {
                 "options":options, "recommended":"Environment 0", "allowText":true, "value":"",
                 "onChoose":"choose", "onChange":"change", "onSubmit":"submit"
             }, "children":[]});
-            let mut measure = |s: &str, style: &TextStyle, _md: bool| s.chars().count() as f32 * style.size.max(1.0) * 0.55;
-            let mut frame = |node: &Value, pointer: Option<PointerState>| {
+            let frame = |node: &Value, pointer: Option<PointerState>| {
                 if let Some(pointer) = pointer { world.set(pointer); }
-                fill(row, node, "test.question", None, false, &mut measure);
+                fill(row, node, "test.question", None, false, &mut test_measure);
                 harness_native_ui_layout::typeset::typeset(w, &mut harness_native_ui_layout::typeset::Estimate);
                 world.get::<&mut Clock>(|c| c.time += 1.0 / 60.0);
                 world.progress_time(1.0 / 60.0);

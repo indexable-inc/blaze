@@ -247,16 +247,14 @@ impl<A: Allocator + Copy> Lesson<A> {
         if !self.steps.iter().any(|s| s.check_id().is_some()) {
             return Err(CourseError::NoCheck { lesson: lesson() });
         }
-        let mut seen: Vec<&str, A> = Vec::with_capacity_in(self.steps.len().min(STEPS_MAX), alloc);
-        for s in self.steps.iter() {
+        for (index, s) in self.steps.iter().enumerate() {
             if let Some(id) = s.check_id() {
                 if id.trim().is_empty() {
                     return Err(CourseError::Empty { what: "check id", at: lesson_at(&self.id, alloc) });
                 }
-                if seen.scan_for(&id).is_some() {
+                if self.steps.iter().take(index).any(|previous| previous.check_id() == Some(id)) {
                     return Err(CourseError::DuplicateId { id: String::from_str_in(id, alloc), at: lesson_at(&self.id, alloc) });
                 }
-                seen.push(id);
             }
             match s {
                 Step::Read { title, body, .. } => {

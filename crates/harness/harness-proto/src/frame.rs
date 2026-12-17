@@ -123,7 +123,7 @@ pub fn check(h: &[u8; HEAD]) -> Result<(u8, usize), FrameError> {
         t @ (1 | 3 | 4) => return Err(FrameError::JsonProtocol { t }),
         t => return Err(FrameError::UnknownType { t }),
     }
-    let len = usize::try_from(u32::from_be_bytes([a, b, c, d])).map_err(|_| FrameError::TooLong { len: usize::MAX })?;
+    let len = bstd::int::idx(u32::from_be_bytes([a, b, c, d]));
     if len > MAX_FRAME {
         return Err(FrameError::TooLong { len });
     }

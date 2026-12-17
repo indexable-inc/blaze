@@ -5,9 +5,94 @@
 //!
 //! A sans-IO core: the segments and rings are in the caller's allocator, and a refusal is a [`PathError`] naming the
 //! byte and what was wrong there.
-use blaze_own::{Alloc, Vec};
-use blaze_text::{Put, Show, Shown, Writes};
+use blaze_own::{Alloc, DropWith, Vec, cap, replace_linear};
+use blaze_text::{Float, Put, Show, Shown, Writes};
 use crate::numeric::to_u32;
+
+/// A renderer-owned buffer whose grant remains available for teardown on every error path.
+/// Its elements may themselves be buffers with their own teardown.
+pub struct Scratch<'a, T> {
+    values: cap::Vec<T>,
+    alloc: Alloc<'a>,
+}
+
+impl<'a, T> Scratch<'a, T> {
+    pub(crate) fn new(alloc: Alloc<'a>) -> Self {
+        Self { values: cap::Vec::new(), alloc }
+    }
+
+    pub(crate) fn with_capacity(capacity: usize, alloc: Alloc<'a>) -> Self {
+        let values = with alloc = alloc { cap::Vec::with_capacity(capacity) };
+        Self { values, alloc }
+    }
+
+    pub(crate) fn take(&mut self) -> cap::Vec<T> {
+        replace_linear(&mut self.values, cap::Vec::new())
+    }
+
+    pub(crate) fn as_slice(&self) -> &[T] {
+        self.values.as_slice()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.values.clear();
+    }
+
+    pub(crate) fn push(&mut self, value: T) {
+        with alloc = self.alloc { self.values.push(value); }
+    }
+
+    pub(crate) fn extend_from_iter(&mut self, iter: impl IntoIterator<Item = T>) {
+        with alloc = self.alloc { self.values.extend_from_iter(iter); }
+    }
+
+    pub(crate) fn extend_from_slice(&mut self, other: &[T])
+    where
+        T: Clone,
+    {
+        with alloc = self.alloc { self.values.extend_from_slice(other); }
+    }
+}
+
+impl<T> Drop for Scratch<'_, T> {
+    fn drop(&mut self) {
+        self.take().drop_with(self.alloc);
+    }
+}
+
+impl<T> core::ops::Deref for Scratch<'_, T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> core::ops::DerefMut for Scratch<'_, T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.values.as_mut_slice()
+    }
+}
+
+impl<T: Clone> Clone for Scratch<'_, T> {
+    fn clone(&self) -> Self {
+        let mut copy = Self::with_capacity(self.len(), self.alloc);
+        copy.extend_from_slice(self);
+        copy
+    }
+}
+
+impl<T: PartialEq> PartialEq for Scratch<'_, T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: core::fmt::Debug> core::fmt::Debug for Scratch<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
 
 /// One element of a path, every point absolute (user units, y down).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -23,7 +108,7 @@ pub enum Seg {
 /// start. A fill closes every subpath.
 #[derive(Clone, PartialEq)]
 pub struct Ring<'a> {
-    pub pts: Vec<[f32; 2], Alloc<'a>>,
+    pub pts: Scratch<'a, [f32; 2]>,
     pub closed: bool,
 }
 
@@ -31,7 +116,7 @@ impl<'a> Ring<'a> {
     /// No points, open.
     #[must_use]
     pub fn new_in(alloc: Alloc<'a>) -> Self {
-        Ring { pts: Vec::new_in(alloc), closed: false }
+        Ring { pts: Scratch::new(alloc), closed: false }
     }
 }
 
@@ -50,6 +135,8 @@ pub enum PathWhy {
     NoCommandFirst,
     /// A number was wanted and what is there does not read as one.
     BadNumber,
+    /// What the numeric parser wanted at the reported byte.
+    ExpectedNumber { expected: &'static str },
     /// An arc's flag is not `0` or `1`.
     BadArcFlag,
     /// A letter that is no SVG path command.
@@ -63,6 +150,7 @@ impl Show for PathError {
         match self.why {
             PathWhy::NoCommandFirst => out.str("path data does not start with a command"),
             PathWhy::BadNumber => out.str("bad number at byte ").int(self.at),
+            PathWhy::ExpectedNumber { expected } => out.str("bad number at byte ").int(self.at).str(": expected ").str(expected),
             PathWhy::BadArcFlag => out.str("bad arc flag at byte ").int(self.at),
             PathWhy::UnknownCommand { command } => out.str("unknown command ").debug(&char::from(command)).str(" at byte ").int(self.at),
             PathWhy::Stray => out.str("stray input at byte ").int(self.at),
@@ -81,20 +169,20 @@ impl core::error::Error for PathError {}
 
 /// A tokenizer over SVG path data: commands, numbers (`-.5.5` is two), and arc flags (one digit each, `00` is two).
 struct Lexer<'a> {
-    s: &'a [u8],
+    s: &'a str,
     i: usize,
 }
 
 impl Lexer<'_> {
     fn skip(&mut self) {
-        while self.s.get(self.i).is_some_and(|&b| b.is_ascii_whitespace() || b == b',') {
+        while self.s.as_bytes().get(self.i).is_some_and(|&b| b.is_ascii_whitespace() || b == b',') {
             self.i += 1;
         }
     }
 
     fn command(&mut self) -> Option<u8> {
         self.skip();
-        let c = *self.s.get(self.i)?;
+        let c = *self.s.as_bytes().get(self.i)?;
         c.is_ascii_alphabetic().then(|| {
             self.i += 1;
             c
@@ -104,13 +192,13 @@ impl Lexer<'_> {
     /// Another number follows (a command's next set of arguments).
     fn more(&mut self) -> bool {
         self.skip();
-        self.s.get(self.i).is_some_and(|c| c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.'))
+        self.s.as_bytes().get(self.i).is_some_and(|c| c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.'))
     }
 
     fn number(&mut self) -> Result<f64, PathError> {
         self.skip();
         let start = self.i;
-        let at = |i: usize| self.s.get(i).copied().unwrap_or(0);
+        let at = |i: usize| self.s.as_bytes().get(i).copied().unwrap_or(0);
         let mut i = self.i;
         if matches!(at(i), b'-' | b'+') {
             i += 1;
@@ -130,15 +218,33 @@ impl Lexer<'_> {
             }
         }
         self.i = i;
-        let invalid = || PathError { at: start, why: PathWhy::BadNumber };
-        let bytes = self.s.get(start..i).ok_or_else(invalid)?;
-        let text = core::str::from_utf8(bytes).map_err(|_| invalid())?;
-        blaze_text::parse_all::<f64>(text).map_err(|_| invalid())
+        let text = self.s.get(start..i).ok_or(PathError { at: start, why: PathWhy::BadNumber })?;
+        // SVG accepts an explicit plus and a leading decimal point. The numeric parser needs a digit before it.
+        let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+        let negative = text.starts_with('-');
+        let digits = i - unsigned.len();
+        let value = if let Some(fraction) = unsigned.strip_prefix('.') {
+            // With the sign removed, a leading dot requires at least one fractional digit.
+            // The lexer has already checked any exponent, so the only other failure is overflow.
+            if !fraction.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                return Err(PathError { at: digits + 1, why: PathWhy::ExpectedNumber { expected: "a digit" } });
+            }
+            let Some(value) = f64::core_parse(unsigned) else {
+                return Err(PathError { at: digits, why: PathWhy::ExpectedNumber { expected: f64::IN_RANGE } });
+            };
+            value
+        } else {
+            blaze_text::parse_all::<f64>(unsigned).map_err(|error| PathError {
+                at: digits + error.at,
+                why: PathWhy::ExpectedNumber { expected: error.expected },
+            })?
+        };
+        Ok(if negative { -value } else { value })
     }
 
     fn flag(&mut self) -> Result<bool, PathError> {
         self.skip();
-        let c = self.s.get(self.i).copied();
+        let c = self.s.as_bytes().get(self.i).copied();
         self.i += 1;
         match c {
             Some(b'0') => Ok(false),
@@ -153,10 +259,16 @@ impl Lexer<'_> {
 /// # Errors
 /// The byte where it stops making sense, and why ([`PathError`]).
 pub fn segments<'a>(d: &str, alloc: Alloc<'a>) -> Result<Vec<Seg, Alloc<'a>>, PathError> {
-    let mut lx = Lexer { s: d.as_bytes(), i: 0 };
     let mut out = Vec::new_in(alloc);
+    read_segments(d, |seg| out.push(seg))?;
+    Ok(out)
+}
+
+/// Emit directly into the destination, including a Slug builder that needs no intermediate array.
+pub(crate) fn read_segments(d: &str, mut emit: impl FnMut(Seg)) -> Result<(), PathError> {
+    let mut lx = Lexer { s: d, i: 0 };
     if d.trim().is_empty() {
-        return Ok(out);
+        return Ok(());
     }
     let (mut cur, mut start) = ([0.0f64; 2], [0.0f64; 2]);
     // The last curve's second control point (for S and T), and which kind it was.
@@ -177,7 +289,7 @@ pub fn segments<'a>(d: &str, alloc: Alloc<'a>) -> Result<Vec<Seg, Alloc<'a>>, Pa
         match up {
             b'M' => {
                 let p = pt(&mut lx)?;
-                out.push(Seg::Move(p));
+                emit(Seg::Move(p));
                 (cur, start) = (p, p);
                 last_c = None;
                 // Further pairs after a moveto are linetos.
@@ -188,32 +300,32 @@ pub fn segments<'a>(d: &str, alloc: Alloc<'a>) -> Result<Vec<Seg, Alloc<'a>>, Pa
             }
             b'L' => {
                 let p = pt(&mut lx)?;
-                out.push(Seg::Line(p));
+                emit(Seg::Line(p));
                 cur = p;
                 last_c = None;
             }
             b'H' => {
                 cur = [lx.number()? + bx, y];
-                out.push(Seg::Line(cur));
+                emit(Seg::Line(cur));
                 last_c = None;
             }
             b'V' => {
                 cur = [x, lx.number()? + by];
-                out.push(Seg::Line(cur));
+                emit(Seg::Line(cur));
                 last_c = None;
             }
             b'C' | b'S' => {
                 let c1 = if up == b'C' { pt(&mut lx)? } else { reflect(b'C') };
                 let c2 = pt(&mut lx)?;
                 let p = pt(&mut lx)?;
-                out.push(Seg::Cubic(c1, c2, p));
+                emit(Seg::Cubic(c1, c2, p));
                 cur = p;
                 last_c = Some((b'C', c2));
             }
             b'Q' | b'T' => {
                 let c = if up == b'Q' { pt(&mut lx)? } else { reflect(b'Q') };
                 let p = pt(&mut lx)?;
-                out.push(Seg::Quad(c, p));
+                emit(Seg::Quad(c, p));
                 cur = p;
                 last_c = Some((b'Q', c));
             }
@@ -221,12 +333,12 @@ pub fn segments<'a>(d: &str, alloc: Alloc<'a>) -> Result<Vec<Seg, Alloc<'a>>, Pa
                 let (rx, ry, rot) = (lx.number()?, lx.number()?, lx.number()?);
                 let (large, sweep) = (lx.flag()?, lx.flag()?);
                 let p = pt(&mut lx)?;
-                arc_cubics(cur, [rx, ry], rot, large, sweep, p, &mut out);
+                arc_cubics(cur, [rx, ry], rot, large, sweep, p, &mut emit);
                 cur = p;
                 last_c = None;
             }
             b'Z' => {
-                out.push(Seg::Close);
+                emit(Seg::Close);
                 cur = start;
                 last_c = None;
             }
@@ -241,7 +353,7 @@ pub fn segments<'a>(d: &str, alloc: Alloc<'a>) -> Result<Vec<Seg, Alloc<'a>>, Pa
             None => return Err(PathError { at: lx.i, why: PathWhy::Stray }),
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The subpaths of `segs` as polylines, in `alloc`: each point taken through `to` (user units to output points), curves
@@ -254,14 +366,14 @@ pub fn flatten<'a>(
     tol: f32,
     max_pts: usize,
     alloc: Alloc<'a>,
-) -> (Vec<Ring<'a>, Alloc<'a>>, bool) {
-    let mut rings: Vec<Ring<'a>, Alloc<'a>> = Vec::new_in(alloc);
+) -> (Scratch<'a, Ring<'a>>, bool) {
+    let mut rings: Scratch<'a, Ring<'a>> = Scratch::new(alloc);
     let mut cur = Ring::new_in(alloc);
     let (mut at, mut start) = ([0.0f64; 2], [0.0f64; 2]);
     let mut total = 0usize;
     let mut cut = false;
     let tol = f64::from(tol.max(0.01));
-    let end = |cur: &mut Ring<'a>, rings: &mut Vec<Ring<'a>, Alloc<'a>>| {
+    let end = |cur: &mut Ring<'a>, rings: &mut Scratch<'a, Ring<'a>>| {
         if cur.pts.len() >= 2 {
             rings.push(core::mem::replace(cur, Ring::new_in(alloc)));
         } else {
@@ -343,7 +455,7 @@ pub fn flatten<'a>(
 }
 
 /// An SVG elliptical arc (endpoint form, SVG 1.1 F.6.5) from `a` to `b` as cubics (a quarter turn or less each, so four
-/// at most), pushed onto `out`.
+/// at most), passed to `emit`.
 fn arc_cubics(
     a: [f64; 2],
     r: [f64; 2],
@@ -351,7 +463,7 @@ fn arc_cubics(
     large: bool,
     sweep: bool,
     b: [f64; 2],
-    out: &mut Vec<Seg, Alloc<'_>>,
+    emit: &mut impl FnMut(Seg),
 ) {
     let [mut rx, mut ry] = r.map(f64::abs);
     let ([ax, ay], [bx, by]) = (a, b);
@@ -359,7 +471,7 @@ fn arc_cubics(
         return;
     }
     if rx == 0.0 || ry == 0.0 {
-        out.push(Seg::Cubic(a, b, b));
+        emit(Seg::Cubic(a, b, b));
         return;
     }
     let (sn, cs) = rot_deg.to_radians().sin_cos();
@@ -406,7 +518,7 @@ fn arc_cubics(
         let p3 = if i + 1 == n { b } else { at(tb) };
         let ([dax, day], [dbx, dby]) = (dir(ta), dir(tb));
         let ([x0, y0], [x3, y3]) = (p0, p3);
-        out.push(Seg::Cubic(
+        emit(Seg::Cubic(
             [x0 + k * dax, y0 + k * day],
             [x3 - k * dbx, y3 - k * dby],
             p3,
@@ -425,7 +537,7 @@ mod tests {
 
     /// The area a path's flattened rings enclose (shoelace, signed by winding, summed).
     fn area(d: &str) -> f64 {
-        let (rings, _) = flatten(&segments(d, alloc()).unwrap(), |p| [p[0] as f32, p[1] as f32], 0.01, 1 << 20, alloc());
+        let (rings, _) = flatten(&segments(d, alloc()).unwrap(), |p| p.map(crate::numeric::to_f32), 0.01, 1 << 20, alloc());
         rings
             .iter()
             .map(|r| {
@@ -460,13 +572,25 @@ mod tests {
     }
 
     #[test]
+    fn svg_numbers_preserve_the_bad_token_location() {
+        let parsed = segments("M-.5 +1", alloc()).unwrap();
+        assert_eq!(parsed.as_slice(), &[Seg::Move([-0.5, 1.0])]);
+        for d in ["M2 ?", "M2 1e999"] {
+            let Err(PathError { at: 3, why: PathWhy::ExpectedNumber { expected } }) = segments(d, alloc()) else {
+                panic!("missing numeric error for {d}");
+            };
+            assert!(!expected.is_empty());
+        }
+    }
+
+    #[test]
     fn an_open_path_stays_open_and_the_cap_cuts() {
         let (rings, cut) =
-            flatten(&segments("M0 0 L10 0 L10 10", alloc()).unwrap(), |p| [p[0] as f32, p[1] as f32], 0.1, 100, alloc());
+            flatten(&segments("M0 0 L10 0 L10 10", alloc()).unwrap(), |p| p.map(crate::numeric::to_f32), 0.1, 100, alloc());
         assert_eq!(rings.len(), 1);
         assert!(!rings[0].closed && !cut);
         let (_, cut) =
-            flatten(&segments("M0 0 L1 0 L2 0 L3 0", alloc()).unwrap(), |p| [p[0] as f32, p[1] as f32], 0.1, 2, alloc());
+            flatten(&segments("M0 0 L1 0 L2 0 L3 0", alloc()).unwrap(), |p| p.map(crate::numeric::to_f32), 0.1, 2, alloc());
         assert!(cut);
     }
 }

@@ -16,7 +16,8 @@ use core::alloc::Allocator;
 
 use blaze_data::{Int, Kind, Map, Value};
 use blaze_json::{Duplicates, Event, Limits, Reader, Unwritable, WriteError, WriteOptions};
-use blaze_own::{BTreeMap, String, Vec};
+use blaze_own::{BTreeMap, String};
+use crate::extensions::{Scratch, ScratchAlloc};
 use blaze_text::{Put, PutDisplay, Show, Writes};
 
 /// The limits every CDP message is read under: the shipped bounds, a later duplicate key winning as serde_json's did.
@@ -84,16 +85,20 @@ pub enum Incoming<A: Allocator> {
     Orphan { id: i64 },
 }
 
-/// Every host id is pending.
+/// The id space is full or its configured size cannot be represented on this host.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
-pub struct IdsPending {
-    pub max: i32,
+pub enum IdsPending {
+    Full { max: i32 },
+    InvalidLimit { max: i32, error: core::num::TryFromIntError },
 }
 
 impl Show for IdsPending {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("every DevTools request id (1..=").int(self.max).str(") is pending");
+        match self {
+            Self::Full { max } => out.str("every DevTools request id (1..=").int(*max).str(") is pending"),
+            Self::InvalidLimit { max, error } => out.str("invalid DevTools request id limit ").int(*max).str(": ").put_display(error),
+        };
     }
 }
 
@@ -295,8 +300,9 @@ impl<A: Allocator + Clone> CdpIds<A> {
 
     /// A fresh host id: the next of 1..=max not pending. Bounded: at most `max` steps.
     fn take_id(&mut self) -> Result<i32, IdsPending> {
-        if self.pending.len() >= usize::try_from(self.max).map_err(|_| IdsPending { max: self.max })? {
-            return Err(IdsPending { max: self.max });
+        let limit = usize::try_from(self.max).map_err(|error| IdsPending::InvalidLimit { max: self.max, error })?;
+        if self.pending.len() >= limit {
+            return Err(IdsPending::Full { max: self.max });
         }
         for _ in 0..self.max {
             let id = self.next;
@@ -305,7 +311,7 @@ impl<A: Allocator + Clone> CdpIds<A> {
                 return Ok(id);
             }
         }
-        Err(IdsPending { max: self.max })
+        Err(IdsPending::Full { max: self.max })
     }
 
     fn key(&self, k: &str) -> String<A> {
@@ -406,8 +412,8 @@ impl<A: Allocator + Clone> CdpIds<A> {
     }
 
     /// Drop every request pending on view `view` (it closed): the askers, for the driver to answer, in host id order.
-    pub fn forget_view(&mut self, view: u64) -> Vec<Asker, A> {
-        let mut askers = Vec::new_in(self.alloc.clone());
+    pub fn forget_view(&mut self, view: u64) -> Scratch<Asker, A> where A: ScratchAlloc {
+        let mut askers = Scratch::new(self.alloc);
         self.pending.retain(|_, (v, a)| {
             if *v != view {
                 return true;

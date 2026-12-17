@@ -43,12 +43,12 @@ struct Conn {
 
 struct World {
     ids: CdpIds<TestHeap>,
-    conns: Vec<Conn, TestHeap>,
+    conns: Scratch<Conn, TestHeap>,
     /// Connections the host knows (removed when it handles their Dropped).
     host_conns: BTreeSet<usize, TestHeap>,
     ui: VecDeque<Cmd, TestHeap>,
     /// Two open views (their ids), each with its browser's requests awaiting an answer: (host id, token).
-    views: [(u64, Vec<(i32, Option<u64>), TestHeap>); 2],
+    views: [(u64, Scratch<(i32, Option<u64>), TestHeap>); 2],
     next_view: u64,
     next_token: u64,
 }
@@ -74,10 +74,10 @@ impl World {
         ids.plant_free_on_drop = plant;
         let mut w = Self {
             ids,
-            conns: Vec::new_in(TestHeap),
+            conns: Scratch::new(TestHeap),
             host_conns: BTreeSet::new_in(TestHeap),
             ui: VecDeque::new_in(TestHeap),
-            views: [(0, Vec::new_in(TestHeap)), (0, Vec::new_in(TestHeap))],
+            views: [(0, Scratch::new(TestHeap)), (0, Scratch::new(TestHeap))],
             next_view: 0,
             next_token: 0,
         };
@@ -97,11 +97,11 @@ impl World {
         self.next_view += 1;
         let view = self.next_view;
         let text = self.ids.host_request(view, HostAsk::TargetInfo, "Target.getTargetInfo", Value::Map(Map::new_in(TestHeap)));
-        self.views[slot] = (view, Vec::new_in(TestHeap));
+        self.views[slot] = (view, Scratch::new(TestHeap));
         match text {
             Ok(t) => {
                 let id = json(&t)?.get("id").and_then(Value::as_i64).ok_or("no id")?;
-                self.views[slot].1.push((id as i32, None));
+                self.views[slot].1.push((i32::try_from(id).map_err(|error| format!("host id {id}: {error}"))?, None));
             }
             // Every id pending: host.rs closes the view; here it opens with nothing asked.
             Err(HostRequestError::Ids { .. }) => {}
@@ -115,7 +115,7 @@ impl World {
         let view = self.views[slot].0;
         for a in self.ids.forget_view(view).iter() {
             if let Asker::Conn { conn, id } = *a {
-                self.to_conn(conn as usize, cdp_error(&id.value()));
+                self.to_conn(usize::try_from(conn).map_err(|error| format!("connection {conn}: {error}"))?, cdp_error(&id.value()));
             }
         }
         self.open(slot)
@@ -154,7 +154,7 @@ impl World {
             None => Ok(()),
             Some(Cmd::Dropped { conn }) => {
                 self.host_conns.remove(&conn);
-                self.ids.forget_conn(conn as u64);
+                self.ids.forget_conn(u64::try_from(conn).map_err(|error| format!("connection {conn}: {error}"))?);
                 // Its writer queue goes with it.
                 self.conns[conn].inbox.clear();
                 Ok(())
@@ -165,7 +165,7 @@ impl World {
                     self.to_conn(conn, cdp_error(&id));
                     return Ok(());
                 };
-                match self.ids.outgoing(view, conn as u64, &text) {
+                match self.ids.outgoing(view, u64::try_from(conn).map_err(|error| format!("connection {conn}: {error}"))?, &text) {
                     Ok((id, sent)) => {
                         let v = json(&sent)?;
                         if v.get("id").and_then(Value::as_i64) != Some(i64::from(id)) {
@@ -190,14 +190,14 @@ impl World {
         if reqs.is_empty() {
             return Ok(());
         }
-        let (id, token) = reqs.remove(pick % reqs.len());
+        let (id, token) = reqs.remove_shift(pick % reqs.len());
         let view = *view;
         let text = match token {
             Some(t) => blaze_text::text_in(TestHeap, |out| out.str("{\"id\":").int(id).str(",\"result\":{\"t\":").int(t).str("}}")),
             None => blaze_text::text_in(TestHeap, |out| out.str("{\"id\":").int(id).str(",\"result\":{\"targetInfo\":{\"targetId\":\"T\"}}}")),
         };
         match self.ids.incoming(view, text.as_bytes()).map_err(|e| Shown(e).to_string())? {
-            Incoming::Answer { asker: Asker::Conn { conn, .. }, message, .. } => self.to_conn(conn as usize, message),
+            Incoming::Answer { asker: Asker::Conn { conn, .. }, message, .. } => self.to_conn(usize::try_from(conn).map_err(|error| format!("connection {conn}: {error}"))?, message),
             Incoming::Answer { asker: Asker::Host(_), message, .. } => {
                 if token.is_some() {
                     return Err(format!("view {view}'s answer to a connection's request {id} was taken as the host's own: {message}"));

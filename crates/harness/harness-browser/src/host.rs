@@ -29,6 +29,7 @@ use objc2_metal::MTLTexture;
 
 use crate::cdp_ids::{Asker, CdpIds, ClientId, HostAsk, HostRequestError, Incoming, OutgoingError};
 use crate::disk::StdDisk;
+use crate::extensions::Scratch;
 use crate::ring::{Copy as Blit, Frames, Gpu, GpuError, Ring, Slot, Tex};
 use crate::slots::{After, LatchError};
 use crate::ui::Origin;
@@ -62,10 +63,10 @@ const JSON: Limits = Limits { duplicates: Duplicates::LastWins, ..Limits::SHIPPE
 /// What the host was started with (main reads it from the environment; the process handler carries it to
 /// [`start`]).
 pub struct Config {
-    /// `HARNESS_HOME`, exactly as the daemon passed it (the Mach service name is derived from these bytes).
-    pub home: Vec<u8, Al>,
+    /// Mach service name derived from the exact bytes of `HARNESS_HOME`.
+    pub service: Text,
     /// `$HARNESS_HOME/browser`.
-    pub dir: Vec<u8, Al>,
+    pub dir: blaze_own::Box<[u8], Al>,
     /// `HARNESS_DAEMON_PID`.
     pub daemon_pid: i32,
     pub alloc: Al,
@@ -304,7 +305,8 @@ pub enum StartError {
     CheckIn { service: Text, error: harness_mach::Error },
     Source { service: Text, error: harness_mach::Error },
     Watch(crate::parent::WatchError),
-    Borrowed,
+    Borrowed(core::cell::BorrowMutError),
+    MissingHost,
 }
 
 impl Show for StartError {
@@ -315,7 +317,8 @@ impl Show for StartError {
             Self::CheckIn { service, error } => out.str("checking in the Mach service ").str(service).str(": ").show(error),
             Self::Source { service, error } => out.str("draining the Mach service ").str(service).str(": ").show(error),
             Self::Watch(e) => out.show(e),
-            Self::Borrowed => out.str("the host was borrowed during start"),
+            Self::Borrowed(error) => out.str("the host was borrowed during start: ").put_display(error),
+            Self::MissingHost => out.str("the host disappeared during start"),
         };
     }
 }
@@ -340,7 +343,7 @@ pub struct Page {
     keep: bool,
     /// The connections its CDP events go to.
     attached: BTreeSet<u64, Al>,
-    waiters: Vec<Waiter, Al>,
+    waiters: Scratch<Waiter, Al>,
     watched: bool,
     frames: Frames,
     /// Why it is closing, once something closed it.
@@ -362,7 +365,7 @@ struct UiPage {
 pub const BINDING: &str = "harnessPost";
 
 pub struct Host {
-    config: Config,
+    dir: blaze_own::Box<[u8], Al>,
     alloc: Al,
     poster: Poster,
     gpu: Gpu,
@@ -472,7 +475,7 @@ impl Host {
     fn to_all(&self, msg: &KernelDown<Al>) {
         let f = kernel::frame(msg, None, self.alloc);
         for tx in self.conns.values().filter_map(|c| c.upgrade()) {
-            tx.send(f.clone_in(self.alloc));
+            tx.send(f.clone());
         }
     }
 
@@ -539,11 +542,17 @@ impl Host {
         p.browser.clone().ok_or(HostError::NoBrowser { view })
     }
 
-    /// The browser hosts of `views` (those that have one).
-    fn hosts_of(&self, views: &[u64]) -> Vec<BrowserHost, Al> {
-        let mut out = Vec::with_capacity_in(views.len().min(MAX_VIEWS), self.alloc);
-        out.extend(views.iter().filter_map(|v| self.browser_host(*v).ok()));
-        out
+    /// Reset watches before changing frame rates outside the host borrow.
+    fn reset_watches(&mut self) -> Scratch<BrowserHost, Al> {
+        let mut hosts = Scratch::new(self.alloc);
+        for page in self.pages.values_mut() {
+            if page.watched {
+                page.watched = false;
+                page.frames.ring = None;
+                hosts.extend(page.browser.as_ref().and_then(|browser| browser.host()));
+            }
+        }
+        hosts
     }
 }
 
@@ -591,15 +600,13 @@ pub fn start(cfg: Config) {
 }
 
 fn try_start(config: Config) -> Result<(), StartError> {
-    let alloc = config.alloc;
+    let Config { service, dir, daemon_pid, alloc } = config;
     let gpu = Gpu::new().map_err(StartError::Gpu)?;
-    let (listener, socket) = kernel::bind(&config.dir).map_err(StartError::Kernel)?;
+    let (listener, socket) = kernel::bind(&dir).map_err(StartError::Kernel)?;
     let poster = Poster::new(alloc);
-    let service = harness_proto::browser::service_name(blaze_own::HostPath::from_bytes(&config.home), alloc);
-    let daemon_pid = config.daemon_pid;
     HOST.with(|h| {
-        *h.try_borrow_mut().map_err(|_| StartError::Borrowed)? = Some(Host {
-            config,
+        *h.try_borrow_mut().map_err(StartError::Borrowed)? = Some(Host {
+            dir,
             alloc,
             poster: poster.clone(),
             gpu,
@@ -622,7 +629,11 @@ fn try_start(config: Config) -> Result<(), StartError> {
     let port = harness_mach::RecvPort::check_in(&service).map_err(|error| StartError::CheckIn { service: service.clone_in(alloc), error })?;
     let handler: harness_mach::Handler = blaze_own::Box::new_in(crate::app_link::on_msg, alloc.local());
     let source = Source::on_main_queue(port, handler, alloc.local()).map_err(|error| StartError::Source { service, error })?;
-    with("start", |h| h._source = Some(source)).ok_or(StartError::Borrowed)?;
+    HOST.with(|h| {
+        let mut state = h.try_borrow_mut().map_err(StartError::Borrowed)?;
+        state.as_mut().ok_or(StartError::MissingHost)?._source = Some(source);
+        Ok::<(), StartError>(())
+    })?;
     crate::parent::watch(daemon_pid, poster, alloc).map_err(StartError::Watch)
 }
 
@@ -654,7 +665,7 @@ fn handle(cmd: Cmd) {
             // A rejected disconnect can leave views behind. Collect only on hello,
             // then release the host borrow before closing any CEF browsers.
             let Some(gone) = with("finding disconnected clients", |h| {
-                let mut gone = Vec::new_in(h.alloc);
+                let mut gone = Scratch::new(h.alloc);
                 for (id, replies) in h.conns.iter() {
                     if replies.strong_count() == 0 {
                         gone.push(*id);
@@ -664,7 +675,7 @@ fn handle(cmd: Cmd) {
             }) else {
                 return;
             };
-            for id in gone {
+            for &id in gone.iter() {
                 dropped(id, "its reader ended");
             }
             with("a connection's hello", |h| {
@@ -757,7 +768,7 @@ pub fn open(spec: OpenSpec) -> Result<u64, HostError> {
         }
         let view = h.next_view;
         h.next_view += 1;
-        let mut waiters = Vec::with_capacity_in(1, alloc);
+        let mut waiters = Scratch::with_capacity(1, alloc);
         match spec.waiter {
             Some(WaiterSpec::Kernel { conn, req }) => waiters.push(Waiter::Kernel { conn, req }),
             Some(WaiterSpec::App { req }) => waiters.push(Waiter::App { req }),
@@ -823,20 +834,21 @@ pub fn open(spec: OpenSpec) -> Result<u64, HostError> {
         // A CEF reference: `clone` takes one more.
         page.browser = Some(browser.clone());
         page._observer = Some(reg);
-        let mut asks = Vec::with_capacity_in(3, alloc);
+        let mut enable = None;
+        let mut bind = None;
         if is_ui {
             let mut binding = Map::new_in(alloc);
             binding.insert(Text::from_str_in("name", alloc), Value::Text(Text::from_str_in(BINDING, alloc)));
-            asks.push(("Runtime.enable", h.cdp.host_request(view, HostAsk::RuntimeEnable, "Runtime.enable", no_params(alloc))));
-            asks.push(("Runtime.addBinding", h.cdp.host_request(view, HostAsk::AddBinding, "Runtime.addBinding", Value::Map(binding))));
+            enable = Some(("Runtime.enable", h.cdp.host_request(view, HostAsk::RuntimeEnable, "Runtime.enable", no_params(alloc))));
+            bind = Some(("Runtime.addBinding", h.cdp.host_request(view, HostAsk::AddBinding, "Runtime.addBinding", Value::Map(binding))));
         }
-        asks.push(("Target.getTargetInfo", h.cdp.host_request(view, HostAsk::TargetInfo, "Target.getTargetInfo", no_params(alloc))));
-        Some(asks)
+        let target = Some(("Target.getTargetInfo", h.cdp.host_request(view, HostAsk::TargetInfo, "Target.getTargetInfo", no_params(alloc))));
+        Some([enable, bind, target])
     })
     .flatten();
     // Closed while it was being made (its OnBeforeClose already took the page).
     let Some(asks) = asks else { return Err(HostError::ClosedWhileOpening { view, url }) };
-    for (method, ask) in asks {
+    for (method, ask) in asks.into_iter().flatten() {
         let ask = match ask {
             Ok(ask) => ask,
             Err(e) => {
@@ -938,7 +950,7 @@ fn kernel_msg(conn: u64, msg: KernelUp<Al>) {
             });
         }
         KernelUp::Extensions { req } => {
-            with("extensions", |h| match crate::extensions::list(&mut StdDisk, &h.config.dir, h.alloc) {
+            with("extensions", |h| match crate::extensions::list(&mut StdDisk, &h.dir, h.alloc) {
                 Ok(extensions) => h.to_conn(conn, &KernelDown::Extensions { req, extensions }),
                 Err(e) => h.to_conn(conn, &KernelDown::Error { req: Some(req), error: h.shown(&e) }),
             });
@@ -1001,7 +1013,7 @@ fn dropped(conn: u64, why: &str) {
         // A later hello may have already handled this disconnect.
         h.conns.remove(&conn)?;
         h.cdp.forget_conn(conn);
-        let mut theirs = Vec::new_in(h.alloc);
+        let mut theirs = Scratch::new(h.alloc);
         for (v, p) in h.pages.iter_mut() {
             p.attached.remove(&conn);
             p.waiters.retain(|w| !matches!(w, Waiter::Kernel { conn: c, .. } if *c == conn));
@@ -1013,7 +1025,7 @@ fn dropped(conn: u64, why: &str) {
     }) else {
         return;
     };
-    for v in close_these {
+    for &v in close_these.iter() {
         close(v, blaze_text::text_in(alloc, |out| out.str("connection ").int(conn).str(", which opened it, dropped (").str(why).str(")")));
     }
 }
@@ -1052,17 +1064,9 @@ fn app_gone() {
     let hosts = with("the app's port died", |h| {
         eprintln!("harness-browser: the app's Mach port died; its watches are dropped");
         h.app = None;
-        let mut idle = Vec::new_in(h.alloc);
-        for (v, p) in h.pages.iter_mut() {
-            if p.watched {
-                p.watched = false;
-                p.frames.ring = None;
-                idle.push(*v);
-            }
-        }
-        h.hosts_of(&idle)
+        h.reset_watches()
     });
-    for bh in hosts.into_iter().flatten() {
+    for bh in hosts.as_deref().into_iter().flatten() {
         bh.set_windowless_frame_rate(FPS_IDLE);
     }
 }
@@ -1081,7 +1085,7 @@ pub fn quit(why: Text) {
             return None;
         }
         let alloc = h.alloc;
-        let mut browsers = Vec::new_in(alloc);
+        let mut browsers = Scratch::new(alloc);
         for p in h.pages.values_mut() {
             p.closing.get_or_insert_with(|| blaze_text::text_in(alloc, |out| out.str("the host is stopping: ").str(why.as_str())));
             // CEF references.
@@ -1101,7 +1105,7 @@ pub fn quit(why: Text) {
     if browsers.is_empty() {
         return poster.stop_loop(why.as_str());
     }
-    for b in browsers {
+    for b in browsers.iter() {
         if let Some(h) = b.host() {
             h.close_browser(1);
         }
@@ -1194,12 +1198,12 @@ pub fn devtools(view: u64, message: &[u8]) {
             Ok(Incoming::Answer { asker: Asker::Host(HostAsk::TargetInfo), value, .. }) => {
                 let target = value.get("result").and_then(|r| r.get("targetInfo")).and_then(|t| t.get("targetId")).and_then(Value::as_str).map(|t| Text::from_str_in(t, alloc));
                 let p = h.pages.get_mut(&view)?;
-                let waiters = core::mem::replace(&mut p.waiters, Vec::new_in(alloc));
+                let waiters = core::mem::replace(&mut p.waiters, Scratch::new(alloc));
                 match target {
                     Some(t) => {
                         p.info.target = t;
                         let info = p.info.clone();
-                        for w in waiters {
+                        for &w in waiters.iter() {
                             h.answer(w, Ok(info.clone()));
                         }
                         h.views_changed();
@@ -1208,7 +1212,7 @@ pub fn devtools(view: u64, message: &[u8]) {
                     None => {
                         let got = json_text(&value, alloc);
                         let why = blaze_text::text_in(alloc, |out| out.str("view ").int(view).str("'s Target.getTargetInfo gave no targetId: ").str(got.as_str()));
-                        for w in waiters {
+                        for &w in waiters.iter() {
                             h.answer(w, Err(why.clone_in(alloc)));
                         }
                         Some(Then::Close(why))
@@ -1256,7 +1260,7 @@ pub fn closed(view: u64) {
         let alloc = h.alloc;
         let mut page = h.pages.remove(&view)?;
         let why = page.closing.take().unwrap_or_else(|| Text::from_str_in("the page closed itself", alloc));
-        for a in h.cdp.forget_view(view) {
+        for &a in h.cdp.forget_view(view).iter() {
             if let Asker::Conn { conn, id } = a {
                 let words = blaze_text::text_in(alloc, |out| out.str("view ").int(view).str(" closed before answering: ").str(why.as_str()));
                 h.send_kernel(conn, &KernelDown::Cdp { view, message: cdp_error(id, words.as_str(), alloc) }, Some(id));
@@ -1600,18 +1604,10 @@ pub fn repaint(view: u64) {
 
 /// The app said hello with its port: it replaces any earlier one, and every watch starts over. None when the host is
 /// not running.
-pub fn app_hello(port: SendRight) -> Option<Vec<BrowserHost, Al>> {
+pub fn app_hello(port: SendRight) -> Option<Scratch<BrowserHost, Al>> {
     with("the app's hello", |h| {
         h.app = Some(port);
-        let mut idle = Vec::new_in(h.alloc);
-        for (v, p) in h.pages.iter_mut() {
-            if p.watched {
-                p.watched = false;
-                p.frames.ring = None;
-                idle.push(*v);
-            }
-        }
-        let hosts = h.hosts_of(&idle);
+        let hosts = h.reset_watches();
         h.to_app(&AppDown::Hello { schema: harness_proto::SCHEMA, pid: std::process::id() });
         h.views_changed();
         hosts
@@ -1681,7 +1677,7 @@ pub fn exists(view: u64) -> bool {
 /// # Errors
 /// The profile's extension directories or manifests could not be read, naming the path; the host is not running.
 pub fn extensions() -> Option<Result<Vec<harness_proto::browser::Extension<Al>, Al>, crate::extensions::ListError<Al, crate::disk::DiskError>>> {
-    with("listing the extensions", |h| crate::extensions::list(&mut StdDisk, &h.config.dir, h.alloc))
+    with("listing the extensions", |h| crate::extensions::list(&mut StdDisk, &h.dir, h.alloc))
 }
 
 // ---------------------------------------------------------------- UI views (README.md, "UI views")

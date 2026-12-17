@@ -41,6 +41,7 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
     let name = &di.ident;
     let p = quote!(::harness_native_flecs::__private);
     let mut proof = Vec::new();
+    let mut enum_tags = Vec::new();
     let recipe = match &di.data {
         Data::Struct(s) => {
             // Opaque field readers form references, so every field must have
@@ -87,6 +88,7 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
             // A Rust discriminant need not be stored as its numeric value.
             // Even repr(u8, align(4)) includes unreadable trailing padding.
             let mut width = quote!(0);
+            let mut repr_ty = syn::Ident::new("isize", name.span());
             for attr in di.attrs.iter().filter(|attr| attr.path().is_ident("repr")) {
                 let repr = attr.parse_args_with(
                     syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
@@ -98,6 +100,7 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
                         }
                         if matches!(id.to_string().as_str(), "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" | "usize" | "isize") {
                             width = quote!(::core::mem::size_of::<::core::primitive::#id>());
+                            repr_ty = id.clone();
                         }
                     }
                 }
@@ -107,13 +110,21 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
                     return ::core::option::Option::None;
                 }
             });
-            // Enum constants store the discriminant's bits in a signed 64-bit slot.
-            // The repr check above excludes wider tags, including in generated goldens.
-            let consts = e.variants.iter().map(|v| {
+            // Recipes and goldens share the same signed slot. Preserve the high
+            // bit of unsigned 64-bit tags, including pointer-sized tags.
+            let repr = repr_ty.to_string();
+            for v in &e.variants {
                 let vi = &v.ident;
-                let n = vi.to_string();
-                quote!((#n, #name::#vi as ::core::primitive::i64))
-            });
+                let raw = quote!(#p::discriminant(&#name::#vi));
+                let tag = match repr.as_str() {
+                    "i64" => raw,
+                    "u64" => quote!(#raw.cast_signed()),
+                    "usize" => quote!(#p::Cast::<::core::primitive::usize, ::core::primitive::u64>::widen(#raw).cast_signed()),
+                    _ => quote!(#p::Cast::<::core::primitive::#repr_ty, ::core::primitive::i64>::widen(#raw)),
+                };
+                enum_tags.push((vi.to_string(), tag));
+            }
+            let consts = enum_tags.iter().map(|(n, tag)| quote!((#n, #tag)));
             quote!(#p::Recipe::Enum {
                 kind: #p::EnumKind::Enum,
                 consts: &[#(#consts),*],
@@ -195,7 +206,7 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
         }
         Data::Union(_) => return Err(syn::Error::new_spanned(name, "a harness-native-flecs layout type cannot be a union")),
     };
-    let golden = golden::emit(di, &proc_macro::Span::call_site().file())?;
+    let golden = golden::emit(di, &proc_macro::Span::call_site().file(), enum_tags)?;
     Ok(quote! {
         impl #p::Layout for #name {
             const RECIPE: &'static #p::Recipe = &#recipe;

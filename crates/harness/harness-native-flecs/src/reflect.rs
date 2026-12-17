@@ -4,7 +4,7 @@
 //! with deterministic recipe-driven JSON serialization, partial JSON patching, numeric timeline
 //! member writes, and lightweight query-expression evaluation.
 use crate::engine::{FilterTerm, ResolvedId, WorldCore};
-use crate::migrate::{tag_bits, truncated_integer};
+use crate::migrate::{truncated_integer, write_integer, write_tag};
 use crate::system::Event;
 use crate::{ScriptString, WorldRef};
 use blaze_data::Value;
@@ -40,6 +40,7 @@ pub enum ReflectError<'s> {
     HostOwned { path: &'s str, component: &'s str },
     NoComponent { component: &'s str },
     Tag { path: &'s str, component: &'s str },
+    InvalidJson { component: &'s str, json: &'s str, cause: blaze_json::Error },
     DoesNotFit { component: &'s str, json: &'s str },
     Value { path: &'s str, component: &'s str },
 }
@@ -60,6 +61,10 @@ impl Show for ReflectError<'_> {
             ReflectError::Tag { path, component } => {
                 out.str(path).str(": ").str(component).str(" is a tag with no data");
             }
+            ReflectError::InvalidJson { component, json, cause } => {
+                out.str(component).str(" refused JSON value ").debug(json).str(": ");
+                let _ = fmt::write(&mut FmtPut(out), format_args!("{cause}"));
+            }
             ReflectError::DoesNotFit { component, json } => {
                 out.str(component).str(" refused JSON value ").debug(json);
             }
@@ -76,7 +81,14 @@ impl fmt::Display for ReflectError<'_> {
     }
 }
 
-impl core::error::Error for ReflectError<'_> {}
+impl core::error::Error for ReflectError<'_> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let Self::InvalidJson { cause, .. } = self {
+            return Some(cause);
+        }
+        None
+    }
+}
 
 fn write_recipe_schema<P: Put + ?Sized>(recipe: &'static Recipe, out: &mut P) {
     match recipe {
@@ -318,6 +330,23 @@ impl<P: Put + ?Sized> fmt::Write for FmtPut<'_, P> {
     }
 }
 
+fn patch_integer<A: core::alloc::Allocator>(kind: Prim, val: &Value<A>, dst: Option<&mut [u8]>) -> bool {
+    if let Value::Int(n) = val {
+        return write_integer(kind, n.as_i128(), dst);
+    }
+    let Some(v) = val.as_f64() else { return false };
+    let Some(n) = truncated_integer(v) else { return false };
+    // A fraction fits only if both adjacent integers fit. Truncation bounds
+    // the magnitude below 2^64, so both neighbors are representable in i128.
+    if v.fract() != 0.0 {
+        let other = if v.is_sign_negative() { n - 1 } else { n + 1 };
+        if !write_integer(kind, other, None) {
+            return false;
+        }
+    }
+    write_integer(kind, n, dst)
+}
+
 /// Validate with no destination before applying the entire patch.
 ///
 /// # Safety
@@ -330,28 +359,6 @@ unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
     dst: Option<*mut u8>,
     val: &Value<A>,
 ) -> bool {
-    macro_rules! patch_integer {
-        ($ty:ty) => {{
-            let number = if let Value::Int(n) = val {
-                n.as_i128()
-            } else {
-                let Some(v) = val.as_f64() else { return false };
-                let Some(n) = truncated_integer(v) else { return false };
-                // Truncation must not admit values just outside the field's range.
-                if (v.fract() < 0.0 && n == i128::from(<$ty>::MIN))
-                    || (v.fract() > 0.0 && n == i128::from(<$ty>::MAX))
-                {
-                    return false;
-                }
-                n
-            };
-            let Ok(number) = <$ty>::try_from(number) else { return false };
-            if let Some(ptr) = dst {
-                ptr.cast::<$ty>().write_unaligned(number);
-            }
-            true
-        }};
-    }
     // SAFETY: proven fields and array elements lie within the destination.
     // Only valid scalar values and declared discriminants are written, and
     // assigning an aligned ScriptString drops the previous owner exactly once.
@@ -367,14 +374,11 @@ unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
                     }
                     None => false,
                 },
-                Prim::U8 => patch_integer!(u8),
-                Prim::U16 => patch_integer!(u16),
-                Prim::U32 => patch_integer!(u32),
-                Prim::U64 => patch_integer!(u64),
-                Prim::I8 => patch_integer!(i8),
-                Prim::I16 => patch_integer!(i16),
-                Prim::I32 => patch_integer!(i32),
-                Prim::I64 => patch_integer!(i64),
+                Prim::U8 | Prim::U16 | Prim::U32 | Prim::U64
+                | Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64 => {
+                    // The integer leaf has initialized bytes and no padding.
+                    patch_integer(*kind, val, dst.map(|p| core::slice::from_raw_parts_mut(p, recipe.size())))
+                }
                 Prim::Ptr => false,
                 Prim::F32 => val.as_f64().and_then(blaze_ecs::guarded::f64_to_f32_no_cast).is_some_and(|n| {
                     if let Some(ptr) = dst {
@@ -435,26 +439,22 @@ unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
                     return false;
                 };
                 match (*size, dst) {
-                    (0, _) | (1 | 2 | 4 | 8, None) => {}
-                    (1, Some(ptr)) => {
-                        let Ok(bits) = tag_bits::<u8>(raw, i64::from(u8::MAX)) else { return false };
-                        ptr.cast::<u8>().write_unaligned(bits);
-                    }
-                    (2, Some(ptr)) => {
-                        let Ok(bits) = tag_bits::<u16>(raw, i64::from(u16::MAX)) else { return false };
-                        ptr.cast::<u16>().write_unaligned(bits);
-                    }
-                    (4, Some(ptr)) => {
-                        let Ok(bits) = tag_bits::<u32>(raw, i64::from(u32::MAX)) else { return false };
-                        ptr.cast::<u32>().write_unaligned(bits);
-                    }
-                    (8, Some(ptr)) => ptr.cast::<i64>().write_unaligned(raw),
-                    (_, None | Some(_)) => return false,
+                    (0, _) | (1 | 2 | 4 | 8, None) => true,
+                    (1 | 2 | 4 | 8, Some(ptr)) => write_tag(raw, core::slice::from_raw_parts_mut(ptr, *size)),
+                    (_, None | Some(_)) => false,
                 }
-                true
             }
             Recipe::Opaque { .. } => false,
         }
+    }
+}
+
+/// Cues interpolate through fractions, saturating at the destination limits.
+fn cue<T: TryFrom<i128>>(value: f32, min: T, max: T) -> T {
+    let limit = if value.is_sign_negative() { min } else { max };
+    match truncated_integer(f64::from(value)) {
+        Some(n) => T::try_from(n).unwrap_or(limit),
+        None => limit,
     }
 }
 
@@ -490,16 +490,6 @@ unsafe fn write_numeric_member(
     if matches!(kind, Prim::Bool | Prim::Ptr | Prim::Str) {
         return Err(MemberError::NotANumber);
     }
-    // Cues interpolate through fractional values, saturating at the destination limits.
-    macro_rules! cue {
-        ($ty:ty) => {{
-            let limit = if value.is_sign_negative() { <$ty>::MIN } else { <$ty>::MAX };
-            match truncated_integer(f64::from(value)) {
-                Some(n) => <$ty>::try_from(n).unwrap_or(limit),
-                None => limit,
-            }
-        }};
-    }
     let base = ensure();
     if base.is_null() {
         return Err(MemberError::NoData);
@@ -511,14 +501,14 @@ unsafe fn write_numeric_member(
         match kind {
             Prim::F32 => ptr.cast::<f32>().write_unaligned(value),
             Prim::F64 => ptr.cast::<f64>().write_unaligned(f64::from(value)),
-            Prim::U8 => *ptr = cue!(u8),
-            Prim::U16 => ptr.cast::<u16>().write_unaligned(cue!(u16)),
-            Prim::U32 => ptr.cast::<u32>().write_unaligned(cue!(u32)),
-            Prim::U64 => ptr.cast::<u64>().write_unaligned(cue!(u64)),
-            Prim::I8 => *ptr.cast::<i8>() = cue!(i8),
-            Prim::I16 => ptr.cast::<i16>().write_unaligned(cue!(i16)),
-            Prim::I32 => ptr.cast::<i32>().write_unaligned(cue!(i32)),
-            Prim::I64 => ptr.cast::<i64>().write_unaligned(cue!(i64)),
+            Prim::U8 => *ptr = cue(value, u8::MIN, u8::MAX),
+            Prim::U16 => ptr.cast::<u16>().write_unaligned(cue(value, u16::MIN, u16::MAX)),
+            Prim::U32 => ptr.cast::<u32>().write_unaligned(cue(value, u32::MIN, u32::MAX)),
+            Prim::U64 => ptr.cast::<u64>().write_unaligned(cue(value, u64::MIN, u64::MAX)),
+            Prim::I8 => *ptr.cast::<i8>() = cue(value, i8::MIN, i8::MAX),
+            Prim::I16 => ptr.cast::<i16>().write_unaligned(cue(value, i16::MIN, i16::MAX)),
+            Prim::I32 => ptr.cast::<i32>().write_unaligned(cue(value, i32::MIN, i32::MAX)),
+            Prim::I64 => ptr.cast::<i64>().write_unaligned(cue(value, i64::MIN, i64::MAX)),
             Prim::Bool | Prim::Ptr | Prim::Str => return Err(MemberError::NotANumber),
         }
         Ok(())
@@ -809,7 +799,7 @@ impl WorldRef<'_> {
             ..blaze_json::Limits::SHIPPED
         };
         let parsed = blaze_json::read_in(json.as_bytes(), limits, alloc)
-            .map_err(|_| ReflectError::DoesNotFit { component, json })?;
+            .map_err(|cause| ReflectError::InvalidJson { component, json, cause })?;
         let (ent, cid, comp_entity, out) = {
             let mut core_mut = self.core.borrow_mut();
             let Some(ent) = core_mut.lookup_path(path) else {
@@ -936,5 +926,28 @@ impl WorldRef<'_> {
             WorldCore::notify_var_changed(self.core, path);
         }
         updated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patches_check_bounds_before_truncation_while_cues_saturate() {
+        let mut dst = [42];
+        for (kind, value) in [(Prim::U8, -0.25), (Prim::U8, 255.25), (Prim::I8, -128.25), (Prim::I8, 127.25)] {
+            let input = Value::<Alloc<'_>>::Float(value);
+            assert!(!patch_integer(kind, &input, None));
+            assert!(!patch_integer(kind, &input, Some(&mut dst)));
+            assert_eq!(dst, [42]);
+        }
+        let input = Value::<Alloc<'_>>::Float(-127.75);
+        assert!(patch_integer(Prim::I8, &input, None));
+        assert!(patch_integer(Prim::I8, &input, Some(&mut dst)));
+        assert_eq!(i8::from_ne_bytes(dst), -127);
+        assert_eq!(cue(-129.0, i8::MIN, i8::MAX), i8::MIN);
+        assert_eq!(cue(f32::MAX, u64::MIN, u64::MAX), u64::MAX);
+        assert_eq!(cue(-1.0, u8::MIN, u8::MAX), 0);
     }
 }

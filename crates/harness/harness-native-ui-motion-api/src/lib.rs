@@ -486,7 +486,7 @@ mod tests {
         assert!(p.caught_up(600) && p.step(600, pace, 1.0 / 60.0) == 600);
         // More than `max` a second can show in `most`: it goes faster than `max` (backlog over `most`) until it is not.
         let mut big = Paced::at(0);
-        assert!(big.step(10_000, pace, 1.0 / 60.0) > (pace.max / 60.0) as usize);
+        assert!(big.step(10_000, pace, 1.0 / 60.0) > floor_usize(pace.max / 60.0));
         let frames = (0..600).take_while(|_| big.step(10_000, pace, 1.0 / 60.0) < 10_000).count();
         assert!(frames < 420, "{frames}");
     }

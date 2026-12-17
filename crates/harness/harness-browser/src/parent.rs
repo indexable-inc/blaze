@@ -11,6 +11,7 @@ use crate::host::{Al, Cmd, Poster};
 /// What the watch refused, naming the pid.
 pub enum WatchError {
     InvalidPid { pid: i32 },
+    PidWidth { pid: i32, error: core::num::TryFromIntError },
     Kqueue { pid: i32, error: std::io::Error },
     CloseOnExec { pid: i32, error: std::io::Error },
     Register { pid: i32, error: std::io::Error },
@@ -21,6 +22,7 @@ impl Show for WatchError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
             Self::InvalidPid { pid } => out.str("HARNESS_DAEMON_PID must be positive, got ").int(*pid),
+            Self::PidWidth { pid, error } => out.str("daemon pid ").int(*pid).str(" cannot fit kevent.ident: ").put_display(error),
             Self::Kqueue { pid, error } => out.str("kqueue() for watching the daemon (pid ").int(*pid).str("): ").put_display(error),
             Self::CloseOnExec { pid, error } => out.str("fcntl(FD_CLOEXEC) on daemon watch (pid ").int(*pid).str("): ").put_display(error),
             Self::Register { pid, error } => out
@@ -67,7 +69,7 @@ pub fn watch(pid: i32, poster: Poster, alloc: Al) -> Result<(), WatchError> {
     retry_interrupted(|| unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })
         .map_err(|error| WatchError::CloseOnExec { pid, error })?;
     let change = libc::kevent {
-        ident: libc::uintptr_t::try_from(pid).map_err(|_| WatchError::InvalidPid { pid })?,
+        ident: libc::uintptr_t::try_from(pid).map_err(|error| WatchError::PidWidth { pid, error })?,
         filter: libc::EVFILT_PROC,
         flags: libc::EV_ADD | libc::EV_ONESHOT,
         fflags: libc::NOTE_EXIT,

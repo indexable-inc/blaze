@@ -69,14 +69,14 @@ impl<T> Context<T> for Option<T> {
 
 macro_rules! err {
     ($($arg:tt)*) => {
-        $crate::err::Error::msg(::std::format!($($arg)*))
+        $crate::err::Error::msg(::core::format_args!($($arg)*))
     };
 }
 pub(crate) use err;
 
 macro_rules! bail {
     ($($arg:tt)*) => {
-        return ::core::result::Result::Err($crate::err::Error::msg(::std::format!($($arg)*)))
+        return ::core::result::Result::Err($crate::err::err!($($arg)*))
     };
 }
 pub(crate) use bail;
@@ -84,8 +84,13 @@ pub(crate) use bail;
 macro_rules! ensure {
     ($cond:expr, $($arg:tt)*) => {
         if !($cond) {
-            return ::core::result::Result::Err($crate::err::Error::msg(::std::format!($($arg)*)));
+            $crate::err::bail!($($arg)*);
         }
     };
 }
 pub(crate) use ensure;
+
+/// What a panic said.
+pub(crate) fn panic_text(p: &(dyn core::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "a panic with no message".to_owned())
+}

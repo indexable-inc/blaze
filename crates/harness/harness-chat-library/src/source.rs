@@ -9,11 +9,12 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value};
-use blaze_own::{AllocFailure, String, Vec};
+use blaze_own::{AllocFailure, Erased, String, Vec};
 use blaze_sys::Errno;
 use blaze_text::{Put, Show, Writes};
 use harness_proto::event::Event;
 
+use crate::Scratch;
 use crate::metadata::MetadataError;
 
 /// Which agent wrote a transcript, and so which record format it is in.
@@ -310,7 +311,7 @@ pub enum SourceWhy<A: Allocator> {
     /// Reading at `line` (JSONL) or byte `at` (a harness log).
     Read { at: Place, os: Os },
     /// Its modification time is before 1970.
-    BeforeEpoch,
+    BeforeEpoch(std::time::SystemTimeError),
     /// Discovery went deeper than `most` directory levels.
     TooDeep { most: usize },
     /// Discovery found more than `most` transcripts.
@@ -357,7 +358,9 @@ impl<A: Allocator> Show for SourceError<A> {
             SourceWhy::Stat(os) => _ = out.str("chat source ").str(path).str(": ").show(os),
             SourceWhy::Open(os) => _ = out.str("chat source ").str(path).str(": ").show(os),
             SourceWhy::Read { at, os } => _ = out.str("chat source ").str(path).show(at).str(": ").show(os),
-            SourceWhy::BeforeEpoch => _ = out.str("chat source ").str(path).str(": modification time before epoch"),
+            SourceWhy::BeforeEpoch(error) => {
+                _ = out.str("chat source ").str(path).str(": modification time before epoch by ").debug(&error.duration());
+            }
             SourceWhy::TooDeep { most } => {
                 _ = out.str("chat discovery ").str(path).str(" exceeds ").int(*most).str(" directory levels");
             }
@@ -408,7 +411,14 @@ impl<A: Allocator> core::fmt::Debug for SourceError<A> {
     }
 }
 
-impl<A: Allocator> core::error::Error for SourceError<A> {}
+impl<A: Allocator> core::error::Error for SourceError<A> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let SourceWhy::BeforeEpoch(error) = &self.why {
+            return Some(error);
+        }
+        None
+    }
+}
 
 fn fail<A: Allocator + Copy>(path: &str, why: SourceWhy<A>, alloc: A) -> SourceError<A> {
     SourceError { path: String::from_str_in(path, alloc), why }
@@ -428,7 +438,7 @@ pub(crate) fn lossy_in<A: Allocator>(bytes: &[u8], alloc: A) -> String<A> {
 
 fn modified<A: Allocator + Copy>(m: &std::fs::Metadata, path: &str, alloc: A) -> Result<u64, SourceError<A>> {
     let t = m.modified().map_err(|e| fail(path, SourceWhy::Stat(Os::of(&e)), alloc))?;
-    let since = t.duration_since(std::time::UNIX_EPOCH).map_err(|_| fail(path, SourceWhy::BeforeEpoch, alloc))?;
+    let since = t.duration_since(std::time::UNIX_EPOCH).map_err(|e| fail(path, SourceWhy::BeforeEpoch(e), alloc))?;
     Ok(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
 }
 
@@ -530,7 +540,7 @@ pub fn read<A: Allocator + Copy>(source: &Source<A>, alloc: A) -> Result<Parsed<
 
 /// Appends to `line` up to and including the next `\n`, or to the end, reading at most `most` bytes more; how many it
 /// appended (0 at the end).
-fn read_line<A: Allocator>(reader: &mut impl std::io::BufRead, line: &mut Vec<u8, A>, most: u64) -> std::io::Result<u64> {
+fn read_line(reader: &mut impl std::io::BufRead, line: &mut Scratch<'_, u8>, most: u64) -> std::io::Result<u64> {
     let mut read = 0u64;
     loop {
         let buf = reader.fill_buf()?;
@@ -545,7 +555,7 @@ fn read_line<A: Allocator>(reader: &mut impl std::io::BufRead, line: &mut Vec<u8
         let part = buf.get(..end).ok_or(std::io::ErrorKind::InvalidData)?;
         line.extend_from_slice(part);
         reader.consume(end);
-        read += u64::try_from(end).map_err(|_| std::io::ErrorKind::InvalidData)?;
+        read += u64::try_from(end).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         if done || read >= most {
             return Ok(read);
         }
@@ -555,11 +565,12 @@ fn read_line<A: Allocator>(reader: &mut impl std::io::BufRead, line: &mut Vec<u8
 fn read_jsonl<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::io::BufRead, alloc: A) -> Result<Parsed<A>, SourceError<A>> {
     let path = source.path.as_str();
     let mut state = parser::State::new(source, alloc);
-    let mut line = Vec::new_in(alloc); // one reusable record buffer, bounded by MAX_RECORD
+    let erased = Erased::new(alloc);
+    let mut line = Scratch::new(erased.handle()); // one reusable record buffer, bounded by MAX_RECORD
     let mut total = 0u64;
     let mut n = 0usize;
     loop {
-        line.clear();
+        line.values.clear();
         let read = read_line(reader, &mut line, MAX_RECORD + 1)
             .map_err(|e| fail(path, SourceWhy::Read { at: Place::Line(n + 1), os: Os::of(&e) }, alloc))?;
         if read == 0 {
@@ -593,7 +604,8 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
     }
     state.harness_header(&magic).map_err(|e| fail(path, SourceWhy::Parse(e), alloc))?;
     let mut at = u64::try_from(MAGIC.len()).unwrap_or(u64::MAX);
-    let mut payload = Vec::new_in(alloc); // one CBOR frame, reused and bounded by frame::MAX_FRAME
+    let erased = Erased::new(alloc);
+    let mut payload = Scratch::new(erased.handle()); // one CBOR frame, reused and bounded by frame::MAX_FRAME
     loop {
         let mut head = [0u8; harness_proto::frame::HEAD];
         match reader.read_exact(&mut head) {
@@ -608,7 +620,7 @@ fn read_harness<A: Allocator + Copy>(source: &Source<A>, reader: &mut impl std::
         if next > MAX_SOURCE {
             return Err(fail(path, SourceWhy::GrewPast { at: Place::Byte(at), most: MAX_SOURCE }, alloc));
         }
-        payload.resize(len, 0);
+        with alloc = erased.handle() { payload.values.resize(len, 0) }
         match reader.read_exact(&mut payload) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,

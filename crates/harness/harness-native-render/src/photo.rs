@@ -49,7 +49,7 @@ fn format(path: &Path) -> Result<bool, String> {
 fn provider(path: &Path) -> Result<objc2_core_foundation::CFRetained<objc2_core_graphics::CGDataProvider>, String> {
     use objc2_core_graphics::CGDataProvider;
     use std::os::unix::ffi::OsStrExt;
-    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| format!("{}: a path with a NUL in it", path.display()))?;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     // SAFETY: `c` is a NUL-terminated path that outlives the call; the provider keeps its own copy.
     unsafe { CGDataProvider::with_filename(c.as_ptr()) }.ok_or_else(|| format!("{}: CoreGraphics cannot read it", path.display()))
 }
@@ -80,7 +80,7 @@ fn open(path: &Path) -> Result<objc2_core_foundation::CFRetained<objc2_core_grap
 pub fn size(path: &Path) -> Result<(u32, u32), String> {
     use objc2_core_graphics::CGImage;
     let img = open(path)?;
-    let dim = |n: usize| u32::try_from(n).map_err(|_| format!("{}: {n} pixels across", path.display()));
+    let dim = |n: usize| u32::try_from(n).map_err(|e| format!("{}: {n} pixels across: {e}", path.display()));
     Ok((dim(CGImage::width(Some(&img)))?, dim(CGImage::height(Some(&img)))?))
 }
 
@@ -154,8 +154,8 @@ pub fn decode(path: &Path, aspect: Option<f32>, hdr: bool) -> Result<Photo, Stri
     let k = (f64::from(MAX_EDGE) / cw.max(ch)).min(1.0);
     let dimension = |d: f64| to_u32((d * k).round()).clamp(1, MAX_EDGE);
     let (w_out, h_out) = (dimension(cw), dimension(ch));
-    let ow = usize::try_from(w_out).map_err(|_| "photo width overflow")?;
-    let oh = usize::try_from(h_out).map_err(|_| "photo height overflow")?;
+    let ow = usize::try_from(w_out).map_err(|e| format!("{}: photo width {w_out}: {e}", path.display()))?;
+    let oh = usize::try_from(h_out).map_err(|e| format!("{}: photo height {h_out}: {e}", path.display()))?;
     let bytes_per_pixel = if extended.is_some() { 8 } else { 4 };
     let stride = ow.checked_mul(bytes_per_pixel).ok_or("photo row size overflow")?;
     let bytes = stride.checked_mul(oh).filter(|&n| isize::try_from(n).is_ok()).ok_or("photo bitmap size overflow")?;

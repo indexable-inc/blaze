@@ -11,6 +11,7 @@ use blaze_text::{Put, Show, Writes};
 
 /// Each variable the app reads, by what it is for. [`Var::name`] is its name in the environment.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(PartialOrd))]
 pub enum Var {
     /// `HOME`: the person's home, where `~` points and the daemon's home is under by default.
     Home,
@@ -344,8 +345,8 @@ mod tests {
 
     #[test]
     fn every_var_has_its_slot() {
-        for (i, var) in Var::ALL.into_iter().enumerate() {
-            assert_eq!(var as usize, i, "{} out of place in Var::ALL", var.name());
+        for (prev, var) in Var::ALL.iter().zip(Var::ALL.iter().skip(1)) {
+            assert!(prev < var, "{} out of place after {} in Var::ALL", var.name(), prev.name());
         }
     }
 

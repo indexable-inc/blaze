@@ -11,14 +11,16 @@
 
 use blaze_own::{Alloc, AllocFailure, HostPath, String, Vec};
 use blaze_text::{Put, Show, Writes};
+use bstd::safety::IntNarrowExt;
 
+use crate::Scratch;
 use crate::config::{Colors, Config, Layer, PathBytes, Sources, expand, join_in};
 
 /// Includes nest at most this deep (a file including itself stops here).
 pub const MAX_INCLUDE_DEPTH: u8 = 8;
 // Depth alone permits exponential fan-out when a file includes itself repeatedly.
 const MAX_INCLUDES: usize = 1024;
-pub(crate) const MAX_CONFIG_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_CONFIG_BYTES: u32 = 8 * 1024 * 1024;
 
 /// What the machine asks the driver for.
 pub enum Need<'l> {
@@ -151,13 +153,12 @@ enum State {
 
 /// Reading a config, file by file.
 pub struct Load<'s, 'a> {
-    alloc: Alloc<'a>,
     src: &'s Sources<'a>,
     state: State,
     /// Includes still to read, the next last.
-    stack: Vec<Wanted<'a>, Alloc<'a>>,
+    stack: Scratch<'a, Wanted<'a>>,
     includes_left: usize,
-    bytes_left: usize,
+    bytes_left: u32,
     /// The file asked for and not yet answered.
     asked: Option<Wanted<'a>>,
     /// Whether any of the current layer's own files was there.
@@ -174,10 +175,9 @@ impl<'s, 'a> Load<'s, 'a> {
     #[must_use]
     pub fn new(src: &'s Sources<'a>, alloc: Alloc<'a>) -> Load<'s, 'a> {
         Load {
-            alloc,
             src,
             state: State::Layers { layer: 0, next: 0 },
-            stack: Vec::new_in(alloc),
+            stack: Scratch::new(alloc),
             includes_left: MAX_INCLUDES,
             bytes_left: MAX_CONFIG_BYTES,
             asked: None,
@@ -200,15 +200,17 @@ impl<'s, 'a> Load<'s, 'a> {
 
     /// The answer to the last [`Need::Read`].
     pub fn step(&mut self, event: Event<'_>) -> Result<(), LoadError> {
+        let alloc = self.stack.alloc;
         let Event::Read(bytes) = event;
         let wanted = self.asked.take().ok_or(LoadError::Unasked)?;
         if let Some(data) = bytes {
-            self.bytes_left = self.bytes_left.checked_sub(data.len()).ok_or(LoadError::TooManyBytes)?;
+            let len = data.len().try_u32().ok_or(LoadError::TooManyBytes)?;
+            self.bytes_left = self.bytes_left.checked_sub(len).ok_or(LoadError::TooManyBytes)?;
         }
         let text = match bytes.map(core::str::from_utf8) {
             Some(Ok(text)) => Some(text),
             Some(Err(_)) => {
-                let path = wanted.path.try_clone_in(self.alloc)?;
+                let path = wanted.path.try_clone_in(alloc)?;
                 self.warn(Warning::NotText { path })?;
                 None
             }
@@ -216,7 +218,7 @@ impl<'s, 'a> Load<'s, 'a> {
         };
         let Some(text) = text else {
             if wanted.why == (Why::Include { optional: false }) {
-                let path = wanted.path.try_clone_in(self.alloc)?;
+                let path = wanted.path.try_clone_in(alloc)?;
                 self.warn(Warning::MissingInclude { from: wanted.from, path })?;
             }
             return self.watch(wanted.path);
@@ -227,7 +229,7 @@ impl<'s, 'a> Load<'s, 'a> {
             Why::Include { .. } => {}
         }
         // Includes load after the file that names them, in order: pushed last-first.
-        let mut includes: Vec<Wanted<'a>, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut includes = Scratch::new(alloc);
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -240,19 +242,19 @@ impl<'s, 'a> Load<'s, 'a> {
                 self.includes_left = self.includes_left.checked_sub(1).ok_or(LoadError::TooManyIncludes)?;
                 let (optional, p) = v.strip_prefix('?').map_or((false, v), |p| (true, p));
                 let parent = HostPath::from_bytes(&wanted.path).parent();
-                let path = expand(p, parent, &self.src.home, self.alloc)?;
-                let from = wanted.path.try_clone_in(self.alloc)?;
-                includes.try_push(Wanted { path, depth: wanted.depth + 1, why: Why::Include { optional }, from }).map_err(|r| r.why)?;
+                let path = expand(p, parent, &self.src.home, alloc)?;
+                let from = wanted.path.try_clone_in(alloc)?;
+                includes.try_push(Wanted { path, depth: wanted.depth + 1, why: Why::Include { optional }, from })?;
             } else {
                 self.line(k, v)?;
             }
         }
-        while let Some(inc) = includes.pop() {
+        while let Some(inc) = includes.values.pop() {
             if inc.depth > MAX_INCLUDE_DEPTH {
                 self.warn(Warning::IncludeTooDeep { from: inc.from, path: inc.path })?;
                 continue;
             }
-            self.stack.try_push(inc).map_err(|r| r.why)?;
+            self.stack.try_push(inc)?;
         }
         self.watch(wanted.path)
     }
@@ -278,7 +280,7 @@ impl<'s, 'a> Load<'s, 'a> {
         match self.state {
             State::Layers { layer, .. } => {
                 let layer = self.layers.get_mut(usize::from(layer)).ok_or(LoadError::Unasked)?;
-                self.config.apply(layer, k, v, self.alloc)?;
+                self.config.apply(layer, k, v, self.stack.alloc)?;
             }
             State::Themes { .. } => {
                 self.theme.set(k, v);
@@ -290,8 +292,9 @@ impl<'s, 'a> Load<'s, 'a> {
 
     /// Picks the next file to ask for, or reaches [`State::Done`].
     fn advance(&mut self) -> Result<(), LoadError> {
+        let alloc = self.stack.alloc;
         loop {
-            if let Some(next) = self.stack.pop() {
+            if let Some(next) = self.stack.values.pop() {
                 self.asked = Some(next);
                 return Ok(());
             }
@@ -299,8 +302,8 @@ impl<'s, 'a> Load<'s, 'a> {
                 State::Layers { layer, next } => {
                     let files = if layer == 0 { &self.src.configs } else { &self.src.overrides };
                     if let Some(path) = files.get(next) {
-                        let path = path.try_clone_in(self.alloc)?;
-                        self.asked = Some(Wanted { path, depth: 0, why: Why::Layer, from: Vec::new_in(self.alloc) });
+                        let path = path.try_clone_in(alloc)?;
+                        self.asked = Some(Wanted { path, depth: 0, why: Why::Layer, from: Vec::new_in(alloc) });
                         self.state = State::Layers { layer, next: next + 1 };
                         return Ok(());
                     }
@@ -334,21 +337,21 @@ impl<'s, 'a> Load<'s, 'a> {
                         continue;
                     };
                     let path = if name.starts_with('/') || name.starts_with("~/") {
-                        if place == 0 { Some(expand(name, None, &self.src.home, self.alloc)?) } else { None }
+                        if place == 0 { Some(expand(name, None, &self.src.home, alloc)?) } else { None }
                     } else {
                         match self.src.theme_dirs.get(place) {
-                            Some(dir) => Some(join_in(dir, name.as_bytes(), self.alloc)?),
+                            Some(dir) => Some(join_in(dir, name.as_bytes(), alloc)?),
                             None => None,
                         }
                     };
                     match path {
                         Some(path) => {
-                            self.asked = Some(Wanted { path, depth: 0, why: Why::ThemeCandidate, from: Vec::new_in(self.alloc) });
+                            self.asked = Some(Wanted { path, depth: 0, why: Why::ThemeCandidate, from: Vec::new_in(alloc) });
                             self.state = State::Themes { layer, half, place: place + 1 };
                             return Ok(());
                         }
                         None => {
-                            let name = name.try_clone_in(self.alloc)?;
+                            let name = name.try_clone_in(alloc)?;
                             self.warn(Warning::ThemeNotFound { name })?;
                             self.state = State::Themes { layer, half: half + 1, place: 0 };
                         }

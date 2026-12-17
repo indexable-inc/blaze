@@ -313,7 +313,8 @@ impl Shaders {
         sd.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
         sd.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
         let sampler = dev.newSamplerStateWithDescriptor(&sd).ok_or_else(|| missing("media sampler"))?;
-        let blank = rgba8(dev, 1, 1, &[0; 4]).map_err(|_| missing("1x1 transparent texture"))?;
+        let blank = rgba8(dev, 1, 1, &[0; 4])
+            .map_err(|error| ShaderError { shader: "media", why: ShaderWhy::TransparentTexture(error) })?;
         Ok(Self {
             dev: dev.clone(),
             queue,
@@ -396,8 +397,8 @@ impl Shaders {
         // shader sees the values as the UI's colours are: encoded, not linearised.
         let tex = crate::photo::decode(std::path::Path::new(path), None, false)
             .and_then(|ph| {
-                let w = usize::try_from(ph.w).map_err(|_| format!("{path}: width overflow"))?;
-                let h = usize::try_from(ph.h).map_err(|_| format!("{path}: height overflow"))?;
+                let w = usize::try_from(ph.w).map_err(|e| format!("{path}: width {}: {e}", ph.w))?;
+                let h = usize::try_from(ph.h).map_err(|e| format!("{path}: height {}: {e}", ph.h))?;
                 rgba8(&self.dev, w, h, &ph.rgba).map_err(|e| format!("{path}: {e}"))
             });
         let version = self.photos.get(path).map_or(1, |p| p.version + 1);

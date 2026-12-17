@@ -34,7 +34,7 @@
 
 use core::ffi::{CStr, c_char, c_int, c_void};
 
-use blaze_own::{ABox, Alloc, AllocFailure, Box, DropWith, FixedVec, LinearGuard, OsStr, cap::Vec, take_option};
+use blaze_own::{ABox, Alloc, AllocFailure, Box, DropWith, FixedVec, LinearGuard, OsStr, blaze_int::idx, cap::Vec, take_option};
 use blaze_text::{Put, Show, Writes};
 
 pub mod codec;
@@ -425,7 +425,10 @@ impl RecvPort {
         while let Some((&name, rest)) = (*names).split_first() {
             *names = rest;
             let right = SendRight(name);
-            ports.push(right).map_err(|_| Error::Message { port: self.0, why: codec::DecodeError::Descriptors { n } })?;
+            if let Err(unclaimed) = ports.try_push(right) {
+                drop(unclaimed);
+                return Err(Error::Message { port: self.0, why: codec::DecodeError::Descriptors { n } });
+            }
         }
         Ok(Some(Msg { body: d.body, ports }))
     }
@@ -463,15 +466,12 @@ impl SendRight {
     /// `alloc` (scratch: freed when this returns; a frame is the right one). Never blocks.
     pub fn send(&self, body: &[u8], ports: &[&SendRight], alloc: Alloc<'_>) -> Result<(), SendError> {
         let mut names: FixedVec<u32, MAX_PORTS> = FixedVec::new();
-        for p in ports {
-            names.push(p.0).map_err(|_| SendError::TooBig { body: body.len(), ports: ports.len() })?;
+        if names.try_extend(ports.iter().map(|p| p.0)).is_err() {
+            return Err(SendError::TooBig { body: body.len(), ports: ports.len() });
         }
-        let buf = with alloc = alloc { codec::encode(self.0, &names, body) }?;
+        let (buf, size) = with alloc = alloc { codec::encode_for_send(self.0, &names, body) }?;
         let mut buf = LinearGuard::new(buf, move |buf: Vec<u32>| buf.drop_with(alloc));
-        // The size mach_msg takes is in bytes; the buffer is words.
-        let size = u32::try_from(core::mem::size_of_val(buf.as_slice()))
-            .map_err(|_| SendError::TooBig { body: body.len(), ports: ports.len() })?;
-        // SAFETY: buf is a whole message codec::encode laid out (header, body count, descriptors, bytes), 4-aligned.
+        // SAFETY: encode_for_send returns a whole 4-aligned message and its exact size in bytes.
         let kr = unsafe { mach_msg(buf.as_mut_ptr().cast(), MACH_SEND_MSG | MACH_SEND_TIMEOUT, size, 0, MACH_PORT_NULL, 0, MACH_PORT_NULL) };
         match kr {
             KERN_SUCCESS => Ok(()),
@@ -585,7 +585,7 @@ impl Source {
         if unsafe { pthread_main_np() } != 1 {
             return Err(Error::OffMainThread { port: raw });
         }
-        let handle = usize::try_from(raw).map_err(|_| Error::DispatchSource { port: raw })?;
+        let handle = idx(raw);
         let buf = with alloc = alloc { codec::RecvBuf::new() }.map_err(|why| Error::NoMemory { port: raw, why })?;
         let ctx = Ctx { port, buf: Some(buf), handler, alloc };
         let ctx = Box::try_new_in(ctx, alloc).map_err(|refused| Error::NoMemory { port: raw, why: refused.why })?;
@@ -629,13 +629,13 @@ mod tests {
             fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
         }
         // Darwin compares this sentinel by address. It names no allocation.
-        const RTLD_DEFAULT: *mut c_void = core::ptr::without_provenance_mut((-2isize) as usize);
+        const RTLD_DEFAULT: *mut c_void = core::ptr::without_provenance_mut(isize::cast_unsigned(-2));
         for sym in [
-            crate::c_str!("bootstrap_check_in"),
-            crate::c_str!("bootstrap_look_up"),
-            crate::c_str!("_dispatch_source_type_mach_recv"),
-            crate::c_str!("IOSurfaceCreateMachPort"),
-            crate::c_str!("IOSurfaceLookupFromMachPort"),
+            c"bootstrap_check_in",
+            c"bootstrap_look_up",
+            c"_dispatch_source_type_mach_recv",
+            c"IOSurfaceCreateMachPort",
+            c"IOSurfaceLookupFromMachPort",
         ] {
             // SAFETY: dlsym with RTLD_DEFAULT and a NUL-terminated name.
             let p = unsafe { dlsym(RTLD_DEFAULT, sym.as_ptr()) };

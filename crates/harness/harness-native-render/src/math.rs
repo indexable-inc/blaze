@@ -10,8 +10,9 @@
 //! A sans-IO core over RaTeX: [`Formulas`] is the memory of what was typeset, owned by whoever sets words (the painter,
 //! the chat) and handed in; nothing is kept per thread.
 use crate::numeric::to_f32;
+use crate::vector::Scratch;
 use blaze_hash::{Fnv1a64, HashMap};
-use blaze_own::{Alloc, Rc, String, Vec};
+use blaze_own::{Alloc, Rc, String};
 use blaze_text::{Put, Show, Shown, Writes};
 use ratex_font::katex_ttf_glyph_char;
 use ratex_layout::{LayoutOptions, layout, to_display_list};
@@ -47,7 +48,7 @@ pub enum Item<'a> {
     Rule { rect: [f32; 4], ink: Option<[f32; 4]> },
     /// An outline at `at` (a radical, a tall delimiter, a stretchy arrow), filled or stroked; `key` names its shape (an
     /// FNV-1a of its steps' bits: [`shape_key`]).
-    Path { at: [f32; 2], segs: Vec<PathSeg, Alloc<'a>>, fill: bool, ink: Option<[f32; 4]>, key: u64 },
+    Path { at: [f32; 2], segs: Scratch<'a, PathSeg>, fill: bool, ink: Option<[f32; 4]>, key: u64 },
 }
 
 /// A formula laid out: how wide it is, and how far it reaches above and below its baseline, in ems.
@@ -56,7 +57,7 @@ pub struct Typeset<'a> {
     pub width: f32,
     pub height: f32,
     pub depth: f32,
-    pub items: Vec<Item<'a>, Alloc<'a>>,
+    pub items: Scratch<'a, Item<'a>>,
 }
 
 /// Why a formula did not typeset.
@@ -67,7 +68,7 @@ pub enum MathError<'a> {
     /// The typesetter could not read it: its own words for why.
     Unreadable(String<Alloc<'a>>),
     /// The typesetter panicked on it (where panics do not unwind, the app stops instead).
-    Panicked,
+    Panicked(String<Alloc<'a>>),
     /// It came out as more marks than [`MAX_ITEMS`].
     TooMany { items: usize },
     /// It came out with no width, or a size that is not a number.
@@ -79,7 +80,7 @@ impl Show for MathError<'_> {
         match self {
             MathError::Empty => out.str("nothing to typeset"),
             MathError::Unreadable(why) => out.str(why),
-            MathError::Panicked => out.str("the typesetter panicked on it"),
+            MathError::Panicked(why) => out.str("the typesetter panicked: ").str(why),
             MathError::TooMany { items } => {
                 out.int(*items).str(" marks, more than the ").int(MAX_ITEMS).str(" a formula may draw")
             }
@@ -169,13 +170,22 @@ fn build<'a>(tex: &str, display: bool, alloc: Alloc<'a>) -> Result<Typeset<'a>, 
         Ok(to_display_list(&layout(&nodes, &options)))
     }));
     let list = run
-        .map_err(|_| MathError::Panicked)?
+        .map_err(|payload| {
+            let why = if let Some(message) = payload.downcast_ref::<&str>() {
+                String::from_str_in(message, alloc)
+            } else if let Some(message) = payload.downcast_ref::<std::string::String>() {
+                String::from_str_in(message, alloc)
+            } else {
+                String::from_str_in(&format!("non-text panic payload {:?}", payload.as_ref().type_id()), alloc)
+            };
+            MathError::Panicked(why)
+        })?
         .map_err(|why: std::string::String| MathError::Unreadable(String::from_str_in(&why, alloc)))?;
     if list.items.len() > MAX_ITEMS {
         return Err(MathError::TooMany { items: list.items.len() });
     }
     let ink = |c: Color| (c != Color::BLACK).then_some([c.r, c.g, c.b, c.a]);
-    let mut items = Vec::with_capacity_in(list.items.len(), alloc);
+    let mut items = Scratch::with_capacity(list.items.len(), alloc);
     for item in &list.items {
         items.push(match item {
             DisplayItem::GlyphPath { x, y, scale, font, char_code, color } => {
@@ -196,8 +206,8 @@ fn build<'a>(tex: &str, display: bool, alloc: Alloc<'a>) -> Result<Typeset<'a>, 
                 if commands.len() > MAX_ITEMS {
                     return Err(MathError::TooMany { items: commands.len() });
                 }
-                let mut segs = Vec::with_capacity_in(commands.len(), alloc);
-                segs.extend(commands.iter().map(seg));
+                let mut segs = Scratch::with_capacity(commands.len(), alloc);
+                segs.extend_from_iter(commands.iter().map(seg));
                 let key = shape_key(&segs);
                 Item::Path { at: [to_f32(*x), to_f32(*y)], segs, fill: *fill, ink: ink(*color), key }
             }

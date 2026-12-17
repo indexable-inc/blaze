@@ -21,7 +21,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::*;
 use objc2_quartz_core::CAMetalDrawable as _;
-use blaze_text::{Put, Show, Shown, Writes};
+use blaze_text::{Put, PutDisplay, Show, Shown, Writes};
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -127,6 +127,7 @@ pub struct ShaderError {
 
 pub enum ShaderWhy {
     Resource(&'static str),
+    TransparentTexture(String),
     /// Emitting MSL from `harness-native-shaders` failed.
     Emit,
     /// Metal refused the emitted MSL.
@@ -142,6 +143,7 @@ impl Show for ShaderError {
         out.str("harness-native-shaders::").str(self.shader).str(": ");
         match &self.why {
             ShaderWhy::Resource(what) => out.str("Metal could not create ").str(what),
+            ShaderWhy::TransparentTexture(error) => out.str("1x1 transparent texture: ").str(error),
             ShaderWhy::Emit => out.str("could not emit MSL from Rust shader IR"),
             ShaderWhy::Compile(e) => out.str("Metal could not compile it: ").str(&e.localizedDescription().to_string()),
             ShaderWhy::NoEntry(n) => out.str("its entry point ").str(n).str(" is not in the compiled library"),
@@ -178,6 +180,10 @@ pub enum RendererError {
     NoTarget,
     InvalidDraw(&'static str),
     Resource(&'static str),
+    Size { field: &'static str, value: u32, error: core::num::TryFromIntError },
+    RingAllocation(std::collections::TryReserveError),
+    Semaphore { resource: &'static str, error: dispatch2::WaitError },
+    MediaBorrow(core::cell::BorrowMutError),
     NoEncoder { pass: usize },
     Frame { status: MTLCommandBufferStatus, error: Option<Retained<NSError>> },
 }
@@ -202,6 +208,10 @@ impl Show for RendererError {
             Self::NoTarget => out.str("Metal could not allocate the offscreen target"),
             Self::InvalidDraw(what) => out.str("invalid draw data: ").str(what),
             Self::Resource(what) => out.str("unavailable frame resource: ").str(what),
+            Self::Size { field, value, error } => out.str(field).str(" ").int(*value).str(": ").put_display(error),
+            Self::RingAllocation(error) => out.str("ring allocation: ").put_display(error),
+            Self::Semaphore { resource, error } => out.str(resource).str(" semaphore: ").debug(error),
+            Self::MediaBorrow(error) => out.str("media: ").put_display(error),
             Self::NoEncoder { pass } => out.str("Metal made no render encoder for pass ").int(*pass),
             Self::Frame { status, error } => {
                 out.str("frame ended in Metal status ").int(status.0);
@@ -280,7 +290,7 @@ impl Renderer {
         let queue = dev.newCommandQueue().ok_or(RendererError::NoQueue)?;
         let mut harness_msl = blaze_own::String::new_in(scratch);
         harness_native_shaders::emit_msl(&shaders::MODULE, &mut harness_msl)
-            .map_err(|_| ShaderError { shader: "harness", why: ShaderWhy::Emit })?;
+            .map_err(|core::fmt::Error| ShaderError { shader: "harness", why: ShaderWhy::Emit })?;
         let lib = library(&dev, "harness", harness_msl.as_str())?;
         let sd = MTLSamplerDescriptor::new();
         sd.setMinFilter(MTLSamplerMinMagFilter::Linear);
@@ -288,7 +298,8 @@ impl Renderer {
         sd.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
         sd.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
         let sampler = dev.newSamplerStateWithDescriptor(&sd).ok_or(RendererError::NoSampler)?;
-        let edge = usize::try_from(ATLAS_SIZE).map_err(|_| RendererError::NoAtlas)?;
+        let edge = usize::try_from(ATLAS_SIZE)
+            .map_err(|error| RendererError::Size { field: "atlas edge", value: ATLAS_SIZE, error })?;
         let ad = texture_2d(MTLPixelFormat::RGBA8Unorm, edge, edge);
         ad.setUsage(MTLTextureUsage::ShaderRead);
         let atlas = dev.newTextureWithDescriptor(&ad).ok_or(RendererError::NoAtlas)?;
@@ -333,7 +344,7 @@ impl Renderer {
             rings: Vec::new(), // alloc: the renderer's rings, a pass's eight made once
             slot: 0,
             sem: core::array::from_fn(|_| DispatchSemaphore::new(1)),
-            outlines: marks.marks.iter().map(|m| m.gdata).collect(),
+            outlines: marks.marks.as_slice().iter().map(|m| m.gdata).collect(),
             gpu_ms: std::sync::Arc::default(),
             media,
         })
@@ -385,9 +396,12 @@ impl Renderer {
         // can submit a new reader, and it requires exclusive renderer access.
         for (reader, sem) in self.atlas_readers.iter().zip(&self.sem) {
             if reader.get() {
-                let Ok(_permit) = sem.try_acquire(DispatchTime::FOREVER) else {
-                    self.atlas_error.set(Some(RendererError::Resource("atlas reader semaphore")));
-                    return;
+                let _permit = match sem.try_acquire(DispatchTime::FOREVER) {
+                    Ok(permit) => permit,
+                    Err(error) => {
+                        self.atlas_error.set(Some(RendererError::Semaphore { resource: "atlas reader", error }));
+                        return;
+                    }
                 };
                 reader.set(false);
             }
@@ -453,7 +467,7 @@ impl Renderer {
     fn ring<T: Pod>(&mut self, which: usize, slot: usize, items: &[T]) -> Result<Buf, RendererError> {
         if self.rings.len() <= which {
             let len = which.checked_add(1).ok_or(RendererError::InvalidDraw("ring count"))?;
-            self.rings.try_reserve(len - self.rings.len()).map_err(|_| RendererError::Resource("ring allocation"))?;
+            self.rings.try_reserve(len - self.rings.len()).map_err(RendererError::RingAllocation)?;
             self.rings.resize_with(len, || None);
         }
         let need = core::mem::size_of_val(items).max(256);
@@ -531,12 +545,12 @@ impl Renderer {
         let ring_slot = self.slot;
         let permit = self.sem.get(ring_slot).ok_or(RendererError::Resource("ring semaphore slot"))?
             .try_acquire(DispatchTime::FOREVER)
-            .map_err(|_| RendererError::Resource("ring semaphore"))?;
+            .map_err(|error| RendererError::Semaphore { resource: "ring", error })?;
         self.atlas_readers.get(ring_slot).ok_or(RendererError::Resource("atlas reader slot"))?.set(false);
         let cmd = self.queue.commandBuffer().ok_or(RendererError::NoCommandBuffer)?;
         // Media steps first (renders sent, frames pulled), then each Surface samples its latest finished picture.
         let media_rc = self.media.clone();
-        let mut media = media_rc.try_borrow_mut().map_err(|_| RendererError::Resource("media already borrowed"))?;
+        let mut media = media_rc.try_borrow_mut().map_err(RendererError::MediaBorrow)?;
         match passes {
             [one] => media.prepare(&one.draw.media),
             _ => {
@@ -636,8 +650,10 @@ impl Renderer {
                     if sg.count == 0 {
                         return Ok(());
                     }
-                    let first = usize::try_from(sg.first).map_err(|_| RendererError::InvalidDraw("segment start"))?;
-                    let count = usize::try_from(sg.count).map_err(|_| RendererError::InvalidDraw("segment count"))?;
+                    let first = usize::try_from(sg.first)
+                        .map_err(|error| RendererError::Size { field: "segment start", value: sg.first, error })?;
+                    let count = usize::try_from(sg.count)
+                        .map_err(|error| RendererError::Size { field: "segment count", value: sg.count, error })?;
                     let end = first.checked_add(count)
                         .ok_or(RendererError::InvalidDraw("segment range overflow"))?;
                     if matches!(sg.kind, SegKind::Image | SegKind::Surface) && sg.count != 1 {

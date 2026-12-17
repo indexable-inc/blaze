@@ -414,8 +414,8 @@ mod tests {
         let png = |n: u8| [b"\x89PNG\r\n\x1a\n".as_slice(), &[n; 4][..]].concat();
         let entry = |w: u8, size: usize, offset: usize| {
             let mut e = vec![w, w, 0, 0, 1, 0, 32, 0];
-            e.extend((size as u32).to_le_bytes());
-            e.extend((offset as u32).to_le_bytes());
+            e.extend(u32::try_from(size).expect("ICO fixture size").to_le_bytes());
+            e.extend(u32::try_from(offset).expect("ICO fixture offset").to_le_bytes());
             e
         };
         let (small, big, bmp) = (png(1), png(2), vec![40u8, 0, 0, 0, 9, 9]);

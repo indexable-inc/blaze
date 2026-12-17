@@ -8,12 +8,12 @@ use core::alloc::Allocator;
 use blaze_data::Value;
 use blaze_hash::HashMap;
 use blaze_json::{Duplicates, Limits};
-use blaze_own::{AllocFailure, DefaultIn, String, Vec};
+use blaze_own::{Alloc, AllocFailure, DefaultIn, Erased, String};
 use blaze_text::{Put, PutDisplay, Show, Writes, text_in};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::source::{Os, join_in, lossy_in};
-use crate::{Roots, Session};
+use crate::{Roots, Scratch, Session};
 
 /// What a provider's own store says about a conversation.
 pub struct SessionMetadata<A: Allocator> {
@@ -163,7 +163,12 @@ pub fn metadata<A: Allocator + Copy>(roots: &Roots<A>, alloc: A) -> Result<Metad
 }
 
 /// The file at `path` (named `shown` in errors), None when there is none.
-fn optional_bytes<A: Allocator + Copy>(path: &std::path::Path, shown: &str, alloc: A) -> Result<Option<Vec<u8, A>>, MetadataError<A>> {
+fn optional_bytes<'a, A: Allocator + Copy>(
+    path: &std::path::Path,
+    shown: &str,
+    alloc: A,
+    grant: Alloc<'a>,
+) -> Result<Option<Scratch<'a, u8>>, MetadataError<A>> {
     use std::io::Read;
     const LIMIT: u64 = 64 << 20;
     let file = match std::fs::File::open(path) {
@@ -171,7 +176,7 @@ fn optional_bytes<A: Allocator + Copy>(path: &std::path::Path, shown: &str, allo
         Err(e) if Os::of(&e).not_found() => return Ok(None),
         Err(e) => return Err(fail(shown, MetadataWhy::Open(Os::of(&e)), alloc)),
     };
-    let mut bytes = Vec::new_in(alloc); // one provider metadata snapshot, bounded by LIMIT
+    let mut bytes = Scratch::new(grant); // one provider metadata snapshot, bounded by LIMIT
     let mut chunk = [0u8; 64 << 10];
     let mut limited = file.take(LIMIT + 1);
     loop {
@@ -218,7 +223,8 @@ fn readonly<A: Allocator + Copy>(path: &str, alloc: A) -> Result<Connection, Met
 fn codex_sqlite<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A) -> Result<(), MetadataError<A>> {
     let sql = |e: Sql| fail(path, MetadataWhy::Sql(e), alloc);
     let db = readonly(path, alloc)?;
-    let mut names: Vec<String<A>, A> = Vec::new_in(alloc);
+    let erased = Erased::new(alloc);
+    let mut names = Scratch::new(erased.handle());
     {
         let mut columns = db.prepare("pragma table_info(threads)").map_err(|e| sql(e.into()))?;
         let mut rows = columns.query([]).map_err(|e| sql(e.into()))?;
@@ -258,7 +264,8 @@ fn codex_sqlite<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A
 }
 
 fn codex_names<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A) -> Result<(), MetadataError<A>> {
-    let Some(bytes) = optional_bytes(std::path::Path::new(path), path, alloc)? else { return Ok(()) };
+    let erased = Erased::new(alloc);
+    let Some(bytes) = optional_bytes(std::path::Path::new(path), path, alloc, erased.handle())? else { return Ok(()) };
     let mut at = 0;
     for (i, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
         at += line.len();
@@ -332,7 +339,8 @@ fn claude_names<A: Allocator + Copy>(root: &str, all: &mut Metadata<A>, alloc: A
         // text naming it in an error is lossy.
         let path = entry.path().join("sessions-index.json");
         let shown = join_in(&dir, "sessions-index.json", alloc);
-        let Some(bytes) = optional_bytes(&path, &shown, alloc)? else { continue };
+        let erased = Erased::new(alloc);
+        let Some(bytes) = optional_bytes(&path, &shown, alloc, erased.handle())? else { continue };
         let v = blaze_json::read_in(&bytes, JSON, alloc).map_err(|error| fail(&shown, MetadataWhy::Json { line: None, error }, alloc))?;
         for entry in v.get("entries").and_then(Value::as_list).unwrap_or(&[]) {
             let field = |k: &str| entry.get(k).and_then(Value::as_str);
@@ -347,4 +355,3 @@ fn claude_names<A: Allocator + Copy>(root: &str, all: &mut Metadata<A>, alloc: A
     }
     Ok(())
 }
-

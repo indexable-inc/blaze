@@ -18,9 +18,7 @@
 //! [`KernelUp::Location`]: harness_proto::browser::KernelUp::Location
 use core::time::Duration;
 
-use blaze_own::Vec;
 use blaze_text::{Put, PutDisplay, Show, Writes};
-use harness_mach::c_str;
 use harness_proto::browser::KernelDown;
 use objc2::encode::{Encode, Encoding};
 use objc2::rc::Retained;
@@ -28,6 +26,7 @@ use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
 use objc2::{msg_send, sel};
 
 use crate::callback;
+use crate::extensions::Scratch;
 use crate::host::{self, Al, Cmd, Host};
 
 // SAFETY: framework linkage only, no foreign functions declared here.
@@ -66,7 +65,7 @@ pub struct Locator {
     /// The manager holds its delegate weakly: this keeps it.
     _delegate: Retained<AnyObject>,
     /// Who waits for the fix: (connection, request).
-    waiting: Vec<(u64, u64), Al>,
+    waiting: Scratch<(u64, u64), Al>,
     /// Count sleeping threads and queued timeout tasks even after an early fix.
     timers: usize,
     /// The person has been asked (once a host: macOS asks once, then the answer is in System Settings).
@@ -141,14 +140,17 @@ fn delegate_class() -> Result<&'static AnyClass, Refusal> {
     if let Some(cls) = CLASS.get() {
         return Ok(*cls);
     }
-    let ns_object = AnyClass::get(c_str!("NSObject")).ok_or(Refusal::NoClass { name: "NSObject" })?;
-    let mut b = ClassBuilder::new(c_str!("HarnessBrowserLocationDelegate"), ns_object).ok_or(Refusal::DelegateTaken)?;
+    let ns_object = AnyClass::get(c"NSObject").ok_or(Refusal::NoClass { name: "NSObject" })?;
+    let mut b = ClassBuilder::new(c"HarnessBrowserLocationDelegate", ns_object).ok_or(Refusal::DelegateTaken)?;
+    let update: extern "C-unwind" fn(_, _, _, _) = did_update;
+    let fail: extern "C-unwind" fn(_, _, _, _) = did_fail;
+    let change: extern "C-unwind" fn(_, _, _) = did_change;
     // SAFETY: each function's signature is its selector's in CLLocationManagerDelegate (void; the manager, then an
     // NSArray of CLLocation, an NSError, or nothing).
     unsafe {
-        b.add_method(sel!(locationManager:didUpdateLocations:), did_update as extern "C-unwind" fn(_, _, _, _));
-        b.add_method(sel!(locationManager:didFailWithError:), did_fail as extern "C-unwind" fn(_, _, _, _));
-        b.add_method(sel!(locationManagerDidChangeAuthorization:), did_change as extern "C-unwind" fn(_, _, _));
+        b.add_method(sel!(locationManager:didUpdateLocations:), update);
+        b.add_method(sel!(locationManager:didFailWithError:), fail);
+        b.add_method(sel!(locationManagerDidChangeAuthorization:), change);
     }
     Ok(*CLASS.get_or_init(|| b.register()))
 }
@@ -157,7 +159,7 @@ fn manager() -> Result<Retained<AnyObject>, Refusal> {
     if let Some(m) = existing() {
         return Ok(m);
     }
-    let cls = AnyClass::get(c_str!("CLLocationManager")).ok_or(Refusal::NoClass { name: "CLLocationManager" })?;
+    let cls = AnyClass::get(c"CLLocationManager").ok_or(Refusal::NoClass { name: "CLLocationManager" })?;
     let delegate_cls = delegate_class()?;
     // SAFETY: +new on NSObject's subclass and on CLLocationManager, on the main thread (where a manager must be made:
     // its delegate is called on the run loop of the thread that made it).
@@ -173,7 +175,7 @@ fn manager() -> Result<Retained<AnyObject>, Refusal> {
     }
     let kept = manager.clone();
     host::with("keeping the locator", move |h| {
-        h.locator = Some(Locator { manager: kept, _delegate: delegate, waiting: Vec::new_in(h.alloc()), timers: 0, asked: false });
+        h.locator = Some(Locator { manager: kept, _delegate: delegate, waiting: Scratch::new(h.alloc()), timers: 0, asked: false });
     })
     .ok_or(Refusal::NotRunning)?;
     Ok(manager)
@@ -247,8 +249,8 @@ fn ask(manager: &AnyObject) {
 }
 
 /// Everyone waiting, taken from the locator.
-fn take_waiting(h: &mut Host) -> Vec<(u64, u64), Al> {
-    let empty = Vec::new_in(h.alloc());
+fn take_waiting(h: &mut Host) -> Scratch<(u64, u64), Al> {
+    let empty = Scratch::new(h.alloc());
     match h.locator.as_mut() {
         Some(l) => core::mem::replace(&mut l.waiting, empty),
         None => empty,
@@ -258,7 +260,7 @@ fn take_waiting(h: &mut Host) -> Vec<(u64, u64), Al> {
 /// Refuse everyone waiting.
 fn fail(why: &Refusal) {
     host::with("refusing the location requests", |h| {
-        for (conn, req) in take_waiting(h) {
+        for &(conn, req) in take_waiting(h).iter() {
             refuse(h, conn, req, why);
         }
     });
@@ -313,7 +315,7 @@ extern "C-unwind" fn did_update(_this: &AnyObject, _cmd: Sel, _manager: *mut Any
         let millis = (secs.max(0.0) * 1000.0).trunc();
         let at_ms = Duration::try_from_secs_f64(millis).map_or(u64::MAX, |whole| whole.as_secs());
         host::with("answering the location requests", |h| {
-            for (conn, req) in take_waiting(h) {
+            for &(conn, req) in take_waiting(h).iter() {
                 h.to_conn(
                     conn,
                     &KernelDown::Location {

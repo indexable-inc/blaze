@@ -309,8 +309,8 @@ pub struct App {
     /// work; unset, rows show what is really at work.
     pub shot_working: bool,
     /// An offscreen shot's `HARNESS_NATIVE_SHOT_PLAN` (src/shot.rs, chat/plan.rs): every chat's status bar shows this plan;
-    /// empty, each shows what its agent kind last reported.
-    pub shot_plan: blaze_own::Vec<harness_proto::event::PlanWindow<crate::proto::H>, crate::proto::H>,
+    /// when absent, each shows what its agent kind last reported.
+    shot_plan: Option<chat::plan::ShotPlan>,
     pub focused: bool,
     pub title: String,
     /// The title-bar strip the window reports, and the (strip, zoom) last written into the view.
@@ -703,7 +703,7 @@ impl App {
             tuck: None,
             persist: true,
             shot_working: false,
-            shot_plan: blaze_own::Vec::new_in(shared), // empty but in a shot
+            shot_plan: None,
             focused: true,
             title: "harness".into(),
             chrome: Chrome::default(),
@@ -891,7 +891,7 @@ impl App {
             mail.send(model::Msg::rows(answer, list(k)).map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: {}", blaze_text::Shown(&e)))?);
         }
         for (id, evs) in f.get("chats").and_then(Value::as_map).into_iter().flat_map(|m| m.iter()) {
-            let id: u64 = id.parse().map_err(|_| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat id {id} is not a number"))?;
+            let id: u64 = id.parse().map_err(|e| format!("HARNESS_NATIVE_SHOT_FIXTURE {path}: chat id {id} is not a number: {e}"))?;
             let mut bytes = Vec::new();
             for v in evs.as_list().unwrap_or(&[]) {
                 let ev = harness_proto::event::Event::<crate::proto::H>::from_json(v, a)
@@ -1967,8 +1967,9 @@ impl App {
                 self.chat_kind()
             }
         };
-        let windows = self.chat_plan(&kind);
-        chat::plan::fill_plan(View::of(w.entity_from_id(self.ids.side_plan)), &windows, &kind, tone(w, "ink_muted"), model::now_ms() / 1000, false);
+        self.with_chat_plan(&kind, |windows| {
+            chat::plan::fill_plan(View::of(w.entity_from_id(self.ids.side_plan)), windows, &kind, tone(w, "ink_muted"), model::now_ms() / 1000, false);
+        });
     }
 
     /// Start the app's sound from the scene's `hn.sound` (scene/widgets/sound.flecs, src/audio.rs): the window's, never

@@ -23,7 +23,7 @@ use core::cell::Cell;
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use blaze_own::{Alloc, Vec as OwnVec};
+use blaze_own::{Alloc, DropWith, cap};
 
 use harness_native_flecs::prelude::*;
 use harness_native_api::APP;
@@ -332,14 +332,17 @@ fn release(app: EntityView<'_>, now: Option<u64>, pressed: Option<u64>) {
 /// ids are gathered in `alloc` (a frame's scratch) before any is removed, since removing one moves it out of the table
 /// the query walks.
 pub fn end_frame_in(world: WorldRef<'_>, alloc: Alloc<'_>) {
-    let mut done = OwnVec::new_in(alloc);
-    world.new_query::<&Activated>().each_entity(|e, _| done.push(*e.id()));
-    for &id in done.iter() {
+    let mut done = cap::Vec::new();
+    world.new_query::<&Activated>().each_entity(|e, _| {
+        with alloc = alloc { done.push(*e.id()) }
+    });
+    for &id in done.as_slice() {
         let e = world.entity_from_id(id);
         if e.is_alive() {
             e.remove(Activated::id());
         }
     }
+    done.drop_with(alloc);
     spend_pointer(world);
 }
 

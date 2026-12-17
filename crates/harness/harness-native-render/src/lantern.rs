@@ -177,7 +177,7 @@ mod tests {
         let (full, low) = (render(1.0), render(0.75));
         let at = |p: &[u8], x: usize, y: usize| [p[(y * W + x) * 4], p[(y * W + x) * 4 + 1], p[(y * W + x) * 4 + 2], p[(y * W + x) * 4 + 3]];
         assert_eq!(at(&full, 0, 0)[3], 0, "the corner is not clear");
-        let mid = at(&full, CX as usize, CY as usize);
+        let mid = at(&full, to_usize(CX), to_usize(CY));
         assert!(mid[3] == 255 && mid[0] > 230 && mid[0] > mid[2], "the paper's middle is {mid:?}");
         let halo = full.chunks_exact(4).filter(|p| p[3] > 0 && p[3] < 255).count();
         assert!(halo > 400, "{halo} texels of light round it");
@@ -186,6 +186,6 @@ mod tests {
         // Put out, the flame is gone: no light round it, the paper dark.
         let out = render(0.0);
         assert!(out.chunks_exact(4).filter(|p| p[3] > 0 && p[3] < 255).count() < 40, "light round a lantern that is out");
-        assert!(at(&out, CX as usize, CY as usize)[0] < 200);
+        assert!(at(&out, to_usize(CX), to_usize(CY))[0] < 200);
     }
 }

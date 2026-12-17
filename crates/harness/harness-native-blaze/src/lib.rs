@@ -18,15 +18,21 @@ pub mod numeric {
         }
     }
 
-    macro_rules! exact {
-        ($($ty:ty),*) => {$(
-            impl Coordinate for $ty {
-                #[inline]
-                fn wide(self) -> f64 { f64::from(self) }
-            }
-        )*};
+    // Restrict the blanket implementation to inputs representable exactly in binary64.
+    trait Exact: Copy + Into<f64> {}
+    impl Exact for u8 {}
+    impl Exact for i8 {}
+    impl Exact for u16 {}
+    impl Exact for i16 {}
+    impl Exact for u32 {}
+    impl Exact for i32 {}
+    impl Exact for f32 {}
+    impl Exact for f64 {}
+
+    impl<T: Exact> Coordinate for T {
+        #[inline]
+        fn wide(self) -> f64 { self.into() }
     }
-    exact!(u8, i8, u16, i16, u32, i32, f32, f64);
 
     impl Coordinate for u64 {
         #[inline]
@@ -132,17 +138,20 @@ pub mod numeric {
         ((bits << 11) | (1 << 63)) >> shift
     }
 
-    macro_rules! unsigned {
-        ($name:ident, $ty:ty) => {
-            #[inline]
-            pub fn $name(value: impl Into<f64>) -> $ty {
-                <$ty>::try_from(to_u64(value)).unwrap_or(<$ty>::MAX)
-            }
-        };
+    #[inline]
+    pub fn to_usize(value: impl Into<f64>) -> usize {
+        usize::try_from(to_u64(value)).unwrap_or(usize::MAX)
     }
-    unsigned!(to_usize, usize);
-    unsigned!(to_u32, u32);
-    unsigned!(to_u8, u8);
+
+    #[inline]
+    pub fn to_u32(value: impl Into<f64>) -> u32 {
+        u32::try_from(to_u64(value)).unwrap_or(u32::MAX)
+    }
+
+    #[inline]
+    pub fn to_u8(value: impl Into<f64>) -> u8 {
+        u8::try_from(to_u64(value)).unwrap_or(u8::MAX)
+    }
 
     #[inline]
     pub fn to_i32(value: impl Into<f64>) -> i32 {
@@ -182,6 +191,9 @@ pub mod numeric {
             assert_eq!(to_u64(f64::INFINITY), u64::MAX);
             assert_eq!(to_u64(-1.0), 0);
             assert_eq!(to_u64(3.75), 3);
+            assert_eq!(to_usize(f64::INFINITY), usize::MAX);
+            assert_eq!(to_u32(to_f64(u32::MAX) + 1.0), u32::MAX);
+            assert_eq!(to_u8(256.0), u8::MAX);
             assert_eq!(to_i32(-3.75), -3);
             assert_eq!(to_i32(f64::NEG_INFINITY), i32::MIN);
             assert_eq!(to_i16(32_768.0), i16::MAX);

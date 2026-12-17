@@ -22,7 +22,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use core::time::Duration;
 
 use blaze_data::{Cursor, FromValue, ShapeError, ToValue};
@@ -277,7 +277,10 @@ fn ask(body: &[u8], tx: &SyncSender<Pending>, wake: &crate::app::Wake, a: H) -> 
     let (answer, got) = sync_channel(1);
     tx.try_send(Pending { call, answer }).map_err(|e| format!("the app cannot accept a world call: {e}"))?;
     wake();
-    got.recv_timeout(ANSWER_WAIT).map_err(|_| format!("the app did not answer within {}s (its main thread is busy)", ANSWER_WAIT.as_secs()))?
+    got.recv_timeout(ANSWER_WAIT).map_err(|e| match e {
+        RecvTimeoutError::Timeout => format!("the app did not answer within {}s (its main thread is busy)", ANSWER_WAIT.as_secs()),
+        RecvTimeoutError::Disconnected => format!("the app did not answer the world call: {e}"),
+    })?
 }
 
 /// The journal's path.

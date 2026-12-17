@@ -1461,9 +1461,8 @@ mod tests {
     use crate::app::chat::wire::{Body, Event};
 
     fn kept() -> BTreeMap<String, Vec<ModelChoice>> {
-        let mut efforts = blaze_own::Vec::new_in(a());
-        efforts.extend(["low", "medium", "high", "xhigh"].map(txt));
-        let opus = ModelChoice { id: txt("opus"), model: txt("claude-opus-5-5"), name: txt("Opus 5.5"), efforts, ..ModelChoice::default_in(a()) };
+        let mut opus = ModelChoice { id: txt("opus"), model: txt("claude-opus-5-5"), name: txt("Opus 5.5"), ..ModelChoice::default_in(a()) };
+        opus.efforts.extend(["low", "medium", "high", "xhigh"].map(txt));
         BTreeMap::from([("claude".to_owned(), vec![opus])])
     }
 
@@ -1505,9 +1504,7 @@ mod tests {
         t.apply(&ev(Body::Session { agent: txt("claude"), model: txt("claude-opus-5-5"), session_id: None, effort: Some(txt("high")) }));
         assert_eq!(said(&Label::of(&t, "claude", &kept, ("", ""))), first);
         assert_eq!(said(&Label::of(&t, "claude", &kept, ("claude-opus-5-5", "high"))), first);
-        let mut models = blaze_own::Vec::new_in(a());
-        models.extend(kept["claude"].iter().cloned());
-        t.apply(&ev(Body::Models { models }));
+        t.apply(&ev(Body::Models { models: crate::proto::List::from_slice_in(&kept["claude"], a()) }));
         assert_eq!(said(&Label::of(&t, "claude", &kept, ("claude-opus-5-5", "high"))), first);
 
         // A choice in the log (a Codex spawn's, or one the person made) is the chat's own and wins over the seed.

@@ -1655,8 +1655,7 @@ mod tests {
             "onChoose":"choose", "onChange":"change", "onSubmit":"submit"
         }, "children":[]});
         let live = core::cell::RefCell::new(Live::default());
-        let mut measure = |s: &str, style: &TextStyle, _md: bool| s.chars().count() as f32 * style.size.max(1.0) * 0.55;
-        fill(row, &ui, "test.question", Some(&live), false, &mut measure);
+        fill(row, &ui, "test.question", Some(&live), false, &mut test_measure);
         let question = row.part("body").unwrap().part("g0").unwrap();
         let response = question.part("response").unwrap();
         let spec = Spec::of(response.part("body").unwrap().entity(), a).expect("the shared editor action");
@@ -1682,12 +1681,12 @@ mod tests {
         assert_eq!(decode(blur.into_iter().collect()), vec![("change".to_owned(), text_val(&expected))]);
         for value in ["old", "intermediate"] {
             blaze_data::pointer::set(&mut ui, "/props/value", blaze_data::value!(in a; value), a).unwrap();
-            fill(row, &ui, "test.question", Some(&live), false, &mut measure);
+            fill(row, &ui, "test.question", Some(&live), false, &mut test_measure);
             assert_eq!(decode(question_dispatch(w, &live.borrow(), &spec, a)), oracle, "old echo {value:?}");
             assert_eq!(text_node(w, &spec).unwrap().entity().try_cloned::<&Text>().unwrap().s.as_str(), expected);
         }
         blaze_data::pointer::set(&mut ui, "/props/value", text_val(&expected), a).unwrap();
-        fill(row, &ui, "test.question", Some(&live), false, &mut measure);
+        fill(row, &ui, "test.question", Some(&live), false, &mut test_measure);
         assert!(!live.borrow().pending_text.contains_key(&spec.node), "the latest echo releases the retained binding");
         assert_eq!(decode(question_dispatch(w, &live.borrow(), &spec, a)), oracle);
         let mut no_recommendation = spec.clone();
@@ -1700,7 +1699,7 @@ mod tests {
         assert!(live.borrow().pending.is_empty(), "drawing a recommendation never auto-answers");
         blaze_data::pointer::set(&mut ui, "/props/value", blaze_data::value!(in a; ""), a).unwrap();
         ui.get_mut("props").and_then(Value::as_map_mut).unwrap().remove("recommended");
-        fill(row, &ui, "test.question", Some(&live), false, &mut measure);
+        fill(row, &ui, "test.question", Some(&live), false, &mut test_measure);
         assert!(question.part("actions").unwrap().part("submit").unwrap().entity().try_cloned::<&Action>().is_none(), "empty answer has a disabled primary action");
     }
 
@@ -1714,10 +1713,9 @@ mod tests {
         let w = world.world_ref();
         let row = View::root(w, "hn.ChatUi");
         let live = core::cell::RefCell::new(Live::default());
-        let mut measure = |s: &str, style: &TextStyle, _md: bool| s.chars().count() as f32 * style.size.max(1.0) * 0.55;
         for kind in ["Input", "TextArea"] {
             let mut ui = blaze_data::value!(in a; {"type":kind, "props":{"value":"old", "onChange":"change"}, "children":[]});
-            fill(row, &ui, "test.field", Some(&live), false, &mut measure);
+            fill(row, &ui, "test.field", Some(&live), false, &mut test_measure);
             let input = row.part("body").unwrap().part("g0").unwrap();
             let spec = Spec::of(input.part("body").unwrap().entity(), a).unwrap();
             let mut editing = Field::begin(spec.clone(), "old".to_owned(), 1.0);
@@ -1725,13 +1723,13 @@ mod tests {
             let expected = editing.draft.text.clone();
             let out = retire_field(&mut live.borrow_mut(), editing, a).unwrap();
             assert_eq!(out.value, Value::Text(crate::proto::text(&expected, a)));
-            fill(row, &ui, "test.field", Some(&live), false, &mut measure);
+            fill(row, &ui, "test.field", Some(&live), false, &mut test_measure);
             let shown = text_node(w, &spec).unwrap().entity().try_cloned::<&Text>().unwrap().s.as_str().to_owned();
             let refocused = Field::begin(spec.clone(), shown, 2.0);
             assert_eq!(refocused.draft.text, expected, "{kind} refocus before echo");
             assert!(commit(&refocused, a).is_none(), "blur already flushed these words");
             blaze_data::pointer::set(&mut ui, "/props/value", Value::Text(crate::proto::text(&expected, a)), a).unwrap();
-            fill(row, &ui, "test.field", Some(&live), false, &mut measure);
+            fill(row, &ui, "test.field", Some(&live), false, &mut test_measure);
             assert!(!live.borrow().pending_text.contains_key(&spec.node), "{kind} echo releases its pending binding");
         }
         let numeric = Spec { cell: "test.number".to_owned(), node: 123, k: Kind::Number, change: Some("number".to_owned()),

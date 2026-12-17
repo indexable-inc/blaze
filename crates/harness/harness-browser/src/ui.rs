@@ -8,16 +8,16 @@
 //! [`Origin::admits`] compares a navigation's without allocating.
 #![blaze::sans_io]
 
-use core::alloc::Allocator;
+use blaze_own::{AllocFailure, String};
+use blaze_text::{Put, PutDisplay, Show, Writes};
 
-use blaze_own::{AllocFailure, String, Vec};
-use blaze_text::{Put, Show, Writes};
+use crate::extensions::{Scratch, ScratchAlloc};
 
 /// Where a UI view may be.
 #[cfg_attr(test, derive(Debug))]
-pub enum Origin<A: Allocator> {
+pub enum Origin<A: ScratchAlloc> {
     /// One file, its path decoded.
-    File(Vec<u8, A>),
+    File(Scratch<u8, A>),
     /// The host lowercased.
     Http { https: bool, host: String<A>, port: u16 },
 }
@@ -33,7 +33,7 @@ enum Read<'u> {
 }
 
 /// Why a url opens no UI view.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
 pub enum Why<'u> {
     NoScheme,
@@ -42,12 +42,12 @@ pub enum Why<'u> {
     OpenBracket,
     NoHost,
     /// A port that is not a number from 0 to 65535.
-    Port(&'u str),
+    Port(&'u str, core::num::ParseIntError),
     Scheme(&'u str),
 }
 
 /// A url a UI view cannot open at, naming it.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
 pub struct OriginError<'u> {
     pub url: &'u str,
@@ -57,13 +57,13 @@ pub struct OriginError<'u> {
 impl Show for OriginError<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.str("a UI view cannot open at ").str(self.url).str(": ");
-        match self.why {
+        match &self.why {
             Why::NoScheme => out.str("it has no scheme (a UI view is file://, http:// or https://)"),
             Why::FileHost(host) => out.str("a file url names the host ").str(host),
             Why::NoPath => out.str("a file url with no path"),
             Why::OpenBracket => out.str("an IPv6 host with no closing bracket"),
             Why::NoHost => out.str("it names no host"),
-            Why::Port(p) => out.str("its port ").escaped(p).str(" is not a number from 0 to 65535"),
+            Why::Port(p, error) => out.str("its port ").escaped(p).str(" is not a number from 0 to 65535: ").put_display(error),
             Why::Scheme(s) => out.str("its scheme is ").str(s).str(" (a UI view is file://, http:// or https://)"),
         };
     }
@@ -144,14 +144,14 @@ fn read(url: &str) -> Result<Read<'_>, OriginError<'_>> {
         return Err(bad(Why::NoHost));
     }
     let port = match port.filter(|p| !p.is_empty()) {
-        Some(p) => p.parse::<u16>().map_err(|_| bad(Why::Port(p)))?,
+        Some(p) => p.parse::<u16>().map_err(|error| bad(Why::Port(p, error)))?,
         None if https => 443,
         None => 80,
     };
     Ok(Read::Http { https, host, port })
 }
 
-impl<A: Allocator> Origin<A> {
+impl<A: ScratchAlloc> Origin<A> {
     /// The origin of `url`, the first url of a UI view, kept in `alloc`.
     ///
     /// # Errors
@@ -160,7 +160,7 @@ impl<A: Allocator> Origin<A> {
     pub fn of(url: &str, alloc: A) -> Result<Self, OfError<'_>> {
         match read(url).map_err(OfError::Url)? {
             Read::File(path) => {
-                let mut bytes = Vec::new_in(alloc);
+                let mut bytes = Scratch::new(alloc);
                 bytes.try_reserve(path.len()).map_err(OfError::Alloc)?;
                 bytes.extend(unescaped(path));
                 Ok(Self::File(bytes))

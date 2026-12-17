@@ -116,7 +116,8 @@ pub(super) fn wire(node: &Value) -> Result<Wire<'_>, String> {
         v => return Err(format!("<Shader> msl is {}, not the kernel's compiled MSL", control::describe(v))),
     };
     let key = match at(p, "key") {
-        Value::Text(k) if k.len() == 16 => u64::from_str_radix(k.as_str(), 16).map_err(|_| format!("<Shader> key \u{201C}{k}\u{201D} is not 16 hex digits"))?,
+        Value::Text(k) if k.len() == 16 => u64::from_str_radix(k.as_str(), 16)
+            .map_err(|error| format!("<Shader> key \u{201C}{k}\u{201D} is not 16 hex digits: {error}"))?,
         Value::Text(k) => {
             let said: String = k.chars().take(32).collect();
             return Err(format!("<Shader> key \u{201C}{said}\u{201D} is not 16 hex digits"));
@@ -149,7 +150,7 @@ pub(super) fn wire(node: &Value) -> Result<Wire<'_>, String> {
     for (i, u) in us.iter().enumerate() {
         let name = name_of("uniforms", i, u)?;
         let lanes = match at(u, "lanes").as_u64() {
-            Some(n @ 1..=4) => usize::try_from(n).map_err(|_| format!("<Shader> uniform {name} lanes exceed usize"))?,
+            Some(n @ 1..=4) => usize::try_from(n).map_err(|error| format!("<Shader> uniform {name} lanes exceed usize: {error}"))?,
             Some(_) | None => return Err(format!("<Shader> uniform \u{201C}{name}\u{201D} lanes is {}, not 1 to 4", control::describe(at(u, "lanes")))),
         };
         let mut value = [0.0f32; 4];

@@ -231,7 +231,7 @@ fn sig_num(v: Option<&Value>) -> Result<i32> {
         "STOP" => libc::SIGSTOP,
         "CONT" => libc::SIGCONT,
         "WINCH" => libc::SIGWINCH,
-        other => other.parse().map_err(|_| err!("unknown signal {s:?}"))?,
+        other => other.parse().with_context(|| format!("unknown signal {s:?}"))?,
     })
 }
 

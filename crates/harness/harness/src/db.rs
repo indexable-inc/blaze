@@ -367,19 +367,25 @@ fn session_row(r: &rusqlite::Row<'_>, a: H) -> rusqlite::Result<SessionInfo> {
     })
 }
 
-/// Sessions as `list` rows (for `list` with all: true), in `a`.
-pub fn sessions(a: H) -> List<SessionInfo> {
+/// Append matching index rows directly to the session reply. On a database error
+/// discard the partial index read and retain the live sessions.
+pub fn sessions(a: H, out: &mut List<SessionInfo>, include: impl Fn(&SessionInfo) -> bool) {
+    let live = out.len();
     let r = (|| {
         let c = conn()?;
         let mut st = c.prepare(&format!("{SESSION_COLS} order by created_ms"))?;
         let rows = st.query_map([], |r| session_row(r, a))?;
-        let mut out = List::new_in(a);
         for row in rows {
-            out.push(row?);
+            let row = row?;
+            if include(&row) {
+                out.push(row);
+            }
         }
-        Ok(out)
+        Ok(())
     })();
-    log("sessions", r).unwrap_or_else(|| List::new_in(a))
+    if log("sessions", r).is_none() {
+        out.truncate(live);
+    }
 }
 
 /// Session `sN` as the index knows it (one that ended before this daemon started), in the shape of [`sessions`]' rows.

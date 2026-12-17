@@ -633,6 +633,11 @@ fn table_data(node: &Value, to: &str, a: crate::proto::H) -> (view::table::Table
 }
 
 #[cfg(test)]
+fn test_measure(s: &str, style: &TextStyle, _md: bool) -> f32 {
+    crate::app::count(s.chars().count()) * style.size.max(1.0) * 0.55
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use harness_native_api::Clock;
@@ -680,9 +685,8 @@ mod tests {
         let row = View::root(w, "hn.ChatUi");
         let held = super::memo();
                 let fx = held.cx();
-        let mut measure = |s: &str, st: &TextStyle, _md: bool| s.chars().count() as f32 * st.size.max(1.0) * 0.55;
-        let mut frame = || {
-            fill_in(row, &ui, "test.0", Some(&cells), Some(&live), true, &mut measure, fx);
+        let frame = || {
+            fill_in(row, &ui, "test.0", Some(&cells), Some(&live), true, &mut test_measure, fx);
             harness_native_ui_layout::typeset::typeset(w, &mut harness_native_ui_layout::typeset::Estimate);
             world.get::<&mut Clock>(|c| c.time += 1.0 / 60.0);
             world.progress_time(1.0 / 60.0);
@@ -783,9 +787,8 @@ mod tests {
                          {"": "b", "part": "tools", "tokens": 900, "share": 0.3},
                          {"": "c", "part": "chat", "tokens": 900, "share": 0.3}],
                 "columns": ["", "part", "tokens", "share"]}, "children": []}]});
-        let mut measure = |s: &str, st: &TextStyle, _md: bool| s.chars().count() as f32 * st.size.max(1.0) * 0.55;
         for _ in 0..6 {
-            fill(row, &ui, "test.0", None, false, &mut measure);
+            fill(row, &ui, "test.0", None, false, &mut test_measure);
             world.get::<&mut Clock>(|c| c.time += 1.0 / 60.0);
             world.progress_time(1.0 / 60.0);
         }
@@ -839,9 +842,8 @@ mod tests {
             {"type": "Chart", "props": {"kind": "bar", "data": [1, -2]}, "children": []},
             {"type": "Canvas", "props": {}, "children": [{"type": "Row", "props": {}, "children": []}]}
         ]);
-        let mut measure = |s: &str, st: &TextStyle, _md: bool| s.chars().count() as f32 * st.size.max(1.0) * 0.55;
         for _ in 0..6 {
-            fill(row, &ui, "test.0", None, false, &mut measure);
+            fill(row, &ui, "test.0", None, false, &mut test_measure);
             world.get::<&mut Clock>(|c| c.time += 1.0 / 60.0);
             world.progress_time(1.0 / 60.0);
         }
@@ -917,12 +919,11 @@ mod tests {
             {"type": "Button", "props": {"label": "Off", "onClick": "h12", "disabled": true}, "children": []},
             {"type": "Toggle", "props": {"label": "Bad", "value": "yes", "onChange": "h13"}, "children": []}
         ]);
-        let mut measure = |s: &str, st: &TextStyle, _md: bool| s.chars().count() as f32 * st.size.max(1.0) * 0.55;
-        let mut frame = |pointer: Option<PointerState>| {
+        let frame = |pointer: Option<PointerState>| {
             if let Some(p) = pointer {
                 world.set(p);
             }
-            fill(row, &ui, "test.0", None, false, &mut measure);
+            fill(row, &ui, "test.0", None, false, &mut test_measure);
             world.get::<&mut Clock>(|c| c.time += 1.0 / 60.0);
             world.progress_time(1.0 / 60.0);
         };
@@ -1024,9 +1025,8 @@ mod tests {
             {"type": "Choice", "props": {"options": ["Comet", "Pixel art", "Ember", long], "selected": "Comet", "onChange": "h2"}, "children": []}
         ]);
         let row = View::root(w, "hn.ChatUi");
-        let mut measure = |s: &str, st: &TextStyle, _md: bool| s.chars().count() as f32 * st.size.max(1.0) * 0.55;
         for _ in 0..8 {
-            fill(row, &ui, "test.0", None, false, &mut measure);
+            fill(row, &ui, "test.0", None, false, &mut test_measure);
             harness_native_ui_layout::typeset::typeset(w, &mut harness_native_ui_layout::typeset::Estimate);
             world.get::<&mut Clock>(|c| c.time += 1.0 / 60.0);
             world.progress_time(1.0 / 60.0);
@@ -1149,12 +1149,11 @@ mod tests {
         };
         let live = core::cell::RefCell::new(Live::default());
         let row = View::root(w, "hn.ChatUi");
-        let mut measure = |s: &str, st: &TextStyle, _md: bool| s.chars().count() as f32 * st.size.max(1.0) * 0.55;
-        let mut frame = |ui: &Value, pointer: Option<PointerState>| {
+        let frame = |ui: &Value, pointer: Option<PointerState>| {
             if let Some(p) = pointer {
                 world.set(p);
             }
-            fill(row, ui, "test.0", Some(&live), true, &mut measure);
+            fill(row, ui, "test.0", Some(&live), true, &mut test_measure);
             harness_native_ui_layout::typeset::typeset(w, &mut harness_native_ui_layout::typeset::Estimate);
             world.get::<&mut Clock>(|c| c.time += 1.0 / 60.0);
             world.progress_time(1.0 / 60.0);
@@ -1299,7 +1298,7 @@ mod tests {
         assert_eq!(live.borrow().pending, [("test.0".to_owned(), "h19".to_owned(), Value::Null)]);
 
         // Real presses: the dialog's scrim (off its plate), then with nothing floating a tab and the accordion's shut head.
-        let press = |frame: &mut dyn FnMut(&Value, Option<PointerState>), ui: &Value, at: Laid| -> Vec<Option<String>> {
+        let press = |ui: &Value, at: Laid| -> Vec<Option<String>> {
             let (x, y) = (at.x + at.w / 2.0, at.y + at.h / 2.0);
             let mut before = Vec::new();
             world.new_query::<&Activated>().each_entity(|e, _| before.push(e.id()));
@@ -1319,15 +1318,15 @@ mod tests {
             frame(&only_dialog, None);
         }
         let corner = Laid { x: pane.x + 4.0, y: pane.y + 4.0, w: 4.0, h: 4.0 };
-        assert_eq!(press(&mut frame, &only_dialog, corner), [Some(one("h15", "false"))], "a press on the scrim closes the dialog");
+        assert_eq!(press(&only_dialog, corner), [Some(one("h15", "false"))], "a press on the scrim closes the dialog");
         let calm = tree(false, false, false);
         for _ in 0..4 {
             frame(&calm, None);
         }
         let tab = laid(part(el(5), "bar.tabs.t0"), "a tab");
-        assert_eq!(press(&mut frame, &calm, tab), [Some(one("h1", "\"a\""))], "a press on a tab sends its value");
+        assert_eq!(press(&calm, tab), [Some(one("h1", "\"a\""))], "a press on a tab sends its value");
         let head = laid(part(el(6), "g1.head"), "the shut head");
-        assert_eq!(press(&mut frame, &calm, head), [Some(both.to_owned())], "a press on a shut head in an accordion sends both");
+        assert_eq!(press(&calm, head), [Some(both.to_owned())], "a press on a shut head in an accordion sends both");
     }
 
     /// Property `shaders-and-videos-draw-and-resolve`: with no Media (a test, or before the window has a renderer) a cell's
@@ -1370,9 +1369,8 @@ mod tests {
         ]);
         let live = core::cell::RefCell::new(Live::default());
         let row = View::root(w, "hn.ChatUi");
-        let mut measure = |s: &str, st: &TextStyle, _md: bool| s.chars().count() as f32 * st.size.max(1.0) * 0.55;
         for _ in 0..6 {
-            fill(row, &ui, "test.0", Some(&live), false, &mut measure);
+            fill(row, &ui, "test.0", Some(&live), false, &mut test_measure);
             harness_native_ui_layout::typeset::typeset(w, &mut harness_native_ui_layout::typeset::Estimate);
             world.get::<&mut Clock>(|c| c.time += 1.0 / 60.0);
             world.progress_time(1.0 / 60.0);
@@ -1444,9 +1442,8 @@ mod tests {
         ]);
         let live = core::cell::RefCell::new(Live::default());
         let row = View::root(w, "hn.ChatUi");
-        let mut measure = |s: &str, st: &TextStyle, _md: bool| s.chars().count() as f32 * st.size.max(1.0) * 0.55;
         for _ in 0..6 {
-            fill(row, &ui, "test.0", Some(&live), false, &mut measure);
+            fill(row, &ui, "test.0", Some(&live), false, &mut test_measure);
             harness_native_ui_layout::typeset::typeset(w, &mut harness_native_ui_layout::typeset::Estimate);
             world.get::<&mut Clock>(|c| c.time += 1.0 / 60.0);
             world.progress_time(1.0 / 60.0);

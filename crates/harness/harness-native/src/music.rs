@@ -711,10 +711,11 @@ mod tests {
     }
 
     fn seconds(b: &mut Band, s: f32) -> (f32, f32) {
-        let mut out = vec![[0.0f32; 2]; (s * SR) as usize];
+        let frames = crate::whole(f64::from(s * SR));
+        let mut out = vec![[0.0f32; 2]; usize::try_from(frames).expect("test audio fits in memory")];
         b.render(&mut out);
         let peak = out.iter().flatten().fold(0.0f32, |p, x| p.max(x.abs()));
-        let rms = (out.iter().flatten().map(|x| x * x).sum::<f32>() / (out.len() * 2) as f32).sqrt();
+        let rms = (out.iter().flatten().map(|x| x * x).sum::<f32>() / crate::unsigned_f32(frames * 2)).sqrt();
         (peak, rms)
     }
 
@@ -779,13 +780,14 @@ mod tests {
     #[test]
     fn rain_falls_where_it_is_placed() {
         let on = |azimuth: f32, elevation: f32| RainSource { azimuth, elevation, distance: 1.5, gain: 1.0, hiss: 0.5, rate: 20.0, low: 800.0, high: 3000.0, ring: 60.0, bend: 0.0 };
+        let rate = usize::try_from(crate::whole(f64::from(SR))).expect("sample rate fits usize");
         let ears = |src: RainSource| {
             let mut r = Rain::new(&[src]);
             r.set(0.1);
-            let mut out = vec![[0.0f32; 2]; (8.0 * SR) as usize];
+            let mut out = vec![[0.0f32; 2]; 8 * rate];
             r.render(&mut out);
-            let tail = &out[out.len() - 2 * SR as usize..];
-            let rms = |side: usize| (tail.iter().map(|f| f[side] * f[side]).sum::<f32>() / tail.len() as f32).sqrt();
+            let tail = &out[out.len() - 2 * rate..];
+            let rms = |side: usize| (tail.iter().map(|f| f[side] * f[side]).sum::<f32>() / (2.0 * SR)).sqrt();
             (rms(0), rms(1), tail.iter().flatten().fold(0.0f32, |p, x| p.max(x.abs())))
         };
         let (l, r, peak) = ears(on(-80.0, 0.0));
@@ -795,9 +797,9 @@ mod tests {
         let mut r = Rain::new(&[on(0.0, 0.0)]);
         assert!(!r.playing());
         r.set(0.1);
-        r.render(&mut vec![[0.0f32; 2]; SR as usize]);
+        r.render(&mut vec![[0.0f32; 2]; rate]);
         r.set(0.0);
-        r.render(&mut vec![[0.0f32; 2]; (20.0 * SR) as usize]);
+        r.render(&mut vec![[0.0f32; 2]; 20 * rate]);
         assert!(!r.playing());
     }
 }

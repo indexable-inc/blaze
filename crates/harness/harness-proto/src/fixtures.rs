@@ -8,7 +8,7 @@
 //! encoder's output by hand (there is no bless switch: rewriting the repository is not the test's to do).
 use blaze_data::{Map, Value};
 use blaze_own::testing::TestHeap;
-use blaze_own::{BTreeMap, DefaultIn, String, Vec};
+use blaze_own::{BTreeMap, Box, DefaultIn, String, Vec};
 
 use crate::event::{Body, ContextCall, ContextPart, ContextUse, Detail, Effect, Event, Kind, ModelChoice, PlanWindow};
 use crate::msg::{Down, Reply, Request, RunReq, SessionInfo, Up};
@@ -31,26 +31,45 @@ fn map(v: Value<TestHeap>) -> Map<TestHeap> {
 /// One fixture: its name, its bytes, its value (what the JSON file holds).
 struct Fixture {
     name: &'static str,
-    cbor: Vec<u8, TestHeap>,
+    cbor: Box<[u8], TestHeap>,
     value: Value<TestHeap>,
 }
 
 fn one<T: blaze_data::ToValue<TestHeap>>(name: &'static str, v: &T) -> Fixture {
-    Fixture { name, cbor: crate::cbor::encode(v, H), value: v.to_value(H) }
+    Fixture { name, cbor: crate::cbor::encode(v, H).into_boxed_slice(), value: v.to_value(H) }
 }
 
 /// Every fixture's checked-in files, by name.
-macro_rules! files {
-    ($($name:literal),* $(,)?) => {
-        &[$(($name, include_bytes!(concat!("../fixtures/", $name, ".cbor")), include_str!(concat!("../fixtures/", $name, ".json")))),*]
-    };
-}
-
-const FILES: &[(&str, &[u8], &str)] = files![
-    "up-hello", "up-list", "up-attach", "up-run-read", "up-repl-task", "up-resize", "up-detach", "up-rename",
-    "up-set-model", "up-aside", "down-hello", "down-sessions", "down-attached", "down-ok", "down-aside", "down-record",
-    "down-error", "down-changed", "down-exit", "event-session", "event-models", "event-choice", "event-plan",
-    "event-context", "event-context-parts", "event-block", "event-tool-call", "event-tool-detail", "event-turn-end",
+const FILES: &[(&str, &[u8], &str)] = &[
+    ("up-hello", include_bytes!("../fixtures/up-hello.cbor"), include_str!("../fixtures/up-hello.json")),
+    ("up-list", include_bytes!("../fixtures/up-list.cbor"), include_str!("../fixtures/up-list.json")),
+    ("up-attach", include_bytes!("../fixtures/up-attach.cbor"), include_str!("../fixtures/up-attach.json")),
+    ("up-run-read", include_bytes!("../fixtures/up-run-read.cbor"), include_str!("../fixtures/up-run-read.json")),
+    ("up-repl-task", include_bytes!("../fixtures/up-repl-task.cbor"), include_str!("../fixtures/up-repl-task.json")),
+    ("up-resize", include_bytes!("../fixtures/up-resize.cbor"), include_str!("../fixtures/up-resize.json")),
+    ("up-detach", include_bytes!("../fixtures/up-detach.cbor"), include_str!("../fixtures/up-detach.json")),
+    ("up-rename", include_bytes!("../fixtures/up-rename.cbor"), include_str!("../fixtures/up-rename.json")),
+    ("up-set-model", include_bytes!("../fixtures/up-set-model.cbor"), include_str!("../fixtures/up-set-model.json")),
+    ("up-aside", include_bytes!("../fixtures/up-aside.cbor"), include_str!("../fixtures/up-aside.json")),
+    ("down-hello", include_bytes!("../fixtures/down-hello.cbor"), include_str!("../fixtures/down-hello.json")),
+    ("down-sessions", include_bytes!("../fixtures/down-sessions.cbor"), include_str!("../fixtures/down-sessions.json")),
+    ("down-attached", include_bytes!("../fixtures/down-attached.cbor"), include_str!("../fixtures/down-attached.json")),
+    ("down-ok", include_bytes!("../fixtures/down-ok.cbor"), include_str!("../fixtures/down-ok.json")),
+    ("down-aside", include_bytes!("../fixtures/down-aside.cbor"), include_str!("../fixtures/down-aside.json")),
+    ("down-record", include_bytes!("../fixtures/down-record.cbor"), include_str!("../fixtures/down-record.json")),
+    ("down-error", include_bytes!("../fixtures/down-error.cbor"), include_str!("../fixtures/down-error.json")),
+    ("down-changed", include_bytes!("../fixtures/down-changed.cbor"), include_str!("../fixtures/down-changed.json")),
+    ("down-exit", include_bytes!("../fixtures/down-exit.cbor"), include_str!("../fixtures/down-exit.json")),
+    ("event-session", include_bytes!("../fixtures/event-session.cbor"), include_str!("../fixtures/event-session.json")),
+    ("event-models", include_bytes!("../fixtures/event-models.cbor"), include_str!("../fixtures/event-models.json")),
+    ("event-choice", include_bytes!("../fixtures/event-choice.cbor"), include_str!("../fixtures/event-choice.json")),
+    ("event-plan", include_bytes!("../fixtures/event-plan.cbor"), include_str!("../fixtures/event-plan.json")),
+    ("event-context", include_bytes!("../fixtures/event-context.cbor"), include_str!("../fixtures/event-context.json")),
+    ("event-context-parts", include_bytes!("../fixtures/event-context-parts.cbor"), include_str!("../fixtures/event-context-parts.json")),
+    ("event-block", include_bytes!("../fixtures/event-block.cbor"), include_str!("../fixtures/event-block.json")),
+    ("event-tool-call", include_bytes!("../fixtures/event-tool-call.cbor"), include_str!("../fixtures/event-tool-call.json")),
+    ("event-tool-detail", include_bytes!("../fixtures/event-tool-detail.cbor"), include_str!("../fixtures/event-tool-detail.json")),
+    ("event-turn-end", include_bytes!("../fixtures/event-turn-end.cbor"), include_str!("../fixtures/event-turn-end.json")),
 ];
 
 fn info() -> SessionInfo<TestHeap> {
@@ -81,7 +100,7 @@ fn info() -> SessionInfo<TestHeap> {
 }
 
 /// Every fixture, in [`FILES`]' order.
-fn all() -> Vec<Fixture, TestHeap> {
+fn all() -> [Fixture; FILES.len()] {
     let mut models = BTreeMap::new_in(H);
     models.insert(
         s("claude"),
@@ -94,7 +113,7 @@ fn all() -> Vec<Fixture, TestHeap> {
             effort: None,
         }]),
     );
-    list([
+    [
         one("up-hello", &Up::<TestHeap>::Hello { schema: crate::SCHEMA }),
         one("up-list", &Up::<TestHeap>::Req(Request::List { all: false, chats: true })),
         one("up-attach", &Up::<TestHeap>::Req(Request::Attach { id: 7, cols: Some(80), rows: Some(24), events: true })),
@@ -253,7 +272,7 @@ fn all() -> Vec<Fixture, TestHeap> {
                 },
             },
         ),
-    ])
+    ]
 }
 
 /// `v` as the JSON file holds it: two-space indent, keys sorted, a newline at the end.
@@ -267,24 +286,22 @@ fn json(v: &Value<TestHeap>) -> String<TestHeap> {
 #[test]
 fn fixtures_are_current() {
     let all = all();
-    assert_eq!(all.len(), FILES.len(), "every fixture has its files, in the same order");
-    let mut stale = Vec::new_in(H);
     // Each stale fixture's JSON now, printed in the failure (the test writes nothing itself).
     let mut now = String::new_in(H);
     for (f, &(name, cbor, text)) in all.iter().zip(FILES) {
         assert_eq!(f.name, name, "fixtures and files in the same order");
         let want = json(&f.value);
-        if f.cbor.as_slice() != cbor || want.as_str() != text {
+        let bytes: &[u8] = &f.cbor;
+        if bytes != cbor || want.as_str() != text {
             now.push_str("stale fixture ");
             now.push_str(name);
             now.push_str("; its JSON now:\n");
             now.push_str(want.as_str());
-            stale.push(name);
         }
-        let back = crate::cbor::read(&f.cbor, H).unwrap();
-        assert!(crate::cbor::encode(&back, H).as_slice() == f.cbor.as_slice(), "{name}: decoded and encoded again, the same bytes");
+        let back = crate::cbor::read(bytes, H).unwrap();
+        assert!(crate::cbor::encode(&back, H).as_slice() == bytes, "{name}: decoded and encoded again, the same bytes");
     }
-    assert!(stale.is_empty(), "stale fixtures {:?}: write the printed files and commit them\n{}", stale.as_slice(), now.as_str());
+    assert!(now.is_empty(), "stale fixtures: write the printed files and commit them\n{}", now.as_str());
 }
 
 /// Older list rows omit context; a new row round-trips its bounded summary without transcript details.
@@ -315,7 +332,7 @@ fn typed_round_trip() {
     assert!(crate::cbor::decode::<Up<_>, _>(&crate::cbor::encode(&nothing, H), H).is_err());
     for f in all().iter() {
         let name = f.name;
-        let bytes = f.cbor.as_slice();
+        let bytes: &[u8] = &f.cbor;
         if name.starts_with("event-") {
             let e: Event<TestHeap> = crate::cbor::decode(bytes, H).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(crate::cbor::encode(&e, H).as_slice() == bytes, "{name}");

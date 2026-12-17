@@ -115,8 +115,12 @@ fn module_of(file: &str) -> String {
     parts.join("::")
 }
 
-pub fn emit(di: &DeriveInput, file: &str) -> syn::Result<T2> {
+pub(super) fn emit(di: &DeriveInput, file: &str, enum_tags: Vec<(String, T2)>) -> syn::Result<T2> {
     let name = &di.ident;
+    let p = quote!(::harness_native_flecs::__private);
+    let offset = |field: T2| quote! {
+        #p::Cast::<::core::primitive::usize, ::core::primitive::i64>::narrow_or_stop(::core::mem::offset_of!(#name, #field))
+    };
     let n = name.to_string();
     let version: u32 = match parse_den(&di.attrs, "version")? {
         Some(Lit::Int(i)) => i.base10_parse()?,
@@ -133,7 +137,7 @@ pub fn emit(di: &DeriveInput, file: &str) -> syn::Result<T2> {
                     .named
                     .iter()
                     .map(|f| f.ident.as_ref().map(|id| {
-                        (id.to_string(), ty_text(&f.ty), quote!(::core::mem::offset_of!(#name, #id) as i64))
+                        (id.to_string(), ty_text(&f.ty), offset(quote!(#id)))
                     }).ok_or_else(|| syn::Error::new_spanned(f, "missing field name")))
                     .collect::<syn::Result<_>>()?,
                 Fields::Unnamed(f) => f
@@ -142,14 +146,14 @@ pub fn emit(di: &DeriveInput, file: &str) -> syn::Result<T2> {
                     .enumerate()
                     .map(|(i, f)| {
                         let idx = syn::Index::from(i);
-                        (i.to_string(), ty_text(&f.ty), quote!(::core::mem::offset_of!(#name, #idx) as i64))
+                        (i.to_string(), ty_text(&f.ty), offset(quote!(#idx)))
                     })
                     .collect(),
                 Fields::Unit => Vec::new(),
             },
         ),
         Data::Enum(e) if e.variants.iter().all(|v| matches!(v.fields, Fields::Unit)) => {
-            ("enum", e.variants.iter().map(|v| { let vi = &v.ident; (vi.to_string(), String::new(), quote!(#name::#vi as i64)) }).collect())
+            ("enum", enum_tags.into_iter().map(|(name, tag)| (name, String::new(), tag)).collect())
         }
         Data::Enum(e) => (
             "choice",
@@ -173,7 +177,6 @@ pub fn emit(di: &DeriveInput, file: &str) -> syn::Result<T2> {
             }
         }
     }
-    let p = quote!(::harness_native_flecs::__private);
     // The golden's key is `crate::Name`: without the crate's name two crates' types would share keys, so its absence stops here.
     let Ok(krate) = std::env::var("CARGO_PKG_NAME") else {
         return Err(syn::Error::new_spanned(&di.ident, "den layout: CARGO_PKG_NAME is not set, so the layout's golden has no crate to key by"));

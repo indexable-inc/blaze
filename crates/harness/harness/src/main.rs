@@ -341,7 +341,7 @@ fn print_log(what: &str, a: H) -> Result<()> {
         std::path::PathBuf::from(what)
     } else {
         let n = what.strip_prefix('s').unwrap_or(what);
-        n.parse::<u64>().map_err(|_| err!("{what:?} is not a session number (s7 or 7) or a path"))?;
+        n.parse::<u64>().map_err(|e| err!("{what:?} is not a session number (s7 or 7) or a path: {e}"))?;
         db::object_dir(&format!("s{n}")).join("chat")
     };
     let bytes = std::fs::read(&path).map_err(|e| err!("{}: {e}", path.display()))?;

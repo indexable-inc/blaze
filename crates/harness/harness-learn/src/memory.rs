@@ -10,7 +10,7 @@
 use core::alloc::Allocator;
 
 use blaze_data::{Cursor, Decoded, Fields, FromValue, FromValueLossy, Map, Shape, ShapeError, ToValue, Value};
-use blaze_own::{AllocFailure, BTreeMap, DefaultIn, FixedString, String, Vec};
+use blaze_own::{AllocFailure, BTreeMap, DefaultIn, DropWith, Erased, FixedString, LinearGuard, String, Vec, cap};
 use blaze_text::{Writes, parse_all, text_in};
 
 use crate::course::{Course, Lesson, check_key};
@@ -238,41 +238,36 @@ impl<A: Allocator + Copy> Progress<A> {
     /// The checks of `course` due on `today` or before, most overdue first: a review run's queue, as
     /// `(lesson id, check id)`. Only checks of finished lessons are due (a lesson in progress asks its own).
     pub fn due<'c>(&self, course: &'c Course<A>, today: Day) -> Vec<(&'c str, &'c str), A> {
-        let mut due: Vec<(Day, &str, &str), A> = Vec::new_in(self.alloc());
-        for l in course.lessons.iter().filter(|l| self.finished(&course.id, &l.id)) {
-            for id in l.checks() {
-                if let Some(m) = self.memory(&course.id, &l.id, id) {
-                    if m.due <= today {
-                        due.push((m.due, l.id.as_str(), id));
-                    }
-                }
-            }
-        }
-        // Equal entries are the same check, so an unstable sort orders them as a stable one would.
-        due.sort_unstable();
-        let mut out = Vec::with_capacity_in(due.len().min(256), self.alloc());
-        for &(_, l, c) in due.iter() {
-            out.push((l, c));
-        }
-        out
+        self.ranked_checks(course, |l| self.finished(&course.id, &l.id), |m| (m.due <= today).then_some(m.due))
     }
 
     /// The checks of `course` the person missed more often than they recalled, weakest first: what a tutor is told when
     /// it writes the next lesson, so the course bends toward what is shaky.
     pub fn shaky<'c>(&self, course: &'c Course<A>) -> Vec<(&'c str, &'c str), A> {
-        let mut shaky: Vec<(i64, &str, &str), A> = Vec::new_in(self.alloc());
-        for l in course.lessons.iter() {
+        self.ranked_checks(course, |_| true, |m| {
+            (m.missed > 0 && m.missed >= m.recalled).then_some(i64::from(m.recalled) - i64::from(m.missed))
+        })
+    }
+
+    fn ranked_checks<'c, K: Ord>(
+        &self,
+        course: &'c Course<A>,
+        include: impl Fn(&Lesson<A>) -> bool,
+        rank: impl Fn(&Memory) -> Option<K>,
+    ) -> Vec<(&'c str, &'c str), A> {
+        let storage = Erased::new(self.alloc());
+        let mut ranked = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(storage.handle()));
+        for l in course.lessons.iter().filter(|l| include(l)) {
             for id in l.checks() {
-                if let Some(m) = self.memory(&course.id, &l.id, id) {
-                    if m.missed > 0 && m.missed >= m.recalled {
-                        shaky.push((i64::from(m.recalled) - i64::from(m.missed), l.id.as_str(), id));
-                    }
+                if let Some(key) = self.memory(&course.id, &l.id, id).and_then(&rank) {
+                    with alloc = storage.handle() { ranked.push((key, l.id.as_str(), id)); }
                 }
             }
         }
-        shaky.sort_unstable();
-        let mut out = Vec::with_capacity_in(shaky.len().min(256), self.alloc());
-        for &(_, l, c) in shaky.iter() {
+        // Equal entries are the same check, so an unstable sort orders them as a stable one would.
+        ranked.sort_unstable();
+        let mut out = Vec::with_capacity_in(ranked.len().min(256), self.alloc());
+        for &(_, l, c) in ranked.iter() {
             out.push((l, c));
         }
         out

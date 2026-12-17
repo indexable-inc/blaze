@@ -377,7 +377,8 @@ fn start(mtm: MainThreadMarker, scene: &UIWindowScene) -> Result<(), String> {
         .ok_or_else(|| "harness-native: the scene connected without main's grants (ios::run hands them over)".to_owned())?;
     let renderer = Renderer::compiled(MTLCreateSystemDefaultDevice().ok_or("no Metal device")?, alloc)
         .map_err(|e| format!("{}", blaze_text::Shown(&e)))?;
-    let layer = view.layer().downcast::<CAMetalLayer>().map_err(|_| "HarnessView needs a CAMetalLayer")?;
+    let layer = view.layer().downcast::<CAMetalLayer>()
+        .map_err(|layer| format!("HarnessView needs a CAMetalLayer, got {:?}", layer.class().name()))?;
     layer.setDevice(Some(&**renderer.device()));
     layer.setPixelFormat(gpu::PIXEL_FORMAT);
     layer.setMaximumDrawableCount(3);

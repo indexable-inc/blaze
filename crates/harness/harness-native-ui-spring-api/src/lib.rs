@@ -84,8 +84,8 @@ mod tests {
 
     const CRIT: Tune = Tune { omega: 18.0, zeta: 1.0 };
 
-    fn run(s: &mut Spring, target: f32, tune: Tune, secs: f32) {
-        let steps = (secs * 240.0) as usize;
+    fn run(s: &mut Spring, target: f32, tune: Tune, millis: u32) {
+        let steps = millis * 240 / 1_000;
         for _ in 0..steps {
             s.step(target, tune, 1.0 / 240.0);
         }
@@ -113,7 +113,7 @@ mod tests {
         }
         assert!(peak > 1.05);
         let mut b = Spring::at(0.0);
-        run(&mut b, 1.0, Tune { omega: 18.0, zeta: 2.0 }, 2.0);
+        run(&mut b, 1.0, Tune { omega: 18.0, zeta: 2.0 }, 2_000);
         assert!(b.x <= 1.0 + 1e-4 && b.settled(1.0), "{b:?}");
     }
 
@@ -132,7 +132,7 @@ mod tests {
     #[test]
     fn retargeting_keeps_velocity() {
         let mut s = Spring::at(0.0);
-        run(&mut s, 1.0, CRIT, 0.08);
+        run(&mut s, 1.0, CRIT, 80);
         let v = s.v;
         assert!(v > 0.0);
         s.step(0.0, CRIT, 1.0 / 240.0);
