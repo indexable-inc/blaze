@@ -3,7 +3,7 @@ use core::time::Duration;
 
 use blaze_machine::{Batch, Chain, ChainOutcome, DriveOpts, Handler, Machine, Perform, Turn, drive};
 use blaze_own::testing::heap;
-use blaze_own::{Alloc, Vec as OwnVec, with_brand};
+use blaze_own::{Alloc, with_brand};
 use blaze_sim::{Broke, Config};
 
 use super::{
@@ -209,15 +209,6 @@ impl<'io, 'a> Machine for AtomicWrite<'io, 'a> {
     }
 }
 
-fn read_file_direct<'a>(sim: &Sim, path: &FileName, alloc: Alloc<'a>) -> Option<OwnVec<u8, Alloc<'a>>> {
-    sim.exists(path).then(|| {
-        let raw = sim.contents(path);
-        let mut out = OwnVec::with_capacity_in(raw.len(), alloc);
-        out.extend_from_slice(&raw);
-        out
-    })
-}
-
 /// The invariant: every committed `AtomicWrite` survives any subsequent `Sim::crash()` intact
 /// (byte-for-byte equal to the committed payload), and every failed or crashed uncommitted write
 /// leaves either the previous durable payload or absent—never torn bytes, and zero leaked
@@ -266,7 +257,7 @@ fn run_durability_dst(plant: DurabilityPlant) {
 
             // Cut power after each round!
             sim.crash();
-            let on_disk = read_file_direct(&sim, &target, h.alloc());
+            let on_disk = sim.exists(&target).then(|| sim.contents(&target));
             if last_committed.as_ref() == Some(&payload) {
                 // Round committed: disk MUST hold the exact new payload, never torn or rolled back.
                 if on_disk.as_deref() != Some(payload.as_slice()) {
@@ -562,10 +553,8 @@ fn net_echo_machine_over_sim_driver_handler() {
         let seed = tape.next_u64("sim seed");
         let len = 1 + (tape.below(256, "payload_len") as usize);
         let fill_byte = (tape.below(255, "fill_byte") as u8).wrapping_add(1);
-        let mut expected = OwnVec::with_capacity_in(len, h.alloc());
-        for i in 0..len {
-            expected.push(fill_byte.wrapping_add(i as u8));
-        }
+        let bytes: [u8; 256] = core::array::from_fn(|i| fill_byte.wrapping_add(u8::try_from(i).unwrap()));
+        let expected = &bytes[..len];
 
         let mut sim = Sim::new(seed, Faults::default());
         let addr = Address::Unix(FileName::new("echo.sock").unwrap());
@@ -574,11 +563,11 @@ fn net_echo_machine_over_sim_driver_handler() {
         with_brand(|brand| {
             let mut handler: DriverHandler<'_, '_, Sim> =
                 DriverHandler::new(&mut sim, TaskId(7), brand, h.alloc());
-            let payload = DmaBuf::from_slice_in(expected.as_slice(), h.alloc());
+            let payload = DmaBuf::from_slice_in(expected, h.alloc());
             let machine = NetEchoMachine::Start { addr: addr.clone(), payload, alloc: h.alloc() };
             match drive(&mut handler, &mut (), machine, DriveOpts { max_steps: 32 }) {
                 Ok(echoed) => {
-                    if echoed.as_slice() != expected.as_slice() {
+                    if echoed.as_slice() != expected {
                         verdict = Err(Broke::Oracle(format!(
                             "echo mismatch: expected {} bytes, got {} bytes",
                             expected.len(),
@@ -1008,7 +997,7 @@ fn chained_write_flush_and_rename_sync_short_circuit_on_error_and_commit_on_ok()
 
     // Power cut: committed bytes & name MUST survive intact.
     sim.crash();
-    assert_eq!(read_file_direct(&sim, &target, h.alloc()).as_deref(), Some(payload.as_slice()));
+    assert_eq!(sim.exists(&target).then(|| sim.contents(&target)).as_deref(), Some(payload.as_slice()));
 
     // 2. Short-circuit paths: hold all syncs under `chain/` so if `Flush` ever ran, it would
     //    either stall or increment `sim.held_syncs()`.
@@ -1638,13 +1627,12 @@ fn run_direct_atomic_publish_and_readback<B: super::DirectFsBackend>(
     target: &FileName,
     payload: &[u8],
     alloc: Alloc<'static>,
-) -> (OwnVec<u8, Alloc<'static>>, [Option<u64>; 2]) {
+) -> (DmaBuf<'static>, [Option<u64>; 2]) {
     use super::DirectFsHandler;
 
-    let mut readback = OwnVec::new_in(alloc);
     let mut stat_lens = [None, None];
 
-    with_brand(|brand| {
+    let readback = with_brand(|brand| {
         let mut handler = DirectFsHandler::new(backend, TaskId(601), brand, alloc);
         let root = handler.root();
 
@@ -1661,8 +1649,7 @@ fn run_direct_atomic_publish_and_readback<B: super::DirectFsBackend>(
         )
         .unwrap();
         assert_eq!(filled.filled, ByteLen(payload.len() as u32));
-        readback.extend_from_slice(filled.buf.as_slice());
-        filled.buf.release();
+        let readback = filled.buf;
         assert_eq!(answered!(handler, opened.close()), Ok(()));
 
         let mut batch: Batch<Stat<'_>, 2> = Batch::new();
@@ -1695,6 +1682,7 @@ fn run_direct_atomic_publish_and_readback<B: super::DirectFsBackend>(
         }
 
         assert_eq!(handler.finish_checked(), Ok(()));
+        readback
     });
 
     (readback, stat_lens)
@@ -1726,6 +1714,8 @@ fn direct_fs_handler_native_matches_sim_byte_for_byte() {
     assert_eq!(native_bytes.as_slice(), sim_bytes.as_slice());
     assert_eq!(native_stats, [Some(payload.len() as u64), None]);
     assert_eq!(native_stats, sim_stats);
+    native_bytes.release();
+    sim_bytes.release();
 
     drop(dir);
     assert!(!root_path.exists(), "temp dir guard must clean up {}", root_path.display());

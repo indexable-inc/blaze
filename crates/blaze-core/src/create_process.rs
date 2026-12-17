@@ -8,9 +8,9 @@
 
 use std::io;
 
-const QUOTE: u16 = b'"' as u16;
-const SLASH: u16 = b'\\' as u16;
-const EQUALS: u16 = b'=' as u16;
+const QUOTE: u16 = u16::from_le_bytes([b'"', 0]);
+const SLASH: u16 = u16::from_le_bytes([b'\\', 0]);
+const EQUALS: u16 = u16::from_le_bytes([b'=', 0]);
 
 /// The command line of `program` and `args`, ending in NUL.
 #[cfg(windows)]

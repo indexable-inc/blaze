@@ -78,6 +78,6 @@ impl Stamp {
 
     #[inline]
     pub(crate) fn before(self, clock: &Clock) -> bool {
-        self.at <= clock.get(self.thread as Tid)
+        self.at <= clock.get(Tid::from(self.thread))
     }
 }

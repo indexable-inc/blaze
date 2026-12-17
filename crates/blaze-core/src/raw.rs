@@ -519,10 +519,11 @@ mod unix {
         let mut bytes = [0u8; 256];
         let mut file = std::fs::File::open("/proc/self/statm")?;
         let read = retry_io(|| file.read(&mut bytes))?;
-        let text = core::str::from_utf8(bytes.get(..read).ok_or_else(invalid)?).map_err(|_| invalid())?;
+        let text = core::str::from_utf8(bytes.get(..read).ok_or_else(invalid)?)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let pages: u64 = text.split_ascii_whitespace().nth(1).ok_or_else(invalid)?
-            .parse().map_err(|_| invalid())?;
-        let page = blaze_mem::page_size() as u64;
+            .parse::<u64>().map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let page = crate::wide_len(blaze_mem::page_size());
         let usage = blaze_sys::linux::getrusage(blaze_sys::linux::Who::Process)
             .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))?;
         let most = u64::try_from(usage.max_rss_kb).unwrap_or(0).saturating_mul(1024);

@@ -16,6 +16,7 @@ use std::{
 };
 
 use blaze_mem::{MemError, Region, Tag as MemTag};
+use blaze_own::LenIdx as _;
 use blaze_sys::windows::{
     Bool, Handle, WinError,
     foundation::{ERROR_IO_PENDING, GetLastError},
@@ -56,17 +57,17 @@ const _: () = assert!(usize::BITS == 64);
 /// output.
 pub(super) const BUFFER: usize = 64 << 10;
 
-const BACKSLASH: u16 = b'\\' as u16;
-const SLASH: u16 = b'/' as u16;
-const VERBATIM: [u16; 4] = [BACKSLASH, BACKSLASH, b'?' as u16, BACKSLASH];
+pub(super) const BACKSLASH: u16 = u16::from_le_bytes([b'\\', 0]);
+const SLASH: u16 = u16::from_le_bytes([b'/', 0]);
+const VERBATIM: [u16; 4] = [BACKSLASH, BACKSLASH, u16::from_le_bytes([b'?', 0]), BACKSLASH];
 const VERBATIM_UNC: [u16; 8] = [
     BACKSLASH,
     BACKSLASH,
-    b'?' as u16,
+    u16::from_le_bytes([b'?', 0]),
     BACKSLASH,
-    b'U' as u16,
-    b'N' as u16,
-    b'C' as u16,
+    u16::from_le_bytes([b'U', 0]),
+    u16::from_le_bytes([b'N', 0]),
+    u16::from_le_bytes([b'C', 0]),
     BACKSLASH,
 ];
 
@@ -262,16 +263,16 @@ impl Paths {
 fn full_path(wide: &[u16], into: &mut Vec<u16>) -> io::Result<()> {
     loop {
         let room = u32::try_from(into.capacity().max(260)).map_err(io::Error::other)?;
-        into.resize(room as usize, 0);
+        into.resize(room.to_usize(), 0);
         // SAFETY: a NUL-terminated path, a buffer of the length given, and no part asked for.
         let len = unsafe {
             GetFullPathNameW(wide.as_ptr(), room, into.as_mut_ptr(), core::ptr::null_mut())
         };
-        let len = len as usize;
+        let len = len.to_usize();
         if len == 0 {
             return Err(io::Error::last_os_error());
         }
-        if len < room as usize {
+        if len < room.to_usize() {
             into.truncate(len);
             return Ok(());
         }
@@ -470,7 +471,7 @@ impl Head {
         let slot = core::mem::MaybeUninit::<Slot>::uninit();
         let base = slot.as_ptr();
         // SAFETY: project a field of allocated storage without reading it.
-        let offset = unsafe { core::ptr::addr_of!((*base).id) as usize - base as usize };
+        let offset = unsafe { core::ptr::addr_of!((*base).id).addr() - base.addr() };
         let id = overlapped.cast::<u8>().wrapping_add(offset).cast::<u64>();
         // SAFETY: as the caller says, `overlapped` starts a live `repr(C)` `Slot`, so `id` is
         // its aligned `u64` field. The id is written as the request is made, never by the
@@ -505,10 +506,10 @@ impl Buffer {
 impl Buffers {
     pub(super) fn new(max: u32) -> Result<Buffers, MemError> {
         Ok(Buffers {
-            region: Region::reserve(max as usize * BUFFER, MemTag::Io)?,
+            region: Region::reserve(max.to_usize() * BUFFER, MemTag::Io)?,
             made: 0,
             // alloc: setup, room for the standard pool, growing for larger pools.
-            free: Vec::with_capacity(max.min(super::BUFFERS) as usize),
+            free: Vec::with_capacity(max.min(super::BUFFERS).to_usize()),
         })
     }
 
@@ -517,12 +518,12 @@ impl Buffers {
             Some(index) => index,
             None => {
                 let index = self.made;
-                self.region.ensure((index as usize + 1) * BUFFER).map_err(io::Error::other)?;
+                self.region.ensure((index.to_usize() + 1) * BUFFER).map_err(io::Error::other)?;
                 self.made += 1;
                 index
             }
         };
-        Ok(Buffer { index, at: self.region.at(index as usize * BUFFER) })
+        Ok(Buffer { index, at: self.region.at(index.to_usize() * BUFFER) })
     }
 
     /// `buffer` given back, once nothing reads into it.
@@ -600,7 +601,7 @@ pub(super) fn post(port: Handle, key: usize, bytes: u32, carried: usize) -> io::
     }
     // SAFETY: an open port; the call only queues `carried`, handed back as a number and never
     // read through for any key but `KEY_IO`, refused above.
-    check(unsafe { PostQueuedCompletionStatus(port, bytes, key, carried as *const OVERLAPPED) })
+    check(unsafe { PostQueuedCompletionStatus(port, bytes, key, core::ptr::without_provenance(carried)) })
 }
 
 /// A [`KEY_IO`] packet handing back `head`, as the kernel's completion of a request would.

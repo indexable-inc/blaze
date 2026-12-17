@@ -70,6 +70,7 @@ use std::{
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_mem::{Handle, Slab, Tag as MemTag, scratch};
+use blaze_own::LenIdx as _;
 use blaze_radix as radix;
 use blaze_sys::{Errno, Fd, linux, posix::types::off_t};
 use std::alloc::Global;
@@ -169,8 +170,8 @@ const ASYNC_CANCEL_ANY: u32 = 1 << 2;
 const TABLE: u32 = 1 << 16;
 /// The provided buffers a connection's receives take from, and the size of each.
 const RECV_BUFFERS: u16 = 64;
-const RECV_BUFFER_BYTES: u32 = 16 << 10;
-const RECV_BUFFER: usize = RECV_BUFFER_BYTES as usize;
+const RECV_BUFFER_SHIFT: u32 = 14;
+const RECV_BUFFER: usize = 1 << RECV_BUFFER_SHIFT;
 const RECV_GROUP: u16 = 0;
 /// Bytes received and not yet asked for, past which a connection stops receiving until they
 /// are taken.
@@ -460,7 +461,7 @@ impl Table {
             )
         }?;
         // alloc: setup, once per driver: room for every slot, so a drop never grows it.
-        let closing = RefCell::new(Vec::with_capacity(size as usize));
+        let closing = RefCell::new(Vec::with_capacity(size.to_usize()));
         // alloc: clone: setup, once per driver; `ring` is a reference count.
         Ok(Rc::new(Table {
             ring: ring.clone(),
@@ -476,7 +477,7 @@ impl Table {
         let update = linux::RsrcUpdate2 {
             offset: slot,
             resv: 0,
-            data: fds.as_ptr() as u64,
+            data: kernel_addr(fds.as_ptr()),
             tags: 0,
             nr: 1,
             resv2: 0,
@@ -557,6 +558,11 @@ impl Drop for Fixed {
     }
 }
 
+/// Addresses occupy a full 64-bit field in the Linux ABI, even on 32-bit targets.
+pub(crate) fn kernel_addr<T>(ptr: *const T) -> u64 {
+    crate::wide_len(ptr.expose_provenance())
+}
+
 /// The buffers a connection's multishot receive takes from (`IORING_REGISTER_PBUF_RING`): the
 /// kernel picks one per completion, and each is given back once its bytes are copied out. The
 /// buffers given back during a reap are published to the kernel together, one store of the
@@ -572,11 +578,11 @@ struct Provided {
 
 impl Provided {
     fn new(fd: RawFd) -> io::Result<Provided> {
-        let ring = anonymous(RECV_BUFFERS as usize * size_of::<ProvidedBuf>())?;
-        let buffers = anonymous(RECV_BUFFERS as usize * RECV_BUFFER)?;
+        let ring = anonymous(usize::from(RECV_BUFFERS) * size_of::<ProvidedBuf>())?;
+        let buffers = anonymous(usize::from(RECV_BUFFERS) * RECV_BUFFER)?;
         let check = ReservedCheck::of(fd)?;
         let reg = linux::BufReg {
-            ring_addr: ring.at as u64,
+            ring_addr: kernel_addr(ring.at),
             ring_entries: RECV_BUFFERS.into(),
             bgid: RECV_GROUP,
             flags: 0,
@@ -630,9 +636,9 @@ impl Provided {
         // entries; the kernel does not read it until `publish` stores a tail past it (at most
         // `RECV_BUFFERS` given back between publishes, as every buffer is given back once per
         // completion that names it); if it did, it would read a half-written entry.
-        unsafe { (*entry).addr = addr as u64 };
+        unsafe { (*entry).addr = kernel_addr(addr) };
         // SAFETY: as above.
-        unsafe { (*entry).len = RECV_BUFFER_BYTES };
+        unsafe { (*entry).len = 1 << RECV_BUFFER_SHIFT };
         // SAFETY: as above.
         unsafe { (*entry).bid = bid };
         self.tail = self.tail.wrapping_add(1);
@@ -809,9 +815,10 @@ impl Mapping {
 
     /// Validate the kernel's offsets before any typed access to a ring mapping.
     fn checked_at<T>(&self, offset: u32) -> io::Result<*mut T> {
-        let at = self.at.wrapping_add(offset as usize).cast::<T>();
+        let offset = offset.to_usize();
+        let at = self.at.wrapping_add(offset).cast::<T>();
         if !at.is_aligned()
-            || self.len.checked_sub(offset as usize).map_or(true, |n| n < size_of::<T>())
+            || self.len.checked_sub(offset).map_or(true, |n| n < size_of::<T>())
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid io_uring mapping offset"));
         }
@@ -906,10 +913,10 @@ impl Ring {
             ));
         }
         let ring_len = |offset: u32, count: u32, stride: usize| {
-            (count as usize)
+            count.to_usize()
                 .checked_mul(stride)
-                .and_then(|n| n.checked_add(offset as usize))
-                .filter(|&n| n <= isize::MAX as usize)
+                .and_then(|n| n.checked_add(offset.to_usize()))
+                .filter(|&n| isize::try_from(n).is_ok())
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "io_uring size overflow"))
         };
         if !params.sq_entries.is_power_of_two() || !params.cq_entries.is_power_of_two() {
@@ -925,7 +932,7 @@ impl Ring {
         for index in 0..params.sq_entries {
             // SAFETY: `index < sq_entries` and the kernel's array at `sq.array` has
             // `sq_entries` `u32` slots in `rings`.
-            let slot = unsafe { array.add(index as usize) };
+            let slot = unsafe { array.add(index.to_usize()) };
             // SAFETY: `slot` is in the mapping, aligned (the kernel's offset) and not yet read by
             // the kernel, which waits for the first tail move.
             unsafe { slot.write(index) };
@@ -976,7 +983,7 @@ impl Ring {
             let at = self.sq_local.wrapping_add(n) & self.sq_mask;
             // SAFETY: `at` is masked by `sq_mask`, so below `sq_entries`, the length of the SQE
             // array.
-            let slot = unsafe { self.sqes.add(at as usize) };
+            let slot = unsafe { self.sqes.add(at.to_usize()) };
             // SAFETY: slots from the kernel's tail on are not the kernel's until `publish`
             // stores a tail past them, and the room check above keeps them behind its head; if
             // it read one early it would see a torn request.
@@ -1050,7 +1057,7 @@ impl Ring {
     /// ([`CQE_F_MORE`], [`CQE_F_BUFFER`] and the buffer's id, [`CQE_F_NOTIF`]).
     fn cqe(&self, at: u32) -> (u64, i32, u32) {
         // SAFETY: masked by `cq_mask`, so below the completion ring's `cq_entries`.
-        let cqe = unsafe { self.cqes.add((at & self.cq_mask) as usize) };
+        let cqe = unsafe { self.cqes.add((at & self.cq_mask).to_usize()) };
         // SAFETY: entries from the head to the tail `completions` read are posted (its acquire)
         // and the kernel does not reuse one until `consume` stores a head past it; the copy is
         // made before that.
@@ -1224,20 +1231,25 @@ enum Wants {
 }
 
 /// The bits of a `user_data` that are its link.
-const LINK_MASK: u64 = 7;
-const _: () = assert!(ops::LINKS as u64 <= LINK_MASK + 1);
+const LINK_BITS: u32 = 3;
+const _: () = assert!(ops::LINKS <= 1 << LINK_BITS);
+
+fn link_of(user_data: u64) -> usize {
+    let [lo, ..] = user_data.to_le_bytes();
+    usize::from(lo & ((1 << LINK_BITS) - 1))
+}
 
 /// The `user_data` of link `link` of the request `id`, a request of no chain its link 0: the
 /// generation in the high half, the slot and the link in the low.
 fn data(id: Id, link: usize) -> u64 {
-    debug_assert!(id.index() < PENDING && (link as u64) <= LINK_MASK);
-    u64::from(id.generation()) << 32 | u64::from(id.index()) << 3 | link as u64
+    debug_assert!(id.index() < PENDING && link < 1 << LINK_BITS);
+    u64::from(id.generation()) << 32 | u64::from(id.index()) << LINK_BITS | crate::wide_len(link)
 }
 
 /// The request and link of a `user_data` [`data`] made; any other names no request.
 fn of_data(user_data: u64) -> (Id, usize) {
-    let index = (user_data & u64::from(u32::MAX)) >> 3;
-    (Handle::from_bits(user_data >> 32 << 32 | index), (user_data & LINK_MASK) as usize)
+    let index = (user_data & u64::from(u32::MAX)) >> LINK_BITS;
+    (Handle::from_bits(user_data >> 32 << 32 | index), link_of(user_data))
 }
 
 /// The handle a [`Conn`] is.
@@ -1670,7 +1682,7 @@ fn stamper(
     inboxes: &[crate::chan::Sender<ToStamp>],
 ) {
     // alloc: one buffer per stamper, reused for every directory of every job.
-    let mut parent = Vec::with_capacity(blaze_sys::posix::proc::PATH_MAX as usize);
+    let mut parent = Vec::with_capacity(blaze_sys::posix::proc::PATH_MAX.unsigned_abs().to_usize());
     while let Ok(work) = inbox.recv() {
         let wanted = match &work {
             ToStamp::Sweep(job) => job.claims.chunks(),
@@ -2007,13 +2019,13 @@ impl Uring {
             ops: ManuallyDrop::new(ops),
             paths: ManuallyDrop::new(paths),
             // alloc: setup, once per driver: room for as many as the ring holds.
-            waiting: VecDeque::with_capacity(ENTRIES as usize),
+            waiting: VecDeque::with_capacity(ENTRIES.to_usize()),
             // alloc: setup, once per driver: room for as many as the ring holds, grown only
             // past that.
-            on_open: Vec::with_capacity(ENTRIES as usize),
-            slot_waiting: VecDeque::with_capacity(ENTRIES as usize), // alloc: setup, as above.
+            on_open: Vec::with_capacity(ENTRIES.to_usize()),
+            slot_waiting: VecDeque::with_capacity(ENTRIES.to_usize()), // alloc: setup, as above.
             loading: 0,
-            load_waiting: VecDeque::with_capacity(ENTRIES as usize), // alloc: setup, as above.
+            load_waiting: VecDeque::with_capacity(ENTRIES.to_usize()), // alloc: setup, as above.
             closes: 0,
             slots_held: 0,
             zero_copy_sends: 0,
@@ -2251,10 +2263,10 @@ impl Uring {
             return Err(io::Error::other(format!("a batched read is in flight as {tag:?} already")));
         }
         // alloc: a slot of the table of batches, grown once to the most at once.
-        self.batches.insert(tag, Batch { parts, left: count as usize });
+        self.batches.insert(tag, Batch { left: parts.len(), parts });
         for index32 in 0..count {
             let (file, at, into) = {
-                let part = self.batches.get(&tag).and_then(|batch| batch.parts.get(index32 as usize))
+                let part = self.batches.get(&tag).and_then(|batch| batch.parts.get(index32.to_usize()))
                     .ok_or_else(|| io::Error::other("missing batched read part"))?;
                 (part.file.clone(), part.at, part.into) // clone: a refcount
             };
@@ -2273,7 +2285,7 @@ impl Uring {
     /// part has.
     pub(super) fn read_part_ended(&mut self, tag: Tag, index: u32, done: Done) {
         let Some(batch) = self.batches.get_mut(&tag) else { return };
-        let Some(part) = batch.parts.get_mut(index as usize) else { return };
+        let Some(part) = batch.parts.get_mut(index.to_usize()) else { return };
         let Some(left) = batch.left.checked_sub(1) else { return };
         part.got = if let Done::ReadInto { len } = done {
             crate::Got::Read(len)
@@ -2721,7 +2733,7 @@ fn with_c<R>(path: &Path, f: impl FnOnce(&CStr) -> io::Result<R>) -> io::Result<
         bytes.extend_from_slice(path.as_os_str().as_bytes());
         bytes.push(0);
         let c = CStr::from_bytes_with_nul(bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"))?;
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         f(c)
     })
 }
@@ -2735,7 +2747,7 @@ fn open_dir(dir: &Path) -> io::Result<OwnedFd> {
 fn links_of(fd: RawFd) -> io::Result<u64> {
     let stat = blaze_sys::linux::task::fstat(blaze_sys::Fd::new(fd))
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
-    Ok(stat.st_nlink as u64)
+    Ok(u64::from(stat.st_nlink))
 }
 
 /// Reserve exactly the requested read size, as the ring reads up to the spare capacity.
@@ -3189,7 +3201,7 @@ impl Driver for Uring {
     fn waker(&self) -> Option<crate::Waker> {
         self.waker_given.set(true);
         // clone: a handle to the ring's wake, once per waker asked for
-        Some(crate::Waker::new(Arc::clone(&self.offload.wake) as Arc<dyn crate::Wake>))
+        Some(crate::Waker::new(self.offload.wake.clone()))
     }
 }
 

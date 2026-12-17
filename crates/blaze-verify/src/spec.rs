@@ -5,7 +5,7 @@
 use core::marker::PhantomData;
 
 use blaze_own::cap::CompactVec;
-use blaze_own::{Alloc, BTreeMap, BTreeSet, Brand, BrandedAlloc, DropWith, LinearGuard, Vec as OwnVec};
+use blaze_own::{Alloc, BTreeMap, BTreeSet, Brand, BrandedAlloc, DropWith, LinearGuard, cap::Vec, replace_linear};
 
 use crate::ir::{
     Expr, ExprId, FuncSymId, IntSort, PredId, ProveBudget, StepBudget, VarId, VerifyError,
@@ -245,8 +245,14 @@ struct Call {
 /// Context distinguishes visits to a shared node from different definitions or
 /// with different remaining fuel. None is the DFS exit marker for a definition.
 struct Walk<'a, C> {
-    pending: OwnVec<(C, Option<Node>), Alloc<'a>>,
+    pending: Vec<(C, Option<Node>)>,
     seen: BTreeSet<(C, Option<Node>), Alloc<'a>>,
+}
+
+impl<C> Drop for Walk<'_, C> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.pending, Vec::new()).drop_with(*self.seen.allocator());
+    }
 }
 
 impl Walk<'_, FuncSymId> {
@@ -258,11 +264,11 @@ impl Walk<'_, FuncSymId> {
 
 impl<'a, C: Copy + Ord> Walk<'a, C> {
     fn new(scratch: Alloc<'a>) -> Self {
-        Self { pending: OwnVec::new_in(scratch), seen: BTreeSet::new_in(scratch) }
+        Self { pending: Vec::new(), seen: BTreeSet::new_in(scratch) }
     }
 
     fn push(&mut self, ctx: C, node: Option<Node>) -> Result<(), VerifyError> {
-        self.pending.try_push((ctx, node)).map_err(|_| VerifyError::AllocFailure)
+        with alloc = *self.seen.allocator() { self.pending.try_push((ctx, node)) }.map_err(|_| VerifyError::AllocFailure)
     }
 
     fn next(
@@ -344,7 +350,7 @@ pub(crate) fn argument_domain<'id>(
     if args != params.len() || args != usize::from(args_len) {
         return Err(invalid);
     }
-    let mut guards = OwnVec::new_in(*alloc.alloc());
+    let mut guards = crate::scratch_vec(*alloc.alloc());
     for (i, &param) in params.iter().enumerate() {
         let &arg = ir.app_args(args_start, args_len).get(i).ok_or(invalid)?;
         let sort = ir.var_info(param)?.sort;
@@ -354,16 +360,16 @@ pub(crate) fn argument_domain<'id>(
             if let Some(lo) = lo {
                 let bound = ir.const_int(lo, alloc)?;
                 let guard = ir.le(bound, arg, alloc)?;
-                guards.try_push(guard).map_err(|_| VerifyError::AllocFailure)?;
+                with alloc = *alloc.alloc() { guards.try_push(guard) }.map_err(|_| VerifyError::AllocFailure)?;
             }
             if let Some(hi) = hi {
                 let bound = ir.const_int(hi, alloc)?;
                 let guard = ir.le(arg, bound, alloc)?;
-                guards.try_push(guard).map_err(|_| VerifyError::AllocFailure)?;
+                with alloc = *alloc.alloc() { guards.try_push(guard) }.map_err(|_| VerifyError::AllocFailure)?;
             }
         }
     }
-    conjunction(ir, guards, alloc)
+    conjunction(ir, &mut guards, alloc)
 }
 
 /// Add one defining equation per distinct call and fuel level. Only entering
@@ -392,7 +398,7 @@ pub fn instantiate_spec_definitions<'id>(
     let mut calls = BTreeSet::new_in(scratch);
     let mut checked = BTreeSet::new_in(scratch);
     let mut digests = BTreeSet::new_in(scratch);
-    let mut hypotheses = OwnVec::new_in(scratch);
+    let mut hypotheses = crate::scratch_vec(scratch);
     walk.push(fuel, Some(Node::Pred(pred)))?;
     while let Some((remaining, call)) = walk.next(ir, steps)? {
         if let Some(def) = env.spec_def(call.func) {
@@ -431,7 +437,7 @@ pub fn instantiate_spec_definitions<'id>(
                             Some(domain) => ir.implies(domain, equation, alloc)?,
                             None => equation,
                         };
-                        hypotheses.try_push(equation).map_err(|_| VerifyError::AllocFailure)?;
+                        with alloc = scratch { hypotheses.try_push(equation) }.map_err(|_| VerifyError::AllocFailure)?;
                         if digests.try_insert(def.definition_digest).map_err(|_| VerifyError::AllocFailure)? {
                             with alloc = scratch {
                                 result.unfolded_spec_digests.try_push(def.definition_digest)
@@ -445,6 +451,6 @@ pub fn instantiate_spec_definitions<'id>(
         }
     }
     result.unfold_count = u32::try_from(hypotheses.len()).map_err(|_| VerifyError::AllocFailure)?;
-    result.pred = imply_definitions(ir, hypotheses, pred, alloc)?;
+    result.pred = imply_definitions(ir, &mut hypotheses, pred, alloc)?;
     Ok(LinearGuard::dismiss(result))
 }

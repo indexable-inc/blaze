@@ -132,7 +132,7 @@ impl Disk {
 
     /// The sequence number the next entry gets.
     fn end(&self) -> u64 {
-        self.first + self.log.len() as u64
+        self.first + crate::wide_len(self.log.len())
     }
 
     fn cursor(&self) -> Cursor {
@@ -407,7 +407,7 @@ impl Disk {
         let mut out = Vec::new();
         let mut at = next;
         for chunk in entries.chunks(each) {
-            at += chunk.len() as u64;
+            at += crate::wide_len(chunk.len());
             let mut batch = Journaled {
                 // alloc: the batch's payload.
                 files: Vec::new(),

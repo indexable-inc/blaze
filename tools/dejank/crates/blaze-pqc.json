@@ -98,6 +98,14 @@
         "crates/blaze-pqc/src/slh_dsa.rs",
         "crates/blaze-pqc/src/x25519.rs"
       ]
+    },
+    {
+      "lane": "H373",
+      "summary": "Replaced zeroize_slice! with a shared generic wipe function.",
+      "mechanism": "Kept the seven typed entry points, black_box barrier and compiler fence. The remaining macros generate wire codecs, debug implementations, integer operations and algorithm families. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-pqc/src/ct.rs"
+      ]
     }
   ],
   "open": [],
@@ -111,6 +119,7 @@
     "Cross-crate crypto seam verified (#3936): hmac.rs binds 32-byte SHA-256 (blaze-sha256) and 48-byte SHA-384 (blaze-ed25519::sha512), aes_gcm.rs binds 32-byte BLAKE3/SHA-256 multipart digests, and hybrid/hybrid_sig delegate Ed25519 verification to blaze-ed25519.",
     "Preserves #![forbid(unsafe_code)] with zero dependency on non-cryptographic blaze-rng (#3936).",
     "Zero open P0/P1 issues remain after Wave-2 hardening and cross-crate seam audit (#3912, #3936).",
-    "H312 safe-by-default audit hardened 12 crypto modules and wired fallible AEAD sealing into channel.rs with zero Stage-0 traps (static review only)."
+    "H312 safe-by-default audit hardened 12 crypto modules and wired fallible AEAD sealing into channel.rs with zero Stage-0 traps (static review only).",
+    "H373 consolidated the wipe loop while preserving all seven typed entry points."
   ]
 }

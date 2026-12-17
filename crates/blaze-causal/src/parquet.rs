@@ -9,7 +9,7 @@ use core::fmt;
 
 use blaze_columns::{Batch, Column, ColumnError, Field, Scalar, Texts, Type, Values};
 use blaze_int::Int;
-use blaze_own::{Alloc, FixedString, String, Vec, format_into};
+use blaze_own::{Alloc, AllocFailure, DropWith, Erased, FixedString, LinearGuard, String, Vec, cap, format_into};
 use blaze_parquet::{Compression, File, Options, ParquetError};
 
 use crate::graph::CausalGraph;
@@ -114,8 +114,7 @@ impl fmt::Display for CausalParquetError {
 
 impl core::error::Error for CausalParquetError {}
 
-fn causal_fields<'a>(alloc: Alloc<'a>) -> Vec<Field<Alloc<'a>>, Alloc<'a>> {
-    let mut fields = Vec::with_capacity_in(CAUSAL_COLUMN_NAMES.len(), alloc);
+fn causal_fields<'a>() -> impl Iterator<Item = Field<Alloc<'a>>> {
     let types: [Scalar; CAUSAL_COLUMN_NAMES.len()] = [
         Scalar::U32, Scalar::U64, Scalar::Text, Scalar::Text, Scalar::Text,
         Scalar::U32, Scalar::Text, Scalar::I32, Scalar::Text, Scalar::Text,
@@ -123,10 +122,8 @@ fn causal_fields<'a>(alloc: Alloc<'a>) -> Vec<Field<Alloc<'a>>, Alloc<'a>> {
         Scalar::Bool, Scalar::U32, Scalar::U32, Scalar::U32, Scalar::U32,
         Scalar::U64, Scalar::U64, Scalar::U64, Scalar::U32, Scalar::Bool,
     ];
-    for (name, scalar) in CAUSAL_COLUMN_NAMES.iter().copied().zip(types) {
-        fields.push(Field::new(name, Type::One(scalar), false));
-    }
-    fields
+    CAUSAL_COLUMN_NAMES.into_iter().zip(types)
+        .map(|(name, scalar)| Field::new(name, Type::One(scalar), false))
 }
 
 // Column::texts_of panics when cumulative UTF-8 offsets exceed u32.
@@ -188,7 +185,7 @@ fn encode_rows<'a, A: Allocator>(
 ) -> Result<Vec<u8, Alloc<'a>>, CausalParquetError> using alloc: Alloc<'a> {
     let rows = graph.rows();
 
-    let fields = causal_fields(alloc);
+    let fields = Vec::from_iter_in(causal_fields(), alloc);
 
     let mut columns = Vec::with_capacity_in(CAUSAL_COLUMN_NAMES.len(), alloc);
     columns.push(Column::values(rows.iter().map(|r| r.task_idx), alloc));
@@ -279,6 +276,16 @@ fn parse_bool_meta(file: &File<'_, Alloc<'_>>, key: &'static str) -> Result<bool
     }
 }
 
+fn allocation_error(column: &str, failure: AllocFailure) -> ParquetError {
+    ParquetError::TooLarge {
+        column: blaze_parquet::column_name(column),
+        what: match failure {
+            AllocFailure::CapacityOverflow { .. } => "causal column capacity overflow",
+            AllocFailure::Refused { .. } => "allocator refused causal column storage",
+        },
+    }
+}
+
 // Strictly decreasing depth proves acyclicity. Thus each child's stored
 // totals can be used in its parent's local equation, even in arbitrary
 // topological order. Checking every equation proves the totals by induction.
@@ -293,19 +300,19 @@ pub(super) fn validate_forest<A: Allocator, B: Allocator + Copy>(
     if rows.len() > u32::MAX.widen_to::<usize>() {
         return Err(corrupt("task_idx").into());
     }
-    let mut sums = Vec::try_with_capacity_in(rows.len().min(crate::graph::INITIAL_ROWS), alloc)
-        .map_err(|_| ParquetError::TooLarge {
-            column: blaze_parquet::column_name("fanout_total"),
-            what: "causal totals exceed available memory",
-        })?;
+    let arena = Erased::new(alloc);
+    let scratch = arena.handle();
+    let mut sums = with alloc = scratch {
+        let buffer = cap::Vec::try_with_capacity(rows.len().min(crate::graph::INITIAL_ROWS))
+            .map_err(|failure| allocation_error("fanout_total", failure))?;
+        LinearGuard::new(buffer, move |v| v.drop_with(scratch))
+    };
     let mut total_ns = 0u64;
     for row in rows {
         total_ns = total_ns.checked_add(row.dur_ns).ok_or_else(|| corrupt("dur_ns"))?;
         row.start_ns.checked_add(row.dur_ns).ok_or_else(|| corrupt("start_ns"))?;
-        sums.try_push((0u32, 0u32, 0u32, row.dur_ns)).map_err(|_| ParquetError::TooLarge {
-            column: blaze_parquet::column_name("fanout_total"),
-            what: "causal totals exceed available memory",
-        })?;
+        with alloc = scratch { sums.try_push((0u32, 0u32, 0u32, row.dur_ns)) }
+            .map_err(|refused| allocation_error("fanout_total", refused.why))?;
     }
     for (i, row) in rows.iter().enumerate() {
         if row.task_idx.widen_to::<usize>() != i {
@@ -379,14 +386,13 @@ pub fn read_causal_parquet<'a>(
     }
     // Check even files with no row groups. A name projection alone would
     // silently select the first occurrence of a duplicate column.
-    let fields = causal_fields(alloc);
-    if file.fields().len() != fields.len() {
+    if file.fields().len() != CAUSAL_COLUMN_NAMES.len() {
         return Err(CausalParquetError::UnsupportedSchema);
     }
     let mut projection = [0usize; CAUSAL_COLUMN_NAMES.len()];
-    for ((field, column), slot) in fields.iter().zip(CAUSAL_COLUMN_NAMES).zip(projection.iter_mut()) {
+    for ((field, column), slot) in causal_fields().zip(CAUSAL_COLUMN_NAMES).zip(projection.iter_mut()) {
         let index = file.column(column).ok_or(CausalParquetError::UnsupportedSchema)?;
-        if file.fields().get(index) != Some(field) {
+        if file.fields().get(index) != Some(&field) {
             return Err(CausalParquetError::ColumnType { column });
         }
         *slot = index;
@@ -408,7 +414,7 @@ pub fn read_causal_parquet<'a>(
     let mut remaining = file.num_rows();
     let mut previous_end = 4i64;
     for group in file.meta().row_groups.iter() {
-        if group.columns.len() != fields.len() {
+        if group.columns.len() != CAUSAL_COLUMN_NAMES.len() {
             return Err(CausalParquetError::UnsupportedSchema);
         }
         if group.num_rows <= 0 || group.num_rows > remaining {
@@ -453,17 +459,12 @@ pub fn read_causal_parquet<'a>(
 
     // Reserve only a bounded prefix from metadata and grow fallibly as rows decode.
     let mut rows = Vec::try_with_capacity_in(total_rows.widen_to::<usize>().min(crate::graph::INITIAL_ROWS), alloc)
-        .map_err(|_| ParquetError::TooLarge {
-            column: blaze_parquet::column_name("task_idx"),
-            what: "causal rows exceed available memory",
-        })?;
+        .map_err(|failure| allocation_error("task_idx", failure))?;
 
     let copy_text = |value: Option<&str>, column: &'static str, row: usize| {
         let text = value.ok_or(CausalParquetError::NullValue { column, row })?;
-        String::try_from_str_in(text, alloc).map_err(|_| CausalParquetError::Parquet(ParquetError::TooLarge {
-            column: blaze_parquet::column_name(column),
-            what: "causal text exceeds available memory",
-        }))
+        String::try_from_str_in(text, alloc)
+            .map_err(|failure| CausalParquetError::Parquet(allocation_error(column, failure)))
     };
     for group in 0..file.row_groups() {
         let batch = file.read_group(group, &projection)?;
@@ -546,10 +547,7 @@ pub fn read_causal_parquet<'a>(
                 subtree_dur_ns: subtree_dur_col.get(r).ok_or(CausalParquetError::NullValue { column: subtree_dur_ns_name, row: abs_row })?,
                 worker_id: worker_col.get(r).ok_or(CausalParquetError::NullValue { column: worker_id_name, row: abs_row })?,
                 failed: failed_col.get(r).ok_or(CausalParquetError::NullValue { column: failed_name, row: abs_row })?,
-            }).map_err(|_| ParquetError::TooLarge {
-                column: blaze_parquet::column_name("task_idx"),
-                what: "causal rows exceed available memory",
-            })?;
+            }).map_err(|refused| allocation_error("task_idx", refused.why))?;
         }
     }
 

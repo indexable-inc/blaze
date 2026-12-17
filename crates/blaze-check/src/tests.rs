@@ -636,7 +636,7 @@ fn pointer_cas_compares_addresses_and_returns_the_stored_pointer() {
         let first = bytes.as_mut_ptr();
         let second = first.wrapping_add(1);
         let mut slot = AtomicPtr::new(first);
-        let expected = core::ptr::null_mut::<u8>().wrapping_add(first as usize);
+        let expected = core::ptr::null_mut::<u8>().wrapping_add(first.addr());
         assert_eq!(slot.compare_exchange(expected, second, AcqRel, Acquire), Ok(first));
         assert_eq!(slot.compare_exchange(first, first, AcqRel, Acquire), Err(second));
         *slot.get_mut() = first;

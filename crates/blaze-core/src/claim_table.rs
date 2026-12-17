@@ -64,7 +64,7 @@
 
 use core::{alloc::Allocator, fmt};
 
-use blaze_own::Vec;
+use blaze_own::{DropWith, Erased, cap::Vec, replace_linear};
 
 use crate::atomic::{AtomicU64, Ordering::SeqCst};
 
@@ -239,8 +239,8 @@ const CLAIMED: u64 = 2;
 const DONE: u64 = 3;
 const ABANDONED: u64 = 1 << 32;
 
-const fn state(tag: u64, low: u32) -> u64 {
-    (tag << TAG) | low as u64
+fn state(tag: u64, low: u32) -> u64 {
+    (tag << TAG) | u64::from(low)
 }
 
 const fn tag_of(word: u64) -> u64 {
@@ -248,7 +248,8 @@ const fn tag_of(word: u64) -> u64 {
 }
 
 const fn low_of(word: u64) -> u32 {
-    (word & u32::MAX as u64) as u32
+    let [a, b, c, d, ..] = word.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
 }
 
 const fn abandoned(word: u64) -> bool {
@@ -284,10 +285,18 @@ struct TaskRow {
 
 /// The table. See the module's doc.
 pub struct ClaimTable<A: Allocator> {
-    slots: Vec<Slot, A>,
-    tasks: Vec<TaskRow, A>,
+    alloc: Erased<A>,
+    slots: Vec<Slot>,
+    tasks: Vec<TaskRow>,
     mask: u32,
     plant: ClaimPlant,
+}
+
+impl<A: Allocator> Drop for ClaimTable<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.slots, Vec::new()).drop_with(self.alloc.handle());
+        replace_linear(&mut self.tasks, Vec::new()).drop_with(self.alloc.handle());
+    }
 }
 
 impl<A: Allocator> ClaimTable<A> {
@@ -315,21 +324,26 @@ impl<A: Allocator> ClaimTable<A> {
     {
         let refused = ClaimError::Memory { slots, tasks };
         let capacity = slots.max(1).checked_next_power_of_two().ok_or(refused)?;
-        let mut slot_rows = Vec::try_with_capacity_in(capacity as usize, alloc.clone()).map_err(|_| refused)?;
-        for _ in 0..capacity {
-            let slot = Slot {
-                key: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
-                state: AtomicU64::new(state(EMPTY, 0)),
-                waiters: AtomicU64::new(NO_WAITER),
-                orphans: AtomicU64::new(NO_WAITER),
-            };
-            slot_rows.try_push(slot).map_err(|_| refused)?;
+        let mut table = Self {
+            alloc: Erased::new(alloc), slots: Vec::new(), tasks: Vec::new(), mask: capacity - 1, plant,
+        };
+        with alloc = table.alloc.handle() {
+            table.slots.try_reserve_exact(usize::try_from(capacity).map_err(|_| refused)?).map_err(|_| refused)?;
+            table.tasks.try_reserve_exact(usize::try_from(tasks).map_err(|_| refused)?).map_err(|_| refused)?;
+            for _ in 0..capacity {
+                let slot = Slot {
+                    key: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+                    state: AtomicU64::new(state(EMPTY, 0)),
+                    waiters: AtomicU64::new(NO_WAITER),
+                    orphans: AtomicU64::new(NO_WAITER),
+                };
+                table.slots.push(slot);
+            }
+            for _ in 0..tasks {
+                table.tasks.push(TaskRow { waiting_on: AtomicU64::new(0), next: AtomicU64::new(0) });
+            }
         }
-        let mut task_rows = Vec::try_with_capacity_in(tasks as usize, alloc).map_err(|_| refused)?;
-        for _ in 0..tasks {
-            task_rows.try_push(TaskRow { waiting_on: AtomicU64::new(0), next: AtomicU64::new(0) }).map_err(|_| refused)?;
-        }
-        Ok(ClaimTable { slots: slot_rows, tasks: task_rows, mask: capacity - 1, plant })
+        Ok(table)
     }
 
     /// The number of slots.
@@ -338,11 +352,13 @@ impl<A: Allocator> ClaimTable<A> {
     }
 
     fn task(&self, task: TaskId) -> Result<&TaskRow, ClaimError> {
-        self.tasks.get(task.0 as usize).ok_or(ClaimError::NoSuchTask { task, tasks: u32::try_from(self.tasks.len()).unwrap_or(u32::MAX) })
+        let missing = ClaimError::NoSuchTask { task, tasks: u32::try_from(self.tasks.len()).unwrap_or(u32::MAX) };
+        self.tasks.get(usize::try_from(task.0).map_err(|_| missing)?).ok_or(missing)
     }
 
     fn slot(&self, at: At) -> Result<&Slot, ClaimError> {
-        self.slots.get(at.0 as usize).ok_or(ClaimError::NoSuchSlot { at, capacity: self.capacity() })
+        let missing = ClaimError::NoSuchSlot { at, capacity: self.capacity() };
+        self.slots.get(usize::try_from(at.0).map_err(|_| missing)?).ok_or(missing)
     }
 
     fn holds(slot: &Slot, key: Key) -> bool {
@@ -409,7 +425,7 @@ impl<A: Allocator> ClaimTable<A> {
     fn closes(&self, at: At, me: TaskId) -> bool {
         let mut cur = at;
         for _ in 0..self.tasks.len() {
-            let Some(slot) = self.slots.get(cur.0 as usize) else { return false };
+            let Ok(slot) = self.slot(cur) else { return false };
             let word = slot.state.load(SeqCst);
             if tag_of(word) != CLAIMED {
                 return false;
@@ -418,7 +434,7 @@ impl<A: Allocator> ClaimTable<A> {
             if owner == me {
                 return true;
             }
-            let Some(row) = self.tasks.get(owner.0 as usize) else { return false };
+            let Ok(row) = self.task(owner) else { return false };
             let edge = row.waiting_on.load(SeqCst);
             if edge == 0 {
                 return false;
@@ -520,14 +536,14 @@ impl<A: Allocator> Rest<'_, A> {
         loop {
             if is_waiter(self.next) {
                 let task = TaskId(low_of(self.next - 1));
-                let row = self.table.tasks.get(task.0 as usize)?;
+                let Ok(row) = self.table.task(task) else { return None };
                 self.next = row.next.load(SeqCst);
                 row.waiting_on.store(0, SeqCst);
                 return Some(task);
             }
             let from = self.scan?;
             let found = (from..self.table.capacity()).find_map(|i| {
-                let slot = self.table.slots.get(i as usize)?;
+                let Ok(slot) = self.table.slot(At(i)) else { return None };
                 let head = slot.orphans.swap(NO_WAITER, SeqCst);
                 is_waiter(head).then_some((i, slot, head))
             });
@@ -574,12 +590,14 @@ impl<A: Allocator> Iterator for Chain<'_, A> {
             return None;
         }
         self.left -= 1;
-        let word = self.table.slots.get(at.0 as usize)?.state.load(SeqCst);
+        let Ok(slot) = self.table.slot(at) else { return None };
+        let word = slot.state.load(SeqCst);
         if tag_of(word) != CLAIMED {
             return None;
         }
         let owner = TaskId(low_of(word));
-        let edge = self.table.tasks.get(owner.0 as usize)?.waiting_on.load(SeqCst);
+        let Ok(task) = self.table.task(owner) else { return None };
+        let edge = task.waiting_on.load(SeqCst);
         if edge != 0 {
             self.cur = Some(At(low_of(edge - 1)));
         }

@@ -296,26 +296,31 @@ impl Opt {
 
     /// The system's name for it.
     pub const fn name(self) -> &'static str {
+        self.name_and_bit().0
+    }
+
+    /// One bit per entry in ALL, in the same order.
+    const fn name_and_bit(self) -> (&'static str, u32) {
         match self {
-            Opt::NoDelay => "TCP_NODELAY",
-            Opt::RecvBuffer => "SO_RCVBUF",
-            Opt::SendBuffer => "SO_SNDBUF",
-            Opt::KeepAlive => "SO_KEEPALIVE",
-            Opt::Linger => "SO_LINGER",
-            Opt::ReuseAddress => "SO_REUSEADDR",
-            Opt::ReusePort => "SO_REUSEPORT",
-            Opt::NotSentLowWater => "TCP_NOTSENT_LOWAT",
-            Opt::QuickAck => "TCP_QUICKACK",
-            Opt::FastOpenConnect => "TCP_FASTOPEN_CONNECT",
-            Opt::FastOpenListen => "TCP_FASTOPEN",
-            Opt::Congestion => "TCP_CONGESTION",
-            Opt::Dscp => "IP_TOS/IPV6_TCLASS",
-            Opt::TcpEcn => "TCP_ENABLE_ECN",
-            Opt::PathMtu => "IP_MTU_DISCOVER/IP_DONTFRAG",
-            Opt::Broadcast => "SO_BROADCAST",
-            Opt::MulticastTtl => "IP_MULTICAST_TTL",
-            Opt::MulticastLoop => "IP_MULTICAST_LOOP",
-            Opt::MulticastJoin => "IP_ADD_MEMBERSHIP",
+            Opt::NoDelay => ("TCP_NODELAY", 1 << 0),
+            Opt::RecvBuffer => ("SO_RCVBUF", 1 << 1),
+            Opt::SendBuffer => ("SO_SNDBUF", 1 << 2),
+            Opt::KeepAlive => ("SO_KEEPALIVE", 1 << 3),
+            Opt::Linger => ("SO_LINGER", 1 << 4),
+            Opt::ReuseAddress => ("SO_REUSEADDR", 1 << 5),
+            Opt::ReusePort => ("SO_REUSEPORT", 1 << 6),
+            Opt::NotSentLowWater => ("TCP_NOTSENT_LOWAT", 1 << 7),
+            Opt::QuickAck => ("TCP_QUICKACK", 1 << 8),
+            Opt::FastOpenConnect => ("TCP_FASTOPEN_CONNECT", 1 << 9),
+            Opt::FastOpenListen => ("TCP_FASTOPEN", 1 << 10),
+            Opt::Congestion => ("TCP_CONGESTION", 1 << 11),
+            Opt::Dscp => ("IP_TOS/IPV6_TCLASS", 1 << 12),
+            Opt::TcpEcn => ("TCP_ENABLE_ECN", 1 << 13),
+            Opt::PathMtu => ("IP_MTU_DISCOVER/IP_DONTFRAG", 1 << 14),
+            Opt::Broadcast => ("SO_BROADCAST", 1 << 15),
+            Opt::MulticastTtl => ("IP_MULTICAST_TTL", 1 << 16),
+            Opt::MulticastLoop => ("IP_MULTICAST_LOOP", 1 << 17),
+            Opt::MulticastJoin => ("IP_ADD_MEMBERSHIP", 1 << 18),
         }
     }
 
@@ -331,7 +336,7 @@ impl Opt {
     }
 
     const fn bit(self) -> u32 {
-        1 << (self as u32)
+        self.name_and_bit().1
     }
 }
 
@@ -655,7 +660,7 @@ fn judge(
 }
 
 /// The most a byte count may be: the system takes an `int`.
-const INT_MOST: u32 = i32::MAX as u32;
+const INT_MOST: u32 = u32::from_ne_bytes(i32::MAX.to_ne_bytes());
 
 fn bytes_form(ask: &Ask<Bytes>) -> Option<Why> {
     match ask.value() {
@@ -988,7 +993,7 @@ pub(crate) mod native {
             assert!(size_of::<net::linger>() == size_of::<[c_int; 2]>());
             assert!(align_of::<net::linger>() == align_of::<[c_int; 2]>());
         }
-        let mut pair = [0 as c_int; 2];
+        let mut pair: [c_int; 2] = [0; 2];
         get_bytes(fd, knob, crate::pod::bytes_of_mut(&mut pair))?;
         Ok(net::linger { l_onoff: pair[0], l_linger: pair[1] })
     }

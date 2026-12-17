@@ -63,8 +63,8 @@ impl Builder {
     fn from_env() -> Result<Self, String> {
         let max_preemptions = match var::<String>("CHECK_MAX_PREEMPTIONS")?.as_deref() {
             Some("none") => None,
-            Some(value) => Some(value.parse().map_err(|_| {
-                format!("blaze-check: invalid CHECK_MAX_PREEMPTIONS={value}")
+            Some(value) => Some(value.parse().map_err(|error| {
+                format!("blaze-check: invalid CHECK_MAX_PREEMPTIONS={value}: {error}")
             })?),
             None => Some(3),
         };
@@ -190,10 +190,13 @@ pub fn model<F: Fn() + 'static>(f: F) {
     Builder::new().check(f);
 }
 
-fn var<T: FromStr>(name: &str) -> Result<Option<T>, String> {
+fn var<T: FromStr>(name: &str) -> Result<Option<T>, String>
+where
+    T::Err: core::fmt::Display,
+{
     match env::var(name) {
-        Ok(value) => value.trim().parse().map(Some).map_err(|_| {
-            format!("blaze-check: `{name}={value}` is not a value {name} takes")
+        Ok(value) => value.trim().parse::<T>().map(Some).map_err(|error| {
+            format!("blaze-check: `{name}={value}` is not a value {name} takes: {error}")
         }),
         Err(env::VarError::NotPresent) => Ok(None),
         Err(env::VarError::NotUnicode(_)) => Err(format!("blaze-check: `{name}` is not UTF-8")),

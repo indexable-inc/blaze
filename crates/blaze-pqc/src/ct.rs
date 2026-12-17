@@ -354,27 +354,57 @@ pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> Choice {
     Choice::from_u8_nz(diff).not()
 }
 
-macro_rules! zeroize_slice {
-    ($vis:vis fn $name:ident($word:ty)) => {
-        /// Overwrite every element with zero, barrier the buffer, and fence the wipe.
-        #[inline]
-        $vis fn $name(buf: &mut [$word]) {
-            for slot in buf.iter_mut() {
-                *slot = 0;
-            }
-            let _ = black_box(&*buf);
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-        }
-    };
+#[inline]
+fn zeroize_slice<T: Copy + From<u8>>(buf: &mut [T]) {
+    let zero = T::from(0u8);
+    for slot in buf.iter_mut() {
+        *slot = zero;
+    }
+    let _ = black_box(&*buf);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-zeroize_slice!(pub fn zeroize_bytes(u8));
-zeroize_slice!(pub fn zeroize_u16(u16));
-zeroize_slice!(pub fn zeroize_u32(u32));
-zeroize_slice!(pub fn zeroize_u64(u64));
-zeroize_slice!(pub(crate) fn zeroize_u128(u128));
-zeroize_slice!(pub(crate) fn zeroize_i16(i16));
-zeroize_slice!(pub(crate) fn zeroize_i32(i32));
+/// Overwrite every element with zero, barrier the buffer, and fence the wipe.
+#[inline]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    zeroize_slice(buf);
+}
+
+/// Overwrite every element with zero, barrier the buffer, and fence the wipe.
+#[inline]
+pub fn zeroize_u16(buf: &mut [u16]) {
+    zeroize_slice(buf);
+}
+
+/// Overwrite every element with zero, barrier the buffer, and fence the wipe.
+#[inline]
+pub fn zeroize_u32(buf: &mut [u32]) {
+    zeroize_slice(buf);
+}
+
+/// Overwrite every element with zero, barrier the buffer, and fence the wipe.
+#[inline]
+pub fn zeroize_u64(buf: &mut [u64]) {
+    zeroize_slice(buf);
+}
+
+/// Overwrite every element with zero, barrier the buffer, and fence the wipe.
+#[inline]
+pub(crate) fn zeroize_u128(buf: &mut [u128]) {
+    zeroize_slice(buf);
+}
+
+/// Overwrite every element with zero, barrier the buffer, and fence the wipe.
+#[inline]
+pub(crate) fn zeroize_i16(buf: &mut [i16]) {
+    zeroize_slice(buf);
+}
+
+/// Overwrite every element with zero, barrier the buffer, and fence the wipe.
+#[inline]
+pub(crate) fn zeroize_i32(buf: &mut [i32]) {
+    zeroize_slice(buf);
+}
 
 #[cfg(test)]
 mod tests {

@@ -390,7 +390,7 @@ pub(crate) fn read_at_uninit(file: &File, into: &mut [MaybeUninit<u8>], at: u64)
     if into.is_empty() {
         return Ok(0);
     }
-    let count = into.len().min(i32::MAX as usize);
+    let count = into.len().min(usize::try_from(i32::MAX).unwrap_or(usize::MAX));
     off_t::try_from(at)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset exceeds off_t"))?;
     let mut interrupted = 0;
@@ -487,30 +487,19 @@ pub(crate) fn read_confined_into_vec<A: Allocator>(
         return Ok(LentRead::Read { len: 0 });
     }
     if into.try_reserve(len).is_err() {
-        return Ok(LentRead::NoRoom { len: u64::try_from(len).unwrap_or(u64::MAX) });
+        return Ok(LentRead::NoRoom { len: crate::wide_len(len) });
     }
     let start = into.len();
     let Some(spare) = into.spare_capacity_mut().get_mut(..len) else {
-        return Ok(LentRead::NoRoom { len: u64::try_from(len).unwrap_or(u64::MAX) });
+        return Ok(LentRead::NoRoom { len: crate::wide_len(len) });
     };
-    let mut filled = 0usize;
-    while filled < len {
-        let Some(dst) = spare.get_mut(filled..) else { break };
-        let Some(pos) = at.checked_add(u64::try_from(filled).unwrap_or(u64::MAX)) else {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "read offset overflow"));
-        };
-        let n = read_at_uninit(&file, dst, pos)?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-    }
+    let filled = super::read_spare_at(&file, spare, at)?;
     // SAFETY: each read initialized its returned prefix of the remaining reserved bytes.
     #[expect(unsafe_code, reason = "pread initialized exactly `filled` bytes at `start..start + filled` within reserved capacity")]
     unsafe {
         into.set_len(start + filled);
     }
-    Ok(LentRead::Read { len: u64::try_from(filled).unwrap_or(u64::MAX) })
+    Ok(LentRead::Read { len: crate::wide_len(filled) })
 }
 
 /// Opens directory `rel` strictly beneath `root_dir` without following any symbolic link in any
@@ -594,9 +583,8 @@ fn for_each_entry(
             let (nul, payload) = name.split_last_mut().ok_or_else(|| io::Error::other("missing NUL slot"))?;
             payload.copy_from_slice(bytes);
             *nul = 0;
-            let cname = core::ffi::CStr::from_bytes_with_nul(name).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "directory entry name contains NUL")
-            })?;
+            let cname = core::ffi::CStr::from_bytes_with_nul(name)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
             visit(borrowed, cname)?;
         }
         if !any {

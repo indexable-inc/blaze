@@ -13,9 +13,11 @@
 use core::alloc::Allocator;
 use core::ops::Range;
 use blaze_own::spin::{SpinMutex, SpinMutexOpts, Yield};
+use blaze_own::{Alloc, DropWith, cap::Vec as CapVec, replace_linear};
 use blaze_rng::SplitMix64;
 
 use crate::Root;
+use crate::board::{at, u64_of};
 
 /// One choice a case made, in canonical form.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -42,12 +44,8 @@ impl Span {
     #[blaze::nopanic]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    #[expect(
-        blaze::as_cast,
-        reason = "a span's ends are `u32` counts of choices, and a `usize` holds every `u32` on every target blaze builds for"
-    )]
     pub fn range(&self) -> Range<usize> {
-        self.start as usize..self.end as usize
+        at(self.start)..at(self.end)
     }
 }
 
@@ -162,6 +160,11 @@ impl<A: Allocator> RecordIn<A> {
         }
     }
 
+    pub(crate) fn values_cap(&self, out: &mut CapVec<u64>) using alloc: Alloc<'_> {
+        out.clear();
+        out.extend_from_iter(self.significant_choices().iter().map(|choice| choice.value));
+    }
+
     /// [`values_in`](RecordIn::values_in) into std's `Vec`: the old form, kept while its one
     /// caller outside the crate (blaze-std simtest/drawn.rs) moves to `values_in`.
     #[blaze::pure]
@@ -257,17 +260,17 @@ const MOST_STOP_ONE_IN: u64 = 16;
 /// The tape's state behind its lock, in the test root.
 struct State {
     /// The prefix values not yet handed out, in reverse: the next is the last, popped as drawn.
-    prefix: blaze_own::Vec<u64, Root>,
+    prefix: CapVec<u64>,
     tail: Tail,
     most_choices: u32,
-    choices: blaze_own::Vec<Choice, Root>,
-    spans: blaze_own::Vec<Span, Root>,
+    choices: CapVec<Choice>,
+    spans: CapVec<Span>,
     /// A reset can reuse the index of a span whose body is still running.
     span_epoch: u64,
     /// Indices into `spans` of the spans still open, innermost last.
-    open: blaze_own::Vec<usize, Root>,
-    notes: blaze_own::Vec<Note, Root>,
-    reached: blaze_own::Vec<&'static str, Root>,
+    open: CapVec<usize>,
+    notes: CapVec<Note>,
+    reached: CapVec<&'static str>,
     discarded: bool,
     overran: bool,
     clamped: u32,
@@ -275,6 +278,18 @@ struct State {
     /// drawn while a list is open, and the values a replayed element draws past the prefix.
     #[cfg(feature = "edge-first")]
     shaping: crate::shape::Shaping,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        let alloc = crate::root_alloc();
+        replace_linear(&mut self.prefix, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.choices, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.spans, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.open, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.notes, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.reached, CapVec::new()).drop_with(alloc);
+    }
 }
 
 impl State {
@@ -288,9 +303,11 @@ impl State {
         // Only equality across a live span matters, never the ordering of epochs.
         self.span_epoch = self.span_epoch.wrapping_add(1);
         self.prefix.clear();
-        self.prefix.reserve(prefix.len().min(4096));
-        for &value in prefix.iter().rev() {
-            self.prefix.push(value);
+        with alloc = crate::root_alloc() {
+            self.prefix.reserve(prefix.len().min(4096));
+            for &value in prefix.iter().rev() {
+                self.prefix.push(value);
+            }
         }
         self.tail = tail;
         self.choices.clear();
@@ -338,12 +355,8 @@ fn count(len: usize) -> u32 {
 #[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
-#[expect(
-    blaze::as_cast,
-    reason = "a count of elements, `usize` to `u64`, widens on every target blaze builds"
-)]
 pub(crate) fn list_stop_one_in(min: usize, max: usize) -> u64 {
-    ((max.saturating_sub(min) / 2 + 1) as u64).clamp(2, MOST_STOP_ONE_IN)
+    u64_of(max.saturating_sub(min) / 2 + 1).clamp(2, MOST_STOP_ONE_IN)
 }
 
 /// The lock a tape's handles share. It is only ever tried: a second draw while one is under way
@@ -386,38 +399,30 @@ impl core::fmt::Debug for Tape {
 }
 
 /// `SplitMix64::unit_f64`'s scale: the high `UNIT_BITS` bits of a draw over `2^UNIT_BITS`.
-#[expect(
-    blaze::as_cast,
-    reason = "the cast is the operation: an integer below 2^53, and 2^53 itself, made into the `f64` of the same value, which is exact"
-)]
 fn unit(bits: u64) -> f64 {
-    bits as f64 * (1.0 / (1u64 << UNIT_BITS) as f64)
+    // Reassemble the 53-bit draw from two exactly representable integers.
+    let [a, b, c, d, e, f, g, h] = bits.to_le_bytes();
+    let lo = f64::from(u32::from_le_bytes([a, b, c, d]));
+    let hi = f64::from(u32::from_le_bytes([e, f, g, h]));
+    (hi * 4_294_967_296.0 + lo) * (1.0 / 9_007_199_254_740_992.0)
 }
 
 impl Tape {
     /// The most choices a case draws by default.
     pub const MOST_CHOICES: u32 = 1 << 20;
 
-    #[expect(
-        clippy::disallowed_types,
-        reason = "blaze-sim sits below blaze-core and cannot name blaze_core::lock; the lock is only ever tried, never waited for"
-    )]
-    #[expect(
-        blaze::std_use,
-        reason = "bstd's named `Lock` is not in this tree and blaze-sim sits below blaze-core; the lock is only ever tried, never waited for, so it neither blocks nor needs a deadline"
-    )]
     fn make(prefix: &[u64], tail: Tail, most_choices: u32, recording: Recording) -> Tape {
         let root = Root::default();
         let mut state = State {
-            prefix: blaze_own::Vec::new_in(root),
+            prefix: CapVec::new(),
             tail: Tail::Calm,
             most_choices,
-            choices: blaze_own::Vec::new_in(root),
-            spans: blaze_own::Vec::new_in(root),
+            choices: CapVec::new(),
+            spans: CapVec::new(),
             span_epoch: 0,
-            open: blaze_own::Vec::new_in(root),
-            notes: blaze_own::Vec::new_in(root),
-            reached: blaze_own::Vec::new_in(root),
+            open: CapVec::new(),
+            notes: CapVec::new(),
+            reached: CapVec::new(),
             discarded: false,
             overran: false,
             clamped: 0,
@@ -559,7 +564,9 @@ impl Tape {
                 },
             };
             if recording == Recording::Kept {
-                state.choices.push(Choice { value, most, label });
+                with alloc = crate::root_alloc() {
+                    state.choices.push(Choice { value, most, label });
+                }
             }
             #[cfg(feature = "edge-first")]
             state.shaping.drew(Choice { value, most, label });
@@ -581,7 +588,7 @@ impl Tape {
     pub fn finish<A: Allocator>(&self, into: &mut RecordIn<A>) {
         self.with(FINISH, |state| {
             let end = state.drawn();
-            for &open in &state.open {
+            for &open in state.open.iter() {
                 if let Some(span) = state.spans.get_mut(open) {
                     span.end = end;
                 }
@@ -610,14 +617,11 @@ impl Tape {
     }
 
     /// The high half of a draw: `SplitMix64::next_u32`.
-    #[expect(
-        blaze::discarded_error,
-        reason = "the high half of a `u64` always fits a `u32`: there is no error to drop"
-    )]
     pub fn next_u32(&self, label: &'static str) -> u32 {
         let high = self.draw(label, u64::from(u32::MAX), |r| r >> u32::BITS);
-        // The draw's bound is `u32::MAX`, so it always fits and nothing is clamped.
-        u32::try_from(high).unwrap_or(u32::MAX)
+        // The draw's bound is `u32::MAX`, so the upper four bytes are zero.
+        let [a, b, c, d, ..] = high.to_le_bytes();
+        u32::from_le_bytes([a, b, c, d])
     }
 
     /// Below `n`, 0 when `n` is 0 (which still draws, as `SplitMix64::below` does); calm is 0.
@@ -626,12 +630,8 @@ impl Tape {
     }
 
     /// `below` for an index into something `len` long; calm is 0.
-    #[expect(
-        blaze::as_cast,
-        reason = "a length widened from `usize` to `u64` for the draw, and the draw, below that length, back to `usize`, where it fits"
-    )]
     pub fn index(&self, len: usize, label: &'static str) -> usize {
-        usize::try_from(self.below(len as u64, label)).unwrap_or(len.saturating_sub(1))
+        usize::try_from(self.below(u64_of(len), label)).unwrap_or(len.saturating_sub(1))
     }
 
     /// In `start..end`, or `start` when the range is empty; calm is `start`.
@@ -708,16 +708,12 @@ impl Tape {
 
     /// `items` in an order of the tape's (Fisher-Yates, from the back). Each choice is how far
     /// the element at `at` moves, so calm leaves the order alone.
-    #[expect(
-        blaze::as_cast,
-        reason = "an index widened from `usize` to `u64` for the draw, and the draw, at most that index, back to `usize`, where it fits"
-    )]
     pub fn shuffle<T>(&self, items: &mut [T], label: &'static str) {
         #[cfg(test)]
         {
             if self.plant == Plant::ShuffleFromFront {
                 for at in 1..items.len() {
-                    let reach = at as u64;
+                    let reach = u64_of(at);
                     let moved = self.draw(label, reach, |r| reach - r % (reach + 1));
                     let moved = usize::try_from(moved).unwrap_or(at);
                     items.swap(at, at - moved);
@@ -726,7 +722,7 @@ impl Tape {
             }
         }
         for at in (1..items.len()).rev() {
-            let reach = at as u64;
+            let reach = u64_of(at);
             let moved = self.draw(label, reach, |r| reach - r % (reach + 1));
             let moved = usize::try_from(moved).unwrap_or(at);
             let other = at - moved;
@@ -752,8 +748,10 @@ impl Tape {
             let start = state.drawn();
             let index = state.spans.len();
             let depth = state.open.len();
-            state.open.push(index);
-            state.spans.push(Span { label, start, end: start });
+            with alloc = crate::root_alloc() {
+                state.open.push(index);
+                state.spans.push(Span { label, start, end: start });
+            }
             (state.span_epoch, depth, index)
         });
         let result = body(self);
@@ -886,7 +884,7 @@ impl Tape {
         let bits = self.below(u64::from(length) + 1, label);
         // 2^bits offsets; `bits` is at most 128, and 2^128 is `None` (any `u128`). A `bits` past
         // a `u32` cannot be drawn: it too is "past the line", `None`.
-        let offsets = u32::try_from(bits).ok().and_then(|bits| 1u128.checked_shl(bits));
+        let offsets = 1u128.checked_shl(u32::try_from(bits).unwrap_or(u128::BITS));
         let offset = self.below_wide(offsets, label).min(width);
         if kind == SMALL_FROM_END { hi - offset } else { lo + offset }
     }
@@ -927,7 +925,9 @@ impl Tape {
         }
         self.with(NOTE, |state| {
             let at = state.drawn();
-            state.notes.push(Note { at, text: rendered });
+            with alloc = crate::root_alloc() {
+                state.notes.push(Note { at, text: rendered });
+            }
         });
     }
 
@@ -937,8 +937,10 @@ impl Tape {
             return;
         }
         self.with(what, |state| {
-            if state.reached.scan_for(&what).is_none() {
-                state.reached.push(what);
+            if !state.reached.contains(&what) {
+                with alloc = crate::root_alloc() {
+                    state.reached.push(what);
+                }
             }
         });
     }
@@ -1098,7 +1100,7 @@ macro_rules! unsigned {
             const SIGNED: bool = false;
 
             fn to_ordered(self) -> u128 {
-                self as u128
+                u128::try_from(self).unwrap_or(u128::MAX)
             }
 
             fn from_ordered(ordered: u128) -> $t {
@@ -1122,7 +1124,7 @@ macro_rules! signed {
             const SIGNED: bool = true;
 
             fn to_ordered(self) -> u128 {
-                u128::from_ne_bytes((self as i128).to_ne_bytes()) ^ SIGN
+                u128::from_ne_bytes(i128::try_from(self).unwrap_or(i128::MAX).to_ne_bytes()) ^ SIGN
             }
 
             fn from_ordered(ordered: u128) -> $t {

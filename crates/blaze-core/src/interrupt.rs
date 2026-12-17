@@ -51,6 +51,10 @@ pub const MAX_CHILD_PGIDS: usize = 256;
 /// (`\x1b]9;4;0\x07`), shows cursor (`\x1b[?25h`), and moves to a fresh line (`\r\n`).
 pub const EMERGENCY_TTY_RESTORE: &[u8] = b"\x1b[?1049l\x1b[r\x1b]9;4;0\x07\x1b[?25h\r\n";
 
+// Bit zero of the mode word, disjoint from TERMINATE and WINCH.
+const COMMAND_MODE: u8 = 0;
+const FOREGROUND_MODE: u8 = 1;
+
 /// Signal handling mode for the active [`CommandInterrupt`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -58,18 +62,18 @@ pub enum SignalMode {
     /// Normal command execution (`check`, `build`, `test`, `warm-toolchain`, `gc`, `store`,
     /// `ci`, `prof`, `codemod`, and `run` before its interactive child starts):
     /// 1st `SIGINT` cancels immediately + signals children; 2nd `SIGINT` force-aborts.
-    Command = 0,
+    Command = COMMAND_MODE,
     /// `blaze run` while its interactive foreground child (`own_group: false`) is executing
     /// (D103): `SIGINT` and `SIGQUIT` belong to the foreground child; `SIGTERM` to the parent
     /// wakes the run loop so [`crate::run_signals::Relay`] forwards `SIGTERM` with bounded grace.
-    ForegroundChild = 1,
+    ForegroundChild = FOREGROUND_MODE,
 }
 
 #[cfg(unix)]
 impl SignalMode {
     const fn from_u8(raw: u8) -> SignalMode {
-        match raw & 1 {
-            1 => SignalMode::ForegroundChild,
+        match raw & FOREGROUND_MODE {
+            FOREGROUND_MODE => SignalMode::ForegroundChild,
             _ => SignalMode::Command,
         }
     }
@@ -249,7 +253,7 @@ impl InterruptGlobal {
             #[cfg(not(unix))]
             held: AtomicBool::new(false),
             installed: AtomicBool::new(false),
-            mode: AtomicU8::new(SignalMode::Command as u8),
+            mode: AtomicU8::new(COMMAND_MODE),
             sigint_count: AtomicU32::new(0),
             stderr_tty_restore: AtomicBool::new(false),
             #[cfg(unix)]
@@ -270,7 +274,7 @@ impl InterruptGlobal {
     }
 
     fn reset_state(&self, tty_restore: bool) {
-        self.mode.store(SignalMode::Command as u8, Ordering::SeqCst);
+        self.mode.store(COMMAND_MODE, Ordering::SeqCst);
         self.sigint_count.store(0, Ordering::Release);
         self.stderr_tty_restore.store(tty_restore, Ordering::Release);
         self.requests.clear();
@@ -620,13 +624,13 @@ mod native {
 
     use blaze_sys::{
         Errno, Fd,
-        posix::{signal as sig, types::sighandler_t},
+        posix::signal as sig,
     };
 
     use super::{
-        CancelToken, CommandInterruptOpts, EMERGENCY_TTY_RESTORE, INTERRUPT, SignalMode,
+        CancelToken, CommandInterruptOpts, COMMAND_MODE, EMERGENCY_TTY_RESTORE, FOREGROUND_MODE, INTERRUPT, SignalMode,
     };
-    use crate::run_signals::{self, By, Held, ParentSignals, Requests, SignalError, put_back};
+    use crate::run_signals::{self, By, Held, ParentSignals, Requests, SignalError, catch, put_back};
 
     type Action = sig::sigaction;
 
@@ -645,34 +649,19 @@ mod native {
         }
     }
 
-    fn sigaction(signal: c_int, new: Option<&Action>) -> Result<Action, SignalError> {
-        match new {
-            None => sig::get_action(signal),
-            // SAFETY: installs our static async-signal-safe handler, SIG_IGN, SIG_DFL, or the
-            // original action read for this signal.
-            Some(action) => unsafe { sig::set_action(signal, action) },
+    /// Re-enter the kernel's default fatal disposition. On failure never raise into
+    /// our own handler again or resume a faulting instruction.
+    pub(super) fn reraise_default(signal: c_int) -> ! {
+        let mut set = sig::SIGSET_EMPTY;
+        if sig::reset_default(signal).is_ok()
+            && sig::add_to_set(&mut set, signal).is_ok()
+            && sig::set_mask(sig::SIG_UNBLOCK, &set).is_ok()
+        {
+            // Even a successful raise may return if another thread changed
+            // the disposition in the meantime. Any return is fatal.
+            let _raised = sig::raise_signal(signal);
         }
-        .map_err(|error| SignalError::Sigaction { signal, os: i32::from(error.raw()) })
-    }
-
-    fn disposition(handler: sighandler_t) -> Action {
-        let mut action = Action::DEFAULT;
-        action.sa_sigaction = handler;
-        action.sa_flags = sig::SA_RESTART;
-        action
-    }
-
-    fn catch(
-        signal: c_int,
-        handler: extern "C" fn(c_int),
-        keep_ignored: bool,
-    ) -> Result<Option<Action>, SignalError> {
-        let before = sigaction(signal, None)?;
-        if keep_ignored && before.sa_sigaction == sig::SIG_IGN {
-            return Ok(None);
-        }
-        let caught = disposition(handler as sighandler_t);
-        sigaction(signal, Some(&caught)).map(Some)
+        sig::exit_now(signal.saturating_add(128))
     }
 
     /// Async-signal-safe write of all `bytes` to `fd`, retrying interruptions and short writes.
@@ -772,15 +761,7 @@ mod native {
                                 write_all_async_safe(Fd::new(2), EMERGENCY_TTY_RESTORE);
                             }
                             INTERRUPT.signal_all_children(sig::SIGKILL);
-                            let default_action = Action::DEFAULT;
-                            // SAFETY: restoring SIG_DFL is always valid for SIGINT.
-                            let _ = unsafe { sig::set_action(sig::SIGINT, &default_action) };
-                            let mut set = sig::SIGSET_EMPTY;
-                            if sig::add_to_set(&mut set, sig::SIGINT).is_ok() {
-                                let _ = sig::set_mask(sig::SIG_UNBLOCK, &set);
-                            }
-                            let _ = sig::raise_signal(sig::SIGINT);
-                            sig::exit_now(130);
+                            reraise_default(sig::SIGINT);
                         }
                     }
                 }
@@ -913,7 +894,7 @@ mod native {
             }
             // Unpublish before waiting for outstanding users of either end.
             INTERRUPT.installed.store(false, Ordering::SeqCst);
-            INTERRUPT.mode.store(SignalMode::Command as u8, Ordering::SeqCst);
+            INTERRUPT.mode.store(COMMAND_MODE, Ordering::SeqCst);
             INTERRUPT.wake_write_fd.store(-1, Ordering::SeqCst);
             INTERRUPT.wake_read_fd.store(-1, Ordering::SeqCst);
             // Signal handlers never wait. A same-thread handler runs to
@@ -963,8 +944,8 @@ mod native {
         pub fn enter() -> Result<ForegroundGuard, SignalError> {
             if INTERRUPT.installed.load(Ordering::SeqCst) {
                 let prev = INTERRUPT.mode.compare_exchange(
-                    SignalMode::Command as u8,
-                    SignalMode::ForegroundChild as u8,
+                    COMMAND_MODE,
+                    FOREGROUND_MODE,
                     Ordering::SeqCst,
                     Ordering::SeqCst,
                 );
@@ -976,7 +957,7 @@ mod native {
                 let saved_quit = match catch(sig::SIGQUIT, on_signal, true) {
                     Ok(saved) => saved,
                     Err(err) => {
-                        INTERRUPT.mode.store(SignalMode::Command as u8, Ordering::SeqCst);
+                        INTERRUPT.mode.store(COMMAND_MODE, Ordering::SeqCst);
                         return Err(err);
                     }
                 };
@@ -986,7 +967,7 @@ mod native {
                         if let Some(old) = saved_quit {
                             put_back(sig::SIGQUIT, &old);
                         }
-                        INTERRUPT.mode.store(SignalMode::Command as u8, Ordering::SeqCst);
+                        INTERRUPT.mode.store(COMMAND_MODE, Ordering::SeqCst);
                         return Err(err);
                     }
                 };
@@ -1034,7 +1015,7 @@ mod native {
                 if let Some(old) = saved_quit.take() {
                     put_back(sig::SIGQUIT, &old);
                 }
-                INTERRUPT.mode.store(SignalMode::Command as u8, Ordering::SeqCst);
+                INTERRUPT.mode.store(COMMAND_MODE, Ordering::SeqCst);
             }
         }
     }
@@ -1057,7 +1038,7 @@ mod fallback {
     use core::sync::atomic::Ordering;
     use core::time::Duration;
 
-    use super::{CancelToken, CommandInterruptOpts, INTERRUPT, SignalMode};
+    use super::{CancelToken, CommandInterruptOpts, COMMAND_MODE, FOREGROUND_MODE, INTERRUPT};
     use crate::run_signals::{ParentSignals, Requests, SignalError};
 
     pub struct CommandInterrupt(());
@@ -1103,7 +1084,7 @@ mod fallback {
 
     impl ForegroundGuard {
         pub fn enter() -> Result<ForegroundGuard, SignalError> {
-            INTERRUPT.mode.store(SignalMode::ForegroundChild as u8, Ordering::SeqCst);
+            INTERRUPT.mode.store(FOREGROUND_MODE, Ordering::SeqCst);
             Ok(ForegroundGuard)
         }
     }
@@ -1116,7 +1097,7 @@ mod fallback {
 
     impl Drop for ForegroundGuard {
         fn drop(&mut self) {
-            INTERRUPT.mode.store(SignalMode::Command as u8, Ordering::SeqCst);
+            INTERRUPT.mode.store(COMMAND_MODE, Ordering::SeqCst);
         }
     }
 }
@@ -1257,14 +1238,14 @@ mod tests {
         state.wake_read_fd.store(read.as_raw_fd(), Ordering::SeqCst);
         state.wake_write_fd.store(write.as_raw_fd(), Ordering::SeqCst);
         assert!(!state.request_foreground(InterruptGlobal::TERMINATE));
-        state.mode.store(SignalMode::ForegroundChild as u8, Ordering::SeqCst);
+        state.mode.store(FOREGROUND_MODE, Ordering::SeqCst);
         assert!(state.request_foreground(InterruptGlobal::TERMINATE));
         state.ring_wake();
         state.drain_wake();
         assert_eq!(retry_intr(|| io::read(reader, &mut [0u8; 1])), Ok(1));
         assert_eq!(state.wake_readers.0.load(Ordering::SeqCst), 0);
         assert_eq!(state.wake_writers.0.load(Ordering::SeqCst), 0);
-        state.mode.store(SignalMode::Command as u8, Ordering::SeqCst);
+        state.mode.store(COMMAND_MODE, Ordering::SeqCst);
         assert!(!state.take_foreground(InterruptGlobal::TERMINATE));
     }
 

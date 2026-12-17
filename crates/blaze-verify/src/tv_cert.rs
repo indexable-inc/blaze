@@ -52,6 +52,15 @@ pub enum TvWidth {
 }
 
 impl TvWidth {
+    const fn wire_tag(self) -> u8 {
+        match self {
+            Self::W8 => 0,
+            Self::W16 => 1,
+            Self::W32 => 2,
+            Self::W64 => 3,
+        }
+    }
+
     #[inline]
     pub const fn lean_ctor(self) -> &'static str {
         match self {
@@ -80,6 +89,21 @@ pub enum TvIntCond {
 }
 
 impl TvIntCond {
+    const fn wire_tag(self) -> u8 {
+        match self {
+            Self::Eq => 0,
+            Self::Ne => 1,
+            Self::Ult => 2,
+            Self::Ule => 3,
+            Self::Ugt => 4,
+            Self::Uge => 5,
+            Self::Slt => 6,
+            Self::Sle => 7,
+            Self::Sgt => 8,
+            Self::Sge => 9,
+        }
+    }
+
     #[inline]
     pub const fn lean_ctor(self) -> &'static str {
         match self {
@@ -142,6 +166,24 @@ pub enum TvBinOp {
 }
 
 impl TvBinOp {
+    const fn wire_tag(self) -> u8 {
+        match self {
+            Self::Add => 0,
+            Self::Sub => 1,
+            Self::Mul => 2,
+            Self::Udiv => 3,
+            Self::Urem => 4,
+            Self::And => 5,
+            Self::Or => 6,
+            Self::Xor => 7,
+            Self::Shl => 8,
+            Self::Lshr => 9,
+            Self::Ashr => 10,
+            Self::AddNuw => 11,
+            Self::SubNuw => 12,
+        }
+    }
+
     #[inline]
     pub const fn lean_ctor(self) -> &'static str {
         match self {
@@ -494,21 +536,21 @@ fn hash_block(h: &mut blaze_blake3::Hasher, block: &TvAirBlock<'_>) -> Result<()
                         h.update(&[1u8, 0u8]);
                     }
                     TvUnOp::Zext(w) => {
-                        h.update(&[2u8, w as u8]);
+                        h.update(&[2u8, w.wire_tag()]);
                     }
                     TvUnOp::Trunc(w) => {
-                        h.update(&[3u8, w as u8]);
+                        h.update(&[3u8, w.wire_tag()]);
                     }
                 }
                 h.update(&arg.0.to_le_bytes());
             }
             TvExprNode::BinOp { op, lhs, rhs } => {
-                h.update(&[4u8, op as u8]);
+                h.update(&[4u8, op.wire_tag()]);
                 h.update(&lhs.0.to_le_bytes());
                 h.update(&rhs.0.to_le_bytes());
             }
             TvExprNode::Cmp { cond, lhs, rhs } => {
-                h.update(&[5u8, cond as u8]);
+                h.update(&[5u8, cond.wire_tag()]);
                 h.update(&lhs.0.to_le_bytes());
                 h.update(&rhs.0.to_le_bytes());
             }
@@ -922,19 +964,19 @@ pub struct AssumeLowerReport {
 }
 
 #[inline]
-const fn sort_fits_u64(sort: IntSort) -> bool {
+fn sort_fits_u64(sort: IntSort) -> bool {
     match sort {
         IntSort::U64 | IntSort::Bool => true,
-        IntSort::Range { min, max } => min >= 0 && max <= u64::MAX as i128,
+        IntSort::Range { min, max } => min >= 0 && max <= i128::from(u64::MAX),
         IntSort::Nat | IntSort::Int | IntSort::I64 => false,
     }
 }
 
 #[inline]
-const fn sort_fits_i64(sort: IntSort) -> bool {
+fn sort_fits_i64(sort: IntSort) -> bool {
     match sort {
         IntSort::I64 | IntSort::Bool => true,
-        IntSort::Range { min, max } => min >= i64::MIN as i128 && max <= i64::MAX as i128,
+        IntSort::Range { min, max } => min >= i128::from(i64::MIN) && max <= i128::from(i64::MAX),
         IntSort::U64 | IntSort::Nat | IntSort::Int => false,
     }
 }
@@ -952,7 +994,7 @@ const fn sort_is_non_negative(sort: IntSort) -> bool {
 /// only when BOTH sorts fit in the same 64-bit domain (`u64` or `i64`); rejects mixed `U64`/`I64`
 /// or unbounded sorts (`Int`/`Nat`) to prevent silent wrap/sign unsoundness.
 #[inline]
-const fn common_cmp_unsigned(a: IntSort, b: IntSort) -> Option<bool> {
+fn common_cmp_unsigned(a: IntSort, b: IntSort) -> Option<bool> {
     if sort_fits_u64(a) && sort_fits_u64(b) {
         Some(true)
     } else if sort_fits_i64(a) && sort_fits_i64(b) {
@@ -963,10 +1005,10 @@ const fn common_cmp_unsigned(a: IntSort, b: IntSort) -> Option<bool> {
 }
 
 #[inline]
-const fn var_const_cmp_unsigned(sort: IntSort, c: i128) -> Option<bool> {
-    if sort_fits_u64(sort) && c >= 0 && c <= u64::MAX as i128 {
+fn var_const_cmp_unsigned(sort: IntSort, c: i128) -> Option<bool> {
+    if sort_fits_u64(sort) && c >= 0 && c <= i128::from(u64::MAX) {
         Some(true)
-    } else if sort_fits_i64(sort) && c >= i64::MIN as i128 && c <= i64::MAX as i128 {
+    } else if sort_fits_i64(sort) && c >= i128::from(i64::MIN) && c <= i128::from(i64::MAX) {
         Some(false)
     } else {
         None

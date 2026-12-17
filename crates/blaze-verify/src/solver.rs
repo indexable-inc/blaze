@@ -18,9 +18,9 @@
 
 #![blaze::sans_io]
 
+use blaze_own::cap::{CompactVec, Vec};
 use blaze_own::planted::{NoPlant, Planted};
-use blaze_own::cap::CompactVec;
-use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, Vec as OwnVec, replace_linear};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, replace_linear};
 
 use crate::hint::{ProofHint, loop_hint, synthesize_proof_hint};
 use crate::ir::{
@@ -29,6 +29,7 @@ use crate::ir::{
 };
 use crate::plant::VerifyPlant;
 use crate::proof_db::SpecDigest;
+use crate::scratch_vec;
 use crate::spec::{SpecDef, SpecEnv, UnfoldFuel, first_opaque, instantiate_spec_definitions};
 use crate::rewrite::{Node, children, lower_ite_and_bool_terms};
 pub use crate::vc::{PruneStats, TheorySlice};
@@ -800,8 +801,8 @@ fn solve_query_planted<'id>(
     terms.collect_pred(ir, goal, 0, steps)?;
 
     // Background edges encode variable sorts, length non-negativity and alias definitions.
-    let mut base_edges: OwnVec<DiffEdge, Alloc<'_>> = OwnVec::new_in(scratch);
-    terms.emit_background_edges(ir, &mut base_edges)?;
+    let mut init_state = BranchState::new(scratch);
+    terms.emit_background_edges(ir, &mut init_state.edges)?;
 
     let mut ctx = SolverCtx {
         ir,
@@ -818,17 +819,15 @@ fn solve_query_planted<'id>(
         pruned_mode,
     };
 
-    let init_state = BranchState::from_base(base_edges.as_slice(), scratch)?;
     // Push the negated goal first so hypotheses constrain the graph before goal splits.
-    let mut queue: OwnVec<TableauTask<'_>, Alloc<'_>> = OwnVec::new_in(scratch);
-    let mut init_goals: OwnVec<(PredId, bool), Alloc<'_>> = OwnVec::new_in(scratch);
-    init_goals.try_push((goal, true)).map_err(|_| UnknownReason::AllocFailure)?;
-    for &assumption in assumptions.iter().rev() {
-        init_goals.try_push((assumption, false)).map_err(|_| UnknownReason::AllocFailure)?;
+    let mut queue = scratch_vec::<BranchState<'_>>(scratch);
+    with alloc = scratch {
+        init_state.goals.try_push((goal, true)).map_err(|_| UnknownReason::AllocFailure)?;
+        for &assumption in assumptions.iter().rev() {
+            init_state.goals.try_push((assumption, false)).map_err(|_| UnknownReason::AllocFailure)?;
+        }
+        queue.try_push(init_state).map_err(|_| UnknownReason::AllocFailure)?;
     }
-    queue
-        .try_push(TableauTask { goals: init_goals, state: init_state })
-        .map_err(|_| UnknownReason::AllocFailure)?;
 
     let mut saw_unknown = None;
     while let Some(task) = queue.pop() {
@@ -893,20 +892,30 @@ enum ArithmeticTask {
 }
 
 struct TermTable<'alloc> {
-    terms: OwnVec<Term, Alloc<'alloc>>,
-    app_args: OwnVec<TermId, Alloc<'alloc>>,
-    applications: OwnVec<(ExprId, TermId), Alloc<'alloc>>,
+    scratch: Alloc<'alloc>,
+    terms: Vec<Term>,
+    app_args: Vec<TermId>,
+    applications: Vec<(ExprId, TermId)>,
+}
+
+impl Drop for TermTable<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.terms, Vec::new()).drop_with(self.scratch);
+        replace_linear(&mut self.app_args, Vec::new()).drop_with(self.scratch);
+        replace_linear(&mut self.applications, Vec::new()).drop_with(self.scratch);
+    }
 }
 
 impl<'alloc> TermTable<'alloc> {
-    fn new(alloc: Alloc<'alloc>) -> Result<TermTable<'alloc>, UnknownReason> {
-        let mut terms = OwnVec::new_in(alloc);
-        terms.try_push(Term::Zero).map_err(|_| UnknownReason::AllocFailure)?;
-        Ok(TermTable {
-            terms,
-            app_args: OwnVec::new_in(alloc),
-            applications: OwnVec::new_in(alloc),
-        })
+    fn new(scratch: Alloc<'alloc>) -> Result<TermTable<'alloc>, UnknownReason> {
+        let mut table = TermTable {
+            scratch,
+            terms: Vec::new(),
+            app_args: Vec::new(),
+            applications: Vec::new(),
+        };
+        with alloc = scratch { table.terms.try_push(Term::Zero) }.map_err(|_| UnknownReason::AllocFailure)?;
+        Ok(table)
     }
 
     #[inline]
@@ -928,7 +937,7 @@ impl<'alloc> TermTable<'alloc> {
             }));
         }
         let id = TermId(self.terms.len());
-        self.terms.try_push(term).map_err(|_| UnknownReason::AllocFailure)?;
+        with alloc = self.scratch { self.terms.try_push(term) }.map_err(|_| UnknownReason::AllocFailure)?;
         Ok(id)
     }
 
@@ -941,8 +950,9 @@ impl<'alloc> TermTable<'alloc> {
     ) -> Result<(), UnknownReason> {
         let max_depth = ir.limits().max_depth;
         let max_nodes = ir.limits().max_nodes;
-        let mut work = OwnVec::new_in(*self.terms.allocator());
-        work.try_push(CollectTermTask::Visit(Node::Pred(pred), depth)).map_err(|_| UnknownReason::AllocFailure)?;
+        let mut work = scratch_vec(self.scratch);
+        with alloc = self.scratch { work.try_push(CollectTermTask::Visit(Node::Pred(pred), depth)) }
+            .map_err(|_| UnknownReason::AllocFailure)?;
         while let Some(task) = work.pop() {
             match task {
                 CollectTermTask::Visit(node, depth) => {
@@ -974,13 +984,13 @@ impl<'alloc> TermTable<'alloc> {
                                 if self.application(expr).is_some() {
                                     continue;
                                 }
-                                work.try_push(CollectTermTask::FinishApp(expr, depth))
+                                with alloc = self.scratch { work.try_push(CollectTermTask::FinishApp(expr, depth)) }
                                     .map_err(|_| UnknownReason::AllocFailure)?;
                             }
                         }
                     }
                     children(ir, node, |child| {
-                        work.try_push(CollectTermTask::Visit(child, depth.saturating_add(1)))
+                        with alloc = self.scratch { work.try_push(CollectTermTask::Visit(child, depth.saturating_add(1))) }
                             .map_err(|_| VerifyError::AllocFailure)
                     }).map_err(UnknownReason::IrError)?;
                 }
@@ -1013,7 +1023,7 @@ impl<'alloc> TermTable<'alloc> {
         args_start.checked_add(u32::from(args_len)).ok_or(UnknownReason::AllocFailure)?;
         for &arg in args {
             let term = self.intern_arg_term(ir, arg, arg_depth, budget)?;
-            self.app_args.try_push(term).map_err(|_| UnknownReason::AllocFailure)?;
+            with alloc = self.scratch { self.app_args.try_push(term) }.map_err(|_| UnknownReason::AllocFailure)?;
         }
         let mut existing = None;
         let tuple = self.arguments(args_start, args_len)?;
@@ -1032,7 +1042,7 @@ impl<'alloc> TermTable<'alloc> {
             }
             None => self.intern(Term::App { func, args_start, args_len }, ir.limits().max_nodes)?,
         };
-        self.applications.try_push((expr, id)).map_err(|_| UnknownReason::AllocFailure)
+        with alloc = self.scratch { self.applications.try_push((expr, id)) }.map_err(|_| UnknownReason::AllocFailure)
     }
 
     fn arguments(&self, start: u32, len: u16) -> Result<&[TermId], UnknownReason> {
@@ -1080,12 +1090,12 @@ impl<'alloc> TermTable<'alloc> {
         mut evaluate: impl FnMut(
             ExprId,
             Expr,
-            &mut OwnVec<T, Alloc<'alloc>>,
+            &mut Vec<T>,
         ) -> Result<Option<T>, UnknownReason>,
     ) -> Result<Option<T>, UnknownReason> {
-        let scratch = *self.terms.allocator();
-        let mut pending = OwnVec::new_in(scratch);
-        let mut values = OwnVec::new_in(scratch);
+        let scratch = self.scratch;
+        let mut pending = scratch_vec(scratch);
+        let mut values = scratch_vec(scratch);
         let mut task = ArithmeticTask::Visit(expr, depth);
         let limit = ir.limits().max_depth;
         loop {
@@ -1100,13 +1110,16 @@ impl<'alloc> TermTable<'alloc> {
                     let next = depth.saturating_add(1);
                     match op {
                         Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => {
-                            pending.try_push(ArithmeticTask::Apply(id, op)).map_err(|_| UnknownReason::AllocFailure)?;
-                            pending.try_push(ArithmeticTask::Visit(b, next)).map_err(|_| UnknownReason::AllocFailure)?;
+                            with alloc = scratch { pending.try_push(ArithmeticTask::Apply(id, op)) }
+                                .map_err(|_| UnknownReason::AllocFailure)?;
+                            with alloc = scratch { pending.try_push(ArithmeticTask::Visit(b, next)) }
+                                .map_err(|_| UnknownReason::AllocFailure)?;
                             task = ArithmeticTask::Visit(a, next);
                             continue;
                         }
                         Expr::Neg(a) => {
-                            pending.try_push(ArithmeticTask::Apply(id, op)).map_err(|_| UnknownReason::AllocFailure)?;
+                            with alloc = scratch { pending.try_push(ArithmeticTask::Apply(id, op)) }
+                                .map_err(|_| UnknownReason::AllocFailure)?;
                             task = ArithmeticTask::Visit(a, next);
                             continue;
                         }
@@ -1122,7 +1135,7 @@ impl<'alloc> TermTable<'alloc> {
             let Some(next) = pending.pop() else {
                 return Ok(Some(value));
             };
-            values.try_push(value).map_err(|_| UnknownReason::AllocFailure)?;
+            with alloc = scratch { values.try_push(value) }.map_err(|_| UnknownReason::AllocFailure)?;
             task = next;
         }
     }
@@ -1174,7 +1187,7 @@ impl<'alloc> TermTable<'alloc> {
     fn emit_background_edges(
         &self,
         ir: &VerifyIr<'_>,
-        edges: &mut OwnVec<DiffEdge, Alloc<'alloc>>,
+        edges: &mut Vec<DiffEdge>,
     ) -> Result<(), UnknownReason> {
         for (i, &term) in self.terms.as_slice().iter().enumerate() {
             let tid = TermId(i);
@@ -1186,40 +1199,33 @@ impl<'alloc> TermTable<'alloc> {
                     if let Some(l) = lo {
                         let neg_l = l.checked_neg().ok_or(UnknownReason::WeightOverflow)?;
                         // `v >= l` <=> `ZERO - v <= -l`
-                        edges
-                            .try_push(DiffEdge { from: tid, to: ZERO_TERM, weight: neg_l })
+                        with alloc = self.scratch { edges.try_push(DiffEdge { from: tid, to: ZERO_TERM, weight: neg_l }) }
                             .map_err(|_| UnknownReason::AllocFailure)?;
                     }
                     if let Some(h) = hi {
                         // `v <= h` <=> `v - ZERO <= h`
-                        edges
-                            .try_push(DiffEdge { from: ZERO_TERM, to: tid, weight: h })
+                        with alloc = self.scratch { edges.try_push(DiffEdge { from: ZERO_TERM, to: tid, weight: h }) }
                             .map_err(|_| UnknownReason::AllocFailure)?;
                     }
                 }
                 Term::Len(_) => {
                     // `len(arr) >= 0` <=> `ZERO - len(arr) <= 0`
-                    edges
-                        .try_push(DiffEdge { from: tid, to: ZERO_TERM, weight: 0 })
+                    with alloc = self.scratch { edges.try_push(DiffEdge { from: tid, to: ZERO_TERM, weight: 0 }) }
                         .map_err(|_| UnknownReason::AllocFailure)?;
                 }
                 Term::ConstAlias(c) => {
                     let neg_c = c.checked_neg().ok_or(UnknownReason::WeightOverflow)?;
-                    edges
-                        .try_push(DiffEdge { from: ZERO_TERM, to: tid, weight: c })
+                    with alloc = self.scratch { edges.try_push(DiffEdge { from: ZERO_TERM, to: tid, weight: c }) }
                         .map_err(|_| UnknownReason::AllocFailure)?;
-                    edges
-                        .try_push(DiffEdge { from: tid, to: ZERO_TERM, weight: neg_c })
+                    with alloc = self.scratch { edges.try_push(DiffEdge { from: tid, to: ZERO_TERM, weight: neg_c }) }
                         .map_err(|_| UnknownReason::AllocFailure)?;
                 }
                 Term::ShiftAlias { base, offset } => {
                     let neg_o = offset.checked_neg().ok_or(UnknownReason::WeightOverflow)?;
                     // `alias - base == offset`
-                    edges
-                        .try_push(DiffEdge { from: base, to: tid, weight: offset })
+                    with alloc = self.scratch { edges.try_push(DiffEdge { from: base, to: tid, weight: offset }) }
                         .map_err(|_| UnknownReason::AllocFailure)?;
-                    edges
-                        .try_push(DiffEdge { from: tid, to: base, weight: neg_o })
+                    with alloc = self.scratch { edges.try_push(DiffEdge { from: tid, to: base, weight: neg_o }) }
                         .map_err(|_| UnknownReason::AllocFailure)?;
                 }
             }
@@ -1355,45 +1361,45 @@ struct EliminationRow {
     derived: bool,
 }
 
+/// One scratch capability owns all buffers, including goals still queued on early return.
 struct BranchState<'alloc> {
-    edges: OwnVec<DiffEdge, Alloc<'alloc>>,
-    diseqs: OwnVec<DiffDiseq, Alloc<'alloc>>,
-    generals: OwnVec<GeneralLit, Alloc<'alloc>>,
+    scratch: Alloc<'alloc>,
+    edges: Vec<DiffEdge>,
+    diseqs: Vec<DiffDiseq>,
+    generals: Vec<GeneralLit>,
+    goals: Vec<(PredId, bool)>,
+}
+
+impl Drop for BranchState<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.edges, Vec::new()).drop_with(self.scratch);
+        replace_linear(&mut self.diseqs, Vec::new()).drop_with(self.scratch);
+        replace_linear(&mut self.generals, Vec::new()).drop_with(self.scratch);
+        replace_linear(&mut self.goals, Vec::new()).drop_with(self.scratch);
+    }
 }
 
 impl<'alloc> BranchState<'alloc> {
-    fn from_base(
-        base_edges: &[DiffEdge],
-        alloc: Alloc<'alloc>,
-    ) -> Result<BranchState<'alloc>, UnknownReason> {
-        let mut edges = OwnVec::new_in(alloc);
-        edges.try_extend_from_slice(base_edges).map_err(|_| UnknownReason::AllocFailure)?;
-        Ok(BranchState {
-            edges,
-            diseqs: OwnVec::new_in(alloc),
-            generals: OwnVec::new_in(alloc),
-        })
+    fn new(scratch: Alloc<'alloc>) -> Self {
+        Self {
+            scratch,
+            edges: Vec::new(),
+            diseqs: Vec::new(),
+            generals: Vec::new(),
+            goals: Vec::new(),
+        }
     }
 
-    fn clone_in(&self, alloc: Alloc<'alloc>) -> Result<BranchState<'alloc>, UnknownReason> {
-        let mut edges = OwnVec::new_in(alloc);
-        edges.try_extend_from_slice(self.edges.as_slice()).map_err(|_| UnknownReason::AllocFailure)?;
-        let mut diseqs = OwnVec::new_in(alloc);
-        diseqs
-            .try_extend_from_slice(self.diseqs.as_slice())
-            .map_err(|_| UnknownReason::AllocFailure)?;
-        let mut generals = OwnVec::new_in(alloc);
-        generals
-            .try_extend_from_slice(self.generals.as_slice())
-            .map_err(|_| UnknownReason::AllocFailure)?;
-        Ok(BranchState { edges, diseqs, generals })
+    fn fork(&self) -> Result<Self, UnknownReason> {
+        let mut branch = Self::new(self.scratch);
+        with alloc = self.scratch {
+            branch.edges.try_extend_from_slice(self.edges.as_slice()).map_err(|_| UnknownReason::AllocFailure)?;
+            branch.diseqs.try_extend_from_slice(self.diseqs.as_slice()).map_err(|_| UnknownReason::AllocFailure)?;
+            branch.generals.try_extend_from_slice(self.generals.as_slice()).map_err(|_| UnknownReason::AllocFailure)?;
+            branch.goals.try_extend_from_slice(self.goals.as_slice()).map_err(|_| UnknownReason::AllocFailure)?;
+        }
+        Ok(branch)
     }
-}
-
-struct TableauTask<'alloc> {
-    /// Remaining `(pred, negated)` goals to assert into `state`.
-    goals: OwnVec<(PredId, bool), Alloc<'alloc>>,
-    state: BranchState<'alloc>,
 }
 
 enum TaskOutcome<'id> {
@@ -1508,8 +1514,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
 
     fn expand_tableau_task(
         &mut self,
-        mut task: TableauTask<'alloc>,
-        queue: &mut OwnVec<TableauTask<'alloc>, Alloc<'alloc>>,
+        mut task: BranchState<'alloc>,
+        queue: &mut Vec<BranchState<'alloc>>,
         alloc: &BrandedAlloc<'id, Alloc<'alloc>>,
     ) -> TaskOutcome<'id> {
         let scratch = *alloc.alloc();
@@ -1525,114 +1531,57 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 (Pred::True, false) | (Pred::False, true) => {}
                 (Pred::False, false) | (Pred::True, true) => return TaskOutcome::Unsat,
                 (Pred::Not(inner), neg) => {
-                    if task.goals.try_push((inner, !neg)).is_err() {
+                    if (with alloc = scratch { task.goals.try_push((inner, !neg)) }).is_err() {
                         return TaskOutcome::Unknown(UnknownReason::AllocFailure);
                     }
                 }
                 (Pred::And(a, b), false) => {
-                    if task.goals.try_push((b, false)).is_err()
-                        || task.goals.try_push((a, false)).is_err()
-                    {
+                    if (with alloc = scratch {
+                        task.goals.try_push((b, false)).is_err()
+                            || task.goals.try_push((a, false)).is_err()
+                    }) {
                         return TaskOutcome::Unknown(UnknownReason::AllocFailure);
                     }
                 }
                 (Pred::Or(a, b), true) => {
                     // `!(a || b)` <=> `!a && !b`
-                    if task.goals.try_push((b, true)).is_err()
-                        || task.goals.try_push((a, true)).is_err()
-                    {
+                    if (with alloc = scratch {
+                        task.goals.try_push((b, true)).is_err()
+                            || task.goals.try_push((a, true)).is_err()
+                    }) {
                         return TaskOutcome::Unknown(UnknownReason::AllocFailure);
                     }
                 }
                 (Pred::Implies(a, b), true) => {
                     // `!(a ==> b)` <=> `a && !b`
-                    if task.goals.try_push((b, true)).is_err()
-                        || task.goals.try_push((a, false)).is_err()
-                    {
+                    if (with alloc = scratch {
+                        task.goals.try_push((b, true)).is_err()
+                            || task.goals.try_push((a, false)).is_err()
+                    }) {
                         return TaskOutcome::Unknown(UnknownReason::AllocFailure);
                     }
                 }
-                (Pred::Or(a, b), false) => {
-                    // Disjunction split: branch `a` and branch `b`.
+                (Pred::Or(a, b), false) | (Pred::And(a, b), true) | (Pred::Implies(a, b), false) => {
+                    // Only a negated conjunction negates both alternatives.
+                    let left_neg = negated || matches!(pred, Pred::Implies(..));
                     if let Err(reason) = self.reserve_branch() {
                         return TaskOutcome::Unknown(reason);
                     }
-                    let right_state = match task.state.clone_in(scratch) {
-                        Ok(s) => s,
+                    let mut right = match task.fork() {
+                        Ok(branch) => branch,
                         Err(reason) => return TaskOutcome::Unknown(reason),
                     };
-                    let mut right_goals: OwnVec<(PredId, bool), Alloc<'alloc>> =
-                        OwnVec::new_in(scratch);
-                    if right_goals.try_extend_from_slice(task.goals.as_slice()).is_err()
-                        || right_goals.try_push((b, false)).is_err()
-                    {
-                        return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                    }
-                    if queue
-                        .try_push(TableauTask { goals: right_goals, state: right_state })
-                        .is_err()
-                    {
-                        return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                    }
-                    if task.goals.try_push((a, false)).is_err() {
-                        return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                    }
-                }
-                (Pred::And(a, b), true) => {
-                    // `!(a && b)` <=> `!a || !b`
-                    if let Err(reason) = self.reserve_branch() {
-                        return TaskOutcome::Unknown(reason);
-                    }
-                    let right_state = match task.state.clone_in(scratch) {
-                        Ok(s) => s,
-                        Err(reason) => return TaskOutcome::Unknown(reason),
-                    };
-                    let mut right_goals: OwnVec<(PredId, bool), Alloc<'alloc>> =
-                        OwnVec::new_in(scratch);
-                    if right_goals.try_extend_from_slice(task.goals.as_slice()).is_err()
-                        || right_goals.try_push((b, true)).is_err()
-                    {
-                        return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                    }
-                    if queue
-                        .try_push(TableauTask { goals: right_goals, state: right_state })
-                        .is_err()
-                    {
-                        return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                    }
-                    if task.goals.try_push((a, true)).is_err() {
-                        return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                    }
-                }
-                (Pred::Implies(a, b), false) => {
-                    // `a ==> b` <=> `!a || b`
-                    if let Err(reason) = self.reserve_branch() {
-                        return TaskOutcome::Unknown(reason);
-                    }
-                    let right_state = match task.state.clone_in(scratch) {
-                        Ok(s) => s,
-                        Err(reason) => return TaskOutcome::Unknown(reason),
-                    };
-                    let mut right_goals: OwnVec<(PredId, bool), Alloc<'alloc>> =
-                        OwnVec::new_in(scratch);
-                    if right_goals.try_extend_from_slice(task.goals.as_slice()).is_err()
-                        || right_goals.try_push((b, false)).is_err()
-                    {
-                        return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                    }
-                    if queue
-                        .try_push(TableauTask { goals: right_goals, state: right_state })
-                        .is_err()
-                    {
-                        return TaskOutcome::Unknown(UnknownReason::AllocFailure);
-                    }
-                    if task.goals.try_push((a, true)).is_err() {
+                    if (with alloc = scratch {
+                        right.goals.try_push((b, negated)).is_err()
+                            || queue.try_push(right).is_err()
+                            || task.goals.try_push((a, left_neg)).is_err()
+                    }) {
                         return TaskOutcome::Unknown(UnknownReason::AllocFailure);
                     }
                 }
                 (Pred::Cmp { op, lhs, rhs }, neg) => {
                     let eff_op = if neg { op.negate() } else { op };
-                    match self.add_atomic_cmp(eff_op, lhs, rhs, &mut task.state) {
+                    match self.add_atomic_cmp(eff_op, lhs, rhs, &mut task) {
                         Ok(true) => {}
                         Ok(false) => return TaskOutcome::Unsat,
                         Err(reason) => return TaskOutcome::Unknown(reason),
@@ -1641,8 +1590,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             }
         }
 
-        // All boolean goals reduced to atomic constraints in `task.state`: run the T-solver!
-        self.solve_branch(task.state, queue, alloc)
+        // All boolean goals reduced to atomic constraints in `task`: run the T-solver!
+        self.solve_branch(task, queue, alloc)
     }
 
     /// Adds `lhs <op> rhs` into `state`. Returns `Ok(false)` on immediate contradiction.
@@ -1680,9 +1629,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let ra = self.terms.expr_to_affine_ro(self.ir, rhs, 0, self.budget)?;
         let (Some(mut diff), Some(rb)) = (la, ra) else {
             let op = if strict_delta == 0 { CmpOp::Le } else { CmpOp::Lt };
-            state
-                .generals
-                .try_push(GeneralLit::NonLinear { op, lhs, rhs })
+            with alloc = state.scratch { state.generals.try_push(GeneralLit::NonLinear { op, lhs, rhs }) }
                 .map_err(|_| UnknownReason::AllocFailure)?;
             return Ok(true);
         };
@@ -1705,9 +1652,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let la = self.terms.expr_to_affine_ro(self.ir, lhs, 0, self.budget)?;
         let ra = self.terms.expr_to_affine_ro(self.ir, rhs, 0, self.budget)?;
         let (Some(mut diff), Some(rb)) = (la, ra) else {
-            state
-                .generals
-                .try_push(GeneralLit::NonLinear { op: CmpOp::Ne, lhs, rhs })
+            with alloc = state.scratch { state.generals.try_push(GeneralLit::NonLinear { op: CmpOp::Ne, lhs, rhs }) }
                 .map_err(|_| UnknownReason::AllocFailure)?;
             return Ok(true);
         };
@@ -1750,10 +1695,10 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         if let Some((from, to)) = endpoints {
             if diseq {
                 let dq = DiffDiseq { from, to, diff: rhs };
-                state.diseqs.try_push(dq).map_err(|_| UnknownReason::AllocFailure)?;
+                with alloc = state.scratch { state.diseqs.try_push(dq) }.map_err(|_| UnknownReason::AllocFailure)?;
             } else {
                 let edge = DiffEdge { from, to, weight: rhs };
-                state.edges.try_push(edge).map_err(|_| UnknownReason::AllocFailure)?;
+                with alloc = state.scratch { state.edges.try_push(edge) }.map_err(|_| UnknownReason::AllocFailure)?;
             }
         } else {
             let lit = if diseq {
@@ -1761,7 +1706,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             } else {
                 GeneralLit::LinearLe { affine, rhs_bound: rhs }
             };
-            state.generals.try_push(lit).map_err(|_| UnknownReason::AllocFailure)?;
+            with alloc = state.scratch { state.generals.try_push(lit) }.map_err(|_| UnknownReason::AllocFailure)?;
         }
         Ok(true)
     }
@@ -1773,7 +1718,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         state: &mut BranchState<'alloc>,
         scratch: Alloc<'alloc>,
     ) -> Result<bool, UnknownReason> {
-        let mut rows = OwnVec::new_in(scratch);
+        let mut rows = scratch_vec(scratch);
         for lit in state.generals.as_slice() {
             self.charge(1)?;
             let (lhs, rhs, diseq) = match *lit {
@@ -1781,7 +1726,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 GeneralLit::LinearNe { affine, rhs_val } => (affine, rhs_val, true),
                 GeneralLit::NonLinear { .. } => continue,
             };
-            rows.try_push(EliminationRow { lhs, rhs, diseq, derived: false })
+            with alloc = scratch { rows.try_push(EliminationRow { lhs, rhs, diseq, derived: false }) }
                 .map_err(|_| UnknownReason::AllocFailure)?;
         }
         // The graph already decides pure difference pairs. Only materialize
@@ -1832,7 +1777,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     self.charge(1)?;
                     let mut lhs = AffineExpr::single(to, 1);
                     lhs.add_term(from, -1)?;
-                    rows.try_push(EliminationRow { lhs, rhs, diseq, derived: false })
+                    with alloc = scratch { rows.try_push(EliminationRow { lhs, rhs, diseq, derived: false }) }
                         .map_err(|_| UnknownReason::AllocFailure)?;
                 }
             }
@@ -1874,7 +1819,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
     fn solve_branch(
         &mut self,
         mut state: BranchState<'alloc>,
-        queue: &mut OwnVec<TableauTask<'alloc>, Alloc<'alloc>>,
+        queue: &mut Vec<BranchState<'alloc>>,
         alloc: &BrandedAlloc<'id, Alloc<'alloc>>,
     ) -> TaskOutcome<'id> {
         let scratch = *alloc.alloc();
@@ -1886,14 +1831,20 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             }
         }
         let n = self.terms.len();
-        let mut dist: OwnVec<i128, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        let mut scc: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        if dist.try_reserve(n).is_err() || scc.try_reserve(n).is_err() {
+        let mut dist = scratch_vec::<i128>(scratch);
+        let mut scc = scratch_vec::<u32>(scratch);
+        if (with alloc = scratch {
+            dist.try_reserve(n).is_err()
+                || scc.try_reserve(n).is_err()
+        }) {
             return TaskOutcome::Unknown(UnknownReason::AllocFailure);
         }
         let mut i = 0;
         while i < n {
-            if dist.try_push(0).is_err() || scc.try_push(0).is_err() {
+            if (with alloc = scratch {
+                dist.try_push(0).is_err()
+                    || scc.try_push(0).is_err()
+            }) {
                 return TaskOutcome::Unknown(UnknownReason::AllocFailure);
             }
             i += 1;
@@ -1970,8 +1921,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         }
 
         // Construct shifted candidate assignment `val[t] = dist[t] - dist[ZERO]`.
-        let mut vals: OwnVec<i128, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        if vals.try_reserve(n).is_err() {
+        let mut vals = scratch_vec::<i128>(scratch);
+        if (with alloc = scratch { vals.try_reserve(n) }).is_err() {
             return TaskOutcome::Unknown(UnknownReason::AllocFailure);
         }
         let Some(&zero_d) = dist.as_slice().get(ZERO_TERM.index()) else {
@@ -1981,7 +1932,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             let Some(v) = distance.checked_sub(zero_d) else {
                 return TaskOutcome::Unknown(UnknownReason::WeightOverflow);
             };
-            if vals.try_push(v).is_err() {
+            if (with alloc = scratch { vals.try_push(v) }).is_err() {
                 return TaskOutcome::Unknown(UnknownReason::AllocFailure);
             }
         }
@@ -2068,7 +2019,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         if let Err(reason) = self.reserve_branch() {
                             return TaskOutcome::Unknown(reason);
                         }
-                        let mut s1 = match state.clone_in(scratch) {
+                        let mut s1 = match state.fork() {
                             Ok(s) => s,
                             Err(reason) => return TaskOutcome::Unknown(reason),
                         };
@@ -2081,13 +2032,10 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         };
                         *left = GeneralLit::LinearLe { affine, rhs_bound: hi_b };
                         *right = GeneralLit::LinearLe { affine: neg_aff, rhs_bound: lo_b };
-                        if queue
-                            .try_push(TableauTask { goals: OwnVec::new_in(scratch), state: s2 })
-                            .is_err()
-                            || queue
-                                .try_push(TableauTask { goals: OwnVec::new_in(scratch), state: s1 })
-                                .is_err()
-                        {
+                        if (with alloc = scratch {
+                            queue.try_push(s2).is_err()
+                                || queue.try_push(s1).is_err()
+                        }) {
                             return TaskOutcome::Unknown(UnknownReason::AllocFailure);
                         }
                         return TaskOutcome::Expanded;
@@ -2167,14 +2115,14 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         }
         let slots = n.checked_add(1).ok_or(UnknownReason::AllocFailure)?;
         // Build CSR adjacency for forward & reverse 0-slack edges.
-        let mut fwd_deg: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        let mut rev_deg: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        fwd_deg.try_reserve(slots).map_err(|_| UnknownReason::AllocFailure)?;
-        rev_deg.try_reserve(slots).map_err(|_| UnknownReason::AllocFailure)?;
+        let mut fwd_deg = scratch_vec::<u32>(scratch);
+        let mut rev_deg = scratch_vec::<u32>(scratch);
+        with alloc = scratch { fwd_deg.try_reserve(slots) }.map_err(|_| UnknownReason::AllocFailure)?;
+        with alloc = scratch { rev_deg.try_reserve(slots) }.map_err(|_| UnknownReason::AllocFailure)?;
         let mut i = 0;
         while i <= n {
-            fwd_deg.try_push(0).map_err(|_| UnknownReason::AllocFailure)?;
-            rev_deg.try_push(0).map_err(|_| UnknownReason::AllocFailure)?;
+            with alloc = scratch { fwd_deg.try_push(0) }.map_err(|_| UnknownReason::AllocFailure)?;
+            with alloc = scratch { rev_deg.try_push(0) }.map_err(|_| UnknownReason::AllocFailure)?;
             i += 1;
         }
 
@@ -2203,22 +2151,22 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         }
 
         let tight_count = usize::try_from(tight_count).map_err(|_| UnknownReason::AllocFailure)?;
-        let mut fwd_adj: OwnVec<TermId, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        let mut rev_adj: OwnVec<TermId, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        fwd_adj.try_reserve(tight_count).map_err(|_| UnknownReason::AllocFailure)?;
-        rev_adj.try_reserve(tight_count).map_err(|_| UnknownReason::AllocFailure)?;
+        let mut fwd_adj = scratch_vec::<TermId>(scratch);
+        let mut rev_adj = scratch_vec::<TermId>(scratch);
+        with alloc = scratch { fwd_adj.try_reserve(tight_count) }.map_err(|_| UnknownReason::AllocFailure)?;
+        with alloc = scratch { rev_adj.try_reserve(tight_count) }.map_err(|_| UnknownReason::AllocFailure)?;
         let mut fill = 0;
         while fill < tight_count {
-            fwd_adj.try_push(ZERO_TERM).map_err(|_| UnknownReason::AllocFailure)?;
-            rev_adj.try_push(ZERO_TERM).map_err(|_| UnknownReason::AllocFailure)?;
+            with alloc = scratch { fwd_adj.try_push(ZERO_TERM) }.map_err(|_| UnknownReason::AllocFailure)?;
+            with alloc = scratch { rev_adj.try_push(ZERO_TERM) }.map_err(|_| UnknownReason::AllocFailure)?;
             fill += 1;
         }
 
-        let mut fwd_cur: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        let mut rev_cur: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        fwd_cur.try_extend_from_slice(fwd_deg.as_slice().get(..n).ok_or(missing)?)
+        let mut fwd_cur = scratch_vec::<u32>(scratch);
+        let mut rev_cur = scratch_vec::<u32>(scratch);
+        with alloc = scratch { fwd_cur.try_extend_from_slice(fwd_deg.as_slice().get(..n).ok_or(missing)?) }
             .map_err(|_| UnknownReason::AllocFailure)?;
-        rev_cur.try_extend_from_slice(rev_deg.as_slice().get(..n).ok_or(missing)?)
+        with alloc = scratch { rev_cur.try_extend_from_slice(rev_deg.as_slice().get(..n).ok_or(missing)?) }
             .map_err(|_| UnknownReason::AllocFailure)?;
 
         for e in edges {
@@ -2238,25 +2186,24 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         }
 
         // Pass 1: iterative DFS on forward graph to compute finish order.
-        let mut visited: OwnVec<u8, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        visited.try_reserve(n).map_err(|_| UnknownReason::AllocFailure)?;
+        let mut visited = scratch_vec::<u8>(scratch);
+        with alloc = scratch { visited.try_reserve(n) }.map_err(|_| UnknownReason::AllocFailure)?;
         let mut k = 0;
         while k < n {
-            visited.try_push(0).map_err(|_| UnknownReason::AllocFailure)?;
+            with alloc = scratch { visited.try_push(0) }.map_err(|_| UnknownReason::AllocFailure)?;
             k += 1;
         }
 
-        let mut order: OwnVec<TermId, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        order.try_reserve(n).map_err(|_| UnknownReason::AllocFailure)?;
-        let mut stack: OwnVec<(TermId, u32), Alloc<'alloc>> = OwnVec::new_in(scratch);
+        let mut order = scratch_vec::<TermId>(scratch);
+        with alloc = scratch { order.try_reserve(n) }.map_err(|_| UnknownReason::AllocFailure)?;
+        let mut stack = scratch_vec::<(TermId, u32)>(scratch);
 
         let mut start = 0;
         while start < n {
             let mark = visited.as_mut_slice().get_mut(start).ok_or(missing)?;
             if *mark == 0 {
                 *mark = 1;
-                stack
-                    .try_push((TermId(start), *fwd_deg.as_slice().get(start).ok_or(missing)?))
+                with alloc = scratch { stack.try_push((TermId(start), *fwd_deg.as_slice().get(start).ok_or(missing)?)) }
                     .map_err(|_| UnknownReason::AllocFailure)?;
                 while let Some((node, edge_pos)) = stack.pop() {
                     self.charge(1)?;
@@ -2265,19 +2212,17 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         let offset = usize::try_from(edge_pos)
                             .map_err(|_| UnknownReason::AllocFailure)?;
                         let next = *fwd_adj.as_slice().get(offset).ok_or(missing)?;
-                        stack
-                            .try_push((node, edge_pos + 1))
+                        with alloc = scratch { stack.try_push((node, edge_pos + 1)) }
                             .map_err(|_| UnknownReason::AllocFailure)?;
                         let next_index = next.index();
                         let mark = visited.as_mut_slice().get_mut(next_index).ok_or(missing)?;
                         if *mark == 0 {
                             *mark = 1;
-                            stack
-                                .try_push((next, *fwd_deg.as_slice().get(next_index).ok_or(missing)?))
+                            with alloc = scratch { stack.try_push((next, *fwd_deg.as_slice().get(next_index).ok_or(missing)?)) }
                                 .map_err(|_| UnknownReason::AllocFailure)?;
                         }
                     } else {
-                        order.try_push(node).map_err(|_| UnknownReason::AllocFailure)?;
+                        with alloc = scratch { order.try_push(node) }.map_err(|_| UnknownReason::AllocFailure)?;
                     }
                 }
             }
@@ -2287,13 +2232,13 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         // Pass 2: iterative DFS on reversed graph in reverse finish order.
         scc_out.fill(u32::MAX);
         let mut comp_id = 0u32;
-        let mut rev_stack: OwnVec<TermId, Alloc<'alloc>> = OwnVec::new_in(scratch);
+        let mut rev_stack = scratch_vec::<TermId>(scratch);
         for &root in order.as_slice().iter().rev() {
             let root_index = root.index();
             let mark = scc_out.get_mut(root_index).ok_or(missing)?;
             if *mark == u32::MAX {
                 *mark = comp_id;
-                rev_stack.try_push(root).map_err(|_| UnknownReason::AllocFailure)?;
+                with alloc = scratch { rev_stack.try_push(root) }.map_err(|_| UnknownReason::AllocFailure)?;
                 while let Some(u) = rev_stack.pop() {
                     self.charge(1)?;
                     let u_index = u.index();
@@ -2307,7 +2252,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         let mark = scc_out.get_mut(nb_index).ok_or(missing)?;
                         if *mark == u32::MAX {
                             *mark = comp_id;
-                            rev_stack.try_push(nb).map_err(|_| UnknownReason::AllocFailure)?;
+                            with alloc = scratch { rev_stack.try_push(nb) }.map_err(|_| UnknownReason::AllocFailure)?;
                         }
                         pos += 1;
                     }
@@ -2331,7 +2276,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         &mut self,
         dist: &[i128],
         scc: &[u32],
-        edges: &mut OwnVec<DiffEdge, Alloc<'alloc>>,
+        edges: &mut Vec<DiffEdge>,
     ) -> Result<bool, UnknownReason> {
         let n = self.terms.len();
         let mut changed = false;
@@ -2383,11 +2328,9 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     self.charge(1)?;
                     let a = TermId(i);
                     let b = TermId(j);
-                    edges
-                        .try_push(DiffEdge { from: a, to: b, weight: 0 })
+                    with alloc = self.terms.scratch { edges.try_push(DiffEdge { from: a, to: b, weight: 0 }) }
                         .map_err(|_| UnknownReason::AllocFailure)?;
-                    edges
-                        .try_push(DiffEdge { from: b, to: a, weight: 0 })
+                    with alloc = self.terms.scratch { edges.try_push(DiffEdge { from: b, to: a, weight: 0 }) }
                         .map_err(|_| UnknownReason::AllocFailure)?;
                     changed = true;
                 }
@@ -2406,7 +2349,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         state: &mut BranchState<'alloc>,
         scratch: Alloc<'alloc>,
     ) -> Result<IntervalOutcome, UnknownReason> {
-        let intervals = self.compute_term_intervals(state.edges.as_slice(), scratch)?;
+        let mut intervals = scratch_vec(scratch);
+        self.compute_term_intervals(state.edges.as_slice(), scratch, &mut intervals)?;
         let mut tightened = false;
 
         for &literal in state.generals.as_slice() {
@@ -2453,7 +2397,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                                 (tj, ZERO_TERM, cur.lo.map_or(true, |l| lo > l))
                             };
                             if improves {
-                                state.edges.try_push(DiffEdge { from, to, weight })
+                                with alloc = scratch { state.edges.try_push(DiffEdge { from, to, weight }) }
                                     .map_err(|_| UnknownReason::AllocFailure)?;
                                 tightened = true;
                             }
@@ -2494,18 +2438,18 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         &mut self,
         edges: &[DiffEdge],
         scratch: Alloc<'alloc>,
-    ) -> Result<OwnVec<Interval, Alloc<'alloc>>, UnknownReason> {
+        out: &mut Vec<Interval>,
+    ) -> Result<(), UnknownReason> {
         let n = self.terms.len();
-        let mut hi: OwnVec<Option<i128>, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        let mut neg_lo: OwnVec<Option<i128>, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        hi.try_reserve(n).map_err(|_| UnknownReason::AllocFailure)?;
-        neg_lo.try_reserve(n).map_err(|_| UnknownReason::AllocFailure)?;
+        let mut hi = scratch_vec::<Option<i128>>(scratch);
+        let mut neg_lo = scratch_vec::<Option<i128>>(scratch);
+        with alloc = scratch { hi.try_reserve(n) }.map_err(|_| UnknownReason::AllocFailure)?;
+        with alloc = scratch { neg_lo.try_reserve(n) }.map_err(|_| UnknownReason::AllocFailure)?;
         let mut i = 0;
         while i < n {
-            hi.try_push(if i == ZERO_TERM.index() { Some(0) } else { None })
+            with alloc = scratch { hi.try_push(if i == ZERO_TERM.index() { Some(0) } else { None }) }
                 .map_err(|_| UnknownReason::AllocFailure)?;
-            neg_lo
-                .try_push(if i == ZERO_TERM.index() { Some(0) } else { None })
+            with alloc = scratch { neg_lo.try_push(if i == ZERO_TERM.index() { Some(0) } else { None }) }
                 .map_err(|_| UnknownReason::AllocFailure)?;
             i += 1;
         }
@@ -2556,14 +2500,13 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             r += 1;
         }
 
-        let mut out: OwnVec<Interval, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        out.try_reserve(n).map_err(|_| UnknownReason::AllocFailure)?;
+        with alloc = scratch { out.try_reserve(n) }.map_err(|_| UnknownReason::AllocFailure)?;
         for (&neg, &upper) in neg_lo.as_slice().iter().zip(hi.as_slice()) {
             let lo = neg.map(|nl| nl.checked_neg().ok_or(UnknownReason::WeightOverflow))
                 .transpose()?;
-            out.try_push(Interval { lo, hi: upper }).map_err(|_| UnknownReason::AllocFailure)?;
+            with alloc = scratch { out.try_push(Interval { lo, hi: upper }) }.map_err(|_| UnknownReason::AllocFailure)?;
         }
-        Ok(out)
+        Ok(())
     }
 
     fn eval_expr_interval(
@@ -2669,7 +2612,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         &mut self,
         state: BranchState<'alloc>,
         choices: &[DiffEdge],
-        queue: &mut OwnVec<TableauTask<'alloc>, Alloc<'alloc>>,
+        queue: &mut Vec<BranchState<'alloc>>,
         scratch: Alloc<'alloc>,
     ) -> TaskOutcome<'id> {
         for (idx, &choice) in choices.iter().enumerate() {
@@ -2678,17 +2621,14 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     return TaskOutcome::Unknown(reason);
                 }
             }
-            let mut branch = match state.clone_in(scratch) {
+            let mut branch = match state.fork() {
                 Ok(s) => s,
                 Err(reason) => return TaskOutcome::Unknown(reason),
             };
-            if branch.edges.try_push(choice).is_err() {
+            if (with alloc = scratch { branch.edges.try_push(choice) }).is_err() {
                 return TaskOutcome::Unknown(UnknownReason::AllocFailure);
             }
-            if queue
-                .try_push(TableauTask { goals: OwnVec::new_in(scratch), state: branch })
-                .is_err()
-            {
+            if (with alloc = scratch { queue.try_push(branch) }).is_err() {
                 return TaskOutcome::Unknown(UnknownReason::AllocFailure);
             }
         }
@@ -2700,7 +2640,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         state: BranchState<'alloc>,
         a: TermId,
         b: TermId,
-        queue: &mut OwnVec<TableauTask<'alloc>, Alloc<'alloc>>,
+        queue: &mut Vec<BranchState<'alloc>>,
         scratch: Alloc<'alloc>,
     ) -> TaskOutcome<'id> {
         // The three exhaustive cases are a < b, b < a, and a == b.
@@ -2711,33 +2651,29 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             return TaskOutcome::Unknown(reason);
         }
 
-        let mut b1 = match state.clone_in(scratch) {
+        let mut b1 = match state.fork() {
             Ok(s) => s,
             Err(reason) => return TaskOutcome::Unknown(reason),
         };
-        let mut b2 = match state.clone_in(scratch) {
+        let mut b2 = match state.fork() {
             Ok(s) => s,
             Err(reason) => return TaskOutcome::Unknown(reason),
         };
         let mut b3 = state;
-        if b1.edges.try_push(DiffEdge { from: b, to: a, weight: -1 }).is_err()
-            || b2.edges.try_push(DiffEdge { from: a, to: b, weight: -1 }).is_err()
-            || b3.edges.try_push(DiffEdge { from: a, to: b, weight: 0 }).is_err()
-            || b3.edges.try_push(DiffEdge { from: b, to: a, weight: 0 }).is_err()
-        {
+        if (with alloc = scratch {
+            b1.edges.try_push(DiffEdge { from: b, to: a, weight: -1 }).is_err()
+                || b2.edges.try_push(DiffEdge { from: a, to: b, weight: -1 }).is_err()
+                || b3.edges.try_push(DiffEdge { from: a, to: b, weight: 0 }).is_err()
+                || b3.edges.try_push(DiffEdge { from: b, to: a, weight: 0 }).is_err()
+        }) {
             return TaskOutcome::Unknown(UnknownReason::AllocFailure);
         }
 
-        if queue
-            .try_push(TableauTask { goals: OwnVec::new_in(scratch), state: b3 })
-            .is_err()
-            || queue
-                .try_push(TableauTask { goals: OwnVec::new_in(scratch), state: b2 })
-                .is_err()
-            || queue
-                .try_push(TableauTask { goals: OwnVec::new_in(scratch), state: b1 })
-                .is_err()
-        {
+        if (with alloc = scratch {
+            queue.try_push(b3).is_err()
+                || queue.try_push(b2).is_err()
+                || queue.try_push(b1).is_err()
+        }) {
             return TaskOutcome::Unknown(UnknownReason::AllocFailure);
         }
         TaskOutcome::Expanded
@@ -2765,17 +2701,17 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         alloc: &BrandedAlloc<'id, Alloc<'alloc>>,
     ) -> Option<TaskOutcome<'id>> {
         let scratch = *alloc.alloc();
-        let intervals = match self.compute_term_intervals(state.edges.as_slice(), scratch) {
-            Ok(intervals) => intervals,
-            Err(reason) => return Some(TaskOutcome::Unknown(reason)),
-        };
+        let mut intervals = scratch_vec(scratch);
+        if let Err(reason) = self.compute_term_intervals(state.edges.as_slice(), scratch, &mut intervals) {
+            return Some(TaskOutcome::Unknown(reason));
+        }
         let n = self.terms.len();
 
         // Try upper-bound assignment (`hi[t]`) and lower-bound assignment (`lo[t]`) if all terms
         // have finite bounds and all difference edges & disequalities & congruence hold.
         for use_hi in [true, false] {
-            let mut vals: OwnVec<i128, Alloc<'alloc>> = OwnVec::new_in(scratch);
-            if vals.try_reserve(n).is_err() {
+            let mut vals = scratch_vec::<i128>(scratch);
+            if (with alloc = scratch { vals.try_reserve(n) }).is_err() {
                 return Some(TaskOutcome::Unknown(UnknownReason::AllocFailure));
             }
             let mut all_finite = true;
@@ -2783,7 +2719,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 let v = if use_hi { interval.hi } else { interval.lo };
                 match v {
                     Some(x) => {
-                        if vals.try_push(x).is_err() {
+                        if (with alloc = scratch { vals.try_push(x) }).is_err() {
                             return Some(TaskOutcome::Unknown(UnknownReason::AllocFailure));
                         }
                     }

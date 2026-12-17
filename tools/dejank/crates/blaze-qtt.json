@@ -54,6 +54,12 @@
         "crates/blaze-qtt/src/refine.rs",
         "crates/blaze-qtt/src/termination.rs"
       ]
+    },
+    {
+      "lane": "H373",
+      "summary": "Audited QTT, refinement and termination sources without source changes.",
+      "mechanism": "Found no legacy vectors, numeric or pointer casts, macro_rules! definitions or allow attributes. Checked conversions already report capacity and arena limits through the public errors. Static review only. No builds, checks or tests ran.",
+      "files": []
     }
   ],
   "open": [],
@@ -66,6 +72,7 @@
     "QTT multiplicity scaling, post-erasure validation, checked floor-div Bellman-Ford refinement discharging, and lexicographic termination checks fail closed on capacity/fuel exhaustion (#3910).",
     "Cross-crate audit in H76 (#3932) confirmed zero split-brain QTT/refinement conversion drift and zero BrandedAlloc::new usage.",
     "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3910, synced in #3932).",
-    "H312 safe-by-default audit hardened qtt.rs, refine.rs, and termination.rs with zero Stage-0 traps (static review only)."
+    "H312 safe-by-default audit hardened qtt.rs, refine.rs, and termination.rs with zero Stage-0 traps (static review only).",
+    "H373 found no container or cast migration needed."
   ]
 }

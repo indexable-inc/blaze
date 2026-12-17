@@ -89,6 +89,21 @@
         "crates/blaze-verify/src/tv_cert.rs",
         "crates/blaze-verify/src/vc.rs"
       ]
+    },
+    {
+      "lane": "H373",
+      "summary": "Migrated or eliminated 82 stored-vector construction sites and removed ten numeric casts.",
+      "mechanism": "Used capability vectors and explicit cleanup for solver, rewrite, specification, hint, SMT and verification condition scratch storage. Replaced certificate casts with typed conversions. Retained public error mappings. No macro_rules! definitions or allow attributes found. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-verify/src/hint.rs",
+        "crates/blaze-verify/src/lib.rs",
+        "crates/blaze-verify/src/rewrite.rs",
+        "crates/blaze-verify/src/smtlib2.rs",
+        "crates/blaze-verify/src/solver.rs",
+        "crates/blaze-verify/src/spec.rs",
+        "crates/blaze-verify/src/tv_cert.rs",
+        "crates/blaze-verify/src/vc.rs"
+      ]
     }
   ],
   "open": [],
@@ -100,6 +115,7 @@
   "conclusions": [
     "Unsafe deref proofs require DerefAccess bounds and k-induction seals all base LRAT certs 0..k (#3870).",
     "Wave-2 H22 audit cleared all P0/P1 SMT encoding, loop-havoc, termination-fuel, pattern-budget, and callee-digest issues (#3885).",
-    "H312 safe-by-default audit hardened 7 verification modules and propagated missing solver entries as Unknown with zero Stage-0 traps (static review only)."
+    "H312 safe-by-default audit hardened 7 verification modules and propagated missing solver entries as Unknown with zero Stage-0 traps (static review only).",
+    "H373 removed stored-vector construction from internal verification work and preserved public error contracts."
   ]
 }

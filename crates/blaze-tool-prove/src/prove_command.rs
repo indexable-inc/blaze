@@ -50,7 +50,7 @@ use blaze_lir::simplify::cert_validate::{
 use blaze_lir::simplify::certified_opt::verify_optimizer_rewrite_suite;
 use blaze_lir::{Flags as LirFlags, IntCond, Op, Ty as LirTy};
 use blaze_manifest::layout::{
-    Entry as LayoutEntry, Layout, Need as LayoutNeed, Pass as LayoutPass, Units as LayoutUnits,
+    Layout, Need as LayoutNeed, Pass as LayoutPass, Units as LayoutUnits,
 };
 use blaze_own::cap::{BTreeMap, String as CapString};
 #[cfg(test)]
@@ -81,13 +81,13 @@ pub use crate::verification_body::{prove_verification_body, prove_verification_m
 use crate::guarded::{Guarded, Scratch, dedup_sorted, format_into, format_scratch, guard};
 
 /// Default LCF proof search step budget for `blaze prove`.
-const DEFAULT_FUEL: u32 = 8_000;
+const DEFAULT_FUEL: u64 = 8_000;
 
 /// Default deterministic SplitMix64 seed for falsify-first sampling.
 const DEFAULT_SEED: u64 = 0;
 
 const DEFAULT_BUDGET: ProveBudget = ProveBudget {
-    step_fuel: DEFAULT_FUEL as u64,
+    step_fuel: DEFAULT_FUEL,
     conflict_fuel: ProveBudget::DEFAULT.conflict_fuel,
     seed: DEFAULT_SEED,
 };
@@ -408,12 +408,16 @@ fn parse_prove_args<'a, 'f>(
     };
 
     let seed = parsed.opt("seed").map_or(Ok(DEFAULT_SEED), |raw| {
-        raw.parse().map_err(|_| CliError::Usage("`blaze prove --seed` takes an unsigned 64-bit integer"))
+        raw.parse().map_err(|source| CliError::Number {
+            what: "`blaze prove --seed` takes an unsigned 64-bit integer",
+            source,
+        })
     })?;
     let budget = match parsed.opt("fuel") {
         Some(raw) => {
-            let fuel: u32 = raw.parse().map_err(|_| {
-                CliError::Usage("`blaze prove --fuel` takes a non-negative integer")
+            let fuel: u32 = raw.parse().map_err(|source| CliError::Number {
+                what: "`blaze prove --fuel` takes a non-negative integer",
+                source,
             })?;
             ProveBudget::from_fuel(u64::from(fuel), seed)
         }
@@ -7869,7 +7873,8 @@ impl<'r, 'f> VerifyScan<'r, 'f> {
         if !matches!(pre_stamp, Some((expected, _)) if usize::try_from(expected) == Ok(len)) {
             return Err(CliError::Text { what: "missing source metadata or source length changed during verification" });
         }
-        let text = core::str::from_utf8(self.scratch.as_slice()).map_err(|_| CliError::Text {
+        let text = core::str::from_utf8(self.scratch.as_slice()).map_err(|source| CliError::Utf8 {
+            source,
             what: "source file is not valid UTF-8",
         })?;
         if let Some(audit_out) = self.tcb_audit.as_deref_mut() {
@@ -7984,7 +7989,8 @@ impl<'r, 'f> VerifyScan<'r, 'f> {
                 (folder, leaf)
             };
             let home = if parent.is_empty() { "/" } else { parent };
-            let dir = fs.home(self.cx, home, &Path::new(name)?).map_err(|_| CliError::Text {
+            let dir = fs.home(self.cx, home, &Path::new(name)?).map_err(|source| CliError::Home {
+                source,
                 what: "prove target directory could not be opened",
             })?;
             if is_file {
@@ -8151,7 +8157,7 @@ fn read_manifest_pkg_name<'f>(
 
 /// Resolves a manifest table index from `units.manifests` without unchecked casts or silent drops.
 fn manifest_str<'a>(units: &'a LayoutUnits<'a>, id: u32) -> Result<&'a str, CliError> {
-    let idx = usize::try_from(id).map_err(|_| CliError::Text { what: "manifest index overflow" })?;
+    let idx = usize::try_from(id).map_err(|source| CliError::Index { what: "manifest index overflow", source })?;
     units.manifests.get(idx).map(|s| s.as_str()).filter(|s| !s.is_empty())
         .ok_or(CliError::Text { what: "missing verification manifest" })
 }
@@ -8182,7 +8188,8 @@ fn with_verify_layout<'f, T>(
                     let mut bytes = Bytes::new_in(frame, "verify layout manifest");
                     let text: Option<&'f str> = match root.read_all(cx, &Path::new(path.as_str())?, &mut bytes) {
                         Ok(_) => {
-                            let s = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text {
+                            let s = core::str::from_utf8(bytes.as_slice()).map_err(|source| CliError::Utf8 {
+                                source,
                                 what: "a manifest is not UTF-8",
                             })?;
                             Some(&*frame.alloc_str(s))
@@ -8195,12 +8202,7 @@ fn with_verify_layout<'f, T>(
                         .map_err(|e| CliError::Program(crate::ManifestRefused::of(&e, frame)))?;
                 }
                 LayoutNeed::Listing(dir) => {
-                    let listing = crate::sweep::list_dir(cx, root, dir.as_str(), frame)?;
-                    let entries: Option<Scratch<'f, LayoutEntry<'_>>> = listing.as_ref().map(|listing| {
-                        let mut out = with alloc = Alloc::of(frame) { Scratch::with_capacity(listing.dirs.len().min(4096)) };
-                        with alloc = Alloc::of(frame) { out.extend_from_iter(listing.entries().map(|(name, is_dir)| LayoutEntry { name, is_dir })) };
-                        out
-                    });
+                    let entries = crate::sweep::list_dir(cx, root, dir.as_str(), frame)?;
                     layout.listing(dir.as_str(), entries.as_ref().map(|entries| entries.as_slice()));
                 }
             }
@@ -8347,7 +8349,7 @@ fn resolve_check_verify_scope<'a, 'f>(
                     return Err(CliError::Program(crate::ManifestRefused::of(&e, frame)));
                 }
             }
-            Err(_) => return Err(CliError::Text { what: "verification manifest is not UTF-8" }),
+            Err(source) => return Err(CliError::Utf8 { what: "verification manifest is not UTF-8", source }),
         },
         Err(e) => return Err(CliError::Fs(e)),
     }
@@ -9090,7 +9092,8 @@ fn open_or_create_export_dir(
         let leaf_path = Path::new(leaf)?;
         let dir = fs
             .home(cx, parent, &leaf_path)
-            .map_err(|_| CliError::Text {
+            .map_err(|source| CliError::Home {
+                source,
                 what: "--export-certs directory could not be opened",
             })?;
         return Ok(dir);
@@ -9209,8 +9212,8 @@ fn write_json_escaped(out: &mut Guarded<'_, CapString>, s: &str) {
             '\n' => with alloc = out.1 { out.0.push_str("\\n") },
             '\r' => with alloc = out.1 { out.0.push_str("\\r") },
             '\t' => with alloc = out.1 { out.0.push_str("\\t") },
-            c if (c as u32) < 0x20 => {
-                with alloc = out.1 { format_into(&mut out.0, format_args!("\\u{:04x}", c as u32)); }
+            c if c < ' ' => {
+                with alloc = out.1 { format_into(&mut out.0, format_args!("\\u{:04x}", u32::from(c))); }
             }
             c => with alloc = out.1 { out.0.push(c) },
         }
@@ -9556,7 +9559,8 @@ fn read_pcc_file<'a>(
         let parent = if parent.is_empty() { "/" } else { parent };
         let dir = fs
             .home(cx, parent, &Path::new(name)?)
-            .map_err(|_| CliError::Text {
+            .map_err(|source| CliError::Home {
+                source,
                 what: "--verify-pcc parent directory could not be opened",
             })?;
         dir.read_all(cx, &Path::new(leaf)?, &mut raw_bytes)?;
@@ -9570,7 +9574,8 @@ fn read_pcc_file<'a>(
             what: "--verify-pcc file exceeds size limit",
         });
     }
-    let text = core::str::from_utf8(raw_bytes.as_slice()).map_err(|_| CliError::Text {
+    let text = core::str::from_utf8(raw_bytes.as_slice()).map_err(|source| CliError::Utf8 {
+        source,
         what: "--verify-pcc file is not valid UTF-8",
     })?;
     Ok(copy_text(text, alloc))
@@ -10427,11 +10432,11 @@ fn half_fixed(x: i32) -> (r: i32)
         };
         assert_eq!(
             parse_budget(&["blaze", "prove"]),
-            ProveBudget::new(u64::from(DEFAULT_FUEL), 20_000, DEFAULT_SEED),
+            ProveBudget::new(DEFAULT_FUEL, 20_000, DEFAULT_SEED),
         );
         assert_eq!(
             parse_budget(&["blaze", "prove", "--seed", "37"]),
-            ProveBudget::new(u64::from(DEFAULT_FUEL), 20_000, 37),
+            ProveBudget::new(DEFAULT_FUEL, 20_000, 37),
         );
         assert_eq!(
             bv_options(ProveBudget::from_fuel(u64::MAX, 37), true).max_conflicts,

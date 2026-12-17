@@ -68,13 +68,11 @@ fn least_unsorted(m: usize) -> Vec<u64> {
 }
 
 /// The values a verdict's least tape holds, trailing zeros cut, or why there is none.
-fn least_of(verdict: &Verdict) -> Result<blaze_own::Vec<u64, crate::Root>, String> {
+fn least_of(verdict: &Verdict) -> Result<crate::tests::ScratchValues, String> {
     let Verdict::Failed(failed) = verdict else {
         return Err(format!("the search did not end `Failed`: {verdict:?}"));
     };
-    let mut values = blaze_own::Vec::new_in(crate::Root::default());
-    failed.least.values_in(&mut values);
-    Ok(values)
+    Ok(crate::tests::replay_values(&failed.least))
 }
 
 /// Whether a search (with `plant`) over `body` ends on exactly `least`.
@@ -85,10 +83,10 @@ fn ends_on(
 ) -> Result<(), String> {
     let verdict = search_planted(Config::DEFAULT, plant, body);
     let values = least_of(&verdict)?;
-    match values == least {
+    match values.as_slice() == least {
         true => Ok(()),
         false => {
-            Err(format!("the search ended on {values:?}, not the least failing tape {least:?}"))
+            Err(format!("the search ended on {:?}, not the least failing tape {least:?}", values.as_slice()))
         }
     }
 }
@@ -365,7 +363,7 @@ fn a_given_seed_runs_alone_and_is_shrunk() {
     assert_eq!(phases.last(), Some(&Phase::Final));
     let Verdict::Failed(failed) = &verdict else { panic!("{verdict:?}") };
     assert_eq!((failed.seed, failed.case, failed.cases), (Some(7), 1, 1));
-    assert_eq!(least_of(&verdict).unwrap(), [1]);
+    assert_eq!(least_of(&verdict).unwrap().as_slice(), &[1]);
 }
 
 #[test]
@@ -375,7 +373,7 @@ fn a_given_tape_runs_alone_with_no_shrinking() {
     assert_eq!(phases, vec![Phase::Given]);
     let Verdict::Failed(failed) = &verdict else { panic!("{verdict:?}") };
     assert_eq!((failed.seed, failed.case, failed.cases, failed.shrink_runs), (None, 1, 1, 0));
-    assert_eq!(least_of(&verdict).unwrap(), [0, 5]);
+    assert_eq!(least_of(&verdict).unwrap().as_slice(), &[0, 5]);
 }
 
 #[test]
@@ -438,7 +436,7 @@ fn the_shrinker_never_proposes_a_tape_twice_nor_runs_past_its_budget() {
         }
         assert!(ended, "the shrinker with a budget of {budget} proposed past it");
         assert!(shrinker.runs() <= budget, "{} runs over a budget of {budget}", shrinker.runs());
-        assert_eq!(shrinker.runs() as usize, proposed.len());
+        assert_eq!(crate::board::at(shrinker.runs()), proposed.len());
     }
 }
 

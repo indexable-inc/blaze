@@ -3,7 +3,7 @@
 
 #[cfg(feature = "edge-first")]
 mod edge_first {
-    use blaze_own::testing::TestHeap;
+    use blaze_own::testing::heap;
     use blaze_rng::SplitMix64;
 
     use crate::search::{Broke, Config, Origin, Verdict};
@@ -104,8 +104,7 @@ mod edge_first {
             }
             let mut record = Record::new();
             subject.finish(&mut record);
-            let mut values = blaze_own::Vec::new_in(TestHeap);
-            record.values_in(&mut values);
+            let values = crate::tests::replay_values(&record);
             let again = draw_all(&Tape::replay(&values));
             if again == first {
                 Ok(())
@@ -135,15 +134,14 @@ mod edge_first {
         let Verdict::Failed(failed) = &verdict else {
             panic!("no case of {} repeated a key: {verdict:?}", Config::DEFAULT.cases)
         };
-        let mut values = blaze_own::Vec::new_in(TestHeap);
-        failed.least.values_in(&mut values);
+        let values = crate::tests::replay_values(&failed.least);
         let keys = keys_of(&Tape::replay(&values));
         let first = usize::try_from(failed.first_len).expect("a `u32` fits a 64-bit `usize`");
         println!(
             "shrunk from {first} to {} choices: keys {keys:?}",
             failed.least.choices.len()
         );
-        assert!(has_equal_pair(&keys), "the least tape {values:?} lost the repeat: {keys:?}");
+        assert!(has_equal_pair(&keys), "the least tape {:?} lost the repeat: {keys:?}", values.as_slice());
         assert!(
             failed.least.choices.len() < first,
             "the least tape ({} choices) is not smaller than the first failure ({first})",
@@ -196,18 +194,20 @@ mod edge_first {
             repetition,
         );
         let mut map = CountingMap::default();
-        let mut model: Vec<u64, TestHeap> = Vec::new_in(TestHeap);
+        let mut model = crate::tests::scratch_values();
         for (at, &(kind, key)) in ops.iter().enumerate() {
             match kind {
                 0 => {
                     map.insert(key);
                     if !model.contains(&key) {
-                        model.push(key);
+                        with alloc = heap().alloc() {
+                            model.push(key);
+                        }
                     }
                 }
                 1 => {
                     map.remove(key);
-                    model.retain(|held| *held != key);
+                    model.retain_mut(|held| *held != key);
                 }
                 _ => {}
             }

@@ -88,7 +88,7 @@ impl Descriptors {
     pub(super) fn forget(&mut self, name: &FileName) {
         let before = self.entries.len();
         self.entries.retain(|it| !it.name.is_under(name));
-        self.closed = self.closed.saturating_add((before - self.entries.len()) as u64);
+        self.closed = self.closed.saturating_add(crate::wide_len(before - self.entries.len()));
     }
 
     /// The names under `name` kept open and reading the file at their name, which another
@@ -116,7 +116,7 @@ impl Descriptors {
 
     /// Every descriptor closed: the process ended.
     pub(super) fn crash(&mut self) {
-        self.closed = self.closed.saturating_add(self.entries.len() as u64);
+        self.closed = self.closed.saturating_add(crate::wide_len(self.entries.len()));
         self.entries.clear();
     }
 

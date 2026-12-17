@@ -17,7 +17,7 @@ use core::ops::{BitAnd, BitOr};
 
 use blaze_machine::{Batch, BatchReady, Chain, ChainOutcome, Handler, Perform};
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, Brand, FixedVec, Share, Vec};
+use blaze_own::{Alloc, Brand, DropWith, FixedVec, LinearGuard, Share, cap::Vec, replace_linear};
 
 use super::{OpenFileEntry, OsError, OsErrorKind, Path, PathBuf, fmt_into, resolve_path};
 
@@ -522,19 +522,19 @@ pub trait DirectFsBackend {
     fn stat(&mut self, path: &FileName) -> Result<Option<Meta>, FsError>;
 }
 
-struct MemFile<'a> {
+struct MemFile {
     path: FileName,
     ino: u64,
-    live_bytes: Vec<u8, Alloc<'a>>,
-    flushed_bytes: Vec<u8, Alloc<'a>>,
+    live_bytes: Vec<u8>,
+    flushed_bytes: Vec<u8>,
     modified_ns: u64,
     changed_ns: u64,
 }
 
-struct DurableFile<'a> {
+struct DurableFile {
     path: FileName,
     ino: u64,
-    bytes: Vec<u8, Alloc<'a>>,
+    bytes: Vec<u8>,
     modified_ns: u64,
     changed_ns: u64,
 }
@@ -547,10 +547,30 @@ struct DurableFile<'a> {
 /// - [`InMemoryDirectFs::crash`] drops every unsynced name and every unflushed byte.
 pub struct InMemoryDirectFs<'a> {
     alloc: Alloc<'a>,
-    live: Vec<MemFile<'a>, Alloc<'a>>,
-    durable: Vec<DurableFile<'a>, Alloc<'a>>,
+    live: Vec<MemFile>,
+    durable: Vec<DurableFile>,
     next_ino: u64,
     tick: u64,
+}
+
+impl DropWith<Alloc<'_>> for MemFile {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.live_bytes.drop_with(alloc);
+        self.flushed_bytes.drop_with(alloc);
+    }
+}
+
+impl DropWith<Alloc<'_>> for DurableFile {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.bytes.drop_with(alloc);
+    }
+}
+
+impl Drop for InMemoryDirectFs<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.live, Vec::new()).drop_with_alloc_elems(self.alloc);
+        replace_linear(&mut self.durable, Vec::new()).drop_with_alloc_elems(self.alloc);
+    }
 }
 
 impl<'a> InMemoryDirectFs<'a> {
@@ -558,8 +578,8 @@ impl<'a> InMemoryDirectFs<'a> {
     pub fn new(alloc: Alloc<'a>) -> Self {
         Self {
             alloc,
-            live: Vec::new_in(alloc),
-            durable: Vec::new_in(alloc),
+            live: Vec::new(),
+            durable: Vec::new(),
             next_ino: 1,
             tick: 1,
         }
@@ -568,16 +588,24 @@ impl<'a> InMemoryDirectFs<'a> {
     /// Simulates a sudden power loss: discards all volatile state and restores only flushed bytes
     /// whose names were made durable via [`DirectFsBackend::sync_dir`].
     pub fn crash(&mut self) {
-        self.live.clear();
-        for entry in self.durable.as_slice() {
-            self.live.push(MemFile {
-                path: entry.path.share(),
-                ino: entry.ino,
-                live_bytes: Vec::from_slice_in(entry.bytes.as_slice(), self.alloc),
-                flushed_bytes: Vec::from_slice_in(entry.bytes.as_slice(), self.alloc),
-                modified_ns: entry.modified_ns,
-                changed_ns: entry.changed_ns,
-            });
+        while let Some(old) = self.live.pop() {
+            old.drop_with(self.alloc);
+        }
+        let teardown = self.alloc;
+        with alloc = self.alloc {
+            self.live.reserve(self.durable.len());
+            for entry in self.durable.as_slice() {
+                // Protect the first copy if allocating the second one unwinds.
+                let live = LinearGuard::new(Vec::from_slice(entry.bytes.as_slice()), |v| v.drop_with(teardown));
+                self.live.push(MemFile {
+                    path: entry.path.share(),
+                    ino: entry.ino,
+                    flushed_bytes: Vec::from_slice(entry.bytes.as_slice()),
+                    live_bytes: LinearGuard::dismiss(live),
+                    modified_ns: entry.modified_ns,
+                    changed_ns: entry.changed_ns,
+                });
+            }
         }
     }
 
@@ -635,14 +663,16 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         }
         let ino = self.next_ino()?;
         let tick = self.next_tick();
-        self.live.push(MemFile {
-            path: path.share(),
-            ino,
-            live_bytes: Vec::new_in(self.alloc),
-            flushed_bytes: Vec::new_in(self.alloc),
-            modified_ns: tick,
-            changed_ns: tick,
-        });
+        with alloc = self.alloc {
+            self.live.push(MemFile {
+                path: path.share(),
+                ino,
+                live_bytes: Vec::new(),
+                flushed_bytes: Vec::new(),
+                modified_ns: tick,
+                changed_ns: tick,
+            });
+        }
         Ok(())
     }
 
@@ -703,12 +733,12 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
             return Err(FsError::NotFound { path: path.share() });
         };
         if end > entry.live_bytes.len() {
-            let additional = end - entry.live_bytes.len();
-            entry.live_bytes.try_reserve(additional).map_err(|error| FsError::Io {
-                path: Some(path.share()),
-                message: fmt_into(format_args!("growing in-memory file to {end} bytes: {error}")),
-            })?;
-            entry.live_bytes.resize(end, 0);
+            with alloc = self.alloc {
+                entry.live_bytes.try_resize(end, 0).map_err(|error| FsError::Io {
+                    path: Some(path.share()),
+                    message: fmt_into(format_args!("growing in-memory file to {end} bytes: {error}")),
+                })?;
+            }
         }
         if let Some(dst_slice) = entry.live_bytes.as_mut_slice().get_mut(start..end) {
             dst_slice.copy_from_slice(src);
@@ -726,12 +756,15 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         };
         let ino = entry.ino;
         let modified_ns = entry.modified_ns;
-        let snapshot = Vec::from_slice_in(entry.live_bytes.as_slice(), self.alloc);
-        entry.flushed_bytes = snapshot;
+        with alloc = self.alloc {
+            let snapshot = Vec::from_slice(entry.live_bytes.as_slice());
+            replace_linear(&mut entry.flushed_bytes, snapshot).drop_with(self.alloc);
+        }
         // If this inode's directory entry is already durable, flushing updates its on-disk bytes.
         for dur in self.durable.as_mut_slice() {
             if dur.ino == ino {
-                dur.bytes = Vec::from_slice_in(entry.flushed_bytes.as_slice(), self.alloc);
+                let bytes = with alloc = self.alloc { Vec::from_slice(entry.flushed_bytes.as_slice()) };
+                replace_linear(&mut dur.bytes, bytes).drop_with(self.alloc);
                 dur.modified_ns = modified_ns;
             }
         }
@@ -742,25 +775,19 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         let Some(from_idx) = self.find_live(from) else {
             return Err(FsError::NotFound { path: from.share() });
         };
-        if from == to {
-            let tick = self.next_tick();
-            if let Some(entry) = self.live.get_mut(from_idx) {
-                entry.changed_ns = tick;
-            }
-            return Ok(());
-        }
+        let replaced = if from == to { None } else { self.find_live(to) };
         let tick = self.next_tick();
-        if let Some(to_idx) = self.find_live(to) {
-            let mut entry = self.live.remove_swap(from_idx);
-            let actual_to = if to_idx == self.live.len() { from_idx } else { to_idx };
+        let Some(entry) = self.live.get_mut(from_idx) else {
+            return Err(FsError::NotFound { path: from.share() });
+        };
+        if from != to {
             entry.path = to.share();
-            entry.changed_ns = tick;
-            if let Some(slot) = self.live.get_mut(actual_to) {
-                *slot = entry;
-            }
-        } else if let Some(entry) = self.live.get_mut(from_idx) {
-            entry.path = to.share();
-            entry.changed_ns = tick;
+        }
+        entry.changed_ns = tick;
+        if let Some(to_idx) = replaced {
+            // Both indices came from this unchanged list. Keep the source in the target slot.
+            self.live.as_mut_slice().swap(from_idx, to_idx);
+            self.live.remove_swap(from_idx).drop_with(self.alloc);
         }
         Ok(())
     }
@@ -769,20 +796,24 @@ impl<'a> DirectFsBackend for InMemoryDirectFs<'a> {
         let mut i = 0;
         while i < self.durable.len() {
             if self.durable.get(i).is_some_and(|d| Self::path_in_dir(&d.path, dir)) {
-                let _ = self.durable.remove_swap(i);
+                self.durable.remove_swap(i).drop_with(self.alloc);
             } else {
                 i += 1;
             }
         }
         for entry in self.live.as_slice() {
             if Self::path_in_dir(&entry.path, dir) {
-                self.durable.push(DurableFile {
-                    path: entry.path.share(),
-                    ino: entry.ino,
-                    bytes: Vec::from_slice_in(entry.flushed_bytes.as_slice(), self.alloc),
-                    modified_ns: entry.modified_ns,
-                    changed_ns: entry.changed_ns,
-                });
+                with alloc = self.alloc {
+                    // Take the slot before transferring an owned byte buffer.
+                    self.durable.reserve(1);
+                    self.durable.push(DurableFile {
+                        path: entry.path.share(),
+                        ino: entry.ino,
+                        bytes: Vec::from_slice(entry.flushed_bytes.as_slice()),
+                        modified_ns: entry.modified_ns,
+                        changed_ns: entry.changed_ns,
+                    });
+                }
             }
         }
         Ok(())
@@ -1102,7 +1133,7 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
         let want = if pre_sized { buf.len() } else { buf.capacity() };
         let want = want.min(usize::try_from(u32::MAX).unwrap_or(usize::MAX));
         if !pre_sized {
-            buf.bytes.resize(want, 0);
+            buf.resize_zero(want);
         }
         let result = match buf.as_mut_slice().get_mut(..want) {
             Some(dst) => self.backend.read_at(&path, at.0, dst),
@@ -1235,7 +1266,8 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
         let items = super::handler::indexed_stats(batch).map_err(DirectFsHandlerError::TableFull)?;
         for (index, req) in items {
             let answer = self.exec_stat(req)?;
-            let _ = ready.push(BatchReady { index, answer });
+            ready.push(BatchReady { index, answer })
+                .map_err(super::handler::batch_full).map_err(DirectFsHandlerError::TableFull)?;
         }
         Ok(ready)
     }

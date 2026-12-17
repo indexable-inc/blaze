@@ -124,7 +124,7 @@ fn sleep(ms: u32) {
 /// on `clock`, using `WaitOnAddress` (`blaze_sys::windows::park`) with recomputed timeouts.
 pub(crate) fn wait_shared(
     what: &'static str,
-    word: &core::sync::atomic::AtomicU64,
+    word: &AtomicU64,
     expected: u32,
     deadline: Deadline,
     clock: &impl Clock,
@@ -137,7 +137,7 @@ pub(crate) fn wait_shared(
     }
     // SAFETY: `word` is an aligned 8-byte `AtomicU64` on little-endian Windows, so its low
     // 4 bytes form a valid aligned `AtomicU32` for `WaitOnAddress`.
-    let low = unsafe { &*(word as *const AtomicU64).cast::<AtomicU32>() };
+    let low = unsafe { &*word.as_ptr().cast::<AtomicU32>() };
     until(what, clock, Some(deadline), |left| {
         match blaze_sys::windows::park(low, expected, ms(left)) {
             Ok(blaze_sys::windows::ParkOutcome::Woken) => Ok(Once::Ready(())),
@@ -148,7 +148,7 @@ pub(crate) fn wait_shared(
 }
 
 /// Wakes every thread sleeping in [`wait_shared`] on `word` via `WakeByAddressAll`.
-pub(crate) fn wake_shared(word: &core::sync::atomic::AtomicU64) {
+pub(crate) fn wake_shared(word: &AtomicU64) {
     const {
         assert!(
             cfg!(target_endian = "little"),
@@ -157,6 +157,6 @@ pub(crate) fn wake_shared(word: &core::sync::atomic::AtomicU64) {
     }
     // SAFETY: `word` is an aligned 8-byte `AtomicU64` on little-endian Windows; its low 4
     // bytes are the exact address passed to `WaitOnAddress` in `wait_shared`.
-    let low = unsafe { &*(word as *const AtomicU64).cast::<AtomicU32>() };
+    let low = unsafe { &*word.as_ptr().cast::<AtomicU32>() };
     blaze_sys::windows::unpark_all(low);
 }

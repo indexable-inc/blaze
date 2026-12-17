@@ -16,9 +16,11 @@
 
 use std::{ffi::CStr, mem, os::fd::OwnedFd};
 
-use blaze_mem::{Handle, MemError, RegionVec, Slab, Tag as MemTag};
+use blaze_mem::{Handle, MemError, Slab, Tag as MemTag};
 
-use crate::{FileName, Tag};
+use blaze_own::{AllocFailure, LenIdx as _, cap};
+
+use crate::{FileName, Tag, region_alloc::RegionAlloc};
 
 /// What a request is, the `u8` tag its [`Hot::kind`] dispatches on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -262,29 +264,40 @@ pub(super) type Id = Handle<Hot>;
 /// they are until the request ends.
 pub(super) struct Ops {
     hot: Slab<Hot>,
-    bufs: RegionVec<Vec<u8>>,
-    cold: RegionVec<Cold>,
+    bufs: cap::Vec<Vec<u8>>,
+    buf_alloc: RegionAlloc,
+    cold: cap::Vec<Cold>,
+    cold_alloc: RegionAlloc,
+}
+
+impl Drop for Ops {
+    fn drop(&mut self) {
+        self.buf_alloc.release(&mut self.bufs);
+        self.cold_alloc.release(&mut self.cold);
+    }
 }
 
 impl Ops {
     pub(super) fn new(max: u32) -> Result<Ops, MemError> {
         Ok(Ops {
             hot: Slab::new(max, MemTag::Io)?,
-            bufs: RegionVec::new(max as usize, MemTag::Io)?,
-            cold: RegionVec::new(max as usize, MemTag::Io)?,
+            buf_alloc: RegionAlloc::for_array::<Vec<u8>>(max.to_usize(), MemTag::Io)?,
+            cold_alloc: RegionAlloc::for_array::<Cold>(max.to_usize(), MemTag::Io)?,
+            bufs: cap::Vec::new(),
+            cold: cap::Vec::new(),
         })
     }
 
     pub(super) fn insert(&mut self, hot: Hot, buf: Vec<u8>, cold: Cold) -> Id {
         let id = self.hot.insert(hot);
-        let at = id.index() as usize;
+        let at = id.index().to_usize();
         // A slab grows by one slot at a time, so a new slot is the columns' next.
         if let (Some(bytes), Some(record)) = (self.bufs.get_mut(at), self.cold.get_mut(at)) {
             *bytes = buf;
             *record = cold;
         } else {
-            self.bufs.push(buf);
-            self.cold.push(cold);
+            self.buf_alloc.push_or_fail(&mut self.bufs, buf);
+            self.cold_alloc.push_or_fail(&mut self.cold, cold);
         }
         id
     }
@@ -317,30 +330,30 @@ impl Ops {
     #[inline]
     pub(super) fn buf(&self, id: Id) -> Option<&Vec<u8>> {
         self.hot.get(id)?;
-        self.bufs.get(id.index() as usize)
+        self.bufs.get(id.index().to_usize())
     }
 
     #[inline]
     pub(super) fn buf_mut(&mut self, id: Id) -> Option<&mut Vec<u8>> {
         self.hot.get(id)?;
-        self.bufs.get_mut(id.index() as usize)
+        self.bufs.get_mut(id.index().to_usize())
     }
 
     #[inline]
     pub(super) fn cold(&self, id: Id) -> Option<&Cold> {
         self.hot.get(id)?;
-        self.cold.get(id.index() as usize)
+        self.cold.get(id.index().to_usize())
     }
 
     #[inline]
     pub(super) fn cold_mut(&mut self, id: Id) -> Option<&mut Cold> {
         self.hot.get(id)?;
-        self.cold.get_mut(id.index() as usize)
+        self.cold.get_mut(id.index().to_usize())
     }
 
     /// `id` taken out with its buffer and cold record; every handle to it is stale from now on.
     pub(super) fn remove(&mut self, id: Id) -> Option<(Hot, Vec<u8>, Cold)> {
-        let at = id.index() as usize;
+        let at = id.index().to_usize();
         let (buf, cold) = (self.bufs.get_mut(at)?, self.cold.get_mut(at)?);
         let hot = self.hot.remove(id)?;
         Some((hot, mem::take(buf), mem::replace(cold, Cold::EMPTY)))
@@ -361,7 +374,8 @@ impl Ops {
 /// emptied as it is next used, so a driver whose writes come and go reuses its first pages.
 /// An arena never moves as it grows, so a name stays where the kernel was told it is.
 pub(super) struct Paths {
-    arenas: [RegionVec<u8>; 2],
+    arenas: [cap::Vec<u8>; 2],
+    allocs: [RegionAlloc; 2],
     /// Requests holding names of each.
     live: [u32; 2],
     current: u8,
@@ -373,10 +387,44 @@ const NAMES: usize = 64 << 20;
 /// An arena's size past which the next names go into the other, once it is free.
 const TURN: usize = 1 << 20;
 
+impl Drop for Paths {
+    fn drop(&mut self) {
+        for (alloc, bytes) in self.allocs.iter().zip(&mut self.arenas) {
+            alloc.release(bytes);
+        }
+    }
+}
+
+/// A request may append bytes and roll back its own tail. Existing bytes can
+/// contain a statx result still being written by the kernel.
+pub(super) struct PathsArena<'a> {
+    bytes: &'a mut cap::Vec<u8>,
+    alloc: &'a RegionAlloc,
+    start: usize,
+}
+
+impl PathsArena<'_> {
+    pub(super) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub(super) fn extend(&mut self, bytes: &[u8]) -> Result<(), AllocFailure> {
+        self.alloc.extend(self.bytes, bytes)
+    }
+
+    pub(super) fn rollback(&mut self) {
+        self.bytes.truncate(self.start);
+    }
+}
+
 impl Paths {
     pub(super) fn new() -> Result<Paths, MemError> {
         Ok(Paths {
-            arenas: [RegionVec::new(NAMES, MemTag::Io)?, RegionVec::new(NAMES, MemTag::Io)?],
+            allocs: [
+                RegionAlloc::for_array::<u8>(NAMES, MemTag::Io)?,
+                RegionAlloc::for_array::<u8>(NAMES, MemTag::Io)?,
+            ],
+            arenas: [cap::Vec::new(), cap::Vec::new()],
             live: [0; 2],
             current: 0,
         })
@@ -399,14 +447,23 @@ impl Paths {
 
     /// The arena names are pushed into. Never read as a slice: the kernel writes into bytes of
     /// it (a request's `statx`) while other requests' names are read.
-    pub(super) fn arena(&mut self, arena: u8) -> &mut RegionVec<u8> {
+    pub(super) fn arena(&mut self, arena: u8) -> PathsArena<'_> {
         let [a, b] = &mut self.arenas;
-        if arena == 0 { a } else { b }
+        let [first, second] = &self.allocs;
+        let (bytes, alloc) = if arena == 0 { (a, first) } else { (b, second) };
+        PathsArena { start: bytes.len(), bytes, alloc }
     }
 
     /// The address of byte `at` of `arena`, which is below its length.
     pub(super) fn at(&self, arena: u8, at: u32) -> Option<*mut u8> {
-        Some(self.arenas.get(usize::from(arena))?.as_ptr_at(at as usize)?.as_ptr())
+        let bytes = self.arenas.get(usize::from(arena))?;
+        let at = at.to_usize();
+        if at >= bytes.len() {
+            return None;
+        }
+        // SAFETY: the byte is in the initialized prefix. Growth commits in place,
+        // and no reference to other requests' bytes is formed.
+        Some(unsafe { bytes.as_ptr().cast_mut().add(at) })
     }
 
     /// The NUL-terminated name at `at` of `arena`, which a request put there.
@@ -472,7 +529,8 @@ mod tests {
                         ops.insert(Hot::new(Tag(next), Kind::Read, next * 5), bytes.clone(), cold);
                     model.insert(next, (id, next * 5, bytes, next * 3));
                 } else {
-                    let key = *model.keys().nth(rng.below(model.len() as u64) as usize).unwrap();
+                    let index = usize::try_from(rng.below(crate::wide_len(model.len()))).unwrap();
+                    let key = *model.keys().nth(index).unwrap();
                     let (id, of, bytes, at) = model.remove(&key).unwrap();
                     let (hot, buf, cold) = ops.remove(id).expect("live");
                     assert_eq!((hot.tag, hot.of, buf, cold.at), (Tag(key), of, bytes, at));
@@ -496,18 +554,23 @@ mod tests {
     fn names_take_turns() {
         let mut names = Paths::new().unwrap();
         let first = names.begin();
-        names.arena(first).extend_from_slice(&[1; TURN]);
+        names.arena(first).extend(b"a\0").unwrap();
         names.hold(first);
+        let start = names.at(first, 0).unwrap();
+        assert!(names.at(first, 2).is_none());
+        assert_eq!(names.begin(), first);
+        names.arena(first).extend(&[1; TURN]).unwrap();
+        assert_eq!(names.at(first, 0), Some(start), "growth moved a live name");
         let second = names.begin();
         assert_ne!(first, second, "past its turn, with the other free");
-        assert!(names.arena(second).is_empty());
-        names.arena(second).extend_from_slice(b"a\0");
+        assert_eq!(names.arena(second).len(), 0);
+        names.arena(second).extend(b"a\0").unwrap();
         names.hold(second);
         assert_eq!(names.begin(), second, "the first is still held");
         names.release(first);
         names.release(second);
         assert_eq!(names.held(), [0, 0]);
         let again = names.begin();
-        assert!(names.arena(again).is_empty(), "nothing held: emptied as it is next used");
+        assert_eq!(names.arena(again).len(), 0, "nothing held: emptied as it is next used");
     }
 }

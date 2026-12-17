@@ -73,6 +73,7 @@ use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_mem::{Slab, Tag as MemTag};
 use crate::chan::{Receiver, Sender, TrySendError};
 use std::alloc::Global;
+use blaze_own::LenIdx as _;
 use blaze_sys::windows::{
     Handle, Socket,
     foundation::{
@@ -255,7 +256,7 @@ impl Request {
                     .ok_or_else(|| io::Error::other("read exceeded its requested length"))?
                     .min(bytes.capacity() - filled);
                 let into = bytes.spare_capacity_mut().as_mut_ptr().cast::<u8>();
-                let overlapped = head.reset(at.checked_add(filled as u64)
+                let overlapped = head.reset(at.checked_add(crate::wide_len(filled))
                     .ok_or_else(|| io::Error::other("read offset overflow"))?);
                 // SAFETY: an open overlapped handle (the file's, open while the request is on
                 // it), the `Vec`'s spare room of at least `rest` bytes, which the kernel only
@@ -271,7 +272,7 @@ impl Request {
                     .ok_or_else(|| io::Error::other("invalid write position"))?;
                 // All ones: at the end of the file, wherever that is when it is written.
                 let offset = match at {
-                    Some(start) => start.checked_add(*put as u64)
+                    Some(start) => start.checked_add(crate::wide_len(*put))
                         .ok_or_else(|| io::Error::other("write offset overflow"))?,
                     None => u64::MAX,
                 };
@@ -1234,9 +1235,7 @@ impl Iocp {
         let spawn = self.spawned(tag, Some(process), job, finish);
         let spawned = self.spawns.get_mut(spawn)
             .ok_or_else(|| io::Error::other("missing new spawn"))?;
-        let followed = usize::try_from(spawn.to_bits())
-            .map_err(|_| io::Error::other("spawn ID exceeds completion key width"))
-            .and_then(|key| process::follow(&spawned.job, &self.port, key))
+        let followed = process::follow(&spawned.job, &self.port, spawn.to_bits())
             .and_then(|()| {
                 let process = spawned.process.as_ref()
                     .ok_or_else(|| io::Error::other("missing started process"))?;
@@ -1328,9 +1327,7 @@ impl Iocp {
         let input = core::mem::take(&mut finish.command.stdin);
         let spawn = self.spawned(tag, None, job, finish);
         let spawned = self.spawns.get(spawn).ok_or_else(|| io::Error::other("missing new spawn"))?;
-        if let Err(error) = usize::try_from(spawn.to_bits())
-            .map_err(|_| io::Error::other("spawn ID exceeds completion key width"))
-            .and_then(|key| process::follow(&spawned.job, &self.port, key)) {
+        if let Err(error) = process::follow(&spawned.job, &self.port, spawn.to_bits()) {
             drop(remote);
             let Some(mut spawned) = self.spawns.remove(spawn) else { return Err(error) };
             abandon(None, &spawned.job, &mut spawned.finish, &mut self.dirs);
@@ -1760,13 +1757,14 @@ impl Iocp {
             return None;
         }
         let tag = request.tag;
+        let result = result.map(|got| got.to_usize());
         let code = result.as_ref().err().and_then(io::Error::raw_os_error)
             .map(|it| u32::from_ne_bytes(it.to_ne_bytes()));
         let after = 'step: {
             match &mut request.op {
                 Op::Read { bytes, want, .. } => {
                     let got = match result {
-                        Ok(got) => got as usize,
+                        Ok(got) => got,
                         Err(_) if code == Some(ERROR_HANDLE_EOF) => 0,
                         Err(error) => {
                             self.ready.push(failed(tag, error));
@@ -1792,7 +1790,7 @@ impl Iocp {
                             Done::Failed(IoError("the file took no more bytes".into()))
                         }
                         Ok(got) => {
-                            *put += got as usize;
+                            *put += got;
                             if *put < bytes.len() {
                                 break 'step After::Again;
                             }
@@ -1814,7 +1812,7 @@ impl Iocp {
                             // A buffer of nothing while stopping is the cancel, not a loss.
                             if !(stopping && got == 0) {
                                 let changed =
-                                    watching.take(got as usize, &mut self.paths, &mut self.scratch);
+                                    watching.take(got, &mut self.paths, &mut self.scratch);
                                 self.ready.push(Completion { tag, done: changed });
                             }
                             if !stopping {
@@ -1849,7 +1847,7 @@ impl Iocp {
                             // SAFETY: the read's completion was taken, so the kernel writes the
                             // buffer no more; it wrote `got` bytes of it.
                             let read = unsafe {
-                                core::slice::from_raw_parts(buffer.ptr(), (got as usize).min(BUFFER))
+                                core::slice::from_raw_parts(buffer.ptr(), got.min(BUFFER))
                             };
                             let into = if *err { &mut spawned.err } else { &mut spawned.out };
                             // alloc: the process's output, `Exit`'s payload, grown as it comes.
@@ -1872,7 +1870,7 @@ impl Iocp {
                     };
                     match result {
                         Ok(got) => {
-                            *put += got as usize;
+                            *put += got;
                             if got > 0 && *put < bytes.len() {
                                 break 'step After::Again;
                             }
@@ -1901,7 +1899,7 @@ impl Iocp {
                     }
                     match result {
                         Ok(got) if got > 0 => {
-                            *put += got as usize;
+                            *put += got;
                             if *put < frame.len() {
                                 break 'step After::Again;
                             }
@@ -1939,7 +1937,7 @@ impl Iocp {
                         Ok(got) => After::Answers {
                             warm,
                             buffer: *buffer,
-                            got: (got as usize).min(BUFFER),
+                            got: got.min(BUFFER),
                         },
                         // End of file (`ERROR_BROKEN_PIPE`) or an error: no more answers come.
                         Err(error) => After::Over(Then::Unanswered(warm, error)),
@@ -2001,7 +1999,7 @@ impl Iocp {
                             // bytes, at most `most`, from the start of the room it was given,
                             // `most` bytes of the spare room after the `Vec`'s length (reserved
                             // by `Iocp::recv`), and writes them no more.
-                            unsafe { bytes.set_len(bytes.len() + (got as usize).min(*most)) };
+                            unsafe { bytes.set_len(bytes.len() + got.min(*most)) };
                             Done::Read(core::mem::take(bytes))
                         }
                         // Hung up, here or by the peer: no more bytes.
@@ -2031,7 +2029,7 @@ impl Iocp {
                     let open = self.conns.get(conn).is_some_and(|it| !it.hung_up);
                     let done = match result {
                         Ok(got) => {
-                            *put += got as usize;
+                            *put += got;
                             if got > 0 && *put < bytes.len() && open {
                                 break 'step After::Again;
                             }
@@ -2161,7 +2159,7 @@ impl Iocp {
                 }
                 KEY_WAKE => {}
                 KEY_EXIT => {
-                    let id = SpawnId::from_bits(entry.lpOverlapped as usize as u64);
+                    let id = SpawnId::from_bits(crate::wide_len(entry.lpOverlapped.addr()));
                     let Some(spawned) = self.spawns.get_mut(id) else { continue };
                     spawned.exited = true;
                     self.finish_spawn(id);
@@ -2169,7 +2167,7 @@ impl Iocp {
                 // The warm launcher's process ended; one let go since is a stale handle. What it
                 // answered before is read to the end of its answers, which ends it then.
                 KEY_WARM => {
-                    let id = WarmId::from_bits(entry.lpOverlapped as usize as u64);
+                    let id = WarmId::from_bits(crate::wide_len(entry.lpOverlapped.addr()));
                     let Some(warm) = self.warms.get_mut(id) else { continue };
                     warm.exited = true;
                     if warm.unanswered.is_some() {
@@ -2177,7 +2175,7 @@ impl Iocp {
                     }
                 }
                 key if key >= KEY_JOB => {
-                    let Some(spawned) = self.spawns.get(SpawnId::from_bits(key as u64)) else {
+                    let Some(spawned) = self.spawns.get(SpawnId::from_bits(crate::wide_len(key))) else {
                         continue;
                     };
                     // Past its memory: the commit the job is refused is the backstop, and the

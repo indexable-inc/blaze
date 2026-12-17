@@ -9,7 +9,7 @@ use core::fmt;
 
 use blaze_int::Int;
 use blaze_own::{
-    BTreeMap, String, Vec,
+    BTreeMap, DropWith, Erased, LinearGuard, String, Vec, cap,
     planted::{NoPlant, Planted, Plants},
 };
 
@@ -361,10 +361,12 @@ impl<A: Allocator + Copy> CausalGraph<A> {
             }
         }
 
-        let mut ranked: Vec<(&str, &str, Accum), A> = Vec::new_in(alloc);
+        let arena = Erased::new(alloc);
+        let scratch = arena.handle();
+        let mut ranked = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(scratch));
         for (&(definer, cell), acc) in by_cell.iter() {
             if acc.identical_triggers > 0 {
-                ranked.push((definer, cell, *acc));
+                with alloc = scratch { ranked.push((definer, cell, *acc)); }
             }
         }
 
@@ -378,7 +380,7 @@ impl<A: Allocator + Copy> CausalGraph<A> {
 
         let keep = ranked.len().min(limit);
         let mut out = Vec::with_capacity_in(keep.min(crate::graph::INITIAL_ROWS), alloc);
-        for (definer, cell, acc) in ranked.into_iter().take(keep) {
+        for &(definer, cell, acc) in ranked.iter().take(keep) {
             let waste_pct = if acc.triggered_total == 0 {
                 0.0
             } else {
@@ -449,9 +451,15 @@ impl<A: Allocator + Copy> CausalGraph<A> {
 
         // Prepend in reverse index order so each depth bucket is already sorted.
         // Processing shallower buckets first resolves every parent before its children.
-        let mut heads = Vec::from_elem_in(n, n, alloc);
-        let mut next = Vec::from_elem_in(n, n, alloc);
         let Some(root) = self.rows.get(target) else { return Vec::new_in(alloc) };
+        let arena = Erased::new(alloc);
+        let scratch = arena.handle();
+        let mut heads = with alloc = scratch {
+            LinearGuard::new(cap::Vec::from_elem(n, n), move |v| v.drop_with(scratch))
+        };
+        let mut next = with alloc = scratch {
+            LinearGuard::new(cap::Vec::from_elem(n, n), move |v| v.drop_with(scratch))
+        };
         for (i, (row, link)) in self.rows.iter().zip(next.iter_mut()).enumerate().rev() {
             if row.depth > root.depth {
                 if let Some(head) = heads.get_mut(row.depth.widen_to::<usize>()) {
@@ -461,11 +469,13 @@ impl<A: Allocator + Copy> CausalGraph<A> {
             }
         }
 
-        let mut inside = Vec::from_elem_in(false, n, alloc);
+        let mut inside = with alloc = scratch {
+            LinearGuard::new(cap::Vec::from_elem(false, n), move |v| v.drop_with(scratch))
+        };
         let Some(seed) = inside.get_mut(target) else { return Vec::new_in(alloc) };
         *seed = true;
         let mut cone = Vec::new_in(alloc);
-        for mut node in heads {
+        for mut node in heads.iter().copied() {
             while node != n {
                 if let Some(parent) = self.attributed_parent(node) {
                     if inside.get(parent) == Some(&true) {
@@ -532,13 +542,17 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
         subtree_dur_ns: u64,
     }
     let initial = n.min(crate::graph::INITIAL_ROWS);
-    let mut nodes = Vec::with_capacity_in(initial, alloc);
+    let arena = Erased::new(alloc);
+    let scratch = arena.handle();
+    let mut nodes = with alloc = scratch {
+        LinearGuard::new(cap::Vec::with_capacity(initial), move |v| v.drop_with(scratch))
+    };
     let mut valid = true;
     let mut total = Some(0u64);
     for input in inputs {
         total = total.and_then(|sum| sum.checked_add(input.dur_ns));
         valid &= input.start_ns.checked_add(input.dur_ns).is_some();
-        nodes.push(Node {
+        let node = Node {
             state: Visit::Unseen,
             parent_idx: input.parent_idx,
             root_idx: 0,
@@ -547,13 +561,16 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
             fanout_total: 0,
             wasted_descendants: 0,
             subtree_dur_ns: input.dur_ns,
-        });
+        };
+        with alloc = scratch { nodes.push(node); }
     }
     valid &= total.is_some();
 
     // Pass 1: break cycles and resolve roots and depths with a three-color walk.
-    let mut order = Vec::with_capacity_in(initial, alloc);
-    let mut path: Vec<usize, A> = Vec::new_in(alloc);
+    let mut order = with alloc = scratch {
+        LinearGuard::new(cap::Vec::with_capacity(initial), move |v| v.drop_with(scratch))
+    };
+    let mut path = LinearGuard::new(cap::Vec::<usize>::new(), move |v| v.drop_with(scratch));
     for start in 0..n {
         let Some(first) = nodes.get(start) else { return invalid() };
         if first.state != Visit::Unseen {
@@ -567,12 +584,12 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
                 let Some(ancestor) = nodes.get(parent) else { return invalid() };
                 match ancestor.state {
                     Visit::Unseen => {
-                        path.push(cur);
+                        with alloc = scratch { path.push(cur); }
                         cur = parent;
                         continue;
                     }
                     Visit::Resolved => {
-                        path.push(cur);
+                        with alloc = scratch { path.push(cur); }
                         break;
                     }
                     Visit::Active => {}
@@ -596,7 +613,7 @@ pub fn attribute_causal_forest_planted<A: Allocator + Copy>(
             child.root_idx = ancestor.root_idx;
             child.depth = ancestor.depth.saturating_add(1);
             child.state = Visit::Resolved;
-            order.push(node);
+            with alloc = scratch { order.push(node); }
         }
     }
 

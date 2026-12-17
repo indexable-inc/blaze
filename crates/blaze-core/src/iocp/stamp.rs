@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use blaze_own::LenIdx as _;
 use blaze_sys::windows::{
     foundation::{
         ERROR_BAD_PATHNAME, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME,
@@ -244,7 +245,7 @@ fn entry(bytes: &[u8]) -> Option<(&[u8], Stamp)> {
     let i64_at = |at| word::<8>(bytes, at).map(i64::from_le_bytes);
     let u32_at = |at| word::<4>(bytes, at).map(u32::from_le_bytes);
     let attributes = u32_at(56)?;
-    let name_len = u32_at(60)? as usize;
+    let name_len = u32_at(60)?.to_usize();
     // A reparse point's tag is where its extended attributes' size would be (MS-FSCC 2.4.17).
     let tag = match attributes & FILE_ATTRIBUTE_REPARSE_POINT {
         0 => 0,
@@ -328,7 +329,7 @@ fn list(dir: &Path, name: &crate::DirName, buffer: &mut [u64]) -> io::Result<cra
             ))
         };
         loop {
-            let next = word::<4>(rest, 0).map(u32::from_le_bytes).ok_or_else(malformed)? as usize;
+            let next = word::<4>(rest, 0).map(u32::from_le_bytes).ok_or_else(malformed)?.to_usize();
             let record = match next {
                 0 => rest,
                 n => rest.get(..n).ok_or_else(malformed)?,

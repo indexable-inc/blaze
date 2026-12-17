@@ -217,13 +217,18 @@ impl Plan {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "too many environment entries"))?;
         // alloc: once per spawn, the environment as the system takes it.
         let mut envp = Vec::with_capacity(env.len().min(4096) + 1);
-        let name = |at: u32| env.get(at as usize).map(|(key, _)| key.as_bytes());
+        // The indices come from 0..count, where count was converted from env.len().
+        let entry = |at: u32| {
+            let index = usize::try_from(at).map_err(io::Error::other)?;
+            env.get(index).ok_or_else(|| io::Error::other("invalid environment index"))
+        };
+        let name = |at| entry(at).map_or(None, |(key, _)| Some(key.as_bytes()));
         blaze_mem::scratch::with_u32s(|order| {
             order.extend(0..count);
             order.sort_unstable_by(|&a, &b| name(a).cmp(&name(b)).then(a.cmp(&b)));
             let mut entries = order.iter().copied().peekable();
             while let Some(at) = entries.next() {
-                let (key, value) = env.get(at as usize).ok_or_else(|| io::Error::other("invalid environment index"))?;
+                let (key, value) = entry(at)?;
                 if matches!(entries.peek(), Some(&next) if name(next) == Some(key.as_bytes())) {
                     continue;
                 }
@@ -235,7 +240,7 @@ impl Plan {
         let dir = push(&mut bytes, &[program.dir.as_os_str().as_bytes()], "its directory")?;
         let base = bytes.as_ptr().cast::<core::ffi::c_char>();
         for pointer in argv.iter_mut().chain(envp.iter_mut()) {
-            *pointer = base.wrapping_add(*pointer as usize);
+            *pointer = base.wrapping_add((*pointer).addr());
         }
         argv.push(ptr::null());
         envp.push(ptr::null());
@@ -434,35 +439,25 @@ fn clone_on(
     fds: [RawFd; 3],
     ask: &ChildAsk<'_>,
 ) -> io::Result<Cloned> {
+    use blaze_own::{Alloc, DropWith, LinearGuard, cap};
+    use blaze_sys::linux::{Arg, Args};
+
     let form = start_form()?;
-    let mut argv_vec = blaze_own::Vec::new_in(blaze_own::SharedAlloc::global());
-    let mut envp_vec = blaze_own::Vec::new_in(blaze_own::SharedAlloc::global());
+    // Both argument lists live until vfork returns, so they can share one allocation.
+    let alloc = Alloc::global();
+    let mut args = LinearGuard::new(cap::Vec::<Arg<'_>>::new(), move |v| v.drop_with(alloc));
     let exec_args = if ask.confine.and_then(|c| c.exec_fd).is_some() {
-        argv_vec.reserve(plan.argv.len());
-        for &p in &plan.argv {
-            let arg = if p.is_null() {
-                blaze_sys::linux::Arg::END
+        let strings = plan.argv.iter().chain(&plan.envp).map(|&p| {
+            if p.is_null() {
+                Arg::END
             } else {
-                // SAFETY: `Plan` keeps every NUL-terminated argument string live until `clone_on` returns.
-                blaze_sys::linux::Arg::new(unsafe { CStr::from_ptr(p) })
-            };
-            argv_vec.push(arg);
-        }
-        envp_vec.reserve(plan.envp.len());
-        for &p in &plan.envp {
-            let arg = if p.is_null() {
-                blaze_sys::linux::Arg::END
-            } else {
-                // SAFETY: `Plan` keeps every NUL-terminated env string live until `clone_on` returns.
-                blaze_sys::linux::Arg::new(unsafe { CStr::from_ptr(p) })
-            };
-            envp_vec.push(arg);
-        }
-        let argv = blaze_sys::linux::Args::new(argv_vec.as_slice())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid execveat argv"))?;
-        let envp = blaze_sys::linux::Args::new(envp_vec.as_slice())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid execveat envp"))?;
-        Some((argv, envp))
+                // SAFETY: Plan owns each NUL-terminated string through the vfork call.
+                Arg::new(unsafe { CStr::from_ptr(p) })
+            }
+        });
+        with alloc = alloc { args.try_extend_from_iter(strings) }.map_err(io::Error::other)?;
+        let (argv, envp) = args.as_slice().split_at(plan.argv.len());
+        Some((Args::new(argv).map_err(os_error)?, Args::new(envp).map_err(os_error)?))
     } else {
         None
     };
@@ -731,7 +726,7 @@ fn posix_spawn(
     // SAFETY: as above.
     check(unsafe { proc::posix_spawnattr_setsigmask(&mut attr.0, &none) })?;
     let signals = core::ffi::c_short::try_from(proc::POSIX_SPAWN_SETSIGDEF | proc::POSIX_SPAWN_SETSIGMASK)
-        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
     let flags = CLOEXEC_DEFAULT | signals
         | if session {
             SETSID

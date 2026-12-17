@@ -184,7 +184,7 @@ impl Reserve {
         let planted = self.planted();
         match (self.step, done) {
             (Step::Mapping, Done::MappedWrite(mapping)) => {
-                if mapping.len() as u64 != self.room {
+                if crate::wide_len(mapping.len()) != self.room {
                     return Err(self.error(Why::Answer("a mapping of another length")));
                 }
                 self.step = Step::Mapped;

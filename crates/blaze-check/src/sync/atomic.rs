@@ -243,7 +243,9 @@ macro_rules! atomic_int {
         impl Word for $int {
             fn encode(self) -> Value {
                 // Widen with the same signedness, preserving sign extension in history.
-                Value::Bits(u64::from_ne_bytes((self as $wide).to_ne_bytes()))
+                let wide = <$wide>::try_from(self)
+                    .unwrap_or_else(|_| crate::fail("atomic word exceeds history width"));
+                Value::Bits(u64::from_ne_bytes(wide.to_ne_bytes()))
             }
 
             fn decode(value: Value) -> Result<Self, String> {
@@ -252,7 +254,7 @@ macro_rules! atomic_int {
                 };
                 let wide = <$wide>::from_ne_bytes(bits.to_ne_bytes());
                 <$int>::try_from(wide)
-                    .map_err(|_| format!("atomic history {wide} outside {}", stringify!($int)))
+                    .map_err(|error| format!("atomic history {wide} outside {}: {error}", stringify!($int)))
             }
         }
 

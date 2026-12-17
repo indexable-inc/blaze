@@ -21,7 +21,7 @@ pub(crate) enum Value {
 pub(crate) const HISTORY: usize = 128;
 
 const UNSEEN: u32 = u32::MAX;
-const _: () = assert!(MAX_THREADS <= u8::BITS as usize, "weak CAS needs one bit per thread");
+const _: () = assert!(MAX_THREADS <= core::mem::size_of::<u8>() * 8, "weak CAS needs one bit per thread");
 
 #[derive(Clone, Debug)]
 pub(crate) struct Store {
@@ -168,7 +168,7 @@ impl Runtime {
         atomic.accessed.set(thread, clock.get(thread));
         *atomic.accessed_at.get_mut(thread).ok_or("invalid atomic access lane")? = Some(at);
         if dirty {
-            restart(&mut self.histories, obj as usize, real);
+            restart(&mut self.histories, crate::index(obj), real);
         }
         Ok(())
     }
@@ -205,7 +205,7 @@ impl Runtime {
         if let Some(index) = self.choose_read(obj, failure, Some((current, weak)))? {
             let old = self.observe(obj, index, failure)?;
             if old == current {
-                let store = self.histories.get_mut(obj as usize).and_then(|stores| stores.get_mut(index))
+                let store = self.histories.get_mut(crate::index(obj)).and_then(|stores| stores.get_mut(index))
                     .ok_or("missing CAS store")?;
                 store.spurious |= 1 << thread;
             }
@@ -223,7 +223,7 @@ impl Runtime {
     ) -> Result<Option<usize>, String> {
         let thread = self.current();
         let th = self.threads.get(thread).ok_or("invalid load thread")?;
-        let stores = self.histories.get(obj as usize).ok_or("missing atomic history")?;
+        let stores = self.histories.get(crate::index(obj)).ok_or("missing atomic history")?;
         let latest = stores.back().ok_or("empty atomic history")?;
         let newest = stores.len() - 1;
         let success = usize::from(cas.is_some_and(|(expected, _)| latest.value == expected));
@@ -257,8 +257,8 @@ impl Runtime {
         if len == 0 {
             return Err(format!("atomic {obj} has no coherent read choice"));
         }
-        let len = u16::try_from(len).map_err(|_| {
-            format!("atomic {obj} has {len} read choices, exceeding the replay format")
+        let len = u16::try_from(len).map_err(|error| {
+            format!("atomic {obj} has {len} read choices, exceeding the replay format: {error}")
         })?;
         let choice = self.path.branch_load(len).map_err(|stuck| self.stuck(stuck))?;
         match choice.checked_sub(success) {
@@ -271,7 +271,7 @@ impl Runtime {
     fn observe(&mut self, obj: u32, index: usize, ord: Ordering) -> Result<Value, String> {
         let thread = self.current();
         let th = self.threads.get_mut(thread).ok_or("invalid load thread")?;
-        let store = self.histories.get_mut(obj as usize).and_then(|stores| stores.get_mut(index))
+        let store = self.histories.get_mut(crate::index(obj)).and_then(|stores| stores.get_mut(index))
             .ok_or("missing observed store")?;
         let loaded = store.loaded.get_mut(thread).ok_or("invalid load lane")?;
         if *loaded == UNSEEN {
@@ -304,7 +304,7 @@ impl Runtime {
         let clock = th.clock;
         let mut sync = if releases(ord) { clock } else { th.fence_release };
         self.atomic_mut(obj)?.written.set(thread, clock.get(thread));
-        let stores = self.histories.get_mut(obj as usize).ok_or("missing atomic history")?;
+        let stores = self.histories.get_mut(crate::index(obj)).ok_or("missing atomic history")?;
         // Rust follows C++20: only an RMW carries forward the release sequences
         // of the store it read, even when the same thread wrote both values.
         if rmw {
@@ -341,7 +341,7 @@ impl Runtime {
     ) -> Result<Result<Value, Value>, String> {
         let thread = self.current();
         self.atomic_access(obj, thread, at, real)?;
-        let stores = self.histories.get(obj as usize).ok_or("missing RMW history")?;
+        let stores = self.histories.get(crate::index(obj)).ok_or("missing RMW history")?;
         let newest = stores.back().ok_or("empty RMW history")?;
         let index = stores.len() - 1;
         let old = newest.value;
@@ -407,7 +407,7 @@ impl Runtime {
         if core::mem::replace(&mut atomic.dirty, true) {
             return Ok(real);
         }
-        self.histories.get(obj as usize).and_then(|stores| stores.back())
+        self.histories.get(crate::index(obj)).and_then(|stores| stores.back())
             .map(|store| store.value).ok_or_else(|| format!("atomic {obj} has no store"))
     }
 
@@ -432,7 +432,7 @@ impl Runtime {
         if atomic.dirty {
             return Ok(real);
         }
-        self.histories.get(obj as usize).and_then(|stores| stores.back())
+        self.histories.get(crate::index(obj)).and_then(|stores| stores.back())
             .map(|store| store.value).ok_or_else(|| format!("atomic {obj} has no store"))
     }
 

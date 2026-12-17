@@ -10,7 +10,7 @@
 use core::fmt;
 
 use blaze_machine::{Batch, BatchReady, Chain, ChainOutcome, Handler, Perform};
-use blaze_own::{Alloc, Brand, FixedVec, Share, Vec};
+use blaze_own::{Alloc, Brand, DropWith, FixedVec, LinearGuard, Share, cap::Vec, replace_linear};
 
 use super::{DriverVec, OpenFileEntry, fmt_into, resolve_path};
 use crate::handle::{
@@ -51,6 +51,10 @@ pub(super) fn indexed_stats<'io, const CAP: usize>(
         return Err(HandleError::TableFull { max_slots: u32::from(u16::MAX) + 1 });
     }
     Ok((0..=u16::MAX).zip(items))
+}
+
+pub(super) fn batch_full<T>(full: blaze_machine::Full<T>) -> HandleError {
+    HandleError::TableFull { max_slots: u32::try_from(full.cap).unwrap_or(u32::MAX) }
 }
 
 /// Driver-level error from [`DriverHandler`] (e.g. a task exited normally with leaked handles,
@@ -94,7 +98,7 @@ struct OpenLockEntry {
 pub struct DriverHandler<'io, 'd, D: Driver> {
     driver: &'d mut D,
     task: TaskId,
-    alloc: Alloc<'io>,
+    buffers: DriverBuffers<'io>,
     files: HandleTable<'io, FileKind, OpenFileEntry>,
     dirs: HandleTable<'io, DirKind, DirName>,
     conns: HandleTable<'io, ConnKind, RawConn>,
@@ -102,12 +106,29 @@ pub struct DriverHandler<'io, 'd, D: Driver> {
     sockets: HandleTable<'io, SocketKind, Dgram>,
     locks: HandleTable<'io, LockKind, OpenLockEntry>,
     root_dir: Dir<'io, ReadWrite>,
-    scratch: Vec<u8, Alloc<'io>>,
-    inbox: Vec<Completion, Alloc<'io>>,
     submit_buf: DriverVec<Effect>,
     poll_buf: DriverVec<Completion>,
     net_buf: DriverVec<u8>,
     next_tag: u64,
+}
+
+struct DriverBuffers<'io> {
+    alloc: Alloc<'io>,
+    scratch: Vec<u8>,
+    inbox: Vec<Completion>,
+}
+
+impl DriverBuffers<'_> {
+    fn enqueue(&mut self, completion: Completion) {
+        with alloc = self.alloc { self.inbox.push(completion); }
+    }
+}
+
+impl Drop for DriverBuffers<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.scratch, Vec::new()).drop_with(self.alloc);
+        replace_linear(&mut self.inbox, Vec::new()).drop_with(self.alloc);
+    }
 }
 
 /// Deterministic handler specialized over [`Sim`] (zero duplication, rule 30 & rule 78).
@@ -132,12 +153,13 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         let sockets = HandleTable::new(HandleTableOpts { brand, max_slots: 64, alloc });
         let locks = HandleTable::new(HandleTableOpts { brand, max_slots: 128, alloc });
         let root_dir = Dir::from_id(root_id);
-        let scratch = Vec::with_capacity_in(usize::try_from(LENT_READ_MAX.0).unwrap_or(usize::MAX), alloc);
-        let inbox = Vec::new_in(alloc);
+        let scratch = with alloc = alloc {
+            Vec::with_capacity(usize::try_from(LENT_READ_MAX.0).unwrap_or(usize::MAX))
+        };
         Self {
             driver,
             task,
-            alloc,
+            buffers: DriverBuffers { alloc, scratch, inbox: Vec::new() },
             files,
             dirs,
             conns,
@@ -145,8 +167,6 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             sockets,
             locks,
             root_dir,
-            scratch,
-            inbox,
             submit_buf: DriverVec::default(),
             poll_buf: DriverVec::default(),
             net_buf: DriverVec::default(),
@@ -179,17 +199,18 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     ///   cleanup. Otherwise reports the number of resources whose cleanup failed.
     /// - A driver failure takes precedence, after every resource has been attempted.
     pub fn finish_task(&mut self, exit: ExitKind) -> Result<u32, DriverHandlerError> {
-        let mut leaked_conns: Vec<RawConn, Alloc<'io>> = Vec::new_in(self.alloc);
-        let mut leaked_listeners: Vec<OpenListenerEntry, Alloc<'io>> = Vec::new_in(self.alloc);
-        let mut leaked_sockets: Vec<Dgram, Alloc<'io>> = Vec::new_in(self.alloc);
-        let mut leaked_locks: Vec<OpenLockEntry, Alloc<'io>> = Vec::new_in(self.alloc);
+        let alloc = self.buffers.alloc;
+        let mut leaked_conns = LinearGuard::new(Vec::<RawConn>::new(), |v| v.drop_with(alloc));
+        let mut leaked_listeners = LinearGuard::new(Vec::<OpenListenerEntry>::new(), |v| v.drop_with(alloc));
+        let mut leaked_sockets = LinearGuard::new(Vec::<Dgram>::new(), |v| v.drop_with(alloc));
+        let mut leaked_locks = LinearGuard::new(Vec::<OpenLockEntry>::new(), |v| v.drop_with(alloc));
 
         let file_count = self.files.reclaim_cancelled(self.task, |_| {});
-        let conn_count = self.conns.reclaim_cancelled(self.task, |c| leaked_conns.push(c));
+        let conn_count = self.conns.reclaim_cancelled(self.task, |c| with alloc = alloc { leaked_conns.push(c) });
         let listener_count =
-            self.listeners.reclaim_cancelled(self.task, |l| leaked_listeners.push(l));
-        let socket_count = self.sockets.reclaim_cancelled(self.task, |s| leaked_sockets.push(s));
-        let lock_count = self.locks.reclaim_cancelled(self.task, |lk| leaked_locks.push(lk));
+            self.listeners.reclaim_cancelled(self.task, |l| with alloc = alloc { leaked_listeners.push(l) });
+        let socket_count = self.sockets.reclaim_cancelled(self.task, |s| with alloc = alloc { leaked_sockets.push(s) });
+        let lock_count = self.locks.reclaim_cancelled(self.task, |lk| with alloc = alloc { leaked_locks.push(lk) });
 
         let mut first_error = None;
         let mut unconfirmed = 0u32;
@@ -255,13 +276,13 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         self.poll_buf.clear();
         self.driver.poll(&mut self.poll_buf, Deadline::PASSED);
         for comp in self.poll_buf.drain(..) {
-            self.inbox.push(comp);
+            self.buffers.enqueue(comp);
         }
     }
 
     fn take_buffered(&mut self, target: Tag) -> Option<Done> {
-        let idx = self.inbox.as_slice().iter().position(|c| c.tag == target)?;
-        Some(self.inbox.remove_shift(idx).done)
+        let idx = self.buffers.inbox.as_slice().iter().position(|c| c.tag == target)?;
+        Some(self.buffers.inbox.remove_shift(idx).done)
     }
 
     fn wait_for_tag(&mut self, target: Tag) -> Result<Done, DriverHandlerError> {
@@ -276,7 +297,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
                 if found.is_none() && comp.tag == target {
                     found = Some(comp.done);
                 } else {
-                    self.inbox.push(comp);
+                    self.buffers.enqueue(comp);
                 }
             }
             if let Some(done) = found {
@@ -504,9 +525,9 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
                 )),
             })),
             Done::Read(bytes) => {
-                self.scratch.clear();
-                self.scratch.extend_from_slice(&bytes);
-                Ok(Ok(self.scratch.as_slice()))
+                self.buffers.scratch.clear();
+                with alloc = self.buffers.alloc { self.buffers.scratch.extend_from_slice(&bytes); }
+                Ok(Ok(self.buffers.scratch.as_slice()))
             }
             Done::Failed(e) => Ok(Err(Self::map_io_err(path, e))),
             other => Ok(Err(FsError::Io {
@@ -709,7 +730,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
                     }));
                 };
                 buf.clear();
-                buf.bytes.extend_from_slice(&bytes);
+                buf.append(&bytes);
                 Ok(Ok(FilledBuf { buf, filled }))
             }
             Done::Failed(e) => Ok(Err(BufError { buf, error: Self::map_io_err(full_path, e) })),
@@ -1051,7 +1072,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         // no completion until a peer connects).
         self.drain_nonblocking();
         // Leave immediate accepts in FIFO order, including before a terminal failure.
-        let first = self.inbox.as_slice().iter().find(|c| c.tag == listen_tag);
+        let first = self.buffers.inbox.as_slice().iter().find(|c| c.tag == listen_tag);
         if matches!(first.map(|c| &c.done), Some(Done::Failed(_))) {
             if let Some(Done::Failed(e)) = self.take_buffered(listen_tag) {
                 return Ok(Err(NetError::from_io(Some(addr), e)));
@@ -1329,7 +1350,7 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
                 if pre_sized {
                     buf.as_mut_slice().copy_from_slice(&bytes);
                 } else {
-                    buf.bytes.extend_from_slice(&bytes);
+                    buf.append(&bytes);
                 }
                 Ok(Ok(buf))
             }
@@ -1367,14 +1388,16 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             let base = match self.dirs.get(dir.id()) {
                 Ok(d) => d.share(),
                 Err(e) => {
-                    let _ = ready.push(BatchReady { index, answer: Err(FsError::StaleHandle(e)) });
+                    ready.push(BatchReady { index, answer: Err(FsError::StaleHandle(e)) })
+                        .map_err(batch_full).map_err(DriverHandlerError::TableFull)?;
                     continue;
                 }
             };
             let full_path = resolve_path(&base, &path);
             let tag = self.alloc_tag();
             self.submit_buf.push(Effect::Stat { file: full_path.share(), tag });
-            let _ = pending.push((tag, index, full_path));
+            pending.push((tag, index, full_path))
+                .map_err(batch_full).map_err(DriverHandlerError::TableFull)?;
         }
 
         if pending.is_empty() {
@@ -1400,9 +1423,10 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
                             )),
                         }),
                     };
-                    let _ = ready.push(BatchReady { index, answer });
+                    ready.push(BatchReady { index, answer })
+                        .map_err(batch_full).map_err(DriverHandlerError::TableFull)?;
                 } else {
-                    self.inbox.push(comp);
+                    self.buffers.enqueue(comp);
                 }
             }
             if pending.is_empty() {
@@ -1635,7 +1659,7 @@ mod tests {
             // Inject a completion that would otherwise silently lose one byte.
             let mut bytes = DriverVec::default();
             bytes.extend_from_slice(b"ab");
-            handler.inbox.push(Completion { tag: Tag(next), done: Done::Read(bytes) });
+            handler.buffers.enqueue(Completion { tag: Tag(next), done: Done::Read(bytes) });
             let buf = DmaBuf::from_slice_in(b"x", h.alloc());
             let failure = handler.exec_recv_into(RecvInto { conn, buf }).unwrap().unwrap_err();
             assert!(matches!(failure.error, NetError::Io { .. }));
@@ -1667,7 +1691,7 @@ mod tests {
             // Sim rejects three unknown connections. Count both failed accepts separately.
             let _ = handler.conns.insert(task, RawConn(7)).unwrap();
             for conn in [RawConn(8), RawConn(9)] {
-                handler.inbox.push(Completion { tag, done: Done::Accepted { conn } });
+                handler.buffers.enqueue(Completion { tag, done: Done::Accepted { conn } });
             }
             let peer = handler.sim_mut().dial(&addr).unwrap();
             assert_eq!(
@@ -1675,7 +1699,7 @@ mod tests {
                 Err(DriverHandlerError::LeakedHandles(LeakedHandles { task, count: 3 }))
             );
             assert!(handler.driver().peer_hung_up_on(peer));
-            assert!(handler.inbox.is_empty());
+            assert!(handler.buffers.inbox.is_empty());
             assert_eq!(handler.driver().in_flight(), 0);
         });
     }
@@ -1688,7 +1712,7 @@ mod tests {
             let mut handler = SimHandler::new(&mut sim, TaskId(1), brand, h.alloc());
             let tag = Tag(handler.next_tag);
             for conn in [RawConn(7), RawConn(8)] {
-                handler.inbox.push(Completion { tag, done: Done::Accepted { conn } });
+                handler.buffers.enqueue(Completion { tag, done: Done::Accepted { conn } });
             }
             let addr = Address::Unix(FileName::new("fifo.sock").unwrap());
             let listener = handler.exec_listen(Listen::new(ListenOpts { addr })).unwrap().unwrap();

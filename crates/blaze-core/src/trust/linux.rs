@@ -101,8 +101,8 @@ fn read_file<A: Allocator, S: Allocator>(path: &Path, roots: &mut Roots<A>, scra
             Err(e) => return Why::Unreadable(e.kind()),
         }
     }
-    if text.len() as u64 > MOST_FILE {
-        return Why::TooBig { len: text.len() as u64 };
+    if file.limit() == 0 {
+        return Why::TooBig { len: MOST_FILE + 1 };
     }
     match pem::certificates(&text, roots, scratch) {
         Ok(0) => Why::NoCertificate,

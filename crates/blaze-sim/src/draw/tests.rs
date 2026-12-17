@@ -86,11 +86,12 @@ fn the_oracle_catches_an_option_that_is_some_when_calm() {
     assert_eq!(not_calm(planted), vec!["option is None"]);
 }
 
+fn high_low_words(bytes: [u8; 16]) -> [u64; 2] {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = bytes;
+    [u64::from_be_bytes([a, b, c, d, e, f, g, h]), u64::from_be_bytes([i, j, k, l, m, n, o, p])]
+}
+
 /// A mix of every draw here, as numbers (floats by their bits), so two runs compare exactly.
-#[expect(
-    blaze::as_cast,
-    reason = "the casts are the operation: each 128-bit draw is written as its high and low 64 bits"
-)]
 fn mix(t: &Tape) -> Vec<u64> {
     let mut out = Vec::new();
     out.push(u64::from(t.bool("bool")));
@@ -107,10 +108,8 @@ fn mix(t: &Tape) -> Vec<u64> {
     out.push(u64::from(t.f32("f32").to_bits()));
     out.push(u64::from(t.f32_finite("f32_finite").to_bits()));
     out.push(u64::from(t.f32_in(0.5..=2.0, "f32_in").to_bits()));
-    let unsigned = t.u128("u128");
-    out.extend([(unsigned >> 64) as u64, unsigned as u64]);
-    let signed = u128::from_ne_bytes(t.i128("i128").to_ne_bytes());
-    out.extend([(signed >> 64) as u64, signed as u64]);
+    out.extend(high_low_words(t.u128("u128").to_be_bytes()));
+    out.extend(high_low_words(t.i128("i128").to_be_bytes()));
     out.push(
         u64::try_from(t.weighted(&[3, 0, 1, 7], "weighted"))
             .expect("an index of four weights fits u64"),
@@ -131,8 +130,7 @@ fn replays(seed: u64, mix: fn(&Tape) -> Vec<u64>) -> Result<(), String> {
     let first = mix(&seeded);
     let mut recorded = Record::new();
     seeded.finish(&mut recorded);
-    let mut values = blaze_own::Vec::new_in(crate::Root::default());
-    recorded.values_in(&mut values);
+    let values = crate::tests::replay_values(&recorded);
 
     let replay = Tape::replay(&values);
     let again = mix(&replay);

@@ -89,7 +89,7 @@ impl Shared {
         if meta.uid() != mine {
             return Err(error(SharedWhy::Owner { uid: meta.uid(), mine }));
         }
-        let want = layout.size() as u64;
+        let want = crate::wide_len(layout.size());
         if meta.len() != want {
             return Err(error(SharedWhy::Length { bytes: meta.len(), want }));
         }

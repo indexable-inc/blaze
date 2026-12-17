@@ -28,7 +28,7 @@ use std::{
     },
 };
 
-use blaze_mem::RegionVec;
+use blaze_own::LenIdx as _;
 use blaze_sys::{
     linux::{OpenFlags, Unlink},
     posix::proc,
@@ -38,7 +38,7 @@ use super::{
     flight::{error, failed, filled, raw, spare_of},
     ops::{
         DIRECT, LINKS, MADE, MAKE, NO_FOLLOW, NO_SLOT, NOT_REGULAR, READ_ONLY, SECOND, UNSYNCED,
-        WHOLE, arena_of,
+        PathsArena, WHOLE, arena_of,
     },
     *,
 };
@@ -107,7 +107,7 @@ fn open(path: *const u8, flags: u32, mode: u32, slot: u32, link: u8, user_data: 
         opcode: OP_OPENAT,
         flags: link,
         fd: linux::CWD.raw(),
-        addr: path as u64,
+        addr: kernel_addr(path),
         len: mode,
         op_flags: flags,
         // `file_index`: the slot plus one, 0 for none.
@@ -142,7 +142,7 @@ fn unlink(path: *const u8, flags: u32, user_data: u64) -> Sqe {
     Sqe {
         opcode: OP_UNLINKAT,
         fd: linux::CWD.raw(),
-        addr: path as u64,
+        addr: kernel_addr(path),
         op_flags: flags,
         user_data,
         ..Sqe::default()
@@ -153,10 +153,10 @@ fn statx(path: *const u8, mask: u32, into: *mut u8, user_data: u64) -> Sqe {
     Sqe {
         opcode: OP_STATX,
         fd: linux::CWD.raw(),
-        addr: path as u64,
+        addr: kernel_addr(path),
         len: mask,
         // The `struct statx` written.
-        off: into as u64,
+        off: kernel_addr(into),
         user_data,
         ..Sqe::default()
     }
@@ -169,10 +169,10 @@ fn two_names(opcode: u8, from: *const u8, to: *const u8, link: u8, user_data: u6
         opcode,
         flags: link,
         fd: linux::CWD.raw(),
-        addr: from as u64,
+        addr: kernel_addr(from),
         // The new name's directory, and the new name.
         len: u32::from_ne_bytes(linux::CWD.raw().to_ne_bytes()),
-        off: to as u64,
+        off: kernel_addr(to),
         user_data,
         ..Sqe::default()
     }
@@ -193,42 +193,46 @@ fn invalid_request() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid io_uring path request")
 }
 
+fn invalid_number(error: core::num::TryFromIntError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+#[cold]
+fn missing_request(expression: &'static str) -> Step {
+    Step::Ends(Some(Done::Failed(IoError(format!("invalid io_uring path request: {expression}")))))
+}
+
 // A missing request column or an invalid link must fail the completion.
 macro_rules! required {
     ($value:expr) => {
         match $value {
             Some(value) => value,
-            None => {
-                return Step::Ends(Some(Done::Failed(IoError(format!(
-                    "invalid io_uring path request: {}",
-                    stringify!($value)
-                )))))
-            }
+            None => return missing_request(stringify!($value)),
         }
     };
 }
 
 /// `bytes`, a path, NUL-terminated at the end of `into`; where it starts.
-fn push_c(into: &mut RegionVec<u8>, bytes: &[u8]) -> io::Result<u32> {
+fn push_c(into: &mut PathsArena<'_>, bytes: &[u8]) -> io::Result<u32> {
     if bytes.contains(&0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"));
     }
-    let at = u32::try_from(into.len()).map_err(|_| invalid_request())?;
+    let at = u32::try_from(into.len()).map_err(invalid_number)?;
     put(into, bytes)?;
     put(into, &[0])?;
     Ok(at)
 }
 
 /// `n` zero bytes at the end of `into`, for the kernel to write; where they start.
-fn push_zeros(into: &mut RegionVec<u8>, n: usize) -> io::Result<u32> {
-    let at = u32::try_from(into.len()).map_err(|_| invalid_request())?;
+fn push_zeros(into: &mut PathsArena<'_>, n: usize) -> io::Result<u32> {
+    let at = u32::try_from(into.len()).map_err(invalid_number)?;
     put(into, [0; STATX_SIZE].get(..n).ok_or_else(invalid_request)?)?;
     Ok(at)
 }
 
 /// `bytes` at the end of the arena `into`, or an error naming it where it is full.
-fn put(into: &mut RegionVec<u8>, bytes: &[u8]) -> io::Result<()> {
-    into.try_extend_from_slice(bytes).map_err(|error| {
+fn put(into: &mut PathsArena<'_>, bytes: &[u8]) -> io::Result<()> {
+    into.extend(bytes).map_err(|error| {
         // alloc: an error path.
         io::Error::other(format!(
             "the names of the requests on paths in flight fill their arena: {error}"
@@ -237,31 +241,19 @@ fn put(into: &mut RegionVec<u8>, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// `n` in decimal at the end of `into`.
-fn put_decimal(into: &mut RegionVec<u8>, mut n: u64) -> io::Result<()> {
-    let mut digits = [0u8; 20];
-    let mut rest = digits.as_mut_slice();
-    loop {
-        let (digit, prefix) = rest.split_last_mut().ok_or_else(invalid_request)?;
-        *digit = b'0' + u8::try_from(n % 10).map_err(|_| invalid_request())?;
-        rest = prefix;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    let at = rest.len();
-    put(into, digits.get(at..).ok_or_else(invalid_request)?)
+fn put_decimal(into: &mut PathsArena<'_>, n: u64) -> io::Result<()> {
+    put(into, crate::decimal::decimal(n, &mut [0; 20]).as_bytes())
 }
 
 /// A name next to `path`'s, at the end of `into` NUL-terminated, that no other write of this
 /// process or another uses, as [`crate::fs::temporary_next_to`] makes one.
-fn push_temporary(into: &mut RegionVec<u8>, path: &Path) -> io::Result<u32> {
-    let parent = path.parent().map_or(&[] as &[u8], |it| it.as_os_str().as_bytes());
-    let leaf = path.file_name().map_or(&[] as &[u8], |it| it.as_bytes());
+fn push_temporary(into: &mut PathsArena<'_>, path: &Path) -> io::Result<u32> {
+    let parent = path.parent().map(|it| it.as_os_str().as_bytes()).unwrap_or_default();
+    let leaf = path.file_name().map(|it| it.as_bytes()).unwrap_or_default();
     if parent.contains(&0) || leaf.contains(&0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "a path with a NUL"));
     }
-    let at = u32::try_from(into.len()).map_err(|_| invalid_request())?;
+    let at = u32::try_from(into.len()).map_err(invalid_number)?;
     if !parent.is_empty() {
         put(into, parent)?;
         put(into, b"/")?;
@@ -272,7 +264,7 @@ fn push_temporary(into: &mut RegionVec<u8>, path: &Path) -> io::Result<u32> {
     put(into, b".")?;
     put_decimal(
         into,
-        u64::try_from(blaze_sys::posix::thread::getpid()).map_err(|_| invalid_request())?,
+        u64::try_from(blaze_sys::posix::thread::getpid()).map_err(invalid_number)?,
     )?;
     put(into, b"-")?;
     put_decimal(into, n)?;
@@ -282,7 +274,7 @@ fn push_temporary(into: &mut RegionVec<u8>, path: &Path) -> io::Result<u32> {
 }
 
 /// The directory `path` is in, NUL-terminated at the end of `into`; where it starts.
-fn push_dir_of(into: &mut RegionVec<u8>, path: &Path) -> io::Result<u32> {
+fn push_dir_of(into: &mut PathsArena<'_>, path: &Path) -> io::Result<u32> {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
             push_c(into, parent.as_os_str().as_bytes())
@@ -300,14 +292,13 @@ impl Uring {
         mut hot: Hot,
         buf: Vec<u8>,
         mut cold: Cold,
-        push: impl FnOnce(&Path, &mut RegionVec<u8>, &mut [u32; 5]) -> io::Result<()>,
+        push: impl FnOnce(&Path, &mut PathsArena<'_>, &mut [u32; 5]) -> io::Result<()>,
         name: &FileName,
     ) -> io::Result<Id> {
         let arena = self.paths.begin();
-        let names = self.paths.arena(arena);
-        let from = names.len();
-        if let Err(error) = under(&self.root, name, |path| push(path, names, &mut cold.names)) {
-            names.truncate(from);
+        let mut names = self.paths.arena(arena);
+        if let Err(error) = under(&self.root, name, |path| push(path, &mut names, &mut cold.names)) {
+            names.rollback();
             return Err(error);
         }
         self.paths.hold(arena);
@@ -394,7 +385,7 @@ impl Uring {
     ) -> io::Result<()> {
         let mut hot = Hot::new(tag, Kind::Write, 0);
         hot.flags |= MAKE | flags;
-        let push = |path: &Path, names: &mut RegionVec<u8>, at: &mut [u32; 5]| {
+        let push = |path: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
             *at.get_mut(0).ok_or_else(invalid_request)? = push_temporary(names, path)?;
             *at.get_mut(1).ok_or_else(invalid_request)? =
                 push_c(names, path.as_os_str().as_bytes())?;
@@ -425,7 +416,7 @@ impl Uring {
         let mut hot = Hot::new(tag, Kind::Rename, 0);
         hot.flags |= MAKE | flags;
         let root = Arc::clone(&self.root); // clone: a reference count.
-        let push = |source: &Path, names: &mut RegionVec<u8>, at: &mut [u32; 5]| {
+        let push = |source: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
             *at.get_mut(0).ok_or_else(invalid_request)? =
                 push_c(names, source.as_os_str().as_bytes())?;
             *at.get_mut(3).ok_or_else(invalid_request)? = push_dir_of(names, source)?;
@@ -451,7 +442,7 @@ impl Uring {
     /// Starts [`Effect::Remove`] `tag` of `file`.
     pub(super) fn remove(&mut self, tag: Tag, file: &FileName) -> io::Result<()> {
         self.forget(file);
-        let push = |path: &Path, names: &mut RegionVec<u8>, at: &mut [u32; 5]| {
+        let push = |path: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
             *at.get_mut(0).ok_or_else(invalid_request)? =
                 push_c(names, path.as_os_str().as_bytes())?;
             Ok(())
@@ -473,7 +464,7 @@ impl Uring {
         let mut hot = Hot::new(tag, kind, 0);
         hot.flags |= MAKE;
         let root = Arc::clone(&self.root); // clone: a reference count.
-        let push = |source: &Path, names: &mut RegionVec<u8>, at: &mut [u32; 5]| {
+        let push = |source: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
             *at.get_mut(0).ok_or_else(invalid_request)? =
                 push_c(names, source.as_os_str().as_bytes())?;
             under(&root, to, |target| {
@@ -495,7 +486,7 @@ impl Uring {
         follow: bool,
         file: &FileName,
     ) -> io::Result<()> {
-        let push = |path: &Path, names: &mut RegionVec<u8>, at: &mut [u32; 5]| {
+        let push = |path: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
             *at.get_mut(0).ok_or_else(invalid_request)? =
                 push_c(names, path.as_os_str().as_bytes())?;
             if kind == Kind::Stat {
@@ -519,7 +510,7 @@ impl Uring {
         file: &FileName,
         extent: crate::Extent,
     ) -> io::Result<()> {
-        let push = |path: &Path, names: &mut RegionVec<u8>, at: &mut [u32; 5]| {
+        let push = |path: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
             *at.get_mut(0).ok_or_else(invalid_request)? =
                 push_c(names, path.as_os_str().as_bytes())?;
             Ok(())
@@ -530,8 +521,8 @@ impl Uring {
             hot.flags |= ops::RANGE;
             cold.at = at;
             let [_, _, _, low, high] = &mut cold.names;
-            *low = u32::try_from(len & u64::from(u32::MAX)).map_err(|_| invalid_request())?;
-            *high = u32::try_from(len >> 32).map_err(|_| invalid_request())?;
+            *low = u32::try_from(len & u64::from(u32::MAX)).map_err(invalid_number)?;
+            *high = u32::try_from(len >> 32).map_err(invalid_number)?;
         }
         self.named(hot, ops::NO_BYTES, cold, push, file)?;
         Ok(())
@@ -555,7 +546,7 @@ impl Uring {
                 ops::NO_BYTES
             }
         };
-        let push = |path: &Path, names: &mut RegionVec<u8>, starts: &mut [u32; 5]| {
+        let push = |path: &Path, names: &mut PathsArena<'_>, starts: &mut [u32; 5]| {
             *starts.get_mut(0).ok_or_else(invalid_request)? =
                 push_c(names, path.as_os_str().as_bytes())?;
             Ok(())
@@ -566,7 +557,7 @@ impl Uring {
 
     /// The most reads of files no request keeps that may hold a descriptor at once.
     pub(super) fn loads_most(&self) -> usize {
-        (self.table.ours as usize / 2).clamp(1, LOADS)
+        (self.table.ours.to_usize() / 2).clamp(1, LOADS)
     }
 
     /// Whether the request `id` may be asked of the kernel as far as the reads holding
@@ -665,7 +656,7 @@ impl Uring {
         if kept.direct {
             hot.flags |= DIRECT;
         }
-        let push = |path: &Path, names: &mut RegionVec<u8>, at: &mut [u32; 5]| {
+        let push = |path: &Path, names: &mut PathsArena<'_>, at: &mut [u32; 5]| {
             *at.get_mut(0).ok_or_else(invalid_request)? =
                 push_c(names, path.as_os_str().as_bytes())?;
             Ok(())
@@ -868,7 +859,7 @@ impl Uring {
         let done = usize::try_from(hot.done).ok()?;
         // What of its buffer is still to go: where it starts and how long it is.
         let tail = buf.get(done..)?;
-        let (rest, left) = (tail.as_ptr() as u64, u32::try_from(tail.len()).unwrap_or(u32::MAX));
+        let (rest, left) = (kernel_addr(tail.as_ptr()), u32::try_from(tail.len()).unwrap_or(u32::MAX));
         // Every name, buffer and `statx` below stays where it is until the request's last
         // completion: the arenas and the buffer column are reserved memory that never moves,
         // and what a request holds in them stays until it ends (`Uring::end`).
@@ -877,7 +868,7 @@ impl Uring {
                 *sqes.get_mut(0)? = Sqe {
                     opcode: OP_MKDIRAT,
                     fd: linux::CWD.raw(),
-                    addr: name(4)? as u64,
+                    addr: kernel_addr(name(4)?),
                     len: 0o777,
                     user_data: ud(0),
                     ..Sqe::default()
@@ -976,7 +967,7 @@ impl Uring {
                 *sqes.get_mut(0)? = Sqe {
                     opcode: OP_FILES_UPDATE,
                     fd: -1,
-                    addr: name(4)? as u64,
+                    addr: kernel_addr(name(4)?),
                     len: 1,
                     off: u64::from(*cold.slots.first()?),
                     user_data: ud(0),
@@ -1044,7 +1035,7 @@ impl Uring {
                     OPENING => open(name(0)?, OpenFlags::READ.bits(), 0, NO_SLOT, spread, ud(0)),
                     _ => {
                         let (fd, off) =
-                            (raw(cold.fds.first()?), cold.at.checked_add(buf.len() as u64)?);
+                            (raw(cold.fds.first()?), cold.at.checked_add(crate::wide_len(buf.len()))?);
                         let (addr, len) = spare_of(self.ops.buf_mut(id)?);
                         Sqe {
                             opcode: OP_READ,
@@ -1336,17 +1327,19 @@ impl Uring {
             // SAFETY: the open's completion: a descriptor of the driver's, owned by no other.
             let fd = unsafe { OwnedFd::from_raw_fd(res) };
             // The descriptor the kernel reads as an `__s32`, at an offset it may read as one.
-            let names = self.paths.arena(arena_of(&hot));
+            let mut names = self.paths.arena(arena_of(&hot));
             let pad = (4 - names.len() % 4) % 4;
             let at = required!(u32::try_from(names.len() + pad).ok());
-            let at = put(names, required!([0; 3].get(..pad)))
-                .and_then(|()| put(names, &res.to_ne_bytes()))
+            let at = put(&mut names, required!([0; 3].get(..pad)))
+                .and_then(|()| put(&mut names, &res.to_ne_bytes()))
                 .map(|()| at);
             let cold = required!(self.ops.cold_mut(id));
             *required!(cold.fds.first_mut()) = Some(fd);
             match at {
                 Ok(at) => *required!(cold.names.last_mut()) = at,
                 Err(error) => {
+                    // The padding may fit even when the descriptor does not.
+                    names.rollback();
                     // alloc: an error.
                     let why = error.to_string();
                     self.unkept(file, -i32::from(Errno::NoMem.raw()), &why);
@@ -1619,7 +1612,7 @@ impl Uring {
         // Linux timestamps before the epoch have the sign bit set.
         let time = |at: usize, bit: u32| -> Option<u64> {
             let seconds = wide(at)?;
-            if mask & bit == 0 || seconds > i64::MAX as u64 {
+            if mask & bit == 0 || i64::try_from(seconds).is_err() {
                 return Some(0);
             }
             Some(
@@ -1710,7 +1703,7 @@ impl Uring {
             let cold = self.ops.cold(id).ok_or_else(invalid_request)?;
             (
                 *cold.names.get(made_for(hot.kind)).ok_or_else(invalid_request)?,
-                usize::try_from(cold.at).map_err(|_| invalid_request())?,
+                usize::try_from(cold.at).map_err(invalid_number)?,
             )
         };
         let pushed = scratch::with_bytes(|dir| -> io::Result<Option<(u32, usize)>> {
@@ -1724,13 +1717,20 @@ impl Uring {
                 return Ok(None);
             };
             dir.extend_from_slice(path.get(..from + end).ok_or_else(invalid_request)?);
-            let at = push_c(self.paths.arena(arena), dir)?;
-            Ok(Some((at, from + end + 1)))
+            let mut names = self.paths.arena(arena);
+            match push_c(&mut names, dir) {
+                Ok(at) => Ok(Some((at, from + end + 1))),
+                Err(error) => {
+                    // The directory may fit without its terminating NUL.
+                    names.rollback();
+                    Err(error)
+                }
+            }
         })?;
         let Some((at, next)) = pushed else { return Ok(false) };
         let cold = self.ops.cold_mut(id).ok_or_else(invalid_request)?;
         *cold.names.last_mut().ok_or_else(invalid_request)? = at;
-        cold.at = next as u64;
+        cold.at = crate::wide_len(next);
         Ok(true)
     }
 

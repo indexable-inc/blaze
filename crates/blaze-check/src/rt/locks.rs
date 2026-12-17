@@ -114,7 +114,7 @@ impl Runtime {
     pub(crate) fn mutex_wait(&mut self, obj: u32) -> Result<(), String> {
         let me = self.current();
         match self.lock_mut(obj)?.holder {
-            Some(holder) if holder as usize == me => {
+            Some(holder) if usize::from(holder) == me => {
                 // alloc: a finding's or an error's text, made once, when the model stops
                 Err(format!("{} locks a mutex it holds: a deadlock", self.describe(me)))
             }
@@ -246,7 +246,7 @@ impl Runtime {
     pub(crate) fn condvar_spurious(&mut self, obj: u32) -> Result<bool, String> {
         let me = self.current();
         let Some(Object::Condvar(condvar)) =
-            self.objects.get_mut(obj as usize).map(|entry| &mut entry.obj)
+            self.objects.get_mut(crate::index(obj)).map(|entry| &mut entry.obj)
         else {
             return Err(String::from("blaze-check: a condvar operation on another object"));
         };
@@ -309,7 +309,7 @@ impl Runtime {
 
     pub(crate) fn condvar_notify(&mut self, obj: u32, all: bool) -> Result<(), String> {
         let Some(Object::Condvar(condvar)) =
-            self.objects.get_mut(obj as usize).map(|entry| &mut entry.obj)
+            self.objects.get_mut(crate::index(obj)).map(|entry| &mut entry.obj)
         else {
             return Err(String::from("blaze-check: a condvar operation on another object"));
         };
@@ -327,7 +327,7 @@ impl Runtime {
         }
         let waiters = condvar.waiters;
         condvar.waiters.get_mut(..len).ok_or("invalid waiter count")?.copy_within(woken.., 0);
-        condvar.len = u8::try_from(len - woken).map_err(|_| "invalid waiter count")?;
+        condvar.len = if all { 0 } else { condvar.len.saturating_sub(1) };
         for &thread in waiters.iter().take(woken) {
             let th = self.thread_mut(usize::from(thread))?;
             if th.state == super::State::Blocked(Wait::Notify(obj)) {
@@ -342,7 +342,7 @@ impl Runtime {
         let me = self.current();
         match self.once_mut(obj)?.state {
             // alloc: a finding's or an error's text, made once, when the model stops
-            OnceState::Running(by) if by as usize == me => Err(format!(
+            OnceState::Running(by) if usize::from(by) == me => Err(format!(
                 "{} initializes a once cell from inside its own initialization: a deadlock",
                 self.describe(me)
             )),

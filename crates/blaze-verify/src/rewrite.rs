@@ -2,7 +2,7 @@
 
 #![blaze::sans_io]
 
-use blaze_own::{Alloc, BTreeMap, BrandedAlloc, Vec as OwnVec};
+use blaze_own::{Alloc, BTreeMap, BrandedAlloc, DropWith, cap::Vec, replace_linear};
 
 use crate::ir::{Expr, ExprId, IntSort, Pred, PredId, StepBudget, VarId, VerifyError, VerifyIr};
 
@@ -77,15 +77,15 @@ pub fn lower_ite_and_bool_terms<'id>(
     steps: &mut StepBudget,
     alloc: &BrandedAlloc<'id, Alloc<'_>>,
 ) -> Result<PredId, VerifyError> {
-    let done = rewrite(ir, Node::Pred(pred), None, steps, alloc)?;
+    let mut done = rewrite(ir, Node::Pred(pred), None, steps, alloc)?;
     let goal = done.pred(pred, ir)?;
-    imply_definitions(ir, done.definitions, goal, alloc)
+    imply_definitions(ir, &mut done.definitions, goal, alloc)
 }
 
 /// Establish a validity goal under all the definitions introduced by a rewrite.
 pub(crate) fn imply_definitions<'id, 'a>(
     ir: &mut VerifyIr<'id>,
-    definitions: OwnVec<PredId, Alloc<'a>>,
+    definitions: &mut Vec<PredId>,
     goal: PredId,
     alloc: &BrandedAlloc<'id, Alloc<'a>>,
 ) -> Result<PredId, VerifyError> {
@@ -97,21 +97,23 @@ pub(crate) fn imply_definitions<'id, 'a>(
 
 pub(crate) fn conjunction<'id, 'a>(
     ir: &mut VerifyIr<'id>,
-    mut definitions: OwnVec<PredId, Alloc<'a>>,
+    definitions: &mut Vec<PredId>,
     alloc: &BrandedAlloc<'id, Alloc<'a>>,
 ) -> Result<Option<PredId>, VerifyError> {
     // Pairwise reduction avoids introducing linear depth for independent terms.
     while definitions.len() > 1 {
-        let mut next = OwnVec::new_in(*alloc.alloc());
-        let mut terms = definitions.as_slice().iter();
-        while let Some(&first) = terms.next() {
-            let both = match terms.next() {
+        let mut written = 0;
+        for start in (0..definitions.len()).step_by(2) {
+            let terms = definitions.as_slice();
+            let first = *terms.get(start).ok_or(VerifyError::AllocFailure)?;
+            let both = match terms.get(start + 1) {
                 Some(&second) => ir.and(first, second, alloc)?,
                 None => first,
             };
-            next.try_push(both).map_err(|_| VerifyError::AllocFailure)?;
+            *definitions.get_mut_at(written).ok_or(VerifyError::AllocFailure)? = both;
+            written += 1;
         }
-        definitions = next;
+        definitions.truncate(written);
     }
     Ok(definitions.pop())
 }
@@ -132,7 +134,13 @@ enum Task {
 struct Completed<'a> {
     exprs: BTreeMap<ExprId, (ExprId, u32), Alloc<'a>>,
     preds: BTreeMap<PredId, (PredId, u32), Alloc<'a>>,
-    definitions: OwnVec<PredId, Alloc<'a>>,
+    definitions: Vec<PredId>,
+}
+
+impl Drop for Completed<'_> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.definitions, Vec::new()).drop_with(*self.exprs.allocator());
+    }
 }
 
 impl Completed<'_> {
@@ -212,12 +220,12 @@ fn rewrite<'id, 'a>(
     let mut done = Completed {
         exprs: BTreeMap::new_in(scratch),
         preds: BTreeMap::new_in(scratch),
-        definitions: OwnVec::new_in(scratch),
+        definitions: Vec::new(),
     };
     let limit = ir.limits().max_depth;
-    let mut work = OwnVec::new_in(scratch);
+    let mut work = crate::scratch_vec(scratch);
     steps.step()?;
-    work.try_push(Task::Visit(root, 0)).map_err(|_| VerifyError::AllocFailure)?;
+    with alloc = scratch { work.try_push(Task::Visit(root, 0)) }.map_err(|_| VerifyError::AllocFailure)?;
     while let Some(task) = work.pop() {
         match task {
             Task::Visit(node, depth) => {
@@ -228,12 +236,12 @@ fn rewrite<'id, 'a>(
                     return Err(VerifyError::DepthExceeded { depth: deepest, limit });
                 }
                 if cached.is_none() {
-                    work.try_push(Task::Finish(node)).map_err(|_| VerifyError::AllocFailure)?;
+                    with alloc = scratch { work.try_push(Task::Finish(node)) }.map_err(|_| VerifyError::AllocFailure)?;
                     children(ir, node, |child| {
                         steps.step()?;
                         let next = depth.checked_add(1)
                             .ok_or(VerifyError::DepthExceeded { depth, limit })?;
-                        work.try_push(Task::Visit(child, next))
+                        with alloc = scratch { work.try_push(Task::Visit(child, next)) }
                             .map_err(|_| VerifyError::AllocFailure)
                     })?;
                 }
@@ -342,9 +350,9 @@ fn rebuild_expr<'id>(
         }
         Expr::App { func, args_start, args_len } => {
             let args = ir.app_args(args_start, args_len);
-            let mut actual = OwnVec::new_in(*alloc.alloc());
+            let mut actual = crate::scratch_vec(*alloc.alloc());
             for &arg in args {
-                actual.try_push(done.expr(arg, ir)?).map_err(|_| VerifyError::AllocFailure)?;
+                with alloc = *alloc.alloc() { actual.try_push(done.expr(arg, ir)?) }.map_err(|_| VerifyError::AllocFailure)?;
             }
             if actual.as_slice() == args { Ok(id) } else { ir.app_n(func, actual.as_slice(), alloc) }
         }
@@ -394,6 +402,6 @@ fn define_choice<'id>(
     let positive_case = ir.and(cond, then_eq, alloc)?;
     let negative_case = ir.and(negative, else_eq, alloc)?;
     let definition = ir.or(positive_case, negative_case, alloc)?;
-    done.definitions.try_push(definition).map_err(|_| VerifyError::AllocFailure)?;
+    with alloc = *alloc.alloc() { done.definitions.try_push(definition) }.map_err(|_| VerifyError::AllocFailure)?;
     Ok(value)
 }

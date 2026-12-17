@@ -28,13 +28,15 @@ fn allocated_text_replays_the_same_shapes_and_following_draw() {
     let tape = Tape::calm();
     let mut first = Record::new();
     let mut replay = Record::new();
-    let mut values = blaze_own::Vec::new_in(Root::default());
+    let mut values = crate::tests::scratch_values();
     for seed in 0..64 {
         tape.reset(&[], Tail::Seeded(SplitMix64::new(seed)));
         let expected = tape.any::<String>("text");
         let after = tape.next_u64("after");
         tape.finish(&mut first);
-        first.values_in(&mut values);
+        with alloc = blaze_own::testing::heap().alloc() {
+            first.values_cap(&mut values);
+        }
         tape.reset(&values, Tail::Calm);
         let actual: blaze_own::String<Root> =
             crate::AnyIn::any_in(&tape, "text", Root::default());
@@ -120,8 +122,7 @@ fn on_tape(call: Call, tape: &Tape) -> Out {
         Call::NextU64 => Out::Number(tape.next_u64("next_u64")),
         Call::NextU32 => Out::Number(u64::from(tape.next_u32("next_u32"))),
         Call::Below(n) => Out::Number(tape.below(n, "below")),
-        #[expect(blaze::as_cast, reason = "an index below a `usize` length, widened to compare")]
-        Call::Index(len) => Out::Number(tape.index(len, "index") as u64),
+        Call::Index(len) => Out::Number(crate::board::u64_of(tape.index(len, "index"))),
         Call::Range(start, end) => Out::Number(tape.range(start..end, "range")),
         Call::OneIn(n) => Out::Flag(tape.one_in(n, "one_in")),
         Call::Chance(p) => Out::Flag(tape.chance(p, "chance")),
@@ -149,8 +150,7 @@ fn on_rng(call: Call, rng: &mut SplitMix64) -> Out {
         Call::NextU64 => Out::Number(rng.next_u64()),
         Call::NextU32 => Out::Number(u64::from(rng.next_u32())),
         Call::Below(n) => Out::Number(rng.below(n)),
-        #[expect(blaze::as_cast, reason = "an index below a `usize` length, widened to compare")]
-        Call::Index(len) => Out::Number(rng.index(len) as u64),
+        Call::Index(len) => Out::Number(crate::board::u64_of(rng.index(len))),
         Call::Range(start, end) => Out::Number(rng.range(start..end)),
         Call::OneIn(n) => Out::Flag(rng.one_in(n)),
         Call::Chance(p) => Out::Flag(rng.chance(p)),

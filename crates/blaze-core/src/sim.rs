@@ -111,6 +111,7 @@ use crate::{
     Access, Address, Cache, Command, Completion, Conn, Done, Driver, Effect, Exit, FileName,
     IoError, LockMode, Meta, RECV_MOST, Span, Tag, spans,
     threads::tagged::{Id, Tagged},
+    wide_len,
     wait::{self, Clock, Deadline, Once},
     wheel::{self, Wheel},
 };
@@ -440,15 +441,14 @@ impl Default for SimFile {
 }
 
 #[blaze::pure]
-const fn sectors_for(bytes: u64) -> u64 {
-    let sector = SECTOR as u64;
-    bytes / sector + (bytes % sector != 0) as u64
+fn sectors_for(bytes: u64) -> u64 {
+    bytes.div_ceil(wide_len(SECTOR))
 }
 
 impl SimFile {
     fn whole(bytes: Vec<u8>) -> SimFile {
         let mut file = SimFile::default();
-        file.allocate(0, bytes.len() as u64);
+        file.allocate(0, wide_len(bytes.len()));
         SimFile { durable: bytes, ..file }
     }
 
@@ -457,7 +457,7 @@ impl SimFile {
         if len == 0 {
             return;
         }
-        let sector = SECTOR as u64;
+        let sector = wide_len(SECTOR);
         // alloc: a sector's entry, once per sector a simulated write covers.
         self.blocks.extend(at / sector..sectors_for(at + len));
     }
@@ -465,8 +465,8 @@ impl SimFile {
     /// A change made: the blocks it gives or drops, then the change kept.
     fn push_op(&mut self, op: Op) {
         match &op {
-            Op::Append(more) => self.allocate(self.len(), more.len() as u64),
-            Op::At(at, more) | Op::Sectors(at, more) => self.allocate(*at, more.len() as u64),
+            Op::Append(more) => self.allocate(self.len(), wide_len(more.len())),
+            Op::At(at, more) | Op::Sectors(at, more) => self.allocate(*at, wide_len(more.len())),
             // The sectors wholly past the new end go; the one it ends in keeps its block.
             Op::Cut(to) => {
                 let keep = sectors_for(*to);
@@ -503,9 +503,9 @@ impl SimFile {
 
     /// Its length with its first `count` changes applied, without making its bytes.
     fn len_after(&self, count: usize) -> u64 {
-        self.ops.iter().take(count).fold(self.durable.len() as u64, |len, op| match op {
-            Op::Append(more) => len + more.len() as u64,
-            Op::At(at, more) | Op::Sectors(at, more) => len.max(at + more.len() as u64),
+        self.ops.iter().take(count).fold(wide_len(self.durable.len()), |len, op| match op {
+            Op::Append(more) => len + wide_len(more.len()),
+            Op::At(at, more) | Op::Sectors(at, more) => len.max(at + wide_len(more.len())),
             Op::Cut(to) => *to,
         })
     }
@@ -514,7 +514,7 @@ impl SimFile {
     fn dirty(&self) -> u64 {
         self.ops.iter().skip(self.back)
             .map(|op| match op {
-                Op::Append(more) | Op::At(_, more) | Op::Sectors(_, more) => more.len() as u64,
+                Op::Append(more) | Op::At(_, more) | Op::Sectors(_, more) => wide_len(more.len()),
                 Op::Cut(_) => 0,
             })
             .sum()
@@ -634,7 +634,7 @@ fn some_sectors(at: u64, bytes: &[u8], rng: &mut Rng) -> Vec<Op> {
         .enumerate()
         .filter(|_| rng.one_in(2))
         // alloc: a failure or a crash, not an op: the sectors that landed.
-        .map(|(n, it)| Op::At(at + (n * SECTOR) as u64, it.to_vec()))
+        .map(|(n, it)| Op::At(at + wide_len(n * SECTOR), it.to_vec()))
         .collect()
 }
 
@@ -1706,7 +1706,7 @@ impl Sim {
     /// dropped; a hole (a cut that grew it, a run no write covered) holds none. 0 for a file
     /// that is not there. For a test that a place keeps a file's holes holes.
     pub fn allocated(&self, file: &FileName) -> u64 {
-        self.files.get(file).map_or(0, |it| it.blocks.len() as u64 * SECTOR as u64)
+        self.files.get(file).map_or(0, |it| wide_len(it.blocks.len()) * wide_len(SECTOR))
     }
 
     /// The data bytes copies made by the kernel copied, ever ([`Effect::CopyData`]): not in
@@ -1844,7 +1844,7 @@ impl Sim {
         };
         match op {
             crate::AboveOp::Stat => Done::Stat(match file {
-                Some((_, bytes)) => Some(meta(bytes.len() as u64, false)),
+                Some((_, bytes)) => Some(meta(wide_len(bytes.len()), false)),
                 None if is_dir(name.rest()) => Some(meta(0, true)),
                 None => None,
             }),
@@ -1874,7 +1874,7 @@ impl Sim {
                     let Some(inner) = it.as_str().get(start..) else { return missing() };
                     let (part, info) = match inner.split_once('/') {
                         Some((first, _)) => (first, meta(0, true)),
-                        None => (inner, meta(bytes.len() as u64, false)),
+                        None => (inner, meta(wide_len(bytes.len()), false)),
                     };
                     let Some(part) = FileName::new(part) else { return missing() };
                     let entry = (part, info);
@@ -2145,7 +2145,7 @@ impl Sim {
             file_mut(&mut self.files, file);
             self.changed(file);
         }
-        let holders = self.locks.get(file).map_or(&[] as &[(Tag, LockMode)], Vec::as_slice);
+        let holders = self.locks.get(file).map(Vec::as_slice).unwrap_or_default();
         let outside = self.outside.get(file).copied();
         let free = match mode {
             LockMode::Exclusive => holders.is_empty() && outside.is_none(),
@@ -2258,13 +2258,13 @@ impl Sim {
         let (file, len) = match &effect {
             Effect::Append { file, bytes, .. }
             | Effect::Write { file, bytes, .. }
-            | Effect::WriteUnsynced { file, bytes, .. } => (file, bytes.len() as u64),
+            | Effect::WriteUnsynced { file, bytes, .. } => (file, wide_len(bytes.len())),
             // One of a file not there fails as it would have, taking no room.
             Effect::WriteAt { file, bytes, .. } if self.files.contains_key(file) => {
-                (file, bytes.len() as u64)
+                (file, wide_len(bytes.len()))
             }
             Effect::WriteMany { file, chunks, .. } if self.files.contains_key(file) => {
-                (file, chunks.iter().map(|c| c.len() as u64).sum())
+                (file, chunks.iter().map(|c| wide_len(c.len())).sum())
             }
             Effect::WriteFrom { file, from, .. } if self.files.contains_key(file) => {
                 (file, u64::from(from.len))
@@ -2431,7 +2431,8 @@ impl Sim {
         if len > 0 && Sim::drawn(&mut self.rng, &self.short_reads, file) {
             len = self.rng.index(len);
         }
-        let read = u32::try_from(len).map_err(|_| IoError(format!("{file}: read length overflow")))?;
+        let read = u32::try_from(len)
+            .map_err(|error| IoError(format!("{file}: read length {len} overflows u32: {error}")))?;
         span.with_mut(|into| {
             let Some((dst, src)) = into.get_mut(..len).zip(bytes.get(..len)) else {
                 return Err(IoError(format!("{file}: read exceeds span")));
@@ -2589,8 +2590,8 @@ impl Sim {
                 let from = index * SECTOR;
                 if was.get(from..from + sector.len()) != Some(sector) {
                     // alloc: the sector's bytes, as a write from memory carries them.
-                    sim.push_op(Op::Sectors(from as u64, sector.to_vec()));
-                    self.bytes_written = self.bytes_written.saturating_add(sector.len() as u64);
+                    sim.push_op(Op::Sectors(wide_len(from), sector.to_vec()));
+                    self.bytes_written = self.bytes_written.saturating_add(wide_len(sector.len()));
                 }
             }
             self.changed(&file);
@@ -2697,10 +2698,7 @@ impl Sim {
             self.spawns.remove_id(spawn);
         }
         if let Effect::Append { file, mut bytes, .. } = effect {
-            let torn = usize::try_from(
-                self.rng.below(u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
-            )
-            .unwrap_or(bytes.len());
+            let torn = self.rng.index(bytes.len());
             bytes.truncate(torn);
             // Opened, and so made, before the write failed.
             self.made(&file);
@@ -2719,7 +2717,7 @@ impl Sim {
         match effect {
             Effect::ReadAll { file, .. } => match self.read(&file, 0, usize::MAX) {
                 Ok(bytes) => {
-                    self.bytes_read = self.bytes_read.saturating_add(bytes.len() as u64);
+                    self.bytes_read = self.bytes_read.saturating_add(wide_len(bytes.len()));
                     Done::Read(bytes)
                 }
                 Err(why) => Done::Failed(why),
@@ -2727,11 +2725,10 @@ impl Sim {
             Effect::Read { file, at, len, .. } => match self.read(&file, at, len) {
                 Ok(mut bytes) => {
                     if bytes.len() > 1 && Sim::drawn(&mut self.rng, &self.short_reads, &file) {
-                        let span = u64::try_from(bytes.len() - 1).unwrap_or(1);
-                        let short = usize::try_from(self.rng.below(span)).unwrap_or(0) + 1;
+                        let short = self.rng.index(bytes.len() - 1) + 1;
                         bytes.truncate(short);
                     }
-                    self.bytes_read = self.bytes_read.saturating_add(bytes.len() as u64);
+                    self.bytes_read = self.bytes_read.saturating_add(wide_len(bytes.len()));
                     Done::Read(bytes)
                 }
                 Err(why) => Done::Failed(why),
@@ -2807,7 +2804,7 @@ impl Sim {
                 };
                 match range {
                     Ok(range) => {
-                        self.bytes_read = self.bytes_read.saturating_add(u64::try_from(range.len()).unwrap_or(u64::MAX));
+                        self.bytes_read = self.bytes_read.saturating_add(wide_len(range.len()));
                         Done::Mapped(crate::Mapping::copy(range))
                     }
                     Err(why) => Done::Failed(why),
@@ -2835,7 +2832,7 @@ impl Sim {
                     Ok(bytes) => match self.files.get_mut(&file) {
                         Some(_) if bytes.is_empty() => Done::Written,
                         Some(sim) => {
-                            self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
+                            self.bytes_written = self.bytes_written.saturating_add(wide_len(bytes.len()));
                             sim.push_op(Op::Sectors(at, bytes));
                             self.changed(&file);
                             Done::Written
@@ -2846,7 +2843,7 @@ impl Sim {
                 }
             }
             Effect::Append { file, bytes, .. } => {
-                self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
+                self.bytes_written = self.bytes_written.saturating_add(wide_len(bytes.len()));
                 self.made(&file);
                 file_mut(&mut self.files, &file).push_op(Op::Append(bytes));
                 self.changed(&file);
@@ -2887,7 +2884,7 @@ impl Sim {
                         };
                         // alloc: zeroed range representing punched hole bytes.
                         sim.push_op(Op::At(offset, vec![0u8; span]));
-                        let sector = SECTOR as u64;
+                        let sector = wide_len(SECTOR);
                         let first = sectors_for(offset);
                         let last = end / sector;
                         if first < last {
@@ -2929,7 +2926,7 @@ impl Sim {
             // The directories it is made in are made too, durably, as every effect makes
             // them ([`Sim::make_parents`]): the write is durable from the root down.
             Effect::Write { file, bytes, .. } => {
-                self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
+                self.bytes_written = self.bytes_written.saturating_add(wide_len(bytes.len()));
                 self.make_parents(&file, host::Maker::Effect);
                 *file_mut(&mut self.files, &file) = SimFile::whole(bytes);
                 self.sync_names(parent_of(&file));
@@ -2941,7 +2938,7 @@ impl Sim {
             // As a write, but nothing of it is on the disk: its bytes are a change not synced,
             // torn by sectors at a crash, and the name may go back to what it held.
             Effect::WriteUnsynced { file, bytes, .. } => {
-                self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
+                self.bytes_written = self.bytes_written.saturating_add(wide_len(bytes.len()));
                 let was = self.files.remove(&file);
                 let new = SimFile {
                     // alloc: none, an empty vector.
@@ -2972,7 +2969,7 @@ impl Sim {
             Effect::WriteAt { file, at, bytes, .. } => match self.files.get_mut(&file) {
                 Some(_) if bytes.is_empty() => Done::Written,
                 Some(sim) => {
-                    self.bytes_written = self.bytes_written.saturating_add(bytes.len() as u64);
+                    self.bytes_written = self.bytes_written.saturating_add(wide_len(bytes.len()));
                     sim.push_op(Op::At(at, bytes));
                     self.changed(&file);
                     Done::Written
@@ -2985,7 +2982,7 @@ impl Sim {
                     let mut pos = at;
                     let mut total = 0u64;
                     for chunk in chunks {
-                        let n = chunk.len() as u64;
+                        let n = wide_len(chunk.len());
                         if n > 0 {
                             self.bytes_written = self.bytes_written.saturating_add(n);
                             sim.push_op(Op::At(pos, chunk));
@@ -3247,7 +3244,7 @@ impl Sim {
                 let Some(source) = self.files.get(&from) else {
                     return Done::Failed(IoError(format!("{from}: no such file")));
                 };
-                let (len, sector) = (source.len(), SECTOR as u64);
+                let (len, sector) = (source.len(), wide_len(SECTOR));
                 let bytes: u64 =
                     source.blocks.iter().map(|it| len.saturating_sub(it * sector).min(sector)).sum();
                 self.bytes_copied = self.bytes_copied.saturating_add(bytes);
@@ -4177,13 +4174,12 @@ impl Sim {
         let avail = bytes.len() - start;
         let mut n = avail.min(dst.len());
         if n > 1 && Sim::drawn(&mut self.rng, &self.short_reads, target) {
-            let span = u64::try_from(n - 1).unwrap_or(1);
-            n = usize::try_from(self.rng.below(span)).unwrap_or(0) + 1;
+            n = self.rng.index(n - 1) + 1;
         }
         if let (Some(dst_slice), Some(src_slice)) = (dst.get_mut(..n), bytes.get(start..start + n)) {
             dst_slice.copy_from_slice(src_slice);
         }
-        self.bytes_read = self.bytes_read.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        self.bytes_read = self.bytes_read.saturating_add(wide_len(n));
         Ok(n)
     }
 
@@ -4233,7 +4229,7 @@ impl Sim {
         let mut out_of_space_fits = None;
         if let Some((dir, room)) = &mut self.room {
             if path.is_under(dir) {
-                let len = u64::try_from(src.len()).unwrap_or(u64::MAX);
+                let len = wide_len(src.len());
                 if len <= *room {
                     *room -= len;
                 } else {
@@ -4261,7 +4257,7 @@ impl Sim {
         if src.is_empty() {
             return Ok(());
         }
-        self.bytes_written = self.bytes_written.saturating_add(u64::try_from(src.len()).unwrap_or(u64::MAX));
+        self.bytes_written = self.bytes_written.saturating_add(wide_len(src.len()));
         sim.push_op(Op::Sectors(at, src.iter().copied().collect()));
         self.changed(path);
         self.descriptors.forget(path);

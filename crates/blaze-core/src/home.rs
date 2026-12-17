@@ -171,7 +171,8 @@ mod os {
         let mut len = usize::try_from(hint).ok().filter(|&it| it > 0).unwrap_or(FIRST).min(MOST);
         let mut interrupted = 0;
         loop {
-            let mut buffer = vec![0 as core::ffi::c_char; len]; // alloc: once per ask, only when no variable names the home
+            // alloc: once per ask, only when no variable names the home
+            let mut buffer: Vec<core::ffi::c_char> = vec![0; len];
             let mut entry = thread::passwd::ZERO;
             let mut found: *mut thread::passwd = core::ptr::null_mut();
             // SAFETY: `entry`, `buffer` (of `buffer.len()` bytes) and `found` are live and
@@ -213,6 +214,7 @@ mod os {
 mod os {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt as _, path::PathBuf};
 
+    use blaze_own::LenIdx as _;
     use blaze_sys::windows::{
         Handle, OwnedHandle,
         foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_OUTOFMEMORY, GetLastError},
@@ -243,11 +245,13 @@ mod os {
         if asked.is_true() || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || len == 0 {
             return Err(failed("GetUserProfileDirectoryW"));
         }
-        let no_room = || NoRecord::Profile { call: "GetUserProfileDirectoryW", code: ERROR_OUTOFMEMORY };
-        let units = usize::try_from(len).map_err(|_| no_room())?;
+        let units = len.to_usize();
         // alloc: once per ask, only when no variable names the home
         let mut buffer = Vec::new();
-        buffer.try_reserve_exact(units).map_err(|_| no_room())?;
+        buffer.try_reserve_exact(units).map_err(|_| NoRecord::Profile {
+            call: "GetUserProfileDirectoryW",
+            code: ERROR_OUTOFMEMORY,
+        })?;
         buffer.resize(units, 0u16);
         // SAFETY: `buffer` has `len` units, which the call is told; it writes at most that
         // many, NUL-terminated.

@@ -28,7 +28,7 @@
 
 use core::{alloc::Allocator, fmt};
 
-use blaze_own::Vec;
+use blaze_own::{DropWith, Erased, Vec, cap, replace_linear};
 
 use crate::claim_table::{At, TaskId};
 
@@ -105,12 +105,20 @@ const NO_ENTRY: u32 = u32::MAX;
 /// The watch. See the module's doc.
 pub struct ClaimWatch<A: Allocator> {
     /// The claims in flight, in no order.
-    live: Vec<Watched, A>,
+    live: cap::Vec<Watched>,
     /// Open-addressed by slot, linear probing: each bucket `NO_ENTRY` or a position in `live`.
     /// Its length is a power of two at least twice `cap`, so a probe meets an empty bucket.
-    index: Vec<u32, A>,
+    index: cap::Vec<u32>,
+    alloc: Erased<A>,
     cap: u32,
     plant: WatchPlant,
+}
+
+impl<A: Allocator> Drop for ClaimWatch<A> {
+    fn drop(&mut self) {
+        replace_linear(&mut self.live, cap::Vec::new()).drop_with(self.alloc.handle());
+        replace_linear(&mut self.index, cap::Vec::new()).drop_with(self.alloc.handle());
+    }
 }
 
 impl<A: Allocator> ClaimWatch<A> {
@@ -130,12 +138,16 @@ impl<A: Allocator> ClaimWatch<A> {
     {
         let refused = WatchError::Memory { wanted: cap };
         let buckets = cap.max(1).checked_mul(2).and_then(u32::checked_next_power_of_two).ok_or(refused)?;
-        let live = Vec::try_with_capacity_in(cap as usize, alloc).map_err(|_| refused)?;
-        let mut index = Vec::try_with_capacity_in(buckets as usize, alloc).map_err(|_| refused)?;
-        for _ in 0..buckets {
-            index.try_push(NO_ENTRY).map_err(|_| refused)?;
+        let mut watch = Self {
+            alloc: Erased::new(alloc), live: cap::Vec::new(), index: cap::Vec::new(), cap, plant,
+        };
+        with alloc = watch.alloc.handle() {
+            watch.live.try_reserve_exact(usize::try_from(cap).map_err(|_| refused)?).map_err(|_| refused)?;
+            let len = usize::try_from(buckets).map_err(|_| refused)?;
+            watch.index.try_reserve_exact(len).map_err(|_| refused)?;
+            watch.index.resize(len, NO_ENTRY);
         }
-        Ok(ClaimWatch { live, index, cap, plant })
+        Ok(watch)
     }
 
     /// The claims in flight.
@@ -154,9 +166,9 @@ impl<A: Allocator> ClaimWatch<A> {
             return Err(WatchError::Full { cap: self.cap, at });
         }
         let entry = self.index.get_mut(bucket).ok_or(WatchError::Full { cap: self.cap, at })?;
-        self.live
-            .try_push(Watched { at, by, kind, since: now, named: false })
-            .map_err(|_| WatchError::Memory { wanted: self.cap })?;
+        with alloc = self.alloc.handle() {
+            self.live.push(Watched { at, by, kind, since: now, named: false });
+        }
         *entry = position;
         Ok(())
     }
@@ -202,7 +214,8 @@ impl<A: Allocator> ClaimWatch<A> {
         if count == 0 {
             return Ok(());
         }
-        out.try_reserve(count as usize).map_err(|_| WatchError::Memory { wanted: count })?;
+        let len = usize::try_from(count).map_err(|_| WatchError::Memory { wanted: count })?;
+        out.try_reserve(len).map_err(|_| WatchError::Memory { wanted: count })?;
         let start = out.len();
         for w in self.live.iter_mut() {
             let held = Nanos(now.0 - w.since.0);
@@ -218,9 +231,11 @@ impl<A: Allocator> ClaimWatch<A> {
     }
 
     /// The bucket a slot's probe starts at.
-    fn home(&self, at: At) -> usize {
+    fn home(&self, at: At) -> Result<usize, WatchError> {
         let mask = self.index.len() - 1;
-        (at.0.wrapping_mul(0x9E37_79B9) as usize) & mask
+        let hash = at.0.wrapping_mul(0x9E37_79B9);
+        let mask = u32::try_from(mask).map_err(|_| WatchError::Memory { wanted: self.cap })?;
+        usize::try_from(hash & mask).map_err(|_| WatchError::Memory { wanted: self.cap })
     }
 
     /// The bucket holding `at`, or the empty bucket its probe ends at. Bounded: the index is at
@@ -228,13 +243,13 @@ impl<A: Allocator> ClaimWatch<A> {
     fn find(&self, at: At) -> Result<Found, WatchError> {
         let missing = WatchError::NotWatched { at };
         let mask = self.index.len() - 1;
-        let mut bucket = self.home(at);
+        let mut bucket = self.home(at)?;
         for _ in 0..self.index.len() {
             let position = *self.index.get(bucket).ok_or(missing)?;
             if position == NO_ENTRY {
                 return Ok(Found::Empty(bucket));
             }
-            if self.live.get(position as usize).ok_or(missing)?.at == at {
+            if self.live.get(usize::try_from(position).map_err(|_| missing)?).ok_or(missing)?.at == at {
                 return Ok(Found::At(bucket));
             }
             bucket = (bucket + 1) & mask;
@@ -247,7 +262,7 @@ impl<A: Allocator> ClaimWatch<A> {
     fn remove(&mut self, bucket: usize, at: At) -> Result<u16, WatchError> {
         let missing = WatchError::NotWatched { at };
         let original = *self.index.get(bucket).ok_or(missing)?;
-        let position = original as usize;
+        let position = usize::try_from(original).map_err(|_| missing)?;
         let kind = self.live.get(position).ok_or(missing)?.kind;
         let mask = self.index.len() - 1;
         // Backward shift: each later entry of the probe run that may sit in the hole moves in.
@@ -258,7 +273,7 @@ impl<A: Allocator> ClaimWatch<A> {
             if moving == NO_ENTRY {
                 break;
             }
-            let home = self.home(self.live.get(moving as usize).ok_or(missing)?.at);
+            let home = self.home(self.live.get(usize::try_from(moving).map_err(|_| missing)?).ok_or(missing)?.at)?;
             // The entry may move back into the hole when the hole lies on its probe path, from
             // its home up to where it sits.
             if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
@@ -272,7 +287,7 @@ impl<A: Allocator> ClaimWatch<A> {
         if let Some(moved) = self.live.get(position) {
             // The last claim moved into `position`: point its bucket there.
             let old = self.live();
-            let mut b = self.home(moved.at);
+            let mut b = self.home(moved.at)?;
             for _ in 0..self.index.len() {
                 let entry = self.index.get_mut(b).ok_or(missing)?;
                 if *entry == old {

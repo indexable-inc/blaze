@@ -23,14 +23,14 @@
 
 use std::{alloc::Global, fmt};
 
-use blaze_own::Share;
+use blaze_own::{LenIdx as _, Share};
 
 use crate::{DirName, FileName, Stamp};
 
 fn slice_text<'a>(bytes: &'a [u8], ends: &[u32], i: usize) -> &'a str {
     let Some(&end) = ends.get(i) else { return "" };
     let start = i.checked_sub(1).and_then(|at| ends.get(at)).copied().unwrap_or(0);
-    let Some(text) = bytes.get(start as usize..end as usize) else { return "" };
+    let Some(text) = bytes.get(start.to_usize()..end.to_usize()) else { return "" };
     core::str::from_utf8(text).unwrap_or_default()
 }
 
@@ -230,8 +230,8 @@ impl ListingBuilder {
                 .map_err(|_| ListingError::TooManyEntries { dir: dir.share(), most: MOST_ENTRIES })?;
             order.extend(0..count);
             order.sort_unstable_by(|&a, &b| {
-                slice_text(&name_bytes, &name_ends, a as usize)
-                    .cmp(slice_text(&name_bytes, &name_ends, b as usize))
+                slice_text(&name_bytes, &name_ends, a.to_usize())
+                    .cmp(slice_text(&name_bytes, &name_ends, b.to_usize()))
             });
             let mut sorted_bytes: Vec<u8, Global> = Vec::new_in(Global);
             sorted_bytes.try_reserve_exact(name_bytes.len()).map_err(|_| refused(name_bytes.len()))?;
@@ -240,7 +240,7 @@ impl ListingBuilder {
             let mut in_order: Vec<Stamp, Global> = Vec::new_in(Global);
             in_order.try_reserve_exact(n).map_err(|_| refused(n * size_of::<Stamp>()))?;
             for &at in &order {
-                let idx = at as usize;
+                let idx = at.to_usize();
                 let text = slice_text(&name_bytes, &name_ends, idx);
                 sorted_bytes.extend_from_slice(text.as_bytes());
                 let end = u32::try_from(sorted_bytes.len()).map_err(|_| {

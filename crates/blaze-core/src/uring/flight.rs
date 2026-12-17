@@ -11,6 +11,7 @@ use std::{
     os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
 };
 
+use blaze_own::LenIdx as _;
 use blaze_sys::linux::{MsgFlags, OpenFlags, PollEvents};
 
 use super::{
@@ -54,7 +55,7 @@ pub(super) fn raw(fd: &Option<OwnedFd>) -> RawFd {
 /// its length, which is never zeroed first (the kernel's copy is the one pass over the bytes).
 pub(super) fn spare_of(bytes: &mut Vec<u8>) -> (u64, u32) {
     let spare = bytes.spare_capacity_mut();
-    (spare.as_mut_ptr() as u64, u32::try_from(spare.len()).unwrap_or(u32::MAX))
+    (kernel_addr(spare.as_mut_ptr()), u32::try_from(spare.len()).unwrap_or(u32::MAX))
 }
 
 /// `res` bytes the kernel read into `bytes`' spare capacity ([`spare_of`]) counted in its
@@ -85,7 +86,7 @@ const IOPRIO_IDLE: u16 = 3 << 13;
 /// completion is not in (so an open ahead of a chain is one more), and for a zero-copy send
 /// one per notification owed and one for its send in flight.
 fn owed(hot: &Hot) -> usize {
-    hot.links.count_ones() as usize + usize::from(hot.notifs)
+    hot.links.count_ones().to_usize() + usize::from(hot.notifs)
 }
 
 /// Retire a link even during teardown. A zero-copy result exchanges its send link for
@@ -145,7 +146,7 @@ fn remaining_chain(sqes: &mut [Sqe], results: &[i32; LINKS]) -> usize {
         return n;
     }
     let Some(start) = sqes.iter().position(|sqe| {
-        results.get((sqe.user_data & LINK_MASK) as usize) == Some(&-i32::from(Errno::Intr.raw()))
+        results.get(link_of(sqe.user_data)) == Some(&-i32::from(Errno::Intr.raw()))
     }) else {
         return n;
     };
@@ -197,7 +198,7 @@ impl Uring {
 
     /// The links of `sqes`, written to the ring for the request `id`, owed by the kernel.
     fn asked(&mut self, id: Id, sqes: &[Sqe]) {
-        let links = sqes.iter().fold(0u8, |links, it| links | 1 << (it.user_data & LINK_MASK));
+        let links = sqes.iter().fold(0u8, |links, it| links | 1 << link_of(it.user_data));
         if let Some(hot) = self.ops.get_mut(id) {
             hot.links |= links;
         } else {
@@ -280,7 +281,7 @@ impl Uring {
             let bytes = buf
                 .get(usize::try_from(hot.done).map_err(io::Error::other)?..)
                 .ok_or_else(invalid)?;
-            Ok((bytes.as_ptr() as u64, u32::try_from(bytes.len()).unwrap_or(u32::MAX)))
+            Ok((kernel_addr(bytes.as_ptr()), u32::try_from(bytes.len()).unwrap_or(u32::MAX)))
         };
         let kept = || self.kept.get(Handle::from_bits(hot.of)).map(|it| it.fixed.target());
         let socket = || self.conns.get(conn_of(Conn(hot.of))).map(|it| it.socket.target());
@@ -292,7 +293,7 @@ impl Uring {
         *first = match hot.kind {
             Kind::Read => {
                 let (fd, flags) = kept().ok_or_else(invalid)?;
-                let off = cold.at.checked_add(buf.len() as u64).ok_or_else(invalid)?;
+                let off = cold.at.checked_add(crate::wide_len(buf.len())).ok_or_else(invalid)?;
                 let (addr, len) = spare_of(self.ops.buf_mut(id).ok_or_else(invalid)?);
                 Sqe { opcode: OP_READ, flags, fd, off, addr, len, user_data, ..Sqe::default() }
             }
@@ -349,7 +350,7 @@ impl Uring {
                     opcode: OP_READ,
                     fd: watching.tree.raw(),
                     off: u64::MAX,
-                    addr: watching.buffer.as_mut_ptr() as u64,
+                    addr: kernel_addr(watching.buffer.as_mut_ptr()),
                     len: u32::try_from(watching.buffer.len()).map_err(io::Error::other)?,
                     user_data,
                     ..Sqe::default()
@@ -385,7 +386,7 @@ impl Uring {
                     opcode: OP_READ,
                     fd,
                     off: u64::MAX,
-                    addr: output.as_mut_ptr() as u64,
+                    addr: kernel_addr(output.as_mut_ptr()),
                     len: u32::try_from(output.len()).map_err(io::Error::other)?,
                     user_data,
                     ..Sqe::default()
@@ -450,7 +451,7 @@ impl Uring {
                     opcode: OP_CONNECT,
                     flags,
                     fd,
-                    addr: &raw const connecting.at.storage as u64,
+                    addr: kernel_addr(&raw const connecting.at.storage),
                     // The address's length.
                     off: u64::from(connecting.at.len),
                     user_data,
@@ -499,7 +500,7 @@ impl Uring {
                 opcode: OP_READ,
                 fd: self.offload.wake.fd.as_raw_fd(),
                 off: u64::MAX,
-                addr: self.wake_count.get() as u64,
+                addr: kernel_addr(self.wake_count.get()),
                 len: 8,
                 user_data,
                 ..Sqe::default()
@@ -741,7 +742,7 @@ impl Uring {
         if kind == Kind::Recv {
             let selected = flags & CQE_F_BUFFER != 0;
             if (selected && flags >> CQE_BUFFER_SHIFT >= u32::from(RECV_BUFFERS))
-                || (res > 0 && (!selected || res.unsigned_abs() as usize > RECV_BUFFER))
+                || (res > 0 && (!selected || res.unsigned_abs().to_usize() > RECV_BUFFER))
             {
                 // A multishot receive can still be live. Abandon its storage along with
                 // the ring instead of recycling an unknown buffer or ending it early.
@@ -868,7 +869,7 @@ impl Uring {
                 if res < 0 {
                     return Step::Ends(failed(res));
                 }
-                let put = self.progress(id, res) as u64;
+                let put = crate::wide_len(self.progress(id, res));
                 let Some(cold) = self.ops.cold(id) else { return invalid_request() };
                 let (_, len) = memory_of(cold);
                 match (put < u64::from(len), res) {
@@ -912,7 +913,7 @@ impl Uring {
                 let stderr = hot.flags & STDERR != 0;
                 if res > 0 {
                     let Some(bytes) =
-                        self.ops.buf(id).and_then(|buf| buf.get(..res.unsigned_abs() as usize))
+                        self.ops.buf(id).and_then(|buf| buf.get(..res.unsigned_abs().to_usize()))
                     else {
                         self.spoil(spawn, "pipe read exceeds its io_uring buffer".to_owned());
                         return Step::Ends(None);
@@ -938,7 +939,7 @@ impl Uring {
                 }
                 let Some(bytes) = self.ops.buf(id) else { return invalid_request() };
                 let len = bytes.len();
-                if res < 0 || (res == 0 && hot.done < len as u64) {
+                if res < 0 || (res == 0 && hot.done < crate::wide_len(len)) {
                     let why = if res < 0 { error(res) } else { error(-i32::from(Errno::Io.raw())) };
                     self.spoil(spawn, format!("writing its input: {why}")); // alloc: an error.
                     return Step::Ends(None);
@@ -1026,7 +1027,7 @@ impl Uring {
                 Step::Ends(Some(Done::Unwatched))
             }
             1.. => {
-                let Some(bytes) = buffer.get(..res.unsigned_abs() as usize) else {
+                let Some(bytes) = buffer.get(..res.unsigned_abs().to_usize()) else {
                     watches.remove(&tag);
                     unflushed(ready, flushes);
                     return invalid_request();
@@ -1168,7 +1169,7 @@ impl Uring {
             let Uring { provided, conns, ready, .. } = self;
             if res > 0 {
                 if let Some(connection) = conns.get_mut(conn_of(conn)).filter(|c| !c.hung) {
-                    take_in(connection, provided.bytes(bid, res.unsigned_abs() as usize), ready);
+                    take_in(connection, provided.bytes(bid, res.unsigned_abs().to_usize()), ready);
                 }
             }
             provided.give(bid);
@@ -1229,7 +1230,7 @@ impl Uring {
                 (true, _) => Step::Again,
             };
         }
-        let len = len as u64;
+        let len = crate::wide_len(len);
         let Some(hot) = self.ops.get_mut(id) else { return invalid_request() };
         let mut errno = 0;
         if flags & CQE_F_NOTIF != 0 {

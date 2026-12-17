@@ -1886,7 +1886,7 @@ impl<S: Split, O: Opening> Driver for Kqueue<S, O> {
         // Only the polling thread reads it, and only after this call on that same thread.
         self.waker_given.store(true, core::sync::atomic::Ordering::Relaxed);
         // clone: a handle to the kqueue's notify, once per waker asked for
-        Some(crate::Waker::new(Arc::clone(&self.notify) as Arc<dyn crate::Wake>))
+        Some(crate::Waker::new(self.notify.clone()))
     }
 
     /// The file threads' calls, made on the asker's thread: the same [`crate::threads::run`]

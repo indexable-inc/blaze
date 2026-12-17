@@ -202,12 +202,16 @@ pub struct Shape {
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
-#[expect(
-    blaze::as_cast,
-    reason = "a board's counts are `u32`, and a `usize` holds every `u32` on every target blaze builds for"
-)]
-const fn at(n: u32) -> usize {
-    n as usize
+pub(crate) const fn at(n: u32) -> usize {
+    #[cfg(target_pointer_width = "32")]
+    {
+        usize::from_le_bytes(n.to_le_bytes())
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let [a, b, c, d] = n.to_le_bytes();
+        usize::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
 }
 
 /// A `usize` as a `u64`.
@@ -215,12 +219,16 @@ const fn at(n: u32) -> usize {
 #[blaze::nopanic]
 #[blaze::noalloc]
 #[blaze::nonblocking]
-#[expect(
-    blaze::as_cast,
-    reason = "a `usize` is at most 64 bits on every target blaze builds for, so a `u64` holds every one"
-)]
-const fn u64_of(n: usize) -> u64 {
-    n as u64
+pub(crate) const fn u64_of(n: usize) -> u64 {
+    #[cfg(target_pointer_width = "32")]
+    {
+        let [a, b, c, d] = n.to_le_bytes();
+        u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0])
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        u64::from_le_bytes(n.to_le_bytes())
+    }
 }
 
 /// `n` rounded up to a multiple of 8.
@@ -413,7 +421,7 @@ fn capped<N: TryInto<u64> + Copy>(what: &'static str, value: N, cap: u32) -> Res
         return Err(BoardError::OverCap { what, value: wide, cap: u64::from(cap) });
     }
     // `wide <= cap`, a `u32`.
-    u32::try_from(wide).map_err(|_| BoardError::OverCap { what, value: wide, cap: u64::from(cap) })
+    Ok(blaze_own::low_u32(wide))
 }
 
 /// Writes the plan of `spec` on a fresh board in `out` (its first `Shape::end` bytes, the rest
@@ -1419,9 +1427,10 @@ fn byte_range(bytes: &[u8], start: usize, end: usize) -> Result<&[u8], BoardErro
 #[blaze::nonblocking]
 fn le32(bytes: &[u8], at: usize) -> Result<u32, BoardError> {
     let need = at.saturating_add(4);
-    let word = byte_range(bytes, at, need)?.try_into()
-        .map_err(|_| BoardError::Short { len: bytes.len(), need })?;
-    Ok(u32::from_le_bytes(word))
+    let Some(&[a, b, c, d]) = bytes.get(at..need) else {
+        return Err(BoardError::Short { len: bytes.len(), need });
+    };
+    Ok(u32::from_le_bytes([a, b, c, d]))
 }
 
 #[blaze::pure]
@@ -1436,9 +1445,10 @@ fn put32(bytes: &mut [u8], at: usize, value: u32) -> Result<(), BoardError> {
 #[blaze::nonblocking]
 fn le64(bytes: &[u8], at: usize) -> Result<u64, BoardError> {
     let need = at.saturating_add(8);
-    let word = byte_range(bytes, at, need)?.try_into()
-        .map_err(|_| BoardError::Short { len: bytes.len(), need })?;
-    Ok(u64::from_le_bytes(word))
+    let Some(&[a, b, c, d, e, f, g, h]) = bytes.get(at..need) else {
+        return Err(BoardError::Short { len: bytes.len(), need });
+    };
+    Ok(u64::from_le_bytes([a, b, c, d, e, f, g, h]))
 }
 
 #[blaze::pure]
