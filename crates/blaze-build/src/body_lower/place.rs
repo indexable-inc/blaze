@@ -123,7 +123,16 @@ fn all_fields_trivial<A: Allocator + Copy>(
                     return Ok(false);
                 }
             }
-            PNode::Pat(base, _) | PNode::Array(base, _) => next = Some(base),
+            PNode::Pat(base, _) => next = Some(base),
+            PNode::Array(elem, len) => {
+                // A known empty array drops no elements, but Copy still requires T: Copy.
+                if !no_drop || !matches!(
+                    tys.node(len).map_err(|_| malformed("an AIR array length"))?,
+                    PNode::ConstValue { bits: 0, .. }
+                ) {
+                    next = Some(elem);
+                }
+            }
             PNode::Slice(elem) if no_drop => next = Some(elem),
             PNode::Tuple(fields) | PNode::Record(_, fields) | PNode::Union(fields) => {
                 work.extend_from_slice(

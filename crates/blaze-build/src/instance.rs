@@ -625,9 +625,9 @@ pub fn mono_outline_key_args(target: MonoOutlineTarget, ground: &mut PortableTys
 
 /// Synthetic item key naming the 1× compiled witness-parameterized generic body
 /// (Phase 2 reference/Box witness-table generics):
-/// `Instance { item: WITNESS_BODY_ITEM, args: [FnDef(owner, erased_args), Tuple([Tuple([ConstValue(usize, param_idx), Dynamic([ExPrincipal(principal, trait_args)])]), ...])] }`.
+/// `Instance { item: WITNESS_BODY_ITEM, args: [FnDef(owner, erased_args), Tuple([Tuple([ConstValue(usize, param_idx), Dynamic([ExTrait(principal, trait_args)])]), ...])] }`.
 ///
-/// Encoding each bound inside `PNode::Dynamic([PNode::ExPrincipal(principal, trait_args)])` lets
+/// Encoding each bound inside `PNode::Dynamic([PNode::ExTrait(principal, trait_args)])` lets
 /// `held_owners_slice` automatically demand `FrontEnd::object_table(principal)` before lowering
 /// and keeps the instance name 100% self-describing across `symbols.rs` and `body_ids::each_item`
 /// with zero key collision against monomorphic `(owner, concrete_args)` (Rules 21, 25).
@@ -666,6 +666,11 @@ pub fn witness_body_instance(
     if bounds.is_empty() || bounds.len() > crate::vtable::MAX_WITNESS_BOUNDS {
         return Err(BuildError::Malformed { what: "poly-witness bound count out of range (1..=MAX_WITNESS_BOUNDS)" });
     }
+    let erased = ground.view().list(erased_args)
+        .map_err(|_| BuildError::Malformed { what: "witness body arguments past the ground table" })?;
+    if bounds.iter().any(|b| b.param_index as usize >= erased.len()) {
+        return Err(BuildError::Malformed { what: "a poly-witness bound param index past erased args" });
+    }
     let owner_fn = ground.intern(PNode::FnDef(owner, erased_args)).map_err(full)?;
     let usize_ty = ground.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).map_err(full)?;
     let mut encoded_bounds = [PTy(0); crate::vtable::MAX_WITNESS_BOUNDS];
@@ -692,6 +697,7 @@ pub fn witness_body_of(instance: Instance, ground: PTys<'_>) -> Option<WitnessBo
     }
     let &[owner_ty, bounds_ty] = ground.list(instance.args).ok()? else { return None };
     let PNode::FnDef(owner, erased_args) = ground.node(owner_ty).ok()? else { return None };
+    let erased = ground.list(erased_args).ok()?;
     let PNode::Tuple(bounds_list) = ground.node(bounds_ty).ok()? else { return None };
     let entries = ground.list(bounds_list).ok()?;
     if entries.is_empty() || entries.len() > crate::vtable::MAX_WITNESS_BOUNDS {
@@ -705,8 +711,10 @@ pub fn witness_body_of(instance: Instance, ground: PTys<'_>) -> Option<WitnessBo
     for (idx, &entry_ty) in entries.iter().enumerate() {
         let PNode::Tuple(pair_list) = ground.node(entry_ty).ok()? else { return None };
         let &[param_ty, dyn_ty] = ground.list(pair_list).ok()? else { return None };
-        let PNode::ConstValue { bits, .. } = ground.node(param_ty).ok()? else { return None };
+        let PNode::ConstValue { ty, bits } = ground.node(param_ty).ok()? else { return None };
+        let Ok(PNode::Uint(blaze_typeck::UintTy::Usize)) = ground.node(ty) else { return None };
         let param_index = u32::try_from(bits).ok()?;
+        erased.get(param_index as usize)?;
         let PNode::Dynamic(ex_list) = ground.node(dyn_ty).ok()? else { return None };
         let &[ex_ty] = ground.list(ex_list).ok()? else { return None };
         let PNode::ExTrait(principal, args) = ground.node(ex_ty).ok()? else { return None };

@@ -107,7 +107,7 @@ macro_rules! telemetry {
             type Output = f64;
             /// The ratio of two of one kind, as f64 (`inf` or NaN over zero, as IEEE says).
             fn div(self, o: $name<K>) -> f64 {
-                self.$field as f64 / o.$field as f64
+                crate::exact::ratio(self.$field, o.$field)
             }
         }
     };

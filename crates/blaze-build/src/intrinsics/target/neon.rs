@@ -337,7 +337,13 @@ pub fn shift_amount<A: Allocator + Clone, S: Sink<A>>(b: &Builder<A, S>, imm: Va
         if !matches!(op, Op::Sext | Op::Zext | Op::Trunc) {
             return Err(ShiftImmRefused::NotConstant);
         }
-        value = view.operands(i).value();
+        let source = view.operands(i).value();
+        // Truncating to i1 discards all but bit zero. Sign-extending i1 turns 1
+        // into -1. Neither conversion preserves a small positive shift.
+        if view.ty(value) == Ty::I1 || (op == Op::Sext && view.ty(source) == Ty::I1) {
+            return Err(ShiftImmRefused::NotConstant);
+        }
+        value = source;
     }
     Err(ShiftImmRefused::NotConstant)
 }

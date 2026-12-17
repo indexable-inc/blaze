@@ -2500,12 +2500,18 @@ impl<A: Allocator + Clone> Layouts<A> {
                     if adt.kind != AdtKind::Struct {
                         return Ok(PointeeLayout::Sized);
                     }
-                    let Some(last) = adt.fields.last() else { return Ok(PointeeLayout::Sized) };
+                    let [variant] = adt.variants else { return Err(Refusal::Malformed("a struct without exactly one variant")) };
+                    let fields = crate::checked_lookup::list(adt.fields, variant.fields)
+                        .ok_or(Refusal::Malformed("a struct's fields past their column"))?;
                     let args = view.list(l).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
+                    if args.len() != adt.generics as usize {
+                        return Err(Refusal::Malformed("an ADT type whose argument count is not its generic count"));
+                    }
+                    let Some(last) = fields.last() else { return Ok(PointeeLayout::Sized) };
                     let args = with alloc = cx.scratch {
                         guard(CapVec::from_slice(args), cx.scratch)
                     };
-                    let field = u32::try_from(adt.fields.len() - 1).map_err(|_| Refusal::TooLarge)?;
+                    let field = variant.fields.start + (variant.fields.len - 1);
                     let named = |error| Refusal::FieldGround { adt: key, field, name: last.name, error };
                     p = ground(adt.types, last.ty, &args.0, cx.ground, cx.scratch, cx.facts).map_err(named)?;
                 }
@@ -2818,9 +2824,12 @@ impl<A: Allocator + Clone> Layouts<A> {
         // Even a field ignored for the ABI can make the wrapper impossible to construct.
         let mut uninhabited = false;
         let mut align = 0u8;
-        for &p in fields {
+        for (i, &p) in fields.iter().enumerate() {
             let id = self.done(p).ok_or(Refusal::Malformed("a field not laid out"))?;
             let l = *self.get(id);
+            if l.tail != Tail::Sized && i + 1 != fields.len() {
+                return Err(Refusal::Malformed("an unsized field that is not the last"));
+            }
             align = align.max(l.align);
             uninhabited |= l.uninhabited;
             if !l.is_zst() || l.align != 0 {
@@ -2836,9 +2845,6 @@ impl<A: Allocator + Clone> Layouts<A> {
         if inner.is_some_and(|l| l.tail == Tail::Dyn && !matches!(l.fields, Fields::Struct { len: 0, .. })) {
             let &last = fields.last().ok_or(Refusal::Malformed("a transparent dyn wrapper without a field"))?;
             let id = self.done(last).ok_or(Refusal::Malformed("a field not laid out"))?;
-            if self.get(id).tail != Tail::Dyn {
-                return Err(Refusal::Malformed("an unsized field that is not the last"));
-            }
             if self.dyn_depth(id) + 1 > DYN_DEPTH {
                 return Err(Refusal::Unsupported("a trait object (`dyn`) at the end of more than eight nested structs"));
             }

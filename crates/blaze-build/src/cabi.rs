@@ -147,6 +147,11 @@ pub fn class_of<A: Allocator + Copy>(ls: &mut Layouts<A>, ty: PTy, cx: &mut Layo
         // A transparent value has its field's ABI, including when it is a member of an HFA.
         let t = tl.call_ty;
         let node = cx.ground.view().get(t).copied();
+        // Structural sum arms overlap. They are not simultaneous HFA members,
+        // even when the tag and largest arm happen to fill their combined size.
+        if matches!(node, Some(PNode::Union(_))) {
+            return Err(refused("a union"));
+        }
         // Its `repr`: answered, as the layout above read it; an unmade head refuses by name.
         if let Some(PNode::Adt(key, _)) = node {
             // A short vector (layout/simd.rs) is a fundamental type of its own (AAPCS64 5.9):

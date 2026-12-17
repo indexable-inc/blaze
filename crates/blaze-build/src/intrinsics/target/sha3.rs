@@ -161,13 +161,14 @@ pub fn rotate_amount<A: Allocator + Clone, S: Sink<A>>(b: &Builder<A, S>, imm: V
     if b.ty(imm) != Ty::I64 {
         return Err(ImmRefused::NotConstant);
     }
-    let mut i = imm.index();
+    let mut value = imm;
     for _ in 0..=MOST_CONVERSIONS {
+        let i = value.index();
         if i >= view.len() {
             return Err(ImmRefused::NotConstant);
         }
         let op = view.op(i);
-        // Sign extension of an iconst cannot change whether its word fits six bits.
+        // The walk below excludes casts that change a six-bit amount.
         if op == Op::Iconst {
             let word = view.operands(i).word();
             if word >= 64 {
@@ -181,7 +182,12 @@ pub fn rotate_amount<A: Allocator + Clone, S: Sink<A>>(b: &Builder<A, S>, imm: V
         if !matches!(op, Op::Sext | Op::Zext | Op::Trunc) {
             return Err(ImmRefused::NotConstant);
         }
-        i = view.operands(i).value().index();
+        let source = view.operands(i).value();
+        // A truncation to i1 can discard amount bits, and sext of i1 can map 1 to -1.
+        if view.ty(value) == Ty::I1 || (op == Op::Sext && view.ty(source) == Ty::I1) {
+            return Err(ImmRefused::NotConstant);
+        }
+        value = source;
     }
     Err(ImmRefused::NotConstant)
 }

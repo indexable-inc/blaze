@@ -101,24 +101,33 @@ fn grid_value(result: GridResult<i64>, what: &'static str) -> i64 {
 /// Divide by an integral unit with a single round to nearest, ties to even.
 #[blaze::pure]
 fn from_grid(count: i64, unit: i64) -> f64 {
-    let magnitude = count.unsigned_abs();
-    if magnitude <= 1u64 << 53 {
-        return count as f64 / unit as f64;
+    let value = ratio(count.unsigned_abs(), unit.unsigned_abs());
+    if (count < 0) != (unit < 0) { -value } else { value }
+}
+
+/// Round the ratio once, even when casting either operand would lose low bits.
+#[blaze::pure]
+pub(crate) fn ratio(magnitude: u64, divisor: u64) -> f64 {
+    if magnitude == 0 || divisor == 0 || (magnitude <= 1u64 << 53 && divisor <= 1u64 << 53) {
+        return magnitude as f64 / divisor as f64;
     }
-    // All units are between 1000 and 2^41, so the whole quotient is nonzero
-    // and its top bit is at most 53. Even after scaling, n needs at most 94 bits.
-    let divisor = unit.unsigned_abs();
-    let exponent = 63 - (magnitude / divisor).leading_zeros();
-    let up = 52u32.saturating_sub(exponent);
-    let down = exponent.saturating_sub(52);
-    let n = u128::from(magnitude) << up;
+    // Align the top bits 52 places apart. The quotient is in (2^51, 2^53),
+    // so one more shift may be needed. The numerator uses at most 64 + 53 bits.
+    let target = magnitude.leading_zeros() + 52;
+    let leading = divisor.leading_zeros();
+    let mut up = target.saturating_sub(leading);
+    let down = leading.saturating_sub(target);
+    let mut n = u128::from(magnitude) << up;
     let d = u128::from(divisor) << down;
+    if n < d << 52 {
+        n <<= 1;
+        up += 1;
+    }
     let q = n / d;
     let twice = (n % d) * 2;
     let rounded = q + u128::from(twice > d || (twice == d && q & 1 != 0));
     // Both the rounded significand (including a carry) and the scale are exact.
-    let value = rounded as f64 * (1u64 << down) as f64 / (1u64 << up) as f64;
-    if count < 0 { -value } else { value }
+    rounded as f64 * (1u64 << down) as f64 / (1u128 << up) as f64
 }
 
 /// A length: a whole number of nanometres (see the crate's doc for why).
@@ -277,7 +286,7 @@ impl<K: Kind> Div for Length<K> {
     type Output = f64;
     /// The ratio of two lengths of one kind: a plain number.
     fn div(self, o: Length<K>) -> f64 {
-        self.nm as f64 / o.nm as f64
+        from_grid(self.nm, o.nm)
     }
 }
 
@@ -417,6 +426,6 @@ impl<K: Kind> Div for Angle<K> {
     type Output = f64;
     /// The ratio of two angles of one kind.
     fn div(self, o: Angle<K>) -> f64 {
-        self.units as f64 / o.units as f64
+        from_grid(self.units, o.units)
     }
 }

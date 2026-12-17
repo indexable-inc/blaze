@@ -351,10 +351,10 @@ impl<'io, 'a, 'b, B: DirectFsBackend> Handler<StoredFileFetchReq<'io, 'a>>
 {
     type Error = DirectFsHandlerError;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        request: StoredFileFetchReq<'io, 'a>,
-        deliver: impl FnOnce(Perform<StoredFileFetchAns<'io, 'a>>) -> Out,
+        #[blaze::consumes] request: StoredFileFetchReq<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<StoredFileFetchAns<'io, 'a>>) -> Out,
     ) -> Result<Out, Self::Error> {
         #[inline]
         fn pass<#[blaze::linear] T>(v: T) -> T {

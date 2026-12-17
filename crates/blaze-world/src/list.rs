@@ -472,7 +472,11 @@ fn key_list<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                     };
                     match place {
                         Place::Checkout { dir } => Some((true, dir)),
-                        Place::Path { dir } => Some((false, dir)),
+                        Place::Path { dir } => {
+                            // External path packages still live under tree 0.
+                            SeenRoot::member(dir).map_err(|error| WorldError::MemberDir { package: &unit.name, error })?;
+                            Some((false, dir))
+                        }
                         Place::Pack { .. } => None,
                     }
                 } else {
@@ -731,6 +735,11 @@ fn world_inner<'w, P: Packages<'w>, B: AsRef<[u8]>>(
                                 Place::Path { dir } => (0, dir, SeenRoot::Package),
                                 Place::Pack { view, dir } => {
                                     let key = source_key(&mut fetch_plan, view, lock, unit.package, &unit.name, alloc)?;
+                                    // Registry archives have one package at the root. A subdirectory
+                                    // would select different files under the same crate key.
+                                    if view.kind() == blaze_fetch::pack::Kind::Crate && !dir.is_empty() {
+                                        return Err(WorldError::SourceRecord { package: &unit.name });
+                                    }
                                     packs.push(view);
                                     origins.push(PackOrigin::Source { key });
                                     let tree = world_index(packs.len(), "source tree")?;

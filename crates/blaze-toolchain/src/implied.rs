@@ -904,13 +904,18 @@ fn scan_file<'t>(
         // Count only on refusal. Counting on every module would rescan each prefix.
         let line = || line_of(text, at);
         let live = braces.last().map_or(file_live, |b| b.live).and(pending_live);
+        // Module items never end at a comma. A generic parameter or where-clause
+        // separator must keep the item's cfg in force through its body.
+        let in_module = braces.last().map_or(true, |b| b.module);
+        let boundary = group == 0 && (matches!(tok, Tok::Punct(b';'))
+            || (matches!(tok, Tok::Punct(b',')) && !in_module));
         prefix = match tok {
             Tok::Punct(b'#') if matches!(prefix, Prefix::Start) => Prefix::Start,
             Tok::Ident(_) | Tok::Raw(_) if matches!(prefix, Prefix::Start | Prefix::Separator) => Prefix::Segment,
             Tok::Punct(b':') if matches!(prefix, Prefix::Start | Prefix::Segment) => Prefix::Colon,
             Tok::Punct(b':') if matches!(prefix, Prefix::Colon) => Prefix::Separator,
             Tok::Open(b'{') | Tok::Close(b'}') => Prefix::Start,
-            Tok::Punct(b';' | b',') if group == 0 => Prefix::Start,
+            Tok::Punct(_) if boundary => Prefix::Start,
             Tok::Ident(_) | Tok::Raw(_) | Tok::Punct(_) | Tok::Open(_) | Tok::Close(_) | Tok::Str(_) | Tok::Lit => Prefix::Other,
         };
         match tok {
@@ -926,6 +931,10 @@ fn scan_file<'t>(
                     continue;
                 };
                 let range = lx.group(open)?;
+                // A parameter's cfg inside a module item's signature cannot disable the item.
+                if !inner && in_module && !matches!(prefix, Prefix::Start) {
+                    continue;
+                }
                 let (mut holds, mut path) = (Holds::Yes, None);
                 expand(text, range, cfg, |w| matches!(w, "cfg" | "path"), |word, mut rest| {
                     let at_rest = rest.at;
@@ -1089,7 +1098,7 @@ fn scan_file<'t>(
             }
             Tok::Open(_) => group += 1,
             Tok::Close(_) => group = group.checked_sub(1).ok_or_else(|| ImpliedRefused::Unclosed { what: "bracket closed before it opened", line: line() })?,
-            Tok::Punct(b';' | b',') if group == 0 => {
+            Tok::Punct(_) if boundary => {
                 pending_live = Holds::Yes;
                 pending_path = None;
             }
@@ -1417,6 +1426,8 @@ mod tests {
         assert!(!ruled_out.extern_std, "`all(.., false)` is false whatever the profile");
         let fn_args = of("#![no_std]\n#[cfg(windows)]\nfn f(a: u8, b: u8) { extern crate std; }\nfn g() {}\n");
         assert!(!fn_args.extern_std, "a `,` inside the head keeps the item's cfg to its body");
+        let generics = of("#![no_std]\n#[cfg(windows)] fn f<T, U>() { extern crate std; }\nfn g<#[cfg(windows)] T, U>() { extern crate alloc; }");
+        assert!(!generics.extern_std && generics.extern_alloc, "only the item cfg controls its body");
         // A live `mod` with no file, or with two, is refused by name.
         let missing = files_of(&[("src/lib.rs", "mod gone;\n")], MAC).expect_err("no file");
         assert!(blaze_own::TextHead::<255>::shown(&missing).kept().contains("`mod gone;`"), "{missing}");

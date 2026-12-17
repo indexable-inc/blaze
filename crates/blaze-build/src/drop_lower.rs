@@ -934,10 +934,11 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
             (Some(next), Unwind::Cleanup(cleanup)) => {
                 self.builder.switch(self.scratch, &[FlowBlock(next.0), FlowBlock(cleanup.0)], span);
             }
-            (Some(next), _) | (None, Unwind::Cleanup(next)) => {
+            (Some(next), Unwind::Continue | Unwind::Unreachable | Unwind::Terminate)
+            | (None, Unwind::Cleanup(next)) => {
                 self.builder.goto(FlowBlock(next.0), span);
             }
-            (None, _) => self.abort(span),
+            (None, Unwind::Continue | Unwind::Unreachable | Unwind::Terminate) => self.abort(span),
         }
     }
 
