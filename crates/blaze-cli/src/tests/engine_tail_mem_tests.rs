@@ -9,7 +9,10 @@
 //! the lines `tail: streamed peak P floor F; kept peak K` and `waiters: <a cause line>` (two).
 //! A child of main.rs's tests: its helpers are theirs. Every text here is made in a frame.
 
-use super::*;
+use super::{
+    BUDGET, Frame, Io, Limits, MANIFEST, Path, SimWorld, TASK_FRAME, View, engine_lines, not_checked, print,
+    stdout, work, write,
+};
 
 /// Files, and findings a file: 4,000 findings, each at its own function.
 const FILES: usize = 40;
@@ -24,12 +27,12 @@ fn fixture() -> Frame {
 
 /// File `f`'s path.
 fn path_of(f: usize, frame: &Frame) -> bstd::mem::String<&Frame> {
-    bstd::mem::format_in!(frame, "src/f{f:02}.rs")
+    blaze_own::text::format(frame, core::format_args!("src/f{f:02}.rs"))
 }
 
 /// One line of a file: a function, 15 bytes.
 fn function(k: usize, frame: &Frame) -> bstd::mem::String<&Frame> {
-    bstd::mem::format_in!(frame, "fn g{k:03}() {{}}\n")
+    blaze_own::text::format(frame, core::format_args!("fn g{k:03}() {{}}\n"))
 }
 
 /// The [`FILES`] files of [`FINDINGS`] functions each, written in a fresh world.

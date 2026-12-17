@@ -1,6 +1,10 @@
 //! Engine answer publication and collection share a real CAS on a simulated filesystem.
 
-use super::*;
+use super::{
+    CliError, CommandStore, ContentId, Cx, Kept, Key, Name, PagesError, Printed, Rows, SaveBase,
+    Sealed, SharedAlloc, Stored, StoredPages, Tools, Unreadable, held_root_bytes,
+    load_pointer_from_lent, open_root_from_lent, pages, save_edit,
+};
 use super::reach_shard_tests::{test_head_payload, test_run_facts};
 use crate::engine_check::{
     EngineCheckError, IGNORE_STORED_HEAD_MISSING, IGNORE_STORED_START_PAGE_MISSING, StoredRecovery,
@@ -8,7 +12,7 @@ use crate::engine_check::{
 };
 use crate::engine_run_answer::Records as RunAnswerRecords;
 use crate::engine_seeds::{HeadEntry, HeadReadFault, HeadSource, RequestTable};
-use crate::store::{CommandLent, Home, HomeRoot};
+use crate::store::{CommandLent, Home, HomeRoot, Store as _};
 use blaze_cas::plain::{CommitDurability, Liveness, Settings};
 use blaze_drive::{Kind, Tool};
 use blaze_engine::{Cause, Gen, Phase, Row, Stage};

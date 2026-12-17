@@ -33,7 +33,7 @@ use blaze_world::{Packages, Place, Side, Tree, World, WorldError};
 use edition::{Edition as Syntax, PackageEdition};
 
 use super::engine_answer_rows_tests::with_store;
-use super::*;
+use super::{CliError, Io, Limits, SimWorld, write};
 
 const TRIPLE: &str = "aarch64-apple-darwin";
 const TARGET_CFG: &[(&str, Option<&str>)] = &[("target_os", Some("macos")), ("unix", None)];

@@ -196,7 +196,10 @@ fn with_forms(mut id: ContentId) -> Tool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ContentId, Kind, Older, Producers, RecordVersions, Row, current, row_of, tools,
+        tools_with_versions,
+    };
 
     #[test]
     fn another_form_is_older_and_this_form_or_a_torn_one_is_read() {

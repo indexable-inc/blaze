@@ -4,7 +4,7 @@
 //! bodies lowering their own heads. A child of main.rs's tests: its helpers are theirs, and
 //! engine_check_tests.rs's are named from there.
 
-use super::*;
+use super::{Io, Limits, SimWorld, engine_check, stdout, write};
 
 use super::engine_check_tests::{engine_from, engine_opts, entries, error_lines, opts, placed_ids, three_crates};
 use crate::engine_seeds::HeadsFrom;

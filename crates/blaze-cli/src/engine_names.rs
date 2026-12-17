@@ -1225,7 +1225,7 @@ impl<'f> NamesStage<'f> {
                         (Ok(procs), None, _, _) => match procs.and_then(|p| p.exports_of(at).err()) {
                             Some(error) => {
                                 let krate = crates.get(at).map_or("", |c| c.input.name);
-                                Err(Blocked::ProcModule(blaze_own::format_in!(&own, "crate `{krate}`: {error}").into_bump_str()))
+                                Err(Blocked::ProcModule(blaze_own::text::format(&own, core::format_args!("crate `{krate}`: {error}")).into_bump_str()))
                             }
                             None => Ok(procs),
                         },
@@ -1269,7 +1269,7 @@ impl<'f> NamesStage<'f> {
                                     Mapped::Lazy(own.alloc(lazy), defined)
                                 }
                                 Err(ReadError::Load(crate::front_load::LoadError::Store(error))) => return Err(error),
-                                Err(error) => Mapped::Unreadable(blaze_own::format_in!(&own, "{error}").into_bump_str()),
+                                Err(error) => Mapped::Unreadable(blaze_own::text::format(&own, core::format_args!("{error}")).into_bump_str()),
                             }
                         };
                         slot.set(bytes).map_err(|_| EngineCheckError::Twice { task: input.name })?;
@@ -1319,7 +1319,7 @@ impl<'f> NamesStage<'f> {
                                 }
                                 Err(Blocked::Shelf(reason)) => {
                                     let why = Why::Refused { what: "a crate the toolchain shelf cannot build", rule: crate::names::RULE };
-                                    return Ok(fail(why, Some(blaze_own::format_in!(alloc, "crate `{}`: {reason}", current.input.name))));
+                                    return Ok(fail(why, Some(blaze_own::text::format(alloc, core::format_args!("crate `{}`: {reason}", current.input.name)))));
                                 }
                                 Err(Blocked::Script(on)) | Err(Blocked::MacroModule(on)) => return Ok(fail(Why::Waited { on }, None)),
                                 Err(Blocked::ProcModule(message)) => {
@@ -1338,7 +1338,7 @@ impl<'f> NamesStage<'f> {
                                     }
                                     Mapped::Failed => {}
                                     Mapped::Unreadable(why) => {
-                                        let words = blaze_own::format_in!(alloc, "crate `{}`: the record of its dependency `{}`: {why}", current.input.name, dependency.input.name);
+                                        let words = blaze_own::text::format(alloc, core::format_args!("crate `{}`: the record of its dependency `{}`: {why}", current.input.name, dependency.input.name));
                                         let failed = TaskFailure { name, why: Why::Refused { what: "a dependency's record", rule: crate::names::RULE } };
                                         return Ok(WorkerAnswer { done: crate::engine_tasks::failed_with(task, failure_reads(&deps, None, script, macro_module, alloc), alloc), result: Err((failed, Some(words))), scope_bytes: crate::names::metered::ScopeBytes::default() });
                                     }
@@ -1449,7 +1449,7 @@ impl<'f> NamesStage<'f> {
                     Ok(Some(runner))
                 }
                 Err(error) => {
-                    let words = bstd::mem::format_in!(frame, "names not resolved: the proc-macro runner: {error}");
+                    let words = blaze_own::text::format(frame, core::format_args!("names not resolved: the proc-macro runner: {error}"));
                     Err(work::held_str(words.as_str(), frame))
                 }
             },
@@ -2573,7 +2573,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         let refused = |what| Why::Refused { what, rule: crate::names::RULE };
         let mut gate = match (runner, world.refusal(at), script, macro_module) {
             (Err(words), _, _, _) => Err((refused("the proc-macro runner could not be made"), Some(blaze_own::String::from_str_in(words, alloc)))),
-            (_, Some(reason), _, _) => Err((refused("a crate the toolchain shelf cannot build"), Some(blaze_own::format_in!(alloc, "crate `{krate}`: {reason}")))),
+            (_, Some(reason), _, _) => Err((refused("a crate the toolchain shelf cannot build"), Some(blaze_own::text::format(alloc, core::format_args!("crate `{krate}`: {reason}"))))),
             (_, _, Some((input, true)), _) => Err((Why::Waited { on: input.name }, None)),
             (_, _, _, Some((input, true))) => Err((Why::Waited { on: input.name }, None)),
             (Ok(procs), None, _, _) => match proc_module_gate(procs, at, krate, alloc) {
@@ -2712,7 +2712,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                                     }
                                     Err(ReadError::Load(crate::front_load::LoadError::Store(error))) => return Err(error),
                                     Err(error) => {
-                                        let why = blaze_own::format_in!(self.frame, "{error}").into_bump_str();
+                                        let why = blaze_own::text::format(self.frame, core::format_args!("{error}")).into_bump_str();
                                         bstd::error::ignored(error, Ignore::SaidInRefusal);
                                         if let Some(slot) = self.uncommitted_mapped.get_mut(g) {
                                             *slot = Some((input, UncommittedMapped::Unreadable(why)));
@@ -2736,7 +2736,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                                     }
                                     Err(ReadError::Load(crate::front_load::LoadError::Store(error))) => return Err(error),
                                     Err(error) => {
-                                        let why = blaze_own::format_in!(self.frame, "{error}").into_bump_str();
+                                        let why = blaze_own::text::format(self.frame, core::format_args!("{error}")).into_bump_str();
                                         bstd::error::ignored(error, Ignore::SaidInRefusal);
                                         if let Some(slot) = self.mapped.get_mut(g) {
                                             *slot = Some((input, Mapped::Unreadable(why)));
@@ -2750,7 +2750,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
                         }
                         Err(ReadError::Load(crate::front_load::LoadError::Store(error))) => return Err(error),
                         Err(error) => {
-                            let why = blaze_own::format_in!(self.frame, "{error}").into_bump_str();
+                            let why = blaze_own::text::format(self.frame, core::format_args!("{error}")).into_bump_str();
                             bstd::error::ignored(error, Ignore::SaidInRefusal);
                             if let Some(slot) = self.mapped.get_mut(g) {
                                 *slot = Some((input, Mapped::Unreadable(why)));
@@ -2769,7 +2769,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
         let deps: &'j [Dependency<'j>] = deps.into_bump_slice();
         if let Some((g, why)) = unreadable {
             let dependency = columns.crates.get(g).ok_or_else(invalid)?;
-            let words = blaze_own::format_in!(alloc, "crate `{krate}`: the record of its dependency `{}`: {why}", dependency.input.name);
+            let words = blaze_own::text::format(alloc, core::format_args!("crate `{krate}`: the record of its dependency `{}`: {why}", dependency.input.name));
             gate = Err((refused("a dependency's record"), Some(words)));
         }
         let source = if gate.is_ok() { world.texts.crate_env(at) } else { None };
@@ -2777,7 +2777,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             match EnvLent::new(source).copy_in(self.bump) {
                 Ok(copy) => Some(EnvLent::new(self.frame.alloc(copy))),
                 Err(error) => {
-                    gate = Err((refused("a crate's environment"), Some(blaze_own::format_in!(alloc, "crate `{krate}`: its environment's build-script record did not open again: {error:?}"))));
+                    gate = Err((refused("a crate's environment"), Some(blaze_own::text::format(alloc, core::format_args!("crate `{krate}`: its environment's build-script record did not open again: {error:?}")))));
                     None
                 }
             }
@@ -2965,7 +2965,7 @@ fn proc_module_gate<'a>(
     let error = procs?.exports_of(at).err()?;
     Some((
         Why::Refused { what: "a proc-macro crate's compiled module is unavailable", rule: crate::names::RULE },
-        Some(blaze_own::format_in!(alloc, "crate `{krate}`: {error}")),
+        Some(blaze_own::text::format(alloc, core::format_args!("crate `{krate}`: {error}"))),
     ))
 }
 
@@ -3254,10 +3254,12 @@ impl Job<'_, '_> {
                         verified_deps.push(None);
                         if first_bad.is_none() {
                             let dep_krate = self.crates.get(dep.index).map_or("", |c| c.input.name);
-                            first_bad = Some(blaze_own::format_in!(
+                            first_bad = Some(blaze_own::text::format(
                                 alloc,
-                                "crate `{}`: the record of its dependency `{dep_krate}`: its exports record did not check: {error:?}",
-                                krate.input.name
+                                core::format_args!(
+                                    "crate `{}`: the record of its dependency `{dep_krate}`: its exports record did not check: {error:?}",
+                                    krate.input.name
+                                ),
                             ));
                         }
                     }
@@ -3268,19 +3270,19 @@ impl Job<'_, '_> {
                         .map(|at| &uncommitted_bitmaps[at].1);
                     let res: Result<Verified<'_>, blaze_own::String<SharedAlloc<'a>>> = (|| {
                         let Some(snap) = snap_ref else {
-                            return Err(blaze_own::format_in!(alloc, "crate {}: missing snapshot for uncommitted dependency {dep_krate}", krate.input.name));
+                            return Err(blaze_own::text::format(alloc, core::format_args!("crate {}: missing snapshot for uncommitted dependency {dep_krate}", krate.input.name)));
                         };
                         let record = match snap.get(dep.input.at) {
                             Ok(Some(bytes)) => bytes,
-                            Ok(None) => return Err(blaze_own::format_in!(alloc, "crate {}: uncommitted dependency {dep_krate} absent from snapshot", krate.input.name)),
+                            Ok(None) => return Err(blaze_own::text::format(alloc, core::format_args!("crate {}: uncommitted dependency {dep_krate} absent from snapshot", krate.input.name))),
                             Err(why) => {
-                                let words = blaze_own::format_in!(alloc, "crate {}: uncommitted dependency {dep_krate} snapshot error: {why}", krate.input.name);
+                                let words = blaze_own::text::format(alloc, core::format_args!("crate {}: uncommitted dependency {dep_krate} snapshot error: {why}", krate.input.name));
                                 bstd::error::ignored(why, Ignore::SaidInRefusal);
                                 return Err(words);
                             }
                         };
                         let Some(slice) = lazy.offset.checked_add(lazy.len).and_then(|end| record.get(lazy.offset..end)) else {
-                            return Err(blaze_own::format_in!(alloc, "crate {}: uncommitted dependency {dep_krate} exports slice out of bounds", krate.input.name));
+                            return Err(blaze_own::text::format(alloc, core::format_args!("crate {}: uncommitted dependency {dep_krate} exports slice out of bounds", krate.input.name)));
                         };
                         match lazy.verify(slice) {
                             Ok((head, _digest)) => {
@@ -3302,21 +3304,25 @@ impl Job<'_, '_> {
                                                 None => fresh.rebind(slice),
                                             };
                                             bound.ok_or_else(|| {
-                                                blaze_own::format_in!(alloc, "crate {}: uncommitted dependency {dep_krate} exports identity mismatch", krate.input.name)
+                                                blaze_own::text::format(alloc, core::format_args!("crate {}: uncommitted dependency {dep_krate} exports identity mismatch", krate.input.name))
                                             })
                                         }
-                                        Err(error) => Err(blaze_own::format_in!(
+                                        Err(error) => Err(blaze_own::text::format(
                                             alloc,
-                                            "crate `{}`: the record of its dependency `{dep_krate}`: its exports record did not check: {error:?}",
-                                            krate.input.name
+                                            core::format_args!(
+                                                "crate `{}`: the record of its dependency `{dep_krate}`: its exports record did not check: {error:?}",
+                                                krate.input.name
+                                            ),
                                         )),
                                     },
                                 }
                             }
-                            Err(error) => Err(blaze_own::format_in!(
+                            Err(error) => Err(blaze_own::text::format(
                                 alloc,
-                                "crate `{}`: the record of its dependency `{dep_krate}`: its exports record did not check: {error:?}",
-                                krate.input.name
+                                core::format_args!(
+                                    "crate `{}`: the record of its dependency `{dep_krate}`: its exports record did not check: {error:?}",
+                                    krate.input.name
+                                ),
                             )),
                         }
                     })();
@@ -3354,7 +3360,7 @@ impl Job<'_, '_> {
                     area = crate::scripts::file_area(self.home_root, &outputs);
                     Some(outputs.with_area(&area))
                 }
-                Err(error) => return Ok(refuse("a build script's record", blaze_own::format_in!(alloc, "crate `{}`: its build script's record ({:?}) is not an outputs record: {error:?}", krate.input.name, script.name))),
+                Err(error) => return Ok(refuse("a build script's record", blaze_own::text::format(alloc, core::format_args!("crate `{}`: its build script's record ({:?}) is not an outputs record: {error:?}", krate.input.name, script.name)))),
             }
         } else { None };
         let input = outputs.map_or(krate.input, |outputs| blaze_world::joined(&krate.input, outputs, bump));
@@ -3405,11 +3411,11 @@ impl Job<'_, '_> {
                     })?.input;
                     let record = match blaze_scope::crate_scope::error_record(source.key, source.name, source.edition, local) {
                         Ok(record) => blaze_scope::resolve::aligned(&record, bump),
-                        Err(error) => return Ok(refuse("a failed dependency's error record", blaze_own::format_in!(alloc, "crate `{}`: the error record of its failed dependency `{}`: {error:?}", input.name, source.name))),
+                        Err(error) => return Ok(refuse("a failed dependency's error record", blaze_own::text::format(alloc, core::format_args!("crate `{}`: the error record of its failed dependency `{}`: {error:?}", input.name, source.name)))),
                     };
                     match Verified::check(record) {
                         Ok(proof) => proof,
-                        Err(error) => return Ok(refuse("a failed dependency's error record", blaze_own::format_in!(alloc, "crate `{}`: the error record of its failed dependency `{}` did not check: {error:?}", input.name, source.name))),
+                        Err(error) => return Ok(refuse("a failed dependency's error record", blaze_own::text::format(alloc, core::format_args!("crate `{}`: the error record of its failed dependency `{}` did not check: {error:?}", input.name, source.name)))),
                     }
                 }
             };
@@ -3427,14 +3433,14 @@ impl Job<'_, '_> {
         match blaze_scope::crate_scope::unmet_reaches(&heads, local) {
             Ok(keys) if keys.is_empty() => {}
             Ok(keys) => return need(&keys),
-            Err(error) => return Ok(refuse("a dependency's record", blaze_own::format_in!(alloc, "crate `{}`: a dependency's record: {error:?}", input.name))),
+            Err(error) => return Ok(refuse("a dependency's record", blaze_own::text::format(alloc, core::format_args!("crate `{}`: a dependency's record: {error:?}", input.name)))),
         }
         let joined;
         let env = match (self.env, outputs) {
             (Some(lent), Some(outputs)) => {
                 let env = match lent.copy_in(bump) {
                     Ok(env) => env,
-                    Err(error) => return Ok(refuse("a crate's environment", blaze_own::format_in!(alloc, "crate `{}`: its environment's build-script record did not open again: {error:?}", input.name))),
+                    Err(error) => return Ok(refuse("a crate's environment", blaze_own::text::format(alloc, core::format_args!("crate `{}`: its environment's build-script record did not open again: {error:?}", input.name)))),
                 };
                 joined = env.joined(outputs, bump);
                 Some(EnvLent::new(&joined))
@@ -3522,7 +3528,7 @@ impl Job<'_, '_> {
                 // the slot named `x.rs` either way (sweep.rs `real_path`); a data file at its own path.
                 let module = need.read.kind == Kind::Surface;
                 let slot = match (module, crate::sweep::module_slot_stem(need.path)) {
-                    (true, Some(dir)) => blaze_own::format_in!(local, "{dir}.rs"),
+                    (true, Some(dir)) => blaze_own::text::format(local, core::format_args!("{dir}.rs")),
                     (false, _) | (true, None) => blaze_own::String::from_str_in(need.path, local),
                 };
                 let want = crate::engine_check::FoundWant { slot: slot.as_str(), module, edition: if module { edition } else { blaze_drive::record::DATA_FILE }, root: unit_root, external: !krate.member };
@@ -4616,7 +4622,13 @@ fn order_completions<T>(answers: &mut [(usize, T)]) {
 
 #[cfg(test)]
 pub(crate) mod schedule_test {
-    use super::*;
+    use super::{
+        Admissions, BTreeMap, CHECKED, Cell, CellId, Class, ContentId, Cx, Done, EngineCheckError,
+        EngineTask, Failure, Frame, Global, Heap4, Infallible, Key, Kind, LazyExports, Name,
+        NamesPool, SVec, ShadowedItemsMap, SharedAlloc, Sysroot, Tag, TaskFailure, Vec, Verified,
+        build_names_dag, exports_digest, has_shadowed_expr_macro, has_shadowed_test_attr,
+        record_attr_fn_definition_reads, record_shadowed_definition_reads, shadowed_in_names, work,
+    };
     use core::cell::RefCell;
     use std::vec::Vec as List;
 
@@ -5392,7 +5404,14 @@ impl WaveInputs<'_, '_> {
 
 #[cfg(test)]
 mod proc_macro_reads_tests {
-    use super::*;
+    use super::{
+        API_SHARD, BTreeMap, BodiesPar, Cell, CellId, CliError, ContentId, Dependency, EXPORTS,
+        EngineCheckError, ExportRef, Frame, Global, Input, Key, Kind, LazyExports, LazyUncommitted,
+        Locate, Name, NamesSidecars, Part, SVec, Sysroot, Tag, Vec, WHOLE, api_summary_bytes,
+        cells_of, d189_body_cell, d189_effect_items_cell, dep_input_cell, diff_names_cell_masks,
+        effect_items_part_name, encode_d189_sidecar, failure_reads, global, held_bodies_part_name,
+        input_cell, macro_module_input, macro_module_of, read_api_summary, tree_record_part_name, work,
+    };
     use blaze_world::crate_list::{HEADER_LEN, NONE, ROW, VERSION};
 
     fn encode_test_list<'a>() -> crate::guarded::Scratch<'a, u8> using alloc: blaze_own::Alloc<'a> {
@@ -5524,6 +5543,7 @@ mod proc_macro_reads_tests {
     #[cfg(feature = "sandbox")]
     #[test]
     fn proc_module_gate_refuses_unavailable_registered_module_without_text_fallback() {
+        use super::{Why, proc_module_gate};
         use blaze_expand::ProcKind;
         use blaze_id::CrateItemKey;
         use blaze_proc_macro::module::{Exported, ModuleError, ModuleRecord};
@@ -5840,7 +5860,7 @@ mod proc_macro_reads_tests {
 
 #[cfg(test)]
 mod kahn_names_pipeline_tests {
-    use super::*;
+    use super::{Frame, Tag, build_names_dag, engine_outlines};
     use super::engine_outlines::{KahnScheduler, OutlineCacheKey, PreparseStats, PreparsedOutlines, reweight_critical_heights};
 
     const MS: u64 = 1_000_000;

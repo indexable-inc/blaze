@@ -10,7 +10,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 struct P {
     x: u32,

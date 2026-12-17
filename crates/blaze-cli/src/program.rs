@@ -335,7 +335,7 @@ pub fn dev_panic(cx: &Cx, root: &Dir<ReadWrite>, frame: &Frame) -> Result<blaze_
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Path, encode_launch_grants_wire_parts, is_remote_checkout};
 
     #[test]
     fn encode_grants_wire_fails_closed_on_remote_checkout_and_encodes_capabilities() {

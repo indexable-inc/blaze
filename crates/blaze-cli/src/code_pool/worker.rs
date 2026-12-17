@@ -2636,7 +2636,12 @@ mod tests {
     use blaze_own::testing::heap;
 
     use super::super::body_cache::{SCRATCH_TRIM_ABOVE, SCRATCH_TRIM_KEEP, LIR_SCRATCH_FRAME_RESERVE, reset_and_trim_scratch};
-    use super::*;
+    use super::{
+        CodeKey, CompileError, Frame, HitProgramAirLane, HitProgramAirLog, ItemKey, MakerKind,
+        MakerStart, Ordering, PublishOnce, RecvError, RunError, SendError, Slot, String, SuiteId,
+        SuiteMakersCache, TierUpWorkerId, WakePipe, WalkError, WorkerInbox, WorkerInitError,
+        cancelled_tier_up, cross_walk_error, failed_walk, shared_fmt,
+    };
 
     #[test]
     fn worker_exit_retires_each_accepted_row_and_disconnects_only_its_inbox() {

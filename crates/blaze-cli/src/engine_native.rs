@@ -639,11 +639,11 @@ fn elf_exports_pure_symbol(file: &[u8]) -> bool {
 /// there.
 fn send_of<'w>(cx: &Cx, key: Key, payload: &[u8], crates: &[CrateIn<'_>], platform: Platform, ask: &NativeAsk<'w>, scratch: &Frame) -> Result<Option<NativeSend<'w>>, NativeError<'w>> {
     let refused = |words: &str| NativeError::Send { words: held(words, ask) };
-    let (descriptor, names) = blaze_native::descriptor::read(payload, platform).map_err(|why| refused(bstd::mem::format_in!(scratch, "its descriptor: {why:?}").as_str()))?;
+    let (descriptor, names) = blaze_native::descriptor::read(payload, platform).map_err(|why| refused(blaze_own::text::format(scratch, core::format_args!("its descriptor: {why:?}")).as_str()))?;
     let described = descriptor.words > 0 || descriptor.inits > 0 || descriptor.pointers > 0;
     let holds = match platform {
         Platform::MacosArm64 => described || macho_holds_native(payload).map_err(refused)?,
-        Platform::LinuxArm64 | Platform::LinuxX86_64 => described || elf_holds_native(payload).map_err(|why| refused(bstd::mem::format_in!(scratch, "{why}").as_str()))?,
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => described || elf_holds_native(payload).map_err(|why| refused(blaze_own::text::format(scratch, core::format_args!("{why}")).as_str()))?,
     };
     if !holds {
         return Ok(None);
@@ -679,7 +679,7 @@ fn send_of<'w>(cx: &Cx, key: Key, payload: &[u8], crates: &[CrateIn<'_>], platfo
                 Err(why) => return Err(NativeError::TableForm { package: held(c.package, ask), why }),
             };
             for export in links.exports.iter() {
-                let mangled = blaze_native::resolve::mangle(platform, export.name, alloc).map_err(|why| refused(bstd::mem::format_in!(scratch, "the export `{}`: {why:?}", export.name).as_str()))?;
+                let mangled = blaze_native::resolve::mangle(platform, export.name, alloc).map_err(|why| refused(blaze_own::text::format(scratch, core::format_args!("the export `{}`: {why:?}", export.name)).as_str()))?;
                 if let Some(slot) = exports.0.get_mut(mangled.as_slice()) {
                     slot.get_or_insert(export.item);
                 }
@@ -689,11 +689,11 @@ fn send_of<'w>(cx: &Cx, key: Key, payload: &[u8], crates: &[CrateIn<'_>], platfo
             let Some(name) = names.get(i) else { return Err(refused("a word's name is past its table")) };
             let found = exports.0.get(name).copied().flatten();
             let Some(item) = found else {
-                return Err(refused(bstd::mem::format_in!(scratch, "word {i} `{}` is no crate's export", core::str::from_utf8(name).unwrap_or("(not UTF-8)")).as_str()));
+                return Err(refused(blaze_own::text::format(scratch, core::format_args!("word {i} `{}` is no crate's export", core::str::from_utf8(name).unwrap_or("(not UTF-8)"))).as_str()));
             };
             let checker = blaze_ladder::front2::keys::checker_of(item);
             let symbol = blaze_ladder::symbols::fn_symbol(checker, blaze_typeck::List::EMPTY, blaze_typeck::PTys::EMPTY, alloc)
-                .map_err(|why| refused(bstd::mem::format_in!(scratch, "word {i}'s symbol: {why:?}").as_str()))?;
+                .map_err(|why| refused(blaze_own::text::format(scratch, core::format_args!("word {i}'s symbol: {why:?}")).as_str()))?;
             words.push(blaze_launch::wire::run::Symbol(symbol.0));
             items.push(item);
         }
@@ -705,11 +705,11 @@ fn send_of<'w>(cx: &Cx, key: Key, payload: &[u8], crates: &[CrateIn<'_>], platfo
     };
     let dir = home_root
         .open_subpath(cx, &ask.fs, crate::run_parent::RECORDS, scratch)
-        .map_err(|why| refused(bstd::mem::format_in!(scratch, "the records folder: {why}").as_str()))?;
-    let hex = bstd::mem::format_in!(scratch, "{}", Hex(&key.0.0));
-    let name = bstd::path::Path::new(hex.as_str()).map_err(|why| refused(bstd::mem::format_in!(scratch, "{why}").as_str()))?;
-    if dir.stat(cx, &name).map_err(|why| refused(bstd::mem::format_in!(scratch, "{why}").as_str()))?.is_none() {
-        dir.publish(cx, &name, bstd::fs::Content::bytes(payload), bstd::fs::Durable::No).map_err(|why| refused(bstd::mem::format_in!(scratch, "the library's file: {why}").as_str()))?;
+        .map_err(|why| refused(blaze_own::text::format(scratch, core::format_args!("the records folder: {why}")).as_str()))?;
+    let hex = blaze_own::text::format(scratch, core::format_args!("{}", Hex(&key.0.0)));
+    let name = bstd::path::Path::new(hex.as_str()).map_err(|why| refused(blaze_own::text::format(scratch, core::format_args!("{why}")).as_str()))?;
+    if dir.stat(cx, &name).map_err(|why| refused(blaze_own::text::format(scratch, core::format_args!("{why}")).as_str()))?.is_none() {
+        dir.publish(cx, &name, bstd::fs::Content::bytes(payload), bstd::fs::Durable::No).map_err(|why| refused(blaze_own::text::format(scratch, core::format_args!("the library's file: {why}")).as_str()))?;
     }
     Ok(Some(NativeSend { library: blaze_launch::wire::RecordId(key.0.0), hex: held(hex.as_str(), ask), words: words.into_bump_slice(), items: items.into_bump_slice(), load_mode }))
 }
@@ -927,7 +927,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
             }
             Err(why) => {
                 let ask = &standing.native;
-                return Err(NativeError::Sdk { words: held(bstd::mem::format_in!(scratch, "{why}").as_str(), ask) });
+                return Err(NativeError::Sdk { words: held(blaze_own::text::format(scratch, core::format_args!("{why}")).as_str(), ask) });
             }
         },
         Platform::LinuxArm64 | Platform::LinuxX86_64 => {
@@ -1067,7 +1067,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
                     // rebuild (c37a1429e4, "not a merge candidate"), never a decided design (D174
                     // decides only that the C is compiled lazily, here), and it hid the failure
                     // (CI run 46051980331: psm, ring, corosensei) until a call into its C names.
-                    Err(why) => return Err(NativeError::CTasks { package: held(package, ask), words: held(bstd::mem::format_in!(scratch, "{why}").as_str(), ask) }),
+                    Err(why) => return Err(NativeError::CTasks { package: held(package, ask), words: held(blaze_own::text::format(scratch, core::format_args!("{why}")).as_str(), ask) }),
                 }
             }
         };
@@ -1140,7 +1140,7 @@ pub(crate) fn image_for_mode<'r>(
     let sdk = match prepared.sdk {
         Some(sdk) => {
             let tree = ask.sdk_tree.get_or_init(|| crate::sdk::darwin_tree_digest(sdk.folder())).as_ref().map_err(|error| NativeError::Sdk {
-                words: held(bstd::mem::format_in!(&scratch, "hashing Darwin SDK {}: {error}", sdk.folder()).as_str(), ask),
+                words: held(blaze_own::text::format(&scratch, core::format_args!("hashing Darwin SDK {}: {error}", sdk.folder())).as_str(), ask),
             })?;
             Some((sdk, *tree))
         }
@@ -1221,12 +1221,12 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
     let producer: &'s ProducerId<Native> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(ask.producer, out_frame));
     let installs = match native_links::program_libraries(linked, prepared.platform, producer, alloc) {
         Ok(asked) => stubs_read(&cx, &asked, prepared.sdk, ask, out_frame)?.installs,
-        Err(error) => return Err(NativeError::Link { what: "the program's libraries", words: held(bstd::mem::format_in!(out_frame, "{error:?}").as_str(), ask) }),
+        Err(error) => return Err(NativeError::Link { what: "the program's libraries", words: held(blaze_own::text::format(out_frame, core::format_args!("{error:?}")).as_str(), ask) }),
     };
     let installs: &'s [Linked<'s>] = installs.into_bump_slice();
     let image = match native_links::program_layout(linked, installs, prepared.platform, producer, blaze_hash::FixedState, out_bump) {
         Ok(image) => image,
-        Err(error) => return Err(NativeError::Link { what: "the program's native image", words: held(bstd::mem::format_in!(out_frame, "{error:?}").as_str(), ask) }),
+        Err(error) => return Err(NativeError::Link { what: "the program's native image", words: held(blaze_own::text::format(out_frame, core::format_args!("{error:?}")).as_str(), ask) }),
     };
     let has_text = image.region(blaze_native::image::Region::Text).map_or(false, |r| r.len > 0);
     let has_extra_lib = image.libraries.iter().any(|l| {
@@ -1241,7 +1241,7 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
     // `compiler_builtins` outline-atomic helpers like `__aarch64_cas16_acq`) are never called by
     // the native image and must not be forced as mandatory export roots.
     referenced_exports(linked, image, inits, alloc)
-        .map_err(|(name, why)| NativeError::Send { words: held(bstd::mem::format_in!(out_frame, "export `{name}` symbol: {why:?}").as_str(), ask) })
+        .map_err(|(name, why)| NativeError::Send { words: held(blaze_own::text::format(out_frame, core::format_args!("export `{name}` symbol: {why:?}")).as_str(), ask) })
 }
 
 /// Index native words once and retain each Rust root in first-observed order.
@@ -1326,10 +1326,12 @@ pub(crate) fn layout_native_module_crates<'s>(
                 return Err(msg);
             }
             Err(why) => {
-                return Err(bstd::mem::format_in!(
+                return Err(blaze_own::text::format(
                     out_frame,
-                    "malformed native link table for {}: {why:?}",
-                    c.package
+                    core::format_args!(
+                        "malformed native link table for {}: {why:?}",
+                        c.package
+                    ),
                 )
                 .as_str()
                 .to_owned());
@@ -1365,7 +1367,7 @@ pub(crate) fn layout_native_module_crates<'s>(
     let producer_ref: &'s ProducerId<Native> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(producer, out_frame));
     let asked = native_links::program_libraries(linked, platform, producer_ref, alloc)
         .map_err(|error| {
-            bstd::mem::format_in!(out_frame, "resolving native module libraries: {error:?}")
+            blaze_own::text::format(out_frame, core::format_args!("resolving native module libraries: {error:?}"))
                 .as_str()
                 .to_owned()
         })?;
@@ -1375,10 +1377,12 @@ pub(crate) fn layout_native_module_crates<'s>(
         let sdk = match sdk {
             Some(Ok(sdk)) => sdk,
             Some(Err(why)) => {
-                return Err(bstd::mem::format_in!(
+                return Err(blaze_own::text::format(
                     out_frame,
-                    "macOS SDK required to link native module library for {}: {why}",
-                    one.package
+                    core::format_args!(
+                        "macOS SDK required to link native module library for {}: {why}",
+                        one.package
+                    ),
                 )
                 .as_str()
                 .to_owned());
@@ -1395,27 +1399,29 @@ pub(crate) fn layout_native_module_crates<'s>(
             return Err(msg);
         };
         let folder = bstd::path::Path::new(at.folder()).map_err(|e| e.to_string())?;
-        let file_name = bstd::mem::format_in!(out_frame, "{}", at.file());
+        let file_name = blaze_own::text::format(out_frame, core::format_args!("{}", at.file()));
         let file = bstd::path::Path::new(file_name.as_str()).map_err(|e| e.to_string())?;
         let dir = fs.home(cx, sdk.folder(), &folder).map_err(|e| {
-            bstd::mem::format_in!(out_frame, "opening SDK stub dir for {}: {e}", one.package)
+            blaze_own::text::format(out_frame, core::format_args!("opening SDK stub dir for {}: {e}", one.package))
                 .as_str()
                 .to_owned()
         })?;
         let mut bytes = bstd::mem::Bytes::new_in(out_frame, "an SDK library stub for native module");
         dir.read_all(cx, &file, &mut bytes).map_err(|e| {
-            bstd::mem::format_in!(
+            blaze_own::text::format(
                 out_frame,
-                "reading SDK stub {}/{at} for {}: {e}",
-                sdk.folder().trim_end_matches('/'),
-                one.package
+                core::format_args!(
+                    "reading SDK stub {}/{at} for {}: {e}",
+                    sdk.folder().trim_end_matches('/'),
+                    one.package
+                ),
             )
             .as_str()
             .to_owned()
         })?;
         let bytes: &'s bstd::mem::Bytes<'s> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(bytes, out_frame));
         let linked_stub = at.linked(bytes.as_slice()).map_err(|why| {
-            bstd::mem::format_in!(out_frame, "parsing SDK stub for {}: {why}", one.package)
+            blaze_own::text::format(out_frame, core::format_args!("parsing SDK stub for {}: {why}", one.package))
                 .as_str()
                 .to_owned()
         })?;
@@ -1424,7 +1430,7 @@ pub(crate) fn layout_native_module_crates<'s>(
     let installs: &'s [Linked<'s>] = installs.into_bump_slice();
     let image = native_links::program_layout(linked, installs, platform, producer_ref, blaze_hash::FixedState, out_bump)
         .map_err(|error| {
-            bstd::mem::format_in!(out_frame, "laying out native module C archives: {error:?}")
+            blaze_own::text::format(out_frame, core::format_args!("laying out native module C archives: {error:?}"))
                 .as_str()
                 .to_owned()
         })?;
@@ -1446,7 +1452,7 @@ pub(crate) fn layout_native_module_crates<'s>(
     }
     referenced_exports(linked, image, inits, alloc)
         .map(Some)
-        .map_err(|(name, why)| bstd::mem::format_in!(out_frame, "resolving native export symbol {name}: {why:?}").as_str().to_owned())
+        .map_err(|(name, why)| blaze_own::text::format(out_frame, core::format_args!("resolving native export symbol {name}: {why:?}")).as_str().to_owned())
 }
 
 /// The link table of the crate whose `CrateScope` record `scope` names: that record's `links`
@@ -1548,7 +1554,7 @@ fn image_in_with_payload<'s, 'w>(
     };
     let resolved = match native_links::program_libraries(&linked, platform, &ask.producer, alloc) {
         Ok(asked) => stubs_read(&cx, &asked, sdk, ask, scratch)?,
-        Err(error) => return Err(NativeError::Link { what: "the program's libraries", words: held(bstd::mem::format_in!(scratch, "{error:?}").as_str(), ask) }),
+        Err(error) => return Err(NativeError::Link { what: "the program's libraries", words: held(blaze_own::text::format(scratch, core::format_args!("{error:?}")).as_str(), ask) }),
     };
     let key = match lookup {
         Lookup::Miss(key) => key,
@@ -1565,11 +1571,11 @@ fn image_in_with_payload<'s, 'w>(
     let installs = resolved.installs;
     let out = match native_links::program_key(&linked, &installs, platform, &ask.producer, alloc) {
         Ok(out) => out,
-        Err(error) => return Err(NativeError::Link { what: "the program's native key", words: held(bstd::mem::format_in!(scratch, "{error:?}").as_str(), ask) }),
+        Err(error) => return Err(NativeError::Link { what: "the program's native key", words: held(blaze_own::text::format(scratch, core::format_args!("{error:?}")).as_str(), ask) }),
     };
     let mut image = Covariant::new(CapVec::new(), alloc);
     if let Err(error) = native_links::program_image(&linked, &installs, platform, &ask.producer, blaze_hash::FixedState, &mut image, erased.bump()) {
-        return Err(NativeError::Link { what: "the program's native image", words: held(bstd::mem::format_in!(scratch, "{error:?}").as_str(), ask) });
+        return Err(NativeError::Link { what: "the program's native image", words: held(blaze_own::text::format(scratch, core::format_args!("{error:?}")).as_str(), ask) });
     }
     // What it read, in link order: each native-contributing crate's table (by its digest) and
     // its script's run. Pure-Rust crates with empty link tables and no build script are omitted
@@ -1586,7 +1592,7 @@ fn image_in_with_payload<'s, 'w>(
         reads
     };
     let encoded = crate::store::record_codec::encode_selective_in(image.as_slice(), NATIVE_IMAGE_MAX_BYTES, scratch)
-        .map_err(|why| NativeError::Link { what: "compressing the program's native image", words: held(bstd::mem::format_in!(scratch, "{why}").as_str(), ask) })?;
+        .map_err(|why| NativeError::Link { what: "compressing the program's native image", words: held(blaze_own::text::format(scratch, core::format_args!("{why}")).as_str(), ask) })?;
     let stored_payload = encoded.as_slice();
     let head = blaze_drive::record::write_plain_head(record_name, key.0, out, &reads, stored_payload.len(), alloc);
     store.put_parts(&cx, key, &[head.as_slice(), stored_payload]).map_err(NativeError::Store)?;
@@ -1656,22 +1662,22 @@ fn stubs_read<'s, 'w>(cx: &Cx, asked: &[Asked<'s>], sdk: Option<blaze_apple_sdk:
         let library = at.library();
         let refused = |why: StubWhy<'w>| {
             let named = match library.kind {
-                LibraryKind::Dylib => bstd::mem::format_in!(scratch, "`-l{}`", library.name),
-                LibraryKind::Framework => bstd::mem::format_in!(scratch, "`-framework {}`", library.name),
+                LibraryKind::Dylib => blaze_own::text::format(scratch, core::format_args!("`-l{}`", library.name)),
+                LibraryKind::Framework => blaze_own::text::format(scratch, core::format_args!("`-framework {}`", library.name)),
             };
-            let path = bstd::mem::format_in!(scratch, "{}/{at}", sdk.folder().trim_end_matches('/'));
+            let path = blaze_own::text::format(scratch, core::format_args!("{}/{at}", sdk.folder().trim_end_matches('/')));
             NativeError::Stub { package: held(one.package, ask), library: held(named.as_str(), ask), path: held(path.as_str(), ask), why }
         };
         let unread = |words: &str| refused(StubWhy::Unread { words: held(words, ask) });
-        let folder = bstd::path::Path::new(at.folder()).map_err(|e| unread(bstd::mem::format_in!(scratch, "{e}").as_str()))?;
-        let file_name = bstd::mem::format_in!(scratch, "{}", at.file());
-        let file = bstd::path::Path::new(file_name.as_str()).map_err(|e| unread(bstd::mem::format_in!(scratch, "{e}").as_str()))?;
-        let dir = ask.fs.home(cx, sdk.folder(), &folder).map_err(|e| unread(bstd::mem::format_in!(scratch, "{e}").as_str()))?;
+        let folder = bstd::path::Path::new(at.folder()).map_err(|e| unread(blaze_own::text::format(scratch, core::format_args!("{e}")).as_str()))?;
+        let file_name = blaze_own::text::format(scratch, core::format_args!("{}", at.file()));
+        let file = bstd::path::Path::new(file_name.as_str()).map_err(|e| unread(blaze_own::text::format(scratch, core::format_args!("{e}")).as_str()))?;
+        let dir = ask.fs.home(cx, sdk.folder(), &folder).map_err(|e| unread(blaze_own::text::format(scratch, core::format_args!("{e}")).as_str()))?;
         let mut bytes = bstd::mem::Bytes::new_in(scratch, "an SDK library stub");
         match dir.read_all(cx, &file, &mut bytes) {
             Ok(_) => {}
             Err(error) if error.kind == bstd::fs::FsKind::NotFound => return Err(refused(StubWhy::Missing)),
-            Err(error) => return Err(unread(bstd::mem::format_in!(scratch, "{error}").as_str())),
+            Err(error) => return Err(unread(blaze_own::text::format(scratch, core::format_args!("{error}")).as_str())),
         }
         // Held in the scratch frame for as long as the link reads the install name.
         let bytes: &'s bstd::mem::Bytes<'s> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(bytes, scratch));
@@ -1704,7 +1710,12 @@ mod tests {
     use blaze_ids::producer::Producers;
     use bstd::io::{Io, Limits, SimWorld};
 
-    use super::*;
+    use super::{
+        CliError, ContentId, CrateIn, Cx, ElfNativeRead, Frame, Image, ImageStore, ImageTarget,
+        Key, Kind, NATIVE_IMAGE_MAX_BYTES, Name, Native, NativeAsk, NativeError, Platform,
+        ProducerId, ScriptIn, Stored, StubFreePlatform, StubWhy, Table, decode_image_payload,
+        elf_holds_native, image_in, image_key, macho_exports_pure_symbol, native_links,
+    };
 
     /// The store of one home: records by key, each put once (equal bytes again are the same
     /// record, other bytes under one key are a test failure: rule 21).

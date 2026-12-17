@@ -196,7 +196,7 @@ impl fmt::Display for TaskFrames {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Kind, LABEL, Label, Records, SECTIONS};
 
     /// Three records of two kinds give two rows, each with its kind's count and sum and its
     /// largest named; a smaller record after the largest does not take its name. Prints

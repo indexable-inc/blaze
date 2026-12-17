@@ -14,7 +14,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 trait Tr {
     fn req(&self) -> u32;

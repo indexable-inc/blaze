@@ -22,7 +22,12 @@ use bstd::io::{Io, Limits, SimWorld};
 use bstd::mem::{TASK_FRAME, Tag};
 use bstd::test::BUDGET;
 
-use super::*;
+use super::{
+    Answers, Ask, COMMAND_LINE_TOOLS, Cx, Frame, Fs, Kept, MAGIC, Machine, NoPlant, Read, SELECT_LINK, SdkFrom,
+    SdkHow, SdkPlant, Stat, Unread, Unseen, XCODE_DEFAULT, XcrunEnv, XcrunFailed, key_of, record_name, resolve_on,
+};
+#[cfg(unix)]
+use super::{SETTINGS, SYSTEM_VERSION, darwin_tree_digest};
 
 #[cfg(unix)]
 #[test]

@@ -1595,7 +1595,13 @@ impl fmt::Display for Gb {
 
 #[cfg(test)]
 mod board_fast_path_tests {
-    use super::*;
+    use core::fmt::Write as _;
+
+    use super::{
+        Asking, Board, By, CoordinatorOp, Counts, Duration, FixedString, Heading, Label, Lock,
+        Ordering, SLOTS, Slot, SlotHandle, SlotsActiveGuard, Stage, TEXT, check_progress_cap,
+        fill_dashboard_snapshot, write_status,
+    };
 
     #[test]
     fn coordinator_status_after_names_ended_restores_nested_operation_and_timestamp() {

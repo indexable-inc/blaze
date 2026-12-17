@@ -2358,7 +2358,7 @@ fn preflight_entry_wire_bytes(
 
 #[cfg(test)]
 mod purity_module_tests {
-    use super::*;
+    use super::{ModuleOrigin, ModuleRow, ParentError, audited_module_is};
     use blaze_id::{ContentId, ItemKey as ModuleKey};
 
     #[test]
@@ -2410,7 +2410,10 @@ mod purity_module_tests {
 
 #[cfg(test)]
 mod preflight_tests {
-    use super::*;
+    use super::{
+        Alloc, BuildKeyHasher, CachedDatum, CachedPub, CapScratch, ChildSent, CodeKey, Covariant, Datum, Map,
+        MapOpts, Needs, RecordId, Symbol, Vec, preflight_entry_wire_bytes,
+    };
     use crate::run_parent::wire_out;
 
     #[test]

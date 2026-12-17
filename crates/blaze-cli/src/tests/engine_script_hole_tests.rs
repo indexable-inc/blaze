@@ -14,7 +14,7 @@
 //! - THE CONTROL (rule 23): the old route, the run a hole (`Did::Hole`), its record dropped: the
 //!   crates above it are refused "has no names record", as in the tempo run of tag g004958.
 
-use super::*;
+use super::{BUDGET, Cx, Io, Limits, Path, SimWorld, Status, TASK_FRAME, engine_check, stdout, write};
 
 use core::sync::atomic::{AtomicU32, Ordering};
 

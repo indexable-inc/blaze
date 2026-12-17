@@ -163,7 +163,7 @@ fn push_message(record: &mut Emitted<'_>, message: &str) -> Result<(), StubError
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Arch, MOST_MESSAGE, UNREADABLE, read_record, reason, record};
 
     fn stub_reason(arch: Arch, message: &str) -> std::string::String {
         let heap = blaze_own::testing::heap();

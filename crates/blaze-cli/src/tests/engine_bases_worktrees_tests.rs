@@ -11,7 +11,10 @@
 //! and A2's start reads its checkout's `Cargo.lock` (engine_answer.rs `load_base`), written
 //! here as cargo writes one for these members.
 
-use super::*;
+use super::{
+    BUDGET, Checked, Checkout, Frame, Io, Limits, Path, SimWorld, TASK_FRAME, View, check_in, engine_check_tests,
+    fix, lang_shelf, planted, try_encode_fixture, write_in,
+};
 use crate::engine_answer::{BASE_PLANT, BasePlant};
 
 const A1: Checkout = Checkout { dir: "a1", shown: "/a1" };
@@ -520,8 +523,14 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         direct.push(blaze_cas::Key(empty_lines_key.0));
         let ans_idx = opened.lent.index(&direct).expect("answer index");
         let tc_root = crate::engine_answer::toolchain_base_root(shelf, opts.place.target, &opts.tools, &frame);
-        let reach_name = bstd::mem::format_in!(&frame, "{}.{}", tc_root.as_str(), crate::engine_answer::REACH_ROOT);
-        let answer_name = bstd::mem::format_in!(&frame, "{}.{}", tc_root.as_str(), crate::engine_answer::ANSWER_ROOT);
+        let reach_name = blaze_own::text::format(
+            &frame,
+            core::format_args!("{}.{}", tc_root.as_str(), crate::engine_answer::REACH_ROOT),
+        );
+        let answer_name = blaze_own::text::format(
+            &frame,
+            core::format_args!("{}.{}", tc_root.as_str(), crate::engine_answer::ANSWER_ROOT),
+        );
         let life = crate::store::roots::TOOLCHAIN_LIFE_NS;
         opened.lent.root_through(reach_name.as_str(), &page_idx, life).expect("pin reach");
         opened.lent.root_through(answer_name.as_str(), &[ans_idx], life).expect("pin answer");
@@ -609,8 +618,14 @@ fn toolchain_base_populates_by_file_and_retires_stale_cratescopes_on_layout_chan
         direct.push(blaze_cas::Key(empty_lines_key.0));
         let ans_idx = opened.lent.index(&direct).expect("answer index");
         let tc_root = crate::engine_answer::toolchain_base_root(shelf, opts.place.target, &opts.tools, &frame);
-        let reach_name = bstd::mem::format_in!(&frame, "{}.{}", tc_root.as_str(), crate::engine_answer::REACH_ROOT);
-        let answer_name = bstd::mem::format_in!(&frame, "{}.{}", tc_root.as_str(), crate::engine_answer::ANSWER_ROOT);
+        let reach_name = blaze_own::text::format(
+            &frame,
+            core::format_args!("{}.{}", tc_root.as_str(), crate::engine_answer::REACH_ROOT),
+        );
+        let answer_name = blaze_own::text::format(
+            &frame,
+            core::format_args!("{}.{}", tc_root.as_str(), crate::engine_answer::ANSWER_ROOT),
+        );
         let life = crate::store::roots::TOOLCHAIN_LIFE_NS;
         opened.lent.root_through(reach_name.as_str(), &page_idx, life).expect("pin reach");
         opened.lent.root_through(answer_name.as_str(), &[ans_idx], life).expect("pin answer");

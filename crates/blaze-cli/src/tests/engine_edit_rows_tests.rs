@@ -13,7 +13,10 @@
 //! A child of main.rs's tests: its helpers are theirs, and engine_check_tests.rs's are named from
 //! there. Every fixture text is a `&'static str` (made by `concat!`), so no line here allocates.
 
-use super::*;
+use super::{
+    BUDGET, Content, Durable, Io, Limits, MANIFEST, Path, Phases, SHELF_CFG, SimWorld, TASK_FRAME, engine_check,
+    graph, stdout, toolchain, write,
+};
 
 use super::engine_check_tests::{entries, engine_opts, opts};
 use blaze_engine::Stage;

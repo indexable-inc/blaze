@@ -11,7 +11,10 @@
 //! one control keeps the plain core and shows the missing `copy` is still a refusal by name.
 //! A child of main.rs's tests, beside engine_check_tests.rs, whose helpers it uses.
 
-use super::*;
+use super::{
+    BUDGET, Content, Durable, Io, Limits, MANIFEST, Path, SHELF_CFG, SimWorld, TASK_FRAME, graph, stdout,
+    toolchain, write,
+};
 use super::engine_check_tests::{engine_opts, error_lines, opts};
 
 /// clap's `Cmd` match, the derive's `(a, Self::V { x })` against `(&u8, &Self)`, and a variant

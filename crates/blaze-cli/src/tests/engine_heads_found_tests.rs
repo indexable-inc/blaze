@@ -20,7 +20,7 @@
 //! (two values under one key) are each caught by the oracle.
 
 use super::engine_check_tests::opts;
-use super::*;
+use super::{Io, Limits, SimWorld};
 
 use blaze_drive::Key;
 use blaze_drive::key::Tool;

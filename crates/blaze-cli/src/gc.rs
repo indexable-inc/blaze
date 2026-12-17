@@ -149,9 +149,9 @@ pub(crate) fn acquire_session_lease(
     alloc: StoreAlloc,
 ) -> Result<SessionLease, CliError> {
     let frame = cx.frame();
-    let leaf = bstd::mem::format_in!(frame, "session-{pid}-{nonce:016x}.lease");
-    let rel = bstd::mem::format_in!(frame, "{STORE_LOCKS_DIR}/{}", leaf.as_str());
-    let payload = bstd::mem::format_in!(frame, "pid={pid}\nopened_ns={opened_ns}\n");
+    let leaf = blaze_own::text::format(frame, core::format_args!("session-{pid}-{nonce:016x}.lease"));
+    let rel = blaze_own::text::format(frame, core::format_args!("{STORE_LOCKS_DIR}/{}", leaf.as_str()));
+    let payload = blaze_own::text::format(frame, core::format_args!("pid={pid}\nopened_ns={opened_ns}\n"));
     let path = Path::new(rel.as_str())?;
     blaze_dir.publish(cx, &path, bstd::fs::Content::bytes(payload.as_str().as_bytes()), bstd::fs::Durable::No)?;
     let mut rel_path = blaze_own::String::new_in(alloc);
@@ -516,7 +516,7 @@ impl BgGc {
                     }
                 }
                 let frame = cx.frame();
-                let budget_text = max_store_bytes.map(|b| bstd::mem::format_in!(frame, "{b}"));
+                let budget_text = max_store_bytes.map(|b| blaze_own::text::format(frame, core::format_args!("{b}")));
                 let two_vars = budget_text.as_ref().map(|val| [(*home_env_key, home_env_val.as_str()), (ENV_MAX_BYTES, val.as_str())]);
                 let one_var = [(*home_env_key, home_env_val.as_str())];
                 let env: &[(&str, &str)] = match &two_vars {
@@ -549,7 +549,7 @@ pub(crate) fn try_acquire_gc_lock(cx: &Cx, blaze_dir: &Dir<ReadWrite>) -> Result
     let store_root = Path::new(STORE_ROOT)?;
     let driver = blaze_dir.lend(&store_root);
     let frame = cx.frame();
-    let lock_path = bstd::mem::format_in!(frame, "{}/{GC_LOCK_LEAF}", driver.dir().as_str());
+    let lock_path = blaze_own::text::format(frame, core::format_args!("{}/{GC_LOCK_LEAF}", driver.dir().as_str()));
     let file = FileName::new(lock_path.as_str()).ok_or_else(|| CliError::Text { what: "gc lock path is not a valid relative file name" })?;
     ExclusiveLock::try_acquire(driver, file).map_err(|error| CliError::Gc(GcError::Lock(error)))
 }
@@ -978,9 +978,9 @@ fn run_dry(
 fn format_budget<'f>(cx: &'f Cx, bytes: u64) -> bstd::mem::String<&'f bstd::mem::Frame> {
     let frame = cx.frame();
     if bytes == u64::MAX {
-        bstd::mem::format_in!(frame, "unlimited")
+        blaze_own::text::format(frame, core::format_args!("unlimited"))
     } else {
-        bstd::mem::format_in!(frame, "{}", blaze_report::ui::fmt_bytes(bytes))
+        blaze_own::text::format(frame, core::format_args!("{}", blaze_report::ui::fmt_bytes(bytes)))
     }
 }
 
@@ -1272,7 +1272,7 @@ pub(crate) fn should_sweep_run(
 /// Fast path: 1 `stat` syscall returning `false` when `viewer.lock` does not exist (never creates it).
 pub(crate) fn viewer_lock_is_held(cx: &Cx, blaze_dir: &Dir<ReadWrite>) -> bool {
     let frame = cx.frame();
-    let rel_str = bstd::mem::format_in!(frame, "{RUNS_DIR}/{}", blaze_launch::telemetry::VIEWER_LOCK_LEAF);
+    let rel_str = blaze_own::text::format(frame, core::format_args!("{RUNS_DIR}/{}", blaze_launch::telemetry::VIEWER_LOCK_LEAF));
     let Ok(rel) = Path::new(rel_str.as_str()) else {
         return false;
     };
@@ -1285,7 +1285,7 @@ pub(crate) fn viewer_lock_is_held(cx: &Cx, blaze_dir: &Dir<ReadWrite>) -> bool {
         return true;
     };
     let driver = blaze_dir.lend(&runs_root);
-    let lock_path = bstd::mem::format_in!(frame, "{}/{}", driver.dir().as_str(), blaze_launch::telemetry::VIEWER_LOCK_LEAF);
+    let lock_path = blaze_own::text::format(frame, core::format_args!("{}/{}", driver.dir().as_str(), blaze_launch::telemetry::VIEWER_LOCK_LEAF));
     let Some(file) = FileName::new(lock_path.as_str()) else {
         return true;
     };
@@ -1437,7 +1437,7 @@ fn remove_tree_budgeted(cx: &Cx, root: &Dir<ReadWrite>, start: &Path, dry_run: b
     }
     let frame = cx.frame();
     let mut stack = GuardedVec::new_in(frame.arena().alloc());
-    stack.push((bstd::mem::format_in!(frame, "{}", start.as_str()), false, 0));
+    stack.push((blaze_own::text::format(frame, core::format_args!("{}", start.as_str())), false, 0));
     while let Some((dir_str, expanded, depth)) = stack.pop() {
         let Ok(dir_path) = Path::new(dir_str.as_str()) else {
             summary.unread_one();
@@ -1476,7 +1476,7 @@ fn remove_tree_budgeted(cx: &Cx, root: &Dir<ReadWrite>, start: &Path, dry_run: b
             match entries.kind(i) {
                 EntryKind::Dir => {
                     if depth < TREE_DEPTH_MOST {
-                        stack.push((bstd::mem::format_in!(frame, "{}", child.as_str()), false, depth + 1));
+                        stack.push((blaze_own::text::format(frame, core::format_args!("{}", child.as_str())), false, depth + 1));
                     }
                 }
                 EntryKind::File | EntryKind::Link | EntryKind::Other | EntryKind::Unknown => {
@@ -1517,7 +1517,7 @@ fn measure_tree_bytes(cx: &Cx, root: &Dir<ReadWrite>, start: &Path, visit_budget
     }
     let frame = cx.frame();
     let mut stack = GuardedVec::new_in(frame.arena().alloc());
-    stack.push((bstd::mem::format_in!(frame, "{}", start.as_str()), 0));
+    stack.push((blaze_own::text::format(frame, core::format_args!("{}", start.as_str())), 0));
     let mut total = 0u64;
     while let Some((dir_str, depth)) = stack.pop() {
         if *visit_budget == 0 {
@@ -1538,7 +1538,7 @@ fn measure_tree_bytes(cx: &Cx, root: &Dir<ReadWrite>, start: &Path, visit_budget
                 EntryKind::Dir => {
                     if depth < TREE_DEPTH_MOST {
                         if let Ok(child) = entries.path(i) {
-                            stack.push((bstd::mem::format_in!(frame, "{}", child.as_str()), depth + 1));
+                            stack.push((blaze_own::text::format(frame, core::format_args!("{}", child.as_str())), depth + 1));
                         }
                     }
                 }
@@ -1894,7 +1894,7 @@ struct RunsOnDisk<'a> {
 
 impl RunsOnDisk<'_> {
     fn path(&self, name: &str) -> Option<Path> {
-        let rel = bstd::mem::format_in!(self.cx.frame(), "{RUNS_DIR}/{name}");
+        let rel = blaze_own::text::format(self.cx.frame(), core::format_args!("{RUNS_DIR}/{name}"));
         Path::new(rel.as_str()).ok()
     }
 }
@@ -1911,7 +1911,7 @@ impl RunsFolder for RunsOnDisk<'_> {
         let mut files = blaze_run::guarded::GuardedVec::new_in(frame.arena().alloc());
         for i in 0..entries.len() {
             if entries.kind(i) == EntryKind::File {
-                files.push(RunsFile { name: bstd::mem::format_in!(frame, "{}", entries.name(i)), len: entries.len_of(i) });
+                files.push(RunsFile { name: blaze_own::text::format(frame, core::format_args!("{}", entries.name(i))), len: entries.len_of(i) });
             }
         }
         *self.listed.borrow_mut() = Some(entries);
@@ -2045,7 +2045,7 @@ fn sweep_runs_in(
         let Some(telem_mtime) = runs_stamp(ctx, folder.stamp(name).map(|stamp| stamp.modified_ns), plant) else {
             continue;
         };
-        let meta_name = bstd::mem::format_in!(frame, "{stem}.meta");
+        let meta_name = blaze_own::text::format(frame, core::format_args!("{stem}.meta"));
         let meta = match folder.stamp(meta_name.as_str()) {
             Seen::Got(stamp) => Some(stamp),
             Seen::Gone => None,
@@ -2560,7 +2560,7 @@ fn sweep_toolchain_packs_ctx(cx: &Cx, blaze_dir: &Dir<ReadWrite>, pinned: blaze_
     let Ok(pinned_hex) = core::str::from_utf8(&pinned_hex_bytes) else {
         return;
     };
-    let manifest_rel = bstd::mem::format_in!(frame, "{TOOLCHAIN_DIR}/{pinned_hex}");
+    let manifest_rel = blaze_own::text::format(frame, core::format_args!("{TOOLCHAIN_DIR}/{pinned_hex}"));
     let Ok(manifest_path) = Path::new(manifest_rel.as_str()) else {
         return;
     };

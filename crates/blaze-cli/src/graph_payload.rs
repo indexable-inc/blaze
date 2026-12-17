@@ -102,7 +102,7 @@ impl<'b> Sections<'b> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{MAGIC, PayloadError, join, sections};
 
     /// The two parts read back as written, and a payload of the older form (no trailer) is
     /// refused by name, never read as a graph with a list. Prints `graph payload: <g> + <l>

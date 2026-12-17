@@ -8,7 +8,7 @@
 //! The allocator: each test takes the heap of the options its world is made with
 //! (`engine_check_tests::opts`), and hands it down; nothing here names a heap of its own.
 
-use super::*;
+use super::{BUDGET, Io, Limits, SimWorld, TASK_FRAME};
 
 use blaze_answer::{AnswerView, CellDigest, Flags, LinesKey, Plant, Serial, TreeDigest};
 use blaze_drive::cells::Cell;

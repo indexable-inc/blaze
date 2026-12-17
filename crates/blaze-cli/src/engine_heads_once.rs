@@ -3280,7 +3280,15 @@ pub(crate) fn job_refusal(names: &OwnedRecorder<'_>, evals: &OwnedRecorder<'_>, 
 
 #[cfg(test)]
 mod slab_tests {
-    use super::*;
+    use super::{
+        AtomicU32, Cause, CellId, CliError, Conflict, ConstAnswer, ContentId, Cover, CrateItemKey, Cx,
+        DependencyFinder, Difference, Entry, FailedEntry, Frame, Globals, HeadRecords, HeadsOnce,
+        KEY_BYTES, Key, Keyed, Known, KnownClaim, KnownHeads, LibKey, LocalHeads, MOST_CELLS, Name,
+        OnceConsts, OnceError, OncePlant, Ordering, Pointers, PreparedStretch, Put, Recorder,
+        RecorderOpts, Records, ShardOutcomes, SharedAlloc, SliceRef, SliceSlab, Sources, StretchBump,
+        TableRead, Tables, Vec, WHOLE, Want, eval_unit, project_head_interface_cell, publish_head,
+        want_bytes,
+    };
     use core::convert::Infallible;
     use core::num::NonZeroU32;
     use bstd::task::Class;

@@ -5,7 +5,12 @@
 //! Every line here allocates in a frame or on the stack (no global heap).
 
 use bstd::int::Int as _;
-use super::*;
+use core::fmt::Write as _;
+
+use super::{
+    BUDGET, CliError, Io, Limits, Path, Phases, SimWorld, TASK_FRAME, View, engine_check, engine_check_tests,
+    print, write,
+};
 
 
 use crate::engine_status::{Act, Asking, Board, Claim, Heading, Label, Plant, STOP_BOUND, Watch, write_status};

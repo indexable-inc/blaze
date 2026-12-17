@@ -1,12 +1,17 @@
 //! D70 through the command: ids, the views, and `blaze check --fix` on the simulated file
 //! system (fix.rs). A child of main.rs's tests: its helpers are theirs.
 
+use core::fmt::Write as _;
+
 use blaze_own::Alloc;
 use blaze_report::frame::words::{Area, HelpKind};
 use blaze_typeck::suggest::{Cand, Hole, Suggests, Taken};
 use blaze_typeck::{PTy, PatId, Range};
 
-use super::*;
+use super::{
+    BUDGET, Checked, CliError, Content, Cx, Dir, Durable, Frame, Io, Limits, MANIFEST, Path, ReadWrite, SimWorld,
+    TASK_FRAME, Vec, View, check_view, fix, print, stdout, units, write,
+};
 use crate::fix::{Change, Id, Listed};
 
 /// A package of the blaze edition that names the toolchain's crate again: one finding, with a

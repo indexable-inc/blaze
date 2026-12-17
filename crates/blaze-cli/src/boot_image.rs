@@ -535,7 +535,7 @@ impl BootImageError {
         } else if let ParentError::Sent { record, why } = error {
             Self::AdmissionRecord { record, why }
         } else {
-            Self::Admission(blaze_own::format_in!(SharedAlloc::global(), "{error}"))
+            Self::Admission(blaze_own::text::format(SharedAlloc::global(), core::format_args!("{error}")))
         }
     }
 
@@ -2642,7 +2642,18 @@ fn read_u32(bytes: &[u8], at: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, BootImageBuild, BootImageError, BootImageMissReason, ByHash, CapVec, CasKey,
+        Certificate, CodeStore, CodeSymbol, Content, ContentId, Datum, DatumInput, Durable,
+        EntryError, EntryForm, EntryKind, ExtentManifestMode, ExtentRef, FLAG_CLOSED_PREFIX,
+        FLAG_HAS_TLS, FLAG_OPT_PROMOTED, FileMode, Front, Geometry, Group, GroupInput, HEADER_LEN,
+        ImageKey, ImageView, Isa, LentError, ManifestRole, NONE_U32, Namespace, OWN_CODE, OWN_RELRO,
+        OptOverride, ParentError, Path, READ_ONLY, ReservedTag, Row, SLOT_FLAG_NO_TIERUP,
+        SLOT_FLAG_OPT, Scratch, Space, StartHead, StoreError, Symbol, Target, UnifiedExtentManifest,
+        build_from_groups_with_opt, build_image, build_image_par, find_and_materialize, guard,
+        load_cas, manifest_target, materialize_record, probe_cas, read_record, read_u32,
+        rebase_buffers, record_file_name, record_path, save_cas,
+    };
     use blaze_code::datum::{Datum as CodeDatum, OWN_DATUM, Place as DatumPlace};
     use blaze_code::record::{PositionField, PositionPart, PositionRow, Word};
     use blaze_code::unwind::{Action, Frame as UnwindFrame, Row as UnwindRow};

@@ -11,7 +11,7 @@
 //! body for it" for each fn of an inline test module and "the owner's items record no longer
 //! lists this file" for each item of a test-only file, and the check closed incomplete.
 
-use super::*;
+use super::{Io, Limits, MANIFEST, SimWorld, check, stdout, write};
 
 /// A library whose test code holds one type error in each place test code is written: an inline
 /// `#[cfg(test)]` module, a `#[cfg(test)]` module of its own file, a top-level `#[test]` fn.

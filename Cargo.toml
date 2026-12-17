@@ -87,6 +87,10 @@ std-allow-rust = [
     "blaze-cas",
     "blaze-check",
     "blaze-cli",
+    "blaze-cli-cmd",
+    "blaze-cli-core",
+    "blaze-cli-source",
+    "blaze-cli-store-ops",
     "blaze-consteval",
     "blaze-core",
     "blaze-data",
@@ -391,9 +395,14 @@ blaze-cert = { path = "crates/blaze-cert" }
 blaze-cfg-layout = { path = "crates/blaze-cfg-layout" }
 blaze-check = { path = "crates/blaze-check" }
 blaze-cli = { path = "crates/blaze-cli" }
+blaze-cli-cmd = { path = "crates/blaze-cli-cmd" }
+blaze-cli-core = { path = "crates/blaze-cli-core" }
 blaze-cli-journal = { path = "crates/blaze-cli-journal" }
+blaze-cli-pgo = { path = "crates/blaze-cli-pgo" }
 blaze-cli-sandbox = { path = "crates/blaze-cli-sandbox" }
+blaze-cli-source = { path = "crates/blaze-cli-source", default-features = false }
 blaze-cli-spec = { path = "crates/blaze-cli-spec" }
+blaze-cli-store-ops = { path = "crates/blaze-cli-store-ops", default-features = false }
 blaze-cli-ui = { path = "crates/blaze-cli-ui" }
 blaze-code = { path = "crates/blaze-code" }
 blaze-codemod = { path = "crates/blaze-codemod" }

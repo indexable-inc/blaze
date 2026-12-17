@@ -9,7 +9,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::{Drop, drop};
 
 struct D(u32, *mut u32);
 

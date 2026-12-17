@@ -481,7 +481,11 @@ mod tests {
     use blaze_launch::wire::run::{Declared, Down, Needed, Symbol, Up};
     use bstd::procs::{Act, Arrived, OnTerminate, ProcId, Scripted, SimChild, TermChild};
 
-    use super::*;
+    use super::{
+        Alloc, Allocator, Bounds, Deadline, Duration, Exit, GRACE, LoopError, Message, Needs,
+        ParentError, Plant, Ran, Resolve, RunChild, RunError, RunFault, RunStep, TICK, WRITE_BOUND,
+        Waited, Write, drive, drive_with,
+    };
     use crate::guarded::Scratch;
     use crate::run_parent::Resolved;
 

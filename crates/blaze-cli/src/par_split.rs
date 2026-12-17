@@ -360,7 +360,7 @@ pub fn balanced_grain(len: usize, workers: NonZeroU32, min_grain: usize) -> usiz
 mod tests {
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::*;
+    use super::{NonZeroU32, TaskError, for_each_mut, for_each_range};
 
     #[test]
     fn for_each_range_and_mut_cover_every_index_once() {

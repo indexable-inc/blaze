@@ -26,7 +26,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::{PartialEq, PointeeSized};
 
 impl<T: PointeeSized> PartialEq for *const T {
     fn eq(&self, other: &*const T) -> bool {

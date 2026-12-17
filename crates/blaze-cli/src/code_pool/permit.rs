@@ -49,7 +49,7 @@ impl<G> Grant for PoolGrant<G> {}
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Grant, PoolGrant};
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     struct DummyProof(u32);

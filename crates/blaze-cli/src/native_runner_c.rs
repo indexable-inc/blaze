@@ -332,7 +332,7 @@ impl bstd::error::Why for Ignore {
 }
 
 fn kept<'s>(scratch: &'s Frame, words: fmt::Arguments<'_>) -> &'s str {
-    crate::work::held_str(bstd::mem::format_in!(scratch, "{words}").as_str(), scratch)
+    crate::work::held_str(blaze_own::text::format(scratch, core::format_args!("{words}")).as_str(), scratch)
 }
 
 fn kept_display<'s>(scratch: &'s Frame, prefix: Option<&str>, value: &impl Display) -> &'s str {
@@ -1223,12 +1223,12 @@ fn lay_dep_out<'s>(c: &CTasks<'_, '_>, script: ScriptIn<'_>, key: [u8; 32], scra
     let hex = crate::fetch::key_hex(&ContentId(key));
     let hex = core::str::from_utf8(&hex).map_err(|_| lay(format_args!("a digest's hex is not text")))?;
     let setup = c.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })?;
-    let folder = bstd::mem::format_in!(scratch, "{}/dep/{hex}", setup.setting.work.as_str());
+    let folder = blaze_own::text::format(scratch, core::format_args!("{}/dep/{hex}", setup.setting.work.as_str()));
     let folder: &'s str = crate::work::held_str(folder.as_str(), scratch);
     if !std::fs::metadata(folder).is_ok_and(|m| m.is_dir()) {
         let (opened, area) = crate::native_image::script_outputs(script.payload, c.home_root).map_err(|why| lay(format_args!("a `links` dependency's record: {why:?}")))?;
         let opened = opened.with_area(&area);
-        let part = bstd::mem::format_in!(scratch, "{folder}.part-{}", std::process::id());
+        let part = blaze_own::text::format(scratch, core::format_args!("{folder}.part-{}", std::process::id()));
         match std::fs::remove_dir_all(part.as_str()) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1240,7 +1240,7 @@ fn lay_dep_out<'s>(c: &CTasks<'_, '_>, script: ScriptIn<'_>, key: [u8; 32], scra
                 return Err(lay(format_args!("a `links` dependency's record names `{name}`, which is not a path under OUT_DIR")));
             }
             let bytes = opened.bytes_of(file).map_err(|e| lay(format_args!("{}/{name}: {e}", opened.out_dir())))?;
-            let path = bstd::mem::format_in!(scratch, "{}/{name}", part.as_str());
+            let path = blaze_own::text::format(scratch, core::format_args!("{}/{name}", part.as_str()));
             if let Some((parent, _)) = path.as_str().rsplit_once('/') {
                 std::fs::create_dir_all(parent).map_err(|e| lay(format_args!("{parent}: {e}")))?;
             }
@@ -1283,7 +1283,7 @@ fn lay_package<'s>(cx: &Cx, c: &mut CTasks<'_, '_>, list: &CrateList<'_>, r: usi
     let hex = crate::fetch::key_hex(&digest);
     let hex = core::str::from_utf8(&hex).map_err(|_| lay(format_args!("a digest's hex is not text")))?;
     let setup = c.setup.as_ref().ok_or(CTaskWhy::Setup { words: "C task setup missing" })?;
-    let folder = bstd::mem::format_in!(scratch, "{}/pkg/{hex}", setup.setting.work.as_str());
+    let folder = blaze_own::text::format(scratch, core::format_args!("{}/pkg/{hex}", setup.setting.work.as_str()));
     let folder: &'s str = crate::work::held_str(folder.as_str(), scratch);
     if std::fs::metadata(folder).is_ok_and(|m| m.is_dir()) {
         return Ok((folder, digest.0));
@@ -1293,7 +1293,7 @@ fn lay_package<'s>(cx: &Cx, c: &mut CTasks<'_, '_>, list: &CrateList<'_>, r: usi
     if view.tree().0 != files {
         return Err(lay(format_args!("its pack holds other files than its crate list row names")));
     }
-    let part = bstd::mem::format_in!(scratch, "{folder}.part-{}", std::process::id());
+    let part = blaze_own::text::format(scratch, core::format_args!("{folder}.part-{}", std::process::id()));
     match std::fs::remove_dir_all(part.as_str()) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1313,7 +1313,7 @@ fn lay_package<'s>(cx: &Cx, c: &mut CTasks<'_, '_>, list: &CrateList<'_>, r: usi
             return Err(lay(format_args!("its pack names `{}`, which is not a path in a folder", entry.path)));
         }
         let bytes = entry.read_in(scratch).map_err(|e| lay(format_args!("{}: {}", entry.path, blaze_text::Shown(&e))))?;
-        let path = bstd::mem::format_in!(scratch, "{}/{rest}", part.as_str());
+        let path = blaze_own::text::format(scratch, core::format_args!("{}/{rest}", part.as_str()));
         if let Some((parent, _)) = path.as_str().rsplit_once('/') {
             std::fs::create_dir_all(parent).map_err(|e| lay(format_args!("{parent}: {e}")))?;
         }
@@ -1705,11 +1705,11 @@ fn lay_checkout_snapshot<'s>(work: &str, pkg_dir: &str, walk: &CheckoutWalk<'_>,
     let lay = |what: fmt::Arguments<'_>| CTaskWhy::Lay { words: kept(scratch, what) };
     let hex = crate::fetch::key_hex(&walk.digest);
     let hex = core::str::from_utf8(&hex).map_err(|_| lay(format_args!("a digest's hex is not text")))?;
-    let folder = bstd::mem::format_in!(scratch, "{work}/pkg/{hex}");
+    let folder = blaze_own::text::format(scratch, core::format_args!("{work}/pkg/{hex}"));
     let folder: &'s str = crate::work::held_str(folder.as_str(), scratch);
     if !std::fs::metadata(folder).is_ok_and(|m| m.is_dir()) {
         let seq = SNAPSHOT_PART_SEQ.fetch_add(1, Ordering::Relaxed);
-        let part = bstd::mem::format_in!(scratch, "{folder}.part-{}-{seq}", std::process::id());
+        let part = blaze_own::text::format(scratch, core::format_args!("{folder}.part-{}-{seq}", std::process::id()));
         let part_str = part.as_str();
         match std::fs::remove_dir_all(part_str) {
             Ok(()) => {}
@@ -1747,7 +1747,10 @@ mod dep_out_tests {
     use blaze_build_script::outputs::{FileLimits, Outputs};
     use blaze_drive::{Kind, Name};
 
-    use super::*;
+    use super::{
+        CTasks, ContentId, DepOut, Frame, OutputsRef, ProducerIndex, Producers, ScriptIn,
+        ShelfMode, TargetSdk, TlsCertPlaces, dep_out,
+    };
 
     const OUT: &str = "/target/debug/build/zstd-sys-1/out";
 
@@ -1857,7 +1860,12 @@ mod dep_out_tests {
 mod checkout_tests {
     use std::path::{Path, PathBuf};
 
-    use super::*;
+    use super::{
+        AtomicU64, CStore, CcObjectKey, CheckoutLimits, CliError, CompilerKind, ContentId, Cx,
+        Frame, Key, OnCStore, Ordering, OsCcCache, Pinned, Scratch, SdkKey, ShelfMode, Store,
+        TargetSdk, TlsCertPlaces, Toolchain, c_tasks_built, checkout_rel_dir, lay_checkout_snapshot,
+        set_up, validate_rel_path, walk_checkout_pkg,
+    };
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 

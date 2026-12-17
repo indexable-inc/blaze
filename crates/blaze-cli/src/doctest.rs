@@ -1436,7 +1436,7 @@ fn join_rel<'f>(dir: &str, child: &str, suffix: &str, frame: &'f Frame) -> Resul
     if child.starts_with('/') {
         return Err(CliError::Text { what: "absolute doctest module path outside checkout" });
     }
-    let mut path = bstd::mem::format_in!(frame, "{dir}");
+    let mut path = blaze_own::text::format(frame, core::format_args!("{dir}"));
     for component in child.split('/') {
         match component {
             "" | "." => {}
@@ -2165,7 +2165,11 @@ fn json_escape(input: &str) -> std::string::String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, CaseVerdict, CliError, Content, DoctestEdition, DoctestKind, Durable, Frame, Path,
+        Status, collect_crate_sources, compile_fail_verdict, extract_file, join_rel,
+        lib_doctest_enabled, parse_fence_info, scan_external_mods, wrap_for_check, wrap_for_test,
+    };
 
     fn heap() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()

@@ -2,7 +2,17 @@
 //! crates (`b` depends on `a`) and one checkout crate, over a store that holds nothing. Each test
 //! says what it asserts.
 
-use super::*;
+use super::{
+    ABSENT, Alloc, Answer, Asked, BODY_ROW, BodyFacts, BodyIds, BodyReads, BodyScratch, ByNeed,
+    CRATE_DIGEST_ROW, CRATE_ROW, Cell, Checked, CliError, ContentId, CrateItemKey, CrateTable, Cx,
+    Eager, Edge, Grain, HEADER, Hasher, ItemKey, Key, Kind, LastError, MOST_ROWS, Missing, Most,
+    Name, NonZeroU32, NotRunnable, Place, Proof, ProofFold, READ, Read, Reading, ReadsFrom,
+    ReuseOracle, RunIds, RunIdsError, SHARD_DIR_ROW, SHARD_HEADER, SHARD_KEY_DOMAIN, Seen,
+    SortedToday, Store, TABLE_VERSION, TableError, Today, Tool, ToolchainId, UnitRoot, UnitView,
+    Unread, VerdictTag, ViewKey, WalkFrom, Walked, WorkspaceBody, at_view, body_bucket,
+    edge_bucket, fact_of, mark_page_bit, prefix_of, table_key, toolchain_fact, unit_roots,
+    workspace_of,
+};
 use blaze_drive::profile::Profile;
 use blaze_drive::view::{Full, ViewPlan as _};
 use blaze_world::Side;

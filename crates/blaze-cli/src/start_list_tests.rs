@@ -14,7 +14,10 @@ use blaze_launch::wire::RecordId;
 use blaze_launch::wire::run::Symbol;
 use crate::guarded::Scratch;
 
-use super::*;
+use super::{
+    CapError, Certificate, EntryForm, EntryLine, HEAD, Held, LONGEST, ListName, MOST_ROWS, ROW,
+    ReadError, Row, Rows, StartHead, VERSION, Wrote, encode_lines, held, read, word_form, write,
+};
 use crate::store::plain_place::{Facts, StoreAlloc, after_answer, config, open, test_cx};
 
 /// Model row `n`: every word distinct from every other row's.

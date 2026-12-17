@@ -384,8 +384,8 @@ pub(crate) fn run_with_store<'w>(
     let frame = cx.frame();
     let checkout = crate::checkout::checkout(dir, frame)?;
     let (root, lead) = match &checkout {
-        crate::checkout::Checkout::Under(under) => (fs.open_dir(cx, under)?, bstd::mem::format_in!(frame, "{under}/")),
-        crate::checkout::Checkout::Here => (fs.root(), bstd::mem::format_in!(frame, "")),
+        crate::checkout::Checkout::Under(under) => (fs.open_dir(cx, under)?, blaze_own::text::format(frame, core::format_args!("{under}/"))),
+        crate::checkout::Checkout::Here => (fs.root(), blaze_own::text::format(frame, core::format_args!(""))),
     };
     // Both folders are checked before either is removed: a refusal removes nothing.
     let state = checkout_state(cx, &root).map_err(crate::CliError::Clean)?;
@@ -421,9 +421,9 @@ pub(crate) fn run_with_store<'w>(
                     if !exists {
                         None
                     } else {
-                        let lead_str = bstd::mem::format_in!(frame, "/{below}/");
+                        let lead_str = blaze_own::text::format(frame, core::format_args!("/{below}/"));
                         if with_all {
-                            home_root_dir = Some((dir.clone(), bstd::mem::format_in!(frame, "/{below}/")));
+                            home_root_dir = Some((dir.clone(), blaze_own::text::format(frame, core::format_args!("/{below}/"))));
                         }
                         match store(cx, &dir, frame) {
                             Ok(found) => found.map(|found| (dir, lead_str, found)),
@@ -464,7 +464,7 @@ pub(crate) fn run_with_store<'w>(
                 any = true;
             }
             if let Some(sc) = store_clean {
-                let own_store = bstd::mem::format_in!(frame, ".blaze/{}", crate::store::plain_place::STORE_DIR);
+                let own_store = blaze_own::text::format(frame, core::format_args!(".blaze/{}", crate::store::plain_place::STORE_DIR));
                 if home_dir.stat(cx, &Path::new(own_store.as_str())?)?.is_some() {
                     let checkout_rel = match &checkout {
                         crate::checkout::Checkout::Under(under) => under.as_str(),
@@ -760,7 +760,7 @@ mod tests;
 
 #[cfg(all(test, unix))]
 mod store_root_tests {
-    use super::*;
+    use super::{Frame, Path, run_with};
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
 
@@ -792,14 +792,14 @@ mod store_root_tests {
                 .expect("write file");
         };
         let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
-        let own_head = bstd::mem::format_in!(&frame, "user_home/{}/{}/head", blaze_paths::ROOT, crate::store::plain_place::STORE_DIR);
+        let own_head = blaze_own::text::format(&frame, core::format_args!("user_home/{}/{}/head", blaze_paths::ROOT, crate::store::plain_place::STORE_DIR));
         write_file("nested/checkout/Cargo.toml", b"[package]\n");
-        let checkout_profile = bstd::mem::format_in!(&frame, "nested/checkout/{}", blaze_paths::checkout::PROFILE);
+        let checkout_profile = blaze_own::text::format(&frame, core::format_args!("nested/checkout/{}", blaze_paths::checkout::PROFILE));
         write_file(checkout_profile.as_str(), b"profile\n");
-        let store_tag = bstd::mem::format_in!(&frame, "user_home/{}/CACHEDIR.TAG", blaze_paths::home::STORE);
+        let store_tag = blaze_own::text::format(&frame, core::format_args!("user_home/{}/CACHEDIR.TAG", blaze_paths::home::STORE));
         write_file(store_tag.as_str(), blaze_cas::plain::CACHEDIR_SIGNATURE);
         write_file(own_head.as_str(), b"head");
-        let tc_file = bstd::mem::format_in!(&frame, "user_home/{}/abc/lib.rlib", blaze_paths::home::TOOLCHAIN);
+        let tc_file = blaze_own::text::format(&frame, core::format_args!("user_home/{}/abc/lib.rlib", blaze_paths::home::TOOLCHAIN));
         write_file(tc_file.as_str(), b"toolchain");
         drop((setup_root, setup_cx, setup_io));
 

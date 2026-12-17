@@ -745,7 +745,11 @@ pub(crate) fn open_join<'r, 'a>(bytes: &'r [u8], check: Check, alloc: Alloc<'a>)
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, Cell, Check, ContentId, CrateFacts, FileFacts, Head, JoinKey, Joined, Key, Kind,
+        ListingRefused, Name, PartKey, PlacedCall, PlacedHead, Rows, Scratch, Tool, VERSION, Vec,
+        WANT_BYTES, Want, encode_join, encode_part, join, join_key, open_join, open_part, part_key, rows_digest,
+    };
 
     fn name(kind: Kind, v: u8) -> Name {
         Name::new(kind, ContentId([v; 32]))

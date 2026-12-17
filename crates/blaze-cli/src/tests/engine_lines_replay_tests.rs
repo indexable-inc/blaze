@@ -9,7 +9,10 @@
 //! Expected lines: `lines: placed P, lexed L for N token place(s)` and `lines: the error moved
 //! from <line> to <line>`.
 
-use super::*;
+use super::{
+    Class, CliError, ContentId, Frame, Kind, Lines, Name, Tally, ViewUnit, decode, head_notes, print, print_all,
+    print_all_each_row,
+};
 use blaze_report::frame::Caps;
 use blaze_report::frame::plain::View;
 use bstd::fs::{Content, Durable};

@@ -5878,7 +5878,14 @@ impl BodyIds for RunIds<'_> {
 
 #[cfg(test)]
 mod delta_tests {
-    use super::*;
+    use super::{
+        Alloc, Answer, Asked, BodyFacts, BodyIds, BodyReads, BodyScratch, CapVec, Cell, Checked,
+        CodeClass, ContentId, Covariant, CrateItemKey, CrateTable, Cx, Edge, Grain, ItemKey, Kind,
+        LastError, Most, Name, NonZeroU32, Place, Production, Proof, ProofFold, ReadsFrom,
+        ReuseOracle, RunIds, RunIdsError, Scratch, Seen, SyncAnswer, SyncWalkError, Today, Tool,
+        ToolchainId, UnitRoot, UnitView, Unread, Vec, ViewKey, WalkFrom, Walked, at_view,
+        body_fact, views_of_for, workspace_of_delta, workspace_of_scoped, workspace_of_scoped_sync,
+    };
     use core::cell::Cell as CoreCell;
 
     const CORE_B: u8 = 0x11;

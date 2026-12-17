@@ -23,7 +23,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::{PointeeSized, Sized};
 
 /// core::intrinsics::bounds::BuiltinDeref: "Types with a built-in dereference operator in
 /// runtime MIR, aka references and raw pointers."

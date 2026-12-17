@@ -15,9 +15,12 @@
 //! NOT RUN by the writer (a write-only lane, uncompiled).
 
 
+use core::fmt::Write as _;
+
 use bstd::int::Int as _;
+
 use super::engine_check_tests::{engine_from, profile};
-use super::*;
+use super::{BUDGET, Io, Limits, SimWorld, TASK_FRAME, write};
 
 /// How many small fns crate `a` holds: each resolves three paths and matches on an enum.
 const FNS: usize = 400;

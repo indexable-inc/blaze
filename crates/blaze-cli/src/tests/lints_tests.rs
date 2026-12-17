@@ -8,7 +8,7 @@
 //! by name. `down` does; `up` does not. The dependency `dep` (excluded from the members, reached
 //! by path) holds the same `down`: linted, it would be a second finding.
 
-use super::*;
+use super::{Checked, Io, Limits, SimWorld, View, check, check_opts, engine_check_tests, fix, stdout, write};
 
 /// The workspace root: one member, `app`; `dep` outside the members; the `suggest` step.
 const LINTED: &str = "[workspace]\nmembers = [\"app\"]\nexclude = [\"dep\"]\nresolver = \"2\"\n\n[workspace.metadata.blaze]\nlints = \"suggest\"\n";

@@ -1067,7 +1067,7 @@ pub(crate) fn discover<'f>(
                 scratch_alloc,
             ) {
                 Err(error) => {
-                    let words = bstd::mem::format_in!(frame, "the dependency graph: {error}");
+                    let words = blaze_own::text::format(frame, core::format_args!("the dependency graph: {error}"));
                     let did = Did::FailedSaying(
                         TaskFailure {
                             name,
@@ -1253,7 +1253,7 @@ fn seal_world<'f>(
         Err(error) => {
             match &error {
                 NamesError::List(_) | NamesError::ListFact { .. } | NamesError::ListDiffers(_) => {
-                    let words = bstd::mem::format_in!(frame, "the crate list of the world could not be written: {error}");
+                    let words = blaze_own::text::format(frame, core::format_args!("the crate list of the world could not be written: {error}"));
                     let failure = TaskFailure { name, why: blaze_drive::Why::Refused { what: "the crate list", rule: "crate_list.rs" } };
                     return Err(Failure { failure, words: Some(crate::work::held_str(words.as_str(), frame)) });
                 }
@@ -1264,7 +1264,7 @@ fn seal_world<'f>(
                 NamesError::Graph(_) | NamesError::NoLock | NamesError::NoMembers
                 | NamesError::SharedDirectory { .. } | NamesError::PathNotMember { .. } => {}
             }
-            let words = bstd::mem::format_in!(frame, "names not resolved: {error}");
+            let words = blaze_own::text::format(frame, core::format_args!("names not resolved: {error}"));
             let failure = TaskFailure { name, why: blaze_drive::Why::Refused { what: "the names world", rule: "names.rs" } };
             return Err(Failure { failure, words: Some(crate::work::held_str(words.as_str(), frame)) });
         }
@@ -1346,7 +1346,7 @@ pub(crate) fn stored_editions<'f>(cx: &Cx, store: &mut dyn crate::store::Store<'
         // `/0/a/src/lib.rs`: the checkout's tree, then the file; its folder is the crate's.
         let Some(file) = list.root(r).strip_prefix("/0/") else { continue };
         let folder = match file.rsplit_once('/') {
-            Some((folder, _)) => crate::work::held_str(bstd::mem::format_in!(frame, "{folder}/").as_str(), frame),
+            Some((folder, _)) => crate::work::held_str(blaze_own::text::format(frame, core::format_args!("{folder}/")).as_str(), frame),
             None => "",
         };
         roots.push((folder, crate::units::syntax_of(unit.edition.syntax)));
@@ -1441,7 +1441,10 @@ pub(crate) fn crate_cells<'a>(payload: &[u8], out: ContentId, into: &mut blaze_e
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ContentId, Frame, Made, Name, NamesError, PayloadError, Scratch, TaskFailure, crate_cells,
+        seal_world,
+    };
 
     #[test]
     fn failed_world_refuses_the_graph_and_keeps_the_workspace_diagnostic() {

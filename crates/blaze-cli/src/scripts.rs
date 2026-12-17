@@ -364,7 +364,7 @@ pub(crate) fn command_parts(
     }
     let identity = sdk_identity(env);
     if let Some(NativeSysrootId::Macos(id)) = identity {
-        let sdk = env.sdk.map_err(|why| CliError::Sdk(blaze_own::format_in!(env.heap.shared(), "{why}")))?;
+        let sdk = env.sdk.map_err(|why| CliError::Sdk(blaze_own::text::format(env.heap.shared(), core::format_args!("{why}"))))?;
         let tree = probes.encode_sdk_hex(cx, sdk, env.heap.shared()).map_err(|why| CliError::Sdk(why.detail))?;
         return Ok(darwin_parts(keys, id, tree));
     }
@@ -627,7 +627,7 @@ fn held_bytes<'f>(bytes: &[u8], frame: &'f Frame) -> &'f [u8] {
 
 /// Words held in `frame`.
 fn said<'f>(frame: &'f Frame, words: core::fmt::Arguments<'_>) -> &'f str {
-    let text = bstd::mem::format_in!(frame, "{words}");
+    let text = blaze_own::text::format(frame, core::format_args!("{words}"));
     crate::work::held_str(text.as_str(), frame)
 }
 
@@ -1269,12 +1269,12 @@ impl SharedCommandProbes {
                 blaze_own::String::from_str_in(blaze_hex::encode_array_str(&tree.0, &mut hex), shared)
             }).map_err(|why| ProbeSetupError::new(
                 ProbeErrorKind::CProbesOpen,
-                blaze_own::format_in!(shared, "hashing Darwin SDK {}: {why}", sdk.folder()),
+                blaze_own::text::format(shared, core::format_args!("hashing Darwin SDK {}: {why}", sdk.folder())),
             ));
             Ok::<_, core::convert::Infallible>(identity)
         }).map_err(|why| ProbeSetupError::new(
             ProbeErrorKind::CProbesOpen,
-            blaze_own::format_in!(shared, "opening command SDK identity: {why}"),
+            blaze_own::text::format(shared, core::format_args!("opening command SDK identity: {why}")),
         ))?;
         match slot {
             Ok(hex) => Ok(hex.as_str()),
@@ -3223,7 +3223,7 @@ mod shared_command_probes_dst {
                 return None;
             }
             Some(CProbeSetting::Unavailable(blaze_own::Arc::from_str_in(
-                bstd::mem::format_in!(cx.frame(), "unavail-init-{n}").as_str(),
+                blaze_own::text::format(cx.frame(), core::format_args!("unavail-init-{n}")).as_str(),
                 test_shared,
             )))
         };
@@ -3232,12 +3232,12 @@ mod shared_command_probes_dst {
             if inject_spawn_error {
                 Err(ProbeSetupError::from_str(
                     ProbeErrorKind::SpawnPinsOpen,
-                    bstd::mem::format_in!(cx.frame(), "injected-pin-err-{n}").as_str(),
+                    blaze_own::text::format(cx.frame(), core::format_args!("injected-pin-err-{n}")).as_str(),
                     test_shared,
                 ))
             } else {
                 Ok(SpawnSetting::facts_only(blaze_proc_macro::spawn_route::FactPins {
-                    clang_version_text: bstd::mem::format_in!(cx.frame(), "clang version 23.0.{n}").as_str().into(),
+                    clang_version_text: blaze_own::text::format(cx.frame(), core::format_args!("clang version 23.0.{n}")).as_str().into(),
                     macos_product_version: Default::default(),
                     macos_build_version: Default::default(),
                 }))
@@ -3261,7 +3261,7 @@ mod shared_command_probes_dst {
                     c_calls += 1;
                     let got = probes
                         .c_probes_with(&cx, &open_c)
-                        .map_err(|e| Broke::Oracle(bstd::mem::format_in!(cx.frame(), "c_probes_with failed: {e}").as_str().into()))?;
+                        .map_err(|e| Broke::Oracle(blaze_own::text::format(cx.frame(), core::format_args!("c_probes_with failed: {e}")).as_str().into()))?;
                     let tag: Option<&str> = match got.as_ref() {
                         None => None,
                         Some(CProbeSetting::Unavailable(reason)) => Some(reason.as_ref()),
@@ -3270,9 +3270,11 @@ mod shared_command_probes_dst {
                     let first = first_c_tag.get_or_insert_with(|| tag.map(snapshot));
                     let prev = first.as_ref().map(|text| text.0.as_str());
                     if prev != tag {
-                        return Err(Broke::Oracle(bstd::mem::format_in!(
+                        return Err(Broke::Oracle(blaze_own::text::format(
                             cx.frame(),
-                            "duplicate or divergent c_probes outcome: got {tag:?}, expected {prev:?}"
+                            core::format_args!(
+                                "duplicate or divergent c_probes outcome: got {tag:?}, expected {prev:?}"
+                            ),
                         ).as_str().into()));
                     }
                 }
@@ -3288,32 +3290,40 @@ mod shared_command_probes_dst {
                             let ver = setting.pins.as_ref().map_or("", |p| p.clang_version_text.as_str());
                             let prev = first_spawn_ok.get_or_insert_with(|| snapshot(ver)).0.as_str();
                             if prev != ver {
-                                return Err(Broke::Oracle(bstd::mem::format_in!(
+                                return Err(Broke::Oracle(blaze_own::text::format(
                                     cx.frame(),
-                                    "duplicate or divergent spawn_setting: got {ver:?}, expected {prev:?}"
+                                    core::format_args!(
+                                        "duplicate or divergent spawn_setting: got {ver:?}, expected {prev:?}"
+                                    ),
                                 ).as_str().into()));
                             }
                         }
                         Err(err) => {
                             if !inject_spawn_error {
-                                return Err(Broke::Oracle(bstd::mem::format_in!(
+                                return Err(Broke::Oracle(blaze_own::text::format(
                                     cx.frame(),
-                                    "unexpected spawn_setting_with error: {err}"
+                                    core::format_args!(
+                                        "unexpected spawn_setting_with error: {err}"
+                                    ),
                                 ).as_str().into()));
                             }
                             if err.kind != ProbeErrorKind::SpawnPinsOpen {
-                                return Err(Broke::Oracle(bstd::mem::format_in!(
+                                return Err(Broke::Oracle(blaze_own::text::format(
                                     cx.frame(),
-                                    "wrong ProbeErrorKind: {:?}",
-                                    err.kind
+                                    core::format_args!(
+                                        "wrong ProbeErrorKind: {:?}",
+                                        err.kind
+                                    ),
                                 ).as_str().into()));
                             }
                             let detail = err.detail.as_str();
                             let prev = first_spawn_err.get_or_insert_with(|| snapshot(detail)).0.as_str();
                             if prev != detail {
-                                return Err(Broke::Oracle(bstd::mem::format_in!(
+                                return Err(Broke::Oracle(blaze_own::text::format(
                                     cx.frame(),
-                                    "duplicate or divergent spawn error: got {detail:?}, expected {prev:?}"
+                                    core::format_args!(
+                                        "duplicate or divergent spawn error: got {detail:?}, expected {prev:?}"
+                                    ),
                                 ).as_str().into()));
                             }
                         }
@@ -3331,25 +3341,31 @@ mod shared_command_probes_dst {
                             let ver = setting.pins.as_ref().map_or("", |p| p.clang_version_text.as_str());
                             let prev = first_spawn_ok.get_or_insert_with(|| snapshot(ver)).0.as_str();
                             if prev != ver {
-                                return Err(Broke::Oracle(bstd::mem::format_in!(
+                                return Err(Broke::Oracle(blaze_own::text::format(
                                     cx.frame(),
-                                    "duplicate or divergent spawn snapshot: got {ver:?}, expected {prev:?}"
+                                    core::format_args!(
+                                        "duplicate or divergent spawn snapshot: got {ver:?}, expected {prev:?}"
+                                    ),
                                 ).as_str().into()));
                             }
                         }
                         Err(err) => {
                             if !inject_spawn_error {
-                                return Err(Broke::Oracle(bstd::mem::format_in!(
+                                return Err(Broke::Oracle(blaze_own::text::format(
                                     cx.frame(),
-                                    "unexpected spawn_setting_snapshot_with error: {err}"
+                                    core::format_args!(
+                                        "unexpected spawn_setting_snapshot_with error: {err}"
+                                    ),
                                 ).as_str().into()));
                             }
                             let detail = err.detail.as_str();
                             let prev = first_spawn_err.get_or_insert_with(|| snapshot(detail)).0.as_str();
                             if prev != detail {
-                                return Err(Broke::Oracle(bstd::mem::format_in!(
+                                return Err(Broke::Oracle(blaze_own::text::format(
                                     cx.frame(),
-                                    "duplicate or divergent snapshot error: got {detail:?}, expected {prev:?}"
+                                    core::format_args!(
+                                        "duplicate or divergent snapshot error: got {detail:?}, expected {prev:?}"
+                                    ),
                                 ).as_str().into()));
                             }
                         }
@@ -3360,7 +3376,7 @@ mod shared_command_probes_dst {
                     s_calls += 1;
                     let cp = probes
                         .c_probes_with(&cx, &open_c)
-                        .map_err(|e| Broke::Oracle(bstd::mem::format_in!(cx.frame(), "c_probes_with failed: {e}").as_str().into()))?;
+                        .map_err(|e| Broke::Oracle(blaze_own::text::format(cx.frame(), core::format_args!("c_probes_with failed: {e}")).as_str().into()))?;
                     match probes.spawn_setting_snapshot_with(&cx, &open_s) {
                         Ok(sp) => {
                             if inject_spawn_error {
@@ -3377,14 +3393,16 @@ mod shared_command_probes_dst {
                                 env.heap.alloc(),
                                 env.heap.shared(),
                             )
-                            .map_err(|e| Broke::Oracle(bstd::mem::format_in!(cx.frame(), "dep_probe_identity_from_setting failed: {e}").as_str().into()))?;
+                            .map_err(|e| Broke::Oracle(blaze_own::text::format(cx.frame(), core::format_args!("dep_probe_identity_from_setting failed: {e}")).as_str().into()))?;
                             if let Some(prev) = first_dep_hex {
                                 if prev != hex {
-                                    return Err(Broke::Oracle(bstd::mem::format_in!(
+                                    return Err(Broke::Oracle(blaze_own::text::format(
                                         cx.frame(),
-                                        "duplicate or divergent dep_probe_identity: got {}, expected {}",
-                                        hex.as_str(),
-                                        prev.as_str()
+                                        core::format_args!(
+                                            "duplicate or divergent dep_probe_identity: got {}, expected {}",
+                                            hex.as_str(),
+                                            prev.as_str()
+                                        ),
                                     ).as_str().into()));
                                 }
                             } else {
@@ -3393,17 +3411,21 @@ mod shared_command_probes_dst {
                         }
                         Err(err) => {
                             if !inject_spawn_error {
-                                return Err(Broke::Oracle(bstd::mem::format_in!(
+                                return Err(Broke::Oracle(blaze_own::text::format(
                                     cx.frame(),
-                                    "unexpected dep identity spawn error: {err}"
+                                    core::format_args!(
+                                        "unexpected dep identity spawn error: {err}"
+                                    ),
                                 ).as_str().into()));
                             }
                             let detail = err.detail.as_str();
                             let prev = first_spawn_err.get_or_insert_with(|| snapshot(detail)).0.as_str();
                             if prev != detail {
-                                return Err(Broke::Oracle(bstd::mem::format_in!(
+                                return Err(Broke::Oracle(blaze_own::text::format(
                                     cx.frame(),
-                                    "duplicate or divergent dep identity spawn error: got {detail:?}, expected {prev:?}"
+                                    core::format_args!(
+                                        "duplicate or divergent dep identity spawn error: got {detail:?}, expected {prev:?}"
+                                    ),
                                 ).as_str().into()));
                             }
                         }
@@ -3437,16 +3459,20 @@ mod shared_command_probes_dst {
             // Safety invariants checked after EVERY single real production call:
             let c_count = c_inits.load(Ordering::SeqCst);
             if c_count > 1 {
-                return Err(Broke::Oracle(bstd::mem::format_in!(
+                return Err(Broke::Oracle(blaze_own::text::format(
                     cx.frame(),
-                    "duplicate c_probes initialization in SharedCommandProbes: {c_count} inits"
+                    core::format_args!(
+                        "duplicate c_probes initialization in SharedCommandProbes: {c_count} inits"
+                    ),
                 ).as_str().into()));
             }
             let s_count = s_inits.load(Ordering::SeqCst);
             if s_count > 1 {
-                return Err(Broke::Oracle(bstd::mem::format_in!(
+                return Err(Broke::Oracle(blaze_own::text::format(
                     cx.frame(),
-                    "duplicate spawn_setting initialization in SharedCommandProbes: {s_count} inits"
+                    core::format_args!(
+                        "duplicate spawn_setting initialization in SharedCommandProbes: {s_count} inits"
+                    ),
                 ).as_str().into()));
             }
         }
@@ -3455,17 +3481,21 @@ mod shared_command_probes_dst {
         let expected_c = u32::from(c_calls > 0);
         let expected_s = u32::from(s_calls > 0);
         if c_inits.load(Ordering::SeqCst) != expected_c {
-            return Err(Broke::Oracle(bstd::mem::format_in!(
+            return Err(Broke::Oracle(blaze_own::text::format(
                 cx.frame(),
-                "duplicate or missing c_probes init: got {}, expected {expected_c}",
-                c_inits.load(Ordering::SeqCst)
+                core::format_args!(
+                    "duplicate or missing c_probes init: got {}, expected {expected_c}",
+                    c_inits.load(Ordering::SeqCst)
+                ),
             ).as_str().into()));
         }
         if s_inits.load(Ordering::SeqCst) != expected_s {
-            return Err(Broke::Oracle(bstd::mem::format_in!(
+            return Err(Broke::Oracle(blaze_own::text::format(
                 cx.frame(),
-                "duplicate or missing spawn_setting init: got {}, expected {expected_s}",
-                s_inits.load(Ordering::SeqCst)
+                core::format_args!(
+                    "duplicate or missing spawn_setting init: got {}, expected {expected_s}",
+                    s_inits.load(Ordering::SeqCst)
+                ),
             ).as_str().into()));
         }
         Ok(())
@@ -3506,7 +3536,7 @@ mod shared_command_probes_dst {
                 .c_probes_with(&cx, |_| {
                     let n = c_inits.fetch_add(1, Ordering::SeqCst) + 1;
                     Some(CProbeSetting::Unavailable(blaze_own::Arc::from_str_in(
-                        bstd::mem::format_in!(cx.frame(), "ok-{n}").as_str(),
+                        blaze_own::text::format(cx.frame(), core::format_args!("ok-{n}")).as_str(),
                         shared,
                     )))
                 })
@@ -3525,7 +3555,7 @@ mod shared_command_probes_dst {
                     let n = s_inits.fetch_add(1, Ordering::SeqCst) + 1;
                     Err(ProbeSetupError::from_str(
                         ProbeErrorKind::SpawnPinsOpen,
-                        bstd::mem::format_in!(cx.frame(), "injected plist error #{n}").as_str(),
+                        blaze_own::text::format(cx.frame(), core::format_args!("injected plist error #{n}")).as_str(),
                         shared,
                     ))
                 })
@@ -4139,12 +4169,14 @@ mod shared_command_probes_dst {
                             let valid = observed == prev || observed == Some(next);
                             if !valid || (prev.is_some() && prev != Some(next)) {
                                 let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("frame");
-                                mid_err = Some(Broke::Oracle(bstd::mem::format_in!(
+                                mid_err = Some(Broke::Oracle(blaze_own::text::format(
                                     &frame,
-                                    "mid-write seqlock read returned {:?} while transitioning {:?} -> {:?}",
-                                    observed.as_ref().map(|h| h.as_str()),
-                                    prev.as_ref().map(|h| h.as_str()),
-                                    next.as_str(),
+                                    core::format_args!(
+                                        "mid-write seqlock read returned {:?} while transitioning {:?} -> {:?}",
+                                        observed.as_ref().map(|h| h.as_str()),
+                                        prev.as_ref().map(|h| h.as_str()),
+                                        next.as_str(),
+                                    ),
                                 ).as_str().into()));
                             }
                         }
@@ -4162,11 +4194,13 @@ mod shared_command_probes_dst {
                     let got = slot.load();
                     if got != expected {
                         let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("frame");
-                        return Err(Broke::Oracle(bstd::mem::format_in!(
+                        return Err(Broke::Oracle(blaze_own::text::format(
                             &frame,
-                            "load() returned {:?}, expected {:?}",
-                            got.as_ref().map(|h| h.as_str()),
-                            expected.as_ref().map(|h| h.as_str()),
+                            core::format_args!(
+                                "load() returned {:?}, expected {:?}",
+                                got.as_ref().map(|h| h.as_str()),
+                                expected.as_ref().map(|h| h.as_str()),
+                            ),
                         ).as_str().into()));
                     }
                 }
@@ -4176,11 +4210,13 @@ mod shared_command_probes_dst {
                         .map_err(|()| Broke::Oracle("quiescent try_load_once unexpectedly retried".into()))?;
                     if got != expected {
                         let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("frame");
-                        return Err(Broke::Oracle(bstd::mem::format_in!(
+                        return Err(Broke::Oracle(blaze_own::text::format(
                             &frame,
-                            "quiescent try_load_once returned {:?}, expected {:?}",
-                            got.as_ref().map(|h| h.as_str()),
-                            expected.as_ref().map(|h| h.as_str()),
+                            core::format_args!(
+                                "quiescent try_load_once returned {:?}, expected {:?}",
+                                got.as_ref().map(|h| h.as_str()),
+                                expected.as_ref().map(|h| h.as_str()),
+                            ),
                         ).as_str().into()));
                     }
                 }

@@ -605,7 +605,11 @@ mod stamp_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CliError, ContentId, Frame, Global, GuardedVec, MacroFilesError, Path, Rows, String,
+        digest_bytes, files_hex, member_hex, package_files_digest_in_dir, read_row,
+        script_files_digest_in_dir,
+    };
 
     /// The row's id is the very digest blaze-proc-macro writes: hex out of it and back gives the
     /// same text, so `identify_files` keys by the bootstrap builder's digest.
@@ -757,7 +761,7 @@ mod tests {
         ];
         let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
         for &(rel, body) in entries {
-            let p = bstd::mem::format_in!(&frame, "mac/{rel}");
+            let p = blaze_own::text::format(&frame, core::format_args!("mac/{rel}"));
             root.publish(&cx, &Path::new(p.as_str()).expect("path"), bstd::fs::Content::bytes(body), bstd::fs::Durable::No)
                 .expect("write");
         }

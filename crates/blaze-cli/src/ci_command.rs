@@ -25,7 +25,7 @@ use blaze_report::frame::words::{self, Area, Kind as WordKind};
 use bstd::Cx;
 use bstd::entry::Status;
 use bstd::fs::{Content, Dir, Durable, Fs, FsKind, ReadWrite};
-use bstd::mem::{Bytes, Frame, format_in};
+use bstd::mem::{Bytes, Frame};
 use bstd::out::Out;
 use bstd::path::Path;
 
@@ -489,7 +489,7 @@ fn collect_check_items<'f>(
                 (None, _) | (Some(_), None) => None,
             };
             let command: Option<&'f str> = if l.fix.is_some() && l.id.is_shown() {
-                let cmd = format_in!(frame, "blaze check --fix {}", l.id.as_str());
+                let cmd = blaze_own::text::format(frame, core::format_args!("blaze check --fix {}", l.id.as_str()));
                 Some(&*frame.alloc_str(cmd.as_str()))
             } else {
                 None
@@ -506,7 +506,7 @@ fn collect_check_items<'f>(
     if extra_incomplete > 0 && summary.incomplete == 0 {
         summary.incomplete = extra_incomplete;
         if !allow_incomplete {
-            let msg = format_in!(frame, "{extra_incomplete} item(s) could not be checked");
+            let msg = blaze_own::text::format(frame, core::format_args!("{extra_incomplete} item(s) could not be checked"));
             with alloc = frame.arena().alloc() {
                 items.push(TodoItem {
                     kind: ItemKind::Incomplete,
@@ -802,12 +802,14 @@ pub(crate) fn render_github_review<'f>(
     writeln!(out, "{{")?;
     writeln!(out, "  \"event\": \"COMMENT\",")?;
     let body = if passed {
-        format_in!(frame, "blaze ci passed (0 issues)")
+        blaze_own::text::format(frame, core::format_args!("blaze ci passed (0 issues)"))
     } else {
-        format_in!(
+        blaze_own::text::format(
             frame,
-            "blaze ci found {} error(s), {} warning(s), {} unused dep(s), {} test failure(s)",
-            summary.errors, summary.warnings, summary.unused_deps, summary.test_failures
+            core::format_args!(
+                "blaze ci found {} error(s), {} warning(s), {} unused dep(s), {} test failure(s)",
+                summary.errors, summary.warnings, summary.unused_deps, summary.test_failures
+            ),
         )
     };
     out.push_str("  \"body\": ");
@@ -1151,7 +1153,7 @@ pub(crate) fn run(
                             with alloc = frame.arena().alloc() { items.push(item); }
                         }
                         if ts.check_errors > 0 && tf == 0 {
-                            let msg = format_in!(frame, "the test build's check found {} error(s)", ts.check_errors);
+                            let msg = blaze_own::text::format(frame, core::format_args!("the test build's check found {} error(s)", ts.check_errors));
                             let item = TodoItem {
                                 kind: ItemKind::TestFailure,
                                 file: "",
@@ -1169,7 +1171,7 @@ pub(crate) fn run(
                             with alloc = frame.arena().alloc() { items.push(item); }
                         }
                         if ts.failed > 0 {
-                            let msg = format_in!(frame, "{} test(s) failed", ts.failed);
+                            let msg = blaze_own::text::format(frame, core::format_args!("{} test(s) failed", ts.failed));
                             let item = TodoItem {
                                 kind: ItemKind::TestFailure,
                                 file: "",
@@ -1187,7 +1189,7 @@ pub(crate) fn run(
                             with alloc = frame.arena().alloc() { items.push(item); }
                         }
                         if ts.not_run > 0 {
-                            let msg = format_in!(frame, "{} test(s) could not be run", ts.not_run);
+                            let msg = blaze_own::text::format(frame, core::format_args!("{} test(s) could not be run", ts.not_run));
                             let item = TodoItem {
                                 kind: ItemKind::TestFailure,
                                 file: "",
@@ -1208,7 +1210,7 @@ pub(crate) fn run(
                     Err(error) => {
                         summary.tests_ran = true;
                         summary.test_failures = summary.test_failures.saturating_add(1);
-                        let msg = format_in!(frame, "test runner error: {error}");
+                        let msg = blaze_own::text::format(frame, core::format_args!("test runner error: {error}"));
                         bstd::error::ignored(error, Ignore::ShownAsTodo);
                         let item = TodoItem {
                             kind: ItemKind::TestFailure,
@@ -1291,7 +1293,11 @@ pub(crate) fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CiArgs, CliError, Frame, ItemKind, Suggestion, Summary, TodoItem, TodoKindFormat,
+        build_report_value, format_github_annotation, line_col, parse_todo_format, render_btab,
+        render_github_review, render_json, render_step_summary,
+    };
 
     #[test]
     fn newline_offsets_belong_to_the_preceding_line() {

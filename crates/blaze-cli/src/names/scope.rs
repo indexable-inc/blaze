@@ -490,7 +490,7 @@ impl Par for FilePar<'_> {
         let links = match check.links() {
             None => SeenLinks::NotRun,
             Some(Ok(agreed)) => SeenLinks::Agreed { modules: agreed.modules, names: agreed.names, capped: agreed.capped },
-            Some(Err(differ)) => SeenLinks::Differ(blaze_own::format_in!(kept, "{differ}")),
+            Some(Err(differ)) => SeenLinks::Differ(blaze_own::text::format(kept, core::format_args!("{differ}"))),
         };
         *self.seen.borrow_mut() = Some(Seen { cells: check.cells, differences: check.differences, waits: check.waits, hops: check.hops, examples, links });
     }
@@ -678,7 +678,7 @@ impl Par for FilePar<'_> {
                     });
                     let joined = scope.join(self.cx);
                     if let Some((path, why)) = failed.or_else(|| joined.err().map(|why| (krate, why))) {
-                        let words = blaze_own::format_in!(self.heap, "{why}");
+                        let words = blaze_own::text::format(self.heap, core::format_args!("{why}"));
                         return Err(blaze_scope::resolve::NamesError::OutlineWorker {
                             krate,
                             path,
@@ -775,7 +775,7 @@ impl Par for FilePar<'_> {
         });
         let joined = scope.join(self.cx);
         if let Some((path, why)) = failed.or_else(|| joined.err().map(|why| (krate, why))) {
-            let words = blaze_own::format_in!(self.heap, "{why}");
+            let words = blaze_own::text::format(self.heap, core::format_args!("{why}"));
             return Err(blaze_scope::resolve::NamesError::OutlineWorker { krate, path, why: blaze_own::Box::leak_static(words.into_boxed_str()) });
         }
         out.reserve(n);
@@ -862,7 +862,7 @@ fn blocks_differential(
     let span = cx.span("crate scope: block scopes differential");
     let side_frame = match Frame::with_reserve(SIDE_FRAME, Tag::Nameres) {
         Ok(f) => f,
-        Err(error) => return (BlocksTally::failed(), Some(blaze_own::format_in!(job.kept, "block scopes differential: crate `{crate_name}`: DID NOT RUN: the `Modules` side's frame ({SIDE_FRAME} bytes) could not be reserved: {error:?}"))),
+        Err(error) => return (BlocksTally::failed(), Some(blaze_own::text::format(job.kept, core::format_args!("block scopes differential: crate `{crate_name}`: DID NOT RUN: the `Modules` side's frame ({SIDE_FRAME} bytes) could not be reserved: {error:?}")))),
     };
     let side_erased = Erased::new(&side_frame);
     let out = side_erased.bump();
@@ -872,7 +872,7 @@ fn blocks_differential(
         let span = span.span("block scopes differential: the `Modules` solve");
         let own = match Frame::with_reserve(SOLVE_FRAME, Tag::Nameres) {
             Ok(own) => own,
-            Err(error) => return (BlocksTally::failed(), Some(blaze_own::format_in!(job.kept, "block scopes differential: crate `{crate_name}`: DID NOT RUN: the `Modules` solve's frame ({SOLVE_FRAME} bytes) could not be reserved: {error:?}"))),
+            Err(error) => return (BlocksTally::failed(), Some(blaze_own::text::format(job.kept, core::format_args!("block scopes differential: crate `{crate_name}`: DID NOT RUN: the `Modules` solve's frame ({SOLVE_FRAME} bytes) could not be reserved: {error:?}")))),
         };
         let ran = crate::work::unwinding(|| {
             let erased = Erased::new(&own);
@@ -909,10 +909,10 @@ fn blocks_differential(
             };
             let solved = blaze_scope::crate_scope::block_scopes_modules_side(&job.input, &deps, job.sysroot, &texts, job.at, &par, Prepares::new_in(bump), bump, out);
             if let Some(why) = par.failure.lock().take() {
-                return Err(blaze_own::format_in!(job.kept, "block scopes differential: {crate_name}: DID NOT RUN: {why}"));
+                return Err(blaze_own::text::format(job.kept, core::format_args!("block scopes differential: {crate_name}: DID NOT RUN: {why}")));
             }
             solved
-                .map_err(|error| blaze_own::format_in!(job.kept, "block scopes differential: crate `{crate_name}`: DID NOT RUN: {error}"))
+                .map_err(|error| blaze_own::text::format(job.kept, core::format_args!("block scopes differential: crate `{crate_name}`: DID NOT RUN: {error}")))
         });
         match ran {
             Ok(Ok(side)) => side,
@@ -920,7 +920,7 @@ fn blocks_differential(
             Err(crate::work::Panicked) => {
                 return (
                     BlocksTally::failed(),
-                    Some(blaze_own::format_in!(job.kept, "block scopes differential: crate `{crate_name}`: DID NOT RUN: the `Modules` solve panicked in its own frame ({} bytes committed of {SOLVE_FRAME}; the side's frame {} of {SIDE_FRAME})", own.committed(), side_frame.committed())),
+                    Some(blaze_own::text::format(job.kept, core::format_args!("block scopes differential: crate `{crate_name}`: DID NOT RUN: the `Modules` solve panicked in its own frame ({} bytes committed of {SOLVE_FRAME}; the side's frame {} of {SIDE_FRAME})", own.committed(), side_frame.committed()))),
                 );
             }
         }
@@ -930,7 +930,7 @@ fn blocks_differential(
     let span = span.span("block scopes differential: the `Bodies` solve");
     let own = match Frame::with_reserve(SOLVE_FRAME, Tag::Nameres) {
         Ok(own) => own,
-        Err(error) => return (BlocksTally::failed(), Some(blaze_own::format_in!(job.kept, "block scopes differential: crate `{crate_name}`: DID NOT RUN: the `Bodies` solve's frame ({SOLVE_FRAME} bytes) could not be reserved: {error:?}"))),
+        Err(error) => return (BlocksTally::failed(), Some(blaze_own::text::format(job.kept, core::format_args!("block scopes differential: crate `{crate_name}`: DID NOT RUN: the `Bodies` solve's frame ({SOLVE_FRAME} bytes) could not be reserved: {error:?}")))),
     };
     let ran = crate::work::unwinding(|| {
         let erased = Erased::new(&own);
@@ -965,19 +965,19 @@ fn blocks_differential(
         };
         let solved = blaze_scope::crate_scope::block_scopes_bodies_side(&modules, &job.input, &deps, job.sysroot, &texts, job.at, &par, Prepares::new_in(bump), bump);
         if let Some(why) = par.failure.lock().take() {
-            return (BlocksTally::failed(), Some(blaze_own::format_in!(job.kept, "block scopes differential: {crate_name}: DID NOT RUN: {why}")));
+            return (BlocksTally::failed(), Some(blaze_own::text::format(job.kept, core::format_args!("block scopes differential: {crate_name}: DID NOT RUN: {why}"))));
         }
         match solved {
             Ok(verdict) if verdict.agrees() => (BlocksTally::of(&verdict), None),
-            Ok(verdict) => (BlocksTally::of(&verdict), Some(blaze_own::format_in!(job.kept, "{verdict}"))),
-            Err(error) => (BlocksTally::failed(), Some(blaze_own::format_in!(job.kept, "block scopes differential: crate `{crate_name}`: DID NOT RUN: {error}"))),
+            Ok(verdict) => (BlocksTally::of(&verdict), Some(blaze_own::text::format(job.kept, core::format_args!("{verdict}")))),
+            Err(error) => (BlocksTally::failed(), Some(blaze_own::text::format(job.kept, core::format_args!("block scopes differential: crate `{crate_name}`: DID NOT RUN: {error}")))),
         }
     });
     match ran {
         Ok(out) => out,
         Err(crate::work::Panicked) => (
             BlocksTally::failed(),
-            Some(blaze_own::format_in!(job.kept, "block scopes differential: crate `{crate_name}`: DID NOT RUN: the `Bodies` solve panicked in its own frame ({} bytes committed of {SOLVE_FRAME})", own.committed())),
+            Some(blaze_own::text::format(job.kept, core::format_args!("block scopes differential: crate `{crate_name}`: DID NOT RUN: the `Bodies` solve panicked in its own frame ({} bytes committed of {SOLVE_FRAME})", own.committed()))),
         ),
     }
 }
@@ -1157,7 +1157,7 @@ fn resolve_single_pass(
     }
     if let crate::job_texts::Packs::SyncLazy(lazy, _) = job.packs {
         if let Some(why) = lazy.refused() {
-            let words = bstd::mem::format_in!(frame, "crate `{crate_name}`: {why}");
+            let words = blaze_own::text::format(frame, core::format_args!("crate `{crate_name}`: {why}"));
             return failed_with(String::from(words.as_str()));
         }
     }
@@ -1336,13 +1336,13 @@ fn oracle_crate(krate: &str, seen: Seen, names: Option<&blaze_scope::resolve::Cr
         let module = Module { key: d.module, names };
         let whole = Answer { value: Some(d.whole), names };
         let decided = Answer { value: d.decided, names };
-        lines.push(blaze_own::format_in!(kept, "crate `{krate}` module {module} {} `{}` ({:?}): whole solve {whole}, on demand {decided}", d.ns.name(), d.name, d.layer));
+        lines.push(blaze_own::text::format(kept, core::format_args!("crate `{krate}` module {module} {} `{}` ({:?}): whole solve {whole}, on demand {decided}", d.ns.name(), d.name, d.layer)));
     }
     let links = match seen.links {
         SeenLinks::NotRun => OracleLinks::NotRun,
         SeenLinks::Agreed { modules, names, capped } => OracleLinks::Agreed { modules, names, capped },
         SeenLinks::Differ(words) => {
-            lines.push(blaze_own::format_in!(kept, "crate `{krate}` names records: {words}"));
+            lines.push(blaze_own::text::format(kept, core::format_args!("crate `{krate}` names records: {words}")));
             OracleLinks::Differ
         }
     };

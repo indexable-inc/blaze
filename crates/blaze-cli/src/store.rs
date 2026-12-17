@@ -59,7 +59,7 @@ pub(crate) mod plain_place;
 pub use plain_place::{Facts, Held, PlaceError, PlainPlace, StoreAlloc};
 
 /// Selective fast `zstd` (`BZR1`) envelope for large decoded-on-read CAS records.
-pub(crate) mod record_codec;
+pub(crate) use blaze_cli_store_ops::record_codec;
 
 /// What keeps a record after its command: one typed root per lifetime class.
 pub(crate) mod roots;
@@ -72,23 +72,44 @@ pub(crate) mod published;
 pub(crate) mod take;
 
 /// Cross-worktree singleflight for remote/pack fetches (`fetch.<scope_hex16>.lock`).
-pub(crate) mod singleflight;
+pub(crate) use blaze_cli_store_ops::singleflight;
 
 /// `blaze store publish <folder> --signer <key file>`: a trusted builder's (D136).
 pub(crate) mod publish_command;
 
 /// Per-install 32-byte `0600` secret under `<BLAZE_HOME>/env-secret` for keying local env-var
 /// store digests against offline rainbow-table guessing (issue #1623).
-pub(crate) mod env_secret;
+pub(crate) use blaze_cli_store_ops::env_secret;
 
 /// Zero-tarball streaming Remote CAS (`BLZBLM01` + 1-RTT `BLZBAT01` + keyless OIDC delta push).
-pub(crate) mod remote_cas_client;
+pub(crate) mod remote_cas_client {
+    pub(crate) use blaze_cli_store_ops::remote_cas_client::{
+        LentCasRecordSink, RemoteCasRef, resolve_remote_cache_url,
+    };
+    #[cfg(test)]
+    pub(crate) use blaze_cli_store_ops::remote_cas_client::{
+        LocalCasRecordSink, RemoteCasClient, RemoteCasTransport,
+    };
+
+    pub(crate) fn with_remote_cas_session<R>(
+        cx: &bstd::cx::Cx,
+        fs: &bstd::fs::Fs,
+        env: Option<&bstd::env::Env>,
+        flag: Option<&str>,
+        offline: bool,
+        frame: &bstd::mem::Frame,
+        heap: &'static blaze_own::Heap,
+        f: impl for<'s> FnOnce(Option<RemoteCasRef<'s>>) -> Result<R, crate::CliError>,
+    ) -> Result<R, crate::CliError> {
+        blaze_cli_store_ops::remote_cas_client::with_remote_cas_session(cx, fs, env, flag, offline, frame, heap, f)?
+    }
+}
 
 /// Whether this blaze is a trusted builder's (CI's: blaze-cli's `publish` feature, D136): its
 /// store is opened as a trusted writer's, so a record every name of which is public (the
 /// toolchain's, [`Sharing`]) is put `PUBLIC`, which `blaze store publish` lays out. A
 /// developer's blaze puts every record `LOCAL`, and nothing it makes is ever published.
-pub(crate) const TRUSTED_BUILDER: bool = cfg!(feature = "publish");
+pub(crate) use blaze_cli_store_ops::TRUSTED_BUILDER;
 
 /// Answer of [`Store::get_committed`]: a committed segment borrow (`'m`), an uncommitted put
 /// currently in this command's arena (to be read through a [`SharedSnapshot`] so the arena frees
@@ -924,7 +945,6 @@ impl From<blaze_tool_rt::auth::AuthError> for CliError {
         match error {
             AuthError::Home(error) => Self::Store(StoreFailure::Home(error)),
             AuthError::Env(error) => error.into(),
-            AuthError::Endpoint(error) => remote_cas_client::to_cli_error(&error),
             error => {
                 let mut message = blaze_own::fixed::FixedString::new();
                 if write!(&mut message, "{error}").is_err() {
@@ -932,6 +952,20 @@ impl From<blaze_tool_rt::auth::AuthError> for CliError {
                 }
                 Self::RemoteCas(message)
             }
+        }
+    }
+}
+
+impl From<blaze_cli_store_ops::remote_cas_client::RemoteCasError> for CliError {
+    fn from(error: blaze_cli_store_ops::remote_cas_client::RemoteCasError) -> Self {
+        use blaze_cli_store_ops::remote_cas_client::RemoteCasError;
+        match error {
+            RemoteCasError::Env(error) => error.into(),
+            RemoteCasError::Auth(error) => error.into(),
+            RemoteCasError::Client(error) => blaze_tool_rt::auth::AuthError::Endpoint(error).into(),
+            RemoteCasError::Fs(error) => Self::Fs(error),
+            RemoteCasError::Path(error) => Self::Path(error),
+            RemoteCasError::Home(error) => Self::Store(StoreFailure::Home(error)),
         }
     }
 }
@@ -1135,7 +1169,7 @@ pub fn old_home<D: Driver>(cx: &Cx, home: &Home, root: &Dir<ReadWrite>, checkout
     if !items.is_empty() {
         let noun = if items.len() == 1 { "folder" } else { "folders" };
         let frame = cx.frame();
-        let headline = bstd::mem::format_in!(frame, "{} old store {noun} unused by this blaze", items.len());
+        let headline = blaze_own::text::format(frame, core::format_args!("{} old store {noun} unused by this blaze", items.len()));
         let rows: std::vec::Vec<(&str, &str), Global> = items.iter().map(|p| (p.as_str(), "unused")).collect();
         let rendered = blaze_report::ui::Theme::PLAIN.notice_group(
             "note",
@@ -1195,7 +1229,7 @@ impl Sharing for ToolchainCrates {
         let opened = match parts {
             [bytes] => blaze_drive::record::open(bytes),
             [head, payload] => blaze_drive::record::open_parts(head, payload),
-            _ => return false,
+            [] | [_, _, _, ..] => return false,
         };
         match opened {
             // A cell read names its record as a whole read does, so both must be public.
@@ -2301,7 +2335,7 @@ impl NamedOrigin {
             let net = net.ok_or_else(|| CliError::Usage("--origin http(s)://: this host offers no network"))?;
             let [public, toolchain, target] = set.dir();
             // Each part a checked set name (`[0-9a-z._-]`): nothing joined here leaves the base.
-            let joined = bstd::mem::format_in!(cx.frame(), "{}/{}/{}/{}", origin.trim_end_matches('/'), public, toolchain, target);
+            let joined = blaze_own::text::format(cx.frame(), core::format_args!("{}/{}/{}/{}", origin.trim_end_matches('/'), public, toolchain, target));
             OriginAt::Http(HttpAt::of(joined.as_str(), net, heap)?)
         } else {
             let mut dir = fs.open_dir(cx, &Path::new(origin)?)?;
@@ -2831,7 +2865,12 @@ mod reach_tests;
 
 #[cfg(test)]
 mod after_answer_commit_tests {
-    use super::*;
+    use super::{
+        AnswerDisposition, AtomicU64, CertificateRenewals, CliError, CommandStore, ContentId,
+        CxPar, Duration, Facts, Home, HomeRoot, Key, NamedOrigin, Path, PlainPlace, Settings,
+        Store, StoreFailure, after_answer_printed, boot_fact, commit_answer, default_local_durability,
+        plain_place, published, published_e2e_tests, roots,
+    };
     use bstd::io::{Io, Limits, SimWorld};
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
@@ -3213,9 +3252,9 @@ mod after_answer_commit_tests {
 
         // Store lives directly at `<BLAZE_HOME>/<STORE_DIR>` (NOT `<BLAZE_HOME>/.blaze/...`),
         // and `$HOME/.blaze` was never created.
-        let direct_head = bstd::mem::format_in!(cx.frame(), "isolated/custom-blaze/{}/head", plain_place::STORE_DIR);
-        let nested_head = bstd::mem::format_in!(cx.frame(), "isolated/custom-blaze/.blaze/{}/head", plain_place::STORE_DIR);
-        let fallback_head = bstd::mem::format_in!(cx.frame(), "user-home/.blaze/{}/head", plain_place::STORE_DIR);
+        let direct_head = blaze_own::text::format(cx.frame(), core::format_args!("isolated/custom-blaze/{}/head", plain_place::STORE_DIR));
+        let nested_head = blaze_own::text::format(cx.frame(), core::format_args!("isolated/custom-blaze/.blaze/{}/head", plain_place::STORE_DIR));
+        let fallback_head = blaze_own::text::format(cx.frame(), core::format_args!("user-home/.blaze/{}/head", plain_place::STORE_DIR));
         assert!(
             fs.root().stat(&cx, &Path::new(direct_head.as_str()).expect("direct path")).expect("stat").is_some(),
             "store head must be written directly under BLAZE_HOME ({})", direct_head.as_str()
@@ -3243,7 +3282,7 @@ mod after_answer_commit_tests {
             )
             .expect("put top");
         after_answer_printed(&cx, top_lent, &top_home, false, &clock, &err).expect("commit top");
-        let top_head = bstd::mem::format_in!(cx.frame(), "top-blaze/{}/head", plain_place::STORE_DIR);
+        let top_head = blaze_own::text::format(cx.frame(), core::format_args!("top-blaze/{}/head", plain_place::STORE_DIR));
         assert!(
             fs.root().stat(&cx, &Path::new(top_head.as_str()).expect("top path")).expect("stat").is_some(),
             "top-level BLAZE_HOME store head must exist at {}", top_head.as_str()

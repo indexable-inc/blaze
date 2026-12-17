@@ -7,7 +7,7 @@
 //! main.rs's tests, over engine_check_tests.rs's helpers.
 
 use super::engine_check_tests::{failed_dep, said};
-use super::*;
+use super::{Io, Limits, SimWorld};
 
 /// A REFUSED PROC MACRO HAS NO IMPL TABLES TASK: `p` (a member proc macro the test shelf cannot
 /// build) fails its names, once, by name; no heads line says its check scope was not read or

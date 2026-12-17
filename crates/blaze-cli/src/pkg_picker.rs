@@ -161,7 +161,7 @@ where
         }
     }
 
-    let prompt = bstd::mem::format_in!(frame, "Choose [1-{count} / Enter=1 / q]: ");
+    let prompt = blaze_own::text::format(frame, core::format_args!("Choose [1-{count} / Enter=1 / q]: "));
     err.write_all(cx, prompt.as_bytes())?;
 
     let raw_choice = read_line(alloc)?;

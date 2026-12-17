@@ -1049,12 +1049,14 @@ impl Tail {
     /// stand is not read.
     pub(crate) fn lines_line<'f>(&self, frame: &'f Frame) -> bstd::mem::String<&'f Frame> {
         let Self { placing, replayed, .. } = *self;
-        bstd::mem::format_in!(
+        blaze_own::text::format(
             frame,
-            "lines: files rendered {} (drawn {}), replayed {replayed}, lexed {} (floor: R = the files whose text or findings moved; L <= R) (engine_lines.rs `Tail`)",
-            placing.placed,
-            placing.drawn,
-            placing.lexed,
+            core::format_args!(
+                "lines: files rendered {} (drawn {}), replayed {replayed}, lexed {} (floor: R = the files whose text or findings moved; L <= R) (engine_lines.rs `Tail`)",
+                placing.placed,
+                placing.drawn,
+                placing.lexed,
+            ),
         )
     }
 
@@ -1066,16 +1068,18 @@ impl Tail {
         // The ratio in hundredths: no float in a record's words.
         use bstd::int::Int as _;
         let ratio = held.peak.widen_to::<u128>().saturating_mul(100).checked_div(floor.widen_to::<u128>()).unwrap_or(0);
-        let mut line = bstd::mem::format_in!(
+        let mut line = blaze_own::text::format(
             frame,
-            "tail: peak {} bytes (floor {floor}; ratio {}.{:02}): one file's work {} (its text {}), one line {}; listing {} bytes for {findings} finding(s) (engine_lines.rs `Tail`)",
-            held.peak,
-            ratio / 100,
-            ratio % 100,
-            held.file,
-            held.text,
-            held.line,
-            self.listing,
+            core::format_args!(
+                "tail: peak {} bytes (floor {floor}; ratio {}.{:02}): one file's work {} (its text {}), one line {}; listing {} bytes for {findings} finding(s) (engine_lines.rs `Tail`)",
+                held.peak,
+                ratio / 100,
+                ratio % 100,
+                held.file,
+                held.text,
+                held.line,
+                self.listing,
+            ),
         );
         // The files' line on its own line, under the tail's ([`Tail::lines_line`]).
         line.push_str("\n");
@@ -1474,7 +1478,7 @@ fn print_with<'f, 'b, O: print::RenderOutput, F: Files<'f, O>, VF: ViewFold>(
         }
         let Some(wanted_one) = wanted.get_mut(print_at) else { continue };
         let message = core::str::from_utf8(wanted_one.words).map_err(|_| CliError::Text { what: "a finding's message is not UTF-8" })?;
-        let mut words = blaze_own::format_in!(frame, "{message}");
+        let mut words = blaze_own::text::format(frame, core::format_args!("{message}"));
         view_words(&view, &held, &mut words);
         wanted_one.words = work::held_str(words.as_str(), frame).as_bytes();
     }
@@ -1560,7 +1564,7 @@ fn by_place(run: &mut [crate::fix::Listed<'_>]) {
 
 /// A noted finding's words, as `--each` says it, in the frame.
 fn said<'f>(finding: &blaze_report::finding::Finding<'_>, frame: &'f Frame) -> Result<&'f str, CliError> {
-    let mut words = bstd::mem::format_in!(frame, "");
+    let mut words = blaze_own::text::format(frame, core::format_args!(""));
     finding.words(&mut words).map_err(|_| CliError::Text { what: "a noted finding's words could not be said (engine_lines.rs `said`)" })?;
     Ok(work::held_str(words.as_str(), frame))
 }
@@ -1595,7 +1599,7 @@ impl fmt::Display for Refusal<'_> {
 fn grouped_lines<'f>(cx: &Cx, grouped: &mut Vec<blaze_report::finding::Finding<'f>, &'f Frame>, shown: &mut print::Shown<'f>, frame: &'f Frame, out: &impl print::RenderOutput) -> Result<(), CliError> {
     blaze_report::query::sort(&mut grouped[..]);
     for group in blaze_report::query::groups(&grouped[..]) {
-        let mut words = bstd::mem::format_in!(frame, "");
+        let mut words = blaze_own::text::format(frame, core::format_args!(""));
         group.line(&mut words).map_err(|_| CliError::Text { what: "a not-checked line's words (engine_lines.rs `grouped_lines`)" })?;
         print::note(cx, words.as_str(), shown, frame, out)?;
     }
@@ -1647,8 +1651,8 @@ fn waited_groups_lines<'f>(
             h.finish()
         }, || {
             let mut words = match reason {
-                Some(reason) => bstd::mem::format_in!(one, "{} task(s) not run: each waits on a task that failed: {reason}", group.tasks),
-                None => bstd::mem::format_in!(one, "{} task(s) not run: each waits on `{}`, which failed (its failure is not among these lines)", group.tasks, group.cause),
+                Some(reason) => blaze_own::text::format(one, core::format_args!("{} task(s) not run: each waits on a task that failed: {reason}", group.tasks)),
+                None => blaze_own::text::format(one, core::format_args!("{} task(s) not run: each waits on `{}`, which failed (its failure is not among these lines)", group.tasks, group.cause)),
             };
             if !group.crates.is_empty() {
                 words.push_str("; ");
@@ -1720,7 +1724,7 @@ impl<'f> Sources<'f> {
             candidates.insert(path);
             if let Some(stem) = crate::sweep::module_slot_stem(path) {
                 candidates.insert(stem);
-                let slot = bstd::mem::format_in!(self.frame, "{stem}.rs");
+                let slot = blaze_own::text::format(self.frame, core::format_args!("{stem}.rs"));
                 candidates.insert(work::held_str(slot.as_str(), self.frame));
             }
         }
@@ -2628,7 +2632,7 @@ impl<'m, 'f> ViewSlot<'m, 'f> {
             blaze_report::frame::plain::View::Agent => "agent",
             blaze_report::frame::plain::View::Json => "json",
         };
-        let name = bstd::mem::format_in!(frame, "{answer}.render.{view}");
+        let name = blaze_own::text::format(frame, core::format_args!("{answer}.render.{view}"));
         let root = if !fresh && shown.ready_to_replay() { local.root(name.as_str())? } else { None };
         let previous = if let Some(keys) = root {
             let bytes = <[u8; 32]>::try_from(keys.bytes).map_err(|_| CliError::Text { what: "a rendered answer root must name exactly one record" })?;
@@ -2915,7 +2919,11 @@ mod lines_replay_tests;
 /// stdout bytes, the same counts, the same stored record.
 #[cfg(test)]
 mod section_tests {
-    use super::*;
+    use super::{
+        Class, ContentId, Frame, Key, Kind, LINES_MAGIC, LINES_MAX_DECODED_BYTES, Lines, Name,
+        RenderWrite, Rendered, Rendering, Sources, Tally, ViewSlot, decode, decode_in_frame,
+        print, texts_of, with_a_key_blind_to_text,
+    };
     use blaze_report::frame::Caps;
     use blaze_report::frame::plain::View;
     use bstd::fs::{Content, Durable};
@@ -3409,7 +3417,7 @@ mod section_tests {
             "expected RecordCodecError::Zstd, got {:?}",
             zstd_err.codec
         );
-        let zstd_msg = bstd::mem::format_in!(&frame, "{zstd_err}");
+        let zstd_msg = blaze_own::text::format(&frame, core::format_args!("{zstd_err}"));
         assert!(
             zstd_msg.as_str().contains("BZR1 record zstd codec failed"),
             "LinesError Display must include concrete zstd error: {zstd_msg}"
@@ -3423,7 +3431,7 @@ mod section_tests {
             ver_err.codec,
             Some(RecordCodecError::UnsupportedVersion { found: VERSION + 1, wanted: VERSION })
         );
-        let ver_msg = bstd::mem::format_in!(&frame, "{ver_err}");
+        let ver_msg = blaze_own::text::format(&frame, core::format_args!("{ver_err}"));
         assert!(
             ver_msg.as_str().contains("version 2 is unsupported"),
             "LinesError Display must name unsupported version: {ver_msg}"
@@ -3444,9 +3452,9 @@ mod section_tests {
                 limit: LINES_MAX_DECODED_BYTES,
             })
         );
-        let cap_msg = bstd::mem::format_in!(&frame, "{cap_err}");
-        let want_decl = bstd::mem::format_in!(&frame, "declares {}", LINES_MAX_DECODED_BYTES + 1);
-        let want_limit = bstd::mem::format_in!(&frame, "past limit {LINES_MAX_DECODED_BYTES}");
+        let cap_msg = blaze_own::text::format(&frame, core::format_args!("{cap_err}"));
+        let want_decl = blaze_own::text::format(&frame, core::format_args!("declares {}", LINES_MAX_DECODED_BYTES + 1));
+        let want_limit = blaze_own::text::format(&frame, core::format_args!("past limit {LINES_MAX_DECODED_BYTES}"));
         assert!(
             cap_msg.as_str().contains(want_decl.as_str())
                 && cap_msg.as_str().contains(want_limit.as_str()),

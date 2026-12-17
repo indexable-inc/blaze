@@ -789,7 +789,10 @@ impl<'a> blaze_engine::shell::Pool<'a> for Workers<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ContentId, Done, Kind, KindError, LintsStage, Name, Planned, Ran, Refusal, SVec, Sink,
+        Stage, Stages, Stands, Workers, drive_edit,
+    };
 
     #[test]
     fn empty_answer_publishes_discovered_units_on_ready() {

@@ -16,7 +16,10 @@
 //! `base` made to return `u16` is one E0308 in every body whose tail is `base()`.
 
 use bstd::int::Int as _;
-use super::*;
+use super::{
+    BUDGET, Content, Durable, Io, Limits, MANIFEST, Path, Phases, SHELF_CFG, SimWorld, TASK_FRAME, engine_check,
+    graph, stdout, toolchain, write,
+};
 use super::engine_check_tests::{engine_opts, opts, profile};
 
 /// The member's bodies, `std`'s types, and how many of them each body calls.
@@ -71,7 +74,7 @@ fn wide_shelf(io: &Io, alloc: blaze_own::Alloc<'_>) -> blaze_toolchain::Toolchai
     let (id, files) = blaze_world::fixture::shelf(graph::TRIPLE, std_text.as_str(), SHELF_CFG, alloc);
     for (name, bytes) in files {
         let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
-        let path = bstd::mem::format_in!(alloc, "h/{}/{name}", toolchain::SHELF);
+        let path = blaze_own::text::format(alloc, core::format_args!("h/{}/{name}", toolchain::SHELF));
         let path = Path::new(path.as_str()).expect("a path");
         io.need_fs().expect("files").root().publish(&cx, &path, Content::bytes(&bytes), Durable::No).expect("write");
     }

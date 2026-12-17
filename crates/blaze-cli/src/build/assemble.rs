@@ -27,10 +27,10 @@ use crate::code_store::HomeCodeStore;
 use crate::phases::Phases;
 use crate::{CliError, run_names};
 
-use super::error::*;
+use super::error::{ExportCliError, box_err, export_err_string, owned_fmt, owned_str};
 use super::lto::steal_next_batch;
 use super::report_build_activity;
-use super::walk_cache::*;
+use super::walk_cache::RowOutcome;
 
 pub(super) fn crate_name_of_item<'a>(list: &'a blaze_world::crate_list::CrateList<'_>, item: ItemKey) -> &'a str {
     let b = item.0.to_be_bytes();

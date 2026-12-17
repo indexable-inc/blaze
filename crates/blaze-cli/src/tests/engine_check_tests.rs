@@ -5,7 +5,11 @@
 //! printed; the old machine is gone, so each test's oracle is now the finding's own code, place
 //! and status, and the engine entering each planned task once.
 
-use super::*;
+use super::{
+    BUDGET, Checkout, CliError, Content, Durable, Io, Limits, MANIFEST, Path, Phases, SimWorld, Status,
+    TASK_FRAME, View, WS, engine_check, engine_store, fetch, home, install_shelf, journal_sweep, lang_shelf,
+    lints, print, shelf, stdout, try_encode_fixture, write, write_in,
+};
 
 /// A crate root, two modules (one nested), and a stray `}` in `src/a/b.rs`: a file-level
 /// syntax error in a file the walk reaches two `mod`s down.
@@ -2614,8 +2618,14 @@ fn a_hole_in_the_stored_answer_is_an_error_and_a_group_gone_whole_is_no_answer()
     let mut rng = io.need_rng().expect("rng");
     let heap = blaze_own::testing::heap();
     let answer_root = crate::engine_answer::root_name("ws", frame);
-    let reach_root = bstd::mem::format_in!(frame, "{}.{}", answer_root.as_str(), crate::engine_answer::REACH_ROOT);
-    let answer_index_root = bstd::mem::format_in!(frame, "{}.{}", answer_root.as_str(), crate::engine_answer::ANSWER_ROOT);
+    let reach_root = blaze_own::text::format(
+        frame,
+        core::format_args!("{}.{}", answer_root.as_str(), crate::engine_answer::REACH_ROOT),
+    );
+    let answer_index_root = blaze_own::text::format(
+        frame,
+        core::format_args!("{}.{}", answer_root.as_str(), crate::engine_answer::ANSWER_ROOT),
+    );
     let store_home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     {
         let facts = crate::store::Facts { boot: Some(1), nonce: 37 };
@@ -2682,7 +2692,7 @@ fn a_hole_in_the_stored_answer_is_an_error_and_a_group_gone_whole_is_no_answer()
     {
         let facts = crate::store::Facts { boot: Some(1), nonce: 39 };
         let lent = store_home.open_store(&Settings::default(), facts, heap.alloc()).expect("reopen for clean");
-        let prefix = bstd::mem::format_in!(frame, "{}.", answer_root.as_str());
+        let prefix = blaze_own::text::format(frame, core::format_args!("{}.", answer_root.as_str()));
         for (name, _) in lent.roots() {
             if name.as_str() == answer_root.as_str() || name.starts_with(prefix.as_str()) {
                 lent.unroot(name.as_str());
@@ -3593,8 +3603,14 @@ fn corrupt_answer(
     let heap = blaze_own::testing::heap();
     let alloc = heap.shared();
     let answer_root = crate::engine_answer::scoped_root_name("ws", scope, frame);
-    let reach_root = bstd::mem::format_in!(frame, "{}.{}", answer_root.as_str(), crate::engine_answer::REACH_ROOT);
-    let answer_index_root = bstd::mem::format_in!(frame, "{}.{}", answer_root.as_str(), crate::engine_answer::ANSWER_ROOT);
+    let reach_root = blaze_own::text::format(
+        frame,
+        core::format_args!("{}.{}", answer_root.as_str(), crate::engine_answer::REACH_ROOT),
+    );
+    let answer_index_root = blaze_own::text::format(
+        frame,
+        core::format_args!("{}.{}", answer_root.as_str(), crate::engine_answer::ANSWER_ROOT),
+    );
     let store_home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
     {
         let facts = crate::store::Facts { boot: Some(1), nonce: 97 };

@@ -6,7 +6,7 @@
 //! while `in.txt` holds `one` (`ByBytes`). Its record is made by the one maker of a script's
 //! record (scripts.rs `outputs_record`). `pkg`'s `f` exists under that cfg; `app`'s `g` calls it.
 
-use super::*;
+use super::{Cx, Io, Limits, SimWorld, engine_check, stdout, write};
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -278,7 +278,11 @@ fn the_real_reads_decide_in_every_cargo_case() {
 }
 
 mod parallel {
-    use super::*;
+    use super::super::{BUDGET, CliError, Frame, Path, Phases, TASK_FRAME, View, print};
+    use super::{
+        AtomicU32, Cx, Double, Io, Limits, NoStamps, Ordering, Plant, Prints, ReadKind,
+        ReadsPlant, SimWorld, engine_check, engine_from, reads, stdout, write,
+    };
     use blaze_build_script::env::{DepMetadata, Given, PackageFacts, env};
     use blaze_core::lock::Lock;
     use blaze_drive::{Kind, Name};
@@ -916,7 +920,7 @@ mod parallel {
 /// ([`CoveragePlant::Dropped`]): the next command has no previous answer, says so
 /// (`NoPrevious`), and the oracle refuses it.
 mod status_after {
-    use super::*;
+    use super::{AtomicU32, Cx, Io, Limits, Ordering, SimWorld, engine_from, reads, stdout, write};
 
     use core::sync::atomic::AtomicU8;
 
@@ -1086,7 +1090,8 @@ mod status_after {
 /// emit two conflicting `Made` records into `blaze-engine` (`EngineError::TwoValues`).
 /// Conversely, two scripts observing the same digest for that newly-made `Given` cell succeed.
 mod same_wave_given_conflict {
-    use super::*;
+    use super::super::{BUDGET, Path, Phases, TASK_FRAME, View, print};
+    use super::{AtomicU32, Cx, Io, Limits, Ordering, SimWorld, engine_check, reads, write};
 
     struct SharedCellRunner {
         call: AtomicU32,

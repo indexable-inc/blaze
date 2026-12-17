@@ -3,6 +3,7 @@
 //! Subsystem rows combine reflected implementations, configuration and stage sources.
 //! Only builds without any stage metadata use image-bound driver keys.
 
+pub(crate) use blaze_cli_core::list_name::semantic_producer;
 use blaze_ids::Hasher;
 use blaze_ids::producer::{MissingSubsystem, Producers, Row, SubsystemCodeIds};
 use blaze_ladder::{front2, run::make_one};
@@ -61,19 +62,6 @@ fn mix_build_cfg(domain: &'static str, build_id: &[u8], cfg_digest: &[u8; 32]) -
         hasher.part(sha.as_bytes());
     }
     Some(hasher.finish().0)
-}
-
-/// The CodeBuilder identity with the same target, ABI, edition, toolchain and
-/// settings as an emitted record. Fix the per-instance fields as in LtoProducerId
-/// so new builder inputs automatically partition launch descriptors too.
-pub(crate) fn semantic_producer(builder: &blaze_ladder::code_records::Builder) -> blaze_ids::ContentId {
-    use blaze_ladder::code_records::{KeyParts, code_key};
-    let fixed = KeyParts {
-        symbol: blaze_code::record::Symbol([0; 32]),
-        body: blaze_ids::ContentId([0; 32]),
-        ground: blaze_ids::ContentId([0; 32]),
-    };
-    code_key(&fixed, builder).0
 }
 
 /// Identity of the running image from the mapped header via [`bstd::host::build_id_self`].
@@ -461,8 +449,8 @@ mod tests {
     };
 
     fn table_from_code_ids(build_id: &[u8], ids: &SubsystemCodeIds) -> Producers {
-        let (build, cfg) = producer_seeds(build_id, ComptimePatch::On).expect("producer inputs");
-        Producers::of_subsystems(&build, &cfg, ids).unwrap()
+        let (build, cfg) = producer_seeds(build_id, ComptimePatch::On).unwrap_or_else(|why| panic!("producer inputs: {why}"));
+        Producers::of_subsystems(&build, &cfg, ids).unwrap_or_else(|why| panic!("producer fixture: {why:?}"))
     }
 
     fn complete_ids() -> SubsystemCodeIds {
@@ -523,10 +511,10 @@ mod tests {
     fn disabling_reflect_patches_isolates_every_row_with_complete_ids() {
         let ids = complete_ids();
         let on = table_from_code_ids(b"build-a", &ids);
-        let (build, cfg) = producer_seeds(b"build-a", ComptimePatch::Off).expect("producer inputs");
-        let off = Producers::of_subsystems(&build, &cfg, &ids).unwrap();
-        let (other_build, other_cfg) = producer_seeds(b"build-b", ComptimePatch::Off).expect("producer inputs");
-        let other = Producers::of_subsystems(&other_build, &other_cfg, &ids).unwrap();
+        let (build, cfg) = producer_seeds(b"build-a", ComptimePatch::Off).unwrap_or_else(|why| panic!("producer inputs: {why}"));
+        let off = Producers::of_subsystems(&build, &cfg, &ids).unwrap_or_else(|why| panic!("producer fixture: {why:?}"));
+        let (other_build, other_cfg) = producer_seeds(b"build-b", ComptimePatch::Off).unwrap_or_else(|why| panic!("producer inputs: {why}"));
+        let other = Producers::of_subsystems(&other_build, &other_cfg, &ids).unwrap_or_else(|why| panic!("producer fixture: {why:?}"));
         for row in Row::ALL {
             assert_ne!(on.row(row), off.row(row), "patch mode must move {row:?}");
             assert_eq!(off.row(row) != other.row(row), row == Row::Whole, "unpatched {row:?}");
@@ -538,7 +526,7 @@ mod tests {
         let ids = complete_ids();
         let partial = ids.with(Row::BodyChecker, [0; 32]);
         for mode in [ComptimePatch::On, ComptimePatch::Off] {
-            let (build, cfg) = producer_seeds(b"build", mode).expect("producer inputs");
+            let (build, cfg) = producer_seeds(b"build", mode).unwrap_or_else(|why| panic!("producer inputs: {why}"));
             assert_eq!(
                 Producers::of_subsystems(&build, &cfg, &partial),
                 Err(MissingSubsystem(Row::BodyChecker))
@@ -560,7 +548,7 @@ mod tests {
         let data: std::collections::BTreeMap<_, _> = super::build_id_graph::SPECS.iter()
             .map(|spec| (spec.env_var, std::format!("{}", blaze_hex::Hex(&get(spec)))))
             .collect();
-        StageManifest::read(Some("1"), |name| data.get(name).map(String::as_str)).unwrap().unwrap()
+        StageManifest::read(Some("1"), |name| data.get(name).map(String::as_str)).unwrap_or_else(|why| panic!("stage manifest: {why:?}")).unwrap_or_else(|| panic!("missing stage manifest"))
     }
 
     #[test]
@@ -571,7 +559,7 @@ mod tests {
             assert_eq!(StageManifest::read(Some(schema), |_| Some(valid.as_str())),
                        Err(ManifestError::UnsupportedSchema(schema)));
         }
-        let complete = StageManifest::read(Some("1"), |_| Some(valid.as_str())).unwrap().unwrap();
+        let complete = StageManifest::read(Some("1"), |_| Some(valid.as_str())).unwrap_or_else(|why| panic!("stage manifest: {why:?}")).unwrap_or_else(|| panic!("missing stage manifest"));
         assert_eq!(complete.schema, super::STAGE_SCHEMA_VERSION);
         assert_eq!(complete.body_checker, [0xaf; 32]);
         for spec in super::build_id_graph::SPECS {
@@ -602,18 +590,18 @@ mod tests {
         let full = manifest_from(|_| [1; 32]);
         for mode in [ComptimePatch::On, ComptimePatch::Off] {
             for stages in [None, Some(&full)] {
-                let a = table_with_stages(b"build-a", mode, stages).expect("producer inputs");
-                let b = table_with_stages(b"build-b", mode, stages).expect("producer inputs");
+                let a = table_with_stages(b"build-a", mode, stages).unwrap_or_else(|why| panic!("producer inputs: {why}"));
+                let b = table_with_stages(b"build-b", mode, stages).unwrap_or_else(|why| panic!("producer inputs: {why}"));
                 for row in Row::ALL {
                     let bound = row == Row::Whole || (stages.is_none() && row != Row::Lowering);
                     assert_eq!(a.row(row) != b.row(row), bound, "{row:?}");
                     assert_ne!(a.row(row).0, [0; 32]);
                 }
             }
-            let a = table_with_stages(b"build-a", mode, Some(&full)).expect("producer inputs");
+            let a = table_with_stages(b"build-a", mode, Some(&full)).unwrap_or_else(|why| panic!("producer inputs: {why}"));
             for changed in Row::SUBSYSTEMS {
                 let edited = manifest_from(|spec| if spec.name == changed.name() { [2; 32] } else { [1; 32] });
-                let b = table_with_stages(b"build-a", mode, Some(&edited)).expect("producer inputs");
+                let b = table_with_stages(b"build-a", mode, Some(&edited)).unwrap_or_else(|why| panic!("producer inputs: {why}"));
                 for row in Row::ALL {
                     assert_eq!(a.row(row) != b.row(row), row.depends_on(changed), "{changed:?} -> {row:?}");
                 }
@@ -624,27 +612,27 @@ mod tests {
     #[test]
     fn stage_manifest_matches_workspace_and_bootstrap_specs() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let graph = std::fs::read_to_string(root.join("crates/blaze-bootstrap/src/graph.rs")).unwrap();
+        let graph = std::fs::read_to_string(root.join("crates/blaze-bootstrap/src/graph.rs")).unwrap_or_else(|why| panic!("producer fixture: {why:?}"));
         let cli = include_str!("build_id_graph.rs");
-        let start = cli.find("const SCRIPT_FILES:").unwrap();
-        let specs = &cli[start..cli.find("pub struct WorkspaceGraph").unwrap()];
-        let end = specs.rfind("];").unwrap() + 2;
+        let start = cli.find("const SCRIPT_FILES:").unwrap_or_else(|| panic!("missing stage specification"));
+        let specs = &cli[start..cli.find("pub struct WorkspaceGraph").unwrap_or_else(|| panic!("missing stage specification"))];
+        let end = specs.rfind("];").unwrap_or_else(|| panic!("missing stage specification")) + 2;
         assert!(graph.contains(&specs[..end]), "bootstrap stage specs drifted from the CLI");
 
-        let outputs = super::build_id_graph::compute_all_stage_digests(&root).unwrap();
+        let outputs = super::build_id_graph::compute_all_stage_digests(&root).unwrap_or_else(|why| panic!("producer fixture: {why:?}"));
         let live = manifest_from(|spec| {
-            outputs.digests.iter().find(|(s, _)| s.env_var == spec.env_var).unwrap().1
+            outputs.digests.iter().find(|(s, _)| s.env_var == spec.env_var).unwrap_or_else(|| panic!("missing stage specification")).1
         });
         for (spec, digest) in outputs.digests {
             let mapped = match spec.name {
                 "pack-file-items" => live.pack_file_items,
                 "lto-driver" => live.lto_driver,
                 "scripts-driver" => live.scripts_driver,
-                name => live.get(Row::named(name).unwrap()).expect("subsystem row"),
+                name => live.get(Row::named(name).unwrap_or_else(|| panic!("missing stage specification"))).unwrap_or_else(|why| panic!("subsystem row: {why:?}")),
             };
             assert_eq!(mapped, digest, "{}", spec.env_var);
         }
-        if let Some(compiled) = StageManifest::compiled().expect("producer inputs") {
+        if let Some(compiled) = StageManifest::compiled().unwrap_or_else(|why| panic!("producer inputs: {why}")) {
             assert_eq!(compiled, &live);
         }
     }
@@ -666,14 +654,14 @@ mod tests {
     #[test]
     fn workspace_stages_cover_exact_inputs() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let graph = WorkspaceGraph::load(&root).unwrap();
+        let graph = WorkspaceGraph::load(&root).unwrap_or_else(|why| panic!("producer fixture: {why:?}"));
         let mut inputs = workspace_inputs(&root, &graph);
         assert_eq!(SPECS.len(), Row::SUBSYSTEMS.len() + 3);
         for row in Row::SUBSYSTEMS {
             assert_eq!(SPECS.iter().filter(|s| s.name == row.name()).count(), 1);
         }
         for spec in SPECS {
-            let closure = graph.closure(spec).unwrap();
+            let closure = graph.closure(spec).unwrap_or_else(|why| panic!("producer fixture: {why:?}"));
             for &name in spec.root_crates {
                 assert!(graph.deps.contains_key(name) && closure.contains(name), "{name}");
             }
@@ -697,7 +685,7 @@ mod tests {
                 let via_std = matches!(spec.name, "units" | "file-items" | "lint" | "names" | "scripts" | "scripts-driver");
                 assert_eq!(closure.contains(name), via_std, "{}: {name}", spec.name);
             }
-            let digest = |data: &Inputs<'_>| digest_for_spec_with_crate_digests(spec, &closure, data).unwrap();
+            let digest = |data: &Inputs<'_>| digest_for_spec_with_crate_digests(spec, &closure, data).unwrap_or_else(|why| panic!("producer fixture: {why:?}"));
             let base = digest(&inputs);
             for name in graph.deps.keys().map(String::as_str) {
                 inputs.crates.insert(name, [2; 32]);
@@ -715,14 +703,14 @@ mod tests {
     #[test]
     fn program_driver_edits_preserve_body_checker_keys_but_demand_edits_move_them() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let graph = WorkspaceGraph::load(&root).unwrap();
+        let graph = WorkspaceGraph::load(&root).unwrap_or_else(|why| panic!("producer fixture: {why:?}"));
         let mut inputs = workspace_inputs(&root, &graph);
         let table_for = |inputs: &Inputs<'_>| {
             let stages = manifest_from(|spec| {
-                let closure = graph.closure(spec).unwrap();
-                digest_for_spec_with_crate_digests(spec, &closure, inputs).unwrap()
+                let closure = graph.closure(spec).unwrap_or_else(|why| panic!("producer fixture: {why:?}"));
+                digest_for_spec_with_crate_digests(spec, &closure, inputs).unwrap_or_else(|why| panic!("producer fixture: {why:?}"))
             });
-            table_with_stages(b"build", ComptimePatch::On, Some(&stages)).expect("producer inputs")
+            table_with_stages(b"build", ComptimePatch::On, Some(&stages)).unwrap_or_else(|why| panic!("producer inputs: {why}"))
         };
         let baseline = table_for(&inputs);
         // Ladder pulls in the emitter and type checking, so these edits begin at Heads.
@@ -755,32 +743,32 @@ mod tests {
 
     #[test]
     fn driver_sources_use_narrow_inputs_or_the_image() {
-        let t1 = table(b"build-a").expect("producer inputs");
-        assert_eq!(t1, table_with_reflect_patches(b"build-a", ComptimePatch::On).expect("producer inputs"));
-        let off = table_with_reflect_patches(b"build-a", ComptimePatch::Off).expect("producer inputs");
+        let t1 = table(b"build-a").unwrap_or_else(|why| panic!("producer inputs: {why}"));
+        assert_eq!(t1, table_with_reflect_patches(b"build-a", ComptimePatch::On).unwrap_or_else(|why| panic!("producer inputs: {why}")));
+        let off = table_with_reflect_patches(b"build-a", ComptimePatch::Off).unwrap_or_else(|why| panic!("producer inputs: {why}"));
         for row in Row::ALL {
             assert_ne!(t1.row(row), off.row(row), "{row:?}");
         }
         let domain = super::LTO_DRIVER_CFG_DOMAIN;
-        let expected = match StageManifest::compiled().expect("producer inputs") {
+        let expected = match StageManifest::compiled().unwrap_or_else(|why| panic!("producer inputs: {why}")) {
             Some(stages) => {
                 let mut hash = blaze_ids::Hasher::new(domain);
                 hash.part(&stages.lto_driver).part(&super::build_cfg_digest());
                 hash.finish().0
             }
-            None => super::derive_image_source(domain).expect("producer inputs"),
+            None => super::derive_image_source(domain).unwrap_or_else(|why| panic!("producer inputs: {why}")),
         };
-        assert_eq!(lto_driver_source().expect("producer inputs"), expected);
+        assert_eq!(lto_driver_source().unwrap_or_else(|why| panic!("producer inputs: {why}")), expected);
 
-        let pfi = pack_file_items_source().expect("producer inputs");
-        let lto = lto_driver_source().expect("producer inputs");
-        let scr = scripts_source().expect("producer inputs");
+        let pfi = pack_file_items_source().unwrap_or_else(|why| panic!("producer inputs: {why}"));
+        let lto = lto_driver_source().unwrap_or_else(|why| panic!("producer inputs: {why}"));
+        let scr = scripts_source().unwrap_or_else(|why| panic!("producer inputs: {why}"));
         assert_ne!(pfi, [0u8; 32], "pack_file_items_source must be non-zero");
         assert_ne!(lto, [0u8; 32], "lto_driver_source must be non-zero");
         assert_ne!(scr, [0u8; 32], "scripts_source must be non-zero");
-        assert_eq!(pfi, pack_file_items_source().expect("producer inputs"), "pack_file_items_source must be deterministic");
-        assert_eq!(lto, lto_driver_source().expect("producer inputs"), "lto_driver_source must be deterministic");
-        assert_eq!(scr, scripts_source().expect("producer inputs"), "scripts_source must be deterministic");
+        assert_eq!(pfi, pack_file_items_source().unwrap_or_else(|why| panic!("producer inputs: {why}")), "pack_file_items_source must be deterministic");
+        assert_eq!(lto, lto_driver_source().unwrap_or_else(|why| panic!("producer inputs: {why}")), "lto_driver_source must be deterministic");
+        assert_eq!(scr, scripts_source().unwrap_or_else(|why| panic!("producer inputs: {why}")), "scripts_source must be deterministic");
         assert_ne!(pfi, lto, "pack_file_items_source and lto_driver_source must be domain-separated");
         assert_ne!(pfi, scr, "pack_file_items_source and scripts_source must be domain-separated");
         assert_ne!(lto, scr, "lto_driver_source and scripts_source must be domain-separated");

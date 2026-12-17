@@ -11,7 +11,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 fn check() -> i32 {
     let mut x = 5u32;

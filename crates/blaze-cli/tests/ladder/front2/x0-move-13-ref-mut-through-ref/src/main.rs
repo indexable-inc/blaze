@@ -17,7 +17,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::{None, Option, Some};
 
 struct Pair {
     x: u32,

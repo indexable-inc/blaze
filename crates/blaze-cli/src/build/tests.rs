@@ -45,13 +45,34 @@ use crate::phases::Phases;
 use crate::store::plain_place::{Facts, after_answer, config, open, test_cx};
 use crate::{CliError, run_package};
 
-use super::*;
-use super::assemble::*;
-use super::jit::*;
-use super::link::*;
-use super::lto::*;
-use super::walk::*;
-use super::walk_cache::*;
+use super::{
+    BuildMode, ExportCliError, ExportPhaseTimes, TargetTriple, check_export_flags, check_for_start,
+    export_program, format_build_phases_line, format_link_phases_line, format_lto_phases_line,
+    select_build_mode,
+};
+use super::assemble::{
+    AssemblePayload, AssembleRowInput, AssembledRecord, code_touches_tls, datum_to_export,
+    datum_to_export_shared, emit_tls_specials_if_row_present, lpt_assemble_dispatch_order,
+    materialize_positionless, materialize_positionless_shared,
+};
+use super::jit::{JitRootBudget, JitRootsCommitted, plan_jit_build_pgo_warmup};
+use super::link::{
+    self, CliExportRunner, DeltaLinkReport, DeltaSkipNote, IncrementalPatchAttempt, OutputTarget,
+    SLOTS_SIDECAR_SUFFIX, link_export_program, parse_output_target, read_existing_output_file,
+    select_incremental_layout, try_incremental_patch_link, write_executable, write_export_outputs,
+    write_export_outputs_slices_send,
+};
+use super::lto::{
+    CliLtoRunner, collect_lto_worker_parts, is_positionless_opt_record, lto_batch_size,
+    persist_public_toolchain_opt_record, select_export_tier_policy, steal_next_batch,
+    steal_next_lpt_batch,
+};
+use super::walk::{EXPORT_PUT_FLUSH_BATCH, attribute_parallel_verify_ns, make_unbuilt_stub_record};
+use super::walk_cache::{
+    DeferredVerifyMaker, ExportPutFlusher, JIT_BUILD_SHAPE, LirKeyCtx, LirOnlyCodeStore,
+    WalkEdgeRecorder, build_program_shape, build_program_shape_for_target, export_lto_machine,
+    keep_export_roots, lir_stub_ptr_key, walk_edge_cache_ptr_key, walk_edge_cache_rec_key,
+};
 
 #[test]
 fn select_build_mode_defaults_to_jit_accepts_aot_experimental_and_refuses_conflicts() {
@@ -221,7 +242,7 @@ fn check_export_flags_accepts_compile_all_for_jit_and_rejects_with_aot_experimen
 
     let err = ExportCliError::UnbuiltStubs { count: 3 };
     let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
-    let rendered = bstd::mem::format_in!(&frame, "{err}");
+    let rendered = blaze_own::text::format(&frame, core::format_args!("{err}"));
     assert_eq!(rendered.as_str(), "blaze build: refused 3 unbuilt stub(s)");
 }
 
@@ -2621,7 +2642,7 @@ fn make_unbuilt_stub_record_resets_row_scratch_and_returns_decodable_shared_reco
         assert_eq!(view.position_slots(), 0);
         assert_eq!(view.code().len(), 14 * 4);
         let reason = crate::unbuilt_stub::reason(bytes.as_slice());
-        let expected = bstd::mem::format_in!(&row_scratch, "blaze build: called unbuilt function #{i}");
+        let expected = blaze_own::text::format(&row_scratch, core::format_args!("blaze build: called unbuilt function #{i}"));
         assert_eq!(reason, expected.as_str());
         if i == 0 {
             first_used = row_scratch.used();

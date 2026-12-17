@@ -257,7 +257,7 @@ pub(crate) fn run<'b>(
     let Wanted { script_unit, ran_as, package, version, features, files, deps, expected_probes } = wanted;
     let host = crate::graph::TRIPLE;
     let unread = |error: &dyn core::fmt::Display| {
-        let words = bstd::mem::format_in!(held, "the build script of {package} {version}: {error}");
+        let words = blaze_own::text::format(held, core::format_args!("the build script of {package} {version}: {error}"));
         Did::Hole(refused("the module store could not be read"), held_str(words.as_str(), held))
     };
     let producer_id = crate::producers::proc_macro_compiler_id(scripts_producer);
@@ -287,9 +287,11 @@ pub(crate) fn run<'b>(
                     return Ok(Did::Done(made));
                 }
                 Err(why) => {
-                    let words = bstd::mem::format_in!(
+                    let words = blaze_own::text::format(
                         held,
-                        "the build script of {package} {version}: native self-compilation failed: {why}"
+                        core::format_args!(
+                            "the build script of {package} {version}: native self-compilation failed: {why}"
+                        ),
                     );
                     if why.is_hole() {
                         return Ok(Did::Hole(
@@ -330,12 +332,14 @@ pub(crate) fn run<'b>(
             "a build-script binary could not be self-compiled (no on-disk checkout)",
             "native build-script self-compilation requires an on-disk checkout (no rustc fallback, rules 1 & 3)",
         );
-        let words = bstd::mem::format_in!(
+        let words = blaze_own::text::format(
             held,
-            "the build script of {package} {version}: no build-script module of {package} {version} with features [{}] in {}: asked for the identity lines {};{beside} {how}",
-            features.join(","),
-            store.join("build-script/modules").display(),
-            asked.iter().map(|line| std::format!("`{line}`")).collect::<std::vec::Vec<_>>().join(" "),
+            core::format_args!(
+                "the build script of {package} {version}: no build-script module of {package} {version} with features [{}] in {}: asked for the identity lines {};{beside} {how}",
+                features.join(","),
+                store.join("build-script/modules").display(),
+                asked.iter().map(|line| std::format!("`{line}`")).collect::<std::vec::Vec<_>>().join(" "),
+            ),
         );
         // Filed: the store's listing is in this part's source, so the failure stands until a
         // module comes or goes.
@@ -684,9 +688,11 @@ mod tests {
 
         // Seed a valid record ONLY under `$HOME/.blaze` first (decoy).
         std::fs::create_dir_all(&decoy_dir).expect("decoy dir");
-        let identity = bstd::mem::format_in!(
+        let identity = blaze_own::text::format(
             frame,
-            "{NATIVE_BOOTSTRAP_HEADER}\nname demo\nversion 0.1.0\nfeatures default\ntarget {host}\n{PRODUCED_ID_PREFIX}{prod_hex}\n{NATIVE_SELF_LINE}\n"
+            core::format_args!(
+                "{NATIVE_BOOTSTRAP_HEADER}\nname demo\nversion 0.1.0\nfeatures default\ntarget {host}\n{PRODUCED_ID_PREFIX}{prod_hex}\n{NATIVE_SELF_LINE}\n"
+            ),
         );
         std::fs::write(decoy_dir.join("identity"), identity.as_str()).expect("decoy identity");
         std::fs::write(decoy_dir.join("bin-sha256"), "decoy_from_user_home\n").expect("decoy sha");

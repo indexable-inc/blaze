@@ -5,7 +5,7 @@
 //! after it is not served as standing; and the write's order, cut at every point, never pins a
 //! root whose segments are not put. A child of main.rs's tests: its helpers are theirs.
 
-use super::*;
+use super::{BUDGET, Io, Limits, Path, Phases, SimWorld, TASK_FRAME, engine_check};
 
 use std::collections::BTreeMap as StdMap;
 

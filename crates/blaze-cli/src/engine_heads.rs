@@ -6985,7 +6985,16 @@ const SETTLE_AT: usize = 1 << 10;
 
 #[cfg(test)]
 mod heads_frame_caps_tests {
-    use super::*;
+    use super::{
+        Cell, CellId, CliError, ContentId, Frame, Global, HEADS_SCRATCH_KEEP, HEADS_SCRATCH_KEEP_MIN,
+        HEADS_SCRATCH_RESET_AT, HEADS_SCRATCH_RESET_MIN, HeadAbort, HeadFailed, HeadShardOutput,
+        HeadSplit, HeadWork, HeadsStage, IN_A_BODY_DOMAIN, ImplShelf, ItemIndex, Key, Kind, Listings,
+        ListingsPlant, Made, MemberOutline, MergeError, MergePlant, Name, NonZeroU32, Outlined,
+        OutlinedByPath, Phase, Planned, Records, SHARD_TARGET_ITEMS, SVec, Stage, SubjectFile, Task,
+        UnitsMade, Vec, Want, WorkspaceOutlines, Written, covering_entry_view, heads_scratch_caps,
+        holding_entry, holding_entry_view, in_split_order, listing_record, merge_head_shards,
+        plan_head_shards, ready_order, require_producers, take_prev_impl_delta,
+    };
 
     #[test]
     fn heads_scratch_caps_scale_inversely_for_128_cores_and_preserve_mac_caps() {

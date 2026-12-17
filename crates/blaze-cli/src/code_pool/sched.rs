@@ -1799,7 +1799,14 @@ mod tests {
     use blaze_run::{Nanos, ThreadId};
     use blaze_typeck::ItemKey;
 
-    use super::*;
+    use super::{
+        Affinity, Arc, Arena, AtomicBool, CachePadded, CachedLirChannels, CachedLirTierDriver,
+        CachedLirWork, Child, CompileRequest, Cx, Duration, JitConfig, JitWorkerId,
+        MAX_WORKERS, NonZeroUsize, Ordering, PoolClock, PoolRelay, Procs, RecvError, RelayError,
+        SharedLazyFrontHandle, SuiteSlot, TierAdmission, TierUpWorkerId, TieredJitDriver,
+        TieredJitError, Time, Vec, WALK_END_WAIT, WakePipe, WorkerSource, code_relay, pool_queue,
+        run_cached_lir_worker_loop,
+    };
 
     #[test]
     fn multi_suite_claims_fresh_slots_and_exits_each_incarnation_once() {

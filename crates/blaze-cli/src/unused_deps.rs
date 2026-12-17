@@ -1853,7 +1853,14 @@ pub(crate) fn line_deletion_fix<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CliError, ContentId, DeclaredDep, Frame, GuardedVec, Key, Kind, MemberDeps, Name,
+        SEMANTIC_DEPS_MAGIC, UnusedDepLevel, Vec, check_bdr4_part_semantic_deps,
+        check_body_facts_semantic_deps, decode_member_deps, encode_member_deps,
+        encode_semantic_deps, layout, line_deletion_fix, match_semantic_deps, member_deps_key,
+        owner_member, parse_crate_root_lint_level, parse_manifest_lint_level, semantic_deps_key,
+        semantic_deps_part_name,
+    };
 
     #[test]
     fn bsd1_semantic_deps_round_trip_and_rejects_corrupt_bytes() {

@@ -1,8 +1,8 @@
 //! journal_ask.rs's sans-IO parts: the differential between the helper's names and the
-//! replay's ([`differ`]), the checkout's key, and which stored helper place is asked from.
+//! replay's ([`super::differ`]), the checkout's key, and which stored helper place is asked from.
 //! The ask's wire and its session are blaze-watch helper.rs's, simulated there (sim/helper.rs).
 //!
-//! THE ORACLE for [`differ`], independent of its sort and search: a name of one side, not the
+//! THE ORACLE for [`super::differ`], independent of its sort and search: a name of one side, not the
 //! checkout itself and not blaze's own traffic, is that side's alone exactly when no such name
 //! of the other side is it or a folder above it (a quadratic scan with `since::covers`).
 //! Planted, caught: a name covered only by itself ([`DifferPlant::NamesOnly`]).
@@ -13,7 +13,10 @@ use std::vec::Vec as StdVec;
 
 use blaze_sim::{Broke, Config, Tape, check, control};
 
-use super::*;
+use super::{
+    Cursor, DifferPlant, Frame, HELPER_ARGS, Me, PAST_HOME, Place, SocketFits, Stored, Taken, Vec,
+    checkout_key, differ_planted, helper, paired_place, since,
+};
 
 const FSEVENTS_COOKIE: &blaze_paths::ConstPath = &blaze_paths::checkout::paths::FSEVENTS.join("cookie-1");
 const JOURNAL_SOCK: &blaze_paths::ConstPath = &blaze_paths::home::paths::JOURNAL.join("helper.sock");

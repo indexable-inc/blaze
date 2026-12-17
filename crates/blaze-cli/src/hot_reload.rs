@@ -1027,7 +1027,11 @@ fn read_source(path: &Path) -> Result<Option<std::string::String>, HotReloadErro
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, BTreeSet, CompiledCandidate, DiffOutcome, Down, Duration, FnSigHash, HotPatchUp,
+        HotReloadError, LiveReloadSession, LtHash, Path, PendingEdit, RecordId, ReloadBatch, Slot,
+        Txn, fs, inspect_source_functions,
+    };
     use blaze_launch::wire::run::HotPatchRefuse;
     use blaze_launch::wire::split;
     use blaze_own::testing::heap as test_heap;

@@ -15,7 +15,7 @@
 //! way). Every expectation here is per unit: `units` is the cold run's crates.
 
 use super::engine_check_tests::{engine_opts, opts};
-use super::*;
+use super::{Io, Limits, SimWorld, write};
 
 use crate::engine_heads::{HeadJobs, ListingCounts, ListingsPlant};
 

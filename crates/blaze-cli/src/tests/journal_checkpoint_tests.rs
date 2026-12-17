@@ -19,7 +19,12 @@
 //! not stand, then cut before its answer was stored.
 
 use bstd::int::Int as _;
-use super::*;
+use crate::store::Store as _;
+use super::{
+    Checkpoint, CommandStore, ContentId, Counts, Cursor, DUE_EVENTS, Due, Frame, HELPER_DUE_EVENTS,
+    Ignored, Key, Places, Plant, Status, Stored, Vec, after_certificate, choose, decode, due, encode,
+    name, read,
+};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 /// Files of the modelled checkout: each is one bit, an edit flips it.

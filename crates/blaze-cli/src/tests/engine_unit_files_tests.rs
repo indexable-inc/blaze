@@ -7,7 +7,10 @@
 //! its crate's records is at this entry" (inline `#[cfg(test)]` items), each with an empty name.
 //! A child of main.rs's tests: its helpers are theirs, and engine_check_tests.rs's.
 
-use super::*;
+use super::{
+    CliError, Io, Limits, MANIFEST, Path, Phases, SimWorld, View, engine_check, engine_store, home, lints, print,
+    stdout, work, write,
+};
 
 use blaze_drive::{Kind, Name};
 use blaze_engine::{CellId, Stage};

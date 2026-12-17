@@ -5,6 +5,7 @@
 //! and chain names of an outline's items, the closing note's failures ([`Failures`]) and the
 //! stages `check` runs ([`CHECK_STAGES`]).
 
+pub(crate) use blaze_cli_core::env::held_str;
 use blaze_drive::{Input, Kind, Locate, Name, Part, TaskFailure, Want, Why};
 use crate::store::Store;
 use blaze_ids::ContentId;
@@ -653,11 +654,6 @@ impl Sizes {
     pub const USUAL: Sizes = Sizes { scratch: TASK_FRAME, batch: TASK_FRAME, plant: Plant::None };
 }
 
-/// `text` copied into `frame`, held as long as it is.
-pub(crate) fn held_str<'f>(text: &str, frame: &'f Frame) -> &'f str {
-    frame.alloc_str(text)
-}
-
 /// A task that failed, with the file it is about or in (`None` for a manifest's or a crate's),
 /// as the closing note reads it from [`Failures`].
 #[derive(Clone, Copy, Debug)]
@@ -814,7 +810,10 @@ pub(crate) fn failed_notes(failed: &Failures<'_>, lines: &Frame, each: &mut dyn 
         let last_of_run = kind(i + 1) != kind(i);
         if same >= SAME_SHOWN {
             if last_of_run {
-                let words = bstd::mem::format_in!(lines, "and {} more task(s) failed the same way", same + 1 - SAME_SHOWN);
+                let words = blaze_own::text::format(
+                    lines,
+                    core::format_args!("and {} more task(s) failed the same way", same + 1 - SAME_SHOWN),
+                );
                 each(words.as_str())?;
             }
             continue;
@@ -1007,7 +1006,7 @@ impl FileEdition {
         let blaze = match byte {
             Self::BLAZE_2026_11 => edition::BlazeEdition::Blaze2026_11,
             Self::BLAZE_2027 => edition::BlazeEdition::Blaze2027,
-            _ => return Edition::from_byte(byte).map(|syntax| Self { syntax, blaze: None }),
+            other => return Edition::from_byte(other).map(|syntax| Self { syntax, blaze: None }),
         };
         Some(Self { syntax: crate::units::syntax_of(blaze.rust()), blaze: Some(blaze) })
     }
@@ -1718,7 +1717,7 @@ fn path_literal<'f>(literal: &str, frame: &'f Frame) -> Result<GuardedVec<'f, u8
                 Some('r') => '\r',
                 Some('t') => '\t',
                 Some('0') => '\0',
-                _ => return Err("a `#[path]` with a `\\x`, `\\u` or line-continuing escape, which blaze does not read yet"),
+                Some(_) | None => return Err("a `#[path]` with a `\\x`, `\\u` or line-continuing escape, which blaze does not read yet"),
             },
             c => c,
         };
@@ -1812,7 +1811,10 @@ mod tests {
     use bstd::mem::{TASK_FRAME, Tag};
     use bstd::test::BUDGET;
 
-    use super::*;
+    use super::{
+        ContentId, Edition, Failures, Frame, Global, Handed, ItemDetail, Job, Kind, Name, Path, Record,
+        SAME_SHOWN, Segment, TaskFailure, Unread, Why, failed_notes, module_file, outline_file,
+    };
 
     #[test]
     fn changed_binary_include_cannot_publish_under_the_swept_digest() {

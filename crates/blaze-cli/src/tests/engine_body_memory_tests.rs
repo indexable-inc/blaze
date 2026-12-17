@@ -9,9 +9,12 @@
 //! coercions"): a body's tail is coerced to its return type, and no coercion turns `u8` into
 //! `u16`: `fn f(x: u8) -> u16 { x }` is one E0308.
 
+use core::fmt::Write as _;
+
 use bstd::int::Int as _;
+
 use super::engine_check_tests::{engine_from, engine_opts, opts, profile, said};
-use super::*;
+use super::{CliError, Io, Limits, MANIFEST, SimWorld, Status, engine_check, stdout, work, write};
 
 /// Bodies in the fixture, and every how-many-th one holding one type error.
 const BODIES: usize = 300;
@@ -34,7 +37,6 @@ const HELD_MOST: u64 = 161;
 
 /// A lib of [`BODIES`] fns, every [`EVERY`]th one returning a `u8` as a `u16`.
 fn many_bodies(io: &Io) {
-    use core::fmt::Write as _;
     write(io, "Cargo.toml", MANIFEST);
     // The text in a frame of the test's own (no global heap in a line of this lane).
     let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("the fixture's frame");
@@ -906,7 +908,6 @@ const FAN_B: &str = "pub fn two() -> u8 {\n    a::one()\n}\n";
 const FAN_B_EDIT: &str = "pub fn two() -> u8 {\n    a::one() + 1\n}\n";
 
 fn fan(io: &Io, n: usize) {
-    use core::fmt::Write as _;
     let frame = bstd::mem::Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("the fixture's frame");
     let mut members = blaze_own::String::new_in(&frame);
     members.push_str("\"a\"");

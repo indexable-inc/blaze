@@ -2701,7 +2701,13 @@ mod tests {
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
 
-    use super::*;
+    use super::{
+        ABSENT, AT_MOD_RS, BOTH, BOTH_DOMAIN, Bytes, CapTexts, CliError, ContentId, DIRECT_PATH,
+        Dir, FILE_DOMAIN, Follow, FromMeta, FsKind, LEAVES_MAGIC, LeafKind, Leaves, MODULE, Meta,
+        Path, Plant, ReadWrite, Rows, SNAPSHOT_BYTES, Stamp, Stamps, TARGET_TAG, Unread, WireError,
+        idx, list_dir, listing_id, opened, probe_slot, read_c_probe_reply_with, read_checkout_file,
+        read_home_listing, read_listing, read_manifest, split_above, stat_checkout_entry, units_source,
+    };
 
     const TICK: u64 = 1_000;
 

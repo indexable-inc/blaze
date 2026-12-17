@@ -1,6 +1,6 @@
 //! The command's store on blaze-cas's plain store (D114 piece (b); drive.md,
 //! "The store under the command"): ONE store a user of each form, at `<home>/.blaze/`
-//! [`STORE_DIR`] ([`PlaceName::THIS`], D160), read and written by every checkout and worktree;
+//! [`STORE_DIR`] ([`blaze_cas::plain::PlaceName::THIS`], D160), read and written by every checkout and worktree;
 //! records read IN PLACE.
 //!
 //! Apart from immutable records lent directly by the request's world, bytes are owned by
@@ -24,8 +24,7 @@ use core::marker::PhantomData;
 use core::alloc::Allocator;
 
 use blaze_cas::Key as CasKey;
-use blaze_own::Alloc;
-use blaze_cas::plain::{Committed, Driven, Lent, LentCounts, LentError, Liveness, Par, PlaceName, PlainConfig, Probes, ROOT_LIFE_NS, Serial, Settings, Snapshot, SnapshotError, Visibility};
+use blaze_cas::plain::{Committed, Driven, Lent, LentCounts, LentError, Liveness, Par, PlainConfig, Probes, ROOT_LIFE_NS, Serial, Settings, Snapshot, SnapshotError, Visibility};
 use blaze_core::{Driver, FileName};
 use blaze_drive::Key;
 use blaze_keyed::kind::{Namespace, ReservedTag, Tag};
@@ -35,52 +34,12 @@ use bstd::cx::Cx;
 use crate::guarded::Scratch;
 use super::roots::{Answer, Rooted};
 
-/// The allocator the command's store lives in: the process's heap, as the handle `main` was
-/// handed (`heap.alloc()` of its `&'static blaze_own::Heap`, D120), passed down to [`open`].
-/// The `Lent`'s arena and every scratch list about the store are made in it.
-pub type StoreAlloc = Alloc<'static>;
+pub use blaze_cli_core::store_consts::StoreAlloc;
+pub(crate) use blaze_cli_core::store_consts::{COMMIT_BYTES, STORE_DIR, STORE_ROOT};
 
 /// Stores of other forms beside this blaze's: the note said once, and what cleanup removes.
 #[path = "forms.rs"]
 pub(crate) mod forms;
-
-/// The root of every store's folder under blaze's folder in the home (drive.md): it
-/// holds blaze's cache directory tag, the store of each form a blaze on this machine made
-/// ([`STORE_DIR`]), and, from format 4 and before, that store's files directly (the legacy
-/// layout, [`forms`]).
-pub(crate) const STORE_ROOT: &str = blaze_paths::home::names::STORE;
-
-/// THE PLACE OF THIS BLAZE'S STORE (D160): `v2/store/<forms>`, the forms every blaze must agree
-/// on to read it, named by blaze-cas alone ([`PlaceName::THIS`] from [`blaze_cas::plain::FORMS`]).
-/// Nothing else names the store's folder: every reader of it
-/// goes through this constant, and a bump of either form moves it, so a blaze of a new form
-/// makes its own folder beside the old, and none stops because another wrote a store.
-//
-// Keep the exact array length so no const slice split is needed on Stage 0.
-pub(crate) const STORE_DIR: &str = match core::str::from_utf8(&STORE_DIR_BYTES) {
-    Ok(it) => it,
-    Err(_) => "",
-};
-const _: () = assert!(STORE_DIR.len() == STORE_DIR_BYTES.len());
-
-const STORE_DIR_LEN: usize = STORE_ROOT.len() + 1 + PlaceName::THIS.as_str().len();
-const STORE_DIR_BYTES: [u8; STORE_DIR_LEN] = {
-    let (root, leaf) = (STORE_ROOT.as_bytes(), PlaceName::THIS.as_str().as_bytes());
-    assert!(STORE_DIR_LEN <= 64, "a store's place is short");
-    let mut bytes = [0u8; STORE_DIR_LEN];
-    let mut i = 0;
-    while i < root.len() {
-        bytes[i] = root[i];
-        i += 1;
-    }
-    bytes[i] = b'/';
-    let mut j = 0;
-    while j < leaf.len() {
-        bytes[i + 1 + j] = leaf[j];
-        j += 1;
-    }
-    bytes
-};
 
 // Every drive record is filed under [`ReservedTag::Drive`] in the plain store's index (the
 // drive record's own head says which drive kind it is), and an expansion record (blaze-scope
@@ -91,11 +50,6 @@ const STORE_DIR_BYTES: [u8; STORE_DIR_LEN] = {
 
 /// The store's effect tags on the lent driver (`PlainConfig::tags`).
 const STORE_TAGS: u64 = 1 << 50;
-
-/// Past this many uncommitted bytes in the arena, a put stages the previous payloads first.
-/// 32 MiB bounds the transient `Arena + lay_out` spike to ~64 MiB on large cold builds
-/// while incremental edits (a few KB to a few MB) still commit once after the answer.
-pub(crate) const COMMIT_BYTES: u64 = 32 << 20;
 
 /// Answer-save batches stage at this watermark.
 pub(crate) const ANSWER_BATCH_COMMIT_BYTES: u64 = 512 << 20;

@@ -3,7 +3,7 @@
 //! its helpers are theirs. Ported to the engine's check on 2026-11-19 (the old checker's
 //! `BodyCheck` made counts and file jobs became the engine's `Bodies` stage entries).
 
-use super::*;
+use super::{Io, Limits, SimWorld, check, stdout, write};
 
 /// A workspace of two members that do not depend on each other, `a` and `b`, one body each.
 /// Then `a` gains an item with no body (`pub struct Added`), which moves `a`'s names: `a`'s body

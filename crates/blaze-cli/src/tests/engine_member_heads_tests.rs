@@ -17,7 +17,7 @@
 
 use super::engine_check_tests::{engine_opts, entries, opts, three_crates};
 use super::engine_seeds_tests::seeds_line;
-use super::*;
+use super::{Io, Limits, MANIFEST, SimWorld, Status, engine_check, stdout, write};
 
 /// The ids a request listed, by the helpers' own form (engine_check_tests.rs `engine_opts`).
 type Ids = std::vec::Vec<(std::string::String, std::string::String)>;

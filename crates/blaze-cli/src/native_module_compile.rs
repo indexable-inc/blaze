@@ -3444,11 +3444,13 @@ fn select_build_script_unit(
         return Ok(script_id);
     }
     Err(SelfCompileError::Failed(
-        bstd::mem::format_in!(
+        blaze_own::text::format(
             frame,
-            "unit graph unit {} does not match BuildScript {package} {version} with features [{}]",
-            script_id.0,
-            want_sorted.join(",")
+            core::format_args!(
+                "unit graph unit {} does not match BuildScript {package} {version} with features [{}]",
+                script_id.0,
+                want_sorted.join(",")
+            ),
         )
         .as_str()
         .into(),
@@ -6379,7 +6381,7 @@ fn classify_entry_shard(
             let name = question.get(9..)?;
             cls.contextual |= match kind {
                 ReadKind::Repr | ReadKind::Discriminant | ReadKind::ValidRange
-                | ReadKind::Static | ReadKind::Abi | ReadKind::Nounwind | ReadKind::TrackCaller
+                | ReadKind::Static | ReadKind::Abi | ReadKind::Nounwind | ReadKind::FnMode | ReadKind::TrackCaller
                 | ReadKind::CVariadic | ReadKind::LegacyConstGenerics | ReadKind::CoroutineState
                 | ReadKind::CoroutineNiche => false,
                 ReadKind::ForeignFn | ReadKind::ForeignStatic | ReadKind::Resolve
@@ -8543,6 +8545,11 @@ mod tests {
         read_items: &[ItemKey],
         alloc: Alloc<'a>,
     ) -> Scratch<'a, u8> {
+        use blaze_ladder::code_records::reads::ReadKind;
+
+        let Some(kind_byte) = (u8::MIN..=u8::MAX).find(|&byte| ReadKind::of(byte) == Some(kind)) else {
+            panic!("missing wire byte for {kind:?}");
+        };
         with alloc = alloc {
             let mut out = Scratch::with_capacity(record_bytes.len() + 40);
             out.extend_from_slice(&ENTRY_MAGIC);
@@ -8565,7 +8572,7 @@ mod tests {
                 let (_, encoded_name) = encode_bare_instance(item, alloc).expect("encode item name");
                 let q_len = u32::try_from(9 + encoded_name.len()).expect("question fits u32");
                 out.extend_from_slice(&q_len.to_le_bytes());
-                out.push(kind as u8);
+                out.push(kind_byte);
                 out.extend_from_slice(&[0u8; 8]);
                 out.extend_from_slice(encoded_name.as_slice());
                 out.extend_from_slice(&[0x55u8; 32]); // answer digest

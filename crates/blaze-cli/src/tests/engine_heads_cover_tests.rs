@@ -15,7 +15,7 @@
 //! of it, the answer a fresh check's, the table's counts adding up.
 
 use super::engine_check_tests::{engine_opts, entries, opts};
-use super::*;
+use super::{Io, Limits, SimWorld, write};
 
 use crate::engine_heads_once::{Cover, HeadsOnce, OncePlant, Sources, coarse};
 use crate::engine_tasks::WHOLE;

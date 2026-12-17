@@ -406,15 +406,15 @@ fn gc_sweeps_native_work_caches_and_superseded_toolchain_packs_preserving_active
     let pinned = blaze_toolchain::ToolchainView::id_of_bytes(manifest.as_slice());
     let hex_of = |id: [u8; 32]| {
         let h = crate::fetch::key_hex(&blaze_ids::ContentId(id));
-        bstd::mem::format_in!(cx.frame(), "{}", core::str::from_utf8(&h).expect("hex"))
+        blaze_own::text::format(cx.frame(), core::format_args!("{}", core::str::from_utf8(&h).expect("hex")))
     };
     let pinned_hex = hex_of(pinned.0);
     let active_hex = hex_of(active_pack);
     let stale_hex = hex_of(stale_pack);
 
-    put(bstd::mem::format_in!(cx.frame(), "toolchain/{}", pinned_hex.as_str()).as_str(), manifest.as_slice());
-    put(bstd::mem::format_in!(cx.frame(), "toolchain/{}", active_hex.as_str()).as_str(), &[0x11u8; 16]);
-    put(bstd::mem::format_in!(cx.frame(), "toolchain/{}", stale_hex.as_str()).as_str(), &[0x22u8; 48]);
+    put(blaze_own::text::format(cx.frame(), core::format_args!("toolchain/{}", pinned_hex.as_str())).as_str(), manifest.as_slice());
+    put(blaze_own::text::format(cx.frame(), core::format_args!("toolchain/{}", active_hex.as_str())).as_str(), &[0x11u8; 16]);
+    put(blaze_own::text::format(cx.frame(), core::format_args!("toolchain/{}", stale_hex.as_str())).as_str(), &[0x22u8; 48]);
     put("toolchain/clang/bin/clang", b"elf");
 
     let after_puts_ns = clock.wall().as_ns();
@@ -448,9 +448,9 @@ fn gc_sweeps_native_work_caches_and_superseded_toolchain_packs_preserving_active
     assert!(home.dir().stat(&cx, &Path::new("build-script/modules/keep.wasm").expect("p")).expect("s").is_some(), "bootstrap build-script/modules kept");
     assert!(home.dir().stat(&cx, &Path::new("native-work/build-script/jobs/1001").expect("p")).expect("s").is_some(), "live jobserver FIFO kept");
     assert!(home.dir().stat(&cx, &Path::new("toolchain/clang/bin/clang").expect("p")).expect("s").is_some(), "clang kept");
-    assert!(home.dir().stat(&cx, &Path::new(bstd::mem::format_in!(cx.frame(), "toolchain/{}", pinned_hex.as_str()).as_str()).expect("p")).expect("s").is_some(), "pinned manifest kept");
-    assert!(home.dir().stat(&cx, &Path::new(bstd::mem::format_in!(cx.frame(), "toolchain/{}", active_hex.as_str()).as_str()).expect("p")).expect("s").is_some(), "active pack kept");
-    assert!(home.dir().stat(&cx, &Path::new(bstd::mem::format_in!(cx.frame(), "toolchain/{}", stale_hex.as_str()).as_str()).expect("p")).expect("s").is_none(), "stale pack swept");
+    assert!(home.dir().stat(&cx, &Path::new(blaze_own::text::format(cx.frame(), core::format_args!("toolchain/{}", pinned_hex.as_str())).as_str()).expect("p")).expect("s").is_some(), "pinned manifest kept");
+    assert!(home.dir().stat(&cx, &Path::new(blaze_own::text::format(cx.frame(), core::format_args!("toolchain/{}", active_hex.as_str())).as_str()).expect("p")).expect("s").is_some(), "active pack kept");
+    assert!(home.dir().stat(&cx, &Path::new(blaze_own::text::format(cx.frame(), core::format_args!("toolchain/{}", stale_hex.as_str())).as_str()).expect("p")).expect("s").is_none(), "stale pack swept");
 
     // 4. Planted bug control (rule 43): ignoring active toolchain pack set deletes active pack + manifest.
     let planted = sweep_toolchain_packs(&cx, home.dir(), pinned, after_30d, false, AuxSweepPlant::IgnoreActiveToolchain);
@@ -540,27 +540,27 @@ fn gc_native_work_pid_awareness_sweeps_dead_protects_live_and_fact_shim_with_pla
 
     // Live PID (1001) native-work run folders/locks + shared fact-shim binary.
     let live_paths = [
-        bstd::mem::format_in!(cx.frame(), "native-work/blaze/out/{hex64}-1001-1/liba.a"),
-        bstd::mem::format_in!(cx.frame(), "native-work/blaze/pkg/{hex64}-1001-1/build.rs"),
-        bstd::mem::format_in!(cx.frame(), "native-work/blaze/deps/{hex64}-1001-1/dep.h"),
-        bstd::mem::format_in!(cx.frame(), "native-work/blaze/facts/{hex64}-1001-1/pins"),
-        bstd::mem::format_in!(cx.frame(), "native-work/blaze/facts/{hex64}-1001-1.lock"),
-        bstd::mem::format_in!(cx.frame(), "native-work/1001-active/tmp.o"),
+        blaze_own::text::format(cx.frame(), core::format_args!("native-work/blaze/out/{hex64}-1001-1/liba.a")),
+        blaze_own::text::format(cx.frame(), core::format_args!("native-work/blaze/pkg/{hex64}-1001-1/build.rs")),
+        blaze_own::text::format(cx.frame(), core::format_args!("native-work/blaze/deps/{hex64}-1001-1/dep.h")),
+        blaze_own::text::format(cx.frame(), core::format_args!("native-work/blaze/facts/{hex64}-1001-1/pins")),
+        blaze_own::text::format(cx.frame(), core::format_args!("native-work/blaze/facts/{hex64}-1001-1.lock")),
+        blaze_own::text::format(cx.frame(), core::format_args!("native-work/1001-active/tmp.o")),
     ];
     for p in &live_paths {
         put(p.as_str(), &[1u8; 200]);
     }
-    let shim_path = bstd::mem::format_in!(cx.frame(), "native-work/blaze/fact-shim/{hex64}/blaze-fact-shim");
+    let shim_path = blaze_own::text::format(cx.frame(), core::format_args!("native-work/blaze/fact-shim/{hex64}/blaze-fact-shim"));
     put(shim_path.as_str(), &[3u8; 200]);
 
     // Dead PID (2002) crash debris across all buckets + top-level PID dir.
     let dead_paths = [
-        bstd::mem::format_in!(cx.frame(), "native-work/blaze/out/{hex64}-2002-1/libdead.a"),
-        bstd::mem::format_in!(cx.frame(), "native-work/blaze/pkg/{hex64}-2002-1/build.rs"),
-        bstd::mem::format_in!(cx.frame(), "native-work/blaze/deps/{hex64}-2002-1/dep.h"),
-        bstd::mem::format_in!(cx.frame(), "native-work/blaze/facts/{hex64}-2002-1/pins"),
-        bstd::mem::format_in!(cx.frame(), "native-work/blaze/facts/{hex64}-2002-1.lock"),
-        bstd::mem::format_in!(cx.frame(), "native-work/2002-orphan/tmp.o"),
+        blaze_own::text::format(cx.frame(), core::format_args!("native-work/blaze/out/{hex64}-2002-1/libdead.a")),
+        blaze_own::text::format(cx.frame(), core::format_args!("native-work/blaze/pkg/{hex64}-2002-1/build.rs")),
+        blaze_own::text::format(cx.frame(), core::format_args!("native-work/blaze/deps/{hex64}-2002-1/dep.h")),
+        blaze_own::text::format(cx.frame(), core::format_args!("native-work/blaze/facts/{hex64}-2002-1/pins")),
+        blaze_own::text::format(cx.frame(), core::format_args!("native-work/blaze/facts/{hex64}-2002-1.lock")),
+        blaze_own::text::format(cx.frame(), core::format_args!("native-work/2002-orphan/tmp.o")),
     ];
     for p in &dead_paths {
         put(p.as_str(), &[2u8; 200]);
@@ -614,15 +614,15 @@ fn gc_aux_bounded_work_cap_limits_removals_and_converges_cleanly() {
 
     // Seed 30 stale files across build-script/files (12), native-work dead PIDs (8), run/records (10).
     for i in 0..12u32 {
-        let rel = bstd::mem::format_in!(cx.frame(), "build-script/files/stale-{i:02}.bin");
+        let rel = blaze_own::text::format(cx.frame(), core::format_args!("build-script/files/stale-{i:02}.bin"));
         put(rel.as_str(), &[1u8; 64]);
     }
     for i in 0..8u32 {
-        let rel = bstd::mem::format_in!(cx.frame(), "native-work/blaze/out/{hex64}-2002-{i}/obj.o");
+        let rel = blaze_own::text::format(cx.frame(), core::format_args!("native-work/blaze/out/{hex64}-2002-{i}/obj.o"));
         put(rel.as_str(), &[2u8; 64]);
     }
     for i in 0..10u32 {
-        let rel = bstd::mem::format_in!(cx.frame(), "run/records/stale-{i:02}");
+        let rel = blaze_own::text::format(cx.frame(), core::format_args!("run/records/stale-{i:02}"));
         put(rel.as_str(), &[3u8; 64]);
     }
 
@@ -630,7 +630,7 @@ fn gc_aux_bounded_work_cap_limits_removals_and_converges_cleanly() {
     clock.sleep(&cx, Duration::from_millis(50)).expect("sleep");
     put("build-script/files/fresh-0.bin", &[9u8; 64]);
     put("build-script/files/fresh-1.bin", &[9u8; 64]);
-    let live_work = bstd::mem::format_in!(cx.frame(), "native-work/blaze/out/{hex64}-1001-0/live.o");
+    let live_work = blaze_own::text::format(cx.frame(), core::format_args!("native-work/blaze/out/{hex64}-1001-0/live.o"));
     put(live_work.as_str(), &[9u8; 64]);
     put("run/records/fresh-0", &[9u8; 64]);
     put("run/records/fresh-1", &[9u8; 64]);
@@ -791,7 +791,7 @@ fn gc_session_lease_pins_live_store_and_aux_records_and_reclaims_after_release()
     let live_opened_ns = clock.wall().as_ns();
     let mut live_lease = acquire_session_lease(&cx, home.dir(), None, 1001, 0xaa, live_opened_ns, heap.alloc()).expect("live lease");
     let dead_lease = acquire_session_lease(&cx, home.dir(), None, 2002, 0xbb, live_opened_ns, heap.alloc()).expect("dead lease");
-    let dead_rel = bstd::mem::format_in!(cx.frame(), "{}", dead_lease.rel_path());
+    let dead_rel = blaze_own::text::format(cx.frame(), core::format_args!("{}", dead_lease.rel_path()));
 
     // Write freshly materialized JIT records while live PID 1001 is warming up.
     put("store/extents/ecff0416", &[7u8; 200]);
@@ -1157,11 +1157,11 @@ mod runs_dst {
             }
             let home = self.home.borrow();
             let mut files = blaze_run::guarded::GuardedVec::new_in(frame.arena().alloc());
-            files.push(RunsFile { name: bstd::mem::format_in!(frame, "{}", blaze_launch::telemetry::VIEWER_LOCK_LEAF), len: 0 });
+            files.push(RunsFile { name: blaze_own::text::format(frame, core::format_args!("{}", blaze_launch::telemetry::VIEWER_LOCK_LEAF)), len: 0 });
             for run in 0..home.runs.len() {
                 for (part, suffix) in Part::ALL {
                     if home.at(run, part).is_some() {
-                        files.push(RunsFile { name: bstd::mem::format_in!(frame, "r{run}.{suffix}"), len: 16 });
+                        files.push(RunsFile { name: blaze_own::text::format(frame, core::format_args!("r{run}.{suffix}")), len: 16 });
                     }
                 }
             }

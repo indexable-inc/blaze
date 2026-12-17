@@ -626,7 +626,10 @@ impl RowCounts {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, Block, ContentId, Covariant, FileHead, InBlocksError, Input, ItemIndex, ItemKey, Key,
+        MAGIC, MemberRow, Name, RowKey, RowRefused, Scratch, Tool, VERSION, Vec, Written, encode, open, row_key,
+    };
     use blaze_drive::Kind;
 
     fn key(v: u8) -> ItemKey {

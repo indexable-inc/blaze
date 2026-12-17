@@ -40,7 +40,15 @@
 pub(crate) mod cache;
 pub(crate) mod compile;
 
-pub(crate) use cache::*;
+pub(crate) use cache::{
+    opt_deps_ptr_key, opt_ptr_key, opt_ptr_key_with_inlined, portable_opt_machine, save_opt_cas,
+    save_opt_cas_public, save_opt_cas_with_inlined, scan_exit_image,
+};
+use cache::{
+    CachedLir, ImageOptScan, LirProbe, OPT_CODE_REC_DOMAIN, OPT_DEPS_REC_DOMAIN, OPT_INLINED_DEPS_MAGIC,
+    OptLookup, blzlir_base_ptr_key, decode_opt_inlined_deps_in, load_opt_cas, load_opt_cas_for_machine_with_deps,
+    opt_machine, resolve_image_opt_override,
+};
 
 use core::cell::{Cell, RefCell};
 use core::fmt;
@@ -652,7 +660,7 @@ pub enum Beside {
 /// of its own (bstd `Fs::home` over the folder's parent, the folder's name beneath it) and the
 /// file's name is stat'ed there.
 fn beside(cx: &Cx, fs: &bstd::fs::Fs, launcher: &str, frame: &Frame) -> Beside {
-    let not_looked = |why: &dyn fmt::Display| Beside::NotLooked(std::boxed::Box::from(bstd::mem::format_in!(frame, "{why}").as_str()));
+    let not_looked = |why: &dyn fmt::Display| Beside::NotLooked(std::boxed::Box::from(blaze_own::text::format(frame, core::format_args!("{why}")).as_str()));
     let Some((folder, file)) = blaze_paths::split_parent(launcher) else { return not_looked(&"the path has no folder") };
     let Some((parent, name)) = blaze_paths::split_parent(folder) else { return not_looked(&"the folder is not an absolute path") };
     let parent = if parent.is_empty() { "/" } else { parent };
@@ -724,7 +732,7 @@ pub(crate) fn launcher_beside<'f>(exe: &str, frame: &'f Frame) -> Result<bstd::m
         return Err(OwnError::NoLauncherFolder { exe: std::boxed::Box::from(exe) });
     };
     let sep = blaze_paths::preferred_sep(exe);
-    Ok(bstd::mem::format_in!(frame, "{folder}{sep}{LAUNCHER}"))
+    Ok(blaze_own::text::format(frame, core::format_args!("{folder}{sep}{LAUNCHER}")))
 }
 
 /// Optional overrides used when `blaze jit-exec` boots a built JIT-on-call executable directly:
@@ -2333,7 +2341,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let wire_preloaded = startup_front.loaded_opt_count();
     let opt_preloaded = u32::try_from(tier_table.loaded_opt_len()).unwrap_or(u32::MAX);
     let line = head.line;
-    let entry = bstd::mem::format_in!(frame, "{line}");
+    let entry = blaze_own::text::format(frame, core::format_args!("{line}"));
     // 3. Resolve the binary and start it from the same decision. A grant wire only
     // takes effect at process startup, including a remote checkout's empty grant set.
     let route = launch_route(line.form, cx.is_simulated(), grants_wire, overrides.launcher.is_some());
@@ -2395,13 +2403,13 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     boot_image_path = if let Some(record) = boot_image_record {
         let name_buf = crate::boot_image::record_file_name(record);
         let name = core::str::from_utf8(&name_buf).map_err(|_| OwnError::WarmPlan("boot image filename is not UTF-8"))?;
-        let rel = bstd::mem::format_in!(frame, "{}/{name}", blaze_paths::home::EXTENTS);
+        let rel = blaze_own::text::format(frame, core::format_args!("{}/{name}", blaze_paths::home::EXTENTS));
         Some(home_root.format_subpath(rel.as_str(), frame))
     } else {
         None
     };
     boot_image_digest = boot_image_record.map(|record| {
-        bstd::mem::format_in!(frame, "{}", blaze_hex::Hex(&record.0.0))
+        blaze_own::text::format(frame, core::format_args!("{}", blaze_hex::Hex(&record.0.0)))
     });
     if let (Some(path), Some(digest)) = (boot_image_path.as_ref(), boot_image_digest.as_ref()) {
         vars.push((blaze_launch::WARM_BOOT_IMAGE_ENV, path.as_str()));
@@ -2414,17 +2422,19 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         && own_var(env, "BLAZE_NO_TELEMETRY")?.is_none()
     {
         let cert = today.certificate.prefix();
-        Some(bstd::mem::format_in!(
+        Some(blaze_own::text::format(
             frame,
-            "{}-{}",
-            package,
-            blaze_hex::Hex(&cert[..4]),
+            core::format_args!(
+                "{}-{}",
+                package,
+                blaze_hex::Hex(&cert[..4]),
+            ),
         ))
     } else {
         None
     };
     telem_path = run_stem.as_ref().map(|stem| {
-        let rel = bstd::mem::format_in!(frame, "{}/{}.telem", blaze_paths::home::RUN, stem.as_str());
+        let rel = blaze_own::text::format(frame, core::format_args!("{}/{}.telem", blaze_paths::home::RUN, stem.as_str()));
         home_root.format_subpath(rel.as_str(), frame)
     });
     // The run viewer's folder, with telemetry on: one it cannot open is counted (TelemetryFiles).
@@ -2446,17 +2456,19 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             run_parent::ListHeld::None => "Cold first build (no prior start list for this target)",
             run_parent::ListHeld::Unread(_) => "Prior start list unreadable (rebuilding fresh list)",
         };
-        let body = bstd::mem::format_in!(
+        let body = blaze_own::text::format(
             frame,
-            "{{\"id\":\"{}\",\"package\":\"{}\",\"command\":\"blaze run\",\"status\":\"running\",\"exit_code\":null,\"errors\":0,\"warnings\":0,\"reached\":{},\"found\":{},\"made\":0,\"placed\":{},\"resolved\":0,\"frontend_built\":\"pending\",\"recompile_reason\":\"{}\",\"phases\":[]}}\n",
-            stem.as_str(),
-            package,
-            placed.len(),
-            placed.len(),
-            placed.len(),
-            reason,
+            core::format_args!(
+                "{{\"id\":\"{}\",\"package\":\"{}\",\"command\":\"blaze run\",\"status\":\"running\",\"exit_code\":null,\"errors\":0,\"warnings\":0,\"reached\":{},\"found\":{},\"made\":0,\"placed\":{},\"resolved\":0,\"frontend_built\":\"pending\",\"recompile_reason\":\"{}\",\"phases\":[]}}\n",
+                stem.as_str(),
+                package,
+                placed.len(),
+                placed.len(),
+                placed.len(),
+                reason,
+            ),
         );
-        let name = bstd::mem::format_in!(frame, "{}.build.json", stem.as_str());
+        let name = blaze_own::text::format(frame, core::format_args!("{}.build.json", stem.as_str()));
         publish_run_file(cx, dir, name.as_str(), body.as_bytes(), files);
     }
     let telemetry = match (line.form, route, telem_path.as_ref()) {
@@ -2642,8 +2654,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             Some(_) | None => "failed",
         };
         let exit_json = match exit_code {
-            Some(code) => bstd::mem::format_in!(frame, "{code}"),
-            None => bstd::mem::format_in!(frame, "null"),
+            Some(code) => blaze_own::text::format(frame, core::format_args!("{code}")),
+            None => blaze_own::text::format(frame, core::format_args!("null")),
         };
         let (fe_built, reason) = match (start_tally.held, start_tally.built) {
             (run_parent::ListHeld::Today, run_parent::Built::No) => (
@@ -2671,23 +2683,25 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 "Rebuilt start head under today's certificate",
             ),
         };
-        let body = bstd::mem::format_in!(
+        let body = blaze_own::text::format(
             frame,
-            "{{\"id\":\"{}\",\"package\":\"{}\",\"command\":\"blaze run\",\"status\":\"{}\",\"exit_code\":{},\"errors\":{},\"warnings\":0,\"reached\":{},\"found\":{},\"made\":{},\"placed\":{},\"resolved\":{},\"frontend_built\":\"{}\",\"recompile_reason\":\"{}\",\"phases\":[]}}\n",
-            stem.as_str(),
-            package,
-            status_str,
-            exit_json.as_str(),
-            if exit_code == Some(0) { 0u32 } else { 1u32 },
-            tally.reached,
-            tally.found,
-            tally.made,
-            start_tally.placed,
-            start_tally.resolved,
-            fe_built,
-            reason,
+            core::format_args!(
+                "{{\"id\":\"{}\",\"package\":\"{}\",\"command\":\"blaze run\",\"status\":\"{}\",\"exit_code\":{},\"errors\":{},\"warnings\":0,\"reached\":{},\"found\":{},\"made\":{},\"placed\":{},\"resolved\":{},\"frontend_built\":\"{}\",\"recompile_reason\":\"{}\",\"phases\":[]}}\n",
+                stem.as_str(),
+                package,
+                status_str,
+                exit_json.as_str(),
+                if exit_code == Some(0) { 0u32 } else { 1u32 },
+                tally.reached,
+                tally.found,
+                tally.made,
+                start_tally.placed,
+                start_tally.resolved,
+                fe_built,
+                reason,
+            ),
         );
-        let name = bstd::mem::format_in!(frame, "{}.build.json", stem.as_str());
+        let name = blaze_own::text::format(frame, core::format_args!("{}.build.json", stem.as_str()));
         publish_run_file(cx, dir, name.as_str(), body.as_bytes(), files);
         // Reclaim the 256 KiB `.telem` ring and `.meta` immediately on child exit when `--open`
         // was not passed and no live viewer holds `v2/runs/viewer.lock` (1 stat fast path when
@@ -2706,7 +2720,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         };
         if decide_run_cleanup(launch.open, viewer_active) == RunCleanup::UnlinkTelemAndMeta {
             for ext in [".telem", ".meta"] {
-                let leaf = bstd::mem::format_in!(frame, "{}{ext}", stem.as_str());
+                let leaf = blaze_own::text::format(frame, core::format_args!("{}{ext}", stem.as_str()));
                 match Path::new(leaf.as_str()).map(|rel| dir.remove(cx, &rel, bstd::fs::Durable::No)) {
                     Ok(Ok(_)) => files.removed = files.removed.saturating_add(1),
                     Ok(Err(error)) if error.kind == bstd::fs::FsKind::NotFound => {}
@@ -7646,7 +7660,35 @@ mod tests {
     use crate::run_parent::builder_for;
     use crate::store::plain_place::{Facts, config, open};
 
-    use super::*;
+    use super::{
+        Alloc, Arena, Beside, BootImageBuild, BootImageOutcome, BootOverlay, BrandedAlloc, Builder, ByHash,
+        CachedLirWork, CapVec, CasKey, CertMatch, CheckpointDelta, Chosen, CodeKey, CodePool, CodeStore,
+        CodeSymbol, CompileDone, CompileMade, CompileResult, ContentId, Covariant, DEMAND_BOUND, Delivery,
+        DemandHint, DemandTarget, Driver, DropWith, Duration, EntryError, EntryForm, ExportLtoMachine,
+        FleetBinding, FleetJumpStartStats, Form, Frame, Front, GuardedVec, IN_PROCESS_JIT_SUPPORTED, Isa, ItemKey,
+        JitConfig, JitEffect, JitScheduler, JitWorkerId, LAUNCHER, LaunchHint, LaunchRoute, Lazy, Lent, LentError,
+        LinearGuard, Locality, LoopError, LtHashMap, LtoProducerId, MOST_BYTES, Namespace, Nanos, Needed, Needs,
+        OPT_CODE_REC_DOMAIN, OptLookup, OptOverride, Os, OwnError, ParentError, Path, PoolClock, PrevWarmImage,
+        PromotedOpt, Ran, ReachableRoots, ReachableWave, RecordId, RecordsDir, ReservedTag, RunSymbol,
+        SLOT_FLAG_OPT, SLOT_INDEX_RECORD_DOMAIN, SOTA_EPOCH_REC_DOMAIN, Scratch, SharedAlloc, Slot, SotaScanEpoch,
+        StoreAlloc, SymbolTierTable, TIERED_RUN_ID, Telemetry, ThreadId, TierName, TierUpDispatch, TierUpFront,
+        TierUpLoweringPolicy, TierUpOutcome, TierUpUp, TierUpWork, TierUpWorkerId, TieredPool, Up, VarName, Vec,
+        VerifiedPromotion, WALK_END_WAIT, WARM_META_LEN, Waiter, WakePipe, WarmCheckpoint, WarmImageIdentity,
+        WarmLaunchMeta, WireSymbol, apply_blaze_grants, attach_image, beside, cache, checked_opt_image_key,
+        decide_today_warm_launch, decode_opt_inlined_deps_in, defer_image_republish, drive_tiered_with_live,
+        explore_env, export_machine, finish_sota_scan_epoch, fleet_snapshot_key, grants, hydrate_fleet_pgo,
+        image_matches_opt, launch_route, launcher_beside, load_opt_cas, load_opt_cas_for_machine_with_deps,
+        load_pgo_weights_in, load_sota_scan_epoch, load_warm_launch_meta, mapped_image, opt_deps_ptr_key,
+        opt_digest_of, opt_ptr_key, opt_ptr_key_with_inlined, own_var, plan_checkpoint, plan_opt_probes,
+        portable_opt_machine, publish_sota_writes, read_preverified, read_record, renew_run_roots,
+        retain_datum_entries, retain_warm_delta, root_worker_put, run_err_string, run_parent, save_opt_cas,
+        save_opt_cas_public, save_opt_cas_with_inlined, save_sota_scan_epoch, save_warm_launch_meta,
+        seal_fleet_pgo, slot_index, sota_epoch_ptr_key, sota_scan_root, start_env, start_list,
+        unchanged_start_list, warm_pgo_digest, warm_target_abi_digest, wire_out,
+    };
+    use super::cache::{
+        OptInlinedDep, encode_opt_inlined_deps_in, load_blzlir_by_base_key,
+    };
     use super::test_support::{EmptyForm, SimFront, SimIo, SimPool, SimWork, finish_tier_up, make_entry, name_of, sym_of};
 
     #[test]
@@ -7852,9 +7894,9 @@ mod tests {
     #[test]
     fn the_launcher_is_beside_and_grants_go_to_a_hosted_entry_alone() {
         let frame = Frame::new(bstd::mem::Tag::Other).expect("a frame");
-        let expected = bstd::mem::format_in!(&frame, "/opt/blaze/bin/{LAUNCHER}");
+        let expected = blaze_own::text::format(&frame, core::format_args!("/opt/blaze/bin/{LAUNCHER}"));
         assert_eq!(launcher_beside("/opt/blaze/bin/blaze", &frame).expect("a folder").as_str(), expected.as_str());
-        let windows = bstd::mem::format_in!(&frame, r"C:\bin\{LAUNCHER}");
+        let windows = blaze_own::text::format(&frame, core::format_args!(r"C:\bin\{LAUNCHER}"));
         assert_eq!(launcher_beside(r"C:\bin\blaze.exe", &frame).expect("a folder").as_str(), windows.as_str());
         match launcher_beside("blaze", &frame) {
             Err(OwnError::NoLauncherFolder { .. }) => {}
@@ -7922,7 +7964,7 @@ mod tests {
             error: bstd::procs::RunError { step: bstd::procs::RunStep::Start, proc: None, fault: bstd::procs::RunFault::Host { what: "starting it", os: 0 } },
         };
         let said = std::format!("{error}");
-        let missing = bstd::mem::format_in!(&frame, "no `{LAUNCHER}` beside `{exe}`");
+        let missing = blaze_own::text::format(&frame, core::format_args!("no `{LAUNCHER}` beside `{exe}`"));
         assert!(said.contains(missing.as_str()) && said.contains(launcher.as_str()), "{said}");
         let relative = launcher.as_str().strip_prefix('/').expect("absolute launcher");
         fs.root().publish(&cx, &Path::new(relative).expect("a path"), Content::bytes(b"launcher"), Durable::No).expect("write");
@@ -7948,7 +7990,7 @@ mod tests {
             out
         }
 
-        let sample = bstd::mem::format_in!(&frame, "/h/{}/app.telem", blaze_paths::home::RUN);
+        let sample = blaze_own::text::format(&frame, core::format_args!("/h/{}/app.telem", blaze_paths::home::RUN));
         let mut vars = GuardedVec::new_in(Alloc::of(&frame));
         explore_env(OpenExplore::No, Telemetry::On(sample.as_str()), &mut vars).expect("default run");
         assert_eq!(var(&vars, blaze_launch::telemetry::VAR, &frame).as_slice(), [sample.as_str()]);
@@ -7963,7 +8005,7 @@ mod tests {
         explore_env(OpenExplore::No, Telemetry::Restricted, &mut vars).expect("sandboxed run");
         assert!(vars.is_empty());
         let refusal = explore_env(OpenExplore::Open, Telemetry::Restricted, &mut vars).expect_err("sandboxed --open");
-        let message = bstd::mem::format_in!(&frame, "{refusal}");
+        let message = blaze_own::text::format(&frame, core::format_args!("{refusal}"));
         match refusal {
             OwnError::OpenWithoutTelemetry { .. } => assert!(message.as_str().contains("Run again without `--open`")),
             other => panic!("unexpected sandboxed --open refusal: {other:?}"),

@@ -151,7 +151,7 @@ mod tests {
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
 
-    use super::*;
+    use super::{DATA_FILE, absent_out, data_includes, data_out, is_data};
 
     fn listed(text: &str) -> std::vec::Vec<(std::string::String, u32)> {
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));

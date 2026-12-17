@@ -114,10 +114,10 @@ pub(crate) fn output_path_in<'f>(
     if flags.multi_target_count() > 1 {
         let dir = flags.out_dir.unwrap_or("target/blaze").trim_end_matches('/');
         let triple = target.as_str();
-        return Some(bstd::mem::format_in!(frame, "{dir}/{triple}/{bin}").into_bump_str());
+        return Some(blaze_own::text::format(frame, core::format_args!("{dir}/{triple}/{bin}")).into_bump_str());
     }
     let dir = flags.out_dir?.trim_end_matches('/');
-    Some(bstd::mem::format_in!(frame, "{dir}/{bin}").into_bump_str())
+    Some(blaze_own::text::format(frame, core::format_args!("{dir}/{bin}")).into_bump_str())
 }
 
 /// Validates CLI flags specific to `blaze export`.
@@ -392,8 +392,8 @@ fn build_target(
     let init_target_name = select.bin.or(select.package);
     let lined = crate::run_line::watched_build(cx, err, clock, line, status_every, flags.quiet, |watch, bg| {
         let init_target = match init_target_name {
-            Some(name) => bstd::mem::format_in!(cx.frame(), "{name} ({profile_tag})"),
-            None => bstd::mem::format_in!(cx.frame(), "({profile_tag})"),
+            Some(name) => blaze_own::text::format(cx.frame(), core::format_args!("{name} ({profile_tag})")),
+            None => blaze_own::text::format(cx.frame(), core::format_args!("({profile_tag})")),
         };
         watch.see(blaze_screen::Step::Target(init_target.as_str()));
         watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Checking));
@@ -422,15 +422,15 @@ fn build_target(
             };
             crate::check_cancelled()?;
             let picked_target = if multi {
-                bstd::mem::format_in!(frame, "{} ({profile_tag}, {})", picked.bin, target.as_str())
+                blaze_own::text::format(frame, core::format_args!("{} ({profile_tag}, {})", picked.bin, target.as_str()))
             } else {
-                bstd::mem::format_in!(frame, "{} ({profile_tag})", picked.bin)
+                blaze_own::text::format(frame, core::format_args!("{} ({profile_tag})", picked.bin))
             };
             watch.see(blaze_screen::Step::Target(picked_target.as_str()));
             let output_flag = output_path_in(flags, target, picked.bin, frame);
             let bundle_dir = flags.emit_stream_bundle.map(|dir| {
                 if multi {
-                    bstd::mem::format_in!(frame, "{}/{}", dir.trim_end_matches('/'), target.as_str()).into_bump_str()
+                    blaze_own::text::format(frame, core::format_args!("{}/{}", dir.trim_end_matches('/'), target.as_str())).into_bump_str()
                 } else {
                     dir
                 }
@@ -1062,7 +1062,7 @@ fn export_program_core<'f>(
             let program_found = found.program().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
             if let Some(list) = found.list() {
                 crate::engine_start::validate_crate_list_invariants(list, bump.alloc()).map_err(|error| {
-                    let shown = bstd::mem::format_in!(frame, "{error}").as_str().into();
+                    let shown = blaze_own::text::format(frame, core::format_args!("{error}")).as_str().into();
                     bstd::error::ignored(error, Ignore::KeptAsWords);
                     CliError::Start(StartError::BodyIds { shown })
                 })?;

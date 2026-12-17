@@ -137,17 +137,17 @@ pub(crate) struct RootNames<'f> {
 /// no tools, so its checkout names keep them: the tools' digest after `.rows`.
 pub(crate) fn root_names<'f>(checkout: &str, tools: &Tools, tree: &TreeDigest, frame: &'f Frame) -> RootNames<'f> {
     let checkout_root = crate::engine_answer::root_name(checkout, frame);
-    let pages = bstd::mem::format_in!(frame, "{}.{:x}", checkout_root.as_str(), crate::engine_answer::tools_digest(tools));
+    let pages = blaze_own::text::format(frame, core::format_args!("{}.{:x}", checkout_root.as_str(), crate::engine_answer::tools_digest(tools)));
     let mut input = blaze_ids::Hasher::new(TREE_DOMAIN);
     input.update(&tree.0);
     for tool in tools.0.iter() {
         input.id(&tool.0);
     }
-    let tree_name = bstd::mem::format_in!(frame, "engine.tree.{:x}", input.finish());
+    let tree_name = blaze_own::text::format(frame, core::format_args!("engine.tree.{:x}", input.finish()));
     RootNames {
-        checkout: bstd::mem::format_in!(frame, "{}.rows", pages.as_str()),
-        checkout_segments: bstd::mem::format_in!(frame, "{}.rows.segments", pages.as_str()),
-        tree_segments: bstd::mem::format_in!(frame, "{}.segments", tree_name.as_str()),
+        checkout: blaze_own::text::format(frame, core::format_args!("{}.rows", pages.as_str())),
+        checkout_segments: blaze_own::text::format(frame, core::format_args!("{}.rows.segments", pages.as_str())),
+        tree_segments: blaze_own::text::format(frame, core::format_args!("{}.segments", tree_name.as_str())),
         tree: tree_name,
     }
 }
@@ -837,7 +837,10 @@ pub(crate) fn put_whole(answer: &Answer<'_>, records: &dyn Fn(&Name) -> Option<K
 
 #[cfg(test)]
 mod dictionary_tests {
-    use super::*;
+    use super::{
+        ABSENT, AnswerView, Cell, CellId, CellNo, Commit, ContentId, Counts, Key, LinesKey, Name,
+        NextAnswer, Phase, Plant, Row, RowsNext, SegmentRef, Stage, TaskId, TreeDigest, Vec, Write, next_row,
+    };
     use blaze_drive::Kind;
     use blaze_sim::{Broke, Config, Tape};
 
@@ -1681,7 +1684,8 @@ impl LastAnswer for PagesAnswer<'_, '_> {
 
 #[cfg(test)]
 mod d189_sidecar_reach_tests {
-    use super::*;
+    use super::{Alloc, CommandStore, ContentId, Driver, Key, Name, PublishError, StoreSink, Vec, scope_owned_keys_into};
+    use crate::store::Store as _;
 
     use blaze_cas::plain::Settings;
     use blaze_drive::{Kind, Locate, Part};
