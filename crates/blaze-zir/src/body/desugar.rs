@@ -43,6 +43,7 @@
 use blaze_own::{Alloc, cap::Vec};
 use blaze_surface::Range;
 
+use crate::body::asm::AsmKind;
 use crate::body::form::*;
 use crate::body::machine::{Machine, idx};
 
@@ -273,69 +274,282 @@ impl Machine<'_, '_, '_, '_> {
         Expr::Match { scrutinee: lhs, arms, source: MatchSource::Elvis }
     }
 
-    /// Function pipe operator `LHS |> RHS`:
-    /// - `x |> f(a, b)` -> `f(x, a, b)`
-    /// - `x |> obj.m(a, b)` -> `obj.m(x, a, b)`
-    /// - `x |> f` -> `f(x)`
-    ///
-    /// Pure ZIR desugaring into standard call / method-call nodes (zero new IR opcodes).
+    /// A stage consumes its outer call. Only a bare argument of that call can
+    /// select the insertion point. In particular, parentheses are real nodes.
     pub(crate) fn pipe_op(&mut self, lhs: ExprId, rhs: ExprId, r: Range) -> Expr {
-        let Some(&row) = self.out.buffers.0.exprs.get(rhs.ix()) else {
-            self.parse_error();
-            return Expr::Missing;
-        };
-        let Ok(expr) = Expr::decode(row) else {
-            self.parse_error();
-            return Expr::Missing;
-        };
-        let mut callee = rhs;
-        let mut args = List::EMPTY;
-        let mut method = None;
-        if let Expr::Call { callee: target, args: orig } = expr {
-            callee = target;
-            args = orig;
-        } else if let Expr::MethodCall { row, scope } = expr {
-            let Some(mc) = usize::try_from(row.0).ok()
-                .and_then(|i| self.out.buffers.0.rows.get(i))
-                .and_then(|&raw| MethodCall::decode(raw).ok()) else {
+        let result = with alloc = self.scratch_allocator() { self.pipe_op_in(lhs, rhs, r) };
+        match result {
+            Ok(expr) => expr,
+            Err(BadRow { .. }) => {
                 self.parse_error();
-                return Expr::Missing;
-            };
-            args = mc.args;
-            method = Some((mc, scope));
-        }
-        let start = idx(self.out.buffers.0.ids.len());
-        let (Some(end), Some(len)) = (args.start.checked_add(args.len), args.len.checked_add(1)) else {
-            self.parse_error();
-            return Expr::Missing;
-        };
-        if end > start || start.checked_add(len).is_none() {
-            self.parse_error();
-            return Expr::Missing;
-        }
-        with alloc = self.allocator() {
-            self.out.buffers.0.ids.push(lhs.0);
-            for i in args.start..end {
-                let Some(&id) = usize::try_from(i).ok().and_then(|i| self.out.buffers.0.ids.get(i)) else {
-                    self.parse_error();
-                    return Expr::Missing;
-                };
-                self.out.buffers.0.ids.push(id);
+                Expr::Missing
             }
         }
-        let args = List { start, len };
-        // The consumed inner call slot becomes a hole, as in builtin_format_args.
-        if matches!(expr, Expr::Call { .. }) || method.is_some() {
-            if let Some(slot) = self.out.buffers.0.exprs.get_mut(rhs.ix()) {
-                *slot = Expr::Missing.encode();
-            }
-        }
-        if let Some((mut mc, scope)) = method {
-            mc.args = args;
-            Expr::MethodCall { row: self.put_row(mc.encode(), r), scope }
+    }
+
+    fn pipe_op_in(&mut self, lhs: ExprId, rhs: ExprId, r: Range) -> Result<Expr, BadRow> using alloc: Alloc<'_> {
+        let view = self.out.view(self.text());
+        let stage = view.expr(rhs)?;
+        let mut method = None;
+        let (target, args) = if let Expr::Call { callee, args } = stage {
+            (callee, args)
+        } else if let Expr::MethodCall { row, scope } = stage {
+            let call = MethodCall::decode(view.row(row)?)?;
+            method = Some((call, scope));
+            (call.receiver, call.args)
         } else {
-            Expr::Call { callee, args }
+            (rhs, List::EMPTY)
+        };
+
+        // With no placeholder, even an effectful argument follows the inserted value.
+        let pure = |e: Expr| matches!(e, Expr::Lit(_) | Expr::Local { .. } | Expr::Path(_));
+        // A call on the left may change a local read by a preceding operand.
+        let lhs_effect = !pure(view.expr(lhs)?);
+        let needs_hoist = |e: Expr| !pure(e) || (lhs_effect && matches!(e, Expr::Local { .. }));
+        let target_expr = view.expr(target)?;
+        let mut hoist = needs_hoist(target_expr);
+        let mut walk = !pure(target_expr);
+        let mut earlier_effect = false;
+        let mut hole = None;
+        for (index, &id) in view.ids(args)?.iter().enumerate() {
+            let arg = view.expr(ExprId(id))?;
+            if hole.is_none() && matches!(arg, Expr::Underscore) {
+                hole = Some((index, ExprId(id)));
+                hoist |= earlier_effect;
+            } else {
+                earlier_effect |= needs_hoist(arg);
+                walk |= !pure(arg);
+            }
         }
+
+        // The walk reports every other underscore (including additional direct
+        // arguments). Collect before mutating the columns borrowed by the view.
+        let mut invalid = crate::scratch::vector::<ExprId>(alloc);
+        if walk {
+            Self::find_nested_underscores(&view, rhs, hole.map(|(_, id)| id), &mut invalid)?;
+        }
+        let lhs_r = view.expr_range(lhs)?.raw();
+        let bad_expr = BadRow { column: "pipe expressions", tag: u16::MAX };
+        let bad_ids = BadRow { column: "pipe arguments", tag: u16::MAX };
+        if matches!(stage, Expr::Call { .. } | Expr::MethodCall { .. }) {
+            *self.out.buffers.0.exprs.get_mut(rhs.ix()).ok_or(bad_expr)? = Expr::Missing.encode();
+        }
+        if let Some((_, id)) = hole {
+            *self.out.buffers.0.exprs.get_mut(id.ix()).ok_or(bad_expr)? = Expr::Missing.encode();
+        }
+        for &id in invalid.iter() {
+            let at = *self.out.buffers.0.expr_ranges.get(id.ix()).ok_or(bad_expr)?;
+            self.diag(DiagKind::Syntax, at);
+            *self.out.buffers.0.exprs.get_mut(id.ix()).ok_or(bad_expr)? = Expr::Missing.encode();
+        }
+        if !invalid.is_empty() {
+            return Ok(Expr::Missing);
+        }
+
+        // Reserve the index space for both the rebuilt argument list and the
+        // optional one-statement block. Substitution reuses the existing list.
+        let start = idx(self.out.buffers.0.ids.len());
+        let added = if hole.is_some() { 0 } else { args.len.checked_add(1).ok_or(bad_ids)? };
+        start.checked_add(added).and_then(|n| n.checked_add(u32::from(hoist))).ok_or(bad_ids)?;
+
+        // The local must precede the rebuilt call in post-order. Its binding
+        // never enters the source scope, so no written name can capture it.
+        let (input, binding) = if hoist {
+            let pat = self.hygienic_bind("pipe", false, lhs_r);
+            let stmt = self.put_stmt(Stmt::Let { pat, ty: None, init: Some(lhs), else_: None });
+            (self.hygienic_local(pat, lhs_r), Some(stmt))
+        } else {
+            (lhs, None)
+        };
+        let args = if let Some((index, _)) = hole {
+            // The consumed call owned this list exclusively.
+            let ids = self.out.buffers.0.ids.get_mut(args.range()).ok_or(bad_ids)?;
+            *ids.get_mut(index).ok_or(bad_ids)? = input.0;
+            args
+        } else {
+            with alloc = self.allocator() {
+                self.out.buffers.0.ids.push(input.0);
+                for i in args.range() {
+                    let id = *self.out.buffers.0.ids.get(i).ok_or(bad_ids)?;
+                    self.out.buffers.0.ids.push(id);
+                }
+            }
+            List { start, len: added }
+        };
+        let call = if let Some((mut call, scope)) = method {
+            call.args = args;
+            Expr::MethodCall { row: self.put_row(call.encode(), r), scope }
+        } else {
+            Expr::Call { callee: target, args }
+        };
+        let Some(stmt) = binding else { return Ok(call) };
+        let tail = self.put_expr(call, r);
+        let stmts = self.put_ids_of(&[stmt.0]);
+        Ok(Expr::Block { stmts, tail: Some(tail), scope: self.scope(), kind: BlockKind::Plain })
+    }
+
+    /// Follow expression children only. Jump targets point back into the tree,
+    /// patterns have their own wildcard, and assignment places and assembly
+    /// outputs have independent meanings for `_`. Bound total enqueues, not
+    /// just stack depth, so malformed edges cannot keep the walk alive.
+    fn find_nested_underscores(
+        view: &crate::body::view::ZirBodyView<'_>,
+        rhs: ExprId,
+        allowed: Option<ExprId>,
+        invalid: &mut Vec<ExprId>,
+    ) -> Result<(), BadRow> using alloc: Alloc<'_> {
+        let limit = view.exprs.len();
+        let bad = BadRow { column: "pipe expression tree", tag: u16::MAX };
+        // Only a whole place can discard a value. Index expressions and
+        // dereference operands inside a place still need the ordinary walk.
+        let discard = |mut place: ExprId| -> Result<bool, BadRow> {
+            let mut expr = view.expr(place)?;
+            while let Expr::Paren(inner) = expr {
+                if inner.0 >= place.0 {
+                    return Err(bad);
+                }
+                place = inner;
+                expr = view.expr(place)?;
+            }
+            Ok(matches!(expr, Expr::Underscore))
+        };
+        let mut work = crate::scratch::vector::<ExprId>(alloc);
+        work.push(rhs);
+        let mut next = 0usize;
+        while let Some(&id) = work.get(next) {
+            next = next.checked_add(1).ok_or(bad)?;
+            let mut push = |child: ExprId| -> Result<(), BadRow> {
+                if work.len() >= limit {
+                    return Err(bad);
+                }
+                with alloc = alloc { work.push(child) };
+                Ok(())
+            };
+            let mut children = List::EMPTY;
+            let mut initializers = List::EMPTY;
+            let mut spread = StructBase::None;
+            match view.expr(id)? {
+                Expr::Missing | Expr::Lit(_) | Expr::Local { .. } | Expr::Path(_)
+                | Expr::Continue { .. } | Expr::MacroCall { .. }
+                | Expr::OffsetOf { .. } => {}
+                Expr::Assign { lhs, rhs } => {
+                    if !discard(lhs)? {
+                        push(lhs)?;
+                    }
+                    push(rhs)?;
+                }
+                Expr::Asm { row } => {
+                    let asm = view.asm_form(view.row(row)?)?;
+                    for &raw in view.rows(asm.operands)? {
+                        let op = view.asm_operand(raw)?;
+                        if !matches!(op.kind, AsmKind::Out | AsmKind::LateOut) || !discard(op.expr)? {
+                            push(op.expr)?;
+                        }
+                        if let Some(output) = op.out_expr {
+                            if !discard(output)? {
+                                push(output)?;
+                            }
+                        }
+                    }
+                }
+                Expr::Underscore => {
+                    if Some(id) != allowed {
+                        invalid.push(id);
+                    }
+                }
+                Expr::Paren(e) | Expr::Await(e) | Expr::Do(e) | Expr::Defer(e)
+                | Expr::Let { init: e, .. } | Expr::Loop { body: e, .. }
+                | Expr::Become { value: e }
+                | Expr::Field { base: e, .. } | Expr::TupleField { base: e, .. }
+                | Expr::Unary { operand: e, .. } | Expr::Ref { operand: e, .. }
+                | Expr::OutRef { operand: e } | Expr::Cast { operand: e, .. } => push(e)?,
+                Expr::Break { value, .. } | Expr::Return { value } | Expr::Yield { value } => {
+                    if let Some(e) = value {
+                        push(e)?;
+                    }
+                }
+                Expr::Binary { lhs, rhs, .. } | Expr::AssignOp { lhs, rhs, .. }
+                | Expr::Index { base: lhs, index: rhs } | Expr::Repeat { elem: lhs, len: rhs }
+                | Expr::ReflectedField { base: lhs, field: rhs }
+                | Expr::InlineFor { iter: lhs, body: rhs, .. } => {
+                    push(lhs)?;
+                    push(rhs)?;
+                }
+                Expr::Block { stmts, tail, .. } => {
+                    for &stmt in view.ids(stmts)? {
+                        match view.stmt(StmtId(stmt))? {
+                            Stmt::Expr { expr, .. } => push(expr)?,
+                            Stmt::Let { init, else_, .. } => {
+                                if let Some(e) = init {
+                                    push(e)?;
+                                }
+                                if let Some(e) = else_ {
+                                    push(e)?;
+                                }
+                            }
+                            Stmt::Item { .. } => {}
+                        }
+                    }
+                    if let Some(e) = tail {
+                        push(e)?;
+                    }
+                }
+                Expr::If { cond, then, else_ } => {
+                    push(cond)?;
+                    push(then)?;
+                    if let Some(e) = else_ {
+                        push(e)?;
+                    }
+                }
+                Expr::Match { scrutinee, arms, .. } => {
+                    push(scrutinee)?;
+                    for &row in view.rows(arms)? {
+                        let arm = Arm::decode(row)?;
+                        if let Some(guard) = arm.guard {
+                            push(guard)?;
+                        }
+                        push(arm.body)?;
+                    }
+                }
+                Expr::Call { callee, args } => {
+                    push(callee)?;
+                    children = args;
+                }
+                Expr::MethodCall { row, .. } => {
+                    let call = MethodCall::decode(view.row(row)?)?;
+                    push(call.receiver)?;
+                    children = call.args;
+                }
+                Expr::Tuple { elems } | Expr::Array { elems } => children = elems,
+                Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
+                    initializers = fields;
+                    spread = base;
+                }
+                Expr::InferredVariant { fields, base, .. } => {
+                    initializers = fields.unwrap_or(List::EMPTY);
+                    spread = base;
+                }
+                Expr::Closure { row } => push(Closure::decode(view.row(row)?)?.body)?,
+                Expr::FormatArgs { row } => {
+                    let format = view.format_args(view.row(row)?)?;
+                    for &arg in view.rows(format.args)? {
+                        push(FmtArg::decode(arg)?.expr)?;
+                    }
+                }
+            }
+            for &field in view.rows(initializers)? {
+                push(FieldInit::decode(field)?.expr)?;
+            }
+            match spread {
+                StructBase::None | StructBase::Defaults => {}
+                StructBase::Expr(base) => push(base)?,
+                StructBase::Spreads(bases) => children = bases,
+            }
+            for &child in view.ids(children)? {
+                push(ExprId(child))?;
+            }
+        }
+        Ok(())
     }
 
     /// Arms a Zig-style `errdefer <body_or_expr>`:

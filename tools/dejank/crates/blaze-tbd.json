@@ -31,6 +31,7 @@
     "H251 static audit found no workspace dependencies or listed Stage-0 constructs. Trimmed spaces and tabs before key separators so duplicate keys cannot hide behind whitespace. Rejected tab-separated comments in plain install names just like space-separated comments. Added regression cases for both.",
     "H299 safe-by-default source audit found no production violations. The no_std reader forbids unsafe code, uses checked string ranges and caps line numbers at u32::MAX. Parsing is iterative and allocation-free. No panic sites, lossy casts, unordered output, partial sorting or Stage-0 traps were found. The only wildcard arm matches arbitrary string keys. Reviewed the manifest and production source without compiling or running tests.",
     "H336 static audit found zero production as casts in src/lib.rs for blaze::blaze_edition_as_cast = Deny readiness. All three occurrences are in documentation. No source changes, compilation or tests.",
-    "H344 static audit. The allocation-free reader explicitly rejects invalid UTF-8 with the existing public TbdError::NotUtf8 variant. No private vectors to migrate. No compilation or tests."
+    "H344 static audit. The allocation-free reader explicitly rejects invalid UTF-8 with the existing public TbdError::NotUtf8 variant. No private vectors to migrate. No compilation or tests.",
+    "H381 found no macro_rules! definitions under src. No source changes. Horde mode skipped local compilation and tests."
   ]
 }
