@@ -65,7 +65,7 @@ pub use durable::{
 };
 pub use fixed::{FixedIntoIter, FixedIter, FixedVec, Full};
 pub use graph::{
-    EdgeKind, GraphEdge, GraphError, GraphPlant, HandleOp, HandleSlot, MAX_GRAPH_STATES,
+    EdgeKind, EmitLeanError, GraphEdge, GraphError, GraphPlant, HandleOp, HandleSlot, MAX_GRAPH_STATES,
     MachineGraph, StateId, StateNode, emit_lean, verify_graph, verify_graph_with,
     verify_graph_with_terminals, verify_graph_with_terminals_planted,
 };

@@ -2,9 +2,7 @@
 
 use core::num::NonZeroU32;
 
-use blaze_own::cap::{CompactVec, Vec};
-use blaze_own::testing::heap;
-use blaze_own::{Arena, BrandedAlloc, DropWith, Erased, FixedString, Inline};
+use blaze_own::{BrandedAlloc, FixedString, Inline};
 use blaze_sim::{Broke, Config};
 
 use crate::{

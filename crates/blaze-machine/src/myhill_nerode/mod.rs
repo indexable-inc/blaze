@@ -35,9 +35,9 @@ pub use minimize::{
 };
 pub use verify::{MinimalityProof, verify_minimality, verify_minimality_with_terminals};
 
-use crate::fixed::FixedVec;
+use crate::fixed::{FixedVec, Full};
 use crate::graph::{
-    EdgeKind, GraphEdge, HandleOp, HandleSlot, MAX_GRAPH_STATES, MachineGraph, StateId, StateNode,
+    EdgeKind, GraphEdge, GraphError, HandleOp, HandleSlot, MAX_GRAPH_STATES, MachineGraph, StateId, StateNode,
 };
 use crate::planted::Plants;
 
@@ -64,10 +64,44 @@ pub enum MinimizeError {
     QuotientVerificationFailed(QuotientError),
 }
 
+impl MinimizeError {
+    fn states_full<T>(full: Full<T>) -> Self {
+        Self::TooManyStates { count: full.cap.saturating_add(1), max: full.cap }
+    }
+
+    fn edges_full<T>(full: Full<T>) -> Self {
+        Self::TooManyEdges { count: full.cap.saturating_add(1), max: full.cap }
+    }
+}
+
+impl From<MinimizeError> for QuotientError {
+    // The oracle can encounter the same indexing errors as the minimizer.
+    // Unwrap an existing oracle error to avoid a recursive error type.
+    fn from(error: MinimizeError) -> Self {
+        let cause = match error {
+            MinimizeError::QuotientVerificationFailed(error) => return error,
+            MinimizeError::TooManyEdges { count, max } => return QuotientError::TooManyEdges { count, max },
+            MinimizeError::TooManyStates { count, max } => GraphError::TooManyStates { count, max },
+            MinimizeError::DuplicateStateId(id) => GraphError::DuplicateStateId(id),
+            MinimizeError::InvalidEntry(id) => GraphError::InvalidEntry(id),
+            MinimizeError::InvalidEdgeSource(id) => GraphError::InvalidEdgeSource(id),
+            MinimizeError::InvalidEdgeTarget { from, to } => GraphError::InvalidEdgeTarget { from, to },
+            MinimizeError::InvalidHandleSlot { from, slot } => GraphError::InvalidHandleSlot { from, slot },
+            MinimizeError::InvalidTerminalState(id) => GraphError::InvalidTerminalState(id),
+            MinimizeError::TransitionFromTerminalState(from) => GraphError::TransitionFromTerminalState { from },
+            MinimizeError::HandleError(error) => error,
+        };
+        QuotientError::OriginalGraph(cause)
+    }
+}
+
 /// Typed error returned by the independent quotient oracle [`verify_minimality`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum QuotientError {
     InvalidOriginal,
+    OriginalGraph(GraphError),
+    TooManyEdges { count: usize, max: usize },
+    IndexOverflow { value: usize, cause: core::num::TryFromIntError },
     InvalidMetadata,
     EntryMismatch { expected: StateId, actual: Option<StateId> },
     UnmappedReachableState(StateId),
@@ -157,16 +191,11 @@ impl StateEquivalenceMap {
         self.entries.as_slice()
     }
 
-    /// Collects all original [`StateId`]s belonging to canonical equivalence class `class`.
-    pub fn class_members(&self, class: StateId) -> FixedVec<StateId, MAX_GRAPH_STATES> {
-        let mut out = FixedVec::new();
-        for entry in self.entries.as_slice() {
-            if entry.minimized == Some(class) {
-                // At most one output per entry, both vectors bounded by MAX_GRAPH_STATES.
-                let _ = out.push(entry.original);
-            }
-        }
-        out
+    /// Original [`StateId`]s belonging to `class`, in declaration order.
+    pub fn class_members(&self, class: StateId) -> impl Iterator<Item = StateId> + '_ {
+        self.entries().iter()
+            .filter(move |entry| entry.minimized == Some(class))
+            .map(|entry| entry.original)
     }
 }
 
@@ -219,8 +248,10 @@ fn find_state_idx(states: &[StateNode], id: StateId) -> Option<usize> {
 }
 
 #[inline]
-fn to_u16(val: usize) -> Option<u16> {
-    u16::try_from(val).ok()
+fn to_u16(value: usize) -> Result<u16, MinimizeError> {
+    u16::try_from(value).map_err(|cause| {
+        MinimizeError::QuotientVerificationFailed(QuotientError::IndexOverflow { value, cause })
+    })
 }
 
 fn validate_graph(graph: &MachineGraph<'_>) -> Result<usize, MinimizeError> {
@@ -310,7 +341,7 @@ impl<'a> IndexedGraph<'a> {
         let mut cursor = index.start;
         for (i, &u) in source.iter().take(graph.edges.len()).enumerate() {
             let slot = cursor.get_mut(u).ok_or(INVALID_METADATA)?;
-            *index.rows.get_mut(*slot).ok_or(INVALID_METADATA)? = to_u16(i).ok_or(INVALID_METADATA)?;
+            *index.rows.get_mut(*slot).ok_or(INVALID_METADATA)? = to_u16(i)?;
             *slot += 1;
         }
 
@@ -319,8 +350,7 @@ impl<'a> IndexedGraph<'a> {
         *index.mask.get_mut(entry).ok_or(INVALID_METADATA)? =
             graph.states.get(entry).ok_or(INVALID_METADATA)?.initial_handles;
         *index.rank.get_mut(entry).ok_or(INVALID_METADATA)? = 0;
-        let full = MinimizeError::TooManyStates { count: graph.states.len(), max: MAX_GRAPH_STATES };
-        index.order.push(entry).map_err(|_| full)?;
+        index.order.push(entry).map_err(MinimizeError::states_full)?;
         let mut head = 0;
         while let Some(&u) = index.order.as_slice().get(head) {
             head += 1;
@@ -356,8 +386,8 @@ impl<'a> IndexedGraph<'a> {
                 let known = index.mask.get_mut(v).ok_or(INVALID_METADATA)?;
                 if *rank == NONE_U16 {
                     *known = mask;
-                    *rank = to_u16(index.order.len()).ok_or(full)?;
-                    index.order.push(v).map_err(|_| full)?;
+                    *rank = to_u16(index.order.len())?;
+                    index.order.push(v).map_err(MinimizeError::states_full)?;
                 } else if *known != mask {
                     return Err(MinimizeError::HandleError(crate::graph::GraphError::HandleMaskConflict {
                         state: graph.states.get(v).ok_or(INVALID_METADATA)?.id, a: *known, b: mask,

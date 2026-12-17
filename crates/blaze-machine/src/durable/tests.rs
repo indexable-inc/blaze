@@ -28,10 +28,10 @@ impl DurableCodec for KvAnswer {
     const SCHEMA_HASH: SchemaHash = SchemaHash([0xA1; 32]);
 
     fn encode_durable(&self, out: &mut [u8]) -> Result<usize, DurableError> {
-        if out.len() < 8 {
+        let Some(value) = out.first_chunk_mut::<8>() else {
             return Err(DurableError::BufferTooSmall { needed: 8, available: out.len() });
-        }
-        out[0..8].copy_from_slice(&self.value.to_le_bytes());
+        };
+        *value = self.value.to_le_bytes();
         Ok(8)
     }
 
@@ -49,12 +49,14 @@ impl DurableRequest for KvRequest {
     type OwnedAnswer = KvAnswer;
 
     fn encode_request(&self, out: &mut [u8]) -> Result<usize, DurableError> {
-        if out.len() < 13 {
+        let Some(request) = out.first_chunk_mut::<13>() else {
             return Err(DurableError::BufferTooSmall { needed: 13, available: out.len() });
-        }
-        out[0] = self.op;
-        out[1..5].copy_from_slice(&self.key.to_le_bytes());
-        out[5..13].copy_from_slice(&self.arg.to_le_bytes());
+        };
+        let [op, fields @ ..] = request;
+        *op = self.op;
+        let (key, arg) = fields.split_at_mut(4);
+        key.copy_from_slice(&self.key.to_le_bytes());
+        arg.copy_from_slice(&self.arg.to_le_bytes());
         Ok(13)
     }
 
@@ -96,13 +98,13 @@ impl DurableCodec for WorkflowMachine {
     const SCHEMA_HASH: SchemaHash = SchemaHash([0xC3; 32]);
 
     fn encode_durable(&self, out: &mut [u8]) -> Result<usize, DurableError> {
-        if out.len() < 32 {
+        let Some(snapshot) = out.first_chunk_mut::<32>() else {
             return Err(DurableError::BufferTooSmall { needed: 32, available: out.len() });
+        };
+        let fields = [u64::from(self.step), u64::from(self.total_steps), self.acc, self.seed];
+        for (chunk, field) in snapshot.chunks_exact_mut(8).zip(fields) {
+            chunk.copy_from_slice(&field.to_le_bytes());
         }
-        out[0..8].copy_from_slice(&u64::from(self.step).to_le_bytes());
-        out[8..16].copy_from_slice(&u64::from(self.total_steps).to_le_bytes());
-        out[16..24].copy_from_slice(&self.acc.to_le_bytes());
-        out[24..32].copy_from_slice(&self.seed.to_le_bytes());
         Ok(32)
     }
 
@@ -238,7 +240,8 @@ fn durable_journal_hibernate_drop_restore_replay_matches_uninterrupted_run() {
 
         // 3. Restore from bytes after scale-to-zero and replay + continue to completion.
         let mut restored: DurableJournal<64, 64> =
-            DurableJournal::decode_cbor(&wire[..wire_len]).expect("decode hibernated journal");
+            DurableJournal::decode_cbor(codec::encoded(&wire, wire_len).unwrap())
+                .expect("decode hibernated journal");
         let mut live_phase2 = LiveKvHandler { salt, calls: 0 };
         let mut replay = DurableReplayHandler::new(&mut live_phase2, &mut restored);
         let resumed_out = drive(
@@ -260,7 +263,10 @@ fn durable_journal_hibernate_drop_restore_replay_matches_uninterrupted_run() {
         let final_len = restored
             .encode_cbor(&mut final_wire)
             .expect("encode final journal");
-        assert_eq!(&final_wire[..final_len], &oracle_wire[..oracle_wire_len]);
+        assert_eq!(
+            codec::encoded(&final_wire, final_len).unwrap(),
+            codec::encoded(&oracle_wire, oracle_wire_len).unwrap()
+        );
     });
 }
 
@@ -418,7 +424,8 @@ fn durable_snapshot_hibernate_and_direct_state_restore_matches_oracle() {
 
     // Restore journal + machine state directly from snapshot and run only remaining 5 steps!
     let restored: DurableJournal<64, 64> =
-        DurableJournal::decode_cbor(&wire[..wire_len]).expect("decode snapshot journal");
+        DurableJournal::decode_cbor(codec::encoded(&wire, wire_len).unwrap())
+            .expect("decode snapshot journal");
     assert_eq!(restored.suspend_point_id(), suspend_id);
     let resumed_machine: WorkflowMachine = restored.restore_state().expect("restore state");
     assert_eq!(resumed_machine.step, 3);
@@ -443,29 +450,27 @@ fn the_oracle_catches_corrupted_journal_bytes_and_planted_bugs() {
     let mut wire = [0u8; 1024];
     let len = journal.encode_cbor(&mut wire).unwrap();
     for cut in 0..len {
-        assert!(DurableJournal::<16, 64>::decode_cbor(&wire[..cut]).is_err());
+        assert!(DurableJournal::<16, 64>::decode_cbor(codec::encoded(&wire, cut).unwrap()).is_err());
     }
     // Hostile magic byte-string length overflows the reader offset on 64-bit
     // and does not fit usize on narrower targets.
-    let mut oversized = [0xff; 10];
-    oversized[0] = 0x87;
-    oversized[1] = 0x5b;
+    let oversized = [0x87, 0x5b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
     assert!(matches!(
         DurableJournal::<16, 64>::decode_cbor(&oversized),
         Err(DurableError::Cbor { .. })
     ));
 
     // 1. Corrupting a payload byte is caught by SHA-256 integrity check.
-    let mut corrupted = wire;
-    corrupted[len - 40] ^= 0x01;
+    let corrupted = wire.get_mut(..len).expect("encoded journal fits wire");
+    *corrupted.iter_mut().rev().nth(39).expect("payload precedes digest") ^= 0x01;
     assert_eq!(
-        DurableJournal::<16, 64>::decode_cbor(&corrupted[..len]),
+        DurableJournal::<16, 64>::decode_cbor(corrupted),
         Err(DurableError::IntegrityMismatch)
     );
     // Planted control: SkipIntegrityCheck lets the corrupted bytes slip past!
     assert!(
         DurableJournal::<16, 64>::decode_cbor_with_plant(
-            &corrupted[..len],
+            corrupted,
             Plant(DurablePlant::SkipIntegrityCheck),
         )
         .is_ok()
@@ -477,7 +482,7 @@ fn the_oracle_catches_corrupted_journal_bytes_and_planted_bugs() {
         .encode_cbor_with_plant(&mut dropped_wire, Plant(DurablePlant::DropLastEntryOnEncode))
         .unwrap();
     let bad_journal: DurableJournal<16, 64> =
-        DurableJournal::decode_cbor(&dropped_wire[..dropped_len]).unwrap();
+        DurableJournal::decode_cbor(codec::encoded(&dropped_wire, dropped_len).unwrap()).unwrap();
     assert_eq!(bad_journal.len(), 1);
 
     // 3. Replay divergence is caught loudly unless bypassed by IgnoreReplayMismatch plant.

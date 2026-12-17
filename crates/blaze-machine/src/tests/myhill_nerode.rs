@@ -33,7 +33,8 @@ fn minimization_preserves_handles_and_rejects_forged_quotients() {
     assert_eq!(verify_graph(&candidate.graph.as_machine_graph()), Ok(()));
     assert!(verify_minimality(&graph, &candidate).is_ok());
 
-    let mut oversized = [STATES[0]; MAX_GRAPH_STATES + 1];
+    let [entry, ..] = STATES;
+    let mut oversized = [entry; MAX_GRAPH_STATES + 1];
     for (i, state) in oversized.iter_mut().enumerate() {
         state.id = StateId(u16::try_from(i).unwrap());
     }
@@ -42,7 +43,8 @@ fn minimization_preserves_handles_and_rejects_forged_quotients() {
     candidate.graph.grace_max_steps = 2;
     assert!(verify_minimality(&graph, &candidate).is_err());
     candidate.graph.grace_max_steps = graph.grace_max_steps;
-    let extra = GraphEdge { from: StateId(u16::MAX), ..EDGES[2] };
+    let [_, _, stop, _] = EDGES;
+    let extra = GraphEdge { from: StateId(u16::MAX), ..stop };
     assert!(candidate.graph.edges.push(extra).is_ok());
     assert!(verify_minimality(&graph, &candidate).is_err());
 }

@@ -31,8 +31,6 @@
 //!   `bin/blaze-cfront`, checked against `pins/cfront.json` for the prefix's target, as
 //!   `<shelf>/cfront/<sha256>/blaze-cfront`, beside the clang shelf's `<shelf>/clang/<sha256>/`.
 
-#![feature(allocator_api)]
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -45,6 +43,7 @@ use blaze_fetch::unpack::{self, Limits as UnpackLimits};
 use blaze_fetch::{Blake3, Mode, PackView, SourceId};
 use blaze_manifest::layout::{Entry, Layout, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
+use blaze_mem::{Kept, Tag};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_script::input::{self, Fields, Input, InputError};
 use blaze_toolchain::implied::{ImplicitSysroot, SysrootUnits, crate_facts, first_in_cycle, implied_edges};
@@ -163,7 +162,8 @@ fn read_limited(path: &Path, limit: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     let cap = limit.checked_add(1).unwrap_or_else(|| fail("invalid file size limit"));
     file.take(cap).read_to_end(&mut bytes).unwrap_or_else(|e| fail(&format!("{}: {e}", path.display())));
-    if u64::try_from(bytes.len()) != Ok(meta.len()) {
+    let actual = u64::try_from(bytes.len()).unwrap_or_else(|e| fail(&format!("{}: file length: {e}", path.display())));
+    if actual != meta.len() {
         fail(&format!("{}: file length changed during read", path.display()));
     }
     Some(bytes)
@@ -226,7 +226,7 @@ impl Files<'_> {
                 optional(&file, fs::read_to_string(&file))
             }
             Files::Pack(view) => {
-                let file = view.read(path, std::alloc::Global)
+                let file = view.read(path, Kept(Tag::Store))
                     .unwrap_or_else(|e| fail(&format!("{path}: {}", blaze_text::Shown(&e))))?;
                 Some(String::from_utf8(file.bytes.as_slice().to_vec()).unwrap_or_else(|e| fail(&format!("{path}: {e}"))))
             }
@@ -443,7 +443,8 @@ fn fetch_crate(what: &str, name: &str, version: &str) -> Vec<u8> {
         fail(&format!("{what}: curl {url}: HTTP {status}"));
     };
     let length = archive.len();
-    if length == 0 || u64::try_from(length).map_or(true, |n| n > blaze_fetch::Limits::REAL.crate_most) {
+    let bytes = u64::try_from(length).unwrap_or_else(|e| fail(&format!("{what}: curl {url}: archive length {length}: {e}")));
+    if bytes == 0 || bytes > blaze_fetch::Limits::REAL.crate_most {
         fail(&format!("{what}: curl {url}: invalid archive length {length} (limit {limit})"));
     }
     output.stdout.truncate(length);
@@ -467,7 +468,8 @@ fn answer(side: &mut Side, id: LockId, source: &RegistrySource<'_>, alloc: Alloc
         }
         (LockSource::Registry { .. }, Origin::Workspace) => {
             let Checksum::Sha256(hex) = &p.checksum else { fail(&format!("{what}: the lock has no checksum")) };
-            let Ok(sha256) = blaze_hex::decode_lower_array::<32>(hex.as_str().as_bytes()) else { fail(&format!("{what}: a checksum that is not 64 hex digits")) };
+            let sha256 = blaze_hex::decode_lower_array::<32>(hex.as_str().as_bytes())
+                .unwrap_or_else(|e| fail(&format!("{what}: invalid Cargo.lock checksum: {e}")));
             let source_id = SourceId::Crate { name, version: &version, sha256 };
             let cached = || source.sources.and_then(|sources| {
                 let path = under(sources, &format!("{:x}", source_id.key()));
@@ -482,16 +484,16 @@ fn answer(side: &mut Side, id: LockId, source: &RegistrySource<'_>, alloc: Alloc
                 let pack: &'static [u8] = bytes.leak();
                 let view = PackView::open_source(&source_id, pack)
                     .unwrap_or_else(|e| fail(&format!("{what}: source pack {}: {}", path.display(), blaze_text::Shown(&e))));
-                if view.raw_data_len() > UnpackLimits::REAL.most_inflated
-                    || u32::try_from(view.len()).map_or(true, |n| n > UnpackLimits::REAL.pack.most_files)
-                {
+                let count = u32::try_from(view.len())
+                    .unwrap_or_else(|e| fail(&format!("{what}: source pack {} file count {}: {e}", path.display(), view.len())));
+                if view.raw_data_len() > UnpackLimits::REAL.most_inflated || count > UnpackLimits::REAL.pack.most_files {
                     fail(&format!("{what}: source pack {} exceeds crate limits", path.display()));
                 }
                 // open_source verifies raw bytes, but compressed entries (including
                 // link targets) are only checked on read. Publish none unchecked.
                 for entry in view.entries() {
                     if entry.codec != Codec::Raw || entry.mode == Mode::Submodule {
-                        entry.read_in(std::alloc::Global)
+                        entry.read_in(Kept(Tag::Store))
                             .unwrap_or_else(|e| fail(&format!("{what}: {}: {}: {}", path.display(), entry.path, blaze_text::Shown(&e))));
                     }
                 }
@@ -875,8 +877,13 @@ fn verify_vendor(dir: &str, pin: &Checksum<'_>, files: &[(String, Vec<u8>, Mode)
         }
         let name = path.strip_prefix(prefix.as_str()).unwrap_or_else(|| fail(&format!("{path}: outside {dir}")));
         let hash = expected.get(name).and_then(blaze_script::Value::as_str).unwrap_or_else(|| fail(&format!("{path}: absent from {inventory}")));
-        if *mode == Mode::Link || blaze_hex::decode_lower_array::<32>(hash.as_bytes()) != Ok(blaze_sha256::digest(bytes)) {
-            fail(&format!("{path}: symlink or checksum mismatch against {inventory}"));
+        if *mode == Mode::Link {
+            fail(&format!("{path}: symlink in {inventory}"));
+        }
+        let checksum = blaze_hex::decode_lower_array::<32>(hash.as_bytes())
+            .unwrap_or_else(|e| fail(&format!("{path}: invalid checksum in {inventory}: {e}")));
+        if checksum != blaze_sha256::digest(bytes) {
+            fail(&format!("{path}: checksum mismatch against {inventory}"));
         }
     }
     for (name, _) in expected.iter() {
@@ -1351,7 +1358,9 @@ fn main() {
     if args.check {
         let pinned = std::fs::read(&pinned_path).unwrap_or_else(|e| fail(&format!("{}: {e}", pinned_path.display())));
         // The pin file is the 64 digits and an optional LF or CRLF newline.
-        if blaze_hex::decode_lower_array::<32>(strip_pin_newline(&pinned)) != Ok(id.0) {
+        let pin = blaze_hex::decode_lower_array::<32>(strip_pin_newline(&pinned))
+            .unwrap_or_else(|e| fail(&format!("{}: invalid toolchain pin: {e}", pinned_path.display())));
+        if pin != id.0 {
             fail(&format!("{} is not {id}: rerun toolchain_cut with \"check\": false and \"write_pin\": true", pinned_path.display()));
         }
         report(format_args!("check         {} is the tree's toolchain", pinned_path.display()));
@@ -1448,18 +1457,22 @@ mod tests {
     /// An input field the cut does not take is refused by its name, before anything is read.
     #[test]
     fn an_unknown_field_is_refused_by_name() {
-        let given = blaze_script::json!({"tree": ".", "targets": ["x"], "shelf": "s", "shelves": "t"});
+        let given = blaze_script::json::parse(r#"{"tree": ".", "targets": ["x"], "shelf": "s", "shelves": "t"}"#)
+            .expect("valid test input");
         let said = input::of::<Args>(&given, "").err().expect("an unknown field is refused").0;
         assert!(said.starts_with("no field shelves (the fields are "), "{said}");
     }
 
     #[test]
     fn pin_operations_require_the_canonical_cut() {
-        for given in [blaze_script::json!({"tree": "", "shelf": "s"}), blaze_script::json!({"tree": ".", "shelf": ""})] {
-            assert!(input::of::<Args>(&given, "").is_err());
+        for json in [
+            r#"{"tree": "", "shelf": "s"}"#,
+            r#"{"tree": ".", "shelf": ""}"#,
+            r#"{"tree": ".", "shelf": "s", "write_pin": true, "check": true}"#,
+        ] {
+            let given = blaze_script::json::parse(json).expect("valid test input");
+            assert!(input::of::<Args>(&given, "").is_err(), "{json}");
         }
-        let conflict = blaze_script::json!({"tree": ".", "shelf": "s", "write_pin": true, "check": true});
-        assert!(input::of::<Args>(&conflict, "").is_err());
         for operation in ["write_pin", "check"] {
             for (overrides, accepted) in [
                 ("", true),

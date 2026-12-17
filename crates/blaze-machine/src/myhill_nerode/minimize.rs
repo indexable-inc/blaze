@@ -26,17 +26,15 @@ struct DenseEdge {
 fn intern_symbol(
     symbols: &mut FixedVec<TransitionSymbol, MAX_MINIMIZE_EDGES>,
     sym: TransitionSymbol,
-) -> Option<u16> {
+) -> Result<u16, MinimizeError> {
     for (idx, existing) in symbols.as_slice().iter().enumerate() {
         if *existing == sym {
             return to_u16(idx);
         }
     }
     let idx = to_u16(symbols.len())?;
-    if symbols.push(sym).is_err() {
-        return None;
-    }
-    Some(idx)
+    symbols.push(sym).map_err(MinimizeError::edges_full)?;
+    Ok(idx)
 }
 
 /// Runs Hopcroft `O(n log n)` partition refinement on `graph` and independently verifies the
@@ -98,15 +96,10 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
             let edge = graph.edges.get(i).ok_or(INVALID_METADATA)?;
             let v = *orig_to_reach.get(v_orig).ok_or(INVALID_METADATA)?;
             let is_cancel_cleanup = matches!(edge.kind, EdgeKind::CancelCleanup { .. });
-            let Some(sym) = intern_symbol(
+            let sym = intern_symbol(
                 &mut symbols,
                 TransitionSymbol { is_cancel_cleanup, handle_op: edge.handle_op, label: edge.label },
-            ) else {
-                return Err(MinimizeError::TooManyEdges {
-                    count: graph.edges.len(),
-                    max: MAX_MINIMIZE_EDGES,
-                });
-            };
+            )?;
             let de = DenseEdge { from: u, to: v, sym };
             let row_edges = dense_edges.as_slice().get(first_edge..).ok_or(INVALID_METADATA)?;
             if row_edges.contains(&de) {
@@ -115,12 +108,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
             if row_edges.iter().any(|e| e.sym == sym) {
                 deterministic = false;
             }
-            if dense_edges.push(de).is_err() {
-                return Err(MinimizeError::TooManyEdges {
-                    count: graph.edges.len(),
-                    max: MAX_MINIMIZE_EDGES,
-                });
-            }
+            dense_edges.push(de).map_err(MinimizeError::edges_full)?;
         }
     }
 
@@ -144,11 +132,11 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
             Some(b) => b,
             None => {
                 let b = class_rep.len();
-                class_rep.push(u_orig).map_err(|_| INVALID_METADATA)?;
+                class_rep.push(u_orig).map_err(MinimizeError::states_full)?;
                 b
             }
         };
-        *class = to_u16(b).ok_or(INVALID_METADATA)?;
+        *class = to_u16(b)?;
         *block_counts.get_mut(b).ok_or(INVALID_METADATA)? += 1;
     }
 
@@ -168,7 +156,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     let mut loc = [0usize; MAX_GRAPH_STATES];
     for (u, (&block, location)) in block_of.iter().zip(&mut loc).take(r_count).enumerate() {
         let next = cursor.get_mut(usize::from(block)).ok_or(INVALID_METADATA)?;
-        *elem.get_mut(*next).ok_or(INVALID_METADATA)? = to_u16(u).ok_or(INVALID_METADATA)?;
+        *elem.get_mut(*next).ok_or(INVALID_METADATA)? = to_u16(u)?;
         *location = *next;
         *next += 1;
     }
@@ -206,7 +194,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
         // the single largest block is also sound; pushing all initial blocks is uniform and
         // preserves O((n + m) log n)).
         for (b, queued) in in_worklist.iter_mut().take(num_blocks).enumerate() {
-            worklist.push(to_u16(b).ok_or(INVALID_METADATA)?).map_err(|_| INVALID_METADATA)?;
+            worklist.push(to_u16(b)?).map_err(MinimizeError::states_full)?;
             *queued = true;
         }
 
@@ -238,10 +226,10 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
                 for &(src, sym) in incoming.get(start..end).ok_or(INVALID_METADATA)? {
                     let head = sym_head.get_mut(usize::from(sym)).ok_or(INVALID_METADATA)?;
                     if *head == NONE_U16 {
-                        touched_syms.push(sym).map_err(|_| INVALID_METADATA)?;
+                        touched_syms.push(sym).map_err(MinimizeError::edges_full)?;
                     }
-                    let node = to_u16(nodes.len()).ok_or(INVALID_METADATA)?;
-                    nodes.push((src, *head)).map_err(|_| INVALID_METADATA)?;
+                    let node = to_u16(nodes.len())?;
+                    nodes.push((src, *head)).map_err(MinimizeError::edges_full)?;
                     *head = node;
                 }
             }
@@ -272,7 +260,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
                     let b = usize::from(block);
                     let split = split_pos.get_mut(b).ok_or(INVALID_METADATA)?;
                     if split.is_none() {
-                        touched_blocks.push(block).map_err(|_| INVALID_METADATA)?;
+                        touched_blocks.push(block).map_err(MinimizeError::states_full)?;
                     }
                     let target = split.get_or_insert(bounds.get(b).ok_or(INVALID_METADATA)?.0);
 
@@ -302,7 +290,7 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
                         return Err(INVALID_METADATA);
                     }
                     let new_b = num_blocks;
-                    let new_id = to_u16(new_b).ok_or(INVALID_METADATA)?;
+                    let new_id = to_u16(new_b)?;
                     num_blocks += 1;
                     refinement_splits = refinement_splits.checked_add(1).ok_or(INVALID_METADATA)?;
 
@@ -321,11 +309,11 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
                     }
 
                     // Hopcroft smaller-half worklist rule (both halves for non-deterministic LTS).
-                    worklist.push(new_id).map_err(|_| INVALID_METADATA)?;
+                    worklist.push(new_id).map_err(MinimizeError::states_full)?;
                     *in_worklist.get_mut(new_b).ok_or(INVALID_METADATA)? = true;
                     let queued = in_worklist.get_mut(b).ok_or(INVALID_METADATA)?;
                     if !deterministic && !*queued {
-                        worklist.push(block).map_err(|_| INVALID_METADATA)?;
+                        worklist.push(block).map_err(MinimizeError::states_full)?;
                         *queued = true;
                     }
                 }
@@ -336,8 +324,8 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     let classes = block_of.get_mut(..r_count).ok_or(INVALID_METADATA)?;
     // Optional planted bug: corrupt the quotient by merging two distinct classes.
     if plant.has(MinimizePlant::CorruptMerge) && num_blocks >= 2 {
-        let victim = to_u16(num_blocks - 1).ok_or(INVALID_METADATA)?;
-        let target = to_u16(num_blocks - 2).ok_or(INVALID_METADATA)?;
+        let victim = to_u16(num_blocks - 1)?;
+        let target = to_u16(num_blocks - 2)?;
         for class in classes.iter_mut() {
             if *class == victim {
                 *class = target;
@@ -354,8 +342,8 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     for (class, &orig) in classes.iter_mut().zip(reach_to_orig) {
         let canon = old_to_canon.get_mut(usize::from(*class)).ok_or(INVALID_METADATA)?;
         if *canon == NONE_U16 {
-            *canon = to_u16(reps.len()).ok_or(INVALID_METADATA)?;
-            reps.push(orig).map_err(|_| INVALID_METADATA)?;
+            *canon = to_u16(reps.len())?;
+            reps.push(orig).map_err(MinimizeError::states_full)?;
         }
         *class = *canon;
     }
@@ -364,12 +352,12 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     // (preserves bisimulation soundness while breaking minimality).
     if plant.has(MinimizePlant::SplitEquivalent) && reps.len() < MAX_GRAPH_STATES {
         for c in 0..reps.len() {
-            let id = to_u16(c).ok_or(INVALID_METADATA)?;
+            let id = to_u16(c)?;
             let mut members = classes.iter_mut().zip(reach_to_orig)
                 .filter(|(class, _)| **class == id);
             if let Some((class, &orig)) = members.nth(1) {
-                *class = to_u16(reps.len()).ok_or(INVALID_METADATA)?;
-                reps.push(orig).map_err(|_| INVALID_METADATA)?;
+                *class = to_u16(reps.len())?;
+                reps.push(orig).map_err(MinimizeError::states_full)?;
                 break;
             }
         }
@@ -384,12 +372,12 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
             Some(StateId(*classes.get(usize::from(rank)).ok_or(INVALID_METADATA)?))
         };
         let entry = StateMappingEntry { original: state.id, minimized: mapped };
-        map_entries.push(entry).map_err(|_| INVALID_METADATA)?;
+        map_entries.push(entry).map_err(MinimizeError::states_full)?;
     }
     let map = StateEquivalenceMap {
         entries: map_entries,
-        class_count: to_u16(reps.len()).ok_or(INVALID_METADATA)?,
-        reachable_count: to_u16(r_count).ok_or(INVALID_METADATA)?,
+        class_count: to_u16(reps.len())?,
+        reachable_count: to_u16(r_count)?,
     };
 
     // Build canonical MinimizedMachineGraph.
@@ -397,14 +385,14 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
     let mut min_edges: FixedVec<GraphEdge, MAX_MINIMIZE_EDGES> = FixedVec::new();
     for (c, &orig) in reps.as_slice().iter().enumerate() {
         let rep = graph.states.get(orig).ok_or(INVALID_METADATA)?;
-        let from_id = StateId(to_u16(c).ok_or(INVALID_METADATA)?);
+        let from_id = StateId(to_u16(c)?);
         let state = StateNode {
             id: from_id,
             name: rep.name,
             loop_state: rep.loop_state,
             initial_handles: if c == 0 { rep.initial_handles } else { 0 },
         };
-        min_states.push(state).map_err(|_| INVALID_METADATA)?;
+        min_states.push(state).map_err(MinimizeError::states_full)?;
         let first_edge = min_edges.len();
         for &row in index.outgoing(orig)? {
             let i = usize::from(row);
@@ -425,11 +413,8 @@ pub fn minimize_graph_with_terminals_unverified_with<P: Planted<MinimizePlant>>(
             };
             let new_edge = GraphEdge { from: from_id, kind, ..edge };
             let row_edges = min_edges.as_slice().get(first_edge..).ok_or(INVALID_METADATA)?;
-            if !row_edges.contains(&new_edge) && min_edges.push(new_edge).is_err() {
-                return Err(MinimizeError::TooManyEdges {
-                    count: graph.edges.len(),
-                    max: MAX_MINIMIZE_EDGES,
-                });
+            if !row_edges.contains(&new_edge) {
+                min_edges.push(new_edge).map_err(MinimizeError::edges_full)?;
             }
         }
     }

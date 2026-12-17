@@ -68,8 +68,9 @@ impl<'a> CborWriter<'a> {
     }
 
     pub(super) fn write_bytes(&mut self, b: &[u8]) -> Result<(), DurableError> {
-        let len = u64::try_from(b.len())
-            .map_err(|_| DurableError::Cbor { at: self.pos, why: "byte string length too large" })?;
+        let Ok(len) = u64::try_from(b.len()) else {
+            return Err(DurableError::Cbor { at: self.pos, why: "byte string length too large" });
+        };
         self.write_head(2, len)?;
         self.push_slice(b)
     }
@@ -110,8 +111,8 @@ impl<'a> CborReader<'a> {
 
     fn take_integer<const N: usize>(&mut self) -> Result<[u8; N], DurableError> {
         let start = self.pos;
-        self.take_slice(N)?.try_into()
-            .map_err(|_| DurableError::Cbor { at: start, why: "invalid integer length" })
+        self.take_slice(N)?.first_chunk::<N>().copied()
+            .ok_or(DurableError::Cbor { at: start, why: "invalid integer length" })
     }
 
     /// Reads a strictly canonical shortest-form RFC 8949 head for `expected_major`.
@@ -163,8 +164,9 @@ impl<'a> CborReader<'a> {
 
     pub(super) fn read_bytes(&mut self) -> Result<&'a [u8], DurableError> {
         let len_u64 = self.read_head(2)?;
-        let len = usize::try_from(len_u64)
-            .map_err(|_| DurableError::Cbor { at: self.pos, why: "byte string length too large" })?;
+        let Ok(len) = usize::try_from(len_u64) else {
+            return Err(DurableError::Cbor { at: self.pos, why: "byte string length too large" });
+        };
         self.take_slice(len)
     }
 
@@ -190,10 +192,9 @@ const SHA256_K: [u32; 64] = [
 
 fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
-        if let Ok(arr) = <[u8; 4]>::try_from(bytes) {
-            *word = u32::from_be_bytes(arr);
-        }
+    let (words, _) = block.as_chunks::<4>();
+    for (word, &bytes) in w.iter_mut().zip(words) {
+        *word = u32::from_be_bytes(bytes);
     }
     // Slide one word at a time. The next word depends on offsets 0, 1, 9 and 14.
     let mut window = w.as_mut_slice();
@@ -234,13 +235,10 @@ pub(super) fn sha256_one_shot(data: &[u8]) -> [u8; 32] {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    let mut blocks = data.chunks_exact(64);
-    for bytes in &mut blocks {
-        if let Ok(block) = <&[u8; 64]>::try_from(bytes) {
-            sha256_compress(&mut state, block);
-        }
+    let (blocks, rem) = data.as_chunks::<64>();
+    for block in blocks {
+        sha256_compress(&mut state, block);
     }
-    let rem = blocks.remainder();
     let mut pad = [0u8; 64];
     for (dst, byte) in pad.iter_mut().zip(rem.iter().copied().chain([0x80])) {
         *dst = byte;
