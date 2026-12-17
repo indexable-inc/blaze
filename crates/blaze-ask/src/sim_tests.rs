@@ -24,7 +24,7 @@ use core::fmt;
 use blaze_core::claim_table::{Claimed, TaskId};
 use blaze_ids::ContentId;
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, FixedString, FixedVec, LinearGuard, format_into};
+use blaze_own::{Alloc, DropWith, FixedString, FixedVec, LinearGuard};
 use blaze_sim::{Broke, Config, Tape};
 
 use crate::ask::{ASK_REFUSED, AskError, Asked, Asker, AskerOpts, Board, Given, Maker, Plant, Step};
@@ -210,7 +210,7 @@ fn run_case(tape: &Tape, p: P) -> Result<(), Broke> using alloc: Alloc<'static> 
     let bodies = w.early.len();
     let board = Board::new_in(64, u32::try_from(bodies).expect("at most three bodies") + 1, alloc).map_err(|e| {
         let mut text = Default::default();
-        format_into!(&mut text, "{e}");
+        fmt::write(&mut text, format_args!("{e}")).expect("format board error");
         Broke::Harness(text)
     })?;
     let observer = TaskId(u32::try_from(bodies).expect("at most three bodies"));
@@ -416,7 +416,7 @@ fn a_chain_past_the_bound_is_refused_and_ends_its_claims() {
     let (out, words) = chain_of_four(2);
     let error = out.expect_err("a chain of four under a bound of two");
     let mut why = FixedString::<256>::new();
-    format_into!(&mut why, "{error}");
+    fmt::write(&mut why, format_args!("{error}")).expect("format bound error");
     assert!(why.contains("2 deep"), "{why}");
     let refused = Given::Failed(ASK_REFUSED).word();
     assert_eq!(words, [Some(refused), Some(refused), Some(refused), None],"every claim held ended refused; fact 3 never claimed");

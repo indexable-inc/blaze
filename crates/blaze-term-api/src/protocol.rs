@@ -256,8 +256,8 @@ fn build_info_response<'a>(
     );
 
     let mut range = JsonList::with_capacity_in(2, alloc);
-    range.push(Value::Text(blaze_own::format_in!(alloc, "U+{PUA_START:04X}")));
-    range.push(Value::Text(blaze_own::format_in!(alloc, "U+{PUA_END:04X}")));
+    range.push(Value::Text(blaze_own::text::format(alloc, format_args!("U+{PUA_START:04X}"))));
+    range.push(Value::Text(blaze_own::text::format(alloc, format_args!("U+{PUA_END:04X}"))));
     map.insert(JsonText::from_str_in("pua_range", alloc), Value::List(range));
 
     Value::Map(map)
@@ -633,7 +633,7 @@ fn symbol_to_value<'a>(record: &SymbolRecord) -> Value<Alloc<'a>> using alloc: A
     let mut map = Map::with_capacity_in(12, alloc);
     insert_str(&mut map, "name", record.name.as_str());
     insert_u64(&mut map, "codepoint", u64::from(record.codepoint));
-    let cp_hex = blaze_own::format_in!(alloc, "U+{:04X}", record.codepoint);
+    let cp_hex = blaze_own::text::format(alloc, format_args!("U+{:04X}", record.codepoint));
     map.insert(JsonText::from_str_in("codepoint_hex", alloc), Value::Text(cp_hex));
 
     let mut utf8 = JsonText::with_capacity_in(4, alloc);

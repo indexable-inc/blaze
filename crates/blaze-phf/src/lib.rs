@@ -28,10 +28,6 @@
 #![deny(blaze::sans_io_core, blaze::std_use, blaze::implicit_allocator, blaze::process_static)]
 #![forbid(unsafe_code)]
 
-// The tests' growable name sets and `format!`: `core` has neither.
-#[cfg(test)]
-extern crate std;
-
 const K0: u64 = 0x243f_6a88_85a3_08d3;
 const K1: u64 = 0x1319_8a2e_0370_7344;
 const K2: u64 = 0xa409_3822_299f_31d0;
@@ -516,7 +512,7 @@ macro_rules! name_phf_table {
 
 #[cfg(test)]
 mod tests {
-    use std::{borrow::ToOwned, boxed::Box, format, string::String, vec, vec::Vec};
+    use core::mem::replace;
 
     use super::*;
 
@@ -537,19 +533,23 @@ mod tests {
 
     /// Every key lands on its own slot, and nothing else is found.
     fn check<const S: usize, const B: usize>(table: &Phf<S, B>, others: &[&str]) {
-        let mut seen = vec![false; S];
+        let mut seen = [false; S];
         for (at, key) in table.keys().iter().enumerate() {
             assert_eq!(table.get(key), Some(at), "{key:?}");
             assert_eq!(table.index_const(key.as_bytes()), Some(at), "{key:?}");
-            let slot = table.slots.iter().position(|&it| it as usize == at).expect("placed");
-            assert!(!std::mem::replace(&mut seen[slot], true), "two keys in slot {slot}");
+            let slot = table.slots.iter().position(|&it| usize::from(it) == at).expect("placed");
+            assert!(!replace(&mut seen[slot], true), "two keys in slot {slot}");
         }
         assert_eq!(table.slots.iter().filter(|&&it| it != EMPTY).count(), table.keys().len());
         for other in others {
-            let linear = table.keys().iter().position(|it| it == other);
-            assert_eq!(table.get(other), linear, "{other:?}");
-            assert_eq!(table.index_const(other.as_bytes()), linear, "{other:?}");
+            check_other(table, other);
         }
+    }
+
+    fn check_other<const S: usize, const B: usize>(table: &Phf<S, B>, other: &str) {
+        let linear = table.keys().iter().position(|&it| it == other);
+        assert_eq!(table.get(other), linear, "{other:?}");
+        assert_eq!(table.index_const(other.as_bytes()), linear, "{other:?}");
     }
 
     #[test]
@@ -565,26 +565,34 @@ mod tests {
 
     #[test]
     fn many_names() {
-        let mut rng = blaze_ids::rng::SplitMix64::new(0x6e61_6d65_73);
-        let alphabet = b"abcdefghijklmnopqrstuvwxyz_0123456789";
-        let mut names: Vec<String> = Vec::new();
-        let mut unique = std::collections::HashSet::new();
-        while names.len() < 3000 {
-            let len = 1 + rng.index(40);
-            let name: String =
-                (0..len).map(|_| alphabet[rng.index(alphabet.len())] as char).collect();
-            if unique.insert(name.clone()) {
-                names.push(name);
+        // Each starting offset has a unique first pair. Vary the length from
+        // 2 to 40 so truncation often produces another key in the table.
+        const TEXT: &str = "a0a1a2a3a4a5a6a7a8a9b0b1b2b3b4b5b6b7b8b9\
+                            c0c1c2c3c4c5c6c7c8c9d0d1d2d3d4d5d6d7d8d9\
+                            e0e1e2e3e4e5e6e7e8e9f0f1f2f3f4f5f6f7f8f9";
+        static KEYS: [&str; 3000] = {
+            let mut keys = [""; 3000];
+            let mut i = 0;
+            while i < keys.len() {
+                let (_, rest) = TEXT.split_at(i / 39);
+                keys[i] = rest.split_at(2 + i % 39).0;
+                i += 1;
             }
+            keys
+        };
+        let table: Phf<{ slots(3000) }, { buckets(3000) }> = Phf::new(&KEYS);
+        check(&table, &[]);
+        for &name in &KEYS {
+            let mut bytes = [b'_'; 41];
+            let len = name.len();
+            bytes[..len].copy_from_slice(name.as_bytes());
+            check_other(&table, core::str::from_utf8(&bytes[..=len]).expect("ASCII suffix"));
+            check_other(&table, &name[..len - 1]);
+            for byte in &mut bytes[..len] {
+                *byte = (*byte).to_ascii_uppercase();
+            }
+            check_other(&table, core::str::from_utf8(&bytes[..len]).expect("ASCII uppercase"));
         }
-        let keys: &'static [&'static str] =
-            Box::leak(names.iter().map(|it| &*Box::leak(it.clone().into_boxed_str())).collect());
-        let table: Phf<{ slots(3000) }, { buckets(3000) }> = Phf::new(keys);
-        let mut others: Vec<String> = names.iter().map(|it| format!("{it}_")).collect();
-        others.extend(names.iter().map(|it| it[..it.len() - 1].to_owned()));
-        others.extend(names.iter().map(|it| it.to_uppercase()));
-        let others: Vec<&str> = others.iter().map(String::as_str).collect();
-        check(&table, &others);
     }
 
     #[test]
@@ -649,7 +657,7 @@ mod tests {
     fn value_hash_as_written(bytes: &[u8]) -> u64 {
         const K: u64 = 0xf135_7aea_2e62_a9c5;
         let step = |h: u64, word: u64| (h ^ word).wrapping_mul(K).rotate_left(26);
-        let mut h = (bytes.len() as u64).wrapping_mul(K);
+        let mut h = u64::try_from(bytes.len()).expect("length fits u64").wrapping_mul(K);
         let mut words = bytes.chunks_exact(8);
         for word in &mut words {
             h = step(h, u64::from_le_bytes(word.try_into().expect("8 bytes")));
@@ -672,8 +680,10 @@ mod tests {
         let mut rng = blaze_ids::rng::SplitMix64::new(0x6e61_6d65_68);
         for len in 0..80 {
             for _ in 0..50 {
-                let bytes: Vec<u8> = (0..len).map(|_| rng.index(256) as u8).collect();
-                assert_eq!(name_hash(&bytes), value_hash_as_written(&bytes), "{bytes:?}");
+                let mut buffer = [0u8; 80];
+                let bytes = &mut buffer[..len];
+                rng.fill(bytes);
+                assert_eq!(name_hash(bytes), value_hash_as_written(bytes), "{bytes:?}");
             }
         }
         for name in ["", "a", "self", "abcdefgh", "abcdefghi", "ünïcödé"] {
@@ -712,9 +722,9 @@ mod tests {
         }
         // A hash given for other bytes finds nothing: the key is compared.
         assert_eq!(BY_NAME.index_by_name_hash(name_hash(b"fn"), b"let"), None);
-        let mut seen = vec![false; KEYWORDS.len()];
+        let mut seen = [false; KEYWORDS.len()];
         for at in BY_NAME.slots.iter().filter(|&&it| it != EMPTY) {
-            assert!(!std::mem::replace(&mut seen[*at as usize], true), "key {at} placed twice");
+            assert!(!replace(&mut seen[usize::from(*at)], true), "key {at} placed twice");
         }
         assert!(seen.iter().all(|&it| it), "every key placed");
     }
@@ -722,10 +732,15 @@ mod tests {
     #[test]
     fn bytes_eq_is_slice_eq() {
         blaze_sim::check(blaze_sim::Config::DEFAULT, |tape| {
-            let a: Vec<u8> = tape.vec(0..=7, "a", |tape| tape.int_in(0..=3, "byte"));
-            let b: Vec<u8> = tape.vec(0..=7, "b", |tape| tape.int_in(0..=3, "byte"));
-            assert_eq!(bytes_eq(&a, &b), a == b);
-            assert!(bytes_eq(&a, &a));
+            let mut a = [0u8; 7];
+            let mut b = [0u8; 7];
+            let a = &mut a[..tape.int_in(0..=7usize, "a")];
+            let b = &mut b[..tape.int_in(0..=7usize, "b")];
+            for byte in a.iter_mut().chain(b.iter_mut()) {
+                *byte = tape.int_in(0..=3, "byte");
+            }
+            assert_eq!(bytes_eq(a, b), a == b);
+            assert!(bytes_eq(a, a));
         });
     }
 }

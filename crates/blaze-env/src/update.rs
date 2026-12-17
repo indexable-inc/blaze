@@ -203,13 +203,15 @@ pub fn plan_env_update<'a>(
     }
     let mut next_pkgs = ArenaGuard::new();
     for spec in manifest.packages.as_slice() {
-        let index = candidates.as_slice().binary_search_by(|v| {
+        let Ok(index) = candidates.as_slice().binary_search_by(|v| {
             (v.locked.name, v.locked.target).cmp(&(spec.name, spec.target))
-        }).map_err(|_| EnvError::MissingAttestation {
-            what: "verified package artifact matching manifest entry",
-        })?;
-        let locked = candidates.as_slice().get(index).ok_or(EnvError::MissingAttestation {
-            what: "verified package artifact matching manifest entry",
+        }) else {
+            return Err(EnvError::MissingAttestation {
+                what: "verified package artifact matching manifest entry",
+            });
+        };
+        let locked = candidates.as_slice().get(index).ok_or(EnvError::InvalidLedger {
+            what: "verified package index out of range",
         })?.as_locked();
         with alloc = arena.alloc() { next_pkgs.append(locked) }?;
 

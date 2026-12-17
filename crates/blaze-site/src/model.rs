@@ -724,7 +724,7 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
 
     /// Parse `page.<hash>.json` iteratively using zero-AST `blaze_json::Reader`.
     pub fn parse_json(bytes: &[u8], storage: A) -> Result<Self, SiteError> {
-        let mut r = Reader::new_in(bytes, Limits::SHIPPED, storage).map_err(|_| SiteError::JsonParse)?;
+        let mut r = Reader::new_in(bytes, Limits::SHIPPED, storage).map_err(SiteError::Json)?;
         let mut model = Self::empty_in(storage);
         let erased = Erased::new(storage);
 
@@ -783,7 +783,7 @@ impl<A: Allocator + Copy + 'static> PageModel<A> {
 // =============================================================================
 
 fn next_ev<'t, A: Allocator>(r: &mut Reader<'t, A>) -> Result<Option<Event<'t>>, SiteError> {
-    r.next().map(|opt| opt.map(|i| i.event)).map_err(|_| SiteError::JsonParse)
+    r.next().map(|opt| opt.map(|i| i.event)).map_err(SiteError::Json)
 }
 
 fn expect_event<A: Allocator>(r: &mut Reader<'_, A>, expected: Event<'_>) -> Result<(), SiteError> {
@@ -846,11 +846,11 @@ fn read_u32<A: Allocator>(r: &mut Reader<'_, A>) -> Result<u32, SiteError> {
     model_integer(next_ev(r)?.ok_or(SiteError::JsonParse)?)
 }
 
-fn model_integer<T: TryFrom<i128>>(event: Event<'_>) -> Result<T, SiteError> {
+fn model_integer<T: TryFrom<i128, Error = core::num::TryFromIntError>>(event: Event<'_>) -> Result<T, SiteError> {
     let Event::Int(n) = event else {
         return Err(SiteError::JsonParse);
     };
-    T::try_from(n.as_i128()).map_err(|_| SiteError::JsonParse)
+    T::try_from(n.as_i128()).map_err(SiteError::Integer)
 }
 
 fn read_number_list<A: Allocator, T>(

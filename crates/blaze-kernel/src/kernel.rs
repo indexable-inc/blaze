@@ -1054,6 +1054,8 @@ pub trait ProofProducer {
 /// Typed error returned whenever a certificate fails verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelError {
+    /// A proof count or index exceeds the width of its representation.
+    IndexOverflow(core::num::TryFromIntError),
     /// Allocator failure inside verification scratch.
     AllocFailed,
     /// Certificate BLAKE3 digest did not match its recomputed canonical commitment (tampering).
@@ -1104,6 +1106,12 @@ pub enum KernelError {
     CrossGameAliasViolation { res: ResourceId },
     /// Cross-game call passed a resource whose scope does not outlive the callee's scope.
     ScopeOutlivesViolation { caller_scope: ScopeId, callee_scope: ScopeId },
+}
+
+impl From<core::num::TryFromIntError> for KernelError {
+    fn from(cause: core::num::TryFromIntError) -> Self {
+        Self::IndexOverflow(cause)
+    }
 }
 
 impl From<AllocFailure> for KernelError {
@@ -1197,7 +1205,9 @@ impl ProofKernel {
                     usage.erased = true;
                 }
                 QttCheckOp::BranchBegin => {
-                    branches.try_push(Branch::Before(state)).map_err(|_| invalid)?;
+                    if branches.try_push(Branch::Before(state)).is_err() {
+                        return Err(invalid);
+                    }
                 }
                 QttCheckOp::BranchAlt => {
                     let top = branches.as_mut_slice().last_mut().ok_or(invalid)?;
@@ -1272,10 +1282,7 @@ impl ProofKernel {
         if steps.is_empty() {
             return Err(KernelError::EmptyProof);
         }
-        let steps_checked = u32::try_from(steps.len()).map_err(|_| KernelError::InvalidRuleApplication {
-            step: u32::MAX,
-            rule: RuleId(0),
-        })?;
+        let steps_checked = u32::try_from(steps.len())?;
         let expected_digest = compute_proof_tree_digest(tree.goal, steps);
         if tree.digest != expected_digest {
             return Err(KernelError::DigestMismatch);
@@ -1303,9 +1310,10 @@ impl ProofKernel {
                 }
                 StepDerivation::Derived { rule, premise_len, premises } => {
                     let clause = if sorted_rules {
-                        rules.binary_search_by_key(&rule, |r| r.id)
-                            .map_err(|_| KernelError::UnknownRule(rule))
-                            .and_then(|i| rules.get(i).ok_or(KernelError::UnknownRule(rule)))?
+                        let Ok(i) = rules.binary_search_by_key(&rule, |r| r.id) else {
+                            return Err(KernelError::UnknownRule(rule));
+                        };
+                        rules.get(i).ok_or(KernelError::UnknownRule(rule))?
                     } else if let Some(clause) = rules.iter().find(|r| r.id == rule) {
                         clause
                     } else {
@@ -1379,8 +1387,7 @@ impl ProofKernel {
         if terms.is_empty() || steps.is_empty() {
             return Err(KernelError::EmptyProof);
         }
-        let steps_checked = u32::try_from(steps.len())
-            .map_err(|_| KernelError::InvalidEqStep { step: u32::MAX })?;
+        let steps_checked = u32::try_from(steps.len())?;
         let expected_digest = compute_eq_proof_digest(proof.lhs_term, proof.rhs_term, terms, steps);
         if proof.digest != expected_digest {
             return Err(KernelError::DigestMismatch);
@@ -1397,14 +1404,14 @@ impl ProofKernel {
         let term_hashes = CompactVec::<DefHash>::try_with_capacity(term_count)?;
         let mut guard_hashes = blaze_own::LinearGuard::new(term_hashes, |v| v.drop_with(alloc));
         for (i, node) in terms.iter().enumerate() {
-            let i_u32 = u32::try_from(i).map_err(|_| KernelError::InvalidEqTerm { term: u32::MAX })?;
+            let i_u32 = u32::try_from(i)?;
             let arity = usize::from(node.arity);
             let mut ch = [DefHash::ZERO; MAX_ENODE_ARITY];
             // Only preceding nodes have hashes, so a successful lookup also proves acyclicity.
             let invalid = KernelError::InvalidEqTerm { term: i_u32 };
             let children = ch.get_mut(..arity).ok_or(invalid)?;
             for (dst, &child) in children.iter_mut().zip(node.args.iter()) {
-                let index = usize::try_from(child).map_err(|_| invalid)?;
+                let index = usize::try_from(child)?;
                 *dst = *guard_hashes.as_slice().get(index).ok_or(invalid)?;
             }
             let h = hash_eq_term(node.op, children);
@@ -1426,7 +1433,7 @@ impl ProofKernel {
         let mut guard_proven = blaze_own::LinearGuard::new(proven, |v| v.drop_with(alloc));
         let term_hash = |term: u32| {
             let invalid = KernelError::InvalidEqTerm { term };
-            let index = usize::try_from(term).map_err(|_| invalid)?;
+            let index = usize::try_from(term)?;
             guard_hashes.as_slice().get(index).copied().ok_or(invalid)
         };
 
@@ -1434,7 +1441,7 @@ impl ProofKernel {
             let invalid = KernelError::InvalidEqStep { step: idx_u32 };
             let prior = |referenced: u32| {
                 let error = KernelError::NonTopologicalStep { step: idx_u32, referenced };
-                let index = usize::try_from(referenced).map_err(|_| error)?;
+                let index = usize::try_from(referenced)?;
                 guard_proven.as_slice().get(index).copied().ok_or(error)
             };
             let pair = match step {
@@ -1457,8 +1464,8 @@ impl ProofKernel {
                     (a, c)
                 }
                 EqStep::Cong { lhs, rhs, arity, arg_steps } => {
-                    let lt = terms.get(usize::try_from(lhs).map_err(|_| invalid)?).ok_or(invalid)?;
-                    let rt = terms.get(usize::try_from(rhs).map_err(|_| invalid)?).ok_or(invalid)?;
+                    let lt = terms.get(usize::try_from(lhs)?).ok_or(invalid)?;
+                    let rt = terms.get(usize::try_from(rhs)?).ok_or(invalid)?;
                     if lt.op != rt.op || lt.arity != arity || rt.arity != arity {
                         return Err(KernelError::InvalidEqStep { step: idx_u32 });
                     }
@@ -1472,8 +1479,8 @@ impl ProofKernel {
                     (lhs, rhs)
                 }
                 EqStep::Axiom { rule_id, lhs, rhs } => {
-                    let lh = term_hash(lhs).map_err(|_| invalid)?;
-                    let rh = term_hash(rhs).map_err(|_| invalid)?;
+                    let lh = term_hash(lhs)?;
+                    let rh = term_hash(rhs)?;
                     if !trusted.contains(&(rule_id, lh, rh))
                         && !trusted.contains(&(rule_id, rh, lh))
                     {
@@ -1652,8 +1659,7 @@ impl ProofKernel {
         let mut closed_scopes = [ScopeId(0); MAX_TRACKED_RESOURCES];
         let mut closed_len = 0usize;
 
-        let end_idx = u32::try_from(ops.len())
-            .map_err(|_| KernelError::ResourceViolation { op_index: u32::MAX })?;
+        let end_idx = u32::try_from(ops.len())?;
         for (op_index, &op) in (0..end_idx).zip(ops.iter()) {
             let violation = KernelError::ResourceViolation { op_index };
             let entries = resources.get_mut(..res_len).ok_or(violation)?;
@@ -1954,8 +1960,7 @@ impl ProofKernel {
         let mut h = Blake3Hasher::on(Engine::SCALAR, Mode::Hash);
         h.update(DOMAIN_COMPOSITION);
         h.update(caller.proof.proof_digest.as_bytes());
-        let callee_count = u32::try_from(calls.len())
-            .map_err(|_| KernelError::InvalidBoundaryContract)?;
+        let callee_count = u32::try_from(calls.len())?;
         let sorted_outlives = verified_outlives.iter()
             .zip(verified_outlives.iter().skip(1))
             .all(|(a, b)| a <= b);
@@ -2070,7 +2075,7 @@ impl ProofKernel {
             if let Some(k) = groups.iter().position(Option::is_none) {
                 return Err(KernelError::InvalidCallSlot {
                     caller_slot: u8::MAX,
-                    callee_slot: u8::try_from(k).map_err(|_| KernelError::InvalidBoundaryContract)?,
+                    callee_slot: u8::try_from(k)?,
                 });
             }
         }

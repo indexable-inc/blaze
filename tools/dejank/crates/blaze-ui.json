@@ -1,5 +1,6 @@
 {
   "crate": "blaze-ui",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 6,
   "last_pr": 4177,
@@ -128,6 +129,22 @@
       "files": [
         "crates/blaze-ui/src/slug.rs"
       ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "Remove GPU procedural macros, allocator formatting macros and lossy integer closures.",
+      "mechanism": "Use compile-time gpu layouts and checked descriptors, direct text formatting and typed capacity versus glyph errors.",
+      "files": [
+        "crates/blaze-ui/src/draw.rs",
+        "crates/blaze-ui/src/error.rs",
+        "crates/blaze-ui/src/layout.rs",
+        "crates/blaze-ui/src/lib.rs",
+        "crates/blaze-ui/src/shaders.rs",
+        "crates/blaze-ui/src/slug.rs",
+        "crates/blaze-ui/src/virtual_list.rs",
+        "crates/blaze-ui/src/workbench.rs"
+      ]
     }
   ],
   "open": [
@@ -158,6 +175,7 @@
     "H249 (#4127) verified cross-crate signature parity and replaced Stage-0-incompatible div_ceil in slug.rs (source-only audit; compilation and tests deferred per Horde directive).",
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review found no production as casts. Public vector types and their direct builders retain blaze_own::Vec. PathBuilder.cur and done transfer into finish(), saved_paint and combined_paint transfer into LayoutEngine.paint_order, and tabs_of returns its output vector directly. No compilation or tests ran.",
-    "H405 migrated UI, dock, layout, canvas, shaping, Slug and test vectors to cap::Vec with owner teardown or guards. PathBuilder finishes directly into Outline. Patch and binding pushes propagate allocation failures. Site callers use slices and explicit allocation. External blaze-shell uses only unchanged shader APIs. Guarded test contexts, counters and relation targets on unwind, copied glyphs before spawning, reused fallible event draining and removed is_some_and. Static review only."
+    "H405 migrated UI, dock, layout, canvas, shaping, Slug and test vectors to cap::Vec with owner teardown or guards. PathBuilder finishes directly into Outline. Patch and binding pushes propagate allocation failures. Site callers use slices and explicit allocation. External blaze-shell uses only unchanged shader APIs. Guarded test contexts, counters and relation targets on unwind, copied glyphs before spawning, reused fallible event draining and removed is_some_and. Static review only.",
+    "H442 static audit only. The site uses the #4274 slice and allocation APIs. Shell shader interfaces and raw and typed resource slots are preserved."
   ]
 }

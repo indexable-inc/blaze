@@ -203,7 +203,7 @@ pub enum PinsWhy {
     /// More than [`MOST_PROGRAMS`] programs in a row.
     TooMany,
     /// A digest neither `PENDING` nor 64 lower-case hex digits.
-    Digest,
+    Digest(blaze_hex::DecodeError),
     /// `digest` and `size` not both pending or both pinned.
     HalfPinned,
 }
@@ -224,7 +224,7 @@ impl fmt::Display for PinsError<'_> {
             PinsWhy::BadName => write!(f, "`{found}` is not of a name's form")?,
             PinsWhy::TwoPrograms => write!(f, "`{found}` is listed twice in one platform's programs")?,
             PinsWhy::TooMany => write!(f, "more than {MOST_PROGRAMS} programs in one platform")?,
-            PinsWhy::Digest => write!(f, "`{found}` is neither {PENDING} nor 64 lower-case hex digits")?,
+            PinsWhy::Digest(why) => write!(f, "`{found}` is neither {PENDING} nor 64 lower-case hex digits: {why}")?,
             PinsWhy::HalfPinned => write!(f, "`digest` and `size` must be both {PENDING} or both pinned")?,
         }
         f.write_str(" (D192)")
@@ -495,7 +495,9 @@ impl<'t, 'a> Parse<'t, 'a> {
                             return Err(self.error(triple, PinsWhy::TwoKeys));
                         }
                         let row = self.row(platform)?;
-                        rows.push(row).map_err(|_| self.error(triple, PinsWhy::Shape("at most one row per platform")))?;
+                        rows.push(row).map_err(|full| {
+                            self.error(full.value.platform.triple(), PinsWhy::Shape("at most one row per platform"))
+                        })?;
                     }
                 }
             }
@@ -523,7 +525,8 @@ impl<'t, 'a> Parse<'t, 'a> {
                     digest_at = self.at;
                     digest = match text {
                         PENDING => Pinned::Pending,
-                        hex => Pinned::Is(blaze_hex::decode_lower_array::<32>(hex.as_bytes()).map_err(|_| self.error(hex, PinsWhy::Digest))?),
+                        hex => Pinned::Is(blaze_hex::decode_lower_array::<32>(hex.as_bytes())
+                            .map_err(|why| self.error(hex, PinsWhy::Digest(why)))?),
                     };
                 }
                 "size" => {

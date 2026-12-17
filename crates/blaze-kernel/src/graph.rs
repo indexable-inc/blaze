@@ -224,7 +224,9 @@ pub enum GraphError {
     /// A supplied child [`NodeIdx`] is out of bounds for this graph.
     InvalidChild { raw: u32, len: u32 },
     /// Graph reached maximum `u32` node count.
-    NodeIndexOverflow,
+    NodeIndexOverflow { count: usize },
+    /// Exclusive payload offsets are stored as u32.
+    PayloadOverflow { bytes: usize },
 }
 
 impl From<AllocFailure> for GraphError {
@@ -392,7 +394,9 @@ impl<'id> KernelGraph<'id> {
 
     /// Computes the canonical BLAKE3 [`DefHash`] for `input` without mutating the graph.
     pub fn compute_hash(&self, input: &NodeInput<'_, 'id>) -> Result<DefHash, GraphError> {
-        let len_u32 = u32::try_from(self.len()).map_err(|_| GraphError::NodeIndexOverflow)?;
+        let Ok(len_u32) = u32::try_from(self.len()) else {
+            return Err(GraphError::NodeIndexOverflow { count: self.len() });
+        };
         let hashes = self.hashes();
         let mut h = Blake3Hasher::on(Engine::SCALAR, Mode::Hash);
         let dom_len = u64::try_from(DOMAIN_NODE.len()).unwrap_or(u64::MAX);
@@ -437,15 +441,19 @@ impl<'id> KernelGraph<'id> {
         };
 
         let prev_len = self.nodes.len();
-        let raw_idx = u32::try_from(prev_len).map_err(|_| GraphError::NodeIndexOverflow)?;
+        let Ok(raw_idx) = u32::try_from(prev_len) else {
+            return Err(GraphError::NodeIndexOverflow { count: prev_len });
+        };
         if raw_idx == u32::MAX {
-            return Err(GraphError::NodeIndexOverflow);
+            return Err(GraphError::NodeIndexOverflow { count: prev_len });
         }
         let idx = NodeIdx::new(raw_idx, alloc.brand());
 
         let prev_bytes = self.payloads.len();
         let end = prev_bytes.checked_add(input.payload.len()).ok_or(GraphError::AllocFailed)?;
-        let payload_end = u32::try_from(end).map_err(|_| GraphError::AllocFailed)?;
+        let Ok(payload_end) = u32::try_from(end) else {
+            return Err(GraphError::PayloadOverflow { bytes: end });
+        };
         with alloc = erased.handle() { self.payloads.try_extend_from_slice(input.payload) }?;
         let row: NodeColumns = (hash, input.kind, input.qty, input.op_tag, input.aux, payload_end);
         let pushed = with alloc = erased.handle() { self.nodes.try_push(row) };

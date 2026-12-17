@@ -66,6 +66,19 @@
       "files": [
         "crates/blaze-cond/src/portable.rs"
       ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "Remove Rust std, numeric casts and user macros from src. Use bounded test buffers, frame storage and typed simulation controls. Preserve domain errors in cfg parsing and space construction.",
+      "files": [
+        "crates/blaze-cond/src/cfg.rs",
+        "crates/blaze-cond/src/error.rs",
+        "crates/blaze-cond/src/lib.rs",
+        "crates/blaze-cond/src/space.rs",
+        "crates/blaze-cond/src/tests/mod.rs",
+        "crates/blaze-cond/src/tests/space.rs"
+      ]
     }
   ],
   "open": [
@@ -76,6 +89,15 @@
         "crates/blaze-cond/src/cfg.rs"
       ],
       "blocked_by": "Follow-up caller migration in crates/blaze-unit-graph/src/cfg_matrix.rs"
+    },
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "examples/cost.rs still uses 17 numeric as f64 casts in timing and rate calculations.",
+      "files": [
+        "crates/blaze-cond/examples/cost.rs"
+      ],
+      "blocked_by": "Example changes are outside H442 ownership."
     }
   ],
   "placement": {
@@ -91,6 +113,8 @@
     "H249 (#4127) replaced Stage-0-incompatible div_ceil in bdd.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive).",
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review found no production blaze_own::Vec or `as` casts. Arena-backed BDD columns already use cap::CompactVec.",
-    "H405 static audit found fallible cap::CompactVec growth, arena teardown and guarded scratch. Frame enums describe traversal steps. No legacy containers or production unwrap, expect, panic or unchecked indexing found."
-  ]
+    "H405 static audit found fallible cap::CompactVec growth, arena teardown and guarded scratch. Frame enums describe traversal steps. No legacy containers or production unwrap, expect, panic or unchecked indexing found.",
+    "H442 static review. PR #4274 changed this ledger only. The cost example uses bstd and has no Rust std paths. No builds or tests ran."
+  ],
+  "edition_2026_11_ready": false
 }

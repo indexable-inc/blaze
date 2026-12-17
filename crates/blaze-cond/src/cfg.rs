@@ -185,17 +185,19 @@ impl<'s> Literal<'s> {
     /// Replay a validated literal into the exact byte count from the first walk.
     fn write<'b>(self, out: &'b mut [u8]) -> Result<&'b str, ParseError> {
         let mut remaining = Some(&mut *out);
-        self.walk(|c| {
+        let _literal = self.walk(|c| {
             remaining = remaining.take().and_then(|tail| {
                 let len = c.len_utf8();
-                c.encode_utf8(tail.get_mut(..len)?);
+                let _encoded = c.encode_utf8(tail.get_mut(..len)?);
                 tail.get_mut(len..)
             });
         })?;
         if !matches!(remaining, Some(rest) if rest.is_empty()) {
             return Err(ParseError::NeedsArena { at: self.at });
         }
-        core::str::from_utf8(out).map_err(|_| ParseError::InvalidEscape { at: self.at })
+        // Decoded byte offsets need not match the escaped source. Name the literal itself.
+        let Ok(value) = core::str::from_utf8(out) else { return Err(ParseError::InvalidEscape { at: self.at }) };
+        Ok(value)
     }
 }
 
@@ -269,7 +271,7 @@ fn read<'s, S: Sink<'s>>(text: &'s str, sink: &mut S, strings: Option<Arena<'s>>
         let mut value = match tok {
             Tok::Ident(name) => match lexer.peek() {
                 Tok::Open => {
-                    lexer.next();
+                    let _token = lexer.next();
                     let fun = match name {
                         "all" => Fun::All,
                         "any" => Fun::Any,
@@ -284,17 +286,17 @@ fn read<'s, S: Sink<'s>>(text: &'s str, sink: &mut S, strings: Option<Arena<'s>>
                         if fun == Fun::Not {
                             return Err(ParseError::NotArity { at });
                         }
-                        lexer.next();
+                        let _token = lexer.next();
                         let empty = sink.start(fun);
                         sink.close(fun, empty, 0)
                     } else {
                         let opened = Opened { fun, count: 0, at, acc: sink.start(fun) };
-                        open.push(opened).map_err(|_| ParseError::TooDeep { at })?;
+                        open.push(opened).map_err(|full| ParseError::TooDeep { at: full.value.at })?;
                         continue;
                     }
                 }
                 Tok::Eq => {
-                    lexer.next();
+                    let _token = lexer.next();
                     let (value, vat) = lexer.next();
                     if value != Tok::Quote {
                         return Err(if value == Tok::End { ParseError::End { at: vat } } else { ParseError::Unexpected { at: vat } });
@@ -335,7 +337,7 @@ fn read<'s, S: Sink<'s>>(text: &'s str, sink: &mut S, strings: Option<Arena<'s>>
             let close = match tok {
                 Tok::Comma => {
                     if lexer.peek() == Tok::Close {
-                        lexer.next();
+                        let _token = lexer.next();
                         true
                     } else {
                         false
@@ -353,7 +355,7 @@ fn read<'s, S: Sink<'s>>(text: &'s str, sink: &mut S, strings: Option<Arena<'s>>
                 }
                 break;
             }
-            open.pop();
+            let _closed = open.pop().ok_or(ParseError::Unexpected { at })?;
             if fun == Fun::Not && count != 1 {
                 return Err(ParseError::NotArity { at: fat });
             }
@@ -602,7 +604,7 @@ pub fn lower<'a>(
             }
             Op::All(n) | Op::Any(n) => {
                 let all = matches!(op, Op::All(_));
-                let n = usize::try_from(n).map_err(|_| CondError::MalformedExpr { at })?;
+                let n = blaze_int::idx(n);
                 // Pop the deepest variables first. Folding a flat list in
                 // ascending variable order rebuilds every prefix, costing
                 // quadratic nodes even though the final diagram is linear.

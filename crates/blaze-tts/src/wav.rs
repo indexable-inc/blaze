@@ -9,7 +9,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 
 use crate::{
     TtsError,
-    num::{f32_clamp, f32_sanitize, f32_to_i16_pcm},
+    num::{f32_clamp, f32_sanitize, f32_to_i16_pcm, usize_to_u32},
 };
 
 /// Standard canonical RIFF/WAVE header length in bytes.
@@ -250,8 +250,8 @@ pub fn encode_wav(
         .len()
         .checked_mul(bytes_per_sample)
         .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
-    let data_bytes = u32::try_from(data_bytes_usize)
-        .map_err(|_| TtsError::InvalidAudioFormat { rate, channels })?;
+    let data_bytes = usize_to_u32(data_bytes_usize)
+        .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
     let riff_chunk_size = data_bytes
         .checked_add(36)
         .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;

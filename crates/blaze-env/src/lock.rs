@@ -204,9 +204,11 @@ impl<'a> VerifiedEnvLock<'a> {
         let mut matched = [0u64; MAX_LOCK_PACKAGES / 64];
         for spec in packages {
             let rows = self.lock.packages.as_slice();
-            let index = rows.binary_search_by(|pkg| {
+            let Ok(index) = rows.binary_search_by(|pkg| {
                 (pkg.name, pkg.target).cmp(&(spec.name, spec.target))
-            }).map_err(|_| EnvError::MissingAttestation { what: "manifest package and target" })?;
+            }) else {
+                return Err(EnvError::MissingAttestation { what: "manifest package and target" });
+            };
             let bit = 1u64 << (index % 64);
             let word = matched.get_mut(index / 64).ok_or(EnvError::BoundsExceeded {
                 what: "lockfile packages",

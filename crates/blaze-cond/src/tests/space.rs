@@ -1,9 +1,9 @@
 //! A space of real shape: three targets, two features with an implication, a switch; what it
 //! allows, how a witness reads, the printed form, and that two builders agree.
 
-use std::{format, string::String};
+use core::fmt::Write;
 
-use blaze_own::Arena;
+use blaze_own::{Arena, FixedString};
 
 use super::output;
 use crate::cfg;
@@ -50,7 +50,7 @@ fn a_space_cannot_intern_an_out_of_domain_variable() {
     assert_eq!(space.target_of(&[(Var::new(0), true), (Var::new(0), true)]), Some("host"));
     assert_eq!(space.target_of(&[(Var::new(0), false), (Var::new(0), true)]), None);
     assert_eq!(space.target_of(&[(Var::new(0), true), (Var::new(1), false)]), None);
-    assert!(space.describe(&[(Var::new(1), true)], &mut String::new()).is_err());
+    assert!(space.describe(&[(Var::new(1), true)], &mut FixedString::<2048>::new()).is_err());
 }
 
 const LINUX: &[Atom<'static>] = &[
@@ -127,9 +127,9 @@ fn a_witness_reads_as_a_configuration() {
     let mut witness = output::<(crate::Var, bool)>(alloc);
     let found = with alloc = alloc { bdd.any_sat(arena, f, valid, &mut witness).unwrap() };
     assert!(found);
-    let mut text = String::new();
+    let mut text = FixedString::<2048>::new();
     space.describe(&witness, &mut text).unwrap();
-    assert_eq!(text, "`test` off, feature `tokio/full` on, feature `tokio/rt` on, target x86_64-pc-windows-msvc");
+    assert_eq!(text.as_str(), "`test` off, feature `tokio/full` on, feature `tokio/rt` on, target x86_64-pc-windows-msvc");
 }
 
 #[test]
@@ -150,17 +150,16 @@ fn the_printed_form_says_the_same_within_valid() {
         let lo = bdd.and(arena, f, valid).unwrap();
         let hi = bdd.or(arena, f, valid.not()).unwrap();
         cover.compute(arena, &mut bdd, lo, hi, 1 << 16).unwrap();
-        let mut printed = String::new();
+        let mut printed = FixedString::<2048>::new();
         cover.write_cfg(&space, "tokio", &mut printed).unwrap();
         let back = lower(arena, &printed, &space, &mut bdd);
         let back_valid = bdd.and(arena, back, valid).unwrap();
         assert_eq!(back_valid, lo, "`{text}` printed as `{printed}`");
         // Exact: the cover of f alone, when f is small.
         cover.compute(arena, &mut bdd, f, f, 1 << 16).unwrap();
-        let mut exact = String::new();
+        let mut exact = FixedString::<2048>::new();
         cover.write_cfg(&space, "tokio", &mut exact).unwrap();
         assert_eq!(lower(arena, &exact, &space, &mut bdd), f, "`{text}` printed exactly as `{exact}`");
-        std::println!("{text}  =>  within valid: {printed};  exactly: {exact}");
     }
     let unix = lower(arena, r#"any(target_os = "linux", target_os = "macos")"#, &space, &mut bdd);
     let lo = bdd.and(arena, unix, valid).unwrap();
@@ -204,7 +203,9 @@ fn malformed_predicates_are_refused_by_place() {
     assert_eq!(err("all(a, any(), all(),)"), None);
     let (expr, end) = cfg::parse_prefix(arena, r#"unix, derive(Debug)"#).unwrap();
     assert_eq!((expr.ops.len(), end), (1, 4));
-    let _ = format!("{:?}", expr.ops);
+    let mut debug = FixedString::<256>::new();
+    write!(debug, "{:?}", expr.ops).unwrap();
+    assert!(!debug.is_empty());
     // The allocation-free readers refuse at the same places, and read a lone atom.
     for text in ["all(unix", "foo(unix)", "not(a, b)", "not()", "a = b", r#"feature = "x" junk"#] {
         assert_eq!(cfg::holds(text, |_| true).err(), err(text), "`{text}`");
@@ -222,7 +223,17 @@ fn malformed_predicates_are_refused_by_place() {
     }
     assert_eq!(cfg::lone_atom("_α2"), Ok(Some(Atom::flag("_α2"))));
     assert_eq!(cfg::holds("all(α, α, not(α))", |_| true), Ok(false));
-    let nested = |n| format!("{}true{}", "not(".repeat(n), ")".repeat(n));
+    let nested = |n: usize| {
+        let mut text = FixedString::<{ 5 * (cfg::MOST_DEPTH + 1) + 4 }>::new();
+        for _ in 0..n {
+            text.write_str("not(").unwrap();
+        }
+        text.write_str("true").unwrap();
+        for _ in 0..n {
+            text.write_char(')').unwrap();
+        }
+        text
+    };
     assert_eq!(cfg::holds(&nested(cfg::MOST_DEPTH), |_| false), Ok(true));
     assert_eq!(cfg::holds(&nested(cfg::MOST_DEPTH + 1), |_| false),
         Err(ParseError::TooDeep { at: cfg::MOST_DEPTH * 4 }));
@@ -265,7 +276,8 @@ fn cfg_string_errors_name_the_source_byte() {
         r"\u{}", r"\u{_1}", r"\u{1234567}", r"\u{D800}", r"\u{dfff}",
         r"\u{110000}", r"\u{1", r"\u{G}", r"\π",
     ] {
-        let text = format!("x=\"α{body}\"");
+        let mut text = FixedString::<64>::new();
+        write!(text, "x=\"α{body}\"").unwrap();
         let error = ParseError::InvalidEscape { at: 5 };
         assert_eq!(cfg::parse_cfg(arena, &text).err(), Some(error), "{text}");
         assert_eq!(cfg::holds(&text, |_| true), Err(error));
@@ -281,15 +293,16 @@ fn cfg_string_errors_name_the_source_byte() {
     ] {
         assert_eq!(cfg::parse_cfg(arena, text).err(), Some(error));
     }
-    let hashes = "#".repeat(256);
-    let text = format!("x=r{hashes}\"abc\"{hashes}");
+    let mut text = FixedString::<520>::new();
+    write!(text, "x=r{0:#<256}\"abc\"{0:#<256}", "").unwrap();
     assert_eq!(cfg::parse_cfg(arena, &text).err(), Some(ParseError::InvalidDelimiter { at: 2 }));
 }
 
 #[test]
 fn printed_cfg_values_round_trip_even_without_a_raw_delimiter() {
     let arena = blaze_own::testing::arena();
-    let long = format!("\"{}", "#".repeat(255));
+    let mut long = FixedString::<256>::new();
+    write!(long, "\"{:#<255}", "").unwrap();
     for (value, borrowable) in [
         ("", true),
         ("a\tb\nc", true),
@@ -302,7 +315,7 @@ fn printed_cfg_values_round_trip_even_without_a_raw_delimiter() {
         let atom = Atom::pair("path", value);
         builder.switch(arena, atom).unwrap();
         let space = builder.build(arena).unwrap();
-        let mut printed = String::new();
+        let mut printed = FixedString::<2048>::new();
         crate::isop::write_atom(&space, Var::new(0), "pkg", &mut printed).unwrap();
         assert_eq!(cfg::parse_cfg(arena, &printed).unwrap().ops, &[cfg::Op::Atom(atom)]);
         if borrowable {
@@ -327,9 +340,11 @@ fn transformed_values_require_storage_for_their_entire_lifetime() {
     assert_eq!(cfg::lone_atom(source), Err(needs_arena));
     assert_eq!(cfg::parse(arena, source).err(), Some(needs_arena));
     assert_eq!(cfg::parse_cfg(arena, source).unwrap().ops, &[cfg::Op::Atom(Atom::pair("x", "a"))]);
-    let long = "a".repeat(16 * 1024);
-    let source = format!(r#"x="{long}\n""#);
+    const N: usize = 16 * 1024;
+    let mut source = FixedString::<{ N + 6 }>::new();
+    write!(source, r#"x="{:a<N$}\n""#, "").unwrap();
     assert_eq!(cfg::holds(&source, |_| true), Err(needs_arena));
-    let expected = format!("{long}\n");
+    let mut expected = FixedString::<{ N + 1 }>::new();
+    writeln!(expected, "{:a<N$}", "").unwrap();
     assert_eq!(cfg::parse_cfg(arena, &source).unwrap().ops, &[cfg::Op::Atom(Atom::pair("x", &expected))]);
 }

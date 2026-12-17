@@ -192,7 +192,7 @@ fn union_find_try_forms_fail_cleanly_at_every_allocation() -> Result<(), Broke> 
             step(&mut uf, look, |uf| uf.try_find(key))?;
         }
         uf.rollback_to(inner);
-        uf.commit(outer).map_err(|_| Why::Changed(format!("outer snapshot refused")))?;
+        uf.commit(outer).map_err(|snapshot| Why::Changed(format!("outer snapshot refused: {snapshot:?}")))?;
         Ok(())
     })?;
     Ok(())

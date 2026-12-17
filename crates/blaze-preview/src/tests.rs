@@ -1,15 +1,27 @@
-extern crate std;
+use core::fmt::Write;
 
-use blaze_own::{DropWith, LinearGuard};
+use blaze_own::{DropWith, FixedString, LinearGuard, cap::String, testing::heap};
 
 use crate::{MdBlock, MdStyle, PreviewBody, PreviewDoc, PreviewLimits, TokenKind, build_preview};
 
-fn preview(name: &str, bytes: &[u8]) -> impl core::ops::Deref<Target = PreviewDoc> {
-    let heap = blaze_own::testing::heap().alloc();
-    let doc = with alloc = heap {
-        build_preview(name, bytes, bytes.len() as u64, PreviewLimits::SHIPPED)
+fn preview(name: &str, bytes: &[u8]) -> LinearGuard<PreviewDoc, fn(PreviewDoc)> {
+    let size = u64::try_from(bytes.len()).expect("fixture length");
+    let doc = with alloc = heap().alloc() {
+        build_preview(name, bytes, size, PreviewLimits::SHIPPED)
     };
-    LinearGuard::new(doc, move |doc| doc.drop_with(heap))
+    LinearGuard::new(doc, |doc| doc.drop_with(heap().alloc()))
+}
+
+fn repeated(unit: &str) -> LinearGuard<String, fn(String)> {
+    let mut text = LinearGuard::<String, fn(String)>::new(String::new(), |s| {
+        s.drop_with(heap().alloc())
+    });
+    with alloc = heap().alloc() {
+        for _ in 0..4096 {
+            text.try_push_str(unit).expect("fixture allocation");
+        }
+    };
+    text
 }
 
 #[test]
@@ -45,9 +57,12 @@ source = { virtual = "." }
 fn lockfile_prefix_does_not_invent_workspace_packages() {
     let heap = blaze_own::testing::heap().alloc();
     for first in ["", "[[package]]\nname = \"done\"\nversion = \"1.0.0\"\n"] {
-        let prefix = std::format!("{first}[[package]]\nname = \"remote\"\nsource = \"git+https://");
+        let mut prefix = FixedString::<128>::new();
+        write!(prefix, "{first}[[package]]\nname = \"remote\"\nsource = \"git+https://")
+            .expect("lockfile prefix fits");
+        let size = u64::try_from(prefix.len()).expect("fixture length") + 20;
         let raw = with alloc = heap {
-            build_preview("Cargo.lock", prefix.as_bytes(), prefix.len() as u64 + 20, PreviewLimits::SHIPPED)
+            build_preview("Cargo.lock", prefix.as_bytes(), size, PreviewLimits::SHIPPED)
         };
         let doc = LinearGuard::new(raw, |doc| doc.drop_with(heap));
         if first.is_empty() {
@@ -198,7 +213,8 @@ fn markdown_table_pipes_follow_backslash_parity() {
 fn markdown_requires_one_alignment_per_header_cell() {
     for separator in ["|---|", "|---|---|---|", "|---|::---|"] {
         for header in ["| 名 | B |", r"| 名\|字 | B |"] {
-            let text = std::format!("{header}\n{separator}\n| a | b |");
+            let mut text = FixedString::<64>::new();
+            write!(text, "{header}\n{separator}\n| a | b |").expect("table fixture fits");
             let doc = preview("README.md", text.as_bytes());
             let PreviewBody::Markdown { blocks, .. } = &doc.body else { panic!("expected markdown") };
             assert!(!blocks.iter().any(|block| matches!(block, MdBlock::Table(_))));
@@ -318,13 +334,16 @@ fn table_allocation_failures_release_rows_and_cells() {
 fn unmatched_openers_preserve_text_and_allow_other_inline_styles() {
     let heap = blaze_own::testing::heap().alloc();
     for opener in ["[", "[x](", "<a>", "<a ", "<B>", "<code>"] {
-        let prefix = opener.repeat(4096);
-        let text = std::format!("{prefix}<strong>λ</strong>");
-        let result = with alloc = heap { crate::markdown::parse_inline(&text) };
+        let mut text = repeated(opener);
+        let prefix_len = text.len();
+        let result = with alloc = heap {
+            text.try_push_str("<strong>λ</strong>").expect("fixture allocation");
+            crate::markdown::parse_inline(text.as_str())
+        };
         let raw = result.expect("inline text allocation");
         let spans = LinearGuard::new(raw, |spans| spans.drop_with_alloc_elems(heap));
         assert_eq!(spans.len(), 2);
-        assert_eq!(spans[0].text.as_str(), prefix.as_str());
+        assert_eq!(spans[0].text.as_str(), &text.as_str()[..prefix_len]);
         assert_eq!(spans[0].style, MdStyle::Plain);
         assert_eq!(spans[1].text.as_str(), "λ");
         assert_eq!(spans[1].style, MdStyle::Bold);
@@ -365,15 +384,22 @@ shared = { workspace = true }
 
 #[test]
 fn toml_dependency_cells_bound_retained_capacity() {
-    let long = "λ".repeat(4096);
-    let text = std::format!(
-        "[dependencies]\na = {{ path = \"{long}\" }}\nb = {{ version = \"{long}\" }}"
-    );
     let heap = blaze_own::testing::heap().alloc();
+    let long = repeated("λ");
+    let mut text = LinearGuard::new(String::new(), |s| s.drop_with(heap));
+    with alloc = heap {
+        for part in [
+            "[dependencies]\na = { path = \"", long.as_str(),
+            "\" }\nb = { version = \"", long.as_str(), "\" }",
+        ] {
+            text.try_push_str(part).expect("manifest fixture allocation");
+        }
+    };
+    let size = u64::try_from(text.len()).expect("fixture length");
     for (width, path, version) in [(0, "", ""), (3, "pa…", "λλ…"), (8, "path: λ…", "λλλλλλλ…")] {
         let limits = PreviewLimits { max_cell_chars: width, ..PreviewLimits::SHIPPED };
         let raw = with alloc = heap {
-            build_preview("Cargo.toml", text.as_bytes(), text.len() as u64, limits)
+            build_preview("Cargo.toml", text.as_bytes(), size, limits)
         };
         let doc = LinearGuard::new(raw, |doc| doc.drop_with(heap));
         let PreviewBody::KeyValues(kv) = &doc.body else { panic!("expected manifest") };
@@ -408,9 +434,8 @@ fn release_nested_previews_and_rejected_tables() {
             PreviewLimits { max_cols: 0, max_cell_chars: 2, ..PreviewLimits::SHIPPED },
             PreviewLimits { max_cell_chars: 3, max_lines: 1, ..PreviewLimits::SHIPPED },
         ] {
-            let doc = with alloc = heap {
-                build_preview(name, text.as_bytes(), text.len() as u64, limits)
-            };
+            let size = u64::try_from(text.len()).expect("fixture length");
+            let doc = with alloc = heap { build_preview(name, text.as_bytes(), size, limits) };
             doc.drop_with(heap);
             counting.assert_empty();
         }
@@ -422,15 +447,14 @@ fn sim_preview_never_panics_on_arbitrary_inputs() {
     use blaze_sim::{Config, check};
 
     check(Config::cases(120), |tape| {
-        let n = tape.int_in(0..=96, "len") as usize;
-        let mut buf = std::vec::Vec::with_capacity(n);
-        for _ in 0..n {
-            buf.push(tape.int_in(0..=255, "b") as u8);
+        let mut buf = [0_u8; 96];
+        let n = tape.int_in(0..=buf.len(), "len");
+        for byte in &mut buf[..n] {
+            *byte = tape.int_in(0..=u8::MAX, "b");
         }
         let names = ["uv.lock", "Cargo.toml", "README.md", "main.rs", "data.csv", "a.json", "bin"];
-        let name = names[tape.below(names.len() as u64, "name") as usize];
-        drop(preview(name, &buf));
-        Ok::<(), std::string::String>(())
+        let name = tape.pick(&names, "name").expect("nonempty fixture names");
+        drop(preview(name, &buf[..n]));
     });
 }
 

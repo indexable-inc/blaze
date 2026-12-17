@@ -167,7 +167,9 @@ fn new_block<A: AllocatorClone>(alloc: &A, words: [u64; WORDS], count: u32) -> R
     // Clone before allocating so a panicking clone cannot strand an unowned block.
     let alloc = alloc.clone();
     let layout = Layout::new::<Block<A>>();
-    let block = alloc.allocate(layout).map_err(|_| refused(type_name::<Block<A>>(), layout))?;
+    let Ok(block) = alloc.allocate(layout) else {
+        return Err(refused(type_name::<Block<A>>(), layout));
+    };
     let block = block.cast::<Block<A>>().as_ptr();
     // SAFETY: allocate returned exclusive, aligned storage for the entire nonzero Block.
     // Write initializes every field without reading or dropping the old bytes.

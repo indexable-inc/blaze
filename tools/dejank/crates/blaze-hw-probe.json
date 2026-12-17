@@ -1,5 +1,6 @@
 {
   "crate": "blaze-hw-probe",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 4177,
@@ -41,6 +42,17 @@
         "crates/blaze-hw-probe/src/profile.rs",
         "crates/blaze-hw-probe/src/synth.rs"
       ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P1",
+      "summary": "Replace the test-only host clock and cast-heavy runner with a deterministic CPU trace.",
+      "mechanism": "Replay all 33 standard probes and assert the L1 boundary, bandwidth, launch cost, compute throughput, schedule and allocator cleanup.",
+      "files": [
+        "crates/blaze-hw-probe/src/lib.rs",
+        "crates/blaze-hw-probe/src/probe.rs",
+        "crates/blaze-hw-probe/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -55,6 +67,7 @@
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review replaced five production `as` casts in profile.rs with const-safe widening for bank spans and throughput. Probe schedules already use cap::Vec.",
     "H382 static review only. No source changes, compilation or tests. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found.",
-    "H405 static audit guarded top-k cap::Vec scratch on return and unwind. OOM can still panic because gpu/examples/silicon_bench calls synthesize_top_k_schedules and blaze-gpu-emit exhaustively matches SynthError. Live CPU buffer indexing is test-only. Guarded live probe buffers and returned measurements and schedules through test assertions."
+    "H405 static audit guarded top-k cap::Vec scratch on return and unwind. OOM can still panic because gpu/examples/silicon_bench calls synthesize_top_k_schedules and blaze-gpu-emit exhaustively matches SynthError. Live CPU buffer indexing is test-only. Guarded live probe buffers and returned measurements and schedules through test assertions.",
+    "H442 static review found no external caller of the removed test runner. PR #4274 kept the top-k signature used by gpu/examples/silicon_bench. No builds or tests run."
   ]
 }

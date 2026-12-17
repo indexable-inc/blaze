@@ -3117,7 +3117,7 @@ using alloc: Alloc<'_> {
         let inner = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
             .ok_or(JsEmitError::ParseError { byte_offset })?;
         let ch = parser::unescape::unescape_char(inner)
-            .map_err(|_| JsEmitError::ParseError { byte_offset })?;
+            .map_err(|cause| JsEmitError::InvalidChar { byte_offset, cause })?;
         TextSink::write(out, alloc, |sink| write_js_string_escaped(sink, ch.encode_utf8(&mut [0; 4])))?;
     } else if raw == "true" || raw == "false" {
         out.try_push_str(raw)?;
@@ -3190,7 +3190,13 @@ fn emit_number(
     }
     // A Number can carry at most 53 significant bits. Never silently round an
     // integer or change a Number binding into a BigInt behind the caller's back.
-    let value = u128::from_str_radix(normalized, radix).map_err(|_| unsupported)?;
+    let value = u128::from_str_radix(normalized, radix).map_err(|cause| {
+        if matches!(cause.kind(), core::num::IntErrorKind::PosOverflow) {
+            JsEmitError::IntegerOverflow { byte_offset, radix }
+        } else {
+            JsEmitError::ParseError { byte_offset }
+        }
+    })?;
     if !bigint && value.leading_zeros() + value.trailing_zeros() < 128 - 53 {
         return Err(unsupported);
     }

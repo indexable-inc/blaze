@@ -1,5 +1,6 @@
 {
   "crate": "blaze-vim",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 4,
   "last_pr": 4177,
@@ -37,6 +38,15 @@
         "crates/blaze-vim/src/buffer.rs",
         "crates/blaze-vim/src/engine.rs"
       ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "Remove the test-only Rust std import.",
+      "mechanism": "Engine tests already use core assertions and explicit allocation.",
+      "files": [
+        "crates/blaze-vim/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -54,6 +64,7 @@
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review found no production as casts or stored-allocator vectors. VimStorage already guards cap::Vec key buffers and history slots with LinearGuard, releasing nested undo and redo snapshots through drop_with_alloc_elems.",
     "H382 static review only. No source changes, compilation or tests. No macro definitions, lint allowances, lossy map_err closures, ignored Results or legacy containers found.",
-    "H405 static review. Replaced is_some_and in buffer navigation for Stage-0. OwnedBuf construction returns AllocFailure and its unused infallible Clone was removed. Updated all tests. Shell calls feed, checkpoint_undo, undo and redo and implements TextBuffer, so their infallible editing contracts remain. History and key buffers already use guarded cap vectors."
+    "H405 static review. Replaced is_some_and in buffer navigation for Stage-0. OwnedBuf construction returns AllocFailure and its unused infallible Clone was removed. Updated all tests. Shell calls feed, checkpoint_undo, undo and redo and implements TextBuffer, so their infallible editing contracts remain. History and key buffers already use guarded cap vectors.",
+    "H442 static audit only. No external OwnedBuf::from_str_in calls remain after #4274. The shell supplies its own TextBuffer."
   ]
 }

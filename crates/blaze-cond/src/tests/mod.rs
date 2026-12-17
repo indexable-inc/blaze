@@ -8,13 +8,14 @@
 //! case ends: an arena never frees, and thousands of cases in the process's test arena would
 //! keep every case's diagrams. A single test takes `blaze_own::testing::arena()`.
 
-use core::fmt;
-use std::{format, string::String, vec::Vec as StdVec};
+use core::fmt::{self, Write};
+
+use blaze_int::{Int, idx};
 
 use blaze_mem::{Frame, Tag};
 use blaze_own::cap::CompactVec;
-use blaze_own::{Alloc, Arena, DropWith, LinearGuard, planted::Planted};
-use blaze_sim::{Broken, Config, NoPlant, Point, Tape, check, controls};
+use blaze_own::{Alloc, Arena, DropWith, FixedString, FixedVec, LinearGuard, planted::Planted};
+use blaze_sim::{Broken, Config, Expect, NoPlant, Plant, Point, PointId, Tape, check, controls};
 
 use crate::cfg::{self, Op};
 use crate::isop::Cover;
@@ -31,6 +32,10 @@ fn output<'a, T: Copy + 'a>(alloc: Alloc<'a>) -> LinearGuard<CompactVec<T>, impl
 }
 
 const MOST_VARS: usize = 10;
+const MAX_OPS: usize = 40;
+// Depth four with three operands per call has at most 40 calls and 81 leaves.
+// Each call adds at most nine bytes and each leaf at most five.
+type Predicate = FixedString<768>;
 
 /// A truth table: bit `j` is the function at the assignment whose bit `i` is variable `i`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,7 +110,7 @@ enum CondBroken {
     /// `any_sat`'s answer or witness does not satisfy the table within `valid`.
     NoWitness { op: &'static str },
     /// `support` is not the variables the table depends on.
-    Support { op: &'static str, listed: StdVec<u16>, depends: StdVec<u16> },
+    Support { op: &'static str, listed: FixedVec<u16, MOST_VARS>, depends: FixedVec<u16, MOST_VARS> },
     /// The portable form was refused on import.
     PortableRefused { op: &'static str, error: ImportError },
     /// The portable form came back as another id in its own arena.
@@ -117,11 +122,11 @@ enum CondBroken {
     /// The cover holds a cube without which it is still exact.
     CoverRedundant { op: &'static str },
     /// A drawn cfg predicate did not parse.
-    CfgUnparsed { text: String, error: String },
+    CfgUnparsed { text: Predicate, error: crate::ParseError },
     /// A cfg predicate lowered to another function than its value under every assignment.
-    CfgLoweredWrong { text: String },
+    CfgLoweredWrong { text: Predicate },
     /// An atom outside the space was not reported absent, or one inside it was.
-    CfgAbsent { text: String, atom: String },
+    CfgAbsent { text: Predicate, atom: FixedString<3> },
     /// An arena holds more nodes than its cap, or refused below it.
     NodeCap { nodes: usize, cap: u32 },
 }
@@ -162,7 +167,9 @@ impl fmt::Display for CondBroken {
 }
 
 fn harness(e: impl fmt::Display) -> Broken<CondBroken> {
-    Broken::Harness(format!("{e}"))
+    let mut message = FixedString::<512>::new();
+    write!(message, "{e}").unwrap();
+    Broken::Harness(message.as_str().into())
 }
 
 /// `Ok` when `held`, else the invariant `broken`.
@@ -196,15 +203,18 @@ fn table<P: Planted<CondPlant>>(bdd: &PlantedBdd<'_, P>, c: Cond, n: usize) -> T
 
 /// The table's function built a second way: Shannon expansion over the rows, through `ite`.
 fn from_table<'a, P: Planted<CondPlant>>(arena: Arena<'a>, bdd: &mut PlantedBdd<'a, P>, t: Tt) -> Result<Cond, CondError> {
-    let mut level: StdVec<Cond> = (0..Tt::rows(t.n)).map(|j| if t.get(j) { Cond::TRUE } else { Cond::FALSE }).collect();
-    for i in (0..t.n).rev() {
-        let x = bdd.var(arena, Var::new(i as u16))?;
-        let half = 1 << i;
-        let mut next = StdVec::with_capacity(half);
-        for j in 0..half {
-            next.push(bdd.ite(arena, x, level[j | half], level[j])?);
+    let mut level = [Cond::FALSE; 1 << MOST_VARS];
+    for (j, slot) in level.iter_mut().take(Tt::rows(t.n)).enumerate() {
+        if t.get(j) {
+            *slot = Cond::TRUE;
         }
-        level = next;
+    }
+    for i in (0..t.n).rev() {
+        let x = bdd.var(arena, Var::new(i.narrow_or_stop::<u16>()))?;
+        let half = 1 << i;
+        for j in 0..half {
+            level[j] = bdd.ite(arena, x, level[j | half], level[j])?;
+        }
     }
     Ok(level[0])
 }
@@ -216,17 +226,16 @@ fn ops_match_tables<P: Planted<CondPlant>>(tape: &Tape, plant: P) -> Result<(), 
     let arena = frame.arena();
     let n = 1 + tape.index(MOST_VARS, "variables");
     let space = switches(arena, n);
-    let cache_bits = 1 + tape.index(10, "cache bits") as u8;
+    let cache_bits = 1 + tape.index(10, "cache bits").narrow_or_stop::<u8>();
     let mut bdd = PlantedBdd::new_planted(arena, n, Limits { nodes: 1 << 20, cache_bits }, plant).map_err(harness)?;
-    let mut pool: StdVec<(Cond, Tt, &'static str)> = StdVec::from([
-        (Cond::TRUE, Tt::from_fn(n, |_| true), "true"),
-        (Cond::FALSE, Tt::from_fn(n, |_| false), "false"),
-    ]);
+    let mut pool = FixedVec::<(Cond, Tt, &'static str), { 2 + MOST_VARS + MAX_OPS }>::new();
+    pool.push((Cond::TRUE, Tt::from_fn(n, |_| true), "true")).unwrap();
+    pool.push((Cond::FALSE, Tt::from_fn(n, |_| false), "false")).unwrap();
     for i in 0..n {
-        let c = bdd.var(arena, Var::new(i as u16)).map_err(harness)?;
-        pool.push((c, Tt::var(n, i), "var"));
+        let c = bdd.var(arena, Var::new(i.narrow_or_stop::<u16>())).map_err(harness)?;
+        pool.push((c, Tt::var(n, i), "var")).unwrap();
     }
-    for _ in 0..tape.below(40, "operations") {
+    for _ in 0..tape.index(MAX_OPS, "operations") {
         let pick = |label| tape.index(pool.len(), label);
         let (a, b, c) = (pool[pick("a")], pool[pick("b")], pool[pick("c")]);
         let got = match tape.below(7, "operation") {
@@ -241,19 +250,24 @@ fn ops_match_tables<P: Planted<CondPlant>>(tape: &Tape, plant: P) -> Result<(), 
             5 => {
                 let i = tape.index(n, "restricted");
                 let v = tape.coin("value");
-                (bdd.restrict(arena, a.0, Var::new(i as u16), v).map_err(harness)?, a.1.restrict(i, v), "restrict")
+                (bdd.restrict(arena, a.0, Var::new(i.narrow_or_stop::<u16>()), v).map_err(harness)?, a.1.restrict(i, v), "restrict")
             }
             _ => {
-                let vars: StdVec<usize> = (0..n).filter(|_| tape.one_in(3, "quantified")).collect();
-                let qs: StdVec<Var> = vars.iter().map(|&i| Var::new(i as u16)).collect();
-                let t = vars.iter().fold(a.1, |t, &i| t.restrict(i, false).map2(t.restrict(i, true), |x, y| x || y));
+                let mut qs = FixedVec::<Var, MOST_VARS>::new();
+                let mut t = a.1;
+                for i in 0..n {
+                    if tape.one_in(3, "quantified") {
+                        qs.push(Var::new(i.narrow_or_stop::<u16>())).unwrap();
+                        t = t.restrict(i, false).map2(t.restrict(i, true), |x, y| x || y);
+                    }
+                }
                 (bdd.exists(arena, a.0, &qs).map_err(harness)?, t, "exists")
             }
         };
-        pool.push(got);
+        pool.push(got).unwrap();
     }
     // Every operation equals its table.
-    for &(c, t, op) in &pool {
+    for &(c, t, op) in pool.iter() {
         holds(table(&bdd, c, n) == t, || CondBroken::TableDiffers { op })?;
     }
     // Equal tables are equal ids, built by any path.
@@ -274,7 +288,7 @@ fn ops_match_tables<P: Planted<CondPlant>>(tape: &Tape, plant: P) -> Result<(), 
     let mut bytes = output::<u8>(alloc);
     let mut again = output::<u8>(alloc);
     let mut cover = Cover::new();
-    for &(c, t, op) in &pool {
+    for &(c, t, op) in pool.iter() {
         let other = pool[tape.index(pool.len(), "other")];
         let implies = bdd.implies(arena, c, other.0).map_err(harness)?;
         holds(implies == t.within(other.1), || CondBroken::ImpliesNotInclusion { op })?;
@@ -287,8 +301,16 @@ fn ops_match_tables<P: Planted<CondPlant>>(tape: &Tape, plant: P) -> Result<(), 
         let row = witness.iter().filter(|(_, on)| *on).fold(0usize, |j, (v, _)| j | 1 << v.index());
         holds(found == (within.count() > 0) && (!found || within.get(row)), || CondBroken::NoWitness { op })?;
         with alloc = alloc { bdd.support(arena, c, &mut support).map_err(harness)? };
-        let depends: StdVec<u16> = (0..n).filter(|&i| t.depends(i)).map(|i| i as u16).collect();
-        let listed: StdVec<u16> = support.iter().map(|v| v.index()).collect();
+        let mut depends = FixedVec::<u16, MOST_VARS>::new();
+        let mut listed = FixedVec::<u16, MOST_VARS>::new();
+        for i in 0..n {
+            if t.depends(i) {
+                depends.push(i.narrow_or_stop::<u16>()).unwrap();
+            }
+        }
+        for v in support.iter() {
+            listed.push(v.index()).unwrap();
+        }
         if listed != depends {
             return Err(Broken::Oracle(CondBroken::Support { op, listed, depends }));
         }
@@ -307,7 +329,13 @@ fn ops_match_tables<P: Planted<CondPlant>>(tape: &Tape, plant: P) -> Result<(), 
         })?;
         // The cover: exactly the function, and no cube can go.
         let r = cover.compute(arena, &mut bdd, c, c, 1 << 20).map_err(harness)?;
-        let cubes = cover_tables(&cover, n);
+        let cubes = arena.try_put_iter((0..cover.len()).map(|at| {
+            let mut lits = FixedVec::<(Var, bool), MOST_VARS>::new();
+            for lit in cover.cube(at) {
+                lits.push(lit).unwrap();
+            }
+            Tt::from_fn(n, |j| lits.iter().all(|(v, pos)| (j >> v.index() & 1 == 1) == *pos))
+        })).map_err(harness)?;
         let union = cubes.iter().fold(Tt::from_fn(n, |_| false), |u, t| u.map2(*t, |x, y| x || y));
         holds(r == c && union == t, || CondBroken::CoverInexact { op })?;
         for skip in 0..cubes.len() {
@@ -322,38 +350,27 @@ fn ops_match_tables<P: Planted<CondPlant>>(tape: &Tape, plant: P) -> Result<(), 
     Ok(())
 }
 
-fn cover_tables(cover: &Cover<'_>, n: usize) -> StdVec<Tt> {
-    (0..cover.len())
-        .map(|at| {
-            let lits: StdVec<(Var, bool)> = cover.cube(at).collect();
-            Tt::from_fn(n, |j| lits.iter().all(|(v, pos)| (j >> v.index() & 1 == 1) == *pos))
-        })
-        .collect()
-}
+impl Plant<CondBroken> for CondPlant {
+    const NONE: Self = Self::None;
+    const ALL: &'static [Self] = &[Self::UniqueSkipsComplement, Self::IteCacheSkipsElse, Self::RestrictWrongBranch];
 
-blaze_sim::plants! {
-    /// The bugs planted in the arena, each with the invariant of the truth-table oracle that
-    /// must catch it.
-    enum ArenaControl breaks CondBroken {
-        /// The arena as it is.
-        None,
-        /// A function and its negation stop sharing a node: two ids for one table.
-        UniqueSkipsComplement => CondBroken::DifferentIds { .. },
-        /// An `ite` answered from another `ite`'s cache entry: a condition off its table.
-        IteCacheSkipsElse => CondBroken::TableDiffers { .. },
-        /// `restrict` takes the other cofactor: the restricted condition off its table.
-        RestrictWrongBranch => CondBroken::TableDiffers { op: "restrict" },
-    }
-}
-
-impl ArenaControl {
-    /// The arena's plant this control plants.
-    fn planted(self) -> CondPlant {
+    fn name(self) -> &'static str {
         match self {
-            ArenaControl::None => CondPlant::None,
-            ArenaControl::UniqueSkipsComplement => CondPlant::UniqueSkipsComplement,
-            ArenaControl::IteCacheSkipsElse => CondPlant::IteCacheSkipsElse,
-            ArenaControl::RestrictWrongBranch => CondPlant::RestrictWrongBranch,
+            Self::None => "None",
+            Self::UniqueSkipsComplement => "UniqueSkipsComplement",
+            Self::IteCacheSkipsElse => "IteCacheSkipsElse",
+            Self::RestrictWrongBranch => "RestrictWrongBranch",
+        }
+    }
+
+    fn breaks(self) -> Expect<CondBroken> {
+        match self {
+            Self::None => Expect::new("no invariant", |_| false),
+            Self::UniqueSkipsComplement => Expect::new("different ids", |e| matches!(e, CondBroken::DifferentIds { .. })),
+            Self::IteCacheSkipsElse => Expect::new("table differs", |e| matches!(e, CondBroken::TableDiffers { .. })),
+            Self::RestrictWrongBranch => Expect::new("restriction differs", |e| {
+                matches!(e, CondBroken::TableDiffers { op: "restrict" })
+            }),
         }
     }
 }
@@ -365,14 +382,20 @@ fn operations_equal_their_truth_tables() {
 
 #[test]
 fn every_arena_plant_is_caught_by_its_invariant() {
-    controls(Config::cases(2000), |tape, plant: ArenaControl| ops_match_tables(tape, plant.planted()));
+    controls(Config::cases(2000), ops_match_tables::<CondPlant>);
 }
 
-blaze_sim::points! {
-    /// Where the arena's limits simulation has to get.
-    enum ArenaPoint {
-        /// An operation was refused at the drawn node cap.
-        NodeCap,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ArenaPoint {
+    NodeCap,
+}
+
+impl Point for ArenaPoint {
+    const ALL: &'static [Self] = &[Self::NodeCap];
+    const IDS: &'static [PointId] = &[PointId::from_points_macro(concat!(module_path!(), "::ArenaPoint::NodeCap"))];
+
+    fn id(self) -> PointId {
+        Self::IDS[0]
     }
 }
 
@@ -396,14 +419,15 @@ fn under_drawn_limits(tape: &Tape) -> Result<(), Broken<CondBroken>> {
     let limits: Limits = tape.limits();
     let n = 1 + tape.index(8, "variables");
     let mut bdd = Bdd::new_in(arena, n, limits).map_err(harness)?;
-    let mut pool: StdVec<(Cond, Tt)> =
-        StdVec::from([(Cond::TRUE, Tt::from_fn(n, |_| true)), (Cond::FALSE, Tt::from_fn(n, |_| false))]);
-    for _ in 0..tape.below(40, "operations") {
+    let mut pool = FixedVec::<(Cond, Tt), { 2 + MAX_OPS }>::new();
+    pool.push((Cond::TRUE, Tt::from_fn(n, |_| true))).unwrap();
+    pool.push((Cond::FALSE, Tt::from_fn(n, |_| false))).unwrap();
+    for _ in 0..tape.index(MAX_OPS, "operations") {
         let a = pool[tape.index(pool.len(), "a")];
         let made = match tape.below(3, "operation") {
             0 => {
                 let i = tape.index(n, "variable");
-                bdd.var(arena, Var::new(i as u16)).map(|c| (c, Tt::var(n, i)))
+                bdd.var(arena, Var::new(i.narrow_or_stop::<u16>())).map(|c| (c, Tt::var(n, i)))
             }
             1 => {
                 let b = pool[tape.index(pool.len(), "b")];
@@ -415,13 +439,13 @@ fn under_drawn_limits(tape: &Tape) -> Result<(), Broken<CondBroken>> {
             }
         };
         let held = bdd.nodes();
-        holds(held <= limits.nodes as usize, || CondBroken::NodeCap { nodes: held, cap: limits.nodes })?;
+        holds(held <= idx(limits.nodes), || CondBroken::NodeCap { nodes: held, cap: limits.nodes })?;
         match made {
             Ok((c, t)) => {
                 holds(table(&bdd, c, n) == t, || CondBroken::TableDiffers { op: "an operation under drawn limits" })?;
-                pool.push((c, t));
+                pool.push((c, t)).unwrap();
             }
-            Err(CondError::NodeCap { cap }) if cap == limits.nodes && held == cap as usize => {
+            Err(CondError::NodeCap { cap }) if cap == limits.nodes && held == idx(cap) => {
                 tape.reach(ArenaPoint::NodeCap);
                 return Ok(());
             }
@@ -436,40 +460,43 @@ fn under_drawn_limits(tape: &Tape) -> Result<(), Broken<CondBroken>> {
 
 #[test]
 fn the_node_cap_is_drawn_down_to_its_smallest_and_reached() {
-    check(Config::cases(400).must_reach_points(<ArenaPoint as Point>::IDS), under_drawn_limits);
+    check(Config::cases(400).must_reach_points(ArenaPoint::IDS), under_drawn_limits);
 }
 
 /// A random predicate as text, and its value under an assignment, by Rust's rules.
-fn draw_predicate(tape: &Tape, n: usize, out: &mut String, depth: u32) {
+fn draw_predicate(tape: &Tape, n: usize, out: &mut Predicate, depth: u32) {
     // Explicit stack: each entry is a predicate still to write, or a closing text.
+    #[derive(Debug)]
     enum Todo {
         Pred(u32),
         Text(&'static str),
     }
-    let mut todo = StdVec::from([Todo::Pred(depth)]);
+    // Each descent leaves at most five pending tasks for siblings and punctuation.
+    let mut todo = FixedVec::<Todo, 21>::new();
+    todo.push(Todo::Pred(depth)).unwrap();
     while let Some(next) = todo.pop() {
         match next {
-            Todo::Text(t) => out.push_str(t),
+            Todo::Text(t) => out.write_str(t).unwrap(),
             Todo::Pred(d) => match if d == 0 { 0 } else { tape.below(6, "predicate") } {
                 0 | 1 => {
                     // `v07` is outside a space of fewer variables: an unset cfg.
                     let i = tape.index(n + 1, "atom");
-                    out.push_str(&format!("v{i:02}"));
+                    write!(out, "v{i:02}").unwrap();
                 }
                 2 => {
-                    out.push_str("not(");
-                    todo.push(Todo::Text(")"));
-                    todo.push(Todo::Pred(d - 1));
+                    out.write_str("not(").unwrap();
+                    todo.push(Todo::Text(")")).unwrap();
+                    todo.push(Todo::Pred(d - 1)).unwrap();
                 }
-                3 => out.push_str(if tape.coin("constant") { "true" } else { "false" }),
+                3 => out.write_str(if tape.coin("constant") { "true" } else { "false" }).unwrap(),
                 f => {
-                    out.push_str(if f == 4 { "all(" } else { "any(" });
-                    todo.push(Todo::Text(")"));
+                    out.write_str(if f == 4 { "all(" } else { "any(" }).unwrap();
+                    todo.push(Todo::Text(")")).unwrap();
                     let k = tape.below(4, "operands");
                     for i in 0..k {
-                        todo.push(Todo::Pred(d - 1));
+                        todo.push(Todo::Pred(d - 1)).unwrap();
                         if i + 1 < k {
-                            todo.push(Todo::Text(", "));
+                            todo.push(Todo::Text(", ")).unwrap();
                         }
                     }
                 }
@@ -480,30 +507,31 @@ fn draw_predicate(tape: &Tape, n: usize, out: &mut String, depth: u32) {
 
 /// Evaluates postfix ops under an assignment of the switches `v00`...
 fn eval_ops(ops: &[Op<'_>], n: usize, j: usize) -> bool {
-    let mut stack: StdVec<bool> = StdVec::new();
+    // At most two completed siblings per level, plus the current value.
+    let mut stack = FixedVec::<bool, 9>::new();
     for op in ops {
         match *op {
-            Op::True => stack.push(true),
-            Op::False => stack.push(false),
+            Op::True => stack.push(true).unwrap(),
+            Op::False => stack.push(false).unwrap(),
             Op::Atom(a) => {
                 let i: usize = a.name[1..].parse().unwrap_or(usize::MAX);
-                stack.push(a.value.is_none() && i < n && j >> i & 1 == 1);
+                stack.push(a.value.is_none() && i < n && j >> i & 1 == 1).unwrap();
             }
             Op::Not => {
                 let x = stack.pop().unwrap_or(false);
-                stack.push(!x);
+                stack.push(!x).unwrap();
             }
             Op::All(k) => {
-                let at = stack.len() - k as usize;
+                let at = stack.len() - idx(k);
                 let v = stack[at..].iter().all(|x| *x);
                 stack.truncate(at);
-                stack.push(v);
+                stack.push(v).unwrap();
             }
             Op::Any(k) => {
-                let at = stack.len() - k as usize;
+                let at = stack.len() - idx(k);
                 let v = stack[at..].iter().any(|x| *x);
                 stack.truncate(at);
-                stack.push(v);
+                stack.push(v).unwrap();
             }
         }
     }
@@ -513,7 +541,7 @@ fn eval_ops(ops: &[Op<'_>], n: usize, j: usize) -> bool {
 #[test]
 fn a_cfg_predicate_lowers_to_its_value_under_every_assignment() {
     check(Config::cases(400), |tape| -> Result<(), Broken<CondBroken>> {
-        let mut text = String::new();
+        let mut text = Predicate::new();
         let frame = case_frame()?;
         let arena = frame.arena();
         let n = 1 + tape.index(7, "variables");
@@ -521,7 +549,7 @@ fn a_cfg_predicate_lowers_to_its_value_under_every_assignment() {
         let mut bdd = Bdd::new_in(arena, n, Limits::SHIPPED).map_err(harness)?;
         draw_predicate(tape, n, &mut text, 4);
         let expr = cfg::parse(arena, &text).map_err(|e| {
-            Broken::Oracle(CondBroken::CfgUnparsed { text: text.clone(), error: format!("{e}") })
+            Broken::Oracle(CondBroken::CfgUnparsed { text, error: e })
         })?;
         let alloc = arena.alloc();
         let mut absent = output::<VarKey>(alloc);
@@ -529,7 +557,7 @@ fn a_cfg_predicate_lowers_to_its_value_under_every_assignment() {
             cfg::lower(arena, &expr, &space, "pkg", &mut bdd, &mut absent).map_err(harness)?
         };
         let want = Tt::from_fn(n, |j| eval_ops(expr.ops, n, j));
-        holds(table(&bdd, c, n) == want, || CondBroken::CfgLoweredWrong { text: text.clone() })?;
+        holds(table(&bdd, c, n) == want, || CondBroken::CfgLoweredWrong { text })?;
         // The allocation-free reader agrees with the postfix one under every assignment.
         for j in 0..Tt::rows(n) {
             let has = |a: Atom<'_>| {
@@ -537,10 +565,11 @@ fn a_cfg_predicate_lowers_to_its_value_under_every_assignment() {
                 a.value.is_none() && i < n && j >> i & 1 == 1
             };
             let held = cfg::holds(&text, has).map_err(harness)?;
-            holds(held == want.get(j), || CondBroken::CfgLoweredWrong { text: text.clone() })?;
+            holds(held == want.get(j), || CondBroken::CfgLoweredWrong { text })?;
         }
-        let atom = format!("v{n:02}");
-        holds(text.contains(&atom) != absent.is_empty(), || CondBroken::CfgAbsent { text: text.clone(), atom })?;
+        let mut atom = FixedString::<3>::new();
+        write!(atom, "v{n:02}").unwrap();
+        holds(text.contains(atom.as_str()) != absent.is_empty(), || CondBroken::CfgAbsent { text, atom })?;
         Ok(())
     });
 }
@@ -552,7 +581,7 @@ fn printed_pairs_round_trip_without_interpreting_source_escapes() {
     let mut builder = SpaceBuilder::new();
     builder.switch(arena, atom).unwrap();
     let space = builder.build(arena).unwrap();
-    let mut text = String::new();
+    let mut text = Predicate::new();
     crate::isop::write_atom(&space, Var::new(0), "pkg", &mut text).unwrap();
     assert_eq!(cfg::lone_atom(&text), Ok(Some(atom)));
     assert_eq!(cfg::holds(&text, |a| a == atom), Ok(true));
@@ -570,7 +599,8 @@ fn descending_literals_fit_a_linear_node_budget() {
     let alloc = arena.alloc();
     for fun in ["all", "any"] {
         let mut bdd = Bdd::new_in(arena, 10, Limits { nodes: 20, cache_bits: 4 }).unwrap();
-        let text = format!("{fun}(v09,v08,v07,v06,v05,v04,v03,v02,v01,v00)");
+        let mut text = FixedString::<64>::new();
+        write!(text, "{fun}(v09,v08,v07,v06,v05,v04,v03,v02,v01,v00)").unwrap();
         let expr = cfg::parse(arena, &text).unwrap();
         let mut absent = output::<VarKey>(alloc);
         let result = with alloc = alloc {
@@ -625,7 +655,7 @@ fn malformed_portable_rows_are_refused_by_name() {
     // Rows: v01 (one node, the root's children's), then v00 (the root).
     assert_eq!(bytes.len(), 8 + 2 * 16);
     let mut bad = |at: usize, value: u32| {
-        let mut b: StdVec<u8> = bytes.as_slice().to_vec();
+        let mut b: [u8; 40] = bytes.as_slice().try_into().unwrap();
         b[at..at + 4].copy_from_slice(&value.to_le_bytes());
         import(arena, &mut bdd, &space, &b)
     };
@@ -634,14 +664,13 @@ fn malformed_portable_rows_are_refused_by_name() {
     assert_eq!(bad(8 + 8, 0), Err(ImportError::Redundant { row: 1 }));
     assert_eq!(bad(4, 3), Err(ImportError::Length { len: 40 }));
     assert_eq!(bad(0, 2), Err(ImportError::NotCanonical { row: 2 }));
-    let mut b: StdVec<u8> = bytes.as_slice().to_vec();
+    let mut b: [u8; 40] = bytes.as_slice().try_into().unwrap();
     b[8..16].copy_from_slice(&7u64.to_le_bytes());
     assert_eq!(import(arena, &mut bdd, &space, &b), Err(ImportError::UnknownVariable { row: 1, key: 7 }));
     // Swap the two rows' variables: the child now tests the earlier variable.
-    let mut b: StdVec<u8> = bytes.as_slice().to_vec();
-    let (k1, k2) = (b[8..16].to_vec(), b[24..32].to_vec());
-    b[8..16].copy_from_slice(&k2);
-    b[24..32].copy_from_slice(&k1);
+    let mut b: [u8; 40] = bytes.as_slice().try_into().unwrap();
+    let (first, second) = b.split_at_mut(24);
+    first[8..16].swap_with_slice(&mut second[..8]);
     assert_eq!(import(arena, &mut bdd, &space, &b), Err(ImportError::Order { row: 2 }));
     assert_eq!(import(arena, &mut bdd, &space, &bytes), Ok(f));
 }

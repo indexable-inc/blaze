@@ -11,8 +11,8 @@
 //!   top-down flex/row/column/stack/scroll distribution + rounded-rect GPU clip table (`clips[]`).
 //! - **ECS Binary-Tree Docking** ([`dock`]): Nested splits, live splitters, drag-to-dock
 //!   (`Left`/`Right`/`Top`/`Bottom`/`Center` drop zones), maximize/restore, and auto-pruning.
-//! - **Rust-Authored GPU Shaders** ([`shaders`]): `#[gpu::vertex]` / `#[gpu::fragment]` /
-//!   `#[derive(gpu::Varyings)]` emitted via `gpu::emit` to both **WGSL** (WebGPU) and **MSL 2.4**
+//! - **Rust-Authored GPU Shaders** ([`shaders`]): Typed vertex and fragment descriptors
+//!   emitted via `gpu::emit` to both **WGSL** (WebGPU) and **MSL 2.4**
 //!   (Metal), with fragment-shader rounded-rect clipping (`clips[clip_id]`) for zero scissor breaks.
 //! - **Hybrid Dense Plotting** ([`CanvasBatch`]): Ultra-dense GPU flamegraphs, timelines, and
 //!   force-directed graphs stream directly into the same instanced SDF & glyph draw calls.

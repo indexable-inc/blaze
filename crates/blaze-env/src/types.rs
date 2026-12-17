@@ -826,6 +826,8 @@ pub enum EnvError {
     UnsupportedLockVersion { found: u32 },
     /// Malformed field or line in a lockfile or generation ledger.
     MalformedWireLine { line: u32, what: &'static str },
+    /// Wire encoder produced invalid UTF-8.
+    InvalidWireText(core::str::Utf8Error),
     /// Lockfile integrity seal does not match recomputed BLAKE3 of its body (Rule 74).
     TamperedLockDigest {
         expected: LockDigest,
@@ -885,6 +887,9 @@ impl Show for EnvError {
             }
             EnvError::UnsupportedLockVersion { found } => {
                 out.str("unsupported `BLZENV01` lockfile version ").int(found);
+            }
+            EnvError::InvalidWireText(error) => {
+                out.str("invalid UTF-8 in encoded wire text at byte ").int(error.valid_up_to());
             }
             EnvError::MalformedWireLine { line, what } => {
                 out.str("malformed wire record at line ")

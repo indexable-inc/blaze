@@ -1,9 +1,21 @@
 {
   "crate": "blaze-kit",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 5,
   "last_pr": 4177,
   "fixed": [
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "Report spill capacity on layout overflow and identify rejected snapshots in the union-find oracle.",
+      "mechanism": "Share spill layout validation across growth, shrink and drop. Preserve the refused allocation layout for InlineVec and chunked blocks.",
+      "files": [
+        "crates/blaze-kit/src/inline_vec.rs",
+        "crates/blaze-kit/src/chunked.rs",
+        "crates/blaze-kit/src/tests/union_find.rs"
+      ]
+    },
     {
       "pr": 3914,
       "lane": "H52",
@@ -89,13 +101,31 @@
       ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "Exported id! and newtype!, InlineVec Deref/DerefMut, allocator-carrying vectors and panicking allocation, indexing and rollback contracts block migration. Tests use std::thread_local!, catch_unwind and std collections. Examples use std::alloc::System and std::time::Instant.",
+      "files": [
+        "crates/blaze-kit/src/id.rs",
+        "crates/blaze-kit/src/newtype.rs",
+        "crates/blaze-kit/src/inline_vec.rs",
+        "crates/blaze-kit/src/error.rs",
+        "crates/blaze-kit/src/table.rs",
+        "crates/blaze-kit/src/union_find.rs",
+        "crates/blaze-kit/src/plant.rs",
+        "crates/blaze-kit/src/tests/sets.rs"
+      ],
+      "blocked_by": "blaze-std re-exports both macros, blaze-bstd-convert generates both calls, and examples/inline_vec.rs uses slice iteration through Deref."
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
     "notes": "Live #![no_std] data-structure kit consumed by blaze-std, blaze-sort, blaze-parquet, and blaze-columns."
   },
   "conclusions": [
+    "H442 static audit found no internal macro definitions or numeric/pointer casts. No stale #4274 callers found in blaze-columns, blaze-parquet, blaze-std, the examples or other workspace sources. No compilation or tests.",
     "H405 static audit migrated Dict hash slots to cap::Vec via TableWords with exact allocator teardown, and write_uleb128 to caller-owned cap::Vec. Made dictionary and union-find reads, snapshot commit and inline removals fallible. Removed redundant panicking mutation and growth APIs and updated source tests. Generic element vectors retain dropck-safe ownership. Out-of-scope kit examples require delta_encode and panicking helpers including rollback_to. blaze-std/src/tests/forms.rs requires push and insert APIs including TableSet and TableMap. Replaced is_some_and in interval and chunked bit set lookups for Stage-0.",
     "All 23 source files audited and cleared of P0/P1 defects; #![no_std] preserved and prohibited let-chains, + use<...>, lint allowances, and finite-enum wildcards removed (#3914).",
     "UnionFind snapshot ownership uses a private relaxed atomic counter; timer handles remain wheel-local.",

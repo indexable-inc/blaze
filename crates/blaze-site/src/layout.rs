@@ -692,7 +692,7 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
                     let x0 = left + bi.x + bi.lead;
                     let x1 = left + bj.x + bj.lead + bj.body;
                     let pbox = Rect::new(x0, baseline - ma, x1 - x0, ma + md);
-                    let pid_u = usize::try_from(pid).map_err(|_| SiteError::InvalidModel)?;
+                    let pid_u = usize::try_from(pid).map_err(SiteError::Integer)?;
                     if pid_u >= self.part_count {
                         return Err(SiteError::InvalidModel);
                     }

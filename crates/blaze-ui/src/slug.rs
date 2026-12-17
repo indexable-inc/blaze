@@ -150,7 +150,7 @@ pub fn cubic_quads<'a>(
     let err_sq = (dx * dx + dy * dy) / 432.0;
     let mut n: usize = 1;
     loop {
-        let limit = f64::from(u32::try_from(n * n * n).map_err(|_| UiError::CapacityExceeded)?);
+        let limit = f64::from(u32::try_from(n * n * n)?);
         if err_sq <= limit * limit {
             break;
         }
@@ -383,9 +383,9 @@ pub fn pack_outline_into<A: Allocator + Copy>(
     bands_out: &mut Vec<u32>,
     alloc: A,
 ) -> Result<SlugGlyphMeta, UiError> {
-    let curve_base = u32::try_from(curves_out.len()).map_err(|_| UiError::CapacityExceeded)?;
-    let band_base = u32::try_from(bands_out.len()).map_err(|_| UiError::CapacityExceeded)?;
-    let count = u32::try_from(outline.curves.len()).map_err(|_| UiError::CapacityExceeded)?;
+    let curve_base = u32::try_from(curves_out.len())?;
+    let band_base = u32::try_from(bands_out.len())?;
+    let count = u32::try_from(outline.curves.len())?;
     let slots = count.checked_mul(CURVE_SLOTS).ok_or(UiError::CapacityExceeded)?;
     curve_base.checked_add(slots).ok_or(UiError::CapacityExceeded)?;
     if count == 0 || !outline.curves.as_slice().iter().all(Quad::valid) {
@@ -412,10 +412,10 @@ pub fn pack_outline_into<A: Allocator + Copy>(
         assign_bands(outline.curves.as_slice(), 0, vertical, x0, x1)?;
     }
     let lists = bands.as_slice().iter();
-    let header = u32::try_from(n * 2).map_err(|_| UiError::CapacityExceeded)? * BAND_HEADER;
+    let header = u32::try_from(n * 2)? * BAND_HEADER;
     let mut words = header;
     for list in lists.clone() {
-        let len = u32::try_from(list.len()).map_err(|_| UiError::CapacityExceeded)?;
+        let len = u32::try_from(list.len())?;
         words = words.checked_add(len).ok_or(UiError::CapacityExceeded)?;
     }
     band_base.checked_add(words).ok_or(UiError::CapacityExceeded)?;
@@ -434,7 +434,7 @@ pub fn pack_outline_into<A: Allocator + Copy>(
         }
         let mut cursor = header;
         for list in lists.clone() {
-            let len = u32::try_from(list.len()).map_err(|_| UiError::CapacityExceeded)?;
+            let len = u32::try_from(list.len())?;
             bands_out.try_push(len).map_err(|r| UiError::Alloc(r.why))?;
             bands_out.try_push(cursor).map_err(|r| UiError::Alloc(r.why))?;
             cursor += len;
@@ -446,6 +446,11 @@ pub fn pack_outline_into<A: Allocator + Copy>(
         }
     }
     Ok(meta)
+}
+
+// Unrepresentable BZG1 offsets describe malformed input, distinct from output capacity.
+fn glyph_offset_error(_: core::num::TryFromIntError) -> UiError {
+    UiError::InvalidGlyphTable
 }
 
 fn glyph_meta(bbox: [f32; 4], nh: usize, nv: usize, base: u32) -> Result<SlugGlyphMeta, UiError> {
@@ -469,8 +474,8 @@ fn glyph_meta(bbox: [f32; 4], nh: usize, nv: usize, base: u32) -> Result<SlugGly
         band_tf,
         gdata: [
             base,
-            u32::try_from(nv - 1).map_err(|_| UiError::InvalidGlyphTable)?,
-            u32::try_from(nh - 1).map_err(|_| UiError::InvalidGlyphTable)?,
+            u32::try_from(nv - 1).map_err(glyph_offset_error)?,
+            u32::try_from(nh - 1).map_err(glyph_offset_error)?,
             0,
         ],
         drawable: true,
@@ -491,7 +496,7 @@ fn assign_bands(
             continue;
         }
         let (q_lo, q_hi) = q.span(axis);
-        let ci = u32::try_from(idx).map_err(|_| UiError::CapacityExceeded)?;
+        let ci = u32::try_from(idx)?;
         for (b, list) in bands.iter_mut().enumerate() {
             let b_lo = lo + usize_to_f32(b) * thick - BAND_EPS;
             let b_hi = lo + usize_to_f32(b + 1) * thick + BAND_EPS;
@@ -744,10 +749,10 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
             if band_start >= band_halves {
                 return Err(UiError::InvalidGlyphTable);
             }
-            let den_band_start = u32::try_from(bands.len()).map_err(|_| UiError::InvalidGlyphTable)?;
+            let den_band_start = u32::try_from(bands.len()).map_err(glyph_offset_error)?;
             let meta = glyph_meta([bx0, by0, bx1, by1], nh, nv, den_band_start)?;
             let total_bands = nh + nv;
-            let header_words = u32::try_from(total_bands).map_err(|_| UiError::InvalidGlyphTable)? * BAND_HEADER;
+            let header_words = u32::try_from(total_bands).map_err(glyph_offset_error)? * BAND_HEADER;
             if total_bands > (band_halves - band_start) / 2 {
                 return Err(UiError::InvalidGlyphTable);
             }
@@ -781,7 +786,7 @@ impl<A: Allocator + Copy> SlugFontTable<A> {
                     }
                     let entry = rel_to_slot.get_mut(rel_t).ok_or(UiError::InvalidGlyphTable)?;
                     if entry.0 != g {
-                        let s = u32::try_from(curves.len()).map_err(|_| UiError::InvalidGlyphTable)?;
+                        let s = u32::try_from(curves.len()).map_err(glyph_offset_error)?;
                         let t = curve_start.checked_add(rel_t).ok_or(UiError::InvalidGlyphTable)?;
                         if t >= (bands_at - curves_at).saturating_sub(1) / 2 {
                             return Err(UiError::InvalidGlyphTable);

@@ -211,20 +211,24 @@ impl<A: Allocator + Clone> Board<A> {
     /// `alloc` now and never again.
     pub fn new_in(slots: u32, tasks: u32, alloc: A) -> Result<Board<A>, ClaimError> {
         let table = ClaimTable::new_in(slots, tasks, alloc.clone())?;
-        let cap = usize::try_from(table.capacity()).map_err(|_| ClaimError::Memory { slots, tasks })?;
-        let task_count = usize::try_from(tasks).map_err(|_| ClaimError::Memory { slots, tasks })?;
+        // The table rounds up the slot count. Report the actual storage requirement
+        // for either capacity overflow or allocator refusal.
+        let capacity = table.capacity();
+        let memory = ClaimError::Memory { slots: capacity, tasks };
         // Own both buffers before reserving so a failed second reserve releases the first.
         let mut board = Board { table, slots: cap::Vec::new(), tops: cap::Vec::new(), alloc };
         let erased = Erased::new(&board.alloc);
         with alloc = erased.handle() {
-            board.slots.try_reserve(cap).map_err(|_| ClaimError::Memory { slots, tasks })?;
-            board.tops.try_reserve(task_count).map_err(|_| ClaimError::Memory { slots, tasks })?;
-            for _ in 0..cap {
-                let row = SlotRow { name: core::array::from_fn(|_| AtomicU64::new(0)), sealed: AtomicU64::new(0), parent: AtomicU64::new(0) };
-                board.slots.try_push(row).map_err(|_| ClaimError::Memory { slots, tasks })?;
+            let rows = (0..capacity).map(|_| SlotRow {
+                name: core::array::from_fn(|_| AtomicU64::new(0)),
+                sealed: AtomicU64::new(0),
+                parent: AtomicU64::new(0),
+            });
+            if board.slots.try_extend_from_iter(rows).is_err() {
+                return Err(memory);
             }
-            for _ in 0..tasks {
-                board.tops.try_push(AtomicU64::new(0)).map_err(|_| ClaimError::Memory { slots, tasks })?;
+            if board.tops.try_extend_from_iter((0..tasks).map(|_| AtomicU64::new(0))).is_err() {
+                return Err(memory);
             }
         }
         Ok(board)
@@ -481,7 +485,7 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
                     }
                     // A nested asker can share this task's id.
                     let mut needs = Vec::new_in(self.alloc.clone());
-                    needs.try_push(need).map_err(|_| self.memory_error(need))?;
+                    needs.try_push(need).map_err(|refused| self.memory_error(refused.value))?;
                     return Err(self.planted_names(needs));
                 }
                 if self.plant == Plant::ReadRunning {
@@ -593,9 +597,7 @@ impl<'t, A: Allocator + Clone, F> Asker<'t, A, F> {
 
     fn planted_names(&self, mut needs: Vec<Need, A>) -> AskError<A> {
         if self.plant == Plant::CycleNamesOne {
-            while needs.len() > 1 {
-                needs.pop();
-            }
+            needs.truncate(1);
         }
         AskError::Cycle { needs }
     }

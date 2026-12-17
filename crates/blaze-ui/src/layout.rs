@@ -380,7 +380,7 @@ impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
 }
 
 fn gap_count(count: usize) -> Result<f64, UiError> {
-    let gaps = u32::try_from(count.saturating_sub(1)).map_err(|_| UiError::CapacityExceeded)?;
+    let gaps = u32::try_from(count.saturating_sub(1))?;
     Ok(f64::from(gaps))
 }
 

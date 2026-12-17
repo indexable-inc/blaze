@@ -1,5 +1,6 @@
 {
   "crate": "blaze-site",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 6,
   "last_pr": 4177,
@@ -104,6 +105,18 @@
         "crates/blaze-site/src/html.rs",
         "crates/blaze-site/src/model.rs"
       ]
+    },
+    {
+      "lane": "H442",
+      "severity": "P2",
+      "summary": "Preserve JSON reader and integer conversion errors.",
+      "mechanism": "SiteError retains JSON offsets and causes and checked conversion failures. Enable allocator_api for the existing core allocator bounds.",
+      "files": [
+        "crates/blaze-site/src/error.rs",
+        "crates/blaze-site/src/layout.rs",
+        "crates/blaze-site/src/lib.rs",
+        "crates/blaze-site/src/model.rs"
+      ]
     }
   ],
   "open": [
@@ -133,6 +146,7 @@
     "H249 (#4127) aligned blaze-ecs/blaze-json/blaze-own signature parity, added FallibleWriter preserving SiteError::Alloc, and verified Stage-0 compatibility (source-only audit; compilation and tests deferred per Horde directive).",
     "H300 (#4177) completed the 6-rule safe-by-default & zero-prod-panic sweep across src/** (static review only; no local compilation/tests per Horde directive).",
     "H349 static review found no production as casts. Stored vectors remain for public model and layout values, public results and output buffers, and direct transfers to ViewScope::shaped_text and build_og_scene. No compilation or tests ran.",
-    "H405 migrated models, ECS copies, layouts, search, selection, GPU instances and Open Graph output to cap::Vec. Owners retain their allocation context, guards cover partial construction and DropWith releases nested and refused rows. Updated UI calls, replaced is_some_and in touched files and guarded site, world and cached query teardown during test unwinding. Repository searches found no outside callers of the changed site APIs. Static review only."
+    "H405 migrated models, ECS copies, layouts, search, selection, GPU instances and Open Graph output to cap::Vec. Owners retain their allocation context, guards cover partial construction and DropWith releases nested and refused rows. Updated UI calls, replaced is_some_and in touched files and guarded site, world and cached query teardown during test unwinding. Repository searches found no outside callers of the changed site APIs. Static review only.",
+    "H442 static review only. No external callers found for the changed model, layout, search and rendering APIs in PR #4274. Checked the UI signatures against the site renderer."
   ]
 }

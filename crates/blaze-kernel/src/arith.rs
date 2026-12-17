@@ -73,11 +73,18 @@ impl Interval {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArithError {
     CapacityExceeded,
+    EdgeLimit { capacity: usize },
     InvalidInterval,
     UnknownVar(u16),
     ArithmeticOverflow,
     NotProvable,
     NegativeCycle,
+}
+
+impl From<blaze_own::Full<DiffEdgeWitness>> for ArithError {
+    fn from(full: blaze_own::Full<DiffEdgeWitness>) -> Self {
+        Self::EdgeLimit { capacity: full.cap }
+    }
 }
 
 /// Query passed to [`ArithOracle`]'s [`ProofProducer`] implementation.
@@ -147,7 +154,7 @@ impl ArithOracle {
         }
         self.edges
             .push(DiffEdgeWitness { from_var, to_var, weight })
-            .map_err(|_| ArithError::CapacityExceeded)
+            .map_err(ArithError::from)
     }
 
     /// Proves `0 <= idx_var < len_var` and emits a checkable [`ArithProof`].
@@ -284,12 +291,12 @@ impl ArithOracle {
         while cur != start {
             let e_idx = pred_edge.get(cur).copied().flatten().ok_or(ArithError::NotProvable)?;
             let edge = *edges.get(e_idx).ok_or(ArithError::NotProvable)?;
-            rev.push(edge).map_err(|_| ArithError::CapacityExceeded)?;
+            rev.push(edge)?;
             cur = usize::from(edge.from_var);
         }
         let mut chain = FixedVec::<DiffEdgeWitness, MAX_DIFF_CHAIN>::new();
         for &edge in rev.as_slice().iter().rev() {
-            chain.push(edge).map_err(|_| ArithError::CapacityExceeded)?;
+            chain.push(edge)?;
         }
 
         let claim = ArithClaim::DifferenceBound { start_var, end_var, required_max };

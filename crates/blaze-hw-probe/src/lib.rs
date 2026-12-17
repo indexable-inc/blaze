@@ -15,9 +15,6 @@
 #![blaze::sans_io]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 /// Round unsigned work counts up without overflowing the numerator.
 #[inline]
 fn ceil_div<T>(count: T, size: T) -> T

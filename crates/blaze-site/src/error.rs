@@ -10,6 +10,8 @@ pub enum SiteError {
     Ecs(EcsError),
     Alloc(AllocFailure),
     Format(core::fmt::Error),
+    Json(blaze_json::Error),
+    Integer(core::num::TryFromIntError),
     JsonParse,
     InvalidModel,
 }

@@ -365,10 +365,11 @@ fn two_orders_of_one_set_are_equal() {
 /// The fixed environment, sorted by name, with `SOURCE_DATE_EPOCH` as passed in.
 #[test]
 fn the_step_environment_is_fixed() {
-    let env = step_env(SourceDateEpoch(1_700_000_000));
+    let env = step_env(SourceDateEpoch(1_700_000_000)).expect("environment fits");
     let pairs: StdVec<(&str, &str)> = env.iter().map(|(name, value)| (*name, value.as_str())).collect();
     assert_eq!(pairs, [("LC_ALL", "C"), ("PATH", "/tools/bin"), ("SOURCE_DATE_EPOCH", "1700000000"), ("TZ", "UTC")]);
-    assert_eq!(step_env(SourceDateEpoch(u64::MAX))[2].1.as_str(), "18446744073709551615");
+    let max_env = step_env(SourceDateEpoch(u64::MAX)).expect("maximum epoch fits");
+    assert_eq!(max_env[2].1.as_str(), "18446744073709551615");
 }
 
 /// What still comes from the machine: each entry's identity bytes are its tag and its fields,
@@ -429,7 +430,8 @@ fn the_reader_refuses_what_is_not_the_schema() {
     assert_eq!(refused(&no_answers), Err((PinsWhy::Missing("answers"), StdString::new())));
     // A digest of the wrong form.
     let short = fake(&Fake { digest: "abc", ..FAKE_A });
-    assert_eq!(refused(&short), Err((PinsWhy::Digest, "abc".to_owned())));
+    let length = blaze_hex::DecodeError::Length { expected: 64, actual: 3 };
+    assert_eq!(refused(&short), Err((PinsWhy::Digest(length), "abc".to_owned())));
     // A program name with a folder in it.
     let slash = fake(&Fake { shell: r#""sh", "bin/cat""#, ..FAKE_A });
     assert_eq!(refused(&slash), Err((PinsWhy::BadName, "bin/cat".to_owned())));
