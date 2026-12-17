@@ -86,7 +86,11 @@ mod tests {
     use blaze_own::HostPath;
     use bstd::test::expect_ok;
 
-    use super::*;
+    use super::{Alloc, BUILTIN_ANSI, Cadence, OwnedVec, Places, Sources, builtin, config, parse_rgb};
+    #[cfg(unix)]
+    use super::{Appearance, EnvError, Var, places_from};
+    #[cfg(all(unix, not(target_os = "macos")))]
+    use super::{AppearanceError, Forced};
     use crate::load::{Event, Load, Loaded, Need, Warning};
 
     #[test]
@@ -215,7 +219,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn places_follow_the_env_grant() {
-        use bstd::env::{Env, Vars};
+        use bstd::env::{Env, EnvVar, Vars};
+
+        const HOME: EnvVar<'static> = EnvVar::const_new("HOME");
         let shared = blaze_own::testing::heap().shared();
         let env = Env::from_vars(Vars::from_pairs_in(&[("HOME", "/Users/u"), ("XDG_CONFIG_HOME", ""), ("HARNESS_HOME", "/h")], shared));
         let places = expect_ok(places_from(&env));
@@ -225,7 +231,7 @@ mod tests {
         assert!(places.ghostty_resources_dir.is_none());
         let homeless = Env::from_vars(Vars::from_pairs_in(&[("HARNESS_HOME", "/h")], shared));
         assert!(matches!(places_from(&homeless), Err(EnvError::NoHome)));
-        let narrowed = env.only(&[bstd::var!("HOME")]);
+        let narrowed = env.only(&[HOME.to_var_name()]);
         assert!(matches!(places_from(&narrowed), Err(EnvError::NotAllowed { var: Var::XdgConfigHome })));
         let dark = Env::from_vars(Vars::from_pairs_in(&[("HARNESS_NATIVE_APPEARANCE", "dark")], shared));
         let mut appearance = expect_ok(Appearance::from_grant(&dark));
