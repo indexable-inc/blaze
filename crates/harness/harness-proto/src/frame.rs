@@ -78,7 +78,7 @@ impl core::fmt::Display for FrameError {
     }
 }
 
-/// For `unwrap` in tests: the same text.
+/// For test failures: the same text.
 impl core::fmt::Debug for FrameError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         core::fmt::Display::fmt(&blaze_text::Shown(self), f)
@@ -154,27 +154,30 @@ mod tests {
     use blaze_own::testing::{Counting, FailAt, TestHeap};
 
     #[test]
-    fn validate_before_allocation_and_release_after_retry() {
+    fn validate_before_allocation_and_release_after_retry() -> Result<(), FrameError> {
         let counting = Counting::new(TestHeap);
         let failing = FailAt::at(&counting, 0);
         assert_eq!(frame(3, b"", &failing), Err(FrameError::JsonProtocol { t: 3 }));
         assert_eq!(failing.seen(), 0);
         assert!(matches!(frame(T_DATA, b"x", &failing), Err(FrameError::Allocation(AllocFailure::Refused { .. }))));
-        let retry = frame(T_DATA, b"x", &failing).unwrap();
-        assert_eq!(split(&retry), Ok(Some((T_DATA, &b"x"[..], HEAD + 1))));
+        let retry = frame(T_DATA, b"x", &failing)?;
+        assert_eq!(split(retry.as_slice()), Ok(Some((T_DATA, &b"x"[..], HEAD + 1))));
         drop(retry);
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]
-    fn a_frame_splits_back_and_old_types_are_named() {
-        let f = frame(T_CBOR, b"abc", TestHeap).unwrap();
-        assert_eq!(f.as_slice(), [6, 0, 0, 0, 3, b'a', b'b', b'c']);
+    fn a_frame_splits_back_and_old_types_are_named() -> Result<(), FrameError> {
+        let frame = frame(T_CBOR, b"abc", TestHeap)?;
+        let f = frame.as_slice();
+        assert_eq!(f, [6, 0, 0, 0, 3, b'a', b'b', b'c']);
         assert_eq!(split(&f[..4]), Ok(None), "a header in part is not a frame yet");
         assert_eq!(split(&f[..7]), Ok(None), "a payload in part is not a frame yet");
-        assert_eq!(split(&f), Ok(Some((T_CBOR, &b"abc"[..], 8))));
+        assert_eq!(split(f), Ok(Some((T_CBOR, &b"abc"[..], 8))));
         assert_eq!(split(&[3, 0, 0, 0, 0]), Err(FrameError::JsonProtocol { t: 3 }));
         assert_eq!(split(&[9, 0, 0, 0, 0]), Err(FrameError::UnknownType { t: 9 }));
         assert_eq!(split(&[2, 0xff, 0xff, 0xff, 0xff]), Err(FrameError::TooLong { len: 0xffff_ffff }));
+        Ok(())
     }
 }

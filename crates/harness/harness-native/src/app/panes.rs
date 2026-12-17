@@ -87,7 +87,7 @@ impl App {
         let mut out = Vec::new();
         self.world.entity_from_id(self.ids.main).each_child(|c| {
             if c.has(PaneNode::id()) {
-                out.push(*c.id());
+                out.push(c.id().0);
             }
         });
         out
@@ -122,7 +122,7 @@ impl App {
     /// The object terminal `t`'s pane shows.
     fn shown_by(&self, t: u64) -> Option<u64> {
         let pane = self.world.entity_from_id(t).parent()?;
-        model::shows(self.world.world_ref(), *pane.id()).map(|e| *e.id())
+        model::shows(self.world.world_ref(), pane.id().0).map(|e| e.id().0)
     }
 
     /// Keep the pane nodes in step with the model: at least one, the focused one showing the selection, each made from
@@ -142,10 +142,10 @@ impl App {
         model::show(w, focus, self.selected());
         for p in self.panes() {
             let pe = w.entity_from_id(p);
-            let shown = model::shows(w, p).map(|e| *e.id());
+            let shown = model::shows(w, p).map(|e| e.id().0);
             let want = pane_prefab(shown.map(|e| model::pane_kind(w.entity_from_id(e))));
             let Some(proto) = view::prefab(w, want) else { continue };
-            let pane = if pe.owns((flecs::IsA::ID, *proto.id())) {
+            let pane = if pe.owns((flecs::IsA::ID, proto.id().0)) {
                 p
             } else {
                 // Its object's Kind wants another prefab: a new node in its place, showing the same, keeping its focus.
@@ -155,11 +155,11 @@ impl App {
                 }
                 // Where its back affordance went comes along.
                 if let Some(b) = pe.target(crate::pane::Back::id(), 0) {
-                    n.add((crate::pane::Back::id(), *b.id()));
+                    n.add((crate::pane::Back::id(), b.id().0));
                 }
                 model::show(w, n.id(), shown);
                 let mut order = Vec::new();
-                main.entity().each_child(|c| order.push(*c.id()));
+                main.entity().each_child(|c| order.push(c.id().0));
                 order.retain(|&c| c != n.id());
                 if let Some(slot) = order.iter_mut().find(|c| **c == p) {
                     *slot = n.id();
@@ -205,7 +205,7 @@ impl App {
         let up = w
             .lookup(model::LOCAL)
             .target(model::Link::id(), 0)
-            .is_some_and(|t| *t.id() == *w.component_id::<model::Up>());
+            .is_some_and(|t| t.id().0 == w.component_id::<model::Up>().0);
         let v = View::of(w.entity_from_id(pane));
         if let Some(k) = v.part("kip") {
             show_kip(k, up.then_some(("hn.KipEmpty", None)), 0.0);
@@ -262,7 +262,7 @@ impl App {
         if let Some(r) = run {
             r.each_child(|c| {
                 if let Some(s) = c.try_cloned::<&model::StageNo>() {
-                    stages.push((s.k, *c.id()));
+                    stages.push((s.k, c.id().0));
                 }
             });
         }
@@ -324,7 +324,7 @@ impl App {
             }
         }
         self.world.entity_from_id(p).add(PaneFocus::id());
-        if let Some(e) = model::shows(self.world.world_ref(), p).map(|e| *e.id()) {
+        if let Some(e) = model::shows(self.world.world_ref(), p).map(|e| e.id().0) {
             self.select(Some(e));
         }
         self.poke();
@@ -372,7 +372,7 @@ impl App {
         let mut shown_runs: HashMap<u64, (u64, Option<u32>)> = HashMap::new();
         for p in self.panes() {
             let w = self.world.world_ref();
-            let Some(e) = model::shows(w, p).map(|e| *e.id()) else { continue };
+            let Some(e) = model::shows(w, p).map(|e| e.id().0) else { continue };
             let Some(t) = self.terminal_of(p) else { continue };
             let run = self.run_of(e);
             if let Some(r) = run {

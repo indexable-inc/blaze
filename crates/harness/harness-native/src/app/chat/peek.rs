@@ -395,7 +395,7 @@ impl App {
             let Some(key) = live.keys.get(r) else { continue };
             let e = match have.get(key.as_str()) {
                 Some(e) => *e,
-                None => w.entity().child_of(*root.id()),
+                None => w.entity().child_of(root.id().0),
             };
             let tip = if it.error.is_empty() { it.title.as_str() } else { it.error.as_str() };
             let l = InlineLive { key: key.as_str().into(), tip: tip.into(), picture: "".into() };
@@ -405,10 +405,10 @@ impl App {
             let component = component_of(r.kind);
             let state = it.state.and_then(|s| w.try_lookup(&vocab_path(component, state_name(s), alloc)));
             let mark = it.ci.and_then(|c| w.try_lookup(&vocab_path("marks", ci_name(c), alloc)));
-            for (rel, to) in [(*w.component::<InlineState>().id(), state), (*w.component::<InlineMark>().id(), mark)] {
-                let cur = e.target(rel, 0).map(|t| *t.id());
+            for (rel, to) in [(w.component::<InlineState>().id().0, state), (w.component::<InlineMark>().id().0, mark)] {
+                let cur = e.target(rel, 0).map(|t| t.id().0);
                 match to {
-                    Some(t) if cur != Some(*t.id()) => _ = e.add((rel, *t.id())),
+                    Some(t) if cur != Some(t.id().0) => _ = e.add((rel, t.id().0)),
                     None if cur.is_some() => _ = e.remove((rel, flecs::Wildcard::ID)),
                     Some(_) | None => {}
                 }
@@ -419,7 +419,7 @@ impl App {
             let Some(key) = live.pages.get(url.as_str()) else { continue };
             let e = match have.get(key.as_str()) {
                 Some(e) => *e,
-                None => w.entity().child_of(*root.id()),
+                None => w.entity().child_of(root.id().0),
             };
             let tip = if page.error.is_empty() { page.title.as_str() } else { page.error.as_str() };
             let l = InlineLive { key: key.as_str().into(), tip: tip.into(), picture: page.icon.as_str().into() };
@@ -447,7 +447,7 @@ impl App {
             return;
         };
         let have = live_entities(root, alloc);
-        let rel = *w.component::<InlineState>().id();
+        let rel = w.component::<InlineState>().id().0;
         for (key, loc, component) in fixed {
             let Ok(path) = harness_native_ui_inline::open_target(loc, None, "/", home) else { continue };
             // AMBIENT: the file system read in place; bstd's `fs` grants a rooted `Dir` and the app holds none (see
@@ -457,7 +457,7 @@ impl App {
                 Err(e) => (None, text_in(alloc, |out| out.str(&path).str(": ").put_display(&e))),
             };
             let to = state.and_then(|s| match component.lookup_child(s) {
-                Some(t) => Some(*t.id()),
+                Some(t) => Some(t.id().0),
                 None => {
                     eprintln!("harness-native: {} has no `{s}` state (inline.flecs)", component.path());
                     None
@@ -465,14 +465,14 @@ impl App {
             });
             let e = match have.get(key.as_str()) {
                 Some(e) => *e,
-                None => w.entity().child_of(*root.id()),
+                None => w.entity().child_of(root.id().0),
             };
             let l = InlineLive { key: key.as_str().into(), tip: tip.as_str().into(), picture: "".into() };
             tip.drop_with(alloc);
             if e.try_cloned::<&InlineLive>() != Some(l.clone()) {
                 e.set(l);
             }
-            let cur = e.target(rel, 0).map(|t| *t.id());
+            let cur = e.target(rel, 0).map(|t| t.id().0);
             match to {
                 Some(t) if cur != Some(t) => _ = e.add((rel, t)),
                 None if cur.is_some() => _ = e.remove((rel, flecs::Wildcard::ID)),
@@ -747,7 +747,7 @@ fn under_pointer(w: WorldRef<'_>, v: View<'_>) -> bool {
     let id = v.id();
     w.entity_named(APP)
         .target(Hovered::id(), 0)
-        .is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| *n.id() == id))
+        .is_some_and(|h| core::iter::successors(Some(h), |n| n.parent()).take(64).any(|n| n.id().0 == id))
 }
 
 impl App {
@@ -816,7 +816,7 @@ fn check_rows(c: &GhChecks, now: i64) -> CheckRows using alloc: Alloc<'_> {
         rows.push((said("why", alloc), "hn.PeekMeta", CheckRow::Why(said(&c.error, alloc))));
         return LinearGuard::dismiss(rows);
     }
-    for (j, k) in checks::listed(&c.checks, alloc).iter() {
+    for (j, k) in checks::listed(c.checks.as_slice(), alloc).iter() {
         let step = if k.state == GhCheckState::Running { k.step.as_str() } else { "" };
         let mut tip = Said::new();
         for part in [k.workflow.as_str(), k.name.as_str(), step] {
@@ -837,7 +837,7 @@ fn check_rows(c: &GhChecks, now: i64) -> CheckRows using alloc: Alloc<'_> {
         };
         rows.push((text_in(alloc, |o| o.str("c").int(*j)), check_prefab(k.state), row));
     }
-    if let Some(words) = checks::folded(&c.checks, c.total, alloc) {
+    if let Some(words) = checks::folded(c.checks.as_slice(), c.total, alloc) {
         rows.push((said("rest", alloc), "hn.PeekChecksFolded", CheckRow::Folded(words)));
     }
     LinearGuard::dismiss(rows)
@@ -1000,7 +1000,7 @@ fn gh_lines(w: WorldRef<'_>, tag: &Tag, r: &GhRef, it: Option<&GhItem>, at: &Che
         // One by one once the daemon has them (asked only while some run or failed); until then the rollup's word.
         let known = at.known.filter(|_| matches!(it.ci, Some(GhCi::Pending | GhCi::Failure)));
         let checks = match (known.filter(|c| c.error.is_empty()), it.ci) {
-            (Some(c), _) => checks::summary(&c.checks, c.total, at.now, alloc),
+            (Some(c), _) => checks::summary(c.checks.as_slice(), c.total, at.now, alloc),
             (None, Some(GhCi::Success)) => said("All checks passed", alloc),
             (None, Some(GhCi::Failure)) => said("Checks failed", alloc),
             (None, Some(GhCi::Pending)) => said("Checks running", alloc),

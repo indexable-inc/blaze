@@ -437,12 +437,15 @@ mod tests {
                 });
             }
         });
-        world.observer_named::<()>("Second").with(trigger).on_add().each_entity(|_, ()| {
-            panic!("dispatched to the replaced observer");
+        let stale = Rc::new(core::cell::Cell::new(false));
+        let dispatched = Rc::clone(&stale);
+        world.observer_named::<()>("Second").with(trigger).on_add().each_entity(move |_, ()| {
+            dispatched.set(true);
         });
 
         assert!(!world.entity().add(trigger).has(seen));
         assert!(world.entity().add(trigger).has(seen));
+        assert!(!stale.get(), "dispatched to the replaced observer");
     }
 
     #[test]

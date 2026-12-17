@@ -147,18 +147,19 @@ mod tests {
     const CHANGED: usize = 4;
 
     #[test]
-    fn a_resting_finger_on_a_detent_does_not_flicker() {
+    fn a_resting_finger_on_a_detent_does_not_flicker() -> Result<(), &'static str> {
         let mut s = Swipe::default();
         assert_eq!(s.wheel(0.0, 0.0, true, BEGAN, 0, 20.0), Some(0));
         let mut stops = 0;
         for dx in [2.0, 4.0, 6.0, 9.0] {
-            stops += s.wheel(dx, 0.0, true, CHANGED, 0, 20.0).unwrap();
+            stops += s.wheel(dx, 0.0, true, CHANGED, 0, 20.0).ok_or("sideways swipe was ignored")?;
         }
         assert_eq!(stops, 1, "21 points sideways: one stop");
         for dx in [-1.5, 1.5, -1.5, 1.5, -3.0, 3.0] {
             assert_eq!(s.wheel(dx, 0.0, true, CHANGED, 0, 20.0), Some(0), "jitter at the boundary steps nothing");
         }
         assert_eq!(s.wheel(-21.0, 0.0, true, CHANGED, 0, 20.0), Some(-1), "a whole step back steps back");
+        Ok(())
     }
 
     #[test]

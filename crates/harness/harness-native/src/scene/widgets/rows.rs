@@ -68,11 +68,11 @@ fn keep_child_order(parent: EntityView<'_>, preferred: &[&str]) {
     let mut order = Vec::new();
     for name in preferred {
         if let Some(c) = parent.lookup_child(name) {
-            order.push(*c.id());
+            order.push(c.id().0);
         }
     }
     parent.each_child(|c| {
-        let id = *c.id();
+        let id = c.id().0;
         if !order.contains(&id) {
             order.push(id);
         }

@@ -184,7 +184,7 @@ pub fn build(w: WorldRef<'_>) {
     let slf_items = slf_head.child("items");
     let slf_mark = slf_head.child("mark").is_a(step_mark);
     let slf_chevron = slf_head.child("chevron").is_a(step_chevron);
-    slf_head.set_child_order(&[*slf_items.id(), *slf_mark.id(), *slf_chevron.id()]);
+    slf_head.set_child_order(&[slf_items.id().0, slf_mark.id().0, slf_chevron.id().0]);
 
     let step_out = w
         .prefab("hn::StepOut")

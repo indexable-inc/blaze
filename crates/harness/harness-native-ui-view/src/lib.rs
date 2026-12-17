@@ -47,7 +47,7 @@ impl<'a> View<'a> {
 
     #[must_use]
     pub fn id(self) -> u64 {
-        *self.0.id()
+        self.0.id().0
     }
 
     /// A new child made from `prefab`, after the children already there.
@@ -116,7 +116,7 @@ impl<'a> View<'a> {
 
     /// Open against `node` (an overlay: a menu, a tip, a card), on the side its `Side` says.
     pub fn anchored(self, node: u64) -> Self {
-        if self.0.target(AnchoredTo::id(), 0).map_or(true, |t| *t.id() != node) {
+        if self.0.target(AnchoredTo::id(), 0).map_or(true, |t| t.id().0 != node) {
             self.0.add((AnchoredTo::id(), node));
         }
         self
@@ -176,12 +176,12 @@ pub fn prefab<'a>(world: WorldRef<'a>, name: &str) -> Option<EntityView<'a>> {
 fn make<'a>(world: WorldRef<'a>, parent: Option<EntityView<'a>>, prefab: &str) -> EntityView<'a> {
     let e = world.entity();
     if let Some(p) = parent {
-        e.child_of(*p.id());
+        e.child_of(p.id().0);
     }
     e.add(flecs::OrderedChildren::ID);
     // A template (`template hn.ObjRow { prop ... }`) is not inherited from: the first `View::props` instantiates it.
     if let Some(pf) = self::prefab(world, prefab).filter(|p| !is_template(*p)) {
-        e.is_a(*pf.id());
+        e.is_a(pf.id().0);
     }
     e.add(Node::id())
 }
@@ -194,7 +194,7 @@ pub fn is_template(e: EntityView<'_>) -> bool {
 
 /// Whether `row` was made from `base` (a prefab it inherits from directly, or a template it is an instance of).
 fn made_from(row: EntityView<'_>, base: Option<EntityView<'_>>) -> bool {
-    base.map_or(true, |b| if is_template(b) { row.has(*b.id()) } else { row.owns((flecs::IsA::ID, *b.id())) })
+    base.map_or(true, |b| if is_template(b) { row.has(b.id().0) } else { row.owns((flecs::IsA::ID, b.id().0)) })
 }
 
 /// The hash of the props a [`View::props`] last wrote, so a frame that changes none writes nothing.
@@ -243,14 +243,14 @@ pub fn for_each_of<'a, 'p, K: AsRef<str>, T>(parent: View<'a>, rows: impl IntoIt
     }
     let kept: HashSet<u64> = order.iter().copied().collect();
     parent.0.each_child(|c| {
-        if !kept.contains(&*c.id()) && !c.has(Leaving::id()) && !c.has(ScrollerPart::id()) {
+        if !kept.contains(&c.id().0) && !c.has(Leaving::id()) && !c.has(ScrollerPart::id()) {
             leave(View(c));
         }
     });
     // Read again: outside a system the stale rows are gone now and the new ones are children; inside one neither has
     // happened yet, the child set does not match and the order is set by a later call.
     let mut now = Vec::new();
-    parent.0.each_child(|c| now.push(*c.id()));
+    parent.0.each_child(|c| now.push(c.id().0));
     let placed: Vec<u64> = now.iter().copied().filter(|id| kept.contains(id)).collect();
     if placed != order {
         let rest = now.iter().copied().filter(|id| !kept.contains(id));
@@ -272,7 +272,7 @@ pub fn leave(v: View<'_>) {
         return;
     }
     if !e.has(Leaving::id()) {
-        let id = *e.id();
+        let id = e.id().0;
         // Whether it is in its parent's flow is read before it is placed below. Layout's `gather` keeps every placed child
         // out of the flow, so a collapsing stand-in for one placed before would lay it at the flow's start (its slot's
         // corner) for the rest of its exit: a closing hover card's window jumped to the pane's top-left.

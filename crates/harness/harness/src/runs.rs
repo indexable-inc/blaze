@@ -1143,13 +1143,13 @@ mod tests {
     #[test]
     fn splits() {
         assert_eq!(sp("seq 1 9 | head -n3"), Some(vec![(";".into(), vec!["seq 1 9".into(), "head -n3".into()])]));
-        assert_eq!(sp("false && echo no || echo yes").unwrap().len(), 3);
-        assert_eq!(sp("echo 'a|b' \"$(x | y)\" | wc 2>&1").unwrap()[0].1.len(), 2);
-        assert_eq!(sp("cd x && { a; b; } | c").unwrap()[1].1, vec!["{ a; b; }".to_string(), "c".into()]);
+        assert_eq!(sp("false && echo no || echo yes").map(|stages| stages.len()), Some(3));
+        assert_eq!(sp("echo 'a|b' \"$(x | y)\" | wc 2>&1").as_deref().and_then(|v| v.first()).map(|s| s.1.len()), Some(2));
+        assert_eq!(sp("cd x && { a; b; } | c").and_then(|v| v.into_iter().nth(1)).map(|s| s.1), Some(vec!["{ a; b; }".to_string(), "c".into()]));
         assert!(sp("sleep 1 &").is_none());
         assert!(sp("for i in 1 2; do echo $i; done").is_none());
         assert!(sp("cat <<EOF\nx\nEOF").is_none());
         assert!(sp("a |").is_none());
-        assert_eq!(sp("a &> f; b").unwrap().len(), 2);
+        assert_eq!(sp("a &> f; b").map(|stages| stages.len()), Some(2));
     }
 }

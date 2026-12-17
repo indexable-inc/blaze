@@ -131,12 +131,19 @@ fn refuse_now(conn: u64, req: u64, why: &Refusal<'_>) {
 }
 
 /// Remove the table retain if starting the search unwinds, or when MapKit answers.
-struct PendingSearch(u64, u64);
+struct PendingSearch(Option<(u64, u64)>);
+
+impl PendingSearch {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
 
 impl Drop for PendingSearch {
     fn drop(&mut self) {
         // Release the Objective-C object outside the host's borrow.
-        let finished = host::with("ending a places search", |h| h.searches.remove(&(self.0, self.1)));
+        let Some(key) = self.0 else { return };
+        let finished = host::with("ending a places search", |h| h.searches.remove(&key));
         drop(finished);
     }
 }
@@ -251,7 +258,7 @@ pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, 
     };
     let done = RcBlock::new(move |response: *mut AnyObject, error: *mut AnyObject| {
         crate::callback((), || {
-            let _pending = PendingSearch(conn, req);
+            let _pending = PendingSearch(Some((conn, req)));
             let reply = crate::callback(None, || Some(convert(response, error)))
                 .unwrap_or_else(|| refusal(alloc, req, &Refusal::ConversionPanicked));
             host::answer(conn, &reply);
@@ -269,12 +276,12 @@ pub fn request(conn: u64, req: u64, query: &str, latitude: f64, longitude: f64, 
             return None;
         }
         let _ = h.searches.insert((conn, req), search.clone());
-        Some(PendingSearch(conn, req))
+        Some(PendingSearch(Some((conn, req))))
     });
     let Some(Some(pending)) = kept else { return };
     // SAFETY: -startWithCompletionHandler: with a block of (MKLocalSearchResponse*, NSError*), called once on the main
     // queue; the search is kept in the host's searches until then.
     let _: () = unsafe { msg_send![&*search, startWithCompletionHandler: &*done] };
     // The completion block now owns removal of the table entry.
-    core::mem::forget(pending);
+    pending.disarm();
 }

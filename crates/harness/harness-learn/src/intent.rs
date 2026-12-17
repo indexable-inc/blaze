@@ -146,26 +146,18 @@ fn clean(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bstd::test::assert_eq;
-
-    fn learns(m: &str) -> &str {
-        match of(m) {
-            Intent::Learn { topic } => topic,
-            Intent::Do => panic!("{m:?} was taken as work"),
-        }
-    }
 
     #[test]
     fn asking_to_understand_is_a_lesson() {
-        assert_eq!(learns("explain bloom filters"), "bloom filters");
-        assert_eq!(learns("Explain how bloom filters work?"), "bloom filters");
-        assert_eq!(learns("how does TCP congestion control work"), "TCP congestion control");
-        assert_eq!(learns("what is a monad?"), "a monad");
-        assert_eq!(learns("bloom filters"), "bloom filters");
-        assert_eq!(learns("can you explain raft"), "raft");
-        assert_eq!(learns("teach me about lifetimes"), "lifetimes");
-        assert_eq!(learns("hello teach me somthing?"), SURPRISE);
-        assert_eq!(learns("Teach me about Ünicode"), "Ünicode", "the topic is the text's own, case and all");
+        assert!(of("explain bloom filters") == Intent::Learn { topic: "bloom filters" });
+        assert!(of("Explain how bloom filters work?") == Intent::Learn { topic: "bloom filters" });
+        assert!(of("how does TCP congestion control work") == Intent::Learn { topic: "TCP congestion control" });
+        assert!(of("what is a monad?") == Intent::Learn { topic: "a monad" });
+        assert!(of("bloom filters") == Intent::Learn { topic: "bloom filters" });
+        assert!(of("can you explain raft") == Intent::Learn { topic: "raft" });
+        assert!(of("teach me about lifetimes") == Intent::Learn { topic: "lifetimes" });
+        assert!(of("hello teach me somthing?") == Intent::Learn { topic: SURPRISE });
+        assert!(of("Teach me about Ünicode") == Intent::Learn { topic: "Ünicode" }, "the topic is the text's own, case and all");
     }
 
     #[test]

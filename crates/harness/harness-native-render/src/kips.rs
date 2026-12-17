@@ -218,7 +218,7 @@ impl Kips {
             return Err(format!("{}: a Kip, but the scene has no {LOOK} (kip.flecs)", e.path()));
         };
         let ch = Character::kip();
-        let id = *e.id();
+        let id = e.id().0;
         let frame = self.frame;
         let mood = k.mood.as_str();
         let one = self.ones.entry(id).or_insert_with(|| One {

@@ -389,7 +389,7 @@ impl Store {
             ev.body = error(&why, self.a);
             ev.frame(self.a)
         } else {
-            frame(T_EVENT, &payload, self.a)
+            frame(T_EVENT, payload.as_slice(), self.a)
         }
         .with_context(|| format!("{oid} chat: framing event"))?;
         Ok((ev, Arc::from(bytes.as_slice())))
@@ -555,7 +555,7 @@ impl Chat {
                     return Err(Error::msg(format!("chat {oid} runs model {:?}, which is not among the models its agent listed ({}), so its effort is not known to take {e:?}", t.model, ids())));
                 };
                 if !target.efforts.iter().any(|x| x == e) {
-                    let takes = if target.efforts.is_empty() { "takes no effort".to_owned() } else { format!("takes {}", target.efforts.join(", ")) };
+                    let takes = if target.efforts.is_empty() { "takes no effort".to_owned() } else { format!("takes {}", target.efforts.as_slice().join(", ")) };
                     return Err(Error::msg(format!("chat {oid}'s model {} {takes}, not {e:?}", target.id)));
                 }
             }
@@ -605,7 +605,7 @@ impl Chat {
         let mut flipped = false;
         for ev in evs {
             if let Body::Models { models: listed } = &ev {
-                models::learned(agent, listed);
+                models::learned(agent, listed.as_slice());
             }
             flipped |= self.record(ev, tx);
         }
@@ -731,7 +731,7 @@ pub fn text_of(ev: &Event) -> String {
         Body::Note { text } => format!("({text})\n"),
         Body::Error { text } => format!("error: {text}\n"),
         Body::TurnEnd { stop, duration_ms, .. } => {
-            let secs = std::time::Duration::from_millis(duration_ms.unwrap_or(0)).as_secs_f64();
+            let secs = core::time::Duration::from_millis(duration_ms.unwrap_or(0)).as_secs_f64();
             let what = if stop == "end_turn" { String::new() } else { format!("{stop} \u{00B7} ") };
             format!("({what}{secs:.1}s)\n")
         }
@@ -814,17 +814,17 @@ mod tests {
         }
     }
 
-    fn dir(name: &str) -> std::path::PathBuf {
+    fn dir(name: &str) -> err::Result<std::path::PathBuf> {
         let d = std::env::temp_dir().join(format!("harness-chat-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        std::fs::create_dir_all(&d)?;
+        Ok(d)
     }
 
     /// Two turns as the adapters write them: partials growing blocks and calls (a text block and a tool call streaming at
     /// once, the call whole before the text), a REPL cell's detail before its call and again after, a result, and a
     /// second turn cut off with a block still streaming.
-    fn events() -> Vec<Body> {
+    fn events() -> err::Result<Vec<Body>> {
         let a = h();
         [
             value!(in a; {"ev": "session", "agent": "claude", "model": "opus", "session_id": "9f2c"}),
@@ -856,7 +856,7 @@ mod tests {
             value!(in a; {"ev": "context", "used": 18000, "window": 200000}),
         ]
         .iter()
-        .map(|v| Event::from_json(v, a).expect("a test event").body)
+        .map(|v| Event::from_json(v, a).map(|ev| ev.body).context("invalid test event"))
         .collect()
     }
 
@@ -878,19 +878,20 @@ mod tests {
     /// one to the restored chat. Resume appends to the same log, so a chat restored again after more events still
     /// matches.
     #[test]
-    fn a_restored_chat_is_the_chat_it_was() {
-        let d = dir("roundtrip");
+    fn a_restored_chat_is_the_chat_it_was() -> err::Result<()> {
+        let d = dir("roundtrip")?;
         let (tx, mut rx) = broadcast::channel(1024);
-        let chat = Chat::open("s1", &d, Box::new(Quiet), h()).unwrap();
+        let chat = Chat::open("s1", &d, Box::new(Quiet), h())?;
         assert!(chat.context_summary().is_none(), "an older log without context metadata stays unknown");
         let mut live = Transcript::new_in(h());
         let mut feed = Vec::new();
-        let check = |chat: &Chat, live: &Transcript, feed: &[u8]| {
-            let log = std::fs::read(d.join("chat")).unwrap();
-            assert_eq!(&log[log::MAGIC.len()..], feed, "the log is the live feed's bytes");
-            let back = Chat::open("s1", &d, Box::new(Quiet), h()).unwrap();
+        let check = |chat: &Chat, live: &Transcript, feed: &[u8]| -> err::Result<Chat> {
+            let log = std::fs::read(d.join("chat"))?;
+            assert_eq!(log.get(log::MAGIC.len()..).context("short log")?, feed, "the log is the live feed's bytes");
+            let back = Chat::open("s1", &d, Box::new(Quiet), h())?;
             let (history, _) = back.history_and_subscribe(&tx);
-            let live_frames: std::collections::HashSet<&[u8]> = log::read(&log, h()).unwrap().records.iter().map(|r| r.frame).collect();
+            let parsed = log::read(&log, h())?;
+            let live_frames: std::collections::HashSet<&[u8]> = parsed.records.iter().map(|r| r.frame).collect();
             assert!(history.iter().all(|f| live_frames.contains(&f[..])), "every replayed frame is a live frame as it was sent");
             let mut restored = Transcript::new_in(h());
             assert!(restored.feed(&history.concat()).is_clean());
@@ -902,17 +903,17 @@ mod tests {
             assert!(summary == chat.context_summary(), "list context metadata restores from the same log events");
             let expected = live.context.as_ref().map(|c| (c.used, c.window));
             assert_eq!(summary.map(|c| (c.used, c.window)), expected);
-            let latest_context_ts = log::read(&log, h()).unwrap().records.iter().filter_map(|r| match &r.event {
+            let latest_context_ts = parsed.records.iter().filter_map(|r| match &r.event {
                 Ok(Event { ts, body: Body::Context(_), .. }) => Some(*ts),
                 Ok(_) | Err(_) => None,
             }).last();
             assert_eq!(summary.map(|c| c.updated_ms), latest_context_ts, "freshness is the recorded event time, not restore time");
             let (again, _) = chat.history_and_subscribe(&tx);
             assert_eq!(history, again, "a reattach to the live chat sends the restore's history, byte for byte");
-            back
+            Ok(back)
         };
-        let evs = events();
-        let (first, second) = evs.split_at(19);
+        let evs = events()?;
+        let (first, second) = evs.split_at_checked(19).context("missing second turn")?;
         for ev in first {
             let changed = chat.record(ev.clone(), &tx);
             if matches!(ev, Body::Context(_)) { assert!(changed, "a context-only update must wake list watchers"); }
@@ -921,10 +922,10 @@ mod tests {
         assert!(live.feed(&got).is_clean());
         feed.extend_from_slice(&got);
         assert_eq!(live.items.len(), 5, "{:#?}", live.items);
-        assert!(matches!(&live.items[2], Item::Text { text, .. } if text == "Counting."), "the text before the call it streamed beside");
+        assert!(matches!(live.items.get(2), Some(Item::Text { text, .. }) if text == "Counting."), "the text before the call it streamed beside");
         assert_eq!((live.title.as_str(), live.session_id.as_str(), live.busy), ("count the files", "9f2c", false));
         assert_eq!(chat.context_summary().map(|c| (c.used, c.window)), Some((12000, 200000)));
-        let back = check(&chat, &live, &feed);
+        let back = check(&chat, &live, &feed)?;
         // Resumed: the restored chat takes the next events, appended to the same log.
         drop(chat);
         for ev in second {
@@ -936,42 +937,45 @@ mod tests {
         feed.extend_from_slice(&got);
         assert!(live.busy);
         assert_eq!(back.context_summary().map(|c| (c.used, c.window)), Some((18000, 200000)));
-        check(&back, &live, &feed);
+        check(&back, &live, &feed)?;
         // Without partials to replace, the replay is the live feed itself.
-        let d2 = dir("whole");
+        let d2 = dir("whole")?;
         let (tx2, mut rx2) = broadcast::channel(1024);
-        let whole = Chat::open("s2", &d2, Box::new(Quiet), h()).unwrap();
+        let whole = Chat::open("s2", &d2, Box::new(Quiet), h())?;
         for ev in evs.iter().filter(|e| !e.partial() && !matches!(e, Body::ToolDetail(_))) {
             whole.record(ev.clone(), &tx2);
         }
         let sent = drain(&mut rx2);
-        let (history, _) = Chat::open("s2", &d2, Box::new(Quiet), h()).unwrap().history_and_subscribe(&tx2);
+        let (history, _) = Chat::open("s2", &d2, Box::new(Quiet), h())?.history_and_subscribe(&tx2);
         assert_eq!(history.concat(), sent, "a replay of the log is the live feed, byte for byte");
-        std::fs::remove_dir_all(&d).unwrap();
-        std::fs::remove_dir_all(&d2).unwrap();
+        std::fs::remove_dir_all(&d)?;
+        std::fs::remove_dir_all(&d2)?;
+        Ok(())
     }
 
     /// A crash mid-append leaves a torn last frame: a restore cuts it off and records an `error` naming it, keeping every
     /// whole event before it, so what is recorded next is reachable. A whole frame whose payload is not an event is
     /// reported in the history and skipped, and the records after it stand.
     #[test]
-    fn a_torn_last_frame_is_cut_and_reported() {
-        let d = dir("torn");
+    fn a_torn_last_frame_is_cut_and_reported() -> err::Result<()> {
+        let d = dir("torn")?;
         let (tx, _rx) = broadcast::channel(1024);
-        let chat = Chat::open("s1", &d, Box::new(Quiet), h()).unwrap();
-        for ev in &events()[..3] {
+        let chat = Chat::open("s1", &d, Box::new(Quiet), h())?;
+        let evs = events()?;
+        for ev in evs.get(..3).context("missing initial events")? {
             chat.record(ev.clone(), &tx);
         }
         drop(chat);
-        let mut f = std::fs::OpenOptions::new().append(true).open(d.join("chat")).unwrap();
+        let mut f = std::fs::OpenOptions::new().append(true).open(d.join("chat"))?;
         // A whole frame that is not an event (CBOR 0xff is a break: never a value), then the next event, then half of one.
-        f.write_all(harness_proto::frame::frame(harness_proto::frame::T_EVENT, &[0xff], h()).unwrap().as_slice()).unwrap();
-        let next = events()[5].clone();
-        f.write_all(Event { ts: 3, body: next }.frame(h()).unwrap().as_slice()).unwrap();
-        let torn = Event { ts: 4, body: note("never whole", h()) }.frame(h()).unwrap();
-        f.write_all(&torn[..torn.len() - 3]).unwrap();
+        f.write_all(harness_proto::frame::frame(harness_proto::frame::T_EVENT, &[0xff], h())?.as_slice())?;
+        let next = evs.get(5).context("missing sixth event")?.clone();
+        f.write_all(Event { ts: 3, body: next }.frame(h())?.as_slice())?;
+        let torn = Event { ts: 4, body: note("never whole", h()) }.frame(h())?;
+        let end = torn.len().checked_sub(3).context("short frame")?;
+        f.write_all(torn.get(..end).context("invalid frame prefix")?)?;
         drop(f);
-        let back = Chat::open("s1", &d, Box::new(Quiet), h()).unwrap();
+        let back = Chat::open("s1", &d, Box::new(Quiet), h())?;
         let (history, _) = back.history_and_subscribe(&tx);
         let mut t = Transcript::new_in(h());
         assert!(t.feed(&history.concat()).is_clean());
@@ -983,34 +987,36 @@ mod tests {
         assert!(t.items.iter().any(|i| matches!(i, Item::Thinking { text, .. } if text == "list them")), "the event after the bad frame stands: {:#?}", t.items);
         back.record(note("after the crash", h()), &tx);
         drop(back);
-        let bytes = std::fs::read(d.join("chat")).unwrap();
-        let l = log::read(&bytes, h()).unwrap();
+        let bytes = std::fs::read(d.join("chat"))?;
+        let l = log::read(&bytes, h())?;
         assert_eq!(l.torn, None, "the torn tail was cut off");
         let bad: Vec<usize> = l.records.iter().filter(|r| r.event.is_err()).map(|r| r.n).collect();
         assert_eq!(bad, [4], "only the bad frame is bad; the report and the next event are whole");
-        assert!(matches!(&l.records.last().unwrap().event, Ok(Event { body: Body::Note { text }, .. }) if text == "after the crash"));
-        std::fs::remove_dir_all(&d).unwrap();
+        assert!(matches!(&l.records.last().context("missing final record")?.event, Ok(Event { body: Body::Note { text }, .. }) if text == "after the crash"));
+        std::fs::remove_dir_all(&d)?;
+        Ok(())
     }
 
     /// An NDJSON log from before schema 1 is converted at start: every event, in order, then marked so; a second start
     /// leaves it alone, and `Chat::open` reads it. `Chat::open` refuses an unconverted one, naming it.
     #[test]
-    fn an_ndjson_log_is_converted_once() {
-        let d = dir("ndjson");
+    fn an_ndjson_log_is_converted_once() -> err::Result<()> {
+        let d = dir("ndjson")?;
         // Each event as its NDJSON line: its JSON object (`ev`, `ts` and its fields), as the reducer of before wrote it.
-        let lines: String = events().iter().map(|b| format!("{}\n", proto::describe(&Event { ts: 7, body: b.clone() }, h()))).collect();
-        std::fs::write(d.join("chat"), &lines).unwrap();
-        let err = Chat::open("s1", &d, Box::new(Quiet), h()).err().expect("an NDJSON log is refused");
+        let lines: String = events()?.iter().map(|b| format!("{}\n", proto::describe(&Event { ts: 7, body: b.clone() }, h()))).collect();
+        std::fs::write(d.join("chat"), &lines)?;
+        let err = Chat::open("s1", &d, Box::new(Quiet), h()).err().context("an NDJSON log is refused")?;
         assert!(format!("{err:#}").contains("NDJSON"), "{err:#}");
-        let steps = migrate::plan(false, Some(lines.as_bytes()), h()).unwrap();
+        let steps = migrate::plan(false, Some(lines.as_bytes()), h())?;
         assert_eq!(steps.len(), 5);
-        std::fs::write(d.join("chat"), migrate::convert(lines.as_bytes(), h()).unwrap().as_slice()).unwrap();
-        let back = Chat::open("s1", &d, Box::new(Quiet), h()).unwrap();
+        std::fs::write(d.join("chat"), migrate::convert(lines.as_bytes(), h())?.as_slice())?;
+        let back = Chat::open("s1", &d, Box::new(Quiet), h())?;
         assert_eq!(back.title(), "count the files");
-        let bytes = std::fs::read(d.join("chat")).unwrap();
-        assert_eq!(log::read(&bytes, h()).unwrap().records.len(), events().len());
-        let again = migrate::plan(false, Some(&bytes), h()).unwrap();
+        let bytes = std::fs::read(d.join("chat"))?;
+        assert_eq!(log::read(&bytes, h())?.records.len(), events()?.len());
+        let again = migrate::plan(false, Some(&bytes), h())?;
         assert!(matches!(again.as_slice(), [migrate::Step::Mark]), "a converted log is only marked");
-        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::remove_dir_all(&d)?;
+        Ok(())
     }
 }

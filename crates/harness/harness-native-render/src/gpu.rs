@@ -31,6 +31,17 @@ use std::rc::Rc;
 pub const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
 pub const FRAMES: usize = 3;
 
+/// Keep unwinding inside the Metal block, including during panic payload cleanup.
+pub(crate) fn metal_callback(body: impl FnOnce()) {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(body)) {
+        // A second payload may also panic on drop. Never recurse across the ABI.
+        if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+            let _secondary = core::mem::ManuallyDrop::new(second);
+        }
+    }
+}
+
 /// Convert a compile-time `gpu::Slot` index to Metal's `usize` binding index.
 pub(crate) fn slot_index(index: u32) -> usize {
     // Metal platforms have at least 32-bit pointers.
@@ -913,7 +924,7 @@ impl Renderer {
         let gpu_ms = self.gpu_ms.clone();
         let permit = std::sync::Mutex::new(Some(permit));
         let done = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            metal_callback(|| {
                 frames_done.fetch_max(serial, core::sync::atomic::Ordering::Release);
                 // Release immediately, even if Metal keeps the block alive after this call.
                 let completed = permit.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -922,11 +933,7 @@ impl Renderer {
                 let cb = unsafe { cb.as_ref() };
                 let ms = to_f32((cb.GPUEndTime() - cb.GPUStartTime()) * 1000.0);
                 gpu_ms.store(ms.max(0.0).to_bits(), core::sync::atomic::Ordering::Relaxed);
-            }));
-            if let Err(payload) = result {
-                // A panic payload can itself panic on drop at the block ABI boundary.
-                core::mem::forget(payload);
-            }
+            });
         });
         // SAFETY: Metal copies this correctly typed block, which owns its synchronized state.
         unsafe { cmd.addCompletedHandler(RcBlock::as_ptr(&done)) };

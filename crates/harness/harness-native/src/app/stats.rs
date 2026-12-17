@@ -337,7 +337,7 @@ impl App {
             let te = w.entity_from_id(t);
             (
                 te.try_cloned::<&TermGrid>().unwrap_or_default(),
-                te.parent().and_then(|p| model::shows(w, *p.id())).map(|e| *e.id()),
+                te.parent().and_then(|p| model::shows(w, p.id().0)).map(|e| e.id().0),
             )
         });
         if let Some((g, Some(e))) = shown.filter(|(g, _)| g.cols > 0) {
@@ -367,12 +367,12 @@ impl App {
                 mb(super::wide(bytes)),
             );
         }
-        let link = w.lookup(model::LOCAL).target(model::Link::id(), 0).map_or(0, |t| *t.id());
-        let link = if link == *w.component_id::<model::Up>() {
+        let link = w.lookup(model::LOCAL).target(model::Link::id(), 0).map_or(0, |t| t.id().0);
+        let link = if link == w.component_id::<model::Up>().0 {
             "up"
-        } else if link == *w.component_id::<model::Down>() {
+        } else if link == w.component_id::<model::Down>().0 {
             "down"
-        } else if link == *w.component_id::<model::Refused>() {
+        } else if link == w.component_id::<model::Refused>().0 {
             "refused"
         } else {
             "connecting"

@@ -67,8 +67,8 @@ mod tests {
     }
 
     /// The lines an adapter wrote, as JSON.
-    fn sent(lines: &[String]) -> Vec<Value> {
-        lines.iter().map(|l| json::read(l, h()).expect("a JSON-RPC line")).collect()
+    fn sent(lines: &[String]) -> Result<Vec<Value>, blaze_json::Error> {
+        lines.iter().map(|l| json::read(l, h())).collect()
     }
 
     /// `v[key]`, copied (what a line names back: a request's id).
@@ -80,22 +80,22 @@ mod tests {
     /// (not a start or a resume, and no model list), its one `turn/start` on the fork once that is answered, carrying
     /// the chat's model and effort, and the turn's last words the answer.
     #[test]
-    fn a_codex_aside_forks_the_thread_and_answers_with_its_last_words() {
+    fn a_codex_aside_forks_the_thread_and_answers_with_its_last_words() -> Result<(), blaze_json::Error> {
         let mut a = Codex::fork("/tmp", "th-main", h()).with_choice((Some("gpt-5.6".into()), Some("high".into())));
         let mut turn = Turn::default();
         let mut out = a.start();
         out.extend(a.user("what is 2+2?", &[]));
-        let init = sent(&out);
+        let init = sent(&out)?;
         assert_eq!(init.len(), 1, "the turn waits for the fork: {init:?}");
         assert!(J::of(&init[0]).k("method").is("initialize"));
-        let mut feed = |a: &mut Codex, line: Value| -> (Vec<Value>, Option<Answer>) {
+        let mut feed = |a: &mut Codex, line: Value| -> Result<(Vec<Value>, Option<Answer>), blaze_json::Error> {
             let mut got = None;
             for b in a.events(&json::line(&line, h()), h()) {
                 got = got.or(turn.see(b));
             }
-            (sent(&a.replies()), got)
+            Ok((sent(&a.replies())?, got))
         };
-        let (after_init, _) = feed(&mut a, value!(in h(); {"id": at(&init[0], "id"), "result": {}}));
+        let (after_init, _) = feed(&mut a, value!(in h(); {"id": at(&init[0], "id"), "result": {}}))?;
         let methods: Vec<&str> = after_init.iter().filter_map(|v| J::of(v).k("method").str()).collect();
         assert_eq!(methods, ["initialized", "thread/fork"]);
         let fork = &after_init[1];
@@ -104,19 +104,20 @@ mod tests {
         let (after_fork, _) = feed(
             &mut a,
             value!(in h(); {"id": at(fork, "id"), "result": {"thread": {"id": "th-fork"}, "model": "gpt-5.6", "reasoningEffort": "high"}}),
-        );
+        )?;
         assert_eq!(after_fork.len(), 1, "{after_fork:?}");
         let start = &after_fork[0];
         let params = J::of(start).k("params");
         assert!(J::of(start).k("method").is("turn/start"));
         assert!(params.k("threadId").is("th-fork"));
         assert_eq!((params.k("model").str(), params.k("effort").str()), (Some("gpt-5.6"), Some("high")));
-        feed(&mut a, value!(in h(); {"id": at(start, "id"), "result": {"turn": {"id": "tu1"}}}));
-        feed(&mut a, value!(in h(); {"method": "turn/started", "params": {"turn": {"id": "tu1"}}}));
-        let (_, none) = feed(&mut a, value!(in h(); {"method": "item/completed", "params": {"item": {"id": "m1", "type": "agentMessage", "text": "4."}}}));
+        feed(&mut a, value!(in h(); {"id": at(start, "id"), "result": {"turn": {"id": "tu1"}}}))?;
+        feed(&mut a, value!(in h(); {"method": "turn/started", "params": {"turn": {"id": "tu1"}}}))?;
+        let (_, none) = feed(&mut a, value!(in h(); {"method": "item/completed", "params": {"item": {"id": "m1", "type": "agentMessage", "text": "4."}}}))?;
         assert!(none.is_none(), "no answer before the turn ends");
-        let (_, answer) = feed(&mut a, value!(in h(); {"method": "turn/completed", "params": {"turn": {"status": "completed", "durationMs": 9}}}));
+        let (_, answer) = feed(&mut a, value!(in h(); {"method": "turn/completed", "params": {"turn": {"status": "completed", "durationMs": 9}}}))?;
         assert_eq!(answer, Some(Ok("4.".to_owned())));
+        Ok(())
     }
 
     /// A failed turn's answer is the error the fork reported on the way, else how it stopped; one that ends well without a

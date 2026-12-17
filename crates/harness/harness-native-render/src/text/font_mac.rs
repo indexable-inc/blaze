@@ -392,10 +392,11 @@ impl FontSource for Font {
 
     fn draw(&self, glyph: u16, target: RasterTarget<'_>) {
         let RasterTarget { buf, w, h, x0, y0, scale: [sx, sy], offset: [tx, ty] } = target;
-        let Some(ctx) = context(buf, w, h, if self.colour() { 4 } else { 1 }) else { return };
-        CGContext::translate_ctm(Some(&ctx), tx - f64::from(x0), ty - f64::from(y0));
-        CGContext::scale_ctm(Some(&ctx), sx, sy);
-        self.draw_glyph(&ctx, glyph);
+        let Some(bitmap) = context(buf, w, h, if self.colour() { 4 } else { 1 }) else { return };
+        let ctx: &CGContext = &bitmap.ctx;
+        CGContext::translate_ctm(Some(ctx), tx - f64::from(x0), ty - f64::from(y0));
+        CGContext::scale_ctm(Some(ctx), sx, sy);
+        self.draw_glyph(&bitmap, glyph);
     }
 }
 
@@ -481,12 +482,12 @@ impl Font {
         Self(unsafe { self.0.copy_with_attributes(CGFloat::from(size), core::ptr::null(), None) })
     }
 
-    fn draw_glyph(&self, ctx: &Bitmap<'_>, glyph: u16) {
+    fn draw_glyph(&self, bitmap: &Bitmap<'_>, glyph: u16) {
         let mut glyph = glyph;
         let mut at = CGPoint { x: 0.0, y: 0.0 };
         // SAFETY: one glyph and one position remain live for the synchronous draw.
         // The context holds exclusive access to its checked bitmap.
-        unsafe { self.0.draw_glyphs(NonNull::from(&mut glyph), NonNull::from(&mut at), 1, ctx) };
+        unsafe { self.0.draw_glyphs(NonNull::from(&mut glyph), NonNull::from(&mut at), 1, &bitmap.ctx) };
     }
 }
 
@@ -517,14 +518,6 @@ pub fn register_fonts(paths: &[std::path::PathBuf]) -> Result<(), String> {
 struct Bitmap<'a> {
     ctx: CFRetained<CGContext>,
     _pixels: core::marker::PhantomData<&'a mut [u8]>,
-}
-
-impl core::ops::Deref for Bitmap<'_> {
-    type Target = CGContext;
-
-    fn deref(&self) -> &CGContext {
-        &self.ctx
-    }
 }
 
 fn context(buf: &mut [u8], w: usize, h: usize, px: usize) -> Option<Bitmap<'_>> {
@@ -560,11 +553,12 @@ fn context(buf: &mut [u8], w: usize, h: usize, px: usize) -> Option<Bitmap<'_>> 
 /// Fill each piece even-odd or stroke it at the given width in ems. Scale is pixels per em.
 pub fn fill_outline(segs: &[PathSeg], fill: bool, stroke: f32, target: RasterTarget<'_>) {
     let RasterTarget { buf, w, h, x0, y0, scale: [sx, sy], offset: [tx, ty] } = target;
-    let Some(ctx) = context(buf, w, h, 1) else { return };
-    CGContext::set_gray_fill_color(Some(&ctx), 1.0, 1.0);
-    CGContext::set_gray_stroke_color(Some(&ctx), 1.0, 1.0);
-    CGContext::translate_ctm(Some(&ctx), tx - f64::from(x0), ty - f64::from(y0));
-    CGContext::scale_ctm(Some(&ctx), sx, -sy);
+    let Some(bitmap) = context(buf, w, h, 1) else { return };
+    let ctx: &CGContext = &bitmap.ctx;
+    CGContext::set_gray_fill_color(Some(ctx), 1.0, 1.0);
+    CGContext::set_gray_stroke_color(Some(ctx), 1.0, 1.0);
+    CGContext::translate_ctm(Some(ctx), tx - f64::from(x0), ty - f64::from(y0));
+    CGContext::scale_ctm(Some(ctx), sx, -sy);
     let pt = |[x, y]: [f32; 2]| (f64::from(x), f64::from(y));
     let mut open = false;
     let finish = |ctx: &CGContext, open: &mut bool| {
@@ -577,34 +571,34 @@ pub fn fill_outline(segs: &[PathSeg], fill: bool, stroke: f32, target: RasterTar
             *open = false;
         }
     };
-    CGContext::set_line_width(Some(&ctx), f64::from(stroke));
-    CGContext::begin_path(Some(&ctx));
+    CGContext::set_line_width(Some(ctx), f64::from(stroke));
+    CGContext::begin_path(Some(ctx));
     for seg in segs {
         match *seg {
             PathSeg::Move(a) => {
                 // A filled outline's pieces are filled one at a time: where they overlap they must not cancel.
                 if fill {
-                    finish(&ctx, &mut open);
-                    CGContext::begin_path(Some(&ctx));
+                    finish(ctx, &mut open);
+                    CGContext::begin_path(Some(ctx));
                 }
                 let (x, y) = pt(a);
-                CGContext::move_to_point(Some(&ctx), x, y);
+                CGContext::move_to_point(Some(ctx), x, y);
                 open = true;
             }
             PathSeg::Line(a) => {
                 let (x, y) = pt(a);
-                CGContext::add_line_to_point(Some(&ctx), x, y);
+                CGContext::add_line_to_point(Some(ctx), x, y);
             }
             PathSeg::Quad(a, b) => {
                 let ((cx, cy), (x, y)) = (pt(a), pt(b));
-                CGContext::add_quad_curve_to_point(Some(&ctx), cx, cy, x, y);
+                CGContext::add_quad_curve_to_point(Some(ctx), cx, cy, x, y);
             }
             PathSeg::Cubic(a, b, c) => {
                 let ((c1x, c1y), (c2x, c2y), (x, y)) = (pt(a), pt(b), pt(c));
-                CGContext::add_curve_to_point(Some(&ctx), c1x, c1y, c2x, c2y, x, y);
+                CGContext::add_curve_to_point(Some(ctx), c1x, c1y, c2x, c2y, x, y);
             }
-            PathSeg::Close => CGContext::close_path(Some(&ctx)),
+            PathSeg::Close => CGContext::close_path(Some(ctx)),
         }
     }
-    finish(&ctx, &mut open);
+    finish(ctx, &mut open);
 }

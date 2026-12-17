@@ -4,9 +4,6 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 use blaze_math::{cosf, sin_cosf, sinf};
 use harness_native_flecs::prelude::*;
 
@@ -566,7 +563,7 @@ mod tests {
         let s = sheen(2.0, 1.0, 1);
         let span = 100.0;
         assert_eq!(s.middle(0.0, 0, span), Some(-20.0), "starts a band before the words");
-        assert!((s.middle(2.0 - 1e-4, 0, span).unwrap() - 120.0).abs() < 0.01, "ends a band past them");
+        assert!(s.middle(2.0 - 1e-4, 0, span).is_some_and(|m| (m - 120.0).abs() < 0.01), "ends a band past them");
         for x in [0.0, 50.0, 100.0] {
             assert_eq!(s.lit(0.0, span, x, false), 0.0, "nothing lit as it starts: {x}");
             assert!(s.lit(2.0 - 1e-4, span, x, false) < 1e-3, "nothing lit as it ends: {x}");
@@ -581,23 +578,26 @@ mod tests {
 
     /// The band moves only forward, left to right, through every pass.
     #[test]
-    fn the_band_only_moves_right() {
+    fn the_band_only_moves_right() -> Result<(), &'static str> {
         let s = sheen(1.3, 0.0, 1);
         let mut last = f32::MIN;
         for i in 0_u8..130 {
-            let m = s.middle(f32::from(i) * 0.01, 0, 80.0).expect("no rest: always crossing");
+            let m = s.middle(f32::from(i) * 0.01, 0, 80.0).ok_or("no rest: always crossing")?;
             assert!(m >= last, "went back at {i}");
             last = m;
         }
+        Ok(())
     }
 
     /// Two bands chase one another half a pass apart.
     #[test]
-    fn two_bands_chase_half_a_pass_apart() {
+    fn two_bands_chase_half_a_pass_apart() -> Result<(), &'static str> {
         let s = Sheen { ease: 0.0, ..sheen(2.0, 0.0, 2) };
-        let (a, b) = (s.middle(1.5, 0, 100.0).unwrap(), s.middle(1.5, 1, 100.0).unwrap());
+        let a = s.middle(1.5, 0, 100.0).ok_or("missing first band")?;
+        let b = s.middle(1.5, 1, 100.0).ok_or("missing second band")?;
         assert!(a > b, "the second trails the first");
         assert!((a - b - 70.0).abs() < 1e-3, "by half the travel ({a} {b})");
+        Ok(())
     }
 
     /// Under Reduce Motion every glyph is lit the same steady share, whatever the time; no strength is no sheen at all.

@@ -483,36 +483,38 @@ mod tests {
 
     /// The grammar: JSX's prop forms, a self-closing tag's label, and the words that must stay words.
     #[test]
-    fn tags_and_words() {
+    fn tags_and_words() -> Result<(), String> {
         let v = Forms::default();
-        let (t, n) = at(&v, r#"<Path loc="/Volumes/Projects/blaze">blaze</Path> repo"#).unwrap();
+        let (t, n) = at(&v, r#"<Path loc="/Volumes/Projects/blaze">blaze</Path> repo"#).ok_or("expected a tag")?;
         assert_eq!((t.name.as_str(), t.label.as_str(), n), ("Path", "blaze", 48));
-        assert_eq!(t.prop("loc").unwrap(), "/Volumes/Projects/blaze");
-        let (t, _) = at(&v, "<Path loc={'~/a/b.rs'} line={12} />").unwrap();
-        assert_eq!((t.label.as_str(), t.line("line").unwrap()), ("b.rs", Some(12)));
-        let (t, _) = at(&v, "<Path loc='b.rs' line='4294967296' />").unwrap();
+        assert_eq!(t.prop("loc")?, "/Volumes/Projects/blaze");
+        let (t, _) = at(&v, "<Path loc={'~/a/b.rs'} line={12} />").ok_or("expected a tag")?;
+        assert_eq!((t.label.as_str(), t.line("line")?), ("b.rs", Some(12)));
+        let (t, _) = at(&v, "<Path loc='b.rs' line='4294967296' />").ok_or("expected a tag")?;
         assert!(matches!(t.line("line"), Err(Refused::ParseLine { source, .. }) if source.kind() == &core::num::IntErrorKind::PosOverflow));
-        let (t, _) = at(&v, "<Path loc = {blazePath}>blaze</Path>").unwrap();
-        let e = t.prop("loc").unwrap_err();
+        let (t, _) = at(&v, "<Path loc = {blazePath}>blaze</Path>").ok_or("expected a tag")?;
+        let e = t.prop("loc").err().ok_or("expression was accepted as a literal")?;
         assert!(matches!(&e, Refused::Expr { prop, expr, .. } if prop == "loc" && expr == "blazePath"));
         assert!(e.to_string().contains("loc={blazePath} is an expression"), "the words it shows are the old string's");
         for words in ["<T>", "Vec<T> and more", "<Path loc=\"x\">no close", "<Path loc=\"x\">a\nb</Path>", "< Path />", "<path loc=\"x\"/>"] {
             assert!(at(&v, words).is_none(), "{words:?} is words");
         }
+        Ok(())
     }
 
     /// A form's label over the props, its mark, and a tag its format cannot fill staying words.
     #[test]
-    fn forms() {
+    fn forms() -> Result<(), String> {
         let v = Forms::new(vocabulary());
-        let (t, _) = at(&v, r#"<PR repo="indexable-inc/ix" n={7652}/>"#).unwrap();
+        let (t, _) = at(&v, r#"<PR repo="indexable-inc/ix" n={7652}/>"#).ok_or("expected a tag")?;
         assert_eq!((t.label.as_str(), t.mark), ("#7652", true));
-        assert_eq!(format("https://github.com/{repo}/pull/{n}", &t).unwrap(), "https://github.com/indexable-inc/ix/pull/7652");
-        assert_eq!(format("{{n}}", &t).unwrap(), "{n}");
+        assert_eq!(format("https://github.com/{repo}/pull/{n}", &t)?, "https://github.com/indexable-inc/ix/pull/7652");
+        assert_eq!(format("{{n}}", &t)?, "{n}");
         assert!(matches!(format("{n", &t), Err(Refused::UnmatchedBrace { .. })));
         assert!(at(&v, r#"<PR repo="indexable-inc/ix"/>"#).is_none(), "no n: words");
-        let (t, _) = at(&v, r#"<Path loc="a/b"/>"#).unwrap();
+        let (t, _) = at(&v, r#"<Path loc="a/b"/>"#).ok_or("expected a tag")?;
         assert_eq!((t.label.as_str(), t.mark), ("b", false));
+        Ok(())
     }
 
     /// The scene's words for the tests: a pull request and an issue by their addresses, and a link.
@@ -533,33 +535,35 @@ mod tests {
 
     /// A link to a GitHub pull request or issue is one, its own words kept; other links show their host after them.
     #[test]
-    fn links_become_what_they_point_at() {
+    fn links_become_what_they_point_at() -> Result<(), String> {
         let v = Forms::new(vocabulary());
         let pr = "https://github.com/indexable-inc/blaze/pull/1770";
-        let t = v.from_url(pr, None).unwrap();
+        let t = v.from_url(pr, None).ok_or("expected a recognized URL")?;
         assert_eq!((t.name.as_str(), t.label.as_str(), t.mark), ("PR", "#1770", true));
-        assert_eq!((t.prop("repo").unwrap(), t.prop("n").unwrap()), ("indexable-inc/blaze".to_owned(), "1770".to_owned()));
-        assert_eq!(v.from_url(&format!("{pr}/files?w=1"), Some("the charts")).unwrap().label, "the charts");
-        assert_eq!(v.from_url("https://github.com/a/b/issues/9#top", None).unwrap().name, "Issue");
+        assert_eq!((t.prop("repo")?, t.prop("n")?), ("indexable-inc/blaze".to_owned(), "1770".to_owned()));
+        assert_eq!(v.from_url(&format!("{pr}/files?w=1"), Some("the charts")).ok_or("expected a recognized URL")?.label, "the charts");
+        assert_eq!(v.from_url("https://github.com/a/b/issues/9#top", None).ok_or("expected a recognized URL")?.name, "Issue");
         for no in ["https://github.com/a/b", "https://github.com/a/b/pull/", "https://gitlab.com/a/b/pull/1", "https://github.com/a/b/pulls"] {
             assert!(v.from_url(no, None).is_none(), "{no} is no component");
         }
-        let (t, _) = at(&v, &format!(r#"<Link href="{pr}">charts</Link>"#)).unwrap();
+        let (t, _) = at(&v, &format!(r#"<Link href="{pr}">charts</Link>"#)).ok_or("expected a tag")?;
         assert_eq!((t.name.as_str(), t.label.as_str()), ("PR", "charts"));
-        let (t, _) = at(&v, &format!(r#"<Link href="{pr}"/>"#)).unwrap();
+        let (t, _) = at(&v, &format!(r#"<Link href="{pr}"/>"#)).ok_or("expected a tag")?;
         assert_eq!((t.name.as_str(), t.label.as_str()), ("PR", "#1770"));
-        let (t, _) = at(&v, r#"<Link href="https://www.example.com/doc/">the design doc</Link>"#).unwrap();
+        let (t, _) = at(&v, r#"<Link href="https://www.example.com/doc/">the design doc</Link>"#).ok_or("expected a tag")?;
         assert_eq!((t.name.as_str(), t.label.as_str(), t.meta.as_str()), ("Link", "the design doc", "example.com"));
-        let (t, _) = at(&v, r#"<Link href="https://www.example.com/doc/"/>"#).unwrap();
+        let (t, _) = at(&v, r#"<Link href="https://www.example.com/doc/"/>"#).ok_or("expected a tag")?;
         assert_eq!((t.label.as_str(), t.meta.as_str()), ("example.com/doc", ""));
+        Ok(())
     }
 
     #[test]
-    fn targets() {
-        assert_eq!(open_target("~/x", None, "/c", "/Users/a").unwrap(), "/Users/a/x");
-        assert_eq!(open_target("src/main.rs", Some(3), "/c/", "/h").unwrap(), "3:/c/src/main.rs");
-        assert_eq!(open_target("https://a.b/c", Some(3), "/c", "/h").unwrap(), "https://a.b/c");
+    fn targets() -> Result<(), String> {
+        assert_eq!(open_target("~/x", None, "/c", "/Users/a")?, "/Users/a/x");
+        assert_eq!(open_target("src/main.rs", Some(3), "/c/", "/h")?, "3:/c/src/main.rs");
+        assert_eq!(open_target("https://a.b/c", Some(3), "/c", "/h")?, "https://a.b/c");
         assert!(open_target("ftp://x", None, "/c", "/h") == Err(Refused::NotATarget { loc: "ftp://x".to_owned() }));
+        Ok(())
     }
 
     #[test]
@@ -572,12 +576,13 @@ mod tests {
     }
 
     #[test]
-    fn vocabularies_are_independent() {
+    fn vocabularies_are_independent() -> Result<(), String> {
         let v = Forms::new(vocabulary());
         let empty = Forms::default();
         let url = "https://github.com/a/b/pull/3";
         assert!(v.known("PR") && !empty.known("PR"));
-        assert_eq!(v.from_url(url, None).unwrap().name, "PR");
+        assert_eq!(v.from_url(url, None).ok_or("expected a recognized URL")?.name, "PR");
         assert!(empty.from_url(url, None).is_none());
+        Ok(())
     }
 }

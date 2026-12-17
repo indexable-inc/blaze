@@ -424,8 +424,8 @@ fn merged<T: ToValue<B>, A: Allocator, B: Allocator + Clone>(
 impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Progress<A> {
     fn to_value(&self, alloc: B) -> Value<B> {
         let mut m = Map::new_in(alloc.clone());
-        m.insert(String::from_str_in("checks", alloc.clone()), merged(&self.checks, &self.unread.checks, alloc.clone()));
-        m.insert(String::from_str_in("finished", alloc.clone()), merged(&self.finished, &self.unread.finished, alloc.clone()));
+        m.insert(String::from_str_in("checks", alloc.clone()), merged(&self.checks, self.unread.checks.as_slice(), alloc.clone()));
+        m.insert(String::from_str_in("finished", alloc.clone()), merged(&self.finished, self.unread.finished.as_slice(), alloc.clone()));
         put(&mut m, "streak", &self.streak, alloc);
         Value::Map(m)
     }
@@ -463,7 +463,7 @@ mod tests {
     use blaze_data::decode_lossy;
     use blaze_json::{KeyOrder, Limits, Style, WriteOptions};
     use blaze_own::testing::TestHeap;
-    use bstd::test::assert_eq;
+    use bstd::test::expect_ok;
 
     const H: TestHeap = TestHeap;
 
@@ -508,22 +508,13 @@ mod tests {
     }
 
     fn read(text: &str) -> Decoded<Progress<TestHeap>, TestHeap> {
-        let value = match blaze_json::read_in(text.as_bytes(), Limits::SHIPPED, H) {
-            Ok(v) => v,
-            Err(e) => panic!("the fixture is JSON: {e}"),
-        };
-        match decode_lossy::<Progress<TestHeap>, TestHeap>(&Cursor::root(&value, H)) {
-            Ok(d) => d,
-            Err(e) => panic!("the fixture reads as progress: {e}"),
-        }
+        let value = expect_ok(blaze_json::read_in(text.as_bytes(), Limits::SHIPPED, H));
+        expect_ok(decode_lossy::<Progress<TestHeap>, TestHeap>(&Cursor::root(&value, H)))
     }
 
     fn write(p: &Progress<TestHeap>, style: Style) -> String<TestHeap> {
         let options = WriteOptions { style, keys: KeyOrder::Insertion, ..WriteOptions::COMPACT };
-        match blaze_json::to_string_of_in(p, options, H) {
-            Ok(text) => text,
-            Err(e) => panic!("progress has a JSON form: {e}"),
-        }
+        expect_ok(blaze_json::to_string_of_in(p, options, H))
     }
 
     /// Progress as the old derive wrote it: maps by sorted key, every field, an `f32` in its own shortest digits.
@@ -558,8 +549,8 @@ mod tests {
         assert!(d.defaulted.len() == 1 && d.defaulted[0] == "streak");
         let mut p = d.value;
         assert!(p.checks.get("a/b/d").is_some_and(|m| m.gap == 1.0), "an integer gap reads as the float it is");
-        assert!(p.unread.checks.len() == 1 && p.unread.checks[0].key == "a/b/c" && p.unread.checks[0].error.path == "checks.\"a/b/c\".gap");
-        assert!(p.unread.finished.len() == 1 && p.unread.finished[0].key == "a/b" && p.finished("a", "x"));
+        assert!(matches!(p.unread.checks.as_slice(), [check] if check.key == "a/b/c" && check.error.path == "checks.\"a/b/c\".gap"));
+        assert!(matches!(p.unread.finished.as_slice(), [entry] if entry.key == "a/b") && p.finished("a", "x"));
         // Written back, the bad entries are there as they were, in key order.
         let want = r#"{"checks":{"a/b/c":{"gap":"soon","due":1,"recalled":0,"missed":0},"a/b/d":{"gap":1.0,"due":2,"recalled":1,"missed":0}},"finished":{"a/b":-1,"a/x":4},"streak":{"days":0,"last":null}}"#;
         assert!(write(&p, Style::Compact) == want);

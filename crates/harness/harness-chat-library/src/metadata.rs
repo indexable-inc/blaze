@@ -187,7 +187,7 @@ fn optional_bytes<'a, A: Allocator + Copy>(
         let part = chunk.get(..n).ok_or_else(|| fail(shown, MetadataWhy::TooLarge { most: LIMIT }, alloc))?;
         bytes.extend_from_slice(part);
     }
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > LIMIT {
+    if u64::try_from(bytes.as_slice().len()).unwrap_or(u64::MAX) > LIMIT {
         return Err(fail(shown, MetadataWhy::TooLarge { most: LIMIT }, alloc));
     }
     Ok(Some(bytes))
@@ -232,7 +232,7 @@ fn codex_sqlite<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A
             names.push(String::from_str_in(text_at(row, 1).map_err(sql)?, alloc));
         }
     }
-    let has = |name: &str| names.iter().any(|s| s.as_str() == name);
+    let has = |name: &str| names.as_slice().iter().any(|s| s.as_str() == name);
     if !has("id") || !has("title") {
         return Err(fail(path, MetadataWhy::NoIdTitle, alloc));
     }
@@ -267,7 +267,7 @@ fn codex_names<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A)
     let erased = Erased::new(alloc);
     let Some(bytes) = optional_bytes(std::path::Path::new(path), path, alloc, erased.handle())? else { return Ok(()) };
     let mut at = 0;
-    for (i, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+    for (i, line) in bytes.as_slice().split_inclusive(|b| *b == b'\n').enumerate() {
         at += line.len();
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
@@ -275,7 +275,7 @@ fn codex_names<A: Allocator + Copy>(path: &str, all: &mut Metadata<A>, alloc: A)
         let row = match blaze_json::read_in(line, JSON, alloc) {
             Ok(row) => row,
             // Codex appends while this reads: a final line with no newline that ends early is that append.
-            Err(e) if at == bytes.len() && !line.ends_with(b"\n") && matches!(e.what, blaze_json::What::End { .. }) => break,
+            Err(e) if at == bytes.as_slice().len() && !line.ends_with(b"\n") && matches!(e.what, blaze_json::What::End { .. }) => break,
             Err(error) => return Err(fail(path, MetadataWhy::Json { line: Some(i + 1), error }, alloc)),
         };
         if let (Some(id), Some(title)) = (row.get("id").and_then(Value::as_str), row.get("thread_name").and_then(Value::as_str)) {
@@ -341,7 +341,7 @@ fn claude_names<A: Allocator + Copy>(root: &str, all: &mut Metadata<A>, alloc: A
         let shown = join_in(&dir, "sessions-index.json", alloc);
         let erased = Erased::new(alloc);
         let Some(bytes) = optional_bytes(&path, &shown, alloc, erased.handle())? else { continue };
-        let v = blaze_json::read_in(&bytes, JSON, alloc).map_err(|error| fail(&shown, MetadataWhy::Json { line: None, error }, alloc))?;
+        let v = blaze_json::read_in(bytes.as_slice(), JSON, alloc).map_err(|error| fail(&shown, MetadataWhy::Json { line: None, error }, alloc))?;
         for entry in v.get("entries").and_then(Value::as_list).unwrap_or(&[]) {
             let field = |k: &str| entry.get(k).and_then(Value::as_str);
             if let Some(id) = field("sessionId") {

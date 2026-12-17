@@ -67,7 +67,7 @@ impl Ctl {
 
 /// One message to the daemon, its bytes in `a`.
 pub async fn send<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, m: &Up, a: H) -> Result<()> {
-    frame_io::write(w, T_CBOR, &proto::encode(m, a), a).await?;
+    frame_io::write(w, T_CBOR, proto::encode(m, a).as_slice(), a).await?;
     Ok(())
 }
 
@@ -77,7 +77,7 @@ pub async fn recv<R: tokio::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<Do
     if t != T_CBOR {
         return Err(Error::msg(format!("harnessd sent a frame of type {t} where a message (type {T_CBOR}) belongs")));
     }
-    decode_down(&payload, a)
+    decode_down(payload.as_slice(), a)
 }
 
 fn decode_down(payload: &[u8], a: H) -> Result<Down> {
@@ -156,7 +156,7 @@ pub async fn stop(a: H) -> Result<()> {
             send(&mut s, &Up::Req(Request::Shutdown), a).await?;
             return match frame_io::read(&mut s, a).await? {
                 None => Ok(()),
-                Some((T_CBOR, payload)) => match decode_down(&payload, a)? {
+                Some((T_CBOR, payload)) => match decode_down(payload.as_slice(), a)? {
                     Down::Error { error } => Err(Error::msg(format!("shutting down harnessd: {error}"))),
                     m @ (Down::Reply(_) | Down::Hello { .. } | Down::Exit { .. } | Down::Changed { .. } | Down::Ui { .. }) => {
                         Err(Error::msg(format!("unexpected shutdown response: {}", proto::describe(&m, a))))
@@ -368,9 +368,9 @@ async fn attach(ui: &mut Ui, id: u64) -> Result<AttachEnd> {
     loop {
         tokio::select! {
             f = frames.recv() => match f.transpose()? {
-                Some((T_DATA, b)) => { stdout.write_all(&b).await?; stdout.flush().await?; }
+                Some((T_DATA, b)) => { stdout.write_all(b.as_slice()).await?; stdout.flush().await?; }
                 Some((T_CBOR, b)) => {
-                    let message = decode_down(&b, a)?;
+                    let message = decode_down(b.as_slice(), a)?;
                     let Down::Exit { code } = message else {
                         return Err(Error::msg(format!("harnessd sent {} on an attach stream", proto::describe(&message, a))))
                     };
@@ -482,7 +482,7 @@ async fn tree(ui: &mut Ui, status: &mut String) -> Result<Option<u64>> {
     let mut tick = tokio::time::interval(Duration::from_millis(1000));
     loop {
         let list = ui.ctl.list(false, false).await?;
-        let rows = tree_lines(&list);
+        let rows = tree_lines(list.as_slice());
         if let Some(sel) = state.selected() {
             if sel >= rows.len() {
                 state.select(rows.len().checked_sub(1));

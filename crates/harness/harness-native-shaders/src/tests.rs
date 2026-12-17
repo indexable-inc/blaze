@@ -36,8 +36,8 @@ fn mascot_slots() {
     assert_eq!(mascot::mascot_quad_fs::quad, b(0));
     assert_eq!(mascot::mascot_quad_fs::src, Slot { table: Table::Texture, index: 0 });
     assert_eq!(mascot::mascot_quad_fs::smp, Slot { table: Table::Sampler, index: 0 });
-    let names: Vec<&str> = crate::GPU_ENTRIES.0.iter().map(|e| e.desc.name).filter(|n| n.starts_with("mascot")).collect();
-    assert_eq!(names, ["mascot_vs", "mascot_fs", "mascot_quad_vs", "mascot_quad_fs"]);
+    let names = crate::GPU_ENTRIES.0.iter().map(|e| e.desc.name).filter(|n| n.starts_with("mascot"));
+    assert!(names.eq(["mascot_vs", "mascot_fs", "mascot_quad_vs", "mascot_quad_fs"]));
 }
 
 fn look() -> Look {
@@ -69,7 +69,7 @@ fn look() -> Look {
 /// and one of the uniforms' inks. A mistake in the port's indexing (a part's rows, the ink's clamp)
 /// or a layout disagreement puts corners outside or makes NaNs.
 #[test]
-fn mascot_vs_frames_kip_inside_his_picture() {
+fn mascot_vs_frames_kip_inside_his_picture() -> Result<(), core::num::TryFromIntError> {
     let ch = Character::kip();
     let u = harness_native_kip::uniforms(&ch, &Pose::default(), &look(), 1.0, ch.side());
     // Keep the shader exercise independent of whether the separate layout test runs.
@@ -91,16 +91,17 @@ fn mascot_vs_frames_kip_inside_his_picture() {
         MascotVertex { pos: row(v.pos), info: uvec4(x, y, z, w) }
     }).collect();
     assert!(!verts.is_empty());
-    for vid in 0..verts.len() {
-        let index = u32::try_from(vid).expect("mascot vertex index fits the shader's u32 input");
+    for (vid, vertex) in verts.iter().enumerate() {
+        let index = u32::try_from(vid)?;
         let o = mascot::mascot_vs(VertexIndex(index), &mf, &verts);
         let p = o.pos.0;
         let inside = p.x.abs() <= 1.0 + 1e-4 && p.y.abs() <= 1.0 + 1e-4 && (-1e-4..=1.0 + 1e-4).contains(&p.z);
-        assert!(inside && p.w == 1.0, "vertex {vid} ({:?}) lands at {p:?}, outside his picture", verts[vid]);
+        assert!(inside && p.w == 1.0, "vertex {vid} ({vertex:?}) lands at {p:?}, outside his picture");
         assert!((o.normal.length() - 1.0).abs() < 1e-4, "vertex {vid}: normal {:?}", *o.normal);
         assert!(mf.inks.contains(&*o.color), "vertex {vid}: colour {:?} is no ink", *o.color);
         assert!((0.0..=1.0).contains(&o.ao), "vertex {vid}: occlusion {}", o.ao);
     }
+    Ok(())
 }
 
 /// The composite's corners cover the quad's rect: the first corner is its top left, the last its

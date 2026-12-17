@@ -175,7 +175,7 @@ pub(super) fn card(e: EntityView<'_>, p: &harness_native_ui_draw_api::Painted, r
         rect
     };
     let radius = e.try_cloned::<&Shape>().map_or(0.0, |s| s.radius) * p.scale;
-    Some(MapCard { id: *e.id(), rect, seen, radius, dark: p.dark(dark), spec: places.spec.as_str().to_owned() })
+    Some(MapCard { id: e.id().0, rect, seen, radius, dark: p.dark(dark), spec: places.spec.as_str().to_owned() })
 }
 
 #[cfg(test)]
@@ -195,16 +195,18 @@ mod tests {
 
     /// One place alone is shown a few streets wide, never at the deepest zoom; places apart are all inside the span.
     #[test]
-    fn a_fit_holds_every_place() {
+    fn a_fit_holds_every_place() -> Result<(), String> {
         let a = blaze_own::testing::heap().shared();
-        let one = Places::parse(&blaze_data::value!(in a; {"markers": [{"lat": 34.1, "lon": -118.1, "label": "A", "place": "I8EE01663EF4733A0"}]})).unwrap();
-        assert_eq!((one.pins[0].place.as_str(), one.pins[0].href.as_str()), ("I8EE01663EF4733A0", ""));
+        let one = Places::parse(&blaze_data::value!(in a; {"markers": [{"lat": 34.1, "lon": -118.1, "label": "A", "place": "I8EE01663EF4733A0"}]}))?;
+        let pin = one.pins.first().ok_or("missing pin")?;
+        assert_eq!((pin.place.as_str(), pin.href.as_str()), ("I8EE01663EF4733A0", ""));
         assert_eq!(one.region(800.0, 480.0), ([34.1, -118.1], span_of(NEAR_ZOOM, 800.0, 480.0, 34.1)));
-        let two = Places::parse(&blaze_data::value!(in a; {"markers": [{"lat": 34.0, "lon": -118.0}, {"lat": 36.0, "lon": -122.0}], "here": [35.0, -120.0]})).unwrap();
+        let two = Places::parse(&blaze_data::value!(in a; {"markers": [{"lat": 34.0, "lon": -118.0}, {"lat": 36.0, "lon": -122.0}], "here": [35.0, -120.0]}))?;
         let (c, span) = two.region(800.0, 480.0);
         assert_eq!(c, [35.0, -120.0]);
         assert!(span[0] > 2.0 && span[1] > 4.0, "{span:?}");
         assert!(Places::parse(&blaze_data::value!(in a; {"markers": []})).is_err());
         assert!(Places::parse(&blaze_data::value!(in a; {"center": [91.0, 0.0]})).is_err());
+        Ok(())
     }
 }

@@ -56,7 +56,7 @@ pub fn sock() -> PathBuf {
 
 /// One message's frame, in `a`.
 fn up(m: &Up, a: H) -> std::io::Result<Bytes> {
-    frame_io::encode(T_CBOR, &proto::encode(m, a), a)
+    frame_io::encode(T_CBOR, proto::encode(m, a).as_slice(), a)
 }
 
 fn decode_down(payload: &[u8], a: H) -> std::io::Result<Down> {
@@ -148,9 +148,9 @@ fn open(first: &Up, a: H) -> std::io::Result<UnixStream> {
     s.set_read_timeout(Some(HELLO_WAIT))?;
     s.set_write_timeout(Some(HELLO_WAIT))?;
     let mut out = up(&Up::Hello { schema: harness_proto::SCHEMA }, a)?;
-    out.try_extend_from_slice(&up(first, a)?)
+    out.try_extend_from_slice(up(first, a)?.as_slice())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::OutOfMemory, e))?;
-    std::io::Write::write_all(&mut s, &out)?;
+    std::io::Write::write_all(&mut s, out.as_slice())?;
     let pid = peer_pid(&s).map_or("unknown".to_owned(), |p| p.to_string());
     let who = || format!("harnessd (pid {pid}, socket {})", path.display());
     let hello = match recv(&mut s, a) {
@@ -764,7 +764,7 @@ impl Link {
         let removed = self.streams.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
         if let Some((_, writer)) = removed {
             let mut s = writer.lock().unwrap_or_else(PoisonError::into_inner);
-            let sent = up(&Up::Detach, self.alloc).and_then(|b| std::io::Write::write_all(&mut *s, &b));
+            let sent = up(&Up::Detach, self.alloc).and_then(|b| std::io::Write::write_all(&mut *s, b.as_slice()));
             let closed = s.shutdown(std::net::Shutdown::Both);
             drop(s);
             if let Err(e) = sent {
@@ -789,7 +789,7 @@ impl Link {
                 }
             };
             let mut s = writer.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Err(e) = std::io::Write::write_all(&mut *s, &frame) {
+            if let Err(e) = std::io::Write::write_all(&mut *s, frame.as_slice()) {
                 let closed = s.shutdown(std::net::Shutdown::Both);
                 drop(s);
                 eprintln!("harness-native: attach {id} writing frame {t}: {e}");
@@ -806,7 +806,7 @@ impl Link {
     }
 
     pub fn resize(&self, id: u64, cols: u16, rows: u16) {
-        self.write_attached(id, T_CBOR, &proto::encode(&Up::Resize { cols, rows }, self.alloc));
+        self.write_attached(id, T_CBOR, proto::encode(&Up::Resize { cols, rows }, self.alloc).as_slice());
     }
 
     /// A message from the person into chat session `id`, with the pictures at `images` (the daemon writes it to the agent

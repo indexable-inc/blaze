@@ -167,6 +167,7 @@ mod tests {
     use super::*;
     use blaze_own::String;
     use crate::OwnedVec;
+    use bstd::test::expect_ok;
     use blaze_own::testing::TestHeap;
 
     const H: TestHeap = TestHeap;
@@ -176,34 +177,38 @@ mod tests {
     }
 
     #[test]
-    fn a_lessons_prompt_names_what_came_before_and_what_was_missed() {
+    fn a_lessons_prompt_names_what_came_before_and_what_was_missed() -> Result<(), &'static str> {
         let fill = Step::Fill { id: s("f"), prompt: s("A value has one ___"), answer: s("owner"), accept: OwnedVec::new_in(H), why: s("w") };
         let first = Lesson { id: s("a"), title: s("Owning"), about: s("One owner"), steps: OwnedVec::from_array_in([fill], H) };
         let second = Lesson { id: s("b"), title: s("Borrowing"), about: s("References"), steps: OwnedVec::new_in(H) };
         let c = Course { id: s("c"), title: s("Ownership"), goal: s("Read errors"), lessons: OwnedVec::from_array_in([first, second], H) };
         let heap = blaze_own::testing::heap().alloc();
-        let p = with alloc = heap { steps(&c, &c.lessons[1], &[("a", "f")]) }.unwrap();
+        let lesson = c.lessons.get(1).ok_or("missing lesson")?;
+        let p = with alloc = heap { expect_ok(steps(&c, lesson, &[("a", "f")])) };
         let p = LinearGuard::new(p, |s| s.drop_with(heap));
         assert!(p.contains("Lesson 2 of 2: \"Borrowing\""));
         assert!(p.contains("- Owning: One owner"));
         assert!(p.contains("- A value has one ___"));
-        let intro = with alloc = heap { outline("rust lifetimes") }.unwrap();
+        let intro = with alloc = heap { expect_ok(outline("rust lifetimes")) };
         assert!(LinearGuard::new(intro, |s| s.drop_with(heap)).contains("rust lifetimes"));
+        Ok(())
     }
 
     /// The first lesson's prompt says none came before, and asks for the JSON shape with each limit named.
     #[test]
-    fn the_first_lessons_prompt_has_no_lessons_before_and_names_the_limits() {
+    fn the_first_lessons_prompt_has_no_lessons_before_and_names_the_limits() -> Result<(), &'static str> {
         let first = Lesson { id: s("a"), title: s("Owning"), about: s("One owner"), steps: OwnedVec::new_in(H) };
         let c = Course { id: s("c"), title: s("Ownership"), goal: s("Read errors"), lessons: OwnedVec::from_array_in([first], H) };
         let heap = blaze_own::testing::heap().alloc();
-        let p = with alloc = heap { steps(&c, &c.lessons[0], &[]) }.unwrap();
+        let lesson = c.lessons.get(0).ok_or("missing lesson")?;
+        let p = with alloc = heap { expect_ok(steps(&c, lesson, &[])) };
         let p = LinearGuard::new(p, |s| s.drop_with(heap));
         assert!(p.contains("(none: this is the first lesson)\n\nWrite a lesson as steps."));
         assert!(!p.contains("missed these earlier questions"));
         assert!(p.contains("(never more than 16)") && p.contains("(hard limit 90)") && p.contains("(at most 6)"));
         assert!(p.ends_with("answer from what you know."));
-        let intro = with alloc = heap { outline("x") }.unwrap();
+        let intro = with alloc = heap { expect_ok(outline("x")) };
         assert!(LinearGuard::new(intro, |s| s.drop_with(heap)).contains("\"steps\": [\n  {\"kind\": \"read\""));
+        Ok(())
     }
 }

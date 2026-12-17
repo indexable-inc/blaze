@@ -998,7 +998,7 @@ mod tests {
     /// A GitHub table's cells: pipes in code spans and escaped pipes do not split, ragged rows are evened to the header,
     /// alignment comes from the delimiter line.
     #[test]
-    fn tables_split_into_cells() {
+    fn tables_split_into_cells() -> Result<(), &'static str> {
         assert_eq!(cells(r"| a | `x|y` | b \| c |"), ["a", "`x|y`", r"b \| c"]);
         assert_eq!(cells("a | b"), ["a", "b"]);
         assert_eq!(cells(r"| `a\|b` | ``c ` | d`` |"), ["`a|b`", "``c ` | d``"]);
@@ -1009,7 +1009,7 @@ mod tests {
         assert_eq!(delimiter("| a | --- |"), None);
         assert_eq!(delimiter("- item"), None);
         let lines = ["| name | n |", "|:--|--:|", "| **a** | 1 |", "| b |", "| c | 3 | extra |", "", "after"];
-        let (t, used) = table(&lines).unwrap();
+        let (t, used) = table(&lines).ok_or("missing table")?;
         assert_eq!(used, 5);
         assert_eq!(t.head, ["name", "n"]);
         assert_eq!(t.align, [Align::Left, Align::Right]);
@@ -1019,6 +1019,7 @@ mod tests {
         assert!(table(&["| a | b |", "| c | d |"]).is_none());
         // An escaped pipe shows as a pipe.
         assert_eq!(inline(&cells(r"| a \| b |")[0]).text, "a | b");
+        Ok(())
     }
 
     /// Each link's words as shown and where it goes.
@@ -1149,7 +1150,7 @@ mod tests {
         let m = inline("a **bold** and *it* with `co*de*` [link](http://x) 2 * 3 snake_case_name");
         assert_eq!(m.text, "a bold and it with co*de* link 2 * 3 snake_case_name");
         let face = |s: &str| {
-            let at = m.text.find(s).unwrap();
+            let at = m.text.find(s)?;
             m.runs.iter().find(|r| r.start == at).map(|r| r.face)
         };
         assert_eq!(face("bold"), Some(Face::Bold));

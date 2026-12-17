@@ -366,7 +366,7 @@ mod tests {
     use super::*;
     use blaze_own::DefaultIn;
     use blaze_own::testing::TestHeap;
-    use bstd::test::{assert_eq, assert_ne};
+    use bstd::test::expect_ok;
 
     const H: TestHeap = TestHeap;
 
@@ -400,99 +400,104 @@ mod tests {
     }
 
     /// Put an order's items right, one move at a time.
-    fn sort(run: &mut Run<TestHeap>, p: &mut Progress<TestHeap>) {
+    fn sort(run: &mut Run<TestHeap>, p: &mut Progress<TestHeap>) -> Result<(), &'static str> {
         for want in 0..3 {
-            let from = run.view().unwrap().order.iter().position(|&x| x == want).unwrap();
+            let from = run.view().ok_or("missing step")?.order.iter().position(|&x| x == want).ok_or("missing order item")?;
             run.step(Input::Move { from, to: want }, p, 0);
         }
+        Ok(())
     }
 
     #[test]
-    fn a_lesson_walked_right_is_finished_with_every_check_recalled() {
+    fn a_lesson_walked_right_is_finished_with_every_check_recalled() -> Result<(), &'static str> {
         let c = course();
         let mut p = Progress::default_in(H);
-        let mut run = Run::lesson(&c, &c.lessons[0], 7, H).unwrap();
+        let mut run = Run::lesson(&c, c.lessons.first().ok_or("missing lesson")?, 7, H).ok_or("empty lesson")?;
         run.step(Input::Choose(0), &mut p, 0); // nothing to choose on a read step
         run.step(Input::Next, &mut p, 0);
-        assert!(!run.view().unwrap().can_submit);
+        assert!(!run.view().ok_or("missing step")?.can_submit);
         run.step(Input::Submit, &mut p, 0); // nothing picked: nothing is marked
-        assert!(run.view().unwrap().mark.is_none());
+        assert!(run.view().ok_or("missing step")?.mark.is_none());
         run.step(Input::Choose(1), &mut p, 0);
         run.step(Input::Next, &mut p, 0); // an answer in hand: Next submits
-        assert!(run.view().unwrap().mark == Some(Mark::Right));
+        assert!(run.view().ok_or("missing step")?.mark == Some(Mark::Right));
         run.step(Input::Next, &mut p, 0);
         run.step(Input::Type("  mutable "), &mut p, 0);
         run.step(Input::Submit, &mut p, 0);
-        assert!(run.view().unwrap().mark == Some(Mark::Right), "case and blanks do not matter");
+        assert!(run.view().ok_or("missing step")?.mark == Some(Mark::Right), "case and blanks do not matter");
         run.step(Input::Next, &mut p, 0);
-        assert_ne!(run.view().unwrap().order, [0, 1, 2], "an order check is never shown solved");
-        sort(&mut run, &mut p);
+        assert_ne!(run.view().ok_or("missing step")?.order, [0, 1, 2], "an order check is never shown solved");
+        sort(&mut run, &mut p)?;
         run.step(Input::Submit, &mut p, 0);
         run.step(Input::Next, &mut p, 0);
         assert!(run.view().is_none());
-        let summary = run.summary().unwrap();
+        let summary = run.summary().ok_or("missing summary")?;
         assert!(summary.asked == 3 && summary.right_first == 3 && summary.missed.is_empty());
         assert!(p.finished("k", "l"));
         assert_eq!(p.checks.len(), 3);
         assert_eq!(p.streak.days, 1);
+        Ok(())
     }
 
     #[test]
-    fn a_missed_check_comes_back_and_only_its_first_answer_is_remembered() {
+    fn a_missed_check_comes_back_and_only_its_first_answer_is_remembered() -> Result<(), &'static str> {
         let c = course();
         let mut p = Progress::default_in(H);
-        let mut run = Run::lesson(&c, &c.lessons[0], 1, H).unwrap();
+        let mut run = Run::lesson(&c, c.lessons.first().ok_or("missing lesson")?, 1, H).ok_or("empty lesson")?;
         run.step(Input::Next, &mut p, 3);
         run.step(Input::Choose(0), &mut p, 3);
         run.step(Input::Submit, &mut p, 3);
-        assert!(run.view().unwrap().mark == Some(Mark::Wrong));
+        assert!(run.view().ok_or("missing step")?.mark == Some(Mark::Wrong));
         run.step(Input::Choose(1), &mut p, 3); // marked: the answer cannot be changed
-        assert_eq!(run.view().unwrap().picked, Some(0));
+        assert_eq!(run.view().ok_or("missing step")?.picked, Some(0));
         run.step(Input::Next, &mut p, 3);
         // The fill and the order, then the choice again (it went to the end of a queue shorter than AGAIN_AFTER).
         run.step(Input::Type("unique"), &mut p, 3);
         run.step(Input::Submit, &mut p, 3);
         run.step(Input::Next, &mut p, 3);
-        sort(&mut run, &mut p);
+        sort(&mut run, &mut p)?;
         run.step(Input::Submit, &mut p, 3);
         run.step(Input::Next, &mut p, 3);
-        let v = run.view().unwrap();
+        let v = run.view().ok_or("missing step")?;
         assert!(v.again && matches!(v.step, Step::Choice { .. }));
         assert!(v.progress < 1.0, "a missed check does not count until it is answered right");
         run.step(Input::Choose(1), &mut p, 3);
         run.step(Input::Submit, &mut p, 3);
         run.step(Input::Next, &mut p, 3);
-        let missed = &run.summary().unwrap().missed;
-        assert!(missed.len() == 1 && missed[0] == "k/l/c");
-        let m = p.checks.get("k/l/c").copied().unwrap();
+        let missed = &run.summary().ok_or("missing summary")?.missed;
+        assert!(matches!(missed.as_slice(), [key] if key == "k/l/c"));
+        let m = p.checks.get("k/l/c").copied().ok_or("missing memory")?;
         assert_eq!((m.recalled, m.missed, m.due), (0, 1, 3), "right on the second look is not a recall");
         let heap = blaze_own::testing::heap().alloc();
-        let due = with alloc = heap { p.due(&c, 3) }.unwrap();
+        let due = with alloc = heap { expect_ok(p.due(&c, 3)) };
         let due = LinearGuard::new(due, |v| v.drop_with(heap));
         assert_eq!(due.len(), p.due_count(&c, 3));
-        assert!(due.len() == 1 && due[0] == ("l", "c"));
+        assert!(due.as_slice() == [("l", "c")]);
+        Ok(())
     }
 
     #[test]
-    fn a_refused_tutor_prompt_releases_the_ranked_checks_and_partial_text() {
+    fn a_refused_tutor_prompt_releases_the_ranked_checks_and_partial_text() -> Result<(), &'static str> {
         let c = course();
         let mut progress = Progress::default_in(H);
         progress.record("k/l/c", false, 0);
+        let lesson = c.lessons.first().ok_or("missing lesson")?;
         let points = blaze_own::testing::every_failure(&H, |failing| {
             let storage = Erased::new(failing);
             let heap = storage.handle();
             let checks = with alloc = heap { progress.shaky(&c) }?;
             let checks = LinearGuard::new(checks, |v| v.drop_with(heap));
             assert!(checks.as_slice() == [("l", "c")]);
-            let prompt = with alloc = heap { crate::tutor::steps(&c, &c.lessons[0], &checks) }?;
+            let prompt = with alloc = heap { crate::tutor::steps(&c, lesson, &checks) }?;
             prompt.drop_with(heap);
             Ok::<(), blaze_own::AllocFailure>(())
         });
-        assert!(points.unwrap() > 0);
+        assert!(expect_ok(points) > 0);
+        Ok(())
     }
 
     #[test]
-    fn a_review_asks_only_what_is_due() {
+    fn a_review_asks_only_what_is_due() -> Result<(), &'static str> {
         let c = course();
         let mut p = Progress::default_in(H);
         p.finish_lesson("k", "l", 0);
@@ -500,18 +505,18 @@ mod tests {
         p.record("k/l/f", true, 0);
         let heap = blaze_own::testing::heap().alloc();
         let checks = |day| {
-            let due = with alloc = heap { p.due(&c, day) }.unwrap();
+            let due = with alloc = heap { expect_ok(p.due(&c, day)) };
             LinearGuard::new(due, |v| v.drop_with(heap))
         };
         assert!(Run::review(&c, &checks(0), 1, H).is_none(), "nothing is due the day it was learned");
         let due = checks(1);
-        let mut run = Run::review(&c, &due, 1, H).unwrap();
+        let mut run = Run::review(&c, &due, 1, H).ok_or("missing review")?;
         assert!(run.lesson_id().is_none());
         for _ in 0..2 {
-            let input = match run.view().unwrap().step {
+            let input = match run.view().ok_or("missing step")?.step {
                 Step::Choice { answer, .. } => Some(*answer),
                 Step::Fill { .. } => None,
-                Step::Read { .. } | Step::Order { .. } => panic!("a review asks checks, not reads or orders here"),
+                Step::Read { .. } | Step::Order { .. } => return Err("unexpected review step"),
             };
             match input {
                 Some(answer) => run.step(Input::Choose(answer), &mut p, 1),
@@ -523,5 +528,6 @@ mod tests {
         assert!(run.view().is_none());
         assert_eq!(p.due_count(&c, 1), 0);
         assert_eq!(p.streak.days, 2);
+        Ok(())
     }
 }

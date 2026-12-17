@@ -84,13 +84,11 @@ mod tests {
     fn nested_calls_preserve_the_outer_diagnostic() {
         let outer = checked(|| {
             record_error(-1, "outer");
-            let inner = checked(|| record_error(-2, "inner")).unwrap_err();
-            assert_eq!(inner.code, -2);
-            assert_eq!(inner.message.text().unwrap(), "inner");
+            let inner = checked(|| record_error(-2, "inner"));
+            assert!(matches!(inner, Err(e) if e.code == -2 && matches!(e.message.text(), Ok("inner"))));
             assert!(checked(|| ()).is_ok());
-        }).unwrap_err();
-        assert_eq!(outer.code, -1);
-        assert_eq!(outer.message.text().unwrap(), "outer");
+        });
+        assert!(matches!(outer, Err(e) if e.code == -1 && matches!(e.message.text(), Ok("outer"))));
     }
 
     #[cfg(panic = "unwind")]
@@ -105,7 +103,7 @@ mod tests {
                 })
             });
             assert!(result.is_err());
-        }).unwrap_err();
-        assert_eq!(outer.message.text().unwrap(), "outer");
+        });
+        assert!(matches!(outer, Err(e) if matches!(e.message.text(), Ok("outer"))));
     }
 }

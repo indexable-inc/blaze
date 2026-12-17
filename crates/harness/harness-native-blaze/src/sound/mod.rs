@@ -661,10 +661,10 @@ mod wav_tests {
 
     /// The two forms write the same bytes, and the header says what a reader needs.
     #[test]
-    fn wav_forms_agree() {
+    fn wav_forms_agree() -> Result<(), blaze_own::AllocFailure> {
         let frames = [[0.5f32, -0.5], [2.0, -2.0]];
         let alloc = blaze_own::testing::heap().alloc();
-        let new = with alloc = alloc { super::wav_in(48_000, &frames) }.expect("WAV storage");
+        let new = with alloc = alloc { super::wav_in(48_000, &frames) }?;
         let old = super::wav(48_000, &frames);
         let same = new.as_slice() == old.as_slice();
         blaze_own::DropWith::drop_with(new, alloc);
@@ -672,5 +672,6 @@ mod wav_tests {
         assert!(&old[..4] == b"RIFF" && &old[8..16] == b"WAVEfmt " && &old[36..40] == b"data");
         assert!(old.len() == 44 + 8);
         assert!(old[44..46] == (16383i16).to_le_bytes() && old[48..50] == (32767i16).to_le_bytes());
+        Ok(())
     }
 }

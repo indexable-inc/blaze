@@ -79,7 +79,7 @@ fn callback<T>(fallback: T, f: impl FnOnce() -> T) -> T {
         Err(payload) => {
             // Release the payload's resources unless its destructor itself panics.
             if let Err(second) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
-                core::mem::forget(second);
+                let _secondary = core::mem::ManuallyDrop::new(second);
             }
             fallback
         }
@@ -311,7 +311,7 @@ fn browser_main(args: &args::Args, alloc: host::Al) -> Result<i32, MainError> {
     };
     let home_bytes = blaze_own::HostPath::from_bytes(home_text.as_bytes());
     let dir_bytes = harness_proto::browser::dir(home_bytes, alloc);
-    let dir = PathBuf::from(std::ffi::OsStr::from_bytes(&dir_bytes));
+    let dir = PathBuf::from(std::ffi::OsStr::from_bytes(dir_bytes.as_slice()));
     let service = harness_proto::browser::service_name(home_bytes, alloc);
     let config = host::Config { service, dir: dir_bytes, daemon_pid, alloc };
     std::fs::create_dir_all(&dir).map_err(|error| MainError::CreateDir { path: dir.clone(), error })?;

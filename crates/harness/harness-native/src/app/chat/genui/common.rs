@@ -517,7 +517,7 @@ impl App {
         let w = self.world.world_ref();
         let h = w.entity_named(APP).target(Hovered::id(), 0)?;
         let a = self.shared;
-        core::iter::successors(Some(h), |n| n.parent()).take(64).find_map(|n| On::of(n, a).filter(|o| want(o)).map(|o| (*n.id(), o)))
+        core::iter::successors(Some(h), |n| n.parent()).take(64).find_map(|n| On::of(n, a).filter(|o| want(o)).map(|o| (n.id().0, o)))
     }
 
     /// Send element `el`'s handler `key` (one of [`HANDLERS`]'s) with `value`, when it has one and is still there.

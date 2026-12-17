@@ -424,31 +424,32 @@ mod tests {
 
     /// The refusal names the line and the word, with the text the String form had.
     #[test]
-    fn a_refusal_names_its_line_and_word() {
-        let Err(e) = Model::parse("voxels 1\nink body #8ea2ff\npart body parent root at 0 1 0\n  fill ellipsoid 0 4.5 0  4.6 4.9 3.8 belly\n") else {
-            panic!("an unknown ink parsed");
-        };
+    fn a_refusal_names_its_line_and_word() -> Result<(), &'static str> {
+        let e = Model::parse("voxels 1\nink body #8ea2ff\npart body parent root at 0 1 0\n  fill ellipsoid 0 4.5 0  4.6 4.9 3.8 belly\n")
+            .err().ok_or("an unknown ink parsed")?;
         assert!(e == VoxelsError { line: 4, what: VoxelsWhat::NoSuchInk { name: "belly" } });
         assert_said(e, "line 4: no ink is called `belly`");
-        let Err(e) = Model::parse("voxels 2\n") else { panic!("a second version parsed") };
+        let e = Model::parse("voxels 2\n").err().ok_or("a second version parsed")?;
         assert_said(e, "line 1: a voxels file starts with `voxels 1`");
-        let Err(e) = Model::parse("// nothing\n") else { panic!("an empty file parsed") };
+        let e = Model::parse("// nothing\n").err().ok_or("an empty file parsed")?;
         assert!(e == VoxelsError { line: 0, what: VoxelsWhat::NoHeader });
-        let Err(e) = Model::parse("voxels 1\npart body at x 0 0\n") else { panic!("a word for a number parsed") };
+        let e = Model::parse("voxels 1\npart body at x 0 0\n").err().ok_or("a word for a number parsed")?;
         assert_said(e, "line 2: `x` is not a number");
+        Ok(())
     }
 
     #[test]
-    fn cell_errors_preserve_the_integer_parse_failure() {
+    fn cell_errors_preserve_the_integer_parse_failure() -> Result<(), &'static str> {
         use core::num::IntErrorKind;
         for (text, word, cause) in [
             ("voxels 1\ncell 0.5 0 0 body", "0.5", IntErrorKind::InvalidDigit),
             ("voxels 1\ncell 2147483648 0 0 body", "2147483648", IntErrorKind::PosOverflow),
             ("voxels 1\ncell -2147483649 0 0 body", "-2147483649", IntErrorKind::NegOverflow),
         ] {
-            let Err(e) = Model::parse(text) else { panic!("invalid cell coordinate parsed") };
+            let e = Model::parse(text).err().ok_or("invalid cell coordinate parsed")?;
             assert!(e == VoxelsError { line: 2, what: VoxelsWhat::NotWholeCells { word, cause } });
         }
+        Ok(())
     }
 
     #[test]

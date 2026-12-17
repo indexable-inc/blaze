@@ -356,8 +356,10 @@ unsafe extern "C-unwind" {
 
 fn callback(body: impl FnOnce()) {
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
-        // Even a panic payload's destructor can panic across the block trampoline.
-        core::mem::forget(payload);
+        // Release the payload, containing a second panic before it reaches the block trampoline.
+        if let Err(second) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+            let _secondary = core::mem::ManuallyDrop::new(second);
+        }
     }
 }
 

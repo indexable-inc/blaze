@@ -106,7 +106,7 @@ impl<S: Sink> Feeds<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use core::cell::RefCell;
     use std::rc::Rc;
 
     /// A listener as the test sees it: what it got, whether its connection is gone, how much room it has.
@@ -228,9 +228,7 @@ mod tests {
         blaze_sim::check(blaze_sim::Config::DEFAULT, |tape| {
             let ops: Vec<(u8, u8, u8)> =
                 tape.vec(0..=120, "ops", |tape| (tape.int::<u8>("op"), tape.int::<u8>("repl"), tape.int::<u8>("arg")));
-            if let Err(e) = run(&ops, false) {
-                panic!("{e}");
-            }
+            assert_eq!(run(&ops, false), Ok(()));
         });
     }
 
@@ -239,8 +237,7 @@ mod tests {
     fn the_oracle_catches_a_hang_up_that_forgets_the_newer_listener() {
         let ops = [(0, 0, 3), (0, 0, 3), (1, 0, 0), (2, 0, 0)];
         assert!(run(&ops, false).is_ok());
-        let e = run(&ops, true).expect_err("the planted bug must be caught");
-        assert!(e.contains("refused"), "{e}");
+        assert!(run(&ops, true).is_err_and(|e| e.contains("refused")), "the planted bug must be caught");
     }
 
     #[test]

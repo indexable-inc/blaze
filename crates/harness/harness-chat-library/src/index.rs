@@ -397,7 +397,7 @@ impl<A: Allocator + Copy> Index<A> {
         let metadata = crate::metadata(roots, alloc).map_err(|e| fail(&self.path, IndexWhy::Metadata(e)))?;
         self.patch_metadata(&metadata)?;
         self.refresh_sources(
-            &mut sources,
+            sources.as_mut_slice(),
             |source| {
                 let mut parsed = crate::read(source, alloc)?;
                 crate::apply_metadata(&mut parsed.session, &metadata);
@@ -415,8 +415,8 @@ impl<A: Allocator + Copy> Index<A> {
         let erased = Erased::new(alloc);
         let mut keys = Scratch::new(erased.handle());
         with alloc = erased.handle() { keys.values.extend_from_iter(metadata.keys().map(|key| key.as_str())) }
-        keys.sort_unstable();
-        for &key in keys.iter() {
+        keys.as_mut_slice().sort_unstable();
+        for &key in keys.as_slice() {
             let mut rows = Scratch::new(erased.handle());
             {
                 let doing = || Doing::PatchMetadata { source: self.s(key) };
@@ -433,15 +433,15 @@ impl<A: Allocator + Copy> Index<A> {
                     rows.push((self.s(path), held));
                 }
             }
-            for (path, bytes) in rows.iter() {
+            for (path, bytes) in rows.as_slice() {
                 if patched.contains(path.as_str()) {
                     continue;
                 }
                 patched.insert(self.s(path));
                 let record = |error| fail(&self.path, IndexWhy::Record { of: text_in(alloc, |o| o.str("source ").str(path)), error });
-                let old: Session<A> = harness_proto::cbor::decode(bytes, alloc).map_err(record)?;
+                let old: Session<A> = harness_proto::cbor::decode(bytes.as_slice(), alloc).map_err(record)?;
                 // A second decode is the copy that changes: one allocation pass either way, and no `Clone`.
-                let mut session: Session<A> = harness_proto::cbor::decode(bytes, alloc).map_err(record)?;
+                let mut session: Session<A> = harness_proto::cbor::decode(bytes.as_slice(), alloc).map_err(record)?;
                 crate::apply_metadata(&mut session, metadata);
                 if old == session {
                     continue;
@@ -517,9 +517,9 @@ impl<A: Allocator + Copy> Index<A> {
             let index = &self.path;
             let mut paths = Scratch::new(erased.handle());
             with alloc = erased.handle() { paths.values.extend_from_iter(old.keys().map(|path| path.as_str())) }
-            paths.sort_unstable();
+            paths.as_mut_slice().sort_unstable();
             let tx = self.db.transaction().map_err(|e| sql(index, Doing::RemoveDisappeared, e))?;
-            for &path in paths.iter() {
+            for &path in paths.as_slice() {
                 tx.execute("DELETE FROM documents WHERE path=?1", [path])
                     .map_err(|e| sql(index, Doing::Delete { source: String::from_str_in(path, self.alloc) }, e))?;
             }

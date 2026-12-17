@@ -289,12 +289,13 @@ mod tests {
 
     /// A shot's stand-in reads its windows, warns past the threshold, and names a bad spec.
     #[test]
-    fn a_shot_stands_in_a_plan() {
-        let ws = shot_plan("5h=0.08,week=0.79", 1_000, a()).unwrap();
+    fn a_shot_stands_in_a_plan() -> Result<(), String> {
+        let ws = shot_plan("5h=0.08,week=0.79", 1_000, a())?;
         assert_eq!(ws.windows.as_slice().iter().map(|w| (w.name.as_str(), w.warn, w.limited, w.resets_at)).collect::<Vec<_>>(), [("5h", false, false, Some(8_200)), ("week", true, false, Some(260_200))]);
-        assert!(shot_plan("week=1!", 0, a()).unwrap().windows.as_slice()[0].limited);
+        assert!(shot_plan("week=1!", 0, a())?.windows.as_slice().first().is_some_and(|w| w.limited));
         let error = bstd::test::expect_err(shot_plan("5h=0.2,week=bad", 0, a()));
-        assert!(error.contains(&"bad".parse::<f64>().unwrap_err().to_string()));
+        assert!(error.contains(&bstd::test::expect_err("bad".parse::<f64>()).to_string()));
         assert!(bstd::test::expect_err(shot_plan("week", 0, a())).contains("week"));
+        Ok(())
     }
 }

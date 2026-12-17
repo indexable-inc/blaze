@@ -50,7 +50,7 @@ pub use wire::{opt_text, text, texts};
 pub const SCHEMA: u32 = 1;
 
 use core::alloc::Allocator;
-use core::ops::{Deref, DerefMut};
+use core::slice::{Iter, IterMut, SliceIndex};
 use blaze_data::{Cursor, FromValue, ShapeError, ToValue, Value};
 use blaze_own::{AllocFailure, CloneIn, DefaultIn, DropWith, Erased, Refused, cap, replace_linear};
 
@@ -91,6 +91,42 @@ impl<T, A: Allocator> OwnedVec<T, A> {
 
     pub fn as_slice(&self) -> &[T] {
         self.values.as_slice()
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.values.as_mut_slice()
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn iter(&self) -> Iter<'_, T> {
+        self.as_slice().iter()
+    }
+
+    pub fn iter_mut(&mut self) -> IterMut<'_, T> {
+        self.as_mut_slice().iter_mut()
+    }
+
+    pub fn get<I: SliceIndex<[T]>>(&self, index: I) -> Option<&I::Output> {
+        self.as_slice().get(index)
+    }
+
+    pub fn get_mut<I: SliceIndex<[T]>>(&mut self, index: I) -> Option<&mut I::Output> {
+        self.as_mut_slice().get_mut(index)
+    }
+
+    pub fn first(&self) -> Option<&T> {
+        self.as_slice().first()
+    }
+
+    pub fn last(&self) -> Option<&T> {
+        self.as_slice().last()
     }
 
     pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure> {
@@ -174,19 +210,6 @@ impl<T, A: Allocator> Extend<T> for OwnedVec<T, A> {
     }
 }
 
-impl<T, A: Allocator> Deref for OwnedVec<T, A> {
-    type Target = [T];
-    fn deref(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-
-impl<T, A: Allocator> DerefMut for OwnedVec<T, A> {
-    fn deref_mut(&mut self) -> &mut [T] {
-        self.values.as_mut_slice()
-    }
-}
-
 impl<T, A: Allocator> AsRef<[T]> for OwnedVec<T, A> {
     fn as_ref(&self) -> &[T] {
         self.as_slice()
@@ -195,7 +218,7 @@ impl<T, A: Allocator> AsRef<[T]> for OwnedVec<T, A> {
 
 impl<T: Clone, A: Allocator + Clone> Clone for OwnedVec<T, A> {
     fn clone(&self) -> Self {
-        Self::from_slice_in(self, self.alloc.clone())
+        Self::from_slice_in(self.as_slice(), self.alloc.clone())
     }
 }
 
@@ -238,7 +261,7 @@ impl<T, A: Allocator> IntoIterator for OwnedVec<T, A> {
     type Item = T;
     type IntoIter = IntoItems<T, A>;
     fn into_iter(mut self) -> Self::IntoIter {
-        self.reverse();
+        self.as_mut_slice().reverse();
         IntoItems(self)
     }
 }
@@ -295,7 +318,7 @@ mod owned_tests {
     }
 
     #[test]
-    fn nested_clone_refusal_releases_the_prefix() {
+    fn nested_clone_refusal_releases_the_prefix() -> Result<(), blaze_own::AllocFailure> {
         let source = OwnedVec::from_slice_in(
             &[String::from_str_in("first", TestHeap), String::from_str_in("second", TestHeap)],
             TestHeap,
@@ -305,10 +328,11 @@ mod owned_tests {
         let failing = FailAt::at(&counting, 2);
         assert!(source.try_clone_in(&failing).is_err());
         counting.assert_empty();
-        let retry = source.try_clone_in(&failing).unwrap();
+        let retry = source.try_clone_in(&failing)?;
         assert!(retry.iter().map(String::as_str).eq(["first", "second"]));
         drop(retry);
         counting.assert_empty();
+        Ok(())
     }
 
     #[test]

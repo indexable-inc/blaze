@@ -188,7 +188,7 @@ impl FieldScroll {
 
 /// `now` nanoseconds as the physics' seconds.
 fn seconds(now: u64) -> f64 {
-    std::time::Duration::from_nanos(now).as_secs_f64()
+    core::time::Duration::from_nanos(now).as_secs_f64()
 }
 
 #[cfg(test)]

@@ -255,7 +255,7 @@ fn answer(s: &mut UnixStream, r: &Result<Value, String>, a: H) -> std::io::Resul
         Ok(v) => blaze_data::value!(in a; {"ok": v}),
         Err(e) => blaze_data::value!(in a; {"error": e}),
     };
-    frame_io::write(s, T_CBOR, &proto::encode(&m, a), a)
+    frame_io::write(s, T_CBOR, proto::encode(&m, a).as_slice(), a)
 }
 
 /// One connection: each request answered in turn, until it closes, idles past [`IDLE`] or sends what is not a request.
@@ -432,61 +432,65 @@ mod tests {
         blaze_own::testing::heap().shared()
     }
 
-    fn json(text: &str) -> Value {
-        blaze_json::read_in(text.as_bytes(), LIMITS, h()).unwrap()
+    fn json(text: &str) -> Result<Value, String> {
+        blaze_json::read_in(text.as_bytes(), LIMITS, h()).map_err(|e| e.to_string())
     }
 
     fn call(text: &str) -> Result<Call, String> {
-        Cursor::root(&json(text), h()).get::<Call>().map_err(|e| e.to_string())
+        Cursor::root(&json(text)?, h()).get::<Call>().map_err(|e| e.to_string())
     }
 
     #[test]
-    fn a_later_edit_of_the_same_thing_replaces_the_earlier() {
+    fn a_later_edit_of_the_same_thing_replaces_the_earlier() -> Result<(), String> {
         let set = |c: &str, v: i64| Call::Set { path: "hn.Theme.card".into(), component: c.into(), value: blaze_data::value!(in h(); v), save: true };
         let token = |v: i64| Call::Token { name: "tone_accent".into(), value: Some(blaze_data::value!(in h(); v)), save: true };
         let script = Call::Script { code: "a {}".into(), save: true };
-        let unread = Kept::Unread { why: "newer".into(), raw: json(r#"{"op": "later"}"#) };
+        let unread = Kept::Unread { why: "newer".into(), raw: json(r#"{"op": "later"}"#)? };
         let mut j = vec![unread.clone()];
         for e in [set("Fill", 1), token(1), script.clone(), set("Shape", 1), set("Fill", 2), token(2), script.clone()] {
             j = kept(j, e);
         }
         let edit = Kept::Edit;
         assert_eq!(j, [unread, edit(script.clone()), edit(set("Shape", 1)), edit(set("Fill", 2)), edit(token(2)), edit(script)]);
+        Ok(())
     }
 
     #[test]
-    fn a_partial_value_lays_over_the_whole() {
-        let mut v = json(r#"{"dark": {"r": 0.1, "g": 0.2}, "light": {"r": 1.0}}"#);
-        merge(&mut v, json(r#"{"dark": {"g": 0.9}}"#), h());
-        assert_eq!(v, json(r#"{"dark": {"r": 0.1, "g": 0.9}, "light": {"r": 1.0}}"#));
+    fn a_partial_value_lays_over_the_whole() -> Result<(), String> {
+        let mut v = json(r#"{"dark": {"r": 0.1, "g": 0.2}, "light": {"r": 1.0}}"#)?;
+        merge(&mut v, json(r#"{"dark": {"g": 0.9}}"#)?, h());
+        assert_eq!(v, json(r#"{"dark": {"r": 0.1, "g": 0.9}, "light": {"r": 1.0}}"#)?);
+        Ok(())
     }
 
     #[test]
-    fn a_call_reads_as_the_kernel_writes_it() {
-        let c = call(r#"{"op": "set", "path": "a.b", "component": "Fill", "value": {"x": 1}}"#).unwrap();
-        assert_eq!(c, Call::Set { path: "a.b".into(), component: "Fill".into(), value: json(r#"{"x": 1}"#), save: false });
-        let mood = call(r#"{"op": "emotion", "device": "/tmp/harnessd.sock", "session": 41, "emotion": "blocked"}"#).unwrap();
+    fn a_call_reads_as_the_kernel_writes_it() -> Result<(), String> {
+        let c = call(r#"{"op": "set", "path": "a.b", "component": "Fill", "value": {"x": 1}}"#)?;
+        assert_eq!(c, Call::Set { path: "a.b".into(), component: "Fill".into(), value: json(r#"{"x": 1}"#)?, save: false });
+        let mood = call(r#"{"op": "emotion", "device": "/tmp/harnessd.sock", "session": 41, "emotion": "blocked"}"#)?;
         assert_eq!(mood, Call::Emotion { device: "/tmp/harnessd.sock".into(), session: 41, emotion: crate::app::emotion::Emotion::Blocked, reason: String::new() });
         assert!(call(r#"{"op": "emotion", "device": "/tmp/harnessd.sock", "session": 41, "emotion": "invented"}"#).is_err());
         assert!(call(r#"{"op": "nope"}"#).is_err());
         assert!(call(r#"{"op": "get"}"#).is_err(), "a field without a default must be there");
-        assert_eq!(call(r#"{"op": "get", "path": "x", "newer": 1}"#).unwrap(), Call::Get { path: "x".into() }, "an unknown key is skipped");
+        assert_eq!(call(r#"{"op": "get", "path": "x", "newer": 1}"#)?, Call::Get { path: "x".into() }, "an unknown key is skipped");
+        Ok(())
     }
 
     /// The journal's bytes are the ones serde_json's `to_vec_pretty` of the derive wrote: the tag first, every field in
     /// declaration order (a `None` as null), a value's maps sorted, a two-space indent; and they read back the same.
     #[test]
-    fn the_journal_is_written_as_serde_wrote_it() {
+    fn the_journal_is_written_as_serde_wrote_it() -> Result<(), String> {
         let edits = [
-            Kept::Edit(Call::Set { path: "p".into(), component: "Fill".into(), value: json(r#"{"z": 1, "a": 2}"#), save: true }),
+            Kept::Edit(Call::Set { path: "p".into(), component: "Fill".into(), value: json(r#"{"z": 1, "a": 2}"#)?, save: true }),
             Kept::Edit(Call::Token { name: "t".into(), value: None, save: true }),
         ];
         let options = blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::PRETTY };
         let value = bstd::test::expect_ok(journal_value(&edits, h()));
-        let text = blaze_json::to_string_in(&value, options, h()).unwrap();
+        let text = blaze_json::to_string_in(&value, options, h()).map_err(|e| format!("{e:?}"))?;
         let serde = "[\n  {\n    \"op\": \"set\",\n    \"path\": \"p\",\n    \"component\": \"Fill\",\n    \"value\": {\n      \"a\": 2,\n      \"z\": 1\n    },\n    \"save\": true\n  },\n  {\n    \"op\": \"token\",\n    \"name\": \"t\",\n    \"value\": null,\n    \"save\": true\n  }\n]";
         assert_eq!(text.as_str(), serde);
-        let back = blaze_data::decode_list_isolated(&Cursor::root(&json(serde), h()), |c| c.get::<Call>()).unwrap();
+        let back = blaze_data::decode_list_isolated(&Cursor::root(&json(serde)?, h()), |c| c.get::<Call>()).map_err(|e| format!("{e:?}"))?;
         assert!(back.is_all_ok());
+        Ok(())
     }
 }

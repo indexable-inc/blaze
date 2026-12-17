@@ -4,9 +4,6 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 use blaze_own::{Alloc, cap::String as CapString};
 use blaze_text::{Put, Show, Writes};
 use harness_native_flecs::prelude::*;

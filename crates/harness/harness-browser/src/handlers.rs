@@ -100,13 +100,14 @@ wrap_app! {
                 let off = ["SystemNotifications", "NativeNotifications", "UseKeychainKeyProvider", "DisableLoadExtensionCommandLineSwitch"];
                 let mut n_off = 3;
                 let alloc = self.alloc;
-                let dirs = match crate::extensions::unpacked_dirs(&mut StdDisk, &self.dir, alloc) {
+                let dirs = match crate::extensions::unpacked_dirs(&mut StdDisk, self.dir.as_slice(), alloc) {
                     Ok(d) => d,
                     Err(e) => failed(&e),
                 };
                 if !dirs.is_empty() {
                     let mut list = Text::new_in(alloc);
                     for d in dirs.iter() {
+                        let d = d.as_slice();
                         let Ok(s) = core::str::from_utf8(d) else { failed(&ExtensionDir::NotUtf8(Lossy(d))) };
                         if s.contains(',') {
                             failed(&ExtensionDir::Comma(s));

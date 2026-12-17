@@ -171,7 +171,7 @@ mod tests {
         assert!(score("snt", "Sonnet").is_some());
         assert!(score("tns", "Sonnet").is_none(), "out of order");
         assert!(score("SON", "sonnet").is_some(), "case-insensitive");
-        assert!(score("son", "Sonnet 5.5").unwrap() > score("son", "Opus · reasoning on").unwrap_or(0));
+        assert!(score("son", "Sonnet 5.5").is_some_and(|n| n > score("son", "Opus · reasoning on").unwrap_or(0)));
         assert!(score("g61", "GPT-6.1-Sol").is_some());
     }
 

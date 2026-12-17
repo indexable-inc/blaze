@@ -544,7 +544,7 @@ impl Painter {
             let Some([w, h]) = crate::kips::measure(e, k) else { return };
             let now = e.try_cloned::<&Intrinsic>();
             if now.map_or(true, |i| (i.w - w).abs() > 0.01 || (i.h - h).abs() > 0.01) {
-                changed.push((*e.id(), Intrinsic { w, h, at: w, base: 0.0, last: 0.0 }));
+                changed.push((e.id().0, Intrinsic { w, h, at: w, base: 0.0, last: 0.0 }));
             }
         });
         for (id, i) in &changed {
@@ -1292,7 +1292,7 @@ impl Painter {
                 ));
             }
             if let Some(ink) = fill.filter(|[_, _, _, a]| *a > 0.0) {
-                if let Some(inst) = PathInst::fill(&rings, v.even_odd, (ink, ink), p.alpha, &mut d.edges) {
+                if let Some(inst) = PathInst::fill(rings.as_slice(), v.even_odd, (ink, ink), p.alpha, &mut d.edges) {
                     d.path(inst);
                 }
             }
@@ -1300,7 +1300,7 @@ impl Painter {
                 let w = if v.stroke_w > 0.0 { v.stroke_w } else { 1.0 };
                 let w = if v.stroke_fixed { w * p.scale.max(0.0) } else { w * map.unit };
                 for r in rings.iter() {
-                    LineInst::stroke(&r.pts, r.closed, w, (ink, ink), p.alpha, |l| d.line(l));
+                    LineInst::stroke(r.pts.as_slice(), r.closed, w, (ink, ink), p.alpha, |l| d.line(l));
                 }
             }
         }
@@ -1661,7 +1661,7 @@ fn emit_math(
             Item::Path { at: [x, y], segs, fill, ink: c, key } => {
                 let (ix, sub) = across(x0 + x * em);
                 let base = ((top + y * em) * sc).round();
-                let Some(e) = cache.outline(*key, segs, *fill, stroke, em * sc, sub, upload) else { continue };
+                let Some(e) = cache.outline(*key, segs.as_slice(), *fill, stroke, em * sc, sub, upload) else { continue };
                 if e.w > 0 {
                     put(d, e, ix, base, own(*c));
                 }

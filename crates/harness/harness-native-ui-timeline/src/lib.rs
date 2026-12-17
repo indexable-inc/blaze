@@ -196,7 +196,7 @@ pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(),
         }
         // clone: the component's value (its member a flecs string), out of the query's borrow.
         with alloc = alloc {
-            if let Err(rejected) = found.try_push(Found { cue: *e.id(), node: *node.id(), dot, c: c.clone() }) {
+            if let Err(rejected) = found.try_push(Found { cue: e.id().0, node: node.id().0, dot, c: c.clone() }) {
                 errors.failure = Some(rejected.why);
             }
         }

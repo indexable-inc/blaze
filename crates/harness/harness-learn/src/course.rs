@@ -555,7 +555,7 @@ mod tests {
     use super::*;
     use blaze_json::{KeyOrder, WriteOptions};
     use blaze_own::testing::TestHeap;
-    use bstd::test::{assert_eq, expect_err, expect_ok};
+    use bstd::test::{expect_err, expect_ok};
 
     const H: TestHeap = TestHeap;
 
@@ -580,10 +580,7 @@ mod tests {
     /// `v` as JSON in the old derive's layout: keys in the order written, compact.
     fn json<T: ToValue<TestHeap>>(v: &T) -> String<TestHeap> {
         let options = WriteOptions { keys: KeyOrder::Insertion, ..WriteOptions::COMPACT };
-        match blaze_json::to_string_of_in(v, options, H) {
-            Ok(text) => text,
-            Err(e) => panic!("a course has a JSON form: {e}"),
-        }
+        expect_ok(blaze_json::to_string_of_in(v, options, H))
     }
 
     #[test]

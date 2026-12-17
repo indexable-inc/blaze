@@ -30,8 +30,20 @@ impl<'a, T> Scratch<'a, T> {
         replace_linear(&mut self.values, cap::Vec::new())
     }
 
-    pub(crate) fn as_slice(&self) -> &[T] {
+    pub fn as_slice(&self) -> &[T] {
         self.values.as_slice()
+    }
+
+    pub fn iter(&self) -> core::slice::Iter<'_, T> {
+        self.as_slice().iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
     }
 
     pub(crate) fn clear(&mut self) {
@@ -60,24 +72,10 @@ impl<T> Drop for Scratch<'_, T> {
     }
 }
 
-impl<T> core::ops::Deref for Scratch<'_, T> {
-    type Target = [T];
-
-    fn deref(&self) -> &[T] {
-        self.as_slice()
-    }
-}
-
-impl<T> core::ops::DerefMut for Scratch<'_, T> {
-    fn deref_mut(&mut self) -> &mut [T] {
-        self.values.as_mut_slice()
-    }
-}
-
 impl<T: Clone> Clone for Scratch<'_, T> {
     fn clone(&self) -> Self {
         let mut copy = Self::with_capacity(self.len(), self.alloc);
-        copy.extend_from_slice(self);
+        copy.extend_from_slice(self.as_slice());
         copy
     }
 }
@@ -393,7 +391,7 @@ pub fn flatten<'a>(
             *cut = true;
             return;
         }
-        if cur.pts.last() != Some(&p) {
+        if cur.pts.as_slice().last() != Some(&p) {
             cur.pts.push(p);
             *total += 1;
         }
@@ -543,39 +541,38 @@ mod tests {
     }
 
     /// The area a path's flattened rings enclose (shoelace, signed by winding, summed).
-    fn area(d: &str) -> f64 {
-        let (rings, _) = flatten(&segments(d, alloc()).unwrap(), |p| p.map(crate::numeric::to_f32), 0.01, 1 << 20, alloc());
-        rings
+    fn area(d: &str) -> Result<f64, PathError> {
+        let (rings, _) = flatten(segments(d, alloc())?.as_slice(), |p| p.map(crate::numeric::to_f32), 0.01, 1 << 20, alloc());
+        Ok(rings
             .iter()
             .map(|r| {
-                (0..r.pts.len())
-                    .map(|i| {
-                        let (a, b) = (r.pts[i], r.pts[(i + 1) % r.pts.len()]);
-                        f64::from(a[0] * b[1] - b[0] * a[1])
-                    })
+                let pts = r.pts.as_slice();
+                pts.iter().zip(pts.iter().cycle().skip(1))
+                    .map(|(a, b)| f64::from(a[0] * b[1] - b[0] * a[1]))
                     .sum::<f64>()
                     * 0.5
             })
-            .sum()
+            .sum())
     }
 
     #[test]
-    fn path_data_flattens_to_the_area_it_encloses() {
-        assert!((area("M2 2H12V12H2Z").abs() - 100.0).abs() < 1e-3);
-        assert!((area("m2 2h10v10h-10z").abs() - 100.0).abs() < 1e-3);
-        assert!((area("M0 0 10 0 10 10 0 10z").abs() - 100.0).abs() < 1e-3);
+    fn path_data_flattens_to_the_area_it_encloses() -> Result<(), PathError> {
+        assert!((area("M2 2H12V12H2Z")?.abs() - 100.0).abs() < 1e-3);
+        assert!((area("m2 2h10v10h-10z")?.abs() - 100.0).abs() < 1e-3);
+        assert!((area("M0 0 10 0 10 10 0 10z")?.abs() - 100.0).abs() < 1e-3);
         // Flattening at 0.01pt loses at most tolerance x perimeter (~31 for these) of area.
         // A pie's quarter slice: a right angle at the centre and a quarter arc of radius 10.
-        let quarter = area("M0,0 L10,0 A10,10 0 0 1 0,10 Z").abs();
+        let quarter = area("M0,0 L10,0 A10,10 0 0 1 0,10 Z")?.abs();
         assert!((quarter - core::f64::consts::PI * 25.0).abs() < 0.36, "{quarter}");
-        let circle = area("M7 12a5 5 0 1 0 10 0a5 5 0 1 0-10 0z").abs();
+        let circle = area("M7 12a5 5 0 1 0 10 0a5 5 0 1 0-10 0z")?.abs();
         assert!((circle - core::f64::consts::PI * 25.0).abs() < 0.32, "{circle}");
         assert!(segments("M0 0C1 2 3 2 4 0S7-2 8 0Q9 2 10 0T12 0Z", alloc()).is_ok());
         assert_eq!(
             segments("M0 0X1 1", alloc()),
             Err(PathError { at: 4, why: PathWhy::UnknownCommand { command: b'X' } })
         );
-        assert!(segments("  ", alloc()).unwrap().is_empty());
+        assert!(segments("  ", alloc())?.is_empty());
+        Ok(())
     }
 
     #[test]
@@ -586,25 +583,26 @@ mod tests {
     }
 
     #[test]
-    fn svg_numbers_preserve_the_bad_token_location() {
-        let parsed = segments("M-.5 +1", alloc()).unwrap();
+    fn svg_numbers_preserve_the_bad_token_location() -> Result<(), PathError> {
+        let parsed = segments("M-.5 +1", alloc())?;
         assert_eq!(parsed.as_slice(), &[Seg::Move([-0.5, 1.0])]);
         for d in ["M2 ?", "M2 1e999"] {
-            let Err(PathError { at: 3, why: PathWhy::ExpectedNumber { expected } }) = segments(d, alloc()) else {
-                panic!("missing numeric error for {d}");
-            };
-            assert!(!expected.is_empty());
+            assert!(matches!(
+                segments(d, alloc()),
+                Err(PathError { at: 3, why: PathWhy::ExpectedNumber { expected } }) if !expected.is_empty()
+            ), "missing numeric error for {d}");
         }
+        Ok(())
     }
 
     #[test]
-    fn an_open_path_stays_open_and_the_cap_cuts() {
+    fn an_open_path_stays_open_and_the_cap_cuts() -> Result<(), PathError> {
         let (rings, cut) =
-            flatten(&segments("M0 0 L10 0 L10 10", alloc()).unwrap(), |p| p.map(crate::numeric::to_f32), 0.1, 100, alloc());
-        assert_eq!(rings.len(), 1);
-        assert!(!rings[0].closed && !cut);
+            flatten(segments("M0 0 L10 0 L10 10", alloc())?.as_slice(), |p| p.map(crate::numeric::to_f32), 0.1, 100, alloc());
+        assert!(matches!(rings.as_slice(), [ring] if !ring.closed && !cut));
         let (_, cut) =
-            flatten(&segments("M0 0 L1 0 L2 0 L3 0", alloc()).unwrap(), |p| p.map(crate::numeric::to_f32), 0.1, 2, alloc());
+            flatten(segments("M0 0 L1 0 L2 0 L3 0", alloc())?.as_slice(), |p| p.map(crate::numeric::to_f32), 0.1, 2, alloc());
         assert!(cut);
+        Ok(())
     }
 }

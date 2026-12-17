@@ -263,7 +263,7 @@ fn grow_limits(items: &mut [Item]) -> bool {
         let Some(it) = items.get(i) else { break };
         let Some(l) = it.limit else { continue };
         let [_, height] = it.size;
-        let ancestor = std::iter::successors(p, |&j| parent.get(j).copied().flatten())
+        let ancestor = core::iter::successors(p, |&j| parent.get(j).copied().flatten())
             .take(items.len()).filter_map(|j| items.get(j))
             .find(|ancestor| axis(ancestor.size, 1).kind != SizeKind::Fit);
         let cap = ancestor.map_or(l.max, |ancestor| {
@@ -468,7 +468,7 @@ fn baselines(items: &[Item], i: usize, flow: &[usize]) -> [Option<f32>; 2] {
         let up = children(items, flow).map(|ch| axis(ch.bl, k).unwrap_or(axis(ch.nat, 1))).fold(0.0, f32::max);
         return [Some(pad_top + up); 2];
     }
-    let visible = if it.fits { flow.get(it.chosen).map(std::slice::from_ref).unwrap_or_default() } else { flow };
+    let visible = if it.fits { flow.get(it.chosen).map(core::slice::from_ref).unwrap_or_default() } else { flow };
     [
         children(items, visible).find_map(|ch| axis(ch.bl, 0)).map(|b| pad_top + b),
         children(items, visible).rev().find_map(|ch| axis(ch.bl, 1)).map(|b| pad_top + b),

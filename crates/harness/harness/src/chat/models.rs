@@ -67,7 +67,7 @@ impl Cache {
     /// # Errors
     /// The file's IO (the list is still kept in memory), naming the path.
     pub fn learn(&mut self, kind: &str, models: &[ModelChoice]) -> Result<bool> {
-        if kind.is_empty() || models.is_empty() || self.by_kind.get(kind).is_some_and(|m| same(m, models)) {
+        if kind.is_empty() || models.is_empty() || self.by_kind.get(kind).is_some_and(|m| same(m.as_slice(), models)) {
             return Ok(false);
         }
         Arc::make_mut(&mut self.by_kind).insert(proto::text(kind, self.a), List::from_slice_in(models, self.a));
@@ -197,11 +197,11 @@ mod tests {
         blaze_own::testing::heap().shared()
     }
 
-    fn dir(name: &str) -> PathBuf {
+    fn dir(name: &str) -> Result<PathBuf> {
         let d = std::env::temp_dir().join(format!("harness-models-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        std::fs::create_dir_all(&d)?;
+        Ok(d)
     }
 
     fn choice(id: &str, model: &str, name: &str, efforts: &[&str], effort: Option<&str>) -> ModelChoice {
@@ -223,40 +223,44 @@ mod tests {
     /// persisted-state-round-trips: what a daemon learned, a fresh daemon restores equal, and its file is byte for byte
     /// the encoding a fresh cache of the same lists writes; learning the same list again writes nothing new.
     #[test]
-    fn the_models_cache_round_trips() {
-        let d = dir("roundtrip");
+    fn the_models_cache_round_trips() -> Result<()> {
+        let d = dir("roundtrip")?;
         let path = d.join(FILE);
         let mut c = Cache::restore(path.clone(), h());
         assert!(c.snapshot().is_empty(), "no file: nothing listed");
-        assert!(c.learn("claude", &opus()).unwrap());
-        assert!(c.learn("codex", &[choice("gpt-5.6", "", "", &[], Some("medium"))]).unwrap());
-        assert!(!c.learn("claude", &opus()).unwrap(), "the same list again is no change");
+        assert!(c.learn("claude", &opus())?);
+        assert!(c.learn("codex", &[choice("gpt-5.6", "", "", &[], Some("medium"))])?);
+        assert!(!c.learn("claude", &opus())?, "the same list again is no change");
         let back = Cache::restore(path.clone(), h());
         let (kept, restored) = (c.snapshot(), back.snapshot());
         assert_eq!(restored.len(), kept.len());
-        assert!(kept.iter().all(|(k, l)| restored.get(k.as_str()).is_some_and(|r| same(r, l))), "restored equal");
-        let bytes = std::fs::read(&path).unwrap();
+        assert!(kept.iter().all(|(k, l)| restored.get(k.as_str()).is_some_and(|r| same(r.as_slice(), l.as_slice()))), "restored equal");
+        let bytes = std::fs::read(&path)?;
         assert_eq!(bytes, encode(&restored, h()).as_slice(), "the file is the restored lists' encoding");
         let fresh = d.join("fresh.cbor");
         let mut f = Cache::restore(fresh.clone(), h());
-        f.learn("codex", &restored["codex"]).unwrap();
-        f.learn("claude", &restored["claude"]).unwrap();
-        assert_eq!(std::fs::read(&fresh).unwrap(), bytes, "a fresh cache of the same lists writes the same bytes");
+        f.learn("codex", restored.get("codex").ok_or_else(|| Error::msg("missing codex"))?.as_slice())?;
+        f.learn("claude", restored.get("claude").ok_or_else(|| Error::msg("missing claude"))?.as_slice())?;
+        assert_eq!(std::fs::read(&fresh)?, bytes, "a fresh cache of the same lists writes the same bytes");
         assert!(!d.join("models.cbor.tmp").exists(), "no temp file left");
+        Ok(())
     }
 
     /// A file that does not decode is moved aside, never read as empty in its place: the next write does not lose it.
     #[test]
-    fn a_corrupt_models_cache_is_moved_aside() {
-        let d = dir("corrupt");
+    fn a_corrupt_models_cache_is_moved_aside() -> Result<()> {
+        let d = dir("corrupt")?;
         let path = d.join(FILE);
-        std::fs::write(&path, b"\xff not cbor").unwrap();
+        std::fs::write(&path, b"\xff not cbor")?;
         let mut c = Cache::restore(path.clone(), h());
         assert!(c.snapshot().is_empty());
         assert!(!path.exists(), "moved aside");
-        let aside: Vec<_> = std::fs::read_dir(&d).unwrap().filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let aside: Vec<_> = std::fs::read_dir(&d)?
+            .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
         assert!(aside.iter().any(|n| n.starts_with("models.cbor.corrupt-")), "kept as {aside:?}");
-        c.learn("claude", &opus()).unwrap();
-        assert!(Cache::restore(path, h()).snapshot().get("claude").is_some_and(|l| same(l, &opus())));
+        c.learn("claude", &opus())?;
+        assert!(Cache::restore(path, h()).snapshot().get("claude").is_some_and(|l| same(l.as_slice(), &opus())));
+        Ok(())
     }
 }

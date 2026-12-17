@@ -83,12 +83,12 @@ fn step(l: &Learn, run: &Run) -> Value {
             (value!(in a; {"kind": "read", "title": title.as_str(), "body": body.as_str(), "code": code.as_str()}), String::new())
         }
         Step::Choice { prompt, code, options, answer, .. } => (
-            value!(in a; {"kind": "choice", "prompt": prompt.as_str(), "code": code.as_str(), "options": words(options)}),
+            value!(in a; {"kind": "choice", "prompt": prompt.as_str(), "code": code.as_str(), "options": words(options.as_slice())}),
             options.get(*answer).map(|o| o.as_str().to_owned()).unwrap_or_default(),
         ),
         Step::Fill { prompt, answer, .. } => (value!(in a; {"kind": "fill", "prompt": prompt.as_str()}), answer.as_str().to_owned()),
         Step::Order { prompt, items, .. } => {
-            (value!(in a; {"kind": "order", "prompt": prompt.as_str(), "items": words(items)}), words(items).join(" \u{2192} "))
+            (value!(in a; {"kind": "order", "prompt": prompt.as_str(), "items": words(items.as_slice())}), words(items.as_slice()).join(" \u{2192} "))
         }
     };
     let mark = s.mark.map(|m| value!(in a; {"right": (m == Mark::Right), "answer": answer, "why": s.step.why()}));

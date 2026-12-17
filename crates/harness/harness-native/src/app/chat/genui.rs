@@ -643,14 +643,33 @@ mod tests {
     use harness_native_api::Clock;
     use harness_native_ui_layout_api::Viewport;
 
+    fn elements<'w>(body: View<'w>) -> impl Fn(usize) -> Result<View<'w>, String> {
+        move |i| body.part(&format!("g{i}")).ok_or_else(|| format!("missing element {i}"))
+    }
+
+    fn part<'w>(v: View<'w>, path: &str) -> Result<View<'w>, String> {
+        path.split('.').try_fold(v, |v, p| v.part(p)).ok_or_else(|| format!("no part {path}"))
+    }
+
+    fn has_prefab(v: View<'_>, prefab: &str) -> Result<bool, String> {
+        let p = view::prefab(v.entity().world(), prefab).ok_or_else(|| format!("no prefab {prefab}"))?;
+        Ok(v.entity().owns((flecs::IsA::ID, p.id().0)))
+    }
+
+    fn laid(v: View<'_>, what: &str) -> Result<Laid, String> {
+        let l = v.entity().try_cloned::<&Laid>().ok_or_else(|| format!("{what} is not laid out"))?;
+        assert!(l.w > 0.0 && l.h > 0.0, "{what} has no room: {l:?}");
+        Ok(l)
+    }
+
     /// Property `new-elements-draw-and-send`: a File row sends its value, else its name; a ColorPicker's swatches send
     /// their #rrggbb, its well asks for the panel, its ring is on the selected swatch and moves at once to a pick (before
     /// the tree echoes it); a DropZone lights only while files are over it; a CellRef shows its cell's live view (that
     /// cell's events, not this one's) or its printed output cut to 30 lines, and a cell shown inside a cell is a note.
     #[test]
-    fn new_elements_draw_and_send() {
+    fn new_elements_draw_and_send() -> Result<(), String> {
         use harness_native_ui_input_api::Action;
-        let world = crate::app::scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = crate::app::scene_world()?;
         let w = world.world_ref();
         harness_native_ui_layout::install(w);
         harness_native_ui_input::install(w);
@@ -694,15 +713,8 @@ mod tests {
         for _ in 0..4 {
             frame();
         }
-        let body = row.part("body").expect("body");
-        let el = |i: usize| body.part(&format!("g{i}")).unwrap_or_else(|| panic!("element {i}"));
-        fn part<'w>(v: View<'w>, path: &str) -> View<'w> {
-            path.split('.').try_fold(v, |v, p| v.part(p)).unwrap_or_else(|| panic!("no part {path}"))
-        }
-        let is = |v: View<'_>, prefab: &str| {
-            let p = view::prefab(w, prefab).unwrap_or_else(|| panic!("no prefab {prefab}"));
-            v.entity().owns((flecs::IsA::ID, *p.id()))
-        };
+        let body = row.part("body").ok_or("body")?;
+        let el = elements(body);
         let action = |v: View<'_>| v.entity().try_cloned::<&Action>().map(|a| a.name.as_str().to_owned());
         let words_of = |v: View<'_>| v.entity().try_cloned::<&Text>().map(|t| t.s.as_str().to_owned()).unwrap_or_default();
         // Every action and every word under `v`, depth first.
@@ -722,58 +734,67 @@ mod tests {
         };
 
         // File: a folder's name loses its slash and sends the name; a value is sent over the name; no onClick, no press.
-        assert!(is(el(0), "hn.GenFileOn") && is(el(1), "hn.GenFileOn") && is(el(2), "hn.GenFile") && !is(el(2), "hn.GenFileOn"));
-        assert_eq!(action(el(0)).as_deref(), Some(r#"ui:["test.0","h1","src/"]"#));
-        assert_eq!(words_of(part(el(0), "name")), "src");
-        assert_eq!(action(el(1)).as_deref(), Some(r#"ui:["test.0","h2","pkg"]"#));
-        assert_eq!(words_of(part(el(1), "meta")), "812 B \u{00B7} 2 hours ago");
-        assert_eq!(words_of(part(el(2), "meta")), "14.3 KB");
-        assert_eq!(action(el(2)), None, "a File with no onClick takes no press");
+        assert!(has_prefab(el(0)?, "hn.GenFileOn")? && has_prefab(el(1)?, "hn.GenFileOn")? && has_prefab(el(2)?, "hn.GenFile")? && !has_prefab(el(2)?, "hn.GenFileOn")?);
+        assert_eq!(action(el(0)?).as_deref(), Some(r#"ui:["test.0","h1","src/"]"#));
+        assert_eq!(words_of(part(el(0)?, "name")?), "src");
+        assert_eq!(action(el(1)?).as_deref(), Some(r#"ui:["test.0","h2","pkg"]"#));
+        assert_eq!(words_of(part(el(1)?, "meta")?), "812 B \u{00B7} 2 hours ago");
+        assert_eq!(words_of(part(el(2)?, "meta")?), "14.3 KB");
+        assert_eq!(action(el(2)?), None, "a File with no onClick takes no press");
 
         // ColorPicker: each swatch sends its #rrggbb; the well asks for the panel; the ring is on the selected one.
-        let picker = el(3);
+        let picker = el(3)?;
         let sw = |i: &str| part(picker, &format!("body.{i}"));
         for (i, hex) in [("s0", "#0a84ff"), ("s1", "#bf5af2")] {
-            let a = action(sw(i)).unwrap_or_default();
+            let a = action(sw(i)?).unwrap_or_default();
             assert!(a.starts_with("ui:{") && a.contains(r#""k":"color""#) && a.contains(r#""change":"h3""#) && a.contains(&format!(r#""value":"{hex}""#)), "{i} sends {hex}: {a}");
             assert!(!a.contains("well"), "a swatch is no well: {a}");
         }
-        let accent = action(sw("s2")).unwrap_or_default();
+        let accent = action(sw("s2")?).unwrap_or_default();
         assert!(accent.contains(r##""value":"#"##), "a tone sends a #rrggbb too: {accent}");
-        let well = action(sw("well")).unwrap_or_default();
+        let well = action(sw("well")?).unwrap_or_default();
         assert!(well.contains(r#""well":true"#) && well.contains(r#""k":"color""#), "the well asks for the panel: {well}");
-        let ringed = || ["s0", "s1", "s2", "well"].into_iter().filter(|i| sw(i).part("ring").is_some()).collect::<Vec<_>>();
-        assert_eq!(ringed(), ["s0"], "the selected swatch is ringed");
+        let ringed = || -> Result<Vec<&'static str>, String> {
+            let mut selected = Vec::new();
+            for i in ["s0", "s1", "s2", "well"] {
+                if sw(i)?.part("ring").is_some() {
+                    selected.push(i);
+                }
+            }
+            Ok(selected)
+        };
+        assert_eq!(ringed()?, ["s0"], "the selected swatch is ringed");
         // A pick (what App::genui_color does with the s1 press) moves the ring at once, while the tree still says s0.
         live.borrow_mut().colors.keep(picker.id(), "#bf5af2");
         frame();
-        assert_eq!(ringed(), ["s1"], "a pick shows before the tree echoes it");
+        assert_eq!(ringed()?, ["s1"], "a pick shows before the tree echoes it");
 
         // DropZone: lit only while files are over it.
-        let zone = el(4);
-        assert!(is(zone, "hn.GenDropZone") && zone.part("hot").is_none(), "a zone at rest is not lit");
-        assert_eq!(words_of(part(zone, "label")), "Drop here");
+        let zone = el(4)?;
+        assert!(has_prefab(zone, "hn.GenDropZone")? && zone.part("hot").is_none(), "a zone at rest is not lit");
+        assert_eq!(words_of(part(zone, "label")?), "Drop here");
         live.borrow_mut().drops.over = Some(zone.id());
         frame();
         assert!(zone.part("hot").is_some(), "a zone with files over it lights");
         live.borrow_mut().drops.over = None;
 
         // CellRef: the live view sends to its own cell; a cell inside a cell is a note; printed output is cut to 30 lines.
-        let (acts, words) = all(el(5));
+        let (acts, words) = all(el(5)?);
         assert!(words.iter().any(|t| t == "First") && words.iter().any(|t| t == "running"), "head and badge: {words:?}");
         assert!(acts.iter().any(|a| a == r#"ui:["other.1","h9","inner.txt"]"#), "the embedded view sends to its cell: {acts:?}");
         assert!(words.iter().any(|t| t.contains("shows only what that one made itself")), "the nested CellRef is a note: {words:?}");
-        let (_, words) = all(el(6));
+        let (_, words) = all(el(6)?);
         assert!(words.iter().any(|t| t == "cell t2") && words.iter().any(|t| t == "failed"), "{words:?}");
-        let code = words.iter().find(|t| t.contains("line 0")).unwrap_or_else(|| panic!("printed output: {words:?}"));
+        let code = words.iter().find(|t| t.contains("line 0")).ok_or_else(|| format!("printed output: {words:?}"))?;
         assert!(code.contains("line 29") && !code.contains("line 30\n") && code.ends_with("10 more lines"), "30 lines, then the cut: {code}");
+        Ok(())
     }
 
     /// Property `a-table-given-rows-shows-them`: a cell's `<Table rows=...>` lays out a body row for each of its rows, each
     /// with height, under its header; never a header alone. Headless (the scene world and layout; no window or daemon).
     #[test]
-    fn a_table_given_rows_shows_them() {
-        let world = crate::app::scene_world().unwrap_or_else(|e| panic!("{e}"));
+    fn a_table_given_rows_shows_them() -> Result<(), String> {
+        let world = crate::app::scene_world()?;
         let w = world.world_ref();
         harness_native_ui_layout::install(w);
         harness_native_ui_motion::install(w);
@@ -793,8 +814,8 @@ mod tests {
             world.progress_time(1.0 / 60.0);
         }
         let body = row.part("body").and_then(|b| b.part("g0")).and_then(|c| c.part("g0"));
-        let table = body.and_then(|t| t.part("card")).and_then(|c| c.part("grid")).expect("the table's grid");
-        let inner = table.part("scroll").and_then(|s| s.part("inner")).expect("scroll.inner");
+        let table = body.and_then(|t| t.part("card")).and_then(|c| c.part("grid")).ok_or("the table's grid")?;
+        let inner = table.part("scroll").and_then(|s| s.part("inner")).ok_or("scroll.inner")?;
         let rows_of = |v: View<'_>| {
             let mut n = Vec::new();
             v.entity().each_child(|c| {
@@ -804,25 +825,26 @@ mod tests {
             });
             n
         };
-        let shown = rows_of(inner.part("body").expect("body"));
-        let laid = |v: Option<View<'_>>| v.and_then(|v| v.entity().try_cloned::<&Laid>());
+        let shown = rows_of(inner.part("body").ok_or("body")?);
+        let layout = |v: Option<View<'_>>| v.and_then(|v| v.entity().try_cloned::<&Laid>());
         assert_eq!(
             shown.iter().filter(|(_, l)| l.is_some_and(|l| l.h > 0.0)).count(),
             3,
             "body rows {shown:?}; table {:?}, inner {:?}, card {:?}",
-            laid(Some(table)),
-            laid(Some(inner)),
-            laid(body)
+            layout(Some(table)),
+            layout(Some(inner)),
+            layout(body)
         );
+        Ok(())
     }
 
     /// Property `charts-and-drawings-draw`: a pie, a line, bars and a canvas lay out as their parts (each slice and line a
     /// `Vector` with path data the painter reads, each bar a share of its plot's height, a canvas's shapes over its box);
     /// a chart or canvas whose props are wrong draws one line in the failed tone naming what is wrong, never half of it.
     #[test]
-    fn charts_and_drawings_draw() {
+    fn charts_and_drawings_draw() -> Result<(), String> {
         use harness_native_ui_text_api::Vector;
-        let world = crate::app::scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = crate::app::scene_world()?;
         let w = world.world_ref();
         harness_native_ui_layout::install(w);
         harness_native_ui_motion::install(w);
@@ -847,9 +869,8 @@ mod tests {
             world.get::<&mut Clock>(|c| c.time += 1.0 / 60.0);
             world.progress_time(1.0 / 60.0);
         }
-        let body = row.part("body").expect("body");
-        let el = |i: usize| body.part(&format!("g{i}")).unwrap_or_else(|| panic!("element {i}"));
-        let laid = |v: View<'_>| v.entity().try_cloned::<&Laid>().expect("laid out");
+        let body = row.part("body").ok_or("body")?;
+        let el = elements(body);
         let vectors = |v: View<'_>| {
             let mut n = 0;
             v.entity().each_child(|c| {
@@ -864,27 +885,28 @@ mod tests {
             });
             n
         };
-        let pie = el(0).part("disc").expect("a pie's disc");
+        let pie = el(0)?.part("disc").ok_or("a pie's disc")?;
         assert_eq!(vectors(pie), 3, "a slice each");
-        assert_eq!(el(0).part("legend").map(|l| { let mut n = 0; l.entity().each_child(|_| n += 1); n }), Some(3));
-        let area = |i: usize| el(i).part("plot").and_then(|p| p.part("body")).and_then(|b| b.part("area")).expect("a plot's area");
-        assert_eq!(vectors(area(1)), 2, "gridlines and the line");
+        assert_eq!(el(0)?.part("legend").map(|l| { let mut n = 0; l.entity().each_child(|_| n += 1); n }), Some(3));
+        let area = |i: usize| part(el(i)?, "plot.body.area");
+        assert_eq!(vectors(area(1)?), 2, "gridlines and the line");
         let mut bars = Vec::new();
-        area(2).entity().each_child(|c| {
+        area(2)?.entity().each_child(|c| {
             if c.try_cloned::<&Vector>().is_none() {
                 bars.push(c.try_cloned::<&Laid>().map_or(-1.0, |l| l.h));
             }
         });
         assert_eq!(bars.len(), 3);
         assert!(bars[2] > bars[0] && bars[0] > 0.0 && bars[1] == 0.0, "bars by value: {bars:?}");
-        let canvas = el(3);
+        let canvas = el(3)?;
         assert_eq!(vectors(canvas), 3);
-        let c = laid(canvas);
+        let c = laid(canvas, "the canvas")?;
         assert!(c.w >= 100.0 && (c.w / c.h - 2.0).abs() < 0.05, "a canvas keeps its view box's shape: {c:?}");
         for i in [4, 5] {
-            let t = el(i).entity().try_cloned::<&Text>().map(|t| t.s.as_str().to_owned()).unwrap_or_default();
-            assert!(!t.is_empty() && el(i).entity().try_cloned::<&Laid>().is_some(), "element {i} is refused in words: {t:?}");
+            let t = el(i)?.entity().try_cloned::<&Text>().map(|t| t.s.as_str().to_owned()).unwrap_or_default();
+            assert!(!t.is_empty() && el(i)?.entity().try_cloned::<&Laid>().is_some(), "element {i} is refused in words: {t:?}");
         }
+        Ok(())
     }
 
     /// Property `controls-draw-and-press-sends`: a form of every control draws each as its prefab with its parts laid out,
@@ -892,10 +914,10 @@ mod tests {
     /// its value one step on, an option its value), leaves one with no handler inert, refuses a malformed one in words,
     /// and a real press and release on a Button through the input pass activates it with `["test.0","h1",null]`.
     #[test]
-    fn controls_draw_and_press_sends() {
+    fn controls_draw_and_press_sends() -> Result<(), String> {
         use harness_native_ui_input_api::{Action, Activated, PointerState};
         use harness_native_ui_motion_api::Pose;
-        let world = crate::app::scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = crate::app::scene_world()?;
         let w = world.world_ref();
         harness_native_ui_layout::install(w);
         harness_native_ui_input::install(w);
@@ -930,21 +952,9 @@ mod tests {
         for _ in 0..6 {
             frame(None);
         }
-        let body = row.part("body").expect("body");
-        let el = |i: usize| body.part(&format!("g{i}")).unwrap_or_else(|| panic!("element {i}"));
-        let is = |v: View<'_>, prefab: &str| {
-            let p = view::prefab(w, prefab).unwrap_or_else(|| panic!("no prefab {prefab}"));
-            v.entity().owns((flecs::IsA::ID, *p.id()))
-        };
-        let laid = |v: View<'_>, what: &str| {
-            let l = v.entity().try_cloned::<&Laid>().unwrap_or_else(|| panic!("{what} is not laid out"));
-            assert!(l.w > 0.0 && l.h > 0.0, "{what} has no room: {l:?}");
-            l
-        };
+        let body = row.part("body").ok_or("body")?;
+        let el = elements(body);
         let action = |v: View<'_>| v.entity().try_cloned::<&Action>().map(|a| a.name.as_str().to_owned());
-        fn part<'w>(v: View<'w>, path: &str) -> View<'w> {
-            path.split('.').try_fold(v, |v, p| v.part(p)).unwrap_or_else(|| panic!("no part {path}"))
-        }
         let sends = |v: View<'_>, handler: &str, value: &str| {
             assert_eq!(action(v), Some(format!(r#"ui:["test.0","{handler}",{value}]"#)), "{handler}");
         };
@@ -961,40 +971,40 @@ mod tests {
             (9, "hn.GenRadio"),
             (10, "hn.GenButton"),
         ] {
-            assert!(is(el(i), prefab), "element {i} is a {prefab}");
-            laid(el(i), prefab);
+            assert!(has_prefab(el(i)?, prefab)?, "element {i} is a {prefab}");
+            laid(el(i)?, prefab)?;
         }
-        sends(el(0), "h1", "null");
-        sends(el(1), "h2", "true");
-        sends(el(2), "h3", "false");
-        let rail = part(el(3), "body.rail");
+        sends(el(0)?, "h1", "null");
+        sends(el(1)?, "h2", "true");
+        sends(el(2)?, "h3", "false");
+        let rail = part(el(3)?, "body.rail")?;
         assert!(action(rail).is_some_and(|a| a.starts_with("ui:{")), "the slider's rail is armed: {:?}", action(rail));
-        laid(part(el(3), "body.rail.knob"), "the knob");
-        assert_eq!(part(el(3), "body.value").entity().try_cloned::<&Text>().map(|t| t.s.as_str().to_owned()).as_deref(), Some("40"));
-        sends(part(el(4), "body.minus"), "h5", "2");
-        sends(part(el(4), "body.plus"), "h5", "4");
+        laid(part(el(3)?, "body.rail.knob")?, "the knob")?;
+        assert_eq!(part(el(3)?, "body.value")?.entity().try_cloned::<&Text>().map(|t| t.s.as_str().to_owned()).as_deref(), Some("40"));
+        sends(part(el(4)?, "body.minus")?, "h5", "2");
+        sends(part(el(4)?, "body.plus")?, "h5", "4");
         for (i, what) in [(5, "the input's box"), (6, "the text area's box")] {
-            let bx = part(el(i), "body");
-            laid(bx, what);
+            let bx = part(el(i)?, "body")?;
+            laid(bx, what)?;
             assert!(action(bx).is_some_and(|a| a.starts_with("ui:{")), "{what} is armed");
         }
-        let button = part(el(7), "body");
+        let button = part(el(7)?, "body")?;
         assert!(action(button).is_some_and(|a| a.starts_with("ui:{")), "the select is armed");
-        assert_eq!(part(button, "text").entity().try_cloned::<&Text>().map(|t| t.s.as_str().to_owned()).as_deref(), Some("Medium"));
+        assert_eq!(part(button, "text")?.entity().try_cloned::<&Text>().map(|t| t.s.as_str().to_owned()).as_deref(), Some("Medium"));
         for (n, (value, on)) in [("\"s\"", false), ("\"m\"", true), ("\"l\"", false)].into_iter().enumerate() {
-            let o = part(el(8), &format!("o{n}"));
-            assert!(is(o, if on { "hn.GenChoiceItemOn" } else { "hn.GenChoiceItem" }), "choice o{n} selected: {on}");
+            let o = part(el(8)?, &format!("o{n}"))?;
+            assert!(has_prefab(o, if on { "hn.GenChoiceItemOn" } else { "hn.GenChoiceItem" })?, "choice o{n} selected: {on}");
             sends(o, "h10", value);
         }
-        assert!(is(part(el(9), "o1"), "hn.GenRadioItemOn"), "2.0 selects the option 2");
-        sends(part(el(9), "o0"), "h11", "1");
-        assert_eq!(action(el(10)), None, "a disabled button takes no press");
-        assert!(el(10).entity().try_cloned::<&Pose>().is_some_and(|p| p.fade > 0.0), "and is faded");
-        let t = el(11).entity().try_cloned::<&Text>().map(|t| t.s.as_str().to_owned()).unwrap_or_default();
+        assert!(has_prefab(part(el(9)?, "o1")?, "hn.GenRadioItemOn")?, "2.0 selects the option 2");
+        sends(part(el(9)?, "o0")?, "h11", "1");
+        assert_eq!(action(el(10)?), None, "a disabled button takes no press");
+        assert!(el(10)?.entity().try_cloned::<&Pose>().is_some_and(|p| p.fade > 0.0), "and is faded");
+        let t = el(11)?.entity().try_cloned::<&Text>().map(|t| t.s.as_str().to_owned()).unwrap_or_default();
         assert!(t.contains("<Toggle>") && t.contains("value"), "a malformed toggle is refused naming it and its prop: {t:?}");
 
         // A press and release on the Button, through the input pass.
-        let b = laid(el(0), "the button");
+        let b = laid(el(0)?, "the button")?;
         let (x, y) = (b.x + b.w / 2.0, b.y + b.h / 2.0);
         frame(Some(PointerState { x, y, down: false, went_down: false, went_up: false }));
         frame(Some(PointerState { x, y, down: true, went_down: true, went_up: false }));
@@ -1002,16 +1012,17 @@ mod tests {
         let mut activated = Vec::new();
         world.new_query::<&Activated>().each_entity(|e, _| activated.push(e.try_cloned::<&Action>().map(|a| a.name.as_str().to_owned())));
         assert_eq!(activated, [Some(r#"ui:["test.0","h1",null]"#.to_owned())], "the press activates the button and only it");
+        Ok(())
     }
 
     /// Property `choice-wraps-never-cuts`: a Choice whose options fit stays one row; one whose options do not wraps them
     /// onto more rows inside the room it has, each short option at its own full width (never cut for a long neighbour's
     /// sake), and an option wider than the whole row wraps its own words onto more lines within the row.
     #[test]
-    fn choice_wraps_never_cuts() {
+    fn choice_wraps_never_cuts() -> Result<(), String> {
         use harness_native_ui_layout_api::Intrinsic;
         use harness_native_ui_text_api::{OneLine, Truncate};
-        let world = crate::app::scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = crate::app::scene_world()?;
         let w = world.world_ref();
         harness_native_ui_layout::install(w);
         harness_native_ui_input::install(w);
@@ -1031,52 +1042,48 @@ mod tests {
             world.get::<&mut Clock>(|c| c.time += 1.0 / 60.0);
             world.progress_time(1.0 / 60.0);
         }
-        let body = row.part("body").expect("body");
-        let el = |i: usize| body.part(&format!("g{i}")).unwrap_or_else(|| panic!("element {i}"));
-        let laid = |v: View<'_>, what: &str| {
-            let l = v.entity().try_cloned::<&Laid>().unwrap_or_else(|| panic!("{what} is not laid out"));
-            assert!(l.w > 0.0 && l.h > 0.0, "{what} has no room: {l:?}");
-            l
-        };
-        fn option(c: View<'_>, n: usize) -> View<'_> {
-            c.part(&format!("o{n}")).unwrap_or_else(|| panic!("option o{n}"))
+        let body = row.part("body").ok_or("body")?;
+        let el = elements(body);
+        fn option(c: View<'_>, n: usize) -> Result<View<'_>, String> {
+            c.part(&format!("o{n}")).ok_or_else(|| format!("missing option o{n}"))
         }
-        fn label(o: View<'_>) -> View<'_> {
-            o.part("label").expect("an option's label")
-        }
-        let natural = |o: View<'_>| label(o).entity().try_cloned::<&Intrinsic>().expect("a measured label");
-        for c in [el(0), el(1)] {
+        let natural = |label: View<'_>| label.entity().try_cloned::<&Intrinsic>().ok_or("missing label measurement");
+        let (short, wrapping) = (el(0)?, el(1)?);
+        for c in [short, wrapping] {
             for n in 0..3 {
-                let l = label(option(c, n));
+                let l = part(option(c, n)?, "label")?;
                 assert!(!l.entity().has(OneLine::id()) && !l.entity().has(Truncate::id()), "an option's words are never cut to one line");
             }
         }
 
         // Three short options fit: one row, side by side, each at its own width.
-        let few = laid(el(0), "the short choice");
-        let tops: Vec<f32> = (0..3).map(|n| laid(option(el(0), n), "a short option").y).collect();
+        let few = laid(short, "the short choice")?;
+        let tops = (0..3).map(|n| laid(option(short, n)?, "a short option").map(|l| l.y)).collect::<Result<Vec<_>, _>>()?;
         assert!(tops.iter().all(|y| (y - tops[0]).abs() < 0.5), "options that fit share one row: {tops:?}");
         assert!(few.h < 40.0, "a choice that fits is one control tall: {few:?}");
 
         // Four that do not fit: they wrap, none past the plate, the short ones whole and the long one wrapped in the row.
-        let plate = laid(el(1), "the wrapping choice");
+        let plate = laid(wrapping, "the wrapping choice")?;
         assert!(plate.w <= 360.0 + 0.5, "the choice keeps to the room it has: {plate:?}");
-        let opts: Vec<Laid> = (0..4).map(|n| laid(option(el(1), n), "an option")).collect();
+        let opts = (0..4).map(|n| laid(option(wrapping, n)?, "an option")).collect::<Result<Vec<_>, _>>()?;
         for (n, o) in opts.iter().enumerate() {
             assert!(o.x >= plate.x - 0.5 && o.x + o.w <= plate.x + plate.w + 0.5, "option o{n} stays inside the plate: {o:?} in {plate:?}");
             assert!(o.y >= plate.y - 0.5 && o.y + o.h <= plate.y + plate.h + 0.5, "the plate is as tall as its rows: o{n} {o:?} in {plate:?}");
         }
         for n in 0..3 {
-            let (o, words) = (option(el(1), n), natural(option(el(1), n)));
-            let l = laid(label(o), "a short option's words");
+            let label = part(option(wrapping, n)?, "label")?;
+            let words = natural(label)?;
+            let l = laid(label, "a short option's words")?;
             assert!(l.w + 0.5 >= words.w, "short option o{n} keeps its full width: {l:?} for {words:?}");
         }
-        let (big, words) = (opts[3], natural(option(el(1), 3)));
-        let big_words = laid(label(option(el(1), 3)), "the long option's words");
+        let label = part(option(wrapping, 3)?, "label")?;
+        let (big, words) = (opts[3], natural(label)?);
+        let big_words = laid(label, "the long option's words")?;
         assert!(words.w > plate.w, "the long option is wider than the row: {words:?} vs {plate:?}");
         assert!(big.y > opts[0].y + 0.5, "the long option wraps onto a row of its own: {big:?} after {:?}", opts[0]);
         assert!(big_words.w < words.w && big_words.h > 16.0 * 1.5, "the long option wraps its words: {big_words:?} for {words:?}");
         assert!(big.h > opts[0].h, "and is as tall as its lines: {big:?} vs {:?}", opts[0]);
+        Ok(())
     }
 
     /// Property `tier-three-draws-and-sends`: every tier-3 element draws from a tree (laid out, with room), each press
@@ -1088,11 +1095,11 @@ mod tests {
     /// close, misplaced or wrong props are refused in words, a toast's time runs out into onDismiss(null), and real
     /// presses through the input pass activate a dialog's scrim, a tab and an accordion's head with those events.
     #[test]
-    fn tier_three_draws_and_sends() {
+    fn tier_three_draws_and_sends() -> Result<(), String> {
         use harness_native_ui_input_api::{Action, Activated, PointerState};
         use harness_native_ui_motion_api::Pose;
         use harness_native_ui_text_api::Icon;
-        let world = crate::app::scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = crate::app::scene_world()?;
         let w = world.world_ref();
         harness_native_ui_layout::install(w);
         harness_native_ui_input::install(w);
@@ -1162,20 +1169,8 @@ mod tests {
         for _ in 0..6 {
             frame(&ui, None);
         }
-        let body = row.part("body").expect("body");
-        let el = |i: usize| body.part(&format!("g{i}")).unwrap_or_else(|| panic!("element {i}"));
-        fn part<'w>(v: View<'w>, path: &str) -> View<'w> {
-            path.split('.').try_fold(v, |v, p| v.part(p)).unwrap_or_else(|| panic!("no part {path}"))
-        }
-        let is = |v: View<'_>, prefab: &str| {
-            let p = view::prefab(w, prefab).unwrap_or_else(|| panic!("no prefab {prefab}"));
-            v.entity().owns((flecs::IsA::ID, *p.id()))
-        };
-        let laid = |v: View<'_>, what: &str| {
-            let l = v.entity().try_cloned::<&Laid>().unwrap_or_else(|| panic!("{what} is not laid out"));
-            assert!(l.w > 0.0 && l.h > 0.0, "{what} has no room: {l:?}");
-            l
-        };
+        let body = row.part("body").ok_or("body")?;
+        let el = elements(body);
         let action = |v: View<'_>| v.entity().try_cloned::<&Action>().map(|a| a.name.as_str().to_owned());
         let words_of = |v: View<'_>| v.entity().try_cloned::<&Text>().map(|t| t.s.as_str().to_owned()).unwrap_or_default();
         let one = |h: &str, v: &str| format!(r#"ui:["test.0","{h}",{v}]"#);
@@ -1204,88 +1199,88 @@ mod tests {
             (22, "hn.GenGridFit"),
             (23, "hn.GenScrollAcross"),
         ] {
-            assert!(is(el(i), prefab), "element {i} is a {prefab}");
-            laid(el(i), prefab);
+            assert!(has_prefab(el(i)?, prefab)?, "element {i} is a {prefab}");
+            laid(el(i)?, prefab)?;
         }
-        let grid = |r: usize, c: usize| part(el(0), &format!("r{r}.c{c}"));
-        let (a, c) = (laid(grid(0, 0), "a grid cell"), laid(grid(1, 0), "the next row's cell"));
-        assert!(c.y >= a.y + a.h + 11.0 && (laid(grid(0, 1), "b").x - a.x - a.w - 12.0).abs() < 0.5, "two columns 12 apart");
-        let stack = laid(el(1), "the stack");
-        let pic = laid(part(el(1), "g0.pic"), "the image");
+        let grid = |r: usize, c: usize| part(el(0)?, &format!("r{r}.c{c}"));
+        let (a, c) = (laid(grid(0, 0)?, "a grid cell")?, laid(grid(1, 0)?, "the next row's cell")?);
+        assert!(c.y >= a.y + a.h + 11.0 && (laid(grid(0, 1)?, "b")?.x - a.x - a.w - 12.0).abs() < 0.5, "two columns 12 apart");
+        let stack = laid(el(1)?, "the stack")?;
+        let pic = laid(part(el(1)?, "g0.pic")?, "the image")?;
         assert!((pic.w - 96.0).abs() < 0.5 && (pic.h - 96.0).abs() < 0.5, "a 96 by 96 image: {pic:?}");
-        assert_eq!(el(1).part("g0").and_then(|i| i.part("pic")).and_then(|p| p.entity().try_cloned::<&harness_native_ui_text_api::Picture>()).map(|p| p.handle.as_str().to_owned()), Some(icon.clone()));
-        let badge = laid(part(el(1), "g1.g0"), "the layer's badge");
+        assert_eq!(el(1)?.part("g0").and_then(|i| i.part("pic")).and_then(|p| p.entity().try_cloned::<&harness_native_ui_text_api::Picture>()).map(|p| p.handle.as_str().to_owned()), Some(icon.clone()));
+        let badge = laid(part(el(1)?, "g1.g0")?, "the layer's badge")?;
         assert!((stack.w - 96.0).abs() < 0.5 && (stack.h - 96.0).abs() < 0.5, "a stack is as big as its largest child, here the image over a smaller layer: {stack:?}");
         assert!((badge.x + badge.w - (stack.x + stack.w - 4.0)).abs() < 0.5 && (badge.y - stack.y - 4.0).abs() < 0.5, "the badge at the top right, 4 in: {badge:?} in {stack:?}");
-        assert_eq!(action(part(el(2), "g0")), Some(one("h2", "true")), "a chip with no value sends !selected");
-        assert!(is(part(el(2), "g1"), "hn.GenChipOn"));
-        assert_eq!(action(part(el(2), "g1")), Some(one("h3", "\"tests\"")));
-        assert!((laid(el(3), "the scroll").h - 100.0).abs() < 0.5, "a scroll is its height tall");
-        let (sa, sb) = (laid(part(el(4), "a"), "the split's a"), laid(part(el(4), "b"), "the split's b"));
+        assert_eq!(action(part(el(2)?, "g0")?), Some(one("h2", "true")), "a chip with no value sends !selected");
+        assert!(has_prefab(part(el(2)?, "g1")?, "hn.GenChipOn")?);
+        assert_eq!(action(part(el(2)?, "g1")?), Some(one("h3", "\"tests\"")));
+        assert!((laid(el(3)?, "the scroll")?.h - 100.0).abs() < 0.5, "a scroll is its height tall");
+        let (sa, sb) = (laid(part(el(4)?, "a")?, "the split's a")?, laid(part(el(4)?, "b")?, "the split's b")?);
         assert!((sa.w / (sa.w + sb.w) - 0.4).abs() < 0.01, "panes by the ratio: {sa:?} {sb:?}");
-        let rule = action(part(el(4), "rule")).unwrap_or_default();
+        let rule = action(part(el(4)?, "rule")?).unwrap_or_default();
         assert!(rule.starts_with("ui:{") && rule.contains(r#""k":"split""#) && rule.contains(r#""change":"h6""#), "the rule drags: {rule}");
-        let quiet = action(part(el(21), "rule")).unwrap_or_default();
+        let quiet = action(part(el(21)?, "rule")?).unwrap_or_default();
         assert!(quiet.contains(r#""k":"split""#) && quiet.contains(r#""change":null"#), "a split with no onChange drags all the same: {quiet}");
-        assert_eq!(action(part(el(5), "bar.tabs.t0")), Some(one("h1", "\"a\"")));
-        assert!(is(part(el(5), "bar.tabs.t1"), "hn.GenTabOn") && words_of(part(el(5), "bar.tabs.t1.head.label")) == "Bee");
-        laid(part(el(5), "body.g0"), "the tab's body");
-        assert_eq!(action(part(el(6), "g0.head")), Some(one("h7", "false")));
-        laid(part(el(6), "g0.body.g0"), "the open disclosure's body");
-        assert!(el(6).part("g1").and_then(|d| d.part("body")).is_none(), "a shut disclosure shows no body");
+        assert_eq!(action(part(el(5)?, "bar.tabs.t0")?), Some(one("h1", "\"a\"")));
+        assert!(has_prefab(part(el(5)?, "bar.tabs.t1")?, "hn.GenTabOn")? && words_of(part(el(5)?, "bar.tabs.t1.head.label")?) == "Bee");
+        laid(part(el(5)?, "body.g0")?, "the tab's body")?;
+        assert_eq!(action(part(el(6)?, "g0.head")?), Some(one("h7", "false")));
+        laid(part(el(6)?, "g0.body.g0")?, "the open disclosure's body")?;
+        assert!(el(6)?.part("g1").and_then(|d| d.part("body")).is_none(), "a shut disclosure shows no body");
         let both = r#"ui:[["test.0","h7",false],["test.0","h8",true]]"#;
-        assert_eq!(action(part(el(6), "g1.head")).as_deref(), Some(both), "opening one closes the open one first");
-        let trig = laid(part(el(7), "trigger"), "the popover's trigger");
-        assert_eq!(action(part(el(7), "trigger")), Some(one("h9", "false")));
-        assert_eq!(action(part(el(7), "trigger.g0")), Some(one("h9", "false")), "its button toggles it");
-        let fl = laid(part(el(7), "float"), "the popover's plate");
+        assert_eq!(action(part(el(6)?, "g1.head")?).as_deref(), Some(both), "opening one closes the open one first");
+        let trig = laid(part(el(7)?, "trigger")?, "the popover's trigger")?;
+        assert_eq!(action(part(el(7)?, "trigger")?), Some(one("h9", "false")));
+        assert_eq!(action(part(el(7)?, "trigger.g0")?), Some(one("h9", "false")), "its button toggles it");
+        let fl = laid(part(el(7)?, "float")?, "the popover's plate")?;
         assert!(fl.y >= trig.y + trig.h + 5.5, "the plate opens under its trigger: {fl:?} {trig:?}");
-        laid(part(el(7), "float.g0"), "the popover's content");
+        laid(part(el(7)?, "float.g0")?, "the popover's content")?;
         let pick = r#"ui:[["test.0","h11","Rename"],["test.0","h10",false]]"#;
-        assert_eq!(action(part(el(8), "float.i0")).as_deref(), Some(pick));
-        assert!(is(part(el(8), "float.i1"), "hn.GenMenuSep") && is(part(el(8), "float.i2"), "hn.GenMenuDanger"));
-        assert_eq!(words_of(part(el(8), "float.i2.keys")), "\u{2318}D");
-        assert_eq!(action(part(el(8), "float.i3")), None, "a disabled item takes no press");
-        assert!(part(el(8), "float.i3").entity().try_cloned::<&Pose>().is_some_and(|p| p.fade > 0.0), "and is faded");
-        let pane = laid(el(9), "the dialog");
+        assert_eq!(action(part(el(8)?, "float.i0")?).as_deref(), Some(pick));
+        assert!(has_prefab(part(el(8)?, "float.i1")?, "hn.GenMenuSep")? && has_prefab(part(el(8)?, "float.i2")?, "hn.GenMenuDanger")?);
+        assert_eq!(words_of(part(el(8)?, "float.i2.keys")?), "\u{2318}D");
+        assert_eq!(action(part(el(8)?, "float.i3")?), None, "a disabled item takes no press");
+        assert!(part(el(8)?, "float.i3")?.entity().try_cloned::<&Pose>().is_some_and(|p| p.fade > 0.0), "and is faded");
+        let pane = laid(el(9)?, "the dialog")?;
         assert!((pane.w - 900.0).abs() < 0.5 && (pane.h - 2600.0).abs() < 0.5, "a dialog covers the pane: {pane:?}");
-        assert_eq!(action(part(el(9), "scrim")), Some(one("h15", "false")));
-        let plate = laid(part(el(9), "scrim.plate"), "the dialog's plate");
+        assert_eq!(action(part(el(9)?, "scrim")?), Some(one("h15", "false")));
+        let plate = laid(part(el(9)?, "scrim.plate")?, "the dialog's plate")?;
         assert!(plate.w <= 380.5 && (plate.x + plate.w / 2.0 - 450.0).abs() < 1.0, "a dialog's plate is centred: {plate:?}");
-        assert_eq!(words_of(part(el(9), "scrim.plate.title")), "Delete the build?");
-        assert_eq!(action(part(el(10), "scrim")), None, "a sheet that may not be dismissed closes on no press");
-        let sheet = laid(part(el(10), "scrim.plate"), "the sheet's plate");
+        assert_eq!(words_of(part(el(9)?, "scrim.plate.title")?), "Delete the build?");
+        assert_eq!(action(part(el(10)?, "scrim")?), None, "a sheet that may not be dismissed closes on no press");
+        let sheet = laid(part(el(10)?, "scrim.plate")?, "the sheet's plate")?;
         assert!((sheet.y + sheet.h - 2600.0).abs() < 0.5, "a sheet sits on the pane's foot: {sheet:?}");
-        let toast = action(part(el(11), "plate")).unwrap_or_default();
+        let toast = action(part(el(11)?, "plate")?).unwrap_or_default();
         assert!(toast.contains(r#""k":"toast""#) && toast.contains(r#""change":"h18""#), "a toast's press dismisses it: {toast}");
-        let fill = laid(part(el(12), "body.fill"), "the progress");
-        assert!((fill.w / laid(part(el(12), "body"), "the track").w - 0.6).abs() < 0.01, "3 of 5");
-        assert!(part(el(13), "spinner.arc").entity().try_cloned::<&harness_native_ui_text_api::Vector>().is_some_and(|v| v.ma != 0.0 || v.mb != 0.0), "the arc turns");
-        assert!(is(part(el(14), "b1"), "hn.GenBoneShort") && laid(part(el(14), "b1"), "a bone").w < laid(part(el(14), "b0"), "a bone").w);
+        let fill = laid(part(el(12)?, "body.fill")?, "the progress")?;
+        assert!((fill.w / laid(part(el(12)?, "body")?, "the track")?.w - 0.6).abs() < 0.01, "3 of 5");
+        assert!(part(el(13)?, "spinner.arc")?.entity().try_cloned::<&harness_native_ui_text_api::Vector>().is_some_and(|v| v.ma != 0.0 || v.mb != 0.0), "the arc turns");
+        assert!(has_prefab(part(el(14)?, "b1")?, "hn.GenBoneShort")? && laid(part(el(14)?, "b1")?, "a bone")?.w < laid(part(el(14)?, "b0")?, "a bone")?.w);
         let rust = harness_native_ui_inline::files::kind_named("rust").map(harness_native_ui_inline::files::drawing);
-        assert_eq!(el(15).entity().try_cloned::<&harness_native_ui_text_api::Drawing>().map(|d| d.name.as_str().to_owned()).as_deref(), rust, "rust is a file kind, drawn");
-        assert_eq!(action(el(16)), Some(one("h5", "\"icon\"")));
-        assert_eq!(action(el(17)).as_deref(), Some("open:60:/x/src/tree.ts"), "a file chip opens its file at its line");
-        assert_eq!((words_of(part(el(17), "name")), words_of(part(el(17), "line"))), ("tree.ts".to_owned(), ":60".to_owned()));
+        assert_eq!(el(15)?.entity().try_cloned::<&harness_native_ui_text_api::Drawing>().map(|d| d.name.as_str().to_owned()).as_deref(), rust, "rust is a file kind, drawn");
+        assert_eq!(action(el(16)?), Some(one("h5", "\"icon\"")));
+        assert_eq!(action(el(17)?).as_deref(), Some("open:60:/x/src/tree.ts"), "a file chip opens its file at its line");
+        assert_eq!((words_of(part(el(17)?, "name")?), words_of(part(el(17)?, "line")?)), ("tree.ts".to_owned(), ":60".to_owned()));
         // A Button sends its value; a Table's query keeps the rows that have it, each marked, and its rows and cells send.
-        assert_eq!(action(el(25)), Some(one("h20", r#"{"n":2}"#)), "a button sends its value");
-        let row0 = part(el(26), "card.grid.scroll.inner.body.r0");
+        assert_eq!(action(el(25)?), Some(one("h20", r#"{"n":2}"#)), "a button sends its value");
+        let row0 = part(el(26)?, "card.grid.scroll.inner.body.r0")?;
         assert_eq!(action(row0), Some(one("h21", "2")), "onSelect hears the row's index in rows");
-        assert!(el(26).part("card").and_then(|c| part(c, "grid.scroll.inner.body").part("r1")).is_none(), "the rows without the query go");
+        assert!(part(el(26)?, "card.grid.scroll.inner.body")?.part("r1").is_none(), "the rows without the query go");
         // `blaze_data::Map` preserves key insertion order (`name`, then `n`), so the `name` cell is `c0`.
-        assert_eq!(action(part(row0, "c0")), Some(one("h22", "\"g\"")), "a cell's open goes to onOpen");
-        assert!(is(part(row0, "c0"), "hn.ChatTableCellLink"));
-        let found = part(row0, "c0.text.match").entity().try_cloned::<&harness_native_ui_text_api::TextRange>();
+        assert_eq!(action(part(row0, "c0")?), Some(one("h22", "\"g\"")), "a cell's open goes to onOpen");
+        assert!(has_prefab(part(row0, "c0")?, "hn.ChatTableCellLink")?);
+        let found = part(row0, "c0.text.match")?.entity().try_cloned::<&harness_native_ui_text_api::TextRange>();
         assert_eq!(found, Some(harness_native_ui_text_api::TextRange { from: 0, to: 2 }), "the match is marked, case aside");
-        assert_eq!(words_of(part(el(27), "foot")), "No rows match");
+        assert_eq!(words_of(part(el(27)?, "foot")?), "No rows match");
         assert_eq!(
-            action(el(28)).as_deref(),
+            action(el(28)?).as_deref(),
             Some(r#"ui:{"open":"3:/x/a.rs","send":[["test.0","h23","/x/a.rs"]]}"#),
             "a file chip with onClick opens it, then sends its path"
         );
-        assert_eq!(words_of(part(el(28), "name")), "entry");
+        assert_eq!(words_of(part(el(28)?, "name")?), "entry");
         for (i, says) in [(18, "<Layer> is not in a Stack"), (19, "<Icon> name"), (20, "<Grid> has no prop \u{201C}foo\u{201D}")] {
-            let t = words_of(el(i));
+            let t = words_of(el(i)?);
             assert!(t.contains(says), "element {i} is refused in words: {t:?}");
         }
         assert_eq!(live.borrow().floats.len(), 4, "the popover, the menu, the dialog and the sheet are noted to close");
@@ -1293,8 +1288,8 @@ mod tests {
         // A toast's time runs out: it goes, and says so to its onDismiss.
         world.get::<&mut Clock>(|c| c.time += 0.5);
         frame(&ui, None);
-        assert!(el(24).part("plate").is_none(), "a toast whose time ran out goes");
-        assert!(el(11).part("plate").is_some(), "one that stays stays");
+        assert!(el(24)?.part("plate").is_none(), "a toast whose time ran out goes");
+        assert!(el(11)?.part("plate").is_some(), "one that stays stays");
         assert_eq!(live.borrow().pending, [("test.0".to_owned(), "h19".to_owned(), Value::Null)]);
 
         // Real presses: the dialog's scrim (off its plate), then with nothing floating a tab and the accordion's shut head.
@@ -1323,10 +1318,11 @@ mod tests {
         for _ in 0..4 {
             frame(&calm, None);
         }
-        let tab = laid(part(el(5), "bar.tabs.t0"), "a tab");
+        let tab = laid(part(el(5)?, "bar.tabs.t0")?, "a tab")?;
         assert_eq!(press(&calm, tab), [Some(one("h1", "\"a\""))], "a press on a tab sends its value");
-        let head = laid(part(el(6), "g1.head"), "the shut head");
+        let head = laid(part(el(6)?, "g1.head")?, "the shut head")?;
         assert_eq!(press(&calm, head), [Some(both.to_owned())], "a press on a shut head in an accordion sends both");
+        Ok(())
     }
 
     /// Property `shaders-and-videos-draw-and-resolve`: with no Media (a test, or before the window has a renderer) a cell's
@@ -1336,11 +1332,11 @@ mod tests {
     /// (an earlier one, a later one, itself) or an Image's file, wherever they sit in the tree; an id the cell does not
     /// have is said over the shader, and a wire that is not the kernel's is refused in words.
     #[test]
-    fn shaders_and_videos_draw_and_resolve() {
+    fn shaders_and_videos_draw_and_resolve() -> Result<(), String> {
         use harness_native_render::media::Input;
         use harness_native_ui_input_api::Action;
         use harness_native_ui_text_api::{Icon, Surface};
-        let world = crate::app::scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = crate::app::scene_world()?;
         let w = world.world_ref();
         harness_native_ui_layout::install(w);
         harness_native_ui_input::install(w);
@@ -1375,55 +1371,44 @@ mod tests {
             world.get::<&mut Clock>(|c| c.time += 1.0 / 60.0);
             world.progress_time(1.0 / 60.0);
         }
-        let body = row.part("body").expect("body");
-        let el = |i: usize| body.part(&format!("g{i}")).unwrap_or_else(|| panic!("element {i}"));
-        fn part<'w>(v: View<'w>, path: &str) -> View<'w> {
-            path.split('.').try_fold(v, |v, p| v.part(p)).unwrap_or_else(|| panic!("no part {path}"))
-        }
-        let is = |v: View<'_>, prefab: &str| {
-            let p = view::prefab(w, prefab).unwrap_or_else(|| panic!("no prefab {prefab}"));
-            v.entity().owns((flecs::IsA::ID, *p.id()))
-        };
-        let laid = |v: View<'_>, what: &str| {
-            let l = v.entity().try_cloned::<&Laid>().unwrap_or_else(|| panic!("{what} is not laid out"));
-            assert!(l.w > 0.0 && l.h > 0.0, "{what} has no room: {l:?}");
-            l
-        };
+        let body = row.part("body").ok_or("body")?;
+        let el = elements(body);
         let words_of = |v: View<'_>| v.entity().try_cloned::<&Text>().map(|t| t.s.as_str().to_owned()).unwrap_or_default();
-        let (fx, clip) = (el(0), el(1));
-        assert!(is(fx, "hn.GenShader") && is(clip, "hn.GenVideo"));
-        assert_eq!(part(fx, "pic").entity().try_cloned::<&Surface>(), Some(Surface { key: fx.id(), cover: 0 }));
-        assert_eq!(part(clip, "pic").entity().try_cloned::<&Surface>(), Some(Surface { key: clip.id(), cover: 0 }));
-        let s = laid(fx, "the shader");
+        let (fx, clip) = (el(0)?, el(1)?);
+        assert!(has_prefab(fx, "hn.GenShader")? && has_prefab(clip, "hn.GenVideo")?);
+        assert_eq!(part(fx, "pic")?.entity().try_cloned::<&Surface>(), Some(Surface { key: fx.id(), cover: 0 }));
+        assert_eq!(part(clip, "pic")?.entity().try_cloned::<&Surface>(), Some(Surface { key: clip.id(), cover: 0 }));
+        let s = laid(fx, "the shader")?;
         assert!(s.w > 400.0 && (s.h - s.w / 2.0).abs() < 1.0, "a shader of aspect 2 as wide as the column: {s:?}");
-        let v = laid(clip, "the video");
+        let v = laid(clip, "the video")?;
         assert!(v.w > 400.0 && (v.h - v.w * 9.0 / 16.0).abs() < 1.0, "a video 16:9 until its shape is known: {v:?}");
-        assert_eq!(words_of(part(fx, "status.text")), "Building shader", "with no Media a shader is building");
+        assert_eq!(words_of(part(fx, "status.text")?), "Building shader", "with no Media a shader is building");
         let play = format!("media:play:{}", clip.id());
-        assert_eq!(part(clip, "pic").entity().try_cloned::<&Action>().map(|a| a.name.as_str().to_owned()), Some(play.clone()));
-        assert_eq!(part(clip, "bar.plate.play").entity().try_cloned::<&Action>().map(|a| a.name.as_str().to_owned()), Some(play));
-        let glyph = part(clip, "bar.plate.play.icon").entity().try_cloned::<&Icon>().map(|i| i.glyph.as_str().to_owned());
+        assert_eq!(part(clip, "pic")?.entity().try_cloned::<&Action>().map(|a| a.name.as_str().to_owned()), Some(play.clone()));
+        assert_eq!(part(clip, "bar.plate.play")?.entity().try_cloned::<&Action>().map(|a| a.name.as_str().to_owned()), Some(play));
+        let glyph = part(clip, "bar.plate.play.icon")?.entity().try_cloned::<&Icon>().map(|i| i.glyph.as_str().to_owned());
         assert_eq!(glyph.as_deref(), Some("\u{EAD1}"), "an autoplaying video shows pause");
-        assert_eq!(words_of(part(clip, "bar.plate.elapsed")), "0:00");
-        let (slots, inputs, problem) = surface::resolved(&live.borrow(), fx.id()).expect("the shader's state");
+        assert_eq!(words_of(part(clip, "bar.plate.elapsed")?), "0:00");
+        let (slots, inputs, problem) = surface::resolved(&live.borrow(), fx.id()).ok_or("the shader's state")?;
         assert_eq!(slots, [[1.5, 0.0, 0.0, 0.0], [1.0, 0.5, 0.25, 1.0]], "@gain reads the slider below it");
         assert_eq!(inputs, [Input::Surface(clip.id()), Input::Photo(icon.clone()), Input::Surface(fx.id()), Input::Photo(icon.clone())]);
         assert_eq!(problem, None);
-        let lost = words_of(part(el(4), "status.text"));
+        let lost = words_of(part(el(4)?, "status.text")?);
         assert!(lost.contains("@nope") && lost.contains("no element"), "an unknown id is said over the shader: {lost:?}");
         for (i, says) in [(5, "<Shader> key"), (6, "<Video> src")] {
-            let t = words_of(el(i));
+            let t = words_of(el(i)?);
             assert!(t.contains(says), "element {i} is refused in words: {t:?}");
         }
+        Ok(())
     }
 
     /// Property `layers-size-their-stack`: a Stack whose children are all Layers is as big as its largest Layer's content
     /// (here a 280 by 30 Shader), not 0 by 0, and a Text in another Layer is proposed the stack's width, so it sits on one
     /// line at its anchor (the left, centred down) instead of wrapping a character a line.
     #[test]
-    fn layers_size_their_stack() {
+    fn layers_size_their_stack() -> Result<(), String> {
         use harness_native_ui_layout_api::Intrinsic;
-        let world = crate::app::scene_world().unwrap_or_else(|e| panic!("{e}"));
+        let world = crate::app::scene_world()?;
         let w = world.world_ref();
         harness_native_ui_layout::install(w);
         harness_native_ui_input::install(w);
@@ -1448,29 +1433,22 @@ mod tests {
             world.get::<&mut Clock>(|c| c.time += 1.0 / 60.0);
             world.progress_time(1.0 / 60.0);
         }
-        let body = row.part("body").expect("body");
-        let el = |i: usize| body.part(&format!("g{i}")).unwrap_or_else(|| panic!("element {i}"));
-        fn part<'w>(v: View<'w>, path: &str) -> View<'w> {
-            path.split('.').try_fold(v, |v, p| v.part(p)).unwrap_or_else(|| panic!("no part {path}"))
-        }
-        let laid = |v: View<'_>, what: &str| {
-            let l = v.entity().try_cloned::<&Laid>().unwrap_or_else(|| panic!("{what} is not laid out"));
-            assert!(l.w > 0.0 && l.h > 0.0, "{what} has no room: {l:?}");
-            l
-        };
-        let stack = laid(el(0), "the stack");
-        let fx = laid(part(el(0), "g0.g0"), "the shader");
+        let body = row.part("body").ok_or("body")?;
+        let el = elements(body);
+        let stack = laid(el(0)?, "the stack")?;
+        let fx = laid(part(el(0)?, "g0.g0")?, "the shader")?;
         assert!((fx.w - 280.0).abs() < 0.5 && (fx.h - 30.0).abs() < 0.5, "a 280 by 30 shader: {fx:?}");
         assert!((stack.w - 280.0).abs() < 0.5 && (stack.h - 30.0).abs() < 0.5, "a stack of layers is its largest layer's size: {stack:?}");
-        let words = part(el(0), "g1.g0");
-        let t = laid(words, "the layer's text");
+        let words = part(el(0)?, "g1.g0")?;
+        let t = laid(words, "the layer's text")?;
         let unwrapped = words.entity().try_cloned::<&Intrinsic>().map_or(0.0, |i| i.w);
         let line = words.entity().try_cloned::<&TextStyle>().map_or(0.0, |s| s.line);
         assert!(unwrapped > 0.0 && unwrapped < 280.0, "the words are measured, narrower than the shader: {unwrapped}");
         assert!(t.w + 0.5 >= unwrapped && t.h < line * 1.5, "the text is on one line: {t:?}, {unwrapped} wide unwrapped, lines {line} tall");
         assert!((t.x - stack.x).abs() < 0.5 && t.y >= stack.y - 0.5 && t.y + t.h <= stack.y + stack.h + line, "the text at the stack's left: {t:?} in {stack:?}");
-        let after = laid(el(1), "the text after the stack");
+        let after = laid(el(1)?, "the text after the stack")?;
         assert!(after.y >= stack.y + stack.h - 0.5, "what follows the stack starts below it: {after:?} after {stack:?}");
+        Ok(())
     }
 }
 
@@ -1617,7 +1595,7 @@ mod question_text_tests {
     use super::*;
 
     #[test]
-    fn question_copy_and_selection_follow_the_drawn_state() {
+    fn question_copy_and_selection_follow_the_drawn_state() -> Result<(), blaze_data::pointer::PointerError> {
         let a = super::wire::test_al();
         let mut ui = blaze_data::value!(in a; {"type":"Question", "props": {
             "text":"Where should this run?", "detail":"Choose a target.",
@@ -1629,8 +1607,9 @@ mod question_text_tests {
         assert_eq!(plain(&ui, fx), "Where should this run?\nChoose a target.\nStaging\nNo customer traffic\nRecommended\nProduction\nServes customers\nMy target");
         let words = texts(&ui, fx);
         assert!(words.iter().any(|t| t.path == "body/g0/options/o0/detail" && t.src == "No customer traffic"));
-        blaze_data::pointer::set(&mut ui, "/props/answer", blaze_data::value!(in a; "Production"), a).unwrap();
+        blaze_data::pointer::set(&mut ui, "/props/answer", blaze_data::value!(in a; "Production"), a)?;
         assert_eq!(plain(&ui, fx), "Where should this run?\nProduction");
         assert_eq!(texts(&ui, fx).into_iter().map(|t| t.path).collect::<Vec<_>>(), ["body/g0/receipt/question", "body/g0/receipt/answer"]);
+        Ok(())
     }
 }

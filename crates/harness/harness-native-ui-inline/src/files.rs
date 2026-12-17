@@ -51,10 +51,12 @@ pub const KINDS: [(&str, &str); 40] = [
 /// The kinds' names, in [`KINDS`]'s order (an error lists them).
 pub const KIND_NAMES: [&str; KINDS.len()] = {
     let mut names = [""; KINDS.len()];
-    let mut i = 0;
-    while i < KINDS.len() {
-        names[i] = KINDS[i].0;
-        i += 1;
+    let mut kinds: &[(&str, &str)] = &KINDS;
+    let mut slots: &mut [&str] = &mut names;
+    while let (Some((kind, rest)), Some((slot, tail))) = (kinds.split_first(), slots.split_first_mut()) {
+        *slot = kind.0;
+        kinds = rest;
+        slots = tail;
     }
     names
 };

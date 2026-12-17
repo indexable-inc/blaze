@@ -222,7 +222,7 @@ pub fn children_in<'a>(e: EntityView<'a>) -> CapVec<EntityView<'a>> using alloc:
     });
     if !e.has(flecs::OrderedChildren::ID) {
         // Entity ids are unique, so the unstable sort gives the stable one's order.
-        kids.sort_unstable_by_key(|c| *c.id());
+        kids.sort_unstable_by_key(|c| c.id().0);
     }
     LinearGuard::dismiss(kids)
 }
@@ -238,7 +238,7 @@ pub fn children<'a>(e: EntityView<'a>) -> Vec<EntityView<'a>> {
         }
     });
     if !e.has(flecs::OrderedChildren::ID) {
-        kids.sort_unstable_by_key(|c| *c.id());
+        kids.sort_unstable_by_key(|c| c.id().0);
     }
     kids
 }

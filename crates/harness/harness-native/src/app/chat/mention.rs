@@ -631,10 +631,10 @@ impl App {
 mod tests {
     use super::*;
 
-    fn draft(s: &str) -> Draft {
-        let caret = s.find('|').expect("a caret");
+    fn draft(s: &str) -> Result<Draft, String> {
+        let caret = s.find('|').ok_or("missing test caret")?;
         let text = s.replace('|', "");
-        Draft { text, caret, anchor: caret, ..Draft::default() }
+        Ok(Draft { text, caret, anchor: caret, ..Draft::default() })
     }
 
     fn places(paths: &[&str]) -> Vec<Place> {
@@ -642,16 +642,17 @@ mod tests {
     }
 
     #[test]
-    fn an_at_word_at_the_caret_is_a_mention() {
-        assert_eq!(token(&draft("@|")), Some((0, "")));
-        assert_eq!(token(&draft("look at @src/ma|")), Some((8, "src/ma")));
-        assert_eq!(token(&draft("look at @src|  next")), Some((8, "src")));
-        assert_eq!(token(&draft("mail me@ix.dev|")), None, "an @ inside a word is not one");
-        assert_eq!(token(&draft("@sr|c")), None, "the caret must end the word");
-        assert_eq!(token(&draft("@src |")), None, "a blank ends it");
-        let mut d = draft("@src|");
+    fn an_at_word_at_the_caret_is_a_mention() -> Result<(), String> {
+        assert_eq!(token(&draft("@|")?), Some((0, "")));
+        assert_eq!(token(&draft("look at @src/ma|")?), Some((8, "src/ma")));
+        assert_eq!(token(&draft("look at @src|  next")?), Some((8, "src")));
+        assert_eq!(token(&draft("mail me@ix.dev|")?), None, "an @ inside a word is not one");
+        assert_eq!(token(&draft("@sr|c")?), None, "the caret must end the word");
+        assert_eq!(token(&draft("@src |")?), None, "a blank ends it");
+        let mut d = draft("@src|")?;
         d.anchor = 0;
         assert_eq!(token(&d), None, "not with a selection");
+        Ok(())
     }
 
     #[test]

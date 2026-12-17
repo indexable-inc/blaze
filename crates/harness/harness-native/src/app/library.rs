@@ -440,7 +440,7 @@ impl App {
                 return;
             }
             let cwd = e.try_cloned::<&model::Cwd>().map(|c| c.s.as_str().to_owned()).unwrap_or_default();
-            local.push((model::when(e), priority, (key, PalGlyph::Kind(model::kind_name(e).to_owned()), name, format!("{} · {} · {id}", capitalised(model::kind_name(e)), folder_of(self.config.home(), &cwd)), Do::Select(*e.id()))));
+            local.push((model::when(e), priority, (key, PalGlyph::Kind(model::kind_name(e).to_owned()), name, format!("{} · {} · {id}", capitalised(model::kind_name(e)), folder_of(self.config.home(), &cwd)), Do::Select(e.id().0))));
         });
         local.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.0.cmp(&b.2.0)));
         for (updated, priority, row) in local {
@@ -454,7 +454,7 @@ impl App {
         let mut found = None;
         self.world.new_query::<&model::Object>().each_entity(|e, o| {
             if o.id == sid {
-                found = Some(*e.id());
+                found = Some(e.id().0);
             }
         });
         found

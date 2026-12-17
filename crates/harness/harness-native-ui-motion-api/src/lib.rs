@@ -4,9 +4,6 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 use harness_native_flecs::prelude::*;
 use harness_native_ui_layout_api::{Padding, Size, count_f32, floor_usize};
 use harness_native_ui_look_api::Fill;

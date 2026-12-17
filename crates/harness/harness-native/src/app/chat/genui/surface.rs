@@ -786,7 +786,7 @@ impl App {
         let hovered: Vec<u64> = w
             .entity_named(APP)
             .target(Hovered::id(), 0)
-            .map(|t| core::iter::successors(Some(t), |n| n.parent()).take(3).map(|n| *n.id()).collect())
+            .map(|t| core::iter::successors(Some(t), |n| n.parent()).take(3).map(|n| n.id().0).collect())
             .unwrap_or_default();
         let live = self.genui.get_mut();
         let Some(media) = live.surf.media.clone() else { return };

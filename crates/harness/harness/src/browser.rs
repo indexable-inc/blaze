@@ -114,7 +114,7 @@ fn host_path(path: &Path) -> &HostPath {
 
 /// The browser's state directory for the daemon at `home` (harness_proto::browser::dir), its bytes in `a`.
 fn browser_dir(home: &Path, a: H) -> PathBuf {
-    PathBuf::from(OsStr::from_bytes(&harness_proto::browser::dir(host_path(home), a)))
+    PathBuf::from(OsStr::from_bytes(harness_proto::browser::dir(host_path(home), a).as_slice()))
 }
 
 /// Where the host of this daemon listens, in `a`. A `HARNESS_HOME` that is not UTF-8 cannot be said in a reply (its text
@@ -122,7 +122,7 @@ fn browser_dir(home: &Path, a: H) -> PathBuf {
 fn reply(pid: u32, a: H) -> Result<Reply> {
     let home = paths::home();
     let dir = harness_proto::browser::dir(host_path(&home), a);
-    let dir = core::str::from_utf8(&dir).map_err(|e| {
+    let dir = core::str::from_utf8(dir.as_slice()).map_err(|e| {
         Error::msg(format!("harness browser: the state directory under HARNESS_HOME {} is not UTF-8 ({e}), so a reply cannot name its socket", home.display()))
     })?;
     let mut sock = Str::try_with_capacity_in(dir.len() + 1 + harness_proto::browser::SOCK.len(), a)?;

@@ -303,15 +303,16 @@ mod tests {
 
     /// harness's own skills (mcp/skills) all load, so a launch never stops on one, and each gives the index one line.
     #[test]
-    fn harness_skills_load() {
+    fn harness_skills_load() -> err::Result<()> {
         let dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../mcp/skills"));
-        let skills = Skills::from_dirs(&[(Source::Harness, dir)], h()).unwrap();
+        let skills = Skills::from_dirs(&[(Source::Harness, dir)], h())?;
         let names: Vec<&str> = skills.list().iter().map(|s| s.name.as_str()).collect();
         for want in ["github", "gmail", "ui"] {
             assert!(names.contains(&want), "{want} missing from {names:?}");
         }
         let index = skills.index();
         assert_eq!(index.lines().count(), 1 + skills.list().len(), "one line per skill:\n{index}");
+        Ok(())
     }
 
     /// The front matter rules, each refusal naming the rule.
@@ -322,12 +323,12 @@ mod tests {
             fm("---\nname: a\ndescription: \"Say \\\"hi\\\"\"\nlicense: MIT\nmetadata:\n  k: v\n---\nbody"),
             Ok(FrontMatter { name: "a".into(), description: "Say \"hi\"".into() })
         );
-        assert_eq!(fm("---\nname: 'it''s'\ndescription: x\n---\n").unwrap().name, "it's");
-        assert!(fm("# no front matter").unwrap_err().contains("no front matter"));
-        assert!(fm("---\nname: a\ndescription: x\n").unwrap_err().contains("closing"));
-        assert!(fm("---\nname: a\n---\n").unwrap_err().contains("description"));
-        assert!(fm("---\nname: a\ndescription: >\n  folded\n---\n").unwrap_err().contains("one-line"));
-        assert!(fm("---\nname: a\ndescription: one\n  two\n---\n").unwrap_err().contains("one line"));
-        assert!(fm("---\nname: a\nname: b\ndescription: x\n---\n").unwrap_err().contains("twice"));
+        assert_eq!(fm("---\nname: 'it''s'\ndescription: x\n---\n").map(|f| f.name), Ok("it's".to_owned()));
+        assert!(fm("# no front matter").is_err_and(|e| e.contains("no front matter")));
+        assert!(fm("---\nname: a\ndescription: x\n").is_err_and(|e| e.contains("closing")));
+        assert!(fm("---\nname: a\n---\n").is_err_and(|e| e.contains("description")));
+        assert!(fm("---\nname: a\ndescription: >\n  folded\n---\n").is_err_and(|e| e.contains("one-line")));
+        assert!(fm("---\nname: a\ndescription: one\n  two\n---\n").is_err_and(|e| e.contains("one line")));
+        assert!(fm("---\nname: a\nname: b\ndescription: x\n---\n").is_err_and(|e| e.contains("twice")));
     }
 }

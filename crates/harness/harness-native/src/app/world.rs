@@ -146,8 +146,8 @@ pub(super) fn call(world: &World, scripts: &mut u32, call: Call, alloc: blaze_ow
 mod tests {
     use super::*;
 
-    fn json(text: &str) -> Value {
-        blaze_json::read_in(text.as_bytes(), FLECS_JSON, blaze_own::testing::heap().shared()).unwrap()
+    fn json(text: &str) -> Result<Value, String> {
+        blaze_json::read_in(text.as_bytes(), FLECS_JSON, blaze_own::testing::heap().shared()).map_err(|e| e.to_string())
     }
 
     /// `v` at the keys `path`, if every one is there.
@@ -163,24 +163,22 @@ mod tests {
     /// the named members changed and reaches what the scene made from it; a component set on an entity is that
     /// entity's value; a query finds it; what cannot be done is refused naming it.
     #[test]
-    fn world_calls_read_and_edit_the_live_world() {
-        let world = scene_world().unwrap_or_else(|e| panic!("{e}"));
+    fn world_calls_read_and_edit_the_live_world() -> Result<(), String> {
+        let world = scene_world()?;
         let mut n = 0;
         let heap = blaze_own::testing::heap();
         let mut ask = |c: Call| call(&world, &mut n, c, heap.alloc(), heap.shared());
-        let was = ask(Call::Token { name: "tone_accent".into(), value: None, save: false }).unwrap();
-        let now = ask(Call::Token { name: "tone_accent".into(), value: Some(json(r#"{"dark": {"r": 1.0, "g": 0.25, "b": 0.5}}"#)), save: false })
-            .unwrap();
+        let was = ask(Call::Token { name: "tone_accent".into(), value: None, save: false })?;
+        let now = ask(Call::Token { name: "tone_accent".into(), value: Some(json(r#"{"dark": {"r": 1.0, "g": 0.25, "b": 0.5}}"#)?), save: false })?;
         assert_eq!((num(&now, &["dark", "r"]), num(&now, &["dark", "g"])), (Some(1.0), Some(0.25)));
         assert_eq!(at(&now, &["light"]), at(&was, &["light"]), "the members not named changed");
         // The theme's role made from the token follows it.
-        let role = ask(Call::Get { path: "hn.Theme.accent".into() }).unwrap();
+        let role = ask(Call::Get { path: "hn.Theme.accent".into() })?;
         assert_eq!(num(&role, &["components", "Fill", "dark", "g"]), Some(0.25), "{role:?}");
         // A component set on an entity, then found by a query.
-        let set = ask(Call::Set { path: "hn.Theme.card".into(), component: "Fill".into(), value: json(r#"{"dark": {"r": 0.5}}"#), save: false })
-            .unwrap();
+        let set = ask(Call::Set { path: "hn.Theme.card".into(), component: "Fill".into(), value: json(r#"{"dark": {"r": 0.5}}"#)?, save: false })?;
         assert_eq!(num(&set, &["dark", "r"]), Some(0.5));
-        let rows = ask(Call::Query { expr: "Fill, (ChildOf, hn.Theme), Prefab".into() }).unwrap();
+        let rows = ask(Call::Query { expr: "Fill, (ChildOf, hn.Theme), Prefab".into() })?;
         assert!(
             at(&rows, &["results"])
                 .and_then(Value::as_list)
@@ -191,10 +189,11 @@ mod tests {
         assert!(ask(Call::Script { code: "world_test_made { }".into(), save: false }).is_err());
         for bad in [
             Call::Get { path: "no.such.entity".into() },
-            Call::Set { path: "hn.Theme.card".into(), component: "NoSuch".into(), value: json("{}"), save: false },
-            Call::Token { name: "no_such_token".into(), value: Some(json("1")), save: false },
+            Call::Set { path: "hn.Theme.card".into(), component: "NoSuch".into(), value: json("{}")?, save: false },
+            Call::Token { name: "no_such_token".into(), value: Some(json("1")?), save: false },
         ] {
             assert!(ask(bad.clone()).is_err(), "{bad:?} was not refused");
         }
+        Ok(())
     }
 }

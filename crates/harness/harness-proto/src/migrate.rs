@@ -122,7 +122,7 @@ pub fn convert<A: Allocator + Copy>(ndjson: &[u8], alloc: A) -> Result<crate::fr
         };
         ts = ev.ts;
         let frame = ev.frame(alloc).map_err(LogError::Frame)?;
-        out.try_extend_from_slice(&frame).map_err(LogError::Allocation)?;
+        out.try_extend_from_slice(frame.as_slice()).map_err(LogError::Allocation)?;
     }
     Ok(out)
 }
@@ -180,57 +180,70 @@ mod tests {
         }
 
         fn chat(&self) -> Option<&[u8]> {
-            self.names.get("chat").map(|&i| &self.files[i].data[..])
+            self.names.get("chat").and_then(|&i| self.files.get(i)).map(|f| f.data.as_slice())
         }
 
-        fn step(&mut self, s: &Step<TestHeap>) {
+        fn step(&mut self, s: &Step<TestHeap>) -> Result<(), Why> {
             match s {
                 Step::WriteTmp(b) => {
-                    self.files.push(File { data: OwnedVec::from_slice_in(b, H), synced: OwnedVec::new_in(H) });
+                    self.files.push(File { data: OwnedVec::from_slice_in(b.as_slice(), H), synced: OwnedVec::new_in(H) });
                     self.names.insert(TMP, self.files.len() - 1);
                 }
                 Step::SyncTmp => {
-                    let f = &mut self.files[self.names[TMP]];
+                    let i = self.names.get(TMP).ok_or_else(|| why("sync without a tmp"))?;
+                    let f = self.files.get_mut(*i).ok_or_else(|| why("missing tmp file"))?;
                     f.synced = f.data.clone();
                 }
                 Step::Rename => {
-                    let i = self.names.remove(TMP).expect("rename of a tmp that is there");
+                    let i = self.names.remove(TMP).ok_or_else(|| why("rename without a tmp"))?;
                     self.names.insert("chat", i);
                 }
                 Step::SyncDir => self.synced_names = self.names.clone(),
                 Step::Mark => self.marked = true,
             }
+            Ok(())
         }
 
         /// Every state a power loss now can leave: the directory as synced or as it is (a rename may reach the disk
         /// before its fsync, and before the data it names), and each named file's unsynced bytes lost, torn or kept.
-        fn crashes(&self) -> OwnedVec<Disk, TestHeap> {
+        fn crashes(&self) -> Result<OwnedVec<Disk, TestHeap>, Why> {
             let mut out = OwnedVec::new_in(H);
             for names in [&self.synced_names, &self.names] {
                 // Synced files already have their only possible contents in the clone.
                 let mut choices = OwnedVec::new_in(H);
                 for &i in names.values() {
-                    let f = &self.files[i];
-                    if f.data[..] != f.synced[..] {
-                        let torn = &f.data[..f.data.len() / 2];
-                        choices.push((i, [&f.synced[..], torn, &f.data[..]], 0usize));
+                    let f = self.files.get(i).ok_or_else(|| why("directory points outside disk"))?;
+                    if f.data != f.synced {
+                        let (torn, _) = f.data.as_slice().split_at(f.data.len() / 2);
+                        choices.push((i, [f.synced.as_slice(), torn, f.data.as_slice()], 0usize));
                     }
                 }
                 loop {
                     let mut d = self.clone();
                     for &(i, outcomes, pick) in choices.iter() {
-                        let kept = OwnedVec::from_slice_in(outcomes[pick], H);
-                        d.files[i] = File { data: kept.clone(), synced: kept };
+                        let bytes = outcomes.get(pick).ok_or_else(|| why("invalid crash choice"))?;
+                        let kept = OwnedVec::from_slice_in(*bytes, H);
+                        let file = d.files.get_mut(i).ok_or_else(|| why("missing cloned file"))?;
+                        *file = File { data: kept.clone(), synced: kept };
                     }
                     d.names = names.clone();
                     d.synced_names = names.clone();
                     out.push(d);
-                    let Some(k) = choices.iter().position(|(_, outcomes, pick)| *pick + 1 < outcomes.len()) else { break };
-                    choices[k].2 += 1;
-                    choices[..k].iter_mut().for_each(|choice| choice.2 = 0);
+                    let advanced = choices.iter_mut().any(|(_, outcomes, pick)| {
+                        if *pick + 1 < outcomes.len() {
+                            *pick += 1;
+                            true
+                        } else {
+                            *pick = 0;
+                            false
+                        }
+                    });
+                    if !advanced {
+                        break;
+                    }
                 }
             }
-            out
+            Ok(out)
         }
     }
 
@@ -260,19 +273,19 @@ mod tests {
     }
 
     /// The oracle: what the old log's events are, each once and in order, and its one torn line reported.
-    fn expected() -> OwnedVec<Event<TestHeap>, TestHeap> {
+    fn expected() -> Result<OwnedVec<Event<TestHeap>, TestHeap>, Why> {
         let log = old_log();
         let mut evs = OwnedVec::new_in(H);
-        let mut lines = log.split(|&b| b == b'\n');
-        let last = lines.next_back().unwrap();
+        let mut lines = log.as_slice().split(|&b| b == b'\n');
+        let last = lines.next_back().ok_or_else(|| why("missing torn line"))?;
         for line in lines {
-            let value = blaze_json::read_in(line, blaze_json::Limits::SHIPPED, H).unwrap();
-            evs.push(Event::from_json(&value, H).unwrap());
+            let value = blaze_json::read_in(line, blaze_json::Limits::SHIPPED, H).map_err(|e| text_in(H, |o| o.put_display(&e)))?;
+            evs.push(Event::from_json(&value, H).ok_or_else(|| why("not an event"))?);
         }
         assert_eq!(evs.len(), 10);
-        let error = blaze_json::read_in(last, blaze_json::Limits::SHIPPED, H).unwrap_err();
+        let error = blaze_json::read_in(last, blaze_json::Limits::SHIPPED, H).err().ok_or_else(|| why("expected invalid JSON"))?;
         evs.push(Event { ts: 10, body: Body::Error { text: dropped(11, last.len(), Some(error), H) } });
-        evs
+        Ok(evs)
     }
 
     /// Why the oracle fails, in words.
@@ -315,12 +328,12 @@ mod tests {
         let mut d = d.clone();
         for (i, s) in steps.iter().enumerate() {
             if crash == Some(i) {
-                return Ok(d.crashes());
+                return d.crashes();
             }
-            d.step(s);
+            d.step(s)?;
         }
         if crash == Some(steps.len()) {
-            return Ok(d.crashes());
+            return d.crashes();
         }
         let mut done = OwnedVec::new_in(H);
         done.push(d);
@@ -329,10 +342,9 @@ mod tests {
 
     /// Every crash point of a migration, every state each leaves, then recovery (crashing again at each of its points,
     /// then recovering for good): the first violation of the oracle, if any.
-    fn search(plant: Plant) -> Option<Why> {
+    fn search(plant: Plant, want: &[Event<TestHeap>]) -> Option<Why> {
         let old = old_log();
-        let want = expected();
-        let start = Disk::new(&old);
+        let start = Disk::new(old.as_slice());
         let at = |crash: usize, crash2: Option<usize>, e: &str| {
             text_in(H, |o| {
                 o.str("crash after ").int(crash).str(" steps");
@@ -348,7 +360,7 @@ mod tests {
                 Err(e) => return Some(at(crash, None, &e)),
             };
             for c1 in first.iter() {
-                if let Err(e) = intact(c1, &old, &want) {
+                if let Err(e) = intact(c1, old.as_slice(), want) {
                     return Some(at(crash, None, &e));
                 }
                 for crash2 in 0..=5 {
@@ -357,16 +369,19 @@ mod tests {
                         Err(e) => return Some(at(crash, Some(crash2), &e)),
                     };
                     for c2 in second.iter() {
-                        if let Err(e) = intact(c2, &old, &want) {
+                        if let Err(e) = intact(c2, old.as_slice(), want) {
                             return Some(at(crash, Some(crash2), &e));
                         }
                         let done = match run(c2, plant, None) {
-                            Ok(v) => v.into_iter().next().expect("one completed disk"),
+                            Ok(v) => match v.into_iter().next() {
+                                Some(disk) => disk,
+                                None => return Some(at(crash, Some(crash2), "missing completed disk")),
+                            },
                             Err(e) => return Some(at(crash, Some(crash2), &e)),
                         };
                         let whole = match done.chat() {
                             None => Err(why("no chat log")),
-                            Some(b) => holds(b, &want),
+                            Some(b) => holds(b, want),
                         };
                         if let Err(e) = whole {
                             return Some(at(crash, Some(crash2), &e));
@@ -388,24 +403,29 @@ mod tests {
     /// The migration's invariant holds at every crash point and after every recovery: the log is the old one or the new
     /// one, whole; and once recovered it holds every event of the old log exactly once, in order, and is marked.
     #[test]
-    fn a_crash_anywhere_loses_and_doubles_nothing() {
-        if let Some(e) = search(Plant::None) {
-            panic!("{}", e.as_str());
+    fn a_crash_anywhere_loses_and_doubles_nothing() -> Result<(), Why> {
+        if let Some(e) = search(Plant::None, expected()?.as_slice()) {
+            return Err(e);
         }
         // A log converted before (a crash between the rename and the mark) is marked, not converted again.
-        let mut d = Disk::new(&convert(&old_log(), H).unwrap());
-        assert!(only_mark(&plan(false, d.chat(), H).unwrap()));
-        d.step(&Step::Mark);
-        assert!(plan(d.marked, d.chat(), H).unwrap().is_empty());
-        assert!(only_mark(&plan(false, None, H).unwrap()));
+        let describe = |error: LogError| text_in(H, |o| o.show(&error));
+        let converted = convert(old_log().as_slice(), H).map_err(describe)?;
+        let mut d = Disk::new(converted.as_slice());
+        assert!(only_mark(plan(false, d.chat(), H).map_err(describe)?.as_slice()));
+        d.step(&Step::Mark)?;
+        assert!(plan(d.marked, d.chat(), H).map_err(describe)?.is_empty());
+        assert!(only_mark(plan(false, None, H).map_err(describe)?.as_slice()));
         assert!(plan(false, Some(b"\x00garbage"), H).is_err());
+        Ok(())
     }
 
     /// The controls: with each safeguard removed, the search finds a crash that breaks the invariant.
     #[test]
-    fn each_planted_bug_is_caught() {
+    fn each_planted_bug_is_caught() -> Result<(), Why> {
+        let want = expected()?;
         for (plant, name) in [(Plant::NoSync, "NoSync"), (Plant::MarkFirst, "MarkFirst"), (Plant::TrustMark, "TrustMark")] {
-            assert!(search(plant).is_some(), "{name} went uncaught");
+            assert!(search(plant, want.as_slice()).is_some(), "{name} went uncaught");
         }
+        Ok(())
     }
 }

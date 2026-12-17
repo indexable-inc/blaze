@@ -98,10 +98,12 @@ impl World {
         Ok(w)
     }
 
-    fn to_conn(&mut self, conn: usize, msg: Text) {
+    fn to_conn(&mut self, conn: usize, msg: Text) -> Result<(), &'static str> {
         if self.host_conns.contains(&conn) {
-            with alloc = heap().alloc() { self.conns[conn].inbox.push_back(msg); }
+            let c = self.conns.get_mut(conn).ok_or("unknown connection")?;
+            with alloc = heap().alloc() { c.inbox.push_back(msg); }
         }
+        Ok(())
     }
 
     /// host.rs's `open`: the view's own Target.getTargetInfo goes first.
@@ -127,7 +129,7 @@ impl World {
         let view = self.views[slot].0;
         for a in self.ids.forget_view(view).iter() {
             if let Asker::Conn { conn, id } = *a {
-                self.to_conn(usize::try_from(conn).map_err(|error| format!("connection {conn}: {error}"))?, cdp_error(&id.value()));
+                self.to_conn(usize::try_from(conn).map_err(|error| format!("connection {conn}: {error}"))?, cdp_error(&id.value()))?;
             }
         }
         self.open(slot)
@@ -168,13 +170,13 @@ impl World {
                 self.host_conns.remove(&conn);
                 self.ids.forget_conn(u64::try_from(conn).map_err(|error| format!("connection {conn}: {error}"))?);
                 // Its writer queue goes with it.
-                self.conns[conn].inbox.clear();
+                self.conns.get_mut(conn).ok_or("unknown dropped connection")?.inbox.clear();
                 Ok(())
             }
             Some(Cmd::Kernel { conn, view, text }) => {
                 let Some(slot) = self.views.iter().position(|v| v.0 == view) else {
                     let id = id_of(&text)?;
-                    self.to_conn(conn, cdp_error(&id));
+                    self.to_conn(conn, cdp_error(&id))?;
                     return Ok(());
                 };
                 match self.ids.outgoing(view, u64::try_from(conn).map_err(|error| format!("connection {conn}: {error}"))?, &text) {
@@ -188,7 +190,7 @@ impl World {
                     }
                     Err(_) => {
                         let id = id_of(&text)?;
-                        self.to_conn(conn, cdp_error(&id));
+                        self.to_conn(conn, cdp_error(&id))?;
                     }
                 }
                 Ok(())
@@ -202,14 +204,14 @@ impl World {
         if reqs.is_empty() {
             return Ok(());
         }
-        let (id, token) = reqs.remove_shift(pick % reqs.len()).expect("chosen request exists");
+        let (id, token) = reqs.remove_shift(pick % reqs.len()).ok_or("chosen request is missing")?;
         let view = *view;
         let text = match token {
             Some(t) => blaze_text::text_in(TestHeap, |out| out.str("{\"id\":").int(id).str(",\"result\":{\"t\":").int(t).str("}}")),
             None => blaze_text::text_in(TestHeap, |out| out.str("{\"id\":").int(id).str(",\"result\":{\"targetInfo\":{\"targetId\":\"T\"}}}")),
         };
         match self.ids.incoming(view, text.as_bytes()).map_err(|e| Shown(e).to_string())? {
-            Incoming::Answer { asker: Asker::Conn { conn, .. }, message, .. } => self.to_conn(usize::try_from(conn).map_err(|error| format!("connection {conn}: {error}"))?, message),
+            Incoming::Answer { asker: Asker::Conn { conn, .. }, message, .. } => self.to_conn(usize::try_from(conn).map_err(|error| format!("connection {conn}: {error}"))?, message)?,
             Incoming::Answer { asker: Asker::Host(_), message, .. } => {
                 if token.is_some() {
                     return Err(format!("view {view}'s answer to a connection's request {id} was taken as the host's own: {message}"));
@@ -263,10 +265,11 @@ impl World {
             }
         }
         for conn in 0..self.conns.len() {
-            while !self.conns[conn].inbox.is_empty() {
+            while !self.conns.get(conn).ok_or("missing connection")?.inbox.is_empty() {
                 self.read(conn)?;
             }
-            if let Some((id, _)) = self.conns[conn].asked.iter().next().filter(|_| self.conns[conn].live) {
+            let c = self.conns.get(conn).ok_or("missing connection")?;
+            if let Some((id, _)) = c.asked.iter().next().filter(|_| c.live) {
                 return Err(format!("live connection {conn}'s request {id} was never answered"));
             }
         }
@@ -302,9 +305,7 @@ fn plan(tape: &Tape) -> std::vec::Vec<(u8, u8, u8)> {
 fn every_cdp_answer_reaches_only_its_asker_once_and_every_live_request_is_answered() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let ops = tape.vec(0..=150, "ops", |tape| (tape.int::<u8>("op"), tape.int::<u8>("conn"), tape.int::<u8>("view")));
-        if let Err(e) = run(&ops, false) {
-            panic!("{e}");
-        }
+        run(&ops, false)
     });
 }
 

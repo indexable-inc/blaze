@@ -50,7 +50,7 @@ impl Show for Warning<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         // A fn, not a closure: a closure's inferred return cannot borrow from its argument.
         fn path<'p>(p: &'p PathBytes<'_>) -> &'p HostPath {
-            HostPath::from_bytes(p)
+            HostPath::from_bytes(p.as_slice())
         }
         match self {
             Warning::MissingInclude { from, path: p } => {
@@ -195,7 +195,7 @@ impl<'s, 'a> Load<'s, 'a> {
         if self.asked.is_none() {
             self.advance()?;
         }
-        Ok(self.asked.as_ref().map(|w| Need::Read(HostPath::from_bytes(&w.path))))
+        Ok(self.asked.as_ref().map(|w| Need::Read(HostPath::from_bytes(w.path.as_slice()))))
     }
 
     /// The answer to the last [`Need::Read`].
@@ -210,7 +210,7 @@ impl<'s, 'a> Load<'s, 'a> {
         let text = match bytes.map(core::str::from_utf8) {
             Some(Ok(text)) => Some(text),
             Some(Err(_)) => {
-                let path = PathBytes::try_from_bytes(&wanted.path, alloc)?;
+                let path = PathBytes::try_from_bytes(wanted.path.as_slice(), alloc)?;
                 self.warn(Warning::NotText { path })?;
                 None
             }
@@ -218,7 +218,7 @@ impl<'s, 'a> Load<'s, 'a> {
         };
         let Some(text) = text else {
             if wanted.why == (Why::Include { optional: false }) {
-                let path = PathBytes::try_from_bytes(&wanted.path, alloc)?;
+                let path = PathBytes::try_from_bytes(wanted.path.as_slice(), alloc)?;
                 self.warn(Warning::MissingInclude { from: wanted.from, path })?;
             }
             return self.watch(wanted.path);
@@ -241,9 +241,9 @@ impl<'s, 'a> Load<'s, 'a> {
             if k == "config-file" {
                 self.includes_left = self.includes_left.checked_sub(1).ok_or(LoadError::TooManyIncludes)?;
                 let (optional, p) = v.strip_prefix('?').map_or((false, v), |p| (true, p));
-                let parent = HostPath::from_bytes(&wanted.path).parent();
-                let path = expand(p, parent, &self.src.home, alloc)?;
-                let from = PathBytes::try_from_bytes(&wanted.path, alloc)?;
+                let parent = HostPath::from_bytes(wanted.path.as_slice()).parent();
+                let path = expand(p, parent, self.src.home.as_slice(), alloc)?;
+                let from = PathBytes::try_from_bytes(wanted.path.as_slice(), alloc)?;
                 includes.try_push(Wanted { path, depth: wanted.depth + 1, why: Why::Include { optional }, from })?;
             } else {
                 self.line(k, v)?;
@@ -301,8 +301,8 @@ impl<'s, 'a> Load<'s, 'a> {
             match self.state {
                 State::Layers { layer, next } => {
                     let files = if layer == 0 { &self.src.configs } else { &self.src.overrides };
-                    if let Some(path) = files.get(next) {
-                        let path = PathBytes::try_from_bytes(path, alloc)?;
+                    if let Some(path) = files.as_slice().get(next) {
+                        let path = PathBytes::try_from_bytes(path.as_slice(), alloc)?;
                         self.asked = Some(Wanted { path, depth: 0, why: Why::Layer, from: OwnedVec::new(alloc) });
                         self.state = State::Layers { layer, next: next + 1 };
                         return Ok(());
@@ -337,10 +337,10 @@ impl<'s, 'a> Load<'s, 'a> {
                         continue;
                     };
                     let path = if name.as_str().starts_with('/') || name.as_str().starts_with("~/") {
-                        if place == 0 { Some(expand(name.as_str(), None, &self.src.home, alloc)?) } else { None }
+                        if place == 0 { Some(expand(name.as_str(), None, self.src.home.as_slice(), alloc)?) } else { None }
                     } else {
-                        match self.src.theme_dirs.get(place) {
-                            Some(dir) => Some(join_in(dir, name.as_str().as_bytes(), alloc)?),
+                        match self.src.theme_dirs.as_slice().get(place) {
+                            Some(dir) => Some(join_in(dir.as_slice(), name.as_str().as_bytes(), alloc)?),
                             None => None,
                         }
                     };

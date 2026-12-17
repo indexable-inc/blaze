@@ -148,12 +148,8 @@ impl<'a, T> Rows<'a, T> {
     fn new(alloc: Alloc<'a>) -> Self {
         Self { alloc, lists: Vec::new() }
     }
-}
 
-impl<T> core::ops::Deref for Rows<'_, T> {
-    type Target = [Vec<T>];
-
-    fn deref(&self) -> &Self::Target {
+    pub fn as_slice(&self) -> &[Vec<T>] {
         self.lists.as_slice()
     }
 }
@@ -242,7 +238,7 @@ impl<'a> Outline<'a> {
     /// no area).
     #[must_use]
     pub fn new(mut contours: Contours<'_>, alloc: Alloc<'a>) -> Option<Self> {
-        if contours.iter().map(|c| signed_area(c)).sum::<f64>() < 0.0 {
+        if contours.as_slice().iter().map(|c| signed_area(c.as_slice())).sum::<f64>() < 0.0 {
             for c in contours.lists.iter_mut() {
                 c.reverse();
                 for q in c.iter_mut() {
@@ -251,7 +247,7 @@ impl<'a> Outline<'a> {
             }
         }
         let mut curves = Scratch::new(alloc);
-        curves.extend_from_iter(contours.iter().flat_map(|c| c.iter().copied()).filter(|q| !q.is_point()));
+        curves.extend_from_iter(contours.as_slice().iter().flat_map(|c| c.iter().copied()).filter(|q| !q.is_point()));
         let bbox = curves
             .iter()
             .map(Quad::bounds)
@@ -305,7 +301,7 @@ fn assign<'s>(curves: &[Quad], axis: usize, n: usize, lo: f32, hi: f32, scratch:
 
 /// The band count (up to [`MAX_BANDS`]) that keeps the longest list short, a few more bands costing less than a curve.
 fn bands_along<'s>(curves: &[Quad], axis: usize, lo: f32, hi: f32, scratch: Alloc<'s>) -> Rows<'s, u32> {
-    let cost = |b: &Rows<'s, u32>| b.iter().map(|l| l.len()).max().unwrap_or(0) * 8 + b.len();
+    let cost = |b: &Rows<'s, u32>| b.as_slice().iter().map(|l| l.len()).max().unwrap_or(0) * 8 + b.as_slice().len();
     let mut best = assign(curves, axis, 1, lo, hi, scratch);
     for n in 2..=MAX_BANDS {
         let next = assign(curves, axis, n, lo, hi, scratch);
@@ -334,8 +330,9 @@ pub(crate) fn pack_into(
     if count > (u32::MAX - curve_base) / CURVE_SLOTS {
         return empty;
     }
-    let horizontal = bands_along(&o.curves, 1, y0, y1, scratch);
-    let vertical = bands_along(&o.curves, 0, x0, x1, scratch);
+    let horizontal = bands_along(o.curves.as_slice(), 1, y0, y1, scratch);
+    let vertical = bands_along(o.curves.as_slice(), 0, x0, x1, scratch);
+    let (horizontal, vertical) = (horizontal.as_slice(), vertical.as_slice());
     let (Ok(nh), Ok(nv)) = (u32::try_from(horizontal.len()), u32::try_from(vertical.len())) else { return empty };
     let lists = horizontal.iter().chain(vertical.iter());
     // Emit the complete header before the indices, rolling back on an unrepresentable offset.

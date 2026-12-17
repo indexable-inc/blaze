@@ -284,7 +284,7 @@ impl Session {
     /// subsequent child.wait(), so a signal holding the same lock finishes
     /// before the PID can be recycled.
     fn retire_pid(&self, pid: u32) {
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+        let mut info = core::mem::MaybeUninit::<libc::siginfo_t>::uninit();
         loop {
             // SAFETY: the sole waiter owns this child. P_PID selects its ID,
             // WNOWAIT leaves it waitable, and the aligned writable siginfo_t
@@ -466,7 +466,7 @@ impl Session {
 
     fn release_child(&self) {
         // portable-pty writes EOF on drop. Never hold a session lock across it.
-        let writer = std::mem::replace(&mut *self.writer.lock(), Box::new(NoAgent));
+        let writer = core::mem::replace(&mut *self.writer.lock(), Box::new(NoAgent));
         *self.master.lock() = None;
         drop(writer);
     }
@@ -514,7 +514,7 @@ impl Daemon {
         let ended = row.ended_ms.or(row.created_ms).unwrap_or(0);
         Session::chat(
             id, &row.kind, row.name.as_deref().map(str::to_owned), row.label.as_deref().map(str::to_owned), row.parent,
-            row.cwd.as_deref().unwrap_or("/").to_owned(), proto::owned_all(&row.argv), row.created_ms.unwrap_or(0),
+            row.cwd.as_deref().unwrap_or("/").to_owned(), proto::owned_all(row.argv.as_slice()), row.created_ms.unwrap_or(0),
             Arc::new(c), Some((status, ended)), row.exit.map(i32::try_from).transpose().context("invalid session exit code")?, heap,
         )
     }
@@ -960,7 +960,7 @@ impl Daemon {
                 if all || chats {
                     let live: std::collections::HashSet<u64> = v.iter().map(|s| s.id).collect();
                     db::sessions(a, &mut v, |s| !live.contains(&s.id) && (all || s.mode == "chat"));
-                    v.sort_by_key(|s| s.id);
+                    v.as_mut_slice().sort_by_key(|s| s.id);
                 }
                 let started = STARTED_MS.get().copied().unwrap_or(0);
                 for s in v.iter_mut() {
@@ -984,7 +984,7 @@ impl Daemon {
                 Reply::Ok
             }
             // The app's chips and hover cards (github.rs, page.rs): gh's token and curl stay in their own processes.
-            Req::GithubStatus { refs, fresh } => Reply::Github { items: crate::github::status(&refs, fresh, a)? },
+            Req::GithubStatus { refs, fresh } => Reply::Github { items: crate::github::status(refs.as_slice(), fresh, a)? },
             Req::GithubChecks { pr } => Reply::GithubChecks { checks: crate::github::checks(&pr, a) },
             Req::PagePeek { url } => Reply::Page { page: crate::page::peek(&url, a) },
             Req::Info => Reply::Daemon { pid: std::process::id(), sock: proto::text(&paths::sock().display().to_string(), a) },
@@ -999,7 +999,7 @@ impl Daemon {
             Req::Spawn { kind, args, parent, cwd, prompt, name, cols, rows, mode, model, effort } => {
                 // The spawn's launch is std (profiles.rs, the PTY, the index): its text leaves the protocol here.
                 let kind = proto::owned(&kind);
-                let mut args = proto::owned_all(&args);
+                let mut args = proto::owned_all(args.as_slice());
                 let tui = mode.as_deref() == Some("tui");
                 let (model, effort) = (model.as_ref().map(proto::owned), effort.as_ref().map(proto::owned));
                 let choice = launch_choice(&kind, &mut args, model, effort, tui)?;
@@ -1017,7 +1017,7 @@ impl Daemon {
                 if raw {
                     s.write(text.as_bytes())?;
                 } else if s.chat.is_some() {
-                    self.chat_send(&s, &text, &proto::owned_all(&images))?;
+                    self.chat_send(&s, &text, &proto::owned_all(images.as_slice()))?;
                 } else {
                     crate::inject::send(&s, &text, submit.unwrap_or(true))?;
                 }
@@ -1439,7 +1439,7 @@ async fn guarded(d: Arc<Daemon>, stream: UnixStream) {
 fn report_panic(fd: std::os::fd::OwnedFd, error: &str, a: H) {
     let mut s = std::os::unix::net::UnixStream::from(fd);
     let message = proto::encode(&Down::Error { error: proto::text(error, a) }, a);
-    let frame = match harness_proto::frame::frame(T_CBOR, &message, a) {
+    let frame = match harness_proto::frame::frame(T_CBOR, message.as_slice(), a) {
         Ok(frame) => frame,
         Err(e) => {
             eprintln!("framing a connection's panic report: {e}");
@@ -1449,7 +1449,7 @@ fn report_panic(fd: std::os::fd::OwnedFd, error: &str, a: H) {
     let sent = s
         .set_nonblocking(false)
         .and_then(|()| s.set_write_timeout(Some(core::time::Duration::from_secs(1))))
-        .and_then(|()| s.write_all(&frame))
+        .and_then(|()| s.write_all(frame.as_slice()))
         .and_then(|()| s.flush());
     if let Err(e) = sent {
         eprintln!("reporting a connection's panic to its client: {e}");
@@ -1477,7 +1477,7 @@ fn request_name(req: &Req, a: H) -> String {
 
 /// One message to a client, its bytes made in `a`.
 async fn send<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, m: &Down, a: H) -> std::io::Result<()> {
-    frame_io::write(w, T_CBOR, &proto::encode(m, a), a).await
+    frame_io::write(w, T_CBOR, proto::encode(m, a).as_slice(), a).await
 }
 
 /// The client's next message, read into `a`: None when it closed the connection.
@@ -1489,7 +1489,7 @@ async fn recv<R: tokio::io::AsyncRead + Unpin>(r: &mut R, a: H) -> Result<Option
     if t != T_CBOR {
         return Err(Error::msg(format!("a frame of type {t} where a message (type {T_CBOR}) belongs")));
     }
-    Ok(Some(proto::decode::<Up>(&payload, a)?))
+    Ok(Some(proto::decode::<Up>(payload.as_slice(), a)?))
 }
 
 /// A connection: the client's hello (its schema must be this daemon's, else an error naming both and the connection
@@ -1654,9 +1654,9 @@ async fn attach(
             match t {
                 T_DATA => {
                     let s = s.clone();
-                    blocking("keys to an attached session", move || s.write(&payload)).await?;
+                    blocking("keys to an attached session", move || s.write(payload.as_slice())).await?;
                 }
-                T_CBOR => match proto::decode::<Up>(&payload, a) {
+                T_CBOR => match proto::decode::<Up>(payload.as_slice(), a) {
                     Ok(Up::Resize { cols, rows }) => s.resize(cols, rows)?,
                     Ok(Up::Detach) => break,
                     Ok(m) => return Err(Error::msg(format!("{} on an attach stream (it takes keys, resize and detach)", proto::describe(&m, a)))),
@@ -1716,7 +1716,7 @@ async fn attach_chat(
     });
     let input = async {
         while let Some((t, payload)) = frame_io::read(&mut r, a).await? {
-            if t == T_CBOR && matches!(proto::decode::<Up>(&payload, a), Ok(Up::Detach)) {
+            if t == T_CBOR && matches!(proto::decode::<Up>(payload.as_slice(), a), Ok(Up::Detach)) {
                 break;
             }
         }
@@ -1788,7 +1788,7 @@ mod tests {
     fn reject_broadcast_and_truncated_signal_targets() {
         use SignalTarget::{Group, Process};
         for target in [Process(0), Process(u32::MAX), Group(0), Group(1), Group(1 << 31), Group(u32::MAX)] {
-            assert_eq!(target.send(0).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+            assert!(target.send(0).is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidInput));
         }
     }
 
@@ -1809,7 +1809,7 @@ mod tests {
     /// same connection (and on a new one) is answered. Remove the cause (no planted panic) and the first answer is a
     /// reply; with std's poisoning locks the second request panicked too and the connection closed.
     #[tokio::test]
-    async fn a_panicking_request_fails_only_itself() {
+    async fn a_panicking_request_fails_only_itself() -> Result<()> {
         let d = Arc::new(Daemon {
             heap: blaze_own::testing::heap(),
             sessions: Mutex::new(BTreeMap::new()),
@@ -1819,25 +1819,26 @@ mod tests {
         let a = blaze_own::testing::heap().shared();
         let list = || Up::Req(Req::List { all: false, chats: false });
         let open = |d: Arc<Daemon>| async move {
-            let (client, server) = UnixStream::pair().expect("socket pair");
+            let (client, server) = UnixStream::pair().context("socket pair")?;
             tokio::spawn(guarded(d, server));
             let mut client = client;
-            send(&mut client, &Up::Hello { schema: harness_proto::SCHEMA }, a).await.expect("hello");
-            assert!(matches!(recv(&mut client, a).await.expect("hello back"), Down::Hello { .. }));
-            client
+            send(&mut client, &Up::Hello { schema: harness_proto::SCHEMA }, a).await.context("hello")?;
+            assert!(matches!(recv(&mut client, a).await.context("hello back")?, Down::Hello { .. }));
+            Ok::<_, Error>(client)
         };
-        let mut c = open(d.clone()).await;
+        let mut c = open(d.clone()).await?;
         PANIC_NEXT.store(true, Ordering::SeqCst);
-        send(&mut c, &list(), a).await.expect("send");
-        match recv(&mut c, a).await.expect("an answer to the panicking request") {
+        send(&mut c, &list(), a).await.context("send")?;
+        match recv(&mut c, a).await.context("an answer to the panicking request")? {
             Down::Error { error } => assert!(error.contains("panicked") && error.contains("planted panic"), "{error}"),
-            m => panic!("the planted panic was not reported: {}", proto::describe(&m, a)),
+            m => return Err(Error::msg(format!("the planted panic was not reported: {}", proto::describe(&m, a)))),
         }
-        send(&mut c, &list(), a).await.expect("send");
-        assert!(matches!(recv(&mut c, a).await.expect("the next request answered"), Down::Reply(Reply::Sessions { .. })));
-        let mut c2 = open(d).await;
-        send(&mut c2, &list(), a).await.expect("send");
-        assert!(matches!(recv(&mut c2, a).await.expect("a new connection answered"), Down::Reply(Reply::Sessions { .. })));
+        send(&mut c, &list(), a).await.context("send")?;
+        assert!(matches!(recv(&mut c, a).await.context("the next request answered")?, Down::Reply(Reply::Sessions { .. })));
+        let mut c2 = open(d).await?;
+        send(&mut c2, &list(), a).await.context("send")?;
+        assert!(matches!(recv(&mut c2, a).await.context("a new connection answered")?, Down::Reply(Reply::Sessions { .. })));
+        Ok(())
     }
 }
 

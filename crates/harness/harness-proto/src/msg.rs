@@ -399,7 +399,7 @@ impl<A: Allocator> Request<A> {
                     .field("text", text)
                     .field("raw", raw)
                     .field("submit", submit)
-                    .list_unless_empty("images", images);
+                    .list_unless_empty("images", images.as_slice());
             }
             Self::SetModel { id, model, effort } => {
                 o.tag("op", "set_model").field("id", id).field("model", model).field("effort", effort);
