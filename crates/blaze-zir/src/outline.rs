@@ -113,7 +113,7 @@ impl<'a> Outline<'a> {
     }
 
     fn collect_errors<'b>(self) -> OutlineErrors<'b> using alloc: Alloc<'b> {
-        let mut errors = OutlineErrors { rows: vector(alloc), messages: vector(alloc) };
+        let mut errors = OutlineErrors { rows: vector::<SyntaxError>(alloc), messages: vector::<u8>(alloc) };
         let mut existing = self.errors().peekable();
         let mut words = vector::<u32>(alloc);
         for (i, &tag) in self.view.tags.iter().enumerate() {

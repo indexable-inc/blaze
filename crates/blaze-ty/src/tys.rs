@@ -480,7 +480,7 @@ impl<'a> Tys<'a> {
     /// An arena with room for about `types` types before a column grows.
     pub fn with_capacity_in(types: usize, alloc: Alloc<'a>) -> Tys<'a> {
         let types = types.max(64);
-        let mut slices = guard(Lists::new(), alloc);
+        let mut slices = guard(Lists::<TyId>::new(), alloc);
         with alloc = alloc { slices.0.push_slice(&[]); }
         let mut t = Tys {
             alloc,

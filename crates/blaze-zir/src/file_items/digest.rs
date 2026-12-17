@@ -221,10 +221,10 @@ impl<'a> Scratch<'a> {
     /// Empty: nothing is allocated until the first digest.
     pub(crate) fn new() -> Scratch<'a> using alloc: Alloc<'a> {
         Scratch {
-            bytes: vector(alloc),
-            by_bytes: vector(alloc),
+            bytes: vector::<u8>(alloc),
+            by_bytes: vector::<bool>(alloc),
             siblings: guard(Map::<ContentId, u32, BuildKeyHasher>::with_hasher(BuildKeyHasher::default()), alloc),
-            held: vector(alloc),
+            held: vector::<u8>(alloc),
         }
     }
 }

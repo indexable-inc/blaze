@@ -185,7 +185,7 @@ pub struct TokenColumns<'a> {
 impl<'a> TokenColumns<'a> {
     /// No token: nothing is allocated until the first.
     pub fn new() -> TokenColumns<'a> using alloc: Alloc<'a> {
-        TokenColumns { words: vector(alloc), ranges: vector(alloc) }
+        TokenColumns { words: vector::<u32>(alloc), ranges: vector::<RangeU32>(alloc) }
     }
 
     /// Bound the initial hint to 768 KiB across both columns. Grow beyond it
@@ -414,8 +414,8 @@ fn put(words: &mut Vec<u32>, word: u32, joins: bool) using alloc: Alloc<'_> {
 impl<'a> Columns<'a> {
     pub(super) fn new() -> Columns<'a> using alloc: Alloc<'a> {
         Columns {
-            words: vector(alloc),
-            ranges: vector(alloc),
+            words: vector::<u32>(alloc),
+            ranges: vector::<RangeU32>(alloc),
         }
     }
 
@@ -514,12 +514,12 @@ pub(super) struct Stacks<'a> {
 impl<'a> Stacks<'a> {
     pub(super) fn new() -> Stacks<'a> using alloc: Alloc<'a> {
         Stacks {
-            frames: vector(alloc),
-            nodes: vector(alloc),
-            flagged: vector(alloc),
-            tokens: vector(alloc),
-            order: vector(alloc),
-            body: vector(alloc),
+            frames: vector::<Frame>(alloc),
+            nodes: vector::<Node>(alloc),
+            flagged: vector::<(u32, ItemFlags)>(alloc),
+            tokens: vector::<Tok>(alloc),
+            order: vector::<u32>(alloc),
+            body: vector::<u32>(alloc),
         }
     }
 

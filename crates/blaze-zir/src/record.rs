@@ -11,9 +11,9 @@ use blaze_surface::{FileItemsView, OwnedFileItems};
 use crate::wire_size;
 use blaze_format::{
     FormatError, Part as WirePart, Persist, Record, SchemaHash, Slice, Verified, Writer, WriterIn,
-    declared::Reflected, schema_of,
+    schema_of,
 };
-use core::mem::size_of;
+use core::mem::{offset_of, size_of};
 use crate::{Ctx, Edition, Extensions, Hole, ItemFingerprint, ItemIdentityKey, ItemKind,
     ItemMetadata, ItemSigHash, ItemBodyHash, ItemSpan, MacroCallExtra, MacroPlace, NONE,
     NodeRow, Origin, RangeU32, SpanMapView, ZirFile, ZirInst, ZirTag, blaze_flags, inst_flags,

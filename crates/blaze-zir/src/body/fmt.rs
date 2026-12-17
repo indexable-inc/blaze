@@ -58,7 +58,7 @@ impl TemplateValue<'_> {
 /// `r".."` and `r#".."#`.
 pub(crate) fn template_value<'a>(contents: &str, raw: bool, alloc: blaze_own::Alloc<'a>) -> TemplateValue<'a> {
     let mut value = string(alloc);
-    let mut src = vector(alloc);
+    let mut src = vector::<(u32, u32)>(alloc);
     if u32::try_from(contents.len()).is_err() {
         with alloc = alloc { src.push((0, 0)) };
         return TemplateValue { value, src, bad: Some(0..contents.len()) };

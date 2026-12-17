@@ -61,7 +61,9 @@ impl<'o, 'a> Assembled<'o, 'a> {
         }
         // A valid empty parts list has no flags.
         Self {
-            parts: vector(alloc), disambiguators: vector(alloc), items: 0, attrs: 0,
+            parts: vector::<Placed<'o, 'a>>(alloc),
+            disambiguators: vector::<(ItemIndex, u32)>(alloc),
+            items: 0, attrs: 0,
             flags: ItemFlags::UNSAFE | ItemFlags::FOREIGN | ItemFlags::ASM | ItemFlags::MACRO_CALL,
         }
     }
@@ -241,9 +243,9 @@ impl<'o, 'a> Assembled<'o, 'a> {
                 .parts
                 .first()
                 .map_or(AttrSpan::default(), |part| part.outline.file_attrs),
-            errors: vector(alloc),
-            messages: vector(alloc),
-            keys: vector(alloc),
+            errors: vector::<SyntaxError>(alloc),
+            messages: vector::<u8>(alloc),
+            keys: vector::<(ItemIndex, ContentId)>(alloc),
             names: guard(Vec::with_capacity(items), alloc),
             file_names: self.parts.first().map_or_else(
                 || crate::names_digest::file_names_digest("", &[]),

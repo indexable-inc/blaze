@@ -388,7 +388,7 @@ fn trait_ref_is_knowable<T: Tys, F: Facts, L: Log + ?Sized>(
     self_ty: Ty,
     args: List,
 ) -> Result<bool, Stop> {
-    let mut buffers = guard((cap::Vec::new(), cap::Vec::new()), alloc);
+    let mut buffers = guard((cap::Vec::<Ty>::new(), cap::Vec::<(Ty, u32)>::new()), alloc);
     let def = ask.trait_def(reads, trait_)?;
     // blaze: a sealed trait has no downstream or cousin implementor.
     if !def.flags.has(TraitFlags::SEALED)
@@ -457,7 +457,7 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
             let args = cx.mk_list(items.as_slice())?;
             let root = Pred::Trait { trait_: cand.d, args, polarity };
             let mut seen = guard(Set::<Pred>::new(), cx.alloc);
-            let mut queue = guard(cap::Vec::new(), cx.alloc);
+            let mut queue = guard(cap::Vec::<Pred>::new(), cx.alloc);
             with alloc = cx.alloc {
                 seen.0.try_insert(root).map_err(|e| SolveError::Allocation(e.why))?;
                 queue.0.try_push(root).map_err(|e| SolveError::Allocation(e.why))?;
@@ -764,7 +764,7 @@ fn orphan_check_inner<T: Tys, F: Facts>(
         }
         return Ok(Orphan::NotLocal);
     }
-    let mut buffers = guard((cap::Vec::new(), cap::Vec::new()), alloc);
+    let mut buffers = guard((cap::Vec::<Ty>::new(), cap::Vec::<(Ty, u32)>::new()), alloc);
     match orphan_walk(&*tys, facts, reads, &mut buffers, self_ty, args, InCrate::Local)? {
         Walk::LocalTy => Ok(Orphan::Ok),
         Walk::NonLocal => Ok(Orphan::NotLocal),

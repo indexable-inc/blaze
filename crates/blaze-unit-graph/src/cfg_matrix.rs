@@ -542,7 +542,7 @@ impl Cnf {
             self.trivially_unsat = true;
             return Ok(());
         }
-        let mut tmp = scratch(alloc);
+        let mut tmp = scratch::<Lit>(alloc);
         tmp.values_mut().try_extend_from_slice(raw)?;
         self.add_owned_clause(tmp.values_mut())
     }
@@ -887,7 +887,7 @@ using alloc: Alloc<'a>
         }
         if first_free == nvars {
             // Complete model found!
-            let mut model = crate::scratch(alloc);
+            let mut model = crate::scratch::<u8>(alloc);
             model.values_mut().try_extend_from_iter(vals.as_slice().iter().map(|&val| u8::from(val > 0)))?;
             return Ok(SatOutcome::Sat(model));
         }
@@ -993,9 +993,9 @@ fn encode_cfg_expr(
 ) -> Result<TseitinVal, CfgMatrixError>
 using alloc: Alloc<'_>
 {
-    let mut stack = scratch(alloc);
-    let mut operand_lits = scratch(alloc);
-    let mut clause_buf = scratch(alloc);
+    let mut stack = scratch::<TseitinVal>(alloc);
+    let mut operand_lits = scratch::<Lit>(alloc);
+    let mut clause_buf = scratch::<Lit>(alloc);
     encode_ops(ops, universe, cnf, stack.values_mut(), operand_lits.values_mut(), clause_buf.values_mut())
 }
 
@@ -1138,8 +1138,8 @@ fn add_standard_platform_axioms(
 ) -> Result<(), CfgMatrixError>
 using alloc: Alloc<'_>
 {
-    let mut os_vars = scratch(alloc);
-    let mut group = scratch(alloc);
+    let mut os_vars = scratch::<u32>(alloc);
+    let mut group = scratch::<u32>(alloc);
     constrain_platform(universe, cnf, os_vars.values_mut(), group.values_mut())
 }
 
