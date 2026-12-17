@@ -179,6 +179,14 @@ pub fn project_uvs_planted<'a>(
         raw_atlas_uv.try_reserve(corner_count)?;
     }
 
+    // A valid nanometre tile can still stretch a finite position past f32.
+    let metric_uv = |u: f64, v: f64| -> Result<[f32; 2], ProjectUvError> {
+        let limit = f64::from(f32::MAX);
+        if !(u.abs() <= limit && v.abs() <= limit) {
+            return Err(ProjectUvError::InvalidParameter { arg: "tile_size" });
+        }
+        Ok([u as f32, v as f32])
+    };
     for (ti, tri) in tris.iter().enumerate() {
         let p0 = wide(positions[at(tri[0])]);
         let p1 = wide(positions[at(tri[1])]);
@@ -200,7 +208,7 @@ pub fn project_uvs_planted<'a>(
                     let pw = wide(positions[at(vi)]);
                     let [u, v] = box_chart_uv(chart, pw, pref);
                     push(&mut corner_chart, chart)?;
-                    push(&mut corner_uv, [(u * inv_tile) as f32, (v * inv_tile) as f32])?;
+                    push(&mut corner_uv, metric_uv(u * inv_tile, v * inv_tile)?)?;
                 }
             }
             UvMode::BoxAtlas { .. } => {
@@ -228,7 +236,7 @@ pub fn project_uvs_planted<'a>(
                     let pw = wide(positions[at(vi)]);
                     let [u, v] = box_chart_uv(chart, pw, longest_axis);
                     push(&mut corner_chart, 0)?;
-                    push(&mut corner_uv, [(u * inv_tile) as f32, (v * inv_tile) as f32])?;
+                    push(&mut corner_uv, metric_uv(u * inv_tile, v * inv_tile)?)?;
                 }
             }
             UvMode::Cylindrical { axis, radius, tile_size } => {
@@ -262,7 +270,7 @@ pub fn project_uvs_planted<'a>(
                     let u = a * r_m * inv_tile;
                     let v = hs[k] * inv_tile;
                     push(&mut corner_chart, chart)?;
-                    push(&mut corner_uv, [u as f32, v as f32])?;
+                    push(&mut corner_uv, metric_uv(u, v)?)?;
                 }
             }
         }
@@ -298,8 +306,7 @@ pub fn project_uvs_planted<'a>(
         }
         // Sort active charts deterministically by descending height, then descending width, then id.
         for i in 1..count {
-            let mut j = i;
-            while j > 0 {
+            for j in (1..=i).rev() {
                 let a = order[j - 1];
                 let b = order[j];
                 let swap = ch[b] > ch[a]
@@ -307,7 +314,6 @@ pub fn project_uvs_planted<'a>(
                     || (ch[b] == ch[a] && cw[b] == cw[a] && b < a);
                 if swap {
                     order.swap(j - 1, j);
-                    j -= 1;
                 } else {
                     break;
                 }

@@ -71,7 +71,7 @@ pub struct Decomposition<'a> {
 pub enum DecomposeError {
     /// A concavity that is negative or not finite.
     BadConcavity { concavity: f64 },
-    /// A ray grid of no rays, or of more than 4,096 a side.
+    /// A ray grid of no rays, more than 4,096 a side, or more than 2^25 hits.
     BadRays { rays: u32 },
     NoPieceCapacity,
     InvalidHull { cell: Aabb },
@@ -110,10 +110,16 @@ fn footprint(tri: [D3; 3], xy: [f64; 2]) -> Option<[f64; 3]> {
 }
 
 fn rays<'s>(view: &MeshView<'_>, side: u32, s: Alloc<'s>) -> Result<Rays<'s>, DecomposeError> {
+    let total = side.checked_mul(side).ok_or(DecomposeError::BadRays { rays: side })?;
     let box_ = bounds(view);
     let lo = [f64::from(box_.min[0]), f64::from(box_.min[1])];
     let ext = box_.extent();
     let step = [ext[0] / f64::from(side), ext[1] / f64::from(side)];
+    if step.iter().any(|&d| !d.is_finite() || d <= 0.0) {
+        return Err(DecomposeError::InvalidHull { cell: box_ });
+    }
+    // Budget 16 crossings per ray on a 4096² grid, bounded by the largest allocation.
+    let max_hits = (1usize << 28).min(isize::MAX as usize / core::mem::size_of::<(u32, f64, f64)>());
     let mut tagged: V<'_, (u32, f64, f64)> = Vec::new_in(s);
     for t in 0..view.triangle_count() {
         let c = view.get_corners(TriId(t)).ok_or(DecomposeError::InvalidHull { cell: box_ })?;
@@ -123,23 +129,29 @@ fn rays<'s>(view: &MeshView<'_>, side: u32, s: Alloc<'s>) -> Result<Rays<'s>, De
             continue;
         }
         let sign = if nz > 0.0 { 1.0 } else { -1.0 };
-        let index = |v: f64, axis: usize| -> u32 {
-            if step[axis] > 0.0 { ((v - lo[axis]) / step[axis]).clamp(0.0, f64::from(side - 1)) as u32 } else { 0 }
+        let index = |v: f64, axis: usize| {
+            let x = (v - lo[axis]) / step[axis];
+            if !x.is_finite() {
+                return Err(DecomposeError::InvalidHull { cell: box_ });
+            }
+            Ok(x.clamp(0.0, f64::from(side - 1)) as u32)
         };
-        let (i0, i1) = (index(a[0].min(b[0]).min(cc[0]), 0), index(a[0].max(b[0]).max(cc[0]), 0));
-        let (j0, j1) = (index(a[1].min(b[1]).min(cc[1]), 1), index(a[1].max(b[1]).max(cc[1]), 1));
+        let (i0, i1) = (index(a[0].min(b[0]).min(cc[0]), 0)?, index(a[0].max(b[0]).max(cc[0]), 0)?);
+        let (j0, j1) = (index(a[1].min(b[1]).min(cc[1]), 1)?, index(a[1].max(b[1]).max(cc[1]), 1)?);
         for i in i0..=i1 {
             for j in j0..=j1 {
                 let x = lo[0] + (f64::from(i) + 0.5) * step[0];
                 let y = lo[1] + (f64::from(j) + 0.5) * step[1];
                 if let Some(w) = footprint([a, b, cc], [x, y]) {
+                    if tagged.len() >= max_hits {
+                        return Err(DecomposeError::BadRays { rays: side });
+                    }
                     push(&mut tagged, (i * side + j, w[0] * a[2] + w[1] * b[2] + w[2] * cc[2], sign))?;
                 }
             }
         }
     }
     tagged.sort_unstable_by(|p, q| p.0.cmp(&q.0).then(p.1.total_cmp(&q.1)).then(p.2.total_cmp(&q.2)));
-    let total = side * side;
     // Offsets count hits, not rays. Every partial sum is bounded by tagged.len().
     let mut start = crate::vecs::filled(at(total) + 1, 0usize, s)?;
     let mut hits = Vec::try_with_capacity_in(tagged.len(), s)?;
@@ -201,7 +213,7 @@ impl<'s> SpatialIndex<'s> {
         let mut ids = counting(count, s)?;
         let mut nodes = Vec::new_in(s);
         if !ids.is_empty() {
-            Self::build(&mut nodes, &mut ids, 0, whole, &bounds)?;
+            Self::build(&mut nodes, &mut ids, 0, whole, &bounds, 0)?;
         }
         Ok(Self { ids, nodes })
     }
@@ -213,6 +225,7 @@ impl<'s> SpatialIndex<'s> {
         first: usize,
         whole: Aabb,
         bounds: &impl Fn(u32) -> Option<Aabb>,
+        depth: u32,
     ) -> Result<(), DecomposeError> {
         let mut cell = Aabb::EMPTY;
         for &i in ids.iter() {
@@ -221,9 +234,10 @@ impl<'s> SpatialIndex<'s> {
             cell.include(b.max);
         }
         let root = nodes.len();
-        let leaf = if ids.len() <= 16 { first..first + ids.len() } else { 0..0 };
+        let split = ids.len() > 16 && depth < u32::BITS;
+        let leaf = if split { 0..0 } else { first..first + ids.len() };
         push(nodes, BoxNode { bounds: cell, after: 0, leaf })?;
-        if ids.len() > 16 {
+        if split {
             let ext = cell.extent();
             let mut axis = 0;
             for k in 1..3 {
@@ -242,8 +256,8 @@ impl<'s> SpatialIndex<'s> {
                 }
             });
             let (left, right) = ids.split_at_mut(mid);
-            Self::build(nodes, left, first, whole, bounds)?;
-            Self::build(nodes, right, first + mid, whole, bounds)?;
+            Self::build(nodes, left, first, whole, bounds, depth + 1)?;
+            Self::build(nodes, right, first + mid, whole, bounds, depth + 1)?;
         }
         let after = nodes.len();
         nodes[root].after = after;
@@ -255,18 +269,21 @@ impl<'s> SpatialIndex<'s> {
         let nodes: &[BoxNode] = &self.nodes;
         let mut cursor = 0usize;
         let mut leaf = 0usize..0;
-        core::iter::from_fn(move || loop {
-            if let Some(i) = leaf.next() {
-                return Some(ids[i]);
+        core::iter::from_fn(move || {
+            while cursor < nodes.len() || !leaf.is_empty() {
+                if let Some(i) = leaf.next() {
+                    return Some(ids[i]);
+                }
+                let node = nodes.get(cursor)?;
+                let b = node.bounds;
+                if (0..3).any(|a| b.min[a] > query.max[a] || b.max[a] < query.min[a]) {
+                    cursor = node.after;
+                } else {
+                    cursor += 1;
+                    leaf = node.leaf.clone();
+                }
             }
-            let node = nodes.get(cursor)?;
-            let b = node.bounds;
-            if (0..3).any(|a| b.min[a] > query.max[a] || b.max[a] < query.min[a]) {
-                cursor = node.after;
-            } else {
-                cursor += 1;
-                leaf = node.leaf.clone();
-            }
+            None
         })
     }
 }
@@ -449,7 +466,13 @@ pub fn decompose<'a>(mesh: &Verified<'_>, opts: DecomposeOpts<'a, '_>) -> Result
     let mut stack: V<'_, (ConvexPiece<'a>, u32)> = Vec::new_in(s);
     let root = ctx.piece(whole, opts.alloc)?.ok_or(DecomposeError::InvalidHull { cell: whole })?;
     push(&mut stack, (root, 0))?;
+    // A binary split tree with L pieces visits at most 2L - 1 cells.
+    let mut remaining = 2 * u64::from(opts.limits.most_pieces) - 1;
     while let Some((current, depth)) = stack.pop() {
+        if remaining == 0 {
+            return Err(DecomposeError::NoPieceCapacity);
+        }
+        remaining -= 1;
         let room = done.len().checked_add(stack.len()).and_then(|n| n.checked_add(2))
             .is_some_and(|n| n <= at(opts.limits.most_pieces));
         if current.concavity <= allowed || depth >= opts.limits.most_split_depth || !room {

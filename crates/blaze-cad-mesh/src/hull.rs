@@ -163,7 +163,7 @@ struct PlaneRange {
 }
 
 impl PlaneRange {
-    fn build(nodes: &mut V<'_, Self>, faces: &[Face], start: u32, end: u32) -> Result<(), AllocFailure> {
+    fn build(nodes: &mut V<'_, Self>, faces: &[Face], start: u32, end: u32, depth: u32) -> Result<(), AllocFailure> {
         let root = nodes.len();
         let face = &faces[at(start)];
         let mut node = Self { lo: face.n, hi: face.n, min_d: face.d, after: 0, leaf: start..end };
@@ -175,11 +175,11 @@ impl PlaneRange {
             node.min_d = node.min_d.min(face.d);
         }
         push(nodes, node)?;
-        if end - start > 8 {
+        if end - start > 8 && depth < u32::BITS {
             nodes[root].leaf = 0..0;
             let mid = start + (end - start) / 2;
-            Self::build(nodes, faces, start, mid)?;
-            Self::build(nodes, faces, mid, end)?;
+            Self::build(nodes, faces, start, mid, depth + 1)?;
+            Self::build(nodes, faces, mid, end, depth + 1)?;
         }
         let after = nodes.len();
         nodes[root].after = after;
@@ -317,6 +317,10 @@ pub fn convex_hull_planted<'a>(
         if at(cursor) == st.faces.len() {
             break;
         }
+        // Each step consumes a distinct non-simplex point.
+        if vertices >= n {
+            return Err(HullError::Numerical { step, eye: st.faces[at(cursor)].far });
+        }
         if vertices >= opts.limits.most_hull_vertices {
             return Err(HullError::TooManyVertices { most: opts.limits.most_hull_vertices });
         }
@@ -332,6 +336,9 @@ pub fn convex_hull_planted<'a>(
         push(&mut stack, cursor)?;
         stamp[at(cursor)] = step;
         while let Some(f) = stack.pop() {
+            if visible.len() >= st.faces.len() {
+                return Err(HullError::Numerical { step, eye });
+            }
             push(&mut visible, f)?;
             for k in 0..3 {
                 let g = st.faces[at(f)].nbr[k];
@@ -399,12 +406,18 @@ pub fn convex_hull_planted<'a>(
         }
         ranges.clear();
         if horizon.len() > 8 {
-            PlaneRange::build(&mut ranges, &st.faces, new_start, end)?;
+            PlaneRange::build(&mut ranges, &st.faces, new_start, end, 0)?;
         }
+        // Outside lists are disjoint, even when points are reassigned.
+        let mut remaining = n;
         for &f in visible.iter() {
             st.faces[at(f)].alive = false;
             let mut p = st.faces[at(f)].first;
             while p != NONE {
+                if remaining == 0 || p >= n {
+                    return Err(HullError::Numerical { step, eye });
+                }
+                remaining -= 1;
                 let next = st.next[at(p)];
                 if p != eye {
                     if ranges.is_empty() {
@@ -457,10 +470,11 @@ fn simplex(st: &State<'_, '_>, n: u32) -> Result<[u32; 4], HullError> {
     if !(best > eps) {
         return Err(HullError::Degenerate { flat: Flat::Point });
     }
+    let ab_length = best;
     let (a, ab) = (st.p(i0), sub(st.p(i1), st.p(i0)));
     let (mut i2, mut best) = (0, -1.0);
     for p in 0..n {
-        let d = crate::geom::length(cross(ab, sub(st.p(p), a))) / crate::geom::length(ab);
+        let d = crate::geom::length(cross(ab, sub(st.p(p), a))) / ab_length;
         if d > best {
             (i2, best) = (p, d);
         }

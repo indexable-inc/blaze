@@ -29,6 +29,10 @@
 
 use blaze_own::{Alloc, AllocFailure, Vec};
 
+// Bound generated mesh columns and solver passes before growing scratch storage.
+const MAX_ELEMENTS: usize = 1 << 22;
+const MAX_ITERATIONS: usize = 4096;
+
 /// Failure to allocate working storage or to validate cloth geometry and its inputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClothError {

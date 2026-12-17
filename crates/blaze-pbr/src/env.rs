@@ -5,7 +5,7 @@
 
 use blaze_math::{Vec3, pow, sqrt};
 
-use crate::brdf::{SurfacePbr, fresnel_schlick_roughness, multi_scatter_boost, specular_ao, unit};
+use crate::brdf::{SurfacePbr, direction, fresnel_schlick_roughness, multi_scatter_boost, specular_ao, unit};
 use crate::texture::fbm3;
 use crate::tonemap::radiance;
 
@@ -295,6 +295,16 @@ pub fn eval_ibl_with_irradiance(
     intensity: f64,
     override_irradiance: Option<[f64; 3]>,
 ) -> [f64; 3] {
+    let (Some(n), Some(v)) = (direction(n), direction(v)) else {
+        return [0.0; 3];
+    };
+    let (t, b) = match (direction(t), direction(b)) {
+        (Some(t), Some(b)) => (t, b),
+        (None, _) | (Some(_), None) => {
+            let (right, forward, _) = basis_from_up(n);
+            (right, forward)
+        }
+    };
     let surface = surface.bounded();
     let intensity = radiance(intensity);
     let ndotv = unit(n.dot(v)).max(1e-4);
@@ -463,7 +473,11 @@ fn basis_from_up(up: Vec3) -> (Vec3, Vec3, Vec3) {
 
 #[inline]
 fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    let span = edge1 - edge0;
+    if !span.is_finite() || span.abs() <= f64::EPSILON {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = unit((x - edge0) / span);
     t * t * (3.0 - 2.0 * t)
 }
 

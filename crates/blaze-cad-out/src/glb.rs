@@ -522,6 +522,7 @@ fn put_mesh<P: Planted<GlbPlant>>(
             let start = bin.begin_view()?;
             for (v, &u) in units.iter().enumerate() {
                 let Some(w) = unit([u[0] * f64::from(scale[0]), u[1] * f64::from(scale[1]), u[2] * f64::from(scale[2])])
+                    .filter(|v| finite3(*v))
                 else {
                     return Err(GlbError::ZeroNormal { part, mesh: slot, vertex: count32(v)? });
                 };
@@ -560,6 +561,10 @@ fn put_mesh<P: Planted<GlbPlant>>(
         Some(tangents) => {
             let start = bin.begin_view()?;
             let scale = wide(dequant.map(node_scale).unwrap_or([1.0; 3]));
+            // Even the smallest positive f32 scale keeps a widened f32 quotient finite.
+            if !scale.iter().all(|&s| s.is_finite() && s > 0.0) {
+                return Err(GlbError::BadValue { part, field: Field::Scale });
+            }
             for (v, &t) in tangents.iter().enumerate() {
                 let w = t[3];
                 if w != 1.0 && w != -1.0 {
@@ -663,11 +668,12 @@ fn check_transform(i: u32, transform: Transform) -> Result<(), GlbError> {
             if !finite3(t.translation) {
                 return Err(bad(Field::Translation));
             }
-            if !t.rotation.iter().all(|x| x.is_finite()) {
+            let r = t.rotation;
+            let squared = r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3];
+            if !squared.is_finite() {
                 return Err(bad(Field::Rotation));
             }
-            let r = t.rotation;
-            let length = blaze_cad_mesh::geom::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2] + r[3] * r[3]);
+            let length = blaze_cad_mesh::geom::sqrt(squared);
             if (length - 1.0).abs() > 1.0 / 1_048_576.0 {
                 return Err(GlbError::NotUnitRotation { part: i, length });
             }

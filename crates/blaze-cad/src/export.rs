@@ -404,6 +404,9 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
     mut cache: Option<&mut PieceCache<'_>>,
 ) -> Result<Exported<'a>, ModelError> {
     let s = o.scratch;
+    if parts.len() > o.limits.most_parts as usize {
+        return Err(ModelError::Glb(blaze_cad_out::GlbError::TooManyParts { parts: parts.len(), most: o.limits.most_parts }));
+    }
     if (o.decimate || o.lods.is_some()) && !(-1.0..=1.0).contains(&o.cos_crease) {
         return Err(ModelError::Argument { function: "export_glb", arg: "cos_crease", accepted: "a cosine in [-1, 1]" });
     }
@@ -630,6 +633,7 @@ pub struct SectionSvgOpts<'a, 's, 't> {
     pub show_grid: bool = true,
     /// Detail level compiled for the section.
     pub detail: Detail = Detail::Full,
+    /// The sample grid is also capped at the shipped SVG cell limit.
     pub limits: Limits = Limits::SHIPPED,
 }
 
@@ -666,16 +670,17 @@ pub fn export_section_svg<'a, K: Ex, P: Planted<CadPlant>>(
     let min_v = b.lo.y - margin;
     let max_v = b.hi.y + margin;
 
-    let cells_u_f = blaze_math::ceil((max_u - min_u) / step).max(1.0);
-    let cells_v_f = blaze_math::ceil((max_v - min_v) / step).max(1.0);
+    let most = o.limits.most_svg_cells.min(Limits::SHIPPED.most_svg_cells);
+    let cells_u_f = blaze_math::ceil((max_u - min_u) / step);
+    let cells_v_f = blaze_math::ceil((max_v - min_v) / step);
     if !(cells_u_f.is_finite() && cells_v_f.is_finite() && cells_u_f < f64::from(u32::MAX) && cells_v_f < f64::from(u32::MAX)) {
-        return Err(ModelError::Svg(SvgError::TooManyCells { cells: u64::MAX, most: o.limits.most_svg_cells }));
+        return Err(ModelError::Svg(SvgError::TooManyCells { cells: u64::MAX, most }));
     }
-    let cells_u = cells_u_f as u64;
-    let cells_v = cells_v_f as u64;
-    let total_cells = cells_u.saturating_mul(cells_v);
-    if total_cells > o.limits.most_svg_cells {
-        return Err(ModelError::Svg(SvgError::TooManyCells { cells: total_cells, most: o.limits.most_svg_cells }));
+    let cells_u = cells_u_f.max(1.0) as u64;
+    let cells_v = cells_v_f.max(1.0) as u64;
+    let total_cells = cells_u * cells_v;
+    if total_cells > most {
+        return Err(ModelError::Svg(SvgError::TooManyCells { cells: total_cells, most }));
     }
     let nx = (cells_u + 1) as u32;
     let ny = (cells_v + 1) as u32;
@@ -683,8 +688,8 @@ pub fn export_section_svg<'a, K: Ex, P: Planted<CadPlant>>(
     let ny_us = usize::try_from(ny).map_err(|_| ModelError::Alloc { what: "section grid height" })?;
     let total_samples = nx_us.checked_mul(ny_us).ok_or(ModelError::Alloc { what: "the section's sample grid" })?;
 
-    let origin_u = 0.5 * (min_u + max_u) - 0.5 * f64::from(nx - 1) * step;
-    let origin_v = 0.5 * (min_v + max_v) - 0.5 * f64::from(ny - 1) * step;
+    let origin_u = 0.5 * min_u + 0.5 * max_u - 0.5 * f64::from(nx - 1) * step;
+    let origin_v = 0.5 * min_v + 0.5 * max_v - 0.5 * f64::from(ny - 1) * step;
 
     let mut sc = Scratch::new(s);
     // Simplify the section tape once over the exact 2D slice plane `w = 0` so features not

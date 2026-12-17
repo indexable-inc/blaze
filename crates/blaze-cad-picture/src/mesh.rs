@@ -6,7 +6,8 @@
 //! normals, studio 3-point lighting with BVH ray-traced shadows and Fibonacci-hemisphere AO,
 //! and screen-space-consistent anti-aliased wireframe overlays).
 //!
-//! Nothing allocates through `Global`, nothing recurses (explicit stacks, rule 18), and every
+//! Nothing allocates through `Global`, BVH walks use explicit stacks, PBR recursion is bounded
+//! to eight secondary bounces, and every
 //! BVH split, tie-break and hemisphere AO direction is fixed and deterministic (rule 25).
 
 #![blaze::sans_io]
@@ -38,6 +39,10 @@ const LEAF_TRIS: usize = 4;
 
 /// Number of SAH buckets per axis during BVH construction.
 const SAH_BINS: usize = 8;
+
+/// One GiB each for expanded BVH geometry and copied texture data. Instances
+/// and map slots can repeat the same borrowed input arbitrarily many times.
+const MAX_EXPANDED_BYTES: usize = 1 << 30;
 
 #[inline]
 fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), AllocFailure> {
@@ -456,6 +461,9 @@ impl<'s> PreparedMeshScene<'s> {
                 if let Some(tex) = source {
                     let start = self.pixels.len();
                     let len = tex.width as usize * tex.height as usize * 4;
+                    if len > MAX_EXPANDED_BYTES - start {
+                        return Err(AllocFailure::CapacityOverflow { what: "baked textures", len: start, additional: len }.into());
+                    }
                     self.pixels.try_extend_from_slice(&tex.rgba[..len])?;
                     *slot = Some(StoredTexture { width: tex.width, height: tex.height, bytes: start..self.pixels.len() });
                 }
@@ -598,9 +606,13 @@ impl PreparedMeshSceneRef<'_> {
                         let ang_d = u2 * core::f64::consts::TAU;
                         let offset = cam.right * (r_d * blaze_math::cos(ang_d)) + cam.up * (r_d * blaze_math::sin(ang_d));
                         let denom = dir.dot(cam.forward).max(1e-4);
-                        let p_focus = origin + dir * (focus_dist / denom);
+                        let focus_t = focus_dist / denom;
+                        if !focus_t.is_finite() {
+                            return Err(PictureError::Unbounded);
+                        }
+                        let p_focus = origin + dir * focus_t;
                         origin = origin + offset;
-                        dir = (p_focus - origin).normalized().unwrap_or(dir);
+                        dir = (p_focus - origin).normalized().ok_or(PictureError::Unbounded)?;
                     }
 
                     stats.rays = stats.rays.saturating_add(1);
@@ -826,7 +838,8 @@ pub fn render_mesh_scene_planted<'a>(
                     any_hit = true;
                     best_t = best_t.min(hit.t);
                     let frame = hit.frame(&bvh.tris[hit.tri_idx as usize], origin + dir * hit.t, dir, normal_source);
-                    shade_mesh_hit(&bvh, &cam, &ctx, &o, active_highlights, active_maps, sx, sy, frame, hit.t, &mut stats)
+                    let seed = (i64::from(y) * 1973) ^ (i64::from(x) * 9277);
+                    shade_mesh_hit(&bvh, &cam, &ctx, &o, active_highlights, active_maps, sx + sy, seed, frame, hit.t, &mut stats)
                 } else if let Some(pbr) = miss_pbr {
                     let seed = (y.wrapping_mul(1973) ^ x.wrapping_mul(9277) ^ ((si as u32).wrapping_mul(26699))) as i64;
                     let params = PbrRenderParams::from_mesh_opts(&o);
@@ -897,7 +910,7 @@ fn inverse(xf: &Matrix) -> Result<Matrix, PictureError> {
         }
     }
     let t = inv.apply(Vec3::from_array(xf.translation));
-    if !t.to_array().iter().all(|v| v.is_finite()) {
+    if !t.to_array().iter().chain(inv.rows.iter().flatten()).all(|v| v.is_finite()) {
         return Err(PictureError::Unbounded);
     }
     Ok(Matrix { linear: inv.rows, translation: [-t.x, -t.y, -t.z] })
@@ -1051,6 +1064,10 @@ fn build_bvh<'s>(
         total_tris += additional;
     }
 
+    let bytes_per_tri = core::mem::size_of::<WorldTri>() + 2 * core::mem::size_of::<BvhNode>();
+    if total_tris > MAX_EXPANDED_BYTES / bytes_per_tri {
+        return Err(AllocFailure::CapacityOverflow { what: "BVH storage", len: 0, additional: total_tris }.into());
+    }
     let mut tris: Vec<WorldTri, Alloc<'s>> = Vec::try_with_capacity_in(total_tris, scratch)?;
     let fb_srgb = [
         f64::from(fallback_colour[0]) / 255.0,
@@ -1102,7 +1119,7 @@ fn build_bvh<'s>(
             if !twice_area.is_finite() {
                 return Err(PictureError::Unbounded);
             }
-            if twice_area == 0.0 {
+            if twice_area < f64::MIN_POSITIVE {
                 continue;
             }
             let ng = cross * (1.0 / twice_area);
@@ -1240,7 +1257,8 @@ fn build_bvh<'s>(
         });
     }
 
-    let mut nodes: Vec<BvhNode, Alloc<'s>> = Vec::try_with_capacity_in(tris.len().saturating_mul(2), scratch)?;
+    let max_nodes = 2 * tris.len() - 1;
+    let mut nodes: Vec<BvhNode, Alloc<'s>> = Vec::try_with_capacity_in(max_nodes, scratch)?;
     let root_bounds = range_bounds(&tris);
     if !(root_bounds.hi - root_bounds.lo).length().is_finite() {
         return Err(PictureError::Unbounded);
@@ -1252,7 +1270,8 @@ fn build_bvh<'s>(
     let mut work: Vec<(u32, usize, usize, u8), Alloc<'s>> = Vec::try_with_capacity_in(64, scratch)?;
     push(&mut work, (0, 0, tris.len(), 0))?;
 
-    while let Some((node_idx, start, end, depth)) = work.pop() {
+    for _ in 0..max_nodes {
+        let Some((node_idx, start, end, depth)) = work.pop() else { break };
         let count = end - start;
         if count <= LEAF_TRIS {
             continue;
@@ -1272,7 +1291,7 @@ fn build_bvh<'s>(
             2
         };
         let span = extent.to_array()[axis];
-        let mid = if span <= 1e-12 || depth >= 32 {
+        let mid = if !span.is_finite() || span <= 1e-12 || depth >= 32 {
             start + count / 2
         } else {
             let min_c = c_lo.to_array()[axis];
@@ -1280,8 +1299,11 @@ fn build_bvh<'s>(
             let mut bin_counts = [0usize; SAH_BINS];
             let inv_span = (SAH_BINS as f64) / span;
             for t in &tris[start..end] {
-                let raw = ((t.centroid.to_array()[axis] - min_c) * inv_span) as isize;
-                let b = raw.clamp(0, (SAH_BINS - 1) as isize) as usize;
+                let raw = (t.centroid.to_array()[axis] - min_c) * inv_span;
+                if !raw.is_finite() {
+                    return Err(PictureError::Unbounded);
+                }
+                let b = raw.clamp(0.0, (SAH_BINS - 1) as f64) as usize;
                 bin_counts[b] += 1;
                 bin_bounds[b] = union_aabb(&bin_bounds[b], &t.bounds);
             }
@@ -1316,7 +1338,7 @@ fn build_bvh<'s>(
                 let split_val = min_c + span * (best_split as f64) / (SAH_BINS as f64);
                 let mut i = start;
                 let mut j = end;
-                while i < j {
+                for _ in 0..count {
                     if tris[i].centroid.to_array()[axis] < split_val {
                         i += 1;
                     } else {
@@ -1482,7 +1504,11 @@ impl MeshBvhRef<'_> {
         sp += 1;
         let mut best: Option<MeshHit> = None;
 
-        while sp > 0 {
+        // Each node has exactly one parent and can be pushed at most once.
+        for _ in 0..self.nodes.len() {
+            if sp == 0 {
+                break;
+            }
             sp -= 1;
             let node = self.nodes[stack[sp] as usize];
             if node.count > 0 {
@@ -1548,7 +1574,7 @@ fn intersect_tri(origin: Vec3, dir: Vec3, tri: &WorldTri, max_t: f64) -> Option<
     let det = tri.e1.dot(pvec);
     // det scales with the triangle's area in square metres. Test the angle
     // against the unit normal so scaling a mesh cannot hide its faces.
-    if !det.is_finite() || det == 0.0 || tri.ng.dot(dir).abs() < 1e-15 {
+    if !det.is_normal() || tri.ng.dot(dir).abs() < 1e-15 {
         return None;
     }
     let inv_det = 1.0 / det;
@@ -1670,8 +1696,8 @@ fn shade_mesh_hit(
     o: &MeshPictureOpts<'_, '_, '_>,
     highlights: &[MeshHighlight],
     material_maps: &[MaterialMaps<'_>],
-    sx: f64,
-    sy: f64,
+    diagonal: f64,
+    seed: i64,
     frame: HitFrame<'_>,
     depth: f64,
     stats: &mut PictureStats,
@@ -1715,7 +1741,6 @@ fn shade_mesh_hit(
                 Shading::Classic => shade_classic(ctx, surface.albedo_srgb, n),
                 Shading::Studio(studio) => shade_mesh_studio(bvh, cam, ctx, &studio, p, dir, n, ng_face, tri, &surface, stats),
                 Shading::Pbr(pbr) => {
-                    let seed = (sy as i64).wrapping_mul(1973) ^ (sx as i64).wrapping_mul(9277);
                     let params = PbrRenderParams::from_mesh_opts(o);
                     let (hdr, _) = shade_mesh_pbr_hdr(
                         bvh.as_ref(material_maps), ctx, &params, &pbr, frame, pbr.reflection_bounces, seed, stats,
@@ -1768,7 +1793,7 @@ fn shade_mesh_hit(
                     } else if sd < 0.0 {
                         // Subtle 45-degree screen-space diagonal hatch so missed regions remain
                         // unmistakably readable on any underlying material colour.
-                        let phase = rem_euclid((sx + sy) * 0.14, 1.0);
+                        let phase = rem_euclid(diagonal * 0.14, 1.0);
                         if phase < 0.32 { 0.62 } else { 0.36 }
                     } else {
                         0.0
@@ -2023,6 +2048,9 @@ fn eval_emissive_nee(
     for light in &bvh.emissive_lights[..bvh.emissive_count] {
         let to_l = light.pos - p;
         let d2 = to_l.dot(to_l);
+        if !d2.is_finite() || d2 <= 0.0 {
+            continue;
+        }
         let d = blaze_math::sqrt(d2);
         if d <= light.radius * 0.65 {
             continue;
@@ -2073,13 +2101,14 @@ fn shade_pbr_miss_hdr(
     if pbr.ground_plane && !bvh.scene_bounds.is_empty() && dir.z < -1e-6 {
         let z_floor = bvh.scene_bounds.lo.z - (ctx.scene_diag * 1e-4).max(1e-5);
         let t = (z_floor - origin.z) / dir.z;
-        if t > LEAST_STEP {
+        if t.is_finite() && t > LEAST_STEP {
             let p = origin + dir * t;
             let cx = 0.5 * (bvh.scene_bounds.lo.x + bvh.scene_bounds.hi.x);
             let cy = 0.5 * (bvh.scene_bounds.lo.y + bvh.scene_bounds.hi.y);
             let dx = p.x - cx;
             let dy = p.y - cy;
-            let dist = blaze_math::sqrt(dx * dx + dy * dy);
+            let dist_sq = dx * dx + dy * dy;
+            let dist = if dist_sq.is_finite() { blaze_math::sqrt(dist_sq.max(0.0)) } else { f64::INFINITY };
             let max_r = ctx.scene_diag * 14.0;
             // Smooth horizon atmosphere target (slightly above z=0 so floor dissolves seamlessly into sky haze, zero dark band!).
             let horizon_dir = Vec3::new(dir.x, dir.y, 0.018).normalized().unwrap_or(dir);
@@ -2620,6 +2649,10 @@ fn shade_mesh_pbr_hdr(
 
 #[inline]
 fn smoothstep_f64(edge0: f64, edge1: f64, x: f64) -> f64 {
-    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    let span = edge1 - edge0;
+    if !span.is_normal() {
+        return if x > edge0 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / span).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }

@@ -23,7 +23,7 @@ use blaze_text::{Put, Show, Writes};
 use blaze_units::Length;
 
 use crate::check::{put_mm, put_point};
-use crate::region::{checked_m, checked_point, finite_aabb, positive_length};
+use crate::region::{checked_m, checked_point, finite_aabb, finite_vec3, positive_length};
 use crate::{ModelError, Part, placed_tape};
 
 /// Axis along which [`align_part`] or [`align_to_part`] shifts a part.
@@ -238,7 +238,7 @@ pub fn exact_bounds(
         return Err(ModelError::Inspect(InspectError::Unbounded { what: "the tape's box" }));
     }
     let tol_m = tol.as_m();
-    let per_face = most_boxes / 6;
+    let per_face = most_boxes.min(tape.limits().most_boxes) / 6;
     let mut lo = [0.0f64; 3];
     let mut hi = [0.0f64; 3];
     for axis in 0..3 {
@@ -419,15 +419,31 @@ fn clamp_point_to_box(p: Vec3, b: &Aabb3) -> Vec3 {
 fn project_to_surface(tape: &Tape<'_>, mut p: Vec3, sc: &mut Scratch<'_>) -> Vec3 {
     for _ in 0..6 {
         let (v, g) = eval_grad(tape, p, sc);
-        if v.abs() <= 1e-9 {
+        if !v.is_finite() || v.abs() <= 1e-9 {
             break;
         }
         let Some(gn) = g.normalized() else {
             break;
         };
-        p = p - gn * v;
+        let next = p - gn * v;
+        if !finite_vec3(next) {
+            break;
+        }
+        p = next;
     }
     p
+}
+
+struct ContactBudget {
+    most: u32,
+    remaining: u32,
+}
+
+impl ContactBudget {
+    fn spend_box(&mut self, what: &'static str) -> Result<(), InspectError> {
+        self.remaining = self.remaining.checked_sub(1).ok_or(InspectError::Budget { what, most: u64::from(self.most) })?;
+        Ok(())
+    }
 }
 
 /// Searches `overlap` for a strictly interior overlap witness where `max(f_a(p), f_b(p)) < -tol`.
@@ -436,7 +452,7 @@ fn find_interior_overlap(
     tb: &Tape<'_>,
     overlap: &Aabb3,
     tol_m: f64,
-    most_boxes: u32,
+    budget: &mut ContactBudget,
     sc: &mut Scratch<'_>,
 ) -> Result<Option<Vec3>, ModelError> {
     if overlap.is_empty() || !finite_aabb(overlap) {
@@ -451,16 +467,12 @@ fn find_interior_overlap(
         return Ok(None);
     }
     min_heap_push(&mut heap, MinEntry { key: lb0, a: *overlap, b: Aabb3::EMPTY })?;
-    let mut spent: u64 = 0;
 
     while let Some(cur) = min_heap_pop(&mut heap) {
         if cur.key >= -tol_m {
             return Ok(None);
         }
-        spent += 1;
-        if spent > u64::from(most_boxes) {
-            return Err(InspectError::Budget { what: "contact overlap", most: u64::from(most_boxes) }.into());
-        }
+        budget.spend_box("contact overlap")?;
         let c = cur.a.center();
         let va = eval_point(ta, c, sc);
         let vb = eval_point(tb, c, sc);
@@ -490,7 +502,7 @@ fn closest_points_between(
     ba0: &Aabb3,
     bb0: &Aabb3,
     tol_m: f64,
-    most_boxes: u32,
+    budget: &mut ContactBudget,
     sc: &mut Scratch<'_>,
 ) -> Result<(f64, Vec3, Vec3), ModelError> {
     let alloc = sc.alloc();
@@ -501,7 +513,6 @@ fn closest_points_between(
     let mut best_d = f64::INFINITY;
     let mut best_a = ba0.center();
     let mut best_b = bb0.center();
-    let mut spent: u64 = 0;
 
     let try_witness = |pa: Vec3, pb: Vec3, best_d: &mut f64, best_a: &mut Vec3, best_b: &mut Vec3, sc: &mut Scratch<'_>| {
         if eval_point(ta, pa, sc) <= 1e-6 && eval_point(tb, pb, sc) <= 1e-6 {
@@ -518,10 +529,7 @@ fn closest_points_between(
         if best_d.is_finite() && best_d - cur.key <= tol_m {
             return Ok((best_d, best_a, best_b));
         }
-        spent += 1;
-        if spent > u64::from(most_boxes) {
-            return Err(InspectError::Budget { what: "contact distance", most: u64::from(most_boxes) }.into());
-        }
+        budget.spend_box("contact distance")?;
 
         // Test closest points of the two boxes (exact in 1 step for touching/axis-aligned boxes!)
         // and surface-projected witnesses.
@@ -603,8 +611,10 @@ pub(crate) fn contact_pair(
     let overlap_m = o.overlap_tol.as_m();
     let dist_tol_m = (contact_m * 0.25).clamp(1e-6, 1e-4);
 
+    let most_boxes = o.most_boxes.min(ti.limits().most_boxes).min(tj.limits().most_boxes);
+    let mut budget = ContactBudget { most: most_boxes, remaining: most_boxes };
     let overlap = bi.intersect(&bj);
-    if let Some(wp) = find_interior_overlap(ti, tj, &overlap, overlap_m, o.most_boxes / 2, sc)? {
+    if let Some(wp) = find_interior_overlap(ti, tj, &overlap, overlap_m, &mut budget, sc)? {
         let w_len = checked_point(wp)?;
         return Ok(ContactPair {
             pair,
@@ -616,7 +626,7 @@ pub(crate) fn contact_pair(
         });
     }
 
-    let (dist_m, pa, pb) = closest_points_between(ti, tj, &bi, &bj, dist_tol_m, o.most_boxes, sc)?;
+    let (dist_m, pa, pb) = closest_points_between(ti, tj, &bi, &bj, dist_tol_m, &mut budget, sc)?;
     let kind = if dist_m <= contact_m {
         ContactKind::Contact
     } else if dist_m <= near_m {
@@ -636,7 +646,7 @@ pub(crate) fn contact_pair(
 
 /// Computes the all-pairs 4-state assembly contact graph (`Intersecting`, `Contact`, `NearGap`,
 /// `Disjoint`) with exact minimum distances and closest witness points for every pair `(i, j)`
-/// (`i < j`) in `parts`.
+/// (`i < j`) in `parts`. The quadratic result is limited to 128 MiB.
 pub fn contact_graph<'a, P: Planted<CadPlant>>(
     g: &mut Graph<'_, P>,
     parts: &[Part],
@@ -647,6 +657,9 @@ pub fn contact_graph<'a, P: Planted<CadPlant>>(
     validate_contact_opts(o)?;
     let n = parts.len();
     let pair_cap = n.checked_mul(n.saturating_sub(1)).ok_or(ModelError::Alloc { what: "contact_graph pairs" })? / 2;
+    if pair_cap > (128 << 20) / core::mem::size_of::<ContactPair>() {
+        return Err(InspectError::Budget { what: "contact_graph result bytes", most: 128 << 20 }.into());
+    }
     u32::try_from(n).map_err(|_| ModelError::TooManyParts { most: u32::MAX })?;
     let mut out: Vec<ContactPair, Alloc<'a>> = Vec::try_with_capacity_in(pair_cap, alloc)
         .map_err(|_| ModelError::Alloc { what: "contact_graph pairs" })?;
@@ -735,6 +748,13 @@ fn edge_interp(
     v01: f64,
 ) -> (f64, f64) {
     let frac = |a: f64, b: f64| -> f64 {
+        // Samples are finite. Handle exact hits before scaling so the divisor is nonzero.
+        if a == 0.0 {
+            return 0.0;
+        }
+        if b == 0.0 {
+            return 1.0;
+        }
         // Crossing endpoints have opposite sign. Scale before adding to avoid overflow.
         let scale = a.abs().max(b.abs());
         let left = a.abs() / scale;
@@ -834,11 +854,12 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     };
     let cells_x = cells(max_x - min_x)?;
     let cells_y = cells(max_y - min_y)?;
-    if !cells_x.checked_mul(cells_y).is_some_and(|count| count <= o.most_cells) {
+    let most_cells = o.most_cells.min(blaze_cad_out::Limits::SHIPPED.most_svg_cells);
+    if !cells_x.checked_mul(cells_y).is_some_and(|count| count <= most_cells) {
         return Err(ModelError::Argument {
             function: "section_metrics",
             arg: "step",
-            accepted: "grid cell count within SectionMetricsOpts::most_cells",
+            accepted: "grid cell count within SectionMetricsOpts::most_cells and the shipped SVG limit",
         });
     }
 

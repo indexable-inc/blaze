@@ -14,6 +14,19 @@ pub(crate) fn unit(x: f64) -> f64 {
     x.max(0.0).min(1.0)
 }
 
+/// Preserve already normalized shading directions without another square root.
+#[inline]
+pub(crate) fn direction(v: Vec3) -> Option<Vec3> {
+    let squared = v.dot(v);
+    if !squared.is_finite() || squared <= 1e-24 {
+        None
+    } else if (squared - 1.0).abs() <= 1e-12 {
+        Some(v)
+    } else {
+        Some(v * (1.0 / sqrt(squared)))
+    }
+}
+
 const PI: f64 = core::f64::consts::PI;
 const INV_PI: f64 = core::f64::consts::FRAC_1_PI;
 
@@ -206,12 +219,15 @@ pub fn multi_scatter_boost(f0: [f64; 3], roughness: f64, ndotv: f64) -> [f64; 3]
 /// Evaluate direct lighting `f(v, l) * (n · l)` for a single light direction `l` (unit vector
 /// pointing toward the light) and view direction `v` (unit vector pointing toward the camera).
 pub fn eval_direct_brdf(surface: &SurfacePbr, n: Vec3, t: Vec3, b: Vec3, v: Vec3, l: Vec3) -> [f64; 3] {
+    let (Some(n), Some(v), Some(l)) = (direction(n), direction(v), direction(l)) else {
+        return [0.0; 3];
+    };
     let ndotl = unit(n.dot(l));
     let ndotv = unit(n.dot(v)).max(1e-4);
     if ndotl <= 0.0 {
         return [0.0; 3];
     }
-    let Some(h) = (v + l).normalized() else {
+    let Some(h) = direction(v + l) else {
         return [0.0; 3];
     };
     let ndoth = unit(n.dot(h));
@@ -229,7 +245,10 @@ pub fn eval_direct_brdf(surface: &SurfacePbr, n: Vec3, t: Vec3, b: Vec3, v: Vec3
         let aniso = surface.anisotropy.clamp(-0.95, 0.95);
         let ax = (alpha * (1.0 + aniso)).max(0.002);
         let ay = (alpha * (1.0 - aniso)).max(0.002);
-        ggx_d_aniso(ndoth, t.dot(h), b.dot(h), ax, ay)
+        match (direction(t), direction(b)) {
+            (Some(t), Some(b)) => ggx_d_aniso(ndoth, t.dot(h), b.dot(h), ax, ay),
+            (None, _) | (Some(_), None) => ggx_d(ndoth, alpha),
+        }
     } else {
         ggx_d(ndoth, alpha)
     };
@@ -299,6 +318,13 @@ pub fn sample_ggx_vndf(
     u1: f64,
     u2: f64,
 ) -> Vec3 {
+    // A degenerate frame has no defined reflection. Use the unit normal, or Z for a missing normal.
+    let Some(n) = direction(n) else {
+        return Vec3::new(0.0, 0.0, 1.0);
+    };
+    let (Some(v), Some(t), Some(b)) = (direction(v), direction(t), direction(b)) else {
+        return n;
+    };
     let rough = unit(roughness).max(0.03);
     let alpha = rough * rough;
     let (ax, ay) = if anisotropy.abs() > 1e-3 {
@@ -341,9 +367,7 @@ pub fn sample_ggx_vndf(
         .unwrap_or(Vec3::new(0.0, 0.0, 1.0));
 
     // 5. Transform `h` back to world space and reflect `-v` across `h`.
-    // A degenerate frame has no defined reflection. Use the unit normal, or Z for a missing normal.
-    let normal = n.normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
-    let h_world = (t * h_local.x + b * h_local.y + n * h_local.z).normalized().unwrap_or(normal);
+    let h_world = direction(t * h_local.x + b * h_local.y + n * h_local.z).unwrap_or(n);
     let vdoth = v.dot(h_world).max(1e-4);
-    (h_world * (2.0 * vdoth) - v).normalized().unwrap_or(normal)
+    (h_world * (2.0 * vdoth) - v).normalized().unwrap_or(n)
 }

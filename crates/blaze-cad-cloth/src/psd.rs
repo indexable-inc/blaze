@@ -123,6 +123,7 @@ fn project_out_of_body(col: &MeshCollider<'_>, mut p: Vec3, target_clear: f64, m
         } else if prev_n.dot(q.normal) < 0.25 {
             let bis = prev_n + q.normal;
             let bl = bis.length();
+            if !bl.is_finite() { return Err(Invalid("PSD contact bisector")); }
             if bl > 0.10 {
                 bis * (1.0 / bl)
             } else {
@@ -160,6 +161,16 @@ pub fn compute_psd_corrective_deltas<'a>(
     if !bind_garment.valid_topology() || bind_garment.tri_layer.len() != bind_garment.triangles.len()
         || bind_garment.rigid_anchor.len() != bind_garment.positions.len() || body_glb.triangles.is_empty() {
         return Err(Invalid("PSD mesh dimensions"));
+    }
+    // Validate before allocating the solver arrays. Leave one cell on each side
+    // for the signed neighbor offsets used during patch transfer.
+    let radius = 0.036;
+    let inv_cell = 1.0 / radius;
+    for &p in bind_garment.positions.iter() {
+        let extent = p.x.abs().max(p.y.abs()).max(p.z.abs()) * inv_cell;
+        if !extent.is_finite() || extent >= i32::MAX as f64 {
+            return Err(Invalid("PSD grid coordinate"));
+        }
     }
     check_skin(bind_garment.positions.len(), &weights.joints_0, &weights.weights_0, body_glb.joints.len())?;
     let posed = pose_body_canonical(body_glb, pose, scratch)?;
@@ -307,6 +318,7 @@ pub fn compute_psd_corrective_deltas<'a>(
                 act = 1.0;
             }
             let moved = (lbs_pos[i] - bind_garment.positions[i]).length();
+            if !moved.is_finite() { return Err(Invalid("PSD motion overflow")); }
             if moved > 0.003 {
                 act = act.max(((moved - 0.003) / 0.025).clamp(0.0, 1.0));
             }
@@ -533,19 +545,11 @@ pub fn compute_psd_corrective_deltas<'a>(
     //    `knee_patch`) via a deterministic sorted spatial grid so patches ride cleanly with the
     //    relaxed host fabric with zero floating corners or cloth poke-through!
     // One neighbor in each direction covers the entire support radius.
-    let radius = 0.036;
-    let inv_cell = 1.0 / radius;
-    for &p in bind_garment.positions.iter() {
-        if p.x.abs().max(p.y.abs()).max(p.z.abs()) * inv_cell >= i32::MAX as f64 {
-            return Err(Invalid("PSD grid coordinate"));
-        }
-    }
     let cell_key = |p: Vec3| -> (i32, i32, i32) {
-        (
-            blaze_math::floor(p.x * inv_cell) as i32,
-            blaze_math::floor(p.y * inv_cell) as i32,
-            blaze_math::floor(p.z * inv_cell) as i32,
-        )
+        let coordinate = |x: f64| {
+            blaze_math::floor(x * inv_cell).clamp((i32::MIN + 1) as f64, (i32::MAX - 1) as f64) as i32
+        };
+        (coordinate(p.x), coordinate(p.y), coordinate(p.z))
     };
     let mut cloth_grid = Vec::new_in(scratch);
     for i in 0..n_verts {

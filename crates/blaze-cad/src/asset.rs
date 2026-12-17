@@ -787,12 +787,12 @@ impl Show for AssetReport<'_> {
             }
             out.put_byte(b'\t');
             match p.fidelity.and_then(|fc| fc.metrics.bevel_retention) {
-                Some(r) => {
+                Some(r) if r.is_finite() => {
                     let pct = (r.clamp(0.0, 2.0) * 100.0 + 0.5) as u64;
                     out.int(pct);
                     out.put_byte(b'%');
                 }
-                None => out.put_byte(b'-'),
+                Some(_) | None => out.put_byte(b'-'),
             }
             out.put_byte(b'\t');
             out.int(p.lod_count);
@@ -1115,6 +1115,10 @@ impl GameAsset<'_> {
         opts: FlecsOpts<'p, '_, '_>,
     ) -> Result<Vec<u8, Alloc<'p>>, ModelError> {
         let s = opts.scratch;
+        let names = unique_part_index(&self.parts, |p| p.name, s)?;
+        if sockets.iter().any(|ps| for_part(&names, ps.part).is_empty()) {
+            return Err(ModelError::Argument { function: "export_flecs_prefab", arg: "sockets", accepted: "an existing part name" });
+        }
         let mut all_sockets: Vec<Socket<'_>, Alloc<'_>> = Vec::new_in(s);
         let mut sock_ranges: Vec<(usize, usize), Alloc<'_>> = Vec::new_in(s);
         sock_ranges.try_reserve(self.parts.len()).map_err(|_| ModelError::Alloc { what: "flecs socket ranges" })?;
@@ -1128,10 +1132,6 @@ impl GameAsset<'_> {
                     .map_err(|_| ModelError::Alloc { what: "flecs sockets" })?;
             }
             sock_ranges.try_push((start, all_sockets.len())).map_err(|_| ModelError::Alloc { what: "flecs socket ranges" })?;
-        }
-
-        if all_sockets.len() != sockets.len() {
-            return Err(ModelError::Argument { function: "export_flecs_prefab", arg: "sockets", accepted: "an existing part name" });
         }
 
         let mut nodes: Vec<blaze_cad_out::Part<'_>, Alloc<'_>> = Vec::new_in(s);
@@ -1249,12 +1249,16 @@ pub fn allocate_budgets<'a>(
             floor_sum += u64::from(inp.natural_triangles.min(min_part_triangles));
         }
     }
-    let floor_scale = if floor_sum > remaining && floor_sum > 0 { (remaining as f64) / (floor_sum as f64) } else { 1.0 };
-
     let mut assigned = 0u64;
     for (i, inp) in inputs.iter().enumerate() {
         if inp.explicit_cap.is_none() {
-            let f = ((f64::from(inp.natural_triangles.min(min_part_triangles)) * floor_scale) as u32).min(inp.natural_triangles);
+            let floor = inp.natural_triangles.min(min_part_triangles);
+            // Both factors fit in u32, and scaling down cannot exceed the floor.
+            let f = if floor_sum > remaining {
+                (u64::from(floor) * remaining / floor_sum) as u32
+            } else {
+                floor
+            };
             out[i] = f;
             assigned += u64::from(f);
         }
@@ -1275,7 +1279,10 @@ pub fn allocate_budgets<'a>(
                 weight_sum += score;
             }
         }
-        if !(weight_sum > 0.0) {
+        if !weight_sum.is_finite() {
+            return Err(ModelError::Argument { function: "allocate_budgets", arg: "weight", accepted: "finite weighted sum" });
+        }
+        if weight_sum <= 0.0 {
             break;
         }
         let mut added_any = false;
@@ -1284,7 +1291,11 @@ pub fn allocate_budgets<'a>(
             if inp.explicit_cap.is_none() && out[i] < inp.natural_triangles {
                 let w = f64::from(inp.weight);
                 let score = w * blaze_math::pow(f64::from(inp.natural_triangles.max(1)), 0.75);
-                let share = ((pool * (score / weight_sum)) as u64).min(surplus);
+                let share = pool * (score / weight_sum);
+                if !share.is_finite() {
+                    return Err(ModelError::Argument { function: "allocate_budgets", arg: "weight", accepted: "finite triangle share" });
+                }
+                let share = share.clamp(0.0, surplus as f64) as u64;
                 let room = u64::from(inp.natural_triangles - out[i]);
                 let give = share.min(room);
                 if give > 0 {
@@ -1325,6 +1336,21 @@ fn part_index<'a, T>(
     }
     index.sort_unstable_by_key(|&entry| entry);
     Ok(index)
+}
+
+fn unique_part_index<'a, T>(
+    parts: &[T],
+    name: impl Fn(&T) -> Name,
+    alloc: Alloc<'a>,
+) -> Result<Vec<(NameKey, usize), Alloc<'a>>, ModelError> {
+    let names = part_index(parts, name, alloc)?;
+    for pair in names.windows(2) {
+        let (key, _) = pair[0];
+        if key == pair[1].0 {
+            return Err(ModelError::DuplicateName { name: key.0 });
+        }
+    }
+    Ok(names)
 }
 
 fn for_part(index: &[(NameKey, usize)], name: Name) -> &[(NameKey, usize)] {
@@ -1390,18 +1416,13 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         });
     }
     let s = o.scratch;
-    if parts.len() > u32::MAX as usize {
-        return Err(ModelError::TooManyParts { most: u32::MAX });
+    if parts.len() > o.limits.most_parts as usize {
+        return Err(ModelError::Glb(blaze_cad_out::GlbError::TooManyParts { parts: parts.len(), most: o.limits.most_parts }));
     }
     let requested_features = u32::try_from(o.features.len()).map_err(|_| ModelError::Argument {
         function: "build_game_asset", arg: "features", accepted: "a count representable by u32",
     })?;
-    let names = part_index(parts, |p| p.name, s)?;
-    for pair in names.windows(2) {
-        if pair[0].0 == pair[1].0 {
-            return Err(ModelError::DuplicateName { name: parts[pair[0].1].name });
-        }
-    }
+    let names = unique_part_index(parts, |p| p.name, s)?;
     let mut feature_names = BTreeSet::new_in(s);
     for pf in o.features {
         if !plant.has(PublishPlant::IgnoreUnknownFeaturePart) && for_part(&names, pf.part).is_empty() {

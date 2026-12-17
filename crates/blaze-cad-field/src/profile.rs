@@ -98,7 +98,7 @@ impl Seg {
     fn arc(a: [i64; 2], b: [i64; 2], sweep: Angle) -> Option<Seg> {
         let (x0, y0, x1, y1) = (nm(a[0]), nm(a[1]), nm(b[0]), nm(b[1]));
         let bulge = blaze_math::tan(sweep.as_radians() / 4.0);
-        if !bulge.is_finite() || bulge == 0.0 {
+        if !bulge.is_finite() || bulge.abs() < f64::MIN_POSITIVE {
             return None;
         }
         let (ex, ey) = (x1 - x0, y1 - y0);
@@ -201,7 +201,7 @@ pub(crate) fn reduce(
         }
         Profile::Superellipse { width, height, exponent } => {
             let (w, h, bounds) = dimensions(width, height)?;
-            if !(exponent >= 1.0 && exponent <= 1000.0) {
+            if !exponent.is_finite() || !(1.0..=1000.0).contains(&exponent) {
                 return Err(bad("exponent", Value::Ratio(exponent), "from 1 (a diamond) to 1000"));
             }
             let e_ppm = core::f64::math::round(exponent * 1e6) as i64;
@@ -310,7 +310,7 @@ pub(crate) fn reduce(
             for k in 0..(2 * n - 1) {
                 let (i, upper) = if k < n { (n - 1 - k, true) } else { (k - n + 1, false) };
                 let beta = core::f64::consts::PI * f64::from(i) / f64::from(n - 1);
-                let x = (1.0 - blaze_math::cos(beta)) * 0.5;
+                let x = ((1.0 - blaze_math::cos(beta)) * 0.5).clamp(0.0, 1.0);
                 let pt = naca_point(m, pp, t, x, upper);
                 let q = [snap_nm(pt.x * cf), snap_nm(pt.y * cf)];
                 grow2(&mut bounds, q);
@@ -411,11 +411,14 @@ fn naca_point(m: f64, p: f64, t: f64, x: f64, upper: bool) -> Vec2 {
 /// and the unit direction of its gradient. Lines and arcs; the sign is by crossings of the
 /// chords, with each arc's circular segment flipping it.
 pub(crate) fn path_field(rows: &[f64], x: f64, y: f64) -> (f64, f64, f64) {
+    if !x.is_finite() || !y.is_finite() {
+        return (f64::NAN, 0.0, 0.0);
+    }
     // Path coordinates are bounded by the nm grid and arc radii by the
     // microarcsecond sweep grid (< 1e23 m). Beyond this threshold their
     // contribution is below one ulp and squared distances could overflow.
     let scale = x.abs().max(y.abs());
-    if scale > 1e150 && scale.is_finite() {
+    if scale > 1e150 {
         let (sx, sy) = (x / scale, y / scale);
         let norm = blaze_math::sqrt(sx * sx + sy * sy);
         return ((scale * norm).min(f64::MAX), sx / norm, sy / norm);
@@ -433,7 +436,7 @@ pub(crate) fn path_field(rows: &[f64], x: f64, y: f64) -> (f64, f64, f64) {
     for r in rows.chunks_exact(SEG_WIDTH) {
         let (x0, y0, x1, y1, cx, cy, rad, b) = (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
         if (y0 > y) != (y1 > y) {
-            let xi = x0 + (y - y0) * (x1 - x0) / (y1 - y0);
+            let xi = x0 + ((y - y0) / (y1 - y0)) * (x1 - x0);
             if x < xi {
                 inside = !inside;
             }
@@ -442,7 +445,7 @@ pub(crate) fn path_field(rows: &[f64], x: f64, y: f64) -> (f64, f64, f64) {
         if b == 0.0 {
             let (px, py) = (x - x0, y - y0);
             let ee = ex * ex + ey * ey;
-            let t = if ee > 0.0 { ((px * ex + py * ey) / ee).clamp(0.0, 1.0) } else { 0.0 };
+            let t = if ee > 0.0 { (px * ex + py * ey).clamp(0.0, ee) / ee } else { 0.0 };
             let (qx, qy) = (px - ex * t, py - ey * t);
             consider(qx * qx + qy * qy, qx, qy, &mut best);
         } else {
@@ -456,7 +459,7 @@ pub(crate) fn path_field(rows: &[f64], x: f64, y: f64) -> (f64, f64, f64) {
             };
             let qq = qx * qx + qy * qy;
             let ql = blaze_math::sqrt(qq);
-            if in_sector && ql > 0.0 {
+            if in_sector && ql.is_finite() && ql > 0.0 {
                 let gap = ql - rad;
                 consider(gap * gap, qx / ql * gap, qy / ql * gap, &mut best);
             } else {
@@ -471,6 +474,6 @@ pub(crate) fn path_field(rows: &[f64], x: f64, y: f64) -> (f64, f64, f64) {
         }
     }
     let d = blaze_math::sqrt(best);
-    let (gx, gy) = if d > 0.0 { (dx / d, dy / d) } else { (0.0, 0.0) };
+    let (gx, gy) = if d.is_finite() && d > 0.0 { (dx / d, dy / d) } else { (0.0, 0.0) };
     if inside { (-d, -gx, -gy) } else { (d, gx, gy) }
 }

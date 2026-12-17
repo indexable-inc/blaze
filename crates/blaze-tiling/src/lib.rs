@@ -1010,8 +1010,9 @@ fn partition(start: f32, end: f32, gap: f32, ratio: f32) -> (f32, f32, f32, f32)
     let gap = f64::from(gap).min(span * 0.25);
     let available = span - gap;
     let width = available * f64::from(ratio);
-    let width = if available >= 2.0 && width < 8_388_608.0 {
-        f64::from((width + 0.5) as u32).clamp(1.0, available - 1.0)
+    let width = if available >= 2.0 && width.is_finite() && width < 8_388_608.0 {
+        let rounded = (width + 0.5).clamp(0.0, 8_388_608.0) as u32;
+        f64::from(rounded).clamp(1.0, available - 1.0)
     } else {
         width
     };

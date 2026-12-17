@@ -55,9 +55,18 @@ pub struct Placement {
     shift: [i64; 3],
 }
 
-fn snap(v: f64) -> i64 {
-    // Every entry of a rotation is in [-1, 1], so the product is far inside i64.
-    core::f64::math::round(v * PER_UNIT) as i64
+// Infallible grid operations saturate on overflow. The positive endpoint
+// rounds up to 2^63 as f64 and must never reach the integer cast.
+fn snap(units: f64) -> i64 {
+    if units >= i64::MAX as f64 {
+        i64::MAX
+    } else if units <= i64::MIN as f64 {
+        i64::MIN
+    } else if units.is_finite() {
+        core::f64::math::round(units) as i64
+    } else {
+        0 // NaN has no direction on the grid.
+    }
 }
 
 /// Same strict bound as blaze_units::exact::to_grid, after conversion to grid units.
@@ -66,7 +75,7 @@ pub(crate) fn fits_grid(value: f64) -> bool {
 }
 
 pub(crate) fn snap_nm(v: f64) -> i64 {
-    core::f64::math::round(v * 1e9) as i64
+    snap(v * 1e9)
 }
 
 impl Placement {
@@ -118,8 +127,12 @@ impl Placement {
 
     /// This placement with its shift multiplied by `factor` and rounded to the nanometre: what
     /// a placement becomes when hoisted above a uniform scale by `factor` (the only rounding a
-    /// hoist does, at most half a nanometre per axis).
+    /// hoist does, at most half a nanometre per axis). Non-finite factors
+    /// leave the placement unchanged. Overflow saturates at the grid limits.
     pub fn with_shift_scaled(&self, factor: f64) -> Placement {
+        if !factor.is_finite() {
+            return *self;
+        }
         let s = self.shift_m() * factor;
         Placement { linear: self.linear, shift: [snap_nm(s.x), snap_nm(s.y), snap_nm(s.z)] }
     }
@@ -141,7 +154,7 @@ impl Placement {
         let mut linear = [[0; 3]; 3];
         for (i, row) in linear.iter_mut().enumerate() {
             for (j, v) in row.iter_mut().enumerate() {
-                *v = snap(m.rows[i][j]);
+                *v = snap(m.rows[i][j] * PER_UNIT);
             }
         }
         Placement { linear, shift }

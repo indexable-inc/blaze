@@ -58,6 +58,9 @@ pub fn linear_to_srgb(c: f64) -> f64 {
 /// Quantize a normalized `[0, 1]` channel to `u8`, rounded to nearest-even.
 #[inline]
 pub fn quantize_u8(v: f64) -> u8 {
+    if !v.is_finite() {
+        return 0;
+    }
     let scaled = core::f64::math::round_ties_even(unit(v) * 255.0);
     scaled.clamp(0.0, 255.0) as u8
 }

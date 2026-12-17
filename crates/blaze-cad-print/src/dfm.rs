@@ -531,22 +531,24 @@ pub fn audit_assembly_dfm(
     opts: DfmOpts<'_, '_>,
     scratch: Alloc<'_>,
 ) -> Result<ClearanceCheck, PrintError> {
-    if meshes.len() > idx(opts.limits.most_parts) {
+    let most_parts = opts.limits.most_parts.min(PrintLimits::SHIPPED.most_parts);
+    let most_triangles = opts.limits.most_triangles.min(PrintLimits::SHIPPED.most_triangles);
+    if meshes.len() > idx(most_parts) {
         return Err(PrintError::LimitExceeded {
             what: "assembly parts",
             got: meshes.len().widen_to::<u64>(),
-            most: u64::from(opts.limits.most_parts),
+            most: u64::from(most_parts),
         });
     }
     let req = opts.min_clearance.unwrap_or(opts.material.recommended_clearance);
     let mut total = 0u64;
     for view in meshes {
         total += u64::from(view.triangle_count());
-        if total > u64::from(opts.limits.most_triangles) {
+        if total > u64::from(most_triangles) {
             return Err(PrintError::LimitExceeded {
                 what: "assembly triangles",
                 got: total,
-                most: u64::from(opts.limits.most_triangles),
+                most: u64::from(most_triangles),
             });
         }
         validate_opts("audit_assembly_dfm", view, &opts)?;
@@ -719,13 +721,15 @@ pub fn audit_clearance_assembly_sdf(
     clearance: Length,
     scratch: Alloc<'_>,
 ) -> Result<ClearanceCheck, PrintError> {
-    let n = parts.len().narrow::<u32>().map_err(|_| PrintError::LimitExceeded {
-        what: "SDF parts", got: parts.len().widen_to::<u64>(), most: u64::from(u32::MAX),
-    })?;
-    let pairs = u64::from(n) * u64::from(n.saturating_sub(1)) / 2;
-    let pairs = pairs.narrow::<u32>().map_err(|_| PrintError::LimitExceeded {
-        what: "SDF part pairs", got: pairs, most: u64::from(u32::MAX),
-    })?;
+    if parts.len() > idx(PrintLimits::SHIPPED.most_parts) {
+        return Err(PrintError::LimitExceeded {
+            what: "SDF parts",
+            got: parts.len().widen_to::<u64>(),
+            most: u64::from(PrintLimits::SHIPPED.most_parts),
+        });
+    }
+    let n = len_u32(parts.len());
+    let pairs = n * n.saturating_sub(1) / 2;
     let checked = no_interference_assembly(
         graph,
         parts,
@@ -829,6 +833,26 @@ fn canon_f32_bits(x: f32) -> u32 {
 }
 
 pub(crate) fn validate_opts(fn_name: &'static str, view: &MeshView<'_>, opts: &DfmOpts<'_, '_>) -> Result<(), PrintError> {
+    let tris = view.triangle_count();
+    if tris == 0 {
+        return Err(PrintError::EmptyMesh { function: fn_name });
+    }
+    let most_triangles = opts.limits.most_triangles.min(PrintLimits::SHIPPED.most_triangles);
+    if tris > most_triangles {
+        return Err(PrintError::LimitExceeded {
+            what: "mesh triangles",
+            got: u64::from(tris),
+            most: u64::from(most_triangles),
+        });
+    }
+    // Welding also allocates keys and indices for unreferenced positions.
+    if view.vertex_count() > crate::MAX_VERTICES {
+        return Err(PrintError::LimitExceeded {
+            what: "mesh vertices",
+            got: u64::from(view.vertex_count()),
+            most: u64::from(crate::MAX_VERTICES),
+        });
+    }
     crate::profiles::validate_profiles(opts.printer, opts.material)?;
     if opts.plate_tolerance.as_m() < 0.0 || opts.min_clearance.is_some_and(|v| v.as_m() < 0.0)
         || opts.limits.most_layers == 0
@@ -843,22 +867,11 @@ pub(crate) fn validate_opts(fn_name: &'static str, view: &MeshView<'_>, opts: &D
     if !view.triangles().iter().flatten().all(|&i| view.positions()[idx(i)].iter().all(|v| v.abs() <= 1e9)) {
         return Err(PrintError::Argument { function: fn_name, arg: "positions", accepted: "finite coordinates within ±1e9 m" });
     }
-    let tris = view.triangle_count();
-    if tris != 0 && opts.printer.exclusion_zones.len() > idx(u32::MAX / tris) {
+    if opts.printer.exclusion_zones.len() > idx(u32::MAX / tris) {
         return Err(PrintError::LimitExceeded {
             what: "exclusion zones for this triangle count",
             got: opts.printer.exclusion_zones.len().widen_to::<u64>(),
             most: u64::from(u32::MAX / tris),
-        });
-    }
-    if tris == 0 {
-        return Err(PrintError::EmptyMesh { function: fn_name });
-    }
-    if tris > opts.limits.most_triangles {
-        return Err(PrintError::LimitExceeded {
-            what: "mesh triangles",
-            got: u64::from(tris),
-            most: u64::from(opts.limits.most_triangles),
         });
     }
     if let Some(lh) = opts.layer_height {
@@ -977,7 +990,7 @@ pub(crate) fn with_tri_geom<R>(
         let cr = e1.cross(e2);
         let len = cr.length();
         let area = 0.5 * len;
-        let normal = if len > 0.0 && len.is_finite() { cr * (1.0 / len) } else { Vec3::ZERO };
+        let normal = if len.is_finite() && len >= f64::MIN_POSITIVE { cr * (1.0 / len) } else { Vec3::ZERO };
         total_area += area;
 
         let lo_z = p0.z.min(p1.z).min(p2.z);
@@ -1054,7 +1067,12 @@ pub(crate) fn with_triangle_adjacency<R>(
     }
 
     let mut halves: Vec<HalfEdge, Alloc<'_>> = Vec::new_in(scratch);
-    halves.try_reserve_exact(tcount * 3)?;
+    let half_count = tcount.checked_mul(3).ok_or(PrintError::LimitExceeded {
+        what: "mesh half-edges",
+        got: u64::from(view.triangle_count()) * 3,
+        most: u64::from(PrintLimits::SHIPPED.most_triangles) * 3,
+    })?;
+    halves.try_reserve_exact(half_count)?;
     for (ti, tri) in view.triangles().iter().enumerate() {
         let t = len_u32(ti);
         let s = [spot_of[idx(tri[0])], spot_of[idx(tri[1])], spot_of[idx(tri[2])]];
@@ -1245,8 +1263,17 @@ pub(crate) fn check_overhangs(geom: &TriGeomView<'_>, material: &MaterialProfile
 
 /// Never enlarge layers silently when a sweep exceeds the configured budget.
 fn layer_count_for(geom: &TriGeomView<'_>, height: f64, most: u32) -> Result<u32, PrintError> {
+    if !height.is_finite() || height < 1e-9 || most == 0 {
+        return Err(PrintError::Argument {
+            function: "layer_count_for",
+            arg: "layers",
+            accepted: "a positive layer budget and finite height of at least one nanometre",
+        });
+    }
+    // Allow fine custom slices while bounding layer tables independently of caller limits.
+    let most = most.min(1 << 20);
     let count = (geom.max.z - geom.min.z) / height;
-    if count > f64::from(most) {
+    if !count.is_finite() || count > f64::from(most) {
         return Err(PrintError::LimitExceeded {
             what: "print layers",
             got: u64::from(f64_ceil_to_u32(count, u32::MAX)).max(u64::from(most) + 1),
@@ -1346,10 +1373,11 @@ pub(crate) fn detect_floating_islands_faces<'s>(
 
             let mut touches_supported = false;
             let mut inherited_island = 0u32;
-            let mut head = 0usize;
-            while head < comp.len() {
+            for head in 0..tcount {
+                if head == comp.len() {
+                    break;
+                }
                 let cur = idx(comp[head]);
-                head += 1;
                 let a0 = idx(adj.offsets[cur]);
                 let a1 = idx(adj.offsets[cur + 1]);
                 for a in a0..a1 {
@@ -1440,7 +1468,8 @@ fn check_floating_islands(
 }
 
 /// The median of each subslice owns its subtree bounds. Median partitioning
-/// halves the recursion depth's remaining input even with identical anchors.
+/// halves the input even with identical anchors. At most 6 entries per
+/// triangle and 2^22 triangles give at most 25 nonempty levels.
 struct Anchor {
     point: Vec2,
     lo: Vec2,
@@ -1549,13 +1578,14 @@ pub(crate) fn detect_bridges_and_ceilings_faces<'s>(
         visited[seed] = true;
         push(&mut patch, len_u32(seed))?;
 
-        let mut head = 0usize;
         let mut patch_area = 0.0f64;
         let mut centroid_xy = Vec2::new(0.0, 0.0);
 
-        while head < patch.len() {
+        for head in 0..tcount {
+            if head == patch.len() {
+                break;
+            }
             let cur = idx(patch[head]);
-            head += 1;
             let a = geom.areas[cur];
             let c = geom.centroid(cur);
             patch_area += a;
@@ -1596,7 +1626,7 @@ pub(crate) fn detect_bridges_and_ceilings_faces<'s>(
             }
         }
 
-        if patch_area <= 0.0 {
+        if !patch_area.is_finite() || patch_area < f64::MIN_POSITIVE {
             continue;
         }
         let center_xy = centroid_xy * (1.0 / patch_area);
@@ -1606,7 +1636,7 @@ pub(crate) fn detect_bridges_and_ceilings_faces<'s>(
         for &anchor in anchor_pts.iter() {
             let d = anchor - center_xy;
             let len = d.length();
-            if len > 1e-9 {
+            if len.is_finite() && len > 1e-9 {
                 push(&mut tree, Anchor::new(d * (1.0 / len)))?;
             }
         }
@@ -1637,7 +1667,7 @@ pub(crate) fn detect_bridges_and_ceilings_faces<'s>(
                     max_nearest_sq = max_nearest_sq.max(Anchor::nearest_sq(&tree, p, f64::INFINITY));
                 }
             }
-            let span = 2.0 * blaze_math::sqrt(max_nearest_sq);
+            let span = 2.0 * sqrt(max_nearest_sq.max(0.0));
             if span > max_bridge_span_m {
                 max_bridge_span_m = span;
             }
@@ -1745,8 +1775,8 @@ pub(crate) fn check_min_wall_mesh(geom: &TriGeomView<'_>, material: &MaterialPro
     }
 }
 
-// Preorder BVH. Median partition bounds recursion depth even for coincident
-// centroids. A missed box skips its whole subtree without a traversal stack.
+// Preorder BVH. Halving at most 2^22 faces down to leaves of 8 takes
+// at most 19 splits. A missed box skips its whole subtree.
 struct TriNode {
     min: Vec3,
     max: Vec3,
@@ -1810,7 +1840,12 @@ impl TriNode {
             let d = dir.to_array()[i];
             let lo = self.min.to_array()[i] - origin.to_array()[i];
             let hi = self.max.to_array()[i] - origin.to_array()[i];
-            if d == 0.0 {
+            if !d.is_finite() {
+                return false;
+            }
+            // Mesh diameter plus padding is below 1e10 m. Treat directions
+            // that could overflow a slab quotient as parallel.
+            if d.abs() <= 1e10 / f64::MAX {
                 if lo > 0.0 || hi < 0.0 {
                     return false;
                 }
@@ -1889,14 +1924,16 @@ pub(crate) fn compute_volume_and_com(geom: &TriGeomView<'_>, verified: Option<&V
     if vol > 1e-15 && vol.is_finite() {
         return (vol, o + first * (1.0 / vol));
     }
-    let mut area_sum = 0.0f64;
     let mut weighted = Vec3::ZERO;
     for t in 0..geom.len() {
         let c = geom.centroid(t);
         weighted = weighted + c * geom.areas[t];
-        area_sum += geom.areas[t];
     }
-    let com = if area_sum > 0.0 { weighted * (1.0 / area_sum) } else { o };
+    let com = if geom.total_area.is_finite() && geom.total_area >= f64::MIN_POSITIVE {
+        weighted * (1.0 / geom.total_area)
+    } else {
+        o
+    };
     (0.0, com)
 }
 
@@ -2010,6 +2047,7 @@ fn check_clearance_in_mesh(
     most_parts: u32,
     scratch: Alloc<'_>,
 ) -> Result<ClearanceCheck, PrintError> {
+    let most_parts = most_parts.min(PrintLimits::SHIPPED.most_parts);
     let parts = view.parts();
     if parts.is_empty() {
         return Ok(empty_clearance(0, req));
@@ -2203,7 +2241,7 @@ fn aabb_gap(amin: Vec3, amax: Vec3, bmin: Vec3, bmax: Vec3) -> f64 {
     let dx = (bmin.x - amax.x).max(amin.x - bmax.x).max(0.0);
     let dy = (bmin.y - amax.y).max(amin.y - bmax.y).max(0.0);
     let dz = (bmin.z - amax.z).max(amin.z - bmax.z).max(0.0);
-    sqrt(dx * dx + dy * dy + dz * dz)
+    sqrt((dx * dx + dy * dy + dz * dz).max(0.0))
 }
 
 #[inline]
@@ -2223,7 +2261,7 @@ fn ray_tri_hit(orig: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f64> 
     let e2 = c - a;
     let pvec = dir.cross(e2);
     let det = e1.dot(pvec);
-    if !det.is_finite() || det.abs() <= 1e-14 * e1.length() * e2.length() {
+    if !det.is_finite() || det.abs() <= (1e-14 * e1.length() * e2.length()).max(f64::MIN_POSITIVE) {
         return None;
     }
     let inv_det = 1.0 / det;
@@ -2300,7 +2338,7 @@ fn signed_distance_inside_convex_hull(p: Vec2, hull: &[Vec2]) -> f64 {
         let b = hull[(i + 1) % n];
         let e = b - a;
         let elen = e.length();
-        if elen <= 1e-12 {
+        if !elen.is_finite() || elen <= 1e-12 {
             continue;
         }
         let d = e.cross(p - a) / elen;
@@ -2319,7 +2357,7 @@ fn tri_tri_distance(a: [Vec3; 3], b: [Vec3; 3]) -> f64 {
         for &(p0, p1) in edges {
             let d = p1 - p0;
             let len = d.length();
-            if len > 0.0 {
+            if len.is_finite() && len >= f64::MIN_POSITIVE {
                 let dir = d * (1.0 / len);
                 if ray_tri_hit(p0, dir, triangle[0], triangle[1], triangle[2]).is_some_and(|t| t <= len) {
                     return 0.0;

@@ -63,6 +63,9 @@ const GEODESIC_STEPS: usize = 4;
 /// Maximum UV gutter dilation passes in [`bake_surface_maps`] (rule 18).
 const MAX_GUTTER_PASSES: u32 = 64;
 
+/// Three RGBA maps, coverage and gutter scratch alone cost 26 bytes per pixel.
+const MAX_BAKE_SIZE: u32 = 4096;
+
 /// Default glyph box width as a fraction of cap height.
 const GLYPH_W: f64 = 0.65;
 
@@ -88,7 +91,7 @@ fn canonical_tangent(n: Vec3) -> Vec3 {
 #[inline]
 fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
     let span = edge1 - edge0;
-    if span.abs() <= 1e-18 {
+    if !span.is_finite() || span.abs() <= 1e-18 {
         return if x >= edge1 { 1.0 } else { 0.0 };
     }
     let t = ((x - edge0) / span).clamp(0.0, 1.0);
@@ -98,7 +101,7 @@ fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
 #[inline]
 fn smoothstep_deriv(edge0: f64, edge1: f64, x: f64) -> f64 {
     let span = edge1 - edge0;
-    if span.abs() <= 1e-18 {
+    if !span.is_finite() || span.abs() <= 1e-18 {
         return 0.0;
     }
     let t = (x - edge0) / span;
@@ -127,6 +130,9 @@ fn linear_to_srgb(c: f64) -> f64 {
 /// Quantize a normalized `[0, 1]` channel to `u8`, rounded to nearest-even.
 #[inline]
 fn quantize_u8(v: f64) -> u8 {
+    if !v.is_finite() {
+        return 0;
+    }
     let scaled = core::f64::math::round_ties_even(v.clamp(0.0, 1.0) * 255.0);
     scaled.max(0.0).min(255.0) as u8
 }
@@ -137,7 +143,11 @@ fn dist_sq_segment_2d(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     let ab = b - a;
     let ap = p - a;
     let denom = ab.dot(ab);
-    let t = if denom > 1e-24 { (ap.dot(ab) / denom).clamp(0.0, 1.0) } else { 0.0 };
+    let projection = ap.dot(ab);
+    if !denom.is_finite() || !projection.is_finite() {
+        return f64::INFINITY;
+    }
+    let t = if denom > 1e-24 { projection.clamp(0.0, denom) / denom } else { 0.0 };
     let d = ap - ab * t;
     d.dot(d)
 }
@@ -191,7 +201,7 @@ fn estimate_mesh_tri_curvature(p0: Vec3, p1: Vec3, p2: Vec3, n0: Vec3, n1: Vec3,
     let mut count = 0.0f64;
     for (dp, dn) in edges {
         let len_sq = dp.dot(dp);
-        if len_sq > 1e-18 {
+        if len_sq > 1e-18 && len_sq.is_finite() {
             // Positive for convex edges where normals diverge outward along the edge vector.
             sum += dn.dot(dp) / len_sq;
             count += 1.0;
@@ -627,7 +637,7 @@ impl SvgPath2D<'_> {
         if self.segments.is_empty() {
             Vec2::new(0.0, 0.0)
         } else {
-            (self.min + self.max) * 0.5
+            self.min * 0.5 + self.max * 0.5
         }
     }
 
@@ -956,10 +966,38 @@ pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D<'a>, Mo
     })
 }
 
+fn crosses_svg_ray(a: Vec2, b: Vec2, q: Vec2) -> bool {
+    if (a.y > q.y) == (b.y > q.y) {
+        return false;
+    }
+    if a.x == b.x {
+        return q.x < a.x;
+    }
+    let dy = b.y - a.y;
+    if !dy.is_finite() || dy == 0.0 {
+        return false;
+    }
+    // Straddling endpoints bound this ratio even for nearly horizontal edges.
+    let t = (q.y - a.y) / dy;
+    q.x < (1.0 - t) * a.x + t * b.x
+}
+
+fn svg_distance(min_d2: f64, scale_m: f64, filled: bool, inside: bool, stroke_m: f64) -> f64 {
+    let dist_m = blaze_math::sqrt(min_d2) * scale_m;
+    if !dist_m.is_finite() || (!filled && !stroke_m.is_finite()) {
+        return 1e6;
+    }
+    if filled {
+        if inside { -dist_m } else { dist_m }
+    } else {
+        dist_m - (0.5 * stroke_m).max(1e-6)
+    }
+}
+
 /// Evaluate exact 2D signed distance (metres) to a pre-parsed [`SvgPath2D`], centered at local
 /// `(0, 0)` with `scale_m` metres per SVG unit (Y flipped so upright SVG icons point along `+v`).
 pub fn svg_path_sd(path: &SvgPath2D<'_>, p_m: Vec2, scale_m: f64, filled: bool, stroke_m: f64) -> f64 {
-    if path.segments.is_empty() || !(scale_m > 0.0 && scale_m.is_finite()) {
+    if path.segments.is_empty() || !(scale_m >= f64::MIN_POSITIVE && scale_m.is_finite()) {
         return 1e6;
     }
     let center = path.center();
@@ -974,25 +1012,17 @@ pub fn svg_path_sd(path: &SvgPath2D<'_>, p_m: Vec2, scale_m: f64, filled: bool, 
         if d2 < min_d2 {
             min_d2 = d2;
         }
-        if filled && (seg.a.y > q.y) != (seg.b.y > q.y) {
-            let x_cross = seg.a.x + (q.y - seg.a.y) * (seg.b.x - seg.a.x) / (seg.b.y - seg.a.y);
-            if q.x < x_cross {
-                inside = !inside;
-            }
+        if filled && crosses_svg_ray(seg.a, seg.b, q) {
+            inside = !inside;
         }
     }
-    let dist_m = blaze_math::sqrt(min_d2) * scale_m;
-    if filled {
-        if inside { -dist_m } else { dist_m }
-    } else {
-        dist_m - (0.5 * stroke_m).max(1e-6)
-    }
+    svg_distance(min_d2, scale_m, filled, inside, stroke_m)
 }
 
 /// Zero-allocation streaming 2D signed distance for an unparsed SVG path `d` (used by standalone
 /// [`evaluate_decal`]).
 fn svg_str_sd(d: &str, p_m: Vec2, scale_m: f64, filled: bool, stroke_m: f64) -> f64 {
-    if !(scale_m > 0.0 && scale_m.is_finite()) {
+    if !(scale_m >= f64::MIN_POSITIVE && scale_m.is_finite()) {
         return 1e6;
     }
     let mut min_x = f64::INFINITY;
@@ -1018,7 +1048,7 @@ fn svg_str_sd(d: &str, p_m: Vec2, scale_m: f64, filled: bool, stroke_m: f64) -> 
         return 1e6;
     }
 
-    let center = Vec2::new(0.5 * (min_x + max_x), 0.5 * (min_y + max_y));
+    let center = Vec2::new(0.5 * min_x + 0.5 * max_x, 0.5 * min_y + 0.5 * max_y);
     let inv_s = 1.0 / scale_m;
     let q = Vec2::new(center.x + p_m.x * inv_s, center.y - p_m.y * inv_s);
 
@@ -1031,11 +1061,8 @@ fn svg_str_sd(d: &str, p_m: Vec2, scale_m: f64, filled: bool, stroke_m: f64) -> 
             if d2 < min_d2 {
                 min_d2 = d2;
             }
-            if filled && (a.y > q.y) != (b.y > q.y) {
-                let x_cross = a.x + (q.y - a.y) * (b.x - a.x) / (b.y - a.y);
-                if q.x < x_cross {
-                    inside = !inside;
-                }
+            if filled && crosses_svg_ray(a, b, q) {
+                inside = !inside;
             }
             Ok(())
         },
@@ -1044,12 +1071,7 @@ fn svg_str_sd(d: &str, p_m: Vec2, scale_m: f64, filled: bool, stroke_m: f64) -> 
         return 1e6;
     }
 
-    let dist_m = blaze_math::sqrt(min_d2) * scale_m;
-    if filled {
-        if inside { -dist_m } else { dist_m }
-    } else {
-        dist_m - (0.5 * stroke_m).max(1e-6)
-    }
+    svg_distance(min_d2, scale_m, filled, inside, stroke_m)
 }
 
 /// Measure `(half_u_m, half_v_m)` bounding half-extents of a [`DecalShape`] in metres.
@@ -1321,7 +1343,7 @@ fn project_onto_frame(
         DecalProjection::ConformalArcLength => {
             // Analytic curvature-compensated cylindrical/principal-curvature arc length.
             let arc_axis = |coord: f64, k: f64, n_off: f64| -> (f64, f64) {
-                if k.abs() <= 1e-6 {
+                if !k.is_finite() || k.abs() <= 1e-6 {
                     return (coord, 0.0);
                 }
                 let r = 1.0 / k.abs();
@@ -1374,7 +1396,7 @@ fn project_onto_frame(
                         let d_v = delta.dot(ev);
                         let tan_len = blaze_math::sqrt(d_u * d_u + d_v * d_v);
                         let step_len = delta.length();
-                        if tan_len > 1e-12 && step_len.is_finite() {
+                        if tan_len > 1e-12 && tan_len.is_finite() && step_len.is_finite() {
                             let arc_scale = (step_len / tan_len).min(2.0);
                             u_arc += d_u * arc_scale;
                             v_arc += d_v * arc_scale;
@@ -1963,13 +1985,17 @@ fn hash_lattice_3d(ix: i32, iy: i32, iz: i32) -> f64 {
 }
 
 /// Deterministic 3D quintic value noise returning `(value ∈ [0, 1], analytical_grad)`.
-fn value_noise_3d_grad(p: Vec3) -> (f64, Vec3) {
+fn value_noise_3d_grad(p: Vec3) -> Option<(f64, Vec3)> {
+    if ![p.x, p.y, p.z].iter().all(|v| v.is_finite()) {
+        return None;
+    }
     let fx0 = blaze_math::floor(p.x);
     let fy0 = blaze_math::floor(p.y);
     let fz0 = blaze_math::floor(p.z);
-    let ix = fx0 as i32;
-    let iy = fy0 as i32;
-    let iz = fz0 as i32;
+    let lattice = |v: f64| v.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    let ix = lattice(fx0);
+    let iy = lattice(fy0);
+    let iz = lattice(fz0);
 
     let tx = p.x - fx0;
     let ty = p.y - fy0;
@@ -2005,17 +2031,17 @@ fn value_noise_3d_grad(p: Vec3) -> (f64, Vec3) {
     let gx = dux * (k1 + k4 * uy + k6 * uz + k7 * uy * uz);
     let gy = duy * (k2 + k5 * uz + k4 * ux + k7 * uz * ux);
     let gz = duz * (k3 + k6 * ux + k5 * uy + k7 * ux * uy);
-    (val, Vec3::new(gx, gy, gz))
+    Some((val, Vec3::new(gx, gy, gz)))
 }
 
 /// Deterministic 2-octave fBm 3D value noise returning `(val ∈ [0, 1], analytical_grad)`.
-fn fbm2_3d_grad(p: Vec3) -> (f64, Vec3) {
-    let (v1, g1) = value_noise_3d_grad(p);
+fn fbm2_3d_grad(p: Vec3) -> Option<(f64, Vec3)> {
+    let (v1, g1) = value_noise_3d_grad(p)?;
     let p2 = p * 2.13 + Vec3::new(17.3, 31.7, 47.1);
-    let (v2, g2) = value_noise_3d_grad(p2);
+    let (v2, g2) = value_noise_3d_grad(p2)?;
     let val = (v1 * 0.68 + v2 * 0.32).clamp(0.0, 1.0);
     let grad = g1 * 0.68 + g2 * (0.32 * 2.13);
-    (val, grad)
+    Some((val, grad))
 }
 
 /// Evaluate directional micro-finish and curvature-driven edge wear at 3D point `p` with unit
@@ -2054,7 +2080,7 @@ fn checked_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_curvat
                 let inv_along = 1.0 / (pitch_m * 18.0);
                 let inv_norm = 1.0 / (pitch_m * 4.0);
                 let q = Vec3::new(s_across * inv_across, s_along * inv_along, s_norm * inv_norm);
-                let (nv, ng) = fbm2_3d_grad(q);
+                let (nv, ng) = fbm2_3d_grad(q)?;
 
                 // Subtle periodic micro-groove harmonic modulated by streak noise.
                 let phase = 2.0 * core::f64::consts::PI * s_across * inv_across;
@@ -2070,7 +2096,7 @@ fn checked_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_curvat
                 let grain_m = grain_size.as_m().abs().max(1e-6);
                 let depth_m = depth.as_m().abs();
                 let inv_g = 1.0 / grain_m;
-                let (nv, ng) = fbm2_3d_grad(p * inv_g);
+                let (nv, ng) = fbm2_3d_grad(p * inv_g)?;
                 let raw_grad = ng * (depth_m * inv_g);
                 height_grad_world = raw_grad - n_u * raw_grad.dot(n_u);
                 roughness_delta = (nv - 0.5) * 2.0 * roughness_variation;
@@ -2084,6 +2110,9 @@ fn checked_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_curvat
                 let z_a = rel.dot(ax);
                 let rad = rel - ax * z_a;
                 let r = rad.length();
+                if !r.is_finite() {
+                    return None;
+                }
                 let rad_dir = if r > 1e-12 { rad * (1.0 / r) } else { canonical_tangent(ax) };
 
                 // Concentric tool-feed wave on both end faces (radial) and cylindrical walls (axial).
@@ -2104,7 +2133,7 @@ fn checked_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_curvat
         let inten = wear.intensity.clamp(0.0, 1.0);
         if inten > 0.0 && convex_curvature > 0.0 && wear.curvature_threshold.is_finite() {
             let scale_m = wear.noise_scale.as_m().abs().max(1e-4);
-            let (nv, _) = fbm2_3d_grad(p * (1.0 / scale_m) + Vec3::new(7.1, 13.7, 29.3));
+            let (nv, _) = fbm2_3d_grad(p * (1.0 / scale_m) + Vec3::new(7.1, 13.7, 29.3))?;
             let thr = wear.curvature_threshold.max(1e-3);
             let lo = thr * (0.65 + 0.70 * nv);
             let hi = thr * (1.65 + 0.70 * nv);
@@ -2131,6 +2160,7 @@ fn checked_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_curvat
 #[blaze::args]
 #[derive(Clone, Copy, Debug)]
 pub struct BakeOpts<'a, 's> {
+    /// Square map width in pixels, from 2 through 4096 within `limits.most_pixels`.
     pub size: u32 = 512,
     pub gutter_px: u32 = 4,
     pub bake_cad_normals: bool = true,
@@ -2350,11 +2380,11 @@ pub fn bake_surface_maps<'a>(
     finishes: &[FinishAssignment],
     o: BakeOpts<'a, '_>,
 ) -> Result<BakedMaps<'a>, ModelError> {
-    if o.size < 2 {
+    if !(2..=MAX_BAKE_SIZE).contains(&o.size) {
         return Err(ModelError::Argument {
             function: "bake_surface_maps",
             arg: "size",
-            accepted: "a texture size of at least 2",
+            accepted: "a texture size from 2 through 4096",
         });
     }
     let total_px_u64 = u64::from(o.size) * u64::from(o.size);
@@ -2527,10 +2557,12 @@ pub fn bake_surface_maps<'a>(
         let max_xf = x0.max(x1).max(x2);
         let min_yf = y0.min(y1).min(y2);
         let max_yf = y0.max(y1).max(y2);
-        let min_x = (blaze_math::floor(min_xf).max(0.0) as u32).min(o.size - 1);
-        let max_x = (blaze_math::ceil(max_xf).max(0.0) as u32).min(o.size - 1);
-        let min_y = (blaze_math::floor(min_yf).max(0.0) as u32).min(o.size - 1);
-        let max_y = (blaze_math::ceil(max_yf).max(0.0) as u32).min(o.size - 1);
+        // The finite area check excludes non-finite UVs.
+        let pixel = |v: f64| v.clamp(0.0, f64::from(o.size - 1)) as u32;
+        let min_x = pixel(blaze_math::floor(min_xf));
+        let max_x = pixel(blaze_math::ceil(max_xf));
+        let min_y = pixel(blaze_math::floor(min_yf));
+        let max_y = pixel(blaze_math::ceil(max_yf));
 
         for py in min_y..=max_y {
             let cy = f64::from(py) + 0.5;
@@ -2546,7 +2578,7 @@ pub fn bake_surface_maps<'a>(
                 let bw1 = b1.max(0.0);
                 let bw2 = b2.max(0.0);
                 let bsum = bw0 + bw1 + bw2;
-                if !(bsum > 0.0) {
+                if !bsum.is_finite() || bsum <= 1e-18 {
                     continue;
                 }
                 let inv_bsum = 1.0 / bsum;

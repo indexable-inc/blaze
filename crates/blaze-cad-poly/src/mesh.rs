@@ -20,8 +20,12 @@ use blaze_units::{Area, Length, Volume};
 use crate::PolyError;
 use crate::vec3::{
     add, cross, dot, is_finite_p3, len, u32_len, plus_zero, plus_zero_p3, polygon_centroid, polygon_normal, push_cap,
-    signed_area2, sub, triangulate_face_3d, triangulate_polygon_with_holes,
+    signed_area2, sub, triangulate_face_3d, triangulate_polygon_with_holes, MAX_RING_VERTICES,
 };
+
+// Bound both vertex and corner counts at insertion. Faces, edges and triangles
+// each number at most one per corner, so derived buffers inherit this limit.
+pub(crate) const MAX_MESH_ITEMS: usize = 1 << 22;
 
 /// Persistent topological face lineage identifier preserved across modeling ops.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -184,14 +188,10 @@ impl EdgeAdjacency {
         let n0 = mesh.face_normal(hs[0].face)?;
         let n1 = mesh.face_normal(hs[1].face)?;
         let d = dot(n0, n1);
-        let clamped = if d < -1.0 {
-            -1.0
-        } else if d > 1.0 {
-            1.0
-        } else {
-            d
-        };
-        Some(acos(clamped))
+        if !d.is_finite() {
+            return None;
+        }
+        Some(acos(d.clamp(-1.0, 1.0)))
     }
 
     /// Free all backing buffers into `alloc`.
@@ -461,6 +461,9 @@ impl PolyMesh {
         if !is_finite_p3(p) {
             return Err(PolyError::NonFiniteCoordinate);
         }
+        if self.vertices.len() >= MAX_MESH_ITEMS {
+            return Err(PolyError::InvalidParameter);
+        }
         let id = u32_len(self.vertices.len());
         with alloc = alloc {
             push_cap(&mut self.vertices, plus_zero_p3(p))?;
@@ -472,6 +475,9 @@ impl PolyMesh {
     pub fn add_face(&mut self, verts: &[u32], meta: FaceMeta, alloc: Alloc<'_>) -> Result<u32, PolyError> {
         if verts.len() < 3 {
             return Err(PolyError::DegenerateFace);
+        }
+        if verts.len() > MAX_RING_VERTICES || verts.len() > MAX_MESH_ITEMS - self.face_verts.len() {
+            return Err(PolyError::InvalidParameter);
         }
         let vcount = self.vertex_count();
         for &v in verts {
@@ -928,7 +934,11 @@ impl PolyMesh {
         if self.face_metas().len() != idx(fc) {
             return Err(PolyError::InvalidParameter);
         }
-        let capacity = idx(fc).checked_mul(2).ok_or(PolyError::InvalidParameter)?;
+        // Each n-gon contributes n - 2 triangles.
+        let capacity = idx(fc)
+            .checked_mul(2)
+            .and_then(|offset| self.face_verts.len().checked_sub(offset))
+            .ok_or(PolyError::InvalidParameter)?;
         with alloc = alloc {
             let mut corners: CompactVec<[[f32; 3]; 3]> = CompactVec::try_with_capacity(capacity)?;
             let mut parts: CompactVec<PartId> = match CompactVec::try_with_capacity(capacity) {
@@ -1082,8 +1092,12 @@ impl<'a> DropWith<Alloc<'a>> for PolyMesh {
 
 /// Iterative union-find root lookup with path halving.
 pub(crate) fn dsu_find(parent: &mut [u32], mut x: u32) -> u32 {
-    while parent[idx(x)] != x {
+    // Only roots are linked, so a path visits at most parent.len() nodes.
+    for _ in 0..parent.len() {
         let p = parent[idx(x)];
+        if p == x {
+            break;
+        }
         let gp = parent[idx(p)];
         parent[idx(x)] = gp;
         x = gp;
@@ -1185,7 +1199,7 @@ impl PolyMesh {
 /// Creates a regular `sides`-sided prism centered at the origin with circumradius `radius`
 /// and total height `height` (`sides >= 3`). Top and bottom are true `sides`-gons.
 pub fn prism_poly(radius: Length, height: Length, sides: u32, alloc: Alloc<'_>) -> Result<PolyMesh, PolyError> {
-    if !radius.is_positive() || !height.is_positive() || sides < 3 || sides > u32::MAX / 6 {
+    if !radius.is_positive() || !height.is_positive() || sides < 3 || idx(sides) > MAX_RING_VERTICES {
         return Err(PolyError::InvalidParameter);
     }
     let r = radius.as_m();
@@ -1234,8 +1248,7 @@ pub fn cone_poly(
     if !bottom_radius.is_positive() || top_radius.as_nm() < 0 || !height.is_positive() || segments < 3 {
         return Err(PolyError::InvalidParameter);
     }
-    let corners_per_segment = if top_radius.as_nm() == 0 { 4 } else { 6 };
-    if segments > u32::MAX / corners_per_segment {
+    if idx(segments) > MAX_RING_VERTICES {
         return Err(PolyError::InvalidParameter);
     }
     let rb = bottom_radius.as_m();
@@ -1291,9 +1304,10 @@ pub fn extrude_polygon_2d(
     height: Length,
     alloc: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
-    if outer.len() < 3 || !height.is_positive() {
+    if !height.is_positive() {
         return Err(PolyError::InvalidParameter);
     }
+    let (total_pts, cap_triangles) = crate::vec3::polygon_size(outer.len(), holes)?;
     let outer_area2 = signed_area2(outer);
     if outer_area2 == 0.0 || !outer_area2.is_finite() {
         return Err(PolyError::DegenerateFace);
@@ -1306,26 +1320,6 @@ pub fn extrude_polygon_2d(
 
     with alloc = alloc {
         // Collect normalized 2D points + bottom/top mesh vertex indices.
-        let mut total_pts = outer.len();
-        for hole in holes {
-            if hole.len() < 3 {
-                mesh.free(alloc);
-                return Err(PolyError::InvalidParameter);
-            }
-            total_pts = total_pts.saturating_add(hole.len());
-        }
-        // Four wall corners per point, plus two caps. Each bridge adds
-        // two polygon corners, and each triangulated cap has n - 2 triangles.
-        let caps = if holes.is_empty() {
-            total_pts.saturating_mul(2)
-        } else {
-            total_pts.saturating_add((holes.len() - 1).saturating_mul(2)).saturating_mul(6)
-        };
-        if total_pts.saturating_mul(4).saturating_add(caps) >= idx(u32::MAX) {
-            mesh.free(alloc);
-            return Err(PolyError::InvalidParameter);
-        }
-
         let outer_len = outer.len();
         let mut all_pts2 = CompactVec::new();
         let mut bot_ids = CompactVec::new();
@@ -1402,7 +1396,7 @@ pub fn extrude_polygon_2d(
                 for &(start, len) in hole_ranges.as_slice() {
                     push_cap(&mut hole_slices, &indices[start..start + len])?;
                 }
-                local_tris.try_reserve_exact(total_pts * 2)?;
+                local_tris.try_reserve_exact(cap_triangles)?;
                 self_u32.try_reserve_exact(total_pts)?;
                 for i in 0..total_pts {
                     push_cap(&mut self_u32, u32_len(i))?;

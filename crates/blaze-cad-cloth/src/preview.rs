@@ -62,6 +62,18 @@ pub fn render_studio_preview_png<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<Vec<u8, Alloc<'a>>, PreviewError> {
+    // The renderer allocates before the PNG writer can enforce its own limits.
+    const MAX_PIXELS: u32 = 1 << 24; // 64 MiB of RGBA8 pixels
+    if !width.checked_mul(height).is_some_and(|pixels| (1..=MAX_PIXELS).contains(&pixels)) {
+        return Err(PreviewError::Invalid("empty or oversized preview"));
+    }
+    if fabrics.len() > usize::from(u16::MAX) + 1
+        || [body_pos.len(), boots_pos.len(), garment.positions.len(),
+            body_tris.len(), boots_tris.len(), garment.triangles.len()]
+            .iter().any(|&len| len > crate::MAX_ELEMENTS)
+    {
+        return Err(PreviewError::Invalid("preview mesh or material count"));
+    }
     if garment.normals.len() != garment.positions.len()
         || garment.tri_fabric.len() != garment.triangles.len()
     {
@@ -267,6 +279,9 @@ fn to_mesh_columns<'a>(
     let mut n_out = Vec::new_in(alloc);
     for n in n_acc.iter() {
         let l = n.length();
+        if !l.is_finite() {
+            return Err(PreviewError::Invalid("non-finite body or boot normal"));
+        }
         let u = if l > 1e-12 { *n * (1.0 / l) } else { Vec3::new(0.0, 1.0, 0.0) };
         push(&mut n_out, [u.x as f32, u.y as f32, u.z as f32])?;
     }

@@ -85,6 +85,9 @@ impl PrintLimits {
     };
 }
 
+// An unshared triangle soup needs at most three positions per triangle.
+pub(crate) const MAX_VERTICES: u32 = 3 * PrintLimits::SHIPPED.most_triangles;
+
 /// Typed failures returned by this crate; every variant names what failed and why (rule 3, 19).
 #[derive(Clone, Copy, PartialEq)]
 pub enum PrintError {

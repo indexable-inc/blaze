@@ -272,10 +272,12 @@ pub fn unwrap_uvs_planted<'a>(
         let mut chart_n_sum = scale(seed_n, tri_area[at(seed)].max(1e-18));
         let mut chart_n_unit = seed_n;
 
-        let mut head = tri_start;
-        while head < queue.len() {
+        // Each triangle is marked before enqueueing, so it can enter the queue only once.
+        for head in tri_start..tris.len() {
+            if head == queue.len() {
+                break;
+            }
             let t1 = queue[head];
-            head += 1;
             let n1 = tri_unit_n[at(t1)];
             let count = usize::from(nbr_len[at(t1)]);
             for ni in 0..count {
@@ -321,14 +323,6 @@ pub fn unwrap_uvs_planted<'a>(
     const ABSORB_EDGE_DOT: f64 = 0.35;
     let raw_count = raw_proj_n.len();
     let mut chart_parent = counting(len32(raw_count), s)?;
-    let resolve_root = |parent: &mut [u32], mut x: u32| -> u32 {
-        while parent[at(x)] != x {
-            let p = parent[at(x)];
-            parent[at(x)] = parent[at(p)];
-            x = p;
-        }
-        x
-    };
     for _pass in 0..2 {
         let mut merged_any = false;
         for cid in 0..raw_count {
@@ -342,6 +336,7 @@ pub fn unwrap_uvs_planted<'a>(
             let (s_idx, e_idx) = raw_ranges[cid];
             // A destination's original range excludes its absorbed triangles. Keep
             // that projection fixed so every member retains its facing guarantee.
+            // Thus a destination can never be absorbed and parents are always roots.
             if at(sz) != e_idx - s_idx {
                 continue;
             }
@@ -357,7 +352,7 @@ pub fn unwrap_uvs_planted<'a>(
                     if raw_dst == NONE {
                         continue;
                     }
-                    let dst = resolve_root(&mut chart_parent, raw_dst);
+                    let dst = chart_parent[at(raw_dst)];
                     if at(dst) == cid || raw_size[at(dst)] <= sz {
                         continue;
                     }
@@ -432,7 +427,7 @@ pub fn unwrap_uvs_planted<'a>(
         )?;
     }
     for t in 0..tris.len() {
-        let root_cid = resolve_root(&mut chart_parent, chart_of[t]);
+        let root_cid = chart_parent[at(chart_of[t])];
         let cid = remap[at(root_cid)];
         chart_of[t] = cid;
         let c = &mut charts[at(cid)];

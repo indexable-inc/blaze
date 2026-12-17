@@ -364,10 +364,16 @@ pub struct MaterialProfile {
 }
 
 impl MaterialProfile {
-    /// Bulk solid density as a typed [`Density`].
+    /// Bulk solid density, or zero when the density is nonpositive or unrepresentable in kg/m³.
+    /// Profile validation rejects these values.
     #[inline]
     pub fn density(&self) -> Density {
-        Density::g_per_cm3(self.density_g_cm3)
+        let kg_per_m3 = self.density_g_cm3 * 1000.0;
+        if kg_per_m3.is_finite() && kg_per_m3 > 0.0 {
+            Density::kg_per_m3(kg_per_m3)
+        } else {
+            Density::ZERO
+        }
     }
 }
 
@@ -410,8 +416,7 @@ pub(crate) fn validate_profiles(printer: &PrinterProfile, material: &MaterialPro
         || material.recommended_clearance < Length::ZERO
         || material.max_overhang < Angle::ZERO
         || material.max_overhang > deg(90)
-        || !material.density_g_cm3.is_finite()
-        || material.density_g_cm3 <= 0.0
+        || material.density() == Density::ZERO
     {
         return Err(PrintError::Argument {
             function: "validate_profiles",

@@ -313,10 +313,11 @@ impl Line {
     /// The line from `a` towards `b`, `None` when they coincide or are not finite.
     fn through(a: [f64; 2], b: [f64; 2]) -> Option<Line> {
         let d = [b[0] - a[0], b[1] - a[1]];
-        let l = sqrt(d[0] * d[0] + d[1] * d[1]);
-        if !(l > 0.0) || !l.is_finite() {
+        let squared = d[0] * d[0] + d[1] * d[1];
+        if !squared.is_finite() || squared < f64::MIN_POSITIVE {
             return None;
         }
+        let l = sqrt(squared);
         Some(Line { at: a, dir: [d[0] / l, d[1] / l] })
     }
 
@@ -507,27 +508,27 @@ struct Facts {
 }
 
 impl Work<'_, '_> {
-    fn live_corners(&self, s: u32, out: &mut V<'_, u32>) -> Result<(), AllocFailure> {
+    fn live_corners(&self, s: u32, out: &mut V<'_, u32>) -> Result<bool, AllocFailure> {
         out.clear();
         let mut c = self.head[at(s)];
-        while c != NONE {
+        for _ in 0..MAX_REGION {
+            if c == NONE {
+                break;
+            }
             if self.alive[at(c / 3)] {
                 push(out, c)?;
             }
             c = self.next[at(c)];
         }
-        Ok(())
+        Ok(c == NONE)
     }
 
     fn star(&self, s: u32, out: &mut V<'_, Side>) -> Result<(), AllocFailure> {
         out.clear();
         let mut c = self.head[at(s)];
-        while c != NONE {
-            // Each incident triangle adds two sides. A larger star alone exceeds
-            // MAX_REGION, so no incident edge can be admitted. Never use a prefix.
-            if out.len() == 2 * MAX_REGION {
-                out.clear();
-                return Ok(());
+        for _ in 0..MAX_REGION {
+            if c == NONE {
+                break;
             }
             let t = c / 3;
             if self.alive[at(t)] {
@@ -537,6 +538,11 @@ impl Work<'_, '_> {
                 push(out, (tri[at((k + 2) % 3)], t, self.mark[at(t * 3 + (k + 2) % 3)]))?;
             }
             c = self.next[at(c)];
+        }
+        // A larger star alone exceeds MAX_REGION. Never use a prefix.
+        if c != NONE {
+            out.clear();
+            return Ok(());
         }
         out.sort_unstable();
         Ok(())
@@ -905,7 +911,15 @@ pub fn decimate_planted<'a>(
             queue.offer_from_stars(&w, (h.lo, h.hi), &lists.star_a, &lists.star_b)?;
         }
     }
+    // Two seeds of at most three edges per triangle, plus at most two sides
+    // per incident triangle after each collapse (which removes >= 1 triangle).
+    // Each phase also has one final iteration with an empty queue.
+    let mut remaining = u64::from(triangles) * (6 + 2 * u64::from(len32(MAX_REGION))) + 2;
     let stop = loop {
+        if remaining == 0 {
+            break Stop::NoValidCollapse;
+        }
+        remaining -= 1;
         match opts.target {
             Target::Triangles(most) if w.live <= most => break Stop::Reached,
             Target::Budget { max_triangles, .. } if budget_phase2 && w.live <= max_triangles => break Stop::Reached,
@@ -1297,8 +1311,9 @@ fn valid(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, min_cos_sq: f64) 
     if common != shared {
         return Ok(false);
     }
-    w.live_corners(a, &mut lists.ring_a)?;
-    w.live_corners(b, &mut lists.ring_b)?;
+    if !w.live_corners(a, &mut lists.ring_a)? || !w.live_corners(b, &mut lists.ring_b)? {
+        return Ok(false);
+    }
     lists.triples.clear();
     let p = wide(plan.p);
     for (ring, other) in [(&lists.ring_a, b), (&lists.ring_b, a)] {
@@ -1686,7 +1701,7 @@ fn barycentric(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64)
         }
         let nrm = tri_normal(x[0], x[1], x[2]);
         let nn = dot(nrm, nrm);
-        if !(nn > 0.0) {
+        if !nn.is_finite() || nn < f64::MIN_POSITIVE {
             return Ok(None);
         }
         let (first, count) = w.own[at(slot)];
@@ -1786,7 +1801,8 @@ fn vertical(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64) ->
     lists.fan2.clear();
     for &(f, _) in lists.fan.iter() {
         let q = [proj(point(f[0])), proj(point(f[1])), proj(point(f[2]))];
-        if !(area2(q) > 0.0) {
+        let area = area2(q);
+        if !area.is_finite() || area < f64::MIN_POSITIVE {
             return Ok(None);
         }
         push(&mut lists.fan2, q)?;
@@ -2199,7 +2215,10 @@ fn merge(
     }
     // Cramer's rule with shared determinant & `cross(c1, c2)`, bit-equal to 3 calls to `solve3`.
     let det = dot(normal[0], cross(normal[1], normal[2]));
-    if !(det.abs() > 0.0) || !det.is_finite() {
+    // Reject ill-conditioned fits relative to the diagonal product so the
+    // threshold tracks the units of the projected coordinates.
+    let scale = normal[0][0] * normal[1][1] * normal[2][2];
+    if !det.is_finite() || det < f64::MIN_POSITIVE || det <= f64::EPSILON * scale {
         return Ok(None);
     }
     let c0 = [normal[0][0], normal[1][0], normal[2][0]];

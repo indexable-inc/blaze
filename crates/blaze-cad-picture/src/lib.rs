@@ -82,6 +82,10 @@ use crate::shade::{RGSS_2X2, ShadeContext, resolve_samples, shade_classic_u8, sh
 /// The least step tolerance, metres: a nanometre, the grid lengths are kept on.
 pub const LEAST_STEP: f64 = 1e-9;
 
+// Callers can lower the limits, but cannot disable them with integer maxima.
+const MAX_FRAME_PIXELS: u64 = 1 << 26;
+const MAX_RAY_STEPS: u32 = 1 << 20;
+
 /// Pixel edge length of each fine frustum-culling and tape-simplification tile.
 const TILE: u32 = 16;
 
@@ -421,8 +425,9 @@ pub struct PictureOpts<'a, 's> {
     pub scratch: Alloc<'s>,
     /// The step tolerance as a fraction of a pixel's footprint at the depth reached.
     pub pixel_fraction: f64 = 0.5,
-    /// The most steps one ray may take.
+    /// Per-ray budget, capped at 1,048,576 steps.
     pub most_steps: u32 = 4096,
+    /// Frame budget, capped at 67,108,864 pixels.
     pub most_pixels: u64 = 1 << 26,
     /// What a ray that hits nothing shows, RGBA.
     pub background: [u8; 4] = [246, 246, 244, 255],
@@ -475,11 +480,13 @@ fn frame_pixels(width: u32, height: u32, most: u64) -> Result<usize, PictureErro
     if width == 0 || height == 0 {
         return Err(PictureError::Empty { width, height });
     }
-    let pixels = u64::from(width) * u64::from(height);
-    let most = most.min((isize::MAX as usize / core::mem::size_of::<f64>()) as u64);
+    let most = most.min(MAX_FRAME_PIXELS).min((isize::MAX as usize / core::mem::size_of::<f64>()) as u64);
+    let pixels = u64::from(width).checked_mul(u64::from(height))
+        .ok_or(PictureError::TooManyPixels { pixels: u64::MAX, most })?;
     if pixels > most {
         return Err(PictureError::TooManyPixels { pixels, most });
     }
+    // The depth buffer limit also bounds every four-byte RGBA offset.
     Ok(pixels as usize)
 }
 
@@ -560,7 +567,11 @@ impl Camera {
                 if !(r > 0.0 && r < core::f64::consts::PI) {
                     return Err(PictureError::BadFov { fov });
                 }
-                (blaze_math::tan(r / 2.0), true)
+                let half = blaze_math::tan(r / 2.0);
+                if !half.is_finite() || half <= 0.0 {
+                    return Err(PictureError::BadFov { fov });
+                }
+                (half, true)
             }
             Projection::Orthographic { height } => {
                 if height <= Length::ZERO {
@@ -573,7 +584,7 @@ impl Camera {
     }
 
     /// The ray through pixel coordinates `(fx, fy)` (`x + 0.5, y + 0.5` is the centre of `(x, y)`):
-    /// its origin and unit direction.
+    /// its origin and unit direction. Unrepresentable rays use the optical axis.
     #[inline]
     pub fn ray_at(&self, fx: f64, fy: f64) -> (Vec3, Vec3) {
         let (w, h) = (f64::from(self.width), f64::from(self.height));
@@ -581,9 +592,14 @@ impl Camera {
         let sy = (1.0 - fy / h * 2.0) * self.half;
         if self.perspective {
             let d = self.forward + self.right * sx + self.up * sy;
-            (self.eye, d * (1.0 / d.length()))
+            (self.eye, d.normalized().unwrap_or(self.forward))
         } else {
-            (self.eye + self.right * sx + self.up * sy, self.forward)
+            let origin = self.eye + self.right * sx + self.up * sy;
+            if origin.to_array().iter().all(|x| x.is_finite()) {
+                (origin, self.forward)
+            } else {
+                (self.eye, self.forward)
+            }
         }
     }
 
@@ -597,7 +613,8 @@ impl Camera {
     pub fn tolerance_at(&self, t: f64, fraction: f64) -> f64 {
         let per = 2.0 * self.half / f64::from(self.height);
         let footprint = if self.perspective { per * t.max(0.0) } else { per };
-        (fraction * footprint).max(LEAST_STEP)
+        let tolerance = fraction * footprint;
+        if tolerance.is_finite() { tolerance.max(LEAST_STEP) } else { LEAST_STEP }
     }
 }
 
@@ -606,6 +623,9 @@ pub(crate) fn slab(b: &Aabb3, o: Vec3, d: Vec3) -> Option<(f64, f64)> {
     let (lo, hi, oo, dd) = (b.lo.to_array(), b.hi.to_array(), o.to_array(), d.to_array());
     let (mut t0, mut t1) = (0.0f64, f64::INFINITY);
     for k in 0..3 {
+        if !dd[k].is_finite() || !oo[k].is_finite() || !lo[k].is_finite() || !hi[k].is_finite() || lo[k] > hi[k] {
+            return None;
+        }
         if dd[k] == 0.0 {
             if oo[k] < lo[k] || oo[k] > hi[k] {
                 return None;
@@ -618,7 +638,9 @@ pub(crate) fn slab(b: &Aabb3, o: Vec3, d: Vec3) -> Option<(f64, f64)> {
         t0 = t0.max(a);
         t1 = t1.min(z);
     }
-    if t0 <= t1 { Some((t0, t1)) } else { None }
+    // Near-parallel axes may give infinite intermediate bounds. Only a finite
+    // intersection may enter the marcher, which also rejects a zero direction.
+    if t0 <= t1 && t1.is_finite() { Some((t0, t1)) } else { None }
 }
 
 /// The box of the ray's points from `a` to `b`. Each coordinate `o + t d` is computed with
@@ -867,7 +889,7 @@ fn refine_hit(
         if hi - lo <= target_w {
             return Refine::Hit(lo);
         }
-        let mid = 0.5 * (lo + hi);
+        let mid = lo + 0.5 * (hi - lo);
         if !(mid > lo && mid < hi) {
             return Refine::Hit(lo);
         }
@@ -1026,6 +1048,7 @@ fn trace_packet(
     hits: &mut [Option<f64>; PACKET],
 ) -> Result<(), PictureError> {
     let n = jobs.len();
+    let most_steps = most_steps.min(MAX_RAY_STEPS);
     if n == 0 {
         return Ok(());
     }
@@ -1452,7 +1475,7 @@ fn render_core<'a>(
     }
     let b = t.aabb();
     let finite = b.lo.to_array().iter().chain(b.hi.to_array().iter()).all(|x| x.is_finite());
-    if !b.is_empty() && !finite {
+    if !b.is_empty() && (!finite || !(b.hi - b.lo).length().is_finite()) {
         return Err(PictureError::Unbounded);
     }
 

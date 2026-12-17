@@ -29,6 +29,10 @@ const WELD_EPS: f64 = 1e-8;
 const TJUNC_EPS: f64 = 1e-7;
 const MAX_TJUNC_PASSES: usize = 32;
 const BVH_LEAF_SIZE: usize = 4;
+// Each retained triangle also needs three weld points and their BVH nodes.
+const MAX_CSG_TRIS: usize = 1 << 20;
+const MAX_CUT_PLANES: usize = 4096;
+const MAX_CLIP_POINTS: usize = 1 << 18;
 
 /// CSG boolean operation kind.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,7 +100,11 @@ impl Bvh {
             // one sibling per level plus the current node, even on an arena.
             let mut stack = [0u32; 33];
             let mut depth = 1usize;
-            while depth != 0 {
+            // Each node is visited at most once, even for a full-box query.
+            for _ in 0..self.nodes.len() {
+                if depth == 0 {
+                    break;
+                }
                 depth -= 1;
                 let node = self.nodes[idx(stack[depth])];
                 if !aabb_overlaps(node.min, node.max, qmin, qmax) {
@@ -219,7 +227,10 @@ fn build_bvh<T>(
             return Err(e);
         }
 
-        while let Some((node_idx, start, end)) = work.pop() {
+        for _ in 0..n {
+            let Some((node_idx, start, end)) = work.pop() else {
+                break;
+            };
             let count = end - start;
             let mut bmin = [f64::INFINITY; 3];
             let mut bmax = [f64::NEG_INFINITY; 3];
@@ -312,6 +323,18 @@ fn build_bvh<T>(
 /// Triangulates a [`PolyMesh`] into `WorkTri` records (preserving metadata).
 fn extract_work_tris(mesh: &PolyMesh, default_tag: FaceTag, alloc: Alloc<'_>) -> Result<CompactVec<WorkTri>, PolyError> {
     let fc = mesh.face_count();
+    if idx(fc) > MAX_CSG_TRIS || mesh.vertices().len() > 3 * MAX_CSG_TRIS {
+        return Err(PolyError::InvalidParameter);
+    }
+    // Bound both the adjacency scratch in check_solid and the triangulated output.
+    let mut triangle_count = 0usize;
+    for f in 0..fc {
+        let count = mesh.face_vertices(f).len().saturating_sub(2);
+        if count > MAX_CSG_TRIS - triangle_count {
+            return Err(PolyError::InvalidParameter);
+        }
+        triangle_count += count;
+    }
     // A squared area is fourth order in length. Reserve headroom even for
     // polygon area vectors accumulated over up to u32::MAX edges before squaring.
     for &p in mesh.vertices() {
@@ -324,7 +347,7 @@ fn extract_work_tris(mesh: &PolyMesh, default_tag: FaceTag, alloc: Alloc<'_>) ->
     }
     check_solid(mesh, alloc)?;
     with alloc = alloc {
-        let mut out: CompactVec<WorkTri> = CompactVec::try_with_capacity(idx(fc))?;
+        let mut out: CompactVec<WorkTri> = CompactVec::try_with_capacity(triangle_count)?;
         let mut f_tris: CompactVec<[u32; 3]> = CompactVec::new();
         let mut f = 0u32;
         while f < fc {
@@ -483,7 +506,7 @@ fn split_tri_against_cutters(
     candidates: &[u32],
     out_subtris: &mut CompactVec<([[f64; 3]; 3], FaceMeta)>,
     alloc: Alloc<'_>,
-) -> Result<(), AllocFailure> {
+) -> Result<(), PolyError> {
     with alloc = alloc {
         if candidates.is_empty() {
             push_cap(out_subtris, (tri.p, tri.meta))?;
@@ -496,7 +519,7 @@ fn split_tri_against_cutters(
             Ok(v) => v,
             Err(e) => {
                 cur_pts.free();
-                return Err(e);
+                return Err(PolyError::Alloc(e));
             }
         };
         if let Err(e) = push_cap(&mut cur_pts, tri.p[0])
@@ -506,7 +529,7 @@ fn split_tri_against_cutters(
         {
             cur_ends.free();
             cur_pts.free();
-            return Err(e);
+            return Err(PolyError::Alloc(e));
         }
 
         let mut next_pts: CompactVec<[f64; 3]> = CompactVec::new();
@@ -516,7 +539,7 @@ fn split_tri_against_cutters(
 
         // Collect unique cutting planes `(origin, normal)` from overlapping candidates.
         let mut planes: CompactVec<([f64; 3], [f64; 3])> = CompactVec::new();
-        let mut err_opt: Option<AllocFailure> = None;
+        let mut err_opt: Option<PolyError> = None;
 
         for &ci in candidates {
             let u = other_tris[idx(ci)];
@@ -575,33 +598,38 @@ fn split_tri_against_cutters(
                         match split_convex_polygon_by_plane(poly, pl_p, pl_n, &mut neg_buf, &mut pos_buf, alloc) {
                             Ok(r) => r,
                             Err(err) => {
-                                err_opt = Some(err);
+                                err_opt = Some(PolyError::Alloc(err));
                                 break;
                             }
                         };
+                    let added = neg_buf.len() + pos_buf.len();
+                    if added > MAX_CLIP_POINTS - next_pts.len() {
+                        err_opt = Some(PolyError::InvalidParameter);
+                        break;
+                    }
                     if has_neg {
                         for &pt in neg_buf.as_slice() {
                             if let Err(err) = push_cap(&mut next_pts, pt) {
-                                err_opt = Some(err);
+                                err_opt = Some(PolyError::Alloc(err));
                                 break;
                             }
                         }
                         if err_opt.is_none() {
                             if let Err(err) = push_cap(&mut next_ends, u32_len(next_pts.len())) {
-                                err_opt = Some(err);
+                                err_opt = Some(PolyError::Alloc(err));
                             }
                         }
                     }
                     if err_opt.is_none() && has_pos {
                         for &pt in pos_buf.as_slice() {
                             if let Err(err) = push_cap(&mut next_pts, pt) {
-                                err_opt = Some(err);
+                                err_opt = Some(PolyError::Alloc(err));
                                 break;
                             }
                         }
                         if err_opt.is_none() {
                             if let Err(err) = push_cap(&mut next_ends, u32_len(next_pts.len())) {
-                                err_opt = Some(err);
+                                err_opt = Some(PolyError::Alloc(err));
                             }
                         }
                     }
@@ -635,7 +663,7 @@ fn split_tri_against_cutters(
                         let nv = cross(sub(p1, p0), sub(p2, p0));
                         if len_sq(nv) > AREA_EPS_SQ {
                             if let Err(err) = push_cap(out_subtris, ([p0, p1, p2], tri.meta)) {
-                                err_opt = Some(err);
+                                err_opt = Some(PolyError::Alloc(err));
                                 break;
                             }
                         }
@@ -670,7 +698,7 @@ fn push_unique_plane(
     origin: [f64; 3],
     normal: [f64; 3],
     alloc: Alloc<'_>,
-) -> Result<(), AllocFailure> {
+) -> Result<(), PolyError> {
     // Subsequent pieces are convex subsets of the original triangle. A plane
     // that doesn't separate its vertices cannot split any of those pieces.
     let distances = source.map(|p| dot(sub(p, origin), normal));
@@ -688,8 +716,12 @@ fn push_unique_plane(
             return Ok(());
         }
     }
+    if planes.len() >= MAX_CUT_PLANES {
+        return Err(PolyError::InvalidParameter);
+    }
     with alloc = alloc {
-        push_cap(planes, (origin, normal))
+        push_cap(planes, (origin, normal))?;
+        Ok(())
     }
 }
 
@@ -1037,6 +1069,12 @@ fn assemble_watertight_mesh(
             };
             if splits == 0 {
                 break;
+            }
+            // One pass can at most double the previous triangle count.
+            if tris.len() > MAX_CSG_TRIS {
+                tris.free();
+                welded_pts.free();
+                return Err(PolyError::InvalidParameter);
             }
             if let Err(e) = dedup_and_drop_twins(&mut tris, scratch) {
                 tris.free();
@@ -1439,7 +1477,7 @@ fn check_solid(mesh: &PolyMesh, scratch: Alloc<'_>) -> Result<(), PolyError> {
         }
         // A globally reversed shell still pairs every edge, but its ray
         // crossings sum to -1 inside and would silently classify it as empty.
-        if inv.signed_volume <= 0.0 {
+        if !inv.signed_volume.is_finite() || inv.signed_volume <= 0.0 {
             return Err(PolyError::InvalidParameter);
         }
     }
@@ -1497,7 +1535,7 @@ pub fn boolean_op(
     let mut sub_buf: CompactVec<([[f64; 3]; 3], FaceMeta)> = CompactVec::new();
     let mut query_buf: CompactVec<u32> = CompactVec::new();
     // A owns coplanar ties. Only B's contribution to A − B has reversed winding.
-    let clipped = (|| -> Result<(), AllocFailure> {
+    let clipped = (|| -> Result<(), PolyError> {
         for (source, cutters, bvh, from_a) in [
             (tris_a.as_slice(), tris_b.as_slice(), &bvh_b, true),
             (tris_b.as_slice(), tris_a.as_slice(), &bvh_a, false),
@@ -1518,6 +1556,9 @@ pub fn boolean_op(
                         (BoolOp::Difference | BoolOp::Intersection, false) => class == TriClass::Inside,
                     };
                     if take {
+                        if kept.len() >= MAX_CSG_TRIS {
+                            return Err(PolyError::InvalidParameter);
+                        }
                         let oriented = if !from_a && op_kind == BoolOp::Difference {
                             [points[0], points[2], points[1]]
                         } else {
@@ -1547,7 +1588,7 @@ pub fn boolean_op(
         with alloc = scratch {
             kept.free();
         }
-        return Err(PolyError::Alloc(e));
+        return Err(e);
     }
 
     let next_lin = a.next_lineage_counter().max(b.next_lineage_counter());

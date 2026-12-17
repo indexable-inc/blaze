@@ -89,8 +89,8 @@ impl<'a> MeshCollider<'a> {
         modesty_enabled: bool,
         alloc: Alloc<'a>,
     ) -> Result<Self, ClothError> {
-        if triangles.len() > u32::MAX as usize || positions.len() > u32::MAX as usize {
-            return Err(ClothError::Invalid("collider exceeds u32 index space"));
+        if triangles.len() > crate::MAX_ELEMENTS || positions.len() > crate::MAX_ELEMENTS {
+            return Err(ClothError::Invalid("collider exceeds mesh size limit"));
         }
         if !positions.iter().copied().all(contact_point_valid) {
             return Err(ClothError::Invalid("collider position"));
@@ -158,7 +158,10 @@ impl<'a> MeshCollider<'a> {
             let mut stack = Vec::new_in(alloc);
             push(&mut stack, (0usize, 0usize, n_tris))?;
 
-            while let Some((node_idx, start, end)) = stack.pop() {
+            // Each split creates two nonempty children. At most n_tris leaves
+            // and n_tris - 1 internal nodes fit under the mesh size limit.
+            for _ in 0..(2 * n_tris - 1) {
+                let Some((node_idx, start, end)) = stack.pop() else { break };
                 let count = end - start;
                 if count <= LEAF_TRIS {
                     nodes[node_idx].first = start as u32;
@@ -197,6 +200,9 @@ impl<'a> MeshCollider<'a> {
                 nodes[node_idx].count = 0;
                 push(&mut stack, (left_idx + 1, mid, end))?;
                 push(&mut stack, (left_idx, start, mid))?;
+            }
+            if !stack.is_empty() {
+                return Err(ClothError::Invalid("collider BVH exceeded node limit"));
             }
         }
 
@@ -250,7 +256,10 @@ impl<'a> MeshCollider<'a> {
             stack[sp] = 0;
             sp += 1;
 
-            while sp > 0 {
+            for _ in 0..self.nodes.len() {
+                if sp == 0 {
+                    break;
+                }
                 sp -= 1;
                 let ni = stack[sp] as usize;
                 let node = self.nodes[ni];
@@ -308,9 +317,12 @@ impl<'a> MeshCollider<'a> {
                     }
                 }
             }
+            if sp != 0 {
+                return ContactQuery::absent(p);
+            }
         }
 
-        let dist = if best_d2.is_finite() { sqrt(best_d2) } else { f64::MAX };
+        let dist = if best_d2.is_finite() { sqrt(best_d2.max(0.0)) } else { f64::MAX };
         let diff = p - best_closest;
         let dot = diff.dot(best_pseudo);
         let mut sign = if dot < 0.0 { -1.0 } else { 1.0 };
@@ -365,7 +377,10 @@ impl<'a> MeshCollider<'a> {
         stack[sp] = 0;
         sp += 1;
 
-        while sp > 0 {
+        for _ in 0..self.nodes.len() {
+            if sp == 0 {
+                break;
+            }
             sp -= 1;
             let ni = stack[sp] as usize;
             let node = self.nodes[ni];
@@ -433,6 +448,9 @@ impl<'a> MeshCollider<'a> {
                     }
                 }
             }
+        }
+        if sp != 0 {
+            return 0;
         }
         // Sort deterministically by (d2, tri_idx).
         out[..count].sort_unstable_by(|a, b| a.3.total_cmp(&b.3).then_with(|| a.0.cmp(&b.0)));

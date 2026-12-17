@@ -160,11 +160,21 @@ fn sample(grid: &SectionGrid<'_>, x: u32, y: u32) -> f64 {
 
 #[inline]
 fn interp(va: f64, vb: f64, wrong_interp: bool) -> f64 {
-    if wrong_interp {
+    if wrong_interp || !va.is_finite() || !vb.is_finite() || va == vb {
         return 0.5;
     }
+    // Crossing samples straddle zero. Rescale both together if their
+    // difference overflows or is subnormal, preserving the crossing ratio.
     let d = va - vb;
-    let t = if d.is_finite() { va / d } else { (va * 0.5) / (va * 0.5 - vb * 0.5) };
+    let t = if !d.is_finite() {
+        (va * 0.5) / (va * 0.5 - vb * 0.5)
+    } else if d.abs() < f64::MIN_POSITIVE {
+        // Multiplication by 2^52 makes even the smallest subnormal normal.
+        const SCALE: f64 = 4_503_599_627_370_496.0;
+        (va * SCALE) / (d * SCALE)
+    } else {
+        va / d
+    };
     t.clamp(0.0, 1.0)
 }
 
@@ -368,7 +378,7 @@ pub fn svg_planted<'a>(
         let start = pts.len();
         pts.try_push(edge_point_mm(grid, segs[i].start, wrong_interp)).map_err(|r| r.why)?;
         let mut cur = i;
-        loop {
+        for _ in 0..n_segs {
             visited[cur] = true;
             let p = edge_point_mm(grid, segs[cur].end, wrong_interp);
             if pts.last() != Some(&p) {
@@ -393,7 +403,7 @@ pub fn svg_planted<'a>(
         }
         let start = pts.len();
         let mut cur = i;
-        loop {
+        for _ in 0..n_segs {
             visited[cur] = true;
             let p = edge_point_mm(grid, segs[cur].start, wrong_interp);
             if pts.len() == start || pts.last() != Some(&p) {

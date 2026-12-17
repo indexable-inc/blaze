@@ -177,15 +177,17 @@ pub(crate) fn linear_to_srgb(c: f64) -> f64 {
 /// Quantize a normalized `[0, 1]` channel to `u8`, rounded to nearest-even.
 #[inline]
 pub(crate) fn quantize(v: f64) -> u8 {
-    let scaled = core::f64::math::round_ties_even(v.clamp(0.0, 1.0) * 255.0);
-    scaled.max(0.0).min(255.0) as u8
+    channel(255, v)
 }
 
 /// One channel shaded: `c × s`, rounded to nearest-even, within `0..=255`.
 #[inline]
 pub(crate) fn channel(c: u8, s: f64) -> u8 {
-    let v = core::f64::math::round_ties_even(f64::from(c) * s);
-    v.max(0.0).min(255.0) as u8
+    if !s.is_finite() {
+        return 0;
+    }
+    let v = f64::from(c) * s.clamp(0.0, 255.0);
+    core::f64::math::round_ties_even(v.clamp(0.0, 255.0)) as u8
 }
 
 /// Filter premultiplied samples so invisible background RGB cannot tint an edge.
@@ -200,7 +202,10 @@ pub(crate) fn accumulate(sum: &mut [f64; 4], sample: [f64; 4]) {
 /// Return straight RGBA for PNG. Single hit samples are always opaque.
 #[inline]
 pub(crate) fn resolve_samples(sum: [f64; 4], inv_count: f64, linear_blend: bool) -> [u8; 4] {
-    let inv_alpha = if sum[3] > 0.0 { 1.0 / sum[3] } else { 0.0 };
+    if !sum[3].is_finite() || sum[3] <= f64::EPSILON {
+        return [0; 4];
+    }
+    let inv_alpha = 1.0 / sum[3];
     let r = sum[0] * inv_alpha;
     let g = sum[1] * inv_alpha;
     let b = sum[2] * inv_alpha;
@@ -236,9 +241,15 @@ pub(crate) fn compute_ao(
     for i in 1..=steps {
         let frac = f64::from(i) / n_steps;
         let h = (max_dist * frac).max(eps * 2.0 * f64::from(i));
+        if !h.is_finite() || h < LEAST_STEP {
+            return 1.0;
+        }
         stats.points = stats.points.saturating_add(1);
         let d = eval_point(full_tape, p + n * h, sc);
-        let deficit = ((h - d) / h).clamp(0.0, 1.0);
+        if d.is_nan() {
+            return 1.0;
+        }
+        let deficit = (h - d.clamp(0.0, h)) / h;
         occ += weight * deficit;
         weight_sum += weight;
         weight *= 0.5;
@@ -272,11 +283,14 @@ pub(crate) fn compute_shadow(
         return 1.0 - strength;
     }
     let bias = (eps * 3.0).max(scene_diag * 1e-4);
+    if !bias.is_finite() || bias < LEAST_STEP {
+        return 1.0;
+    }
     let p_start = p + n * bias;
     let Some((_, t_max)) = slab(bounds, p_start, light_dir) else {
         return 1.0;
     };
-    let min_step = (scene_diag * 1e-4).max(eps);
+    let min_step = (scene_diag * 1e-4).max(eps).max(LEAST_STEP);
     let mut t_s = (eps * 2.0).max(scene_diag * 1e-4);
     if t_s >= t_max {
         return 1.0;
@@ -289,15 +303,30 @@ pub(crate) fn compute_shadow(
         }
         stats.points = stats.points.saturating_add(1);
         let h = eval_point(full_tape, p_start + light_dir * t_s, sc);
+        if !h.is_finite() {
+            break;
+        }
         if h <= 0.0 {
             res = 0.0;
             break;
         }
-        let y = if ph < 1e19 { (h * h) / (2.0 * ph) } else { 0.0 };
-        let d_sq = (h * h - y * y).max(0.0);
+        let h_sq = h * h;
+        if !h_sq.is_finite() {
+            break;
+        }
+        // When h >= 2*ph, y >= h and the penumbra radius is zero.
+        if ph < 1e19 && h >= 2.0 * ph {
+            res = 0.0;
+            break;
+        }
+        let y = if ph < 1e19 { h_sq / (2.0 * ph) } else { 0.0 };
+        let d_sq = (h_sq - y * y).max(0.0);
         let d = blaze_math::sqrt(d_sq);
         let denom = (t_s - y).max(min_step);
-        res = res.min(softness * d / denom);
+        let penumbra = softness * d;
+        if penumbra < denom {
+            res = res.min(penumbra / denom);
+        }
         if res <= 1e-3 {
             res = 0.0;
             break;

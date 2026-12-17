@@ -47,6 +47,9 @@ const GRAZING_SILHOUETTE_COS: f64 = 0.25;
 /// the camera.
 const MIN_DECAL_FACING_COS: f64 = 0.15;
 
+// Cross products of independent input slices can dwarf the inputs themselves.
+const MAX_TABLE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Contact-sheet gutter spacing in pixels between panels.
 const CONTACT_SHEET_GAP_PX: u32 = 8;
 
@@ -327,7 +330,7 @@ impl CameraFrame {
         let aspect = self.width / self.height;
         let half_w = aspect * self.half;
         let half_h = self.half;
-        if !(half_w > 0.0 && half_h > 0.0) {
+        if !(half_w.is_finite() && half_w > 0.0 && half_h.is_finite() && half_h > 0.0) {
             return None;
         }
         let ndc_x = sx / half_w;
@@ -374,8 +377,15 @@ struct HalfEdge {
     v1: u32,
 }
 
+fn table_len<T>(rows: usize, columns: usize, what: &'static str) -> Result<usize, ModelError> {
+    rows.checked_mul(columns)
+        .filter(|&n| n <= MAX_TABLE_BYTES / core::mem::size_of::<T>().max(1))
+        .ok_or(ModelError::Alloc { what })
+}
+
 /// Evaluate camera-aware silhouette shift, seam visibility, and decal legibility across every
-/// `(camera, lod)` pair.
+/// `(camera, lod)` pair. Each report table is limited to 64 MiB of rows, counting all potential seam and
+/// decal rows and only actual silhouette issues.
 pub fn check_camera_fidelity<'a>(
     tape: &Tape<'_>,
     placement: &Placement,
@@ -435,6 +445,11 @@ pub fn check_camera_fidelity_planted<'a>(
             accepted: "a finite non-negative texel-to-pixel ratio",
         });
     }
+
+    let report_cap = table_len::<CameraLodReport>(o.cameras.len(), lod_meshes.len(), "camera fidelity lod reports")?;
+    let total_seam_slots = table_len::<u32>(lod_meshes.len(), o.seams.len(), "camera fidelity seam triangle counts")?;
+    table_len::<SeamVisibility>(report_cap, o.seams.len(), "camera fidelity seam checks")?;
+    table_len::<DecalLegibility>(report_cap, o.decals.len(), "camera fidelity decal checks")?;
 
     let s = o.scratch;
     let lin = placement.linear();
@@ -532,7 +547,6 @@ pub fn check_camera_fidelity_planted<'a>(
             .map_err(|_| ModelError::Alloc { what: "camera fidelity decals" })?;
     }
 
-    let report_cap = frames.len().checked_mul(lod_meshes.len()).ok_or(ModelError::Alloc { what: "camera fidelity lod reports" })?;
     let mut lod_reports: Vec<CameraLodReport, Alloc<'a>> = Vec::new_in(o.alloc);
     lod_reports
         .try_reserve(report_cap)
@@ -555,8 +569,6 @@ pub fn check_camera_fidelity_planted<'a>(
     let mut all_passed = true;
 
     // Scratch storage indexed by `lod_idx * o.seams.len() + seam_idx`.
-    let total_seam_slots = lod_meshes.len().checked_mul(o.seams.len())
-        .ok_or(ModelError::Alloc { what: "camera fidelity seam triangle counts" })?;
     seam_tri_counts
         .try_reserve(total_seam_slots)
         .map_err(|_| ModelError::Alloc { what: "camera fidelity seam triangle counts" })?;
@@ -731,6 +743,9 @@ pub fn check_camera_fidelity_planted<'a>(
                             worst_sil = Some(shift);
                         }
                         if shift.shift_px > o.max_silhouette_shift_px {
+                            if silhouette_issues.len() >= MAX_TABLE_BYTES / core::mem::size_of::<SilhouetteShift>() {
+                                return Err(ModelError::Alloc { what: "camera fidelity silhouette issues" });
+                            }
                             silhouette_issues
                                 .try_push(shift)
                                 .map_err(|_| ModelError::Alloc { what: "camera fidelity silhouette issues" })?;
@@ -1465,7 +1480,7 @@ fn put_fixed<P: Put + ?Sized>(out: &mut P, value: f64, places: u32) {
     let scale = 10u64.pow(places);
     let neg = value < 0.0;
     let scaled = core::f64::math::round(value.abs() * (scale as f64));
-    let q = if scaled >= (u64::MAX as f64) { u64::MAX } else { scaled as u64 };
+    let q = if !scaled.is_finite() || scaled >= (u64::MAX as f64) { u64::MAX } else { scaled as u64 };
     if neg && q != 0 {
         out.put_byte(b'-');
     }

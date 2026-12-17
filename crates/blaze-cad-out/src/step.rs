@@ -683,7 +683,12 @@ fn emit_cone(
         });
     }
     let f = validate_frame(shape, axis)?;
-    let semi_angle = atan_pos(dr / height);
+    // Divide the smaller positive length by the larger to avoid slope overflow.
+    let semi_angle = if dr > height {
+        HALF_PI - atan_unit(height / dr)
+    } else {
+        atan_unit(dr / height)
+    };
     if !(semi_angle > 0.0 && semi_angle < HALF_PI) {
         return Err(StepError::InvalidPrimitive { shape, why: "unrepresentable cone angle" });
     }
@@ -926,14 +931,6 @@ fn emit_verified_mesh(
 #[inline]
 fn all_finite(v: D3) -> bool {
     v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
-}
-
-/// Pure-IEEE `#![no_std]` `atan(z)` for `z >= 0.0`, accurate to `< 1e-15` rad.
-fn atan_pos(z: f64) -> f64 {
-    if z > 1.0 {
-        return HALF_PI - atan_unit(1.0 / z);
-    }
-    atan_unit(z)
 }
 
 /// `atan(z)` for `0 <= z <= 1` via reduction to `|u| <= tan(pi/12) < 0.268` and alternating series.

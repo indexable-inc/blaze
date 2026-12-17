@@ -100,14 +100,16 @@ pub fn lod_chain<'a>(mesh: &Verified<'_>, opts: LodOpts<'a, '_>) -> Result<LodCh
     let mut last_count = view.triangle_count();
     let mut last_distance = Length::ZERO;
     let mut target = f64::from(view.triangle_count());
-    loop {
+    // Include one probe beyond the last permitted level to report TooManyLevels.
+    for level in 1..=opts.limits.most_lod_levels {
         target *= opts.ratio;
-        // `target` is below the input's count, which is a `u32`.
-        let want = target as u32;
+        if !target.is_finite() {
+            return Err(LodError::BadRatio { ratio: opts.ratio });
+        }
+        let want = target.clamp(0.0, f64::from(view.triangle_count())) as u32;
         if want < opts.fewest_triangles || want >= last_count {
             break;
         }
-        let level = crate::vecs::len32(levels.len());
         if level >= opts.limits.most_lod_levels {
             return Err(LodError::TooManyLevels { most: opts.limits.most_lod_levels });
         }
@@ -134,8 +136,11 @@ pub fn lod_chain<'a>(mesh: &Verified<'_>, opts: LodOpts<'a, '_>) -> Result<LodCh
             Length::ZERO
         } else {
             let d = out.error_bound.as_m() * (p.focal_pixels / p.most_error_pixels);
+            if !d.is_finite() {
+                return Err(LodError::SwitchDistanceOverflow { level });
+            }
             let rounded = length_up(d.max(f64::MIN_POSITIVE));
-            if !d.is_finite() || rounded.as_nm() == i64::MAX {
+            if rounded.as_nm() == i64::MAX {
                 return Err(LodError::SwitchDistanceOverflow { level });
             }
             rounded

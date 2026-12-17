@@ -11,6 +11,26 @@ use blaze_math::{abs, atan2, sqrt};
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, AllocFailure};
 
+/// Ear clipping is quadratic in the ring size, including repeated bridge endpoints.
+pub(crate) const MAX_RING_VERTICES: usize = 16_384;
+
+/// Validate the largest intermediate ring and return (input points, cap triangles).
+pub(crate) fn polygon_size<T>(outer_len: usize, holes: &[&[T]]) -> Result<(usize, usize), PolyError> {
+    if !(3..=MAX_RING_VERTICES).contains(&outer_len) {
+        return Err(PolyError::InvalidParameter);
+    }
+    // A bridge adds two copies of existing vertices to the ear-clipping ring.
+    let bridges = holes.len().checked_mul(2).ok_or(PolyError::InvalidParameter)?;
+    let mut total = outer_len;
+    for hole in holes {
+        total = total.checked_add(hole.len()).ok_or(PolyError::InvalidParameter)?;
+        if hole.len() < 3 || total.saturating_add(bridges) > MAX_RING_VERTICES {
+            return Err(PolyError::InvalidParameter);
+        }
+    }
+    Ok((total, total + bridges - 2))
+}
+
 /// Converts a bounded mesh/polygon length into `u32` (zero `as` casts).
 #[inline]
 pub(crate) fn u32_len(n: usize) -> u32 {
@@ -234,6 +254,20 @@ pub(crate) fn point_in_tri2(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) 
     cross2(a, b, p) >= eps && cross2(b, c, p) >= eps && cross2(c, a, p) >= eps
 }
 
+/// Both ray tests bracket y, bounding the ratio even on subnormal spans.
+fn crossing_x(a: [f64; 2], b: [f64; 2], y: f64) -> Option<f64> {
+    let dy = b[1] - a[1];
+    if dy == 0.0 || !dy.is_finite() {
+        return None;
+    }
+    let t = (y - a[1]) / dy;
+    if !(0.0..=1.0).contains(&t) {
+        return None;
+    }
+    let x = a[0] + t * (b[0] - a[0]);
+    x.is_finite().then_some(x)
+}
+
 /// Point-in-polygon test in 2D via ray-crossing parity.
 pub(crate) fn point_in_poly2(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
     let n = poly.len();
@@ -248,8 +282,9 @@ pub(crate) fn point_in_poly2(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
         let pj = poly[j];
         let crosses_y = (pi[1] > p[1]) != (pj[1] > p[1]);
         if crosses_y {
-            let t = (p[1] - pj[1]) / (pi[1] - pj[1]);
-            let x_int = pj[0] + t * (pi[0] - pj[0]);
+            let Some(x_int) = crossing_x(pj, pi, p[1]) else {
+                return false;
+            };
             if p[0] < x_int {
                 inside = !inside;
             }
@@ -278,7 +313,7 @@ fn ear_clip_2d(
                 push_cap(&mut active, (i, None))?;
             }
             let mut removed: Option<usize> = None;
-            while active.len() > 3 {
+            for _ in 0..ring_ids.len() - 3 {
                 let m = active.len();
                 let mut best = None;
                 let mut best_score = -1.0;
@@ -363,13 +398,15 @@ pub(crate) fn triangulate_polygon_with_holes(
     out: &mut CompactVec<[u32; 3]>,
     alloc: Alloc<'_>,
 ) -> Result<(), PolyError> {
-    if outer_local.len() < 3 || holes_local.iter().any(|h| h.len() < 3) {
-        return Err(PolyError::DegenerateFace);
-    }
-    if all_pts2.len() != local_to_global.len()
-        || outer_local.iter().chain(holes_local.iter().flat_map(|h| h.iter())).any(|&i| i >= all_pts2.len())
-    {
+    polygon_size(outer_local.len(), holes_local)?;
+    if all_pts2.len() != local_to_global.len() {
         return Err(PolyError::InvalidVertexIndex);
+    }
+    for &i in outer_local.iter().chain(holes_local.iter().flat_map(|h| h.iter())) {
+        let p = all_pts2.get(i).ok_or(PolyError::InvalidVertexIndex)?;
+        if !p[0].is_finite() || !p[1].is_finite() {
+            return Err(PolyError::NonFiniteCoordinate);
+        }
     }
     with alloc = alloc {
         let mut combined: CompactVec<usize> = CompactVec::try_with_capacity(outer_local.len())?;
@@ -439,14 +476,15 @@ pub(crate) fn triangulate_polygon_with_holes(
                 let min_y = if a[1] < b[1] { a[1] } else { b[1] };
                 let max_y = if a[1] > b[1] { a[1] } else { b[1] };
                 if m_pt[1] >= min_y && m_pt[1] <= max_y && a[1] < b[1] {
-                    let t = (m_pt[1] - a[1]) / (b[1] - a[1]);
-                    if t >= 0.0 && t <= 1.0 {
-                        let x_int = a[0] + t * (b[0] - a[0]);
-                        if x_int >= m_pt[0] - 1e-12 && x_int < best_x {
-                            best_x = x_int;
-                            hit_edge_start = i;
-                            found_hit = true;
-                        }
+                    let Some(x_int) = crossing_x(a, b, m_pt[1]) else {
+                        hole_order.free();
+                        combined.free();
+                        return Err(PolyError::NonFiniteCoordinate);
+                    };
+                    if x_int >= m_pt[0] - 1e-12 && x_int < best_x {
+                        best_x = x_int;
+                        hit_edge_start = i;
+                        found_hit = true;
                     }
                 }
                 i += 1;
@@ -604,6 +642,9 @@ pub(crate) fn triangulate_face_3d(
     let n = face.len();
     if n < 3 {
         return Err(PolyError::DegenerateFace);
+    }
+    if n > MAX_RING_VERTICES {
+        return Err(PolyError::InvalidParameter);
     }
     if face.iter().any(|&v| idx(v) >= verts.len()) {
         return Err(PolyError::InvalidVertexIndex);

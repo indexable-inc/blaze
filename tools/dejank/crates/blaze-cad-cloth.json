@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cad-cloth",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3916,
+  "wave": 2,
+  "last_pr": 4062,
   "fixed": [
     {
       "pr": 3916,
@@ -44,6 +44,32 @@
         "crates/blaze-cad-cloth/src/skin.rs",
         "crates/blaze-cad-cloth/src/solver.rs"
       ]
+    },
+    {
+      "pr": 4062,
+      "lane": "H196",
+      "severity": "P1",
+      "summary": "Limit glTF geometry and metadata expansion in cloth assets.",
+      "mechanism": "Charge repeated geometry streams and escaped names against budgets before expansion and reject subnormal skin weight totals.",
+      "files": [
+        "crates/blaze-cad-cloth/src/cad_gear.rs",
+        "crates/blaze-cad-cloth/src/collider.rs",
+        "crates/blaze-cad-cloth/src/detail.rs",
+        "crates/blaze-cad-cloth/src/gltf_io.rs",
+        "crates/blaze-cad-cloth/src/grain.rs",
+        "crates/blaze-cad-cloth/src/ipc.rs",
+        "crates/blaze-cad-cloth/src/lib.rs",
+        "crates/blaze-cad-cloth/src/mesh2d.rs",
+        "crates/blaze-cad-cloth/src/pattern.rs",
+        "crates/blaze-cad-cloth/src/pose_sweep.rs",
+        "crates/blaze-cad-cloth/src/preview.rs",
+        "crates/blaze-cad-cloth/src/psd.rs",
+        "crates/blaze-cad-cloth/src/remesh.rs",
+        "crates/blaze-cad-cloth/src/skin.rs",
+        "crates/blaze-cad-cloth/src/sloper.rs",
+        "crates/blaze-cad-cloth/src/solver.rs",
+        "crates/blaze-cad-cloth/src/subdiv.rs"
+      ]
     }
   ],
   "open": [
@@ -78,6 +104,7 @@
   "conclusions": [
     "All bulk cloth operations validate column lengths and index domains before indexing; skeleton traversal rejects cycles (#3916).",
     "fabric.rs was audited with zero defects; spatial candidate exhaustion fails explicitly rather than silently dropping contacts (#3916).",
-    "Preserves #![no_std] and workspace caller compatibility; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916)."
+    "Preserves #![no_std] and workspace caller compatibility; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
+    "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive."
   ]
 }

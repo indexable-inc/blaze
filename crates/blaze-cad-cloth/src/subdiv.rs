@@ -84,16 +84,20 @@ pub fn subdivide_cloth_loop<'a>(
         fab: u16,
     }
     let mut half_edges = Vec::new_in(scratch);
-    let mut out_count = 0u32;
+    let mut out_count = 0usize;
     for ti in 0..n_tris {
-        if mesh.tri_layer[ti] > max_cloth_layer {
-            out_count = out_count.checked_add(1).ok_or(ClothError::Invalid("Loop triangle count"))?;
+        let cloth = mesh.tri_layer[ti] <= max_cloth_layer;
+        if cloth && collapsed(mesh.triangles[ti]) {
             continue;
         }
-        if collapsed(mesh.triangles[ti]) {
+        // Three half-edges per four child faces, so this bounds scratch growth too.
+        out_count += if cloth { 4 } else { 1 };
+        if out_count > crate::MAX_ELEMENTS {
+            return Err(ClothError::Invalid("Loop triangle count"));
+        }
+        if !cloth {
             continue;
         }
-        out_count = out_count.checked_add(4).ok_or(ClothError::Invalid("Loop triangle count"))?;
         let [a, b, c] = mesh.triangles[ti];
         let fab = mesh.tri_fabric[ti];
         for (u, v, opp) in [(a, b, c), (b, c, a), (c, a, b)] {
@@ -133,7 +137,7 @@ pub fn subdivide_cloth_loop<'a>(
     }
 
     let mut out = GarmentMesh::new(alloc);
-    out.triangles.try_reserve_exact(out_count as usize)?;
+    out.triangles.try_reserve_exact(out_count)?;
     for &pm in mesh.panels.iter() {
         push(&mut out.panels, pm)?;
     }
@@ -218,7 +222,7 @@ pub fn subdivide_cloth_loop<'a>(
                 ((c_lo[2] as u16 + c_hi[2] as u16) / 2) as u8,
                 ((c_lo[3] as u16 + c_hi[3] as u16) / 2) as u8,
             ];
-            if out.positions.len() >= u32::MAX as usize {
+            if out.positions.len() >= crate::MAX_ELEMENTS {
                 return Err(ClothError::Invalid("Loop midpoint vertex count"));
             }
             let mid_vert = out.positions.len() as u32;

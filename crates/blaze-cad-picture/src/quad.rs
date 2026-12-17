@@ -158,10 +158,7 @@ fn apply_ink_overlay(
     let w = pic.width;
     let h = pic.height;
     let w_us = usize::try_from(w).map_err(|_| PictureError::Empty { width: w, height: h })?;
-    let h_us = usize::try_from(h).map_err(|_| PictureError::Empty { width: w, height: h })?;
-    let total = w_us
-        .checked_mul(h_us)
-        .ok_or(PictureError::Empty { width: w, height: h })?;
+    let total = crate::frame_pixels(w, h, crate::MAX_FRAME_PIXELS)?;
 
     let mut normals: Vec<Option<Vec3>, Alloc<'_>> = Vec::try_with_capacity_in(total, scratch)?;
     let mut sc = Scratch::new(scratch);
@@ -243,7 +240,7 @@ fn apply_ink_overlay(
                     let b0 = f64::from(px_slice[2]) / 255.0;
                     let under = f64::from(px_slice[3]) / 255.0 * (1.0 - a);
                     let alpha = a + under;
-                    if alpha > 0.0 {
+                    if alpha.is_finite() && alpha > f64::EPSILON {
                         px_slice[0] = quantize((r0 * under + ink_r * a) / alpha);
                         px_slice[1] = quantize((g0 * under + ink_g * a) / alpha);
                         px_slice[2] = quantize((b0 * under + ink_b * a) / alpha);
@@ -270,6 +267,15 @@ pub fn quad_preview<'a>(
     if o.panel_width == 0 || o.panel_height == 0 {
         return Err(PictureError::Empty { width: o.panel_width, height: o.panel_height });
     }
+    // Check the complete bordered sheet before allocating any of its four panels.
+    let extent = |side: u32| {
+        2 * (u64::from(side) + 2 * u64::from(crate::PANEL_BORDER_PX)) + u64::from(o.gap_px)
+    };
+    let pixels = extent(o.panel_width).checked_mul(extent(o.panel_height))
+        .ok_or(PictureError::TooManyPixels { pixels: u64::MAX, most: crate::MAX_FRAME_PIXELS })?;
+    if pixels > crate::MAX_FRAME_PIXELS {
+        return Err(PictureError::TooManyPixels { pixels, most: crate::MAX_FRAME_PIXELS });
+    }
     let bounds = tape.aabb();
     if bounds.is_empty() {
         return Err(PictureError::Empty { width: 0, height: 0 });
@@ -278,6 +284,11 @@ pub fn quad_preview<'a>(
         return Err(PictureError::Unbounded);
     }
     let diag = (bounds.hi - bounds.lo).length().max(1e-6);
+    if !diag.is_finite()
+        || (o.ink_edges && (!(o.silhouette_threshold * diag).is_finite() || !o.crease_cos_threshold.is_finite()))
+    {
+        return Err(PictureError::Unbounded);
+    }
 
     let v_front = quad_view(&bounds, QuadView::Front, o.panel_width, o.panel_height)?;
     let v_right = quad_view(&bounds, QuadView::Right, o.panel_width, o.panel_height)?;

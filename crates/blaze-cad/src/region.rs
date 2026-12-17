@@ -286,6 +286,9 @@ pub fn snap_to_surface(tape: &Tape<'_>, start: Vec3, sc: &mut Scratch<'_>) -> Re
         }
         if !accepted {
             p = p - step * 0.125;
+            if !finite_vec3(p) {
+                return Err(ModelError::Argument { function: "snap_to_surface", arg: "step", accepted: "a finite projected point" });
+            }
         }
     }
     let (f, g) = eval_grad(tape, p, sc);
@@ -746,9 +749,9 @@ pub fn project_curve_to_surface<'a>(
             let t = f64::from(k) / f64::from(o.samples_per_segment);
             let u_m = catmull_rom(u0, u1, u2, u3, t);
             let v_m = catmull_rom(v0, v1, v2, v3, t);
-            let w_nm = core::f64::math::round(p1.width.as_nm() as f64 * (1.0 - t) + p2.width.as_nm() as f64 * t) as i64;
-            let d_nm = core::f64::math::round(p1.depth.as_nm() as f64 * (1.0 - t) + p2.depth.as_nm() as f64 * t) as i64;
-            push_sample(u_m, v_m, Length::nm(w_nm.max(1)), Length::nm(d_nm.max(1)), &mut prev_local_n)?;
+            let w = curve_dimension(p1.width.as_nm() as f64 * (1.0 - t) + p2.width.as_nm() as f64 * t, 1)?;
+            let d = curve_dimension(p1.depth.as_nm() as f64 * (1.0 - t) + p2.depth.as_nm() as f64 * t, 1)?;
+            push_sample(u_m, v_m, w, d, &mut prev_local_n)?;
         }
     }
 
@@ -917,10 +920,8 @@ pub fn sweep_on_surface<P: Planted<CadPlant>>(
         let scale = f_start.min(f_end).clamp(o.min_taper_scale, 1.0);
 
         let floor_nm = rect_min_nm.max(1_000);
-        let w_nm = (core::f64::math::round(pt.width.as_nm() as f64 * scale) as i64).max(floor_nm);
-        let d_nm = (core::f64::math::round(pt.depth.as_nm() as f64 * scale) as i64).max(floor_nm);
-        let w = Length::nm(w_nm);
-        let d = Length::nm(d_nm);
+        let w = curve_dimension(pt.width.as_nm() as f64 * scale, floor_nm)?;
+        let d = curve_dimension(pt.depth.as_nm() as f64 * scale, floor_nm)?;
         // Derive mesh/decimation budgets from the authored nominal groove dimensions rather than
         // the tapered tips so smooth end tapers do not force sub-50 µm octree blowup.
         min_w = min_w.min(pt.width);
@@ -1113,6 +1114,8 @@ pub fn fill_region_pattern<K: Ex + Weakens<Bound>, P: Planted<CadPlant>>(
             let kv_f = core::f64::math::ceil((0.5 * span_v) / pv);
             if !(ku_f.is_finite()
                 && kv_f.is_finite()
+                && ku_f >= 0.0
+                && kv_f >= 0.0
                 && ku_f <= f64::from(MAX_PATTERN_ELEMENTS)
                 && kv_f <= f64::from(MAX_PATTERN_ELEMENTS))
             {
@@ -1348,6 +1351,16 @@ fn edge_select_support<P: Planted<CadPlant>>(
 // Internal helpers
 // ============================================================================================
 
+fn curve_dimension(nm: f64, floor_nm: i64) -> Result<Length, ModelError> {
+    if !nm.is_finite() || nm < 0.0 {
+        return checked_nm(None);
+    }
+    // Interpolation and taper cannot exceed the largest input, but i64::MAX rounds up to 2^63.
+    let rounded = core::f64::math::round(nm);
+    let bounded = if rounded >= i64::MAX as f64 { i64::MAX } else { rounded as i64 };
+    Ok(Length::nm(bounded.max(floor_nm)))
+}
+
 fn checked_nm(value: Option<i64>) -> Result<Length, ModelError> {
     value.map(Length::nm).ok_or(ModelError::Argument {
         function: "surface geometry", arg: "dimensions", accepted: "representable nanometre lengths",
@@ -1384,7 +1397,7 @@ fn nonnegative_length(function: &'static str, arg: &'static str, value: Length) 
 }
 
 #[inline]
-fn finite_vec3(v: Vec3) -> bool {
+pub(crate) fn finite_vec3(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
@@ -1629,7 +1642,7 @@ fn append_rib_family<P: Planted<CadPlant>>(
     let half_along = 0.5 * (span_u * cos_a.abs() + span_v * sin_a.abs());
     let pitch_m = pitch.as_m();
     let k_f = core::f64::math::floor(half_perp / pitch_m);
-    if !(k_f.is_finite() && k_f <= f64::from(MAX_PATTERN_ELEMENTS)) {
+    if !(k_f.is_finite() && k_f >= 0.0 && k_f <= f64::from(MAX_PATTERN_ELEMENTS)) {
         return Err(ModelError::Argument {
             function: "fill_region_pattern",
             arg: "pitch",

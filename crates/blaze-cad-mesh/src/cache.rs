@@ -72,14 +72,15 @@ pub(crate) fn tipsify<'s>(view: &MeshView<'_>, k: u32, s: Alloc<'s>) -> Result<V
     }
     let mut stamp = filled(at(n), 0u64, s)?;
     let mut emitted = filled(tris.len(), false, s)?;
-    let mut dead_end: V<'_, u32> = Vec::try_with_capacity_in(tris.len() * 3, s)?;
+    let mut dead_end: V<'_, u32> = Vec::try_with_capacity_in(tris.as_flattened().len(), s)?;
     let mut touched: V<'_, u32> = Vec::new_in(s);
     let mut order: V<'s, u32> = Vec::try_with_capacity_in(tris.len(), s)?;
     let k64 = u64::from(k);
     let mut time = k64 + 1;
     let mut cursor = 0u32;
-    let mut fan = if n == 0 { NONE } else { 0 };
-    while fan != NONE {
+    let mut fan = 0;
+    // Each fan exhausts one vertex. Only vertices with live triangles can be chosen next.
+    for _ in 0..n {
         touched.clear();
         for &t in adj.of(fan) {
             if emitted[at(t)] {
@@ -126,6 +127,9 @@ pub(crate) fn tipsify<'s>(view: &MeshView<'_>, k: u32, s: Alloc<'s>) -> Result<V
             if cursor < n {
                 best = cursor;
             }
+        }
+        if best == NONE {
+            break;
         }
         fan = best;
     }

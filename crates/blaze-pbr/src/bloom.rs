@@ -52,6 +52,21 @@ impl PostProcessOpts {
     };
 }
 
+// Full-resolution pixel centers land at i / 2 - 1/4 in the half-resolution image.
+// Select the two texels in integer space, clamping the unpaired edge of odd frames.
+fn bloom_taps(i: usize, len: usize) -> (usize, usize, f64) {
+    let lo = (i.saturating_sub(1) / 2).min(len - 1);
+    let hi = (lo + 1).min(len - 1);
+    let t = if i == 0 || lo == hi {
+        0.0
+    } else if i % 2 == 0 {
+        0.75
+    } else {
+        0.25
+    };
+    (lo, hi, t)
+}
+
 /// Apply deterministic dual-scale HDR bloom, optional subtle lens vignette, exposure, filmic
 /// tone mapping, and sRGB RGBA8 quantization to `hdr` (`width × height` linear RGB pixels),
 /// returning `width * height * 4` bytes. A short frame reports `CapacityOverflow`.
@@ -127,18 +142,12 @@ pub fn post_process_hdr<'a>(
         let inv_h = 1.0 / (h as f64);
         for (y, hdr_row) in hdr.chunks_exact(w).enumerate() {
             let ny = (y as f64 + 0.5) * inv_h * 2.0 - 1.0;
-            let by_f = ((y as f64 + 0.5) * 0.5 - 0.5).clamp(0.0, (bh - 1) as f64);
-            let by0 = by_f as usize;
-            let by1 = (by0 + 1).min(bh - 1);
-            let ty = by_f - (by0 as f64);
+            let (by0, by1, ty) = bloom_taps(y, bh);
             let brow0 = &bloom_full[by0 * bw..(by0 + 1) * bw];
             let brow1 = &bloom_full[by1 * bw..(by1 + 1) * bw];
             for (x, &src_col) in hdr_row.iter().enumerate() {
                 let nx = (x as f64 + 0.5) * inv_w * 2.0 - 1.0;
-                let bx_f = ((x as f64 + 0.5) * 0.5 - 0.5).clamp(0.0, (bw - 1) as f64);
-                let bx0 = bx_f as usize;
-                let bx1 = (bx0 + 1).min(bw - 1);
-                let tx = bx_f - (bx0 as f64);
+                let (bx0, bx1, tx) = bloom_taps(x, bw);
 
                 let b00 = brow0[bx0];
                 let b10 = brow0[bx1];

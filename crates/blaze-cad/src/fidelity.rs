@@ -245,7 +245,13 @@ impl FeatureTarget {
         let min_feat = self.min_feature.unwrap_or_else(|| {
             let minor = self.region.minor_extent_m();
             let scaled = |n| Length::nm(max_err.as_nm().saturating_mul(n));
-            let from_region = if minor > 0.0 { Length::nm(core::f64::math::round(minor * 250_000_000.0) as i64) } else { scaled(6) };
+            let from_region = if !minor.is_finite() || minor <= 0.0 {
+                scaled(6)
+            } else if minor >= i64::MAX as f64 / 250_000_000.0 {
+                scaled(8)
+            } else {
+                Length::nm(core::f64::math::round(minor * 250_000_000.0) as i64)
+            };
             from_region.min(scaled(8)).max(scaled(2))
         });
         (max_err, max_norm, min_feat)
@@ -500,10 +506,14 @@ impl Show for FidelityFinding {
                 put_mm(out, surface_offset.as_nm(), 2);
                 out.put_str(" mm)");
                 if let Some(ret) = bevel_retention {
-                    let pct = (ret.clamp(0.0, 2.0) * 100.0 + 0.5) as u64;
                     out.put_str(", bevel retention ");
-                    out.int(pct);
-                    out.put_byte(b'%');
+                    if ret.is_finite() {
+                        let pct = (ret.clamp(0.0, 2.0) * 100.0 + 0.5) as u64;
+                        out.int(pct);
+                        out.put_byte(b'%');
+                    } else {
+                        out.put_str("invalid");
+                    }
                 }
                 out.put_str(" at ");
                 put_point(out, &at, 2);

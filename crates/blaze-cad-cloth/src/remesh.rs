@@ -395,9 +395,12 @@ pub fn adaptive_refine_cloth(
         if !candidates.is_empty() {
             // One midpoint and exactly two additional faces per selected manifold edge.
             let splits = split_count as u32;
-            orig_verts.checked_add(splits).ok_or(Mesh2DError::SizeOverflow)?;
             let added = splits.checked_mul(2).ok_or(Mesh2DError::SizeOverflow)?;
-            orig_tris.checked_add(added).ok_or(Mesh2DError::SizeOverflow)?;
+            if orig_verts.checked_add(splits).ok_or(Mesh2DError::SizeOverflow)? as usize > crate::MAX_ELEMENTS
+                || orig_tris.checked_add(added).ok_or(Mesh2DError::SizeOverflow)? as usize > crate::MAX_ELEMENTS
+            {
+                return Err(Mesh2DError::SizeOverflow);
+            }
             mesh.pos.try_reserve(split_count)?;
             mesh.init_pos.try_reserve(split_count)?;
             mesh.normals.try_reserve(split_count)?;

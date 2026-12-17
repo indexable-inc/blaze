@@ -207,8 +207,8 @@ impl<'a> BodySloper<'a> {
     ) -> Vec3 {
         let y = y_origin + uv.y;
         let sl = self.sample_torso(y);
-        if !y.is_finite() || !uv.x.is_finite()
-            || [angle_center, ease_x, ease_z, half_span_u, angle_half_span].iter().any(|v| !(v.abs() <= 1e150))
+        if !y.is_finite()
+            || [uv.x, angle_center, ease_x, ease_z, half_span_u, angle_half_span].iter().any(|v| !(v.abs() <= 1e150))
         {
             return Vec3::new(sl.cx, sl.y, sl.cz);
         }
@@ -290,8 +290,12 @@ impl<'a> BodySloper<'a> {
             // Flatten `z` all the way to the top ridge (`0.96`) on the entire shoulder seam!
             let rz = (rz_base * (1.0 - 0.96 * dome_smooth * is_shoulder)) * (1.0 - neck_focus) + rz_neck * neck_focus;
 
-            let abs_x = (rx * sin(theta)).abs();
-            let sh_idx = (((abs_x - 0.06) / 0.02).clamp(0.0, 8.0)) as usize;
+            let x = rx * sin(theta);
+            let shoulder = (x.abs() - 0.06) / 0.02;
+            if !shoulder.is_finite() {
+                return;
+            }
+            let sh_idx = shoulder.clamp(0.0, 8.0) as usize;
             let body_sh_y = self.shoulder_top_y[sh_idx];
             // Keep shoulder & neckline strictly ABOVE the real trapezius/collarbone surface (+24 mm)!
             let y_final = if dome_t > 0.01 {
@@ -301,7 +305,7 @@ impl<'a> BodySloper<'a> {
                 y
             };
 
-            let p = Vec3::new(sl.cx + rx * sin(theta), y_final, sl.cz - rz * cos(theta));
+            let p = Vec3::new(sl.cx + x, y_final, sl.cz - rz * cos(theta));
             mesh.pos[vi] = p;
             mesh.init_pos[vi] = p;
         }

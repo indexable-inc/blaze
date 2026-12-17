@@ -11,8 +11,8 @@
 //! COST: linear. Each `(node, frame)` pair is lowered once, with a bounded number of
 //! instructions per node (at most about 40, for the cone), one hash probe for each; then one
 //! pass to re-emit and one to allocate registers. A graph of `n` nodes reached in `f` distinct
-//! frames costs `O(n f)` probes; `f` is 1 for every node but those under a repeat (2: the
-//! nearest copy and its neighbour), so a model's tape grows linearly in its nodes.
+//! frames costs `O(n f)` probes. Nested repeats can multiply frames even when constant
+//! folding collapses the resulting instructions, so the walk also budgets expansions.
 
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_math::{Aabb3, Affine3, Mat3, Vec3};
@@ -56,12 +56,15 @@ pub fn compile<'a, P: Planted<CadPlant>>(g: &Graph<'_, P>, root: NodeId, o: Comp
     let mut memo: Map<(NodeId, [u32; 3]), u32, FixedState, Alloc<'a>> = Map::new(MapOpts { hasher: FixedState, alloc: o.alloc, capacity: None });
     let mut stack = with alloc = o.alloc { crate::work_vec::<Frame>(0) };
     with alloc = o.alloc { stack.push(Frame::new(root, [x, y, z])) };
+    // Charge reachable (node, frame) pairs even if every emitted op folds away.
+    let mut expansions = o.limits.most_instrs;
     while let Some(top) = stack.last().copied() {
         if !top.ready {
             if memo.get(&(top.id, top.at)).is_some() {
                 stack.pop();
                 continue;
             }
+            expansions = expansions.checked_sub(1).ok_or(CompileError::TooLong { most: u64::from(o.limits.most_instrs) })?;
             let mut f = top;
             pre(g, &mut e, &mut f, plant, o.detail)?;
             f.ready = true;
@@ -296,7 +299,7 @@ fn shape(e: &mut Emit<'_>, s: &Shape, l: [u32; 3]) -> R {
             let cay = e.subk(az, h)?;
             let (k2x, k2y) = (rt - rb, 2.0 * h);
             let kk = k2x * k2x + k2y * k2y;
-            if kk == 0.0 {
+            if !kk.is_normal() {
                 return Err(CompileError::NonFinite);
             }
             let t = e.row([q, z, z], [-k2x / kk, -k2y / kk, 0.0, (rt * k2x + h * k2y) / kk])?;
@@ -870,6 +873,9 @@ fn lower_var_radius<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, at
             let (fx, fy, fz) = (m(from_nm[0]), m(from_nm[1]), m(from_nm[2]));
             let (dx, dy, dz) = (delta_m(to_nm[0], from_nm[0]), delta_m(to_nm[1], from_nm[1]), delta_m(to_nm[2], from_nm[2]));
             let len2 = dx * dx + dy * dy + dz * dz;
+            if !len2.is_normal() {
+                return Err(CompileError::NonFinite);
+            }
             let inv = 1.0 / len2;
             let t = e.row(at, [dx * inv, dy * inv, dz * inv, -(dx * fx + dy * fy + dz * fz) * inv])?;
             let t = e.clampk(t, 0.0, 1.0)?;
@@ -884,6 +890,9 @@ fn lower_var_radius<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, at
                 axis_pp12[2] as f64 / 1e12,
             );
             let alen = blaze_math::sqrt(ax * ax + ay * ay + az * az);
+            if !alen.is_normal() {
+                return Err(CompileError::NonFinite);
+            }
             let (ux, uy, uz) = (ax / alen, ay / alen, az / alen);
             let s = e.row(at, [ux, uy, uz, -(ux * ox + uy * oy + uz * oz)])?;
             let stops = g.radius_stops_slice(start, len);

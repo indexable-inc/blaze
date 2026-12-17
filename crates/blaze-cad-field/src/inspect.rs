@@ -250,7 +250,7 @@ fn heap_pop(h: &mut Vec<Cand>) -> Option<Cand> {
     let top = h.pop();
     let n = h.len();
     let mut i = 0;
-    loop {
+    while i < n / 2 {
         let (l, r) = (2 * i + 1, 2 * i + 2);
         let mut m = i;
         if l < n && h[l].lb < h[m].lb {
@@ -425,20 +425,20 @@ fn clip_ray_aabb(origin: Vec3, dir: Vec3, max_t: f64, b: &Aabb3) -> Option<(f64,
             }
             continue;
         }
-        let t0 = if lo[i].is_finite() {
-            (lo[i] - o[i]) / d[i]
-        } else if d[i] > 0.0 {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
+        // Even a tiny component can cross a nearby face. Only treat a crossing
+        // beyond the finite ray parameter range as an infinite endpoint.
+        let reach = f64::MAX * d[i].abs().min(1.0);
+        let crossing = |face: f64| {
+            let delta = face - o[i];
+            if delta.abs() <= reach {
+                delta / d[i]
+            } else if (delta < 0.0) == (d[i] < 0.0) {
+                f64::INFINITY
+            } else {
+                f64::NEG_INFINITY
+            }
         };
-        let t1 = if hi[i].is_finite() {
-            (hi[i] - o[i]) / d[i]
-        } else if d[i] > 0.0 {
-            f64::INFINITY
-        } else {
-            f64::NEG_INFINITY
-        };
+        let (t0, t1) = (crossing(lo[i]), crossing(hi[i]));
         let (mut s_lo, mut s_hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
         if s_lo.is_finite() {
             s_lo = next_down(next_down(s_lo));
@@ -514,10 +514,13 @@ pub fn ray(t: &Tape<'_>, o: RayOpts, s: &mut Scratch<'_>) -> Result<Option<Hit>,
 
 /// The bracket `(lo above zero, hi at or below)` narrowed until no float lies between.
 fn bisect(t: &Tape<'_>, at: &impl Fn(f64) -> Vec3, mut lo: f64, mut hi: f64, s: &mut Scratch<'_>) -> Result<f64, InspectError> {
-    loop {
+    // Even halving from f64::MAX to the smallest subnormal takes fewer
+    // than 2,100 halvings. Leave room for rounding near adjacent values.
+    const MAX_BISECTIONS: u64 = 2_176;
+    for _ in 0..MAX_BISECTIONS {
         let mid = lo + (hi - lo) * 0.5;
         if mid <= lo || mid >= hi || next_up(lo) >= hi || next_down(hi) <= lo {
-            break;
+            return Ok(hi);
         }
         if sample(t, at(mid), s)? <= 0.0 {
             hi = mid;
@@ -525,5 +528,5 @@ fn bisect(t: &Tape<'_>, at: &impl Fn(f64) -> Vec3, mut lo: f64, mut hi: f64, s: 
             lo = mid;
         }
     }
-    Ok(hi)
+    Err(InspectError::Budget { what: "ray bisections", most: MAX_BISECTIONS })
 }

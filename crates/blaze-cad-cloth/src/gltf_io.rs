@@ -18,7 +18,7 @@ use blaze_math::Vec3;
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_text::{Put, Writes};
 
-use crate::BytePut;
+use crate::{BytePut, MAX_ELEMENTS};
 use crate::detail::{GarmentMesh, PanelKind};
 use crate::fabric::Fabric;
 use crate::push;
@@ -147,7 +147,8 @@ fn weights(mut values: [f32; 4]) -> Result<[f32; 4], GltfIoError> {
         }
         sum += f64::from(w);
     }
-    if sum == 0.0 {
+    // Subnormal weight totals cannot describe a usable normalized skin.
+    if sum < f64::from(f32::MIN_POSITIVE) {
         return Err(GltfIoError::UnsupportedAccessor);
     }
     for w in &mut values {
@@ -341,7 +342,10 @@ fn vertex_key<A: core::alloc::Allocator>(prim: &Value<A>) -> Result<VertexKey, G
     Ok((field(attrs, "POSITION")?, joints, weights))
 }
 
-fn charge_geometry(remaining: &mut u64, count: usize, bytes: usize) -> Result<(), GltfIoError> {
+fn charge_geometry(remaining: &mut u64, current: usize, count: usize, bytes: usize) -> Result<(), GltfIoError> {
+    if current.checked_add(count).ok_or(GltfIoError::OutOfBounds)? > MAX_ELEMENTS {
+        return Err(GltfIoError::OutOfBounds);
+    }
     let used = (count as u64).checked_mul(bytes as u64).ok_or(GltfIoError::OutOfBounds)?;
     *remaining = remaining.checked_sub(used).ok_or(GltfIoError::OutOfBounds)?;
     Ok(())
@@ -351,7 +355,8 @@ fn charge_geometry(remaining: &mut u64, count: usize, bytes: usize) -> Result<()
 /// `mesh_index == None`) along with `skins[0]` skeleton hierarchy & weights if present.
 /// Limit decoded vertex, skin attribute and triangle payloads together to eight times
 /// the BIN chunk size. Even byte indices grow only fourfold without aliasing. Excessive
-/// reuse of overlapping views or index streams returns `OutOfBounds` before expansion.
+/// reuse of overlapping views or index streams, or exceeding the per-stream element
+/// limit, returns `OutOfBounds` before expansion.
 pub fn read_glb_skeleton_mesh<'a>(
     glb_bytes: &[u8],
     mesh_index: Option<usize>,
@@ -383,6 +388,9 @@ pub fn read_glb_skeleton_mesh<'a>(
     for mi in mesh_range {
         let m = &meshes[mi];
         let prims = m.get("primitives").and_then(Value::as_list).ok_or(GltfIoError::MissingMesh { index: mi })?;
+        if prims.len() > MAX_ELEMENTS {
+            return Err(GltfIoError::OutOfBounds);
+        }
         // Index full stream identities, keeping first-use vertex and triangle order.
         // Equal keys always resolve to the same slot, including alternating skins.
         blocks.clear();
@@ -410,7 +418,7 @@ pub fn read_glb_skeleton_mesh<'a>(
                 if joints_attribute.is_some() {
                     width += core::mem::size_of::<[u16; 4]>() + core::mem::size_of::<[f32; 4]>();
                 }
-                charge_geometry(&mut remaining, pos_acc.count, width)?;
+                charge_geometry(&mut remaining, positions.len(), pos_acc.count, width)?;
                 let base_vert = u32::try_from(positions.len()).map_err(|_| GltfIoError::OutOfBounds)?;
                 base_vert.checked_add(vertex_count).ok_or(GltfIoError::OutOfBounds)?;
                 for i in 0..pos_acc.count {
@@ -481,7 +489,7 @@ pub fn read_glb_skeleton_mesh<'a>(
                     return Err(GltfIoError::UnsupportedAccessor);
                 }
                 let n_tris = i_acc.count / 3;
-                charge_geometry(&mut remaining, n_tris, core::mem::size_of::<[u32; 3]>())?;
+                charge_geometry(&mut remaining, triangles.len(), n_tris, core::mem::size_of::<[u32; 3]>())?;
                 for t in 0..n_tris {
                     let mut tri = [0u32; 3];
                     for c in 0..3 {
@@ -504,7 +512,7 @@ pub fn read_glb_skeleton_mesh<'a>(
                     return Err(GltfIoError::UnsupportedAccessor);
                 }
                 let n_tris = pos_acc.count / 3;
-                charge_geometry(&mut remaining, n_tris, core::mem::size_of::<[u32; 3]>())?;
+                charge_geometry(&mut remaining, triangles.len(), n_tris, core::mem::size_of::<[u32; 3]>())?;
                 for t in 0..n_tris {
                     push(
                         &mut triangles,
@@ -524,7 +532,7 @@ pub fn read_glb_skeleton_mesh<'a>(
         let skin0 = skins.as_list().and_then(|a| a.first()).ok_or(GltfIoError::UnsupportedAccessor)?;
         let nodes = root.get("nodes").and_then(Value::as_list).ok_or(GltfIoError::UnsupportedAccessor)?;
         let joint_nodes = skin0.get("joints").and_then(Value::as_list).ok_or(GltfIoError::UnsupportedAccessor)?;
-        if joint_nodes.is_empty() || joint_nodes.len() > 65536 || nodes.len() >= u32::MAX as usize {
+        if joint_nodes.is_empty() || joint_nodes.len() > 65536 || nodes.len() > MAX_ELEMENTS {
             return Err(GltfIoError::OutOfBounds);
         }
         // Build node_index -> joint_index map.
@@ -684,6 +692,9 @@ pub fn read_glb_panel_metadata<'a>(
             expected = expected.checked_add(count / 3).ok_or(GltfIoError::OutOfBounds)?;
         }
         let acc = resolve_accessor(&root, bin, acc_idx)?;
+        if acc.count > MAX_ELEMENTS {
+            return Err(GltfIoError::OutOfBounds);
+        }
         if acc.count != expected || acc.components != 1 || acc.component_type != 5123 {
             return Err(GltfIoError::UnsupportedAccessor);
         }
@@ -786,7 +797,9 @@ pub fn write_skinned_glb_with_morphs<'a>(
     let has_rest_pos = mesh.rest_pos_m.len() == n_verts && n_verts > 0;
     let has_panels = !mesh.panels.is_empty() && mesh.tri_panel.len() == mesh.triangles.len();
 
-    if n_verts == 0 || n_verts > u32::MAX as usize || mesh.triangles.is_empty()
+    if n_verts == 0 || n_verts > MAX_ELEMENTS || mesh.triangles.is_empty() || mesh.triangles.len() > MAX_ELEMENTS
+        || fabrics.len() > 65536 || mesh.panels.len() > 65536 || morph_targets.len() > 65536
+        || n_verts.checked_mul(morph_targets.len()).ok_or(GltfIoError::OutOfBounds)? > MAX_ELEMENTS
         || mesh.normals.len() != n_verts || mesh.uvs.len() != n_verts
         || (!mesh.colors.is_empty() && !has_color) || (!mesh.rest_pos_m.is_empty() && !has_rest_pos)
         || mesh.tri_fabric.len() != mesh.triangles.len()
@@ -1091,6 +1104,22 @@ pub fn write_skinned_glb_with_morphs<'a>(
                 max: None,
             },
         )?;
+    }
+
+    // The JSON repeats all target references for every active material.
+    if prims.len().checked_mul(morph_accs.len()).ok_or(GltfIoError::OutOfBounds)? > MAX_ELEMENTS {
+        return Err(GltfIoError::OutOfBounds);
+    }
+    // Names may alias the same long string. Charge each occurrence before escaping
+    // (up to six bytes per input byte) so metadata cannot amplify without bound.
+    let mut name_bytes = MAX_ELEMENTS;
+    for len in joints.iter().map(|j| j.name.len())
+        .chain(active_fabrics.iter().map(|&fi| fabrics[fi].name.len()))
+        .chain(morph_targets.iter().map(|mt| mt.name.len()))
+        .chain(mesh.panels.iter().map(|p| p.name.len()))
+        .chain(mesh.panels.iter().filter_map(|p| p.host_panel).map(str::len))
+    {
+        name_bytes = name_bytes.checked_sub(len).ok_or(GltfIoError::OutOfBounds)?;
     }
 
     // Build deterministic JSON chunk.
