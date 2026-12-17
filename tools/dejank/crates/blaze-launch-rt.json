@@ -1,7 +1,7 @@
 {
   "crate": "blaze-launch-rt",
   "status": "clean",
-  "wave": 5,
+  "wave": 6,
   "last_pr": 4015,
   "fixed": [
     {
@@ -173,6 +173,38 @@
         "crates/blaze-launch-rt/src/waits/tests.rs",
         "crates/blaze-launch-rt/src/zygote.rs"
       ]
+    },
+    {
+      "lane": "H182",
+      "severity": "P1",
+      "summary": "Check runtime image, relocation, unwind, symbol, shared-memory and wire bounds before use",
+      "mechanism": "Validated native pointer rows again at write time, checked BZEX page extents and record references, guarded executable and TLS layout arithmetic, rejected unrepresentable ELF offsets, bounded sampled frames and telemetry reports, and propagated malformed wire and process data errors.",
+      "files": [
+        "crates/blaze-launch-rt/src/bundle_native.rs",
+        "crates/blaze-launch-rt/src/bzex.rs",
+        "crates/blaze-launch-rt/src/drive.rs",
+        "crates/blaze-launch-rt/src/embed.rs",
+        "crates/blaze-launch-rt/src/exec.rs",
+        "crates/blaze-launch-rt/src/jit_debug.rs",
+        "crates/blaze-launch-rt/src/jit_telemetry.rs",
+        "crates/blaze-launch-rt/src/native_lib.rs",
+        "crates/blaze-launch-rt/src/observe.rs",
+        "crates/blaze-launch-rt/src/records.rs",
+        "crates/blaze-launch-rt/src/retired.rs",
+        "crates/blaze-launch-rt/src/run_mode.rs",
+        "crates/blaze-launch-rt/src/run_mode/received.rs",
+        "crates/blaze-launch-rt/src/sample/attribute.rs",
+        "crates/blaze-launch-rt/src/shm_jit_ring.rs",
+        "crates/blaze-launch-rt/src/symbols.rs",
+        "crates/blaze-launch-rt/src/sys.rs",
+        "crates/blaze-launch-rt/src/table.rs",
+        "crates/blaze-launch-rt/src/telemetry.rs",
+        "crates/blaze-launch-rt/src/tier0_dispatch.rs",
+        "crates/blaze-launch-rt/src/unwind_reg.rs",
+        "crates/blaze-launch-rt/src/viewer.rs",
+        "crates/blaze-launch-rt/src/waits.rs",
+        "crates/blaze-launch-rt/src/zygote.rs"
+      ]
     }
   ],
   "open": [
@@ -191,6 +223,7 @@
     "notes": "All 86 files audited across three waves (#3867, #3880, #3921); runtime execution, JIT publication, signals, sampling, telemetry, and viewer drivers belong together."
   },
   "conclusions": [
+    "H182 production-only static review found no remaining known P0/P1 issues. No let-chains or precise captures were found. Both allow attributes preserve C ABI names. Public signatures and #4015 safeguards were retained. No compilation, Miri or runtime tests were run.",
     "Exec layout overflow, gate retirement race, Linux AArch64 FP OSR, and SHM ring extent checks are fixed (#3867).",
     "Hot-patch sig_hash + atomic batching, disarm_poll_page, stat_fd mmap bounds, and Dekker Linux timer shutdown are fixed (#3880).",
     "Full 86/86 file audit complete with icache/unwind publication order, AArch64 LDAR, telemetry ring lifetime/CAS safety, OSR/signal/sampling hardening, and O(N^2) removal (#3921).",

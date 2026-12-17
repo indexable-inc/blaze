@@ -81,6 +81,9 @@ use blaze_hex::Hex;
 
 use crate::guarded::GuardedVec;
 
+// Slot IDs and wire counts widen to usize. Slice lengths fit in u64.
+const _: () = assert!(usize::BITS >= 32 && usize::BITS <= 64);
+
 /// A function's slot: its index in the program's table of words, fixed for the run. Becomes
 /// `blaze_launch::Slot`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

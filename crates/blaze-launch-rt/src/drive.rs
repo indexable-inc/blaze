@@ -114,15 +114,21 @@ pub struct Place {
 
 impl Place {
     /// The address of `slot`'s word: what a call of the function loads. `None` for a slot
-    /// that is not declared.
+    /// that is not declared or whose address overflows.
     pub fn word(&self, slot: Slot) -> Option<u64> {
-        (slot.0 < self.slots).then(|| self.words + u64::from(slot.0) * 8)
+        if slot.0 >= self.slots {
+            return None;
+        }
+        self.words.checked_add(u64::from(slot.0) * 8)
     }
 
     /// The address of `slot`'s entry thunk: what the function's address is. `None` for a
-    /// slot that is not declared.
+    /// slot that is not declared or whose address overflows.
     pub fn thunk(&self, slot: Slot) -> Option<u64> {
-        (slot.0 < self.slots).then(|| self.thunks + u64::from(slot.0) * THUNK as u64)
+        if slot.0 >= self.slots {
+            return None;
+        }
+        self.thunks.checked_add(u64::from(slot.0) * THUNK as u64)
     }
 }
 
@@ -301,7 +307,12 @@ impl Driver {
         let slots = config.slots as usize;
         let stubs = (slots * 8).next_multiple_of(16);
         let thunks = stubs + STUB_HEAD + slots * STUB;
-        let area = (thunks + slots * THUNK).next_multiple_of(page);
+        let end = thunks + slots * THUNK;
+        let area = end.checked_next_multiple_of(page).ok_or(Error::Reach(OutOfReach {
+            what: "the launcher's slot table cannot be page aligned",
+            from: end as u64,
+            to: REACH,
+        }))?;
         Driver::new_with_layout(
             DriverLayout {
                 slots: config.slots,
@@ -631,7 +642,8 @@ impl Driver {
                 let Write::Place { bind, range } = *write else {
                     return Err(Error::Write { during: "stage of an image", write: *write });
                 };
-                let body = &image.bodies[bind as usize];
+                let body = image.bodies.get(bind as usize)
+                    .ok_or(Error::Write { during: "stage of an image", write: *write })?;
                 if (range.at, range.len) != (body.at, body.len) {
                     return Err(refuse(format!(
                         "`{}` is at {} of the area in the image ({} bytes), and this launcher's \
@@ -679,7 +691,8 @@ impl Driver {
         for index in 0..self.out.len() {
             match self.out[index] {
                 Write::Place { bind, range } => {
-                    let bind = &binds[bind as usize];
+                    let bind = binds.get(bind as usize)
+                        .ok_or(Error::Write { during: "stage", write: self.out[index] })?;
                     let slot = bind.slot;
                     let place = Place { at: base + range.at, words, thunks, slots };
                     self.scratch.clear();
@@ -703,7 +716,8 @@ impl Driver {
                 }
                 Write::GateEntry { gate, entry, old, new } => {
                     let offset = gate.at + GATE_HEAD + u64::from(entry) * GATE_ENTRY;
-                    let slot = binds[entry as usize].slot;
+                    let slot = binds.get(entry as usize)
+                        .ok_or(Error::Write { during: "stage", write: self.out[index] })?.slot;
                     let old = self.address(slot, old) as u64;
                     let code = arch::gate_entry(base + offset, base + gate.at, old, base + new.at)
                         .map_err(Error::Reach)?;

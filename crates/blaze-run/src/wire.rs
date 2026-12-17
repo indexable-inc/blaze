@@ -186,7 +186,7 @@ pub enum WireError {
     Order { what: &'static str, at: usize },
     /// The text is not UTF-8.
     NotUtf8 { at: usize },
-    /// The buffer a `Stacks` is written in is too small.
+    /// A message buffer is too small or could not be allocated.
     Buffer { len: usize, least: usize },
 }
 
@@ -205,7 +205,7 @@ impl fmt::Display for WireError {
                 write!(f, "a test report's {what} at index {at} is not after the one before it (sorted, each once)")
             }
             WireError::NotUtf8 { at } => write!(f, "a test report's text at offset {at} is not UTF-8"),
-            WireError::Buffer { len, least } => write!(f, "a buffer of {len} bytes for a stacks message of {least}"),
+            WireError::Buffer { len, least } => write!(f, "a buffer of {len} bytes for a message of {least}"),
         }
     }
 }
@@ -219,15 +219,21 @@ fn digest(header: &[u8], body: &[u8]) -> [u8; 32] {
     hasher.finalize()
 }
 
+fn wire_len(what: &'static str, len: usize, cap: usize) -> Result<u32, WireError> {
+    if len > cap {
+        return Err(WireError::TooLong { what, len, cap });
+    }
+    u32::try_from(len).map_err(|_| WireError::TooLong { what, len, cap: u32::MAX as usize })
+}
+
 /// The header's first 24 bytes.
-fn head(kind: u8, row: u32, body: usize) -> [u8; DIGESTED] {
+fn head(kind: u8, row: u32, body: u32) -> [u8; DIGESTED] {
     let mut out = [0; DIGESTED];
     out[..4].copy_from_slice(&MAGIC);
     out[4..8].copy_from_slice(&VERSION.to_le_bytes());
     out[8] = kind;
     out[12..16].copy_from_slice(&row.to_le_bytes());
-    // The callers cap `body` far below `u32::MAX` (ENDED_BODY_CAP, STACKS_CAP).
-    out[16..20].copy_from_slice(&(body as u32).to_le_bytes());
+    out[16..20].copy_from_slice(&body.to_le_bytes());
     out
 }
 
@@ -246,21 +252,16 @@ pub fn encode<'b>(report: &Report<'_>, alloc: Alloc<'b>) -> Result<GuardedVec<'b
         Outcome::Panicked { message, at } => (PANICKED, at, 0, message),
         Outcome::Refused { refusal, what } => (REFUSED, None, refusal_number(refusal), what),
     };
-    if text.len() > TEXT_CAP {
-        return Err(WireError::TooLong { what: "text", len: text.len(), cap: TEXT_CAP });
-    }
-    if report.entered.len() > ENTERED_CAP {
-        return Err(WireError::TooLong { what: "entered count", len: report.entered.len(), cap: ENTERED_CAP });
-    }
-    if report.reads.len() > READS_CAP {
-        return Err(WireError::TooLong { what: "read count", len: report.reads.len(), cap: READS_CAP });
-    }
+    let text_len = wire_len("text", text.len(), TEXT_CAP)?;
+    let entered = wire_len("entered count", report.entered.len(), ENTERED_CAP)?;
+    let reads = wire_len("read count", report.reads.len(), READS_CAP)?;
     sorted(report.entered, "entered function")?;
     sorted(report.reads, "outside read")?;
     let body_len = ENDED_FIXED + NAME * (report.entered.len() + report.reads.len()) + text.len();
-    let mut body = with alloc = alloc { GuardedVec::with_capacity(HEADER + body_len) };
+    let first = head(KIND_ENDED, report.row, wire_len("body", body_len, ENDED_BODY_CAP)?);
+    let mut body = GuardedVec::new_in(alloc);
+    body.try_reserve(HEADER + body_len).map_err(|_| WireError::Buffer { len: 0, least: HEADER + body_len })?;
     // The header first, its digest filled in once the body is written.
-    let first = head(KIND_ENDED, report.row, body_len);
     body.extend_from_slice(&first);
     body.extend_from_slice(&[0; 32]);
     body.push(outcome);
@@ -270,9 +271,9 @@ pub fn encode<'b>(report: &Report<'_>, alloc: Alloc<'b>) -> Result<GuardedVec<'b
         Ok(()) => 0,
         Err(why) => not_kept_number(why),
     });
-    body.extend_from_slice(&(text.len() as u32).to_le_bytes());
-    body.extend_from_slice(&(report.entered.len() as u32).to_le_bytes());
-    body.extend_from_slice(&(report.reads.len() as u32).to_le_bytes());
+    body.extend_from_slice(&text_len.to_le_bytes());
+    body.extend_from_slice(&entered.to_le_bytes());
+    body.extend_from_slice(&reads.to_le_bytes());
     match place {
         Some(place) => {
             body.extend_from_slice(&place.item.0);
@@ -303,9 +304,10 @@ pub fn encode_stacks_into(row: u32, frames: &[u64], out: &mut [u8]) -> Result<us
     if out.len() < len {
         return Err(WireError::Buffer { len: out.len(), least: len });
     }
-    let first = head(KIND_STACKS, row, body_len);
+    let first = head(KIND_STACKS, row, wire_len("body", body_len, STACKS_CAP - HEADER)?);
+    let count = wire_len("frame count", frames.len(), FRAMES_CAP)?;
     out[..DIGESTED].copy_from_slice(&first);
-    out[HEADER..HEADER + 4].copy_from_slice(&(frames.len() as u32).to_le_bytes());
+    out[HEADER..HEADER + 4].copy_from_slice(&count.to_le_bytes());
     out[HEADER + 4..HEADER + 8].copy_from_slice(&[0; 4]);
     for (at, frame) in frames.iter().enumerate() {
         let from = HEADER + STACKS_FIXED + at * 8;

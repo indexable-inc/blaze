@@ -557,12 +557,7 @@ fn seal_for_arch<'a>(mut e: Emitted<'a>, is_x64: bool) -> Result<Sealed<'a>, For
         if !used {
             continue;
         }
-        let name = |at: u32, len: u32| {
-            let error = FormError::NameText { symbol };
-            let start = usize::try_from(at).map_err(|_| error)?;
-            let length = usize::try_from(len).map_err(|_| error)?;
-            text.get(start..).and_then(|tail| tail.get(..length)).ok_or(error)
-        };
+        let name = |at: u32, len: u32| super::text_bytes(&text, at, len).ok_or(FormError::NameText { symbol });
         let bytes = name(start, len)?;
         for &(_, other, size) in &group[1..] {
             if (other, size) != (start, len) && name(other, size)? != bytes {
@@ -905,8 +900,8 @@ fn pad8(out: &mut impl RecordSink, start: usize) {
     }
 }
 
-fn up8(n: u64) -> u64 {
-    (n + 7) & !7
+fn up8(n: u64) -> Option<u64> {
+    Some(n.checked_add(7)? & !7)
 }
 
 fn get32(b: &[u8], at: usize) -> u32 {
@@ -1067,6 +1062,14 @@ mod verified_tests {
     }
 
     #[test]
+    fn padding_rejects_an_unrepresentable_end() {
+        assert_eq!(up8(0), Some(0));
+        assert_eq!(up8(1), Some(8));
+        assert_eq!(up8(u64::MAX - 7), Some(u64::MAX - 7));
+        assert_eq!(up8(u64::MAX - 6), None);
+    }
+
+    #[test]
     #[should_panic(expected = "record row index out of bounds")]
     fn oversized_target_index_cannot_alias_row_zero() {
         let bytes = fixture();
@@ -1097,7 +1100,7 @@ mod verified_tests {
         assert_eq!(full.code_align(), warm.code_align());
         assert_eq!(full.relro_align(), warm.relro_align());
 
-        let padded = |len: usize| usize::try_from(up8(u64::try_from(len).unwrap())).unwrap();
+        let padded = |len: usize| usize::try_from(up8(u64::try_from(len).unwrap()).unwrap()).unwrap();
         let targets_at = HEAD + padded(full.code().len()) + padded(full.relro().len());
         bytes.as_mut_slice()[HEAD] ^= 1;
         assert_eq!(read(bytes.as_slice()).err(), Some(FormError::Digest));
@@ -1210,7 +1213,7 @@ pub fn read(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
 
 fn prefix(bytes: &[u8]) -> Result<&[u8], FormError> {
     let least = u64::try_from(HEAD + DIGEST).expect("header and digest length fit in u64");
-    let have = u64::try_from(bytes.len()).expect("byte length fits in u64");
+    let have = u64::try_from(bytes.len()).map_err(|_| FormError::TooLarge { what: "record" })?;
     if bytes.len() < MAGIC.len() {
         return Err(FormError::Length { need: least, have });
     }
@@ -1229,8 +1232,8 @@ fn prefix(bytes: &[u8]) -> Result<&[u8], FormError> {
 // All callers have checked the fixed prefix and trailer. The largest possible
 // sum of the 19 padded u32 counts times their fixed strides fits in u64.
 fn layout(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
-    let least = u64::try_from(HEAD + DIGEST).expect("header and digest length fit in u64");
-    let have = u64::try_from(bytes.len()).expect("byte length fits in u64");
+    let oversized = FormError::TooLarge { what: "record" };
+    let have = u64::try_from(bytes.len()).map_err(|_| oversized)?;
     let frame = get32(bytes, 8);
     let unwind_frame = Frame::of_word(get32(bytes, 12)).map_err(FormError::Unwind)?;
     let flags = get32(bytes, FLAGS_AT);
@@ -1247,25 +1250,30 @@ fn layout(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
     if reserved != 0 {
         return Err(FormError::Reserved { word: reserved });
     }
-    let mut counts = [0u64; SECTIONS];
-    let mut need = least;
-    for (i, count) in counts.iter_mut().enumerate() {
-        *count = u64::from(get32(bytes, 16 + 4 * i));
-        need += up8(*count * u64::try_from(ROW[i]).expect("row size fits in u64"));
+    let mut spans = [(0u64, 0u64); SECTIONS];
+    let mut at = u64::try_from(HEAD).map_err(|_| oversized)?;
+    for (i, span) in spans.iter_mut().enumerate() {
+        let error = FormError::TooLarge { what: SECTION_NAME[i] };
+        let count = u64::from(get32(bytes, 16 + 4 * i));
+        let stride = u64::try_from(ROW[i]).map_err(|_| error)?;
+        let used = count.checked_mul(stride).ok_or(error)?;
+        let end = at.checked_add(used).ok_or(error)?;
+        *span = (at, end);
+        at = up8(end).ok_or(error)?;
     }
+    let trailer = u64::try_from(DIGEST).map_err(|_| oversized)?;
+    let need = at.checked_add(trailer).ok_or(oversized)?;
     if need != have {
         return Err(FormError::Length { need, have });
     }
     let mut parts: [&[u8]; SECTIONS] = [&[]; SECTIONS];
-    let counts = counts.map(|count| usize::try_from(count).expect("validated section count fits in usize"));
-    super::checked_target_count(counts[TARGETS])?;
-    let mut at = HEAD;
-    for (i, part) in parts.iter_mut().enumerate() {
-        let used = counts[i] * ROW[i];
-        *part = &bytes[at..at + used];
-        at += usize::try_from(up8(u64::try_from(used).expect("section length fits in u64")))
-            .expect("padded section fits in usize");
+    for (part, (start, end)) in parts.iter_mut().zip(spans) {
+        let error = FormError::Length { need, have };
+        let start = usize::try_from(start).map_err(|_| error)?;
+        let end = usize::try_from(end).map_err(|_| error)?;
+        *part = bytes.get(start..end).ok_or(error)?;
     }
+    super::checked_target_count(parts[TARGETS].len() / ROW[TARGETS])?;
     Ok(RecordView { bytes, frame, unwind_frame, flags, code_align, relro_align, parts })
 }
 
@@ -1288,9 +1296,10 @@ fn validate_rows(view: &RecordView<'_>) -> Result<(), FormError> {
     };
     let mut at = HEAD;
     for (section, part) in parts.iter().enumerate() {
-        let end = at + part.len();
-        at = (end + 7) & !7;
-        zeros(section, view.rows_of(section), &view.bytes[end..at])?;
+        let error = FormError::TooLarge { what: SECTION_NAME[section] };
+        let end = at.checked_add(part.len()).ok_or(error)?;
+        at = end.checked_add(7).ok_or(error)? & !7;
+        zeros(section, view.rows_of(section), view.bytes.get(end..at).ok_or(error)?)?;
     }
     for row in 0..view.rows_of(TARGETS) {
         let b = view.row_of(TARGETS, row);
@@ -1486,10 +1495,7 @@ impl<'b> RecordView<'b> {
     /// # Panics
     /// Panics if the supplied header's range is outside this record's live values.
     pub fn live_of(&self, header: LoopHeader) -> core::ops::Range<usize> {
-        let first = usize::try_from(header.first).expect("live index fits in usize");
-        let count = usize::try_from(header.count).expect("live count fits in usize");
-        let end = first.checked_add(count).filter(|&end| end <= self.lives()).expect("live range out of bounds");
-        first..end
+        header.live_range(self.lives()).expect("live range out of bounds")
     }
 
     pub fn polls(&self) -> usize {
@@ -1542,9 +1548,11 @@ impl<'b> RecordView<'b> {
     pub fn name(&self, symbol: Symbol) -> Option<&'b str> {
         let i = search(self.names(), |i| self.name_row(i).0, &symbol)?;
         let (_, at, len) = self.name_row(i);
-        let start = usize::try_from(at).expect("name offset fits in usize");
-        let len = usize::try_from(len).expect("name length fits in usize");
-        Some(core::str::from_utf8(&self.parts[TEXT][start..][..len]).expect("validated UTF-8 name"))
+        let bytes = super::text_bytes(self.parts[TEXT], at, len)?;
+        match core::str::from_utf8(bytes) {
+            Ok(name) => Some(name),
+            Err(_) => None,
+        }
     }
 
     /// The count of declared instances (D106: what a walk follows from this record).
@@ -1686,7 +1694,7 @@ impl<'b> RecordView<'b> {
 fn search<T: Ord>(n: usize, get: impl Fn(usize) -> T, key: &T) -> Option<usize> {
     let (mut lo, mut hi) = (0usize, n);
     while lo < hi {
-        let mid = (lo + hi) / 2;
+        let mid = lo + (hi - lo) / 2;
         match get(mid).cmp(key) {
             core::cmp::Ordering::Less => lo = mid + 1,
             core::cmp::Ordering::Greater => hi = mid,
@@ -2353,23 +2361,19 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         if h.at >= code || (!is_x64 && (h.at % INST != 0 || code - h.at < INST)) {
             return Err(FormError::LoopOutside { at: h.at });
         }
-        let from = u64::from(h.first);
-        let to = from + u64::from(h.count);
-        if to > u64::try_from(r.lives()).expect("live count fits in u64") {
-            return Err(FormError::LiveRange { header: u32::try_from(i).expect("record index fits in u32") });
-        }
-        let from = usize::try_from(from).expect("validated live index fits in usize");
-        let to = usize::try_from(to).expect("validated live end fits in usize");
+        let header = u32::try_from(i).map_err(|_| FormError::TooLarge { what: SECTION_NAME[LOOPS] })?;
+        let range = h.live_range(r.lives()).ok_or(FormError::LiveRange { header })?;
+        let (from, to) = (range.start, range.end);
         if from == to {
             continue;
         }
         if from < last_start {
-            return Err(FormError::LiveRange { header: u32::try_from(i).expect("record index fits in u32") });
+            return Err(FormError::LiveRange { header });
         }
         last_start = from;
         for k in (from + 1).max(sorted_end)..to {
             if r.live(k - 1).value >= r.live(k).value {
-                return Err(FormError::LiveUnsorted { header: u32::try_from(i).expect("record index fits in u32") });
+                return Err(FormError::LiveUnsorted { header });
             }
         }
         sorted_end = sorted_end.max(to);
@@ -2572,7 +2576,8 @@ fn check_slots(r: &impl Rows) -> Result<(), FormError> {
             PositionPart::Code => r.code_bytes(),
             PositionPart::Relro => r.relro_bytes(),
         };
-        match bytes.get(usize::try_from(at).expect("record index fits in usize")..).and_then(|tail| tail.get(..4)) {
+        let start = usize::try_from(at).map_err(|_| FormError::SlotOutside { part, at })?;
+        match bytes.get(start..).and_then(|tail| tail.get(..4)) {
             None => return Err(FormError::SlotOutside { part, at }),
             Some(slot) if slot != [0; 4] => return Err(FormError::SlotNonzero { part, at }),
             Some(_) => {}
@@ -2587,7 +2592,7 @@ fn check_slots(r: &impl Rows) -> Result<(), FormError> {
         let key = (part, at & !3);
         let (mut lo, mut hi) = (0usize, slots);
         while lo < hi {
-            let mid = (lo + hi) / 2;
+            let mid = lo + (hi - lo) / 2;
             let s = r.slot(mid);
             match (s.part, s.at) < key {
                 true => lo = mid + 1,
@@ -2622,9 +2627,7 @@ fn check_names(r: &impl Rows) -> Result<(), FormError> {
         if i > 0 && r.name_row(i - 1).0 >= symbol {
             return Err(FormError::NamesUnsorted { row: u32::try_from(i).expect("record index fits in u32") });
         }
-        let start = usize::try_from(at).expect("name offset fits in usize");
-        let len = usize::try_from(len).expect("name length fits in usize");
-        let bytes = text.get(start..).and_then(|tail| tail.get(..len)).ok_or(FormError::NameText { symbol })?;
+        let bytes = super::text_bytes(text, at, len).ok_or(FormError::NameText { symbol })?;
         if bytes.contains(&0) || core::str::from_utf8(bytes).is_err() {
             return Err(FormError::NameText { symbol });
         }

@@ -436,7 +436,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             // stays valid at the new state.
             let unsettle = matches!((head, candidate), (Some(Kept { last: Last::Passed { .. }, .. }), Some(_)));
             if !self.lets_through(one) {
-                self.filtered += 1;
+                self.filtered = self.filtered.saturating_add(1);
                 if unsettle {
                     out.extend([Effect::Unsettle { test: one.test }]);
                 }
@@ -622,16 +622,21 @@ impl<'a, 'r> Plan<'a, 'r> {
         }
         // A late tick can cover several start times. Emit in asked order across all of them.
         let mut due = GuardedVec::new_in(self.alloc);
-        while self.next_deadline().is_some_and(|deadline| deadline <= now) {
-            let (_, at) = self.deadlines.pop_first().expect("the earliest deadline is due");
+        while let Some(&(deadline, at)) = self.deadlines.first() {
+            if deadline > now {
+                break;
+            }
+            self.deadlines.remove(&(deadline, at));
             due.push(at);
         }
         due.sort_unstable();
         for &at in due.as_slice() {
-            let row = &mut self.rows[at];
-            let State::Running { started, .. } = row.state else { unreachable!("only running rows have deadlines") };
-            row.state = State::Killing { after: Nanos(now.0.saturating_sub(started.0)) };
-            out.extend([Effect::Kill { test: row.test }]);
+            if let Some(row) = self.rows.get_mut(at) {
+                if let State::Running { started, .. } = row.state {
+                    row.state = State::Killing { after: Nanos(now.0.saturating_sub(started.0)) };
+                    out.extend([Effect::Kill { test: row.test }]);
+                }
+            }
         }
     }
 

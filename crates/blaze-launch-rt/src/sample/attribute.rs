@@ -133,8 +133,8 @@ pub(crate) const fn caller_from_with(entry: &SampleEntry, leaf: &Range, plant: P
     if matches!(plant, Plant::LrAlways) {
         return CallerFrom::Lr;
     }
-    // `pc` is inside `leaf` (the caller found it there), so the subtraction does not wrap.
-    if entry.pc - leaf.low < PROLOGUE_BYTES || is_ret(entry.word) {
+    // Public callers can supply a mismatched range. Only trust a frame after its prologue.
+    if entry.pc >= leaf.high || entry.pc.saturating_sub(leaf.low) < PROLOGUE_BYTES || is_ret(entry.word) {
         CallerFrom::Lr
     } else {
         CallerFrom::Frame
@@ -193,7 +193,7 @@ pub(crate) fn attribute_with<'a>(
             summary.no_caller += 1;
             continue;
         }
-        match placed.find(ret.wrapping_sub(WORD)) {
+        match ret.checked_sub(WORD).and_then(|pc| placed.find(pc)) {
             Some(caller) => {
                 summary.edges += 1;
                 pairs.push((caller.symbol, leaf.symbol));

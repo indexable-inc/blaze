@@ -54,7 +54,8 @@ impl ImageCache {
         digest: [u8; 32],
         prepare: impl FnOnce() -> Result<CachedImage, E>,
     ) -> Result<Arc<CachedImage>, E> {
-        let lock = || self.0.lock().expect("image cache poisoned");
+        // The lock protects only replacement of a complete immutable Arc.
+        let lock = || self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(image) = lock().as_ref().filter(|image| image.digest() == digest) {
             return Ok(Arc::clone(image));
         }
@@ -101,12 +102,21 @@ impl<'a> BootImage<'a> {
     ) -> Result<Vec<core::ops::Range<usize>>, SysError> {
         let view = self.view();
         let start = view.header.geometry.area_start as usize;
-        let exec_end = start + view.header.code_exec_len as usize;
+        let invalid = |at, len| SysError {
+            call: "install BZEX01 extent", errno: blaze_sys::Errno::Inval.raw().into(), at, len,
+        };
+        let exec_len = view.header.code_exec_len as usize;
+        let exec_end = start.checked_add(exec_len).ok_or_else(|| invalid(start, exec_len))?;
         let area = view.area_bytes();
         let mut dirty = Vec::new();
         let mut copy = |code: &mut sys::Code, lo: usize, hi: usize| -> Result<(), SysError> {
             if lo < hi {
-                code.copy_raw(lo, &area[lo - start..hi - start])?;
+                let len = hi - lo;
+                let bytes = lo.checked_sub(start)
+                    .and_then(|off| area.get(off..))
+                    .and_then(|tail| tail.get(..len))
+                    .ok_or_else(|| invalid(lo, len))?;
+                code.copy_raw(lo, bytes)?;
                 if lo < exec_end {
                     dirty.push(lo..hi.min(exec_end));
                 }
@@ -127,7 +137,7 @@ impl<'a> BootImage<'a> {
                         continue;
                     }
                     let mut lo = extent.target_offset;
-                    let hi = lo + extent.len;
+                    let hi = lo.checked_add(extent.len).ok_or_else(|| invalid(lo, extent.len))?;
                     if matches!(extent.access, bzex::ExtentAccess::PrivateData) {
                         // SAFETY: only complete initialized pages in the exclusive data reservation.
                         unsafe { map_pages(image, &extent, data, view.data_bytes().len(), lo..hi)? };
@@ -138,8 +148,8 @@ impl<'a> BootImage<'a> {
                     for &at in patches.iter().filter(|&&at| at >= extent.target_offset && at < hi) {
                         // SAFETY: only unpatched pages wholly inside the immutable area.
                         unsafe { map_pages(image, &extent, code.base(), code.len(), lo..at)? };
-                        copy(code, at, at + page)?;
-                        lo = at + page;
+                        lo = at.checked_add(page).filter(|&end| end <= hi).ok_or_else(|| invalid(at, page))?;
+                        copy(code, at, lo)?;
                     }
                     // SAFETY: as above, through the final complete page.
                     unsafe { map_pages(image, &extent, code.base(), code.len(), lo..hi)? };
@@ -148,12 +158,15 @@ impl<'a> BootImage<'a> {
                 (tail, data_tail)
             }
         };
-        copy(code, area_tail, start + area.len())?;
-        let tail = &view.data_bytes()[data_tail..];
+        let end = start.checked_add(area.len()).ok_or_else(|| invalid(start, area.len()))?;
+        copy(code, area_tail, end)?;
+        let tail = view.data_bytes().get(data_tail..)
+            .ok_or_else(|| invalid(data_tail, view.data_bytes().len()))?;
         if !tail.is_empty() {
+            let dest = data.checked_add(data_tail).ok_or_else(|| invalid(data, data_tail))?;
             // SAFETY: the caller owns the initialized data range and it is disjoint
             // from the image. No guest has observed the reservation yet.
-            unsafe { core::ptr::copy_nonoverlapping(tail.as_ptr(), (data + data_tail) as *mut u8, tail.len()) };
+            unsafe { core::ptr::copy_nonoverlapping(tail.as_ptr(), dest as *mut u8, tail.len()) };
         }
         Ok(dirty)
     }
@@ -169,15 +182,18 @@ impl<'a> BootImage<'a> {
         let view = self.view();
         let start = view.header.geometry.area_start as usize;
         for index in 0..view.fix_count() {
-            let fix = view.fix_entry(index).expect("validated BZEX01 fix row");
+            let invalid = SysError {
+                call: "rebase BZEX01 fix row", errno: blaze_sys::Errno::Inval.raw().into(), at: index, len: 8,
+            };
+            let fix = view.fix_entry(index).map_err(|_| invalid)?;
             let delta = match fix.kind {
                 FixKind::CodeBase => code.base() as u64,
                 FixKind::DataBase => data as u64,
-                FixKind::Outside => outside[fix.index as usize],
+                FixKind::Outside => *outside.get(fix.index as usize).ok_or(invalid)?,
             };
             let off = fix.offset as usize;
             match fix.slab {
-                Slab::Area => code.add_u64_raw(start + off, delta)?,
+                Slab::Area => code.add_u64_raw(start.checked_add(off).ok_or(invalid)?, delta)?,
                 Slab::Data => add_data(off, delta)?,
             }
         }
@@ -210,19 +226,21 @@ pub(crate) unsafe fn map_pages(
         len: range.len(),
     };
     let page = sys::page()?;
-    if !image.contains(extent) || range.start < extent.target_offset || range.end > extent.target_offset + extent.len
+    if !image.contains(extent) || range.start < extent.target_offset
+        || extent.target_offset.checked_add(extent.len).is_none_or(|end| range.end > end)
         || range.end > len || !range.start.is_multiple_of(page) || !range.end.is_multiple_of(page)
     {
         return Err(failure(blaze_sys::Errno::Inval));
     }
-    let dest = core::ptr::NonNull::new((base + range.start) as *mut u8)
+    let dest = base.checked_add(range.start).and_then(|addr| core::ptr::NonNull::new(addr as *mut u8))
         .ok_or_else(|| failure(blaze_sys::Errno::Inval))?;
     let prot = match extent.access {
         ExtentAccess::Execute => Prot::READ | Prot::EXEC,
         ExtentAccess::ReadOnly => Prot::READ,
         ExtentAccess::PrivateData => Prot::READ | Prot::WRITE,
     };
-    let offset = extent.file_offset + (range.start - extent.target_offset);
+    let offset = extent.file_offset.checked_add(range.start - extent.target_offset)
+        .ok_or_else(|| failure(blaze_sys::Errno::Inval))?;
     // SAFETY: range checked above, caller exclusively owns these pages. The sealed
     // file cannot shrink or change and PRIVATE keeps each launch's data isolated.
     unsafe {
@@ -577,7 +595,7 @@ impl EmbedRecords {
                 .ok_or_else(|| "embedded data reservation overflows page rounding".to_owned())?;
             self.loaded = Some(Loaded::new_with_data_bytes(len)?);
         }
-        Ok(self.loaded.as_mut().expect("loaded initialized above"))
+        self.loaded.as_mut().ok_or_else(|| "embedded record storage unavailable".to_owned())
     }
 
     fn insert_raw(&mut self, id: RecordId, bytes: &[u8]) -> Result<(), EmbedError> {
@@ -716,7 +734,11 @@ impl RuntimeResources {
     fn reserve_bzex_data(&mut self, map_len: usize, size: usize) -> Result<usize, SysError> {
         // Windows can fail to commit after the virtual reservation succeeded.
         // Transfer ownership to teardown before making that fallible call.
-        assert!(self.bzex_data.is_none(), "BZEX01 data already mapped");
+        if self.bzex_data.is_some() {
+            return Err(SysError {
+                call: "BZEX01 data already mapped", errno: blaze_sys::Errno::Inval.raw().into(), at: 0, len: size,
+            });
+        }
         self.bzex_data.insert(Data::map(map_len)?).reserve(size, 1)
     }
 
@@ -929,13 +951,15 @@ impl EmbeddedRuntime {
         let data_reserved = usize::try_from(view.header.data_reserved_len)
             .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "data_reserved_len" }))?;
         let data_base: u64 = if data_reserved > 0 {
-            let map_len = data_reserved.next_multiple_of(page);
+            let map_len = data_reserved.checked_next_multiple_of(page)
+                .ok_or(EmbedError::Bzex(BzexError::Overflow { what: "data reservation page rounding" }))?;
             resources.reserve_bzex_data(map_len, data_reserved).map_err(EmbedError::Sys)? as u64
         } else {
             0
         };
 
-        let driver = resources.driver.as_mut().expect("driver live");
+        let driver = resources.driver.as_mut()
+            .ok_or(EmbedError::UnsupportedFeature { what: "runtime already torn down" })?;
         let code_base = driver.code_base() as u64;
 
         // SAFETY: both reservations are fresh, private and unpublished. Dynamic
@@ -956,14 +980,18 @@ impl EmbeddedRuntime {
                 None if entry.weak => 0,
                 None => return Err(EmbedError::UnresolvedExternal { name: name.to_owned() }),
             };
-            let word_off = usize::try_from(geom.outside_word_off(i as u32))
+            let index = u32::try_from(i)
+                .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "outside index" }))?;
+            let word_off = usize::try_from(geom.outside_word_off(index))
                 .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "outside_word_off" }))?;
             driver.code_mut().store(word_off, addr).map_err(EmbedError::Sys)?;
             outside_addrs.push(addr);
         }
 
         image.rebase(driver.code_mut(), data_base as usize, &outside_addrs, |off, delta| {
-            resources.bzex_data.as_mut().expect("validated BZEX01 data fix").add_u64_le(off, delta)
+            resources.bzex_data.as_mut().ok_or(SysError {
+                call: "rebase BZEX01 without data", errno: blaze_sys::Errno::Inval.raw().into(), at: off, len: 8,
+            })?.add_u64_le(off, delta)
         }).map_err(EmbedError::Sys)?;
 
         // Finish copied instructions after rebasing and before any slot can name a body.
@@ -979,10 +1007,13 @@ impl EmbeddedRuntime {
         for i in 0..view.static_count() {
             let st = view.static_entry(i).map_err(EmbedError::Bzex)?;
             let addr = match st.room {
-                Slab::Area => code_base + area_start as u64 + u64::from(st.off),
-                Slab::Data => data_base + u64::from(st.off),
-            };
-            let word_off = usize::try_from(geom.static_word_off(i as u32))
+                Slab::Area => code_base.checked_add(area_start as u64)
+                    .and_then(|base| base.checked_add(u64::from(st.off))),
+                Slab::Data => data_base.checked_add(u64::from(st.off)),
+            }.ok_or(EmbedError::Bzex(BzexError::Overflow { what: "static address" }))?;
+            let index = u32::try_from(i)
+                .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "static index" }))?;
+            let word_off = usize::try_from(geom.static_word_off(index))
                 .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "static_word_off" }))?;
             driver.code_mut().store(word_off, addr).map_err(EmbedError::Sys)?;
         }
@@ -995,19 +1026,21 @@ impl EmbeddedRuntime {
 
         let mut by_symbol = BTreeMap::new();
         let mut placed_slots = Vec::with_capacity(slot_count);
-        for i in 0..slot_count {
-            let slot = Slot(i as u32);
-            let entry = view.slot(i);
+        for i in 0..slot_count_u32 {
+            let slot = Slot(i);
+            let entry = view.slot(i as usize);
             let thunk_addr = driver.thunk(slot).ok_or(EmbedError::SlotUnplaced { slot })? as u64;
-            let addr_word_off = usize::try_from(geom.address_word_off(i as u32))
+            let addr_word_off = usize::try_from(geom.address_word_off(i))
                 .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "address_word_off" }))?;
             driver.code_mut().store(addr_word_off, thunk_addr).map_err(EmbedError::Sys)?;
 
             if entry.code_off != NONE_U32 {
                 let code_off = usize::try_from(entry.code_off)
                     .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "code_off" }))?;
-                let body_addr = driver.code_base() + area_start + code_off;
-                let slot_word_off = usize::try_from(geom.slot_word_off(i as u32))
+                let body_addr = driver.code_base().checked_add(area_start)
+                    .and_then(|base| base.checked_add(code_off))
+                    .ok_or(EmbedError::Bzex(BzexError::Overflow { what: "body address" }))?;
+                let slot_word_off = usize::try_from(geom.slot_word_off(i))
                     .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "slot_word_off" }))?;
                 driver.code_mut().store(slot_word_off, body_addr as u64).map_err(EmbedError::Sys)?;
                 driver.set_initial_target(slot, body_addr);
@@ -1093,16 +1126,19 @@ impl EmbeddedRuntime {
 
         // Pre-seed all external symbols referenced by this record via the explicit `resolver`.
         #[cfg(unix)]
+        let records = rt.resources.records.as_mut()
+            .ok_or(EmbedError::UnsupportedFeature { what: "runtime already torn down" })?;
+        #[cfg(unix)]
         for place in decoded.places.iter() {
             match place {
                 blaze_launch::record::Place::Extern(sym) => {
                     let Some(addr) = resolver.resolve(sym) else {
                         return Err(EmbedError::UnresolvedExternal { name: sym.to_owned() });
                     };
-                    rt.records_mut().insert_extern(sym, Some(addr))?;
+                    records.insert_extern(sym, Some(addr))?;
                 }
                 blaze_launch::record::Place::Weak(sym) => {
-                    rt.records_mut().insert_extern(sym, resolver.resolve(sym))?;
+                    records.insert_extern(sym, resolver.resolve(sym))?;
                 }
                 blaze_launch::record::Place::Function | blaze_launch::record::Place::Static => {}
             }
@@ -1211,9 +1247,6 @@ impl EmbeddedRuntime {
     // SAFETY: the caller vouches for the native code, arguments and ABI.
     pub unsafe fn call_i64_handle(&self, handle: SymbolHandle, args: &[i64]) -> Result<i64, EmbedError> {
         self.ensure_placed(handle)?;
-        if args.len() > MAX_CALL_I64_ARGS {
-            return Err(EmbedError::TooManyArgs { count: args.len(), max: MAX_CALL_I64_ARGS });
-        }
         let thunk = handle.thunk_addr;
         // SAFETY: `handle.thunk_addr` points to a flushed entry thunk in `self`'s live RX code
         // view whose slot word was verified placed (non-stub). This relies on the
@@ -1251,7 +1284,7 @@ impl EmbeddedRuntime {
                         core::mem::transmute(thunk);
                     f(*a0, *a1, *a2, *a3, *a4, *a5)
                 }
-                _ => unreachable!("args.len() <= MAX_CALL_I64_ARGS checked above"),
+                _ => return Err(EmbedError::TooManyArgs { count: args.len(), max: MAX_CALL_I64_ARGS }),
             }
         };
         Ok(out)
@@ -1305,10 +1338,7 @@ impl EmbeddedRuntime {
         // SAFETY: the borrows span the call and the caller guarantees the
         // export honors these lengths and does not retain the pointers.
         let rc = unsafe { func(input.as_ptr(), input.len(), out.as_mut_ptr(), out.len()) };
-        if rc < 0 {
-            return Err(EmbedError::GuestReturnedError { code: rc });
-        }
-        let wrote = rc as usize;
+        let wrote = usize::try_from(rc).map_err(|_| EmbedError::GuestReturnedError { code: rc })?;
         if wrote > out.len() {
             return Err(EmbedError::OutputTruncated { wrote, cap: out.len() });
         }
@@ -1365,10 +1395,9 @@ impl EmbeddedRuntime {
             len: u64,
             align: u32,
             tier: Tier,
-            item_index: usize,
         }
         let mut prepared = Vec::with_capacity(items.len());
-        for (idx, item) in items.iter().enumerate() {
+        for item in items {
             match item.payload {
                 ReloadPayload::RawCode { id, code, align } => {
                     if code.is_empty() {
@@ -1402,7 +1431,6 @@ impl EmbeddedRuntime {
                         len: code.len() as u64,
                         align,
                         tier: item.tier,
-                        item_index: idx,
                     });
                 }
                 ReloadPayload::LaunchRecord { id, bytes, .. } => {
@@ -1426,7 +1454,6 @@ impl EmbeddedRuntime {
                         len: pool.len,
                         align: rec.align,
                         tier: item.tier,
-                        item_index: idx,
                     });
                 }
             }
@@ -1434,7 +1461,11 @@ impl EmbeddedRuntime {
 
         // Assign one slot per symbol before declaring any. A failed edit leaves
         // fully initialized, unpublished stubs that the next batch can reuse.
-        let driver = self.resources.driver.as_mut().expect("driver live");
+        let RuntimeResources { driver: Some(driver), records: Some(records), .. } =
+            &mut self.resources
+        else {
+            return Err(EmbedError::UnsupportedFeature { what: "runtime already torn down" });
+        };
         let mut next = driver.declared_slots() - self.spare_slots;
         let mut target_slots = Vec::with_capacity(prepared.len());
         let mut newly_declared = BTreeMap::new();
@@ -1467,9 +1498,8 @@ impl EmbeddedRuntime {
 
         // Populate verified payloads into `EmbedRecords`.
         {
-            let records = self.records_mut();
-            let staged = prepared.iter().try_for_each(|p| {
-                match items[p.item_index].payload {
+            let staged = items.iter().try_for_each(|item| {
+                match item.payload {
                     ReloadPayload::RawCode { id, code, .. } => records.insert_raw(id, code),
                     ReloadPayload::LaunchRecord { id, bytes, .. } => {
                         records
@@ -1484,10 +1514,10 @@ impl EmbeddedRuntime {
             }
         }
 
-        // Build `wire::Bind` slice referencing `items[idx]`'s `refs`.
+        // Preparation and slot assignment each preserve input order.
         let mut binds = Vec::with_capacity(prepared.len());
-        for (p, &slot) in prepared.iter().zip(&target_slots) {
-            let refs = match items[p.item_index].payload {
+        for ((p, &slot), item) in prepared.iter().zip(&target_slots).zip(items) {
+            let refs = match item.payload {
                 ReloadPayload::RawCode { .. } => List::of(&[]),
                 ReloadPayload::LaunchRecord { refs, .. } => List::of(refs),
             };
@@ -1507,11 +1537,6 @@ impl EmbeddedRuntime {
         let together = mode == ReloadMode::AtomicTogether;
 
         let committed = {
-            let RuntimeResources { driver: Some(driver), records: Some(records), .. } =
-                &mut self.resources
-            else {
-                return Err(EmbedError::UnsupportedFeature { what: "runtime already torn down" });
-            };
             records.logical_slots = next;
             let res = driver.edit(txn, &binds, together, records);
             records.release();
@@ -1564,6 +1589,7 @@ impl EmbeddedRuntime {
         Ok(())
     }
 
+    #[cfg(test)]
     fn records_mut(&mut self) -> &mut EmbedRecords {
         self.resources.records.as_mut().expect("records live")
     }

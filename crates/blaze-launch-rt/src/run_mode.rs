@@ -1467,12 +1467,16 @@ impl<'a> RunMode<'a> {
                 // Taken out while its frames are read, so a message borrowing from it can be
                 // handled with the rest of `self`.
                 let inbox = core::mem::replace(&mut self.inbox, guard(cap::Vec::new(), self.alloc));
-                let mut used = 0;
+                let mut remaining = inbox.get().0.as_slice();
                 let mut result = Ok(());
                 while result.is_ok() {
-                    match split(&inbox.get().0[used..]) {
+                    match split(remaining) {
                         Ok(Some((item, took))) => {
-                            used += took;
+                            let Some(tail) = remaining.get(took..) else {
+                                result = Err(WireError::Short { at: inbox.len() }.into());
+                                break;
+                            };
+                            remaining = tail;
                             if is_tier_up_frame(item) {
                                 result = TierUpDown::decode(item)
                                     .map_err(RunModeError::from)
@@ -1485,8 +1489,9 @@ impl<'a> RunMode<'a> {
                         Err(why) => result = Err(why.into()),
                     }
                 }
+                let left = remaining.len();
+                let used = inbox.len() - left;
                 self.inbox = inbox;
-                let left = self.inbox.get().0.len() - used;
                 self.inbox.get_mut().0.copy_within(used.., 0);
                 self.inbox.get_mut().0.truncate(left);
                 result
@@ -1625,7 +1630,7 @@ impl<'a> RunMode<'a> {
                     Needed::Symbol(symbol) => {
                         // Only on the way to a stop: a scan, not a second map.
                         match self.slots.symbols.get().0.iter().position(|it| it.0 == symbol.0) {
-                            Some(index) => SlotId(index as u32),
+                            Some(index) => SlotId(u32::try_from(index).map_err(|_| RunModeError::FailedUnasked { symbol })?),
                             None => return Err(RunModeError::FailedUnasked { symbol }),
                         }
                     }
@@ -1843,7 +1848,10 @@ impl<'a> RunMode<'a> {
                 && (patched(slot) || inlined.iter().any(|s| patched(SlotId(s.0))))
         });
         if stale {
-            let _ = self.position_inputs.get_mut().0.pop_front().expect("matched promotion");
+            let _ = self.position_inputs.get_mut().0.pop_front().ok_or(RunModeError::PositionOrder {
+                placement: Act::Promote { slot, record },
+                queued: None,
+            })?;
             let _ = self.tier_up.mark_skipped(slot);
         } else {
             self.lay(slot, record, source, memory, plant, Region::Hot)?;
@@ -1966,7 +1974,7 @@ impl<'a> RunMode<'a> {
             .position_inputs
             .get_mut().0
             .pop_front()
-            .expect("the placement at the front was just checked");
+            .ok_or(RunModeError::PositionOrder { placement, queued: None })?;
         // A patch may have committed while this reply was in flight or queued.
         // Consume its FIFO entry but never install a variant for the retired layout.
         let Some(fast_base) = self.osr_base(slot) else {
@@ -2225,7 +2233,9 @@ impl<'a> RunMode<'a> {
             }
         };
         // The poll checked both capacity and Cold under the same exclusive borrow.
-        assert!(self.tier_up.try_queue(slot));
+        if !self.tier_up.try_queue(slot) {
+            return Err(RunModeError::NotBuilt { what: "inconsistent tier state after ring enqueue" });
+        }
         if slot.0 < self.observe.len()
             && matches!(self.observe.word(Slot(slot.0)), Slotword::Stub { kind: ObserveKind::Count, .. })
         {
@@ -2287,14 +2297,16 @@ impl<'a> RunMode<'a> {
         with alloc = self.alloc { scratch.extend_from_iter((0..count).map(|_| std::vec::Vec::new())); }
         let scratch = scratch.get_mut().0.as_mut_slice();
         let mut metas = guard(with alloc = self.alloc { cap::Vec::with_capacity(count) }, self.alloc);
-        for i in 0..count {
-            let (key, record) = self.told.entries.get().0[i];
+        for (&(key, record), buffer) in self.told.entries.get().0.iter().zip(scratch.iter_mut()) {
             let symbol = CodeSymbol(key);
-            let raw = self.received.bytes_of(record, source, &mut scratch[i])?;
+            let raw = self.received.bytes_of(record, source, buffer)?;
             let view = DatumView::read(raw).map_err(|why| RunModeError::Datum { record, why })?;
-            let index = u32::try_from(self.statics.len()).ok().filter(|&n| n < MOST_STATICS).ok_or(RunModeError::StaticsFull)?;
-            // `DatumView::read` checked the length fits a u32, and the alignment a page.
-            let (len, align) = (view.len() as usize, view.align() as usize);
+            let index = u32::try_from(self.statics.len()).map_err(|_| RunModeError::StaticsFull)?;
+            if index >= MOST_STATICS {
+                return Err(RunModeError::StaticsFull);
+            }
+            let len = usize::try_from(view.len()).map_err(|_| RunModeError::NotBuilt { what: "static size past address space" })?;
+            let align = usize::try_from(view.align()).map_err(|_| RunModeError::NotBuilt { what: "static alignment past address space" })?;
             let room = room_for(view.place());
             let at = match room {
                 Room::Code => memory.reserve(len, align)?,
@@ -2308,8 +2320,8 @@ impl<'a> RunMode<'a> {
             with alloc = self.alloc { metas.get_mut().0.push((symbol, record, row, room)); }
         }
         self.told = HashIndexMap::new_in(self.alloc);
-        for (i, &(symbol, record, row, room)) in metas.get().0.iter().enumerate() {
-            let raw = self.received.again(record, source, &scratch[i])?;
+        for (&(symbol, record, row, room), buffer) in metas.get().0.iter().zip(scratch.iter()) {
+            let raw = self.received.again(record, source, buffer)?;
             let view = DatumView::read(raw).map_err(|why| RunModeError::Datum { record, why })?;
             // A source can return a different borrowed record on the second read.
             if view.len() != row.len || view.align() != row.align || room_for(view.place()) != room {
@@ -2349,26 +2361,22 @@ impl<'a> RunMode<'a> {
     pub fn hook(&mut self, slot: SlotId, kind: HookKind, memory: &mut impl Memory) -> Result<(), RunModeError> {
         let obs_slot = Slot(slot.0);
         let mut writes = guard(cap::Vec::new(), self.alloc);
-        match kind {
+        let obs_kind = match kind {
             HookKind::Plain => {
                 self.observe.plain(&[obs_slot], &mut writes);
+                return apply_observe_writes(memory, &writes);
             }
-            HookKind::Count | HookKind::Mark | HookKind::Hook | HookKind::Span | HookKind::Alloc(_) => {
-                let obs_kind = match kind {
-                    HookKind::Count => ObserveKind::Count,
-                    HookKind::Mark => ObserveKind::Mark,
-                    HookKind::Hook => ObserveKind::Hook,
-                    HookKind::Span => ObserveKind::Span,
-                    HookKind::Alloc(ak) => ObserveKind::Alloc(ak),
-                    HookKind::Plain => unreachable!(),
-                };
-                // A declared slot can precede its first publication. Observe::body
-                // indexes the published table directly, unlike Observe::plain.
-                if slot.0 < self.observe.len() && self.observe.body(obs_slot).is_some() {
-                    let stub_addr = memory.ensure_observe_stub(slot, obs_kind)?;
-                    self.observe.observe(&[obs_slot], obs_kind, |_| stub_addr, &mut writes);
-                }
-            }
+            HookKind::Count => ObserveKind::Count,
+            HookKind::Mark => ObserveKind::Mark,
+            HookKind::Hook => ObserveKind::Hook,
+            HookKind::Span => ObserveKind::Span,
+            HookKind::Alloc(ak) => ObserveKind::Alloc(ak),
+        };
+        // A declared slot can precede its first publication. Observe::body
+        // indexes the published table directly, unlike Observe::plain.
+        if slot.0 < self.observe.len() && self.observe.body(obs_slot).is_some() {
+            let stub_addr = memory.ensure_observe_stub(slot, obs_kind)?;
+            self.observe.observe(&[obs_slot], obs_kind, |_| stub_addr, &mut writes);
         }
         apply_observe_writes(memory, &writes)
     }
@@ -2412,7 +2420,8 @@ impl<'a> RunMode<'a> {
         if queued != Some(placement) {
             return Err(RunModeError::PositionOrder { placement, queued });
         }
-        let (_, values, inlined) = self.position_inputs.get_mut().0.pop_front().expect("the placement at the front was just checked");
+        let (_, values, inlined) = self.position_inputs.get_mut().0.pop_front()
+            .ok_or(RunModeError::PositionOrder { placement, queued: None })?;
         let mut scratch = std::vec::Vec::new();
         let bytes = match region {
             Region::Hot => match self.tier_up_records.get(record) {
@@ -3388,7 +3397,8 @@ impl RecordSource for Folder<'_> {
             use blaze_sys::posix::{io, proc};
             use blaze_sys::{Errno, Path};
 
-            let cpath = core::ffi::CStr::from_bytes_with_nul(&path[..=len]).map_err(|_| missing(invalid))?;
+            let bytes = path.get(..=len).ok_or_else(|| missing(invalid))?;
+            let cpath = core::ffi::CStr::from_bytes_with_nul(bytes).map_err(|_| missing(invalid))?;
             let fd = io::open(Path::new(cpath), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
                 .map_err(|err| missing(i32::from(err.raw())))?;
             let stat = proc::stat_fd(fd.fd()).map_err(|err| missing(i32::from(err.raw())))?;
@@ -3399,7 +3409,8 @@ impl RecordSource for Folder<'_> {
         let io_error = |err: std::io::Error| missing(err.raw_os_error().unwrap_or(30));
         #[cfg(target_os = "windows")]
         let (mut file, size, no_mem) = {
-            let path_str = core::str::from_utf8(&path[..len]).map_err(|_| missing(invalid))?;
+            let bytes = path.get(..len).ok_or_else(|| missing(invalid))?;
+            let path_str = core::str::from_utf8(bytes).map_err(|_| missing(invalid))?;
             let file = std::fs::File::open(path_str).map_err(io_error)?;
             let size = usize::try_from(file.metadata().map_err(io_error)?.len()).map_err(|_| missing(invalid))?;
             (file, size, 8)
@@ -3524,7 +3535,8 @@ impl Layout {
         let statics = outside + MOST_OUTSIDE as usize * 8;
         let stubs = (statics + MOST_STATICS as usize * 8).next_multiple_of(16);
         let thunks = (stubs + crate::arch::STUB_HEAD + slots * crate::arch::STUB).next_multiple_of(16);
-        let area = (thunks + slots * crate::arch::THUNK).next_multiple_of(page);
+        let area = (thunks + slots * crate::arch::THUNK).checked_next_multiple_of(page)
+            .ok_or(RunModeError::NotBuilt { what: "invalid or overflowing slot table alignment" })?;
         let whole = crate::drive::REACH as usize;
         let hot = whole - HOT_BYTES;
         if area >= hot {
@@ -3554,7 +3566,7 @@ impl<'a> OutsideSymbolTable<'a> {
     }
 
     fn next_index(&self) -> Result<u32, RunModeError> {
-        let count = self.by_symbol.len() as u32;
+        let count = u32::try_from(self.by_symbol.len()).map_err(|_| RunModeError::OutsideFull)?;
         if count >= MOST_OUTSIDE {
             return Err(RunModeError::OutsideFull);
         }
@@ -3948,7 +3960,9 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
                     left: DATA_BYTES.saturating_sub(self.data_next) as u64,
                 });
             }
-            let commit_end = end.next_multiple_of(self.page_size).min(DATA_BYTES);
+            let commit_end = end.checked_next_multiple_of(self.page_size)
+                .ok_or(RunModeError::DataFull { want: end as u64, left: DATA_BYTES.saturating_sub(self.data_next) as u64 })?
+                .min(DATA_BYTES);
             let delta = commit_end - self.data_committed;
             let ptr = (self.data_base + self.data_committed as u64) as *mut core::ffi::c_void;
             // SAFETY: `ptr..ptr + delta` lies inside this `NativeMemory`'s reserved `DATA_BYTES`
@@ -4030,7 +4044,8 @@ fn reservation(base: u64, next: usize, limit: usize, len: usize, align: usize) -
     }
     let at = base.checked_add(next as u64)?.checked_next_multiple_of(align as u64)?;
     let end = at.checked_add(len as u64)?.checked_sub(base)?;
-    (end <= limit as u64).then_some((at, end as usize))
+    let Ok(end) = usize::try_from(end) else { return None };
+    (end <= limit).then_some((at, end))
 }
 
 impl<B: Bind> Memory for NativeMemory<'_, B> {
@@ -4413,7 +4428,9 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
             }
             if need_new == 0 {
                 for &(slot, _) in slots {
-                    out_addrs.push(self.count_stub_at(slot).expect("already counted"));
+                    let addr = self.count_stub_at(slot)
+                        .ok_or(RunModeError::NotBuilt { what: "missing registered count stub" })?;
+                    out_addrs.push(addr);
                 }
                 return Ok(());
             }
@@ -4459,7 +4476,9 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
             for &(slot, _) in slots {
                 let row = self.count_index.get().0.get(slot.index()).copied().unwrap_or(NONE);
                 if row != NONE {
-                    out_addrs.push(self.count_stubs.get().0[row as usize].stub_at);
+                    let stub = self.count_stubs.get().0.get(row as usize)
+                        .ok_or(RunModeError::NotBuilt { what: "invalid registered count stub index" })?;
+                    out_addrs.push(stub.stub_at);
                     if row as usize >= previous {
                         next += 1;
                     }
@@ -5969,7 +5988,8 @@ fn load_lazy_native<S: RecordFiles, B: Bind>(
         Ok(loaded) if cfg!(target_os = "linux") && loaded.inits > 0 => Err(RunModeError::NotBuilt {
             what: "lazy native library initializers on Linux (images with C initializers must load eagerly)",
         }),
-        other => other,
+        Ok(loaded) => Ok(loaded),
+        Err(why) => Err(why),
     }
 }
 
@@ -6876,7 +6896,7 @@ mod boot_image_rt {
             use blaze_sys::posix::io::OpenFlags;
             use std::os::unix::{ffi::OsStrExt as _, fs::OpenOptionsExt as _};
             let flags = OpenFlags::NO_FOLLOW | OpenFlags::NONBLOCK;
-            options.custom_flags(i32::try_from(flags.bits()).expect("open flags fit int"));
+            options.custom_flags(i32::try_from(flags.bits()).map_err(|_| err("open flags exceed C int"))?);
             std::ffi::OsStr::from_bytes(path)
         };
         #[cfg(windows)]
@@ -7008,7 +7028,9 @@ mod boot_image_rt {
         let stubs = usize::try_from(h.geometry.stubs).map_err(|_| err("stubs overflow"))?;
         let thunks = usize::try_from(h.geometry.thunks).map_err(|_| err("thunks overflow"))?;
 
-        let expected_area_start = (layout.area + OBSERVE_VENEERS_BYTES).next_multiple_of(4096);
+        let expected_area_start = layout.area.checked_add(OBSERVE_VENEERS_BYTES)
+            .and_then(|end| end.checked_next_multiple_of(4096))
+            .ok_or_else(|| err("image area alignment overflow"))?;
         if img_page != page_size
             || words != layout.words
             || address_words != layout.address_words
@@ -7062,7 +7084,9 @@ mod boot_image_rt {
     fn parent_image_error(why: BzexError) -> RunModeError {
         match why {
             BzexError::DigestMismatch => err("checksum mismatch. The cached program was not run."),
-            other => map_bzex_err(other),
+            BzexError::Oversized { .. } | BzexError::Short { .. } | BzexError::Manifest(_)
+            | BzexError::BadFlags { .. } | BzexError::InvalidGeometry { .. } | BzexError::Overflow { .. }
+            | BzexError::LimitExceeded { .. } | BzexError::BadSection { .. } => map_bzex_err(why),
         }
     }
 
@@ -7135,11 +7159,12 @@ mod boot_image_rt {
 
         prepare_native(memory)?;
         memory.ensure_data_committed(img.data_reserved_len)?;
+        let data = usize::try_from(memory.data_base).map_err(|_| err("image data address overflow"))?;
         // SAFETY: parse_image checked both reservations and the data prefix
         // is committed. The source is disjoint and no guest has started.
         // install excludes area fixup pages from replacement. TLS and later
         // allocations start past the immutable area.
-        let dirty = unsafe { image.install(&mut memory.code.code, memory.data_base as usize) }
+        let dirty = unsafe { image.install(&mut memory.code.code, data) }
             .map_err(RunModeError::Sys)?;
         memory.data_next = img.data_reserved_len;
 
@@ -7167,7 +7192,6 @@ mod boot_image_rt {
             with alloc = mode.alloc { outside_addrs.get_mut().0.push(bound.value); }
         }
 
-        let data = memory.data_base as usize;
         image.rebase(&mut memory.code.code, data, outside_addrs.get().0.as_slice(), |off, delta| {
             // A sealed image can place the last complete page and the copied
             // tail in separate mappings. A fixup may straddle that boundary.
@@ -7352,7 +7376,11 @@ mod boot_image_rt {
         // 7. Register all non-TLS-descriptor statics and store their static words.
         let has_tls = (img.flags & FLAG_HAS_TLS) != 0;
         let static_count = img.statics.len() / STATIC_ROW_LEN;
-        let non_tls_statics = if has_tls { static_count - 1 } else { static_count };
+        let non_tls_statics = if has_tls {
+            static_count.checked_sub(1).ok_or_else(|| err("missing TLS descriptor static row"))?
+        } else {
+            static_count
+        };
         for (i, row) in img.statics.chunks_exact(STATIC_ROW_LEN).take(non_tls_statics).enumerate() {
             let mut sym = [0u8; 32];
             sym.copy_from_slice(&row[0..32]);
@@ -7428,11 +7456,12 @@ mod boot_image_rt {
             let eh_at_off = usize::try_from(read_u32(row, 8)?).map_err(|_| err("unwind eh_at"))?;
             let eh_len = read_u32(row, 12)?;
             let slot = read_u32(row, 16)?;
+            let eh_size = usize::try_from(eh_len).map_err(|_| err("unwind eh_len"))?;
             if code_lo_off >= code_hi_off
                 || code_hi_off > img.code_exec_len
                 || (i > 0 && code_lo_off < prev_hi)
                 || eh_len == 0
-                || eh_at_off.checked_add(usize::try_from(eh_len).map_err(|_| err("unwind eh_len"))?).is_none_or(|end| end > img.area_bytes.len())
+                || eh_at_off.checked_add(eh_size).is_none_or(|end| end > img.area_bytes.len())
             {
                 return Err(err("invalid or unsorted unwind span in BZEX01"));
             }
@@ -7444,11 +7473,13 @@ mod boot_image_rt {
                 eh_len: u64::from(eh_len),
                 id: u64::from(slot),
             };
-            bzex::validate_eh_run(eh_len as usize, span.code_lo, (code_hi_off - code_lo_off) as u32, |at| {
-                if !at.is_multiple_of(4) || at.checked_add(4)? > eh_len as usize {
+            let code_len = u32::try_from(code_hi_off - code_lo_off).map_err(|_| err("unwind code length overflow"))?;
+            let eh_base = usize::try_from(span.eh_at).map_err(|_| err("unwind address overflow"))?;
+            bzex::validate_eh_run(eh_size, span.code_lo, code_len, |at| {
+                if !at.is_multiple_of(4) || at.checked_add(4)? > eh_size {
                     return None;
                 }
-                let ptr = (span.eh_at as usize + at) as *const u32;
+                let ptr = eh_base.checked_add(at)? as *const u32;
                 // SAFETY: BzexView requires an eight-byte-aligned EH offset
                 // from the aligned area. The checked four-byte word stays in
                 // one readable page. Rebase is complete and no guest is running.

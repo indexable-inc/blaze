@@ -1231,23 +1231,19 @@ fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     with alloc = SharedAlloc::global().local() {
         let mut out = CapVec::with_capacity(bytes.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'%' && i + 2 < bytes.len() {
-                let hi = blaze_hex::nibble(bytes[i + 1]);
-                let lo = blaze_hex::nibble(bytes[i + 2]);
-                if let (Some(h), Some(l)) = (hi, lo) {
-                    out.push(((h << 4) | l) as u8);
-                    i += 3;
-                    continue;
+        let mut rest = bytes;
+        while let Some((&byte, tail)) = rest.split_first() {
+            rest = tail;
+            if byte == b'%' {
+                if let [hi, lo, after @ ..] = tail {
+                    if let (Some(h), Some(l)) = (blaze_hex::nibble(*hi), blaze_hex::nibble(*lo)) {
+                        out.push((h << 4) | l);
+                        rest = after;
+                        continue;
+                    }
                 }
-            } else if bytes[i] == b'+' {
-                out.push(b' ');
-                i += 1;
-                continue;
             }
-            out.push(bytes[i]);
-            i += 1;
+            out.push(if byte == b'+' { b' ' } else { byte });
         }
         let text = String::from_utf8_lossy(&out).into_owned();
         out.free();
@@ -1308,11 +1304,10 @@ pub fn probe_active_viewers(port: u16) -> Option<u32> {
         .ok()?;
     let mut resp = [0u8; 1024];
     let n = stream.read(&mut resp).ok()?;
-    let text = core::str::from_utf8(&resp[..n]).ok()?;
+    let text = core::str::from_utf8(resp.get(..n)?).ok()?;
     let key = r#""active_viewers":"#;
-    let at = text.find(key)? + key.len();
-    let digits = &text[at..];
-    let digits = &digits[..digits.bytes().take_while(u8::is_ascii_digit).count()];
+    let (_, digits) = text.split_once(key)?;
+    let digits = digits.get(..digits.bytes().take_while(u8::is_ascii_digit).count())?;
     digits.parse::<u32>().ok()
 }
 

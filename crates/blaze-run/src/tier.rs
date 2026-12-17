@@ -237,11 +237,12 @@ impl<'id, 'a> Tier<'id, 'a> {
             return Err(Error::Config { what: "no worker" });
         }
         let raw = *alloc.alloc();
-        let rows = Rows::from_elem_in(
+        let count = usize::try_from(slots).map_err(|_| Error::Config { what: "slot count exceeds address space" })?;
+        let rows = Rows::try_from_elem_in(
             alloc,
             Row { state: State::Fast, instance: None },
-            slots as usize,
-        );
+            count,
+        ).map_err(|_| Error::Config { what: "cannot allocate tier table" })?;
         Ok(Tier {
             slots: rows,
             queue: VecDeque::new_in(raw),
@@ -260,8 +261,9 @@ impl<'id, 'a> Tier<'id, 'a> {
     }
 
     /// The instance a slot past `Fast` runs: [`Tier::hot`] set it before the state left `Fast`.
-    fn instance(&self, slot: SlotId) -> InstanceKey {
-        self.slots.instances()[slot.index()].expect("a slot past `Fast` was given its instance by `hot`")
+    fn instance(&self, slot: SlotId) -> Result<InstanceKey, Error> {
+        self.slots.instances().get(slot.index()).copied().flatten()
+            .ok_or(Error::Config { what: "hot slot has no instance" })
     }
 
     /// `slot`, which runs `instance`, is hot: queued, and started if a worker is free.
@@ -271,7 +273,7 @@ impl<'id, 'a> Tier<'id, 'a> {
         instance: InstanceKey,
         out: &mut GuardedVec<'_, Effect>,
     ) -> Result<(), Error> {
-        let slots = self.slots.len() as u32;
+        let slots = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
         let snapshot = self.snapshot;
         let Some(state) = self.slots.states_mut().get_mut(slot.index()) else {
             return Err(Error::NoSlot { slot, slots });
@@ -282,31 +284,31 @@ impl<'id, 'a> Tier<'id, 'a> {
         *state = State::Queued { snapshot };
         self.slots.instances_mut()[slot.index()] = Some(instance);
         self.queue.push_back(slot);
-        self.pump(out);
-        Ok(())
+        self.pump(out)
     }
 
-    fn pump(&mut self, out: &mut GuardedVec<'_, Effect>) {
+    fn pump(&mut self, out: &mut GuardedVec<'_, Effect>) -> Result<(), Error> {
         while self.running < self.workers {
-            let Some(slot) = self.queue.pop_front() else { return };
+            let Some(slot) = self.queue.pop_front() else { break };
             let State::Queued { snapshot } = *self.state(slot) else { continue };
             if snapshot < self.snapshot {
                 *self.state(slot) = State::Dropped;
                 out.push(Effect::Dropped { slot, snapshot });
                 continue;
             }
+            let instance = self.instance(slot)?;
             *self.state(slot) = State::Optimizing { snapshot };
             self.running += 1;
-            let instance = self.instance(slot);
             out.push(Effect::Optimize(Job { slot, instance, snapshot }));
         }
+        Ok(())
     }
 
     /// The end of one entry of `job`.
     pub fn done(&mut self, job: Job, ended: Ended<'_, 'a>, out: &mut GuardedVec<'_, Effect>) -> Result<(), Error> {
         let Job { slot, snapshot, instance } = job;
         if self.slots.states().get(slot.index()) != Some(&State::Optimizing { snapshot })
-            || self.instance(slot) != instance
+            || self.instance(slot)? != instance
         {
             return Err(Error::NotRunning { slot, snapshot });
         }
@@ -314,8 +316,7 @@ impl<'id, 'a> Tier<'id, 'a> {
         if snapshot < self.snapshot {
             *self.state(slot) = State::Dropped;
             out.push(Effect::Dropped { slot, snapshot });
-            self.pump(out);
-            return Ok(());
+            return self.pump(out);
         }
         match ended {
             Ended::Record(optimized) => {
@@ -339,7 +340,7 @@ impl<'id, 'a> Tier<'id, 'a> {
             Ended::Need(keys) => {
                 if keys.is_empty() {
                     *self.state(slot) = State::Failed;
-                    self.pump(out);
+                    self.pump(out)?;
                     return Err(Error::EmptyNeed { slot });
                 }
                 let mut left = 0;
@@ -366,8 +367,7 @@ impl<'id, 'a> Tier<'id, 'a> {
                 out.push(Effect::Failed { slot, error });
             }
         }
-        self.pump(out);
-        Ok(())
+        self.pump(out)
     }
 
     /// The record `key` was made (or could not be): each job that lacked it is entered again
@@ -381,7 +381,7 @@ impl<'id, 'a> Tier<'id, 'a> {
             match result {
                 Err(why) => {
                     *self.state(slot) = State::Failed;
-                    let error = CompileError { function: self.instance(slot), slot, why };
+                    let error = CompileError { function: self.instance(slot)?, slot, why };
                     out.push(Effect::Failed { slot, error });
                 }
                 Ok(()) if left > 1 => {
@@ -393,8 +393,7 @@ impl<'id, 'a> Tier<'id, 'a> {
                 }
             }
         }
-        self.pump(out);
-        Ok(())
+        self.pump(out)
     }
 
     /// A newer snapshot exists: what runs or is blocked now is dropped when it ends or is

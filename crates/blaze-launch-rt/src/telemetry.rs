@@ -132,6 +132,7 @@ struct Cell {
 
 const _: () = assert!(core::mem::size_of::<Cell>() == 128);
 const _: () = assert!(core::mem::align_of::<Cell>() == 128);
+const _: () = assert!(core::mem::size_of::<Header>() <= core::mem::align_of::<Cell>());
 
 /// Snapshot of ring counters for diagnostics and viewers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -175,9 +176,8 @@ impl<'r> Telemetry<'r> {
     }
 
     const fn cells_offset() -> usize {
-        let h = core::mem::size_of::<Header>();
-        let a = core::mem::align_of::<Cell>();
-        (h + a - 1) & !(a - 1)
+        // The header fits entirely before the first aligned cell (asserted above).
+        core::mem::align_of::<Cell>()
     }
 
     fn check_region(base: NonNull<u8>, bytes: usize, cap: u32) -> Result<usize, TelemetryError> {
@@ -466,9 +466,12 @@ impl MappedRing {
     /// Opens an existing telemetry ring file at `path` and attaches to it.
     pub fn attach_file(path: &core::ffi::CStr) -> Result<MappedRing, TelemetryError> {
         use blaze_sys::posix::{io, proc};
-        let fd = io::open(blaze_sys::Path::new(path), io::OpenFlags::READ_WRITE, 0).map_err(|err| match err {
-            blaze_sys::Errno::NoEnt => TelemetryError::Absent,
-            err => TelemetryError::Os { call: "open(attach)", errno: i32::from(err.raw()) },
+        let fd = io::open(blaze_sys::Path::new(path), io::OpenFlags::READ_WRITE, 0).map_err(|err| {
+            if err == blaze_sys::Errno::NoEnt {
+                TelemetryError::Absent
+            } else {
+                TelemetryError::Os { call: "open(attach)", errno: i32::from(err.raw()) }
+            }
         })?;
         let st = proc::stat_fd(fd.fd())
             .map_err(|err| TelemetryError::Os { call: "fstat", errno: i32::from(err.raw()) })?;
@@ -688,7 +691,8 @@ pub fn now_ns() -> u64 {
             freq = if f == 0 { 1 } else { f };
             CNTFRQ_HZ.store(freq, Ordering::Relaxed);
         }
-        ((u128::from(ticks) * 1_000_000_000u128) / u128::from(freq)) as u64
+        let ns = (u128::from(ticks) * 1_000_000_000u128) / u128::from(freq);
+        u64::try_from(ns).unwrap_or(u64::MAX)
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -825,9 +829,9 @@ pub fn capture_caller_frames(skip: usize) -> [u64; 3] {
             // A frame pointer may be a general-purpose register. Let the kernel
             // copy a complete record without claiming provenance over caller data.
             let Some(record) = crate::sample::read_word::<16>(fp as u64) else { break };
-            let (next, ret) = record.split_at(8);
-            let next_fp = usize::from_ne_bytes(next.try_into().expect("frame pointer word"));
-            let ret = u64::from_ne_bytes(ret.try_into().expect("return address word"));
+            let [next, ret] = record.as_chunks::<8>().0 else { break };
+            let next_fp = usize::from_ne_bytes(*next);
+            let ret = u64::from_ne_bytes(*ret);
             if ret == 0 {
                 break;
             }

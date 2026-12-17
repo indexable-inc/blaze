@@ -147,15 +147,14 @@ impl<'a> Received<'a> {
                 return Err(refused(SentRefused::HeldFull { total, held: self.counted }));
             }
             let mut bytes = guard(cap::Vec::new(), self.alloc);
-            // `total <= BYTES_RECORD_MOST` (the decode), which a usize holds on the 64-bit
-            // hosts the launcher runs on.
+            let capacity = usize::try_from(total).map_err(|_| refused(SentRefused::NoRoom { total }))?;
             with alloc = self.alloc {
-                bytes.get_mut().0.try_reserve_exact(total as usize).map_err(|_| refused(SentRefused::NoRoom { total }))?;
+                bytes.get_mut().0.try_reserve_exact(capacity).map_err(|_| refused(SentRefused::NoRoom { total }))?;
             }
             self.counted += total;
             self.open = Some(Open { record, total, bytes });
         }
-        let Some(open) = self.open.as_mut() else { unreachable!("a record was opened just above") };
+        let open = self.open.as_mut().ok_or_else(|| refused(SentRefused::NotSent))?;
         if open.record != record {
             return Err(refused(SentRefused::Interleaved { assembling: open.record }));
         }
@@ -173,8 +172,9 @@ impl<'a> Received<'a> {
             if got != record.0 {
                 return Err(refused(SentRefused::Digest { got }));
             }
-            let inserted = self.held.insert(record.0, whole.bytes);
-            debug_assert!(inserted, "a held record was refused at its first part");
+            if !self.held.insert(record.0, whole.bytes) {
+                return Err(refused(SentRefused::Again));
+            }
         }
         Ok(())
     }

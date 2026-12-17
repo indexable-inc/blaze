@@ -233,7 +233,8 @@ fn thread_label(out: &mut dyn Write, process: &Process<'_>, own: bool, thread: &
         Ok(thread.name.chars().count() + 2)
     } else {
         write!(out, "{} {}: ", process.name, thread.name)?;
-        Ok(process.name.chars().count() + thread.name.chars().count() + 3)
+        process.name.chars().count().checked_add(thread.name.chars().count())
+            .and_then(|width| width.checked_add(3)).ok_or(fmt::Error)
     }
 }
 

@@ -259,7 +259,9 @@ pub fn resolve_path<'a>(
     }
     if let Some(start) = under(out.as_str(), checkout_root) {
         // The prefix matched complete UTF-8 components and an optional slash.
-        return Where::Root(&out.as_str()[start..]);
+        if let Some(relative) = out.as_str().get(start..) {
+            return Where::Root(relative);
+        }
     }
 
     Where::Outside(out.as_str())

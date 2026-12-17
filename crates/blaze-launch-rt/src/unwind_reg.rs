@@ -99,7 +99,7 @@ pub enum RegError {
     Alloc { cap: usize },
     /// The registry holds `cap` records (rule 18: a table has a cap; it is sized at start).
     Full { cap: usize },
-    /// A span covers no code, or its entry has no bytes.
+    /// A span covers no code, or its unwind extent is empty or wraps.
     Empty { code_lo: u64, code_hi: u64 },
     /// A span overlaps one registered.
     Overlaps { code_lo: u64, other_lo: u64 },
@@ -127,7 +127,7 @@ impl fmt::Display for RegError {
             RegError::WriterTaken => write!(f, "the unwind registry's writer is taken: the control thread is its one writer {rule}"),
             RegError::Alloc { cap } => write!(f, "the unwind registry for {cap} records could not be allocated {rule}"),
             RegError::Full { cap } => write!(f, "the unwind registry holds its {cap} records: it is sized when the launcher starts (rule 18) {rule}"),
-            RegError::Empty { code_lo, code_hi } => write!(f, "the placed record at {code_lo:#x}..{code_hi:#x} has no code or no unwind entry {rule}"),
+            RegError::Empty { code_lo, code_hi } => write!(f, "the placed record at {code_lo:#x}..{code_hi:#x} has no code or an empty or overflowing unwind extent {rule}"),
             RegError::Overlaps { code_lo, other_lo } => {
                 write!(f, "the placed record at {code_lo:#x} overlaps the one registered at {other_lo:#x} {rule}")
             }
@@ -179,7 +179,7 @@ pub fn insert(spans: &mut cap::Vec<Span>, span: Span) -> Result<(), RegError> us
 }
 
 fn insertion_at(spans: &[Span], capacity: usize, span: Span) -> Result<usize, RegError> {
-    if span.code_lo >= span.code_hi || span.eh_len == 0 {
+    if span.code_lo >= span.code_hi || span.eh_len == 0 || span.eh_at.checked_add(span.eh_len).is_none() {
         return Err(RegError::Empty { code_lo: span.code_lo, code_hi: span.code_hi });
     }
     // Fast path for monotonic bump allocation (`Region::Area`): O(1) append with zero shifting.

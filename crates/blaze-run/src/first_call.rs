@@ -256,7 +256,7 @@ impl<'a> FirstCall<'a> {
 
     /// The slots numbered so far.
     pub fn slots(&self) -> u32 {
-        self.rows.len() as u32
+        u32::try_from(self.rows.len()).unwrap_or(u32::MAX)
     }
 
     pub fn state(&self, slot: SlotId) -> Result<State, Error> {
@@ -330,12 +330,11 @@ impl<'a> FirstCall<'a> {
                 out.extend([Do::Wake { thread, slot, woken: Woken::Fail(why) }]);
                 return Ok(());
             }
-            State::Stub | State::Known(_) | State::Asked { .. } | State::Publishing(_) => {}
-        }
-        if !self.waiters.admit(slot, thread, self.config.most_waiters as usize) {
-            return Err(Error::Waiters { most: self.config.most_waiters });
-        }
-        match row.state {
+            State::Stub | State::Known(_) | State::Asked { .. } | State::Publishing(_)
+                if !self.waiters.admit(slot, thread, self.config.most_waiters as usize) =>
+            {
+                return Err(Error::Waiters { most: self.config.most_waiters });
+            }
             State::Stub => {
                 self.row_mut(slot)?.state = State::Asked { since: now };
                 self.deadlines.insert((now.after(self.config.ask_bound), slot));
@@ -346,7 +345,6 @@ impl<'a> FirstCall<'a> {
             State::Asked { .. } if self.slip == Slip::AskTwice => out.extend([Do::Ask { slot, symbol: row.symbol }]),
             // Single flight: the ask or the publish under way answers this thread too.
             State::Asked { .. } | State::Publishing(_) => {}
-            State::Bound(_) | State::Failed(_) => unreachable!("answered above"),
         }
         Ok(())
     }
@@ -357,10 +355,8 @@ impl<'a> FirstCall<'a> {
         let state = self.row(slot)?.state;
         match (state, answer) {
             (State::Asked { .. }, Ok(code)) => self.publish(slot, code, out),
-            (State::Asked { since }, Err(why)) => {
-                self.deadlines.remove(&(since.after(self.config.ask_bound), slot));
-                self.row_mut(slot)?.state = State::Failed(why);
-                self.wake(slot, Woken::Fail(why), out);
+            (State::Asked { .. }, Err(why)) => {
+                self.fail_ask(slot, why, out);
                 Ok(())
             }
             // An offer arrived before the answer it crossed: the same record is nothing new.
@@ -401,7 +397,17 @@ impl<'a> FirstCall<'a> {
     pub fn tick(&mut self, now: Nanos, out: &mut impl Extend<Do>) {
         let bound = self.config.ask_bound;
         for slot in expired(&self.deadlines, now) {
-            self.answered(slot, Err(Why::Overran { bound }), out).expect("only asked slots have deadlines");
+            self.fail_ask(slot, Why::Overran { bound }, out);
+        }
+    }
+
+    fn fail_ask(&mut self, slot: SlotId, why: Why, out: &mut impl Extend<Do>) {
+        if let Some(row) = self.rows.get_mut(slot.index()) {
+            if let State::Asked { since } = row.state {
+                row.state = State::Failed(why);
+                self.deadlines.remove(&(since.after(self.config.ask_bound), slot));
+                self.wake(slot, Woken::Fail(why), out);
+            }
         }
     }
 

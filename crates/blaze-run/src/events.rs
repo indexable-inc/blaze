@@ -1,6 +1,6 @@
 //! A run's event stream as blaze-format records in columns (bottom.md section 13): the parent
-//! gathers the [`RunEvent`]s its machines say and writes them, every flush, as one [`Batch`]
-//! buffer appended to the run's stream (`<name>.events`, each buffer at a multiple of
+//! gathers the [`RunEvent`]s its machines say and writes them, every flush, as aligned [`Batch`]
+//! buffers appended to the run's stream (`<name>.events`, each buffer at a multiple of
 //! `blaze_format::ALIGN`, so a viewer opens each where it lies, mapped, with no copy).
 //!
 //! One row an event, one column a field: `kinds`, `at` (0 where an event has no time),
@@ -82,7 +82,7 @@ fn row(event: &RunEvent) -> (u8, u64, u64, [u8; 32]) {
         RunEvent::TestPassed { test } => (PASSED, 0, 0, test.0),
         RunEvent::TestFailed { test } => (TEST_FAILED, 0, 0, test.0),
         RunEvent::Memory { at, bytes } => (MEMORY, at.0, bytes, [0; 32]),
-        RunEvent::Ended { at, status } => (ENDED, at.0, u64::from(status as u32), [0; 32]),
+        RunEvent::Ended { at, status } => (ENDED, at.0, u64::from(u32::from_le_bytes(status.to_le_bytes())), [0; 32]),
     }
 }
 
@@ -141,8 +141,29 @@ fn column<T: Record>(
     (start, len)
 }
 
-/// `events` as one batch buffer in `alloc`. Equal events in equal order are equal bytes.
+/// Keep a single batch whenever its longest relative offset fits i32. Larger
+/// flushes use consecutive aligned batches in the same stream.
 pub fn write<'a>(events: &[RunEvent]) -> GuardedVec<'a, u8> using alloc: Alloc<'a> {
+    // Per row: one kind, two u64s, a key and at most one checkout. Only
+    // the kinds column needs padding (to the next u64).
+    const MAX_ROWS: usize = (i32::MAX as usize - 7) / 81;
+    if events.len() > MAX_ROWS {
+        let began = events.iter().filter(|event| matches!(event, RunEvent::Began { .. })).count();
+        let padded = events.len().saturating_add(7) & !7usize;
+        let distance = padded.saturating_add(events.len().saturating_mul(48)).saturating_add(began.saturating_mul(32));
+        if distance > (1usize << 31) {
+            let mut stream = GuardedVec::new_in(alloc);
+            for chunk in events.chunks(MAX_ROWS) {
+                let batch = write_batch(chunk, alloc);
+                stream.extend_from_slice(batch.as_slice());
+            }
+            return stream;
+        }
+    }
+    write_batch(events, alloc)
+}
+
+fn write_batch<'a>(events: &[RunEvent], alloc: Alloc<'a>) -> GuardedVec<'a, u8> {
     let mut writer = Writer::new(WriterOpts { schema: Batch::SCHEMA, alloc: BatchAlloc(alloc), capacity: None });
     let kinds = column(&mut writer, events, |event| Some(row(event).0));
     let at = column(&mut writer, events, |event| Some(row(event).1));
@@ -167,9 +188,30 @@ pub fn write<'a>(events: &[RunEvent]) -> GuardedVec<'a, u8> using alloc: Alloc<'
     writer.finish(written).0
 }
 
-/// The events of one batch buffer (aligned to `blaze_format::ALIGN`, as a stream lays it out),
-/// pushed to `out` in order.
+/// Read one flush, including consecutive batches for oversized flushes.
 pub fn read(buffer: &[u8], out: &mut GuardedVec<'_, RunEvent>) -> Result<(), Bad> {
+    if buffer.len() <= i32::MAX as usize {
+        return read_batch(buffer, out);
+    }
+    let mut rest = buffer;
+    while !rest.is_empty() {
+        let at = offset_of!(blaze_format::Header, len);
+        let invalid = Bad::Format(FormatError::Header("invalid event batch length"));
+        let Some(word) = rest.get(at..at + 8) else { return Err(invalid) };
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(word);
+        let Ok(len) = usize::try_from(u64::from_le_bytes(bytes)) else { return Err(invalid) };
+        if len < blaze_format::HEADER_LEN || len > rest.len() {
+            return Err(invalid);
+        }
+        let (batch, tail) = rest.split_at(len);
+        read_batch(batch, out)?;
+        rest = tail;
+    }
+    Ok(())
+}
+
+fn read_batch(buffer: &[u8], out: &mut GuardedVec<'_, RunEvent>) -> Result<(), Bad> {
     let batch = open::<Batch>(buffer).map_err(Bad::Format)?;
     let kinds = batch.kinds.follow(buffer).map_err(Bad::Format)?;
     let at = batch.at.follow(buffer).map_err(Bad::Format)?;
@@ -186,6 +228,10 @@ pub fn read(buffer: &[u8], out: &mut GuardedVec<'_, RunEvent>) -> Result<(), Bad
     if checkouts.len() != began {
         return Err(Bad::Checkouts { len: checkouts.len(), began });
     }
+    out.try_reserve(rows).map_err(|_| Bad::Format(FormatError::Invalid {
+        at: 0,
+        what: "cannot reserve space for decoded events",
+    }))?;
     let mut next_checkout = checkouts.iter();
     for row in 0..rows {
         let (time, value, key) = (Nanos(at[row]), values[row], keys[row]);
@@ -203,7 +249,15 @@ pub fn read(buffer: &[u8], out: &mut GuardedVec<'_, RunEvent>) -> Result<(), Bad
             PASSED => RunEvent::TestPassed { test: TestId(key) },
             TEST_FAILED => RunEvent::TestFailed { test: TestId(key) },
             MEMORY => RunEvent::Memory { at: time, bytes: value },
-            ENDED => RunEvent::Ended { at: time, status: value as u32 as i32 },
+            ENDED => {
+                let bits = u32::try_from(value).map_err(|_| Bad::Format(FormatError::Bound {
+                    at: (core::ptr::from_ref(&values[row]).addr() - buffer.as_ptr().addr()) as u64,
+                    what: "event exit status",
+                    found: value,
+                    bound: u64::from(u32::MAX),
+                }))?;
+                RunEvent::Ended { at: time, status: i32::from_le_bytes(bits.to_le_bytes()) }
+            }
             kind => return Err(Bad::Kind { row, kind }),
         });
     }

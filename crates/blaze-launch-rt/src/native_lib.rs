@@ -324,34 +324,39 @@ impl NativeLoad {
                 record, what: "initializers overlapping words or rows", base, offset: d.init_at, len: inits_len,
             });
         }
-        // Checked whole before the first cell is written: a refused row leaves no half-filled
-        // data behind (the process stops on the error anyway, but nothing ran with it).
-        for row in 0..d.pointers {
-            let r = natives.pointer_row(rows + POINTER_ROW_LEN * u64::from(row));
+        let relocation = |row: u32, r: PointerRow| -> Result<(u64, SlotId), RunModeError> {
             if r.pad != 0 {
-                return refuse(NativeError::Reserved { record, row });
+                return Err(RunModeError::Native(NativeError::Reserved { record, row }));
             }
-            if r.word >= d.words {
-                return refuse(NativeError::PointerWord { record, row, word: r.word, words: d.words });
-            }
+            let Some(word) = slots.get(r.word as usize) else {
+                return Err(RunModeError::Native(NativeError::PointerWord { record, row, word: r.word, words: d.words }));
+            };
             let cell = native_range(record, "pointer cell", base, r.at, 8, 1)?;
             // A cell must never change a later row between validation and use.
             if cell < rows + rows_len && rows < cell + 8 {
-                return refuse(NativeError::Range { record, what: "pointer cell overlapping rows", base, offset: r.at, len: 8 });
+                return Err(RunModeError::Native(NativeError::Range {
+                    record, what: "pointer cell overlapping rows", base, offset: r.at, len: 8,
+                }));
             }
             if overlaps_inits(cell, 8) || (cell < words + words_len && words < cell + 8) {
-                return refuse(NativeError::Range {
+                return Err(RunModeError::Native(NativeError::Range {
                     record, what: "pointer cell overlapping initializers or words", base, offset: r.at, len: 8,
-                });
+                }));
             }
+            Ok((cell, word.slot))
+        };
+        // Validate the entire table before writing, then check each row again
+        // at the point of use since Natives need not return identical reads.
+        for row in 0..d.pointers {
+            relocation(row, natives.pointer_row(rows + POINTER_ROW_LEN * u64::from(row)))?;
         }
         for (index, &word) in slots.iter().enumerate() {
             natives.write_word(words + 8 * index as u64, memory.thunk(word.slot));
         }
         for row in 0..d.pointers {
             let r = natives.pointer_row(rows + POINTER_ROW_LEN * u64::from(row));
-            let word_idx = usize::try_from(r.word).unwrap_or(usize::MAX);
-            natives.write_word(base + r.at, memory.thunk(slots[word_idx].slot));
+            let (cell, slot) = relocation(row, r)?;
+            natives.write_word(cell, memory.thunk(slot));
         }
         Ok(Loaded { record, base, inits_at, inits: d.inits })
     }

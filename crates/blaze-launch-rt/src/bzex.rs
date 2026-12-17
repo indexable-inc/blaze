@@ -105,8 +105,10 @@ impl Geometry {
         let statics = outside + MOST_OUTSIDE * 8;
         let stubs = (statics + MOST_STATICS * 8).next_multiple_of(16);
         let thunks = (stubs + ARCH_STUB_HEAD + MOST_SLOTS * ARCH_STUB).next_multiple_of(16);
-        let area = (thunks + MOST_SLOTS * ARCH_THUNK).next_multiple_of(page_size);
-        let area_start = (area + OBSERVE_VENEERS_BYTES).next_multiple_of(4096);
+        let area_start = (thunks + MOST_SLOTS * ARCH_THUNK).checked_next_multiple_of(page_size)
+            .and_then(|area| area.checked_add(OBSERVE_VENEERS_BYTES))
+            .and_then(|end| end.checked_next_multiple_of(4096))
+            .ok_or(BzexError::Overflow { what: "area alignment" })?;
         if area_start >= REACH_BYTES - HOT_BYTES {
             return Err(BzexError::InvalidGeometry { what: "area_start exceeds hot boundary" });
         }
@@ -374,10 +376,10 @@ pub(crate) fn validate_eh_run(
     // followed by the augmentation length and at least 8 bytes of CFI.
     if fde < 24 || !fde.is_multiple_of(8) || word(4) != Some(0)
         || len.checked_sub(fde).is_none_or(|rest| rest < 40 + 4 || rest % 8 != 4)
-        || word(fde) != Some((len - fde - 8) as u32)
-        || word(fde + 4) != Some((fde + 4) as u32)
-        || word(fde + 8) != Some(code_at as u32)
-        || word(fde + 12) != Some((code_at >> 32) as u32)
+        || word(fde).map(|n| n as usize) != Some(len - fde - 8)
+        || word(fde + 4).map(|n| n as usize) != Some(fde + 4)
+        || (u64::from(word(fde + 8).ok_or(invalid)?)
+            | (u64::from(word(fde + 12).ok_or(invalid)?) << 32)) != code_at
         || word(fde + 16) != Some(code_len)
         || word(fde + 20) != Some(0)
         || word(len - 4) != Some(0)
@@ -1073,7 +1075,8 @@ impl<'b> BzexView<'b> {
             {
                 return Err(BzexError::BadSection { what: "unwind span does not match placed slot or EH alignment" });
             }
-            let eh = &self.area_bytes[span.eh_at_off as usize..eh_end as usize];
+            let eh = self.area_bytes.get(span.eh_at_off as usize..eh_end as usize)
+                .ok_or(BzexError::BadSection { what: "unwind span outside area" })?;
             let code_at = u64::from(self.header.geometry.area_start) + u64::from(owner.code_off);
             validate_eh_run(eh.len(), code_at, owner.code_len, |at| {
                 eh.as_chunks::<4>().0.get(at / 4).copied().map(u32::from_le_bytes)
@@ -1346,13 +1349,12 @@ pub fn rebase_buffers(
             Slab::Area => area_buf,
             Slab::Data => data_buf,
         };
-        let Some(slot) = target_buf.get_mut(off..off + 8) else {
+        let Some(slot) = target_buf.get_mut(off..).and_then(|tail| tail.get_mut(..8)) else {
             return Err(BzexError::BadSection { what: "fix offset past target buffer" });
         };
         let mut raw = [0u8; 8];
         raw.copy_from_slice(slot);
-        let updated = u64::from_le_bytes(raw).wrapping_add(delta).to_le_bytes();
-        slot.copy_from_slice(&updated);
+        slot.copy_from_slice(&u64::from_le_bytes(raw).wrapping_add(delta).to_le_bytes());
     }
     Ok(())
 }
@@ -1516,8 +1518,9 @@ mod sealed {
             if fix.slab == Slab::Area {
                 let at = start + fix.offset as usize;
                 // The parser checked all eight bytes, including unaligned page crossings.
-                marked[at / page - base] = true;
-                marked[(at + 7) / page - base] = true;
+                marked.get_mut(at / page - base..=(at + 7) / page - base)
+                    .ok_or(BzexError::BadSection { what: "fix outside marked pages" })?
+                    .fill(true);
             }
         }
         Ok(marked.into_iter().enumerate()
@@ -1529,16 +1532,18 @@ mod sealed {
     /// installing a range cannot replace adjacent mutable words, veneers or TLS bytes.
     fn whole_pages(
         page: usize, access: ExtentAccess, source: usize, target: usize, len: usize,
-    ) -> PageMapping {
-        let head = target.next_multiple_of(page) - target;
+    ) -> Result<PageMapping, BzexError> {
+        let overflow = BzexError::Overflow { what: "whole-page mapping" };
+        let target_offset = target.checked_next_multiple_of(page).ok_or(overflow)?;
+        let head = target_offset - target;
         let len = len.saturating_sub(head) & !(page - 1);
-        PageMapping {
+        Ok(PageMapping {
             access,
-            file_offset: source + head,
-            target_offset: target + head,
+            file_offset: source.checked_add(head).ok_or(overflow)?,
+            target_offset,
             len,
             digest: ExtentId([0; 32]),
-        }
+        })
     }
 
     /// Stubs and thunks are PC-relative on both architectures. Generate their complete
@@ -1556,7 +1561,7 @@ mod sealed {
         let mut extent = whole_pages(
             page, ExtentAccess::Execute, file_offset + first % page, first,
             view.slot_count() * stride,
-        );
+        )?;
         let first_slot = (extent.target_offset - first) / stride;
         let mut hasher = ExtentId::hasher(extent.access.kind(), page as u64, extent.len as u64);
         let mut block = [0u8; 4096];
@@ -1613,24 +1618,28 @@ mod sealed {
                 .map_err(|_| BzexError::BadSection { what: "memfd_create image" })?;
             write_at(fd.fd(), start, bytes)?;
             let area_file = start + HEADER_LEN;
-            let exec = (area + view.header.code_exec_len as usize).next_multiple_of(page)
-                .saturating_sub(area).min(view.area_bytes().len());
-            let data_file = area_file + view.area_bytes().len().next_multiple_of(8);
-            let mut cursor = wire.end.next_multiple_of(page);
+            let overflow = BzexError::Overflow { what: "sealed image alignment" };
+            let exec = area.checked_add(view.header.code_exec_len as usize)
+                .and_then(|end| end.checked_next_multiple_of(page))
+                .ok_or(overflow)?.saturating_sub(area).min(view.area_bytes().len());
+            let data_file = view.area_bytes().len().checked_next_multiple_of(8)
+                .and_then(|len| area_file.checked_add(len)).ok_or(overflow)?;
+            let mut cursor = wire.end.checked_next_multiple_of(page).ok_or(overflow)?;
             let data_len = view.data_bytes().len() & !(page - 1);
+            let data = view.data_bytes().get(..data_len).ok_or(overflow)?;
             let data_source = if data_file.is_multiple_of(page) {
                 data_file
             } else {
                 let source = cursor;
-                write_at(fd.fd(), source, &view.data_bytes()[..data_len])?;
-                cursor += data_len;
+                write_at(fd.fd(), source, data)?;
+                cursor = cursor.checked_add(data_len).ok_or(overflow)?;
                 source
             };
             let mut slabs = [
-                whole_pages(page, ExtentAccess::Execute, area_file, area, exec),
+                whole_pages(page, ExtentAccess::Execute, area_file, area, exec)?,
                 whole_pages(page, ExtentAccess::ReadOnly, area_file + exec, area + exec,
-                    view.area_bytes().len() - exec),
-                whole_pages(page, ExtentAccess::PrivateData, data_source, 0, data_len),
+                    view.area_bytes().len() - exec)?,
+                whole_pages(page, ExtentAccess::PrivateData, data_source, 0, data_len)?,
             ];
             let stubs = emit_slots(fd.fd(), view, cursor, true)?;
             let thunks = emit_slots(fd.fd(), view, stubs.file_offset + stubs.len, false)?;
@@ -1654,21 +1663,23 @@ mod sealed {
             // Compare *after* sealing, including any separately aligned copy and the
             // deterministic code generated from authenticated rows. No pre-seal write can
             // race this check and execution.
-            checked.verify_backing(&sealed[wire.clone()])?;
-            if sealed[data_source..data_source + data_len] != view.data_bytes()[..data_len] {
+            checked.verify_backing(sealed.get(wire.clone()).ok_or(overflow)?)?;
+            if sealed.get(data_source..).and_then(|tail| tail.get(..data_len)) != Some(data) {
                 return Err(BzexError::DigestMismatch);
             }
-            let hash = |e: &PageMapping| {
-                ExtentRef::new(
-                    e.access.kind(), page as u64, &sealed[e.file_offset..e.file_offset + e.len],
-                ).id
+            let hash = |e: &PageMapping| -> Result<ExtentId, BzexError> {
+                let bytes = sealed.get(e.file_offset..).and_then(|tail| tail.get(..e.len))
+                    .ok_or(BzexError::BadSection { what: "extent outside sealed image" })?;
+                Ok(ExtentRef::new(e.access.kind(), page as u64, bytes).id)
             };
             for extent in &mut slabs {
-                extent.digest = hash(extent);
+                extent.digest = hash(extent)?;
             }
             let slots = [stubs, thunks];
-            if slots.iter().any(|e| hash(e) != e.digest) {
-                return Err(BzexError::DigestMismatch);
+            for extent in &slots {
+                if hash(extent)? != extent.digest {
+                    return Err(BzexError::DigestMismatch);
+                }
             }
             let patch_pages = patch_pages(view, page)?;
             Ok(Self { fd, mapping, wire, digest: checked.digest(), slabs, slots, patch_pages })

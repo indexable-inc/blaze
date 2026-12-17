@@ -222,10 +222,7 @@ pub(super) fn seal_rows(e: &mut Emitted<'_>, old: &[u8]) -> Result<(), FormError
 }
 
 fn name_in<'t>(text: &'t [u8], r: &DeclaredRow) -> Result<&'t [u8], FormError> {
-    let error = FormError::DeclaredText { symbol: r.symbol };
-    let from = usize::try_from(r.at).map_err(|_| error)?;
-    let len = usize::try_from(r.len).map_err(|_| error)?;
-    text.get(from..).and_then(|tail| tail.get(..len)).ok_or(error)
+    super::text_bytes(text, r.at, r.len).ok_or(FormError::DeclaredText { symbol: r.symbol })
 }
 
 /// Appends row `r`'s 64 bytes.

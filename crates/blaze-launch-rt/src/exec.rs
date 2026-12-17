@@ -218,7 +218,9 @@ pub fn execute_verified_sfi_unit(
 ) -> InProcessExecOutcome {
     for &word in verified.words() {
         if word & AARCH64_HOSTCALL_LDR_MASK == AARCH64_HOSTCALL_LDR_BITS {
-            let index = u16::try_from((word >> 10) & 0x0fff).expect("12-bit hostcall index");
+            let Ok(index) = u16::try_from((word >> 10) & 0x0fff) else {
+                return InProcessExecOutcome::UnsupportedHostEntry;
+            };
             if index >= HOSTCALL_TABLE_LEN {
                 return InProcessExecOutcome::HostcallOutOfBounds { index };
             }
@@ -280,15 +282,17 @@ mod host_unit {
         let Some(unit) = HostStackUnit::admit(verified) else {
             return InProcessExecOutcome::UnsupportedHostEntry;
         };
-        if fuel < 0 {
+        let Ok(budget) = u64::try_from(fuel) else {
             return InProcessExecOutcome::FuelExhausted;
-        }
+        };
         let instructions = match &unit {
             HostStackUnit::StraightLine(body) => u64::try_from(body.len()).unwrap_or(u64::MAX),
             HostStackUnit::FuelLoop(subs) => {
                 let charge = u64::from((subs >> 10) & 0x0fff);
-                // Verification of this exact decrement/guard pair proves a nonzero charge.
-                u64::try_from(fuel).expect("nonnegative fuel").div_ceil(charge).max(1).saturating_mul(3)
+                if charge == 0 {
+                    return InProcessExecOutcome::UnsupportedHostEntry;
+                }
+                budget.div_ceil(charge).max(1).saturating_mul(3)
             }
         };
         if instructions > MAX_UNIT_INSTRUCTIONS {
@@ -319,9 +323,11 @@ mod host_unit {
             Err(error) => return InProcessExecOutcome::MapFailed(error),
         };
 
-        // Overflow is impossible: both constants are 64 KiB.
-        let layout = core::alloc::Layout::from_size_align(SLICE_LEN, SLICE_LEN)
-            .expect("64 KiB tenant layout");
+        let Ok(layout) = core::alloc::Layout::from_size_align(SLICE_LEN, SLICE_LEN) else {
+            return InProcessExecOutcome::MapFailed(SysError {
+                call: "SFI tenant layout", errno: blaze_sys::Errno::Inval.raw().into(), at: 0, len: SLICE_LEN,
+            });
+        };
         // SAFETY: layout has nonzero size and valid alignment. The allocation remains live
         // through the entry call and is reclaimed below with the same layout.
         let Some(slice) = core::ptr::NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }) else {

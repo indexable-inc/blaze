@@ -445,7 +445,7 @@ pub(crate) fn plan_warm_launch_planted<'id, A: Allocator>(
 
         let (bucket, tier, disposition) = match matched_prev {
             Some(p) if p.code_key == cur.code_key => match (p.tier, cur.desired_tier) {
-                (PlacedTier::Sota, _) if epoch_matches => {
+                (PlacedTier::Sota, PlacedTier::Fast | PlacedTier::Sota) if epoch_matches => {
                     (&mut carry_forward, PlacedTier::Sota, SlotDisposition::CarryForwardFromPrevImage)
                 }
                 (PlacedTier::Sota | PlacedTier::Fast, PlacedTier::Sota) => {

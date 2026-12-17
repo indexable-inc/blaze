@@ -39,6 +39,13 @@ mod form;
 mod place;
 pub mod stencil;
 
+fn text_bytes(text: &[u8], at: u32, len: u32) -> Option<&[u8]> {
+    let (Ok(start), Ok(size)) = (usize::try_from(at), usize::try_from(len)) else {
+        return None;
+    };
+    text.get(start..)?.get(..size)
+}
+
 // OWN_RELRO and OWN_CODE occupy the last two indices, even before deduplication.
 pub(crate) fn checked_target_count(count: usize) -> Result<u32, FormError> {
     match u32::try_from(count) {
@@ -125,6 +132,16 @@ pub struct LoopHeader {
     /// slices have nondecreasing starts in header order.
     pub first: u32,
     pub count: u32,
+}
+
+impl LoopHeader {
+    fn live_range(self, lives: usize) -> Option<core::ops::Range<usize>> {
+        let (Ok(first), Ok(count)) = (usize::try_from(self.first), usize::try_from(self.count)) else {
+            return None;
+        };
+        let end = first.checked_add(count)?;
+        (end <= lives).then_some(first..end)
+    }
 }
 
 /// Where a value lives for the whole loop: its fixed place at the header.
@@ -357,12 +374,8 @@ impl<'a> Emitted<'a> {
             self.name_index.get(&symbol).copied()
         };
         // Preserve a conflicting spelling for seal to reject, even on an index hit.
-        let known = existing.is_some_and(|i| {
-            let (_, at, len) = self.names[i];
-            let start = usize::try_from(at).expect("name offset fits in usize");
-            let len = usize::try_from(len).expect("name length fits in usize");
-            self.text.get(start..).and_then(|tail| tail.get(..len)) == Some(name.as_bytes())
-        });
+        let known = existing.and_then(|i| self.names.get(i))
+            .and_then(|&(_, at, len)| text_bytes(&self.text, at, len)) == Some(name.as_bytes());
         if !known {
             let (at, len) = match declared::text_range(self.text.len(), name.len()) {
                 Ok(range) => range,
@@ -385,8 +398,6 @@ impl<'a> Emitted<'a> {
     /// Header `header`'s live values; `None` when its range is past `live` (a malformed map,
     /// which the seal refuses by name).
     pub fn live_of(&self, header: LoopHeader) -> Option<&[Live]> {
-        let from = usize::try_from(header.first).ok()?;
-        let to = from.checked_add(usize::try_from(header.count).ok()?)?;
-        self.live.get(from..to)
+        self.live.get(header.live_range(self.live.len())?)
     }
 }
