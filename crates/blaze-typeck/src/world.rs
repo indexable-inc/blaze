@@ -11,6 +11,7 @@
 
 use blaze_hash::HashMap;
 use blaze_own::{Alloc, Soa, Vec, blaze_int::Cast};
+use blaze_ty::effect_ty::EffectRow;
 
 use crate::asks::{Ask, AskLog, Clock, Cursor, Tally, Tallying, question_kind};
 use crate::body::BodyView;
@@ -1439,6 +1440,23 @@ pub trait World {
     }
 
     fn fn_sig(&self, seal: Seal, item: ItemKey) -> Fetch<Option<FnSig<'_>>>;
+    /// Names aligned with `FnSig::inputs`, including the receiver and trailing capabilities.
+    /// A missing column means labels are unavailable. A missing slot means an unnamed pattern.
+    fn fn_param_names(&self, _: Seal, _: ItemKey) -> Fetch<Option<&[Option<Name>]>> {
+        Ok(None)
+    }
+
+    /// Whether this world supplies `fn_effect_row` metadata (when `false`, `Ok(None)` means
+    /// metadata is unavailable rather than an omitted pure `/ {}` signature).
+    fn tracks_effect_rows(&self, _: Seal) -> bool {
+        false
+    }
+
+    /// Declared row before caller-side substitution. Edition policy handles absent rows.
+    fn fn_effect_row(&self, _: Seal, _: ItemKey) -> Fetch<Option<EffectRow>> {
+        Ok(None)
+    }
+
     fn predicates(&self, seal: Seal, item: ItemKey) -> Fetch<Predicates<'_>>;
     fn adt(&self, seal: Seal, item: ItemKey) -> Fetch<Option<Adt<'_>>>;
     /// The impls of `trait_` whose self type may have `shape`, blanket impls included, in an
@@ -1726,6 +1744,91 @@ pub struct Hole {
 /// An answer type's stand-in for a hole: the value a rule reads in its place.
 pub trait Holed {
     fn hole() -> Self;
+}
+
+/// One read-list entry covers all projections, regardless of which one is requested first.
+#[derive(Default)]
+struct FnFacts<'w> {
+    sig: Option<FnSig<'w>>,
+    names: Option<&'w [Option<Name>]>,
+    effects: Option<EffectRow>,
+}
+
+impl Holed for FnFacts<'_> {
+    fn hole() -> Self {
+        Self::default()
+    }
+}
+
+/// Extract declaration names without compacting destructured or anonymous parameter slots.
+/// A ZIR signature stores parameter rows, while the body stores just their pattern IDs.
+pub fn extract_param_names_from_zir(
+    view: &blaze_zir::ZirBodyView<'_>,
+) -> Result<blaze_own::cap::Vec<Option<Name>>, crate::zir::Refused> using alloc: Alloc<'_> {
+    use blaze_zir::body::form::{BadRow, NONE, Param, Pat, PatId};
+    use blaze_zir::body::view::head;
+
+    let binding = |id: Option<PatId>| -> Result<Option<Name>, BadRow> {
+        if let Some(id) = id {
+            if let Pat::Bind { name, .. } = view.pat(id)? {
+                return Ok(Some(Name(view.name(name)?)));
+            }
+        }
+        Ok(None)
+    };
+    let mut names = crate::scratch_vec(alloc);
+    let params = view.list(head::PARAMS);
+    match view.head_opt(head::MODE) {
+        Some(0) => {
+            for &node in view.rows(params)? {
+                let param = Param::decode(node)?;
+                if !param.variadic {
+                    let name = match param.using_name {
+                        Some(index) => Some(Name(view.name(index)?)),
+                        None => binding(param.pat)?,
+                    };
+                    names.try_push(name).map_err(|r| crate::error::table_alloc(r.why))?;
+                }
+            }
+        }
+        Some(1) => {
+            for &raw in view.ids(params)? {
+                let name = binding((raw != NONE).then_some(PatId(raw)))?;
+                names.try_push(name).map_err(|r| crate::error::table_alloc(r.why))?;
+            }
+        }
+        Some(_) | None => return Err(crate::zir::Refused::NoBody),
+    }
+    Ok(blaze_own::LinearGuard::dismiss(names))
+}
+
+#[cfg(test)]
+#[test]
+fn zir_names_preserve_unnamed_slots_in_signatures_and_bodies() -> Result<(), blaze_zir::body::Need<'static>> {
+    use blaze_own::DropWith;
+    use blaze_zir::body::{Cfg, CfgAnswer, NoModule, lower_body, lower_signature};
+
+    struct NoCfg;
+    impl Cfg for NoCfg {
+        fn atom(&mut self, _: &str, _: Option<&str>) -> CfgAnswer {
+            CfgAnswer::Need
+        }
+    }
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let src = "fn read(offset: usize, _: usize, checked: bool) {}";
+    let edition = blaze_surface::Edition::E2024;
+    let expected = [Some(Name::of("offset")), None, Some(Name::of("checked"))];
+    let signature = lower_signature(src, edition, &mut NoCfg, alloc)?;
+    let body = lower_body(src, edition, &mut NoCfg, &mut NoModule, alloc)?;
+    for view in [signature.view(), body.view()] {
+        let names = with alloc = alloc { extract_param_names_from_zir(&view) };
+        assert_eq!(names.as_ref().map(|v| v.as_slice()), Ok(expected.as_slice()));
+        if let Ok(names) = names {
+            names.drop_with(alloc);
+        }
+    }
+    Ok(())
 }
 
 impl<T> Holed for Option<T> {
@@ -2798,10 +2901,61 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
         self.world.prefetch(Self::seal(), questions);
     }
 
+    fn fn_facts(&mut self, item: ItemKey) -> Result<FnFacts<'w>, Stop> {
+        let question = Question::FnSig(item);
+        let asked_at = self.ask(question);
+        let world = self.world;
+        let got = world.fn_sig(Self::seal(), item).and_then(|sig| {
+            Ok(FnFacts {
+                sig,
+                names: world.fn_param_names(Self::seal(), item)?,
+                effects: world.fn_effect_row(Self::seal(), item)?,
+            })
+        });
+        let tracks_effects = world.tracks_effect_rows(Self::seal());
+        self.record_with(question, got, asked_at, |hashes, facts| {
+            let rooted = hashes.rooted(&facts.sig)?;
+            // Only legacy producers without call metadata can reuse the rooted signature.
+            if !tracks_effects && facts.names.is_none() && facts.effects.is_none() {
+                return Ok(Some(rooted));
+            }
+            let mut hash = StableHasher::new("typeck fn signature and call metadata v1");
+            hash.u64(rooted);
+            hash.tag(u8::from(tracks_effects));
+            hash.tag(u8::from(facts.names.is_some()));
+            if let Some(names) = facts.names {
+                names.hash_into(&mut hash);
+            }
+            match facts.effects {
+                None => hash.tag(0),
+                Some(EffectRow::Concrete(set)) => {
+                    hash.tag(1);
+                    hash.u32(u32::from(set.bits()));
+                }
+                Some(EffectRow::Poly { base, var }) => {
+                    hash.tag(2);
+                    hash.u32(u32::from(base.bits()));
+                    hash.u32(var.0);
+                }
+            }
+            Ok(Some(hash.finish()))
+        })
+    }
+
     pub fn fn_sig(&mut self, item: ItemKey) -> Result<Option<FnSig<'w>>, Stop> {
-        let asked_at = self.ask(Question::FnSig(item));
-                let got = self.world.fn_sig(Self::seal(), item);
-        self.record_tabled(Question::FnSig(item), got, asked_at)
+        Ok(self.fn_facts(item)?.sig)
+    }
+
+    pub fn fn_param_names(&mut self, item: ItemKey) -> Result<Option<&'w [Option<Name>]>, Stop> {
+        Ok(self.fn_facts(item)?.names)
+    }
+
+    pub fn tracks_effect_rows(&self) -> bool {
+        self.world.tracks_effect_rows(Self::seal())
+    }
+
+    pub fn fn_effect_row(&mut self, item: ItemKey) -> Result<Option<EffectRow>, Stop> {
+        Ok(self.fn_facts(item)?.effects)
     }
 
     pub fn predicates(&mut self, item: ItemKey) -> Result<Predicates<'w>, Stop> {

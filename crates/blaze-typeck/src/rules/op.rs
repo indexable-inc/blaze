@@ -202,14 +202,25 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let Some(item) = op_lang(op, assign) else { return Ok(()) };
         let Some(tr) = self.lang(item)? else { return Ok(()) };
         let Some(name) = binop_method(op, assign) else { return Ok(()) };
-        let Some(m) = self.reads.assoc_item(tr, Name::of(name))? else { return Ok(()) };
-        let first_row = self.projected.len();
         let args = self.mk_list(&[lhs, rhs])?;
+        let Some(m) = self.reads.assoc_item(tr, Name::of(name))? else {
+            return self.defer_unknown_operator(e, args);
+        };
+        let first_row = self.projected.len();
         self.record_callee(e, m.item, args);
         if !assign && category(op) != Category::Comparison {
             self.projected.push((e, tr, Some(Name::of("Output")), args));
         }
         self.record_lifetime_impls(e, m.item, args, first_row)?;
+        Ok(())
+    }
+
+    // A trait can be available without a method signature. Wait for numeric
+    // fallback before charging an unknown row, just as for a known method.
+    fn defer_unknown_operator(&mut self, e: ExprId, args: crate::ty::TyList) -> Result<(), Stop> {
+        if self.body.blaze_edition.is_some_and(edition::BlazeEdition::is_blaze_safe_by_default) {
+            self.unresolved_operators.try_push((e, args)).map_err(|r| crate::error::table_alloc(r.why))?;
+        }
         Ok(())
     }
 
@@ -370,7 +381,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 f.u = rhs_var;
                 f.b = 0;
                 f.a = self.common.err.0;
-                let lhs_shape = builtin_ops::shape(self.view(lhs_ty));
+                let builtin_lhs = self.arithmetic_base(op, lhs_ty);
+                let lhs_shape = builtin_ops::shape(self.view(builtin_lhs));
                 if builtin_ops::defers(op, assign, lhs_shape) {
                     // `f.b == 3`: the left side is integral, floating, `bool` or `char` (a
                     // literal's variable included). The trait is not asked yet: if the right
@@ -426,14 +438,18 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // operator is the built-in one, with no callee row, no obligation and no
                     // question to the solver. Unifying `{integer}` with `u8` resolves the
                     // variable as the solver's answer would have.
-                    let lhs_shape = builtin_ops::shape(self.view(lhs_ty));
-                    let rhs_shape = builtin_ops::shape(self.view(rhs_ty));
+                    // Arithmetic produces the base integer, never the input refinement.
+                    // Keep the original operand types for overloads and the interval pass.
+                    let builtin_lhs = self.arithmetic_base(op, lhs_ty);
+                    let builtin_rhs = self.arithmetic_base(op, rhs_ty);
+                    let lhs_shape = builtin_ops::shape(self.view(builtin_lhs));
+                    let rhs_shape = builtin_ops::shape(self.view(builtin_rhs));
                     if let Decision::Builtin { unify, yields } = builtin_ops::classify(op, assign, lhs_shape, rhs_shape) {
                         if unify {
-                            self.demand_eq(At::Expr(e), lhs_ty, rhs_ty)?;
+                            self.demand_eq(At::Expr(e), builtin_lhs, builtin_rhs)?;
                         }
                         let value = match yields {
-                            Yields::Left => lhs_ty,
+                            Yields::Left => builtin_lhs,
                             Yields::Bool => self.common.bool_,
                             Yields::Unit => self.common.unit,
                         };
@@ -538,6 +554,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 Ok(Flow::Done(self.common.err))
             }
             UnOp::Not | UnOp::Neg => {
+                let t = if op == UnOp::Neg { self.arithmetic_base(BinOp::Sub, t) } else { t };
                 let builtin = if op == UnOp::Not { self.is_integral(t) || self.is_bool(t) } else { self.is_neg_builtin(t) };
                 if builtin {
                     // rustc's `check_expr_unop`: `-x` on an integer variable still owes `Neg`,
@@ -564,6 +581,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let name = if op == UnOp::Not { "not" } else { "neg" };
                     if let Some(m) = self.reads.assoc_item(tr, Name::of(name))? {
                         self.record_callee(e, m.item, args);
+                    } else {
+                        self.defer_unknown_operator(e, args)?;
                     }
                     return Ok(Flow::Done(out));
                 }

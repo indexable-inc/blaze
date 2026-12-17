@@ -13,6 +13,8 @@
 
 use core::fmt;
 
+use blaze_air::consteval_host::{self, ConstEvalHost};
+pub use blaze_air::consteval_host::{ComptimeArgVal as ComptimeTypeArg, ComptimeEvalLimits};
 use blaze_air::comptime_type::{
     ComptimeTypeDef, ComptimeTypeKey, ComptimeTypeTable, SynthEnumDef, SynthField, SynthRepr,
     SynthStructDef, SynthTypeError, SynthTypeId, SynthVariant, SynthVariantFields, SynthVisibility,
@@ -26,7 +28,7 @@ use blaze_comptime::{
     synthesize_omit, synthesize_partial, synthesize_pick, synthesize_required,
     synthesize_soa_columns,
 };
-use blaze_own::cap::{Box as CapBox, BrandedVecIdx, Vec as CapVec};
+use blaze_own::cap::{BTreeMap, Box as CapBox, BrandedVecIdx, Vec as CapVec};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, TextHead};
 use blaze_zir::{
     ItemIdx, ItemKind, ZirSlab, ZirView, expand_impl_for_to_slab, extract_comptime_for_blocks,
@@ -65,33 +67,13 @@ pub fn comptime_args_digest(target: TypeKey, keys: &[&str]) -> [u8; 32] {
     hash.finish().0
 }
 
-/// Handles in a call always belong to the resolver's arena.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ComptimeTypeArg<'a> {
-    Type(ComptimeType),
-    Int(i128),
-    Bool(bool),
-    Str(&'a str),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ComptimeEvalLimits {
-    pub fuel: usize,
-    pub max_depth: usize,
-}
-
-impl Default for ComptimeEvalLimits {
-    fn default() -> Self {
-        Self {
-            fuel: blaze_comptime::MAX_CYCLE_VISITS,
-            max_depth: blaze_comptime::MAX_CYCLE_DEPTH,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ComptimeEvalFailure {
     Synthesis(TypeSynthesisError),
+    Cycle { function: TypeKey, args_digest: [u8; 32] },
+    UnknownFunction(TypeKey),
+    IntOverflow,
+    Alloc,
     FuelExhausted,
     DepthExceeded { max_depth: usize },
     MissingArgument { index: usize },
@@ -99,7 +81,10 @@ pub enum ComptimeEvalFailure {
     ExpectedBool { index: usize },
     ExpectedString { index: usize },
     ExpectedInteger { index: usize },
+    TypeMismatch { expected: &'static str },
+    UnsupportedEnumPayload,
     InvalidDiscriminant { index: usize, value: i128 },
+    InvalidNonArgDiscriminant { value: i128 },
 }
 
 impl From<TypeSynthesisError> for ComptimeEvalFailure {
@@ -121,6 +106,56 @@ pub trait ComptimeTypeEvaluatorHook {
         limits: ComptimeEvalLimits,
         alloc: Alloc<'_>,
     ) -> Result<ComptimeType, ComptimeEvalFailure>;
+}
+
+/// Executes borrowed AIR bodies directly in the resolver's type arena.
+pub struct AirComptimeEvaluatorHook<'h, H: ConstEvalHost> {
+    pub host: &'h mut H,
+}
+
+impl<H: ConstEvalHost> ComptimeTypeEvaluatorHook for AirComptimeEvaluatorHook<'_, H> {
+    fn eval_type_fn(
+        &mut self,
+        arena: &mut ComptimeTypeArena,
+        function: TypeKey,
+        args: &[ComptimeTypeArg<'_>],
+        limits: ComptimeEvalLimits,
+        alloc: Alloc<'_>,
+    ) -> Result<ComptimeType, ComptimeEvalFailure> {
+        use consteval_host::ComptimeEvalError as Error;
+        use ComptimeEvalFailure as Failure;
+        // AIR charges expression visits, including arguments of nested calls.
+        // Charge the already evaluated outer arguments once at this boundary.
+        let limits = ComptimeEvalLimits {
+            fuel: limits.fuel.checked_sub(args.len()).ok_or(Failure::FuelExhausted)?,
+            max_depth: limits.max_depth.min(blaze_comptime::MAX_CYCLE_DEPTH),
+        };
+        with alloc = alloc {
+            consteval_host::eval_comptime_type_only(self.host, arena, function, args, limits)
+        }.map_err(|error| match error {
+            Error::Cycle { function, args_digest } => Failure::Cycle { function, args_digest },
+            Error::UnknownFunction(key) => Failure::UnknownFunction(key),
+            Error::IntOverflow => Failure::IntOverflow,
+            Error::Alloc => Failure::Alloc,
+            Error::Synthesis(error) => Failure::Synthesis(error),
+            Error::FuelExhausted => Failure::FuelExhausted,
+            Error::DepthExceeded => Failure::DepthExceeded { max_depth: limits.max_depth },
+            Error::ArgOutOfBounds { index, .. } => Failure::MissingArgument { index },
+            Error::TypeMismatch { expected, arg_index: Some(index) } => match expected {
+                "bool" => Failure::ExpectedBool { index },
+                "integer" => Failure::ExpectedInteger { index },
+                "string" | "caller-backed string" => Failure::ExpectedString { index },
+                "type" => Failure::ExpectedType { index },
+                other => Failure::TypeMismatch { expected: other },
+            },
+            Error::TypeMismatch { expected, arg_index: None } => Failure::TypeMismatch { expected },
+            Error::UnsupportedEnumPayload => Failure::UnsupportedEnumPayload,
+            Error::InvalidDiscriminant { arg_index: Some(index), value } =>
+                Failure::InvalidDiscriminant { index, value },
+            Error::InvalidDiscriminant { arg_index: None, value } =>
+                Failure::InvalidNonArgDiscriminant { value },
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -158,28 +193,14 @@ pub fn comptime_call_key(
     function: TypeKey,
     args: &[ComptimeTypeArg<'_>],
 ) -> Result<ComptimeTypeKey, ComptimeEvalFailure> {
-    let mut h = Hasher::new("blaze-consteval type function arguments 1");
-    h.update(&function.0);
+    // Reject stale handles before producing a portable key.
     for (index, &arg) in args.iter().enumerate() {
-        match arg {
-            ComptimeTypeArg::Type(handle) => {
-                let key = arena.key_of(handle)
-                    .ok_or(TypeSynthesisError::UnknownTypeHandle { field_index: index, handle })?;
-                h.update(&[0]).update(&key.0);
-            }
-            ComptimeTypeArg::Int(n) => {
-                h.update(&[1]).update(&n.to_le_bytes());
-            }
-            ComptimeTypeArg::Bool(b) => {
-                h.update(&[2, u8::from(b)]);
-            }
-            ComptimeTypeArg::Str(s) => {
-                let len = blaze_own::blaze_int::Cast::<usize, u64>::widen(s.len());
-                h.update(&[3]).update(&len.to_le_bytes()).update(s.as_bytes());
-            }
+        if let ComptimeTypeArg::Type(handle) = arg {
+            let _key = arena.key_of(handle)
+                .ok_or(TypeSynthesisError::UnknownTypeHandle { field_index: index, handle })?;
         }
     }
-    Ok(ComptimeTypeKey { def_id: ContentId(function.0), comptime_args_digest: h.finish().0 })
+    Ok(consteval_host::comptime_invocation_key(function, arena, args))
 }
 
 /// Strategy backing a registered `comptime fn(T: Type) -> Type` struct constructor.
@@ -493,6 +514,22 @@ impl DropWith<Alloc<'_>> for ResolvedNominalComptimeType {
     }
 }
 
+/// Only synthesized definitions need an AIR table entry and owned lowering.
+#[derive(Debug)]
+#[blaze::linear]
+pub enum ComptimeTypeEvalResult {
+    Nominal(ResolvedNominalComptimeType),
+    Direct(ComptimeType),
+}
+
+impl DropWith<Alloc<'_>> for ComptimeTypeEvalResult {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        if let Self::Nominal(result) = self {
+            result.drop_with(alloc);
+        }
+    }
+}
+
 impl fmt::Debug for ResolvedComptimeType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -548,6 +585,8 @@ impl DropWith<Alloc<'_>> for ResolvedImplFor {
 pub struct ComptimeTypeResolver {
     pub arena: ComptimeTypeArena,
     nominal: ComptimeTypeTable,
+    // AIR validates layouts. Arena results also carry an identity, even for equal layouts.
+    result_keys: BTreeMap<ComptimeTypeKey, TypeKey>,
     fns: CapVec<RegisteredComptimeFn>,
     blanket_assocs: CapVec<BlanketAssocType>,
     alias_names: CapVec<u8>,
@@ -563,6 +602,7 @@ impl ComptimeTypeResolver {
             Self {
                 arena: ComptimeTypeArena::new(),
                 nominal: ComptimeTypeTable::new(),
+                result_keys: BTreeMap::new(),
                 fns: CapVec::new(),
                 blanket_assocs: CapVec::new(),
                 alias_names: CapVec::new(),
@@ -595,6 +635,24 @@ impl ComptimeTypeResolver {
         if !comptime_types_enabled_for(edition, extensions) {
             return Err(ComptimeTypeError::RequiresBlazeEdition);
         }
+        self.intern_definition(key, def)
+    }
+
+    fn require_nominal_key(&self, key: ComptimeTypeKey) -> Result<(), ComptimeTypeError> {
+        if let Some(&direct) = self.result_keys.get(&key)
+            && self.nominal.lookup(key).is_none()
+        {
+            return Err(TypeSynthesisError::ConflictingTypeKey { key: direct }.into());
+        }
+        Ok(())
+    }
+
+    fn intern_definition(
+        &mut self,
+        key: ComptimeTypeKey,
+        def: ComptimeTypeDef<'_>,
+    ) -> Result<(SynthTypeId, bool), ComptimeTypeError> using alloc: Alloc<'_> {
+        self.require_nominal_key(key)?;
         Ok(self.nominal.intern(key, def)?)
     }
 
@@ -625,6 +683,29 @@ impl ComptimeTypeResolver {
     }
 
     fn lower_nominal(
+        &mut self,
+        ty: ComptimeType,
+        key: ComptimeTypeKey,
+    ) -> Result<(SynthTypeId, bool), ComptimeTypeError> using alloc: Alloc<'_> {
+        self.require_nominal_key(key)?;
+        let result_key = self.arena.key_of(ty)
+            .ok_or(TypeSynthesisError::UnknownTypeHandle { field_index: 0, handle: ty })?;
+        if let Some(&previous) = self.result_keys.get(&key) {
+            if previous != result_key {
+                return Err(TypeSynthesisError::ConflictingTypeKey { key: previous }.into());
+            }
+            return self.intern_layout(ty, key);
+        }
+        // Reserve the identity before publishing to AIR and undo it on failure.
+        self.result_keys.try_insert(key, result_key).map_err(|e| e.why)?;
+        let result = self.intern_layout(ty, key);
+        if result.is_err() {
+            let _ = self.result_keys.remove(&key);
+        }
+        result
+    }
+
+    fn intern_layout(
         &mut self,
         ty: ComptimeType,
         key: ComptimeTypeKey,
@@ -684,7 +765,7 @@ impl ComptimeTypeResolver {
     ) -> Result<(SynthTypeId, ContentId, bool), ComptimeTypeError> using alloc: Alloc<'_> {
         let (id, hit) = match outcome {
             ComptimeTypeEvalOutcome::Arena(ty) => self.lower_nominal(ty, key)?,
-            ComptimeTypeEvalOutcome::Definition(def) => self.nominal.intern(key, def)?,
+            ComptimeTypeEvalOutcome::Definition(def) => self.intern_definition(key, def)?,
         };
         let digest = self.nominal.digest(id).ok_or(SynthTypeError::MissingDigest { id })?;
         Ok((id, digest, hit))
@@ -734,6 +815,60 @@ impl ComptimeTypeResolver {
         Ok((key, ty))
     }
 
+    /// Bind the returned type directly unless it needs a nominal AIR definition.
+    pub fn eval_type_position_call(
+        &mut self,
+        host: &mut impl ConstEvalHost,
+        function: TypeKey,
+        args: &[ComptimeTypeArg<'_>],
+        limits: ComptimeEvalLimits,
+        edition: SyntaxEdition,
+        extensions: Extensions,
+        alias_name: &str,
+    ) -> Result<ComptimeTypeEvalResult, ComptimeTypeError> using alloc: Alloc<'_> {
+        self.eval_type_position_call_result(
+            &mut AirComptimeEvaluatorHook { host }, function, args, limits, edition, extensions, alias_name,
+        )
+    }
+
+    /// Reevaluate even on a hit. A call may reproduce its original result but
+    /// cannot switch between direct and nominal identities or change types.
+    pub fn eval_type_position_call_result(
+        &mut self,
+        hook: &mut impl ComptimeTypeEvaluatorHook,
+        function: TypeKey,
+        args: &[ComptimeTypeArg<'_>],
+        limits: ComptimeEvalLimits,
+        edition: SyntaxEdition,
+        extensions: Extensions,
+        alias_name: &str,
+    ) -> Result<ComptimeTypeEvalResult, ComptimeTypeError> using alloc: Alloc<'_> {
+        if !comptime_types_enabled_for(edition, extensions) {
+            return Err(ComptimeTypeError::RequiresBlazeEdition);
+        }
+        let (key, ty) = self.evaluate_call(hook, function, args, limits)?;
+        if self.arena.get_synthesized_by_ty(ty).is_none()
+            && self.arena.get_synthesized_enum_by_ty(ty).is_none()
+        {
+            let result_key = self.arena.key_of(ty)
+                .ok_or(TypeSynthesisError::UnknownTypeHandle { field_index: 0, handle: ty })?;
+            if self.nominal.lookup(key).is_some() {
+                return Err(TypeSynthesisError::ConflictingTypeKey { key: result_key }.into());
+            }
+            if let Some(&previous) = self.result_keys.get(&key) {
+                if previous != result_key {
+                    return Err(TypeSynthesisError::ConflictingTypeKey { key: previous }.into());
+                }
+            } else {
+                self.result_keys.try_insert(key, result_key).map_err(|e| e.why)?;
+            }
+            self.register_alias(alias_name, ty)?;
+            return Ok(ComptimeTypeEvalResult::Direct(ty));
+        }
+        self.publish_nominal_call(key, ty, edition, extensions, alias_name)
+            .map(ComptimeTypeEvalResult::Nominal)
+    }
+
     /// The evaluator owns execution caching. Revalidate its output against AIR
     /// on a hit so a changed definition cannot silently reuse the first result.
     pub fn eval_comptime_fn_call(
@@ -750,6 +885,17 @@ impl ComptimeTypeResolver {
             return Err(ComptimeTypeError::RequiresBlazeEdition);
         }
         let (key, ty) = self.evaluate_call(hook, function, args, limits)?;
+        self.publish_nominal_call(key, ty, edition, extensions, alias_name)
+    }
+
+    fn publish_nominal_call(
+        &mut self,
+        key: ComptimeTypeKey,
+        ty: ComptimeType,
+        edition: SyntaxEdition,
+        extensions: Extensions,
+        alias_name: &str,
+    ) -> Result<ResolvedNominalComptimeType, ComptimeTypeError> using alloc: Alloc<'_> {
         let hit = self.nominal.lookup(key).is_some();
         let resolved = if self.arena.get_synthesized_by_ty(ty).is_some() {
             ResolvedComptimeType::from_struct(
@@ -1749,6 +1895,7 @@ impl ComptimeTypeResolver {
 impl DropWith<Alloc<'_>> for ComptimeTypeResolver {
     fn drop_with(self, alloc: Alloc<'_>) {
         self.nominal.drop_with(alloc);
+        self.result_keys.drop_with(alloc);
         self.arena.drop_with(alloc);
         self.fns.drop_with(alloc);
         self.blanket_assocs.drop_with(alloc);
@@ -2338,6 +2485,7 @@ fn split_type_app(expr: &str) -> Option<(&str, &str)> {
 
 #[cfg(test)]
 mod tests {
+    use blaze_air::consteval_host::ComptimeTypeExpr as Expr;
     use blaze_comptime::{FieldDesc, IdentError, ImplForError, PrimType, StructRepr, TypeExprKind};
     use blaze_zir::lower_file;
     use edition::{BlazeEdition, Edition};
@@ -2348,52 +2496,333 @@ mod tests {
         blaze_own::testing::heap().alloc()
     }
 
-    #[test]
-    fn direct_cycle_cannot_read_an_older_alias_binding() {
-        let alloc = test_alloc();
-        let ext = Extensions::ALL_BLAZE;
-        let edition = Edition::Edition2024;
-        with alloc = alloc {
-            let mut resolver = LinearGuard::new(ComptimeTypeResolver::with_builtins().unwrap(),
-                move |r: ComptimeTypeResolver| r.drop_with(alloc));
-            let flag = resolver.arena.prim(PrimType::Bool).unwrap();
-            let source = resolver.arena.register_source_struct(
-                "Source", TypeKey::of_named("Source"), StructRepr::Rust,
-                &[FieldDesc::pub_field("flag", flag)],
-            ).unwrap();
-            resolver.register_alias("A", source).unwrap();
-            let file = lower_file(b"type A = Partial(A);", edition, ext).unwrap();
-            let cycle = ComptimeTypeError::AliasCycle { name: TextHead::of("A") };
-            assert_eq!(resolver.resolve_type_alias(file.view(), ItemIdx(0)).unwrap_err(), cycle);
-            assert_eq!(resolver.eval_type_expr("A", "Required<Partial<A>>", edition, ext).unwrap_err(), cycle);
-            assert_eq!(resolver.lookup_target_ty("A"), Some(source));
-            let valid = resolver.eval_type_expr("A", "Partial<Source>", edition, ext).unwrap();
-            assert!(matches!(&valid, ResolvedComptimeType::Struct(s) if !s.cache_hit));
-            valid.drop_with(alloc);
-            file.drop_with(alloc);
+    fn lowering_error(error: blaze_zir::ParseError) -> ComptimeTypeError {
+        ComptimeTypeError::ZirLowering {
+            operation: "lower_file",
+            reason: TextHead::shown(&format_args!("{error:?}")),
+        }
+    }
+
+    struct Bodies<'a>(&'a [(TypeKey, Expr<'a>)]);
+
+    impl ConstEvalHost for Bodies<'_> {
+        fn comptime_type_expr<'a>(&'a self, function: TypeKey) -> Option<Expr<'a>> {
+            self.0.iter().find(|(key, _)| *key == function).map(|&(_, expr)| expr)
         }
     }
 
     #[test]
-    fn mutual_alias_cycles_fail_before_any_synthesis() {
+    fn identity_returns_the_original_primitive_without_an_air_definition() -> Result<(), ComptimeTypeError> {
+        let alloc = test_alloc();
+        let function = TypeKey::of_named("app::Identity");
+        let bodies = [(function, Expr::Arg(0))];
+        with alloc = alloc {
+            let mut resolver = LinearGuard::new(
+                ComptimeTypeResolver::with_builtins()?, move |r: ComptimeTypeResolver| r.drop_with(alloc),
+            );
+            let byte = resolver.arena.prim(PrimType::U8)?;
+            let args = [ComptimeTypeArg::Type(byte)];
+            let key = consteval_host::comptime_invocation_key(function, &resolver.arena, &args);
+            let result = LinearGuard::new(
+                resolver.eval_type_position_call(
+                    &mut Bodies(&bodies), function, &args, Default::default(),
+                    Edition::Edition2024, Extensions::ALL_BLAZE, "Byte",
+                )?,
+                move |r: ComptimeTypeEvalResult| r.drop_with(alloc),
+            );
+            assert!(matches!(&*result, ComptimeTypeEvalResult::Direct(ty) if *ty == byte));
+            assert_eq!(resolver.lookup_target_ty("Byte"), Some(byte));
+            assert_eq!(resolver.nominal_types().lookup(key), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invocation_cannot_change_direct_type_or_switch_result_kind() -> Result<(), ComptimeTypeError> {
+        let alloc = test_alloc();
+        let function = TypeKey::of_named("app::Select");
+        let fields = [("value", Expr::Arg(0), blaze_comptime::FieldVis::Pub)];
+        let nominal = Expr::BuildStruct { repr: StructRepr::Rust, fields: &fields };
+        let edition = Edition::Edition2024;
+        let ext = Extensions::ALL_BLAZE;
+        with alloc = alloc {
+            for (first, second) in [
+                (Expr::Arg(0), Expr::Arg(1)),
+                (Expr::Arg(0), nominal),
+                (nominal, Expr::Arg(0)),
+            ] {
+                let mut resolver = LinearGuard::new(
+                    ComptimeTypeResolver::with_builtins()?,
+                    move |r: ComptimeTypeResolver| r.drop_with(alloc),
+                );
+                let args = [
+                    ComptimeTypeArg::Type(resolver.arena.prim(PrimType::U8)?),
+                    ComptimeTypeArg::Type(resolver.arena.prim(PrimType::U32)?),
+                ];
+                let initial = [(function, first)];
+                let _result = LinearGuard::new(
+                    resolver.eval_type_position_call(
+                        &mut Bodies(&initial), function, &args, Default::default(), edition, ext, "Original",
+                    )?,
+                    move |r: ComptimeTypeEvalResult| r.drop_with(alloc),
+                );
+                let changed = [(function, second)];
+                let mut host = Bodies(&changed);
+                let result = resolver.eval_type_position_call_result(
+                    &mut AirComptimeEvaluatorHook { host: &mut host },
+                    function, &args, Default::default(), edition, ext, "Changed",
+                ).map(|r| r.drop_with(alloc));
+                assert_eq!(result, Err(ComptimeTypeError::Synthesis(
+                    TypeSynthesisError::ConflictingTypeKey { key: PrimType::U8.type_key() },
+                )));
+                assert_eq!(resolver.lookup_target_ty("Changed"), None);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nominal_hit_requires_the_same_returned_type_even_for_equal_layouts() -> Result<(), ComptimeTypeError> {
+        use blaze_comptime::{EnumDesc, EnumVariantDesc, StructDesc};
+        let alloc = test_alloc();
+        let function = TypeKey::of_named("app::Select");
+        let a = TypeKey::of_named("app::A");
+        let b = TypeKey::of_named("app::B");
+        with alloc = alloc {
+            let mut resolver = LinearGuard::new(
+                ComptimeTypeResolver::with_builtins()?,
+                move |r: ComptimeTypeResolver| r.drop_with(alloc),
+            );
+            let fields = [FieldDesc::pub_field("value", resolver.arena.prim(PrimType::U8)?)];
+            let variants = [EnumVariantDesc::unit("Ready", 0)];
+            let choice = || EnumDesc::with_repr("Choice", EnumRepr::U8, &variants);
+            for (first, second) in [
+                (resolver.arena.struct_from(a, &[], StructDesc::rust(&fields))?,
+                 resolver.arena.struct_from(b, &[], StructDesc::rust(&fields))?),
+                (resolver.arena.enum_from(a, &[], choice())?,
+                 resolver.arena.enum_from(b, &[], choice())?),
+            ] {
+                let args = [ComptimeTypeArg::Type(first), ComptimeTypeArg::Type(second)];
+                let key = comptime_call_key(&resolver.arena, function, &args)
+                    .map_err(ComptimeTypeError::Evaluation)?;
+                let mut publish = |ty, name: &str| {
+                    resolver.publish_nominal_call(key, ty, Edition::Edition2024, Extensions::ALL_BLAZE, name)
+                        .map(|r| {
+                            let hit = r.cache_hit;
+                            r.drop_with(alloc);
+                            hit
+                        })
+                };
+                assert_eq!(publish(first, "Original"), Ok(false));
+                assert!(matches!(publish(second, "Changed"), Err(ComptimeTypeError::Synthesis(
+                    TypeSynthesisError::ConflictingTypeKey { .. },
+                ))));
+                assert_eq!(publish(first, "Again"), Ok(true));
+                assert_eq!(resolver.lookup_target_ty("Changed"), None);
+                assert_eq!(resolver.lookup_target_ty("Again"), Some(first));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pair_type_position_is_nominal_and_portable_across_arenas() -> Result<(), ComptimeTypeError> {
+        use crate::portable::{PNode, PTy, PTys};
+        use crate::world::{Question, Reads};
+        use blaze_comptime::FieldVis;
+        let alloc = test_alloc();
+        let function = TypeKey::of_named("app::Pair");
+        let fields = [("first", Expr::Arg(0), FieldVis::Pub), ("second", Expr::Arg(1), FieldVis::Pub)];
+        let bodies = [(function, Expr::BuildStruct { repr: StructRepr::Rust, fields: &fields })];
+        let edition = Edition::Edition2024;
+        let extensions = BlazeEdition::Blaze2026_11.default_extensions();
+        let mut previous = None;
+        with alloc = alloc {
+            for alias_name in ["BytePair", "RenamedPair"] {
+                let mut resolver = LinearGuard::new(
+                    ComptimeTypeResolver::with_builtins()?, move |r: ComptimeTypeResolver| r.drop_with(alloc),
+                );
+                if previous.is_some() {
+                    let _padding = resolver.arena.prim(PrimType::Bool)?;
+                }
+                let byte = resolver.arena.prim(PrimType::U8)?;
+                let word = resolver.arena.prim(PrimType::U32)?;
+                let args = [ComptimeTypeArg::Type(byte), ComptimeTypeArg::Type(word)];
+                let key = comptime_call_key(&resolver.arena, function, &args).map_err(ComptimeTypeError::Evaluation)?;
+                let result = LinearGuard::new(
+                    resolver.eval_type_position_call(
+                        &mut Bodies(&bodies), function, &args, Default::default(), edition, extensions, alias_name,
+                    )?,
+                    move |r: ComptimeTypeEvalResult| r.drop_with(alloc),
+                );
+                let ComptimeTypeEvalResult::Nominal(result) = &*result else {
+                    return Err(ComptimeTypeError::ExpectedStructResult { expr: TextHead::of(alias_name) });
+                };
+                let ResolvedComptimeType::Struct(pair) = &result.resolved else {
+                    return Err(ComptimeTypeError::ExpectedStructResult { expr: TextHead::of(alias_name) });
+                };
+                assert_eq!(resolver.arena.field_type(pair.ty, "first")?, byte);
+                assert_eq!(resolver.arena.field_type(pair.ty, "second")?, word);
+                assert_eq!(resolver.lookup_target_ty(alias_name), Some(pair.ty));
+                assert_eq!(resolver.nominal_types().lookup(key), Some(result.synth_id));
+                let nodes = [PNode::Adt(pair.item_key, crate::ids::List::EMPTY)];
+                let alias = ComptimeAlias {
+                    table: resolver.nominal_types(), key, edition, extensions,
+                    definition: crate::AliasDef {
+                        generics: 0, defaults: &[], ty: PTy(0), types: PTys::flat(&nodes, &[]),
+                    },
+                };
+                let item = ItemKey(17);
+                let world = crate::tests::nominal_world(item, alias, alloc);
+                let mut reads = Reads::new_in(&world, alloc);
+                assert!(matches!(reads.type_alias(item), Ok(Some(answer))
+                    if answer.types.get(answer.ty) == nodes.first()));
+                let recorded = reads.recorded(Question::TypeAlias(item));
+                assert!(recorded.is_some());
+                let (kept, _) = reads.finish(alloc);
+                let mut body = crate::fixture::Bb::new();
+                let root = body.bool();
+                let view = body.view(item, root);
+                assert_eq!(crate::replay(&world, &view, &kept, alloc), Ok(crate::Replay::Holds));
+                let identity = (key, result.digest, pair.item_key, recorded);
+                if let Some((previous_byte, previous_identity)) = previous {
+                    assert_ne!(byte, previous_byte);
+                    assert_eq!(identity, previous_identity);
+                }
+                previous = Some((byte, identity));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn air_hook_reports_direct_and_mutual_cycles_without_publishing() -> Result<(), ComptimeTypeError> {
+        let alloc = test_alloc();
+        let first = TypeKey::of_named("first");
+        let second = TypeKey::of_named("second");
+        with alloc = alloc {
+            let mut resolver = LinearGuard::new(
+                ComptimeTypeResolver::with_builtins()?, move |r: ComptimeTypeResolver| r.drop_with(alloc),
+            );
+            let args = [ComptimeTypeArg::Type(resolver.arena.prim(PrimType::U32)?)];
+            let key = consteval_host::comptime_invocation_key(first, &resolver.arena, &args);
+            for target in [first, second] {
+                let bodies = [
+                    (first, Expr::Call { function: target, args: &[Expr::Arg(0)] }),
+                    (second, Expr::Call { function: first, args: &[Expr::Arg(0)] }),
+                ];
+                let mut host = Bodies(&bodies);
+                let result = resolver.eval_type_position_call(
+                    &mut host, first, &args, Default::default(), Edition::Edition2024, Extensions::ALL_BLAZE, "Cycle",
+                ).map(|r| r.drop_with(alloc));
+                assert_eq!(result, Err(ComptimeTypeError::Evaluation(ComptimeEvalFailure::Cycle {
+                    function: first, args_digest: key.comptime_args_digest,
+                })));
+                assert_eq!(resolver.nominal_types().lookup(key), None);
+                assert_eq!(resolver.lookup_target_ty("Cycle"), None);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn air_hook_preserves_operand_and_result_error_origins() {
+        use ComptimeEvalFailure as Failure;
+        let alloc = test_alloc();
+        let mut arena = LinearGuard::new(ComptimeTypeArena::new(), move |a: ComptimeTypeArena| a.drop_with(alloc));
+        let function = TypeKey::of_named("bad_operand");
+        let args = [ComptimeTypeArg::Int(1), ComptimeTypeArg::Bool(false)];
+        let one = Expr::Const(ComptimeTypeArg::Int(1));
+        for (expr, expected) in [
+            (Expr::Add(&one, &Expr::Arg(1)), Failure::ExpectedInteger { index: 1 }),
+            (Expr::If { cond: &one, then_branch: &one, else_branch: &one }, Failure::TypeMismatch { expected: "bool" }),
+            (one, Failure::TypeMismatch { expected: "type" }),
+            (Expr::Const(ComptimeTypeArg::Str("literal")), Failure::TypeMismatch { expected: "type" }),
+        ] {
+            let bodies = [(function, expr)];
+            let mut host = Bodies(&bodies);
+            let mut hook = AirComptimeEvaluatorHook { host: &mut host };
+            assert_eq!(hook.eval_type_fn(&mut arena, function, &args, Default::default(), alloc), Err(expected));
+        }
+    }
+
+    #[test]
+    fn air_hook_preserves_limits_missing_bodies_and_integer_overflow() {
+        use ComptimeEvalFailure as Failure;
+        let alloc = test_alloc();
+        let mut arena = LinearGuard::new(ComptimeTypeArena::new(), move |a: ComptimeTypeArena| a.drop_with(alloc));
+        let function = TypeKey::of_named("increment");
+        let one = Expr::Const(ComptimeTypeArg::Int(1));
+        let bodies = [(function, Expr::Add(&Expr::Arg(0), &one))];
+        let mut host = Bodies(&bodies);
+        let mut hook = AirComptimeEvaluatorHook { host: &mut host };
+        let missing = TypeKey::of_named("missing");
+        let args = [ComptimeTypeArg::Int(i128::MAX)];
+        for (key, fuel, max_depth, expected) in [
+            (function, 3, 2, Failure::FuelExhausted),
+            (function, 4, 1, Failure::DepthExceeded { max_depth: 1 }),
+            (function, 4, 2, Failure::IntOverflow),
+            (missing, 4, 2, Failure::UnknownFunction(missing)),
+        ] {
+            let limits = ComptimeEvalLimits { fuel, max_depth };
+            assert_eq!(hook.eval_type_fn(&mut arena, key, &args, limits, alloc), Err(expected));
+        }
+    }
+
+    #[test]
+    fn direct_cycle_cannot_read_an_older_alias_binding() -> Result<(), ComptimeTypeError> {
+        let alloc = test_alloc();
+        let ext = Extensions::ALL_BLAZE;
+        let edition = Edition::Edition2024;
+        with alloc = alloc {
+            let mut resolver = LinearGuard::new(ComptimeTypeResolver::with_builtins()?,
+                move |r: ComptimeTypeResolver| r.drop_with(alloc));
+            let flag = resolver.arena.prim(PrimType::Bool)?;
+            let source = resolver.arena.register_source_struct(
+                "Source", TypeKey::of_named("Source"), StructRepr::Rust,
+                &[FieldDesc::pub_field("flag", flag)],
+            )?;
+            resolver.register_alias("A", source)?;
+            let file = LinearGuard::new(
+                lower_file(b"type A = Partial(A);", edition, ext).map_err(lowering_error)?,
+                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
+            );
+            let cycle = ComptimeTypeError::AliasCycle { name: TextHead::of("A") };
+            assert_eq!(resolver.resolve_type_alias(file.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)).unwrap_err(), cycle);
+            assert_eq!(resolver.eval_type_expr("A", "Required<Partial<A>>", edition, ext).map(|r| r.drop_with(alloc)).unwrap_err(), cycle);
+            assert_eq!(resolver.lookup_target_ty("A"), Some(source));
+            let valid = LinearGuard::new(
+                resolver.eval_type_expr("A", "Partial<Source>", edition, ext)?,
+                move |r: ResolvedComptimeType| r.drop_with(alloc),
+            );
+            assert!(matches!(&*valid, ResolvedComptimeType::Struct(s) if !s.cache_hit));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mutual_alias_cycles_fail_before_any_synthesis() -> Result<(), ComptimeTypeError> {
         let alloc = test_alloc();
         with alloc = alloc {
-            let mut resolver = LinearGuard::new(ComptimeTypeResolver::with_builtins().unwrap(),
+            let mut resolver = LinearGuard::new(ComptimeTypeResolver::with_builtins()?,
                 move |r: ComptimeTypeResolver| r.drop_with(alloc));
             for src in [
                 b"type A = B; type B = A;".as_slice(),
                 b"type A = Partial<B>; type B = Required</* target */ A>;",
                 b"type A = bstd :: ownership :: Borrowed<'static, B>; type B = Partial<A>;",
             ] {
-                let file = lower_file(src, Edition::Edition2024, Extensions::ALL_BLAZE).unwrap();
+                let file = LinearGuard::new(
+                    lower_file(src, Edition::Edition2024, Extensions::ALL_BLAZE).map_err(lowering_error)?,
+                    move |r: blaze_zir::ZirFile| r.drop_with(alloc),
+                );
                 for (item, name) in [(ItemIdx(0), "A"), (ItemIdx(1), "B")] {
-                    let error = resolver.resolve_type_expr_alias(file.view(), item).unwrap_err();
+                    let error = resolver.resolve_type_expr_alias(file.view(), item).map(|r| r.drop_with(alloc)).unwrap_err();
                     assert_eq!(error, ComptimeTypeError::AliasCycle { name: TextHead::of(name) });
                     assert!(resolver.lookup_target_ty(name).is_none());
                 }
-                file.drop_with(alloc);
             }
         }
+        Ok(())
     }
 
     struct Branch;
@@ -2444,7 +2873,7 @@ mod tests {
     }
 
     #[test]
-    fn type_fn_call_retains_outer_identity_and_records_nominal_alias() {
+    fn type_fn_call_retains_outer_identity_and_records_nominal_alias() -> Result<(), ComptimeTypeError> {
         use crate::portable::{PNode, PTy, PTys};
         use crate::world::{Question, Reads};
         use ComptimeTypeArg::{Bool, Int, Str, Type};
@@ -2453,11 +2882,11 @@ mod tests {
         let extensions = Extensions::ALL_BLAZE;
         let function = TypeKey::of_named("app::choose");
         with alloc = alloc {
-            let mut r = LinearGuard::new(ComptimeTypeResolver::with_builtins().unwrap(),
+            let mut r = LinearGuard::new(ComptimeTypeResolver::with_builtins()?,
                 move |r: ComptimeTypeResolver| r.drop_with(alloc));
-            let flag = r.arena.prim(PrimType::Bool).unwrap();
+            let flag = r.arena.prim(PrimType::Bool)?;
             let args = [Bool(true), Type(flag)];
-            let key = comptime_call_key(&r.arena, function, &args).unwrap();
+            let key = comptime_call_key(&r.arena, function, &args).map_err(ComptimeTypeError::Evaluation)?;
             let mut hash = Hasher::new("blaze-consteval type function arguments 1");
             hash.update(&function.0).update(&[2, 1, 0]).update(&PrimType::Bool.type_key().0);
             assert_eq!(key.comptime_args_digest, hash.finish().0);
@@ -2468,12 +2897,12 @@ mod tests {
             let def = ComptimeTypeDef::Struct(SynthStructDef { repr: SynthRepr::Rust, fields: &fields });
             for (alias, hit) in [("Patch", false), ("Again", true)] {
                 let result = LinearGuard::new(
-                    r.eval_comptime_fn_call(&mut Branch, function, &args, Default::default(), edition, extensions, alias).unwrap(),
+                    r.eval_comptime_fn_call(&mut Branch, function, &args, Default::default(), edition, extensions, alias)?,
                     move |r: ResolvedNominalComptimeType| r.drop_with(alloc),
                 );
                 assert_eq!(result.cache_hit, hit);
                 assert_eq!(Some(result.synth_id), r.nominal_types().lookup(key));
-                assert_eq!(result.digest, def.canonicalize(key).unwrap());
+                assert_eq!(result.digest, def.canonicalize(key)?);
                 let ResolvedComptimeType::Struct(s) = &result.resolved else { panic!("struct") };
                 assert_eq!(s.slab.file.item_name_text(0), alias);
                 assert_eq!(s.slab.file.item_name_text(1), "active");
@@ -2487,8 +2916,8 @@ mod tests {
                 let item = ItemKey(7);
                 let world = crate::tests::nominal_world(item, alias, alloc);
                 let mut reads = Reads::new_in(&world, alloc);
-                let answer = reads.type_alias(item).unwrap().unwrap();
-                assert_eq!(answer.types.get(answer.ty), nodes.first());
+                assert!(matches!(reads.type_alias(item), Ok(Some(answer))
+                    if answer.types.get(answer.ty) == nodes.first()));
                 assert!(reads.recorded(Question::TypeAlias(item)).is_some());
                 let (kept, _) = reads.finish(alloc);
                 let mut body = crate::fixture::Bb::new();
@@ -2498,31 +2927,31 @@ mod tests {
                 let mut changed = LinearGuard::new(ComptimeTypeTable::new(),
                     move |table: ComptimeTypeTable| table.drop_with(alloc));
                 let changed_def = ComptimeTypeDef::Struct(SynthStructDef { repr: SynthRepr::C, fields: &fields });
-                changed.intern(key, changed_def).unwrap();
+                changed.intern(key, changed_def)?;
                 let edited = crate::tests::nominal_world(item, ComptimeAlias { table: &changed, ..alias }, alloc);
                 assert_eq!(crate::replay(&edited, &view, &kept, alloc), Ok(crate::Replay::Moved(Question::TypeAlias(item))));
                 let plain = crate::tests::nominal_world(item, ComptimeAlias { extensions: Extensions::NONE, ..alias }, alloc);
                 assert_eq!(crate::replay(&plain, &view, &kept, alloc), Ok(crate::Replay::Missing(Question::TypeAlias(item))));
                 let mut reads = Reads::new_in(&plain, alloc);
-                assert!(reads.type_alias(item).unwrap().is_none());
+                assert!(matches!(reads.type_alias(item), Ok(None)));
                 assert!(reads.holed());
             }
             let mut previous = None;
             for value in [1, 2] {
                 let args = [Bool(false), Str("Ready"), Int(value)];
-                let key = comptime_call_key(&r.arena, function, &args).unwrap();
+                let key = comptime_call_key(&r.arena, function, &args).map_err(ComptimeTypeError::Evaluation)?;
                 let mut hash = Hasher::new("blaze-consteval type function arguments 1");
                 hash.update(&function.0).update(&[2, 0, 3]).update(&5u64.to_le_bytes())
                     .update(b"Ready").update(&[1]).update(&value.to_le_bytes());
                 assert_eq!(key.comptime_args_digest, hash.finish().0);
                 let result = LinearGuard::new(
-                    r.eval_comptime_fn_call(&mut Branch, function, &args, Default::default(), edition, extensions, "Choice").unwrap(),
+                    r.eval_comptime_fn_call(&mut Branch, function, &args, Default::default(), edition, extensions, "Choice")?,
                     move |r: ResolvedNominalComptimeType| r.drop_with(alloc),
                 );
                 assert!(matches!(&result.resolved, ResolvedComptimeType::KeyOfEnum(e) if e.variant_count == 1));
                 let variants = [SynthVariant { name: "Ready", discriminant: value, fields: SynthVariantFields::Unit }];
                 let def = ComptimeTypeDef::Enum(SynthEnumDef { repr: SynthRepr::U16, variants: &variants });
-                assert_eq!(result.digest, def.canonicalize(key).unwrap());
+                assert_eq!(result.digest, def.canonicalize(key)?);
                 if let Some((id, digest)) = previous {
                     assert_ne!(result.synth_id, id);
                     assert_ne!(result.digest, digest);
@@ -2534,24 +2963,25 @@ mod tests {
             let data = ComptimeTypeDef::Enum(SynthEnumDef { repr: SynthRepr::Rust, variants: &variants });
             assert!(matches!(r.eval_comptime_def_call(function, &args, data, edition, extensions),
                 Err(ComptimeTypeError::Air(SynthTypeError::ConflictingDefinition { .. }))));
-            let (id, digest, hit) = r.eval_comptime_def_call(function, &[], data, edition, extensions).unwrap();
+            let (id, digest, hit) = r.eval_comptime_def_call(function, &[], data, edition, extensions)?;
             assert!(!hit);
             assert_eq!(r.eval_comptime_def_call(function, &[], data, edition, extensions), Ok((id, digest, true)));
         }
+        Ok(())
     }
 
     #[test]
-    fn type_fn_refuses_plain_edition_and_preserves_failure_details() {
+    fn type_fn_refuses_plain_edition_and_preserves_failure_details() -> Result<(), ComptimeTypeError> {
         use ComptimeEvalFailure as Failure;
         use ComptimeTypeArg::{Bool, Int, Str};
         let alloc = test_alloc();
         let function = TypeKey::of_named("choose");
         let edition = Edition::Edition2024;
         with alloc = alloc {
-            let mut r = LinearGuard::new(ComptimeTypeResolver::with_builtins().unwrap(),
+            let mut r = LinearGuard::new(ComptimeTypeResolver::with_builtins()?,
                 move |r: ComptimeTypeResolver| r.drop_with(alloc));
             assert_eq!(r.eval_comptime_fn_call(&mut Branch, function, &[], Default::default(),
-                edition, Extensions::NONE, "Alias").unwrap_err(), ComptimeTypeError::RequiresBlazeEdition);
+                edition, Extensions::NONE, "Alias").map(|r| r.drop_with(alloc)).unwrap_err(), ComptimeTypeError::RequiresBlazeEdition);
             let args = [Bool(false), Str("Ready"), Int(-1)];
             for (args, fuel, max_depth, expected) in [
                 (&args[..], 3, 3, Failure::FuelExhausted),
@@ -2565,34 +2995,41 @@ mod tests {
             ] {
                 let limits = ComptimeEvalLimits { fuel, max_depth };
                 assert_eq!(r.eval_comptime_fn_call(&mut Branch, function, args, limits, edition,
-                    Extensions::ALL_BLAZE, "Alias").unwrap_err(), ComptimeTypeError::Evaluation(expected));
-                let key = comptime_call_key(&r.arena, function, args).unwrap();
+                    Extensions::ALL_BLAZE, "Alias").map(|r| r.drop_with(alloc)).unwrap_err(), ComptimeTypeError::Evaluation(expected));
+                let key = comptime_call_key(&r.arena, function, args).map_err(ComptimeTypeError::Evaluation)?;
                 assert_eq!(r.nominal_types().lookup(key), None);
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn registered_generic_type_expression_uses_the_evaluator_key() {
+    fn registered_generic_type_expression_uses_the_evaluator_key() -> Result<(), ComptimeTypeError> {
         let alloc = test_alloc();
         let function = TypeKey::of_named("app::Wrap");
         with alloc = alloc {
-            let mut r = LinearGuard::new(ComptimeTypeResolver::with_builtins().unwrap(),
+            let mut r = LinearGuard::new(ComptimeTypeResolver::with_builtins()?,
                 move |r: ComptimeTypeResolver| r.drop_with(alloc));
-            let flag = r.arena.prim(PrimType::Bool).unwrap();
+            let flag = r.arena.prim(PrimType::Bool)?;
             let user = r.arena.register_source_struct("User", TypeKey::of_named("app::User"),
-                StructRepr::Rust, &[FieldDesc::pub_field("active", flag)]).unwrap();
+                StructRepr::Rust, &[FieldDesc::pub_field("active", flag)])?;
             r.register_fn("Wrap", ComptimeStructTransform::WrapGeneric {
                 fn_key: function, repr: StructRepr::Rust,
                 ctor_key: TypeKey::of_named("app::Cell"), ctor_name: TextHead::of("Cell"),
-            }).unwrap();
-            let key = comptime_call_key(&r.arena, function, &[ComptimeTypeArg::Type(user)]).unwrap();
-            let result = r.eval_type_expr("Wrapped", "Wrap<User>", Edition::Edition2024, Extensions::ALL_BLAZE).unwrap();
-            result.drop_with(alloc);
+            })?;
+            let key = comptime_call_key(&r.arena, function, &[ComptimeTypeArg::Type(user)]).map_err(ComptimeTypeError::Evaluation)?;
+            let _result = LinearGuard::new(
+                r.eval_type_expr("Wrapped", "Wrap<User>", Edition::Edition2024, Extensions::ALL_BLAZE)?,
+                move |r: ResolvedComptimeType| r.drop_with(alloc),
+            );
+
             assert!(r.nominal_types().lookup(key).is_some());
-            let nested = r.eval_type_expr("Patch", "Partial<Wrap<User>>", Edition::Edition2024, Extensions::ALL_BLAZE).unwrap();
-            nested.drop_with(alloc);
+            let _nested = LinearGuard::new(
+                r.eval_type_expr("Patch", "Partial<Wrap<User>>", Edition::Edition2024, Extensions::ALL_BLAZE)?,
+                move |r: ResolvedComptimeType| r.drop_with(alloc),
+            );
         }
+        Ok(())
     }
 
     #[test]
@@ -2608,20 +3045,20 @@ mod tests {
     }
 
     #[test]
-    fn expression_lowering_matches_nominal_descriptors() {
+    fn expression_lowering_matches_nominal_descriptors() -> Result<(), ComptimeTypeError> {
         let alloc = test_alloc();
         let edition = Edition::Edition2024;
         let ext = Extensions::ALL_BLAZE;
         with alloc = alloc {
             let mut resolver = LinearGuard::new(
-                ComptimeTypeResolver::with_builtins().unwrap(),
+                ComptimeTypeResolver::with_builtins()?,
                 move |r: ComptimeTypeResolver| r.drop_with(alloc),
             );
             let target = TypeKey::of_named("app::User");
-            let flag = resolver.arena.prim(PrimType::Bool).unwrap();
+            let flag = resolver.arena.prim(PrimType::Bool)?;
             resolver.arena.register_source_struct(
                 "User", target, StructRepr::Rust, &[FieldDesc::pub_field("active", flag)],
-            ).unwrap();
+            )?;
             let args = comptime_args_digest(target, &[]);
             let partial = ComptimeTypeKey {
                 def_id: ContentId(blaze_comptime::partial_fn_key().0),
@@ -2631,38 +3068,45 @@ mod tests {
                 def_id: ContentId(blaze_comptime::key_of_fn_key().0),
                 ..partial
             };
-            let patch = resolver.eval_type_expr("Patch", "Partial<User>", edition, ext).unwrap();
-            patch.drop_with(alloc);
-            let id = resolver.nominal_types().lookup(partial).unwrap();
+            let _patch = LinearGuard::new(
+                resolver.eval_type_expr("Patch", "Partial<User>", edition, ext)?,
+                move |r: ResolvedComptimeType| r.drop_with(alloc),
+            );
+
+            let id = resolver.nominal_types().lookup(partial).ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
             let fields = [SynthField {
                 name: "active",
                 ty: ContentId(TypeKey::of_option(PrimType::Bool.type_key()).0),
                 visibility: SynthVisibility::Pub,
             }];
             let def = ComptimeTypeDef::Struct(SynthStructDef { repr: SynthRepr::Rust, fields: &fields });
-            assert_eq!(resolver.nominal_types().digest(id), Some(def.canonicalize(partial).unwrap()));
-            let result = resolver.eval_type_expr("Keys", "KeyOf<User>", edition, ext).unwrap();
-            result.drop_with(alloc);
-            let enum_id = resolver.nominal_types().lookup(keys).unwrap();
+            assert_eq!(resolver.nominal_types().digest(id), Some(def.canonicalize(partial)?));
+            let _result = LinearGuard::new(
+                resolver.eval_type_expr("Keys", "KeyOf<User>", edition, ext)?,
+                move |r: ResolvedComptimeType| r.drop_with(alloc),
+            );
+
+            let enum_id = resolver.nominal_types().lookup(keys).ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
             assert_ne!(id, enum_id);
             let variants = [SynthVariant {
                 name: "Active", discriminant: 0, fields: SynthVariantFields::Unit,
             }];
             let en = ComptimeTypeDef::Enum(SynthEnumDef { repr: SynthRepr::U8, variants: &variants });
-            assert_eq!(resolver.nominal_types().digest(enum_id), Some(en.canonicalize(keys).unwrap()));
-            let again = resolver.eval_key_of("User", ext).unwrap();
+            assert_eq!(resolver.nominal_types().digest(enum_id), Some(en.canonicalize(keys)?));
+            let again = resolver.eval_key_of("User", ext)?;
             assert_eq!(resolver.lower_comptime_type(again.ty, args, edition, ext), Ok((enum_id, true)));
         }
+        Ok(())
     }
 
     #[test]
-    fn evaluator_registration_validates_before_publishing_and_keys_both_inputs() {
+    fn evaluator_registration_validates_before_publishing_and_keys_both_inputs() -> Result<(), ComptimeTypeError> {
         let alloc = test_alloc();
         let edition = Edition::Edition2024;
         let ext = Extensions::ALL_BLAZE;
         with alloc = alloc {
             let mut resolver = LinearGuard::new(
-                ComptimeTypeResolver::with_builtins().unwrap(),
+                ComptimeTypeResolver::with_builtins()?,
                 move |r: ComptimeTypeResolver| r.drop_with(alloc),
             );
             let key = ComptimeTypeKey { def_id: ContentId([1; 32]), comptime_args_digest: [2; 32] };
@@ -2690,22 +3134,23 @@ mod tests {
             assert_eq!(resolver.nominal_types().lookup(key), None);
             let variants = [v];
             let def = ComptimeTypeDef::Enum(SynthEnumDef { repr: SynthRepr::U8, variants: &variants });
-            let (id, hit) = resolver.register_comptime_type(key, def, edition, ext).unwrap();
+            let (id, hit) = resolver.register_comptime_type(key, def, edition, ext)?;
             assert!(!hit);
             assert_eq!(resolver.register_comptime_type(key, def, edition, ext), Ok((id, true)));
             for other in [
                 ComptimeTypeKey { def_id: ContentId([4; 32]), ..key },
                 ComptimeTypeKey { comptime_args_digest: [5; 32], ..key },
             ] {
-                let (next, hit) = resolver.register_comptime_type(other, def, edition, ext).unwrap();
+                let (next, hit) = resolver.register_comptime_type(other, def, edition, ext)?;
                 assert!(!hit);
                 assert_ne!(next, id);
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn end_to_end_partial_blanket_assoc_soa_and_impl_for_expansion() {
+    fn end_to_end_partial_blanket_assoc_soa_and_impl_for_expansion() -> Result<(), ComptimeTypeError> {
         let alloc = test_alloc();
         let ext = BlazeEdition::Blaze2026_11.default_extensions();
         let src = br#"
@@ -2724,13 +3169,19 @@ mod tests {
         "#;
 
         with alloc = alloc {
-            let file = lower_file(src, Edition::Edition2024, ext).expect("lower Blaze file");
+            let file = LinearGuard::new(
+                lower_file(src, Edition::Edition2024, ext).map_err(lowering_error)?,
+                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
+            );
             let view = file.view();
 
-            let mut resolver = ComptimeTypeResolver::with_builtins().unwrap();
-            let u64_ty = resolver.arena.prim(PrimType::U64).unwrap();
-            let f32_ty = resolver.arena.prim(PrimType::F32).unwrap();
-            let bool_ty = resolver.arena.prim(PrimType::Bool).unwrap();
+            let mut resolver = LinearGuard::new(
+                ComptimeTypeResolver::with_builtins()?,
+                move |r: ComptimeTypeResolver| r.drop_with(alloc),
+            );
+            let u64_ty = resolver.arena.prim(PrimType::U64)?;
+            let f32_ty = resolver.arena.prim(PrimType::F32)?;
+            let bool_ty = resolver.arena.prim(PrimType::Bool)?;
 
             resolver
                 .arena
@@ -2742,8 +3193,7 @@ mod tests {
                         FieldDesc::pub_field("id", u64_ty),
                         FieldDesc::pub_field("active", bool_ty),
                     ],
-                )
-                .unwrap();
+                )?;
             resolver
                 .arena
                 .register_source_struct(
@@ -2754,17 +3204,19 @@ mod tests {
                         FieldDesc::pub_field("x", f32_ty),
                         FieldDesc::pub_field("y", f32_ty),
                     ],
-                )
-                .unwrap();
+                )?;
 
             // 1. Concrete `type UserPatch = Partial(User);`
-            let patch = resolver.resolve_type_alias(view, ItemIdx(0)).expect("UserPatch");
+            let patch = LinearGuard::new(
+                resolver.resolve_type_alias(view, ItemIdx(0))?,
+                move |r: ResolvedComptimeStruct| r.drop_with(alloc),
+            );
             assert!(!patch.cache_hit);
             assert_eq!(patch.field_count, 2);
             assert_eq!(patch.slab.file.item_name_text(0), "UserPatch");
             assert_eq!(patch.slab.file.item_name_text(1), "id");
             assert_eq!(patch.slab.file.item_name_text(2), "active");
-            let synth_entry = resolver.arena.get_synthesized(patch.struct_key).unwrap();
+            let synth_entry = resolver.arena.get_synthesized(patch.struct_key).ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
             let synth_fields = resolver.arena.synthesized_fields(synth_entry);
             assert_eq!(resolver.arena.kind_of(synth_fields[0].ty), Some(TypeExprKind::OptionOf(u64_ty)));
             assert_eq!(resolver.arena.kind_of(synth_fields[1].ty), Some(TypeExprKind::OptionOf(bool_ty)));
@@ -2773,18 +3225,19 @@ mod tests {
             let has_partial = ItemKey(0x1111_2222_3333_4444);
             let patch_name = Name::of("Patch");
             resolver
-                .register_blanket_assoc_type(has_partial, patch_name, "Partial", true)
-                .unwrap();
-            let blanket_patch = resolver
-                .resolve_blanket_assoc_type(
-                    has_partial,
-                    patch_name,
-                    "UserHasPartialPatch",
-                    "User",
-                    Edition::Edition2024,
-                    ext,
-                )
-                .expect("blanket <User as HasPartial>::Patch");
+                .register_blanket_assoc_type(has_partial, patch_name, "Partial", true)?;
+            let blanket_patch = LinearGuard::new(
+                resolver
+                    .resolve_blanket_assoc_type(
+                        has_partial,
+                        patch_name,
+                        "UserHasPartialPatch",
+                        "User",
+                        Edition::Edition2024,
+                        ext,
+                    )?,
+                move |r: ResolvedComptimeStruct| r.drop_with(alloc),
+            );
             // Exact same deterministic SynthesizedStructKey & ItemKey -> cache hit!
             assert!(blanket_patch.cache_hit);
             assert_eq!(blanket_patch.struct_key, patch.struct_key);
@@ -2801,28 +3254,31 @@ mod tests {
                     Edition::Edition2024,
                     ext,
                 )
-                .unwrap_err();
+                .map(|r| r.drop_with(alloc)).unwrap_err();
             assert!(matches!(non_reflect, ComptimeTypeError::TargetNotReflectable { .. }));
 
             // 3. `type ParticleCols = SoaColumns(Particle);`
-            let cols = resolver.resolve_type_alias(view, ItemIdx(1)).expect("ParticleCols");
+            let cols = LinearGuard::new(
+                resolver.resolve_type_alias(view, ItemIdx(1))?,
+                move |r: ResolvedComptimeStruct| r.drop_with(alloc),
+            );
             assert_eq!(cols.field_count, 2);
             assert_eq!(cols.slab.file.item_name_text(0), "ParticleCols");
-            let cols_entry = resolver.arena.get_synthesized(cols.struct_key).unwrap();
+            let cols_entry = resolver.arena.get_synthesized(cols.struct_key).ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
             let cols_fields = resolver.arena.synthesized_fields(cols_entry);
             assert_eq!(resolver.arena.kind_of(cols_fields[0].ty), Some(TypeExprKind::VecOf(f32_ty)));
             assert_eq!(resolver.arena.kind_of(cols_fields[1].ty), Some(TypeExprKind::VecOf(f32_ty)));
 
             // 4. `comptime for f in User::FIELDS { ... }` expands directly into validated ZirSlab!
-            let impl_idx = (0..view.item_kind.len())
-                .rev()
-                .find(|&i| view.item_kind[i] == ItemKind::Impl.byte())
-                .expect("impl User");
-            let expanded = resolver
-                .resolve_impl_for_block(view, ItemIdx(u32::try_from(impl_idx).expect("ZIR item index")))
-                .expect("expand impl User");
+            let impl_idx = view.item_kind.iter().rposition(|&k| k == ItemKind::Impl.byte())
+                .ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
+            let impl_idx = u32::try_from(impl_idx).map_err(|_| ComptimeTypeError::ZirRegistrationFailed)?;
+            let expanded = LinearGuard::new(
+                resolver.resolve_impl_for_block(view, ItemIdx(impl_idx))?,
+                move |r: ResolvedImplFor| r.drop_with(alloc),
+            );
             assert_eq!(expanded.expanded_count, 4);
-            expanded.slab.view().validate().expect("valid expanded ZIR");
+            assert!(expanded.slab.view().validate().is_ok());
             assert_eq!(expanded.slab.file.item_name_text(1), "id");
             assert_eq!(expanded.slab.file.item_name_text(2), "set_id");
             assert_eq!(expanded.slab.file.item_name_text(3), "active");
@@ -2837,28 +3293,22 @@ mod tests {
                     Edition::Edition2024,
                     ext,
                 )
-                .unwrap_err();
+                .map(|r| r.drop_with(alloc)).unwrap_err();
             assert!(matches!(bogus_err, ComptimeTypeError::UnknownComptimeFn { .. }));
 
             // 6. Plain Rust `edition = "2024"` (`Extensions::NONE`) is strictly rejected/unaffected.
-            let plain_file =
-                lower_file(b"type Plain = Fn(u32);", Edition::Edition2024, Extensions::NONE)
-                    .expect("plain Rust");
-            let plain_err = resolver.resolve_type_alias(plain_file.view(), ItemIdx(0)).unwrap_err();
+            let plain_file = LinearGuard::new(
+                lower_file(b"type Plain = Fn(u32);", Edition::Edition2024, Extensions::NONE).map_err(lowering_error)?,
+                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
+            );
+            let plain_err = resolver.resolve_type_alias(plain_file.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)).unwrap_err();
             assert!(matches!(plain_err, ComptimeTypeError::RequiresBlazeEdition));
-
-            plain_file.drop_with(alloc);
-            expanded.drop_with(alloc);
-            cols.drop_with(alloc);
-            blanket_patch.drop_with(alloc);
-            patch.drop_with(alloc);
-            resolver.drop_with(alloc);
-            file.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn impl_for_expands_multiple_loops_preserves_receiver_and_catches_cross_loop_collisions() {
+    fn impl_for_expands_multiple_loops_preserves_receiver_and_catches_cross_loop_collisions() -> Result<(), ComptimeTypeError> {
         let alloc = test_alloc();
         let ext = BlazeEdition::Blaze2026_11.default_extensions();
 
@@ -2887,8 +3337,11 @@ mod tests {
         "#;
 
         with alloc = alloc {
-            let mut resolver = ComptimeTypeResolver::with_builtins().unwrap();
-            let u64_ty = resolver.arena.prim(PrimType::U64).unwrap();
+            let mut resolver = LinearGuard::new(
+                ComptimeTypeResolver::with_builtins()?,
+                move |r: ComptimeTypeResolver| r.drop_with(alloc),
+            );
+            let u64_ty = resolver.arena.prim(PrimType::U64)?;
             resolver
                 .arena
                 .register_source_struct(
@@ -2896,19 +3349,26 @@ mod tests {
                     TypeKey::of_named("app::User"),
                     StructRepr::Rust,
                     &[FieldDesc::pub_field("id", u64_ty)],
-                )
-                .unwrap();
+                )?;
 
-            let f_multi = lower_file(src_multi, Edition::Edition2024, ext).expect("lower multi");
-            let res = resolver.resolve_impl_for_block(f_multi.view(), ItemIdx(0)).unwrap();
+            let f_multi = LinearGuard::new(
+                lower_file(src_multi, Edition::Edition2024, ext).map_err(lowering_error)?,
+                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
+            );
+            let res = LinearGuard::new(
+                resolver.resolve_impl_for_block(f_multi.view(), ItemIdx(0))?,
+                move |r: ResolvedImplFor| r.drop_with(alloc),
+            );
             assert_eq!(res.expanded_count, 2);
             assert_eq!(res.slab.file.item_name_text(0), "Wrapper");
             assert_eq!(res.slab.file.item_name_text(1), "id");
             assert_eq!(res.slab.file.item_name_text(2), "set_id");
 
-            let f_col =
-                lower_file(src_cross_col, Edition::Edition2024, ext).expect("lower cross col");
-            let err = resolver.resolve_impl_for_block(f_col.view(), ItemIdx(0)).unwrap_err();
+            let f_col = LinearGuard::new(
+                lower_file(src_cross_col, Edition::Edition2024, ext).map_err(lowering_error)?,
+                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
+            );
+            let err = resolver.resolve_impl_for_block(f_col.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)).unwrap_err();
             assert!(matches!(
                 err,
                 ComptimeTypeError::ImplFor(ImplForError::CollidingMethodName {
@@ -2919,16 +3379,12 @@ mod tests {
                     && first_field.kept() == "id"
                     && second_field.kept() == "id"
             ));
-
-            f_col.drop_with(alloc);
-            res.drop_with(alloc);
-            f_multi.drop_with(alloc);
-            resolver.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn impl_for_rejects_colliding_and_invalid_method_names_end_to_end() {
+    fn impl_for_rejects_colliding_and_invalid_method_names_end_to_end() -> Result<(), ComptimeTypeError> {
         let alloc = test_alloc();
         let ext = BlazeEdition::Blaze2026_11.default_extensions();
 
@@ -2952,8 +3408,11 @@ mod tests {
         "#;
 
         with alloc = alloc {
-            let mut resolver = ComptimeTypeResolver::with_builtins().unwrap();
-            let u64_ty = resolver.arena.prim(PrimType::U64).unwrap();
+            let mut resolver = LinearGuard::new(
+                ComptimeTypeResolver::with_builtins()?,
+                move |r: ComptimeTypeResolver| r.drop_with(alloc),
+            );
+            let u64_ty = resolver.arena.prim(PrimType::U64)?;
             resolver
                 .arena
                 .register_source_struct(
@@ -2961,11 +3420,13 @@ mod tests {
                     TypeKey::of_named("app::User"),
                     StructRepr::Rust,
                     &[FieldDesc::pub_field("id", u64_ty)],
-                )
-                .unwrap();
+                )?;
 
-            let file_col = lower_file(src_collision, Edition::Edition2024, ext).expect("lower col");
-            let err_col = resolver.resolve_impl_for_block(file_col.view(), ItemIdx(0)).unwrap_err();
+            let file_col = LinearGuard::new(
+                lower_file(src_collision, Edition::Edition2024, ext).map_err(lowering_error)?,
+                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
+            );
+            let err_col = resolver.resolve_impl_for_block(file_col.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)).unwrap_err();
             assert!(matches!(
                 err_col,
                 ComptimeTypeError::ImplFor(ImplForError::CollidingExistingMethod {
@@ -2974,8 +3435,11 @@ mod tests {
                 }) if method_name.kept() == "id" && field_name.kept() == "id"
             ));
 
-            let file_bad = lower_file(src_invalid, Edition::Edition2024, ext).expect("lower bad");
-            let err_bad = resolver.resolve_impl_for_block(file_bad.view(), ItemIdx(0)).unwrap_err();
+            let file_bad = LinearGuard::new(
+                lower_file(src_invalid, Edition::Edition2024, ext).map_err(lowering_error)?,
+                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
+            );
+            let err_bad = resolver.resolve_impl_for_block(file_bad.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)).unwrap_err();
             assert!(matches!(
                 err_bad,
                 ComptimeTypeError::ImplFor(ImplForError::InvalidGeneratedIdent {
@@ -2983,15 +3447,12 @@ mod tests {
                     ..
                 })
             ));
-
-            file_col.drop_with(alloc);
-            file_bad.drop_with(alloc);
-            resolver.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn type_position_keyof_field_type_indexed_access_pick_omit_partial_and_required() {
+    fn type_position_keyof_field_type_indexed_access_pick_omit_partial_and_required() -> Result<(), ComptimeTypeError> {
         let alloc = test_alloc();
         let ext = BlazeEdition::Blaze2026_11.default_extensions();
         let src = br#"
@@ -3004,14 +3465,20 @@ mod tests {
         "#;
 
         with alloc = alloc {
-            let file = lower_file(src, Edition::Edition2024, ext).expect("lower Blaze file");
+            let file = LinearGuard::new(
+                lower_file(src, Edition::Edition2024, ext).map_err(lowering_error)?,
+                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
+            );
             let view = file.view();
 
-            let mut resolver = ComptimeTypeResolver::with_builtins().unwrap();
-            let u64_ty = resolver.arena.prim(PrimType::U64).unwrap();
-            let str_ty = resolver.arena.string().unwrap();
-            let bool_ty = resolver.arena.prim(PrimType::Bool).unwrap();
-            let opt_str_ty = resolver.arena.option_of(str_ty).unwrap();
+            let mut resolver = LinearGuard::new(
+                ComptimeTypeResolver::with_builtins()?,
+                move |r: ComptimeTypeResolver| r.drop_with(alloc),
+            );
+            let u64_ty = resolver.arena.prim(PrimType::U64)?;
+            let str_ty = resolver.arena.string()?;
+            let bool_ty = resolver.arena.prim(PrimType::Bool)?;
+            let opt_str_ty = resolver.arena.option_of(str_ty)?;
 
             let user_ty = resolver
                 .arena
@@ -3025,11 +3492,13 @@ mod tests {
                         FieldDesc::private_field("password", str_ty),
                         FieldDesc::pub_field("active", bool_ty),
                     ],
-                )
-                .unwrap();
+                )?;
 
             // 1. `type PublicUser = Omit<User, "password">;`
-            let public_user = resolver.resolve_type_alias(view, ItemIdx(0)).expect("PublicUser");
+            let public_user = LinearGuard::new(
+                resolver.resolve_type_alias(view, ItemIdx(0))?,
+                move |r: ResolvedComptimeStruct| r.drop_with(alloc),
+            );
             assert_eq!(public_user.field_count, 3);
             assert_eq!(public_user.slab.file.item_name_text(0), "PublicUser");
             assert_eq!(public_user.slab.file.item_name_text(1), "id");
@@ -3037,81 +3506,104 @@ mod tests {
             assert_eq!(public_user.slab.file.item_name_text(3), "active");
 
             // 2. `type UserPatch = Partial<User>;`
-            let user_patch = resolver.resolve_type_alias(view, ItemIdx(1)).expect("UserPatch");
+            let user_patch = LinearGuard::new(
+                resolver.resolve_type_alias(view, ItemIdx(1))?,
+                move |r: ResolvedComptimeStruct| r.drop_with(alloc),
+            );
             assert_eq!(user_patch.field_count, 4);
             assert_eq!(user_patch.slab.file.item_name_text(0), "UserPatch");
 
             // 3. `type UserId = FieldType<User, "id">;`
-            let user_id = resolver.resolve_type_expr_alias(view, ItemIdx(2)).expect("UserId");
+            let user_id = LinearGuard::new(
+                resolver.resolve_type_expr_alias(view, ItemIdx(2))?,
+                move |r: ResolvedComptimeType| r.drop_with(alloc),
+            );
             assert!(matches!(
-                user_id,
+                &*user_id,
                 ResolvedComptimeType::FieldType(f) if f.ty == u64_ty && f.field_name.kept() == "id"
             ));
 
             // 4. `type UserSummary = Pick<User, "id", "email">;`
-            let summary = resolver.resolve_type_alias(view, ItemIdx(3)).expect("UserSummary");
+            let summary = LinearGuard::new(
+                resolver.resolve_type_alias(view, ItemIdx(3))?,
+                move |r: ResolvedComptimeStruct| r.drop_with(alloc),
+            );
             assert_eq!(summary.field_count, 2);
             assert_eq!(summary.slab.file.item_name_text(1), "id");
             assert_eq!(summary.slab.file.item_name_text(2), "email");
 
             // 5. `type UserFull = Required<Partial<User>>;` -> exact structural inverse of Partial!
-            let full = resolver.resolve_type_alias(view, ItemIdx(4)).expect("UserFull");
+            let full = LinearGuard::new(
+                resolver.resolve_type_alias(view, ItemIdx(4))?,
+                move |r: ResolvedComptimeStruct| r.drop_with(alloc),
+            );
             assert_eq!(full.field_count, 4);
             assert!(resolver.arena.structurally_equal_fields(full.ty, user_ty));
 
             // 6. `type UserKeys = KeyOf<User>;` -> compact 1-byte #[repr(u8)] enum.
-            let keys = resolver.resolve_type_expr_alias(view, ItemIdx(5)).expect("UserKeys");
+            let keys = LinearGuard::new(
+                resolver.resolve_type_expr_alias(view, ItemIdx(5))?,
+                move |r: ResolvedComptimeType| r.drop_with(alloc),
+            );
             assert!(matches!(
-                keys,
+                &*keys,
                 ResolvedComptimeType::KeyOfEnum(en)
                     if en.repr == EnumRepr::U8 && en.variant_count == 4
             ));
 
             // 7. Indexed access `User["email"]`, chained `Partial<User>["email"]`, and alias
             //    chaining `UserPatch["email"]` + `Required<UserPatch>` + `Pick<User, ["id", "email"]>`.
-            let indexed_email = resolver
-                .eval_type_expr("UserEmail", "User[\"email\"]", Edition::Edition2024, ext)
-                .expect("User[\"email\"]");
+            let indexed_email = LinearGuard::new(
+                resolver
+                    .eval_type_expr("UserEmail", "User[\"email\"]", Edition::Edition2024, ext)?,
+                move |r: ResolvedComptimeType| r.drop_with(alloc),
+            );
             assert!(matches!(
-                indexed_email,
+                &*indexed_email,
                 ResolvedComptimeType::FieldType(f) if f.ty == str_ty
             ));
 
-            let partial_email = resolver
-                .eval_type_expr(
-                    "PatchEmail",
-                    "Partial<User>[\"email\"]",
-                    Edition::Edition2024,
-                    ext,
-                )
-                .expect("Partial<User>[\"email\"]");
+            let partial_email = LinearGuard::new(
+                resolver
+                    .eval_type_expr(
+                        "PatchEmail",
+                        "Partial<User>[\"email\"]",
+                        Edition::Edition2024,
+                        ext,
+                    )?,
+                move |r: ResolvedComptimeType| r.drop_with(alloc),
+            );
             assert!(matches!(
-                partial_email,
+                &*partial_email,
                 ResolvedComptimeType::FieldType(f) if f.ty == opt_str_ty
             ));
 
-            let alias_req = resolver
-                .eval_required("RestoredUser", "UserPatch", Edition::Edition2024, ext)
-                .expect("Required<UserPatch>");
+            let alias_req = LinearGuard::new(
+                resolver
+                    .eval_required("RestoredUser", "UserPatch", Edition::Edition2024, ext)?,
+                move |r: ResolvedComptimeStruct| r.drop_with(alloc),
+            );
             assert!(resolver.arena.structurally_equal_fields(alias_req.ty, user_ty));
 
-            let bracket_pick = resolver
-                .eval_type_expr(
-                    "BracketPick",
-                    "Pick<User, [\"id\", \"email\"]>",
-                    Edition::Edition2024,
-                    ext,
-                )
-                .expect("Pick<User, [\"id\", \"email\"]>");
+            let bracket_pick = LinearGuard::new(
+                resolver
+                    .eval_type_expr(
+                        "BracketPick",
+                        "Pick<User, [\"id\", \"email\"]>",
+                        Edition::Edition2024,
+                        ext,
+                    )?,
+                move |r: ResolvedComptimeType| r.drop_with(alloc),
+            );
             assert!(matches!(
-                &bracket_pick,
+                &*bracket_pick,
                 ResolvedComptimeType::Struct(s) if s.field_count == 2 && s.cache_hit
             ));
 
             // 8. Misspelled key `"emial"` rejected with diagnostic suggesting `"email"`.
             let typo = resolver
                 .eval_type_expr("BadField", "User[\"emial\"]", Edition::Edition2024, ext)
-                .unwrap_err();
+                .map(|r| r.drop_with(alloc)).unwrap_err();
             assert!(matches!(
                 typo,
                 ComptimeTypeError::Synthesis(TypeSynthesisError::UnknownFieldKey {
@@ -3122,32 +3614,38 @@ mod tests {
 
             // 9. Comments inside RHS, >64-byte alias names, non-leaking failed `resolve_type_alias`,
             //    and unbalanced delimiter rejection.
-            let commented = resolver
-                .eval_type_expr(
-                    "CommentedPublicUser",
-                    "Omit<User, /* secret */ \"password\">",
-                    Edition::Edition2024,
-                    ext,
-                )
-                .expect("commented Omit");
-            assert!(matches!(&commented, ResolvedComptimeType::Struct(s) if s.field_count == 3));
+            let commented = LinearGuard::new(
+                resolver
+                    .eval_type_expr(
+                        "CommentedPublicUser",
+                        "Omit<User, /* secret */ \"password\">",
+                        Edition::Edition2024,
+                        ext,
+                    )?,
+                move |r: ResolvedComptimeType| r.drop_with(alloc),
+            );
+            assert!(matches!(&*commented, ResolvedComptimeType::Struct(s) if s.field_count == 3));
 
             let long_alias =
                 "VeryLongPublicUserAliasNameExceedingSixtyFourBytesToProveNoTruncationHappens";
-            let long_res = resolver
-                .eval_omit(long_alias, "User", &["password"], Edition::Edition2024, ext)
-                .expect("long alias");
+            let long_res = LinearGuard::new(
+                resolver
+                    .eval_omit(long_alias, "User", &["password"], Edition::Edition2024, ext)?,
+                move |r: ResolvedComptimeStruct| r.drop_with(alloc),
+            );
             let long_email = resolver
-                .eval_field_type(long_alias, "email", ext)
-                .expect("lookup >64-byte alias");
+                .eval_field_type(long_alias, "email", ext)?;
             assert_eq!(long_email.ty, str_ty);
 
             // `resolve_type_alias` on `type UserKeys = KeyOf<User>;` returns ExpectedStructResult
             // and must NOT register `"UserKeys"` as an alias on error.
             let fresh_src = b"type LeakedCheckKeys = KeyOf<User>;";
-            let fresh_file = lower_file(fresh_src, Edition::Edition2024, ext).expect("lower keys");
+            let fresh_file = LinearGuard::new(
+                lower_file(fresh_src, Edition::Edition2024, ext).map_err(lowering_error)?,
+                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
+            );
             let non_struct_err =
-                resolver.resolve_type_alias(fresh_file.view(), ItemIdx(0)).unwrap_err();
+                resolver.resolve_type_alias(fresh_file.view(), ItemIdx(0)).map(|r| r.drop_with(alloc)).unwrap_err();
             assert!(matches!(non_struct_err, ComptimeTypeError::ExpectedStructResult { .. }));
             assert!(resolver.lookup_target_ty("LeakedCheckKeys").is_none());
 
@@ -3159,7 +3657,7 @@ mod tests {
                     Edition::Edition2024,
                     ext,
                 )
-                .unwrap_err();
+                .map(|r| r.drop_with(alloc)).unwrap_err();
             assert!(matches!(bad_delim, ComptimeTypeError::InvalidTypeExpr { .. }));
 
             // 10. Plain Rust (`Extensions::NONE`) strictly rejected.
@@ -3170,29 +3668,14 @@ mod tests {
                     Edition::Edition2024,
                     Extensions::NONE,
                 )
-                .unwrap_err();
+                .map(|r| r.drop_with(alloc)).unwrap_err();
             assert!(matches!(plain_err, ComptimeTypeError::RequiresBlazeEdition));
-
-            fresh_file.drop_with(alloc);
-            long_res.drop_with(alloc);
-            commented.drop_with(alloc);
-            bracket_pick.drop_with(alloc);
-            alias_req.drop_with(alloc);
-            partial_email.drop_with(alloc);
-            indexed_email.drop_with(alloc);
-            keys.drop_with(alloc);
-            full.drop_with(alloc);
-            summary.drop_with(alloc);
-            user_id.drop_with(alloc);
-            user_patch.drop_with(alloc);
-            public_user.drop_with(alloc);
-            resolver.drop_with(alloc);
-            file.drop_with(alloc);
         }
+        Ok(())
     }
 
     #[test]
-    fn type_position_borrowed_borrowed_except_and_archived_end_to_end() {
+    fn type_position_borrowed_borrowed_except_and_archived_end_to_end() -> Result<(), ComptimeTypeError> {
         let alloc = test_alloc();
         let ext = BlazeEdition::Blaze2026_11.default_extensions();
         let src = br#"
@@ -3202,16 +3685,22 @@ mod tests {
         "#;
 
         with alloc = alloc {
-            let file = lower_file(src, Edition::Edition2024, ext).expect("lower Blaze file");
+            let file = LinearGuard::new(
+                lower_file(src, Edition::Edition2024, ext).map_err(lowering_error)?,
+                move |r: blaze_zir::ZirFile| r.drop_with(alloc),
+            );
             let view = file.view();
 
-            let mut resolver = ComptimeTypeResolver::with_builtins().unwrap();
-            let str_owned = resolver.arena.string().unwrap();
-            let u16_ty = resolver.arena.prim(PrimType::U16).unwrap();
-            let u32_ty = resolver.arena.prim(PrimType::U32).unwrap();
-            let u64_ty = resolver.arena.prim(PrimType::U64).unwrap();
-            let vec_u32 = resolver.arena.vec_of(u32_ty).unwrap();
-            let box_u64 = resolver.arena.box_of(u64_ty).unwrap();
+            let mut resolver = LinearGuard::new(
+                ComptimeTypeResolver::with_builtins()?,
+                move |r: ComptimeTypeResolver| r.drop_with(alloc),
+            );
+            let str_owned = resolver.arena.string()?;
+            let u16_ty = resolver.arena.prim(PrimType::U16)?;
+            let u32_ty = resolver.arena.prim(PrimType::U32)?;
+            let u64_ty = resolver.arena.prim(PrimType::U64)?;
+            let vec_u32 = resolver.arena.vec_of(u32_ty)?;
+            let box_u64 = resolver.arena.box_of(u64_ty)?;
 
             resolver
                 .arena
@@ -3226,22 +3715,23 @@ mod tests {
                         FieldDesc::pub_field("payload", box_u64),
                         FieldDesc::pub_field("port", u16_ty),
                     ],
-                )
-                .unwrap();
+                )?;
 
-            let prim_str = resolver.arena.prim(PrimType::Str).unwrap();
-            let ref_str = resolver.arena.ref_of(false, prim_str).unwrap();
-            let slice_u32 = resolver.arena.slice_of(u32_ty).unwrap();
-            let ref_slice_u32 = resolver.arena.ref_of(false, slice_u32).unwrap();
-            let ref_u64 = resolver.arena.ref_of(false, u64_ty).unwrap();
+            let prim_str = resolver.arena.prim(PrimType::Str)?;
+            let ref_str = resolver.arena.ref_of(false, prim_str)?;
+            let slice_u32 = resolver.arena.slice_of(u32_ty)?;
+            let ref_slice_u32 = resolver.arena.ref_of(false, slice_u32)?;
+            let ref_u64 = resolver.arena.ref_of(false, u64_ty)?;
 
             // 1. `type BorrowedPacket<'a> = Borrowed<'a, Packet>;`
-            let borrowed = resolver
-                .resolve_type_alias(view, ItemIdx(0))
-                .expect("resolve BorrowedPacket");
+            let borrowed = LinearGuard::new(
+                resolver
+                    .resolve_type_alias(view, ItemIdx(0))?,
+                move |r: ResolvedComptimeStruct| r.drop_with(alloc),
+            );
             assert_eq!(borrowed.field_count, 5);
             assert_eq!(borrowed.slab.file.item_name_text(0), "BorrowedPacket");
-            let b_entry = *resolver.arena.get_synthesized(borrowed.struct_key).unwrap();
+            let b_entry = *resolver.arena.get_synthesized(borrowed.struct_key).ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
             let b_fields = resolver.arena.synthesized_fields(&b_entry);
             assert_eq!(b_fields[0].ty, ref_str);
             assert_eq!(b_fields[1].ty, ref_str);
@@ -3250,11 +3740,13 @@ mod tests {
             assert_eq!(b_fields[4].ty, u16_ty);
 
             // 2. `type HybridPacket<'a> = BorrowedExcept<'a, Packet, "host">;`
-            let hybrid = resolver
-                .resolve_type_alias(view, ItemIdx(1))
-                .expect("resolve HybridPacket");
+            let hybrid = LinearGuard::new(
+                resolver
+                    .resolve_type_alias(view, ItemIdx(1))?,
+                move |r: ResolvedComptimeStruct| r.drop_with(alloc),
+            );
             assert_eq!(hybrid.field_count, 5);
-            let h_entry = *resolver.arena.get_synthesized(hybrid.struct_key).unwrap();
+            let h_entry = *resolver.arena.get_synthesized(hybrid.struct_key).ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
             let h_fields = resolver.arena.synthesized_fields(&h_entry);
             assert_eq!(h_fields[0].ty, str_owned);
             assert_eq!(h_fields[1].ty, ref_str);
@@ -3263,51 +3755,49 @@ mod tests {
             assert_eq!(h_fields[4].ty, u16_ty);
 
             // Bracketed key-list form produces the exact same cached struct key.
-            let hybrid_bracket = resolver
-                .eval_type_expr(
-                    "HybridPacketBracket",
-                    "BorrowedExcept<'a, Packet, [\"host\"]>",
-                    Edition::Edition2024,
-                    ext,
-                )
-                .expect("bracketed BorrowedExcept");
+            let hybrid_bracket = LinearGuard::new(
+                resolver
+                    .eval_type_expr(
+                        "HybridPacketBracket",
+                        "BorrowedExcept<'a, Packet, [\"host\"]>",
+                        Edition::Edition2024,
+                        ext,
+                    )?,
+                move |r: ResolvedComptimeType| r.drop_with(alloc),
+            );
             assert!(matches!(
-                &hybrid_bracket,
+                &*hybrid_bracket,
                 ResolvedComptimeType::Struct(s)
                     if s.field_count == 5 && s.cache_hit && s.struct_key == hybrid.struct_key
             ));
 
             // 3. `type WirePacket = Archived<Packet>;`
-            let archived = resolver
-                .resolve_type_alias(view, ItemIdx(2))
-                .expect("resolve WirePacket");
+            let archived = LinearGuard::new(
+                resolver
+                    .resolve_type_alias(view, ItemIdx(2))?,
+                move |r: ResolvedComptimeStruct| r.drop_with(alloc),
+            );
             assert_eq!(archived.field_count, 5);
-            let a_entry = *resolver.arena.get_synthesized(archived.struct_key).unwrap();
+            let a_entry = *resolver.arena.get_synthesized(archived.struct_key).ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
             assert_eq!(a_entry.repr, StructRepr::Wire);
             let rel_str = resolver
                 .arena
-                .named(TypeKey::of_named("bstd::archive::RelStr"), "RelStr")
-                .unwrap();
+                .named(TypeKey::of_named("bstd::archive::RelStr"), "RelStr")?;
             let le_u16 = resolver
                 .arena
-                .named(TypeKey::of_named("bstd::archive::LeU16"), "LeU16")
-                .unwrap();
+                .named(TypeKey::of_named("bstd::archive::LeU16"), "LeU16")?;
             let le_u32 = resolver
                 .arena
-                .named(TypeKey::of_named("bstd::archive::LeU32"), "LeU32")
-                .unwrap();
+                .named(TypeKey::of_named("bstd::archive::LeU32"), "LeU32")?;
             let le_u64 = resolver
                 .arena
-                .named(TypeKey::of_named("bstd::archive::LeU64"), "LeU64")
-                .unwrap();
+                .named(TypeKey::of_named("bstd::archive::LeU64"), "LeU64")?;
             let rel_slice_u32 = resolver
                 .arena
-                .generic_app(TypeKey::of_named("bstd::archive::RelSlice"), "RelSlice", &[le_u32])
-                .unwrap();
+                .generic_app(TypeKey::of_named("bstd::archive::RelSlice"), "RelSlice", &[le_u32])?;
             let rel_ptr_u64 = resolver
                 .arena
-                .generic_app(TypeKey::of_named("bstd::archive::RelPtr"), "RelPtr", &[le_u64])
-                .unwrap();
+                .generic_app(TypeKey::of_named("bstd::archive::RelPtr"), "RelPtr", &[le_u64])?;
             let a_fields = resolver.arena.synthesized_fields(&a_entry);
             assert_eq!(a_fields[0].ty, rel_str);
             assert_eq!(a_fields[1].ty, rel_str);
@@ -3316,16 +3806,18 @@ mod tests {
             assert_eq!(a_fields[4].ty, le_u16);
 
             // 4. Chained indexed access on Borrowed / BorrowedExcept / Archived.
-            let archived_port = resolver
-                .eval_type_expr(
-                    "ArchivedPort",
-                    "Archived<Packet>[\"port\"]",
-                    Edition::Edition2024,
-                    ext,
-                )
-                .expect("Archived<Packet>[\"port\"]");
+            let archived_port = LinearGuard::new(
+                resolver
+                    .eval_type_expr(
+                        "ArchivedPort",
+                        "Archived<Packet>[\"port\"]",
+                        Edition::Edition2024,
+                        ext,
+                    )?,
+                move |r: ResolvedComptimeType| r.drop_with(alloc),
+            );
             assert!(matches!(
-                archived_port,
+                &*archived_port,
                 ResolvedComptimeType::FieldType(f) if f.ty == le_u16
             ));
 
@@ -3337,7 +3829,7 @@ mod tests {
                     Edition::Edition2024,
                     ext,
                 )
-                .unwrap_err();
+                .map(|r| r.drop_with(alloc)).unwrap_err();
             assert!(matches!(
                 bad_key,
                 ComptimeTypeError::Synthesis(TypeSynthesisError::UnknownFieldKey {
@@ -3354,7 +3846,7 @@ mod tests {
                     Edition::Edition2024,
                     ext,
                 )
-                .unwrap_err();
+                .map(|r| r.drop_with(alloc)).unwrap_err();
             assert!(matches!(
                 bad_lt,
                 ComptimeTypeError::Synthesis(TypeSynthesisError::InvalidLifetime { .. })
@@ -3368,16 +3860,9 @@ mod tests {
                     Edition::Edition2024,
                     Extensions::NONE,
                 )
-                .unwrap_err();
+                .map(|r| r.drop_with(alloc)).unwrap_err();
             assert!(matches!(plain_err, ComptimeTypeError::RequiresBlazeEdition));
-
-            archived_port.drop_with(alloc);
-            hybrid_bracket.drop_with(alloc);
-            archived.drop_with(alloc);
-            hybrid.drop_with(alloc);
-            borrowed.drop_with(alloc);
-            resolver.drop_with(alloc);
-            file.drop_with(alloc);
         }
+        Ok(())
     }
 }

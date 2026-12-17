@@ -50,7 +50,8 @@ use blaze_typeck::{
     AdjustKind, BodyView, Checked, Def, ExprId, Fetch, ItemKey, List, PTy, PTys, PatId, PortableTys, Range, UnionPat,
 };
 
-pub use comptime_types::{
+pub use crate::comptime_types::{
+    AirBodyProvider, CachedComptimeType, ConstEvalHost, ConstevalTypeHook, HostBodyAdapter,
     COMPTIME_TYPE_RECORD_DOMAIN, ComptimeEnumBuilder, ComptimeStructBuilder, ComptimeTypeError,
     ComptimeTypeEvaluator, ComptimeTypeExpr, ComptimeTypeLimits, ConstEnumEvalResult,
     ConstTypeEvalResult, ConstVal, StructTransform,
@@ -408,7 +409,7 @@ pub(crate) const fn host_count(value: usize) -> u64 {
 }
 
 /// Every 32-bit arena index fits on both supported host widths.
-pub(crate) const fn host_index(value: u32) -> usize {
+pub const fn host_index(value: u32) -> usize {
     #[cfg(target_pointer_width = "32")]
     { usize::from_le_bytes(value.to_le_bytes()) }
     #[cfg(target_pointer_width = "64")]

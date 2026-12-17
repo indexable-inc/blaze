@@ -228,6 +228,14 @@ pub trait TypeCtx {
     fn rebuild_view(&mut self, _original: Ty, view: TyView) -> Result<Ty, CheckError> {
         self.mk(view)
     }
+    /// Complete pointer header, including the binder arity and effects omitted by TyView.
+    fn fn_ptr_header(&self, ptr: Ty) -> Option<blaze_ty::FnHeader>;
+    /// Retain a pointer's binder, ABI and signature while assigning a concrete effect row.
+    fn with_fn_effects(&mut self, ptr: Ty, effects: blaze_ty::effect_ty::EffectSet) -> Result<Ty, CheckError>;
+    /// Explicit effects carried in a resolved function pointer's binder, if any.
+    fn declared_fn_effects(&self, ptr: Ty) -> Option<blaze_ty::effect_ty::EffectSet> {
+        self.fn_ptr_header(ptr)?.declared_effects()
+    }
     /// Structural retries must compare any lifetime information omitted by
     /// the view. Contexts representing the entire header in TyView have none.
     fn same_region_header(&self, _a: Ty, _b: Ty) -> bool {

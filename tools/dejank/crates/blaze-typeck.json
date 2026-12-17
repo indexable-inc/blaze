@@ -6,6 +6,13 @@
   "fixed": [
     {
       "pr": null,
+      "lane": "H516",
+      "severity": "P0",
+      "summary": "Preserve direct comptime results and error locations, enforce named argument order, and check arithmetic and effects across call boundaries.",
+      "mechanism": "Retain named bindings for view inference and rebind proposed edits only with real spans. Combine target-bound AIR proofs across union arms and check signed negation. Track closure ownership through async blocks, account for overloaded operations and borrowed callbacks, and check effect inclusion when reifying functions and closures. Validate direct and nominal comptime identities against each other and guard linear test owners. Static review only under Horde mode."
+    },
+    {
+      "pr": null,
       "lane": "H483",
       "severity": "P1",
       "summary": "Reject cyclic comptime aliases before reuse, expand three macros and remove 246 numeric casts.",

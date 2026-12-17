@@ -1193,7 +1193,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// through their supertraits (rustc's `assemble_inherent_candidates_from_param` reads the
     /// elaborated param env: `T: Sub` with `trait Sub: Base` gives `Base`'s methods too).
     pub(crate) fn param_bound_traits(&mut self, i: u32, out: &mut blaze_own::cap::Vec<ItemKey>) -> Result<(), Stop> {
-        let owner = self.body.owner;
+        self.item_param_bound_traits(self.body.owner, i, out)
+    }
+
+    pub(super) fn item_param_bound_traits(
+        &mut self, owner: ItemKey, i: u32, out: &mut blaze_own::cap::Vec<ItemKey>,
+    ) -> Result<(), Stop> {
         let mut seen = blaze_hash::HashSet::new_in(self.alloc);
         for &key in out.iter() {
             seen.insert(key);

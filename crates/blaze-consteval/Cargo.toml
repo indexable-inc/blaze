@@ -15,6 +15,7 @@ doctest = false
 
 # Zero third-party crates.
 [dependencies]
+blaze-air.workspace = true
 # The input: the body form (`BodyView`), the check's record (`Checked`), portable types, `Def`, `Adt`.
 blaze-typeck = { path = "../blaze-typeck", default-features = false }
 blaze-ty.workspace = true

@@ -825,8 +825,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             f.a = self.new_coerce_many(output)?;
             f.b = u32::from(self.diverges);
             self.ret_sites.try_push(f.a).map_err(|r| table_alloc(r.why))?;
+            self.closure_stack.try_push(e).map_err(|r| table_alloc(r.why))?;
             self.async_sites.try_push(false).map_err(|r| table_alloc(r.why))?;
-            self.record_closure(PendingClosure { expr: e, sig_from, expected_kind });
+            self.record_closure(PendingClosure { expr: e, return_site: Some(f.a), sig_from, expected_kind });
             f.l = match hinted_output {
                 Some(hint) => self.mk_list(&[hint])?,
                 None => self.common.empty,
@@ -838,6 +839,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.push_pat(p, input, 0)?;
             }
             return Ok(Flow::Wait);
+        }
+        if self.closure_stack.pop() != Some(e) {
+            return Err(CheckError::Malformed(Malformed::Expr(e)).into());
         }
         self.ret_sites.pop();
         self.async_sites.pop();
@@ -930,7 +934,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         f.a = self.new_coerce_many(body_out)?;
         f.b = u32::from(self.diverges);
         self.ret_sites.try_push(f.a).map_err(|r| table_alloc(r.why))?;
-        self.record_closure(PendingClosure { expr: e, sig_from, expected_kind });
+        self.closure_stack.try_push(e).map_err(|r| table_alloc(r.why))?;
+        self.record_closure(PendingClosure { expr: e, return_site: Some(f.a), sig_from, expected_kind });
         self.resume(f, 1)?;
         self.push_expr(body, Expectation::HasType(body_out), Then::CoerceMany(f.a))?;
         for (&p, &input) in pats.iter().zip(inputs.iter()).rev() {

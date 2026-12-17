@@ -14,6 +14,7 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
+blaze-comptime = { path = "../blaze-comptime", default-features = false }
 blaze-flow.workspace = true
 blaze-format = { path = "../blaze-format", default-features = false }
 blaze-ids = { path = "../blaze-ids", default-features = false }

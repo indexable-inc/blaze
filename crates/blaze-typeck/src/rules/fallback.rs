@@ -90,6 +90,12 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         // Each `.await`'s callee: the `IntoFuture` impl the body's solver selects
         // (rules/await_impl.rs); before `select_all`, which reports an ambiguous operand.
         self.await_impls()?;
-        self.select_all()
+        self.select_all()?;
+        if self.body.blaze_edition.is_some_and(edition::BlazeEdition::is_blaze_safe_by_default) {
+            self.check_named_arguments()?;
+            self.check_checked_integer_arithmetic()?;
+            self.check_effect_rows()?;
+        }
+        Ok(())
     }
 }

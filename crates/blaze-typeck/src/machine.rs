@@ -433,6 +433,7 @@ pub(crate) struct CastCheck {
 /// A closure whose captures are analysed after selection (`closure_analyze`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PendingClosure {
+    pub return_site: Option<u32>,
     pub expr: ExprId,
     /// Where its signature's expectation came from (D148; rules/closure.rs `sig_from`).
     pub sig_from: crate::columns::SigFrom,
@@ -473,6 +474,10 @@ pub(crate) struct MachineSnapshot<S> {
     adjust: usize,
     adj_scratch: usize,
     callees: usize,
+    call_sites: usize,
+    indirect_calls: usize,
+    unresolved_operators: usize,
+    bindings: usize,
     defs: usize,
     const_args: usize,
     fields: usize,
@@ -703,6 +708,8 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// A closure opened inside that context can still return to its own site.
     return_boundary: usize,
     expr_modes: Vec<FnMode, Alloc<'a>>,
+    /// Lexical effect owner for operators resolved after the expression walk.
+    pub expr_closures: Vec<Option<ExprId>, Alloc<'a>>,
     ghost_bindings: Vec<bool, Alloc<'a>>,
     /// Runtime variable, independent logical variable, and first read. Only resolved
     /// runtime types may constrain the logical side, never the other way around.
@@ -769,6 +776,17 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// Adjustments in the order made, indexed by expression via an intrusive LIFO list.
     pub adjust: AdjustLog<'a>,
     pub callees: Vec<(ExprId, ItemKey, TyList), Alloc<'a>>,
+    /// Explicit call arguments and instantiated formals retained through selection.
+    pub call_sites: Vec<crate::named_args::CallSite, Alloc<'a>>,
+    pub indirect_calls: Vec<crate::effect_row::IndirectCall, Alloc<'a>>,
+    /// Provisional overloads awaiting numeric fallback before effect checking.
+    pub unresolved_operators: Vec<(ExprId, TyList), Alloc<'a>>,
+    pub(super) bindings: crate::zir::Guarded<'a, crate::CallBindings>,
+    pub target_ptr_bits: Option<blaze_air::checked_arith::TargetPtrBits>,
+    pub arg_specs: &'b [crate::CallArgSpec],
+    pub named_fixes: crate::zir::Guarded<'a, blaze_own::cap::Vec<crate::NamedArgFix>>,
+    pub arith_policy: crate::CheckedArithPolicy,
+    pub arith_report: crate::zir::Guarded<'a, crate::CheckedArithReport>,
     /// Last row per expression, or `usize::MAX` for no row. Allocated on first call.
     callee_head: Vec<usize, Alloc<'a>>,
     callee_links: Vec<CalleeLink, Alloc<'a>>,
@@ -892,7 +910,9 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// Lazily cached `Name -> first index` maps for ADTs/variants/records with `> 16` entries.
     name_index: Map<NameIndexKey, Map<Name, u32, FixedState, Alloc<'a>>, FixedState, Alloc<'a>>,
     pub breaks: Vec<BreakCtx, Alloc<'a>>,
-    /// The innermost body's return site (the fn's, or a closure's).
+    /// Async blocks introduce return sites but leave the enclosing closure unchanged.
+    pub closure_stack: Vec<ExprId, Alloc<'a>>,
+    /// The innermost body's return site (function, closure or async block).
     pub ret_sites: Vec<u32, Alloc<'a>>,
     /// One per open body, as `ret_sites`: whether it is async (where `.await` may be).
     pub async_sites: Vec<bool, Alloc<'a>>,
@@ -1019,6 +1039,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             record_schemas.push((schema, list));
         }
         let mut expr_modes: Vec<FnMode, Alloc<'a>> = Vec::new_in(alloc);
+        let mut expr_closures = Vec::new_in(alloc);
+        if body.blaze_edition.is_some_and(edition::BlazeEdition::is_blaze_safe_by_default) {
+            expr_closures = Vec::try_with_capacity_in(n_exprs, alloc).map_err(crate::error::table_alloc)?;
+            expr_closures.resize(n_exprs, None);
+        }
         let mut ghost_bindings: Vec<bool, Alloc<'a>> = Vec::new_in(alloc);
         if body.fn_mode != FnMode::Exec || body.needs_erasure() {
             expr_modes.resize(n_exprs, body.fn_mode);
@@ -1028,6 +1053,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             mode: body.fn_mode,
             return_boundary: 0,
             expr_modes,
+            expr_closures,
             ghost_bindings,
             logical_vars: HashMap::new_in(alloc),
             body,
@@ -1062,6 +1088,15 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             local_ty,
             adjust: AdjustLog::new_in(body.exprs.len(), alloc),
             callees: Vec::new_in(alloc),
+            call_sites: Vec::new_in(alloc),
+            indirect_calls: Vec::new_in(alloc),
+            unresolved_operators: Vec::new_in(alloc),
+            bindings: crate::zir::Guarded::new(crate::CallBindings::new(), alloc),
+            target_ptr_bits: None,
+            arg_specs: &[],
+            named_fixes: crate::zir::Guarded::new(blaze_own::cap::Vec::new(), alloc),
+            arith_policy: crate::CheckedArithPolicy::RecordAndWitness,
+            arith_report: crate::zir::Guarded::new(crate::CheckedArithReport::new(), alloc),
             callee_head: Vec::new_in(alloc),
             callee_links: Vec::new_in(alloc),
             defs: Vec::new_in(alloc),
@@ -1115,6 +1150,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             name_index: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             breaks: Vec::new_in(alloc),
             ret_sites: Vec::new_in(alloc),
+            closure_stack: Vec::new_in(alloc),
             async_sites: Vec::new_in(alloc),
             unsized_arg_hints: Vec::new_in(alloc),
             deferred: crate::zir::Guarded::new(DeferredChecks::new(), alloc),
@@ -1181,11 +1217,15 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.closures.push(pending);
     }
 
-    /// `O(1)` lookup of the first recorded closure row's `expected_kind` for closure `e`.
+    /// First recorded closure row, including its return site for effect propagation.
+    #[inline]
+    pub(crate) fn pending_closure(&self, e: ExprId) -> Option<&PendingClosure> {
+        self.closures.get(*self.closure_first_row.get(e.ix())?)
+    }
+
     #[inline]
     pub(crate) fn closure_expected_kind_of(&self, e: ExprId) -> Option<crate::ty::ClosureKind> {
-        let idx = *self.closure_first_row.get(e.ix())?;
-        self.closures.get(idx).and_then(|c| c.expected_kind)
+        self.pending_closure(e)?.expected_kind
     }
 
     /// Appends a settled closure kind row and populates the `O(1)` `closure_kind_by_expr` index.
@@ -1427,6 +1467,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             self.diverges = false;
         }
         let expr = self.body.expr(e)?;
+        if f.state == 0 && !self.expr_closures.is_empty() {
+            *self.expr_closures.get_mut(e.ix()).ok_or(CheckError::Malformed(Malformed::Expr(e)))? =
+                self.closure_stack.last().copied();
+        }
         if f.state == 0 && !self.expr_modes.is_empty() {
             if self.body.verification_block(e) {
                 let proof = self.body.proof_blocks.binary_search(&e).is_ok();
@@ -2961,6 +3005,34 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         Ok(t)
     }
 
+    pub(crate) fn retain_binding(
+        &mut self, call: ExprId, #[blaze::consumes] plan: crate::ArgBindingPlan,
+    ) -> Result<(), Stop> {
+        use blaze_own::DropWith;
+        let alloc = self.alloc;
+        if self.bindings.0.contains_key(&call) {
+            plan.drop_with(alloc);
+            return Err(CheckError::Malformed(Malformed::Expr(call)).into());
+        }
+        let old = with alloc = alloc { self.bindings.value_mut().0.try_insert(call, plan) }
+            .map_err(|r| {
+                r.value.1.drop_with(alloc);
+                crate::error::table_alloc(r.why)
+            })?;
+        if let Some(previous) = old {
+            previous.drop_with(alloc);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn source_to_param(&self, call: ExprId, source: usize) -> usize {
+        self.bindings.source_to_param(call, source)
+    }
+
+    pub(crate) fn param_to_source(&self, call: ExprId, param: usize) -> usize {
+        self.bindings.param_to_source(call, param)
+    }
+
     // Snapshots: `DropGuard`s, so any early return rolls back.
 
     /// A snapshot of the whole run's undoable state (rustc's `InferCtxt` snapshot also covers
@@ -2978,6 +3050,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             adjust: self.adjust.len(),
             adj_scratch: self.deferred.adj_scratch.len(),
             callees: self.callees.len(),
+            call_sites: self.call_sites.len(),
+            indirect_calls: self.indirect_calls.len(),
+            unresolved_operators: self.unresolved_operators.len(),
+            bindings: self.bindings.0.len(),
             defs: self.defs.len(),
             const_args: self.const_args.len(),
             fields: self.fields.len(),
@@ -3019,6 +3095,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         }
         self.callee_links.truncate(s.callees);
         self.callees.truncate(s.callees);
+        self.call_sites.truncate(s.call_sites);
+        self.indirect_calls.truncate(s.indirect_calls);
+        self.unresolved_operators.truncate(s.unresolved_operators);
+        self.bindings.value_mut().rollback(s.bindings, self.alloc);
         self.defs.truncate(s.defs);
         self.const_args.truncate(s.const_args);
         self.fields.truncate(s.fields);

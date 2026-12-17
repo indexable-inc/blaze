@@ -761,12 +761,12 @@ mod tests {
     fn layout_rejects_unrepresentable_lengths_without_allocating() {
         assert!(Layout::new(None).column::<u64>(usize::MAX, 0).is_none());
         let mut far = Layout::new(None);
-        far.column::<u8>(1usize << 31, 8).unwrap();
+        assert_eq!(far.column::<u8>(1usize << 31, 8), Some(()));
         assert!(far.finish::<AirRecord>().is_none());
         #[cfg(target_pointer_width = "64")]
         {
             let mut exact = Layout::new(None);
-            exact.column::<u8>((1usize << 31) - 8, 8).unwrap();
+            assert_eq!(exact.column::<u8>((1usize << 31) - 8, 8), Some(()));
             assert!(exact.finish::<AirRecord>().is_some());
         }
     }
@@ -795,7 +795,7 @@ mod tests {
     }
 
     #[test]
-    fn previous_stage_b_layout_requires_valid_wire_columns() {
+    fn previous_stage_b_layout_requires_valid_wire_columns() -> Result<(), core::num::TryFromIntError> {
         // The v2 identity function: Param(0), Return(0). Keep the persisted tags
         // literal so moving or renumbering an opcode cannot update this fixture.
         let alloc = blaze_own::testing::heap().alloc();
@@ -860,7 +860,7 @@ mod tests {
             (places.at + 12, 4, "place"),
             (params.at, 16, "type"),
         ] {
-            let byte = usize::try_from(offset).expect("fixture byte offset");
+            let byte = usize::try_from(offset)?;
             let saved = bytes[byte];
             bytes[byte] = value;
             assert!(matches!(
@@ -874,9 +874,10 @@ mod tests {
         bytes[offset_of!(Header, schema)] ^= 1;
         // Even when the outer length is self-consistent, extra blocks are not padding.
         bytes.extend_from_slice(&[0; blaze_format::ALIGN]);
-        let len = u64::try_from(bytes.len()).unwrap().to_le_bytes();
+        let len = u64::try_from(bytes.len())?.to_le_bytes();
         let start = offset_of!(Header, len);
         bytes[start..start + len.len()].copy_from_slice(&len);
         assert!(matches!(open_stage_b_record(&bytes), Err(AirRecordError::Invalid("layout"))));
+        Ok(())
     }
 }

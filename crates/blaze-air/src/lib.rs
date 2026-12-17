@@ -26,7 +26,9 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith};
 use blaze_zir::{ItemMetadata, blaze_flags, repr_flags};
 
+pub mod checked_arith;
 pub mod comptime_type;
+pub mod consteval_host;
 mod record;
 
 use self::record::{LirMetaRecord, STAGE_B_SCHEMA, open_stage_b_record};
@@ -4017,9 +4019,10 @@ mod tests {
     fn lowering_order_checks_duplicates_beyond_first_bitmap_window() {
         let alloc = heap().alloc();
         with alloc = alloc {
-            let len = 8194;
+            let count = 8194u16;
+            let len = usize::from(count);
             let mut order = LinearGuard::new(Vec::with_capacity(len), |v: Vec<u32>| v.drop_with(alloc));
-            order.extend_from_iter((0..u32::try_from(len).unwrap()).rev());
+            order.extend_from_iter((0..u32::from(count)).rev());
             for scratch in [None, Some(alloc)] {
                 assert_eq!(verify_order(&order, len, scratch), Ok(()));
             }
@@ -4033,7 +4036,7 @@ mod tests {
     }
 
     #[test]
-    fn lowering_checks_logical_loan_and_terminator_positions() {
+    fn lowering_checks_logical_loan_and_terminator_positions() -> Result<(), BodyError> {
         let alloc = heap().alloc();
         with alloc = alloc {
             let mut types = PortableTys::new();
@@ -4059,12 +4062,12 @@ mod tests {
             builder.statements.push(ret);
             builder.blocks.push(BlockDecl { stmts: Range { start: 0, end: 4 }, kind: BlockKind::Normal });
             let body = LinearGuard::new(builder.finish(), |body: AirBody| body.drop_with(alloc));
-            let mut view = body.verify().unwrap().as_lowering().view();
+            let mut view = body.verify()?.as_lowering().view();
             assert!(view.stmt_order.is_none());
             let physical = [ret, view.statements[1], borrow, view.statements[2]];
             view.statements = &physical;
             view.stmt_order = Some(&[2, 1, 3, 0]);
-            let proof = verify_lowering(view).unwrap();
+            let proof = verify_lowering(view)?;
             assert_eq!(*proof.view().statement_at(0), borrow);
             assert_eq!(*proof.view().statement_at(3), ret);
             assert!(verify_lowering_in(view, alloc).is_ok());
@@ -4104,10 +4107,11 @@ mod tests {
                 );
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn lowering_rejects_invalid_projections_and_partial_field_words() {
+    fn lowering_rejects_invalid_projections_and_partial_field_words() -> Result<(), BodyError> {
         let alloc = heap().alloc();
         with alloc = alloc {
             let mut types = PortableTys::new();
@@ -4134,7 +4138,7 @@ mod tests {
             builder.statements.push(ret);
             builder.blocks.push(BlockDecl { stmts: Range { start: 0, end: 1 }, kind: BlockKind::Normal });
             let body = LinearGuard::new(builder.finish(), |body: AirBody| body.drop_with(alloc));
-            let view = body.verify().unwrap().as_lowering().view();
+            let view = body.verify()?.as_lowering().view();
             for parent in [tuple, record] {
                 assert!(view.columns().projection(parent, Proj::Field(1), array));
                 assert!(!view.columns().projection(parent, Proj::Field(1), byte));
@@ -4163,6 +4167,7 @@ mod tests {
             let invalid = LoweringView { statements: &statements, blocks: &blocks, data: &[0; 3], ..view };
             assert_eq!(verify_lowering(invalid).err(), Some(bad_row(BodyColumn::Statements, 0)));
         }
+        Ok(())
     }
 
     #[test]
@@ -4240,7 +4245,7 @@ mod tests {
     }
 
     #[test]
-    fn checked_stage_a_record_borrows_tables_and_preserves_statements() {
+    fn checked_stage_a_record_borrows_tables_and_preserves_statements() -> Result<(), AirBodyRecordError> {
         let alloc = heap().alloc();
         with alloc = alloc {
             let mut types = PortableTys::new();
@@ -4259,9 +4264,9 @@ mod tests {
             builder.statements.push(ret);
             builder.blocks.push(BlockDecl { stmts: Range { start: 0, end: 1 }, kind: BlockKind::Normal });
             let body = LinearGuard::new(builder.finish(), |body: AirBody| body.drop_with(alloc));
-            let proof = body.verify().unwrap();
+            let proof = body.verify().map_err(AirBodyRecordError::StageA)?;
             let mut bytes = encode_air_record(&proof, blaze_format::Own(alloc));
-            let AirRecordView::StageA(opened) = open_air_record(&bytes).unwrap() else {
+            let AirRecordView::StageA(opened) = open_air_record(&bytes)? else {
                 panic!("expected Stage A");
             };
             assert_eq!(opened.statements().next(), Some(ret));
@@ -4272,7 +4277,8 @@ mod tests {
             assert_eq!(opened.tys().const_bits(bits), Some(u128::MAX - 7));
             let direct = proof.as_lowering();
             direct.with_tys(alloc, |tys| assert!(core::ptr::eq(tys, proof.tys())));
-            let from_wire = verify_lowering(LoweringView { tys: opened.tys(), ..direct.view() }).unwrap();
+            let from_wire = verify_lowering(LoweringView { tys: opened.tys(), ..direct.view() })
+                .map_err(AirBodyRecordError::StageA)?;
             from_wire.with_tys(alloc, |tys| {
                 assert_eq!(tys.get(wide), opened.tys().get(wide));
                 assert_eq!(tys.const_bits(bits), Some(u128::MAX - 7));
@@ -4282,7 +4288,8 @@ mod tests {
             assert!(type_address.checked_sub(start).is_some_and(|at| at < bytes.len()));
 
             let nested = [LocalItemEntry {
-                item: 0, body_start: 0, body_end: u32::try_from(bytes.len()).unwrap(),
+                item: 0, body_start: 0,
+                body_end: u32::try_from(bytes.len()).map_err(|_| AirBodyRecordError::Header)?,
             }];
             assert_eq!(verify_local_items(&bytes, &nested), Ok(()));
             let short = [LocalItemEntry { item: 0, body_start: 0, body_end: 1 }];
@@ -4295,7 +4302,8 @@ mod tests {
                 verify_local_items(&bytes, &short),
                 Err(BodyError::LocalFormat { index: 0, at: None, what }),
             );
-            let root = usize::try_from(blaze_format::header(&bytes).unwrap().root).unwrap();
+            let header = blaze_format::header(&bytes).map_err(AirBodyRecordError::Format)?;
+            let root = usize::try_from(header.root).map_err(|_| AirBodyRecordError::Header)?;
             bytes[root] ^= 1;
             assert_eq!(verify_local_items(&bytes, &nested), Err(bad_row(BodyColumn::LocalItems, 0)));
             bytes[root] ^= 1;
@@ -4304,5 +4312,6 @@ mod tests {
             bytes[root + offset_of!(AirBodyRecord, lists)] = 1;
             assert!(matches!(open_air_record(&bytes), Err(AirBodyRecordError::Header)));
         }
+        Ok(())
     }
 }

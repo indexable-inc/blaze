@@ -166,6 +166,25 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         self.captures_nothing(c)
     }
 
+    // TyView omits the effects and binder arity. Check the complete headers
+    // directionally, then unify just the inputs and output under one binder.
+    fn coerce_fn_signature(
+        &mut self, source: Ty, target: Ty, list: TyList, header: FnPtrHeader,
+    ) -> Result<bool, Stop> {
+        let source = self.ty.shallow_resolve(source);
+        let target = self.ty.shallow_resolve(target);
+        let (Some(src), Some(dst)) = (self.ty.fn_ptr_header(source), self.ty.fn_ptr_header(target)) else {
+            return Ok(false);
+        };
+        if blaze_ty::effect_ty::fn_ptr_coerces(src, dst).is_err() {
+            return Ok(false);
+        }
+        let widened = if src == dst { source } else {
+            self.ty.rebuild_view(target, TyView::FnPtr(list, header))?
+        };
+        self.unify(widened, target)
+    }
+
     fn coerce_without_unsizing(&mut self, a: Ty, b: Ty, two_phase: bool, cause: Cause) -> Result<Option<()>, Stop> {
         self.deferred.value_mut().adj_scratch.clear();
         let target = self.view(b);
@@ -203,17 +222,13 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
                 crate::rules::reify::Reify::NoSig => return Ok(None),
                 crate::rules::reify::Reify::Refused => return Ok(Some(())),
             };
+            if !self.coerce_fn_signature(reified, b, list, hb)? {
+                return Ok(None);
+            }
             if ha.safety == Safety::Safe && hb.safety == Safety::Unsafe {
-                let unsafe_ = self.mk(TyView::FnPtr(list, FnPtrHeader { safety: Safety::Unsafe, ..ha }))?;
-                if !self.unify(unsafe_, b)? {
-                    return Ok(None);
-                }
                 self.push_adjustment(AdjustKind::ReifyFnPointer, reified)?;
                 self.push_adjustment(AdjustKind::UnsafeFnPointer, b)?;
                 return Ok(Some(()));
-            }
-            if !self.unify(reified, b)? {
-                return Ok(None);
             }
             self.push_adjustment(AdjustKind::ReifyFnPointer, b)?;
             return Ok(Some(()));
@@ -226,23 +241,25 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
             if !self.can_reify_closure(c)? {
                 return Ok(None);
             }
-            let ptr = self.mk(TyView::FnPtr(l, FnPtrHeader { safety: hb.safety, ..FnPtrHeader::RUST }))?;
-            if !self.unify(ptr, b)? {
+            // A local closure starts with the empty lower bound. The committed
+            // adjustment is checked again after its body effects propagate.
+            let sig = self.ty.shallow_resolve(sig);
+            let ptr = if self.ty.declared_fn_effects(sig).is_some() { sig } else {
+                self.ty.with_fn_effects(sig, blaze_ty::effect_ty::EffectSet::PURE)?
+            };
+            if !self.coerce_fn_signature(ptr, b, l, hb)? {
                 return Ok(None);
             }
             self.push_adjustment(AdjustKind::ClosureFnPointer, b)?;
             return Ok(Some(()));
         }
-        // `coerce_from_safe_fn`: a safe fn pointer to the `unsafe` one of the same ABI.
         if let (TyView::FnPtr(l, ha), TyView::FnPtr(_, hb)) = pair {
-            if ha.safety != Safety::Safe || hb.safety != Safety::Unsafe {
-                return self.unify_some(a, b);
-            }
-            let unsafe_ = self.mk(TyView::FnPtr(l, FnPtrHeader { safety: Safety::Unsafe, ..ha }))?;
-            if !self.unify(unsafe_, b)? {
+            if !self.coerce_fn_signature(a, b, l, hb)? {
                 return Ok(None);
             }
-            self.push_adjustment(AdjustKind::UnsafeFnPointer, b)?;
+            if ha.safety != hb.safety {
+                self.push_adjustment(AdjustKind::UnsafeFnPointer, b)?;
+            }
             return Ok(Some(()));
         }
         // Width-subtyping projection of closed structural records: `{ a, b } -> { a }`.
@@ -985,7 +1002,7 @@ fn unsizing_only_skips_definitely_ineligible_heads() {
 
 #[cfg(test)]
 #[test]
-fn dyn_walks_bound_wide_lists_before_enqueue_and_reject_partial_inference() {
+fn dyn_walks_bound_wide_lists_before_enqueue_and_reject_partial_inference() -> Result<(), Stop> {
     use crate::fixture::{Bb, Fx};
     use crate::machine::Plant;
     use crate::ty::Obligation;
@@ -1002,44 +1019,45 @@ fn dyn_walks_bound_wide_lists_before_enqueue_and_reject_partial_inference() {
     let root = body.bool();
     let mut cx = crate::InferCtx::new_in(alloc);
     let reads = Reads::new_in(&world, alloc);
-    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
+    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc)?;
     let bytes = [m.common.u8_; MAX_DYN_WALK + 1];
     let mut distinct = bytes;
     for (i, ty) in (0u32..).zip(distinct.iter_mut()) {
-        *ty = m.mk(TyView::Param(i)).unwrap();
+        *ty = m.mk(TyView::Param(i))?;
     }
-    let lhs = m.mk_list(&bytes).unwrap();
-    let rhs = m.mk_list(&distinct).unwrap();
-    let a = m.mk(TyView::Adt(ItemKey(43), lhs)).unwrap();
-    let b = m.mk(TyView::Adt(ItemKey(43), rhs)).unwrap();
+    let lhs = m.mk_list(&bytes)?;
+    let rhs = m.mk_list(&distinct)?;
+    let a = m.mk(TyView::Adt(ItemKey(43), lhs))?;
+    let b = m.mk(TyView::Adt(ItemKey(43), rhs))?;
     assert!(matches!(m.ty_reaches_dyn(a), Ok(false)));
     assert!(matches!(m.ty_reaches_dyn(b), Ok(true)));
     assert!(matches!(m.has_unresolved_to_dyn(a, b), Ok(true)));
     assert!(matches!(m.unsize_pair(a, b), Err(Stop::Error(CheckError::Limit(Limit::Steps)))));
     with alloc = alloc { m.deferred.value_mut().dyn_unsizes.push((a, b)); }
-    assert!(!m.resolve_dyn_metadata_unsized().unwrap());
+    assert!(!m.resolve_dyn_metadata_unsized()?);
 
-    let var = m.fresh().unwrap();
-    let auto = m.mk(TyView::ExAuto(ItemKey(44))).unwrap();
-    let rows = m.mk_list(&[auto]).unwrap();
-    let object = m.mk(TyView::Dynamic(rows)).unwrap();
-    let inner = m.mk_list(&[object]).unwrap();
-    let term = m.mk(TyView::Adt(metadata, inner)).unwrap();
-    let args = m.mk_list(&[var]).unwrap();
+    let var = m.fresh()?;
+    let auto = m.mk(TyView::ExAuto(ItemKey(44)))?;
+    let rows = m.mk_list(&[auto])?;
+    let object = m.mk(TyView::Dynamic(rows))?;
+    let inner = m.mk_list(&[object])?;
+    let term = m.mk(TyView::Adt(metadata, inner))?;
+    let args = m.mk_list(&[var])?;
     let goal = Goal::Projection { trait_: pointee, name: Name::of("Metadata"), args, term };
-    m.ty.register(Obligation { goal, cause: Cause::Body }).unwrap();
+    m.ty.register(Obligation { goal, cause: Cause::Body })?;
     with alloc = alloc { m.deferred.value_mut().dyn_unsizes.push((var, object)); }
     assert!(matches!(m.resolve_dyn_metadata_unsized(), Err(Stop::Error(CheckError::Limit(Limit::Steps)))));
     assert!(m.is_ty_var(var));
     m.deferred.value_mut().dyn_unsizes.clear();
     with alloc = alloc { m.deferred.value_mut().dyn_unsizes.push((var, object)); }
-    assert!(m.resolve_dyn_metadata_unsized().unwrap());
+    assert!(m.resolve_dyn_metadata_unsized()?);
     assert_eq!(m.ty.shallow_resolve(var), object);
+    Ok(())
 }
 
 #[cfg(test)]
 #[test]
-fn nominal_union_widening_still_checks_type_arguments_and_repeated_heads() {
+fn nominal_union_widening_still_checks_type_arguments_and_repeated_heads() -> Result<(), Stop> {
     use crate::fixture::{Bb, Fx};
     use crate::machine::Plant;
     use crate::world::Reads;
@@ -1050,19 +1068,20 @@ fn nominal_union_widening_still_checks_type_arguments_and_repeated_heads() {
     let root = body.bool();
     let mut cx = crate::InferCtx::new_in(alloc);
     let reads = Reads::new_in(&world, alloc);
-    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc).unwrap();
+    let mut m = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, Plant::None, alloc)?;
     let (byte, boolean) = (m.common.u8_, m.common.bool_);
-    let bytes = m.mk_list(&[byte]).unwrap();
-    let bools = m.mk_list(&[boolean]).unwrap();
-    let x = m.mk(TyView::Adt(ItemKey(1), bytes)).unwrap();
-    let other = m.mk(TyView::Adt(ItemKey(1), bools)).unwrap();
-    let y = m.mk(TyView::Adt(ItemKey(2), bytes)).unwrap();
-    let z = m.mk(TyView::Adt(ItemKey(3), bytes)).unwrap();
-    let src = m.mk_list(&[x, y]).unwrap();
-    let from = m.mk(TyView::Union(src)).unwrap();
+    let bytes = m.mk_list(&[byte])?;
+    let bools = m.mk_list(&[boolean])?;
+    let x = m.mk(TyView::Adt(ItemKey(1), bytes))?;
+    let other = m.mk(TyView::Adt(ItemKey(1), bools))?;
+    let y = m.mk(TyView::Adt(ItemKey(2), bytes))?;
+    let z = m.mk(TyView::Adt(ItemKey(3), bytes))?;
+    let src = m.mk_list(&[x, y])?;
+    let from = m.mk(TyView::Union(src))?;
     for (members, expected) in [([y, z, x], true), ([y, z, other], false), ([y, other, x], true)] {
-        let list = m.mk_list(&members).unwrap();
-        let to = m.mk(TyView::Union(list)).unwrap();
-        assert_eq!(m.coerce(None, from, to, false).unwrap(), expected);
+        let list = m.mk_list(&members)?;
+        let to = m.mk(TyView::Union(list))?;
+        assert_eq!(m.coerce(None, from, to, false)?, expected);
     }
+    Ok(())
 }

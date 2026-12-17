@@ -2421,6 +2421,19 @@ fn why_cand(c: blaze_solve::witness::Choice) -> crate::diag::WhyCand {
 impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
     type Snapshot = InferSnapshot;
 
+    fn fn_ptr_header(&self, ptr: Ty) -> Option<blaze_ty::FnHeader> {
+        let ty = self.node(ptr.0).as_ty()?;
+        let TyKind::FnPtr(_, header) = self.terms.cx.tys.ty_kind(ty) else { return None };
+        Some(header)
+    }
+
+    fn with_fn_effects(&mut self, ptr: Ty, effects: blaze_ty::effect_ty::EffectSet) -> Result<Ty, CheckError> {
+        let malformed = CheckError::Malformed(crate::error::Malformed::Sort { node: ptr.0 });
+        let ty = self.node(ptr.0).as_ty().ok_or(malformed)?;
+        let TyKind::FnPtr(io, header) = self.terms.cx.tys.ty_kind(ty) else { return Err(malformed) };
+        Ok(Ty(self.terms.cx.tys.fn_ptr(io, header.with_effects(effects)).node().bits()))
+    }
+
     fn same_region_header(&self, a: Ty, b: Ty) -> bool {
         let header = |t: Ty| {
             let ty = self.node(t.0).as_ty()?;
@@ -3483,6 +3496,11 @@ mod tests {
         let ptr = cx.mk(TyView::FnPtr(io, crate::ids::FnPtrHeader::RUST))?;
         let TyKind::FnPtr(sig, h) = cx.terms.cx.tys.ty_kind(cx.bty(ptr)) else { panic!("expected fn") };
         assert_eq!(h.bound_vars(), 1);
+        let effects = blaze_ty::effect_ty::EffectSet::FS;
+        let marked = cx.with_fn_effects(ptr, effects)?;
+        assert_eq!(cx.fn_ptr_header(marked), Some(h.with_effects(effects)));
+        assert_eq!(cx.declared_fn_effects(ptr), None);
+        assert_eq!(cx.declared_fn_effects(marked), Some(effects));
         let wider = terms::b_header(crate::ids::FnPtrHeader::RUST, 2);
         let other = Ty(cx.terms.cx.tys.fn_ptr(sig, wider).node().bits());
         let tupled = cx.rust_call_sig(other)?;

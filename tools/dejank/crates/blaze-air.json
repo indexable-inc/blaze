@@ -6,6 +6,41 @@
   "fixed": [
     {
       "pr": null,
+      "lane": "H516",
+      "severity": "P0",
+      "summary": "Prevent stale comptime cache hits, budget bypasses and unsound arithmetic proofs.",
+      "mechanism": "Seal evaluator records and verify the invocation, transitive body digest, arena result key and nonzero fuel and depth costs. Resolve ConstType through arena.key_of. Bind proofs to the expression, operation, integer kind and target pointer width. Require matching proofs across union members and reject incompatible targets at insertion. Reject invalid widths and unsupported overflow modes.",
+      "files": [
+        "crates/blaze-air/src/consteval_host.rs",
+        "crates/blaze-air/src/checked_arith.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H516",
+      "severity": "P1",
+      "summary": "Preserve comptime error precedence and recognize only supported overflow methods.",
+      "mechanism": "Replay the body when both budgets fall short. Reject scalars in type-only evaluation before checking string lifetimes. Retain direct argument indices and distinct enum payload and discriminant errors. Match explicit overflow methods against an exact whitelist.",
+      "files": [
+        "crates/blaze-air/src/consteval_host.rs",
+        "crates/blaze-air/src/checked_arith.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H516",
+      "severity": "P1",
+      "summary": "Expose comptime evaluation and checked integer arithmetic in AIR without a build dependency.",
+      "mechanism": "Key active calls and cached type results by canonical invocation. Propagate integer intervals with a sealed proof on success and an overflow witness on failure.",
+      "files": [
+        "crates/blaze-air/Cargo.toml",
+        "crates/blaze-air/src/lib.rs",
+        "crates/blaze-air/src/consteval_host.rs",
+        "crates/blaze-air/src/checked_arith.rs"
+      ]
+    },
+    {
+      "pr": null,
       "lane": "H483",
       "severity": "P1",
       "summary": "Expand all ten internal macros without changing the AIR API or record format.",
@@ -74,7 +109,8 @@
     "H420 static audit found no stored-allocator Vec, String or Box in lib.rs, record.rs or comptime_type.rs. AIR columns and nominal tables already use cap containers. No public signatures changed. PortableTys::{push,push_list,push_const} use fallible growth and poison verification on refusal. blaze-build/src/body_lower/types.rs consumes the existing handles and ranges.",
     "H420 external callers block two changes. VerifiedLowering::with_tys still panics on scratch allocation failure because blaze-build/src/lower_lir.rs expects the callback result directly. encode_air_record and its LirMetaRecord::write helper use infallible blaze-format Writer operations. blaze-ladder/src/front2/borrows.rs and blaze-cli/src/engine_body_record.rs expect a buffer. Direct unwrap, expect and unchecked indexing sites are in tests.",
     "H483 The shared record and field macros are invocations. The expansion preserves the existing production allocation failure behavior.",
-    "H483 PR #4314 static audit found no caller or ownership defect. VerifiedLowering::with_tys still borrows owned types or guards all three copied columns for blaze-build. The record writer still returns the buffer expected by blaze-ladder and blaze-cli. Existing allocation failure behavior is unchanged. No build or test ran."
+    "H483 PR #4314 static audit found no caller or ownership defect. VerifiedLowering::with_tys still borrows owned types or guards all three copied columns for blaze-build. The record writer still returns the buffer expected by blaze-ladder and blaze-cli. Existing allocation failure behavior is unchanged. No build or test ran.",
+    "H516 adds two sans-IO modules and leaves existing AIR record layouts and tags unchanged. Fix pass 1 received static review only. No builds or tests ran."
   ],
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [

@@ -172,7 +172,7 @@ enum Pass {
 
 #[cfg(test)]
 #[test]
-fn picking_a_method_only_evaluates_each_matched_candidate_once() {
+fn picking_a_method_only_evaluates_each_matched_candidate_once() -> Result<(), Stop> {
     use crate::fixture::{Bb, Fx};
 
     let alloc = blaze_own::testing::heap().alloc();
@@ -195,16 +195,17 @@ fn picking_a_method_only_evaluates_each_matched_candidate_once() {
     let root = body.bool();
     let mut cx = crate::InferCtx::analysis_in(alloc);
     let reads = crate::world::Reads::new_in(&fx, alloc);
-    let mut machine = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, crate::machine::Plant::None, alloc).unwrap();
+    let mut machine = Machine::new_in(body.view(ItemKey(42), root), reads, &mut cx, crate::machine::Plant::None, alloc)?;
     let recv = machine.common.u8_;
-    let (mut steps, limit) = machine.autoderef(recv, false).unwrap();
-    let pick = machine.probe_method(steps.value_mut(), limit, Name::of("pick"), ScopeId(0)).unwrap();
+    let (mut steps, limit) = machine.autoderef(recv, false)?;
+    let pick = machine.probe_method(steps.value_mut(), limit, Name::of("pick"), ScopeId(0))?;
     assert!(matches!(pick, Ok(pick) if pick.cand.item == good_item && pick.cand.item != bad_item));
     let mut solve = crate::asks::Solve::default();
     machine.ty.add_solver_counts(&mut solve);
     // The failed trait and the applicable trait each get one root evaluation.
     // Either an eager why_no or a second hidden-stall evaluation increases this count.
     assert_eq!(solve.stats.evaluations, 2);
+    Ok(())
 }
 
 /// The probe's answer.
@@ -275,6 +276,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             }
                             Autoref::ByValue | Autoref::Ref(Mutbl::Not) | Autoref::ConstPtr => {}
                         }
+                        let inputs = self.bind_call_site(e, pick.cand.item, args, true, inputs)?;
                         self.expected_inputs(f.expect, inputs, output, arg_ids)?;
                         self.start_args(f, e, arg_ids, inputs, output, 2, true)
                     }
@@ -284,6 +286,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     Err(Miss { code, unmet }) => {
                         if code == DiagCode::NoMethod && unmet.is_none() {
                             if let Some(output) = self.try_soa_virtual_method(e, receiver, recv, name, arg_ids.len())? {
+                                self.reject_arg_labels(e, args)?;
                                 self.check_call_mode(e, blaze_zir::FnMode::Exec);
                                 return self.start_args(f, e, arg_ids, self.common.empty, output, 2, false);
                             }
