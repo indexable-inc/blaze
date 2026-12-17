@@ -586,7 +586,7 @@
       "lane": "H524",
       "severity": "P1",
       "summary": "Close both unmarked-body effect fast paths for blaze-2026.11+, cover language item identity in ladder, and complete the LLM-first host cleanup across src, tests and examples.",
-      "mechanism": "Track 7A closes the early exits in project.rs run_effect_check_inner and effects_driver.rs check_body_effects_with_solver. When edition.forces_explicit_effects() holds, unmarked bodies default to Declared::Exact(EffectSet::PURE). Legacy Rust editions retain their behavior. Three effect regressions cover pure and impure bodies and legacy Rust behavior, with witness chain assertions for the rejected impure body. Track 6 tests in index.rs verify that canonicalized blaze_own produces zero LangTwice diagnostics while distinct blaze_drop_with declarations still conflict. Across crates/blaze-ladder/{src,tests,examples}/**, host code has 0 glob imports, 0 format_in!, 0 .unwrap()/.expect(), 0 numeric as casts, 0 finite-enum _ => arms and 0 #[allow(…)] attributes. Compiler fixtures are preserved.",
+      "mechanism": "Track 7A closes the early exits in project.rs run_effect_check_inner and effects_driver.rs check_body_effects_with_solver. When edition.forces_explicit_effects() holds, unmarked bodies default to Declared::Exact(EffectSet::PURE). Legacy Rust editions retain their behavior. Three effect regressions cover pure and impure bodies and legacy Rust behavior, with witness chain assertions for the rejected impure body. Track 6 tests in index.rs verify that canonicalized blaze_own produces zero LangTwice diagnostics while distinct blaze_drop_with declarations still conflict. Across crates/blaze-ladder/{src,tests,examples}/**, host code has 0 glob imports, 0 format_in!, 0 panicking unwrap or expect calls, 0 numeric as casts, 0 wildcard arms on finite enums and 0 lint allowances. Compiler fixtures are preserved.",
       "files": [
         "crates/blaze-ladder/examples/census.rs",
         "crates/blaze-ladder/examples/front2_rungs.rs",
@@ -1029,6 +1029,38 @@
         "crates/blaze-ladder/tests/support/assertions.rs",
         "crates/blaze-ladder/tests/toolchain_store/mod.rs",
         "crates/blaze-ladder/tests/witness_generics.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H554",
+      "severity": "P1",
+      "summary": "Supply real function and initializer facts to type checking and both constant evaluators.",
+      "mechanism": "Resolve caller and callee editions independently, retry missing purity evidence, and preserve open rows and capabilities across head storage and specialization. Evaluate named scalars on demand and carry const residuals through front2. Cover mixed editions, async declarations and ghost qualifiers.",
+      "files": [
+        "crates/blaze-ladder/Cargo.toml",
+        "crates/blaze-ladder/src/front2/anon.rs",
+        "crates/blaze-ladder/src/front2/body.rs",
+        "crates/blaze-ladder/src/front2/check.rs",
+        "crates/blaze-ladder/src/front2/const_fn_fact.rs",
+        "crates/blaze-ladder/src/front2/const_open.rs",
+        "crates/blaze-ladder/src/front2/consts.rs",
+        "crates/blaze-ladder/src/front2/effects_driver.rs",
+        "crates/blaze-ladder/src/front2/head_record.rs",
+        "crates/blaze-ladder/src/front2/heads.rs",
+        "crates/blaze-ladder/src/front2/inline_for.rs",
+        "crates/blaze-ladder/src/front2/langs.rs",
+        "crates/blaze-ladder/src/front2/program.rs",
+        "crates/blaze-ladder/src/front2/program/lazy/front_end.rs",
+        "crates/blaze-ladder/src/front2/project.rs",
+        "crates/blaze-ladder/src/front2/world_items.rs",
+        "crates/blaze-ladder/src/run.rs",
+        "crates/blaze-ladder/src/seam.rs",
+        "crates/blaze-ladder/tests/edition_2026_11.rs",
+        "crates/blaze-ladder/tests/edition_2026_11/check.rs",
+        "crates/blaze-ladder/tests/edition_2026_11/const_purity_async_proof.rs",
+        "crates/blaze-ladder/tests/front2_consts_macros/front2_const_fn_fact.rs",
+        "crates/blaze-ladder/tests/front_equal/asked.rs"
       ]
     }
   ],

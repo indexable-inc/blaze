@@ -8,10 +8,10 @@
 //! A called fn is what its signature and the names library say ([`FnKind`]): a tuple ctor from
 //! the store's ctor rows; a fn `#[lang]` names as one of core's panic entries is `Panic`; a fn
 //! marked `#[rustc_intrinsic]` is `Intrinsic(Which::named(name))` (an unknown name is
-//! [`ConstFail::UnknownIntrinsic`] naming it); a `const fn` is interpreted from its checked
-//! body; any other fn is `NotConst`. A trait's fn is not selected here: [`ConstWorld::resolve`]
-//! answers `None` for it and the evaluation refuses, naming it. A trait's associated CONSTANT
-//! at ground arguments is selected by the checker's solver (const_select.rs, through
+//! [`ConstFail::UnknownIntrinsic`] naming it). For ordinary functions the caller's edition
+//! selects explicit const qualification or the callee's effect and capability bounds.
+//! [`ConstWorld::resolve`] selects trait functions and associated constants at ground
+//! arguments through the checker's solver (const_select.rs, through
 //! `blaze_typeck::resolve_instance`: the impl's definition at the impl's arguments, or the
 //! trait's default); what that selection needs made is made and the step evaluated again.
 //! An ADT's layout (`size_of::<S>()`) reads the store's row of the ADT ([`LayoutFacts::adt`]);
@@ -30,6 +30,8 @@ use blaze_consteval::{
     ValidRange,
 };
 use blaze_consteval::{Answer, Codes, Limits, Need, RecordKey, value_of};
+use blaze_driver::diag_witness::Witness;
+use blaze_driver::world_hooks::ConstCallDecision;
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_id::ItemKey as LibKey;
 use blaze_ids::{ContentId, Hasher};
@@ -262,6 +264,8 @@ pub enum ConstFail {
     MissingRecord { item: ItemKey, key: RecordKey },
     /// A fn marked `#[rustc_intrinsic]` whose name blaze's intrinsics table does not hold.
     UnknownIntrinsic { item: ItemKey, name: Box<str> },
+    /// Failed `?` in a constant, retaining the payload and item-relative span.
+    Try(blaze_air::const_eval_seam::ConstTryFailure),
     /// The evaluator refused (a cycle of constants included): its error names the constant.
     Eval(Box<str>),
     /// The needs did not settle in [`MOST_STEPS`]; `last` is the need being met then.
@@ -321,6 +325,8 @@ pub enum ConstFail {
     /// `const` (the Reference, "Constant evaluation": a call in a constant context is of a
     /// const fn or a tuple constructor).
     NotConstFn { callee: ItemKey, shown: Box<str> },
+    /// A caller-specific refusal, including explicit const fns with host authority.
+    Purity { callee: ItemKey, shown: Box<str>, decision: ConstCallDecision },
     /// A call of `callee` (`shown`: its path) carrying `#[rustc_const_unstable(feature = ..)]`
     /// without the caller enabling that feature.
     UnstableConstFn { callee: ItemKey, shown: Box<str>, feature: Box<str> },
@@ -354,12 +360,12 @@ impl ConstFail {
             Self::Check { error, .. } => check_infra_head_error(error),
             Self::Spelling { why, .. } => why_infra_head_error(why),
             Self::QPathKey { clash, .. } if matches!(&clash.cause, super::keys::KeyFailure::Rows(_)) => Some(super::heads::HeadError::key(clash.clone())),
-            Self::Diag { .. } | Self::Literal { .. } | Self::MissingRecord { .. } | Self::UnknownIntrinsic { .. } | Self::Eval(..)
+            Self::Diag { .. } | Self::Literal { .. } | Self::MissingRecord { .. } | Self::UnknownIntrinsic { .. } | Self::Eval(..) | Self::Try(..)
             | Self::Steps { .. } | Self::Nested { .. } | Self::NotUsize { .. } | Self::TooManyLengths { .. } | Self::AdtRow { .. }
             | Self::TraitConstNoSelf { .. } | Self::NoImplConst { .. } | Self::NoTraitConst { .. } | Self::QPathType { .. }
             | Self::QPathCycle { .. } | Self::QPathDepth { .. } | Self::QPathKey { .. } | Self::NotConstBlock { .. }
             | Self::NotPromoted { .. } | Self::Projection { .. } | Self::SelectConst { .. } | Self::NotConstFn { .. }
-            | Self::UnstableConstFn { .. } | Self::FnFact { .. } | Self::Cycle { .. } => None,
+            | Self::Purity { .. } | Self::UnstableConstFn { .. } | Self::FnFact { .. } | Self::Cycle { .. } => None,
         }
     }
 
@@ -407,6 +413,16 @@ impl core::fmt::Display for ConstFail {
             ConstFail::MissingRecord { item, key } => write!(f, "constant {item:?} settled with missing value record {key:?}"),
             ConstFail::UnknownIntrinsic { item, name } => write!(f, "fn {item:?} is the intrinsic `{name}`, which blaze's intrinsics table does not hold"),
             ConstFail::Eval(e) => write!(f, "{e}"),
+            ConstFail::Try(failure) => write!(f, "{}", Witness::TryFailure(failure)),
+            ConstFail::Purity { shown, decision, .. } => {
+                write!(f, "a call of {shown}: ")?;
+                match decision {
+                    ConstCallDecision::Evaluated(verdict) => write!(f, "{}", Witness::Purity(*verdict)),
+                    ConstCallDecision::Malformed(error) => write!(f, "malformed effect row ({error:?})"),
+                    ConstCallDecision::UnsafeUnmarked => f.write_str("an unsafe function cannot be inferred const"),
+                    ConstCallDecision::OpenRow => f.write_str("an open effect row cannot certify const evaluation"),
+                }
+            }
             ConstFail::Steps { item, last } => write!(f, "constant {item:?}: its needs did not settle in {MOST_STEPS} steps; the last: {last:?}"),
             ConstFail::Nested { item, shown } => write!(f, "constant {item:?} ({shown}): an array length needs it while another constant is evaluated"),
             ConstFail::NotUsize { item } => write!(f, "constant {item:?}: an array length's value is not a `usize` of 64 bits"),
@@ -869,13 +885,20 @@ pub(super) fn verification_byte(gate: Option<parser::VerificationEnabled>) -> u8
     }
 }
 
-/// An item's symbol identity from its key, text and parse gate, which
+/// An item's symbol identity from its key, text, edition and parse gate, which
 /// the evaluator's fn pointers (their instance keys, in a static's record) and the run's
 /// instance keys (`FrontEnd::code_of`) both take, so a static's fn word names the slot the run
 /// built (rule 30). The reflection intrinsic has its own transitive identity.
 pub(crate) fn item_code_id<'n, S: NamesSource<'n>>(names: S, item: ItemKey, text: Option<&str>) -> ContentId {
-    let mut h = Hasher::new("blaze-ladder front2 constant item 2");
-    h.update(&[verification_byte(item_verification(names, item))]);
+    item_code_in_unit(names, item, text, super::program::lazy::key_crate(names, item))
+}
+
+fn item_code_in_unit<'n, S: NamesSource<'n>>(names: S, item: ItemKey, text: Option<&str>, unit: Option<usize>) -> ContentId {
+    let mut h = Hasher::new("blaze-ladder front2 constant item 3");
+    h.update(&[
+        verification_byte(unit.map(|id| names.verification_enabled(id))),
+        blaze_driver::edition::blaze_byte(unit.and_then(|id| names.blaze_edition(id))),
+    ]);
     h.update(&item.0.to_le_bytes());
     if let Some(t) = text {
         h.id(&hash_text(t));
@@ -906,6 +929,16 @@ pub(super) fn written_name<'n, S: NamesSource<'n>>(names: S, lib: LibKey) -> Opt
 use super::heads::is_trait_container;
 
 impl<'n, S: NamesSource<'n>> ConstsWorld<'_, '_, 'n, S> {
+    /// Inline constants and promoted expressions have their own code keys
+    /// but inherit the defining function's module.
+    fn caller_owner(&self, caller: ItemKey) -> ItemKey {
+        self.tables.and_then(|t| t.body_roots.get(&caller)).map_or(caller, |e| e.owner)
+    }
+
+    fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Option<ConstCallDecision> {
+        super::const_fn_fact::call_decision(self.names, self.store, self.caller_owner(caller), callee)
+    }
+
     /// Recover the defining crate and the full definition, including when a cached head
     /// holds only a signature. A closure's owner can itself be a constant.
     fn code_root(&self, item: ItemKey) -> Option<(LibKey, &'n str)> {
@@ -1187,11 +1220,16 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
         super::const_fn_fact::fn_fact(self.names, self.keys, self.index, self.store, item)
     }
 
+    fn is_pure_consteval(&self, caller: ItemKey, callee: ItemKey) -> bool {
+        self.const_eval_call_decision(caller, callee).is_some_and(|d| d.is_pure_consteval())
+    }
+
+    fn const_purity_denied(&self, caller: ItemKey, callee: ItemKey) -> bool {
+        self.const_eval_call_decision(caller, callee).is_none_or(|d| d.const_purity_denied())
+    }
+
     fn const_unstable_denied(&self, caller: ItemKey, callee: ItemKey) -> Option<blaze_typeck::Name> {
-        let owner = self
-            .tables
-            .and_then(|t| t.body_roots.get(&caller))
-            .map_or(caller, |e| e.owner);
+        let owner = self.caller_owner(caller);
         let owner_head = self.store.fns.get(&owner)?;
         let callee_head = self.store.fns.get(&callee)?;
         super::const_fn_fact::const_unstable_denied(self.names, self.store, owner, owner_head.module, callee_head)
@@ -1246,7 +1284,12 @@ impl<'n, S: NamesSource<'n>> ConstWorld for ConstsWorld<'_, '_, 'n, S> {
                 None => self.member_text_from_names(item),
             },
         };
-        item_code_id(self.names, item, text)
+        // Synthetic keys hash the expression and carry no crate prefix. Keep
+        // the expression identity but take both gates from the body owner.
+        let owner = self.caller_owner(item);
+        let unit = super::program::lazy::key_crate(self.names, owner)
+            .or_else(|| super::program::lazy::key_crate(self.names, item));
+        item_code_in_unit(self.names, item, text, unit)
     }
 
     fn code_signature(&self, item: ItemKey) -> Option<tc::FnSig<'_>> {
@@ -1963,12 +2006,16 @@ impl<'n> Consts<'n> {
                 settle.evaluate(&world, layout, &mut codes, &mut ground, Limits::DEFAULT)
             };
             let selected = world.selected.take();
-            // A call refused by its callee's kind: the refusal carries what `fn_kind` said
-            // (`None`: a head read without `const`; `Some(fact)`: a fact front2 does not hold).
+            // The evaluator represents a revoked const qualifier and a legacy
+            // missing qualifier alike. Recover the policy at the actual call site.
             let called = match &answer {
                 Err(e) => match e.refusal {
-                    Refusal::NotConstFn { item: callee } => Some((callee, None)),
-                    Refusal::FnFact { item: callee, fact } => Some((callee, Some(fact))),
+                    Refusal::NotConstFn { item: callee } => {
+                        let caller = world.caller_owner(e.at.map_or(e.constant, |at| at.body));
+                        let decision = super::const_fn_fact::call_decision(world.names, world.store, caller, callee);
+                        Some((callee, Err((caller, decision))))
+                    }
+                    Refusal::FnFact { item: callee, fact } => Some((callee, Ok(fact))),
                     Refusal::Overflow { .. } | Refusal::DivByZero | Refusal::RemByZero | Refusal::ShiftTooFar { .. } | Refusal::IndexOutOfBounds { .. }
                     | Refusal::Uninit { .. } | Refusal::OutOfBounds { .. } | Refusal::Misaligned { .. } | Refusal::Dangling
                     | Refusal::PointerAsInt | Refusal::IntAsPointer | Refusal::PartialPointer { .. } | Refusal::PointerCompare
@@ -2000,6 +2047,10 @@ impl<'n> Consts<'n> {
                     }
                 }),
                 Err(e) => {
+                    if let Some(failure) = e.as_const_try_failure() {
+                        out = Err(ConstFail::Try(failure));
+                        break;
+                    }
                     // The layout met an ADT whose row the store has not made (`size_of::<S>()`:
                     // blaze-consteval's layout.rs turns the layout's `NoAdt` into this typed
                     // refusal): the row is made now and the same need is evaluated again
@@ -2053,8 +2104,25 @@ impl<'n> Consts<'n> {
                     }
                     let text = format!("{e}").into_boxed_str();
                     match (called, unknown, no_adt, no_opaque_owner, no_impl) {
-                        (Some((callee, None)), _, _, _, _) => Err(ConstFail::NotConstFn { callee, shown: super::const_fn_fact::shown(r, callee) }),
-                        (Some((callee, Some(fact))), _, _, _, _) => match super::const_fn_fact::answer(r, &mut made, callee, fact) {
+                        (Some((callee, Err((caller, None)))), _, _, _, _) => {
+                            // The machine caches NotConstFn as final. A missing
+                            // row must not leave that instruction in this unit.
+                            codes = Codes::new_in(alloc);
+                            let missing = match r.store.fns.get(&caller) {
+                                Some(head) if super::const_fn_fact::unit_config(r.names, head.module).is_some() => callee,
+                                Some(_) | None => caller,
+                            };
+                            Err(super::const_fn_fact::missing_metadata(r, missing))
+                        }
+                        (Some((callee, Err((_, Some(decision))))), _, _, _, _) => {
+                            let shown = super::const_fn_fact::shown(r, callee);
+                            if decision.const_purity_denied() {
+                                Err(ConstFail::Purity { callee, shown, decision })
+                            } else {
+                                Err(ConstFail::NotConstFn { callee, shown })
+                            }
+                        }
+                        (Some((callee, Ok(fact))), _, _, _, _) => match super::const_fn_fact::answer(r, &mut made, callee, fact) {
                             // The fact was made: the code holding the refusal is pending
                             // (blaze-consteval machine/late.rs `Wait::FnFact`), so the
                             // evaluator compiles it again; the same need is evaluated again.

@@ -3807,6 +3807,7 @@ fn check_for_fields_generic_bodies<'n, S: NamesSource<'n>>(
                 allow_const_fn_unstable: OwnedVec::with_capacity_in(orig_head.allow_const_fn_unstable.len(), head_alloc),
                 cost: orig_head.cost,
                 effects: orig_head.effects,
+                open_effect_base: orig_head.open_effect_base,
                 linear_type_params: orig_head.linear_type_params,
                 consumes_params: orig_head.consumes_params,
                 param_views: OwnedVec::new_in(alloc),
@@ -4421,7 +4422,8 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
         return Ok(lib);
     }
     let (lib, text, text_prefix, container, self_param, header, c_variadic, qualifiers, cost,
-        effects, module, raw_inputs, input_names, fn_ptr_effects, raw_output, raw_self) = {
+        effects, open_effect_base, module, raw_inputs, input_names, using_params, explicit_empty_using,
+        fn_ptr_effects, raw_output, raw_self) = {
         let Some(orig) = r.store.fns.get(&orig_key) else {
             return Err(CheckFail::InlineFor {
                 owner: orig_key,
@@ -4443,9 +4445,12 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
             orig.qualifiers,
             orig.cost,
             orig.effects,
+            orig.open_effect_base,
             orig.module,
             raw_inputs,
             OwnedVec::from_slice_in(&orig.input_names, alloc),
+            OwnedVec::from_slice_in(&orig.using_params, alloc),
+            orig.explicit_empty_using,
             OwnedVec::from_slice_in(&orig.fn_ptr_effects, alloc),
             orig.output,
             orig.self_,
@@ -4468,6 +4473,7 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
         allow_const_fn_unstable: OwnedVec::new_in(alloc),
         cost,
         effects,
+        open_effect_base,
         linear_type_params: 0,
         consumes_params: 0,
         param_views: OwnedVec::new_in(alloc),
@@ -4477,8 +4483,8 @@ fn install_spec_head<'n, S: NamesSource<'n>>(
         inputs: OwnedVec::with_capacity_in(raw_inputs.len(), alloc),
         input_names,
         output: raw_output,
-        using_params: OwnedVec::new_in(alloc),
-        explicit_empty_using: false,
+        using_params,
+        explicit_empty_using,
         return_regions: OwnedVec::new_in(alloc),
         param_regions: OwnedVec::new_in(alloc),
         has_body: true,

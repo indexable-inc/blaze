@@ -769,6 +769,13 @@ enum RoundStep {
     CheckErr(tc::CheckError),
 }
 
+fn configure_body<'n, S: NamesSource<'n>>(
+    r: &Records<'_, 'n, S>, scope: &BodyScope<'_>, view: &mut BodyView<'_>,
+) {
+    let edition = r.names.crate_of(scope.module).and_then(|krate| r.names.blaze_edition(krate));
+    blaze_driver::edition::UnitDriverConfig::new(edition).configure(view);
+}
+
 fn run_one_round<'r, 'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'_>,
@@ -795,7 +802,7 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
     }
     .map_err(|error| CheckFail::Check { owner, error })?;
     let mut view: BodyView<'_> = body.typeck.view(tys);
-    view.blaze_edition = r.names.crate_of(scope.module).and_then(|krate| r.names.blaze_edition(krate));
+    configure_body(r, scope, &mut view);
     if let Some(p) = patched {
         view.type_lists = &p.type_lists;
     }
@@ -1023,6 +1030,7 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
                 }
                 .map_err(|error| CheckFail::Check { owner, error })?;
                 let mut view: BodyView<'_> = body.typeck.view(tys);
+                configure_body(r, scope, &mut view);
                 if let Some(p) = &patched {
                     view.type_lists = &p.type_lists;
                 }
@@ -1095,7 +1103,7 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
                 }
                 false
             }
-            Fill::Store(_) | Fill::Impls(..) | Fill::Inherent(..) | Fill::ConstHolds(..)
+            Fill::Store(_) | Fill::Impls(..) | Fill::Inherent(..) | Fill::ConstHolds(..) | Fill::ConstValue(_)
             | Fill::DefineOpaque(_) | Fill::OwnerBody(_) => true,
         });
         if !inferred_targets.is_empty() && !r.store.inferring_output_stack.is_empty() {
@@ -1982,7 +1990,7 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
         buf.as_str().into()
     };
     let label = || spell_name(d.name).map_or_else(String::new, |word| format!(" `{word}`"));
-    let s = match d.because {
+    let local = || match d.because {
         None if d.code == tc::DiagCode::DuplicateArgLabel => format!("duplicate argument label{}", label()),
         None if d.code == tc::DiagCode::UnknownArgLabel => format!("unknown argument label{}", label()),
         None if d.code == tc::DiagCode::MissingArgLabel => format!("missing required argument{}", label()),
@@ -1990,16 +1998,7 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
             let found = ty(d.found).map_or_else(String::new, |t| format!(" `{t}`"));
             format!("adjacent positional arguments have the same type{found}. Name each argument")
         }
-        Some(tc::Because::Reference { says, .. }) if d.code == tc::DiagCode::PositionalAfterNamedArg
-            || d.code == tc::DiagCode::EffectRowViolation => String::from(says),
-        None if d.code == tc::DiagCode::EffectRowViolation => {
-            let word = blaze_effects::EffectSet::WORDS.iter()
-                .find_map(|&(word, _)| (Some(Name::of(word)) == d.name).then_some(word));
-            match word {
-                Some(word) => format!("the caller's effect row does not permit `{word}`"),
-                None => String::from("the call exceeds the caller's declared effect row"),
-            }
-        }
+        Some(tc::Because::Reference { says, .. }) if d.code == tc::DiagCode::PositionalAfterNamedArg => String::from(says),
         None if d.code == tc::DiagCode::UnprovedIntArithOverflow => {
             String::from("integer arithmetic may overflow. Prove the operand bounds or use explicit checked arithmetic")
         }
@@ -2165,9 +2164,6 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
         None if d.code == tc::DiagCode::ContractViolated => {
             "refinement contract (`requires`/`ensures`) or wire-offset bound violated (Octagon DBM)".into()
         }
-        None if d.code == tc::DiagCode::BlazeEditionForget => {
-            "Blaze editions require explicit consumption instead of `mem::forget`".into()
-        }
         None if d.code == tc::DiagCode::InferredVariantNeedsType => match spell_name(d.name) {
             Some(v) => concat(&[
                 "cannot infer enum type for `.",
@@ -2324,7 +2320,7 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
         }
         None => node_about(None, ty(d.found), ty(d.expected), d.name.map(|n| name_about(r, spell, tys, d.found, n)), r.store.work_alloc()),
     };
-    let mut s = s;
+    let mut s = blaze_driver::diag_witness::describe(d).map_or_else(local, |words| format!("{words}"));
     // Rule 19: the finding's kind by its code, so a finding with little else in it (`found
     // `{unknown}``) still says what was refused.
     s.push_str(&format!(" ({} {:?})", d.code.code(), d.code));
@@ -2640,7 +2636,7 @@ fn trait_words<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::PTys<'_>
     let fill = |name: &str| match name {
         "Self" => shown.first().map(|s| s.as_str()),
         "This" => Some(this.as_str()),
-        _ => params.iter().find(|(n, _)| *n == Name::of(name)).and_then(|&(_, i)| shown.get(usize::try_from(i).ok()?)).map(|s| s.as_str()),
+        name => params.iter().find(|(n, _)| *n == Name::of(name)).and_then(|&(_, i)| shown.get(usize::try_from(i).ok()?)).map(|s| s.as_str()),
     };
     let words = match find(text.text).and_then(|found| found.map(Words::of).transpose()) {
         Ok(Some(words)) => words,
@@ -3475,6 +3471,7 @@ fn make_once<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,fill: Fill) -> R
             }
         }
         Fill::InferredOutput(_) => Ok(()),
+        Fill::ConstValue(key) => eval_len(r, key).map_err(|error| MakeFail::Const(key, error)),
         Fill::ConstHolds(cond, digest) => eval_where_const(r, cond, digest),
         Fill::DefineOpaque(opaque) => super::opaque_auto::define_for_reveal(r, opaque).map_err(MakeFail::Hidden),
         Fill::OwnerBody(owner) => super::opaque_auto::define_owner_for_reveal(r, owner).map_err(MakeFail::Hidden),

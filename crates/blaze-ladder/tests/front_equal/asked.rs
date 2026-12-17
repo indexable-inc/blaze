@@ -116,6 +116,12 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         Some(f)
     }
 
+    fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Option<blaze_driver::world_hooks::ConstCallDecision> {
+        let r = self.inner.const_eval_call_decision(caller, callee);
+        self.note(format_args!("const_eval_call_decision {caller:?} {callee:?}"), |o| write!(o, "{r:?}"));
+        r
+    }
+
     fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_> {
         let r = self.inner.fn_sig_meta(key);
         self.note(format_args!("fn_sig_meta {key:?}"), |o| write!(o, "{r:?}"));

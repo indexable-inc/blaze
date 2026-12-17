@@ -2273,19 +2273,24 @@ impl FrontEnd for Front2Program<'_> {
     /// without is `Foreign`.
     fn function(&self, i: usize) -> Option<FnFacts<'_>> {
         let f = self.fns.get(i)?;
+        let head = self.store.fns.get(&f.key);
         Some(FnFacts {
             key: f.key,
             path: &f.path,
             at: f.at,
-            text: self.store.fns.get(&f.key).map_or("", |h| h.text),
+            text: head.map_or("", |h| h.text),
             kind: f.kind,
             abi: f.abi,
             symbol: &f.symbol,
             export: f.export.as_deref(),
             body: f.body.as_ref().map(|b| (&*b.typeck, &f.lits.texts)),
-            const_fn: false,
+            const_fn: head.is_some_and(|h| h.front_function().is_const_fn),
             condition: false,
         })
+    }
+
+    fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Option<blaze_driver::world_hooks::ConstCallDecision> {
+        super::const_fn_fact::call_decision(self.front.names, &self.store, caller, callee)
     }
 
     fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_> {
@@ -3169,10 +3174,10 @@ pub mod prelude {
         pub use crate::ops::Drop;
     }
     pub mod rust_2021 {
-        pub use super::v1::*;
+        pub use super::v1::{Drop, Sized};
     }
     pub mod rust_2024 {
-        pub use super::v1::*;
+        pub use super::v1::{Drop, Sized};
     }
 }
 "#;

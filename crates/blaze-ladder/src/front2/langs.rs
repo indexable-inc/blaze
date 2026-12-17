@@ -166,7 +166,17 @@ fn in_core_kind<'n, S: super::source::NamesSource<'n>>(resolver: crate::resolve:
     let n = path.len() + 1;
     let too_long = "its path in core is longer than three segments";
     texts.get_mut(1..n).ok_or(too_long)?.copy_from_slice(path);
-    let found = resolver.path(module, false, texts.get(..n).ok_or(too_long)?, ns).map_err(|_| "its path in core does not resolve")?;
+    // A no-core unit may provide Sized without the rest of core. A missing
+    // path is a negative answer. Resolution failures still stop the check.
+    let found = match resolver.path(module, false, texts.get(..n).ok_or(too_long)?, ns) {
+        Ok(target) => target,
+        Err(crate::resolve::ResolveError::Path(blaze_scope::names::PathError {
+            why: blaze_scope::names::Why::NotFound, ..
+        })) => return Ok(None),
+        Err(crate::resolve::ResolveError::NoText { .. } | crate::resolve::ResolveError::Path(_)) => {
+            return Err("its path in core does not resolve");
+        }
+    };
     if blaze_own::blaze_int::idx(found.consumed) != n || found.kind != kind {
         return Err(if kind == Kind::Trait { "its path in core names no trait" } else { "its path in core names no function" });
     }

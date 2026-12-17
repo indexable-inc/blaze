@@ -629,7 +629,7 @@ fn why_words(why: &Why, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 fn const_words(fail: &ConstFail, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match fail {
         ConstFail::Body { .. } => write!(f, "a body its value needs could not be lowered"),
-        ConstFail::RequiredBody { .. } => write!(f, "{fail}"),
+        ConstFail::RequiredBody { .. } | ConstFail::Try(_) | ConstFail::Purity { .. } => write!(f, "{fail}"),
         ConstFail::Spelling { why, .. } => why_words(why, f),
         ConstFail::Check { .. } => write!(f, "a body its value needs did not check"),
         ConstFail::Diag { code, .. } => write!(f, "a body its value needs has error {code}"),

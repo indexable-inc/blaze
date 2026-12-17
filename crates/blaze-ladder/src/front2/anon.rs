@@ -424,7 +424,7 @@ pub fn need_key(key: ItemKey) -> LibKey {
 // evaluator files a refusal for that candidate. A lexical body's request is
 // mandatory: eval_len and Consts::first must return its typed error to the
 // requesting body. Both request classes project to the same checker key.
-fn body_need_key(key: ItemKey) -> LibKey {
+pub(super) fn body_need_key(key: ItemKey) -> LibKey {
     request_key(key, "blaze-ladder front2 required body constant 1")
 }
 

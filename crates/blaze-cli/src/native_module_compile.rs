@@ -23,6 +23,7 @@ use blaze_build_script::toolchain::Mode;
 use blaze_code::datum::{DatumView, OWN_DATUM, Place as DatumPlace};
 use blaze_code::record::{Space, Symbol as CodeSymbol, Target};
 use blaze_core::lock::Lock as BlazeLock;
+use blaze_driver::edition::FileEdition;
 use blaze_export::{
     Data, DataPlace, DataWord, Entry, ExportRunner, MaterializeRecordError, MaterializedRecord,
     Panic as ExportPanic, Platform, RecordFunction, RecordsProgramIn, RunnerError, SequentialExportRunner, Tier,
@@ -105,15 +106,6 @@ impl CompileMode {
             Self::ProcMacro => 1,
         }
     }
-}
-
-fn native_edition_bytes(edition: edition::PackageEdition) -> [u8; 2] {
-    let blaze = match edition.blaze {
-        None => 0,
-        Some(edition::BlazeEdition::Blaze2026_11) => 1,
-        Some(edition::BlazeEdition::Blaze2027) => 2,
-    };
-    [crate::units::syntax_of(edition.syntax).byte(), blaze]
 }
 
 type SharedEntryBytes = OwnArc<[u8], SharedAlloc<'static>>;
@@ -3029,7 +3021,7 @@ where
             );
         }
         let Some(text) = self.file(krate, path) else { return Ok(None) };
-        let edition = crate::work::FileEdition { syntax, blaze }.for_path(path.as_str());
+        let edition = FileEdition { syntax, blaze }.for_path(path.as_str());
         self.shared.outlines.native_file_items(krate, index, surface, edition, text, bump).map(Some)
     }
 
@@ -3136,15 +3128,6 @@ impl<'a, 'p> crate::code_pool::WorkerSource for NativeCompileFactory<'a, 'p> {
 
     fn epoch_budget(&self) -> WorkerEpochBudget {
         NATIVE_COMPILE_EPOCH_BUDGET
-    }
-}
-
-fn syntax_edition(e: edition::PackageEdition) -> Edition {
-    match e.syntax {
-        edition::Edition::Edition2015 => Edition::E2015,
-        edition::Edition::Edition2018 => Edition::E2018,
-        edition::Edition::Edition2021 => Edition::E2021,
-        edition::Edition::Edition2024 => Edition::E2024,
     }
 }
 
@@ -4866,7 +4849,7 @@ fn compute_native_unit_keys<'a>(
                         UnitKind::IntegrationTest(_) => 8,
                     };
                     key_buf.push(kind_byte);
-                    key_buf.extend_from_slice(&native_edition_bytes(u.edition));
+                    key_buf.extend_from_slice(&FileEdition::of_package(u.edition).native_bytes());
                     key_buf.push(u8::from(u.build_script.is_some()));
                     key_buf.extend_from_slice(u.root.as_str().as_bytes());
                     key_buf.push(0);
@@ -5262,7 +5245,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
             meta: graph.meta_of(u.package).map(|m| m.vars()),
         };
 
-        let unit_edition = syntax_edition(u.edition);
+        let unit_edition = FileEdition::of_package(u.edition).syntax;
         let input = CrateInput {
             name: bump.alloc_str(u.crate_name.as_str()),
             key: crate_key,
@@ -6056,7 +6039,7 @@ impl<'a> NativeToolchainBodyIds<'a> {
         prod_h.id(producers.get::<blaze_ids::producer::Lowering>().id());
         prod_h.id(producers.get::<CodeBuilder>().id());
         prod_h.id(producers.get::<blaze_ids::producer::Whole>().id());
-        prod_h.part(&native_edition_bytes(builder.edition));
+        prod_h.part(&FileEdition::of_package(builder.edition).native_bytes());
         let producers_digest = prod_h.finish();
 
         let toolchain_read = BodyRead {
@@ -8353,6 +8336,7 @@ fn classify_scope_resolve_error(
 
 #[cfg(test)]
 mod tests {
+    use crate::own_process::TestValue;
     use super::{
         CompileMode, NativeToolchainBodyIds, NativeWaveCache, PublishedSafety,
         WaveCodeStore, encode_bare_instance, is_compiler_emitted_outside_symbol,
@@ -8382,11 +8366,11 @@ mod tests {
         let encode = |helpers: &str| MacroCatalog::encode(&[blaze_scope::task::ProcHarnessEntry {
             kind: ProcKind::Derive, macro_name: "D", helpers, fn_name: "derive_d",
         }], alloc);
-        let exact = encode(&helpers).expect("at the name limit");
+        let exact = encode(&helpers).must("at the name limit");
         assert!(exact.0.as_str().starts_with("0 derive D h,h,"));
         helpers.push('h');
         assert!(matches!(encode(&helpers), Err(SelfCompileError::ProcMacroNamesLimit)));
-        let raw = encode("r#as, other").expect("raw helper");
+        let raw = encode("r#as, other").must("raw helper");
         assert_eq!(raw.0.as_str(), "0 derive D as,other\n");
         for malformed in ["a b", "a\rb", "a\nb", "a(b,c)"] {
             assert!(matches!(encode(malformed), Err(SelfCompileError::Failed(_))));
@@ -8401,7 +8385,7 @@ mod tests {
         let encode = |macro_name: &str| MacroCatalog::encode(&[blaze_scope::task::ProcHarnessEntry {
             kind: ProcKind::FnLike, macro_name, helpers: "", fn_name: "expand",
         }], alloc);
-        let exact = encode(&name).expect("at the byte limit");
+        let exact = encode(&name).must("at the byte limit");
         assert_eq!(exact.0.as_bytes().len(), MAX_PROC_MACRO_MACROS_BYTES);
         name.push('x');
         assert!(matches!(encode(&name), Err(SelfCompileError::ProcMacroBytesLimit)));
@@ -8421,17 +8405,17 @@ mod tests {
         for (id, bytes) in [(&first, b"one"), (&second, b"two")] {
             let digest = ensure_script_record(store.path(), id, || Ok(CompiledNative {
                 bytes: bytes.to_vec(),
-                sidecar: super::ReadSet::default().sidecar_bytes(|_| unreachable!()).expect("empty read set"),
-                macros: super::MacroCatalog::encode(&[], blaze_own::testing::heap().alloc()).expect("empty catalog"),
+                sidecar: super::ReadSet::default().sidecar_bytes(|_| unreachable!()).must("empty read set"),
+                macros: super::MacroCatalog::encode(&[], blaze_own::testing::heap().alloc()).must("empty catalog"),
                 safety: PublishedSafety::NativeFfi,
-            })).expect("publish distinct script");
+            })).must("publish distinct script");
             assert_eq!(digest, sha256_hex(bytes));
         }
         let digest = ensure_script_record(store.path(), &first, || panic!("exact module should still be cached"))
-            .expect("exact hit");
+            .must("exact hit");
         assert_eq!(digest, sha256_hex(b"one"));
         let record = store.path().join("build-script/modules").join(sha256_hex(first.as_bytes()));
-        std::fs::write(record.join("script.bin"), b"two").expect("replace bytes without changing digest");
+        std::fs::write(record.join("script.bin"), b"two").must("replace bytes without changing digest");
         let err = ensure_script_record(store.path(), &first, || panic!("corruption is not a miss"))
             .expect_err("same-length corruption must fail the exact probe");
         assert!(matches!(err, super::SelfCompileError::StoreError(_)) && err.is_hole());
@@ -8480,15 +8464,15 @@ mod tests {
             }
         }
         let mut bytes = OwnVec::new_in(alloc);
-        datum.seal().expect("seal static datum").encode(&mut bytes);
+        datum.seal().must("seal static datum").encode(&mut bytes);
         with alloc = alloc {
             let mut out = Scratch::with_capacity(bytes.len() + 28);
             out.extend_from_slice(&statics::STATIC_ENTRY_MAGIC);
             out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
-            out.extend_from_slice(&u32::try_from(bytes.len()).expect("datum length").to_le_bytes());
+            out.extend_from_slice(&u32::try_from(bytes.len()).must("datum length").to_le_bytes());
             out.extend_from_slice(bytes.as_slice());
             out.extend_from_slice(&[0; 12]); // no declared instances, statics or vtables
-            statics::StaticEntryView::read(out.as_slice()).expect("static entry");
+            statics::StaticEntryView::read(out.as_slice()).must("static entry");
             out
         }
     }
@@ -8501,7 +8485,7 @@ mod tests {
             }
         }
         let mut bytes = OwnVec::new_in(alloc);
-        encode_record(&seal(rec).expect("valid plain record"), &mut bytes);
+        encode_record(&seal(rec).must("valid plain record"), &mut bytes);
         bytes
     }
 
@@ -8521,7 +8505,7 @@ mod tests {
             rec.relocs.push(Reloc { at: 0, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
             rec.relocs.push(Reloc { at: 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
         }
-        let sealed = seal(rec).expect("valid outside call record");
+        let sealed = seal(rec).must("valid outside call record");
         let mut out = OwnVec::new_in(alloc);
         encode_record(&sealed, &mut out);
         out
@@ -8555,29 +8539,29 @@ mod tests {
             out.extend_from_slice(&ENTRY_MAGIC);
             out.extend_from_slice(&ENTRY_FORM.to_le_bytes());
             out.extend_from_slice(&16u32.to_le_bytes()); // insts
-            let rec_len = u32::try_from(record_bytes.len()).expect("record fits u32");
+            let rec_len = u32::try_from(record_bytes.len()).must("record fits u32");
             out.extend_from_slice(&rec_len.to_le_bytes());
             out.extend_from_slice(record_bytes);
             out.extend_from_slice(&0u32.to_le_bytes()); // declared
             out.extend_from_slice(&0u32.to_le_bytes()); // statics
             out.extend_from_slice(&0u32.to_le_bytes()); // thread_locals
             out.extend_from_slice(&0u32.to_le_bytes()); // vtables
-            let reads_count = u32::try_from(read_items.len()).expect("reads fit u32");
+            let reads_count = u32::try_from(read_items.len()).must("reads fit u32");
             out.extend_from_slice(&reads_count.to_le_bytes());
             // EntryView requires strict byte order, including the little-endian instance item.
             let mut ordered = Scratch::with_capacity(read_items.len());
             ordered.extend_from_slice(read_items);
             ordered.sort_unstable_by_key(|item| item.0.to_le_bytes());
             for &item in ordered.iter() {
-                let (_, encoded_name) = encode_bare_instance(item, alloc).expect("encode item name");
-                let q_len = u32::try_from(9 + encoded_name.len()).expect("question fits u32");
+                let (_, encoded_name) = encode_bare_instance(item, alloc).must("encode item name");
+                let q_len = u32::try_from(9 + encoded_name.len()).must("question fits u32");
                 out.extend_from_slice(&q_len.to_le_bytes());
                 out.push(kind_byte);
                 out.extend_from_slice(&[0u8; 8]);
                 out.extend_from_slice(encoded_name.as_slice());
                 out.extend_from_slice(&[0x55u8; 32]); // answer digest
             }
-            EntryView::read(out.as_slice()).expect("wrapped entry decodes cleanly");
+            EntryView::read(out.as_slice()).must("wrapped entry decodes cleanly");
             out
         }
     }
@@ -8595,10 +8579,10 @@ mod tests {
         use CompileMode::{BuildScript, ProcMacro};
 
         let heap = blaze_own::testing::heap();
-        let frame = Frame::new(Tag::Other).expect("frame");
+        let frame = Frame::new(Tag::Other).must("frame");
         let erased = Erased::new(&frame);
         let alloc = erased.handle();
-        let producers = crate::producers::table(b"native-toolchain-sharing").expect("producer table");
+        let producers = crate::producers::table(b"native-toolchain-sharing").must("producer table");
         let builder = crate::run_parent::builder_for(
             "2024", OverflowChecks::Off, blaze_ladder::run::Panic::Unwind,
             producers.get::<blaze_ids::producer::CodeBuilder>(),
@@ -8607,7 +8591,7 @@ mod tests {
         let keys = [CrateItemKey(ContentId([0xaa; 32])), CrateItemKey(ContentId([0xbb; 32]))];
         let lang = [1usize];
         let item = item_in_crate(keys[1], 2);
-        let (symbol, name) = encode_bare_instance(item, alloc).expect("std instance");
+        let (symbol, name) = encode_bare_instance(item, alloc).must("std instance");
         let ids = |mode| NativeToolchainBodyIds::new(
             &keys, &lang, blaze_toolchain::PINNED, &producers, &builder, mode, alloc,
         );
@@ -8624,8 +8608,8 @@ mod tests {
         let lookup = |ids: &NativeToolchainBodyIds<'_>| {
             blaze_ladder::body_ids::record_key(
                 symbol,
-                &ids.body_check(item).expect("std body"),
-                &[ids.crate_fact(item).expect("std fact")],
+                &ids.body_check(item).must("std body"),
+                &[ids.crate_fact(item).must("std fact")],
                 &builder,
                 &builder.producer,
             )
@@ -8654,13 +8638,13 @@ mod tests {
                 bytes: std::sync::Arc::new_in(OwnVec::from_slice_in(poly.as_slice(), heap.shared()), heap.shared()),
             };
             writer.set_next_put_owner(item, name.as_slice(), Some(&artifact));
-            super::Walk::publish_poly_artifact(&mut writer, CodeClass::Toolchain, &artifact).expect("poly");
-            writer.put(CodeClass::Toolchain, content, pure.as_slice()).expect("ordinary put");
-            writer.point(CodeClass::Toolchain, lookup(&source), content).expect("ordinary point");
-            assert_eq!(other.pointed(poly_key).expect("poly pointer"), None);
-            assert_eq!(other.get(content_key(poly.as_slice())).expect("poly bytes"), None);
-            assert_eq!(other.pointed(lookup(&dest)).expect("shared pointer"), Some(content));
-            assert_eq!(other.get(content).expect("shared bytes"), Some(pure.as_slice()));
+            super::Walk::publish_poly_artifact(&mut writer, CodeClass::Toolchain, &artifact).must("poly");
+            writer.put(CodeClass::Toolchain, content, pure.as_slice()).must("ordinary put");
+            writer.point(CodeClass::Toolchain, lookup(&source), content).must("ordinary point");
+            assert_eq!(other.pointed(poly_key).must("poly pointer"), None);
+            assert_eq!(other.get(content_key(poly.as_slice())).must("poly bytes"), None);
+            assert_eq!(other.pointed(lookup(&dest)).must("shared pointer"), Some(content));
+            assert_eq!(other.get(content).must("shared bytes"), Some(pure.as_slice()));
 
             // Retain skips its put on a hit. Its point must still leave the ordinary owner intact.
             let retained = PolyCanonicalArtifact::Retain {
@@ -8670,22 +8654,22 @@ mod tests {
             };
             let retained_key = CodeKey(ContentId([0x1c; 32]));
             writer.set_next_put_owner(item, name.as_slice(), Some(&retained));
-            super::Walk::publish_poly_artifact(&mut writer, CodeClass::Toolchain, &retained).expect("retain hit");
-            writer.put(CodeClass::Toolchain, content, pure.as_slice()).expect("ordinary put after retain");
-            writer.point(CodeClass::Toolchain, retained_key, content).expect("ordinary point after retain");
-            assert_eq!(other.pointed(retained_key).expect("shared after retain"), Some(content));
-            assert_eq!(same.pointed(poly_key).expect("private poly pointer"), None);
+            super::Walk::publish_poly_artifact(&mut writer, CodeClass::Toolchain, &retained).must("retain hit");
+            writer.put(CodeClass::Toolchain, content, pure.as_slice()).must("ordinary put after retain");
+            writer.point(CodeClass::Toolchain, retained_key, content).must("ordinary point after retain");
+            assert_eq!(other.pointed(retained_key).must("shared after retain"), Some(content));
+            assert_eq!(same.pointed(poly_key).must("private poly pointer"), None);
 
             // Identical bytes under a program owner must leave the ordinary pointer private.
             let program = item_in_crate(keys[0], 1);
-            let (_, program_name) = encode_bare_instance(program, alloc).expect("program instance");
+            let (_, program_name) = encode_bare_instance(program, alloc).must("program instance");
             let private_key = CodeKey(ContentId([0x1b; 32]));
             writer.set_next_put_owner(program, program_name.as_slice(), Some(&retained));
-            super::Walk::publish_poly_artifact(&mut writer, CodeClass::Program, &retained).expect("retain");
-            writer.put(CodeClass::Program, content, pure.as_slice()).expect("program put");
-            writer.point(CodeClass::Program, private_key, content).expect("private pointer");
-            assert_eq!(writer.pointed(private_key).expect("local lookup"), Some(content));
-            assert_eq!(same.pointed(private_key).expect("private lookup"), None);
+            super::Walk::publish_poly_artifact(&mut writer, CodeClass::Program, &retained).must("retain");
+            writer.put(CodeClass::Program, content, pure.as_slice()).must("program put");
+            writer.point(CodeClass::Program, private_key, content).must("private pointer");
+            assert_eq!(writer.pointed(private_key).must("local lookup"), Some(content));
+            assert_eq!(same.pointed(private_key).must("private lookup"), None);
 
             let getenv = make_outside_code_record("getenv", alloc);
             let memcpy = make_outside_code_record("memcpy", alloc);
@@ -8700,13 +8684,13 @@ mod tests {
                 let key = CodeKey(ContentId([tag; 32]));
                 let target = content_key(entry.as_slice());
                 writer.set_next_put_owner(item, name.as_slice(), None);
-                writer.put(CodeClass::Toolchain, target, entry.as_slice()).expect("overlay put");
-                writer.point(CodeClass::Toolchain, key, target).expect("overlay point");
-                assert_eq!(same.pointed(key).expect("overlay lookup"), Some(target));
-                let hit = same.get(target).expect("overlay get").expect("overlay hit");
+                writer.put(CodeClass::Toolchain, target, entry.as_slice()).must("overlay put");
+                writer.point(CodeClass::Toolchain, key, target).must("overlay point");
+                assert_eq!(same.pointed(key).must("overlay lookup"), Some(target));
+                let hit = same.get(target).must("overlay get").must("overlay hit");
                 assert_eq!(hit, entry.as_slice());
-                assert_eq!(other.pointed(key).expect("cross-mode lookup"), None);
-                assert_eq!(other.get(target).expect("cross-mode get"), None);
+                assert_eq!(other.pointed(key).must("cross-mode lookup"), None);
+                assert_eq!(other.get(target).must("cross-mode get"), None);
                 if tag == 1 || tag == 5 {
                     let kind = if tag == 5 { super::RowKind::ThreadLocal } else { super::RowKind::Instance };
                     let input = super::NativeAssembleInput {
@@ -8716,27 +8700,27 @@ mod tests {
                     let refusal = super::assemble_one_native_row(
                         &input, "my_build", super::tls_getter_symbol(), super::tls_desc_symbol(),
                         |_, _| Err(blaze_ladder::seam::PositionGap::Unanswered), alloc, heap.shared(),
-                    ).err().expect("cached getenv must still fail Layer-3");
+                    ).err().must("cached getenv must still fail Layer-3");
                     assert!(std::format!("{refusal}").contains("getenv"));
                 }
             }
             let private = wrap_as_code_entry_with_reads(plain.as_slice(), &[program], alloc);
             let target = content_key(private.as_slice());
             writer.set_next_put_owner(item, name.as_slice(), None);
-            writer.put(CodeClass::Toolchain, target, private.as_slice()).expect("private put");
-            assert_eq!(writer.get(target).expect("local get"), Some(private.as_slice()));
-            assert_eq!(same.get(target).expect("private lookup"), None);
+            writer.put(CodeClass::Toolchain, target, private.as_slice()).must("private put");
+            assert_eq!(writer.get(target).must("local get"), Some(private.as_slice()));
+            assert_eq!(same.get(target).must("private lookup"), None);
 
             let fresh = NativeWaveCache::new_in(heap.shared());
-            assert!(!fresh.toolchain.load_from_disk_once(&path).expect("load toolchain"));
+            assert!(!fresh.toolchain.load_from_disk_once(&path).must("load toolchain"));
             assert!(fresh.toolchain.inner.lock().loaded_paths.is_empty());
-            wave.toolchain.save_shard_to_disk_if_dirty(super::CodeShard::Toolchain, &path).expect("save shard");
+            wave.toolchain.save_shard_to_disk_if_dirty(super::CodeShard::Toolchain, &path).must("save shard");
             assert_eq!(super::has_cached_toolchain_code_on_disk(store.path()), [true; 2]);
-            assert!(fresh.toolchain.load_from_disk_once(&path).expect("load toolchain"), "retry miss after publication");
+            assert!(fresh.toolchain.load_from_disk_once(&path).must("load toolchain"), "retry miss after publication");
             assert_eq!(fresh.toolchain.disk_loaded_entry_count(), 1);
             let reader = WaveCodeStore::new(&fresh, &dest, &frame, alloc, heap.alloc());
-            assert_eq!(reader.pointed(lookup(&dest)).expect("disk pointer"), Some(content));
-            assert_eq!(reader.get(content).expect("disk bytes"), Some(pure.as_slice()));
+            assert_eq!(reader.pointed(lookup(&dest)).must("disk pointer"), Some(content));
+            assert_eq!(reader.get(content).must("disk bytes"), Some(pure.as_slice()));
         }
     }
 
@@ -8747,7 +8731,7 @@ mod tests {
 
         for forbidden in ["open", "stat", "getenv", "custom_c_ffi"] {
             let rec = make_outside_code_record(forbidden, alloc);
-            let view = read_record(rec.as_slice()).expect("decode");
+            let view = read_record(rec.as_slice()).must("decode");
             let err = verify_untrusted_code_no_outside("evil_dep", "my_build", &view)
                 .expect_err("Layer-3 check must refuse direct outside C symbol in untrusted crate");
             let msg = std::format!("{err}");
@@ -8757,9 +8741,9 @@ mod tests {
         for allowed in ["blaze_poll_page", "memcpy", "memmove", "memset", "_Unwind_Resume", "__udivti3"] {
             assert!(is_compiler_emitted_outside_symbol(allowed));
             let rec = make_outside_code_record(allowed, alloc);
-            let view = read_record(rec.as_slice()).expect("decode");
+            let view = read_record(rec.as_slice()).must("decode");
             verify_untrusted_code_no_outside("safe_dep", "my_build", &view)
-                .expect("compiler-emitted routine must pass Layer-3 check");
+                .must("compiler-emitted routine must pass Layer-3 check");
         }
     }
 
@@ -8767,12 +8751,12 @@ mod tests {
     fn x86_64_native_module_bzcode10_record_and_dylib_export() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).must("frame");
         let erased = blaze_own::Erased::new(&frame);
         let bump = erased.bump();
         let mut emitted = Emitted::new_in(alloc);
         with alloc = alloc { emitted.code.push(0xc3); } // ret
-        let sealed = blaze_tier::record::seal_x86_64(emitted).expect("seal x86-64 record");
+        let sealed = blaze_tier::record::seal_x86_64(emitted).must("seal x86-64 record");
         let mut bytes = OwnVec::new_in(alloc);
         encode_record(&sealed, &mut bytes);
         let record_copy = bump.alloc_slice_copy(bytes.as_slice());
@@ -8782,7 +8766,7 @@ mod tests {
             alloc,
             heap.shared(),
         )
-        .expect("materialize x86-64 bzcode10 record");
+        .must("materialize x86-64 bzcode10 record");
         let super::NativeAssembledRecord::Borrowed(view) = mat else {
             panic!("position-free record must stay zero-copy Borrowed");
         };
@@ -8817,7 +8801,7 @@ mod tests {
                 &blaze_export::SequentialExportRunner,
             )
         }
-        .expect("x86-64 ELF64 proc-macro dylib export must succeed");
+        .must("x86-64 ELF64 proc-macro dylib export must succeed");
         assert!(exported.functions >= 1);
         assert!(out.as_slice().starts_with(b"\x7fELF"), "output must be ELF64");
     }
@@ -8854,10 +8838,10 @@ mod tests {
         let shared = heap.shared();
         let gate = std::sync::Arc::new(CompileGate::new_in(shared));
         let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(7, bstd::io::Limits::USUAL));
-        let clock = io.clock().expect("simulated clock");
-        let cx = io.cx(bstd::test::BUDGET, 2 << 20).expect("cx");
+        let clock = io.clock().must("simulated clock");
+        let cx = io.cx(bstd::test::BUDGET, 2 << 20).must("cx");
 
-        let mut leader = gate.acquire_capped(&cx, &clock, 18, None).expect("leader acquires");
+        let mut leader = gate.acquire_capped(&cx, &clock, 18, None).must("leader acquires");
         assert_eq!(leader.worker_budget(), 18);
 
         let entered = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
@@ -8865,9 +8849,9 @@ mod tests {
         let entered_bg = std::sync::Arc::clone(&entered);
         let worker = std::thread::spawn(move || {
             let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(8, bstd::io::Limits::USUAL));
-            let clock = io.clock().expect("simulated clock");
-            let cx = io.cx(bstd::test::BUDGET, 2 << 20).expect("cx");
-            let g = gate_bg.acquire_capped(&cx, &clock, 18, None).expect("follower acquires");
+            let clock = io.clock().must("simulated clock");
+            let cx = io.cx(bstd::test::BUDGET, 2 << 20).must("cx");
+            let g = gate_bg.acquire_capped(&cx, &clock, 18, None).must("follower acquires");
             entered_bg.store(true, core::sync::atomic::Ordering::Release);
             g.worker_budget()
         });
@@ -8880,17 +8864,17 @@ mod tests {
         leader.mark_warmed();
         drop(leader);
 
-        let follower_budget = worker.join().expect("follower joins");
+        let follower_budget = worker.join().must("follower joins");
         bstd::test::assert_eq!(follower_budget, 3);
 
         // Wave 26A causal proof: on 8 workers, 4 warmed wave-0 compiles acquire concurrently
         // (`4 * 2 == 8` workers, eliminating the previous `1.02x` serialization where `max == 1`).
         let gate8 = CompileGate::new_in(shared);
         gate8.mark_warmed();
-        let g1 = gate8.acquire_capped(&cx, &clock, 8, None).expect("slot 1/4");
-        let g2 = gate8.acquire_capped(&cx, &clock, 8, None).expect("slot 2/4");
-        let g3 = gate8.acquire_capped(&cx, &clock, 8, None).expect("slot 3/4");
-        let g4 = gate8.acquire_capped(&cx, &clock, 8, None).expect("slot 4/4");
+        let g1 = gate8.acquire_capped(&cx, &clock, 8, None).must("slot 1/4");
+        let g2 = gate8.acquire_capped(&cx, &clock, 8, None).must("slot 2/4");
+        let g3 = gate8.acquire_capped(&cx, &clock, 8, None).must("slot 3/4");
+        let g4 = gate8.acquire_capped(&cx, &clock, 8, None).must("slot 4/4");
         bstd::test::assert_eq!([g1.worker_budget(), g2.worker_budget(), g3.worker_budget(), g4.worker_budget()], [2, 2, 2, 2]);
         drop((g1, g2, g3, g4));
     }
@@ -8940,7 +8924,7 @@ mod tests {
 
     // mac (0) -> reader (1, build.rs 2) -> meta (3, build.rs 4, links="meta").
     fn script_links_graph<'a>(alloc: Alloc<'a>) -> UnitGraph<'a> {
-        let edition = edition::PackageEdition::of_manifest("2021").expect("2021");
+        let edition = edition::PackageEdition::of_manifest("2021").must("2021");
         let unit = |pkg, name: &str, kind, deps: &[(&str, u32)]| {
             host_unit(alloc, edition, LockId(pkg), name, "0.1.0", kind, deps)
         };
@@ -8970,14 +8954,14 @@ mod tests {
         // `reader` first!), `order_dep_build_scripts` must place `meta` (4) strictly before `reader` (2).
         let unit_order = [UnitId(0), UnitId(3), UnitId(1)];
         let ordered = super::order_dep_build_scripts(&graph, &unit_order, UnitId(0), CompileMode::ProcMacro)
-            .expect("topological order");
+            .must("topological order");
         assert_eq!(ordered, std::vec![(UnitId(3), UnitId(4)), (UnitId(1), UnitId(2))]);
 
         // Also works when `meta` wasn't directly listed in `unit_order`: transitive `links_closure`
         // pulls `meta` (3, 4) in before `reader` (1, 2).
         let partial_order = [UnitId(0), UnitId(1)];
         let pulled = super::order_dep_build_scripts(&graph, &partial_order, UnitId(0), CompileMode::ProcMacro)
-            .expect("pulls transitive links producer");
+            .must("pulls transitive links producer");
         assert_eq!(pulled, std::vec![(UnitId(3), UnitId(4)), (UnitId(1), UnitId(2))]);
 
         // Make meta depend on reader's metadata as well.
@@ -9004,10 +8988,10 @@ mod tests {
         let graph = script_links_graph(alloc);
 
         // Upstream `meta/build.rs` emits `cargo:version=1`.
-        let meta_out = Outputs::read(b"cargo:version=1\n", "/out", OutputLimits::DEFAULT, alloc).expect("meta outputs");
+        let meta_out = Outputs::read(b"cargo:version=1\n", "/out", OutputLimits::DEFAULT, alloc).must("meta outputs");
         let mut meta_bytes = blaze_build_script::guarded::GuardedVec::new_in(alloc);
         meta_out.encode_into(&mut meta_bytes);
-        let meta_ref = OutputsRef::open(meta_bytes.as_slice()).expect("open meta record");
+        let meta_ref = OutputsRef::open(meta_bytes.as_slice()).must("open meta record");
 
         // Missing upstream `links` run must be refused (Rule 3: never silently run with DEP_* unset).
         assert!(
@@ -9026,7 +9010,7 @@ mod tests {
             root: ScriptRoot::package(),
             direct: true,
         }];
-        let served = script_unit::served_links(&graph, UnitId(2), &given).expect("served_links");
+        let served = script_unit::served_links(&graph, UnitId(2), &given).must("served_links");
         let env = blaze_build_script::env(
             &Given {
                 package: PackageFacts { name: "reader", version: "0.1.0", meta: None, links: None },
@@ -9048,20 +9032,20 @@ mod tests {
         let wave = super::NativeWaveCache::new_in(shared);
         let gate = wave.compile_gate();
         let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(9, bstd::io::Limits::USUAL));
-        let clock = io.clock().expect("simulated clock");
-        let cx = io.cx(bstd::test::BUDGET, 2 << 20).expect("cx");
+        let clock = io.clock().must("simulated clock");
+        let cx = io.cx(bstd::test::BUDGET, 2 << 20).must("cx");
 
-        let failed = gate.acquire_capped(&cx, &clock, 18, Some(2)).expect("capped leader");
+        let failed = gate.acquire_capped(&cx, &clock, 18, Some(2)).must("capped leader");
         assert_eq!(failed.worker_budget(), 2);
         drop(failed);
-        let mut retry = gate.acquire_capped(&cx, &clock, 18, None).expect("retry leader");
+        let mut retry = gate.acquire_capped(&cx, &clock, 18, None).must("retry leader");
         assert_eq!(retry.worker_budget(), 18);
         retry.mark_warmed();
         drop(retry);
 
         // Mode is deliberately absent from the wave gate's API.
-        let bs = gate.acquire_capped(&cx, &clock, 18, None).expect("build script");
-        let pm = gate.acquire_capped(&cx, &clock, 18, None).expect("proc macro");
+        let bs = gate.acquire_capped(&cx, &clock, 18, None).must("build script");
+        let pm = gate.acquire_capped(&cx, &clock, 18, None).must("proc macro");
         assert_eq!((bs.worker_budget(), pm.worker_budget()), (3, 3));
     }
 
@@ -9079,13 +9063,13 @@ mod tests {
 
         let content = blaze_ladder::code_records::content_key(payload);
         let writer = SharedNativeCodeCache::new_in(shared);
-        writer.put(content, payload).expect("put entry");
+        writer.put(content, payload).must("put entry");
         writer.point(key, content);
-        writer.save_shard_to_disk_if_dirty(super::CodeShard::Toolchain, &tmp).expect("save shard");
+        writer.save_shard_to_disk_if_dirty(super::CodeShard::Toolchain, &tmp).must("save shard");
         assert!(tmp.is_file(), "cache file should be written atomically");
 
         let reader = SharedNativeCodeCache::new_in(shared);
-        assert!(reader.load_from_disk_once(&tmp).expect("valid shard"), "valid cache must load");
+        assert!(reader.load_from_disk_once(&tmp).must("valid shard"), "valid cache must load");
         assert_eq!(reader.pointed(key), Some(content));
         assert_eq!(
             reader.get_entry(content).as_deref(),
@@ -9098,23 +9082,23 @@ mod tests {
         let late = CodeKey(ContentId([3; 32]));
         let updated = b"updated-toolchain-code-record-bytes";
         let replacement = blaze_ladder::code_records::content_key(updated);
-        writer.put(replacement, updated).expect("put replacement");
+        writer.put(replacement, updated).must("put replacement");
         writer.point(key, replacement);
         writer.point(other, content);
         reader.point(late, content);
         for cache in [&writer, &reader] {
-            cache.save_shard_to_disk_if_dirty(super::CodeShard::Toolchain, &tmp).expect("merge shard");
+            cache.save_shard_to_disk_if_dirty(super::CodeShard::Toolchain, &tmp).must("merge shard");
         }
         let merged = SharedNativeCodeCache::new_in(shared);
-        assert!(merged.load_from_disk_once(&tmp).expect("merged shard"));
+        assert!(merged.load_from_disk_once(&tmp).must("merged shard"));
         assert_eq!(merged.pointed(key), Some(replacement));
         assert_eq!(merged.pointed(other), Some(content));
         assert_eq!(merged.pointed(late), Some(content));
 
-        let mut bad = std::fs::read(&tmp).expect("read written cache");
+        let mut bad = std::fs::read(&tmp).must("read written cache");
         assert!(super::decode_native_code_cache(std::path::Path::new("different-shard.bin"), &bad, shared).is_none());
         bad[20] ^= 0xff;
-        std::fs::write(&tmp, &bad).expect("write corrupted cache");
+        std::fs::write(&tmp, &bad).must("write corrupted cache");
         let corrupted_reader = SharedNativeCodeCache::new_in(shared);
         assert!(
             corrupted_reader.load_from_disk_once(&tmp).is_err(),
@@ -9123,7 +9107,7 @@ mod tests {
         assert_eq!(corrupted_reader.pointed(key), None);
 
         // Truncated file must also be rejected cleanly.
-        std::fs::write(&tmp, &bad[..24]).expect("write truncated cache");
+        std::fs::write(&tmp, &bad[..24]).must("write truncated cache");
         let truncated_reader = SharedNativeCodeCache::new_in(shared);
         assert!(truncated_reader.load_from_disk_once(&tmp).is_err());
     }
@@ -9132,7 +9116,7 @@ mod tests {
     fn native_module_link_order_places_dependents_before_dependencies_on_diamond() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
-        let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
+        let edition = edition::PackageEdition::of_manifest("2024").must("2024 edition");
         let make_unit = |idx, name: &str, deps: &[(&str, u32)]| {
             host_unit(alloc, edition, LockId(idx), name, "0.1.0", UnitKind::Lib, deps)
         };
@@ -9157,8 +9141,8 @@ mod tests {
         let order = super::native_module_link_order(&graph, &unit_order, &unit_to_pos.0, alloc);
         assert_eq!(order.len(), 4);
         let pos_of = |uid: UnitId| {
-            let p = *unit_to_pos.0.get(&uid).expect("unit position");
-            order.iter().position(|&x| x == p).expect("present in link order")
+            let p = *unit_to_pos.0.get(&uid).must("unit position");
+            order.iter().position(|&x| x == p).must("present in link order")
         };
         assert_eq!(pos_of(UnitId(0)), 0, "root must come first");
         assert!(pos_of(UnitId(1)) < pos_of(UnitId(3)), "mid_b must precede leaf_d");
@@ -9177,7 +9161,7 @@ mod tests {
         use blaze_proc_macro::spawn_route::SpawnSetting;
 
         let alloc = blaze_own::testing::heap().alloc();
-        let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
+        let edition = edition::PackageEdition::of_manifest("2024").must("2024 edition");
         let ring = |kind| host_unit(alloc, edition, LockId(0), "ring", "0.17.14", kind, &[]);
         let units = [
             Unit { build_script: Some(UnitId(1)), ..ring(UnitKind::Lib) },
@@ -9192,10 +9176,10 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&store);
-        std::fs::create_dir_all(&store).expect("create temp store");
+        std::fs::create_dir_all(&store).must("create temp store");
         let sim_io = bstd::io::Io::sim(1);
-        let sim_root = sim_io.need_fs().expect("sim fs").root();
-        let rt = ScriptRuntime::new(&store, sim_root).expect("ScriptRuntime");
+        let sim_root = sim_io.need_fs().must("sim fs").root();
+        let rt = ScriptRuntime::new(&store, sim_root).must("ScriptRuntime");
         let setting = Setting {
             store: &store,
             target: crate::graph::TRIPLE,
@@ -9250,43 +9234,43 @@ mod tests {
                     Ok(bytes) => Ok(Some(bytes)),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                     Err(e) => Err(e),
-                }).expect("capture positive and negative reads");
+                }).must("capture positive and negative reads");
             }
-            reads.sidecar_bytes(|_| Ok(root.to_path_buf())).expect("verified sidecar")
+            reads.sidecar_bytes(|_| Ok(root.to_path_buf())).must("verified sidecar")
         };
         let publish = |binary: &[u8], sidecar: &[u8]| {
             publish_build_script_module(
                 root, &key, identity, binary, &sha256_hex(binary), PublishedSafety::NativeFfi, sidecar,
             )
         };
-        fs::write(root.join("data"), "original").expect("write include");
+        fs::write(root.join("data"), "original").must("write include");
         let first = snapshot();
-        publish(b"first", &first).expect("publish");
-        assert_eq!(fs::read(record.join(SIDECAR)).expect("published sidecar"), first);
-        verify_sidecar(&record).expect("unchanged");
-        assert_eq!(probe().expect("hit"), Some(sha256_hex(b"first")));
+        publish(b"first", &first).must("publish");
+        assert_eq!(fs::read(record.join(SIDECAR)).must("published sidecar"), first);
+        verify_sidecar(&record).must("unchanged");
+        assert_eq!(probe().must("hit"), Some(sha256_hex(b"first")));
         publish(b"conflicting", &first).expect_err("fresh content cannot be replaced");
 
-        fs::write(root.join("data"), "changed").expect("edit include");
-        assert_eq!(probe().expect("changed include"), None);
+        fs::write(root.join("data"), "changed").must("edit include");
+        assert_eq!(probe().must("changed include"), None);
         publish(b"outdated", &first).expect_err("reject edits before commit");
         let second = snapshot();
         std::thread::scope(|scope| {
             for _ in 0..2 {
-                scope.spawn(|| publish(b"second", &second).expect("replace stale or verify winner"));
+                scope.spawn(|| publish(b"second", &second).must("replace stale or verify winner"));
             }
         });
-        assert_eq!(probe().expect("replacement"), Some(sha256_hex(b"second")));
-        fs::write(root.join("optional"), "created").expect("create absent include");
-        assert_eq!(probe().expect("appeared include"), None);
+        assert_eq!(probe().must("replacement"), Some(sha256_hex(b"second")));
+        fs::write(root.join("optional"), "created").must("create absent include");
+        assert_eq!(probe().must("appeared include"), None);
         let third = snapshot();
-        publish(b"third", &third).expect("replace after appearance");
-        assert_eq!(probe().expect("replacement"), Some(sha256_hex(b"third")));
+        publish(b"third", &third).must("replace after appearance");
+        assert_eq!(probe().must("replacement"), Some(sha256_hex(b"third")));
 
-        fs::write(record.join(SIDECAR), b"tampered").expect("damage sidecar");
+        fs::write(record.join(SIDECAR), b"tampered").must("damage sidecar");
         assert!(matches!(probe(), Err(SelfCompileError::StoreError(_))));
         publish(b"third", &third).expect_err("corruption must not be retired");
-        assert_eq!(fs::read(record.join(SIDECAR)).expect("unchanged damage"), b"tampered");
+        assert_eq!(fs::read(record.join(SIDECAR)).must("unchanged damage"), b"tampered");
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -9297,29 +9281,29 @@ mod tests {
         use std::fs;
 
         let store = blaze_core::temp::TempDir::for_test("blaze-macro-includes-");
-        let dir = store.path().canonicalize().expect("canonical store");
+        let dir = store.path().canonicalize().must("canonical store");
         let key = super::sha256_hex(b"identity");
         let lookup = || read_module_by_key(&dir, key.clone(), "demo", "1");
         let publish = |bytes: &[u8], expected: Option<&[u8]>| {
-            let reads = super::NativeReads::new(None, dir.clone(), super::ReadSet::default()).expect("roots");
+            let reads = super::NativeReads::new(None, dir.clone(), super::ReadSet::default()).must("roots");
             assert_eq!(reads.read(&dir, "input").as_deref(), expected);
             super::publish_proc_macro_module(
                 &dir, &key, "identity", bytes, &super::sha256_hex(bytes),
-                &super::MacroCatalog::encode(&[], blaze_own::testing::heap().alloc()).expect("empty catalog"), "decls",
-                PublishedSafety::NativeFfi, &reads.finish().expect("validated reads"),
+                &super::MacroCatalog::encode(&[], blaze_own::testing::heap().alloc()).must("empty catalog"), "decls",
+                PublishedSafety::NativeFfi, &reads.finish().must("validated reads"),
             )
         };
-        publish(b"first", None).expect("publish");
-        assert_eq!(lookup().expect("hit").wasm_sha256, super::sha256_hex(b"first"));
-        fs::write(dir.join("input"), b"new").expect("create input");
+        publish(b"first", None).must("publish");
+        assert_eq!(lookup().must("hit").wasm_sha256, super::sha256_hex(b"first"));
+        fs::write(dir.join("input"), b"new").must("create input");
         assert!(matches!(lookup(), Err(ModuleError::Io { error, .. }) if super::stale_include(&error)));
-        publish(b"second", Some(b"new")).expect("replace stale module");
-        assert_eq!(lookup().expect("fresh hit").wasm_sha256, super::sha256_hex(b"second"));
+        publish(b"second", Some(b"new")).must("replace stale module");
+        assert_eq!(lookup().must("fresh hit").wasm_sha256, super::sha256_hex(b"second"));
 
         let sidecar = dir.join("proc-macro/modules").join(&key).join(SIDECAR);
         let saved = dir.join("saved");
-        fs::rename(&sidecar, &saved).expect("save valid sidecar");
-        std::os::unix::fs::symlink(saved, &sidecar).expect("link sidecar");
+        fs::rename(&sidecar, &saved).must("save valid sidecar");
+        std::os::unix::fs::symlink(saved, &sidecar).must("link sidecar");
         assert!(matches!(lookup(), Err(ModuleError::Io { error, .. }) if !super::stale_include(&error)));
         publish(b"second", Some(b"new")).expect_err("linked sidecar is fatal");
     }
@@ -9347,15 +9331,15 @@ mod tests {
         assert_ne!(old, new);
         let probe = |text: &str| {
             let path = store.path().join("build-script/modules").join(sha256_hex(text.as_bytes()));
-            probe_script(&path, text).expect("probe exact record")
+            probe_script(&path, text).must("probe exact record")
         };
         let publish = |text: &str, bytes: &[u8]| {
             let digest = sha256_hex(bytes);
             publish_build_script_module(
                 store.path(), &sha256_hex(text.as_bytes()), text, bytes, &digest, PublishedSafety::NativeFfi,
                 &blaze_proc_macro::include_reads::ReadSet::default()
-                    .sidecar_bytes(|_| unreachable!("no reads")).expect("empty sidecar"),
-            ).expect("publish");
+                    .sidecar_bytes(|_| unreachable!("no reads")).must("empty sidecar"),
+            ).must("publish");
             digest
         };
         let old_sha = publish(&old, b"old-script-bin");
@@ -9368,7 +9352,7 @@ mod tests {
                 package: "serde", version: "1.0.219", features: &["default"],
                 files: Some(files), deps: None, expected_probes: None,
             };
-            crate::script_modules::lookup_digest(store.path(), &wanted, &current).expect("lookup by pin")
+            crate::script_modules::lookup_digest(store.path(), &wanted, &current).must("lookup by pin")
         };
         assert_eq!(lookup(other_pin.as_str()), None);
         let other_sha = publish(&other, b"other-script-bin");
@@ -9376,8 +9360,8 @@ mod tests {
         assert_eq!(lookup(other_pin.as_str()), Some(other_sha));
         let legacy = new.replace(files_line.as_str(), "");
         let legacy_dir = store.path().join("build-script/modules").join(sha256_hex(legacy.as_bytes()));
-        std::fs::create_dir_all(&legacy_dir).expect("legacy directory");
-        std::fs::write(legacy_dir.join("identity"), &legacy).expect("legacy identity");
+        std::fs::create_dir_all(&legacy_dir).must("legacy directory");
+        std::fs::write(legacy_dir.join("identity"), &legacy).must("legacy identity");
         assert_eq!(probe(&legacy), None);
         assert_eq!(probe(&old), Some(old_sha));
         assert_eq!(probe(&new), Some(new_sha));
@@ -9387,7 +9371,7 @@ mod tests {
     fn wave_positions_reuse_only_successful_answers_for_the_same_host_owner() {
         use super::{PositionError, SharedNativePosCache};
         let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(41, bstd::io::Limits::USUAL));
-        let cx = io.cx(bstd::test::BUDGET, 2 << 20).expect("simulated cx");
+        let cx = io.cx(bstd::test::BUDGET, 2 << 20).must("simulated cx");
         let shared = blaze_own::testing::heap().shared();
         let cache = SharedNativePosCache::new_in(shared);
         let owner = CrateItemKey(ContentId::of("host position", b"core"));
@@ -9423,7 +9407,7 @@ mod tests {
         }
         let mut text = std::string::String::from("#![no_core]\n");
         for id in 0..100 {
-            writeln!(text, "fn f{id}() {{\n    fn local() {{}}\n}}").expect("write source");
+            writeln!(text, "fn f{id}() {{\n    fn local() {{}}\n}}").must("write source");
         }
         let app = CrateInput {
             name: "script", root: "/build.rs", shown_from: "/",
@@ -9436,26 +9420,26 @@ mod tests {
             features: &[], deps: &[], cfg: &[], script: None,
         };
         let heap = blaze_own::testing::heap();
-        let solve = Frame::new(Tag::Other).expect("scope frame");
+        let solve = Frame::new(Tag::Other).must("scope frame");
         let storage = Erased::new(&solve);
         let bump = storage.bump();
         let names = resolve_crates(
             &[app], super::Sysroot::default(), &Script(&text), &super::Serial, bump,
-        ).expect("solve build script");
+        ).must("solve build script");
         let krate = names.crates()[0];
-        let nr = blaze_scope::names_record::encode(storage.arena(), krate).expect("names");
-        let ir = blaze_scope::items_record::encode(krate, bump.alloc()).expect("items");
+        let nr = blaze_scope::names_record::encode(storage.arena(), krate).must("names");
+        let ir = blaze_scope::items_record::encode(krate, bump.alloc()).must("items");
         let names_bytes = aligned(&nr, bump);
         let items_bytes = aligned(&ir, bump);
         let names_proof = blaze_scope::names_record::Verified::check_header(names_bytes)
-            .expect("verified names").bind_bump_cache(bump);
+            .must("verified names").bind_bump_cache(bump);
         let items_proof = blaze_scope::items_record::VerifiedItems::check_header(items_bytes)
-            .expect("verified items");
-        let file = krate.files.first().expect("script file");
+            .must("verified items");
+        let file = krate.files.first().must("script file");
         let solved = [blaze_scope::items_record::CurrentFile::from_outline(
             0, file.text, &file.outline, bump,
-        ).expect("freeze script")];
-        let reads = super::NativeReads::new(None, std::env::temp_dir(), super::ReadSet::default()).expect("temp root");
+        ).must("freeze script")];
+        let reads = super::NativeReads::new(None, std::env::temp_dir(), super::ReadSet::default()).must("temp root");
         for (files, expected_outlines) in [(solved.as_slice(), 0), (&[][..], 1)] {
             let outlines = crate::front_load::SharedPackOutlines::new(heap);
             let frozen = FrozenKeptRecords {
@@ -9470,12 +9454,12 @@ mod tests {
                 keys: &[app.key], crate_names: &[app.name], kept: &frozen,
                 crates: &[], toolchain_positions: &super::SharedNativePosCache::new_in(heap.shared()),
             };
-            let mut frame = Frame::new(Tag::Other).expect("worker frame");
+            let mut frame = Frame::new(Tag::Other).must("worker frame");
             let mut seen = [false; 100];
             let mut built = false;
             assert!((&names).each_item(0, &mut |parent, _| {
-                let name = (&names).name_of(parent).expect("function");
-                let id = name.strip_prefix('f').expect("prefix").parse::<usize>().expect("index");
+                let name = (&names).name_of(parent).must("function");
+                let id = name.strip_prefix('f').must("prefix").parse::<usize>().must("index");
                 assert!(!core::mem::replace(&mut seen[id], true));
                 let mut local = blaze_scope::task::key_of(app.key, parent, "written local fn", "local", 0);
                 local.0.0[8] |= LibKey::INNER;
@@ -9483,9 +9467,9 @@ mod tests {
                     let mut worker = source.open_worker(worker_frame);
                     if built {
                         assert_eq!(worker.cached_local_start(0, checker_of(local))
-                            .expect("shared index").expect("local").0, parent);
+                            .must("shared index").must("local").0, parent);
                     }
-                    let line = 3 + 3 * u32::try_from(id).expect("line");
+                    let line = 3 + 3 * u32::try_from(id).must("line");
                     assert_eq!(source.resolve_position(&mut worker, checker_of(local), 0, heap.alloc()), Ok((line, 5)));
                     built = true;
                 });
@@ -9579,7 +9563,7 @@ mod tests {
                 item: item.0,
                 site,
             });
-            let sealed = seal(rec).expect("seal position-bearing record");
+            let sealed = seal(rec).must("seal position-bearing record");
             let mut rec_bytes = OwnVec::new_in(alloc);
             encode_record(&sealed, &mut rec_bytes);
             wrap_as_code_entry(rec_bytes.as_slice(), alloc)
@@ -9596,12 +9580,12 @@ mod tests {
         let mut metas = with alloc = alloc { Scratch::with_capacity(row_count) };
 
         for row in 0..row_count {
-            let row_u64 = u64::try_from(row).expect("row fits u64");
+            let row_u64 = u64::try_from(row).must("row fits u64");
             let mut sym_bytes = [0u8; 32];
             sym_bytes[..8].copy_from_slice(&row_u64.to_be_bytes());
             let sym = CodeSymbol(sym_bytes);
-            let crate_idx = u64::try_from(row % 4).expect("crate idx fits u64");
-            let local_id = u64::try_from((row % unique_keys) + 1).expect("local id fits u64");
+            let crate_idx = u64::try_from(row % 4).must("crate idx fits u64");
+            let local_id = u64::try_from((row % unique_keys) + 1).must("local id fits u64");
             let mut key_bytes = [0u8; 16];
             key_bytes[..8].copy_from_slice(&crate_idx.to_be_bytes());
             key_bytes[8..].copy_from_slice(&local_id.to_be_bytes());
@@ -9614,7 +9598,7 @@ mod tests {
             } else if row % 8 == 7 {
                 (make_plain_entry(), RowKind::Instance, false)
             } else {
-                let site = u32::try_from((row % unique_keys) * 3 + 5).expect("site fits u32");
+                let site = u32::try_from((row % unique_keys) * 3 + 5).must("site fits u32");
                 (make_pos_entry(item, site), RowKind::Instance, true)
             };
             with alloc = alloc {
@@ -9640,8 +9624,8 @@ mod tests {
         let tls_getter = blaze_ladder::symbols::tls_getter_symbol();
         let tls_desc = blaze_ladder::symbols::tls_desc_symbol();
         let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(41, bstd::io::Limits::USUAL));
-        let cx = io.cx(bstd::test::BUDGET, 2 << 20).expect("simulated cx");
-        let workers_1 = core::num::NonZeroU32::new(1).expect("1 worker");
+        let cx = io.cx(bstd::test::BUDGET, 2 << 20).must("simulated cx");
+        let workers_1 = core::num::NonZeroU32::new(1).must("1 worker");
 
         let run_interleaved_4 = |src: &SyntheticPosSource| {
             let dispatch = native_assemble_dispatch_order(inputs.as_slice(), shared);
@@ -9659,10 +9643,10 @@ mod tests {
                 next: bstd::sync::CachePadded::new(AtomicUsize::new(0)),
             };
             let worker_frames: [Frame; 4] = core::array::from_fn(|_| {
-                Frame::with_reserve(4 << 20, Tag::Other).expect("worker frame")
+                Frame::with_reserve(4 << 20, Tag::Other).must("worker frame")
             });
             let mut row_frames: [Frame; 4] = core::array::from_fn(|_| {
-                Frame::with_reserve(4 << 20, Tag::Other).expect("row frame")
+                Frame::with_reserve(4 << 20, Tag::Other).must("row frame")
             });
             let mut worker_states: [Option<usize>; 4] = [None, None, None, None];
             let mut local_caches: [blaze_hash::Map<
@@ -9689,7 +9673,7 @@ mod tests {
                         Some(&mut row_frames[w]),
                         &mut local_caches[w],
                         |idx, row| locals[w].push((idx, row)),
-                    ).expect("valid native assembly dispatch");
+                    ).must("valid native assembly dispatch");
                     if stepped {
                         progressed = true;
                     }
@@ -9703,7 +9687,7 @@ mod tests {
                 parts.push(part);
             }
             scatter_native_assembled_parts(row_count, parts, shared)
-                .expect("scatter assembled parts succeeds")
+                .must("scatter assembled parts succeeds")
         };
 
         let source = |fail_item| SyntheticPosSource {
@@ -9717,7 +9701,7 @@ mod tests {
         };
         let serial_src = source(None);
         let par_src = source(None);
-        let serial_rows = run_serial(&serial_src).expect("serial native assemble succeeds");
+        let serial_rows = run_serial(&serial_src).must("serial native assemble succeeds");
         let par_rows = run_interleaved_4(&par_src);
 
         bstd::test::assert_eq!(serial_rows.len(), row_count);
@@ -9736,17 +9720,17 @@ mod tests {
         // A second module in the same wave must not even open a reader for known host sites.
         let mut host = source(None);
         host.host = Some(SharedNativePosCache::new_in(shared));
-        assert!(run_serial(&host).expect("first host assembly").iter().all(Result::is_ok));
+        assert!(run_serial(&host).must("first host assembly").iter().all(Result::is_ok));
         assert!(run_interleaved_4(&host).iter().all(Result::is_ok));
         assert_eq!(host.resolve_calls.load(Ordering::Acquire), serial_calls);
         assert_eq!(host.workers_opened.load(Ordering::Acquire), 1);
-        let workers = core::num::NonZeroU32::new(4).expect("4 workers");
+        let workers = core::num::NonZeroU32::new(4).must("4 workers");
         let scoped_rows = io.with_test_workers(workers, |pool| {
             for count in [0usize, 1, 2] {
                 let small = source(None);
                 let rows = assemble_native_rows(
                     pool, workers, &inputs.as_slice()[..count], "pm_test", tls_getter, tls_desc, &small, shared,
-                ).expect("small assembly");
+                ).must("small assembly");
                 assert_eq!(rows.len(), count);
                 assert!(rows.iter().all(Result::is_ok));
                 assert_eq!(small.resolve_calls.load(Ordering::Acquire), count);
@@ -9754,13 +9738,13 @@ mod tests {
             let failing = source(Some(metas[5].1));
             let errors = assemble_native_rows(
                 pool, workers, inputs.as_slice(), "pm_test", tls_getter, tls_desc, &failing, shared,
-            ).expect("scoped row errors");
+            ).must("scoped row errors");
             assert_eq!(errors.iter().position(Result::is_err), Some(5));
             assert_eq!(failing.resolve_calls.load(Ordering::Acquire), serial_calls);
             let concurrent = source(None);
             let rows = assemble_native_rows(
                 pool, workers, inputs.as_slice(), "pm_test", tls_getter, tls_desc, &concurrent, shared,
-            ).expect("scoped assembly");
+            ).must("scoped assembly");
             assert_eq!(rows.len(), row_count);
             assert!(rows.iter().all(Result::is_ok));
             assert_eq!(concurrent.resolve_calls.load(Ordering::Acquire), serial_calls);
@@ -9777,8 +9761,8 @@ mod tests {
 
         // Determinism check: every row matches bit-for-bit in exact ascending 0..N order.
         for (idx, parallel_row) in par_rows.iter().enumerate().chain(scoped_rows.iter().enumerate()) {
-            let s_row = serial_rows[idx].as_ref().expect("serial row ok");
-            let p_row = parallel_row.as_ref().expect("par row ok");
+            let s_row = serial_rows[idx].as_ref().must("serial row ok");
+            let p_row = parallel_row.as_ref().must("par row ok");
             bstd::test::assert_eq!(p_row.touches_tls, s_row.touches_tls);
             bstd::test::assert_eq!(p_row.datums.len(), s_row.datums.len());
             for (sd, pd) in s_row.datums.iter().zip(p_row.datums.iter()) {
@@ -9807,7 +9791,7 @@ mod tests {
                             NativeAssembledRecord::Materialized(pb),
                         ) => {
                             bstd::test::assert_eq!(pb.as_slice(), sb.as_slice());
-                            let pv = read_record(pb.as_slice()).expect("read materialized");
+                            let pv = read_record(pb.as_slice()).must("read materialized");
                             bstd::test::assert_eq!(pv.position_slots(), 0);
                         }
                         (NativeAssembledRecord::Borrowed(_), NativeAssembledRecord::Materialized(_))
@@ -9825,7 +9809,7 @@ mod tests {
         let fail_key = metas[5].1;
         let err_src_1 = source(Some(fail_key));
         let err_src_4 = source(Some(fail_key));
-        let err_rows_1 = run_serial(&err_src_1).expect("returns per-row results");
+        let err_rows_1 = run_serial(&err_src_1).must("returns per-row results");
         let err_rows_4 = run_interleaved_4(&err_src_4);
         let first_err_1 = err_rows_1.iter().position(Result::is_err);
         let first_err_4 = err_rows_4.iter().position(Result::is_err);
@@ -9848,7 +9832,7 @@ mod tests {
         // Spike > NATIVE_ASSEMBLE_WORKER_KEEP (8 MiB) so worker trim() is exercised too.
         const WORKER_SPIKE_WORDS: usize = 1280 * 1024; // 10 MiB
 
-        let mut row_frame = Frame::with_reserve(32 << 20, Tag::Other).expect("row frame");
+        let mut row_frame = Frame::with_reserve(32 << 20, Tag::Other).must("row frame");
         let mut peak_steady_used = 0usize;
         let mut saw_row_spike_ok = false;
         let mut saw_row_spike_err = false;
@@ -9908,7 +9892,7 @@ mod tests {
         );
 
         // Worker batch guard must also reset + trim cleanly on both normal exit and early Err return.
-        let mut worker_frame = Some(Frame::with_reserve(32 << 20, Tag::Other).expect("worker frame"));
+        let mut worker_frame = Some(Frame::with_reserve(32 << 20, Tag::Other).must("worker frame"));
         let mut saw_worker_spike_ok = false;
         let mut saw_worker_spike_err = false;
         let mut worker_steady_peak = 0usize;
@@ -9917,7 +9901,7 @@ mod tests {
             let is_spike = batch % 4 <= 1;
             let words = if is_spike { WORKER_SPIKE_WORDS } else { WORDS_PER_ITEM };
             let res: Result<(), ()> = with_worker_frame_batch(worker_frame.as_mut(), |wf| {
-                let wf = wf.expect("worker frame present");
+                let wf = wf.must("worker frame present");
                 let _ = wf.alloc_slice_fill_with(words, |j| bstd::int::Cast::<usize, u64>::widen(batch + j));
                 if is_spike {
                     assert!(
@@ -9940,7 +9924,7 @@ mod tests {
                     saw_worker_spike_ok = true;
                 }
             }
-            let wf = worker_frame.as_ref().expect("worker frame");
+            let wf = worker_frame.as_ref().must("worker frame");
             bstd::test::assert_eq!(
                 wf.used(),
                 0,
@@ -10018,14 +10002,14 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let shared = heap.shared();
         let io = bstd::io::Io::simulated(bstd::io::SimWorld::new(3379, bstd::io::Limits::USUAL));
-        let clock = io.clock().expect("simulated clock");
-        let live_cx = io.cx(bstd::test::BUDGET, 1 << 20).expect("live cx");
-        let expired_cx = io.cx(Duration::ZERO, 1 << 20).expect("expired cx");
+        let clock = io.clock().must("simulated clock");
+        let live_cx = io.cx(bstd::test::BUDGET, 1 << 20).must("live cx");
+        let expired_cx = io.cx(Duration::ZERO, 1 << 20).must("expired cx");
 
         let gate = CompileGate::new_in(shared);
         let _leader = gate
             .acquire_capped(&live_cx, &clock, 4, Some(1))
-            .expect("leader acquires compile gate");
+            .must("leader acquires compile gate");
         let err = match gate.acquire_capped(&expired_cx, &clock, 4, None) {
             Ok(_) => panic!("second waiter must not acquire gate while warmup leader holds it"),
             Err(err) => err,
@@ -10056,13 +10040,13 @@ mod tests {
         let heap = blaze_own::testing::heap();
         let base = blaze_core::temp::TempDir::for_test("blaze-wave-linux-run-");
         let tmp = base.path();
-        let tmp_str = tmp.to_str().expect("utf8 tmp");
+        let tmp_str = tmp.to_str().must("utf8 tmp");
         let Ok(paths) = blaze_proc_macro::clang_shelf::resolve_shelf_paths(tmp_str, host) else {
             return;
         };
-        let io = bstd::test::native(tmp).expect("native io");
-        let cx = io.cx(bstd::test::BUDGET, 4 << 20).expect("native cx");
-        let root_dir = io.fs().expect("fs").root();
+        let io = bstd::test::native(tmp).must("native io");
+        let cx = io.cx(bstd::test::BUDGET, 4 << 20).must("native cx");
+        let root_dir = io.fs().must("fs").root();
         let ensure_dir = |rel: &str| {
             let mut prefix = blaze_own::String::new_in(heap.alloc());
             for seg in rel.split('/') {
@@ -10073,7 +10057,7 @@ mod tests {
                     prefix.push('/');
                 }
                 prefix.push_str(seg);
-                let p = bstd::path::Path::new(prefix.as_str()).expect("valid relative dir path");
+                let p = bstd::path::Path::new(prefix.as_str()).must("valid relative dir path");
                 match root_dir.make_dir(&cx, &p, bstd::fs::Durable::No) {
                     Ok(_) => {}
                     Err(err) if err.kind == bstd::fs::FsKind::Exists => {}
@@ -10085,7 +10069,7 @@ mod tests {
             if let Some((parent, _)) = rel.rsplit_once('/') {
                 ensure_dir(parent);
             }
-            let p = bstd::path::Path::new(rel).expect("valid relative file path");
+            let p = bstd::path::Path::new(rel).must("valid relative file path");
             root_dir
                 .publish_unsynced(
                     &cx,
@@ -10093,7 +10077,7 @@ mod tests {
                     bstd::fs::Content::bytes(b"#!/bin/sh\n"),
                     bstd::fs::Unsynced::No,
                 )
-                .expect("write stub file");
+                .must("write stub file");
         };
 
         let store = tmp.join("store");
@@ -10118,7 +10102,7 @@ mod tests {
         write_stub(shim_rel.as_str());
 
         let fs_root =
-            blaze_proc_macro::record::open_fs_root_from_io(&cx, &io, tmp_str).expect("fs root");
+            blaze_proc_macro::record::open_fs_root_from_io(&cx, &io, tmp_str).must("fs root");
 
         // (1) Missing exe_dir must fail explicitly as HostToolUnavailable (zero ambient current_exe).
         let wave_no_exe = NativeWaveCache::new_in(heap.shared());
@@ -10143,7 +10127,7 @@ mod tests {
         // (2) Valid offline shelf + exe_dir opens DepLinuxNativeRun once and coalesces repeat calls.
         let wave = NativeWaveCache::new_in(heap.shared());
         let env = NativeHostEnv {
-            exe_dir: Ok(bin_dir.to_str().expect("utf8 bin dir")),
+            exe_dir: Ok(bin_dir.to_str().must("utf8 bin dir")),
             shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
             cert_file: None,
             cert_dir: None,
@@ -10151,10 +10135,10 @@ mod tests {
         };
         let run1 = wave
             .linux_native_run_for_script(&cx, &store, host, 2, blaze_own::Share::share(&fs_root), env, heap, false)
-            .expect("first wave linux_native_run succeeds");
+            .must("first wave linux_native_run succeeds");
         let run2 = wave
             .linux_native_run_for_script(&cx, &store, host, 2, fs_root, env, heap, false)
-            .expect("second wave linux_native_run coalesces");
+            .must("second wave linux_native_run coalesces");
         assert!(
             OwnArc::ptr_eq(&run1, &run2),
             "NativeWaveCache::linux_native_run must coalesce concurrent/repeat callers onto one instance"
@@ -10165,7 +10149,7 @@ mod tests {
         );
         assert!(!run1.setting().sdk_version.is_empty());
         wave.verify_linux_native_run_unchanged(host, heap.alloc())
-            .expect("unchanged Linux host sysroot passes live revalidation");
+            .must("unchanged Linux host sysroot passes live revalidation");
 
         drop(run2);
         drop(run1);
@@ -10179,11 +10163,11 @@ mod tests {
         use std::collections::HashMap;
 
         let heap = blaze_own::testing::heap();
-        let frame = Frame::new(Tag::Other).expect("frame");
+        let frame = Frame::new(Tag::Other).must("frame");
         let erased = Erased::new(&frame);
         let bump = erased.bump();
         let alloc = erased.handle();
-        let edition = edition::PackageEdition::of_manifest("2021").expect("2021 edition");
+        let edition = edition::PackageEdition::of_manifest("2021").must("2021 edition");
         let lock_text = b"version = 3\n\
 \n\
 [[package]]\n\
@@ -10213,14 +10197,14 @@ name = \"tainted_reg\"\n\
 version = \"0.1.0\"\n\
 source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
 checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\n";
-        let lock = Lock::read(lock_text, alloc).expect("parse Cargo.lock");
+        let lock = Lock::read(lock_text, alloc).must("parse Cargo.lock");
         let pkg_id = |name: &str| {
             let idx = lock
                 .packages
                 .iter()
                 .position(|p| p.name.as_str() == name)
-                .expect("package in lock");
-            LockId(u32::try_from(idx).expect("small lock id"))
+                .must("package in lock");
+            LockId(u32::try_from(idx).must("small lock id"))
         };
         let mk = |name: &str, ver: &str, kind, deps: &[(&str, u32)]| {
             host_unit(alloc, edition, pkg_id(name), name, ver, kind, deps)
@@ -10257,7 +10241,7 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
                     dep_script_bytes: &scripts,
                 },
                 alloc,
-            ).expect("compute native unit keys")
+            ).must("compute native unit keys")
         };
         let order_a = [UnitId(0), UnitId(1), UnitId(2), UnitId(3), UnitId(4)];
         let (keys_a, shareable_a) = keys_for(&order_a, b"cfg=wrap_proc_macro");
@@ -10290,12 +10274,12 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
 
         let heap = blaze_own::testing::heap();
         let shared = heap.shared();
-        let frame = Frame::new(Tag::Other).expect("frame");
+        let frame = Frame::new(Tag::Other).must("frame");
         let erased = Erased::new(&frame);
         let alloc = erased.handle();
         let wave = NativeWaveCache::new_in(shared);
-        let producers = crate::producers::table(b"test-shareable-dep-reuse").expect("producer table");
-        let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
+        let producers = crate::producers::table(b"test-shareable-dep-reuse").must("producer table");
+        let edition = edition::PackageEdition::of_manifest("2024").must("2024 edition");
         let builder = Builder {
             isa: Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
             tier: TierName::Fast,
@@ -10317,9 +10301,9 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         let quote_item = item_in_crate(quote_crate, 3);
         let other_item = item_in_crate(other_crate, 5);
         let std_item = item_in_crate(std_crate, 9);
-        let (_, syn_name) = encode_bare_instance(syn_item, alloc).expect("syn instance");
-        let (_, std_name) = encode_bare_instance(std_item, alloc).expect("std instance");
-        let (_, pm_name) = encode_bare_instance(pm_a_item, alloc).expect("proc-macro instance");
+        let (_, syn_name) = encode_bare_instance(syn_item, alloc).must("syn instance");
+        let (_, std_name) = encode_bare_instance(std_item, alloc).must("std instance");
+        let (_, pm_name) = encode_bare_instance(pm_a_item, alloc).must("proc-macro instance");
 
         // DAG: syn (1) -> quote (2); other (3) is an incomparable sibling dep; std (4) is lang.
         let keys_a = [pm_a, syn_crate, quote_crate, other_crate, std_crate];
@@ -10346,8 +10330,8 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         assert_eq!(ids_a.class(syn_item), CodeClass::Toolchain, "shareable dep `syn` classifies as shareable");
         assert_eq!(ids_a.class(pm_a_item), CodeClass::Program, "root proc-macro stays unshared Program");
         assert_eq!(
-            ids_a.body_check(syn_item).expect("syn body key").key,
-            ids_b.body_check(syn_item).expect("syn body key").key,
+            ids_a.body_check(syn_item).must("syn body key").key,
+            ids_b.body_check(syn_item).must("syn body key").key,
             "identical `syn` item must produce identical BodyId across two distinct proc-macros"
         );
 
@@ -10392,22 +10376,22 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         store_a.set_next_put_owner(syn_item, syn_name.as_slice(), None);
         store_a
             .put(CodeClass::Toolchain, syn_content_key, syn_entry.as_slice())
-            .expect("put shareable syn entry");
+            .must("put shareable syn entry");
         store_a
             .point(CodeClass::Toolchain, syn_ptr_key, syn_content_key)
-            .expect("point shareable syn entry");
+            .must("point shareable syn entry");
         store_a.set_next_put_owner(std_item, std_name.as_slice(), None);
         store_a
             .put(CodeClass::Toolchain, mono_content_key, std_mono_syn_entry.as_slice())
-            .expect("put std-over-syn entry");
+            .must("put std-over-syn entry");
         store_a
             .point(CodeClass::Toolchain, mono_ptr_key, mono_content_key)
-            .expect("point std-over-syn entry");
+            .must("point std-over-syn entry");
 
         // In-wave Rule-23 hit assertion: second proc-macro hits directly in SharedNativeCodeCache.
         let hits_before = wave.shared_code_for(part).hit_count();
         assert!(
-            store_b.get(syn_content_key).expect("cross-proc-macro syn get").is_some(),
+            store_b.get(syn_content_key).must("cross-proc-macro syn get").is_some(),
             "second proc-macro must hit `syn` CodeRecord directly in SharedNativeCodeCache"
         );
         assert!(
@@ -10429,13 +10413,13 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         );
         let syn_dep_path = dep_path(syn_crate);
         wave.toolchain
-            .save_shard_to_disk_if_dirty(super::CodeShard::Toolchain, &tc_path).expect("save shard");
+            .save_shard_to_disk_if_dirty(super::CodeShard::Toolchain, &tc_path).must("save shard");
         assert!(
             !tc_path.exists(),
             "third-party dep entries must NOT pollute the strict toolchain shard"
         );
         wave.shared_code_for(part)
-            .save_shard_to_disk_if_dirty(super::CodeShard::Dep(syn_crate), &syn_dep_path).expect("save shard");
+            .save_shard_to_disk_if_dirty(super::CodeShard::Dep(syn_crate), &syn_dep_path).must("save shard");
         assert!(
             syn_dep_path.is_file(),
             "shareable dep `syn` must persist to its own per-dep shard under native-code-v2/deps/"
@@ -10446,7 +10430,7 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         let wave2 = NativeWaveCache::new_in(shared);
         let loaded = wave2
             .shared_code_for(part)
-            .load_shard_from_disk_once(super::CodeShard::Dep(syn_crate), &syn_dep_path).expect("load shard");
+            .load_shard_from_disk_once(super::CodeShard::Dep(syn_crate), &syn_dep_path).must("load shard");
         assert!(loaded, "fresh command must load persisted `syn` dep shard from disk");
         assert!(
             wave2.shared_code_for(part).disk_loaded_entry_count() >= 2,
@@ -10454,16 +10438,16 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         );
         let store_cmd2 = WaveCodeStore::new(&wave2, &ids_b, &frame, alloc, heap.alloc());
         assert_eq!(
-            store_cmd2.pointed(syn_ptr_key).expect("cmd2 syn ptr"),
+            store_cmd2.pointed(syn_ptr_key).must("cmd2 syn ptr"),
             Some(syn_content_key),
             "fresh command must resolve `syn` pointer from disk shard"
         );
         assert!(
-            store_cmd2.get(syn_content_key).expect("cmd2 syn entry").is_some(),
+            store_cmd2.get(syn_content_key).must("cmd2 syn entry").is_some(),
             "fresh command must hit `syn` CodeRecord from disk shard"
         );
         assert!(
-            store_cmd2.get(mono_content_key).expect("cmd2 mono entry").is_some(),
+            store_cmd2.get(mono_content_key).must("cmd2 mono entry").is_some(),
             "fresh command must hit `std<syn>` CodeRecord from disk shard"
         );
         assert!(
@@ -10483,7 +10467,7 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         assert!(
             !wave3
                 .shared_code_for(part)
-                .load_shard_from_disk_once(super::CodeShard::Dep(syn_mutated), &syn_mutated_path).expect("load shard"),
+                .load_shard_from_disk_once(super::CodeShard::Dep(syn_mutated), &syn_mutated_path).must("load shard"),
             "mutated dep shard path must miss cleanly with zero stale hits"
         );
         assert_eq!(wave3.shared_code_for(part).hit_count(), 0);
@@ -10493,9 +10477,9 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         store_a.set_next_put_owner(pm_a_item, pm_name.as_slice(), None);
         store_a
             .put(CodeClass::Toolchain, impure_key, impure_entry.as_slice())
-            .expect("local put for root-tainted entry");
+            .must("local put for root-tainted entry");
         assert!(
-            store_b.get(impure_key).expect("cross-proc-macro impure get").is_none(),
+            store_b.get(impure_key).must("cross-proc-macro impure get").is_none(),
             "entry reading root proc-macro A must NEVER leak to proc-macro B"
         );
 
@@ -10535,7 +10519,7 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         super::save_cached_dep_scope_to_disk(&scope_path, &cached, shared);
         assert!(scope_path.is_file(), "shareable dep scope must persist under native-code-v2/scopes/");
         let disk_loaded_scope = super::load_cached_dep_scope_from_disk(&scope_path, shared)
-            .expect("disk-persisted dep scope must round-trip cleanly");
+            .must("disk-persisted dep scope must round-trip cleanly");
         assert_eq!(disk_loaded_scope.exports.as_ref(), b"exp");
         assert_eq!(disk_loaded_scope.names.as_ref(), b"nm");
         assert_eq!(disk_loaded_scope.files.len(), 1);
@@ -10544,16 +10528,16 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         assert_eq!(disk_loaded_scope.origins.len(), 1);
 
         // Corrupt 1 byte -> BLAKE3 trailer check must reject.
-        let mut raw = std::fs::read(&scope_path).expect("read scope blob");
+        let mut raw = std::fs::read(&scope_path).must("read scope blob");
         raw[10] ^= 0xff;
-        std::fs::write(&scope_path, &raw).expect("write corrupted scope blob");
+        std::fs::write(&scope_path, &raw).must("write corrupted scope blob");
         assert!(
             super::load_cached_dep_scope_from_disk(&scope_path, shared).is_none(),
             "corrupted dep scope shard must be rejected by BLAKE3 verification"
         );
 
         wave.dep_scopes().insert(syn_crate, cached);
-        let got = wave.dep_scopes().get(syn_crate).expect("wave dep scope hit");
+        let got = wave.dep_scopes().get(syn_crate).must("wave dep scope hit");
         assert_eq!(got.exports.as_ref(), b"exp");
         assert_eq!(got.names.as_ref(), b"nm");
     }
@@ -10596,7 +10580,7 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
             }
         }
 
-        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("frame");
+        let frame = Frame::with_reserve(1 << 20, Tag::Other).must("frame");
         // Control: the old `LinuxSysrootEnv::default()` returned `Ok(None)` on non-FHS NixOS.
         assert_eq!(
             crate::sdk::resolve_linux_host_sysroot_on(
@@ -10639,13 +10623,13 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
 
         let heap = blaze_own::testing::heap();
         let shared = heap.shared();
-        let frame = Frame::new(Tag::Other).expect("frame");
+        let frame = Frame::new(Tag::Other).must("frame");
         let erased = Erased::new(&frame);
         let alloc = erased.handle();
         let tmp_dir = blaze_core::temp::TempDir::for_test("blaze-w26a-point-persist-");
 
-        let producers = crate::producers::table(b"w26a-point-persist").expect("producer table");
-        let edition = edition::PackageEdition::of_manifest("2024").expect("2024");
+        let producers = crate::producers::table(b"w26a-point-persist").must("producer table");
+        let edition = edition::PackageEdition::of_manifest("2024").must("2024");
         let builder = Builder {
             isa: Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::Linux },
             tier: TierName::Reference,
@@ -10685,24 +10669,24 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         let content_key = blaze_ladder::code_records::content_key(payload);
         // Command 1 saves `content_key` + `call_site_key_1` to `native-code-v2/deps/`.
         let cmd1 = SharedNativeCodeCache::new_in(shared);
-        cmd1.put_in_shard(content_key, payload, dep_shard).expect("put syn entry");
+        cmd1.put_in_shard(content_key, payload, dep_shard).must("put syn entry");
         cmd1.point_in_shard(call_site_key_1, content_key, dep_shard);
-        cmd1.save_shard_to_disk_if_dirty(dep_shard, &dep_path).expect("dep shard");
+        cmd1.save_shard_to_disk_if_dirty(dep_shard, &dep_path).must("dep shard");
         assert!(dep_path.is_file());
 
         let wave = NativeWaveCache::new_in(shared);
         let cmd2 = wave.shared_code_for(part);
-        assert!(cmd2.load_shard_from_disk_once(dep_shard, &dep_path).expect("dep shard"));
+        assert!(cmd2.load_shard_from_disk_once(dep_shard, &dep_path).must("dep shard"));
         let mut store2 = WaveCodeStore::new(&wave, &ids, &frame, alloc, heap.alloc());
         store2
             .point(CodeClass::Toolchain, call_site_key_2, content_key)
-            .expect("point to disk-loaded entry");
+            .must("point to disk-loaded entry");
         bstd::test::assert_eq!(cmd2.pointed(call_site_key_2), Some(content_key));
-        cmd2.save_shard_to_disk_if_dirty(dep_shard, &dep_path).expect("dep shard");
+        cmd2.save_shard_to_disk_if_dirty(dep_shard, &dep_path).must("dep shard");
 
         // Command 3 reloads from disk and observes `call_site_key_2` immediately!
         let cmd3 = SharedNativeCodeCache::new_in(shared);
-        assert!(cmd3.load_shard_from_disk_once(dep_shard, &dep_path).expect("dep shard"));
+        assert!(cmd3.load_shard_from_disk_once(dep_shard, &dep_path).must("dep shard"));
         bstd::test::assert_eq!(cmd3.pointed(call_site_key_1), Some(content_key));
         bstd::test::assert_eq!(cmd3.pointed(call_site_key_2), Some(content_key));
 
@@ -10715,39 +10699,39 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         use std::fs;
 
         let temp = blaze_core::temp::TempDir::for_test("blaze-native-reads-");
-        let base = temp.path().canonicalize().expect("canonical temp");
+        let base = temp.path().canonicalize().must("canonical temp");
         let ws = base.join("workspace");
         let pkg = ws.join("script");
         let dep = ws.join("dep");
         let external = base.join("vendor/one/dep");
         let sibling = base.join("vendor/two/dep");
         for dir in [&pkg, &dep, &external, &sibling] {
-            fs::create_dir_all(dir).expect("package");
+            fs::create_dir_all(dir).must("package");
         }
-        fs::write(pkg.join("Cargo.toml"), "[package]\nname = 'script'\n").expect("manifest");
-        fs::write(pkg.join("build.rs"), r#"include_str!("candidate");"#).expect("script");
-        fs::write(pkg.join("data"), b"own").expect("package input");
-        fs::write(external.join("data"), b"external").expect("external input");
-        let (_, seed) = super::script_unit::script_files_digest_with_reads(&pkg, "build.rs").expect("scan");
-        let reads = NativeReads::new(Some(pkg.clone()), ws.clone(), seed).expect("roots");
-        reads.bind_external([external.as_path(), sibling.as_path()]).expect("common vendor root");
+        fs::write(pkg.join("Cargo.toml"), "[package]\nname = 'script'\n").must("manifest");
+        fs::write(pkg.join("build.rs"), r#"include_str!("candidate");"#).must("script");
+        fs::write(pkg.join("data"), b"own").must("package input");
+        fs::write(external.join("data"), b"external").must("external input");
+        let (_, seed) = super::script_unit::script_files_digest_with_reads(&pkg, "build.rs").must("scan");
+        let reads = NativeReads::new(Some(pkg.clone()), ws.clone(), seed).must("roots");
+        reads.bind_external([external.as_path(), sibling.as_path()]).must("common vendor root");
         assert_eq!(reads.read(&sibling, "data"), None);
-        assert_eq!(reads.read(&ws, "script/data").expect("member read"), b"own");
+        assert_eq!(reads.read(&ws, "script/data").must("member read"), b"own");
         assert_eq!(reads.read(&dep, "data"), None);
-        assert_eq!(reads.read(&external, "data").expect("external read"), b"external");
+        assert_eq!(reads.read(&external, "data").must("external read"), b"external");
         let mut expected = ReadSet::default();
-        expected.record(ReadScope::Package, "candidate", None).expect("candidate");
-        expected.record(ReadScope::Package, "data", Some(b"own")).expect("package");
-        expected.record(ReadScope::Workspace, "dep/data", None).expect("workspace");
-        expected.record(ReadScope::External, "one/dep/data", Some(b"external")).expect("external");
-        expected.record(ReadScope::External, "two/dep/data", None).expect("absent sibling");
+        expected.record(ReadScope::Package, "candidate", None).must("candidate");
+        expected.record(ReadScope::Package, "data", Some(b"own")).must("package");
+        expected.record(ReadScope::Workspace, "dep/data", None).must("workspace");
+        expected.record(ReadScope::External, "one/dep/data", Some(b"external")).must("external");
+        expected.record(ReadScope::External, "two/dep/data", None).must("absent sibling");
         let sidecar = expected.sidecar_bytes(|scope| Ok(match scope {
             ReadScope::Package => pkg.clone(),
             ReadScope::Workspace => ws.clone(),
             ReadScope::External => base.join("vendor"),
             ReadScope::Pack => unreachable!(),
-        })).expect("expected sidecar");
-        assert_eq!(reads.finish().expect("captured sidecar"), sidecar);
+        })).must("expected sidecar");
+        assert_eq!(reads.finish().must("captured sidecar"), sidecar);
     }
 
     #[test]
@@ -10755,13 +10739,13 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
         use super::{NativeReads, ReadSet, SelfCompileError};
 
         let temp = blaze_core::temp::TempDir::for_test("blaze-native-conflict-");
-        let dir = temp.path().canonicalize().expect("canonical temp");
-        let capture = || NativeReads::new(None, dir.clone(), ReadSet::default()).expect("roots");
+        let dir = temp.path().canonicalize().must("canonical temp");
+        let capture = || NativeReads::new(None, dir.clone(), ReadSet::default()).must("roots");
         let conflict = capture();
         let stale = capture();
         assert_eq!(conflict.read(&dir, "data"), None);
         assert_eq!(stale.read(&dir, "data"), None);
-        std::fs::write(dir.join("data"), b"appeared").expect("create input");
+        std::fs::write(dir.join("data"), b"appeared").must("create input");
         assert_eq!(conflict.read(&dir, "data"), None);
         assert!(matches!(conflict.check_error(), Err(SelfCompileError::StoreError(message))
             if message.contains("conflicting include reads")));
@@ -10773,12 +10757,12 @@ checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\
     #[test]
     fn native_reads_reject_links_before_returning_bytes() {
         let temp = blaze_core::temp::TempDir::for_test("blaze-native-links-");
-        let dir = temp.path().canonicalize().expect("canonical temp");
-        std::fs::write(dir.join("input"), b"content").expect("write input");
-        std::os::unix::fs::symlink("input", dir.join("leaf")).expect("leaf link");
-        std::os::unix::fs::symlink(".", dir.join("parent")).expect("parent link");
+        let dir = temp.path().canonicalize().must("canonical temp");
+        std::fs::write(dir.join("input"), b"content").must("write input");
+        std::os::unix::fs::symlink("input", dir.join("leaf")).must("leaf link");
+        std::os::unix::fs::symlink(".", dir.join("parent")).must("parent link");
         for name in ["leaf", "parent/input"] {
-            let reads = super::NativeReads::new(None, dir.clone(), super::ReadSet::default()).expect("root");
+            let reads = super::NativeReads::new(None, dir.clone(), super::ReadSet::default()).must("root");
             assert_eq!(reads.read(&dir, name), None);
             assert!(reads.finish().is_err());
         }

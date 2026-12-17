@@ -406,11 +406,12 @@ fn scan_stage2_unsafe_tokens(text: &str) -> Option<(usize, usize, &'static str)>
                 return Some((p_start, end, "`unsafe` block"));
             }
             if token.kind == TokenKind::Ident {
-                match slice {
-                    "fn" => return Some((p_start, end, "`unsafe fn`")),
-                    "impl" => return Some((p_start, end, "`unsafe impl`")),
-                    "trait" => return Some((p_start, end, "`unsafe trait`")),
-                    _ => {}
+                if slice == "fn" {
+                    return Some((p_start, end, "`unsafe fn`"));
+                } else if slice == "impl" {
+                    return Some((p_start, end, "`unsafe impl`"));
+                } else if slice == "trait" {
+                    return Some((p_start, end, "`unsafe trait`"));
                 }
             }
         }
@@ -13007,14 +13008,16 @@ where
 /// the entry's own findings' ranges are said as tokens of ([`FoundAt`]). `Err`: the line cannot
 /// be said as a finding, and why (the body is then not checked whole: rule 3).
 fn found_of<'s>(line: &Line<'_>, written: Option<Unplaced<'_>>, item: Option<(&str, blaze_surface::Edition)>, scratch: &'s Frame) -> Result<Option<BodyFinding<'s>>, &'static str> {
+    use blaze_driver::diag_witness::{FindingKind, classify_code};
+
     if let SaidWhat::Type { code: SYNTAX_CODE } = &line.what {
         return syntax_found(line, written, item, scratch).map(Some);
     }
     let (rule, code) = match &line.what {
-        SaidWhat::Type { code } if *code == blaze_typeck::DiagCode::BlazeEditionForget.code() => {
-            (crate::lints::number_of(blaze_lint::Rule::BlazeEditionForget), None)
-        }
-        SaidWhat::Type { code } => (crate::body_types::TYPES, Some(*code)),
+        SaidWhat::Type { code } => match classify_code(code).map(|d| d.kind) {
+            Some(FindingKind::Lint(rule)) => (crate::lints::number_of(rule), None),
+            Some(FindingKind::EditionError | FindingKind::TypeError) | None => (crate::body_types::TYPES, Some(*code)),
+        },
         SaidWhat::Borrow { code } => (crate::body_types::BORROWS, Some(*code)),
         SaidWhat::Lint { lint } => match blaze_lint::Rule::from_name(lint) {
             Some(rule) => (crate::lints::number_of(rule), None),

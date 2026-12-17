@@ -485,11 +485,12 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     /// `body` is `Some` while `check_one` made it and `done` has not dropped it.
     fn function(&self, i: usize) -> Option<FnFacts<'_>> {
         self.rows.cols.get(i).and_then(|row| {
+            let head = self.store.fns.get(row.key);
             Some(FnFacts {
                 key: *row.key,
                 path: self.rows.str(*row.path)?,
                 at: *row.at,
-                text: self.store.fns.get(row.key).map_or("", |h| h.text),
+                text: head.map_or("", |h| h.text),
                 kind: *row.kind,
                 abi: *row.abi,
                 symbol: self.rows.str(*row.symbol)?,
@@ -498,10 +499,14 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
                     None => None,
                 },
                 body: self.live_of(i).map(|l| (&*l.made.typeck, &l.lits.texts)),
-                const_fn: false,
+                const_fn: head.is_some_and(|h| h.front_function().is_const_fn),
                 condition: false,
             })
         })
+    }
+
+    fn const_eval_call_decision(&self, caller: ItemKey, callee: ItemKey) -> Option<blaze_driver::world_hooks::ConstCallDecision> {
+        crate::front2::const_fn_fact::call_decision(self.front.names, &self.store, caller, callee)
     }
 
     fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_> {

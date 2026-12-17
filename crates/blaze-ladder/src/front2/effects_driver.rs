@@ -1411,7 +1411,7 @@ pub(crate) enum EffectCheckOutcome<'a> {
 
 /// Both the pre-lowering gate and the solver must treat omission as `/ {}` in Blaze.
 pub(super) fn effective_declared(declared: ItemRow, blaze_edition: Option<edition::BlazeEdition>) -> ItemRow {
-    let forces_explicit_effects = blaze_edition.is_some_and(edition::BlazeEdition::forces_explicit_effects);
+    let forces_explicit_effects = blaze_driver::edition::effect_edition(blaze_edition).is_pure_by_default();
     match declared {
         ItemRow::Unmarked if forces_explicit_effects => ItemRow::Declared(Declared::Exact(EffectSet::PURE)),
         ItemRow::Unmarked | ItemRow::Declared(_) | ItemRow::Malformed(_) | ItemRow::Trusted { .. } => declared,

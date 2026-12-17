@@ -16,6 +16,7 @@ path = "src/main.rs"
 doctest = false
 
 [dependencies]
+blaze-driver.workspace = true
 # The request machine, its records and keys, the line table and the profile.
 blaze-drive.workspace = true
 blaze-paths.workspace = true
