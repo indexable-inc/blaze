@@ -223,8 +223,9 @@ fn problem_spec_for_node(graph: &ComputeGraph, id: ComputeNodeId) -> Option<Prob
             goal: SynthGoal::MaxThroughput,
         }),
         ComputeOp::Map { .. } => {
-            let m = node.shape.dims[0].max(1);
-            let n = if node.shape.rank >= 2 { node.shape.dims[1].max(1) } else { 1 };
+            let [rows, cols, ..] = node.shape.dims;
+            let m = rows.max(1);
+            let n = if node.shape.rank >= 2 { cols.max(1) } else { 1 };
             Some(ProblemSpec { m, n, k: 1, elem_bytes, goal: SynthGoal::MaxThroughput })
         }
         ComputeOp::Fft2d { width, height, .. } => Some(ProblemSpec {
@@ -289,8 +290,16 @@ pub fn compile_end_to_end(
         Placement::Gpu | Placement::Npu => gpu_profile,
         Placement::Cpu => cpu_profile,
     };
-    let schedule = problem_spec_for_graph(&graph)
-        .and_then(|spec| synthesize_schedule(spec, target_profile).ok());
+    // Scheduling is optional. Call synthesize_graph_schedule for the specific
+    // constraint that prevented a verified schedule on this profile.
+    let schedule = match synthesize_graph_schedule(&graph, target_profile) {
+        Ok(schedule) => Some(schedule),
+        Err(SynthError::InvalidProblem
+            | SynthError::MissingFastSram
+            | SynthError::MissingMainMemory
+            | SynthError::InvalidProfile
+            | SynthError::NoFeasibleSchedule) => None,
+    };
 
     Ok(CompiledCompute {
         graph: LinearGuard::dismiss(graph),
@@ -345,41 +354,41 @@ impl<'g, 'src> LowerCtx<'g, 'src> {
     }
 
     fn bind_node(&mut self, name: &'src str, id: ComputeNodeId) -> Result<(), FrontendError> {
-        for slot in &mut self.bindings[..self.binding_len] {
+        for slot in self.bindings.iter_mut().take(self.binding_len) {
             if slot.0 == name {
                 slot.1 = id;
                 return Ok(());
             }
         }
-        if self.binding_len >= MAX_BINDINGS {
-            return Err(FrontendError::TooManyBindings { max: MAX_BINDINGS });
-        }
-        self.bindings[self.binding_len] = (name, id);
+        let slot = self.bindings.get_mut(self.binding_len)
+            .ok_or(FrontendError::TooManyBindings { max: MAX_BINDINGS })?;
+        *slot = (name, id);
         self.binding_len += 1;
         Ok(())
     }
 
     fn lookup_node(&self, name: &str) -> Option<ComputeNodeId> {
-        self.bindings[..self.binding_len].iter().rev().find(|(k, _)| *k == name).map(|(_, id)| *id)
+        self.bindings.iter().take(self.binding_len).rev()
+            .find(|(k, _)| *k == name)
+            .map(|(_, id)| *id)
     }
 
     fn bind_const(&mut self, name: &'src str, val: ConstVal) -> Result<(), FrontendError> {
-        for slot in &mut self.consts[..self.const_len] {
+        for slot in self.consts.iter_mut().take(self.const_len) {
             if slot.0 == name {
                 slot.1 = val;
                 return Ok(());
             }
         }
-        if self.const_len >= MAX_CONSTANTS {
-            return Err(FrontendError::TooManyConstants { max: MAX_CONSTANTS });
-        }
-        self.consts[self.const_len] = (name, val);
+        let slot = self.consts.get_mut(self.const_len)
+            .ok_or(FrontendError::TooManyConstants { max: MAX_CONSTANTS })?;
+        *slot = (name, val);
         self.const_len += 1;
         Ok(())
     }
 
     fn lookup_int_const(&self, name: &str) -> Option<u32> {
-        self.consts[..self.const_len].iter().rev().find_map(|(k, v)| {
+        self.consts.iter().take(self.const_len).rev().find_map(|(k, v)| {
             if *k == name {
                 match *v {
                     ConstVal::Int(n) => Some(n),
@@ -392,7 +401,7 @@ impl<'g, 'src> LowerCtx<'g, 'src> {
     }
 
     fn lookup_float_const(&self, name: &str) -> Option<f32> {
-        self.consts[..self.const_len].iter().rev().find_map(|(k, v)| {
+        self.consts.iter().take(self.const_len).rev().find_map(|(k, v)| {
             if *k == name {
                 match *v {
                     ConstVal::Float(f) => Some(f),
@@ -808,10 +817,8 @@ fn parse_input_decl<'src>(
         let mut rank = 0usize;
         let line = p.line;
         loop {
-            if rank >= 4 {
-                return Err(FrontendError::UnsupportedShape { line });
-            }
-            dims[rank] = p.parse_dim(ctx)?;
+            let slot = dims.get_mut(rank).ok_or(FrontendError::UnsupportedShape { line })?;
+            *slot = p.parse_dim(ctx)?;
             rank += 1;
             if !p.eat_byte(b',') {
                 break;
@@ -1102,12 +1109,19 @@ fn lower_grad_builtin(
     // used only by other gradients cannot cause a spurious refusal.
     *remap.as_mut_slice().get_mut(grad_in_rev.index()).ok_or(invalid)? = Some(grad_in_rev);
     for (idx, node) in rev_nodes.iter().enumerate().rev() {
-        if remap[idx].is_some() {
-            node.op.for_each_input(|input| remap[input.index()] = Some(input));
+        if remap.get(idx).ok_or(invalid)?.is_some() {
+            let mut marked = Ok(());
+            node.op.for_each_input(|input| {
+                match remap.as_mut_slice().get_mut(input.index()) {
+                    Some(entry) => *entry = Some(input),
+                    None => marked = Err(invalid),
+                }
+            });
+            marked?;
         }
     }
     for (idx, node) in rev_nodes.iter().enumerate() {
-        if remap[idx].is_none() {
+        if remap.get(idx).ok_or(invalid)?.is_none() {
             continue;
         }
         let mapped = match node.op {
@@ -1181,10 +1195,8 @@ fn parse_indexed_ref<'src>(
     let mut indices = [""; 4];
     let mut rank = 0usize;
     loop {
-        if rank >= 4 {
-            return Err(FrontendError::UnsupportedShape { line });
-        }
-        indices[rank] = p.parse_ident()?;
+        let slot = indices.get_mut(rank).ok_or(FrontendError::UnsupportedShape { line })?;
+        *slot = p.parse_ident()?;
         rank += 1;
         if !p.eat_byte(b',') {
             break;
@@ -1214,13 +1226,11 @@ fn parse_for_comprehension<'src>(
     let mut outer = [LoopDim { var: "", extent: 0 }; 4];
     let mut outer_len = 0usize;
     loop {
-        if outer_len >= 4 {
-            return Err(FrontendError::UnsupportedShape { line });
-        }
+        let slot = outer.get_mut(outer_len).ok_or(FrontendError::UnsupportedShape { line })?;
         let var = p.parse_ident()?;
         p.expect_byte(b':', "`:`")?;
         let extent = p.parse_dim(ctx)?;
-        outer[outer_len] = LoopDim { var, extent };
+        *slot = LoopDim { var, extent };
         outer_len += 1;
         if !p.eat_byte(b',') {
             break;
@@ -1230,7 +1240,8 @@ fn parse_for_comprehension<'src>(
     p.expect_byte(b'{', "`{`")?;
 
     let body_line = p.line;
-    let result = parse_for_body(p, ctx, policy, &outer[..outer_len], body_line)?;
+    let dims = outer.get(..outer_len).ok_or(FrontendError::UnsupportedShape { line })?;
+    let result = parse_for_body(p, ctx, policy, dims, body_line)?;
 
     p.expect_byte(b'}', "`}`")?;
     Ok(result)
@@ -1316,7 +1327,7 @@ fn lower_reduction_body<'src>(
     line: usize,
 ) -> Result<ComputeNodeId, FrontendError> using alloc: Alloc<'_> {
     // 2D outer `[i: M, j: N]` + `sum[k: K](lhs[...] * rhs[...])` -> MatMul!
-    if outer.len() == 2 && monoid == MonoidOp::Add {
+    if let ([row, col], MonoidOp::Add) = (outer, monoid) {
         let lhs = parse_indexed_ref(p, ctx)?;
         p.expect_byte(b'*', "`*`")?;
         let rhs = parse_indexed_ref(p, ctx)?;
@@ -1324,16 +1335,14 @@ fn lower_reduction_body<'src>(
         if lhs.rank != 2 || rhs.rank != 2 {
             return Err(FrontendError::UnsupportedShape { line });
         }
-        let row_var = outer[0].var;
-        let col_var = outer[1].var;
-        let k_var = red.var;
-
-        if lhs.indices[0] != row_var || lhs.indices[1] != k_var {
+        let [lhs_row, lhs_col, ..] = lhs.indices;
+        let [rhs_row, rhs_col, ..] = rhs.indices;
+        if lhs_row != row.var || lhs_col != red.var {
             return Err(FrontendError::UnsupportedShape { line });
         }
-        let transpose_rhs = if rhs.indices[0] == k_var && rhs.indices[1] == col_var {
+        let transpose_rhs = if rhs_row == red.var && rhs_col == col.var {
             false
-        } else if rhs.indices[0] == col_var && rhs.indices[1] == k_var {
+        } else if rhs_row == col.var && rhs_col == red.var {
             true
         } else {
             return Err(FrontendError::UnsupportedShape { line });
@@ -1345,11 +1354,11 @@ fn lower_reduction_body<'src>(
         let Some(rhs_node) = ctx.graph.node(rhs.node) else {
             return Err(FrontendError::UnknownIdentifier { line });
         };
-        let expected_lhs = Shape::d2(outer[0].extent, red.extent);
+        let expected_lhs = Shape::d2(row.extent, red.extent);
         let expected_rhs = if transpose_rhs {
-            Shape::d2(outer[1].extent, red.extent)
+            Shape::d2(col.extent, red.extent)
         } else {
-            Shape::d2(red.extent, outer[1].extent)
+            Shape::d2(red.extent, col.extent)
         };
         if lhs_node.shape != expected_lhs || rhs_node.shape != expected_rhs {
             return Err(FrontendError::UnsupportedShape { line });
@@ -1359,20 +1368,21 @@ fn lower_reduction_body<'src>(
     }
 
     // 1D outer `[i: M]` + `op[j: N](expr)` -> Reduce (optionally preceded by inline Map).
-    if outer.len() == 1 {
-        let dims_row_major = [outer[0], red];
-        let dims_col_major = [red, outer[0]];
+    if let [dim] = outer {
+        let dims_row_major = [*dim, red];
+        let dims_col_major = [red, *dim];
 
         // Detect whether the first indexed operand uses `[i, j]` (axis 1) or `[j, i]` (axis 0).
         let save = *p;
-        let (input_id, axis) =
-            if let Ok(id) = parse_map_body_expr(p, ctx, policy, &dims_row_major, line) {
-                (id, 1u8)
-            } else {
+        let (input_id, axis) = match parse_map_body_expr(p, ctx, policy, &dims_row_major, line) {
+            Ok(id) => (id, 1u8),
+            Err(FrontendError::UnsupportedShape { .. }) => {
                 *p = save;
                 let id = parse_map_body_expr(p, ctx, policy, &dims_col_major, line)?;
                 (id, 0u8)
-            };
+            }
+            Err(error) => return Err(error),
+        };
 
         return Ok(ctx.graph.reduce(input_id, monoid, axis, policy));
     }
@@ -1470,7 +1480,9 @@ fn verify_indexed_ref(
         return Err(FrontendError::UnsupportedShape { line });
     }
     for (axis, dim) in expected_dims.iter().enumerate() {
-        if iref.indices[axis] != dim.var || node.shape.dims[axis] != dim.extent {
+        if iref.indices.get(axis) != Some(&dim.var)
+            || node.shape.dims.get(axis) != Some(&dim.extent)
+        {
             return Err(FrontendError::UnsupportedShape { line });
         }
     }

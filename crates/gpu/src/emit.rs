@@ -1369,7 +1369,7 @@ fn emit_wgsl_inner(module: &ShaderModule<'_>, out: &mut dyn Write, unified_pipel
     if sizes_binding.is_some() && shared.iter().flatten().any(|(name, _)| *name == "_gpu_sizes") {
         return Err(fmt::Error);
     }
-    if shared[0].is_some() {
+    if matches!(shared.first(), Some(Some(_))) {
         writeln!(out)?;
     }
 

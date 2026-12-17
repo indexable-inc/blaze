@@ -13,10 +13,11 @@ pub(crate) fn usize_to_u64(value: usize) -> u64 {
 pub(crate) const fn u32_to_usize(v: u32) -> usize {
     let [b0, b1, b2, b3] = v.to_le_bytes();
     let mut bytes = 0usize.to_le_bytes();
-    bytes[0] = b0;
-    bytes[1] = b1;
-    bytes[2] = b2;
-    bytes[3] = b3;
+    let [a, b, c, d, ..] = &mut bytes;
+    *a = b0;
+    *b = b1;
+    *c = b2;
+    *d = b3;
     usize::from_le_bytes(bytes)
 }
 

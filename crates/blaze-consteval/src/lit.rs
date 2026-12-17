@@ -34,7 +34,7 @@ pub(crate) fn int(text: &str) -> Result<u128, LitError> {
         [b'0', b'x', rest @ ..] => (16, rest),
         [b'0', b'o', rest @ ..] => (8, rest),
         [b'0', b'b', rest @ ..] => (2, rest),
-        _ => (10, bytes),
+        rest => (10, rest),
     };
     let mut value: u128 = 0;
     let mut any = false;
@@ -112,7 +112,7 @@ pub(crate) fn c_bytes<'a>(text: &str, alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<
         // The text before the body: `c`, `r`, the hashes and the quote.
         let start = 3 + hashes;
         if let Some(i) = body.bytes().position(|b| b == 0) {
-            return Err(LitError::InteriorNul { at: (start + i) as u32 });
+            return Err(LitError::InteriorNul { at: u32::try_from(start + i).map_err(|_| LitError::TooLarge)? });
         }
         out.extend_from_slice(body.as_bytes());
         out.push(0);
@@ -122,37 +122,37 @@ pub(crate) fn c_bytes<'a>(text: &str, alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<
     // The text before the body: `c` and the quote.
     let start = 2;
     let mut at = 0;
-    while at < body.len() {
-        if body[at] == b'\\' && body.get(at + 1) == Some(&b'\n') {
+    while let Some(&current) = body.get(at) {
+        if current == b'\\' && body.get(at + 1) == Some(&b'\n') {
             at += 2;
-            while at < body.len() && matches!(body[at], b' ' | b'\t' | b'\n' | b'\r') {
+            while matches!(body.get(at).copied(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
                 at += 1;
             }
             continue;
         }
         let here = at;
-        if body[at] == b'\\' && body.get(at + 1) == Some(&b'x') {
+        if current == b'\\' && body.get(at + 1) == Some(&b'x') {
             // A `\x` escape is one byte, past ASCII too.
-            let (c, used) = unescape_one(&body[at..], true)?;
+            let (c, used) = unescape_one(body.get(at..).ok_or(LitError::NotThatKind)?, true)?;
             at += used;
             if c == 0 {
-                return Err(LitError::InteriorNul { at: (start + here) as u32 });
+                return Err(LitError::InteriorNul { at: u32::try_from(start + here).map_err(|_| LitError::TooLarge)? });
             }
             out.push(u8::try_from(c).map_err(|_| LitError::NotThatKind)?);
-        } else if body[at] == b'\\' {
-            let (c, used) = unescape_one(&body[at..], false)?;
+        } else if current == b'\\' {
+            let (c, used) = unescape_one(body.get(at..).ok_or(LitError::NotThatKind)?, false)?;
             at += used;
             if c == 0 {
-                return Err(LitError::InteriorNul { at: (start + here) as u32 });
+                return Err(LitError::InteriorNul { at: u32::try_from(start + here).map_err(|_| LitError::TooLarge)? });
             }
             let ch = core::char::from_u32(c).ok_or(LitError::NotThatKind)?;
             let mut b = [0u8; 4];
             out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
         } else {
-            if body[at] == 0 {
-                return Err(LitError::InteriorNul { at: (start + here) as u32 });
+            if current == 0 {
+                return Err(LitError::InteriorNul { at: u32::try_from(start + here).map_err(|_| LitError::TooLarge)? });
             }
-            out.push(body[at]);
+            out.push(current);
             at += 1;
         }
     }
@@ -178,17 +178,17 @@ pub(crate) fn bytes<'a>(text: &str, alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<'a
     }
     let body = rest.strip_prefix('"').and_then(|b| b.strip_suffix('"')).ok_or(LitError::NotThatKind)?.as_bytes();
     let mut at = 0;
-    while at < body.len() {
-        if body[at] == b'\\' && body.get(at + 1) == Some(&b'\n') {
+    while let Some(&current) = body.get(at) {
+        if current == b'\\' && body.get(at + 1) == Some(&b'\n') {
             // A line continuation: the newline and the whitespace after it are skipped.
             at += 2;
-            while at < body.len() && matches!(body[at], b' ' | b'\t' | b'\n' | b'\r') {
+            while matches!(body.get(at).copied(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
                 at += 1;
             }
             continue;
         }
-        if body[at] == b'\\' {
-            let (c, used) = unescape_one(&body[at..], byte)?;
+        if current == b'\\' {
+            let (c, used) = unescape_one(body.get(at..).ok_or(LitError::NotThatKind)?, byte)?;
             at += used;
             if byte {
                 out.push(u8::try_from(c).map_err(|_| LitError::NotThatKind)?);
@@ -198,7 +198,7 @@ pub(crate) fn bytes<'a>(text: &str, alloc: Alloc<'a>) -> Result<Vec<u8, Alloc<'a
                 out.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
             }
         } else {
-            out.push(body[at]);
+            out.push(current);
             at += 1;
         }
     }
@@ -221,7 +221,7 @@ fn unescape_one(s: &[u8], byte: bool) -> Result<(u32, usize), LitError> {
         };
         let text = core::str::from_utf8(s.get(..len).ok_or(LitError::NotThatKind)?).map_err(|_| LitError::NotThatKind)?;
         let c = text.chars().next().ok_or(LitError::NotThatKind)?;
-        return Ok((c as u32, len));
+        return Ok((u32::from(c), len));
     }
     let kind = *s.get(1).ok_or(LitError::NotThatKind)?;
     Ok(match kind {

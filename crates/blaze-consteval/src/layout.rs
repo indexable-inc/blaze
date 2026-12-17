@@ -268,7 +268,7 @@ impl<A: Allocator + Clone> Layout for Layouts<A> {
         }
         let Some(w) = Layouts::tag_write(self, id, variant) else { return Ok(None) };
         let size = tag_size(w.scalar.prim, Layouts::ptr_bytes(self));
-        if w.value > blaze_build::layout::mask((size * 8) as u32) {
+        if w.value > blaze_build::layout::mask(u32::try_from(size * 8).map_err(|_| NO_ROW)?) {
             return Err(Refusal::Unsupported { what: "an enum tag outside its target word" }.into());
         }
         Ok(Some(TagWrite { offset: w.offset, size, value: w.value }))
@@ -291,7 +291,7 @@ impl<A: Allocator + Clone> Layout for Layouts<A> {
             Variants::Single { index } => Tag { at: None, decode: Decode::Single(index) },
             Variants::Multiple { tag, tag_offset, encoding, count, .. } => {
                 let size = tag_size(tag.prim, Layouts::ptr_bytes(self));
-                let mask = blaze_build::layout::mask((size * 8) as u32);
+                let mask = blaze_build::layout::mask(u32::try_from(size * 8).map_err(|_| NO_ROW)?);
                 let decode = match encoding {
                     TagEncoding::Direct => Decode::Direct { mask },
                     TagEncoding::Niche { untagged, first, last, start } => {

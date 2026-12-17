@@ -48,7 +48,8 @@ impl Mat2 {
 
     #[inline]
     pub const fn determinant(self) -> f32 {
-        self.cols[0].x * self.cols[1].y - self.cols[1].x * self.cols[0].y
+        let [a, b] = self.cols;
+        a.x * b.y - b.x * a.y
     }
 
     #[inline]
@@ -69,7 +70,8 @@ impl Mul<Vec2> for Mat2 {
     type Output = Vec2;
     #[inline]
     fn mul(self, v: Vec2) -> Vec2 {
-        self.cols[0] * v.x + self.cols[1] * v.y
+        let [a, b] = self.cols;
+        a * v.x + b * v.y
     }
 }
 
@@ -77,7 +79,8 @@ impl Mul<Mat2> for Mat2 {
     type Output = Mat2;
     #[inline]
     fn mul(self, rhs: Mat2) -> Mat2 {
-        Mat2::from_cols(self * rhs.cols[0], self * rhs.cols[1])
+        let [e, f] = rhs.cols;
+        Mat2::from_cols(self * e, self * f)
     }
 }
 
@@ -85,7 +88,8 @@ impl Mul<f32> for Mat2 {
     type Output = Mat2;
     #[inline]
     fn mul(self, s: f32) -> Mat2 {
-        Mat2::from_cols(self.cols[0] * s, self.cols[1] * s)
+        let [a, b] = self.cols;
+        Mat2::from_cols(a * s, b * s)
     }
 }
 
@@ -93,7 +97,9 @@ impl Add for Mat2 {
     type Output = Mat2;
     #[inline]
     fn add(self, rhs: Mat2) -> Mat2 {
-        Mat2::from_cols(self.cols[0] + rhs.cols[0], self.cols[1] + rhs.cols[1])
+        let [a, b] = self.cols;
+        let [e, f] = rhs.cols;
+        Mat2::from_cols(a + e, b + f)
     }
 }
 
@@ -101,7 +107,9 @@ impl Sub for Mat2 {
     type Output = Mat2;
     #[inline]
     fn sub(self, rhs: Mat2) -> Mat2 {
-        Mat2::from_cols(self.cols[0] - rhs.cols[0], self.cols[1] - rhs.cols[1])
+        let [a, b] = self.cols;
+        let [e, f] = rhs.cols;
+        Mat2::from_cols(a - e, b - f)
     }
 }
 
@@ -147,7 +155,8 @@ impl Mat3 {
 
     #[inline]
     pub fn determinant(self) -> f32 {
-        self.cols[0].dot(self.cols[1].cross(self.cols[2]))
+        let [a, b, c] = self.cols;
+        a.dot(b.cross(c))
     }
 
     #[inline]
@@ -169,7 +178,8 @@ impl Mul<Vec3> for Mat3 {
     type Output = Vec3;
     #[inline]
     fn mul(self, v: Vec3) -> Vec3 {
-        self.cols[0] * v.x + self.cols[1] * v.y + self.cols[2] * v.z
+        let [a, b, c] = self.cols;
+        a * v.x + b * v.y + c * v.z
     }
 }
 
@@ -177,7 +187,8 @@ impl Mul<Mat3> for Mat3 {
     type Output = Mat3;
     #[inline]
     fn mul(self, rhs: Mat3) -> Mat3 {
-        Mat3::from_cols(self * rhs.cols[0], self * rhs.cols[1], self * rhs.cols[2])
+        let [e, f, g] = rhs.cols;
+        Mat3::from_cols(self * e, self * f, self * g)
     }
 }
 
@@ -185,7 +196,8 @@ impl Mul<f32> for Mat3 {
     type Output = Mat3;
     #[inline]
     fn mul(self, s: f32) -> Mat3 {
-        Mat3::from_cols(self.cols[0] * s, self.cols[1] * s, self.cols[2] * s)
+        let [a, b, c] = self.cols;
+        Mat3::from_cols(a * s, b * s, c * s)
     }
 }
 
@@ -193,7 +205,9 @@ impl Add for Mat3 {
     type Output = Mat3;
     #[inline]
     fn add(self, rhs: Mat3) -> Mat3 {
-        Mat3::from_cols(self.cols[0] + rhs.cols[0], self.cols[1] + rhs.cols[1], self.cols[2] + rhs.cols[2])
+        let [a, b, c] = self.cols;
+        let [e, f, g] = rhs.cols;
+        Mat3::from_cols(a + e, b + f, c + g)
     }
 }
 
@@ -201,7 +215,9 @@ impl Sub for Mat3 {
     type Output = Mat3;
     #[inline]
     fn sub(self, rhs: Mat3) -> Mat3 {
-        Mat3::from_cols(self.cols[0] - rhs.cols[0], self.cols[1] - rhs.cols[1], self.cols[2] - rhs.cols[2])
+        let [a, b, c] = self.cols;
+        let [e, f, g] = rhs.cols;
+        Mat3::from_cols(a - e, b - f, c - g)
     }
 }
 
@@ -384,7 +400,8 @@ impl Mul<Vec4> for Mat4 {
     type Output = Vec4;
     #[inline]
     fn mul(self, v: Vec4) -> Vec4 {
-        self.cols[0] * v.x + self.cols[1] * v.y + self.cols[2] * v.z + self.cols[3] * v.w
+        let [a, b, c, d] = self.cols;
+        a * v.x + b * v.y + c * v.z + d * v.w
     }
 }
 
@@ -392,12 +409,8 @@ impl Mul<Mat4> for Mat4 {
     type Output = Mat4;
     #[inline]
     fn mul(self, rhs: Mat4) -> Mat4 {
-        Mat4::from_cols(
-            self * rhs.cols[0],
-            self * rhs.cols[1],
-            self * rhs.cols[2],
-            self * rhs.cols[3],
-        )
+        let [e, f, g, h] = rhs.cols;
+        Mat4::from_cols(self * e, self * f, self * g, self * h)
     }
 }
 
@@ -405,7 +418,8 @@ impl Mul<f32> for Mat4 {
     type Output = Mat4;
     #[inline]
     fn mul(self, s: f32) -> Mat4 {
-        Mat4::from_cols(self.cols[0] * s, self.cols[1] * s, self.cols[2] * s, self.cols[3] * s)
+        let [a, b, c, d] = self.cols;
+        Mat4::from_cols(a * s, b * s, c * s, d * s)
     }
 }
 
@@ -413,12 +427,9 @@ impl Add for Mat4 {
     type Output = Mat4;
     #[inline]
     fn add(self, rhs: Mat4) -> Mat4 {
-        Mat4::from_cols(
-            self.cols[0] + rhs.cols[0],
-            self.cols[1] + rhs.cols[1],
-            self.cols[2] + rhs.cols[2],
-            self.cols[3] + rhs.cols[3],
-        )
+        let [a, b, c, d] = self.cols;
+        let [e, f, g, h] = rhs.cols;
+        Mat4::from_cols(a + e, b + f, c + g, d + h)
     }
 }
 
@@ -426,11 +437,8 @@ impl Sub for Mat4 {
     type Output = Mat4;
     #[inline]
     fn sub(self, rhs: Mat4) -> Mat4 {
-        Mat4::from_cols(
-            self.cols[0] - rhs.cols[0],
-            self.cols[1] - rhs.cols[1],
-            self.cols[2] - rhs.cols[2],
-            self.cols[3] - rhs.cols[3],
-        )
+        let [a, b, c, d] = self.cols;
+        let [e, f, g, h] = rhs.cols;
+        Mat4::from_cols(a - e, b - f, c - g, d - h)
     }
 }

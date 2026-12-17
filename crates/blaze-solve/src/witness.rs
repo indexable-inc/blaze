@@ -116,8 +116,8 @@ impl Emit for Derivations<'_> {
         if self.rows.len() <= i {
             self.rows.resize(i + 1, None);
         }
-        self.rows[i] = Some(c);
-        self.recorded += 1;
+        *self.rows.get_mut(i).ok_or(SolveError::Limit(Limit::Table))? = Some(c);
+        self.recorded = self.recorded.saturating_add(1);
         Ok(())
     }
 
@@ -177,7 +177,7 @@ impl TraceAsk {
         }
         let kinds = kinds_of(tys, args);
         match self.self_kind {
-            Some(k) if kinds[0] != Some(k) => None,
+            Some(k) if kinds.first().copied().flatten() != Some(k) => None,
             Some(_) | None => Some(kinds),
         }
     }
@@ -186,11 +186,8 @@ impl TraceAsk {
 /// The first [`TRACED_ARGS`] terms of `args`, each one level and resolved.
 pub fn kinds_of<T: Tys>(tys: &T, args: List) -> [Option<TyKind>; TRACED_ARGS] {
     let mut out = [None; TRACED_ARGS];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let i = i as u32;
-        if i < args.len {
-            *slot = Some(tys.kind(tys.shallow_resolve(tys.list_get(args, i))));
-        }
+    for (i, slot) in (0..args.len).zip(out.iter_mut()) {
+        *slot = Some(tys.kind(tys.shallow_resolve(tys.list_get(args, i))));
     }
     out
 }
@@ -323,11 +320,11 @@ impl<'a> Trace<'a> {
     /// is followed already or the trace has room for one more goal.
     pub(crate) fn admit(&mut self, input: u32, trait_: Def, args: [Option<TyKind>; TRACED_ARGS]) {
         if let Some(g) = self.goals.iter_mut().find(|g| g.input == input) {
-            g.frames += 1;
+            g.frames = g.frames.saturating_add(1);
             return;
         }
-        if self.goals.len() as u32 >= self.ask.goals {
-            self.dropped += 1;
+        if self.goals.len() >= self.ask.goals as usize {
+            self.dropped = self.dropped.saturating_add(1);
             return;
         }
         self.goals.push(TracedGoal { input, trait_, args, frames: 1, cands: 0, cands_dropped: 0 });
@@ -338,7 +335,7 @@ impl<'a> Trace<'a> {
         let most = self.ask.cands;
         let Some(g) = self.goals.iter_mut().find(|g| g.input == input) else { return };
         if g.cands >= most {
-            g.cands_dropped += 1;
+            g.cands_dropped = g.cands_dropped.saturating_add(1);
             return;
         }
         g.cands += 1;
@@ -351,7 +348,7 @@ impl<'a> Trace<'a> {
             return;
         }
         if self.merges.len() >= MAX_TRACED_ROWS {
-            self.dropped += 1;
+            self.dropped = self.dropped.saturating_add(1);
             return;
         }
         self.merges.push(TracedMerge { input, kept, verdict });
@@ -359,7 +356,7 @@ impl<'a> Trace<'a> {
 
     pub(crate) fn root(&mut self, row: TracedRoot) {
         if self.roots.len() >= MAX_TRACED_ROWS {
-            self.dropped += 1;
+            self.dropped = self.dropped.saturating_add(1);
             return;
         }
         self.roots.push(row);

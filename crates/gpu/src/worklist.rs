@@ -176,10 +176,8 @@ impl<T: Copy, const CAP: usize> Worklist<T, CAP> {
     /// Pushes `item` onto the back of the worklist, returning `Err(WorklistFull)` if at capacity.
     #[inline]
     pub fn push(&mut self, item: T) -> Result<(), WorklistFull> {
-        if self.len >= CAP {
-            return Err(WorklistFull);
-        }
-        self.items[self.len] = Some(item);
+        let slot = self.items.get_mut(self.len).ok_or(WorklistFull)?;
+        *slot = Some(item);
         self.len += 1;
         Ok(())
     }
@@ -187,18 +185,18 @@ impl<T: Copy, const CAP: usize> Worklist<T, CAP> {
     /// Pops the last item from the worklist, returning `None` if empty.
     #[inline]
     pub fn pop(&mut self) -> Option<T> {
-        if self.len == 0 {
-            return None;
-        }
-        self.len -= 1;
-        self.items[self.len].take()
+        self.len = self.len.checked_sub(1)?;
+        self.items.get_mut(self.len)?.take()
     }
 
     /// Reads the item at `index` if `index < self.len()`.
     #[inline]
     pub const fn get(&self, index: usize) -> Option<T> {
         if index < self.len {
-            self.items[index]
+            match crate::layout::const_get(&self.items, index) {
+                Some(&item) => item,
+                None => None,
+            }
         } else {
             None
         }
@@ -207,10 +205,8 @@ impl<T: Copy, const CAP: usize> Worklist<T, CAP> {
     /// Removes all items from the worklist.
     #[inline]
     pub fn clear(&mut self) {
-        let mut i = 0;
-        while i < self.len {
-            self.items[i] = None;
-            i += 1;
+        for slot in self.items.iter_mut().take(self.len) {
+            *slot = None;
         }
         self.len = 0;
     }
@@ -225,8 +221,10 @@ impl<T: Copy, const CAP: usize> Worklist<T, CAP> {
         for read in 0..self.len {
             if let Some(item) = self.get(read) {
                 if keep(item) {
-                    self.items[write] = Some(item);
-                    write += 1;
+                    if let Some(slot) = self.items.get_mut(write) {
+                        *slot = Some(item);
+                        write += 1;
+                    }
                 }
             }
         }

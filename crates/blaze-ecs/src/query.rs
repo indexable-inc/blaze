@@ -295,9 +295,9 @@ impl CachedQuery {
             self.matched_tables.clear();
             self.last_table_count = 0;
         }
-        let new_slice = &tables[self.last_table_count..];
-        let scanned = new_slice.len();
-        for table in new_slice {
+        let new_tables = tables.iter().skip(self.last_table_count);
+        let scanned = new_tables.len();
+        for table in new_tables {
             if self.spec.matches_table(table, prefab_tag, wildcard, any) {
                 self.matched_tables.try_push(table.id()).map_err(|r| EcsError::Alloc(r.why))?;
             }

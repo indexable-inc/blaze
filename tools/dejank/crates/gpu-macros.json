@@ -72,6 +72,7 @@
     "H213 source audit — Each parsed input allows 65536 tokens and 64 nested groups. Generated gpu::check validates workgroup dimensions. Literal checks do not evaluate dynamic operands. No builds or tests were run.",
     "H237 source audit — No manifest dependencies. Checked generated paths against gpu entry and emit definitions. Expansion follows token order with no unordered hash iteration or listed Stage-0 forms. Non-vertex struct constructors still require fields in declaration order because their IR arguments are positional. No compilation or tests ran.",
     "H265 after #4098. Zero listed Stage-0 sites. Both source files use proc_macro and core or standard library interfaces. No drift found in generated entry traits, Pod bounds, stages, slot types, shader IR constructors, texture or ray calls against gpu. No source changes. Static source review against origin/main only. No compilation or tests ran.",
-    "H298 static review. Macro output follows token and parameter order. No hash-backed iteration, generated GPU API mismatch or listed Stage-0 trap found. No compilation or tests ran."
+    "H298 static review. Macro output follows token and parameter order. No hash-backed iteration, generated GPU API mismatch or listed Stage-0 trap found. No compilation or tests ran.",
+    "H321 source audit of lib.rs and ir.rs found no violations of the six rules. Parser and expansion errors produce compile_error! tokens. Generated layout diagnostics are const-only, slot indices come from the same parameter list as PARAMS, and array lengths are range-checked before conversion. Both wildcard arms match strings. Token order is deterministic. No source changes, compilation or tests."
   ]
 }

@@ -269,11 +269,12 @@ pub fn lower_bound_kernel_to_gpu_air(
     let wg = kernel.workgroup_size();
     // Each X lane stages one element into each operand tile. The K loop reads only these
     // initialized elements. A multidimensional group would stage the same X index twice.
-    if wg[1] != 1
-        || wg[2] != 1
-        || cfg.tile_k > wg[0]
-        || wg[0] > layout_a.size()
-        || wg[0] > layout_b.size()
+    let [x, y, z] = wg;
+    if y != 1
+        || z != 1
+        || cfg.tile_k > x
+        || x > layout_a.size()
+        || x > layout_b.size()
     {
         return Err(LowerGpuError::InvalidKernel);
     }
@@ -648,10 +649,10 @@ pub fn compile_bound_kernel_verified(
     let safe =
         verify_safe_gpu_air(&module, &verified, 0, policy).map_err(LowerGpuError::Safety)?;
     let safety_cert = *safe.cert();
-    let wg = kernel.workgroup_size();
+    let wg @ [x, y, z] = kernel.workgroup_size();
     let emit_opts = GpuEmitOpts::new()
         .with_entry_name(entry_name)
-        .with_workgroup_size(wg[0], wg[1], wg[2])
+        .with_workgroup_size(x, y, z)
         .with_loop_fuel(safe.cert().loop_fuel)
         .with_msl_version(MslTargetVersion::V4_1);
 
@@ -719,7 +720,7 @@ pub fn compile_bound_kernel_verified(
                 PtxEmitOpts::new()
                     .with_entry_name(entry_name)
                     .with_target(PtxTarget::Sm90a)
-                    .with_workgroup_size(wg[0], wg[1], wg[2]),
+                    .with_workgroup_size(x, y, z),
             )
             .map_err(LowerGpuError::Emit)?,
         )

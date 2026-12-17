@@ -2847,8 +2847,7 @@ impl CachedDslQuery {
         }
         let wildcard = world.wildcard();
         let prefab_tag = world.prefab();
-        let start = self.last_table_count;
-        for table in &tables[start..] {
+        for table in tables.iter().skip(self.last_table_count) {
             if (self.compiled.include_prefabs || !table.has_id(Id::Tag(prefab_tag)))
                 && table_passes_static_steps(table, &self.compiled, wildcard)
             {
@@ -4544,7 +4543,7 @@ using alloc: Alloc<'_> {
         CompiledPairElem::Concrete(rel) => {
             let start = arch.partition_point(|&id| id < Id::Pair(rel, Entity::NULL));
             let end = arch.partition_point(|&id| id <= Id::Pair(rel, Entity::from_raw(u64::MAX)));
-            &arch[start..end]
+            arch.get(start..end).ok_or(EcsError::InvalidTable(table.id()))?
         }
         CompiledPairElem::Var(_) | CompiledPairElem::Wildcard | CompiledPairElem::Any => arch,
     };

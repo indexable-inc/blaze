@@ -250,10 +250,12 @@ impl<'a> MaybeLog<'a> {
         if matches!(verdict, Verdict::None) {
             let Some(idx) = self.index.remove(&input) else { return };
             let Ok(i) = usize::try_from(idx) else { return };
-            let Some(last) = self.rows.pop() else { return };
-            if last.input != input {
-                self.rows[i] = last;
-                self.index.insert(last.input, idx);
+            if i >= self.rows.len() {
+                return;
+            }
+            self.rows.remove_swap(i);
+            if let Some(moved) = self.rows.get(i) {
+                self.index.insert(moved.input, idx);
             }
             return;
         }

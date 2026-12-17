@@ -14,7 +14,7 @@ pub struct NodeId(pub u32);
 
 impl NodeId {
     fn index(self) -> usize {
-        self.0 as usize
+        usize::try_from(self.0).unwrap_or(usize::MAX)
     }
 }
 
@@ -205,6 +205,10 @@ impl MuGraph {
         self.ops.as_slice()
     }
 
+    fn op(&self, id: NodeId) -> Result<MuOp, MuGraphError> {
+        self.ops.get(id.index()).copied().ok_or(MuGraphError::InvalidOperand(id))
+    }
+
     pub fn shape(&self, id: NodeId) -> Option<TensorShape> {
         self.shapes.get(id.index()).copied()
     }
@@ -333,14 +337,11 @@ impl MuGraph {
 
     pub fn clone_in(&self) -> Result<Self, MuGraphError> using alloc: Alloc<'_> {
         let mut copy = LinearGuard::new(Self::new(), |graph: Self| graph.drop_with(alloc));
-        copy.reserve(self.ops.len())?;
-        for i in 0..self.ops.len() {
-            copy.ops.push(self.ops[i]);
-            copy.shapes.push(self.shapes[i]);
-            copy.levels.push(self.levels[i]);
-            copy.layouts.push(self.layouts[i]);
-            copy.degrees.push(self.degrees[i]);
-        }
+        copy.ops.try_extend_from_slice(self.ops.as_slice()).map_err(|_| MuGraphError::Allocation)?;
+        copy.shapes.try_extend_from_slice(self.shapes.as_slice()).map_err(|_| MuGraphError::Allocation)?;
+        copy.levels.try_extend_from_slice(self.levels.as_slice()).map_err(|_| MuGraphError::Allocation)?;
+        copy.layouts.try_extend_from_slice(self.layouts.as_slice()).map_err(|_| MuGraphError::Allocation)?;
+        copy.degrees.try_extend_from_slice(self.degrees.as_slice()).map_err(|_| MuGraphError::Allocation)?;
         copy.output = self.output;
         Ok(LinearGuard::dismiss(copy))
     }
@@ -360,12 +361,13 @@ impl MuGraph {
     }
 
     fn global_write(&self, i: usize) -> bool {
-        self.levels[i] == MemLevel::Global
-            && (self.output == Some(NodeId(i as u32)) || !matches!(self.ops[i], MuOp::Input { .. }))
+        self.levels.get(i) == Some(&MemLevel::Global)
+            && (self.output.map(NodeId::index) == Some(i)
+                || !matches!(self.ops.get(i), Some(MuOp::Input { .. })))
     }
 
     pub fn global_mem_roundtrips(&self) -> u32 {
-        (0..self.ops.len()).filter(|&i| self.global_write(i)).count().min(u32::MAX as usize) as u32
+        u32::try_from((0..self.ops.len()).filter(|&i| self.global_write(i)).count()).unwrap_or(u32::MAX)
     }
 
     pub fn estimated_cost(&self, target: &TargetModel) -> u64 {
@@ -376,11 +378,15 @@ impl MuGraph {
         let mut cost = 0u64;
         let mut shared_bytes = 0u64;
         for (i, &op) in self.ops().iter().enumerate() {
-            let shape = self.shapes[i];
-            let placement = match self.levels[i] {
+            let (Some(&shape), Some(&level), Some(layout)) =
+                (self.shapes.get(i), self.levels.get(i), self.layouts.get(i))
+            else {
+                return u64::MAX;
+            };
+            let placement = match level {
                 MemLevel::Global if self.global_write(i) => shape.elems().saturating_mul(128),
                 MemLevel::Shared => {
-                    let bytes = (self.layouts[i].span_elems() as u64)
+                    let bytes = u64::try_from(layout.span_elems()).unwrap_or(u64::MAX)
                         .saturating_mul(u64::from(elem_bytes));
                     shared_bytes = shared_bytes.saturating_add(bytes);
                     shape.elems().saturating_mul(2)
@@ -389,7 +395,8 @@ impl MuGraph {
             };
             let work = match op {
                 MuOp::MatMul { lhs, .. } | MuOp::OnlineSoftMaxMatMul { qk: lhs, .. } => {
-                    let k = self.shapes[lhs.index()].cols;
+                    let Some(left) = self.shape(lhs) else { return u64::MAX };
+                    let k = left.cols;
                     let padded = |n: u32, tile: u32| {
                         let tile = tile.max(1);
                         u64::from(crate::ceil_div(n, tile)) * u64::from(tile)
@@ -411,7 +418,7 @@ impl MuGraph {
     }
 
     fn node_degree(&self, op: MuOp) -> u32 {
-        let degree = |id: NodeId| self.degrees[id.index()];
+        let degree = |id: NodeId| self.degrees.get(id.index()).copied().unwrap_or(u32::MAX);
         match op {
             MuOp::Input { .. } => 1,
             MuOp::MatMul { lhs, rhs } | MuOp::ElemWise { op: ElemOp::Mul, lhs, rhs: Some(rhs) } => {
@@ -435,7 +442,7 @@ impl MuGraph {
 
     /// Degree in the surrogate field semantics, with saturation for non-polynomial expressions.
     pub fn algebraic_degree(&self) -> u32 {
-        self.output.map_or(0, |id| self.degrees[id.index()])
+        self.output.map_or(0, |id| self.degrees.get(id.index()).copied().unwrap_or(u32::MAX))
     }
 }
 
@@ -460,7 +467,10 @@ fn sub_mod(a: u64, b: u64) -> u64 {
 
 fn mul_mod(a: u64, b: u64) -> u64 {
     let product = u128::from(a) * u128::from(b);
-    add_mod((product as u64) & MERSENNE_P, (product >> 61) as u64)
+    // Canonical residues are below 2^61, so each part fits in 61 bits.
+    let low = u64::try_from(product & u128::from(MERSENNE_P)).unwrap_or(MERSENNE_P);
+    let high = u64::try_from(product >> 61).unwrap_or(MERSENNE_P);
+    add_mod(low, high)
 }
 
 fn pow_mod(mut base: u64, mut exponent: u64) -> u64 {
@@ -592,16 +602,17 @@ fn filled<T: Copy>(count: usize, value: T) -> Result<Vec<T>, MuGraphError> using
 
 fn live_nodes(graph: &MuGraph, output: NodeId) -> Result<Vec<bool>, MuGraphError>
 using alloc: Alloc<'_> {
-    let mut live = filled(graph.ops.len(), false)?;
-    live[output.index()] = true;
+    let mut live = LinearGuard::new(filled(graph.ops.len(), false)?, |v: Vec<bool>| v.drop_with(alloc));
+    *live.as_mut_slice().get_mut(output.index()).ok_or(MuGraphError::InvalidOperand(output))? = true;
     for i in (0..=output.index()).rev() {
-        if live[i] {
-            for id in graph.ops[i].operands() {
-                live[id.index()] = true;
+        if *live.get(i).ok_or(MuGraphError::ShapeMismatch)? {
+            let op = graph.ops.get(i).ok_or(MuGraphError::ShapeMismatch)?;
+            for id in op.operands() {
+                *live.as_mut_slice().get_mut(id.index()).ok_or(MuGraphError::InvalidOperand(id))? = true;
             }
         }
     }
-    Ok(live)
+    Ok(LinearGuard::dismiss(live))
 }
 
 fn maximum<T: Copy + PartialOrd>(values: impl Iterator<Item = T>) -> Option<T> {
@@ -617,9 +628,13 @@ fn online_attention<A: TensorArithmetic>(
     out: &mut [A::Value],
 ) -> Option<()> {
     let mut maximum_so_far = *scores.first()?;
+    let Ok(tile_k) = usize::try_from(tile_k) else { return None };
+    if cols == 0 || tile_k == 0 {
+        return None;
+    }
     let mut rows = values.chunks_exact(cols);
     let mut sum = A::ZERO;
-    for tile in scores.chunks(tile_k as usize) {
+    for tile in scores.chunks(tile_k) {
         let tile_max = maximum(tile.iter().copied())?;
         let next_max = if tile_max > maximum_so_far { tile_max } else { maximum_so_far };
         let rescale = arith.weight(maximum_so_far, next_max);
@@ -654,8 +669,10 @@ fn evaluate<A: TensorArithmetic>(
     let mut total = 0usize;
     for (i, &needed) in live.iter().enumerate() {
         if needed {
-            offsets[i] = total;
-            total = total.checked_add(graph.shapes[i].elems() as usize).ok_or(MuGraphError::Allocation)?;
+            *offsets.as_mut_slice().get_mut(i).ok_or(MuGraphError::ShapeMismatch)? = total;
+            let shape = graph.shapes.get(i).ok_or(MuGraphError::ShapeMismatch)?;
+            let count = usize::try_from(shape.elems()).map_err(|_| MuGraphError::Allocation)?;
+            total = total.checked_add(count).ok_or(MuGraphError::Allocation)?;
         }
     }
     let mut values = LinearGuard::new(filled(total, A::ZERO)?, |v: Vec<A::Value>| v.drop_with(alloc));
@@ -663,28 +680,31 @@ fn evaluate<A: TensorArithmetic>(
         if !needed {
             continue;
         }
-        let shape = graph.shapes[i];
         let mismatch = MuGraphError::ShapeMismatch;
-        let offset = offsets[i];
+        let shape = graph.shapes.get(i).ok_or(mismatch)?;
+        let offset = *offsets.get(i).ok_or(mismatch)?;
         if offset > values.len() {
             return Err(mismatch);
         }
         let (previous, out) = values.as_mut_slice().split_at_mut(offset);
         let previous: &[A::Value] = previous;
-        let out = out.get_mut(..shape.elems() as usize).ok_or(mismatch)?;
+        let count = usize::try_from(shape.elems()).map_err(|_| MuGraphError::Allocation)?;
+        let out = out.get_mut(..count).ok_or(mismatch)?;
         let tensor = |id: NodeId| {
             let start = *offsets.get(id.index())?;
             let shape = graph.shape(id)?;
-            Some((previous.get(start..)?.get(..shape.elems() as usize)?, shape))
+            let Ok(count) = usize::try_from(shape.elems()) else { return None };
+            Some((previous.get(start..)?.get(..count)?, shape))
         };
+        let extent = |n: u32| usize::try_from(n).map_err(|_| mismatch);
         let singular = MuGraphError::SingularNormalization { trial };
-        match graph.ops[i] {
+        match *graph.ops.get(i).ok_or(mismatch)? {
             MuOp::Input { slot, .. } => arith.input(slot, out),
             MuOp::MatMul { lhs, rhs } => {
                 let (left, a) = tensor(lhs).ok_or(mismatch)?;
                 let (right, b) = tensor(rhs).ok_or(mismatch)?;
-                let width = b.cols as usize;
-                for (row, dst) in left.chunks_exact(a.cols as usize).zip(out.chunks_exact_mut(width)) {
+                let width = extent(b.cols)?;
+                for (row, dst) in left.chunks_exact(extent(a.cols)?).zip(out.chunks_exact_mut(width)) {
                     for (c, value) in dst.iter_mut().enumerate() {
                         let col = right.iter().skip(c).step_by(width);
                         *value = row.iter().zip(col).fold(A::ZERO, |acc, (&x, &y)| A::add(acc, A::mul(x, y)));
@@ -720,10 +740,11 @@ fn evaluate<A: TensorArithmetic>(
             }
             MuOp::Reduce { kind, src, axis } => {
                 let (input, a) = tensor(src).ok_or(mismatch)?;
-                let (len, stride) = if axis == 0 { (a.rows, a.cols) } else { (a.cols, 1) };
+                let cols = extent(a.cols)?;
+                let (len, stride) = if axis == 0 { (extent(a.rows)?, cols) } else { (cols, 1) };
                 for (i, out) in out.iter_mut().enumerate() {
-                    let start = if axis == 0 { i } else { i.checked_mul(a.cols as usize).ok_or(mismatch)? };
-                    let vals = input.iter().skip(start).step_by(stride as usize).take(len as usize).copied();
+                    let start = if axis == 0 { i } else { i.checked_mul(cols).ok_or(mismatch)? };
+                    let vals = input.iter().skip(start).step_by(stride).take(len).copied();
                     *out = match kind {
                         ReduceKind::Sum => vals.fold(A::ZERO, A::add),
                         ReduceKind::Max => maximum(vals).ok_or(mismatch)?,
@@ -732,7 +753,7 @@ fn evaluate<A: TensorArithmetic>(
             }
             MuOp::SoftMax { src } => {
                 let (input, a) = tensor(src).ok_or(mismatch)?;
-                let width = a.cols as usize;
+                let width = extent(a.cols)?;
                 for (row, out) in input.chunks(width).zip(out.chunks_mut(width)) {
                     let max = maximum(row.iter().copied()).ok_or(mismatch)?;
                     let mut sum = A::ZERO;
@@ -749,14 +770,16 @@ fn evaluate<A: TensorArithmetic>(
             MuOp::OnlineSoftMaxMatMul { qk, v, tile_k } => {
                 let (scores, a) = tensor(qk).ok_or(mismatch)?;
                 let (v, b) = tensor(v).ok_or(mismatch)?;
-                for (row, out) in scores.chunks(a.cols as usize).zip(out.chunks_mut(b.cols as usize)) {
-                    online_attention(arith, row, v, b.cols as usize, tile_k, out).ok_or(singular)?;
+                let width = extent(b.cols)?;
+                for (row, out) in scores.chunks(extent(a.cols)?).zip(out.chunks_mut(width)) {
+                    online_attention(arith, row, v, width, tile_k, out).ok_or(singular)?;
                 }
             }
             MuOp::Transpose { src } => {
                 let (input, a) = tensor(src).ok_or(mismatch)?;
-                for (c, row) in out.chunks_exact_mut(shape.cols as usize).enumerate() {
-                    let col = input.iter().skip(c).step_by(a.cols as usize);
+                let stride = extent(a.cols)?;
+                for (c, row) in out.chunks_exact_mut(extent(shape.cols)?).enumerate() {
+                    let col = input.iter().skip(c).step_by(stride);
                     for (dst, &value) in row.iter_mut().zip(col) {
                         *dst = value;
                     }
@@ -801,7 +824,7 @@ impl SchwartzZippelCert {
 fn attention(graph: &MuGraph, op: MuOp) -> Option<(NodeId, NodeId)> {
     match op {
         MuOp::OnlineSoftMaxMatMul { qk, v, .. } => Some((qk, v)),
-        MuOp::MatMul { lhs, rhs } => match graph.ops[lhs.index()] {
+        MuOp::MatMul { lhs, rhs } => match *graph.ops.get(lhs.index())? {
             MuOp::SoftMax { src } => Some((src, rhs)),
             MuOp::Input { .. }
             | MuOp::MatMul { .. }
@@ -822,16 +845,16 @@ fn attention(graph: &MuGraph, op: MuOp) -> Option<(NodeId, NodeId)> {
     }
 }
 
-fn transparent(graph: &MuGraph, mut id: NodeId) -> MuOp {
+fn transparent(graph: &MuGraph, mut id: NodeId) -> Option<MuOp> {
     loop {
-        let op = graph.ops[id.index()];
+        let op = *graph.ops.get(id.index())?;
         match op {
             MuOp::TileSplit { src, .. } | MuOp::TileMerge { src, .. } => id = src,
             MuOp::Transpose { src } => {
-                if let MuOp::Transpose { src } = graph.ops[src.index()] {
+                if let MuOp::Transpose { src } = *graph.ops.get(src.index())? {
                     id = src;
                 } else {
-                    return op;
+                    return Some(op);
                 }
             }
             MuOp::Input { .. }
@@ -839,7 +862,7 @@ fn transparent(graph: &MuGraph, mut id: NodeId) -> MuOp {
             | MuOp::ElemWise { .. }
             | MuOp::Reduce { .. }
             | MuOp::SoftMax { .. }
-            | MuOp::OnlineSoftMaxMatMul { .. } => return op,
+            | MuOp::OnlineSoftMaxMatMul { .. } => return Some(op),
         }
     }
 }
@@ -856,7 +879,9 @@ fn same_expression(
         return false;
     }
     *fuel -= 1;
-    let (a, b) = (transparent(lhs, a), transparent(rhs, b));
+    let (Some(a), Some(b)) = (transparent(lhs, a), transparent(rhs, b)) else {
+        return false;
+    };
     if let (Some((scores_a, v_a)), Some((scores_b, v_b))) = (attention(lhs, a), attention(rhs, b)) {
         // Both normalizations have the same denominator on their common domain. In the
         // online form each rescaling factor telescopes to g^-(global_max - score).
@@ -878,11 +903,11 @@ fn domains<'a>(
         }
         match op {
             MuOp::Reduce { src, axis, .. } => {
-                let shape = graph.shapes[src.index()];
+                let shape = graph.shape(src)?;
                 Some((false, shape, if axis == 0 { shape.rows } else { shape.cols }))
             }
             MuOp::SoftMax { src } | MuOp::OnlineSoftMaxMatMul { qk: src, .. } => {
-                let shape = graph.shapes[src.index()];
+                let shape = graph.shape(src)?;
                 Some((true, shape, shape.cols))
             }
             MuOp::Input { .. }
@@ -948,7 +973,7 @@ pub fn verify_schwartz_zippel(
     } else {
         // All sampled variables have domains of at least p - 1 elements.
         let ratio = (MERSENNE_P - 1) / u64::from(max_degree.max(1));
-        ratio.ilog2() as u16 * u16::from(trials)
+        u16::try_from(ratio.ilog2()).unwrap_or(0).saturating_mul(u16::from(trials))
     };
     Ok(SchwartzZippelCert { trials, max_degree, sound_bits, seed })
 }
@@ -1043,7 +1068,7 @@ impl TilePolicy {
         let tile = self.register(shape);
         let banks = target.bank_config();
         let fits = |layout: CuteLayout| {
-            (layout.span_elems() as u64).saturating_mul(u64::from(self.elem_bytes))
+            u64::try_from(layout.span_elems()).unwrap_or(u64::MAX).saturating_mul(u64::from(self.elem_bytes))
                 <= u64::from(target.shared_mem_bytes)
                 && layout.check_bank_conflicts(self.elem_bytes, banks).is_ok()
         };
@@ -1054,7 +1079,7 @@ impl TilePolicy {
             return None;
         }
         // A padded stride covers narrow tiles. An XOR permutation covers full bank rows.
-        let bits = banks.banks.trailing_zeros().min(6) as u8;
+        let Ok(bits) = u8::try_from(banks.banks.trailing_zeros().min(6)) else { return None };
         let candidates = [
             CuteLayout::strided_2d(tile.rows(), tile.cols(), tile.cols() | 1, 1),
             tile.with_swizzle(Swizzle::xor(bits, 0, bits)),
@@ -1099,20 +1124,20 @@ fn rewrites(
     policy: TilePolicy,
     target: &TargetModel,
     plant: SuperoptPlant,
-) -> [Option<Rewrite>; 5] {
+) -> Result<[Option<Rewrite>; 5], MuGraphError> {
     let global_intermediate = |id: NodeId| {
-        graph.levels[id.index()] == MemLevel::Global
-            && !matches!(graph.ops[id.index()], MuOp::Input { .. })
+        graph.level(id) == Some(MemLevel::Global)
+            && !matches!(graph.ops.get(id.index()), Some(MuOp::Input { .. }))
             && single_consumer(graph, id)
     };
     let shared = |id: NodeId| {
         if !global_intermediate(id) {
             return None;
         }
-        policy.shared(graph.shapes[id.index()], target)
+        policy.shared(graph.shape(id)?, target)
     };
     let mut choices = [None; 5];
-    let op = graph.ops[node.index()];
+    let op = graph.op(node)?;
     match plant {
         SuperoptPlant::None => {}
         #[cfg(test)]
@@ -1134,34 +1159,35 @@ fn rewrites(
             }
         }
     }
+    let [_, primary, secondary, left, right] = &mut choices;
     match op {
         MuOp::MatMul { lhs, rhs } => {
-            if let MuOp::SoftMax { src } = graph.ops[lhs.index()] {
-                choices[1] = Some(Rewrite::Attention { qk: src, v: rhs });
+            if let MuOp::SoftMax { src } = graph.op(lhs)? {
+                *primary = Some(Rewrite::Attention { qk: src, v: rhs });
             }
             if let MuOp::ElemWise { op: op @ ElemOp::Scale { .. }, lhs, rhs: None } =
-                graph.ops[lhs.index()]
+                graph.op(lhs)?
             {
-                choices[2] = Some(Rewrite::ScaleOutside { op, lhs, rhs });
+                *secondary = Some(Rewrite::ScaleOutside { op, lhs, rhs });
             }
-            choices[3] = shared(lhs).map(|layout| Rewrite::StageOperand { src: lhs, layout });
-            choices[4] = shared(rhs).map(|layout| Rewrite::StageOperand { src: rhs, layout });
+            *left = shared(lhs).map(|layout| Rewrite::StageOperand { src: lhs, layout });
+            *right = shared(rhs).map(|layout| Rewrite::StageOperand { src: rhs, layout });
         }
         MuOp::ElemWise { op, lhs, rhs } => {
-            if let (ElemOp::Scale { .. }, MuOp::MatMul { lhs, rhs }) = (op, graph.ops[lhs.index()]) {
-                choices[1] = Some(Rewrite::ScaleInside { op, lhs, rhs });
+            if let (ElemOp::Scale { .. }, MuOp::MatMul { lhs, rhs }) = (op, graph.op(lhs)?) {
+                *primary = Some(Rewrite::ScaleInside { op, lhs, rhs });
             }
-            for (choice, id) in choices.iter_mut().skip(2).zip([Some(lhs), rhs].into_iter().flatten()) {
+            for (choice, id) in [secondary, left].into_iter().zip([Some(lhs), rhs].into_iter().flatten()) {
                 if global_intermediate(id)
-                    && matches!(graph.ops[id.index()], MuOp::MatMul { .. } | MuOp::ElemWise { .. })
+                    && matches!(graph.op(id)?, MuOp::MatMul { .. } | MuOp::ElemWise { .. })
                 {
-                    let layout = policy.register(graph.shapes[id.index()]);
+                    let layout = policy.register(graph.shape(id).ok_or(MuGraphError::InvalidOperand(id))?);
                     *choice = Some(Rewrite::Place { id, level: MemLevel::Register, layout });
                 }
             }
         }
         MuOp::Transpose { src } => {
-            choices[1] = match graph.ops[src.index()] {
+            *primary = match graph.op(src)? {
                 MuOp::Transpose { src } => Some(Rewrite::Alias(src)),
                 MuOp::MatMul { lhs, rhs } => Some(Rewrite::TransposedProduct { lhs, rhs }),
                 MuOp::Input { .. }
@@ -1174,7 +1200,7 @@ fn rewrites(
             };
         }
         MuOp::TileSplit { src, .. } => {
-            choices[1] = shared(src).map(|layout| Rewrite::Place {
+            *primary = shared(src).map(|layout| Rewrite::Place {
                 id: src,
                 level: MemLevel::Shared,
                 layout,
@@ -1186,20 +1212,31 @@ fn rewrites(
         | MuOp::OnlineSoftMaxMatMul { .. }
         | MuOp::TileMerge { .. } => {}
     }
-    choices
+    Ok(choices)
+}
+
+// A missing mapping cannot be a valid predecessor. Even the last possible
+// u32 node would have to refer to a strictly smaller id, checked by push_node.
+fn remapped(ids: &[NodeId], id: NodeId) -> NodeId {
+    ids.get(id.index()).copied().unwrap_or(NodeId(u32::MAX))
 }
 
 fn compact(graph: &MuGraph, output: NodeId) -> Result<MuGraph, MuGraphError> using alloc: Alloc<'_> {
     let live = LinearGuard::new(live_nodes(graph, output)?, |v: Vec<bool>| v.drop_with(alloc));
-    let mut ids = LinearGuard::new(filled(graph.ops.len(), NodeId(0))?, |v: Vec<NodeId>| v.drop_with(alloc));
+    let mut ids = LinearGuard::new(filled(graph.ops.len(), NodeId(u32::MAX))?, |v: Vec<NodeId>| {
+        v.drop_with(alloc);
+    });
     let mut result = LinearGuard::new(MuGraph::new(), |v: MuGraph| v.drop_with(alloc));
     for (i, &op) in graph.ops().iter().enumerate() {
-        if live[i] || matches!(op, MuOp::Input { .. }) {
-            let op = op.map(|id| ids[id.index()]);
-            ids[i] = result.push_node(op, graph.levels[i], graph.layouts[i])?;
+        if *live.get(i).ok_or(MuGraphError::ShapeMismatch)? || matches!(op, MuOp::Input { .. }) {
+            let op = op.map(|id| remapped(ids.as_slice(), id));
+            let level = *graph.levels.get(i).ok_or(MuGraphError::ShapeMismatch)?;
+            let layout = *graph.layouts.get(i).ok_or(MuGraphError::ShapeMismatch)?;
+            *ids.as_mut_slice().get_mut(i).ok_or(MuGraphError::ShapeMismatch)? =
+                result.push_node(op, level, layout)?;
         }
     }
-    result.set_output(ids[output.index()])?;
+    result.set_output(*ids.get(output.index()).ok_or(MuGraphError::InvalidOperand(output))?)?;
     Ok(LinearGuard::dismiss(result))
 }
 
@@ -1211,32 +1248,37 @@ fn candidate(
     target: &TargetModel,
 ) -> Result<MuGraph, MuGraphError> using alloc: Alloc<'_> {
     let mut result = LinearGuard::new(MuGraph::new(), |v: MuGraph| v.drop_with(alloc));
-    let mut ids = LinearGuard::new(filled(graph.ops.len(), NodeId(0))?, |v: Vec<NodeId>| v.drop_with(alloc));
-    let mut score_producers = [None; 2];
+    let mut ids = LinearGuard::new(filled(graph.ops.len(), NodeId(u32::MAX))?, |v: Vec<NodeId>| {
+        v.drop_with(alloc);
+    });
+    let mut scores_id = None;
+    let mut product_id = None;
     // Both the SoftMax and its scores must be private to this product for the
     // score producers to become tile-local.
     if let Rewrite::Attention { qk, .. } = rewrite {
-        if matches!(graph.ops[node.index()], MuOp::MatMul { lhs, .. } if single_consumer(graph, lhs))
+        if matches!(graph.op(node)?, MuOp::MatMul { lhs, .. } if single_consumer(graph, lhs))
             && single_consumer(graph, qk)
         {
-            if !matches!(graph.ops[qk.index()], MuOp::Input { .. }) {
-                score_producers[0] = Some(qk);
+            if !matches!(graph.op(qk)?, MuOp::Input { .. }) {
+                scores_id = Some(qk);
             }
-            if let MuOp::ElemWise { op: ElemOp::Scale { .. }, lhs, .. } = graph.ops[qk.index()] {
-                if matches!(graph.ops[lhs.index()], MuOp::MatMul { .. }) && single_consumer(graph, lhs) {
-                    score_producers[1] = Some(lhs);
+            if let MuOp::ElemWise { op: ElemOp::Scale { .. }, lhs, .. } = graph.op(qk)? {
+                if matches!(graph.op(lhs)?, MuOp::MatMul { .. }) && single_consumer(graph, lhs) {
+                    product_id = Some(lhs);
                 }
             }
         }
     }
     let old_output = graph.output.ok_or(MuGraphError::ShapeMismatch)?;
-    for (i, &op) in graph.ops().iter().enumerate() {
-        let id = NodeId(i as u32);
-        let (mut level, mut layout) = (graph.levels[i], graph.layouts[i]);
-        let shape = graph.shapes[i];
-        let mapped = |id: NodeId| ids[id.index()];
-        let mut op = op.map(mapped);
-        if score_producers.contains(&Some(id)) {
+    let shape_of = |id| graph.shape(id).ok_or(MuGraphError::InvalidOperand(id));
+    for (i, &original) in graph.ops().iter().enumerate() {
+        let id = NodeId(u32::try_from(i).map_err(|_| MuGraphError::TooManyNodes)?);
+        let mut level = graph.level(id).ok_or(MuGraphError::InvalidOperand(id))?;
+        let mut layout = graph.layout(id).ok_or(MuGraphError::InvalidOperand(id))?;
+        let shape = shape_of(id)?;
+        let mapped = |id: NodeId| remapped(ids.as_slice(), id);
+        let mut op = original.map(mapped);
+        if scores_id == Some(id) || product_id == Some(id) {
             (level, layout) = match policy.shared(shape, target) {
                 Some(layout) => (MemLevel::Shared, layout),
                 None => (MemLevel::Register, policy.register(shape)),
@@ -1253,7 +1295,7 @@ fn candidate(
         if node == id {
             op = match rewrite {
                 Rewrite::Attention { qk, v } => {
-                    let scores = graph.shapes[qk.index()];
+                    let scores = shape_of(qk)?;
                     if let Some(tile) = policy.shared(scores, target) {
                         layout = tile;
                         if id != old_output {
@@ -1269,23 +1311,23 @@ fn candidate(
                 }
                 Rewrite::Place { .. } => op,
                 Rewrite::StageOperand { src, layout } => {
-                    let tile_size = graph.shapes[src.index()].cols.min(policy.k);
+                    let tile_size = shape_of(src)?.cols.min(policy.k);
                     let staged = result.push_node(
                         MuOp::TileSplit { src: mapped(src), axis: 1, tile_size },
                         MemLevel::Shared,
                         layout,
                     )?;
-                    graph.ops[i].map(|input| if input == src { staged } else { mapped(input) })
+                    original.map(|input| if input == src { staged } else { mapped(input) })
                 }
-                Rewrite::Alias(src) if id != old_output || graph.levels[src.index()] == level => {
-                    let src = mapped(src);
-                    ids[i] = src;
+                Rewrite::Alias(src) if id != old_output || graph.level(src) == Some(level) => {
+                    let src = *ids.get(src.index()).ok_or(MuGraphError::InvalidOperand(src))?;
+                    *ids.as_mut_slice().get_mut(i).ok_or(MuGraphError::InvalidOperand(id))? = src;
                     continue;
                 }
                 Rewrite::Alias(src) => MuOp::TileMerge { src: mapped(src), axis: 0 },
                 Rewrite::TransposedProduct { lhs, rhs } => {
                     let mut transpose = |src: NodeId| {
-                        let shape = graph.shapes[src.index()].transposed();
+                        let shape = shape_of(src)?.transposed();
                         result.push_node(
                             MuOp::Transpose { src: mapped(src) },
                             MemLevel::Register,
@@ -1298,7 +1340,7 @@ fn candidate(
                     let lhs = result.push_node(
                         MuOp::ElemWise { op, lhs: mapped(lhs), rhs: None },
                         MemLevel::Register,
-                        policy.register(graph.shapes[lhs.index()]),
+                        policy.register(shape_of(lhs)?),
                     )?;
                     MuOp::MatMul { lhs, rhs: mapped(rhs) }
                 }
@@ -1323,9 +1365,11 @@ fn candidate(
                 }
             };
         }
-        ids[i] = result.push_node(op, level, layout)?;
+        *ids.as_mut_slice().get_mut(i).ok_or(MuGraphError::InvalidOperand(id))? =
+            result.push_node(op, level, layout)?;
     }
-    compact(&result, ids[old_output.index()])
+    let output = *ids.get(old_output.index()).ok_or(MuGraphError::InvalidOperand(old_output))?;
+    compact(&result, output)
 }
 
 pub fn superoptimize_mugraph(
@@ -1374,8 +1418,8 @@ fn search(
             }
         });
         'nodes: for i in 0..best.ops.len() {
-            let node = NodeId(i as u32);
-            for rewrite in rewrites(&best, node, policy, target, plant).into_iter().flatten() {
+            let node = NodeId(u32::try_from(i).map_err(|_| MuGraphError::TooManyNodes)?);
+            for rewrite in rewrites(&best, node, policy, target, plant)?.into_iter().flatten() {
                 if stats.candidates_explored == budget.max_candidates {
                     break 'nodes;
                 }

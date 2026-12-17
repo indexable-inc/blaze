@@ -263,12 +263,12 @@ impl<A: Allocator + Clone> Plan<A> {
             // Check the closed delta for both CPU models and explicit lists. A target-wide
             // setting already present in the unit stays common to every clone.
             for feature in added.iter() {
-                let entry = arch.entry_of(feature).ok_or(Refusal::Unknown {
-                    level: name,
-                    name: feature.name(),
-                    triple,
-                })?;
-                if let Some(reason) = crate::INTERNAL_ONLY[entry] {
+                let restriction = arch
+                    .entry_of(feature)
+                    .and_then(|entry| crate::TABLES.internal_only.get(entry))
+                    .copied()
+                    .ok_or(Refusal::Unknown { level: name, name: feature.name(), triple })?;
+                if let Some(reason) = restriction {
                     return Err(Refusal::InternalOnly { level: name, name: feature.name(), reason });
                 }
             }

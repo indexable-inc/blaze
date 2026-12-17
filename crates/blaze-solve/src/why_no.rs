@@ -42,7 +42,7 @@ impl Path {
     }
 
     pub(crate) fn revisit(&mut self, row: usize) -> bool {
-        let word = &mut self.0[row / 64];
+        let Some(word) = self.0.get_mut(row / 64) else { return true };
         let mask = 1u64 << (row % 64);
         let seen = *word & mask != 0;
         *word |= mask;
@@ -236,10 +236,12 @@ impl<'a> NoLog<'a> {
     pub fn discard(&mut self, input: u32) {
         let Some(idx) = self.index.remove(&input) else { return };
         let Ok(i) = usize::try_from(idx) else { return };
-        let Some(last) = self.rows.pop() else { return };
-        if last.input != input {
-            self.rows[i] = last;
-            self.index.insert(last.input, idx);
+        if i >= self.rows.len() {
+            return;
+        }
+        self.rows.remove_swap(i);
+        if let Some(moved) = self.rows.get(i) {
+            self.index.insert(moved.input, idx);
         }
     }
 
@@ -336,10 +338,9 @@ impl<'a> NoLog<'a> {
 pub(crate) fn fold_tuples(steps: &mut Vec<WhyStep, Alloc<'_>>) {
     let mut written = 0usize;
     for i in 0..steps.len() {
-        let mut step = steps[i];
+        let Some(mut step) = steps.get(i).copied() else { return };
         if let Reached::TupleElement { index } = step.reached {
-            if written > 0 {
-                let prev = steps[written - 1].reached;
+            if let Some(prev) = written.checked_sub(1).and_then(|j| steps.get(j)).map(|s| s.reached) {
                 if let Reached::Captures { closure } = prev {
                     step.reached = Reached::Capture { closure, capture: index };
                     written -= 1;
@@ -349,7 +350,8 @@ pub(crate) fn fold_tuples(steps: &mut Vec<WhyStep, Alloc<'_>>) {
                 }
             }
         }
-        steps[written] = step;
+        let Some(slot) = steps.get_mut(written) else { return };
+        *slot = step;
         written += 1;
     }
     steps.truncate(written);

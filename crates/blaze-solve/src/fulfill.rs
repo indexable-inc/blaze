@@ -127,7 +127,7 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
 
     /// The public goal/state columns must still match the registered IDs.
     fn validate_columns(&self) -> Result<(), SolveError> {
-        if self.goal.len() != self.stamp.len() || self.state.len() != self.stamp.len() {
+        if self.goal.len() != self.stamp.len() || self.state.len() != self.stamp.len() || self.queued.len() != self.stamp.len() {
             return Err(SolveError::Malformed(crate::error::bad_pred()));
         }
         Ok(())
@@ -200,7 +200,7 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
     }
 
     fn wait(&mut self, ob: u32) -> Result<(), SolveError> {
-        let stamp = self.stamp[ob as usize];
+        let stamp = *self.stamp.get(ob as usize).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
         self.wait_entries.reserve(self.vars.len());
         for &v in self.vars.iter() {
             let e = crate::error::row(self.wait_entries.len())?;
@@ -211,33 +211,40 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
     }
 
     /// Queues the obligations waiting on variables bound since the cursor.
-    fn wake<T: Tys>(&mut self, tys: &T) {
+    fn wake<T: Tys>(&mut self, tys: &T) -> Result<(), SolveError> {
+        let bad = || SolveError::Malformed(crate::error::bad_pred());
         let n = tys.bindings_len();
         if n < self.cursor {
             // The log was rolled back under the cursor: every pending obligation may have
             // changed.
-            for i in 0..self.state.len() {
-                if self.state[i] == State::Pending && !self.queued[i] {
-                    self.queued[i] = true;
-                    self.ready.push(i as u32);
+            for (i, (&state, queued)) in self.state.iter().zip(self.queued.iter_mut()).enumerate() {
+                if state == State::Pending && !*queued {
+                    self.ready.push(crate::error::row(i)?);
+                    *queued = true;
                 }
             }
             self.cursor = n;
-            return;
+            return Ok(());
         }
         for i in self.cursor..n {
             let v = tys.binding(i);
             let Some(mut e) = self.wait_head.remove(&v) else { continue };
             while e != NONE {
-                let (ob, stamp, next) = self.wait_entries[e as usize];
-                if self.stamp[ob as usize] == stamp && self.state[ob as usize] == State::Pending && !self.queued[ob as usize] {
-                    self.queued[ob as usize] = true;
+                let &(ob, stamp, next) = self.wait_entries.get(e as usize).ok_or_else(bad)?;
+                let index = ob as usize;
+                let queued = self.queued.get_mut(index).ok_or_else(bad)?;
+                if *self.stamp.get(index).ok_or_else(bad)? == stamp
+                    && *self.state.get(index).ok_or_else(bad)? == State::Pending
+                    && !*queued
+                {
+                    *queued = true;
                     self.ready.push(ob);
                 }
                 e = next;
             }
         }
         self.cursor = n;
+        Ok(())
     }
 
     /// Evaluates obligations until no pass binds a variable (`select_where_possible`). Returns
@@ -290,13 +297,13 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
         self.validate_columns()?;
         for _ in 0..MAX_PASSES {
             if S::WAKE {
-                self.wake(&*tys);
+                self.wake(&*tys)?;
             } else {
                 self.ready.clear();
                 self.next_ready = 0;
-                for i in 0..self.state.len() {
-                    if self.state[i] == State::Pending {
-                        self.ready.push(i as u32);
+                for (i, &state) in self.state.iter().enumerate() {
+                    if state == State::Pending {
+                        self.ready.push(crate::error::row(i)?);
                     }
                 }
             }
@@ -305,9 +312,12 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
             }
             let before = tys.bindings_len();
             while let Some(&ob) = self.ready.get(self.next_ready) {
-                let g = *self.goal.get(ob as usize).ok_or_else(|| SolveError::Malformed(crate::error::bad_pred()))?;
+                let bad = || SolveError::Malformed(crate::error::bad_pred());
+                let index = ob as usize;
+                let g = *self.goal.get(index).ok_or_else(bad)?;
                 self.evaluations = self.evaluations.saturating_add(1);
-                self.stamp[ob as usize] = self.stamp[ob as usize]
+                let stamp = self.stamp.get_mut(index).ok_or_else(bad)?;
+                *stamp = stamp
                     .checked_add(1)
                     .ok_or(SolveError::Limit(crate::error::Limit::Rounds))?;
                 let a = match reads.as_deref_mut() {
@@ -326,8 +336,8 @@ impl<'a, S: Strategy> Fulfill<'a, S> {
                         State::Pending
                     }
                 };
-                self.state[ob as usize] = next_state;
-                self.queued[ob as usize] = false;
+                *self.state.get_mut(index).ok_or_else(bad)? = next_state;
+                *self.queued.get_mut(index).ok_or_else(bad)? = false;
                 self.next_ready += 1;
                 if next_state != State::Pending {
                     self.resolved.push(ob);

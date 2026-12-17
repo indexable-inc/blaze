@@ -81,12 +81,12 @@ impl ComputeOp {
     pub fn for_each_input(self, mut f: impl FnMut(ComputeNodeId)) {
         match self {
             Self::Input { .. } => {}
-            Self::Map { inputs, arity, .. } => {
+            Self::Map { inputs: [first, second], arity, .. } => {
                 if arity >= 1 {
-                    f(inputs[0]);
+                    f(first);
                 }
                 if arity >= 2 {
-                    f(inputs[1]);
+                    f(second);
                 }
             }
             Self::MatMul { lhs, rhs, .. } => {
@@ -119,10 +119,10 @@ impl ComputeOp {
                 shape.hash_into(h);
                 h.update(&[ty.compute_tag()]);
             }
-            Self::Map { inputs, arity, kind, space } => {
+            Self::Map { inputs: [first, second], arity, kind, space } => {
                 h.update(&[1, arity])
-                    .update(&inputs[0].0.to_le_bytes())
-                    .update(&inputs[1].0.to_le_bytes());
+                    .update(&first.0.to_le_bytes())
+                    .update(&second.0.to_le_bytes());
                 kind.hash_into(h);
                 space.hash_into(h);
             }
@@ -549,9 +549,9 @@ impl ComputeGraph {
     ) -> ComputeNodeId using alloc: Alloc<'_> {
         let (lhs_shape, ty) = self.node_shape_ty(lhs);
         let (rhs_shape, _) = self.node_shape_ty(rhs);
-        let m = lhs_shape.dims[0];
-        let k = lhs_shape.dims[1];
-        let n = if transpose_rhs { rhs_shape.dims[0] } else { rhs_shape.dims[1] };
+        let [m, k, ..] = lhs_shape.dims;
+        let [rhs_rows, rhs_cols, ..] = rhs_shape.dims;
+        let n = if transpose_rhs { rhs_rows } else { rhs_cols };
         self.push_node(ComputeNode {
             op: ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs },
             shape: Shape::d2(m, n),
@@ -568,8 +568,9 @@ impl ComputeGraph {
         policy: NumericPolicy,
     ) -> ComputeNodeId using alloc: Alloc<'_> {
         let (shape, ty) = self.node_shape_ty(input);
+        let [first, second, ..] = shape.dims;
         let (rows, cols) =
-            if shape.rank == 2 { (shape.dims[0], shape.dims[1]) } else { (1, shape.dims[0]) };
+            if shape.rank == 2 { (first, second) } else { (1, first) };
         self.push_node(ComputeNode {
             op: ComputeOp::Softmax { input, axis, rows, cols },
             shape,
@@ -622,8 +623,8 @@ impl ComputeGraph {
         policy: NumericPolicy,
     ) -> ComputeNodeId using alloc: Alloc<'_> {
         let (shape, ty) = self.node_shape_ty(input);
-        let height = shape.dims[0];
-        let width = shape.dims[1];
+        let [height, width, ..] = shape.dims;
+
         self.push_node(ComputeNode {
             op: ComputeOp::Fft2d { input, width, height, inverse },
             shape,
@@ -641,8 +642,8 @@ impl ComputeGraph {
         policy: NumericPolicy,
     ) -> ComputeNodeId using alloc: Alloc<'_> {
         let (shape, ty) = self.node_shape_ty(input);
-        let height = shape.dims[0];
-        let width = shape.dims[1];
+        let [height, width, ..] = shape.dims;
+
         self.push_node(ComputeNode {
             op: ComputeOp::Stencil2d { input, width, height, radius, boundary },
             shape,
@@ -786,7 +787,7 @@ impl ComputeGraph {
                     });
                 }
             }
-            ComputeOp::Map { inputs, arity, kind, space } => {
+            ComputeOp::Map { inputs: [first, second], arity, kind, space } => {
                 if let IndexSpace::Dense { len } = space {
                     if u64::from(len) != node.shape.elem_count() {
                         return Err(ComputeGraphError::InvalidBound { node: id });
@@ -800,7 +801,7 @@ impl ComputeGraph {
                         actual: arity,
                     });
                 }
-                let s0 = operand_shape(inputs[0])?;
+                let s0 = operand_shape(first)?;
                 if s0 != node.shape {
                     return Err(ComputeGraphError::ShapeMismatch {
                         node: id,
@@ -809,7 +810,7 @@ impl ComputeGraph {
                     });
                 }
                 if arity == 2 {
-                    let s1 = operand_shape(inputs[1])?;
+                    let s1 = operand_shape(second)?;
                     if s1 != s0 {
                         return Err(ComputeGraphError::ShapeMismatch {
                             node: id,
@@ -1140,13 +1141,13 @@ impl ComputeGraph {
         let out_bytes = node.shape.elem_count().saturating_mul(node.ty.bytes());
         match node.op {
             ComputeOp::Input { .. } => 0,
-            ComputeOp::Map { inputs, arity, .. } => {
+            ComputeOp::Map { inputs: [first, second], arity, .. } => {
                 let mut read = 0u64;
                 if arity >= 1 {
-                    read = read.saturating_add(self.tensor_bytes(inputs[0]));
+                    read = read.saturating_add(self.tensor_bytes(first));
                 }
-                if arity >= 2 && inputs[1] != inputs[0] {
-                    read = read.saturating_add(self.tensor_bytes(inputs[1]));
+                if arity >= 2 && second != first {
+                    read = read.saturating_add(self.tensor_bytes(second));
                 }
                 read.saturating_add(out_bytes)
             }

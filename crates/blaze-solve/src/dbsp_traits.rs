@@ -141,7 +141,7 @@ impl<K: Copy + Ord> ZSet<K> {
     /// Looks up `key`'s signed weight in `O(log n)` time (`0` if absent).
     pub fn weight(&self, key: &K) -> ZWeight {
         match self.entries.as_slice().binary_search_by_key(key, |&(k, _)| k) {
-            Ok(idx) => self.entries[idx].1,
+            Ok(idx) => self.as_slice().get(idx).map_or(0, |entry| entry.1),
             Err(_) => 0,
         }
     }
@@ -159,7 +159,7 @@ impl<K: Copy + Ord> ZSet<K> {
     /// Exact Z-set negation `-self` in `O(|self|)` time.
     pub fn negate(&self) -> Result<Self, TraitDbspError> using alloc: Alloc<'_> {
         let mut out = LinearGuard::new(
-            Vec::<(K, ZWeight)>::with_capacity(self.len()),
+            Vec::<(K, ZWeight)>::with_capacity(self.len().min(4096)),
             move |v: Vec<(K, ZWeight)>| v.drop_with(alloc),
         );
         for &(key, weight) in self.as_slice() {
@@ -191,7 +191,7 @@ impl<K: Copy + Ord> ZSet<K> {
     /// DBSP `distinct` support projection: maps every entry with `weight > 0` to `weight = 1`
     /// and drops entries with `weight <= 0`.
     pub fn distinct(&self) -> Self using alloc: Alloc<'_> {
-        let mut out = Vec::with_capacity(self.len());
+        let mut out = Vec::with_capacity(self.len().min(4096));
         for &(key, weight) in self.as_slice() {
             if weight > 0 {
                 out.push((key, 1));
@@ -206,17 +206,15 @@ impl<K: Copy + Ord> ZSet<K> {
         rhs_sign: i64,
     ) -> Result<Self, TraitDbspError> using alloc: Alloc<'_> {
         let mut out = LinearGuard::new(
-            Vec::<(K, ZWeight)>::with_capacity(lhs.len().saturating_add(rhs.len())),
+            Vec::<(K, ZWeight)>::with_capacity(lhs.len().saturating_add(rhs.len()).min(4096)),
             move |v: Vec<(K, ZWeight)>| v.drop_with(alloc),
         );
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < lhs.len() && j < rhs.len() {
-            let (lk, lw) = lhs[i];
-            let (rk, rw) = rhs[j];
+        let (mut left, mut right) = (lhs, rhs);
+        while let (Some((&(lk, lw), ls)), Some((&(rk, rw), rs))) = (left.split_first(), right.split_first()) {
             match lk.cmp(&rk) {
                 Ordering::Less => {
                     out.push((lk, lw));
-                    i += 1;
+                    left = ls;
                 }
                 Ordering::Greater => {
                     let sum = rhs_sign * i64::from(rw);
@@ -224,7 +222,7 @@ impl<K: Copy + Ord> ZSet<K> {
                     if w != 0 {
                         out.push((rk, w));
                     }
-                    j += 1;
+                    right = rs;
                 }
                 Ordering::Equal => {
                     let sum = i64::from(lw) + rhs_sign * i64::from(rw);
@@ -232,23 +230,20 @@ impl<K: Copy + Ord> ZSet<K> {
                     if w != 0 {
                         out.push((lk, w));
                     }
-                    i += 1;
-                    j += 1;
+                    left = ls;
+                    right = rs;
                 }
             }
         }
-        while i < lhs.len() {
-            out.push(lhs[i]);
-            i += 1;
+        for &entry in left {
+            out.push(entry);
         }
-        while j < rhs.len() {
-            let (rk, rw) = rhs[j];
+        for &(rk, rw) in right {
             let sum = rhs_sign * i64::from(rw);
             let w = narrow_weight(i128::from(sum))?;
             if w != 0 {
                 out.push((rk, w));
             }
-            j += 1;
         }
         Ok(Self { entries: LinearGuard::dismiss(out) })
     }
@@ -270,7 +265,7 @@ impl<K: Copy + Ord> ZSet<K> {
             return Ok(Self::new());
         };
         let mut out = LinearGuard::new(
-            Vec::<(K, ZWeight)>::with_capacity(wide.len()),
+            Vec::<(K, ZWeight)>::with_capacity(wide.len().min(4096)),
             move |v: Vec<(K, ZWeight)>| v.drop_with(alloc),
         );
         for &(key, weight) in rest {
@@ -1813,7 +1808,7 @@ impl<'storage> IncrementalTraitSolver<'storage> {
         }
 
         let mut coherence_conflicts = LinearGuard::new(
-            Vec::<CoherenceConflict>::with_capacity(conflict_set.len()),
+            Vec::<CoherenceConflict>::with_capacity(conflict_set.len().min(4096)),
             move |v: Vec<CoherenceConflict>| v.drop_with(alloc),
         );
         for &conflict in conflict_set.iter() {

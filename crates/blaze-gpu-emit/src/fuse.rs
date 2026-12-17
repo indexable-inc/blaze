@@ -243,9 +243,10 @@ impl TileEdge {
     /// On-chip per-SM byte footprint required to stage this edge's propagated tile.
     #[inline]
     pub const fn tile_footprint_bytes(&self) -> u64 {
-        let m = if self.tile_dims[0] == 0 { 1 } else { u64_from_u32(self.tile_dims[0]) };
-        let n = if self.tile_dims[1] == 0 { 1 } else { u64_from_u32(self.tile_dims[1]) };
-        let k = if self.tile_dims[2] == 0 { 1 } else { u64_from_u32(self.tile_dims[2]) };
+        let [m, n, k] = self.tile_dims;
+        let m = if m == 0 { 1 } else { u64_from_u32(m) };
+        let n = if n == 0 { 1 } else { u64_from_u32(n) };
+        let k = if k == 0 { 1 } else { u64_from_u32(k) };
         let st = if self.stages == 0 { 1 } else { u64_from_u8(self.stages) };
         m.saturating_mul(n)
             .saturating_mul(k)
@@ -348,10 +349,8 @@ impl TileTrafficPlan {
 
     /// Welder `Propagate`: propagates consumer tile footprints backward across connected edges.
     pub fn propagate_tile_sizes(&mut self) {
-        let rm = self.root_tile[0].max(1);
-        let rn = self.root_tile[1].max(1);
-        let rk = self.root_tile[2].max(1);
-        let root = [rm, rn, rk];
+        let root = self.root_tile.map(|dim| dim.max(1));
+        let [_, _, rk] = root;
 
         let mut i = self.edge_count;
         while i > 0 {
@@ -361,37 +360,33 @@ impl TileTrafficPlan {
             let level = cur.level;
             let requires_shared = cur.requires_shared_tile;
 
-            let mut demanded = [0u32; 3];
+            let mut demanded = [1u32; 3];
             let mut has_downstream = false;
             if let Some(tail) = self.edges.get(i + 1..self.edge_count) {
                 for &down in tail {
                     if down.producer == consumer && down.level != MemLevel::Hbm {
-                        demanded[0] = demanded[0].max(down.tile_dims[0]);
-                        demanded[1] = demanded[1].max(down.tile_dims[1]);
-                        demanded[2] = demanded[2].max(down.tile_dims[2]);
+                        for (dim, need) in demanded.iter_mut().zip(down.tile_dims) {
+                            *dim = (*dim).max(need);
+                        }
                         has_downstream = true;
                     }
                 }
             }
 
-            let base = if has_downstream {
-                [demanded[0].max(1), demanded[1].max(1), demanded[2].max(1)]
-            } else {
-                root
-            };
+            let [m, n, k] = if has_downstream { demanded } else { root };
 
             if let Some(slot) = self.edges.get_mut(i) {
                 slot.tile_dims = match level {
                     MemLevel::Register => {
                         if requires_shared {
-                            [base[0], base[1], 1]
+                            [m, n, 1]
                         } else {
                             [1, 1, 1]
                         }
                     }
-                    MemLevel::Tmem => [base[0], base[1], 1],
-                    MemLevel::Smem => [base[0], base[1], base[2].max(rk)],
-                    MemLevel::Hbm => base,
+                    MemLevel::Tmem => [m, n, 1],
+                    MemLevel::Smem => [m, n, k.max(rk)],
+                    MemLevel::Hbm => [m, n, k],
                 };
             }
         }
@@ -832,8 +827,9 @@ pub fn fuse_module_for_target(
 }
 
 fn build_chain_traffic_plan(chain: &FusibleChain, region_tile: [u32; 3]) -> TileTrafficPlan {
-    let requires_shared = region_tile[0] > 1 || region_tile[1] > 1 || region_tile[2] > 1;
-    let stages = if region_tile[2] > 1 { 2u8 } else { 1u8 };
+    let [m, n, k] = region_tile;
+    let requires_shared = m > 1 || n > 1 || k > 1;
+    let stages = if k > 1 { 2u8 } else { 1u8 };
     let mut plan = TileTrafficPlan::new(region_tile);
     let total_elems = u64::from(chain.len);
     if let Some(edge_slice) = chain.edges.get(..chain.edge_count) {

@@ -46,54 +46,41 @@ pub fn bit_reverse_7(x: u32) -> u32 {
 /// `fft128_radix2_cpu(..., true)` recovers `128.0 * x`.
 pub fn fft128_radix2_cpu(re: &mut [f32; 128], im: &mut [f32; 128], inverse: bool) {
     // Stage 0: 7-bit bit-reversal permutation.
-    let mut i: u32 = 0;
-    while i < 128 {
-        let j = bit_reverse_7(i);
-        if i < j {
-            let ii = i as usize;
-            let jj = j as usize;
-            re.swap(ii, jj);
-            im.swap(ii, jj);
+    for i in 0..128u8 {
+        let j = bit_reverse_7(u32::from(i));
+        if u32::from(i) < j {
+            let Ok(j) = usize::try_from(j) else { return };
+            for values in [&mut *re, &mut *im] {
+                let Some((before, [right, ..])) = values.split_at_mut_checked(j) else { return };
+                let Some(left) = before.get_mut(usize::from(i)) else { return };
+                core::mem::swap(left, right);
+            }
         }
-        i += 1;
     }
 
-    // Stages 0..7: in-place Radix-2 butterflies (`half = 1, 2, 4, 8, 16, 32, 64`).
+    // Each stage partitions the transform into disjoint pairs of half-blocks.
     let sign: f32 = if inverse { 1.0 } else { -1.0 };
-    let mut stage: u32 = 0;
-    while stage < FFT128_STAGES {
-        let half: u32 = 1u32 << stage;
-        let step: u32 = half << 1u32;
-        let half_f: f32 = to_f32(half);
-        let mut base: u32 = 0;
-        while base < 128 {
-            let mut j: u32 = 0;
-            while j < half {
-                let ang: f32 = sign * core::f32::consts::PI * (to_f32(j) / half_f);
-                let c: f32 = cos(ang);
-                let s: f32 = sin(ang);
-
-                let even = (base + j) as usize;
-                let odd = (base + j + half) as usize;
-
-                let u_re = re[even];
-                let u_im = im[even];
-                let v_re = re[odd];
-                let v_im = im[odd];
-
-                let t_re = v_re * c - v_im * s;
-                let t_im = v_re * s + v_im * c;
-
-                re[even] = u_re + t_re;
-                im[even] = u_im + t_im;
-                re[odd] = u_re - t_re;
-                im[odd] = u_im - t_im;
-
-                j += 1;
+    for stage in 0..FFT128_STAGES {
+        let half = 1usize << stage;
+        let step = half * 2;
+        let half_f = to_f32(1u32 << stage);
+        for (real, imag) in re.chunks_exact_mut(step).zip(im.chunks_exact_mut(step)) {
+            let Some((re_lo, re_hi)) = real.split_at_mut_checked(half) else { return };
+            let Some((im_lo, im_hi)) = imag.split_at_mut_checked(half) else { return };
+            let even = re_lo.iter_mut().zip(im_lo);
+            let odd = re_hi.iter_mut().zip(im_hi);
+            for (j, ((u_re, u_im), (v_re, v_im))) in (0u32..).zip(even.zip(odd)) {
+                let ang = sign * core::f32::consts::PI * (to_f32(j) / half_f);
+                let c = cos(ang);
+                let s = sin(ang);
+                let t_re = *v_re * c - *v_im * s;
+                let t_im = *v_re * s + *v_im * c;
+                *v_re = *u_re - t_re;
+                *v_im = *u_im - t_im;
+                *u_re += t_re;
+                *u_im += t_im;
             }
-            base += step;
         }
-        stage += 1;
     }
 }
 
@@ -112,26 +99,20 @@ pub fn dft128_reference_cpu(
     let sign: f32 = if inverse { 1.0 } else { -1.0 };
     let step_ang: f32 = sign * (core::f32::consts::TAU / 128.0);
 
-    let mut n: u32 = 0;
-    while n < 128 {
+    for (n, (dst_re, dst_im)) in (0u32..).zip(out_re.iter_mut().zip(&mut out_im)) {
         let mut sum_re = 0.0f32;
         let mut sum_im = 0.0f32;
-        let mut k: u32 = 0;
-        while k < 128 {
+        for (k, (&x_re, &x_im)) in (0u32..).zip(re.iter().zip(im)) {
             // Exact modular reduction mod 128 eliminates range-reduction drift for large `n * k`.
             let m = (n * k) & 127u32;
             let ang = step_ang * to_f32(m);
             let c = cos(ang);
             let s = sin(ang);
-            let x_re = re[k as usize];
-            let x_im = im[k as usize];
             sum_re += x_re * c - x_im * s;
             sum_im += x_re * s + x_im * c;
-            k += 1;
         }
-        out_re[n as usize] = sum_re;
-        out_im[n as usize] = sum_im;
-        n += 1;
+        *dst_re = sum_re;
+        *dst_im = sum_im;
     }
     (out_re, out_im)
 }

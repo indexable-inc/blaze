@@ -122,6 +122,30 @@
         "crates/gpu/src/schedule.rs",
         "crates/gpu/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H321",
+      "severity": "P1",
+      "summary": "Check GPU indexing and numeric conversions across host execution, shader metadata and differentiation.",
+      "mechanism": "Use checked slices, array patterns and bounded iteration for rasterization, FFT, worklists, layouts, schedules, tensor evaluation and differentiation. Propagate capacity and range errors. Check dispatch offsets and preserve shader conversion semantics with saturation, bit reinterpretation and ties-to-even rounding.",
+      "files": [
+        "crates/gpu/src/compute.rs",
+        "crates/gpu/src/cpu.rs",
+        "crates/gpu/src/diff.rs",
+        "crates/gpu/src/emit.rs",
+        "crates/gpu/src/emit_lir.rs",
+        "crates/gpu/src/entry.rs",
+        "crates/gpu/src/fft.rs",
+        "crates/gpu/src/intrinsic.rs",
+        "crates/gpu/src/layout.rs",
+        "crates/gpu/src/mat.rs",
+        "crates/gpu/src/math.rs",
+        "crates/gpu/src/mugraph.rs",
+        "crates/gpu/src/polyhedral_bridge.rs",
+        "crates/gpu/src/schedule.rs",
+        "crates/gpu/src/vec.rs",
+        "crates/gpu/src/worklist.rs"
+      ]
     }
   ],
   "open": [],
@@ -141,6 +165,7 @@
     "H213 source audit — Shader layout checks preserve the packed host ABI. Generic emitters check per-function byte arithmetic. Scheduling checks target memory limits. Regression tests were added but no builds or tests ran.",
     "H237 source audit — Checked blaze-gpu-emit, blaze-hw-probe, blaze-lir, blaze-own, blaze-silicon, gpu-macros and dev dependency blaze-sim. No direct source calls to declared dependencies blaze-cad-field or blaze-units were found. Binding and layout generation showed no unordered hash iteration. The X-only staging path rejects multi-axis workgroups. No compilation or tests ran.",
     "H265 after #4098. Replaced 12 unsigned div_ceil calls in compute, layout, emit, scheduling and mugraph. Preserved zero-axis handling and checked or saturating products. Qualified one size_of call. All 11 addr calls use blaze_silicon RootPtr and return GpuAddr. AIR lowering now propagates shared tile allocation errors and rejects missing region lists, loop inputs, functions or names before releasing the module. No signature drift found in GPU AIR, hardware profiles, silicon ABI, LIR, allocation, macros or simulation. Static source review against origin/main only. No compilation or tests ran.",
-    "H298 static review. No hash-backed iteration found in shader emission, binding layout, scheduling or CPU evaluation. No mismatch found with GPU AIR, LIR, silicon or hardware schedules. No listed Stage-0 trap found. No compilation or tests ran."
+    "H298 static review. No hash-backed iteration found in shader emission, binding layout, scheduling or CPU evaluation. No mismatch found with GPU AIR, LIR, silicon or hardware schedules. No listed Stage-0 trap found. No compilation or tests ran.",
+    "H321 after H298 (#4152). Audited production sources against all six rules. Remaining integer casts widen on supported hosts or follow explicit bounds checks. Shader source strings are separate from Rust indexing. No unbounded capacity requests, unordered output iteration, partial comparison unwraps, finite-enum wildcard arms or listed Stage-0 traps found. Static review only. No compilation or tests ran."
   ]
 }

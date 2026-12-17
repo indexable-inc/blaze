@@ -457,7 +457,11 @@ fn step_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, impl_: Def) -> Result<
     }
     for (i, &w) in h.where_clauses.iter().enumerate() {
         let p = cx.import_pred(h.portable, w, args)?;
-        let bound = if h.where_clause_bounds.is_empty() { 0 } else { h.where_clause_bounds[i] };
+        let bound = if h.where_clause_bounds.is_empty() {
+            0
+        } else {
+            *h.where_clause_bounds.get(i).ok_or_else(malformed)?
+        };
         cx.add_bound_from(GoalSource::ImplWhereBound, p, bound, crate::why_no::Reach::Clause(crate::error::row(i)?));
     }
     Ok(Step::Done(max))

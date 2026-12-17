@@ -11,7 +11,7 @@
 use crate::layout::{
     BankConfig, BankConflict, CuteLayout, LayoutAlgebraError, LayoutConstraintKind, LayoutEdgeKind,
     LayoutGraph, LayoutInferError, LayoutNode, LayoutSolution, SpaceKind, Swizzle, TvLayout,
-    infer_tile_layouts,
+    const_get, infer_tile_layouts,
 };
 
 /// Hardware vendor family for a compute target.
@@ -381,7 +381,12 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
     let required = stage_elems
         .saturating_mul(s.elem_bytes as u64)
         .saturating_mul(s.pipeline_stages as u64);
-    if required > target.shared_mem_bytes as u64 {
+    // TryFrom is not const. Reject any nonzero upper bytes before decoding the low word.
+    let [a, b, c, d, 0, 0, 0, 0] = required.to_le_bytes() else {
+        return Err(ScheduleError::SharedMemExceeded { required, available: target.shared_mem_bytes });
+    };
+    let shared_bytes_used = u32::from_le_bytes([a, b, c, d]);
+    if shared_bytes_used > target.shared_mem_bytes {
         return Err(ScheduleError::SharedMemExceeded { required, available: target.shared_mem_bytes });
     }
 
@@ -398,7 +403,7 @@ pub const fn verify_schedule(s: Schedule, target: &TargetModel) -> Result<Verifi
     Ok(VerifiedSchedule {
         schedule: s,
         target: target.name,
-        shared_bytes_used: required as u32,
+        shared_bytes_used,
         total_threads,
     })
 }
@@ -623,13 +628,10 @@ impl LoopNest {
         if axis.extent == 0 || axis.step == 0 || axis.vector_width == 0 {
             return Err(RewriteError::ZeroFactor);
         }
-        let idx = self.num_loops as usize;
-        if idx >= MAX_LOOPS {
-            return Err(RewriteError::TooManyLoops);
-        }
-        self.loops[idx] = Some(axis);
+        let cursor = LoopCursor(self.num_loops);
+        *self.loops.get_mut(cursor.index()).ok_or(RewriteError::TooManyLoops)? = Some(axis);
         self.num_loops += 1;
-        Ok(LoopCursor(idx as u8))
+        Ok(cursor)
     }
 
     /// Constructs the canonical 3-loop GEMM nest `(m, n, k)` where `m` and `n` are parallel
@@ -645,19 +647,21 @@ impl LoopNest {
     /// Reads the [`LoopAxis`] at `cursor`, if in bounds.
     #[inline]
     pub const fn get(&self, cursor: LoopCursor) -> Option<LoopAxis> {
-        let idx = cursor.0 as usize;
-        if idx < self.num_loops as usize && idx < MAX_LOOPS {
-            self.loops[idx]
-        } else {
-            None
+        if cursor.0 >= self.num_loops {
+            return None;
+        }
+        match const_get(&self.loops, cursor.index()) {
+            Some(slot) => *slot,
+            None => None,
         }
     }
 
     /// Finds the first loop matching `name`.
     pub fn cursor_by_name(&self, name: &str) -> Option<LoopCursor> {
-        self.loops.get(..usize::from(self.num_loops))?.iter()
-            .position(|slot| slot.is_some_and(|axis| axis.name == name))
-            .map(|i| LoopCursor(i as u8))
+        let active = self.loops.get(..usize::from(self.num_loops))?;
+        (0..self.num_loops).zip(active)
+            .find(|(_, slot)| slot.is_some_and(|axis| axis.name == name))
+            .map(|(i, _)| LoopCursor(i))
     }
 
     /// Total staged workgroup-shared SRAM footprint, or `u64::MAX` for overflow or an
@@ -692,25 +696,19 @@ impl LoopNest {
         if factor == 0 {
             return Err(RewriteError::ZeroFactor);
         }
-        let idx = cursor.0 as usize;
-        let len = self.num_loops as usize;
+        let len = usize::from(self.num_loops);
         let Some(axis) = self.get(cursor) else {
             return Err(RewriteError::InvalidCursor(cursor));
         };
         if axis.extent % factor != 0 {
             return Err(RewriteError::NonDivisibleSplit { extent: axis.extent, factor });
         }
-        if len >= MAX_LOOPS {
-            return Err(RewriteError::TooManyLoops);
-        }
-
+        let slots = self.loops.get_mut(cursor.index()..=len).ok_or(RewriteError::TooManyLoops)?;
+        let Some((first, rest)) = slots.split_first_mut() else {
+            return Err(RewriteError::InvalidCursor(cursor));
+        };
+        let next = cursor.0.checked_add(1).ok_or(RewriteError::TooManyLoops)?;
         let step = axis.step.checked_mul(factor).ok_or(RewriteError::StepOverflow)?;
-        // Shift inner loops right by 1 to insert `(outer, inner)` in place.
-        let mut i = len;
-        while i > idx + 1 {
-            self.loops[i] = self.loops[i - 1];
-            i -= 1;
-        }
         let outer = LoopAxis {
             name: outer_name,
             extent: axis.extent / factor,
@@ -727,10 +725,13 @@ impl LoopNest {
             vector_width: axis.vector_width,
             carries_dep: axis.carries_dep,
         };
-        self.loops[idx] = Some(outer);
-        self.loops[idx + 1] = Some(inner);
+        *first = Some(outer);
+        let mut carry = Some(inner);
+        for slot in rest {
+            core::mem::swap(slot, &mut carry);
+        }
         self.num_loops += 1;
-        Ok((LoopCursor(idx as u8), LoopCursor((idx + 1) as u8)))
+        Ok((cursor, LoopCursor(next)))
     }
 
     /// Swaps two loop levels `a` and `b`.
@@ -738,25 +739,22 @@ impl LoopNest {
     /// Refuses loudly with [`RewriteError::LoopCarriedDependency`] if either loop (or any loop
     /// between them) carries a loop-carried dependency.
     pub fn reorder(&mut self, a: LoopCursor, b: LoopCursor) -> Result<(), RewriteError> {
-        let Some(la) = self.get(a) else {
+        if self.get(a).is_none() {
             return Err(RewriteError::InvalidCursor(a));
-        };
-        let Some(lb) = self.get(b) else {
+        }
+        if self.get(b).is_none() {
             return Err(RewriteError::InvalidCursor(b));
-        };
+        }
         if a == b {
             return Ok(());
         }
         let (lo, hi) = if a.0 < b.0 { (a, b) } else { (b, a) };
-        if la.carries_dep || lb.carries_dep {
+        let span = self.loops.get_mut(lo.index()..=hi.index()).ok_or(RewriteError::InvalidCursor(hi))?;
+        if span.iter().flatten().any(|mid| mid.carries_dep) {
             return Err(RewriteError::LoopCarriedDependency { outer: lo, inner: hi });
         }
-        for i in (lo.0 as usize)..=(hi.0 as usize) {
-            if self.loops[i].is_some_and(|mid| mid.carries_dep) {
-                return Err(RewriteError::LoopCarriedDependency { outer: lo, inner: hi });
-            }
-        }
-        self.loops.swap(a.0 as usize, b.0 as usize);
+        let [first, .., last] = span else { return Err(RewriteError::InvalidCursor(hi)) };
+        core::mem::swap(first, last);
         Ok(())
     }
 
@@ -789,16 +787,16 @@ impl LoopNest {
             vector_width: b.vector_width,
             carries_dep: a.carries_dep || b.carries_dep,
         };
-        let idx = first.0 as usize;
-        let len = self.num_loops as usize;
-        if len > MAX_LOOPS {
-            return Err(RewriteError::TooManyLoops);
+        let slots = self.loops.get_mut(first.index()..usize::from(self.num_loops))
+            .ok_or(RewriteError::TooManyLoops)?;
+        let Some((head, rest)) = slots.split_first_mut() else {
+            return Err(RewriteError::InvalidCursor(first));
+        };
+        *head = Some(fused);
+        let mut carry = None;
+        for slot in rest.iter_mut().rev() {
+            core::mem::swap(slot, &mut carry);
         }
-        self.loops[idx] = Some(fused);
-        for i in (idx + 1)..(len - 1) {
-            self.loops[i] = self.loops[i + 1];
-        }
-        self.loops[len - 1] = None;
         self.num_loops -= 1;
         Ok(first)
     }
@@ -818,8 +816,8 @@ impl LoopNest {
         if elem_bytes == 0 || stages == 0 || layout.size() == 0 {
             return Err(RewriteError::ZeroFactor);
         }
-        let idx = self.num_buffers as usize;
-        if idx >= MAX_BUFFERS {
+        let idx = self.num_buffers;
+        if usize::from(idx) >= MAX_BUFFERS {
             return Err(RewriteError::TooManyBuffers);
         }
 
@@ -851,9 +849,9 @@ impl LoopNest {
             SpaceKind::Global | SpaceKind::Reg => {}
         }
 
-        self.buffers[idx] = Some(buf);
+        *self.buffers.get_mut(usize::from(idx)).ok_or(RewriteError::TooManyBuffers)? = Some(buf);
         self.num_buffers += 1;
-        Ok(idx as u8)
+        Ok(idx)
     }
 
     /// Vectorizes the loop at `cursor` to SIMD/vector width `width` (must be power of two dividing
@@ -869,7 +867,7 @@ impl LoopNest {
             return Err(RewriteError::LoopCarriedDependency { outer: cursor, inner: cursor });
         }
         axis.vector_width = width;
-        self.loops[cursor.0 as usize] = Some(axis);
+        *self.loops.get_mut(cursor.index()).ok_or(RewriteError::InvalidCursor(cursor))? = Some(axis);
         Ok(())
     }
 
@@ -893,7 +891,7 @@ impl LoopNest {
             }
         }
         axis.binding = binding;
-        self.loops[cursor.0 as usize] = Some(axis);
+        *self.loops.get_mut(cursor.index()).ok_or(RewriteError::InvalidCursor(cursor))? = Some(axis);
         Ok(())
     }
 }
@@ -930,9 +928,9 @@ fn synthesize_ab_swizzle(
     }
 
     let elems_per_word = (cfg.word_bytes / elem_bytes.max(1)).max(1);
-    let default_base = elems_per_word.trailing_zeros().min(3) as u8;
+    let Ok(default_base) = u8::try_from(elems_per_word.trailing_zeros().min(3)) else { return None };
     let bases = [default_base, 0u8, 1u8, 2u8, 3u8];
-    let max_bits = cfg.banks.trailing_zeros().min(6) as u8;
+    let Ok(max_bits) = u8::try_from(cfg.banks.trailing_zeros().min(6)) else { return None };
 
     for &base in &bases {
         let mut bits = max_bits;
@@ -1091,7 +1089,7 @@ impl ConfigSpace {
                         let async_copy = target.has_async_copy && stages >= 2;
                         let producer_wg = if target.has_warp_specialization && async_copy { 1 } else { 0 };
                         let vec_w = if (u64::from(tk) * u64::from(elem_bytes)) % 16 == 0 {
-                            (16 / elem_bytes).clamp(1, 8) as u8
+                            u8::try_from(16 / elem_bytes).unwrap_or(u8::MAX).clamp(1, 8)
                         } else {
                             1
                         };
@@ -1109,10 +1107,10 @@ impl ConfigSpace {
                             goal,
                         };
                         if verify_schedule(cfg.to_schedule(), target).is_ok() {
-                            if (space.len as usize) >= MAX_CONFIG_CANDIDATES {
+                            let Some(slot) = space.configs.get_mut(usize::from(space.len)) else {
                                 return space;
-                            }
-                            space.configs[space.len as usize] = Some(cfg);
+                            };
+                            *slot = Some(cfg);
                             space.len += 1;
                         }
                     }
@@ -1134,10 +1132,12 @@ impl ConfigSpace {
 
     #[inline]
     pub const fn get(&self, idx: usize) -> Option<LateConfig> {
-        if idx < self.len as usize && idx < MAX_CONFIG_CANDIDATES {
-            self.configs[idx]
-        } else {
-            None
+        if idx >= self.len() {
+            return None;
+        }
+        match const_get(&self.configs, idx) {
+            Some(slot) => *slot,
+            None => None,
         }
     }
 

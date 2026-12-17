@@ -348,11 +348,13 @@ fn handle_post_entity<'a>(
 ) -> Result<ExplorerResponse, AllocFailure>
 using alloc: Alloc<'a> {
     let mut trimmed = body;
-    while trimmed.first().map_or(false, u8::is_ascii_whitespace) {
-        trimmed = &trimmed[1..];
+    while let Some((first, rest)) = trimmed.split_first() {
+        if !first.is_ascii_whitespace() { break; }
+        trimmed = rest;
     }
-    while trimmed.last().map_or(false, u8::is_ascii_whitespace) {
-        trimmed = &trimmed[..trimmed.len() - 1];
+    while let Some((last, rest)) = trimmed.split_last() {
+        if !last.is_ascii_whitespace() { break; }
+        trimmed = rest;
     }
     let parsed_doc = if trimmed.is_empty() {
         Value::Map(Map::new_in(alloc))

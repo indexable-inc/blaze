@@ -88,7 +88,10 @@ impl IntTy {
             3 => Some(Self::I64),
             4 => Some(Self::I128),
             5 => Some(Self::Isize),
-            129..=255 => Self::bits((code - 128) as u8),
+            129..=255 => {
+                let [width, _, _, _] = (code - 128).to_le_bytes();
+                Self::bits(width)
+            }
             _ => None,
         }
     }
@@ -146,7 +149,10 @@ impl UintTy {
             3 => Some(Self::U64),
             4 => Some(Self::U128),
             5 => Some(Self::Usize),
-            129..=255 => Self::bits((code - 128) as u8),
+            129..=255 => {
+                let [width, _, _, _] = (code - 128).to_le_bytes();
+                Self::bits(width)
+            }
             _ => None,
         }
     }
@@ -199,18 +205,14 @@ impl ValTy {
 
     /// The type of `code`, `None` past the last.
     pub const fn from_code(code: u32) -> Option<ValTy> {
-        const INTS: [IntTy; 6] = [IntTy::I8, IntTy::I16, IntTy::I32, IntTy::I64, IntTy::I128, IntTy::Isize];
-        const UINTS: [UintTy; 6] = [UintTy::U8, UintTy::U16, UintTy::U32, UintTy::U64, UintTy::U128, UintTy::Usize];
         match code {
             0 => Some(ValTy::Bool),
             1 => Some(ValTy::Char),
-            2..=7 => Some(ValTy::Int(INTS[(code - 2) as usize])),
-            8..=13 => Some(ValTy::Uint(UINTS[(code - 8) as usize])),
-            129..=255 => match IntTy::bits((code - 128) as u8) {
+            2..=7 | 129..=255 => match IntTy::of_code(if code <= 7 { code - 2 } else { code }) {
                 Some(i) => Some(ValTy::Int(i)),
                 None => None,
             },
-            257..=383 => match UintTy::bits((code - 256) as u8) {
+            8..=13 | 257..=383 => match UintTy::of_code(if code <= 13 { code - 8 } else { code - 128 }) {
                 Some(u) => Some(ValTy::Uint(u)),
                 None => None,
             },
@@ -378,58 +380,55 @@ impl Abi {
         Abi::X86Interrupt,
     ];
 
-    /// The string each ABI is written with, by discriminant.
-    const NAMES: [&'static str; 40] = [
-        "Rust",
-        "C",
-        "C-unwind",
-        "system",
-        "system-unwind",
-        "rust-call",
-        "llvm-intrinsic",
-        "Swift",
-        "aapcs",
-        "aapcs-unwind",
-        "avr-interrupt",
-        "avr-non-blocking-interrupt",
-        "cdecl",
-        "cdecl-unwind",
-        "cmse-nonsecure-call",
-        "cmse-nonsecure-entry",
-        "custom",
-        "efiapi",
-        "fastcall",
-        "fastcall-unwind",
-        "gpu-kernel",
-        "msp430-interrupt",
-        "ptx-kernel",
-        "riscv-interrupt-m",
-        "riscv-interrupt-s",
-        "rust-cold",
-        "rust-invalid",
-        "rust-preserve-none",
-        "stdcall",
-        "stdcall-unwind",
-        "sysv64",
-        "sysv64-unwind",
-        "tail",
-        "thiscall",
-        "thiscall-unwind",
-        "vectorcall",
-        "vectorcall-unwind",
-        "win64",
-        "win64-unwind",
-        "x86-interrupt",
-    ];
-
     /// The string the ABI is written with.
     pub const fn name(self) -> &'static str {
-        Abi::NAMES[self as usize]
+        match self {
+            Abi::Rust => "Rust",
+            Abi::C => "C",
+            Abi::CUnwind => "C-unwind",
+            Abi::System => "system",
+            Abi::SystemUnwind => "system-unwind",
+            Abi::RustCall => "rust-call",
+            Abi::LlvmIntrinsic => "llvm-intrinsic",
+            Abi::Swift => "Swift",
+            Abi::Aapcs => "aapcs",
+            Abi::AapcsUnwind => "aapcs-unwind",
+            Abi::AvrInterrupt => "avr-interrupt",
+            Abi::AvrNonBlockingInterrupt => "avr-non-blocking-interrupt",
+            Abi::Cdecl => "cdecl",
+            Abi::CdeclUnwind => "cdecl-unwind",
+            Abi::CmseNonsecureCall => "cmse-nonsecure-call",
+            Abi::CmseNonsecureEntry => "cmse-nonsecure-entry",
+            Abi::Custom => "custom",
+            Abi::EfiApi => "efiapi",
+            Abi::Fastcall => "fastcall",
+            Abi::FastcallUnwind => "fastcall-unwind",
+            Abi::GpuKernel => "gpu-kernel",
+            Abi::Msp430Interrupt => "msp430-interrupt",
+            Abi::PtxKernel => "ptx-kernel",
+            Abi::RiscvInterruptM => "riscv-interrupt-m",
+            Abi::RiscvInterruptS => "riscv-interrupt-s",
+            Abi::RustCold => "rust-cold",
+            Abi::RustInvalid => "rust-invalid",
+            Abi::RustPreserveNone => "rust-preserve-none",
+            Abi::Stdcall => "stdcall",
+            Abi::StdcallUnwind => "stdcall-unwind",
+            Abi::SysV64 => "sysv64",
+            Abi::SysV64Unwind => "sysv64-unwind",
+            Abi::RustTail => "tail",
+            Abi::Thiscall => "thiscall",
+            Abi::ThiscallUnwind => "thiscall-unwind",
+            Abi::Vectorcall => "vectorcall",
+            Abi::VectorcallUnwind => "vectorcall-unwind",
+            Abi::Win64 => "win64",
+            Abi::Win64Unwind => "win64-unwind",
+            Abi::X86Interrupt => "x86-interrupt",
+        }
     }
 
     /// The ABI written `s`; `None` for a string the nightly does not know (E0703).
     pub fn of_name(s: &str) -> Option<Abi> {
-        Abi::NAMES.iter().position(|n| *n == s).map(|i| Abi::ALL[i])
+        Abi::ALL.iter().copied().find(|abi| abi.name() == s)
     }
 
     /// Whether a fn of this ABI may be C-variadic (rustc_abi `supports_c_variadic`, plus
@@ -496,7 +495,8 @@ impl FnPtrHeader {
         if i >= Abi::ALL.len() {
             return None;
         }
-        let abi = Abi::ALL[i];
+        let (_, rest) = Abi::ALL.split_at(i);
+        let Some(&abi) = rest.first() else { return None };
         let safety = if b & 0x80 != 0 { Safety::Unsafe } else { Safety::Safe };
         Some(FnPtrHeader { abi, safety, c_variadic: b & 0x40 != 0 })
     }

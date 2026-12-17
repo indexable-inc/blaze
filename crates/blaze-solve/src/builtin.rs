@@ -216,7 +216,7 @@ pub(crate) fn adt_fields<T: Tys, F: Facts>(
     let adt = cx.adt(d)?;
     cx.scratch.stats.adt_fields += adt.fields.len() as u64;
     for (field, &f) in adt.fields.iter().enumerate() {
-        let head = ParamHead::Field { adt: d, field: field as u32 };
+        let head = ParamHead::Field { adt: d, field: crate::error::row(field)? };
         let t = cx.import_head(head, adt.portable, f, args)?;
         out.push(t);
     }
@@ -263,8 +263,7 @@ fn elaborate_supertraits<T: Tys, F: Facts>(
     let base = out.len();
     out.push((def, args));
     let mut i = base;
-    while i < out.len() {
-        let (d, a) = out[i];
+    while let Some(&(d, a)) = out.get(i) {
         i += 1;
         let td = cx.trait_def(d)?;
         if matches!(td.lang, Some(Lang::Sized | Lang::MetaSized | Lang::PointeeSized)) {
@@ -347,7 +346,7 @@ pub(crate) fn object_args_start<T: Tys>(tys: &T, query: List, witness: List, sta
 
 /// `[self_ty, rest..]`.
 fn with_self<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, self_ty: Ty, rest: List) -> Result<List, Stop> {
-    let mut v: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(rest.len as usize + 1, cx.alloc);
+    let mut v: Vec<Ty, Alloc<'_>> = Vec::new_in(cx.alloc);
     v.push(self_ty);
     for i in 0..rest.len {
         v.push(cx.arg(rest, i));
@@ -1037,19 +1036,19 @@ fn step_from_union<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> 
             return Ok(Step::No);
         }
         members = cx.list_small(l);
-        &members[..]
+        members.as_slice()
     } else {
         core::slice::from_ref(&src_ty)
     };
     let heads = if src.len() > 1 { union_heads(cx.tys, &dst, cx.alloc) } else { None };
     for &sm in src {
-        let mut candidates = &dst[..];
+        let mut candidates = dst.as_slice();
         if let Some(index) = &heads {
             let kind = cx.kind(sm);
             if is_known_rigid(kind) {
                 let shape = crate::term::shape_of_kind(kind).ok_or_else(malformed)?;
                 let Some(bucket) = index.get(&shape) else { return Ok(Step::No) };
-                candidates = &bucket[..];
+                candidates = bucket.as_slice();
             }
         }
         let mut found = None;
@@ -1894,7 +1893,7 @@ fn step_upcast<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Resu
                     if al.len != bl.len {
                         continue;
                     }
-                    let mut pairs: Vec<(Ty, Ty), Alloc<'_>> = Vec::with_capacity_in(al.len as usize + 1, cx.alloc);
+                    let mut pairs: Vec<(Ty, Ty), Alloc<'_>> = Vec::new_in(cx.alloc);
                     for x in 0..al.len {
                         pairs.push((cx.arg(al, x), cx.arg(bl, x)));
                     }
@@ -1969,9 +1968,9 @@ fn step_struct_unsize<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) 
     }
     portable_params(adt.portable, before, &mut elsewhere, cx.scratch)?;
     let mut any = false;
-    for i in 0..n {
-        in_tail[i] &= !elsewhere[i];
-        any |= in_tail[i];
+    for (change, &other) in in_tail.iter_mut().zip(elsewhere.iter()) {
+        *change &= !other;
+        any |= *change;
     }
     if !any {
         return Ok(Step::No);
@@ -1979,10 +1978,9 @@ fn step_struct_unsize<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) 
     let a_tail = cx.import(adt.portable, tail, a_args)?;
     let b_tail = cx.import(adt.portable, tail, b_args)?;
     let mut new_a = cx.list(a_args);
-    for (i, &change) in in_tail.iter().enumerate() {
+    for (slot, &change) in (regions..a_args.len).zip(in_tail.iter()) {
         if change {
-            let slot = regions + i as u32;
-            new_a[slot as usize] = cx.arg(b_args, slot);
+            *new_a.get_mut(slot as usize).ok_or_else(malformed)? = cx.arg(b_args, slot);
         }
     }
     let new_a = cx.mk_list(&new_a)?;
@@ -2015,57 +2013,65 @@ pub(crate) fn params_reached(
     out: &mut [bool],
     work: &mut Vec<u32, Alloc<'_>>,
 ) -> Result<(), SolveError> {
-    let len = p.nodes.len();
-    work.clear();
-    for t in roots {
-        let root = t.0 as usize;
-        if root >= len {
-            return Err(SolveError::Malformed(Malformed::PortableIndex { node: root as u32, len: len as u32 }));
-        }
-        work.push(root as u32);
-        let mut at = work.len() - 1;
+    let bad_heap = || SolveError::Malformed(crate::error::bad_pred());
+    let push = |work: &mut Vec<u32, Alloc<'_>>, node: u32| -> Result<(), SolveError> {
+        let mut at = work.len();
+        work.push(node);
         while at != 0 {
             let parent = (at - 1) / 2;
-            if work[parent] >= work[at] {
+            let value = *work.get(parent).ok_or_else(bad_heap)?;
+            if value >= node {
                 break;
             }
-            work.swap(parent, at);
+            *work.get_mut(at).ok_or_else(bad_heap)? = value;
             at = parent;
         }
+        *work.get_mut(at).ok_or_else(bad_heap)? = node;
+        Ok(())
+    };
+    let bad_node = |node| SolveError::Malformed(Malformed::PortableIndex {
+        node, len: u32::try_from(p.nodes.len()).unwrap_or(u32::MAX),
+    });
+    work.clear();
+    for t in roots {
+        if t.0 as usize >= p.nodes.len() {
+            return Err(bad_node(t.0));
+        }
+        push(work, t.0)?;
     }
     // A max heap visits parents before their smaller children. Since every parent is popped
     // before it can enqueue a duplicate child, the last popped index is enough to deduplicate
     // without a table-sized visited bitset.
-    let mut last = u32::MAX;
-    while let Some(mut i) = work.pop() {
-        if let Some(top) = work.first_mut() {
-            core::mem::swap(&mut i, top);
+    let mut last = None;
+    while let Some(tail) = work.pop() {
+        let i = work.first().copied().unwrap_or(tail);
+        if !work.is_empty() {
             let mut at = 0;
-            loop {
+            while at < work.len() / 2 {
                 let left = at * 2 + 1;
-                if left >= work.len() {
+                let left_value = *work.get(left).ok_or_else(bad_heap)?;
+                let (child, value) = match work.get(left + 1) {
+                    Some(&right) if right > left_value => (left + 1, right),
+                    Some(_) | None => (left, left_value),
+                };
+                if tail >= value {
                     break;
                 }
-                let right = left + 1;
-                let child = if right < work.len() && work[right] > work[left] { right } else { left };
-                if work[at] >= work[child] {
-                    break;
-                }
-                work.swap(at, child);
+                *work.get_mut(at).ok_or_else(bad_heap)? = value;
                 at = child;
             }
+            *work.get_mut(at).ok_or_else(bad_heap)? = tail;
         }
-        if i == last {
+        if Some(i) == last {
             continue;
         }
-        last = i;
-        let i = i as usize;
-        let k = p.nodes[i];
+        last = Some(i);
+        let k = *p.nodes.get(i as usize).ok_or_else(|| bad_node(i))?;
         if let Some(x) = which(k) {
             let Some(slot) = out.get_mut(x as usize) else {
                 return Err(SolveError::Malformed(Malformed::Param {
                     index: x,
-                    args: out.len() as u32,
+                    args: u32::try_from(out.len()).unwrap_or(u32::MAX),
                     head: None,
                     at: core::panic::Location::caller(),
                     goal: None,
@@ -2074,31 +2080,22 @@ pub(crate) fn params_reached(
             *slot = true;
         }
         let mut mark = |c: Ty| -> Result<(), SolveError> {
-            let ci = c.0 as usize;
-            if ci >= i {
-                return Err(SolveError::Malformed(Malformed::PortableIndex { node: c.0, len: i as u32 }));
+            if c.0 >= i {
+                return Err(SolveError::Malformed(Malformed::PortableIndex { node: c.0, len: i }));
             }
             #[cfg(test)]
             if crate::tests::plant::on(crate::tests::plant::Plant::ParamsReachedDropsChild) {
                 return Ok(());
             }
-            work.push(c.0);
-            let mut at = work.len() - 1;
-            while at != 0 {
-                let parent = (at - 1) / 2;
-                if work[parent] >= work[at] {
-                    break;
-                }
-                work.swap(parent, at);
-                at = parent;
-            }
-            Ok(())
+            push(work, c.0)
         };
         let list = |l: List, mark: &mut dyn FnMut(Ty) -> Result<(), SolveError>| -> Result<(), SolveError> {
             for j in 0..l.len {
-                let at = l.start.checked_add(j).ok_or(SolveError::Limit(Limit::Walk))? as usize;
-                let Some(&c) = p.lists.get(at) else {
-                    return Err(SolveError::Malformed(Malformed::PortableIndex { node: at as u32, len: p.lists.len() as u32 }));
+                let at = l.start.checked_add(j).ok_or(SolveError::Limit(Limit::Walk))?;
+                let Some(&c) = p.lists.get(at as usize) else {
+                    return Err(SolveError::Malformed(Malformed::PortableIndex {
+                        node: at, len: u32::try_from(p.lists.len()).unwrap_or(u32::MAX),
+                    }));
                 };
                 mark(c)?;
             }

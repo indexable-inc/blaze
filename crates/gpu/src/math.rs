@@ -257,10 +257,37 @@ pub fn sign(x: f32) -> f32 {
     }
 }
 
+/// Round the host kernel result once to binary32, including subnormals and
+/// overflow to infinity. The exponent is biased by 1023 in binary64.
+#[inline]
+pub(crate) fn round_f32(value: f64) -> f32 {
+    let sign = u32::from(value.is_sign_negative()) << 31;
+    let bits = value.to_bits();
+    let exponent = (bits >> 52) & 0x7ff;
+    let fraction = bits & ((1u64 << 52) - 1);
+    let magnitude = match exponent {
+        2047 if fraction != 0 => 0x7fc0_0000 | (fraction >> 29),
+        1151.. => 0x7f80_0000,
+        0..=872 => 0,
+        873..=1150 => {
+            // For subnormals each step is 2^-149. For normals retain 24
+            // significant bits, counting the hidden bit in the exponent.
+            let shift = 29 + 897u64.saturating_sub(exponent);
+            let mantissa = (1u64 << 52) | fraction;
+            let kept = mantissa >> shift;
+            let half = 1u64 << (shift - 1);
+            let tail = mantissa & (2 * half - 1);
+            let up = tail > half || (tail == half && kept & 1 != 0);
+            (exponent.saturating_sub(897) << 23) + kept + u64::from(up)
+        }
+    };
+    f32::from_bits(sign | u32::try_from(magnitude).unwrap_or(0x7f80_0000))
+}
+
 /// Deterministic base-2 exponential `2^x`.
 #[inline]
 pub fn exp2(x: f32) -> f32 {
-    exp2_f64(x as f64) as f32
+    round_f32(exp2_f64(f64::from(x)))
 }
 
 /// Deterministic natural exponential `e^x`.
@@ -269,19 +296,19 @@ pub fn exp(x: f32) -> f32 {
     if x == 0.0 {
         return 1.0;
     }
-    exp2_f64((x as f64) * LOG2_E) as f32
+    round_f32(exp2_f64(f64::from(x) * LOG2_E))
 }
 
 /// Deterministic base-2 logarithm `log2(x)`.
 #[inline]
 pub fn log2(x: f32) -> f32 {
-    log2_f64(x as f64) as f32
+    round_f32(log2_f64(f64::from(x)))
 }
 
 /// Deterministic natural logarithm `ln(x)`.
 #[inline]
 pub fn ln(x: f32) -> f32 {
-    ln_f64(x as f64) as f32
+    round_f32(ln_f64(f64::from(x)))
 }
 
 /// Deterministic `x` to the power `y`.
@@ -316,29 +343,29 @@ pub fn pow(x: f32, y: f32) -> f32 {
         if trunc(y) != y {
             return f32::NAN;
         }
-        let mag = exp2_f64((y as f64) * log2_f64((-x) as f64)) as f32;
+        let mag = round_f32(exp2_f64(f64::from(y) * log2_f64(f64::from(-x))));
         return if is_odd_integer(y) { -mag } else { mag };
     }
-    exp2_f64((y as f64) * log2_f64(x as f64)) as f32
+    round_f32(exp2_f64(f64::from(y) * log2_f64(f64::from(x))))
 }
 
 /// Deterministic sine `sin(x)` (radians).
 #[inline]
 pub fn sin(x: f32) -> f32 {
-    sin_cos_f64(x).0 as f32
+    round_f32(sin_cos_f64(x).0)
 }
 
 /// Deterministic cosine `cos(x)` (radians).
 #[inline]
 pub fn cos(x: f32) -> f32 {
-    sin_cos_f64(x).1 as f32
+    round_f32(sin_cos_f64(x).1)
 }
 
 /// Deterministic tangent `tan(x)` (radians).
 #[inline]
 pub fn tan(x: f32) -> f32 {
     let (s, c) = sin_cos_f64(x);
-    (s / c) as f32
+    round_f32(s / c)
 }
 
 /// Deterministic four-quadrant arctangent `atan2(y, x)` (radians in `[-pi, pi]`).
@@ -347,8 +374,8 @@ pub fn atan2(y: f32, x: f32) -> f32 {
     if y.is_nan() || x.is_nan() {
         return f32::NAN;
     }
-    let yd = y as f64;
-    let xd = x as f64;
+    let yd = f64::from(y);
+    let xd = f64::from(x);
     let y_neg = y.is_sign_negative();
     let x_neg = x.is_sign_negative();
     if y == 0.0 {
@@ -365,7 +392,7 @@ pub fn atan2(y: f32, x: f32) -> f32 {
     }
     if y.is_infinite() && x.is_infinite() {
         let a = if x_neg { 3.0 * FRAC_PI_4 } else { FRAC_PI_4 };
-        return (if y_neg { -a } else { a }) as f32;
+        return round_f32(if y_neg { -a } else { a });
     }
     if y.is_infinite() {
         return if y_neg { -core::f32::consts::FRAC_PI_2 } else { core::f32::consts::FRAC_PI_2 };
@@ -389,7 +416,7 @@ pub fn atan2(y: f32, x: f32) -> f32 {
     } else {
         -(PI - base)
     };
-    angle as f32
+    round_f32(angle)
 }
 
 /// The bits of `x`, as a `u32` (bitcast to `u32`): a reinterpretation, not a conversion, so bit 31
@@ -402,7 +429,7 @@ pub const fn asuint(x: f32) -> u32 {
 /// The bits of `x`, as an `i32` (bitcast to `i32`).
 #[inline]
 pub const fn asint(x: f32) -> i32 {
-    x.to_bits() as i32
+    i32::from_ne_bytes(x.to_ne_bytes())
 }
 
 /// Reinterprets the bits of `x` as an `f32` (bitcast to `f32`).
@@ -418,35 +445,34 @@ pub const fn asfloat(x: u32) -> f32 {
 pub fn f32tof16(x: f32) -> u32 {
     let bits = x.to_bits();
     let sign = (bits >> 16) & 0x8000;
-    let exp = ((bits >> 23) & 0xff) as i32;
+    let exp = (bits >> 23) & 0xff;
     let man = bits & 0x7f_ffff;
     if exp == 0xff {
         // Infinity, or a NaN kept quiet and non-zero.
         return sign | 0x7c00 | if man != 0 { 0x200 | (man >> 13) } else { 0 };
     }
     // The exponent rebiased from 127 to 15.
-    let e = exp - 127 + 15;
-    if e >= 0x1f {
+    if exp >= 112 + 0x1f {
         return sign | 0x7c00;
     }
-    if e <= 0 {
+    if exp <= 112 {
         // A subnormal half, or zero: the mantissa with its implicit bit, shifted into place.
-        if e < -10 {
+        if exp < 102 {
             return sign;
         }
         let m = man | 0x80_0000;
-        let shift = (14 - e) as u32;
+        let shift = 126 - exp;
         let half = m >> shift;
         let rest = m & ((1 << shift) - 1);
         let mid = 1 << (shift - 1);
         let up = rest > mid || (rest == mid && half & 1 == 1);
-        return sign | (half + up as u32);
+        return sign | (half + u32::from(up));
     }
-    let half = ((e as u32) << 10) | (man >> 13);
+    let half = ((exp - 112) << 10) | (man >> 13);
     let rest = man & 0x1fff;
     // A carry out of the mantissa steps the exponent, and out of the largest half, to infinity.
     let up = rest > 0x1000 || (rest == 0x1000 && half & 1 == 1);
-    sign | (half + up as u32)
+    sign | (half + u32::from(up))
 }
 
 /// The IEEE half in the low 16 bits of `x`, as an `f32` (`f16tof32`); exact, since every
@@ -461,13 +487,13 @@ pub fn f16tof32(x: u32) -> f32 {
         0 if man == 0 => sign,
         0 => {
             // A subnormal: normalized into an f32's range.
-            let mut e = 127 - 15 + 1;
+            let mut e = 127u32 - 15 + 1;
             let mut m = man;
             while m & 0x400 == 0 {
                 m <<= 1;
                 e -= 1;
             }
-            sign | ((e as u32) << 23) | ((m & 0x3ff) << 13)
+            sign | (e << 23) | ((m & 0x3ff) << 13)
         }
         0x1f => sign | 0x7f80_0000 | (man << 13),
         _ => sign | ((exp + 127 - 15) << 23) | (man << 13),
@@ -489,7 +515,16 @@ fn is_odd_integer(y: f32) -> bool {
     if ay >= 16_777_216.0 {
         return false;
     }
-    ((ay as u32) & 1) == 1
+    to_u32(ay) & 1 == 1
+}
+
+// Both range reductions produce integral values in [-65536, 65536].
+// At 2^52 the binary64 spacing is one, so the low word is the biased integer.
+#[inline]
+fn reduction_index(integer: f64) -> i64 {
+    let bits = (integer + (4_503_599_627_370_496.0 + 65_536.0)).to_bits();
+    let [a, b, c, d, ..] = bits.to_le_bytes();
+    i64::from(u32::from_le_bytes([a, b, c, d])) - 65_536
 }
 
 #[inline]
@@ -504,7 +539,7 @@ fn exp2_f64(x: f64) -> f64 {
         return 0.0;
     }
     let kf = core::f64::math::round(x);
-    let k = kf as i64;
+    let k = reduction_index(kf);
     let f = x - kf;
     let z = f * LN_2;
     // Degree-11 Taylor polynomial of exp(z) on |z| <= 0.3466 (error < 6e-15).
@@ -520,24 +555,24 @@ fn exp2_f64(x: f64) -> f64 {
                                         + z * (1.0 / 362_880.0
                                             + z * (1.0 / 3_628_800.0 + z * (1.0 / 39_916_800.0)))))))))));
     if k >= -1022 {
-        let scale = f64::from_bits(((k + 1023) as u64) << 52);
+        let scale = f64::from_bits((k + 1023).unsigned_abs() << 52);
         poly * scale
     } else {
         let s1 = f64::from_bits(1u64 << 52); // 2^-1022
-        let s2 = f64::from_bits((((k + 1022) + 1023) as u64) << 52);
+        let s2 = f64::from_bits((k + 2045).unsigned_abs() << 52);
         (poly * s1) * s2
     }
 }
 
 #[inline]
-fn ln_parts_f64(mut x: f64) -> (i64, f64) {
+fn ln_parts_f64(mut x: f64) -> (i32, f64) {
     let mut bits = x.to_bits();
-    let mut exp = ((bits >> 52) as i64) - 1023;
+    let mut exp = i32::try_from(bits >> 52).unwrap_or(0) - 1023;
     if (bits >> 52) == 0 {
         // Normalize subnormal f64.
         x *= f64::from_bits((1023 + 54) << 52);
         bits = x.to_bits();
-        exp = ((bits >> 52) as i64) - 1023 - 54;
+        exp = i32::try_from(bits >> 52).unwrap_or(0) - 1023 - 54;
     }
     let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
     if m > SQRT_2 {
@@ -571,7 +606,7 @@ fn ln_f64(x: f64) -> f64 {
         return 0.0;
     }
     let (exp, ln_m) = ln_parts_f64(x);
-    (exp as f64) * LN_2 + ln_m
+    f64::from(exp) * LN_2 + ln_m
 }
 
 #[inline]
@@ -589,7 +624,7 @@ fn log2_f64(x: f64) -> f64 {
         return 0.0;
     }
     let (exp, ln_m) = ln_parts_f64(x);
-    (exp as f64) + ln_m * LOG2_E
+    f64::from(exp) + ln_m * LOG2_E
 }
 
 #[inline]
@@ -606,7 +641,7 @@ fn sin_cos_f64(x: f32) -> (f64, f64) {
     let (k, r) = if abs(x) < 65_536.0 {
         let x = f64::from(x);
         let kf = core::f64::math::round(x * FRAC_2_PI);
-        (kf as i64, core::f64::math::mul_add(-kf, PIO2_HI, x) - kf * PIO2_LO)
+        (reduction_index(kf), core::f64::math::mul_add(-kf, PIO2_HI, x) - kf * PIO2_LO)
     } else {
         // Payne-Hanek reduction: multiply the 24-bit mantissa by floor(2^192 * 2/pi).
         // Even at f32::MAX the truncated tail contributes less than 2^-64.
@@ -618,15 +653,19 @@ fn sin_cos_f64(x: f32) -> (f64, f64) {
         // Extract two quadrant bits and 62 fractional bits. Shift is 26..=137.
         let shift = 192 + 23 + 127 - (bits >> 23) - 62;
         let window = if shift < 64 {
-            ((mid << 64) | u128::from(lo as u64)) >> shift
+            ((mid << 64) | (lo & u128::from(u64::MAX))) >> shift
         } else if shift < 128 {
-            ((hi << 64) | u128::from(mid as u64)) >> (shift - 64)
+            ((hi << 64) | (mid & u128::from(u64::MAX))) >> (shift - 64)
         } else {
             hi >> (shift - 128)
-        } as u64;
-        let quadrant = ((window >> 62) + ((window >> 61) & 1)) as i64;
+        };
+        let window = u64::try_from(window & u128::from(u64::MAX)).unwrap_or(0);
+        let quadrant = i64::try_from((window >> 62) + ((window >> 61) & 1)).unwrap_or(0);
         // Sign extension subtracts one when rounding up to the next quadrant.
-        let residual = ((window << 2) as i64 as f64) * (FRAC_PI_2 / 18_446_744_073_709_551_616.0);
+        let [a, b, c, d, e, f, g, h] = (window << 2).to_le_bytes();
+        let upper = f64::from(i32::from_le_bytes([e, f, g, h]));
+        let lower = f64::from(u32::from_le_bytes([a, b, c, d]));
+        let residual = (upper * 4_294_967_296.0 + lower) * (FRAC_PI_2 / 18_446_744_073_709_551_616.0);
         if x.is_sign_negative() { (-quadrant, -residual) } else { (quadrant, residual) }
     };
     let r2 = r * r;

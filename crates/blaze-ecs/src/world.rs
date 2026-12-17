@@ -923,9 +923,19 @@ impl<'a> World<'a> {
             return Err(EcsError::ComponentAlreadyRegistered(existing));
         }
         // Insert after equal names so lookup retains the first registration.
-        let by_name = self.components_by_name.as_slice().partition_point(|cid| {
-            self.components.as_slice()[u32_to_usize(cid.0)].name() <= name
+        let mut missing = None;
+        let by_name = self.components_by_name.as_slice().partition_point(|&cid| {
+            match self.component_meta(cid) {
+                Some(meta) => meta.name() <= name,
+                None => {
+                    missing = Some(cid);
+                    false
+                }
+            }
         });
+        if let Some(cid) = missing {
+            return Err(EcsError::UnknownComponent(cid));
+        }
         self.components_by_name.try_reserve(1)?;
         let raw_id = usize_to_u32(self.components.len()).ok_or(EcsError::ComponentCapacityExceeded)?;
         let cid = ComponentId(raw_id);
@@ -1023,14 +1033,13 @@ impl<'a> World<'a> {
     /// Name-based editors need a unique match before selecting a schema or writing.
     pub fn component_ids_by_name(&self, name: &str) -> &[ComponentId] {
         let ids = self.components_by_name.as_slice();
-        let index = ids.partition_point(|cid| {
-            self.components.as_slice()[u32_to_usize(cid.0)].name() < name
+        let start = ids.partition_point(|cid| {
+            self.component_meta(*cid).is_some_and(|meta| meta.name() < name)
         });
-        let tail = &ids[index..];
-        let count = tail.partition_point(|cid| {
-            self.components.as_slice()[u32_to_usize(cid.0)].name() == name
+        let end = ids.partition_point(|cid| {
+            self.component_meta(*cid).is_some_and(|meta| meta.name() <= name)
         });
-        &tail[..count]
+        ids.get(start..end).unwrap_or(&[])
     }
 
     #[inline]
@@ -1496,7 +1505,7 @@ impl<'a> World<'a> {
                 let depth = d.checked_add(1).ok_or(EcsError::EntityCapacityExceeded)?;
                 queue.0.try_push((ch, depth)).map_err(|r| EcsError::Alloc(r.why))?;
             }
-            for &(ch, depth) in &queue.0.as_slice()[start..] {
+            for &(ch, depth) in queue.0.as_slice().iter().skip(start) {
                 self.set_copy_immediate(ch, ParentDepth(depth))?;
             }
         }
@@ -1544,7 +1553,7 @@ impl<'a> World<'a> {
             Ok(index) => index,
             Err(_) => return None,
         };
-        let ent = entries[index].1;
+        let ent = entries.get(index)?.1;
         self.is_alive(ent).then_some(ent)
     }
 
@@ -2167,7 +2176,7 @@ impl<'a> World<'a> {
             }
             let edges = dense.0.as_slice();
             let start = edges.partition_point(|edge| edge.0 < target);
-            for &(key, tid) in &edges[start..] {
+            for &(key, tid) in edges.iter().skip(start) {
                 if key != target {
                     break;
                 }
@@ -2181,7 +2190,7 @@ impl<'a> World<'a> {
             }
             let edges = sparse.0.as_slice();
             let start = edges.partition_point(|edge| edge.0 < target);
-            for &(key, holder) in &edges[start..] {
+            for &(key, holder) in edges.iter().skip(start) {
                 if key != target {
                     break;
                 }
@@ -2356,7 +2365,8 @@ impl<'a> World<'a> {
         {
             if col.len() < to_despawn.0.len() {
                 for i in (0..col.len()).rev() {
-                    let holder = col.entities()[i];
+                    let holder = *col.entities().get(i)
+                        .ok_or(EcsError::TraversalBoundExceeded { limit: col.entities().len() })?;
                     if scheduled.0.contains(&holder) {
                         let _ = col.remove_entity(holder);
                     }
@@ -2420,9 +2430,11 @@ impl<'a> World<'a> {
         // tag, relation or target disappears from either storage kind.
         if !self.monitors.is_empty() {
             for table in 0..self.tables.len() {
-                for row in 0..self.tables.as_slice()[table].entities().len() {
-                    let holder = self.tables.as_slice()[table].entities()[row];
+                let tid = TableId(usize_to_u32(table).ok_or(EcsError::EntityCapacityExceeded)?);
+                let mut row = 0;
+                while let Some(&holder) = self.table(tid)?.entities().get(row) {
                     self.evaluate_monitors_for(holder)?;
+                    row += 1;
                 }
             }
         }
@@ -3674,11 +3686,11 @@ impl<'a> World<'a> {
     ) -> Result<impl Iterator<Item = Entity> + '_, EcsError> {
         let arch = self.entity_archetype(entity)?;
         let start = arch.partition_point(|&id| id < Id::Pair(rel, Entity::NULL));
-        let pairs = arch[start..].iter().map_while(move |&id| match id {
+        let pairs = arch.iter().skip(start).map_while(move |&id| match id {
             Id::Pair(r, t) if r == rel => Some(t),
             Id::Component(_) | Id::Tag(_) | Id::Pair(_, _) => None,
         });
-        let sparse = self.sparse_pairs.get(&(entity, rel)).map_or(&[][..], CapVec::as_slice);
+        let sparse: &[Entity] = self.sparse_pairs.get(&(entity, rel)).map_or(&[], CapVec::as_slice);
         Ok(pairs.chain(sparse.iter().copied().filter(move |&target| {
             arch.binary_search(&Id::Pair(rel, target)).is_err()
         })))
@@ -4055,7 +4067,10 @@ impl<'a> World<'a> {
             let mut start = 0;
             if let Some(set) = sparse_prefabs {
                 for row in 0..end {
-                    if set.contains(&table.entities()[row]) {
+                    let entity = table.entities().get(row).ok_or(EcsError::RowOutOfBounds {
+                        table: table.id(), row, len: table.len(),
+                    })?;
+                    if set.contains(entity) {
                         if start < row {
                             visit(table, ids, start..row)?;
                         }
@@ -4288,9 +4303,10 @@ impl<'a> World<'a> {
         let cascade = extra.is_cascade_parent() || rel.is_some();
         let mixed = extra.is_cascade_parent() || rel.is_some_and(|r| self.is_sparse_rel(r));
         let mut depths = guard(blaze_own::cap::BTreeMap::new(), alloc);
-        let mut runs = guard(CapVec::<(usize, usize, usize, usize)>::new(), alloc);
+        let mut runs = guard(CapVec::<(usize, TableId, usize, usize)>::new(), alloc);
         for ti in 0..self.tables.len() {
-            let table = &self.tables.as_slice()[ti];
+            let tid = TableId(usize_to_u32(ti).ok_or(EcsError::EntityCapacityExceeded)?);
+            let table = self.table(tid)?;
             if table.is_empty()
                 || !table_has_all_components(table, ids)
                 || !self.table_matches_non_sparse(table, extra)
@@ -4300,8 +4316,10 @@ impl<'a> World<'a> {
             let len = table.len();
             let mut start = 0usize;
             while start < len {
-                let table = &self.tables.as_slice()[ti];
-                let entity = table.entities()[start];
+                let table = self.table(tid)?;
+                let entity = *table.entities().get(start).ok_or(EcsError::RowOutOfBounds {
+                    table: tid, row: start, len: table.len(),
+                })?;
                 if row_filters && !self.entity_matches_row_filters(entity, table, start, extra) {
                     start += 1;
                     continue;
@@ -4319,7 +4337,10 @@ impl<'a> World<'a> {
                     if !row_filters {
                         end = len;
                     } else {
-                        while end < len && self.entity_matches_row_filters(table.entities()[end], table, end, extra) {
+                        while let Some(&next) = table.entities().get(end) {
+                            if !self.entity_matches_row_filters(next, table, end, extra) {
+                                break;
+                            }
                             end += 1;
                         }
                     }
@@ -4327,22 +4348,22 @@ impl<'a> World<'a> {
                 if cascade {
                     let previous = runs.0.as_mut_slice().last_mut();
                     match previous {
-                        Some(last) if last.0 == depth && last.1 == ti && last.3 == start => {
+                        Some(last) if last.0 == depth && last.1 == tid && last.3 == start => {
                             last.3 = end;
                         }
                         Some(_) | None => {
-                            runs.0.try_push((depth, ti, start, end)).map_err(|r| EcsError::Alloc(r.why))?;
+                            runs.0.try_push((depth, tid, start, end)).map_err(|r| EcsError::Alloc(r.why))?;
                         }
                     }
                 } else {
-                    visit(&mut self.tables.as_mut_slice()[ti], start..end)?;
+                    visit(self.table_mut(tid)?, start..end)?;
                 }
                 start = end;
             }
         }
         runs.0.as_mut_slice().sort_unstable();
-        for &(_, ti, start, end) in runs.0.as_slice() {
-            visit(&mut self.tables.as_mut_slice()[ti], start..end)?;
+        for &(_, tid, start, end) in runs.0.as_slice() {
+            visit(self.table_mut(tid)?, start..end)?;
         }
         Ok(())
     }
@@ -4734,10 +4755,12 @@ impl<'a> World<'a> {
     fn evaluate_monitors_for(&mut self, entity: Entity) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
         // Callbacks receive only Event; the monitor list cannot change during dispatch.
-        for i in 0..self.monitors.len() {
-            let mon = &self.monitors.as_slice()[i];
+        let limit = self.monitors.len();
+        for i in 0..limit {
+            let mon = self.monitors.get(i).ok_or(EcsError::TraversalBoundExceeded { limit })?;
             let matches = self.entity_matches_terms(entity, mon.terms.as_slice(), mon.include_prefabs);
-            self.monitors.as_mut_slice()[i].record_transition(entity, matches)?;
+            self.monitors.get_mut_at(i).ok_or(EcsError::TraversalBoundExceeded { limit })?
+                .record_transition(entity, matches)?;
         }
         Ok(())
     }
@@ -5398,7 +5421,7 @@ impl<'a> World<'a> {
         let entries = memberships.0.as_slice();
         for &entity in entities {
             let start = entries.partition_point(|&(owner, _)| owner < entity);
-            let ids = entries[start..].iter().take_while(|entry| entry.0 == entity)
+            let ids = entries.iter().skip(start).take_while(|entry| entry.0 == entity)
                 .map(|&(_, id)| id);
             let value = self.entity_value_with_sparse_ids(entity, ids)?;
             values.try_push(value).map_err(|r| r.why)?;

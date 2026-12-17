@@ -206,13 +206,13 @@ pub fn apply_independence_proof_to_nest(
         .loops
         .get_mut(..usize::from(nest.num_loops))
         .ok_or(PolyhedralBridgeError::Rewrite(RewriteError::TooManyLoops))?;
-    if let Some(missing) = active.iter().position(Option::is_none) {
+    if let Some((missing, _)) = (0..nest.num_loops).zip(active.iter()).find(|(_, slot)| slot.is_none()) {
         return Err(PolyhedralBridgeError::Rewrite(RewriteError::InvalidCursor(LoopCursor(
-            missing as u8,
+            missing,
         ))));
     }
-    for (level, axis) in active.iter_mut().flatten().enumerate() {
-        if proof.is_level_independent(level as u8) {
+    for (level, axis) in (0..nest.num_loops).zip(active.iter_mut().flatten()) {
+        if proof.is_level_independent(level) {
             axis.carries_dep = false;
         }
     }
@@ -314,6 +314,7 @@ pub fn attach_bounds_proofs(
     }
     let expected = plan.tile_proof.depth();
     plan.bounds_proofs.fill(None);
+    plan.bounds_count = 0;
     for (slot, &proof) in plan.bounds_proofs.iter_mut().zip(bounds) {
         if proof.depth() != expected {
             return Err(PolyhedralBridgeError::BoundsDepthMismatch {
@@ -322,8 +323,8 @@ pub fn attach_bounds_proofs(
             });
         }
         *slot = Some(proof);
+        plan.bounds_count += 1;
     }
-    plan.bounds_count = bounds.len() as u8;
     Ok(plan)
 }
 

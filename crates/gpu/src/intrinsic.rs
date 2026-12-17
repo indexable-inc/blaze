@@ -12,7 +12,7 @@
 
 use crate::cpu::{FragOutcome, QuadDeriv};
 use crate::entry::{AddressMode, Filter, Sampler, Texture2d};
-use crate::math::{floor, fract, lerp};
+use crate::math::{floor, fract, lerp, to_f32, to_u32};
 use crate::vec::{IVec2, Vec2, Vec4};
 
 /// How fast `v` changes across the quad, in x (screen-space derivative `dfdx`).
@@ -56,14 +56,27 @@ fn wrap_uv(u: f32, mode: AddressMode) -> f32 {
 #[inline]
 fn wrap_texel(idx: i64, size: u32, mode: AddressMode) -> usize {
     let n = i64::from(size);
-    match mode {
-        AddressMode::ClampToEdge => idx.clamp(0, n - 1) as usize,
-        AddressMode::Repeat => idx.rem_euclid(n) as usize,
+    let wrapped = match mode {
+        AddressMode::ClampToEdge => idx.clamp(0, n - 1),
+        AddressMode::Repeat => idx.rem_euclid(n),
         AddressMode::MirroredRepeat => {
             let period = 2 * n;
             let m = idx.rem_euclid(period);
-            if m < n { m as usize } else { (period - 1 - m) as usize }
+            if m < n { m } else { period - 1 - m }
         }
+    };
+    usize::try_from(wrapped).unwrap_or(usize::MAX)
+}
+
+// After wrapping, the floor ranges from -1 to 2^32 (u32::MAX rounded up).
+#[inline]
+fn texel_floor_index(value: f32) -> i64 {
+    if value < 0.0 {
+        -1
+    } else if value >= 4_294_967_296.0 {
+        1i64 << 32
+    } else {
+        i64::from(to_u32(value))
     }
 }
 
@@ -72,26 +85,26 @@ fn sample_mip(tex: &Texture2d, smp: &Sampler, uv: Vec2, level: u32) -> Vec4 {
     if w == 0 || h == 0 {
         return Vec4::splat(0.0);
     }
-    let stride = w as usize;
+    let Ok(stride) = usize::try_from(w) else { return Vec4::splat(0.0) };
     // Reduce before scaling: even a finite repeated coordinate can overflow
     // in texel space, losing both the wrap phase and the interpolation weight.
     let u = wrap_uv(uv.x, smp.address_u);
     let v = wrap_uv(uv.y, smp.address_v);
     match smp.filter {
         Filter::Nearest => {
-            let ix = (floor(u * (w as f32)) as u32).min(w - 1) as usize;
-            let iy = (floor(v * (h as f32)) as u32).min(h - 1) as usize;
+            let ix = usize::try_from(to_u32(u * to_f32(w)).min(w - 1)).unwrap_or(usize::MAX);
+            let iy = usize::try_from(to_u32(v * to_f32(h)).min(h - 1)).unwrap_or(usize::MAX);
             Texture2d::texel(data, stride, ix, iy)
         }
         Filter::Linear => {
-            let x = u * (w as f32) - 0.5;
-            let y = v * (h as f32) - 0.5;
+            let x = u * to_f32(w) - 0.5;
+            let y = v * to_f32(h) - 0.5;
             let x0_f = floor(x);
             let y0_f = floor(y);
             let fx = (x - x0_f).clamp(0.0, 1.0);
             let fy = (y - y0_f).clamp(0.0, 1.0);
-            let ix0 = x0_f as i64;
-            let iy0 = y0_f as i64;
+            let ix0 = texel_floor_index(x0_f);
+            let iy0 = texel_floor_index(y0_f);
 
             let x0 = wrap_texel(ix0, w, smp.address_u);
             let x1 = wrap_texel(ix0.saturating_add(1), w, smp.address_u);
@@ -127,16 +140,16 @@ impl Texture2d {
             return Vec4::splat(0.0);
         }
         let max_mip = self.mip_levels().saturating_sub(1);
-        let clamped = level.clamp(0.0, max_mip as f32);
+        let clamped = level.clamp(0.0, to_f32(max_mip));
         match smp.filter {
             Filter::Nearest => {
-                let mip = crate::math::round(clamped) as u32;
+                let mip = to_u32(crate::math::round(clamped));
                 sample_mip(self, smp, uv, mip)
             }
             Filter::Linear => {
-                let l0 = floor(clamped) as u32;
+                let l0 = to_u32(clamped);
                 let l1 = l0.saturating_add(1).min(max_mip);
-                let frac_l = clamped - (l0 as f32);
+                let frac_l = clamped - to_f32(l0);
                 let c0 = sample_mip(self, smp, uv, l0);
                 if l0 == l1 || frac_l == 0.0 {
                     c0
@@ -156,10 +169,18 @@ impl Texture2d {
             return Vec4::splat(0.0);
         }
         let (w, h, data) = self.mip_slice(level);
-        if at.x < 0 || at.y < 0 || at.x as u32 >= w || at.y as u32 >= h {
+        let (Ok(width), Ok(height), Ok(x), Ok(y)) = (
+            usize::try_from(w),
+            usize::try_from(h),
+            usize::try_from(at.x),
+            usize::try_from(at.y),
+        ) else {
+            return Vec4::splat(0.0);
+        };
+        if x >= width || y >= height {
             return Vec4::splat(0.0);
         }
-        Texture2d::texel(data, w as usize, at.x as usize, at.y as usize)
+        Texture2d::texel(data, width, x, y)
     }
 }
 

@@ -80,11 +80,16 @@ fn fn_word(h: FnPtrHeader, binder: crate::tys::FnBinder) -> u32 {
     u32::from(h.bits()) | (u32::from(binder.bound_vars) << 8) | row
 }
 
-fn fn_binder(word: u32) -> crate::tys::FnBinder {
-    crate::tys::FnBinder {
-        bound_vars: ((word >> 8) & 0x7ff) as u16,
-        effects: (word & (1 << 19) != 0).then_some((word >> 20) as u16),
+fn fn_parts(word: u32) -> Option<(FnPtrHeader, crate::tys::FnBinder)> {
+    if word >> 30 != 0 || (word >> 20 != 0 && word & (1 << 19) == 0) {
+        return None;
     }
+    let [abi, low, high, top] = word.to_le_bytes();
+    let binder = crate::tys::FnBinder {
+        bound_vars: u16::from_le_bytes([low, high & 7]),
+        effects: (high & 8 != 0).then_some(u16::from_le_bytes([high, top]) >> 4),
+    };
+    Some((FnPtrHeader::from_bits(abi)?, binder))
 }
 
 // Predicate tags.
@@ -159,19 +164,19 @@ pub(crate) fn word_node(words: &[u32]) -> Option<WordNode> {
         return None;
     }
     let payload = words.get(1..1 + payload_len)?;
+    let first = payload.first().copied();
     let valid = match tag {
-        T_INT => IntTy::of_code(payload[0]).is_some(),
-        T_UINT => UintTy::of_code(payload[0]).is_some(),
-        T_FLOAT => FLOATS.get(payload[0] as usize).is_some(),
-        T_REF | T_PTR => payload[0] <= 1,
-        T_WIDE_BOUND | T_WIDE_PLACEHOLDER => payload[1] >= crate::term::CONST_SLOT && payload[2] <= 1,
-        T_FNPTR => payload[0] >> 30 == 0 && (payload[0] >> 20 == 0 || payload[0] & (1 << 19) != 0)
-            && FnPtrHeader::from_bits(payload[0] as u8).is_some(),
-        T_ALIAS => ALIASES.get((payload[0] >> 1) as usize).is_some(),
-        T_CANON => payload[0] <= MAX_VARS && payload[1] <= var_kind_word(VarKind::Const),
-        T_CONST => payload[0] == ValTy::ENUM_CODE || ValTy::from_code(payload[0]).is_some(),
-        P_TRAIT | P_HOST => payload[4] <= 1,
-        P_HOLDS => payload[4] == 0,
+        T_INT => IntTy::of_code(first?).is_some(),
+        T_UINT => UintTy::of_code(first?).is_some(),
+        T_FLOAT => FLOATS.get(first? as usize).is_some(),
+        T_REF | T_PTR => first? <= 1,
+        T_WIDE_BOUND | T_WIDE_PLACEHOLDER => *payload.get(1)? >= crate::term::CONST_SLOT && *payload.get(2)? <= 1,
+        T_FNPTR => fn_parts(first?).is_some(),
+        T_ALIAS => ALIASES.get((first? >> 1) as usize).is_some(),
+        T_CANON => first? <= MAX_VARS && *payload.get(1)? <= var_kind_word(VarKind::Const),
+        T_CONST => first? == ValTy::ENUM_CODE || ValTy::from_code(first?).is_some(),
+        P_TRAIT | P_HOST => *payload.get(4)? <= 1,
+        P_HOLDS => *payload.get(4)? == 0,
         _ => true,
     };
     if !valid {
@@ -195,7 +200,7 @@ pub(crate) fn word_node(words: &[u32]) -> Option<WordNode> {
                 | T_WIDE_BOUND | T_WIDE_PLACEHOLDER | T_RE_PLACEHOLDER | T_RE_PARAM | T_RE_LATE | T_RE_ERASED | T_ERROR | T_CLOSURE | T_COROUTINE
         ),
         alias: tag == T_ALIAS,
-        projection_alias: tag == T_ALIAS && payload[0] == (AliasKind::Projection as u32) << 1,
+        projection_alias: tag == T_ALIAS && first? == (AliasKind::Projection as u32) << 1,
         projection_predicate: matches!(tag, P_PROJ | P_NORM),
         first_ty_var: tag == T_CANON && payload == [0, var_kind_word(VarKind::Ty)],
     })
@@ -205,16 +210,27 @@ fn header(tag: u32, arity: u32) -> u32 {
     tag | (arity << 8)
 }
 
-fn push_def(out: &mut Vec<u32, Alloc<'_>>, d: Def) {
-    let k = d.0;
-    out.push(k as u32);
-    out.push((k >> 32) as u32);
-    out.push((k >> 64) as u32);
-    out.push((k >> 96) as u32);
+fn push_wide(out: &mut Vec<u32, Alloc<'_>>, value: u128) {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = value.to_le_bytes();
+    out.push(u32::from_le_bytes([a, b, c, d]));
+    out.push(u32::from_le_bytes([e, f, g, h]));
+    out.push(u32::from_le_bytes([i, j, k, l]));
+    out.push(u32::from_le_bytes([m, n, o, p]));
 }
 
-fn read_def(w: &[u32], at: usize) -> Def {
-    Def(u128::from(w[at]) | (u128::from(w[at + 1]) << 32) | (u128::from(w[at + 2]) << 64) | (u128::from(w[at + 3]) << 96))
+fn read_wide(w: &[u32], at: usize) -> Result<u128, SolveError> {
+    let Some(&[a, b, c, d, ..]) = w.get(at..) else { return Err(bad_word(at)) };
+    Ok(u128::from(a) | (u128::from(b) << 32) | (u128::from(c) << 64) | (u128::from(d) << 96))
+}
+
+fn bad_word(at: usize) -> SolveError {
+    SolveError::Malformed(Malformed::Canonical { at: u32::try_from(at).unwrap_or(u32::MAX) })
+}
+
+fn finish_binding(words: &mut [u32], at: usize) -> Result<&[u32], SolveError> {
+    let (len, body) = words.get_mut(at..).and_then(|tail| tail.split_first_mut()).ok_or_else(|| bad_word(at))?;
+    *len = crate::error::row(body.len())?;
+    Ok(body)
 }
 
 fn var_kind_word(k: VarKind) -> u32 {
@@ -279,14 +295,14 @@ impl<'a> Canon<'a> {
     }
 
     #[blaze::max_complexity(O(1))]
-    fn var(&mut self, v: Var, t: Ty) -> u32 {
+    fn var(&mut self, v: Var, t: Ty) -> Result<u32, SolveError> {
         if let Some(&c) = self.vars.get(&v.index) {
-            return c;
+            return Ok(c);
         }
-        let c = self.orig.len() as u32;
+        let c = crate::error::row(self.orig.len())?;
         let _ = self.vars.insert(v.index, c);
         self.orig.push(t);
-        c
+        Ok(c)
     }
 
     /// Writes `root` (resolved) to `out`.
@@ -312,7 +328,10 @@ impl<'a> Canon<'a> {
                 if v.kind == VarKind::Region && !T::REGIONS_BIND {
                     out.push(header(T_RE_ERASED, 0));
                 } else {
-                    let c = self.var(v, t);
+                    let c = self.var(v, t).map_err(|err| {
+                        self.work.clear();
+                        err
+                    })?;
                     out.push(header(T_CANON, 0));
                     out.push(c);
                     out.push(var_kind_word(v.kind));
@@ -328,7 +347,7 @@ impl<'a> Canon<'a> {
                 // Even a nullary function has an output term.
                 if matches!(k, TyKind::FnPtr(io, _) if io.len == 0) {
                     self.work.clear();
-                    return Err(SolveError::Malformed(Malformed::Canonical { at: out.len() as u32 }));
+                    return Err(bad_word(out.len()));
                 }
                 let c = crate::term::children(k);
                 if let crate::term::Children::List(l) | crate::term::Children::ListThen(l, _) = c {
@@ -390,7 +409,7 @@ impl<'a> Canon<'a> {
             Pred::Trait { trait_, args, polarity } => {
                 self.list(tys, out, args)?;
                 out.push(header(P_TRAIT, 1));
-                push_def(out, trait_);
+                push_wide(out, trait_.0);
                 out.push(match polarity {
                     Polarity::Positive => 0,
                     Polarity::Negative => 1,
@@ -399,7 +418,7 @@ impl<'a> Canon<'a> {
             Pred::HostEffect { trait_, args, constness } => {
                 self.list(tys, out, args)?;
                 out.push(header(P_HOST, 1));
-                push_def(out, trait_);
+                push_wide(out, trait_.0);
                 out.push(match constness {
                     Constness::Const => 0,
                     Constness::Maybe => 1,
@@ -408,14 +427,14 @@ impl<'a> Canon<'a> {
             Pred::ConstHolds { cond, args } => {
                 self.list(tys, out, args)?;
                 out.push(header(P_HOLDS, 1));
-                push_def(out, cond);
+                push_wide(out, cond.0);
                 out.push(0);
             }
             Pred::ForFields { container, trait_, args_after_self } => {
                 self.term(tys, out, container)?;
                 self.list(tys, out, args_after_self)?;
                 out.push(header(P_FOR_FIELDS, 2));
-                push_def(out, trait_);
+                push_wide(out, trait_.0);
             }
             Pred::Projection { alias, term } => two(self, out, alias, term, P_PROJ)?,
             Pred::NormalizesTo { alias, term } => two(self, out, alias, term, P_NORM)?,
@@ -435,7 +454,7 @@ impl<'a> Canon<'a> {
             }
             Pred::DynCompatible(d) => {
                 out.push(header(P_DYNC, 0));
-                push_def(out, d);
+                push_wide(out, d.0);
             }
         }
         if out.len() > MAX_WORDS {
@@ -456,7 +475,7 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, t: Ty) -> Result<(), Sol
         | TyKind::Uint(UintTy::Bits(w))
         | TyKind::ConstValue(ValTy::Int(IntTy::Bits(w)), _)
         | TyKind::ConstValue(ValTy::Uint(UintTy::Bits(w)), _) if !IntTy::is_arbitrary_width(w.get()) => {
-            return Err(SolveError::Malformed(Malformed::Canonical { at: out.len() as u32 }));
+            return Err(bad_word(out.len()));
         }
         TyKind::Int(i) => {
             out.push(header(T_INT, 0));
@@ -498,31 +517,31 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, t: Ty) -> Result<(), Sol
         TyKind::Pat(_, l) => out.push(header(T_PAT, l.len + 1)),
         TyKind::Adt(d, l) => {
             out.push(header(T_ADT, l.len));
-            push_def(out, d);
+            push_wide(out, d.0);
         }
         TyKind::Foreign(d) => {
             out.push(header(T_FOREIGN, 0));
-            push_def(out, d);
+            push_wide(out, d.0);
         }
         TyKind::FnDef(d, l) => {
             out.push(header(T_FNDEF, l.len));
-            push_def(out, d);
+            push_wide(out, d.0);
         }
         TyKind::FnPtr(l, h) => {
             let binder = tys.fn_binder(t);
             if binder.bound_vars > 0x7ff || binder.effects.is_some_and(|bits| bits > 0x3ff) {
-                return Err(SolveError::Malformed(Malformed::Canonical { at: out.len() as u32 }));
+                return Err(bad_word(out.len()));
             }
             out.push(header(T_FNPTR, l.len));
             out.push(fn_word(h, binder));
         }
         TyKind::Closure(d, l) => {
             out.push(header(T_CLOSURE, l.len));
-            push_def(out, d);
+            push_wide(out, d.0);
         }
         TyKind::Coroutine(d, l) => {
             out.push(header(T_COROUTINE, l.len));
-            push_def(out, d);
+            push_wide(out, d.0);
         }
         TyKind::Dynamic(l, _) => out.push(header(T_DYN, l.len + 1)),
         TyKind::Alias(r, a, d, l) => {
@@ -531,7 +550,7 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, t: Ty) -> Result<(), Sol
                 Rigid::No => 0,
                 Rigid::Yes => 1,
             } | ((a as u32) << 1));
-            push_def(out, d);
+            push_wide(out, d.0);
         }
         TyKind::Param(i) => {
             out.push(header(T_PARAM, 0));
@@ -553,7 +572,7 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, t: Ty) -> Result<(), Sol
             }
         }
         TyKind::Canonical(_) | TyKind::Infer(_) => {
-            return Err(SolveError::Malformed(Malformed::Canonical { at: out.len() as u32 }));
+            return Err(bad_word(out.len()));
         }
         TyKind::Error => out.push(header(T_ERROR, 0)),
         TyKind::ReStatic => out.push(header(T_RE_STATIC, 0)),
@@ -561,7 +580,7 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, t: Ty) -> Result<(), Sol
             let (scope, index) = tys.region_param(t, i);
             if let Some(d) = scope {
                 out.push(header(T_RE_LATE, 0));
-                push_def(out, d);
+                push_wide(out, d.0);
             } else {
                 out.push(header(T_RE_PARAM, 0));
             }
@@ -582,11 +601,9 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, t: Ty) -> Result<(), Sol
             out.push(header(T_CONST, 0));
             out.push(t.code());
             if let ValTy::Enum(d) = t {
-                push_def(out, d);
+                push_wide(out, d.0);
             }
-            for i in 0..4 {
-                out.push((v >> (32 * i)) as u32);
-            }
+            push_wide(out, v);
         }
         TyKind::ConstParam(i) => {
             out.push(header(T_CONST_PARAM, 0));
@@ -594,15 +611,15 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, t: Ty) -> Result<(), Sol
         }
         TyKind::ExTrait(d, l) => {
             out.push(header(T_EX_TRAIT, l.len));
-            push_def(out, d);
+            push_wide(out, d.0);
         }
         TyKind::ExProj(d, l, _) => {
             out.push(header(T_EX_PROJ, l.len + 1));
-            push_def(out, d);
+            push_wide(out, d.0);
         }
         TyKind::ExAuto(d) => {
             out.push(header(T_EX_AUTO, 0));
-            push_def(out, d);
+            push_wide(out, d.0);
         }
     }
     Ok(())
@@ -667,10 +684,11 @@ impl<'a> Decode<'a> {
         while self.slots.len() <= i as usize {
             self.slots.push(Ty::NONE);
         }
-        let s = self.slots[i as usize];
+        let slot = self.slots.get_mut(i as usize).ok_or(SolveError::Malformed(Malformed::Canonical { at: i }))?;
+        let s = *slot;
         let value = if s == Ty::NONE {
             let v = tys.fresh(kind)?;
-            self.slots[i as usize] = v;
+            *slot = v;
             v
         } else if matches!(tys.kind(s), TyKind::Infer(v) if v.kind == kind) {
             s
@@ -685,13 +703,19 @@ impl<'a> Decode<'a> {
 
     fn pop_kids(&mut self, n: u32, at: usize) -> Result<(), SolveError> {
         if self.tys.len() < n as usize {
-            return Err(SolveError::Malformed(Malformed::Canonical { at: at as u32 }));
+            return Err(bad_word(at));
         }
         let start = self.tys.len() - n as usize;
         self.kids.clear();
-        self.kids.extend_from_slice(&self.tys[start..]);
+        self.kids.extend_from_slice(self.tys.get(start..).ok_or_else(|| bad_word(at))?);
         self.tys.truncate(start);
         Ok(())
+    }
+
+    fn pop_pair(&mut self, at: usize) -> Result<(Ty, Ty), SolveError> {
+        self.pop_kids(2, at)?;
+        let &[a, b] = self.kids.as_slice() else { return Err(bad_word(at)) };
+        Ok((a, b))
     }
 
     /// Decodes `w` (terms, lists and at most one predicate, post-order) into the arena;
@@ -700,20 +724,21 @@ impl<'a> Decode<'a> {
         if w.len() > MAX_WORDS {
             return Err(SolveError::Limit(Limit::CanonicalSize));
         }
-        let bad = |at: usize| SolveError::Malformed(Malformed::Canonical { at: at as u32 });
         let mut i = 0usize;
         while i < w.len() {
             let at = i;
-            let spec = word_node(&w[at..]).ok_or_else(|| bad(at))?;
+            let node = w.get(at..).ok_or_else(|| bad_word(at))?;
+            let spec = word_node(node).ok_or_else(|| bad_word(at))?;
+            let word = |offset: usize| node.get(offset).copied().ok_or_else(|| bad_word(at));
             let tag = spec.tag;
-            let n = spec.arity as u32;
+            let n = u32::try_from(spec.arity).map_err(|_| bad_word(at))?;
             i += 1 + spec.payload_len;
             let k = match tag {
                 T_BOOL => TyKind::Bool,
                 T_CHAR => TyKind::Char,
-                T_INT => TyKind::Int(IntTy::of_code(w[at + 1]).ok_or_else(|| bad(at))?),
-                T_UINT => TyKind::Uint(UintTy::of_code(w[at + 1]).ok_or_else(|| bad(at))?),
-                T_FLOAT => TyKind::Float(FLOATS[w[at + 1] as usize]),
+                T_INT => TyKind::Int(IntTy::of_code(word(1)?).ok_or_else(|| bad_word(at))?),
+                T_UINT => TyKind::Uint(UintTy::of_code(word(1)?).ok_or_else(|| bad_word(at))?),
+                T_FLOAT => TyKind::Float(*FLOATS.get(word(1)? as usize).ok_or_else(|| bad_word(at))?),
                 T_STR => TyKind::Str,
                 T_NEVER => TyKind::Never,
                 T_TUPLE => {
@@ -721,8 +746,8 @@ impl<'a> Decode<'a> {
                     TyKind::Tuple(tys.mk_list(&self.kids)?)
                 }
                 T_RECORD => {
-                    let s = u64::from(w[at + 1]) | (u64::from(w[at + 2]) << 32);
-                    let d = u64::from(w[at + 3]) | (u64::from(w[at + 4]) << 32);
+                    let s = u64::from(word(1)?) | (u64::from(word(2)?) << 32);
+                    let d = u64::from(word(3)?) | (u64::from(word(4)?) << 32);
                     self.pop_kids(n, at)?;
                     TyKind::Record(s, d, tys.mk_list(&self.kids)?)
                 }
@@ -731,27 +756,27 @@ impl<'a> Decode<'a> {
                     TyKind::Union(tys.mk_list(&self.kids)?)
                 }
                 T_REF => {
-                    self.pop_kids(2, at)?;
-                    TyKind::Ref(self.kids[0], self.kids[1], word_mutbl(w[at + 1]))
+                    let (a, b) = self.pop_pair(at)?;
+                    TyKind::Ref(a, b, word_mutbl(word(1)?))
                 }
                 T_OUT_REF => {
-                    self.pop_kids(2, at)?;
-                    TyKind::OutRef(self.kids[0], self.kids[1])
+                    let (a, b) = self.pop_pair(at)?;
+                    TyKind::OutRef(a, b)
                 }
                 T_PTR => {
                     self.pop_kids(1, at)?;
-                    TyKind::RawPtr(self.kids[0], word_mutbl(w[at + 1]))
+                    TyKind::RawPtr(*self.kids.first().ok_or_else(|| bad_word(at))?, word_mutbl(word(1)?))
                 }
                 T_ARRAY => {
-                    self.pop_kids(2, at)?;
-                    TyKind::Array(self.kids[0], self.kids[1])
+                    let (a, b) = self.pop_pair(at)?;
+                    TyKind::Array(a, b)
                 }
                 T_SLICE => {
                     self.pop_kids(1, at)?;
-                    TyKind::Slice(self.kids[0])
+                    TyKind::Slice(*self.kids.first().ok_or_else(|| bad_word(at))?)
                 }
                 T_ADT | T_FNDEF | T_CLOSURE | T_COROUTINE | T_EX_TRAIT => {
-                    let d = read_def(w, at + 1);
+                    let d = Def(read_wide(w, at + 1)?);
                     self.pop_kids(n, at)?;
                     let l = tys.mk_list(&self.kids)?;
                     match tag {
@@ -763,37 +788,39 @@ impl<'a> Decode<'a> {
                     }
                 }
                 T_FOREIGN | T_EX_AUTO => {
-                    let d = read_def(w, at + 1);
+                    let d = Def(read_wide(w, at + 1)?);
                     if tag == T_FOREIGN { TyKind::Foreign(d) } else { TyKind::ExAuto(d) }
                 }
                 T_FNPTR => {
-                    let h = FnPtrHeader::from_bits(w[at + 1] as u8).ok_or_else(|| bad(at))?;
+                    let (h, binder) = fn_parts(word(1)?).ok_or_else(|| bad_word(at))?;
                     self.pop_kids(n, at)?;
-                    TyKind::FnPtr(tys.mk_list(&self.kids)?, h)
+                    let io = tys.mk_list(&self.kids)?;
+                    self.tys.push(tys.mk_fn_ptr(io, h, binder)?);
+                    continue;
                 }
                 T_PAT => {
                     self.pop_kids(n, at)?;
-                    let base = self.kids[n as usize - 1];
-                    TyKind::Pat(base, tys.mk_list(&self.kids[..n as usize - 1])?)
+                    let (&base, ranges) = self.kids.split_last().ok_or_else(|| bad_word(at))?;
+                    TyKind::Pat(base, tys.mk_list(ranges)?)
                 }
                 T_DYN | T_EX_PROJ => {
                     self.pop_kids(n, at)?;
-                    let last = self.kids[n as usize - 1];
-                    let l = tys.mk_list(&self.kids[..n as usize - 1])?;
-                    if tag == T_DYN { TyKind::Dynamic(l, last) } else { TyKind::ExProj(read_def(w, at + 1), l, last) }
+                    let (&last, args) = self.kids.split_last().ok_or_else(|| bad_word(at))?;
+                    let l = tys.mk_list(args)?;
+                    if tag == T_DYN { TyKind::Dynamic(l, last) } else { TyKind::ExProj(Def(read_wide(w, at + 1)?), l, last) }
                 }
                 T_ALIAS => {
-                    let rk = w[at + 1];
+                    let rk = word(1)?;
                     let r = if rk & 1 == 1 { Rigid::Yes } else { Rigid::No };
-                    let a = ALIASES[(rk >> 1) as usize];
-                    let d = read_def(w, at + 2);
+                    let a = *ALIASES.get((rk >> 1) as usize).ok_or_else(|| bad_word(at))?;
+                    let d = Def(read_wide(w, at + 2)?);
                     self.pop_kids(n, at)?;
                     TyKind::Alias(r, a, d, tys.mk_list(&self.kids)?)
                 }
-                T_PARAM => TyKind::Param(w[at + 1]),
+                T_PARAM => TyKind::Param(word(1)?),
                 T_PLACEHOLDER | T_BOUND | T_WIDE_PLACEHOLDER | T_WIDE_BOUND => {
-                    let level = w[at + 1];
-                    let slot = w[at + 2];
+                    let level = word(1)?;
+                    let slot = word(2)?;
                     let bound = matches!(tag, T_BOUND | T_WIDE_BOUND);
                     if !bound {
                         if level as usize > crate::fold::MAX_WALK {
@@ -802,7 +829,7 @@ impl<'a> Decode<'a> {
                         self.max_universe = self.max_universe.max(level);
                     }
                     let (index, konst) = if matches!(tag, T_WIDE_BOUND | T_WIDE_PLACEHOLDER) {
-                        (slot, w[at + 3] != 0)
+                        (slot, word(3)? != 0)
                     } else {
                         (slot & !crate::term::CONST_SLOT, slot & crate::term::CONST_SLOT != 0)
                     };
@@ -810,35 +837,30 @@ impl<'a> Decode<'a> {
                     continue;
                 }
                 T_CANON => {
-                    let v = self.slot(tys, w[at + 1], word_var_kind(w[at + 2]))?;
+                    let v = self.slot(tys, word(1)?, word_var_kind(word(2)?))?;
                     self.tys.push(v);
                     continue;
                 }
                 T_ERROR => TyKind::Error,
                 T_RE_STATIC => TyKind::ReStatic,
                 T_RE_PARAM | T_RE_LATE => {
-                    let scope = (tag == T_RE_LATE).then(|| read_def(w, at + 1));
-                    self.tys.push(tys.mk_region_param(scope, w[i - 1])?);
+                    let scope = if tag == T_RE_LATE { Some(Def(read_wide(w, at + 1)?)) } else { None };
+                    self.tys.push(tys.mk_region_param(scope, word(spec.payload_len)?)?);
                     continue;
                 }
                 T_RE_ERASED => TyKind::ReErased,
-                T_RE_BOUND => TyKind::ReBound(w[at + 1], w[at + 2]),
-                T_RE_PLACEHOLDER => TyKind::RePlaceholder(w[at + 1], w[at + 2]),
+                T_RE_BOUND => TyKind::ReBound(word(1)?, word(2)?),
+                T_RE_PLACEHOLDER => TyKind::RePlaceholder(word(1)?, word(2)?),
                 T_CONST => {
                     // An enum's definition: four words between the code and the bits.
-                    let t = if w[at + 1] == ValTy::ENUM_CODE {
-                        ValTy::Enum(read_def(w, at + 2))
+                    let t = if word(1)? == ValTy::ENUM_CODE {
+                        ValTy::Enum(Def(read_wide(w, at + 2)?))
                     } else {
-                        ValTy::from_code(w[at + 1]).ok_or_else(|| bad(at))?
+                        ValTy::from_code(word(1)?).ok_or_else(|| bad_word(at))?
                     };
-                    let bits_at = i - 4;
-                    let mut v = 0u128;
-                    for k in 0..4 {
-                        v |= u128::from(w[bits_at + k]) << (32 * k);
-                    }
-                    TyKind::ConstValue(t, v)
+                    TyKind::ConstValue(t, read_wide(w, i - 4)?)
                 }
-                T_CONST_PARAM => TyKind::ConstParam(w[at + 1]),
+                T_CONST_PARAM => TyKind::ConstParam(word(1)?),
                 T_LIST => {
                     self.pop_kids(n, at)?;
                     let l = tys.mk_list(&self.kids)?;
@@ -847,7 +869,7 @@ impl<'a> Decode<'a> {
                 }
                 _ => {
                     if i != w.len() {
-                        return Err(bad(at));
+                        return Err(bad_word(at));
                     }
                     return self.pred(w, at, tag).map(Some);
                 }
@@ -859,26 +881,18 @@ impl<'a> Decode<'a> {
                 }
                 self.max_universe = self.max_universe.max(u);
             }
-            let t = if let TyKind::FnPtr(io, h) = k {
-                tys.mk_fn_ptr(io, h, fn_binder(w[at + 1]))?
-            } else {
-                tys.mk(k)?
-            };
-            self.tys.push(t);
+            self.tys.push(tys.mk(k)?);
         }
         Ok(None)
     }
 
     fn pred(&mut self, w: &[u32], at: usize, tag: u32) -> Result<Pred, SolveError> {
-        let bad = SolveError::Malformed(Malformed::Canonical { at: at as u32 });
-        let two = |s: &mut Self| -> Result<(Ty, Ty), SolveError> {
-            s.pop_kids(2, at)?;
-            Ok((s.kids[0], s.kids[1]))
-        };
+        let bad = bad_word(at);
+
         Ok(match tag {
             P_TRAIT | P_HOST | P_HOLDS => {
-                let d = read_def(w, at + 1);
-                let flag = w[at + 5];
+                let d = Def(read_wide(w, at + 1)?);
+                let flag = *w.get(at + 5).ok_or(bad)?;
                 let args = self.lists.pop().ok_or(bad)?;
                 if tag == P_TRAIT {
                     Pred::Trait {
@@ -897,50 +911,50 @@ impl<'a> Decode<'a> {
                 }
             }
             P_PROJ => {
-                let (alias, term) = two(self)?;
+                let (alias, term) = self.pop_pair(at)?;
                 Pred::Projection { alias, term }
             }
             P_NORM => {
-                let (alias, term) = two(self)?;
+                let (alias, term) = self.pop_pair(at)?;
                 Pred::NormalizesTo { alias, term }
             }
             P_TOUT => {
-                let (ty, region) = two(self)?;
+                let (ty, region) = self.pop_pair(at)?;
                 Pred::TypeOutlives { ty, region }
             }
             P_ROUT => {
-                let (a, b) = two(self)?;
+                let (a, b) = self.pop_pair(at)?;
                 Pred::RegionOutlives { a, b }
             }
             P_SUB => {
-                let (a, b) = two(self)?;
+                let (a, b) = self.pop_pair(at)?;
                 Pred::Subtype { a, b }
             }
             P_COERCE => {
-                let (a, b) = two(self)?;
+                let (a, b) = self.pop_pair(at)?;
                 Pred::Coerce { a, b }
             }
             P_CAHT => {
-                let (ct, ty) = two(self)?;
+                let (ct, ty) = self.pop_pair(at)?;
                 Pred::ConstArgHasType { ct, ty }
             }
             P_EQ => {
-                let (a, b) = two(self)?;
+                let (a, b) = self.pop_pair(at)?;
                 Pred::Eq { a, b }
             }
             P_WF => {
                 self.pop_kids(1, at)?;
-                Pred::WellFormed(self.kids[0])
+                Pred::WellFormed(*self.kids.first().ok_or_else(|| bad_word(at))?)
             }
             P_CE => {
                 self.pop_kids(1, at)?;
-                Pred::ConstEvaluatable(self.kids[0])
+                Pred::ConstEvaluatable(*self.kids.first().ok_or_else(|| bad_word(at))?)
             }
-            P_DYNC => Pred::DynCompatible(read_def(w, at + 1)),
+            P_DYNC => Pred::DynCompatible(Def(read_wide(w, at + 1)?)),
             P_FOR_FIELDS => {
-                let trait_ = read_def(w, at + 1);
+                let trait_ = Def(read_wide(w, at + 1)?);
                 self.pop_kids(1, at)?;
-                let container = self.kids[0];
+                let container = *self.kids.first().ok_or_else(|| bad_word(at))?;
                 let args_after_self = self.lists.pop().ok_or(bad)?;
                 Pred::ForFields { container, trait_, args_after_self }
             }
@@ -963,21 +977,19 @@ impl<'a> Decode<'a> {
 
 /// A goal decoded from its canonical input with fresh variables: what a frame proves.
 pub fn instantiate_input<T: Tys>(tys: &mut T, d: &mut Decode<'_>, w: &[u32]) -> Result<(TypingMode, Goal), SolveError> {
-    if w.len() < 3 {
-        return Err(SolveError::Malformed(Malformed::Canonical { at: 0 }));
-    }
+    let [mode, env, bound, body @ ..] = w else { return Err(bad_word(0)) };
     d.reset();
     // Exactly the words `mode_word` writes; any other is malformed, never a mode by default.
-    let mode = match w[0] {
+    let mode = match *mode {
         0 => TypingMode::Analysis,
         1 => TypingMode::Coherence,
         2 => TypingMode::PostAnalysis,
         _ => return Err(SolveError::Malformed(Malformed::Canonical { at: 0 })),
     };
-    let env = EnvId(w[1]);
-    let bound = w[2];
+    let env = EnvId(*env);
+    let bound = *bound;
     let bad = SolveError::Malformed(Malformed::Canonical { at: 3 });
-    let pred = d.run(tys, &w[3..])?.ok_or(bad)?;
+    let pred = d.run(tys, body)?.ok_or(bad)?;
     if !d.tys.is_empty() || !d.lists.is_empty() {
         return Err(bad);
     }
@@ -1094,7 +1106,7 @@ impl<'a> Responses<'a> {
     pub(crate) fn words_of(&self, r: RespId) -> &[u32] {
         let Ok(row) = self.row(r) else { return &[] };
         let pool = if r.is_cached() { &self.cached } else { &self.scratch };
-        &pool.words[row.start as usize..(row.start + row.len) as usize]
+        pool.words.get(row.start as usize..(row.start + row.len) as usize).unwrap_or_default()
     }
 
     /// The encoded binding of a certain, single-output answer with no residual goals.
@@ -1137,7 +1149,10 @@ impl<'a> Responses<'a> {
 
     /// The scratch pool's marks, to truncate back to.
     pub fn scratch_mark(&self) -> (u32, u32) {
-        (self.scratch.rows.len() as u32, self.scratch.words.len() as u32)
+        (
+            u32::try_from(self.scratch.rows.len()).unwrap_or(u32::MAX),
+            u32::try_from(self.scratch.words.len()).unwrap_or(u32::MAX),
+        )
     }
 
     pub fn truncate_scratch(&mut self, mark: (u32, u32)) {
@@ -1171,11 +1186,11 @@ impl<'a> Responses<'a> {
         let start = crate::error::row(self.scratch.words.len())?;
         let (s, e) = (row.start as usize, (row.start + row.len) as usize);
         if r.is_cached() {
-            self.scratch.words.extend_from_slice(&self.cached.words[s..e]);
+            self.scratch.words.extend_from_slice(self.cached.words.get(s..e).ok_or_else(|| bad_word(s))?);
         } else {
             self.scratch.words.reserve(row.len as usize);
             for k in s..e {
-                let w = self.scratch.words[k];
+                let w = *self.scratch.words.get(k).ok_or_else(|| bad_word(k))?;
                 self.scratch.words.push(w);
             }
         }
@@ -1192,7 +1207,7 @@ impl<'a> Responses<'a> {
         let start = crate::error::row(self.cached.words.len())?;
         let id = crate::error::row(self.cached.rows.len())?;
         let (s, e) = (row.start as usize, (row.start + row.len) as usize);
-        self.cached.words.extend_from_slice(&self.scratch.words[s..e]);
+        self.cached.words.extend_from_slice(self.scratch.words.get(s..e).ok_or_else(|| bad_word(s))?);
         self.cached.rows.push(Row { start, ..row });
         Ok(RespId(id | RespId::CACHED))
     }
@@ -1225,34 +1240,35 @@ impl<'a> Responses<'a> {
     ) -> Result<RespId, SolveError> {
         c.clear();
         tmp.clear();
-        tmp.push(vals.len() as u32);
+        let values = crate::error::row(vals.len())?;
+        tmp.push(values);
         let mut vars_identity = true;
         for (i, &v) in vals.iter().enumerate() {
             let at = tmp.len();
             tmp.push(0);
             c.term(tys, tmp, v)?;
-            tmp[at] = (tmp.len() - at - 1) as u32;
-            vars_identity &= matches!(&tmp[at + 1..], [T_CANON, index, kind]
-                if *index == i as u32 && matches!(tys.kind(v), TyKind::Infer(var) if var_kind_word(var.kind) == *kind));
+            let body = finish_binding(tmp, at)?;
+            vars_identity &= matches!(body, [T_CANON, index, kind]
+                if *index as usize == i && matches!(tys.kind(v), TyKind::Infer(var) if var_kind_word(var.kind) == *kind));
         }
-        tmp.push(goals.len() as u32);
+        tmp.push(crate::error::row(goals.len())?);
         for g in goals {
             tmp.push(source_word(g.source));
             tmp.push(g.bound);
             let at = tmp.len();
             tmp.push(0);
             c.pred(tys, tmp, g.pred)?;
-            tmp[at] = (tmp.len() - at - 1) as u32;
+            finish_binding(tmp, at)?;
         }
         // Neither bindings nor residual goals may export a binder's local placeholders.
         if c.max_universe > input_universe {
-            return self.no_constraints(vals.len() as u32, certainty.and(Certainty::Ambiguous), via);
+            return self.no_constraints(values, certainty.and(Certainty::Ambiguous), via);
         }
         if vars_identity && goals.is_empty() {
             return self.push(false, &[IDENTITY, 0], certainty, via);
         }
         let r = self.push(false, tmp, certainty, via)?;
-        self.scratch.rows[r.0 as usize].vars_identity = vars_identity;
+        self.scratch.rows.get_mut(r.0 as usize).ok_or_else(|| bad_word(r.0 as usize))?.vars_identity = vars_identity;
         Ok(r)
     }
 
@@ -1299,49 +1315,48 @@ impl<'a> Responses<'a> {
         goals: &mut Vec<RespGoal, Alloc<'_>>,
     ) -> Result<bool, SolveError> {
         let w = self.words_of(r);
-        let bad = |at: usize| SolveError::Malformed(Malformed::Canonical { at: at as u32 });
         d.reset();
-        let n = *w.first().ok_or(bad(0))? as usize;
+        let n = *w.first().ok_or(bad_word(0))? as usize;
         if n != orig.len() {
-            return Err(bad(0));
+            return Err(bad_word(0));
         }
+        let binding = |at: usize| {
+            let (&len, rest) = w.get(at..).and_then(|tail| tail.split_first()).ok_or_else(|| bad_word(at))?;
+            rest.get(..len as usize).ok_or_else(|| bad_word(at))
+        };
         // First pass: bare canonical variables take the original value.
         let mut at = 1usize;
         for &o in orig {
-            let len = *w.get(at).ok_or(bad(at))? as usize;
-            if len > w.len() - (at + 1) {
-                return Err(bad(at));
-            }
-            let v = &w[at + 1..at + 1 + len];
-            if len == 3 && v[0] == header(T_CANON, 0) {
-                word_node(v).ok_or_else(|| bad(at + 1))?;
-                let j = v[1] as usize;
+            let v = binding(at)?;
+            if let &[T_CANON, index, kind] = v {
+                word_node(v).ok_or_else(|| bad_word(at + 1))?;
+                let j = index as usize;
                 // Every smaller slot must occur earlier in this response,
                 // occupying at least three words.
                 if j > at / 3 {
-                    return Err(bad(at));
+                    return Err(bad_word(at));
                 }
                 while d.slots.len() <= j {
                     d.slots.push(Ty::NONE);
                 }
-                if d.slots[j] == Ty::NONE && matches!(tys.kind(o), TyKind::Infer(var) if var_kind_word(var.kind) == v[2]) {
-                    d.slots[j] = o;
+                let slot = d.slots.get_mut(j).ok_or_else(|| bad_word(at))?;
+                if *slot == Ty::NONE && matches!(tys.kind(o), TyKind::Infer(var) if var_kind_word(var.kind) == kind) {
+                    *slot = o;
                 }
             }
-            at += 1 + len;
+            at += 1 + v.len();
         }
         // Second pass: relate the rest.
         let mut at = 1usize;
         for &o in orig {
-            let len = w[at] as usize;
-            let v = &w[at + 1..at + 1 + len];
-            at += 1 + len;
+            let v = binding(at)?;
+            at += 1 + v.len();
             d.tys.clear();
             d.lists.clear();
             if d.run(tys, v)?.is_some() || !d.lists.is_empty() || d.tys.len() != 1 {
-                return Err(bad(at));
+                return Err(bad_word(at));
             }
-            let t = d.take_ty().ok_or(bad(at))?;
+            let t = d.take_ty().ok_or(bad_word(at))?;
             if t == o {
                 continue;
             }
@@ -1350,36 +1365,32 @@ impl<'a> Responses<'a> {
             let base = deferred.len();
             let ok = tys.unify(o, t, Relate::Structural, deferred)?;
             if deferred.len() != base {
-                return Err(bad(at));
+                return Err(bad_word(at));
             }
             if !ok {
                 return Ok(false);
             }
         }
-        let ng = *w.get(at).ok_or(bad(at))? as usize;
+        let ng = *w.get(at).ok_or(bad_word(at))? as usize;
         at += 1;
         for _ in 0..ng {
-            if at + 3 > w.len() {
-                return Err(bad(at));
-            }
-            let source = word_source(w[at]).ok_or(bad(at))?;
-            let bound = w[at + 1];
-            let len = w[at + 2] as usize;
+            let Some([source, bound, len, tail @ ..]) = w.get(at..) else { return Err(bad_word(at)) };
+            let source = word_source(*source).ok_or_else(|| bad_word(at))?;
+            let bound = *bound;
+            let len = *len as usize;
             at += 3;
-            if len > w.len() - at {
-                return Err(bad(at));
-            }
+            let body = tail.get(..len).ok_or_else(|| bad_word(at))?;
             d.tys.clear();
             d.lists.clear();
-            let pred = d.run(tys, &w[at..at + len])?.ok_or(bad(at))?;
+            let pred = d.run(tys, body)?.ok_or_else(|| bad_word(at))?;
             if !d.tys.is_empty() || !d.lists.is_empty() {
-                return Err(bad(at));
+                return Err(bad_word(at));
             }
             at += len;
             goals.push(RespGoal { source, bound, pred });
         }
         if at != w.len() || d.next_slot as usize != d.slots.len() {
-            return Err(bad(at));
+            return Err(bad_word(at));
         }
         Ok(true)
     }

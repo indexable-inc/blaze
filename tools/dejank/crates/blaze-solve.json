@@ -153,6 +153,37 @@
         "crates/blaze-solve/src/tests/canon_keys.rs",
         "crates/blaze-solve/src/tests/projection.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H321",
+      "severity": "P0",
+      "summary": "Audited all 29 production Rust files against the six safe-by-default rules after H296 and hardened 22 files.",
+      "mechanism": "Replaced unchecked indexing and narrowing conversions in canonical decoding, solver frames, caches, proof traversal and prefiltering. Bounded initial vector capacities and preserved both halves of 128-bit fingerprint inputs. Static review found no remaining listed panic constructs, order-dependent hash iteration, unwrapped partial comparisons, finite-enum wildcard arms or listed Stage-0 traps. Public signatures unchanged. Excluded test-only code and the testing feature. No compilation or tests ran.",
+      "files": [
+        "crates/blaze-solve/src/alias.rs",
+        "crates/blaze-solve/src/assembly.rs",
+        "crates/blaze-solve/src/builtin.rs",
+        "crates/blaze-solve/src/canon.rs",
+        "crates/blaze-solve/src/coherence.rs",
+        "crates/blaze-solve/src/congruence.rs",
+        "crates/blaze-solve/src/dbsp_impls.rs",
+        "crates/blaze-solve/src/dbsp_traits.rs",
+        "crates/blaze-solve/src/error.rs",
+        "crates/blaze-solve/src/eval.rs",
+        "crates/blaze-solve/src/fold.rs",
+        "crates/blaze-solve/src/fulfill.rs",
+        "crates/blaze-solve/src/prefilter.rs",
+        "crates/blaze-solve/src/readlog.rs",
+        "crates/blaze-solve/src/search.rs",
+        "crates/blaze-solve/src/share.rs",
+        "crates/blaze-solve/src/structural.rs",
+        "crates/blaze-solve/src/term.rs",
+        "crates/blaze-solve/src/trait_goals.rs",
+        "crates/blaze-solve/src/why_maybe.rs",
+        "crates/blaze-solve/src/why_no.rs",
+        "crates/blaze-solve/src/witness.rs"
+      ]
     }
   ],
   "open": [],

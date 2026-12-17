@@ -28,20 +28,18 @@ pub mod multiversion;
 mod tests;
 
 // Const table indices are zero-extended explicitly; `From` is not const.
-const fn index_from_le_bytes<const N: usize>(bytes: [u8; N]) -> usize {
-    let mut index = [0; size_of::<usize>()];
-    let mut at = 0;
-    while at < N {
-        index[at] = bytes[at];
-        at += 1;
-    }
-    usize::from_le_bytes(index)
+const fn index_from_le_bytes([low, high]: [u8; 2]) -> usize {
+    let mut bytes = [0; size_of::<usize>()];
+    let [lo, hi, ..] = &mut bytes;
+    *lo = low;
+    *hi = high;
+    usize::from_le_bytes(bytes)
 }
 
 // COUNT, ENTRY_COUNT and MOST_LEVELS each have a compile-time u16 bound.
 const fn table_index(value: usize) -> u16 {
-    let bytes = value.to_le_bytes();
-    u16::from_le_bytes([bytes[0], bytes[1]])
+    let [low, high, ..] = value.to_le_bytes();
+    u16::from_le_bytes([low, high])
 }
 
 /// One name of rustc's target feature tables (of every arch: `aes` of Arm, AArch64 and x86 is
@@ -49,23 +47,32 @@ const fn table_index(value: usize) -> u16 {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TargetFeature(u16);
 
+// Used only in constant initializers. Reject misspelled names at compile time.
+macro_rules! table_feature {
+    ($name:expr) => {{
+        let feature = TargetFeature::named($name);
+        assert!(feature.index() < COUNT, "unknown feature in target tables");
+        feature
+    }};
+}
+
 impl TargetFeature {
     /// The number of target features.
     pub const COUNT: usize = COUNT;
 
-    pub const AVX512BF16: Self = Self::named("avx512bf16");
-    pub const AVX512F: Self = Self::named("avx512f");
-    pub const AVX512FP16: Self = Self::named("avx512fp16");
-    pub const AVX512VL: Self = Self::named("avx512vl");
-    pub const AVXNECONVERT: Self = Self::named("avxneconvert");
-    pub const AVXVNNI: Self = Self::named("avxvnni");
-    pub const F16C: Self = Self::named("f16c");
-    pub const FMA: Self = Self::named("fma");
-    pub const FMA4: Self = Self::named("fma4");
-    pub const FP16: Self = Self::named("fp16");
-    pub const OUTLINE_ATOMICS: Self = Self::named("outline-atomics");
-    pub const RELAXED_SIMD: Self = Self::named("relaxed-simd");
-    pub const SIMD128: Self = Self::named("simd128");
+    pub const AVX512BF16: Self = table_feature!("avx512bf16");
+    pub const AVX512F: Self = table_feature!("avx512f");
+    pub const AVX512FP16: Self = table_feature!("avx512fp16");
+    pub const AVX512VL: Self = table_feature!("avx512vl");
+    pub const AVXNECONVERT: Self = table_feature!("avxneconvert");
+    pub const AVXVNNI: Self = table_feature!("avxvnni");
+    pub const F16C: Self = table_feature!("f16c");
+    pub const FMA: Self = table_feature!("fma");
+    pub const FMA4: Self = table_feature!("fma4");
+    pub const FP16: Self = table_feature!("fp16");
+    pub const OUTLINE_ATOMICS: Self = table_feature!("outline-atomics");
+    pub const RELAXED_SIMD: Self = table_feature!("relaxed-simd");
+    pub const SIMD128: Self = table_feature!("simd128");
 
     /// The feature named `name`, if a table has it: one hash of its bytes, two loads and one
     /// compare.
@@ -79,17 +86,17 @@ impl TargetFeature {
         if bit < COUNT { Some(Self(table_index(bit))) } else { None }
     }
 
-    /// Only for this module's constant tables. An unknown name fails compilation.
+    /// The table builder checks the missing-entry sentinel before using the feature.
     const fn named(name: &str) -> Self {
         match BY_NAME.index_const(name.as_bytes()) {
             Some(at) => Self(table_index(at)),
-            None => panic!("not a target feature of rustc's tables"),
+            None => Self(NO_ENTRY),
         }
     }
 
     #[inline]
     pub fn name(self) -> &'static str {
-        NAMES[self.index()]
+        NAMES.get(self.index()).copied().unwrap_or("<invalid target feature>")
     }
 
     #[inline]
@@ -107,8 +114,8 @@ impl TargetFeature {
     /// does not name implies nothing.
     #[inline]
     pub fn implied_in(self, arch: TargetArch) -> TargetFeatureSet {
-        match arch.entry_of(self) {
-            Some(entry) => IMPLIED[entry],
+        match arch.entry_of(self).and_then(|entry| TABLES.implied.get(entry)) {
+            Some(&row) => row,
             None => TargetFeatureSet::EMPTY.with(self),
         }
     }
@@ -167,7 +174,7 @@ impl TargetArch {
     }
 
     const fn index(self) -> usize {
-        index_from_le_bytes([self.discriminant()])
+        index_from_le_bytes([self.discriminant(), 0])
     }
 
     /// The arch of a `target_arch` cfg value.
@@ -206,7 +213,7 @@ impl TargetArch {
     /// reads the table into a map).
     #[inline]
     fn entry_of(self, feature: TargetFeature) -> Option<usize> {
-        let table = ENTRY_OF.get(self.index())?;
+        let table = TABLES.entry_of.get(self.index())?;
         match *table.get(feature.index())? {
             NO_ENTRY => None,
             entry => Some(usize::from(entry)),
@@ -289,14 +296,18 @@ impl TargetFeatureSet {
 
     const fn same(&self, other: &Self) -> bool {
         let (ours, theirs) = (self.0.array(), other.0.array());
-        let mut i = 0;
-        while i < WORDS {
-            if ours[i] != theirs[i] {
+        let (mut ours, mut theirs) = (ours.as_slice(), theirs.as_slice());
+        while let Some((left, rest)) = ours.split_first() {
+            let Some((right, tail)) = theirs.split_first() else {
+                return false;
+            };
+            if *left != *right {
                 return false;
             }
-            i += 1;
+            ours = rest;
+            theirs = tail;
         }
-        true
+        theirs.is_empty()
     }
 }
 
@@ -395,160 +406,122 @@ type ByName = blaze_phf::Phf<{ blaze_phf::slots(COUNT) }, { blaze_phf::buckets(C
 const BY_NAME: ByName = ByName::new(NAMES);
 static BY_NAME_TABLE: ByName = BY_NAME;
 
-/// The index of each feature of every table and of each it implies, all of `NAMES`.
-const _: () = {
-    let mut arch = 0;
-    while arch < TARGET_FEATURE_IMPLICATIONS_RAW.len() {
-        let table = TARGET_FEATURE_IMPLICATIONS_RAW[arch];
-        let mut i = 0;
-        while i < table.len() {
-            TargetFeature::named(table[i].0);
-            i += 1;
-        }
-        arch += 1;
-    }
-};
-
-const EDGE_COUNT: usize = {
-    let mut count = 0;
-    let mut arch = 0;
-    while arch < TARGET_FEATURE_IMPLICATIONS_RAW.len() {
-        let table = TARGET_FEATURE_IMPLICATIONS_RAW[arch];
-        let mut i = 0;
-        while i < table.len() {
-            count += table[i].2.len();
-            i += 1;
-        }
-        arch += 1;
-    }
-    count
-};
-
 const ARCHES: usize = TARGET_FEATURE_IMPLICATIONS_RAW.len();
+const NO_ENTRY: u16 = u16::MAX;
 
-/// The entries of every table, one per line of each arch's table, archs in order.
 const ENTRY_COUNT: usize = {
     let mut count = 0;
-    let mut arch = 0;
-    while arch < ARCHES {
-        count += TARGET_FEATURE_IMPLICATIONS_RAW[arch].len();
-        arch += 1;
+    let mut tables = TARGET_FEATURE_IMPLICATIONS_RAW;
+    while let Some((&table, rest)) = tables.split_first() {
+        count += table.len();
+        tables = rest;
     }
     count
 };
 
 const _: () = assert!(ENTRY_COUNT < index_from_le_bytes(NO_ENTRY.to_le_bytes()));
 
-/// Each table row's feature, architecture and any restriction on clone dispatch.
-const ENTRIES: [(u16, u8, Option<&str>); ENTRY_COUNT] = {
-    let mut entries = [(0, 0, None); ENTRY_COUNT];
-    let mut at = 0;
+const EDGE_COUNT: usize = {
+    let mut count = 0;
+    let mut tables = TARGET_FEATURE_IMPLICATIONS_RAW;
+    while let Some((&source, rest)) = tables.split_first() {
+        let mut table = source;
+        while let Some((entry, tail)) = table.split_first() {
+            count += entry.2.len();
+            table = tail;
+        }
+        tables = rest;
+    }
+    count
+};
+
+struct Tables {
+    // The last definition wins when an architecture names a feature twice.
+    entry_of: [[u16; COUNT]; ARCHES],
+    internal_only: [Option<&'static str>; ENTRY_COUNT],
+    implied: [TargetFeatureSet; ENTRY_COUNT],
+}
+
+// Construct all three columns in lockstep. The assertions check only static table
+// data during compilation, including the completeness of each checked walk.
+static TABLES: Tables = {
+    let mut entry_of = [[NO_ENTRY; COUNT]; ARCHES];
+    let mut internal_only = [None; ENTRY_COUNT];
+    let mut implied = [TargetFeatureSet::EMPTY; ENTRY_COUNT];
+    let mut edges = [(0usize, 0usize, TargetFeature(0)); EDGE_COUNT];
+
+    let mut by_arch: &mut [[u16; COUNT]] = &mut entry_of;
+    let mut reasons: &mut [Option<&str>] = &mut internal_only;
+    let mut rows: &mut [TargetFeatureSet] = &mut implied;
+    let mut pending: &mut [(usize, usize, TargetFeature)] = &mut edges;
+    let mut tables = TARGET_FEATURE_IMPLICATIONS_RAW;
     let mut arch = 0;
-    while arch < ARCHES {
-        let table = TARGET_FEATURE_IMPLICATIONS_RAW[arch];
-        let mut i = 0;
-        while i < table.len() {
-            let reason = match &table[i].1 {
+    let mut at = 0;
+    let mut edge_count = 0;
+    while let Some((&source, rest)) = tables.split_first() {
+        let Some((lookup, next_arch)) = by_arch.split_first_mut() else { break };
+        let mut table = source;
+        while let Some((entry, tail)) = table.split_first() {
+            let feature = table_feature!(entry.0);
+            let Some((_, [slot, ..])) = lookup.split_at_mut_checked(feature.index()) else {
+                break;
+            };
+            let Some((reason, next_reason)) = reasons.split_first_mut() else { break };
+            let Some((row, next_row)) = rows.split_first_mut() else { break };
+            *slot = table_index(at);
+            *reason = match &entry.1 {
                 InternalOnly { reason, .. } => Some(*reason),
                 Stable | Unstable(_) => None,
             };
-            entries[at] = (TargetFeature::named(table[i].0).0, arch.to_le_bytes()[0], reason);
-            at += 1;
-            i += 1;
-        }
-        arch += 1;
-    }
-    entries
-};
-
-/// No entry: the arch's table does not name the feature.
-const NO_ENTRY: u16 = u16::MAX;
-
-/// For each arch, each feature's entry in its table, the later one of a name the table has
-/// twice: 2 bytes a feature, so finding a row is one load.
-const ENTRY_OF_TABLE: [[u16; COUNT]; ARCHES] = {
-    let entries = ENTRIES;
-    let mut table = [[NO_ENTRY; COUNT]; ARCHES];
-    let mut at = 0;
-    while at < ENTRY_COUNT {
-        let (feature, arch, _) = entries[at];
-        table[index_from_le_bytes([arch])][index_from_le_bytes(feature.to_le_bytes())] = table_index(at);
-        at += 1;
-    }
-    table
-};
-static ENTRY_OF: [[u16; COUNT]; ARCHES] = ENTRY_OF_TABLE;
-
-/// Per-entry restrictions, indexed by the same last definition as the implication rows.
-static INTERNAL_ONLY: [Option<&str>; ENTRY_COUNT] = {
-    let mut reasons = [None; ENTRY_COUNT];
-    let mut at = 0;
-    let entries = ENTRIES;
-    while at < ENTRY_COUNT {
-        reasons[at] = entries[at].2;
-        at += 1;
-    }
-    reasons
-};
-
-/// Each implication of every table: an entry and a feature it implies directly, in that
-/// entry's arch.
-const EDGES: [(u16, u16); EDGE_COUNT] = {
-    let mut edges = [(0, 0); EDGE_COUNT];
-    let mut at = 0;
-    let mut entry = 0;
-    let mut arch = 0;
-    while arch < ARCHES {
-        let table = TARGET_FEATURE_IMPLICATIONS_RAW[arch];
-        let mut i = 0;
-        while i < table.len() {
-            let implied = table[i].2;
-            let mut j = 0;
-            while j < implied.len() {
-                edges[at] = (table_index(entry), TargetFeature::named(implied[j]).0);
-                at += 1;
-                j += 1;
+            *row = TargetFeatureSet::EMPTY.with(feature);
+            let mut names = entry.2;
+            while let Some((&name, more)) = names.split_first() {
+                let Some((edge, next_edge)) = pending.split_first_mut() else { break };
+                *edge = (arch, at, table_feature!(name));
+                pending = next_edge;
+                edge_count += 1;
+                names = more;
             }
-            entry += 1;
-            i += 1;
+            assert!(names.is_empty());
+            reasons = next_reason;
+            rows = next_row;
+            at += 1;
+            table = tail;
         }
+        assert!(table.is_empty());
+        by_arch = next_arch;
         arch += 1;
+        tables = rest;
     }
-    edges
-};
+    assert!(arch == ARCHES && at == ENTRY_COUNT && edge_count == EDGE_COUNT);
 
-/// Each entry's feature and every feature it implies in its arch, transitively: rows made the
-/// union of the rows of what they imply until none grows, which handles a cycle (`e2` implies
-/// itself). A feature the table does not name implies only itself. 72 bytes an entry.
-static IMPLIED: [TargetFeatureSet; ENTRY_COUNT] = {
-    // Locals, so that the loop indexes them in place rather than a copy of each table.
-    let (entries, entry_of, edges) = (ENTRIES, ENTRY_OF_TABLE, EDGES);
-    let mut rows = [TargetFeatureSet::EMPTY; ENTRY_COUNT];
-    let mut at = 0;
-    while at < ENTRY_COUNT {
-        rows[at] = rows[at].with(TargetFeature(entries[at].0));
-        at += 1;
-    }
+    // Union each implied row until no set grows, including cycles such as e2.
     let mut changed = true;
     while changed {
         changed = false;
-        let mut e = 0;
-        while e < EDGE_COUNT {
-            let (from, to) = edges[e];
-            let from = index_from_le_bytes(from.to_le_bytes());
-            let arch = index_from_le_bytes([entries[from].1]);
-            let merged = match entry_of[arch][index_from_le_bytes(to.to_le_bytes())] {
-                NO_ENTRY => rows[from].with(TargetFeature(to)),
-                to_entry => rows[from].union(&rows[index_from_le_bytes(to_entry.to_le_bytes())]),
+        let mut remaining: &[(usize, usize, TargetFeature)] = &edges;
+        while let Some((&(arch, from, to), rest)) = remaining.split_first() {
+            let Some((_, [lookup, ..])) = entry_of.split_at_checked(arch) else { break };
+            let Some((_, [target, ..])) = lookup.split_at_checked(to.index()) else { break };
+            let added = match *target {
+                NO_ENTRY => TargetFeatureSet::EMPTY.with(to),
+                entry => {
+                    let index = index_from_le_bytes(entry.to_le_bytes());
+                    let Some((_, [row, ..])) = implied.split_at_checked(index) else { break };
+                    *row
+                }
             };
-            if !merged.same(&rows[from]) {
-                rows[from] = merged;
+            let Some((_, [row, ..])) = implied.split_at_mut_checked(from) else { break };
+            let merged = row.union(&added);
+            if !merged.same(row) {
+                *row = merged;
                 changed = true;
             }
-            e += 1;
+            remaining = rest;
         }
+        assert!(remaining.is_empty());
     }
-    rows
+    Tables { entry_of, internal_only, implied }
 };
 
 // stubs for rustc_target
