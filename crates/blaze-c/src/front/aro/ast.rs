@@ -15,12 +15,13 @@
 
 use core::fmt;
 
-use blaze_c::{CSafetyMode, NONE};
 use blaze_own::cap::CompactVec;
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Refused};
 
 use super::pp::Sym;
 use super::source::Span;
+use crate::model::{join, split};
+use crate::{CSafetyMode, NONE, at};
 
 /// Maximum AST nesting depth enforced by builders and iterative traversals (Rule 18).
 pub const MOST_DEPTH: usize = 256;
@@ -29,10 +30,10 @@ pub const MOST_DEPTH: usize = 256;
 // with many siblings, so preorder also needs a separate bound on repeated work.
 const MAX_NODES: u32 = 2 * 1024 * 1024;
 const MAX_SIDE_WORDS: u32 = 4 * MAX_NODES;
-const MAX_WALK_WORK: usize = 8 * MAX_NODES as usize;
+const MAX_WALK_WORK: u32 = 8 * MAX_NODES;
 
 /// Handle to a node in [`Ast`] (`4 B`, `Copy`). [`NodeId::NONE`] denotes an absent child.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(PartialOrd, Ord)]
 pub struct NodeId(pub u32);
 
 impl NodeId {
@@ -50,7 +51,7 @@ impl NodeId {
 }
 
 /// Handle into [`Ast::extra`] (`4 B`, `Copy`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(PartialOrd, Ord)]
 pub struct ExtraIdx(pub u32);
 
 impl ExtraIdx {
@@ -58,7 +59,6 @@ impl ExtraIdx {
 }
 
 /// Contiguous CSR range inside [`Ast::node_lists`] (`8 B`, `Copy`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct NodeRange {
     pub start: u32,
     pub len: u32,
@@ -215,6 +215,25 @@ pub enum UnaryOp {
     Extension = 10,
 }
 
+impl UnaryOp {
+    /// Encoding in the AST flags column.
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::Plus => 0,
+            Self::Neg => 1,
+            Self::BitNot => 2,
+            Self::LogNot => 3,
+            Self::Deref => 4,
+            Self::AddrOf => 5,
+            Self::PreInc => 6,
+            Self::PreDec => 7,
+            Self::PostInc => 8,
+            Self::PostDec => 9,
+            Self::Extension => 10,
+        }
+    }
+}
+
 /// Binary operator subkind stored in `flags` for [`NodeKind::ExprBinary`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u16)]
@@ -251,6 +270,44 @@ pub enum BinaryOp {
     Comma = 29,
 }
 
+impl BinaryOp {
+    /// Encoding in the AST flags column.
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::Mul => 0,
+            Self::Div => 1,
+            Self::Rem => 2,
+            Self::Add => 3,
+            Self::Sub => 4,
+            Self::Shl => 5,
+            Self::Shr => 6,
+            Self::Lt => 7,
+            Self::Le => 8,
+            Self::Gt => 9,
+            Self::Ge => 10,
+            Self::Eq => 11,
+            Self::Ne => 12,
+            Self::BitAnd => 13,
+            Self::BitXor => 14,
+            Self::BitOr => 15,
+            Self::LogAnd => 16,
+            Self::LogOr => 17,
+            Self::Assign => 18,
+            Self::MulAssign => 19,
+            Self::DivAssign => 20,
+            Self::RemAssign => 21,
+            Self::AddAssign => 22,
+            Self::SubAssign => 23,
+            Self::ShlAssign => 24,
+            Self::ShrAssign => 25,
+            Self::AndAssign => 26,
+            Self::XorAssign => 27,
+            Self::OrAssign => 28,
+            Self::Comma => 29,
+        }
+    }
+}
+
 /// Builtin C scalar type subkind stored in `flags` for [`NodeKind::TyBuiltin`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(u16)]
@@ -277,6 +334,36 @@ pub enum BuiltinTyKind {
     Float128 = 19,
     BitIntSigned = 20,
     BitIntUnsigned = 21,
+}
+
+impl BuiltinTyKind {
+    /// Encoding in the AST flags column.
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::Void => 0,
+            Self::Bool => 1,
+            Self::Char => 2,
+            Self::SChar => 3,
+            Self::UChar => 4,
+            Self::Short => 5,
+            Self::UShort => 6,
+            Self::Int => 7,
+            Self::UInt => 8,
+            Self::Long => 9,
+            Self::ULong => 10,
+            Self::LongLong => 11,
+            Self::ULongLong => 12,
+            Self::Int128 => 13,
+            Self::UInt128 => 14,
+            Self::Float => 15,
+            Self::Double => 16,
+            Self::LongDouble => 17,
+            Self::Float16 => 18,
+            Self::Float128 => 19,
+            Self::BitIntSigned => 20,
+            Self::BitIntUnsigned => 21,
+        }
+    }
 }
 
 /// Typed AST construction / traversal errors.
@@ -316,7 +403,6 @@ impl fmt::Display for AstError {
 }
 
 /// Borrowed view of one node row in [`Ast`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NodeRow {
     pub id: NodeId,
     pub kind: NodeKind,
@@ -340,7 +426,6 @@ impl DeclFlags {
 }
 
 /// Decoded function declaration. A prototype has a NONE body.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FnDecl {
     pub name: Sym,
     pub safety: Option<CSafetyMode>,
@@ -350,7 +435,6 @@ pub struct FnDecl {
 }
 
 /// Decoded function type.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FunctionTy {
     pub ret_ty: NodeId,
     pub params: NodeRange,
@@ -358,7 +442,6 @@ pub struct FunctionTy {
 }
 
 /// Decoded variable declaration.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct VarDecl {
     pub name: Sym,
     pub flags: u16,
@@ -367,14 +450,12 @@ pub struct VarDecl {
 }
 
 /// Decoded branches of an if statement. An absent else branch is NONE.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct IfArms {
     pub then_stmt: NodeId,
     pub else_stmt: NodeId,
 }
 
 /// Decoded for statement. Omitted initializer, condition, and step are NONE.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ForStmt {
     pub init: NodeId,
     pub cond: NodeId,
@@ -478,7 +559,7 @@ impl Ast {
 
     fn checked_list(&self, range: NodeRange) -> Option<&[NodeId]> {
         let end = range.start.checked_add(range.len)?;
-        self.node_lists.as_slice().get(range.start as usize..end as usize)
+        self.node_lists.as_slice().get(at(range.start)..at(end))
     }
 
     /// Fetches a node row by [`NodeId`].
@@ -487,7 +568,7 @@ impl Ast {
         if id.is_none() {
             return None;
         }
-        let i = id.0 as usize;
+        let i = at(id.0);
         let &kind = self.tags.get(i)?;
         Some(NodeRow {
             id,
@@ -508,10 +589,12 @@ impl Ast {
         rhs: u32,
         span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
-        if self.tags.len() >= MAX_NODES as usize {
+        let Ok(idx) = u32::try_from(self.tags.len()) else {
+            return Err(AstError::TooManyNodes);
+        };
+        if idx >= MAX_NODES {
             return Err(AstError::TooManyNodes);
         }
-        let idx = self.tags.len() as u32;
         // Reserve all 5 parallel columns before pushing so an OOM leaves every column in lockstep.
         self.tags.try_reserve(1)?;
         self.flags.try_reserve(1)?;
@@ -532,7 +615,7 @@ impl Ast {
         if self.get(node).is_none() {
             return Err(AstError::InvalidNode { id: node });
         }
-        if self.roots.len() >= MAX_NODES as usize {
+        if self.roots.len() >= at(MAX_NODES) {
             return Err(AstError::TooManyNodes);
         }
         self.roots.try_push(node)?;
@@ -544,8 +627,12 @@ impl Ast {
         &mut self,
         items: &[NodeId],
     ) -> Result<NodeRange, AstError> using alloc: Alloc<'_> {
-        let start = u32::try_from(self.node_lists.len()).map_err(|_| AstError::TooManyNodes)?;
-        let len = u32::try_from(items.len()).map_err(|_| AstError::TooManyNodes)?;
+        let Ok(start) = u32::try_from(self.node_lists.len()) else {
+            return Err(AstError::TooManyNodes);
+        };
+        let Ok(len) = u32::try_from(items.len()) else {
+            return Err(AstError::TooManyNodes);
+        };
         if start.checked_add(len).ok_or(AstError::TooManyNodes)? > MAX_SIDE_WORDS {
             return Err(AstError::TooManyNodes);
         }
@@ -558,8 +645,12 @@ impl Ast {
         &mut self,
         words: &[u32],
     ) -> Result<ExtraIdx, AstError> using alloc: Alloc<'_> {
-        let start = u32::try_from(self.extra.len()).map_err(|_| AstError::TooManyNodes)?;
-        let len = u32::try_from(words.len()).map_err(|_| AstError::TooManyNodes)?;
+        let Ok(start) = u32::try_from(self.extra.len()) else {
+            return Err(AstError::TooManyNodes);
+        };
+        let Ok(len) = u32::try_from(words.len()) else {
+            return Err(AstError::TooManyNodes);
+        };
         if start.checked_add(len).ok_or(AstError::TooManyNodes)? > MAX_SIDE_WORDS {
             return Err(AstError::TooManyNodes);
         }
@@ -589,7 +680,8 @@ impl Ast {
         span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
         let flags = u16::from(unsigned) | (u16::from(wide) << 1);
-        self.push_node(NodeKind::ExprIntLit, flags, value as u32, (value >> 32) as u32, span)
+        let (lo, hi) = split(value);
+        self.push_node(NodeKind::ExprIntLit, flags, lo, hi, span)
     }
 
     /// Decodes a 64-bit integer literal node back into `(bits, unsigned)`.
@@ -599,7 +691,7 @@ impl Ast {
         if row.kind != NodeKind::ExprIntLit {
             return None;
         }
-        let bits = (row.lhs as u64) | ((row.rhs as u64) << 32);
+        let bits = join(row.lhs, row.rhs);
         Some((bits, (row.flags & 1) != 0))
     }
 
@@ -619,7 +711,7 @@ impl Ast {
         operand: NodeId,
         span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
-        self.push_node(NodeKind::ExprUnary, op as u16, operand.0, NONE, span)
+        self.push_node(NodeKind::ExprUnary, op.code(), operand.0, NONE, span)
     }
 
     /// Pushes a binary expression node.
@@ -630,7 +722,7 @@ impl Ast {
         rhs: NodeId,
         span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
-        self.push_node(NodeKind::ExprBinary, op as u16, lhs.0, rhs.0, span)
+        self.push_node(NodeKind::ExprBinary, op.code(), lhs.0, rhs.0, span)
     }
 
     /// Pushes a ternary `cond ? then_e : else_e` expression (`lhs = cond`, `rhs = extra[then, else]`).
@@ -653,7 +745,7 @@ impl Ast {
         bit_width: u32,
         span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
-        let flags = (ty as u16) | ((quals as u16) << 8);
+        let flags = ty.code() | (u16::from(quals) << 8);
         self.push_node(NodeKind::TyBuiltin, flags, bit_width, NONE, span)
     }
 
@@ -664,7 +756,7 @@ impl Ast {
         quals: u8,
         span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
-        self.push_node(NodeKind::TyPointer, quals as u16, pointee.0, NONE, span)
+        self.push_node(NodeKind::TyPointer, u16::from(quals), pointee.0, NONE, span)
     }
 
     /// Pushes a struct/union record declaration (`lhs = name Sym`, `rhs = NodeRange` via `extra[start, len]`).
@@ -1007,7 +1099,7 @@ impl Ast {
 
     /// Reads an exact extra payload beginning at `idx`.
     pub fn extra_words<const N: usize>(&self, idx: ExtraIdx) -> Option<[u32; N]> {
-        let start = idx.0 as usize;
+        let start = at(idx.0);
         self.extra().get(start..start.checked_add(N)?)?.try_into().ok()
     }
 
@@ -1134,6 +1226,7 @@ impl Ast {
 
     fn children(&self, row: NodeRow) -> Option<Children<'_>> {
         let mut children = Children { before: [NodeId::NONE; 3], list: &[], after: NodeId::NONE };
+        let [first, second, third] = &mut children.before;
         let lhs = NodeId(row.lhs);
         let rhs = NodeId(row.rhs);
         let extra = ExtraIdx(row.rhs);
@@ -1148,10 +1241,10 @@ impl Ast {
             | NodeKind::TyAttributed
             | NodeKind::StmtExpr
             | NodeKind::StmtReturn => {
-                children.before[0] = lhs;
+                *first = lhs;
             }
             NodeKind::TyRecord | NodeKind::TypedefDecl | NodeKind::ParamDecl => {
-                children.before[0] = rhs;
+                *first = rhs;
             }
             NodeKind::ExprBinary
             | NodeKind::ExprIndex
@@ -1159,42 +1252,42 @@ impl Ast {
             | NodeKind::TyArray
             | NodeKind::StmtWhile
             | NodeKind::StmtDoWhile => {
-                children.before[0] = lhs;
-                children.before[1] = rhs;
+                *first = lhs;
+                *second = rhs;
             }
             NodeKind::ExprTernary | NodeKind::StmtIf => {
-                children.before[0] = lhs;
+                *first = lhs;
                 let [then_node, else_node] = self.extra_words(extra)?;
-                children.before[1] = NodeId(then_node);
-                children.before[2] = NodeId(else_node);
+                *second = NodeId(then_node);
+                *third = NodeId(else_node);
             }
             NodeKind::StmtFor => {
-                children.before[0] = lhs;
+                *first = lhs;
                 let [cond, step, body] = self.extra_words(extra)?;
-                children.before[1] = NodeId(cond);
-                children.before[2] = NodeId(step);
+                *second = NodeId(cond);
+                *third = NodeId(step);
                 children.after = NodeId(body);
             }
             NodeKind::FnDecl => {
                 let [ret_ty, start, len, body] = self.extra_words(extra)?;
-                children.before[0] = NodeId(ret_ty);
+                *first = NodeId(ret_ty);
                 children.list = self.checked_list(NodeRange { start, len })?;
                 children.after = NodeId(body);
             }
             NodeKind::TyFunction | NodeKind::ExprCall | NodeKind::RecordDecl => {
                 if row.kind != NodeKind::RecordDecl {
-                    children.before[0] = lhs;
+                    *first = lhs;
                 }
                 let [start, len] = self.extra_words(extra)?;
                 children.list = self.checked_list(NodeRange { start, len })?;
             }
             NodeKind::FieldDecl if row.flags == 0 => {
-                children.before[0] = rhs;
+                *first = rhs;
             }
             NodeKind::FieldDecl | NodeKind::VarDecl => {
                 let [ty, expression] = self.extra_words(extra)?;
-                children.before[0] = NodeId(ty);
-                children.before[1] = NodeId(expression);
+                *first = NodeId(ty);
+                *second = NodeId(expression);
             }
             NodeKind::StmtCompound | NodeKind::ExprInitList | NodeKind::TranslationUnit => {
                 children.list = self.checked_list(NodeRange { start: row.lhs, len: row.rhs })?;
@@ -1230,10 +1323,10 @@ impl Ast {
         );
         stack.try_push((root, 0u16))?;
         let mut visited: usize = 0;
-        let mut remaining = MAX_WALK_WORK;
+        let mut remaining = at(MAX_WALK_WORK);
 
         while let Some((id, depth)) = stack.pop() {
-            if (depth as usize) > MOST_DEPTH {
+            if usize::from(depth) > MOST_DEPTH {
                 return Err(AstError::DepthExceeded { max_depth: MOST_DEPTH });
             }
             let Some(row) = self.get(id) else {
@@ -1244,7 +1337,7 @@ impl Ast {
             // or pushing it. Fixed operands cost constant work per visit.
             remaining = remaining.checked_sub(1 + children.list.len()).ok_or(AstError::TooManyNodes)?;
             visited += 1;
-            visit(row, depth as usize);
+            visit(row, usize::from(depth));
 
             let next_depth = depth.saturating_add(1);
             // Reverse the push order so preorder visits children left to right.

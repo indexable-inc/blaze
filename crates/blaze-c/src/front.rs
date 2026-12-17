@@ -25,6 +25,9 @@ use crate::model::{AbiRow, DeclsBuilder, ModelError};
 use crate::place::{Dir, Place, PlaceError, RelPath, Root};
 use crate::{at, narrow};
 
+#[cfg(feature = "aro")]
+pub mod aro;
+
 /// A file the front end was answered with, numbered from 0 in the order answered.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct FileNo(pub u32);

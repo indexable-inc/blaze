@@ -1,12 +1,12 @@
 //! Automatic per-function effort from Pareto membership and LIR control flow.
 //! Profile decoding and ranking stay outside the bootstrap emitter. The CFG
-//! walk and tier mapping use only LIR, core and blaze_own. Pipeline construction
-//! stays with the emitter in the separate OptTier::optimizer implementation.
+//! walk lives in blaze-cfg-layout. Tier mapping stays with OptTier::optimizer.
 
 use core::alloc::Allocator;
 
+pub use blaze_cfg_layout::layout::view_has_loops;
+pub(super) use blaze_cfg_layout::layout::{for_each_succ, has_backward_edge};
 use blaze_lir::View;
-use blaze_own::Vec;
 
 /// Explicit compilation effort profile for AArch64 / x86-64 `Optimizer` / `misel` emission
 /// (Rule 3: never a silent fallback; callers and PGO select the tier explicitly).
@@ -176,67 +176,6 @@ pub const fn automatic_emit_profile(is_pareto_hot: bool, has_loops: bool) -> Emi
 
 pub const fn automatic_opt_tier(is_pareto_hot: bool, has_loops: bool, fast_dev: bool) -> OptTier {
     classify_pareto_tier_for_mode(is_pareto_hot, has_loops, fast_dev).opt_tier()
-}
-
-/// Verified LIR block IDs index the view's block table in both directions.
-#[inline]
-pub(super) fn for_each_succ(view: &View<'_>, block: usize, mut f: impl FnMut(usize)) {
-    let Ok(src) = u32::try_from(block) else { return };
-    blaze_lir::cfg::for_each_succ(view, src, |dst| {
-        // The CFG walker only visits successors below view.blocks().
-        f(dst as usize);
-    });
-}
-
-/// Forward-only layouts are acyclic by construction. Reordered blocks can have
-/// backward edges even when the CFG is acyclic.
-pub(super) fn has_backward_edge(view: View<'_>) -> bool {
-    for b in 0..view.blocks() {
-        let Ok(b_u32) = u32::try_from(b) else {
-            return true;
-        };
-        let mut has_backedge = false;
-        blaze_lir::cfg::for_each_succ(&view, b_u32, |s| {
-            if s <= b_u32 {
-                has_backedge = true;
-            }
-        });
-        if has_backedge {
-            return true;
-        }
-    }
-    false
-}
-
-/// Detect any cycle in verified LIR, including irreducible cycles. Avoid a full
-/// function summary: its escape fixed point may rescan a reversed chain of
-/// block arguments once per block. Kahn's algorithm visits each edge twice.
-pub fn view_has_loops<A: Allocator>(view: View<'_>, alloc: &A) -> bool {
-    if !has_backward_edge(view) {
-        return false;
-    }
-    let blocks = view.blocks();
-    let mut incoming = Vec::from_elem_in(0usize, blocks, alloc);
-    for block in 0..blocks {
-        for_each_succ(&view, block, |to| incoming[to] += 1);
-    }
-    let mut ready = Vec::with_capacity_in(blocks, alloc);
-    for (block, &count) in incoming.iter().enumerate() {
-        if count == 0 {
-            ready.push(block);
-        }
-    }
-    let mut remaining = blocks;
-    while let Some(block) = ready.pop() {
-        remaining -= 1;
-        for_each_succ(&view, block, |to| {
-            incoming[to] -= 1;
-            if incoming[to] == 0 {
-                ready.push(to);
-            }
-        });
-    }
-    remaining != 0
 }
 
 pub fn select_emit_profile_for_view<A: Allocator>(

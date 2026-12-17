@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-cfg-layout",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "LIR successor traversal, cycle detection and profile-guided block ordering are independent of instruction selection and machine code."
+  },
+  "conclusions": [
+    "H340 moved block layout and its tests, the shared CFG walk and scalar helpers. Tier selection and optimizer construction stay in blaze-emit.",
+    "Production dependencies include only blaze-bpg2, blaze-lir and blaze-own. Static review only."
+  ]
+}

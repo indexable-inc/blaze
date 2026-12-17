@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-ra",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "The allocators share AArch64 machine SSA, verification, register effects, frame addressing and immediate costs. Machine code emission stays in blaze-emit."
+  },
+  "conclusions": [
+    "H340 moved the full, chordal and fast allocators with their pure tests. The test-support feature shares fixtures with the emitter's native and allocation harnesses.",
+    "Production dependencies include only blaze-cfg-layout, blaze-enc-a64, blaze-own and blaze-tier. Static review only."
+  ]
+}

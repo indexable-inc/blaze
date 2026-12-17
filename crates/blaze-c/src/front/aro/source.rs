@@ -10,19 +10,20 @@
 
 use core::fmt;
 
-use blaze_c::{HeaderId, NONE, Origin, RelPath, Root};
 use blaze_ids::ContentId;
 use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Refused};
 
-/// Maximum file length accepted into [`SourceMap`] (strictly below [`blaze_c::NONE`]).
+use crate::{HeaderId, NONE, Origin, RelPath, Root};
+
+/// Maximum file length accepted into [`SourceMap`] (strictly below [`crate::NONE`]).
 pub const MAX_SOURCE_BYTES: u32 = NONE - 1;
 
 /// An item-relative byte span inside a header ([`HeaderId`]).
 ///
-/// Mirrors [`blaze_c::Origin`]: stores no line or column numbers, only the header id and raw
+/// Mirrors [`crate::Origin`]: stores no line or column numbers, only the header id and raw
 /// byte range `[at, at + len)`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[derive(PartialOrd, Ord)]
 pub struct Span {
     pub header: HeaderId,
     pub at: u32,
@@ -51,7 +52,7 @@ impl Span {
         self.at.saturating_add(self.len)
     }
 
-    /// Converts to [`blaze_c::Origin`].
+    /// Converts to [`crate::Origin`].
     #[inline]
     pub const fn to_origin(self) -> Origin {
         Origin { header: self.header, at: self.at, len: self.len }
@@ -120,7 +121,6 @@ impl fmt::Display for SourceError {
 ///
 /// For any logical offset `pos >= logical_pos` (and before the next entry), the raw offset in
 /// the original file is `pos + cumulative_removed`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SpliceEntry {
     pub logical_pos: u32,
     pub cumulative_removed: u32,
@@ -300,7 +300,7 @@ impl SourceMap {
         if id.0 == NONE {
             return None;
         }
-        self.files.get(id.0 as usize)
+        self.files.get(crate::at(id.0))
     }
 
     /// Adds a real source file loaded from `(root, path)` and performs Phase 1–2 splicing.
@@ -340,7 +340,7 @@ impl SourceMap {
         let header = HeaderId(id_raw);
 
         // Match the import read list, before BOM removal and line splicing.
-        let content_digest = blaze_c::model::content_digest(raw);
+        let content_digest = crate::model::content_digest(raw);
 
         let path = LinearGuard::new(
             CompactString::try_from_str(path_str)?,
@@ -436,7 +436,12 @@ fn splice_phase_1_2(
     splices: &mut CompactVec<SpliceEntry>,
     raw_line_starts: &mut CompactVec<u32>,
 ) -> Result<(), SourceError> using alloc: Alloc<'_> {
-    let offset = |n: usize| u32::try_from(n).map_err(|_| SourceError::FileTooLarge { len: n });
+    let offset = |n: usize| {
+        let Ok(value) = u32::try_from(n) else {
+            return Err(SourceError::FileTooLarge { len: n });
+        };
+        Ok(value)
+    };
     let mut i: usize = 0;
     let mut removed: u32 = 0;
 

@@ -1,8 +1,10 @@
-//! Pure-Rust Aro-style C11/C23/GNU (with C++ token support) frontend core (`blaze-c-front`):
+//! Aro-style C11/C23/GNU preprocessing and parsing with C++ token support.
+//! [`AroFrontEnd`] produces a syntax tree. Lowering it to declarations for
+//! [`crate::CFrontEnd::finish`] is a separate step.
 //!
 //! - [`source`]: Phase 1–2 line-splicing + newline normalization and item-relative byte [`Span`]s.
 //! - [`lex`]: Zero-copy C11/C23/GNU lexer with cleanly gated `Lang::Cxx` punctuators & keywords.
-//! - [`pp`]: Sans-IO C preprocessor state machine yielding [`blaze_c::FrontEffect::Read`] on
+//! - [`pp`]: Sans-IO C preprocessor state machine yielding [`crate::FrontEffect::Read`] on
 //!   `#include` / `#include_next` / `__has_include`, with Prosser hide-set blue-paint recursion
 //!   prevention, `#` / `##` pasting & rescanning, variadic `__VA_ARGS__` / `__VA_OPT__`,
 //!   64-bit signed/unsigned `#if` evaluation, `#pragma pack` stack, and deterministic target
@@ -14,18 +16,11 @@
 //! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, **zero stored allocators**
 //! (compact buffers grow through the allocator capability and release via [`DropWith`]).
 
-#![no_std]
-#![feature(allocator_api, register_tool, custom_inner_attributes)]
-#![register_tool(blaze)]
 #![blaze::sans_io]
-#![deny(blaze::sans_io_core)]
-#![deny(blaze::std_use)]
-#![deny(blaze::implicit_allocator)]
-#![deny(blaze::process_static)]
-#![forbid(unsafe_code)]
 
-use blaze_c::{CDialect, CTarget, FrontEffect, FrontState, PlaceError, RelPath, SearchList};
 use blaze_own::{Alloc, DropWith};
+
+use crate::{CDialect, CTarget, FrontEffect, FrontState, PlaceError, RelPath, SearchList};
 
 pub mod ast;
 pub mod lex;

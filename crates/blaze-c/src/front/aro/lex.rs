@@ -7,7 +7,7 @@
 
 #![blaze::sans_io]
 
-use blaze_c::{CDialect, IntKind};
+use crate::{CDialect, IntKind, at};
 
 /// Source language mode: C (default) or C++ (enables `::`, `->*`, `.*`, `<=>`, and C++ keywords).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -17,7 +17,7 @@ pub enum Lang {
 }
 
 /// Bitflags attached to every lexed or preprocessed token (`1 B`).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Default)]
 pub struct TokenFlags(pub u8);
 
 impl TokenFlags {
@@ -493,7 +493,6 @@ impl Keyword {
 }
 
 /// A compact `12 B` zero-copy token referencing a logical byte range inside the lexer's input.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct RawToken {
     pub start: u32,
     pub len: u32,
@@ -511,8 +510,8 @@ impl RawToken {
     /// Slices the token's text out of the lexer's input buffer.
     #[inline]
     pub fn bytes<'src>(self, src: &'src [u8]) -> &'src [u8] {
-        let s = self.start as usize;
-        let e = (self.start as usize).saturating_add(self.len as usize);
+        let s = at(self.start);
+        let e = s.saturating_add(at(self.len));
         src.get(s..e).unwrap_or(b"")
     }
 }
@@ -560,12 +559,12 @@ impl<'src> Lexer<'src> {
 
     #[inline]
     fn peek(&self) -> Option<u8> {
-        self.src.get(self.pos as usize).copied()
+        self.src.get(at(self.pos)).copied()
     }
 
     #[inline]
     fn peek_at(&self, delta: usize) -> Option<u8> {
-        self.src.get((self.pos as usize).checked_add(delta)?).copied()
+        self.src.get(at(self.pos).checked_add(delta)?).copied()
     }
 
     #[inline]
@@ -581,7 +580,7 @@ impl<'src> Lexer<'src> {
     fn skip_ws_and_comments(&mut self) -> Result<bool, RawToken> {
         // SourceMap enforces this bound, but callers can also lex a raw slice.
         // Use the reserved offset to report the error once, then return EOF.
-        if self.src.len() > super::source::MAX_SOURCE_BYTES as usize {
+        if self.src.len() > at(super::source::MAX_SOURCE_BYTES) {
             if self.pos == u32::MAX {
                 return Err(RawToken { start: self.pos, len: 0, kind: TokenKind::Eof, flags: TokenFlags::NONE });
             }
@@ -803,7 +802,7 @@ impl<'src> Lexer<'src> {
             if is_ident_continue(b) {
                 self.pos += 1;
             } else if b == b'\\' && matches!(self.peek_at(1), Some(b'u' | b'U')) {
-                let Some(consumed) = scan_ucn(self.src, self.pos as usize) else {
+                let Some(consumed) = scan_ucn(self.src, at(self.pos)) else {
                     if self.pos == start {
                         self.pos += 1;
                         return RawToken {
@@ -1148,8 +1147,7 @@ pub(super) struct IntegerLiteral {
 }
 
 pub(super) fn needs_wide_int(bits: u64, unsigned: bool) -> bool {
-    let max_narrow = if unsigned { u32::MAX as u64 } else { i32::MAX as u64 };
-    bits > max_narrow
+    if unsigned { u32::try_from(bits).is_err() } else { i32::try_from(bits).is_err() }
 }
 
 impl IntegerLiteral {
@@ -1160,7 +1158,7 @@ impl IntegerLiteral {
         }
         let wide_suffix = self.longs == 2 || (self.longs == 1 && long_is_64);
         let unsigned = self.unsigned || (!wide_suffix && self.radix != 10
-            && (i32::MAX as u64 + 1..=u32::MAX as u64).contains(&self.bits));
+            && needs_wide_int(self.bits, false) && !needs_wide_int(self.bits, true));
         Some((unsigned, wide_suffix || needs_wide_int(self.bits, unsigned)))
     }
 }
@@ -1218,18 +1216,16 @@ fn decode_integer(bytes: &[u8]) -> Option<IntegerLiteral> {
         }
         let at = i + usize::from(separator);
         let b = *bytes.get(at)?;
-        let digit = match b {
-            b'0'..=b'9' => (b - b'0') as u32,
-            b'a'..=b'f' if radix == 16 => (b - b'a' + 10) as u32,
-            b'A'..=b'F' if radix == 16 => (b - b'A' + 10) as u32,
-            _ if separator => return None,
-            _ => break,
+        let digit = match hex_digit(b) {
+            Some(digit) if digit < 10 || radix == 16 => digit,
+            Some(_) | None if separator => return None,
+            Some(_) | None => break,
         };
         if digit >= radix {
             return None;
         }
         saw_digit = true;
-        value = value.checked_mul(radix as u64)?.checked_add(digit as u64)?;
+        value = value.checked_mul(u64::from(radix))?.checked_add(u64::from(digit))?;
         i = at + 1;
     }
 
@@ -1275,7 +1271,7 @@ fn decode_integer(bytes: &[u8]) -> Option<IntegerLiteral> {
 
     // Only ordinary non-decimal constants can select an unsigned candidate
     // without U. A wider signed value cannot be represented by this decoder.
-    if !unsigned && value > i64::MAX as u64 {
+    if !unsigned && i64::try_from(value).is_err() {
         if radix == 10 || seen_wb {
             return None;
         }
@@ -1294,9 +1290,9 @@ pub(super) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: 
     let start_quote = bytes.iter().position(|&b| b == b'\'')?;
     let prefix = bytes.get(..start_quote)?;
     let escape_max = match prefix {
-        b"" | b"u8" => u8::MAX as u32,
-        b"L" if wchar == IntKind::UShort => u16::MAX as u32,
-        b"u" => u16::MAX as u32,
+        b"" | b"u8" => u32::from(u8::MAX),
+        b"L" if wchar == IntKind::UShort => u32::from(u16::MAX),
+        b"u" => u32::from(u16::MAX),
         b"U" | b"L" => u32::MAX,
         _ => return None,
     };
@@ -1320,20 +1316,17 @@ pub(super) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: 
             let esc = *body.get(i)?;
             i += 1;
             match esc {
-                b'\'' => b'\'' as u32,
-                b'"' => b'"' as u32,
-                b'?' => b'?' as u32,
-                b'\\' => b'\\' as u32,
+                b'\'' | b'"' | b'?' | b'\\' => u32::from(esc),
                 b'a' => 0x07,
                 b'b' => 0x08,
                 b'e' => 0x1B, // GNU escape
                 b'f' => 0x0C,
-                b'n' => b'\n' as u32,
-                b'r' => b'\r' as u32,
-                b't' => b'\t' as u32,
+                b'n' => u32::from(b'\n'),
+                b'r' => u32::from(b'\r'),
+                b't' => u32::from(b'\t'),
                 b'v' => 0x0B,
                 b'0'..=b'7' => {
-                    let mut val = (esc - b'0') as u32;
+                    let mut val = u32::from(esc - b'0');
                     let mut count = 1;
                     while count < 3 {
                         let Some(digit @ b'0'..=b'7') = body.get(i).copied() else { break };
@@ -1388,11 +1381,11 @@ pub(super) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: 
         } else if start_quote != 0 && !current.is_ascii() {
             let Ok(text) = core::str::from_utf8(body.get(i..)?) else { return None };
             let scalar = text.chars().next()?;
-            if start_quote == 2 || scalar as u32 > escape_max {
+            if start_quote == 2 || u32::from(scalar) > escape_max {
                 return None;
             }
             i += scalar.len_utf8();
-            scalar as u32
+            u32::from(scalar)
         } else {
             if matches!(current, b'\'' | b'\n' | b'\r') {
                 return None;
@@ -1417,14 +1410,14 @@ pub(super) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: 
 
 #[test]
 fn integer_signed_range_depends_on_radix_and_suffix() {
-    assert_eq!(parse_int_literal(b"9223372036854775807LL"), Some((i64::MAX as u64, false)));
+    assert_eq!(parse_int_literal(b"9223372036854775807LL"), Some((9_223_372_036_854_775_807, false)));
     assert_eq!(parse_int_literal(b"9223372036854775808"), None);
     assert_eq!(parse_int_literal(b"9223372036854775808L"), None);
     assert_eq!(parse_int_literal(b"18446744073709551615ULL"), Some((u64::MAX, true)));
     assert_eq!(parse_int_literal(b"0xffffffffffffffffLL"), Some((u64::MAX, true)));
     assert_eq!(parse_int_literal(b"0xffffffffffffffffwb"), None);
     assert_eq!(parse_int_literal(b"0xffffffffffffffffuwb"), Some((u64::MAX, true)));
-    assert_eq!(parse_int_literal(b"037777777777UL"), Some((u32::MAX as u64, true)));
+    assert_eq!(parse_int_literal(b"037777777777UL"), Some((u64::from(u32::MAX), true)));
     assert_eq!(parse_int_literal(b"0b101LLu"), Some((5, true)));
     assert_eq!(parse_int_literal(b"08"), None);
     assert_eq!(parse_int_literal(b"1lL"), None);
@@ -1451,7 +1444,7 @@ fn character_escape_width_and_plain_char_promotion() {
     assert_eq!(parse_char_literal(br"u'\x10000'"), None);
     assert_eq!(parse_char_literal(br"U'\x100000041'"), None);
     assert_eq!(parse_char_literal(br"'\xffABC'"), None);
-    assert_eq!(parse_char_literal(br"'\377ABC'"), Some(0xff414243u32 as i32 as i64));
+    assert_eq!(parse_char_literal(br"'\377ABC'"), Some(i64::from(i32::from_be_bytes([0xff, b'A', b'B', b'C']))));
     assert_eq!(parse_char_literal(br"u8'ab'"), None);
     assert_eq!(parse_char_literal(br"u8'\u00e9'"), None);
     assert_eq!(parse_char_literal(br"u'\U0001f600'"), None);
@@ -1473,9 +1466,9 @@ pub(super) const fn is_ident_continue(b: u8) -> bool {
 #[inline]
 fn hex_digit(b: u8) -> Option<u32> {
     match b {
-        b'0'..=b'9' => Some((b - b'0') as u32),
-        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
-        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        b'0'..=b'9' => Some(u32::from(b - b'0')),
+        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
+        b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
         _ => None,
     }
 }
@@ -1490,7 +1483,7 @@ fn scan_ucn(src: &[u8], pos: usize) -> Option<u32> {
         Some(b'U') => 10u32,
         Some(_) | None => return None,
     };
-    let end = pos.checked_add(width as usize)?;
+    let end = pos.checked_add(at(width))?;
     for &b in src.get(pos + 2..end)? {
         if !b.is_ascii_hexdigit() {
             return None;

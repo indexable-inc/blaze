@@ -5,6 +5,7 @@
 # Rows: <concept> TAB <crate dir> TAB <path::item or module>, sorted by concept, one per concept.
 aarch64 instruction encoding	crates/blaze-enc-a64	blaze_enc_a64
 aarch64 layout patching	crates/blaze-code	blaze_code::a64
+aarch64 machine SSA and register allocation	crates/blaze-ra	blaze_ra
 affine dependence and bounds proofs	crates/blaze-lir	blaze_lir::polyhedral
 arena collections (no stored allocator)	crates/blaze-own	blaze_own::cap::Vec
 arena hash map and set (no stored allocator)	crates/blaze-hash	blaze_hash::cap
@@ -17,6 +18,7 @@ calling conventions and argument placement	crates/blaze-abi	blaze_abi
 cbor	crates/blaze-cbor	blaze_cbor
 cli parsing, man pages, and completions	crates/blaze-std	bstd::cli
 codemod (syntax-aware rust rewrites)	crates/blaze-codemod	blaze_codemod
+control-flow analysis and basic-block layout	crates/blaze-cfg-layout	blaze_cfg_layout
 cpu LIR optimization and verified rewrites	crates/blaze-lir	blaze_lir::simplify
 deflate, gzip, crc32, adler32	crates/blaze-deflate	blaze_deflate
 diff and patch	crates/blaze-std	bstd::diff
