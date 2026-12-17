@@ -442,7 +442,7 @@ fn byte_mask(len: usize) -> u32 {
 }
 
 fn read_bits(bytes: &[u8], start: usize, width: u32) -> u128 {
-    if start.is_multiple_of(8) && width.is_multiple_of(8) {
+    if start % 8 == 0 && width % 8 == 0 {
         let mut raw = [0; 16];
         let len = width as usize / 8;
         raw[..len].copy_from_slice(&bytes[start / 8..start / 8 + len]);
@@ -455,7 +455,7 @@ fn read_bits(bytes: &[u8], start: usize, width: u32) -> u128 {
 }
 
 fn write_bits(bytes: &mut [u8], start: usize, width: u32, value: u128) {
-    if start.is_multiple_of(8) && width.is_multiple_of(8) {
+    if start % 8 == 0 && width % 8 == 0 {
         let len = width as usize / 8;
         bytes[start / 8..start / 8 + len].copy_from_slice(&value.to_le_bytes()[..len]);
         return;
@@ -474,7 +474,7 @@ fn lane(value: SimVal, index: usize, width: u32) -> Result<u128, EvalOutcome> {
         }
         let start = index * width as usize;
         let end = start + width as usize;
-        let mask = byte_mask(end.div_ceil(8)) & !byte_mask(start / 8);
+        let mask = byte_mask(crate::arith::ceil_div_usize(end, 8)) & !byte_mask(start / 8);
         if mask & !init_mask != 0 {
             return Err(ub(UbKind::Uninitialized));
         }
@@ -505,7 +505,8 @@ fn map_lanes(
     for i in 0..lanes {
         write_bits(&mut bytes, i * width as usize, width, f(i)?);
     }
-    Ok(SimVal::Vec { bytes, init_mask: byte_mask((lanes * width as usize).div_ceil(8)), ty })
+    let init_mask = byte_mask(crate::arith::ceil_div_usize(lanes * width as usize, 8));
+    Ok(SimVal::Vec { bytes, init_mask, ty })
 }
 
 // Shared by execution and preflight so unsupported instructions cannot drift.
@@ -938,7 +939,7 @@ fn initialized(value: SimVal, ptr_bits: u32) -> Result<SimVal, EvalOutcome> {
         SimVal::Uninit => Err(ub(UbKind::Uninitialized)),
         SimVal::Poison(kind) => Err(ub(kind)),
         SimVal::Vec { init_mask, ty, .. }
-            if byte_mask(ty.bits(ptr_bits).div_ceil(8) as usize) & !init_mask != 0 =>
+            if byte_mask(crate::arith::ceil_div_u32(ty.bits(ptr_bits), 8) as usize) & !init_mask != 0 =>
         {
             Err(ub(UbKind::Uninitialized))
         }
@@ -960,7 +961,7 @@ fn freeze(value: SimVal, ty: Ty, ptr_bits: u32) -> Result<SimVal, EvalOutcome> {
             }
             Ok(SimVal::Vec {
                 bytes,
-                init_mask: byte_mask(ty.bits(ptr_bits).div_ceil(8) as usize),
+                init_mask: byte_mask(crate::arith::ceil_div_u32(ty.bits(ptr_bits), 8) as usize),
                 ty,
             })
         }
@@ -1138,7 +1139,7 @@ impl<'m, C: CalleeProvider> Interpreter<'m, C> {
                 SimVal::Vec { ty: actual, mut bytes, init_mask } if actual == ty => {
                     vector_shape(ty, ptr_bits)?;
                     let bits = ty.bits(ptr_bits);
-                    let len = bits.div_ceil(8) as usize;
+                    let len = crate::arith::ceil_div_u32(bits, 8) as usize;
                     bytes[len..].fill(0);
                     if bits % 8 != 0 {
                         bytes[len - 1] &= width_mask(bits % 8) as u8;
@@ -1208,7 +1209,7 @@ impl<'m, C: CalleeProvider> Interpreter<'m, C> {
                         for (dst, word) in bytes.chunks_exact_mut(4).zip(o.constant()) {
                             dst.copy_from_slice(&word.to_le_bytes());
                         }
-                        SimVal::Vec { bytes, init_mask: byte_mask(ty.bits(ptr_bits).div_ceil(8) as usize), ty }
+                        SimVal::Vec { bytes, init_mask: byte_mask(crate::arith::ceil_div_u32(ty.bits(ptr_bits), 8) as usize), ty }
                     }
                     Op::Null => SimVal::Ptr { alloc: u32::MAX, offset: 0 },
                     Op::Uninit => SimVal::Uninit,
@@ -1266,7 +1267,7 @@ impl<'m, C: CalleeProvider> Interpreter<'m, C> {
                         }
                         let (id, off) = pointer(vals[o.value().index()])?;
                         let off = self.mem.ptr_offset(id, off, i128::from(o.offset()), ptr_bits, flags)?;
-                        let range = self.mem.range(id, off, bits.div_ceil(8) as usize, attrs.align, value.is_some())?;
+                        let range = self.mem.range(id, off, crate::arith::ceil_div_u32(bits, 8) as usize, attrs.align, value.is_some())?;
                         if let Some(v) = value {
                             self.mem.store(id, &range, vals[v.index()], bits)?;
                             if flags.contains(Flags::VOLATILE) {
@@ -1438,7 +1439,7 @@ impl<'m, C: CalleeProvider> Interpreter<'m, C> {
                             SimVal::Vec { bytes, .. } => SimVal::Scalar(read_bits(&bytes, 0, width)),
                             SimVal::Scalar(bits) if ty.is_vector() => {
                                 let mut bytes = [0; 32];
-                                let len = from.bits(ptr_bits).div_ceil(8) as usize;
+                                let len = crate::arith::ceil_div_u32(from.bits(ptr_bits), 8) as usize;
                                 bytes[..len].copy_from_slice(&bits.to_le_bytes()[..len]);
                                 SimVal::Vec { bytes, init_mask: byte_mask(len), ty }
                             }

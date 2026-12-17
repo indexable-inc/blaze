@@ -60,7 +60,7 @@ impl Region {
             || self.start > self.end
             || self.end > self.tag_offset
             || self.tag_offset % bytes != 0
-            || self.tag_offset.checked_add(bytes).is_none_or(|end| end > self.size)
+            || self.tag_offset.checked_add(bytes).map_or(true, |end| end > self.size)
         {
             return Err(CoroutineError::RegionTag { points });
         }
@@ -133,7 +133,7 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
     // Forward may-reach over unescaped slots from every suspend's resume and cancel block:
     // bit `s` in `live_in[b]` means pre-suspend bytes of unescaped slot `s` may still be
     // unoverwritten at entry to block `b`.
-    let words = slots.div_ceil(64);
+    let words = crate::arith::ceil_div_usize(slots, 64);
     let ptr_bits = view.head.ptr_bits;
     let bit_get = |bits: &[u64], s: usize| bits.get(s / 64).is_some_and(|&w| w & (1u64 << (s % 64)) != 0);
     let bit_set = |bits: &mut [u64], s: usize| {
@@ -188,7 +188,7 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
     let iconst_u32 = |v: crate::Value| -> Option<u32> {
         let ix = v.index();
         (view.op(ix) == Op::Iconst)
-            .then(|| view.data.get(ix).copied().map(u32::cast_signed).and_then(|n| u32::try_from(n).ok()))
+            .then(|| view.data.get(ix).copied().filter(|&n| n <= i32::MAX as u32))
             .flatten()
     };
     let mark_read = |out: &mut [bool], cur: &[u64], s: usize| {
@@ -216,7 +216,7 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
                     let mut o = view.operands(at);
                     let val = o.value();
                     let ptr = o.value();
-                    let off = o.imm().cast_signed();
+                    let off = o.imm() as i32;
                     if let (Some(s), Some(&raw_ty)) = (slot_of(ptr), view.tys.get(val.index())) {
                         let bits = Ty(raw_ty).bits(ptr_bits);
                         if off == 0 && bits >= 8 && slot_size(s).is_some_and(|size| bits / 8 >= size) {
@@ -330,7 +330,7 @@ pub(super) fn kept_by_name<A: Allocator + Copy>(
             n_kept += 1;
         }
     }
-    let rw = n_kept.div_ceil(64);
+    let rw = crate::arith::ceil_div_usize(n_kept, 64);
     // Two named slots sharing bytes are allowed only when their LIR storage lifetimes never
     // overlap (`conflicts` bit clear); conflicting slots sharing bytes are refused by name.
     let mut by_offset: Vec<(u32, u32), A> = Vec::with_capacity_in(names.len(), *alloc);

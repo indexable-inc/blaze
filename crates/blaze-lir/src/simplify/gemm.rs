@@ -283,7 +283,7 @@ fn push_tern<A: Allocator>(
 fn push_load<A: Allocator>(func: &mut Func<A>, ty: Ty, ptr: u32, off: i32) -> u32 {
     let pos = to_u32(func.extra.len());
     func.extra.push(ptr);
-    func.extra.push(off.cast_unsigned());
+    func.extra.push(off as u32);
     push_inst(func, Op::Load, Flags::NONE, ty, pos, 0)
 }
 
@@ -291,7 +291,7 @@ fn push_store<A: Allocator>(func: &mut Func<A>, val: u32, ptr: u32, off: i32) ->
     let pos = to_u32(func.extra.len());
     func.extra.push(val);
     func.extra.push(ptr);
-    func.extra.push(off.cast_unsigned());
+    func.extra.push(off as u32);
     push_inst(func, Op::Store, Flags::NONE, Ty::NONE, pos, 0)
 }
 
@@ -953,7 +953,7 @@ impl AffineInt {
         let inv = if c == 0 {
             StrideTerm::Zero
         } else if c > 0 {
-            StrideTerm::Const(c.cast_unsigned())
+            StrideTerm::Const(c as u64)
         } else {
             StrideTerm::Unknown
         };
@@ -1080,7 +1080,7 @@ impl AffineInt {
             if const_off == 0 {
                 StrideTerm::Zero
             } else if const_off > 0 {
-                StrideTerm::Const(const_off.cast_unsigned())
+                StrideTerm::Const(const_off as u64)
             } else {
                 StrideTerm::Unknown
             }
@@ -2215,7 +2215,7 @@ fn detect_gemm_nest<A: Allocator + Copy>(
     let st_pos = to_idx(at(view.data, st_i));
     let store_val = at(view.extra, st_pos);
     let store_ptr = at(view.extra, st_pos + 1);
-    let store_off = at(view.extra, st_pos + 2).cast_signed();
+    let store_off = at(view.extra, st_pos + 2) as i32;
     let acc_ty = Ty(at(view.tys, to_idx(store_val)));
     let acc_bytes: u64 = if acc_ty == Ty::F32 || acc_ty == Ty::I32 {
         4
@@ -2338,7 +2338,7 @@ fn detect_gemm_nest<A: Allocator + Copy>(
         let lc_aff = eval_affine_ptr(
             view,
             at(view.extra, lcp),
-            at(view.extra, lcp + 1).cast_signed(),
+            at(view.extra, lcp + 1) as i32,
             &nest,
         )?;
         if lc_aff != c_aff {
@@ -2350,7 +2350,7 @@ fn detect_gemm_nest<A: Allocator + Copy>(
     let eval_load_aff = |ld: u32| -> Option<AffinePtr> {
         let li = to_idx(ld);
         let lp = to_idx(at(view.data, li));
-        eval_affine_ptr(view, at(view.extra, lp), at(view.extra, lp + 1).cast_signed(), &nest)
+        eval_affine_ptr(view, at(view.extra, lp), at(view.extra, lp + 1) as i32, &nest)
     };
     let lhs_aff = eval_load_aff(lhs_load)?;
     let rhs_aff = eval_load_aff(rhs_load)?;
@@ -2425,7 +2425,7 @@ fn detect_gemm_nest<A: Allocator + Copy>(
         let zsp = to_idx(at(view.data, zsi));
         let z_val = at(view.extra, zsp);
         let z_ptr = at(view.extra, zsp + 1);
-        let z_off = at(view.extra, zsp + 2).cast_signed();
+        let z_off = at(view.extra, zsp + 2) as i32;
         if !is_zero_elem_const(view, to_idx(z_val), acc_ty) {
             return None;
         }
@@ -2533,7 +2533,7 @@ fn emit_ptr_with_const_off<A: Allocator>(func: &mut Func<A>, base_remapped: u32,
     if const_off == 0 {
         base_remapped
     } else {
-        let off_v = push_iconst(func, Ty::I64, const_off.cast_unsigned());
+        let off_v = push_iconst(func, Ty::I64, const_off as u64);
         push_bin(func, Op::PtrAdd, Flags::NONE, Ty::PTR, base_remapped, off_v)
     }
 }
@@ -3420,7 +3420,7 @@ fn detect_epilogue_loop<A: Allocator + Copy>(
     let st_pos = to_idx(at(view.data, st_i));
     let store_val = at(view.extra, st_pos);
     let store_ptr = at(view.extra, st_pos + 1);
-    let store_off = at(view.extra, st_pos + 2).cast_signed();
+    let store_off = at(view.extra, st_pos + 2) as i32;
     if Ty(at(view.tys, to_idx(store_val))) != Ty::F32 {
         return None;
     }
@@ -3488,7 +3488,7 @@ fn detect_epilogue_loop<A: Allocator + Copy>(
         eval_affine_ptr(
             view,
             at(view.extra, lp_pos),
-            at(view.extra, lp_pos + 1).cast_signed(),
+            at(view.extra, lp_pos + 1) as i32,
             &ep_nest,
         )
     };

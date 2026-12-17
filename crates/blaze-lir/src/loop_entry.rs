@@ -168,7 +168,7 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
         return Err(LoopEntryError::Variadic);
     }
     let values = view.len();
-    if values.checked_add(view.slots.len()).is_none_or(|it| it >= NONE as usize) {
+    if values.checked_add(view.slots.len()).map_or(true, |it| it >= NONE as usize) {
         return Err(LoopEntryError::TooLarge);
     }
     let mut def_block = block_of(&view, &alloc);
@@ -592,7 +592,7 @@ impl<A: Allocator + Copy> Emit<'_, A> {
     fn demote_slot(&mut self, ty: Ty, ptr_bits: u32) -> Result<u32, LoopEntryError> {
         let bytes = match ty == Ty::I1 {
             true => 1,
-            false => ty.bits(ptr_bits).div_ceil(8),
+            false => crate::arith::ceil_div_u32(ty.bits(ptr_bits), 8),
         };
         let row = u32::try_from(self.func.slots.len()).map_err(|_| LoopEntryError::TooLarge)?;
         self.func.slots.push(SlotRec { size: bytes, align: bytes.trailing_zeros() as u8, kind: SlotKind::Temp as u8, pad: [0; 2] });

@@ -60,7 +60,7 @@ pub fn color_stack<'a>(
         return Ok(None);
     }
 
-    let words = selected.div_ceil(WIDTH);
+    let words = crate::arith::ceil_div_usize(selected, WIDTH);
     let bit = |id: usize| 1u64 << (id % WIDTH);
     let mut conflicts = guard_vec(with alloc = alloc { Vec::from_elem(0u64, selected * words) }, alloc);
     let mut rejected = [0u64; MAX_WORDS];

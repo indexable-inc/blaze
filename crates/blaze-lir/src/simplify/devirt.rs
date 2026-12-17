@@ -169,7 +169,7 @@ impl VtableMethodOffset {
         if byte_offset >> (i32::BITS - 1) != 0 {
             return None;
         }
-        Self::from_ptr_bits(ptr_bits, super::trunc_u32(byte_offset).cast_signed())
+        Self::from_ptr_bits(ptr_bits, super::trunc_u32(byte_offset) as i32)
     }
 
     pub const fn new_64(byte_offset: i32) -> Option<Self> {
@@ -180,10 +180,10 @@ impl VtableMethodOffset {
     pub const fn from_slot_index(ptr_bits: u8, method_index: u32) -> Option<Self> {
         let Some(word) = Self::word_bytes(ptr_bits) else { return None };
         let max_index = i32::MAX / word - Self::HEADER_WORDS;
-        if method_index > max_index.cast_unsigned() {
+        if method_index > max_index as u32 {
             return None;
         }
-        Some(Self((Self::HEADER_WORDS + method_index.cast_signed()) * word))
+        Some(Self((Self::HEADER_WORDS + method_index as i32) * word))
     }
 
     pub const fn byte_offset(self) -> i32 {
@@ -194,7 +194,7 @@ impl VtableMethodOffset {
     pub const fn method_index(self, ptr_bits: u8) -> Option<u32> {
         let Some(word) = Self::word_bytes(ptr_bits) else { return None };
         let Some(offset) = Self::from_ptr_bits(ptr_bits, self.0) else { return None };
-        Some((offset.0 / word - Self::HEADER_WORDS).cast_unsigned())
+        Some((offset.0 / word - Self::HEADER_WORDS) as u32)
     }
 }
 
@@ -264,7 +264,7 @@ pub fn find_vtable_load_base(
     }
     let load = view.extra.get(to_idx(*view.data.get(fp_idx)?)..)?;
     let base_val = unwrap_freeze(view, *load.first()?);
-    let byte_off = load.get(1)?.cast_signed();
+    let byte_off = *load.get(1)? as i32;
     let Ok(ptr_bits) = u8::try_from(view.head.ptr_bits) else { return None };
     let slot = VtableSlotOffset::from_ptr_bits(ptr_bits, byte_off)?;
     let base_idx = to_idx(base_val);
@@ -712,12 +712,12 @@ mod tests {
             for offset in [i32::MIN, -word, 1, word, 2 * word, first - 1, first + 1, i32::MAX] {
                 assert_eq!(Method::from_ptr_bits(bits, offset), None);
                 assert_eq!(Slot::from_ptr_bits(bits, offset), None);
-                assert_eq!(Slot::from_u64_ptr_bits(bits, u64::from(offset.cast_unsigned())), None);
+                assert_eq!(Slot::from_u64_ptr_bits(bits, u64::from(offset as u32)), None);
             }
-            let last = (i32::MAX / word - 3).cast_unsigned();
+            let last = (i32::MAX / word - 3) as u32;
             for index in [0, 1, 17, last] {
-                let offset = first + word * index.cast_signed();
-                let wide = u64::from(offset.cast_unsigned());
+                let offset = first + word * index as i32;
+                let wide = u64::from(offset as u32);
                 let method = Method::from_slot_index(bits, index).unwrap();
                 assert_eq!(method.byte_offset(), offset);
                 assert_eq!(method.method_index(bits), Some(index));

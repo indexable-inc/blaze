@@ -405,7 +405,7 @@ fn color_saved_values<A: Allocator + Copy>(
     }
 
     // Build exact spill-slot interference bit matrix over saved values.
-    let rw = n.div_ceil(64);
+    let rw = crate::arith::ceil_div_usize(n, 64);
     let mut conflicts = filled(n * rw, 0u64, &alloc);
 
     // 1. Saved values defined in the same block always interfere (both are live-out when spilled).

@@ -315,7 +315,7 @@ fn match_indexed_access(
     }
     let ptr_at = at + usize::from(store);
     let ptr = at_u32(view.extra, ptr_at);
-    let offset = i64::from(at_u32(view.extra, ptr_at + 1).cast_signed());
+    let offset = i64::from(at_u32(view.extra, ptr_at + 1) as i32);
     // The displacement proof uses the generic 64-bit address space. A
     // workgroup pointer, for example, need not use that address width.
     if view.op(to_idx(ptr)) != Op::PtrAdd || Ty(at_u16(view.tys, to_idx(ptr))) != Ty::PTR {
@@ -1859,9 +1859,9 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
                 let tile_latch_blk = nest_base + 7;
 
                 let clamped_tile = match (plan.iv_ty == Ty::I32, plan.is_signed) {
-                    (true, true) => tile_size.min(u64::from(i32::MAX.cast_unsigned())),
+                    (true, true) => tile_size.min(u64::from(i32::MAX as u32)),
                     (true, false) => tile_size.min(u64::from(u32::MAX)),
-                    (false, true) => tile_size.min(i64::MAX.cast_unsigned()),
+                    (false, true) => tile_size.min(i64::MAX as u64),
                     (false, false) => tile_size,
                 };
 

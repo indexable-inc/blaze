@@ -213,7 +213,7 @@ fn push_select_emit<A: Allocator>(
 fn push_load<A: Allocator>(func: &mut Func<A>, ty: Ty, ptr: u32, off: i32, attr: u32) -> u32 {
     let at = to_u32(func.extra.len());
     func.extra.push(ptr);
-    func.extra.push(off.cast_unsigned());
+    func.extra.push(off as u32);
     push_inst(func, Op::Load, Flags::NONE, ty, at, attr)
 }
 
@@ -227,7 +227,7 @@ fn push_load_emit<A: Allocator>(
 ) -> u32 {
     let at = to_u32(func.extra.len());
     push_emit_val(func, ptr, fixups);
-    func.extra.push(off.cast_unsigned());
+    func.extra.push(off as u32);
     push_inst(func, Op::Load, Flags::NONE, ty, at, attr)
 }
 
@@ -2290,11 +2290,11 @@ fn emit_lockstep_inner_waves<A: Allocator + Copy>(
             if let Some(pf_id) = prefetch_id {
                 for (li, &ld_inst) in wave_loads.iter().enumerate() {
                     let lat = to_idx(at_u32(view.data, ld_inst));
-                    let load_off = at_u32(view.extra, lat + 1).cast_signed();
+                    let load_off = at_u32(view.extra, lat + 1) as i32;
                     if let Some(safe_ptrs) = safe_ptrs_per_load.get(li) {
                         for &sp in safe_ptrs.iter() {
                             let pf_ptr = if load_off != 0 {
-                                let off_c = push_iconst_full(func, Ty::I64, i64::from(load_off).cast_unsigned());
+                                let off_c = push_iconst_full(func, Ty::I64, i64::from(load_off) as u64);
                                 EmitVal::New(push_bin_emit(
                                     func,
                                     Op::PtrAdd,
@@ -2317,7 +2317,7 @@ fn emit_lockstep_inner_waves<A: Allocator + Copy>(
             // Issue all `K` parallel loads for wave `w` back-to-back!
             for (li, &ld_inst) in wave_loads.iter().enumerate() {
                 let lat = to_idx(at_u32(view.data, ld_inst));
-                let load_off = at_u32(view.extra, lat + 1).cast_signed();
+                let load_off = at_u32(view.extra, lat + 1) as i32;
                 let ty = Ty(at_u16(view.tys, ld_inst));
                 let attr = at_u32(view.attrs, ld_inst);
                 if let Some(safe_ptrs) = safe_ptrs_per_load.get(li) {
@@ -2387,7 +2387,7 @@ fn emit_assoc_tree_reduction<A: Allocator + Copy>(
         if cur.len() <= 1 {
             break;
         }
-        let mut next: Vec<EmitVal, A> = Vec::with_capacity_in(cur.len().div_ceil(2), alloc);
+        let mut next: Vec<EmitVal, A> = Vec::with_capacity_in(crate::arith::ceil_div_usize(cur.len(), 2), alloc);
         let mut i = 0usize;
         while i + 1 < cur.len() {
             let lhs = cur.get(i).copied().unwrap_or(EmitVal::New(0));
@@ -2663,7 +2663,7 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                 if let OuterIvKind::Pointer { stride } = plan.iv_kind {
                     let lat = to_idx(at_u32(view.data, inst));
                     let orig_ptr = at_u32(view.extra, lat);
-                    let orig_off = at_u32(view.extra, lat + 1).cast_signed();
+                    let orig_off = at_u32(view.extra, lat + 1) as i32;
                     if orig_ptr == plan.iv_inst {
                         let all_fit = (0..k_width).all(|lane| {
                             let off_bytes = u64::from(to_u32(lane)).saturating_mul(stride);

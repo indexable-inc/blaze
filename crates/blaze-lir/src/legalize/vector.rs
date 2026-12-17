@@ -271,7 +271,7 @@ impl Out<'_, '_, '_> {
         let (word, size, count) = if ty.elem() == Scalar::I1 {
             let bits = ty.lanes().clamp(8, 64);
             let int = Ty::int(bits).ok_or_else(|| self.refuse(inst, "unsupported packed mask width"))?;
-            (Some(int), bits / 8, ty.lanes().div_ceil(bits))
+            (Some(int), bits / 8, crate::arith::ceil_div_u32(ty.lanes(), bits))
         } else {
             (None, self.lane_bytes(inst, ty)? * part.lanes(), ty.lanes() / part.lanes())
         };

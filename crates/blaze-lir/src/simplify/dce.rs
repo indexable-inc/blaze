@@ -1360,7 +1360,7 @@ pub(super) fn push_iconst_at<A: Allocator>(
     let data = if bits <= 32 {
         trunc_u32(val & ((1u64 << bits) - 1))
     } else if let Ok(v32) = i32::try_from(sext(u128::from(val), bits)) {
-        v32.cast_unsigned()
+        v32 as u32
     } else {
         let idx = to_u32(func.extra.len());
         func.extra.push(trunc_u32(val));
@@ -2023,7 +2023,7 @@ mod tests {
         let c1 = b.iconst(Ty::I64, 1);
         let c4 = b.iconst(Ty::I64, 4);
         let c8 = b.iconst(Ty::I64, 8);
-        let c_neg2 = b.iconst(Ty::I64, u128::from((-2_i64).cast_unsigned()));
+        let c_neg2 = b.iconst(Ty::I64, u128::from((-2_i64) as u64));
         let c_wide = b.iconst(Ty::I64, 1u128 << 32);
         let _d1 = b.binary(Op::Udiv, Flags::EXACT | Flags::NONZERO, x, c1);
         let _d2 = b.binary(Op::Udiv, Flags::NONE, x, c_wide);
@@ -2087,7 +2087,7 @@ mod tests {
         };
 
         let neg1_u64 = u128::from(u64::MAX);
-        let smin_u64 = i64::MIN.cast_unsigned();
+        let smin_u64 = i64::MIN as u64;
         check_preserved(Op::Udiv, Some(0), 10, 1, Some(Trap::DivByZero));
         check_preserved(Op::Urem, Some(0), 10, 1, Some(Trap::DivByZero));
         check_preserved(Op::Sdiv, Some(0), 10, 1, Some(Trap::DivByZero));

@@ -2741,11 +2741,11 @@ pub fn specialize_body_const_param<A: Allocator + Copy>(
                 func.flags.push(Flags::NONE.0);
                 func.tys.push(pty.0);
                 func.data.push(trunc_u32(const_val));
-            } else if let Ok(v32) = i32::try_from(const_val.cast_signed()) {
+            } else if let Ok(v32) = i32::try_from(const_val as i64) {
                 func.ops.push(Op::Iconst.to_byte());
                 func.flags.push(Flags::NONE.0);
                 func.tys.push(pty.0);
-                func.data.push(v32.cast_unsigned());
+                func.data.push(v32 as u32);
             } else {
                 let extra_at = u32_of(func.extra.len());
                 func.extra.push(trunc_u32(const_val));

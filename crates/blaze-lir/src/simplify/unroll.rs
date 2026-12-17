@@ -528,7 +528,7 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
                 let stride = 1i32 << shift;
                 let idx = to_idx(at(view.data, inst));
                 let ptr = to_idx(at(view.extra, idx));
-                let off = at(view.extra, idx + 1).cast_signed();
+                let off = at(view.extra, idx + 1) as i32;
                 if off.checked_add(3 * stride).is_none() {
                     continue;
                 }
@@ -990,7 +990,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                         let idx = to_u32(func.extra.len());
                         func.extra.push(base_p);
                         let u_i32 = i32::try_from(u).unwrap_or(0);
-                        func.extra.push(ul.off.wrapping_add(u_i32 * stride).cast_unsigned());
+                        func.extra.push(ul.off.wrapping_add(u_i32 * stride) as u32);
                         let l_idx = to_u32(func.ops.len());
                         func.ops.push(Op::Load.to_byte());
                         func.flags.push(0);
@@ -1043,7 +1043,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
                         let idx = to_u32(func.extra.len());
                         func.extra.push(base_p);
                         let u_i32 = i32::try_from(u).unwrap_or(0);
-                        func.extra.push(ul.off.wrapping_add(u_i32 * stride).cast_unsigned());
+                        func.extra.push(ul.off.wrapping_add(u_i32 * stride) as u32);
                         let l_idx = to_u32(func.ops.len());
                         func.ops.push(Op::Load.to_byte());
                         func.flags.push(0);

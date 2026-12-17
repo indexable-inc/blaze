@@ -850,7 +850,7 @@ fn push_const<A: Allocator + Copy>(func: &mut Func<A>, ty: Ty, ptr_bits: u32, va
             func.ops.push(Op::Iconst.to_byte());
             func.flags.push(0);
             func.tys.push(ty.0);
-            func.data.push(small.cast_unsigned());
+            func.data.push(small as u32);
             func.attrs.push(0);
             func.locs.push(loc);
         }

@@ -1017,7 +1017,7 @@ fn eval_fact_extra<A: Allocator>(
                 // A strict bound by a saturating difference implies n > k.
                 return Some(result);
             }
-            if required.is_none_or(|(k, _)| sub_k < k) {
+            if required.map_or(true, |(k, _)| sub_k < k) {
                 required = Some((sub_k, result));
             }
             None
@@ -1328,7 +1328,7 @@ impl<A: Allocator> ActiveFacts<A> {
             let old = self.facts.get(to_idx(*slot))
                 .and_then(|f| f.oriented(val))
                 .and_then(|(_, rhs)| const_int(view, to_idx(rhs)));
-            if old.is_none_or(|(prior, _)| stronger_constant(cond, c, prior, width)) {
+            if old.map_or(true, |(prior, _)| stronger_constant(cond, c, prior, width)) {
                 *slot = fact_idx;
             }
             self.const_links.push(ConstantBounds { fact_idx, prev, strongest });

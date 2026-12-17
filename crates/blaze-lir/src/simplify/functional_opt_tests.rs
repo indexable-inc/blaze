@@ -733,7 +733,7 @@ fn stream_fusion_collapses_option_iterator_and_filter_map_fold_to_4x_simd() {
         )
         .unwrap();
         let expected: i32 = (0..n as i32).map(|k| k - 5).filter(|&x| x > 0).map(|x| x * 3).sum();
-        assert_eq!(orig, Outcome::Returned(alloc::vec![Val::Int(u128::from(expected.cast_unsigned()))]));
+        assert_eq!(orig, Outcome::Returned(alloc::vec![Val::Int(u128::from(expected as u32))]));
         assert_eq!(after_sf, orig, "stream_fusion eval mismatch at n={n}");
     }
 }

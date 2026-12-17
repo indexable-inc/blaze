@@ -348,7 +348,7 @@ fn signed_guard_implies_a_weaker_constant_bound() {
     assert_eq!(out.stats.contextual_checks_eliminated, 1);
     assert_eq!(count(v, Op::Trap), 0);
     for x in [i64::MIN, -6, -5, -4, -3, 0, i64::MAX] {
-        equivalent(input.view(), v, &[Val::Int(u128::from(x.cast_unsigned()))], alloc);
+        equivalent(input.view(), v, &[Val::Int(u128::from(x as u64))], alloc);
     }
 }
 

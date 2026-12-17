@@ -308,8 +308,8 @@ fn inst_port_cost(
         ty
     };
     let hw_vec_ops = if op_ty.is_vector() {
-        let vec_bytes = (op_ty.elem().bits(64) * op_ty.lanes()).div_ceil(8);
-        u64::from(vec_bytes.div_ceil(model.vec_width_bytes.max(16)).max(1))
+        let vec_bytes = crate::arith::ceil_div_u32(op_ty.elem().bits(64) * op_ty.lanes(), 8);
+        u64::from(crate::arith::ceil_div_u32(vec_bytes, model.vec_width_bytes.max(16)).max(1))
     } else {
         1
     };

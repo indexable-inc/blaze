@@ -438,7 +438,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         if self.params_open && Some(&current) == self.layout.first() {
             let count = current_facts.parameters as usize;
             if op == Op::Param {
-                if own.params.get(count).is_none_or(|param| param.ty != ty.0) {
+                if own.params.get(count).map_or(true, |param| param.ty != ty.0) {
                     return Err("an entry parameter that does not match the signature");
                 }
             } else if count != own.params.len() {
@@ -683,7 +683,7 @@ fn check_native_signature(tables: &LirTablesView<'_>) -> Result {
     if !within(sig.first, u32::from(sig.params) + u32::from(sig.rets), tables.sig_params.len()) {
         return Err(func("its own signature's parameters past `sig_params`"));
     }
-    if Conv::from_byte(sig.conv).is_none_or(Conv::is_gpu) {
+    if Conv::from_byte(sig.conv).map_or(true, Conv::is_gpu) {
         return Err(func("a streaming signature outside native conventions"));
     }
     Ok(())

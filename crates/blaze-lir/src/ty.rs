@@ -499,7 +499,7 @@ impl Ty {
         match self.form() {
             Form::Scalable | Form::Compound => 0,
             Form::Scalar | Form::Vector => match self.elem().kind() {
-                ScalarKind::Integer | ScalarKind::Float => self.bits(64).div_ceil(32),
+                ScalarKind::Integer | ScalarKind::Float => crate::arith::ceil_div_u32(self.bits(64), 32),
                 ScalarKind::None | ScalarKind::Pointer | ScalarKind::Handle => 0,
             },
         }

@@ -283,7 +283,7 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         };
         let width = (self.view.head.ptr_bits / 8) as usize;
         let offset = offset as usize;
-        if offset.checked_add(width).is_none_or(|end| end > alloc.size as usize) {
+        if offset.checked_add(width).map_or(true, |end| end > alloc.size as usize) {
             return Err(self.refuse(inst, "a relocation past its datum's bytes"));
         }
         let first = alloc.start + offset;
@@ -302,7 +302,7 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
             return Err(self.refuse(inst, "a source position of a datum the run did not place"));
         };
         let offset = offset as usize;
-        if offset.checked_add(4).is_none_or(|end| end > alloc.size as usize) {
+        if offset.checked_add(4).map_or(true, |end| end > alloc.size as usize) {
             return Err(self.refuse(inst, "a source position past its datum's bytes"));
         }
         let first = alloc.start + offset;
