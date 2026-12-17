@@ -13,16 +13,34 @@
       "files": [
         "crates/blaze-new/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H225",
+      "severity": "P2",
+      "summary": "Reject invalid explicit editions and missing bstd before creating a destination or repository",
+      "mechanism": "Validate the explicit edition once for new and init and carry its spelling and PackageEdition into mk. Share validation with inherited and default editions. Add regression assertions for invalid Rust editions and missing bstd.",
+      "files": [
+        "crates/blaze-new/src/lib.rs"
+      ]
+    },
+    {
+      "lane": "H225",
+      "severity": "P3",
+      "summary": "Make project-kind and VCS choices explicit and remove the single-key binary map",
+      "mechanism": "Enumerate both flag combinations selecting a binary and both settings variants inside an existing repository. Track the first binary path by reference as for libraries, preserving duplicate diagnostics.",
+      "files": [
+        "crates/blaze-new/src/lib.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P2",
-      "summary": "Orphan crate with no workspace CLI caller; wire into blaze-cli or archive and split workspace editing/VCS I/O",
+      "summary": "Choose CLI integration or retirement for the orphan crate. Verified 0 Cargo.toml crate dependencies and 0 Rust source callers outside blaze-new. Cargo.toml:3 includes crates/* by glob. Cargo.toml:111 is [workspace.metadata.blaze].std-allow-rust (there is no default-members key), Cargo.toml:453 is the unused workspace dependency, and Cargo.lock:1509 is the package record. Configuration includes harness/nostd.json:282 and harness/smoke/ce_toml/manifest.toml:90. Baselines include tools/ratchets/{orphans,dups,ambient-reach,discarded-errors,stops,std-alloc,std-alloc-tests,vocab,sans-io,fmt,alloc-sites,clones}.txt and crates/blaze-report/tests/{prints,backticks}.txt. Other references are the classification in crates/blaze-ctx/src/tree.rs:891, stale docs/comments in crates/edition/src/lib.rs:5,160,326,828 and comments in crates/blaze-manifest/src/names.rs:3, crates/blaze-toml/src/tests.rs:3 and crates/blaze-lint-defs/src/ready.rs:49. Byte strings in crates/blaze-cli/src/macros.rs:872 and native_module_compile.rs:9182 are unrelated test data.",
       "files": [
         "crates/blaze-new/src/lib.rs"
       ],
-      "blocked_by": "CLI wiring or archival decision"
+      "blocked_by": "Option A — wire new/init. 1. Add end-to-end cases for both top-level commands in fresh and existing workspaces. Register flags for path, kind, name, edition, bstd, registry and VCS in crates/blaze-cli-spec/src/blaze_app.rs and dispatch in crates/blaze-cli/src/main.rs. 2. Add blaze-new.workspace = true to the CLI. Keep one sans-IO planner in blaze-new taking options, source and repository observations, ignore bytes and ancestor manifest snapshots. Reuse blaze-manifest name checks, PackageEdition::of_manifest, blaze-glob and blaze-toml::Edit for inheritance, templates, exclusions and ordered member insertion. Return diagnostics and a validated file and workspace edit plan. 3. Move FS, environment, Shell, workspace checks and VCS probes/init to the CLI driver. Distinguish unavailable tools from failed probes, validate inherited editions before mutations, reject unsafe entries, create files exclusively and publish the workspace last after checking its snapshot. 4. Exercise source preservation, ambiguity, bstd, glob coverage, VCS failures and stale writes through the CLI. Remove the orphan exemption, update classification and docs, drop std exemptions once sans-IO and refresh affected baselines.\n\nOption B — retire. 1. Reconfirm zero consumers and preserve any independent manifest and TOML coverage in their owning crates. 2. Delete crates/blaze-new, remove both explicit Cargo.toml entries and both harness entries, keep the shared crates/* glob and regenerate the lockfile. 3. Remove the tree classification and stale comments, delete the orphan row and regenerate all listed ratchet and report baselines without blaze-new. 4. Remove the edition compatibility API as detailed below. Verify no dependency or configuration references remain and run workspace, harness and ratchet checks.\n\nEdition cleanup applies to either option. After checking external API compatibility, remove UnknownBlazeEdition re-exports from crates/syntax/src/lib.rs:78 and crates/parser/src/lib.rs:43, then remove BlazeEdition::from_manifest, UnknownBlazeEdition and its impls in crates/edition/src/lib.rs. Update its docs and shim tests at lines 683, 822 and 829 while retaining known, unknown and ordinary edition coverage for both of_manifest APIs."
     }
   ],
   "placement": {
@@ -31,10 +49,11 @@
       "workspace manifest editing",
       "VCS ignore/init I/O"
     ],
-    "notes": "Confirmed orphan crate with no workspace command currently invoking it."
+    "notes": "Verified 0 Cargo.toml crate dependencies and 0 Rust source callers outside blaze-new. Cargo.toml:3 includes crates/* by glob. Cargo.toml:111 is [workspace.metadata.blaze].std-allow-rust (there is no default-members key), Cargo.toml:453 is the unused workspace dependency, and Cargo.lock:1509 is the package record. Configuration includes harness/nostd.json:282 and harness/smoke/ce_toml/manifest.toml:90. Baselines include tools/ratchets/{orphans,dups,ambient-reach,discarded-errors,stops,std-alloc,std-alloc-tests,vocab,sans-io,fmt,alloc-sites,clones}.txt and crates/blaze-report/tests/{prints,backticks}.txt. Other references are the classification in crates/blaze-ctx/src/tree.rs:891, stale docs/comments in crates/edition/src/lib.rs:5,160,326,828 and comments in crates/blaze-manifest/src/names.rs:3, crates/blaze-toml/src/tests.rs:3 and crates/blaze-lint-defs/src/ready.rs:49. Byte strings in crates/blaze-cli/src/macros.rs:872 and native_module_compile.rs:9182 are unrelated test data.\n\nOption A — wire new/init. 1. Add end-to-end cases for both top-level commands in fresh and existing workspaces. Register flags for path, kind, name, edition, bstd, registry and VCS in crates/blaze-cli-spec/src/blaze_app.rs and dispatch in crates/blaze-cli/src/main.rs. 2. Add blaze-new.workspace = true to the CLI. Keep one sans-IO planner in blaze-new taking options, source and repository observations, ignore bytes and ancestor manifest snapshots. Reuse blaze-manifest name checks, PackageEdition::of_manifest, blaze-glob and blaze-toml::Edit for inheritance, templates, exclusions and ordered member insertion. Return diagnostics and a validated file and workspace edit plan. 3. Move FS, environment, Shell, workspace checks and VCS probes/init to the CLI driver. Distinguish unavailable tools from failed probes, validate inherited editions before mutations, reject unsafe entries, create files exclusively and publish the workspace last after checking its snapshot. 4. Exercise source preservation, ambiguity, bstd, glob coverage, VCS failures and stale writes through the CLI. Remove the orphan exemption, update classification and docs, drop std exemptions once sans-IO and refresh affected baselines.\n\nOption B — retire. 1. Reconfirm zero consumers and preserve any independent manifest and TOML coverage in their owning crates. 2. Delete crates/blaze-new, remove both explicit Cargo.toml entries and both harness entries, keep the shared crates/* glob and regenerate the lockfile. 3. Remove the tree classification and stale comments, delete the orphan row and regenerate all listed ratchet and report baselines without blaze-new. 4. Remove the edition compatibility API as detailed below. Verify no dependency or configuration references remain and run workspace, harness and ratchet checks.\n\nEdition cleanup applies to either option. After checking external API compatibility, remove UnknownBlazeEdition re-exports from crates/syntax/src/lib.rs:78 and crates/parser/src/lib.rs:43, then remove BlazeEdition::from_manifest, UnknownBlazeEdition and its impls in crates/edition/src/lib.rs. Update its docs and shim tests at lines 683, 822 and 829 while retaining known, unknown and ordinary edition coverage for both of_manifest APIs."
   },
   "conclusions": [
     "Full audit of src/lib.rs cleared all P0/P1 path-safety, manifest-corruption, and template-generation defects (#3914).",
-    "H202 static audit of crates/blaze-new/src/lib.rs removed the workspace member count pass and proportional scratch allocation. Member validation now computes the stable insertion index in one pass. Only the P2 integration question remains open."
+    "H202 static audit of crates/blaze-new/src/lib.rs removed the workspace member count pass and proportional scratch allocation. Member validation now computes the stable insertion index in one pass. Only the P2 integration question remains open.",
+    "H225 static review found forbid(unsafe_code) already present, no unsafe code, listed Stage-0 traps, narrowing casts, alignment rounding or reachable direct panic sites. The remaining wildcard rejects unknown VCS strings. PackageEdition::of_manifest returns Result<PackageEdition, NoEdition> and rejects invalid Rust years. BlazeEdition::of_manifest returns Result<Option<BlazeEdition>, NoEdition> and accepts any non-Blaze string as Ok(None). No deprecated caller exists here. Builds and tests were not run."
   ]
 }

@@ -1,7 +1,7 @@
-//! Universal Tiny Linear-Time Trusted Proof Kernel (`ProofKernel`).
+//! Trusted Proof Kernel (`ProofKernel`).
 //!
 //! This module is the **immutable narrow waist** of `blaze-kernel`:
-//! - **Zero proof search, zero backtracking:** one pass over flat, topologically
+//! - **Zero proof search, zero backtracking:** replay of flat, topologically
 //!   ordered certificates plus trusted table lookups.
 //! - **Reuses `blaze_qtt::Qty` directly:** zero multiplicity duplication (`Zero` erased at
 //!   runtime, `One` linear exact-once, `Many` unrestricted).
@@ -24,8 +24,12 @@ use blaze_blake3::{Engine, Hasher as Blake3Hasher, Mode};
 use blaze_own::{Alloc, AllocFailure, DropWith, FixedVec, cap::CompactVec};
 pub use blaze_qtt::Qty;
 
-use crate::arith::spans_overlap;
 use crate::graph::{DefHash, qty_tag};
+
+/// Strict intersection of half-open byte spans, including zero-length frames.
+pub(crate) fn spans_overlap(a_lo: i128, a_hi: i128, b_lo: i128, b_hi: i128) -> bool {
+    a_lo.max(b_lo) < a_hi.min(b_hi)
+}
 
 /// Maximum tuple arity for Horn-clause facts and atoms.
 pub const MAX_ARITY: usize = 4;
@@ -109,7 +113,7 @@ pub struct Fact {
 impl Fact {
     pub(crate) fn is_canonical(&self) -> bool {
         let n = usize::from(self.arity);
-        n <= MAX_ARITY && self.args[n..].iter().all(|&arg| arg == 0)
+        self.args.get(n..).is_some_and(|tail| tail.iter().all(|&arg| arg == 0))
     }
 
     #[inline]
@@ -140,8 +144,7 @@ impl Fact {
     #[inline]
     #[must_use]
     pub fn args_slice(&self) -> &[u32] {
-        let n = usize::from(self.arity).min(MAX_ARITY);
-        &self.args[..n]
+        self.args.get(..usize::from(self.arity)).unwrap_or(&self.args)
     }
 }
 
@@ -244,9 +247,9 @@ impl HornClause {
     #[must_use]
     pub fn with_neq(mut self, var_a: u16, var_b: u16) -> Self {
         let idx = usize::from(self.neq_len);
-        if idx < MAX_NEQ_CONSTRAINTS {
-            self.neq[idx] = (var_a, var_b);
-            self.neq_len += 1;
+        if let Some(slot) = self.neq.get_mut(idx) {
+            *slot = (var_a, var_b);
+            self.neq_len = self.neq_len.saturating_add(1);
         } else {
             // Preserve the infallible builder API, but make the clause invalid
             // instead of silently weakening it by discarding a guard.
@@ -279,7 +282,7 @@ pub struct ProofStep {
 /// Self-contained, topologically ordered Horn-clause derivation certificate.
 ///
 /// Every premise step index strictly precedes the step that references it, enabling single-pass
-/// `O(|steps|)` verification with zero search.
+/// replay with one trusted table lookup per step.
 #[blaze::linear]
 pub struct ProofTree {
     pub goal: Fact,
@@ -320,8 +323,7 @@ pub fn compute_proof_tree_digest(goal: Fact, steps: &[ProofStep]) -> DefHash {
             StepDerivation::Derived { rule, premise_len, premises } => {
                 h.update(&[1u8, premise_len]);
                 h.update(&rule.0.to_le_bytes());
-                let n = usize::from(premise_len).min(MAX_BODY_ATOMS);
-                for &p in &premises[..n] {
+                for &p in premises.iter().take(usize::from(premise_len)) {
                     h.update(&p.to_le_bytes());
                 }
             }
@@ -333,8 +335,7 @@ pub fn compute_proof_tree_digest(goal: Fact, steps: &[ProofStep]) -> DefHash {
 fn hash_fact(h: &mut Blake3Hasher, fact: &Fact) {
     h.update(&fact.rel.0.to_le_bytes());
     h.update(&[fact.arity]);
-    let n = usize::from(fact.arity).min(MAX_ARITY);
-    for &arg in &fact.args[..n] {
+    for &arg in fact.args.iter().take(usize::from(fact.arity)) {
         h.update(&arg.to_le_bytes());
     }
 }
@@ -424,7 +425,7 @@ pub enum EqStep {
     },
 }
 
-/// Self-contained, linear-time checkable congruence & rewrite equality certificate.
+/// Self-contained congruence & rewrite equality certificate.
 #[blaze::linear]
 pub struct EqualityProof {
     pub lhs_term: u32,
@@ -468,8 +469,7 @@ pub fn compute_eq_proof_digest(
     for t in terms {
         h.update(&t.op.0.to_le_bytes());
         h.update(&[t.arity]);
-        let n = usize::from(t.arity).min(MAX_ENODE_ARITY);
-        for &arg in &t.args[..n] {
+        for &arg in t.args.iter().take(usize::from(t.arity)) {
             h.update(&arg.to_le_bytes());
         }
     }
@@ -494,8 +494,7 @@ pub fn compute_eq_proof_digest(
                 h.update(&[3u8, arity]);
                 h.update(&lhs.to_le_bytes());
                 h.update(&rhs.to_le_bytes());
-                let n = usize::from(arity).min(MAX_ENODE_ARITY);
-                for &s in &arg_steps[..n] {
+                for &s in arg_steps.iter().take(usize::from(arity)) {
                     h.update(&s.to_le_bytes());
                 }
             }
@@ -1041,7 +1040,7 @@ pub trait ProofProducer {
     /// Solver-specific failure diagnostic.
     type Error;
 
-    /// Solves `query` and emits a self-contained [`KernelProof`] for linear-time kernel checking.
+    /// Solves `query` and emits a self-contained [`KernelProof`] for kernel verification.
     fn produce(
         &mut self,
         query: &Self::Query,
@@ -1049,10 +1048,10 @@ pub trait ProofProducer {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Kernel Error Types & Linear-Time Verification Routines
+// 6. Kernel Error Types & Verification Routines
 // ---------------------------------------------------------------------------
 
-/// Typed error returned whenever a certificate fails linear-time verification.
+/// Typed error returned whenever a certificate fails verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelError {
     /// Allocator failure inside verification scratch.
@@ -1152,144 +1151,118 @@ pub struct ProofKernel;
 impl ProofKernel {
     /// Verifies a QTT multiplicity & ghost-erasure certificate in strict `O(|bindings| + |ops|)`.
     pub fn verify_qtt(cert: &QttTermCert) -> Result<VerifiedQtt, KernelError> {
-        let count = cert.bindings.len();
-        let mut decl_ids = [0u16; MAX_QTT_CERT_BINDINGS];
-        let mut decl_qtys = [Qty::Zero; MAX_QTT_CERT_BINDINGS];
-        let mut used = [Qty::Zero; MAX_QTT_CERT_BINDINGS];
-        let mut ghost_erased = [false; MAX_QTT_CERT_BINDINGS];
-
-        let mut i = 0usize;
-        while i < count {
-            let b = cert.bindings.as_slice()[i];
-            let mut j = 0usize;
-            while j < i {
-                if decl_ids[j] == b.id {
-                    return Err(KernelError::InvalidQttCert);
-                }
-                j += 1;
-            }
-            decl_ids[i] = b.id;
-            decl_qtys[i] = b.qty;
-            i += 1;
+        #[derive(Clone, Copy)]
+        struct Usage {
+            used: Qty,
+            erased: bool,
+        }
+        type State = [Usage; MAX_QTT_CERT_BINDINGS];
+        enum Branch {
+            Before(State),
+            FirstArm(State),
         }
 
-        let mut saved_pre = [[Qty::Zero; MAX_QTT_CERT_BINDINGS]; MAX_QTT_CERT_DEPTH];
-        let mut saved_arm1 = [[Qty::Zero; MAX_QTT_CERT_BINDINGS]; MAX_QTT_CERT_DEPTH];
-        let mut saved_erased_pre = [[false; MAX_QTT_CERT_BINDINGS]; MAX_QTT_CERT_DEPTH];
-        let mut saved_erased_arm1 = [[false; MAX_QTT_CERT_BINDINGS]; MAX_QTT_CERT_DEPTH];
-        let mut in_alt = [false; MAX_QTT_CERT_DEPTH];
-        let mut depth = 0usize;
+        let invalid = KernelError::InvalidQttCert;
+        let bindings = cert.bindings.as_slice();
+        for (i, decl) in bindings.iter().enumerate() {
+            if bindings.iter().take(i).any(|prev| prev.id == decl.id) {
+                return Err(invalid);
+            }
+        }
 
+        let mut state = [Usage { used: Qty::Zero, erased: false }; MAX_QTT_CERT_BINDINGS];
+        let mut branches = FixedVec::<Branch, MAX_QTT_CERT_DEPTH>::new();
         for &op in cert.ops.as_slice() {
             match op {
                 QttCheckOp::Use { binding, ctx_qty, sink_is_runtime } => {
-                    let Some(slot) = find_binding(&decl_ids[..count], binding) else {
-                        return Err(KernelError::InvalidQttCert);
-                    };
-                    if sink_is_runtime && decl_qtys[slot].is_erased() {
+                    let (decl, usage) = bindings.iter().zip(state.iter_mut())
+                        .find(|(decl, _)| decl.id == binding).ok_or(invalid)?;
+                    if sink_is_runtime && decl.qty.is_erased() {
                         return Err(KernelError::GhostLeakToRuntime { binding });
                     }
                     if sink_is_runtime != ctx_qty.is_runtime() {
-                        return Err(KernelError::InvalidQttCert);
+                        return Err(invalid);
                     }
                     let delta = ctx_qty.mul(Qty::One);
-                    let next = used[slot].add(delta);
-                    if decl_qtys[slot] == Qty::One && next == Qty::Many {
+                    let next = usage.used.add(delta);
+                    if decl.qty == Qty::One && next == Qty::Many {
                         return Err(KernelError::LinearDuplicated { binding });
                     }
-                    used[slot] = next;
+                    usage.used = next;
                 }
                 QttCheckOp::EraseGhost { binding } => {
-                    let Some(slot) = find_binding(&decl_ids[..count], binding) else {
-                        return Err(KernelError::InvalidQttCert);
-                    };
-                    if !decl_qtys[slot].is_erased() {
-                        return Err(KernelError::InvalidQttCert);
-                    }
-                    ghost_erased[slot] = true;
+                    let (_, usage) = bindings.iter().zip(state.iter_mut())
+                        .find(|(decl, _)| decl.id == binding && decl.qty.is_erased())
+                        .ok_or(invalid)?;
+                    usage.erased = true;
                 }
                 QttCheckOp::BranchBegin => {
-                    if depth >= MAX_QTT_CERT_DEPTH {
-                        return Err(KernelError::InvalidQttCert);
-                    }
-                    saved_pre[depth] = used;
-                    saved_erased_pre[depth] = ghost_erased;
-                    in_alt[depth] = false;
-                    depth += 1;
+                    branches.try_push(Branch::Before(state)).map_err(|_| invalid)?;
                 }
                 QttCheckOp::BranchAlt => {
-                    if depth == 0 || in_alt[depth - 1] {
-                        return Err(KernelError::InvalidQttCert);
-                    }
-                    saved_arm1[depth - 1] = used;
-                    saved_erased_arm1[depth - 1] = ghost_erased;
-                    used = saved_pre[depth - 1];
-                    ghost_erased = saved_erased_pre[depth - 1];
-                    in_alt[depth - 1] = true;
+                    let top = branches.as_mut_slice().last_mut().ok_or(invalid)?;
+                    let Branch::Before(saved) = top else {
+                        return Err(invalid);
+                    };
+                    let first = core::mem::replace(&mut state, *saved);
+                    *top = Branch::FirstArm(first);
                 }
                 QttCheckOp::BranchEnd => {
-                    if depth == 0 || !in_alt[depth - 1] {
-                        return Err(KernelError::InvalidQttCert);
-                    }
-                    let d = depth - 1;
-                    let arm1 = saved_arm1[d];
-                    let arm1_erased = saved_erased_arm1[d];
-                    let mut k = 0usize;
-                    while k < count {
-                        if decl_qtys[k] == Qty::One && arm1[k] != used[k] {
-                            return Err(KernelError::LinearBranchMismatch {
-                                binding: decl_ids[k],
-                            });
+                    let Some(Branch::FirstArm(first)) = branches.pop() else {
+                        return Err(invalid);
+                    };
+                    for (decl, (a, b)) in bindings.iter().zip(first.iter().zip(state.iter_mut())) {
+                        if decl.qty == Qty::One && a.used != b.used {
+                            return Err(KernelError::LinearBranchMismatch { binding: decl.id });
                         }
-                        used[k] = arm1[k].join(used[k]);
-                        ghost_erased[k] = arm1_erased[k] && ghost_erased[k];
-                        k += 1;
+                        b.used = a.used.join(b.used);
+                        b.erased = a.erased && b.erased;
                     }
-                    depth = d;
                 }
             }
         }
 
-        if depth != 0 {
-            return Err(KernelError::InvalidQttCert);
+        if !branches.is_empty() {
+            return Err(invalid);
         }
 
         let mut erased_ghosts = 0u32;
         let mut linear_consumed = 0u32;
         let mut ghost_nodes_remaining = 0u32;
 
-        let mut k = 0usize;
-        while k < count {
-            match decl_qtys[k] {
+        for (decl, usage) in bindings.iter().zip(state.iter()) {
+            match decl.qty {
                 Qty::Zero => {
-                    if used[k] != Qty::Zero {
-                        return Err(KernelError::GhostLeakToRuntime { binding: decl_ids[k] });
+                    if usage.used != Qty::Zero {
+                        return Err(KernelError::GhostLeakToRuntime { binding: decl.id });
                     }
-                    if ghost_erased[k] {
-                        erased_ghosts += 1;
+                    if usage.erased {
+                        erased_ghosts = erased_ghosts.checked_add(1).ok_or(invalid)?;
                     } else {
-                        ghost_nodes_remaining += 1;
+                        ghost_nodes_remaining = ghost_nodes_remaining.checked_add(1).ok_or(invalid)?;
                     }
                 }
                 Qty::One => {
-                    if used[k] == Qty::Zero {
-                        return Err(KernelError::LinearDropped { binding: decl_ids[k] });
+                    if usage.used == Qty::Zero {
+                        return Err(KernelError::LinearDropped { binding: decl.id });
                     }
-                    if used[k] != Qty::One {
-                        return Err(KernelError::LinearDuplicated { binding: decl_ids[k] });
+                    if usage.used != Qty::One {
+                        return Err(KernelError::LinearDuplicated { binding: decl.id });
                     }
-                    linear_consumed += 1;
+                    linear_consumed = linear_consumed.checked_add(1).ok_or(invalid)?;
                 }
                 Qty::Many => {}
             }
-            k += 1;
         }
 
         Ok(VerifiedQtt { erased_ghosts, linear_consumed, ghost_nodes_remaining })
     }
 
-    /// Verifies a topologically ordered Horn-clause [`ProofTree`]. Sorted trusted
-    /// tables allow logarithmic lookups. Arbitrary input order requires scans.
+    /// Verifies a topologically ordered Horn-clause [`ProofTree`]. Supply sorted
+    /// facts and strictly increasing rule IDs for logarithmic lookups. Without
+    /// scratch allocation, unordered tables require a scan per corresponding
+    /// step (quadratic when tables and proof grow together). The first rule
+    /// with a given ID wins, so sorting duplicate IDs must preserve their order.
     pub fn verify_proof_tree(
         rules: &[HornClause],
         base_facts: &[Fact],
@@ -1299,6 +1272,10 @@ impl ProofKernel {
         if steps.is_empty() {
             return Err(KernelError::EmptyProof);
         }
+        let steps_checked = u32::try_from(steps.len()).map_err(|_| KernelError::InvalidRuleApplication {
+            step: u32::MAX,
+            rule: RuleId(0),
+        })?;
         let expected_digest = compute_proof_tree_digest(tree.goal, steps);
         if tree.digest != expected_digest {
             return Err(KernelError::DigestMismatch);
@@ -1311,12 +1288,8 @@ impl ProofKernel {
         }
 
         let sorted_facts = base_facts.is_sorted();
-        let sorted_rules = rules.windows(2).all(|pair| pair[0].id < pair[1].id);
-        for (idx, step) in steps.iter().enumerate() {
-            let step_u32 = u32::try_from(idx).map_err(|_| KernelError::InvalidRuleApplication {
-                step: u32::MAX,
-                rule: RuleId(0),
-            })?;
+        let sorted_rules = rules.iter().zip(rules.iter().skip(1)).all(|(a, b)| a.id < b.id);
+        for (step_u32, step) in (0..steps_checked).zip(steps.iter()) {
             match step.derivation {
                 StepDerivation::Base => {
                     let trusted = if sorted_facts {
@@ -1331,7 +1304,8 @@ impl ProofKernel {
                 StepDerivation::Derived { rule, premise_len, premises } => {
                     let clause = if sorted_rules {
                         rules.binary_search_by_key(&rule, |r| r.id)
-                            .map(|i| &rules[i]).map_err(|_| KernelError::UnknownRule(rule))?
+                            .map_err(|_| KernelError::UnknownRule(rule))
+                            .and_then(|i| rules.get(i).ok_or(KernelError::UnknownRule(rule)))?
                     } else if let Some(clause) = rules.iter().find(|r| r.id == rule) {
                         clause
                     } else {
@@ -1348,9 +1322,7 @@ impl ProofKernel {
                         return Err(KernelError::InvalidRuleApplication { step: step_u32, rule });
                     }
                     let mut env = [None::<u32>; MAX_RULE_VARS];
-                    let mut b = 0usize;
-                    while b < body_n {
-                        let p_idx = premises[b];
+                    for (atom, &p_idx) in clause.body.iter().zip(premises.iter()).take(body_n) {
                         if p_idx >= step_u32 {
                             return Err(KernelError::NonTopologicalStep {
                                 step: step_u32,
@@ -1364,19 +1336,16 @@ impl ProofKernel {
                                 referenced: p_idx,
                             });
                         };
-                        if usize::from(clause.body[b].arity) > MAX_ARITY
-                            || !unify_atom(&clause.body[b], &premise_step.fact, &mut env)
+                        if usize::from(atom.arity) > MAX_ARITY
+                            || !unify_atom(atom, &premise_step.fact, &mut env)
                         {
                             return Err(KernelError::InvalidRuleApplication {
                                 step: step_u32,
                                 rule,
                             });
                         }
-                        b += 1;
                     }
-                    let mut g = 0usize;
-                    while g < neq_n {
-                        let (va, vb) = clause.neq[g];
+                    for &(va, vb) in clause.neq.iter().take(neq_n) {
                         let a_val = env.get(usize::from(va)).and_then(|v| *v);
                         let b_val = env.get(usize::from(vb)).and_then(|v| *v);
                         if !matches!((a_val, b_val), (Some(x), Some(y)) if x != y) {
@@ -1385,7 +1354,6 @@ impl ProofKernel {
                                 rule,
                             });
                         }
-                        g += 1;
                     }
                     let Some(inst) = instantiate_atom(&clause.head, &env) else {
                         return Err(KernelError::InvalidRuleApplication { step: step_u32, rule });
@@ -1397,7 +1365,6 @@ impl ProofKernel {
             }
         }
 
-        let steps_checked = u32::try_from(steps.len()).unwrap_or(u32::MAX);
         Ok(VerifiedDerivation { goal: tree.goal, steps_checked, digest: tree.digest })
     }
 
@@ -1412,6 +1379,8 @@ impl ProofKernel {
         if terms.is_empty() || steps.is_empty() {
             return Err(KernelError::EmptyProof);
         }
+        let steps_checked = u32::try_from(steps.len())
+            .map_err(|_| KernelError::InvalidEqStep { step: u32::MAX })?;
         let expected_digest = compute_eq_proof_digest(proof.lhs_term, proof.rhs_term, terms, steps);
         if proof.digest != expected_digest {
             return Err(KernelError::DigestMismatch);
@@ -1461,8 +1430,7 @@ impl ProofKernel {
             guard_hashes.as_slice().get(index).copied().ok_or(invalid)
         };
 
-        for (idx, &step) in steps.iter().enumerate() {
-            let idx_u32 = u32::try_from(idx).map_err(|_| KernelError::InvalidEqStep { step: u32::MAX })?;
+        for (idx_u32, &step) in (0..steps_checked).zip(steps.iter()) {
             let invalid = KernelError::InvalidEqStep { step: idx_u32 };
             let prior = |referenced: u32| {
                 let error = KernelError::NonTopologicalStep { step: idx_u32, referenced };
@@ -1528,7 +1496,6 @@ impl ProofKernel {
             return Err(KernelError::GoalMismatch);
         }
 
-        let steps_checked = u32::try_from(steps.len()).unwrap_or(u32::MAX);
         Ok(VerifiedEquality { lhs_hash, rhs_hash, steps_checked, digest: proof.digest })
     }
 
@@ -1537,9 +1504,9 @@ impl ProofKernel {
         Self::verify_arith_with_edges(proof, &[])
     }
 
-    /// Verifies an [`ArithProof`] certificate in strict `O(|diff_chain|)` using checked `i128`
-    /// arithmetic, verifying that every edge in a `DifferenceBound` chain appears in
-    /// `trusted_edges`.
+    /// Verifies an [`ArithProof`] using checked `i128` arithmetic. Each difference
+    /// edge scans `trusted_edges`, costing O(chain length × trusted edge count)
+    /// with at most [`MAX_DIFF_CHAIN`] scans.
     pub fn verify_arith_with_edges(
         proof: &ArithProof,
         trusted_edges: &[DiffEdgeWitness],
@@ -1663,25 +1630,19 @@ impl ProofKernel {
         };
 
         fn find_live_res(slice: &[ResEntry], target: ResourceId) -> Option<usize> {
-            let mut i = 0usize;
-            while i < slice.len() {
-                if slice[i].live && slice[i].id == target {
-                    return Some(i);
-                }
-                i += 1;
-            }
-            None
+            slice.iter().position(|r| r.live && r.id == target)
         }
 
-        fn find_active_loan(slice: &[LoanEntry], target: LoanId) -> Option<usize> {
-            let mut i = 0usize;
-            while i < slice.len() {
-                if slice[i].active && slice[i].loan == target {
-                    return Some(i);
-                }
-                i += 1;
-            }
-            None
+        fn append<T>(
+            entries: &mut [T],
+            len: &mut usize,
+            value: T,
+            violation: KernelError,
+        ) -> Result<(), KernelError> {
+            let slot = entries.get_mut(*len).ok_or(violation)?;
+            *len = len.checked_add(1).ok_or(violation)?;
+            *slot = value;
+            Ok(())
         }
 
         let mut resources = [empty_res; MAX_TRACKED_RESOURCES];
@@ -1691,45 +1652,29 @@ impl ProofKernel {
         let mut closed_scopes = [ScopeId(0); MAX_TRACKED_RESOURCES];
         let mut closed_len = 0usize;
 
-        fn is_scope_closed(closed: &[ScopeId], target: ScopeId) -> bool {
-            let mut i = 0usize;
-            while i < closed.len() {
-                if closed[i] == target {
-                    return true;
-                }
-                i += 1;
-            }
-            false
-        }
-
-        for (idx, &op) in ops.iter().enumerate() {
-            let op_index = u32::try_from(idx).unwrap_or(u32::MAX);
+        let end_idx = u32::try_from(ops.len())
+            .map_err(|_| KernelError::ResourceViolation { op_index: u32::MAX })?;
+        for (op_index, &op) in (0..end_idx).zip(ops.iter()) {
+            let violation = KernelError::ResourceViolation { op_index };
+            let entries = resources.get_mut(..res_len).ok_or(violation)?;
+            let issued = loans.get_mut(..loan_len).ok_or(violation)?;
+            let closed = closed_scopes.get(..closed_len).ok_or(violation)?;
             match op {
                 ResourceOp::Alloc { res, mode, qty, scope, disjoint_group, byte_lo, byte_hi } => {
-                    if byte_lo > byte_hi
-                        || res_len >= MAX_TRACKED_RESOURCES
-                        || is_scope_closed(&closed_scopes[..closed_len], scope)
-                    {
-                        return Err(KernelError::ResourceViolation { op_index });
+                    if byte_lo > byte_hi || closed.contains(&scope) {
+                        return Err(violation);
                     }
                     // Overlapping shared reads must belong to the same alias class.
-                    let mut i = 0usize;
-                    while i < res_len {
-                        let r = &resources[i];
-                        if r.live {
-                            if r.id == res {
-                                return Err(KernelError::ResourceViolation { op_index });
-                            }
-                            if spans_overlap(byte_lo, byte_hi, r.byte_lo, r.byte_hi)
+                    for r in entries.iter().filter(|r| r.live) {
+                        if r.id == res
+                            || (spans_overlap(byte_lo, byte_hi, r.byte_lo, r.byte_hi)
                                 && (mode.is_exclusive() || r.mode.is_exclusive()
-                                    || r.group != disjoint_group)
-                            {
-                                return Err(KernelError::ResourceViolation { op_index });
-                            }
+                                    || r.group != disjoint_group))
+                        {
+                            return Err(violation);
                         }
-                        i += 1;
                     }
-                    resources[res_len] = ResEntry {
+                    let entry = ResEntry {
                         id: res,
                         mode,
                         qty,
@@ -1738,77 +1683,42 @@ impl ProofKernel {
                         byte_lo,
                         byte_hi,
                         live: true,
-                        consumed: false,
-                        active_shared: 0,
-                        active_mut: false,
+                        ..empty_res
                     };
-                    res_len += 1;
+                    append(&mut resources, &mut res_len, entry, violation)?;
                 }
-                ResourceOp::BorrowShared { src, loan, scope } => {
-                    if is_scope_closed(&closed_scopes[..closed_len], scope) {
-                        return Err(KernelError::ResourceViolation { op_index });
+                ResourceOp::BorrowShared { src, loan, scope }
+                | ResourceOp::BorrowMut { src, loan, scope } => {
+                    if closed.contains(&scope) || issued.iter().any(|l| l.active && l.loan == loan) {
+                        return Err(violation);
                     }
-                    let Some(r_idx) = find_live_res(&resources[..res_len], src) else {
-                        return Err(KernelError::ResourceViolation { op_index });
-                    };
-                    if resources[r_idx].consumed || resources[r_idx].active_mut
-                        || resources[r_idx].qty.is_erased()
-                    {
-                        return Err(KernelError::ResourceViolation { op_index });
+                    let src_idx = find_live_res(entries, src).ok_or(violation)?;
+                    let source = entries.get_mut(src_idx).ok_or(violation)?;
+                    if source.consumed || source.active_mut || source.qty.is_erased() {
+                        return Err(violation);
                     }
-                    if loan_len >= MAX_TRACKED_LOANS || find_active_loan(&loans[..loan_len], loan).is_some() {
-                        return Err(KernelError::ResourceViolation { op_index });
+                    let is_mut = matches!(op, ResourceOp::BorrowMut { .. });
+                    if is_mut {
+                        if !source.mode.is_exclusive() || source.active_shared > 0 {
+                            return Err(violation);
+                        }
+                        source.active_mut = true;
+                    } else {
+                        source.active_shared = source.active_shared.checked_add(1).ok_or(violation)?;
                     }
-                    resources[r_idx].active_shared += 1;
-                    loans[loan_len] = LoanEntry {
-                        loan,
-                        src_idx: r_idx,
-                        scope,
-                        is_mut: false,
-                        active: true,
-                    };
-                    loan_len += 1;
-                }
-                ResourceOp::BorrowMut { src, loan, scope } => {
-                    if is_scope_closed(&closed_scopes[..closed_len], scope) {
-                        return Err(KernelError::ResourceViolation { op_index });
-                    }
-                    let Some(r_idx) = find_live_res(&resources[..res_len], src) else {
-                        return Err(KernelError::ResourceViolation { op_index });
-                    };
-                    if resources[r_idx].consumed
-                        || resources[r_idx].qty.is_erased()
-                        || !resources[r_idx].mode.is_exclusive()
-                        || resources[r_idx].active_mut
-                        || resources[r_idx].active_shared > 0
-                    {
-                        return Err(KernelError::ResourceViolation { op_index });
-                    }
-                    if loan_len >= MAX_TRACKED_LOANS || find_active_loan(&loans[..loan_len], loan).is_some() {
-                        return Err(KernelError::ResourceViolation { op_index });
-                    }
-                    resources[r_idx].active_mut = true;
-                    loans[loan_len] = LoanEntry {
-                        loan,
-                        src_idx: r_idx,
-                        scope,
-                        is_mut: true,
-                        active: true,
-                    };
-                    loan_len += 1;
+                    let entry = LoanEntry { loan, src_idx, scope, is_mut, active: true };
+                    append(&mut loans, &mut loan_len, entry, violation)?;
                 }
                 ResourceOp::ReleaseLoan { loan } => {
-                    let Some(l_idx) = find_active_loan(&loans[..loan_len], loan) else {
-                        return Err(KernelError::ResourceViolation { op_index });
-                    };
-                    let entry = loans[l_idx];
-                    loans[l_idx].active = false;
+                    let entry = issued.iter_mut().find(|l| l.active && l.loan == loan)
+                        .ok_or(violation)?;
+                    let source = entries.get_mut(entry.src_idx).ok_or(violation)?;
                     if entry.is_mut {
-                        resources[entry.src_idx].active_mut = false;
+                        source.active_mut = false;
                     } else {
-                        resources[entry.src_idx].active_shared =
-                            resources[entry.src_idx].active_shared.saturating_sub(1);
+                        source.active_shared = source.active_shared.checked_sub(1).ok_or(violation)?;
                     }
+                    entry.active = false;
                 }
                 ResourceOp::SplitFrame {
                     whole,
@@ -1818,71 +1728,40 @@ impl ProofKernel {
                     right_group,
                     split_at,
                 } => {
-                    if left == right || left_group == right_group {
-                        return Err(KernelError::ResourceViolation { op_index });
+                    if left == right || left_group == right_group
+                        || find_live_res(entries, left).is_some()
+                        || find_live_res(entries, right).is_some()
+                    {
+                        return Err(violation);
                     }
-                    let Some(w_idx) = find_live_res(&resources[..res_len], whole) else {
-                        return Err(KernelError::ResourceViolation { op_index });
-                    };
-                    let w = resources[w_idx];
+                    let w_idx = find_live_res(entries, whole).ok_or(violation)?;
+                    let source = entries.get_mut(w_idx).ok_or(violation)?;
+                    let w = *source;
                     if w.consumed
                         || !w.mode.is_exclusive()
                         || w.active_mut
                         || w.active_shared > 0
                         || split_at < w.byte_lo
                         || split_at > w.byte_hi
-                        || res_len + 2 > MAX_TRACKED_RESOURCES
                     {
-                        return Err(KernelError::ResourceViolation { op_index });
-                    }
-                    if find_live_res(&resources[..res_len], left).is_some()
-                        || find_live_res(&resources[..res_len], right).is_some()
-                    {
-                        return Err(KernelError::ResourceViolation { op_index });
+                        return Err(violation);
                     }
                     // Consume `whole` linearly and materialize disjoint `left * right`.
-                    resources[w_idx].live = false;
-                    resources[w_idx].consumed = true;
-                    resources[res_len] = ResEntry {
-                        id: left,
-                        mode: w.mode,
-                        qty: w.qty,
-                        scope: w.scope,
-                        group: left_group,
-                        byte_lo: w.byte_lo,
-                        byte_hi: split_at,
-                        live: true,
-                        consumed: false,
-                        active_shared: 0,
-                        active_mut: false,
-                    };
-                    resources[res_len + 1] = ResEntry {
-                        id: right,
-                        mode: w.mode,
-                        qty: w.qty,
-                        scope: w.scope,
-                        group: right_group,
-                        byte_lo: split_at,
-                        byte_hi: w.byte_hi,
-                        live: true,
-                        consumed: false,
-                        active_shared: 0,
-                        active_mut: false,
-                    };
-                    res_len += 2;
+                    source.live = false;
+                    source.consumed = true;
+                    let lhs = ResEntry { id: left, group: left_group, byte_hi: split_at, ..w };
+                    let rhs = ResEntry { id: right, group: right_group, byte_lo: split_at, ..w };
+                    append(&mut resources, &mut res_len, lhs, violation)?;
+                    append(&mut resources, &mut res_len, rhs, violation)?;
                 }
                 ResourceOp::JoinFrame { left, right, whole, whole_group } => {
                     if left == right {
-                        return Err(KernelError::ResourceViolation { op_index });
+                        return Err(violation);
                     }
-                    let Some(l_idx) = find_live_res(&resources[..res_len], left) else {
-                        return Err(KernelError::ResourceViolation { op_index });
-                    };
-                    let Some(r_idx) = find_live_res(&resources[..res_len], right) else {
-                        return Err(KernelError::ResourceViolation { op_index });
-                    };
-                    let l = resources[l_idx];
-                    let r = resources[r_idx];
+                    let l_idx = find_live_res(entries, left).ok_or(violation)?;
+                    let r_idx = find_live_res(entries, right).ok_or(violation)?;
+                    let l = *entries.get(l_idx).ok_or(violation)?;
+                    let r = *entries.get(r_idx).ok_or(violation)?;
                     if l.consumed
                         || r.consumed
                         || l.active_mut
@@ -1894,121 +1773,86 @@ impl ProofKernel {
                         || l.byte_hi != r.byte_lo
                         || l.scope != r.scope
                         || l.group == r.group
-                        || find_live_res(&resources[..res_len], whole).is_some()
-                        || res_len >= MAX_TRACKED_RESOURCES
+                        || find_live_res(entries, whole).is_some()
                     {
-                        return Err(KernelError::ResourceViolation { op_index });
+                        return Err(violation);
                     }
-                    for other in &resources[..res_len] {
+                    for other in entries.iter() {
                         if other.live && other.id != left && other.id != right
                             && other.group != whole_group
                             && spans_overlap(l.byte_lo, r.byte_hi, other.byte_lo, other.byte_hi)
                         {
-                            return Err(KernelError::ResourceViolation { op_index });
+                            return Err(violation);
                         }
                     }
-                    resources[l_idx].live = false;
-                    resources[l_idx].consumed = true;
-                    resources[r_idx].live = false;
-                    resources[r_idx].consumed = true;
-                    resources[res_len] = ResEntry {
-                        id: whole,
-                        mode: l.mode,
-                        qty: l.qty,
-                        scope: l.scope,
-                        group: whole_group,
-                        byte_lo: l.byte_lo,
-                        byte_hi: r.byte_hi,
-                        live: true,
-                        consumed: false,
-                        active_shared: 0,
-                        active_mut: false,
-                    };
-                    res_len += 1;
+                    for idx in [l_idx, r_idx] {
+                        let source = entries.get_mut(idx).ok_or(violation)?;
+                        source.live = false;
+                        source.consumed = true;
+                    }
+                    let joined = ResEntry { id: whole, group: whole_group, byte_hi: r.byte_hi, ..l };
+                    append(&mut resources, &mut res_len, joined, violation)?;
                 }
                 ResourceOp::Consume { res } => {
-                    let Some(r_idx) = find_live_res(&resources[..res_len], res) else {
-                        return Err(KernelError::ResourceViolation { op_index });
-                    };
-                    if resources[r_idx].consumed
-                        || resources[r_idx].active_mut
-                        || resources[r_idx].active_shared > 0
-                    {
-                        return Err(KernelError::ResourceViolation { op_index });
+                    let r_idx = find_live_res(entries, res).ok_or(violation)?;
+                    let source = entries.get_mut(r_idx).ok_or(violation)?;
+                    if source.consumed || source.active_mut || source.active_shared > 0 {
+                        return Err(violation);
                     }
-                    resources[r_idx].live = false;
-                    resources[r_idx].consumed = true;
+                    source.live = false;
+                    source.consumed = true;
                 }
                 ResourceOp::EndScope { scope } => {
                     // Any active loan bound to or borrowing from `scope` MUST already be
                     // released before the region ends (prevents dangling arena escapes).
-                    let mut l = 0usize;
-                    while l < loan_len {
-                        if loans[l].active
-                            && (loans[l].scope == scope || resources[loans[l].src_idx].scope == scope)
-                        {
-                            return Err(KernelError::ResourceViolation { op_index });
+                    for loan in issued.iter().filter(|l| l.active) {
+                        let source = entries.get(loan.src_idx).ok_or(violation)?;
+                        if loan.scope == scope || source.scope == scope {
+                            return Err(violation);
                         }
-                        l += 1;
                     }
-                    let mut i = 0usize;
-                    while i < res_len {
-                        if resources[i].live && resources[i].scope == scope {
-                            if resources[i].qty == Qty::One && !resources[i].consumed {
-                                return Err(KernelError::ResourceViolation { op_index });
-                            }
-                            resources[i].live = false;
+                    for r in entries.iter_mut().filter(|r| r.live && r.scope == scope) {
+                        if r.qty == Qty::One && !r.consumed {
+                            return Err(violation);
                         }
-                        i += 1;
+                        r.live = false;
                     }
-                    if !is_scope_closed(&closed_scopes[..closed_len], scope) {
-                        if closed_len >= MAX_TRACKED_RESOURCES {
-                            return Err(KernelError::ResourceViolation { op_index });
-                        }
-                        closed_scopes[closed_len] = scope;
-                        closed_len += 1;
+                    if !closed.contains(&scope) {
+                        append(&mut closed_scopes, &mut closed_len, scope, violation)?;
                     }
                 }
             }
         }
 
-        let end_idx = u32::try_from(ops.len()).unwrap_or(u32::MAX);
+        let violation = KernelError::ResourceViolation { op_index: end_idx };
         // Verify no active loans leaked past end of trace.
-        let mut l = 0usize;
-        while l < loan_len {
-            if loans[l].active {
-                return Err(KernelError::ResourceViolation { op_index: end_idx });
-            }
-            l += 1;
+        if loans.get(..loan_len).ok_or(violation)?.iter().any(|loan| loan.active) {
+            return Err(violation);
         }
 
         // Bijective boundary verification: every declared boundary slot MUST match a surviving
         // live resource with identical `(res, mode, qty, scope, disjoint_group)`.
+        let entries = resources.get(..res_len).ok_or(violation)?;
         for slot in boundary.slots.as_slice() {
-            let Some(r_idx) = find_live_res(&resources[..res_len], slot.res) else {
-                return Err(KernelError::ResourceViolation { op_index: end_idx });
-            };
-            let r = resources[r_idx];
+            let r_idx = find_live_res(entries, slot.res).ok_or(violation)?;
+            let r = entries.get(r_idx).ok_or(violation)?;
             if r.mode != slot.mode
                 || r.qty != slot.qty
                 || r.scope != slot.scope
                 || r.group != slot.disjoint_group
             {
-                return Err(KernelError::ResourceViolation { op_index: end_idx });
+                return Err(violation);
             }
         }
 
         // Every surviving live `Qty::One` resource MUST be accounted for in the boundary.
-        let mut i = 0usize;
-        while i < res_len {
-            let r = resources[i];
+        for r in entries {
             if r.live && r.qty == Qty::One && !r.consumed {
                 let exported = boundary.slots.as_slice().iter().any(|s| s.res == r.id);
                 if !exported {
-                    return Err(KernelError::ResourceViolation { op_index: end_idx });
+                    return Err(violation);
                 }
             }
-            i += 1;
         }
 
         Ok(VerifiedResource { ops_checked: end_idx, digest: proof.digest })
@@ -2077,8 +1921,10 @@ impl ProofKernel {
     }
 
     /// Verifies cross-game composition across the canonical [`VerifiedMemSafety`] waist in
-    /// one pass with **0 wrapper allocations and 0 runtime tag bytes**. Sorted
-    /// outlives pairs allow logarithmic lookup per cross-scope binding.
+    /// one pass with **0 wrapper allocations and 0 runtime tag bytes**. Supply
+    /// outlives pairs in lexicographic order for logarithmic lookup per cross-scope
+    /// binding. Unsorted pairs require a linear scan per lookup, up to
+    /// O(bindings × outlives pairs) work.
     ///
     /// Proves that a caller (e.g. `BorrowGame`) can safely invoke any sequence of callees (e.g.
     /// `RegionGame` helper + `SepLogicGame` kernel) while preserving:
@@ -2122,33 +1968,24 @@ impl ProofKernel {
             h.update(call.callee.proof.proof_digest.as_bytes());
 
             let callee_slots = call.callee.proof.abi_boundary.slots.as_slice();
-            let mut used_in_call_shared = [false; MAX_BOUNDARY_SLOTS];
-            let mut used_in_call_excl = [false; MAX_BOUNDARY_SLOTS];
-            let mut callee_slot_bound = [false; MAX_BOUNDARY_SLOTS];
+            let mut used_in_call = [None::<AccessMode>; MAX_BOUNDARY_SLOTS];
+            // A group is present exactly when its callee slot has been bound.
             let mut caller_groups = [None; MAX_BOUNDARY_SLOTS];
+            let groups = caller_groups.get_mut(..callee_slots.len())
+                .ok_or(KernelError::InvalidBoundaryContract)?;
 
             for &binding in call.bindings {
                 let c_idx = usize::from(binding.caller_slot);
                 let k_idx = usize::from(binding.callee_slot);
-                let Some(&c_slot) = caller_slots.get(c_idx) else {
-                    return Err(KernelError::InvalidCallSlot {
-                        caller_slot: binding.caller_slot,
-                        callee_slot: binding.callee_slot,
-                    });
+                let invalid_slot = KernelError::InvalidCallSlot {
+                    caller_slot: binding.caller_slot,
+                    callee_slot: binding.callee_slot,
                 };
-                let Some(&k_slot) = callee_slots.get(k_idx) else {
-                    return Err(KernelError::InvalidCallSlot {
-                        caller_slot: binding.caller_slot,
-                        callee_slot: binding.callee_slot,
-                    });
-                };
-                if callee_slot_bound[k_idx] {
-                    return Err(KernelError::InvalidCallSlot {
-                        caller_slot: binding.caller_slot,
-                        callee_slot: binding.callee_slot,
-                    });
+                let c_slot = caller_slots.get(c_idx).ok_or(invalid_slot)?;
+                let k_slot = callee_slots.get(k_idx).ok_or(invalid_slot)?;
+                if groups.get(k_idx).ok_or(invalid_slot)?.is_some() {
+                    return Err(invalid_slot);
                 }
-                callee_slot_bound[k_idx] = true;
 
                 // 1. Verified scope / liveness outlives check.
                 let pair = (c_slot.scope, k_slot.scope);
@@ -2191,28 +2028,25 @@ impl ProofKernel {
 
                 // 4. Simultaneous aliasing check inside this call's argument list.
                 // Shared aliases cannot establish distinct disjoint classes either.
-                for (other, group) in callee_slots.iter().zip(caller_groups.iter()) {
+                for (other, group) in callee_slots.iter().zip(groups.iter()) {
                     if *group == Some(c_slot.disjoint_group)
                         && other.disjoint_group != k_slot.disjoint_group
                     {
                         return Err(KernelError::CrossGameAliasViolation { res: c_slot.res });
                     }
                 }
-                caller_groups[k_idx] = Some(c_slot.disjoint_group);
-                if k_slot.mode.is_exclusive() {
-                    if used_in_call_excl[c_idx] || used_in_call_shared[c_idx] {
+                *groups.get_mut(k_idx).ok_or(invalid_slot)? = Some(c_slot.disjoint_group);
+                let usage = used_in_call.get_mut(c_idx).ok_or(invalid_slot)?;
+                if let Some(previous) = *usage {
+                    if previous.is_exclusive() || k_slot.mode.is_exclusive() {
                         return Err(KernelError::CrossGameAliasViolation { res: c_slot.res });
                     }
-                    used_in_call_excl[c_idx] = true;
-                } else {
-                    if used_in_call_excl[c_idx] {
-                        return Err(KernelError::CrossGameAliasViolation { res: c_slot.res });
-                    }
-                    used_in_call_shared[c_idx] = true;
                 }
+                *usage = Some(k_slot.mode);
 
                 // 5. Linear consumption across sequential calls.
-                if caller_consumed[c_idx] {
+                let consumed = caller_consumed.get_mut(c_idx).ok_or(invalid_slot)?;
+                if *consumed {
                     return Err(KernelError::LinearDuplicated {
                         binding: u16::from(binding.caller_slot),
                     });
@@ -2220,12 +2054,9 @@ impl ProofKernel {
                 if k_slot.mode == AccessMode::OwnedConsume {
                     // A move cannot discard or duplicate a linear obligation.
                     if c_slot.qty == Qty::One && k_slot.qty != Qty::One {
-                        return Err(KernelError::InvalidCallSlot {
-                            caller_slot: binding.caller_slot,
-                            callee_slot: binding.callee_slot,
-                        });
+                        return Err(invalid_slot);
                     }
-                    caller_consumed[c_idx] = true;
+                    *consumed = true;
                 }
 
                 h.update(&[binding.caller_slot, binding.callee_slot]);
@@ -2234,15 +2065,11 @@ impl ProofKernel {
             }
 
             // Every callee boundary slot MUST be supplied by the caller.
-            let mut k = 0usize;
-            while k < callee_slots.len() {
-                if !callee_slot_bound[k] {
-                    return Err(KernelError::InvalidCallSlot {
-                        caller_slot: u8::MAX,
-                        callee_slot: u8::try_from(k).unwrap_or(u8::MAX),
-                    });
-                }
-                k += 1;
+            if let Some(k) = groups.iter().position(Option::is_none) {
+                return Err(KernelError::InvalidCallSlot {
+                    caller_slot: u8::MAX,
+                    callee_slot: u8::try_from(k).map_err(|_| KernelError::InvalidBoundaryContract)?,
+                });
             }
         }
 
@@ -2258,39 +2085,23 @@ impl ProofKernel {
 }
 
 // ---------------------------------------------------------------------------
-// Internal Linear Helpers (Zero Search, Zero Allocation)
+// Boundary and Horn-clause helpers
 // ---------------------------------------------------------------------------
-
-fn find_binding(ids: &[u16], target: u16) -> Option<usize> {
-    let mut i = 0usize;
-    while i < ids.len() {
-        if ids[i] == target {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
 
 /// Checks boundary contract well-formedness: unique `ResourceId`s and pairwise distinct
 /// `DisjointClass` across all exclusive/owned slots.
 pub(crate) fn conflicting_slot(boundary: &BoundaryContract) -> Option<ResourceId> {
-    let slots = boundary.slots.as_slice();
-    let mut i = 0usize;
-    while i < slots.len() {
-        let mut j = i + 1;
-        while j < slots.len() {
-            if slots[i].res == slots[j].res {
-                return Some(slots[j].res);
-            }
-            if (slots[i].mode.is_exclusive() || slots[j].mode.is_exclusive())
-                && slots[i].disjoint_group == slots[j].disjoint_group
+    let mut slots = boundary.slots.as_slice();
+    while let Some((slot, remaining)) = slots.split_first() {
+        for other in remaining {
+            if slot.res == other.res
+                || ((slot.mode.is_exclusive() || other.mode.is_exclusive())
+                    && slot.disjoint_group == other.disjoint_group)
             {
-                return Some(slots[j].res);
+                return Some(other.res);
             }
-            j += 1;
         }
-        i += 1;
+        slots = remaining;
     }
     None
 }
@@ -2304,12 +2115,10 @@ pub(crate) fn unify_atom(
     if atom.rel != fact.rel || atom.arity != fact.arity || !fact.is_canonical() {
         return false;
     }
-    let n = usize::from(atom.arity);
-    let mut i = 0usize;
-    while i < n {
-        match atom.args[i] {
+    for (&pattern, &arg) in atom.args.iter().zip(fact.args_slice()) {
+        match pattern {
             ArgPattern::Const(c) => {
-                if fact.args[i] != c {
+                if arg != c {
                     return false;
                 }
             }
@@ -2320,17 +2129,16 @@ pub(crate) fn unify_atom(
                 };
                 match *slot {
                     Some(bound) => {
-                        if bound != fact.args[i] {
+                        if bound != arg {
                             return false;
                         }
                     }
                     None => {
-                        *slot = Some(fact.args[i]);
+                        *slot = Some(arg);
                     }
                 }
             }
         }
-        i += 1;
     }
     true
 }
@@ -2341,20 +2149,12 @@ pub(crate) fn instantiate_atom(
     env: &[Option<u32>; MAX_RULE_VARS],
 ) -> Option<Fact> {
     let mut args = [0u32; MAX_ARITY];
-    let n = usize::from(atom.arity);
-    if n > MAX_ARITY {
-        return None;
-    }
-    let mut i = 0usize;
-    while i < n {
-        match atom.args[i] {
-            ArgPattern::Const(c) => args[i] = c,
-            ArgPattern::Var(v) => {
-                let val = (*env.get(usize::from(v))?)?;
-                args[i] = val;
-            }
-        }
-        i += 1;
+    let patterns = atom.args.get(..usize::from(atom.arity))?;
+    for (arg, &pattern) in args.iter_mut().zip(patterns) {
+        *arg = match pattern {
+            ArgPattern::Const(c) => c,
+            ArgPattern::Var(v) => (*env.get(usize::from(v))?)?,
+        };
     }
     Some(Fact { rel: atom.rel, arity: atom.arity, args })
 }

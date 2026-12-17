@@ -1,8 +1,12 @@
 //! 4 Pluggable Library "Games" Built Over the Solver Basis -> Canonical [`MemSafetyProof`].
 //!
 //! Each game is an **untrusted library** over [`EgglogEngine`], [`ResourceSolver`], and
-//! [`ArithOracle`] that compiles its domain rules into certificates verified in linear time by
-//! the exact same immutable [`ProofKernel`]:
+//! [`ArithOracle`] that compiles its domain rules into certificates checked by the same
+//! immutable [`ProofKernel`]. Lookup cost depends on the ordering of rules and assumptions.
+//!
+//! The borrow, region and separation examples supply their own `*_WELL_FORMED` facts.
+//! The kernel checks the derivation of `MEM_SAFE` from those assumptions. A consumer
+//! must independently validate the premises and rules before trusting that result.
 //!
 //! 1. **[`RustTraitGame`]:** trait impl resolution, supertrait & blanket-impl Horn clauses,
 //!    coherence overlap detection (`C1 != C2`), AND e-graph congruence closure for associated-type
@@ -182,8 +186,8 @@ impl RustTraitGame {
         Ok(())
     }
 
-    /// Resolves `query`, rejects any coherence overlap, extracts the [`ProofTree`], and verifies
-    /// it linearly via [`ProofKernel::verify_proof_tree`].
+    /// Resolves `query`, rejects any coherence overlap, extracts the [`crate::kernel::ProofTree`],
+    /// and verifies it via [`ProofKernel::verify_proof_tree`].
     pub fn solve_and_verify(
         query: &TraitQuery<'_>,
     ) -> Result<VerifiedDerivation, GameError> using alloc: Alloc<'_> {
@@ -319,6 +323,11 @@ pub struct BorrowProgram<'a> {
     /// `(place_id, move_pt)` move events.
     pub moves: &'a [(u32, u32)],
     /// `(place_id, use_pt)` use events, including accesses through a loan.
+    /// These pairs drive move checks but carry no loan ID. During an exclusive
+    /// loan, a direct access and a use through the loan look identical here.
+    /// Callers must independently establish that each such use goes through
+    /// the owning loan on every incoming path. CFG propagation only establishes
+    /// that a loan may be live at a point.
     pub uses: &'a [(u32, u32)],
     /// Boundary resource slots exported by this function.
     pub boundary_slots: &'a [ResourceSlot],

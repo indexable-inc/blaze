@@ -65,9 +65,10 @@ impl ValidRange {
         if diff == 0 {
             return Some(0);
         }
-        let bits_u32 = 64u32 - diff.leading_zeros();
+        let bits_u32 = u64::BITS.saturating_sub(diff.leading_zeros());
         // `diff` is a non-zero `u64`, so `bits_u32` is strictly in `1..=64`.
-        Some(bits_u32.to_le_bytes()[0])
+        let [width, _, _, _] = bits_u32.to_le_bytes();
+        Some(width)
     }
 
     /// True if `value` lies within `[self.min, self.max]`.
@@ -247,15 +248,17 @@ pub struct HotColdPlan {
 
 impl HotColdPlan {
     /// Slice of tightly packed fields assigned to `HotPart`.
+    /// Returns an empty slice if the public count exceeds capacity.
     #[inline]
     pub fn hot_slice(&self) -> &[PackedField] {
-        &self.hot_fields[..self.hot_count]
+        crate::active_prefix(&self.hot_fields, self.hot_count)
     }
 
     /// Slice of cold fields separated into `ColdPart`.
+    /// Returns an empty slice if the public count exceeds capacity.
     #[inline]
     pub fn cold_slice(&self) -> &[PackedField] {
-        &self.cold_fields[..self.cold_count]
+        crate::active_prefix(&self.cold_fields, self.cold_count)
     }
 }
 
@@ -289,9 +292,10 @@ pub struct SoaPlan {
 
 impl SoaPlan {
     /// Deterministic ordered slice of synthesized SoA columns (hot columns first by weight).
+    /// Returns an empty slice if the public count exceeds capacity.
     #[inline]
     pub fn columns_slice(&self) -> &[SoaColumn] {
-        &self.columns[..self.column_count]
+        crate::active_prefix(&self.columns, self.column_count)
     }
 }
 
@@ -340,15 +344,17 @@ pub struct BitPackPlan {
 
 impl BitPackPlan {
     /// Slice of bit-packed field placements.
+    /// Returns an empty slice if the public count exceeds capacity.
     #[inline]
     pub fn fields_slice(&self) -> &[BitPackedField] {
-        &self.fields[..self.field_count]
+        crate::active_prefix(&self.fields, self.field_count)
     }
 
     /// Slice of integer words backing the bit-packed fields.
+    /// Returns an empty slice if the public count exceeds capacity.
     #[inline]
     pub fn words_slice(&self) -> &[PackedWord] {
-        &self.words[..self.word_count]
+        crate::active_prefix(&self.words, self.word_count)
     }
 }
 
@@ -420,11 +426,9 @@ pub fn synthesize_layout(
     let mut orig_offsets = [0u32; MAX_FIELDS];
     let mut cursor = 0u32;
     let mut orig_align = 1u32;
-    let mut fi = 0usize;
-    while fi < field_count {
-        let field = decl.fields[fi];
+    for (fi, field) in decl.fields.iter().enumerate() {
         let field_idx_u16 = u16::try_from(fi).map_err(|_| LayoutError::LayoutOverflow)?;
-        if !field.align.is_power_of_two() || field.byte_size % field.align != 0 {
+        if !field.align.is_power_of_two() || field.byte_size.checked_rem(field.align) != Some(0) {
             return Err(LayoutError::InvalidAlignment {
                 field_idx: field_idx_u16,
                 align: field.align,
@@ -442,25 +446,24 @@ pub fn synthesize_layout(
             // signed domain needs a sign bit plus both endpoint magnitudes
             // (complement negative endpoints for two's complement).
             let bits = if range.min < 0 {
-                65 - (!range.min).max(range.max).leading_zeros()
+                65u32.saturating_sub((!range.min).max(range.max).leading_zeros())
             } else {
-                (64 - range.max.leading_zeros()).max(1)
+                64u32.saturating_sub(range.max.leading_zeros()).max(1)
             };
             if u64::from(bits) > u64::from(field.byte_size) * 8 {
                 return Err(LayoutError::RangeExceedsFieldWidth {
                     field_idx: field_idx_u16,
                     required_bits: u8::try_from(bits).map_err(|_| LayoutError::LayoutOverflow)?,
-                    field_bits: field.byte_size * 8,
+                    field_bits: field.byte_size.checked_mul(8).ok_or(LayoutError::LayoutOverflow)?,
                 });
             }
         }
         let aligned = align_up(cursor, field.align)?;
-        orig_offsets[fi] = aligned;
+        *orig_offsets.get_mut(fi).ok_or(LayoutError::LayoutOverflow)? = aligned;
         cursor = aligned.checked_add(field.byte_size).ok_or(LayoutError::LayoutOverflow)?;
         if field.align > orig_align {
             orig_align = field.align;
         }
-        fi += 1;
     }
     let orig_struct_bytes = align_up(cursor, orig_align)?;
 
@@ -478,90 +481,59 @@ pub fn synthesize_layout(
                 field_count,
             });
         }
-        let mut slot = None;
-        let mut li = 0usize;
-        while li < loop_count {
-            if loop_ids[li] == sample.loop_id {
-                slot = Some(li);
-                break;
-            }
-            li += 1;
-        }
+        let slot = loop_ids.iter().take(loop_count).position(|&id| id == sample.loop_id);
         let l_idx = match slot {
             Some(idx) => idx,
             None => {
-                if loop_count >= MAX_LOOPS {
-                    return Err(LayoutError::TooManyLoops {
-                        count: loop_count + 1,
-                        max: MAX_LOOPS,
-                    });
-                }
                 let idx = loop_count;
-                loop_ids[idx] = sample.loop_id;
-                loop_count += 1;
+                loop_count = loop_count.checked_add(1).ok_or(LayoutError::LayoutOverflow)?;
+                *loop_ids.get_mut(idx).ok_or(LayoutError::TooManyLoops {
+                    count: loop_count,
+                    max: MAX_LOOPS,
+                })? = sample.loop_id;
                 idx
             }
         };
-        loop_field_weights[l_idx][f_idx] =
-            loop_field_weights[l_idx][f_idx].saturating_add(sample.weight);
-        field_weights[f_idx] = field_weights[f_idx].saturating_add(sample.weight);
+        let weight = loop_field_weights.get_mut(l_idx)
+            .and_then(|row| row.get_mut(f_idx)).ok_or(LayoutError::LayoutOverflow)?;
+        *weight = weight.saturating_add(sample.weight);
+        let total = field_weights.get_mut(f_idx).ok_or(LayoutError::LayoutOverflow)?;
+        *total = total.saturating_add(sample.weight);
     }
 
-    // 3. Build symmetric co-access affinity graph across all loops.
+    // 3. Compute each unordered pair once. Keep the first pair on equal weights.
     let mut affinity = [[0u64; MAX_FIELDS]; MAX_FIELDS];
-    let mut li = 0usize;
-    while li < loop_count {
-        let mut a = 0usize;
-        while a < field_count {
-            let wa = loop_field_weights[li][a];
-            if wa > 0 {
-                let mut b = a + 1;
-                while b < field_count {
-                    let wb = loop_field_weights[li][b];
-                    if wb > 0 {
-                        let co = if wa < wb { wa } else { wb };
-                        affinity[a][b] = affinity[a][b].saturating_add(co);
-                        affinity[b][a] = affinity[b][a].saturating_add(co);
-                    }
-                    b += 1;
-                }
-            }
-            a += 1;
-        }
-        li += 1;
-    }
-
     let mut strongest_affinity: Option<AffinityPair> = None;
-    let mut a = 0usize;
-    while a < field_count {
-        let mut b = a + 1;
-        while b < field_count {
-            let w = affinity[a][b];
-            if w > 0 {
-                let better = match strongest_affinity {
-                    None => true,
-                    Some(prev) => w > prev.weight,
-                };
-                if better {
-                    let fa = u16::try_from(a).map_err(|_| LayoutError::LayoutOverflow)?;
-                    let fb = u16::try_from(b).map_err(|_| LayoutError::LayoutOverflow)?;
-                    strongest_affinity = Some(AffinityPair { field_a: fa, field_b: fb, weight: w });
+    for weights in loop_field_weights.iter().take(loop_count) {
+        for (a, &wa) in weights.iter().take(field_count).enumerate() {
+            if wa > 0 {
+                for (b, &wb) in weights.iter().take(field_count).enumerate() {
+                    if a < b && wb > 0 {
+                        let entry = affinity.get_mut(a).and_then(|row| row.get_mut(b))
+                            .ok_or(LayoutError::LayoutOverflow)?;
+                        let sum = entry.saturating_add(wa.min(wb));
+                        *entry = sum;
+                        *affinity.get_mut(b).and_then(|row| row.get_mut(a))
+                            .ok_or(LayoutError::LayoutOverflow)? = sum;
+                    }
                 }
             }
-            b += 1;
         }
-        a += 1;
+    }
+    for (a, row) in affinity.iter().take(field_count).enumerate() {
+        for (b, &weight) in row.iter().take(field_count).enumerate() {
+            if a < b && weight > strongest_affinity.map_or(0, |prev| prev.weight) {
+                strongest_affinity = Some(AffinityPair {
+                    field_a: u16::try_from(a).map_err(|_| LayoutError::LayoutOverflow)?,
+                    field_b: u16::try_from(b).map_err(|_| LayoutError::LayoutOverflow)?,
+                    weight,
+                });
+            }
+        }
     }
 
     // 4. Partition fields into Hot vs Cold using PGO weights.
-    let mut max_field_weight = 0u64;
-    let mut i = 0usize;
-    while i < field_count {
-        if field_weights[i] > max_field_weight {
-            max_field_weight = field_weights[i];
-        }
-        i += 1;
-    }
+    let max_field_weight = field_weights.iter().copied().max().ok_or(LayoutError::EmptyType)?;
 
     let mut is_hot = [false; MAX_FIELDS];
     let mut hot_indices = [0usize; MAX_FIELDS];
@@ -569,9 +541,8 @@ pub fn synthesize_layout(
     let mut cold_indices = [0usize; MAX_FIELDS];
     let mut cold_len = 0usize;
 
-    let mut idx = 0usize;
-    while idx < field_count {
-        let w = field_weights[idx];
+    let mut raw_hot_bytes = 0u32;
+    for (idx, ((field, &w), hot)) in decl.fields.iter().zip(&field_weights).zip(&mut is_hot).enumerate() {
         let qualifies_hot = if max_field_weight == 0 {
             true
         } else if w == 0 {
@@ -582,45 +553,29 @@ pub fn synthesize_layout(
                 u128::from(max_field_weight).saturating_mul(u128::from(config.hot_threshold_bps));
             lhs >= rhs
         };
-        if qualifies_hot {
-            is_hot[idx] = true;
-            hot_indices[hot_len] = idx;
-            hot_len += 1;
+        *hot = qualifies_hot;
+        let (indices, len) = if qualifies_hot {
+            raw_hot_bytes = raw_hot_bytes.checked_add(field.byte_size).ok_or(LayoutError::LayoutOverflow)?;
+            (&mut hot_indices, &mut hot_len)
         } else {
-            cold_indices[cold_len] = idx;
-            cold_len += 1;
-        }
-        idx += 1;
+            (&mut cold_indices, &mut cold_len)
+        };
+        *indices.get_mut(*len).ok_or(LayoutError::LayoutOverflow)? = idx;
+        *len = len.checked_add(1).ok_or(LayoutError::LayoutOverflow)?;
     }
 
-    // Order hot fields:
-    // - If all hot raw bytes fit inside one cache line, sort by descending alignment (ties broken
-    //   by descending weight, then original field index) for zero alignment waste inside one line.
-    // - Otherwise, cluster by descending co-access affinity within cache-line buckets, then pack
-    //   each cluster by descending alignment.
-    let mut raw_hot_bytes = 0u32;
-    let mut hi = 0usize;
-    while hi < hot_len {
-        raw_hot_bytes = raw_hot_bytes.saturating_add(decl.fields[hot_indices[hi]].byte_size);
-        hi += 1;
-    }
+    // Cluster by affinity only if the hot fields exceed a single cache line.
+    let hot = hot_indices.get_mut(..hot_len).ok_or(LayoutError::LayoutOverflow)?;
+    let cold = cold_indices.get_mut(..cold_len).ok_or(LayoutError::LayoutOverflow)?;
     if raw_hot_bytes <= config.cache_line_bytes {
-        sort_by_align_then_weight(&mut hot_indices[..hot_len], decl.fields, &field_weights);
+        sort_by_align_then_weight(hot, decl.fields, &field_weights)?;
     } else {
-        order_by_affinity_clusters(
-            &mut hot_indices[..hot_len],
-            decl.fields,
-            &field_weights,
-            &affinity,
-            config.cache_line_bytes,
-        );
+        order_by_affinity_clusters(hot, decl.fields, &field_weights, &affinity, config.cache_line_bytes)?;
     }
-    sort_by_align_then_weight(&mut cold_indices[..cold_len], decl.fields, &field_weights);
+    sort_by_align_then_weight(cold, decl.fields, &field_weights)?;
 
-    let (hot_fields, hot_part_bytes, hot_part_align) =
-        pack_field_subset(&hot_indices[..hot_len], decl.fields)?;
-    let (cold_fields, cold_part_bytes, cold_part_align) =
-        pack_field_subset(&cold_indices[..cold_len], decl.fields)?;
+    let (hot_fields, hot_part_bytes, hot_part_align) = pack_field_subset(hot, decl.fields)?;
+    let (cold_fields, cold_part_bytes, cold_part_align) = pack_field_subset(cold, decl.fields)?;
 
     // 5. Build BitPackPlan over all bounded fields.
     let bit_pack = synthesize_bit_pack(decl.fields)?;
@@ -642,9 +597,9 @@ pub fn synthesize_layout(
         decl,
         &orig_offsets,
         orig_struct_bytes,
-        &hot_fields[..hot_len],
+        hot_fields.get(..hot_len).ok_or(LayoutError::LayoutOverflow)?,
         hot_part_bytes,
-        &cold_fields[..cold_len],
+        cold_fields.get(..cold_len).ok_or(LayoutError::LayoutOverflow)?,
         cold_part_bytes,
         loop_count,
         &loop_ids,
@@ -686,7 +641,10 @@ pub fn synthesize_layout(
 }
 
 fn align_up(val: u32, align: u32) -> Result<u32, LayoutError> {
-    let mask = align - 1;
+    if !align.is_power_of_two() {
+        return Err(LayoutError::LayoutOverflow);
+    }
+    let mask = align.checked_sub(1).ok_or(LayoutError::LayoutOverflow)?;
     val.checked_add(mask).map(|v| v & !mask).ok_or(LayoutError::LayoutOverflow)
 }
 
@@ -694,32 +652,20 @@ fn sort_by_align_then_weight(
     indices: &mut [usize],
     fields: &[FieldDecl<'_>],
     weights: &[u64; MAX_FIELDS],
-) {
-    let mut i = 1usize;
-    while i < indices.len() {
-        let key = indices[i];
-        let mut j = i;
-        while j > 0 {
-            let prev = indices[j - 1];
-            let key_better = match fields[key].align.cmp(&fields[prev].align) {
-                core::cmp::Ordering::Greater => true,
-                core::cmp::Ordering::Less => false,
-                core::cmp::Ordering::Equal => match weights[key].cmp(&weights[prev]) {
-                    core::cmp::Ordering::Greater => true,
-                    core::cmp::Ordering::Less => false,
-                    core::cmp::Ordering::Equal => key < prev,
-                },
-            };
-            if key_better {
-                indices[j] = prev;
-                j -= 1;
-            } else {
-                break;
-            }
-        }
-        indices[j] = key;
-        i += 1;
+) -> Result<(), LayoutError> {
+    use core::cmp::Reverse;
+    let mut ranked = [(Reverse(0u32), Reverse(0u64), 0usize); MAX_FIELDS];
+    let keys = ranked.get_mut(..indices.len()).ok_or(LayoutError::LayoutOverflow)?;
+    for (key, &idx) in keys.iter_mut().zip(indices.iter()) {
+        let field = fields.get(idx).ok_or(LayoutError::LayoutOverflow)?;
+        let weight = *weights.get(idx).ok_or(LayoutError::LayoutOverflow)?;
+        *key = (Reverse(field.align), Reverse(weight), idx);
     }
+    keys.sort_unstable();
+    for (dst, &(_, _, idx)) in indices.iter_mut().zip(keys.iter()) {
+        *dst = idx;
+    }
+    Ok(())
 }
 
 fn order_by_affinity_clusters(
@@ -728,99 +674,65 @@ fn order_by_affinity_clusters(
     weights: &[u64; MAX_FIELDS],
     affinity: &[[u64; MAX_FIELDS]; MAX_FIELDS],
     cache_line_bytes: u32,
-) {
-    let len = indices.len();
-    if len <= 1 {
-        return;
-    }
+) -> Result<(), LayoutError> {
     let mut used = [false; MAX_FIELDS];
     let mut ordered = [0usize; MAX_FIELDS];
     let mut out_len = 0usize;
 
-    while out_len < len {
-        // Seed a new cache-line cluster with the highest-weight remaining field.
-        let mut seed_pos = 0usize;
-        let mut found = false;
-        let mut i = 0usize;
-        while i < len {
-            if !used[i] {
-                if !found {
-                    seed_pos = i;
-                    found = true;
-                } else {
-                    let cur = indices[i];
-                    let best = indices[seed_pos];
-                    if weights[cur] > weights[best]
-                        || (weights[cur] == weights[best] && fields[cur].align > fields[best].align)
-                    {
-                        seed_pos = i;
-                    }
-                }
-            }
-            i += 1;
-        }
-        if !found {
-            break;
-        }
+    while out_len < indices.len() {
         let cluster_start = out_len;
-        let seed_field = indices[seed_pos];
-        used[seed_pos] = true;
-        ordered[out_len] = seed_field;
-        out_len += 1;
-        let mut cluster_bytes = fields[seed_field].byte_size;
+        let mut cluster_bytes = 0u32;
         let mut affinity_sums = [0u64; MAX_FIELDS];
+        let mut newest: Option<usize> = None;
 
-        // Greedily add remaining fields with highest affinity to the current cluster while
-        // fitting within one cache line.
-        while out_len < len && cluster_bytes < cache_line_bytes {
-            let mut next_pos: Option<usize> = None;
-            let mut best_aff = 0u64;
-            let mut cand_i = 0usize;
-            while cand_i < len {
-                if !used[cand_i] {
-                    let cand_f = indices[cand_i];
-                    if fields[cand_f].byte_size <= cache_line_bytes - cluster_bytes {
-                        // Remaining space only shrinks. Each eligible candidate
-                        // has already seen every member except the newest one.
-                        let aff_sum = affinity_sums[cand_f]
-                            .saturating_add(affinity[cand_f][ordered[out_len - 1]]);
-                        affinity_sums[cand_f] = aff_sum;
-                        let better = match next_pos {
-                            None => true,
-                            Some(prev_pos) => {
-                                let prev_f = indices[prev_pos];
-                                aff_sum > best_aff
-                                    || (aff_sum == best_aff && weights[cand_f] > weights[prev_f])
+        // Seed by weight then alignment. Subsequent picks maximize total affinity,
+        // then weight. In both cases keep the first input position on ties.
+        while out_len < indices.len() && cluster_bytes < cache_line_bytes {
+            let mut best = None;
+            let mut best_rank = (0u64, 0u64);
+            let remaining = cache_line_bytes.checked_sub(cluster_bytes)
+                .ok_or(LayoutError::LayoutOverflow)?;
+            for (pos, (&idx, &taken)) in indices.iter().zip(&used).enumerate() {
+                if !taken {
+                    let field = fields.get(idx).ok_or(LayoutError::LayoutOverflow)?;
+                    if newest.is_none() || field.byte_size <= remaining {
+                        let weight = *weights.get(idx).ok_or(LayoutError::LayoutOverflow)?;
+                        let rank = match newest {
+                            None => (weight, u64::from(field.align)),
+                            Some(last) => {
+                                // Free space only shrinks, so every eligible field has
+                                // seen every previous cluster member except the latest.
+                                let delta = *affinity.get(idx).and_then(|row| row.get(last))
+                                    .ok_or(LayoutError::LayoutOverflow)?;
+                                let sum = affinity_sums.get_mut(idx).ok_or(LayoutError::LayoutOverflow)?;
+                                *sum = sum.saturating_add(delta);
+                                (*sum, weight)
                             }
                         };
-                        if better {
-                            best_aff = aff_sum;
-                            next_pos = Some(cand_i);
+                        if best.is_none() || rank > best_rank {
+                            best = Some((pos, idx, field.byte_size));
+                            best_rank = rank;
                         }
                     }
                 }
-                cand_i += 1;
             }
-            match next_pos {
-                Some(pos) => {
-                    let picked = indices[pos];
-                    used[pos] = true;
-                    ordered[out_len] = picked;
-                    out_len += 1;
-                    cluster_bytes = cluster_bytes.saturating_add(fields[picked].byte_size);
-                }
-                None => break,
-            }
+            let Some((pos, idx, bytes)) = best else { break };
+            *used.get_mut(pos).ok_or(LayoutError::LayoutOverflow)? = true;
+            *ordered.get_mut(out_len).ok_or(LayoutError::LayoutOverflow)? = idx;
+            out_len = out_len.checked_add(1).ok_or(LayoutError::LayoutOverflow)?;
+            cluster_bytes = cluster_bytes.checked_add(bytes).ok_or(LayoutError::LayoutOverflow)?;
+            newest = Some(idx);
         }
-        // Sort inside the cache-line cluster by descending alignment to eliminate intra-line padding.
-        sort_by_align_then_weight(&mut ordered[cluster_start..out_len], fields, weights);
+        if out_len == cluster_start {
+            return Err(LayoutError::LayoutOverflow);
+        }
+        let cluster = ordered.get_mut(cluster_start..out_len).ok_or(LayoutError::LayoutOverflow)?;
+        sort_by_align_then_weight(cluster, fields, weights)?;
     }
-
-    let mut i = 0usize;
-    while i < len {
-        indices[i] = ordered[i];
-        i += 1;
+    for (dst, idx) in indices.iter_mut().zip(ordered) {
+        *dst = idx;
     }
+    Ok(())
 }
 
 fn pack_field_subset(
@@ -830,18 +742,15 @@ fn pack_field_subset(
     let mut packed = [PackedField::EMPTY; MAX_FIELDS];
     let mut cursor = 0u32;
     let mut max_align = 1u32;
-    let mut i = 0usize;
-    while i < indices.len() {
-        let fi = indices[i];
-        let f = fields[fi];
+    for (i, &fi) in indices.iter().enumerate() {
+        let f = fields.get(fi).ok_or(LayoutError::LayoutOverflow)?;
         let aligned = align_up(cursor, f.align)?;
         let f_u16 = u16::try_from(fi).map_err(|_| LayoutError::LayoutOverflow)?;
-        packed[i] = PackedField { field_idx: f_u16, offset: aligned, size: f.byte_size, align: f.align };
+        *packed.get_mut(i).ok_or(LayoutError::LayoutOverflow)? = PackedField {
+            field_idx: f_u16, offset: aligned, size: f.byte_size, align: f.align,
+        };
         cursor = aligned.checked_add(f.byte_size).ok_or(LayoutError::LayoutOverflow)?;
-        if f.align > max_align {
-            max_align = f.align;
-        }
-        i += 1;
+        max_align = max_align.max(f.align);
     }
     let total_size = if indices.is_empty() { 0 } else { align_up(cursor, max_align)? };
     Ok((packed, total_size, max_align))
@@ -866,112 +775,64 @@ fn synthesize_bit_pack(fields: &[FieldDecl<'_>]) -> Result<BitPackPlan, LayoutEr
     let mut cand_count = 0usize;
     let mut original_bounded_bytes = 0u32;
 
-    let mut fi = 0usize;
-    while fi < fields.len() {
-        if let Some(range) = fields[fi].valid_range {
-            let bits = match range.required_bits() {
-                Some(b) => b,
-                None => {
-                    let f_u16 = u16::try_from(fi).map_err(|_| LayoutError::LayoutOverflow)?;
-                    return Err(LayoutError::InvalidRange {
-                        field_idx: f_u16,
-                        min: range.min,
-                        max: range.max,
-                    });
-                }
-            };
-            let native_bits = u64::from(fields[fi].byte_size) * 8;
-            if u64::from(bits) < native_bits {
-                candidates[cand_count] = (fi, bits, range.min);
-                cand_count += 1;
-                original_bounded_bytes = original_bounded_bytes.saturating_add(fields[fi].byte_size);
+    for (fi, field) in fields.iter().enumerate() {
+        if let Some(range) = field.valid_range {
+            let field_idx = u16::try_from(fi).map_err(|_| LayoutError::LayoutOverflow)?;
+            let bits = range.required_bits().ok_or(LayoutError::InvalidRange {
+                field_idx, min: range.min, max: range.max,
+            })?;
+            if u64::from(bits) < u64::from(field.byte_size) * 8 {
+                *candidates.get_mut(cand_count).ok_or(LayoutError::LayoutOverflow)? =
+                    (fi, bits, range.min);
+                cand_count = cand_count.checked_add(1).ok_or(LayoutError::LayoutOverflow)?;
+                original_bounded_bytes = original_bounded_bytes.checked_add(field.byte_size)
+                    .ok_or(LayoutError::LayoutOverflow)?;
             }
         }
-        fi += 1;
     }
 
-    // Sort candidates by descending bit_width (First-Fit Decreasing), ties by ascending field_idx.
-    let mut i = 1usize;
-    while i < cand_count {
-        let key = candidates[i];
-        let mut j = i;
-        while j > 0 {
-            let prev = candidates[j - 1];
-            let key_first = key.1 > prev.1 || (key.1 == prev.1 && key.0 < prev.0);
-            if key_first {
-                candidates[j] = prev;
-                j -= 1;
-            } else {
-                break;
-            }
-        }
-        candidates[j] = key;
-        i += 1;
-    }
+    // First-fit decreasing, ties by ascending field index.
+    let candidates = candidates.get_mut(..cand_count).ok_or(LayoutError::LayoutOverflow)?;
+    candidates.sort_unstable_by_key(|&(idx, width, _)| (core::cmp::Reverse(width), idx));
 
     let mut words = [PackedWord::EMPTY; MAX_FIELDS];
     let mut word_count = 0usize;
     let mut packed_fields = [BitPackedField::EMPTY; MAX_FIELDS];
-    let mut packed_count = 0usize;
-
-    let mut ci = 0usize;
-    while ci < cand_count {
-        let (field_idx, width, bias) = candidates[ci];
-        let mut chosen_word: Option<usize> = None;
-        let mut wi = 0usize;
-        while wi < word_count {
-            if words[wi].bits_used.saturating_add(width) <= 64 {
-                chosen_word = Some(wi);
-                break;
-            }
-            wi += 1;
-        }
-        let target_w = match chosen_word {
+    for (placement, &(idx, width, bias)) in packed_fields.iter_mut().zip(candidates.iter()) {
+        let chosen_word = words.iter().take(word_count)
+            .position(|word| word.bits_used.saturating_add(width) <= 64);
+        let target = match chosen_word {
             Some(w) => w,
             None => {
                 let w = word_count;
-                let w_u16 = u16::try_from(w).map_err(|_| LayoutError::LayoutOverflow)?;
-                words[w] = PackedWord {
-                    word_idx: w_u16,
-                    container_bytes: 0,
-                    bits_used: 0,
-                    field_count: 0,
-                };
-                word_count += 1;
+                word_count = word_count.checked_add(1).ok_or(LayoutError::LayoutOverflow)?;
                 w
             }
         };
-        let used = words[target_w].bits_used;
-        let bit_offset = if width == 0 { 0 } else { used };
-        let new_used = used + width;
-        words[target_w].bits_used = new_used;
-        words[target_w].container_bytes = container_bytes_for_bits(new_used);
-        words[target_w].field_count = words[target_w].field_count.saturating_add(1);
-
-        let f_u16 = u16::try_from(field_idx).map_err(|_| LayoutError::LayoutOverflow)?;
-        let w_u16 = u16::try_from(target_w).map_err(|_| LayoutError::LayoutOverflow)?;
-        packed_fields[packed_count] = BitPackedField {
-            field_idx: f_u16,
-            word_idx: w_u16,
-            bit_offset,
+        let word = words.get_mut(target).ok_or(LayoutError::LayoutOverflow)?;
+        word.word_idx = u16::try_from(target).map_err(|_| LayoutError::LayoutOverflow)?;
+        *placement = BitPackedField {
+            field_idx: u16::try_from(idx).map_err(|_| LayoutError::LayoutOverflow)?,
+            word_idx: word.word_idx,
+            bit_offset: if width == 0 { 0 } else { word.bits_used },
             bit_width: width,
             bias,
         };
-        packed_count += 1;
-        ci += 1;
+        word.bits_used = word.bits_used.checked_add(width).ok_or(LayoutError::LayoutOverflow)?;
+        word.container_bytes = container_bytes_for_bits(word.bits_used);
+        word.field_count = word.field_count.checked_add(1).ok_or(LayoutError::LayoutOverflow)?;
     }
 
     let mut packed_bytes = 0u32;
-    let mut wi = 0usize;
-    while wi < word_count {
-        packed_bytes = packed_bytes.saturating_add(u32::from(words[wi].container_bytes));
-        wi += 1;
+    for word in words.iter().take(word_count) {
+        packed_bytes = packed_bytes.checked_add(u32::from(word.container_bytes))
+            .ok_or(LayoutError::LayoutOverflow)?;
     }
     let bytes_saved = original_bounded_bytes.saturating_sub(packed_bytes);
 
     Ok(BitPackPlan {
         fields: packed_fields,
-        field_count: packed_count,
+        field_count: cand_count,
         words,
         word_count,
         original_bounded_bytes,
@@ -993,40 +854,19 @@ fn synthesize_soa(
     let field_count = decl.fields.len();
 
     // Find hottest loop (by maximum field weight inside that loop).
-    let mut hottest_loop_slot: Option<usize> = None;
-    let mut hottest_loop_weight = 0u64;
-    let mut li = 0usize;
-    while li < loop_count {
-        let mut loop_w = 0u64;
-        let mut fi = 0usize;
-        while fi < field_count {
-            if loop_field_weights[li][fi] > loop_w {
-                loop_w = loop_field_weights[li][fi];
-            }
-            fi += 1;
-        }
-        let wins_tie = match hottest_loop_slot {
-            Some(slot) => loop_w == hottest_loop_weight && loop_ids[li] < loop_ids[slot],
-            None => false,
-        };
-        if loop_w > hottest_loop_weight || wins_tie {
-            hottest_loop_weight = loop_w;
-            hottest_loop_slot = Some(li);
-        }
-        li += 1;
-    }
-
-    let (hottest_loop_id, touched_bytes) = match hottest_loop_slot {
-        Some(slot) => {
+    let hottest = loop_ids.iter().copied().zip(loop_field_weights).take(loop_count)
+        .map(|(id, weights)| (weights.iter().copied().max().unwrap_or_default(), id, weights))
+        .filter(|&(weight, _, _)| weight > 0)
+        .max_by_key(|&(weight, id, _)| (weight, core::cmp::Reverse(id)));
+    let (hottest_loop_id, touched_bytes) = match hottest {
+        Some((_, id, weights)) => {
             let mut sum = 0u32;
-            let mut fi = 0usize;
-            while fi < field_count {
-                if loop_field_weights[slot][fi] > 0 {
-                    sum = sum.saturating_add(decl.fields[fi].byte_size);
+            for (field, &weight) in decl.fields.iter().zip(weights) {
+                if weight > 0 {
+                    sum = sum.checked_add(field.byte_size).ok_or(LayoutError::LayoutOverflow)?;
                 }
-                fi += 1;
             }
-            (loop_ids[slot], sum)
+            (id, sum)
         }
         None => (0, orig_struct_bytes),
     };
@@ -1038,7 +878,7 @@ fn synthesize_soa(
         u32::try_from(bps).map_err(|_| LayoutError::LayoutOverflow)?
     };
 
-    let promoted = hottest_loop_slot.is_some()
+    let promoted = hottest.is_some()
         && decl.array_len_hint > 1
         && decl.fields.iter().all(|field| field.byte_size != 0)
         && decl.array_len_hint >= config.min_soa_array_len
@@ -1047,40 +887,19 @@ fn synthesize_soa(
 
     // Emit deterministic SoA columns: hot fields first (descending weight), then cold fields.
     let mut columns = [SoaColumn::EMPTY; MAX_FIELDS];
-    let mut fi = 0usize;
-    while fi < field_count {
-        let f_u16 = u16::try_from(fi).map_err(|_| LayoutError::LayoutOverflow)?;
-        columns[fi] = SoaColumn {
-            field_idx: f_u16,
-            elem_bytes: decl.fields[fi].byte_size,
-            align: decl.fields[fi].align,
-            weight: field_weights[fi],
-            is_hot: is_hot[fi],
+    let active = columns.get_mut(..field_count).ok_or(LayoutError::LayoutOverflow)?;
+    for (fi, (column, field)) in active.iter_mut().zip(decl.fields).enumerate() {
+        *column = SoaColumn {
+            field_idx: u16::try_from(fi).map_err(|_| LayoutError::LayoutOverflow)?,
+            elem_bytes: field.byte_size,
+            align: field.align,
+            weight: *field_weights.get(fi).ok_or(LayoutError::LayoutOverflow)?,
+            is_hot: *is_hot.get(fi).ok_or(LayoutError::LayoutOverflow)?,
         };
-        fi += 1;
     }
-
-    // Insertion sort columns: hot before cold, then descending weight, then ascending field_idx.
-    let mut i = 1usize;
-    while i < field_count {
-        let key = columns[i];
-        let mut j = i;
-        while j > 0 {
-            let prev = columns[j - 1];
-            let key_before = (key.is_hot && !prev.is_hot)
-                || (key.is_hot == prev.is_hot
-                    && (key.weight > prev.weight
-                        || (key.weight == prev.weight && key.field_idx < prev.field_idx)));
-            if key_before {
-                columns[j] = prev;
-                j -= 1;
-            } else {
-                break;
-            }
-        }
-        columns[j] = key;
-        i += 1;
-    }
+    active.sort_unstable_by_key(|column| {
+        (!column.is_hot, core::cmp::Reverse(column.weight), column.field_idx)
+    });
 
     let soa_bytes_per_iter = if promoted { touched_bytes } else { orig_struct_bytes };
 
@@ -1100,41 +919,19 @@ fn synthesize_soa(
 fn count_distinct_lines(
     intervals: &mut [(u32, u32); MAX_FIELDS],
     count: usize,
-) -> u32 {
-    if count == 0 {
-        return 0;
+) -> Result<u32, LayoutError> {
+    let active = intervals.get_mut(..count).ok_or(LayoutError::LayoutOverflow)?;
+    active.sort_unstable();
+    // Count only the portion of each inclusive interval beyond the previous union.
+    let mut total = 0u32;
+    let mut next_line = 0u32;
+    for &(start, end) in active.iter() {
+        let exclusive = end.checked_add(1).ok_or(LayoutError::LayoutOverflow)?;
+        let extra = exclusive.saturating_sub(next_line.max(start));
+        total = total.checked_add(extra).ok_or(LayoutError::LayoutOverflow)?;
+        next_line = next_line.max(exclusive);
     }
-    // Sort intervals by (start, end).
-    let mut i = 1usize;
-    while i < count {
-        let key = intervals[i];
-        let mut j = i;
-        while j > 0 && (key.0 < intervals[j - 1].0 || (key.0 == intervals[j - 1].0 && key.1 < intervals[j - 1].1)) {
-            intervals[j] = intervals[j - 1];
-            j -= 1;
-        }
-        intervals[j] = key;
-        i += 1;
-    }
-
-    let mut total_lines = 0u32;
-    let mut cur_start = intervals[0].0;
-    let mut cur_end = intervals[0].1;
-    let mut idx = 1usize;
-    while idx < count {
-        let (s, e) = intervals[idx];
-        if s <= cur_end.saturating_add(1) {
-            if e > cur_end {
-                cur_end = e;
-            }
-        } else {
-            total_lines = total_lines.saturating_add(cur_end - cur_start + 1);
-            cur_start = s;
-            cur_end = e;
-        }
-        idx += 1;
-    }
-    total_lines.saturating_add(cur_end - cur_start + 1)
+    Ok(total)
 }
 
 fn compute_cache_traffic(
@@ -1152,15 +949,13 @@ fn compute_cache_traffic(
     soa: &SoaPlan,
     cache_line_bytes: u32,
 ) -> Result<(CacheTrafficReport, u32), LayoutError> {
-    let field_count = decl.fields.len();
-
+    if !cache_line_bytes.is_power_of_two() || cache_line_bytes < 16 {
+        return Err(LayoutError::InvalidCacheLine { cache_line_bytes });
+    }
     // Map each field index to its new offset inside HotPart or ColdPart.
     let mut new_offsets = [0u32; MAX_FIELDS];
-    for pf in hot_fields {
-        new_offsets[usize::from(pf.field_idx)] = pf.offset;
-    }
-    for pf in cold_fields {
-        new_offsets[usize::from(pf.field_idx)] = pf.offset;
+    for pf in hot_fields.iter().chain(cold_fields) {
+        *new_offsets.get_mut(usize::from(pf.field_idx)).ok_or(LayoutError::LayoutOverflow)? = pf.offset;
     }
 
     let mut weighted_before_lines = 0u128;
@@ -1169,8 +964,7 @@ fn compute_cache_traffic(
     // With no positive samples, every field belongs to the hot part.
     let mut split_stride = hot_part_bytes;
 
-    let mut li = 0usize;
-    while li < loop_count {
+    for (&id, weights) in loop_ids.iter().zip(loop_field_weights).take(loop_count) {
         let mut loop_w = 0u64;
         let mut before_intervals = [(0u32, 0u32); MAX_FIELDS];
         let mut before_cnt = 0usize;
@@ -1179,49 +973,45 @@ fn compute_cache_traffic(
         let mut after_cold_intervals = [(0u32, 0u32); MAX_FIELDS];
         let mut after_cold_cnt = 0usize;
 
-        let mut fi = 0usize;
-        while fi < field_count {
-            let w = loop_field_weights[li][fi];
-            if w > 0 {
-                if w > loop_w {
-                    loop_w = w;
-                }
-                let sz = decl.fields[fi].byte_size;
-                if sz > 0 {
-                    let orig_start = orig_offsets[fi] / cache_line_bytes;
-                    let orig_end = orig_offsets[fi].saturating_add(sz - 1) / cache_line_bytes;
-                    before_intervals[before_cnt] = (orig_start, orig_end);
-                    before_cnt += 1;
+        for (fi, (field, &weight)) in decl.fields.iter().zip(weights).enumerate() {
+            loop_w = loop_w.max(weight);
+            if weight > 0 && field.byte_size > 0 {
+                let last = field.byte_size.checked_sub(1).ok_or(LayoutError::LayoutOverflow)?;
+                let interval = |offset: u32| -> Result<(u32, u32), LayoutError> {
+                    let end = offset.checked_add(last).ok_or(LayoutError::LayoutOverflow)?;
+                    Ok((offset / cache_line_bytes, end / cache_line_bytes))
+                };
+                let before = *orig_offsets.get(fi).ok_or(LayoutError::LayoutOverflow)?;
+                *before_intervals.get_mut(before_cnt).ok_or(LayoutError::LayoutOverflow)? =
+                    interval(before)?;
+                before_cnt = before_cnt.checked_add(1).ok_or(LayoutError::LayoutOverflow)?;
 
-                    let new_start = new_offsets[fi] / cache_line_bytes;
-                    let new_end = new_offsets[fi].saturating_add(sz - 1) / cache_line_bytes;
-                    if is_hot[fi] {
-                        after_hot_intervals[after_hot_cnt] = (new_start, new_end);
-                        after_hot_cnt += 1;
-                    } else {
-                        after_cold_intervals[after_cold_cnt] = (new_start, new_end);
-                        after_cold_cnt += 1;
-                    }
-                }
+                let after = *new_offsets.get(fi).ok_or(LayoutError::LayoutOverflow)?;
+                let (intervals, count) = if *is_hot.get(fi).ok_or(LayoutError::LayoutOverflow)? {
+                    (&mut after_hot_intervals, &mut after_hot_cnt)
+                } else {
+                    (&mut after_cold_intervals, &mut after_cold_cnt)
+                };
+                *intervals.get_mut(*count).ok_or(LayoutError::LayoutOverflow)? = interval(after)?;
+                *count = count.checked_add(1).ok_or(LayoutError::LayoutOverflow)?;
             }
-            fi += 1;
         }
 
         if loop_w > 0 {
-            if loop_ids[li] == soa.hottest_loop_id {
+            if id == soa.hottest_loop_id {
                 let hot = if after_hot_cnt > 0 { hot_part_bytes } else { 0 };
                 let cold = if after_cold_cnt > 0 { cold_part_bytes } else { 0 };
                 split_stride = hot.checked_add(cold).ok_or(LayoutError::LayoutOverflow)?;
             }
-            let before_l = count_distinct_lines(&mut before_intervals, before_cnt);
-            let after_l = count_distinct_lines(&mut after_hot_intervals, after_hot_cnt)
-                .saturating_add(count_distinct_lines(&mut after_cold_intervals, after_cold_cnt));
+            let before_l = count_distinct_lines(&mut before_intervals, before_cnt)?;
+            let after_l = count_distinct_lines(&mut after_hot_intervals, after_hot_cnt)?
+                .checked_add(count_distinct_lines(&mut after_cold_intervals, after_cold_cnt)?)
+                .ok_or(LayoutError::LayoutOverflow)?;
             let lw = u128::from(loop_w);
             weighted_before_lines = weighted_before_lines.saturating_add(lw.saturating_mul(u128::from(before_l)));
             weighted_after_lines = weighted_after_lines.saturating_add(lw.saturating_mul(u128::from(after_l)));
             total_loop_weight = total_loop_weight.saturating_add(lw);
         }
-        li += 1;
     }
 
     let (before_lines_per_iter, after_lines_per_iter) = if total_loop_weight == 0 {
@@ -1267,7 +1057,7 @@ fn compute_savings_bps_pct(before: u32, after: u32) -> Result<(u32, u32), Layout
     if before == 0 || after >= before {
         return Ok((0, 0));
     }
-    let saved = before - after;
+    let saved = before.checked_sub(after).ok_or(LayoutError::LayoutOverflow)?;
     let bps_u64 = u64::from(saved) * 10_000 / u64::from(before);
     let bps = u32::try_from(bps_u64).map_err(|_| LayoutError::LayoutOverflow)?;
     let pct = bps / 100;
@@ -1285,6 +1075,24 @@ mod tests {
     fn plan(fields: &[FieldDecl<'_>], profile: &[FieldAccessProfile]) -> Result<LayoutPlan, LayoutError> {
         let decl = TypeDecl { name: "Row", module_path: "test", fields, array_len_hint: 64 };
         synthesize_layout(&decl, profile, &LayoutConfig::standard_64b())
+    }
+
+    #[test]
+    fn malformed_counts_and_alignments_do_not_panic() {
+        let mut result = plan(&[BYTE], &[]).expect("valid byte");
+        result.hot_cold.hot_count = usize::MAX;
+        result.hot_cold.cold_count = usize::MAX;
+        result.soa.column_count = usize::MAX;
+        result.bit_pack.field_count = usize::MAX;
+        result.bit_pack.word_count = usize::MAX;
+        assert!(result.hot_cold.hot_slice().is_empty());
+        assert!(result.hot_cold.cold_slice().is_empty());
+        assert!(result.soa.columns_slice().is_empty());
+        assert!(result.bit_pack.fields_slice().is_empty());
+        assert!(result.bit_pack.words_slice().is_empty());
+        assert_eq!(align_up(1, 0), Err(LayoutError::LayoutOverflow));
+        assert_eq!(align_up(1, 3), Err(LayoutError::LayoutOverflow));
+        assert_eq!(align_up(u32::MAX, 2), Err(LayoutError::LayoutOverflow));
     }
 
     #[test]
@@ -1354,7 +1162,8 @@ mod tests {
         affinity[2][1] = 5;
         affinity[3][1] = 29;
         let mut order = [0, 1, 2, 3];
-        order_by_affinity_clusters(&mut order, &fields, &weights, &affinity, 64);
+        order_by_affinity_clusters(&mut order, &fields, &weights, &affinity, 64)
+            .expect("valid cluster indices");
         // 25 + 5 beats 29 for the third and final slot on line one.
         assert_eq!(order, [0, 1, 2, 3]);
     }

@@ -706,7 +706,7 @@ fn blaze_tab_report_emits_layout_abi_and_specialization_metrics() {
         arg_regs: RegMask::from_slice(&[9]),
         ret_regs: RegMask::from_slice(&[10]),
     }];
-    let abi_res = match synthesize_custom_abis(TargetAbi::Aapcs64, &abi_funcs, &abi_edges) {
+    let mut abi_res = match synthesize_custom_abis(TargetAbi::Aapcs64, &abi_funcs, &abi_edges) {
         Ok(r) => r,
         Err(e) => panic!("abi failed: {e:?}"),
     };
@@ -735,7 +735,7 @@ fn blaze_tab_report_emits_layout_abi_and_specialization_metrics() {
         Ok(s) => s,
         Err(e) => panic!("site failed: {e:?}"),
     };
-    let spec_res = match specialize_whole_program(
+    let mut spec_res = match specialize_whole_program(
         &spec_funcs,
         &[site],
         &SpecializeConfig { max_code_growth_bps: 10_000, max_clones_per_func: 4, min_call_weight: 1 },
@@ -760,4 +760,26 @@ fn blaze_tab_report_emits_layout_abi_and_specialization_metrics() {
     assert!(text.contains("[callee aapcs64 internal true 2 0 2000 2000]"));
     assert!(text.contains("[1 encode_frame cross_rpc 1 0 1 32 96]"));
     assert!(text.contains("[1 0 2000 1 0 1 7500 0]]"));
+
+    // Public counts can be corrupted after synthesis. Never expose padding or
+    // return a previously valid lookup through a malformed prefix.
+    let callee = &mut abi_res.plans[1];
+    callee.param_count = u8::MAX;
+    callee.ret_count = u8::MAX;
+    assert!(callee.param_slice().is_empty());
+    assert!(callee.ret_slice().is_empty());
+    abi_res.plan_count = usize::MAX;
+    assert!(abi_res.plans_slice().is_empty());
+    assert!(abi_res.plan_for(2).is_none());
+
+    spec_res.clones[0].arg_count = u8::MAX;
+    assert!(spec_res.clones[0].facts_slice().is_empty());
+    spec_res.binding_count = usize::MAX;
+    assert!(spec_res.bindings_slice().is_empty());
+    assert!(spec_res.clone_for_site(1).is_none());
+    spec_res.binding_count = 1;
+    spec_res.clone_count = usize::MAX;
+    assert!(spec_res.clones_slice().is_empty());
+    assert!(spec_res.clone_for_site(1).is_none());
+    assert_eq!(spec_res.clones_for_func(7), 0);
 }

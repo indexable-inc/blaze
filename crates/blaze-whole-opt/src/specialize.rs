@@ -272,12 +272,12 @@ impl CallSite {
             });
         }
         let mut args = [CallArgExpr::Literal(ArgFact::Unknown); MAX_SPEC_PARAMS];
-        let mut i = 0usize;
-        while i < arg_slice.len() {
-            args[i] = arg_slice[i];
-            i += 1;
+        for (slot, &arg) in args.iter_mut().zip(arg_slice) {
+            *slot = arg;
         }
-        let arg_count = u8::try_from(arg_slice.len()).expect("at most MAX_SPEC_PARAMS arguments");
+        let arg_count = u8::try_from(arg_slice.len()).map_err(|_| SpecializeError::TooManyParams {
+            func_id: callee_func_id, count: u8::MAX, max: MAX_SPEC_PARAMS,
+        })?;
         Ok(Self { site_id, caller_func_id, callee_func_id, boundary, weight, args, arg_count })
     }
 }
@@ -340,10 +340,10 @@ impl SpecializedClone {
         call_weight: 0,
     };
 
-    /// Active specialized parameter facts slice.
+    /// Active facts, or an empty slice for an invalid public count.
     #[inline]
     pub fn facts_slice(&self) -> &[ArgFact] {
-        &self.arg_facts[..usize::from(self.arg_count)]
+        crate::active_prefix(&self.arg_facts, usize::from(self.arg_count))
     }
 }
 
@@ -377,50 +377,29 @@ pub struct SpecializeResult {
 }
 
 impl SpecializeResult {
-    /// Active synthesized clones slice.
+    /// Active clones, or an empty slice for an invalid public count.
     #[inline]
     pub fn clones_slice(&self) -> &[SpecializedClone] {
-        &self.clones[..self.clone_count]
+        crate::active_prefix(&self.clones, self.clone_count)
     }
 
-    /// Active call-site-to-clone bindings slice.
+    /// Active bindings, or an empty slice for an invalid public count.
     #[inline]
     pub fn bindings_slice(&self) -> &[SiteBinding] {
-        &self.bindings[..self.binding_count]
+        crate::active_prefix(&self.bindings, self.binding_count)
     }
 
     /// Looks up the specialized clone bound to `site_id`, if any.
     #[inline]
     pub fn clone_for_site(&self, site_id: u32) -> Option<&SpecializedClone> {
-        let mut bi = 0usize;
-        while bi < self.binding_count {
-            if self.bindings[bi].site_id == site_id {
-                let target_id = self.bindings[bi].clone_id;
-                let mut ci = 0usize;
-                while ci < self.clone_count {
-                    if self.clones[ci].clone_id == target_id {
-                        return Some(&self.clones[ci]);
-                    }
-                    ci += 1;
-                }
-            }
-            bi += 1;
-        }
-        None
+        let binding = self.bindings_slice().iter().find(|b| b.site_id == site_id)?;
+        self.clones_slice().iter().find(|c| c.clone_id == binding.clone_id)
     }
 
     /// Counts how many specialized clones were created for `orig_func_id`.
     #[inline]
     pub fn clones_for_func(&self, orig_func_id: u32) -> usize {
-        let mut count = 0usize;
-        let mut i = 0usize;
-        while i < self.clone_count {
-            if self.clones[i].orig_func_id == orig_func_id {
-                count += 1;
-            }
-            i += 1;
-        }
-        count
+        self.clones_slice().iter().filter(|c| c.orig_func_id == orig_func_id).count()
     }
 }
 
@@ -478,27 +457,24 @@ pub fn specialize_whole_program(
     config: &SpecializeConfig,
 ) -> Result<SpecializeResult, SpecializeError> {
     let fn_count = funcs.len();
-    if fn_count > MAX_SPEC_FUNCS {
-        return Err(SpecializeError::TooManyFuncs { count: fn_count, max: MAX_SPEC_FUNCS });
-    }
-    if call_sites.len() > MAX_CALL_SITES {
-        return Err(SpecializeError::TooManyCallSites {
-            count: call_sites.len(),
-            max: MAX_CALL_SITES,
-        });
-    }
+    let func_limit = SpecializeError::TooManyFuncs { count: fn_count, max: MAX_SPEC_FUNCS };
+    let site_limit = SpecializeError::TooManyCallSites {
+        count: call_sites.len(), max: MAX_CALL_SITES,
+    };
 
     // 1. Validate functions, guards, and compute total baseline code bytes.
     let mut total_base_bytes = 0u32;
-    let mut func_order = [0usize; MAX_SPEC_FUNCS];
-    let order = &mut func_order[..fn_count];
-    for (idx, slot) in order.iter_mut().enumerate() {
-        *slot = idx;
+    let mut func_order = [(0u32, 0usize); MAX_SPEC_FUNCS];
+    let order = func_order.get_mut(..fn_count).ok_or(func_limit)?;
+    let mut site_ids = [0u32; MAX_CALL_SITES];
+    let ids = site_ids.get_mut(..call_sites.len()).ok_or(site_limit)?;
+    for (idx, (slot, f)) in order.iter_mut().zip(funcs).enumerate() {
+        *slot = (f.func_id, idx);
     }
-    order.sort_unstable_by_key(|&idx| funcs[idx].func_id);
+    order.sort_unstable();
     let mut previous = ENTRY_CALLER_ID;
-    for &fi in order.iter() {
-        let f = funcs[fi];
+    for &(func_id, fi) in order.iter() {
+        let f = funcs.get(fi).ok_or(SpecializeError::UnknownFuncId { func_id })?;
         // The synthetic entry already owns this ID.
         if f.func_id == ENTRY_CALLER_ID || f.func_id == previous {
             return Err(SpecializeError::DuplicateFuncId { func_id: f.func_id });
@@ -521,49 +497,45 @@ pub fn specialize_whole_program(
 
     // 2. Resolve edges once. Site IDs are unique so each can bind at most once.
     let resolve = |func_id| {
-        order.binary_search_by_key(&func_id, |&idx| funcs[idx].func_id)
-            .map(|pos| order[pos])
-            .map_err(|_| SpecializeError::UnknownFuncId { func_id })
+        let missing = SpecializeError::UnknownFuncId { func_id };
+        let pos = order.binary_search_by_key(&func_id, |&(id, _)| id).map_err(|_| missing)?;
+        let &(_, idx) = order.get(pos).ok_or(missing)?;
+        Ok::<_, SpecializeError>((idx, funcs.get(idx).ok_or(missing)?.param_count))
     };
-    let mut site_ids = [0u32; MAX_CALL_SITES];
-    let ids = &mut site_ids[..call_sites.len()];
     for (id, site) in ids.iter_mut().zip(call_sites) {
         *id = site.site_id;
     }
     ids.sort_unstable();
-    for pair in ids.windows(2) {
-        if pair[0] == pair[1] {
-            return Err(SpecializeError::DuplicateSiteId { site_id: pair[0] });
+    for (&first, &second) in ids.iter().zip(ids.iter().skip(1)) {
+        if first == second {
+            return Err(SpecializeError::DuplicateSiteId { site_id: first });
         }
     }
-    let mut callers = [None; MAX_CALL_SITES];
-    let mut callees = [0usize; MAX_CALL_SITES];
+    let mut edges = [(None, 0usize); MAX_CALL_SITES];
     let mut has_incoming = [false; MAX_SPEC_FUNCS];
     let mut has_outgoing = [false; MAX_SPEC_FUNCS];
-    for (si, site) in call_sites.iter().enumerate() {
-        let callee_idx = resolve(site.callee_func_id)?;
-        callees[si] = callee_idx;
-        if site.arg_count != funcs[callee_idx].param_count {
+    for (site, (caller, target)) in call_sites.iter().zip(edges.iter_mut()) {
+        let (callee_idx, expected) = resolve(site.callee_func_id)?;
+        *target = callee_idx;
+        if site.arg_count != expected {
             return Err(SpecializeError::ArgCountMismatch {
                 site_id: site.site_id,
                 supplied: site.arg_count,
-                expected: funcs[callee_idx].param_count,
+                expected,
             });
         }
         let caller_param_count = if site.caller_func_id == ENTRY_CALLER_ID {
             0u8
         } else {
-            let caller_idx = resolve(site.caller_func_id)?;
-            callers[si] = Some(caller_idx);
-            has_outgoing[caller_idx] = true;
-            funcs[caller_idx].param_count
+            let (caller_idx, count) = resolve(site.caller_func_id)?;
+            *caller = Some(caller_idx);
+            *has_outgoing.get_mut(caller_idx).ok_or(func_limit)? = true;
+            count
         };
-        has_incoming[callee_idx] = true;
+        *has_incoming.get_mut(callee_idx).ok_or(func_limit)? = true;
 
-        let mut ai = 0usize;
-        while ai < usize::from(site.arg_count) {
-            validate_arg_expr(site.caller_func_id, caller_param_count, site.args[ai])?;
-            ai += 1;
+        for &arg in site.args.iter().take(usize::from(site.arg_count)) {
+            validate_arg_expr(site.caller_func_id, caller_param_count, arg)?;
         }
     }
 
@@ -574,60 +546,60 @@ pub fn specialize_whole_program(
     // ALL incoming edges, independent of weights or which clones can fit.
     // Every round is an overapproximation, even if a cycle hits the hop limit.
     let unknown = [ArgFact::Unknown; MAX_SPEC_PARAMS];
-    let mut inputs = [unknown; MAX_SPEC_FUNCS];
-    let mut depth = [u8::MAX; MAX_SPEC_FUNCS];
-    for fi in 0..fn_count {
-        if !has_incoming[fi] {
-            depth[fi] = 0;
+    let entry = (unknown, 0u8);
+    let mut inputs = [(unknown, u8::MAX); MAX_SPEC_FUNCS];
+    for (input, incoming) in inputs.iter_mut().zip(has_incoming) {
+        if !incoming {
+            *input = entry;
         }
     }
     for _round in 1..MAX_PROPAGATION_HOPS {
-        let mut next = [unknown; MAX_SPEC_FUNCS];
-        let mut next_depth = depth;
+        let mut next = inputs;
         let mut seen = [false; MAX_SPEC_FUNCS];
-        for (si, site) in call_sites.iter().enumerate() {
-            let target = callees[si];
-            let (facts, distance) = match callers[si] {
-                Some(idx) => (&inputs[idx], depth[idx]),
-                None => (&unknown, 0),
+        for (site, &(caller, target)) in call_sites.iter().zip(edges.iter()) {
+            let (facts, distance) = match caller {
+                Some(idx) => inputs.get(idx).ok_or(func_limit)?,
+                None => &entry,
             };
-            next_depth[target] = next_depth[target].min(distance.saturating_add(1));
+            let (joined, depth) = next.get_mut(target).ok_or(func_limit)?;
+            *depth = (*depth).min(distance.saturating_add(1));
             let args = eval_call_args(site, facts);
-            if seen[target] {
-                for ai in 0..usize::from(site.arg_count) {
-                    next[target][ai] = next[target][ai].join(args[ai]);
+            let visited = seen.get_mut(target).ok_or(func_limit)?;
+            if *visited {
+                for (fact, arg) in joined.iter_mut().zip(args) {
+                    *fact = fact.join(arg);
                 }
             } else {
-                next[target] = args;
-                seen[target] = true;
+                *joined = args;
+                *visited = true;
             }
         }
-        if next == inputs && next_depth == depth {
+        if next == inputs {
             break;
         }
         inputs = next;
-        depth = next_depth;
     }
 
     let mut worklist = [PendingWork::EMPTY; MAX_CALL_SITES];
     let mut work_len = 0usize;
-    for (si, site) in call_sites.iter().enumerate() {
-        let (facts, distance) = match callers[si] {
-            Some(idx) => (&inputs[idx], depth[idx]),
-            None => (&unknown, 0),
+    for (site, &(caller, target)) in call_sites.iter().zip(edges.iter()) {
+        let (facts, distance) = match caller {
+            Some(idx) => inputs.get(idx).ok_or(func_limit)?,
+            None => &entry,
         };
-        if distance < MAX_PROPAGATION_HOPS && site.weight >= config.min_call_weight {
+        if *distance < MAX_PROPAGATION_HOPS && site.weight >= config.min_call_weight {
             let evaluated = eval_call_args(site, facts);
-            if has_any_known_fact(&evaluated, site.arg_count) {
-                worklist[work_len] = score_work_item(
-                    funcs[callees[si]], has_outgoing[callees[si]], site,
-                    callees[si], distance + 1, evaluated,
+            if evaluated.iter().any(|fact| fact.is_known()) {
+                *worklist.get_mut(work_len).ok_or(site_limit)? = score_work_item(
+                    *funcs.get(target).ok_or(func_limit)?,
+                    *has_outgoing.get(target).ok_or(func_limit)?,
+                    site, target, distance.saturating_add(1), evaluated,
                 );
-                work_len += 1;
+                work_len = work_len.checked_add(1).ok_or(site_limit)?;
             }
         }
     }
-    let pending = &mut worklist[..work_len];
+    let pending = worklist.get_mut(..work_len).ok_or(site_limit)?;
     pending.sort_unstable_by(|a, b| {
         // Compare exact benefit per byte. Weight × benefit × size fits 64 + 32 + 32 bits.
         let left = a.weighted_benefit * u128::from(b.clone_bytes.max(1));
@@ -653,47 +625,48 @@ pub fn specialize_whole_program(
     let mut budget_rejected_count = 0u32;
 
     for item in pending.iter() {
-        let callee = funcs[item.callee_idx];
+        let callee = funcs.get(item.callee_idx).ok_or(func_limit)?;
         let eval = item.eval;
 
         // Skip leaf functions that gain neither guard elimination nor downstream propagation.
         if eval.checks_eliminated == 0
             && eval.dead_branches_deleted == 0
-            && !has_outgoing[item.callee_idx]
+            && !*has_outgoing.get(item.callee_idx).ok_or(func_limit)?
         {
             continue;
         }
 
         // Deduplicate against existing clones with identical `(orig_func_id, arg_facts)`.
-        let existing_idx = find_matching_clone(
-            &clones[..clone_count],
-            callee.func_id,
-            &item.facts,
-            item.arg_count,
-        );
-
-        match existing_idx {
-            Some(idx) => {
-                clones[idx].call_weight = clones[idx].call_weight.saturating_add(item.weight);
-                total_weighted_cycles_saved = total_weighted_cycles_saved.saturating_add(
-                    item.weight.saturating_mul(u64::from(clones[idx].cycles_saved_per_call)),
-                );
-                bindings[binding_count] = SiteBinding { site_id: item.site_id, clone_id: clones[idx].clone_id };
-                binding_count += 1;
+        // eval_call_args initializes every inactive slot to Unknown.
+        let existing = clones.iter_mut().take(clone_count).find(|c| {
+            c.orig_func_id == callee.func_id && c.arg_count == item.arg_count
+                && c.arg_facts == item.facts
+        });
+        let clone_id = match existing {
+            Some(found) => {
+                found.call_weight = found.call_weight.saturating_add(item.weight);
+                found.clone_id
             }
             None => {
                 let clone_bytes = item.clone_bytes;
-                let over_per_func = clones_per_func[item.callee_idx] >= config.max_clones_per_func;
-                let over_capacity = clone_count >= MAX_CLONES;
-                let over_budget = clone_bytes > max_allowed_added_bytes - total_added_bytes;
-
-                if over_per_func || over_capacity || over_budget {
+                let count = clones_per_func.get_mut(item.callee_idx).ok_or(func_limit)?;
+                let cost = total_added_bytes.checked_add(clone_bytes);
+                let Some(new_total) = cost.filter(|&n| n <= max_allowed_added_bytes) else {
+                    budget_rejected_count = budget_rejected_count.saturating_add(1);
+                    continue;
+                };
+                let Some(slot) = clones.get_mut(clone_count) else {
+                    budget_rejected_count = budget_rejected_count.saturating_add(1);
+                    continue;
+                };
+                if *count >= config.max_clones_per_func {
                     budget_rejected_count = budget_rejected_count.saturating_add(1);
                     continue;
                 }
 
-                let clone_id = u32::try_from(clone_count + 1).expect("bounded by MAX_CLONES");
-                clones[clone_count] = SpecializedClone {
+                clone_count = clone_count.checked_add(1).ok_or(site_limit)?;
+                let clone_id = u32::try_from(clone_count).map_err(|_| site_limit)?;
+                *slot = SpecializedClone {
                     clone_id,
                     orig_func_id: callee.func_id,
                     boundary: item.boundary,
@@ -707,23 +680,23 @@ pub fn specialize_whole_program(
                     clone_code_bytes: clone_bytes,
                     call_weight: item.weight,
                 };
-                clone_count += 1;
-                clones_per_func[item.callee_idx] =
-                    clones_per_func[item.callee_idx].saturating_add(1);
-                total_added_bytes += clone_bytes;
+                *count = count.saturating_add(1);
+                total_added_bytes = new_total;
                 total_checks_eliminated =
                     total_checks_eliminated.saturating_add(eval.checks_eliminated);
                 total_dead_branches_deleted =
                     total_dead_branches_deleted.saturating_add(eval.dead_branches_deleted);
                 total_dead_branch_bytes_saved =
                     total_dead_branch_bytes_saved.saturating_add(eval.dead_branch_bytes_saved);
-                total_weighted_cycles_saved = total_weighted_cycles_saved.saturating_add(
-                    item.weight.saturating_mul(u64::from(eval.cycles_saved_per_call)),
-                );
-                bindings[binding_count] = SiteBinding { site_id: item.site_id, clone_id };
-                binding_count += 1;
+                clone_id
             }
-        }
+        };
+        total_weighted_cycles_saved = total_weighted_cycles_saved.saturating_add(
+            item.weight.saturating_mul(u64::from(eval.cycles_saved_per_call)),
+        );
+        *bindings.get_mut(binding_count).ok_or(site_limit)? =
+            SiteBinding { site_id: item.site_id, clone_id };
+        binding_count = binding_count.checked_add(1).ok_or(site_limit)?;
     }
 
     let code_growth_bps = if total_base_bytes == 0 {
@@ -845,13 +818,13 @@ fn eval_call_args(
     caller_facts: &[ArgFact; MAX_SPEC_PARAMS],
 ) -> [ArgFact; MAX_SPEC_PARAMS] {
     let mut out = [ArgFact::Unknown; MAX_SPEC_PARAMS];
-    let mut i = 0usize;
-    while i < usize::from(site.arg_count) {
-        out[i] = match site.args[i] {
+    let fact_at = |idx: u8| caller_facts.get(usize::from(idx)).copied().unwrap_or(ArgFact::Unknown);
+    for (slot, &arg) in out.iter_mut().zip(site.args.iter()).take(usize::from(site.arg_count)) {
+        *slot = match arg {
             CallArgExpr::Literal(fact) => fact,
-            CallArgExpr::ForwardParam(p) => caller_facts[usize::from(p)],
+            CallArgExpr::ForwardParam(p) => fact_at(p),
             CallArgExpr::ForwardParamAdd { param_idx, delta } => {
-                match caller_facts[usize::from(param_idx)] {
+                match fact_at(param_idx) {
                     ArgFact::ConstInt(v) => match v.checked_add(delta) {
                         Some(shifted) => ArgFact::ConstInt(shifted),
                         None => ArgFact::Unknown,
@@ -866,8 +839,8 @@ fn eval_call_args(
                 }
             }
             CallArgExpr::ForwardParamClamp { param_idx, clamp } => {
-                match caller_facts[usize::from(param_idx)] {
-                    ArgFact::ConstInt(v) => ArgFact::ConstInt(v.clamp(clamp.min, clamp.max)),
+                match fact_at(param_idx) {
+                    ArgFact::ConstInt(v) => ArgFact::ConstInt(v.max(clamp.min).min(clamp.max)),
                     ArgFact::Range(r) => {
                         if r.max <= clamp.min {
                             ArgFact::ConstInt(clamp.min)
@@ -886,20 +859,8 @@ fn eval_call_args(
                 }
             }
         };
-        i += 1;
     }
     out
-}
-
-fn has_any_known_fact(facts: &[ArgFact; MAX_SPEC_PARAMS], arg_count: u8) -> bool {
-    let mut i = 0usize;
-    while i < usize::from(arg_count) {
-        if facts[i].is_known() {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 #[derive(Clone, Copy)]
@@ -921,21 +882,24 @@ impl GuardEval {
 
 fn evaluate_guards(callee: FuncSpecDecl<'_>, facts: &[ArgFact; MAX_SPEC_PARAMS]) -> GuardEval {
     let mut eval = GuardEval::EMPTY;
-    let mut saved = 0u64;
+    let mut remaining = Some(callee.base_code_bytes);
+    let fact_at = |idx: u8| facts.get(usize::from(idx)).copied().unwrap_or(ArgFact::Unknown);
     for guard in callee.guards {
+        // All declared regions must fit, including those this clone keeps.
+        remaining = remaining.and_then(|n| n.checked_sub(guard.dead_branch_bytes));
         let proven = match guard.kind {
             GuardKind::BoundsCheck { param_idx, required } => {
-                match facts[usize::from(param_idx)] {
+                match fact_at(param_idx) {
                     ArgFact::ConstInt(v) => required.contains(v),
                     ArgFact::Range(r) => r.is_subset_of(required),
                     ArgFact::Unknown | ArgFact::ConstBool(_) | ArgFact::Capability(_) => false,
                 }
             }
             GuardKind::CapabilityBranch { param_idx, witness } => {
-                facts[usize::from(param_idx)] == ArgFact::Capability(witness)
+                fact_at(param_idx) == ArgFact::Capability(witness)
             }
             GuardKind::ConstBranch { param_idx, expected } => {
-                match facts[usize::from(param_idx)] {
+                match fact_at(param_idx) {
                     ArgFact::ConstInt(_) => true,
                     ArgFact::Range(r) => r.min == r.max || !r.contains(expected),
                     ArgFact::Unknown | ArgFact::ConstBool(_) | ArgFact::Capability(_) => false,
@@ -950,14 +914,15 @@ fn evaluate_guards(callee: FuncSpecDecl<'_>, facts: &[ArgFact; MAX_SPEC_PARAMS])
                 }
             };
             *count = count.saturating_add(1);
-            saved = saved.saturating_add(u64::from(guard.dead_branch_bytes));
+            eval.dead_branch_bytes_saved =
+                eval.dead_branch_bytes_saved.saturating_add(guard.dead_branch_bytes);
             eval.cycles_saved_per_call =
                 eval.cycles_saved_per_call.saturating_add(guard.cycles_saved_per_call);
         }
     }
     // Inconsistent size estimates cannot justify any budget discount.
-    if saved <= u64::from(callee.base_code_bytes) {
-        eval.dead_branch_bytes_saved = u32::try_from(saved).expect("bounded by base_code_bytes");
+    if remaining.is_none() {
+        eval.dead_branch_bytes_saved = 0;
     }
     eval
 }
@@ -972,14 +937,8 @@ fn score_work_item(
 ) -> PendingWork {
     let weight = site.weight;
     let eval = evaluate_guards(callee, &facts);
-    let mut known_cnt = 0u32;
-    let mut i = 0usize;
-    while i < usize::from(site.arg_count) {
-        if facts[i].is_known() {
-            known_cnt += 1;
-        }
-        i += 1;
-    }
+    let known_cnt = facts.iter().filter(|fact| fact.is_known())
+        .fold(0u32, |count, _| count.saturating_add(1));
     let forward_bonus = if has_outgoing { 25u32 } else { 0u32 };
     let benefit = eval
         .checks_eliminated
@@ -1003,34 +962,6 @@ fn score_work_item(
         clone_bytes,
         eval,
     }
-}
-
-fn find_matching_clone(
-    clones: &[SpecializedClone],
-    orig_func_id: u32,
-    facts: &[ArgFact; MAX_SPEC_PARAMS],
-    arg_count: u8,
-) -> Option<usize> {
-    let mut i = 0usize;
-    while i < clones.len() {
-        let c = &clones[i];
-        if c.orig_func_id == orig_func_id && c.arg_count == arg_count {
-            let mut all_eq = true;
-            let mut k = 0usize;
-            while k < usize::from(arg_count) {
-                if c.arg_facts[k] != facts[k] {
-                    all_eq = false;
-                    break;
-                }
-                k += 1;
-            }
-            if all_eq {
-                return Some(i);
-            }
-        }
-        i += 1;
-    }
-    None
 }
 
 // ============================================================================
@@ -1072,7 +1003,8 @@ impl<const N: usize> ReportBuf<N> {
     /// Valid UTF-8 view of the formatted report (truncation always stops on a UTF-8 boundary).
     #[inline]
     pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len]).expect("only complete UTF-8 characters")
+        // Writes accept only ASCII bytes and whole UTF-8 prefixes.
+        core::str::from_utf8(crate::active_prefix(&self.bytes, self.len)).unwrap_or_default()
     }
 
     #[inline]
@@ -1080,11 +1012,16 @@ impl<const N: usize> ReportBuf<N> {
         if self.truncated {
             return;
         }
-        if self.len < N {
-            self.bytes[self.len] = b;
-            self.len += 1;
-        } else {
+        if !b.is_ascii() {
             self.truncated = true;
+            return;
+        }
+        match self.bytes.get_mut(self.len) {
+            Some(slot) => {
+                *slot = b;
+                self.len = self.len.saturating_add(1);
+            }
+            None => self.truncated = true,
         }
     }
 
@@ -1092,44 +1029,37 @@ impl<const N: usize> ReportBuf<N> {
         if self.truncated {
             return;
         }
-        let raw = s.as_bytes();
-        if self.len.saturating_add(raw.len()) <= N {
-            for &b in raw {
-                self.bytes[self.len] = b;
-                self.len += 1;
-            }
+        let Some(tail) = self.bytes.get_mut(self.len..) else {
+            self.truncated = true;
             return;
+        };
+        let mut len = tail.len().min(s.len());
+        while !s.is_char_boundary(len) {
+            len = len.saturating_sub(1);
         }
-        self.truncated = true;
-        let mut char_buf = [0u8; 4];
-        for ch in s.chars() {
-            let encoded = ch.encode_utf8(&mut char_buf).as_bytes();
-            if self.len.saturating_add(encoded.len()) > N {
-                break;
-            }
-            for &b in encoded {
-                self.bytes[self.len] = b;
-                self.len += 1;
-            }
+        for (slot, &byte) in tail.iter_mut().zip(s.as_bytes()).take(len) {
+            *slot = byte;
         }
+        self.len = self.len.saturating_add(len);
+        self.truncated = len < s.len();
     }
 
     fn push_u64(&mut self, mut n: u64) {
-        if n == 0 {
-            self.push_byte(b'0');
-            return;
-        }
+        // u64::MAX has 20 decimal digits. NUL marks unused slots.
         let mut tmp = [0u8; 20];
-        let mut idx = 0usize;
-        while n > 0 && idx < tmp.len() {
-            let digit = n % 10;
-            tmp[idx] = b'0' + u8::try_from(digit).expect("decimal digit");
+        for slot in &mut tmp {
+            let Ok(digit) = u8::try_from(n % 10) else {
+                self.truncated = true;
+                return;
+            };
+            *slot = b'0'.saturating_add(digit);
             n /= 10;
-            idx += 1;
+            if n == 0 {
+                break;
+            }
         }
-        while idx > 0 {
-            idx -= 1;
-            self.push_byte(tmp[idx]);
+        for &digit in tmp.iter().rev().skip_while(|&&d| d == 0) {
+            self.push_byte(digit);
         }
     }
 
@@ -1152,11 +1082,15 @@ impl<const N: usize> ReportBuf<N> {
                 '\r' => self.push_str("\\r"),
                 '\t' => self.push_str("\\t"),
                 control if control < ' ' => {
-                    let hex = b"0123456789abcdef";
-                    let value = usize::from(u8::try_from(control).expect("ASCII control"));
+                    let value = u32::from(control);
                     self.push_str("\\u00");
-                    self.push_byte(hex[value >> 4]);
-                    self.push_byte(hex[value & 15]);
+                    for nibble in [value >> 4, value & 15] {
+                        let Some(digit) = char::from_digit(nibble, 16) else {
+                            self.truncated = true;
+                            return;
+                        };
+                        self.push_str(digit.encode_utf8(&mut char_buf));
+                    }
                 }
                 other => self.push_str(other.encode_utf8(&mut char_buf)),
             }
@@ -1173,13 +1107,12 @@ impl<const N: usize> Default for ReportBuf<N> {
 
 fn is_bare_tab_ident(s: &str) -> bool {
     let bytes = s.as_bytes();
-    if bytes.is_empty() {
+    let Some(&first) = bytes.first() else {
         return false;
-    }
+    };
     if matches!(s, "null" | "true" | "false" | "inf" | "nan" | "_") {
         return false;
     }
-    let first = bytes[0];
     if !(first.is_ascii_alphabetic() || first == b'_') {
         return false;
     }
@@ -1323,7 +1256,7 @@ pub fn format_whole_opt_blaze_tab<const N: usize>(report: &WholeOptReport<'_>) -
     out.push_byte(b' ');
     out.push_u64(report.abi.total_spills_saved);
     out.push_byte(b' ');
-    out.push_u64(u64::try_from(report.spec.clone_count).unwrap_or(u64::MAX));
+    out.push_u64(u64::try_from(report.spec.clones_slice().len()).unwrap_or(u64::MAX));
     out.push_byte(b' ');
     out.push_u64(u64::from(report.spec.total_checks_eliminated));
     out.push_byte(b' ');
@@ -1452,6 +1385,40 @@ mod tests {
         let tight = SpecializeConfig { max_code_growth_bps: 5_000, ..POLICY };
         let plan = specialize_whole_program(&funcs, &[a], &tight).expect("bad estimates");
         assert_eq!(plan.clone_count, 0);
+    }
+
+    #[test]
+    fn inconsistent_unproven_guard_invalidates_the_discount() {
+        let guards = [
+            GuardSpec { dead_branch_bytes: 80, ..BRANCH },
+            GuardSpec {
+                kind: GuardKind::BoundsCheck {
+                    param_idx: 0, required: ValidRange { min: 0, max: 1 },
+                },
+                dead_branch_bytes: 40,
+                ..BRANCH
+            },
+        ];
+        let call = site(1, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::ConstInt(9)));
+        let tight = SpecializeConfig { max_code_growth_bps: 5_000, ..POLICY };
+        let plan = specialize_whole_program(&[function(1, &guards)], &[call], &tight)
+            .expect("one guard remains");
+        assert_eq!(plan.budget_rejected_count, 1);
+        assert_eq!(plan.clone_count, 0);
+    }
+
+    #[test]
+    fn report_integer_extremes_and_zero_capacity() {
+        let mut out = ReportBuf::<22>::new();
+        out.push_u64(0);
+        out.push_byte(b' ');
+        out.push_u64(u64::MAX);
+        assert_eq!(out.as_str(), "0 18446744073709551615");
+        assert!(!out.is_truncated());
+        let mut empty = ReportBuf::<0>::new();
+        empty.push_str("é");
+        assert!(empty.is_truncated());
+        assert_eq!(empty.as_str(), "");
     }
 
     #[test]

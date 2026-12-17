@@ -17,21 +17,40 @@
         "crates/blaze-whole-opt/src/specialize.rs",
         "crates/blaze-whole-opt/src/tests.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H225",
+      "severity": "P1",
+      "summary": "Prevent panics from oversized public plan counts and remove unchecked access from ABI, layout and specialization passes.",
+      "mechanism": "Callers could set public counts beyond fixed array capacities and panic during slicing or lookup. Shared active_prefix now returns an empty slice for oversized counts. Checked slices and iterators bound internal accesses. ABI planning checks register availability and graph shifts. Layout planning validates power-of-two alignment and checks rounding, cache interval and packing arithmetic. Specialization checks clone charges before accepting them. When total declared guard bytes exceed the function body, it withholds the entire code-size discount even if only a subset of guards is proven. Report emission writes whole UTF-8 prefixes and uses bounded decimal digit iteration. Regression cases cover corrupted counts, invalid alignment, call graph bit 63, integer report formatting at zero and u64::MAX, and zero-capacity report buffers.",
+      "files": [
+        "crates/blaze-whole-opt/src/abi_synth.rs",
+        "crates/blaze-whole-opt/src/layout_synth.rs",
+        "crates/blaze-whole-opt/src/lib.rs",
+        "crates/blaze-whole-opt/src/specialize.rs",
+        "crates/blaze-whole-opt/src/tests.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P2",
-      "summary": "Unreferenced library crate (0 workspace callers): unify layout_synth::synthesize_layout with blaze-std/src/logical_table.rs choose_layout_from_pgo and wire a real compiler consumer or retire unconsumed synthesis passes (architecture.json merge #13)",
+      "summary": "H225 verified 0 Cargo.toml crate dependencies on blaze-whole-opt and 0 Rust source callers. crates/blaze-std/src/logical_table.rs:194 choose_layout_from_pgo and crates/blaze-whole-opt/src/layout_synth.rs:407 synthesize_layout both decide PGO layout. Recommend Option B (retire the unused crate, workspace dependency, orphan entry and stale docs). Option A requires one shared policy, compiler application of verified plans and agreement tests. See placement.notes for both sequences (architecture.json merge #13).",
       "files": [
         "crates/blaze-whole-opt/src/layout_synth.rs",
-        "crates/blaze-whole-opt/src/lib.rs"
+        "crates/blaze-whole-opt/src/lib.rs",
+        "crates/blaze-std/src/logical_table.rs",
+        "crates/blaze-std/src/soa_reflect.rs",
+        "Cargo.toml",
+        "Cargo.lock",
+        "tools/ratchets/orphans.txt"
       ],
-      "blocked_by": "Compiler pipeline consumer wiring or retirement decision"
+      "blocked_by": "Cross-crate decision on compiler integration or retirement."
     },
     {
       "severity": "P2",
-      "summary": "Optimizer range endpoints use i64 (narrower than blaze-ty i128 pattern domains for wide integers)",
+      "summary": "ValidRange endpoints, packing biases, integer facts, guard values and deltas use i64. For blaze-ty i128 domains, check both endpoints and all constants with i64::try_from before planning. On failure omit the packing proof or use ArgFact::Unknown. Never clamp a domain to fit. Widening requires a coordinated API change, wider packed-word support and boundary tests.",
       "files": [
         "crates/blaze-whole-opt/src/layout_synth.rs",
         "crates/blaze-whole-opt/src/specialize.rs"
@@ -42,10 +61,11 @@
   "placement": {
     "optimal": false,
     "split_candidates": [],
-    "notes": "Zero workspace callers (architecture.json zero_caller_library_review / merge #13); resolve overlap between layout_synth::synthesize_layout and blaze-std::logical_table::choose_layout_from_pgo and either wire into the compiler optimization pipeline or retire."
+    "notes": "H225 verified 0 Cargo.toml crate dependencies on blaze-whole-opt and 0 Rust source callers. Outside this crate the only manifest reference is Cargo.toml:525 (workspace dependency declaration). tools/ratchets/orphans.txt:28 records the exception. The only external Rust mentions are comments in crates/blaze-std/src/logical_table.rs:8,14,138,141,157,183,282,288,363,487,608 and crates/blaze-std/src/soa_reflect.rs:9.\n\nOverlap between crates/blaze-std/src/logical_table.rs:194 choose_layout_from_pgo and crates/blaze-whole-opt/src/layout_synth.rs:407 synthesize_layout is per-site selection of AoS, SoA, hot/cold and packed representations. The const selector (lines 194–254) returns one TableLayoutChoice. At most one field or fewer than 32 rows gives AoS. All widths in 1..=4 give BitPacked, even before the zero-traffic AoS check. Saturating reads plus writes define hot (at least 20% of peak) and cold (at most 5%). With cold fields and at least 80% of traffic hot, one hot column gives Soa and several give HybridHotCold. Otherwise any non-hot field gives Soa, else AoS.\n\nThe planner emits independent candidates. In crates/blaze-whole-opt/src/layout_synth.rs, see split_recommended at line 612, synthesize_bit_pack at line 773 and synthesize_soa at line 844 with its promoted decision at line 881. It sums per-loop weights, defaults to 10% of peak for hot fields (all hot without traffic), clusters by affinity and recommends a nonempty split for fewer cache lines or a smaller streaming stride. synthesize_soa defaults to at least 16 rows, nonzero field sizes and a hottest loop touching more than zero but less than 50% of struct bytes. synthesize_bit_pack uses proved range widths below native width per field, including zero-bit constants. For example, 16 rows with one hot 4-byte field and one untouched 60-byte field permit SoA in the planner while the selector returns AoS.\n\nOption A — wire. 1. Put the const selector and input types in a core-only policy module of blaze-whole-opt, re-export through blaze-std and preserve the public const API. Normalize row count, field IDs, sizes, proven widths and traffic with checked conversions. Keep loop profiles for costing. 2. Have synthesize_layout refine the same choice, requiring valid ranges for packing and reporting infeasible choices explicitly. Test agreement at row, width, skew and zero-traffic boundaries. 3. Make blaze-ladder depend on blaze-whole-opt. Before lowering, pass closed call graphs, target, layout-free proofs and PGO through CompileSession. Apply layouts to all accesses, internal ABIs to both sides of calls and clones only to proved bindings. Preserve observable layouts, external ABIs and generic paths. Remove any unused passes. 4. Key cached plans by all inputs and policy version. Compare optimized execution against baseline, test invalidation and verify emitted layouts, calls and clone budgets. Remove the orphan entry once consumption is real.\n\nOption B — retire (recommended absent a committed compiler consumer). 1. Recheck dependents and retain the blaze-std selector, exports and tests. 2. Rewrite the listed comments to describe actual behavior. Remove crates/blaze-whole-opt, Cargo.toml:525 and tools/ratchets/orphans.txt:28, then regenerate Cargo.lock. 3. Refresh the architecture inventory and close merge #13 and this ledger. Verify no stale references remain, run workspace dependency and orphan checks and rerun logical table tests."
   },
   "conclusions": [
     "Full static audit cleared all P0/P1 ABI synthesis, layout synthesis, and specialization soundness defects (#3922).",
-    "Cross-crate seam audit in #3944 confirmed register ABI, pointer-width, and alignment conventions agree with blaze-code and blaze-ty; 0 open P0/P1 issues remain, while status stays dirty solely because placement.optimal is false (unreferenced crate per architecture.json merge #13)."
+    "Cross-crate seam audit in #3944 confirmed register ABI, pointer-width, and alignment conventions agree with blaze-code and blaze-ty; 0 open P0/P1 issues remain, while status stays dirty solely because placement.optimal is false (unreferenced crate per architecture.json merge #13).",
+    "H225 static production review found no remaining listed Stage-0 traps, unsafe code, catch-all enum arms, narrowing casts or unchecked indexing. The crate forbids unsafe code and uses no_std. No compilation or tests ran. Placement and i64 domain limits remain open P2 items."
   ]
 }

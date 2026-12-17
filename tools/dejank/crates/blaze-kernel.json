@@ -42,16 +42,47 @@
       "files": [
         "crates/blaze-kernel/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H225",
+      "severity": "P1",
+      "summary": "Check proof replay and Egglog indexing, counter arithmetic and storage growth.",
+      "mechanism": "Used checked slices, iteration and bounded writes for QTT branches, Horn proofs, resource and loan replay, call bindings, e-graph explanations, joins and proof extraction. Defensively checked u32 conversions for Horn and equality step counts and resource trace operation counts, which CompactVec already bounds to u32. Checked worklist offsets, recursion depth, fuel and loan counts. Used fallible pushes for class sizes and rules. Added regression cases for oversized facts, orphan branch operations and balanced nesting at and beyond the QTT limit.",
+      "files": [
+        "crates/blaze-kernel/src/kernel.rs",
+        "crates/blaze-kernel/src/egglog.rs",
+        "crates/blaze-kernel/src/tests.rs"
+      ]
+    },
+    {
+      "lane": "H225",
+      "severity": "P2",
+      "summary": "Remove the verifier's dependency on the arithmetic solver and clarify graph and proof assumptions.",
+      "mechanism": "Moved the shared half-open span intersection predicate into kernel.rs. Both arithmetic and resource producers use it. Replaced manual graph counters with iterator counts and made invalid byte tags explicit. Documented allocator brand scope, assumption lookup costs, trusted versus producer-supplied premises, delta indexing cost and missing loan provenance.",
+      "files": [
+        "crates/blaze-kernel/src/lib.rs",
+        "crates/blaze-kernel/src/kernel.rs",
+        "crates/blaze-kernel/src/graph.rs",
+        "crates/blaze-kernel/src/arith.rs",
+        "crates/blaze-kernel/src/resource.rs",
+        "crates/blaze-kernel/src/games.rs",
+        "crates/blaze-kernel/src/egglog.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P2",
-      "summary": "Orphan crate with no external workspace consumer; evaluate splitting trusted verifier from solvers or integrating/archiving",
+      "summary": "H225 verified 0 Cargo.toml crate dependencies on blaze-kernel and 0 Rust source callers. The only external references in this inventory are Cargo.toml:430 (workspace dependency), tools/ratchets/orphans.txt:18 (orphan entry) and doc comments in scripts/src/bin/layouts.rs:17 and crates/blaze-std/src/eval.rs:88. Keep kernel.rs + graph.rs in blaze-kernel as the trusted narrow-waist verifier core. Move egglog.rs + arith.rs + resource.rs + games.rs into an untrusted proof producer and solver library that depends on the core. Wire blaze-verify for arithmetic and equality, blaze-borrow for loans, regions, frames and composition, and blaze-typeck for trait and projection proofs. Validate assumptions independently, test real callers and remove the orphan entry on adoption. Alternatively, archive the source in version history and retire crates/blaze-kernel from the crates/* workspace. Remove Cargo.toml:430 and tools/ratchets/orphans.txt:18, update the doc references in scripts/src/bin/layouts.rs:17 and crates/blaze-std/src/eval.rs:88, refresh the lockfile and architecture inventory, then recheck workspace membership, dependencies, orphans and stale references.",
       "files": [
+        "crates/blaze-kernel/src/lib.rs",
         "crates/blaze-kernel/src/kernel.rs",
+        "crates/blaze-kernel/src/graph.rs",
         "crates/blaze-kernel/src/egglog.rs",
-        "crates/blaze-kernel/src/games.rs"
+        "crates/blaze-kernel/src/arith.rs",
+        "crates/blaze-kernel/src/resource.rs",
+        "crates/blaze-kernel/src/games.rs",
+        "crates/blaze-kernel/src/tests.rs"
       ],
       "blocked_by": "Architecture decision on blaze-kernel production wiring vs archival"
     }
@@ -59,15 +90,16 @@
   "placement": {
     "optimal": false,
     "split_candidates": [
-      "kernel.rs trusted verification core",
-      "egglog.rs e-graph saturation solver",
-      "games.rs borrow/region games"
+      "kernel.rs + graph.rs (trusted verifier and graph)",
+      "egglog.rs + arith.rs + resource.rs + games.rs (untrusted proof producers and solvers)"
     ],
-    "notes": "Confirmed orphan crate with zero external Cargo.toml or Rust source consumers in workspace. Separate trusted verification from solver implementations when wired into production."
+    "notes": "H225 verified 0 Cargo.toml crate dependencies on blaze-kernel and 0 Rust source callers. The only external references in this inventory are Cargo.toml:430 (workspace dependency), tools/ratchets/orphans.txt:18 (orphan entry) and doc comments in scripts/src/bin/layouts.rs:17 and crates/blaze-std/src/eval.rs:88.\n\nKeep kernel.rs + graph.rs in blaze-kernel as the trusted narrow-waist verifier core. Move egglog.rs + arith.rs + resource.rs + games.rs into an untrusted proof producer and solver library that depends on the core. Retain graph identity, certificate formats, digests, ProofProducer and proof replay in the core. Make verified token construction private to the verifier. Expose only the shared checks needed by producers (Fact::is_canonical, unify_atom, instantiate_atom, conflicting_slot and spans_overlap). Divide lib.rs exports and tests.rs by ownership. Keep verifier rejection tests in the core and producer round trips in the producer library.\n\nFor integration, bind each certificate to the actual body, goal and compiler-owned rules, facts, edges and axioms. Independently establish each *_WELL_FORMED premise. In blaze-verify, replay arithmetic and equality certificates in solver::prove_pred_with_specs before issuing VerifiedProof. In blaze-borrow, combine call::call_in constraints with CFG and loan provenance, replay borrow, region and frame traces through certify_mem_safety and check call bindings with verify_composition. In blaze-typeck, check Horn derivations for instance::holds and equality proofs for instance::normalize_projection. Reject invalid evidence and propagate incomplete results. Exercise valid and forged certificates end to end through all three callers before retiring duplicate checks and removing the orphan entry.\n\nAlternatively, archive the source in version history and retire crates/blaze-kernel from the crates/* workspace. Remove Cargo.toml:430 and tools/ratchets/orphans.txt:18, update the doc references in scripts/src/bin/layouts.rs:17 and crates/blaze-std/src/eval.rs:88, refresh the lockfile and architecture inventory, then recheck workspace membership, dependencies, orphans and stale references."
   },
   "conclusions": [
     "H202 static audit: replaced split_at_mut_checked in resource.rs with a bounded prefix and split_last_mut, preserving join validation before mutation. Reservations follow materialized inputs or bounded arities. Rule joins, equality explanations and QTT nesting have explicit limits. Only P2 remains open.",
     "All 8 source files audited and cleared of in-crate P0/P1 soundness, overflow, and complexity defects while preserving #![no_std] (#3914).",
-    "Unsorted external assumption slices can still incur quadratic verification; BorrowProgram does not distinguish direct access from access through a mutable loan."
+    "H225 static audit covered all eight source files. The crate retains #![no_std] and #![forbid(unsafe_code)]. No build or test execution was performed.",
+    "Unsorted external facts or rules require scans per proof step. Unsorted outlives pairs require scans per cross-scope binding. Both can become quadratic. Supply sorted facts, strictly increasing rule IDs and sorted scope pairs for binary search. Preserving arbitrary input order without repeated scans would require caller-provided indexes or scratch allocation in the allocation-free APIs.",
+    "BorrowProgram.uses records only (place, point). Direct access and use through a mutable loan are indistinguishable. Rejecting every use during a loan would reject valid programs. Require explicit access origin and loan ID plus proof of validity on every incoming path before production use. May-live CFG facts alone cannot establish that."
   ]
 }
