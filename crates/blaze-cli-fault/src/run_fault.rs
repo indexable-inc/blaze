@@ -70,14 +70,21 @@ pub enum Unread<E> {
     Decode(FormError),
 }
 
+/// Decoded from the record even when the child could not send registers.
+#[derive(Clone, Copy, Debug)]
+enum Instruction {
+    Brk,
+    Ud2,
+}
+
 /// The line, made while the walk is alive and said once the program has ended.
 #[derive(Debug)]
 pub struct Report<E, S> {
     fault: Fault,
     at: Option<Named<S>>,
     touched: Option<Named<S>>,
-    /// The trap at the pc, when the pc is in a function's code and the word there is a `brk`.
-    trap: Option<TrapAt>,
+    /// The instruction and trap at the pc, when it points to a trap in a function's code.
+    trap: Option<(Instruction, TrapAt)>,
     /// The function whose call the trap follows.
     callee: Option<Named<S>>,
     /// Where the trap row's construct is written, when the row has a site `sites` placed.
@@ -116,15 +123,19 @@ pub fn report<E, S>(fault: Fault, places: &mut dyn Places<S>, record: Option<Res
     let mut unread = None;
     match (record, fault.at) {
         (Some(Ok(bytes)), Some(spot)) => match read_record(bytes) {
-            Ok(view) => trap = trap_at(&view, spot.offset),
+            Ok(view) => {
+                let instruction = if view.is_x86_64() { Instruction::Ud2 } else { Instruction::Brk };
+                trap = trap_at(&view, spot.offset).map(|at| (instruction, at));
+            }
             Err(why) => unread = Some(Unread::Decode(why)),
         },
         (Some(Err(why)), _) => unread = Some(Unread::File(why)),
         (Some(Ok(_)), None) | (None, _) => {}
     }
-    let callee = trap.and_then(|trap| trap.after_call).map(|symbol| places.named(symbol.0));
-    let site = trap.and_then(|trap| trap.construct).and_then(|row| row.site).and_then(|(item, at)| places.site(ItemKey(item), at));
-    let subject = trap.and_then(|trap| trap.construct).and_then(|row| row.subject).map(|subject| places.item(ItemKey(subject.item)));
+    let callee = trap.and_then(|(_, trap)| trap.after_call).map(|symbol| places.named(symbol.0));
+    let construct = trap.and_then(|(_, trap)| trap.construct);
+    let site = construct.and_then(|row| row.site).and_then(|(item, at)| places.site(ItemKey(item), at));
+    let subject = construct.and_then(|row| row.subject).map(|subject| places.item(ItemKey(subject.item)));
     let mut callers = [const { None }; NAMED_CALLERS];
     if let Some(walked) = fault.callers {
         for (named, spot) in callers.iter_mut().zip(walked.spots()) {
@@ -157,20 +168,55 @@ fn callers_said<S: AsRef<str>>(f: &mut fmt::Formatter<'_>, walked: &Callers, nam
     write!(f, " (the walk ended: {})", walked.end.says())
 }
 
+/// The wire's X86_64.gpr follows hardware encoding order.
+struct Register(Instruction, u8);
+
+impl fmt::Display for Register {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Register(instruction, n) = *self;
+        match instruction {
+            Instruction::Brk => write!(f, "x{n}"),
+            Instruction::Ud2 => {
+                const GPR: [&str; 8] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"];
+                match GPR.get(usize::from(n)) {
+                    Some(name) => f.write_str(name),
+                    None => write!(f, "r{n}"),
+                }
+            }
+        }
+    }
+}
+
 /// What a trap row says the switched value is, read from the fault's registers (the child's,
-/// at the `brk`): ` it read 0x3 (x9)`; ` it read a value the code holds in x9, and this host
+/// at the trap): ` it read 0x3 (x9)`; ` it read a value the code holds in x9, and this host
 /// sent no registers`; nothing when the row says the value is not known.
-fn held_value(f: &mut fmt::Formatter<'_>, held: Held, regs: Option<&Regs>) -> fmt::Result {
+fn held_value(f: &mut fmt::Formatter<'_>, instruction: Instruction, held: Held, regs: Option<&Regs>) -> fmt::Result {
+    let sp = match (instruction, regs) {
+        (Instruction::Brk, None | Some(Regs::Arm64(_))) => "sp",
+        (Instruction::Ud2, None | Some(Regs::X86_64(_))) => "rsp",
+        (Instruction::Brk, Some(Regs::X86_64(_))) | (Instruction::Ud2, Some(Regs::Arm64(_))) => {
+            if held == Held::Unknown {
+                return Ok(());
+            }
+            return f.write_str(": the program sent registers for a different architecture");
+        }
+    };
     match held {
         Held::Unknown => Ok(()),
-        Held::Reg(n) => match regs.and_then(|regs| regs.general(n)) {
-            Some(value) => write!(f, ": it read {value:#x} (x{n})"),
-            None => write!(f, ": it read the value in x{n}, and the program sent no registers on this host"),
-        },
+        Held::Reg(n) => {
+            let name = Register(instruction, n);
+            match regs {
+                Some(regs) => match regs.general(n) {
+                    Some(value) => write!(f, ": it read {value:#x} ({name})"),
+                    None => write!(f, ": register {n} is outside the program's register set"),
+                },
+                None => write!(f, ": it read the value in {name}, and the program sent no registers on this host"),
+            }
+        }
         // A slot's value is in the child's stack; it sends the registers alone.
         Held::Stack(offset) => match regs {
-            Some(regs) => write!(f, ": it read the 8 bytes at sp + {offset:#x} (sp {:#x})", regs.sp()),
-            None => write!(f, ": it read the 8 bytes at sp + {offset:#x}"),
+            Some(regs) => write!(f, ": it read the 8 bytes at {sp} + {offset:#x} ({sp} {:#x})", regs.sp()),
+            None => write!(f, ": it read the 8 bytes at {sp} + {offset:#x}"),
         },
     }
 }
@@ -285,8 +331,12 @@ impl<E: fmt::Display, S: AsRef<str>> fmt::Display for Report<E, S> {
                 None => f.write_str("its pc is not read on this host")?,
             },
         }
-        if let Some(trap) = self.trap {
-            write!(f, ": `brk #{:#x}`: {}", trap.reason.code(), trap.reason.says())?;
+        if let Some((instruction, trap)) = self.trap {
+            match instruction {
+                Instruction::Brk => write!(f, ": `brk #{:#x}`", trap.reason.code())?,
+                Instruction::Ud2 => f.write_str(": `ud2`")?,
+            }
+            write!(f, ": {}", trap.reason.says())?;
             // WHICH construct, from the record's trap table: only what the row says.
             if let Some(row) = trap.construct {
                 write!(f, ": {}", row.kind.construct())?;
@@ -299,7 +349,7 @@ impl<E: fmt::Display, S: AsRef<str>> fmt::Display for Report<E, S> {
                     (None, None) => f.write_str(" (the build kept no site: it was made outside any of the body's expressions, or that expression has no range in its item's text)")?,
                 }
                 write!(f, " {}", row.kind.happened())?;
-                held_value(f, row.held, self.fault.regs.as_ref())?;
+                held_value(f, instruction, row.held, self.fault.regs.as_ref())?;
                 if let (Some(subject), Some(named)) = (row.subject, &self.subject) {
                     subject_said(f, &subject, named)?;
                 }

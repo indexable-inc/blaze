@@ -29,12 +29,12 @@
 //! `dep` lacks: two "no `nowhere` in" lines, and never "no `m` in" (that would be `m` looked
 //! for in `app`).
 //!
-//! Expected line: `DOLLAR CRATE THROUGH AN ARGUMENT: found <status> (<n> not checked), missing
+//! Expected line: `DOLLAR CRATE THROUGH AN ARGUMENT: found 0 (<n> not checked), missing
 //! <not 0>`.
 //!
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
-mod support;
+pub mod support;
 
 use std::fs::File;
 use std::path::Path;
@@ -294,7 +294,7 @@ fn check(base: &Path, ws: &Path, what: &str) -> (Option<i32>, String) {
     (status.code(), text)
 }
 
-/// Should print `DOLLAR CRATE THROUGH AN ARGUMENT: found <status>, missing <not 0>`; on
+/// Should print `DOLLAR CRATE THROUGH AN ARGUMENT: found 0, missing <not 0>`; on
 /// failure, the assertion and all `check` said.
 #[test]
 fn a_dollar_crate_passed_as_an_argument_names_the_crate_that_wrote_it() {
@@ -306,6 +306,7 @@ fn a_dollar_crate_passed_as_an_argument_names_the_crate_that_wrote_it() {
     let _ = std::fs::remove_dir_all(&base);
 
     let (status, said) = &found;
+    support::assert_exited_ok(*status, said);
     assert!(!said.contains(IN_APP), "found: a `$crate::m` argument was looked for in `app`, status {status:?}:\n{said}");
     assert!(!said.contains("unresolved"), "found: a name is unresolved, status {status:?}:\n{said}");
     assert!(said.contains("0 errors: blaze check"), "found: status {status:?}:\n{said}");

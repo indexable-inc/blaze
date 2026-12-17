@@ -1,11 +1,12 @@
-//! Lock-free per-phase build telemetry and live 2-second `🚨 1c-stall` heartbeat formatting
+//! Per-phase build telemetry and live 2-second `🚨 1c-stall` heartbeat formatting
 //! for `blaze build` (`code_pool`, `engine_check`, `store::commit`, `lto`, `link`, `bundle`)
 //! (Rules 11, 14, 16, 17, 18, 30).
 
 use core::fmt::{self, Write as _};
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+use std::thread::{self, ThreadId};
 
 use blaze_core::lock::Lock;
 use blaze_emit::{TpdeStreamStats, tpde_stream_stats};
@@ -203,7 +204,7 @@ impl PhaseSnapshot {
     /// Returns `Some((phase, span, stall_ns))` when a single-core stall is detected:
     /// - Either the currently active phase has `active_workers <= 1` and its continuous duration
     ///   exceeds `1.0s` OR `> 25%` of total elapsed time;
-    /// - Or the worst recorded single-core phase exceeded `1.0s` AND `> 25%` of total elapsed time.
+    /// - Or the longest completed single-core interval exceeded either threshold.
     pub fn active_1c_stall(&self) -> Option<(BuildPhase, SpanLabel, u64)> {
         if self.active_phase != BuildPhase::Idle && self.active_workers <= 1 {
             let live_ns = self.active_phase_elapsed_ns;
@@ -244,23 +245,91 @@ impl PhaseSnapshot {
     }
 }
 
-/// Lock-free atomic per-phase telemetry shared across `PlainBuildSink`, `code_pool`,
-/// `engine_check`, `store::commit`, `lto`, and `link`.
+/// One uninterrupted attribution interval. Worker changes within a class
+/// affect the peak but do not restart a single-core stall.
+#[derive(Clone, Copy, Default)]
+struct ActivePhase {
+    phase: BuildPhase,
+    workers: u32,
+    span: SpanLabel,
+}
+
+impl PhaseSnapshot {
+    fn charge(&mut self, active: ActivePhase, elapsed_ns: u64) {
+        let (elapsed, peak) = match active.phase {
+            BuildPhase::Idle => return,
+            BuildPhase::Check => (&mut self.check_ns, &mut self.check_workers),
+            BuildPhase::Opt => (&mut self.opt_ns, &mut self.opt_workers),
+            BuildPhase::Codegen => (&mut self.codegen_ns, &mut self.codegen_workers),
+            BuildPhase::Commit => (&mut self.commit_ns, &mut self.commit_workers),
+            BuildPhase::Link => (&mut self.link_ns, &mut self.link_workers),
+        };
+        *elapsed = elapsed.saturating_add(elapsed_ns);
+        *peak = (*peak).max(active.workers);
+    }
+}
+
+#[derive(Default)]
+struct PhaseState {
+    totals: PhaseSnapshot,
+    active: ActivePhase,
+    // Each live scope owns the attribution to restore when it becomes the top.
+    scopes: Vec<(Arc<()>, ActivePhase)>,
+    since_ns: u64,
+}
+
+impl PhaseState {
+    fn update(&mut self, phase: BuildPhase, workers: u32, span: &str, now_ns: u64) -> ActivePhase {
+        let span = if phase == self.active.phase && span.is_empty() {
+            self.active.span
+        } else {
+            SpanLabel::of(span)
+        };
+        self.transition(ActivePhase { phase, workers, span }, now_ns)
+    }
+
+    fn transition(&mut self, next: ActivePhase, now_ns: u64) -> ActivePhase {
+        let prev = self.active;
+        if prev.phase != next.phase
+            || (prev.workers <= 1) != (next.workers <= 1)
+            || prev.span != next.span
+        {
+            let delta = now_ns.saturating_sub(self.since_ns);
+            self.totals.charge(prev, delta);
+            if prev.phase != BuildPhase::Idle && prev.workers <= 1 && delta > self.totals.stall_ns {
+                self.totals.stall_ns = delta;
+                self.totals.stall_phase = prev.phase;
+                self.totals.stall_span = prev.span;
+            }
+            self.since_ns = now_ns;
+        }
+        // Remember even a transient peak within the same interval.
+        self.totals.charge(next, 0);
+        self.active = next;
+        prev
+    }
+
+    fn snapshot(&self, now_ns: u64) -> PhaseSnapshot {
+        let mut snapshot = self.totals;
+        snapshot.elapsed_ns = now_ns;
+        snapshot.active_phase = self.active.phase;
+        snapshot.active_workers = self.active.workers;
+        snapshot.active_span = self.active.span;
+        if self.active.phase != BuildPhase::Idle {
+            snapshot.active_phase_elapsed_ns = now_ns.saturating_sub(self.since_ns);
+            snapshot.charge(self.active, snapshot.active_phase_elapsed_ns);
+        }
+        snapshot
+    }
+}
+
+/// Shared phase counters. Sample the live clock under the same lock as the
+/// transition so two concurrent writers cannot apply timestamps in reverse.
 pub struct BuildTelemetry {
     clock: Clock,
     began: Instant,
     tpde_start: TpdeStreamStats,
-    done: CachePadded<AtomicU64>,
-    total: CachePadded<AtomicU64>,
-    phase_ns: [CachePadded<AtomicU64>; BuildPhase::COUNT],
-    phase_workers: [CachePadded<AtomicU32>; BuildPhase::COUNT],
-    active_phase: AtomicU8,
-    active_workers: AtomicU32,
-    active_since_ns: AtomicU64,
-    active_span: CachePadded<Lock<SpanLabel>>,
-    stall_best_ns: CachePadded<AtomicU64>,
-    stall_best_phase: AtomicU8,
-    stall_best_span: CachePadded<Lock<SpanLabel>>,
+    state: Lock<PhaseState>,
 }
 
 impl BuildTelemetry {
@@ -270,17 +339,7 @@ impl BuildTelemetry {
             clock,
             began,
             tpde_start: tpde_stream_stats(),
-            done: CachePadded::new(AtomicU64::new(0)),
-            total: CachePadded::new(AtomicU64::new(0)),
-            phase_ns: core::array::from_fn(|_| CachePadded::new(AtomicU64::new(0))),
-            phase_workers: core::array::from_fn(|_| CachePadded::new(AtomicU32::new(0))),
-            active_phase: AtomicU8::new(BuildPhase::Idle.byte()),
-            active_workers: AtomicU32::new(0),
-            active_since_ns: AtomicU64::new(0),
-            active_span: CachePadded::new(Lock::new("build.telemetry.active_span", SpanLabel::EMPTY)),
-            stall_best_ns: CachePadded::new(AtomicU64::new(0)),
-            stall_best_phase: AtomicU8::new(BuildPhase::Idle.byte()),
-            stall_best_span: CachePadded::new(Lock::new("build.telemetry.stall_span", SpanLabel::EMPTY)),
+            state: Lock::new("build.telemetry", PhaseState::default()),
         }
     }
 
@@ -290,208 +349,89 @@ impl BuildTelemetry {
         u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX)
     }
 
-    #[inline]
     pub fn set_progress(&self, done: u64, total: u64) {
-        self.done.store(done, Ordering::Relaxed);
-        self.total.store(total, Ordering::Relaxed);
+        let mut state = self.state.lock();
+        state.totals.done = done;
+        state.totals.total = total;
     }
 
-    #[inline]
-    fn record_phase_workers(&self, phase: BuildPhase, workers: u32) {
-        if workers == 0 {
-            return;
-        }
-        if let Some(slot) = self.phase_workers.get(phase.index()) {
-            slot.fetch_max(workers, Ordering::Relaxed);
-        }
-    }
-
-    /// Updates the currently active phase, worker count, and top-offender span name, folding any
-    /// prior active phase's elapsed wall time into its cumulative bucket.
     pub fn set_active(&self, phase: BuildPhase, workers: u32, span: &str) {
-        let now = self.now_ns();
-        self.set_active_at(phase, workers, span, now);
+        self.state.lock().update(phase, workers, span, self.now_ns());
     }
 
     pub fn set_active_at(&self, phase: BuildPhase, workers: u32, span: &str, now_ns: u64) {
-        let prev_phase = BuildPhase::from_u8(self.active_phase.load(Ordering::Acquire));
-        let prev_workers = self.active_workers.load(Ordering::Relaxed);
-        let prev_since = self.active_since_ns.load(Ordering::Relaxed);
-        if prev_phase == phase {
-            self.active_workers.store(workers, Ordering::Relaxed);
-            self.record_phase_workers(phase, workers);
-            if !span.is_empty() {
-                *self.active_span.lock() = SpanLabel::of(span);
-            }
-            return;
-        }
-        if prev_phase != BuildPhase::Idle {
-            let delta = now_ns.saturating_sub(prev_since);
-            if let Some(slot) = self.phase_ns.get(prev_phase.index()) {
-                slot.fetch_add(delta, Ordering::Relaxed);
-            }
-            if prev_workers <= 1 {
-                let prev_span = *self.active_span.lock();
-                self.maybe_record_1c_stall(prev_phase, prev_span, delta);
-            }
-        }
-        self.active_since_ns.store(now_ns, Ordering::Relaxed);
-        self.active_workers.store(workers, Ordering::Relaxed);
-        self.record_phase_workers(phase, workers);
-        *self.active_span.lock() = SpanLabel::of(span);
-        self.active_phase.store(phase.byte(), Ordering::Release);
+        self.state.lock().update(phase, workers, span, now_ns);
     }
 
-    fn maybe_record_1c_stall(&self, phase: BuildPhase, span: SpanLabel, duration_ns: u64) {
-        if phase == BuildPhase::Idle || duration_ns == 0 {
-            return;
-        }
-        let mut cur = self.stall_best_ns.load(Ordering::Relaxed);
-        while duration_ns > cur {
-            match self.stall_best_ns.compare_exchange_weak(
-                cur,
-                duration_ns,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    self.stall_best_phase.store(phase.byte(), Ordering::Relaxed);
-                    *self.stall_best_span.lock() = span;
-                    return;
-                }
-                Err(seen) => cur = seen,
-            }
-        }
+    fn capture(&self, state: &PhaseState, now_ns: u64) -> PhaseSnapshot {
+        state.snapshot(now_ns).with_tpde_interval(self.tpde_start, tpde_stream_stats())
     }
 
-    /// Captures a consistent snapshot at `now_ns` with live resident memory bytes.
+    /// Captures a consistent snapshot at a supplied time and resident size.
     pub fn snapshot_at(&self, now_ns: u64, rss_bytes: u64) -> PhaseSnapshot {
-        let active_phase = BuildPhase::from_u8(self.active_phase.load(Ordering::Acquire));
-        let active_workers = self.active_workers.load(Ordering::Relaxed);
-        let active_since = self.active_since_ns.load(Ordering::Relaxed);
-        let active_elapsed = if active_phase == BuildPhase::Idle {
-            0
-        } else {
-            now_ns.saturating_sub(active_since)
-        };
-        let active_span = *self.active_span.lock();
-
-        let mut ns = [0u64; BuildPhase::COUNT];
-        for (elapsed, slot) in ns.iter_mut().zip(&self.phase_ns).skip(1) {
-            *elapsed = slot.load(Ordering::Relaxed);
-        }
-        if active_phase != BuildPhase::Idle {
-            if let Some(elapsed) = ns.get_mut(active_phase.index()) {
-                *elapsed = (*elapsed).saturating_add(active_elapsed);
-            }
-        }
-
-        let mut workers = [0u32; BuildPhase::COUNT];
-        for (count, slot) in workers.iter_mut().zip(&self.phase_workers).skip(1) {
-            *count = slot.load(Ordering::Relaxed);
-        }
-        if active_phase != BuildPhase::Idle {
-            if let Some(count) = workers.get_mut(active_phase.index()) {
-                *count = (*count).max(active_workers);
-            }
-        }
-
-        let stall_ns = self.stall_best_ns.load(Ordering::Relaxed);
-        let stall_phase = BuildPhase::from_u8(self.stall_best_phase.load(Ordering::Relaxed));
-        let stall_span = *self.stall_best_span.lock();
-
-        PhaseSnapshot {
-            done: self.done.load(Ordering::Relaxed),
-            total: self.total.load(Ordering::Relaxed),
-            check_ns: ns[BuildPhase::Check.index()],
-            opt_ns: ns[BuildPhase::Opt.index()],
-            codegen_ns: ns[BuildPhase::Codegen.index()],
-            commit_ns: ns[BuildPhase::Commit.index()],
-            link_ns: ns[BuildPhase::Link.index()],
-            check_workers: workers[BuildPhase::Check.index()],
-            opt_workers: workers[BuildPhase::Opt.index()],
-            codegen_workers: workers[BuildPhase::Codegen.index()],
-            commit_workers: workers[BuildPhase::Commit.index()],
-            link_workers: workers[BuildPhase::Link.index()],
-            active_phase,
-            active_workers,
-            active_phase_elapsed_ns: active_elapsed,
-            active_span,
-            stall_phase,
-            stall_span,
-            stall_ns,
-            rss_bytes,
-            elapsed_ns: now_ns,
-            ..PhaseSnapshot::default()
-        }
-        .with_tpde_interval(self.tpde_start, tpde_stream_stats())
+        let mut snapshot = self.capture(&self.state.lock(), now_ns);
+        snapshot.rss_bytes = rss_bytes;
+        snapshot
     }
 
-    /// Captures a live snapshot using `self.clock` and the process resident memory meter.
     pub fn snapshot_live(&self) -> PhaseSnapshot {
-        self.snapshot_at(self.now_ns(), live_rss_bytes())
+        let mut snapshot = self.capture(&self.state.lock(), self.now_ns());
+        snapshot.rss_bytes = live_rss_bytes();
+        snapshot
     }
 
-    /// Finalizes the active phase (folding its tail into cumulative counters) and returns the
-    /// closing [`PhaseSnapshot`] for `.blaze/profile.txt` and `--stats`.
+    /// Fold the final interval and copy the closing counters atomically.
     pub fn finish_snapshot(&self) -> PhaseSnapshot {
-        let now = self.now_ns();
-        self.set_active_at(BuildPhase::Idle, 0, "", now);
-        self.snapshot_at(now, live_rss_bytes())
+        let mut snapshot = {
+            let mut state = self.state.lock();
+            let now = self.now_ns();
+            state.scopes.clear();
+            state.transition(ActivePhase::default(), now);
+            self.capture(&state, now)
+        };
+        snapshot.rss_bytes = live_rss_bytes();
+        snapshot
     }
 }
 
-/// Reads current process footprint / resident bytes from `blaze_meter` (falling back to
-/// `blaze_mem`'s region counter when OS rusage is unavailable).
+/// Current process footprint, or committed resident regions when unavailable.
 pub fn live_rss_bytes() -> u64 {
-    match blaze_meter::Process::now().most_resident {
-        blaze_meter::Reading::Got(bytes) if bytes > 0 => bytes,
-        blaze_meter::Reading::Got(_) | blaze_meter::Reading::Unavailable(_) => blaze_mem::tag::snapshot().resident_committed(),
+    match blaze_mem::tag::resident() {
+        Some(0) | None => blaze_mem::tag::snapshot().resident_committed(),
+        Some(bytes) => bytes,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Scoped active build telemetry registration (0-cost when inactive)
-// ---------------------------------------------------------------------------
+struct Registration {
+    thread: ThreadId,
+    telemetry: Arc<BuildTelemetry>,
+}
 
 static ACTIVE_TELEMETRY_COUNT: CachePadded<AtomicUsize> = CachePadded::new(AtomicUsize::new(0));
-static ACTIVE_BUILD_TELEMETRY: CachePadded<Lock<Option<Weak<BuildTelemetry>>>> =
-    CachePadded::new(Lock::new("code_pool.active_build_telemetry", None));
+static ACTIVE_BUILD_TELEMETRY: CachePadded<Lock<Vec<Arc<Registration>>>> =
+    CachePadded::new(Lock::new("code_pool.active_build_telemetry", Vec::new()));
 
-std::thread_local! {
-    static THREAD_BUILD_TELEMETRY: core::cell::RefCell<Option<Weak<BuildTelemetry>>> =
-        const { core::cell::RefCell::new(None) };
-}
-
-/// Command-scoped RAII registration keeping `telemetry` visible to `store::commit`,
-/// `engine_check`, `build/walk`, `build/lto`, `build/link`, and `build/bundle`.
-///
-/// Registers on both the calling thread (isolating parallel unit tests) and the process-wide
-/// slot (so worker pool threads spawned during a real build report into the same telemetry).
+/// Each installation has its own identity, even for repeated installs of the
+/// same build. Dropping an older guard never restores a stale registration.
 pub struct ActiveTelemetryGuard {
-    _telemetry: Arc<BuildTelemetry>,
-    prev_thread: Option<Weak<BuildTelemetry>>,
-    prev_global: Option<Weak<BuildTelemetry>>,
+    registration: Arc<Registration>,
 }
 
 impl ActiveTelemetryGuard {
     pub fn install(telemetry: Arc<BuildTelemetry>) -> Self {
-        let prev_thread = THREAD_BUILD_TELEMETRY.with(|slot| slot.borrow_mut().replace(Arc::downgrade(&telemetry)));
-        let mut guard = ACTIVE_BUILD_TELEMETRY.lock();
-        let prev_global = guard.replace(Arc::downgrade(&telemetry));
-        ACTIVE_TELEMETRY_COUNT.fetch_add(1, Ordering::Release);
-        Self { _telemetry: telemetry, prev_thread, prev_global }
+        let registration = Arc::new(Registration { thread: thread::current().id(), telemetry });
+        let mut active = ACTIVE_BUILD_TELEMETRY.lock();
+        active.push(Arc::clone(&registration));
+        ACTIVE_TELEMETRY_COUNT.store(active.len(), Ordering::Release);
+        Self { registration }
     }
 }
 
 impl Drop for ActiveTelemetryGuard {
     fn drop(&mut self) {
-        THREAD_BUILD_TELEMETRY.with(|slot| {
-            *slot.borrow_mut() = self.prev_thread.take();
-        });
-        let mut guard = ACTIVE_BUILD_TELEMETRY.lock();
-        *guard = self.prev_global.take();
-        ACTIVE_TELEMETRY_COUNT.fetch_sub(1, Ordering::Release);
+        let mut active = ACTIVE_BUILD_TELEMETRY.lock();
+        active.retain(|entry| !Arc::ptr_eq(entry, &self.registration));
+        ACTIVE_TELEMETRY_COUNT.store(active.len(), Ordering::Release);
     }
 }
 
@@ -499,79 +439,53 @@ fn current_telemetry() -> Option<Arc<BuildTelemetry>> {
     if ACTIVE_TELEMETRY_COUNT.load(Ordering::Acquire) == 0 {
         return None;
     }
-    if let Some(local) = THREAD_BUILD_TELEMETRY.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade)) {
-        return Some(local);
-    }
-    ACTIVE_BUILD_TELEMETRY.lock().as_ref().and_then(Weak::upgrade)
+    let thread = thread::current().id();
+    let active = ACTIVE_BUILD_TELEMETRY.lock();
+    // Prefer this command's registration. Pool workers inherit the latest live build.
+    let entry = active.iter().rev().find(|entry| entry.thread == thread).or_else(|| active.last())?;
+    Some(Arc::clone(&entry.telemetry))
 }
 
-/// Captures a snapshot of the currently active build telemetry session, if any.
 pub fn active_telemetry_snapshot() -> Option<PhaseSnapshot> {
     current_telemetry().map(|t| t.snapshot_live())
 }
 
-/// RAII phase scope guard that attributes wall-clock duration and active single-core stall
-/// detection to `phase`, then restores the previous active phase on drop.
+/// Restores the newest surviving scope when the active scope exits.
 pub struct ActivePhaseGuard {
-    inner: Option<ActivePhaseInner>,
-}
-
-struct ActivePhaseInner {
-    telemetry: Arc<BuildTelemetry>,
-    phase: BuildPhase,
-    workers: u32,
-    span: SpanLabel,
-    entered_ns: u64,
-    prev_phase: BuildPhase,
-    prev_workers: u32,
-    prev_span: SpanLabel,
+    inner: Option<(Arc<BuildTelemetry>, Arc<()>)>,
 }
 
 impl ActivePhaseGuard {
     pub const NONE: Self = Self { inner: None };
 }
 
-/// Enters `phase` on the active [`BuildTelemetry`] (zero-overhead no-op when no build telemetry
-/// session is active).
 pub fn enter_active_phase(phase: BuildPhase, workers: u32, span: &str) -> ActivePhaseGuard {
     let Some(telemetry) = current_telemetry() else {
         return ActivePhaseGuard::NONE;
     };
-    let now = telemetry.now_ns();
-    let prev_phase = BuildPhase::from_u8(telemetry.active_phase.load(Ordering::Acquire));
-    let prev_workers = telemetry.active_workers.load(Ordering::Relaxed);
-    let prev_span = *telemetry.active_span.lock();
-    telemetry.set_active_at(phase, workers, span, now);
-    ActivePhaseGuard {
-        inner: Some(ActivePhaseInner {
-            telemetry,
-            phase,
-            workers,
-            span: SpanLabel::of(span),
-            entered_ns: now,
-            prev_phase,
-            prev_workers,
-            prev_span,
-        }),
+    let id = Arc::new(());
+    {
+        let mut state = telemetry.state.lock();
+        let previous = state.update(phase, workers, span, telemetry.now_ns());
+        state.scopes.push((Arc::clone(&id), previous));
     }
+    ActivePhaseGuard { inner: Some((telemetry, id)) }
 }
 
 impl Drop for ActivePhaseGuard {
     fn drop(&mut self) {
-        let Some(inner) = self.inner.take() else {
-            return;
+        let Some((telemetry, id)) = self.inner.take() else { return };
+        let mut state = telemetry.state.lock();
+        let Some(index) = state.scopes.iter().rposition(|(key, _)| Arc::ptr_eq(key, &id)) else {
+            return; // finish_snapshot already closed the interval.
         };
-        let now = inner.telemetry.now_ns();
-        let delta = now.saturating_sub(inner.entered_ns);
-        if inner.workers <= 1 {
-            inner.telemetry.maybe_record_1c_stall(inner.phase, inner.span, delta);
+        let (_, previous) = state.scopes.remove(index);
+        if let Some((_, restore)) = state.scopes.get_mut(index) {
+            // The next newer scope must skip this one when it exits.
+            *restore = previous;
+        } else {
+            state.transition(previous, telemetry.now_ns());
         }
-        inner.telemetry.set_active_at(
-            inner.prev_phase,
-            inner.prev_workers,
-            inner.prev_span.as_str(),
-            now,
-        );
     }
 }
 
@@ -712,7 +626,7 @@ mod tests {
 
     use super::{
         ActiveTelemetryGuard, BuildPhase, BuildTelemetry, PhaseSnapshot, SpanLabel,
-        enter_active_phase, format_heartbeat_line, format_profile_phase_line,
+        current_telemetry, enter_active_phase, format_heartbeat_line, format_profile_phase_line,
     };
 
     #[test]
@@ -866,6 +780,87 @@ mod tests {
             line2.contains("\u{1f6a8} 1c-stall: commit/checkpoint (0.6s)"),
             "expected >25% share 1c-stall tag, got: {line2}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn same_phase_splits_only_on_worker_class_or_attribution_change() -> Result<(), Box<dyn core::error::Error>> {
+        let io = Io::simulated(SimWorld::new(73, Limits::USUAL));
+        let telemetry = BuildTelemetry::new(io.need_clock()?);
+        telemetry.set_active_at(BuildPhase::Check, 16, "first", 0);
+        telemetry.set_active_at(BuildPhase::Check, 4, "", 15);
+        telemetry.set_active_at(BuildPhase::Check, 1, "", 20);
+        telemetry.set_active_at(BuildPhase::Check, 0, "", 25);
+        let live = telemetry.snapshot_at(30, 0);
+        assert_eq!(live.check_ns, 30);
+        assert_eq!(live.check_workers, 16);
+        assert_eq!(live.active_phase_elapsed_ns, 10);
+        assert_eq!(live.active_span.as_str(), "first");
+        assert_eq!(live.stall_ns, 0);
+        telemetry.set_active_at(BuildPhase::Check, 1, "second", 30);
+        telemetry.set_active_at(BuildPhase::Check, 2, "", 34);
+        let parallel = telemetry.snapshot_at(50, 0);
+        assert_eq!(parallel.check_ns, 50);
+        assert_eq!(parallel.active_phase_elapsed_ns, 16);
+        assert_eq!(parallel.stall_span.as_str(), "first");
+        assert_eq!(parallel.stall_ns, 10);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_parallel_work_is_excluded_from_outer_stall() -> Result<(), Box<dyn core::error::Error>> {
+        let io = Io::simulated(SimWorld::new(74, Limits::USUAL));
+        let cx = io.cx(Duration::from_secs(30), 1 << 20)?;
+        let clock = io.need_clock()?;
+        let telemetry = Arc::new(BuildTelemetry::new(clock.clone()));
+        let _active = ActiveTelemetryGuard::install(Arc::clone(&telemetry));
+        {
+            let _outer = enter_active_phase(BuildPhase::Check, 1, "");
+            clock.sleep(&cx, Duration::from_millis(100))?;
+            {
+                let _inner = enter_active_phase(BuildPhase::Check, 8, "parallel");
+                clock.sleep(&cx, Duration::from_secs(2))?;
+            }
+            assert!(telemetry.snapshot_live().active_span.is_empty());
+            clock.sleep(&cx, Duration::from_millis(100))?;
+        }
+        let snap = telemetry.finish_snapshot();
+        assert!(snap.check_ns >= 2_200_000_000);
+        assert!(snap.stall_ns >= 100_000_000 && snap.stall_ns < 200_000_000);
+        assert!(snap.stall_span.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_phases_restore_only_live_scopes() -> Result<(), Box<dyn core::error::Error>> {
+        let io = Io::simulated(SimWorld::new(76, Limits::USUAL));
+        let telemetry = Arc::new(BuildTelemetry::new(io.need_clock()?));
+        let _active = ActiveTelemetryGuard::install(Arc::clone(&telemetry));
+        telemetry.set_active(BuildPhase::Check, 1, "base");
+        let outer = enter_active_phase(BuildPhase::Codegen, 8, "walk");
+        let middle = enter_active_phase(BuildPhase::Commit, 1, "store");
+        let inner = enter_active_phase(BuildPhase::Codegen, 8, "walk");
+        drop(outer);
+        assert_eq!(telemetry.snapshot_live().active_span.as_str(), "walk");
+        drop(inner);
+        assert_eq!(telemetry.snapshot_live().active_span.as_str(), "store");
+        drop(middle);
+        assert_eq!(telemetry.snapshot_live().active_span.as_str(), "base");
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_installs_can_drop_out_of_order() -> Result<(), Box<dyn core::error::Error>> {
+        let io = Io::simulated(SimWorld::new(75, Limits::USUAL));
+        let first = Arc::new(BuildTelemetry::new(io.need_clock()?));
+        let second = Arc::new(BuildTelemetry::new(io.need_clock()?));
+        let older = ActiveTelemetryGuard::install(Arc::clone(&first));
+        let _middle = ActiveTelemetryGuard::install(Arc::clone(&second));
+        let newer = ActiveTelemetryGuard::install(Arc::clone(&first));
+        drop(older);
+        assert!(current_telemetry().is_some_and(|t| Arc::ptr_eq(&t, &first)));
+        drop(newer);
+        assert!(current_telemetry().is_some_and(|t| Arc::ptr_eq(&t, &second)));
         Ok(())
     }
 

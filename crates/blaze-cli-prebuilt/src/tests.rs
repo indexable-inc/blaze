@@ -568,7 +568,7 @@ fn stream_exec_driver_launches_main_after_startup_spine_while_hot_and_cold_strea
             });
         }
         let pgo = [
-            PgoSlotWeight { slot_id: 2, weight: 900 },
+            PgoSlotWeight { slot_id: 6, weight: 900 },
             PgoSlotWeight { slot_id: 3, weight: 300 },
         ];
         let bundle = LinearGuard::new(
@@ -632,6 +632,12 @@ fn stream_exec_driver_launches_main_after_startup_spine_while_hot_and_cold_strea
         assert!(driver.scheduler().machine().is_complete());
         assert_eq!(store.len(), 8);
         assert_eq!(store.advertised_count, 8);
+        let erased = blaze_own::Erased::new(&counting);
+        let mut out = with alloc = erased.handle() { Scratch::new() };
+        let header = driver.scheduler().machine().header();
+        assert_eq!(header.chunk_for_slot(6), Some(2));
+        must_ok(super::reconstruct_binary(header, &store, &mut out, erased.handle()), "restore range order");
+        assert!(out.as_slice().chunks(64).eq(bufs.iter().map(|buf| buf.as_slice())));
     });
     counting.assert_empty();
 }
@@ -1158,6 +1164,26 @@ fn stream_exec_driver_p2p_prefers_fast_lan_peer_and_bans_tampered_peer_cleanly()
 }
 
 #[test]
+fn stream_bundle_paths_distinguish_hyphenated_bins_and_targets() {
+    let boot = |bin: &str, target: &str| {
+        must_ok(
+            super::format_package_boot_stream_url("https://pkg.ix.dev", "acme/tool", "p", bin, target),
+            "boot url",
+        )
+    };
+    assert_eq!(boot("a-b", "c").as_str(), "https://pkg.ix.dev/v1/stream/acme/tool/p~a-b/c.bzst01.boot");
+    assert_eq!(boot("a", "b-c").as_str(), "https://pkg.ix.dev/v1/stream/acme/tool/p~a/b-c.bzst01.boot");
+}
+
+#[test]
+fn stream_bundle_rejects_current_directory_as_binary_directory() {
+    assert!(matches!(
+        format_boot_stream_url("https://pkg.ix.dev", "acme/tool", ".", SAMPLE_TARGET),
+        Err(StreamDriverError::InvalidPeerUrl)
+    ));
+}
+
+#[test]
 fn stream_exec_driver_bzbt01_single_flight_incremental_launch_and_tamper_refusal() {
     let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
     BrandedAlloc::scope(&counting, |alloc| {
@@ -1167,7 +1193,18 @@ fn stream_exec_driver_bzbt01_single_flight_incremental_launch_and_tamper_refusal
         );
         assert_eq!(
             url.as_str(),
-            "https://pkg.ix.dev/v1/stream/acme/tool/tool-aarch64-apple-darwin.bzst01.boot"
+            "https://pkg.ix.dev/v1/stream/acme/tool/tool/aarch64-apple-darwin.bzst01.boot"
+        );
+
+        let package_url = |package: &str| {
+            super::format_package_boot_stream_url("https://pkg.ix.dev", "acme/tool", package, "tool", SAMPLE_TARGET)
+        };
+        assert!(matches!(package_url("../other"), Err(StreamDriverError::InvalidPeerUrl)));
+        assert!(matches!(package_url("other~pkg"), Err(StreamDriverError::InvalidPeerUrl)));
+        let url = must_ok(package_url("boot-pkg"), "package boot url");
+        assert_eq!(
+            url.as_str(),
+            "https://pkg.ix.dev/v1/stream/acme/tool/boot-pkg~tool/aarch64-apple-darwin.bzst01.boot"
         );
 
         let mut bufs = [TestSlotBytes::EMPTY; 6];
@@ -1190,7 +1227,7 @@ fn stream_exec_driver_bzbt01_single_flight_incremental_launch_and_tamper_refusal
                     SAMPLE_TARGET,
                     payloads.as_slice(),
                     &[0, 1],
-                    &[PgoSlotWeight { slot_id: 2, weight: 700 }],
+                    &[PgoSlotWeight { slot_id: 5, weight: 700 }],
                     blaze_ids::b3::hash(b"cap-boot"),
                     blaze_ids::b3::hash(b"att-boot"),
                     64,
@@ -1248,6 +1285,13 @@ fn stream_exec_driver_bzbt01_single_flight_incremental_launch_and_tamper_refusal
         assert!(session.is_complete());
         assert_eq!(session.chunks_verified(), 6);
         assert_eq!(store.len(), 6);
+
+        let driver = must_some(session.driver(), "boot driver");
+        let header = driver.scheduler().machine().header();
+        assert_eq!(header.chunk_for_slot(5), Some(2));
+        let mut out = with alloc = erased.handle() { Scratch::new() };
+        must_ok(super::reconstruct_binary(header, &store, &mut out, erased.handle()), "restore boot order");
+        assert!(out.as_slice().chunks(64).eq(bufs.iter().map(|buf| buf.as_slice())));
 
         // 2. Flip 1 bit in the last payload byte -> MUST abort with SecurityRefusal!
         let mut bad_wire = with alloc = erased.handle() { Scratch::new() };

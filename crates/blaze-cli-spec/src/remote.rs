@@ -241,10 +241,11 @@ pub fn detect_remote_context<'a>(
     alloc: Alloc<'a>,
 ) -> Option<RemoteContext<'a>> {
     let mut tokens = Vec::new();
-    let trailing_ws = visit_command_words(line_before_cursor, |start, raw| {
+    let trailing_ws = scan_command_words(line_before_cursor, |start, raw| {
         with alloc = alloc { tokens.push(Token { raw, start }) }
     });
     let mut tokens = LinearGuard::new(tokens, |tokens| tokens.drop_with(alloc));
+    let trailing_ws = trailing_ws?;
 
     let (active_text, replace_start) = if trailing_ws {
         ("", line_before_cursor.len())
@@ -347,6 +348,9 @@ fn current_command_segment(line: &str) -> Option<(usize, &str)> {
             b'>' | b'<' if bytes.get(i + 1) == Some(&b'&') => {
                 i += 2;
             }
+            b'>' if bytes.get(i + 1) == Some(&b'|') => {
+                i += 2;
+            }
             b'&' if bytes.get(i + 1) != Some(&b'>') => {
                 i += if bytes.get(i + 1) == Some(&b'&') { 2 } else { 1 };
                 seg_start = i;
@@ -360,16 +364,21 @@ fn current_command_segment(line: &str) -> Option<(usize, &str)> {
     Some((seg_start, line.get(seg_start..)?))
 }
 
-/// Visit raw words of the last command with absolute byte offsets. Returns
-/// true when the cursor is in a fresh argument slot (outside quotes).
+/// Visit raw arguments of the last command with absolute byte offsets, excluding
+/// redirections and their operands. Returns true for a fresh argument slot.
 pub fn visit_command_words<'s>(line: &'s str, mut visit: impl FnMut(usize, &'s str)) -> bool {
-    let Some((base, segment)) = current_command_segment(line) else {
-        return false;
-    };
+    scan_command_words(line, &mut visit) == Some(true)
+}
+
+/// None means the cursor belongs to a redirection, even before its operand starts.
+fn scan_command_words<'s>(line: &'s str, mut visit: impl FnMut(usize, &'s str)) -> Option<bool> {
+    let (base, segment) = current_command_segment(line)?;
     let mut start = None;
     let mut quote = None;
     let mut escaped = false;
-    for (i, c) in segment.char_indices() {
+    let mut operand = false;
+    let mut chars = segment.char_indices();
+    while let Some((i, c)) = chars.next() {
         if escaped {
             escaped = false;
         } else if c == '\\' && quote != Some('\'') {
@@ -380,25 +389,42 @@ pub fn visit_command_words<'s>(line: &'s str, mut visit: impl FnMut(usize, &'s s
             }
         } else if c == '\'' || c == '"' {
             quote = Some(c);
-        } else if matches!(c, ' ' | '\t') {
+        } else if matches!(c, ' ' | '\t' | '<' | '>' | '&') {
+            let redirect = matches!(c, '<' | '>' | '&');
             if let Some(s) = start.take() {
-                let Some(word) = segment.get(s..i) else {
-                    return false;
+                let word = segment.get(s..i)?;
+                let descriptor = matches!(c, '<' | '>') && word.bytes().all(|b| b.is_ascii_digit());
+                if !operand && !descriptor {
+                    visit(base + s, word);
+                }
+                operand = false;
+            }
+            if redirect {
+                let rest = chars.as_str();
+                let suffix = match c {
+                    '&' if rest.starts_with(">>") => 2,
+                    '<' if rest.starts_with("<<") || rest.starts_with("<-") => 2,
+                    '>' if rest.starts_with(['>', '&', '|']) => 1,
+                    '<' if rest.starts_with(['<', '&', '>']) => 1,
+                    '&' if rest.starts_with('>') => 1,
+                    _ => 0,
                 };
-                visit(base + s, word);
+                for _ in 0..suffix {
+                    chars.next()?;
+                }
+                operand = true;
             }
             continue;
         }
         start.get_or_insert(i);
     }
-    if let Some(s) = start {
-        let Some(word) = segment.get(s..) else {
-            return false;
-        };
-        visit(base + s, word);
-        false
+    if operand {
+        None
+    } else if let Some(s) = start {
+        visit(base + s, segment.get(s..)?);
+        Some(false)
     } else {
-        true
+        Some(true)
     }
 }
 
@@ -898,8 +924,10 @@ fn parse_github_item<'a>(
         "description" => sc.read_text(&mut row.doc),
         "stargazers_count" => sc.read_count(&mut row.popularity),
         "language" => sc.read_text(&mut language),
-        "owner" if sc.peek_non_ws() == Some(b'{') => {
-            sc.visit_object(|key, sc| match key {
+        "owner" => {
+            take_option(&mut row.owner_login).drop_with(alloc);
+            take_option(&mut row.avatar_url).drop_with(alloc);
+            sc.visit_optional_object(|key, sc| match key {
                 "login" => sc.read_optional_text(&mut row.owner_login),
                 "avatar_url" => sc.read_optional_text(&mut row.avatar_url),
                 _ => sc.skip_value(),
@@ -973,16 +1001,20 @@ fn parse_npm_item<'a>(
     let mut row = RemoteCandidate::empty(alloc);
     let mut version = String::new();
     let ok = scanner.visit_object(|key, sc| match key {
-        "package" if sc.peek_non_ws() == Some(b'{') => {
-            sc.visit_object(|key, sc| match key {
+        "package" => {
+            replace_linear(&mut row.label, String::new()).drop_with(alloc);
+            replace_linear(&mut row.doc, String::new()).drop_with(alloc);
+            replace_linear(&mut version, String::new()).drop_with(alloc);
+            sc.visit_optional_object(|key, sc| match key {
                 "name" => sc.read_text(&mut row.label),
                 "version" => sc.read_text(&mut version),
                 "description" => sc.read_text(&mut row.doc),
                 _ => sc.skip_value(),
             })
         }
-        "downloads" if sc.peek_non_ws() == Some(b'{') => {
-            sc.visit_object(|key, sc| match key {
+        "downloads" => {
+            row.popularity = 0;
+            sc.visit_optional_object(|key, sc| match key {
                 "monthly" => sc.read_count(&mut row.popularity),
                 _ => sc.skip_value(),
             })
@@ -1011,8 +1043,9 @@ fn parse_formula<'a>(
     let ok = scanner.visit_object(|key, sc| match key {
         "name" => sc.read_text(&mut row.label),
         "desc" => sc.read_text(&mut row.doc),
-        "versions" if sc.peek_non_ws() == Some(b'{') => {
-            sc.visit_object(|key, sc| match key {
+        "versions" => {
+            replace_linear(&mut stable, String::new()).drop_with(alloc);
+            sc.visit_optional_object(|key, sc| match key {
                 "stable" => sc.read_text(&mut stable),
                 _ => sc.skip_value(),
             })
@@ -1091,6 +1124,17 @@ impl<'b> JsonScanner<'b> {
             true
         } else {
             false
+        }
+    }
+
+    fn visit_optional_object(
+        &mut self,
+        on_entry: impl FnMut(&str, &mut Self) -> bool,
+    ) -> bool using alloc: Alloc<'_> {
+        if self.peek_non_ws() == Some(b'{') {
+            self.visit_object(on_entry)
+        } else {
+            self.skip_value()
         }
     }
 
@@ -1562,6 +1606,30 @@ mod tests {
     }
 
     #[test]
+    fn redirects_do_not_consume_remote_arguments_or_offer_remote_destinations() {
+        with_test_alloc(|alloc| {
+            for line in [
+                "npm install >", "npm install >> ", "npm install <in", "npm install 2> err",
+                "npm install&>>log", "npm install &> 'two words", "npm install 2>&1",
+                "npm install >|out", "npm install >file\\ name",
+            ] {
+                assert!(detect_remote_context(line, alloc).is_none(), "{line}");
+            }
+            for line in [
+                "git clone>out rip", "git clone 2>> 'two words' rip", "git clone 2>&1 rip",
+                "echo α | <in git clone &>out rip", "git clone --depth 2>err 1 rip",
+            ] {
+                let ctx = must_some(detect_remote_context(line, alloc));
+                assert_eq!(ctx.query.as_str(), "rip");
+                assert_eq!(line.get(ctx.replace_start..), Some("rip"));
+            }
+            for line in ["git clone '>' rip", r"git clone \> rip", "git clone repo>out rip"] {
+                assert!(detect_remote_context(line, alloc).is_none(), "{line}");
+            }
+        });
+    }
+
+    #[test]
     fn detect_segments_env_wrappers_and_other_providers() {
         with_test_alloc(|alloc| {
             let line = "echo 'a | b' && FOO=bar sudo env BAR=1 time git clone rip";
@@ -1808,6 +1876,49 @@ mod tests {
             assert!(rows[0].owner_login.is_none());
             assert!(rows[0].avatar_url.is_none());
             rows.drop_with(alloc);
+        });
+    }
+
+    #[test]
+    fn duplicate_nested_objects_replace_all_of_their_fields() {
+        with_test_alloc(|alloc| {
+            let github = br#"{"items":[
+                {"full_name":"a","owner":{"login":"old","avatar_url":"url"},"owner":{"login":"new"}},
+                {"full_name":"b","owner":{"login":"old","avatar_url":"url"},"owner":null}
+            ]}"#;
+            let rows = must_ok(parse_response(
+                RemoteProvider::GitHubRepo { insert_git_url: false }, github, alloc,
+            ));
+            assert_eq!(rows.len(), 2);
+            let first = must_some(rows.as_slice().first());
+            assert_eq!(first.owner_login.as_deref(), Some("new"));
+            assert!(first.avatar_url.is_none());
+            let last = must_some(rows.as_slice().last());
+            assert!(last.owner_login.is_none() && last.avatar_url.is_none());
+            rows.drop_with(alloc);
+
+            let npm = br#"{"objects":[
+                {"package":{"name":"old","description":"old","version":"1"},"package":{"name":"new"},
+                 "downloads":{"monthly":99},"downloads":{}},
+                {"package":{"name":"skip"},"package":null},
+                {"package":{"name":"other"},"downloads":{"monthly":99},"downloads":null}
+            ]}"#;
+            let rows = must_ok(parse_response(RemoteProvider::NpmRegistry, npm, alloc));
+            assert_eq!(rows.len(), 2);
+            let first = must_some(rows.as_slice().first());
+            assert_eq!(first.label.as_str(), "new");
+            assert!(first.doc.is_empty() && first.detail.is_empty());
+            assert!(rows.iter().all(|row| row.popularity == 0));
+            rows.drop_with(alloc);
+
+            for body in [
+                br#"{"name":"a","versions":{"stable":"1"},"versions":null}"#.as_slice(),
+                br#"{"name":"a","versions":{"stable":"1"},"versions":{"head":"HEAD"}}"#.as_slice(),
+            ] {
+                let rows = must_ok(parse_response(RemoteProvider::Homebrew, body, alloc));
+                assert_eq!(must_some(rows.as_slice().first()).detail.as_str(), "brew");
+                rows.drop_with(alloc);
+            }
         });
     }
 

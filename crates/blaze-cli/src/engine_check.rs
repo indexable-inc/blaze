@@ -147,7 +147,7 @@ pub enum EngineCheckError {
     FrontendStopped(bstd::Stopped),
     /// A body's run facts record could not be made at the Bodies put (engine_body_facts.rs).
     BodyFacts { body: Name, why: crate::engine_body_facts::MakeError },
-    BodyColumns { body: Name, why: blaze_typeck::checked_record::CheckedRecordError },
+    BodyColumns { body: Name, why: blaze_own::Box<blaze_typeck::checked_record::CheckedRecordError, SharedAlloc<'static>> },
     BodyEncoding { body: Name, what: &'static str },
     /// An entry whose bodies were checked in slices could not be made one result again
     /// (engine_bodies.rs `join_slices`): the stage's own inconsistency, named.

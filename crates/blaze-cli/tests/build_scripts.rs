@@ -10,14 +10,14 @@
 //! Each fresh home starts empty. Let Blaze publish the native module with its actual
 //! producer, build dependencies and include-read sidecar.
 
-mod support;
+pub mod support;
 
 use std::fs::File;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use support::fresh_home;
+use support::fresh_home_guard;
 
 /// One `blaze check` of the one small member; a hang is a bug (rule 18).
 const DEADLINE: Duration = Duration::from_secs(300);
@@ -102,7 +102,8 @@ fn run_with_args(dir: &Path, home: &Path, word: &str, args: &[&str]) -> (u32, bo
 /// `made()` in `main` resolves and the check passes. Prints "cfg reached".
 #[test]
 fn a_scripts_cfg_reaches_a_cfg_item() {
-    let base = fresh_home("build_scripts_cfg", true);
+    let base_guard = fresh_home_guard("build_scripts_cfg", true);
+    let base = base_guard.path();
     let (home, at) = (base.join("home"), base.join("ws"));
     workspace(&at);
     let (ok, said) = check(&at, &home);
@@ -119,7 +120,8 @@ fn a_scripts_cfg_reaches_a_cfg_item() {
 /// goes on). Prints "failed by name".
 #[test]
 fn a_failed_script_is_a_finding_naming_it_and_its_unit() {
-    let base = fresh_home("build_scripts_failed", true);
+    let base_guard = fresh_home_guard("build_scripts_failed", true);
+    let base = base_guard.path();
     let (home, at) = (base.join("home"), base.join("ws"));
     workspace(&at);
     // Make build.rs fail to compile so MacroModule fails cleanly with a typed diagnostic.
@@ -167,7 +169,8 @@ fn engine_phases(dir: &Path) -> Vec<(String, u32, u32, u32)> {
 /// answer, which enters no phase (t82 read its profile and saw `[]`).
 #[test]
 fn engine_check_runs_the_script_and_lists_what_check_lists() {
-    let base = fresh_home("build_scripts_engine", true);
+    let base_guard = fresh_home_guard("build_scripts_engine", true);
+    let base = base_guard.path();
     let (home, at) = (base.join("home"), base.join("ws"));
     workspace(&at);
     let (ok, said) = check(&at, &home);
@@ -198,7 +201,8 @@ fn engine_check_runs_the_script_and_lists_what_check_lists() {
 #[test]
 fn engine_check_names_a_missing_script_module() {
     // 1. Positive self-compilation path from an empty module store.
-    let base_ok = fresh_home("build_scripts_engine_self_compile", true);
+    let base_ok_guard = fresh_home_guard("build_scripts_engine_self_compile", true);
+    let base_ok = base_ok_guard.path();
     let (home_ok, at_ok) = (base_ok.join("home"), base_ok.join("ws"));
     workspace(&at_ok);
     let (ok, said_ok) = run(&at_ok, &home_ok, "engine-check");
@@ -217,7 +221,8 @@ fn engine_check_names_a_missing_script_module() {
     );
 
     // 2. Failure path: a broken build.rs fails MacroModule by name and holds `app` not checked.
-    let base = fresh_home("build_scripts_engine_failed", true);
+    let base_guard = fresh_home_guard("build_scripts_engine_failed", true);
+    let base = base_guard.path();
     let (home, at) = (base.join("home"), base.join("ws"));
     workspace(&at);
     std::fs::write(at.join("app/build.rs"), "fn main() { let _: u32 = \"not_a_u32\"; }\n").expect("writing broken build.rs");
@@ -267,7 +272,8 @@ close($report) or die "close jobs report: $!";
 "##;
 
     for word in ["check"] {
-        let base = fresh_home(&format!("native_jobs_{word}"), true);
+        let base_guard = fresh_home_guard(&format!("native_jobs_{word}"), true);
+        let base = base_guard.path();
         let home = base.join("home").canonicalize().expect("the temporary home");
         let store = home.join(blaze_paths::home::ROOT);
         let ws = base.join("ws");
@@ -313,7 +319,6 @@ dependencies = [\"cc\"]
         assert_eq!(live, expected, "{word}: the child's environment and available tokens");
         assert_ne!(dropped, expected, "{word}: the oracle accepted the dropped jobserver");
         assert_eq!(dropped, "16|unset|unset|", "{word}: the count alone gave the control no FIFO");
-        std::fs::remove_dir_all(base).expect("remove the temporary checkout and home");
     }
     println!("the native path saw NUM_JOBS=16 and all 15 FIFO tokens, and the dropped jobserver was caught");
 }
@@ -328,7 +333,8 @@ dependencies = [\"cc\"]
 #[cfg(all(feature = "sandbox", target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn build_dep_and_proc_macro_c_scripts_receive_clang_toolchain_and_deterministic_env() {
-    let base = fresh_home("issue_2988_build_dep_c_toolchain", true);
+    let base_guard = fresh_home_guard("issue_2988_build_dep_c_toolchain", true);
+    let base = base_guard.path();
     let home = base.join("home").canonicalize().expect("canonical temp home");
     let ws = base.join("ws");
 
@@ -536,7 +542,6 @@ fn build_dep_and_proc_macro_link_c_dep_with_deterministic_env() {
     }
 
     let (_, ok, said) = run_with_args(&ws, &home, "test", &["-p", "app", "--lib", "--workers", "2"]);
-    let _ = std::fs::remove_dir_all(&base);
     assert!(
         ok && said.contains("1 passed, 0 failed"),
         "expected build-dep + proc-macro C archive test to pass:\n{said}"

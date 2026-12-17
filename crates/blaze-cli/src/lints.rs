@@ -52,7 +52,7 @@ pub(crate) fn parts_in<A: core::alloc::Allocator + Copy>(
     outline: &blaze_zir::file_items::Outline<'_>,
     text: &str,
     path: &str,
-    file: ContentId,
+    file: impl Into<lints::LintFile>,
     marks: RootMarks,
     rules: &RuleSet,
     alloc: Alloc<'_>,

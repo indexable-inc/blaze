@@ -24,8 +24,8 @@ use blaze_ids::ContentId;
 use blaze_keyed::kind::ReservedTag;
 use blaze_lir::body::BodyId;
 use blaze_lir::pgo::{
-    BodyIdentity, BodyWeight, MAX_PGO_BODIES, PgoRecordError, PgoSiteTable, StaleMatchPolicy,
-    StaleMatchStats,
+    BodyIdentity, BodyWeight, MAX_PGO_BODIES, MAX_PGO_IDENTITIES, PgoRecordError, PgoSiteTable,
+    StaleMatchPolicy, StaleMatchStats,
 };
 use blaze_lir::portable_pgo::{
     BodyObservation, PgoSourceBucket, PortableBodyKey, PortablePgo, PortablePgoError,
@@ -50,6 +50,7 @@ use crate::guard::{
 pub use crate::key::CallContextKey;
 use crate::sketch::{
     CONTEXT_SKETCH_CAP, ContextSketch, FN_CALLSITE_SKETCH_CAP, FnCallsiteKey, FnCallsiteSketch,
+    SketchKey,
 };
 
 const PGO_PTR_DOMAIN: &str = "blaze-cli bpg3 profile ptr 1";
@@ -506,20 +507,42 @@ pub fn merge_bpg2_profiles<'a>(
     let release = move |profile: Bpg2Profile| profile.drop_with(alloc);
     let fresh: LinearGuard<Bpg2Profile, _> =
         LinearGuard::new(Bpg2Profile::new_in(fresh_branches, fresh_values, alloc), release);
+    // Construction and decay both signal allocation failure with an empty profile.
+    // Coalescing always keeps at least one row from nonempty fresh observations.
+    let has_fresh = !fresh_branches.is_empty() || !fresh_values.is_empty();
+    if has_fresh && fresh.branches().is_empty() && fresh.values().is_empty() {
+        return Err(PgoStoreError::Portable("BPG2 fresh profile allocation failed"));
+    }
     let merged: LinearGuard<Bpg2Profile, _> = match existing_bpg2 {
         Some(bytes) => {
             let prev: LinearGuard<Bpg2Profile, _> = LinearGuard::new(
                 Bpg2Profile::decode_bytes(bytes, alloc).map_err(PgoStoreError::Bpg2)?,
                 release,
             );
-            LinearGuard::new(
+            let merged = LinearGuard::new(
                 prev.merge_decayed(&fresh, PGO_DECAY_NUM, PGO_DECAY_DEN, alloc),
                 release,
-            )
+            );
+            if merged.branches().is_empty() && merged.values().is_empty() {
+                // An old counter survives exactly when its decayed value rounds down to at least one.
+                let minimum = PGO_DECAY_DEN.div_ceil(PGO_DECAY_NUM);
+                if has_fresh
+                    || prev.branches().iter().any(|e| e.taken >= minimum || e.not_taken >= minimum)
+                    || prev.values().iter().any(|e| e.total >= minimum)
+                {
+                    return Err(PgoStoreError::Portable("BPG2 merged profile size or allocation failed"));
+                }
+            }
+            merged
         }
         None => fresh,
     };
-    Ok(merged.encode_bytes(alloc))
+    let encoded = merged.encode_bytes(alloc);
+    // Even a profile with no rows has a header and a digest.
+    if encoded.len() < 16 + 32 {
+        return Err(PgoStoreError::Bpg2(Bpg2Error::TooShort));
+    }
+    Ok(encoded)
 }
 
 /// Merges and persists `BPG2` branch-entropy / value-specialization telemetry into CAS under
@@ -535,7 +558,7 @@ pub fn save_bpg2<D: Driver>(
     if branches.is_empty() && values.is_empty() {
         return Ok(None);
     }
-    let existing = load_bpg2(lent, ptr_key, alloc)?.map(|(_, bytes)| bytes);
+    let existing = addressed_bpg2(lent, ptr_key)?.map(|(_, bytes)| bytes);
     let encoded = merge_bpg2_profiles(existing, branches, values, alloc)?;
     let rec_key = CasKey(ContentId::of(BPG2_REC_DOMAIN, encoded.as_slice()));
     let tag = ReservedTag::Drive.tag();
@@ -1064,6 +1087,11 @@ pub fn merge_bpg1_with_blzpgo<'a>(
         1,
         alloc,
     );
+    if table.body_entries().len() > MAX_PGO_BODIES
+        || table.identity_entries().len() > MAX_PGO_IDENTITIES
+    {
+        return Err(PgoStoreError::Decode(PgoRecordError::LimitExceeded));
+    }
     Ok(table.encode(alloc))
 }
 

@@ -972,15 +972,19 @@ mod tests {
         let mut builder = TestConeBuilder::new(alloc);
         for i in 0..NUM_TESTS {
             let item = ItemKey(bstd::int::Cast::<usize, u128>::widen(i) + 1);
-            let mid = ItemKey(MID_BASE + u128::from(u32::try_from(i / 2).unwrap_or(0)));
-            let leaf = ItemKey(LEAF_BASE + bstd::int::Cast::<usize, u128>::widen(i / 2));
-            let digest = ItemDigest(Hasher::new("jit dst item").part(&(bstd::int::Cast::<usize, u64>::widen(i)).to_le_bytes()).finish().0);
-            builder.add_item(item, digest);
-            builder.add_item(mid, digest);
-            builder.add_item(leaf, digest);
+            let pair = bstd::int::Cast::<usize, u128>::widen(i / 2);
+            let mid = ItemKey(MID_BASE + pair);
+            let leaf = ItemKey(LEAF_BASE + pair);
+            let cone = [item, mid, leaf].map(|key| {
+                let digest = Hasher::new("jit dst item").part(&key.0.to_le_bytes()).finish();
+                (key, ItemDigest(digest.0))
+            });
+            for &(key, digest) in &cone {
+                builder.add_item(key, digest);
+            }
             builder.add_edge(item, mid);
             builder.add_edge(mid, leaf);
-            let pass = compute_test_pass_digest(item, cfg, &[(item, digest), (mid, digest), (leaf, digest)]);
+            let pass = compute_test_pass_digest(item, cfg, &cone);
             builder.add_test(TestConeEntry {
                 test_item: item,
                 test_id: test_id(u32::try_from(i).unwrap_or(0)),

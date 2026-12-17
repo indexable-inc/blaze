@@ -5285,11 +5285,6 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
     let mut owners_bump: Vec<SuiteId, blaze_own::Bump<'a>> = Vec::with_capacity_in(capacity, bump);
     let mut suite_meta_bump: Vec<SuiteTuiMeta<'a>, blaze_own::Bump<'a>> = Vec::with_capacity_in(specs.len(), bump);
     let mut suite_cone_meta_bump = Vec::with_capacity_in(specs.len(), bump);
-    let selection_mode = if config.plan.run_all {
-        crate::test_args::TestSelectionMode::ForceAll
-    } else {
-        crate::test_args::TestSelectionMode::SmartAffected
-    };
     let mut rows = with alloc = alloc { Scratch::with_capacity(capacity) };
     let mut row_meta: Scratch<'a, (TestId, SuiteId, bool, bool)> = with alloc = alloc { Scratch::with_capacity(capacity) };
     let mut filtered = 0u32;
@@ -5317,27 +5312,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
         let cas_suite_id = crate::test_cache::suite_id(unit, &spec.builder, effective_grants);
         let cfg_digest = crate::affected_tests::ConfigDigest(digests.suite_cert);
         suite_cone_meta_bump.push(Some((cas_suite_id, cfg_digest)));
-        // Probe persisted `BZAC` reachability cone when present so incremental selection keeps the
-        // reverse dependency cone live on every `blaze test` invocation.
-        let suite_cone_plan = crate::affected_tests::load_suite_cone(lent, cas_suite_id, checkout, alloc)
-            .map_err(|why| DriveError::CacheStore {
-                what: "reading affected-test reachability cone",
-                why: crate::test_cache::CacheError::Store(why),
-            })?
-            .map(|cone| {
-                crate::affected_tests::compute_affected_tests(
-                    &cone,
-                    cfg_digest,
-                    &[],
-                    &[],
-                    selection_mode,
-                    #[cfg(test)]
-                    crate::affected_tests::AffectedPlant::None,
-                    alloc,
-                )
-            });
         let mut suite_selected = 0u32;
-        let mut _suite_cone_unaffected = 0u64;
         for at in 0..tests.len() {
             let raw = record_row(tests, at)?;
             // Custom harnesses receive the raw arguments themselves.
@@ -5348,11 +5323,6 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
                 continue;
             }
             let mut row = asked(unit, raw, &spec.builder, effective_grants, args, config.output);
-            if let (Some(plan), Ok(row_u32)) = (suite_cone_plan.as_ref(), u32::try_from(at)) {
-                if !plan.is_affected(suite_id.0, row_u32) {
-                    _suite_cone_unaffected = _suite_cone_unaffected.saturating_add(1);
-                }
-            }
             if specs.len() > 1 {
                 let mut path: String<blaze_own::Bump<'a>> = String::new_in(bump);
                 blaze_own::text::format_into(&mut path, format_args!("{}/{}/{}", unit.package, unit.target, row.path));

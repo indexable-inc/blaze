@@ -26,7 +26,7 @@
 
 #![cfg(target_os = "macos")]
 
-mod support;
+pub mod support;
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -133,6 +133,6 @@ fn control_without_macro_use_the_dependencys_vec_is_refused_by_name() {
         let _ = blaze(dir, home, "check", &[]);
         let said = blaze(dir, home, "test", &["--", "--deadline", "20s"]);
         assert!(said.stdout.contains("NOT RUN") && said.stdout.contains("vec"), "{}", said.evidence("the test is NOT RUN naming `vec`"));
-        assert_ne!(said.code, Some(0), "{}", said.evidence("never a pass"));
+        support::assert_exited_nonzero(said.code, &said.evidence("never a pass"));
     });
 }

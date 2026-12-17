@@ -34,8 +34,7 @@ impl Label {
     /// `args` written into a label, cut at [`LABEL`] bytes.
     pub(crate) fn of(args: fmt::Arguments<'_>) -> Label {
         let mut label = Label::EMPTY;
-        // `write_str` below never fails; an error is a `Display` impl's own, and the label then
-        // holds what it wrote before it: a name cut short is still the record's name.
+        // Truncation stops formatting. Keep the complete characters written so far.
         let _cut_short_is_still_a_name = fmt::write(&mut label, args);
         label
     }
@@ -52,7 +51,7 @@ impl fmt::Write for Label {
         let end = self.len + prefix.len();
         self.bytes.get_mut(self.len..end).ok_or(fmt::Error)?.copy_from_slice(prefix.as_bytes());
         self.len = end;
-        Ok(())
+        if prefix.len() == s.len() { Ok(()) } else { Err(fmt::Error) }
     }
 }
 
@@ -236,5 +235,8 @@ mod tests {
         assert!(text.contains("scope section bytes: exports (summed over the command, in the largest: core) 12 7\n"), "{text}");
         let long = "é".repeat(LABEL);
         assert_eq!(Label::of(format_args!("{long}")).as_str().len(), LABEL);
+        let almost = "a".repeat(LABEL - 1);
+        let wide = 'é';
+        assert_eq!(Label::of(format_args!("{almost}{wide}x")).as_str(), almost.as_str());
     }
 }

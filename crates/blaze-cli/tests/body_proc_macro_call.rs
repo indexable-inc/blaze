@@ -22,14 +22,14 @@
 //! Control: with job_texts.rs's `proc_macro_key` answering `None` again (the trait's default), it
 //! fails with "the body call was looked up as a source definition (NoDefinition)".
 
-mod support;
+pub mod support;
 
 use std::fs::File;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use support::fresh_home;
+use support::fresh_home_guard;
 
 /// How long one `blaze check` of the two small members may take; a hang is a bug (rule 18).
 const DEADLINE: Duration = Duration::from_secs(300);
@@ -102,7 +102,8 @@ fn check(dir: &Path, home: &Path) -> String {
 
 #[test]
 fn a_body_call_of_a_fn_like_proc_macro_goes_to_the_runner() {
-    let home = fresh_home("body_proc_macro_call", true);
+    let home_guard = fresh_home_guard("body_proc_macro_call", true);
+    let home = home_guard.path();
     let at = home.join("pm");
     let user_home = home.join("home");
     workspace(&at);

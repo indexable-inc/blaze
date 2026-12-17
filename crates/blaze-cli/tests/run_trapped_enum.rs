@@ -4,13 +4,13 @@
 //! walk.rs `subject_of`; the registers from the child's handler, run_mode/fault_report.rs
 //! `thread_state`).
 
-mod support;
+pub mod support;
 
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
-use support::fresh_home;
+use support::{assert_exited_code, fresh_home_guard, run_with_deadline};
 
 /// A trap is milliseconds after the start; a hang is a bug (rule 18), named, never waited out.
 /// Cold shelf indexing in a fresh home on CI can take ~60s under parallel load (cf. run_output.rs).
@@ -24,36 +24,25 @@ const DEADLINE: Duration = Duration::from_secs(120);
 /// 0x3 assertion fails; with the row's subject left out (walk.rs `unreachable_of_enum`), the
 /// `Two` assertion fails.
 #[test]
-fn a_bad_discriminant_is_said_by_its_value_and_the_enum() {
+fn a_bad_discriminant_is_said_by_its_value_and_the_enum() -> std::io::Result<()> {
     let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run_trapped/enum_value");
-    let base = fresh_home("run_trapped_enum", true);
+    let fixture = fresh_home_guard("run_trapped_enum", true);
+    let base = fixture.path();
     let home = base.join("home");
     let dir = base.join("checkouts/enum_value");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("src")).expect("the copy's folders");
-    std::fs::copy(from.join("Cargo.toml"), dir.join("Cargo.toml")).expect("the program's manifest");
-    std::fs::copy(from.join("src/main.rs"), dir.join("src/main.rs")).expect("the program's main.rs");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_blaze"))
+    std::fs::create_dir_all(dir.join("src"))?;
+    std::fs::copy(from.join("Cargo.toml"), dir.join("Cargo.toml"))?;
+    std::fs::copy(from.join("src/main.rs"), dir.join("src/main.rs"))?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_blaze"));
+    command
         .arg("run")
         .current_dir(&dir)
         .env("HOME", &home)
         .env_remove(blaze_paths::env_vars::BLAZE_HOME)
-        .env("CARGO_HOME", home.join(".cargo"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("blaze starts");
-    let started = Instant::now();
-    while child.try_wait().expect("a wait on blaze").is_none() {
-        if started.elapsed() > DEADLINE {
-            let _ = child.kill();
-            panic!("`blaze run` on run_trapped/enum_value past {DEADLINE:?}");
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let output = child.wait_with_output().expect("blaze's output");
+        .env("CARGO_HOME", home.join(".cargo"));
+    let output = run_with_deadline(command, module_path!(), DEADLINE);
     let said = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(128 + 5), "the program did not end by SIGTRAP: {said}");
+    assert_exited_code(output.status.code(), 128 + 5, &said);
     let line = said.lines().find(|line| line.contains("it struck at")).unwrap_or_else(|| panic!("no named line: {said}"));
     assert!(line.contains("the read of the enum's discriminant") && line.contains("found no variant's discriminant"), "{line}");
     assert!(line.contains("it read 0x3 (x9)"), "the value read is not said: {line}");
@@ -69,5 +58,5 @@ fn a_bad_discriminant_is_said_by_its_value_and_the_enum() {
     assert!(callers.matches("from fn `").count() >= 2, "fewer than two callers named: {callers}");
     let (run, main) = (callers.find("run`"), callers.find("main`"));
     assert!(matches!((run, main), (Some(r), Some(m)) if r < m), "`run` then `main` are not named, innermost first: {callers}");
-    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
 }

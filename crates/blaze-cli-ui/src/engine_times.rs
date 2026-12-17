@@ -144,9 +144,7 @@ impl Drop for WorkerSpan<'_> {
     }
 }
 
-/// A barrier step of a phase whose jobs run on the pool and are all joined before the next
-/// step begins ([`Times::job`]): its floor is its largest job, or its jobs' time over how many
-/// ran at once, whichever is more; a phase's floor is its steps' summed.
+/// A pool job's kind and the barrier it joins in its phase ([`Times::job`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Step {
     /// A Bodies run (engine_bodies.rs `run_phase`: a run of entries, or one slice of an entry).
@@ -155,15 +153,24 @@ pub enum Step {
     HeadsTables,
     /// Heads: a crate's setup.
     HeadsSetup,
+    /// Heads: a closed dependency's impl tables, joined with the crate setups.
+    HeadsSetupTables,
     /// Heads: one split of a crate's heads.
     HeadsSplit,
 }
 
 impl Step {
+    fn barrier(self) -> Self {
+        match self {
+            Step::HeadsSetupTables => Step::HeadsSetup,
+            Step::BodiesRun | Step::HeadsTables | Step::HeadsSetup | Step::HeadsSplit => self,
+        }
+    }
+
     fn words(self) -> &'static str {
         match self {
             Step::BodiesRun => "runs",
-            Step::HeadsTables => "impl tables",
+            Step::HeadsTables | Step::HeadsSetupTables => "impl tables",
             Step::HeadsSetup => "crate setups",
             Step::HeadsSplit => "splits",
         }
@@ -329,10 +336,10 @@ impl<'a> Times<'a> {
         if mine.is_empty() {
             return None;
         }
-        mine.sort_unstable_by_key(|one| (one.0, one.1, one.2.start, one.2.end));
-        let mut out = StageJobs { jobs: 0, steps: 0, work: 0, largest: 0, most: 0, floor: 0, floor_at_workers: 0, by_step: [(0, 0, 0); STEPS] };
-        for group in adjacent_runs(&mine, |a, b| a.0 == b.0 && a.1 == b.1) {
-            let Some(&(_, step, _)) = group.first() else { continue };
+        let barrier = |one: &(u32, Step, Interval)| (one.0, one.1.barrier());
+        mine.sort_unstable_by_key(|one| (barrier(one), one.1));
+        let mut out = StageJobs { jobs: 0, steps: 0, work: 0, largest: 0, most: 0, floor: 0, floor_at_workers: 0, by_kind: [(0, 0, 0); JOB_KINDS.len()] };
+        let measure = |group: &[(u32, Step, Interval)]| {
             let work = group.iter().fold(0u64, |sum, one| sum.saturating_add(one.2.duration()));
             let largest = group.iter().map(|one| one.2.duration()).max().unwrap_or(0);
             let most = most_at_once(group.iter().map(|one| one.2), self.alloc).max(1);
@@ -340,6 +347,10 @@ impl<'a> Times<'a> {
             // at most `most` times the step's wall, and no job outlasts it: a true lower bound
             // on this run's step, whatever a job's time was made of.
             let floor = largest.max(ceil_ns(work, u64::from(most)));
+            (work, largest, most, floor)
+        };
+        for group in adjacent_runs(&mine, |a, b| barrier(a) == barrier(b)) {
+            let (work, largest, most, floor) = measure(group);
             out.jobs = out.jobs.saturating_add(u32::try_from(group.len()).unwrap_or(u32::MAX));
             out.steps = out.steps.saturating_add(1);
             out.work = out.work.saturating_add(work);
@@ -347,14 +358,23 @@ impl<'a> Times<'a> {
             out.most = out.most.max(most);
             out.floor = out.floor.saturating_add(floor);
             out.floor_at_workers = out.floor_at_workers.saturating_add(largest.max(work / u64::from(workers.get())));
-            let index = match step {
-                Step::BodiesRun => 0,
-                Step::HeadsTables => 1,
-                Step::HeadsSetup => 2,
-                Step::HeadsSplit => 3,
-            };
-            if let Some(slot) = out.by_step.get_mut(index) {
-                *slot = (slot.0.saturating_add(floor), slot.1.max(most), slot.2.saturating_add(1));
+            // Kind-specific floors can overlap. Only the shared barrier contributes to the sum.
+            for kind in adjacent_runs(group, |a, b| a.1 == b.1) {
+                let Some(&(_, step, _)) = kind.first() else { continue };
+                let index = match step {
+                    Step::BodiesRun => 0,
+                    Step::HeadsTables | Step::HeadsSetupTables => 1,
+                    Step::HeadsSetup => 2,
+                    Step::HeadsSplit => 3,
+                };
+                let (_, _, most, floor) = if kind.len() == group.len() {
+                    (work, largest, most, floor)
+                } else {
+                    measure(kind)
+                };
+                if let Some(slot) = out.by_kind.get_mut(index) {
+                    *slot = (slot.0.saturating_add(floor), slot.1.max(most), slot.2.saturating_add(1));
+                }
             }
         }
         Some(out)
@@ -374,7 +394,7 @@ impl<'a> Times<'a> {
         let mut nodes: SVec<'_, Node> = SVec::with_capacity_in(self.names.len() + self.scripts.len(), alloc);
         for &(name, run, _) in self.names.iter() {
             let at = admitted.binary_search_by_key(&name, |one| one.0).ok().and_then(|i| admitted.get(i)).map_or(run.start, |one| one.1.min(run.start));
-            nodes.push(Node { name, run, names: true, admitted: at });
+            nodes.push(Node { name, run, names: true, admitted: at.max(window.start) });
         }
         for &(name, run, _) in self.scripts.iter() {
             let run = Interval { start: run.start.max(window.start), end: run.end.max(window.start) };
@@ -434,7 +454,7 @@ impl<'a> Times<'a> {
             // No producer: ready when admitted. A producer that ended after the admission (none
             // should: a task is admitted once its producers are filed) is read as ready then.
             if let Some(slot) = ready.get_mut(i) {
-                *slot = ends.unwrap_or(node_i.admitted).clamp(window.start, node_i.admitted.max(window.start));
+                *slot = ends.unwrap_or(node_i.admitted).clamp(window.start, node_i.admitted);
             }
         }
         let end_at = nodes
@@ -572,8 +592,24 @@ fn most_at_once(spans: impl Iterator<Item = Interval>, alloc: SharedAlloc<'_>) -
     most
 }
 
-/// How many [`Step`]s there are.
-const STEPS: usize = 4;
+/// Four reported job kinds. Both table joins contribute to the impl tables row.
+const JOB_KINDS: [Step; 4] = [Step::BodiesRun, Step::HeadsTables, Step::HeadsSetup, Step::HeadsSplit];
+
+#[cfg(test)]
+#[test]
+fn heads_floor_counts_the_shared_setup_barrier_once() {
+    let mut times = Times::new_in(blaze_own::testing::heap().shared());
+    times.job(Step::HeadsSetup, 0, 10);
+    times.job(Step::HeadsSetupTables, 0, 8);
+    times.job(Step::HeadsSplit, 10, 13);
+    times.job(Step::HeadsTables, 13, 18);
+    let phase = times.fold(Phase::new(Stage::Heads, 0), 0, 18, 0, 0);
+    let jobs = times.stage_jobs(Stage::Heads, NonZeroU32::MIN);
+    assert_eq!(
+        jobs.map(|j| (j.steps, j.most, j.floor, j.by_kind)),
+        Some((3, 2, phase.wall, [(0, 0, 0), (13, 1, 2), (10, 1, 1), (3, 1, 1)])),
+    );
+}
 
 /// A stage's jobs on the pool, folded by barrier step ([`Times::stage_jobs`]), in nanoseconds.
 #[derive(Clone, Copy, Debug)]
@@ -591,8 +627,8 @@ struct StageJobs {
     /// Summed over the steps: max(largest job, jobs' time over the workers): a bound only where
     /// a job's time is its CPU time and no more than the workers ran at once.
     floor_at_workers: u64,
-    /// By [`Step`]: its floor summed, its most at once, how many steps.
-    by_step: [(u64, u32, u32); STEPS],
+    /// By job kind: its floor summed, its most at once, how many steps.
+    by_kind: [(u64, u32, u32); JOB_KINDS.len()],
 }
 
 /// A node of the Names graph ([`Times::names_path`]).
@@ -1185,7 +1221,7 @@ pub fn write<W: core::fmt::Write>(times: &[PhaseTime], accounts: &Accounts, work
                 ms(jobs.floor)
             )?;
             let mut first = true;
-            for (step, (floor, most, steps)) in [Step::BodiesRun, Step::HeadsTables, Step::HeadsSetup, Step::HeadsSplit].into_iter().zip(jobs.by_step) {
+            for (step, (floor, most, steps)) in JOB_KINDS.into_iter().zip(jobs.by_kind) {
                 if steps == 0 {
                     continue;
                 }

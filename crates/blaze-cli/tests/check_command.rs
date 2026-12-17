@@ -34,7 +34,7 @@
 //!
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
-mod support;
+pub mod support;
 #[path = "support/switch.rs"]
 mod switch;
 

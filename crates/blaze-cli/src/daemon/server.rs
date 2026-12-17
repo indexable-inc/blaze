@@ -169,15 +169,15 @@ impl DaemonWarmState {
     }
 
     fn status(&self, endpoint: &Endpoint) -> io::Result<DaemonStatus> {
-        let mut coverage = self.coverage.lock().map_err(|_| io::Error::other("blazed watch poisoned"))?;
-        let Coverage { watcher, dirty } = &mut *coverage;
-        watcher.poll(dirty);
-        let (watched_roots, dirty_paths, full_rescan_roots) = dirty.counts();
+        // Status reports the last known counters. Journal waits belong to
+        // command entry and can exceed the client's control-frame deadline.
+        let coverage = self.coverage.lock().map_err(|_| io::Error::other("blazed watch poisoned"))?;
+        let (watched_roots, dirty_paths, full_rescan_roots) = coverage.dirty.counts();
         let millis = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         Ok(DaemonStatus {
             pid: std::process::id(),
-            build_id: text(&endpoint.build_id),
-            store_id: text(&endpoint.store_id),
+            build_id: text(&endpoint.build_id)?,
+            store_id: text(&endpoint.store_id)?,
             uptime_ms: millis(self.started.elapsed()),
             requests_served: self.requests,
             watched_roots, dirty_paths, full_rescan_roots,
@@ -220,7 +220,7 @@ impl Output {
     pub(super) fn during(
         socket: &UnixStream,
         process: bstd::procs::CancelToken,
-        run: impl FnOnce(&Output) -> ServerMsg,
+        run: impl FnOnce(&Output) -> io::Result<ServerMsg>,
     ) -> io::Result<()> {
         use std::sync::atomic::{AtomicBool, Ordering};
         socket.set_nonblocking(true)?;
@@ -256,7 +256,7 @@ impl Output {
             // no socket here, so a partial frame can never acquire a suffix.
             let mut writer = output.socket.lock().map_err(|_| io::Error::other("blazed output poisoned"))?
                 .take().ok_or(io::ErrorKind::BrokenPipe)?;
-            output.send_frame(&mut writer, &Frame::Server(reply), None)
+            output.send_frame(&mut writer, &Frame::Server(reply?), None)
         })
     }
 
@@ -290,8 +290,11 @@ impl Output {
         let mut guard = self.socket.lock().map_err(|_| io::Error::other("blazed output poisoned"))?;
         let socket = guard.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
         for chunk in bytes.chunks(32 * 1024) {
-            let frame = Frame::Server(ServerMsg::StreamChunk { stream, data: wire_bytes(chunk) });
-            if let Err(e) = self.send_frame(socket, &frame, cx) {
+            let sent = wire_bytes(chunk).and_then(|data| {
+                let frame = Frame::Server(ServerMsg::StreamChunk { stream, data });
+                self.send_frame(socket, &frame, cx)
+            });
+            if let Err(e) = sent {
                 self.cancel.cancel();
                 *guard = None;
                 return Err(e);
@@ -372,21 +375,21 @@ fn handle(
                         let request = Request { route: selected, cwd, argv, env_subset, tty_cols, color, coverage };
                         run(request, output, descriptors)
                     });
-                match result {
+                Ok(match result {
                     Ok(code) => {
                         state.requests = state.requests.saturating_add(1);
                         ServerMsg::Exit { code }
                     }
                     Err(e) if e.get_ref().map_or(false, |source| source.is::<Refused>()) =>
-                        ServerMsg::Error { message: text(REFUSED) },
+                        ServerMsg::Error { message: text(REFUSED)? },
                     Err(e) => {
                         // A failed command may have left process-wide cwd or stdio attached.
                         // Retire this generation even if sending the reply also fails.
                         let message = format!("blazed command failed: {e}");
                         state.command_error = Some(e);
-                        ServerMsg::Error { message: text(&message) }
+                        ServerMsg::Error { message: text(&message)? }
                     }
-                }
+                })
             })?;
             return Ok(false);
         }

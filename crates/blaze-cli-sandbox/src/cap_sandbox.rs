@@ -18,13 +18,14 @@
 //! - When native C FFI is linked (`has_native_ffi == true`), synthesizes Tier-2 OS confinement
 //!   profiles via [`blaze_cap::os_profile`] (macOS Seatbelt SBPL / Linux Landlock ABI v4 plan).
 //!
-//! Zero `core::fmt`, zero `as` casts, zero `stored_alloc_adts`, zero `unsafe`.
+//! Zero `as` casts, zero `stored_alloc_adts`, zero `unsafe`.
 
 use core::alloc::Allocator;
 
 use blaze_cap::{
     CapError, CapabilityPolicy, CidrV4, EnvRule, FixedHost, FixedPath, FsAccess, FsRule,
-    HostPattern, LandlockPlan, ManifestError, NetKind, NetRule, PathError, PortRange, ProcRule,
+    HostPattern, LandlockPlan, MAX_MANIFEST_BYTES, ManifestError, NetKind, NetRule, PathError,
+    PortRange, ProcRule,
     decode_blzcap, encode_blzcap, synthesize_linux_landlock, synthesize_macos_seatbelt,
     write_landlock_plan,
 };
@@ -32,7 +33,7 @@ use blaze_own::fixed::FixedString;
 use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard};
 use blaze_own::cap::Vec;
 use blaze_tool_rt::guarded::guard;
-use blaze_text::{Put, Show, Writes};
+use blaze_text::{Put, PutDisplay, Show, Writes};
 use bstd::Cx;
 use bstd::fs::{Content, Dir, Durable, Fs, FsError, HomeError, ReadWrite};
 use bstd::mem::{Bytes, Frame};
@@ -104,14 +105,36 @@ impl Show for CapFlagKind {
     }
 }
 
-/// Typed refusal produced while building, attenuating, encoding, or materializing a capability sandbox.
+/// The same extension identifies an artifact in its filename and any publication error.
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CapArtifact {
+    Manifest,
+    Seatbelt,
+    Landlock,
+}
+
+impl CapArtifact {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Manifest => ".blzcap",
+            Self::Seatbelt => ".sbpl",
+            Self::Landlock => ".landlock",
+        }
+    }
+}
+
+/// Typed refusal produced while building, attenuating, encoding, or materializing a capability sandbox.
+#[derive(Clone, PartialEq, Eq)]
 pub enum CapSandboxError {
     BadFlagValue { flag: CapFlagKind, value: FixedString<128>, error: PathError },
     Cap(CapError),
     Manifest(ManifestError),
-    InheritedReadFailed,
-    PublishFailed,
+    InvalidInheritedLocation,
+    InheritedPath(BstdPathError),
+    InheritedHome(HomeError),
+    InheritedRead(FsError),
+    PublishPath { artifact: CapArtifact, error: BstdPathError },
+    Publish { artifact: CapArtifact, error: FsError },
     AllocFailure,
 }
 
@@ -133,11 +156,32 @@ impl Show for CapSandboxError {
             CapSandboxError::Manifest(err) => {
                 let _ = out.str("capability sandbox manifest: ").show(err);
             }
-            CapSandboxError::InheritedReadFailed => {
-                let _ = out.str("capability sandbox: failed to read inherited BLAZE_CAP_MANIFEST");
+            CapSandboxError::InvalidInheritedLocation => {
+                let _ = out.str("capability sandbox: invalid inherited BLAZE_CAP_MANIFEST location");
             }
-            CapSandboxError::PublishFailed => {
-                let _ = out.str("capability sandbox: failed to publish .blzcap manifest file");
+            CapSandboxError::InheritedPath(error) => {
+                let _ = out.str("capability sandbox: inherited BLAZE_CAP_MANIFEST path: ")
+                    .put_display(error);
+            }
+            CapSandboxError::InheritedHome(error) => {
+                let _ = out.str("capability sandbox: inherited BLAZE_CAP_MANIFEST directory: ")
+                    .put_display(error);
+            }
+            CapSandboxError::InheritedRead(error) => {
+                let _ = out.str("capability sandbox: reading inherited BLAZE_CAP_MANIFEST: ")
+                    .put_display(error);
+            }
+            CapSandboxError::PublishPath { artifact, error } => {
+                let _ = out.str("capability sandbox: invalid ")
+                    .str(artifact.extension())
+                    .str(" path: ")
+                    .put_display(error);
+            }
+            CapSandboxError::Publish { artifact, error } => {
+                let _ = out.str("capability sandbox: publishing ")
+                    .str(artifact.extension())
+                    .str(": ")
+                    .put_display(error);
             }
             CapSandboxError::AllocFailure => {
                 let _ = out.str("capability sandbox: allocation failed");
@@ -480,26 +524,30 @@ fn read_inherited_manifest<'f>(
     path_str: &str,
     frame: &'f Frame,
 ) -> Result<Bytes<'f>, CapSandboxError> {
-    let Some((parent, file)) = blaze_paths::split_parent(path_str) else {
-        return Err(CapSandboxError::InheritedReadFailed);
-    };
-    let Some((grand, leaf)) = blaze_paths::split_parent(parent) else {
-        return Err(CapSandboxError::InheritedReadFailed);
-    };
+    let (parent, file) = blaze_paths::split_parent(path_str)
+        .ok_or(CapSandboxError::InvalidInheritedLocation)?;
+    let (grand, leaf) = blaze_paths::split_parent(parent)
+        .ok_or(CapSandboxError::InvalidInheritedLocation)?;
     let grand_root = if grand.is_empty() { "/" } else { grand };
-    let Ok(leaf_path) = Path::new(leaf) else {
-        return Err(CapSandboxError::InheritedReadFailed);
-    };
-    let Ok(file_path) = Path::new(file) else {
-        return Err(CapSandboxError::InheritedReadFailed);
-    };
+    let leaf_path = Path::new(leaf).map_err(CapSandboxError::InheritedPath)?;
+    let file_path = Path::new(file).map_err(CapSandboxError::InheritedPath)?;
     let dir = fs
         .home(cx, grand_root, &leaf_path)
-        .map_err(|_: HomeError| CapSandboxError::InheritedReadFailed)?;
+        .map_err(CapSandboxError::InheritedHome)?;
+    let file = dir.open_read(cx, &file_path).map_err(CapSandboxError::InheritedRead)?;
     let mut bytes = Bytes::new_in(frame, "inherited BLAZE_CAP_MANIFEST");
-    dir.read_all(cx, &file_path, &mut bytes)
-        .map_err(|_: FsError| CapSandboxError::InheritedReadFailed)?;
-    Ok(bytes)
+    // A short read may precede EOF. Probe one byte beyond the limit even at an exact fit.
+    while bytes.len() <= MAX_MANIFEST_BYTES {
+        let offset = u64::try_from(bytes.len())
+            .map_err(|_| CapSandboxError::Manifest(ManifestError::TooLarge))?;
+        let remaining = MAX_MANIFEST_BYTES + 1 - bytes.len();
+        let count = file.read_at(cx, offset, remaining, &mut bytes)
+            .map_err(CapSandboxError::InheritedRead)?;
+        if count == 0 {
+            return Ok(bytes);
+        }
+    }
+    Err(CapSandboxError::Manifest(ManifestError::TooLarge))
 }
 
 fn hex_filename<'f>(
@@ -544,51 +592,26 @@ pub fn materialize_cap_launch_paths<'f>(
     };
 
     let publish = |bundle: PreparedCapBundle<'_>| {
-        let manifest_file = hex_filename(&bundle.manifest_digest, ".blzcap", frame);
-        let manifest_rel =
-            Path::new(manifest_file).map_err(|_: BstdPathError| CapSandboxError::PublishFailed)?;
-        records_dir
-            .publish(
-                cx,
-                &manifest_rel,
-                Content::bytes(bundle.manifest_bytes),
-                Durable::No,
-            )
-            .map_err(|_: FsError| CapSandboxError::PublishFailed)?;
-        let manifest_path = join_abs_in(records_abs_path, manifest_file, frame);
-
-        let mut seatbelt_path = None;
-        let mut landlock_path = None;
-        if has_native_ffi {
-            if !bundle.seatbelt_sbpl.is_empty() {
-                let sbpl_file = hex_filename(&bundle.manifest_digest, ".sbpl", frame);
-                let sbpl_rel = Path::new(sbpl_file)
-                    .map_err(|_: BstdPathError| CapSandboxError::PublishFailed)?;
-                records_dir
-                    .publish(
-                        cx,
-                        &sbpl_rel,
-                        Content::bytes(bundle.seatbelt_sbpl),
-                        Durable::No,
-                    )
-                    .map_err(|_: FsError| CapSandboxError::PublishFailed)?;
-                seatbelt_path = Some(join_abs_in(records_abs_path, sbpl_file, frame));
-            }
-            if !bundle.landlock_plan_text.is_empty() {
-                let ll_file = hex_filename(&bundle.manifest_digest, ".landlock", frame);
-                let ll_rel = Path::new(ll_file)
-                    .map_err(|_: BstdPathError| CapSandboxError::PublishFailed)?;
-                records_dir
-                    .publish(
-                        cx,
-                        &ll_rel,
-                        Content::bytes(bundle.landlock_plan_text),
-                        Durable::No,
-                    )
-                    .map_err(|_: FsError| CapSandboxError::PublishFailed)?;
-                landlock_path = Some(join_abs_in(records_abs_path, ll_file, frame));
-            }
-        }
+        let write = |artifact: CapArtifact, bytes: &[u8]| -> Result<&'f str, CapSandboxError> {
+            let file = hex_filename(&bundle.manifest_digest, artifact.extension(), frame);
+            let path = Path::new(file)
+                .map_err(|error| CapSandboxError::PublishPath { artifact, error })?;
+            records_dir
+                .publish(cx, &path, Content::bytes(bytes), Durable::No)
+                .map_err(|error| CapSandboxError::Publish { artifact, error })?;
+            Ok(join_abs_in(records_abs_path, file, frame))
+        };
+        let manifest_path = write(CapArtifact::Manifest, bundle.manifest_bytes)?;
+        let seatbelt_path = if has_native_ffi && !bundle.seatbelt_sbpl.is_empty() {
+            Some(write(CapArtifact::Seatbelt, bundle.seatbelt_sbpl)?)
+        } else {
+            None
+        };
+        let landlock_path = if has_native_ffi && !bundle.landlock_plan_text.is_empty() {
+            Some(write(CapArtifact::Landlock, bundle.landlock_plan_text)?)
+        } else {
+            None
+        };
 
         Ok(MaterializedCapPaths { manifest_path, seatbelt_path, landlock_path })
     };

@@ -370,7 +370,9 @@ pub(super) enum AssembleWorkerError {
     Decode { symbol: [u8; 32], what: &'static str, shown: String<SharedAlloc<'static>> },
     Position { symbol: [u8; 32], shown: String<SharedAlloc<'static>> },
     Materialize { symbol: [u8; 32], shown: String<SharedAlloc<'static>> },
-    Worker(&'static str),
+    Names { worker: usize, why: run_names::NamesInError },
+    Stopped { worker: usize, stopped: bstd::Stopped },
+    Row { row: usize, what: &'static str },
 }
 
 impl AssembleWorkerError {
@@ -394,10 +396,9 @@ impl AssembleWorkerError {
                 symbol,
                 shown: owned_str(shown.as_str(), heap.alloc()),
             },
-            AssembleWorkerError::Worker(what) => ExportCliError::Materialize {
-                symbol: [0; 32],
-                shown: owned_str(what, heap.alloc()),
-            },
+            AssembleWorkerError::Names { worker, why } => ExportCliError::WorkerNames { worker, why },
+            AssembleWorkerError::Stopped { worker, stopped } => ExportCliError::AssembleStopped { worker, stopped },
+            AssembleWorkerError::Row { row, what } => ExportCliError::AssembleRow { row, what },
         };
         box_err(err, heap)
     }
@@ -816,7 +817,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
     scope.narrow_workers(workers, bstd::task::Class::Foreground);
     let mut handles = Vec::with_capacity_in(worker_count, shared);
     let est_per_worker = (row_count / worker_count).saturating_add(ASSEMBLE_CHUNK_SIZE);
-    for _ in 0..worker_count {
+    for worker in 0..worker_count {
         handles.push(scope.may_overlap(
             "export: assemble worker",
             4 << 20,
@@ -836,7 +837,7 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
                     &worker_frame,
                 ) {
                     Ok(n) => n,
-                    Err(_) => return Ok(Err(AssembleWorkerError::Worker("assemble worker names_in failed"))),
+                    Err(why) => return Ok(Err(AssembleWorkerError::Names { worker, why })),
                 };
                 let mut row_frame = match Frame::with_reserve(ASSEMBLE_ROW_FRAME, bstd::mem::Tag::Other) {
                     Ok(f) => f,
@@ -849,8 +850,8 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
                     Vec::with_capacity_in(est_per_worker, shared);
 
                 while let Some((start, end)) = steal_next_batch(next_ref, ASSEMBLE_CHUNK_SIZE, row_count) {
-                    if wcx.check().is_err() {
-                        return Ok(Err(AssembleWorkerError::Worker("assemble worker cancelled or timed out")));
+                    if let Err(stopped) = wcx.check() {
+                        return Ok(Err(AssembleWorkerError::Stopped { worker, stopped }));
                     }
                     for slot_idx in start..end {
                         row_frame.reset();
@@ -859,10 +860,10 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
                         }
                         let row_erased = Erased::new(&row_frame);
                         let Some(&row_idx) = dispatch_slice.get(slot_idx) else {
-                            continue;
+                            return Ok(Err(AssembleWorkerError::Row { row: slot_idx, what: "missing dispatch entry" }));
                         };
                         let Some(input) = inputs_slice.get(row_idx) else {
-                            continue;
+                            return Ok(Err(AssembleWorkerError::Row { row: row_idx, what: "input index out of range" }));
                         };
                         let res = assemble_one_row(
                             input,
@@ -964,11 +965,11 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
             Ok(Ok(part)) => {
                 for (row_idx, res) in part {
                     let Some(slot) = assembled_slots.get_mut(row_idx) else {
-                        infra_err.get_or_insert(AssembleWorkerError::Worker("assemble worker row index out of range"));
+                        infra_err.get_or_insert(AssembleWorkerError::Row { row: row_idx, what: "result index out of range" });
                         continue;
                     };
                     if slot.is_some() {
-                        infra_err.get_or_insert(AssembleWorkerError::Worker("assemble worker duplicated row index"));
+                        infra_err.get_or_insert(AssembleWorkerError::Row { row: row_idx, what: "duplicate result" });
                         continue;
                     }
                     *slot = Some(res);
@@ -996,15 +997,17 @@ pub(super) fn assemble_rows_parallel<'p, 'n>(
     let tls_desc_sym = blaze_ladder::symbols::tls_desc_symbol();
     for (row_idx, slot) in assembled_slots.into_iter().enumerate() {
         let Some(res) = slot else {
-            return Err(AssembleWorkerError::Worker("assemble worker missed row").into_cli_error(heap));
+            return Err(box_err(ExportCliError::AssembleRow { row: row_idx, what: "missing result" }, heap));
         };
         let assembled = res.map_err(|err| err.into_cli_error(heap))?;
         if assembled.touches_tls {
             *detected_tls = true;
         }
         if let Some(name) = assembled.sym_name {
-            let sym = inputs_slice.get(row_idx).map_or(CodeSymbol([0; 32]), |i| i.symbol);
-            with alloc = heap.alloc() { symbol_names.push((sym, export_bump.alloc_str(name.as_str()))); }
+            let Some(input) = inputs_slice.get(row_idx) else {
+                return Err(box_err(ExportCliError::AssembleRow { row: row_idx, what: "missing symbol input" }, heap));
+            };
+            with alloc = heap.alloc() { symbol_names.push((input.symbol, export_bump.alloc_str(name.as_str()))); }
         }
         if let Some((sym, rec, tier)) = assembled.func {
             let view = match rec {

@@ -59,6 +59,42 @@ impl<'a> FnCompileKey<'a> {
     }
 }
 
+/// Keep the complete sample in the ordering even when phase totals tie at the cutoff.
+/// Exhaustive patterns force new fields to participate in this decision.
+fn breakdown_key(b: &LowerBreakdown) -> impl Ord {
+    use blaze_ladder::run::make_one::{RegularBuild, TypeRecordPeak};
+    use blaze_ladder::seam::TypeRecordSource;
+
+    let LowerBreakdown {
+        open_names, lower_body, type_record, type_record_count, type_record_peak,
+        table_facts, fact_adts, fact_heads, fact_opaque, fact_lang, fact_objects,
+        fact_consts, fact_statics, consts, coro_lay, resolve_refs, vtables, seal_reads,
+        ref_fills, ref_retries, regular: RegularBuild { count, checked_to_air, address_scan, stage_b },
+    } = *b;
+    let peak = type_record_peak.map(|TypeRecordPeak { owner, source, ns, rounds, rounds_ns }| {
+        let source = match source {
+            TypeRecordSource::World => 0,
+            TypeRecordSource::Supplied => 1,
+            TypeRecordSource::Check => 2,
+            TypeRecordSource::InlineFor => 3,
+        };
+        (owner, source, ns, rounds, rounds_ns)
+    });
+    (
+        (open_names, lower_body, type_record, type_record_count, peak),
+        (table_facts, fact_adts, fact_heads, fact_opaque, fact_lang, fact_objects, fact_consts, fact_statics),
+        (consts, coro_lay, resolve_refs, vtables, seal_reads, ref_fills, ref_retries),
+        (count, checked_to_air, address_scan, stage_b),
+    )
+}
+
+fn cmp_phases(a: &FnCompileKey<'_>, b: &FnCompileKey<'_>) -> core::cmp::Ordering {
+    b.lower_ns.cmp(&a.lower_ns)
+        .then_with(|| b.build_ns.cmp(&a.build_ns))
+        .then_with(|| b.emit_ns.cmp(&a.emit_ns))
+        .then_with(|| breakdown_key(&b.lower_breakdown).cmp(&breakdown_key(&a.lower_breakdown)))
+}
+
 /// Deterministic top-N ordering for slowest compiled functions: total compile time descending,
 /// breaking ties deterministically by function name ascending then size/phase fields (Rule 25).
 fn cmp_slowest_key(a: &FnCompileKey<'_>, b: &FnCompileKey<'_>) -> core::cmp::Ordering {
@@ -69,9 +105,7 @@ fn cmp_slowest_key(a: &FnCompileKey<'_>, b: &FnCompileKey<'_>) -> core::cmp::Ord
         .then_with(|| b.frame_estimate.cmp(&a.frame_estimate))
         .then_with(|| b.blocks.cmp(&a.blocks))
         .then_with(|| b.entry_bytes.cmp(&a.entry_bytes))
-        .then_with(|| b.lower_ns.cmp(&a.lower_ns))
-        .then_with(|| b.build_ns.cmp(&a.build_ns))
-        .then_with(|| b.emit_ns.cmp(&a.emit_ns))
+        .then_with(|| cmp_phases(a, b))
 }
 
 /// Deterministic top-N ordering for largest compiled functions: LIR `insts` descending, then
@@ -85,9 +119,7 @@ fn cmp_largest_key(a: &FnCompileKey<'_>, b: &FnCompileKey<'_>) -> core::cmp::Ord
         .then_with(|| b.blocks.cmp(&a.blocks))
         .then_with(|| b.entry_bytes.cmp(&a.entry_bytes))
         .then_with(|| b.total_ns().cmp(&a.total_ns()))
-        .then_with(|| b.lower_ns.cmp(&a.lower_ns))
-        .then_with(|| b.build_ns.cmp(&a.build_ns))
-        .then_with(|| b.emit_ns.cmp(&a.emit_ns))
+        .then_with(|| cmp_phases(a, b))
 }
 
 /// One compiled function's bounded profiling sample held in a worker or coordinator top-10 table.
@@ -513,6 +545,33 @@ mod tests {
         });
         assert_eq!(frame_tie.largest[0].name.as_str(), "z::huge_frame");
         assert_eq!(frame_tie.largest[1].name.as_str(), "a::small_frame");
+    }
+
+    #[test]
+    fn breakdown_breaks_cutoff_ties_in_both_rankings() {
+        let shared = blaze_own::testing::heap().shared();
+        let mut key = FnCompileKey {
+            name: "tied", lower_ns: 10, lower_breakdown: zero_lower_breakdown(),
+            build_ns: 10, emit_ns: 10, insts: 1, blocks: 1, frame_estimate: 0, entry_bytes: 1,
+        };
+        let mut forward = CompileTopStats::new_in(shared);
+        let mut reverse = CompileTopStats::new_in(shared);
+        for _ in 0..TOP_FN_LIMIT {
+            forward.record_key(&key);
+        }
+        key.lower_breakdown.regular.stage_b = Duration::from_nanos(1);
+        forward.record_key(&key);
+        reverse.record_key(&key);
+        for list in [&forward.slowest, &forward.largest] {
+            assert_eq!(list.len(), TOP_FN_LIMIT);
+            assert_eq!(list.first().map(|entry| entry.key()), Some(key.clone()));
+        }
+        key.lower_breakdown = zero_lower_breakdown();
+        for _ in 0..TOP_FN_LIMIT {
+            reverse.record_key(&key);
+        }
+        assert_eq!(forward.slowest, reverse.slowest);
+        assert_eq!(forward.largest, reverse.largest);
     }
 
     #[test]

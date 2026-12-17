@@ -492,8 +492,8 @@ pub fn parse_peer_http_request(buf: &[u8]) -> PeerHttpRequest {
     }
 }
 
-/// Validates a `segz-<64-lower-hex>` file's 64-byte `BZS1` header: must have magic `BZS1`,
-/// version 1, `Namespace::PUBLIC` (private/LOCAL segments NEVER leave the machine), and header
+/// Validates a `segz-<64-lower-hex>` file's 65-byte `BZS1` header: must have magic `BZS1`,
+/// version 3, `Namespace::PUBLIC` (private/LOCAL segments NEVER leave the machine), and header
 /// digest matching `expected`.
 fn check_bzs1_public_header(hdr: &[u8; WIRE_HEADER], expected: ContentId) -> bool {
     let Some(magic) = hdr.get(0..4) else { return false };
@@ -1042,82 +1042,54 @@ impl Bzs1Cache {
         }
         let shard_idx = Self::shard_of(&digest);
 
-        // First evict locally in our own shard; only touch sibling shards (one lock at a time,
-        // never nested -> deadlock-free) if global bytes still exceed `max_bytes`.
-        let mut need_cross_shard = false;
-        {
-            let mut shard = self.shards[shard_idx].lock();
+        // Try our shard first. If the byte budget is exhausted, evict from siblings
+        // one lock at a time and recheck the home shard under its lock.
+        let mut siblings = 1..BZS1_CACHE_SHARDS;
+        let mut shard = 'reserve: loop {
+            let mut home = self.shards[shard_idx].lock();
             if pinned.contains_key(&digest) {
                 return;
             }
-            while shard.live_count() >= self.shard_max_entries
-                || (shard.live_count() > 0
-                    && self.total_bytes.load(Ordering::Relaxed).saturating_add(len) > self.max_bytes)
-            {
-                if !self.evict_one_in_shard(&mut shard, &pinned) {
+            while home.live_count() >= self.shard_max_entries {
+                if !self.evict_one_in_shard(&mut home, &pinned) {
+                    return;
+                }
+            }
+            loop {
+                let reserved = self.total_bytes.try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    used.checked_add(len).filter(|&total| total <= self.max_bytes)
+                });
+                if reserved.is_ok() {
+                    break 'reserve home;
+                }
+                if !self.evict_one_in_shard(&mut home, &pinned) {
                     break;
                 }
             }
-            if self.total_bytes.load(Ordering::Relaxed).saturating_add(len) > self.max_bytes {
-                need_cross_shard = true;
-            } else {
-                self.finish_insert_locked(&mut shard, &pinned, digest, payload, len);
-                return;
-            }
-        }
-
-        if need_cross_shard {
-            for step in 1..BZS1_CACHE_SHARDS {
-                let other = (shard_idx + step) & (BZS1_CACHE_SHARDS - 1);
-                let mut other_shard = self.shards[other].lock();
-                while other_shard.live_count() > 0
-                    && self.total_bytes.load(Ordering::Relaxed).saturating_add(len) > self.max_bytes
-                {
-                    if !self.evict_one_in_shard(&mut other_shard, &pinned) {
-                        break;
-                    }
-                }
-                if self.total_bytes.load(Ordering::Relaxed).saturating_add(len) <= self.max_bytes {
+            drop(home);
+            let Some(step) = siblings.next() else { return };
+            let other = (shard_idx + step) & (BZS1_CACHE_SHARDS - 1);
+            let mut sibling = self.shards[other].lock();
+            while self.total_bytes.load(Ordering::Acquire) > self.max_bytes - len {
+                if !self.evict_one_in_shard(&mut sibling, &pinned) {
                     break;
                 }
             }
-        }
+        };
 
-        let mut shard = self.shards[shard_idx].lock();
-        if pinned.contains_key(&digest) {
-            return;
-        }
-        while shard.live_count() >= self.shard_max_entries {
-            if !self.evict_one_in_shard(&mut shard, &pinned) {
-                break;
-            }
-        }
-        if self.total_bytes.load(Ordering::Relaxed).saturating_add(len) > self.max_bytes {
-            return;
-        }
-        self.finish_insert_locked(&mut shard, &pinned, digest, payload, len);
-    }
-
-    fn finish_insert_locked(
-        &self,
-        shard: &mut S3FifoShard,
-        pinned: &blaze_hash::shared::Pinned<'_, ContentId, Bzs1Entry, blaze_hash::BuildKeyHasher, blaze_mem::Kept, blaze_core::lock::MapLock>,
-        digest: ContentId,
-        payload: Arc<OwnVec<u8, blaze_mem::Kept>, blaze_mem::Kept>,
-        len: usize,
-    ) {
         let in_ghost = shard.ghost.take(&digest);
         if in_ghost && shard.main.len() >= self.shard_main_target {
-            let _ = self.evict_main_in_shard(shard, pinned);
+            let _ = self.evict_main_in_shard(&mut shard, &pinned);
         }
         let entry = Bzs1Entry { payload, freq: AtomicU8::new(0) };
-        if pinned.try_insert(digest, entry).is_ok() {
-            self.total_bytes.fetch_add(len, Ordering::AcqRel);
-            if in_ghost {
-                let _ = shard.main.push_back((digest, len));
-            } else {
-                let _ = shard.small.push_back((digest, len));
-            }
+        if pinned.try_insert(digest, entry).is_err() {
+            self.total_bytes.fetch_sub(len, Ordering::AcqRel);
+            return;
+        }
+        if in_ghost {
+            let _ = shard.main.push_back((digest, len));
+        } else {
+            let _ = shard.small.push_back((digest, len));
         }
     }
 
@@ -1380,12 +1352,17 @@ fn serve_conn(
         }
 
         let send_cx = cx.until(clock.after(CONN_WAIT));
+        let answer_missing = || {
+            let resp = if can_keep_alive { NOT_FOUND_KEEP_ALIVE } else { error_response(404) };
+            if conn.send_all(&send_cx, resp).is_err() {
+                counts.replies_unsent.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            can_keep_alive
+        };
         let keep_open = match parsed {
             PeerHttpRequest::GetCrate(digest) => match lookup_crate(index, &digest) {
-                None => {
-                    let resp = if can_keep_alive { NOT_FOUND_KEEP_ALIVE } else { error_response(404) };
-                    conn.send_all(&send_cx, resp).is_ok() && can_keep_alive
-                }
+                None => answer_missing(),
                 Some(entry) => {
                     let reserve = usize::try_from(entry.len).unwrap_or(1 << 16);
                     if let Ok(scratch) = Frame::with_reserve(reserve.max(1 << 16).saturating_add(1 << 16), Tag::Other) {
@@ -1447,15 +1424,9 @@ fn serve_conn(
                     };
                     sent_ok && can_keep_alive
                 }
-                (None, _) | (Some(_), None) => {
-                    let resp = if can_keep_alive { NOT_FOUND_KEEP_ALIVE } else { error_response(404) };
-                    conn.send_all(&send_cx, resp).is_ok() && can_keep_alive
-                }
+                (None, _) | (Some(_), None) => answer_missing(),
             },
-            PeerHttpRequest::NotFound => {
-                let resp = if can_keep_alive { NOT_FOUND_KEEP_ALIVE } else { error_response(404) };
-                conn.send_all(&send_cx, resp).is_ok() && can_keep_alive
-            }
+            PeerHttpRequest::NotFound => answer_missing(),
             PeerHttpRequest::MethodNotAllowed => {
                 if conn.send_all(&send_cx, error_response(405)).is_err() {
                     counts.replies_unsent.fetch_add(1, Ordering::Relaxed);
@@ -1698,7 +1669,8 @@ fn serve_loop_with_cache(
         } else {
             tick.min(idle_expiry.saturating_sub(idle_for))
         };
-        let wait_cx = cx.until(clock.after(wait_for));
+        let tick_deadline = clock.after(wait_for);
+        let wait_cx = cx.until(tick_deadline);
         match recv_arm.wait_or_accept(&wait_cx, udp, listener, &mut rx_batch, slots) {
             Ok(DatagramsOrAccept::Datagrams(batch)) => {
                 tx_batch.clear();
@@ -1766,7 +1738,8 @@ fn serve_loop_with_cache(
                 last_active_ns.fetch_max(peer_now_ns(clock), Ordering::Relaxed);
                 dispatch_conn(conn);
             }
-            Err(err) if matches!(err.kind, NetKind::Stopped(Stopped::Deadline { .. })) => {}
+            Err(err) if tick_deadline < cx.deadline()
+                && matches!(err.kind, NetKind::Stopped(Stopped::Deadline { at, .. }) if at == tick_deadline.get()) => {}
             Err(err) => {
                 failed = Some(err.kind);
                 break;
@@ -1892,7 +1865,14 @@ pub fn probe_lan_segz(
     let slots = Slots { most: 16, size: 64 };
     let mut best: Option<DiscoveredSegzPeer> = None;
     let recv_cx = cx.until(deadline);
-    if let Ok(batch) = udp.recv(&recv_cx, Batch::new(), slots) {
+    let mut batch = Batch::new();
+    let received = loop {
+        batch = match udp.recv(&recv_cx, batch, slots) {
+            Ok(batch) => batch,
+            Err(err) if deadline < cx.deadline()
+                && matches!(err.kind, NetKind::Stopped(Stopped::Deadline { at, .. }) if at == deadline.get()) => break Ok(best),
+            Err(err) => break Err(SegzFetchError::Net(err.kind)),
+        };
         for (head, raw) in batch.each() {
             if !is_lan_ip(head.peer.ip()) {
                 continue;
@@ -1921,9 +1901,14 @@ pub fn probe_lan_segz(
                 best = Some(candidate);
             }
         }
+    };
+    if let Err(error) = udp.close(&cx.until(clock.after(CLOSE_WAIT))) {
+        if received.is_ok() {
+            return Err(SegzFetchError::Net(error.kind));
+        }
+        bstd::error::ignored(error, Ignore::SocketAtEnd);
     }
-    udp.close(&cx.until(clock.after(CLOSE_WAIT))).map_err(|error| SegzFetchError::Net(error.kind))?;
-    Ok(best)
+    received
 }
 
 /// Persistent HTTP/1.1 keep-alive connection to a LAN `blaze peer` for fetching multiple verified
@@ -2051,16 +2036,11 @@ impl SegzPeerConn {
                 return (closed(), Err(SegzFetchError::BadResponse("missing HTTP status")));
             }
         };
-        let server_keep_alive = keep_alive && response_allows_keep_alive(head_str);
         if status != 200 {
-            let kept = if server_keep_alive {
-                Some(conn)
-            } else {
-                finish_conn(conn);
-                None
-            };
-            return (SegzPeerConn { peer, conn: kept }, Err(SegzFetchError::HttpStatus(status)));
+            finish_conn(conn);
+            return (closed(), Err(SegzFetchError::HttpStatus(status)));
         }
+        let server_keep_alive = keep_alive && response_allows_keep_alive(head_str);
         let content_len = match head_str.lines().skip(1).find_map(|line| {
             let (name, val) = line.split_once(':')?;
             name.trim().eq_ignore_ascii_case("content-length").then(|| val.trim().parse::<u64>().ok())?
@@ -2084,6 +2064,10 @@ impl SegzPeerConn {
         };
 
         wire_out.clear();
+        if let Err(error) = wire_out.try_reserve_exact(target_len) {
+            finish_conn(conn);
+            return (closed(), Err(SegzFetchError::Wire(WireSegmentError::Alloc(error))));
+        }
         wire_out.resize(target_len, 0);
         let body_start = head_end + 4;
         let initial = head_buf.get(body_start..head_got).unwrap_or(&[]);
@@ -2216,10 +2200,12 @@ pub fn run(
     let net = net.ok_or(PeerError::NoNet)?;
     let frame = cx.frame();
 
-    let cargo_home = match (env_var(env, "CARGO_HOME")?, env_var(env, "HOME")?) {
-        (Some(cargo), _) => blaze_own::text::format(frame, core::format_args!("{cargo}")),
-        (None, Some(home)) => blaze_own::text::format(frame, core::format_args!("{}/.cargo", home.trim_end_matches('/'))),
-        (None, None) => return Err(RunError::Peer(PeerError::NoCargoHome)),
+    let cargo_home = match env_var(env, "CARGO_HOME")? {
+        Some(cargo) => blaze_own::text::format(frame, core::format_args!("{cargo}")),
+        None => {
+            let home = env_var(env, "HOME")?.ok_or(RunError::Peer(PeerError::NoCargoHome))?;
+            blaze_own::text::format(frame, core::format_args!("{}/.cargo", home.trim_end_matches('/')))
+        }
     };
 
     let (registry, index) = scan_cargo_cache(cx, fs, cargo_home.as_str(), frame)?;

@@ -1408,14 +1408,14 @@ mod tests {
 
         // Read emitted bundle artifacts from disk to serve over real loopback HTTP.
         let mut boot_file_name = FixedString::<224>::new();
-        let _ = boot_file_name.str("live-boot-").str(host_target).str(".bzst01.boot");
+        let _ = boot_file_name.str("live-boot/").str(host_target).str(".bzst01.boot");
         let boot_bytes =
             std::fs::read(bundle_dir_boot.join(boot_file_name.as_str())).unwrap_or_else(|e| panic!("read .bzst01.boot: {e:?}"));
 
         let mut swarm_hdr_name = FixedString::<224>::new();
-        let _ = swarm_hdr_name.str("live-swarm-").str(host_target).str(".bzst01.hdr");
+        let _ = swarm_hdr_name.str("live-swarm/").str(host_target).str(".bzst01.hdr");
         let mut swarm_bin_name = FixedString::<224>::new();
-        let _ = swarm_bin_name.str("live-swarm-").str(host_target).str(".bzst01.bin");
+        let _ = swarm_bin_name.str("live-swarm/").str(host_target).str(".bzst01.bin");
         let swarm_hdr_bytes =
             std::fs::read(bundle_dir_swarm.join(swarm_hdr_name.as_str())).unwrap_or_else(|e| panic!("read .bzst01.hdr: {e:?}"));
         let swarm_bin_bytes =
@@ -1582,10 +1582,7 @@ mod tests {
             .str(host_target)
             .str("/live-tamper/attestation.bzpa");
         let mut boot_stream_path = FixedString::<256>::new();
-        let _ = boot_stream_path
-            .str("/v1/stream/indexable-inc/live-boot/live-boot-")
-            .str(host_target)
-            .str(".bzst01.boot");
+        let _ = boot_stream_path.str("/v1/stream/indexable-inc/live-boot/").str(boot_file_name.as_str());
         let mut swarm_hdr_path = FixedString::<256>::new();
         let _ = swarm_hdr_path.str("/bundle/").str(swarm_hdr_name.as_str());
         let mut swarm_bin_path = FixedString::<256>::new();

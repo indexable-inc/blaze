@@ -23,14 +23,14 @@
 //! Control: with macros.rs's `list` passing `|_| None` again, it fails with "the folder of a
 //! member macro crate was not given".
 
-mod support;
+pub mod support;
 
 use std::fs::File;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use support::fresh_home;
+use support::fresh_home_guard;
 
 /// How long one `blaze check` of the two small members may take; a hang is a bug (rule 18).
 const DEADLINE: Duration = Duration::from_secs(300);
@@ -128,9 +128,12 @@ fn published_keys(home: &Path, said: &str, at: &Path) -> Vec<String> {
 
 #[test]
 fn a_member_macro_crate_is_looked_up_by_its_files() {
-    let a = fresh_home("member_macro_module_a", true);
-    let b = fresh_home("member_macro_module_b", true);
-    let c = fresh_home("member_macro_module_c", true);
+    let a_guard = fresh_home_guard("member_macro_module_a", true);
+    let a = a_guard.path();
+    let b_guard = fresh_home_guard("member_macro_module_b", true);
+    let b = b_guard.path();
+    let c_guard = fresh_home_guard("member_macro_module_c", true);
+    let c = c_guard.path();
     let (at_a, at_b, at_c) = (a.join("pm"), b.join("deeper/checkout/pm"), c.join("pm"));
     workspace(&at_a, LIB);
     workspace(&at_b, LIB);
@@ -151,7 +154,8 @@ fn a_member_macro_crate_is_looked_up_by_its_files() {
 /// self-compiled for `mac`'s files is not reused once one byte of `mac/src/lib.rs` changes.
 #[test]
 fn an_edit_of_a_member_macro_crate_moves_its_module_lookup() {
-    let base = fresh_home("member_macro_module_edit", true);
+    let base_guard = fresh_home_guard("member_macro_module_edit", true);
+    let base = base_guard.path();
     let (home, at) = (base.join("home"), base.join("pm"));
     workspace(&at, LIB);
     let keys1 = published_keys(&home, &check(&at, &home), &at);

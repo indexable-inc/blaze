@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use blaze_build::l1_tile::L1TileArena;
 use blaze_code::record::{Symbol as CodeSymbol, TrapSource};
-use blaze_core::{SharedMap, SharedSet};
+use blaze_core::{SharedMap, SharedSet, lock::Lock};
 use blaze_tier::record::read as read_record;
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
@@ -325,6 +325,8 @@ pub(crate) struct BlzlirBodyCache {
     /// One cache per live run, shared by the cached-only and full JIT pools.
     pub(super) admission: Arc<super::sched::TierBudget, SharedAlloc<'static>>,
     entries: SharedMap<[u8; 32], CachedBlzlirEntry, SharedAlloc<'static>>,
+    /// Serialize each symbol's budget check and publication without locking readers.
+    writers: [CachePadded<Lock<()>>; 64],
     entry_count: CachePadded<AtomicUsize>,
     total_bytes: CachePadded<AtomicUsize>,
     max_bytes: usize,
@@ -345,6 +347,9 @@ impl BlzlirBodyCache {
         Self {
             admission: Arc::new_in(super::sched::TierBudget::default(), shared),
             entries: SharedMap::new_in("blaze code_pool: tier1 blzlir body cache", shared),
+            writers: core::array::from_fn(|_| {
+                CachePadded::new(Lock::new("blaze code_pool: tier1 body admission", ()))
+            }),
             entry_count: CachePadded::new(AtomicUsize::new(0)),
             total_bytes: CachePadded::new(AtomicUsize::new(0)),
             max_bytes,
@@ -361,70 +366,48 @@ impl BlzlirBodyCache {
             return false;
         }
         let digest = blaze_blake3::hash(blzlir_bytes);
-        let pinned = self.entries.pin();
-        let existing_len = if let Some(existing) = pinned.get(&symbol.0) {
+        // This probe only avoids copying a payload we can already reject.
+        if let Some(existing) = self.entries.pin().get(&symbol.0) {
             if existing.digest == digest {
                 return false;
             }
-            Some(existing.bytes.len())
-        } else {
-            if self.entry_count.load(Ordering::Relaxed) >= self.max_entries
-                || self.total_bytes.load(Ordering::Relaxed).saturating_add(new_len) > self.max_bytes
-            {
-                return false;
-            }
-            None
-        };
+        } else if self.entry_count.load(Ordering::Relaxed) >= self.max_entries
+            || self.total_bytes.load(Ordering::Relaxed).saturating_add(new_len) > self.max_bytes
+        {
+            return false;
+        }
         // Allocate payload outside the shard writer lock (Rule 12).
         let mut copy = Vec::with_capacity_in(new_len, self.shared);
         copy.extend_from_slice(blzlir_bytes);
         let entry = CachedBlzlirEntry { digest, bytes: Arc::new_in(copy, self.shared) };
 
-        let (prev_len, entry) = match existing_len {
-            None => {
-                if !try_reserve_budget(&self.entry_count, 1, self.max_entries) {
-                    return false;
-                }
-                if !try_reserve_budget(&self.total_bytes, new_len, self.max_bytes) {
-                    self.entry_count.fetch_sub(1, Ordering::AcqRel);
-                    return false;
-                }
-                match pinned.try_insert(symbol.0, entry) {
-                    Ok(_) => return true,
-                    Err(occupied) => {
-                        self.entry_count.fetch_sub(1, Ordering::AcqRel);
-                        self.total_bytes.fetch_sub(new_len, Ordering::AcqRel);
-                        if occupied.current.digest == digest {
-                            return false;
-                        }
-                        (occupied.current.bytes.len(), occupied.not_inserted)
-                    }
-                }
-            }
-            Some(prev_len) => (prev_len, entry),
+        let [prefix, ..] = symbol.0;
+        let Some(writer) = self.writers.get(usize::from(prefix) % self.writers.len()) else {
+            return false;
         };
-
-        let extra = new_len.saturating_sub(prev_len);
-        if extra > 0 && !try_reserve_budget(&self.total_bytes, extra, self.max_bytes) {
+        let _guard = writer.lock();
+        let pinned = self.entries.pin();
+        let current = pinned.get(&symbol.0);
+        if current.is_some_and(|old| old.digest == digest) {
             return false;
         }
-        match pinned.insert(symbol.0, entry) {
-            Some(old) => {
-                let accounted = old.bytes.len().saturating_add(extra);
-                if new_len > accounted {
-                    self.total_bytes.fetch_add(new_len - accounted, Ordering::AcqRel);
-                } else if accounted > new_len {
-                    self.total_bytes.fetch_sub(accounted - new_len, Ordering::AcqRel);
-                }
+        if current.is_none() && !try_reserve_budget(&self.entry_count, 1, self.max_entries) {
+            return false;
+        }
+
+        // Charge growth before publication and release shrinkage only afterwards,
+        // so other shards never spend bytes still occupied by this entry.
+        let prev_len = current.map_or(0, |old| old.bytes.len());
+        let extra = new_len.saturating_sub(prev_len);
+        if extra > 0 && !try_reserve_budget(&self.total_bytes, extra, self.max_bytes) {
+            if current.is_none() {
+                self.entry_count.fetch_sub(1, Ordering::AcqRel);
             }
-            None => {
-                // `BlzlirBodyCache` never removes entries, so this branch is unreachable in
-                // practice, but keep counters exact defensively.
-                self.entry_count.fetch_add(1, Ordering::AcqRel);
-                if new_len > extra {
-                    self.total_bytes.fetch_add(new_len - extra, Ordering::AcqRel);
-                }
-            }
+            return false;
+        }
+        let _previous = pinned.insert(symbol.0, entry);
+        if prev_len > new_len {
+            self.total_bytes.fetch_sub(prev_len - new_len, Ordering::AcqRel);
         }
         true
     }
@@ -982,6 +965,23 @@ mod tests {
         compile_blzlir_to_opt_with_cache_in, decode_built_lir_in, encode_built_lir_in, read_record,
         scan_blzlir_direct_callees,
     };
+
+    #[test]
+    fn replacement_must_fit_before_the_old_body_is_displaced() {
+        let cache = BlzlirBodyCache::with_limits_in(24, 2, heap().shared());
+        let first = CodeSymbol([1; 32]);
+        let second = CodeSymbol([2; 32]);
+        let mut large = [0u8; 16];
+        large[..8].copy_from_slice(BUILT_LIR_CACHE_MAGIC);
+        assert!(cache.insert(first, BUILT_LIR_CACHE_MAGIC));
+        assert!(cache.insert(second, &large));
+        assert!(!cache.insert(first, &large));
+        assert!(cache.get(first).is_some_and(|hit| hit.bytes.as_slice() == BUILT_LIR_CACHE_MAGIC));
+        assert_eq!(cache.total_bytes(), 24);
+        assert!(cache.insert(second, BUILT_LIR_CACHE_MAGIC));
+        assert!(cache.insert(first, &large));
+        assert_eq!((cache.len(), cache.total_bytes()), (2, 24));
+    }
 
     #[test]
     fn sharded_dep_pool_and_blzlir_cache_handle_concurrent_access_and_exact_caps() {

@@ -58,7 +58,7 @@ use blaze_core::Driver;
 use blaze_drive::Key;
 use blaze_engine::pages as engine_pages;
 use blaze_ids::ContentId;
-use blaze_keyed::kind::{Kind as _, TestIndex, TestPostings, TestRun};
+use blaze_keyed::kind::{Kind as _, ReservedTag, TestIndex, TestPostings, TestRun};
 use blaze_keyed::store::{Put, StoreError};
 use blaze_own::{Share, SharedAlloc};
 use blaze_remote::PublicKey;
@@ -90,9 +90,6 @@ use super::singleflight::{SingleflightConfig, SingleflightError, SingleflightOut
 /// Why store/take.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
 enum Ignore {
-    /// A store error while reading a BER7 directory sub-record during workspace-base verification;
-    /// `verify_workspace_base` fails with `TakeError::WorkspaceBaseInvalid`.
-    SubRecordDecodeError,
     /// A later `put_record` error inside a pack-fetch callback after the first one was already recorded.
     AfterFirstPutError,
     /// A secondary task or scope error observed while tearing down the overlapped verify pipeline
@@ -103,7 +100,6 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
-            Ignore::SubRecordDecodeError => "sub-record-decode-error: reading a BER7 directory sub-record during workspace-base verification failed; WorkspaceBaseInvalid is returned for the root",
             Ignore::AfterFirstPutError => "after-first-put-error: put_err already holds the first store refusal from this pack-fetch callback, which is returned; this later one was met on the way out",
             Ignore::PipelineTeardown => "pipeline-teardown: secondary task/scope failure while draining overlapped verify pipeline after an earlier TakeError was recorded",
         }
@@ -521,7 +517,7 @@ pub enum TakeError {
     /// A fetched `WorkspaceBase` set failed structural/digest verification before adoption.
     WorkspaceBaseInvalid { what: &'static str, key: ContentId },
     /// A fetched `SuiteReceipt` set failed verification (e.g. `Slot::Fail`, wrong `suite_cert`,
-    /// non-canonical `BZTR`, or missing `BZTS`/`BZTH`/`BZPS`) before adoption.
+    /// non-canonical `BZTR`, or missing suite state/`BZTH`/`BZPS`) before adoption.
     ReceiptInvalid { what: &'static str, key: ContentId },
     /// A store root or pointer update failed while adopting a remote set.
     RootStore { what: &'static str, why: LentError },
@@ -702,7 +698,7 @@ struct ReceiptVerifyState {
 
 /// Verifies one decoded record belonging to a remote `SuiteReceipt` BEFORE putting it into the
 /// local store (rule 74): refuses `Slot::Fail`, `NotKept`, non-canonical `BZTR`, corrupt
-/// `BZTH`/`BZPS`/`BZTS`, mismatched `suite_cert`, or unexpected tags.
+/// `BZTH`/`BZPS`/suite state, mismatched `suite_cert`, or unexpected tags.
 fn verify_test_receipt_record(
     key: ContentId,
     tag: blaze_cas::plain::Tag,
@@ -742,7 +738,7 @@ fn verify_test_receipt_record(
         } else if payload.get(..4) == Some(&crate::test_cache::STATE_MAGIC) {
             let Some((head_key, postings_key)) = published::parse_bzts_v4_header(payload, expected_suite_cert) else {
                 return Err(TakeError::ReceiptInvalid {
-                    what: "malformed BZSR v4 header or mismatched suite_cert",
+                    what: "malformed suite state header or mismatched suite_cert",
                     key,
                 });
             };
@@ -762,58 +758,134 @@ fn verify_test_receipt_record(
     }
 }
 
-/// Verifies a fetched `WorkspaceBase` `BER7` root record against its content digest and decodes
+impl TakeTarget<'_> {
+    fn pinned_root<D: Driver>(self, lent: &Lent<D, StoreAlloc>, set: &ContentId) -> Option<CasKey> {
+        match self {
+            Self::Toolchain(id) => lent.root_named(RootName::toolchain(id).as_str()),
+            Self::WorkspaceBase { .. } => lent.root_named(WorkspaceBaseRoot::of(set).as_str()),
+            Self::TestReceipt { root_id, .. } => lent.root_named(RootName::test_suite(&root_id).as_str()),
+        }
+    }
+
+    /// Check only hits. A newer generation may replace the old root or suite state.
+    fn verify_cached<D: Driver>(self, lent: &Lent<D, StoreAlloc>, pinned: CasKey) -> Result<(), TakeError> {
+        match self {
+            Self::Toolchain(_) | Self::WorkspaceBase { expected_root: None, .. } => Ok(()),
+            Self::WorkspaceBase { expected_root: Some(root), shared } => {
+                let keys = pinned_keys(lent, pinned)?.ok_or(TakeError::WorkspaceBaseInvalid {
+                    what: "missing or malformed pinned workspace index",
+                    key: pinned.0,
+                })?;
+                verify_workspace_base_root(lent, root, shared, |key| keys.binary_search(&key.0.0).is_ok())
+            }
+            Self::TestReceipt { head_ptr, expected_suite_cert, .. } => {
+                let keys = pinned_keys(lent, pinned)?.ok_or(TakeError::ReceiptInvalid {
+                    what: "missing or malformed pinned suite index",
+                    key: pinned.0,
+                })?;
+                let state = lent.pointed(TestIndex::TAG, &head_ptr)
+                    .map_err(|why| TakeError::RootStore { what: "reading cached suite head pointer", why })?
+                    .ok_or(TakeError::ReceiptInvalid { what: "missing cached suite head pointer", key: head_ptr.0 })?;
+                for key in [head_ptr, state] {
+                    if keys.binary_search(&key.0.0).is_err() {
+                        return Err(TakeError::ReceiptInvalid { what: "suite pointer or state outside pinned index", key: key.0 });
+                    }
+                }
+                let record = lent.get(&state)
+                    .map_err(|why| TakeError::RootStore { what: "reading cached suite state", why })?
+                    .ok_or(TakeError::ReceiptInvalid { what: "missing cached suite state", key: state.0 })?;
+                if record.tag != TestIndex::TAG || published::parse_bzts_v4_header(record.bytes, &expected_suite_cert).is_none() {
+                    return Err(TakeError::ReceiptInvalid {
+                        what: "malformed cached suite state or mismatched suite_cert",
+                        key: state.0,
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Workspace bases and suite receipts each pin one sorted index.
+fn pinned_keys<D: Driver>(lent: &Lent<D, StoreAlloc>, pinned: CasKey) -> Result<Option<&[[u8; 32]]>, TakeError> {
+    let Some(root) = lent.get(&pinned).map_err(|why| TakeError::RootStore { what: "reading pinned root", why })? else {
+        return Ok(None);
+    };
+    let Ok(raw) = <[u8; 32]>::try_from(root.bytes) else { return Ok(None) };
+    if root.tag != ReservedTag::IndexedRoot.tag() {
+        return Ok(None);
+    }
+    let Some(index) = lent.get(&CasKey(ContentId(raw))).map_err(|why| TakeError::RootStore { what: "reading pinned index", why })? else {
+        return Ok(None);
+    };
+    if index.tag != ReservedTag::Index.tag() {
+        return Ok(None);
+    }
+    let Ok(keys) = blaze_own::pod::cast_slice::<u8, [u8; 32]>(index.bytes) else { return Ok(None) };
+    Ok(Some(keys))
+}
+
+/// Verifies a workspace root record against its content digest and decodes
 /// its root directory (including radix sub-records when present) BEFORE pinning the local root.
 fn verify_workspace_base_root<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     root_key: Key,
     shared: SharedAlloc<'_>,
+    contains: impl Fn(CasKey) -> bool,
 ) -> Result<(), TakeError> {
     let cas = CasKey(root_key.0);
+    if !contains(cas) {
+        return Err(TakeError::WorkspaceBaseInvalid { what: "workspace root outside published set", key: root_key.0 });
+    }
     let Some(held) = lent
         .get(&cas)
-        .map_err(|why| TakeError::RootStore { what: "verifying workspace base BER7 root", why })?
+        .map_err(|why| TakeError::RootStore { what: "verifying workspace root", why })?
     else {
         return Err(TakeError::WorkspaceBaseInvalid {
-            what: "expected BER7 root key absent from fetched set",
+            what: "expected workspace root key absent from fetched set",
             key: root_key.0,
         });
     };
     if held.bytes.get(..4) != Some(engine_pages::ROOT_MAGIC) {
         return Err(TakeError::WorkspaceBaseInvalid {
-            what: "root record does not start with BER7 magic",
+            what: "workspace root magic mismatch",
             key: root_key.0,
         });
     }
     let sealed = engine_pages::Sealed::hashed(root_key, held.bytes).map_err(|_| TakeError::WorkspaceBaseInvalid {
-        what: "BER7 root digest mismatch",
+        what: "workspace root digest mismatch",
         key: root_key.0,
     })?;
-    let mut sub_err = false;
-    engine_pages::decode_root_with(
+    let mut sub_error = None;
+    let decoded = engine_pages::decode_root_with(
         sealed,
-        |sub_key| match lent.get(&CasKey(sub_key.0)) {
-            Ok(Some(rec)) => Some(engine_pages::Sealed::hashed(sub_key, rec.bytes)),
-            Ok(None) => None,
-            Err(why) => {
-                bstd::error::ignored(why, Ignore::SubRecordDecodeError);
-                sub_err = true;
-                None
+        |sub_key| {
+            let key = CasKey(sub_key.0);
+            if !contains(key) {
+                sub_error = Some(TakeError::WorkspaceBaseInvalid {
+                    what: "workspace directory sub-record outside published set",
+                    key: sub_key.0,
+                });
+                return None;
+            }
+            match lent.get(&key) {
+                Ok(Some(rec)) => Some(engine_pages::Sealed::hashed(sub_key, rec.bytes)),
+                Ok(None) => None,
+                Err(why) => {
+                    sub_error = Some(TakeError::RootStore { what: "reading workspace directory sub-record", why });
+                    None
+                }
             }
         },
         shared,
-    )
-    .map_err(|_| TakeError::WorkspaceBaseInvalid {
-        what: "BER7 root failed structural decode",
-        key: root_key.0,
-    })?;
-    if sub_err {
-        return Err(TakeError::WorkspaceBaseInvalid {
-            what: "store error reading BER7 directory sub-record",
-            key: root_key.0,
-        });
+    );
+    if let Some(error) = sub_error {
+        return Err(error);
     }
-    Ok(())
+    decoded.map(|_| ()).map_err(|_| TakeError::WorkspaceBaseInvalid {
+        what: "workspace root failed structural decode",
+        key: root_key.0,
+    })
 }
 
 /// [`take_from`] over the origin `named` reaches: its folder, or its `http://` / `https://` base.
@@ -882,7 +954,7 @@ pub(crate) fn take_from_with_singleflight<O: Origin + ?Sized>(
 /// over R2 HTTPS/HTTP or a folder origin with optional LAN P2P `HAVE_SEGZ` acceleration.
 ///
 /// Verifies the signed head (`SetCheck`), manifest/summary digests, size bounds, streaming BLAKE3
-/// wire segments, and (when `expected_root` is provided) the `BER7` root structure BEFORE pinning
+/// wire segments, and (when `expected_root` is provided) the workspace root structure BEFORE pinning
 /// `wsbs.<set>` into `lent` (rule 74).
 #[cfg_attr(not(test), allow(dead_code, reason = "Phase-2 remote WorkspaceBase take entry wired in Phase 3"))]
 #[expect(clippy::too_many_arguments, reason = "signed WorkspaceBase take entry with explicit capabilities and optional LAN peer")]
@@ -931,7 +1003,7 @@ pub fn take_workspace_base_from<D: Driver, O: Origin + ?Sized>(
 /// optional LAN P2P `HAVE_SEGZ` acceleration.
 ///
 /// Verifies the signed head (`SetCheck`), manifest/summary digests, size limits, streaming BLAKE3
-/// wire segments, `BZTS` v4 `suite_cert`, `BZTH`, `BZPS`, and canonical 16-byte `BZTR` v2
+/// wire segments, suite state `suite_cert`, `BZTH`, `BZPS`, and canonical 16-byte `BZTR` v2
 /// `Verdict::Pass(Ok(()))` records (refusing any `Slot::Fail` or `NotKept` record!) BEFORE
 /// pointing the local checkout's suite head pointer or pinning `test.<root_id>` (rule 74).
 #[cfg_attr(not(test), allow(dead_code, reason = "Phase-2 remote SuiteReceipt take entry wired in Phase 3"))]
@@ -996,12 +1068,9 @@ fn check_local_fresh<D: Driver>(
     wall: u64,
 ) -> Result<Option<Taken>, TakeError> {
     let seen = published::seen(lent, &set).map_err(TakeError::Published)?;
-    let rooted = match target {
-        TakeTarget::Toolchain(toolchain) => lent.root_named(RootName::toolchain(toolchain).as_str()).is_some(),
-        TakeTarget::WorkspaceBase { .. } => lent.root_named(WorkspaceBaseRoot::of(&set).as_str()).is_some(),
-        TakeTarget::TestReceipt { root_id, .. } => lent.root_named(RootName::test_suite(&root_id).as_str()).is_some(),
-    };
-    if rooted && seen.generation > 0 && wall >= seen.asked_wall_ns && wall - seen.asked_wall_ns < FRESH_NS {
+    let rooted = target.pinned_root(lent, &set);
+    if let Some(pinned) = rooted.filter(|_| seen.generation > 0 && wall >= seen.asked_wall_ns && wall - seen.asked_wall_ns < FRESH_NS) {
+        target.verify_cached(lent, pinned)?;
         return Ok(Some(Taken {
             set,
             generation: seen.generation,
@@ -1046,13 +1115,10 @@ fn take_from_inner<D: Driver, O: Origin + ?Sized>(
     let began = now_ns(clock);
     let wall = clock.wall().as_ns();
     let seen = published::seen(lent, &set).map_err(TakeError::Published)?;
-    let rooted = match target {
-        TakeTarget::Toolchain(toolchain) => lent.root_named(RootName::toolchain(toolchain).as_str()).is_some(),
-        TakeTarget::WorkspaceBase { .. } => lent.root_named(WorkspaceBaseRoot::of(&set).as_str()).is_some(),
-        TakeTarget::TestReceipt { root_id, .. } => lent.root_named(RootName::test_suite(&root_id).as_str()).is_some(),
-    };
+    let rooted = target.pinned_root(lent, &set);
     let mut taken = Taken { set, generation: seen.generation, how: How::Current, records: 0, bytes: 0, already: 0, take_ns: 0, verify_ns: 0, head_reads: 0, reads: 0, peer: PeerUse::NotTried };
-    if rooted && seen.generation > 0 && wall >= seen.asked_wall_ns && wall - seen.asked_wall_ns < FRESH_NS {
+    if let Some(pinned) = rooted.filter(|_| seen.generation > 0 && wall >= seen.asked_wall_ns && wall - seen.asked_wall_ns < FRESH_NS) {
+        target.verify_cached(lent, pinned)?;
         taken.how = How::Fresh { asked_ago_ns: wall - seen.asked_wall_ns };
         return Ok(taken);
     }
@@ -2295,7 +2361,7 @@ fn take_from_observed<D: Driver, O: Origin + ?Sized>(
     let began = now_ns(clock);
     let wall = clock.wall().as_ns();
     let seen = published::seen(lent, &set).map_err(TakeError::Published)?;
-    let rooted = lent.root_named(RootName::toolchain(toolchain).as_str()).is_some();
+    let rooted = lent.root_named(RootName::toolchain(toolchain).as_str());
     let mut taken = Taken {
         set,
         generation: seen.generation,
@@ -2309,7 +2375,7 @@ fn take_from_observed<D: Driver, O: Origin + ?Sized>(
         reads: 0,
         peer: PeerUse::NotTried,
     };
-    if rooted && seen.generation > 0 && wall >= seen.asked_wall_ns && wall - seen.asked_wall_ns < FRESH_NS {
+    if rooted.is_some() && seen.generation > 0 && wall >= seen.asked_wall_ns && wall - seen.asked_wall_ns < FRESH_NS {
         taken.how = How::Fresh { asked_ago_ns: wall - seen.asked_wall_ns };
         return Ok(taken);
     }
@@ -2348,7 +2414,7 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
     lan_peer: Option<LanSegzPeer<'_>>,
     plant: TakePlant,
     #[cfg(test)] probe: Option<&OverlapProbe>,
-    (floor, wall, rooted): (u64, u64, bool),
+    (floor, wall, rooted): (u64, u64, Option<CasKey>),
     taken: &mut Taken,
 ) -> Result<(), TakeError> {
     // The plant is read in a test alone.
@@ -2375,14 +2441,14 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
     //      `How::Current` transfers zero prefix bytes.
     //    - On a fresh or unrooted home, fetch `Object::Prefix` directly in 1 RTT and parse its
     //      leading `HEAD_LEN` bytes as `Head` (1 Ed25519 verification, rule 74).
-    let (head, checked) = if rooted && floor > 0 {
+    let (head, checked) = if let Some(pinned) = rooted.filter(|_| floor > 0) {
         let mut head_bytes = [0u8; HEAD_LEN + 1];
         let n = read_at(origin, Object::Head, 0, &mut head_bytes, clock)?;
         let head = Head::decode(&head_bytes[..n], Namespace::PUBLIC, &SetCheck { set, keys, seen: floor, ledger }).map_err(refused)?;
         let mut checked = [0u8; HEAD_LEN];
         checked.copy_from_slice(&head_bytes[..HEAD_LEN]);
         if head.generation == floor {
-            // Current: the window starts again; nothing else is read.
+            target.verify_cached(lent, pinned)?;
             published::keep_floor(&mut place, &set, floor, wall).map_err(TakeError::Published)?;
             place.commit().map_err(TakeError::Place)?;
             taken.how = How::Current;
@@ -2714,7 +2780,7 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
         }
         TakeTarget::WorkspaceBase { expected_root, shared } => {
             if let Some(root_key) = expected_root {
-                verify_workspace_base_root(lent, root_key, shared)?;
+                verify_workspace_base_root(lent, root_key, shared, |key| kept.as_slice().binary_search(&key).is_ok())?;
             }
             let ws_root = WorkspaceBaseRoot::of(&set);
             let index = lent
@@ -2726,19 +2792,19 @@ fn take_counted<D: Driver, O: Origin + ?Sized>(
         TakeTarget::TestReceipt { root_id, head_ptr, .. } => {
             let Some((state_key, expected_head, expected_postings)) = receipt_verify.suite_state else {
                 return Err(TakeError::ReceiptInvalid {
-                    what: "SuiteReceipt missing verified BZTS v4 suite state record",
+                    what: "SuiteReceipt missing verified suite state record",
                     key: set,
                 });
             };
             if receipt_verify.saw_head != Some(expected_head) {
                 return Err(TakeError::ReceiptInvalid {
-                    what: "SuiteReceipt missing BZTH head referenced by BZTS",
+                    what: "SuiteReceipt missing BZTH head referenced by suite state",
                     key: expected_head.0,
                 });
             }
             if receipt_verify.saw_postings != Some(expected_postings) {
                 return Err(TakeError::ReceiptInvalid {
-                    what: "SuiteReceipt missing BZPS postings referenced by BZTS",
+                    what: "SuiteReceipt missing BZPS postings referenced by suite state",
                     key: expected_postings.0,
                 });
             }
@@ -3311,7 +3377,7 @@ mod pipeline_tests {
         let set_id = published::workspace_base_set_id(ws_id, triple, tools_id).expect("set id");
         assert_eq!(set_id, set_name.id());
 
-        // 1. Trusted CI home builds & publishes a compact BER7 + BEP7 + BEXT + task records workspace base.
+        // 1. Trusted CI home builds & publishes a compact workspace root + BEP7 + BEXT + task records workspace base.
         let ci_home = Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/ci-ws"))).expect("ci home");
         let ci_lent = ci_home
             .open_store(&Settings { trusted_writer: true, ..Settings::default() }, Facts { boot: Some(1), nonce: 21 }, alloc)
@@ -3353,7 +3419,7 @@ mod pipeline_tests {
             members.sort_unstable();
         }
         let mut tasks = TaskTable::new_in(shared);
-        let encoded = engine_pages::encode_compact(&kept, &mut tasks, None, shared).expect("encode compact BER7");
+        let encoded = bstd::test::expect_ok(engine_pages::encode_compact(&kept, &mut tasks, None, shared));
         {
             let mut place = PlainPlace::new(&ci_lent, true);
             for (k, bytes) in encoded.puts.iter() {
@@ -3417,14 +3483,40 @@ mod pipeline_tests {
         assert!(matches!(fresh.how, How::Fresh { .. }));
         assert_eq!(fresh.reads, 0);
 
-        // 3. CONTROLS: untrusted signer & wrong expected_root are refused with ZERO wsbs root left.
-        let (_bad_home, bad_lent) = developer_home(&io, &cx, "/dev-ws-bad", 23);
-        let wrong_root = take_workspace_base_from(
+        // A warm home must still honor the requested root, even for the same set.
+        let cached_wrong_root = take_workspace_base_from(
             Some(&cx),
             &mut FolderOrigin { cx: &cx, folder: &set_dir },
             &[pub_key],
             set_id,
             Some(DriveKey(ContentId([0xff; 32]))),
+            &dev_lent,
+            shared,
+            &clock,
+            None,
+            TakePlant::NONE,
+        );
+        assert!(matches!(cached_wrong_root, Err(TakeError::WorkspaceBaseInvalid { .. })));
+
+        // A valid root already in the local store cannot stand in for a fetched root.
+        let (_bad_home, bad_lent) = developer_home(&io, &cx, "/dev-ws-bad", 23);
+        let unrelated = bstd::test::expect_ok(engine_pages::encode_compact(
+            &Kept::new_in(shared), &mut TaskTable::new_in(shared), None, shared,
+        ));
+        assert_ne!(unrelated.root, encoded.root);
+        {
+            let mut place = PlainPlace::new(&bad_lent, true);
+            for (key, bytes) in unrelated.puts.iter() {
+                bstd::test::expect_ok(place.put_record(*key, true, ReservedTag::Drive.tag(), bytes.as_slice()));
+            }
+            bstd::test::expect_ok(place.commit());
+        }
+        let wrong_root = take_workspace_base_from(
+            Some(&cx),
+            &mut FolderOrigin { cx: &cx, folder: &set_dir },
+            &[pub_key],
+            set_id,
+            Some(unrelated.root),
             &bad_lent,
             shared,
             &clock,
@@ -3498,7 +3590,7 @@ mod pipeline_tests {
         state_bytes.extend_from_slice(&head_key.0.0);
         state_bytes.extend_from_slice(&postings_key.0.0);
         state_bytes.extend_from_slice(&[0u8; 4 * 7]);
-        let state_key = CasKey(ContentId::of("take receipt test BZTS", state_bytes.as_slice()));
+        let state_key = CasKey(ContentId::of("take receipt test suite state", state_bytes.as_slice()));
         let pass_key = result_slot_key(addr1, Slot::Pass);
 
         // 1. CI home publishes valid SuiteReceipt.
@@ -3510,7 +3602,7 @@ mod pipeline_tests {
             let mut place = PlainPlace::new(&ci_lent, true);
             place.put_record(DriveKey(head_key.0), true, TestIndex::TAG, head_bytes.as_slice()).expect("put BZTH");
             place.put_record(DriveKey(postings_key.0), true, TestPostings::TAG, postings_bytes.as_slice()).expect("put BZPS");
-            place.put_record(DriveKey(state_key.0), true, TestIndex::TAG, state_bytes.as_slice()).expect("put BZTS");
+            bstd::test::expect_ok(place.put_record(DriveKey(state_key.0), true, TestIndex::TAG, state_bytes.as_slice()));
             place.put_record(DriveKey(pass_key.0), true, TestRun::TAG, pass_bytes.as_slice()).expect("put BZTR");
             let ci_ptr = suite_head_ptr_key(CheckoutHash(ci_checkout), suite_id);
             ci_lent.point(TestIndex::TAG, &ci_ptr, &state_key).expect("point");
@@ -3548,11 +3640,27 @@ mod pipeline_tests {
         )
         .expect("take test receipt");
         assert_eq!(taken.how, How::Took);
-        assert_eq!(taken.records, 4, "BZTS + BZTH + BZPS + 1 canonical 16-byte BZTR v2 pass");
+        assert_eq!(taken.records, 4, "suite state + BZTH + BZPS + 1 canonical 16-byte BZTR v2 pass");
         let dev_ptr = suite_head_ptr_key(CheckoutHash(dev_checkout), suite_id);
         assert_eq!(dev_lent.pointed(TestIndex::TAG, &dev_ptr).expect("pointed"), Some(state_key));
         let got_pass = dev_lent.get(&pass_key).expect("get pass").expect("pass present");
         assert_eq!(got_pass.bytes, pass_bytes.as_slice());
+
+        let cached = |cert| take_test_receipt_from(
+            Some(&cx),
+            &mut FolderOrigin { cx: &cx, folder: &set_dir },
+            &[pub_key],
+            set_id,
+            dev_checkout,
+            suite_id,
+            cert,
+            &dev_lent,
+            &clock,
+            None,
+            TakePlant::NONE,
+        );
+        assert!(matches!(cached([0xee; 32]), Err(TakeError::ReceiptInvalid { .. })));
+        assert!(matches!(bstd::test::expect_ok(cached(suite_cert)).how, How::Fresh { .. }));
 
         // 3. CONTROL A: mismatched expected_suite_cert refused with ZERO pointer/root set.
         let (_wrong_cert_home, wrong_cert_lent) = developer_home(&io, &cx, "/dev-tr-cert", 33);

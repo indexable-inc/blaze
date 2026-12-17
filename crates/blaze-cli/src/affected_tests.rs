@@ -1,7 +1,9 @@
 //! Bind test reachability records to the CLI checkout identity and store roots.
 
 use blaze_cas::Key as CasKey;
-use blaze_cas::plain::{Lent, LentError};
+use blaze_cas::plain::Lent;
+#[cfg(test)]
+use blaze_cas::plain::LentError;
 use blaze_core::Driver;
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
@@ -17,17 +19,17 @@ pub(crate) use blaze_cli_test_cone::{
     TestPassState, TestReachabilityMap, compute_test_pass_digest, cone_record_key, cone_root_id,
     moved_postings, save_suite_cone_unrooted, skipped_unaffected,
 };
-#[cfg(not(test))]
-pub(crate) use blaze_cli_test_cone::compute_affected_tests;
 #[cfg(test)]
 pub(crate) use blaze_cli_test_cone::{
     AffectedPlant, compute_affected_tests_with_plant as compute_affected_tests,
 };
 
+#[cfg(test)]
 pub(crate) fn cone_ptr_key(suite_id: ContentId, checkout: CheckoutHash) -> CasKey {
     blaze_cli_test_cone::cone_ptr_key(suite_id, checkout.0)
 }
 
+#[cfg(test)]
 pub(crate) fn load_suite_cone<'a, D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     suite_id: ContentId,
@@ -126,10 +128,11 @@ mod tests {
                 builder.add_edge(t0, anchor);
                 builder.add_edge(t1, anchor);
             }
+            let canonical_anchor = (anchor, d_anchor.min(d_anchor_alt));
             let make_entry = |item, digest, row_idx: u32| {
                 let state = if passed {
                     TestPassState::Passed {
-                        pass_digest: compute_test_pass_digest(item, cfg, &[(item, digest)]),
+                        pass_digest: compute_test_pass_digest(item, cfg, &[canonical_anchor, (item, digest)]),
                     }
                 } else {
                     TestPassState::Failed

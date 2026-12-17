@@ -445,6 +445,8 @@ pub enum RowRefused {
     Tag { at: usize, what: &'static str, found: u8 },
     /// More named than counted, or more than [`MOST_UNCOVERED_NAMED`].
     Named { named: u32, uncovered: u32 },
+    /// The entry at byte `at` violates the order required by its reader.
+    Order { at: usize, what: &'static str },
     /// Bytes left after the row's end.
     Trailing { at: usize, left: usize },
 }
@@ -459,6 +461,7 @@ impl fmt::Display for RowRefused {
             RowRefused::Utf8 { at } => write!(f, "a member's listing row's text at byte {at} is not UTF-8 (engine_member_rows.rs)"),
             RowRefused::Tag { at, what, found } => write!(f, "a member's listing row's {what} tag at byte {at} is {found}, which no form has (engine_member_rows.rs)"),
             RowRefused::Named { named, uncovered } => write!(f, "a member's listing row names {named} uncovered bodies of {uncovered} (at most {MOST_UNCOVERED_NAMED}) (engine_member_rows.rs)"),
+            RowRefused::Order { at, what } => write!(f, "a member's listing row has out-of-order {what} at byte {at} (engine_member_rows.rs)"),
             RowRefused::Trailing { at, left } => write!(f, "a member's listing row has {left} bytes after its end at byte {at} (engine_member_rows.rs)"),
         }
     }
@@ -559,8 +562,12 @@ pub fn open<'r, 'a>(bytes: &'r [u8], alloc: Alloc<'a>) -> Result<MemberRow<'r, '
             let n = c.count(68, "bodies of blocks")?;
             let mut blocks = with alloc = alloc { Covariant::new(Vec::with_capacity(n), alloc) };
             for _ in 0..n {
+                let at = c.at;
                 let owner = c.key("block body's owner")?;
                 let key = c.key("block body's key")?;
+                if blocks.last().is_some_and(|prev: &Block<'_>| (prev.owner, prev.key) >= (owner, key)) {
+                    return Err(RowRefused::Order { at, what: "blocks" });
+                }
                 let name = c.text("block body's name")?;
                 with alloc = alloc { blocks.push(Block { owner, key, name }); }
             }
@@ -576,8 +583,12 @@ pub fn open<'r, 'a>(bytes: &'r [u8], alloc: Alloc<'a>) -> Result<MemberRow<'r, '
     let n = c.count(64, "block locals")?;
     let mut block_locals = with alloc = alloc { Covariant::new(Vec::with_capacity(n), alloc) };
     for _ in 0..n {
+        let at = c.at;
         let exp = c.key("block local's expansion")?;
         let key = c.key("block local's key")?;
+        if block_locals.last().is_some_and(|prev| *prev >= (exp, key)) {
+            return Err(RowRefused::Order { at, what: "block locals" });
+        }
         with alloc = alloc { block_locals.push((exp, key)); }
     }
     if c.at != bytes.len() {
@@ -684,6 +695,22 @@ mod tests {
             with alloc = g { version.extend_from_slice(&bytes); }
             version[8..12].copy_from_slice(&found.to_le_bytes());
             assert_eq!(open(&version, g), Err(RowRefused::Version { found }), "another form ({found}, today's {VERSION}) is refused, never read");
+        }
+    }
+
+    #[test]
+    fn open_rejects_descending_blocks_and_repeated_or_descending_locals() {
+        let heap = blaze_own::testing::heap();
+        let g = heap.alloc();
+        let mut row = with alloc = g { full() };
+        if let Ok(blocks) = &mut row.blocks {
+            blocks.reverse();
+        }
+        assert!(matches!(open(&bytes_of(&row, g), g), Err(RowRefused::Order { what: "blocks", .. })));
+        for local in [(key(5), key(6)), (key(5), key(4))] {
+            let mut row = with alloc = g { full() };
+            with alloc = g { row.block_locals.push(local); }
+            assert!(matches!(open(&bytes_of(&row, g), g), Err(RowRefused::Order { what: "block locals", .. })));
         }
     }
 

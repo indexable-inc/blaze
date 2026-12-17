@@ -276,34 +276,54 @@ fn a_failed_dependency_head_keeps_its_reason_for_every_reader() {
 }
 
 /// Refusal classes ignore item keys, expression IDs, type IDs and byte ranges, while keeping
-/// distinct words separate. The most frequent class is printed first, as the profile promises.
+/// distinct words separate.
 #[test]
 fn refusal_profile_groups_normalized_causes() {
     use crate::engine_bodies::{refused_cause, Said};
     use bstd::mem::{Frame, Tag};
 
-    let frame = Frame::with_reserve(1 << 16, Tag::Other).expect("the profile test's frame");
+    let frame = Frame::with_reserve(1 << 16, Tag::Other).unwrap_or_else(|error| panic!("allocating profile frame: {error:?}"));
     let notes = [
         Said::Refused("scope ItemKey(abcdef1234) at ExprId(3): PTy(4), bytes 12..24"),
         Said::Refused("scope ItemKey(deadbeef) at ExprId(9): PTy(17), bytes 88..99"),
         Said::Refused("different ItemKey(aa55) at ExprId(2): PTy(6)"),
     ];
-    let mut grouped = std::collections::BTreeMap::<std::string::String, usize>::new();
-    for note in &notes {
-        let cause = refused_cause(note, None, &frame);
-        *grouped.entry(std::string::String::from(cause.as_str())).or_default() += 1;
-    }
-    let mut lines: std::vec::Vec<std::string::String> = grouped
-        .into_iter()
-        .map(|(cause, count)| std::format!("bodies: refused by cause: {count} {cause}"))
-        .collect();
-    lines.sort_by(|left, right| right.cmp(left));
     assert_eq!(
-        lines,
+        notes.map(|note| refused_cause(&note, None, &frame)),
         [
-            "bodies: refused by cause: 2 Refused: scope ItemKey(#) at ExprId(#): PTy(#), bytes #..#",
-            "bodies: refused by cause: 1 Refused: different ItemKey(#) at ExprId(#): PTy(#)",
+            "Refused: scope ItemKey(#) at ExprId(#): PTy(#), bytes #..#",
+            "Refused: scope ItemKey(#) at ExprId(#): PTy(#), bytes #..#",
+            "Refused: different ItemKey(#) at ExprId(#): PTy(#)",
         ],
-        "the profile classes normalize keys and IDs, then order by count",
     );
+}
+
+/// Exercise BodiesStage::profile through the check's saved profile. The failed proc macro
+/// and the unreadable member each refuse one body, and their dependents refuse ten and two.
+#[test]
+fn refusal_profile_orders_counts_then_causes_and_names_the_first_file() {
+    let io = Io::simulated(SimWorld::new(59, Limits::USUAL));
+    failed_dep(&io);
+    write(&io, "Cargo.toml", "[workspace]\nmembers = [\"p\", \"b\", \"a\", \"c\"]\nresolver = \"2\"\n");
+    write(&io, "a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    write(&io, "a/src/lib.rs", "pub fn a() {}\n");
+    write(&io, "c/Cargo.toml", "[package]\nname = \"c\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\na = { path = \"../a\" }\n");
+    for (path, count) in [("b/src/lib.rs", 10), ("c/src/lib.rs", 2)] {
+        let bodies: std::string::String = (0..count).map(|i| std::format!("pub fn f{i}() {{}}\n")).collect();
+        write(&io, path, &bodies);
+    }
+    let mut planted = opts(&io, 2, true);
+    planted.unreadable = Some("a");
+    let _ = engine_opts(&io, planted);
+    let profile = super::engine_check_tests::profile(&io);
+    let lines: std::vec::Vec<_> = profile.lines().filter_map(|line| line.strip_prefix("bodies: refused by cause: ")).collect();
+    assert_eq!(lines.len(), 4, "{profile}");
+    for (line, (prefix, suffix)) in lines.iter().zip([
+        ("10 Refused: its member's check scope holds _, which has no names record", " (first: b/src/lib.rs)"),
+        ("2 Refused: its member's check scope holds _, whose names record could not be read", " (first: c/src/lib.rs)"),
+        ("1 Refused: its crate has no names record", " (first: p/src/lib.rs)"),
+        ("1 Refused: its crate's check scope was not read", " (first: a/src/lib.rs)"),
+    ]) {
+        assert!(line.starts_with(prefix) && line.ends_with(suffix), "{lines:?}");
+    }
 }

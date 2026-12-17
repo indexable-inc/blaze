@@ -14,11 +14,11 @@
 //! itself is still refused at lowering, as run-r9-1.err shows for `crate::launch_body`, the
 //! control fails naming `main`: a true finding, not this test's.)
 //!
-//! Expected line: `UNEXPANDABLE MACRO: refused-body <status, not 0>, control <status>`.
+//! Expected line: `UNEXPANDABLE MACRO: refused-body <status, not 0>, control 0`.
 //!
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
-mod support;
+pub mod support;
 
 use std::fs::File;
 use std::path::Path;
@@ -115,6 +115,7 @@ fn a_body_refused_at_lowering_is_named_with_its_macro_path() {
     assert!(said.contains("nowhere") && said.contains("missing"), "refused body: the macro path in the lowering's words:\n{said}");
 
     let (status, said) = &control;
+    support::assert_exited_ok(*status, said);
     assert!(!said.contains(INVARIANT), "control: the printer's invariant was hit:\n{said}");
     assert!(!said.contains(NOT_CHECKED), "control: a not-checked line without a refused body: status {status:?}:\n{said}");
 

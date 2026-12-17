@@ -483,13 +483,11 @@ pub(crate) fn held_refused<'f>(name: Name) -> Did<'f> {
 /// beside it. Returns the record's out.
 pub(crate) fn seal_graph<A: Allocator + Copy>(record: &mut Record<A>, list: &[u8]) -> Result<ContentId, Why> {
     match &mut record.handed {
-        Handed::Kept(payload) => Ok(crate::graph_payload::seal(payload, list)),
-        Handed::None => Ok(crate::graph_payload::seal(&mut record.payload, list)),
-        Handed::Released { .. } => Err(Why::Refused {
-            what: "the graph payload was released before sealing",
-            rule: "blaze-cli work.rs, seal_graph",
-        }),
+        Handed::Kept(payload) => crate::graph_payload::seal(payload, list),
+        Handed::None => crate::graph_payload::seal(&mut record.payload, list),
+        Handed::Released { .. } => Err("the graph payload was released before sealing"),
     }
+    .map_err(|what| Why::Refused { what, rule: "blaze-cli work.rs, seal_graph" })
 }
 
 /// What a request's tasks share: the stamps, the rows this request read (its opens and the
@@ -1186,7 +1184,7 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                     &outline,
                     text,
                     path,
-                    file.subject(),
+                    blaze_cli_lint::lints::LintFile::Verified { subject: file.subject(), digest: job.expect },
                     crate::lints::marks_for_file(edition, text),
                     rules,
                     erased.handle(),

@@ -31,7 +31,7 @@
 //!
 //! Needs the installed toolchain under `$HOME/.blaze/toolchain` (linked into a fresh home).
 
-mod support;
+pub mod support;
 
 use std::fs::File;
 use std::path::Path;
@@ -150,6 +150,7 @@ fn a_body_s_env_reads_the_crate_s_environment() {
     let _ = std::fs::remove_dir_all(&base);
 
     let (status, said) = &found;
+    support::assert_exited_ok(*status, said);
     assert!(!said.contains(HOST_REFUSED), "found: a body's `env!` was refused by its host:\n{said}");
     assert!(!said.contains(NOT_CHECKED), "found: a body was not checked:\n{said}");
     assert!(said.contains("0 errors: blaze check"), "found: status {status:?}:\n{said}");

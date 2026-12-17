@@ -106,7 +106,14 @@ pub fn data_includes<'t, 'f>(text: &'t str, frame: &'f Frame) -> Result<Scratch<
             }
             // Anything else ends the call being read; the token may start the next one.
             (At::Idle | At::Name { .. } | At::Bang { .. } | At::Open { .. } | At::Literal { .. } | At::Comma { .. }, token) => {
-                if token == TokenKind::Ident && matches!(word, "include_str" | "include_bytes" | "include") {
+                let name = if token == TokenKind::RawIdent {
+                    word.strip_prefix("r#")
+                } else if token == TokenKind::Ident {
+                    Some(word)
+                } else {
+                    None
+                };
+                if matches!(name, Some("include_str" | "include_bytes" | "include")) {
                     At::Name { place: start }
                 } else {
                     At::Idle
@@ -188,6 +195,8 @@ mod tests {
             "const C: &str = include_str!(concat!(env!(\"OUT_DIR\"), \"/x\"));\n",
             "macro_rules! m { ($p:expr) => { include_str!($p) }; }\n",
             "const D: &[u8] = include_bytes!{\"d.bin\"};\n",
+            "const E: &str = core::r#include_str!(\"e.txt\");\n",
+            "const F: &[u8] = r#include_bytes!(\"f.bin\");\n",
         );
         let at = |needle: &str| offset(text, needle);
         assert_eq!(
@@ -197,6 +206,8 @@ mod tests {
                 ("\"../tests/assets/test-genesis.json\"".into(), at("include_str!(\"../tests")),
                 ("r#\"blob.bin\"#".into(), at("include_bytes![")),
                 ("\"d.bin\"".into(), at("include_bytes!{")),
+                ("\"e.txt\"".into(), at("r#include_str!")),
+                ("\"f.bin\"".into(), at("r#include_bytes!")),
             ]
         );
     }
@@ -214,6 +225,7 @@ mod tests {
             "fn f() -> u32 { let v = include!(\"gen.in\"); std::include!(\"more.in\"); v }\n",
             "fn g() { include!(concat!(env!(\"OUT_DIR\"), \"/x.rs\")); }\n",
             "fn h() { my_include!(\"not.in\"); }\n",
+            "fn i() { r#include!(\"raw.in\"); }\n",
         );
         let at = |needle: &str| offset(text, needle);
         assert_eq!(
@@ -222,6 +234,7 @@ mod tests {
                 ("\"rules_gen.rs\"".into(), at("include!(\"rules_gen")),
                 ("\"gen.in\"".into(), at("include!(\"gen.in")),
                 ("\"more.in\"".into(), at("include!(\"more.in")),
+                ("\"raw.in\"".into(), at("r#include!")),
             ]
         );
     }

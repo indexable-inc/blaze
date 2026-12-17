@@ -38,6 +38,7 @@ use bstd::out::Out;
 #[derive(Clone, Copy)]
 enum Ignore {
     Redraw,
+    Telemetry,
     #[cfg(unix)]
     Resize,
 }
@@ -46,6 +47,7 @@ impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::Redraw => "split-pane-redraw: a failed live redraw must not interrupt the child's output stream",
+            Ignore::Telemetry => "split-pane-telemetry: unavailable counters omit the corresponding HUD metrics",
             #[cfg(unix)]
             Ignore::Resize => "split-pane-resize: the child can still run with its previous terminal dimensions",
         }
@@ -188,6 +190,8 @@ impl HudTelemetrySampler {
         if self.last_sample_ms.map_or(false, |ms| now_ms.saturating_sub(ms) < TELEMETRY_SAMPLE_MS) {
             return None;
         }
+        // Advancing the sampling clock invalidates the previous process baseline.
+        let prev_proc = self.prev_proc.take();
         let elapsed_ms = self.last_sample_ms.map_or(0, |prev| now_ms.saturating_sub(prev));
         self.last_sample_ms = Some(now_ms);
 
@@ -195,7 +199,14 @@ impl HudTelemetrySampler {
         let mut any = false;
 
         let mut curr_cores = [blaze_sys::CoreTicks::ZERO; blaze_sys::MAX_CORES];
-        if let Some(n) = blaze_sys::sample_per_core_ticks(&mut curr_cores).ok().filter(|&n| n > 0) {
+        let n = match blaze_sys::sample_per_core_ticks(&mut curr_cores) {
+            Ok(n) => n,
+            Err(error) => {
+                bstd::error::ignored(error, Ignore::Telemetry);
+                0
+            }
+        };
+        if n > 0 {
             if self.prev_core_count == n {
                 let mut pcts = [0u8; blaze_sys::MAX_CORES];
                 let got = blaze_sys::compute_per_core_pct(&self.prev_cores[..n], &curr_cores[..n], &mut pcts);
@@ -208,10 +219,17 @@ impl HudTelemetrySampler {
             self.prev_core_count = n;
         }
 
-        if let Some(curr_proc) = self.child_pid.and_then(|pid| blaze_sys::sample_proc_telemetry(pid).ok()) {
+        let sample = self.child_pid.and_then(|pid| match blaze_sys::sample_proc_telemetry(pid) {
+            Ok(sample) => Some(sample),
+            Err(error) => {
+                bstd::error::ignored(error, Ignore::Telemetry);
+                None
+            }
+        });
+        if let Some(curr_proc) = sample {
             out.phys_footprint_bytes = curr_proc.phys_footprint_bytes;
             out.thread_count = u16::try_from(curr_proc.threads).unwrap_or(u16::MAX);
-            if let Some(prev_proc) = self.prev_proc.filter(|_| elapsed_ms > 0) {
+            if let Some(prev_proc) = prev_proc.filter(|_| elapsed_ms > 0) {
                 let rates = blaze_sys::compute_proc_rates(prev_proc, curr_proc, elapsed_ms);
                 out.proc_cpu_pct = rates.proc_cpu_pct;
                 out.io_read_bps = rates.io_read_bps;

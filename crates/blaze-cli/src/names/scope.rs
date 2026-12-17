@@ -287,6 +287,10 @@ impl<'t, 'n> ParTexts<'t, 'n> {
 }
 
 impl<'t, 'n> SourceTexts<'n> for ParTexts<'t, 'n> {
+    fn dir_modules(&self, krate: usize, root: &str) -> Result<Option<&'n [&'n str]>, Unread<'n>> {
+        self.inner.dir_modules(krate, root)
+    }
+
     fn read(&self, krate: usize, path: &str) -> Option<&'n str> {
         self.inner.read(krate, path)
     }
@@ -435,7 +439,8 @@ struct FilePar<'p> {
     seen: RefCell<Option<Seen>>,
     /// Active depth of multi-item maps using the caller's reusable scratch frame.
     in_par_map: AtomicUsize,
-    failure: blaze_core::lock::Lock<Option<String>>,
+    bump: Bump<'p>,
+    failure: blaze_core::lock::Lock<Option<&'p str>>,
     /// D189 block-scope strategy selected by the enclosing [`ScopeJob`].
     block_scopes: blaze_scope::surface::BlockScopes,
     /// Stage-wide Wave-0 pre-parsed ZIR outline cache (`None` outside `engine_names`).
@@ -552,7 +557,9 @@ impl Par for FilePar<'_> {
             return match result {
                 Ok(()) => blaze_scope::task::Scratch::Reset,
                 Err(error) => {
-                    self.failure.lock().get_or_insert_with(|| std::format!("parallel macro scratch ({CALL_SCRATCH} bytes): {error}"));
+                    self.failure.lock().get_or_insert_with(|| {
+                        blaze_own::text::format(self.bump, format_args!("parallel macro scratch ({CALL_SCRATCH} bytes): {error}")).into_bump_str()
+                    });
                     blaze_scope::task::Scratch::Kept
                 }
             };
@@ -581,6 +588,14 @@ impl Par for FilePar<'_> {
         alloc: blaze_own::Alloc<'a>,
         out: &mut blaze_scope::GuardedVec<'a, blaze_zir::file_items::Outline<'a>>,
     ) -> Result<(), blaze_scope::resolve::NamesError<'a>> {
+        // Par's output lifetime is independent of the solve frame. Each caller
+        // takes the full diagnostic from failure before consuming the result.
+        let worker_error = |path: &'a str, error: bstd::task::TaskError| {
+            self.failure.lock().get_or_insert_with(|| {
+                blaze_own::text::format(self.bump, format_args!("outlining `{path}`: {error}")).into_bump_str()
+            });
+            blaze_scope::resolve::NamesError::OutlineWorker { krate, path, why: "outline worker failed" }
+        };
         let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         if let Some(cache) = self.outlines {
             use crate::engine_names::engine_outlines::OutlineCacheKey;
@@ -678,12 +693,7 @@ impl Par for FilePar<'_> {
                     });
                     let joined = scope.join(self.cx);
                     if let Some((path, why)) = failed.or_else(|| joined.err().map(|why| (krate, why))) {
-                        let words = blaze_own::text::format(self.heap, core::format_args!("{why}"));
-                        return Err(blaze_scope::resolve::NamesError::OutlineWorker {
-                            krate,
-                            path,
-                            why: blaze_own::Box::leak_static(words.into_boxed_str()),
-                        });
+                        return Err(worker_error(path, why));
                     }
                     for (m, slot) in miss_slots.into_iter().enumerate() {
                         let Some(&(file_idx, key)) = misses_slice.get(m) else { continue };
@@ -775,8 +785,7 @@ impl Par for FilePar<'_> {
         });
         let joined = scope.join(self.cx);
         if let Some((path, why)) = failed.or_else(|| joined.err().map(|why| (krate, why))) {
-            let words = blaze_own::text::format(self.heap, core::format_args!("{why}"));
-            return Err(blaze_scope::resolve::NamesError::OutlineWorker { krate, path, why: blaze_own::Box::leak_static(words.into_boxed_str()) });
+            return Err(worker_error(path, why));
         }
         out.reserve(n);
         for (idx, slot) in slots.into_iter().enumerate() {
@@ -899,7 +908,7 @@ fn blocks_differential(
                 proc_exports_cache: core::cell::OnceCell::new(),
                 activity: job.board.map(|board| (board, job.clock)),
             };
-            let par = FilePar { cx: &span, meter: metered, heap: job.kept, workers: job.workers, oracle: NamesOracle::Off, now, seen: RefCell::new(None), in_par_map: AtomicUsize::new(0), failure: blaze_core::lock::Lock::new("names.parallel_failure", None), block_scopes: blaze_scope::surface::BlockScopes::Modules, outlines: None };
+            let par = FilePar { bump, cx: &span, meter: metered, heap: job.kept, workers: job.workers, oracle: NamesOracle::Off, now, seen: RefCell::new(None), in_par_map: AtomicUsize::new(0), failure: blaze_core::lock::Lock::new("names.parallel_failure", None), block_scopes: blaze_scope::surface::BlockScopes::Modules, outlines: None };
             // The differential's two solves take bytes and check them again: an oracle's path,
             // off the command's (`--block-scopes=bodies` only).
             let deps = with alloc = alloc {
@@ -957,7 +966,7 @@ fn blocks_differential(
             proc_exports_cache: core::cell::OnceCell::new(),
             activity: job.board.map(|board| (board, job.clock)),
         };
-        let par = FilePar { cx: &span, meter: metered, heap: job.kept, workers: job.workers, oracle: NamesOracle::Off, now, seen: RefCell::new(None), in_par_map: AtomicUsize::new(0), failure: blaze_core::lock::Lock::new("names.parallel_failure", None), block_scopes: blaze_scope::surface::BlockScopes::Modules, outlines: None };
+        let par = FilePar { bump, cx: &span, meter: metered, heap: job.kept, workers: job.workers, oracle: NamesOracle::Off, now, seen: RefCell::new(None), in_par_map: AtomicUsize::new(0), failure: blaze_core::lock::Lock::new("names.parallel_failure", None), block_scopes: blaze_scope::surface::BlockScopes::Modules, outlines: None };
         let deps = with alloc = alloc {
             let mut deps = crate::guarded::Scratch::with_capacity(job.deps.len());
             deps.extend_from_iter(job.deps.iter().map(|proof| proof.bytes()));
@@ -1099,6 +1108,7 @@ fn resolve_single_pass(
         let par_texts = ParTexts::new(&texts);
         let solve = cx.span("crate scope: resolve_crate");
         let par = FilePar {
+            bump,
             cx: &solve,
             meter: metered,
             heap: job.kept,

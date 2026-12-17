@@ -90,19 +90,38 @@ pub(crate) fn groups<'f>(waits: &mut blaze_own::cap::Vec<Wait<'f>>, frame: &'f F
     waits.sort_unstable();
     crate::guarded::dedup_sorted_by_key(waits, |wait| wait.name);
     let waits = waits.as_slice();
-    let on_of = |name: Name| waits.binary_search_by(|w| w.name.cmp(&name)).ok().and_then(|at| waits.get(at)).map(|wait| wait.on);
-    // (cause, the wait's index): each chain followed to its end, at most a step a wait.
+    #[derive(Clone, Copy)]
+    enum Root {
+        Unseen,
+        Visiting,
+        Resolved(Name),
+    }
+    // Only the current path is visiting. Resolve it before starting another walk,
+    // so every edge costs at most one binary search, even for shared tails.
     let alloc = blaze_own::Alloc::of(frame);
+    let mut roots = with alloc = alloc { Scratch::new() };
+    with alloc = alloc { roots.resize(waits.len(), Root::Unseen); }
+    let mut path = with alloc = alloc { Scratch::new() };
     let mut caused = with alloc = alloc { Scratch::with_capacity(waits.len()) };
-    for (at, wait) in waits.iter().enumerate() {
-        let mut cause = wait.on;
-        let mut steps = 0usize;
-        while let Some(next) = on_of(cause) {
-            steps += 1;
-            if steps > waits.len() {
-                return Err(CliError::Text { what: "the waited tasks wait on each other in a ring: no cause can be named (blaze-cli not_checked/waited.rs, rule 3)" });
+    let invalid = || CliError::Text { what: "waited task index outside the recorded waits" };
+    for at in 0..waits.len() {
+        let mut index = at;
+        let cause = loop {
+            let root = roots.get_mut(index).ok_or_else(invalid)?;
+            match *root {
+                Root::Resolved(cause) => break cause,
+                Root::Visiting => return Err(CliError::Text { what: "the waited tasks wait on each other in a ring: no cause can be named (blaze-cli not_checked/waited.rs, rule 3)" }),
+                Root::Unseen => *root = Root::Visiting,
             }
-            cause = next;
+            with alloc = alloc { path.push(index); }
+            let on = waits.get(index).ok_or_else(invalid)?.on;
+            match waits.binary_search_by_key(&on, |wait| wait.name) {
+                Ok(next) => index = next,
+                Err(_) => break on,
+            }
+        };
+        while let Some(i) = path.pop() {
+            *roots.get_mut(i).ok_or_else(invalid)? = Root::Resolved(cause);
         }
         with alloc = alloc { caused.push((cause, at)); }
     }
@@ -115,7 +134,7 @@ pub(crate) fn groups<'f>(waits: &mut blaze_own::cap::Vec<Wait<'f>>, frame: &'f F
         let mut files = with alloc = alloc { Scratch::with_capacity(group.len()) };
         let mut items = 0u32;
         for &(_, i) in group {
-            let wait = waits.get(i).ok_or(CliError::Text { what: "waited task index outside the recorded waits" })?;
+            let wait = waits.get(i).ok_or_else(invalid)?;
             if !wait.label.is_empty() {
                 with alloc = alloc { crates.push(wait.label); }
             }
@@ -172,6 +191,18 @@ mod tests {
     use super::{Wait, groups, line, read, words};
     use blaze_drive::{Kind, Name};
     use blaze_ids::ContentId;
+
+    #[test]
+    fn a_chain_entering_a_cycle_has_no_root() {
+        let frame = bstd::test::expect_ok(bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other));
+        let alloc = frame.arena().alloc();
+        let mut waits = with alloc = alloc { crate::guarded::Scratch::new() };
+        let task = |n| Name::new(Kind::BodyCheck, ContentId([n; 32]));
+        for (from, to) in [(1, 2), (2, 3), (3, 2)] {
+            with alloc = alloc { waits.push(Wait { name: task(from), on: task(to), label: "", file: None }); }
+        }
+        assert!(matches!(groups(&mut waits, &frame), Err(crate::CliError::Text { .. })));
+    }
 
     #[test]
     fn every_waited_kind_round_trips_with_a_nonuniform_digest() {

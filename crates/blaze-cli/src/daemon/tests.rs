@@ -535,9 +535,9 @@ mod loopback {
 
     const WAIT: Duration = Duration::from_secs(5);
 
-    fn check_request(workspace: &Path) -> Frame {
-        let cwd = workspace.to_str().unwrap_or_else(|| panic!("ASCII test root"));
-        Frame::Client(run_request(cwd, &["blaze".into(), "check".into()], &[], None, false))
+    fn check_request(workspace: &Path) -> io::Result<Frame> {
+        let cwd = workspace.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(Frame::Client(run_request(cwd, &["blaze".into(), "check".into()], &[], None, false)?))
     }
 
     fn with_socket(name: &str, exercise: impl FnOnce(&Endpoint) -> io::Result<()>) -> io::Result<()> {
@@ -594,7 +594,7 @@ mod loopback {
                 observed = cx.cancelled() && token.is_cancelled();
                 Ok(bstd::entry::Status::OK)
             });
-            ServerMsg::Exit { code: i32::from(code) }
+            Ok(ServerMsg::Exit { code: i32::from(code) })
         });
         assert!(observed);
         assert_eq!(result.expect_err("reply to cancelled client").kind(), io::ErrorKind::ConnectionAborted);
@@ -622,8 +622,8 @@ mod loopback {
                 Ok(())
             });
             let result = server::Output::during(&socket, bstd::procs::CancelToken::NONE, |output| {
-                output.write(OutputStream::Stdout, &data, None).unwrap_or_else(|e| panic!("complete output: {e:?}"));
-                ServerMsg::Exit { code: 17 }
+                output.write(OutputStream::Stdout, &data, None)?;
+                Ok(ServerMsg::Exit { code: 17 })
             });
             drop(socket);
             reader.join().unwrap_or_else(|e| panic!("slow reader: {e:?}"))?;
@@ -644,7 +644,7 @@ mod loopback {
                 let data = vec![7; 2 * 1024 * 1024];
                 assert!(output.write(OutputStream::Stderr, &data, None).is_err());
                 assert!(output.token().is_cancelled());
-                ServerMsg::Exit { code: 0 }
+                Ok(ServerMsg::Exit { code: 0 })
             });
             assert!(result.is_err());
             reader.join().unwrap_or_else(|e| panic!("disconnecting reader: {e:?}"))
@@ -654,7 +654,7 @@ mod loopback {
     #[test]
     fn queued_output_and_exit_survive_peer_close() -> io::Result<()> {
         let (mut server, mut client) = UnixStream::pair()?;
-        let chunk = Frame::Server(ServerMsg::StreamChunk { stream: OutputStream::Stderr, data: bytes(b"failed") });
+        let chunk = Frame::Server(ServerMsg::StreamChunk { stream: OutputStream::Stderr, data: bytes(b"failed")? });
         let exit = Frame::Server(ServerMsg::Exit { code: 37 });
         send(&mut server, &chunk)?;
         send(&mut server, &exit)?;
@@ -709,7 +709,7 @@ mod loopback {
                         ("PWD", path), ("DATABASE_URL", "postgres://private"), ("APP_MODE", mode),
                     ]))?;
                     let mut run = ready(endpoint)?;
-                    send(&mut run, &Frame::Client(run_request(path, &argv, &env_subset, None, false)))?;
+                    send(&mut run, &Frame::Client(run_request(path, &argv, &env_subset, None, false)?))?;
                     send_stdio(&run)?;
                     let reply = receive(&run, WAIT)?;
                     if mode == "debug" {
@@ -719,9 +719,7 @@ mod loopback {
                     }
                 }
                 let mut status = client::connect(endpoint)?;
-                send(&mut status, &Frame::Client(ClientMsg::Status))?;
-                let Frame::Server(ServerMsg::StatusReply(info)) = receive(&mut status, WAIT)?
-                else { panic!("expected daemon status") };
+                let info = client::daemon_status(&mut status)?;
                 assert_eq!(info.requests_served, 2);
                 assert_eq!(info.watched_roots, 0);
                 let mut stop = client::connect(endpoint)?;
@@ -749,9 +747,7 @@ mod loopback {
                 }));
                 let mut status = ready(endpoint)?;
                 assert_eq!(fs::metadata(&endpoint.socket)?.permissions().mode() & 0o777, 0o600);
-                send(&mut status, &Frame::Client(ClientMsg::Status))?;
-                let Frame::Server(ServerMsg::StatusReply(info)) = receive(&mut status, WAIT)?
-                else { panic!("expected daemon status") };
+                let info = client::daemon_status(&mut status)?;
                 assert_eq!(info.pid, std::process::id());
                 assert_eq!(info.store_id.as_str(), endpoint.store_id.as_str());
                 assert_eq!(info.build_id.as_str(), endpoint.build_id.as_str());
@@ -775,7 +771,7 @@ mod loopback {
                 // A vanished cwd refuses the command before execution. The
                 // client must still receive the refusal after sending rights.
                 let mut refused = client::connect(endpoint)?;
-                send(&mut refused, &check_request(&workspace))?;
+                send(&mut refused, &check_request(&workspace)?)?;
                 send_stdio(&refused)?;
                 assert!(matches!(receive(&refused, WAIT)?, Frame::Server(ServerMsg::Error { message })
                     if message.as_str() == super::super::REFUSED));
@@ -783,7 +779,7 @@ mod loopback {
 
                 fs::create_dir(&workspace)?;
                 let mut run = client::connect(endpoint)?;
-                send(&mut run, &check_request(&workspace))?;
+                send(&mut run, &check_request(&workspace)?)?;
                 send_stdio(&run)?;
                 for (stream, bytes) in [(OutputStream::Stdout, b"out"), (OutputStream::Stderr, b"err")] {
                     let Frame::Server(ServerMsg::StreamChunk { stream: channel, data }) = receive(&run, WAIT)?
@@ -795,9 +791,7 @@ mod loopback {
                 drop(run);
 
                 let mut after = client::connect(endpoint)?;
-                send(&mut after, &Frame::Client(ClientMsg::Status))?;
-                let Frame::Server(ServerMsg::StatusReply(updated)) = receive(&mut after, WAIT)?
-                else { panic!("missing status after command") };
+                let updated = client::daemon_status(&mut after)?;
                 assert_eq!(updated.watched_roots, 1);
                 assert_eq!(updated.requests_served, 1);
                 assert!(updated.uptime_ms >= info.uptime_ms);
@@ -839,7 +833,7 @@ mod loopback {
                     assert_eq!(build.as_str(), endpoint.build_id.as_str());
                     assert_eq!(store.as_str(), endpoint.store_id.as_str());
                     send(&mut peer, &Frame::Server(ServerMsg::HelloAck {
-                        protocol_version, build_id: text(build_id), store_id: text(store_id), pid: std::process::id(),
+                        protocol_version, build_id: text(build_id)?, store_id: text(store_id)?, pid: std::process::id(),
                     }))?;
                     let error = client.join().unwrap_or_else(|e| panic!("client thread: {e:?}")).expect_err("accepted incompatible daemon");
                     assert_eq!(error.get_ref().and_then(|e| e.downcast_ref::<ProtocolError>()), Some(&ProtocolError::HandshakeMismatch));
@@ -878,7 +872,7 @@ mod loopback {
                     ready(target)
                 })?;
                 stale.join().unwrap_or_else(|e| panic!("old image: {e:?}"))?;
-                send(&mut run, &check_request(&workspace))?;
+                send(&mut run, &check_request(&workspace)?)?;
                 send_stdio(&run)?;
                 assert!(matches!(receive(&run, WAIT)?, Frame::Server(ServerMsg::Exit { code: 43 })));
                 let mut stop = client::connect(endpoint)?;

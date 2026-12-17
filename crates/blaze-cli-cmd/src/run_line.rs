@@ -271,13 +271,12 @@ fn write_started_lines(
     let alloc = erased.handle();
     let mut lines = guarded::guard(blaze_own::cap::String::new(), alloc);
     let mut buf = TryStringWriter::new(&mut lines);
-    let mut command = guarded::guard(blaze_own::cap::String::new(), alloc);
     use blaze_report::palette::Depth;
-    let caps = match terminal.depth() {
-        Depth::None => blaze_report::frame::Caps::LINES,
-        Depth::Ansi16 | Depth::Ansi256 | Depth::True => blaze_report::frame::Caps::ANSI,
+    let delimiter = match terminal.depth() {
+        Depth::None => "`",
+        Depth::Ansi16 | Depth::Ansi256 | Depth::True => "",
     };
-    with alloc = alloc { blaze_report::frame::code(&mut command.0, launch.cmd.as_str(), caps); }
+    let command = launch.cmd.as_str();
     let pkg = launch.package.as_str();
     let finished_ok = if pkg.is_empty() {
         write_status_line(&mut buf, terminal, StatusVerb::Finished, format_args!("in {}", dur.as_str()))
@@ -285,7 +284,7 @@ fn write_started_lines(
         write_status_line(&mut buf, terminal, StatusVerb::Finished, format_args!("{pkg} in {}", dur.as_str()))
     };
     if finished_ok.is_err()
-        || write_status_line(&mut buf, terminal, StatusVerb::Running, format_args!("{}", command.as_str())).is_err()
+        || write_status_line(&mut buf, terminal, StatusVerb::Running, format_args!("{delimiter}{command}{delimiter}")).is_err()
     {
         *failed = Some(RunLineError::Encode);
         return;

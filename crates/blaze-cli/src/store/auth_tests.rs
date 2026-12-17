@@ -118,6 +118,9 @@ impl RemoteCasTransport for RecordingAuthTransport {
         if let Some(auth) = auth_header {
             let _ = self.last_get_auth.try_push_str(auth);
         }
+        if self.ribbon_wire.is_empty() {
+            return Ok(false);
+        }
         out_buf
             .try_extend_from_slice(self.ribbon_wire.as_slice())
             .map_err(|_| RemoteCasClientError::AllocFailure)?;
@@ -247,28 +250,34 @@ impl LocalCasRecordSink for SingleRecordSink {
 #[test]
 fn logged_out_default_makes_zero_network_calls() {
     let (base, io) = native_home("logged-out", 11, &[]);
-    let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("cx");
-    let fs = io.need_fs().expect("fs");
+    let cx = bstd::test::expect_ok(io.cx(Duration::from_secs(30), TASK_FRAME));
+    let fs = bstd::test::expect_ok(io.need_fs());
     let env = io.env();
     let frame = cx.frame();
-    let heap = test_heap();
-
-    let resolved = resolve_opt_in_code_db_auth(&cx, &fs, env.as_ref(), None, &frame)
-        .expect("resolve logged-out");
-    assert!(resolved.is_none(), "logged-out mode must opt out cleanly");
-
-    let transport = RecordingAuthTransport::new(std::vec::Vec::new(), [0; 32], b"");
-    let mut saw_session = false;
-    with_remote_cas_session(&cx, &fs, env.as_ref(), None, false, &frame, heap, |session| {
-        saw_session = session.is_some();
+    bstd::test::expect_ok(with_remote_cas_session(&cx, &fs, env.as_ref(), None, false, frame, test_heap(), |session| {
+        assert!(session.is_none(), "logged-out session must be None");
         Ok(())
-    })
-    .expect("with_remote_cas_session logged-out");
+    }));
 
-    assert!(!saw_session, "logged-out session must be None");
-    assert_eq!(transport.get_calls, 0);
-    assert_eq!(transport.post_reconcile_calls, 0);
-    assert_eq!(transport.post_batch_calls, 0);
+    // The session owns its native transport. Exercise the injectable client with
+    // the same resolver and a public opt-in control to prove the recorder is live.
+    for (endpoint, expected_gets) in [(None, 0), (Some("https://cdn.pkg.ix.dev/pub/v1"), 1)] {
+        let mut transport = RecordingAuthTransport::new(std::vec::Vec::new(), [0; 32], b"");
+        let resolved = bstd::test::expect_ok(resolve_opt_in_code_db_auth(&cx, &fs, env.as_ref(), endpoint, frame));
+        if let Some(remote) = resolved {
+            assert!(remote.bearer_token.is_none());
+            BrandedAlloc::scope(&TestHeap, |alloc| {
+                let mut client = LinearGuard::new(
+                    must_ok(RemoteCasClient::start(remote.endpoint, false, alloc), "client start"),
+                    |c| c.free(alloc),
+                );
+                assert!(!must_ok(client.prefetch_boot_ribbon(&mut transport, None, 0, alloc), "absent ribbon"));
+            });
+        }
+        assert_eq!(transport.get_calls, expected_gets);
+        assert_eq!(transport.post_reconcile_calls, 0);
+        assert_eq!(transport.post_batch_calls, 0);
+    }
     let _ = std::fs::remove_dir_all(&base);
 }
 

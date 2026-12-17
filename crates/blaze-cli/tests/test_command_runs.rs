@@ -44,7 +44,7 @@
 //! owner's home, as tests/command_rungs.rs does). Expected: `test a_pass_and_a_failure ... ok`,
 //! `test a_pass_alone ... ok`, `test every_test_passes_is_caught ... ok`.
 
-mod support;
+pub mod support;
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -990,7 +990,7 @@ fn scoped_test_checks_only_selected_member_and_its_deps() {
         // 3. Soundness control: whole-workspace `blaze check` was NOT poisoned by the scoped runs
         //    and still reports `b`'s type error.
         let whole_check = run_cmd(dir, home, "check", &[]);
-        assert_ne!(whole_check.code, Some(0), "{}", evidence("whole-workspace `blaze check` must report b's error", &whole_check));
+        support::assert_exited_nonzero(whole_check.code, &evidence("whole-workspace `blaze check` must report b's error", &whole_check));
         assert!(
             whole_check.stdout.contains("b/src/lib.rs") || whole_check.stderr.contains("b/src/lib.rs"),
             "{}",
@@ -1328,6 +1328,21 @@ fn answer_is_42() { assert_eq!(answer(), 42); }
 
 compile_error!(\"BLAZE_COMPILE_ERROR_REPRO\");
 ";
+    // Start each command with broken source in its own fresh home.
+    let cold: [(&str, &[&str]); 2] = [
+        ("test_command_compile_error_cold_1604", &["--lib", "--", "--deadline", "20s"]),
+        ("test_command_compile_error_cold_list_1604", &["--lib", "--", "--list"]),
+    ];
+    for (name, args) in cold {
+        fixture(name, &[("Cargo.toml", MANIFEST), ("src/lib.rs", BROKEN_LIB)], |dir, home| {
+            let broken = run_cmd(dir, home, "test", args);
+            let detail = evidence(name, &broken);
+            support::assert_exited_code(broken.code, 1, &detail);
+            assert!(broken.stdout.contains("BLAZE_COMPILE_ERROR_REPRO"), "{detail}");
+            assert!(!broken.stdout.contains("test result: ok"), "{detail}");
+        });
+    }
+
     fixture("test_command_compile_error_1604", &[("Cargo.toml", MANIFEST), ("src/lib.rs", CLEAN_LIB)], |dir, home| {
         // 1. Clean baseline passes and populates TestCache.
         let clean = run_cmd(dir, home, "test", &["--lib", "--", "--deadline", "20s"]);
@@ -1337,7 +1352,7 @@ compile_error!(\"BLAZE_COMPILE_ERROR_REPRO\");
         // 2. Add crate-level `compile_error!`: warm run MUST fail non-zero and never print `test result: ok`.
         write_source(&dir.join("src/lib.rs"), BROKEN_LIB, "src/lib.rs with compile_error!");
         let warm_broken = run_cmd(dir, home, "test", &["--lib", "--", "--deadline", "20s"]);
-        assert_ne!(warm_broken.code, Some(0), "{}", evidence("warm compile_error! must exit non-zero", &warm_broken));
+        support::assert_exited_nonzero(warm_broken.code, &evidence("warm compile_error! must exit non-zero", &warm_broken));
         assert!(
             warm_broken.stdout.contains("BLAZE_COMPILE_ERROR_REPRO"),
             "{}",
@@ -1356,7 +1371,7 @@ compile_error!(\"BLAZE_COMPILE_ERROR_REPRO\");
 
         // 3. `--lib -- --list` on the same broken crate must also exit non-zero.
         let list_broken = run_cmd(dir, home, "test", &["--lib", "--", "--list"]);
-        assert_ne!(list_broken.code, Some(0), "{}", evidence("--list with compile_error! must exit non-zero", &list_broken));
+        support::assert_exited_nonzero(list_broken.code, &evidence("--list with compile_error! must exit non-zero", &list_broken));
 
         // 4. Control: removing `compile_error!` restores exit 0 and `test result: ok.`.
         write_source(&dir.join("src/lib.rs"), CLEAN_LIB, "src/lib.rs restored");

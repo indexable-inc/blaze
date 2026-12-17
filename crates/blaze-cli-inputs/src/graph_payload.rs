@@ -53,9 +53,10 @@ impl core::fmt::Display for PayloadError {
 /// [`seal`]).
 #[cfg(any(test, feature = "test-support"))]
 pub fn join<'a>(graph: &[u8], list: &[u8], alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-    let mut out = Vec::with_capacity_in(graph.len() + list.len() + TRAILER, alloc);
+    let mut out = Vec::with_capacity_in(graph.len(), alloc);
     out.extend_from_slice(graph);
-    seal(&mut out, list);
+    let sealed = seal(&mut out, list);
+    assert!(sealed.is_ok(), "sealing test graph payload failed: {sealed:?}");
     out
 }
 
@@ -64,13 +65,16 @@ pub fn join<'a>(graph: &[u8], list: &[u8], alloc: Alloc<'a>) -> Vec<u8, Alloc<'a
 const OUT_DOMAIN: &str = "blaze-cli unit graph payload out 3";
 
 /// Appends `list` and the trailer to `payload`, which holds the graph record alone: [`join`] in
-/// place, in the record's own allocator. Returns the record's out ([`OUT_DOMAIN`]).
-pub fn seal<A: core::alloc::Allocator>(payload: &mut Vec<u8, A>, list: &[u8]) -> blaze_ids::ContentId {
-    let graph = payload.len();
+/// place, in the record's own allocator. Returns the record's out ([`OUT_DOMAIN`]) or
+/// leaves the graph bytes unchanged on a size or allocation error.
+pub fn seal<A: core::alloc::Allocator>(payload: &mut Vec<u8, A>, list: &[u8]) -> Result<blaze_ids::ContentId, &'static str> {
+    let graph = u64::try_from(payload.len()).map_err(|_| "UnitGraph graph length exceeds the 64-bit trailer field")?;
+    let additional = list.len().checked_add(TRAILER).ok_or("UnitGraph crate list and trailer length overflow")?;
+    payload.try_reserve(additional).map_err(|_| "cannot reserve space for the UnitGraph crate list and trailer")?;
     payload.extend_from_slice(list);
-    payload.extend_from_slice(&(u64::try_from(graph).unwrap_or(u64::MAX)).to_le_bytes());
+    payload.extend_from_slice(&graph.to_le_bytes());
     payload.extend_from_slice(MAGIC);
-    blaze_ids::ContentId::of(OUT_DOMAIN, payload.as_slice())
+    Ok(blaze_ids::ContentId::of(OUT_DOMAIN, payload.as_slice()))
 }
 
 /// The two parts of `payload`.

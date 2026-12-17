@@ -862,11 +862,11 @@ impl<'a> RunOut<'a> {
         }
     }
 
-    fn check_records(&self, g: blaze_own::Alloc<'static>) -> Result<(), EngineCheckError> {
+    fn check_records(&self, heap: &'static blaze_own::Heap) -> Result<(), EngineCheckError> {
         let Some((body, failure)) = self.record_failure else { return Ok(()) };
         Err(match failure {
-            RecordFailure::Columns(why) => EngineCheckError::BodyColumns { body, why },
-            RecordFailure::Encoding(why) => EngineCheckError::BodyEncoding { body, what: leak(g, format_args!("{why}")) },
+            RecordFailure::Columns(why) => EngineCheckError::BodyColumns { body, why: blaze_own::Box::new_in(why, heap.shared()) },
+            RecordFailure::Encoding(why) => EngineCheckError::BodyEncoding { body, what: leak(heap.alloc(), format_args!("{why}")) },
             RecordFailure::Facts(why) => EngineCheckError::BodyFacts { body, why: crate::engine_body_facts::MakeError::Bytes(why) },
         })
     }
@@ -5029,7 +5029,7 @@ pub(crate) struct BodiesStage<'f> {
     pub(crate) kept: Kept,
     /// Every crate's impl tables, put by the Heads stage (engine_heads.rs) and read only from
     /// the Bodies phase on: each run lends it (`TableSet::lent`).
-    pub(crate) shelf: ImplShelf,
+    pub(crate) shelf: blaze_own::Box<ImplShelf, Global>,
     /// Every body entered, sorted by name after its phase.
     pub(crate) ran: Vec<Ran<'f>, Global>,
     /// All runs append in order. The frame reserves space for a phase's findings in one go.
@@ -5096,7 +5096,7 @@ pub(crate) struct BodiesStage<'f> {
     setup: StretchSetup,
     /// Summed internal body-check `cost::Part` breakdown (`setup`, `lower`, `heads`, `rounds`,
     /// `impls`, `borrows`, `reads`) reported in `.blaze/profile.txt`.
-    cost: blaze_ladder::front2::tables::cost::Spent,
+    cost: blaze_own::Box<blaze_ladder::front2::tables::cost::Spent, Global>,
     /// Each slice's task as the profile names it ([`Part`], [`BodiesStage::task_label`]): its
     /// time's name (its first body's), its entry's label, and its bodies' place in the entry.
     /// `None`: no entry was sliced.
@@ -7073,7 +7073,7 @@ impl<'f> BodiesStage<'f> {
             early_jit: None,
             ready: None,
             kept: Kept::default(),
-            shelf: ImplShelf::new(ImplShelfOpts {}),
+            shelf: blaze_own::Box::new_in(ImplShelf::new(ImplShelfOpts {}), Global),
             ran: Vec::new_in(Global),
             findings: None,
             data_files: None,
@@ -7103,7 +7103,7 @@ impl<'f> BodiesStage<'f> {
             reader_blooms: None,
             d189_held_bodies: 0,
             setup: StretchSetup::default(),
-            cost: blaze_ladder::front2::tables::cost::Spent::default(),
+            cost: blaze_own::Box::new_in(blaze_ladder::front2::tables::cost::Spent::default(), Global),
             slices: None,
             cost_fit: CostFit::default(),
             grains_last: None,
@@ -8179,7 +8179,7 @@ impl<'f> BodiesStage<'f> {
                 own_tables: owner.crates.own().map(|c| blaze_ladder::front2::buckets::impl_tables_name(c.records.key)),
                 view: &view,
             });
-            buffers.push(join_slices(whole, &mut group, widening, heap.alloc(), alloc, at_phase)?);
+            buffers.push(join_slices(whole, &mut group, widening, heap, alloc, at_phase)?);
         }
         buffers.extend(slices_done);
         let mut entry_runs: SVec<'p, &[One<'f>]> = SVec::with_capacity_in(buffers.len(), at_phase);
@@ -8251,7 +8251,7 @@ impl<'f> BodiesStage<'f> {
         let findings = self.findings.get_or_insert_with(|| Vec::new_in(frame));
         let mut total = findings.len();
         for (_, ran, run) in &buffers {
-            run.check_records(heap.alloc())?;
+            run.check_records(heap)?;
             // The exclusive end of every row's range must fit in u32. Name the first
             // unrepresentable finding's body before reserving or merging any of the runs.
             let remaining = bstd::int::idx(u32::MAX).checked_sub(total).ok_or(CliError::Text { what: "body findings exceed u32" })?;
@@ -10869,11 +10869,12 @@ fn join_slices<'a, 'b, 'f>(
     entry: &One<'f>,
     slices: &mut SVec<'b, (Buffer<'a>, SVec<'b, Ran<'f>>, RunOut<'b>)>,
     widening: Option<SliceWidening<'_>>,
-    g: blaze_own::Alloc<'static>,
+    heap: &'static blaze_own::Heap,
     alloc: SharedAlloc<'a>,
     at_phase: SharedAlloc<'b>,
 ) -> Result<(Buffer<'a>, SVec<'b, Ran<'f>>, RunOut<'b>), EngineCheckError> {
     let name = entry.task.planned.name;
+    let g = heap.alloc();
     let mut join_frame = Frame::new(bstd::mem::Tag::Infer)
         .map_err(|_| EngineCheckError::Sliced { body: name, what: "the slice-join scratch frame could not be reserved" })?;
     let result = (|| -> Result<(Buffer<'a>, SVec<'b, Ran<'f>>, RunOut<'b>), EngineCheckError> {
@@ -10888,7 +10889,7 @@ fn join_slices<'a, 'b, 'f>(
         let mut stopped_at = None;
         let mut owed = false;
         for (at, (out, ran, run_out)) in slices.iter().enumerate() {
-            run_out.check_records(g)?;
+            run_out.check_records(heap)?;
             if stopped_at.is_none() {
                 if ran.len() != 1 || out.done.len() != 1 {
                     return Err(EngineCheckError::Sliced { body: name, what: "a slice's run did not file exactly one row" });

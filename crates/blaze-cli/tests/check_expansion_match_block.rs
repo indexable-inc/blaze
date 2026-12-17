@@ -31,7 +31,7 @@
 
 #![cfg(target_os = "macos")]
 
-mod support;
+pub mod support;
 
 use std::path::Path;
 use std::process::{Command, Stdio};

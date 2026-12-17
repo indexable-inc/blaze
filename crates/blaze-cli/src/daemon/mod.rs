@@ -160,7 +160,12 @@ fn verify_peer(stream: &UnixStream) -> io::Result<()> {
 }
 
 fn invalid(error: ProtocolError) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, error)
+    let kind = if matches!(error, ProtocolError::Allocation(_)) {
+        io::ErrorKind::OutOfMemory
+    } else {
+        io::ErrorKind::InvalidData
+    };
+    io::Error::new(kind, error)
 }
 
 // Bounded control traffic only. Committed requests use Output for every
