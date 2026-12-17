@@ -185,17 +185,17 @@ pub(crate) fn side_by_side_chunks<const N: usize>(
     }
 }
 
-/// Every slice emitted by chunks_exact has precisely the array's width.
+/// A whole chunk contains an integral number of compression blocks.
 #[inline(always)]
-fn blocks(chunk: &[u8; CHUNK_LEN]) -> impl Iterator<Item = &[u8; BLOCK_LEN]> {
-    chunk.chunks_exact(BLOCK_LEN).flat_map(|bytes| <&[u8; BLOCK_LEN]>::try_from(bytes))
+fn blocks(chunk: &[u8; CHUNK_LEN]) -> &[[u8; BLOCK_LEN]] {
+    chunk.as_chunks::<BLOCK_LEN>().0
 }
 
 /// One whole chunk's chaining value, its sixteen blocks compressed where they lie by
 /// the engine's [`crate::Single`].
 pub(crate) fn chunk_cv(e: Engine, key: &[u32; 8], flags: u32, chunk: &[u8; CHUNK_LEN], counter: u64) -> [u32; 8] {
     let mut cv = *key;
-    for (at, block) in blocks(chunk).enumerate() {
+    for (at, block) in blocks(chunk).iter().enumerate() {
         let mut block_flags = flags;
         if at == 0 {
             block_flags |= CHUNK_START;
@@ -308,7 +308,7 @@ pub(crate) fn chunks_of<const L: usize>(key: &[u32; 8], flags: u32, whole: &[&[u
     // between compressions. Inactive lanes point to a single static zero block.
     const BLOCKS: usize = CHUNK_LEN / BLOCK_LEN;
     let mut by_block = [[&[0u8; BLOCK_LEN]; L]; BLOCKS];
-    for (lane, chunk) in whole.iter().enumerate() {
+    for (lane, &chunk) in whole.iter().enumerate() {
         for (inputs, bytes) in by_block.iter_mut().zip(blocks(chunk)) {
             if let Some(slot) = inputs.get_mut(lane) {
                 *slot = bytes;
@@ -339,12 +339,11 @@ pub(crate) fn chunks_of<const L: usize>(key: &[u32; 8], flags: u32, whole: &[&[u
 
 /// The chaining values of two whole chunks numbered from `counter`, by [`pair::compress`]: the
 /// two chunks' blocks compressed step for step in general registers ([`Pair::Interleaved`]).
-fn chunks_pair(key: &[u32; 8], flags: u32, [left, right]: [&[u8; CHUNK_LEN]; 2], counter: u64, out: &mut [[u32; 8]]) {
+fn chunks_pair(key: &[u32; 8], flags: u32, pair: [&[u8; CHUNK_LEN]; 2], counter: u64, out: &mut [[u32; 8]]) {
+    let [left, right] = pair;
     let full = const { Cast::<usize, u32>::narrow_or_stop(BLOCK_LEN) };
-    let (left, _) = left.as_chunks::<BLOCK_LEN>();
-    let (right, _) = right.as_chunks::<BLOCK_LEN>();
     let mut cv = [*key, *key];
-    for (at, (l, r)) in blocks(left).zip(blocks(right)).enumerate() {
+    for (at, (l, r)) in blocks(left).iter().zip(blocks(right)).enumerate() {
         let mut block_flags = flags;
         if at == 0 {
             block_flags |= CHUNK_START;
