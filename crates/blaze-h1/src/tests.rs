@@ -238,7 +238,7 @@ fn caps(tape: &Tape) -> Result<(), Broken<CapBroken>> {
     let mut size_line = format!("{:x}", data.len()).into_bytes();
     if ext > 0 {
         size_line.push(b';');
-        size_line.extend(core::iter::repeat_n(b'a', ext));
+        size_line.resize(size_line.len() + ext, b'a');
     }
     size_line.extend_from_slice(b"\r\n");
     let mut bytes = head.clone();

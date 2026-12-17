@@ -42,6 +42,15 @@
         "crates/blaze-h1/src/response.rs",
         "crates/blaze-h1/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H276",
+      "severity": "P1",
+      "summary": "Replace the Stage-0 repeat_n call in the chunk extension fixture.",
+      "mechanism": "Resize the size line by the drawn extension length (at most six bytes), filling the suffix with ASCII a.",
+      "files": [
+        "crates/blaze-h1/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -54,6 +63,7 @@
     "Strict CRLF, chunked, and TE+CL request/response smuggling checks and terminal parser failure states close framing desync bugs by construction (#3913).",
     "Redirect scheme restrictions and HTTPS downgrade refusal enforce transport security invariants (#3913).",
     "Production HTTP/1.1 request, response, and redirect paths hold zero panics, zero direct indexing, zero narrowing casts, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
-    "H229 allows tabs in field values while preserving strict status separators and header names."
+    "H229 allows tabs in field values while preserving strict status separators and header names.",
+    "H276 static audit. HTTP/3 uses the exported valid_authority predicate at all three call sites. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran."
   ]
 }

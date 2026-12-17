@@ -105,6 +105,20 @@
         "crates/blaze-http/src/h3/endpoint/requests.rs",
         "crates/blaze-http/src/proxy.rs"
       ]
+    },
+    {
+      "lane": "H276",
+      "severity": "P1",
+      "summary": "Replace seven Stage-0 calls in the HTTP drivers and HTTP/3 framing.",
+      "mechanism": "Use map_or for five optional limits and event checks. Share UTF-8 prefix truncation at the 256-byte connection and 1024-byte WebTransport limits.",
+      "files": [
+        "crates/blaze-http/src/driver/tests.rs",
+        "crates/blaze-http/src/h3/driver.rs",
+        "crates/blaze-http/src/h3/endpoint.rs",
+        "crates/blaze-http/src/h3/endpoint/requests.rs",
+        "crates/blaze-http/src/h3/frame.rs",
+        "crates/blaze-http/src/h3/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -118,6 +132,7 @@
     "Persisted HTTP/3 resumption tickets bind server name and trust policy hash (H3T1), preventing cross-policy certificate-check bypass on resumption (#3957).",
     "HTTP/3, HTTP/2, and HTTP/1.1 reject duplicate singleton headers (Content-Length, Content-Range, ETag, Host, Location, Range), forbidden trailer fields, trailer ETag replacement, and nonempty 205 bodies before delivery (#3982).",
     "All 21 production modules hold zero explicit panics, zero unchecked indexing/slicing, bounded driver/request/inbox/response queues, zero Stage-0 traps, and zero finite-enum wildcards (#4022, #4057).",
-    "H229 rejects oversized HTTP/3 DATA before its first fragment reaches the caller."
+    "H229 rejects oversized HTTP/3 DATA before its first fragment reaches the caller.",
+    "H276 static audit. Reviewed H1, TLS, QUIC, core driver, allocator, simulation and codec calls, including the optional h3 path. No signature mismatches or remaining listed Stage-0 calls found. No builds or tests ran."
   ]
 }

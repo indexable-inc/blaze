@@ -234,7 +234,7 @@ impl LoopbackPair {
                 buf.truncate(tx.size);
                 moved = true;
                 pkt_counter += 1;
-                if drop_every_n > 0 && pkt_counter.is_multiple_of(drop_every_n) {
+                if drop_every_n > 0 && pkt_counter % drop_every_n == 0 {
                     continue;
                 }
                 if let Some(ev) = self.route_to_server(&buf) {
@@ -277,7 +277,7 @@ impl LoopbackPair {
                     buf.truncate(tx.size);
                     moved = true;
                     pkt_counter += 1;
-                    if drop_every_n > 0 && pkt_counter.is_multiple_of(drop_every_n) {
+                    if drop_every_n > 0 && pkt_counter % drop_every_n == 0 {
                         continue;
                     }
                     if let Some(DatagramEvent::ConnectionEvent(_h, ev)) =

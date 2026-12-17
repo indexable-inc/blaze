@@ -325,9 +325,18 @@ pub(crate) fn next_capsule(bytes: &[u8]) -> Result<Option<(u64, &[u8], usize)>, 
     Ok(read_payload(bytes, ty, a)?.map(|frame| (frame.ty, frame.payload, frame.len)))
 }
 
+/// The longest prefix within the byte limit, backing up at most three bytes.
+pub(super) fn reason_prefix(reason: &str, limit: usize) -> &str {
+    let mut end = reason.len().min(limit);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    reason.get(..end).unwrap_or_default()
+}
+
 /// The UTF-8 prefix that fits a CLOSE_WEBTRANSPORT_SESSION reason.
 pub(crate) fn close_reason(reason: &str) -> &str {
-    reason.get(..reason.floor_char_boundary(1024)).unwrap_or_default()
+    reason_prefix(reason, 1024)
 }
 
 /// Appends the DATA frame of a CLOSE_WEBTRANSPORT_SESSION capsule with `code` and `reason` (at

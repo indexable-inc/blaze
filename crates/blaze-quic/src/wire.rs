@@ -218,9 +218,9 @@ pub fn unprotect_and_open(
         return Err(DecryptFailed);
     }
     let sample_start = pn_offset.checked_add(4).ok_or(DecryptFailed)?;
-    let sample = packet.get(sample_start..).and_then(|tail| tail.first_chunk::<16>())
-        .ok_or(DecryptFailed)?;
-    let mask = keys.header_protection_mask(*sample);
+    let sample = packet.get(sample_start..).and_then(|tail| tail.get(..16))
+        .ok_or(DecryptFailed)?.try_into().map_err(|_| DecryptFailed)?;
+    let mask = keys.header_protection_mask(sample);
     let (&first_mask, pn_mask) = mask.split_first().ok_or(DecryptFailed)?;
     let first = packet.first_mut().ok_or(DecryptFailed)?;
     *first ^= first_mask & if is_long { 0x0f } else { 0x1f };
@@ -409,8 +409,10 @@ fn seal_packet<A: core::alloc::Allocator>(
     };
     out.extend_from_slice(&tag);
 
-    let sample = out.as_slice().get(payload_start..)?.first_chunk::<16>()?;
-    let mask = keys.header_protection_mask(*sample);
+    let Ok(sample) = out.as_slice().get(payload_start..)?.get(..16)?.try_into() else {
+        return None;
+    };
+    let mask = keys.header_protection_mask(sample);
     let (&header, pn_mask) = mask.split_first()?;
     *out.as_mut_slice().get_mut(start)? ^= header & first_mask;
     let number = out.as_mut_slice().get_mut(pn_start..payload_start)?;
