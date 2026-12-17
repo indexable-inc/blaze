@@ -71,6 +71,23 @@
         "crates/blaze-launch/src/lib.rs",
         "crates/blaze-launch/src/wire/run.rs"
       ]
+    },
+    {
+      "lane": "H218",
+      "severity": "P1",
+      "summary": "Restore Stage-0 framing and alignment support and guard image, range and slot operations.",
+      "mechanism": "Use checked eight-byte padding and power-of-two offsets, slice patterns and typed CBOR reads. Bound CBOR nesting to eight. Check image placement, TLS and unwind conversions, rebase fields and archive rows. Refuse invalid page frees before mutation, guard range overflow, read undeclared slots as lazy and skip unrepresentable publications.",
+      "files": [
+        "crates/blaze-launch/src/area.rs",
+        "crates/blaze-launch/src/bundle_archive.rs",
+        "crates/blaze-launch/src/frame.rs",
+        "crates/blaze-launch/src/image.rs",
+        "crates/blaze-launch/src/lib.rs",
+        "crates/blaze-launch/src/observe.rs",
+        "crates/blaze-launch/src/wire.rs",
+        "crates/blaze-launch/src/wire/cbor.rs",
+        "crates/blaze-launch/src/wire/run.rs"
+      ]
     }
   ],
   "open": [],
@@ -83,6 +100,7 @@
     "Launch handshake, image/placement/TLS/unwind bounds, and strict CBOR/wire framing were hardened in H11 (#3867) and H39 (#3920).",
     "Additive TestCompletion and PanicPayload framing distinguishes normal test return from premature exit(0) and carries bounded UTF-8 panic payloads without scraping stderr (#3966).",
     "Cross-crate seam audit confirmed framing/version alignment with blaze-launcher and blaze-launch-rt with zero remaining P0/P1 issues (#3966).",
-    "Miri-grade unsafe audit upgraded crate root to #![forbid(unsafe_code)] and verified all 4 macro FFI sites in wire/run.rs with explicit // SAFETY: invariants (#3987)."
+    "Miri-grade unsafe audit upgraded crate root to #![forbid(unsafe_code)] and verified all 4 macro FFI sites in wire/run.rs with explicit // SAFETY: invariants (#3987).",
+    "H218 statically checked wire and image bounds, slot publication order and page accounting. Added an undeclared-slot regression test. No build or test execution."
   ]
 }

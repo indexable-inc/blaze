@@ -201,8 +201,8 @@ impl<'a> Glossary<'a> {
         self.next_stamp = next;
         self.outline_bytes += bytes;
         while self.entries.len() > MAX_ENTRIES || self.outline_bytes > budget {
-            let (_, oldest) = self.order.pop_first().expect("over-budget glossary is nonempty");
-            let (_, removed) = self.entries.remove(&oldest).expect("indexed glossary entry");
+            let (_, oldest) = self.order.pop_first().ok_or(GlossaryError::OutOfMemory)?;
+            let (_, removed) = self.entries.remove(&oldest).ok_or(GlossaryError::OutOfMemory)?;
             self.outline_bytes -= removed.outline_bytes();
         }
         Ok(())

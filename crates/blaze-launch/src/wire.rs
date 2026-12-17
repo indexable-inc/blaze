@@ -775,15 +775,16 @@ impl<'a> Tell<'a> {
 /// frame took, or `None` while the frame is not all here. A length past [`LONGEST_FRAME`] is
 /// refused before a byte of the item is waited for.
 pub fn split(bytes: &[u8]) -> Result<Option<(&[u8], usize)>, WireError> {
-    let Some((len, rest)) = bytes.split_first_chunk::<4>() else {
+    let [a, b, c, d, ..] = bytes else {
         return Ok(None);
     };
-    let len = u32::from_be_bytes(*len);
+    let len = u32::from_be_bytes([*a, *b, *c, *d]);
     if len > LONGEST_FRAME {
         return Err(WireError::Long { len: u64::from(len) });
     }
     let len = usize::try_from(len).map_err(|_| WireError::Long { len: u64::from(len) })?;
-    Ok(rest.split_at_checked(len).map(|(item, tail)| (item, bytes.len() - tail.len())))
+    let end = len.checked_add(4).ok_or(WireError::Long { len: len as u64 })?;
+    Ok(bytes.get(4..end).map(|item| (item, end)))
 }
 
 /// One frame onto the end of `out`: the length, then `{id, body, schema}` with `body` writing
@@ -808,12 +809,11 @@ fn frame<O: Bytes>(
 
 /// Patch only the newly appended frame. Roll it back on a missing prefix or oversized item.
 fn finish_frame<O: Bytes>(out: &mut O, start: usize, limit: u32) -> Result<(), WireError> {
-    let Some((prefix, item)) = out.as_mut_slice().get_mut(start..)
-        .and_then(|frame| frame.split_first_chunk_mut::<4>())
-    else {
+    let Some(frame) = out.as_mut_slice().get_mut(start..).filter(|frame| frame.len() >= 4) else {
         out.truncate(start);
         return Err(WireError::Short { at: start });
     };
+    let (prefix, item) = frame.split_at_mut(4);
     let len = match u32::try_from(item.len()) {
         Ok(len) if len <= limit => len,
         Ok(_) | Err(_) => {
@@ -822,7 +822,7 @@ fn finish_frame<O: Bytes>(out: &mut O, start: usize, limit: u32) -> Result<(), W
             return Err(WireError::Long { len });
         }
     };
-    *prefix = len.to_be_bytes();
+    prefix.copy_from_slice(&len.to_be_bytes());
     Ok(())
 }
 

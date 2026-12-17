@@ -24,8 +24,9 @@ pub(super) fn answer<'a>(
         // attested here. Neither TARGET nor the unit's cfg can be recovered.
         let (host, rows) = (with alloc = alloc { fact_shim::decode_probes(&bytes) })
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        for pair in rows.as_slice().windows(2) {
-            if pair[0].key > pair[1].key || (pair[0].key == pair[1].key && pair[0].accepted != pair[1].accepted) {
+        let entries = rows.as_slice();
+        for (left, right) in entries.iter().zip(entries.iter().skip(1)) {
+            if left.key > right.key || (left.key == right.key && left.accepted != right.accepted) {
                 return Err(format!("{}: unsorted or conflicting probe answers", path.display()));
             }
         }
@@ -76,9 +77,9 @@ fn pinned(target: &str) -> Result<BTreeSet<String>, String> {
     }
     let header = format!("\n  \"{target}\": {{\n");
     let mut rows = [RUSTC_ANSWERS, OWN_TARGET_ANSWERS].into_iter()
-        .flat_map(|table| table.match_indices(header.as_str()).map(move |(pos, _)| &table[pos..]));
-    let row = rows.next().ok_or_else(|| format!("no pinned cfg for {target}"))?;
+        .flat_map(|table| table.match_indices(header.as_str()).map(move |(pos, _)| table.get(pos..)));
     let invalid = || format!("malformed pinned cfg for {target}");
+    let row = rows.next().ok_or_else(|| format!("no pinned cfg for {target}"))?.ok_or_else(invalid)?;
     if rows.next().is_some() {
         return Err(invalid());
     }
@@ -141,7 +142,7 @@ fn project<'e>(
             return Err("empty or repeated TARGET".to_owned());
         }
         if let Some(raw) = key.strip_prefix("CARGO_CFG_") {
-            if raw.is_empty() || raw == "_" || raw.as_bytes()[0].is_ascii_digit()
+            if raw.is_empty() || raw == "_" || raw.as_bytes().first().is_some_and(u8::is_ascii_digit)
                 || !raw.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
             {
                 return Err(format!("invalid cfg name {key:?}"));

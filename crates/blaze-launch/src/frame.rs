@@ -72,7 +72,7 @@ fn sleb<O: Bytes>(out: &mut O, value: i64) {
 /// The encoded length excludes its own four bytes, but includes the DW_CFA_nop padding.
 fn record_size(header: usize, instructions: usize) -> Result<(usize, u32), FrameError> {
     let size = header.checked_add(instructions)
-        .and_then(|n| n.checked_next_multiple_of(8))
+        .and_then(crate::bundle_archive::padded_len)
         .ok_or(FrameError::EntryTooLong)?;
     let payload = size.checked_sub(4).ok_or(FrameError::EntryTooLong)?;
     let length = u32::try_from(payload).map_err(|_| FrameError::EntryTooLong)?;

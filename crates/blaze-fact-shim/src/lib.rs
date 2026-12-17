@@ -126,7 +126,8 @@ pub fn open_fifo_rw_nonblock(path: &str) -> io::Result<std::fs::File> {
 
 #[cfg(unix)]
 fn open_fifo(path: &Path, options: &mut std::fs::OpenOptions) -> io::Result<std::fs::File> {
-    let file = options.custom_flags(OpenFlags::NONBLOCK.bits() as core::ffi::c_int).open(path)?;
+    let flags = OpenFlags::NONBLOCK | OpenFlags::CLOSE_ON_EXEC;
+    let file = options.custom_flags(flags.bits() as core::ffi::c_int).open(path)?;
     if !file.metadata()?.file_type().is_fifo() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
@@ -170,7 +171,7 @@ fn open_regular(path: &Path) -> io::Result<std::fs::File> {
 fn open_regular_with(path: &Path, options: &mut std::fs::OpenOptions) -> io::Result<std::fs::File> {
     // A blocking open on a FIFO would never reach the regular-file check.
     #[cfg(unix)]
-    options.custom_flags(OpenFlags::NONBLOCK.bits() as core::ffi::c_int);
+    options.custom_flags((OpenFlags::NONBLOCK | OpenFlags::CLOSE_ON_EXEC).bits() as core::ffi::c_int);
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -179,9 +180,12 @@ fn open_regular_with(path: &Path, options: &mut std::fs::OpenOptions) -> io::Res
 }
 
 fn read_regular(path: &Path) -> io::Result<std::vec::Vec<u8>> {
-    let mut file = open_regular(path)?;
+    // Pins, probe tables and RPC readiness files can grow during a read.
+    // Bound actual bytes and avoid reserving from the file's reported length.
+    const MAX_FACT_FILE_BYTES: usize = 64 * 1024 * 1024;
+    let file = open_regular(path)?;
     let mut bytes = std::vec::Vec::new();
-    io::Read::read_to_end(&mut file, &mut bytes)?;
+    read_bounded(file, MAX_FACT_FILE_BYTES, |chunk| bytes.extend_from_slice(chunk))?;
     Ok(bytes)
 }
 
@@ -195,7 +199,7 @@ fn read_bounded(mut reader: impl io::Read, mut remaining: usize, mut append: imp
             Err(e) => return Err(e),
         };
         remaining = remaining.checked_sub(n).ok_or(io::ErrorKind::InvalidData)?;
-        append(&buf[..n]);
+        append(buf.get(..n).ok_or(io::ErrorKind::InvalidData)?);
     }
 }
 
@@ -353,7 +357,9 @@ pub fn rpc_ask_rustc_probe<'a>(
     for seq in 0u32..64 {
         let candidate = format!("{pid}-{seq}");
         let path = rpc_dir.join(format!("q-{candidate}.req"));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut options = std::fs::OpenOptions::new();
+        options.custom_flags(OpenFlags::CLOSE_ON_EXEC.bits() as core::ffi::c_int);
+        match options.write(true).create_new(true).open(&path) {
             Ok(mut f) => {
                 if let Err(e) = f.write_all(req_bytes.as_slice()) {
                     cleanup_on_failure(&path);

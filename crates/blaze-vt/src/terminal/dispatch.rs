@@ -111,7 +111,7 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
 
     fn osc_end(&mut self, end: Terminator) {
         if self.osc.overflow {
-            self.stats.strings_truncated += 1;
+            self.stats.strings_truncated = self.stats.strings_truncated.saturating_add(1);
             return;
         }
         let buf = core::mem::replace(&mut self.osc.bytes, blaze_own::Vec::new_in(self.alloc));
@@ -123,7 +123,7 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
     fn dcs_hook(&mut self, dcs: &Dcs<'_>) {
         if let Some(DcsCommand::Tmux(n)) = self.dcs.hook(dcs) {
             if !self.effects.tmux(n, &self.opts.caps) {
-                self.stats.effects_dropped += 1;
+                self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
             }
         }
     }
@@ -132,11 +132,11 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
         let before = self.dcs.stats();
         if let Some(DcsCommand::Tmux(n)) = self.dcs.put(b) {
             if !self.effects.tmux(n, &self.opts.caps) {
-                self.stats.effects_dropped += 1;
+                self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
             }
         }
         if self.dcs.stats() != before {
-            self.stats.strings_truncated += 1;
+            self.stats.strings_truncated = self.stats.strings_truncated.saturating_add(1);
         }
     }
 
@@ -145,7 +145,7 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
             None => {}
             Some(DcsCommand::Tmux(n)) => {
                 if !self.effects.tmux(n, &self.opts.caps) {
-                    self.stats.effects_dropped += 1;
+                    self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
                 }
             }
             Some(DcsCommand::XtGetTcap(req)) => {
@@ -158,7 +158,7 @@ impl<P: Planted<VtPlant>> Sink for Terminal<'_, P> {
                             || self.replies.len() > self.opts.caps.replies
                         {
                             self.replies.truncate(start);
-                            self.stats.replies_dropped += 1;
+                            self.stats.replies_dropped = self.stats.replies_dropped.saturating_add(1);
                             break;
                         }
                     }
@@ -596,7 +596,7 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
     /// CSI 22 t: the title onto the stack, the oldest dropped past the cap.
     fn title_push(&mut self) {
         if self.opts.caps.title_stack == 0 {
-            self.stats.titles_evicted += 1;
+            self.stats.titles_evicted = self.stats.titles_evicted.saturating_add(1);
             return;
         }
         let mut t = blaze_own::Vec::new_in(self.alloc);
@@ -604,13 +604,13 @@ impl<P: Planted<VtPlant>> Terminal<'_, P> {
         if t.try_reserve(self.title.len()).is_err()
             || (!full && self.title_stack.try_reserve(1).is_err())
         {
-            self.stats.titles_evicted += 1;
+            self.stats.titles_evicted = self.stats.titles_evicted.saturating_add(1);
             return;
         }
         t.extend_from_slice(&self.title);
         if full {
             self.title_stack.remove_shift(0);
-            self.stats.titles_evicted += 1;
+            self.stats.titles_evicted = self.stats.titles_evicted.saturating_add(1);
         }
         self.title_stack.push(t);
     }

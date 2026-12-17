@@ -17,6 +17,16 @@
         "crates/blaze-replay/src/tab.rs",
         "crates/blaze-replay/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H218",
+      "severity": "P2",
+      "summary": "Remove the digest probe panic path and stop formatting quoted input when the output buffer truncates.",
+      "mechanism": "Both public bisection APIs share a fallible probe loop. Slice probes check index conversion and lookup, and quoted text stops scanning at the first failed write.",
+      "files": [
+        "crates/blaze-replay/src/engine.rs",
+        "crates/blaze-replay/src/tab.rs"
+      ]
     }
   ],
   "open": [],
@@ -27,6 +37,7 @@
   },
   "conclusions": [
     "Checkpoint/trailer verification, partial-write/overflow bounds, reverse/event-0 divergence probes, and closed-recorder isolation were hardened in H39 (#3920).",
-    "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt confirmed zero framing, version, or serialization mismatches (#3966)."
+    "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt confirmed zero framing, version, or serialization mismatches (#3966).",
+    "H218 static review covered all production modules. BZRL01 rejects zero and oversized bodies, checks frame and trailer availability, and borrows payloads without preallocation. The checkpoint ring uses exclusive mutation. No atomics, process or descriptor operations, or incompatible Stage-0 constructs were found."
   ]
 }

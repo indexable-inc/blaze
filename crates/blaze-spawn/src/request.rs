@@ -36,7 +36,7 @@ impl Personality {
         match tag {
             1 => Some(Personality::Xnu),
             2 => Some(Personality::Linux),
-            _ => None,
+            0 | 3..=u8::MAX => None,
         }
     }
 }
@@ -48,6 +48,16 @@ pub struct Machine {
     pub cpus: u16,
     pub page: u32,
     pub memory: u64,
+}
+
+impl Machine {
+    /// Minimum geometry for an executable guest. Each backend can impose stricter limits.
+    pub(crate) const fn is_valid(self) -> bool {
+        // From<u32> is not const on the bootstrap compiler.
+        let [a, b, c, d] = self.page.to_le_bytes();
+        let page = u64::from_le_bytes([a, b, c, d, 0, 0, 0, 0]);
+        self.cpus != 0 && page.is_power_of_two() && self.memory >= page
+    }
 }
 
 /// The one declared machine today.
@@ -100,6 +110,15 @@ pub fn fixed_env() -> [(&'static str, &'static str); 4] {
     [("LANG", "C"), ("LC_ALL", "C"), ("SOURCE_DATE_EPOCH", "0"), ("TZ", "UTC0")]
 }
 
+/// A guest environment entry must survive encoding as a NUL-terminated name=value string.
+pub(crate) fn valid_env_entry(name: &str, value: &str) -> bool {
+    !name.is_empty() && !name.contains('=') && !name.contains('\0') && !value.contains('\0')
+}
+
+pub(crate) fn valid_tool_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('\0')
+}
+
 /// A spawned command as a record. Field order is the encoding's order and the key's.
 #[blaze::linear]
 #[derive(PartialEq, Eq)]
@@ -143,7 +162,7 @@ pub enum RequestError {
     ToolTwice { name: String },
     /// Two present files have one path.
     PresentTwice { path: String },
-    /// A guest path is not absolute, or holds a `..` component or a NUL.
+    /// The invalid guest path, or a validation reason for machine geometry and execution strings.
     Path { what: &'static str, path: String },
 }
 
@@ -164,6 +183,11 @@ impl fmt::Display for RequestError {
             RequestError::ToolTwice { name } => write!(f, "`{name}`: a spawn request pins two tools by this name", name = name.as_str()),
             RequestError::PresentTwice { path } => {
                 write!(f, "`{path}`: a spawn request's present files name it twice", path = path.as_str())
+            }
+            RequestError::Path { what, path }
+                if matches!(*what, "machine" | "program name" | "tool name" | "args" | "env") =>
+            {
+                write!(f, "invalid spawn request {what}: {}", path.as_str())
             }
             RequestError::Path { what, path } => write!(
                 f,
@@ -196,13 +220,13 @@ impl DropWith<Alloc<'_>> for RequestError {
 /// Sorts by key and copies only the key needed for a duplicate diagnostic.
 fn sort_once<T>(items: &mut [T], key: fn(&T) -> &str) -> Option<String> using alloc: Alloc<'_> {
     items.sort_unstable_by(|a, b| key(a).cmp(key(b)));
-    let pair = items.windows(2).find(|pair| key(&pair[0]) == key(&pair[1]))?;
-    Some(String::from_str(key(&pair[1])))
+    let (_, duplicate) = items.iter().zip(items.iter().skip(1)).find(|&(a, b)| key(a) == key(b))?;
+    Some(String::from_str(key(duplicate)))
 }
 
 /// Whether `items` is strictly increasing by `key` (so sorted, and each key once).
 fn strictly_sorted<T>(items: &[T], key: fn(&T) -> &str) -> bool {
-    items.windows(2).all(|pair| key(&pair[0]) < key(&pair[1]))
+    items.iter().zip(items.iter().skip(1)).all(|(a, b)| key(a) < key(b))
 }
 
 impl SpawnRequest {
@@ -228,14 +252,44 @@ impl SpawnRequest {
             Self { step, personality, machine, userland, program, tools, args, env, cwd, stdin, reads, writes, present },
             |request| request.drop_with(alloc),
         );
+        if !request.machine.is_valid() {
+            return Err(RequestError::Path {
+                what: "machine",
+                path: String::from_str("requires at least one CPU, a power-of-two page size and at least one page of memory"),
+            });
+        }
+        if !valid_tool_name(request.program.name.as_str()) {
+            return Err(RequestError::Path {
+                what: "program name",
+                path: String::from_str("must be nonempty and contain no NUL"),
+            });
+        }
+        if request.tools.iter().any(|tool| !valid_tool_name(tool.name.as_str())) {
+            return Err(RequestError::Path {
+                what: "tool name",
+                path: String::from_str("must be nonempty and contain no NUL"),
+            });
+        }
+        if request.args.iter().any(|arg| arg.as_str().contains('\0')) {
+            return Err(RequestError::Path {
+                what: "args",
+                path: String::from_str("arguments must contain no NUL"),
+            });
+        }
         let env = &mut request.env;
+        if env.iter().any(|(name, value)| !valid_env_entry(name.as_str(), value.as_str())) {
+            return Err(RequestError::Path {
+                what: "env",
+                path: String::from_str("names must be nonempty without `=`, and neither names nor values may contain NUL"),
+            });
+        }
         if let Some(name) = sort_once(env.as_mut_slice(), |(name, _)| name.as_str()) {
             return Err(RequestError::EnvTwice { name });
         }
         for (name, value) in fixed_env() {
             match env.binary_search_by(|(have, _)| have.as_str().cmp(name)) {
                 Ok(at) => {
-                    if env[at].1.as_str() != value {
+                    if env.get(at).map(|(_, v)| v.as_str()) != Some(value) {
                         return Err(RequestError::FixedEnv { name });
                     }
                 }
@@ -261,7 +315,7 @@ impl SpawnRequest {
     }
 
     /// Return the field and offending path together, without scanning it twice.
-    fn ill_formed_path(&self) -> Option<(&'static str, &str)> {
+    pub(crate) fn ill_formed_path(&self) -> Option<(&'static str, &str)> {
         if !guest_path_ok(&self.cwd) {
             return Some(("cwd", self.cwd.as_str()));
         }
@@ -289,45 +343,46 @@ impl SpawnRequest {
     }
 
     fn write_record(&self, out: &mut impl RecordBytes) {
-        let mut put = Put { out };
-        put.u64(LAYOUT);
-        put.id(&self.step);
-        put.u8(self.personality.tag());
-        put.u16(self.machine.cpus);
-        put.u32(self.machine.page);
-        put.u64(self.machine.memory);
-        put.id(&self.userland);
-        put_tool(&mut put, &self.program);
-        put.count(self.tools.len(), "tools");
-        for tool in self.tools.iter() {
-            put_tool(&mut put, tool);
-        }
-        put.count(self.args.len(), "args");
-        for arg in self.args.iter() {
-            put.str(arg, "args");
-        }
-        put.count(self.env.len(), "env");
-        for (name, value) in self.env.iter() {
-            put.str(name, "env");
-            put.str(value, "env");
-        }
-        put.str(&self.cwd, "cwd");
-        put.bytes(&self.stdin, "stdin");
-        put.count(self.reads.len(), "reads");
-        for input in self.reads.iter() {
-            put.u8(input.tag());
-            put.str(input.path(), "reads");
-            put.id(input.digest());
-        }
-        put.count(self.writes.len(), "writes");
-        for path in self.writes.iter() {
-            put.str(path, "writes");
-        }
-        put.count(self.present.len(), "present");
-        for (path, digest) in self.present.iter() {
-            put.str(path, "present");
-            put.id(digest);
-        }
+        Put::record(out, |put| {
+            put.u64(LAYOUT);
+            put.id(&self.step);
+            put.u8(self.personality.tag());
+            put.u16(self.machine.cpus);
+            put.u32(self.machine.page);
+            put.u64(self.machine.memory);
+            put.id(&self.userland);
+            put_tool(put, &self.program);
+            put.count(self.tools.len(), "tools");
+            for tool in self.tools.iter() {
+                put_tool(put, tool);
+            }
+            put.count(self.args.len(), "args");
+            for arg in self.args.iter() {
+                put.str(arg, "args");
+            }
+            put.count(self.env.len(), "env");
+            for (name, value) in self.env.iter() {
+                put.str(name, "env");
+                put.str(value, "env");
+            }
+            put.str(&self.cwd, "cwd");
+            put.bytes(&self.stdin, "stdin");
+            put.count(self.reads.len(), "reads");
+            for input in self.reads.iter() {
+                put.u8(input.tag());
+                put.str(input.path(), "reads");
+                put.id(input.digest());
+            }
+            put.count(self.writes.len(), "writes");
+            for path in self.writes.iter() {
+                put.str(path, "writes");
+            }
+            put.count(self.present.len(), "present");
+            for (path, digest) in self.present.iter() {
+                put.str(path, "present");
+                put.id(digest);
+            }
+        });
     }
 
     /// The request's key: its encoding under the domain `"blaze v2 spawn request 1"`.
@@ -350,6 +405,9 @@ impl SpawnRequest {
             return Err(Malformed::NotCanonical { field: "personality" });
         };
         let machine = Machine { cpus: take.u16()?, page: take.u32()?, memory: take.u64()? };
+        if !machine.is_valid() {
+            return Err(Malformed::NotCanonical { field: "machine" });
+        }
         let userland = take.id()?;
         let program = take_tool(&mut take, "program")?;
         let mut request = LinearGuard::new(
@@ -361,10 +419,19 @@ impl SpawnRequest {
             |request| request.drop_with(alloc),
         );
         take.record_list(&mut request.tools, |take| with alloc = alloc { take_tool(take, "tools") })?;
-        take.record_list(&mut request.args, |take| with alloc = alloc { Ok(String::from_str(take.str("args")?)) })?;
+        take.record_list(&mut request.args, |take| with alloc = alloc {
+            let arg = take.str("args")?;
+            if arg.contains('\0') {
+                return Err(Malformed::NotCanonical { field: "args" });
+            }
+            Ok(String::from_str(arg))
+        })?;
         take.record_list(&mut request.env, |take| with alloc = alloc {
             let name = take.str("env")?;
             let value = take.str("env")?;
+            if !valid_env_entry(name, value) {
+                return Err(Malformed::NotCanonical { field: "env" });
+            }
             Ok((String::from_str(name), String::from_str(value)))
         })?;
         request.cwd.push_str(take.str("cwd")?);
@@ -404,7 +471,7 @@ impl SpawnRequest {
         }
         let fixed_held = fixed_env().iter().all(|&(name, value)| {
             request.env.binary_search_by(|(have, _)| have.as_str().cmp(name))
-                .is_ok_and(|at| request.env[at].1.as_str() == value)
+                .is_ok_and(|at| request.env.get(at).is_some_and(|(_, v)| v.as_str() == value))
         });
         if !fixed_held {
             return Err(Malformed::NotCanonical { field: "env" });
@@ -424,6 +491,9 @@ fn put_tool(put: &mut Put<'_, impl RecordBytes>, tool: &Tool) {
 
 fn take_tool(take: &mut Take<'_>, field: &'static str) -> Result<Tool, Malformed> using alloc: Alloc<'_> {
     let name = take.str(field)?;
+    if !valid_tool_name(name) {
+        return Err(Malformed::NotCanonical { field });
+    }
     let digest = take.array::<32>()?;
     let guest_path = take.str(field)?;
     Ok(Tool { name: String::from_str(name), digest, guest_path: String::from_str(guest_path) })

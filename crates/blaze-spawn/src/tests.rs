@@ -159,7 +159,7 @@ fn draw_request(tape: &Tape) -> SpawnRequest {
         SpawnRequest::new(
             id(tape.int::<u64>("step")),
             if tape.coin("linux") { Personality::Linux } else { Personality::Xnu },
-            Machine { cpus: tape.int_in(1u16..=64, "cpus"), page: 16384, memory: tape.int::<u64>("memory") },
+            Machine { cpus: tape.int_in(1u16..=64, "cpus"), page: 16384, memory: tape.int::<u64>("memory").max(16384) },
             id(tape.int::<u64>("userland")),
             tool("perl"),
             tools,
@@ -202,6 +202,53 @@ fn a_request_round_trips() {
         decoded.drop_with(g());
         request.drop_with(g());
     });
+}
+
+#[test]
+fn guest_machine_needs_a_cpu_and_at_least_one_power_of_two_page() {
+    let mut request = base(None);
+    request.machine.memory = u64::from(request.machine.page);
+    let decoded = with alloc = g() { SpawnRequest::decode(encoded_request(&request).as_slice()) }
+        .expect("a guest with one page has valid geometry");
+    assert_eq!(decoded.machine, request.machine);
+    decoded.drop_with(g());
+
+    for machine in [
+        Machine { cpus: 0, ..MACHINE_V1 },
+        Machine { page: 0, ..MACHINE_V1 },
+        Machine { page: 4095, ..MACHINE_V1 },
+        Machine { memory: 16383, ..MACHINE_V1 },
+    ] {
+        request.machine = machine;
+        let err = with alloc = g() { SpawnRequest::decode(encoded_request(&request).as_slice()) }
+            .expect_err("invalid geometry must be refused");
+        assert_eq!(err, Malformed::NotCanonical { field: "machine" });
+    }
+    request.drop_with(g());
+}
+
+#[test]
+fn exec_strings_preserve_guest_argument_and_environment_boundaries() {
+    for (name, value) in [("", "x"), ("A=B", "x"), ("A\0B", "x"), ("A", "x\0y")] {
+        let invalid = request_with(list([(s(name), s(value))]), list([]))
+            .expect_err("the constructor must reject ambiguous environment entries");
+        assert!(matches!(&invalid, RequestError::Path { what: "env", .. }));
+        invalid.drop_with(g());
+
+        let mut request = request_with(list([]), list([])).expect("fixed environment");
+        with alloc = g() { request.env.insert_shift(0, (s(name), s(value))) }
+        let err = with alloc = g() { SpawnRequest::decode(encoded_request(&request).as_slice()) }
+            .expect_err("ambiguous environment entry");
+        assert_eq!(err, Malformed::NotCanonical { field: "env" });
+        request.drop_with(g());
+    }
+
+    let mut request = base(None);
+    with alloc = g() { request.args.push(s("x\0y")) }
+    let err = with alloc = g() { SpawnRequest::decode(encoded_request(&request).as_slice()) }
+        .expect_err("an argument cannot contain an interior NUL");
+    assert_eq!(err, Malformed::NotCanonical { field: "args" });
+    request.drop_with(g());
 }
 
 /// The first field whose change leaves `key` unchanged, or `None` when every field moves it.
@@ -492,7 +539,7 @@ fn failed_cross_page_write_preserves_the_first_page() {
     let mut vm = GuestAddressSpace::new(g());
     let page = LINUX_PAGE_SIZE;
     let prot = PROT_READ | PROT_WRITE;
-    let flags = MAP_PRIVATE | MAP_FIXED;
+    let flags = MAP_PRIVATE | MAP_FIXED | crate::linux_abi::MAP_DENYWRITE | crate::linux_abi::MAP_EXECUTABLE;
     vm.map_region(page, page, prot, flags, "first").expect("map first page");
     let last = 2 * page - 1;
     vm.write_bytes(last, &[7], true).expect("seed last byte");

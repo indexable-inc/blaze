@@ -40,6 +40,7 @@ pub struct DcsOpts {
     /// (`tmux_control_mode`, on where oniguruma is: the app); off, the hook is ignored.
     pub tmux_control_mode: bool,
     /// The most bytes one request may hold: an XTGETTCAP payload, a tmux line or block.
+    /// May lower, but never raise, [`DcsOpts::MAX_BYTES`].
     pub max_bytes: usize,
 }
 
@@ -153,6 +154,7 @@ pub struct DcsHandler<'a> {
 
 impl<'a> DcsHandler<'a> {
     pub fn new_in(opts: DcsOpts, alloc: Alloc<'a>) -> DcsHandler<'a> {
+        let opts = DcsOpts { max_bytes: opts.max_bytes.min(DcsOpts::MAX_BYTES), ..opts };
         DcsHandler {
             opts,
             state: State::Inactive,
@@ -247,8 +249,8 @@ impl<'a> DcsHandler<'a> {
     /// A request dropped: ignore the rest of it (dcs.zig:115).
     fn refused(&mut self, why: Refusal) {
         match why {
-            Refusal::OverCap { .. } => self.stats.over_cap += 1,
-            Refusal::Alloc => self.stats.alloc_refused += 1,
+            Refusal::OverCap { .. } => self.stats.over_cap = self.stats.over_cap.saturating_add(1),
+            Refusal::Alloc => self.stats.alloc_refused = self.stats.alloc_refused.saturating_add(1),
         }
         self.state = State::Ignore;
         self.buf.clear();

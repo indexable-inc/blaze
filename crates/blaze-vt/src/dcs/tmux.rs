@@ -124,8 +124,9 @@ pub(crate) enum Parsed {
 pub(crate) struct Span(usize, usize);
 
 impl<'a> ControlParser<'a> {
-    /// A parser in the idle state whose buffer may hold `max_bytes` (ghostty: 1 MiB).
+    /// A parser in the idle state whose buffer may hold `max_bytes`, capped at 1 MiB.
     pub fn new_in(max_bytes: usize, alloc: Alloc<'a>) -> ControlParser<'a> {
+        let max_bytes = max_bytes.min(super::DcsOpts::MAX_BYTES);
         ControlParser { state: State::Idle, buf: Vec::new_in(alloc), max_bytes }
     }
 
@@ -202,11 +203,8 @@ impl<'a> ControlParser<'a> {
 
     /// A `%` line is complete (control.zig:186 `parseNotification`).
     fn finish_notification(&mut self) -> Option<Event> {
-        let mut len = self.buf.len();
-        if self.buf[len - 1] == b'\r' {
-            len -= 1;
-        }
-        let line = &self.buf[..len];
+        let line = self.buf.as_slice();
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
         let cmd = &line[..line.iter().position(|&b| b == b' ').unwrap_or(line.len())];
         if cmd == b"%begin" {
             self.state = State::Block;

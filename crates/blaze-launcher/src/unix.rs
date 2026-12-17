@@ -78,9 +78,7 @@ fn report_error(why: &str) {
     say(&[out.as_bytes()]);
 }
 
-/// Writes `parts`, in order, to standard error, each whole. Only the launcher's last words
-/// go through it: every caller ends the process next, so a write the system refuses (other
-/// than an interrupted one, which is made again) ends the words there and nothing else.
+/// Writes diagnostics to stderr, retrying interrupted writes and stopping on a hard error.
 fn say(parts: &[&[u8]]) {
     for part in parts {
         let mut rest: &[u8] = part;
@@ -151,7 +149,7 @@ enum Sidecar {
 fn hex_path(hex: &str) -> Option<PathBuf> {
     let mut buf = [0u8; 4096];
     let len = blaze_hex::decode_into(hex.as_bytes(), &mut buf).ok()?;
-    Some(PathBuf::from(OsStr::from_bytes(&buf[..len])))
+    Some(PathBuf::from(OsStr::from_bytes(buf.get(..len)?)))
 }
 
 /// Capacity and tags of the in-binary stub configuration slot patched by `blaze test` when creating
@@ -225,7 +223,8 @@ fn launcher_path() -> std::io::Result<PathBuf> {
                 .map(|exe| exe.len())
         })
         .map_err(|why| std::io::Error::from_raw_os_error(i32::from(why.raw())))?;
-        Ok(PathBuf::from(OsStr::from_bytes(&buf[..len])))
+        let path = buf.get(..len).ok_or(std::io::ErrorKind::InvalidData)?;
+        Ok(PathBuf::from(OsStr::from_bytes(path)))
     }
     #[cfg(target_os = "macos")]
     {
@@ -465,14 +464,14 @@ fn exec_jit_built(blaze: &Path, exe: &Path, raw_manifest: &str) -> ! {
 
     let mut args: Vec<CString> = Vec::new();
     args.push(blaze_c.clone());
-    args.push(CString::new("jit-exec").expect("static"));
-    args.push(CString::new("--exe").expect("static"));
+    args.push(c"jit-exec".to_owned());
+    args.push(c"--exe".to_owned());
     args.push(exe_c);
-    args.push(CString::new("--arg0").expect("static"));
+    args.push(c"--arg0".to_owned());
     args.push(arg0_c);
-    args.push(CString::new("--manifest").expect("static"));
+    args.push(c"--manifest".to_owned());
     args.push(manifest_c);
-    args.push(CString::new("--").expect("static"));
+    args.push(c"--".to_owned());
     for (idx, arg) in raw_args.enumerate() {
         args.push(to_cstr(&format!("argument {}", idx + 1), arg.into_vec()));
     }
@@ -602,7 +601,7 @@ impl MarkerSink {
         let mut bytes = [0; COMPLETION_FRAME_MAX];
         let frame = completion.encode(&mut bytes);
         let (fd, mut rest) = match self {
-            Self::File(fd) => (fd, &frame[4..]),
+            Self::File(fd) => (fd, frame.get(4..).ok_or_else(|| String::from("truncated test marker header"))?),
             Self::Fd(fd) => (fd, frame),
         };
         let raw = fd.as_raw_fd();
@@ -655,7 +654,8 @@ fn capture_message(slot: &OnceLock<String>, bytes: &[u8], len: usize) -> Result<
         // The bounded read can end inside a scalar. Four extra bytes ensure that the
         // valid prefix still exceeds the wire limit and PanicPayload records the cut.
         Err(why) if bytes.len() < len && why.error_len().is_none() => {
-            core::str::from_utf8(&bytes[..why.valid_up_to()]).map_err(|_| "invalid test panic prefix")?
+            let prefix = bytes.get(..why.valid_up_to()).ok_or("invalid test panic prefix")?;
+            core::str::from_utf8(prefix).map_err(|_| "invalid test panic prefix")?
         }
         Err(_) => return Err("test panic message was not UTF-8"),
     };
@@ -844,7 +844,7 @@ fn run_mode(
     }
     let socket: OwnedFd = stream.into();
     let take = |key: &'static str| {
-        let name = CString::new(key).expect("static launch key");
+        let name = CString::new(key).unwrap_or_else(|_| stop(CANNOT_RUN, "invalid launch variable name"));
         // SAFETY: this startup block consumes all launch fields before creating any threads.
         unsafe { take_launch_var(&name) }
     };
@@ -949,7 +949,9 @@ fn run_mode(
         "BLAZE_LAUNCH_BINS_SOCK_DIR",
         "BLAZE_LAUNCH_BINS_EXTENT_DIR",
     ] {
-        drop(take(key));
+        if take(key).is_some() {
+            stop(CANNOT_RUN, &format!("{key} requires a Linux test sandbox"));
+        }
     }
     #[cfg(target_os = "linux")]
     let sandbox_temp = match (take("BLAZE_LAUNCH_SANDBOX_TEMP"), start.form) {
@@ -987,6 +989,10 @@ fn run_mode(
         ),
         (Some(raw), EntryForm::Unit | EntryForm::CMain) => Some(raw),
     };
+    #[cfg(target_os = "linux")]
+    if sandbox_temp.is_none() && (bins_dir.is_some() || bins_sock_dir.is_some() || bins_extent_dir.is_some()) {
+        stop(CANNOT_RUN, "Linux test helper directories require BLAZE_LAUNCH_SANDBOX_TEMP");
+    }
     let bin_map = match (take("BLAZE_LAUNCH_BIN_MAP"), start.form) {
         (None, EntryForm::Unit | EntryForm::CMain | EntryForm::Hosted | EntryForm::Comptime) => None,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
@@ -1134,16 +1140,44 @@ fn run_mode(
                     &format!("{}: the telemetry ring {} could not be installed: {why}", telemetry::VAR, path_buf.display()),
                 );
             }
-            if open_explore {
+            if open_explore && has_patched_stub_slot() {
+                // A patched stub forwards helper arguments to the guest.
+                report_error("cannot open Explore through a patched program stub");
+            } else if open_explore {
                 if let (Ok(exe), Some(runs_dir)) = (launcher_path(), path_buf.parent()) {
-                    let _ = std::process::Command::new(exe)
+                    // Start the opener before even a short-lived guest can exit, but keep
+                    // viewer startup and browser latency off the guest's launch path.
+                    let mut opener = std::process::Command::new(exe);
+                    opener
                         .arg("--open-explore")
                         .arg("--runs-dir")
                         .arg(runs_dir)
                         .stdin(std::process::Stdio::null())
                         .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
+                        .stderr(std::process::Stdio::null());
+                    // Establish ownership before spawning. A failed waiter must neither
+                    // orphan a child nor prevent the guest from running.
+                    let (send, receive) = std::sync::mpsc::channel::<std::process::Child>();
+                    match std::thread::Builder::new().spawn(move || {
+                        // The sender disconnects without a child if spawn fails.
+                        if let Ok(mut child) = receive.recv() {
+                            match child.wait() {
+                                Ok(status) if status.success() => {}
+                                Ok(status) => say(&[format!("Explore opener failed with {status}\n").as_bytes()]),
+                                Err(why) => say(&[format!("could not wait for Explore opener: {why}\n").as_bytes()]),
+                            }
+                        }
+                    }) {
+                        Err(why) => report_error(&format!("could not start Explore waiter: {why}")),
+                        Ok(_) => match opener.spawn() {
+                            Err(why) => report_error(&format!("could not run Explore opener: {why}")),
+                            Ok(child) => {
+                                if let Err(mut unsent) = send.send(child) {
+                                    report_error(&format!("Explore waiter disconnected, opener result {:?}", unsent.0.wait()));
+                                }
+                            }
+                        },
+                    }
                 }
             }
             true
@@ -1342,7 +1376,8 @@ fn ensure_viewer_and_open_explore() -> ! {
     let mut active = blaze_launch_rt::viewer::probe_active_viewers(cfg.port);
     if active.is_none() {
         if let Ok(exe) = launcher_path() {
-            let _ = std::process::Command::new(exe)
+            // A live viewer outlives this opener. Reap early exits during startup.
+            let mut viewer = std::process::Command::new(exe)
                 .arg("--viewer")
                 .arg("--runs-dir")
                 .arg(&cfg.runs_dir)
@@ -1351,7 +1386,8 @@ fn ensure_viewer_and_open_explore() -> ! {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
-                .spawn();
+                .spawn()
+                .unwrap_or_else(|why| stop(CANNOT_RUN, &format!("could not start viewer: {why}")));
             // Bounded wait (20 * 25ms = 500ms) for the local viewer to bind.
             for _ in 0..20 {
                 // A sleep a signal cut short only shortens this bounded wait.
@@ -1360,11 +1396,19 @@ fn ensure_viewer_and_open_explore() -> ! {
                     Err(why) => stop(CANNOT_RUN, &format!("the wait for the local viewer to bind could not sleep: {why}")),
                 }
                 active = blaze_launch_rt::viewer::probe_active_viewers(cfg.port);
+                match viewer.try_wait() {
+                    Ok(Some(status)) if !status.success() => stop(CANNOT_RUN, &format!("viewer exited during startup: {status}")),
+                    Ok(Some(_)) | Ok(None) => {}
+                    Err(why) => stop(CANNOT_RUN, &format!("could not check viewer status: {why}")),
+                }
                 if active.is_some() {
                     break;
                 }
             }
         }
+    }
+    if active.is_none() {
+        stop(CANNOT_RUN, "could not reach the Explore viewer");
     }
     if active == Some(0) {
         let url = if std::env::var_os("BLAZE_EXPLORE_LOCAL").is_some() {
@@ -1372,7 +1416,9 @@ fn ensure_viewer_and_open_explore() -> ! {
         } else {
             String::from(blaze_launch_rt::viewer::DEFAULT_EXPLORE_URL)
         };
-        let _ = blaze_launch_rt::viewer::open_browser_url(&url);
+        if !blaze_launch_rt::viewer::open_browser_url(&url) {
+            stop(CANNOT_RUN, "could not open the Explore URL");
+        }
     }
     std::process::exit(0);
 }
@@ -1483,29 +1529,24 @@ fn read_bundle_at(fd: Fd, mut at: u64, mut out: &mut [u8]) -> Result<(), BundleR
     Ok(())
 }
 
-fn bundle_marker_cache_dir(buf: &mut [u8; 4096]) -> Option<usize> {
+fn bundle_marker_cache_dir(buf: &mut [u8; 4096]) -> Option<&[u8]> {
     if let Some(home) = std::env::var_os("HOME") {
         let h = home.as_os_str().as_bytes();
         let suffix = b"/.blaze/bundle-verified";
-        if !h.is_empty() && h.len().checked_add(suffix.len()).is_some_and(|n| n < buf.len()) {
-            buf[..h.len()].copy_from_slice(h);
-            let mut at = h.len();
-            buf[at..at + suffix.len()].copy_from_slice(suffix);
-            at += suffix.len();
-            return Some(at);
+        let end = h.len().checked_add(suffix.len())?;
+        if !h.is_empty() && end < buf.len() {
+            buf.get_mut(..h.len())?.copy_from_slice(h);
+            buf.get_mut(h.len()..end)?.copy_from_slice(suffix);
+            return buf.get(..end);
         }
     }
     let tmp = b"/tmp/blaze-bundle-verified-";
     let uid = blaze_sys::posix::thread::geteuid();
     let uid_hex = blaze_hex::encode_array::<4, 8>(&uid.to_be_bytes());
-    if tmp.len() + uid_hex.len() < buf.len() {
-        buf[..tmp.len()].copy_from_slice(tmp);
-        let mut at = tmp.len();
-        buf[at..at + uid_hex.len()].copy_from_slice(&uid_hex);
-        at += uid_hex.len();
-        return Some(at);
-    }
-    None
+    let end = tmp.len().checked_add(uid_hex.len())?;
+    buf.get_mut(..tmp.len())?.copy_from_slice(tmp);
+    buf.get_mut(tmp.len()..end)?.copy_from_slice(&uid_hex);
+    buf.get(..end)
 }
 
 fn force_verify_bundle_requested() -> bool {
@@ -1579,7 +1620,7 @@ fn read_bundle(
         digest_prefix: trailer.digest_prefix,
     });
     let mut cache_buf = [0u8; 4096];
-    let cache_dir = bundle_marker_cache_dir(&mut cache_buf).map(|n| &cache_buf[..n]);
+    let cache_dir = bundle_marker_cache_dir(&mut cache_buf);
     let force_verify = force_verify_bundle_requested();
     let (proof, _outcome) = VerifiedBundleProof::verify_or_reuse_boot_marker(
         &slice,

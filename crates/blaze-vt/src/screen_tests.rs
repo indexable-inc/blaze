@@ -733,6 +733,27 @@ fn resize_rejects_unrepresentable_page_before_mutating_cells() {
 }
 
 #[test]
+fn oversized_grid_and_outside_coordinates_leave_real_cells_alone() {
+    let mut t = fed(4, 2, b"abc");
+    let s = t.screen_mut();
+    s.resize(Resize {
+        cols: 8192,
+        rows: 8192,
+        reflow: true,
+        prompt_redraw: PromptRedraw::False,
+    });
+    assert_eq!((s.cols(), s.rows()), (4, 2));
+    assert_eq!(s.stats.alloc_failed, 1);
+    s.pages.row_mut(usize::MAX).wrap = true;
+    s.pages.set_cell(0, usize::MAX, crate::page::Cell::BLANK);
+    s.clear_rows(usize::MAX, usize::MAX, false);
+    s.append_grapheme(usize::MAX, 0, 0x301);
+    assert!(s.pages.cells(usize::MAX).is_empty());
+    assert!(!s.pages.row(0).wrap);
+    assert_eq!(s.pages.cell(0, 0).codepoint(), u32::from(b'a'));
+}
+
+#[test]
 fn resize_without_reflow_removes_both_halves_of_clipped_wide_text() {
     let mut t = fed(4, 2, "a\u{1F600}\x1b[?7l".as_bytes());
     t.resize(2, 2);

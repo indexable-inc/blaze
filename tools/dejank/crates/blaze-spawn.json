@@ -45,18 +45,43 @@
         "crates/blaze-spawn/src/el1_stub.rs",
         "crates/blaze-spawn/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H218",
+      "severity": "P1",
+      "summary": "Reject unsupported guest setup, bound guest memory and wire records, and preserve descriptor and child state across errors.",
+      "mechanism": "Validate machine settings, WHPX mappings and boot permissions, ELF load ranges, stack layout and page arithmetic. Stage file mappings and sparse remap growth before committing changes. Check guest buffers, clone arguments and RPC frame lengths before access or allocation. Separate close-on-exec flags from shared file descriptions, clean up failed descriptor installations, and preserve wait status through reaping. Preflight wire widths and reject malformed request and answer fields.",
+      "files": [
+        "crates/blaze-spawn/src/answer.rs",
+        "crates/blaze-spawn/src/el1_stub.rs",
+        "crates/blaze-spawn/src/elf64.rs",
+        "crates/blaze-spawn/src/guarded.rs",
+        "crates/blaze-spawn/src/hv_windows_whpx.rs",
+        "crates/blaze-spawn/src/lib.rs",
+        "crates/blaze-spawn/src/linux_abi.rs",
+        "crates/blaze-spawn/src/linux_sentry.rs",
+        "crates/blaze-spawn/src/linux_sentry_tests.rs",
+        "crates/blaze-spawn/src/linux_vm.rs",
+        "crates/blaze-spawn/src/request.rs",
+        "crates/blaze-spawn/src/sentry.rs",
+        "crates/blaze-spawn/src/sentry_tests.rs",
+        "crates/blaze-spawn/src/tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "No-std blaze-2026.11 deterministic hypervisor/sentry execution crate; clean after H39 (#3920) and H86 (#3966)."
+    "notes": "The no_std crate keeps guest execution, memory and wire validation alongside the sentry and hypervisor adapters. H218 used static review only."
   },
   "conclusions": [
     "ELF64, VM, WHPX, el1_stub, and lifecycle bounds were hardened in H39 (#3920).",
     "AF_UNIX socketpair duplex/blocking/signal/scatter-gather semantics, CLONE_FILES, epoll open-description identity + EPOLLET + fairness, and temporary sigmask / pending signal delivery were fixed in H86 (#3966).",
-    "Zero open P0/P1 issues remain while preserving #![no_std] and edition = blaze-2026.11 (#3966).",
-    "Miri-grade unsafe audit confirmed 0 unsafe blocks, added crate-root #![forbid(unsafe_code)], and hardened TTBR0_EL1 48-bit page-alignment validation in el1_stub (#3987)."
+    "H134 (#3987) added crate-root #![forbid(unsafe_code)] and validated 48-bit page alignment for TTBR0_EL1.",
+    "H218 preserves #![no_std] and edition blaze-2026.11. WHPX refuses to boot without an executable entry mapping and a writable stack mapping.",
+    "The sentry requires a proxy acknowledgement for NetOp::Close when the last external socket reference disappears, including during exec and exit. Interrupted waits report EINTR.",
+    "The infallible encoder emits the invalid layout marker bzspbad1 and a fingerprint for oversized fields. Decoders reject that record.",
+    "H218 validation was limited to static inspection and ledger checks. Compilation, runtime tests and hypervisor execution remain unverified."
   ]
 }

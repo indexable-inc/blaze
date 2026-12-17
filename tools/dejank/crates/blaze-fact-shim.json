@@ -24,6 +24,16 @@
         "crates/blaze-fact-shim/src/lib.rs",
         "crates/blaze-fact-shim/src/print_cfg.rs"
       ]
+    },
+    {
+      "lane": "H218",
+      "severity": "P2",
+      "summary": "Bound fact file reads and make close-on-exec and checked access explicit.",
+      "mechanism": "Stream pins, probe tables and RPC readiness through the existing bounded reader with a 64 MiB per-file limit. Check read counts before slicing. Request CLOSE_ON_EXEC explicitly for Unix FIFO, regular and exclusive request opens, retaining File ownership. Use iterators and checked access for cfg rows, pin offsets and cfg names.",
+      "files": [
+        "crates/blaze-fact-shim/src/lib.rs",
+        "crates/blaze-fact-shim/src/print_cfg.rs"
+      ]
     }
   ],
   "open": [],
@@ -35,6 +45,7 @@
   "conclusions": [
     "FIFO lifecycle, atomic record writes, receipt verification, and regular-file checks were hardened in H39 (#3920).",
     "--target --print=cfg probes are answered canonically from pinned tables matching blaze-proc-macro/src/script.rs (#3881) in H86 (#3966).",
-    "Zero open P0/P1 issues remain after Wave-2 and cross-crate seam audit (#3966)."
+    "Zero open P0/P1 issues remain after Wave-2 and cross-crate seam audit (#3966).",
+    "H218 static review covered all three source files. Files are RAII-owned, the shim starts no child processes, and there are no shared-memory atomics or listed stage-0 constructs in production."
   ]
 }

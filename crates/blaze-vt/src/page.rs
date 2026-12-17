@@ -64,6 +64,12 @@ const EXT_SHIFT: u32 = 45;
 /// The largest out-of-line entry id a cell can name.
 pub const MAX_EXT: u32 = (1 << 19) - 1;
 
+// Bound even representable geometry. Leave space for the extra page needed
+// when rotating a full active area, and bound tiny-page deque overhead too.
+const MAX_ACTIVE_BYTES: usize = 64 << 20;
+const MAX_PAGE_BYTES: usize = 2 * MAX_ACTIVE_BYTES;
+const MAX_PAGES: usize = 1 << 18;
+
 impl Cell {
     /// The empty cell: no text, default style, narrow.
     pub const BLANK: Cell = Cell(0);
@@ -164,7 +170,9 @@ impl Cell {
     }
 
     pub fn set_ext(&mut self, id: u32) {
-        debug_assert!(id <= MAX_EXT);
+        if id > MAX_EXT {
+            return;
+        }
         self.0 = (self.0 & !(u64::from(MAX_EXT) << EXT_SHIFT)) | u64::from(id) << EXT_SHIFT;
     }
 
@@ -282,6 +290,8 @@ pub struct Grown {
 
 /// The run of rows, scrollback then active area, in pages.
 pub struct PageList<'a, P> {
+    // Writes outside the grid must never alias a real row.
+    outside: Row,
     alloc: Alloc<'a>,
     pages: VecDeque<Page<'a>, Alloc<'a>>,
     page_rows: usize,
@@ -308,6 +318,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     ) -> Result<PageList<'a, P>, AllocFailure> {
         Self::validate_size(cols, rows, page_rows)?;
         let mut list = PageList {
+            outside: Row::at(0),
             alloc,
             pages: VecDeque::new_in(alloc),
             page_rows,
@@ -336,7 +347,9 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
             .and_then(|n| n.checked_mul(page_rows));
         if cols == 0 || rows == 0 || page_rows == 0
             || cols > u32::MAX as usize / page_rows
-            || bytes.and_then(|n| n.checked_mul(rows.div_ceil(page_rows))).is_none()
+            || rows.div_ceil(page_rows) >= MAX_PAGES
+            || bytes.and_then(|n| n.checked_mul(rows.div_ceil(page_rows)))
+                .is_none_or(|n| n > MAX_ACTIVE_BYTES)
         {
             return Err(AllocFailure::CapacityOverflow {
                 what: "blaze_vt::page::PageList",
@@ -369,17 +382,19 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
 
     /// The index of the active area's first row.
     pub fn active_top(&self) -> usize {
-        self.total - self.rows
+        self.total.saturating_sub(self.rows)
     }
 
     /// Rows above the active area.
     pub fn scrollback(&self) -> usize {
-        self.total - self.rows
+        self.active_top()
     }
 
     /// Bytes one page takes.
     pub fn page_bytes(&self) -> usize {
-        self.page_rows * (self.cols * size_of::<Cell>() + size_of::<Row>())
+        self.page_rows.saturating_mul(
+            self.cols.saturating_mul(size_of::<Cell>()).saturating_add(size_of::<Row>()),
+        )
     }
 
     /// Bytes the pages take now.
@@ -391,55 +406,67 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     /// (ghostty's `maxSize`, `minMaxSize`, PageList.zig:491).
     fn max_size(&self) -> usize {
         let pages = self.rows.div_ceil(self.page_rows).saturating_add(1);
-        self.max_bytes.max(pages.saturating_mul(self.page_bytes()))
+        self.max_bytes.min(MAX_PAGE_BYTES).max(pages.saturating_mul(self.page_bytes()))
     }
 
     fn locate(&self, r: usize) -> (usize, usize) {
-        debug_assert!(r < self.total, "row {r} of {}", self.total);
         let slot = self.start + r;
         (slot / self.page_rows, slot % self.page_rows)
     }
 
     pub fn row(&self, r: usize) -> &Row {
+        if r >= self.total {
+            const OUTSIDE: Row = Row::at(0);
+            return &OUTSIDE;
+        }
         let (p, i) = self.locate(r);
         &self.pages[p].rows[i]
     }
 
     pub fn row_mut(&mut self, r: usize) -> &mut Row {
+        if r >= self.total {
+            self.outside = Row::at(0);
+            return &mut self.outside;
+        }
         let (p, i) = self.locate(r);
         &mut self.pages[p].rows[i]
     }
 
     pub fn cells(&self, r: usize) -> &[Cell] {
+        if r >= self.total {
+            return &[];
+        }
         let (p, i) = self.locate(r);
         let page = &self.pages[p];
         let at = page.rows[i].cells as usize;
-        &page.cells[at..at + self.cols]
+        page.cells.get(at..at.saturating_add(self.cols)).unwrap_or(&[])
     }
 
     pub fn cells_mut(&mut self, r: usize) -> &mut [Cell] {
-        let (p, i) = self.locate(r);
-        let cols = self.cols;
-        let page = &mut self.pages[p];
-        let at = page.rows[i].cells as usize;
-        &mut page.cells[at..at + cols]
+        self.row_and_cells_mut(r).1
     }
 
     /// The row's header and cells, both writable.
     pub fn row_and_cells_mut(&mut self, r: usize) -> (&mut Row, &mut [Cell]) {
+        if r >= self.total {
+            return (self.row_mut(r), &mut []);
+        }
         let (p, i) = self.locate(r);
         let cols = self.cols;
         let page = &mut self.pages[p];
         let at = page.rows[i].cells as usize;
-        (&mut page.rows[i], &mut page.cells[at..at + cols])
+        let cells = page.cells.get_mut(at..at.saturating_add(cols)).unwrap_or(&mut []);
+        (&mut page.rows[i], cells)
     }
 
     pub fn cell(&self, r: usize, x: usize) -> Cell {
-        self.cells(r)[x]
+        self.cells(r).get(x).copied().unwrap_or(Cell::BLANK)
     }
 
     pub fn set_cell(&mut self, r: usize, x: usize, c: Cell) {
-        self.cells_mut(r)[x] = c;
+        if let Some(slot) = self.cells_mut(r).get_mut(x) {
+            *slot = c;
+        }
     }
 
     /// Marks every row dirty.
@@ -453,7 +480,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
 
     /// Swaps rows `a` and `b`, header (flags) and cells.
     pub fn swap_rows(&mut self, a: usize, b: usize) {
-        if a == b {
+        if a == b || a >= self.total || b >= self.total {
             return;
         }
         let (pa, ia) = self.locate(a);
@@ -484,6 +511,9 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     /// Moves row `to` up to `from` and every row in `from..to` down by one (ghostty's
     /// `rotateOnceR` over `[from, to]`).
     pub fn rotate_down(&mut self, from: usize, to: usize) {
+        if to >= self.total {
+            return;
+        }
         let mut r = to;
         while r > from {
             self.swap_rows(r, r - 1);
@@ -494,6 +524,9 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     /// Moves row `from` down to `to` and every row in `from+1..=to` up by one (ghostty's
     /// `rotateOnce` over `[from, to]`).
     pub fn rotate_up(&mut self, from: usize, to: usize) {
+        if to >= self.total {
+            return;
+        }
         for r in from..to {
             self.swap_rows(r, r + 1);
         }
@@ -511,7 +544,8 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
         }
         let first_rows = self.page_rows - self.start;
         if self.pages.len() >= 2
-            && self.bytes().saturating_add(self.page_bytes()) > self.max_size()
+            && (self.pages.len() >= MAX_PAGES
+                || self.bytes().saturating_add(self.page_bytes()) > self.max_size())
             && self.total - first_rows + 1 >= self.rows
         {
             first_rows
@@ -534,8 +568,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
                     self.pages.push_back(page);
                 }
                 None => {
-                    let page = Page::new(self.page_rows, self.cols, self.alloc)?;
-                    self.pages.try_push_back(page).map_err(|refused| refused.why)?;
+                    return self.grow_unpruned().map(|()| Grown { pruned: 0 });
                 }
             }
         }
@@ -550,7 +583,9 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     /// Drops the `n` oldest rows (`n` at most the scrollback). The caller has released what
     /// their cells named.
     pub fn erase_front(&mut self, n: usize) {
-        assert!(n <= self.scrollback(), "erasing {n} rows of {} scrollback", self.scrollback());
+        if n > self.scrollback() {
+            return;
+        }
         self.start += n;
         self.total -= n;
         while self.start >= self.page_rows {
@@ -562,7 +597,9 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     /// Drops the `n` newest rows; the caller has released what their cells named. Whole pages
     /// left empty at the end are freed.
     pub fn truncate_back(&mut self, n: usize) {
-        assert!(n <= self.total);
+        if n > self.total {
+            return;
+        }
         self.total -= n;
         let need = (self.start + self.total).div_ceil(self.page_rows).max(1);
         while self.pages.len() > need {
@@ -573,14 +610,16 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     /// Sets the active row count without moving rows: fewer rows push the top of the active
     /// area into scrollback; more need `total` rows to exist already.
     pub fn set_rows(&mut self, rows: usize) {
-        assert!(rows > 0 && rows <= self.total);
-        self.rows = rows;
+        if rows <= self.total {
+            self.set_rows_unchecked(rows);
+        }
     }
 
     /// Sets the active row count before growing to it (more rows than are held).
     pub fn set_rows_unchecked(&mut self, rows: usize) {
-        assert!(rows > 0);
-        self.rows = rows;
+        if Self::validate_size(self.cols, rows, self.page_rows).is_ok() {
+            self.rows = rows;
+        }
     }
 
     /// The scrollback cap.
@@ -590,6 +629,9 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
 
     /// Every row dropped and the list as new: `rows` blank rows.
     pub fn reset(&mut self) -> Result<(), AllocFailure> {
+        while self.total < self.rows {
+            self.grow_unpruned()?;
+        }
         // The active area already fits. Reset cannot strand a partial screen
         // if the allocator would refuse a replacement page.
         self.start = 0;
@@ -606,6 +648,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     /// (resize). It holds no rows until grown.
     pub fn empty_like(&self, cols: usize, rows: usize) -> PageList<'a, P> {
         PageList {
+            outside: Row::at(0),
             alloc: self.alloc,
             pages: VecDeque::new_in(self.alloc),
             page_rows: self.page_rows,
@@ -623,6 +666,16 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     pub fn grow_unpruned(&mut self) -> Result<(), AllocFailure> {
         let end = self.start + self.total;
         if end == self.pages.len() * self.page_rows {
+            Self::validate_size(self.cols, self.rows, self.page_rows)?;
+            if self.pages.len() >= MAX_PAGES
+                || self.bytes().saturating_add(self.page_bytes()) > MAX_PAGE_BYTES
+            {
+                return Err(AllocFailure::CapacityOverflow {
+                    what: "blaze_vt::page::PageList::grow_unpruned",
+                    len: self.total,
+                    additional: 1,
+                });
+            }
             let page = Page::new(self.page_rows, self.cols, self.alloc)?;
             self.pages.try_push_back(page).map_err(|refused| refused.why)?;
         }

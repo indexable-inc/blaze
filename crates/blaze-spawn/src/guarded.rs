@@ -92,12 +92,18 @@ impl<'a, T> GuardedVec<'a, T> {
 
     pub fn dedup_by(&mut self, mut same: impl FnMut(&T, &T) -> bool) {
         let mut kept = 0;
-        for i in 0..self.len() {
-            if kept == 0 || !same(&self[i], &self[kept - 1]) {
-                if kept != i {
-                    self.as_mut_slice().swap(kept, i);
+        // Each iteration retains at most one row, so kept <= read < len.
+        // Leave duplicates initialized in the gap for ordinary drop at truncation.
+        for read in 0..self.len() {
+            let (processed, pending) = self.as_mut_slice().split_at_mut(read);
+            let (unique, gap) = processed.split_at_mut(kept);
+            if let Some(row) = pending.first_mut() {
+                if !unique.last().is_some_and(|first| same(row, first)) {
+                    if let Some(free) = gap.first_mut() {
+                        core::mem::swap(free, row);
+                    }
+                    kept += 1;
                 }
-                kept += 1;
             }
         }
         self.0.0.truncate(kept);

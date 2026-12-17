@@ -28,6 +28,10 @@ use crate::terminal::{Mode, MouseEvents, MouseFormat, Terminal, Which};
 /// Maximum parameters per CSI SGR sequence emitted (well below [`crate::parser::MAX_PARAMS`]).
 const MAX_SGR_BATCH_PARAMS: usize = 16;
 
+// A short run of alternating links can expand shared OSC 8 payloads many
+// times over. Bound each encoded screen, and enforce the same limit on input.
+const MAX_STREAM_BYTES: usize = 64 << 20;
+
 // Non-replay mode bits stored in `VtSnapshot::non_replay_modes`.
 const NR_ALT_LEGACY: u8 = 1 << 0; // ?47
 const NR_ALT: u8 = 1 << 1; // ?1047
@@ -168,6 +172,13 @@ pub fn capture<A: Allocator + Clone, P: Planted<VtPlant>>(
     term: &Terminal<'_, P>,
     alloc: A,
 ) -> Result<VtSnapshot<A>, AllocFailure> {
+    if !term.valid_geometry() {
+        return Err(AllocFailure::CapacityOverflow {
+            what: "blaze_vt::snapshot::capture invalid screen geometry",
+            len: term.primary().pages.total(),
+            additional: term.rows(),
+        });
+    }
     let plant = term.plant();
     let cols = term.cols() as u16;
     let rows = term.rows() as u16;
@@ -279,8 +290,13 @@ struct ReplayStream<'a> {
 fn validate_stream<'a>(
     stream: &'a [u8],
     caps: &crate::terminal::Caps,
+    cols: u16,
+    rows: u16,
 ) -> Result<ReplayStream<'a>, RestoreError> {
     use RestoreError::InvalidSnapshot;
+    if stream.len() > MAX_STREAM_BYTES {
+        return Err(InvalidSnapshot("VT stream exceeds snapshot limit"));
+    }
     let mut bytes = stream;
     let mut replay = ReplayStream { through_save: None, live: stream };
     while !bytes.is_empty() {
@@ -354,15 +370,21 @@ fn validate_stream<'a>(
                     b'g' if params == b"3" => {}
                     b'H' | b'K' if params.is_empty() => {}
                     b'C' | b'G' | b'X' => {
-                        if !params.is_empty() && snapshot_number(params)? == 0 {
-                            return Err(InvalidSnapshot("zero movement or erase count"));
+                        if !params.is_empty() && !(1..=cols).contains(&snapshot_number(params)?) {
+                            return Err(InvalidSnapshot("movement or erase count outside screen"));
                         }
                     }
-                    b'H' | b'r' | b's' => {
+                    command @ (b'H' | b'r' | b's') => {
                         let sep = params.iter().position(|&b| b == b';')
                             .ok_or(InvalidSnapshot("missing CSI coordinate"))?;
-                        if snapshot_number(&params[..sep])? == 0 || snapshot_number(&params[sep + 1..])? == 0 {
-                            return Err(InvalidSnapshot("zero CSI coordinate"));
+                        let first = snapshot_number(&params[..sep])?;
+                        let second = snapshot_number(&params[sep + 1..])?;
+                        let first_max = if command == b's' { cols } else { rows };
+                        let second_max = if command == b'r' { rows } else { cols };
+                        if !(1..=first_max).contains(&first) || !(1..=second_max).contains(&second)
+                            || (command != b'H' && first >= second)
+                        {
+                            return Err(InvalidSnapshot("invalid CSI position or margins"));
                         }
                     }
                     _ => return Err(InvalidSnapshot("unexpected CSI command")),
@@ -403,14 +425,21 @@ pub fn restore<A: Allocator, P: Planted<VtPlant>>(
     }
 
     let visible = term.rows().div_ceil(2);
+    let &flags = snap.primary_soft_wraps.first()
+        .ok_or(RestoreError::InvalidSnapshot("missing primary row metadata"))?;
+    // Each extra history row requires at least one input byte. Reject
+    // impossible lengths before walking attacker-supplied metadata.
+    let max_rows = term.rows().saturating_add(snap.primary_vt.len().min(MAX_STREAM_BYTES));
     if snap.primary_soft_wraps.len() < visible
-        || snap.primary_soft_wraps[0] & 0x80 != 0
+        || snap.primary_soft_wraps.len() > max_rows.div_ceil(2)
+        || snap.alt_soft_wraps.len() > visible
+        || flags & 0x80 != 0
         || snap.primary_soft_wraps.iter().skip(1).chain(snap.alt_soft_wraps.iter()).any(|&b| b & 0x88 != 0)
     {
         return Err(RestoreError::InvalidSnapshot("invalid wrap or mode metadata"));
     }
     let custom = snap.non_replay_modes & NR_CUSTOM_REDRAW != 0;
-    let last = snap.primary_soft_wraps[0] & PRIMARY_REDRAW_LAST != 0;
+    let last = flags & PRIMARY_REDRAW_LAST != 0;
     let redraw = match (custom, last) {
         (false, false) => PromptRedraw::True,
         (true, false) => PromptRedraw::False,
@@ -422,7 +451,7 @@ pub fn restore<A: Allocator, P: Planted<VtPlant>>(
             if snap.alt_soft_wraps.len() != visible {
                 return Err(RestoreError::InvalidSnapshot("invalid alternate row count"));
             }
-            Some(validate_stream(vt, term.snapshot_caps())?)
+            Some(validate_stream(vt, term.snapshot_caps(), snap.cols, snap.rows)?)
         }
         None => {
             if snap.active_alt || !snap.alt_soft_wraps.is_empty() || snap.alt_pending_wrap
@@ -433,7 +462,7 @@ pub fn restore<A: Allocator, P: Planted<VtPlant>>(
             None
         }
     };
-    let primary = validate_stream(&snap.primary_vt, term.snapshot_caps())?;
+    let primary = validate_stream(&snap.primary_vt, term.snapshot_caps(), snap.cols, snap.rows)?;
     let mut draft = term.draft_for_restore()?;
     replay(&mut draft, snap, primary, alternate)?;
     term.commit_restore(draft, redraw);
@@ -655,7 +684,13 @@ impl<A: Allocator> Writer<A> {
 
     fn bytes(&mut self, b: &[u8]) {
         if self.failed.is_none() {
-            if let Err(why) = self.out.try_extend_from_slice(b) {
+            if b.len() > MAX_STREAM_BYTES.saturating_sub(self.out.len()) {
+                self.failed = Some(AllocFailure::CapacityOverflow {
+                    what: "blaze_vt::snapshot::Writer",
+                    len: self.out.len(),
+                    additional: b.len(),
+                });
+            } else if let Err(why) = self.out.try_extend_from_slice(b) {
                 self.failed = Some(why);
             }
         }
@@ -704,7 +739,7 @@ fn emit_global_oscs<A: Allocator, P: Planted<VtPlant>>(w: &mut Writer<A>, term: 
     }
 
     let pwd = term.pwd();
-    if !pwd.is_empty() && pwd[0] == b'/' {
+    if pwd.starts_with(b"/") {
         w.bytes(b"\x1b]7;");
         emit_pwd_url(w, pwd, term.snapshot_caps());
         w.bytes(b"\x1b\\");
@@ -760,11 +795,17 @@ fn emit_pwd_url<A: Allocator>(w: &mut Writer<A>, path: &[u8], caps: &crate::term
     // Keep canonical ASCII URLs when possible. Expansion alone must not
     // invalidate a live OSC containing spaces, UTF-8 or raw kitty path bytes.
     let compact = !fits(false);
-    if compact && !fits(true) && RAW.len().saturating_add(path.len()) <= limit
-        && path.iter().all(|&b| b >= 0x20)
-    {
-        w.bytes(RAW);
-        w.bytes(path);
+    if compact && !fits(true) {
+        if RAW.len().saturating_add(path.len()) <= limit && path.iter().all(|&b| b >= 0x20) {
+            w.bytes(RAW);
+            w.bytes(path);
+        } else if w.failed.is_none() {
+            w.failed = Some(AllocFailure::CapacityOverflow {
+                what: "blaze_vt::snapshot::emit_pwd_url",
+                len: path.len(),
+                additional: FILE.len(),
+            });
+        }
         return;
     }
     w.bytes(FILE);
@@ -892,6 +933,18 @@ fn emit_screen<A: Allocator, P: Planted<VtPlant>>(
 
     let cols = screen.cols();
     let rows = screen.rows();
+    if let Some(saved) = screen.saved {
+        if saved.x >= cols || saved.y >= rows {
+            if w.failed.is_none() {
+                w.failed = Some(AllocFailure::CapacityOverflow {
+                    what: "blaze_vt::snapshot::emit_screen invalid saved cursor",
+                    len: saved.x,
+                    additional: saved.y,
+                });
+            }
+            return;
+        }
+    }
     let total = screen.pages.total();
     let scrollback = screen.pages.scrollback();
 
@@ -913,6 +966,9 @@ fn emit_screen<A: Allocator, P: Planted<VtPlant>>(
     let mut cursor_moved = false;
 
     for r in 0..emit_rows {
+        if w.failed.is_some() {
+            return;
+        }
         let cells = screen.pages.cells(r);
         let row_meta = *screen.pages.row(r);
 
@@ -1319,7 +1375,7 @@ fn emit_cha<A: Allocator>(w: &mut Writer<A>, x: usize) {
         w.bytes(b"\x1b[G");
     } else {
         w.bytes(b"\x1b[");
-        w.dec(x + 1);
+        w.dec(x.saturating_add(1));
         w.byte(b'G');
     }
 }
@@ -1329,9 +1385,9 @@ fn emit_cup<A: Allocator>(w: &mut Writer<A>, y: usize, x: usize) {
         w.bytes(b"\x1b[H");
     } else {
         w.bytes(b"\x1b[");
-        w.dec(y + 1);
+        w.dec(y.saturating_add(1));
         w.byte(b';');
-        w.dec(x + 1);
+        w.dec(x.saturating_add(1));
         w.byte(b'H');
     }
 }

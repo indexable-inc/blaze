@@ -106,12 +106,14 @@ impl Pipe {
         if self.pending.is_empty() {
             return Ok(false);
         }
-        let bytes = &self.chunk[self.pending.clone()];
+        let bytes = self.chunk.get(self.pending.clone()).ok_or(TransportError::Frame)?;
         if into.is_empty() {
             // Coalesced whole frames need only one copy.
             if let Some((body, took)) = split_frame(bytes, WireLimits::SHIPPED).map_err(|_| TransportError::Frame)? {
                 into.extend_from_slice(body);
-                self.pending.start += took;
+                self.pending.start = self.pending.start.checked_add(took)
+                    .filter(|end| *end <= self.pending.end)
+                    .ok_or(TransportError::Frame)?;
                 return Ok(true);
             }
             into.extend_from_slice(bytes);

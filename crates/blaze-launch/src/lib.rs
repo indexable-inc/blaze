@@ -163,8 +163,9 @@ pub struct Range {
 }
 
 impl Range {
+    /// Exclusive end, saturating at `u64::MAX` for an unrepresentable range.
     pub fn end(&self) -> u64 {
-        self.at + self.len
+        self.at.saturating_add(self.len)
     }
 
     /// Whether a thread with `frame` is in this range. A program counter is in `[at, end)`. A
@@ -172,9 +173,10 @@ impl Range {
     /// and it is the end itself when the call is the range's last instruction (a call that
     /// does not return), where the next range may begin.
     pub fn holds(&self, frame: Frame) -> bool {
+        let Some(end) = self.at.checked_add(self.len) else { return false };
         match frame.kind {
-            FrameKind::Pc => frame.at >= self.at && frame.at < self.end(),
-            FrameKind::Return => frame.at > self.at && frame.at <= self.end(),
+            FrameKind::Pc => frame.at >= self.at && frame.at < end,
+            FrameKind::Return => frame.at > self.at && frame.at <= end,
         }
     }
 }

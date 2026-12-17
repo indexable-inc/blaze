@@ -907,8 +907,10 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
             let mut callback_err: Option<BootstrapError> = None;
 
             let feed_res = self.decoder.feed_raw_segments(slice, |meta, raw_wire| {
-                let idx = usize::try_from(meta.index).unwrap_or(usize::MAX);
-                let is_cached = cached_flags.get(idx).copied().unwrap_or(false);
+                let idx = usize::try_from(meta.index)
+                    .map_err(|_| "bootstrap segment index exceeds address space")?;
+                let &is_cached = cached_flags.get(idx)
+                    .ok_or("bootstrap segment index outside directory plan")?;
                 if is_cached {
                     *segments_reused = segments_reused.saturating_add(1);
                     drop(raw_wire);

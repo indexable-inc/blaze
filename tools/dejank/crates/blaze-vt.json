@@ -46,6 +46,37 @@
         "crates/blaze-vt/src/terminal_tests.rs",
         "crates/blaze-vt/src/utf8.rs"
       ]
+    },
+    {
+      "lane": "H218",
+      "severity": "P1",
+      "summary": "Bound terminal state and snapshot expansion, reject malformed geometry and paths, and remove panic assumptions from VT and Kitty handling.",
+      "mechanism": "Limit active and draft pages, history, pins, grapheme slots, hyperlink bytes, terminal queues, DCS/tmux, APC and image storage. Check grid and extension access, stale handles, counters, tab stops and wide-cell boundaries. Reject invalid OSC 7 and Kitty paths, oversized wire frames and unrepresentable snapshot URLs. Validate replay coordinates, margins, row metadata and stream sizes. Decode colors and terminfo keys through checked slices. Add regression cases for malformed inputs and limits.",
+      "files": [
+        "crates/blaze-vt/src/color.rs",
+        "crates/blaze-vt/src/dcs.rs",
+        "crates/blaze-vt/src/dcs/tests.rs",
+        "crates/blaze-vt/src/dcs/tmux.rs",
+        "crates/blaze-vt/src/kitty/command.rs",
+        "crates/blaze-vt/src/kitty/exec.rs",
+        "crates/blaze-vt/src/kitty/glyph/glossary.rs",
+        "crates/blaze-vt/src/kitty/glyph/request.rs",
+        "crates/blaze-vt/src/kitty/image.rs",
+        "crates/blaze-vt/src/kitty/mod.rs",
+        "crates/blaze-vt/src/kitty/storage.rs",
+        "crates/blaze-vt/src/kitty/unicode.rs",
+        "crates/blaze-vt/src/page.rs",
+        "crates/blaze-vt/src/screen.rs",
+        "crates/blaze-vt/src/screen_tests.rs",
+        "crates/blaze-vt/src/snapshot.rs",
+        "crates/blaze-vt/src/snapshot_tests.rs",
+        "crates/blaze-vt/src/terminal/dispatch.rs",
+        "crates/blaze-vt/src/terminal/mod.rs",
+        "crates/blaze-vt/src/terminal/ops.rs",
+        "crates/blaze-vt/src/terminal/osc.rs",
+        "crates/blaze-vt/src/terminal_tests.rs",
+        "crates/blaze-vt/src/terminfo.rs"
+      ]
     }
   ],
   "open": [],
@@ -57,6 +88,8 @@
   "conclusions": [
     "Atomic snapshot restore, reflow/grapheme/style invariants, parser/OSC/UTF-8 bounds, Kitty graphics allocation caps, and input encoders were hardened in H39 (#3920).",
     "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt confirmed zero framing, version, or serialization mismatches (#3966).",
-    "Miri-grade unsafe audit verified crate-root #![forbid(unsafe_code)] with 0 unsafe blocks across blaze-vt, blaze-record, blaze-replay, and blaze-fact-shim (#3987)."
+    "Miri-grade unsafe audit verified crate-root #![forbid(unsafe_code)] with 0 unsafe blocks across blaze-vt, blaze-record, blaze-replay, and blaze-fact-shim (#3987).",
+    "H218 static review found no shared atomics or OS-level PTY, descriptor, process or signal handling in this sans-IO crate. Kitty returns host IO requests as data.",
+    "H218 bounds active pages at 64 MiB, page storage at 128 MiB, grapheme and hyperlink payloads at 16 MiB each, and snapshot streams at 64 MiB per screen. Public signatures and crate attributes are unchanged. Verification was static only."
   ]
 }

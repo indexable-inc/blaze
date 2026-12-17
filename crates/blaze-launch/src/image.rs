@@ -705,6 +705,21 @@ struct Layer<'a, 'b, A: Allocator + Copy> {
     scratch: blaze_own::Vec<u8, A>,
 }
 
+/// Callers have already checked that the alignment is a power of two.
+fn aligned_offset(len: usize, align: u64) -> Option<u64> {
+    let mask = align.checked_sub(1)?;
+    (len as u64).checked_add(mask).map(|n| n & !mask)
+}
+
+/// Write a placed record into its reserved range, including zero-length records.
+fn write_at<'r>(bytes: &mut [u8], at: u64, src: &[u8], of: &'r str) -> Result<(), ImageError<'r>> {
+    let error = ImageError::EndsPastAddressSpace { of };
+    let start = usize::try_from(at).map_err(|_| error)?;
+    let end = start.checked_add(src.len()).ok_or(error)?;
+    bytes.get_mut(start..end).ok_or(error)?.copy_from_slice(src);
+    Ok(())
+}
+
 impl<A: Allocator + Copy> Layer<'_, '_, A> {
     /// Hands out `size` bytes of the data aligned to `align`, zeroed: their offset.
     fn reserve<'r>(&mut self, size: u64, align: u64, of: &'r str) -> Result<u64, ImageError<'r>> {
@@ -713,8 +728,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
             // past it is not an aligned address in every process.
             return Err(ImageError::AlignedPastPage { of, align, page: self.input.page });
         }
-        let at = (self.image.data.len() as u64)
-            .checked_next_multiple_of(align)
+        let at = aligned_offset(self.image.data.len(), align)
             .ok_or(ImageError::PastAddressSpace { of, size })?;
         let Some(end) = at.checked_add(size.max(1)) else {
             return Err(ImageError::PastAddressSpace { of, size });
@@ -838,7 +852,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
             let at = self.reserve(datum.bytes.len() as u64, u64::from(datum.align), record.name)?;
             place::place_datum(&datum, bounds, &addresses, &mut self.scratch)
                 .map_err(|why| ImageError::Datum { of: record.name, why })?;
-            self.image.data[at as usize..at as usize + self.scratch.len()].copy_from_slice(&self.scratch);
+            write_at(&mut self.image.data, at, &self.scratch, record.name)?;
             self.absolute(datum.fixups.iter(), at, classes, record.name)?;
             self.image.datums.push((datum.id, at));
             addresses.push(self.bases.data + at);
@@ -867,7 +881,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
             if self.image.statics.len() <= number {
                 self.image.statics.resize(number + 1, None);
             }
-            self.image.statics[number] = Some(match thread_local {
+            let location = match thread_local {
                 false => StaticAt::Data(self.reserve(record.size, u64::from(record.align), record.name)?),
                 true => {
                     if !record.align.is_power_of_two() || u64::from(record.align) > self.input.page {
@@ -887,10 +901,15 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                     if !var.fits_layout() {
                         return Err(ImageError::PastAddressSpace { of: record.name, size: record.size });
                     }
+                    let index = u32::try_from(self.image.tls.len()).map_err(|_| ImageError::Count {
+                        what: "thread-locals", count: self.image.tls.len() as u64,
+                    })?;
                     self.image.tls.push(var);
-                    StaticAt::Tls(self.image.tls.len() as u32 - 1)
+                    StaticAt::Tls(index)
                 }
-            });
+            };
+            let slot = self.image.statics.get_mut(number).ok_or(ImageError::StaticNoPlace { number: def.number })?;
+            *slot = Some(location);
             statics.push(record);
         }
         // Place precisely the records whose lengths were reserved above.
@@ -901,12 +920,12 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                 // Zeroes are what the data holds already.
                 continue;
             }
-            let at = match self.image.statics[def.number as usize] {
+            let at = match self.image.statics.get(def.number as usize).copied().flatten() {
                 Some(StaticAt::Data(at)) => at,
                 // A thread-local's initial bytes, which each thread's copy is made of.
                 Some(StaticAt::Tls(var)) => {
                     let at = self.reserve(record.size, u64::from(record.align), record.name)?;
-                    let var = &mut self.image.tls[var as usize];
+                    let var = self.image.tls.get_mut(var as usize).ok_or(ImageError::TlsShape)?;
                     (var.init, var.init_len) = (at, record.size);
                     at
                 }
@@ -914,7 +933,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
             };
             place::place_static(&record, &bounds, &addresses, &mut self.scratch)
                 .map_err(|why| ImageError::Static { of: record.name, why })?;
-            self.image.data[at as usize..at as usize + self.scratch.len()].copy_from_slice(&self.scratch);
+            write_at(&mut self.image.data, at, &self.scratch, record.name)?;
             self.absolute(record.fixups.iter(), at, &classes, record.name)?;
         }
         Ok(())
@@ -943,8 +962,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                 return Err(ImageError::AlignedPastPage { of: record.name, align, page: self.input.page });
             }
             // As the core's area hands ranges out: each after the last, aligned.
-            let at = (self.image.area.len() as u64)
-                .checked_next_multiple_of(align)
+            let at = aligned_offset(self.image.area.len(), align)
                 .ok_or(ImageError::EndsPastAddressSpace { of: record.name })?;
             let Some(end) = at.checked_add(bind.len) else {
                 return Err(ImageError::EndsPastAddressSpace { of: record.name });
@@ -985,7 +1003,10 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
             }
             place::place(&record, &pool, address, &bounds, &addresses, &mut self.scratch)
                 .map_err(|why| ImageError::Place { of: record.name, why })?;
-            self.image.area[at as usize..end].copy_from_slice(&self.scratch);
+            if self.scratch.len() as u64 != bind.len {
+                return Err(ImageError::BindLength { of: record.name, placed: self.scratch.len() as u64, said: bind.len });
+            }
+            write_at(&mut self.image.area, at, &self.scratch, record.name)?;
             self.image.fixes.extend_from_slice(&fixes);
             let frame = match &record.unwind {
                 None => None,
@@ -1017,7 +1038,7 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                         .map_err(|why| ImageError::Unwind { of: record.name, why });
                     let entry = made.and_then(|made| {
                         let entry = self.reserve(scratch.len() as u64, 8, record.name)?;
-                        self.image.data[entry as usize..entry as usize + scratch.len()].copy_from_slice(&scratch);
+                        write_at(&mut self.image.data, entry, &scratch, record.name)?;
                         Ok((entry, made))
                     });
                     self.scratch = scratch;
@@ -1030,7 +1051,10 @@ impl<A: Allocator + Copy> Layer<'_, '_, A> {
                     if let Some(at) = made.lsda {
                         fixes.push(Fix { data: true, at: entry + at as u64, base: Base::Data });
                     }
-                    Some((entry, made.fde as u32))
+                    let fde = u32::try_from(made.fde).map_err(|_| ImageError::Unwind {
+                        of: record.name, why: FrameError::EntryTooLong,
+                    })?;
+                    Some((entry, fde))
                 }
             };
             self.image.bodies.push(BodyAt {
@@ -1160,17 +1184,16 @@ struct In<'a> {
 
 impl<'a> In<'a> {
     fn take(&mut self, len: usize, what: &'static str) -> Result<&'a [u8], ImageError<'a>> {
-        let end = self.at.checked_add(len).filter(|end| *end <= self.bytes.len());
-        let Some(end) = end else {
-            return Err(ImageError::Ends { what, at: self.at, len: self.bytes.len() });
-        };
-        let taken = &self.bytes[self.at..end];
+        let error = ImageError::Ends { what, at: self.at, len: self.bytes.len() };
+        let end = self.at.checked_add(len).ok_or(error)?;
+        let taken = self.bytes.get(self.at..end).ok_or(error)?;
         self.at = end;
         Ok(taken)
     }
 
     fn u8(&mut self, what: &'static str) -> Result<u8, ImageError<'a>> {
-        Ok(self.take(1, what)?[0])
+        self.take(1, what)?.first().copied()
+            .ok_or(ImageError::Ends { what, at: self.at, len: self.bytes.len() })
     }
 
     fn flag(&mut self, what: &'static str) -> Result<bool, ImageError<'a>> {
@@ -1519,13 +1542,16 @@ impl Image {
             let add = match fix.base {
                 Base::Code => bases.code,
                 Base::Data => bases.data.wrapping_sub(DATA),
-                Base::Outside(at) => bases.outside[at as usize],
+                Base::Outside(at) => bases.outside.get(at as usize).copied()
+                    .ok_or(ImageError::FixUnlisted { base: fix.base })?,
                 Base::TlsThunk => bases.tls_thunk,
-                Base::Tls(at) => bases.tls[at as usize],
+                Base::Tls(at) => bases.tls.get(at as usize).copied()
+                    .ok_or(ImageError::FixUnlisted { base: fix.base })?,
             };
             let bytes = if fix.data { &mut self.data } else { &mut self.area };
             let at = fix.at as usize;
-            let field = &mut bytes[at..at + 8];
+            let field = bytes.get_mut(at..).and_then(|tail| tail.get_mut(..8))
+                .ok_or(ImageError::FixPastBytes { at: fix.at })?;
             let mut word = [0; 8];
             word.copy_from_slice(field);
             field.copy_from_slice(&u64::from_le_bytes(word).wrapping_add(add).to_le_bytes());

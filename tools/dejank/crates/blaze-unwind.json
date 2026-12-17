@@ -14,6 +14,15 @@
         "crates/blaze-unwind/Cargo.toml",
         "crates/blaze-unwind/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H218",
+      "severity": "P1",
+      "summary": "Prevent duplicate Mach-O entry starts, reject invalid LSDA encodings and handle ELF header allocation failure.",
+      "mechanism": "Validate empty rows but omit them from compact pages, personality and LSDA tables. Decode pointer formats in the CIE even without an FDE payload. Reserve each fixed-size ELF output increment fallibly and roll back incomplete headers.",
+      "files": [
+        "crates/blaze-unwind/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -24,6 +33,7 @@
   },
   "conclusions": [
     "Both exporter configurations can build unwind indexes independently of the native linker.",
-    "blaze-native re-exports the shared API."
+    "blaze-native re-exports the shared API.",
+    "H218 static review covered all of src/lib.rs. ELF zero-range FDEs retain their count, a zero record length terminates the walk, and Mach-O empty rows contribute no coverage. No shared atomics or process resources are present."
   ]
 }

@@ -16,6 +16,17 @@
         "crates/blaze-record/src/list.rs",
         "crates/blaze-record/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H218",
+      "severity": "P1",
+      "summary": "Remove Stage-0 slice dependencies and panic paths in list traversal, chain bounds and counters.",
+      "mechanism": "Check each split and the minimum bytes per read before traversal. Share checked name decoding with the iterator. Keep the unit-returning writers fail-fast so a failed append cannot be mistaken for an earlier record. Treat invalid chain dimensions as full before slot arithmetic. Zero-extend key lengths and make counter wrap explicit.",
+      "files": [
+        "crates/blaze-record/src/chain.rs",
+        "crates/blaze-record/src/keys.rs",
+        "crates/blaze-record/src/list.rs"
+      ]
     }
   ],
   "open": [],
@@ -26,6 +37,7 @@
   },
   "conclusions": [
     "Read-list base validation, checked lengths/counts, iterator completeness, and lookup tallies were hardened in H39 (#3920).",
-    "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt confirmed zero framing, version, or serialization mismatches (#3966)."
+    "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt confirmed zero framing, version, or serialization mismatches (#3966).",
+    "H218 static audit found no shared publication or process I/O. Relaxed atomic increments and swaps count independent statistics on ARM64. Read-list decoding allocates nothing and consumes at least four bytes per name, including empty names. Public signatures and valid wire bytes are unchanged."
   ]
 }

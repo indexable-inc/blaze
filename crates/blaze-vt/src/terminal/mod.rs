@@ -202,7 +202,7 @@ pub struct Caps {
     pub title: usize,
     /// Titles CSI 22 t can push.
     pub title_stack: usize,
-    /// OSC 7's URL (ghostty truncates at 4096, stream_terminal.zig `reportPwd`).
+    /// Maximum bytes in an OSC 7 URL or a host-supplied working directory.
     pub pwd: usize,
 }
 
@@ -414,6 +414,15 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         alloc: Alloc<'a>,
         plant: P,
     ) -> Result<Terminal<'a, P>, AllocFailure> {
+        // A caller may raise the defaults, but even usize::MAX must leave finite budgets.
+        let mut opts = opts;
+        opts.caps.osc = opts.caps.osc.min(64 << 20);
+        opts.caps.replies = opts.caps.replies.min(64 << 20);
+        opts.caps.effects = opts.caps.effects.min(1 << 16);
+        opts.caps.effect_bytes = opts.caps.effect_bytes.min(64 << 20);
+        opts.caps.title = opts.caps.title.min(crate::osc::MAX_BUF - 1);
+        opts.caps.title_stack = opts.caps.title_stack.min(4096);
+        opts.caps.pwd = opts.caps.pwd.min(Caps::DEFAULT.pwd);
         let cols = usize::from(opts.cols.max(1));
         let rows = usize::from(opts.rows.max(1));
         let primary = Screen::new(
@@ -464,8 +473,20 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         Ok(t)
     }
 
+    /// A host can edit the cursor or resize a screen directly via screen_mut.
+    pub(crate) fn valid_geometry(&self) -> bool {
+        let invalid = |s: &Screen<'a, P>| {
+            s.cols() != self.cols || s.rows() != self.rows || s.pages.total() < self.rows
+                || s.cursor.x >= self.cols || s.cursor.y >= self.rows
+        };
+        !invalid(&self.primary) && !self.alternate.as_ref().is_some_and(invalid)
+    }
+
     /// Feeds bytes from the program.
     pub fn feed(&mut self, bytes: &[u8]) {
+        if !self.valid_geometry() {
+            return self.unsupported();
+        }
         let mut parser = core::mem::replace(&mut self.parser, Parser::new());
         parser.feed(bytes, self);
         self.parser = parser;
@@ -496,19 +517,17 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
 
     /// The screen shown.
     pub fn screen(&self) -> &Screen<'a, P> {
-        match (self.active, &self.alternate) {
-            (Which::Alternate, Some(alt)) => alt,
-            (Which::Primary, _) => &self.primary,
-            (Which::Alternate, None) => unreachable!("active alternate screen must exist"),
+        match self.active {
+            Which::Primary => &self.primary,
+            Which::Alternate => self.alternate.as_ref().unwrap_or(&self.primary),
         }
     }
 
     /// The screen shown, writable.
     pub fn screen_mut(&mut self) -> &mut Screen<'a, P> {
-        match (self.active, &mut self.alternate) {
-            (Which::Alternate, Some(alt)) => alt,
-            (Which::Primary, _) => &mut self.primary,
-            (Which::Alternate, None) => unreachable!("active alternate screen must exist"),
+        match self.active {
+            Which::Primary => &mut self.primary,
+            Which::Alternate => self.alternate.as_mut().unwrap_or(&mut self.primary),
         }
     }
 
@@ -567,6 +586,15 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     pub(crate) fn draft_for_restore(&self) -> Result<Self, AllocFailure> {
         let opts = Opts { cols: self.cols as u16, rows: self.rows as u16, ..self.opts };
         let mut draft = Self::new_planted(opts, self.alloc, self.plant)?;
+        // A snapshot can omit the alternate. If the host resized it independently,
+        // its pages cannot be reused to retain lost pin handles at commit.
+        if self.alternate.as_ref().is_some_and(|alt| {
+            alt.pins_tracked() != 0
+                && (alt.cols() != self.cols || alt.rows() != self.rows || alt.pages.total() < self.rows)
+        }) {
+            draft.switch_screen_for_restore(Which::Alternate)?;
+            draft.switch_screen_for_restore(Which::Primary)?;
+        }
         draft.focused = self.focused;
         draft.color_scheme = self.color_scheme;
         draft.colors = self.colors.clone();
@@ -628,7 +656,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     }
 
     pub fn active(&self) -> Which {
-        self.active
+        if self.alternate.is_some() { self.active } else { Which::Primary }
     }
 
     pub fn modes(&self) -> &ModeState {
@@ -663,9 +691,9 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     pub fn stats(&self) -> (Stats, ScreenStats) {
         let mut s = self.primary.stats;
         if let Some(alt) = &self.alternate {
-            s.styles_refused += alt.stats.styles_refused;
-            s.ext_refused += alt.stats.ext_refused;
-            s.alloc_failed += alt.stats.alloc_failed;
+            s.styles_refused = s.styles_refused.saturating_add(alt.stats.styles_refused);
+            s.ext_refused = s.ext_refused.saturating_add(alt.stats.ext_refused);
+            s.alloc_failed = s.alloc_failed.saturating_add(alt.stats.alloc_failed);
             if s.first_failure.is_none() {
                 s.first_failure = alt.stats.first_failure;
             }
@@ -709,6 +737,9 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
 
     /// Sets the working directory (OSC 7 sets it from a local URL's path).
     pub fn set_pwd(&mut self, pwd: &[u8]) {
+        if pwd.len() > self.opts.caps.pwd || pwd.contains(&0) {
+            return self.unsupported();
+        }
         let additional = pwd.len().saturating_sub(self.pwd.len());
         if let Err(f) = self.pwd.try_reserve(additional) {
             self.primary.note(crate::screen::Refused::Alloc(f));
@@ -764,7 +795,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
 
     /// Which kitty storage belongs to the screen shown.
     pub fn screen_key(&self) -> ScreenKey {
-        match self.active {
+        match self.active() {
             Which::Primary => ScreenKey::Primary,
             Which::Alternate => ScreenKey::Alternate,
         }
@@ -805,25 +836,25 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     pub fn clipboard_reply(&mut self, clipboard: Clipboard, contents: &[u8]) {
         let engine = blaze_base64::STANDARD;
         let Some(n) = engine.encoded_len(contents.len()) else {
-            self.stats.replies_dropped += 1;
+            self.stats.replies_dropped = self.stats.replies_dropped.saturating_add(1);
             return;
         };
         // OSC 52 adds ESC ] 52 ; kind ; and ST around the encoded bytes.
         let remaining = self.opts.caps.replies.saturating_sub(self.replies.len());
         if remaining < 9 || n > remaining - 9 {
-            self.stats.replies_dropped += 1;
+            self.stats.replies_dropped = self.stats.replies_dropped.saturating_add(1);
             return;
         }
         let mut enc: Vec<u8, Alloc<'a>> = Vec::new_in(self.alloc);
         if enc.try_reserve(n).is_err() {
-            self.stats.replies_dropped += 1;
+            self.stats.replies_dropped = self.stats.replies_dropped.saturating_add(1);
             return;
         }
         enc.resize(n, 0);
         match engine.encode_into(contents, &mut enc) {
             Ok(w) => enc.truncate(w),
             Err(_) => {
-                self.stats.replies_dropped += 1;
+                self.stats.replies_dropped = self.stats.replies_dropped.saturating_add(1);
                 return;
             }
         }
@@ -884,7 +915,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         let rows = self.rows;
         let s = self.screen_mut();
         let all = s.all_dirty;
-        for y in 0..rows {
+        for y in 0..rows.min(s.rows()).min(s.pages.total()) {
             let r = s.r(y);
             let row = s.pages.row_mut(r);
             if row.dirty {
@@ -900,7 +931,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
 
     fn effect(&mut self, e: Effect) {
         if !self.effects.push(e, self.opts.caps.effects) {
-            self.stats.effects_dropped += 1;
+            self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
         }
     }
 
@@ -918,14 +949,14 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
                 Some(span) => *s = span,
                 None => {
                     self.effects.bytes.truncate(mark);
-                    self.stats.effects_dropped += 1;
+                    self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
                     return;
                 }
             }
         }
         if !self.effects.push(make(spans), caps.effects) {
             self.effects.bytes.truncate(mark);
-            self.stats.effects_dropped += 1;
+            self.stats.effects_dropped = self.stats.effects_dropped.saturating_add(1);
         }
     }
 
@@ -938,7 +969,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
         let start = self.replies.len();
         if encode(&mut self.replies).is_err() || self.replies.len() > self.opts.caps.replies {
             self.replies.truncate(start);
-            self.stats.replies_dropped += 1;
+            self.stats.replies_dropped = self.stats.replies_dropped.saturating_add(1);
         }
     }
 
@@ -950,7 +981,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
                 || self.replies.try_reserve(p.len()).is_err()
             {
                 self.replies.truncate(start);
-                self.stats.replies_dropped += 1;
+                self.stats.replies_dropped = self.stats.replies_dropped.saturating_add(1);
                 return;
             }
             self.replies.extend_from_slice(p);
@@ -958,7 +989,7 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     }
 
     fn unsupported(&mut self) {
-        self.stats.unsupported += 1;
+        self.stats.unsupported = self.stats.unsupported.saturating_add(1);
     }
 
     // ---- the screen shown ------------------------------------------------------------------
@@ -970,10 +1001,9 @@ impl<'a, P: Planted<VtPlant>> Terminal<'a, P> {
     /// The APC state and the screen shown, as kitty graphics takes it.
     fn kitty_split(&mut self) -> (&mut Apc<'a>, KittyScreen<'_, 'a, P>, ScreenKey) {
         let key = self.screen_key();
-        let screen = match (self.active, &mut self.alternate) {
-            (Which::Alternate, Some(alt)) => alt,
-            (Which::Primary, _) => &mut self.primary,
-            (Which::Alternate, None) => unreachable!("active alternate screen must exist"),
+        let screen = match self.active {
+            Which::Primary => &mut self.primary,
+            Which::Alternate => self.alternate.as_mut().unwrap_or(&mut self.primary),
         };
         (&mut self.apc, KittyScreen { screen, cell_px: self.opts.cell_px }, key)
     }

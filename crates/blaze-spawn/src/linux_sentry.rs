@@ -28,15 +28,10 @@ use core::fmt::Write as _;
 use blaze_ids::ContentId;
 use blaze_own::{ABTreeMap, ABox, ADeque, ARc, Alloc};
 
-#[inline]
-fn ignore_err<T, E>(res: Result<T, E>) {
-    if res.is_err() {}
-}
-
 use crate::digest::{dir_digest, file_digest};
 use crate::el1_stub::{GuestTrapCause, decode_esr_el1};
 use crate::elf64::{
-    ElfError, LINUX_PAGE_SIZE, ProcessImage, build_process_image, page_align_down, page_align_up,
+    ElfError, LINUX_PAGE_SIZE, ProcessImage, build_process_image, page_align_up,
 };
 use crate::guarded::{GuardedString, GuardedVec};
 use crate::linux_abi::{
@@ -50,9 +45,10 @@ use crate::linux_abi::{
     FIONCLEX, FIONREAD, FUTEX_BITSET_MATCH_ANY, FUTEX_CMD_MASK, FUTEX_CMP_REQUEUE, FUTEX_REQUEUE,
     FUTEX_WAIT, FUTEX_WAIT_BITSET, FUTEX_WAKE, FUTEX_WAKE_BITSET, LinuxCloneArgs, LinuxEpollEvent,
     LinuxIovec, LinuxItimerspec, LinuxMsghdr, LinuxPollfd, LinuxSigAction, LinuxStat, LinuxSysinfo,
-    LinuxTermios, LinuxTimespec, LinuxUtsname, LinuxWinsize, MADV_DONTDUMP, MADV_DONTFORK,
+    LinuxTermios, LinuxTimespec, LinuxUtsname, LinuxWinsize, MADV_DONTDUMP,
     MADV_DONTNEED, MADV_FREE, MADV_HUGEPAGE, MADV_NOHUGEPAGE, MADV_NORMAL, MADV_RANDOM,
-    MADV_SEQUENTIAL, MADV_WILLNEED, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY,
+    MADV_SEQUENTIAL, MADV_WILLNEED, MAP_ANONYMOUS, MAP_FIXED_NOREPLACE, MAP_PRIVATE, O_ACCMODE,
+    O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY,
     O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY, POLLERR, POLLHUP, POLLIN,
     POLLNVAL, POLLOUT, PR_GET_DUMPABLE, PR_GET_NAME, PR_GET_NO_NEW_PRIVS, PR_GET_PDEATHSIG,
     PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS, PR_SET_PDEATHSIG, PR_SET_VMA, PROT_EXEC,
@@ -60,8 +56,7 @@ use crate::linux_abi::{
     SEEK_END, SEEK_SET, SHUT_RD, SHUT_RDWR, SHUT_WR, SIG_BLOCK, SIG_DFL, SIG_IGN, SIG_SETMASK,
     SIG_UNBLOCK, SIGKILL, SIGSEGV, SIGSTOP, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_TYPE_MASK, TCGETS,
     TCSETS, TCSETSF, TCSETSW, TFD_TIMER_ABSTIME, TIOCGPGRP, TIOCGWINSZ, TIOCSPGRP, TIOCSWINSZ,
-    WNOHANG, encode_linux_dirent64, i64_to_u64, low_i32, low_u32, neg_errno, u32_to_u64,
-    u64_to_i64,
+    WNOHANG, encode_linux_dirent64, i64_to_u64, low_i32, low_u32, neg_errno, u64_to_i64,
 };
 use crate::linux_vm::{
     Aarch64Regs, CowVfs, EpollInterest, FdSlot, FileDescId, GuestAddressSpace, MAX_EPOLL_INTERESTS,
@@ -89,6 +84,8 @@ pub const MAX_IOV_COUNT: usize = 1024;
 pub const MAX_POLL_FDS: usize = 1024;
 pub const MAX_SIGNALS: usize = 64;
 
+const MAX_NET_BYTES: usize = 1024 * 1024;
+const MAX_SOCKADDR_LEN: usize = 128;
 const MSG_PEEK: u32 = 0x02;
 const MSG_DONTWAIT: u32 = 0x40;
 const MSG_NOSIGNAL: u32 = 0x4000;
@@ -223,6 +220,16 @@ struct ThreadStateRec<'a> {
     pdeathsig: u32,
     name: [u8; 16],
     signal_frames: GuardedVec<'a, SavedSignalFrame>,
+    socket_change: Option<SocketChange<'a>>,
+}
+
+// Keep the operation's original bytes until the proxy acknowledges it.
+#[derive(Clone, Debug)]
+enum SocketChange<'a> {
+    Bind(GuardedVec<'a, u8>),
+    Listen(i32),
+    Connect(GuardedVec<'a, u8>),
+    Shutdown(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -249,6 +256,28 @@ struct ProcessRec<'a> {
     vfork_parent_tid: Option<u32>,
 }
 
+// The task can disappear during exit. Keep proxy close obligations
+// and the effect to deliver afterwards outside the thread table.
+#[derive(Clone, Debug)]
+struct ProxySockets<'a> {
+    confirmed: ABTreeMap<'a, FileDescId, SocketId>,
+    // Each of at most MAX_SOCKETS confirmed descriptions queues once.
+    // A failed accept queues its peer instead of installing it.
+    closing: GuardedVec<'a, SocketId>,
+    after_close: Option<(u32, SentryEffect<'a>)>,
+}
+
+impl<'a> ProxySockets<'a> {
+    fn drain(&mut self, tid: u32, effect: SentryEffect<'a>) -> SentryEffect<'a> {
+        if let Some(sock_id) = self.closing.pop() {
+            self.after_close = Some((tid, effect));
+            SentryEffect::Net { tid, op: NetOp::Close { sock_id } }
+        } else {
+            effect
+        }
+    }
+}
+
 /// Complete O(1) Copy-on-Write snapshot of a [`LinuxSentry`], enabling ~5ms warm-process forks,
 /// hibernation, and deterministic replay.
 ///
@@ -256,6 +285,7 @@ struct ProcessRec<'a> {
 /// the immutable VFS base tree — zero eager page copying!
 #[derive(Clone, Debug)]
 pub struct SentrySnapshot<'a> {
+    initialization: Result<(), LinuxSentryError>,
     step_key: ContentId,
     machine: Machine,
     net_policy: NetPolicy,
@@ -274,7 +304,7 @@ pub struct SentrySnapshot<'a> {
     next_desc_id: u64,
     next_pipe_id: u64,
     next_sock_id: u64,
-    external_sockets: usize,
+    proxy: ProxySockets<'a>,
     virtual_ns: u64,
     prng_counter: u64,
     stdin_buf: ADeque<'a, u8>,
@@ -294,6 +324,7 @@ pub struct SentrySnapshot<'a> {
 #[derive(Debug)]
 pub struct LinuxSentry<'a> {
     alloc: Alloc<'a>,
+    initialization: Result<(), LinuxSentryError>,
     step_key: ContentId,
     machine: Machine,
     net_policy: NetPolicy,
@@ -314,7 +345,7 @@ pub struct LinuxSentry<'a> {
     next_desc_id: u64,
     next_pipe_id: u64,
     next_sock_id: u64,
-    external_sockets: usize,
+    proxy: ProxySockets<'a>,
     virtual_ns: u64,
     prng_counter: u64,
     stdin_buf: ADeque<'a, u8>,
@@ -327,14 +358,27 @@ pub struct LinuxSentry<'a> {
 
 impl<'a> LinuxSentry<'a> {
     /// Creates an empty kernel-less Linux AArch64 Sentry ready to seed VFS files and load an ELF64 image.
+    /// Invalid options are reported by [`Self::spawn_root_elf`] before loading any guest image.
     pub fn new(opts: LinuxSentryOpts<'_, 'a>) -> LinuxSentry<'a> {
+        let initialization = if opts.cwd.len() >= MAX_PATH_LEN {
+            Err(LinuxSentryError::VfsError(crate::linux_abi::ENAMETOOLONG))
+        } else if !crate::guest_path_ok(opts.cwd)
+            || !opts.machine.is_valid() || opts.machine.cpus > 64
+            || !matches!(opts.machine.page, 4096 | 16384 | 65536)
+            || opts.machine.memory.checked_rem(u64::from(opts.machine.page)) != Some(0)
+        {
+            Err(LinuxSentryError::VfsError(EINVAL))
+        } else {
+            Ok(())
+        };
         let alloc = opts.alloc;
         let mut vfs = CowVfs::new(alloc);
-        if opts.cwd != "/" {
+        if initialization.is_ok() && opts.cwd != "/" {
             vfs.seed_base_dir(opts.cwd, false);
         }
         LinuxSentry {
             alloc,
+            initialization,
             step_key: opts.step_key,
             machine: opts.machine,
             net_policy: opts.net_policy,
@@ -353,7 +397,11 @@ impl<'a> LinuxSentry<'a> {
             next_desc_id: 1,
             next_pipe_id: 1,
             next_sock_id: 1,
-            external_sockets: 0,
+            proxy: ProxySockets {
+                confirmed: ABTreeMap::new_in(alloc),
+                closing: GuardedVec::new_in(alloc),
+                after_close: None,
+            },
             virtual_ns: 0,
             prng_counter: 0,
             stdin_buf: ADeque::new_in(alloc),
@@ -445,7 +493,27 @@ impl<'a> LinuxSentry<'a> {
         envp: &[&str],
         cwd: &str,
     ) -> Result<Aarch64Regs, LinuxSentryError> {
-        let random = self.next_random_16();
+        self.initialization?;
+        if self.next_pid != GUEST_PID || self.next_desc_id.checked_add(3).is_none()
+            || self.next_fd_table == u64::MAX
+        {
+            return Err(LinuxSentryError::TooManyProcesses);
+        }
+        if exec_path.len() >= MAX_PATH_LEN || cwd.len() >= MAX_PATH_LEN {
+            return Err(LinuxSentryError::VfsError(crate::linux_abi::ENAMETOOLONG));
+        }
+        if !crate::guest_path_ok(exec_path) || !crate::guest_path_ok(cwd) {
+            return Err(LinuxSentryError::VfsError(EINVAL));
+        }
+        if argv.len() > MAX_EXEC_ARGS || envp.len() > MAX_EXEC_ARGS {
+            return Err(LinuxSentryError::VfsError(crate::linux_abi::E2BIG));
+        }
+        let cwd = self.vfs.resolve_path("/", cwd, true).map_err(LinuxSentryError::VfsError)?;
+        let dir = self.vfs.lookup_raw(cwd.as_str()).ok_or(LinuxSentryError::VfsError(ENOENT))?;
+        if dir.kind != VfsEntryKind::Dir {
+            return Err(LinuxSentryError::VfsError(ENOTDIR));
+        }
+        let (random, next_counter) = self.next_random_16().map_err(LinuxSentryError::VfsError)?;
         let probe = with alloc = self.alloc {
             crate::elf64::load_elf64(elf_bytes, crate::elf64::DEFAULT_PIE_BASE, LINUX_PAGE_SIZE)
         }
@@ -464,15 +532,19 @@ impl<'a> LinuxSentry<'a> {
                 };
                 self.read_log.record_read(resolved_interp.as_str(), file_digest(entry.bytes.as_slice()))
                     .map_err(|e| LinuxSentryError::VfsError(e.to_u16()))?;
-                Some(entry.bytes.clone())
+                if entry.kind != VfsEntryKind::File || entry.mode & 0o111 == 0 {
+                    return Err(LinuxSentryError::VfsError(EACCES));
+                }
+                Some(entry.bytes.as_slice())
             }
             None => None,
         };
 
+        drop(probe);
         let image = with alloc = self.alloc {
             build_process_image(
                 elf_bytes,
-                interp_bytes.as_ref().map(GuardedVec::as_slice),
+                interp_bytes,
                 exec_path,
                 argv,
                 envp,
@@ -484,9 +556,13 @@ impl<'a> LinuxSentry<'a> {
         .map_err(LinuxSentryError::Elf)?;
 
         let mut space = GuestAddressSpace::new(self.alloc);
+        let limit = u64::try_from(space.max_resident_pages).map_err(|_| LinuxSentryError::VfsError(ENOMEM))?;
+        let pages = (self.machine.memory / LINUX_PAGE_SIZE).min(limit);
+        space.max_resident_pages = usize::try_from(pages).map_err(|_| LinuxSentryError::VfsError(ENOMEM))?;
         Self::install_process_image(&mut space, &image, exec_path)
             .map_err(LinuxSentryError::VfsError)?;
 
+        self.prng_counter = next_counter;
         let pid = self.alloc_pid();
         self.root_pid = pid;
 
@@ -530,7 +606,7 @@ impl<'a> LinuxSentry<'a> {
             pgid: pid,
             sid: pid,
             umask: 0o022,
-            cwd: GuardedString::from_str_in(cwd, self.alloc),
+            cwd,
             exec_path: GuardedString::from_str_in(exec_path, self.alloc),
             argv: argv_owned,
             addr_space: ARc::new_in(space, self.alloc),
@@ -551,8 +627,9 @@ impl<'a> LinuxSentry<'a> {
         };
         let mut name = [0u8; 16];
         let base_name = exec_path.rsplit('/').next().unwrap_or("guest").as_bytes();
-        let copy_len = base_name.len().min(15);
-        name[..copy_len].copy_from_slice(&base_name[..copy_len]);
+        for (dst, &src) in name.iter_mut().take(15).zip(base_name) {
+            *dst = src;
+        }
 
         self.threads.insert(
             pid,
@@ -573,6 +650,7 @@ impl<'a> LinuxSentry<'a> {
                 pdeathsig: 0,
                 name,
                 signal_frames: GuardedVec::new_in(self.alloc),
+                socket_change: None,
             },
         );
         self.active_tid = pid;
@@ -582,6 +660,7 @@ impl<'a> LinuxSentry<'a> {
     /// Captures an O(1) COW snapshot of the entire Sentry state (guest frames & base VFS shared via `ARc`).
     pub fn snapshot(&self) -> SentrySnapshot<'a> {
         SentrySnapshot {
+            initialization: self.initialization,
             step_key: self.step_key,
             machine: self.machine,
             net_policy: self.net_policy,
@@ -600,7 +679,7 @@ impl<'a> LinuxSentry<'a> {
             next_desc_id: self.next_desc_id,
             next_pipe_id: self.next_pipe_id,
             next_sock_id: self.next_sock_id,
-            external_sockets: self.external_sockets,
+            proxy: self.proxy.clone(),
             virtual_ns: self.virtual_ns,
             prng_counter: self.prng_counter,
             stdin_buf: self.stdin_buf.clone(),
@@ -614,6 +693,7 @@ impl<'a> LinuxSentry<'a> {
 
     /// Restores `self` cleanly from an O(1) COW [`SentrySnapshot`].
     pub fn restore_from(&mut self, snap: &SentrySnapshot<'a>) {
+        self.initialization = snap.initialization;
         self.step_key = snap.step_key;
         self.machine = snap.machine;
         self.net_policy = snap.net_policy;
@@ -632,7 +712,7 @@ impl<'a> LinuxSentry<'a> {
         self.next_desc_id = snap.next_desc_id;
         self.next_pipe_id = snap.next_pipe_id;
         self.next_sock_id = snap.next_sock_id;
-        self.external_sockets = snap.external_sockets;
+        self.proxy = snap.proxy.clone();
         self.virtual_ns = snap.virtual_ns;
         self.prng_counter = snap.prng_counter;
         self.stdin_buf = snap.stdin_buf.clone();
@@ -663,6 +743,25 @@ impl<'a> LinuxSentry<'a> {
 
     /// Advances the state machine by one EL0 trap (syscall, page fault, or counter trap).
     pub fn step(&mut self, input: &TrapInput) -> SentryEffect<'a> {
+        let tid = self.active_tid;
+        if self.proxy.after_close.is_some() {
+            return SentryEffect::Fault {
+                tid, signal: SIGKILL, addr: 0, reason: "trap before proxy close acknowledgement",
+            };
+        }
+        let effect = self.handle_trap(input);
+        self.proxy.drain(tid, effect)
+    }
+
+    fn handle_trap(&mut self, input: &TrapInput) -> SentryEffect<'a> {
+        if !self.threads.get(&self.active_tid).is_some_and(|t| t.state == ThreadState::Runnable) {
+            return SentryEffect::Fault {
+                tid: self.active_tid,
+                signal: SIGSEGV,
+                addr: 0,
+                reason: "trap without a runnable guest thread",
+            };
+        }
         match *input {
             TrapInput::El1Exception { regs, esr_el1, far_el1 } => {
                 match decode_esr_el1(esr_el1, far_el1) {
@@ -682,11 +781,11 @@ impl<'a> LinuxSentry<'a> {
                         let op2 = (iss >> 17) & 0x7;
                         let op1 = (iss >> 14) & 0x7;
                         let crn = (iss >> 10) & 0xF;
-                        let rt = u8::try_from((iss >> 5) & 0x1F).unwrap_or(0);
+                        let rt = (iss >> 5).to_le_bytes()[0] & 0x1F;
                         let crm = (iss >> 1) & 0xF;
                         if is_read && op0 == 3 && op1 == 3 && crn == 14 && crm == 0 && (op2 == 0 || op2 == 1 || op2 == 2) {
                             let is_freq = op2 == 0;
-                            self.step(&TrapInput::CounterTrap { regs, target_reg: rt, is_freq })
+                            self.handle_trap(&TrapInput::CounterTrap { regs, target_reg: rt, is_freq })
                         } else {
                             SentryEffect::Fault {
                                 tid: self.active_tid,
@@ -711,18 +810,33 @@ impl<'a> LinuxSentry<'a> {
                 }
             }
             TrapInput::CounterTrap { mut regs, target_reg, is_freq } => {
+                let tid = self.active_tid;
+                let Some(pc) = regs.pc.checked_add(4)
+                    .filter(|&pc| pc < crate::elf64::LINUX_USER_END && pc & 3 == 0)
+                else {
+                    return SentryEffect::Fault { tid, signal: SIGSEGV, addr: regs.pc, reason: "invalid counter trap PC" };
+                };
+                if target_reg > 31 {
+                    return SentryEffect::Fault { tid, signal: 4, addr: regs.pc, reason: "invalid counter register" };
+                }
                 let val = if is_freq {
                     VIRTUAL_COUNTER_FREQ_HZ
                 } else {
                     let step_idx = self.virtual_ns / VIRTUAL_NS_PER_STEP;
-                    self.virtual_ns = self.virtual_ns.saturating_add(VIRTUAL_NS_PER_STEP);
-                    step_idx.saturating_mul(VIRTUAL_COUNTER_TICKS_PER_STEP)
+                    let Some(next_ns) = self.virtual_ns.checked_add(VIRTUAL_NS_PER_STEP) else {
+                        return SentryEffect::Fault { tid, signal: SIGKILL, addr: regs.pc, reason: "virtual clock exhausted" };
+                    };
+                    let Some(ticks) = step_idx.checked_mul(VIRTUAL_COUNTER_TICKS_PER_STEP) else {
+                        return SentryEffect::Fault { tid, signal: SIGKILL, addr: regs.pc, reason: "counter exhausted" };
+                    };
+                    self.virtual_ns = next_ns;
+                    ticks
                 };
-                let idx = usize::from(target_reg);
-                if idx < 31 {
-                    regs.x[idx] = val;
+                // Rt=31 denotes XZR, which discards the result.
+                if let Some(dst) = regs.x.get_mut(usize::from(target_reg)) {
+                    *dst = val;
                 }
-                regs.pc = regs.pc.wrapping_add(4);
+                regs.pc = pc;
                 if let Some(t) = self.threads.get_mut(&self.active_tid) {
                     t.regs = regs;
                 }
@@ -738,7 +852,28 @@ impl<'a> LinuxSentry<'a> {
 
     /// Completes a previously emitted [`SentryEffect::Net`] action with the host's [`NetReply`].
     pub fn complete_net_op(&mut self, tid: u32, reply: NetReply<'_>) -> SentryEffect<'a> {
-        let Some(thread) = self.threads.get(&tid).cloned() else {
+        if let Some((owner, effect)) = self.proxy.after_close.take() {
+            if owner != tid {
+                self.proxy.after_close = Some((owner, effect));
+                return SentryEffect::Fault {
+                    tid, signal: SIGKILL, addr: 0, reason: "proxy close reply for wrong task",
+                };
+            }
+            let deferred = if matches!(reply, NetReply::Ok) {
+                effect
+            } else {
+                SentryEffect::Fault {
+                    tid, signal: SIGKILL, addr: 0, reason: "proxy close failed or returned invalid reply",
+                }
+            };
+            return self.proxy.drain(owner, deferred);
+        }
+        let effect = self.finish_net_op(tid, reply);
+        self.proxy.drain(tid, effect)
+    }
+
+    fn finish_net_op(&mut self, tid: u32, reply: NetReply<'_>) -> SentryEffect<'a> {
+        let Some(thread) = self.threads.get_mut(&tid) else {
             return SentryEffect::Fault {
                 tid,
                 signal: SIGSEGV,
@@ -746,9 +881,8 @@ impl<'a> LinuxSentry<'a> {
                 reason: "complete_net_op for unknown tid",
             };
         };
-        let ThreadState::PendingNet { sock_id, fd, buf_va, max_len, addr_va, addrlen_va, op_kind } =
-            thread.state
-        else {
+        let pending = thread.state;
+        let ThreadState::PendingNet { sock_id, fd, op_kind, .. } = pending else {
             return SentryEffect::Fault {
                 tid,
                 signal: SIGSEGV,
@@ -757,62 +891,142 @@ impl<'a> LinuxSentry<'a> {
             };
         };
 
-        // Completion resumes this task and must use its descriptor table.
+        let pid = thread.pid;
+        let change = thread.socket_change.take();
+        let mut accepted = None;
+        if let NetReply::Accepted { peer_sock_id, .. } = &reply {
+            // Proxy IDs need not arrive in order. Never close a live socket
+            // on a duplicate reply, or claim the local socketpair sentinel.
+            if matches!(op_kind, PendingNetKind::Accept { .. }) && peer_sock_id.0 != 0
+                && !self.open_files.iter().any(|(_, desc)| {
+                    matches!(&desc.kind, OpenFileKind::Socket(socket) if socket.sock_id == *peer_sock_id)
+                })
+            {
+                accepted = Some(*peer_sock_id);
+            }
+        }
         self.active_tid = tid;
-        let ret_val: u64 = match reply {
-            NetReply::Errno(e) => {
-                if matches!(op_kind, PendingNetKind::Socket) {
-                    let _ = self.sys_close(thread.pid, fd);
+        let ret_val = if self.lookup_socket_id(pid, fd) != Some(sock_id) {
+            // A shared table may have closed or reused this slot while parked.
+            neg_errno(EBADF)
+        } else {
+            let result = self.apply_net_reply(pid, pending, change, reply, accepted);
+            match result {
+                Ok(value) => value,
+                Err(e) if op_kind == PendingNetKind::Socket => {
+                    let closed = self.sys_close(pid, fd);
+                    if closed == 0 { neg_errno(e) } else { closed }
                 }
-                neg_errno(e)
+                Err(e) => neg_errno(e),
             }
+        };
+        if u64_to_i64(ret_val) < 0 {
+            if let Some(peer) = accepted {
+                self.proxy.closing.push(peer);
+            }
+        }
+        if let Some(t) = self.threads.get_mut(&tid) {
+            t.state = ThreadState::Runnable;
+            t.regs.x[0] = ret_val;
+            let regs_out = t.regs;
+            SentryEffect::Resume { tid, regs: ABox::new_in(regs_out, self.alloc) }
+        } else {
+            SentryEffect::Fault {
+                tid,
+                signal: SIGSEGV,
+                addr: 0,
+                reason: "thread vanished during net completion",
+            }
+        }
+    }
+
+    fn apply_net_reply(
+        &mut self,
+        pid: u32,
+        pending: ThreadState,
+        change: Option<SocketChange<'a>>,
+        reply: NetReply<'_>,
+        accepted: Option<SocketId>,
+    ) -> Result<u64, u16> {
+        use crate::linux_abi::EIO;
+        let ThreadState::PendingNet { sock_id, fd, buf_va, max_len, addr_va, addrlen_va, op_kind } = pending else {
+            return Err(EIO);
+        };
+        match reply {
+            NetReply::Errno(e) => Err(if (1..=4095).contains(&e) { e } else { EIO }),
             NetReply::Ok => match op_kind {
-                PendingNetKind::Socket => i64_to_u64(i64::from(fd)),
-                PendingNetKind::SimpleZero
-                | PendingNetKind::Accept { .. }
-                | PendingNetKind::Send
-                | PendingNetKind::Recv
-                | PendingNetKind::GetSockOpt => 0,
-            },
-            NetReply::Sent { bytes } => u64::try_from(bytes).unwrap_or(0),
-            NetReply::Received { data, src_addr } => {
-                let take = data.len().min(max_len);
-                let write_res = if let Some(proc_rec) = self.processes.get_mut(&thread.pid) {
-                    let space = ARc::make_mut(&mut proc_rec.addr_space);
-                    let r1 = space.write_bytes(buf_va, &data.as_slice()[..take], true);
-                    if r1.is_ok() && addr_va != 0 {
-                        if let Some(src) = src_addr {
-                            ignore_err(write_sockaddr_to_space(
-                                space,
-                                addr_va,
-                                addrlen_va,
-                                src.as_slice(),
-                            ));
-                        }
-                    }
-                    r1
-                } else {
-                    Err(EFAULT)
-                };
-                match write_res {
-                    Ok(()) => u64::try_from(take).unwrap_or(0),
-                    Err(e) => neg_errno(e),
+                PendingNetKind::Socket => {
+                    let id = self.lookup_desc_id(pid, fd).ok_or(EBADF)?;
+                    self.proxy.confirmed.insert(id, sock_id);
+                    Ok(i64_to_u64(i64::from(fd)))
                 }
+                PendingNetKind::SimpleZero => {
+                    let id = self.lookup_desc_id(pid, fd).ok_or(EBADF)?;
+                    let desc = self.open_files.get_mut(&id).ok_or(EBADF)?;
+                    let OpenFileKind::Socket(s) = &mut desc.kind else {
+                        return Err(ENOTSOCK);
+                    };
+                    match change {
+                        Some(SocketChange::Bind(addr)) => {
+                            s.local_addr = addr;
+                            s.bound = true;
+                        }
+                        Some(SocketChange::Connect(addr)) => {
+                            s.peer_addr = addr;
+                            s.connected = true;
+                        }
+                        Some(SocketChange::Listen(_)) => s.listening = true,
+                        Some(SocketChange::Shutdown(how)) => {
+                            s.shutdown_rd |= how != SHUT_WR;
+                            s.shutdown_wr |= how != SHUT_RD;
+                        }
+                        None => {} // setsockopt has no local state.
+                    }
+                    Ok(0)
+                }
+                PendingNetKind::Accept { .. } | PendingNetKind::Send
+                | PendingNetKind::Recv | PendingNetKind::GetSockOpt => Err(EIO),
+            },
+            NetReply::Sent { bytes } => {
+                if op_kind != PendingNetKind::Send || bytes > max_len {
+                    return Err(EIO);
+                }
+                u64::try_from(bytes).map_err(|_| EIO)
             }
-            NetReply::Accepted { .. } if self.external_sockets >= MAX_SOCKETS => neg_errno(EMFILE),
+            NetReply::Received { data, src_addr } => {
+                if op_kind != PendingNetKind::Recv || data.len() > max_len
+                    || src_addr.as_ref().is_some_and(|src| src.len() > MAX_SOCKADDR_LEN)
+                {
+                    return Err(EIO);
+                }
+                let p = self.processes.get_mut(&pid).ok_or(EFAULT)?;
+                let space = ARc::make_mut(&mut p.addr_space);
+                space.write_bytes(buf_va, data.as_slice(), true)?;
+                if addr_va != 0 {
+                    let addr = src_addr.as_ref().map(GuardedVec::as_slice).unwrap_or_default();
+                    write_sockaddr_to_space(space, addr_va, addrlen_va, addr)?;
+                }
+                u64::try_from(data.len()).map_err(|_| EIO)
+            }
             NetReply::Accepted { peer_sock_id, peer_addr } => {
-                let flags = match op_kind {
-                    PendingNetKind::Accept { flags } => flags,
-                    PendingNetKind::Socket
-                    | PendingNetKind::SimpleZero
-                    | PendingNetKind::Send
-                    | PendingNetKind::Recv
-                    | PendingNetKind::GetSockOpt => 0,
+                let PendingNetKind::Accept { flags } = op_kind else {
+                    return Err(EIO);
                 };
-                let (domain, sock_type, protocol) = self
-                    .find_socket_meta(thread.pid, fd)
-                    .unwrap_or((2, 1, 0));
-                let sock_state = VirtualSocketState {
+                if self.proxy.confirmed.len() >= MAX_SOCKETS || self.next_desc_id == u64::MAX {
+                    return Err(EMFILE);
+                }
+                if peer_addr.len() > MAX_SOCKADDR_LEN || accepted != Some(peer_sock_id) {
+                    return Err(EIO);
+                }
+                let next = peer_sock_id.0.checked_add(1).ok_or(EIO)?;
+                let (domain, sock_type, protocol) = self.find_socket_meta(pid, fd).ok_or(EBADF)?;
+                self.find_free_fd(pid, 0)?;
+                if addr_va != 0 {
+                    let p = self.processes.get_mut(&pid).ok_or(EFAULT)?;
+                    let space = ARc::make_mut(&mut p.addr_space);
+                    write_sockaddr_to_space(space, addr_va, addrlen_va, peer_addr.as_slice())?;
+                }
+                let socket = VirtualSocketState {
                     sock_id: peer_sock_id,
                     domain,
                     sock_type,
@@ -826,54 +1040,23 @@ impl<'a> LinuxSentry<'a> {
                     peer_addr: GuardedVec::from_slice_in(peer_addr.as_slice(), self.alloc),
                     rx_buf: ADeque::new_in(self.alloc),
                 };
-                let open_flags = if (flags & SOCK_NONBLOCK) != 0 { O_NONBLOCK } else { 0 };
-                let cloexec = (flags & SOCK_CLOEXEC) != 0;
-                let desc_id = self.alloc_open_file(OpenFileKind::Socket(sock_state), open_flags);
-                self.external_sockets += 1;
-                match self.install_fd(thread.pid, desc_id, cloexec) {
-                    Ok(new_fd) => {
-                        if addr_va != 0 {
-                            if let Some(proc_rec) = self.processes.get_mut(&thread.pid) {
-                                let space = ARc::make_mut(&mut proc_rec.addr_space);
-                                ignore_err(write_sockaddr_to_space(
-                                    space,
-                                    addr_va,
-                                    addrlen_va,
-                                    peer_addr.as_slice(),
-                                ));
-                            }
-                        }
-                        i64_to_u64(i64::from(new_fd))
-                    }
-                    Err(e) => neg_errno(e),
-                }
+                let open_flags = O_RDWR | (flags & SOCK_NONBLOCK);
+                let desc_id = self.alloc_open_file(OpenFileKind::Socket(socket), open_flags);
+                let new_fd = self.install_fd(pid, desc_id, flags & SOCK_CLOEXEC != 0)?;
+                self.proxy.confirmed.insert(desc_id, peer_sock_id);
+                self.next_sock_id = self.next_sock_id.max(next);
+                Ok(i64_to_u64(i64::from(new_fd)))
             }
             NetReply::SockOptValue { optval } => {
-                let res = if let Some(proc_rec) = self.processes.get_mut(&thread.pid) {
-                    let space = ARc::make_mut(&mut proc_rec.addr_space);
-                    write_sockaddr_to_space(space, buf_va, addrlen_va, optval.as_slice())
-                } else {
-                    Err(EFAULT)
-                };
-                match res {
-                    Ok(()) => 0,
-                    Err(e) => neg_errno(e),
+                if op_kind != PendingNetKind::GetSockOpt || optval.len() > max_len {
+                    return Err(EIO);
                 }
-            }
-        };
-
-        let _ = sock_id;
-        if let Some(t) = self.threads.get_mut(&tid) {
-            t.state = ThreadState::Runnable;
-            t.regs.x[0] = ret_val;
-            let regs_out = t.regs;
-            SentryEffect::Resume { tid, regs: ABox::new_in(regs_out, self.alloc) }
-        } else {
-            SentryEffect::Fault {
-                tid,
-                signal: SIGSEGV,
-                addr: 0,
-                reason: "thread vanished during net completion",
+                let p = self.processes.get_mut(&pid).ok_or(EFAULT)?;
+                let space = ARc::make_mut(&mut p.addr_space);
+                let cap = usize::try_from(space.read_u32(addrlen_va)?).map_err(|_| EINVAL)?;
+                let bytes = optval.as_slice().get(..cap.min(optval.len())).ok_or(EIO)?;
+                write_sockaddr_to_space(space, buf_va, addrlen_va, bytes)?;
+                Ok(0)
             }
         }
     }
@@ -924,12 +1107,11 @@ impl<'a> LinuxSentry<'a> {
 
     fn handle_syscall(&mut self, regs: &Aarch64Regs) -> SentryEffect<'a> using alloc: Alloc<'a> {
         let tid = self.active_tid;
-        let Some(pid) = self.threads.get(&tid).map(|t| t.pid) else {
+        let Some(thread) = self.threads.get_mut(&tid) else {
             return SentryEffect::Fault { tid, signal: SIGSEGV, addr: regs.pc, reason: "no active thread" };
         };
-        if let Some(t) = self.threads.get_mut(&tid) {
-            t.regs = *regs;
-        }
+        let pid = thread.pid;
+        thread.regs = *regs;
         self.syscall_count = self.syscall_count.saturating_add(1);
         self.advance_timers();
         self.dispatch_syscall(tid, pid, regs)
@@ -949,7 +1131,7 @@ impl<'a> LinuxSentry<'a> {
             return self.resume_with_x0(tid, neg_errno(ENOSYS));
         };
 
-        // Exhaustive match across all 138 Linux AArch64 syscalls (zero `_ =>` drift!).
+        // Reject unsupported arguments before any guest-visible mutation.
         match syscall {
             // --- VFS & File I/O ---
             Aarch64Syscall::Openat => {
@@ -958,10 +1140,25 @@ impl<'a> LinuxSentry<'a> {
             }
             Aarch64Syscall::Openat2 => {
                 // struct open_how: flags(u64), mode(u64), resolve(u64)
+                if a3 != 24 {
+                    return self.resume_with_x0(tid, neg_errno(if a3 < 24 { EINVAL } else { crate::linux_abi::E2BIG }));
+                }
                 let (flags, mode) = match self.read_guest_u64_pair(pid, a2) {
-                    Ok((f, m)) => (low_u32(f), low_u32(m)),
+                    Ok((f, m)) if f <= u64::from(u32::MAX) && m <= 0o7777 => (low_u32(f), low_u32(m)),
+                    Ok(_) => return self.resume_with_x0(tid, neg_errno(EINVAL)),
                     Err(e) => return self.resume_with_x0(tid, neg_errno(e)),
                 };
+                if mode != 0 && flags & O_CREAT == 0 {
+                    return self.resume_with_x0(tid, neg_errno(EINVAL));
+                }
+                let Some(resolve_va) = a2.checked_add(16) else {
+                    return self.resume_with_x0(tid, neg_errno(EFAULT));
+                };
+                match self.read_guest_u64(pid, resolve_va) {
+                    Ok(0) => {}
+                    Ok(_) => return self.resume_with_x0(tid, neg_errno(crate::linux_abi::EOPNOTSUPP)),
+                    Err(e) => return self.resume_with_x0(tid, neg_errno(e)),
+                }
                 let r = self.sys_openat(pid, low_i32(a0), a1, flags, mode);
                 self.resume_with_x0(tid, r)
             }
@@ -1022,10 +1219,21 @@ impl<'a> LinuxSentry<'a> {
                 self.resume_with_x0(tid, r)
             }
             Aarch64Syscall::Newfstatat => {
+                // AT_NO_AUTOMOUNT (0x800) is implicit in the in-memory VFS.
+                if low_u32(a3) & !(crate::linux_abi::AT_SYMLINK_NOFOLLOW | crate::linux_abi::AT_EMPTY_PATH | 0x800) != 0 {
+                    return self.resume_with_x0(tid, neg_errno(EINVAL));
+                }
                 let r = self.sys_newfstatat(pid, low_i32(a0), a1, a2, low_u32(a3));
                 self.resume_with_x0(tid, r)
             }
             Aarch64Syscall::Statx => {
+                // The two AT_STATX_SYNC_TYPE bits are mutually exclusive.
+                let flags = low_u32(a2);
+                if flags & !(crate::linux_abi::AT_SYMLINK_NOFOLLOW | crate::linux_abi::AT_EMPTY_PATH | 0x6800) != 0
+                    || flags & 0x6000 == 0x6000 || low_u32(a3) & 0x8000_0000 != 0
+                {
+                    return self.resume_with_x0(tid, neg_errno(EINVAL));
+                }
                 let r = self.sys_statx(pid, low_i32(a0), a1, low_u32(a2), a4);
                 self.resume_with_x0(tid, r)
             }
@@ -1038,9 +1246,14 @@ impl<'a> LinuxSentry<'a> {
                 self.resume_with_x0(tid, r)
             }
             Aarch64Syscall::Unlinkat => {
+                if low_u32(a2) & !crate::linux_abi::AT_REMOVEDIR != 0 {
+                    return self.resume_with_x0(tid, neg_errno(EINVAL));
+                }
                 let r = self.sys_unlinkat(pid, low_i32(a0), a1, low_u32(a2));
                 self.resume_with_x0(tid, r)
             }
+            Aarch64Syscall::Renameat2 | Aarch64Syscall::Execveat
+                if low_u32(a4) != 0 => self.resume_with_x0(tid, neg_errno(EINVAL)),
             Aarch64Syscall::Renameat | Aarch64Syscall::Renameat2 => {
                 let r = self.sys_renameat2(pid, low_i32(a0), a1, low_i32(a2), a3);
                 self.resume_with_x0(tid, r)
@@ -1049,10 +1262,8 @@ impl<'a> LinuxSentry<'a> {
                 let r = self.sys_symlinkat(pid, a0, low_i32(a1), a2);
                 self.resume_with_x0(tid, r)
             }
-            Aarch64Syscall::Linkat => {
-                let r = self.sys_linkat(pid, low_i32(a0), a1, low_i32(a2), a3);
-                self.resume_with_x0(tid, r)
-            }
+            // The path-keyed overlay cannot represent shared inode identity.
+            Aarch64Syscall::Linkat => self.resume_with_x0(tid, neg_errno(crate::linux_abi::EOPNOTSUPP)),
             Aarch64Syscall::Readlinkat => {
                 let r = self.sys_readlinkat(pid, low_i32(a0), a1, a2, a3);
                 self.resume_with_x0(tid, r)
@@ -1069,7 +1280,11 @@ impl<'a> LinuxSentry<'a> {
                 let r = self.sys_fchdir(pid, low_i32(a0));
                 self.resume_with_x0(tid, r)
             }
+            Aarch64Syscall::Faccessat2 if low_u32(a3) != 0 => self.resume_with_x0(tid, neg_errno(EINVAL)),
             Aarch64Syscall::Faccessat | Aarch64Syscall::Faccessat2 => {
+                if low_u32(a2) & !7 != 0 {
+                    return self.resume_with_x0(tid, neg_errno(EINVAL));
+                }
                 let r = self.sys_faccessat(pid, low_i32(a0), a1, low_u32(a2));
                 self.resume_with_x0(tid, r)
             }
@@ -1109,28 +1324,44 @@ impl<'a> LinuxSentry<'a> {
                 let r = self.sys_fchmodat(pid, low_i32(a0), a1, low_u32(a2));
                 self.resume_with_x0(tid, r)
             }
+            // The in-memory VFS has no dirty host buffers to flush.
+            Aarch64Syscall::Getgroups if low_i32(a0) < 0 => self.resume_with_x0(tid, neg_errno(EINVAL)),
+            Aarch64Syscall::Sync | Aarch64Syscall::Getgroups => self.resume_with_x0(tid, 0),
+            Aarch64Syscall::Fsync | Aarch64Syscall::Fdatasync | Aarch64Syscall::Fstatfs
+                if self.lookup_desc_id(pid, low_i32(a0)).is_none() => self.resume_with_x0(tid, neg_errno(EBADF)),
+            Aarch64Syscall::Fsync | Aarch64Syscall::Fdatasync => self.resume_with_x0(tid, 0),
             Aarch64Syscall::Fchown
             | Aarch64Syscall::Fchownat
             | Aarch64Syscall::Utimensat
-            | Aarch64Syscall::Sync
-            | Aarch64Syscall::Fsync
-            | Aarch64Syscall::Fdatasync
             | Aarch64Syscall::Flock
             | Aarch64Syscall::Fallocate
             | Aarch64Syscall::Fadvise64
             | Aarch64Syscall::Msync
             | Aarch64Syscall::SchedSetaffinity
-            | Aarch64Syscall::Getgroups
-            | Aarch64Syscall::Capget => self.resume_with_x0(tid, 0),
+            | Aarch64Syscall::Capget => self.resume_with_x0(tid, neg_errno(ENOSYS)),
             Aarch64Syscall::Statfs | Aarch64Syscall::Fstatfs => {
+                if syscall == Aarch64Syscall::Statfs {
+                    if let Err(e) = self.stat_at(pid, crate::linux_abi::AT_FDCWD, a0, 0) {
+                        return self.resume_with_x0(tid, neg_errno(e));
+                    }
+                }
                 let r = self.sys_statfs(pid, a1);
                 self.resume_with_x0(tid, r)
             }
             Aarch64Syscall::Sendfile => {
+                if a2 != 0 {
+                    return self.resume_with_x0(tid, neg_errno(crate::linux_abi::EOPNOTSUPP));
+                }
                 let r = self.sys_copy_fd_range(pid, low_i32(a0), low_i32(a1), a3);
                 self.resume_with_x0(tid, r)
             }
             Aarch64Syscall::CopyFileRange => {
+                if low_u32(a5) != 0 {
+                    return self.resume_with_x0(tid, neg_errno(EINVAL));
+                }
+                if a1 != 0 || a3 != 0 {
+                    return self.resume_with_x0(tid, neg_errno(crate::linux_abi::EOPNOTSUPP));
+                }
                 let r = self.sys_copy_fd_range(pid, low_i32(a2), low_i32(a0), a4);
                 self.resume_with_x0(tid, r)
             }
@@ -1190,6 +1421,7 @@ impl<'a> LinuxSentry<'a> {
             Aarch64Syscall::Clone3 => self.sys_clone3(tid, pid, a0, a1),
             Aarch64Syscall::Execve => self.sys_execve(tid, pid, crate::linux_abi::AT_FDCWD, a0, a1, a2),
             Aarch64Syscall::Execveat => self.sys_execve(tid, pid, low_i32(a0), a1, a2, a3),
+            Aarch64Syscall::Wait4 if a3 != 0 => self.resume_with_x0(tid, neg_errno(crate::linux_abi::EOPNOTSUPP)),
             Aarch64Syscall::Wait4 => self.sys_wait4(tid, pid, low_i32(a0), a1, low_u32(a2)),
             Aarch64Syscall::Waitid => self.resume_with_x0(tid, neg_errno(ENOSYS)),
             Aarch64Syscall::Exit => self.sys_exit(tid, pid, low_i32(a0), false, None),
@@ -1202,6 +1434,9 @@ impl<'a> LinuxSentry<'a> {
                 self.resume_with_x0(tid, u64::from(tid))
             }
             Aarch64Syscall::SetRobustList => {
+                if a1 != 24 {
+                    return self.resume_with_x0(tid, neg_errno(EINVAL));
+                }
                 if let Some(t) = self.threads.get_mut(&tid) {
                     t.robust_list_head = a0;
                     t.robust_list_len = a1;
@@ -1209,10 +1444,11 @@ impl<'a> LinuxSentry<'a> {
                 self.resume_with_x0(tid, 0)
             }
             Aarch64Syscall::GetRobustList => {
-                let (head, len) = self
-                    .threads
-                    .get(&tid)
-                    .map_or((0, 0), |t| (t.robust_list_head, t.robust_list_len));
+                let target = if low_u32(a0) == 0 { tid } else { low_u32(a0) };
+                let Some(thread) = self.threads.get(&target) else {
+                    return self.resume_with_x0(tid, neg_errno(ESRCH));
+                };
+                let (head, len) = (thread.robust_list_head, thread.robust_list_len);
                 let res = self.write_guest_u64(pid, a1, head).and_then(|()| {
                     self.write_guest_u64(pid, a2, len)
                 });
@@ -1224,6 +1460,9 @@ impl<'a> LinuxSentry<'a> {
             }
             Aarch64Syscall::SchedYield => self.schedule_next_after(tid, 0),
             Aarch64Syscall::SchedGetaffinity => {
+                if low_u32(a0) != 0 && !self.threads.contains_key(&low_u32(a0)) {
+                    return self.resume_with_x0(tid, neg_errno(ESRCH));
+                }
                 if a1 < 8 || a1 % 8 != 0 {
                     return self.resume_with_x0(tid, neg_errno(EINVAL));
                 }
@@ -1243,25 +1482,48 @@ impl<'a> LinuxSentry<'a> {
             Aarch64Syscall::Getgid | Aarch64Syscall::Getegid => {
                 self.resume_with_x0(tid, u64::from(GUEST_GID))
             }
-            Aarch64Syscall::Getpgid => {
-                let pgid = self.processes.get(&pid).map_or(pid, |p| p.pgid);
-                self.resume_with_x0(tid, u64::from(pgid))
+            Aarch64Syscall::Getpgid | Aarch64Syscall::Getsid => {
+                let target = if low_u32(a0) == 0 { pid } else { low_u32(a0) };
+                let target = self.threads.get(&target).map_or(target, |thread| thread.pid);
+                let Some(p) = self.processes.get(&target) else {
+                    return self.resume_with_x0(tid, neg_errno(ESRCH));
+                };
+                let id = if syscall == Aarch64Syscall::Getpgid { p.pgid } else { p.sid };
+                self.resume_with_x0(tid, u64::from(id))
             }
             Aarch64Syscall::Setpgid => {
-                if let Some(p) = self.processes.get_mut(&pid) {
-                    p.pgid = if a1 == 0 { pid } else { low_u32(a1) };
+                if low_i32(a1) < 0 {
+                    return self.resume_with_x0(tid, neg_errno(EINVAL));
                 }
+                let target = if low_u32(a0) == 0 { pid } else { low_u32(a0) };
+                let pgid = if low_u32(a1) == 0 { target } else { low_u32(a1) };
+                let Some(child) = self.processes.get(&target) else {
+                    return self.resume_with_x0(tid, neg_errno(ESRCH));
+                };
+                if target != pid && child.ppid != pid {
+                    return self.resume_with_x0(tid, neg_errno(ESRCH));
+                }
+                let sid = child.sid;
+                if sid == target || self.processes.get(&pid).map(|p| p.sid) != Some(sid)
+                    || (pgid != target && !self.processes.iter().any(|(_, p)| p.pgid == pgid && p.sid == sid))
+                {
+                    return self.resume_with_x0(tid, neg_errno(EPERM));
+                }
+                let Some(p) = self.processes.get_mut(&target) else {
+                    return self.resume_with_x0(tid, neg_errno(ESRCH));
+                };
+                p.pgid = pgid;
                 self.resume_with_x0(tid, 0)
             }
-            Aarch64Syscall::Getsid => {
-                let sid = self.processes.get(&pid).map_or(pid, |p| p.sid);
-                self.resume_with_x0(tid, u64::from(sid))
-            }
             Aarch64Syscall::Setsid => {
-                if let Some(p) = self.processes.get_mut(&pid) {
-                    p.sid = pid;
-                    p.pgid = pid;
+                if self.processes.iter().any(|(_, p)| p.pgid == pid) {
+                    return self.resume_with_x0(tid, neg_errno(EPERM));
                 }
+                let Some(p) = self.processes.get_mut(&pid) else {
+                    return self.resume_with_x0(tid, neg_errno(ESRCH));
+                };
+                p.sid = pid;
+                p.pgid = pid;
                 self.resume_with_x0(tid, u64::from(pid))
             }
             Aarch64Syscall::Umask => {
@@ -1284,8 +1546,11 @@ impl<'a> LinuxSentry<'a> {
                 self.resume_with_x0(tid, match res { Ok(()) => 0, Err(e) => neg_errno(e) })
             }
             Aarch64Syscall::Sysinfo => {
+                let Ok(procs) = u16::try_from(self.threads.len()) else {
+                    return self.resume_with_x0(tid, neg_errno(crate::linux_abi::EOVERFLOW));
+                };
                 let info = LinuxSysinfo {
-                    uptime: i64::try_from(self.virtual_ns / 1_000_000_000).unwrap_or(0),
+                    uptime: LinuxTimespec::from_total_ns(self.virtual_ns).tv_sec,
                     loads: [0; 3],
                     totalram: self.machine.memory,
                     freeram: self.machine.memory / 2,
@@ -1293,7 +1558,7 @@ impl<'a> LinuxSentry<'a> {
                     bufferram: 0,
                     totalswap: 0,
                     freeswap: 0,
-                    procs: u16::try_from(self.processes.len()).unwrap_or(1),
+                    procs,
                     _pad: 0,
                     totalhigh: 0,
                     freehigh: 0,
@@ -1303,11 +1568,21 @@ impl<'a> LinuxSentry<'a> {
                 self.resume_with_x0(tid, match res { Ok(()) => 0, Err(e) => neg_errno(e) })
             }
             Aarch64Syscall::Getrusage => {
+                if !matches!(low_i32(a0), -1 | 0 | 1) {
+                    return self.resume_with_x0(tid, neg_errno(EINVAL));
+                }
                 let zeros = [0u8; 144];
                 let res = self.write_guest_bytes(pid, a1, &zeros);
                 self.resume_with_x0(tid, match res { Ok(()) => 0, Err(e) => neg_errno(e) })
             }
             Aarch64Syscall::Prlimit64 => {
+                let target = low_u32(a0);
+                if target != 0 && !self.processes.contains_key(&target) && !self.threads.contains_key(&target) {
+                    return self.resume_with_x0(tid, neg_errno(ESRCH));
+                }
+                if a2 != 0 {
+                    return self.resume_with_x0(tid, neg_errno(crate::linux_abi::EOPNOTSUPP));
+                }
                 let r = self.sys_prlimit64(pid, low_u32(a1), a3);
                 self.resume_with_x0(tid, r)
             }
@@ -1342,7 +1617,10 @@ impl<'a> LinuxSentry<'a> {
                 };
                 let timeout_ns = if matches!(syscall, Aarch64Syscall::EpollPwait) {
                     match u64::try_from(low_i32(a3)) {
-                        Ok(ms) => Some(ms * 1_000_000),
+                        Ok(ms) => match ms.checked_mul(1_000_000) {
+                            Some(ns) => Some(ns),
+                            None => return self.resume_with_x0(tid, neg_errno(crate::linux_abi::EOVERFLOW)),
+                        },
                         Err(_) => None, // Any negative timeout waits indefinitely.
                     }
                 } else {
@@ -1360,6 +1638,13 @@ impl<'a> LinuxSentry<'a> {
                         Some(ns)
                     }
                 };
+                let deadline_ns = match timeout_ns {
+                    Some(ns) => match self.virtual_ns.checked_add(ns) {
+                        Some(deadline) => Some(deadline),
+                        None => return self.resume_with_x0(tid, neg_errno(crate::linux_abi::EOVERFLOW)),
+                    },
+                    None => None,
+                };
                 let (sigmask_va, sigsetsize) = if epoll.is_some() { (a4, a5) } else { (a3, a4) };
                 let saved_mask = self.threads.get(&tid).map_or(0, |t| t.sig_mask);
                 if sigmask_va != 0 {
@@ -1371,7 +1656,6 @@ impl<'a> LinuxSentry<'a> {
                         return self.resume_with_x0(tid, result);
                     }
                 }
-                let deadline_ns = timeout_ns.map(|ns| self.virtual_ns.saturating_add(ns));
                 if let Some(t) = self.threads.get_mut(&tid) {
                     t.state = ThreadState::PollWait { epoll, deadline_ns, saved_mask };
                 }
@@ -1389,6 +1673,19 @@ impl<'a> LinuxSentry<'a> {
                 self.schedule_next_thread(tid)
             }
             Aarch64Syscall::Pselect6 => {
+                // Only an immediate readiness scan is implemented.
+                if a4 == 0 || a5 != 0 {
+                    return self.resume_with_x0(tid, neg_errno(crate::linux_abi::EOPNOTSUPP));
+                }
+                let mut raw = [0u8; 16];
+                if let Err(e) = self.read_guest_bytes(pid, a4, &mut raw) {
+                    return self.resume_with_x0(tid, neg_errno(e));
+                }
+                match LinuxTimespec::from_le_bytes(&raw).to_total_ns() {
+                    Some(0) => {}
+                    Some(_) => return self.resume_with_x0(tid, neg_errno(crate::linux_abi::EOPNOTSUPP)),
+                    None => return self.resume_with_x0(tid, neg_errno(EINVAL)),
+                }
                 let r = self.sys_pselect6(pid, low_i32(a0), a1, a2, a3);
                 self.resume_with_x0(tid, r)
             }
@@ -1408,6 +1705,9 @@ impl<'a> LinuxSentry<'a> {
                 let r = self.sys_timerfd_gettime(pid, low_i32(a0), a1);
                 self.resume_with_x0(tid, r)
             }
+            Aarch64Syscall::RtSigaction | Aarch64Syscall::RtSigprocmask if a3 != 8 => {
+                self.resume_with_x0(tid, neg_errno(EINVAL))
+            }
             Aarch64Syscall::RtSigaction => {
                 let r = self.sys_rt_sigaction(pid, low_u32(a0), a1, a2);
                 self.resume_with_x0(tid, r)
@@ -1420,12 +1720,18 @@ impl<'a> LinuxSentry<'a> {
                 self.resume_with_x0(tid, r)
             }
             Aarch64Syscall::RtSigpending => {
-                let pending = self.threads.get(&tid).map_or(0, |t| t.pending_signals);
-                let res = self.write_guest_u64(pid, a0, pending);
+                let Ok(size) = usize::try_from(a1) else {
+                    return self.resume_with_x0(tid, neg_errno(EINVAL));
+                };
+                let pending = self.threads.get(&tid).map_or(0, |t| t.pending_signals & t.sig_mask).to_le_bytes();
+                let Some(bytes) = pending.get(..size) else {
+                    return self.resume_with_x0(tid, neg_errno(EINVAL));
+                };
+                let res = self.write_guest_bytes(pid, a0, bytes);
                 self.resume_with_x0(tid, match res { Ok(()) => 0, Err(e) => neg_errno(e) })
             }
             Aarch64Syscall::RtSigreturn => self.sys_rt_sigreturn(tid),
-            Aarch64Syscall::RtSigsuspend => self.resume_with_x0(tid, neg_errno(crate::linux_abi::EINTR)),
+            Aarch64Syscall::RtSigsuspend => self.resume_with_x0(tid, neg_errno(ENOSYS)),
             Aarch64Syscall::Sigaltstack => {
                 let r = self.sys_sigaltstack(tid, pid, a0, a1);
                 self.resume_with_x0(tid, r)
@@ -1433,10 +1739,23 @@ impl<'a> LinuxSentry<'a> {
             Aarch64Syscall::Kill | Aarch64Syscall::Tkill => {
                 self.sys_signal_send(tid, low_i32(a0), low_u32(a1))
             }
-            Aarch64Syscall::Tgkill => self.sys_signal_send(tid, low_i32(a1), low_u32(a2)),
+            Aarch64Syscall::Tgkill => {
+                if low_i32(a0) <= 0 || low_i32(a1) <= 0 {
+                    return self.resume_with_x0(tid, neg_errno(EINVAL));
+                }
+                if self.threads.get(&low_u32(a1)).map(|t| t.pid) != Some(low_u32(a0)) {
+                    return self.resume_with_x0(tid, neg_errno(ESRCH));
+                }
+                self.sys_signal_send(tid, low_i32(a1), low_u32(a2))
+            }
+            Aarch64Syscall::ClockGettime | Aarch64Syscall::ClockGetres
+                if low_u32(a0) > crate::linux_abi::CLOCK_BOOTTIME => self.resume_with_x0(tid, neg_errno(EINVAL)),
             Aarch64Syscall::ClockGettime => {
                 let now = self.virtual_ns;
-                self.virtual_ns = self.virtual_ns.saturating_add(VIRTUAL_NS_PER_STEP);
+                let Some(next) = now.checked_add(VIRTUAL_NS_PER_STEP) else {
+                    return self.resume_with_x0(tid, neg_errno(crate::linux_abi::EOVERFLOW));
+                };
+                self.virtual_ns = next;
                 let ts = LinuxTimespec::from_total_ns(now);
                 let res = self.write_guest_bytes(pid, a1, &ts.to_le_bytes());
                 self.resume_with_x0(tid, match res { Ok(()) => 0, Err(e) => neg_errno(e) })
@@ -1452,13 +1771,19 @@ impl<'a> LinuxSentry<'a> {
             }
             Aarch64Syscall::Gettimeofday => {
                 let now = self.virtual_ns;
-                self.virtual_ns = self.virtual_ns.saturating_add(VIRTUAL_NS_PER_STEP);
-                let sec = i64::try_from(now / 1_000_000_000).unwrap_or(0);
-                let usec = i64::try_from((now % 1_000_000_000) / 1000).unwrap_or(0);
+                let Some(next) = now.checked_add(VIRTUAL_NS_PER_STEP) else {
+                    return self.resume_with_x0(tid, neg_errno(crate::linux_abi::EOVERFLOW));
+                };
+                self.virtual_ns = next;
+                let ts = LinuxTimespec::from_total_ns(now);
+                let usec = ts.tv_nsec / 1000;
                 let mut tv = [0u8; 16];
-                tv[0..8].copy_from_slice(&sec.to_le_bytes());
+                tv[0..8].copy_from_slice(&ts.tv_sec.to_le_bytes());
                 tv[8..16].copy_from_slice(&usec.to_le_bytes());
-                let res = if a0 != 0 { self.write_guest_bytes(pid, a0, &tv) } else { Ok(()) };
+                let mut res = if a0 != 0 { self.write_guest_bytes(pid, a0, &tv) } else { Ok(()) };
+                if res.is_ok() && a1 != 0 {
+                    res = self.write_guest_bytes(pid, a1, &[0; 8]); // UTC, no DST
+                }
                 self.resume_with_x0(tid, match res { Ok(()) => 0, Err(e) => neg_errno(e) })
             }
             Aarch64Syscall::Nanosleep => {
@@ -1466,10 +1791,20 @@ impl<'a> LinuxSentry<'a> {
                 self.resume_with_x0(tid, r)
             }
             Aarch64Syscall::ClockNanosleep => {
+                if !matches!(low_u32(a0), crate::linux_abi::CLOCK_REALTIME | crate::linux_abi::CLOCK_MONOTONIC | crate::linux_abi::CLOCK_BOOTTIME)
+                    || low_u32(a1) != 0
+                {
+                    return self.resume_with_x0(tid, neg_errno(EINVAL));
+                }
                 let r = self.sys_nanosleep(pid, a2);
                 self.resume_with_x0(tid, r)
             }
             Aarch64Syscall::Getrandom => {
+                // GRND_RANDOM and GRND_INSECURE are mutually exclusive.
+                let flags = low_u32(a2);
+                if flags & !7 != 0 || flags & 6 == 6 {
+                    return self.resume_with_x0(tid, neg_errno(EINVAL));
+                }
                 let r = self.sys_getrandom(pid, a0, a1);
                 self.resume_with_x0(tid, r)
             }
@@ -1520,8 +1855,19 @@ impl<'a> LinuxSentry<'a> {
     // -----------------------------------------------------------------------
 
     fn sys_openat(&mut self, pid: u32, dirfd: i32, path_va: u64, flags: u32, mode: u32) -> u64 using alloc: Alloc<'a> {
+        const SUPPORTED: u32 = O_ACCMODE | O_CREAT | O_EXCL | O_TRUNC | O_APPEND | O_NONBLOCK
+            | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | crate::linux_abi::O_NOCTTY | crate::linux_abi::O_LARGEFILE;
+        if flags & !SUPPORTED != 0 || flags & O_ACCMODE == O_ACCMODE
+            || flags & (O_CREAT | O_DIRECTORY) == (O_CREAT | O_DIRECTORY)
+            || (flags & O_TRUNC != 0 && flags & O_ACCMODE == O_RDONLY)
+        {
+            return neg_errno(EINVAL);
+        }
         // Do not create or truncate a file if no descriptor can be returned.
-        if self.fd_table(pid).is_some_and(|p| p.fds.len() >= MAX_FDS_PER_PROC) {
+        let Some(table) = self.fd_table(pid) else {
+            return neg_errno(EBADF);
+        };
+        if table.fds.len() >= MAX_FDS_PER_PROC || self.next_desc_id == u64::MAX {
             return neg_errno(EMFILE);
         }
         let raw_path = match self.read_guest_cstr(pid, path_va) {
@@ -1536,7 +1882,8 @@ impl<'a> LinuxSentry<'a> {
                 Err(e) => return neg_errno(e),
             }
         };
-        let follow = (flags & O_NOFOLLOW) == 0;
+        let exclusive = flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL);
+        let follow = !exclusive && (flags & O_NOFOLLOW) == 0;
         let resolved = match self.vfs.resolve_path(base_dir.as_str(), raw_path.as_str(), follow) {
             Ok(p) => p,
             Err(e) => return neg_errno(e),
@@ -1545,7 +1892,23 @@ impl<'a> LinuxSentry<'a> {
         let path_str = resolved.as_str();
 
         // Synthetic /dev/* and /proc/self/* devices.
-        if let Some(kind) = self.open_pseudo_path(pid, path_str) {
+        let pseudo = match self.open_pseudo_path(pid, path_str) {
+            Ok(kind) => kind,
+            Err(e) => return neg_errno(e),
+        };
+        if let Some(kind) = pseudo {
+            if exclusive {
+                return neg_errno(EEXIST);
+            }
+            if matches!(&kind, OpenFileKind::ProcFdDir { .. }) {
+                if flags & O_ACCMODE != O_RDONLY || flags & O_CREAT != 0 {
+                    return neg_errno(EISDIR);
+                }
+            } else if flags & O_DIRECTORY != 0 {
+                return neg_errno(ENOTDIR);
+            } else if matches!(&kind, OpenFileKind::ProcFile { .. }) && flags & O_ACCMODE != O_RDONLY {
+                return neg_errno(EACCES);
+            }
             let desc_id = self.alloc_open_file(kind, flags);
             return match self.install_fd(pid, desc_id, cloexec) {
                 Ok(fd) => i64_to_u64(i64::from(fd)),
@@ -1555,21 +1918,21 @@ impl<'a> LinuxSentry<'a> {
 
         let acc = flags & O_ACCMODE;
         let wants_write = acc == O_WRONLY || acc == O_RDWR;
-        let existing = self.vfs.lookup_raw(path_str).cloned();
+        let existing = self.vfs.lookup_raw(path_str);
 
         match existing {
             Some(entry) => {
+                if exclusive {
+                    return neg_errno(EEXIST);
+                }
                 if !follow && entry.kind == VfsEntryKind::Symlink {
                     return neg_errno(ELOOP);
-                }
-                if (flags & O_CREAT) != 0 && (flags & O_EXCL) != 0 {
-                    return neg_errno(EEXIST);
                 }
                 if (flags & O_DIRECTORY) != 0 && entry.kind != VfsEntryKind::Dir {
                     return neg_errno(ENOTDIR);
                 }
                 if entry.kind == VfsEntryKind::Dir {
-                    if wants_write {
+                    if wants_write || flags & O_CREAT != 0 {
                         return neg_errno(EISDIR);
                     }
                     if let Err(e) = self.read_log.record_read(path_str, dir_digest()) {
@@ -1613,8 +1976,10 @@ impl<'a> LinuxSentry<'a> {
                     }
                     return neg_errno(ENOENT);
                 }
-                let umask = self.processes.get(&pid).map_or(0o022, |p| p.umask);
-                let eff_mode = mode & !umask;
+                let Some(p) = self.processes.get(&pid) else {
+                    return neg_errno(ESRCH);
+                };
+                let eff_mode = mode & 0o7777 & !p.umask;
                 if let Err(e) = self.vfs.write_file(path_str, &[], eff_mode, self.virtual_ns) {
                     return neg_errno(e);
                 }
@@ -1630,8 +1995,9 @@ impl<'a> LinuxSentry<'a> {
         }
     }
 
-    fn open_pseudo_path(&self, pid: u32, path: &str) -> Option<OpenFileKind<'a>> using alloc: Alloc<'a> {
-        match path {
+    fn open_pseudo_path(&self, pid: u32, path: &str) -> Result<Option<OpenFileKind<'a>>, u16> using alloc: Alloc<'a> {
+        let p = self.processes.get(&pid).ok_or(ESRCH)?;
+        Ok(match path {
             "/dev/null" => Some(OpenFileKind::DevNull),
             "/dev/zero" => Some(OpenFileKind::DevZero),
             "/dev/urandom" | "/dev/random" => Some(OpenFileKind::DevUrandom),
@@ -1640,10 +2006,7 @@ impl<'a> LinuxSentry<'a> {
                 winsize: LinuxWinsize::DEFAULT_80X24,
             }),
             "/proc/self/maps" => {
-                let text = match self.processes.get(&pid) {
-                    Some(p) => p.addr_space.format_proc_maps(),
-                    None => GuardedString::new(),
-                };
+                let text = p.addr_space.format_proc_maps();
                 Some(OpenFileKind::ProcFile {
                     content: GuardedVec::from_slice(text.as_bytes()),
                     offset: 0,
@@ -1651,18 +2014,17 @@ impl<'a> LinuxSentry<'a> {
             }
             "/proc/self/cmdline" => {
                 let mut content = GuardedVec::new();
-                if let Some(p) = self.processes.get(&pid) {
-                    for arg in p.argv.iter() {
-                        content.extend_from_slice(arg.as_bytes());
-                        content.push(0);
-                    }
+                for arg in p.argv.iter() {
+                    content.extend_from_slice(arg.as_bytes());
+                    content.push(0);
                 }
                 Some(OpenFileKind::ProcFile { content, offset: 0 })
             }
             "/proc/self/stat" => {
                 let mut line = GuardedString::new();
-                let ppid = self.processes.get(&pid).map_or(1, |p| p.ppid);
-                ignore_err(writeln!(line, "{pid} (guest) R {ppid} {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0"));
+                let ppid = p.ppid;
+                writeln!(line, "{pid} (guest) R {ppid} {pid} {pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0")
+                    .map_err(|_| ENOMEM)?;
                 Some(OpenFileKind::ProcFile {
                     content: GuardedVec::from_slice(line.as_bytes()),
                     offset: 0,
@@ -1670,7 +2032,7 @@ impl<'a> LinuxSentry<'a> {
             }
             "/proc/self/fd" => Some(OpenFileKind::ProcFdDir { dir_index: 0 }),
             _ => None,
-        }
+        })
     }
 
     fn sys_close(&mut self, pid: u32, fd: i32) -> u64 {
@@ -1687,21 +2049,26 @@ impl<'a> LinuxSentry<'a> {
             return neg_errno(EINVAL);
         }
         let mut to_close = GuardedVec::new();
-        if let Some(p) = self.fd_table_mut(pid) {
-            for (&fd, slot) in p.fds.iter_mut() {
-                if let Ok(fd_u32) = u32::try_from(fd) {
-                    if fd_u32 >= first && fd_u32 <= last {
-                        if flags == CLOSE_RANGE_CLOEXEC {
-                            slot.cloexec = true;
-                        } else {
-                            to_close.push(fd);
-                        }
-                    }
+        let Some(p) = self.fd_table_mut(pid) else {
+            return neg_errno(EBADF);
+        };
+        for (&fd, slot) in p.fds.iter_mut() {
+            let Ok(fd_u32) = u32::try_from(fd) else {
+                return neg_errno(EBADF);
+            };
+            if fd_u32 >= first && fd_u32 <= last {
+                if flags == CLOSE_RANGE_CLOEXEC {
+                    slot.cloexec = true;
+                } else {
+                    to_close.push(fd);
                 }
             }
         }
         for fd in to_close.iter() {
-            let _ = self.sys_close(pid, *fd);
+            let result = self.sys_close(pid, *fd);
+            if result != 0 {
+                return result;
+            }
         }
         0
     }
@@ -1725,8 +2092,8 @@ impl<'a> LinuxSentry<'a> {
         let Some(desc) = self.open_files.get(&desc_id) else {
             return neg_errno(EBADF);
         };
-        if matches!(&desc.kind, OpenFileKind::RegularFile { .. })
-            && !matches!(desc.flags & O_ACCMODE, O_RDONLY | O_RDWR)
+        if desc.flags & crate::linux_abi::O_PATH != 0
+            || !matches!(desc.flags & O_ACCMODE, O_RDONLY | O_RDWR)
         {
             return neg_errno(EBADF);
         }
@@ -1753,80 +2120,64 @@ impl<'a> LinuxSentry<'a> {
                 n
             }
             OpenFileKind::Stdio { .. } => neg_errno(EBADF),
-            OpenFileKind::RegularFile { ref path, offset } => {
+            OpenFileKind::RegularFile { offset, .. }
+            | OpenFileKind::ProcFile { offset, .. }
+            | OpenFileKind::MemFd { offset, .. } => {
                 let read_off = match explicit_off {
-                    Some(o) if o < 0 => return neg_errno(EINVAL),
-                    Some(o) => u64::try_from(o).unwrap_or(0),
+                    Some(o) => match u64::try_from(o) {
+                        Ok(value) => value,
+                        Err(_) => return neg_errno(EINVAL),
+                    },
                     None => offset,
                 };
-                let Some(entry) = self.vfs.lookup_raw(path.as_str()) else {
-                    return neg_errno(ENOENT);
+                let bytes = if let OpenFileKind::RegularFile { path, .. } = &desc.kind {
+                    let Some(entry) = self.vfs.lookup_raw(path.as_str()) else {
+                        return neg_errno(ENOENT);
+                    };
+                    entry.bytes.as_slice()
+                } else if let OpenFileKind::ProcFile { content, .. }
+                    | OpenFileKind::MemFd { data: content, .. } = &desc.kind
+                {
+                    content.as_slice()
+                } else {
+                    return neg_errno(EBADF);
                 };
-                let start = usize::try_from(read_off).unwrap_or(entry.bytes.len());
-                if start >= entry.bytes.len() {
+                // A file offset past the end (including beyond host usize) is EOF.
+                let Ok(start) = usize::try_from(read_off) else {
+                    return 0;
+                };
+                let Some(tail) = bytes.get(start..) else {
+                    return 0;
+                };
+                if tail.is_empty() {
                     return 0;
                 }
-                let take = (entry.bytes.len() - start).min(capped);
-                let data = GuardedVec::from_slice(&entry.bytes.as_slice()[start..start + take]);
-                if let Err(e) = self.write_guest_bytes(pid, buf_va, data.as_slice()) {
+                let Some(chunk) = tail.get(..tail.len().min(capped)) else {
+                    return neg_errno(EINVAL);
+                };
+                let Ok(take) = u64::try_from(chunk.len()) else {
+                    return neg_errno(crate::linux_abi::EOVERFLOW);
+                };
+                let Some(next) = read_off.checked_add(take) else {
+                    return neg_errno(crate::linux_abi::EOVERFLOW);
+                };
+                let Some(process) = self.processes.get_mut(&pid) else {
+                    return neg_errno(ESRCH);
+                };
+                if let Err(e) = ARc::make_mut(&mut process.addr_space).write_bytes(buf_va, chunk, true) {
                     return neg_errno(e);
                 }
                 if explicit_off.is_none() {
-                    if let Some(d) = self.open_files.get_mut(&desc_id) {
-                        if let OpenFileKind::RegularFile { offset: off, .. } = &mut d.kind {
-                            *off = read_off.saturating_add(u64::try_from(take).unwrap_or(0));
-                        }
-                    }
+                    let Some(OpenFileKind::RegularFile { offset: off, .. }
+                        | OpenFileKind::ProcFile { offset: off, .. }
+                        | OpenFileKind::MemFd { offset: off, .. }) =
+                        self.open_files.get_mut(&desc_id).map(|d| &mut d.kind)
+                    else {
+                        return neg_errno(EBADF);
+                    };
+                    *off = next;
                 }
-                u64::try_from(take).unwrap_or(0)
-            }
-            OpenFileKind::ProcFile { ref content, offset } => {
-                let read_off = match explicit_off {
-                    Some(o) if o < 0 => return neg_errno(EINVAL),
-                    Some(o) => u64::try_from(o).unwrap_or(0),
-                    None => offset,
-                };
-                let start = usize::try_from(read_off).unwrap_or(content.len());
-                if start >= content.len() {
-                    return 0;
-                }
-                let take = (content.len() - start).min(capped);
-                let data = GuardedVec::from_slice(&content.as_slice()[start..start + take]);
-                if let Err(e) = self.write_guest_bytes(pid, buf_va, data.as_slice()) {
-                    return neg_errno(e);
-                }
-                if explicit_off.is_none() {
-                    if let Some(d) = self.open_files.get_mut(&desc_id) {
-                        if let OpenFileKind::ProcFile { offset: off, .. } = &mut d.kind {
-                            *off = read_off.saturating_add(u64::try_from(take).unwrap_or(0));
-                        }
-                    }
-                }
-                u64::try_from(take).unwrap_or(0)
-            }
-            OpenFileKind::MemFd { ref data, offset, .. } => {
-                let read_off = match explicit_off {
-                    Some(o) if o < 0 => return neg_errno(EINVAL),
-                    Some(o) => u64::try_from(o).unwrap_or(0),
-                    None => offset,
-                };
-                let start = usize::try_from(read_off).unwrap_or(data.len());
-                if start >= data.len() {
-                    return 0;
-                }
-                let take = (data.len() - start).min(capped);
-                let chunk = GuardedVec::from_slice(&data.as_slice()[start..start + take]);
-                if let Err(e) = self.write_guest_bytes(pid, buf_va, chunk.as_slice()) {
-                    return neg_errno(e);
-                }
-                if explicit_off.is_none() {
-                    if let Some(d) = self.open_files.get_mut(&desc_id) {
-                        if let OpenFileKind::MemFd { offset: off, .. } = &mut d.kind {
-                            *off = read_off.saturating_add(u64::try_from(take).unwrap_or(0));
-                        }
-                    }
-                }
-                u64::try_from(take).unwrap_or(0)
+                take
             }
             OpenFileKind::Pipe { pipe_id, is_write_end } => {
                 if is_write_end {
@@ -1935,7 +2286,7 @@ impl<'a> LinuxSentry<'a> {
                 let _ = queue.pop_front();
             }
         }
-        u64::try_from(take).expect("read limited to one MiB")
+        u64::try_from(take).unwrap_or(neg_errno(crate::linux_abi::EOVERFLOW))
     }
 
     fn sys_write(
@@ -1955,12 +2306,17 @@ impl<'a> LinuxSentry<'a> {
         let Some(desc) = self.open_files.get(&desc_id) else {
             return neg_errno(EBADF);
         };
-        if matches!(&desc.kind, OpenFileKind::RegularFile { .. })
-            && !matches!(desc.flags & O_ACCMODE, O_WRONLY | O_RDWR)
+        if desc.flags & crate::linux_abi::O_PATH != 0
+            || !matches!(desc.flags & O_ACCMODE, O_WRONLY | O_RDWR)
         {
             return neg_errno(EBADF);
         }
-        let capped = want.min(1024 * 1024);
+        // An eventfd consumes one counter even when the caller offers more.
+        let capped = if matches!(&desc.kind, OpenFileKind::EventFd { .. }) {
+            want.min(8)
+        } else {
+            want.min(1024 * 1024)
+        };
         let mut data = GuardedVec::from_elem(0u8, capped);
         if capped > 0 {
             if let Err(e) = self.read_guest_bytes(pid, buf_va, data.as_mut_slice()) {
@@ -1972,60 +2328,84 @@ impl<'a> LinuxSentry<'a> {
             OpenFileKind::DevNull | OpenFileKind::DevZero | OpenFileKind::DevUrandom => {
                 u64::try_from(capped).unwrap_or(0)
             }
-            OpenFileKind::Stdio { kind: StdioKind::Stdout, .. } | OpenFileKind::DevTty { .. } => {
-                self.stdout_buf.extend_from_slice(data.as_slice());
-                u64::try_from(capped).unwrap_or(0)
-            }
-            OpenFileKind::Stdio { kind: StdioKind::Stderr, .. } => {
-                self.stderr_buf.extend_from_slice(data.as_slice());
-                u64::try_from(capped).unwrap_or(0)
+            OpenFileKind::Stdio { kind: StdioKind::Stdout | StdioKind::Stderr, .. }
+            | OpenFileKind::DevTty { .. } => {
+                let out = if matches!(&desc.kind, OpenFileKind::Stdio { kind: StdioKind::Stderr, .. }) {
+                    &mut self.stderr_buf
+                } else {
+                    &mut self.stdout_buf
+                };
+                if capped > CowVfs::MAX_FILE_BYTES.saturating_sub(out.len()) {
+                    return neg_errno(crate::linux_abi::EFBIG);
+                }
+                out.extend_from_slice(data.as_slice());
+                u64::try_from(capped).unwrap_or(neg_errno(crate::linux_abi::EOVERFLOW))
             }
             OpenFileKind::Stdio { kind: StdioKind::Stdin, .. } => neg_errno(EBADF),
-            OpenFileKind::RegularFile { ref path, offset } => {
-                let write_off = match explicit_off {
-                    Some(o) if o < 0 => return neg_errno(EINVAL),
-                    Some(o) => usize::try_from(o).unwrap_or(0),
-                    None => {
-                        if (desc.flags & O_APPEND) != 0 {
-                            self.vfs.lookup_raw(path.as_str()).map_or(0, |e| e.bytes.len())
-                        } else {
-                            usize::try_from(offset).unwrap_or(0)
-                        }
-                    }
+            OpenFileKind::RegularFile { offset, .. } | OpenFileKind::MemFd { offset, .. } => {
+                let start = match explicit_off {
+                    Some(o) => match u64::try_from(o) {
+                        Ok(value) => value,
+                        Err(_) => return neg_errno(EINVAL),
+                    },
+                    None => offset,
                 };
-                match self.vfs.pwrite_file(path.as_str(), write_off, data.as_slice(), self.virtual_ns) {
-                    Ok(written) => {
-                        if explicit_off.is_none() {
-                            if let Some(d) = self.open_files.get_mut(&desc_id) {
-                                if let OpenFileKind::RegularFile { offset: off, .. } = &mut d.kind {
-                                    *off = u64::try_from(write_off.saturating_add(written)).unwrap_or(u64::MAX);
-                                }
-                            }
-                        }
-                        u64::try_from(written).unwrap_or(0)
-                    }
-                    Err(e) => neg_errno(e),
+                if data.is_empty() {
+                    return 0;
                 }
-            }
-            OpenFileKind::MemFd { offset, .. } => {
-                let write_off = match explicit_off {
-                    Some(o) if o < 0 => return neg_errno(EINVAL),
-                    Some(o) => usize::try_from(o).unwrap_or(0),
-                    None => usize::try_from(offset).unwrap_or(0),
+                let write_off = if desc.flags & O_APPEND != 0 {
+                    if let OpenFileKind::RegularFile { path, .. } = &desc.kind {
+                        let Some(entry) = self.vfs.lookup_raw(path.as_str()) else {
+                            return neg_errno(ENOENT);
+                        };
+                        entry.bytes.len()
+                    } else if let OpenFileKind::MemFd { data: buf, .. } = &desc.kind {
+                        buf.len()
+                    } else {
+                        return neg_errno(EBADF);
+                    }
+                } else {
+                    let Ok(value) = usize::try_from(start) else {
+                        return neg_errno(crate::linux_abi::EFBIG);
+                    };
+                    value
                 };
-                if let Some(d) = self.open_files.get_mut(&desc_id) {
-                    if let OpenFileKind::MemFd { data: ref mut buf, offset: ref mut off, .. } = d.kind {
-                        let end = write_off.saturating_add(data.len());
-                        if end > buf.len() {
-                            buf.resize(end, 0);
-                        }
-                        buf.as_mut_slice()[write_off..end].copy_from_slice(data.as_slice());
-                        if explicit_off.is_none() {
-                            *off = u64::try_from(end).unwrap_or(u64::MAX);
-                        }
+                let Some(end) = write_off.checked_add(data.len()) else {
+                    return neg_errno(crate::linux_abi::EFBIG);
+                };
+                let Some(d) = self.open_files.get_mut(&desc_id) else {
+                    return neg_errno(EBADF);
+                };
+                let (off, written) = if let OpenFileKind::RegularFile { path, offset } = &mut d.kind {
+                    match self.vfs.pwrite_file(path.as_str(), write_off, data.as_slice(), self.virtual_ns) {
+                        Ok(n) => (offset, n),
+                        Err(e) => return neg_errno(e),
                     }
+                } else if let OpenFileKind::MemFd { data: buf, offset, .. } = &mut d.kind {
+                    if end > CowVfs::MAX_FILE_BYTES {
+                        return neg_errno(crate::linux_abi::EFBIG);
+                    }
+                    if end > buf.len() {
+                        buf.resize(end, 0);
+                    }
+                    let Some(dst) = buf.as_mut_slice().get_mut(write_off..end) else {
+                        return neg_errno(crate::linux_abi::EFBIG);
+                    };
+                    dst.copy_from_slice(data.as_slice());
+                    (offset, data.len())
+                } else {
+                    return neg_errno(EBADF);
+                };
+                if explicit_off.is_none() {
+                    let Some(next) = write_off.checked_add(written) else {
+                        return neg_errno(crate::linux_abi::EOVERFLOW);
+                    };
+                    let Ok(value) = u64::try_from(next) else {
+                        return neg_errno(crate::linux_abi::EOVERFLOW);
+                    };
+                    *off = value;
                 }
-                u64::try_from(capped).unwrap_or(0)
+                u64::try_from(written).unwrap_or(neg_errno(crate::linux_abi::EOVERFLOW))
             }
             OpenFileKind::Pipe { pipe_id, is_write_end } => {
                 if !is_write_end {
@@ -2045,7 +2425,7 @@ impl<'a> LinuxSentry<'a> {
                     return neg_errno(EAGAIN);
                 }
                 let take = capped.min(space);
-                for &b in &data.as_slice()[..take] {
+                for &b in data.iter().take(take) {
                     pipe.buf.push_back(b);
                 }
                 if pipe.buf.len() == MAX_PIPE_BYTES {
@@ -2054,12 +2434,10 @@ impl<'a> LinuxSentry<'a> {
                 u64::try_from(take).unwrap_or(0)
             }
             OpenFileKind::EventFd { .. } => {
-                if data.len() < 8 {
+                let Ok(raw) = <[u8; 8]>::try_from(data.as_slice()) else {
                     return neg_errno(EINVAL);
-                }
-                let add = u64::from_le_bytes([
-                    data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
-                ]);
+                };
+                let add = u64::from_le_bytes(raw);
                 if add == u64::MAX {
                     return neg_errno(EINVAL);
                 }
@@ -2099,7 +2477,7 @@ impl<'a> LinuxSentry<'a> {
                 if take == 0 && capped != 0 {
                     return neg_errno(EAGAIN);
                 }
-                for &b in &data.as_slice()[..take] {
+                for &b in data.iter().take(take) {
                     other.rx_buf.push_back(b);
                 }
                 if other.rx_buf.len() == MAX_PIPE_BYTES {
@@ -2120,42 +2498,21 @@ impl<'a> LinuxSentry<'a> {
         fd: i32,
         iov_va: u64,
         iovcnt: u64,
-        mut explicit_off: Option<i64>,
+        explicit_off: Option<i64>,
         peek: bool,
     ) -> u64 using alloc: Alloc<'_> {
-        let Ok(cnt) = usize::try_from(iovcnt) else {
-            return neg_errno(EINVAL);
-        };
-        if cnt > MAX_IOV_COUNT {
-            return neg_errno(EINVAL);
-        }
-        let mut total: u64 = 0;
-        for idx in 0..cnt {
-            let mut raw = [0u8; 16];
-            let entry_va = iov_va.saturating_add(u64::try_from(idx * 16).unwrap_or(0));
-            if let Err(e) = self.read_guest_bytes(pid, entry_va, &mut raw) {
-                return if total > 0 { total } else { neg_errno(e) };
-            }
-            let iov = LinuxIovec::from_le_bytes(&raw);
-            if iov.iov_len == 0 {
-                continue;
-            }
+        self.transfer_iov(pid, iov_va, iovcnt, explicit_off, |s, base, len, off, total| with alloc = alloc {
             // A peek spans the entire message, including all preceding vectors.
-            let offset = if peek { Some(usize::try_from(total).unwrap_or(usize::MAX)) } else { None };
-            let r = self.sys_read(pid, fd, iov.iov_base, iov.iov_len, explicit_off, offset);
-            let r_signed = u64_to_i64(r);
-            if r_signed < 0 {
-                return if total > 0 { total } else { r };
-            }
-            total = total.saturating_add(r);
-            if let Some(ref mut off) = explicit_off {
-                *off = off.saturating_add(r_signed);
-            }
-            if r < iov.iov_len {
-                break;
-            }
-        }
-        total
+            let offset = if peek {
+                let Ok(n) = usize::try_from(total) else {
+                    return neg_errno(crate::linux_abi::EOVERFLOW);
+                };
+                Some(n)
+            } else {
+                None
+            };
+            s.sys_read(pid, fd, base, len, off, offset)
+        })
     }
 
     fn sys_writev(
@@ -2164,8 +2521,22 @@ impl<'a> LinuxSentry<'a> {
         fd: i32,
         iov_va: u64,
         iovcnt: u64,
-        mut explicit_off: Option<i64>,
+        explicit_off: Option<i64>,
     ) -> u64 using alloc: Alloc<'_> {
+        self.transfer_iov(pid, iov_va, iovcnt, explicit_off, |s, base, len, off, _| with alloc = alloc {
+            s.sys_write(pid, fd, base, len, off)
+        })
+    }
+
+    // Preserve completed byte counts on later faults and cap the whole vector at one MiB.
+    fn transfer_iov(
+        &mut self,
+        pid: u32,
+        iov_va: u64,
+        iovcnt: u64,
+        mut explicit_off: Option<i64>,
+        mut transfer: impl FnMut(&mut Self, u64, u64, Option<i64>, u64) -> u64,
+    ) -> u64 {
         let Ok(cnt) = usize::try_from(iovcnt) else {
             return neg_errno(EINVAL);
         };
@@ -2173,26 +2544,39 @@ impl<'a> LinuxSentry<'a> {
             return neg_errno(EINVAL);
         }
         let mut total: u64 = 0;
-        for idx in 0..cnt {
+        let mut entry_va = iov_va;
+        for _ in 0..cnt {
             let mut raw = [0u8; 16];
-            let entry_va = iov_va.saturating_add(u64::try_from(idx * 16).unwrap_or(0));
+            let Some(next_va) = entry_va.checked_add(16) else {
+                return if total > 0 { total } else { neg_errno(EFAULT) };
+            };
             if let Err(e) = self.read_guest_bytes(pid, entry_va, &mut raw) {
                 return if total > 0 { total } else { neg_errno(e) };
             }
+            entry_va = next_va;
             let iov = LinuxIovec::from_le_bytes(&raw);
             if iov.iov_len == 0 {
                 continue;
             }
-            let r = self.sys_write(pid, fd, iov.iov_base, iov.iov_len, explicit_off);
+            let Some(remaining) = (1024u64 * 1024).checked_sub(total) else {
+                return neg_errno(crate::linux_abi::EOVERFLOW);
+            };
+            let r = transfer(self, iov.iov_base, iov.iov_len.min(remaining), explicit_off, total);
             let r_signed = u64_to_i64(r);
             if r_signed < 0 {
                 return if total > 0 { total } else { r };
             }
-            total = total.saturating_add(r);
+            let Some(next_total) = total.checked_add(r) else {
+                return neg_errno(crate::linux_abi::EOVERFLOW);
+            };
+            total = next_total;
             if let Some(ref mut off) = explicit_off {
-                *off = off.saturating_add(r_signed);
+                let Some(next) = off.checked_add(r_signed) else {
+                    return total;
+                };
+                *off = next;
             }
-            if r < iov.iov_len {
+            if r < iov.iov_len || r == remaining {
                 break;
             }
         }
@@ -2203,13 +2587,18 @@ impl<'a> LinuxSentry<'a> {
         let Some(desc_id) = self.lookup_desc_id(pid, fd) else {
             return neg_errno(EBADF);
         };
-        let Some(desc) = self.open_files.get(&desc_id).cloned() else {
+        let Some(desc) = self.open_files.get(&desc_id) else {
             return neg_errno(EBADF);
         };
+        if desc.flags & crate::linux_abi::O_PATH != 0 {
+            return neg_errno(EBADF);
+        }
         let (cur, size): (u64, u64) = match desc.kind {
             OpenFileKind::RegularFile { ref path, offset: cur } => {
-                let sz = self.vfs.lookup_raw(path.as_str()).map_or(0, |e| e.bytes.len());
-                (cur, u64::try_from(sz).unwrap_or(0))
+                let Some(entry) = self.vfs.lookup_raw(path.as_str()) else {
+                    return neg_errno(ENOENT);
+                };
+                (cur, u64::try_from(entry.bytes.len()).unwrap_or(u64::MAX))
             }
             OpenFileKind::ProcFile { ref content, offset: cur } => {
                 (cur, u64::try_from(content.len()).unwrap_or(0))
@@ -2223,12 +2612,17 @@ impl<'a> LinuxSentry<'a> {
             | OpenFileKind::EventFd { .. }
             | OpenFileKind::TimerFd { .. }
             | OpenFileKind::Epoll { .. } => return neg_errno(ESPIPE),
-            OpenFileKind::Directory { .. }
-            | OpenFileKind::ProcFdDir { .. }
-            | OpenFileKind::DevNull
+            OpenFileKind::Directory { dir_index, .. }
+            | OpenFileKind::ProcFdDir { dir_index } => {
+                if whence == SEEK_END {
+                    return neg_errno(EINVAL);
+                }
+                (u64::try_from(dir_index).unwrap_or(u64::MAX), 0)
+            }
+            OpenFileKind::DevNull
             | OpenFileKind::DevZero
             | OpenFileKind::DevUrandom
-            | OpenFileKind::DevTty { .. } => (0, 0),
+            | OpenFileKind::DevTty { .. } => return 0,
         };
         let base: i64 = match whence {
             SEEK_SET => 0,
@@ -2249,6 +2643,13 @@ impl<'a> LinuxSentry<'a> {
             | OpenFileKind::MemFd { offset: off, .. } = &mut d.kind
             {
                 *off = next_u64;
+            } else if let OpenFileKind::Directory { dir_index, .. }
+                | OpenFileKind::ProcFdDir { dir_index } = &mut d.kind
+            {
+                let Ok(index) = usize::try_from(next_u64) else {
+                    return neg_errno(crate::linux_abi::EOVERFLOW);
+                };
+                *dir_index = index;
             }
         }
         next_u64
@@ -2261,7 +2662,10 @@ impl<'a> LinuxSentry<'a> {
         let Some(desc) = self.open_files.get(&desc_id) else {
             return neg_errno(EBADF);
         };
-        let st = self.stat_for_desc(desc);
+        let st = match self.stat_for_desc(desc) {
+            Ok(st) => st,
+            Err(e) => return neg_errno(e),
+        };
         match self.write_guest_bytes(pid, stat_va, &st.to_le_bytes()) {
             Ok(()) => 0,
             Err(e) => neg_errno(e),
@@ -2309,7 +2713,7 @@ impl<'a> LinuxSentry<'a> {
         if raw_path.is_empty() && (flags & crate::linux_abi::AT_EMPTY_PATH) != 0 {
             let desc_id = self.lookup_desc_id(pid, dirfd).ok_or(EBADF)?;
             let desc = self.open_files.get(&desc_id).ok_or(EBADF)?;
-            return Ok(self.stat_for_desc(desc));
+            return self.stat_for_desc(desc);
         }
         let base_dir = self.dir_for_at(pid, dirfd)?;
         let follow = (flags & crate::linux_abi::AT_SYMLINK_NOFOLLOW) == 0;
@@ -2348,12 +2752,12 @@ impl<'a> LinuxSentry<'a> {
         }
     }
 
-    fn stat_for_desc(&self, desc: &OpenFileDesc<'a>) -> LinuxStat {
-        match &desc.kind {
+    fn stat_for_desc(&self, desc: &OpenFileDesc<'a>) -> Result<LinuxStat, u16> {
+        Ok(match &desc.kind {
             OpenFileKind::RegularFile { path, .. } | OpenFileKind::Directory { path, .. } => {
                 match self.vfs.lookup_raw(path.as_str()) {
                     Some(entry) => self.stat_from_vfs_entry(entry),
-                    None => self.make_stat(1, S_IFREG | 0o644, 0, 0),
+                    None => return Err(ENOENT),
                 }
             }
             OpenFileKind::ProcFile { content, .. } => {
@@ -2373,7 +2777,7 @@ impl<'a> LinuxSentry<'a> {
             OpenFileKind::EventFd { .. }
             | OpenFileKind::TimerFd { .. }
             | OpenFileKind::Epoll { .. } => self.make_stat(0xE001, S_IFCHR | 0o600, 0, 0),
-        }
+        })
     }
 
     fn stat_from_vfs_entry(&self, entry: &crate::linux_vm::VfsEntry<'a>) -> LinuxStat {
@@ -2392,7 +2796,7 @@ impl<'a> LinuxSentry<'a> {
             st_dev: GUEST_DEV,
             st_ino: inode,
             st_mode: mode,
-            st_nlink: if (mode & S_IFDIR) != 0 { 2 } else { 1 },
+            st_nlink: if (mode & crate::linux_abi::S_IFMT) == S_IFDIR { 2 } else { 1 },
             st_uid: GUEST_UID,
             st_gid: GUEST_GID,
             st_rdev: 0,
@@ -2418,12 +2822,16 @@ impl<'a> LinuxSentry<'a> {
         let Some(desc_id) = self.lookup_desc_id(pid, fd) else {
             return neg_errno(EBADF);
         };
-        let Some(desc) = self.open_files.get(&desc_id).cloned() else {
+        let cap = cap.min(1024 * 1024);
+        let Some(desc) = self.open_files.get(&desc_id) else {
             return neg_errno(EBADF);
         };
 
+        if desc.flags & crate::linux_abi::O_PATH != 0 {
+            return neg_errno(EBADF);
+        }
         let (entries, cur_idx): (GuardedVec<'a, (GuardedString<'a>, u64, u8)>, usize) = match desc.kind {
-            OpenFileKind::Directory { path, dir_index } => {
+            OpenFileKind::Directory { ref path, dir_index } => {
                 let mut list = GuardedVec::new();
                 list.push((GuardedString::from_str("."), 1, DT_DIR));
                 list.push((GuardedString::from_str(".."), 1, DT_DIR));
@@ -2447,7 +2855,9 @@ impl<'a> LinuxSentry<'a> {
                 if let Some(p) = self.fd_table(pid) {
                     for &open_fd in p.fds.keys() {
                         let mut s = GuardedString::new();
-                        ignore_err(write!(s, "{open_fd}"));
+                        if write!(s, "{open_fd}").is_err() {
+                            return neg_errno(ENOSPC);
+                        }
                         list.push((s, 0xF100 + u64::try_from(open_fd).unwrap_or(0), DT_LNK));
                     }
                 }
@@ -2470,20 +2880,24 @@ impl<'a> LinuxSentry<'a> {
 
         let mut buf = GuardedVec::new();
         let mut idx = cur_idx;
-        while idx < entries.len() {
-            let (ref name, ino, dt) = entries[idx];
-            let next_off = i64::try_from(idx + 1).unwrap_or(i64::MAX);
-            let Some(rec) = encode_linux_dirent64(ino, next_off, dt, name.as_str()) else {
-                break;
+        while let Some((name, ino, dt)) = entries.get(idx) {
+            let Some(next) = idx.checked_add(1) else {
+                return neg_errno(crate::linux_abi::EOVERFLOW);
             };
-            if buf.len().saturating_add(rec.len()) > cap {
+            let Ok(next_off) = i64::try_from(next) else {
+                return neg_errno(crate::linux_abi::EOVERFLOW);
+            };
+            let Some(rec) = encode_linux_dirent64(*ino, next_off, *dt, name.as_str()) else {
+                return neg_errno(crate::linux_abi::EOVERFLOW);
+            };
+            if rec.len() > cap.saturating_sub(buf.len()) {
                 if buf.is_empty() {
                     return neg_errno(EINVAL);
                 }
                 break;
             }
             buf.extend_from_slice(rec.as_slice());
-            idx += 1;
+            idx = next;
         }
 
         if !buf.is_empty() {
@@ -2502,11 +2916,13 @@ impl<'a> LinuxSentry<'a> {
     }
 
     fn sys_mkdirat(&mut self, pid: u32, dirfd: i32, path_va: u64, mode: u32) -> u64 {
-        let Ok(raw) = self.read_guest_cstr(pid, path_va) else {
-            return neg_errno(EFAULT);
+        let raw = match self.read_guest_cstr(pid, path_va) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
-        let Ok(base) = self.dir_for_at(pid, dirfd) else {
-            return neg_errno(EBADF);
+        let base = match self.dir_for_at(pid, dirfd) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
         let resolved = match self.vfs.resolve_path(base.as_str(), raw.as_str(), false) {
             Ok(p) => p,
@@ -2519,11 +2935,16 @@ impl<'a> LinuxSentry<'a> {
     }
 
     fn sys_unlinkat(&mut self, pid: u32, dirfd: i32, path_va: u64, flags: u32) -> u64 {
-        let Ok(raw) = self.read_guest_cstr(pid, path_va) else {
-            return neg_errno(EFAULT);
+        if flags & !crate::linux_abi::AT_REMOVEDIR != 0 {
+            return neg_errno(EINVAL);
+        }
+        let raw = match self.read_guest_cstr(pid, path_va) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
-        let Ok(base) = self.dir_for_at(pid, dirfd) else {
-            return neg_errno(EBADF);
+        let base = match self.dir_for_at(pid, dirfd) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
         let resolved = match self.vfs.resolve_path(base.as_str(), raw.as_str(), false) {
             Ok(p) => p,
@@ -2544,17 +2965,21 @@ impl<'a> LinuxSentry<'a> {
         new_dirfd: i32,
         new_va: u64,
     ) -> u64 {
-        let Ok(old_raw) = self.read_guest_cstr(pid, old_va) else {
-            return neg_errno(EFAULT);
+        let old_raw = match self.read_guest_cstr(pid, old_va) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
-        let Ok(new_raw) = self.read_guest_cstr(pid, new_va) else {
-            return neg_errno(EFAULT);
+        let new_raw = match self.read_guest_cstr(pid, new_va) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
-        let Ok(old_base) = self.dir_for_at(pid, old_dirfd) else {
-            return neg_errno(EBADF);
+        let old_base = match self.dir_for_at(pid, old_dirfd) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
-        let Ok(new_base) = self.dir_for_at(pid, new_dirfd) else {
-            return neg_errno(EBADF);
+        let new_base = match self.dir_for_at(pid, new_dirfd) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
         let old_res = match self.vfs.resolve_path(old_base.as_str(), old_raw.as_str(), false) {
             Ok(p) => p,
@@ -2571,14 +2996,17 @@ impl<'a> LinuxSentry<'a> {
     }
 
     fn sys_symlinkat(&mut self, pid: u32, target_va: u64, dirfd: i32, link_va: u64) -> u64 {
-        let Ok(target) = self.read_guest_cstr(pid, target_va) else {
-            return neg_errno(EFAULT);
+        let target = match self.read_guest_cstr(pid, target_va) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
-        let Ok(link_raw) = self.read_guest_cstr(pid, link_va) else {
-            return neg_errno(EFAULT);
+        let link_raw = match self.read_guest_cstr(pid, link_va) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
-        let Ok(base) = self.dir_for_at(pid, dirfd) else {
-            return neg_errno(EBADF);
+        let base = match self.dir_for_at(pid, dirfd) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
         let resolved = match self.vfs.resolve_path(base.as_str(), link_raw.as_str(), false) {
             Ok(p) => p,
@@ -2590,48 +3018,6 @@ impl<'a> LinuxSentry<'a> {
         }
     }
 
-    fn sys_linkat(
-        &mut self,
-        pid: u32,
-        old_dirfd: i32,
-        old_va: u64,
-        new_dirfd: i32,
-        new_va: u64,
-    ) -> u64 {
-        let Ok(old_raw) = self.read_guest_cstr(pid, old_va) else {
-            return neg_errno(EFAULT);
-        };
-        let Ok(new_raw) = self.read_guest_cstr(pid, new_va) else {
-            return neg_errno(EFAULT);
-        };
-        let Ok(old_base) = self.dir_for_at(pid, old_dirfd) else {
-            return neg_errno(EBADF);
-        };
-        let Ok(new_base) = self.dir_for_at(pid, new_dirfd) else {
-            return neg_errno(EBADF);
-        };
-        let old_res = match self.vfs.resolve_path(old_base.as_str(), old_raw.as_str(), true) {
-            Ok(p) => p,
-            Err(e) => return neg_errno(e),
-        };
-        let new_res = match self.vfs.resolve_path(new_base.as_str(), new_raw.as_str(), false) {
-            Ok(p) => p,
-            Err(e) => return neg_errno(e),
-        };
-        if self.vfs.lookup_raw(new_res.as_str()).is_some() {
-            return neg_errno(EEXIST);
-        }
-        let Some(entry) = self.vfs.lookup_raw(old_res.as_str()).cloned() else {
-            return neg_errno(ENOENT);
-        };
-        if entry.kind != VfsEntryKind::File {
-            return neg_errno(EPERM);
-        }
-        match self.vfs.write_file(new_res.as_str(), entry.bytes.as_slice(), entry.mode, self.virtual_ns) {
-            Ok(_) => 0,
-            Err(e) => neg_errno(e),
-        }
-    }
 
     fn sys_readlinkat(
         &mut self,
@@ -2641,11 +3027,13 @@ impl<'a> LinuxSentry<'a> {
         buf_va: u64,
         bufsiz: u64,
     ) -> u64 using alloc: Alloc<'a> {
-        let Ok(raw) = self.read_guest_cstr(pid, path_va) else {
-            return neg_errno(EFAULT);
+        let raw = match self.read_guest_cstr(pid, path_va) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
-        let Ok(base) = self.dir_for_at(pid, dirfd) else {
-            return neg_errno(EBADF);
+        let base = match self.dir_for_at(pid, dirfd) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
         let resolved = match self.vfs.resolve_path(base.as_str(), raw.as_str(), false) {
             Ok(p) => p,
@@ -2654,7 +3042,7 @@ impl<'a> LinuxSentry<'a> {
         let target: GuardedString<'a> = if resolved.as_str() == "/proc/self/exe" {
             match self.processes.get(&pid) {
                 Some(p) => p.exec_path.clone(),
-                None => GuardedString::from_str("/bin/guest"),
+                None => return neg_errno(ESRCH),
             }
         } else if let Some(fd_str) = resolved.as_str().strip_prefix("/proc/self/fd/") {
             let Ok(fd_num) = fd_str.parse::<i32>() else {
@@ -2670,7 +3058,16 @@ impl<'a> LinuxSentry<'a> {
                 Some(OpenFileKind::Stdio { .. }) => GuardedString::from_str("/dev/tty"),
                 Some(OpenFileKind::Pipe { .. }) => GuardedString::from_str("pipe:[0]"),
                 Some(OpenFileKind::Socket(_)) => GuardedString::from_str("socket:[0]"),
-                Some(_) => GuardedString::from_str("anon_inode:[blaze]"),
+                Some(OpenFileKind::DevNull) => GuardedString::from_str("/dev/null"),
+                Some(OpenFileKind::DevZero) => GuardedString::from_str("/dev/zero"),
+                Some(OpenFileKind::DevTty { .. }) => GuardedString::from_str("/dev/tty"),
+                Some(OpenFileKind::DevUrandom) => GuardedString::from_str("/dev/urandom"),
+                Some(OpenFileKind::ProcFdDir { .. }) => GuardedString::from_str("/proc/self/fd"),
+                Some(OpenFileKind::ProcFile { .. }
+                    | OpenFileKind::MemFd { .. }
+                    | OpenFileKind::Epoll { .. }
+                    | OpenFileKind::EventFd { .. }
+                    | OpenFileKind::TimerFd { .. }) => GuardedString::from_str("anon_inode:[blaze]"),
                 None => return neg_errno(ENOENT),
             }
         } else {
@@ -2686,8 +3083,14 @@ impl<'a> LinuxSentry<'a> {
         let Ok(cap) = usize::try_from(bufsiz) else {
             return neg_errno(EINVAL);
         };
+        if cap == 0 {
+            return neg_errno(EINVAL);
+        }
         let take = target.len().min(cap);
-        match self.write_guest_bytes(pid, buf_va, &target.as_bytes()[..take]) {
+        let Some(bytes) = target.as_bytes().get(..take) else {
+            return neg_errno(EINVAL);
+        };
+        match self.write_guest_bytes(pid, buf_va, bytes) {
             Ok(()) => u64::try_from(take).unwrap_or(0),
             Err(e) => neg_errno(e),
         }
@@ -2700,7 +3103,12 @@ impl<'a> LinuxSentry<'a> {
         let Ok(cap) = usize::try_from(size) else {
             return neg_errno(EINVAL);
         };
-        let needed = cwd.len().saturating_add(1);
+        let Some(needed) = cwd.len().checked_add(1) else {
+            return neg_errno(ERANGE);
+        };
+        if needed > MAX_PATH_LEN {
+            return neg_errno(crate::linux_abi::ENAMETOOLONG);
+        }
         if needed > cap {
             return neg_errno(ERANGE);
         }
@@ -2714,10 +3122,13 @@ impl<'a> LinuxSentry<'a> {
     }
 
     fn sys_chdir(&mut self, pid: u32, path_va: u64) -> u64 {
-        let Ok(raw) = self.read_guest_cstr(pid, path_va) else {
-            return neg_errno(EFAULT);
+        let raw = match self.read_guest_cstr(pid, path_va) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
-        let cur_cwd = self.processes.get(&pid).map_or("/", |p| p.cwd.as_str());
+        let Some(cur_cwd) = self.processes.get(&pid).map(|p| p.cwd.as_str()) else {
+            return neg_errno(ESRCH);
+        };
         let resolved = match self.vfs.resolve_path(cur_cwd, raw.as_str(), true) {
             Ok(p) => p,
             Err(e) => return neg_errno(e),
@@ -2738,23 +3149,30 @@ impl<'a> LinuxSentry<'a> {
         let Some(desc_id) = self.lookup_desc_id(pid, fd) else {
             return neg_errno(EBADF);
         };
-        let path = match self.open_files.get(&desc_id).map(|d| &d.kind) {
-            Some(OpenFileKind::Directory { path, .. }) => path.clone(),
-            Some(_) => return neg_errno(ENOTDIR),
-            None => return neg_errno(EBADF),
+        let Some(desc) = self.open_files.get(&desc_id) else {
+            return neg_errno(EBADF);
         };
-        if let Some(p) = self.processes.get_mut(&pid) {
-            p.cwd = path;
-        }
+        let OpenFileKind::Directory { path, .. } = &desc.kind else {
+            return neg_errno(ENOTDIR);
+        };
+        let Some(p) = self.processes.get_mut(&pid) else {
+            return neg_errno(ESRCH);
+        };
+        p.cwd = path.clone();
         0
     }
 
     fn sys_faccessat(&mut self, pid: u32, dirfd: i32, path_va: u64, mode: u32) -> u64 {
-        let Ok(raw) = self.read_guest_cstr(pid, path_va) else {
-            return neg_errno(EFAULT);
+        if mode & !7 != 0 {
+            return neg_errno(EINVAL);
+        }
+        let raw = match self.read_guest_cstr(pid, path_va) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
-        let Ok(base) = self.dir_for_at(pid, dirfd) else {
-            return neg_errno(EBADF);
+        let base = match self.dir_for_at(pid, dirfd) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
         let resolved = match self.vfs.resolve_path(base.as_str(), raw.as_str(), true) {
             Ok(p) => p,
@@ -2787,28 +3205,43 @@ impl<'a> LinuxSentry<'a> {
             return neg_errno(EBADF);
         };
         match cmd {
-            F_DUPFD => self.sys_dup(pid, fd, low_i32(arg), false),
-            F_DUPFD_CLOEXEC => self.sys_dup(pid, fd, low_i32(arg), true),
+            F_DUPFD | F_DUPFD_CLOEXEC => match i32::try_from(arg) {
+                Ok(min_fd) => self.sys_dup(pid, fd, min_fd, cmd == F_DUPFD_CLOEXEC),
+                Err(_) => neg_errno(EINVAL),
+            },
             F_GETFD => u64::from(if slot.cloexec { FD_CLOEXEC } else { 0 }),
             F_SETFD => {
-                if let Some(s) = self.fd_table_mut(pid).and_then(|p| p.fds.get_mut(&fd)) {
-                    s.cloexec = (low_u32(arg) & FD_CLOEXEC) != 0;
-                }
+                let Some(s) = self.fd_table_mut(pid).and_then(|p| p.fds.get_mut(&fd)) else {
+                    return neg_errno(EBADF);
+                };
+                s.cloexec = (low_u32(arg) & FD_CLOEXEC) != 0;
                 0
             }
             F_GETFL => match self.open_files.get(&slot.desc_id) {
-                Some(d) => u64::from(d.flags & !(O_CLOEXEC | O_CREAT | O_EXCL | O_TRUNC)),
+                Some(d) => u64::from(d.flags),
                 None => neg_errno(EBADF),
             },
             F_SETFL => {
-                if let Some(d) = self.open_files.get_mut(&slot.desc_id) {
-                    let settable = O_APPEND | O_NONBLOCK;
-                    d.flags = (d.flags & !settable) | (low_u32(arg) & settable);
-                }
+                let Some(d) = self.open_files.get_mut(&slot.desc_id) else {
+                    return neg_errno(EBADF);
+                };
+                let settable = O_APPEND | O_NONBLOCK;
+                d.flags = (d.flags & !settable) | (low_u32(arg) & settable);
                 0
             }
-            F_GETPIPE_SZ | F_SETPIPE_SZ => u64::try_from(MAX_PIPE_BYTES).unwrap_or(65_536),
-            F_GETLK | F_SETLK | F_SETLKW => 0,
+            F_GETPIPE_SZ | F_SETPIPE_SZ => {
+                if !matches!(self.open_files.get(&slot.desc_id).map(|d| &d.kind), Some(OpenFileKind::Pipe { .. })) {
+                    return neg_errno(EBADF);
+                }
+                let Ok(size) = u64::try_from(MAX_PIPE_BYTES) else {
+                    return neg_errno(ERANGE);
+                };
+                if cmd == F_SETPIPE_SZ && arg != size {
+                    return neg_errno(crate::linux_abi::EOPNOTSUPP);
+                }
+                size
+            }
+            F_GETLK | F_SETLK | F_SETLKW => neg_errno(crate::linux_abi::EOPNOTSUPP),
             _ => neg_errno(EINVAL),
         }
     }
@@ -2824,11 +3257,7 @@ impl<'a> LinuxSentry<'a> {
             Ok(f) => f,
             Err(e) => return neg_errno(e),
         };
-        self.inc_open_file_ref(slot.desc_id);
-        if let Some(p) = self.fd_table_mut(pid) {
-            p.fds.insert(new_fd, FdSlot { desc_id: slot.desc_id, cloexec });
-        }
-        i64_to_u64(i64::from(new_fd))
+        self.duplicate_into(pid, slot.desc_id, new_fd, cloexec)
     }
 
     fn sys_dup3(&mut self, pid: u32, old_fd: i32, new_fd: i32, flags: u32) -> u64 {
@@ -2841,13 +3270,20 @@ impl<'a> LinuxSentry<'a> {
         let Some(slot) = self.fd_table(pid).and_then(|p| p.fds.get(&old_fd).copied()) else {
             return neg_errno(EBADF);
         };
-        if self.fd_table(pid).is_some_and(|p| p.fds.contains_key(&new_fd)) {
-            let _ = self.sys_close(pid, new_fd);
+        self.duplicate_into(pid, slot.desc_id, new_fd, flags & O_CLOEXEC != 0)
+    }
+
+    fn duplicate_into(&mut self, pid: u32, desc_id: FileDescId, new_fd: i32, cloexec: bool) -> u64 {
+        if !self.open_files.contains_key(&desc_id) {
+            return neg_errno(EBADF);
         }
-        self.inc_open_file_ref(slot.desc_id);
-        let cloexec = (flags & O_CLOEXEC) != 0;
-        if let Some(p) = self.fd_table_mut(pid) {
-            p.fds.insert(new_fd, FdSlot { desc_id: slot.desc_id, cloexec });
+        let Some(table) = self.fd_table_mut(pid) else {
+            return neg_errno(EBADF);
+        };
+        let replaced = table.fds.insert(new_fd, FdSlot { desc_id, cloexec });
+        self.inc_open_file_ref(desc_id);
+        if let Some(old) = replaced {
+            self.dec_open_file_ref(old.desc_id);
         }
         i64_to_u64(i64::from(new_fd))
     }
@@ -2856,8 +3292,11 @@ impl<'a> LinuxSentry<'a> {
         if flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
             return neg_errno(EINVAL);
         }
+        if self.next_desc_id.checked_add(2).is_none() || self.next_pipe_id == u64::MAX {
+            return neg_errno(EMFILE);
+        }
         let pipe_id = PipeId(self.next_pipe_id);
-        self.next_pipe_id = self.next_pipe_id.saturating_add(1);
+        self.next_pipe_id += 1;
         self.pipes.insert(pipe_id, PipeState { buf: ADeque::new_in(self.alloc), readers: 1, writers: 1 });
         let cloexec = (flags & O_CLOEXEC) != 0;
         let open_flags = flags & O_NONBLOCK;
@@ -2877,16 +3316,22 @@ impl<'a> LinuxSentry<'a> {
         let w_fd = match self.install_fd(pid, w_desc, cloexec) {
             Ok(f) => f,
             Err(e) => {
-                let _ = self.sys_close(pid, r_fd);
-                return neg_errno(e);
+                let closed = self.sys_close(pid, r_fd);
+                return if closed == 0 { neg_errno(e) } else { closed };
             }
         };
-        let mut pair = [0u8; 8];
-        pair[0..4].copy_from_slice(&r_fd.to_le_bytes());
-        pair[4..8].copy_from_slice(&w_fd.to_le_bytes());
+        let [a, b, c, d] = r_fd.to_le_bytes();
+        let [e, f, g, h] = w_fd.to_le_bytes();
+        let pair = [a, b, c, d, e, f, g, h];
         if let Err(e) = self.write_guest_bytes(pid, pair_va, &pair) {
-            let _ = self.sys_close(pid, r_fd);
-            let _ = self.sys_close(pid, w_fd);
+            let r_close = self.sys_close(pid, r_fd);
+            let w_close = self.sys_close(pid, w_fd);
+            if r_close != 0 {
+                return r_close;
+            }
+            if w_close != 0 {
+                return w_close;
+            }
             return neg_errno(e);
         }
         0
@@ -2902,36 +3347,52 @@ impl<'a> LinuxSentry<'a> {
                     Ok(v) => v != 0,
                     Err(e) => return neg_errno(e),
                 };
-                if let Some(d) = self.open_files.get_mut(&desc_id) {
-                    if on {
-                        d.flags |= O_NONBLOCK;
-                    } else {
-                        d.flags &= !O_NONBLOCK;
-                    }
+                let Some(d) = self.open_files.get_mut(&desc_id) else {
+                    return neg_errno(EBADF);
+                };
+                if on {
+                    d.flags |= O_NONBLOCK;
+                } else {
+                    d.flags &= !O_NONBLOCK;
                 }
                 0
             }
             FIOCLEX | FIONCLEX => {
-                if let Some(s) = self.fd_table_mut(pid).and_then(|p| p.fds.get_mut(&fd)) {
-                    s.cloexec = req == FIOCLEX;
-                }
+                let Some(s) = self.fd_table_mut(pid).and_then(|p| p.fds.get_mut(&fd)) else {
+                    return neg_errno(EBADF);
+                };
+                s.cloexec = req == FIOCLEX;
                 0
             }
             FIONREAD => {
-                let avail: u32 = if let Some(d) = self.open_files.get(&desc_id) {
-                    if let OpenFileKind::Pipe { pipe_id, .. } = &d.kind {
-                        self.pipes
-                            .get(pipe_id)
-                            .map_or(0, |p| u32::try_from(p.buf.len()).unwrap_or(u32::MAX))
-                    } else if let OpenFileKind::Socket(s) = &d.kind {
-                        u32::try_from(s.rx_buf.len()).unwrap_or(u32::MAX)
-                    } else if matches!(d.kind, OpenFileKind::Stdio { kind: StdioKind::Stdin, .. }) {
-                        u32::try_from(self.stdin_buf.len()).unwrap_or(u32::MAX)
-                    } else {
-                        0
-                    }
+                let Some(d) = self.open_files.get(&desc_id) else {
+                    return neg_errno(EBADF);
+                };
+                let available = if let OpenFileKind::Pipe { pipe_id, .. } = &d.kind {
+                    let Some(pipe) = self.pipes.get(pipe_id) else {
+                        return neg_errno(EBADF);
+                    };
+                    pipe.buf.len()
+                } else if let OpenFileKind::Socket(s) = &d.kind {
+                    s.rx_buf.len()
+                } else if matches!(d.kind, OpenFileKind::Stdio { kind: StdioKind::Stdin, .. }
+                    | OpenFileKind::DevTty { .. })
+                {
+                    self.stdin_buf.len()
+                } else if let OpenFileKind::RegularFile { path, offset } = &d.kind {
+                    let Some(entry) = self.vfs.lookup_raw(path.as_str()) else {
+                        return neg_errno(ENOENT);
+                    };
+                    entry.bytes.len().saturating_sub(usize::try_from(*offset).unwrap_or(usize::MAX))
+                } else if let OpenFileKind::MemFd { data, offset, .. }
+                    | OpenFileKind::ProcFile { content: data, offset } = &d.kind
+                {
+                    data.len().saturating_sub(usize::try_from(*offset).unwrap_or(usize::MAX))
                 } else {
-                    0
+                    return neg_errno(ENOTTY);
+                };
+                let Ok(avail) = u32::try_from(available) else {
+                    return neg_errno(crate::linux_abi::EOVERFLOW);
                 };
                 match self.write_guest_u32(pid, arg, avail) {
                     Ok(()) => 0,
@@ -2995,22 +3456,27 @@ impl<'a> LinuxSentry<'a> {
                 }
             }
             TIOCGPGRP => {
-                let pgid = self.processes.get(&pid).map_or(pid, |p| p.pgid);
+                let Some(pgid) = self.processes.get(&pid).map(|p| p.pgid) else {
+                    return neg_errno(ESRCH);
+                };
                 match self.write_guest_u32(pid, arg, pgid) {
                     Ok(()) => 0,
                     Err(e) => neg_errno(e),
                 }
             }
-            TIOCSPGRP => 0,
+            TIOCSPGRP => neg_errno(crate::linux_abi::EOPNOTSUPP),
             _ => neg_errno(ENOTTY),
         }
     }
 
     fn sys_truncate(&mut self, pid: u32, path_va: u64, len: u64) -> u64 {
-        let Ok(raw) = self.read_guest_cstr(pid, path_va) else {
-            return neg_errno(EFAULT);
+        let raw = match self.read_guest_cstr(pid, path_va) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
-        let cwd = self.processes.get(&pid).map_or("/", |p| p.cwd.as_str());
+        let Some(cwd) = self.processes.get(&pid).map(|p| p.cwd.as_str()) else {
+            return neg_errno(ESRCH);
+        };
         let resolved = match self.vfs.resolve_path(cwd, raw.as_str(), true) {
             Ok(p) => p,
             Err(e) => return neg_errno(e),
@@ -3043,6 +3509,9 @@ impl<'a> LinuxSentry<'a> {
                 Err(e) => neg_errno(e),
             }
         } else if let OpenFileKind::MemFd { data, .. } = &mut desc.kind {
+            if new_len > CowVfs::MAX_FILE_BYTES {
+                return neg_errno(crate::linux_abi::EFBIG);
+            }
             data.resize(new_len, 0);
             0
         } else {
@@ -3055,9 +3524,9 @@ impl<'a> LinuxSentry<'a> {
             return neg_errno(EBADF);
         };
         let Some(OpenFileKind::RegularFile { path, .. } | OpenFileKind::Directory { path, .. }) =
-            self.open_files.get(&desc_id).map(|d| d.kind.clone())
+            self.open_files.get(&desc_id).map(|d| &d.kind)
         else {
-            return 0;
+            return neg_errno(crate::linux_abi::EOPNOTSUPP);
         };
         match self.vfs.chmod(path.as_str(), mode) {
             Ok(()) => 0,
@@ -3066,11 +3535,13 @@ impl<'a> LinuxSentry<'a> {
     }
 
     fn sys_fchmodat(&mut self, pid: u32, dirfd: i32, path_va: u64, mode: u32) -> u64 {
-        let Ok(raw) = self.read_guest_cstr(pid, path_va) else {
-            return neg_errno(EFAULT);
+        let raw = match self.read_guest_cstr(pid, path_va) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
-        let Ok(base) = self.dir_for_at(pid, dirfd) else {
-            return neg_errno(EBADF);
+        let base = match self.dir_for_at(pid, dirfd) {
+            Ok(value) => value,
+            Err(e) => return neg_errno(e),
         };
         let resolved = match self.vfs.resolve_path(base.as_str(), raw.as_str(), true) {
             Ok(p) => p,
@@ -3085,12 +3556,10 @@ impl<'a> LinuxSentry<'a> {
     fn sys_statfs(&mut self, pid: u32, buf_va: u64) -> u64 {
         // struct statfs on 64-bit Linux: 120 bytes (f_type=TMPFS_MAGIC 0x01021994, f_bsize=4096)
         let mut buf = [0u8; 120];
-        buf[0..8].copy_from_slice(&0x0102_1994u64.to_le_bytes());
-        buf[8..16].copy_from_slice(&4096u64.to_le_bytes());
-        buf[16..24].copy_from_slice(&1_048_576u64.to_le_bytes());
-        buf[24..32].copy_from_slice(&524_288u64.to_le_bytes());
-        buf[32..40].copy_from_slice(&524_288u64.to_le_bytes());
-        buf[64..72].copy_from_slice(&255u64.to_le_bytes());
+        let words = [0x0102_1994u64, 4096, 1_048_576, 524_288, 524_288, 0, 0, 0, 255];
+        for (dst, word) in buf.chunks_exact_mut(8).zip(words) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
         match self.write_guest_bytes(pid, buf_va, &buf) {
             Ok(()) => 0,
             Err(e) => neg_errno(e),
@@ -3107,54 +3576,97 @@ impl<'a> LinuxSentry<'a> {
         let Some(out_desc_id) = self.lookup_desc_id(pid, out_fd) else {
             return neg_errno(EBADF);
         };
-        let Some(OpenFileKind::RegularFile { path: in_path, offset: in_off }) =
-            self.open_files.get(&in_desc_id).map(|d| d.kind.clone())
-        else {
+        let Some(input) = self.open_files.get(&in_desc_id) else {
+            return neg_errno(EBADF);
+        };
+        let Some(output) = self.open_files.get(&out_desc_id) else {
+            return neg_errno(EBADF);
+        };
+        if (input.flags | output.flags) & crate::linux_abi::O_PATH != 0
+            || !matches!(input.flags & O_ACCMODE, O_RDONLY | O_RDWR)
+            || !matches!(output.flags & O_ACCMODE, O_WRONLY | O_RDWR)
+        {
+            return neg_errno(EBADF);
+        }
+        let OpenFileKind::RegularFile { path: in_path, offset: in_off } = &input.kind else {
             return neg_errno(EINVAL);
         };
-        let Some(OpenFileKind::RegularFile { path: out_path, offset: out_off }) =
-            self.open_files.get(&out_desc_id).map(|d| d.kind.clone())
-        else {
+        let OpenFileKind::RegularFile { path: out_path, offset: out_off } = &output.kind else {
             return neg_errno(EINVAL);
         };
+        if output.flags & O_APPEND != 0 || in_desc_id == out_desc_id {
+            return neg_errno(EINVAL);
+        }
         let Some(entry) = self.vfs.lookup_raw(in_path.as_str()) else {
             return neg_errno(ENOENT);
         };
-        let start = usize::try_from(in_off).unwrap_or(entry.bytes.len());
-        if start >= entry.bytes.len() {
+        let Ok(start) = usize::try_from(*in_off) else {
+            return 0;
+        };
+        let Some(tail) = entry.bytes.as_slice().get(start..) else {
+            return 0;
+        };
+        let take = tail.len().min(want).min(1024 * 1024);
+        if take == 0 {
             return 0;
         }
-        let take = (entry.bytes.len() - start).min(want);
-        let chunk = GuardedVec::from_slice(&entry.bytes.as_slice()[start..start + take]);
-        let dst_off = usize::try_from(out_off).unwrap_or(0);
-        match self.vfs.pwrite_file(out_path.as_str(), dst_off, chunk.as_slice(), self.virtual_ns) {
-            Ok(written) => {
-                let w_u64 = u64::try_from(written).unwrap_or(0);
-                if let Some(d) = self.open_files.get_mut(&in_desc_id) {
-                    if let OpenFileKind::RegularFile { offset, .. } = &mut d.kind {
-                        *offset = offset.saturating_add(w_u64);
-                    }
-                }
-                if let Some(d) = self.open_files.get_mut(&out_desc_id) {
-                    if let OpenFileKind::RegularFile { offset, .. } = &mut d.kind {
-                        *offset = offset.saturating_add(w_u64);
-                    }
-                }
-                w_u64
-            }
-            Err(e) => neg_errno(e),
+        let Ok(dst_off) = usize::try_from(*out_off) else {
+            return neg_errno(crate::linux_abi::EFBIG);
+        };
+        let Some(dst_end) = dst_off.checked_add(take) else {
+            return neg_errno(crate::linux_abi::EFBIG);
+        };
+        let Some(src_end) = start.checked_add(take) else {
+            return neg_errno(crate::linux_abi::EOVERFLOW);
+        };
+        if in_path.as_str() == out_path.as_str() && start < dst_end && dst_off < src_end {
+            return neg_errno(EINVAL);
         }
+        let Some(src) = tail.get(..take) else {
+            return neg_errno(EINVAL);
+        };
+        let chunk = GuardedVec::from_slice(src);
+        let written = match self.vfs.pwrite_file(out_path.as_str(), dst_off, chunk.as_slice(), self.virtual_ns) {
+            Ok(n) => n,
+            Err(e) => return neg_errno(e),
+        };
+        let Ok(amount) = u64::try_from(written) else {
+            return neg_errno(crate::linux_abi::EOVERFLOW);
+        };
+        for id in [in_desc_id, out_desc_id] {
+            let Some(OpenFileKind::RegularFile { offset, .. }) =
+                self.open_files.get_mut(&id).map(|d| &mut d.kind)
+            else {
+                return neg_errno(EBADF);
+            };
+            let Some(next) = offset.checked_add(amount) else {
+                return neg_errno(crate::linux_abi::EOVERFLOW);
+            };
+            *offset = next;
+        }
+        amount
     }
 
     fn sys_memfd_create(&mut self, pid: u32, name_va: u64, flags: u32) -> u64 using alloc: Alloc<'a> {
-        let Ok(name) = self.read_guest_cstr(pid, name_va) else {
-            return neg_errno(EFAULT);
+        const MFD_CLOEXEC: u32 = 1;
+        if flags & !MFD_CLOEXEC != 0 {
+            return neg_errno(EINVAL);
+        }
+        if self.next_desc_id == u64::MAX {
+            return neg_errno(EMFILE);
+        }
+        let name = match self.read_guest_cstr(pid, name_va) {
+            Ok(name) => name,
+            Err(e) => return neg_errno(e),
         };
+        if name.as_str().len() > 249 {
+            return neg_errno(EINVAL);
+        }
         let desc_id = self.alloc_open_file(
             OpenFileKind::MemFd { name, data: GuardedVec::new(), offset: 0 },
-            0,
+            O_RDWR,
         );
-        let cloexec = (flags & 1) != 0; // MFD_CLOEXEC
+        let cloexec = (flags & MFD_CLOEXEC) != 0;
         match self.install_fd(pid, desc_id, cloexec) {
             Ok(fd) => i64_to_u64(i64::from(fd)),
             Err(e) => neg_errno(e),
@@ -3175,58 +3687,85 @@ impl<'a> LinuxSentry<'a> {
         fd: i32,
         offset: u64,
     ) -> u64 {
-        if (offset & (LINUX_PAGE_SIZE - 1)) != 0 {
+        if len == 0 || (offset & (LINUX_PAGE_SIZE - 1)) != 0 {
             return neg_errno(EINVAL);
         }
-        let is_anon = (flags & MAP_ANONYMOUS) != 0;
-        let file_backing: Option<(&str, &[u8])> = if is_anon {
-            None
-        } else {
-            let Some(desc_id) = self.lookup_desc_id(pid, fd) else {
-                return neg_errno(EBADF);
+        if flags & MAP_ANONYMOUS != 0 {
+            let Some(p) = self.processes.get_mut(&pid) else {
+                return neg_errno(ESRCH);
             };
-            let Some(desc) = self.open_files.get(&desc_id) else {
-                return neg_errno(EBADF);
+            return match ARc::make_mut(&mut p.addr_space).map_region(addr_hint, len, prot, flags, "[anon]") {
+                Ok(va) => va,
+                Err(e) => neg_errno(e),
             };
-            if let OpenFileKind::RegularFile { path, .. } = &desc.kind {
-                let Some(entry) = self.vfs.lookup_raw(path.as_str()) else {
-                    return neg_errno(EBADF);
-                };
-                Some((path.as_str(), entry.bytes.as_slice()))
-            } else if let OpenFileKind::MemFd { name, data, .. } = &desc.kind {
-                Some((name.as_str(), data.as_slice()))
-            } else {
-                return neg_errno(EBADF);
-            }
+        }
+        let Some(desc_id) = self.lookup_desc_id(pid, fd) else {
+            return neg_errno(EBADF);
         };
-
-        let label = file_backing.map_or("[anon]", |(path, _)| path);
-        let Some(proc_rec) = self.processes.get_mut(&pid) else {
+        let Some(desc) = self.open_files.get(&desc_id) else {
+            return neg_errno(EBADF);
+        };
+        if desc.flags & crate::linux_abi::O_PATH != 0 {
+            return neg_errno(EBADF);
+        }
+        if !matches!(desc.flags & O_ACCMODE, O_RDONLY | O_RDWR) {
+            return neg_errno(EACCES);
+        }
+        let (label, bytes) = if let OpenFileKind::RegularFile { path, .. } = &desc.kind {
+            let Some(entry) = self.vfs.lookup_raw(path.as_str()) else {
+                return neg_errno(EBADF);
+            };
+            (path.as_str(), entry.bytes.as_slice())
+        } else if let OpenFileKind::MemFd { name, data, .. } = &desc.kind {
+            (name.as_str(), data.as_slice())
+        } else {
+            return neg_errno(EBADF);
+        };
+        let Some(aligned) = page_align_up(len, LINUX_PAGE_SIZE) else {
             return neg_errno(ENOMEM);
         };
-        let space = ARc::make_mut(&mut proc_rec.addr_space);
+        let Some(end) = offset.checked_add(aligned) else {
+            return neg_errno(crate::linux_abi::EOVERFLOW);
+        };
+        let (Ok(start), Ok(limit)) = (usize::try_from(offset), usize::try_from(end)) else {
+            return neg_errno(crate::linux_abi::EOVERFLOW);
+        };
+        // The final partial file page is zero-padded. Whole pages past EOF
+        // would require SIGBUS on access, which anonymous lazy faults cannot model.
+        let Ok(file_len) = u64::try_from(bytes.len()) else {
+            return neg_errno(crate::linux_abi::EOVERFLOW);
+        };
+        let Some(file_end) = page_align_up(file_len, LINUX_PAGE_SIZE) else {
+            return neg_errno(crate::linux_abi::EOVERFLOW);
+        };
+        if end > file_end {
+            return neg_errno(crate::linux_abi::EOPNOTSUPP);
+        }
+        let Some(data) = bytes.get(start..limit.min(bytes.len())) else {
+            return neg_errno(EINVAL);
+        };
+        let Some(proc_rec) = self.processes.get_mut(&pid) else {
+            return neg_errno(ESRCH);
+        };
+        // A failed page allocation must not destroy the old MAP_FIXED mapping.
+        let mut space = (*proc_rec.addr_space).clone();
         let mapped_va = match space.map_region(addr_hint, len, prot, flags, label) {
             Ok(va) => va,
             Err(e) => return neg_errno(e),
         };
-        if let Some((_, bytes)) = file_backing {
-            let off_usize = usize::try_from(offset).unwrap_or(bytes.len());
-            if off_usize < bytes.len() {
-                let copy_len = (bytes.len() - off_usize)
-                    .min(usize::try_from(len).unwrap_or(usize::MAX));
-                if let Err(e) =
-                    space.write_bytes(mapped_va, &bytes[off_usize..off_usize + copy_len], false)
-                {
-                    return neg_errno(e);
-                }
-            }
+        if let Err(e) = space.write_bytes(mapped_va, data, false) {
+            return neg_errno(e);
         }
+        proc_rec.addr_space = ARc::new_in(space, self.alloc);
         mapped_va
     }
 
     fn sys_madvise(&mut self, pid: u32, addr: u64, len: u64, advice: u32) -> u64 {
         if (addr & (LINUX_PAGE_SIZE - 1)) != 0 {
             return neg_errno(EINVAL);
+        }
+        if advice == crate::linux_abi::MADV_DONTFORK {
+            return neg_errno(crate::linux_abi::EOPNOTSUPP);
         }
         let valid_advice = matches!(
             advice,
@@ -3236,7 +3775,6 @@ impl<'a> LinuxSentry<'a> {
                 | MADV_WILLNEED
                 | MADV_DONTNEED
                 | MADV_FREE
-                | MADV_DONTFORK
                 | MADV_HUGEPAGE
                 | MADV_NOHUGEPAGE
                 | MADV_DONTDUMP
@@ -3260,6 +3798,10 @@ impl<'a> LinuxSentry<'a> {
             return neg_errno(ENOMEM);
         }
         if advice == MADV_DONTNEED || advice == MADV_FREE {
+            // File-backed pages cannot be faulted back from their backing file.
+            if p.addr_space.vmas.iter().any(|v| v.start < end && addr < v.end && v.flags & MAP_ANONYMOUS == 0) {
+                return neg_errno(crate::linux_abi::EOPNOTSUPP);
+            }
             ARc::make_mut(&mut p.addr_space).drop_pages_in_range(addr, end);
         }
         0
@@ -3271,32 +3813,82 @@ impl<'a> LinuxSentry<'a> {
         old_addr: u64,
         old_size: u64,
         new_size: u64,
-        _flags: u32,
+        flags: u32,
         _new_addr: u64,
-    ) -> u64 using alloc: Alloc<'_> {
-        if new_size == 0 || (old_addr & (LINUX_PAGE_SIZE - 1)) != 0 {
+    ) -> u64 {
+        const MREMAP_MAYMOVE: u32 = 1;
+        if flags & !MREMAP_MAYMOVE != 0 || old_size == 0 || new_size == 0
+            || (old_addr & (LINUX_PAGE_SIZE - 1)) != 0
+        {
             return neg_errno(EINVAL);
         }
-        let Some(p) = self.processes.get_mut(&pid) else {
+        let Some(old_len) = page_align_up(old_size, LINUX_PAGE_SIZE) else {
+            return neg_errno(EINVAL);
+        };
+        let Some(new_len) = page_align_up(new_size, LINUX_PAGE_SIZE) else {
             return neg_errno(ENOMEM);
         };
-        let space = ARc::make_mut(&mut p.addr_space);
-        let Some(vma) = space.find_vma(old_addr).cloned() else {
+        let Some(old_end) = old_addr.checked_add(old_len) else {
+            return neg_errno(EINVAL);
+        };
+        let Some(p) = self.processes.get_mut(&pid) else {
+            return neg_errno(ESRCH);
+        };
+        let Some(vma) = p.addr_space.find_vma(old_addr) else {
             return neg_errno(EFAULT);
         };
-        let copy_len = usize::try_from(old_size.min(new_size)).unwrap_or(0);
-        let mut saved = GuardedVec::from_elem(0u8, copy_len);
-        if copy_len > 0 && space.read_bytes(old_addr, saved.as_mut_slice()).is_err() {
+        if old_end > vma.end {
             return neg_errno(EFAULT);
         }
-        let new_va = match space.map_region(0, new_size, vma.prot, MAP_PRIVATE | MAP_ANONYMOUS, vma.label.as_str()) {
-            Ok(va) => va,
+        if old_len == new_len {
+            return old_addr;
+        }
+        if new_len < old_len {
+            let Some(tail) = old_addr.checked_add(new_len) else {
+                return neg_errno(EFAULT);
+            };
+            let Some(drop_len) = old_end.checked_sub(tail) else {
+                return neg_errno(EFAULT);
+            };
+            return match ARc::make_mut(&mut p.addr_space).unmap_region(tail, drop_len) {
+                Ok(()) => old_addr,
+                Err(e) => neg_errno(e),
+            };
+        }
+        if vma.flags & MAP_ANONYMOUS == 0 {
+            return neg_errno(crate::linux_abi::EOPNOTSUPP);
+        }
+        let mut staged = (*p.addr_space).clone();
+        if let Err(e) = staged.unmap_region(old_addr, old_len) {
+            return neg_errno(e);
+        }
+        let map_flags = vma.flags & !(crate::linux_abi::MAP_FIXED | MAP_FIXED_NOREPLACE);
+        let new_va = match staged.map_region(
+            old_addr, new_len, vma.prot, map_flags | MAP_FIXED_NOREPLACE, vma.label.as_str(),
+        ) {
+            Ok(addr) => addr,
+            Err(EEXIST | ENOMEM) if flags & MREMAP_MAYMOVE != 0 => {
+                match staged.map_region(0, new_len, vma.prot, map_flags, vma.label.as_str()) {
+                    Ok(addr) => addr,
+                    Err(e) => return neg_errno(e),
+                }
+            }
+            Err(EEXIST) => return neg_errno(ENOMEM),
             Err(e) => return neg_errno(e),
         };
-        if copy_len > 0 && space.write_bytes(new_va, saved.as_slice(), false).is_err() {
-            return neg_errno(ENOMEM);
+        // Rekey only resident pages. Holes stay lazy, even for multi-GB PROT_NONE reservations.
+        let first = old_addr / LINUX_PAGE_SIZE;
+        let limit = old_end / LINUX_PAGE_SIZE;
+        let target = new_va / LINUX_PAGE_SIZE;
+        for (&page, frame) in p.addr_space.pages.iter().filter(|(page, _)| (first..limit).contains(*page)) {
+            let Some(dest) = page.checked_sub(first).and_then(|n| target.checked_add(n)) else {
+                return neg_errno(EFAULT);
+            };
+            if staged.pages.insert(dest, frame.clone()).is_some() {
+                return neg_errno(EEXIST);
+            }
         }
-        ignore_err(space.unmap_region(old_addr, old_size));
+        p.addr_space = ARc::new_in(staged, self.alloc);
         new_va
     }
 
@@ -3331,12 +3923,16 @@ impl<'a> LinuxSentry<'a> {
         let Some(ca) = LinuxCloneArgs::from_le_bytes(raw.as_slice()) else {
             return self.resume_with_x0(tid, neg_errno(EINVAL));
         };
-        let child_sp = if ca.stack != 0 {
-            ca.stack.saturating_add(ca.stack_size)
-        } else {
-            0
+        if (ca.stack == 0) != (ca.stack_size == 0)
+            || ca.flags & 0xff != 0 || ca.exit_signal > 0xff
+            || ca.set_tid_size != 0 || ca.cgroup != 0 || ca.pidfd != 0
+        {
+            return self.resume_with_x0(tid, neg_errno(EINVAL));
+        }
+        let Some(child_sp) = ca.stack.checked_add(ca.stack_size) else {
+            return self.resume_with_x0(tid, neg_errno(EINVAL));
         };
-        self.spawn_cloned_task(tid, pid, ca.flags, child_sp, ca.parent_tid, ca.tls, ca.child_tid)
+        self.spawn_cloned_task(tid, pid, ca.flags | ca.exit_signal, child_sp, ca.parent_tid, ca.tls, ca.child_tid)
     }
 
     fn spawn_cloned_task(
@@ -3349,15 +3945,35 @@ impl<'a> LinuxSentry<'a> {
         tls: u64,
         child_tid_va: u64,
     ) -> SentryEffect<'a> {
+        use crate::linux_abi::{CLONE_FS, CLONE_SIGHAND, SIGCHLD};
+        let is_thread = flags & CLONE_THREAD != 0;
+        let exit_signal = flags & 0xff;
+        let supported = CLONE_FILES | CLONE_SETTLS | CLONE_CHILD_CLEARTID
+            | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID
+            | if is_thread { CLONE_THREAD | CLONE_VM | CLONE_FS | CLONE_SIGHAND } else { CLONE_VFORK | 0xff };
+        // Separate process records use copy-on-write. They cannot promise a
+        // shared address space, cwd, or signal dispositions across processes.
+        if flags & !supported != 0 || (is_thread && flags & CLONE_VM == 0)
+            || (exit_signal != 0 && exit_signal != u64::from(SIGCHLD))
+            || child_stack > crate::elf64::LINUX_USER_END
+        {
+            return self.resume_with_x0(parent_tid, neg_errno(EINVAL));
+        }
         if self.threads.len() >= MAX_THREADS
-            || ((flags & CLONE_THREAD) == 0 && self.processes.len() >= MAX_PROCESSES)
+            || (!is_thread && self.processes.len() >= MAX_PROCESSES)
         {
             return self.resume_with_x0(parent_tid, neg_errno(ENOMEM));
+        }
+        let Ok(wait_pid) = i32::try_from(self.next_pid) else {
+            return self.resume_with_x0(parent_tid, neg_errno(EAGAIN));
+        };
+        if flags & CLONE_FILES == 0 && self.next_fd_table == u64::MAX {
+            return self.resume_with_x0(parent_tid, neg_errno(EMFILE));
         }
         let Some(parent_thread) = self.threads.get(&parent_tid).cloned() else {
             return self.resume_with_x0(parent_tid, neg_errno(ESRCH));
         };
-        let Some(parent_proc) = self.processes.get(&parent_pid).cloned() else {
+        let Some(parent_proc) = self.processes.get_mut(&parent_pid) else {
             return self.resume_with_x0(parent_tid, neg_errno(ESRCH));
         };
 
@@ -3367,30 +3983,39 @@ impl<'a> LinuxSentry<'a> {
         let Some(table) = self.fd_tables.get_mut(&parent_table) else {
             return self.resume_with_x0(parent_tid, neg_errno(EBADF));
         };
+        // Stage both TID stores before publishing a PID, taking a table
+        // reference or changing guest memory. A failed clone leaves no child.
+        let mut child_space = parent_proc.addr_space.clone();
+        if flags & CLONE_CHILD_SETTID != 0 {
+            if let Err(e) = ARc::make_mut(&mut child_space).write_u32(child_tid_va, self.next_pid) {
+                return self.resume_with_x0(parent_tid, neg_errno(e));
+            }
+        }
+        let mut parent_space = parent_proc.addr_space.clone();
+        if flags & CLONE_PARENT_SETTID != 0 {
+            let space = if is_thread { &mut child_space } else { &mut parent_space };
+            if let Err(e) = ARc::make_mut(space).write_u32(parent_tid_va, self.next_pid) {
+                return self.resume_with_x0(parent_tid, neg_errno(e));
+            }
+        }
         // CLONE_THREAD chooses a thread group independently of CLONE_FILES.
-        let child_table = if flags & CLONE_FILES != 0 {
-            table.owners += 1;
-            parent_table
+        let copied_fds = if flags & CLONE_FILES != 0 {
+            let Some(owners) = table.owners.checked_add(1) else {
+                return self.resume_with_x0(parent_tid, neg_errno(EMFILE));
+            };
+            table.owners = owners;
+            None
         } else {
-            let fds = table.fds.clone();
-            self.install_copied_table(fds)
+            Some(table.fds.clone())
         };
-        let new_tid = self.alloc_pid();
-        let is_thread = (flags & CLONE_THREAD) != 0;
-        let share_vm = (flags & CLONE_VM) != 0;
-
+        let pending_pid = self.next_pid;
         let child_pid = if is_thread {
+            parent_proc.addr_space = child_space;
             parent_pid
         } else {
-            // COW process fork! Cloning `ARc<GuestAddressSpace>` or cloning `GuestAddressSpace`
-            // shares every 4 KiB `ARc<PageFrame>` O(1) without copying a single page!
-            let child_space = if share_vm {
-                parent_proc.addr_space.clone()
-            } else {
-                ARc::new_in((*parent_proc.addr_space).clone(), self.alloc)
-            };
+            parent_proc.addr_space = parent_space;
             let child_proc = ProcessRec {
-                pid: new_tid,
+                pid: pending_pid,
                 ppid: parent_pid,
                 pgid: parent_proc.pgid,
                 sid: parent_proc.sid,
@@ -3404,9 +4029,14 @@ impl<'a> LinuxSentry<'a> {
                 exit_signal: None,
                 vfork_parent_tid: if (flags & CLONE_VFORK) != 0 { Some(parent_tid) } else { None },
             };
-            self.processes.insert(new_tid, child_proc);
-            new_tid
+            self.processes.insert(pending_pid, child_proc);
+            pending_pid
         };
+        let child_table = match copied_fds {
+            Some(fds) => self.install_copied_table(fds),
+            None => parent_table,
+        };
+        let new_tid = self.alloc_pid();
 
         let mut child_regs = parent_thread.regs;
         child_regs.x[0] = 0;
@@ -3415,13 +4045,6 @@ impl<'a> LinuxSentry<'a> {
         }
         if (flags & CLONE_SETTLS) != 0 {
             child_regs.tpidr_el0 = tls;
-        }
-
-        if (flags & CLONE_PARENT_SETTID) != 0 && parent_tid_va != 0 {
-            ignore_err(self.write_guest_u32(parent_pid, parent_tid_va, new_tid));
-        }
-        if (flags & CLONE_CHILD_SETTID) != 0 && child_tid_va != 0 {
-            ignore_err(self.write_guest_u32(child_pid, child_tid_va, new_tid));
         }
 
         let clear_tid = if (flags & CLONE_CHILD_CLEARTID) != 0 { child_tid_va } else { 0 };
@@ -3438,12 +4061,13 @@ impl<'a> LinuxSentry<'a> {
                 robust_list_len: 0,
                 sig_mask: parent_thread.sig_mask,
                 pending_signals: 0,
-                alt_stack_sp: 0,
-                alt_stack_size: 0,
-                alt_stack_flags: 2,
+                alt_stack_sp: if is_thread { 0 } else { parent_thread.alt_stack_sp },
+                alt_stack_size: if is_thread { 0 } else { parent_thread.alt_stack_size },
+                alt_stack_flags: if is_thread { 2 } else { parent_thread.alt_stack_flags },
                 pdeathsig: 0,
                 name: parent_thread.name,
-                signal_frames: GuardedVec::new_in(self.alloc),
+                signal_frames: if is_thread { GuardedVec::new_in(self.alloc) } else { parent_thread.signal_frames },
+                socket_change: None,
             },
         );
 
@@ -3451,7 +4075,7 @@ impl<'a> LinuxSentry<'a> {
             // Pause parent until child calls execve or exit, switch directly to child.
             if let Some(pt) = self.threads.get_mut(&parent_tid) {
                 pt.regs.x[0] = u64::from(new_tid);
-                pt.state = ThreadState::WaitChild { target_pid: i32::try_from(child_pid).unwrap_or(-1), status_ptr: 0, options: 0 };
+                pt.state = ThreadState::WaitChild { target_pid: wait_pid, status_ptr: 0, options: 0 };
             }
             self.active_tid = new_tid;
             return SentryEffect::SwitchThread {
@@ -3477,7 +4101,11 @@ impl<'a> LinuxSentry<'a> {
             Ok(p) => p,
             Err(e) => return self.resume_with_x0(tid, neg_errno(e)),
         };
-        let base_dir = match self.dir_for_at(pid, dirfd) {
+        if raw_path.as_str().is_empty() {
+            return self.resume_with_x0(tid, neg_errno(ENOENT));
+        }
+        let base_fd = if raw_path.as_str().starts_with('/') { crate::linux_abi::AT_FDCWD } else { dirfd };
+        let base_dir = match self.dir_for_at(pid, base_fd) {
             Ok(d) => d,
             Err(e) => return self.resume_with_x0(tid, neg_errno(e)),
         };
@@ -3495,13 +4123,13 @@ impl<'a> LinuxSentry<'a> {
             Err(e) => return self.resume_with_x0(tid, neg_errno(e)),
         };
 
-        let Some(entry) = self.vfs.lookup_raw(resolved.as_str()).cloned() else {
+        let Some(entry) = self.vfs.lookup_raw(resolved.as_str()) else {
             if let Err(e) = self.read_log.record_miss(resolved.as_str()) {
                 return self.resume_with_x0(tid, neg_errno(e.to_u16()));
             }
             return self.resume_with_x0(tid, neg_errno(ENOENT));
         };
-        if entry.kind != VfsEntryKind::File {
+        if entry.kind != VfsEntryKind::File || entry.mode & 0o111 == 0 {
             return self.resume_with_x0(tid, neg_errno(EACCES));
         }
 
@@ -3516,7 +4144,13 @@ impl<'a> LinuxSentry<'a> {
                 .iter()
                 .position(|&b| b == b'\n')
                 .unwrap_or(entry.bytes.len());
-            let Ok(shebang) = core::str::from_utf8(&entry.bytes.as_slice()[2..line_end]) else {
+            let Some(line) = entry.bytes.as_slice().get(2..line_end) else {
+                return self.resume_with_x0(tid, neg_errno(ENOEXEC));
+            };
+            if line.len() > MAX_PATH_LEN || line.contains(&0) {
+                return self.resume_with_x0(tid, neg_errno(ENOEXEC));
+            }
+            let Ok(shebang) = core::str::from_utf8(line) else {
                 return self.resume_with_x0(tid, neg_errno(ENOEXEC));
             };
             let trimmed = shebang.trim();
@@ -3525,37 +4159,42 @@ impl<'a> LinuxSentry<'a> {
                 return self.resume_with_x0(tid, neg_errno(ENOEXEC));
             };
             let opt_arg = parts.next().map(str::trim).filter(|s| !s.is_empty());
-            let cwd = self.processes.get(&pid).map_or("/", |p| p.cwd.as_str());
+            let Some(cwd) = self.processes.get(&pid).map(|p| p.cwd.as_str()) else {
+                return self.resume_with_x0(tid, neg_errno(ESRCH));
+            };
             let interp_path = match self.vfs.resolve_path(cwd, interp, true) {
                 Ok(path) => path,
                 Err(e) => return self.resume_with_x0(tid, neg_errno(e)),
             };
-            let Some(interp_entry) = self.vfs.lookup_raw(interp_path.as_str()).cloned() else {
+            let Some(interp_entry) = self.vfs.lookup_raw(interp_path.as_str()) else {
                 if let Err(e) = self.read_log.record_miss(interp_path.as_str()) {
                     return self.resume_with_x0(tid, neg_errno(e.to_u16()));
                 }
                 return self.resume_with_x0(tid, neg_errno(ENOENT));
             };
+            if interp_entry.kind != VfsEntryKind::File || interp_entry.mode & 0o111 == 0 {
+                return self.resume_with_x0(tid, neg_errno(EACCES));
+            }
             let mut new_argv = GuardedVec::new();
             new_argv.push(GuardedString::from_str(interp));
             if let Some(arg) = opt_arg {
                 new_argv.push(GuardedString::from_str(arg));
             }
-            new_argv.push(resolved.clone());
-            for arg in argv_owned.iter().skip(1) {
-                new_argv.push(arg.clone());
+            new_argv.push(resolved);
+            for arg in argv_owned.into_iter().skip(1) {
+                new_argv.push(arg);
             }
-            (interp_path, interp_entry.bytes, new_argv)
+            (interp_path, interp_entry.bytes.as_slice(), new_argv)
         } else {
-            (resolved, entry.bytes, argv_owned)
+            (resolved, entry.bytes.as_slice(), argv_owned)
         };
 
-        if let Err(e) = self.read_log.record_read(final_path.as_str(), file_digest(final_elf.as_slice())) {
+        if let Err(e) = self.read_log.record_read(final_path.as_str(), file_digest(final_elf)) {
             return self.resume_with_x0(tid, neg_errno(e.to_u16()));
         }
 
         let probe = match crate::elf64::load_elf64(
-            final_elf.as_slice(),
+            final_elf,
             crate::elf64::DEFAULT_PIE_BASE,
             LINUX_PAGE_SIZE,
         ) {
@@ -3570,11 +4209,14 @@ impl<'a> LinuxSentry<'a> {
                 };
                 match self.vfs.lookup_raw(resolved_interp.as_str()) {
                     Some(e) => {
+                        if e.kind != VfsEntryKind::File || e.mode & 0o111 == 0 {
+                            return self.resume_with_x0(tid, neg_errno(EACCES));
+                        }
                         let digest = file_digest(e.bytes.as_slice());
                         if let Err(error) = self.read_log.record_read(resolved_interp.as_str(), digest) {
                             return self.resume_with_x0(tid, neg_errno(error.to_u16()));
                         }
-                        Some(e.bytes.clone())
+                        Some(e.bytes.as_slice())
                     }
                     None => {
                         if let Err(e) = self.read_log.record_miss(resolved_interp.as_str()) {
@@ -3587,6 +4229,10 @@ impl<'a> LinuxSentry<'a> {
             None => None,
         };
 
+        drop(probe);
+        if final_argv.len() > MAX_EXEC_ARGS || envp_owned.len() > MAX_EXEC_ARGS {
+            return self.resume_with_x0(tid, neg_errno(ENOSPC));
+        }
         let mut argv_refs = GuardedVec::with_capacity(final_argv.len());
         for a in final_argv.iter() {
             argv_refs.push(a.as_str());
@@ -3595,10 +4241,13 @@ impl<'a> LinuxSentry<'a> {
         for e in envp_owned.iter() {
             envp_refs.push(e.as_str());
         }
-        let random = self.next_random_16();
+        let (random, next_counter) = match self.next_random_16() {
+            Ok(state) => state,
+            Err(e) => return self.resume_with_x0(tid, neg_errno(e)),
+        };
         let image = match build_process_image(
-            final_elf.as_slice(),
-            interp_bytes.as_ref().map(GuardedVec::as_slice),
+            final_elf,
+            interp_bytes,
             final_path.as_str(),
             argv_refs.as_slice(),
             envp_refs.as_slice(),
@@ -3613,47 +4262,58 @@ impl<'a> LinuxSentry<'a> {
         drop(argv_refs);
         drop(envp_refs);
 
+        let Some(p) = self.processes.get_mut(&pid) else {
+            return self.resume_with_x0(tid, neg_errno(ESRCH));
+        };
         let mut new_space = GuestAddressSpace::new(self.alloc);
+        new_space.max_resident_pages = p.addr_space.max_resident_pages;
         if let Err(e) = Self::install_process_image(&mut new_space, &image, final_path.as_str()) {
             return self.resume_with_x0(tid, neg_errno(e));
         }
 
+        let Some(table_id) = self.threads.get(&tid).and_then(|task| task.fd_table) else {
+            return self.resume_with_x0(tid, neg_errno(ESRCH));
+        };
+        let Some(table) = self.fd_tables.get_mut(&table_id) else {
+            return self.resume_with_x0(tid, neg_errno(EBADF));
+        };
+        if table.owners > 1 && self.next_fd_table == u64::MAX {
+            return self.resume_with_x0(tid, neg_errno(EMFILE));
+        }
         // A successful exec replaces the thread group. A worker takes the leader's TID.
         let Some(mut survivor) = self.threads.remove(&tid) else {
             return SentryEffect::Fault { tid, signal: SIGSEGV, addr: 0, reason: "exec without thread" };
         };
-        self.remove_thread_group(pid);
-        // A task outside the old thread group may still share the table. Detach
-        // before closing descriptors so that its CLOEXEC slots stay intact.
-        let Some(table_id) = survivor.fd_table else {
-            return SentryEffect::Fault { tid, signal: SIGSEGV, addr: 0, reason: "exec without files" };
-        };
-        let Some(table) = self.fd_tables.get_mut(&table_id) else {
-            return SentryEffect::Fault { tid, signal: SIGSEGV, addr: 0, reason: "missing exec fd table" };
-        };
-        let mut cloexec_fds = GuardedVec::new();
-        for (&fd, slot) in table.fds.iter() {
-            if slot.cloexec {
-                cloexec_fds.push(fd);
+        self.prng_counter = next_counter;
+        p.addr_space = ARc::new_in(new_space, self.alloc);
+        p.exec_path = final_path;
+        p.argv = final_argv;
+        for act in &mut p.sig_actions {
+            if act.sa_handler != SIG_IGN {
+                *act = LinuxSigAction::default();
             }
         }
+        let vfork_parent = p.vfork_parent_tid.take();
+        // A shared table keeps every old slot. Only the copied slots acquire
+        // new references. For a private table release each removed slot once.
         if table.owners > 1 {
             table.owners -= 1;
-            let fds = table.fds.clone();
+            let mut fds = table.fds.clone();
+            fds.retain(|_, slot| !slot.cloexec);
             survivor.fd_table = Some(self.install_copied_table(fds));
-        }
-        let mut vfork_parent = None;
-        if let Some(p) = self.processes.get_mut(&pid) {
-            p.addr_space = ARc::new_in(new_space, self.alloc);
-            p.exec_path = final_path;
-            p.argv = final_argv;
-            for act in &mut p.sig_actions {
-                if act.sa_handler != SIG_IGN {
-                    *act = LinuxSigAction::default();
+        } else {
+            let mut closed = GuardedVec::new();
+            table.fds.retain(|_, slot| {
+                if slot.cloexec {
+                    closed.push(slot.desc_id);
                 }
+                !slot.cloexec
+            });
+            for &desc_id in closed.iter() {
+                self.dec_open_file_ref(desc_id);
             }
-            vfork_parent = p.vfork_parent_tid.take();
         }
+        self.remove_threads(Some(pid));
         if let Some(pt) = vfork_parent {
             if let Some(parent_t) = self.threads.get_mut(&pt) {
                 parent_t.state = ThreadState::Runnable;
@@ -3678,9 +4338,6 @@ impl<'a> LinuxSentry<'a> {
         survivor.signal_frames.clear();
         self.threads.insert(pid, survivor);
         self.active_tid = pid;
-        for fd in cloexec_fds.iter() {
-            let _ = self.sys_close(pid, *fd);
-        }
         let regs = ABox::new_in(new_regs, self.alloc);
         if tid == pid {
             SentryEffect::Resume { tid, regs }
@@ -3697,6 +4354,9 @@ impl<'a> LinuxSentry<'a> {
         status_ptr: u64,
         options: u32,
     ) -> SentryEffect<'a> {
+        if options & !WNOHANG != 0 {
+            return self.resume_with_x0(tid, neg_errno(EINVAL));
+        }
         if let Some(result) = self.try_wait_child(pid, target_pid, status_ptr) {
             return self.resume_with_x0(tid, result);
         }
@@ -3744,7 +4404,9 @@ impl<'a> LinuxSentry<'a> {
                 return Some(neg_errno(e));
             }
         }
-        let _ = self.processes.remove(&child_pid);
+        if self.processes.remove(&child_pid).is_none() {
+            return Some(neg_errno(ECHILD));
+        }
         Some(u64::from(child_pid))
     }
 
@@ -3757,14 +4419,16 @@ impl<'a> LinuxSentry<'a> {
         signal: Option<u32>,
     ) -> SentryEffect<'a> {
         let from_tid = self.active_tid;
+        let exit_code = exit_code & 0xff;
         let clear_addr = self.threads.get(&tid).map_or(0, |t| t.clear_child_tid);
-        if clear_addr != 0 {
-            ignore_err(self.write_guest_u32(pid, clear_addr, 0));
+        // Exit cannot return errno. An unmapped clear_child_tid must not
+        // signal a successful store to a futex waiter.
+        if clear_addr != 0 && self.write_guest_u32(pid, clear_addr, 0).is_ok() {
             let _ = self.wake_futex_waiters(pid, clear_addr, 1, FUTEX_BITSET_MATCH_ANY);
         }
 
         if whole_group {
-            self.remove_thread_group(pid);
+            self.remove_threads(Some(pid));
         } else if tid == pid {
             // Keep a group leader addressable until the last worker exits.
             if let Some(t) = self.threads.get_mut(&tid) {
@@ -3794,6 +4458,9 @@ impl<'a> LinuxSentry<'a> {
             };
             p.exit_status = Some(exit_code);
             p.exit_signal = signal;
+            // Keep the wait record, not a full guest image for each zombie.
+            p.addr_space = ARc::new_in(GuestAddressSpace::new(self.alloc), self.alloc);
+            p.argv.clear();
             let ppid = p.ppid;
             let vfork_parent = p.vfork_parent_tid.take();
             if let Some(pt) = vfork_parent {
@@ -3802,6 +4469,8 @@ impl<'a> LinuxSentry<'a> {
                 }
             }
             if pid == self.root_pid {
+                self.remove_threads(None);
+                self.processes.retain(|_, child| child.pid == pid);
                 return SentryEffect::Exited { pid, exit_code, signal };
             }
             // Orphans belong to the virtual init process, which reaps immediately.
@@ -3813,9 +4482,14 @@ impl<'a> LinuxSentry<'a> {
                     true
                 }
             });
-            if ppid == 1 {
-                let _ = self.processes.remove(&pid);
-            } else {
+            // Explicit SIG_IGN requests automatic reaping. The default
+            // disposition also suppresses delivery but retains wait status.
+            let auto_reap = ppid == 1 || self.signal_action(ppid, crate::linux_abi::SIGCHLD)
+                .is_some_and(|action| action.sa_handler == SIG_IGN);
+            if auto_reap && self.processes.remove(&pid).is_none() {
+                return SentryEffect::Fault { tid, signal: SIGSEGV, addr: 0, reason: "missing zombie" };
+            }
+            if ppid != 1 {
                 self.wake_waiters_for_child(ppid);
             }
         }
@@ -3862,6 +4536,12 @@ impl<'a> LinuxSentry<'a> {
         val3: u32,
     ) -> SentryEffect<'a> {
         let cmd = op & FUTEX_CMD_MASK;
+        if uaddr % 4 != 0 || (matches!(cmd, FUTEX_REQUEUE | FUTEX_CMP_REQUEUE) && uaddr2 % 4 != 0) {
+            return self.resume_with_x0(tid, neg_errno(EINVAL));
+        }
+        if op & crate::linux_abi::FUTEX_CLOCK_REALTIME != 0 && cmd != FUTEX_WAIT_BITSET {
+            return self.resume_with_x0(tid, neg_errno(ENOSYS));
+        }
         match cmd {
             FUTEX_WAIT | FUTEX_WAIT_BITSET => {
                 let bitset = if cmd == FUTEX_WAIT_BITSET { val3 } else { FUTEX_BITSET_MATCH_ANY };
@@ -3886,7 +4566,10 @@ impl<'a> LinuxSentry<'a> {
                     let deadline = if cmd == FUTEX_WAIT_BITSET {
                         ns
                     } else {
-                        self.virtual_ns.saturating_add(ns)
+                        let Some(deadline) = self.virtual_ns.checked_add(ns) else {
+                            return self.resume_with_x0(tid, neg_errno(crate::linux_abi::EOVERFLOW));
+                        };
+                        deadline
                     };
                     if deadline <= self.virtual_ns {
                         return self.resume_with_x0(tid, neg_errno(ETIMEDOUT));
@@ -3934,7 +4617,7 @@ impl<'a> LinuxSentry<'a> {
                         }
                     }
                 }
-                self.resume_with_x0(tid, u64::from(woken.saturating_add(requeued)))
+                self.resume_with_x0(tid, u64::from(woken) + u64::from(requeued))
             }
             _ => self.resume_with_x0(tid, neg_errno(ENOSYS)),
         }
@@ -3963,46 +4646,64 @@ impl<'a> LinuxSentry<'a> {
     fn sys_prctl(&mut self, tid: u32, pid: u32, option: u32, arg2: u64) -> u64 {
         match option {
             PR_SET_NAME => {
-                if let Ok(name) = self.read_guest_cstr(pid, arg2) {
-                    if let Some(t) = self.threads.get_mut(&tid) {
-                        t.name = [0u8; 16];
-                        let len = name.len().min(15);
-                        t.name[..len].copy_from_slice(&name.as_bytes()[..len]);
+                let mut name = [0u8; 16];
+                for (offset, byte) in (0u64..15).zip(name.iter_mut()) {
+                    let Some(addr) = arg2.checked_add(offset) else {
+                        return neg_errno(EFAULT);
+                    };
+                    if let Err(e) = self.read_guest_bytes(pid, addr, core::slice::from_mut(byte)) {
+                        return neg_errno(e);
+                    }
+                    if *byte == 0 {
+                        break;
                     }
                 }
+                let Some(t) = self.threads.get_mut(&tid) else { return neg_errno(ESRCH) };
+                t.name = name;
                 0
             }
             PR_GET_NAME => {
-                let name = self.threads.get(&tid).map_or([0u8; 16], |t| t.name);
+                let Some(name) = self.threads.get(&tid).map(|t| t.name) else { return neg_errno(ESRCH) };
                 match self.write_guest_bytes(pid, arg2, &name) {
                     Ok(()) => 0,
                     Err(e) => neg_errno(e),
                 }
             }
             PR_SET_PDEATHSIG => {
-                if let Some(t) = self.threads.get_mut(&tid) {
-                    t.pdeathsig = low_u32(arg2);
+                if arg2 > u64::from(u64::BITS) {
+                    return neg_errno(EINVAL);
                 }
+                let Some(t) = self.threads.get_mut(&tid) else { return neg_errno(ESRCH) };
+                t.pdeathsig = low_u32(arg2);
                 0
             }
             PR_GET_PDEATHSIG => {
-                let sig = self.threads.get(&tid).map_or(0, |t| t.pdeathsig);
+                let Some(sig) = self.threads.get(&tid).map(|t| t.pdeathsig) else { return neg_errno(ESRCH) };
                 match self.write_guest_u32(pid, arg2, sig) {
                     Ok(()) => 0,
                     Err(e) => neg_errno(e),
                 }
             }
             PR_GET_DUMPABLE | PR_GET_NO_NEW_PRIVS => 1,
-            PR_SET_DUMPABLE | PR_SET_NO_NEW_PRIVS | PR_SET_VMA => 0,
-            _ => 0,
+            PR_SET_DUMPABLE | PR_SET_NO_NEW_PRIVS if arg2 == 1 => 0,
+            PR_SET_VMA => neg_errno(crate::linux_abi::EOPNOTSUPP),
+            _ => neg_errno(EINVAL),
         }
     }
 
     fn sys_prlimit64(&mut self, pid: u32, resource: u32, old_limit_va: u64) -> u64 {
+        if resource >= 16 {
+            return neg_errno(EINVAL);
+        }
         if old_limit_va != 0 {
             let (cur, max): (u64, u64) = match resource {
                 3 => (8 * 1024 * 1024, 64 * 1024 * 1024), // RLIMIT_STACK
-                7 => (u64::try_from(MAX_FDS_PER_PROC).unwrap_or(1024), u64::try_from(MAX_FDS_PER_PROC).unwrap_or(1024)), // RLIMIT_NOFILE
+                7 => {
+                    let Ok(limit) = u64::try_from(MAX_FDS_PER_PROC) else {
+                        return neg_errno(crate::linux_abi::EOVERFLOW);
+                    };
+                    (limit, limit)
+                }
                 _ => (u64::MAX, u64::MAX),
             };
             let mut out = [0u8; 16];
@@ -4020,9 +4721,15 @@ impl<'a> LinuxSentry<'a> {
     // -----------------------------------------------------------------------
 
     fn sys_epoll_create1(&mut self, pid: u32, flags: u32) -> u64 using alloc: Alloc<'a> {
+        if flags & !O_CLOEXEC != 0 {
+            return neg_errno(EINVAL);
+        }
+        if self.next_desc_id == u64::MAX {
+            return neg_errno(EMFILE);
+        }
         let desc_id = self.alloc_open_file(
             OpenFileKind::Epoll { interests: GuardedVec::new() },
-            0,
+            O_RDWR,
         );
         let cloexec = (flags & O_CLOEXEC) != 0;
         match self.install_fd(pid, desc_id, cloexec) {
@@ -4093,7 +4800,10 @@ impl<'a> LinuxSentry<'a> {
                     return neg_errno(EEXIST);
                 }
                 if let Some(idx) = vacant {
-                    interests[idx] = entry;
+                    let Some(slot) = interests.as_mut_slice().get_mut(idx) else {
+                        return neg_errno(EINVAL);
+                    };
+                    *slot = entry;
                 } else if interests.len() < MAX_EPOLL_INTERESTS {
                     interests.push(entry);
                 } else {
@@ -4105,7 +4815,10 @@ impl<'a> LinuxSentry<'a> {
                 let Some(idx) = pos else {
                     return neg_errno(ENOENT);
                 };
-                interests[idx] = entry;
+                let Some(slot) = interests.as_mut_slice().get_mut(idx) else {
+                    return neg_errno(EINVAL);
+                };
+                *slot = entry;
                 0
             }
             EPOLL_CTL_DEL => {
@@ -4164,10 +4877,10 @@ impl<'a> LinuxSentry<'a> {
             return neg_errno(EBADF);
         }
         let events_va = regs.x[1];
-        let Ok(max_ev) = usize::try_from(low_i32(regs.x[2])) else {
+        let Ok(max_ev) = u64::try_from(low_i32(regs.x[2])) else {
             return neg_errno(EINVAL);
         };
-        if max_ev == 0 {
+        if max_ev == 0 || max_ev > 0x7fff_ffff / 16 {
             return neg_errno(EINVAL);
         }
         let Some(OpenFileKind::Epoll { interests }) = self.open_files.get(&ep_desc_id).map(|d| &d.kind)
@@ -4176,13 +4889,15 @@ impl<'a> LinuxSentry<'a> {
         };
         let count = interests.len();
         let start = self.epoll_cursors.get(&ep_desc_id).copied().unwrap_or(0);
-        let mut ready = 0usize;
-        for offset in 0..count {
-            let idx = (start + offset) % count;
+        if start > count {
+            return neg_errno(EINVAL);
+        }
+        let mut ready = 0u64;
+        for idx in (start..count).chain(0..start) {
             let Some(OpenFileKind::Epoll { interests }) = self.open_files.get(&ep_desc_id).map(|d| &d.kind) else {
                 return neg_errno(EINVAL);
             };
-            let item = interests[idx];
+            let Some(&item) = interests.get(idx) else { return neg_errno(EINVAL) };
             if !item.armed {
                 continue;
             }
@@ -4206,9 +4921,11 @@ impl<'a> LinuxSentry<'a> {
                 continue;
             }
             let ev = LinuxEpollEvent { events: matched, _pad: 0, data: item.data };
-            let dst = events_va.saturating_add(u64::try_from(ready * 16).unwrap_or(0));
+            let Some(dst) = ready.checked_mul(16).and_then(|off| events_va.checked_add(off)) else {
+                return if ready == 0 { neg_errno(EFAULT) } else { ready };
+            };
             if let Err(e) = self.write_guest_bytes(pid, dst, &ev.to_le_bytes()) {
-                return if ready == 0 { neg_errno(e) } else { u64::try_from(ready).unwrap_or(0) };
+                return if ready == 0 { neg_errno(e) } else { ready };
             }
             // Consume edges and one-shot arms only after guest copyout,
             // including events produced by a virtual-time advance.
@@ -4216,19 +4933,21 @@ impl<'a> LinuxSentry<'a> {
                 let Some(OpenFileKind::Epoll { interests }) = self.open_files.get_mut(&ep_desc_id).map(|d| &mut d.kind) else {
                     return neg_errno(EINVAL);
                 };
-                let slot = &mut interests[idx];
+                let Some(slot) = interests.as_mut_slice().get_mut(idx) else {
+                    return neg_errno(EINVAL);
+                };
                 slot.armed = !item.oneshot;
                 slot.delivered = matched;
                 slot.read_epoch = read_epoch;
                 slot.write_epoch = write_epoch;
             }
-            self.epoll_cursors.insert(ep_desc_id, (idx + 1) % count);
+            self.epoll_cursors.insert(ep_desc_id, if idx + 1 == count { 0 } else { idx + 1 });
             ready += 1;
             if ready == max_ev {
                 break;
             }
         }
-        u64::try_from(ready).unwrap_or(0)
+        ready
     }
 
     fn scan_ppoll(
@@ -4246,8 +4965,10 @@ impl<'a> LinuxSentry<'a> {
             return neg_errno(EINVAL);
         }
         let mut ready_count = 0u64;
-        for idx in 0..cnt {
-            let off = fds_va.saturating_add(u64::try_from(idx * 8).unwrap_or(0));
+        for idx in 0..nfds {
+            let Some(off) = idx.checked_mul(8).and_then(|n| fds_va.checked_add(n)) else {
+                return neg_errno(EFAULT);
+            };
             let mut raw = [0u8; 8];
             if let Err(e) = self.read_guest_bytes(pid, off, &mut raw) {
                 return neg_errno(e);
@@ -4299,61 +5020,59 @@ impl<'a> LinuxSentry<'a> {
         nfds: i32,
         readfds_va: u64,
         writefds_va: u64,
-        _exceptfds_va: u64,
-    ) -> u64 using alloc: Alloc<'_> {
-        if nfds < 0 || nfds > 1024 {
+        exceptfds_va: u64,
+    ) -> u64 {
+        let Ok(n) = usize::try_from(nfds) else { return neg_errno(EINVAL) };
+        if n > MAX_FDS_PER_PROC {
             return neg_errno(EINVAL);
         }
-        let n = usize::try_from(nfds).unwrap_or(0);
-        let bytes_len = n.div_ceil(8);
-        let mut r_in = GuardedVec::from_elem(0u8, bytes_len);
-        let mut w_in = GuardedVec::from_elem(0u8, bytes_len);
-        if readfds_va != 0 && bytes_len > 0 && self.read_guest_bytes(pid, readfds_va, r_in.as_mut_slice()).is_err() {
-            return neg_errno(EFAULT);
+        if n == 0 {
+            return 0;
         }
-        if writefds_va != 0 && bytes_len > 0 && self.read_guest_bytes(pid, writefds_va, w_in.as_mut_slice()).is_err() {
-            return neg_errno(EFAULT);
-        }
-        let mut r_out = GuardedVec::from_elem(0u8, bytes_len);
-        let mut w_out = GuardedVec::from_elem(0u8, bytes_len);
+        // Linux copies whole 64-bit words on AArch64. Read every set before
+        // writing any of them, as guest pointers may alias.
+        let bytes_len = n.div_ceil(64) * 8;
+        let mut sets = [
+            (readfds_va, EPOLLIN | EPOLLHUP | EPOLLERR, [0u8; MAX_FDS_PER_PROC.div_ceil(64) * 8]),
+            (writefds_va, EPOLLOUT | EPOLLERR, [0u8; MAX_FDS_PER_PROC.div_ceil(64) * 8]),
+            (exceptfds_va, 0, [0u8; MAX_FDS_PER_PROC.div_ceil(64) * 8]),
+        ];
         let mut total = 0u64;
-        for fd_idx in 0..n {
-            let byte = fd_idx / 8;
-            let bit = 1u8 << (fd_idx % 8);
-            let want_r = readfds_va != 0 && (r_in[byte] & bit) != 0;
-            let want_w = writefds_va != 0 && (w_in[byte] & bit) != 0;
-            if !want_r && !want_w {
+        for (addr, interest, buf) in &mut sets {
+            if *addr == 0 {
                 continue;
             }
-            let fd_i32 = i32::try_from(fd_idx).unwrap_or(0);
-            let mask = self.fd_readiness(pid, fd_i32);
-            if want_r && (mask & (EPOLLIN | EPOLLHUP)) != 0 {
-                r_out[byte] |= bit;
-                total += 1;
-            }
-            if want_w && (mask & EPOLLOUT) != 0 {
-                w_out[byte] |= bit;
-                total += 1;
-            }
-        }
-        if readfds_va != 0 && bytes_len > 0 {
-            if let Err(e) = self.write_guest_bytes(pid, readfds_va, r_out.as_slice()) {
+            let Some(bytes) = buf.get_mut(..bytes_len) else { return neg_errno(EINVAL) };
+            if let Err(e) = self.read_guest_bytes(pid, *addr, bytes) {
                 return neg_errno(e);
             }
+            for (index, byte) in bytes.iter_mut().enumerate() {
+                let input = *byte;
+                *byte = 0;
+                for bit in 0..8 {
+                    let fd = index * 8 + bit;
+                    if fd >= n || input & (1 << bit) == 0 {
+                        continue;
+                    }
+                    let Ok(fd) = i32::try_from(fd) else { return neg_errno(EINVAL) };
+                    let Some(id) = self.lookup_desc_id(pid, fd) else { return neg_errno(EBADF) };
+                    if self.desc_readiness(id) & *interest != 0 {
+                        *byte |= 1 << bit;
+                        total += 1;
+                    }
+                }
+            }
         }
-        if writefds_va != 0 && bytes_len > 0 {
-            if let Err(e) = self.write_guest_bytes(pid, writefds_va, w_out.as_slice()) {
+        for (addr, _, buf) in &sets {
+            if *addr == 0 {
+                continue;
+            }
+            let Some(bytes) = buf.get(..bytes_len) else { return neg_errno(EINVAL) };
+            if let Err(e) = self.write_guest_bytes(pid, *addr, bytes) {
                 return neg_errno(e);
             }
         }
         total
-    }
-
-    fn fd_readiness(&self, pid: u32, fd: i32) -> u32 {
-        let Some(desc_id) = self.lookup_desc_id(pid, fd) else {
-            return EPOLLERR;
-        };
-        self.desc_readiness(desc_id)
     }
 
     fn desc_readiness(&self, desc_id: FileDescId) -> u32 {
@@ -4439,11 +5158,17 @@ impl<'a> LinuxSentry<'a> {
     }
 
     fn sys_eventfd2(&mut self, pid: u32, initval: u32, flags: u32) -> u64 {
+        if flags & !(O_CLOEXEC | O_NONBLOCK | crate::linux_abi::EFD_SEMAPHORE) != 0 {
+            return neg_errno(EINVAL);
+        }
+        if self.next_desc_id == u64::MAX {
+            return neg_errno(EMFILE);
+        }
         let semaphore = (flags & crate::linux_abi::EFD_SEMAPHORE) != 0;
         let cloexec = (flags & O_CLOEXEC) != 0;
         let desc_id = self.alloc_open_file(
             OpenFileKind::EventFd { counter: u64::from(initval), semaphore },
-            flags & O_NONBLOCK,
+            O_RDWR | (flags & O_NONBLOCK),
         );
         match self.install_fd(pid, desc_id, cloexec) {
             Ok(fd) => i64_to_u64(i64::from(fd)),
@@ -4452,10 +5177,18 @@ impl<'a> LinuxSentry<'a> {
     }
 
     fn sys_timerfd_create(&mut self, pid: u32, clock_id: u32, flags: u32) -> u64 {
+        if flags & !(O_CLOEXEC | O_NONBLOCK) != 0
+            || !matches!(clock_id, crate::linux_abi::CLOCK_REALTIME | crate::linux_abi::CLOCK_MONOTONIC | crate::linux_abi::CLOCK_BOOTTIME)
+        {
+            return neg_errno(EINVAL);
+        }
+        if self.next_desc_id == u64::MAX {
+            return neg_errno(EMFILE);
+        }
         let cloexec = (flags & O_CLOEXEC) != 0;
         let desc_id = self.alloc_open_file(
             OpenFileKind::TimerFd { clock_id, next_expiry_ns: 0, interval_ns: 0, expirations: 0 },
-            flags & O_NONBLOCK,
+            O_RDWR | (flags & O_NONBLOCK),
         );
         match self.install_fd(pid, desc_id, cloexec) {
             Ok(fd) => i64_to_u64(i64::from(fd)),
@@ -4471,6 +5204,9 @@ impl<'a> LinuxSentry<'a> {
         new_va: u64,
         old_va: u64,
     ) -> u64 {
+        if flags & !TFD_TIMER_ABSTIME != 0 {
+            return neg_errno(EINVAL);
+        }
         let Some(desc_id) = self.lookup_desc_id(pid, fd) else {
             return neg_errno(EBADF);
         };
@@ -4484,6 +5220,14 @@ impl<'a> LinuxSentry<'a> {
         };
         let Some(int_ns) = spec.it_interval.to_total_ns() else {
             return neg_errno(EINVAL);
+        };
+        let next_exp = if val_ns == 0 || flags & TFD_TIMER_ABSTIME != 0 {
+            val_ns
+        } else {
+            let Some(next) = self.virtual_ns.checked_add(val_ns) else {
+                return neg_errno(crate::linux_abi::EOVERFLOW);
+            };
+            next
         };
 
         let Some(OpenFileKind::TimerFd { next_expiry_ns, interval_ns, .. }) =
@@ -4500,21 +5244,15 @@ impl<'a> LinuxSentry<'a> {
                 return neg_errno(e);
             }
         }
-        let next_exp = if val_ns == 0 {
-            0
-        } else if (flags & TFD_TIMER_ABSTIME) != 0 {
-            val_ns
-        } else {
-            self.virtual_ns.saturating_add(val_ns)
+        let Some(OpenFileKind::TimerFd { next_expiry_ns, interval_ns, expirations, .. }) =
+            self.open_files.get_mut(&desc_id).map(|d| &mut d.kind)
+        else {
+            return neg_errno(EINVAL);
         };
-        if let Some(d) = self.open_files.get_mut(&desc_id) {
-            if let OpenFileKind::TimerFd { next_expiry_ns, interval_ns, expirations, .. } = &mut d.kind {
-                *next_expiry_ns = next_exp;
-                *interval_ns = int_ns;
-                *expirations = 0;
-                self.record_read_drain(desc_id);
-            }
-        }
+        *next_expiry_ns = next_exp;
+        *interval_ns = int_ns;
+        *expirations = 0;
+        self.record_read_drain(desc_id);
         0
     }
 
@@ -4569,20 +5307,11 @@ impl<'a> LinuxSentry<'a> {
     }
 
     fn sys_rt_sigaction(&mut self, pid: u32, sig: u32, act_va: u64, oldact_va: u64) -> u64 {
-        if sig == 0 || usize::try_from(sig).unwrap_or(MAX_SIGNALS + 1) > MAX_SIGNALS {
-            return neg_errno(EINVAL);
-        }
-        let idx = usize::try_from(sig - 1).unwrap_or(0);
-        if oldact_va != 0 {
-            let old = self
-                .processes
-                .get(&pid)
-                .map_or(LinuxSigAction::default(), |p| p.sig_actions[idx]);
-            if let Err(e) = self.write_guest_bytes(pid, oldact_va, &old.to_le_bytes()) {
-                return neg_errno(e);
-            }
-        }
-        if act_va != 0 {
+        let Ok(index) = usize::try_from(sig) else { return neg_errno(EINVAL) };
+        let Some(idx) = index.checked_sub(1) else { return neg_errno(EINVAL) };
+        let Some(p) = self.processes.get(&pid) else { return neg_errno(ESRCH) };
+        let Some(&old) = p.sig_actions.get(idx) else { return neg_errno(EINVAL) };
+        let replacement = if act_va != 0 {
             if sig == SIGKILL || sig == SIGSTOP {
                 return neg_errno(EINVAL);
             }
@@ -4590,10 +5319,21 @@ impl<'a> LinuxSentry<'a> {
             if let Err(e) = self.read_guest_bytes(pid, act_va, &mut raw) {
                 return neg_errno(e);
             }
-            let act = LinuxSigAction::from_le_bytes(&raw);
-            if let Some(p) = self.processes.get_mut(&pid) {
-                p.sig_actions[idx] = act;
+            let mut act = LinuxSigAction::from_le_bytes(&raw);
+            act.sa_mask &= !((1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1)));
+            Some(act)
+        } else {
+            None
+        };
+        if oldact_va != 0 {
+            if let Err(e) = self.write_guest_bytes(pid, oldact_va, &old.to_le_bytes()) {
+                return neg_errno(e);
             }
+        }
+        if let Some(act) = replacement {
+            let Some(p) = self.processes.get_mut(&pid) else { return neg_errno(ESRCH) };
+            let Some(slot) = p.sig_actions.get_mut(idx) else { return neg_errno(EINVAL) };
+            *slot = act;
         }
         0
     }
@@ -4606,28 +5346,29 @@ impl<'a> LinuxSentry<'a> {
         set_va: u64,
         oldset_va: u64,
     ) -> u64 {
-        let old = self.threads.get(&tid).map_or(0, |t| t.sig_mask);
-        if oldset_va != 0 {
-            if let Err(e) = self.write_guest_u64(pid, oldset_va, old) {
-                return neg_errno(e);
-            }
-        }
-        if set_va != 0 {
+        let Some(old) = self.threads.get(&tid).map(|t| t.sig_mask) else { return neg_errno(ESRCH) };
+        let updated = if set_va != 0 {
             let new_set = match self.read_guest_u64(pid, set_va) {
                 Ok(v) => v,
                 Err(e) => return neg_errno(e),
             };
             let unmaskable = (1u64 << (SIGKILL - 1)) | (1u64 << (SIGSTOP - 1));
-            let updated = match how {
+            match how {
                 SIG_BLOCK => (old | new_set) & !unmaskable,
                 SIG_UNBLOCK => old & !new_set,
                 SIG_SETMASK => new_set & !unmaskable,
                 _ => return neg_errno(EINVAL),
-            };
-            if let Some(t) = self.threads.get_mut(&tid) {
-                t.sig_mask = updated;
+            }
+        } else {
+            old
+        };
+        if oldset_va != 0 {
+            if let Err(e) = self.write_guest_u64(pid, oldset_va, old) {
+                return neg_errno(e);
             }
         }
+        let Some(t) = self.threads.get_mut(&tid) else { return neg_errno(ESRCH) };
+        t.sig_mask = updated;
         0
     }
 
@@ -4644,20 +5385,13 @@ impl<'a> LinuxSentry<'a> {
     }
 
     fn sys_sigaltstack(&mut self, tid: u32, pid: u32, ss_va: u64, oss_va: u64) -> u64 {
-        if oss_va != 0 {
-            let (sp, flags, size) = self
-                .threads
-                .get(&tid)
-                .map_or((0, 2, 0), |t| (t.alt_stack_sp, t.alt_stack_flags, t.alt_stack_size));
-            let mut out = [0u8; 24];
-            out[0..8].copy_from_slice(&sp.to_le_bytes());
-            out[8..12].copy_from_slice(&flags.to_le_bytes());
-            out[16..24].copy_from_slice(&size.to_le_bytes());
-            if let Err(e) = self.write_guest_bytes(pid, oss_va, &out) {
-                return neg_errno(e);
+        let Some(t) = self.threads.get(&tid) else { return neg_errno(ESRCH) };
+        let on_stack = t.alt_stack_flags == 0 && t.regs.sp > t.alt_stack_sp
+            && t.regs.sp - t.alt_stack_sp <= t.alt_stack_size;
+        let replacement = if ss_va != 0 {
+            if on_stack {
+                return neg_errno(EPERM);
             }
-        }
-        if ss_va != 0 {
             let mut raw = [0u8; 24];
             if let Err(e) = self.read_guest_bytes(pid, ss_va, &mut raw) {
                 return neg_errno(e);
@@ -4665,23 +5399,43 @@ impl<'a> LinuxSentry<'a> {
             let sp = u64::from_le_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]);
             let flags = i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
             let size = u64::from_le_bytes([raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23]]);
-            if let Some(t) = self.threads.get_mut(&tid) {
-                t.alt_stack_sp = sp;
-                t.alt_stack_flags = flags;
-                t.alt_stack_size = size;
+            match flags {
+                2 => Some((0, 2, 0)), // SS_DISABLE
+                0 if size < 5120 => return neg_errno(ENOMEM), // AArch64 MINSIGSTKSZ
+                0 if sp.checked_add(size).is_none() => return neg_errno(EINVAL),
+                0 => Some((sp, flags, size)),
+                _ => return neg_errno(EINVAL),
             }
+        } else {
+            None
+        };
+        if oss_va != 0 {
+            let flags = if on_stack { 1 } else { t.alt_stack_flags };
+            let mut out = [0u8; 24];
+            out[0..8].copy_from_slice(&t.alt_stack_sp.to_le_bytes());
+            out[8..12].copy_from_slice(&flags.to_le_bytes());
+            out[16..24].copy_from_slice(&t.alt_stack_size.to_le_bytes());
+            if let Err(e) = self.write_guest_bytes(pid, oss_va, &out) {
+                return neg_errno(e);
+            }
+        }
+        if let Some((sp, flags, size)) = replacement {
+            let Some(t) = self.threads.get_mut(&tid) else { return neg_errno(ESRCH) };
+            t.alt_stack_sp = sp;
+            t.alt_stack_flags = flags;
+            t.alt_stack_size = size;
         }
         0
     }
 
     fn sys_signal_send(&mut self, caller_tid: u32, target_id: i32, sig: u32) -> SentryEffect<'a> {
-        if sig > u32::try_from(MAX_SIGNALS).unwrap_or(64) {
+        if sig > u64::BITS {
             return self.resume_with_x0(caller_tid, neg_errno(EINVAL));
         }
         let Ok(target_u32) = u32::try_from(target_id) else {
             return self.resume_with_x0(caller_tid, neg_errno(ESRCH));
         };
-        if !self.threads.contains_key(&target_u32) {
+        if self.threads.get(&target_u32).is_none_or(|t| matches!(t.state, ThreadState::Exited { .. })) {
             return self.resume_with_x0(caller_tid, neg_errno(ESRCH));
         }
         if sig == 0 {
@@ -4690,10 +5444,9 @@ impl<'a> LinuxSentry<'a> {
         self.deliver_signal(caller_tid, target_u32, sig, 0)
     }
 
-    fn signal_action(&self, pid: u32, sig: u32) -> LinuxSigAction {
-        self.processes.get(&pid).map_or(LinuxSigAction::default(), |p| {
-            p.sig_actions[usize::try_from(sig - 1).unwrap_or(0)]
-        })
+    fn signal_action(&self, pid: u32, sig: u32) -> Option<LinuxSigAction> {
+        let Ok(index) = usize::try_from(sig) else { return None };
+        self.processes.get(&pid)?.sig_actions.get(index.checked_sub(1)?).copied()
     }
 
     fn signal_ignored(action: LinuxSigAction, sig: u32) -> bool {
@@ -4718,7 +5471,9 @@ impl<'a> LinuxSentry<'a> {
                 break;
             }
             let sig = pending.trailing_zeros() + 1;
-            let action = self.signal_action(t.pid, sig);
+            let Some(action) = self.signal_action(t.pid, sig) else {
+                return Some(sig); // Delivery reports the missing process or invalid signal.
+            };
             let ignored = Self::signal_ignored(action, sig);
             if !ignored && action.sa_handler != SIG_DFL && t.signal_frames.len() >= MAX_SIGNALS {
                 break; // Preserve the active frame until sigreturn.
@@ -4734,8 +5489,15 @@ impl<'a> LinuxSentry<'a> {
     }
 
     fn deliver_signal(&mut self, caller_tid: u32, target_u32: u32, sig: u32, result: u64) -> SentryEffect<'a> {
-        let target_pid = self.threads.get(&target_u32).map_or(0, |t| t.pid);
-        let action = self.signal_action(target_pid, sig);
+        let Some(target_pid) = self.threads.get(&target_u32).map(|t| t.pid) else {
+            return self.resume_with_x0(caller_tid, neg_errno(ESRCH));
+        };
+        if sig == 0 || sig > u64::BITS {
+            return self.resume_with_x0(caller_tid, neg_errno(EINVAL));
+        }
+        let Some(action) = self.signal_action(target_pid, sig) else {
+            return self.resume_with_x0(caller_tid, neg_errno(ESRCH));
+        };
         if Self::signal_ignored(action, sig) {
             return self.resume_with_x0(caller_tid, result);
         }
@@ -4751,11 +5513,14 @@ impl<'a> LinuxSentry<'a> {
             if let Some(caller) = self.threads.get_mut(&caller_tid) {
                 caller.regs.x[0] = result;
             }
-            return self.sys_exit(target_u32, target_pid, 128 + i32::try_from(sig).unwrap_or(1), true, Some(sig));
+            return self.sys_exit(target_u32, target_pid, 128 + low_i32(u64::from(sig)), true, Some(sig));
         }
 
         if let Some(t) = self.threads.get_mut(&target_u32) {
-            let interrupted = matches!(t.state, ThreadState::PollWait { .. } | ThreadState::SocketWait { .. });
+            let interrupted = matches!(t.state, ThreadState::PollWait { .. } | ThreadState::SocketWait { .. }
+                | ThreadState::FutexWait { .. })
+                || (matches!(t.state, ThreadState::WaitChild { .. })
+                    && !self.processes.values().any(|p| p.vfork_parent_tid == Some(target_u32)));
             if t.signal_frames.len() >= MAX_SIGNALS || (target_u32 != caller_tid && !interrupted) {
                 t.pending_signals |= bit;
             } else {
@@ -4767,8 +5532,21 @@ impl<'a> LinuxSentry<'a> {
                 } else {
                     t.sig_mask
                 };
+                const SA_ONSTACK: u64 = 0x0800_0000;
+                const SA_NODEFER: u64 = 0x4000_0000;
+                if action.sa_flags & SA_ONSTACK != 0 && t.alt_stack_flags == 0 {
+                    let Some(top) = t.alt_stack_sp.checked_add(t.alt_stack_size) else {
+                        return SentryEffect::Fault { tid: target_u32, signal: SIGSEGV, addr: t.alt_stack_sp, reason: "signal stack overflow" };
+                    };
+                    if t.regs.sp <= t.alt_stack_sp || t.regs.sp > top {
+                        t.regs.sp = top & !15;
+                    }
+                }
                 t.signal_frames.push(SavedSignalFrame { regs: saved_regs, sig_mask });
-                t.sig_mask |= action.sa_mask | bit;
+                t.sig_mask |= action.sa_mask;
+                if action.sa_flags & SA_NODEFER == 0 {
+                    t.sig_mask |= bit;
+                }
                 t.regs.x[0] = u64::from(sig);
                 t.regs.x[30] = action.sa_restorer;
                 t.regs.pc = action.sa_handler;
@@ -4789,26 +5567,36 @@ impl<'a> LinuxSentry<'a> {
         let Some(ns) = LinuxTimespec::from_le_bytes(&raw).to_total_ns() else {
             return neg_errno(EINVAL);
         };
-        self.virtual_ns = self.virtual_ns.saturating_add(ns);
+        let Some(next) = self.virtual_ns.checked_add(ns) else {
+            return neg_errno(crate::linux_abi::EOVERFLOW);
+        };
+        self.virtual_ns = next;
         self.advance_timers();
         0
     }
 
     fn sys_getrandom(&mut self, pid: u32, buf_va: u64, len: u64) -> u64 using alloc: Alloc<'_> {
-        let Ok(want) = usize::try_from(len) else {
-            return neg_errno(EINVAL);
+        let count = len.min(65_536);
+        let Ok(capped) = usize::try_from(count) else {
+            return neg_errno(crate::linux_abi::EOVERFLOW);
         };
-        let capped = want.min(65_536);
         let mut out = GuardedVec::with_capacity(capped);
+        let mut ctr = self.prng_counter;
         while out.len() < capped {
-            let ctr = self.prng_counter;
-            self.prng_counter = self.prng_counter.saturating_add(1);
             let block = ContentId::keyed_of(&self.step_key.0, LINUX_PRNG_DOMAIN, &ctr.to_le_bytes());
-            let take = (capped - out.len()).min(block.0.len());
-            out.extend_from_slice(&block.0[..take]);
+            let Some(next) = ctr.checked_add(1) else {
+                return neg_errno(crate::linux_abi::EOVERFLOW);
+            };
+            ctr = next;
+            for byte in block.0.iter().take(capped - out.len()) {
+                out.push(*byte);
+            }
         }
         match self.write_guest_bytes(pid, buf_va, out.as_slice()) {
-            Ok(()) => u64::try_from(capped).unwrap_or(0),
+            Ok(()) => {
+                self.prng_counter = ctr;
+                count
+            }
             Err(e) => neg_errno(e),
         }
     }
@@ -4829,12 +5617,15 @@ impl<'a> LinuxSentry<'a> {
             self.refusal_count = self.refusal_count.saturating_add(1);
             return self.resume_with_x0(tid, neg_errno(EPERM));
         }
-        if self.external_sockets >= MAX_SOCKETS || self.next_sock_id == u64::MAX {
+        if sock_type & !(SOCK_TYPE_MASK | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+            return self.resume_with_x0(tid, neg_errno(EINVAL));
+        }
+        if self.proxy.confirmed.len() >= MAX_SOCKETS || self.next_sock_id == u64::MAX || self.next_desc_id == u64::MAX {
             return self.resume_with_x0(tid, neg_errno(EMFILE));
         }
         let sock_id = SocketId(self.next_sock_id);
         let cloexec = (sock_type & SOCK_CLOEXEC) != 0;
-        let open_flags = if (sock_type & SOCK_NONBLOCK) != 0 { O_NONBLOCK } else { 0 };
+        let open_flags = O_RDWR | (sock_type & SOCK_NONBLOCK);
         let base_type = sock_type & SOCK_TYPE_MASK;
         let desc_id = self.alloc_open_file(
             OpenFileKind::Socket(VirtualSocketState {
@@ -4853,23 +5644,12 @@ impl<'a> LinuxSentry<'a> {
             }),
             open_flags,
         );
-        self.external_sockets += 1;
         let fd = match self.install_fd(pid, desc_id, cloexec) {
             Ok(f) => f,
             Err(e) => return self.resume_with_x0(tid, neg_errno(e)),
         };
         self.next_sock_id += 1;
-        if let Some(t) = self.threads.get_mut(&tid) {
-            t.state = ThreadState::PendingNet {
-                sock_id,
-                fd,
-                buf_va: 0,
-                max_len: 0,
-                addr_va: 0,
-                addrlen_va: 0,
-                op_kind: PendingNetKind::Socket,
-            };
-        }
+        self.park_net_op(tid, sock_id, fd, 0, 0, 0, 0, PendingNetKind::Socket);
         SentryEffect::Net {
             tid,
             op: NetOp::Socket { sock_id, domain, sock_type: base_type, protocol },
@@ -4886,11 +5666,15 @@ impl<'a> LinuxSentry<'a> {
         if protocol != 0 || sock_type & SOCK_TYPE_MASK != crate::linux_abi::SOCK_STREAM {
             return neg_errno(crate::linux_abi::EOPNOTSUPP);
         }
+        if self.next_desc_id.checked_add(2).is_none() {
+            return neg_errno(EMFILE);
+        }
         let flags = O_RDWR | (sock_type & SOCK_NONBLOCK);
         let mut endpoint = || {
             // Local identity is the FileDescId in local_peers. No NetOp is emitted.
             let sock_id = SocketId(0);
-            let unnamed = GuardedVec::from_slice_in(&AF_UNIX.to_le_bytes()[..2], self.alloc);
+            let [lo, hi, _, _] = AF_UNIX.to_le_bytes();
+            let unnamed = GuardedVec::from_slice_in(&[lo, hi], self.alloc);
             self.alloc_open_file(OpenFileKind::Socket(VirtualSocketState {
                 sock_id,
                 domain,
@@ -4913,6 +5697,27 @@ impl<'a> LinuxSentry<'a> {
         self.install_pair(pid, sv_va, left, right, sock_type & SOCK_CLOEXEC != 0)
     }
 
+    fn park_socket_change(
+        &mut self,
+        tid: u32,
+        sock_id: SocketId,
+        fd: i32,
+        change: SocketChange<'a>,
+    ) -> SentryEffect<'a> {
+        let Some(thread) = self.threads.get_mut(&tid) else {
+            return self.resume_with_x0(tid, neg_errno(ESRCH));
+        };
+        let op = match &change {
+            SocketChange::Bind(addr) => NetOp::Bind { sock_id, addr: addr.clone() },
+            SocketChange::Listen(backlog) => NetOp::Listen { sock_id, backlog: *backlog },
+            SocketChange::Connect(addr) => NetOp::Connect { sock_id, addr: addr.clone() },
+            SocketChange::Shutdown(how) => NetOp::Shutdown { sock_id, how: *how },
+        };
+        thread.socket_change = Some(change);
+        self.park_net_op(tid, sock_id, fd, 0, 0, 0, 0, PendingNetKind::SimpleZero);
+        SentryEffect::Net { tid, op }
+    }
+
     fn sys_bind(
         &mut self,
         tid: u32,
@@ -4928,27 +5733,14 @@ impl<'a> LinuxSentry<'a> {
             Ok(a) => a,
             Err(e) => return self.resume_with_x0(tid, neg_errno(e)),
         };
-        if let Some(desc_id) = self.lookup_desc_id(pid, fd) {
-            if let Some(OpenFileKind::Socket(s)) = self.open_files.get_mut(&desc_id).map(|d| &mut d.kind) {
-                s.bound = true;
-                s.local_addr = addr.clone();
-            }
-        }
-        self.park_net_op(tid, sock_id, fd, 0, 0, 0, 0, PendingNetKind::SimpleZero);
-        SentryEffect::Net { tid, op: NetOp::Bind { sock_id, addr } }
+        self.park_socket_change(tid, sock_id, fd, SocketChange::Bind(addr))
     }
 
     fn sys_listen(&mut self, tid: u32, pid: u32, fd: i32, backlog: i32) -> SentryEffect<'a> {
         let Some(sock_id) = self.lookup_socket_id(pid, fd) else {
             return self.resume_with_x0(tid, neg_errno(ENOTSOCK));
         };
-        if let Some(desc_id) = self.lookup_desc_id(pid, fd) {
-            if let Some(OpenFileKind::Socket(s)) = self.open_files.get_mut(&desc_id).map(|d| &mut d.kind) {
-                s.listening = true;
-            }
-        }
-        self.park_net_op(tid, sock_id, fd, 0, 0, 0, 0, PendingNetKind::SimpleZero);
-        SentryEffect::Net { tid, op: NetOp::Listen { sock_id, backlog } }
+        self.park_socket_change(tid, sock_id, fd, SocketChange::Listen(backlog))
     }
 
     fn sys_accept4(
@@ -4963,8 +5755,28 @@ impl<'a> LinuxSentry<'a> {
         let Some(sock_id) = self.lookup_socket_id(pid, fd) else {
             return self.resume_with_x0(tid, neg_errno(ENOTSOCK));
         };
-        if self.external_sockets >= MAX_SOCKETS {
+        if flags & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != 0 {
+            return self.resume_with_x0(tid, neg_errno(EINVAL));
+        }
+        if self.proxy.confirmed.len() >= MAX_SOCKETS
+            || self.next_desc_id == u64::MAX
+            || self.next_sock_id == u64::MAX
+        {
             return self.resume_with_x0(tid, neg_errno(EMFILE));
+        }
+        if let Err(e) = self.find_free_fd(pid, 0) {
+            return self.resume_with_x0(tid, neg_errno(e));
+        }
+        if addr_va != 0 {
+            let Some(process) = self.processes.get(&pid) else {
+                return self.resume_with_x0(tid, neg_errno(ESRCH));
+            };
+            // Only the length word is guaranteed to be written. The proxy
+            // supplies the actual address length, which can be below capacity.
+            let mut probe = (*process.addr_space).clone();
+            if let Err(e) = write_sockaddr_to_space(&mut probe, addr_va, addrlen_va, &[]) {
+                return self.resume_with_x0(tid, neg_errno(e));
+            }
         }
         self.park_net_op(tid, sock_id, fd, 0, 0, addr_va, addrlen_va, PendingNetKind::Accept { flags });
         SentryEffect::Net { tid, op: NetOp::Accept { sock_id, flags } }
@@ -4985,14 +5797,7 @@ impl<'a> LinuxSentry<'a> {
             Ok(a) => a,
             Err(e) => return self.resume_with_x0(tid, neg_errno(e)),
         };
-        if let Some(desc_id) = self.lookup_desc_id(pid, fd) {
-            if let Some(OpenFileKind::Socket(s)) = self.open_files.get_mut(&desc_id).map(|d| &mut d.kind) {
-                s.connected = true;
-                s.peer_addr = addr.clone();
-            }
-        }
-        self.park_net_op(tid, sock_id, fd, 0, 0, 0, 0, PendingNetKind::SimpleZero);
-        SentryEffect::Net { tid, op: NetOp::Connect { sock_id, addr } }
+        self.park_socket_change(tid, sock_id, fd, SocketChange::Connect(addr))
     }
 
     // Only a transfer that made no progress may be retried. Keep the original
@@ -5051,9 +5856,11 @@ impl<'a> LinuxSentry<'a> {
         let Ok(want) = usize::try_from(len) else {
             return self.resume_with_x0(tid, neg_errno(EINVAL));
         };
-        let capped = want.min(1024 * 1024);
-        let mut data = GuardedVec::from_elem(0u8, capped);
-        if capped > 0 {
+        if want > MAX_NET_BYTES {
+            return self.resume_with_x0(tid, neg_errno(EINVAL));
+        }
+        let mut data = GuardedVec::from_elem(0u8, want);
+        if want > 0 {
             if let Err(e) = self.read_guest_bytes(pid, buf_va, data.as_mut_slice()) {
                 return self.resume_with_x0(tid, neg_errno(e));
             }
@@ -5066,7 +5873,7 @@ impl<'a> LinuxSentry<'a> {
         } else {
             None
         };
-        self.park_net_op(tid, sock_id, fd, 0, 0, 0, 0, PendingNetKind::Send);
+        self.park_net_op(tid, sock_id, fd, 0, want, 0, 0, PendingNetKind::Send);
         SentryEffect::Net { tid, op: NetOp::SendTo { sock_id, data, flags, dest_addr } }
     }
 
@@ -5100,7 +5907,7 @@ impl<'a> LinuxSentry<'a> {
         let Ok(want) = usize::try_from(len) else {
             return self.resume_with_x0(tid, neg_errno(EINVAL));
         };
-        let max_len = want.min(1024 * 1024);
+        let max_len = want.min(MAX_NET_BYTES);
         self.park_net_op(tid, sock_id, fd, buf_va, max_len, addr_va, addrlen_va, PendingNetKind::Recv);
         SentryEffect::Net { tid, op: NetOp::RecvFrom { sock_id, max_len, flags } }
     }
@@ -5134,7 +5941,10 @@ impl<'a> LinuxSentry<'a> {
         if !writing && u64_to_i64(transferred) >= 0 {
             // The unnamed peer supplies neither an address nor ancillary flags.
             for offset in [8, 48] {
-                if let Err(e) = self.write_guest_u32(pid, msg_va.saturating_add(offset), 0) {
+                let Some(field) = msg_va.checked_add(offset) else {
+                    return self.resume_with_x0(tid, neg_errno(EFAULT));
+                };
+                if let Err(e) = self.write_guest_u32(pid, field, 0) {
                     return self.finish_socket_io(tid, pid, fd, flags, writing, neg_errno(e));
                 }
             }
@@ -5154,20 +5964,40 @@ impl<'a> LinuxSentry<'a> {
             return self.resume_with_x0(tid, neg_errno(e));
         }
         let hdr = LinuxMsghdr::from_le_bytes(&raw);
-        let cnt = usize::try_from(hdr.msg_iovlen).unwrap_or(0).min(MAX_IOV_COUNT);
+        if hdr.msg_controllen != 0 {
+            return self.resume_with_x0(tid, neg_errno(crate::linux_abi::EOPNOTSUPP));
+        }
+        let Ok(cnt) = usize::try_from(hdr.msg_iovlen) else {
+            return self.resume_with_x0(tid, neg_errno(EINVAL));
+        };
+        if cnt > MAX_IOV_COUNT {
+            return self.resume_with_x0(tid, neg_errno(EINVAL));
+        }
         let mut data = GuardedVec::new();
-        for idx in 0..cnt {
+        let mut iva = hdr.msg_iov;
+        for _ in 0..cnt {
             let mut iraw = [0u8; 16];
-            let iva = hdr.msg_iov.saturating_add(u64::try_from(idx * 16).unwrap_or(0));
             if let Err(e) = self.read_guest_bytes(pid, iva, &mut iraw) {
                 return self.resume_with_x0(tid, neg_errno(e));
             }
-            let iov = LinuxIovec::from_le_bytes(&iraw);
-            let n = usize::try_from(iov.iov_len).unwrap_or(0).min(1024 * 1024);
-            let old_len = data.len();
-            data.resize(old_len.saturating_add(n), 0);
-            if n > 0 && self.read_guest_bytes(pid, iov.iov_base, &mut data.as_mut_slice()[old_len..]).is_err() {
+            let Some(next) = iva.checked_add(16) else {
                 return self.resume_with_x0(tid, neg_errno(EFAULT));
+            };
+            iva = next;
+            let iov = LinuxIovec::from_le_bytes(&iraw);
+            let Ok(n) = usize::try_from(iov.iov_len) else {
+                return self.resume_with_x0(tid, neg_errno(EINVAL));
+            };
+            let old_len = data.len();
+            let Some(end) = old_len.checked_add(n).filter(|&end| end <= MAX_NET_BYTES) else {
+                return self.resume_with_x0(tid, neg_errno(EINVAL));
+            };
+            data.resize(end, 0);
+            let Some(dst) = data.as_mut_slice().get_mut(old_len..) else {
+                return self.resume_with_x0(tid, neg_errno(EFAULT));
+            };
+            if let Err(e) = self.read_guest_bytes(pid, iov.iov_base, dst) {
+                return self.resume_with_x0(tid, neg_errno(e));
             }
         }
         let dest_addr = if hdr.msg_name != 0 && hdr.msg_namelen > 0 {
@@ -5178,7 +6008,7 @@ impl<'a> LinuxSentry<'a> {
         } else {
             None
         };
-        self.park_net_op(tid, sock_id, fd, 0, 0, 0, 0, PendingNetKind::Send);
+        self.park_net_op(tid, sock_id, fd, 0, data.len(), 0, 0, PendingNetKind::Send);
         SentryEffect::Net { tid, op: NetOp::SendTo { sock_id, data, flags, dest_addr } }
     }
 
@@ -5194,6 +6024,9 @@ impl<'a> LinuxSentry<'a> {
             return self.resume_with_x0(tid, neg_errno(e));
         }
         let hdr = LinuxMsghdr::from_le_bytes(&raw);
+        if hdr.msg_iovlen > 1 || hdr.msg_controllen != 0 || hdr.msg_name != 0 {
+            return self.resume_with_x0(tid, neg_errno(crate::linux_abi::EOPNOTSUPP));
+        }
         if hdr.msg_iovlen == 0 {
             return self.resume_with_x0(tid, 0);
         }
@@ -5202,7 +6035,10 @@ impl<'a> LinuxSentry<'a> {
             return self.resume_with_x0(tid, neg_errno(e));
         }
         let iov = LinuxIovec::from_le_bytes(&iraw);
-        let max_len = usize::try_from(iov.iov_len).unwrap_or(0).min(1024 * 1024);
+        let Ok(want) = usize::try_from(iov.iov_len) else {
+            return self.resume_with_x0(tid, neg_errno(EINVAL));
+        };
+        let max_len = want.min(MAX_NET_BYTES);
         self.park_net_op(tid, sock_id, fd, iov.iov_base, max_len, 0, 0, PendingNetKind::Recv);
         SentryEffect::Net { tid, op: NetOp::RecvFrom { sock_id, max_len, flags } }
     }
@@ -5252,7 +6088,12 @@ impl<'a> LinuxSentry<'a> {
         let Some(sock_id) = self.lookup_socket_id(pid, fd) else {
             return self.resume_with_x0(tid, neg_errno(ENOTSOCK));
         };
-        let len = usize::try_from(optlen).unwrap_or(0).min(256);
+        if optlen > 256 {
+            return self.resume_with_x0(tid, neg_errno(EINVAL));
+        }
+        let Ok(len) = usize::try_from(optlen) else {
+            return self.resume_with_x0(tid, neg_errno(EINVAL));
+        };
         let mut optval = GuardedVec::from_elem(0u8, len);
         if len > 0 {
             if let Err(e) = self.read_guest_bytes(pid, optval_va, optval.as_mut_slice()) {
@@ -5283,8 +6124,10 @@ impl<'a> LinuxSentry<'a> {
                 Err(e) => return self.resume_with_x0(tid, neg_errno(e)),
             };
             let bytes = crate::linux_abi::SOCK_STREAM.to_le_bytes();
-            let len = usize::try_from(cap).unwrap_or(4);
-            if let Err(e) = self.write_guest_bytes(pid, optval_va, &bytes[..len]) {
+            let Some(value) = usize::try_from(cap).map_or(None, |len| bytes.get(..len)) else {
+                return self.resume_with_x0(tid, neg_errno(EINVAL));
+            };
+            if let Err(e) = self.write_guest_bytes(pid, optval_va, value) {
                 return self.resume_with_x0(tid, neg_errno(e));
             }
             let result = self.write_guest_u32(pid, optlen_va, cap);
@@ -5315,18 +6158,10 @@ impl<'a> LinuxSentry<'a> {
         let Some(sock_id) = self.lookup_socket_id(pid, fd) else {
             return self.resume_with_x0(tid, neg_errno(ENOTSOCK));
         };
-        if let Some(desc_id) = self.lookup_desc_id(pid, fd) {
-            if let Some(OpenFileKind::Socket(s)) = self.open_files.get_mut(&desc_id).map(|d| &mut d.kind) {
-                if how == SHUT_RD || how == SHUT_RDWR {
-                    s.shutdown_rd = true;
-                }
-                if how == SHUT_WR || how == SHUT_RDWR {
-                    s.shutdown_wr = true;
-                }
-            }
+        if how > SHUT_RDWR {
+            return self.resume_with_x0(tid, neg_errno(EINVAL));
         }
-        self.park_net_op(tid, sock_id, fd, 0, 0, 0, 0, PendingNetKind::SimpleZero);
-        SentryEffect::Net { tid, op: NetOp::Shutdown { sock_id, how } }
+        self.park_socket_change(tid, sock_id, fd, SocketChange::Shutdown(how))
     }
 
     // -----------------------------------------------------------------------
@@ -5338,39 +6173,35 @@ impl<'a> LinuxSentry<'a> {
         image: &ProcessImage<'a>,
         exec_path: &str,
     ) -> Result<(), u16> {
-        for seg in image.main.segments.iter() {
-            let _ = space.map_region(
-                seg.vaddr_start,
-                seg.map_len,
-                seg.prot,
-                MAP_PRIVATE | MAP_FIXED,
-                exec_path,
-            )?;
-            space.write_bytes(seg.data_vaddr, seg.file_bytes.as_slice(), false)?;
-        }
-        if let Some(ref ld) = image.interp {
-            let label = image.main.interp_path.as_ref().map_or("[interp]", GuardedString::as_str);
-            for seg in ld.segments.iter() {
-                let _ = space.map_region(
+        let mut install = |elf: &crate::elf64::LoadedElfImage<'a>, label: &str| -> Result<(), u16> {
+            for seg in elf.segments.iter() {
+                space.map_region(
                     seg.vaddr_start,
                     seg.map_len,
                     seg.prot,
-                    MAP_PRIVATE | MAP_FIXED,
+                    MAP_PRIVATE | MAP_FIXED_NOREPLACE,
                     label,
                 )?;
                 space.write_bytes(seg.data_vaddr, seg.file_bytes.as_slice(), false)?;
             }
+            Ok(())
+        };
+        install(&image.main, exec_path)?;
+        match (&image.interp, &image.main.interp_path) {
+            (Some(ld), Some(path)) => install(ld, path.as_str())?,
+            (None, None) => {}
+            (Some(_), None) | (None, Some(_)) => return Err(ENOEXEC),
         }
         let stack_prot = if image.main.stack_exec {
             PROT_READ | PROT_WRITE | PROT_EXEC
         } else {
             PROT_READ | PROT_WRITE
         };
-        let _ = space.map_region(
+        space.map_region(
             image.stack_base,
             image.stack_size,
             stack_prot,
-            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
             "[stack]",
         )?;
         space.write_bytes(image.start_sp, image.stack_bytes.as_slice(), true)?;
@@ -5417,7 +6248,10 @@ impl<'a> LinuxSentry<'a> {
         let mut count = 0;
         let mut split = 0;
         for (&tid, _) in self.threads.iter() {
-            tids[count] = tid;
+            let Some(slot) = tids.get_mut(count) else {
+                return SentryEffect::Fault { tid: from_tid, signal: SIGKILL, addr: 0, reason: "thread limit exceeded" };
+            };
+            *slot = tid;
             count += 1;
             if tid <= from_tid {
                 split = count;
@@ -5427,9 +6261,9 @@ impl<'a> LinuxSentry<'a> {
             self.advance_timers();
             let mut earliest = None::<u64>;
             let mut selected = None;
-            for &tid in tids[split..count].iter().chain(tids[..split].iter()) {
+            for &tid in tids.iter().take(count).skip(split).chain(tids.iter().take(split)) {
                 let Some(t) = self.threads.get(&tid) else {
-                    continue;
+                    return SentryEffect::Fault { tid, signal: SIGKILL, addr: 0, reason: "missing scheduled thread" };
                 };
                 if self.runnable(t) {
                     selected = Some((tid, t.regs));
@@ -5462,7 +6296,7 @@ impl<'a> LinuxSentry<'a> {
             }
             // An idle guest can jump only to the first relevant timer or
             // absolute deadline. Recheck readiness before reporting timeout.
-            let Some(ns) = earliest else {
+            let Some(ns) = earliest.filter(|&ns| ns > self.virtual_ns) else {
                 break None;
             };
             self.virtual_ns = ns;
@@ -5502,13 +6336,16 @@ impl<'a> LinuxSentry<'a> {
         }
     }
 
-    fn next_random_16(&mut self) -> [u8; 16] {
+    // Commit the returned counter only after the complete image installs.
+    fn next_random_16(&self) -> Result<([u8; 16], u64), u16> {
         let ctr = self.prng_counter;
-        self.prng_counter = self.prng_counter.saturating_add(1);
+        let next = ctr.checked_add(1).ok_or(crate::linux_abi::EOVERFLOW)?;
         let block = ContentId::keyed_of(&self.step_key.0, LINUX_PRNG_DOMAIN, &ctr.to_le_bytes());
         let mut out = [0u8; 16];
-        out.copy_from_slice(&block.0[..16]);
-        out
+        for (dst, src) in out.iter_mut().zip(block.0) {
+            *dst = src;
+        }
+        Ok((out, next))
     }
 
     fn alloc_pid(&mut self) -> u32 {
@@ -5520,6 +6357,8 @@ impl<'a> LinuxSentry<'a> {
     fn alloc_open_file(&mut self, kind: OpenFileKind<'a>, flags: u32) -> FileDescId {
         let id = FileDescId(self.next_desc_id);
         self.next_desc_id = self.next_desc_id.saturating_add(1);
+        // The descriptor slot owns CLOEXEC. Creation flags never survive open.
+        let flags = flags & !(O_CLOEXEC | O_CREAT | O_EXCL | O_TRUNC | crate::linux_abi::O_NOCTTY);
         self.open_files.insert(id, OpenFileDesc {
             kind, flags, refcount: 1, read_epoch: 0, write_epoch: 0,
         });
@@ -5575,8 +6414,8 @@ impl<'a> LinuxSentry<'a> {
                     s.shutdown_rd = true;
                     s.shutdown_wr = true;
                 }
-            } else if matches!(self.open_files.get(&id).map(|d| &d.kind), Some(OpenFileKind::Socket(_))) {
-                self.external_sockets -= 1;
+            } else if let Some(sock_id) = self.proxy.confirmed.remove(&id) {
+                self.proxy.closing.push(sock_id);
             }
             let _ = self.epoll_cursors.remove(&id);
             let _ = self.open_files.remove(&id);
@@ -5585,7 +6424,7 @@ impl<'a> LinuxSentry<'a> {
 
     fn new_fd_table(&mut self, fds: ABTreeMap<'a, i32, FdSlot>) -> u64 {
         let id = self.next_fd_table;
-        self.next_fd_table += 1;
+        self.next_fd_table = self.next_fd_table.saturating_add(1);
         self.fd_tables.insert(id, FdTable { owners: 1, fds });
         id
     }
@@ -5599,7 +6438,7 @@ impl<'a> LinuxSentry<'a> {
 
     fn release_fd_table(&mut self, id: u64) {
         if let Some(table) = self.fd_tables.get_mut(&id) {
-            table.owners -= 1;
+            table.owners = table.owners.saturating_sub(1);
             if table.owners == 0 {
                 if let Some(last) = self.fd_tables.remove(&id) {
                     for slot in last.fds.values() {
@@ -5610,10 +6449,10 @@ impl<'a> LinuxSentry<'a> {
         }
     }
 
-    fn remove_thread_group(&mut self, pid: u32) {
+    fn remove_threads(&mut self, group: Option<u32>) {
         let mut tables = GuardedVec::new_in(self.alloc);
         self.threads.retain(|_, t| {
-            if t.pid != pid {
+            if group.is_some_and(|pid| t.pid != pid) {
                 return true;
             }
             if let Some(id) = t.fd_table {
@@ -5642,7 +6481,7 @@ impl<'a> LinuxSentry<'a> {
 
     fn find_free_fd(&self, pid: u32, min_fd: i32) -> Result<i32, u16> {
         let p = self.fd_table(pid).ok_or(EBADF)?;
-        let cap = i32::try_from(MAX_FDS_PER_PROC).unwrap_or(1024);
+        let cap = i32::try_from(MAX_FDS_PER_PROC).map_err(|_| EMFILE)?;
         let mut candidate = min_fd.max(0);
         while candidate < cap {
             if !p.fds.contains_key(&candidate) {
@@ -5787,15 +6626,18 @@ impl<'a> LinuxSentry<'a> {
         if arr_va == 0 {
             return Ok(out);
         }
-        for idx in 0..MAX_EXEC_ARGS {
-            let ptr_va = arr_va.checked_add(u64::try_from(idx * 8).map_err(|_| EFAULT)?).ok_or(EFAULT)?;
+        let mut ptr_va = arr_va;
+        loop {
             let str_va = self.read_guest_u64(pid, ptr_va)?;
             if str_va == 0 {
                 return Ok(out);
             }
+            if out.len() == MAX_EXEC_ARGS {
+                return Err(crate::linux_abi::E2BIG);
+            }
             out.push(self.read_guest_cstr(pid, str_va)?);
+            ptr_va = ptr_va.checked_add(8).ok_or(EFAULT)?;
         }
-        Err(ENOSPC)
     }
 
     fn read_sockaddr(&self, pid: u32, addr_va: u64, addrlen: u32) -> Result<GuardedVec<'a, u8>, u16> using alloc: Alloc<'a> {
@@ -5817,19 +6659,16 @@ fn write_sockaddr_to_space<'a>(
     addrlen_va: u64,
     bytes: &[u8],
 ) -> Result<(), u16> {
-    let cap = if addrlen_va != 0 {
-        usize::try_from(space.read_u32(addrlen_va)?).unwrap_or(0)
-    } else {
-        bytes.len()
-    };
-    let take = bytes.len().min(cap);
-    if take > 0 && addr_va != 0 {
-        space.write_bytes(addr_va, &bytes[..take], true)?;
+    if addrlen_va == 0 {
+        return Err(EFAULT);
     }
-    if addrlen_va != 0 {
-        let full = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        space.write_u32(addrlen_va, full)?;
+    let cap = usize::try_from(space.read_u32(addrlen_va)?).map_err(|_| EINVAL)?;
+    let full = u32::try_from(bytes.len()).map_err(|_| EINVAL)?;
+    let output = bytes.get(..bytes.len().min(cap)).ok_or(EINVAL)?;
+    if !output.is_empty() {
+        space.write_bytes(addr_va, output, true)?;
     }
+    space.write_u32(addrlen_va, full)?;
     Ok(())
 }
 
@@ -5904,7 +6743,3 @@ impl<'a> SimGuest<'a> {
         u64_to_i64(self.regs.x[0])
     }
 }
-
-/// Keeps helper imports cleanly referenced in builds without warnings.
-const _: fn(u64, u64) -> u64 = page_align_down;
-const _: fn(u32) -> u64 = u32_to_u64;
