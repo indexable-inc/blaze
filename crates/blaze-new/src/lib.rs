@@ -18,7 +18,6 @@
 
 use core::fmt;
 use std::alloc::Global;
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -175,7 +174,7 @@ struct MkOptions<'a> {
     path: &'a Path,
     name: &'a str,
     source_files: Vec<SourceFileInformation>,
-    edition: Option<&'a str>,
+    edition: Option<(&'a str, edition::PackageEdition)>,
     registry: Option<&'a str>,
     bstd: Option<&'a str>,
 }
@@ -348,6 +347,14 @@ fn io_error(doing: Doing, path: &Path) -> impl FnOnce(std::io::Error) -> NewErro
 }
 
 impl NewOptions {
+    fn explicit_edition(&self) -> Result<Option<(&str, edition::PackageEdition)>, NewError> {
+        let Some(text) = self.edition.as_deref() else {
+            return Ok(None);
+        };
+        let parsed = validate_edition(&self.path, text, self.bstd.as_deref())?;
+        Ok(Some((text, parsed)))
+    }
+
     pub fn new(
         version_control: Option<VersionControl>,
         bin: bool,
@@ -361,7 +368,7 @@ impl NewOptions {
         let kind = match (bin, lib) {
             (true, true) => return Err(NewError::BothKinds),
             (false, true) => NewProjectKind::Lib,
-            (_, false) => NewProjectKind::Bin,
+            (true, false) | (false, false) => NewProjectKind::Bin,
         };
         Ok(NewOptions {
             version_control,
@@ -546,18 +553,18 @@ fn detect_source_paths_and_types(
         detected_files.push(SourceFileInformation { relative_path: pp, bin });
     }
 
-    // Check for duplicate lib attempt.
+    // All candidates belong to the same package. Keep the first path of each kind.
+    let mut previous_bin_relpath: Option<&str> = None;
     let mut previous_lib_relpath: Option<&str> = None;
-    let mut duplicates_checker: BTreeMap<&str, &SourceFileInformation> = BTreeMap::new();
     for i in detected_files.iter() {
         if i.bin {
-            if let Some(x) = duplicates_checker.get(name) {
+            if let Some(first) = previous_bin_relpath {
                 return Err(NewError::TwoBinaries {
-                    first: x.relative_path.clone(),
+                    first: first.to_owned(),
                     second: i.relative_path.clone(),
                 });
             }
-            duplicates_checker.insert(name, i);
+            previous_bin_relpath = Some(&i.relative_path);
         } else {
             if let Some(plp) = previous_lib_relpath {
                 return Err(NewError::TwoLibraries { first: plp.to_owned(), second: i.relative_path.clone() });
@@ -590,6 +597,16 @@ fn calculate_new_project_kind(
     requested_kind
 }
 
+fn validate_edition(path: &Path, written: &str, bstd: Option<&str>) -> Result<edition::PackageEdition, NewError> {
+    let edition = edition::PackageEdition::of_manifest(written).map_err(|error| {
+        io_error(Doing::Write, &path.join("Cargo.toml"))(std::io::Error::new(ErrorKind::InvalidInput, error))
+    })?;
+    if edition.is_blaze() && !BSTD_SHIPS && bstd.is_none() {
+        return Err(NewError::NeedsBstd { edition: written.to_owned() });
+    }
+    Ok(edition)
+}
+
 pub fn new(
     opts: &NewOptions,
     settings: &Settings<'_>,
@@ -606,11 +623,7 @@ pub fn new(
     let is_bin = opts.kind.is_bin();
     check_name(name, opts.name.is_none(), is_bin, shell)?;
     // A rejected explicit edition must leave the destination available for a retry.
-    if let Some(edition) = opts.edition.as_deref() {
-        edition::PackageEdition::of_manifest(edition).map_err(|error| {
-            io_error(Doing::Write, &path.join("Cargo.toml"))(std::io::Error::new(ErrorKind::InvalidInput, error))
-        })?;
-    }
+    let edition = opts.explicit_edition()?;
     // Claim the leaf exclusively. A concurrent creator must not turn `new`
     // into an implicit `init` of a directory (or symlink) it supplied.
     if let Some(parent) = path.parent() {
@@ -630,7 +643,7 @@ pub fn new(
         path,
         name,
         source_files: vec![plan_new_source_file(opts.kind.is_bin())],
-        edition: opts.edition.as_deref(),
+        edition,
         registry: opts.registry.as_deref(),
         bstd: opts.bstd.as_deref(),
     };
@@ -696,6 +709,9 @@ pub fn init(
 
     check_name(name, opts.name.is_none(), has_bin, shell)?;
 
+    // Reject explicit edition errors before initializing a repository.
+    let edition = opts.explicit_edition().map_err(creating(name, path))?;
+
     let mut version_control = opts.version_control;
     if version_control.is_none() {
         let mut num_detected_vcses = 0;
@@ -715,7 +731,7 @@ pub fn init(
         path,
         name,
         source_files: src_paths_types,
-        edition: opts.edition.as_deref(),
+        edition,
         registry: opts.registry.as_deref(),
         bstd: opts.bstd.as_deref(),
     };
@@ -1006,14 +1022,14 @@ fn mk(settings: &Settings<'_>, shell: &mut impl Shell, opts: &MkOptions<'_>) -> 
         match (settings.vcs, in_existing_vcs) {
             (None, false) => VersionControl::Git,
             (Some(opt), false) => opt,
-            (_, true) => VersionControl::NoVcs,
+            (None, true) | (Some(_), true) => VersionControl::NoVcs,
         }
     });
 
     // `Cargo.toml`, with the `[lib]` and `[[bin]]` sections needed.
-    let edition = opts.edition.unwrap_or(default_edition(opts.bstd.is_some()));
+    let edition = opts.edition.map_or(default_edition(opts.bstd.is_some()), |(text, _)| text);
     // Inheritance must select both the source template and the bstd dependency.
-    let mut effective_edition = edition.to_owned();
+    let mut inherited_edition = None;
     let mut manifest = NewManifest::new(name, edition, opts.registry);
 
     for i in &opts.source_files {
@@ -1057,7 +1073,7 @@ fn mk(settings: &Settings<'_>, shell: &mut impl Shell, opts: &MkOptions<'_>) -> 
                 {
                     if opts.edition.is_none() {
                         if let Some(inherited) = workspace_package_keys.get("edition").and_then(|item| item.as_str()) {
-                            effective_edition = inherited.to_owned();
+                            inherited_edition = Some(inherited.to_owned());
                         }
                     }
                     manifest.inherit(opts, workspace_package_keys);
@@ -1078,12 +1094,11 @@ fn mk(settings: &Settings<'_>, shell: &mut impl Shell, opts: &MkOptions<'_>) -> 
         }
     }
 
-    let package_edition = edition::PackageEdition::of_manifest(&effective_edition)
-        .map_err(|error| io_error(Doing::Write, &manifest_path)(std::io::Error::new(ErrorKind::InvalidInput, error)))?;
+    let package_edition = match opts.edition {
+        Some((_, parsed)) => parsed,
+        None => validate_edition(path, inherited_edition.as_deref().unwrap_or(edition), opts.bstd)?,
+    };
     if package_edition.is_blaze() {
-        if !BSTD_SHIPS && opts.bstd.is_none() {
-            return Err(NewError::NeedsBstd { edition: effective_edition });
-        }
         manifest.std = opts.bstd;
     }
     write_ignore_file(path, &ignore, vcs)?;
@@ -1678,6 +1693,13 @@ mod tests {
         nested.path = parent.join("invalid_edition");
         nested.edition = Some("2023".to_owned());
         assert!(super::new(&nested, &settings, &mut shell).is_err());
+        assert!(!nested.path.exists());
+        assert!(super::init(&nested, &settings, &mut shell).is_err());
+        assert!(!nested.path.exists());
+        nested.edition = Some(edition::BlazeEdition::LATEST.manifest().to_owned());
+        assert!(matches!(super::new(&nested, &settings, &mut shell), Err(super::NewError::NeedsBstd { .. })));
+        assert!(!nested.path.exists());
+        assert!(super::init(&nested, &settings, &mut shell).is_err());
         assert!(!nested.path.exists());
         assert_eq!(std::fs::read_to_string(root.join("Cargo.toml")).expect("reread workspace"), members);
 

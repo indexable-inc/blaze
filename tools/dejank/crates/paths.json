@@ -1,8 +1,8 @@
 {
   "crate": "paths",
   "status": "dirty",
-  "wave": 2,
-  "last_pr": 3935,
+  "wave": 3,
+  "last_pr": 4078,
   "fixed": [
     {
       "pr": 3909,
@@ -13,12 +13,23 @@
       "files": [
         "crates/paths/src/utf8.rs"
       ]
+    },
+    {
+      "pr": 4078,
+      "lane": "H225",
+      "severity": "P2",
+      "summary": "Remove the unused borrowed path API, the Windows prefix panic and the overflowing capacity constructor.",
+      "mechanism": "Keep the owned UTF-8 wrapper used by test-utils and syntax. Reject invalid PathBuf values unchanged. Removing the unused component and string views eliminates all three production expects and the sole transparent DST cast. Forbid unsafe code and cover valid joins, invalid Unix bytes and malformed Windows UNC prefixes.",
+      "files": [
+        "crates/paths/src/lib.rs",
+        "crates/paths/src/utf8.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P2",
-      "summary": "Retire single-consumer crates/paths by removing test_utils::project_root() and consolidating callers onto test_utils::repo_root() / blaze-paths",
+      "summary": "Retire crates/paths after moving 8 project_root() calls in 3 syntax test files to repo_root(). Remove the sole direct consumer in test-utils, both workspace entries, harness references and four ratchet rows. Refresh both lockfiles.",
       "files": [
         "crates/paths/src/lib.rs",
         "crates/paths/src/utf8.rs",
@@ -26,9 +37,19 @@
         "crates/test-utils/Cargo.toml",
         "crates/syntax/src/tests.rs",
         "crates/syntax/src/image.rs",
-        "crates/syntax/src/parsing/reparsing.rs"
+        "crates/syntax/src/parsing/reparsing.rs",
+        "crates/paths/Cargo.toml",
+        "Cargo.toml",
+        "harness/nostd.json",
+        "harness/smoke/ce_toml/manifest.toml",
+        "tools/ratchets/sans-io.txt",
+        "tools/ratchets/fmt.txt",
+        "tools/ratchets/alloc-sites.txt",
+        "tools/ratchets/std-alloc.txt",
+        "Cargo.lock",
+        "apps/Cargo.lock"
       ],
-      "blocked_by": "Requires cross-crate edits to test-utils, syntax, Cargo.toml, std-allow-rust, and lockfiles outside H75 file scope."
+      "blocked_by": "H225 permits edits only to paths sources and this ledger. Retirement requires the coordinated caller and workspace changes in placement.notes."
     }
   ],
   "placement": {
@@ -37,10 +58,10 @@
       "test-utils",
       "blaze-paths"
     ],
-    "notes": "Single-consumer UTF-8 std::Path wrapper depended on only by crates/test-utils/Cargo.toml (zero production binary reaches it). Exact retirement plan: (1) keep blaze-paths as the canonical no_std home for validated relative ConstPath values and host-path helpers; (2) in crates/test-utils/src/lib.rs remove project_root(), its Utf8PathBuf import, and redundant wrapper assertion while keeping repo_root() -> PathBuf; (3) migrate all 8 callers of project_root() (crates/syntax/src/tests.rs: 3, crates/syntax/src/image.rs: 2, crates/syntax/src/parsing/reparsing.rs: 3) to repo_root() and drop redundant .into_std_path_buf() calls; (4) remove paths.workspace from crates/test-utils/Cargo.toml, workspace Cargo.toml, and std-allow-rust; (5) delete crates/paths and refresh lockfiles."
+    "notes": "1 direct consumer. crates/test-utils/Cargo.toml:21 declares paths as a normal dependency of test-utils, which is reached only through dev-dependencies. 0 production binaries reach paths. Keep repo_root() -> PathBuf in crates/test-utils/src/lib.rs:89 and leave no_std ConstPath and host helpers in blaze-paths. In crates/test-utils/src/lib.rs update the doc link at 7, remove paths::Utf8PathBuf at 24 and project_root() at 95-96 with its doc and closing brace, rename the test at 185 and remove only its wrapper assertion at 189. Migrate 8 calls in 3 transitive consumer files to repo_root(). In crates/syntax/src/tests.rs:18 change the import, replace calls at 166,221,363 and drop into_std_path_buf() at 169,221,363. In crates/syntax/src/image.rs:363 change the import and replace project_root().into_std_path_buf() with repo_root() at 382,638. In crates/syntax/src/parsing/reparsing.rs:1341,1388,1431 replace test_utils::project_root().into_std_path_buf() with test_utils::repo_root(). Remove paths.workspace at crates/test-utils/Cargo.toml:21, the std-allow-rust entry at Cargo.toml:145 and workspace dependency at Cargo.toml:538. Remove the record at harness/nostd.json:358 and dependency at harness/smoke/ce_toml/manifest.toml:102. Drop paths rows from tools/ratchets/sans-io.txt:184, tools/ratchets/fmt.txt:230, tools/ratchets/alloc-sites.txt:93 and tools/ratchets/std-alloc.txt:94. Delete crates/paths and refresh Cargo.lock and apps/Cargo.lock to remove the package and test-utils dependency edge."
   },
   "conclusions": [
-    "Zero P0/P1 soundness or correctness defects remain in crates/paths after H49 (#3909) and H75 (blaze-paths, paths) tuple audit (#3935); UTF-8 boundaries, POSIX backslashes, Windows drives, UNC shares, and verbatim prefixes verified.",
+    "H225 found no provenance defect in the removed shared Path cast. The transparent wrapper preserved layout, alignment, metadata and lifetime. The public Prefix variant independently admitted non-UTF-8 input that panicked on conversion.",
     "Status remains dirty solely because placement.optimal is false pending retirement into test-utils/blaze-paths (architecture.json deletions_and_merges rank 11)."
   ]
 }

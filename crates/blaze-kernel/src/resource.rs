@@ -14,11 +14,10 @@
 use blaze_own::{Alloc, AllocFailure, DropWith, FixedVec, cap::CompactVec};
 use blaze_qtt::Qty;
 
-use crate::arith::spans_overlap;
 use crate::kernel::{
     AccessMode, BoundaryContract, DisjointClass, KernelProof, LoanId, MAX_TRACKED_LOANS,
     MAX_TRACKED_RESOURCES, ProofProducer, ResourceId, ResourceOp, ResourceProof, ResourceSlot,
-    ScopeId, compute_resource_proof_digest, conflicting_slot,
+    ScopeId, compute_resource_proof_digest, conflicting_slot, spans_overlap,
 };
 
 /// Typed diagnostic emitted by [`ResourceSolver`] on linear / aliasing / frame / scope violations.

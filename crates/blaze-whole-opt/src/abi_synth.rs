@@ -50,15 +50,13 @@ impl RegMask {
 
     /// Builds a register mask from a slice of register indices (ignoring indices `>= 32`).
     #[inline]
-    pub const fn from_slice(regs: &[u8]) -> Self {
+    pub const fn from_slice(mut regs: &[u8]) -> Self {
         let mut bits = 0u32;
-        let mut i = 0usize;
-        while i < regs.len() {
-            let r = regs[i];
-            if r < 32 {
-                bits |= 1u32 << r;
+        while let [r, rest @ ..] = regs {
+            if let Some(mask) = Self::singleton(*r) {
+                bits |= mask.bits();
             }
-            i += 1;
+            regs = rest;
         }
         Self(bits)
     }
@@ -265,16 +263,16 @@ impl CustomAbiPlan {
         estimated_moves_saved: 0,
     };
 
-    /// Active parameter register assignments.
+    /// Active parameter register assignments, empty for a malformed count.
     #[inline]
     pub fn param_slice(&self) -> &[u8] {
-        &self.param_regs[..usize::from(self.param_count)]
+        crate::active_prefix(&self.param_regs, usize::from(self.param_count))
     }
 
-    /// Active return-value register assignments.
+    /// Active return-value register assignments, empty for a malformed count.
     #[inline]
     pub fn ret_slice(&self) -> &[u8] {
-        &self.ret_regs[..usize::from(self.ret_count)]
+        crate::active_prefix(&self.ret_regs, usize::from(self.ret_count))
     }
 }
 
@@ -291,23 +289,16 @@ pub struct AbiSynthesisResult {
 }
 
 impl AbiSynthesisResult {
-    /// Active synthesized plans slice (aligned with input `funcs` order).
+    /// Active plans in input order, empty for a malformed count.
     #[inline]
     pub fn plans_slice(&self) -> &[CustomAbiPlan] {
-        &self.plans[..self.plan_count]
+        crate::active_prefix(&self.plans, self.plan_count)
     }
 
     /// Looks up the synthesized ABI plan for `func_id`.
     #[inline]
     pub fn plan_for(&self, func_id: u32) -> Option<&CustomAbiPlan> {
-        let mut i = 0usize;
-        while i < self.plan_count {
-            if self.plans[i].func_id == func_id {
-                return Some(&self.plans[i]);
-            }
-            i += 1;
-        }
-        None
+        self.plans_slice().iter().find(|plan| plan.func_id == func_id)
     }
 }
 
@@ -338,9 +329,11 @@ pub fn synthesize_custom_abis(
     edges: &[CallEdge],
 ) -> Result<AbiSynthesisResult, AbiError> {
     let n = funcs.len();
-    if n > MAX_FUNCS {
-        return Err(AbiError::TooManyFuncs { count: n, max: MAX_FUNCS });
-    }
+    let capacity_error = AbiError::TooManyFuncs { count: n, max: MAX_FUNCS };
+    let function_bit = |idx: usize| {
+        let shift = u32::try_from(idx).map_err(|_| capacity_error)?;
+        1u64.checked_shl(shift).ok_or(capacity_error)
+    };
 
     let allocatable = target.allocatable_mask();
     let allocatable_count = allocatable.count();
@@ -351,26 +344,29 @@ pub fn synthesize_custom_abis(
 
     // Resolve arbitrary IDs once into a bounded, sorted directory.
     let mut directory = [(0u32, 0usize); MAX_FUNCS];
-    let index = &mut directory[..n];
-    for (i, f) in funcs.iter().enumerate() {
-        index[i] = (f.func_id, i);
+    let index = directory.get_mut(..n).ok_or(capacity_error)?;
+    for (i, (entry, f)) in index.iter_mut().zip(funcs).enumerate() {
+        *entry = (f.func_id, i);
     }
     index.sort_unstable_by_key(|entry| entry.0);
     for pair in index.windows(2) {
-        if pair[0].0 == pair[1].0 {
-            return Err(AbiError::DuplicateFuncId { func_id: pair[0].0 });
+        if let [first, second] = pair {
+            if first.0 == second.0 {
+                return Err(AbiError::DuplicateFuncId { func_id: first.0 });
+            }
         }
     }
     let resolve = |id: u32| {
-        index.binary_search_by_key(&id, |entry| entry.0)
-            .map(|slot| index[slot].1)
-            .map_err(|_| AbiError::UnknownFuncId { func_id: id })
+        let slot = index.binary_search_by_key(&id, |entry| entry.0)
+            .map_err(|_| AbiError::UnknownFuncId { func_id: id })?;
+        index.get(slot).map(|entry| entry.1).ok_or(capacity_error)
     };
 
     // Register-only plans cannot describe omitted stack arguments or indirect returns.
-    let mut i = 0usize;
-    while i < n {
-        let f = funcs[i];
+    let demand = |f: &FuncAbiSpec<'_>| {
+        f.param_count.saturating_add(f.ret_count).saturating_add(f.scratch_regs_needed)
+    };
+    for f in funcs {
         let (param_limit, ret_limit) = match f.boundary {
             AbiBoundary::ExternC => (usize::from(std_param_max), usize::from(std_ret_max)),
             AbiBoundary::Internal => (MAX_ABI_REGS, MAX_ABI_REGS),
@@ -399,7 +395,7 @@ pub fn synthesize_custom_abis(
         // No lifetime proof permits reuse inside an internal plan. The three
         // counts are bounded above by 8, 8 and 32 respectively at this point.
         if f.boundary == AbiBoundary::Internal {
-            let requested = f.param_count + f.ret_count + f.scratch_regs_needed;
+            let requested = demand(f);
             if u32::from(requested) > allocatable_count {
                 return Err(AbiError::InsufficientRegisters {
                     func_id: f.func_id,
@@ -408,7 +404,6 @@ pub fn synthesize_custom_abis(
                 });
             }
         }
-        i += 1;
     }
 
     // 2. Validate call edges and accumulate direct conflict/affinity weights per function.
@@ -422,35 +417,33 @@ pub fn synthesize_custom_abis(
     for edge in edges {
         let caller_idx = resolve(edge.caller)?;
         let callee_idx = resolve(edge.callee)?;
-        callers[callee_idx] |= 1u64 << caller_idx;
-        callees[caller_idx] |= 1u64 << callee_idx;
+        *callers.get_mut(callee_idx).ok_or(capacity_error)? |= function_bit(caller_idx)?;
+        *callees.get_mut(caller_idx).ok_or(capacity_error)? |= function_bit(callee_idx)?;
         let weight = edge.weight.max(1);
-        let cap = &mut capacity[caller_idx][callee_idx];
+        let cap = capacity.get_mut(caller_idx)
+            .and_then(|row| row.get_mut(callee_idx)).ok_or(capacity_error)?;
         *cap = (*cap).max(weight);
 
-        // If an ExternC function calls an Internal callee, clobbering standard callee-saved
-        // registers forces prologue/epilogue saves in the ExternC caller.
-        let caller_live = match funcs[caller_idx].boundary {
-            AbiBoundary::Internal => funcs[caller_idx].live_across_calls,
-            AbiBoundary::ExternC => funcs[caller_idx].live_across_calls.union(std_callee_saved),
+        // ExternC callers must also preserve nonvolatile registers.
+        let caller = funcs.get(caller_idx).ok_or(capacity_error)?;
+        let caller_live = match caller.boundary {
+            AbiBoundary::Internal => caller.live_across_calls,
+            AbiBoundary::ExternC => caller.live_across_calls.union(std_callee_saved),
         };
 
-        let mut r = 0u8;
-        while usize::from(r) < MAX_REG_COUNT {
-            let ri = usize::from(r);
+        let conflicts = conflict_weight.get_mut(callee_idx).ok_or(capacity_error)?;
+        let args = arg_affinity.get_mut(callee_idx).ok_or(capacity_error)?;
+        let rets = ret_affinity.get_mut(callee_idx).ok_or(capacity_error)?;
+        for (r, ((conflict, arg), ret)) in (0u8..32).zip(conflicts.iter_mut().zip(args).zip(rets)) {
             if caller_live.contains(r) {
-                conflict_weight[callee_idx][ri] =
-                    conflict_weight[callee_idx][ri].saturating_add(weight);
+                *conflict = conflict.saturating_add(weight);
             }
             if edge.arg_regs.contains(r) {
-                arg_affinity[callee_idx][ri] =
-                    arg_affinity[callee_idx][ri].saturating_add(edge.weight);
+                *arg = arg.saturating_add(edge.weight);
             }
             if edge.ret_regs.contains(r) {
-                ret_affinity[callee_idx][ri] =
-                    ret_affinity[callee_idx][ri].saturating_add(edge.weight);
+                *ret = ret.saturating_add(edge.weight);
             }
-            r += 1;
         }
     }
 
@@ -458,23 +451,25 @@ pub fn synthesize_custom_abis(
     // set even in recursive components. Only revisit changed sources.
     let mut pending = 0u64;
     for i in 0..n {
-        pending |= 1u64 << i;
+        pending |= function_bit(i)?;
     }
     let all = pending;
     while let Some(caller_idx) = pop_index(&mut pending) {
-        let mut outgoing = callees[caller_idx];
+        let mut outgoing = *callees.get(caller_idx).ok_or(capacity_error)?;
+        let source = *conflict_weight.get(caller_idx).ok_or(capacity_error)?;
+        let caps = capacity.get(caller_idx).ok_or(capacity_error)?;
         while let Some(callee_idx) = pop_index(&mut outgoing) {
-            if funcs[callee_idx].boundary == AbiBoundary::ExternC {
+            if funcs.get(callee_idx).ok_or(capacity_error)?.boundary == AbiBoundary::ExternC {
                 continue;
             }
-            let mut ri = 0usize;
-            while ri < MAX_REG_COUNT {
-                let inherited = conflict_weight[caller_idx][ri].min(capacity[caller_idx][callee_idx]);
-                if inherited > conflict_weight[callee_idx][ri] {
-                    conflict_weight[callee_idx][ri] = inherited;
-                    pending |= 1u64 << callee_idx;
+            let cap = *caps.get(callee_idx).ok_or(capacity_error)?;
+            let dest = conflict_weight.get_mut(callee_idx).ok_or(capacity_error)?;
+            for (&direct, weight) in source.iter().zip(dest) {
+                let inherited = direct.min(cap);
+                if inherited > *weight {
+                    *weight = inherited;
+                    pending |= function_bit(callee_idx)?;
                 }
-                ri += 1;
             }
         }
     }
@@ -485,26 +480,20 @@ pub fn synthesize_custom_abis(
     let mut internal_customized_count = 0usize;
     let mut extern_c_preserved_count = 0usize;
 
-    let mut fi = 0usize;
-    while fi < n {
-        let f = funcs[fi];
+    for (fi, (plan, f)) in plans.iter_mut().zip(funcs).enumerate() {
         match f.boundary {
             AbiBoundary::ExternC => {
                 let p_cnt = f.param_count;
                 let r_cnt = f.ret_count;
                 let mut p_regs = [0u8; MAX_ABI_REGS];
                 let mut r_regs = [0u8; MAX_ABI_REGS];
-                let mut k = 0usize;
-                while k < usize::from(p_cnt) {
-                    p_regs[k] = std_params[k];
-                    k += 1;
+                for (dst, src) in p_regs.iter_mut().zip(std_params).take(usize::from(p_cnt)) {
+                    *dst = src;
                 }
-                let mut m = 0usize;
-                while m < usize::from(r_cnt) {
-                    r_regs[m] = std_rets[m];
-                    m += 1;
+                for (dst, src) in r_regs.iter_mut().zip(std_rets).take(usize::from(r_cnt)) {
+                    *dst = src;
                 }
-                plans[fi] = CustomAbiPlan {
+                *plan = CustomAbiPlan {
                     func_id: f.func_id,
                     boundary: AbiBoundary::ExternC,
                     preserved_standard_abi: true,
@@ -518,60 +507,41 @@ pub fn synthesize_custom_abis(
                     estimated_spills_saved: 0,
                     estimated_moves_saved: 0,
                 };
-                extern_c_preserved_count += 1;
+                extern_c_preserved_count = extern_c_preserved_count.saturating_add(1);
             }
             AbiBoundary::Internal => {
-                // Minimize conflicts before breaking ties by argument affinity.
+                let conflicts = conflict_weight.get(fi).ok_or(capacity_error)?;
+                let args = arg_affinity.get(fi).ok_or(capacity_error)?;
+                let rets = ret_affinity.get(fi).ok_or(capacity_error)?;
+                let exhausted = AbiError::InsufficientRegisters {
+                    func_id: f.func_id,
+                    requested: demand(f),
+                    available: allocatable_count,
+                };
+                // Each selection removes exactly one register from the common pool.
+                let mut pool = allocatable;
                 let mut param_regs = [0u8; MAX_ABI_REGS];
-                let mut param_used = RegMask::EMPTY;
-                let mut pi = 0usize;
-                while pi < usize::from(f.param_count) {
-                    let chosen = pick_best_param_reg(
-                        allocatable.difference(param_used),
-                        &arg_affinity[fi],
-                        &conflict_weight[fi],
-                        &std_params,
-                        std_param_max,
-                    );
-                    param_regs[pi] = chosen;
-                    param_used = param_used.union(RegMask(1u32 << chosen));
-                    pi += 1;
-                }
-
-                // Select return registers: minimize conflict with caller-live registers first,
-                // maximizing ret_affinity among minimal-conflict candidates so return writes never
-                // force caller-save spills when a conflict-free register is available.
                 let mut ret_regs = [0u8; MAX_ABI_REGS];
-                let mut ret_used = RegMask::EMPTY;
-                let mut ri_idx = 0usize;
-                while ri_idx < usize::from(f.ret_count) {
-                    let chosen = pick_best_write_reg(
-                        allocatable.difference(param_used.union(ret_used)),
-                        &conflict_weight[fi],
-                        &ret_affinity[fi],
-                    );
-                    ret_regs[ri_idx] = chosen;
-                    ret_used = ret_used.union(RegMask(1u32 << chosen));
-                    ri_idx += 1;
+                for reg in param_regs.iter_mut().take(usize::from(f.param_count)) {
+                    *reg = pick_reg(&mut pool, conflicts, args, |r| {
+                        std_params.iter().take(usize::from(std_param_max))
+                            .position(|&param| param == r)
+                            .unwrap_or(MAX_ABI_REGS.saturating_add(usize::from(r)))
+                    }).ok_or(exhausted)?;
                 }
-
-                // Select scratch registers for the function body strictly by minimum caller-live
-                // conflict weight, excluding all parameter and result registers.
-                let reserved = param_used.union(ret_used);
-                let mut scratch_used = RegMask::EMPTY;
-                let mut si = 0usize;
-                while si < usize::from(f.scratch_regs_needed) {
-                    let pool = allocatable.difference(scratch_used.union(reserved));
-                    let zero_aff = [0u64; MAX_REG_COUNT];
-                    let chosen = pick_best_write_reg(pool, &conflict_weight[fi], &zero_aff);
-                    scratch_used = scratch_used.union(RegMask(1u32 << chosen));
-                    si += 1;
+                for reg in ret_regs.iter_mut().take(usize::from(f.ret_count)) {
+                    *reg = pick_reg(&mut pool, conflicts, rets, usize::from).ok_or(exhausted)?;
                 }
+                for _ in 0..f.scratch_regs_needed {
+                    pick_reg(&mut pool, conflicts, &[0u64; MAX_REG_COUNT], usize::from)
+                        .ok_or(exhausted)?;
+                }
+                let used = allocatable.difference(pool);
 
                 // A linker veneer can overwrite IP0/IP1 even for an internal call.
                 let veneer = std_caller_saved.difference(allocatable);
-                let local_clobbers = f.body_clobbers.union(reserved).union(scratch_used).union(veneer);
-                plans[fi] = CustomAbiPlan {
+                let local_clobbers = f.body_clobbers.union(used).union(veneer);
+                *plan = CustomAbiPlan {
                     func_id: f.func_id,
                     boundary: AbiBoundary::Internal,
                     preserved_standard_abi: false,
@@ -585,25 +555,26 @@ pub fn synthesize_custom_abis(
                     estimated_spills_saved: 0,
                     estimated_moves_saved: 0,
                 };
-                internal_customized_count += 1;
+                internal_customized_count = internal_customized_count.saturating_add(1);
             }
         }
-        fi += 1;
     }
 
     // 5. Each changed caller gains at least one clobber bit before requeue.
     //    ExternC plans keep `std_caller_saved` verbatim.
     pending = all;
     while let Some(callee_idx) = pop_index(&mut pending) {
-        let mut incoming = callers[callee_idx];
+        let mut incoming = *callers.get(callee_idx).ok_or(capacity_error)?;
+        let clobbers = plans.get(callee_idx).ok_or(capacity_error)?.clobber_mask;
         while let Some(caller_idx) = pop_index(&mut incoming) {
-            if funcs[caller_idx].boundary == AbiBoundary::ExternC {
+            let caller = plans.get_mut(caller_idx).ok_or(capacity_error)?;
+            if caller.boundary == AbiBoundary::ExternC {
                 continue;
             }
-            let merged = plans[caller_idx].clobber_mask.union(plans[callee_idx].clobber_mask);
-            if merged != plans[caller_idx].clobber_mask {
-                plans[caller_idx].clobber_mask = merged;
-                pending |= 1u64 << caller_idx;
+            let merged = caller.clobber_mask.union(clobbers);
+            if merged != caller.clobber_mask {
+                caller.clobber_mask = merged;
+                pending |= function_bit(caller_idx)?;
             }
         }
     }
@@ -616,20 +587,23 @@ pub fn synthesize_custom_abis(
     let mut move_totals = [(0u128, 0u128); MAX_FUNCS];
     for edge in edges {
         let target_idx = resolve(edge.callee)?;
-        let caller = funcs[resolve(edge.caller)?];
-        let f = funcs[target_idx];
-        let plan = &plans[target_idx];
+        let caller = funcs.get(resolve(edge.caller)?).ok_or(capacity_error)?;
+        let f = funcs.get(target_idx).ok_or(capacity_error)?;
+        let plan = plans.get(target_idx).ok_or(capacity_error)?;
 
         let std_p_cnt = f.param_count.min(std_param_max);
         let std_r_cnt = f.ret_count.min(std_ret_max);
-        let std_param_mask = RegMask::from_slice(&std_params[..usize::from(std_p_cnt)]);
-        let std_ret_mask = RegMask::from_slice(&std_rets[..usize::from(std_r_cnt)]);
+        let std_param_mask =
+            RegMask::from_slice(crate::active_prefix(&std_params, usize::from(std_p_cnt)));
+        let std_ret_mask =
+            RegMask::from_slice(crate::active_prefix(&std_rets, usize::from(std_r_cnt)));
         let custom_param_mask = RegMask::from_slice(plan.param_slice());
         let custom_ret_mask = RegMask::from_slice(plan.ret_slice());
 
         let baseline_callee_saves = f.body_clobbers.intersect(std_callee_saved).count();
 
-        let base = caller.live_across_calls.intersect(std_caller_saved).count() + baseline_callee_saves;
+        let base = caller.live_across_calls.intersect(std_caller_saved).count()
+            .saturating_add(baseline_callee_saves);
         let custom = match f.boundary {
             AbiBoundary::ExternC => base,
             AbiBoundary::Internal => {
@@ -637,38 +611,42 @@ pub fn synthesize_custom_abis(
                     AbiBoundary::ExternC => plan.clobber_mask.intersect(std_callee_saved).count(),
                     AbiBoundary::Internal => 0,
                 };
-                caller.live_across_calls.intersect(plan.clobber_mask).count() + preserve
+                // The caller's live temporary and its incoming nonvolatile value
+                // may be distinct even when they occupy the same register.
+                caller.live_across_calls.intersect(plan.clobber_mask).count()
+                    .saturating_add(preserve)
             }
         };
         let weight = u128::from(edge.weight);
-        let (baseline, synthesized, weights) = &mut totals[target_idx];
-        *baseline = baseline.saturating_add(weight * u128::from(base));
-        *synthesized = synthesized.saturating_add(weight * u128::from(custom));
+        let (baseline, synthesized, weights) = totals.get_mut(target_idx).ok_or(capacity_error)?;
+        *baseline = baseline.saturating_add(weight.saturating_mul(u128::from(base)));
+        *synthesized = synthesized.saturating_add(weight.saturating_mul(u128::from(custom)));
         *weights = weights.saturating_add(weight);
         if f.boundary == AbiBoundary::Internal {
             let base_moves = edge.arg_regs.difference(std_param_mask).count()
-                + edge.ret_regs.difference(std_ret_mask).count();
+                .saturating_add(edge.ret_regs.difference(std_ret_mask).count());
             let custom_moves = edge.arg_regs.difference(custom_param_mask).count()
-                + edge.ret_regs.difference(custom_ret_mask).count();
+                .saturating_add(edge.ret_regs.difference(custom_ret_mask).count());
             // A shuffle saved at one site can introduce a shuffle at another.
-            let (before, after) = &mut move_totals[target_idx];
-            *before = before.saturating_add(weight * u128::from(base_moves));
-            *after = after.saturating_add(weight * u128::from(custom_moves));
+            let (before, after) = move_totals.get_mut(target_idx).ok_or(capacity_error)?;
+            *before = before.saturating_add(weight.saturating_mul(u128::from(base_moves)));
+            *after = after.saturating_add(weight.saturating_mul(u128::from(custom_moves)));
         }
     }
 
-    for (idx, plan) in plans[..n].iter_mut().enumerate() {
-        let (weighted_base_spills, weighted_custom_spills, edge_weight_sum) = totals[idx];
-        let (base_moves, custom_moves) = move_totals[idx];
+    for ((plan, &spills), &(base_moves, custom_moves)) in
+        plans.iter_mut().take(n).zip(&totals).zip(&move_totals)
+    {
+        let (weighted_base_spills, weighted_custom_spills, edge_weight_sum) = spills;
         plan.estimated_moves_saved =
             u64::try_from(base_moves.saturating_sub(custom_moves)).unwrap_or(u64::MAX);
         if edge_weight_sum > 0 {
             plan.baseline_spills_per_call =
                 u32::try_from(weighted_base_spills.div_ceil(edge_weight_sum))
-                    .expect("at most two register masks per edge");
+                    .unwrap_or(u32::MAX);
             plan.custom_spills_per_call =
                 u32::try_from(weighted_custom_spills.div_ceil(edge_weight_sum))
-                    .expect("at most two register masks per edge");
+                    .unwrap_or(u32::MAX);
         }
         plan.estimated_spills_saved =
             u64::try_from(weighted_base_spills.saturating_sub(weighted_custom_spills))
@@ -689,57 +667,26 @@ pub fn synthesize_custom_abis(
 }
 
 fn pop_index(bits: &mut u64) -> Option<usize> {
-    if *bits == 0 {
-        return None;
-    }
-    let idx = usize::try_from(bits.trailing_zeros()).expect("a bit index fits usize");
-    *bits &= *bits - 1;
+    let lower = bits.checked_sub(1)?;
+    // A set bit's index is in 0..64 on every supported pointer width.
+    let idx = usize::try_from(bits.trailing_zeros()).unwrap_or(usize::MAX);
+    *bits &= lower;
     Some(idx)
 }
 
-/// Selects the lowest conflict parameter from `pool`, maximizing caller `arg_affinity`, then
-/// preferring standard parameter order for determinism.
-fn pick_best_param_reg(
-    pool: RegMask,
-    arg_affinity: &[u64; MAX_REG_COUNT],
-    conflict_weight: &[u64; MAX_REG_COUNT],
-    std_params: &[u8; MAX_ABI_REGS],
-    std_param_max: u8,
-) -> u8 {
-    (0u8..32)
-        .filter(|&r| pool.contains(r))
-        .min_by_key(|&r| {
-            let i = usize::from(r);
-            (conflict_weight[i], core::cmp::Reverse(arg_affinity[i]), std_param_rank(r, std_params, std_param_max))
-        })
-        .expect("validated simultaneous register demand leaves a parameter register")
-}
-
-fn std_param_rank(reg: u8, std_params: &[u8; MAX_ABI_REGS], std_param_max: u8) -> usize {
-    let mut i = 0usize;
-    while i < usize::from(std_param_max) {
-        if std_params[i] == reg {
-            return i;
-        }
-        i += 1;
-    }
-    MAX_ABI_REGS.saturating_add(usize::from(reg))
-}
-
-/// Selects a write/clobber register (return or scratch) from `pool`, strictly minimizing caller
-/// conflict weight first, then maximizing affinity, then lowest register number.
-fn pick_best_write_reg(
-    pool: RegMask,
-    conflict_weight: &[u64; MAX_REG_COUNT],
+/// Remove the minimum-conflict register, preferring strong affinity, then ABI order.
+fn pick_reg(
+    pool: &mut RegMask,
+    conflicts: &[u64; MAX_REG_COUNT],
     affinity: &[u64; MAX_REG_COUNT],
-) -> u8 {
-    (0u8..32)
-        .filter(|&r| pool.contains(r))
-        .min_by_key(|&r| {
-            let i = usize::from(r);
-            (conflict_weight[i], core::cmp::Reverse(affinity[i]), r)
-        })
-        .expect("validated simultaneous register demand leaves a writable register")
+    rank: impl Fn(u8) -> usize,
+) -> Option<u8> {
+    let (reg, _) = (0u8..32)
+        .zip(conflicts.iter().zip(affinity))
+        .filter(|&(r, _)| pool.contains(r))
+        .min_by_key(|&(r, (&conflict, &score))| (conflict, core::cmp::Reverse(score), rank(r)))?;
+    *pool = pool.difference(RegMask::singleton(reg)?);
+    Some(reg)
 }
 
 #[cfg(test)]
@@ -756,6 +703,26 @@ mod tests {
         body_clobbers: RegMask::EMPTY,
         scratch_regs_needed: 1,
     };
+
+    #[test]
+    fn full_cluster_propagates_the_highest_function_bit() {
+        let mut funcs = [FUNC; MAX_FUNCS];
+        for (id, f) in (0u32..).zip(&mut funcs) {
+            f.func_id = id;
+        }
+        funcs[63].body_clobbers = RegMask::from_slice(&[28]);
+        let edge = CallEdge {
+            caller: 0,
+            callee: 63,
+            weight: u64::MAX,
+            arg_regs: RegMask::EMPTY,
+            ret_regs: RegMask::EMPTY,
+        };
+        let plan = synthesize_custom_abis(TargetAbi::Aapcs64, &funcs, &[edge])
+            .expect("full cluster");
+        assert!(plan.plan_for(0).expect("caller").clobber_mask.contains(28));
+        assert_eq!(plan.plan_for(63).expect("callee").baseline_spills_per_call, 1);
+    }
 
     #[test]
     fn register_only_ffi_rejects_stack_arguments_and_indirect_results() {

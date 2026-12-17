@@ -5,8 +5,9 @@
 //! transitive difference constraints (`x - y <= c`) that pure Datalog cannot express.
 //!
 //! Pure `#![blaze::sans_io]`, exact checked `i128` arithmetic (zero overflow, zero heap
-//! allocation), emitting checkable [`ArithProof`] witnesses verified in `O(|chain|)` by
-//! [`ProofKernel::verify_arith`]. Implements [`ProofProducer`].
+//! allocation), emitting [`ArithProof`] witnesses via [`ProofProducer`]. Nonempty difference
+//! chains require [`crate::ProofKernel::verify_arith_with_edges`] with independently trusted
+//! constraints. [`crate::ProofKernel::verify_arith`] assumes no external edges.
 
 #![blaze::sans_io]
 
@@ -14,18 +15,13 @@ use blaze_own::{Alloc, FixedVec};
 
 use crate::kernel::{
     ArithClaim, ArithProof, DiffEdgeWitness, KernelProof, MAX_DIFF_CHAIN, ProofProducer,
-    compute_arith_proof_digest,
+    compute_arith_proof_digest, spans_overlap,
 };
 
 /// Maximum variables tracked in one [`ArithOracle`].
 pub const MAX_ARITH_VARS: usize = 32;
 /// Maximum difference constraints `x - y <= c` tracked in one [`ArithOracle`].
 pub const MAX_ARITH_EDGES: usize = 64;
-
-/// Strict intersection of half-open byte spans, including zero-length frames.
-pub(crate) fn spans_overlap(a_lo: i128, a_hi: i128, b_lo: i128, b_hi: i128) -> bool {
-    a_lo.max(b_lo) < a_hi.min(b_hi)
-}
 
 /// Closed exact `i128` interval `[lo, hi]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

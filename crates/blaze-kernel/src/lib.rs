@@ -14,7 +14,8 @@
 //!    trees, non-monotonic linear resource/frame traces, and zero-overhead cross-game composition.
 //! 3. **[`egglog`] (`EGraph`, `EgglogEngine`)**: Untrusted e-graph (union-find + hashcons +
 //!    congruence closure + proof-forest explanation) fused with a seminaive indexed hash-join
-//!    Horn-clause engine (`O(|delta|)` per iteration).
+//!    Horn-clause engine. Indexing new facts costs `O(|delta|)` on average per iteration.
+//!    Join work additionally depends on the number of matching candidates.
 //! 4. **[`resource`] (`ResourceSolver`)**: Untrusted non-monotonic linear resource, loan,
 //!    lexical region teardown, and `P * Q` frame-splitting solver.
 //! 5. **[`arith`] (`ArithOracle`)**: Untrusted exact `i128` interval & difference-logic oracle
@@ -22,6 +23,9 @@
 //! 6. **[`games`] (`RustTraitGame`, `BorrowGame`, `RegionGame`, `SepLogicGame`)**: Four pluggable
 //!    library games over the shared solver basis discharging into the exact same `MemSafetyProof`
 //!    waist with zero runtime overhead.
+//!
+//! Verification is relative to the supplied assumptions. Consumers must establish trust in
+//! rules, base facts and equality axioms independently of the proof producer.
 
 #![no_std]
 #![forbid(unsafe_code)]

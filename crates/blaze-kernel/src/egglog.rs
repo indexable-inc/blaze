@@ -1,12 +1,13 @@
 //! Egglog Core: E-Graph (Union-Find + Hashcons + Congruence Closure + Explanation) fused with
-//! a Seminaive Horn-Clause Engine using `O(|delta|)` Indexed Hash Joins.
+//! a seminaive Horn-clause engine using indexed hash joins.
 //!
 //! Solves the classic Chalk & Polonius limitations of plain monotonic Datalog:
 //! - Associated-type normalization & congruence closure (`<T as Iter>::Item = u32` automatically
 //!   implies `Vec<<T as Iter>::Item> == Vec<u32>`) in near-`O(n α(n))`.
 //! - Every derived equality exports a checkable [`EqualityProof`] (`Refl`/`Sym`/`Trans`/`Cong`/`Axiom`).
 //! - Every derived relational fact exports a topologically ordered [`ProofTree`].
-//! - Completely untrusted: every emitted certificate is checked in linear time by [`ProofKernel`].
+//! - Callers must check each certificate with [`crate::kernel::ProofKernel`] against independently
+//!   trusted assumptions. Verification cost includes looking up those assumptions.
 
 #![blaze::sans_io]
 
@@ -16,7 +17,7 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap::CompactVec};
 use crate::graph::DefHash;
 use crate::kernel::{
     ArgPattern, Atom, DeclaredEqAxiom, EClassId, EqStep, EqTermNode, EqualityProof, Fact,
-    HornClause, KernelProof, MAX_ARITY, MAX_BODY_ATOMS, MAX_ENODE_ARITY, MAX_NEQ_CONSTRAINTS,
+    HornClause, KernelProof, MAX_ARITY, MAX_BODY_ATOMS, MAX_ENODE_ARITY,
     MAX_RULE_VARS, ProofProducer, ProofStep, ProofTree, RelationId, RuleId, StepDerivation,
     TermOp, compute_eq_proof_digest, compute_proof_tree_digest, hash_eq_term, instantiate_atom,
     unify_atom,
@@ -269,7 +270,7 @@ impl EGraph {
         self.hashcons.try_reserve(1)?;
         self.concrete.try_reserve(1)?;
         self.concrete.try_insert(key, node_id).map_err(|_| EgglogError::AllocFailed)?;
-        self.class_size.push(1);
+        self.class_size.try_push(1).map_err(|_| EgglogError::AllocFailed)?;
         self.nodes
             .try_push(ConcreteNode { op, arity, args: concrete_args, hash: term_hash })
             .map_err(|_| EgglogError::AllocFailed)?;
@@ -316,7 +317,7 @@ impl EGraph {
     }
 
     /// Merges two terms `lhs` and `rhs` using a declared rewrite axiom `rule_id` and records the
-    /// exact [`DeclaredEqAxiom`] needed by [`ProofKernel::verify_equality`].
+    /// exact [`DeclaredEqAxiom`] needed by [`crate::kernel::ProofKernel::verify_equality`].
     pub fn union_axiom(
         &mut self,
         lhs: u32,
@@ -422,12 +423,9 @@ impl EGraph {
         while let Some(&node_id) = self.rebuild_worklist.as_slice().last() {
             let idx = usize::try_from(node_id).map_err(|_| EgglogError::InvalidNode(node_id))?;
             let node = *self.nodes.as_slice().get(idx).ok_or(EgglogError::InvalidNode(node_id))?;
-            let arity = usize::from(node.arity).min(MAX_ENODE_ARITY);
             let mut canon_args = [0u32; MAX_ENODE_ARITY];
-            let mut i = 0usize;
-            while i < arity {
-                canon_args[i] = self.find(node.args[i]).0;
-                i += 1;
+            for (slot, &arg) in canon_args.iter_mut().zip(node.args.iter()).take(usize::from(node.arity)) {
+                *slot = self.find(arg).0;
             }
             let canon = CanonicalENode { op: node.op, arity: node.arity, args: canon_args };
             if let Some(&existing) = self.hashcons.get(&canon) {
@@ -442,14 +440,18 @@ impl EGraph {
                     }
                     // Keep the current entry until the merge commits. It may
                     // append more work, so remove it by index afterwards.
-                    let current = self.rebuild_worklist.len() - 1;
+                    let current = self.rebuild_worklist.len().checked_sub(1)
+                        .ok_or(EgglogError::NotProvable)?;
                     self.union_internal(
                         existing,
                         node_id,
                         ProofReason::Congruence { lhs: existing, rhs: node_id },
                     )?;
-                    let last = self.rebuild_worklist.len() - 1;
-                    self.rebuild_worklist.as_mut_slice().swap(current, last);
+                    let (last, prefix) = self.rebuild_worklist.as_mut_slice().split_last_mut()
+                        .ok_or(EgglogError::NotProvable)?;
+                    if current != prefix.len() {
+                        *prefix.get_mut(current).ok_or(EgglogError::NotProvable)? = *last;
+                    }
                 }
             } else {
                 self.hashcons
@@ -458,10 +460,10 @@ impl EGraph {
             }
             let _ = self.rebuild_worklist.pop();
         }
-        Ok(self.merges - start_merges)
+        self.merges.checked_sub(start_merges).ok_or(EgglogError::NotProvable)
     }
 
-    /// Extracts a self-contained, linear-time checkable [`EqualityProof`] witnessing `lhs == rhs`,
+    /// Extracts an [`EqualityProof`] witnessing `lhs == rhs` under the declared axioms,
     /// or `Ok(None)` if `lhs` and `rhs` are not in the same e-class.
     pub fn explain_eq(
         &self,
@@ -524,74 +526,60 @@ impl EGraph {
         let mut path_a =
             LinearGuard::new(CompactVec::<(u32, ProofEdge)>::new(), |v| v.drop_with(alloc));
         let mut cur = from;
-        let mut hops = 0usize;
         loop {
             let idx = usize::try_from(cur).map_err(|_| EgglogError::InvalidNode(cur))?;
             let Some(edge) = *self.proof_parent.as_slice().get(idx).ok_or(EgglogError::InvalidNode(cur))? else {
                 break;
             };
-            if hops > self.nodes.len() {
+            if path_a.len() >= self.nodes.len() {
                 return Err(EgglogError::ExplanationDepthExceeded);
             }
             path_a
                 .try_push((cur, edge))
                 .map_err(|_| EgglogError::AllocFailed)?;
             cur = edge.parent;
-            hops += 1;
         }
         let root_a = cur;
 
         let mut path_b =
             LinearGuard::new(CompactVec::<(u32, ProofEdge)>::new(), |v| v.drop_with(alloc));
         cur = to;
-        hops = 0;
         loop {
             let idx = usize::try_from(cur).map_err(|_| EgglogError::InvalidNode(cur))?;
             let Some(edge) = *self.proof_parent.as_slice().get(idx).ok_or(EgglogError::InvalidNode(cur))? else {
                 break;
             };
-            if hops > self.nodes.len() {
+            if path_b.len() >= self.nodes.len() {
                 return Err(EgglogError::ExplanationDepthExceeded);
             }
             path_b
                 .try_push((cur, edge))
                 .map_err(|_| EgglogError::AllocFailed)?;
             cur = edge.parent;
-            hops += 1;
         }
         if cur != root_a {
             return Err(EgglogError::NotProvable);
         }
 
         // Trim common suffix down to the lowest common ancestor.
-        let mut len_a = path_a.len();
-        let mut len_b = path_b.len();
-        while len_a > 0 && len_b > 0 {
-            let (na, _) = path_a.as_slice()[len_a - 1];
-            let (nb, _) = path_b.as_slice()[len_b - 1];
-            if na == nb {
-                len_a -= 1;
-                len_b -= 1;
-            } else {
+        while let (Some((na, _)), Some((nb, _))) =
+            (path_a.as_slice().last(), path_b.as_slice().last())
+        {
+            if na != nb {
                 break;
             }
+            let _ = path_a.pop();
+            let _ = path_b.pop();
         }
 
         // Emit forward steps `from -> lca` then reverse steps `lca -> to`.
         let mut acc_step: Option<u32> = None;
-
-        let mut i = 0usize;
-        while i < len_a {
-            let (node, edge) = path_a.as_slice()[i];
+        for &(node, edge) in path_a.as_slice() {
             let s = self.emit_single_edge(node, edge.parent, edge.reason, depth, steps, memo)?;
             acc_step = Some(Self::chain_trans(acc_step, s, steps)?);
-            i += 1;
         }
 
-        let mut j = len_b;
-        while j > 0 {
-            j -= 1;
-            let (node, edge) = path_b.as_slice()[j];
+        for &(node, edge) in path_b.as_slice().iter().rev() {
             let s = self.emit_single_edge(edge.parent, node, edge.reason, depth, steps, memo)?;
             acc_step = Some(Self::chain_trans(acc_step, s, steps)?);
         }
@@ -640,22 +628,24 @@ impl EGraph {
                 let r = usize::try_from(actual_r).map_err(|_| EgglogError::InvalidNode(actual_r))?;
                 let ln = self.nodes.as_slice().get(l).ok_or(EgglogError::InvalidNode(actual_l))?;
                 let rn = self.nodes.as_slice().get(r).ok_or(EgglogError::InvalidNode(actual_r))?;
-                let arity = usize::from(ln.arity).min(MAX_ENODE_ARITY);
                 let mut arg_steps = [0u32; MAX_ENODE_ARITY];
-                let mut a = 0usize;
-                while a < arity {
+                let next_depth = depth.checked_add(1).ok_or(EgglogError::ExplanationDepthExceeded)?;
+                for ((slot, &left), &right) in arg_steps.iter_mut()
+                    .zip(ln.args.iter())
+                    .zip(rn.args.iter())
+                    .take(usize::from(ln.arity))
+                {
                     // Shared subterms must share proof steps too. Recursive
                     // expansion of f(x,x) would otherwise double at each level.
-                    let pair = (ln.args[a], rn.args[a]);
-                    arg_steps[a] = match memo.get(&pair).copied() {
+                    let pair = (left, right);
+                    *slot = match memo.get(&pair).copied() {
                         Some(step) => step,
                         None => {
-                            let step = self.emit_eq_path(pair.0, pair.1, depth + 1, steps, memo)?;
+                            let step = self.emit_eq_path(pair.0, pair.1, next_depth, steps, memo)?;
                             memo.try_insert(pair, step).map_err(|_| EgglogError::AllocFailed)?;
                             step
                         }
                     };
-                    a += 1;
                 }
                 let cong_step = u32::try_from(steps.len()).map_err(|_| EgglogError::AllocFailed)?;
                 steps
@@ -756,7 +746,7 @@ pub enum EgglogQuery {
 }
 
 /// Fused Egglog engine combining [`EGraph`] congruence closure with a seminaive indexed
-/// hash-join Horn-clause evaluator (`O(|delta|)` per iteration, zero stored allocators).
+/// hash-join Horn-clause evaluator with zero stored allocators.
 #[blaze::linear]
 pub struct EgglogEngine {
     egraph: EGraph,
@@ -893,7 +883,7 @@ impl EgglogEngine {
         }
         self.rules.try_reserve(1)?;
         self.rule_ids.try_insert(rule.id, ()).map_err(|_| EgglogError::AllocFailed)?;
-        self.rules.push(rule);
+        self.rules.try_push(rule).map_err(|_| EgglogError::AllocFailed)?;
         self.delta_start = 0;
         Ok(())
     }
@@ -984,42 +974,31 @@ impl EgglogEngine {
             .map_err(|_| EgglogError::AllocFailed)?;
 
         // Update column hash indices for all active columns (`0..arity`).
-        let arity = usize::from(fact.arity).min(MAX_ARITY);
         let mut nexts = [SENTINEL; MAX_ARITY];
-        let mut c = 0usize;
-        while c < arity {
-            let c_u8 = u8::try_from(c).unwrap_or(0);
-            let key = (fact.rel, c_u8, fact.args[c]);
+        for ((c, &arg), next) in (0..fact.arity).zip(fact.args.iter()).zip(nexts.iter_mut()) {
+            let key = (fact.rel, c, arg);
             let (head, count) = self.col_head.get(&key).copied().unwrap_or((SENTINEL, 0));
-            nexts[c] = head;
+            *next = head;
             // A chain contains at most one entry per previously inserted fact.
+            let count = count.checked_add(1).ok_or(EgglogError::AllocFailed)?;
             self.col_head
-                .try_insert(key, (id, count + 1))
+                .try_insert(key, (id, count))
                 .map_err(|_| EgglogError::AllocFailed)?;
-            c += 1;
         }
-        self.col_next_0.try_push(nexts[0]).map_err(|_| EgglogError::AllocFailed)?;
-        self.col_next_1.try_push(nexts[1]).map_err(|_| EgglogError::AllocFailed)?;
-        self.col_next_2.try_push(nexts[2]).map_err(|_| EgglogError::AllocFailed)?;
-        self.col_next_3.try_push(nexts[3]).map_err(|_| EgglogError::AllocFailed)?;
+        let [next_0, next_1, next_2, next_3] = nexts;
+        self.col_next_0.try_push(next_0).map_err(|_| EgglogError::AllocFailed)?;
+        self.col_next_1.try_push(next_1).map_err(|_| EgglogError::AllocFailed)?;
+        self.col_next_2.try_push(next_2).map_err(|_| EgglogError::AllocFailed)?;
+        self.col_next_3.try_push(next_3).map_err(|_| EgglogError::AllocFailed)?;
 
         Ok(true)
     }
 
-    #[inline]
-    fn col_next_slice(&self, col: usize) -> &[u32] {
-        match col {
-            0 => self.col_next_0.as_slice(),
-            1 => self.col_next_1.as_slice(),
-            2 => self.col_next_2.as_slice(),
-            _ => self.col_next_3.as_slice(),
-        }
-    }
-
     /// Runs bounded seminaive fixpoint saturation fused with e-graph congruence closure.
     ///
-    /// Each iteration joins ONLY the new `delta` facts against indexed columns (`O(|delta|)`),
-    /// fires any matched equality-action rules into [`EGraph`], and rebuilds congruence closure.
+    /// Each iteration indexes new facts in `O(|delta|)`, joins them against existing facts,
+    /// fires matched equality actions into [`EGraph`], and rebuilds congruence closure.
+    /// Join work depends on the lengths of the matching index chains.
     pub fn saturate(
         &mut self,
         budget: FuelBudget,
@@ -1033,7 +1012,7 @@ impl EgglogEngine {
 
         // A ground clause has no delta atom. Seed it even on an empty database.
         for i in 0..self.rules.len() {
-            let rule = self.rules.as_slice()[i];
+            let rule = *self.rules.as_slice().get(i).ok_or(EgglogError::NotProvable)?;
             if rule.body_len == 0 {
                 let fact = instantiate_atom(&rule.head, &[None; MAX_RULE_VARS])
                     .ok_or(EgglogError::NotProvable)?;
@@ -1062,7 +1041,7 @@ impl EgglogEngine {
                     join_steps,
                 });
             }
-            iterations += 1;
+            iterations = iterations.checked_add(1).ok_or(EgglogError::NotProvable)?;
 
             // Snapshot current delta and index it by RelationId in O(|delta|).
             let delta_end = self.facts.len();
@@ -1097,10 +1076,7 @@ impl EgglogEngine {
 
             // 1. Evaluate Horn clauses semi-naively over `delta_rel_head`.
             for &clause in self.rules.as_slice() {
-                let body_n = usize::from(clause.body_len).min(MAX_BODY_ATOMS);
-                let mut d_pos = 0usize;
-                while d_pos < body_n {
-                    let delta_atom = clause.body[d_pos];
+                for (d_pos, delta_atom) in clause.body.iter().take(usize::from(clause.body_len)).enumerate() {
                     let mut d_cursor =
                         delta_rel_head.get(&delta_atom.rel).copied().unwrap_or(SENTINEL);
                     while d_cursor != SENTINEL {
@@ -1112,11 +1088,11 @@ impl EgglogEngine {
 
                         let mut env = [None::<u32>; MAX_RULE_VARS];
                         let fact = delta.get(d_idx).ok_or(EgglogError::NotProvable)?;
-                        if !unify_atom(&delta_atom, fact, &mut env) {
+                        if !unify_atom(delta_atom, fact, &mut env) {
                             continue;
                         }
                         let mut premises = [0u32; MAX_BODY_ATOMS];
-                        premises[d_pos] = delta_fid;
+                        *premises.get_mut(d_pos).ok_or(EgglogError::NotProvable)? = delta_fid;
                         let cfg = JoinCfg { delta_pos: d_pos, delta_min_id, budget };
 
                         self.eval_body_rest(
@@ -1129,16 +1105,12 @@ impl EgglogEngine {
                             &mut pending_facts,
                         )?;
                     }
-                    d_pos += 1;
                 }
             }
 
             // 2. Evaluate equality-action rules semi-naively over `delta_rel_head`.
             for &eq_rule in self.eq_rules.as_slice() {
-                let body_n = usize::from(eq_rule.body_len).min(MAX_BODY_ATOMS);
-                let mut d_pos = 0usize;
-                while d_pos < body_n {
-                    let delta_atom = eq_rule.body[d_pos];
+                for (d_pos, delta_atom) in eq_rule.body.iter().take(usize::from(eq_rule.body_len)).enumerate() {
                     let mut d_cursor =
                         delta_rel_head.get(&delta_atom.rel).copied().unwrap_or(SENTINEL);
                     while d_cursor != SENTINEL {
@@ -1148,7 +1120,7 @@ impl EgglogEngine {
 
                         let mut env = [None::<u32>; MAX_RULE_VARS];
                         let fact = delta.get(d_idx).ok_or(EgglogError::NotProvable)?;
-                        if !unify_atom(&delta_atom, fact, &mut env) {
+                        if !unify_atom(delta_atom, fact, &mut env) {
                             continue;
                         }
                         let cfg = JoinCfg { delta_pos: d_pos, delta_min_id, budget };
@@ -1161,7 +1133,6 @@ impl EgglogEngine {
                             &mut pending_eqs,
                         )?;
                     }
-                    d_pos += 1;
                 }
             }
 
@@ -1218,7 +1189,7 @@ impl EgglogEngine {
                 join_steps: *steps,
             });
         }
-        *steps += 1;
+        *steps = (*steps).checked_add(1).ok_or(EgglogError::NotProvable)?;
         Ok(())
     }
 
@@ -1238,10 +1209,7 @@ impl EgglogEngine {
         let body_n = usize::from(clause.body_len).min(MAX_BODY_ATOMS);
         if atom_idx == body_n {
             // Check inequality guards `neq`.
-            let neq_n = usize::from(clause.neq_len).min(MAX_NEQ_CONSTRAINTS);
-            let mut g = 0usize;
-            while g < neq_n {
-                let (va, vb) = clause.neq[g];
+            for &(va, vb) in clause.neq.iter().take(usize::from(clause.neq_len)) {
                 let a_val = env.get(usize::from(va)).and_then(|v| *v)
                     .ok_or(EgglogError::NotProvable)?;
                 let b_val = env.get(usize::from(vb)).and_then(|v| *v)
@@ -1249,7 +1217,6 @@ impl EgglogEngine {
                 if a_val == b_val {
                     return Ok(());
                 }
-                g += 1;
             }
             let head_fact = instantiate_atom(&clause.head, env).ok_or(EgglogError::NotProvable)?;
             if !self.fact_map.contains_key(&head_fact) {
@@ -1268,11 +1235,12 @@ impl EgglogEngine {
             return Ok(());
         }
 
+        let next_idx = atom_idx.checked_add(1).ok_or(EgglogError::NotProvable)?;
         if atom_idx == cfg.delta_pos {
             return self.eval_body_rest(
                 clause,
                 cfg,
-                atom_idx + 1,
+                next_idx,
                 env,
                 premises,
                 join_steps,
@@ -1280,17 +1248,13 @@ impl EgglogEngine {
             );
         }
 
-        let atom = clause.body[atom_idx];
-        let (mut cursor, next_col) = self.select_index(&atom, env);
+        let atom = clause.body.get(atom_idx).ok_or(EgglogError::NotProvable)?;
+        let (mut cursor, links) = self.select_index(atom, env);
 
         while cursor != SENTINEL {
             self.charge_join(join_steps, cfg.budget)?;
             let fid = cursor;
             let idx = usize::try_from(fid).map_err(|_| EgglogError::NotProvable)?;
-            let links = match next_col {
-                Some(col) => self.col_next_slice(col),
-                None => self.rel_next.as_slice(),
-            };
             cursor = *links.get(idx).ok_or(EgglogError::NotProvable)?;
             // Standard seminaive deduplication: atoms before `delta_pos` match only pre-delta
             // facts so no tuple combination is visited twice across delta positions.
@@ -1299,12 +1263,12 @@ impl EgglogEngine {
             }
             let fact = self.facts.as_slice().get(idx).ok_or(EgglogError::NotProvable)?;
             let mut next_env = *env;
-            if unify_atom(&atom, fact, &mut next_env) {
-                premises[atom_idx] = fid;
+            if unify_atom(atom, fact, &mut next_env) {
+                *premises.get_mut(atom_idx).ok_or(EgglogError::NotProvable)? = fid;
                 self.eval_body_rest(
                     clause,
                     cfg,
-                    atom_idx + 1,
+                    next_idx,
                     &next_env,
                     premises,
                     join_steps,
@@ -1341,38 +1305,35 @@ impl EgglogEngine {
             }
             return Ok(());
         }
+        let next_idx = atom_idx.checked_add(1).ok_or(EgglogError::NotProvable)?;
         if atom_idx == cfg.delta_pos {
             return self.eval_eq_body_rest(
                 rule,
                 cfg,
-                atom_idx + 1,
+                next_idx,
                 env,
                 join_steps,
                 out,
             );
         }
 
-        let atom = rule.body[atom_idx];
-        let (mut cursor, next_col) = self.select_index(&atom, env);
+        let atom = rule.body.get(atom_idx).ok_or(EgglogError::NotProvable)?;
+        let (mut cursor, links) = self.select_index(atom, env);
         while cursor != SENTINEL {
             self.charge_join(join_steps, cfg.budget)?;
             let fid = cursor;
             let idx = usize::try_from(fid).map_err(|_| EgglogError::NotProvable)?;
-            let links = match next_col {
-                Some(col) => self.col_next_slice(col),
-                None => self.rel_next.as_slice(),
-            };
             cursor = *links.get(idx).ok_or(EgglogError::NotProvable)?;
             if atom_idx < cfg.delta_pos && fid >= cfg.delta_min_id {
                 continue;
             }
             let fact = self.facts.as_slice().get(idx).ok_or(EgglogError::NotProvable)?;
             let mut next_env = *env;
-            if unify_atom(&atom, fact, &mut next_env) {
+            if unify_atom(atom, fact, &mut next_env) {
                 self.eval_eq_body_rest(
                     rule,
                     cfg,
-                    atom_idx + 1,
+                    next_idx,
                     &next_env,
                     join_steps,
                     out,
@@ -1388,35 +1349,37 @@ impl EgglogEngine {
         &self,
         atom: &Atom,
         env: &[Option<u32>; MAX_RULE_VARS],
-    ) -> (u32, Option<usize>) {
-        let arity = usize::from(atom.arity).min(MAX_ARITY);
+    ) -> (u32, &[u32]) {
+        let columns = [
+            self.col_next_0.as_slice(),
+            self.col_next_1.as_slice(),
+            self.col_next_2.as_slice(),
+            self.col_next_3.as_slice(),
+        ];
         let mut best = None;
         let mut shortest = u32::MAX;
-        let mut c = 0usize;
-        while c < arity {
-            let bound = match atom.args[c] {
+        for ((c, &arg), &links) in (0..atom.arity).zip(atom.args.iter()).zip(columns.iter()) {
+            let bound = match arg {
                 ArgPattern::Const(v) => Some(v),
                 ArgPattern::Var(var) => env.get(usize::from(var)).and_then(|v| *v),
             };
             if let Some(val) = bound {
-                let c_u8 = u8::try_from(c).unwrap_or(0);
                 let (head, count) = self
                     .col_head
-                    .get(&(atom.rel, c_u8, val))
+                    .get(&(atom.rel, c, val))
                     .copied()
                     .unwrap_or((SENTINEL, 0));
                 if count < shortest {
-                    best = Some((head, Some(c)));
+                    best = Some((head, links));
                     shortest = count;
                 }
             }
-            c += 1;
         }
         if let Some(chain) = best {
             return chain;
         }
         let head = self.rel_head.get(&atom.rel).copied().unwrap_or(SENTINEL);
-        (head, None)
+        (head, self.rel_next.as_slice())
     }
 
     /// Extracts a self-contained, topologically ordered [`ProofTree`] for `target` using an
@@ -1447,11 +1410,7 @@ impl EgglogEngine {
                     .try_push((fid, true))
                     .map_err(|_| EgglogError::AllocFailed)?;
                 if let FactDeriv::Derived { premise_len, premises, .. } = deriv {
-                    let n = usize::from(premise_len).min(MAX_BODY_ATOMS);
-                    let mut i = n;
-                    while i > 0 {
-                        i -= 1;
-                        let p = premises[i];
+                    for &p in premises.iter().take(usize::from(premise_len)).rev() {
                         if !emitted.contains_key(&p) {
                             stack
                                 .try_push((p, false))
@@ -1465,14 +1424,10 @@ impl EgglogEngine {
                     FactDeriv::Base => StepDerivation::Base,
                     FactDeriv::Derived { rule, premise_len, premises } => {
                         let mut mapped = [0u32; MAX_BODY_ATOMS];
-                        let n = usize::from(premise_len).min(MAX_BODY_ATOMS);
-                        let mut i = 0usize;
-                        while i < n {
-                            let Some(&step_idx) = emitted.get(&premises[i]) else {
-                                return Err(EgglogError::NotProvable);
-                            };
-                            mapped[i] = step_idx;
-                            i += 1;
+                        for (slot, premise) in mapped.iter_mut().zip(premises.iter())
+                            .take(usize::from(premise_len))
+                        {
+                            *slot = *emitted.get(premise).ok_or(EgglogError::NotProvable)?;
                         }
                         StepDerivation::Derived { rule, premise_len, premises: mapped }
                     }

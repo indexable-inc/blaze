@@ -27,6 +27,9 @@
 //!   and unsafe code that depends on offsets or independent field storage.
 //! * Model unknown incoming contexts explicitly with [`ENTRY_CALLER_ID`] and [`ArgFact::Unknown`].
 //!   Retain generic bodies for calls outside the proven specialization bindings.
+//! * [`ValidRange`] uses `i64` endpoints. Convert both endpoints of wider domains with
+//!   `i64::try_from`. If either fails, use [`ArgFact::Unknown`] or leave [`FieldDecl::valid_range`]
+//!   unset. Truncating or clamping could exclude possible values and invalidate the plan.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -47,6 +50,14 @@ pub mod specialize;
 
 #[cfg(test)]
 mod tests;
+
+/// Public plan counts can be modified after synthesis. An oversized count yields an
+/// empty view so that inactive slots never become visible by clamping to capacity.
+#[blaze::pure]
+#[inline]
+pub(crate) fn active_prefix<T>(entries: &[T], count: usize) -> &[T] {
+    entries.get(..count).unwrap_or_default()
+}
 
 pub use abi_synth::{
     AbiBoundary, AbiError, AbiSynthesisResult, CallEdge, CustomAbiPlan, FuncAbiSpec, MAX_ABI_REGS,

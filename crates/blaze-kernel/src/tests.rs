@@ -249,6 +249,10 @@ fn egglog_seminaive_fixpoint_provenance_fuel_and_tampering_rejection() {
 
         let edge = RelationId(1);
         let reach = RelationId(2);
+        let oversized = Fact { arity: u8::MAX, ..Fact::new2(edge, 0, 1) };
+        assert_eq!(engine.add_base_fact(oversized), Err(EgglogError::InvalidArity(u8::MAX)));
+        assert!(engine.facts().is_empty());
+
         let v0 = ArgPattern::Var(0);
         let v1 = ArgPattern::Var(1);
         let v2 = ArgPattern::Var(2);
@@ -464,6 +468,33 @@ fn egglog_congruence_closure_and_forged_equality_rejection() {
 // ---------------------------------------------------------------------------
 // 3. QTT `{Zero, One, Many}` Enforcement & Ghost Erasure Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn qtt_branch_stack_limits() {
+    for op in [QttCheckOp::BranchAlt, QttCheckOp::BranchEnd] {
+        let mut cert = QttTermCert::new();
+        cert.ops.push(op).expect("orphan branch operation");
+        assert_eq!(ProofKernel::verify_qtt(&cert), Err(KernelError::InvalidQttCert));
+    }
+
+    // Balance both certificates so only the nesting limit distinguishes them.
+    for depth in [crate::MAX_QTT_CERT_DEPTH, crate::MAX_QTT_CERT_DEPTH + 1] {
+        let mut cert = QttTermCert::new();
+        for _ in 0..depth {
+            cert.ops.push(QttCheckOp::BranchBegin).expect("begin");
+        }
+        for _ in 0..depth {
+            cert.ops.push(QttCheckOp::BranchAlt).expect("alternate");
+            cert.ops.push(QttCheckOp::BranchEnd).expect("end");
+        }
+        let result = ProofKernel::verify_qtt(&cert);
+        if depth == crate::MAX_QTT_CERT_DEPTH {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(result, Err(KernelError::InvalidQttCert));
+        }
+    }
+}
 
 #[test]
 fn qtt_zero_one_many_enforcement_and_branch_agreement() {

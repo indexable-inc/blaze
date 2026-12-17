@@ -7,7 +7,7 @@
 //! - Zero stored allocators: every mutating method takes `&BrandedAlloc<'id, A>` and teardown runs
 //!   through [`DropWith`] / [`KernelGraph::free`].
 //! - Branded indices ([`NodeIdx<'id>`]): 4-byte invariant-branded handles that statically prevent
-//!   cross-graph indexing.
+//!   indexing across distinct allocator brands.
 //! - Deterministic content-addressing (Rule 25): a node's [`DefHash`] is computed purely from its
 //!   kind, [`Qty`], opcode tag, aux metadata, payload bytes, and **children's [`DefHash`]es** —
 //!   never from insertion-order indices or machine state.
@@ -128,7 +128,7 @@ impl NodeKind {
             2 => Some(Self::Spec),
             3 => Some(Self::Rule),
             4 => Some(Self::Lowering),
-            _ => None,
+            5..=u8::MAX => None,
         }
     }
 }
@@ -146,8 +146,8 @@ pub(crate) const fn qty_tag(qty: Qty) -> u8 {
 
 /// 4-byte invariant-branded node index into a [`KernelGraph<'id>`].
 ///
-/// The invariant [`Brand<'id>`] statically prevents indexing one graph with a handle allocated in
-/// another graph.
+/// The invariant [`Brand<'id>`] identifies an allocator scope. Use a separate scope per graph
+/// for static isolation. Graphs sharing a brand cannot distinguish equal row indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeIdx<'id> {
     raw: u32,
@@ -374,26 +374,14 @@ impl<'id> KernelGraph<'id> {
     /// dense `kinds` column.
     #[must_use]
     pub fn count_by_kind(&self, target: NodeKind) -> usize {
-        let mut count = 0usize;
-        for &k in self.kinds() {
-            if k == target {
-                count += 1;
-            }
-        }
-        count
+        self.kinds().iter().copied().filter(|&kind| kind == target).count()
     }
 
     /// Counts how many interned nodes have `Qty::Zero` (erased at runtime), scanning only the
     /// 1-byte dense `qtys` column.
     #[must_use]
     pub fn count_erased_nodes(&self) -> usize {
-        let mut count = 0usize;
-        for &q in self.qtys() {
-            if q.is_erased() {
-                count += 1;
-            }
-        }
-        count
+        self.qtys().iter().copied().filter(|&qty| qty.is_erased()).count()
     }
 
     /// Computes the canonical BLAKE3 [`DefHash`] for `input` without mutating the graph.
