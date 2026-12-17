@@ -87,7 +87,8 @@ impl<A: Allocator> VersionReq<A> {
             }
             comparators.push(comparator(&mut cursor, alloc.clone())?);
             cursor.spaces();
-            match cursor.text[cursor.at..].chars().next() {
+            let rest = cursor.text.get(cursor.at..).ok_or_else(|| cursor.err(Part::Requirement, What::End))?;
+            match rest.chars().next() {
                 None => return Ok(VersionReq { comparators }),
                 Some(',') => {
                     cursor.at += 1;

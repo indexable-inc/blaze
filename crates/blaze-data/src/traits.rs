@@ -29,7 +29,7 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{String, Vec};
+use blaze_own::{String, Vec, blaze_int::Cast};
 
 use crate::{Cursor, Int, Kind, Map, Shape, ShapeError, Value};
 
@@ -110,10 +110,7 @@ signed!(i8, i16, i32, i64);
 
 impl<A: Allocator + Clone> ToValue<A> for usize {
     fn to_value(&self, _alloc: A) -> Value<A> {
-        match u64::try_from(*self) {
-            Ok(n) => Value::Int(Int::from_u64(n)),
-            Err(_) => unreachable!("blaze's targets have 64-bit or smaller `usize`"),
-        }
+        Value::Int(Int::from_u64(Cast::<usize, u64>::widen(*self)))
     }
 }
 
@@ -128,10 +125,7 @@ impl<A: Allocator + Clone> FromValue<A> for usize {
 
 impl<A: Allocator + Clone> ToValue<A> for isize {
     fn to_value(&self, _alloc: A) -> Value<A> {
-        match i64::try_from(*self) {
-            Ok(n) => Value::Int(Int::from_i64(n)),
-            Err(_) => unreachable!("blaze's targets have 64-bit or smaller `isize`"),
-        }
+        Value::Int(Int::from_i64(Cast::<isize, i64>::widen(*self)))
     }
 }
 

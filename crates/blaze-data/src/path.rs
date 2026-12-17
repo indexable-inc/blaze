@@ -57,9 +57,7 @@ impl<'p> At<'p> {
 
     pub(crate) fn render_in<A: Allocator>(&self, alloc: A) -> String<A> {
         let mut out = String::new_in(alloc);
-        if self.write_into(&mut out).is_err() {
-            unreachable!("writing into a `String` does not fail");
-        }
+        let _ = self.write_into(&mut out);
         out
     }
 }
@@ -229,7 +227,9 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     pub fn invalid(&self, ty: &'static str, why: &dyn fmt::Display) -> ShapeError<A> {
         let mut error = self.error(Shape::Invalid { ty });
         if fmt::write(&mut error.note, format_args!("{why}")).is_err() {
-            unreachable!("writing into a `String` does not fail");
+            // A caller-supplied Display can fail after writing only part of the reason.
+            error.note.truncate(0);
+            error.note.push_str("could not format error");
         }
         error
     }
@@ -410,9 +410,7 @@ impl<'c, 'v, 'p, A: Allocator + Clone> Fields<'c, 'v, 'p, A> {
         self.cursor.field(key).map_err(|mut error| {
             let near = self.map.iter().map(|(k, _)| k).find(|k| closest(k, core::iter::once(key)).is_some());
             if let Some(near) = near {
-                if write!(error.note, "found unknown field {near:?}").is_err() {
-                    unreachable!("writing into a `String` does not fail");
-                }
+                let _ = write!(error.note, "found unknown field {near:?}");
             }
             error
         })
@@ -451,9 +449,7 @@ fn note_unknown<'k, A: Allocator>(
     names: &[&str],
     known: impl Iterator<Item = &'k str> + Clone,
 ) {
-    if write_unknown(out, what, names, known).is_err() {
-        unreachable!("writing into a `String` does not fail");
-    }
+    let _ = write_unknown(out, what, names, known);
 }
 
 fn write_unknown<'k, A: Allocator>(

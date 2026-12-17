@@ -839,36 +839,28 @@ pub(crate) fn format_type_desc_iterative<A: Allocator + Copy>(
                     out.try_push_str(e.name.as_str())?;
                     out.try_push_str("(")?;
                     stack.try_push(TypeFmtTask::Lit(")")).map_err(|r| StateError::Alloc(r.why))?;
-                    let mut idx = e.variants.len();
-                    while idx > 0 {
-                        idx -= 1;
-                        if let Some(v) = e.variants.get(idx) {
+                    for (idx, v) in e.variants.as_slice().iter().enumerate().rev() {
+                        stack
+                            .try_push(TypeFmtTask::Str(v.name.as_str()))
+                            .map_err(|r| StateError::Alloc(r.why))?;
+                        if idx > 0 {
                             stack
-                                .try_push(TypeFmtTask::Str(v.name.as_str()))
+                                .try_push(TypeFmtTask::Lit("|"))
                                 .map_err(|r| StateError::Alloc(r.why))?;
-                            if idx > 0 {
-                                stack
-                                    .try_push(TypeFmtTask::Lit("|"))
-                                    .map_err(|r| StateError::Alloc(r.why))?;
-                            }
                         }
                     }
                 }
                 TypeDesc::EcsWorld { components } => {
                     out.try_push_str("ecs_world[")?;
                     stack.try_push(TypeFmtTask::Lit("]")).map_err(|r| StateError::Alloc(r.why))?;
-                    let mut idx = components.len();
-                    while idx > 0 {
-                        idx -= 1;
-                        if let Some(c) = components.get(idx) {
+                    for (idx, c) in components.as_slice().iter().enumerate().rev() {
+                        stack
+                            .try_push(TypeFmtTask::Str(c.name.as_str()))
+                            .map_err(|r| StateError::Alloc(r.why))?;
+                        if idx > 0 {
                             stack
-                                .try_push(TypeFmtTask::Str(c.name.as_str()))
+                                .try_push(TypeFmtTask::Lit(","))
                                 .map_err(|r| StateError::Alloc(r.why))?;
-                            if idx > 0 {
-                                stack
-                                    .try_push(TypeFmtTask::Lit(","))
-                                    .map_err(|r| StateError::Alloc(r.why))?;
-                            }
                         }
                     }
                 }

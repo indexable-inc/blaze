@@ -21,7 +21,10 @@
 
 #![blaze::sans_io]
 
-use crate::tables::{DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA, reverse};
+use crate::{
+    error::{Tree, Why},
+    tables::{DIST_BASE, DIST_EXTRA, LEN_BASE, LEN_EXTRA, reverse},
+};
 
 pub(crate) const LITERAL: u32 = 1 << 4;
 pub(crate) const SUB: u32 = 1 << 5;
@@ -54,20 +57,20 @@ const fn dist_entry(symbol: usize) -> u32 {
 }
 
 /// The literal/length table of `lens` (a code the careful decoder already accepted).
-pub(crate) fn build_lit(lens: &[u8], table: &mut [u32; LIT_ENOUGH]) {
-    build(lens, LIT_BITS, table, lit_entry);
+pub(crate) fn build_lit(lens: &[u8], table: &mut [u32; LIT_ENOUGH]) -> Result<(), Why> {
+    build(lens, LIT_BITS, table, lit_entry, Tree::Literals)
 }
 
 /// The distance table of `lens` (a code the careful decoder already accepted).
-pub(crate) fn build_dist(lens: &[u8], table: &mut [u32; DIST_ENOUGH]) {
-    build(lens, DIST_BITS, table, dist_entry);
+pub(crate) fn build_dist(lens: &[u8], table: &mut [u32; DIST_ENOUGH]) -> Result<(), Why> {
+    build(lens, DIST_BITS, table, dist_entry, Tree::Distances)
 }
 
-fn build(lens: &[u8], main: u32, table: &mut [u32], entry: fn(usize) -> u32) {
+fn build(lens: &[u8], main: u32, table: &mut [u32], entry: fn(usize) -> u32, tree: Tree) -> Result<(), Why> {
     let size = 1usize << main;
     let mut counts = [0u32; 16];
     for &len in lens {
-        counts[usize::from(len)] += 1;
+        *counts.get_mut(usize::from(len)).ok_or(Why::BadCode(tree))? += 1;
     }
     counts[0] = 0;
     let mut next = [0u32; 16];
@@ -94,9 +97,10 @@ fn build(lens: &[u8], main: u32, table: &mut [u32], entry: fn(usize) -> u32) {
     for (prefix, &depth) in deepest[..size].iter().enumerate() {
         if depth != 0 {
             let bits = u32::from(depth) - main;
+            let end = free + (1 << bits);
+            table.get_mut(free..end).ok_or(Why::BadCode(tree))?.fill(0);
             table[prefix] = SUB | ((free as u32) << 16) | (bits << 8);
-            table[free..free + (1 << bits)].fill(0);
-            free += 1 << bits;
+            free = end;
         }
     }
     for (symbol, &len) in lens.iter().enumerate() {
@@ -127,4 +131,5 @@ fn build(lens: &[u8], main: u32, table: &mut [u32], entry: fn(usize) -> u32) {
             }
         }
     }
+    Ok(())
 }

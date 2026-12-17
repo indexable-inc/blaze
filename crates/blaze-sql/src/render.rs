@@ -201,7 +201,7 @@ pub fn render<A: Allocator + Copy, B: Allocator + Copy>(
     list_lens: &[u32],
     alloc: B,
 ) -> Result<Rendered<B>, RenderError> {
-    let params = &checked.description.params[..];
+    let params = checked.description.params.as_slice();
     let mut list_of = Vec::with_capacity_in(params.len(), alloc);
     let mut lists: usize = 0;
     for param in params {
@@ -381,7 +381,7 @@ impl<'s, B: Allocator + Copy> Writer<'_, 's, B> {
         self.params
             .iter()
             .enumerate()
-            .zip(0u32..)
+            .zip(0..=u32::MAX)
             .find(|((_, param), _)| param.name == name.text)
             .map(|((index, _), slot)| ParamAt { index, slot })
             .ok_or(RenderError::NotInDescription {

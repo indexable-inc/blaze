@@ -106,7 +106,7 @@ impl RawEnumLayout {
             if !(min_tag..=max_tag).contains(&v.discriminant) {
                 return Err(crate::StateError::invalid_phase("invalid raw enum tag value").into());
             }
-            for previous in &specs[..i] {
+            for previous in specs.iter().take(i) {
                 if previous.name == v.name {
                     return Err(HotReloadRefused::DuplicateFieldName {
                         type_name: TextHead::of(name),

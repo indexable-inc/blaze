@@ -66,6 +66,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
+use blaze_data::{Step, write_step};
 use blaze_own::String;
 
 mod read;
@@ -306,13 +307,25 @@ impl<A: Allocator> core::error::Error for ReadError<A> {}
 /// The 1-based `(line, col)` of byte `at` in `text`: lines end at `\n`, and columns count UTF-8
 /// scalar values (bytes that are not UTF-8 continuation bytes `0b10xxxxxx`).
 pub fn line_col(text: &[u8], at: usize) -> (usize, usize) {
-    let clamped = at.min(text.len());
-    let before = &text[..clamped];
-    let line_start = before.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let line = 1 + before.iter().filter(|&&b| b == b'\n').count();
-    let tail = &before[line_start..];
-    let col = 1 + tail.iter().filter(|&&b| b & 0xC0 != 0x80).count();
+    let (mut line, mut col) = (1, 1);
+    for &byte in text.iter().take(at) {
+        if byte == b'\n' {
+            line += 1;
+            col = 1;
+        } else if byte & 0xC0 != 0x80 {
+            col += 1;
+        }
+    }
     (line, col)
+}
+
+// Both keys (including quoted empty keys) and indices append nonempty text.
+fn append_path_step<A: Allocator>(out: &mut String<A>, step: Step<'_>) {
+    let before = !out.is_empty();
+    if write_step(out, step, before).is_err() {
+        // Preserve the original diagnostic even if path formatting ever becomes fallible.
+        out.push_str("<path formatting failed>");
+    }
 }
 
 /// Whether `word` is a reserved literal or sentinel (`null`, `true`, `false`, `inf`, `nan`, `_`).

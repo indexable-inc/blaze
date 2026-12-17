@@ -92,6 +92,17 @@ mod heap {
     pub(crate) fn boxed<T>(value: T) -> Box<T, Global> {
         Box::new_in(value, Global)
     }
+
+    /// Owned UTF-8 text copied from `text`.
+    #[expect(
+        blaze::hot_alloc,
+        reason = "the driver's one text constructor: its callers hand it no allocator, and what it holds lives until the caller drops it"
+    )]
+    pub(crate) fn copy_text(text: &str) -> String {
+        let mut copy = String::with_capacity(text.len());
+        copy.push_str(text);
+        copy
+    }
 }
 
 /// Owned UTF-8 text: a statement's, a name's or a message's, as the driver keeps it.
@@ -103,9 +114,7 @@ pub struct Text {
 impl Text {
     /// A copy of `text`.
     pub fn of(text: &str) -> Text {
-        let mut copy = String::from_utf8(heap::list(text.len())).expect("empty input is UTF-8");
-        copy.push_str(text);
-        Text { text: copy }
+        Text { text: heap::copy_text(text) }
     }
 
     /// No text.
@@ -600,15 +609,6 @@ const SQLITE_INT_ALIAS: &str = "int";
 const NULL: &str = "null";
 /// Placeholders are numbered in decimal: `?12` is placeholder twelve.
 const DECIMAL_RADIX: usize = 10;
-
-/// `SQLITE_UTF8` as the `u8` `sqlite3_bind_text64` takes: the encoding of every text the
-/// driver binds, a Rust `str`.
-const TEXT_ENCODING: u8 = {
-    let [encoding, 0, 0, 0] = ffi::SQLITE_UTF8.to_le_bytes() else {
-        panic!("SQLITE_UTF8 does not fit the `u8` sqlite3_bind_text64 takes")
-    };
-    encoding
-};
 
 impl Connection {
     /// A new, empty database in memory.
@@ -1193,11 +1193,13 @@ struct DbColumn {
 }
 
 fn compare_columns(table: &Table<'_>, found: &[DbColumn]) -> Result<(), SchemaDifference> {
-    let mut key_place = 0u32;
+    let mut key_places = 1..=u32::MAX;
     for (at, column) in table.columns.iter().enumerate() {
         let schema_key = if column.primary_key {
-            key_place += 1;
-            key_place
+            // SQLite counts columns in a C int, so it cannot contain a key this wide.
+            key_places.next().ok_or_else(|| SchemaDifference::MissingColumn {
+                column: Text::of(column.name),
+            })?
         } else {
             0
         };
@@ -1341,7 +1343,12 @@ impl<'c> Raw<'c> {
                     input_ptr(text.as_bytes()).cast::<c_char>(),
                     text.len().widen_to::<u64>(),
                     ffi::SQLITE_TRANSIENT(),
-                    TEXT_ENCODING,
+                    u8::try_from(ffi::SQLITE_UTF8).map_err(|source| Error::Range {
+                        statement: self.text.copy(),
+                        what: "the SQLITE_UTF8 encoding",
+                        value: i128::from(ffi::SQLITE_UTF8),
+                        source,
+                    })?,
                 ),
                 ValueRef::Blob(bytes) => ffi::sqlite3_bind_blob64(
                     stmt,
@@ -1775,7 +1782,15 @@ fn nul_terminated(bytes: &[u8], what: &'static str, shown: &str) -> Result<CStri
     if let Some(at) = bytes.iter().position(|byte| *byte == 0) {
         return Err(Error::Nul { what, text: Text::of(shown), at });
     }
-    let mut text = heap::list(bytes.len() + 1);
+    // The input slice fits isize, but adding the terminator can exceed Vec's limit.
+    let capacity = bytes.len().saturating_add(1);
+    isize::try_from(capacity).map_err(|source| Error::Range {
+        statement: Text::of(what),
+        what: "the NUL-terminated byte length",
+        value: capacity.widen_to::<i128>(),
+        source,
+    })?;
+    let mut text = heap::list(capacity);
     text.extend_from_slice(bytes);
     CString::new(text).map_err(|error| Error::Nul {
         what,

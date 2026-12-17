@@ -10,7 +10,7 @@
 use core::{alloc::Allocator, fmt, ops::Range};
 
 use blaze_own::cap::{CompactString, CompactVec};
-use blaze_own::{BrandedAlloc, DropWith, Erased, LinearGuard};
+use blaze_own::{BrandedAlloc, DropWith, Erased, Int, LinearGuard};
 use blaze_text::{Dbg, DebugForm, Put, Show, Shown, Writes as _};
 
 /// No node: the end of a chain.
@@ -90,18 +90,12 @@ impl Span {
 }
 
 pub(crate) fn widen(n: u32) -> usize {
-    match usize::try_from(n) {
-        Ok(n) => n,
-        Err(_) => unreachable!("blaze's targets have a `usize` of 32 bits or more"),
-    }
+    n.widen_to::<usize>()
 }
 
 /// A source offset as stored; the reader has checked the text fits.
 pub(crate) fn narrow(n: usize) -> u32 {
-    match u32::try_from(n) {
-        Ok(n) => n,
-        Err(_) => unreachable!("the reader refuses a text past `u32::MAX` bytes"),
-    }
+    n.truncate_to::<u32>()
 }
 
 blaze_own::soa! {
@@ -319,11 +313,12 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
     }
 
     pub fn as_str(&self) -> Option<&'d str> {
-        (self.kind() == Kind::String).then(|| {
-            let p = self.payload();
-            let text = Text { at: high(p), len: low(p), arena: true };
-            self.doc.text_of(text)
-        })
+        (self.kind() == Kind::String).then(|| self.string_payload())
+    }
+
+    pub(crate) fn string_payload(&self) -> &'d str {
+        let p = self.payload();
+        self.doc.text_of(Text { at: high(p), len: low(p), arena: true })
     }
 
     pub fn as_integer(&self) -> Option<i64> {
@@ -342,7 +337,7 @@ impl<'d, 't, 'id> Item<'d, 't, 'id> {
         match self.kind() {
             Kind::Datetime => match usize::try_from(self.payload()) {
                 Ok(index) => self.doc.datetimes.get(index),
-                Err(_) => unreachable!("a datetime's index fits"),
+                Err(_) => None,
             },
             Kind::Table | Kind::Array | Kind::Integer | Kind::Float | Kind::String | Kind::Bool => None,
         }
@@ -426,15 +421,9 @@ pub(crate) fn pack(at: u32, len: u32) -> u64 {
 }
 
 pub(crate) fn high(p: u64) -> u32 {
-    match u32::try_from(p >> 32) {
-        Ok(n) => n,
-        Err(_) => unreachable!("the high half of a word fits"),
-    }
+    (p >> 32).truncate_to::<u32>()
 }
 
 pub(crate) fn low(p: u64) -> u32 {
-    match u32::try_from(p & u64::from(u32::MAX)) {
-        Ok(n) => n,
-        Err(_) => unreachable!("the low half of a word fits"),
-    }
+    p.truncate_to::<u32>()
 }

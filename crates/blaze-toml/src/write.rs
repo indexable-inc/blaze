@@ -93,7 +93,7 @@ fn fail<A: Allocator, B: Allocator + Clone>(
         .try_fold(false, |before, step| write_step(&mut path, *step, before))
         .and_then(|before| walk.path_after(&mut path, before));
     if written.is_err() {
-        unreachable!("writing into a `String` does not fail");
+        path.push_str("<path formatting failed>");
     }
     WriteError { path, what }
 }
@@ -311,12 +311,21 @@ fn inline<A: Allocator, B: Allocator + Clone>(
     let mut walk = Walk::new_in(value, Order::Insertion, out.allocator().clone());
     while let Some(visit) = walk.next() {
         match visit {
-            Visit::Leaf(leaf) => {
-                if let Err(what) = scalar(leaf, out) {
-                    return Err(fail(out, prefix, &walk, what));
+            Visit::Leaf(Value::Null) => return Err(fail(out, prefix, &walk, Unwritable::Null)),
+            Visit::Leaf(Value::Bytes(_)) => return Err(fail(out, prefix, &walk, Unwritable::Bytes)),
+            Visit::Leaf(Value::Bool(true)) => out.push_str("true"),
+            Visit::Leaf(Value::Bool(false)) => out.push_str("false"),
+            Visit::Leaf(Value::Int(n)) => {
+                if let Some(unsigned) = n.as_u64() {
+                    if i64::try_from(unsigned).is_err() {
+                        return Err(fail(out, prefix, &walk, Unwritable::Integer(unsigned)));
+                    }
                 }
+                blaze_own::format_into!(out, "{n}");
             }
-            Visit::StartList(_) => out.push('['),
+            Visit::Leaf(Value::Float(x)) => float(*x, out),
+            Visit::Leaf(Value::Text(text)) => write_string(text.as_str(), out),
+            Visit::StartList(_) | Visit::Leaf(Value::List(_)) => out.push('['),
             Visit::Item(i) => {
                 if i > 0 {
                     out.push_str(", ");
@@ -324,6 +333,7 @@ fn inline<A: Allocator, B: Allocator + Clone>(
             }
             Visit::EndList(_) => out.push(']'),
             Visit::StartMap(map) => out.push_str(if map.is_empty() { "{" } else { "{ " }),
+            Visit::Leaf(Value::Map(map)) => out.push_str(if map.is_empty() { "{" } else { "{ " }),
             Visit::Key(i, key) => {
                 if i > 0 {
                     out.push_str(", ");
@@ -333,27 +343,6 @@ fn inline<A: Allocator, B: Allocator + Clone>(
             }
             Visit::EndMap(len) => out.push_str(if len == 0 { "}" } else { " }" }),
         }
-    }
-    Ok(())
-}
-
-/// A value that is no list or map, or why TOML cannot say it.
-fn scalar<A: Allocator, B: Allocator>(value: &Value<A>, out: &mut String<B>) -> Result<(), Unwritable> {
-    match value {
-        Value::Null => return Err(Unwritable::Null),
-        Value::Bytes(_) => return Err(Unwritable::Bytes),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        Value::Int(n) => match n.as_i64() {
-            Some(n) => blaze_own::format_into!(out, "{n}"),
-            None => {
-                let n = n.as_u64().unwrap_or_else(|| unreachable!("an Int outside i64 is a large u64"));
-                return Err(Unwritable::Integer(n));
-            }
-        },
-        Value::Float(x) => float(*x, out),
-        Value::Text(text) => write_string(text.as_str(), out),
-        Value::List(_) | Value::Map(_) => unreachable!("a walk visits containers as starts"),
     }
     Ok(())
 }
@@ -372,7 +361,7 @@ fn float<B: Allocator>(x: f64, out: &mut String<B>) {
 enum Entry<'v, A: Allocator> {
     Plain,
     Table(&'v Map<A>),
-    Tables(&'v [Value<A>]),
+    Tables(Option<&'v Map<A>>),
 }
 
 #[derive(Clone, Copy)]
@@ -394,7 +383,7 @@ fn entry<'v, A: Allocator>(value: &'v Value<A>, path: Path, options: DocumentOpt
     match value {
         Value::Map(map) => Entry::Table(map),
         Value::List(list) if element != 0 || (!list.is_empty() && list.iter().all(|v| matches!(v, Value::Map(_)))) => {
-            Entry::Tables(list.as_slice())
+            Entry::Tables(list.as_slice().get(element).and_then(Value::as_map))
         }
         Value::List(_) | Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
         | Value::Text(_) | Value::Bytes(_) => Entry::Plain,
@@ -450,15 +439,14 @@ pub fn write_document<A: Allocator, B: Allocator + Clone>(
                 top.next += 1;
                 (child, false)
             }
-            Entry::Tables(list) => match list.get(table.element) {
+            Entry::Tables(child) => match child {
                 None => {
                     top.next += 1;
                     top.element = 0;
                     continue;
                 }
-                Some(element) => {
+                Some(child) => {
                     top.element += 1;
-                    let Value::Map(child) = element else { unreachable!("`entry` saw only maps") };
                     (child, true)
                 }
             },

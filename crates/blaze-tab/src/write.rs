@@ -8,10 +8,10 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_data::{Map, Step, Value, write_step};
-use blaze_own::{Alloc, BTreeSet, String, Vec};
+use blaze_data::{Map, Step, Value};
+use blaze_own::{Alloc, BTreeSet, Int as _, String, Vec};
 
-use crate::{Limits, is_bare_key, is_bare_value};
+use crate::{Limits, append_path_step, is_bare_key, is_bare_value};
 
 /// Whitespace layout for written `blaze-tab` output.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -416,8 +416,8 @@ fn detect_table<'v, 'a, A: Allocator>(
 }
 
 pub(super) fn meets_coverage(total_present: usize, total_cells: usize, min_coverage_pct: u8) -> bool {
-    let present = u128::try_from(total_present).expect("usize fits in u128");
-    let cells = u128::try_from(total_cells).expect("usize fits in u128");
+    let present = total_present.widen_to::<u128>();
+    let cells = total_cells.widen_to::<u128>();
     present * 100 >= cells * u128::from(min_coverage_pct.min(100))
 }
 
@@ -427,12 +427,11 @@ fn format_write_path<'v, 'a, A: Allocator>(
     alloc: Alloc<'a>,
 ) -> String<Alloc<'a>> {
     let mut out = String::new_in(alloc);
-    let mut before = false;
     for frame in stack.iter() {
         match frame {
             WriteFrame::List { next: 0, .. } | WriteFrame::Map { next: 0, .. } => {}
             WriteFrame::List { next, .. } => {
-                before = write_step(&mut out, Step::Index(*next - 1), before).expect("String writes are infallible");
+                append_path_step(&mut out, Step::Index(*next - 1));
             }
             WriteFrame::Map { map, next } => {
                 let entry = match keys {
@@ -440,16 +439,15 @@ fn format_write_path<'v, 'a, A: Allocator>(
                     KeyOrder::Insertion => map.entry_at(*next - 1),
                 };
                 if let Some((key, _)) = entry {
-                    before = write_step(&mut out, Step::Key(key), before).expect("String writes are infallible");
+                    append_path_step(&mut out, Step::Key(key));
                 }
             }
             WriteFrame::Table { cols, row, col, in_row, .. } => {
                 if *in_row {
-                    before = write_step(&mut out, Step::Index(*row), before).expect("String writes are infallible");
+                    append_path_step(&mut out, Step::Index(*row));
                     if *col > 0 {
                         if let Some(&col_name) = cols.get(*col - 1) {
-                            before = write_step(&mut out, Step::Key(col_name), before)
-                                .expect("String writes are infallible");
+                            append_path_step(&mut out, Step::Key(col_name));
                         }
                     }
                 }

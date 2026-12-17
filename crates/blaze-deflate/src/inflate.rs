@@ -55,7 +55,7 @@ use blaze_own::{
 
 use crate::{
     error::{Error, Format, Tree, Why},
-    fast::{self, DIST_BITS, END, LIT_BITS, LITERAL, SUB, VALUE},
+    fast::{self, DIST_BITS, LIT_BITS, LITERAL, SUB, VALUE},
     plant::DeflatePlant,
     tables::{
         DIST_BASE, DIST_EXTRA, FIXED_DIST_LENS, FIXED_LIT_LENS, LEN_BASE, LEN_EXTRA, MAX_MATCH,
@@ -244,12 +244,6 @@ impl Tables {
         lit_fast: [0; fast::LIT_ENOUGH],
         dist_fast: [0; fast::DIST_ENOUGH],
     };
-
-    /// The fast tables of the codes `lit` and `dist` were just built from.
-    fn build_fast(&mut self, lit: &[u8], dist: &[u8]) {
-        fast::build_lit(lit, &mut self.lit_fast);
-        fast::build_dist(dist, &mut self.dist_fast);
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -554,7 +548,8 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                                 t.lit.build(&FIXED_LIT_LENS, Tree::Literals)?;
                                 t.dist.build(&FIXED_DIST_LENS, Tree::Distances)?;
                                 if self.path == Path::Fast {
-                                    t.build_fast(&FIXED_LIT_LENS, &FIXED_DIST_LENS);
+                                    fast::build_lit(&FIXED_LIT_LENS, &mut t.lit_fast)?;
+                                    fast::build_dist(&FIXED_DIST_LENS, &mut t.dist_fast)?;
                                 }
                                 t.fixed = true;
                             }
@@ -682,16 +677,17 @@ impl<P: Planted<DeflatePlant>> Core<P> {
                         self.tables.lens[from..from + usize::from(count)].fill(value);
                         have += count;
                     }
-                    let (hlit, hdist) = (usize::from(self.hlit), usize::from(self.hdist));
                     let t = &mut self.tables;
                     if t.lens[256] == 0 {
                         return Err(Why::NoEndOfBlock);
                     }
-                    t.lit.build(&t.lens[..hlit], Tree::Literals)?;
-                    t.dist.build(&t.lens[hlit..hlit + hdist], Tree::Distances)?;
+                    let lens = t.lens.get(..usize::from(total)).ok_or(Why::RepeatPastEnd)?;
+                    let (lit, dist) = lens.split_at_checked(usize::from(self.hlit)).ok_or(Why::RepeatPastEnd)?;
+                    t.lit.build(lit, Tree::Literals)?;
+                    t.dist.build(dist, Tree::Distances)?;
                     if self.path == Path::Fast {
-                        let lens = t.lens;
-                        t.build_fast(&lens[..hlit], &lens[hlit..hlit + hdist]);
+                        fast::build_lit(lit, &mut t.lit_fast)?;
+                        fast::build_dist(dist, &mut t.dist_fast)?;
                     }
                     t.fixed = false;
                     self.state = State::Codes;
@@ -786,11 +782,13 @@ impl<P: Planted<DeflatePlant>> Core<P> {
         // Bytes taken before this call's input, so `taken` is `base + pos` throughout.
         let base = self.taken - pos as u64;
         let (most_out, ratio) = (self.limits.most_out, self.limits.most_ratio);
-        while pos + 8 <= input.len() && w + MAX_MATCH <= out.len() {
+        while out.len().saturating_sub(w) >= MAX_MATCH {
+            let Some(word) = input.get(pos..).and_then(|tail| tail.first_chunk::<8>()) else {
+                break;
+            };
             let n = (64 - nbits as usize) >> 3;
             if nbits < 64 {
-                let word = u64::from_le_bytes(input[pos..pos + 8].try_into().expect("8 bytes"));
-                bits |= word << nbits;
+                bits |= u64::from_le_bytes(*word) << nbits;
             }
             pos += n;
             nbits += 8 * n as u32;
@@ -827,7 +825,6 @@ impl<P: Planted<DeflatePlant>> Core<P> {
             }
             if e & VALUE == 0 {
                 // A block's end or no code: the careful decoder's.
-                debug_assert!(e & END != 0 || e == 0);
                 break;
             }
             let extra = (e >> 8) & 15;
@@ -881,11 +878,12 @@ fn copy_match(out: &mut [u8], at: usize, distance: usize, length: usize) {
         out.copy_within(src..src + n, at + done);
         done += n;
     }
-    let period = (distance + done) / distance * distance;
+    // Every full doubling preserves a multiple of distance. A partial
+    // doubling finishes the match, so no subsequent copy uses its period.
+    let period = distance + done;
     while done + 16 <= length {
         let from = at + done - period;
-        let chunk: [u8; 16] = out[from..from + 16].try_into().expect("16 bytes");
-        out[at + done..at + done + 16].copy_from_slice(&chunk);
+        out.copy_within(from..from + 16, at + done);
         done += 16;
     }
     if done < length {

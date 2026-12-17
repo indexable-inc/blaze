@@ -147,9 +147,17 @@ pub fn write_into_planted<A: Allocator, B: Allocator + Clone>(
     let mut walk = Walk::new_in(value, order, out.allocator().clone());
     while let Some(visit) = walk.next() {
         match visit {
-            Visit::Leaf(leaf) => leaf_into(leaf, out, options.bytes, quote).map_err(|what| fail(out, &walk, what))?,
-            Visit::StartList(_) => out.push('['),
-            Visit::StartMap(_) => out.push('{'),
+            Visit::Leaf(Value::Null) => out.push_str("null"),
+            Visit::Leaf(Value::Bool(true)) => out.push_str("true"),
+            Visit::Leaf(Value::Bool(false)) => out.push_str("false"),
+            Visit::Leaf(Value::Int(n)) => blaze_own::format_into!(out, "{n}"),
+            Visit::Leaf(Value::Float(x)) => float(*x, out).map_err(|what| fail(out, &walk, what))?,
+            Visit::Leaf(Value::Text(text)) => escape(text.as_str(), out, quote),
+            Visit::Leaf(Value::Bytes(bytes)) => {
+                bytes_into(bytes.as_slice(), out, options.bytes, quote).map_err(|what| fail(out, &walk, what))?;
+            }
+            Visit::StartList(_) | Visit::Leaf(Value::List(_)) => out.push('['),
+            Visit::StartMap(_) | Visit::Leaf(Value::Map(_)) => out.push('{'),
             Visit::Item(i) => {
                 if i > 0 {
                     out.push(',');
@@ -181,7 +189,7 @@ pub fn write_into_planted<A: Allocator, B: Allocator + Clone>(
 fn fail<A: Allocator, B: Allocator + Clone>(out: &String<B>, walk: &Walk<'_, A, B>, what: Unwritable) -> WriteError<B> {
     let mut path = String::new_in(out.allocator().clone());
     if walk.path_into(&mut path).is_err() {
-        unreachable!("writing into a `String` does not fail");
+        path.push_str("<path formatting failed>");
     }
     WriteError { path, what }
 }
@@ -199,40 +207,29 @@ fn newline<B: Allocator>(out: &mut String<B>, style: Style, depth: usize) {
     }
 }
 
-/// A value that is no list or map, as JSON.
-fn leaf_into<A: Allocator, B: Allocator>(
-    value: &Value<A>,
+fn bytes_into<B: Allocator>(
+    bytes: &[u8],
     out: &mut String<B>,
     bytes_as: BytesAs,
     quote: Quote,
 ) -> Result<(), Unwritable> {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        Value::Int(n) => blaze_own::format_into!(out, "{n}"),
-        Value::Float(x) => float(*x, out)?,
-        Value::Text(text) => escape(text.as_str(), out, quote),
-        Value::Bytes(bytes) => match bytes_as {
-            BytesAs::Refuse => return Err(Unwritable::Bytes),
-            BytesAs::Base64(engine) => {
-                out.push('"');
-                // Custom alphabets can contain JSON syntax or even invalid UTF-8.
-                // Each full chunk is 16 triples, so only the last can have padding.
-                let mut buf = [0u8; 64];
-                for chunk in bytes.as_slice().chunks(48) {
-                    let n = engine.encode_into(chunk, &mut buf).map_err(|_| Unwritable::Bytes)?;
-                    let text = core::str::from_utf8(&buf[..n]).map_err(|_| Unwritable::Bytes)?;
-                    if !text.is_ascii() {
-                        return Err(Unwritable::Bytes);
-                    }
-                    escape_content(text, out, quote);
-                }
-                out.push('"');
-            }
-        },
-        Value::List(_) | Value::Map(_) => unreachable!("a walk visits containers as starts"),
+    let BytesAs::Base64(engine) = bytes_as else {
+        return Err(Unwritable::Bytes);
+    };
+    out.push('"');
+    // Custom alphabets can contain JSON syntax or even invalid UTF-8.
+    // Each full chunk is 16 triples, so only the last can have padding.
+    let mut buf = [0u8; 64];
+    for chunk in bytes.chunks(48) {
+        let n = engine.encode_into(chunk, &mut buf).map_err(|_| Unwritable::Bytes)?;
+        let encoded = buf.get(..n).ok_or(Unwritable::Bytes)?;
+        let text = core::str::from_utf8(encoded).map_err(|_| Unwritable::Bytes)?;
+        if !text.is_ascii() {
+            return Err(Unwritable::Bytes);
+        }
+        escape_content(text, out, quote);
     }
+    out.push('"');
     Ok(())
 }
 
@@ -393,19 +390,29 @@ impl<'o, B: Allocator, S: Allocator> Writer<'o, B, S> {
                 self.due = Due::First;
             }
             Event::Float(x) if !x.is_finite() => return Err(self.refuse(StreamWhat::NonFinite(x))),
-            Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+            Event::Null => {
                 self.before(false)?;
-                match *event {
-                    Event::Null => self.out.push_str("null"),
-                    Event::Bool(true) => self.out.push_str("true"),
-                    Event::Bool(false) => self.out.push_str("false"),
-                    Event::Int(n) => blaze_own::format_into!(self.out, "{n}"),
-                    Event::Float(x) => blaze_own::format_into!(self.out, "{x:?}"),
-                    Event::Text(text) => string(text, self.out),
-                    Event::Key(_) | Event::StartList | Event::EndList | Event::StartMap | Event::EndMap => {
-                        unreachable!("the structural events are matched above")
-                    }
-                }
+                self.out.push_str("null");
+                self.after_value();
+            }
+            Event::Bool(b) => {
+                self.before(false)?;
+                self.out.push_str(if b { "true" } else { "false" });
+                self.after_value();
+            }
+            Event::Int(n) => {
+                self.before(false)?;
+                blaze_own::format_into!(self.out, "{n}");
+                self.after_value();
+            }
+            Event::Float(x) => {
+                self.before(false)?;
+                blaze_own::format_into!(self.out, "{x:?}");
+                self.after_value();
+            }
+            Event::Text(text) => {
+                self.before(false)?;
+                string(text, self.out);
                 self.after_value();
             }
         }

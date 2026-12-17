@@ -79,12 +79,12 @@ impl<'p> PathPattern<'p> {
         }
         let bytes = text.as_bytes();
         let mut at = 0;
-        while at < bytes.len() {
-            match bytes[at] {
+        while let Some(&byte) = bytes.get(at) {
+            match byte {
                 b'\\' => match bytes.get(at + 1) {
                     None => return Err(PathPatternError::TrailingEscape { at }),
                     Some(b'/') => return Err(PathPatternError::SlashInToken { at: at + 1 }),
-                    Some(_) => at += 1 + char_len(bytes[at + 1]),
+                    Some(&first) => at += 1 + char_len(first),
                 },
                 b'[' => at = class_end(text, at)?,
                 _ => at += 1,
@@ -112,7 +112,7 @@ impl<'p> PathPattern<'p> {
         let mut back: Option<(usize, usize)> = None;
         while !done(path, s) {
             if !done(pattern, p) {
-                let (segment, after) = segment_at(pattern, p);
+                let Some((segment, after)) = segment_at(pattern, p) else { return false };
                 if segment == "**" {
                     if done(pattern, after) {
                         // A last `**` matches what is inside: at least the segment left here.
@@ -122,7 +122,7 @@ impl<'p> PathPattern<'p> {
                     p = after;
                     continue;
                 }
-                let (name, next) = segment_at(path, s);
+                let Some((name, next)) = segment_at(path, s) else { return false };
                 if segment_matches(segment, name) {
                     p = after;
                     s = next;
@@ -132,7 +132,7 @@ impl<'p> PathPattern<'p> {
             let Some((after, from)) = back else {
                 return false;
             };
-            let (_, next) = segment_at(path, from);
+            let Some((_, next)) = segment_at(path, from) else { return false };
             back = Some((after, next));
             p = after;
             s = next;
@@ -140,7 +140,7 @@ impl<'p> PathPattern<'p> {
         // The path is used up: so must the pattern be, but for `**` segments that match none, and
         // a last `**` needs one, so none may be left at all but middle ones.
         while !done(pattern, p) {
-            let (segment, after) = segment_at(pattern, p);
+            let Some((segment, after)) = segment_at(pattern, p) else { return false };
             if segment != "**" || done(pattern, after) {
                 return false;
             }
@@ -157,11 +157,11 @@ impl<'p> PathPattern<'p> {
             if done(pattern, p) {
                 return false;
             }
-            let (segment, after) = segment_at(pattern, p);
+            let Some((segment, after)) = segment_at(pattern, p) else { return false };
             if segment == "**" {
                 return true;
             }
-            let (name, next) = segment_at(dir, s);
+            let Some((name, next)) = segment_at(dir, s) else { return false };
             if !segment_matches(segment, name) {
                 return false;
             }
@@ -188,11 +188,11 @@ fn done(text: &str, at: usize) -> bool {
 
 /// The segment at `at` and the position of the one after it (past the text after the last).
 #[inline]
-fn segment_at(text: &str, at: usize) -> (&str, usize) {
-    let rest = &text[at..];
-    match rest.bytes().position(|byte| byte == b'/') {
-        Some(slash) => (&rest[..slash], at + slash + 1),
-        None => (rest, text.len() + 1),
+fn segment_at(text: &str, at: usize) -> Option<(&str, usize)> {
+    let rest = text.get(at..)?;
+    match rest.split_once('/') {
+        Some((segment, _)) => Some((segment, at + segment.len() + 1)),
+        None => Some((rest, text.len() + 1)),
     }
 }
 
@@ -209,11 +209,9 @@ fn char_len(first: u8) -> usize {
 
 /// The character at byte `at` of `text` (a character boundary) and its length.
 #[inline]
-fn char_at(text: &str, at: usize) -> (char, usize) {
-    match text[at..].chars().next() {
-        Some(ch) => (ch, ch.len_utf8()),
-        None => unreachable!("a position before the end of a `&str` starts a character"),
-    }
+fn char_at(text: &str, at: usize) -> Option<(char, usize)> {
+    let ch = text.get(at..)?.chars().next()?;
+    Some((ch, ch.len_utf8()))
 }
 
 /// One segment against one pattern segment, `*` with one point to go back to.
@@ -222,9 +220,9 @@ fn segment_matches(pattern: &str, text: &str) -> bool {
     let (mut p, mut t) = (0, 0);
     let mut back: Option<(usize, usize)> = None;
     while t < text.len() {
-        let (ch, len) = char_at(text, t);
-        if p < pat.len() {
-            match pat[p] {
+        let Some((ch, len)) = char_at(text, t) else { return false };
+        if let Some(&byte) = pat.get(p) {
+            match byte {
                 b'*' => {
                     while pat.get(p) == Some(&b'*') {
                         p += 1;
@@ -238,7 +236,7 @@ fn segment_matches(pattern: &str, text: &str) -> bool {
                     continue;
                 }
                 b'[' => {
-                    let (inside, after) = class_matches(pattern, p, ch);
+                    let Ok((inside, after)) = class_matches(pattern, p, ch) else { return false };
                     if inside {
                         p = after;
                         t += len;
@@ -246,7 +244,7 @@ fn segment_matches(pattern: &str, text: &str) -> bool {
                     }
                 }
                 b'\\' => {
-                    let (literal, width) = char_at(pattern, p + 1);
+                    let Some((literal, width)) = char_at(pattern, p + 1) else { return false };
                     if literal == ch {
                         p += 1 + width;
                         t += len;
@@ -254,7 +252,7 @@ fn segment_matches(pattern: &str, text: &str) -> bool {
                     }
                 }
                 _ => {
-                    let (literal, width) = char_at(pattern, p);
+                    let Some((literal, width)) = char_at(pattern, p) else { return false };
                     if literal == ch {
                         p += width;
                         t += len;
@@ -266,12 +264,13 @@ fn segment_matches(pattern: &str, text: &str) -> bool {
         let Some((after, from)) = back else {
             return false;
         };
-        let next = from + char_len(text.as_bytes()[from]);
+        let Some((_, width)) = char_at(text, from) else { return false };
+        let next = from + width;
         back = Some((after, next));
         p = after;
         t = next;
     }
-    pat[p..].iter().all(|byte| *byte == b'*')
+    pat.get(p..).is_some_and(|tail| tail.iter().all(|byte| *byte == b'*'))
 }
 
 /// POSIX's class names, with what each holds (ASCII, as git's wildmatch).
@@ -310,12 +309,12 @@ fn class_item(text: &str, open: usize, first: bool, at: usize) -> Result<Option<
                 None => Err(PathPatternError::UnclosedClass { at: open }),
                 Some(b'/') => Err(PathPatternError::SlashInToken { at: at + 1 }),
                 Some(_) => {
-                    let (ch, len) = char_at(text, at + 1);
+                    let (ch, len) = char_at(text, at + 1).ok_or(PathPatternError::UnclosedClass { at: open })?;
                     Ok((ch, at + 1 + len))
                 }
             },
             Some(_) => {
-                let (ch, len) = char_at(text, at);
+                let (ch, len) = char_at(text, at).ok_or(PathPatternError::UnclosedClass { at: open })?;
                 Ok((ch, at + len))
             }
         }
@@ -325,12 +324,11 @@ fn class_item(text: &str, open: usize, first: bool, at: usize) -> Result<Option<
         Some(b']') if !first => return Ok(None),
         Some(b'[') if bytes.get(at + 1) == Some(&b':') => {
             let name_at = at + 2;
-            let Some(close) = text[name_at..].find(":]") else {
+            let Some((name, _)) = text.get(name_at..).and_then(|rest| rest.split_once(":]")) else {
                 return Err(PathPatternError::UnclosedClass { at: open });
             };
-            let name = &text[name_at..name_at + close];
             return match NAMED.iter().find(|(known, _)| *known == name) {
-                Some((_, holds)) => Ok(Some((Item::Named(*holds), name_at + close + 2))),
+                Some((_, holds)) => Ok(Some((Item::Named(*holds), name_at + name.len() + 2))),
                 None => Err(PathPatternError::UnknownClass { at }),
             };
         }
@@ -340,7 +338,7 @@ fn class_item(text: &str, open: usize, first: bool, at: usize) -> Result<Option<
     if bytes.get(after) == Some(&b'-') && !matches!(bytes.get(after + 1), Some(b']') | None) {
         // Leave even unknown names for the named-class check. Stopping at the next
         // bracket keeps the total lookahead linear.
-        if let Some(rest) = text[after + 1..].strip_prefix("[:") {
+        if let Some(rest) = text.get(after + 1..).and_then(|tail| tail.strip_prefix("[:")) {
             if rest.split_inclusive(['[', ']']).next().is_some_and(|part| part.ends_with(":]")) {
                 return Ok(Some((Item::One(low), after)));
             }
@@ -367,28 +365,23 @@ fn class_end(text: &str, open: usize) -> Result<usize, PathPatternError> {
 
 /// Whether `ch` is in the class opened at `open` (checked by [`PathPattern::new`]), and the
 /// position after the class.
-fn class_matches(text: &str, open: usize, ch: char) -> (bool, usize) {
+fn class_matches(text: &str, open: usize, ch: char) -> Result<(bool, usize), PathPatternError> {
     let mut at = open + 1;
     let negated = matches!(text.as_bytes().get(at), Some(b'!' | b'^'));
     if negated {
         at += 1;
     }
     let (mut inside, mut first) = (false, true);
-    loop {
-        match class_item(text, open, first, at) {
-            Ok(Some((item, after))) => {
-                inside |= match item {
-                    Item::One(one) => one == ch,
-                    Item::Range(low, high) => (low..=high).contains(&ch),
-                    Item::Named(holds) => holds(ch),
-                };
-                first = false;
-                at = after;
-            }
-            Ok(None) => return (inside != negated, at + 1),
-            Err(error) => unreachable!("PathPattern::new checked every class: {error}"),
-        }
+    while let Some((item, after)) = class_item(text, open, first, at)? {
+        inside |= match item {
+            Item::One(one) => one == ch,
+            Item::Range(low, high) => (low..=high).contains(&ch),
+            Item::Named(holds) => holds(ch),
+        };
+        first = false;
+        at = after;
     }
+    Ok((inside != negated, at + 1))
 }
 
 #[cfg(test)]

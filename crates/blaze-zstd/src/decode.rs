@@ -33,55 +33,45 @@ fn grow_lit_buf<A: Allocator>(buf: &mut Vec<u8, A>, target: usize) -> Result<(),
 
 struct Cursor<'a> {
     bytes: &'a [u8],
-    pos: usize,
 }
 
 impl<'a> Cursor<'a> {
     #[inline]
     const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+        Self { bytes }
     }
 
     #[inline]
     const fn is_empty(&self) -> bool {
-        self.pos >= self.bytes.len()
+        self.bytes.is_empty()
     }
 
     #[inline]
     fn rest(&self) -> &'a [u8] {
-        self.bytes.get(self.pos..).unwrap_or(&[])
+        self.bytes
     }
 
     #[inline]
     fn read_u8(&mut self) -> Result<u8, ZstdError> {
-        let Some(&b) = self.bytes.get(self.pos) else {
+        let Some((&b, rest)) = self.bytes.split_first() else {
             return Err(ZstdError::Truncated);
         };
-        self.pos += 1;
+        self.bytes = rest;
         Ok(b)
     }
 
     #[inline]
     fn read_slice(&mut self, len: usize) -> Result<&'a [u8], ZstdError> {
-        let Some(end) = self.pos.checked_add(len) else {
+        let Some((slice, rest)) = self.bytes.split_at_checked(len) else {
             return Err(ZstdError::Truncated);
         };
-        let Some(slice) = self.bytes.get(self.pos..end) else {
-            return Err(ZstdError::Truncated);
-        };
-        self.pos = end;
+        self.bytes = rest;
         Ok(slice)
     }
 
     #[inline]
     fn skip(&mut self, len: usize) -> Result<(), ZstdError> {
-        let Some(end) = self.pos.checked_add(len) else {
-            return Err(ZstdError::Truncated);
-        };
-        if end > self.bytes.len() {
-            return Err(ZstdError::Truncated);
-        }
-        self.pos = end;
+        self.read_slice(len)?;
         Ok(())
     }
 
@@ -301,11 +291,9 @@ impl<A: Allocator + Copy> ZstdDecoder<A> {
         if dict.is_empty() {
             return decompress_into_core(&mut self.state, &mut self.lit_buf, input, limits, out, false, &[]);
         }
-        let dict_slice = if dict.len() > MAX_DICT_BYTES {
-            dict.get(dict.len() - MAX_DICT_BYTES..).ok_or(ZstdError::CorruptSequences)?
-        } else {
-            dict
-        };
+        let dict_slice = dict
+            .get(dict.len().saturating_sub(MAX_DICT_BYTES)..)
+            .ok_or(ZstdError::CorruptSequences)?;
         let dict_len = dict_slice.len();
         if self.dict_work.as_slice().get(..dict_len) != Some(dict_slice) {
             self.dict_work.clear();
@@ -396,7 +384,7 @@ fn decompress_into_core<A: Allocator, O: Allocator>(
         }
         let frame_start = out.len();
         let win_usize = hdr.window_bytes.saturate::<usize>();
-        let history_start = frame_start - dict.len();
+        let history_start = frame_start.checked_sub(dict.len()).ok_or(ZstdError::CorruptSequences)?;
         let total_output_cap = frame_start.saturating_add(rem_cap);
         state.reset_frame();
 
@@ -470,8 +458,13 @@ fn decompress_into_core<A: Allocator, O: Allocator>(
             }
         }
         if frame_start != output_start {
+            let decoded_end = out.len().checked_sub(dict.len()).ok_or(ZstdError::CorruptSequences)?;
+            // frame_start == output_start + dict.len(), so both ranges fit.
+            if decoded_end < output_start {
+                return Err(ZstdError::CorruptSequences);
+            }
             out.as_mut_slice().copy_within(frame_start.., output_start);
-            out.truncate(out.len() - dict.len());
+            out.truncate(decoded_end);
         }
     }
 
@@ -1395,7 +1388,10 @@ fn decode_compressed_block<A: Allocator, O: Allocator>(
     let ml_state = SEQ_ML_OFFSET + ml_raw;
 
     // Reserve room for up to one full block (+ 64B wildcopy slack) once, with ZERO zeroing.
-    let block_reserve = budget.end() - budget.start + 64;
+    let block_reserve = budget.end()
+        .checked_sub(budget.start)
+        .and_then(|size| size.checked_add(64))
+        .ok_or(ZstdError::OutputTooLarge { limit: budget.limit })?;
     writer.try_reserve(block_reserve)?;
 
     let lit_total = literals.len();
@@ -1473,7 +1469,9 @@ fn decode_compressed_block<A: Allocator, O: Allocator>(
         block_regen = next_regen;
         budget.check(block_regen)?;
 
-        let (available, max_off) = budget.offset_bounds(writer.len() + lit_len);
+        let after_lit = writer.len().checked_add(lit_len)
+            .ok_or(ZstdError::OutputTooLarge { limit: budget.limit })?;
+        let (available, max_off) = budget.offset_bounds(after_lit);
         let actual_offset = resolve_offset(&mut state.rep, offset_value, lit_len, available)?;
         if actual_offset == 0 || actual_offset > max_off {
             return Err(ZstdError::BadOffset { offset: actual_offset, available });

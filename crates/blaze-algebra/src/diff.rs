@@ -553,6 +553,7 @@ pub fn nth_diff<A: Allocator + Copy>(
     wrt: VarId,
     order: u32,
 ) -> Result<ExprId, AlgebraError> {
+    g.node(root)?;
     let mut cur = root;
     for _ in 0..order {
         cur = diff(g, cur, wrt)?;
@@ -567,6 +568,7 @@ pub fn grad<A: Allocator + Copy>(
     root: ExprId,
     vars: &[VarId],
 ) -> Result<OwnVec<ExprId, A>, AlgebraError> {
+    g.node(root)?;
     let mut out = OwnVec::with_capacity_in(vars.len(), g.alloc());
     for &v in vars {
         out.push(diff(g, root, v)?);
@@ -820,7 +822,16 @@ pub fn jacobian<A: Allocator + Copy>(
     outputs: &[ExprId],
     vars: &[VarId],
 ) -> Result<OwnVec<ExprId, A>, AlgebraError> {
-    let mut out = OwnVec::with_capacity_in(outputs.len() * vars.len(), g.alloc());
+    // Validate against the original DAG before earlier rows can create new IDs.
+    for &f in outputs {
+        g.node(f)?;
+    }
+    let limit = isize::MAX.cast_unsigned() / core::mem::size_of::<ExprId>();
+    let cells = outputs.len().checked_mul(vars.len())
+        .filter(|&count| count <= limit)
+        .ok_or(AlgebraError::SaturationBoundHit { limit })?;
+    let mut out = OwnVec::try_with_capacity_in(cells, g.alloc())
+        .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
     for &f in outputs {
         let row = grad_reverse(g, f, vars)?;
         for &d in row.iter() {
@@ -884,14 +895,20 @@ pub fn active_vars<A: Allocator + Copy>(
     if u32_to_usize(root.0) >= n {
         return Err(AlgebraError::InvalidExpr { expr: root, node_count: n });
     }
-    let mut visited: OwnVec<bool, A> = OwnVec::with_capacity_in(n, g.alloc());
+    let limit = isize::MAX.cast_unsigned();
+    if nvars > limit {
+        return Err(AlgebraError::SaturationBoundHit { limit });
+    }
+    let mut visited: OwnVec<bool, A> = OwnVec::try_with_capacity_in(n, g.alloc())
+        .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
     for _ in 0..n {
         visited.push(false);
     }
     let mut order: OwnVec<ExprId, A> = OwnVec::new_in(g.alloc());
     collect_reachable_postorder(g, root, &mut visited, &mut order)?;
 
-    let mut active: OwnVec<bool, A> = OwnVec::with_capacity_in(nvars, g.alloc());
+    let mut active: OwnVec<bool, A> = OwnVec::try_with_capacity_in(nvars, g.alloc())
+        .map_err(|_| AlgebraError::SaturationBoundHit { limit })?;
     for _ in 0..nvars {
         active.push(false);
     }

@@ -47,6 +47,7 @@
 extern crate std;
 
 use core::fmt;
+use blaze_own::Int;
 
 mod event;
 mod plant;
@@ -150,8 +151,6 @@ impl Limits {
 }
 
 pub(crate) fn wide(n: usize) -> u64 {
-    match u64::try_from(n) {
-        Ok(n) => n,
-        Err(_) => unreachable!("blaze's targets have a `usize` of 64 bits or fewer"),
-    }
+    // Every supported pointer width fits in CBOR's largest argument.
+    n.widen_to::<u64>()
 }

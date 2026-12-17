@@ -46,10 +46,10 @@ impl<'s> Table<'s> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn column(&self, name: &str) -> Option<(u32, &'s Column<'s>)> {
-        // Counted in `u32` as it is walked, so no index narrows.
+        // Include the last representable column without incrementing past it.
         self.columns
             .iter()
-            .zip(0u32..)
+            .zip(0..=u32::MAX)
             .find(|(column, _)| column.name.eq_ignore_ascii_case(name))
             .map(|(column, index)| (index, column))
     }

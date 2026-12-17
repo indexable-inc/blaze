@@ -198,15 +198,15 @@ fn encode16(bytes: &[u8; 16]) -> [u8; 32] {
 #[inline]
 fn encode_exact(bytes: &[u8], out: &mut [u8], upper: bool) {
     let (blocks, rest) = bytes.as_chunks::<16>();
-    let (wide, tail) = out.split_at_mut(blocks.len() * 32);
+    let (wide, tail) = out.as_chunks_mut::<32>();
     match upper {
         false => {
-            for (block, place) in blocks.iter().zip(wide.as_chunks_mut::<32>().0) {
+            for (block, place) in blocks.iter().zip(wide) {
                 *place = encode16(block);
             }
         }
         true => {
-            for (block, place) in blocks.iter().zip(wide.as_chunks_mut::<32>().0) {
+            for (block, place) in blocks.iter().zip(wide) {
                 for (&b, pair) in block.iter().zip(place.as_chunks_mut::<2>().0) {
                     *pair = byte_upper(b);
                 }
@@ -234,9 +234,14 @@ fn encode_with<'o>(bytes: &[u8], out: &'o mut [u8], upper: bool) -> Result<&'o s
     let Some(place) = out.get_mut(..need) else {
         return Err(OutputTooSmall { need, have });
     };
-    encode_exact(bytes, place, upper);
-    match core::str::from_utf8(place) {
-        Ok(text) => Ok(text),
+    Ok(encode_text(bytes, place, upper))
+}
+
+/// As in `encode_exact`, the caller supplies exactly two slots per byte.
+fn encode_text<'o>(bytes: &[u8], out: &'o mut [u8], upper: bool) -> &'o str {
+    encode_exact(bytes, out, upper);
+    match core::str::from_utf8(out) {
+        Ok(text) => text,
         Err(error) => unreachable!("hex digits are ASCII: {error}"),
     }
 }
@@ -268,11 +273,7 @@ pub fn encode_array<const N: usize, const OUT: usize>(bytes: &[u8; N]) -> [u8; O
 #[inline]
 pub fn encode_array_str<'o, const N: usize, const OUT: usize>(bytes: &[u8; N], out: &'o mut [u8; OUT]) -> &'o str {
     const { assert!(OUT == 2 * N, "a hex array holds two digits a byte") };
-    encode_exact(bytes, out, false);
-    match core::str::from_utf8(out) {
-        Ok(text) => text,
-        Err(error) => unreachable!("hex digits are ASCII: {error}"),
-    }
+    encode_text(bytes, out, false)
 }
 
 /// Every nibble of `value`, most significant first.
@@ -340,10 +341,7 @@ pub fn encode_append<A: Allocator>(bytes: &[u8], out: &mut String<A>) {
     // 32 bytes are 64 digits: a stack piece, pushed as one `&str`.
     let mut piece = [0u8; 64];
     for chunk in bytes.chunks(32) {
-        match encode_into(chunk, &mut piece) {
-            Ok(text) => out.push_str(text),
-            Err(small) => unreachable!("64 digits hold 32 bytes: {small}"),
-        }
+        out.push_str(encode_text(chunk, &mut piece[..chunk.len() * 2], false));
     }
 }
 
@@ -363,10 +361,7 @@ impl fmt::Display for Hex<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut piece = [0u8; 64];
         for chunk in self.0.chunks(32) {
-            match encode_into(chunk, &mut piece) {
-                Ok(text) => f.write_str(text)?,
-                Err(small) => unreachable!("64 digits hold 32 bytes: {small}"),
-            }
+            f.write_str(encode_text(chunk, &mut piece[..chunk.len() * 2], false))?;
         }
         Ok(())
     }
@@ -381,7 +376,7 @@ impl fmt::Debug for Hex<'_> {
 /// Whether `text` is what [`encode_into`] writes of `bytes`, compared without writing it.
 #[must_use]
 pub fn is_encoding(text: &str, bytes: &[u8]) -> bool {
-    text.len() == 2 * bytes.len()
+    encoded_len(bytes.len()) == Some(text.len())
         && text.as_bytes().as_chunks::<2>().0.iter().zip(bytes).all(|(pair, &b)| *pair == byte(b))
 }
 
@@ -405,8 +400,11 @@ const fn decode_with(table: &[u8; 256], text: &[u8], out: &mut [u8]) -> Result<(
 }
 
 const fn decode_array_with<const N: usize>(table: &[u8; 256], text: &[u8]) -> Result<[u8; N], DecodeError> {
-    if text.len() != 2 * N {
-        return Err(DecodeError::Length { expected: 2 * N, actual: text.len() });
+    let Some(expected) = encoded_len(N) else {
+        return Err(DecodeError::Length { expected: usize::MAX, actual: text.len() });
+    };
+    if text.len() != expected {
+        return Err(DecodeError::Length { expected, actual: text.len() });
     }
     let mut out = [0u8; N];
     match decode_with(table, text, &mut out) {

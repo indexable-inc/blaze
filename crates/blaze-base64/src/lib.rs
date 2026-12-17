@@ -318,40 +318,51 @@ impl Engine {
         let Some(out) = out.get_mut(..need) else {
             return Err(OutputTooSmall { need, have: out.len() });
         };
+        Ok(self.encode_fitting(input, out, plant).len())
+    }
+
+    /// The caller checked the output length or supplied 64 slots for at most 48 bytes.
+    fn encode_fitting<'o>(
+        &self,
+        input: &[u8],
+        out: &'o mut [u8],
+        plant: impl Planted<Base64Plant>,
+    ) -> &'o [u8] {
         let a = self.alphabet;
-        let mut chunks = input.chunks_exact(3);
-        let mut o = 0;
-        for chunk in chunks.by_ref() {
-            let (b0, b1, b2) = (chunk[0], chunk[1], chunk[2]);
-            let quad = &mut out[o..o + 4];
-            quad[0] = a.symbol(b0 >> 2);
-            quad[1] = a.symbol((b0 << 4) | (b1 >> 4));
-            quad[2] = a.symbol((b1 << 2) | (b2 >> 6));
-            quad[3] = a.symbol(b2);
-            o += 4;
+        let (triples, tail) = input.as_chunks::<3>();
+        let (full, rest) = out.split_at_mut(triples.len() * 4);
+        for (&[b0, b1, b2], quad) in triples.iter().zip(full.as_chunks_mut::<4>().0) {
+            *quad = [
+                a.symbol(b0 >> 2),
+                a.symbol((b0 << 4) | (b1 >> 4)),
+                a.symbol((b1 << 2) | (b2 >> 6)),
+                a.symbol(b2),
+            ];
         }
-        match *chunks.remainder() {
+        let mut written = full.len();
+        match *tail {
             [] => {}
             [b0] => {
-                out[o] = a.symbol(b0 >> 2);
-                out[o + 1] = a.symbol(b0 << 4);
-                o += 2;
+                rest[..2].copy_from_slice(&[a.symbol(b0 >> 2), a.symbol(b0 << 4)]);
+                written += 2;
             }
-            [b0, b1] => {
-                out[o] = a.symbol(b0 >> 2);
-                out[o + 1] = a.symbol((b0 << 4) | (b1 >> 4));
+            [b0, b1, ..] => {
                 let third = b1 << 2;
                 let third = if plant.has(Base64Plant::TailSetsBit) { third | 1 } else { third };
-                out[o + 2] = a.symbol(third);
-                o += 3;
+                rest[..3].copy_from_slice(&[
+                    a.symbol(b0 >> 2),
+                    a.symbol((b0 << 4) | (b1 >> 4)),
+                    a.symbol(third),
+                ]);
+                written += 3;
             }
-            _ => unreachable!("`chunks_exact(3)` leaves fewer than three"),
         }
-        while o < need {
-            out[o] = b'=';
-            o += 1;
+        if self.padding == Padding::Padded && !tail.is_empty() {
+            let end = full.len() + 4;
+            out[written..end].fill(b'=');
+            written = end;
         }
-        Ok(need)
+        &out[..written]
     }
 
     /// Appends the encoding of `input` to `out`.
@@ -361,17 +372,8 @@ impl Engine {
         }
         // 48 bytes are 64 symbols with no padding; the last piece is padded as a whole input.
         let mut buf = [0u8; 64];
-        let mut pieces = input.chunks(48).peekable();
-        while let Some(piece) = pieces.next() {
-            let engine = match pieces.peek() {
-                Some(_) => Engine { padding: Padding::Unpadded, ..*self },
-                None => *self,
-            };
-            let n = match engine.encode_into(piece, &mut buf) {
-                Ok(n) => n,
-                Err(small) => unreachable!("64 symbols hold 48 bytes: {small}"),
-            };
-            match core::str::from_utf8(&buf[..n]) {
+        for piece in input.chunks(48) {
+            match core::str::from_utf8(self.encode_fitting(piece, &mut buf, NoPlant)) {
                 Ok(text) => out.push_str(text),
                 Err(error) => unreachable!("base64 symbols are ASCII: {error}"),
             }
@@ -385,16 +387,8 @@ impl Engine {
             out.reserve(need);
         }
         let mut buf = [0u8; 64];
-        let mut pieces = input.chunks(48).peekable();
-        while let Some(piece) = pieces.next() {
-            let engine = match pieces.peek() {
-                Some(_) => Engine { padding: Padding::Unpadded, ..*self },
-                None => *self,
-            };
-            match engine.encode_into(piece, &mut buf) {
-                Ok(n) => out.extend_from_slice(&buf[..n]),
-                Err(small) => unreachable!("64 symbols hold 48 bytes: {small}"),
-            }
+        for piece in input.chunks(48) {
+            out.extend_from_slice(self.encode_fitting(piece, &mut buf, NoPlant));
         }
     }
 
@@ -452,7 +446,7 @@ impl Engine {
                 out[o + 1] = (v1 << 4) | (v2 >> 2);
                 o += 2;
             }
-            _ => unreachable!("`symbols_of` refuses a last quantum of one symbol"),
+            _ => return Err(DecodeError::Length { len: input.len() }),
         }
         Ok(o)
     }

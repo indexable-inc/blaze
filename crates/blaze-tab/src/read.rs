@@ -5,11 +5,11 @@
 //! no unchecked index or stop macro is used, and every error reports byte offset, `line:col`,
 //! and structural path.
 
-use blaze_data::{Build, Int, Step, Value, write_step};
+use blaze_data::{Build, Int, Step, Value};
 use blaze_own::{Alloc, BTreeSet, String, Vec};
 
 use crate::{
-    Duplicates, Expected, Limits, ReadError, What, is_bare_key_cont, is_bare_start, is_bare_value_cont,
+    Duplicates, Expected, Limits, ReadError, What, append_path_step, is_bare_key_cont, is_bare_start, is_bare_value_cont,
     is_reserved_word, line_col,
 };
 
@@ -104,24 +104,22 @@ impl<'t, 'a> Parser<'t, 'a> {
 
     fn current_path(&self, extra_key: Option<&str>) -> String<Alloc<'a>> {
         let mut out = String::new_in(self.alloc);
-        let mut before = false;
         let len = self.frames.len();
         let mut i = 0;
         while i < len {
             match self.frames.get(i) {
                 Some(Frame::List { next_index, .. }) => {
-                    before = write_step(&mut out, Step::Index(*next_index), before).expect("String writes are infallible");
+                    append_path_step(&mut out, Step::Index(*next_index));
                 }
                 Some(Frame::Map { active_key: Some(key), .. }) => {
-                    before = write_step(&mut out, Step::Key(key.as_str()), before).expect("String writes are infallible");
+                    append_path_step(&mut out, Step::Key(key.as_str()));
                 }
                 Some(Frame::Map { active_key: None, .. }) => {}
                 Some(Frame::Table { cols, row_index, .. }) => {
-                    before = write_step(&mut out, Step::Index(*row_index), before).expect("String writes are infallible");
+                    append_path_step(&mut out, Step::Index(*row_index));
                     if let Some(Frame::TableRow { col_index, .. }) = self.frames.get(i + 1) {
                         if let Some(col_name) = cols.get(*col_index) {
-                            before = write_step(&mut out, Step::Key(col_name.as_str()), before)
-                                .expect("String writes are infallible");
+                            append_path_step(&mut out, Step::Key(col_name.as_str()));
                         }
                         i += 1;
                     }
@@ -131,7 +129,7 @@ impl<'t, 'a> Parser<'t, 'a> {
             i += 1;
         }
         if let Some(key) = extra_key {
-            write_step(&mut out, Step::Key(key), before).expect("String writes are infallible");
+            append_path_step(&mut out, Step::Key(key));
         }
         out
     }
@@ -392,11 +390,11 @@ impl<'t, 'a> Parser<'t, 'a> {
             return Err(self.unexpected(self.at, Expected::ColumnName));
         };
         let most = Limits::copied_key_budget(self.text.len());
-        if key.len() > most - self.copied_key_bytes {
-            let len = self.copied_key_bytes.saturating_add(key.len());
+        let len = self.copied_key_bytes.saturating_add(key.len());
+        if len > most {
             return Err(self.err(self.at, What::TooLarge { len, most }));
         }
-        self.copied_key_bytes += key.len();
+        self.copied_key_bytes = len;
         Ok(String::from_str_in(key.as_str(), self.alloc))
     }
 

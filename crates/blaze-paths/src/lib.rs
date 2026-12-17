@@ -47,12 +47,15 @@ impl ConstPath {
     }
 
     /// Joins a validated relative sub-path `seg` onto `self` with `/` at compile time.
+    ///
+    /// Panics for an invalid segment or if the joined path exceeds [`MAX_LEN`].
     pub const fn join(&self, seg: &str) -> Self {
         let rhs = seg.as_bytes();
         assert!(!rhs.is_empty(), "ConstPath::join segment cannot be empty");
+        // Reserve one byte for the separator before scanning or adding the suffix.
+        assert!(rhs.len() < MAX_LEN - self.len, "ConstPath::join exceeds MAX_LEN");
         validate_relative_bytes(rhs);
         let new_len = self.len + 1 + rhs.len();
-        assert!(new_len <= MAX_LEN, "ConstPath::join exceeds MAX_LEN");
         let mut buf = self.buf;
         buf[self.len] = b'/';
         let mut i = 0;
@@ -399,16 +402,15 @@ pub fn split_parent(path: &str) -> Option<(&str, &str)> {
     if path.contains('\0') {
         return None;
     }
-    let sep = if !cfg!(windows) && path.starts_with('/') {
-        path.rfind('/')?
+    let (parent, file) = if !cfg!(windows) && path.starts_with('/') {
+        path.rsplit_once('/')?
     } else {
         let separators = ['/', '\\'];
         let unc = if let Some(rest) = path.strip_prefix(r"\\?\") {
             if rest.contains('/') {
                 return None;
             }
-            let bytes = rest.as_bytes();
-            if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+            if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
                 None
             } else {
                 Some(rest.strip_prefix(r"UNC\")?)
@@ -423,13 +425,11 @@ pub fn split_parent(path: &str) -> Option<(&str, &str)> {
                 return None;
             }
         }
-        path.rfind(separators)?
+        path.rsplit_once(separators)?
     };
-    let file = &path[sep + 1..];
     if matches!(file, "" | "." | "..") {
         return None;
     }
-    let parent = &path[..sep];
     Some((parent, file))
 }
 
@@ -446,13 +446,8 @@ pub fn strip_absolute_prefix(path: &str) -> Option<&str> {
             rest.trim_start_matches('/')
         });
     }
-    let bytes = path.as_bytes();
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/')
-    {
-        return Some(path[3..].trim_start_matches(['/', '\\']));
+    if matches!(path.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic()) {
+        return Some(path.get(3..)?.trim_start_matches(['/', '\\']));
     }
     None
 }

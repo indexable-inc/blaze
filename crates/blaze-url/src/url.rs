@@ -94,11 +94,8 @@ impl Scheme {
         }
         // alloc: once per name, its text in lower case.
         let mut lower = String::with_capacity(raw.len());
-        let bytes = raw.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            lower.push(char::from(bytes[i].to_ascii_lowercase()));
-            i += 1;
+        for byte in raw.bytes() {
+            lower.push(char::from(byte.to_ascii_lowercase()));
         }
         Ok(Scheme(Arc::from(lower)))
     }
@@ -205,13 +202,12 @@ impl Url {
     pub fn parse(raw: &str) -> Result<Url, UrlError> {
         // alloc: an error's message.
         let refuse = |why| UrlError { url: raw.to_owned(), why };
-        let Some(colon) = raw.find(':') else { return Err(refuse(UrlWhy::NoScheme)) };
-        if !is_scheme(&raw[..colon]) {
+        let (name, rest) = raw.split_once(':').ok_or_else(|| refuse(UrlWhy::NoScheme))?;
+        if !is_scheme(name) {
             return Err(refuse(UrlWhy::BadScheme));
         }
         // alloc: once per name, its scheme in lower case.
-        let scheme = Scheme(Arc::from(raw[..colon].to_ascii_lowercase()));
-        let rest = &raw[colon + 1..];
+        let scheme = Scheme(Arc::from(name.to_ascii_lowercase()));
         if rest.is_empty() {
             return Err(refuse(UrlWhy::Empty));
         }
@@ -220,7 +216,7 @@ impl Url {
         }
         let (authority, tail) = if let Some(after) = rest.strip_prefix("//") {
             let end = after.find(['/', '?', '#']).unwrap_or(after.len());
-            let (authority, tail) = after.split_at(end);
+            let (authority, tail) = after.split_at_checked(end).ok_or_else(|| refuse(UrlWhy::BadAuthority))?;
             (Some(authority), tail)
         } else {
             (None, rest)

@@ -95,7 +95,9 @@ pub struct Decoder<'a, A: Allocator> {
 }
 
 /// `(new, prev)` keys' encodings compared: the rule's refusal if `new` is not after `prev`.
-fn key_order(new: &[u8], prev: &[u8]) -> Result<(), &'static str> {
+fn key_order(bytes: &[u8], start: usize, end: usize, prev: (usize, usize)) -> Result<(), &'static str> {
+    let new = bytes.get(start..end).ok_or(why::KEY_ORDER)?;
+    let prev = bytes.get(prev.0..prev.1).ok_or(why::KEY_ORDER)?;
     if prev.is_empty() {
         return Ok(());
     }
@@ -174,9 +176,11 @@ impl<'a, A: Allocator> Decoder<'a, A> {
         let (cap, reason) = self.payload_cap(why::TEXT_PAST_INPUT);
         let key = self.reader.text(cap, reason)?;
         let end = self.reader.at;
-        let Some(top) = self.stack.last_mut() else { unreachable!("a key is read in a map") };
-        let input = self.reader.input;
-        if let Err(why) = key_order(&input[start..end], &input[top.prev.0..top.prev.1]) {
+        let Some(top) = self.stack.last_mut() else {
+            self.reader.at = start;
+            return self.fail(start, why::NOT_MAP);
+        };
+        if let Err(why) = key_order(self.reader.input, start, end, top.prev) {
             self.reader.at = start;
             return self.fail(start, why);
         }
@@ -281,21 +285,23 @@ impl<'a, A: Allocator> Decoder<'a, A> {
                 return self.fail(start, why::END_IN_VALUE);
             }
         };
-        let bits = raw.iter().fold(0u64, |n, byte| (n << 8) | u64::from(*byte));
-        let low = |n: u64| u32::try_from(n).unwrap_or_else(|_| unreachable!("as many bytes as asked"));
-        let (x, refused) = match size {
-            2 => {
-                let half = u16::try_from(bits).unwrap_or_else(|_| unreachable!("two bytes"));
+        let (x, refused) = match *raw {
+            [a, b] => {
+                let half = u16::from_be_bytes([a, b]);
                 let x = write::from_half(half);
                 (x, x.is_nan() && half != write::NAN_HALF)
             }
-            4 => {
-                let x = f64::from(f32::from_bits(low(bits)));
+            [a, b, c, d] => {
+                let x = f64::from(f32::from_be_bytes([a, b, c, d]));
                 (x, x.is_nan() || write::to_half(x).is_some())
             }
-            _ => {
-                let x = f64::from_bits(bits);
+            [a, b, c, d, e, f, g, h] => {
+                let x = f64::from_be_bytes([a, b, c, d, e, f, g, h]);
                 (x, x.is_nan() || write::to_half(x).is_some() || write::to_single(x).is_some())
+            }
+            _ => {
+                self.reader.at = start;
+                return self.fail(start, why::END_IN_VALUE);
             }
         };
         if refused {
@@ -424,6 +430,17 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
         if self.written == Written::Whole {
             return self.fail(StreamWhat::AfterEnd);
         }
+        if !matches!(event, Event::Key(_) | Event::EndList | Event::EndMap) {
+            match self.stack.last_mut() {
+                Some(top) if top.due == Due::Key => return self.fail(StreamWhat::KeyDue),
+                Some(top) => {
+                    let Some(left) = top.left.checked_sub(1) else { return self.fail(StreamWhat::TooMany) };
+                    top.left = left;
+                    top.due = top.due.after_item();
+                }
+                None => {}
+            }
+        }
         match *event {
             Event::EndList | Event::EndMap => {
                 let map = matches!(event, Event::EndMap);
@@ -450,7 +467,7 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
                 write::text(self.out, key);
                 let end = self.out.len();
                 let bytes = self.out.as_slice();
-                if let Err(why) = key_order(&bytes[start..end], &bytes[top.prev.0..top.prev.1]) {
+                if let Err(why) = key_order(bytes, start, end, top.prev) {
                     self.out.truncate(start);
                     let what = if why == why::KEY_TWICE { StreamWhat::KeyTwice } else { StreamWhat::KeyOrder };
                     return self.fail(what);
@@ -459,19 +476,6 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
                 top.due = Due::Value;
                 return Ok(());
             }
-            Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Bytes(_)
-            | Event::Text(_) | Event::StartList { .. } | Event::StartMap { .. } => {}
-        }
-        match self.stack.last_mut() {
-            Some(top) if top.due == Due::Key => return self.fail(StreamWhat::KeyDue),
-            Some(top) if top.left == 0 => return self.fail(StreamWhat::TooMany),
-            Some(top) => {
-                top.left -= 1;
-                top.due = top.due.after_item();
-            }
-            None => {}
-        }
-        match *event {
             Event::Null => write::null(self.out),
             Event::Bool(b) => write::boolean(self.out, b),
             Event::Int(n) => write::int(self.out, n),
@@ -486,7 +490,6 @@ impl<'o, A: Allocator, S: Allocator> Encoder<'o, A, S> {
                 write::map(self.out, wide(len));
                 self.stack.push(Frame { left: len, due: Due::opened(true), prev: (0, 0) });
             }
-            Event::Key(_) | Event::EndList | Event::EndMap => unreachable!("handled above"),
         }
         self.written = Written::after(self.stack.is_empty());
         Ok(())

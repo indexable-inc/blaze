@@ -148,6 +148,11 @@ struct Parts<'a> {
     body: &'a [u8],
 }
 
+/// Arrow bitmaps are least significant bit first, with padding after the last row.
+fn bitmap(bytes: &[u8], rows: usize) -> impl Iterator<Item = bool> + '_ {
+    bytes.iter().flat_map(|&byte| (0..8).map(move |shift| byte >> shift & 1 == 1)).take(rows)
+}
+
 impl<'a> Parts<'a> {
     fn of(record: Tab<'a>, body: &'a [u8]) -> Result<Parts<'a>, IpcError> {
         if record.table(3)?.is_some() {
@@ -197,8 +202,8 @@ impl<'a> Parts<'a> {
             return Err(IpcError::Corrupt { field: Some(field), what: "a bitmap shorter than its rows" });
         }
         let mut out = Vec::with_capacity_in(rows.min(4096), alloc.clone());
-        for row in 0..rows {
-            out.push(bytes[row / 8] >> (row % 8) & 1 == 1);
+        for bit in bitmap(bytes, rows) {
+            out.push(bit);
         }
         Ok(out)
     }
@@ -208,7 +213,7 @@ impl<'a> Parts<'a> {
         if nulls == 0 {
             let bytes = self.buffer(field)?;
             if !bytes.is_empty() {
-                if bytes.len() < rows.div_ceil(8) || (0..rows).any(|row| bytes[row / 8] >> (row % 8) & 1 == 0) {
+                if bytes.len() < rows.div_ceil(8) || bitmap(bytes, rows).any(|bit| !bit) {
                     return Err(IpcError::Corrupt { field: Some(field), what: "invalid bitmap for an all-valid field" });
                 }
             }
@@ -274,15 +279,13 @@ impl<'a> Parts<'a> {
         dicts: &[(i64, Texts<A>)],
         alloc: &A,
     ) -> Result<Values<A>, IpcError> {
-        let int = |raw: &[u8], signed: bool| -> i128 {
-            let mut bytes = [0u8; 16];
-            bytes[..raw.len()].copy_from_slice(raw);
-            if signed && raw.last().is_some_and(|it| it & 0x80 != 0) {
-                bytes[raw.len()..].fill(0xFF);
-            }
-            i128::from_le_bytes(bytes)
-        };
         let corrupt = IpcError::Corrupt { field: Some(field), what: "an integer past its column's type" };
+        let int = |raw: &[u8], signed: bool| -> Result<i128, IpcError> {
+            let negative = signed && raw.last().is_some_and(|it| it & 0x80 != 0);
+            let mut bytes = [if negative { 0xFF } else { 0 }; 16];
+            bytes.get_mut(..raw.len()).ok_or(corrupt)?.copy_from_slice(raw);
+            Ok(i128::from_le_bytes(bytes))
+        };
         let key_validity = if matches!(phys, Phys::Dict { .. }) { valid } else { None };
         macro_rules! ints {
             ($n:literal, $signed:expr, $t:ty, $v:ident) => {{
@@ -290,10 +293,14 @@ impl<'a> Parts<'a> {
                 let mut out = Vec::with_capacity_in(count.min(4096), alloc.clone());
                 for (row, raw) in values.enumerate() {
                     // A null dictionary slot has no specified physical index.
-                    if key_validity.is_some_and(|bits| !bits[row]) {
+                    let present = match key_validity {
+                        Some(bits) => *bits.get(row).ok_or(IpcError::Corrupt { field: Some(field), what: "missing dictionary validity bit" })?,
+                        None => true,
+                    };
+                    if !present {
                         out.push(0);
                     } else {
-                        out.push(<$t>::try_from(int(&raw, $signed)).map_err(|_| corrupt)?);
+                        out.push(<$t>::try_from(int(&raw, $signed)?).map_err(|_| corrupt)?);
                     }
                 }
                 Values::$v(out)
@@ -596,39 +603,53 @@ pub fn read_file<A: Allocator + Clone>(bytes: &[u8], alloc: A) -> Result<Read<A>
     }
     let len_at = bytes.len() - 10;
     let len = usize::try_from(i32_of(bytes, len_at)?).map_err(|_| IpcError::NotArrow { why: "a negative footer length" })?;
-    let start = len_at.checked_sub(len).filter(|it| *it >= 8).ok_or(IpcError::NotArrow { why: "a footer longer than the file" })?;
-    let footer = Tab::root(&bytes[start..len_at])?;
+    let too_long = IpcError::NotArrow { why: "a footer longer than the file" };
+    let start = len_at.checked_sub(len).filter(|it| *it >= 8).ok_or(too_long)?;
+    let footer = Tab::root(bytes.get(start..len_at).ok_or(too_long)?)?;
     let schema = footer.table(1)?.ok_or(IpcError::NotArrow { why: "a footer with no schema" })?;
     let schema = read_schema(schema, &alloc)?;
     let mut dicts = Vec::new_in(alloc.clone());
     let mut batches = Vec::new_in(alloc.clone());
-    let mut previous_end = 8;
+    let bad = IpcError::NotArrow { why: "invalid block lengths or offset" };
+    let mut blocks_in_order = Vec::new_in(alloc.clone());
+    let mut ranges = Vec::new_in(alloc.clone());
     for (slot, want) in [(2, header::DICTIONARY), (3, header::RECORD)] {
         let blocks = footer.structs(slot, 24)?;
         for block in blocks.chunks_exact(24) {
             let offset = usize::try_from(i64_of(block, 0)?).map_err(|_| IpcError::NotArrow { why: "a block at a negative offset" })?;
-            let bad = IpcError::NotArrow { why: "invalid block lengths or offset" };
             let metadata = usize::try_from(i32_of(block, 8)?).map_err(|_| bad)?;
             let body_len = usize::try_from(i64_of(block, 16)?).map_err(|_| bad)?;
             let end = offset.checked_add(metadata).and_then(|at| at.checked_add(body_len)).ok_or(bad)?;
-            if offset < previous_end || end > start {
+            if offset < 8 || end > start {
                 return Err(bad);
             }
-            previous_end = end;
-            let (message, next) = raw(&bytes[..end], offset)?;
-            let Raw::Message { tag, header: Some(header), body } = message else {
-                return Err(IpcError::Corrupt { field: None, what: "a block that is no message" });
-            };
-            if next != end || body.len() != body_len {
-                return Err(bad);
-            }
-            if tag != want {
-                return Err(IpcError::Corrupt { field: None, what: "a block of another message than its list's" });
-            }
-            match tag {
-                header::DICTIONARY => dictionary(&schema, &mut dicts, header, body, &alloc)?,
-                _ => batches.push(record(&schema, &dicts, header, body, &alloc)?),
-            }
+            blocks_in_order.push((offset, end, body_len, want));
+            ranges.push((offset, end));
+        }
+    }
+    ranges.sort_unstable();
+    let mut previous_end = 8;
+    for &(offset, end) in ranges.iter() {
+        if offset < previous_end {
+            return Err(bad);
+        }
+        previous_end = end;
+    }
+    for &(offset, end, body_len, want) in blocks_in_order.iter() {
+        let (message, next) = raw(bytes.get(..end).ok_or(bad)?, offset)?;
+        let Raw::Message { tag, header: Some(header), body } = message else {
+            return Err(IpcError::Corrupt { field: None, what: "a block that is no message" });
+        };
+        if next != end || body.len() != body_len {
+            return Err(bad);
+        }
+        if tag != want {
+            return Err(IpcError::Corrupt { field: None, what: "a block of another message than its list's" });
+        }
+        if tag == header::DICTIONARY {
+            dictionary(&schema, &mut dicts, header, body, &alloc)?;
+        } else {
+            batches.push(record(&schema, &dicts, header, body, &alloc)?);
         }
     }
     Ok(Read { fields: schema.fields, metadata: schema.metadata, batches })

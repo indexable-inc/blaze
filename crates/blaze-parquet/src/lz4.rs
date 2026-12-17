@@ -144,27 +144,34 @@ pub(crate) fn walk(input: &[u8], size: usize, mut output: Option<&mut [u8]>) -> 
             }
             break;
         }
-        let offset = input.get(i..i + 2).ok_or(Corrupt("an offset past the block"))?;
-        let offset = usize::from(u16::from_le_bytes([offset[0], offset[1]]));
-        i += 2;
-        if offset == 0 || offset > o {
+        let raw = input.get(i..).and_then(|rest| rest.first_chunk::<2>()).ok_or(Corrupt("an offset past the block"))?;
+        let offset = usize::from(u16::from_le_bytes(*raw));
+        i = i.checked_add(2).ok_or(Corrupt("an offset past the block"))?;
+        let from = o.checked_sub(offset).ok_or(Corrupt("a match before the page's start"))?;
+        if offset == 0 {
             return Err(Corrupt("a match before the page's start"));
         }
         let len = read_length(input, &mut i, usize::from(token & 15))?.checked_add(4).ok_or(Corrupt("a match past memory"))?;
-        if size - o < MATCH_ROOM || len > size - o - LAST_LITERALS {
+        let next = o.checked_add(len).ok_or(Corrupt("a match past the page's size"))?;
+        if size.checked_sub(o).is_none_or(|room| room < MATCH_ROOM)
+            || size.checked_sub(next).is_none_or(|room| room < LAST_LITERALS)
+        {
             return Err(Corrupt("a match past the page's size"));
         }
         if let Some(out) = output.as_deref_mut() {
-            let page = out.get_mut(..o + len).ok_or(Corrupt("a match past output"))?;
+            let page = out.get_mut(..next).ok_or(Corrupt("a match past output"))?;
+            let (history, dest) = page.split_at_mut_checked(o).ok_or(Corrupt("a match past output"))?;
+            let pattern = history.get(from..).ok_or(Corrupt("a match before the page's start"))?;
             if offset >= len {
-                page.copy_within(o - offset..o - offset + len, o);
+                dest.copy_from_slice(pattern.get(..len).ok_or(Corrupt("a match past output"))?);
             } else {
-                for at in o..o + len {
-                    page[at] = page[at - offset];
+                // Overlap repeats the offset bytes immediately preceding the match.
+                for (byte, &value) in dest.iter_mut().zip(pattern.iter().cycle()) {
+                    *byte = value;
                 }
             }
         }
-        o += len;
+        o = next;
     }
     if o != size {
         return Err(Corrupt("a block of fewer bytes than the page's size"));

@@ -10,7 +10,7 @@
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
-use core::{fmt, mem};
+use core::{fmt, mem, ops::ControlFlow};
 
 use blaze_own::{
     AllocFailure, String, Vec,
@@ -51,6 +51,16 @@ impl<A: Allocator> Map<A> {
         }
     }
 
+    pub(crate) fn try_with_capacity_in(capacity: usize, alloc: A) -> Result<Map<A>, AllocFailure>
+    where
+        A: Clone,
+    {
+        Ok(Map {
+            entries: Vec::try_with_capacity_in(capacity, alloc.clone())?,
+            order: Vec::try_with_capacity_in(capacity, alloc)?,
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -65,17 +75,12 @@ impl<A: Allocator> Map<A> {
     }
 
     pub fn get(&self, key: &str) -> Option<&Value<A>> {
-        self.find(key).ok().map(|slot| &self.entries[self.order[slot]].1)
+        self.entry_at(self.position(key)?).map(|(_, value)| value)
     }
 
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value<A>> {
-        match self.find(key) {
-            Ok(slot) => {
-                let index = self.order[slot];
-                Some(&mut self.entries[index].1)
-            }
-            Err(_) => None,
-        }
+        let index = self.position(key)?;
+        self.entries.get_mut(index).map(|(_, value)| value)
     }
 
     pub fn contains_key(&self, key: &str) -> bool {
@@ -84,7 +89,7 @@ impl<A: Allocator> Map<A> {
 
     /// The insertion index of `key`'s entry.
     pub fn position(&self, key: &str) -> Option<usize> {
-        self.find(key).ok().map(|slot| self.order[slot])
+        self.order.get(self.find(key).ok()?).copied()
     }
 
     /// `key` set to `value`: a new key goes last in insertion order; a present one keeps its
@@ -188,8 +193,7 @@ impl<A: Allocator> Map<A> {
     /// an iterator.
     pub fn sorted_at(&self, index: usize) -> Option<(&str, &Value<A>)> {
         let &i = self.order.get(index)?;
-        let (k, v) = &self.entries[i];
-        Some((k.as_str(), v))
+        self.entry_at(i)
     }
 
     /// All entries taken out, leaving this map empty in the same allocator.
@@ -215,10 +219,15 @@ impl<A: Allocator> Map<A> {
 
     pub fn copy_in<B: Allocator + Clone>(&self, alloc: B) -> Map<B> {
         let mut copy = MapCopy::new_in(self, alloc.clone());
-        for (_, value) in self.entries.iter() {
-            copy.push(value.copy_in(alloc.clone()));
+        loop {
+            match copy.next_entry() {
+                ControlFlow::Break(map) => return map,
+                ControlFlow::Continue((mut prefix, key, value)) => {
+                    prefix.push(key, value.copy_in(alloc.clone()));
+                    copy = prefix;
+                }
+            }
         }
-        copy.finish()
     }
 }
 
@@ -233,17 +242,19 @@ impl<'v, A: Allocator, B: Allocator + Clone> MapCopy<'v, A, B> {
         Self { source, entries: Vec::with_capacity_in(source.len(), alloc) }
     }
 
-    pub(crate) fn push(&mut self, value: Value<B>) {
-        let key = &self.source.entries[self.entries.len()].0;
-        let key = String::from_str_in(key.as_str(), self.entries.allocator().clone());
+    pub(crate) fn push(&mut self, key: &str, value: Value<B>) {
+        let key = String::from_str_in(key, self.entries.allocator().clone());
         self.entries.push((key, value));
     }
 
-    pub(crate) fn finish(self) -> Map<B> {
-        assert_eq!(self.entries.len(), self.source.len());
+    /// Advance one source entry. Only exhaustion publishes the sorted index.
+    pub(crate) fn next_entry(self) -> ControlFlow<Map<B>, (Self, &'v str, &'v Value<A>)> {
+        if let Some((key, value)) = self.source.entry_at(self.entries.len()) {
+            return ControlFlow::Continue((self, key, value));
+        }
         let mut order = Vec::with_capacity_in(self.source.len(), self.entries.allocator().clone());
         order.extend_from_slice(self.source.order.as_slice());
-        Map { entries: self.entries, order }
+        ControlFlow::Break(Map { entries: self.entries, order })
     }
 }
 

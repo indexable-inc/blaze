@@ -63,11 +63,15 @@ pub struct Hmac {
 impl Hmac {
     pub fn new(key: &[u8]) -> Hmac {
         let mut block = [0u8; BLOCK];
-        if key.len() > block.len() {
-            let hashed = digest(key);
-            block[..hashed.len()].copy_from_slice(&hashed);
+        let hashed;
+        let key = if key.len() > block.len() {
+            hashed = digest(key);
+            hashed.as_slice()
         } else {
-            block[..key.len()].copy_from_slice(key);
+            key
+        };
+        for (slot, byte) in block.iter_mut().zip(key) {
+            *slot = *byte;
         }
         let mut inner_pad = [0u8; BLOCK];
         let mut outer_pad = [0u8; BLOCK];
@@ -225,33 +229,34 @@ pub fn client_final<A: Allocator>(
     out: &mut Vec<u8, A>,
 ) -> Result<[u8; 32], AuthError> {
     let first = server_first(server_first_message, client_nonce)?;
-    let salt = first.salt.get(..first.salt_len).unwrap_or(&[]);
+    let salt = first.salt.get(..first.salt_len).ok_or(AuthError::ServerFirst {
+        what: "has a salt longer than the decoded salt buffer",
+    })?;
     let salted = pbkdf2(password, salt, first.iterations);
     let salted_mac = Hmac::new(&salted);
     let client_key = salted_mac.mac(&[b"Client Key"]);
     let stored_key = digest(&client_key);
     let server_key = salted_mac.mac(&[b"Server Key"]);
 
-    let start = out.len();
     // `biws` is base64 of the GS2 header `n,,`.
-    out.extend_from_slice(b"c=biws,r=");
-    out.extend_from_slice(first.nonce);
-    let without_proof = out.get(start..).unwrap_or(&[]);
-    let auth_message: [&[u8]; 5] =
-        [client_first_bare, b",", server_first_message, b",", without_proof];
+    let head = b"c=biws,r=";
+    let auth_message: [&[u8]; 6] =
+        [client_first_bare, b",", server_first_message, b",", head, first.nonce];
     let client_signature = Hmac::new(&stored_key).mac(&auth_message);
     let server_signature = Hmac::new(&server_key).mac(&auth_message);
     let mut proof = client_key;
     for (p, s) in proof.iter_mut().zip(&client_signature) {
         *p ^= s;
     }
-    out.extend_from_slice(b",p=");
-    // 32 bytes are 44 symbols, padded.
+    // A padded 32-byte proof occupies exactly 44 base64 symbols.
     let mut proof_text = [0u8; 44];
-    match STANDARD.encode_into(&proof, &mut proof_text) {
-        Ok(n) => out.extend_from_slice(&proof_text[..n]),
-        Err(small) => unreachable!("44 symbols hold a 32-byte proof: {small}"),
+    if !matches!(STANDARD.encode_into(&proof, &mut proof_text), Ok(44)) {
+        return Err(AuthError::ServerFirst { what: "could not be answered with a SCRAM proof" });
     }
+    out.extend_from_slice(head);
+    out.extend_from_slice(first.nonce);
+    out.extend_from_slice(b",p=");
+    out.extend_from_slice(&proof_text);
     Ok(server_signature)
 }
 
