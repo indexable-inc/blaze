@@ -6,7 +6,7 @@
 mod one_edit;
 
 use blaze_own::text::format_into;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, FixedString};
 
 use super::push_json_str;
 use crate::html::{HtmlDoc, write_escaped, write_href};
@@ -152,6 +152,10 @@ fn write_fmt_ms<'a>(out: &mut RenderBuffer<'a>, ms: u32) {
 
 fn speedup(row: &SpeedRow) -> u32 {
     (row.cargo_ms + row.blaze_ms / 2) / row.blaze_ms
+}
+
+fn write_speedup(out: &mut RenderBuffer<'_>, ratio: u32) {
+    format_into(out, format_args!("{ratio}×"));
 }
 
 fn write_bar_pct<'a>(out: &mut RenderBuffer<'a>, ms: u32, scale: u32) {
@@ -343,7 +347,6 @@ pub(crate) fn render_home<'a>(
     inputs: &BuildInputs<'_>,
     alloc: Alloc<'a>,
 ) -> Result<RenderBuffer<'a>, SiteGenError> {
-    let mut doc = HtmlDoc::new_in(32 * 1024, alloc);
     let page_title = "blaze: the Rust compiler built for AI agents";
     let mut min_speedup = u32::MAX;
     let mut max_speedup = 0;
@@ -354,9 +357,10 @@ pub(crate) fn render_home<'a>(
         max_speedup = max_speedup.max(ratio);
         max_ms = max_ms.max(row.cargo_ms);
     }
-    let mut description = RenderBuffer::new_in(110, alloc);
+    let mut description = FixedString::<128>::new();
     format_into(&mut description, format_args!("Across six projects, median warm rebuilds were {min_speedup}× to {max_speedup}× faster with Blaze than with Cargo."));
-    let desc = description.as_str()?;
+    let desc = description.text().map_err(|_| SiteGenError::InvalidData { what: "homepage description exceeds 128 bytes" })?;
+    let mut doc = HtmlDoc::new_in(32 * 1024, alloc);
 
     doc.raw("<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n")
         .meta("viewport", "width=device-width, initial-scale=1")
@@ -411,7 +415,11 @@ pub(crate) fn render_home<'a>(
     doc.raw(r#"<button type="button" class="print-sound" aria-pressed="false" aria-label="Scene sound"><svg width="18" height="18" viewBox="0 0 12 12" aria-hidden="true" fill="currentColor" shape-rendering="crispEdges"><path d="M0 4h2V3h1V2h1V1h2v10H4v-1H3V9H2V8H0z"/><path class="muted" d="M7 4h1v1H7zm3 0h1v1h-1zM8 5h2v2H8zM7 7h1v1H7zm3 0h1v1h-1z"/><path class="audible" d="M7 4h1v4H7zM9 2h1v1H9zm1 1h1v1h-1zm1 1h1v4h-1zm-1 4h1v1h-1zM9 9h1v1H9z"/></svg>Sound</button>"#);
     write_dither(&mut doc.buf, "dither-hero", "page");
     doc.raw("<div class=\"hero-words\"><h1 class=\"title\"><span>The Rust compiler built for AI agents.</span></h1><p class=\"hero-sub\">");
-    format_into(&mut doc.buf, format_args!(r##"Across six projects, median warm rebuilds were <a href="#proof">{min_speedup}× to {max_speedup}× faster</a> with Blaze than with Cargo.</p><div class="hero-dock">"##));
+    doc.raw("Across six projects, median warm rebuilds were <a href=\"#proof\">");
+    write_speedup(&mut doc.buf, min_speedup);
+    doc.raw(" to ");
+    write_speedup(&mut doc.buf, max_speedup);
+    doc.raw(" faster</a> with Blaze than with Cargo.</p><div class=\"hero-dock\">");
     write_install_block(&mut doc.buf, served, "top");
     doc.raw("<nav class=\"paths\" aria-label=\"Start here\"><a class=\"path\" href=\"#instant\">");
     write_px(&mut doc.buf, "px-play", 10, 18, "path-cur");
@@ -425,7 +433,9 @@ pub(crate) fn render_home<'a>(
 
     // Scoreboard
     doc.raw("<section class=\"score\" id=\"proof\" aria-labelledby=\"proof-heading\"><header class=\"score-head\"><h2 class=\"view-title score-claim\" id=\"proof-heading\">How fast is a <span>one-function</span> edit?</h2><p class=\"score-example\">We added an unused local variable to one function in each of six projects. With warm caches, Blaze’s median speedup over Cargo was <strong>");
-    format_into(&mut doc.buf, format_args!("{min_speedup}\u{00d7} to {max_speedup}\u{00d7}"));
+    write_speedup(&mut doc.buf, min_speedup);
+    doc.raw(" to ");
+    write_speedup(&mut doc.buf, max_speedup);
     doc.raw("</strong>.</p></header>");
     doc.raw("<div class=\"board machine\" data-score data-first=\"");
     doc.raw(HELIX.label);
@@ -439,7 +449,9 @@ pub(crate) fn render_home<'a>(
         write_fmt_ms(&mut doc.buf, row.cargo_ms);
         doc.raw(". Blaze ");
         write_fmt_ms(&mut doc.buf, row.blaze_ms);
-        format_into(&mut doc.buf, format_args!(". {ratio}\u{00d7} faster.\">"));
+        doc.raw(". ");
+        write_speedup(&mut doc.buf, ratio);
+        doc.raw(" faster.\">");
         write_px(&mut doc.buf, "px-play", 10, 18, "pick-cur");
         format_into(&mut doc.buf, format_args!("<span class=\"pick-name\" title=\"{}\">{}</span><span class=\"pick-bars\"><svg class=\"pick-speed\" aria-hidden=\"true\"><rect fill=\"url(#fire-bar)\" width=\"",
             row.note, row.label
@@ -453,7 +465,9 @@ pub(crate) fn render_home<'a>(
         write_fmt_ms(&mut doc.buf, row.cargo_ms);
         doc.raw("</span><span data-v=\"cargo\"></span></span><span class=\"pick-b\"><span class=\"sr\">Blaze </span><span class=\"pick-final\">");
         write_fmt_ms(&mut doc.buf, row.blaze_ms);
-        format_into(&mut doc.buf, format_args!("</span><span data-v=\"blaze\"></span></span><span class=\"pick-x\">{ratio}\u{00d7}</span></button>"));
+        doc.raw("</span><span data-v=\"blaze\"></span></span><span class=\"pick-x\">");
+        write_speedup(&mut doc.buf, ratio);
+        doc.raw("</span></button>");
     }
     doc.raw("</div><div class=\"board-run\" hidden><button type=\"button\" class=\"run-btn\" data-run aria-describedby=\"replay-hint\">");
     write_px(&mut doc.buf, "px-play", 10, 18, "run-ico");
