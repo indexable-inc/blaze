@@ -1738,7 +1738,7 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
         crate::check::visit_parts(&tree, &Aabb3::new(centroid, centroid), &mut radius, &mut |index, _| {
             let ri = local[index].0;
             if let MaterialRule::Region(fr) = regions[ri].rule {
-                if winner.is_none_or(|previous| ri > previous) {
+                if winner.map_or(true, |previous| ri > previous) {
                     charge()?;
                     if fr.contains(centroid) {
                         winner = Some(ri);

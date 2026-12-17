@@ -694,11 +694,11 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
         let here = format!("materials[{m}]");
         let bad = |why| Invalid::Field { at: here.clone(), why };
         if let Some(pbr) = material.get("pbrMetallicRoughness") {
-            if !numbers(pbr, "baseColorFactor", &here)?.is_none_or(|c| c.len() == 4 && in_unit(&c)) {
+            if !numbers(pbr, "baseColorFactor", &here)?.map_or(true, |c| c.len() == 4 && in_unit(&c)) {
                 return Err(bad("baseColorFactor"));
             }
             for key in ["metallicFactor", "roughnessFactor"] {
-                if !pbr.get(key).is_none_or(|x| x.as_f64().is_some_and(|x| in_unit(&[x]))) {
+                if !pbr.get(key).map_or(true, |x| x.as_f64().is_some_and(|x| in_unit(&[x]))) {
                     return Err(bad("a factor outside 0 to 1"));
                 }
             }
@@ -716,7 +716,7 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
                 return Err(bad("normalTexture.scale"));
             }
         }
-        if !numbers(material, "emissiveFactor", &here)?.is_none_or(|e| e.len() == 3 && in_unit(&e)) {
+        if !numbers(material, "emissiveFactor", &here)?.map_or(true, |e| e.len() == 3 && in_unit(&e)) {
             return Err(bad("emissiveFactor"));
         }
         if let Some(extensions) = material.get("extensions").and_then(|x| x.as_map()) {

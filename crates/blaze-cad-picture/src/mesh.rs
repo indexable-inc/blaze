@@ -1497,7 +1497,7 @@ impl MeshBvhRef<'_> {
         let mut stack = [0u32; 64];
         let mut sp = 0usize;
         stats.boxes = stats.boxes.saturating_add(1);
-        if slab(&self.nodes[0].bounds, origin, dir).is_none_or(|(t0, _)| t0 > best_t) {
+        if slab(&self.nodes[0].bounds, origin, dir).map_or(true, |(t0, _)| t0 > best_t) {
             return None;
         }
         stack[sp] = 0;

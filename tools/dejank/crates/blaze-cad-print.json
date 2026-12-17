@@ -1,7 +1,7 @@
 {
   "crate": "blaze-cad-print",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4083,
   "fixed": [
     {
@@ -74,6 +74,8 @@
     "Aggregate DFM and heatmap wall severity share identical thresholds, and nonzero heatmap sample budgets fail explicitly when exceeded (#3916).",
     "Preserves #![no_std] and #![forbid(unsafe_code)]; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
     "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive.",
-    "H230 (#4083) audited bit-for-bit determinism, cross-crate signature parity, and Stage-0 compatibility; fixed minimum filament-swap calculation in dfm.rs (source-only audit; build/tests deferred per Horde directive)."
+    "H230 (#4083) audited bit-for-bit determinism, cross-crate signature parity, and Stage-0 compatibility; fixed minimum filament-swap calculation in dfm.rs (source-only audit; build/tests deferred per Horde directive).",
+    "H255 (P2) Replace cast_signed in coordinate decoding. Reinterpret the u64 bits with native-endian bytes before subtracting the signed offset. Reviewed lib.rs.",
+    "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests."
   ]
 }

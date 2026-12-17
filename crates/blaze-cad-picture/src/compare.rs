@@ -170,7 +170,7 @@ pub fn compose_grid<'a>(
     }
 
     let cols_eff = cols.min(count_u32);
-    let rows = count_u32.div_ceil(cols_eff);
+    let rows = count_u32 / cols_eff + u32::from(count_u32 % cols_eff != 0);
     let border2 = PANEL_BORDER_PX * 2;
 
     let col_width = |c: u32| -> u32 {

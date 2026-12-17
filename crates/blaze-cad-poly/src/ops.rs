@@ -1448,8 +1448,8 @@ pub fn bevel_edges(
                 let a1 = edge_arc_v1[idx(e)];
                 // Each endpoint must have a complete inclusive profile in arc_verts.
                 let arc_len = u32_len(arc_verts.len());
-                if a0.checked_add(segments).is_none_or(|last| last >= arc_len)
-                    || a1.checked_add(segments).is_none_or(|last| last >= arc_len)
+                if a0.checked_add(segments).map_or(true, |last| last >= arc_len)
+                    || a1.checked_add(segments).map_or(true, |last| last >= arc_len)
                 {
                     failed = Some(PolyError::NonManifoldVertex);
                     break;
@@ -1603,7 +1603,7 @@ fn subsurf_one_level(
     let ec = adj.edge_count();
 
     // New vertex IDs are laid out as old vertices, edge points, then face points.
-    if vc.checked_add(ec).and_then(|n| n.checked_add(fc)).is_none_or(|n| idx(n) > MAX_MESH_ITEMS) {
+    if vc.checked_add(ec).and_then(|n| n.checked_add(fc)).map_or(true, |n| idx(n) > MAX_MESH_ITEMS) {
         adj.free(scratch);
         return Err(PolyError::InvalidParameter);
     }
@@ -1998,7 +1998,7 @@ pub fn subsurf(
     // These disjoint slices partition the mesh's bounded corner buffer.
     let corners: usize = (0..mesh.face_count()).map(|f| mesh.face_vertices(f).len()).sum();
     let final_corners = 4usize.checked_pow(levels).and_then(|factor| corners.checked_mul(factor));
-    if final_corners.is_none_or(|n| n > MAX_MESH_ITEMS) {
+    if final_corners.map_or(true, |n| n > MAX_MESH_ITEMS) {
         return Err(PolyError::InvalidParameter);
     }
 
@@ -2751,7 +2751,7 @@ fn cap_planar_boundaries(
         let mut hole_owner: CompactVec<usize> = with alloc = scratch {
             // Containment may visit every boundary vertex for each hole. Budget
             // the same quadratic work as triangulating one maximum-size ring.
-            if num_loops.checked_mul(total_lv).is_none_or(|work| work > MAX_RING_VERTICES * MAX_RING_VERTICES) {
+            if num_loops.checked_mul(total_lv).map_or(true, |work| work > MAX_RING_VERTICES * MAX_RING_VERTICES) {
                 loop_area.free();
                 pts2.free();
                 loop_verts.free();

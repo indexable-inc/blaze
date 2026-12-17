@@ -725,7 +725,7 @@ pub fn check_camera_fidelity_planted<'a>(
                                 function: "check_camera_fidelity", arg: "silhouette", accepted: "finite pixel displacement",
                             });
                         }
-                        if edge_best.is_none_or(|b| shift_px > b.shift_px) {
+                        if edge_best.map_or(true, |b| shift_px > b.shift_px) {
                             edge_best = Some(SilhouetteShift {
                                 camera: frame.name,
                                 lod: lod_u32,
@@ -811,7 +811,7 @@ pub fn check_camera_fidelity_planted<'a>(
                     true
                 } else {
                     projected_stroke_px >= o.min_decal_stroke_px
-                        && texels_per_screen_px.is_none_or(|r| r >= o.min_decal_texel_ratio)
+                        && texels_per_screen_px.map_or(true, |r| r >= o.min_decal_texel_ratio)
                 };
                 if !legible {
                     decals_broken = decals_broken.saturating_add(1);

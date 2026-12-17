@@ -602,7 +602,7 @@ impl<'a> TileManager<'a> {
             // Strongly prefer panes sharing an edge (positive perpendicular overlap), then closest distance.
             let penalty = if overlap { 0.0 } else { 10_000.0 };
             let score = penalty + primary * 8.0 + perp;
-            if best.is_none_or(|(_, bs)| score < bs) {
+            if best.map_or(true, |(_, bs)| score < bs) {
                 best = Some((cand.pane, score));
             }
         }

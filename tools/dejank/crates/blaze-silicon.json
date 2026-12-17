@@ -1,7 +1,7 @@
 {
   "crate": "blaze-silicon",
   "status": "clean",
-  "wave": 4,
+  "wave": 5,
   "last_pr": 4083,
   "fixed": [
     {
@@ -60,6 +60,7 @@
       ]
     },
     {
+      "pr": 4025,
       "lane": "H173",
       "severity": "P0",
       "summary": "Close the Metal unified-memory release-by-ID hole and harden mapped buffers and native resource ownership.",
@@ -110,6 +111,8 @@
     "H118 source audit — Shared MetalBuffer host/device exclusion is enforced by construction via atomic host-guard + unscoped-read latch (&mut reclaim) + zero-heap async GPU lease tracking without breaking external gpu examples.",
     "H173 source audit — Metal zero-copy access uses with_unified_bytes and with_unified_bytes_mut, including through GpuBuf typed callbacks. The #4004 guard constructors are private and rely on public ID-based release, so Metal inherits refusal for guard-returning views. Legacy release hooks cannot affect a scoped reservation.",
     "H173 reviewed macOS and portable source paths, including accelerator.rs. Objective-C BOOL and CoreGraphics boolean_t follow their distinct architecture-specific SDK definitions. Shader code must respect resource declarations and bounds. No compilation, Miri, tests or native execution ran.",
-    "H230 (#4083) audited Metal command/pipeline/resource lifetime safety, determinism, workspace signature parity, and Stage-0 compatibility; hardened device-ownership/aliasing/hazard/VRAM/ZST-root checks and removed Stage-0 slice/alignment traps (source-only audit; build/tests deferred per Horde directive)."
+    "H230 (#4083) audited Metal command/pipeline/resource lifetime safety, determinism, workspace signature parity, and Stage-0 compatibility; hardened device-ownership/aliasing/hazard/VRAM/ZST-root checks and removed Stage-0 slice/alignment traps (source-only audit; build/tests deferred per Horde directive).",
+    "H255 (P2) Migrate the Metal zero-copy test to scoped GPU access and remove Stage-0 incompatibilities. Check exact length errors for shared and mutable byte callbacks and reacquire the same mapping for writing after nested reads end. Replace five array chunk calls with exact chunk iterators, four divisibility checks with remainders, two ceiling divisions with overflow-safe quotient and remainder arithmetic, and one Option check with map_or. Reviewed abi_driver.rs, ane.rs, gpu_backend.rs, metal.rs, probe_live.rs, tests.rs.",
+    "H255 source audit — 0 release_unified_slice callers remain in blaze-silicon and 0 borrow_unified_bytes callers remain, including mutable variants. Verification was static only. No compilation or tests ran."
   ]
 }

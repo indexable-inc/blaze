@@ -453,7 +453,7 @@ pub fn resolve_root_offset(
         msg.push_usize(frame_len_bytes);
         return Err(SiliconError::InvalidArgument(msg));
     }
-    if !offset.is_multiple_of(4) {
+    if offset % 4 != 0 {
         let mut msg = ErrorMsg::from_str_trunc("root offset ");
         msg.push_usize(offset);
         msg.push_str(" is not 4-byte aligned for Metal buffer(0) binding");

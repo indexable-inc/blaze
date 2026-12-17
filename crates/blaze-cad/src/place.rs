@@ -850,7 +850,8 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     let max_y = b.hi.y + margin_m;
 
     let cells = |span: f64| -> Result<u64, ModelError> {
-        Ok(checked_m(span)?.as_nm().unsigned_abs().div_ceil(step_nm).max(1))
+        let span_nm = checked_m(span)?.as_nm().unsigned_abs();
+        Ok((span_nm / step_nm + u64::from(span_nm % step_nm != 0)).max(1))
     };
     let cells_x = cells(max_x - min_x)?;
     let cells_y = cells(max_y - min_y)?;

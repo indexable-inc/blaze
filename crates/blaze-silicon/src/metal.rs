@@ -1924,7 +1924,7 @@ impl MetalBuffer {
         let size = core::mem::size_of::<T>();
         let ptr = self.contents().cast::<T>();
         if size == 0 || self.len_bytes == 0 || isize::try_from(self.len_bytes).is_err()
-            || !self.len_bytes.is_multiple_of(size) || ptr.is_null() || !ptr.is_aligned()
+            || self.len_bytes % size != 0 || ptr.is_null() || !ptr.is_aligned()
         {
             return Err(buffer_error("invalid Metal buffer element size, length or alignment"));
         }

@@ -1,7 +1,7 @@
 {
   "crate": "blaze-cad-picture",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 4083,
   "fixed": [
     {
@@ -75,6 +75,8 @@
     "All finite-enum tuple wildcards and allow attributes were removed; preserves #![no_std] (#3916).",
     "Zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
     "H196 (#4062) source-only audit covered numerical stability, NaN handling, DoS risks and Stage-0 compatibility. Adversarial diff review was clean. Verified #![forbid(unsafe_code)]. Compilation and tests were deferred per Horde directive.",
-    "H230 (#4083) audited bit-for-bit render determinism, cross-crate signature parity, and Stage-0 compatibility; eliminated stale SIMD lane outputs and packet-order-dependent ray hits (source-only audit; build/tests deferred per Horde directive)."
+    "H230 (#4083) audited bit-for-bit render determinism, cross-crate signature parity, and Stage-0 compatibility; eliminated stale SIMD lane outputs and packet-order-dependent ray hits (source-only audit; build/tests deferred per Horde directive).",
+    "H255 (P2) Replace five div_ceil calls and one is_none_or in rendering. Use u32 quotients and remainder flags for row and tile counts. Preserve slab rejection with map_or(true, ...). Reviewed compare.rs, lib.rs, mesh.rs.",
+    "H255 Stage-0 sweep found no remaining targeted methods, syntax or allow attributes after edits. Static review only, with no builds or tests."
   ]
 }

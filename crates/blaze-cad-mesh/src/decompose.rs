@@ -497,7 +497,7 @@ pub fn decompose<'a>(mesh: &Verified<'_>, opts: DecomposeOpts<'a, '_>) -> Result
                         sum += p.concavity;
                     }
                 }
-                if pieces == 2 && best.is_none_or(|(b_sum, _, _)| sum < b_sum) {
+                if pieces == 2 && best.map_or(true, |(b_sum, _, _)| sum < b_sum) {
                     best = Some((sum, axis, fraction));
                 }
             }

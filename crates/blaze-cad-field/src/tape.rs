@@ -762,7 +762,8 @@ fn finish<'a>(
         }
         let gn = crate::eval::grid_dims(&tb.head, tb.len as usize).ok_or(FinishError::Grid(at as u64))?;
         let vals = &data[tb.start as usize..(tb.start + tb.len) as usize];
-        let b1 = [gn[0].div_ceil(GRID_BLOCK), gn[1].div_ceil(GRID_BLOCK), gn[2].div_ceil(GRID_BLOCK)];
+        let blocks = |size: usize| size / GRID_BLOCK + usize::from(size % GRID_BLOCK != 0);
+        let b1 = gn.map(blocks);
         // Each dimension is >= 2 and ceil(n/4) <= n/2, so each
         // summary level uses at most 1/8 of its disjoint u32-sized rows.
         let b1_start = grid_blocks.len() as u32;
@@ -785,7 +786,7 @@ fn finish<'a>(
                 }
             }
         }
-        let b2 = [b1[0].div_ceil(GRID_BLOCK), b1[1].div_ceil(GRID_BLOCK), b1[2].div_ceil(GRID_BLOCK)];
+        let b2 = b1.map(blocks);
         let b2_start = grid_blocks.len() as u32;
         let b2_len = b2[0] * b2[1] * b2[2];
         grid_blocks.reserve(b2_len);

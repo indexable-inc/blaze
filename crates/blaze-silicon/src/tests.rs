@@ -1830,22 +1830,17 @@ kernel void silicon_saxpy(
             Err(GpuError::NotUnifiedMemory)
         );
 
-        // The legacy guards depend on public release-by-ID hooks, so Metal refuses them.
+        let mismatch = GpuError::LengthMismatch { expected: HOST_BYTES, actual: HOST_BYTES - 1 };
         assert_eq!(
-            backend.borrow_unified_bytes(id, BUFFER_BYTES).err(),
-            Some(GpuError::NotUnifiedMemory)
-        );
-        assert_eq!(
-            backend.borrow_unified_bytes_mut(id, BUFFER_BYTES).err(),
-            Some(GpuError::NotUnifiedMemory)
-        );
-        assert!(matches!(
             backend.with_unified_bytes(id, BUFFER_BYTES - 1, |_| ()),
-            Err(GpuError::LengthMismatch { .. })
-        ));
+            Err(mismatch)
+        );
+        assert_eq!(
+            backend.with_unified_bytes_mut(id, BUFFER_BYTES - 1, |_| ()),
+            Err(mismatch)
+        );
 
         let x_ptr = x_buf.with_unified_slice_mut(&gpu, &backend, |view| {
-            backend.release_unified_slice_mut(id);
             assert_eq!(backend.with_unified_bytes(id, BUFFER_BYTES, |_| ()), Err(busy));
             assert_eq!(backend.with_unified_bytes_mut(id, BUFFER_BYTES, |_| ()), Err(busy));
             assert_eq!(backend.free_vram(id, BUFFER_BYTES), Err(busy));
@@ -1861,7 +1856,6 @@ kernel void silicon_saxpy(
                 backend.with_unified_bytes(id, BUFFER_BYTES, |bytes| bytes.as_ptr()),
                 Ok(view.as_ptr().cast::<u8>())
             );
-            backend.release_unified_slice(id);
             assert_eq!(backend.with_unified_bytes_mut(id, BUFFER_BYTES, |_| ()), Err(busy));
             assert_eq!(backend.free_vram(id, BUFFER_BYTES), Err(busy));
             let need = encode(&kernel, &x_buf, &y_buf, &mut out_buf)
@@ -1870,6 +1864,11 @@ kernel void silicon_saxpy(
             assert_eq!(backend.submit_need(need), Err(busy));
             assert_eq!(view, &x[..]);
         }).expect("read x in shared memory");
+
+        backend.with_unified_bytes_mut(id, BUFFER_BYTES, |bytes| {
+            assert_eq!(bytes.as_ptr(), x_ptr.cast::<u8>());
+            assert_eq!(bytes.len(), HOST_BYTES);
+        }).expect("reacquire exclusive access after shared reads");
 
         let sub = encode(&kernel, &x_buf, &y_buf, &mut out_buf)
             .submit(&gpu, &backend, GRID, FUEL)

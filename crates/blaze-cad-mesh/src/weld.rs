@@ -100,7 +100,7 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
     let mut positions: V<'_, P3> = Vec::new_in(scratch);
     for &c in order.iter() {
         let p = corner_at(c);
-        if positions.last().is_none_or(|&q| point_order(p, q).is_ne()) {
+        if positions.last().map_or(true, |&q| point_order(p, q).is_ne()) {
             push(&mut positions, p)?;
         }
         vertex_of[at(c)] = len32(positions.len()) - 1;

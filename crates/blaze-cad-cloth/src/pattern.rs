@@ -708,7 +708,8 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
     let cell_w = 620.0f64; // mm
     let cell_h = 1120.0f64; // mm
     let margin = 45.0f64; // mm
-    let rows = patterns.panels.len().div_ceil(cols);
+    let count = patterns.panels.len();
+    let rows = count / cols + usize::from(count % cols != 0);
     let width = (cols as f64) * cell_w + 2.0 * margin;
     let height = (rows.max(1) as f64) * cell_h + 2.0 * margin;
 

@@ -1872,7 +1872,8 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     /// Reduces a non-empty `layer` into a balanced binary tree of depth `ceil(log2(len))`,
     /// reusing two arena buffers across levels.
     fn balanced_boolean(&mut self, op: Boolean, edge: Edge, layer: &mut Vec<NodeId>, name: Option<&str>) -> Result<NodeId, CadError> {
-        let mut next = with alloc = self.buffers.alloc { crate::work_vec::<NodeId>(layer.len().div_ceil(2)) };
+        let len = layer.len();
+        let mut next = with alloc = self.buffers.alloc { crate::work_vec::<NodeId>(len / 2 + len % 2) };
         while layer.len() > 1 {
             next.clear();
             let final_merge = layer.len() == 2;
