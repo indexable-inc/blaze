@@ -68,7 +68,8 @@ impl Reference {
             self.compress(&block);
             self.pending.clear();
         }
-        let (blocks, rest) = bytes.as_chunks::<64>();
+        let blocks = bytes.chunks_exact(64);
+        let rest = blocks.remainder();
         for block in blocks {
             self.compress(block);
         }
@@ -82,16 +83,16 @@ impl Reference {
         tail.extend_from_slice(&bits.to_be_bytes());
         self.update(&tail);
         let mut out = [0; 32];
-        for (word, at) in self.state.iter().zip(out.as_chunks_mut::<4>().0) {
-            *at = word.to_be_bytes();
+        for (word, at) in self.state.iter().zip(out.chunks_exact_mut(4)) {
+            at.copy_from_slice(&word.to_be_bytes());
         }
         out
     }
 
-    fn compress(&mut self, block: &[u8; 64]) {
+    fn compress(&mut self, block: &[u8]) {
         let mut w = [0u32; 64];
-        for (word, at) in w.iter_mut().zip(block.as_chunks::<4>().0) {
-            *word = u32::from_be_bytes(*at);
+        for (word, at) in w.iter_mut().zip(block.chunks_exact(4)) {
+            *word = u32::from_be_bytes([at[0], at[1], at[2], at[3]]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -131,8 +132,8 @@ fn reference(bytes: &[u8]) -> [u8; 32] {
     ),
     expect(unsafe_code, reason = "exercises each hardware backend directly after verifying its CPU features")
 )]
-fn paths() -> Vec<(&'static str, fn(&mut [u32; 8], &[[u8; 64]]))> {
-    let mut out: Vec<(&'static str, fn(&mut [u32; 8], &[[u8; 64]]))> = Vec::new();
+fn paths() -> Vec<(&'static str, fn(&mut [u32; 8], &[u8]))> {
+    let mut out: Vec<(&'static str, fn(&mut [u32; 8], &[u8]))> = Vec::new();
     out.push(("portable", portable));
     #[cfg(all(not(miri), target_arch = "aarch64", target_endian = "little", target_feature = "neon"))]
     if std::arch::is_aarch64_feature_detected!("sha2") {
@@ -204,11 +205,10 @@ fn nist_key_lengths_and_unaligned_slices() {
             assert_eq!(digest(slice), reference(slice), "digest offset={offset} len={len}");
             if len % 64 == 0 {
                 let mut want = INITIAL;
-                let (blocks, _) = slice.as_chunks::<64>();
-                portable(&mut want, blocks);
+                portable(&mut want, slice);
                 for (name, path) in paths() {
                     let mut got = INITIAL;
-                    path(&mut got, blocks);
+                    path(&mut got, slice);
                     assert_eq!(got, want, "{name}: offset={offset} len={len}");
                 }
             }
@@ -221,7 +221,7 @@ fn instructions_as_portable() {
     let bytes = noise(70_000, 2);
     for len in [0, 64, 128, 4096, 16384, 69_952] {
         let (mut fast, mut slow) = (INITIAL, INITIAL);
-        let (blocks, _) = bytes[..len].as_chunks::<64>();
+        let blocks = &bytes[..len];
         compress(&mut fast, blocks);
         portable(&mut slow, blocks);
         assert_eq!(fast, slow, "{len} bytes");
@@ -241,11 +241,10 @@ fn every_path_on_random_states() {
         let bytes = noise(blocks * 64, rng.next_u64());
         let start: [u32; 8] = std::array::from_fn(|_| rng.next_u32());
         let mut want = start;
-        let (blocks, _) = bytes.as_chunks::<64>();
-        portable(&mut want, blocks);
+        portable(&mut want, &bytes);
         for (name, path) in paths() {
             let mut state = start;
-            path(&mut state, blocks);
+            path(&mut state, &bytes);
             assert_eq!(state, want, "{name}, round {round}");
         }
     }

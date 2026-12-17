@@ -96,7 +96,8 @@ impl Sha1 {
             compress(&mut self.state, &self.pending);
             self.pending_len = 0;
         }
-        let (blocks, rest) = bytes.as_chunks::<BLOCK_LEN>();
+        let blocks = bytes.chunks_exact(BLOCK_LEN);
+        let rest = blocks.remainder();
         for block in blocks {
             compress(&mut self.state, block);
         }
@@ -116,13 +117,12 @@ impl Sha1 {
         tail[rest.len()] = 0x80;
         let len = if rest.len() < BLOCK_LEN - 8 { BLOCK_LEN } else { 2 * BLOCK_LEN };
         tail[len - 8..len].copy_from_slice(&(self.len * 8).to_be_bytes());
-        let (blocks, _) = tail[..len].as_chunks::<BLOCK_LEN>();
-        for block in blocks {
+        for block in tail[..len].chunks_exact(BLOCK_LEN) {
             compress(&mut state, block);
         }
         let mut out = [0u8; DIGEST_LEN];
-        for (word, at) in state.iter().zip(out.as_chunks_mut::<4>().0) {
-            *at = word.to_be_bytes();
+        for (word, at) in state.iter().zip(out.chunks_exact_mut(4)) {
+            at.copy_from_slice(&word.to_be_bytes());
         }
         wipe(&mut state);
         wipe(&mut tail);
@@ -205,10 +205,10 @@ pub fn hmac(key: &[u8], message: &[u8]) -> [u8; DIGEST_LEN] {
 
 /// One 64-byte block into `state`, the message schedule kept as 16 words rolled in place.
 #[inline]
-fn compress(state: &mut [u32; 5], block: &[u8; BLOCK_LEN]) {
+fn compress(state: &mut [u32; 5], block: &[u8]) {
     let mut w = [0u32; 16];
-    for (slot, chunk) in w.iter_mut().zip(block.as_chunks::<4>().0) {
-        *slot = u32::from_be_bytes(*chunk);
+    for (slot, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
+        *slot = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
     }
 
     let [mut a, mut b, mut c, mut d, mut e] = *state;

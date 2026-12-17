@@ -1,7 +1,7 @@
 {
   "crate": "blaze-security",
   "status": "clean",
-  "wave": 2,
+  "wave": 4,
   "last_pr": 3936,
   "fixed": [
     {
@@ -60,6 +60,7 @@
     "Unconditional #![no_std] and #![forbid(unsafe_code)] hygiene verified (#3936).",
     "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, and panic-free untrusted-input handling across all 9 source files (no local compilation/tests run per Horde mandate).",
     "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 panic-free sweep (#3912, #3936, H187).",
-    "H223 static audit verified zero Stage-0 traps, fail-closed Merkle/hop-chain decoding, constant-time equality barriers, and RAII secret scrubbing under #![forbid(unsafe_code)]."
+    "H223 static audit verified zero Stage-0 traps, fail-closed Merkle/hop-chain decoding, constant-time equality barriers, and RAII secret scrubbing under #![forbid(unsafe_code)].",
+    "H248 static review of src including test modules verified workspace signatures against origin/main (blaze-blake3, blaze-ed25519 and blaze-std (bstd)). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Retained supported is_some_and and the constant-time digest comparison. No compilation or tests run."
   ]
 }

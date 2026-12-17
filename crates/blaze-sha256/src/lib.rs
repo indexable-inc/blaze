@@ -143,10 +143,10 @@ impl Sha256 {
             if self.pending_len < 64 {
                 return self;
             }
-            compress(&mut self.state, core::slice::from_ref(&self.pending));
+            compress(&mut self.state, &self.pending);
             self.pending_len = 0;
         }
-        let (blocks, rest) = bytes.as_chunks::<64>();
+        let (blocks, rest) = bytes.split_at(bytes.len() - bytes.len() % 64);
         compress(&mut self.state, blocks);
         self.pending[..rest.len()].copy_from_slice(rest);
         self.pending_len = rest.len();
@@ -162,10 +162,10 @@ impl Sha256 {
         tail[rest.len()] = 0x80;
         let len = if rest.len() < 56 { 64 } else { 128 };
         tail[len - 8..len].copy_from_slice(&(self.len * 8).to_be_bytes());
-        compress(&mut state, tail[..len].as_chunks::<64>().0);
+        compress(&mut state, &tail[..len]);
         let mut out = [0u8; 32];
-        for (word, at) in state.iter().zip(out.as_chunks_mut::<4>().0) {
-            *at = word.to_be_bytes();
+        for (word, at) in state.iter().zip(out.chunks_exact_mut(4)) {
+            at.copy_from_slice(&word.to_be_bytes());
         }
         wipe(&mut state);
         wipe(&mut tail);
@@ -187,7 +187,7 @@ impl Sha256 {
     ),
     expect(unsafe_code, reason = "calls the SHA intrinsics only when the target guarantees their features")
 )]
-fn compress(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+fn compress(state: &mut [u32; 8], blocks: &[u8]) {
     if blocks.is_empty() {
         return;
     }
@@ -210,11 +210,11 @@ fn compress(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
     portable(state, blocks);
 }
 
-fn portable(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
-    for block in blocks {
+fn portable(state: &mut [u32; 8], blocks: &[u8]) {
+    for block in blocks.chunks_exact(64) {
         let mut w = [0u32; 64];
-        for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
-            *word = u32::from_be_bytes(*bytes);
+        for (word, bytes) in w.iter_mut().zip(block.chunks_exact(4)) {
+            *word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         }
         for t in 16..64 {
             let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
@@ -245,7 +245,7 @@ fn portable(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
     not(miri), target_arch = "aarch64", target_endian = "little",
     target_feature = "neon", any(test, target_feature = "sha2")
 ))]
-#[expect(unsafe_code, reason = "NEON loads and stores use exact array widths on a SHA-256 capable CPU")]
+#[expect(unsafe_code, reason = "NEON loads and stores use exact slice widths on a SHA-256 capable CPU")]
 mod aarch64 {
     use core::arch::aarch64::{
         uint8x16_t, uint32x4_t, vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8,
@@ -256,45 +256,43 @@ mod aarch64 {
 
     /// The four words at the start of `words`, as one vector.
     #[inline(always)]
-    fn words(words: &[u32; 4]) -> uint32x4_t {
-        // SAFETY: the module requires NEON. The array supplies four initialized, aligned u32s.
-        unsafe { vld1q_u32(words.as_ptr()) }
+    fn words(words: &[u32]) -> uint32x4_t {
+        // SAFETY: the module requires NEON. The subslice supplies four initialized, aligned u32s.
+        unsafe { vld1q_u32(words[..4].as_ptr()) }
     }
 
     #[inline(always)]
-    fn bytes(bytes: &[u8; 16]) -> uint8x16_t {
-        // SAFETY: the module requires NEON. The array supplies 16 readable bytes at any alignment.
-        unsafe { vld1q_u8(bytes.as_ptr()) }
+    fn bytes(bytes: &[u8]) -> uint8x16_t {
+        // SAFETY: the module requires NEON. The subslice supplies 16 readable bytes at any alignment.
+        unsafe { vld1q_u8(bytes[..16].as_ptr()) }
     }
 
     #[inline(always)]
-    fn store(out: &mut [u32; 4], value: uint32x4_t) {
-        // SAFETY: the module requires NEON. The array exclusively borrows four writable u32s.
-        unsafe { vst1q_u32(out.as_mut_ptr(), value) }
+    fn store(out: &mut [u32], value: uint32x4_t) {
+        // SAFETY: the module requires NEON. The subslice exclusively borrows four writable u32s.
+        unsafe { vst1q_u32(out[..4].as_mut_ptr(), value) }
     }
 
     /// # Safety
     ///
     /// The processor has the SHA-256 instructions.
     #[target_feature(enable = "sha2")]
-    pub(super) unsafe fn compress(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
-        let (halves, _) = state.as_chunks_mut::<4>();
-        let mut abcd = words(&halves[0]);
-        let mut efgh = words(&halves[1]);
-        let (constants, _) = K.as_chunks::<4>();
-        for block in blocks {
-            let (lanes, _) = block.as_chunks::<16>();
+    pub(super) unsafe fn compress(state: &mut [u32; 8], blocks: &[u8]) {
+        let (lo, hi) = state.split_at_mut(4);
+        let mut abcd = words(lo);
+        let mut efgh = words(hi);
+        for block in blocks.chunks_exact(64) {
             let (abcd_was, efgh_was) = (abcd, efgh);
             // Keep all four message-schedule vectors in SSA NEON registers (`v0..v31`) with
             // unrolled round groups so the 64-round block loop never spills `w[0..4]` to stack.
-            let mut w0 = vreinterpretq_u32_u8(vrev32q_u8(bytes(&lanes[0])));
-            let mut w1 = vreinterpretq_u32_u8(vrev32q_u8(bytes(&lanes[1])));
-            let mut w2 = vreinterpretq_u32_u8(vrev32q_u8(bytes(&lanes[2])));
-            let mut w3 = vreinterpretq_u32_u8(vrev32q_u8(bytes(&lanes[3])));
+            let mut w0 = vreinterpretq_u32_u8(vrev32q_u8(bytes(block)));
+            let mut w1 = vreinterpretq_u32_u8(vrev32q_u8(bytes(&block[16..])));
+            let mut w2 = vreinterpretq_u32_u8(vrev32q_u8(bytes(&block[32..])));
+            let mut w3 = vreinterpretq_u32_u8(vrev32q_u8(bytes(&block[48..])));
 
             macro_rules! round4 {
                 ($w:expr, $k_off:expr) => {{
-                    let mixed = vaddq_u32($w, self::words(&constants[$k_off / 4]));
+                    let mixed = vaddq_u32($w, self::words(&K[$k_off..]));
                     let was = abcd;
                     abcd = vsha256hq_u32(abcd, efgh, mixed);
                     efgh = vsha256h2q_u32(efgh, was, mixed);
@@ -332,8 +330,8 @@ mod aarch64 {
             abcd = vaddq_u32(abcd, abcd_was);
             efgh = vaddq_u32(efgh, efgh_was);
         }
-        store(&mut halves[0], abcd);
-        store(&mut halves[1], efgh);
+        store(lo, abcd);
+        store(hi, efgh);
     }
 }
 
@@ -345,7 +343,7 @@ mod aarch64 {
     target_feature = "sse2",
     any(test, all(target_feature = "sha", target_feature = "ssse3", target_feature = "sse4.1"))
 ))]
-#[expect(unsafe_code, reason = "SSE2 loads and stores use exact array widths on a SHA-NI capable CPU")]
+#[expect(unsafe_code, reason = "SSE2 loads and stores use exact slice widths on a SHA-NI capable CPU")]
 mod x86 {
     use core::arch::x86_64::{
         __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_blend_epi16, _mm_loadu_si128, _mm_set_epi64x,
@@ -365,23 +363,23 @@ mod x86 {
     }
 
     #[inline(always)]
-    fn load(bytes: &[u8; 16]) -> __m128i {
-        // SAFETY: the module requires SSE2. The array supplies 16 readable bytes at any alignment.
-        unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) }
+    fn load(bytes: &[u8]) -> __m128i {
+        // SAFETY: the module requires SSE2. The subslice supplies 16 readable bytes at any alignment.
+        unsafe { _mm_loadu_si128(bytes[..16].as_ptr().cast()) }
     }
 
     #[inline(always)]
-    fn words(words: &[u32; 4]) -> __m128i {
+    fn words(words: &[u32]) -> __m128i {
         // SAFETY: the module requires SSE2. Four initialized u32s occupy 16 bytes without
         // padding, and loadu does not require vector alignment.
-        unsafe { _mm_loadu_si128(words.as_ptr().cast()) }
+        unsafe { _mm_loadu_si128(words[..4].as_ptr().cast()) }
     }
 
     #[inline(always)]
-    fn store(out: &mut [u32; 4], value: __m128i) {
-        // SAFETY: the module requires SSE2. The array exclusively borrows 16 writable bytes.
+    fn store(out: &mut [u32], value: __m128i) {
+        // SAFETY: the module requires SSE2. The subslice exclusively borrows 16 writable bytes.
         // Every bit pattern is valid for u32, and storeu does not require vector alignment.
-        unsafe { _mm_storeu_si128(out.as_mut_ptr().cast(), value) }
+        unsafe { _mm_storeu_si128(out[..4].as_mut_ptr().cast(), value) }
     }
 
     /// Intel's SHA extensions: the state as ABEF and CDGH, two rounds per `sha256rnds2`.
@@ -390,23 +388,22 @@ mod x86 {
     ///
     /// The processor has SHA-NI, SSE2, SSE3, SSSE3 and SSE4.1.
     #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
-    pub(super) unsafe fn compress(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
-        let (halves, _) = state.as_chunks_mut::<4>();
+    pub(super) unsafe fn compress(state: &mut [u32; 8], blocks: &[u8]) {
+        let (lo, hi) = state.split_at_mut(4);
         let swap = _mm_set_epi64x(0x0c0d_0e0f_0809_0a0b, 0x0405_0607_0001_0203);
-        let dcba = _mm_shuffle_epi32(words(&halves[0]), 0xb1);
-        let efgh = _mm_shuffle_epi32(words(&halves[1]), 0x1b);
+        let dcba = _mm_shuffle_epi32(words(lo), 0xb1);
+        let efgh = _mm_shuffle_epi32(words(hi), 0x1b);
         let mut abef = _mm_alignr_epi8(dcba, efgh, 8);
         let mut cdgh = _mm_blend_epi16(efgh, dcba, 0xf0);
-        for block in blocks {
-            let (lanes, _) = block.as_chunks::<16>();
+        for block in blocks.chunks_exact(64) {
             let (abef_was, cdgh_was) = (abef, cdgh);
             let mut words: [__m128i; 4] = [
-                _mm_shuffle_epi8(load(&lanes[0]), swap),
-                _mm_shuffle_epi8(load(&lanes[1]), swap),
-                _mm_shuffle_epi8(load(&lanes[2]), swap),
-                _mm_shuffle_epi8(load(&lanes[3]), swap),
+                _mm_shuffle_epi8(load(block), swap),
+                _mm_shuffle_epi8(load(&block[16..]), swap),
+                _mm_shuffle_epi8(load(&block[32..]), swap),
+                _mm_shuffle_epi8(load(&block[48..]), swap),
             ];
-            for (group, constants) in K.as_chunks::<4>().0.iter().enumerate() {
+            for (group, constants) in K.chunks_exact(4).enumerate() {
                 let at = group % 4;
                 if group >= 4 {
                     let early = _mm_add_epi32(
@@ -427,8 +424,8 @@ mod x86 {
         }
         let feba = _mm_shuffle_epi32(abef, 0x1b);
         let dchg = _mm_shuffle_epi32(cdgh, 0xb1);
-        store(&mut halves[0], _mm_blend_epi16(feba, dchg, 0xf0));
-        store(&mut halves[1], _mm_alignr_epi8(dchg, feba, 8));
+        store(lo, _mm_blend_epi16(feba, dchg, 0xf0));
+        store(hi, _mm_alignr_epi8(dchg, feba, 8));
     }
 }
 

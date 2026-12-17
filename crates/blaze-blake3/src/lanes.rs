@@ -138,19 +138,13 @@ pub(crate) fn compress_in_registers<const N: usize>(
 #[inline(always)]
 pub fn padded_words(bytes: &[u8]) -> [u32; 16] {
     assert!(bytes.len() <= BLOCK_LEN, "a last block of {} bytes", bytes.len());
-    if let Some(block) = bytes.first_chunk::<BLOCK_LEN>() {
+    if let Ok(block) = <&[u8; BLOCK_LEN]>::try_from(bytes) {
         return block_words(block);
     }
     let mut words = [0u32; 16];
-    let (whole, rest) = bytes.as_chunks::<4>();
-    for (chunk, word) in whole.iter().zip(words.iter_mut()) {
-        *word = u32::from_le_bytes(*chunk);
-    }
-    if let Some(word) = words.get_mut(whole.len()) {
+    for (word, chunk) in words.iter_mut().zip(bytes.chunks(4)) {
         let mut tail = [0u8; 4];
-        for (byte, src) in tail.iter_mut().zip(rest) {
-            *byte = *src;
-        }
+        tail[..chunk.len()].copy_from_slice(chunk);
         *word = u32::from_le_bytes(tail);
     }
     words
@@ -213,14 +207,10 @@ pub fn columns<const S: usize>(rows: &[[u32; 16]; S]) -> [[u32; S]; 16] {
         return scalar_transpose::<S, 16>(rows);
     }
     let mut out = [[0u32; S]; 16];
-    let (tiles, _) = out.as_chunks_mut::<S>();
-    for (at, tile) in tiles.iter_mut().enumerate() {
+    for (at, tile) in out.chunks_exact_mut(S).enumerate() {
         let mut input = [Simd::<u32, S>::splat(0); S];
         for (lane, row) in input.iter_mut().zip(rows) {
-            let (groups, _) = row.as_chunks::<S>();
-            if let Some(group) = groups.get(at) {
-                *lane = Simd::from_array(*group);
-            }
+            *lane = Simd::from_slice(&row[at * S..]);
         }
         for (dst, column) in tile.iter_mut().zip(transpose::<S>(input).iter()) {
             *dst = column.to_array();
@@ -235,18 +225,16 @@ pub fn columns<const S: usize>(rows: &[[u32; 16]; S]) -> [[u32; S]; 16] {
 pub(crate) fn message_columns<const S: usize>(blocks: &[&[u8; BLOCK_LEN]; S]) -> [Simd<u32, S>; 16] {
     const { assert!(S.is_power_of_two() && S <= 16) };
     let mut out = [Simd::<u32, S>::splat(0); 16];
-    let (tiles, _) = out.as_chunks_mut::<S>();
-    for (at, tile) in tiles.iter_mut().enumerate() {
+    for (at, tile) in out.chunks_exact_mut(S).enumerate() {
         let mut input = [Simd::<u32, S>::splat(0); S];
         for (lane, block) in input.iter_mut().zip(blocks) {
-            let (chunks, _) = (*block).as_chunks::<4>();
             let mut words = [0u32; S];
-            for (word, bytes) in words.iter_mut().zip(chunks.iter().skip(at * S)) {
-                *word = u32::from_le_bytes(*bytes);
+            for (word, bytes) in words.iter_mut().zip(block.chunks_exact(4).skip(at * S)) {
+                *word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             }
             *lane = Simd::from_array(words);
         }
-        *tile = transpose::<S>(input);
+        tile.copy_from_slice(&transpose::<S>(input));
     }
     out
 }
@@ -282,11 +270,10 @@ pub fn rows_of<const S: usize>(columns: &[[u32; S]; 8]) -> [[u32; 8]; S] {
 fn transpose<const S: usize>(mut v: [Simd<u32, S>; S]) -> [Simd<u32, S>; S] {
     for _ in 0..S.trailing_zeros() {
         let mut next = v;
-        let (pairs, _) = next.as_chunks_mut::<2>();
         let halves = v.iter().zip(v.iter().skip(S / 2));
-        for (pair, (left, right)) in pairs.iter_mut().zip(halves) {
+        for (pair, (left, right)) in next.chunks_exact_mut(2).zip(halves) {
             let (lo, hi) = (*left).interleave(*right);
-            *pair = [lo, hi];
+            pair.copy_from_slice(&[lo, hi]);
         }
         v = next;
     }

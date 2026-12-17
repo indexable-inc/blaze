@@ -198,9 +198,9 @@ impl VerifyingKey {
         signature: &[u8; 64],
         plant: impl Planted<Plant>,
     ) -> Result<(), Refused> {
-        let ([r_bytes, s_bytes], []) = signature.as_chunks::<32>() else {
-            return Err(Refused::Mismatch);
-        };
+        let (r, s) = signature.split_at(32);
+        let r_bytes: &[u8; 32] = r.try_into().map_err(|_| Refused::Mismatch)?;
+        let s_bytes: &[u8; 32] = s.try_into().map_err(|_| Refused::Mismatch)?;
         if !scalar::is_canonical_planted(s_bytes, plant) && !plant.has(Plant::SRangeUnchecked) {
             return Err(Refused::SNotBelowOrder);
         }

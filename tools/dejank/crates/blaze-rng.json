@@ -1,7 +1,7 @@
 {
   "crate": "blaze-rng",
   "status": "clean",
-  "wave": 2,
+  "wave": 4,
   "last_pr": 3936,
   "fixed": [
     {
@@ -45,6 +45,7 @@
     "Unconditional #![no_std] and #![forbid(unsafe_code)] hygiene verified (#3936).",
     "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, and bounded chunk/index handling across lib.rs (no local compilation/tests run per Horde mandate).",
     "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, H187).",
-    "H223 static audit re-verified deterministic non-CSPRNG isolation, #![forbid(unsafe_code)], and zero Stage-0 traps."
+    "H223 static audit re-verified deterministic non-CSPRNG isolation, #![forbid(unsafe_code)], and zero Stage-0 traps.",
+    "H248 static review of src including test modules verified workspace signatures against origin/main (dev blaze-alloc-count and blaze-sim). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. No recent slice or Option helpers required. No compilation or tests run."
   ]
 }

@@ -1,7 +1,7 @@
 {
   "crate": "blaze-ed25519",
   "status": "clean",
-  "wave": 2,
+  "wave": 4,
   "last_pr": 3936,
   "fixed": [
     {
@@ -35,6 +35,17 @@
         "crates/blaze-ed25519/src/lib.rs",
         "crates/blaze-ed25519/src/sha512.rs"
       ]
+    },
+    {
+      "lane": "H248",
+      "severity": "P1",
+      "summary": "Align Stage-0 slice and test code with the H234 compatibility sweep",
+      "mechanism": "Split fixed-size signatures into checked halves, iterate SHA-512 blocks and words exactly, and handle equal limbs explicitly in the algebra oracle without is_none_or.",
+      "files": [
+        "crates/blaze-ed25519/src/lib.rs",
+        "crates/blaze-ed25519/src/sha512.rs",
+        "crates/blaze-ed25519/src/tests/algebra.rs"
+      ]
     }
   ],
   "open": [],
@@ -49,6 +60,7 @@
     "Unconditional #![no_std] and #![forbid(unsafe_code)] hygiene verified (#3936).",
     "H187 static audit verified zero Stage-0 traps, zero bare #[allow(...)], zero finite-enum wildcards, and typed-chunk signature/block parsing across all 8 files while preserving #3912 fail-closed length bounds (no local compilation/tests run per Horde mandate).",
     "Zero open P0/P1 issues remain after Wave-2 hardening, cross-crate seam audit, and H187 sweep (#3912, #3936, H187).",
-    "H223 static audit verified strict RFC 8032 decoding/verification, constant-time field comparison, Sha512 Drop erasure, #![forbid(unsafe_code)], and zero Stage-0 traps."
+    "H223 static audit verified strict RFC 8032 decoding/verification, constant-time field comparison, Sha512 Drop erasure, #![forbid(unsafe_code)], and zero Stage-0 traps.",
+    "H248 static review of src including test modules verified workspace signatures against origin/main (blaze-int, blaze-own and blaze-sim (dev blaze-hex unused in src)). No unsupported Stage-0 methods, let-chains, precise captures or bare allow attributes found. Replaced typed chunk calls following #4093. No compilation or tests run."
   ]
 }
