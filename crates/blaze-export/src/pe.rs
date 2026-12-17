@@ -350,6 +350,27 @@ pub enum PeVerifyError {
     InvalidReloc { what: &'static str, at: u32 },
 }
 
+impl core::fmt::Display for PeVerifyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Integer { what, at, cause } => write!(f, "PE {what} at {at:#x}: {cause}"),
+            Self::Field { what, value } => write!(f, "invalid PE {what} value {value:#x}"),
+            Self::BadChecksum { expected, actual } => write!(f, "PE checksum {actual:#x}, expected {expected:#x}"),
+            Self::Bounds { what, at } => write!(f, "PE {what} out of bounds at {at:#x}"),
+            Self::Align { what, at } => write!(f, "misaligned PE {what} at {at:#x}"),
+            Self::InvalidImport { what, at } | Self::InvalidExport { what, at }
+            | Self::InvalidException { what, at } | Self::InvalidReloc { what, at } =>
+                write!(f, "invalid PE {what} at {at:#x}"),
+        }
+    }
+}
+
+impl core::error::Error for PeVerifyError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let Self::Integer { cause, .. } = self { Some(cause) } else { None }
+    }
+}
+
 /// Independently verified structural facts returned by [`verify_pe32plus`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedPeFacts {
@@ -3404,10 +3425,11 @@ mod tests {
         compute_pe_checksum, emit_pe32plus, iat_slot_rva, rva_range_to_file_offset, verify_pe32plus,
     };
 
-    fn ok<T, E>(r: Result<T, E>, _msg: &'static str) -> T {
+    #[track_caller]
+    fn ok<T, E: core::fmt::Debug>(r: Result<T, E>, operation: &'static str) -> T {
         match r {
             Ok(v) => v,
-            Err(_) => panic!("unexpected Err"),
+            Err(error) => panic!("{operation} failed: {error:?}"),
         }
     }
 
@@ -3455,15 +3477,16 @@ mod tests {
         }
     }
 
+    const K32_SYMS: [PeImportSymbol<'static>; 2] = [
+        PeImportSymbol::ByName { hint: 0, name: "ExitProcess" },
+        PeImportSymbol::ByName { hint: 1, name: "WriteFile" },
+    ];
+    const NTDLL_SYMS: [PeImportSymbol<'static>; 2] = [
+        PeImportSymbol::ByName { hint: 0, name: "NtTerminateProcess" },
+        PeImportSymbol::ByOrdinal { ordinal: 42 },
+    ];
+
     fn sample_imports() -> [PeImportDll<'static>; 2] {
-        const K32_SYMS: [PeImportSymbol<'static>; 2] = [
-            PeImportSymbol::ByName { hint: 0, name: "ExitProcess" },
-            PeImportSymbol::ByName { hint: 1, name: "WriteFile" },
-        ];
-        const NTDLL_SYMS: [PeImportSymbol<'static>; 2] = [
-            PeImportSymbol::ByName { hint: 0, name: "NtTerminateProcess" },
-            PeImportSymbol::ByOrdinal { ordinal: 42 },
-        ];
         [
             PeImportDll { dll_name: "kernel32.dll", symbols: &K32_SYMS },
             PeImportDll { dll_name: "ntdll.dll", symbols: &NTDLL_SYMS },

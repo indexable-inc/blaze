@@ -479,11 +479,14 @@ fn fn_summary_and_guided_pgo_priority_and_external_refs() {
 #[test]
 fn tarjan_distinguishes_empty_graph_from_invalid_partial_traversal() {
     use blaze_own::{Erased, testing::Counting};
-    use crate::lto::tarjan_sccs;
+    use crate::lto::{checked_sccs, tarjan_sccs};
 
     let counting = Counting::new(TestHeap);
     let arena = Erased::new(&counting);
     let alloc = arena.handle();
+    assert!(checked_sccs(0, &[0], &[], alloc).is_some());
+    assert!(checked_sccs(2, &[0, 0, 1], &[2], alloc).is_none());
+    must_ok(counting.check());
     {
         let empty = LinearGuard::new(tarjan_sccs(0, &[0], &[], alloc), |s| s.drop_with(alloc));
         assert!(empty.nodes.is_empty());
@@ -515,15 +518,16 @@ fn lto_bottom_up_scc_and_jit_tier_up() {
     let adj_offsets = [0u32, 1, 2, 3, 4];
     let adj = [1u32, 2, 3, 2];
     let alloc = blaze_own::testing::heap().alloc();
-    let sccs = LinearGuard::new(
-        tarjan_sccs(4, &adj_offsets, &adj, alloc),
-        |order| order.drop_with(alloc),
-    );
-    assert_eq!(sccs.len(), 3);
-    assert_eq!(sccs.component(0), &[2, 3]);
-    assert_eq!(sccs.component(1), &[1]);
-    assert_eq!(sccs.component(2), &[0]);
-    drop(sccs);
+    {
+        let sccs = LinearGuard::new(
+            tarjan_sccs(4, &adj_offsets, &adj, alloc),
+            |order| order.drop_with(alloc),
+        );
+        assert_eq!(sccs.len(), 3);
+        assert_eq!(sccs.component(0), &[2, 3]);
+        assert_eq!(sccs.component(1), &[1]);
+        assert_eq!(sccs.component(2), &[0]);
+    }
 
     // 2. End-to-end 3-function chain `main (id 1) -> mid (id 2) -> leaf (id 3)` with PGO weights:
     // leaf(x, y) = (x + y) * 3; mid(x, y) = leaf(x, y) + 7; main(x, y) = mid(x, y) ^ y.

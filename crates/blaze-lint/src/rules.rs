@@ -323,8 +323,9 @@ pub(crate) const BOUND_ROOT: FileMarks = FileMarks(1 << 2);
 /// The bit of `#![blaze::wire_codec_impl]`.
 pub(crate) const WIRE_CODEC_IMPL: FileMarks = FileMarks(1 << 3);
 
+const TRUST_BIT: usize = 31;
 /// A local trust grant inherited by a split child, distinct from a proof.
-pub(crate) const INHERITED_LOCAL_TRUST: FileMarks = FileMarks(1 << 31);
+pub(crate) const INHERITED_LOCAL_TRUST: FileMarks = FileMarks(1u32 << TRUST_BIT);
 
 // Suppressions on a parent item must survive when a nested item becomes its own
 // unit. FileMarks already participates in the child's ScopeKey.
@@ -351,7 +352,7 @@ const SAFETY_SUPPRESSIONS: [Rule; 20] = [
     Rule::IgnoredFallibleResult,
     Rule::UnusedNonUnitReturn,
 ];
-const SAFETY_START: usize = 31 - SAFETY_SUPPRESSIONS.len();
+const SAFETY_START: usize = TRUST_BIT - SAFETY_SUPPRESSIONS.len();
 const _: () = {
     assert!(FILE_MARKS.len() <= SAFETY_START, "file marks overlap inherited suppressions");
     let required = RuleSet::DEFAULT_DENY_MASK.union(Rule::ProcMacroFnLike.bit());
@@ -360,11 +361,11 @@ const _: () = {
 };
 
 pub(crate) const fn inherited_safety(mask: RuleMask) -> FileMarks {
-    let mut bits = 0;
+    let mut bits = 0u32;
     let mut at = 0;
     while at < SAFETY_SUPPRESSIONS.len() {
         if mask.contains(SAFETY_SUPPRESSIONS[at]) {
-            bits |= 1 << (SAFETY_START + at);
+            bits |= 1u32 << (SAFETY_START + at);
         }
         at += 1;
     }
@@ -1159,8 +1160,9 @@ fn code_tokens<'a>(view: &'a View<'_, '_>, local: &'a LocalMacros) -> impl Itera
 
 /// Root is zero. Each inline module starts a fresh namespace at the token
 /// after its opening brace. The brace itself records the parent for the pop.
-fn module_scopes(v: &View<'_, '_>) -> Result<Vec<usize>, LintError> using alloc: Alloc<'_> {
-    let mut scopes: Vec<usize> = Vec::new();
+fn module_scopes(v: &View<'_, '_>, scopes: &mut Vec<usize>) -> Result<(), LintError> using alloc: Alloc<'_> {
+    scopes.clear();
+    scopes.try_reserve(v.len())?;
     let mut module = 0;
     for i in 0..v.len() {
         if v.punct(i, b'}') {
@@ -1168,15 +1170,12 @@ fn module_scopes(v: &View<'_, '_>) -> Result<Vec<usize>, LintError> using alloc:
                 module = *parent;
             }
         }
-        if let Err(failure) = scopes.try_push(module) {
-            scopes.free();
-            return Err(failure.into());
-        }
+        scopes.try_push(module)?;
         if module_open(v, i) {
             module = i + 1;
         }
     }
-    Ok(scopes)
+    Ok(())
 }
 
 /// Publish only complete edits that fit the fix column.
@@ -2146,22 +2145,23 @@ enum MacroSet {
     Tokens,
 }
 
+const COMMON: &[&str] = &[
+    "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne",
+    "format", "format_args", "write", "writeln", "print", "println", "eprint", "eprintln",
+    "panic",
+];
+const EVALUATED: &[&str] = &["dbg", "vec"];
+const FORMATTING: &[&str] = &["unreachable", "todo", "unimplemented"];
+const TOKENS: &[&str] = &[
+    "quote", "quote_spanned", "stringify", "concat", "include_str", "include_bytes",
+    "env", "option_env", "file", "line", "column", "module_path", "cfg",
+];
+const _: () = assert!(COMMON.len() + EVALUATED.len() + LIBRARY_ROOTS.len() <= 32);
+const _: () = assert!(COMMON.len() + FORMATTING.len() + LIBRARY_ROOTS.len() <= 32);
+const _: () = assert!(TOKENS.len() + LIBRARY_ROOTS.len() + 1 <= 32);
+
 impl MacroSet {
     fn bit(self, name: Option<&str>) -> u32 {
-        const COMMON: &[&str] = &[
-            "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne",
-            "format", "format_args", "write", "writeln", "print", "println", "eprint", "eprintln",
-            "panic",
-        ];
-        const EVALUATED: &[&str] = &["dbg", "vec"];
-        const FORMATTING: &[&str] = &["unreachable", "todo", "unimplemented"];
-        const TOKENS: &[&str] = &[
-            "quote", "quote_spanned", "stringify", "concat", "include_str", "include_bytes",
-            "env", "option_env", "file", "line", "column", "module_path", "cfg",
-        ];
-        const _: () = assert!(COMMON.len() + EVALUATED.len() + LIBRARY_ROOTS.len() <= 32);
-        const _: () = assert!(COMMON.len() + FORMATTING.len() + LIBRARY_ROOTS.len() <= 32);
-        const _: () = assert!(TOKENS.len() + LIBRARY_ROOTS.len() + 1 <= 32);
         let (names, extra): (&[&str], &[&str]) = match self {
             Self::Evaluated => (COMMON, EVALUATED),
             Self::Formatting => (COMMON, FORMATTING),

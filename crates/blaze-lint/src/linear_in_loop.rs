@@ -171,10 +171,8 @@ impl<'u> LinearMethods<'u> {
     }
 
     fn classify(&self, name: &'u str) -> Option<LocalKind> {
-        let has = |kind| {
-            let scope = self.function();
-            self.evidence.range((name, kind, scope)..(name, kind, scope + 1)).next().is_some()
-        };
+        let scope = self.function();
+        let has = |kind| self.evidence.contains_key(&(name, kind, scope));
         if has(LocalKind::Other) {
             return None;
         }

@@ -1,6 +1,9 @@
 //! ELF64 section, program header, and dynamic table inspection.
 
-use super::{BinaryImage, DiffError, NameBudget, RelocInfo, SectionInfo, SymbolInfo, SymbolKind, disjoint, range, tail, zstr};
+use super::{
+    BinaryImage, DiffError, NameBudget, RelocInfo, SectionInfo, SymbolInfo, SymbolKind,
+    disjoint, range, sort_linear_by, tail, zstr,
+};
 use crate::bytes::{rd_u16, rd_u32, rd_u64};
 use crate::par::usize_to_u64;
 use blaze_own::{Alloc, DropWith, LinearGuard};
@@ -346,18 +349,19 @@ fn dedup_relocs(relocs: &mut Vec<RelocInfo>) -> Result<(), DiffError> using allo
     if relocs.len() <= 1 {
         return Ok(());
     }
-    relocs.as_mut_slice().sort_unstable_by(|a, b| (a.offset, a.value()).cmp(&(b.offset, b.value())));
+    sort_linear_by(relocs, |a, b| (a.offset, a.value()).cmp(&(b.offset, b.value())));
     // Compact in place. Swapping leaves every owned symbol initialized until
     // its duplicate reaches the tail, where we can release it exactly once.
     let invalid = DiffError::Malformed("ELF relocation order");
     let mut kept = 1usize;
     for read in 1..relocs.len() {
         let (prefix, rest) = crate::bytes::split_mut(relocs.as_mut_slice(), read).ok_or(invalid)?;
-        let prev = prefix.get(kept - 1).ok_or(invalid)?;
-        let item = rest.first_mut().ok_or(invalid)?;
+        let (unique, duplicates) = crate::bytes::split_mut(prefix, kept).ok_or(invalid)?;
+        let prev = unique.last().ok_or(invalid)?;
+        let [item, ..] = rest else { return Err(invalid) };
         if prev.offset != item.offset || prev.value() != item.value() {
-            if kept < read {
-                core::mem::swap(prefix.get_mut(kept).ok_or(invalid)?, item);
+            if let [first, ..] = duplicates {
+                blaze_own::swap_linear(first, item);
             }
             kept += 1;
         }

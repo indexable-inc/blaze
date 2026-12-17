@@ -26,7 +26,7 @@ fn package_facts_have_distinct_sources() {
     base.links = Some(t("native"));
     base.patched_from.push(t("crates-io"));
     base.deps[0].artifact = Some(ArtifactSpec {
-        kinds: blaze_own::vec_in![a(); ArtifactKind::BinName(t("helper"))],
+        kinds: blaze_own::Vec::from_array_in([ArtifactKind::BinName(t("helper"))], a()),
         lib: true,
         target: Some(t("target")),
     });

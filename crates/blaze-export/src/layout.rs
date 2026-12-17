@@ -58,6 +58,13 @@ const A64_BRANCH26_REACH: u64 = 1 << 27;
 /// Target maximum byte span per function chunk between AArch64 veneer islands (`64 MiB`), keeping
 /// every normal call site well inside `±128 MiB` even after island growth.
 const A64_VENEER_CHUNK_BYTES: u64 = 64 << 20;
+const MAX_VENEER_PASSES: usize = 16;
+const CALLEE_CHUNK: usize = 256;
+const TEXT_SLAB_BYTES: usize = 64 << 10;
+const TEXT_WRITER_PARTS: usize = 64;
+const TARGET_PART_BYTES: usize = 256 << 10;
+const MIN_PAR_TEXT_BYTES: usize = 64 << 10;
+const MAX_TEXT_PARTS: usize = 256;
 /// Size of one AArch64 range-extension veneer (`adrp x16; add x16; br x16; nop`), 16-byte aligned.
 const VENEER_LEN: u64 = 16;
 /// Base `add x16, x16, #0` instruction for AArch64 range-extension veneers.
@@ -539,7 +546,7 @@ pub(crate) fn emit_got_stub(
 
 /// Returns `true` iff an AArch64 `b` or `bl` at `pc` directly reaches `to` (`±128 MiB`, 4-byte aligned).
 #[inline]
-fn branch_in_reach(pc: u64, to: u64) -> bool {
+pub(crate) fn branch_in_reach(pc: u64, to: u64) -> bool {
     let delta = i128::from(to) - i128::from(pc);
     (pc | to) % 4 == 0 && (-(1i128 << 27)..(1i128 << 27)).contains(&delta)
 }
@@ -2193,7 +2200,6 @@ fn order_members<R: ExportRunner>(
     is_x86_64: bool,
     runner: &R,
 ) -> Result<CapVec<u32>, ExportError> using alloc: Alloc<'_> {
-    const CHUNK: usize = 256;
     let n = members.len();
     let indices = LinearGuard::new(FastIndices::build(members, &[], &[])?, move |v| {
         with alloc = alloc { v.free(); }
@@ -2226,7 +2232,7 @@ fn order_members<R: ExportRunner>(
     // Parallel count and fill over disjoint CSR ranges. Keep only the target
     // index here, since each range already identifies its caller.
     let mut scan = LinearGuard::new(CapVec::from_elem((usize::MAX, Reach::Unseen), n), move |v| v.drop_with(alloc));
-    runner.try_for_each_chunk_mut(scan.as_mut_slice(), CHUNK, |start, chunk| {
+    runner.try_for_each_chunk_mut(scan.as_mut_slice(), CALLEE_CHUNK, |start, chunk| {
         for (k, (count, state)) in chunk.iter_mut().enumerate() {
             let Some(u) = start.checked_add(k) else {
                 *count = usize::MAX;
@@ -2263,18 +2269,18 @@ fn order_members<R: ExportRunner>(
         move |v| v.drop_with(alloc),
     );
     if total != 0 {
-        let parts = n / CHUNK + usize::from(n % CHUNK != 0);
+        let parts = n / CALLEE_CHUNK + usize::from(n % CALLEE_CHUNK != 0);
         let mut splits = CapVec::with_capacity(parts + 1);
-        for &offset in offsets.iter().take(n).step_by(CHUNK) {
+        for &offset in offsets.iter().take(n).step_by(CALLEE_CHUNK) {
             splits.push(offset);
         }
         splits.push(total);
         let mut done = CapVec::<Option<bool>>::from_elem(None, parts);
         let filled = runner.try_map_splits_mut(callees.as_mut_slice(), &splits, &mut done, |part, slice| {
-            let Some(start) = part.checked_mul(CHUNK).filter(|&u| u < n) else { return false };
+            let Some(start) = part.checked_mul(CALLEE_CHUNK).filter(|&u| u < n) else { return false };
             let mut output = slice.iter_mut();
             let mut filled = true;
-            for u in start..start.saturating_add(CHUNK).min(n) {
+            for u in start..start.saturating_add(CALLEE_CHUNK).min(n) {
                 let Some(m) = members.get(u) else { return false };
                 lookup.for_each_callee(m, u, |v| {
                     if let Some(slot) = output.next() {
@@ -2932,13 +2938,11 @@ impl<'id> TextEmitPlan<'id> {
         &self, members: &[Member<'_>], imports: &[Import<'_>], text_at: u64, writer: &W, runner: &R,
     ) -> Result<(), crate::par::EmitError<W::Error>> using alloc: Alloc<'_> {
         use crate::par::{EmitError, for_each_job};
-        const SLAB: usize = 64 << 10;
-        const PARTS: usize = 64;
         text_at.checked_add(usize_to_u64(self.total_text_len)).ok_or(ExportError::TooLarge {
             what: "positioned text range", len: text_at,
         })?;
         let functions = self.unique_placed.as_slice();
-        let target = (self.fns_text_len / PARTS + usize::from(self.fns_text_len % PARTS != 0)).max(SLAB);
+        let target = self.fns_text_len.div_ceil(TEXT_WRITER_PARTS).max(TEXT_SLAB_BYTES);
         let mut parts = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
         let mut splits = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
         splits.push(0usize);
@@ -2947,7 +2951,7 @@ impl<'id> TextEmitPlan<'id> {
             let remaining = functions.get(first..).ok_or(ExportError::IncompleteWorker { what: "text functions" })?;
             let base = layout_row(remaining, 0, "text partition")?.1;
             let end = first + remaining.partition_point(|&(_, at)| at.saturating_sub(base) < target);
-            let mut room = SLAB;
+            let mut room = TEXT_SLAB_BYTES;
             for &(idx, _) in functions.get(first..end).ok_or(ExportError::IncompleteWorker { what: "text partition" })? {
                 let member = members.get(to_idx(idx)).ok_or(ExportError::TooLarge {
                     what: "text worker member", len: u64::from(idx),
@@ -3033,10 +3037,10 @@ impl<'id> TextEmitPlan<'id> {
         }
         let len = usize::try_from(self.overflow_len)
             .map_err(|cause| ExportError::Integer { cause, what: "overflow arena size", len: self.overflow_len })?;
-        for_each_job(runner, len / SLAB + usize::from(len % SLAB != 0), |job| {
-            let start = job * SLAB;
-            let mut slab = [0; SLAB];
-            let bytes = slab.get_mut(..SLAB.min(len - start)).ok_or(ExportError::IncompleteWorker { what: "overflow slab" })?;
+        for_each_job(runner, len.div_ceil(TEXT_SLAB_BYTES), |job| {
+            let start = job * TEXT_SLAB_BYTES;
+            let mut slab = [0; TEXT_SLAB_BYTES];
+            let bytes = slab.get_mut(..TEXT_SLAB_BYTES.min(len - start)).ok_or(ExportError::IncompleteWorker { what: "overflow slab" })?;
             fill_trap_chunk(bytes, start, self.is_x86_64);
             writer.write_slice_at(text_at + (self.overflow_at - self.text_at) + usize_to_u64(start), bytes)
                 .map_err(EmitError::Storage)
@@ -3079,9 +3083,6 @@ impl<'id> TextEmitPlan<'id> {
 
         // Partition `unique_placed` into balanced byte-range slices (~256 KiB each, up to 256
         // parts) so 4/8/16+ workers stay saturated even on medium 4-16 MiB binaries.
-        const TARGET_PART_BYTES: usize = 256 << 10;
-        const MIN_PAR_TEXT_BYTES: usize = 64 << 10;
-        const MAX_TEXT_PARTS: usize = 256;
         let mut splits = CapVec::new();
         let mut part_fn_ranges = CapVec::new();
         splits.push(0);
@@ -3257,7 +3258,6 @@ fn plan_a64_veneers(
     let mut entries = LinearGuard::new(CapVec::<(usize, IslandVeneer)>::new(), move |v| v.drop_with(alloc));
     let mut final_cursor = 0u64;
 
-    const MAX_VENEER_PASSES: usize = 16;
     for pass in 0..MAX_VENEER_PASSES {
         island_count.fill(0);
         for &(isl, _) in entries.iter() {
@@ -4195,6 +4195,18 @@ impl core::fmt::Display for PatchSkipReason {
             PatchSkipReason::RelocLayoutChanged => write!(f, "patched function relocation, alignment, or slot layout changed"),
             PatchSkipReason::DataOrSymtabChanged => write!(f, "non-text section, fixup, unwind, or symtab digest changed"),
             PatchSkipReason::SignatureMissing => write!(f, "existing Mach-O lacks a valid SHA-256 LC_CODE_SIGNATURE CodeDirectory"),
+        }
+    }
+}
+
+impl core::error::Error for PatchSkipReason {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        if let Self::Integer { cause, .. } = self {
+            Some(cause)
+        } else if let Self::Relocation(DeltaSlotRelocError::Encoding(error)) = self {
+            Some(error)
+        } else {
+            None
         }
     }
 }
@@ -6742,16 +6754,16 @@ impl PatchedSlot {
 #[cfg(test)]
 mod bolt_tests {
     use blaze_code::record::{Space, Symbol, Target, Word};
-    use blaze_own::{Alloc, cap::Vec};
+    use blaze_own::{Alloc, DropWith, LinearGuard};
     use blaze_tier::record::{
-        Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encoded,
+        BasicDeclares, Emitted, RecordBytes, Reloc, RelocKind, declare, encoded,
         read as read_v2, seal,
     };
 
     use super::{Member, lay_out};
     use crate::macho::PAGE as APPLE_PAGE_BYTES;
     use crate::input::{Profile, Tier};
-    use crate::{elf, macho};
+    use crate::{TestResult, elf, macho};
 
     use blaze_code::a64::{self, BLR_X16, LDP_FP_LR, MOV_FP_SP, NOP, RET, Reg, STP_FP_LR};
 
@@ -6802,30 +6814,17 @@ mod bolt_tests {
         a64::movz_w(Reg::new(0), imm, 0)
     }
 
-    struct TestDeclares;
-
-    impl Declares for TestDeclares {
-        fn declared(&self, t: Target) -> Option<Declare<'_>> {
-            match t.space {
-                Space::Func => Some(Declare { kind: DeclaredKind::Instance, item: 1, name: b"fn" }),
-                Space::Static => Some(Declare { kind: DeclaredKind::Static, item: 1, name: b"" }),
-                Space::Vtable => Some(Declare { kind: DeclaredKind::Vtable, item: 1, name: b"vt" }),
-                Space::Tls => Some(Declare { kind: DeclaredKind::ThreadLocal, item: 1, name: b"" }),
-                Space::Outside | Space::WeakOutside => None,
-            }
-        }
-    }
-
     /// Builds a distinct sealed `bzcode10` record with direct calls, code loads, relro function
     /// pointer words, optional noreturn `brk` trap epilogue, and `NOP` padding to `target_bytes`.
-    fn make_fn(
+    fn make_fn<'a>(
+        name: &'static str,
         tag: u16,
         calls: &[&str],
         loads: &[&str],
         relro_refs: &[&str],
         trap_stub: bool,
         target_bytes: usize,
-    ) -> Vec<u8> using alloc: Alloc<'_> {
+    ) -> TestResult<(&'static str, RecordBytes<'a>)> using alloc: Alloc<'a> {
         let mut r = Emitted::new_in(alloc);
         let push_inst = |record: &mut Emitted<'_>, inst: u32| {
             with alloc = alloc { record.code.extend_from_slice(&inst.to_le_bytes()); }
@@ -6834,21 +6833,19 @@ mod bolt_tests {
         push_inst(&mut r, MOV_FP_SP);
         push_inst(&mut r, mov_w0(tag));
         for &callee in calls {
-            let at = u32::try_from(r.code.len()).unwrap();
+            let at = u32::try_from(r.code.len())?;
             push_inst(&mut r, ADRP_X16);
             push_inst(&mut r, LDR_X16);
             push_inst(&mut r, BLR_X16);
-            let target = u32::try_from(r.targets.len()).unwrap();
-            r.targets.push(func(callee));
+            let target = r.target(func(callee));
             r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
             r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
         }
         for &loaded in loads {
-            let at = u32::try_from(r.code.len()).unwrap();
+            let at = u32::try_from(r.code.len())?;
             push_inst(&mut r, ADRP_X0);
             push_inst(&mut r, LDR_X0);
-            let target = u32::try_from(r.targets.len()).unwrap();
-            r.targets.push(func(loaded));
+            let target = r.target(func(loaded));
             r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target, addend: 0 });
             r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target, addend: 0 });
         }
@@ -6865,32 +6862,15 @@ mod bolt_tests {
         if !relro_refs.is_empty() {
             r.relro.resize(relro_refs.len() * 8, 0);
             for (k, &name) in relro_refs.iter().enumerate() {
-                let target = u32::try_from(r.targets.len()).unwrap();
-                r.targets.push(func(name));
-                r.words.push(Word { at: u32::try_from(k * 8).unwrap(), target, addend: 0 });
+                let target = r.target(func(name));
+                r.words.push(Word { at: u32::try_from(k * 8)?, target, addend: 0 });
             }
         }
-        declare(&mut r, &TestDeclares).unwrap();
-        encoded(&seal(r).unwrap(), alloc).into_vec()
+        declare(&mut r, &BasicDeclares)?;
+        Ok((name, encoded(&seal(r)?, alloc)))
     }
 
-    struct SynthGraph<'a> {
-        names: Vec<&'static str>,
-        records: Vec<Vec<u8>>,
-        alloc: Alloc<'a>,
-    }
-
-    impl Drop for SynthGraph<'_> {
-        fn drop(&mut self) {
-            with alloc = self.alloc {
-                while let Some(record) = self.records.pop() {
-                    record.free();
-                }
-                self.records.clear_and_free();
-                self.names.clear_and_free();
-            }
-        }
-    }
+    type SynthGraph<'a> = [(&'static str, RecordBytes<'a>); 20];
 
     /// Builds a 20-function synthetic call graph:
     /// - `entry` (128 B): calls `cold_panic_0` FIRST, then `hot_loop`.
@@ -6902,71 +6882,66 @@ mod bolt_tests {
     ///   `cold_fmt_0 -> cold_fmt_1 -> cold_fmt_2`, `cold_err_0 -> cold_err_1`, and `cold_err_2`
     ///   (16 KiB per cold chain, scattering naive DFS hot functions across 3 distinct 16 KB pages).
     /// - 4 relro/vtable-only cold functions (`cold_vtable_0..3`, 4_096 B each).
-    fn synth_20_graph<'a>() -> SynthGraph<'a> using alloc: Alloc<'a> {
-        let mut graph = SynthGraph { names: Vec::new(), records: Vec::new(), alloc };
-        graph.names.reserve_exact(20);
-        graph.records.reserve_exact(20);
-        let mut add = |name: &'static str, tag: u16, calls: &[&str], loads: &[&str], relro: &[&str], trap: bool, bytes: usize| {
-            with alloc = alloc {
-                graph.names.push(name);
-                graph.records.push(make_fn(tag, calls, loads, relro, trap, bytes));
-            }
-        };
-
+    fn synth_20_graph<'a>() -> TestResult<SynthGraph<'a>> using alloc: Alloc<'a> {
         // Interleave hot and cold definitions in the input slice.
-        add("entry", 1, &["cold_panic_0", "hot_loop"], &[], &[], false, 128);
-        add("cold_panic_0", 2, &["cold_fmt_0"], &[], &[], true, 4_096);
-        add("cold_fmt_0", 3, &["cold_fmt_1"], &[], &[], false, 4_096);
-        add("cold_vtable_0", 4, &[], &[], &[], false, 4_096);
-        add(
-            "hot_loop",
-            5,
-            &["cold_panic_1", "hot_a", "hot_a", "hot_a", "hot_b", "hot_b", "hot_b", "hot_c", "hot_c"],
-            &[],
-            &["cold_vtable_0", "cold_vtable_1", "cold_vtable_2", "cold_vtable_3"],
-            false,
-            1_536,
-        );
-        add("cold_fmt_1", 6, &["cold_fmt_2"], &[], &[], false, 4_096);
-        add("cold_vtable_1", 7, &[], &[], &[], false, 4_096);
-        add("hot_a", 8, &["cold_panic_2", "hot_d", "hot_d", "hot_d"], &[], &[], false, 1_536);
-        add("cold_fmt_2", 9, &[], &[], &[], false, 4_096);
-        add("cold_panic_1", 10, &["cold_err_0"], &[], &[], true, 4_096);
-        add("cold_vtable_2", 11, &[], &[], &[], false, 4_096);
-        add("hot_b", 12, &["hot_e", "hot_e"], &[], &[], false, 1_536);
-        add("cold_err_0", 13, &["cold_err_1"], &[], &[], false, 6_144);
-        add("cold_vtable_3", 14, &[], &[], &[], false, 4_096);
-        add("hot_c", 15, &[], &[], &[], false, 1_536);
-        add("cold_err_1", 16, &[], &[], &[], false, 6_144);
-        add("hot_d", 17, &[], &[], &[], false, 1_536);
-        add("cold_panic_2", 18, &["cold_err_2"], &[], &[], true, 8_192);
-        add("cold_err_2", 19, &[], &[], &[], false, 8_192);
-        add("hot_e", 20, &[], &[], &[], false, 1_536);
-
-        assert_eq!(graph.names.len(), 20);
-        graph
+        Ok([
+            make_fn("entry", 1, &["cold_panic_0", "hot_loop"], &[], &[], false, 128)?,
+            make_fn("cold_panic_0", 2, &["cold_fmt_0"], &[], &[], true, 4_096)?,
+            make_fn("cold_fmt_0", 3, &["cold_fmt_1"], &[], &[], false, 4_096)?,
+            make_fn("cold_vtable_0", 4, &[], &[], &[], false, 4_096)?,
+            make_fn(
+                "hot_loop",
+                5,
+                &["cold_panic_1", "hot_a", "hot_a", "hot_a", "hot_b", "hot_b", "hot_b", "hot_c", "hot_c"],
+                &[],
+                &["cold_vtable_0", "cold_vtable_1", "cold_vtable_2", "cold_vtable_3"],
+                false,
+                1_536,
+            )?,
+            make_fn("cold_fmt_1", 6, &["cold_fmt_2"], &[], &[], false, 4_096)?,
+            make_fn("cold_vtable_1", 7, &[], &[], &[], false, 4_096)?,
+            make_fn("hot_a", 8, &["cold_panic_2", "hot_d", "hot_d", "hot_d"], &[], &[], false, 1_536)?,
+            make_fn("cold_fmt_2", 9, &[], &[], &[], false, 4_096)?,
+            make_fn("cold_panic_1", 10, &["cold_err_0"], &[], &[], true, 4_096)?,
+            make_fn("cold_vtable_2", 11, &[], &[], &[], false, 4_096)?,
+            make_fn("hot_b", 12, &["hot_e", "hot_e"], &[], &[], false, 1_536)?,
+            make_fn("cold_err_0", 13, &["cold_err_1"], &[], &[], false, 6_144)?,
+            make_fn("cold_vtable_3", 14, &[], &[], &[], false, 4_096)?,
+            make_fn("hot_c", 15, &[], &[], &[], false, 1_536)?,
+            make_fn("cold_err_1", 16, &[], &[], &[], false, 6_144)?,
+            make_fn("hot_d", 17, &[], &[], &[], false, 1_536)?,
+            make_fn("cold_panic_2", 18, &["cold_err_2"], &[], &[], true, 8_192)?,
+            make_fn("cold_err_2", 19, &[], &[], &[], false, 8_192)?,
+            make_fn("hot_e", 20, &[], &[], &[], false, 1_536)?,
+        ])
     }
 
-    fn members_of<'r>(graph: &'r SynthGraph<'_>, perm: &[usize; 20]) -> [Member<'r>; 20] {
-        core::array::from_fn(|index| {
-            let i = perm[index];
-            Member {
-                symbol: sym(graph.names[i]),
-                record: read_v2(&graph.records[i]).unwrap(),
+    fn members_of<'r>(graph: &'r SynthGraph<'_>, perm: &[usize; 20]) -> TestResult<[Member<'r>; 20]> {
+        let member = |i: usize| -> TestResult<Member<'r>> {
+            let (name, record) = graph.get(i).ok_or("invalid graph permutation")?;
+            Ok(Member {
+                symbol: sym(name),
+                record: read_v2(record.as_slice())?,
                 tier: Some(Tier::Fast),
-            }
-        })
+            })
+        };
+        let [first, rest @ ..] = perm;
+        let mut members = [member(*first)?; 20];
+        for (slot, &i) in members.iter_mut().skip(1).zip(rest) {
+            *slot = member(i)?;
+        }
+        Ok(members)
     }
 
     /// Naive DFS walk from `entry` (pre-BOLT baseline) to measure how many 16 KB pages the hot
     /// call graph would span without 16 KB page packing.
-    fn naive_dfs_pages(members: &[Member<'_>], entry: Symbol, hot_syms: &[Symbol], text_at: u64) -> usize using alloc: Alloc<'_> {
+    fn naive_dfs_pages(members: &[Member<'_>], entry: Symbol, hot_syms: &[Symbol], text_at: u64) -> TestResult<usize> using alloc: Alloc<'_> {
         let n = members.len();
         let find = |s: Symbol| members.iter().position(|m| m.symbol == s);
-        let mut visited = super::CapVec::from_elem(false, n);
-        let mut order = super::CapVec::with_capacity(n);
-        let mut stack = super::CapVec::new();
-        let entry_idx = find(entry).unwrap();
+        let mut visited = LinearGuard::new(super::CapVec::from_elem(false, n), move |v| v.drop_with(alloc));
+        let mut order = LinearGuard::new(super::CapVec::with_capacity(n), move |v| v.drop_with(alloc));
+        let mut stack = LinearGuard::new(super::CapVec::new(), move |v| v.drop_with(alloc));
+        let entry_idx = find(entry).ok_or("missing entry")?;
         for root in core::iter::once(entry_idx).chain(0..n) {
             if visited[root] {
                 continue;
@@ -6982,7 +6957,7 @@ mod bolt_tests {
                 for w in (0..r.words()).rev() {
                     let word = r.word(w);
                     if word.target != super::OWN_CODE && word.target != super::OWN_RELRO {
-                        let t = r.target(usize::try_from(word.target).unwrap());
+                        let t = r.target(usize::try_from(word.target)?);
                         if t.space == Space::Func {
                             if let Some(j) = find(t.symbol).filter(|&j| !visited[j]) {
                                 stack.push(j);
@@ -7001,13 +6976,11 @@ mod bolt_tests {
             }
         }
         let mut cur = text_at;
-        stack.free();
-        visited.free();
-        let mut pages = super::CapVec::new();
+        let mut pages = LinearGuard::new(super::CapVec::new(), move |v| v.drop_with(alloc));
         for &i in order.iter() {
-            cur = super::image_end(cur, 0, 16).unwrap();
+            cur = super::image_end(cur, 0, 16)?;
             let start = cur;
-            let len = u64::try_from(members[i].record.code().len()).unwrap();
+            let len = u64::try_from(members[i].record.code().len())?;
             let end = start + len.saturating_sub(1);
             if hot_syms.contains(&members[i].symbol) {
                 for pg in (start / APPLE_PAGE_BYTES)..=(end / APPLE_PAGE_BYTES) {
@@ -7018,10 +6991,7 @@ mod bolt_tests {
             }
             cur = start + len;
         }
-        let count = pages.len();
-        pages.free();
-        order.free();
-        count
+        Ok(pages.len())
     }
 
     fn hot_pages_of(placed: &[super::Placed], hot_syms: &[Symbol]) -> usize using alloc: Alloc<'_> {
@@ -7042,10 +7012,10 @@ mod bolt_tests {
     }
 
     #[test]
-    fn flat_pic_honors_a_complete_order_even_when_the_callee_is_first() {
+    fn flat_pic_honors_a_complete_order_even_when_the_callee_is_first() -> TestResult {
         let alloc = blaze_own::testing::heap().alloc();
-        let graph = with alloc = alloc { synth_20_graph() };
-        let members = members_of(&graph, &core::array::from_fn(|i| i));
+        let graph = with alloc = alloc { synth_20_graph() }?;
+        let members = members_of(&graph, &core::array::from_fn(|i| i))?;
         let hot: [Symbol; 20] = core::array::from_fn(|i| members[19 - i].symbol);
         let profile = Profile { digest: [0; 32], hot: &hot };
         let plan = super::Plan {
@@ -7060,7 +7030,7 @@ mod bolt_tests {
             super::lay_out_with_tls_par(
                 &members, &[], sym("entry"), Some(profile), plan, 0, None,
                 super::InitPlan::default(), false, &super::SequentialExportRunner, &mut times,
-            ).unwrap()
+            )?
         };
         assert_eq!(laid.placed.len(), hot.len());
         for (placed, &symbol) in laid.placed.iter().zip(hot.iter()) {
@@ -7068,24 +7038,25 @@ mod bolt_tests {
         }
         assert_eq!(laid.entry, laid.placed[19].at);
         with alloc = alloc { laid.free(); }
+        Ok(())
     }
 
     #[test]
-    fn exttsp_preserves_entry_member_indices_and_relaxed_calls() {
+    fn exttsp_preserves_entry_member_indices_and_relaxed_calls() -> TestResult {
         let alloc = blaze_own::testing::heap().alloc();
-        let graph = with alloc = alloc { synth_20_graph() };
-        let members = members_of(&graph, &core::array::from_fn(|i| 19 - i));
+        let graph = with alloc = alloc { synth_20_graph() }?;
+        let members = members_of(&graph, &core::array::from_fn(|i| 19 - i))?;
         let hot = [sym("hot_loop"), sym("hot_a"), sym("hot_loop"), sym("missing")];
         let profile = Profile { digest: [0x37; 32], hot: &hot };
         for plan in [macho::plan(), elf::plan()] {
-            let laid = lay_out(&members, &[], sym("entry"), Some(profile), plan, 0, alloc).unwrap();
-            let again = lay_out(&members, &[], sym("entry"), Some(profile), plan, 0, alloc).unwrap();
+            let laid = LinearGuard::new(lay_out(&members, &[], sym("entry"), Some(profile), plan, 0, alloc)?, move |v| { with alloc = alloc { v.free(); } });
+            let again = LinearGuard::new(lay_out(&members, &[], sym("entry"), Some(profile), plan, 0, alloc)?, move |v| { with alloc = alloc { v.free(); } });
             assert_eq!(laid.placed.as_slice(), again.placed.as_slice());
             assert_eq!(laid.text.as_slice(), again.text.as_slice());
             assert_eq!(laid.placed.len(), members.len());
             assert_eq!(laid.placed_member.len(), members.len());
-            let home = |s| laid.placed.iter().find(|p| p.symbol == s).unwrap().at;
-            assert_eq!(laid.entry, home(sym("entry")));
+            let home = |s| laid.placed.iter().find(|p| p.symbol == s).map(|p| p.at).ok_or("missing placed symbol");
+            assert_eq!(laid.entry, home(sym("entry"))?);
             assert_eq!(laid.placed[0].symbol, hot[0]);
             assert_eq!(laid.placed[1].symbol, hot[1]);
             // The first hot function calls a trap and has four relro references.
@@ -7094,8 +7065,8 @@ mod bolt_tests {
             for (i, &name) in cold.iter().enumerate() {
                 assert_eq!(laid.placed[7 + i].symbol, sym(name));
             }
-            let end = home(hot[1]) + laid.placed[1].len;
-            assert_eq!(home(hot[0]) + laid.placed[0].len, home(hot[1]));
+            let end = home(hot[1])? + laid.placed[1].len;
+            assert_eq!(home(hot[0])? + laid.placed[0].len, home(hot[1])?);
             assert!(end < 2 * 1024 * 1024);
             assert!(laid.placed.iter().skip(2).all(|p| p.at >= end));
             let mut seen = [false; 20];
@@ -7114,22 +7085,19 @@ mod bolt_tests {
                         let pc = placed.at + u64::from(reloc.at) + 4;
                         let target = record.target(super::to_idx(reloc.target));
                         let word = a64::read32(&laid.text, pc - laid.text_at);
-                        assert_eq!(a64::bl_target(word, pc), Some(home(target.symbol)));
+                        assert_eq!(a64::bl_target(word, pc), Some(home(target.symbol)?));
                     }
                 }
             }
             assert!(seen.iter().all(|&present| present));
-            with alloc = alloc {
-                laid.free();
-                again.free();
-            }
         }
+        Ok(())
     }
 
     #[test]
-    fn bolt_order_is_deterministic_across_input_permutations() {
+    fn bolt_order_is_deterministic_across_input_permutations() -> TestResult {
         let alloc = blaze_own::testing::heap().alloc();
-        let graph = with alloc = alloc { synth_20_graph() };
+        let graph = with alloc = alloc { synth_20_graph() }?;
         let id_perm: [usize; 20] = core::array::from_fn(|i| i);
         let rev_perm: [usize; 20] = core::array::from_fn(|i| 19 - i);
         let rot_perm: [usize; 20] = core::array::from_fn(|i| (i * 7 + 3) % 20);
@@ -7137,32 +7105,28 @@ mod bolt_tests {
         let profile = Profile { digest: [0x42; 32], hot: &hot };
 
         for prof in [None, Some(profile)] {
-            let m0 = members_of(&graph, &id_perm);
-            let m1 = members_of(&graph, &rev_perm);
-            let m2 = members_of(&graph, &rot_perm);
-            let l0 = lay_out(&m0, &[], sym("entry"), prof, macho::plan(), 0, alloc).unwrap();
-            let l1 = lay_out(&m1, &[], sym("entry"), prof, macho::plan(), 0, alloc).unwrap();
-            let l2 = lay_out(&m2, &[], sym("entry"), prof, macho::plan(), 0, alloc).unwrap();
+            let m0 = members_of(&graph, &id_perm)?;
+            let m1 = members_of(&graph, &rev_perm)?;
+            let m2 = members_of(&graph, &rot_perm)?;
+            let l0 = LinearGuard::new(lay_out(&m0, &[], sym("entry"), prof, macho::plan(), 0, alloc)?, move |v| { with alloc = alloc { v.free(); } });
+            let l1 = LinearGuard::new(lay_out(&m1, &[], sym("entry"), prof, macho::plan(), 0, alloc)?, move |v| { with alloc = alloc { v.free(); } });
+            let l2 = LinearGuard::new(lay_out(&m2, &[], sym("entry"), prof, macho::plan(), 0, alloc)?, move |v| { with alloc = alloc { v.free(); } });
             assert_eq!(l0.placed.as_slice(), l1.placed.as_slice(), "reversed input permutation must yield identical placement");
             assert_eq!(l0.placed.as_slice(), l2.placed.as_slice(), "rotated input permutation must yield identical placement");
             assert_eq!(l0.text.as_slice(), l1.text.as_slice(), "reversed input permutation must yield identical text bytes");
             assert_eq!(l0.text.as_slice(), l2.text.as_slice(), "rotated input permutation must yield identical text bytes");
             assert_eq!(l0.konst.as_slice(), l1.konst.as_slice());
             assert_eq!(l0.fixups.as_slice(), l2.fixups.as_slice());
-            with alloc = alloc {
-                l0.free();
-                l1.free();
-                l2.free();
-            }
         }
+        Ok(())
     }
 
     #[test]
-    fn bolt_packs_hot_call_graph_into_fewer_16kb_pages_and_sinks_cold_tail() {
+    fn bolt_packs_hot_call_graph_into_fewer_16kb_pages_and_sinks_cold_tail() -> TestResult {
         let alloc = blaze_own::testing::heap().alloc();
-        let graph = with alloc = alloc { synth_20_graph() };
+        let graph = with alloc = alloc { synth_20_graph() }?;
         let perm: [usize; 20] = core::array::from_fn(|i| i);
-        let members = members_of(&graph, &perm);
+        let members = members_of(&graph, &perm)?;
         let plan = macho::plan();
 
         let hot_syms = [sym("hot_loop"), sym("hot_a"), sym("hot_b"), sym("hot_c"), sym("hot_d"), sym("hot_e")];
@@ -7182,12 +7146,12 @@ mod bolt_tests {
             sym("cold_vtable_3"),
         ];
 
-        let baseline_pages = with alloc = alloc { naive_dfs_pages(&members, sym("entry"), &hot_syms, plan.text_at) };
+        let baseline_pages = with alloc = alloc { naive_dfs_pages(&members, sym("entry"), &hot_syms, plan.text_at) }?;
         assert!(baseline_pages >= 3, "naive DFS scatters hot call graph across >= 3 16KB pages (got {baseline_pages})");
 
         let profile = Profile { digest: [0x99; 32], hot: &hot_syms };
         for prof in [None, Some(profile)] {
-            let laid = lay_out(&members, &[], sym("entry"), prof, plan, 0, alloc).unwrap();
+            let laid = LinearGuard::new(lay_out(&members, &[], sym("entry"), prof, plan, 0, alloc)?, move |v| { with alloc = alloc { v.free(); } });
             assert_eq!(laid.placed.len(), 20);
             let packed_pages = with alloc = alloc { hot_pages_of(&laid.placed, &hot_syms) };
             assert_eq!(packed_pages, 1, "BOLT 16KB packing must fit all 6 hot functions onto 1 single 16KB page");
@@ -7203,35 +7167,35 @@ mod bolt_tests {
                 .filter(|p| hot_syms.contains(&p.symbol))
                 .map(|p| p.at + p.len)
                 .max()
-                .unwrap();
+                .ok_or("missing hot functions")?;
             let min_cold_start = laid
                 .placed
                 .iter()
                 .filter(|p| cold_syms.contains(&p.symbol))
                 .map(|p| p.at)
                 .min()
-                .unwrap();
+                .ok_or("missing cold functions")?;
             assert!(
                 max_hot_end <= min_cold_start,
                 "every cold function ({min_cold_start:#x}) must sink to the cold tail after all hot functions ({max_hot_end:#x})"
             );
-            with alloc = alloc { laid.free(); }
         }
+        Ok(())
     }
 
     #[test]
-    fn bolt_layout_is_byte_identical_across_serial_and_parallel_runners() {
+    fn bolt_layout_is_byte_identical_across_serial_and_parallel_runners() -> TestResult {
         let alloc = blaze_own::testing::heap().alloc();
-        let graph = with alloc = alloc { synth_20_graph() };
+        let graph = with alloc = alloc { synth_20_graph() }?;
         let perm: [usize; 20] = core::array::from_fn(|i| i);
-        let members = members_of(&graph, &perm);
+        let members = members_of(&graph, &perm)?;
 
         let hot = [sym("hot_loop"), sym("hot_a"), sym("hot_b"), sym("hot_c"), sym("hot_d"), sym("hot_e")];
         let profile = Profile { digest: [0xAB; 32], hot: &hot };
 
         for plan in [macho::plan(), elf::plan()] {
             for prof in [None, Some(profile)] {
-                let laid_seq = lay_out(&members, &[], sym("entry"), prof, plan, 0, alloc).unwrap();
+                let laid_seq = LinearGuard::new(lay_out(&members, &[], sym("entry"), prof, plan, 0, alloc)?, move |v| { with alloc = alloc { v.free(); } });
                 let mut times = crate::par::ExportLinkTimes::default();
                 let runner = crate::tests::ThreadExportRunner::new_forced(4);
                 let laid_par = with alloc = alloc {
@@ -7247,8 +7211,7 @@ mod bolt_tests {
                         false,
                         &runner,
                         &mut times,
-                    )
-                    .unwrap()
+                    )?
                 };
                 assert_eq!(laid_seq.placed.as_slice(), laid_par.placed.as_slice());
                 assert_eq!(laid_seq.text.as_slice(), laid_par.text.as_slice());
@@ -7260,10 +7223,10 @@ mod bolt_tests {
                 assert_eq!(laid_seq.data_at, laid_par.data_at);
                 assert_eq!(laid_seq.end, laid_par.end);
                 with alloc = alloc {
-                    laid_seq.free();
                     laid_par.free();
                 }
             }
         }
+        Ok(())
     }
 }

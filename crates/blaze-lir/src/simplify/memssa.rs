@@ -4178,7 +4178,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
             return Err(SimplifyError::Refused { inst: 0, what: "temporary copy reader index overflow" });
         }
     }
-    drop(readers);
+    readers.free();
 
     let mut rewrites = scratch_filled(len, TempCopyRewrite::Keep, wave_alloc);
     let mut inst_touched = scratch_filled(len, false, wave_alloc);

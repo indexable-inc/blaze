@@ -111,6 +111,14 @@ pub enum FlatPicError {
     SizeOverflow,
 }
 
+impl core::fmt::Display for FlatPicError {
+    fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&blaze_text::adapt::Shown(self), out)
+    }
+}
+
+impl core::error::Error for FlatPicError {}
+
 impl Show for FlatPicError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
@@ -412,6 +420,7 @@ mod tests {
         Alloc, Data, DataPlace, DropWith, ENTRY_STUB_LEN, FLAT_PIC_PAGE, FlatPicArch, FlatPicError,
         LinearGuard, RecordFunction, Space, Symbol, Vec, a64, encode_entry_stub, export_flat_pic,
     };
+    use crate::TestResult;
     use blaze_code::record::Target;
     use blaze_own::testing::heap;
     use blaze_tier::record::{
@@ -451,39 +460,31 @@ mod tests {
         callee: Option<Symbol>,
         outside: Option<&str>,
         rodata: Option<Symbol>,
-    ) -> RecordBytes<'a> using alloc: Alloc<'a> {
+    ) -> TestResult<RecordBytes<'a>> using alloc: Alloc<'a> {
         let mut r = Emitted::new_in(alloc);
         r.code.extend_from_slice(&STP.to_le_bytes());
         r.code.extend_from_slice(&MOV_FP.to_le_bytes());
         if let Some(target_sym) = callee {
-            let at = u32::try_from(r.code.len()).unwrap();
+            let at = u32::try_from(r.code.len())?;
             r.code.extend_from_slice(&ADRP_X16.to_le_bytes());
             r.code.extend_from_slice(&LDR_X16.to_le_bytes());
             r.code.extend_from_slice(&BLR_X16.to_le_bytes());
-            let t = u32::try_from(r.targets.len()).unwrap();
-            r.targets.push(Target { space: Space::Func, symbol: target_sym });
+            let t = r.target(Target { space: Space::Func, symbol: target_sym });
             r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: t, addend: 0 });
             r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t, addend: 0 });
         } else if let Some(cname) = outside {
-            let sym = test_sym(0xEE);
-            let at = u32::try_from(r.code.len()).unwrap();
+            let at = u32::try_from(r.code.len())?;
             r.code.extend_from_slice(&ADRP_X16.to_le_bytes());
             r.code.extend_from_slice(&LDR_X16.to_le_bytes());
             r.code.extend_from_slice(&BLR_X16.to_le_bytes());
-            let t = u32::try_from(r.targets.len()).unwrap();
-            r.targets.push(Target { space: Space::Outside, symbol: sym });
-            let text_at = u32::try_from(r.text.len()).unwrap();
-            let text_len = u32::try_from(cname.len()).unwrap();
-            r.text.extend_from_slice(cname.as_bytes());
-            r.names.push((sym, text_at, text_len));
+            let t = r.outside(cname);
             r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: t, addend: 0 });
             r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: t, addend: 0 });
         } else if let Some(ro_sym) = rodata {
-            let at = u32::try_from(r.code.len()).unwrap();
+            let at = u32::try_from(r.code.len())?;
             r.code.extend_from_slice(&ADRP_X0.to_le_bytes());
             r.code.extend_from_slice(&ADD_X0_X0.to_le_bytes());
-            let t = u32::try_from(r.targets.len()).unwrap();
-            r.targets.push(Target { space: Space::Static, symbol: ro_sym });
+            let t = r.target(Target { space: Space::Static, symbol: ro_sym });
             r.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::Page21, target: t, addend: 0 });
             r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::PageOff12 { scale: 0 }, target: t, addend: 0 });
         } else {
@@ -492,59 +493,57 @@ mod tests {
         }
         r.code.extend_from_slice(&LDP.to_le_bytes());
         r.code.extend_from_slice(&RET.to_le_bytes());
-        declare(&mut r, &FlatTestDeclares).expect("declare a64 test record");
-        let sealed = seal(r).expect("seal a64 test record");
-        encoded(&sealed, alloc)
+        declare(&mut r, &FlatTestDeclares)?;
+        let sealed = seal(r)?;
+        Ok(encoded(&sealed, alloc))
     }
 
     fn seal_x64_fn<'a>(
         imm: u32,
         callee: Option<Symbol>,
         rodata: Option<Symbol>,
-    ) -> RecordBytes<'a> using alloc: Alloc<'a> {
+    ) -> TestResult<RecordBytes<'a>> using alloc: Alloc<'a> {
         let mut r = Emitted::new_in(alloc);
         r.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5]); // push rbp; mov rbp, rsp
         if let Some(target_sym) = callee {
-            let call_at = u32::try_from(r.code.len()).unwrap();
+            let call_at = u32::try_from(r.code.len())?;
             r.code.extend_from_slice(&[0xE8, 0, 0, 0, 0]); // call rel32
-            let t = u32::try_from(r.targets.len()).unwrap();
-            r.targets.push(Target { space: Space::Func, symbol: target_sym });
+            let t = r.target(Target { space: Space::Func, symbol: target_sym });
             r.relocs.push(Reloc { at: call_at + 1, in_relro: false, kind: RelocKind::Pc32, target: t, addend: -4 });
         }
         if let Some(ro_sym) = rodata {
-            let lea_at = u32::try_from(r.code.len()).unwrap();
+            let lea_at = u32::try_from(r.code.len())?;
             r.code.extend_from_slice(&[0x48, 0x8D, 0x05, 0, 0, 0, 0]); // lea rax, [rip + disp32]
-            let t = u32::try_from(r.targets.len()).unwrap();
-            r.targets.push(Target { space: Space::Static, symbol: ro_sym });
+            let t = r.target(Target { space: Space::Static, symbol: ro_sym });
             r.relocs.push(Reloc { at: lea_at + 3, in_relro: false, kind: RelocKind::Pc32, target: t, addend: -4 });
         } else {
             r.code.push(0xB8); // mov eax, imm32
             r.code.extend_from_slice(&imm.to_le_bytes());
         }
         r.code.extend_from_slice(&[0x5D, 0xC3]); // pop rbp; ret
-        declare(&mut r, &FlatTestDeclares).expect("declare x64 test record");
-        let sealed = seal_x86_64(r).expect("seal x64 test record");
-        encoded(&sealed, alloc)
+        declare(&mut r, &FlatTestDeclares)?;
+        let sealed = seal_x86_64(r)?;
+        Ok(encoded(&sealed, alloc))
     }
 
     #[test]
-    fn flat_pic_is_deterministic_and_honors_caller_function_order() {
+    fn flat_pic_is_deterministic_and_honors_caller_function_order() -> TestResult {
         let alloc = heap().alloc();
         with alloc = alloc {
             let s_entry = test_sym(1);
             let s_h1 = test_sym(2);
             let s_h2 = test_sym(3);
             let s_h3 = test_sym(4);
-            let b_entry = seal_a64_fn(0, Some(s_h1), None, None);
-            let b_h1 = seal_a64_fn(11, None, None, None);
-            let b_h2 = seal_a64_fn(22, None, None, None);
-            let b_h3 = seal_a64_fn(33, None, None, None);
+            let b_entry = seal_a64_fn(0, Some(s_h1), None, None)?;
+            let b_h1 = seal_a64_fn(11, None, None, None)?;
+            let b_h2 = seal_a64_fn(22, None, None, None)?;
+            let b_h3 = seal_a64_fn(33, None, None, None)?;
 
             let fns = [
-                RecordFunction { symbol: s_h2, record: read_record(b_h2.as_slice()).unwrap(), tier: crate::input::Tier::Optimized },
-                RecordFunction { symbol: s_entry, record: read_record(b_entry.as_slice()).unwrap(), tier: crate::input::Tier::Optimized },
-                RecordFunction { symbol: s_h3, record: read_record(b_h3.as_slice()).unwrap(), tier: crate::input::Tier::Optimized },
-                RecordFunction { symbol: s_h1, record: read_record(b_h1.as_slice()).unwrap(), tier: crate::input::Tier::Optimized },
+                RecordFunction { symbol: s_h2, record: read_record(b_h2.as_slice())?, tier: crate::input::Tier::Optimized },
+                RecordFunction { symbol: s_entry, record: read_record(b_entry.as_slice())?, tier: crate::input::Tier::Optimized },
+                RecordFunction { symbol: s_h3, record: read_record(b_h3.as_slice())?, tier: crate::input::Tier::Optimized },
+                RecordFunction { symbol: s_h1, record: read_record(b_h1.as_slice())?, tier: crate::input::Tier::Optimized },
             ];
 
             let order_a = [s_entry, s_h1, s_h2, s_h3];
@@ -553,45 +552,46 @@ mod tests {
             let mut out_a2 = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             let mut out_b = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
 
-            let meta_a1 = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_a), &mut out_a1).unwrap();
-            let meta_a2 = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_a), &mut out_a2).unwrap();
-            let meta_b = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_b), &mut out_b).unwrap();
+            let meta_a1 = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_a), &mut out_a1)?;
+            let meta_a2 = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_a), &mut out_a2)?;
+            let meta_b = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&order_b), &mut out_b)?;
 
             assert_eq!(out_a1.as_slice(), out_a2.as_slice(), "same order must yield identical bytes");
             assert!(meta_a1 == meta_a2);
             assert_eq!(meta_a1.functions, 4);
-            assert_eq!(meta_a1.total_len, u64::try_from(out_a1.len()).unwrap());
+            assert_eq!(meta_a1.total_len, u64::try_from(out_a1.len())?);
             assert!(meta_a1.entry_off >= ENTRY_STUB_LEN);
             assert_ne!(&out_a1.as_slice()[..4], b"\x7fELF");
 
             // Verify AArch64 entry stub encodes `b meta.entry_off` + 3x `brk #0`.
-            let stub_b_a = u32::from_le_bytes(out_a1.as_slice()[0..4].try_into().unwrap());
+            let stub_b_a = u32::from_le_bytes(out_a1.as_slice()[0..4].try_into()?);
             assert_eq!(a64::branch_target(stub_b_a, 0), Some(meta_a1.entry_off));
             for slot in 1..4usize {
-                let word = u32::from_le_bytes(out_a1.as_slice()[slot * 4..(slot + 1) * 4].try_into().unwrap());
+                let word = u32::from_le_bytes(out_a1.as_slice()[slot * 4..(slot + 1) * 4].try_into()?);
                 assert_eq!(word, a64::brk(0));
             }
 
             // Distinct caller order permutes layout & updates entry stub target cleanly.
             assert_ne!(out_a1.as_slice(), out_b.as_slice());
             assert_ne!(meta_a1.entry_off, meta_b.entry_off);
-            let stub_b_b = u32::from_le_bytes(out_b.as_slice()[0..4].try_into().unwrap());
+            let stub_b_b = u32::from_le_bytes(out_b.as_slice()[0..4].try_into()?);
             assert_eq!(a64::branch_target(stub_b_b, 0), Some(meta_b.entry_off));
             assert_eq!(meta_a1.functions, meta_b.functions);
         }
+        Ok(())
     }
 
     #[test]
-    fn flat_pic_aarch64_rodata_is_page_aligned_and_adrp_add_exact() {
+    fn flat_pic_aarch64_rodata_is_page_aligned_and_adrp_add_exact() -> TestResult {
         let alloc = heap().alloc();
         with alloc = alloc {
             let s_entry = test_sym(21);
             let s_ro = test_sym(22);
             let payload = b"flat-pic-aarch64-rodata-payload!";
-            let b_entry = seal_a64_fn(0, None, None, Some(s_ro));
+            let b_entry = seal_a64_fn(0, None, None, Some(s_ro))?;
             let fns = [RecordFunction {
                 symbol: s_entry,
-                record: read_record(b_entry.as_slice()).unwrap(),
+                record: read_record(b_entry.as_slice())?,
                 tier: crate::input::Tier::Optimized,
             }];
             let rodata = [Data {
@@ -604,28 +604,29 @@ mod tests {
             }];
 
             let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
-            let meta = export_flat_pic(&fns, &rodata, s_entry, FlatPicArch::LinuxAarch64, None, &mut out).unwrap();
+            let meta = export_flat_pic(&fns, &rodata, s_entry, FlatPicArch::LinuxAarch64, None, &mut out)?;
 
             assert_eq!(meta.rodata_at % FLAT_PIC_PAGE, 0);
             assert!(meta.rodata_at >= meta.code_len);
-            assert_eq!(meta.rodata_len, u64::try_from(payload.len()).unwrap());
+            assert_eq!(meta.rodata_len, u64::try_from(payload.len())?);
             assert_eq!(meta.total_len, meta.rodata_at + meta.rodata_len);
-            assert_eq!(out.len(), usize::try_from(meta.total_len).unwrap());
+            assert_eq!(out.len(), usize::try_from(meta.total_len)?);
 
-            let ro_start = usize::try_from(meta.rodata_at).unwrap();
+            let ro_start = usize::try_from(meta.rodata_at)?;
             assert_eq!(&out.as_slice()[ro_start..ro_start + payload.len()], payload);
 
             // `adrp x0` + `add x0, x0` start at offset +8 inside `entry` (after STP + MOV_FP).
             let pc = meta.entry_off + 8;
-            let pc_usize = usize::try_from(pc).unwrap();
-            let adrp_insn = u32::from_le_bytes(out.as_slice()[pc_usize..pc_usize + 4].try_into().unwrap());
-            let add_insn = u32::from_le_bytes(out.as_slice()[pc_usize + 4..pc_usize + 8].try_into().unwrap());
+            let pc_usize = usize::try_from(pc)?;
+            let adrp_insn = u32::from_le_bytes(out.as_slice()[pc_usize..pc_usize + 4].try_into()?);
+            let add_insn = u32::from_le_bytes(out.as_slice()[pc_usize + 4..pc_usize + 8].try_into()?);
             assert_eq!(a64::adrp_add_target(adrp_insn, add_insn, pc), Some(meta.rodata_at));
         }
+        Ok(())
     }
 
     #[test]
-    fn flat_pic_x86_64_entry_stub_internal_call_and_rodata() {
+    fn flat_pic_x86_64_entry_stub_internal_call_and_rodata() -> TestResult {
         let alloc = heap().alloc();
         with alloc = alloc {
             let s_entry = test_sym(31);
@@ -633,14 +634,14 @@ mod tests {
             let s_other = test_sym(33);
             let s_ro = test_sym(34);
             let payload = b"flat-pic-x86_64-rodata-bytes";
-            let b_entry = seal_x64_fn(0, Some(s_callee), Some(s_ro));
-            let b_callee = seal_x64_fn(42, None, None);
-            let b_other = seal_x64_fn(99, None, None);
+            let b_entry = seal_x64_fn(0, Some(s_callee), Some(s_ro))?;
+            let b_callee = seal_x64_fn(42, None, None)?;
+            let b_other = seal_x64_fn(99, None, None)?;
 
             let fns_a = [
-                RecordFunction { symbol: s_entry, record: read_record(b_entry.as_slice()).unwrap(), tier: crate::input::Tier::Optimized },
-                RecordFunction { symbol: s_callee, record: read_record(b_callee.as_slice()).unwrap(), tier: crate::input::Tier::Optimized },
-                RecordFunction { symbol: s_other, record: read_record(b_other.as_slice()).unwrap(), tier: crate::input::Tier::Optimized },
+                RecordFunction { symbol: s_entry, record: read_record(b_entry.as_slice())?, tier: crate::input::Tier::Optimized },
+                RecordFunction { symbol: s_callee, record: read_record(b_callee.as_slice())?, tier: crate::input::Tier::Optimized },
+                RecordFunction { symbol: s_other, record: read_record(b_other.as_slice())?, tier: crate::input::Tier::Optimized },
             ];
             let fns_rev = [fns_a[2], fns_a[1], fns_a[0]];
             let rodata = [Data {
@@ -656,10 +657,10 @@ mod tests {
             let mut out2 = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             let mut out_reordered = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
 
-            let meta1 = export_flat_pic(&fns_a, &rodata, s_entry, FlatPicArch::LinuxX86_64, None, &mut out1).unwrap();
-            let meta2 = export_flat_pic(&fns_rev, &rodata, s_entry, FlatPicArch::LinuxX86_64, None, &mut out2).unwrap();
+            let meta1 = export_flat_pic(&fns_a, &rodata, s_entry, FlatPicArch::LinuxX86_64, None, &mut out1)?;
+            let meta2 = export_flat_pic(&fns_rev, &rodata, s_entry, FlatPicArch::LinuxX86_64, None, &mut out2)?;
             let order = [s_other, s_entry, s_callee];
-            let meta_reordered = export_flat_pic(&fns_a, &rodata, s_entry, FlatPicArch::LinuxX86_64, Some(&order), &mut out_reordered).unwrap();
+            let meta_reordered = export_flat_pic(&fns_a, &rodata, s_entry, FlatPicArch::LinuxX86_64, Some(&order), &mut out_reordered)?;
 
             assert_eq!(out1.as_slice(), out2.as_slice(), "input slice order must not affect bytes");
             assert!(meta1 == meta2);
@@ -667,13 +668,13 @@ mod tests {
             assert_eq!(meta1.rodata_at % FLAT_PIC_PAGE, 0);
             assert!(meta1.rodata_at >= meta1.code_len);
             assert_eq!(meta1.total_len, meta1.rodata_at + meta1.rodata_len);
-            assert_eq!(out1.len(), usize::try_from(meta1.total_len).unwrap());
+            assert_eq!(out1.len(), usize::try_from(meta1.total_len)?);
 
             // Verify x86-64 entry stub: `E9 disp32` + 11x `0xCC` (`int3`).
             let bytes = out1.as_slice();
             assert_eq!(bytes[0], 0xE9);
-            let disp = i32::from_le_bytes(bytes[1..5].try_into().unwrap());
-            assert_eq!(5i64 + i64::from(disp), i64::try_from(meta1.entry_off).unwrap());
+            let disp = i32::from_le_bytes(bytes[1..5].try_into()?);
+            assert_eq!(5i64 + i64::from(disp), i64::try_from(meta1.entry_off)?);
             assert_eq!(&bytes[5..16], &[0xCCu8; 11]);
 
             // Verify rodata placement & patched `lea rax, [rip + disp32]` inside `entry`.
@@ -682,23 +683,24 @@ mod tests {
             // +4..9: call rel32
             // +9..12: 48 8D 05 (lea rax, [rip + disp32])
             // +12..16: disp32 (RIP-relative to entry_off + 16)
-            let ro_start = usize::try_from(meta1.rodata_at).unwrap();
+            let ro_start = usize::try_from(meta1.rodata_at)?;
             assert_eq!(&bytes[ro_start..ro_start + payload.len()], payload);
-            let entry_u = usize::try_from(meta1.entry_off).unwrap();
+            let entry_u = usize::try_from(meta1.entry_off)?;
             assert_eq!(&bytes[entry_u + 9..entry_u + 12], &[0x48, 0x8D, 0x05]);
-            let lea_disp = i32::from_le_bytes(bytes[entry_u + 12..entry_u + 16].try_into().unwrap());
-            let resolved_ro = i64::try_from(meta1.entry_off + 16).unwrap() + i64::from(lea_disp);
-            assert_eq!(resolved_ro, i64::try_from(meta1.rodata_at).unwrap());
+            let lea_disp = i32::from_le_bytes(bytes[entry_u + 12..entry_u + 16].try_into()?);
+            let resolved_ro = i64::try_from(meta1.entry_off + 16)? + i64::from(lea_disp);
+            assert_eq!(resolved_ro, i64::try_from(meta1.rodata_at)?);
 
             // Reordering updates x86-64 entry stub displacement cleanly.
             assert_ne!(meta1.entry_off, meta_reordered.entry_off);
-            let disp_re = i32::from_le_bytes(out_reordered.as_slice()[1..5].try_into().unwrap());
-            assert_eq!(5i64 + i64::from(disp_re), i64::try_from(meta_reordered.entry_off).unwrap());
+            let disp_re = i32::from_le_bytes(out_reordered.as_slice()[1..5].try_into()?);
+            assert_eq!(5i64 + i64::from(disp_re), i64::try_from(meta_reordered.entry_off)?);
         }
+        Ok(())
     }
 
     #[test]
-    fn flat_pic_function_order_deduplicates_and_ignores_unknown_symbols() {
+    fn flat_pic_function_order_deduplicates_and_ignores_unknown_symbols() -> TestResult {
         let alloc = heap().alloc();
         with alloc = alloc {
             let s_entry = test_sym(41);
@@ -707,13 +709,13 @@ mod tests {
             let s_unknown_a = test_sym(0xAA);
             let s_unknown_b = test_sym(0xBB);
 
-            let b_entry = seal_a64_fn(1, None, None, None);
-            let b_h1 = seal_a64_fn(2, None, None, None);
-            let b_h2 = seal_a64_fn(3, None, None, None);
+            let b_entry = seal_a64_fn(1, None, None, None)?;
+            let b_h1 = seal_a64_fn(2, None, None, None)?;
+            let b_h2 = seal_a64_fn(3, None, None, None)?;
             let fns = [
-                RecordFunction { symbol: s_entry, record: read_record(b_entry.as_slice()).unwrap(), tier: crate::input::Tier::Optimized },
-                RecordFunction { symbol: s_h1, record: read_record(b_h1.as_slice()).unwrap(), tier: crate::input::Tier::Optimized },
-                RecordFunction { symbol: s_h2, record: read_record(b_h2.as_slice()).unwrap(), tier: crate::input::Tier::Optimized },
+                RecordFunction { symbol: s_entry, record: read_record(b_entry.as_slice())?, tier: crate::input::Tier::Optimized },
+                RecordFunction { symbol: s_h1, record: read_record(b_h1.as_slice())?, tier: crate::input::Tier::Optimized },
+                RecordFunction { symbol: s_h2, record: read_record(b_h2.as_slice())?, tier: crate::input::Tier::Optimized },
             ];
 
             let noisy_order = [s_unknown_a, s_h2, s_h2, s_unknown_b, s_entry, s_h2];
@@ -721,40 +723,47 @@ mod tests {
             let mut out_noisy = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             let mut out_clean = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
 
-            let meta_noisy = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&noisy_order), &mut out_noisy).unwrap();
-            let meta_clean = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&clean_order), &mut out_clean).unwrap();
+            let meta_noisy = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&noisy_order), &mut out_noisy)?;
+            let meta_clean = export_flat_pic(&fns, &[], s_entry, FlatPicArch::LinuxAarch64, Some(&clean_order), &mut out_clean)?;
 
             assert!(meta_noisy == meta_clean);
             assert_eq!(out_noisy.as_slice(), out_clean.as_slice());
         }
+        Ok(())
     }
 
     #[test]
-    fn flat_pic_refuses_invalid_inputs_without_corrupting_output() {
+    fn flat_pic_refuses_invalid_inputs_without_corrupting_output() -> TestResult {
         let alloc = heap().alloc();
         with alloc = alloc {
             let s_ext = test_sym(10);
-            let b_ext = seal_a64_fn(0, None, Some("puts"), None);
-            let fns_ext = [RecordFunction { symbol: s_ext, record: read_record(b_ext.as_slice()).unwrap(), tier: crate::input::Tier::Optimized }];
+            let b_ext = seal_a64_fn(0, None, Some("puts"), None)?;
+            let fns_ext = [RecordFunction { symbol: s_ext, record: read_record(b_ext.as_slice())?, tier: crate::input::Tier::Optimized }];
             let mut out = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             out.extend_from_slice(b"sentinel");
 
-            let err_missing = export_flat_pic(&fns_ext, &[], test_sym(0x99), FlatPicArch::LinuxAarch64, None, &mut out).err().unwrap();
-            assert!(matches!(err_missing, FlatPicError::MissingEntry { .. }));
+            assert!(matches!(
+                export_flat_pic(&fns_ext, &[], test_sym(0x99), FlatPicArch::LinuxAarch64, None, &mut out),
+                Err(FlatPicError::MissingEntry { .. }),
+            ));
             assert_eq!(out.as_slice(), b"sentinel");
 
-            let err_arch = export_flat_pic(&fns_ext, &[], s_ext, FlatPicArch::LinuxX86_64, None, &mut out).err().unwrap();
-            assert!(matches!(err_arch, FlatPicError::ArchMismatch { symbol } if symbol == s_ext));
+            assert!(matches!(
+                export_flat_pic(&fns_ext, &[], s_ext, FlatPicArch::LinuxX86_64, None, &mut out),
+                Err(FlatPicError::ArchMismatch { symbol }) if symbol == s_ext,
+            ));
             assert_eq!(out.as_slice(), b"sentinel");
 
-            let err_ext = export_flat_pic(&fns_ext, &[], s_ext, FlatPicArch::LinuxAarch64, None, &mut out).err().unwrap();
-            assert!(matches!(err_ext, FlatPicError::ExternalImports { count: 1 }));
+            assert!(matches!(
+                export_flat_pic(&fns_ext, &[], s_ext, FlatPicArch::LinuxAarch64, None, &mut out),
+                Err(FlatPicError::ExternalImports { count: 1 }),
+            ));
             assert_eq!(out.as_slice(), b"sentinel");
 
 
             let s_ok = test_sym(11);
-            let b_ok = seal_a64_fn(7, None, None, None);
-            let fns_ok = [RecordFunction { symbol: s_ok, record: read_record(b_ok.as_slice()).unwrap(), tier: crate::input::Tier::Optimized }];
+            let b_ok = seal_a64_fn(7, None, None, None)?;
+            let fns_ok = [RecordFunction { symbol: s_ok, record: read_record(b_ok.as_slice())?, tier: crate::input::Tier::Optimized }];
 
             let wr_data = [Data {
                 target: Target { space: Space::Static, symbol: test_sym(99) },
@@ -764,8 +773,10 @@ mod tests {
                 outside: &[],
                 place: DataPlace::Writable,
             }];
-            let err_wr = export_flat_pic(&fns_ok, &wr_data, s_ok, FlatPicArch::LinuxAarch64, None, &mut out).err().unwrap();
-            assert!(matches!(err_wr, FlatPicError::UnsupportedDataPlace { place: DataPlace::Writable }));
+            assert!(matches!(
+                export_flat_pic(&fns_ok, &wr_data, s_ok, FlatPicArch::LinuxAarch64, None, &mut out),
+                Err(FlatPicError::UnsupportedDataPlace { place: DataPlace::Writable }),
+            ));
 
             let zero_data = [Data {
                 target: Target { space: Space::Static, symbol: test_sym(97) },
@@ -775,8 +786,10 @@ mod tests {
                 outside: &[],
                 place: DataPlace::Zeroed { len: 64 },
             }];
-            let err_zero = export_flat_pic(&fns_ok, &zero_data, s_ok, FlatPicArch::LinuxAarch64, None, &mut out).err().unwrap();
-            assert!(matches!(err_zero, FlatPicError::UnsupportedDataPlace { place: DataPlace::Zeroed { len: 64 } }));
+            assert!(matches!(
+                export_flat_pic(&fns_ok, &zero_data, s_ok, FlatPicArch::LinuxAarch64, None, &mut out),
+                Err(FlatPicError::UnsupportedDataPlace { place: DataPlace::Zeroed { len: 64 } }),
+            ));
 
             let fixup_words = [crate::input::DataWord {
                 at: 0,
@@ -791,8 +804,10 @@ mod tests {
                 outside: &[],
                 place: DataPlace::ReadOnly,
             }];
-            let err_fixup = export_flat_pic(&fns_ok, &fixup_data, s_ok, FlatPicArch::LinuxAarch64, None, &mut out).err().unwrap();
-            assert!(matches!(err_fixup, FlatPicError::RuntimeFixups { count: 1 }));
+            assert!(matches!(
+                export_flat_pic(&fns_ok, &fixup_data, s_ok, FlatPicArch::LinuxAarch64, None, &mut out),
+                Err(FlatPicError::RuntimeFixups { count: 1 }),
+            ));
 
             let tls_data = [Data {
                 target: Target { space: Space::Tls, symbol: test_sym(98) },
@@ -802,37 +817,43 @@ mod tests {
                 outside: &[],
                 place: DataPlace::ReadOnly,
             }];
-            let err_tls = export_flat_pic(&fns_ok, &tls_data, s_ok, FlatPicArch::LinuxAarch64, None, &mut out).err().unwrap();
-            assert!(matches!(err_tls, FlatPicError::TlsNotAllowed));
+            assert!(matches!(
+                export_flat_pic(&fns_ok, &tls_data, s_ok, FlatPicArch::LinuxAarch64, None, &mut out),
+                Err(FlatPicError::TlsNotAllowed),
+            ));
 
-            let b_x64 = seal_x64_fn(5, None, None);
-            let fns_x64 = [RecordFunction { symbol: s_ok, record: read_record(b_x64.as_slice()).unwrap(), tier: crate::input::Tier::Optimized }];
-            let err_x64_on_a64 = export_flat_pic(&fns_x64, &[], s_ok, FlatPicArch::LinuxAarch64, None, &mut out).err().unwrap();
-            assert!(matches!(err_x64_on_a64, FlatPicError::ArchMismatch { symbol } if symbol == s_ok));
+            let b_x64 = seal_x64_fn(5, None, None)?;
+            let fns_x64 = [RecordFunction { symbol: s_ok, record: read_record(b_x64.as_slice())?, tier: crate::input::Tier::Optimized }];
+            assert!(matches!(
+                export_flat_pic(&fns_x64, &[], s_ok, FlatPicArch::LinuxAarch64, None, &mut out),
+                Err(FlatPicError::ArchMismatch { symbol }) if symbol == s_ok,
+            ));
 
             assert_eq!(out.as_slice(), b"sentinel");
         }
+        Ok(())
     }
 
     #[test]
-    fn encode_entry_stub_checks_alignment_and_branch_range() {
+    fn encode_entry_stub_checks_alignment_and_branch_range() -> TestResult {
         // AArch64: < ENTRY_STUB_LEN, unaligned, and >= 128 MiB must fail; max positive offset works.
         assert!(matches!(encode_entry_stub(FlatPicArch::LinuxAarch64, 0), Err(FlatPicError::EntryBeforeStub { actual: 0 })));
         assert!(matches!(encode_entry_stub(FlatPicArch::LinuxAarch64, 12), Err(FlatPicError::EntryBeforeStub { actual: 12 })));
         assert!(matches!(encode_entry_stub(FlatPicArch::LinuxAarch64, 18), Err(FlatPicError::StubOutOfReach(_))));
         assert!(matches!(encode_entry_stub(FlatPicArch::LinuxAarch64, 1u64 << 27), Err(FlatPicError::StubOutOfReach(_))));
         let max_a64 = (1u64 << 27) - 4;
-        let stub_a64 = encode_entry_stub(FlatPicArch::LinuxAarch64, max_a64).unwrap();
-        let insn = u32::from_le_bytes(stub_a64[0..4].try_into().unwrap());
+        let stub_a64 = encode_entry_stub(FlatPicArch::LinuxAarch64, max_a64)?;
+        let insn = u32::from_le_bytes(stub_a64[0..4].try_into()?);
         assert_eq!(a64::branch_target(insn, 0), Some(max_a64));
 
         // x86-64: < ENTRY_STUB_LEN and disp > i32::MAX must fail; disp == i32::MAX works.
         assert!(matches!(encode_entry_stub(FlatPicArch::LinuxX86_64, 4), Err(FlatPicError::EntryBeforeStub { actual: 4 })));
-        let max_x64 = u64::try_from(i32::MAX).unwrap() + 5;
+        let max_x64 = u64::try_from(i32::MAX)? + 5;
         assert!(matches!(encode_entry_stub(FlatPicArch::LinuxX86_64, max_x64 + 1), Err(FlatPicError::StubOutOfReach(_))));
-        let stub_x64 = encode_entry_stub(FlatPicArch::LinuxX86_64, max_x64).unwrap();
+        let stub_x64 = encode_entry_stub(FlatPicArch::LinuxX86_64, max_x64)?;
         assert_eq!(stub_x64[0], 0xE9);
-        assert_eq!(i32::from_le_bytes(stub_x64[1..5].try_into().unwrap()), i32::MAX);
+        assert_eq!(i32::from_le_bytes(stub_x64[1..5].try_into()?), i32::MAX);
         assert_eq!(&stub_x64[5..16], &[0xCCu8; 11]);
+        Ok(())
     }
 }

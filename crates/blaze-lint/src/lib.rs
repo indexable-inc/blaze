@@ -935,19 +935,20 @@ impl Rule {
         }
     }
 
+    // Resolve module metadata once, including for lookups of every member of a group.
+    const LINT_NAMES: [Option<&'static str>; Rule::COUNT] = {
+        let mut names = [None; Rule::COUNT];
+        let mut at = 0;
+        while at < Rule::COUNT {
+            names[at] = Rule::ALL[at].lint();
+            at += 1;
+        }
+        names
+    };
+
     /// The rule the tool lint `name` is ([`Rule::lint`]'s spelling, without `blaze::`), if any.
     pub fn from_lint(name: &str) -> Option<Rule> {
-        // Resolve module metadata once, including for lookups of every member of a group.
-        const NAMES: [Option<&str>; Rule::COUNT] = {
-            let mut names = [None; Rule::COUNT];
-            let mut at = 0;
-            while at < Rule::COUNT {
-                names[at] = Rule::ALL[at].lint();
-                at += 1;
-            }
-            names
-        };
-        NAMES.iter().position(|&lint| lint == Some(name)).map(|at| Rule::ALL[at])
+        Self::LINT_NAMES.iter().position(|&lint| lint == Some(name)).map(|at| Rule::ALL[at])
     }
 
     /// Project a qualified Blaze lint, alias or group onto this pass's rule ids.

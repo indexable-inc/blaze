@@ -606,10 +606,11 @@ impl Cnf {
             self.trivially_unsat = true;
             return Ok(());
         }
-        let mut alo = scratch(alloc);
-        alo.values_mut().try_extend_from_iter(vars.iter().copied().map(Lit::pos))?;
-        self.add_owned_clause(alo.values_mut())?;
-        drop(alo);
+        {
+            let mut alo = scratch(alloc);
+            alo.values_mut().try_extend_from_iter(vars.iter().copied().map(Lit::pos))?;
+            self.add_owned_clause(alo.values_mut())?;
+        }
         self.add_at_most_one(vars)
     }
 }
@@ -1239,14 +1240,15 @@ pub fn plan_cfg_matrix(
 using alloc: Alloc<'_>
 {
     // 1. Collect canonical sorted deduplicated atom universe from all inputs and branches.
-    let mut universe = Elements(CapVec::new(), alloc);
-    {
-        let mut raw = Elements(CapVec::new(), alloc);
-        let mut order = scratch(alloc);
-        collect_universe(atoms, constraints, &mut universe.0, &mut raw.0, order.values_mut())?;
-    }
-    let plan = plan_universe(atoms, constraints, fuel, &universe.0)?;
-    drop(universe);
+    let plan = {
+        let mut universe = Elements(CapVec::new(), alloc);
+        {
+            let mut raw = Elements(CapVec::new(), alloc);
+            let mut order = scratch(alloc);
+            collect_universe(atoms, constraints, &mut universe.0, &mut raw.0, order.values_mut())?;
+        }
+        plan_universe(atoms, constraints, fuel, &universe.0)?
+    };
     Ok(plan.into_inner())
 }
 
@@ -1289,7 +1291,7 @@ using alloc: Alloc<'_>
         order.try_extend_from_iter(0..raw.len())?;
         order.as_mut_slice().sort_unstable_by(|&a, &b| raw.as_slice().get(a).cmp(&raw.as_slice().get(b)));
         for &index in order.as_slice() {
-            let slot = raw.as_mut_slice().get_mut(index).ok_or(CfgMatrixError::SolverInvariant)?;
+            let slot = raw.get_mut_at(index).ok_or(CfgMatrixError::SolverInvariant)?;
             let Some(atom) = blaze_own::take_option(slot) else {
                 return Err(CfgMatrixError::SolverInvariant);
             };
@@ -1469,8 +1471,9 @@ using alloc: Alloc<'_>
                 return Err(CfgMatrixError::SolverInvariant);
             };
             raw_models.try_reserve(1)?;
+            let model_index = raw_models.len();
             raw_models.push(initial_model.into_inner());
-            let best_model = raw_models.as_mut_slice().last_mut().ok_or(CfgMatrixError::SolverInvariant)?;
+            let best_model = raw_models.get_mut_at(model_index).ok_or(CfgMatrixError::SolverInvariant)?;
 
             // Greedily pack every compatible uncovered obligation into `cube`.
             for (cand_idx, &cand_lit) in obligations.as_slice().iter().enumerate().skip(seed_idx + 1) {
@@ -1556,8 +1559,9 @@ using alloc: Alloc<'_>
             continue;
         }
         let empty = CfgSlice { atoms: CapVec::new(), covered_branches: CapVec::new() };
+        let slice_index = slices.len();
         push_owned(slices, empty)?;
-        let slice = slices.as_mut_slice().last_mut().ok_or(CfgMatrixError::SolverInvariant)?;
+        let slice = slices.get_mut_at(slice_index).ok_or(CfgMatrixError::SolverInvariant)?;
         for (vi, atom) in universe.as_slice().iter().enumerate() {
             if *model.as_slice().get(vi).ok_or(CfgMatrixError::SolverInvariant)? != 0 {
                 let owned = OwnedCfgAtom::try_from_spec(atom.as_spec())?;
@@ -1843,14 +1847,15 @@ mod tests {
                 auto_platform_axioms: true,
             };
 
-            let plan = Scoped::new(crate::must_ok(plan_cfg_matrix(&atoms, &constraints, 100_000), "plan succeeds"), alloc);
-            let dead = plan.unreachable_cfgs.as_slice().iter()
-                .map(|cfg| (cfg.branch_index, cfg.expr.as_str()))
-                .eq([(0, "all(unix, windows)"), (1, r#"all(target_os = "linux", target_os = "windows")"#)]);
-            let covered = [0, 1, 2, 3].map(|i| plan.covers_branch(i));
-            assert!(dead);
-            assert_eq!(covered, [false, false, true, true]);
-            drop(plan);
+            {
+                let plan = Scoped::new(crate::must_ok(plan_cfg_matrix(&atoms, &constraints, 100_000), "plan succeeds"), alloc);
+                let dead = plan.unreachable_cfgs.as_slice().iter()
+                    .map(|cfg| (cfg.branch_index, cfg.expr.as_str()))
+                    .eq([(0, "all(unix, windows)"), (1, r#"all(target_os = "linux", target_os = "windows")"#)]);
+                let covered = [0, 1, 2, 3].map(|i| plan.covers_branch(i));
+                assert!(dead);
+                assert_eq!(covered, [false, false, true, true]);
+            }
 
             // No bare flags, no requested atom polarities and no reachable
             // literal obligations. The default slice must cover only all().

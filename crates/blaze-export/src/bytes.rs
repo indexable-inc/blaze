@@ -59,7 +59,7 @@ pub(crate) fn pad<E>(
 }
 
 /// Stage-0 needs an explicit guard for disjoint mutable ranges.
-pub(crate) fn split_mut<T>(bytes: &mut [T], at: usize) -> Option<(&mut [T], &mut [T])> {
+pub(crate) fn split_mut<T>(#[blaze::consumes] bytes: &mut [T], at: usize) -> Option<(&mut [T], &mut [T])> {
     if at > bytes.len() {
         return None;
     }

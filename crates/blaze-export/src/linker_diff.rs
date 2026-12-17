@@ -30,6 +30,8 @@ pub enum DiffError {
     Unsupported(&'static str),
 }
 
+impl core::error::Error for DiffError {}
+
 impl fmt::Display for DiffError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -470,7 +472,9 @@ fn compare_by_key<'a, T, K: Copy + Ord, V: Ord>(
 
 // Sweep in enclosing_symbol_for_vaddr priority order. A later start shadows
 // earlier symbols until it ends, even when their ranges overlap.
-fn symbol_spans<'a>(symbols: &'a [SymbolInfo]) -> Vec<(u64, u64, &'a SymbolInfo)> using alloc: Alloc<'_> {
+fn symbol_spans<'a>(
+    symbols: &'a [SymbolInfo], spans: &mut Vec<(u64, u64, &'a SymbolInfo)>,
+) using alloc: Alloc<'_> {
     let mut starts = Vec::new();
     for (index, symbol) in symbols.iter().enumerate() {
         if symbol.kind != SymbolKind::Imported && !symbol.name.is_empty() {
@@ -478,7 +482,6 @@ fn symbol_spans<'a>(symbols: &'a [SymbolInfo]) -> Vec<(u64, u64, &'a SymbolInfo)
         }
     }
     starts.as_mut_slice().sort_unstable_by_key(|entry| entry.0);
-    let mut spans = Vec::new();
     let mut stack = Vec::<(u64, &SymbolInfo)>::new();
     let mut cursor = 0;
     for &((start, _, _), symbol) in starts.iter() {
@@ -505,15 +508,16 @@ fn symbol_spans<'a>(symbols: &'a [SymbolInfo]) -> Vec<(u64, u64, &'a SymbolInfo)
     }
     starts.free();
     stack.free();
-    spans
 }
 
 fn diff_sections(
     left: &BinaryImage, left_bytes: &[u8], right: &BinaryImage, right_bytes: &[u8],
     items: &mut Vec<DiffItem>,
 ) using alloc: Alloc<'_> {
-    let mut left_spans = None;
-    let mut right_spans = None;
+    // Defer both sweeps until the first mismatch. Only borrowed inputs are optional.
+    let mut pending = Some((left.symbols.as_slice(), right.symbols.as_slice()));
+    let mut left_spans = Vec::new();
+    let mut right_spans = Vec::new();
     fn lookup<'a>(spans: &[(u64, u64, &'a SymbolInfo)], addr: u64) -> Option<&'a str> {
         let at = spans.partition_point(|&(_, end, _)| end < addr);
         let &(start, _, owner) = spans.get(at)?;
@@ -548,10 +552,12 @@ fn diff_sections(
         if a.content_blake3 != b.content_blake3 && a_bytes != b_bytes {
             let offset = first_diff(a_bytes, b_bytes);
             let first_diff_offset = usize_to_u64(offset);
-            let l = left_spans.get_or_insert_with(|| symbol_spans(&left.symbols));
-            let r = right_spans.get_or_insert_with(|| symbol_spans(&right.symbols));
-            let left_symbol = || a.vaddr.checked_add(first_diff_offset).and_then(|addr| lookup(l, addr));
-            let right_symbol = || b.vaddr.checked_add(first_diff_offset).and_then(|addr| lookup(r, addr));
+            if let Some((left, right)) = pending.take() {
+                symbol_spans(left, &mut left_spans);
+                symbol_spans(right, &mut right_spans);
+            }
+            let left_symbol = || a.vaddr.checked_add(first_diff_offset).and_then(|addr| lookup(&left_spans, addr));
+            let right_symbol = || b.vaddr.checked_add(first_diff_offset).and_then(|addr| lookup(&right_spans, addr));
             let symbol = if offset >= a_bytes.len() {
                 right_symbol().or_else(left_symbol)
             } else {
@@ -566,8 +572,8 @@ fn diff_sections(
             });
         }
     });
-    if let Some(spans) = left_spans { spans.free(); }
-    if let Some(spans) = right_spans { spans.free(); }
+    left_spans.free();
+    right_spans.free();
 }
 
 fn diff_symbols(left: &[SymbolInfo], right: &[SymbolInfo], items: &mut Vec<DiffItem>) using alloc: Alloc<'_> {
@@ -628,6 +634,42 @@ impl NameBudget {
     }
 }
 
+/// In-place heapsort keeps every linear value initialized, even during swaps.
+pub(crate) fn sort_linear_by<T, F: FnMut(&T, &T) -> core::cmp::Ordering>(
+    #[blaze::consumes] items: &mut Vec<T>,
+    mut cmp: F,
+) {
+    let mut sift_down = |heap: &mut [T], mut root: usize| {
+        // Only internal nodes have children, so the left index is in bounds.
+        while root < heap.len() / 2 {
+            let left = 2 * root + 1;
+            let Some((parents, children)) = crate::bytes::split_mut(heap, left) else { break };
+            let Some(parent) = parents.get_mut(root) else { break };
+            let [first, rest @ ..] = children else { break };
+            let (next, child) = match rest.first_mut() {
+                Some(second) if cmp(first, second).is_lt() => (left + 1, second),
+                Some(_) | None => (left, first),
+            };
+            if !cmp(parent, child).is_lt() {
+                break;
+            }
+            blaze_own::swap_linear(parent, child);
+            root = next;
+        }
+    };
+
+    let mut heap = items.as_mut_slice();
+    for root in (0..heap.len() / 2).rev() {
+        sift_down(heap, root);
+    }
+    while let Some((last, prefix)) = heap.split_last_mut() {
+        let Some(first) = prefix.first_mut() else { break };
+        blaze_own::swap_linear(first, last);
+        heap = prefix;
+        sift_down(heap, 0);
+    }
+}
+
 // Nonempty half-open intervals, sorted separately for file and VM space.
 fn disjoint(spans: &mut [(bool, u64, u64)], field: &'static str) -> Result<(), DiffError> {
     spans.sort_unstable();
@@ -663,7 +705,7 @@ mod tests {
     use super::{BinaryFormat, DiffItem, diff_binaries, diff_images, parse_binary, usize_to_u64};
     use crate::plant::{NoPlant, Plant, Planted};
     use crate::tests::{functions, program, tiny};
-    use crate::{Data, DataPlace, DataWord, Platform};
+    use crate::{Data, DataPlace, DataWord, Platform, TestResult};
     use blaze_code::record::{Space, Symbol, Target};
     use blaze_own::{DropWith, FixedString, LinearGuard, cap::Vec};
 
@@ -672,11 +714,11 @@ mod tests {
         (Platform::LinuxArm64, BinaryFormat::Elf64, ".comment"),
     ];
 
-    fn fixture(platform: Platform) -> LinearGuard<Vec<u8>, fn(Vec<u8>)> {
+    fn fixture(platform: Platform) -> TestResult<LinearGuard<Vec<u8>, fn(Vec<u8>)>> {
         fixture_with_plant(platform, NoPlant)
     }
 
-    fn fixture_with_plant(platform: Platform, plant: impl Planted<Plant>) -> LinearGuard<Vec<u8>, fn(Vec<u8>)> {
+    fn fixture_with_plant(platform: Platform, plant: impl Planted<Plant>) -> TestResult<LinearGuard<Vec<u8>, fn(Vec<u8>)>> {
         fn release(#[blaze::consumes] bytes: Vec<u8>) {
             bytes.drop_with(blaze_own::testing::heap().alloc());
         }
@@ -701,32 +743,33 @@ mod tests {
         let release_bytes: fn(Vec<u8>) = release;
         let mut bytes = LinearGuard::new(Vec::new(), release_bytes);
         with alloc = blaze_own::testing::heap().alloc() {
-            crate::export::export_with_plant(&input, platform, &mut bytes, plant).unwrap();
+            crate::export::export_with_plant(&input, platform, &mut bytes, plant)?;
         }
-        bytes
+        Ok(bytes)
     }
 
     #[test]
-    fn stripped_elf_recovers_load_segments_and_dynamic_records() {
+    fn stripped_elf_recovers_load_segments_and_dynamic_records() -> TestResult {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut bytes = fixture(Platform::LinuxArm64);
+        let mut bytes = fixture(Platform::LinuxArm64)?;
         bytes[40..48].fill(0); // e_shoff
         bytes[60..64].fill(0); // e_shnum and e_shstrndx
-        let image = LinearGuard::new(parse_binary(&bytes, alloc).unwrap(), move |image| image.drop_with(alloc));
+        let image = LinearGuard::new(parse_binary(&bytes, alloc)?, move |image| image.drop_with(alloc));
         assert!(image.has_section("PT_LOAD#0"));
         assert!(image.has_dylib_matching("libc"));
         assert!(image.find_symbol_containing("__libc_start_main").is_some());
         assert!(image.relocs.iter().any(|reloc| reloc.symbol.as_str() == "__libc_start_main"));
-        let diff = LinearGuard::new(diff_binaries(&bytes, &bytes, alloc).unwrap(), move |diff| diff.drop_with(alloc));
+        let diff = LinearGuard::new(diff_binaries(&bytes, &bytes, alloc)?, move |diff| diff.drop_with(alloc));
         assert!(diff.identical && diff.items.is_empty());
+        Ok(())
     }
 
     #[test]
-    fn exported_images_parse_and_self_diff() {
+    fn exported_images_parse_and_self_diff() -> TestResult {
         let alloc = blaze_own::testing::heap().alloc();
         for (platform, format, text) in PLATFORMS {
-            let bytes = fixture(platform);
-            let image = LinearGuard::new(parse_binary(&bytes, alloc).unwrap(), move |image| image.drop_with(alloc));
+            let bytes = fixture(platform)?;
+            let image = LinearGuard::new(parse_binary(&bytes, alloc)?, move |image| image.drop_with(alloc));
             assert_eq!(image.format, format);
             assert!(image.has_section(text));
             assert_ne!(image.entry, 0);
@@ -742,30 +785,31 @@ mod tests {
                     assert!(image.has_dylib_matching("libc"));
                 }
             }
-            let diff = LinearGuard::new(diff_binaries(&bytes, &bytes, alloc).unwrap(), move |diff| diff.drop_with(alloc));
+            let diff = LinearGuard::new(diff_binaries(&bytes, &bytes, alloc)?, move |diff| diff.drop_with(alloc));
             assert!(diff.identical && diff.items.is_empty());
             let diff = LinearGuard::new(diff_images(&image, &bytes, &image, &bytes, alloc), move |diff| diff.drop_with(alloc));
             assert!(diff.identical && diff.items.is_empty());
         }
+        Ok(())
     }
 
     #[test]
-    fn section_content_diff_pinpoints_the_byte_and_symbol() {
+    fn section_content_diff_pinpoints_the_byte_and_symbol() -> TestResult {
         let alloc = blaze_own::testing::heap().alloc();
-        let clean = fixture(Platform::MacosArm64);
-        let mut changed = fixture(Platform::MacosArm64);
-        let image = LinearGuard::new(parse_binary(&clean, alloc).unwrap(), move |image| image.drop_with(alloc));
-        let section = image.sections.iter().find(|section| section.name.as_str() == "__TEXT,__text").unwrap();
+        let clean = fixture(Platform::MacosArm64)?;
+        let mut changed = fixture(Platform::MacosArm64)?;
+        let image = LinearGuard::new(parse_binary(&clean, alloc)?, move |image| image.drop_with(alloc));
+        let section = image.sections.iter().find(|section| section.name.as_str() == "__TEXT,__text").ok_or("missing text section")?;
         let symbol = image.symbols.iter().find(|symbol| {
             symbol.name.as_str().contains("main")
                 && symbol.addr >= section.vaddr
                 && symbol.addr - section.vaddr < section.size
-        }).unwrap();
+        }).ok_or("missing main symbol")?;
         let offset = symbol.addr - section.vaddr;
-        let at = usize::try_from(section.file_offset + offset).unwrap();
+        let at = usize::try_from(section.file_offset + offset)?;
         let before = changed[at];
         changed[at] ^= 1;
-        let diff = LinearGuard::new(diff_binaries(&clean, &changed, alloc).unwrap(), move |diff| diff.drop_with(alloc));
+        let diff = LinearGuard::new(diff_binaries(&clean, &changed, alloc)?, move |diff| diff.drop_with(alloc));
         assert!(!diff.identical);
         assert!(diff.items.iter().any(|item| matches!(item,
             DiffItem::SectionContentMismatch { section: name, first_diff_offset, left_byte, right_byte, symbol: Some(found) }
@@ -775,26 +819,27 @@ mod tests {
                 && *right_byte == Some(before ^ 1)
                 && found.as_str() == symbol.name.as_str()
         )));
+        Ok(())
     }
 
     #[test]
-    fn elf_diff_images_pinpoints_text_in_load_segment() {
+    fn elf_diff_images_pinpoints_text_in_load_segment() -> TestResult {
         let alloc = blaze_own::testing::heap().alloc();
-        let clean = fixture(Platform::LinuxArm64);
+        let clean = fixture(Platform::LinuxArm64)?;
         let copy = with alloc = alloc { clean.clone_in() };
         let mut changed = LinearGuard::new(copy, move |v| v.drop_with(alloc));
-        let left = LinearGuard::new(parse_binary(&clean, alloc).unwrap(), move |image| image.drop_with(alloc));
-        let right = LinearGuard::new(parse_binary(&changed, alloc).unwrap(), move |image| image.drop_with(alloc));
+        let left = LinearGuard::new(parse_binary(&clean, alloc)?, move |image| image.drop_with(alloc));
+        let right = LinearGuard::new(parse_binary(&changed, alloc)?, move |image| image.drop_with(alloc));
         let equal = LinearGuard::new(diff_images(&left, &clean, &right, &changed, alloc), move |diff| diff.drop_with(alloc));
         assert!(equal.identical && equal.items.is_empty());
 
-        let section = left.sections.iter().find(|section| section.name.as_str() == "PT_LOAD#0").unwrap();
-        let offset = left.entry.checked_sub(section.vaddr).unwrap();
+        let section = left.sections.iter().find(|section| section.name.as_str() == "PT_LOAD#0").ok_or("missing text section")?;
+        let offset = left.entry.checked_sub(section.vaddr).ok_or("entry precedes text")?;
         assert!(offset < section.size);
-        let at = usize::try_from(section.file_offset + offset).unwrap();
+        let at = usize::try_from(section.file_offset + offset)?;
         let before = changed[at];
         changed[at] ^= 1;
-        let right = LinearGuard::new(parse_binary(&changed, alloc).unwrap(), move |image| image.drop_with(alloc));
+        let right = LinearGuard::new(parse_binary(&changed, alloc)?, move |image| image.drop_with(alloc));
         let diff = LinearGuard::new(diff_images(&left, &clean, &right, &changed, alloc), move |diff| diff.drop_with(alloc));
         assert!(!diff.identical);
         assert!(matches!(diff.items.as_slice(),
@@ -804,6 +849,7 @@ mod tests {
                 && *left_byte == Some(before)
                 && *right_byte == Some(before ^ 1)
         ));
+        Ok(())
     }
 
     #[test]
@@ -815,13 +861,13 @@ mod tests {
 
     /// The invariant: a changed loader rebase addend is attributed to its original relocation slot.
     #[test]
-    fn the_oracle_catches_corrupt_reloc_addend() {
+    fn the_oracle_catches_corrupt_reloc_addend() -> TestResult {
         let alloc = blaze_own::testing::heap().alloc();
         for (platform, _, _) in PLATFORMS {
-            let clean = fixture(platform);
-            let corrupt = fixture_with_plant(platform, Plant::CorruptRelocAddend);
-            let image = LinearGuard::new(parse_binary(&clean, alloc).unwrap(), move |image| image.drop_with(alloc));
-            let diff = LinearGuard::new(diff_binaries(&clean, &corrupt, alloc).unwrap(), move |diff| diff.drop_with(alloc));
+            let clean = fixture(platform)?;
+            let corrupt = fixture_with_plant(platform, Plant::CorruptRelocAddend)?;
+            let image = LinearGuard::new(parse_binary(&clean, alloc)?, move |image| image.drop_with(alloc));
+            let diff = LinearGuard::new(diff_binaries(&clean, &corrupt, alloc)?, move |diff| diff.drop_with(alloc));
             assert!(!diff.identical);
             let mut changes = diff.items.iter().filter_map(|item| {
                 if let DiffItem::RelocChanged { offset, left_kind, right_kind, left_addend, right_addend, .. } = item {
@@ -830,7 +876,7 @@ mod tests {
                     None
                 }
             });
-            let (offset, left_kind, right_kind, left_addend, right_addend) = changes.next().unwrap();
+            let (offset, left_kind, right_kind, left_addend, right_addend) = changes.next().ok_or("missing changed relocation")?;
             assert!(changes.next().is_none());
             assert_eq!(left_kind, right_kind);
             assert_eq!(right_addend, left_addend + 8);
@@ -838,23 +884,25 @@ mod tests {
                 reloc.offset == offset && reloc.addend == left_addend && !reloc.is_bind
             }));
             let mut summary = FixedString::<4096>::new();
-            diff.format_summary(&mut summary).unwrap();
+            diff.format_summary(&mut summary)?;
             assert!(summary.as_str().contains("rebase kind"));
         }
+        Ok(())
     }
 
     #[test]
-    fn the_oracle_catches_signing_before_the_last_fixup() {
+    fn the_oracle_catches_signing_before_the_last_fixup() -> TestResult {
         let alloc = blaze_own::testing::heap().alloc();
-        let clean = fixture(Platform::MacosArm64);
-        let corrupt = fixture_with_plant(Platform::MacosArm64, Plant::SignBeforeLastFixup);
-        let image = LinearGuard::new(parse_binary(&corrupt, alloc).unwrap(), move |image| image.drop_with(alloc));
+        let clean = fixture(Platform::MacosArm64)?;
+        let corrupt = fixture_with_plant(Platform::MacosArm64, Plant::SignBeforeLastFixup)?;
+        let image = LinearGuard::new(parse_binary(&corrupt, alloc)?, move |image| image.drop_with(alloc));
         assert!(image.integrity.code_signature_present);
         assert!(!image.integrity.code_signature_valid);
         assert!(image.integrity.bad_signature_page.is_some());
-        let diff = LinearGuard::new(diff_binaries(&clean, &corrupt, alloc).unwrap(), move |diff| diff.drop_with(alloc));
+        let diff = LinearGuard::new(diff_binaries(&clean, &corrupt, alloc)?, move |diff| diff.drop_with(alloc));
         assert!(!diff.identical);
         assert!(diff.items.iter().any(|item| matches!(item, DiffItem::CodeSignatureMismatch)));
+        Ok(())
     }
 
     #[test]
@@ -877,24 +925,26 @@ mod tests {
         assert_eq!(parse(&bytes), Err(super::DiffError::Malformed("ELF load alignment or size")));
     }
 
+    // Four section headers, two symbols, strings, then 128 RELA entries.
+    const ELF_SYMBOLS: usize = 64 + 4 * 64;
+    const ELF_STRINGS: usize = ELF_SYMBOLS + 48;
+    const ELF_RELA: usize = ELF_STRINGS + 1024;
+    const MACHO_STRINGS: usize = 56 + 64 * 16;
+
     #[test]
     fn dense_elf_relocations_can_share_a_long_import_within_budget() {
         use crate::bytes::set64;
         let alloc = blaze_own::testing::heap().alloc();
-        // Four section headers, two symbols, strings, then 128 RELA entries.
-        const SYMBOLS: usize = 64 + 4 * 64;
-        const STRINGS: usize = SYMBOLS + 48;
-        const RELA: usize = STRINGS + 1024;
-        let mut bytes = [0u8; RELA + 128 * 24];
+        let mut bytes = [0u8; ELF_RELA + 128 * 24];
         bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
         bytes[16] = 1;
         bytes[40] = 64;
         bytes[58] = 64;
         bytes[60] = 4;
         for (row, kind, offset, size, link) in [
-            (128, 2, SYMBOLS, 48, 2),
-            (192, 3, STRINGS, 1024, 0),
-            (256, 4, RELA, 128 * 24, 1),
+            (128, 2, ELF_SYMBOLS, 48, 2),
+            (192, 3, ELF_STRINGS, 1024, 0),
+            (256, 4, ELF_RELA, 128 * 24, 1),
         ] {
             bytes[row + 4] = kind;
             set64(&mut bytes, row + 24, usize_to_u64(offset));
@@ -904,8 +954,8 @@ mod tests {
                 bytes[row + 56] = 24;
             }
         }
-        bytes[SYMBOLS + 24] = 1;
-        for (i, row) in bytes[RELA..].chunks_exact_mut(24).enumerate() {
+        bytes[ELF_SYMBOLS + 24] = 1;
+        for (i, row) in bytes[ELF_RELA..].chunks_exact_mut(24).enumerate() {
             set64(row, 0, usize_to_u64(i) * 8);
             row[12] = 1;
         }
@@ -914,17 +964,16 @@ mod tests {
             image.drop_with(alloc);
             count
         });
-        bytes[STRINGS + 1..STRINGS + 601].fill(b'a');
+        bytes[ELF_STRINGS + 1..ELF_STRINGS + 601].fill(b'a');
         assert_eq!(parse(&bytes), Ok(128));
-        bytes[STRINGS + 601..RELA - 1].fill(b'a');
+        bytes[ELF_STRINGS + 601..ELF_RELA - 1].fill(b'a');
         assert_eq!(parse(&bytes), Err(super::DiffError::Unsupported("expanded name bytes")));
     }
 
     #[test]
     fn repeated_macho_symbol_names_have_a_bounded_expansion() -> Result<(), core::num::TryFromIntError> {
         let alloc = blaze_own::testing::heap().alloc();
-        const STRINGS: usize = 56 + 64 * 16;
-        let mut bytes = [0u8; STRINGS + 1024];
+        let mut bytes = [0u8; MACHO_STRINGS + 1024];
         bytes[..4].copy_from_slice(b"\xcf\xfa\xed\xfe");
         bytes[16] = 1;
         bytes[20] = 24;
@@ -932,12 +981,12 @@ mod tests {
         bytes[36] = 24;
         bytes[40] = 56;
         bytes[44] = 64;
-        bytes[48..52].copy_from_slice(&u32::try_from(STRINGS)?.to_le_bytes());
+        bytes[48..52].copy_from_slice(&u32::try_from(MACHO_STRINGS)?.to_le_bytes());
         bytes[52..56].copy_from_slice(&1024u32.to_le_bytes());
-        for row in bytes[56..STRINGS].chunks_exact_mut(16) {
+        for row in bytes[56..MACHO_STRINGS].chunks_exact_mut(16) {
             row[0] = 1;
         }
-        bytes[STRINGS + 1..STRINGS + 1023].fill(b'a');
+        bytes[MACHO_STRINGS + 1..MACHO_STRINGS + 1023].fill(b'a');
         let result = parse_binary(&bytes, alloc).map(|image| image.drop_with(alloc));
         assert_eq!(result, Err(super::DiffError::Unsupported("expanded name bytes")));
         Ok(())
@@ -966,9 +1015,9 @@ mod tests {
     }
 
     #[test]
-    fn malformed_signature_blob_is_reported_as_invalid() -> Result<(), core::num::TryFromIntError> {
+    fn malformed_signature_blob_is_reported_as_invalid() -> TestResult {
         let alloc = blaze_own::testing::heap().alloc();
-        let mut bytes = fixture(Platform::MacosArm64);
+        let mut bytes = fixture(Platform::MacosArm64)?;
         let count = crate::bytes::get32(&bytes, 16);
         let mut command = 32;
         for _ in 0..count {
@@ -976,7 +1025,7 @@ mod tests {
                 let signature = usize::try_from(crate::bytes::get32(&bytes, command + 8))?;
                 for field in [4, crate::sign::BLOB_HEADER + 56] {
                     bytes[signature + field] ^= 1;
-                    let image = LinearGuard::new(parse_binary(&bytes, alloc).unwrap(), move |image| image.drop_with(alloc));
+                    let image = LinearGuard::new(parse_binary(&bytes, alloc)?, move |image| image.drop_with(alloc));
                     assert!(image.integrity.code_signature_present);
                     assert!(!image.integrity.code_signature_valid);
                     bytes[signature + field] ^= 1;

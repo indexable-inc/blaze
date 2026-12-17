@@ -1990,14 +1990,14 @@ fn swallowed_error_cause_tracks_modified_bindings_and_raw_constructors() {
 
 #[test]
 fn nested_map_err_bindings_are_visited_in_one_walk() {
-    const DEPTH: usize = 128;
+    let depth = 128usize;
     let mut text = FixedString::<4096>::new();
     assert_eq!(text.write_str("fn f() { "), Ok(()));
-    for _ in 0..DEPTH {
+    for _ in 0..depth {
         assert_eq!(text.write_str("r.map_err(|_e| "), Ok(()));
     }
     assert_eq!(text.write_str("wrap(_e)"), Ok(()));
-    for _ in 0..DEPTH {
+    for _ in 0..depth {
         assert_eq!(text.write_str(")"), Ok(()));
     }
     assert_eq!(text.write_str(" }"), Ok(()));
@@ -2009,7 +2009,7 @@ fn nested_map_err_bindings_are_visited_in_one_walk() {
     let variants = Variants::new_in(alloc);
     let Ok(item) = crate::lint_in_scratch(&rules, &unit, &variants, 0, &mut scratch, &mut out) else { panic!("lint failed") };
     assert_eq!(item.walk_visits, crate::index(item.tokens));
-    assert_eq!(out.list.len(), DEPTH - 1);
+    assert_eq!(out.list.len(), depth - 1);
 }
 
 #[test]
@@ -2703,7 +2703,7 @@ fn matched<
             });
         }
     }
-    got.sort();
+    got.sort_unstable();
     got
 }
 
@@ -2719,7 +2719,7 @@ fn scanned(patterns: &[TokenPattern], syms: &[u8]) -> Vec<(u16, u32, u32)> using
             }
         }
     }
-    got.sort();
+    got.sort_unstable();
     got
 }
 
@@ -3270,7 +3270,7 @@ fn check_file(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> using
                 f.2 += 1;
             }
         }
-        list.sort();
+        list.sort_unstable();
         list
     };
     let all = LinearGuard::new(shift(whole(text, scope)), move |rows| rows.drop_with(alloc));
@@ -3517,7 +3517,7 @@ fn split_own(text: &str, scope: Scope, plant: OwnPlant) -> Result<Vec<Abs>, Brok
             got.push((finding.template, plan.base + range.start, plan.base + range.end));
         }
     }
-    got.sort();
+    got.sort_unstable();
     Ok(LinearGuard::dismiss(got))
 }
 
@@ -3776,7 +3776,7 @@ fn run_own_case(tape: &Tape, plant: OwnPlant) -> Result<(), Broke> {
         let text = text.as_str();
         let scope = Scope::file(TestBits::NONE, tape.coin("bin root"), false);
         let mut all = LinearGuard::new(whole(text, scope), move |rows| rows.drop_with(alloc));
-        all.sort();
+        all.sort_unstable();
         let own = split_own(text, scope, plant)?;
         let equal = all.as_slice() == own.as_slice();
         let result = if equal {
@@ -4014,7 +4014,7 @@ fn profile_guided_linting_and_advisor() {
     let advice = suggest_from_pgo(src, &fn_spans, &hints, Heat::Hot);
     let mut kinds_found = Vec::new();
     kinds_found.extend_from_iter(advice.iter().map(|a| a.kind));
-    kinds_found.sort();
+    kinds_found.sort_unstable();
     assert_eq!(
         kinds_found.as_slice(),
         [

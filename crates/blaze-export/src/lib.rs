@@ -31,6 +31,12 @@
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+extern crate alloc as test_alloc;
+
+#[cfg(test)]
+use tests::TestResult;
+
 mod bytes;
 pub mod bundle;
 pub mod check;

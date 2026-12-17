@@ -20,6 +20,9 @@ use crate::{
 use DeltaRefusal as Refusal;
 use IncrementalPatchResult::{Patched, RequiresFullLink};
 
+/// Low 36 bits of a Mach-O chained rebase pointer encode the image-relative target.
+const TARGET_MASK: u64 = 0x000F_FFFF_FFFF;
+
 /// One function replacement paired with its expected 32-byte ABI signature digest.
 #[derive(Clone, Copy)]
 pub struct PatchEdit<'r> {
@@ -247,15 +250,11 @@ pub struct SlotUpdate {
 
 // The legacy batch takes ownership of just the writes. Keep the independently
 // released fixed-slot sidecar guarded even when the plan is partially moved.
-struct SlotUpdates<'a> {
-    rows: Vec<SlotUpdate>,
-    alloc: Alloc<'a>,
-}
+type SlotUpdates<'a> = LinearGuard<(Vec<SlotUpdate>, Alloc<'a>), fn((Vec<SlotUpdate>, Alloc<'a>))>;
 
-impl Drop for SlotUpdates<'_> {
-    fn drop(&mut self) {
-        with alloc = self.alloc { self.rows.clear_and_free(); }
-    }
+fn release_updates(#[blaze::consumes] owned: (Vec<SlotUpdate>, Alloc<'_>)) {
+    let (rows, alloc) = owned;
+    rows.drop_with(alloc);
 }
 
 /// Exact file writes and the corresponding sparse sidecar transaction.
@@ -296,7 +295,7 @@ impl InPlacePatchOps<'_> {
     pub fn rehashed_pages(&self) -> usize { self.rehashed_pages }
     pub fn patched_functions(&self) -> usize { self.slot_updates().len() }
     pub fn next_generation(&self) -> u64 { self.next_generation }
-    pub fn slot_updates(&self) -> &[SlotUpdate] { self.updates.rows.as_slice() }
+    pub fn slot_updates(&self) -> &[SlotUpdate] { self.updates.0.as_slice() }
 
     /// Recheck the inputs used to compute the writes before mutating any byte.
     pub fn apply_to_slice(&self, image: &mut [u8]) -> Result<(), RelinkRequired> {
@@ -551,11 +550,11 @@ fn legacy_plan<'a, R: ExportRunner>(
     let result = with alloc = alloc { plan(image, previous, changed, policy, runner) };
     Ok(match result {
         Ok(plan) => Patched(PatchBatch {
+            updated_slots: plan.updated.ok_or(ExportError::IncompleteWorker { what: "incremental slots" })?,
             writes: plan.ops.writes,
             patched_atoms: changed.len(),
             relocated_atoms: plan.relocated,
             rehashed_pages: plan.ops.rehashed_pages,
-            updated_slots: plan.updated.ok_or(ExportError::IncompleteWorker { what: "incremental slots" })?,
             link_times: plan.link_times,
         }),
         Err(PlanError::Refused(reason)) => RequiresFullLink(reason.legacy),
@@ -724,9 +723,10 @@ fn plan<'a, R: ExportRunner>(
     };
     let mut updated = (!fixed).then(|| previous.clone_in(alloc));
     let mut link_times = crate::ExportLinkTimes::default();
+    let release: fn((Vec<SlotUpdate>, Alloc<'a>)) = release_updates;
     let mut ops = InPlacePatchOps {
         writes: PatchWrites::new(alloc),
-        updates: SlotUpdates { rows: Vec::new(), alloc },
+        updates: LinearGuard::new((Vec::new(), alloc), release),
         identity: previous.binary_uuid(),
         platform,
         text_at: previous.text_at,
@@ -742,7 +742,7 @@ fn plan<'a, R: ExportRunner>(
         return Ok(Planned { ops, updated, link_times, relocated: 0 });
     }
     if fixed {
-        ops.updates.rows.try_reserve_exact(changed.len())
+        ops.updates.0.try_reserve_exact(changed.len())
             .map_err(|cause| ExportError::Allocation { what: "slot updates", cause })?;
     }
     ops.next_generation = previous.generation().checked_add(1).ok_or(Refusal::ImageMismatch)?;
@@ -980,7 +980,7 @@ fn plan<'a, R: ExportRunner>(
             slot.slot_cap = cap;
             table.update_slot(idx, u64::from(len), digest, record_digest, count);
         } else {
-            ops.updates.rows.push(SlotUpdate {
+            ops.updates.0.push(SlotUpdate {
                 symbol_hash: edit.symbol.0,
                 new_code_len: len,
                 new_code_digest: digest,
@@ -1015,7 +1015,6 @@ fn plan<'a, R: ExportRunner>(
             }
         }
         let (offset, value) = if signature.is_some() {
-            const TARGET_MASK: u64 = 0x000F_FFFF_FFFF;
             let entry = image_range(image, old.got_at, 8).ok_or(Refusal::ImageMismatch)?;
             let word = crate::bytes::rd_u64(entry, 0).ok_or(Refusal::ImageMismatch)?;
             if word & TARGET_MASK != old.at || at & !TARGET_MASK != 0 {

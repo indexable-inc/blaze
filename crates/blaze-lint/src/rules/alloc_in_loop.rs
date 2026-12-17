@@ -157,6 +157,8 @@ pub(crate) fn check_at(
     }
 }
 
+const MAX_ESCAPE_TOKENS: usize = 4096;
+
 /// Conservative loop-escape check for an allocation expression spanning `expr_start..=expr_end`.
 /// Returns `true` when the allocated value may escape the current loop iteration (returned, pushed
 /// into an outer collection, stored in a struct/enum, assigned to an outer variable, or moved into
@@ -173,7 +175,6 @@ fn escapes_loop(view: &View<'_, '_>, expr_start: usize, expr_end: usize, block_c
         let semi = expr_end + 1;
         // Many distinct bindings in a generated block must not each scan
         // the whole suffix. Incomplete escape evidence cannot justify advice.
-        const MAX_ESCAPE_TOKENS: usize = 4096;
         if semi >= block_close || block_close.saturating_sub(let_idx) > MAX_ESCAPE_TOKENS {
             return true;
         }

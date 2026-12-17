@@ -133,7 +133,7 @@ impl Locals {
         &mut self, view: &View<'_, '_>, local: &super::LocalMacros, scopes: &mut Vec<(usize, usize)>,
         imports: &mut Vec<(usize, usize, u8, usize, usize)>,
     ) -> Result<(), LintError> using alloc: Alloc<'_> {
-        self.modules = module_scopes(view)?;
+        module_scopes(view, &mut self.modules)?;
         let mut in_use = false;
         for i in code_tokens(view, local) {
             let Some(&module) = self.modules.get(i) else { break };

@@ -861,8 +861,7 @@ fn plan_overlay<'a>(
                 let delta = i128::from(target_abs) + i128::from(reloc.addend) - i128::from(pc);
                 i32::try_from(delta).is_ok()
             } else {
-                let delta = i128::from(target_abs) - i128::from(pc);
-                delta % 4 == 0 && (-(1i128 << 27)..(1i128 << 27)).contains(&delta)
+                crate::layout::branch_in_reach(pc, target_abs)
             };
             if !in_reach {
                 // A veneer jumps to the exact target. A different PC bias would

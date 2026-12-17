@@ -241,6 +241,8 @@ pub(crate) const SHDR: u64 = 64;
 pub(crate) const SYM: u64 = 24;
 pub(crate) const RELA: u64 = 24;
 const RELA_BYTES: usize = core::mem::size_of::<[u64; 3]>();
+const RELA_BLOCK: usize = 512;
+const STATIC_PIE_DESC_LEN: usize = start::STATIC_PIE_DESC_MAGIC.len() * 8;
 const SHN_LORESERVE: u64 = 0xff00;
 pub(crate) const SHT_PROGBITS: u32 = 1;
 pub(crate) const SHT_STRTAB: u32 = 3;
@@ -1083,7 +1085,6 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let native_other_len = 0;
     // Parallel 2-pass `.rela.dyn` emission: count relative & bind fixups per block, pre-size `meta`
     // once, then write 24-byte `Elf64_Rela` entries into disjoint slices in parallel via `runner`.
-    const RELA_BLOCK: usize = 512;
     let num_fblocks = prog_fixups.len() / RELA_BLOCK + usize::from(prog_fixups.len() % RELA_BLOCK != 0);
     let mut block_counts = LinearGuard::new(Vec::<Result<(usize, usize), ExportError>>::try_from_elem(
         Err(ExportError::IncompleteWorker { what: "ELF relocation count" }), num_fblocks,
@@ -1635,10 +1636,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                 ElfArch::Aarch64 => start::STATIC_PIE_DESC_OFF_A64,
                 ElfArch::X86_64 => start::STATIC_PIE_DESC_OFF_X64,
             };
-            const DESC_LEN: usize = start::STATIC_PIE_DESC_MAGIC.len() * 8;
             let too_large = ExportError::TooLarge { what: "static-PIE _start descriptor", len: laid.entry };
             let desc_at = laid.entry.checked_add(usize_to_u64(desc_offset)).ok_or(too_large)?;
-            let desc_end = desc_at.checked_add(usize_to_u64(DESC_LEN)).ok_or(too_large)?;
+            let desc_end = desc_at.checked_add(usize_to_u64(STATIC_PIE_DESC_LEN)).ok_or(too_large)?;
             if desc_at < laid.text_at || desc_end > laid.text_end() {
                 return Err(ExportError::Remeasured {
                     what: "static-PIE _start descriptor bounds",
@@ -1646,7 +1646,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                     written: laid.text_end(),
                 }.into());
             }
-            let mut slot = [0; DESC_LEN];
+            let mut slot = [0; STATIC_PIE_DESC_LEN];
             out.read(desc_at, &mut slot)?;
             for (i, &magic) in start::STATIC_PIE_DESC_MAGIC.iter().enumerate() {
                 let got = bytes::rd_u64(&slot, i * 8).ok_or(bad_range)?;

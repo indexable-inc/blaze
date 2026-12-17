@@ -2171,7 +2171,6 @@ mod tests {
         for (a, b) in SHIPPED_RULES.as_slice().iter().zip(reparsed.as_slice()) {
             assert_eq!(a, b);
         }
-        drop(writer);
     }
 
     #[test]

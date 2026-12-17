@@ -91,7 +91,7 @@ pub(crate) fn encode_export_trie<'n>(
                 let leaf = node_count(nodes.len())?;
                 nodes.try_reserve(1).map_err(TrieError::Alloc)?;
                 nodes.push(Node { terminal, edges: Vec::new() });
-                let parent = nodes.as_mut_slice().get_mut(node)
+                let parent = nodes.get_mut_at(node)
                     .ok_or(TrieError::Shape { what: "export trie parent missing", at })?;
                 parent.edges.try_push(Edge { label: rest, child: leaf })
                     .map_err(|failure| TrieError::Alloc(failure.why))?;
@@ -112,7 +112,7 @@ pub(crate) fn encode_export_trie<'n>(
                 edges.push(Edge { label: tail, child: edge.child });
                 nodes.push(Node { terminal: None, edges });
                 // The edge above was read from this node, and appending a node preserves both indices.
-                let branch = nodes.as_mut_slice().get_mut(node)
+                let branch = nodes.get_mut_at(node)
                     .and_then(|n| n.edges.get_mut(k))
                     .ok_or(TrieError::Shape { what: "export trie edge index out of bounds", at })?;
                 *branch = Edge { label: head, child: mid };
@@ -125,7 +125,7 @@ pub(crate) fn encode_export_trie<'n>(
                 .ok_or(TrieError::Shape { what: "export trie child missing", at })?;
             node = node_index(next_child, "export trie node index")?;
             if rest.is_empty() {
-                let cur = nodes.as_mut_slice().get_mut(node)
+                let cur = nodes.get_mut_at(node)
                     .ok_or(TrieError::Shape { what: "export trie node missing", at })?;
                 if cur.terminal.is_some() {
                     return Err(TrieError::Shape { what: "one export name twice", at });

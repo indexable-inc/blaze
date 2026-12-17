@@ -1,6 +1,9 @@
 //! Mach-O load commands, symbol sources, chained relocations, and signature inspection.
 
-use super::{BinaryImage, DiffError, NameBudget, disjoint, RelocInfo, SectionInfo, SymbolInfo, SymbolKind, range, tail, zstr};
+use super::{
+    BinaryImage, DiffError, NameBudget, RelocInfo, SectionInfo, SymbolInfo, SymbolKind,
+    disjoint, range, sort_linear_by, tail, zstr,
+};
 use crate::bytes::{rd_u16, rd_u32, rd_u64};
 use crate::par::usize_to_u64;
 use crate::macho::{LC_CODE_SIGNATURE, LC_DYLD_CHAINED_FIXUPS, LC_LOAD_DYLIB, LC_MAIN, LC_SEGMENT_64, LC_SYMTAB, LC_UUID};
@@ -244,7 +247,7 @@ fn sort_symbols_by(
     while let Some(symbol) = symbols.pop() {
         rows.push((symbols.len(), symbol));
     }
-    rows.as_mut_slice().sort_unstable_by(|(i, a), (j, b)| cmp(b, a).then(j.cmp(i)));
+    sort_linear_by(&mut rows, |(i, a), (j, b)| cmp(b, a).then(j.cmp(i)));
     while let Some((_, symbol)) = rows.pop() {
         symbols.push(symbol);
     }
@@ -258,7 +261,8 @@ fn size_symbols(image: &mut BinaryImage) -> Result<(), DiffError> using alloc: A
     })?;
     let mut next = None;
     let mut this = None;
-    for symbol in image.symbols.as_mut_slice().iter_mut().rev() {
+    for index in (0..image.symbols.len()).rev() {
+        let symbol = image.symbols.get_mut_at(index).ok_or(DiffError::Malformed("Mach-O symbol index"))?;
         if symbol.kind == SymbolKind::Imported || symbol.section_index == 0 {
             continue;
         }

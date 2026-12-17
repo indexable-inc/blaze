@@ -162,40 +162,16 @@ fn static_target(symbol: Symbol) -> Target {
     Target { space: Space::Static, symbol }
 }
 
-fn push_target(e: &mut Emitted<'_>, target: Target) -> Result<u32, ExportError> using alloc: Alloc<'_> {
-    let idx = match e.targets.iter().position(|t| *t == target) {
-        Some(i) => i,
-        None => {
-            let i = e.targets.len();
-            e.targets.push(target);
-            i
-        }
-    };
-    u32::try_from(idx).map_err(|cause| ExportError::Integer { cause, what: "start target index", len: crate::par::usize_to_u64(idx) })
-}
-
-fn push_outside(e: &mut Emitted<'_>, name: &str) -> Result<u32, ExportError> using alloc: Alloc<'_> {
-    let sym = Symbol::of_name(name);
-    let target = Target { space: Space::Outside, symbol: sym };
-    let idx = match e.targets.iter().position(|t| *t == target) {
-        Some(i) => i,
-        None => {
-            let i = e.targets.len();
-            e.targets.push(target);
-            let text_at = u32::try_from(e.text.len()).map_err(|cause| ExportError::Integer { cause, what: "start text offset", len: crate::par::usize_to_u64(e.text.len()) })?;
-            let text_len = u32::try_from(name.len()).map_err(|cause| ExportError::Integer { cause, what: "start name length", len: crate::par::usize_to_u64(name.len()) })?;
-            e.text.extend_from_slice(name.as_bytes());
-            e.names.push((sym, text_at, text_len));
-            i
-        }
-    };
-    u32::try_from(idx).map_err(|cause| ExportError::Integer { cause, what: "start target index", len: crate::par::usize_to_u64(idx) })
-}
-
-fn finish_start(symbol: Symbol, mut e: Emitted<'_>) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
-    e.relocs.sort_by_key(|r| (r.in_relro, r.at));
+fn finish_start(symbol: Symbol, e: Emitted<'_>) -> Result<Vec<u8>, ExportError> {
+    let mut e = LinearGuard::new(e, core::mem::drop);
+    let alloc = e.allocator();
+    // A valid record has at most one relocation per site.
+    e.relocs.sort_unstable_by_key(|r| (r.in_relro, r.at));
     declare(&mut e, &StartBound).map_err(|error| ExportError::Record { symbol, error })?;
-    let sealed = seal(e).map_err(|error| ExportError::Record { symbol, error })?;
+    let sealed = LinearGuard::new(
+        seal(LinearGuard::dismiss(e)).map_err(|error| ExportError::Record { symbol, error })?,
+        core::mem::drop,
+    );
     Ok(encoded(&sealed, alloc).into_vec())
 }
 
@@ -212,12 +188,12 @@ fn made_a64(
         e.code.extend_from_slice(&inst.to_le_bytes());
     }
     for &(at, target) in sites {
-        let idx = push_target(&mut e, target)?;
+        let idx = e.target(target);
         e.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: idx, addend: 0 });
         e.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: idx, addend: 0 });
     }
     if let Some((at, name)) = outside {
-        let idx = push_outside(&mut e, name)?;
+        let idx = e.outside(name);
         e.relocs.push(Reloc { at, in_relro: false, kind: RelocKind::GotPage21, target: idx, addend: 0 });
         e.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: idx, addend: 0 });
     }
@@ -234,11 +210,11 @@ fn made_x64(
     let mut e = Emitted::new_in(alloc);
     e.code.extend_from_slice(code);
     for &(at, kind, target, addend) in relocs {
-        let idx = push_target(&mut e, target)?;
+        let idx = e.target(target);
         e.relocs.push(Reloc { at, in_relro: false, kind, target: idx, addend });
     }
     if let Some((at, kind, name, addend)) = outside {
-        let idx = push_outside(&mut e, name)?;
+        let idx = e.outside(name);
         e.relocs.push(Reloc { at, in_relro: false, kind, target: idx, addend });
     }
     finish_start(symbol, e)
@@ -467,7 +443,7 @@ fn wrapper_x64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Opt
                 0x55, // push rbp
                 0x48, 0x89, 0xE5, // mov rbp, rsp
                 0x48, 0x89, 0xF2, // mov rdx, rsi (argv)
-                0x48, 0x63, 0xF7, // movsxd rsi, edi (argc as isize)
+                0x48, 0x63, 0xF7, // movsxd rsi, edi (sign-extend argc)
                 0x48, 0x8D, 0x3D, 0, 0, 0, 0, // lea rdi, [rip + main] (disp at 13)
                 0x31, 0xC9, // xor ecx, ecx (sigpipe = 0)
                 0xE8, 0, 0, 0, 0, // call lang_start (disp at 20)
@@ -666,7 +642,7 @@ fn static_pie_start_a64(symbol: Symbol, c_main: Symbol) -> Result<Vec<u8>, Expor
     for word in STATIC_PIE_DESC_MAGIC {
         e.code.extend_from_slice(&word.to_le_bytes());
     }
-    let idx = push_target(&mut e, func(c_main))?;
+    let idx = e.target(func(c_main));
     e.relocs.push(Reloc { at: 0xB0, in_relro: false, kind: RelocKind::GotPage21, target: idx, addend: 0 });
     e.relocs.push(Reloc { at: 0xB4, in_relro: false, kind: RelocKind::GotPageOff12, target: idx, addend: 0 });
     finish_start(symbol, e)
@@ -736,7 +712,7 @@ fn static_pie_start_x64(symbol: Symbol, c_main: Symbol) -> Result<Vec<u8>, Expor
     for word in STATIC_PIE_DESC_MAGIC {
         e.code.extend_from_slice(&word.to_le_bytes());
     }
-    let idx = push_target(&mut e, func(c_main))?;
+    let idx = e.target(func(c_main));
     e.relocs.push(Reloc { at: 0x95, in_relro: false, kind: RelocKind::Pc32, target: idx, addend: -4 });
     finish_start(symbol, e)
 }

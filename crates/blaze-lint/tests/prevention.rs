@@ -65,7 +65,7 @@ fn stacked_attributes_stop_at_their_own_target() {
 
 #[test]
 fn deep_and_incomplete_token_streams_reach_the_end_of_the_item_pass() {
-    const DEPTH: usize = 2048;
+    let depth = 2048u32;
     let heap = blaze_own::testing::heap().alloc();
     with alloc = heap {
         for (prefix, open, middle, close, suffix) in [
@@ -84,18 +84,18 @@ fn deep_and_incomplete_token_streams_reach_the_end_of_the_item_pass() {
         ] {
             let mut source = blaze_own::cap::String::new();
             source.push_str(prefix);
-            for _ in 0..DEPTH {
+            for _ in 0..depth {
                 source.push_str(open);
             }
             source.push_str(middle);
-            for _ in 0..DEPTH {
+            for _ in 0..depth {
                 source.push_str(close);
             }
             source.push_str(suffix);
             let mut out = Findings::new_in(heap);
             let unit = Unit { text: source.as_str(), holes: &[], scope: FILE.in_blaze_edition() };
             let result = lint(&RuleSet::ALL, &unit, heap, &mut out);
-            assert!(result.is_ok_and(|done| done.tokens >= 2048), "deep {open}");
+            assert!(result.is_ok_and(|done| done.tokens >= depth), "deep {open}");
             assert!(out.list.iter().all(|f| {
                 let span = f.range;
                 span.start <= span.end && u32::try_from(span.of(unit.text).len()) == Ok(span.len())

@@ -518,17 +518,20 @@ fn state_size_budget_accepts_compact_machine_and_rejects_oversized_state() {
     assert!(split.graph().has_cancel_edge(1));
     assert!(!split.graph().has_cancel_edge(2));
 
-    let unbounded = must_ok_msg(split_machine_bounded(
-        func.view(),
-        shape,
-        MachineBudget::UNBOUNDED,
-        MachinePlant::None,
-        alloc,
-    ), "MachineBudget::UNBOUNDED must succeed");
-    assert_eq!(unbounded.layout().size, actual);
-    drop(unbounded);
-    let (step, on_cancel, _) = split.into_parts();
-    drop((step, on_cancel));
+    {
+        let unbounded = must_ok_msg(split_machine_bounded(
+            func.view(),
+            shape,
+            MachineBudget::UNBOUNDED,
+            MachinePlant::None,
+            alloc,
+        ), "MachineBudget::UNBOUNDED must succeed");
+        assert_eq!(unbounded.layout().size, actual);
+    }
+    {
+        let (step, on_cancel, _) = split.into_parts();
+        let _functions = (step, on_cancel);
+    }
     must_ok_msg(counts.check(), "function extraction releases discarded metadata");
 }
 

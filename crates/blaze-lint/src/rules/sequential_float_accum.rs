@@ -61,21 +61,22 @@ impl<'u> FloatAcc<'u> {
 }
 
 #[derive(Clone, Copy)]
-struct Reduction<'u> {
-    name: &'u str,
+struct Reduction {
+    // Keep active loops independent of the source lifetime during mutable traversal.
+    name_token: usize,
     invalid: bool,
     hit: Option<usize>,
 }
 
-impl Reduction<'_> {
-    const EMPTY: Self = Self { name: "", invalid: false, hit: None };
+impl Reduction {
+    const EMPTY: Self = Self { name_token: 0, invalid: false, hit: None };
 }
 
-struct Loop<'u> {
+struct Loop {
     open: usize,
     close: usize,
     skip_to: usize,
-    reductions: [Reduction<'u>; MAX_ACCS],
+    reductions: [Reduction; MAX_ACCS],
     len: usize,
 }
 
@@ -87,7 +88,7 @@ pub(crate) struct Stream<'u> {
     block_depth: usize,
     pending_item: bool,
     item_group: u32,
-    loops: Vec<Loop<'u>>,
+    loops: Vec<Loop>,
 }
 
 impl<'u> Stream<'u> {
@@ -123,7 +124,8 @@ impl<'u> Stream<'u> {
                 && acc.shadowed_at.is_none()
                 && !is_locally_allowed(view, acc.let_idx, "sequential_float_accum")
             {
-                entry.reductions[entry.len] = Reduction { name: acc.name, ..Reduction::EMPTY };
+                // is_zero_float_let has established `let mut <name>`.
+                entry.reductions[entry.len] = Reduction { name_token: acc.let_idx + 2, ..Reduction::EMPTY };
                 entry.len += 1;
             }
         }
@@ -151,9 +153,10 @@ impl<'u> Stream<'u> {
                 }
             }
         }
-        if self.loops.is_empty() || view.ident(i).is_none() {
+        if self.loops.is_empty() {
             return;
         }
+        let Some(name) = view.ident(i) else { return };
         let Some(tok) = view.tok(i) else { return };
         if tok.in_comptime() || tok.after_dot() || tok.after_colons() {
             return;
@@ -167,7 +170,7 @@ impl<'u> Stream<'u> {
                 // A while condition can read the accumulator, and a for pattern
                 // can bind an unrelated variable with the same spelling.
                 for reduction in &mut entry.reductions[..entry.len] {
-                    reduction.invalid |= view.is_ident(i, reduction.name);
+                    reduction.invalid |= view.str_at(reduction.name_token) == name;
                 }
                 continue;
             }
@@ -179,7 +182,7 @@ impl<'u> Stream<'u> {
                 continue;
             }
             for reduction in &mut entry.reductions[..entry.len] {
-                if reduction.invalid || tok.is_decl_name() || !view.is_ident(i, reduction.name) {
+                if reduction.invalid || tok.is_decl_name() || view.str_at(reduction.name_token) != name {
                     continue;
                 }
                 let shadowed = i > entry.open + 1 && matches!(view.ident(i - 1), Some("let" | "mut"));

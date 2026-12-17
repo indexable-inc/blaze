@@ -301,7 +301,7 @@ fn scan<'a>(
     if params.iter().any(|p| p.ambiguous) {
         // Activate bindings in scope order, so an initializer can call the
         // original function even when it contains its own nested bindings.
-        *modules = module_scopes(view)?;
+        module_scopes(view, modules)?;
         shadows.sort_unstable_by_key(|shadow| (shadow.start, core::cmp::Reverse(shadow.end)));
         let mut pending = 0;
         let mut glob = None;

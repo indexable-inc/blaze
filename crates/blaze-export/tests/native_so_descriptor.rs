@@ -10,9 +10,16 @@
 //! Without the piece: `read` returns `DescriptorError::ElfNotBuilt` and the test fails at "the
 //! Linux record's descriptor reads"; with the reader's `.data` lookup broken, at `NoData`.
 
-mod common;
+#![feature(register_tool)]
+#![register_tool(blaze)]
 
-use common::{guard, guard_bytes};
+mod common;
+#[path = "common/native.rs"]
+pub mod native;
+
+use native::{offset, u32_at, u64_at};
+
+use common::{TestResult, guard, guard_bytes};
 use blaze_export::native_so::write;
 use blaze_native::Platform;
 use blaze_native::descriptor::{self, Descriptor, DescriptorError, MAGIC};
@@ -29,7 +36,7 @@ fn alloc() -> Alloc<'static> {
 }
 
 fn put32(bytes: &mut [u8], at: u64, value: u32) {
-    let i = (at - START) as usize;
+    let i = offset(at - START);
     bytes[i..i + 4].copy_from_slice(&value.to_le_bytes());
 }
 
@@ -57,15 +64,15 @@ fn image(descriptor: &Descriptor) -> common::TestGuard<Image<'static>> {
             regions.push(Placed { region, at, len, align_log2 });
         }
         let mut bytes = cap::Vec::new();
-        bytes.resize((0x2_0058 - START) as usize, 0);
+        bytes.resize(offset(0x2_0058 - START), 0);
         put32(&mut bytes, 0x1_0000, RET);
-        let d = (DATA - START) as usize;
+        let d = offset(DATA - START);
         bytes[d..d + 48].copy_from_slice(&descriptor.to_bytes());
         put32(&mut bytes, 0x2_0030, 16);
         put32(&mut bytes, 0x2_0034, 2);
         put32(&mut bytes, 0x2_0038, 18);
         put32(&mut bytes, 0x2_003C, 3);
-        let n = (0x2_0040 - START) as usize;
+        let n = offset(0x2_0040 - START);
         bytes[n..n + 5].copy_from_slice(b"abcde");
         let mut exports = cap::Vec::new();
         exports.push((b"__blaze_native_v1".as_slice(), DATA));
@@ -97,20 +104,12 @@ fn u16_at(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
 }
 
-fn u32_at(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().expect("4 bytes"))
-}
-
-fn u64_at(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
-}
-
 /// W5's writer, then the Linux reader: the same descriptor and names as the image; the two
 /// truncation controls refused naming what was cut. Prints "native_so_descriptor: BNL2 read back
 /// from W5's .so equal to the image's (2 names [ab, cde]); .data cut to 40 bytes refused as
 /// Truncated; file cut before the section headers refused as Truncated".
 #[test]
-fn descriptor_round_trips_through_w5() {
+fn descriptor_round_trips_through_w5() -> TestResult<()> {
     let want = Descriptor {
         magic: MAGIC,
         words: 2,
@@ -123,12 +122,12 @@ fn descriptor_round_trips_through_w5() {
     };
     let img = image(&want);
     let mut so = guard_bytes(cap::Vec::new());
-    with alloc = alloc() { write(&img, SONAME, &mut so) }.expect("W5 writes the image");
+    with alloc = alloc() { write(&img, SONAME, &mut so) }.map_err(|error| format!("{error:?}"))?;
 
-    let (got, names) = descriptor::read(&so, Platform::LinuxArm64).expect("the Linux record's descriptor reads");
+    let (got, names) = descriptor::read(&so, Platform::LinuxArm64).map_err(|error| format!("{error:?}"))?;
     assert_eq!(got, want);
-    let d = (DATA - START) as usize;
-    let input: &[u8; 48] = img.bytes[d..d + 48].try_into().expect("48 bytes");
+    let d = offset(DATA - START);
+    let input: &[u8; 48] = img.bytes[d..d + 48].try_into()?;
     assert_eq!(got, Descriptor::from_bytes(input));
     assert_eq!(names.len(), img.words.len());
     for (i, &word) in img.words.iter().enumerate() {
@@ -137,12 +136,12 @@ fn descriptor_round_trips_through_w5() {
     assert_eq!(names.get(2), None);
 
     // Control 1: `.data` (the PROGBITS section at the descriptor's address) said to be 40 bytes.
-    let shoff = u64_at(&so, 40) as usize;
-    let shnum = u16_at(&so, 60) as usize;
+    let shoff = offset(u64_at(&so, 40));
+    let shnum = usize::from(u16_at(&so, 60));
     let data = (0..shnum)
         .map(|k| shoff + 64 * k)
         .find(|&s| u32_at(&so, s + 4) == 1 && u64_at(&so, s + 16) == DATA)
-        .expect("W5 writes a PROGBITS section at Data's address");
+        .ok_or("W5 writes a PROGBITS section at Data's address")?;
     with alloc = alloc() {
         let mut cut = cap::Vec::from_slice(&so);
         cut[data + 32..data + 40].copy_from_slice(&40u64.to_le_bytes());
@@ -156,12 +155,13 @@ fn descriptor_round_trips_through_w5() {
     // Control 2: the file ends where its section headers start.
     assert_eq!(
         descriptor::read(&so[..shoff], Platform::LinuxArm64).map(|(d, _)| d),
-        Err(DescriptorError::Truncated { what: "the section headers", at: shoff as u64 })
+        Err(DescriptorError::Truncated { what: "the section headers", at: u64::try_from(shoff)? })
     );
 
     std::println!(
         "native_so_descriptor: BNL2 read back from W5's .so equal to the image's (2 names [{}, {}]); .data cut to 40 bytes refused as Truncated; file cut before the section headers refused as Truncated",
-        core::str::from_utf8(names.get(0).expect("name 0")).expect("utf-8"),
-        core::str::from_utf8(names.get(1).expect("name 1")).expect("utf-8"),
+        core::str::from_utf8(names.get(0).ok_or("name 0")?)?,
+        core::str::from_utf8(names.get(1).ok_or("name 1")?)?,
     );
+    Ok(())
 }

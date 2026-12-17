@@ -44,6 +44,8 @@ impl fmt::Display for RunnerErrorKind {
     }
 }
 
+impl core::error::Error for RunnerError {}
+
 impl fmt::Display for RunnerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "task {} in scope {} {}", self.task, self.scope, self.kind)
@@ -211,57 +213,6 @@ fn inline_name_str(name: &[u8; 64], name_len: u8) -> &str {
                     Some(Err(_)) | None => "<non-utf8>",
                 }
             }
-        }
-    }
-}
-
-fn hex_u64_str(val: u64, buf: &mut [u8; 16]) -> &str {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut n = val;
-    let mut start = 15usize;
-    loop {
-        let [low, ..] = n.to_le_bytes();
-        let nibble = usize::from(low & 0xF);
-        if let (Some(dst), Some(&ch)) = (buf.get_mut(start), HEX.get(nibble)) {
-            *dst = ch;
-        }
-        n >>= 4;
-        if n == 0 || start == 0 {
-            break;
-        }
-        start -= 1;
-    }
-    let Some(slice) = buf.get(start..) else {
-        return "0";
-    };
-    match core::str::from_utf8(slice) {
-        Ok(s) => s,
-        Err(err) => {
-            let _valid = err.valid_up_to();
-            "0"
-        }
-    }
-}
-
-fn sym_hex_str(symbol: Symbol, buf: &mut [u8; 12]) -> &str {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for i in 0..6usize {
-        if let Some(&b) = symbol.0.get(i) {
-            let hi = usize::from(b >> 4);
-            let lo = usize::from(b & 0xF);
-            if let (Some(dst), Some(&ch)) = (buf.get_mut(i * 2), HEX.get(hi)) {
-                *dst = ch;
-            }
-            if let (Some(dst), Some(&ch)) = (buf.get_mut(i * 2 + 1), HEX.get(lo)) {
-                *dst = ch;
-            }
-        }
-    }
-    match core::str::from_utf8(buf) {
-        Ok(s) => s,
-        Err(err) => {
-            let _valid = err.valid_up_to();
-            "000000000000"
         }
     }
 }
@@ -462,11 +413,10 @@ impl fmt::Display for ExportError {
                 f.write_str(platform_label(platform))
             }
             ExportError::StaticPieUnresolvedImport { symbol, name, name_len } => {
-                let mut sym_buf = [b'0'; 12];
                 f.write_str("export: static-PIE ELF refuses unresolved external symbol `")?;
                 f.write_str(inline_name_str(&name, name_len))?;
                 f.write_str("` (")?;
-                f.write_str(sym_hex_str(symbol, &mut sym_buf))?;
+                fmt::Display::fmt(&symbol, f)?;
                 f.write_str("): zero PT_INTERP and zero DT_NEEDED allow no dynamic imports (")?;
                 f.write_str(HOLE)?;
                 f.write_str(")")
@@ -477,9 +427,8 @@ impl fmt::Display for ExportError {
                 f.write_str("`: zero PT_INTERP and zero DT_NEEDED allow no shared libraries")
             }
             ExportError::StaticPieUnsupportedReloc { at } => {
-                let mut hex_buf = [b'0'; 16];
                 f.write_str("export: static-PIE ELF refuses non-RELATIVE dynamic relocation at 0x")?;
-                f.write_str(hex_u64_str(at, &mut hex_buf))?;
+                write!(f, "{at:x}")?;
                 f.write_str(": only R_*_RELATIVE self-relocations are supported without ld.so")
             }
             ExportError::PeEmit(err) => {
@@ -495,6 +444,10 @@ impl fmt::Display for ExportError {
 
 impl core::error::Error for ExportError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        #[cfg(feature = "native")]
+        if let Self::Native(error) = self {
+            return Some(error);
+        }
         if let Self::Integer { cause, .. } | Self::Displacement { cause, .. }
             | Self::FunctionOffset { cause, .. } = self
         {
@@ -512,6 +465,8 @@ impl core::error::Error for ExportError {
         } else if let Self::Lsda { error, .. } = self {
             Some(error)
         } else if let Self::DebugLine(error) = self {
+            Some(error)
+        } else if let Self::Runner { error, .. } = self {
             Some(error)
         } else {
             None

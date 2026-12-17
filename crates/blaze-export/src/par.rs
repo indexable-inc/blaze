@@ -67,6 +67,24 @@ pub enum SliceOutOfBounds {
     Range,
 }
 
+impl core::fmt::Display for SliceOutOfBounds {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Offset(error) => write!(f, "image offset exceeds host address space: {error}"),
+            Self::Range => f.write_str("slice outside the image"),
+        }
+    }
+}
+
+impl core::error::Error for SliceOutOfBounds {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Offset(error) => Some(error),
+            Self::Range => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct MemSliceWriter<'a>(&'a [AtomicU8]);
 
@@ -468,17 +486,22 @@ pub(crate) fn for_each_job<R: ExportRunner, E: From<ExportError> + Send>(
     })
 }
 
+const PAR_COPY_MIN_BYTES: usize = 256 << 10;
+const STRIPE_CHUNKS: usize = 256;
+const STRIPE_BYTES: usize = STRIPE_CHUNKS * b3::CHUNK_LEN;
+const READ_BYTES: usize = 16 << 10;
+const PREFIX_BLOCK: usize = 512;
+
 fn parallel_copy_to_writer<R: ExportRunner, W: BulkSliceWriter + ?Sized>(
     writer: &W, offset: u64, src: &[u8], runner: &R,
 ) -> Result<(), EmitError<W::Error>> using alloc: Alloc<'_> {
-    const STRIPE: usize = 256 << 10;
     offset.checked_add(usize_to_u64(src.len())).ok_or_else(|| bad_image_range(offset))?;
-    if src.len() <= STRIPE {
+    if src.len() <= PAR_COPY_MIN_BYTES {
         return writer.write_slice_at(offset, src).map_err(EmitError::Storage);
     }
-    for_each_job(runner, src.len() / STRIPE + usize::from(src.len() % STRIPE != 0), |stripe| {
-        let start = stripe.checked_mul(STRIPE).ok_or_else(|| bad_image_range(offset))?;
-        let part = src.get(start..start.saturating_add(STRIPE).min(src.len()))
+    for_each_job(runner, src.len() / PAR_COPY_MIN_BYTES + usize::from(src.len() % PAR_COPY_MIN_BYTES != 0), |stripe| {
+        let start = stripe.checked_mul(PAR_COPY_MIN_BYTES).ok_or_else(|| bad_image_range(offset))?;
+        let part = src.get(start..start.saturating_add(PAR_COPY_MIN_BYTES).min(src.len()))
             .ok_or_else(|| bad_image_range(offset))?;
         writer.write_slice_at(offset + usize_to_u64(start), part)
             .map_err(EmitError::Storage)
@@ -534,7 +557,6 @@ pub(crate) fn alloc_zeroed(len: usize) -> Result<Vec<u8>, ExportError> using all
 /// Copies `src` into `dst[..src.len()]`, fanning out across `runner` in disjoint chunks when `src`
 /// is large enough to amortize synchronization.
 pub(crate) fn parallel_copy<R: ExportRunner>(runner: &R, src: &[u8], dst: &mut [u8]) -> Result<(), ExportError> {
-    const PAR_COPY_MIN_BYTES: usize = 256 << 10;
     let len = src.len();
     let target = dst.get_mut(..len).ok_or_else(|| bad_image_range(usize_to_u64(len)))?;
     if len < PAR_COPY_MIN_BYTES {
@@ -568,9 +590,6 @@ pub(crate) fn parallel_blake3_seeded<R: ExportRunner>(
     payload: &[u8],
     runner: &R,
 ) -> Result<[u8; 32], ExportError> using alloc: Alloc<'_> {
-    const STRIPE_CHUNKS: u64 = 256;
-    const STRIPE_CHUNKS_USIZE: usize = 256;
-    const STRIPE_BYTES: usize = STRIPE_CHUNKS_USIZE * b3::CHUNK_LEN;
     let total = seed.len().checked_add(payload.len()).ok_or_else(|| bad_image_range(usize_to_u64(payload.len())))?;
     if total <= STRIPE_BYTES {
         let mut hasher = Hasher::new(domain);
@@ -591,7 +610,7 @@ pub(crate) fn parallel_blake3_seeded<R: ExportRunner>(
         }
         for (k, slot) in chunk.iter_mut().enumerate() {
             let stripe = start_stripe + k;
-            let start_chunk = usize_to_u64(stripe).saturating_mul(STRIPE_CHUNKS);
+            let start_chunk = usize_to_u64(stripe).saturating_mul(usize_to_u64(STRIPE_CHUNKS));
             let mut sub = b3::SubtreeHasher::new_from_context_key(&ctx_key, start_chunk);
             if stripe == 0 {
                 sub.update(seed);
@@ -619,23 +638,20 @@ pub(crate) fn parallel_blake3_seeded<R: ExportRunner>(
     } else {
         (cvs.as_slice(), None)
     };
-    let digest = b3::finalize_subtrees_from_context_key(&ctx_key, STRIPE_CHUNKS, full_cvs, tail_cv);
+    let digest = b3::finalize_subtrees_from_context_key(&ctx_key, usize_to_u64(STRIPE_CHUNKS), full_cvs, tail_cv);
     Ok(digest)
 }
 
 fn parallel_blake3_seeded_from_reader<R: ExportRunner, W: BulkSliceWriter + ?Sized>(
     domain: &'static str, seed: &[u8; 32], len: usize, writer: &W, runner: &R,
 ) -> Result<[u8; 32], EmitError<W::Error>> using alloc: Alloc<'_> {
-    const CHUNKS: u64 = 256;
-    const STRIPE: usize = 256 * b3::CHUNK_LEN;
-    const READ: usize = 16 << 10;
     let total = len.checked_add(seed.len()).ok_or_else(|| bad_image_range(usize_to_u64(len)))?;
-    let mut buffer = [0; READ];
-    if total <= STRIPE {
+    let mut buffer = [0; READ_BYTES];
+    if total <= STRIPE_BYTES {
         let mut hash = Hasher::new(domain);
         hash.update(seed);
-        for start in (0..len).step_by(READ) {
-            let bytes = buffer.get_mut(..READ.min(len - start))
+        for start in (0..len).step_by(READ_BYTES) {
+            let bytes = buffer.get_mut(..READ_BYTES.min(len - start))
                 .ok_or_else(|| bad_image_range(usize_to_u64(start)))?;
             writer.read_slice_at(usize_to_u64(start), bytes).map_err(EmitError::Storage)?;
             hash.update(bytes);
@@ -643,7 +659,7 @@ fn parallel_blake3_seeded_from_reader<R: ExportRunner, W: BulkSliceWriter + ?Siz
         return Ok(hash.finish().0);
     }
     let key = b3::context_key(domain);
-    let count = total / STRIPE + usize::from(total % STRIPE != 0);
+    let count = total / STRIPE_BYTES + usize::from(total % STRIPE_BYTES != 0);
     let mut outcomes = LinearGuard::new(
         Vec::<Option<Result<[u32; 8], EmitError<W::Error>>>>::try_with_capacity(count)
             .map_err(|cause| ExportError::Allocation { what: "BLAKE3 read outcomes", cause })?,
@@ -653,19 +669,19 @@ fn parallel_blake3_seeded_from_reader<R: ExportRunner, W: BulkSliceWriter + ?Siz
         outcomes.push(None);
     }
     runner.try_for_each_chunk_mut(outcomes.as_mut_slice(), 1, |first, chunk| {
-        let mut scratch = [0; READ];
+        let mut scratch = [0; READ_BYTES];
         for (i, outcome) in chunk.iter_mut().enumerate() {
             *outcome = Some((|| {
                 let stripe = first.checked_add(i).filter(|&idx| idx < count)
                     .ok_or_else(|| bad_image_range(usize_to_u64(first)))?;
-                let mut hash = b3::SubtreeHasher::new_from_context_key(&key, usize_to_u64(stripe) * CHUNKS);
+                let mut hash = b3::SubtreeHasher::new_from_context_key(&key, usize_to_u64(stripe) * usize_to_u64(STRIPE_CHUNKS));
                 if stripe == 0 {
                     hash.update(seed);
                 }
-                let lo = (stripe * STRIPE).saturating_sub(seed.len());
-                let hi = (stripe * STRIPE).saturating_add(STRIPE).min(total) - seed.len();
-                for start in (lo..hi).step_by(READ) {
-                    let bytes = scratch.get_mut(..READ.min(hi - start))
+                let lo = (stripe * STRIPE_BYTES).saturating_sub(seed.len());
+                let hi = (stripe * STRIPE_BYTES).saturating_add(STRIPE_BYTES).min(total) - seed.len();
+                for start in (lo..hi).step_by(READ_BYTES) {
+                    let bytes = scratch.get_mut(..READ_BYTES.min(hi - start))
                         .ok_or_else(|| bad_image_range(usize_to_u64(start)))?;
                     writer.read_slice_at(usize_to_u64(start), bytes).map_err(EmitError::Storage)?;
                     hash.update(bytes);
@@ -684,9 +700,9 @@ fn parallel_blake3_seeded_from_reader<R: ExportRunner, W: BulkSliceWriter + ?Siz
         Ok(())
     });
     let digest = result.and_then(|()| {
-        let full = total / STRIPE;
+        let full = total / STRIPE_BYTES;
         let head = cvs.get(..full).ok_or_else(|| bad_image_range(usize_to_u64(full)))?;
-        Ok(b3::finalize_subtrees_from_context_key(&key, CHUNKS, head, cvs.get(full).copied()))
+        Ok(b3::finalize_subtrees_from_context_key(&key, usize_to_u64(STRIPE_CHUNKS), head, cvs.get(full).copied()))
     });
     cvs.free();
     digest
@@ -718,13 +734,12 @@ fn parallel_prefix_sum<T: Copy + Send + Sync, R: ExportRunner>(
     zero: T,
     add: impl Fn(T, T) -> Option<T> + Sync,
 ) -> Result<T, ExportError> using alloc: Alloc<'_> {
-    const BLOCK: usize = 512;
     let n = values.len();
     if offsets.len() < n {
         return Err(bad_image_range(usize_to_u64(n)));
     }
     let overflow = ExportError::TooLarge { what: "image prefix sum", len: u64::MAX };
-    if n <= BLOCK * 2 {
+    if n <= PREFIX_BLOCK * 2 {
         let mut acc = zero;
         for (dst, &v) in offsets.iter_mut().zip(values.iter()) {
             *dst = acc;
@@ -732,7 +747,7 @@ fn parallel_prefix_sum<T: Copy + Send + Sync, R: ExportRunner>(
         }
         return Ok(acc);
     }
-    let num_blocks = n / BLOCK + usize::from(n % BLOCK != 0);
+    let num_blocks = n / PREFIX_BLOCK + usize::from(n % PREFIX_BLOCK != 0);
     let block_totals = Vec::try_from_elem(None::<T>, num_blocks)
         .map_err(|cause| ExportError::Allocation { what: "prefix sum blocks", cause })?;
     let mut block_totals = LinearGuard::new(block_totals, move |v| v.drop_with(alloc));
@@ -742,8 +757,8 @@ fn parallel_prefix_sum<T: Copy + Send + Sync, R: ExportRunner>(
         }
         for (k, slot) in chunk.iter_mut().enumerate() {
             let b = start_b + k;
-            let lo = b * BLOCK;
-            let hi = lo.saturating_add(BLOCK).min(n);
+            let lo = b * PREFIX_BLOCK;
+            let hi = lo.saturating_add(PREFIX_BLOCK).min(n);
             *slot = values.get(lo..hi).and_then(|slice| {
                 slice.iter().try_fold(zero, |sum, &v| add(sum, v))
             });
@@ -758,16 +773,16 @@ fn parallel_prefix_sum<T: Copy + Send + Sync, R: ExportRunner>(
     let bases = block_totals.as_slice();
     let out_slice = offsets.get_mut(..n).ok_or(overflow)?;
     let invalid = AtomicBool::new(false);
-    runner.try_for_each_chunk_mut(out_slice, BLOCK, |start, chunk| {
+    runner.try_for_each_chunk_mut(out_slice, PREFIX_BLOCK, |start, chunk| {
         if chunk.is_empty() {
             return;
         }
-        let block = start / BLOCK;
+        let block = start / PREFIX_BLOCK;
         let Some(mut acc) = bases.get(block).copied().flatten() else {
             invalid.store(true, Ordering::Relaxed);
             return;
         };
-        let Some(lead) = values.get(block * BLOCK..start) else {
+        let Some(lead) = values.get(block * PREFIX_BLOCK..start) else {
             invalid.store(true, Ordering::Relaxed);
             return;
         };

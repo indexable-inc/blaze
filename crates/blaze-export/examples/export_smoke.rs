@@ -3,7 +3,7 @@
 //! fresh temporary folder, marked executable, and started as a child with a 10 s deadline. Run:
 //!
 //! ```text
-//! cargo run -p blaze-export --example export_smoke
+//! blaze run -p blaze-export --example export_smoke
 //! ```
 //!
 //! Expected line: `exported file exited with status 42`. On macOS this is the proof that the
@@ -26,9 +26,9 @@ use core::fmt::{self, Write as _};
 use std::process::ExitCode;
 
 use blaze_code::record::{Space, Symbol, Target};
-use blaze_export::{Entry, Exported, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, export_records};
+use blaze_export::{Entry, Exported, FormError, Panic, Platform, RecordFunction, RecordsProgramIn, Tier, export_records};
 use blaze_own::{Alloc, DropWith, FixedString, LinearGuard, cap::Vec};
-use blaze_tier::record::{BasicDeclares, Emitted, RecordBytes, RecordView, Reloc, RelocKind, declare, encoded, read as read_rec, seal};
+use blaze_tier::record::{BasicDeclares, Emitted, RecordBytes, Reloc, RelocKind, declare, encoded, read as read_rec, seal};
 
 struct Report<'a>(&'a Exported);
 
@@ -38,7 +38,7 @@ impl fmt::Display for Report<'_> {
     }
 }
 
-fn rec<'a>(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], alloc: Alloc<'a>) -> RecordBytes<'a> {
+fn rec<'a>(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], alloc: Alloc<'a>) -> Result<RecordBytes<'a>, FormError> {
     let mut r = Emitted::new_in(alloc);
     with alloc = alloc {
         for &inst in code {
@@ -55,13 +55,8 @@ fn rec<'a>(code: &[u32], sites: &[(u32, Target)], outside: &[(u32, &str)], alloc
             r.relocs.push(Reloc { at: at + 4, in_relro: false, kind: RelocKind::GotPageOff12, target: index, addend: 0 });
         }
     }
-    if let Err(error) = declare(&mut r, &BasicDeclares) {
-        panic!("the smoke program's record failed declare: {error}");
-    }
-    match seal(r) {
-        Ok(sealed) => encoded(&sealed, alloc),
-        Err(error) => panic!("the smoke program's record is not a record: {error}"),
-    }
+    declare(&mut r, &BasicDeclares)?;
+    Ok(encoded(&seal(r)?, alloc))
 }
 
 /// The platform this example was built for (it runs where it was built).
@@ -90,6 +85,17 @@ fn main() -> ExitCode {
         }
     };
     let alloc = Alloc::of(&frame);
+    let result = export_smoke(platform, alloc);
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("export_smoke: invalid code record: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn export_smoke(platform: Platform, alloc: Alloc<'_>) -> Result<ExitCode, FormError> {
     let func = |name: &str| Target { space: Space::Func, symbol: Symbol::of_name(name) };
     // stp x29, x30, [sp, #-16]!; mov x29, sp; call second; call exit; ldp; ret.
     let main = rec(
@@ -100,18 +106,12 @@ fn main() -> ExitCode {
         &[(8, func("second"))],
         &[(20, "exit")],
         alloc,
-    );
+    )?;
     // mov w0, #42; ret.
-    let second = rec(&[0x5280_0540, 0xD65F_03C0], &[], &[], alloc);
-    fn read(bytes: &[u8]) -> RecordView<'_> {
-        match read_rec(bytes) {
-            Ok(view) => view,
-            Err(error) => panic!("the smoke program's record does not read: {error}"),
-        }
-    }
+    let second = rec(&[0x5280_0540, 0xD65F_03C0], &[], &[], alloc)?;
     let functions = [
-        RecordFunction { symbol: Symbol::of_name("main"), record: read(main.as_slice()), tier: Tier::Fast },
-        RecordFunction { symbol: Symbol::of_name("second"), record: read(second.as_slice()), tier: Tier::Fast },
+        RecordFunction { symbol: Symbol::of_name("main"), record: read_rec(main.as_slice())?, tier: Tier::Fast },
+        RecordFunction { symbol: Symbol::of_name("second"), record: read_rec(second.as_slice())?, tier: Tier::Fast },
     ];
     let program = RecordsProgramIn {
         name: "export-smoke",
@@ -134,36 +134,39 @@ fn main() -> ExitCode {
         Ok(exported) => exported,
         Err(error) => {
             eprintln!("export_smoke: {error}");
-            return ExitCode::FAILURE;
+            return Ok(ExitCode::FAILURE);
         }
     };
     print!("{}", Report(&exported));
     let mut folder = FixedString::<64>::new();
     if write!(&mut folder, "blaze-export-smoke-{}", std::process::id()).is_err() {
         eprintln!("export_smoke: temporary folder name too long");
-        return ExitCode::FAILURE;
+        return Ok(ExitCode::FAILURE);
     }
     let dir = std::env::temp_dir().join(folder.as_str());
     #[cfg(not(unix))]
     {
         eprintln!("export_smoke: cannot launch {} on this platform", dir.display());
-        ExitCode::FAILURE
+        Ok(ExitCode::FAILURE)
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
         if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             eprintln!("export_smoke: creating {}: {error}", dir.display());
-            return ExitCode::FAILURE;
+            return Ok(ExitCode::FAILURE);
         }
         let result = launch(&dir.join("export-smoke"), &file);
         if let Err(error) = std::fs::remove_dir_all(&dir) {
             eprintln!("export_smoke: removing {}: {error}", dir.display());
-            return ExitCode::FAILURE;
+            return Ok(ExitCode::FAILURE);
         }
-        result
+        Ok(result)
     }
 }
+
+#[cfg(unix)]
+const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[cfg(unix)]
 fn launch(path: &std::path::Path, file: &[u8]) -> ExitCode {
@@ -172,7 +175,6 @@ fn launch(path: &std::path::Path, file: &[u8]) -> ExitCode {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    const DEADLINE: Duration = Duration::from_secs(10);
     let written = std::fs::File::create_new(path)
         .and_then(|mut f| f.write_all(file).map(|()| f))
         .and_then(|f| f.set_permissions(std::fs::Permissions::from_mode(0o755)));

@@ -329,15 +329,14 @@ pub enum ScopeError<N, P> {
     Refused { call: ItemKey, name: N, why: RefusedWhy },
 }
 
-impl<N, P> ScopeError<N, P> {
-    /// The same error with each path through `f`.
-    pub fn map_path<Q>(self, f: impl FnOnce(P) -> Q) -> ScopeError<N, Q> {
+impl<'a> ScopeError<&'a str, PathView<'a>> {
+    fn into_owned_path<'alloc>(self) -> ScopeError<&'a str, Path<'alloc, &'a str>> using alloc: Alloc<'alloc> {
         use ScopeError as E;
         match self {
-            E::Import { site, path, segment, why } => E::Import { site, path: f(path), segment, why },
-            E::Macro { call, path, segment, why } => E::Macro { call, path: f(path), segment, why },
+            E::Import { site, path, segment, why } => E::Import { site, path: path.to_path(), segment, why },
+            E::Macro { call, path, segment, why } => E::Macro { call, path: path.to_path(), segment, why },
             E::ExternCrate { name } => E::ExternCrate { name },
-            E::RestrictedNotAncestor { path } => E::RestrictedNotAncestor { path: f(path) },
+            E::RestrictedNotAncestor { path } => E::RestrictedNotAncestor { path: path.to_path() },
             E::Duplicate { ns, name, first, second } => E::Duplicate { ns, name, first, second },
             E::WiderReexport { site, ns, name, def } => E::WiderReexport { site, ns, name, def },
             E::Ambiguous { site, ns, name, kind, first, second } => E::Ambiguous { site, ns, name, kind, first, second },
@@ -382,13 +381,14 @@ pub struct ScopeBuilder<'alloc, N> {
 
 impl<N> DropWith<Alloc<'_>> for ScopeBuilder<'_, N> {
     fn drop_with(self, alloc: Alloc<'_>) {
-        self.bindings.drop_with(alloc);
-        self.globs.drop_with(alloc);
-        self.errors.drop_with(alloc);
-        self.textual.drop_with(alloc);
-        self.marks.drop_with(alloc);
-        self.traits.drop_with(alloc);
-        self.macro_exports.drop_with(alloc);
+        let Self { module: _module, bindings, globs, errors, textual, marks, traits, macro_exports } = self;
+        bindings.drop_with(alloc);
+        globs.drop_with(alloc);
+        errors.drop_with(alloc);
+        textual.drop_with(alloc);
+        marks.drop_with(alloc);
+        traits.drop_with(alloc);
+        macro_exports.drop_with(alloc);
     }
 }
 
@@ -1217,7 +1217,11 @@ impl<'alloc, 'a> ScopeBuilder<'alloc, &'a str> {
         let mut out = LinearGuard::new(ScopeBuilder::new(view.module()), |builder| builder.drop_with(alloc));
         out.bindings.extend_from_iter(view.bindings());
         out.globs.extend_from_iter(view.globs());
-        out.errors.extend_from_iter(view.errors().map(|e| e.map_path(|p| with alloc = alloc { p.to_path() })));
+        let errors = view.errors();
+        out.errors.reserve(errors.len());
+        for error in errors {
+            out.errors.push(error.into_owned_path());
+        }
         out.textual.extend_from_iter(view.textual());
         out.marks.extend_from_iter(view.marks());
         out.traits.extend_from_iter(view.traits());
