@@ -212,13 +212,34 @@
         "crates/blaze-lint/src/wave2_expr.rs",
         "crates/blaze-lint/tests/prevention.rs"
       ]
+    },
+    {
+      "lane": "H421",
+      "severity": "P1",
+      "summary": "Audit Rule 138 usage, eliminate the last production allow attribute, and harden Blaze 2026.11 syntax handling.",
+      "mechanism": "Replaced the last production #![allow(internal_features, ...)] with #![expect(internal_features, ...)] while retaining the safe discriminant intrinsic (avoiding six new Rule::Casts findings). Both waves share one generator and typed masks. Boolean cast and rename checks distinguish pipes from comparisons and closure bars. Function scans recognize comptime qualifiers and scope suppressions to the item. Digest, state machine and string dispatch rules recognize postfix and piped matches. Updated individual rule versions and their test assertions and added integration regressions.",
+      "files": [
+        "crates/blaze-lint/src/complexity_lint.rs",
+        "crates/blaze-lint/src/engine.rs",
+        "crates/blaze-lint/src/lib.rs",
+        "crates/blaze-lint/src/rules.rs",
+        "crates/blaze-lint/src/rules/lossy_io_in_digest.rs",
+        "crates/blaze-lint/src/rules/manual_state_machine.rs",
+        "crates/blaze-lint/src/rules/scope_track.rs",
+        "crates/blaze-lint/src/rules/string_dispatch.rs",
+        "crates/blaze-lint/src/tests.rs",
+        "crates/blaze-lint/src/wave1.rs",
+        "crates/blaze-lint/src/wave2.rs",
+        "crates/blaze-lint/src/wave2_rustc.rs",
+        "crates/blaze-lint/tests/prevention.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "H328 keeps safety checks in the shared token stream and existing typed enum pass. Verification was static only."
+    "notes": "H421 keeps syntax handling in the token scans and leaves wildcard diagnostics in the existing typed enum pass. Public APIs are unchanged. RuleSet cache v12 invalidates partial rule sets affected by shared qualifier and suppression handling. Rust verification was static only."
   },
   "conclusions": [
     "Wave-2 H22 audit cleared all P0/P1 panic guards, anti-bypass mark verification, rule soundness, finite-enum wildcards, and Theta(N^2) complexity cliffs (#3885).",
@@ -228,6 +249,7 @@
     "H280 completed rules 128 blaze::unbounded_with_capacity, 129 blaze::stage0_unsupported_std, 130 blaze::unordered_map_iter_in_codegen. The [u64; 4] mask has 256 positions with bit zero reserved. RuleSet cache v8 covers 130 item rules, 67 module rules, 170 templates, 36 streaming templates and 60 Step::EDITION rules. The registry has 353 Blaze definitions, 129 blaze::general members and 1,466 total lints in 23 words (1,472 bits).",
     "H328 Pack 2 raises the RuleSet cache version to v9 with 133 dense rule IDs, 70 module rules, 173 templates, 39 streaming templates and 63 Step::EDITION rules. The 256-bit RuleMask retains bit zero as reserved.",
     "H362 Pack 3 adds suppression, edition, production and partition fixtures. Verification was static only. Rule 137 limits calls to known standard-library paths because the token pass cannot infer arbitrary return types.",
-    "H400 Pack 4 adds edition, exemption and suppression fixtures and removes production casts where conversions preserve semantics. Rust verification was static only."
+    "H400 Pack 4 adds edition, exemption and suppression fixtures and removes production casts where conversions preserve semantics. Rust verification was static only.",
+    "H421 found zero runtime legacy containers (FrameSortedMap and FrameVecIdx occur only in rule tables and test fixtures) and eliminated the last production allow attribute via #![expect(internal_features, ...)]."
   ]
 }

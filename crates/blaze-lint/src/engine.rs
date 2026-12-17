@@ -40,6 +40,15 @@ use crate::{
     Template, TestBits, Unit, Walk, count, low_u32,
 };
 
+/// Single-word function modifiers. Callers handle visibility and `extern "ABI"` groups.
+pub(crate) fn is_fn_modifier(word: &str) -> bool {
+    matches!(
+        word,
+        "default" | "const" | "async" | "unsafe" | "safe" | "gen" | "final"
+            | "pure" | "comptime" | "spec" | "proof"
+    )
+}
+
 /// The capability vector supports only the shift and swap entries in the vector rename table.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RenameReceiver {
@@ -2012,9 +2021,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
                 in_is_empty = self.tok(sig.fn_at + 1)
                     .is_some_and(|t| matches!(self.str_of(t), "is_empty" | "r#is_empty" | "k#is_empty"));
-                // Qualifiers between `const` and `fn`: unsafe, extern and its ABI.
+                // A contextual modifier may follow `const`, e.g. `const pure comptime fn`.
                 let mut at = sig.fn_at;
-                while self.back(at, 1).is_some_and(|t| t.k == K::Lit || matches!(t.word(), W_UNSAFE | W_EXTERN)) {
+                while self.back(at, 1).is_some_and(|t| {
+                    t.k == K::Lit || t.word() == W_EXTERN
+                        || (t.k == K::Ident && t.word() != W_CONST && is_fn_modifier(self.str_of(t)))
+                }) {
                     at -= 1;
                 }
                 in_const = self.is_word(self.back(at, 1), "const");
@@ -3336,7 +3348,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             match t.k {
                 K::Ident => match self.str_of(t) {
                     "pub" => return true,
-                    "const" | "async" | "unsafe" | "extern" => continue,
+                    word if word == "extern" || is_fn_modifier(word) => continue,
                     _ => return false,
                 },
                 K::Lit => continue,
@@ -5012,8 +5024,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         None
     }
 
-    /// If token `from` starts a `fn` item (possibly preceded by `pub`, `pub(...)`, `default`,
-    /// `const`, `async`, `unsafe`, `extern "..."`), returns the token index of `fn`.
+    /// If `from` starts a function item, skip visibility, modifiers and ABI to find `fn`.
     fn fn_after_qualifiers(&self, from: usize) -> Option<usize> {
         let mut j = from;
         let mut steps = 0usize;
@@ -5032,7 +5043,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         j = self.closing(j)? + 1;
                     }
                 }
-                "default" | "const" | "async" | "unsafe" => j += 1,
+                word if is_fn_modifier(word) => j += 1,
                 "extern" => {
                     j += 1;
                     if matches!(self.tok(j), Some(lit) if lit.k == K::Lit) {
@@ -5683,7 +5694,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let after_let = self.is_word(prev, "let") || (self.is_word(prev, "mut") && self.is_word(prev2, "let"));
         let param_open = |t: Option<Tok>| matches!(t, Some(p) if matches!(p.k, K::P(b'(' | b',')));
         let param = typed && (param_open(prev) || (self.is_word(prev, "mut") && param_open(prev2)));
-        let closure = matches!(prev, Some(p) if p.k == K::P(b'|')) || matches!(next, Some(c) if c.k == K::P(b'|'));
+        let closure = matches!(prev, Some(p) if p.k == K::P(b'|'))
+            || matches!(next, Some(c) if c.k == K::P(b'|')
+                && !self.tok(k + 2).is_some_and(|gt| gt.k == K::P(b'>') && c.end == gt.start));
         let bound = self.is_word(prev, "for")
             || matches!(next, Some(c) if c.k == K::P(b'@'))
             || (matches!(prev, Some(p) if p.k == K::P(b'('))
@@ -6339,6 +6352,9 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if from >= to {
             return false;
         }
+        // A lower-precedence pipe can pass a comparison to a non-boolean function.
+        // Wait for the whole expression before suggesting a conversion.
+        let mut boolean = false;
         let mut turbo_depth = 0u32;
         let mut j = from;
         while j < to {
@@ -6360,7 +6376,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     } else if is_shl {
                         j += 1;
                     } else {
-                        return true;
+                        boolean = true;
                     }
                 }
                 K::P(b'>') => {
@@ -6370,7 +6386,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         let is_shr = self.tok(j + 1).is_some_and(|t| t.k == K::P(b'>') && tok.end == t.start);
                         let is_arrow = j > from && self.tok(j - 1).is_some_and(|t| (t.k == K::P(b'-') || t.k == K::P(b'=')) && t.end == tok.start);
                         if !is_shr && !is_arrow {
-                            return true;
+                            boolean = true;
                         }
                         if is_shr {
                             j += 1;
@@ -6379,24 +6395,27 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 }
                 K::P(b'=' | b'!') => {
                     if self.tok(j + 1).is_some_and(|t| t.k == K::P(b'=') && tok.end == t.start) {
-                        return true;
+                        boolean = true;
                     }
                 }
                 K::P(b'&') => {
                     if self.tok(j + 1).is_some_and(|t| t.k == K::P(b'&') && tok.end == t.start) {
-                        return true;
+                        boolean = true;
                     }
                 }
                 K::P(b'|') => {
-                    if self.tok(j + 1).is_some_and(|t| t.k == K::P(b'|') && tok.end == t.start) {
-                        return true;
+                    if let Some(next) = self.tok(j + 1).filter(|t| tok.end == t.start) {
+                        if next.k == K::P(b'>') {
+                            return false;
+                        }
+                        boolean |= next.k == K::P(b'|');
                     }
                 }
                 K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::P(_) | K::Hole | K::Other => {}
             }
             j += 1;
         }
-        false
+        boolean
     }
 
     /// Flags provably boolean expressions cast via `as <int>` (`(a == b) as u32`, `(!flag) as u8`,

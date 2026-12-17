@@ -494,6 +494,65 @@ impl<'u, 't> View<'u, 't> {
         if m != crate::engine::NO_MATCH_POS { Some(crate::index(m)) } else { None }
     }
 
+    /// Inclusive last receiver token for `.match` and `|> match`. In the
+    /// latter case a nonempty arrowless block is a prefix scrutinee.
+    fn match_receiver_end(&self, at: usize) -> Option<usize> {
+        if !self.is_ident(at, "match") || !self.punct(at + 1, b'{') {
+            return None;
+        }
+        let close = self.closing(at + 1)?;
+        if scope_track::is_method_at(self, at) {
+            return at.checked_sub(2);
+        }
+        let last = at.checked_sub(3)?;
+        if !self.pair(last + 1, b'|', b'>') {
+            return None;
+        }
+        (if at + 2 == close {
+            !self.punct(close + 1, b'{')
+        } else {
+            string_dispatch::find_top_level_arrow(self, at + 2, close).is_some()
+        }).then_some(last)
+    }
+
+    /// A pipe consumes the whole left operand. A trailing field, call or
+    /// binding in a comparison does not determine that operand's type.
+    fn direct_pipe_input(&self, mut last: usize) -> bool {
+        // Each step removes a suffix or moves to the previous path segment.
+        loop {
+            if self.punct(last, b'?') && last > 0 {
+                last -= 1;
+                continue;
+            }
+            if let Some(open) = self.opening(last) {
+                last = open;
+                if last > 0 && !self.grouping_paren(last) && self.punct(last, b'(') {
+                    last -= 1;
+                    continue;
+                }
+            }
+            if last >= 2 && self.punct(last - 1, b'.') {
+                last -= 2;
+            } else if last >= 3 && self.colons(last - 2) {
+                last -= 3;
+            } else {
+                break;
+            }
+        }
+        self.grouping_paren(last)
+            && !(last >= 2 && self.touching(last - 2) && self.punct(last - 1, b'=')
+                && matches!(self.str_at(last - 2), "=" | "!" | "<" | ">"))
+    }
+
+    /// Whether the context before `(` starts a grouped expression or tuple.
+    /// Only `=>` qualifies among trailing `>` tokens: a turbofish can introduce a call.
+    fn grouping_paren(&self, open: usize) -> bool {
+        open == 0
+            || matches!(self.str_at(open - 1), "(" | "[" | "{" | "," | ";" | "=" | "|")
+            || (open >= 2 && self.pair(open - 2, b'=', b'>'))
+            || matches!(self.ident(open - 1), Some("in" | "return" | "match" | "if" | "while"))
+    }
+
     /// The contents of the plain string literal at `i` (`"text"`), when it holds no escape;
     /// none for any other token (a raw, byte or C string, a character, a suffixed literal).
     pub(crate) fn plain_string(&self, i: usize) -> Option<&'u str> {
@@ -1056,13 +1115,13 @@ impl<'u> Stream<'u> {
 /// (or `#[blaze::gpu::<name>]`, with optional `(...)` arguments) for any `name` in `attr_names`.
 pub(crate) fn fn_has_gpu_attr(view: &View<'_, '_>, fn_idx: usize, attr_names: &[&str]) -> bool {
     let mut p = fn_idx;
-    // 1. Walk backward past function qualifiers (`pub`, `pub(...)`, `const`, `async`, `unsafe`,
+    // 1. Walk backward past function qualifiers (`pub`, `pub(...)`, `const`, `comptime`, `async`, `unsafe`,
     //    `default`, `extern`, `extern "ABI"`).
     // Bounded: `p` strictly decreases each turn down to 0.
     while p > 0 {
         let prev = p - 1;
         if let Some(word) = view.ident(prev) {
-            if matches!(word, "pub" | "default" | "const" | "async" | "unsafe" | "extern") {
+            if matches!(word, "pub" | "extern") || crate::engine::is_fn_modifier(word) {
                 p = prev;
                 continue;
             }

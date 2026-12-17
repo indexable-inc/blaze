@@ -990,7 +990,8 @@ fn edition_module_rules_follow_step_and_file_levels() {
             | Rule::UnboundedWithCapacity | Rule::Stage0UnsupportedStd);
         let version_one = matches!(rule, Rule::UncheckedNanPartialCmpSort | Rule::UnboundedWithCapacity
             | Rule::Stage0UnsupportedStd | Rule::UnorderedMapIterInCodegen);
-        assert_eq!(rule.version(), if version_one { 1 } else { 2 });
+        let version = if version_one { 1 } else if rule == Rule::LossyIoInDigest { 3 } else { 2 };
+        assert_eq!(rule.version(), version);
         assert_eq!(rule.exempt(), if safety { TestBits::NONE } else { TestBits::ANY });
         assert!(!rule.typed());
         for (step, level) in [

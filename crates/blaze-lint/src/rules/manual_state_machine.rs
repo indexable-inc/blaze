@@ -14,7 +14,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::ManualStateMachine,
     name: "manual-state-machine",
     lint: "manual_state_machine",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -38,22 +38,50 @@ const MANUAL_STATE_MATCH: u8 = 1;
 
 pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize, skip_until: &mut usize) {
     let Some(tok) = view.tok(i) else { return };
-    if i < *skip_until || !view.scope.sans_io || tok.in_attr() || tok.after_dot() || tok.after_colons() {
+    if i < *skip_until || !view.scope.sans_io || tok.in_attr() || tok.after_colons() {
         return;
     }
-    if view.is_ident(i, "enum")
+    if !tok.after_dot() && view.is_ident(i, "enum")
         && view.ident(i + 1).is_some_and(is_state_enum_name)
         && !is_locally_allowed(view, i, "manual_state_machine")
     {
         sink.report(view.span(i, i + 1), MANUAL_STATE_ENUM);
     } else if view.is_ident(i, "match") {
-        let Some(end) = match_self_state_scrutinee(view, i) else { return };
+        let (start, end) = if let Some(last) = view.match_receiver_end(i) {
+            let Some(start) = postfix_state_start(view, last) else { return };
+            if !tok.after_dot() && !view.direct_pipe_input(last) { return; }
+            (start, i)
+        } else if tok.after_dot() {
+            return;
+        } else {
+            let Some(end) = match_self_state_scrutinee(view, i) else { return };
+            (i, end)
+        };
         if is_locally_allowed(view, i, "manual_state_machine") {
             return;
         }
-        sink.report(view.span(i, end), MANUAL_STATE_MATCH);
+        sink.report(view.span(start, end), MANUAL_STATE_MATCH);
         *skip_until = end + 1;
     }
+}
+
+/// `self.state.match` or `(self.state, event).match`. Call arguments are not a tuple receiver.
+fn postfix_state_start(view: &View<'_, '_>, last: usize) -> Option<usize> {
+    if !view.punct(last, b')') {
+        let start = last.checked_sub(2)?;
+        return is_self_dot_state(view, start, last + 1).then_some(start);
+    }
+    let open = view.opening(last)?;
+    if !view.grouping_paren(open) {
+        return None;
+    }
+    is_state_tuple(view, open, last).then_some(open)
+}
+
+fn is_state_tuple(view: &View<'_, '_>, open: usize, close: usize) -> bool {
+    let inner = skip_ref_prefix(view, open + 1, close);
+    is_self_dot_state(view, inner, close)
+        && (inner + 3 == close || view.punct(inner + 3, b','))
 }
 
 #[inline]
@@ -64,21 +92,13 @@ fn is_state_enum_name(name: &str) -> bool {
 /// Matches `match self.state {` or `match (self.state, ...) {` (with optional `&` / `&mut` /
 /// `&uniq` prefix before `self.state`). Returns the end token index of the scrutinee.
 fn match_self_state_scrutinee(view: &View<'_, '_>, match_idx: usize) -> Option<usize> {
-    let mut cur = match_idx + 1;
+    let cur = match_idx + 1;
     if view.punct(cur, b'(') {
         let close = view.closing(cur)?;
-        let inner = skip_ref_prefix(view, cur + 1, close);
-        if is_self_dot_state(view, inner, close) {
-            return Some(close);
-        }
-        return None;
+        return (view.punct(close + 1, b'{') && is_state_tuple(view, cur, close)).then_some(close);
     }
     let inner = skip_ref_prefix(view, cur, view.len());
-    if is_self_dot_state(view, inner, view.len()) {
-        cur = inner + 2;
-        return Some(cur);
-    }
-    None
+    (is_self_dot_state(view, inner, view.len()) && view.punct(inner + 3, b'{')).then_some(inner + 2)
 }
 
 fn skip_ref_prefix(view: &View<'_, '_>, mut idx: usize, limit: usize) -> usize {
@@ -108,6 +128,30 @@ mod tests {
 
     fn sans_io_scope() -> Scope {
         RootMarks::read("#![blaze::sans_io]\n").scope(Scope::file(TestBits::NONE, false, false))
+    }
+
+    #[test]
+    fn postfix_matches_require_the_state_receiver() {
+        let scope = sans_io_scope().in_blaze_edition();
+        for (src, span) in [
+            ("fn step(self) { self.state.match { _ => {} } }", "self.state.match"),
+            ("fn step(self) { self.state |> match { _ => {} } }", "self.state |> match"),
+            ("fn step(self) { match self.state.match { _ => 1 } { _ => {} } }", "self.state.match"),
+            ("fn step(self) { (self.state, ev).match { _ => {} } }", "(self.state, ev).match"),
+        ] {
+            assert_eq!(found(R, src, scope), [("manual-state-match", span)]);
+        }
+        for src in [
+            "fn step(self) { other.state.match { _ => {} } }",
+            "fn step(self) { old == self.state |> match { _ => {} } }",
+            "fn step(self) { match self.state.tag() { _ => {} } }",
+            "fn step(self) { next(self.state, ev).match { _ => {} } }",
+            "fn step(self) { (self.state.tag(), ev).match { _ => {} } }",
+            "fn step(self) { self.state.r#match() }",
+            "fn step(self) { self.state.match() }",
+        ] {
+            assert!(found(R, src, scope).is_empty());
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::LossyIoInDigest,
     name: "lossy-io-in-digest",
     lint: "lossy_io_in_digest",
-    version: 2,
+    version: 3,
     exempt: TestBits::ANY,
     kinds: &[
         Kind {
@@ -176,12 +176,21 @@ fn scan<'u>(v: &View<'u, '_>, sink: &mut Sink<'_, '_>, body: usize, end: usize) 
             } else if lossy_adapter(v, at) && receiver(v, &locals, body + 1, at, false) == Source::Directory {
                 report(v, sink, at + 1, at + 1, 0);
             } else if v.is_ident(at, "match") {
-                if let Some(open) = find_loop_body_open(v, at + 1) {
-                    if open < end && matches_file_type(v, &locals, at + 1, open) {
-                        if let Some(wildcard) = wildcard_arm(v, open) {
-                            report(v, sink, wildcard, wildcard, 2);
-                        }
-                    }
+                // Postfix arms start immediately. A prefix scan would skip
+                // their braces as a block-valued scrutinee.
+                let arms = if let Some(last) = v.match_receiver_end(at) {
+                    let group = v.opening(last).filter(|&open| v.punct(open, b'(') && v.grouping_paren(open));
+                    let file_type = match group {
+                        Some(open) => matches_file_type(v, &locals, open, last + 1),
+                        None => receiver(v, &locals, body + 1, last + 1, false) == Source::FileType,
+                    };
+                    (file_type && (v.punct(at - 1, b'.') || v.direct_pipe_input(last))).then_some(at + 1)
+                } else {
+                    find_loop_body_open(v, at + 1)
+                        .filter(|&open| open < end && matches_file_type(v, &locals, at + 1, open))
+                };
+                if let Some(wildcard) = arms.and_then(|open| wildcard_arm(v, open)) {
+                    report(v, sink, wildcard, wildcard, 2);
                 }
             }
         }
@@ -218,13 +227,29 @@ fn surfaces_failure(v: &View<'_, '_>, next: usize) -> bool {
 }
 
 fn check_read(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize, close: usize) {
-    let next = close + 1;
+    let mut next = close + 1;
     if empty_method(v, next, "ok") && !surfaces_failure(v, next + 4) {
         report(v, sink, next + 1, next + 1, 1);
     }
-    let rhs = read_start(v, at);
-    if rhs > 0 && v.is_ident(rhs - 1, "match") && v.punct(next, b'{') {
-        if let Some(arm) = discarded_arm(v, next) {
+    let mut rhs = read_start(v, at);
+    // Only peel parentheses enclosing the entire call. A wrapper can
+    // change its result and handle the directory error itself.
+    while rhs > 0 && v.punct(rhs - 1, b'(') && v.closing(rhs - 1) == Some(next)
+        && v.grouping_paren(rhs - 1)
+    {
+        rhs -= 1;
+        next += 1;
+    }
+    let keyword = next + 1 + usize::from(v.pair(next, b'|', b'>'));
+    let arms = if v.match_receiver_end(keyword) == Some(next - 1)
+        && (v.punct(next, b'.') || v.direct_pipe_input(next - 1))
+    {
+        Some(keyword + 1)
+    } else {
+        (rhs > 0 && v.is_ident(rhs - 1, "match")).then_some(next)
+    };
+    if let Some(open) = arms.filter(|&open| v.punct(open, b'{')) {
+        if let Some(arm) = discarded_arm(v, open) {
             report(v, sink, arm, arm, 1);
         }
         return;
@@ -337,11 +362,7 @@ fn receiver(v: &View<'_, '_>, locals: &Locals<'_>, mut start: usize, mut end: us
         if open < start {
             break;
         }
-        // A turbofish ends in `>` too, but its call can change the item type.
-        if open == start || matches!(v.str_at(open - 1), "(" | "[" | "{" | "," | ";" | "=" | "|")
-            || (open >= 2 && v.pair(open - 2, b'=', b'>'))
-            || matches!(v.ident(open - 1), Some("in" | "return" | "match" | "if" | "while"))
-        {
+        if open == start || v.grouping_paren(open) {
             start = open + 1;
             end = last;
             whole = true;
@@ -525,6 +546,34 @@ mod tests {
         ] {
             assert_eq!(found(R, text, FILE), [("file-type-wildcard", "_")]);
         }
+    }
+
+    #[test]
+    fn postfix_matches_inspect_the_receiver_and_only_its_arms() {
+        for text in [
+            "fn digest() { e.file_type()?.match { File => {}, _ => {} } }",
+            "fn digest() { let ft = e.file_type()?; ft.match { _ => {} } }",
+            "fn digest() { let ft = e.file_type()?; (ft, x).match { _ => {} } }",
+            "fn digest() { e.file_type()? |> match { _ => {} } }",
+            "fn digest() { let ft = e.file_type()?; 0..match ft { _ => 1 } }",
+        ] {
+            assert_eq!(found(R, text, FILE), [("file-type-wildcard", "_")]);
+        }
+        let read = "fn digest() { fs::read_dir(p).match { Ok(d) => visit(d), Err(_) => {} } }";
+        assert_eq!(found(R, read, FILE), [("read-dir-discard", "Err")]);
+        let grouped = "fn digest() { (read_dir(p)).match { Ok(d) => visit(d), Err(_) => {} } }";
+        assert_eq!(found(R, grouped, FILE), [("read-dir-discard", "Err")]);
+        let piped = "fn digest() { read_dir(p) |> match { Ok(d) => visit(d), Err(_) => {} } }";
+        assert_eq!(found(R, piped, FILE), [("read-dir-discard", "Err")]);
+        none(R, &[
+            "fn digest() { let ft = e.file_type()?; other == ft |> match { _ => {} } }",
+            "fn digest() { wrap(read_dir(p)).match { Err(_) => {}, Ok(d) => visit(d) } }",
+            "fn digest() { let ft = e.file_type()?; wrap(ft, x).match { _ => {} } }",
+            "fn digest() { e.file_type()?.match { File => {}, Directory => {} } }",
+            "fn digest() { let ft = e.file_type()?; obj.ft.match { _ => {} } }",
+            "fn digest() { e.file_type()?.is_dir().match { _ => {} } }",
+            "fn digest() { read_dir(p).match { Ok(d) => visit(d), Err(e) => return Err(e) } }",
+        ]);
     }
 
     #[test]

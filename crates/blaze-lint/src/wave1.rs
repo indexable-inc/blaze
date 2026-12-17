@@ -8,28 +8,19 @@ use crate::sequences::{byte_index, word_index};
 use crate::engine::{K, NO_MATCH_POS, Tok};
 use crate::{Findings, LintError, Linted, Rule, RuleSet, Scratch, Span, Unit, Variants};
 
-enum Anchor {
-    Word(&'static str),
+pub(crate) enum Anchor {
     Punct(u8),
+    Word(&'static str),
+    Int,
     Float,
+    Lit,
+    Life,
     AnyWord,
 }
 
 use Anchor::{AnyWord, Float, Punct, Word};
 
-macro_rules! checks {
-    ($($check:ident => $name:literal @ $anchor:expr),+ $(,)?) => {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        #[repr(u8)]
-        enum Check { $($check),+ }
-
-        const CHECKS: &[Check] = &[$(Check::$check),+];
-        pub(super) const IDS: &[LintId] = &[$(LintId::named($name)),+];
-        const ANCHORS: &[Anchor] = &[$($anchor),+];
-    };
-}
-
-checks! {
+syntax_checks! {
     WhileTrue => "while_true" @ Word("while"),
     DoubleNegations => "double_negations" @ Punct(b'-'),
     RedundantSemicolons => "redundant_semicolons" @ Punct(b';'),
@@ -178,16 +169,19 @@ pub(crate) const WORD_BASE: usize = LIFE_CLASS + 1;
 pub(crate) const OTHER_WORD: usize = WORD_BASE + crate::sequences::WORDS.len();
 pub(crate) const OTHER_CLASS: usize = OTHER_WORD + 1;
 
-pub(crate) const CLASS_LINT_MASK: [u128; OTHER_CLASS + 1] = {
+pub(crate) const fn class_masks(anchors: &[Anchor]) -> [u128; OTHER_CLASS + 1] {
     let mut masks = [0; OTHER_CLASS + 1];
     let mut i = 0;
-    while i < ANCHORS.len() {
-        let bits = 1 << i;
-        match ANCHORS[i] {
-            Punct(p) => masks[byte_index(p)] |= bits,
-            Float => masks[FLOAT_CLASS] |= bits,
-            Word(w) => masks[WORD_BASE + word_index(w)] |= bits,
-            AnyWord => {
+    while i < anchors.len() {
+        let bits = 1u128 << i;
+        match anchors[i] {
+            Anchor::Punct(p) => masks[byte_index(p)] |= bits,
+            Anchor::Word(w) => masks[WORD_BASE + word_index(w)] |= bits,
+            Anchor::Int => masks[INT_CLASS] |= bits,
+            Anchor::Float => masks[FLOAT_CLASS] |= bits,
+            Anchor::Lit => masks[LIT_CLASS] |= bits,
+            Anchor::Life => masks[LIFE_CLASS] |= bits,
+            Anchor::AnyWord => {
                 let mut word = WORD_BASE;
                 while word <= OTHER_WORD {
                     masks[word] |= bits;
@@ -197,6 +191,11 @@ pub(crate) const CLASS_LINT_MASK: [u128; OTHER_CLASS + 1] = {
         }
         i += 1;
     }
+    masks
+}
+
+pub(crate) const CLASS_LINT_MASK: [u128; OTHER_CLASS + 1] = {
+    let mut masks = MASKS;
     masks[byte_index(b'-')] |= bit(Check::IdentityOp);
     masks[byte_index(b'*')] |= bit(Check::IdentityOp);
     masks[byte_index(b'/')] |= bit(Check::IdentityOp);
