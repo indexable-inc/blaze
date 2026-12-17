@@ -1361,7 +1361,11 @@ fn virtual_dir_meta(dir: &str) -> Meta {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ActiveSourceTreeGuard, Arc, BTreeMap, BTreeSet, BaseTree, Bytes, CheckoutBinding,
+        ContentId, Edition, ItemDelta, Lookup, LtHash, Oid, RustFile, SourceTree, VERIFIED_HEADER,
+        VERIFIED_TREE, active_source_tree, expand_pack_links, file_contribution, sweep,
+    };
     use blaze_own::testing::heap as test_heap;
     use bstd::io::{Io, Limits, SimWorld};
     use bstd::path::Path;

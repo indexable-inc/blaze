@@ -233,7 +233,7 @@ pub(super) fn make<'n, G, T: Typing<RecordsProgram<'n>>>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Batch, CLUSTER_MAX, ItemKey, cluster, location};
 
     use blaze_build::compiled_world::{CompiledWorldBuilder, NameRow, OutlineRow};
 

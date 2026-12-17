@@ -1639,9 +1639,9 @@ fn external_gitdir_changed(cx: &Cx, fs: &Fs, gitdir: &str, stored_taken_ns: Opti
     let Some((gitdir_parent, gitdir_leaf)) = open_parent_of_abs(cx, fs, gitdir_str, errors) else {
         return true;
     };
-    let head_rel = bstd::mem::format_in!(frame, "{gitdir_leaf}/HEAD");
-    let index_rel = bstd::mem::format_in!(frame, "{gitdir_leaf}/index");
-    let commondir_rel = bstd::mem::format_in!(frame, "{gitdir_leaf}/commondir");
+    let head_rel = blaze_own::text::format(frame, core::format_args!("{gitdir_leaf}/HEAD"));
+    let index_rel = blaze_own::text::format(frame, core::format_args!("{gitdir_leaf}/index"));
+    let commondir_rel = blaze_own::text::format(frame, core::format_args!("{gitdir_leaf}/commondir"));
     if dir_path_changed_since(cx, &gitdir_parent, gitdir_leaf, cutoff_ns, true, errors)
         || dir_path_changed_since(cx, &gitdir_parent, head_rel.as_str(), cutoff_ns, true, errors)
         || dir_path_changed_since(cx, &gitdir_parent, index_rel.as_str(), cutoff_ns, false, errors)
@@ -1682,8 +1682,8 @@ fn external_gitdir_changed(cx: &Cx, fs: &Fs, gitdir: &str, stored_taken_ns: Opti
         Some((dir, leaf)) => (dir, *leaf),
         None => (&gitdir_parent, gitdir_leaf),
     };
-    let packed_refs = bstd::mem::format_in!(frame, "{common_leaf}/packed-refs");
-    let refs_tags = bstd::mem::format_in!(frame, "{common_leaf}/refs/tags");
+    let packed_refs = blaze_own::text::format(frame, core::format_args!("{common_leaf}/packed-refs"));
+    let refs_tags = blaze_own::text::format(frame, core::format_args!("{common_leaf}/refs/tags"));
     if (common_str != gitdir_str && dir_path_changed_since(cx, common_parent, common_leaf, cutoff_ns, true, errors))
         || dir_path_changed_since(cx, common_parent, packed_refs.as_str(), cutoff_ns, false, errors)
         || dir_path_changed_since(cx, common_parent, refs_tags.as_str(), cutoff_ns, false, errors)
@@ -1697,18 +1697,18 @@ fn external_gitdir_changed(cx: &Cx, fs: &Fs, gitdir: &str, stored_taken_ns: Opti
         HeadRef::Detached => false,
         HeadRef::Malformed => true,
         HeadRef::Symbolic(refname) => {
-            let ref_in_common = bstd::mem::format_in!(frame, "{common_leaf}/{refname}");
+            let ref_in_common = blaze_own::text::format(frame, core::format_args!("{common_leaf}/{refname}"));
             if dir_path_changed_since(cx, common_parent, ref_in_common.as_str(), cutoff_ns, false, errors) {
                 return true;
             }
             if let Some((parent, _)) = refname.rsplit_once('/') {
-                let parent_dir = bstd::mem::format_in!(frame, "{common_leaf}/{parent}");
+                let parent_dir = blaze_own::text::format(frame, core::format_args!("{common_leaf}/{parent}"));
                 if dir_path_changed_since(cx, common_parent, parent_dir.as_str(), cutoff_ns, false, errors) {
                     return true;
                 }
             }
             if common_str != gitdir_str {
-                let ref_in_gitdir = bstd::mem::format_in!(frame, "{gitdir_leaf}/{refname}");
+                let ref_in_gitdir = blaze_own::text::format(frame, core::format_args!("{gitdir_leaf}/{refname}"));
                 if dir_path_changed_since(cx, &gitdir_parent, ref_in_gitdir.as_str(), cutoff_ns, false, errors) {
                     return true;
                 }
@@ -1752,7 +1752,7 @@ fn worktree_git_forced(cx: &Cx, fs: &Fs, root: &Dir<ReadWrite>, stored_taken_ns:
         if rel_gitdir.is_empty() {
             return Ok(true);
         }
-        let commondir_rel = bstd::mem::format_in!(frame, "{}/commondir", rel_gitdir.as_str());
+        let commondir_rel = blaze_own::text::format(frame, core::format_args!("{}/commondir", rel_gitdir.as_str()));
         let Ok(commondir_path) = Path::new(commondir_rel.as_str()) else {
             return Ok(unverified(errors));
         };
@@ -1803,7 +1803,9 @@ fn outside_reads_and_lost_paths_survive_journal_filtering() {
 
 #[cfg(test)]
 mod worktree_git_tests {
-    use super::*;
+    use super::{
+        Frame, HeadRef, normalize_rel_inside_checkout, parse_gitdir, parse_head_ref, resolve_abs_path,
+    };
     use bstd::mem::Tag;
 
     #[test]

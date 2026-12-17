@@ -370,13 +370,14 @@ fn elapsed_ms_since(started: Instant, clock: &Clock) -> u64 {
 #[cfg(test)]
 mod tests {
     use core::cell::RefCell;
+    use core::fmt::Write as _;
     use core::time::Duration;
 
     use blaze_engine::Stage;
     use blaze_own::testing::heap;
     use blaze_screen::{Activity, MAX_GROUP_ITEMS, RUN_EVERY_MS, Step, Watch, WorkKind};
 
-    use super::*;
+    use super::{ActiveWorkerSlots, ProgressReporter, WalkProgress, format_slot_label, write_short_path};
     use crate::engine_status::{Asking, Board, Heading, Label, write_status};
 
     #[test]

@@ -3,7 +3,7 @@
 //! cell.  This is the engine harness for the Bodies-stage edit loop.
 
 use super::engine_check_tests::{entries, engine_from};
-use super::*;
+use super::{Io, Limits, SimWorld, write};
 
 fn workspace(io: &Io) {
     write(io, "Cargo.toml", "[package]\nname = \"refused\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");

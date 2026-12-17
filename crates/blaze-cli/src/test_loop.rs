@@ -1711,7 +1711,11 @@ mod tests;
 
 #[cfg(test)]
 mod filtered_cache_tests {
-    use super::*;
+    use super::{
+        Address, Ask, Asked, AtAddress, Captured, CheckoutKey, Config, Detail, Effect, Event, Exit, Head,
+        HeadRow, Last, LoopConfig, LoopError, Nanos, PlanError, Postings, Ran, Scratch, Status, Style,
+        SuiteId, TestEnded, TestId, TestLoop, head, plan, postings,
+    };
     use blaze_run::plan::{Filter, Ignored, ShouldPanic};
     use blaze_run::postings::FnName;
 

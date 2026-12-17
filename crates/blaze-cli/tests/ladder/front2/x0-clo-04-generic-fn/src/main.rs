@@ -11,7 +11,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::Fn;
 
 fn apply<F: Fn(u32) -> u32>(f: F, x: u32) -> u32 {
     f(x)

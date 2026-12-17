@@ -226,7 +226,11 @@ fn verify(
     inputs: ReplayInputs<'_>,
     plant: GitReplayPlant,
 ) -> Result<ReplayVerdict, BypassReason> {
-    use BypassReason::*;
+    use BypassReason::{
+        DirtyTrackedFile, EnvironmentChanged, InvalidIndex, InvalidReceipt, Io, MissingTrackedFile,
+        RerunInputChanged, StagedChanges, UnmergedIndex, UnstableCheckout, UnsupportedIndexEntry,
+        UntrackedInput,
+    };
 
     let raw = fs.read_index()?;
     let checksum_at = raw.bytes.len().checked_sub(20).ok_or(InvalidIndex)?;
@@ -1661,7 +1665,12 @@ fn try_clone(_: &Path, _: &Path) -> io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BypassReason, FileKind, FileStat, GitReplayPlant, Oid, ParsedIndex, Path, ReplayCommandKind,
+        ReplayFs, ReplayIndex, ReplayInputs, ReplayKey, ReplayReceipt, ReplayVerdict, blob_oid,
+        decode_receipt, encode_receipt, hex_digest, io, is_relevant, replay_hits,
+        verify_clean_tree_and_replay,
+    };
     use blaze_sim::{Broke, Config, Tape, check, control};
 
     const INPUTS: ReplayInputs<'static> = ReplayInputs {

@@ -1674,7 +1674,16 @@ fn payload(findings: &Findings<'_>, list: &[blaze_lint::Finding], mut append: im
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Alloc, AskedUnit, ContentId, FileIn, Findings, Global, Hasher, LINT_BASE, Level,
+        LintCounts, Lints, Locate, Name, OwnHeads, Part, RootMarks, Rule, RuleSet, Scope,
+        Scratch, Serial, SparseUnit, Step, StepError, Structural, TestBits, UNIT_SOURCE_DOMAIN,
+        UnitKey, Units, Variants, Vec, Why, effective_rules, file_lints_name,
+        file_may_have_variant_count, file_part, file_scope, file_scope_in, geometry,
+        is_top_level_use_unit, level_in, lint_units_sparse, lints_of, marks_in, marks_of,
+        number_of, parts_in, reads_own_heads, rule_of, scope_with_module_bindings, unit_name,
+        unit_name_of,
+    };
     use blaze_ladder::Covariant;
     use blaze_own::cap::Vec as CapVec;
 

@@ -4,7 +4,7 @@
 //! lacks is refused by name (names/expansion_texts.rs `Missing`), never re-expanded. A child of
 //! main.rs's tests, beside engine_check_tests.rs, whose helpers it uses.
 
-use super::*;
+use super::{Io, Limits, MANIFEST, SimWorld, stdout, write};
 use super::engine_check_tests::{engine, engine_from, entries, error_lines, profile_lines};
 
 /// `three_crates`'s chain with one exported macro, `make!`, defined in `a`; ten inline modules

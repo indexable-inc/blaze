@@ -120,7 +120,10 @@ pub(crate) use without_sandbox::{ProcRunner, make};
 
 #[cfg(feature = "sandbox")]
 mod with_sandbox {
-    use super::*;
+    use super::{
+        Alloc, CrateItemKey, Edition, HostAsk, HostError, HostWhy, MacroDefinition, MacroSide,
+        MakeError, ProcCall, Produced,
+    };
 
     use std::alloc::Global;
     use std::sync::Arc;
@@ -222,7 +225,7 @@ mod with_sandbox {
             let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other)
                 .map_err(|_| self.keep_err("could not reserve scratch frame for proc-macro caller setup"))?;
             let fail = |args: core::fmt::Arguments<'_>| -> CallerError {
-                let words = bstd::mem::format_in!(&frame, "{pkg} (crate {kname}): {args}");
+                let words = blaze_own::text::format(&frame, core::format_args!("{pkg} (crate {kname}): {args}"));
                 self.keep_err(words.as_str())
             };
             let checkout = self.checkout.0.as_str();
@@ -567,7 +570,9 @@ mod with_sandbox {
 
 #[cfg(not(feature = "sandbox"))]
 mod without_sandbox {
-    use super::*;
+    use super::{
+        Alloc, CrateItemKey, Edition, MacroDefinition, MacroSide, MakeError, ProcCall, Produced,
+    };
 
     /// No sandbox in this binary: never made ([`make`] refuses), so it has no value.
     pub(crate) enum ProcRunner<'r> {

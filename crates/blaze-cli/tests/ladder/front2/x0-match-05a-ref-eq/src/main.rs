@@ -25,7 +25,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::PartialEq;
 
 fn same(a: &u32, b: &u32) -> bool {
     a == b

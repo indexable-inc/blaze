@@ -15,7 +15,10 @@ use std::vec::Vec as StdVec;
 
 use blaze_sim::{Broke, Config, Tape, check, control};
 
-use super::*;
+use super::{
+    BASES_MOST, BASES_PER_WORKSPACE, Base, ContentId, Frame, Key, NO_LOCK, NO_ROOT, Workspace, candidate_bases,
+    decode_bases, encode_bases, pick_base, pick_by_root, with_base, workspace_of_lock, workspace_of_rows,
+};
 
 fn test_frame() -> Frame {
     Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("a test frame")

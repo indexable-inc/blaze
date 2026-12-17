@@ -113,7 +113,7 @@ pub(crate) fn active_lock_path<'f>(frame: &'f Frame) -> &'f str {
     match active_manifest_path(frame) {
         Some(mp) => match mp.strip_suffix(MANIFEST) {
             Some("") | None => LOCK,
-            Some(prefix) => frame.alloc_str(bstd::mem::format_in!(frame, "{prefix}{LOCK}").as_str()),
+            Some(prefix) => frame.alloc_str(blaze_own::text::format(frame, core::format_args!("{prefix}{LOCK}")).as_str()),
         },
         None => LOCK,
     }
@@ -769,7 +769,7 @@ pub fn lay_with_manifest<'f, 'l>(
         (Some((facts, _)), Some(lockfile)) => match facts.locked(lockfile.lock, manifest_reach.as_ref().map(|r| r.members.as_slice())) {
             Ok(parts) => Some(parts),
             Err(unlocked) => {
-                let words = bstd::mem::format_in!(frame, "{unlocked}");
+                let words = blaze_own::text::format(frame, core::format_args!("{unlocked}"));
                 root_made.find(crate::fetch::LOCK_UNREAD, (0, 0), &[words.as_str()]);
                 None
             }
@@ -1328,7 +1328,7 @@ fn script_manifest_path<'f>(dir: &str, frame: &'f Frame) -> &'f str {
     if dir.is_empty() {
         MANIFEST
     } else {
-        &*frame.alloc_str(bstd::mem::format_in!(frame, "{dir}/{MANIFEST}").as_str())
+        &*frame.alloc_str(blaze_own::text::format(frame, core::format_args!("{dir}/{MANIFEST}")).as_str())
     }
 }
 
@@ -1586,7 +1586,7 @@ fn place_of(error: &LayoutError<'_>) -> (Option<u32>, Option<Span>) {
 /// A refusal's words, without the reader's own `manifest N bytes a..b: ` place (the finding is
 /// placed by its range).
 fn refusal<'f>(error: &LayoutError<'_>, frame: &'f Frame) -> bstd::mem::String<&'f Frame> {
-    let whole = bstd::mem::format_in!(frame, "{error}");
+    let whole = blaze_own::text::format(frame, core::format_args!("{error}"));
     let words = match whole.strip_prefix("manifest ").and_then(|rest| rest.split_once(": ")) {
         Some((_, words)) => words,
         None => whole.as_str(),
@@ -1932,7 +1932,7 @@ fn parse_root_workspace_policy<'f>(
                 Some("bstd") => require_bstd = true,
                 Some("rust") => require_bstd = false,
                 Some(other) => {
-                    let words = bstd::mem::format_in!(frame, "`[workspace.metadata.blaze] std` is `{other}`, which is not valid: name `\"bstd\"` or `\"rust\"`");
+                    let words = blaze_own::text::format(frame, core::format_args!("`[workspace.metadata.blaze] std` is `{other}`, which is not valid: name `\"bstd\"` or `\"rust\"`"));
                     root_made.find(UNREAD, at, &[words.as_str()]);
                 }
                 None => {
@@ -1957,7 +1957,7 @@ fn parse_root_workspace_policy<'f>(
     }) {
         Ok(result) => result,
         Err(error) => {
-            let words = bstd::mem::format_in!(frame, "the root `Cargo.toml` could not be read for `[workspace.metadata.blaze]`: {error}");
+            let words = blaze_own::text::format(frame, core::format_args!("the root `Cargo.toml` could not be read for `[workspace.metadata.blaze]`: {error}"));
             let at = u32::try_from(error.at).unwrap_or(u32::MAX);
             root_made.find(UNREAD, (at, at), &[words.as_str()]);
             WorkspacePolicy::default_rust(frame)
@@ -1979,9 +1979,11 @@ fn member_names<'f>(
         return names;
     };
     if !list.is_array() {
-        let words = bstd::mem::format_in!(
+        let words = blaze_own::text::format(
             frame,
-            "`[workspace.metadata.blaze] {key}` is not an array: write member package names, `{key} = [\"crate-a\"]`"
+            core::format_args!(
+                "`[workspace.metadata.blaze] {key}` is not an array: write member package names, `{key} = [\"crate-a\"]`"
+            ),
         );
         root_made.find(UNREAD, span_u32(list.span()), &[words.as_str()]);
         return names;
@@ -1990,9 +1992,11 @@ fn member_names<'f>(
         match entry.as_str() {
             Some(name) => names.push(&*frame.alloc_str(name)),
             None => {
-                let words = bstd::mem::format_in!(
+                let words = blaze_own::text::format(
                     frame,
-                    "an entry of `[workspace.metadata.blaze] {key}` is not a string: write a workspace member package name"
+                    core::format_args!(
+                        "an entry of `[workspace.metadata.blaze] {key}` is not a string: write a workspace member package name"
+                    ),
                 );
                 root_made.find(UNREAD, span_u32(entry.span()), &[words.as_str()]);
             }
@@ -2053,7 +2057,7 @@ fn member_units<'f>(
             }
             None => {
                 let back = members.get(to).map_or("", |to| to.name.as_str());
-                let words = bstd::mem::format_in!(frame, "the package `{}` depends on `{back}`, a workspace member that depends back on it: a cycle of dependencies (dev-dependencies aside)", member.name.as_str());
+                let words = blaze_own::text::format(frame, core::format_args!("the package `{}` depends on `{back}`, a workspace member that depends back on it: a cycle of dependencies (dev-dependencies aside)", member.name.as_str()));
                 made.find(UNREAD, (dep.span.start, dep.span.end), &[words.as_str()]);
             }
         }
@@ -2071,7 +2075,7 @@ fn member_units<'f>(
     // (rule 3: left out, never quietly): it is in no unit, and the member's other targets and
     // every other member are read as before. The layout keeps them in manifest-byte order.
     for refused in member.refused_targets.iter() {
-        let why = bstd::mem::format_in!(frame, "{}", refused.why);
+        let why = blaze_own::text::format(frame, core::format_args!("{}", refused.why));
         made.find(
             TARGET_REFUSED,
             (refused.at.start, refused.at.end),
@@ -2111,10 +2115,12 @@ fn member_units<'f>(
                 RootUnread::NotUtf8 => "its bytes are not UTF-8",
             };
             let lib_root = member.lib.as_ref().map_or("", |lib| lib.root.as_str());
-            let words = bstd::mem::format_in!(
+            let words = blaze_own::text::format(
                 frame,
-                "the package `{}` is a Rust-edition library off `std-allow-rust`, so its library root `{lib_root}` decides whether it meets `[workspace.metadata.blaze] std = \"bstd\"` by its marks (`#![no_std]`, `#![deny(blaze::std_use)]`), and it could not be read: {why}",
-                member.name.as_str()
+                core::format_args!(
+                    "the package `{}` is a Rust-edition library off `std-allow-rust`, so its library root `{lib_root}` decides whether it meets `[workspace.metadata.blaze] std = \"bstd\"` by its marks (`#![no_std]`, `#![deny(blaze::std_use)]`), and it could not be read: {why}",
+                    member.name.as_str()
+                ),
             );
             made.find(UNREAD, (member.span.start, member.span.end), &[words.as_str()]);
         }
@@ -2216,7 +2222,15 @@ mod tests {
     use bstd::path::Path;
     use bstd::test::BUDGET;
 
-    use super::*;
+    use super::{
+        ActiveManifestGuard, ActivePackagesGuard, Alloc, BLAZE_EDITION_BUILD_SCRIPT,
+        BLAZE_EDITION_EXTERNAL_DEP_ERROR, BLAZE_EDITION_EXTERNAL_DEP_WARN, BLAZE_EDITION_PROC_MACRO,
+        CliError, ContentId, GuardedVec, Laid, Locate, Made, Name, Part, Rows, STD_NOT_BSTD,
+        Scratch, StdGate, StdMet, TOOLCHAIN_NAMED, UNREAD, UnitKind, WorkspaceUnits,
+        active_manifest_path, build_dep_package_names, emit_proc_macro_lock_files, lay,
+        lay_with_manifest, lock_path_for, manifest_start_dir, parts_out, root_marks_gate,
+        root_marks_gate_id, script_closure_digests, sweep,
+    };
     use crate::sweep::FromMeta;
 
     #[test]

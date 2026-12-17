@@ -198,7 +198,7 @@ fn try_patched_build_script<'a>(
         || !package.source.is_crates_io()
         || package.name.as_str() != crate_name
         || !build_scripts::matches_audited_archive(crate_name, version, checksum.as_str())
-        || blaze_own::format_in!(alloc, "{}", package.version).as_str() != version
+        || blaze_own::text::format(alloc, core::format_args!("{}", package.version)).as_str() != version
         || unit.root.as_str() != "build.rs"
         || !audited_build_deps(handles, made, unit, alloc)
         || handles.members.map_or(false, |members| members.iter().any(|entry| entry.id == unit.package))
@@ -1771,7 +1771,7 @@ impl<'f> ScriptsStage<'f> {
         };
         for (_, unit, package, version, side, why) in &self.unkept {
             let (variant, subject) = why.first_rejected();
-            blaze_own::format_into!(text, "  Scripts: unkept package={package} {version} unit={} side={side:?} subject={subject:?} NoCell={variant}\n", unit.0);
+            blaze_own::text::format_into(text, core::format_args!("  Scripts: unkept package={package} {version} unit={} side={side:?} subject={subject:?} NoCell={variant}\n", unit.0));
         }
         // The floor for an edit that moves no read of a script: 0 cells moved, 0 entered. A cell
         // that moved and woke a script that made the same bytes is named, with its path as the
@@ -2066,7 +2066,7 @@ impl<'f> ScriptsStage<'f> {
         ) {
             (_, Some(PlannedProbe::Failed(error))) => {
                 let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe pins could not be opened", rule: crate::script_modules::RULE } };
-                let words = bstd::mem::format_in!(frame, "the build script of {} {}: {error}", module.package, module.version);
+                let words = blaze_own::text::format(frame, core::format_args!("the build script of {} {}: {error}", module.package, module.version));
                 return Err(Did::Hole(failed, work::held_str(words.as_str(), frame)));
             }
             (Ok(true), Some(PlannedProbe::Digest(planned_hex))) => match handles.probes.dep_probe_identity_hex(cx) {
@@ -2076,46 +2076,52 @@ impl<'f> ScriptsStage<'f> {
                 ),
                 Ok(live_hex) => {
                     let failed = TaskFailure { name, why: Why::Refused { what: "the live C-probe or derived-fact pin identity drifted after planning", rule: crate::script_modules::RULE } };
-                    let words = bstd::mem::format_in!(
+                    let words = blaze_own::text::format(
                         frame,
-                        "the build script of {} {}: live probe identity drifted after planning (planned {}, now {}); refusing to file under planned task key",
-                        module.package,
-                        module.version,
-                        planned_hex.as_str(),
-                        live_hex.as_str()
+                        core::format_args!(
+                            "the build script of {} {}: live probe identity drifted after planning (planned {}, now {}); refusing to file under planned task key",
+                            module.package,
+                            module.version,
+                            planned_hex.as_str(),
+                            live_hex.as_str()
+                        ),
                     );
                     return Err(Did::Hole(failed, work::held_str(words.as_str(), frame)));
                 }
                 Err(error) => {
                     let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe pins could not be opened", rule: crate::script_modules::RULE } };
-                    let words = bstd::mem::format_in!(frame, "the build script of {} {}: {error}", module.package, module.version);
+                    let words = blaze_own::text::format(frame, core::format_args!("the build script of {} {}: {error}", module.package, module.version));
                     return Err(Did::Hole(failed, work::held_str(words.as_str(), frame)));
                 }
             },
             (Ok(true), None) => {
                 let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe identity was not planned", rule: crate::script_modules::RULE } };
-                let words = bstd::mem::format_in!(
+                let words = blaze_own::text::format(
                     frame,
-                    "the build script of {} {}: dependency build scripts found at lookup without a planned probe identity",
-                    module.package,
-                    module.version
+                    core::format_args!(
+                        "the build script of {} {}: dependency build scripts found at lookup without a planned probe identity",
+                        module.package,
+                        module.version
+                    ),
                 );
                 return Err(Did::Hole(failed, work::held_str(words.as_str(), frame)));
             }
             (Ok(false), Some(PlannedProbe::Digest(_))) => {
                 let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency probe identity drifted after planning", rule: crate::script_modules::RULE } };
-                let words = bstd::mem::format_in!(
+                let words = blaze_own::text::format(
                     frame,
-                    "the build script of {} {}: planned with dependency-probe identity but has no dependency build scripts at lookup",
-                    module.package,
-                    module.version
+                    core::format_args!(
+                        "the build script of {} {}: planned with dependency-probe identity but has no dependency build scripts at lookup",
+                        module.package,
+                        module.version
+                    ),
                 );
                 return Err(Did::Hole(failed, work::held_str(words.as_str(), frame)));
             }
             (Ok(false), None) => (module.deps, None),
             (Err(error), _) => {
                 let failed = TaskFailure { name, why: Why::Refused { what: "the build-script dependency graph lookup failed", rule: crate::script_modules::RULE } };
-                let words = bstd::mem::format_in!(frame, "the build script of {} {}: {error}", module.package, module.version);
+                let words = blaze_own::text::format(frame, core::format_args!("the build script of {} {}: {error}", module.package, module.version));
                 return Err(Did::Hole(failed, work::held_str(words.as_str(), frame)));
             }
         };
@@ -2762,13 +2768,15 @@ impl<'f> ScriptsStage<'f> {
                                     // the profile's rows.
                                     let script = self.runs.binary_search_by_key(&name, |run| run.task.planned.name).ok().and_then(|at| self.runs.get(at)?.script);
                                     let subject = match script {
-                                        Some((_, package, version, side)) => bstd::mem::format_in!(
+                                        Some((_, package, version, side)) => blaze_own::text::format(
                                             frame,
-                                            "the build script of {package} {version} ({side:?} side, {name}) read {:?} {:?}, which changed while it ran",
-                                            read.kind,
-                                            read.path
+                                            core::format_args!(
+                                                "the build script of {package} {version} ({side:?} side, {name}) read {:?} {:?}, which changed while it ran",
+                                                read.kind,
+                                                read.path
+                                            ),
                                         ),
-                                        None => bstd::mem::format_in!(frame, "script {name} {:?} {:?}", read.kind, read.path),
+                                        None => blaze_own::text::format(frame, core::format_args!("script {name} {:?} {:?}", read.kind, read.path)),
                                     };
                                     return Err(CliError::Changed { paths: subject.as_str().to_owned() });
                                 }
@@ -2834,7 +2842,7 @@ impl<'f> ScriptsStage<'f> {
         let name = drive.name;
         let unread = |rule: &'static str, message: core::fmt::Arguments<'_>| {
             let failed = TaskFailure { name, why: Why::Refused { what: "the module store could not be read", rule } };
-            let words = bstd::mem::format_in!(frame, "{message}");
+            let words = blaze_own::text::format(frame, core::format_args!("{message}"));
             Did::Hole(failed, work::held_str(words.as_str(), frame))
         };
         let world = names.names.as_ref().ok_or_else(|| CliError::Text { what: "the names world, made by the planner, is gone (engine_scripts.rs `prepare_lookup`)" })?;
@@ -2957,7 +2965,7 @@ impl<'f> ScriptsStage<'f> {
                 Ok(listed) => self.macros = Some(std::sync::Arc::new(listed)),
                 Err(error) => {
                     let failed = TaskFailure { name, why: Why::Refused { what: "the macro crates could not be listed", rule: "macros.rs" } };
-                    let words = bstd::mem::format_in!(frame, "the proc-macro crates of the graph could not be listed: {error}");
+                    let words = blaze_own::text::format(frame, core::format_args!("the proc-macro crates of the graph could not be listed: {error}"));
                     return Ok(Dispatch::Answered(Completed::answer(drive, Did::Hole(failed, work::held_str(words.as_str(), frame)))?));
                 }
             }
@@ -3842,7 +3850,14 @@ fn cold_admission<K: Copy, V>(
 
 #[cfg(test)]
 mod readiness_tests {
-    use super::*;
+    use super::{
+        Admission, BTreeMap, ContentId, EngineCheckError, EngineTask, FastWork, FetchEnv, Frame,
+        Key, Kind, LookupPlan, ModuleJob, NR_IN_FLIGHT, NR_SELF_UNSETTLED, NR_UNSETTLED, Name,
+        NamesReadiness, Notice, Phase, Planned, PoolSlots, Ran, Reservation, ScopedModuleSets,
+        ScriptLane, ScriptReady, ScriptsStage, Stage, UnitId, build_scripts, check_pipeline_stall,
+        classify_dep_probe_tags, cold_admission, compute_module_weights, has_unscoped_proc_macros,
+        next_dispatchable_from, patched_record,
+    };
 
     #[test]
     fn wave_notices_count_coalesced_completions_and_rejected_jobs() {

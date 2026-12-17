@@ -118,7 +118,7 @@ impl crate::engine_check::EarlyJit {
         heap: &'static blaze_own::Heap,
     ) -> Result<DeclaredCalls, ThinStr<SharedAlloc<'static>>> {
         let words = |args: core::fmt::Arguments<'_>| {
-            ThinStr::from_str_in(bstd::mem::format_in!(frame, "{args}").as_str(), heap.shared())
+            ThinStr::from_str_in(blaze_own::text::format(frame, core::format_args!("{args}")).as_str(), heap.shared())
         };
         let mut calls = Vec::new_in(heap.shared());
         let view = blaze_ladder::code_records::EntryView::read(bytes)
@@ -214,7 +214,7 @@ impl crate::engine_check::EarlyJit {
             return;
         }
         let words = |args: core::fmt::Arguments<'_>| {
-            ThinStr::from_str_in(bstd::mem::format_in!(names.frame, "{args}").as_str(), heap.shared())
+            ThinStr::from_str_in(blaze_own::text::format(names.frame, core::format_args!("{args}")).as_str(), heap.shared())
         };
         let mut symbol = None;
         let mut calls = EarlyCalls { orders: blaze_hash::IndexMap::new_in(heap.shared()), next: 0 };
@@ -263,7 +263,7 @@ impl crate::engine_check::EarlyJit {
     ) -> Option<crate::engine_check::EarlyCode> {
         use blaze_ladder::front2::program::lazy::typed::TypedGap;
         let words = |args: core::fmt::Arguments<'_>| {
-            ThinStr::from_str_in(bstd::mem::format_in!(names.frame, "{args}").as_str(), heap.shared())
+            ThinStr::from_str_in(blaze_own::text::format(names.frame, core::format_args!("{args}")).as_str(), heap.shared())
         };
         let result = (|| {
             // A missing speculative body must still pass through the loader's
@@ -454,7 +454,7 @@ fn failed_or_cancelled_frontend_cannot_publish_a_jit_root() {
                     };
                     assert_eq!(*why, expected);
                 } else {
-                    let message = bstd::mem::format_in!(cx.frame(), "{error}");
+                    let message = blaze_own::text::format(cx.frame(), core::format_args!("{error}"));
                     assert!(message.as_str().contains("cancelled"));
                 }
                 bstd::error::ignored(error, crate::Ignore::AssertedFailure);
@@ -1286,7 +1286,7 @@ enum LauncherPrefetchError {
 
 impl LauncherPrefetchError {
     fn jit(args: core::fmt::Arguments<'_>, frame: &Frame, shared: SharedAlloc<'static>) -> Self {
-        let formatted = bstd::mem::format_in!(frame, "{args}");
+        let formatted = blaze_own::text::format(frame, core::format_args!("{args}"));
         Self::JitLauncher(String::from_str_in(formatted.as_str(), shared))
     }
 
@@ -1330,11 +1330,13 @@ fn prepare_jit_launcher_geometry(
         LauncherPrefetchError::jit(format_args!("opening launcher geometry directory: {why}"), frame, shared)
     })?;
     let path_hash = blaze_blake3::hash(launcher_path.as_str().as_bytes());
-    let sidecar_rel = bstd::mem::format_in!(
+    let sidecar_rel = blaze_own::text::format(
         frame,
-        "{}/launcher-geom-{}.bin",
-        blaze_paths::home::RUN,
-        blaze_hex::Hex(&path_hash[..8]),
+        core::format_args!(
+            "{}/launcher-geom-{}.bin",
+            blaze_paths::home::RUN,
+            blaze_hex::Hex(&path_hash[..8]),
+        ),
     );
     let sidecar_path = home_root.format_subpath(sidecar_rel.as_str(), frame);
     #[cfg(unix)]
@@ -1481,7 +1483,7 @@ pub(super) fn build_jit_program<'f>(
             Ok(sdk) => Some(sdk.folder()),
             Err(blaze_apple_sdk::SdkRefused::Neither { xcrun: blaze_apple_sdk::XcrunFailed::NotMacos }) => None,
             Err(why) => return Err(CliError::Sdk(String::from_str_in(
-                bstd::mem::format_in!(frame, "{why}").as_str(), heap.shared(),
+                blaze_own::text::format(frame, core::format_args!("{why}")).as_str(), heap.shared(),
             ))),
         }
     };
@@ -1497,7 +1499,7 @@ pub(super) fn build_jit_program<'f>(
                 let list = found.list().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
                 let closure = program_found.closure_in(alloc);
                 let native = crate::engine_start::native_image_for_cached(cx, &mut standing, list, &closure, true, watch, frame).map_err(|error| {
-                    let shown = bstd::mem::format_in!(frame, "{error}").as_str().into();
+                    let shown = blaze_own::text::format(frame, core::format_args!("{error}")).as_str().into();
                     bstd::error::ignored(error, Ignore::KeptAsWords);
                     CliError::Start(StartError::Native { shown })
                 })?;
@@ -1663,7 +1665,7 @@ pub(super) fn build_jit_program<'f>(
         let whole_cert = blaze_drive::Key(standing.root);
         let is_scoped = !matches!(standing.scope, crate::engine_check::CheckScope::Whole);
         let refused_ids = |error: crate::run_ids::RunIdsError<'_>| {
-            let shown = bstd::mem::format_in!(frame, "{error}").as_str().into();
+            let shown = blaze_own::text::format(frame, core::format_args!("{error}")).as_str().into();
             bstd::error::ignored(error, Ignore::KeptAsWords);
             CliError::Start(StartError::BodyIds { shown })
         };

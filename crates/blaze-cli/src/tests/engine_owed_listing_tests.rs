@@ -8,7 +8,7 @@
 //! Each member is a library with no test harness (`test = false`), so each member is one unit
 //! and the file counts are files.
 
-use super::*;
+use super::{Io, Limits, SimWorld, write};
 use super::engine_check_tests::{error_lines, profile, said};
 
 const WORKSPACE: &str = "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n";

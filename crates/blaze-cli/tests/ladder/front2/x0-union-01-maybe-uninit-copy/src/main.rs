@@ -25,7 +25,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::{Clone, Copy};
 
 enum E {
     A(u64),

@@ -10,7 +10,10 @@ use blaze_launch::wire::data::Datum;
 use blaze_launch::wire::run::Symbol;
 use crate::guarded::Scratch;
 
-use super::*;
+use super::{
+    Alloc, CapError, Certificate, CodeKey, EntryForm, EntryLine, Group, HEAD, Held, Line,
+    MOST_ROWS, ROW, ReadError, Row, Rows, StartHead, VERSION, encode, encode_lines, read,
+};
 
 const TODAY: Certificate = Certificate::for_tests([0x7a; 32]);
 const OTHER: Certificate = Certificate::for_tests([0x7b; 32]);

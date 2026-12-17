@@ -60,13 +60,13 @@ pub(crate) fn summary(own: u32, behind: super::Behind, frame: &Frame) -> Option<
     if all == 0 {
         return None;
     }
-    let mut words = bstd::mem::format_in!(frame, "the check is incomplete: blaze could not check {all} {}", items(all));
+    let mut words = blaze_own::text::format(frame, core::format_args!("the check is incomplete: blaze could not check {all} {}", items(all)));
     if behind.items > 0 {
         let failures = if behind.failures == 1 { "failure" } else { "failures" };
-        let more = bstd::mem::format_in!(frame, ": {} behind {} {failures}", behind.items, behind.failures);
+        let more = blaze_own::text::format(frame, core::format_args!(": {} behind {} {failures}", behind.items, behind.failures));
         words.push_str(more.as_str());
         if own > 0 {
-            let more = bstd::mem::format_in!(frame, ", {own} for the reasons above");
+            let more = blaze_own::text::format(frame, core::format_args!(", {own} for the reasons above"));
             words.push_str(more.as_str());
         }
     }

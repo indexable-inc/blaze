@@ -450,7 +450,7 @@ fn choose<'u, 'f>(snapshot: &'u mut WorkspaceSnapshot<'f>, select: Select<'_>, f
                 let bins = selected
                     .iter()
                     .flat_map(|member| member.bins.iter().map(move |bin| (member, bin)))
-                    .map(|(member, bin)| owned(bstd::mem::format_in!(frame, "{}/{}", member.name, bin.name).as_str()))
+                    .map(|(member, bin)| owned(blaze_own::text::format(frame, core::format_args!("{}/{}", member.name, bin.name)).as_str()))
                     .collect();
                 Err(PickError::NoSuchBin { asked: owned(asked), package: None, bins })
             }
@@ -473,7 +473,7 @@ fn choose<'u, 'f>(snapshot: &'u mut WorkspaceSnapshot<'f>, select: Select<'_>, f
                 }
                 (None, _) => {
                     let bins = members.iter().flat_map(|member| member.bins.iter().map(move |bin| (member, bin)));
-                    let bins = bins.map(|(member, bin)| owned(bstd::mem::format_in!(frame, "{}/{}", member.name, bin.name).as_str())).collect();
+                    let bins = bins.map(|(member, bin)| owned(blaze_own::text::format(frame, core::format_args!("{}/{}", member.name, bin.name)).as_str())).collect();
                     return Err(PickError::NoSuchBin { asked: owned(asked), package: None, bins });
                 }
             }
@@ -516,7 +516,7 @@ fn choose<'u, 'f>(snapshot: &'u mut WorkspaceSnapshot<'f>, select: Select<'_>, f
         Some(asked) => match member.bins.iter().find(|bin| bin.name == asked) {
             Some(bin) => bin,
             None => {
-                let bins = member.bins.iter().map(|bin| owned(bstd::mem::format_in!(frame, "{}/{}", member.name, bin.name).as_str())).collect();
+                let bins = member.bins.iter().map(|bin| owned(blaze_own::text::format(frame, core::format_args!("{}/{}", member.name, bin.name)).as_str())).collect();
                 return Err(PickError::NoSuchBin { asked: owned(asked), package: Some(owned(member.name)), bins });
             }
         },
@@ -524,7 +524,7 @@ fn choose<'u, 'f>(snapshot: &'u mut WorkspaceSnapshot<'f>, select: Select<'_>, f
             [] => return Err(PickError::NoBinary { package: owned(member.name) }),
             [bin] => bin,
             bins => {
-                let bins = bins.iter().map(|bin| owned(bstd::mem::format_in!(frame, "{} ({})", bin.name, bin.root).as_str())).collect();
+                let bins = bins.iter().map(|bin| owned(blaze_own::text::format(frame, core::format_args!("{} ({})", bin.name, bin.root)).as_str())).collect();
                 return Err(PickError::WhichBin { package: owned(member.name), bins });
             }
         },
@@ -929,7 +929,7 @@ fn open_ancestor_anchor(cx: &Cx, fs: &Fs, at: &str, frame: &Frame) -> Result<Dir
         })
     })?;
     let (parent, leaf) = crate::store::HomeRoot::BlazeHome(abs).split_for_fs().map_err(|e| {
-        let msg = bstd::mem::format_in!(frame, "{e}");
+        let msg = blaze_own::text::format(frame, core::format_args!("{e}"));
         CliError::RunPackage(PickError::EnclosingAnchor {
             at: owned(at),
             why: owned(msg.as_str()),
@@ -937,7 +937,7 @@ fn open_ancestor_anchor(cx: &Cx, fs: &Fs, at: &str, frame: &Frame) -> Result<Dir
     })?;
     let leaf_path = Path::new(leaf)?;
     fs.home(cx, parent, &leaf_path).map_err(|e| {
-        let msg = bstd::mem::format_in!(frame, "{e}");
+        let msg = blaze_own::text::format(frame, core::format_args!("{e}"));
         CliError::RunPackage(PickError::EnclosingAnchor {
             at: owned(at),
             why: owned(msg.as_str()),
@@ -2034,7 +2034,7 @@ pub(crate) fn test_selection_with_manifest<'f>(
         let has_bin = |member: &&IndexedMember<'f>| member.bins.iter().any(|bin| bin.name == asked);
         if !selected.iter().any(has_bin) {
             let bins = selected.iter().flat_map(|member| member.bins.iter().map(move |bin| (member, bin)));
-            let bins = bins.map(|(member, bin)| owned(bstd::mem::format_in!(frame, "{}/{}", member.name, bin.name).as_str())).collect();
+            let bins = bins.map(|(member, bin)| owned(blaze_own::text::format(frame, core::format_args!("{}/{}", member.name, bin.name)).as_str())).collect();
             return Err(CliError::RunPackage(PickError::TestBin { asked: owned(asked), bins }));
         }
         selected.retain_mut(|member| has_bin(member));
@@ -2109,7 +2109,7 @@ fn pkg_index_path(start: &str, frame: &Frame) -> Result<Path, CliError> {
     }
     let id = Name::manifest(start.as_bytes()).subject.0;
     let prefix = u64::from_le_bytes([id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7]]);
-    let path = bstd::mem::format_in!(frame, "{}/pkg-index-{prefix:016x}", blaze_paths::checkout::RECORDS);
+    let path = blaze_own::text::format(frame, core::format_args!("{}/pkg-index-{prefix:016x}", blaze_paths::checkout::RECORDS));
     Ok(Path::new(path.as_str())?)
 }
 
@@ -2550,7 +2550,7 @@ fn load_or_build_workspace<'f>(
                 .ok_or_else(|| CliError::Text { what: "the layout names a manifest it did not read (run_package.rs)" })?;
             let edition = match member.edition.blaze {
                 Some(blaze) => blaze.manifest(),
-                None => &*bstd::mem::format_in!(frame, "{}", member.edition.syntax).into_bump_str(),
+                None => &*blaze_own::text::format(frame, core::format_args!("{}", member.edition.syntax)).into_bump_str(),
             };
             let mut bins: Vec<IndexedBin<'f>, &'f Frame> = Vec::with_capacity_in(member.bins.len(), frame);
             for bin in member.bins.iter() {
@@ -2667,7 +2667,13 @@ mod tests {
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
 
-    use super::*;
+    use super::{
+        Checkout, CliError, Cx, Dir, FastTestSelection, Fs, MANIFEST, Name, Owneds,
+        PKG_INDEX_DEFAULT, Path, PickError, Program, ReadWrite, Select, WidenedAnchor,
+        fast_test_selection, locate, locate_with_manifest, owned, pick, pick_with_manifest,
+        pkg_index_counts, pkg_index_path, plan_enclosing_anchor, starts_with_workspace_header,
+        test_packages, test_selection, test_selection_with_manifest, with_layout,
+    };
 
     /// Why these tests drop an error on purpose ([`bstd::error::ignored`]).
     #[derive(Clone, Copy)]

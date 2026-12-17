@@ -343,7 +343,7 @@ mod scratch_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CallScratch, ExpandPart, Frame, Label, Metered, Par, STAGES, Stage};
     use bstd::mem::Tag;
 
     /// Each stretch is charged what the frame grew while it was the one marked, and the row

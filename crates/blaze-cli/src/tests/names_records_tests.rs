@@ -7,7 +7,7 @@ use blaze_scope::names_record::{LoadNames, RecordNames, Verified};
 use blaze_scope::resolve::aligned;
 use blaze_surface::{DefKind, ItemKind, ItemKey, Namespace, PathKind};
 
-use super::*;
+use super::{Io, Limits, SimWorld, check, stdout, write};
 use crate::names::sections::{HEAD, Section, SectionsError, WATCHED, sections};
 
 /// The one crate's names record, 16-aligned.

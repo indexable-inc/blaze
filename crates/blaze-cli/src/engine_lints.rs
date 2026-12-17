@@ -977,7 +977,7 @@ impl LintsStage {
         }
         if let Some((_, why)) = self.refused.iter().find(|(refused, _)| *refused == name) {
             let failure = TaskFailure { name, why: *why };
-            lines.note(name, crate::engine_lines::Class::Failure, bstd::mem::format_in!(frame, "a lint task failed: {failure}").as_bytes());
+            lines.note(name, crate::engine_lines::Class::Failure, blaze_own::text::format(frame, core::format_args!("a lint task failed: {failure}")).as_bytes());
         }
         Ok(())
     }
@@ -1302,7 +1302,11 @@ mod chunk_tests {
 
     use bstd::task::Class;
 
-    use super::*;
+    use super::{
+        CachePadded, ContentId, Cost, Cx, EngineCheckError, Frame, Global, Kind, Lines,
+        LintsStage, Made, Name, NonZeroU32, Ordering, Outlined, Record, SVec, Tag, UnitKept,
+        lint_claim_chunk,
+    };
 
     #[test]
     fn lint_findings_follow_the_source_across_reconciliation() {

@@ -727,7 +727,7 @@ fn open_tree(cx: &Cx, from: PackHome<'_>, list: &CrateList<'static>, k: usize, d
     let heap = from.heap;
     let kept = |words: &str| pack_text(heap, words);
     let Some(row) = list.tree(k) else {
-        return Err(kept(bstd::mem::format_in!(scratch, "the crate list names no tree {k} of its {} (blaze-world crate_list.rs)", list.trees()).as_str()));
+        return Err(kept(blaze_own::text::format(scratch, core::format_args!("the crate list names no tree {k} of its {} (blaze-world crate_list.rs)", list.trees())).as_str()));
     };
     open_row(cx, from, row, k, dirs, scratch)
 }
@@ -740,7 +740,7 @@ fn open_tree_shared(cx: &Cx, from: PackHome<'_>, list: &CrateList<'static>, k: u
     let heap = from.heap;
     let kept = |words: &str| PackRefusal(pack_text(heap, words));
     let Some(row) = list.tree(k) else {
-        return Err(kept(bstd::mem::format_in!(scratch, "the crate list names no tree {k} of its {} (blaze-world crate_list.rs)", list.trees()).as_str()));
+        return Err(kept(blaze_own::text::format(scratch, core::format_args!("the crate list names no tree {k} of its {} (blaze-world crate_list.rs)", list.trees())).as_str()));
     };
     open_row_shared(cx, from, row, k, dirs, scratch)
 }
@@ -755,19 +755,19 @@ fn map_pack_in_dir(
     scratch: &Frame,
 ) -> Result<PackView<'static>, PackRefusal> {
     let kept = |words: &str| PackRefusal(pack_text(heap, words));
-    let file = Path::new(hex).map_err(|e| kept(bstd::mem::format_in!(scratch, "{at}: {e}").as_str()))?;
-    let mapping = dir.map_read(cx, &file).map_err(|e| kept(bstd::mem::format_in!(scratch, "{at} could not be mapped: {e}").as_str()))?;
+    let file = Path::new(hex).map_err(|e| kept(blaze_own::text::format(scratch, core::format_args!("{at}: {e}")).as_str()))?;
+    let mapping = dir.map_read(cx, &file).map_err(|e| kept(blaze_own::text::format(scratch, core::format_args!("{at} could not be mapped: {e}")).as_str()))?;
     // Kept for the command: every body reads the pack's files in place.
     let mapping: &'static blaze_core::Mapping = blaze_own::Box::leak_static(blaze_own::Box::new_in(mapping, heap.alloc()));
     let bytes = mapping.bytes();
     if let PackOrigin::Shelf { digest } = row.origin {
         if bytes.get(bytes.len().saturating_sub(32)..) != Some(&digest[..]) {
-            return Err(kept(bstd::mem::format_in!(scratch, "{at}: the shelf's file is not the pack of its name (its footer is another digest)").as_str()));
+            return Err(kept(blaze_own::text::format(scratch, core::format_args!("{at}: the shelf's file is not the pack of its name (its footer is another digest)")).as_str()));
         }
     }
-    let view = PackView::open_verified(bytes).map_err(|e| kept(bstd::mem::format_in!(scratch, "{at} is no pack: {}", blaze_text::Shown(e)).as_str()))?;
+    let view = PackView::open_verified(bytes).map_err(|e| kept(blaze_own::text::format(scratch, core::format_args!("{at} is no pack: {}", blaze_text::Shown(e))).as_str()))?;
     if view.tree().0 != row.files {
-        return Err(kept(bstd::mem::format_in!(scratch, "{at} holds other files than the ones the crate list's world read (its listing's BLAKE3 differs)").as_str()));
+        return Err(kept(blaze_own::text::format(scratch, core::format_args!("{at} holds other files than the ones the crate list's world read (its listing's BLAKE3 differs)")).as_str()));
     }
     Ok(view)
 }
@@ -776,11 +776,11 @@ fn open_home_pack_dir(cx: &Cx, from: PackHome<'_>, rel: &str, at: &str, scratch:
     let heap = from.heap;
     let kept = |words: &str| PackRefusal(pack_text(heap, words));
     let Some(home_root) = from.home_root else {
-        return Err(kept(bstd::mem::format_in!(scratch, "{at}: BLAZE_HOME and HOME are not set, and the pack is beneath them").as_str()));
+        return Err(kept(blaze_own::text::format(scratch, core::format_args!("{at}: BLAZE_HOME and HOME are not set, and the pack is beneath them")).as_str()));
     };
     let opened = home_root
         .open_subpath(cx, from.fs, rel, scratch)
-        .map_err(|e| kept(bstd::mem::format_in!(scratch, "{at}: {e}").as_str()))?;
+        .map_err(|e| kept(blaze_own::text::format(scratch, core::format_args!("{at}: {e}")).as_str()))?;
     Ok(opened.read_only())
 }
 
@@ -791,7 +791,7 @@ fn open_row_shared(cx: &Cx, from: PackHome<'_>, row: TreeRow, k: usize, dirs: &S
     };
     let mut digits = [0; 64];
     let hex = blaze_hex::encode_array_str(&name, &mut digits);
-    let at = bstd::mem::format_in!(scratch, "tree {k} of the crate list, `<blaze_home>/{rel}/{hex}`");
+    let at = blaze_own::text::format(scratch, core::format_args!("tree {k} of the crate list, `<blaze_home>/{rel}/{hex}`"));
     let dir_owned;
     let dir = match slot.get() {
         Some(dir) => dir,
@@ -805,7 +805,7 @@ fn open_row_shared(cx: &Cx, from: PackHome<'_>, row: TreeRow, k: usize, dirs: &S
                     Some(dir) => dir,
                     None => {
                         let kept = |words: &str| PackRefusal(pack_text(from.heap, words));
-                        return Err(kept(bstd::mem::format_in!(scratch, "{at}: its folder was not opened").as_str()));
+                        return Err(kept(blaze_own::text::format(scratch, core::format_args!("{at}: its folder was not opened")).as_str()));
                     }
                 },
                 Err(mine) => {
@@ -831,12 +831,12 @@ pub(crate) fn open_row(cx: &Cx, from: PackHome<'_>, row: TreeRow, k: usize, dirs
     };
     let mut digits = [0; 64];
     let hex = blaze_hex::encode_array_str(&name, &mut digits);
-    let at = bstd::mem::format_in!(scratch, "tree {k} of the crate list, `<blaze_home>/{rel}/{hex}`");
+    let at = blaze_own::text::format(scratch, core::format_args!("tree {k} of the crate list, `<blaze_home>/{rel}/{hex}`"));
     if dir.is_none() {
         *dir = Some(open_home_pack_dir(cx, from, rel, at.as_str(), scratch).map_err(|r| r.0)?);
     }
     let Some(dir) = dir.as_ref() else {
-        return Err(kept(bstd::mem::format_in!(scratch, "{at}: its folder was not opened").as_str()));
+        return Err(kept(blaze_own::text::format(scratch, core::format_args!("{at}: its folder was not opened")).as_str()));
     };
     map_pack_in_dir(cx, dir, row, hex, at.as_str(), heap, scratch).map_err(|r| r.0)
 }
@@ -1107,7 +1107,10 @@ pub(crate) fn names_world<'f>(
 
 #[cfg(test)]
 mod shared_pack_tests {
-    use super::*;
+    use super::{
+        CachedPack, CheckoutCache, ContentId, Frame, PackHome, PackOrigin, PackView, Path,
+        SyncPackDirs, TreeRow, body_source, open_row_shared, scope, seal_body_source,
+    };
     use blaze_fetch::Mode;
     use blaze_fetch::pack::{Builder, Kind as PackKind, Limits as PackLimits};
     use bstd::fs::{Content, Durable};

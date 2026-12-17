@@ -78,7 +78,7 @@ pub(crate) const START_PROFILE: &str = crate::clean::CheckoutEntry::Start.path()
 
 /// Writes [`START_PROFILE`] under the checkout, in place, never synced (as the check's profile).
 pub(crate) fn write_start_profile(cx: &Cx, root: &bstd::fs::Dir<bstd::fs::ReadWrite>, phases: &Phases, frame: &bstd::mem::Frame) -> Result<(), CliError> {
-    let text = bstd::mem::format_in!(frame, "{phases}");
+    let text = blaze_own::text::format(frame, core::format_args!("{phases}"));
     crate::print::ensure_checkout_ignore(cx, root)?;
     root.publish(cx, &bstd::path::Path::new(START_PROFILE)?, bstd::fs::Content::bytes(text.as_bytes()), bstd::fs::Durable::No)?;
     Ok(())
@@ -209,7 +209,7 @@ impl<'n> RunProcs<'n, '_> {
     pub(crate) fn make(&self) -> crate::job_texts::MadeProcs<'n> {
         let (cx, frame, env) = (self.cx, self.frame, self.env);
         let _cx = cx.span("run: the proc-macro runner, made at the first proc-macro call");
-        let said = |what: fmt::Arguments<'_>| -> &'n str { crate::work::held_str(bstd::mem::format_in!(frame, "{}", what).as_str(), frame) };
+        let said = |what: fmt::Arguments<'_>| -> &'n str { crate::work::held_str(blaze_own::text::format(frame, core::format_args!("{}", what)).as_str(), frame) };
         let bytes = match self.snapshot.get(self.graph.at) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return Err(said(format_args!("no proc-macro runner: the unit graph's record is not in the store's snapshot (engine_start.rs `RunProcs`)"))),
@@ -620,7 +620,7 @@ pub(crate) fn command(
             };
             let certs = (crate::env_var(env, "SSL_CERT_FILE")?, crate::env_var(env, "SSL_CERT_DIR")?);
             let fetching = |repo: &str| {
-                let label = bstd::mem::format_in!(cx.frame(), "Fetching {repo}");
+                let label = blaze_own::text::format(cx.frame(), core::format_args!("Fetching {repo}"));
                 status_out.remote_phase(label.as_str(), true);
             };
             let (commit, cached_source, repo) = crate::remote_checkout::resolve_run(
@@ -698,7 +698,7 @@ pub(crate) fn command(
                 let _ = cleanup?;
             }
             let short = sha.get(..7).ok_or(CliError::Text { what: "invalid abbreviated Git object id" })?;
-            let label = bstd::mem::format_in!(cx.frame(), "Building {repo} ({short}) from source");
+            let label = blaze_own::text::format(cx.frame(), core::format_args!("Building {repo} ({short}) from source"));
             status_out.remote_phase(label.as_str(), !cached_source);
         }
         let cap_flags = crate::cap_sandbox::CapCliFlags {
@@ -830,26 +830,26 @@ fn checking_target<'f>(
     frame: &'f bstd::mem::Frame,
 ) -> bstd::mem::String<&'f bstd::mem::Frame> {
     match (flags.select.package, flags.select.bin) {
-        (Some(pkg), Some(bin)) if bin != pkg => return bstd::mem::format_in!(frame, "{pkg} ({bin})"),
-        (Some(pkg), _) => return bstd::mem::format_in!(frame, "{pkg}"),
-        (None, Some(bin)) => return bstd::mem::format_in!(frame, "{bin}"),
+        (Some(pkg), Some(bin)) if bin != pkg => return blaze_own::text::format(frame, core::format_args!("{pkg} ({bin})")),
+        (Some(pkg), _) => return blaze_own::text::format(frame, core::format_args!("{pkg}")),
+        (None, Some(bin)) => return blaze_own::text::format(frame, core::format_args!("{bin}")),
         (None, None) => {}
     }
     if let Some(dir) = flags.dir {
         let trimmed = dir.trim_end_matches(['/', '\\']);
         if !trimmed.is_empty() && trimmed != "." {
-            return bstd::mem::format_in!(frame, "{trimmed}");
+            return blaze_own::text::format(frame, core::format_args!("{trimmed}"));
         }
     }
     if let (Some(env), Ok(name)) = (env, bstd::env::VarName::new("PWD")) {
         if let Ok(Some(pwd)) = env.get(&name) {
             let trimmed = pwd.trim_end_matches(['/', '\\']);
             if let Some(base) = trimmed.rsplit(['/', '\\']).next().filter(|s| !s.is_empty()) {
-                return bstd::mem::format_in!(frame, "{base}");
+                return blaze_own::text::format(frame, core::format_args!("{base}"));
             }
         }
     }
-    bstd::mem::format_in!(frame, "workspace")
+    blaze_own::text::format(frame, core::format_args!("workspace"))
 }
 
 /// Domain for folding a non-whole `CheckScope` into the `RunIds` table's certificate so two
@@ -1692,7 +1692,7 @@ pub(crate) fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     let alloc = bump.alloc();
     let frame = standing.frame;
     let refused = |error: RunIdsError<'_>| {
-        let shown = bstd::mem::format_in!(frame, "{error}").as_str().into();
+        let shown = blaze_own::text::format(frame, core::format_args!("{error}")).as_str().into();
         bstd::error::ignored(error, Ignore::KeptAsWords);
         CliError::Start(StartError::BodyIds { shown })
     };
@@ -1854,7 +1854,7 @@ fn suite_item_delta<'a, 'r: 'a, 'm: 'a>(
     let alloc = bump.alloc();
     let frame = standing.frame;
     let refused = |error: RunIdsError<'_>| {
-        let shown = bstd::mem::format_in!(frame, "{error}").as_str().into();
+        let shown = blaze_own::text::format(frame, core::format_args!("{error}")).as_str().into();
         bstd::error::ignored(error, Ignore::KeptAsWords);
         CliError::Start(StartError::BodyIds { shown })
     };
@@ -2466,15 +2466,15 @@ pub(crate) fn native_image_for_cached<'r>(
                     let refused = |words: &str| crate::engine_native::NativeError::Send {
                         words: crate::work::held_str(words, standing.native.words),
                     };
-                    let hex_buf = bstd::mem::format_in!(frame, "{}", MemoHex(&decoded.key.0.0));
+                    let hex_buf = blaze_own::text::format(frame, core::format_args!("{}", MemoHex(&decoded.key.0.0)));
                     let dir = home_root
                         .open_subpath(cx, &standing.native.fs, crate::run_parent::RECORDS, frame)
-                        .map_err(|why| refused(bstd::mem::format_in!(frame, "the records folder: {why}").as_str()))?;
+                        .map_err(|why| refused(blaze_own::text::format(frame, core::format_args!("the records folder: {why}")).as_str()))?;
                     let file = bstd::path::Path::new(hex_buf.as_str())
-                        .map_err(|why| refused(bstd::mem::format_in!(frame, "{why}").as_str()))?;
+                        .map_err(|why| refused(blaze_own::text::format(frame, core::format_args!("{why}")).as_str()))?;
                     if dir
                         .stat(cx, &file)
-                        .map_err(|why| refused(bstd::mem::format_in!(frame, "{why}").as_str()))?
+                        .map_err(|why| refused(blaze_own::text::format(frame, core::format_args!("{why}")).as_str()))?
                         .is_some()
                     {
                         let hex = crate::work::held_str(hex_buf.as_str(), standing.native.words);
@@ -2666,7 +2666,7 @@ fn mount_lazy_run_ids<'a, 'r: 'a>(
     frame: &bstd::mem::Frame,
 ) -> Result<ReadableRunIds<'a>, crate::run_parent::ParentError> {
     let parsed = RunIds::read_with_snapshot(table_bytes, lazy_snapshot, bump).map_err(|why| {
-        let shown = std::boxed::Box::from(bstd::mem::format_in!(frame, "{why}").as_str());
+        let shown = std::boxed::Box::from(blaze_own::text::format(frame, core::format_args!("{why}")).as_str());
         bstd::error::ignored(why, Ignore::KeptAsWords);
         crate::run_parent::ParentError::BodyIds { shown }
     })?;
@@ -2677,7 +2677,7 @@ fn mount_lazy_run_ids<'a, 'r: 'a>(
     }
     let from = crate::run_ids::ReadsFrom::new(lazy_rows, asked, crate::run_ids::Most::USUAL);
     parsed.reading::<crate::run_ids::Production>(from).map_err(|why| {
-        let shown = std::boxed::Box::from(bstd::mem::format_in!(frame, "{why}").as_str());
+        let shown = std::boxed::Box::from(blaze_own::text::format(frame, core::format_args!("{why}")).as_str());
         bstd::error::ignored(why, Ignore::KeptAsWords);
         crate::run_parent::ParentError::BodyIds { shown }
     })
@@ -2768,7 +2768,7 @@ fn run_program_with(
         (native_res, prefetch)
     };
     let native = native_res.map_err(|error| {
-        let shown = bstd::mem::format_in!(frame, "{error}").as_str().into();
+        let shown = blaze_own::text::format(frame, core::format_args!("{error}")).as_str().into();
         bstd::error::ignored(error, Ignore::KeptAsWords);
         CliError::Start(StartError::Native { shown })
     })?;
@@ -2909,13 +2909,13 @@ fn run_program_with(
         let _span = cx.span("run names: open the names records");
         let crates = run_names::crates_of_by_need(cx, &found, owner, &mut *store, &mut *bodies, &mut *reads, &scope_records, env, dirs_ref, frame, heap)
             .map_err(|error| {
-                let shown = std::boxed::Box::from(bstd::mem::format_in!(frame, "{error}").as_str());
+                let shown = std::boxed::Box::from(blaze_own::text::format(frame, core::format_args!("{error}")).as_str());
                 bstd::error::ignored(error, Ignore::KeptAsWords);
                 crate::run_parent::ParentError::Names { shown }
             })?;
         let records = run_names::names_in(cx, root, crates, procs, seen_ref, impl_shelf, frame)
             .map_err(|error| {
-                let shown = std::boxed::Box::from(bstd::mem::format_in!(frame, "{error}").as_str());
+                let shown = std::boxed::Box::from(blaze_own::text::format(frame, core::format_args!("{error}")).as_str());
                 bstd::error::ignored(error, Ignore::KeptAsWords);
                 crate::run_parent::ParentError::Names { shown }
             })?;
@@ -3002,7 +3002,7 @@ fn run_program_with(
                         blaze_ladder::run::make_one::export_lto::decode_built_lir(bytes.as_slice(), heap.shared())
                             .map(Some)
                             .map_err(|why| {
-                                let shown = bstd::mem::format_in!(frame, "fast-run Stage-B record for {item:?}: {why}").as_str().into();
+                                let shown = blaze_own::text::format(frame, core::format_args!("fast-run Stage-B record for {item:?}: {why}")).as_str().into();
                                 parent(crate::run_parent::ParentError::BodyIds { shown })
                             })
                     },
@@ -3526,7 +3526,7 @@ pub(crate) fn run_tests_status(
             None => dev_profile_settings(cx, root, root_manifest, frame)?,
         };
         if let Some((test, dependency)) = abort_dependency(profile, list, inventory.suites.iter().map(|(_, unit)| unit.at)) {
-            let shown = |at: usize| -> std::boxed::Box<str> { std::boxed::Box::from(bstd::mem::format_in!(frame, "{} {}", list.name(at), list.version(at)).as_str()) };
+            let shown = |at: usize| -> std::boxed::Box<str> { std::boxed::Box::from(blaze_own::text::format(frame, core::format_args!("{} {}", list.name(at), list.version(at))).as_str()) };
             return Err(CliError::Start(StartError::AbortTests { test: shown(test), dependency: shown(dependency) }));
         }
         phases.mark_cx(cx, "test_inventory", frame);
@@ -3723,7 +3723,7 @@ pub(crate) fn run_tests_status(
                     let image = native_image_for_cached(cx, &mut standing, list, closure.as_slice(), false, watch, frame)
                         .map(|image| image.send)
                         .map_err(|error| {
-                            let refusal = crate::work::held_str(bstd::mem::format_in!(frame, "{error}").as_str(), frame);
+                            let refusal = crate::work::held_str(blaze_own::text::format(frame, core::format_args!("{error}")).as_str(), frame);
                             bstd::error::ignored(error, Ignore::SaidInRefusal);
                             refusal
                         });
@@ -3773,11 +3773,13 @@ pub(crate) fn run_tests_status(
                             Ok(image) => image.send,
                             Err(error) => {
                                 let shown = crate::work::held_str(
-                                    bstd::mem::format_in!(
+                                    blaze_own::text::format(
                                         frame,
-                                        "CARGO_BIN_EXE helper `{}/{}` native image: {error}",
-                                        bin_unit.package,
-                                        bin_unit.bin_name
+                                        core::format_args!(
+                                            "CARGO_BIN_EXE helper `{}/{}` native image: {error}",
+                                            bin_unit.package,
+                                            bin_unit.bin_name
+                                        ),
                                     )
                                     .as_str(),
                                     frame,
@@ -3819,7 +3821,7 @@ pub(crate) fn run_tests_status(
                         continue;
                     }
                     let place = crate::test_drive::package_run(checkout, list.env_facts(unit.at), bump)
-                        .map_err(|why| CliError::Start(StartError::test_place(bstd::mem::format_in!(frame, "{why}").as_str())))?;
+                        .map_err(|why| CliError::Start(StartError::test_place(blaze_own::text::format(frame, core::format_args!("{why}")).as_str())))?;
                     let named = cx.span("run names: open the names records");
                     let crates = match scope_records.as_ref() {
                         Some(sr) => run_names::crates_of_by_need(&named, found, run_names::Owner::At(unit.at), &mut *standing.store, &mut facts.bodies, &mut read, sr, &facts.fetch_env, &pack_dirs, frame, heap),

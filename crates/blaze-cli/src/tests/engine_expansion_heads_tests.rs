@@ -12,7 +12,7 @@
 //! tasks of the macro-written fixture freeze as many heads by item as those of its twin written
 //! by hand.
 
-use super::*;
+use super::{Io, Limits, MANIFEST, SimWorld, Status, engine_check, stdout, write};
 
 use super::engine_check_tests::{engine_opts, entries, error_lines, opts};
 use crate::engine_heads::HeadUnits;

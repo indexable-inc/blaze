@@ -9,7 +9,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 fn pair(t: (u32, u32)) -> u32 {
     match t {

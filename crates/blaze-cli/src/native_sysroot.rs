@@ -1962,7 +1962,7 @@ impl Par for SysrootPar<'_> {
             failed.get_or_insert(why);
         }
         if let Some(why) = failed {
-            let words = blaze_own::format_in!(self.shared, "{why}");
+            let words = blaze_own::text::format(self.shared, core::format_args!("{why}"));
             return Err(blaze_scope::resolve::NamesError::OutlineWorker {
                 krate,
                 path: krate,

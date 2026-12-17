@@ -35,10 +35,12 @@ use crate::compile_stats::CompileTopStats;
 use crate::phases::Phases;
 use crate::{CliError, run_names};
 
-use super::error::*;
+use super::error::{ErrorText, ExportCliError, Ignore, LtoCacheFault, box_err, owned_fmt, owned_str};
 use super::report_build_activity;
 use super::walk::{EXPORT_PAR_MIN_MISSES, ExportWalkCounts, walk_remaining_parallel};
-use super::walk_cache::*;
+use super::walk_cache::{
+    RowOutcome, WalkEdgeRecorder, export_lto_machine, flush_dep_body_ir_puts, flush_worker_typed_batches,
+};
 
 /// Virtual reservation for each parallel export LTO worker's reusable scratch frame (reset after
 /// every body, trimmed ONLY when committed exceeds [`EXPORT_LTO_WORKER_TRIM`]). Untouched virtual
@@ -1105,7 +1107,7 @@ impl ExportLtoSyncReader for HomeLtoSyncReader {
             Err(why) => {
                 let mut fault = self.fault.lock();
                 if fault.is_none() {
-                    *fault = Some((key, blaze_own::format_in!(self.shared, "{why}")));
+                    *fault = Some((key, blaze_own::text::format(self.shared, core::format_args!("{why}"))));
                     bstd::error::ignored(why, Ignore::KeptAsWords);
                 } else {
                     bstd::error::ignored(why, Ignore::SnapshotProbe);
@@ -2190,7 +2192,14 @@ mod tests {
 
     use crate::store::plain_place::{Facts, config, open};
 
-    use super::*;
+    use super::{
+        CliLtoRunner, CodeSymbol, EXPORT_LTO_WORKER_KEEP, EXPORT_LTO_WORKER_TRIM, Erased,
+        ExportLtoCache as _, ExportLtoMode, Frame, HomeLtoCache, ItemKey, LtoCacheFault,
+        LtoProducerId, LtoRowResult, NoFallbackLirBuilder, ParDagState, Phases, ResolvedBpg1,
+        RowOutcome, SharedAlloc, Vec, Walk, built_lir_cache_key, builtins_shim, decode_lto_scc_header,
+        export_lto_machine, optimize_export_all_par_with_calls, prepare_export_pgo,
+        reset_lto_worker_scratch, resolve_export_bound_routines, select_export_tier_policy,
+    };
 
     fn empty_bound() -> builtins_shim::Bound {
         use blaze_ladder::front2::source::{Load, LoadedExpansion, Log, Records};

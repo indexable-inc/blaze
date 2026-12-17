@@ -781,13 +781,13 @@ pub(crate) fn format_warm_clang_line<'f>(
 ) -> blaze_own::String<&'f Frame> {
     match outcome {
         blaze_proc_macro::clang_shelf::EnsureOutcome::Hit { shelf_dir } => {
-            bstd::mem::format_in!(frame, "clang shelf ({host}) already present at {shelf_dir}")
+            blaze_own::text::format(frame, core::format_args!("clang shelf ({host}) already present at {shelf_dir}"))
         }
         blaze_proc_macro::clang_shelf::EnsureOutcome::Fetched { shelf_dir, bytes } => {
-            bstd::mem::format_in!(frame, "warmed clang shelf ({host}) at {shelf_dir} ({bytes} bytes verified)")
+            blaze_own::text::format(frame, core::format_args!("warmed clang shelf ({host}) at {shelf_dir} ({bytes} bytes verified)"))
         }
         blaze_proc_macro::clang_shelf::EnsureOutcome::Raced { shelf_dir } => {
-            bstd::mem::format_in!(frame, "clang shelf ({host}) published concurrently at {shelf_dir}")
+            blaze_own::text::format(frame, core::format_args!("clang shelf ({host}) published concurrently at {shelf_dir}"))
         }
     }
 }
@@ -806,15 +806,19 @@ pub(crate) fn format_warm_toolchain_line<'f>(
     frame: &'f Frame,
 ) -> blaze_own::String<&'f Frame> {
     if status == Status::OK {
-        bstd::mem::format_in!(
+        blaze_own::text::format(
             frame,
-            "warmed toolchain {tc_prefix} ({host}): {entered} of {tasks} task(s) entered, {puts} record(s) put"
+            core::format_args!(
+                "warmed toolchain {tc_prefix} ({host}): {entered} of {tasks} task(s) entered, {puts} record(s) put"
+            ),
         )
     } else {
-        bstd::mem::format_in!(
+        blaze_own::text::format(
             frame,
-            "warm-toolchain {tc_prefix} ({host}) failed (exit {}): {entered} of {tasks} task(s) entered, {puts} record(s) put",
-            status.0
+            core::format_args!(
+                "warm-toolchain {tc_prefix} ({host}) failed (exit {}): {entered} of {tasks} task(s) entered, {puts} record(s) put",
+                status.0
+            ),
         )
     }
 }
@@ -969,7 +973,7 @@ pub(crate) fn warm_toolchain(
     let ws_dir = home.dir().subdir(&Path::new(rel_ws)?);
     let abs_at = match home_root {
         Some(root) => root.format_subpath(rel_ws, &request),
-        None => bstd::mem::format_in!(&request, "{}/{rel_ws}", blaze_paths::ROOT),
+        None => blaze_own::text::format(&request, core::format_args!("{}/{rel_ws}", blaze_paths::ROOT)),
     };
     let located = crate::run_package::Located { root: ws_dir, at: work::held_str(abs_at.as_str(), &request), member: "", manifest: None, source_tree: None };
     edge_at(cx, fs, env, net, host, out, err, phases, heap, &flags, None, Some(located), &request, |edge, phases| {
@@ -1683,16 +1687,16 @@ fn edge_at<'l, R>(
     phases.mark_cx(cx, "open checkout: the host's facts and the tools' producers", frame);
     // The fetch environment's facts, read at the edge as `check` reads them (main.rs).
     let cargo_home = match (var("CARGO_HOME")?, var("HOME")?) {
-        (Some(cargo), _) => Some(bstd::mem::format_in!(frame, "{cargo}")),
-        (None, Some(home)) => Some(bstd::mem::format_in!(frame, "{}/.cargo", home.trim_end_matches('/'))),
+        (Some(cargo), _) => Some(blaze_own::text::format(frame, core::format_args!("{cargo}"))),
+        (None, Some(home)) => Some(blaze_own::text::format(frame, core::format_args!("{}/.cargo", home.trim_end_matches('/')))),
         (None, None) => None,
     };
     // The running blaze's own folder, as the host names its file (bstd `Host::exe`).
     let exe_dir = match host.exe() {
         Err(missing) => Err(crate::fetch::ExeDirWhy::Unknown(missing)),
         Ok(exe) => match exe.rsplit_once('/') {
-            Some(("", _)) => Ok(bstd::mem::format_in!(frame, "/")),
-            Some((dir, _)) => Ok(bstd::mem::format_in!(frame, "{dir}")),
+            Some(("", _)) => Ok(blaze_own::text::format(frame, core::format_args!("/"))),
+            Some((dir, _)) => Ok(blaze_own::text::format(frame, core::format_args!("{dir}"))),
             None => Err(crate::fetch::ExeDirWhy::NotUtf8),
         },
     };
@@ -1763,8 +1767,8 @@ fn edge_at<'l, R>(
     // a finding's link is this root joined with its checkout-relative path. A simulated world
     // has no root on disk: the folder as given.
     let shown_root = match place.served.root_text() {
-        Some(root) => bstd::mem::format_in!(frame, "{root}"),
-        None => bstd::mem::format_in!(frame, "{}", flags.dir.unwrap_or(".")),
+        Some(root) => blaze_own::text::format(frame, core::format_args!("{root}")),
+        None => blaze_own::text::format(frame, core::format_args!("{}", flags.dir.unwrap_or("."))),
     };
     let mut shown = print::Shown::new(caps, view, shown_root.as_str(), frame);
     shown.command = flags.rerun_command_in(frame);
@@ -3621,7 +3625,7 @@ pub(crate) fn apply_cert_dep_probe_snapshot(
 
 /// Prefix for CAS GC roots pinning a `--jit` binary's checked answer: `jit.<16-hex(cert)>`.
 fn jit_cert_root_prefix<'f>(cert: blaze_ids::ContentId, frame: &'f Frame) -> bstd::mem::String<&'f Frame> {
-    bstd::mem::format_in!(frame, "jit.{}", blaze_hex::Hex(&cert.0[..8]))
+    blaze_own::text::format(frame, core::format_args!("jit.{}", blaze_hex::Hex(&cert.0[..8])))
 }
 
 /// Copies a named CAS root record (`src_name`) under a new root name (`dst_name`) with
@@ -3669,22 +3673,22 @@ pub(crate) fn pin_jit_cert_roots(
     frame: &bstd::mem::Frame,
 ) -> Result<(), CliError> {
     let prefix = jit_cert_root_prefix(cert, frame);
-    let answer_dst = bstd::mem::format_in!(frame, "{}.{}", prefix.as_str(), crate::engine_answer::ANSWER_ROOT);
-    let reach_dst = bstd::mem::format_in!(frame, "{}.{}", prefix.as_str(), crate::engine_answer::REACH_ROOT);
+    let answer_dst = blaze_own::text::format(frame, core::format_args!("{}.{}", prefix.as_str(), crate::engine_answer::ANSWER_ROOT));
+    let reach_dst = blaze_own::text::format(frame, core::format_args!("{}.{}", prefix.as_str(), crate::engine_answer::REACH_ROOT));
     let pinned_answer;
     if let Some(src_root) = answer_root {
-        let answer_src = bstd::mem::format_in!(frame, "{src_root}.{}", crate::engine_answer::ANSWER_ROOT);
+        let answer_src = blaze_own::text::format(frame, core::format_args!("{src_root}.{}", crate::engine_answer::ANSWER_ROOT));
         pinned_answer = copy_named_cas_root(lent, answer_src.as_str(), answer_dst.as_str(), frame)?;
-        let reach_src = bstd::mem::format_in!(frame, "{src_root}.{}", crate::engine_answer::REACH_ROOT);
+        let reach_src = blaze_own::text::format(frame, core::format_args!("{src_root}.{}", crate::engine_answer::REACH_ROOT));
         let copied_unsharded = copy_named_cas_root(lent, reach_src.as_str(), reach_dst.as_str(), frame)?;
         if !copied_unsharded {
-            let delta_src = bstd::mem::format_in!(frame, "{src_root}.{}.delta", crate::engine_answer::REACH_ROOT);
-            let delta_dst = bstd::mem::format_in!(frame, "{}.{}.delta", prefix.as_str(), crate::engine_answer::REACH_ROOT);
+            let delta_src = blaze_own::text::format(frame, core::format_args!("{src_root}.{}.delta", crate::engine_answer::REACH_ROOT));
+            let delta_dst = blaze_own::text::format(frame, core::format_args!("{}.{}.delta", prefix.as_str(), crate::engine_answer::REACH_ROOT));
             let _ = copy_named_cas_root(lent, delta_src.as_str(), delta_dst.as_str(), frame)?;
             for shard in 0..crate::engine_answer::REACH_SHARDS_MOST {
-                let shard_src = bstd::mem::format_in!(frame, "{src_root}.{}.{shard:02x}", crate::engine_answer::REACH_ROOT);
+                let shard_src = blaze_own::text::format(frame, core::format_args!("{src_root}.{}.{shard:02x}", crate::engine_answer::REACH_ROOT));
                 if lent.root_named(shard_src.as_str()).is_some() {
-                    let shard_dst = bstd::mem::format_in!(frame, "{}.{}.{shard:02x}", prefix.as_str(), crate::engine_answer::REACH_ROOT);
+                    let shard_dst = blaze_own::text::format(frame, core::format_args!("{}.{}.{shard:02x}", prefix.as_str(), crate::engine_answer::REACH_ROOT));
                     let _ = copy_named_cas_root(lent, shard_src.as_str(), shard_dst.as_str(), frame)?;
                 }
             }
@@ -3724,14 +3728,14 @@ pub(crate) fn renew_jit_cert_roots(lent: &crate::store::CommandLent, cert: blaze
     };
     let prefix = jit_cert_root_prefix(cert, frame);
     renew(prefix.as_str());
-    let answer_name = bstd::mem::format_in!(frame, "{}.{}", prefix.as_str(), crate::engine_answer::ANSWER_ROOT);
+    let answer_name = blaze_own::text::format(frame, core::format_args!("{}.{}", prefix.as_str(), crate::engine_answer::ANSWER_ROOT));
     let answer_live = renew(answer_name.as_str());
-    let reach_name = bstd::mem::format_in!(frame, "{}.{}", prefix.as_str(), crate::engine_answer::REACH_ROOT);
+    let reach_name = blaze_own::text::format(frame, core::format_args!("{}.{}", prefix.as_str(), crate::engine_answer::REACH_ROOT));
     if !renew(reach_name.as_str()) {
-        let delta_name = bstd::mem::format_in!(frame, "{}.{}.delta", prefix.as_str(), crate::engine_answer::REACH_ROOT);
+        let delta_name = blaze_own::text::format(frame, core::format_args!("{}.{}.delta", prefix.as_str(), crate::engine_answer::REACH_ROOT));
         renew(delta_name.as_str());
         for shard in 0..crate::engine_answer::REACH_SHARDS_MOST {
-            let shard_name = bstd::mem::format_in!(frame, "{}.{}.{shard:02x}", prefix.as_str(), crate::engine_answer::REACH_ROOT);
+            let shard_name = blaze_own::text::format(frame, core::format_args!("{}.{}.{shard:02x}", prefix.as_str(), crate::engine_answer::REACH_ROOT));
             renew(shard_name.as_str());
         }
     }
@@ -3772,15 +3776,15 @@ pub(crate) fn open_pinned_standing<R>(
     let workers = NonZeroU32::new(cores).unwrap_or(NonZeroU32::MIN);
     let producers = crate::producers::table_with_reflect_patches(host.build_id()?.as_bytes(), reflect_patches).map_err(|what| CliError::Text { what })?;
     let cargo_home_buf = match manifest_cargo_home {
-        Some(c) => Some(bstd::mem::format_in!(frame, "{c}")),
-        None => user_home.map(|h| bstd::mem::format_in!(frame, "{}/.cargo", h.trim_end_matches('/'))),
+        Some(c) => Some(blaze_own::text::format(frame, core::format_args!("{c}"))),
+        None => user_home.map(|h| blaze_own::text::format(frame, core::format_args!("{}/.cargo", h.trim_end_matches('/')))),
     };
     // The running blaze's own folder, as the host names its file (bstd `Host::exe`).
     let exe_dir = match host.exe() {
         Err(missing) => Err(crate::fetch::ExeDirWhy::Unknown(missing)),
         Ok(exe) => match exe.rsplit_once('/') {
-            Some(("", _)) => Ok(bstd::mem::format_in!(frame, "/")),
-            Some((dir, _)) => Ok(bstd::mem::format_in!(frame, "{dir}")),
+            Some(("", _)) => Ok(blaze_own::text::format(frame, core::format_args!("/"))),
+            Some((dir, _)) => Ok(blaze_own::text::format(frame, core::format_args!("{dir}"))),
             None => Err(crate::fetch::ExeDirWhy::NotUtf8),
         },
     };
@@ -4148,7 +4152,7 @@ impl<'a> SelectionProbe<'a> {
     fn listings_match(&self, leaves: &sweep::Leaves<'_>, dir: &str, paths: &[&str], frame: &Frame) -> Result<bool, CliError> {
         let slash = if dir.is_empty() { "" } else { "/" };
         for path in paths {
-            let full = bstd::mem::format_in!(frame, "{dir}{slash}{path}");
+            let full = blaze_own::text::format(frame, core::format_args!("{dir}{slash}{path}"));
             if let Some(row) = selection_leaf(leaves, sweep::LeafKind::Listing, full.as_str()) {
                 if !self.matches(row, full.as_str())? {
                     return Ok(false);
@@ -4320,7 +4324,7 @@ fn try_test_selection_from_stored<'f>(
             if dir.is_empty() {
                 continue;
             }
-            let manifest = bstd::mem::format_in!(frame, "{dir}/Cargo.toml");
+            let manifest = blaze_own::text::format(frame, core::format_args!("{dir}/Cargo.toml"));
             if !probe.manifest_matches(&leaves, manifest.as_str())? {
                 all_selected_valid = false;
                 break;
@@ -4351,7 +4355,7 @@ fn selection_roots<'f, I: IntoIterator<Item = (std::string::String, blaze_cas::K
     frame: &'f Frame,
 ) -> impl Iterator<Item = bstd::mem::String<&'f Frame>> {
     let whole = crate::engine_answer::root_name(checkout, frame);
-    let prefix = bstd::mem::format_in!(frame, "{}.s.", whole.as_str());
+    let prefix = blaze_own::text::format(frame, core::format_args!("{}.s.", whole.as_str()));
     let scoped = core::iter::once_with(move || {
         let mut names = GuardedVec::new_in(frame.arena().alloc());
         for (name, _) in roots() {
@@ -4359,7 +4363,7 @@ fn selection_roots<'f, I: IntoIterator<Item = (std::string::String, blaze_cas::K
                 if !rest.is_empty()
                     && !rest.contains('.')
                 {
-                    names.push(bstd::mem::format_in!(frame, "{}", name.as_str()));
+                    names.push(blaze_own::text::format(frame, core::format_args!("{}", name.as_str())));
                 }
             }
         }
@@ -4406,7 +4410,7 @@ fn selection_probes_whole_before_enumerating_scopes() {
     assert_eq!(candidates.next(), Some(whole.clone()));
     assert!(!enumerated.get());
     for suffix in ["a", "b"] {
-        let expected = bstd::mem::format_in!(&frame, "{}.s.{suffix}", whole.as_str());
+        let expected = blaze_own::text::format(&frame, core::format_args!("{}.s.{suffix}", whole.as_str()));
         assert_eq!(candidates.next(), Some(expected));
     }
     assert!(candidates.next().is_none());
@@ -4544,7 +4548,7 @@ fn try_test_target_selection_from_stored<'f>(
                 if dir.is_empty() {
                     continue;
                 }
-                let manifest = bstd::mem::format_in!(frame, "{dir}/Cargo.toml");
+                let manifest = blaze_own::text::format(frame, core::format_args!("{dir}/Cargo.toml"));
                 if !probe.manifest_matches(&leaves, manifest.as_str())? {
                     return Ok(None);
                 }
@@ -4796,7 +4800,7 @@ fn try_bin_selection_from_stored<'f>(
                 }
             }
         } else if !dir.is_empty() {
-            let member_manifest = bstd::mem::format_in!(frame, "{dir}/Cargo.toml");
+            let member_manifest = blaze_own::text::format(frame, core::format_args!("{dir}/Cargo.toml"));
             if !probe.manifest_matches(&leaves, member_manifest.as_str())? {
                 return Ok(None);
             }
@@ -4814,11 +4818,11 @@ fn try_bin_selection_from_stored<'f>(
         let manifest_str: &'f str = if dir.is_empty() {
             "Cargo.toml"
         } else {
-            frame.alloc_str(bstd::mem::format_in!(frame, "{dir}/Cargo.toml").as_str())
+            frame.alloc_str(blaze_own::text::format(frame, core::format_args!("{dir}/Cargo.toml")).as_str())
         };
         let edition_str: &'f str = match unit.edition.blaze {
             Some(blaze) => blaze.manifest(),
-            None => frame.alloc_str(bstd::mem::format_in!(frame, "{}", unit.edition.syntax).as_str()),
+            None => frame.alloc_str(blaze_own::text::format(frame, core::format_args!("{}", unit.edition.syntax)).as_str()),
         };
         return Ok(Some(crate::run_package::Program {
             package: frame.alloc_str(pkg),
@@ -5365,13 +5369,15 @@ pub(crate) fn stats_line<'f>(checked: &Checked, in_main_ns: u64, frame: &'f Fram
     let certificate = if checked.certified { "stood" } else { "missed" };
     let ms = in_main_ns / 1_000_000;
     let micros = (in_main_ns / 1_000) % 1_000;
-    bstd::mem::format_in!(
+    blaze_own::text::format(
         frame,
-        "blaze: {} of {} task(s) entered, {} record(s) put, {} page(s) written, bodies_checked={}, bodies_skipped_unreachable={}, certificate {certificate}; {ms}.{micros:03} ms in main; {}; {}{}",
-        checked.entered, checked.tasks, checked.puts, checked.pages_written,
-        checked.bodies_checked, checked.bodies_skipped_unreachable,
-        print::reflect_patch_stats_line(checked.reflect_patches), print::PROFILE,
-        crate::phases::SwarmStats,
+        core::format_args!(
+            "blaze: {} of {} task(s) entered, {} record(s) put, {} page(s) written, bodies_checked={}, bodies_skipped_unreachable={}, certificate {certificate}; {ms}.{micros:03} ms in main; {}; {}{}",
+            checked.entered, checked.tasks, checked.puts, checked.pages_written,
+            checked.bodies_checked, checked.bodies_skipped_unreachable,
+            print::reflect_patch_stats_line(checked.reflect_patches), print::PROFILE,
+            crate::phases::SwarmStats,
+        ),
     )
 }
 
@@ -6245,9 +6251,9 @@ fn check_live_from<'f, 's: 'f>(
     // The scope has joined. Its live counts include the phase that failed before merge.
     // Use the caller's heap here: a full request frame can itself be the reason for the stop.
     let mut text = match (active, board.stage()) {
-        (Some(phase), _) => bstd::mem::format_in!(heap.alloc(), "failed in phase {:?} wave {}: {error}\n", phase.stage, phase.wave),
-        (None, Some(stage)) => bstd::mem::format_in!(heap.alloc(), "failed after stage {stage:?}: {error}\n"),
-        (None, None) => bstd::mem::format_in!(heap.alloc(), "failed before the first stage: {error}\n"),
+        (Some(phase), _) => blaze_own::text::format(heap.alloc(), core::format_args!("failed in phase {:?} wave {}: {error}\n", phase.stage, phase.wave)),
+        (None, Some(stage)) => blaze_own::text::format(heap.alloc(), core::format_args!("failed after stage {stage:?}: {error}\n")),
+        (None, None) => blaze_own::text::format(heap.alloc(), core::format_args!("failed before the first stage: {error}\n")),
     };
     let formatted = (|| -> fmt::Result {
         if let CliError::EngineCheck(EngineCheckError::ReadyRefused(why)) = &error {
@@ -6472,12 +6478,12 @@ fn open_fallback_base<'m, 'f: 'm, 'a, D: blaze_core::Driver, S: crate::store::Sh
     }
     // A candidate's graph can omit the requested package altogether. Compare
     // all directories with the same set of checkout roots from today's layout.
-    let target_suffix = (!target.is_host()).then(|| bstd::mem::format_in!(frame, ".t.{}", target.as_str()));
+    let target_suffix = (!target.is_host()).then(|| blaze_own::text::format(frame, core::format_args!(".t.{}", target.as_str())));
     let base_root = match target_suffix.as_ref() {
         Some(suffix) => whole_root.strip_suffix(suffix.as_str()).unwrap_or(whole_root),
         None => whole_root,
     };
-    let scoped_prefix = bstd::mem::format_in!(frame, "{base_root}.s.");
+    let scoped_prefix = blaze_own::text::format(frame, core::format_args!("{base_root}.s."));
     let mut scoped_names: GuardedVec<'f, bstd::mem::String<&'f Frame>> = GuardedVec::new_in(frame.arena().alloc());
     for (name, _) in lent.roots() {
         let name_str = name.as_str();
@@ -6494,7 +6500,7 @@ fn open_fallback_base<'m, 'f: 'm, 'a, D: blaze_core::Driver, S: crate::store::Sh
             continue;
         };
         if !scope_hex.is_empty() && !scope_hex.contains('.') {
-            scoped_names.push(bstd::mem::format_in!(frame, "{name_str}"));
+            scoped_names.push(blaze_own::text::format(frame, core::format_args!("{name_str}")));
         }
     }
     let mut ranked = GuardedVec::new_in(frame.arena().alloc());
@@ -7428,18 +7434,18 @@ fn checking<'f, 's: 'f>(
     let mut scripts = made_boxed(heap, || ScriptsStage::new(frame));
     scripts.status_view = script_sweep.as_ref().map(crate::engine_script_reads::CheckoutSweep::view);
     let aux_read_root = if own_whole { whole_root.as_str() } else { answer_root.as_str() };
-    let grains_root = bstd::mem::format_in!(frame, "{answer_root}.grains");
-    let members_root = bstd::mem::format_in!(frame, "{answer_root}.members");
+    let grains_root = blaze_own::text::format(frame, core::format_args!("{answer_root}.grains"));
+    let members_root = blaze_own::text::format(frame, core::format_args!("{answer_root}.members"));
     let (grains_record, members_record) = if base == crate::engine_ready_edit::StoredBase::OtherCheckout {
         (base_aux.grains, base_aux.members)
     } else {
-        let read_grains_root = bstd::mem::format_in!(frame, "{aux_read_root}.grains");
+        let read_grains_root = blaze_own::text::format(frame, core::format_args!("{aux_read_root}.grains"));
         let grains = store.named(read_grains_root.as_str())?.filter(|keys| keys.len() == 32).map(|keys| {
             let mut id = [0u8; 32];
             id.copy_from_slice(keys);
             blaze_drive::Key(blaze_ids::ContentId(id))
         });
-        let read_members_root = bstd::mem::format_in!(frame, "{aux_read_root}.members");
+        let read_members_root = blaze_own::text::format(frame, core::format_args!("{aux_read_root}.members"));
         let members = store.named(read_members_root.as_str())?.filter(|keys| keys.len() == 32).map(|keys| {
             let mut id = [0u8; 32];
             id.copy_from_slice(keys);
@@ -9046,7 +9052,7 @@ fn checking<'f, 's: 'f>(
         puts += heads.put_listings(cx, &mut store, &mut *ledger, Stage::Heads)?;
         puts += upstream.world.commit(cx, &mut store, names.as_ref(), &mut *ledger)?;
         puts += upstream.globals.commit(cx, &mut store)?;
-        let read_world = bstd::mem::format_in!(frame, "{aux_read_root}.world");
+        let read_world = blaze_own::text::format(frame, core::format_args!("{aux_read_root}.world"));
         let prior_world = pointer.as_ref().filter(|_| !invalid_heads).map(|p| p.root);
         let (previous, verified_frames) = publish::reopen(cx, &mut store, read_world.as_str(), prior_world, alloc)?;
         // Both drivers fold paged answers into the same Work overlay. A script
@@ -9344,7 +9350,7 @@ fn checking<'f, 's: 'f>(
             }
             Some(Err(error)) if jit.is_none() && missing_carried_save_payload(&error, stored.is_some(), |name| kept_answer.records.contains_key(&name)) =>
             {
-                let warning = bstd::mem::format_in!(frame, "stored answer save skipped: {error}\n");
+                let warning = blaze_own::text::format(frame, core::format_args!("stored answer save skipped: {error}\n"));
                 bstd::error::ignored(error, Ignore::SaveSkipped);
                 err.write_all(cx, warning.as_bytes())?;
                 (crate::engine_answer::Saved::default(), true)
@@ -9365,7 +9371,7 @@ fn checking<'f, 's: 'f>(
         // re-pin the standing key from `aux_read_root` on scoped `own_whole` / `OtherCheckout` runs.
         let same_own_root = !fresh && !own_whole && !own_scoped && base != crate::engine_ready_edit::StoredBase::OtherCheckout;
         if !save_skipped {
-            let root = bstd::mem::format_in!(frame, "{answer_root}.world");
+            let root = blaze_own::text::format(frame, core::format_args!("{answer_root}.world"));
             let index = publish::frame_index_key(saved.root);
             let retained = carry && prior_world == Some(saved.root)
                 && store.named(root.as_str())?.map_or(false, |keys| publish::same_directory(keys, saved.root, index, &frames))
@@ -9966,8 +9972,8 @@ fn lines_of<'a, 'f>(
                         }
                         Why::NotBuilt | Why::Panicked { .. } | Why::Refused { .. } | Why::Changed => {
                             let words = match failed.words {
-                                Some(words) => bstd::mem::format_in!(frame, "{}: {words}", failed.failure),
-                                None => bstd::mem::format_in!(frame, "{}", failed.failure),
+                                Some(words) => blaze_own::text::format(frame, core::format_args!("{}: {words}", failed.failure)),
+                                None => blaze_own::text::format(frame, core::format_args!("{}", failed.failure)),
                             };
                             lines.note(*name, crate::engine_lines::Class::Failure, words.as_bytes());
                         }
@@ -9981,7 +9987,7 @@ fn lines_of<'a, 'f>(
                 Err(why) => {
                     let path = slot_str(&one.path, Some(*name), "lines_of")?;
                     let failure = blaze_drive::TaskFailure { name: *name, why: *why };
-                    lines.note(*name, crate::engine_lines::Class::Failure, bstd::mem::format_in!(frame, "`{path}`: its outline failed: {failure}").as_bytes());
+                    lines.note(*name, crate::engine_lines::Class::Failure, blaze_own::text::format(frame, core::format_args!("`{path}`: its outline failed: {failure}")).as_bytes());
                 }
             }
         }
@@ -9999,7 +10005,7 @@ fn lines_of<'a, 'f>(
                 .find(|r| list.root(*r).strip_prefix("/0/").map_or(false, |root| root.rsplit_once('/').map_or("", |(directory, _)| directory) == directory))
                 .map(|r| list.package(r))
         }).unwrap_or("?");
-        lines.note(target.root, crate::engine_lines::Class::Told, bstd::mem::format_in!(frame, "bin `{target_name}` of package `{package}` is not built: its required feature is off; {} file(s) not checked", target.files).as_bytes());
+        lines.note(target.root, crate::engine_lines::Class::Told, blaze_own::text::format(frame, core::format_args!("bin `{target_name}` of package `{package}` is not built: its required feature is off; {} file(s) not checked", target.files)).as_bytes());
     }
     // The ready path walks nothing: each skipped target's note as the last request printed it,
     // the Told entries of the last record's `FileItems` blocks (only the tail writes a file's
@@ -10053,7 +10059,7 @@ fn lines_of<'a, 'f>(
     // None on the ready path: such a script's row is owed (engine_scripts.rs: `buffer.owed`),
     // and `choose_driver` refuses an answer that owes (the phase path enters it and says it again).
     for (name, why) in scripts.unkept() {
-        lines.note(name, crate::engine_lines::Class::Told, bstd::mem::format_in!(frame, "{}", crate::engine_scripts::UnkeptWords(name, why)).as_bytes());
+        lines.note(name, crate::engine_lines::Class::Told, blaze_own::text::format(frame, core::format_args!("{}", crate::engine_scripts::UnkeptWords(name, why))).as_bytes());
     }
     Ok(Made { lines, unprinted, first_unprinted, standing_bodies_whole, unused_dep_keys })
 }
@@ -10102,7 +10108,7 @@ fn print_answer<'m, 'f, 'a>(
     let (tally, (lines_key, lines_bytes)) = view_slot.render(cx, root, store, lines, rows, shown, frame, out)?;
     let unchecked = tally.unchecked;
     if bodies.ownerless > 0 {
-        print::note(cx, bstd::mem::format_in!(frame, "{} body(ies) in files no member crate's records hold were not checked (engine_bodies.rs)", bodies.ownerless).as_str(), shown, frame, out)?;
+        print::note(cx, blaze_own::text::format(frame, core::format_args!("{} body(ies) in files no member crate's records hold were not checked (engine_bodies.rs)", bodies.ownerless)).as_str(), shown, frame, out)?;
     }
     if unprinted > 0 {
         // The first by its kind and its file's path (the row's file: an outline's name).
@@ -10116,14 +10122,14 @@ fn print_answer<'m, 'f, 'a>(
         let (kind, path) = first.unwrap_or((Kind::BodyCheck, "?"));
         print::note(
             cx,
-            bstd::mem::format_in!(frame, "{unprinted} task(s) with findings, or failed, have no block in the lines record (engine_check.rs `check`, engine_lines.rs: no printer writes their kind, or the last request's record lacks it): they are not printed here; first: a {kind:?} task of `{path}`").as_str(),
+            blaze_own::text::format(frame, core::format_args!("{unprinted} task(s) with findings, or failed, have no block in the lines record (engine_check.rs `check`, engine_lines.rs: no printer writes their kind, or the last request's record lacks it): they are not printed here; first: a {kind:?} task of `{path}`")).as_str(),
             shown,
             frame,
             out,
         )?;
     }
     if let Some(why) = unreadable {
-        print::note(cx, bstd::mem::format_in!(frame, "{why}").as_str(), shown, frame, out)?;
+        print::note(cx, blaze_own::text::format(frame, core::format_args!("{why}")).as_str(), shown, frame, out)?;
     }
     // Types and borrows are checked whole when every body of the answer was: those entered now
     // (engine_bodies.rs `whole`) and those that stand (`standing_bodies_whole`, above).
@@ -10159,32 +10165,32 @@ fn print_answer<'m, 'f, 'a>(
         (false, _) => None,
     };
     if let Some(t) = oracle {
-        print::note(cx, bstd::mem::format_in!(frame, "names oracle: {} cell(s) compared in {} crate(s), {} disagreement(s) ({} cell difference(s), {} crate(s) whose names records disagree); {} name(s) compared against the names records, {} glob-reached not asked; {} wait(s), {} hop(s), {} module(s); {} crate(s) not compared", t.cells, t.crates, t.disagreements(), t.differences, t.link_differ, t.link_names, t.link_capped, t.waits, t.hops, t.modules, t.not_compared).as_str(), shown, frame, out)?;
+        print::note(cx, blaze_own::text::format(frame, core::format_args!("names oracle: {} cell(s) compared in {} crate(s), {} disagreement(s) ({} cell difference(s), {} crate(s) whose names records disagree); {} name(s) compared against the names records, {} glob-reached not asked; {} wait(s), {} hop(s), {} module(s); {} crate(s) not compared", t.cells, t.crates, t.disagreements(), t.differences, t.link_differ, t.link_names, t.link_capped, t.waits, t.hops, t.modules, t.not_compared)).as_str(), shown, frame, out)?;
         if let Some(stage) = names {
             let (listed, more) = stage.oracle_listed();
             for line in listed {
-                print::note(cx, bstd::mem::format_in!(frame, "names oracle disagreement: {line}").as_str(), shown, frame, out)?;
+                print::note(cx, blaze_own::text::format(frame, core::format_args!("names oracle disagreement: {line}")).as_str(), shown, frame, out)?;
             }
             if more > 0 {
-                print::note(cx, bstd::mem::format_in!(frame, "names oracle: {more} more disagreement(s) counted, not listed (the first {} are; a crate's check keeps its first 8 cells)", crate::engine_names::ORACLE_LISTED).as_str(), shown, frame, out)?;
+                print::note(cx, blaze_own::text::format(frame, core::format_args!("names oracle: {more} more disagreement(s) counted, not listed (the first {} are; a crate's check keeps its first 8 cells)", crate::engine_names::ORACLE_LISTED)).as_str(), shown, frame, out)?;
             }
             // `--block-scopes=bodies` (D189): its count line always, then its verdicts.
             if let Some(b) = t.blocks {
-                print::note(cx, bstd::mem::format_in!(frame, "names oracle: {b}").as_str(), shown, frame, out)?;
+                print::note(cx, blaze_own::text::format(frame, core::format_args!("names oracle: {b}")).as_str(), shown, frame, out)?;
                 let (listed, more) = stage.blocks_listed();
                 for line in listed {
-                    print::note(cx, bstd::mem::format_in!(frame, "names oracle disagreement: {line}").as_str(), shown, frame, out)?;
+                    print::note(cx, blaze_own::text::format(frame, core::format_args!("names oracle disagreement: {line}")).as_str(), shown, frame, out)?;
                 }
                 if more > 0 {
-                    print::note(cx, bstd::mem::format_in!(frame, "names oracle: {more} more block-scopes verdict(s) not listed (the first {} are)", crate::engine_names::ORACLE_LISTED).as_str(), shown, frame, out)?;
+                    print::note(cx, blaze_own::text::format(frame, core::format_args!("names oracle: {more} more block-scopes verdict(s) not listed (the first {} are)", crate::engine_names::ORACLE_LISTED)).as_str(), shown, frame, out)?;
                 }
             }
             for krate in stage.oracle_missed() {
-                print::note(cx, bstd::mem::format_in!(frame, "names oracle: crate `{krate}` was not compared (failed or refused before its check reported)").as_str(), shown, frame, out)?;
+                print::note(cx, blaze_own::text::format(frame, core::format_args!("names oracle: crate `{krate}` was not compared (failed or refused before its check reported)")).as_str(), shown, frame, out)?;
             }
         }
         if let Some(finding) = t.finding() {
-            print::note(cx, bstd::mem::format_in!(frame, "{finding}").as_str(), shown, frame, out)?;
+            print::note(cx, blaze_own::text::format(frame, core::format_args!("{finding}")).as_str(), shown, frame, out)?;
         }
     }
     let status = match oracle.and_then(|t| t.finding()) {
@@ -10283,10 +10289,10 @@ fn certified<'m, 'f, D: blaze_core::Driver, S: crate::store::Sharing>(
     let mut names = Vec::with_capacity_in(7, frame);
     if !adopted {
         journal_counts.written = crate::journal_checkpoint::after_certificate(cx, store, answer_root, pointer.key, chosen, now_places.stored(), crate::journal_checkpoint::DUE_EVENTS, frame)?;
-        names.push(bstd::mem::format_in!(frame, "{answer_root}.world"));
+        names.push(blaze_own::text::format(frame, core::format_args!("{answer_root}.world")));
         names.push(blaze_own::String::from_str_in(answer_root, frame));
-        names.push(bstd::mem::format_in!(frame, "{}.{}", answer_root, crate::engine_answer::REACH_ROOT));
-        names.push(bstd::mem::format_in!(frame, "{}.{}", answer_root, crate::engine_answer::ANSWER_ROOT));
+        names.push(blaze_own::text::format(frame, core::format_args!("{}.{}", answer_root, crate::engine_answer::REACH_ROOT)));
+        names.push(blaze_own::text::format(frame, core::format_args!("{}.{}", answer_root, crate::engine_answer::ANSWER_ROOT)));
         names.push(crate::journal_checkpoint::name(answer_root, frame));
     }
     if view_hit {
@@ -10335,7 +10341,7 @@ fn certificate_checked(
     let tail = tally.tail.line(tally.listed, frame);
     let reflect_patches = blaze_proc_macro::comptime_patch::ComptimePatchStats::default();
     let patch_stats = print::reflect_patch_stats_line(reflect_patches);
-    let text = bstd::mem::format_in!(frame, "driver: certificate\ncertificate stood: nothing the stored answer read moved; no task entered, no page read (the lines record alone), nothing written but the roots renewed (and the journal's checkpoint when due)\n{sweep_counts}\n{journal_counts}\n{cleanup}\n{tail}\n{phases}\n{patch_stats}\n");
+    let text = blaze_own::text::format(frame, core::format_args!("driver: certificate\ncertificate stood: nothing the stored answer read moved; no task entered, no page read (the lines record alone), nothing written but the roots renewed (and the journal's checkpoint when due)\n{sweep_counts}\n{journal_counts}\n{cleanup}\n{tail}\n{phases}\n{patch_stats}\n"));
     if ignore == CheckoutIgnore::Ensure {
         crate::print::ensure_checkout_ignore(cx, root)?;
     }
@@ -15504,7 +15510,7 @@ pub(crate) mod stack_probe {
     #[inline(never)]
     fn here() -> usize {
         let local = 0u8;
-        core::hint::black_box(&raw const local) as usize
+        core::hint::black_box(&raw const local).addr()
     }
 
     /// `stage` was entered here; the lowest entry of each stage is kept.
@@ -16603,7 +16609,7 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
     if toolchain != blaze_toolchain::PINNED {
         let hex_bytes = crate::fetch::key_hex(&blaze_ids::ContentId(toolchain.0));
         let Ok(hex) = core::str::from_utf8(&hex_bytes) else { return Ok(None) };
-        let manifest_rel = bstd::mem::format_in!(frame, "{}/{hex}", blaze_paths::home::names::TOOLCHAIN);
+        let manifest_rel = blaze_own::text::format(frame, core::format_args!("{}/{hex}", blaze_paths::home::names::TOOLCHAIN));
         let Ok(manifest_path) = Path::new(manifest_rel.as_str()) else { return Ok(None) };
         let mut buf = bstd::mem::Bytes::new_in(frame, "standing toolchain verify");
         if opened.home.dir().read_all(&cx, &manifest_path, &mut buf).is_err() {
@@ -16684,7 +16690,7 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
         if package.source != blaze_manifest::lock::LockSource::Path {
             continue;
         }
-        let version = bstd::mem::format_in!(frame, "{}", package.version);
+        let version = blaze_own::text::format(frame, core::format_args!("{}", package.version));
         let version: &str = frame.alloc_str(version.as_str());
         let key = (package.name.as_str(), version);
         let id = blaze_manifest::lock::LockId(u32::try_from(at).map_err(|_| CliError::Text { what: "lock package index exceeds u32" })?);

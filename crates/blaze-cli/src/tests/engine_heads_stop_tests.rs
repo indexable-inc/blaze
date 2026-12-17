@@ -7,7 +7,7 @@
 //! its run, and a SIGTERM did not stop it within the bound (exit 75: no scheduling point).
 
 use super::engine_status_tests::{checked, counts, on_stderr, with_profile};
-use super::*;
+use super::{CliError, Io, Limits, SimWorld, engine_check, write};
 
 use crate::engine_status::{Asking, Plant};
 use blaze_engine::Stage;

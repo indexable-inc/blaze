@@ -669,7 +669,7 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
             match procs.exports_of(krate) {
                 Ok(Some(exports)) => Ok(Some(proc_exports_in(exports, self.frame))),
                 Ok(None) => Ok(None),
-                Err(error) => Err(blaze_own::format_in!(self.frame, "{error}").into_bump_str()),
+                Err(error) => Err(blaze_own::text::format(self.frame, core::format_args!("{error}")).into_bump_str()),
             }
         })
     }
@@ -708,7 +708,7 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
         });
         procs.run(self.cx, self.packs, world_at, edition, def, call, alloc).map_err(|stopped| {
             if let Some(error) = &stopped.call {
-                self.run_stopped.set(Some(blaze_own::format_in!(self.frame, "{error}").into_bump_str()));
+                self.run_stopped.set(Some(blaze_own::text::format(self.frame, core::format_args!("{error}")).into_bump_str()));
             }
             stopped.host
         })
@@ -727,7 +727,7 @@ impl<'n> SourceTexts<'n> for JobTexts<'n> {
             // Held in the frame by the maker already.
             Err(words) => return Some(ProcUnusable::Module(words)),
             Ok(Some(procs)) => match self.caller(krate) {
-                Err(not) => return Some(ProcUnusable::Module(blaze_own::format_in!(self.frame, "{not}").into_bump_str())),
+                Err(not) => return Some(ProcUnusable::Module(blaze_own::text::format(self.frame, core::format_args!("{not}")).into_bump_str())),
                 Ok((world_at, _)) => match procs.unusable(self.cx, self.packs, world_at, def) {
                     Some(words) => words,
                     None => return self.run_stopped.take().map(ProcUnusable::Run),
@@ -783,7 +783,7 @@ mod tests {
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
 
-    use super::*;
+    use super::{Cx, Dir, Frame, JobTexts, MadeOnce, Packs, Path, Procs, ReadWrite, RefCell, SourceTexts};
 
     /// A maker's planted refusal: what the job's refusals must name.
     const WORDS: &str = "the proc-macro runner: planted refusal (job_texts.rs tests)";

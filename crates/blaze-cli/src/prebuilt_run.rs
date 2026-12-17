@@ -3875,7 +3875,7 @@ fn execute_store_bundle<D: Driver>(
                         || {
                             // The child is running independently while the parent services cold ranges.
                             if let Err(error) = cold.complete_cold_prefetch() {
-                                let message = bstd::mem::format_in!(frame, "could not finish downloading the program: {error}");
+                                let message = blaze_own::text::format(frame, core::format_args!("could not finish downloading the program: {error}"));
                                 let told = crate::write_run_diagnostic(cx, err, env, flags.view, flags.color, message.as_str());
                                 bstd::error::ignored(error, Ignore::ChildStatusWins);
                                 if let Err(unsaid) = told {
@@ -4116,7 +4116,7 @@ fn launch_verified_executable_during(
     let caps_dir = fs
         .home(cx, home, &caps_rel)
         .map_err(|_: HomeError| stream_error_to_cli(&StreamDriverError::LaunchFailed))?;
-    let caps_abs = bstd::mem::format_in!(frame, "{}/{PREBUILT_CAPS_DIR}", home.trim_end_matches('/'));
+    let caps_abs = blaze_own::text::format(frame, core::format_args!("{}/{PREBUILT_CAPS_DIR}", home.trim_end_matches('/')));
     let cap_paths = crate::cap_sandbox::materialize_cap_launch_paths(
         cx,
         fs,
@@ -4173,7 +4173,35 @@ fn launch_verified_executable_during(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    #[cfg(feature = "fetch")]
+    use super::{
+        BundlePages, CasNamespace, Content, Durable, Duration, Frame, HttpStreamTransport,
+        LivePrebuiltDecision, LocalCasChunkStore, Path, PrebuiltEnvelopeHeader, PrebuiltStreamMode,
+        Status, StoreBundleLimits, assemble_bundle_image, copy_fixed_url, emit_stream_bundle_to_dir,
+        encode_prebuilt_envelope, execute_verified_prebuilt, host_target_triple,
+        parse_bundle_prefix_checked, profile_cmd, resolve_for_run, run_bzex01_streaming_package,
+        stream_and_verify_prebuilt_payload,
+    };
+    #[cfg(target_os = "linux")]
+    use super::sealed_executable;
+    #[cfg(target_os = "macos")]
+    use super::with_private_executable;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use super::verify_open_executable;
+    use super::{
+        Alloc, ArtifactKind, AttestedBuildManifest, AttestedManifestInput, BootStreamSession,
+        BrandedAlloc, ByteRange, CapVec, ChunkSource, CliError, Descriptor, DropWith, EntryKind,
+        FaultResolution, FetchOutcome, FixedString, IX_REGISTRY_DEFAULT_URL, LaunchMode,
+        LinearGuard, LocalCompileReason, MAX_URL_BYTES, MinimalEntry, MonorepoIndex,
+        OidcSlsaAttestation, OidcSlsaInput, PeerId, PeerStats, PgoSlotWeight, PrebuiltPolicy,
+        PrebuiltResolveError, PrebuiltRunDecision, PrebuiltRunError, PrebuiltSource,
+        PrebuiltTargetInput, PrebuiltTargetSpec, RunTargetKind, Scratch, SlotPayload, StreamAction,
+        StreamChunkStore, StreamDriverError, StreamExecDriver, StreamExecError, StreamLaunchReady,
+        StreamTransport, UnattestedReason, Writes, checked_prebuilt_grants, classify_run_target,
+        classify_run_target_with_origin, collect_configured_peers, decode_monorepo_index,
+        encode_boot_stream, encode_monorepo_index, format_boot_stream_url,
+        resolve_prebuilt_with_probes, to_cli_error,
+    };
     use blaze_fetch::attested::{
         GITHUB_OIDC_ISSUER, SLSA_PROVENANCE_PREDICATE_V1, compute_slsa_predicate_digest,
     };

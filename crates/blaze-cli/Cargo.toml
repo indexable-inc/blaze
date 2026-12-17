@@ -76,10 +76,15 @@ blaze-lir.workspace = true
 # `blaze build --aot-experimental` (engine_export.rs): experimental standalone native AArch64 executable writer (Mach-O on macOS,
 # ELF PIE on Linux), pure `#![no_std]` with zero third-party deps.
 blaze-export.workspace = true
+blaze-cli-cmd.workspace = true
+blaze-cli-core.workspace = true
 blaze-cli-journal.workspace = true
+blaze-cli-pgo.workspace = true
 blaze-cli-sandbox.workspace = true
+blaze-cli-source.workspace = true
 # Declarative CLI schema, argv parser, and help/usage renderer (single source of truth, rule 30).
 blaze-cli-spec.workspace = true
+blaze-cli-store-ops.workspace = true
 blaze-cli-ui.workspace = true
 # Read and verify the lock for the outdated-version warning.
 blaze-env.workspace = true
@@ -167,16 +172,22 @@ blaze-toml.workspace = true
 default = ["fetch", "sandbox"]
 # The network: the `Fetch` task asks for each lock entry's sources over HTTPS. Without it the
 # binary opens no socket, and a lock entry whose sources the store lacks is a finding.
-fetch = ["dep:blaze-http", "blaze-proc-macro/clang-fetch"]
+fetch = [
+    "dep:blaze-http",
+    "blaze-proc-macro/clang-fetch",
+    "blaze-cli-source/fetch",
+    "blaze-cli-store-ops/fetch",
+]
 # Native proc-macro & build-script execution, linked into `blaze`: no helper process, one code
 # path. A command that expands nothing does not run it; without it the binary still looks modules up.
 sandbox = ["blaze-proc-macro/runtime"]
 # A trusted builder's blaze (CI's; D136): `blaze store publish` signs and writes a published
 # set to a folder, and the command's store writes the toolchain's public records `PUBLIC`. Off by
 # default: a developer's blaze refuses `blaze store publish` by name and writes only `LOCAL`.
-publish = ["blaze-remote/sign"]
+publish = ["blaze-remote/sign", "blaze-cli-store-ops/publish"]
 
 [dev-dependencies]
+blaze-cli-store-ops = { workspace = true, features = ["test-support"] }
 # native_module_compile.rs compares the exported C names with the runtime.
 blaze-comptime-sys.workspace = true
 # `blaze_meter::testing::stop`: the meter's readers off, for the on/off byte-equality test.

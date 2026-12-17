@@ -11,7 +11,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 fn class(c: char) -> u32 {
     match c {

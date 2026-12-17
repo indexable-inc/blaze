@@ -13,7 +13,7 @@
 //! (`MergePlant::Arrival`) is caught by the same oracle.
 
 use super::engine_check_tests::{engine_opts, opts};
-use super::*;
+use super::{BUDGET, Io, Limits, Path, Phases, SimWorld, TASK_FRAME, engine_check, functions, write};
 
 use crate::engine_heads::{HeadJobs, HeadSplit, MergePlant, file_splits, in_split_order};
 use blaze_sim::{Broke, Config, Tape, check as sim_check, control};

@@ -16,7 +16,7 @@
 
 use super::engine_answer_rows_tests::with_store;
 use super::engine_check_tests::engine_from;
-use super::*;
+use super::{Io, Limits, MANIFEST, SimWorld, engine_check, write};
 
 use blaze_drive::{Kind, Name};
 use blaze_engine::Stage;

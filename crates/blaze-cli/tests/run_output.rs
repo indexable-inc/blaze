@@ -554,7 +554,7 @@ fn build_default_jit_refuses_compile_error_without_emitting_binary() {
 }
 
 mod bundled_jit_runs_with_no_checkout_store_or_launcher_on_path {
-    use super::*;
+    use super::build_and_run_bundle;
 
     #[test]
     fn kind_process() {

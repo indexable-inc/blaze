@@ -11,7 +11,7 @@
 //! NOT RUN by the writer (a write-only lane, uncompiled).
 
 use super::engine_check_tests::{engine_from, entries};
-use super::*;
+use super::{Io, Limits, SimWorld, write};
 
 const DEP: &str = "pub mod m {\n    pub fn f() -> u8 {\n        7\n    }\n\n    pub struct S;\n\n    pub fn arr() -> [u8; { 4 }] {\n        [1, 2, 3, 4]\n    }\n}\n";
 

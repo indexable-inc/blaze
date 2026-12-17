@@ -187,7 +187,7 @@ impl<'f> Lockfile<'f> {
     pub fn read(text: &'f [u8], heap: &'static blaze_own::Heap, frame: &'f Frame) -> Result<Lockfile<'f>, bstd::mem::String<&'f Frame>> {
         let lock = match Lock::read(text, heap.alloc()) {
             Ok(lock) => lock,
-            Err(refused) => return Err(bstd::mem::format_in!(frame, "{refused}")),
+            Err(refused) => return Err(blaze_own::text::format(frame, core::format_args!("{refused}"))),
         };
         let lock: &'f Lock<'static> = std::boxed::Box::leak(std::boxed::Box::new_in(lock, frame));
         let planned = match plan::plan(lock, heap.alloc()) {
@@ -332,6 +332,58 @@ impl<'f> FetchEnv<'f> {
     }
 }
 
+impl blaze_cli_source::toolchain::ToolchainEnsureEnv for FetchEnv<'_> {
+    type ExeDirError = ExeDirWhy;
+
+    fn shelf_mode(&self) -> blaze_proc_macro::clang_shelf::ShelfMode {
+        self.shelf_mode
+    }
+
+    fn start(&self) -> Option<&str> {
+        self.start
+    }
+
+    fn checkout(&self) -> &str {
+        self.checkout
+    }
+
+    fn exe_dir(&self) -> Result<&str, Self::ExeDirError> {
+        self.exe_dir
+    }
+
+    fn toolchain(&self) -> blaze_toolchain::ToolchainId {
+        self.toolchain
+    }
+
+    fn target_triple(&self) -> &str {
+        self.target.as_str()
+    }
+
+    fn cargo_home(&self) -> Option<&str> {
+        self.cargo_home
+    }
+
+    fn cert_file(&self) -> Option<&str> {
+        self.cert_file
+    }
+
+    fn cert_dir(&self) -> Option<&str> {
+        self.cert_dir
+    }
+
+    fn heap(&self) -> &'static blaze_own::Heap {
+        self.heap
+    }
+
+    fn clock(&self) -> &bstd::clock::Clock {
+        &self.clock
+    }
+
+    fn fs(&self) -> &bstd::fs::Fs {
+        &self.fs
+    }
+}
+
 /// Configuration for optional parallel LAN UDP peer-to-peer `.crate` racing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LanPeerConfig {
@@ -443,7 +495,7 @@ pub(crate) fn run<'b>(
                 if let Some(off) = net.peer_off() {
                     _ = core::fmt::Write::write_fmt(&mut words, format_args!(" ({off})"));
                 }
-                let words = bstd::mem::format_in!(held, "{}: {untrusted}", words.as_str());
+                let words = blaze_own::text::format(held, core::format_args!("{}: {untrusted}", words.as_str()));
                 return Ok(Did::Hole(TaskFailure { name, why: Why::Refused { what: "its sources were not fetched now; the next command asks again", rule: "fetch_task::made" } }, held_str(words.as_str(), held)));
             }
         }
@@ -713,7 +765,7 @@ fn load_git_folder_odb(
                         break;
                     }
                     let Some(stem) = name.strip_suffix(".pack") else { continue };
-                    let idx_name_str = bstd::mem::format_in!(cx.frame(), "{stem}.idx");
+                    let idx_name_str = blaze_own::text::format(cx.frame(), core::format_args!("{stem}.idx"));
                     if entries.find(idx_name_str.as_str()).is_none() {
                         failed = true;
                         break;
@@ -738,7 +790,7 @@ fn load_git_folder_odb(
                     break;
                 }
                 let Some(stem) = name.strip_suffix(".idx") else { continue };
-                let pack_name_str = bstd::mem::format_in!(cx.frame(), "{stem}.pack");
+                let pack_name_str = blaze_own::text::format(cx.frame(), core::format_args!("{stem}.pack"));
                 let Some(pack_i) = entries.find(pack_name_str.as_str()) else {
                     failed = true;
                     break;

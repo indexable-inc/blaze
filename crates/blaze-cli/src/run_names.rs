@@ -1433,7 +1433,7 @@ fn tests_of<'s, 'f: 's, 'm: 's, 'c: 's>(
         let target = if target_name.is_empty() {
             kind
         } else {
-            crate::work::held_str(bstd::mem::format_in!(frame, "{kind}:{target_name}").as_str(), frame)
+            crate::work::held_str(blaze_own::text::format(frame, core::format_args!("{kind}:{target_name}")).as_str(), frame)
         };
         let expose_bins = matches!(
             unit.kind,

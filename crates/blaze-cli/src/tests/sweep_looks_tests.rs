@@ -27,7 +27,11 @@ use bstd::io::{Io, Limits, SimWorld};
 use bstd::mem::TASK_FRAME;
 use bstd::test::BUDGET;
 
-use super::*;
+use super::{
+    Batched, Bytes, CliError, ContentId, DevIgnored, Follow, Followed, FromMeta, FsKind, Leaf, LeafKind, Leaves,
+    LookCounts, Looked, NO_LOOK, Path, Plant, Rows, Serial, Stamp, TimesIgnored, opened, probe_slot, read_listing,
+    read_manifest,
+};
 
 /// What the looks' oracle can find broken.
 #[derive(Clone, PartialEq, Eq, Debug)]

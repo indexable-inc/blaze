@@ -1148,7 +1148,11 @@ impl<'r> View<'r> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CONTENT_STABLE_SERIAL, COUNT_AT, ContentId, Covariant, CutScopeMember, Header, Held, HeldMember,
+        IndexedView, Key, MEMBER_OFFSET_ENTRY, Member, MemberState, MembersRefused, NAME_LEN, Name,
+        RefusedWhy, Scratch, Tool, Unit, Vec, View, Writer,
+    };
 
     fn name(kind: blaze_drive::Kind, b: u8) -> Name {
         Name::new(kind, ContentId([b; 32]))

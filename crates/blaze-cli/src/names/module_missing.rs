@@ -122,7 +122,7 @@ pub(crate) fn findings(c: &CrateNames<'_>, kept: SharedAlloc<'static>) -> std::v
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CFG_VER_GATE_RULE, SharedAlloc, findings};
     use blaze_id::{ContentId, CrateItemKey};
     use blaze_scope::graph::Sysroot;
     use blaze_scope::resolve::{CrateInput, SourceTexts, resolve_crates};

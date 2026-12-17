@@ -1690,7 +1690,7 @@ mod tests {
     use blaze_proc_macro::record::DirStore;
     use blaze_proc_macro::script_probes::{MemProbeStore, ProbeStore, ScriptProbes, answer_probe};
 
-    use super::*;
+    use super::{Alloc, BlazeProbeChecker, Erased, Frame, Tag};
 
     /// Wraps `BlazeProbeChecker` to count exact front-end invocations for CAS cache-hit proofs.
     struct CountingChecker {

@@ -82,6 +82,7 @@ use std::alloc::Global;
 
 use crate::CliError;
 use crate::body_types::Kept;
+pub(crate) use crate::engine_body_plan::{outline_for, reported_path};
 use crate::engine_body_plan::{BodyClaim, BodyIs, Decision, FileClaim, FileIs, NO_CLAIM, NO_UNIT, Reach, TaskRow};
 use blaze_drive::view::{Production, ViewKey, ViewPlan, at_view};
 use crate::engine_check::EngineCheckError;
@@ -1137,7 +1138,11 @@ impl KeptKinds {
     ];
 
     fn add(&mut self, key: TableRead) {
-        use blaze_scope::names_cells::NameCell::*;
+        use blaze_scope::names_cells::NameCell::{
+            Beginning, Binding, CfgAtoms, Expansion, Exports, Extensions, Files, ImplRows,
+            Incoherent, InternalSymbols, Item, Lang, Links, MemberOf, Members, Module, Root,
+            Textual, VariantOf, Variants, Whole,
+        };
         let at = match key {
             TableRead::Names(name) => match name {
                 Binding { .. } => 0, Module { .. } => 1, Root { .. } => 2, Variants { .. } => 3,
@@ -4953,7 +4958,7 @@ type Labels<'f> = blaze_own::BTreeMap<u32, Result<blaze_own::BTreeMap<Name, &'f 
 fn planned_label<'f>(labels: &mut Labels<'f>, cx: &Cx, root: &Dir<ReadWrite>, outlined: &[crate::engine_tasks::Outlined<'_>], file: u32, name: Name, frame: &'f Frame) -> &'f str {
     let labels = labels.entry(file).or_insert_with(|| {
         file_labels(cx, root, outlined, file, frame).map_err(|lost| {
-            let words = bstd::mem::format_in!(frame, "{{a body of a file whose text could not be read again to name it: {lost}}}");
+            let words = blaze_own::text::format(frame, core::format_args!("{{a body of a file whose text could not be read again to name it: {lost}}}"));
             &*words.into_bump_str()
         })
     });
@@ -5009,8 +5014,8 @@ fn file_labels<'f>(cx: &Cx, root: &Dir<ReadWrite>, outlined: &[crate::engine_tas
             }
             let shown = crate::item_name::shown_name(item, text);
             let label = match shown.is_empty() {
-                false => bstd::mem::format_in!(frame, "{shown}"),
-                true => bstd::mem::format_in!(frame, "{{a macro call}}"),
+                false => blaze_own::text::format(frame, core::format_args!("{shown}")),
+                true => blaze_own::text::format(frame, core::format_args!("{{a macro call}}")),
             };
             let label: &'f str = label.into_bump_str();
             found.entry(work::body_name(one.name, &outline, item, text)).or_insert(label);
@@ -5025,24 +5030,6 @@ fn task_outline(outlined: &[Outlined<'_>], task: &Task) -> Result<u32, EngineChe
     let at = outlined.binary_search_by_key(&task.planned.file, |one| one.name)
         .map_err(|_| EngineCheckError::Unplaced { body, what: "its file is none of the request's outlines (the ready setup reads back every owed file: engine_check.rs `checking`)" })?;
     u32::try_from(at).map_err(|_| EngineCheckError::Unplaced { body, what: "its outline index exceeds u32" })
-}
-
-/// Planner slices are sorted. A report over a reordered subset still resolves by name.
-pub(crate) fn outline_for<'o, 'h>(outlined: &'o [Outlined<'h>], file: Name) -> Option<&'o Outlined<'h>> {
-    outlined.binary_search_by_key(&file, |one| one.name).ok().map(|at| &outlined[at])
-        .or_else(|| outlined.iter().find(|one| one.name == file))
-}
-
-/// Profile and test reports cannot return placement errors. Keep the identity and the
-/// failure in the report when the final outline or its checkout path is unavailable.
-pub(crate) fn reported_path<'o>(outlined: &'o [Outlined<'_>], name: Name) -> std::borrow::Cow<'o, str> {
-    let Some(file) = outline_for(outlined, name) else {
-        return std::borrow::Cow::Owned(std::format!("<missing outline for {name:?}>"));
-    };
-    match core::str::from_utf8(&file.path) {
-        Ok(path) => std::borrow::Cow::Borrowed(path),
-        Err(error) => std::borrow::Cow::Owned(std::format!("<invalid UTF-8 path for {name:?}: {error}, bytes {:?}>", file.path.as_slice())),
-    }
 }
 
 /// Resolve body and lint findings against the outlines supplied to the printer.
@@ -5066,7 +5053,7 @@ pub(crate) fn placement<'o, 'h>(outlined: &'o [Outlined<'h>], file: Name, body: 
 fn body_subject<'p>(one: &Ran<'_>, name: Name, base: Name, outlined: &[Outlined<'_>], frame: &'p Frame) -> Result<blaze_report::finding::Subject<'p>, EngineCheckError> {
     let (file, _) = placement(outlined, one.file, name)?;
     let path = core::str::from_utf8(&file.path).map_err(|_| EngineCheckError::Unplaced { body: name, what: "its file's checkout path is not UTF-8" })?;
-    let item = bstd::mem::format_in!(frame, "{}", crate::engine_body_plan::Named::of(one.label, file, base));
+    let item = blaze_own::text::format(frame, core::format_args!("{}", crate::engine_body_plan::Named::of(one.label, file, base)));
     let item: &'p str = item.into_bump_str();
     Ok(blaze_report::finding::Subject::Item { file: work::held_str(path, frame), item })
 }
@@ -8483,7 +8470,7 @@ impl<'f> BodiesStage<'f> {
             }
             for (row, said, head_failed) in run_out.notes {
                 let said = said.map_task(|error| {
-                    let text = bstd::mem::format_in!(frame, "{error}");
+                    let text = blaze_own::text::format(frame, core::format_args!("{error}"));
                     &*text.into_bump_str()
                 });
                 ran.get_mut(row).ok_or(CliError::Text { what: "body note references a missing result" })?.note = Some(frame.alloc(BodyNote { said, head_failed }));
@@ -9210,15 +9197,15 @@ impl<'f> BodiesStage<'f> {
             let subject = match body_subject(one, one.name, base.unwrap_or(one.name), outlined, frame) {
                 Ok(subject) => subject,
                 Err(why) => {
-                    notes.push(std::string::String::from(bstd::mem::format_in!(frame, "{why}").as_str()));
+                    notes.push(std::string::String::from(blaze_own::text::format(frame, core::format_args!("{why}")).as_str()));
                     continue;
                 }
             };
             said.causes(&mut |cause| {
-                let mut words = bstd::mem::format_in!(frame, "");
+                let mut words = blaze_own::text::format(frame, core::format_args!(""));
                 let line = match blaze_report::finding::Finding::of_cause(subject, cause).words(&mut words) {
                     Ok(()) => words,
-                    Err(why) => bstd::mem::format_in!(frame, "{why}"),
+                    Err(why) => blaze_own::text::format(frame, core::format_args!("{why}")),
                 };
                 // Another row of this body said these words already: one note (D191).
                 if let Some(base) = base {
@@ -12212,7 +12199,7 @@ where
                             let local;
                             let written = if let Some(name) = &line.within {
                                 let outer = written.map_or(one.label, |place| place.label);
-                                local = bstd::mem::format_in!(body_sc, "{outer}::{name}");
+                                local = blaze_own::text::format(body_sc, core::format_args!("{outer}::{name}"));
                                 let words = written.map_or("a local function, shown at the item's start: ", |place| place.words);
                                 Some(Unplaced { label: local.as_str(), words })
                             } else {
@@ -13889,7 +13876,22 @@ where
 
 #[cfg(test)]
 mod worker_frame_caps_tests {
-    use super::*;
+    use super::{
+        ABSENT, BodiesStage, BodyDemand, BodyFinding, BodyMem, BodyMemLive, BodyNote, BodyReadKeyer,
+        CachedDepData, CapVec, Cell, CellDigests, CellId, ColdDepOutline, ContentId, Covariant, DepFilePin,
+        DepFilesPlant, DependencyFiles, DistinctIds, EngineCheckError, EvalReadError,
+        FOREIGN_IMPL_WIDEN_THRESHOLD, FREEZE_SCRATCH_KEEP, FREEZE_SCRATCH_KEEP_MIN, FindingRange, FoundAt,
+        Frame, FrozenScope, Global, HEADS_STRETCH_CAP, HEADS_STRETCH_CAP_MIN, HEADS_STRETCH_KEEP,
+        HEADS_STRETCH_KEEP_MIN, ImplBucketWidener, ImplShelf, ItemKey, Key, Kind, LocalBodyMem,
+        MemberTookBuf, MembersOut, MergeBodyMem, Name, NonZeroU32, OWN_IMPL_WIDEN_THRESHOLD, Outlined,
+        Phase, PlacedCell, Planned, PreparedStretch, Ran, RawLabel, RawTook, RawUnplaced, ReadGrains,
+        ReadIds, ReadKeyer, RecordBodyScopes, Recorder, RecorderOpts, RowsIndex, RunPriority, RunQueues,
+        SCRATCH_KEEP, SCRATCH_KEEP_MIN, STRETCH_KEEP, STRETCH_KEEP_MIN, SVec, Said, Scratch, Stage,
+        StretchBump, TINY_BATCH_MAX, TableRead, Tables, TablesOpts, Task, TaskError, TaskRow, Took, Vec,
+        WHOLE, WorkerFrameCaps, batch_len, build_outlined_by_path, collect_mod_blooms, lpt_tail_stats,
+        outline_at_path_indexed, placed_cell_of, reported_path, retained_cell_id, should_run_inline,
+        typed_owner, work,
+    };
 
     #[test]
     fn only_inner_covers_can_share_a_roots_typed_slot() {
@@ -14482,7 +14484,7 @@ mod worker_frame_caps_tests {
             match deps1.get_or_outline(&snap0, fixtures[0].world_at, fixtures[0].index, fixtures[0].text, Some(fixtures[0].digest), bogus_surface, ed, fixtures[0].pin, bump) {
                 Err(ItemsRecordError::FileItemsSurfaceConflict { file: 0, expected, found })
                     if expected == bogus_surface && found == fixtures[0].surface => {}
-                _ => return Err(Broke::oracle("published slot failed to reject mismatched expected_surface")),
+                Ok(_) | Err(_) => return Err(Broke::oracle("published slot failed to reject mismatched expected_surface")),
             }
 
             // Persist Phase 1 and commit durably to disk (`lent0.commit()`).
@@ -14594,7 +14596,7 @@ mod worker_frame_caps_tests {
             match deps_rec.get_or_outline(&snap_rec, fixtures[2].world_at, fixtures[2].index, fixtures[2].text, Some(fixtures[2].digest), fixtures[2].surface, ed, fixtures[2].pin, bump) {
                 Err(ItemsRecordError::FileItemsSurfaceConflict { file: 0, expected, found })
                     if expected == fixtures[2].surface && found == bogus_surface => {}
-                _ => return Err(Broke::oracle("post-crash conflicting CAS entry did not return FileItemsSurfaceConflict")),
+                Ok(_) | Err(_) => return Err(Broke::oracle("post-crash conflicting CAS entry did not return FileItemsSurfaceConflict")),
             }
 
             // Fixture 4 (from the failed-sync / uncommitted crash phase) must recover cleanly

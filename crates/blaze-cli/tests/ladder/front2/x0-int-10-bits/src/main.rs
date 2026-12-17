@@ -11,7 +11,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 fn check(z: u8, f: i32, hi: u8, t: bool) -> i32 {
     if !z != 255 || !f != -6 {

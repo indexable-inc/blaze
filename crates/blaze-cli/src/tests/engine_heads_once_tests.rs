@@ -15,7 +15,10 @@
 
 use bstd::int::Int as _;
 use super::engine_check_tests::{engine_opts, entries, opts};
-use super::*;
+use super::{
+    BUDGET, Content, Durable, Io, Limits, Path, SHELF_CFG, SimWorld, Status, TASK_FRAME, engine_check, graph,
+    stdout, toolchain, write,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::string::String as Label;

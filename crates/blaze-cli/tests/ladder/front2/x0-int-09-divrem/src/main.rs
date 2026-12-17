@@ -10,7 +10,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 fn div(a: i32, b: i32) -> i32 {
     a / b

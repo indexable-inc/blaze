@@ -797,7 +797,12 @@ mod tests {
     };
     use crate::test_args::TestSelectionMode;
 
-    use super::*;
+    use super::{
+        Covariant, How, IsolatedReason, IsolationRoute, JitPoolCore, JitTaskSpec, LocalEnded, Nanos,
+        NotKept, PanicPayload, Said, SfiTrapKind, ShouldPanic, String, TestCompletion, TestExecOutcome,
+        TestId, TestIsolationInput, classify_test_isolation, judge_should_panic, run_in_process_caught,
+        verify_sfi_aarch64_words,
+    };
 
     fn test_id(n: u32) -> TestId {
         TestId(Hasher::new("jit test runner id").part(&n.to_le_bytes()).finish().0)

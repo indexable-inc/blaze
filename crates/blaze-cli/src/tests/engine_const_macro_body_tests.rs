@@ -5,7 +5,9 @@
 //! task. The old engine asked for one of those dependency bodies without a producer
 //! and eventually reported `Rounds`.
 
-use super::*;
+use super::{
+    BUDGET, Content, Durable, Io, Limits, Path, SHELF_CFG, SimWorld, TASK_FRAME, graph, stdout, toolchain, write,
+};
 use super::engine_check_tests::{engine_opts, opts};
 
 // The default simulated shelf has an empty Rust 2024 prelude. Give the decoder

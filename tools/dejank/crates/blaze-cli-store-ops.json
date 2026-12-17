@@ -1,0 +1,17 @@
+{
+  "crate": "blaze-cli-store-ops",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": null,
+  "fixed": [],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Local and remote store operations share record encoding and publication policy across commands."
+  },
+  "conclusions": [
+    "H526 moved the binary shelf, code store, usage reporting and remote CAS client into blaze-cli-store-ops.",
+    "H526 used static review only. No builds or tests ran."
+  ]
+}

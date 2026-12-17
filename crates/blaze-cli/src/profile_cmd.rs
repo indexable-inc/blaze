@@ -127,7 +127,7 @@ fn cli_error(error: ProfileCliError, heap: &'static Heap) -> CliError {
 }
 
 fn generation_path(cx: &Cx, generation: GenerationId) -> Result<Path, ProfileCliError> {
-    let path = bstd::mem::format_in!(cx.frame(), "generations/gen-{}.bzex01", generation.raw());
+    let path = blaze_own::text::format(cx.frame(), core::format_args!("generations/gen-{}.bzex01", generation.raw()));
     Ok(Path::new(path.as_str())?)
 }
 
@@ -146,8 +146,9 @@ fn reconcile_profile(
         ensure_dir(cx, home, "generations")?;
         home.publish_new_synced(cx, &snapshot, Content::bytes(wire))?;
     }
-    let pointer = bstd::mem::format_in!(
-        cx.frame(), "gen={}\nroot={}\n", active.id.raw(), blaze_hex::Hex(&active.root_hash.0)
+    let pointer = blaze_own::text::format(
+        cx.frame(),
+        core::format_args!("gen={}\nroot={}\n", active.id.raw(), blaze_hex::Hex(&active.root_hash.0)),
     );
     let current = Path::new(CURRENT_FILE)?;
     let mut previous = Bytes::new_in(cx.frame(), "profile current");
@@ -609,7 +610,7 @@ fn absolute_dir<'f>(cx: &'f Cx, cwd: &str, path: &str) -> blaze_own::String<&'f 
     if blaze_paths::strip_absolute_prefix(path).is_some() {
         blaze_own::String::from_str_in(path, cx.frame())
     } else {
-        bstd::mem::format_in!(cx.frame(), "{}/{}", cwd.trim_end_matches('/'), path)
+        blaze_own::text::format(cx.frame(), core::format_args!("{}/{}", cwd.trim_end_matches('/'), path))
     }
 }
 
@@ -816,9 +817,9 @@ fn print_profile(cx: &Cx, out: &Out, result: ProfileOutput, json: bool) -> Resul
                 let parent = entry.parent.map(GenerationId::raw);
                 if json {
                     if index != 0 { out.write_all(cx, b",")?; }
-                    let mut parent_json = bstd::mem::format_in!(cx.frame(), "null");
+                    let mut parent_json = blaze_own::text::format(cx.frame(), core::format_args!("null"));
                     if let Some(parent) = parent {
-                        parent_json = bstd::mem::format_in!(cx.frame(), "{parent}");
+                        parent_json = blaze_own::text::format(cx.frame(), core::format_args!("{parent}"));
                     }
                     out.line(cx, format_args!(
                         "{{\"generation\":{id},\"parent\":{parent_json},\"active\":{},\"pinned\":{}}}",

@@ -498,7 +498,7 @@ fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> 
         // root here, where nothing was lost.
         match named_by_root(&lent, &world.records)? {
             Some(n) if n != bstd::int::idx(N) => return Err(Broke::Oracle(format!("half a root: before the crash the toolchain's root names {n} of the set's {N} records"))),
-            _ => {}
+            Some(_) | None => {}
         }
     }
     if !world.io.crash() {
@@ -508,7 +508,7 @@ fn interrupted(tape: &Tape, root_each_segment: bool, map_after_prefix: bool) -> 
     let (_b, lent) = developer_home(&world.io, &cx, "/b", 7);
     match named_by_root(&lent, &world.records)? {
         Some(n) if n != bstd::int::idx(N) => return Err(Broke::Oracle(format!("half a root: the toolchain's root names {n} of the set's {N} records"))),
-        _ => {}
+        Some(_) | None => {}
     }
     let taken = world.take(&cx, &lent, TakePlant::NONE).map_err(|why| {
         let finding = format!("the next command did not finish the take: {why}");
@@ -584,7 +584,7 @@ fn singleflight_contended_lock_times_out_and_post_commit_reload_skips_origin() {
     let leaf_bytes = lock_file_name(&set);
     let leaf = core::str::from_utf8(&leaf_bytes).expect("ascii lock leaf");
     let frame = cx.frame();
-    let lock_path = bstd::mem::format_in!(frame, "{}/{leaf}", lock_driver.dir().as_str());
+    let lock_path = blaze_own::text::format(frame, core::format_args!("{}/{leaf}", lock_driver.dir().as_str()));
     let lock_file = FileName::new(lock_path.as_str()).expect("valid lock file name");
     let held_peer_lock = ExclusiveLock::try_acquire(lock_driver, lock_file)
         .expect("acquire peer lock")
@@ -684,9 +684,8 @@ fn bzpk_pack_emission_and_take_packs_from_dedup_dense_and_sparse() {
     // Emit a second overlapping pack index over the exact same sealed segments under a distinct closure id.
     let closure2 = ContentId::of("pack test closure", b"c2");
     let pack2_obj = folder::seal_pack_index(closure2, &plan, heap.alloc()).expect("seal pack 2");
-    let pack2 = match pack2_obj.object {
-        blaze_remote::read::Object::PackIndex(id) => id,
-        _ => panic!("expected PackIndex"),
+    let blaze_remote::read::Object::PackIndex(pack2) = pack2_obj.object else {
+        panic!("expected PackIndex");
     };
     folder::write(&cx, &dir, &plan, Order::HeadLast, usize::MAX).expect("write plan with pack1");
     let pack2_name = pack2_obj.object.name();

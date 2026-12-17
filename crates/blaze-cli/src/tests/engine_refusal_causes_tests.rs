@@ -9,7 +9,7 @@
 //! engine_check_tests.rs's helpers.
 
 use super::engine_check_tests::{engine_opts, entries, failed_dep, opts, said, three_crates};
-use super::*;
+use super::{Io, Limits, SimWorld, engine_check, stdout, write};
 
 /// One request with `opts` as given: its whole printed text and its counts.
 fn printed_with(io: &Io, opts: engine_check::Opts<'static>) -> (std::string::String, engine_check::Checked) {

@@ -251,10 +251,10 @@ pub(crate) fn prepare<'f>(
     let id = workspace.finish();
     let mut hex = OwnString::with_capacity_in(16, frame);
     blaze_hex::encode_append(&id.0[..8], &mut hex);
-    let rel_ws = bstd::mem::format_in!(frame, "scripts/{}-{}", synth.package_name.as_str(), hex.as_str());
-    let manifest_rel = bstd::mem::format_in!(frame, "{}/Cargo.toml", rel_ws.as_str());
+    let rel_ws = blaze_own::text::format(frame, core::format_args!("scripts/{}-{}", synth.package_name.as_str(), hex.as_str()));
+    let manifest_rel = blaze_own::text::format(frame, core::format_args!("{}/Cargo.toml", rel_ws.as_str()));
     let main_ext = if is_bl { "bl" } else { "rs" };
-    let main_rel = bstd::mem::format_in!(frame, "{}/src/main.{main_ext}", rel_ws.as_str());
+    let main_rel = blaze_own::text::format(frame, core::format_args!("{}/src/main.{main_ext}", rel_ws.as_str()));
 
     let home = Home::of(cx, fs, home_root)?;
     write_if_changed(cx, home.dir(), manifest_rel.as_str(), synth.manifest.as_bytes(), frame)?;
@@ -263,7 +263,7 @@ pub(crate) fn prepare<'f>(
 
     let abs_at = match home_root {
         Some(root) => root.format_subpath(rel_ws.as_str(), frame),
-        None => bstd::mem::format_in!(frame, ".blaze/{}", rel_ws.as_str()),
+        None => blaze_own::text::format(frame, core::format_args!(".blaze/{}", rel_ws.as_str())),
     };
     let at = crate::work::held_str(abs_at.as_str(), frame);
     Ok(Located { root: ws_dir, at, member: "", manifest: None, source_tree: None })
@@ -271,7 +271,7 @@ pub(crate) fn prepare<'f>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Frame, file_stem, is_script_arg, synthesize};
 
     #[test]
     fn shebang_and_frontmatter_preserve_line_numbers() {

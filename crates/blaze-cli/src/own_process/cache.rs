@@ -1,6 +1,11 @@
 //! Optimized code and lowered IR cache.
 
-use super::*;
+use super::{
+    Alloc, BUILT_LIR_CACHE_MAGIC, ByHash, CapVec, CasKey, Chosen, ContentId, Covariant, Driver, ExportLtoMachine,
+    Frame, Front, Hasher, Isa, Lazy, Lent, LentError, LtoProducerId, Namespace, Needs, OptOverride, Os,
+    ParentError, ReservedTag, Scratch, StoreAlloc, TierName, TierUpFront, VerifiedRecordBytes, export_machine,
+    read_preverified, read_record, resolve_opt_values_in, run_parent, start_list,
+};
 use blaze_cas::plain::{ExtentError, ExtentFamily, ExtentSpec, SnapshotError};
 use blaze_ids::extent::{ExtentRef, STORE_EXTENT_ALIGNMENT};
 

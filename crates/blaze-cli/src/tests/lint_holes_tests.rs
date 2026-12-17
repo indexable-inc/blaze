@@ -9,7 +9,7 @@
 //! added by `lints-add`, filed over the comment, in the IMPL's unit, after every child).
 
 use bstd::int::Int as _;
-use super::*;
+use super::{Io, Limits, SimWorld, engine_check_tests, write};
 
 use blaze_drive::Locate;
 use blaze_ids::ContentId;

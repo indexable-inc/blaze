@@ -18,7 +18,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 trait Base {
     fn b(&self) -> u32 {

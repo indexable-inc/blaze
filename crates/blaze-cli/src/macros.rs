@@ -589,12 +589,14 @@ pub(crate) fn list(
                                 Ok(live_hex) => Err(MacroListFailure::Probes(
                                     crate::scripts::ProbeSetupError::from_str(
                                         crate::scripts::ProbeErrorKind::PlannedDrift,
-                                        bstd::mem::format_in!(
+                                        blaze_own::text::format(
                                             cx.frame(),
-                                            "live C-probe or derived-fact pin identity changed after planning {} (planned {}, now {}); refusing to file drifted result under planned task key",
-                                            unit.name.as_str(),
-                                            planned_hex.as_str(),
-                                            live_hex.as_str()
+                                            core::format_args!(
+                                                "live C-probe or derived-fact pin identity changed after planning {} (planned {}, now {}); refusing to file drifted result under planned task key",
+                                                unit.name.as_str(),
+                                                planned_hex.as_str(),
+                                                live_hex.as_str()
+                                            ),
                                         )
                                         .as_str(),
                                         probes.shared(),
@@ -667,9 +669,11 @@ pub(crate) fn classify_self_compile_error<'b>(
     held: &'b Frame,
 ) -> Did<'b> {
     let refused = |what: &'static str| TaskFailure { name, why: Why::Refused { what, rule: RULE } };
-    let words = bstd::mem::format_in!(
+    let words = blaze_own::text::format(
         held,
-        "{package} {version}: native proc-macro self-compilation failed (key {key}): {why}"
+        core::format_args!(
+            "{package} {version}: native proc-macro self-compilation failed (key {key}): {why}"
+        ),
     );
     if why.is_timed_out() {
         return Did::Hole(
@@ -737,7 +741,7 @@ pub(crate) fn run<'b>(
             match listed {
                 Ok(listed) => crates.insert(std::sync::Arc::new(listed)),
                 Err(error) => {
-                    let words = bstd::mem::format_in!(held, "the proc-macro crates of the graph could not be listed: {error}");
+                    let words = blaze_own::text::format(held, core::format_args!("the proc-macro crates of the graph could not be listed: {error}"));
                     return Ok(Did::Hole(refused("the macro crates could not be listed"), held_str(words.as_str(), held)));
                 }
             }
@@ -750,11 +754,11 @@ pub(crate) fn run<'b>(
     let listed = match &entry.1 {
         Ok(listed) => listed,
         Err(MacroListFailure::Unidentified(why)) => {
-            let words = bstd::mem::format_in!(held, "proc-macro module not looked up: {why}");
+            let words = blaze_own::text::format(held, core::format_args!("proc-macro module not looked up: {why}"));
             return Ok(Did::FailedSaying(refused("a macro crate without a module identity"), held_str(words.as_str(), held)));
         }
         Err(MacroListFailure::Probes(why)) => {
-            let words = bstd::mem::format_in!(held, "proc-macro dependency probe identity refused: {why}");
+            let words = blaze_own::text::format(held, core::format_args!("proc-macro dependency probe identity refused: {why}"));
             return Ok(Did::Hole(refused("the proc-macro's dependency probe identity could not be verified"), held_str(words.as_str(), held)));
         }
     };
@@ -795,11 +799,13 @@ pub(crate) fn run<'b>(
                     }
                 }
             }
-            let words = bstd::mem::format_in!(
+            let words = blaze_own::text::format(
                 held,
-                "{package} {version}: no compiled proc-macro module in {} (key {key}) and no on-disk checkout ({}) was available for native self-compilation (no rustc fallback, rules 1 & 3)",
-                modules.join("proc-macro/modules").display(),
-                place.checkout_shown(),
+                core::format_args!(
+                    "{package} {version}: no compiled proc-macro module in {} (key {key}) and no on-disk checkout ({}) was available for native self-compilation (no rustc fallback, rules 1 & 3)",
+                    modules.join("proc-macro/modules").display(),
+                    place.checkout_shown(),
+                ),
             );
             // Filed: the store's listing is in this part's key ([`MODULE_LISTING`]), and a
             // member's files are too (its `MacroFiles` row), so the failure stands until a
@@ -807,7 +813,7 @@ pub(crate) fn run<'b>(
             Ok(Did::FailedSaying(refused("a proc-macro module the store lacks"), held_str(words.as_str(), held)))
         }
         Err(error) => {
-            let words = bstd::mem::format_in!(held, "the proc-macro module store: {error}");
+            let words = blaze_own::text::format(held, core::format_args!("the proc-macro module store: {error}"));
             Ok(Did::Hole(refused("the module store could not be read"), held_str(words.as_str(), held)))
         }
     }

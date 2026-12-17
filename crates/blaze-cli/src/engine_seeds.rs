@@ -1812,10 +1812,12 @@ impl<'t, 's, 'n> StretchHeads<'t, 's, 'n> {
     /// want's kind and the task's own reason `why` (rule 19). The head's path is the body
     /// note's ("the head of `X`: ", engine_bodies.rs `unmade_head`), not said twice.
     fn could_not_freeze(&self, cell: Want, why: &'static str) -> &'static str {
-        let words = bstd::mem::format_in!(
+        let words = blaze_own::text::format(
             self.table.heap.alloc(),
-            "a member crate's head ({}); its head task could not freeze it: {why} (said at its head task; a body never freezes a member's head: engine_seeds.rs `StretchHeads::known`)",
-            kind_words(cell)
+            core::format_args!(
+                "a member crate's head ({}); its head task could not freeze it: {why} (said at its head task; a body never freezes a member's head: engine_seeds.rs `StretchHeads::known`)",
+                kind_words(cell)
+            ),
         );
         blaze_own::Box::leak_static(words.into_boxed_str())
     }
@@ -1852,7 +1854,7 @@ impl<'t, 's, 'n> StretchHeads<'t, 's, 'n> {
     fn other_units(&self, cell: Want, units: Units) -> &'static str {
         use core::fmt::Write as _;
         let shown = ItemShown::of_lib(self.names, cell.key());
-        let mut words = bstd::mem::format_in!(self.table.heap.alloc(), "the head of `{shown}` ({}) was frozen by its head task under unit(s) ", kind_words(cell));
+        let mut words = blaze_own::text::format(self.table.heap.alloc(), core::format_args!("the head of `{shown}` ({}) was frozen by its head task under unit(s) ", kind_words(cell)));
         for (at, unit) in units.shown().iter().enumerate() {
             let _ = write!(words, "{}{}", if at == 0 { "" } else { ", " }, UnitWords(*unit));
         }
@@ -2059,7 +2061,11 @@ impl RequestTable<'_> {
 #[cfg(test)]
 mod renew_tests {
     use crate::store::Store as _;
-    use super::*;
+    use super::{
+        CliError, CommandStore, ContentId, CrateNames, DEPENDENCY_DOMAIN, DependencyRead, HeadEntries,
+        HeadReadFault, Key, Lack, MemberRead, OnceLock, RequestTable, SeedTally, Tool, Want,
+        head_cell_id, unit_of,
+    };
     use blaze_cas::plain::Settings;
     use bstd::io::{Io, Limits, SimWorld};
     use bstd::mem::TASK_FRAME;

@@ -799,7 +799,10 @@ mod tests;
 
 #[cfg(test)]
 mod replay_policy_tests {
-    use super::*;
+    use super::{
+        Asked, ChangedSince, FALLBACK_DIRECT_SWEEP_LEAVES, Frame, HelperStart, Me, Path, ReplayPolicy,
+        SMALL_CHECKOUT_LEAVES, Stored, Taken, Vec,
+    };
 
     #[test]
     fn small_checkouts_skip_fallback_replay_while_large_and_simulated_keep_it() {

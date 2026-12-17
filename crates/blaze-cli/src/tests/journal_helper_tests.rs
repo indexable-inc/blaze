@@ -17,7 +17,10 @@ use bstd::io::{Io, Limits, SimWorld};
 
 use crate::source_tree::file_contribution;
 
-use super::*;
+use super::{
+    Answer, Ask, AskId, CliError, Driver, Duration, Frame, FsError, FsKind, Helper, HelperError,
+    LookPlant, Looked, LtHash, Me, Path, Step, Tag, look_at, since,
+};
 
 fn stamp(tape: &Tape, label: &'static str) -> Stamp {
     // Few values, so equal stamps come up as often as moved ones.

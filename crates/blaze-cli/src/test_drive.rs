@@ -97,8 +97,8 @@ use crate::store::CommandLent;
 use crate::test_loop::{CannotRun, Effect, Event, LoopConfig, LoopError, Status, SuiteId, TestLoop};
 use crate::test_run::{Answers, ChildEnd, Heard, Host as TestHost, RunError, Runner, Start, Zygotes};
 
-#[path = "test_sandbox.rs"]
-pub(crate) mod sandbox;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::test_sandbox as sandbox;
 #[path = "test_suite_cache.rs"]
 pub(crate) mod suite_cache;
 
@@ -529,7 +529,12 @@ fn refused_byte(why: &blaze_ladder::run::RunError) -> u32 {
 
 #[cfg(test)]
 pub(crate) mod refusal_tests {
-    use super::*;
+    use super::{
+        ContentId, Duration, Exit, InstanceRefusal, InstanceSite, ItemKey, ParentError, ProcError,
+        RefusalCause, RunFault, RunStep, Stopped, classify_kill, instance_site, stop_child,
+    };
+    #[cfg(target_os = "macos")]
+    use super::{Deadline, ParentDeath, Piped, RunChild, RunSpec, Started, Streams};
     use blaze_ladder::body_ids::WalkError;
     use blaze_ladder::code_records::{CodeKey, CodeRecordError, StoreError};
     use blaze_ladder::run::{Named, RunError};
@@ -1930,7 +1935,13 @@ mod process_kind_tests {
 
 #[cfg(test)]
 mod pool_tests {
-    use super::*;
+    use super::{
+        Address, Alloc, Answers, AtAddress, Cell, Covariant, Doing, Duration, Effect, Event, FnName, Head,
+        Heard, How, ItemKey, LoopConfig, MAX_CODE_WORKERS, Nanos, OneEach, OneError, Output, Postings,
+        ReadDigest, ReadName, RunError, RunOne, RunOutcome, Runner, Said, Scratch, Signals, Status,
+        SuiteEdges, SuiteId, SuiteWave, TestHost, TestId, TestLoop, Zygotes, cap, desired_code_workers,
+        run_parent,
+    };
 
     #[test]
     fn one_filtered_test_can_use_all_code_workers() {
@@ -3061,7 +3072,7 @@ impl<'c> LazySuiteDir<'c> {
         if let Some(dir) = self.dir.get() {
             return Ok(dir);
         }
-        let named = bstd::mem::format_in!(frame, "{}", self.index);
+        let named = blaze_own::text::format(frame, core::format_args!("{}", self.index));
         let suite_path = Path::new(named.as_str()).map_err(OneError::Path)?;
         let made = self.parent.make_dir(cx, &suite_path, Durable::No).map_err(OneError::Temp)?;
         Ok(self.dir.get_or_init(|| made))
@@ -3241,9 +3252,9 @@ impl RunOne for Launched<'_, '_, '_, '_, '_, '_, '_, '_> {
     async fn run(&self, row: u32, budget: Nanos, output: &mut Output<'_>, signals: &Signals) -> Result<RunOutcome, OneError> {
         let frame = Frame::new(bstd::mem::Tag::Other).map_err(OneError::Frame)?;
         let suite_dir = self.temps.get_or_create(self.cx, &frame)?;
-        let name = bstd::mem::format_in!(&frame, "stderr-{row}");
+        let name = blaze_own::text::format(&frame, core::format_args!("stderr-{row}"));
         let path = Path::new(name.as_str()).map_err(OneError::Path)?;
-        let unwound_name = bstd::mem::format_in!(&frame, "unwound-{row}");
+        let unwound_name = blaze_own::text::format(&frame, core::format_args!("unwound-{row}"));
         let unwound_path = Path::new(unwound_name.as_str()).map_err(OneError::Path)?;
         #[cfg(target_os = "macos")]
         let clear_marker = || suite_dir.remove(self.cx, &unwound_path, Durable::No);
@@ -3463,10 +3474,10 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         let erased = blaze_own::Erased::new(frame);
         let alloc = erased.handle();
         // 1. Per-test temporary folder.
-        let name = bstd::mem::format_in!(frame, "{row}");
+        let name = blaze_own::text::format(frame, core::format_args!("{row}"));
         let named = Path::new(name.as_str()).map_err(OneError::Path)?;
         suite_dir.make_dir(cx, &named, Durable::No).map_err(OneError::Temp)?;
-        let temp = bstd::mem::format_in!(frame, "{}/{row}", self.temp);
+        let temp = blaze_own::text::format(frame, core::format_args!("{}/{row}", self.temp));
         // 2. Per-test roots rooted into the suite's single shared walk (reusing validated roots
         // from `EntryCheck::refusal` so `entry_roots` runs once per test, never twice).
         let exports = self.native.map_or(&[][..], |send| send.items);
@@ -3551,8 +3562,8 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
             }
             needs.load_boot_image_head(&image.view).map_err(OneError::Parent)?;
             child_sent.mark_boot_image(&image.view, 0);
-            let digest = bstd::mem::format_in!(frame, "{}", blaze_hex::Hex(&image.record.0.0));
-            boot_path = Some(bstd::mem::format_in!(frame, "{}/{}", self.boot.path, digest.as_str()));
+            let digest = blaze_own::text::format(frame, core::format_args!("{}", blaze_hex::Hex(&image.record.0.0)));
+            boot_path = Some(blaze_own::text::format(frame, core::format_args!("{}/{}", self.boot.path, digest.as_str())));
             boot_digest = Some(digest);
             with alloc = self.cache_alloc { self.boot.roots.borrow_mut().push(image.root); }
         }
@@ -3604,7 +3615,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
             }
         }
         let line = head.line;
-        let entry = bstd::mem::format_in!(frame, "{line}");
+        let entry = blaze_own::text::format(frame, core::format_args!("{line}"));
         // 3. Environment.
         let package = self.place.vars;
         // Borrow `self.bins` strictly synchronously here to materialize per-row read-only stubs
@@ -3649,10 +3660,10 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
         }
         // Keep the backing strings alive through the launch environment's drop.
         let provider_val;
-        let lazy_native = self.native.filter(|_| !eager_native).map(|send| bstd::mem::format_in!(frame, "lazy:{}", send.hex));
+        let lazy_native = self.native.filter(|_| !eager_native).map(|send| blaze_own::text::format(frame, core::format_args!("lazy:{}", send.hex)));
         let protocol = CompletionProtocol::ACTIVE;
         #[cfg(target_os = "macos")]
-        let unwound_full = self.tests.harnessed().then(|| bstd::mem::format_in!(frame, "{}/unwound-{row}", self.temp));
+        let unwound_full = self.tests.harnessed().then(|| blaze_own::text::format(frame, core::format_args!("{}/unwound-{row}", self.temp)));
         #[cfg(target_os = "macos")]
         let launch_target = unwound_full.as_ref().map(|path| protocol.launch_target(path.as_str(), frame));
         let mut vars = GuardedVec::with_capacity_in(self.env.len() + self.place.vars.len() + 16, alloc);
@@ -3721,7 +3732,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_, '_> {
                     harnessed: self.tests.harnessed(),
                 },
                 frame,
-            )?;
+            ).map_err(|sandbox::SandboxError { why }| OneError::Profile { why })?;
             vars.extend(plan.env());
             plan
         };
@@ -4540,7 +4551,7 @@ fn seatbelt_profile<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Covariant<'a, cap::String>, OneError> {
     let profile = base_profile(temp, control, alloc).map_err(|why| {
-        let text = bstd::mem::format_in!(frame, "{why}");
+        let text = blaze_own::text::format(frame, core::format_args!("{why}"));
         OneError::Profile { why: text.as_str().into() }
     })?;
     let mut profile = with_native(profile, store, native)?;
@@ -4577,7 +4588,7 @@ impl CompletionProtocol {
     fn launch_target<'f>(self, path: &str, frame: &'f Frame) -> String<&'f Frame> {
         match self {
             Self::LegacyUnwind => String::from_str_in(path, frame),
-            Self::CompletionV1 => bstd::mem::format_in!(frame, "{}{path}", blaze_launch::wire::run::COMPLETION_PREFIX),
+            Self::CompletionV1 => blaze_own::text::format(frame, core::format_args!("{}{path}", blaze_launch::wire::run::COMPLETION_PREFIX)),
         }
     }
 }
@@ -4847,7 +4858,7 @@ fn drain_pipes(cx: &Cx, pipes: &mut [Option<OutPipe>; 2], output: &mut Output<'_
 /// folder is opened as a tree of its own (bstd `Fs::home` over the folder's parent, the folder's
 /// name beneath it) and the file's name is stat'ed there; one stat per command.
 fn launcher_there(cx: &Cx, fs: &bstd::fs::Fs, launcher: &str, frame: &Frame) -> Result<bool, OneError> {
-    let not_looked = |why: &dyn fmt::Display| OneError::LauncherNotLooked { launcher: Box::from(launcher), why: Box::from(bstd::mem::format_in!(frame, "{why}").as_str()) };
+    let not_looked = |why: &dyn fmt::Display| OneError::LauncherNotLooked { launcher: Box::from(launcher), why: Box::from(blaze_own::text::format(frame, core::format_args!("{why}")).as_str()) };
     let Some((folder, file)) = launcher.rsplit_once('/') else { return Err(not_looked(&"the path has no folder")) };
     let Some((parent, name)) = folder.rsplit_once('/') else { return Err(not_looked(&"the folder is not an absolute path")) };
     let parent = if parent.is_empty() { "/" } else { parent };
@@ -6007,7 +6018,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     let home_blaze = home_root.open_dir(cx, fs).map_err(|why| one(OneError::Home(why)))?;
     let test = made_or_there(cx, &home_blaze, "test").map_err(one)?;
     let temps = made_or_there(cx, &test, "tmp").map_err(one)?;
-    let command = bstd::mem::format_in!(frame, "{}-{}", host.pid(), clock.now().since_start().as_nanos());
+    let command = blaze_own::text::format(frame, core::format_args!("{}-{}", host.pid(), clock.now().since_start().as_nanos()));
     let command_path = Path::new(command.as_str()).map_err(|why| one(OneError::Path(why)))?;
     let mine = temps.make_dir(cx, &command_path, Durable::No).map_err(|why| one(OneError::Temp(why)))?;
     let _mine_cleanup = MineCleanup { cx, temps: &temps, path: &command_path };
@@ -6076,7 +6087,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     for (index, suite) in suites.iter().enumerate() {
         if suite.is_some() {
             let dir = LazySuiteDir::new(&mine, index);
-            let temp = bstd::mem::format_in!(frame, "{}/{}/{index}", temps_root.as_str(), command.as_str());
+            let temp = blaze_own::text::format(frame, core::format_args!("{}/{}/{index}", temps_root.as_str(), command.as_str()));
             with alloc = alloc { dirs.push(Some((dir, temp))); }
         } else {
             with alloc = alloc { dirs.push(None); }
@@ -6296,7 +6307,7 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
 
 #[cfg(test)]
 mod package_run_tests {
-    use super::*;
+    use super::{Frame, PackageRun, PackageRunError, package_run};
     use blaze_scope::crate_env::{CrateEnv, EnvFacts, SeenRoot};
 
     fn facts(seen: SeenRoot<'static>) -> EnvFacts<'static> {
@@ -6356,7 +6367,7 @@ mod package_run_tests {
 
 #[cfg(test)]
 mod native_tests {
-    use super::*;
+    use super::{Duration, NotKept, OneError, Signals, base_profile, current_until, may_load_test_image, with_native};
     use crate::engine_native::NativeSend;
 
     #[test]
@@ -6468,7 +6479,13 @@ mod native_tests {
 
 #[cfg(test)]
 mod should_panic_tests {
-    use super::*;
+    use super::{
+        Address, Alloc, Answers, AtAddress, COMPLETION_FRAME_MAX, Cell, CompletionProtocol, Covariant, Effect,
+        Event, Exit, FnName, Frame, Head, How, LoopConfig, Nanos, NotKept, OneEach, OneError, Output,
+        Postings, ReadDigest, ReadName, RunError, RunOne, RunOutcome, Runner, Said, Scratch, Signals, Status,
+        SuiteId, TestCompletion, TestHost, TestId, TestLoop, Zygotes, base_profile, cap, child_outcome,
+        extract_panic_message, resolve_child_completion, with_boot_image, with_unwound,
+    };
     use blaze_launch::wire::run::{PANIC_PAYLOAD_MAX, PanicPayload};
     use blaze_run::plan::ShouldPanic;
 
@@ -6837,7 +6854,14 @@ mod should_panic_tests {
 
 #[cfg(test)]
 mod zero_spawn_tests {
-    use super::*;
+    use super::{
+        Alloc, Builder, By, Cell, ContentId, Covariant, Cx, DriveError, Duration, Effect, Event, FnName, Head,
+        Heard, How, ItemKey, LibKey, LoopConfig, Nanos, NotKept, OneEach, OneError, Output, Postings,
+        PreparedSuites, ReadDigest, RefCell, Refuse, RootsCache, RunError, RunOne, RunOutcome, Runner, Said,
+        Scratch, Signals, Start, Status, SuiteId, SuiteSpec, TestHost, TestId, TestLoop, TestRows, TestUnit,
+        Zygotes, cap, drive_pending, format_test_provider, prepare_suites_with, prepare_suites_with_opts,
+        suite_matches_plan,
+    };
     use blaze_cas::plain::{Lent, Settings as StoreSettings};
     use blaze_core::FileName;
     use blaze_core::sim::{Faults, Sim};
@@ -8165,7 +8189,12 @@ mod process_per_test_tests {
     use blaze_run::zygote::ProcessMode;
     use blaze_sys::posix::proc as sys_proc;
 
-    use super::*;
+    use super::{
+        Cell, ContentId, Covariant, Cx, Deadline, DriveError, Duration, Effect, Event, Head, How, LoopConfig,
+        Nanos, OneEach, OneError, Output, ParentDeath, Piped, Postings, RefCell, Refuse, RunIds, RunOne,
+        RunOutcome, RunSpec, Runner, Said, Scratch, Signals, Started, Status, Streams, SuiteId, TestHost,
+        TestId, TestLoop, Waited, Zygotes, cap, child_outcome, drive_pending, failure_short_label, list,
+    };
 
     /// Forks a real OS child process that swaps `counter` to `42` and returns `(prev, after)`
     /// via `blaze_sys::posix::proc::fork_atomic_swap` without touching any uncompiled JIT slot.

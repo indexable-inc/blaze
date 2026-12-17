@@ -43,9 +43,14 @@ use crate::phases::Phases;
 use crate::{CliError, run_names};
 
 use super::assemble::{build_crate_name_map, crate_of_item, format_symbol_name_fast};
-use super::error::*;
+use super::error::{ExportCliError, box_err, owned_fmt};
 use super::report_build_activity;
-use super::walk_cache::*;
+use super::walk_cache::{
+    DeferredVerifyMaker, ExportPutFlusher, LazyVerifyMaker, LirOnlyCodeStore, RowOutcome,
+    WalkEdgeRecorder, checkpoint_export_roots, cold_flight_key, flush_dep_body_ir_puts,
+    flush_worker_typed_batches, found_outcome, lir_key_ctx_for, record_verified_any,
+    record_verified_made, reset_row_scratch, set_row_lir_key, step_row_serial_with_edges,
+};
 
 /// Cold misses handled serially before spinning up parallel codegen workers so warm no-op builds
 /// and single-function edits pay zero worker/frame startup overhead.
@@ -150,7 +155,7 @@ pub(super) fn make_unbuilt_stub_record(
 ) -> Result<Vec<u8, SharedAlloc<'static>>, ExportCliError> {
     reset_row_scratch(row_scratch);
     let scratch_ref: &Frame = &*row_scratch;
-    let formatted = bstd::mem::format_in!(scratch_ref, "{message}");
+    let formatted = blaze_own::text::format(scratch_ref, core::format_args!("{message}"));
     let scratch_erased = Erased::new(scratch_ref);
     let scratch_alloc = scratch_erased.handle();
     let sealed = with alloc = scratch_alloc {
@@ -494,7 +499,7 @@ mod window_tests {
                 next.result = Err(CompileError::Fatal(blaze_own::String::from_str_in("missing dependency", heap.shared())));
             }
             let err = window.finish_row(next, &cx, heap).expect_err("stop behind slow row");
-            let message = bstd::mem::format_in!(cx.frame(), "{err}");
+            let message = blaze_own::text::format(cx.frame(), core::format_args!("{err}"));
             assert!(message.as_str().contains(if cancelled { "cancelled" } else { "missing dependency" }));
             bstd::error::ignored(err, crate::Ignore::AssertedFailure);
             let mut abandoned = [0; 3];
@@ -589,7 +594,7 @@ mod window_tests {
                 let row = 7 + 2 * index;
                 window.finish_row(completed(row, entries[index]), &cx, heap).expect("first completion");
                 let error = window.finish_row(completed(row, entries[index]), &cx, heap).expect_err("duplicate completion");
-                let message = bstd::mem::format_in!(cx.frame(), "{error}");
+                let message = blaze_own::text::format(cx.frame(), core::format_args!("{error}"));
                 assert!(message.as_str().contains("duplicate or unknown worker completion"));
                 bstd::error::ignored(error, crate::Ignore::AssertedFailure);
                 while let Some((key, done)) = window.take_ready(10) {
@@ -602,7 +607,7 @@ mod window_tests {
             }
             assert_eq!(accepted, 2);
             let error = window.finish_row(completed(7, entries[0]), &cx, heap).expect_err("retired completion");
-            let message = bstd::mem::format_in!(cx.frame(), "{error}");
+            let message = blaze_own::text::format(cx.frame(), core::format_args!("{error}"));
             assert!(message.as_str().contains("duplicate or unknown worker completion"));
             bstd::error::ignored(error, crate::Ignore::AssertedFailure);
             assert!(window.slots.is_empty());
@@ -1045,7 +1050,7 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                     let mut label = crate::engine_status::Label::EMPTY;
                     format_item_short_label(self.maker.records(), tabled, 64, &mut label);
                     reset_row_scratch(self.row_scratch);
-                    let msg = bstd::mem::format_in!(&*self.row_scratch, "not runnable: {why}");
+                    let msg = blaze_own::text::format(&*self.row_scratch, core::format_args!("not runnable: {why}"));
                     self.failures.record(tabled, symbol.0, label.as_str(), msg.as_str(), false);
                     *self.failed += 1;
                     with alloc = self.heap.alloc() { self.outcomes.push(RowOutcome::Failed); }
@@ -1292,7 +1297,7 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                         let mut label = crate::engine_status::Label::EMPTY;
                         format_item_short_label(self.maker.records(), tabled, 64, &mut label);
                         reset_row_scratch(self.row_scratch);
-                        let msg = bstd::mem::format_in!(&*self.row_scratch, "{why}");
+                        let msg = blaze_own::text::format(&*self.row_scratch, core::format_args!("{why}"));
                         self.failures.record(tabled, symbol.0, label.as_str(), msg.as_str(), false);
                         *self.failed += 1;
                         with alloc = self.heap.alloc() { self.outcomes.push(RowOutcome::Failed); }
@@ -1503,7 +1508,7 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
                     let mut label = crate::engine_status::Label::EMPTY;
                     format_item_short_label(self.maker.records(), tabled, 64, &mut label);
                     reset_row_scratch(self.row_scratch);
-                    let msg = bstd::mem::format_in!(&*self.row_scratch, "not runnable: {why}");
+                    let msg = blaze_own::text::format(&*self.row_scratch, core::format_args!("not runnable: {why}"));
                     self.failures.record(tabled, symbol.0, label.as_str(), msg.as_str(), false);
                     *self.failed += 1;
                     if let Some(slot) = self.par_outcomes.get_mut(rel) {
@@ -1757,7 +1762,7 @@ impl<D: blaze_core::Driver> ExportWalkHost<'_, '_, '_, '_, '_, '_, '_, D> {
                         let mut label = crate::engine_status::Label::EMPTY;
                         format_item_short_label(self.maker.records(), tabled, 64, &mut label);
                         reset_row_scratch(self.row_scratch);
-                        let msg = bstd::mem::format_in!(&*self.row_scratch, "{why}");
+                        let msg = blaze_own::text::format(&*self.row_scratch, core::format_args!("{why}"));
                         self.failures.record(tabled, symbol.0, label.as_str(), msg.as_str(), false);
                         *self.failed += 1;
                         if let Some(slot) = self.par_outcomes.get_mut(rel) {
@@ -2625,7 +2630,7 @@ pub(super) fn stage_export_walk<D: blaze_core::Driver>(
                         let mut label = crate::engine_status::Label::EMPTY;
                         format_item_short_label(state.maker.records(), tabled, 64, &mut label);
                         reset_row_scratch(&mut state.row_scratch);
-                        let msg = bstd::mem::format_in!(&state.row_scratch, "not runnable: {why}");
+                        let msg = blaze_own::text::format(&state.row_scratch, core::format_args!("not runnable: {why}"));
                         failures.record(tabled, symbol.0, label.as_str(), msg.as_str(), false);
                         state.counts.failed += 1;
                         with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::Failed); }
@@ -2861,7 +2866,7 @@ pub(super) fn stage_export_walk<D: blaze_core::Driver>(
                             let mut label = crate::engine_status::Label::EMPTY;
                             format_item_short_label(state.maker.records(), tabled, 64, &mut label);
                             reset_row_scratch(&mut state.row_scratch);
-                            let msg = bstd::mem::format_in!(&state.row_scratch, "{why}");
+                            let msg = blaze_own::text::format(&state.row_scratch, core::format_args!("{why}"));
                             failures.record(tabled, symbol.0, label.as_str(), msg.as_str(), false);
                             state.counts.failed += 1;
                             with alloc = inputs.heap.alloc() { state.outcomes.push(RowOutcome::Failed); }

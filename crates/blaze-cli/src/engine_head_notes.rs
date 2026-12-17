@@ -313,7 +313,7 @@ pub(crate) fn print_grouped<'b>(cx: &Cx, blocks: impl Iterator<Item = (Name, &'b
             }
             h.finish()
         }, || {
-            let mut line = bstd::mem::format_in!(frame, "heads: {count} head(s) failed: {why}: first ");
+            let mut line = blaze_own::text::format(frame, core::format_args!("heads: {count} head(s) failed: {why}: first "));
             for (i, (_, head)) in first.iter().enumerate() {
                 if i != 0 {
                     line.push_str(", ");
@@ -326,7 +326,7 @@ pub(crate) fn print_grouped<'b>(cx: &Cx, blocks: impl Iterator<Item = (Name, &'b
         })?;
     }
     if groups.len() > MOST_GROUPS {
-        print::note(cx, bstd::mem::format_in!(frame, "heads: and {} more reason(s)", groups.len() - MOST_GROUPS).as_str(), shown, frame, out)?;
+        print::note(cx, blaze_own::text::format(frame, core::format_args!("heads: and {} more reason(s)", groups.len() - MOST_GROUPS)).as_str(), shown, frame, out)?;
     }
     Ok(())
 }

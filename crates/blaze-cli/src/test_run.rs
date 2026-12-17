@@ -1068,7 +1068,7 @@ mod tests;
 
 #[cfg(test)]
 mod host_sandbox_tests {
-    use super::*;
+    use super::{Alloc, Config, Effect, Heard, Host, Nanos, RunError, Runner, Start, SuiteId, TestId, Zygotes};
     use crate::test_loop::CannotRun;
 
     /// Counts how many times `Runner` starts a suite zygote on a given `Host`.

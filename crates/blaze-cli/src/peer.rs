@@ -650,7 +650,7 @@ fn scan_cargo_cache<'a>(
 }
 
 fn ip_to_host_str(ip: IpAddr, frame: &Frame) -> bstd::mem::String<&Frame> {
-    bstd::mem::format_in!(frame, "{ip}")
+    blaze_own::text::format(frame, core::format_args!("{ip}"))
 }
 
 /// Opens a `bstd::net::Listener` on `(ip, port)`. When `port == 0`, probes candidate ports in
@@ -1949,10 +1949,12 @@ impl SegzPeerConn {
             Err(_) => return (SegzPeerConn { peer, conn }, Err(SegzFetchError::BadResponse("digest hex"))),
         };
         let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
-        let req = bstd::mem::format_in!(
+        let req = blaze_own::text::format(
             cx.frame(),
-            "GET {SEGZ_ROUTE_PREFIX}{hex_str} HTTP/1.1\r\nHost: {}\r\nConnection: {conn_hdr}\r\n\r\n",
-            peer,
+            core::format_args!(
+                "GET {SEGZ_ROUTE_PREFIX}{hex_str} HTTP/1.1\r\nHost: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                peer,
+            ),
         );
         let Some(conn) = conn else {
             return (SegzPeerConn { peer, conn: None }, Err(SegzFetchError::BadResponse("peer connection already closed")));
@@ -2155,8 +2157,8 @@ pub(crate) fn run(
     let frame = cx.frame();
 
     let cargo_home = match (crate::env_var(env, "CARGO_HOME")?, crate::env_var(env, "HOME")?) {
-        (Some(cargo), _) => bstd::mem::format_in!(frame, "{cargo}"),
-        (None, Some(home)) => bstd::mem::format_in!(frame, "{}/.cargo", home.trim_end_matches('/')),
+        (Some(cargo), _) => blaze_own::text::format(frame, core::format_args!("{cargo}")),
+        (None, Some(home)) => blaze_own::text::format(frame, core::format_args!("{}/.cargo", home.trim_end_matches('/'))),
         (None, None) => return Err(CliError::Peer(PeerError::NoCargoHome)),
     };
 
@@ -2236,10 +2238,18 @@ mod tests {
     use bstd::io::Io;
     use bstd::mem::TASK_FRAME;
 
-    use super::*;
+    use super::{
+        Arc, BZS1_CACHE_ALLOC, Bzs1Cache, CLOSE_WAIT, ContentId, HAVE_HEADER_BYTES, HAVE_MAX_BYTES,
+        HasPacket, MAX_SEGZ_BYTES, Namespace, OwnVec, Path, PeerError, PeerHttpRequest, SegzFetchError,
+        SegzPeerConn, Served, check_segment, close_server, decode_has_segz, decode_have,
+        decode_have_segz, encode_has_segz, encode_have_segz, encode_wire_segment,
+        fetch_verified_segz_from_peer, open_listener, open_udp, parse_peer_http_request,
+        probe_lan_segz, scan_cargo_cache, scan_segz_dir, serve_loop, serve_loop_with_cache,
+    };
     use crate::fetch::LanPeerConfig;
     #[cfg(feature = "fetch")]
     use {
+        super::{Bytes, sha256},
         blaze_drive::fetch_task,
         blaze_fetch::{pack::PackView, plan::Unit},
         blaze_own::String as OwnString,
@@ -2318,17 +2328,19 @@ mod tests {
             let mut rng = io.need_rng().expect("rng");
             let tag = rng.next_u64() ^ u64::from(udp_port);
 
-            let sub = bstd::mem::format_in!(cx.frame(), "blaze-peer-test-{label}-{tag:x}");
-            let peer_cargo_abs = bstd::mem::format_in!(cx.frame(), "/tmp/{}/peer-cargo", sub.as_str());
-            let client_home_abs = bstd::mem::format_in!(cx.frame(), "/tmp/{}/client-home", sub.as_str());
-            let client_cargo_abs = bstd::mem::format_in!(cx.frame(), "/tmp/{}/client-cargo", sub.as_str());
-            let crate_rel = bstd::mem::format_in!(
+            let sub = blaze_own::text::format(cx.frame(), core::format_args!("blaze-peer-test-{label}-{tag:x}"));
+            let peer_cargo_abs = blaze_own::text::format(cx.frame(), core::format_args!("/tmp/{}/peer-cargo", sub.as_str()));
+            let client_home_abs = blaze_own::text::format(cx.frame(), core::format_args!("/tmp/{}/client-home", sub.as_str()));
+            let client_cargo_abs = blaze_own::text::format(cx.frame(), core::format_args!("/tmp/{}/client-cargo", sub.as_str()));
+            let crate_rel = blaze_own::text::format(
                 cx.frame(),
-                "{}/peer-cargo/registry/cache/index.crates.io-1949cf8c6b5b557f/{crate_name}-0.1.0.crate",
-                sub.as_str(),
+                core::format_args!(
+                    "{}/peer-cargo/registry/cache/index.crates.io-1949cf8c6b5b557f/{crate_name}-0.1.0.crate",
+                    sub.as_str(),
+                ),
             );
-            let client_marker_rel = bstd::mem::format_in!(cx.frame(), "{}/client-home/.keep", sub.as_str());
-            let cargo_marker_rel = bstd::mem::format_in!(cx.frame(), "{}/client-cargo/.keep", sub.as_str());
+            let client_marker_rel = blaze_own::text::format(cx.frame(), core::format_args!("{}/client-home/.keep", sub.as_str()));
+            let cargo_marker_rel = blaze_own::text::format(cx.frame(), core::format_args!("{}/client-cargo/.keep", sub.as_str()));
             fs.root()
                 .publish(cx, &Path::new(crate_rel.as_str()).expect("crate path"), Content::bytes(archive.as_slice()), Durable::No)
                 .expect("write cached crate");
@@ -2456,7 +2468,7 @@ mod tests {
 
             let key_bytes = crate::fetch::key_hex(&planned_unit.key());
             let key_str = core::str::from_utf8(&key_bytes).expect("hex");
-            let stored_rel = bstd::mem::format_in!(cx.frame(), "{}/client-home/{}/{key_str}", sub.as_str(), blaze_paths::home::SOURCES);
+            let stored_rel = blaze_own::text::format(cx.frame(), core::format_args!("{}/client-home/{}/{key_str}", sub.as_str(), blaze_paths::home::SOURCES));
             let stored = {
                 let mut rec = Bytes::new_in(cx.frame(), "read stored BLZFPK03");
                 if fs.root().read_all(cx, &Path::new(stored_rel.as_str()).expect("stored path"), &mut rec).is_ok() {
@@ -2553,7 +2565,7 @@ mod tests {
         let hex = blaze_hex::encode_array::<32, 64>(&d1.0);
         let hex_str = core::str::from_utf8(&hex).expect("hex");
         let alloc = blaze_own::testing::heap().alloc();
-        let req = blaze_own::format_in!(alloc, "GET /v1/segz/{hex_str} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let req = blaze_own::text::format(alloc, core::format_args!("GET /v1/segz/{hex_str} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
         assert_eq!(parse_peer_http_request(req.as_bytes()), PeerHttpRequest::GetSegz(d1));
         assert_eq!(
             parse_peer_http_request(b"GET /v1/segz/../../etc/passwd HTTP/1.1\r\nHost: x\r\n\r\n"),
@@ -2630,13 +2642,13 @@ mod tests {
             let mut rng = io.need_rng().expect("rng");
             let tag = rng.next_u64() ^ u64::from(udp_port);
 
-            let sub = bstd::mem::format_in!(cx.frame(), "blaze-peer-segz-{label}-{tag:x}");
-            let peer_cargo_abs = bstd::mem::format_in!(cx.frame(), "/tmp/{}/peer-cargo", sub.as_str());
-            let cargo_marker_rel = bstd::mem::format_in!(cx.frame(), "{}/peer-cargo/registry/.keep", sub.as_str());
+            let sub = blaze_own::text::format(cx.frame(), core::format_args!("blaze-peer-segz-{label}-{tag:x}"));
+            let peer_cargo_abs = blaze_own::text::format(cx.frame(), core::format_args!("/tmp/{}/peer-cargo", sub.as_str()));
+            let cargo_marker_rel = blaze_own::text::format(cx.frame(), core::format_args!("{}/peer-cargo/registry/.keep", sub.as_str()));
             let hex = blaze_hex::encode_array::<32, 64>(&digest.0);
             let hex_str = core::str::from_utf8(&hex).expect("hex");
-            let segz_rel = bstd::mem::format_in!(cx.frame(), "{}/segs/segz-{hex_str}", sub.as_str());
-            let segs_dir_rel = bstd::mem::format_in!(cx.frame(), "{}/segs", sub.as_str());
+            let segz_rel = blaze_own::text::format(cx.frame(), core::format_args!("{}/segs/segz-{hex_str}", sub.as_str()));
+            let segs_dir_rel = blaze_own::text::format(cx.frame(), core::format_args!("{}/segs", sub.as_str()));
 
             fs.root()
                 .publish(cx, &Path::new(cargo_marker_rel.as_str()).expect("cargo marker"), Content::bytes(b""), Durable::No)
@@ -2775,8 +2787,8 @@ mod tests {
         let fs = io.need_fs().expect("fs");
         let hex = blaze_hex::encode_array::<32, 64>(&digest.0);
         let hex_str = core::str::from_utf8(&hex).expect("hex");
-        let segz_path = bstd::mem::format_in!(cx.frame(), "priv/segz-{hex_str}");
-        let raw_path = bstd::mem::format_in!(cx.frame(), "priv/seg-{hex_str}");
+        let segz_path = blaze_own::text::format(cx.frame(), core::format_args!("priv/segz-{hex_str}"));
+        let raw_path = blaze_own::text::format(cx.frame(), core::format_args!("priv/seg-{hex_str}"));
         fs.root().publish(&cx, &Path::new(segz_path.as_str()).expect("p"), Content::bytes(wire.as_slice()), Durable::No).expect("w");
         fs.root().publish(&cx, &Path::new(raw_path.as_str()).expect("p"), Content::bytes(raw.as_slice()), Durable::No).expect("w");
         let dir = fs.open_dir(&cx, &Path::new("priv").expect("p")).expect("dir").read_only();
@@ -2819,17 +2831,17 @@ mod tests {
             let udp_port = 47729u16;
             let tag = rng.next_u64() ^ u64::from(udp_port);
 
-            let sub = bstd::mem::format_in!(cx.frame(), "blaze-peer-ka-{tag:x}");
-            let peer_cargo_abs = bstd::mem::format_in!(cx.frame(), "/tmp/{}/peer-cargo", sub.as_str());
-            let cargo_marker_rel = bstd::mem::format_in!(cx.frame(), "{}/peer-cargo/registry/.keep", sub.as_str());
+            let sub = blaze_own::text::format(cx.frame(), core::format_args!("blaze-peer-ka-{tag:x}"));
+            let peer_cargo_abs = blaze_own::text::format(cx.frame(), core::format_args!("/tmp/{}/peer-cargo", sub.as_str()));
+            let cargo_marker_rel = blaze_own::text::format(cx.frame(), core::format_args!("{}/peer-cargo/registry/.keep", sub.as_str()));
             let hex1 = blaze_hex::encode_array::<32, 64>(&digest1.0);
             let hex1_str = core::str::from_utf8(&hex1).expect("hex1");
             let hex2 = blaze_hex::encode_array::<32, 64>(&digest2.0);
             let hex2_str = core::str::from_utf8(&hex2).expect("hex2");
             // Publish BOTH as raw `seg-` BLPS files to exercise `SegzKind::RawBlps` + `Bzs1Cache`.
-            let seg1_rel = bstd::mem::format_in!(cx.frame(), "{}/segs/seg-{hex1_str}", sub.as_str());
-            let seg2_rel = bstd::mem::format_in!(cx.frame(), "{}/segs/seg-{hex2_str}", sub.as_str());
-            let segs_dir_rel = bstd::mem::format_in!(cx.frame(), "{}/segs", sub.as_str());
+            let seg1_rel = blaze_own::text::format(cx.frame(), core::format_args!("{}/segs/seg-{hex1_str}", sub.as_str()));
+            let seg2_rel = blaze_own::text::format(cx.frame(), core::format_args!("{}/segs/seg-{hex2_str}", sub.as_str()));
+            let segs_dir_rel = blaze_own::text::format(cx.frame(), core::format_args!("{}/segs", sub.as_str()));
 
             fs.root().publish(cx, &Path::new(cargo_marker_rel.as_str()).expect("p"), Content::bytes(b""), Durable::No).expect("w");
             fs.root().publish(cx, &Path::new(seg1_rel.as_str()).expect("p"), Content::bytes(raw1.as_slice()), Durable::No).expect("w");

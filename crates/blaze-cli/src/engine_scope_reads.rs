@@ -972,7 +972,7 @@ impl ScopeReads for PlantedCells {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CELLS, CellId, ContentId, FrozenCrateBitset, GrainsIn, Name, ReadGrains, WHOLE};
     use blaze_drive::Key;
     use blaze_drive::key::{ABSENT, crate_scope_name};
     use blaze_engine::{CellDigests, RowFacts};

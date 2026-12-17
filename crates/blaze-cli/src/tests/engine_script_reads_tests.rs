@@ -6,7 +6,7 @@
 //! (`ReadsPlant::FileDropped`) drops the `file:` read and misses the edit a fresh run sees.
 
 use bstd::int::Int as _;
-use super::*;
+use super::{BUDGET, Durable, Io, Limits, Path, SimWorld, TASK_FRAME, write};
 
 use crate::engine_script_reads::{self as reads, CheckoutRead, NoCell, ReadKind, ReadsPlant};
 use crate::sweep::{Follow, LeafKind, Leaves, Plant, Rows, Stamp, Stamps};

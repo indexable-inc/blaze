@@ -521,7 +521,7 @@ fn decode_body_source<'s>(
         return Ok(BodySource::Run(run_kind));
     }
     let read = |why: TypedReadError| {
-        let shown = blaze_own::format_in!(alloc, "{why}");
+        let shown = blaze_own::text::format(alloc, core::format_args!("{why}"));
         bstd::error::ignored(why, Ignore::BoxedAsWords);
         TypedGap::Read { key, why: Box::new(ShownTypedReadError(shown)) }
     };

@@ -14,7 +14,11 @@ use bstd::path::Path;
 use bstd::test::BUDGET;
 
 use super::tests::{DYN, ECHO, HUB, LEAF, SHOUT, ToyFront, W, builder, frames, need, symbol_of};
-use super::*;
+use super::{
+    Alloc, Built, CapScratch, Cx, Dir, Down, Folder, Lazy, ListHeld, Needed, Needs, ParentError,
+    RECORDS, ReadWrite, RecordId, RecordsDir, StartHead, Symbol, ahead_of, file_name, split,
+    start_list,
+};
 use crate::run_bytes::{Chosen, Delivery, RunBytes, SentWhy};
 use crate::start_list::Line;
 

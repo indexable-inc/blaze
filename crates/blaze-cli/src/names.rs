@@ -1075,7 +1075,7 @@ fn encode_expansions_in(
     let unwritten = |why: &str| Unwritten { crate_name: crate_name.into(), section: "expansions", why: why.into() };
     let g = Global;
     let prepared = blaze_scope::expansion_records::prepare(names, alloc)
-        .map_err(|error| unwritten(blaze_own::format_in!(alloc, "{error}").as_str()))?;
+        .map_err(|error| unwritten(blaze_own::text::format(alloc, core::format_args!("{error}")).as_str()))?;
     let unique = prepared.unique();
     let n_rec = unique.len();
     let compress_chunk = |chunk: &[(&str, &[u8])]| -> Result<blaze_own::Vec<(ContentId, blaze_own::Vec<u8, _>), _>, Unwritten> {
@@ -1084,12 +1084,12 @@ fn encode_expansions_in(
         // of 32 MiB per worker, scaling automatically for unusually large expansions.
         let reserve = (4usize << 20).max(max_raw.saturating_mul(8).saturating_add(2 << 20));
         let mut local = Frame::with_reserve(reserve, blaze_mem::Tag::Nameres)
-            .map_err(|error| unwritten(blaze_own::format_in!(g, "scratch frame: {error:?}").as_str()))?;
+            .map_err(|error| unwritten(blaze_own::text::format(g, core::format_args!("scratch frame: {error:?}")).as_str()))?;
         let result = {
             let erased = blaze_own::Erased::new(&local);
             let local_alloc = erased.bump().alloc();
             blaze_scope::expansion_records::compress_chunk(chunk, local_alloc, g)
-                .map_err(|error| unwritten(blaze_own::format_in!(local_alloc, "{error}").as_str()))
+                .map_err(|error| unwritten(blaze_own::text::format(local_alloc, core::format_args!("{error}")).as_str()))
         };
         local.reset();
         if local.committed() > SECTION_SCRATCH_TRIM_AT {
@@ -1118,12 +1118,12 @@ fn encode_expansions_in(
                 match job.join(cx) {
                     Ok(Ok(part)) => flat.extend(part),
                     Ok(Err(err)) => { first_err.get_or_insert(err); }
-                    Err(why) => { first_err.get_or_insert(unwritten(blaze_own::format_in!(alloc, "{why}").as_str())); }
+                    Err(why) => { first_err.get_or_insert(unwritten(blaze_own::text::format(alloc, core::format_args!("{why}")).as_str())); }
                 }
             });
         }
         if let Err(why) = scope.join(cx) {
-            first_err.get_or_insert(unwritten(blaze_own::format_in!(alloc, "{why}").as_str()));
+            first_err.get_or_insert(unwritten(blaze_own::text::format(alloc, core::format_args!("{why}")).as_str()));
         }
         if let Some(err) = first_err {
             return Err(err);
@@ -1135,7 +1135,7 @@ fn encode_expansions_in(
     stored_keys.extend_from_iter(flat.iter().map(|(key, _)| *key));
     let (dir_bytes, order) = prepared
         .finish_directory(&stored_keys, alloc)
-        .map_err(|error| unwritten(blaze_own::format_in!(alloc, "{error}").as_str()))?;
+        .map_err(|error| unwritten(blaze_own::text::format(alloc, core::format_args!("{error}")).as_str()))?;
     let mut records = blaze_own::Vec::with_capacity_in(n_rec, g);
     for &u in order.iter() {
         if let Some(slot) = flat.get_mut(u) {
@@ -1145,7 +1145,7 @@ fn encode_expansions_in(
     }
     drop(flat);
     let dir = blaze_scope::expansion_records::Directory::open(&dir_bytes[..])
-        .map_err(|error| unwritten(blaze_own::format_in!(alloc, "{error}").as_str()))?;
+        .map_err(|error| unwritten(blaze_own::text::format(alloc, core::format_args!("{error}")).as_str()))?;
     let calls = u32::try_from(dir.len())
         .map_err(|_| unwritten("more than a u32 of macro calls"))?;
     let mut expansions_hash = blaze_ids::Hasher::new(EXPANSIONS_OUT_DOMAIN);
@@ -1153,7 +1153,7 @@ fn encode_expansions_in(
     for i in 0..dir.len() {
         let entry = dir
             .entry_at(i)
-            .map_err(|error| unwritten(blaze_own::format_in!(alloc, "{error}").as_str()))?;
+            .map_err(|error| unwritten(blaze_own::text::format(alloc, core::format_args!("{error}")).as_str()))?;
         expansions_hash.id(&entry.call.0).id(&entry.record);
     }
     let expansions_out = expansions_hash.finish();
@@ -1180,11 +1180,13 @@ fn encode_tests_section<'a>(
         Ok(section) => Some(section),
         Err(blaze_scope::tests_record::TestsRecordError::NotATestUnit { .. }) => None,
         Err(error) => {
-            let why = blaze_own::format_in!(kept, "{error}");
-            let msg = blaze_own::format_in!(
+            let why = blaze_own::text::format(kept, core::format_args!("{error}"));
+            let msg = blaze_own::text::format(
                 kept,
-                "{}",
-                Unwritten { crate_name: crate_name.into(), section: "tests", why: why.as_str().into() }
+                core::format_args!(
+                    "{}",
+                    Unwritten { crate_name: crate_name.into(), section: "tests", why: why.as_str().into() }
+                ),
             );
             tests_refused = Some(msg);
             None
@@ -1347,11 +1349,11 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         // Test findings and native links need the full crate and stay on its owner.
         let sec2_job = scope.may_overlap("names: encode section 2 (names)", 64 << 10, move |_| {
             let mut local = Frame::with_reserve(worker_scratch, blaze_mem::Tag::Nameres)
-                .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "names", why: blaze_own::format_in!(kept, "scratch frame: {error:?}").as_str().into() })?;
+                .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "names", why: blaze_own::text::format(kept, core::format_args!("scratch frame: {error:?}")).as_str().into() })?;
             let result = {
                 let erased = blaze_own::Erased::new(&local);
                 let bytes = names_ref.encode_names(erased.arena())
-                    .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "names", why: blaze_own::format_in!(kept, "{error:?}").as_str().into() })?;
+                    .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "names", why: blaze_own::text::format(kept, core::format_args!("{error:?}")).as_str().into() })?;
                 let digest = ContentId::of(NAMES_OUT_DOMAIN, &bytes);
                 Ok::<_, Unwritten>((copy_to_kept(&bytes, kept), digest))
             };
@@ -1363,7 +1365,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         });
         let sec3_job = scope.may_overlap("names: encode section 3 (items)", 64 << 10, move |cx| {
             let mut local = Frame::with_reserve(worker_scratch, blaze_mem::Tag::Nameres)
-                .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "items", why: blaze_own::format_in!(kept, "scratch frame: {error:?}").as_str().into() })?;
+                .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "items", why: blaze_own::text::format(kept, core::format_args!("scratch frame: {error:?}")).as_str().into() })?;
             let result = {
                 let erased = blaze_own::Erased::new(&local);
                 let par = ItemsWorkers { cx, workers };
@@ -1378,7 +1380,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                     },
                 };
                 let bytes = encoded
-                    .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "items", why: blaze_own::format_in!(kept, "{error:?}").as_str().into() })?;
+                    .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "items", why: blaze_own::text::format(kept, core::format_args!("{error:?}")).as_str().into() })?;
                 let digest = ContentId::of(ITEMS_OUT_DOMAIN, &bytes);
                 Ok::<_, Unwritten>((copy_to_kept(&bytes, kept), digest))
             };
@@ -1390,7 +1392,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         });
         let sec4_res = crate::work::unwinding_msg(|| {
             let mut local = Frame::with_reserve(worker_scratch, blaze_mem::Tag::Nameres)
-                .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "tests", why: blaze_own::format_in!(kept, "scratch frame: {error:?}").as_str().into() })?;
+                .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "tests", why: blaze_own::text::format(kept, core::format_args!("scratch frame: {error:?}")).as_str().into() })?;
             let result = {
                 let erased = blaze_own::Erased::new(&local);
                 Ok::<_, Unwritten>(encode_tests_section(done.names, member, crate_name, erased.bump().alloc(), kept))
@@ -1403,12 +1405,12 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         }, kept);
         let sec6_res = crate::work::unwinding_msg(|| {
             let mut local = Frame::with_reserve(worker_scratch, blaze_mem::Tag::Nameres)
-                .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "link table", why: blaze_own::format_in!(kept, "scratch frame: {error:?}").as_str().into() })?;
+                .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "link table", why: blaze_own::text::format(kept, core::format_args!("scratch frame: {error:?}")).as_str().into() })?;
             let result = {
                 let erased = blaze_own::Erased::new(&local);
                 let bump = erased.bump();
                 let links = blaze_ladder::native_links::scope_table(done.names, bump)
-                    .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "link table", why: blaze_own::format_in!(kept, "{error:?}").as_str().into() })?;
+                    .map_err(|error| Unwritten { crate_name: crate_name.into(), section: "link table", why: blaze_own::text::format(kept, core::format_args!("{error:?}")).as_str().into() })?;
                 Ok::<_, Unwritten>(copy_to_kept(&links, kept))
             };
             local.reset();
@@ -1427,14 +1429,14 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
         let sec3_res = sec3_job.join(cx);
         let scope_res = scope.join(cx);
 
-        let (sec2, names_out) = sec2_res.map_err(|why| unwritten("names", blaze_own::format_in!(kept, "{why}").as_str().into()))?;
-        let (sec3, items_out) = sec3_res.map_err(|why| unwritten("items", blaze_own::format_in!(kept, "{why}").as_str().into()))?;
+        let (sec2, names_out) = sec2_res.map_err(|why| unwritten("names", blaze_own::text::format(kept, core::format_args!("{why}")).as_str().into()))?;
+        let (sec3, items_out) = sec3_res.map_err(|why| unwritten("items", blaze_own::text::format(kept, core::format_args!("{why}")).as_str().into()))?;
         let TestsSection { bytes: sec4, refused: tests_refused, marks: test_marks } =
             sec4_res.map_err(|why| unwritten("tests", std::format!("panicked: {}", why.as_str())))??;
         let (sec5, extras, expansions_out) = sec5_res?;
         let sec6 = sec6_res.map_err(|why| unwritten("link table", std::format!("panicked: {}", why.as_str())))??;
         if let Err(why) = scope_res {
-            return Err(unwritten("scope_record", blaze_own::format_in!(kept, "{why}").as_str().into()));
+            return Err(unwritten("scope_record", blaze_own::text::format(kept, core::format_args!("{why}")).as_str().into()));
         }
 
         // Pre-size `payload` once (exact for non-surface crates; with modest cell-table headroom
@@ -1481,7 +1483,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                         (blaze_scope::names_cells::Section::Expansions, expansions_bytes),
                     ];
                     blaze_scope::names_cells::crate_table(done.names, names_bytes, items_bytes, &wholes, scratch)
-                        .map_err(|error| unwritten("cell table", blaze_own::format_in!(scratch.alloc(), "{error:?}").as_str().into()))?
+                        .map_err(|error| unwritten("cell table", blaze_own::text::format(scratch.alloc(), core::format_args!("{error:?}")).as_str().into()))?
                 };
                 let at = sections::next_section(&payload);
                 let final_len = at.checked_add(bytes.len()).filter(|&end| end <= (usize::MAX >> 1))
@@ -1556,7 +1558,7 @@ fn scope_record_with_scratch<'a>(cx: &Cx, workers: core::num::NonZeroU32, done: 
                         (blaze_scope::names_cells::Section::Expansions, expansions_bytes),
                     ];
                     blaze_scope::names_cells::crate_table(done.names, names_bytes, items_bytes, &wholes, scratch)
-                        .map_err(|error| unwritten("cell table", blaze_own::format_in!(scratch.alloc(), "{error:?}").as_str().into()))?
+                        .map_err(|error| unwritten("cell table", blaze_own::text::format(scratch.alloc(), core::format_args!("{error:?}")).as_str().into()))?
                 };
                 let at = sections::next_section(&payload);
                 let final_len = at.checked_add(bytes.len()).filter(|&end| end <= (usize::MAX >> 1))
@@ -2827,7 +2829,7 @@ fn make_world<'f>(
     let checkout: &'f ReadTree = frame.alloc(ReadTree(reader));
     let bump: blaze_own::Bump<'static> = frame.alloc(blaze_own::Erased::new(frame)).bump();
     let world_err = |e: WorldError<'_>| -> NamesError {
-        let words = bstd::mem::format_in!(frame, "{e}");
+        let words = blaze_own::text::format(frame, core::format_args!("{e}"));
         match e {
             WorldError::Toolchain(_) => NamesError::Toolchain(String::from(words.as_str())),
             WorldError::Source(_) | WorldError::PathNotPlaced { .. } | WorldError::BlazeEditionBuildScript { .. }

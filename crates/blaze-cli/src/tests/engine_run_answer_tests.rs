@@ -6,7 +6,7 @@
 //! the stored unit graph as the run reads them. A child of main.rs's tests: its helpers are
 //! theirs.
 
-use super::*;
+use super::{Io, Limits, SimWorld, work, write};
 
 use blaze_drive::{Kind, Name, Tool};
 use blaze_engine::last::LastError;

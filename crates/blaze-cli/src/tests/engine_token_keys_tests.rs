@@ -6,7 +6,7 @@
 //! Expected lines: the rows' own (`row K.. : outlines N, ...`), and `token keys: the error moved
 //! from <line> to <line> with no body entered`.
 
-use super::*;
+use super::{BUDGET, Io, Limits, MANIFEST, Path, SimWorld, Status, TASK_FRAME, WS, lang_shelf, stdout, write};
 
 use super::engine_edit_rows_tests::{A_LIB, a_lib_above, a_lib_doc, a_lib_wrong, a_lib_wrong_inside, Oracle, Seen, cold, entered_existing, findings, request, seen, settle, world};
 use blaze_engine::Stage;

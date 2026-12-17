@@ -16,7 +16,7 @@ use blaze_report::frame::{Caps, Closing, Counts, Coverage, Edit, Finding, Fixes,
 use crate::fix::{Change, Id, Listed};
 use bstd::cx::Cx;
 use bstd::fs::{Content, Dir, Durable, ReadWrite};
-use bstd::mem::{Bytes, Frame, format_in};
+use bstd::mem::{Bytes, Frame};
 use bstd::out::Out;
 use bstd::path::Path;
 
@@ -246,7 +246,7 @@ fn placed_in<'f>(path: &'f str, text: &str, read: blaze_ids::ContentId, grammar:
 fn unplaced<'f>(message: &'f [u8], finding: &Print<'_>, no_text: blaze_ids::ContentId, one: &Frame) -> Result<Listed<'f>, CliError> {
     let area = area_of(finding);
     let code = code_of(area, finding.rule);
-    let about = format_in!(one, "{}", finding.name);
+    let about = blaze_own::text::format(one, core::format_args!("{}", finding.name));
     let id = Id::of(about.as_bytes(), 0, &[], code, (finding.start, finding.end))?;
     Ok(Listed { path: None, about: finding.name, read: no_text, area, rule: finding.rule, words: message, item: 0, start: finding.start, end: finding.end, id, fix: None })
 }
@@ -908,8 +908,8 @@ fn finding_about<'f>(cx: &Cx, l: &Listed<'f>, text: &[u8], file: Option<&str>, s
         }, || {
             // Its file when it is about one as a whole; else its task's name is its place.
             let about = match file {
-                Some(file) => format_in!(frame, "{file}"),
-                None => format_in!(frame, "{}", l.about),
+                Some(file) => blaze_own::text::format(frame, core::format_args!("{file}")),
+                None => blaze_own::text::format(frame, core::format_args!("{}", l.about)),
             };
             let alloc = erased.handle();
             let mut line = guard(String::new(), alloc);
@@ -1127,13 +1127,13 @@ pub(crate) fn stage_notes(cx: &Cx, not: &[&'static str], shown: &Shown<'_>, fram
             (true, crate::work::BORROWS_STAGE) => "a body's move and borrow check did not run to the end (each such body is named in a note above)",
             (true, _) => "it did not run whole (the notes above say why)",
         };
-        note(cx, format_in!(frame, "NOT checked: {stage}: {why}").as_str(), shown, frame, out)?;
+        note(cx, blaze_own::text::format(frame, core::format_args!("NOT checked: {stage}: {why}")).as_str(), shown, frame, out)?;
     }
     let drawn = shown.each || crate::body_types::BORROWS_ARE_ERRORS;
     if shown.borrows_unchecked > 0 && !drawn {
         let n = shown.borrows_unchecked;
         let bodies = if n == 1 { "body" } else { "bodies" };
-        note(cx, format_in!(frame, "{n} {bodies} type-checked whole had the move and borrow check refused (`--each` names each)").as_str(), shown, frame, out)?;
+        note(cx, blaze_own::text::format(frame, core::format_args!("{n} {bodies} type-checked whole had the move and borrow check refused (`--each` names each)")).as_str(), shown, frame, out)?;
     }
     Ok(())
 }
@@ -1306,9 +1306,16 @@ mod tests {
             RefusalRule::Program,
             RefusalRule::UnknownBlazeAttribute,
         ];
-        // The ladder's repr(u16) discriminant is the report rule number.
-        let ladder = refusals.into_iter().map(|rule| (Area::Ladder, rule as u16));
-        for (area, number) in emitted.into_iter().chain(ladder) {
+        for rule in refusals {
+            let (number, name) = match rule {
+                RefusalRule::Unsupported => (1, "not-supported-yet"),
+                RefusalRule::Syntax => (2, "syntax"),
+                RefusalRule::Program => (3, "program-refused"),
+                RefusalRule::UnknownBlazeAttribute => (4, "unknown-blaze-attribute"),
+            };
+            assert_eq!(wording(Area::Ladder, number).map(|words| words.name), Some(name), "{rule:?}");
+        }
+        for (area, number) in emitted {
             assert!(wording(area, number).is_some(), "a rule blaze-cli prints has no words in WORDINGS: {area:?} {number}");
         }
     }

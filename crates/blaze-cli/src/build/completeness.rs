@@ -60,7 +60,7 @@ pub(super) fn audit_jit_runnability(
         for entry in listed.iter() {
             crate::check_cancelled()?;
             let Some(key) = crate::body_types::covered::body_key(records, entry.body) else {
-                let shown = bstd::mem::format_in!(frame, "JIT audit cannot resolve listed body {:?}", entry.body);
+                let shown = blaze_own::text::format(frame, core::format_args!("JIT audit cannot resolve listed body {:?}", entry.body));
                 return Err(CliError::Start(StartError::BodyIds { shown: shown.as_str().into() }));
             };
             let item = blaze_ladder::front2::keys::checker_of(key);
@@ -71,15 +71,18 @@ pub(super) fn audit_jit_runnability(
                     BodyRef::Member { container, name, .. } => (container, name),
                 };
                 let module = records.home_of(owner).and_then(|home| records.module_path(home)).unwrap_or("");
-                let shown = bstd::mem::format_in!(
-                    frame, "JIT audit after {} runnable bodies: fn `{}::{}` ({:#x}): {why}",
-                    report.runnable, module, name, item.0,
+                let shown = blaze_own::text::format(
+                    frame,
+                    core::format_args!(
+                        "JIT audit after {} runnable bodies: fn `{}::{}` ({:#x}): {why}",
+                        report.runnable, module, name, item.0,
+                    ),
                 );
                 return Err(CliError::Start(StartError::BodyIds { shown: shown.as_str().into() }));
             }
         }
         if let Some(why) = records.errors().first() {
-            let shown = bstd::mem::format_in!(frame, "JIT audit could not list workspace functions: {why}");
+            let shown = blaze_own::text::format(frame, core::format_args!("JIT audit could not list workspace functions: {why}"));
             return Err(CliError::Start(StartError::BodyIds { shown: shown.as_str().into() }));
         }
     }

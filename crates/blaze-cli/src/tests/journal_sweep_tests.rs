@@ -28,7 +28,11 @@ use blaze_ids::ContentId;
 use blaze_sim::{Broke, Config, Tape, check, control};
 use bstd::mem::Tag;
 
-use super::*;
+use super::{
+    Cursor, Frame, GitCheck, Index, JournalPlant, JournalUse, LeafKind, Leaves, Lost, MODULE,
+    OwnFolders, Refused, Replays, Stored, SweepCounts, SweepParts, UnitView, Vec, Where, continues,
+    judge, marks, place_of, script_row_uses_asks, sweep,
+};
 use crate::sweep::Rows;
 
 /// Why these tests drop an error on purpose ([`bstd::error::ignored`]).

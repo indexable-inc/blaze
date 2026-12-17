@@ -1536,7 +1536,7 @@ impl<'r> ScopeRecords<'r> {
         // A launch lease is private, like member rows. Dependency keys must
         // never leak into the public toolchain root. An unopened warm launch
         // renews the previous lease without visiting a single cached file.
-        let root = bstd::mem::format_in!(cx.frame(), "pack.{launch:x}");
+        let root = blaze_own::text::format(cx.frame(), core::format_args!("pack.{launch:x}"));
         log.dirty.sort_unstable_by_key(|(key, _)| *key);
         let tag = blaze_keyed::kind::ReservedTag::Drive.tag();
         let mut batch = with alloc = alloc { crate::guarded::Scratch::with_capacity(log.dirty.len()) };
@@ -2791,7 +2791,19 @@ pub(crate) mod tests {
     //!
     //! Prints `front load: N items equal over the store`.
 
-    use super::*;
+    use super::{
+        Alloc, Bump, CachedPackFileItems, CliError, CrateItemKey, CrateRecords, CratesFrom, Cx,
+        Deadline, ExpansionEntry, ExpansionReadError, ExpansionRecord, ExpansionRecordsError,
+        FileEdition, HeadsSnaps, InFlightGuard, Input, ItemKey, ItemsRecordError, Key, Load,
+        LoadError, MOST_CACHED_EXPANSIONS, MOST_CACHED_EXPANSION_BYTES, Monotonic, Name,
+        OpenedExpansion, OwnedPackRecord, PackFile, PackOutlineKey, PackagePath, SLOT_CONTENDED,
+        SLOT_EMPTY, SLOT_IN_FLIGHT, SLOT_READY, ScopeRecords, SharedExpansionCache,
+        SharedPackOutlines, SingleflightSlot, SlotBuild, SlotGot, SourceTexts, Store, StoreLoad,
+        StoreSnapshot, Unopened, Unserved, Waited, crate_records, is_lang_crate_name,
+        lang_places_of, pack_edition, pack_file_items_head, pack_file_items_key,
+        pack_file_items_key_with_producer, pack_file_items_key_with_producer_and_version,
+        pack_payload, read_crate, release_slot, sections, wait_slot_in_flight,
+    };
     use blaze_drive::Kind;
     use blaze_ids::ContentId;
     use blaze_ladder::front2::source::{Log, NamesSource, Records};
@@ -3859,7 +3871,7 @@ pub(crate) mod tests {
             scope.persist_pack_outlines(&cx, &mut store, &lent, launch, toolchain, |_| true)
                 .expect("retain checkout outline");
             lent.commit().expect("commit launch");
-            let root = bstd::mem::format_in!(cx.frame(), "pack.{launch:x}");
+            let root = blaze_own::text::format(cx.frame(), core::format_args!("pack.{launch:x}"));
             assert!(lent.root_named(root.as_str()).is_some());
             assert!(lent.root_named(crate::store::roots::RootName::toolchain(toolchain).as_str()).is_none());
         }
@@ -3947,7 +3959,7 @@ pub(crate) mod tests {
         }
         parallel.persist_pack_outlines(&cx, &mut store, &lent, launch, toolchain, |_| false).expect("publish outlines");
         lent.commit().expect("commit run 1 records and root");
-        let root = bstd::mem::format_in!(cx.frame(), "pack.{launch:x}");
+        let root = blaze_own::text::format(cx.frame(), core::format_args!("pack.{launch:x}"));
         for run in 2..=3 {
             let snapshot = StoreSnapshot::from_lent(&lent).expect("fresh committed snapshot");
             assert!(lent.root_named(root.as_str()).is_some());
@@ -3974,7 +3986,7 @@ pub(crate) mod tests {
         // A second launch can hit the same two immutable records before it
         // has rooted either one. Each disjoint demand must extend its reach.
         let other = ContentId([47; 32]);
-        let other_root = bstd::mem::format_in!(cx.frame(), "pack.{other:x}");
+        let other_root = blaze_own::text::format(cx.frame(), core::format_args!("pack.{other:x}"));
         for file in [a, b] {
             let before = lent.root_named(other_root.as_str());
             let scope = ScopeRecords::for_run(&snapshot, 1, heap);

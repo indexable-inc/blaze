@@ -11,7 +11,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 fn double(x: u32) -> u32 {
     x * 2

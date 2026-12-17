@@ -28,11 +28,11 @@ mod bin_shelf;
 mod body_types;
 mod boot_image;
 mod code_pool;
-// The code index over the home's store: run_parent.rs `Lazy` finds and keeps a program's code
-// entries there across commands.
 mod code_store;
+pub(crate) use blaze_cli_core::{item_name, single_flight, split_pane_driver, test_sandbox};
+pub(crate) use blaze_cli_pgo::{guard as pgo_guard, sketch as pgo_sketch};
+pub(crate) use blaze_cli_source::{launcher_stub, source_io, toolchain};
 pub(crate) use blaze_cli_ui::compile_stats;
-mod item_name;
 pub(crate) use blaze_tool_rt::checkout;
 mod clean;
 #[cfg(any(
@@ -53,7 +53,6 @@ pub(crate) use blaze_tool_rt::guarded;
 mod home;
 mod jit_exec;
 mod job_texts;
-mod launcher_stub;
 mod lints;
 use blaze_tool_rt::monitor as live_slot;
 mod macro_files;
@@ -62,15 +61,11 @@ mod multi_target;
 mod probe_checker;
 mod proc_callers;
 mod proc_env;
-#[cfg(test)]
-mod proc_env_pkg_meta_tests;
-#[cfg(test)]
-mod proc_env_unknown_tests;
 mod proc_runner;
 mod names;
+mod native_cc_cache;
 mod native_image;
 mod native_runner_c;
-mod native_cc_cache;
 mod native_sysroot;
 mod script_modules;
 mod scripts;
@@ -79,8 +74,6 @@ mod not_checked;
 mod par_split;
 mod patch_command;
 mod peer;
-mod pgo_guard;
-mod pgo_sketch;
 mod pgo_store;
 mod phases;
 mod prebuilt_run;
@@ -91,7 +84,6 @@ mod profile_cmd;
 mod program;
 mod pkg_picker;
 mod pkg_selector;
-mod single_flight;
 // Remote GitHub repository checkout cache (`github:owner/repo[@rev]`, `https://github.com/...`).
 mod remote_checkout;
 // `--grant <parameter>=<scope>` as bstd's host's `(kind, name)` (run.md; D104 lane's finding).
@@ -116,7 +108,6 @@ mod run_fault;
 mod run_ids;
 // `blaze run`'s live status line on stderr: blaze-screen's `RunStatus` driven by the run's events.
 mod run_line;
-mod split_pane_driver;
 mod run_names;
 // `blaze run`'s program: `-p`, `--bin` and the workspace's defaults.
 mod run_package;
@@ -127,7 +118,6 @@ mod start_list;
 /// A head as a drive task (D114): its name, source and out.
 mod signature;
 mod single_file;
-mod source_io;
 mod source_tree;
 mod store;
 mod store_usage;
@@ -166,7 +156,6 @@ mod test_cache;
 mod test_drive;
 mod test_loop;
 mod test_run;
-mod toolchain;
 mod unbuilt_stub;
 mod units;
 mod unused_deps;
@@ -236,24 +225,22 @@ use crate::phases::Phases;
 
 pub(crate) use blaze_cli_ui::util::{adjacent_runs, metric};
 
-/// One-line experimental notice printed on stderr when running on Windows v0.2.
-#[cfg_attr(all(not(windows), not(test)), expect(dead_code, reason = "printed on Windows hosts and asserted in tests"))]
-pub(crate) const WINDOWS_EXPERIMENTAL_BANNER: &str =
-    "note: Windows support is experimental in v0.2 — please report issues on #1389 or https://discord.gg/KWnzdyJpZ3";
-
-/// Whether `subcommand` emits [`WINDOWS_EXPERIMENTAL_BANNER`] on stderr on Windows hosts.
-/// Machine-consumed and installer-hook commands (`__complete`, `rpc`, `mcp`, `toolchain`) stay clean.
-#[cfg_attr(all(not(windows), not(test)), expect(dead_code, reason = "called on Windows hosts and asserted in tests"))]
-pub(crate) fn show_windows_banner(subcommand: &str) -> bool {
-    !matches!(subcommand, "__complete" | "rpc" | "mcp" | "toolchain" | "sysroot")
-}
+use blaze_cli_cmd::json_spec::{JsonSpecError, JsonSpecExpansion, diagnostic_caps, expand_json_spec_args};
+use blaze_cli_cmd::parse_util::{external_candidate, extract_manifest_path, extract_packages, transport_args};
+use blaze_cli_cmd::rpc_plan::{
+    CapturePair, DirectWhyQuery, RpcDispatchKind, parse_json_diagnostics, read_rpc_stdin, rpc_plan,
+};
+pub(crate) use blaze_cli_core::env::{ManifestRefused, format_usage_text};
+use blaze_cli_core::env::{SwarmWorkerLease, color_choice, push_shell_arg, telemetry_level};
+#[cfg(any(windows, test))]
+pub(crate) use blaze_cli_core::env::{WINDOWS_EXPERIMENTAL_BANNER, show_windows_banner};
 
 /// The variable `name` of the command's environment as read at its edge (rule 75): `None`
 /// when there is no environment grant or the variable is unset. A name that is no variable's,
 /// or an `Env` narrowed so it may not read it, is the error naming it, never read as unset
 /// (rule 3). The one reader of an edge variable (rule 30).
 pub(crate) fn env_var<'e>(env: Option<&'e bstd::env::Env>, name: &str) -> Result<Option<&'e str>, CliError> {
-    blaze_tool_rt::cli_util::env_var(env, name).map_err(CliError::from)
+    blaze_cli_core::env::env_var(env, name).map_err(CliError::from)
 }
 
 /// Resolves the explicit `BLAZE_HOME` override from the command's environment (rule 75, rule 30):
@@ -261,7 +248,7 @@ pub(crate) fn env_var<'e>(env: Option<&'e bstd::env::Env>, name: &str) -> Result
 /// `docs/plan/design/caches.md` and `site/install.sh`), else `None` (callers fall back to
 /// `<user_home>/.blaze`).
 pub(crate) fn blaze_home<'e>(env: Option<&'e bstd::env::Env>) -> Result<Option<&'e str>, CliError> {
-    blaze_tool_rt::cli_util::blaze_home(env).map_err(CliError::from)
+    blaze_cli_core::env::blaze_home(env).map_err(CliError::from)
 }
 
 /// Resolves the user's home root from the command's environment:
@@ -269,7 +256,7 @@ pub(crate) fn blaze_home<'e>(env: Option<&'e bstd::env::Env>) -> Result<Option<&
 /// - Windows: `HOME` (if set and non-empty), else `USERPROFILE` (`%USERPROFILE%\.blaze`),
 ///   else `LOCALAPPDATA` (`%LOCALAPPDATA%\.blaze`).
 pub(crate) fn user_home<'e>(env: Option<&'e bstd::env::Env>) -> Result<Option<&'e str>, CliError> {
-    blaze_tool_rt::cli_util::user_home(env).map_err(CliError::from)
+    blaze_cli_core::env::user_home(env).map_err(CliError::from)
 }
 
 /// Why a command stopped: each names its thing (rule 19).
@@ -437,27 +424,13 @@ const _: () = assert!(core::mem::size_of::<names::NamesError>() <= 128);
 const _: () = assert!(core::mem::size_of::<engine_check::EngineCheckError>() <= 256);
 const _: () = assert!(core::mem::size_of::<Result<engine_check::Checked, CliError>>() <= core::mem::size_of::<engine_check::Checked>() + 512);
 
-/// A program's manifest refused before it runs: blaze-ladder's `RunError::Manifest` words, the
-/// one `RunError` `run` and `test` make before a program starts (program.rs `dev_overflow`,
-/// `dev_profile_panic`; graph.rs `target`; run_package.rs `with_layout`), in its own form so
-/// [`CliError`] does not carry the 1000-byte `RunError`. The words are owned as `RunError`'s
-/// were, by the same box.
-#[derive(Debug)]
-pub struct ManifestRefused {
-    pub why: Box<str>,
-}
-
-impl ManifestRefused {
-    /// The refusal of `why`, kept past the frame it was said in.
-    pub fn of(why: &dyn fmt::Display, frame: &bstd::mem::Frame) -> ManifestRefused {
-        ManifestRefused { why: Box::from(bstd::mem::format_in!(frame, "{why}").as_str()) }
-    }
-}
-
-impl fmt::Display for ManifestRefused {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // `RunError::Manifest`'s words (blaze-ladder run.rs).
-        write!(f, "the package's manifest: {}", self.why)
+impl From<JsonSpecError> for CliError {
+    fn from(error: JsonSpecError) -> Self {
+        match error {
+            JsonSpecError::Usage(message) => Self::Usage(message),
+            JsonSpecError::Env(error) => Self::from(error),
+            JsonSpecError::Out(error) => Self::Out(error),
+        }
     }
 }
 
@@ -1009,36 +982,6 @@ impl<'a> Flags<'a> {
     }
 }
 
-fn needs_shell_quote(word: &str) -> bool {
-    word.is_empty()
-        || !word.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':' | b'@' | b'=' | b'+' | b',')
-        })
-}
-
-fn push_shell_word(out: &mut blaze_own::String<&Frame>, word: &str) {
-    if !needs_shell_quote(word) {
-        out.push_str(word);
-        return;
-    }
-    out.push('\'');
-    for ch in word.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-}
-
-fn push_shell_arg(out: &mut blaze_own::String<&Frame>, word: &str) {
-    out.push(' ');
-    push_shell_word(out, word);
-}
-
-pub(crate) use blaze_tool_rt::cli_util::format_usage_text;
-
 pub(crate) fn parse_error_to_cli(error: bstd::cli::CliError<'_>) -> CliError {
     match error {
         bstd::cli::CliError::InvalidValue { opt: "target", value: "" } => {
@@ -1427,15 +1370,7 @@ fn parse_command_words<'a>(
 }
 
 pub(crate) fn parse_power(word: &str) -> Result<blaze_core::cores::PowerMode, CliError> {
-    match blaze_core::cores::PowerMode::parse(word) {
-        Some(mode) => Ok(mode),
-        None => Err(CliError::Usage("--power takes auto, eco, or max")),
-    }
-}
-
-pub(crate) struct SwarmWorkerLease {
-    pub(crate) workers: core::num::NonZeroU32,
-    _slots: Option<blaze_core::cpu_slots::MachineCpuSlots>,
+    blaze_cli_core::env::parse_power(word).map_err(CliError::Usage)
 }
 
 pub(crate) fn acquire_swarm_workers(
@@ -1452,7 +1387,7 @@ pub(crate) fn acquire_swarm_workers(
     if cx.is_simulated() {
         let total = u32::try_from(host.cores().get()).unwrap_or(u32::MAX);
         let workers = flags.workers.unwrap_or(NonZeroU32::new(total).unwrap_or(NonZeroU32::MIN));
-        return Ok(SwarmWorkerLease { workers, _slots: None });
+        return Ok(SwarmWorkerLease::unreserved(workers));
     }
 
     let is_ci = env_var(env, "CI")?.map_or(false, |v| !v.is_empty());
@@ -1468,7 +1403,7 @@ pub(crate) fn acquire_swarm_workers(
         .unwrap_or(NonZeroU32::MIN);
     let requested = flags.workers.unwrap_or(budget).min(budget);
     if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
-        return Ok(SwarmWorkerLease { workers: requested, _slots: None });
+        return Ok(SwarmWorkerLease::unreserved(requested));
     }
     let Some(home) = home else { return Err(CliError::Store(crate::store::StoreFailure::NoHome)) };
     // Use the store's private directory opening before creating any lock files within it.
@@ -1483,16 +1418,7 @@ pub(crate) fn acquire_swarm_workers(
         requested,
     )
     .map_err(CliError::CpuSlots)?;
-    Ok(SwarmWorkerLease { workers: slots.count(), _slots: Some(slots) })
-}
-
-fn color_choice(word: &str) -> Option<Choice> {
-    match word {
-        "auto" => Some(Choice::Auto),
-        "always" => Some(Choice::Always),
-        "never" => Some(Choice::Never),
-        _invalid => None,
-    }
+    Ok(SwarmWorkerLease::reserved(slots))
 }
 
 /// The process's entry: the OS root taken here, once, and handed to bstd's entry, which makes
@@ -1698,17 +1624,6 @@ mod process_name_tests {
     }
 }
 
-/// The run's telemetry level, chosen before the runtime starts (D178): `--stats` among the
-/// command's flags (the words after the command and before `--`, as `run` parses them) keeps
-/// spans and distributions and prints the report on standard error at exit; otherwise only
-/// the totals, printed nowhere.
-fn telemetry_level(args: &bstd::args::Args) -> bstd::telemetry::Level {
-    match args.each().skip(2).take_while(|arg| *arg != "--").any(|arg| arg == "--stats") {
-        true => bstd::telemetry::Level::Spans,
-        false => bstd::telemetry::Level::Totals,
-    }
-}
-
 /// Shared reasons for consuming a CLI error through [`bstd::error::ignored`].
 #[derive(Clone, Copy)]
 enum Ignore {
@@ -1741,48 +1656,6 @@ impl bstd::error::Why for Ignore {
             Ignore::Interrupted => "interrupted: the command stopped cleanly on SIGINT/SIGTERM, tore down terminal state, and exits with 128 + signal number",
         }
     }
-}
-
-fn external_candidate(name: &str) -> bool {
-    use blaze_cli_spec::blaze_app::{BLAZE_APP, find_subcommand};
-    blaze_tool_rt::sibling::valid_subcommand(name)
-        && !matches!(name, "help" | "daemon" | "status")
-        && find_subcommand(name).is_none()
-        && !BLAZE_APP.renamed.iter().any(|renamed| renamed.old == name)
-}
-
-// Transport options never reach the command parser or consume guest arguments.
-fn transport_args(args: Args, alloc: blaze_own::SharedAlloc<'static>) -> (Args, bool) {
-    // An external tool owns all words after its name, including `--no-daemon`.
-    if args.get(1).map_or(false, external_candidate) {
-        return (args, true);
-    }
-    if args.get(1) == Some("status") {
-        let words = with alloc = alloc.local() {
-            let mut words = guarded::Scratch::new();
-            words.push("blaze");
-            words.push("daemon");
-            words.extend_from_iter(args.each().skip(1));
-            words
-        };
-        return (Args::from_list(bstd::args::ArgList::from_slices_in(words.as_slice(), alloc)), true);
-    }
-    if !args.each().skip(1).take_while(|word| *word != "--").any(|word| word == "--no-daemon") {
-        return (args, false);
-    }
-    let words = with alloc = alloc.local() {
-        let mut words = guarded::Scratch::with_capacity(args.len());
-        let mut guest = false;
-        for (index, word) in args.each().enumerate() {
-            if index != 0 && !guest && word == "--no-daemon" {
-                continue;
-            }
-            guest |= index != 0 && word == "--";
-            words.push(word);
-        }
-        words
-    };
-    (Args::from_list(bstd::args::ArgList::from_slices_in(words.as_slice(), alloc)), true)
 }
 
 /// The status: 0 for a check that passed; `blaze run`'s, the status its program's `main` ended with.
@@ -1915,22 +1788,8 @@ fn write_program_error(
         view = parsed.opt("view").and_then(View::parse);
         color = parsed.opt("color").and_then(color_choice).unwrap_or(Choice::Auto);
     }
-    let words = bstd::mem::format_in!(frame, "{error}");
+    let words = blaze_own::text::format(frame, core::format_args!("{error}"));
     write_run_diagnostic(cx, err, env, view, color, words.as_str())
-}
-
-fn diagnostic_caps(
-    env: Option<&bstd::env::Env>,
-    err: &Out,
-    color: Choice,
-) -> Result<blaze_report::frame::Caps, CliError> {
-    if !err.is_terminal()
-        || env_var(env, "BLAZE_UI")? == Some("plain")
-        || env_var(env, "TF_BUILD")?.map_or(false, |value| !matches!(value, "" | "false" | "0"))
-    {
-        return Ok(blaze_report::frame::Caps::LINES);
-    }
-    print::report_caps(env, err, color)
 }
 
 fn write_run_diagnostic(
@@ -2156,7 +2015,7 @@ fn command(
     let manifest_path = if let Some(flags) = &program_flags {
         flags.manifest_path
     } else if matches!(spec.name, "check" | "build" | "why" | "patch") {
-        extract_manifest_path(effective_args)?
+        extract_manifest_path(effective_args).map_err(CliError::Usage)?
     } else {
         None
     };
@@ -2219,7 +2078,7 @@ fn command(
             if args.get(2) == Some("publish") {
                 store::publish_command::run(cx, args, fs, env, &clock, host, rng, out, err, heap)
             } else {
-                store_usage::run(cx, args, fs, env, out, heap)
+                store_usage::command(cx, args, fs, env, out, heap)
             }
         }
         "peer" => peer::run(cx, args, fs, env, net, &clock, rng, out),
@@ -2230,604 +2089,6 @@ fn command(
             suggestion: bstd::cli::suggest_subcommand(&blaze_cli_spec::blaze_app::BLAZE_APP, sub),
         })),
     }
-}
-
-enum JsonSpecExpansion {
-    Passthrough,
-    Expanded(Args),
-    ReportedError,
-}
-
-/// Thin CLI adapter for strict inline JSON specs (`blaze build '{...}'`, `blaze test '{...}'`,
-/// `blaze run '{...}'`, `blaze check '{...}'`).
-///
-/// If the word immediately after the command starts with `{`, decodes strictly via `blaze-api`
-/// (refusing unknown keys and illegal enum combos with a crisp `FixBox` hint) and converts into
-/// canonical internal argv over the exact same command core.
-fn expand_json_spec_args(
-    cx: &Cx,
-    sub: &str,
-    args: &Args,
-    err: &Out,
-    env: Option<&bstd::env::Env>,
-    heap: &'static blaze_own::Heap,
-) -> Result<JsonSpecExpansion, CliError> {
-    let Some(first_arg) = args.get(2) else {
-        return Ok(JsonSpecExpansion::Passthrough);
-    };
-    let trimmed = first_arg.trim_start();
-    if !trimmed.starts_with('{') {
-        return Ok(JsonSpecExpansion::Passthrough);
-    }
-    if args.len() > 3 {
-        emit_json_spec_fix_box(
-            cx,
-            err,
-            env,
-            sub,
-            "inline JSON spec cannot be mixed with extra CLI flags; put all options inside the JSON object",
-            heap,
-        )?;
-        return Ok(JsonSpecExpansion::ReportedError);
-    }
-    let alloc = heap.alloc();
-    let argv_owned = match sub {
-        "build" => match blaze_api::decode_build_spec_json(trimmed, alloc) {
-            Ok(spec) => spec.to_cli_argv_in(alloc),
-            Err(e) => {
-                let msg = bstd::mem::format_in!(cx.frame(), "{e}");
-                emit_json_spec_fix_box(cx, err, env, sub, msg.as_str(), heap)?;
-                return Ok(JsonSpecExpansion::ReportedError);
-            }
-        },
-        "test" => match blaze_api::decode_test_spec_json(trimmed, alloc) {
-            Ok(spec) => spec.to_cli_argv_in(alloc),
-            Err(e) => {
-                let msg = bstd::mem::format_in!(cx.frame(), "{e}");
-                emit_json_spec_fix_box(cx, err, env, sub, msg.as_str(), heap)?;
-                return Ok(JsonSpecExpansion::ReportedError);
-            }
-        },
-        "run" => match blaze_api::decode_run_spec_json(trimmed, alloc) {
-            Ok(spec) => spec.to_cli_argv_in(alloc),
-            Err(e) => {
-                let msg = bstd::mem::format_in!(cx.frame(), "{e}");
-                emit_json_spec_fix_box(cx, err, env, sub, msg.as_str(), heap)?;
-                return Ok(JsonSpecExpansion::ReportedError);
-            }
-        },
-        "check" => match blaze_api::decode_check_spec_json(trimmed, alloc) {
-            Ok(spec) => spec.to_cli_argv_in(alloc),
-            Err(e) => {
-                let msg = bstd::mem::format_in!(cx.frame(), "{e}");
-                emit_json_spec_fix_box(cx, err, env, sub, msg.as_str(), heap)?;
-                return Ok(JsonSpecExpansion::ReportedError);
-            }
-        },
-        _other => return Ok(JsonSpecExpansion::Passthrough),
-    };
-    let slices = with alloc = cx.frame().arena().alloc() {
-        let mut slices = guarded::Scratch::with_capacity(argv_owned.len());
-        for word in argv_owned.iter() {
-            if word.as_str().contains('\0') {
-                return Err(CliError::Usage("inline JSON arguments cannot contain NUL bytes"));
-            }
-            slices.push(word.as_str());
-        }
-        slices
-    };
-    let arg_list = bstd::args::ArgList::from_slices_in(slices.as_slice(), heap.shared());
-    Ok(JsonSpecExpansion::Expanded(Args::from_list(arg_list)))
-}
-
-fn emit_json_spec_fix_box(
-    cx: &Cx,
-    err: &Out,
-    env: Option<&bstd::env::Env>,
-    sub: &str,
-    detail: &str,
-    heap: &'static blaze_own::Heap,
-) -> Result<(), CliError> {
-    use blaze_report::frame::{FixBox, FixOption, fix_box, message};
-
-    let example_json = match sub {
-        "build" => {
-            r#"blaze build '{"packages":["blaze-api"],"emit":"precompiled","profile":"release"}'"#
-        }
-        "test" => r#"blaze test '{"packages":["blaze-api"],"filter":"dst"}'"#,
-        "run" => r#"blaze run '{"packages":["demo"],"bin":"app","args":["--help"]}'"#,
-        _other => r#"blaze check '{"packages":["blaze-api"]}'"#,
-    };
-    let example_repl = match sub {
-        "build" => {
-            r#"blaze eval 'crates.rdeps("blaze-flow").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release })'"#
-        }
-        "test" => r#"blaze eval 'crates.named("blaze-*").test(.{ filter: "dst" })'"#,
-        _other => r#"blaze eval 'crates.named("blaze-*").check()'"#,
-    };
-
-    let caps = diagnostic_caps(env, err, Choice::Auto)?;
-    let alloc = heap.alloc();
-    let mut rendered = guarded::guard(blaze_own::cap::String::new(), alloc);
-    let headline = bstd::mem::format_in!(cx.frame(), "invalid `{sub}` JSON spec: {detail}");
-    with alloc = alloc { message(&mut rendered.0, blaze_report::Severity::Error, headline.as_str(), &[], caps); }
-    let options = [
-        FixOption {
-            label: "Pass a valid JSON spec",
-            file_hint: "",
-            command: example_json,
-            code_lines: &[],
-        },
-        FixOption {
-            label: if sub == "run" { "Or pass the arguments directly" } else { "Or use `blaze eval`" },
-            file_hint: "",
-            command: if sub == "run" { "blaze run -p demo --bin app -- --help" } else { example_repl },
-            code_lines: &[],
-        },
-    ];
-    with alloc = alloc { fix_box(&mut rendered.0, &FixBox { title: "fix", options: &options }, caps); }
-    if !rendered.is_empty() {
-        err.write_all(cx, rendered.as_bytes())?;
-    }
-    Ok(())
-}
-
-/// Extracts `--manifest-path <PATH>` or `--manifest-path=<PATH>` from `args` before any `--`
-/// passthrough separator so child program arguments are never misinterpreted.
-fn extract_manifest_path(args: &Args) -> Result<Option<&str>, CliError> {
-    let mut iter = args.each().skip(2).take_while(|a| *a != "--");
-    let mut found = None;
-    while let Some(arg) = iter.next() {
-        if arg == "--manifest-path" {
-            let val = iter.next().ok_or_else(|| CliError::Usage("--manifest-path requires a path to a `Cargo.toml` file"))?;
-            found = Some(val);
-        } else if let Some(val) = arg.strip_prefix("--manifest-path=") {
-            found = Some(val);
-        }
-    }
-    Ok(found)
-}
-
-/// Extracts explicit `-p` / `--package` values from `args` before any `--` passthrough
-/// separator so `units::lay` and `Graph::new` prune unreachable workspace proc-macros and
-/// external crate fetches. Returns empty when `--workspace` / `--all` is present.
-fn extract_packages<'a, 'f>(args: &'a Args, frame: &'f Frame) -> guarded::Scratch<'f, &'a str> {
-    with alloc = frame.arena().alloc() {
-        let mut out = guarded::Scratch::new();
-        let mut iter = args.each().skip(2).take_while(|a| *a != "--");
-        while let Some(arg) = iter.next() {
-            if arg == blaze_cli_spec::FLAG_WORKSPACE || arg == "--all" {
-                out.clear();
-                return out;
-            }
-            if matches!(arg, "-p" | "--package") {
-                if let Some(val) = iter.next().filter(|val| !val.is_empty()).filter(|val| !val.starts_with('-')) {
-                    out.push(val);
-                }
-            } else if let Some(val) = arg.strip_prefix("--package=").or_else(|| arg.strip_prefix("-p=")) {
-                if !val.is_empty() {
-                    out.push(val);
-                }
-            }
-        }
-        out
-    }
-}
-
-/// Maximum size of a JSON request read from stdin by `blaze rpc` (1 MiB, rule 18).
-const MAX_RPC_INPUT_BYTES: usize = 1024 * 1024;
-/// Maximum captured stdout/stderr bytes per `blaze rpc` invocation (16 MiB, rule 18).
-const MAX_RPC_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
-
-pub(crate) struct RpcCaptureSink {
-    pub(crate) buf: std::sync::Arc<std::sync::Mutex<std::vec::Vec<u8>>>,
-}
-
-pub(crate) struct CapturePair {
-    out_buf: std::sync::Arc<std::sync::Mutex<std::vec::Vec<u8>>>,
-    err_buf: std::sync::Arc<std::sync::Mutex<std::vec::Vec<u8>>>,
-    pub(crate) out: Out,
-    pub(crate) err: Out,
-}
-
-impl CapturePair {
-    pub(crate) fn new(heap: &'static blaze_own::Heap) -> Self {
-        let out_buf = std::sync::Arc::new(std::sync::Mutex::new(std::vec::Vec::new()));
-        let err_buf = std::sync::Arc::new(std::sync::Mutex::new(std::vec::Vec::new()));
-        let out = Out::with_sink_in(
-            bstd::out::Stream::Out,
-            bstd::term::Tty::NotTerminal,
-            RpcCaptureSink { buf: std::sync::Arc::clone(&out_buf) },
-            heap.shared(),
-        );
-        let err = Out::with_sink_in(
-            bstd::out::Stream::Err,
-            bstd::term::Tty::NotTerminal,
-            RpcCaptureSink { buf: std::sync::Arc::clone(&err_buf) },
-            heap.shared(),
-        );
-        Self { out_buf, err_buf, out, err }
-    }
-
-    pub(crate) fn take_strings<'a>(
-        &self,
-        alloc: blaze_own::Alloc<'a>,
-    ) -> (blaze_own::String<blaze_own::Alloc<'a>>, blaze_own::String<blaze_own::Alloc<'a>>) {
-        let out_g = self.out_buf.lock().unwrap_or_else(|e| e.into_inner());
-        let out_s = blaze_own::String::from_str_in(&std::string::String::from_utf8_lossy(&out_g), alloc);
-        let err_g = self.err_buf.lock().unwrap_or_else(|e| e.into_inner());
-        let err_s = blaze_own::String::from_str_in(&std::string::String::from_utf8_lossy(&err_g), alloc);
-        (out_s, err_s)
-    }
-}
-
-impl bstd::out::OutSink for RpcCaptureSink {
-    fn write_chunk(&self, _cx: &Cx, bytes: &[u8]) -> Result<(), &'static str> {
-        let mut guard = self.buf.lock().map_err(|_| "rpc capture buffer lock poisoned")?;
-        let room = MAX_RPC_CAPTURE_BYTES.saturating_sub(guard.len());
-        let take = bytes.len().min(room);
-        guard.extend_from_slice(&bytes[..take]);
-        Ok(())
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RpcDispatchKind {
-    Check,
-    Build,
-    Run,
-    Test,
-    WhyDirect(engine_why::WhyQuery<'static>),
-    WhyTarget,
-}
-
-struct RpcDispatch<'r, 'a> {
-    kind: RpcDispatchKind,
-    argv: guarded::Scratch<'a, &'r str>,
-    artifact: Option<&'r str>,
-    stats: bool,
-    plain: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RpcPlanError {
-    code: &'static str,
-    path: Option<&'static str>,
-    message: &'static str,
-}
-
-fn rpc_push_safety<'r, 'a>(argv: &mut guarded::Scratch<'a, &'r str>, safety: &'r blaze_api::ASafetyPolicy<'a>) using alloc: blaze_own::Alloc<'a> {
-    if safety.allow_all_unsafe {
-        argv.push("--allow-unsafe");
-    }
-}
-
-fn rpc_push_debug<'r, 'a>(argv: &mut guarded::Scratch<'a, &'r str>, debug: blaze_api::DebugOpts) using alloc: blaze_own::Alloc<'a> {
-    if debug.stats {
-        argv.push("--stats");
-    }
-    argv.push("--color");
-    argv.push("never");
-    argv.push("--view");
-    argv.push(if debug.plain { "agent" } else { "json" });
-}
-
-/// Sans-IO planner translating a canonical [`blaze_api::Request`] into an internal command
-/// dispatch plan and canonical argv.
-fn rpc_plan<'r, 'a>(req: &'r blaze_api::ARequest<'a>, alloc: blaze_own::Alloc<'a>) -> Result<RpcDispatch<'r, 'a>, RpcPlanError> {
-    use blaze_api::{CompileMode, Request, Target, WhyQuery};
-
-    with alloc = alloc {
-        let mut argv = guarded::Scratch::new();
-        argv.push("blaze");
-        match req {
-            Request::Check { target, safety, debug } => {
-                argv.push("check");
-                match target {
-                    Target::Workspace => {}
-                    Target::Package(pkg) => {
-                        argv.push("-p");
-                        argv.push(pkg.as_str());
-                    }
-                    Target::Packages(pkgs) => {
-                        if pkgs.is_empty() {
-                            return Err(RpcPlanError {
-                                code: "invalid_target",
-                                path: Some("target.names"),
-                                message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
-                            });
-                        }
-                        for pkg in pkgs.iter() {
-                            argv.push("-p");
-                            argv.push(pkg.as_str());
-                        }
-                    }
-                    Target::Bin { .. } => {
-                        return Err(RpcPlanError {
-                            code: "invalid_target",
-                            path: Some("target"),
-                            message: "target kind `bin` is not valid for `check`",
-                        });
-                    }
-                    Target::Test { package, filter } => {
-                        if filter.is_some() {
-                            return Err(RpcPlanError {
-                                code: "invalid_target",
-                                path: Some("target.filter"),
-                                message: "target kind `test` with `filter` is only valid for `test`",
-                            });
-                        }
-                        if let Some(pkg) = package {
-                            argv.push("-p");
-                            argv.push(pkg.as_str());
-                        }
-                    }
-                }
-                rpc_push_safety(&mut argv, safety);
-                rpc_push_debug(&mut argv, *debug);
-                Ok(RpcDispatch {
-                    kind: RpcDispatchKind::Check,
-                    argv,
-                    artifact: None,
-                    stats: debug.stats,
-                    plain: debug.plain,
-                })
-            }
-            Request::Build { target, mode, out, safety, debug } => {
-                argv.push("build");
-                match target {
-                    Target::Workspace => {}
-                    Target::Package(pkg) => {
-                        argv.push("-p");
-                        argv.push(pkg.as_str());
-                    }
-                    Target::Packages(pkgs) => {
-                        if pkgs.is_empty() {
-                            return Err(RpcPlanError {
-                                code: "invalid_target",
-                                path: Some("target.names"),
-                                message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
-                            });
-                        }
-                        for pkg in pkgs.iter() {
-                            argv.push("-p");
-                            argv.push(pkg.as_str());
-                        }
-                    }
-                    Target::Bin { package, name } => {
-                        if let Some(pkg) = package {
-                            argv.push("-p");
-                            argv.push(pkg.as_str());
-                        }
-                        argv.push("--bin");
-                        argv.push(name.as_str());
-                    }
-                    Target::Test { .. } => {
-                        return Err(RpcPlanError {
-                            code: "invalid_target",
-                            path: Some("target"),
-                            message: "target kind `test` is not valid for `build`",
-                        });
-                    }
-                }
-                match *mode {
-                    CompileMode::Jit { eager: false } => {
-                        argv.push("--jit");
-                    }
-                    CompileMode::Jit { eager: true } => {
-                        argv.push("--jit");
-                        argv.push("--compile-all");
-                    }
-                    CompileMode::ExperimentalAot { opt_all: false } => {
-                        argv.push("--aot-experimental");
-                    }
-                    CompileMode::ExperimentalAot { opt_all: true } => {
-                        argv.push("--aot-experimental");
-                        argv.push("--opt-all");
-                    }
-                }
-                if let Some(out_path) = out {
-                    argv.push("--output");
-                    argv.push(out_path.as_str());
-                }
-                rpc_push_safety(&mut argv, safety);
-                rpc_push_debug(&mut argv, *debug);
-                Ok(RpcDispatch {
-                    kind: RpcDispatchKind::Build,
-                    argv,
-                    artifact: out.as_ref().map(|s| s.as_str()),
-                    stats: debug.stats,
-                    plain: debug.plain,
-                })
-            }
-            Request::Run { target, args, safety, debug } => {
-                argv.push("run");
-                argv.push("--quiet");
-                match target {
-                    Target::Workspace => {}
-                    Target::Package(pkg) => {
-                        argv.push("-p");
-                        argv.push(pkg.as_str());
-                    }
-                    Target::Packages(pkgs) => {
-                        if pkgs.is_empty() {
-                            return Err(RpcPlanError {
-                                code: "invalid_target",
-                                path: Some("target.names"),
-                                message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
-                            });
-                        }
-                        for pkg in pkgs.iter() {
-                            argv.push("-p");
-                            argv.push(pkg.as_str());
-                        }
-                    }
-                    Target::Bin { package, name } => {
-                        if let Some(pkg) = package {
-                            argv.push("-p");
-                            argv.push(pkg.as_str());
-                        }
-                        argv.push("--bin");
-                        argv.push(name.as_str());
-                    }
-                    Target::Test { .. } => {
-                        return Err(RpcPlanError {
-                            code: "invalid_target",
-                            path: Some("target"),
-                            message: "target kind `test` is not valid for `run`",
-                        });
-                    }
-                }
-                rpc_push_safety(&mut argv, safety);
-                rpc_push_debug(&mut argv, *debug);
-                if !args.is_empty() {
-                    argv.push("--");
-                    for arg in args.iter() {
-                        argv.push(arg.as_str());
-                    }
-                }
-                Ok(RpcDispatch {
-                    kind: RpcDispatchKind::Run,
-                    argv,
-                    artifact: None,
-                    stats: debug.stats,
-                    plain: debug.plain,
-                })
-            }
-            Request::Test { target, safety, debug } => {
-                argv.push("test");
-                let mut test_filter: Option<&'r str> = None;
-                match target {
-                    Target::Workspace => {}
-                    Target::Package(pkg) => {
-                        argv.push("-p");
-                        argv.push(pkg.as_str());
-                    }
-                    Target::Packages(pkgs) => {
-                        if pkgs.is_empty() {
-                            return Err(RpcPlanError {
-                                code: "invalid_target",
-                                path: Some("target.names"),
-                                message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
-                            });
-                        }
-                        for pkg in pkgs.iter() {
-                            argv.push("-p");
-                            argv.push(pkg.as_str());
-                        }
-                    }
-                    Target::Bin { package, name } => {
-                        if let Some(pkg) = package {
-                            argv.push("-p");
-                            argv.push(pkg.as_str());
-                        }
-                        argv.push("--bin");
-                        argv.push(name.as_str());
-                    }
-                    Target::Test { package, filter } => {
-                        if let Some(pkg) = package {
-                            argv.push("-p");
-                            argv.push(pkg.as_str());
-                        }
-                        test_filter = filter.as_ref().map(|f| f.as_str());
-                    }
-                }
-                rpc_push_safety(&mut argv, safety);
-                rpc_push_debug(&mut argv, *debug);
-                if let Some(flt) = test_filter {
-                    argv.push("--");
-                    argv.push(flt);
-                }
-                Ok(RpcDispatch {
-                    kind: RpcDispatchKind::Test,
-                    argv,
-                    artifact: None,
-                    stats: debug.stats,
-                    plain: debug.plain,
-                })
-            }
-            Request::Why { query } => {
-                argv.push("why");
-                let kind = match query {
-                    WhyQuery::Summary { limit } => RpcDispatchKind::WhyDirect(engine_why::WhyQuery::Summary {
-                        limit: usize::try_from(*limit).unwrap_or(usize::MAX),
-                    }),
-                    WhyQuery::Top { limit } => RpcDispatchKind::WhyDirect(engine_why::WhyQuery::Top {
-                        limit: usize::try_from(*limit).unwrap_or(usize::MAX),
-                    }),
-                    WhyQuery::Wasted { limit } => RpcDispatchKind::WhyDirect(engine_why::WhyQuery::Wasted {
-                        limit: usize::try_from(*limit).unwrap_or(usize::MAX),
-                    }),
-                    WhyQuery::Target { target } => {
-                        argv.push(target.as_str());
-                        RpcDispatchKind::WhyTarget
-                    }
-                };
-                Ok(RpcDispatch { kind, argv, artifact: None, stats: false, plain: false })
-            }
-        }
-    }
-}
-
-/// Parses `--view json` finding/note/refused lines emitted by `blaze-report` into canonical
-/// [`blaze_api::Diagnostic`] entries.
-fn parse_json_diagnostics<'a>(
-    text: &str,
-    alloc: blaze_own::Alloc<'a>,
-) -> Vec<blaze_api::ADiagnostic<'a>, blaze_own::Alloc<'a>> {
-    use blaze_api::{Diagnostic, DiagnosticSeverity};
-    use bstd::data::Value;
-
-    let mut diags = Vec::new_in(alloc);
-    for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if !line.starts_with('{') {
-            continue;
-        }
-        let Ok(Value::Map(ref map)) = bstd::json::read_in(line.as_bytes(), bstd::json::Limits::SHIPPED, alloc) else {
-            continue;
-        };
-        if let (Some(Value::Text(sev)), Some(Value::Text(msg))) = (map.get("severity"), map.get("message")) {
-            let severity = match sev.as_str() {
-                "error" => DiagnosticSeverity::Error,
-                "warning" | "advice" => DiagnosticSeverity::Warning,
-                "help" => DiagnosticSeverity::Help,
-                _other => DiagnosticSeverity::Note,
-            };
-            let text_field = |key: &str| {
-                map.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
-                    .map(|s| blaze_own::String::from_str_in(s, alloc))
-            };
-            let position = |key: &str| map.get(key).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
-            diags.push(Diagnostic {
-                severity,
-                message: blaze_own::String::from_str_in(msg.as_str(), alloc),
-                code: text_field("code"),
-                file: text_field("path"),
-                line: position("line"),
-                column: position("col"),
-            });
-        } else if let Some(Value::Text(note)) = map.get("note") {
-            diags.push(Diagnostic {
-                severity: DiagnosticSeverity::Note,
-                message: blaze_own::String::from_str_in(note.as_str(), alloc),
-                code: None,
-                file: None,
-                line: None,
-                column: None,
-            });
-        } else if let Some(Value::Text(refused)) = map.get("refused") {
-            diags.push(Diagnostic {
-                severity: DiagnosticSeverity::Error,
-                message: blaze_own::String::from_str_in(refused.as_str(), alloc),
-                code: None,
-                file: None,
-                line: None,
-                column: None,
-            });
-        }
-    }
-    diags
 }
 
 fn rpc_error_code(error: &CliError) -> &'static str {
@@ -2909,21 +2170,6 @@ fn emit_rpc_error<'a>(
     Ok(Status::FAILED)
 }
 
-fn read_rpc_stdin<'f>(frame: &'f Frame) -> Result<&'f str, &'static str> {
-    use std::io::Read as _;
-    let stdin = std::io::stdin();
-    let mut locked = stdin.lock().take(bstd::int::Cast::<usize, u64>::widen(MAX_RPC_INPUT_BYTES) + 1);
-    let mut bytes = std::vec::Vec::new();
-    if locked.read_to_end(&mut bytes).is_err() {
-        return Err("failed to read JSON request from stdin");
-    }
-    if bytes.len() > MAX_RPC_INPUT_BYTES {
-        return Err("JSON request on stdin exceeded 1 MiB limit");
-    }
-    let text = core::str::from_utf8(&bytes).map_err(|_| "stdin request is not valid UTF-8")?;
-    Ok(&*frame.alloc_str(text))
-}
-
 /// Top-level `blaze rpc [request-json]` entrypoint: reads a canonical JSON [`blaze_api::Request`]
 /// from the optional positional argument or stdin, dispatches to the matching internal command,
 /// and writes a single canonical [`blaze_api::Response`] JSON line on stdout.
@@ -2960,7 +2206,7 @@ fn rpc_command(
             return Ok(Status::OK);
         }
         Err(error) => {
-            let msg = bstd::mem::format_in!(frame, "{error}");
+            let msg = blaze_own::text::format(frame, core::format_args!("{error}"));
             return emit_rpc_error(cx, out, "invalid_args", msg.as_str(), None, Vec::new_in(alloc), alloc);
         }
     };
@@ -3009,11 +2255,11 @@ fn rpc_execute_json(
     let request = match blaze_api::decode_request_json(raw_json, alloc) {
         Ok(req) => req,
         Err(blaze_api::ApiDecodeError::Syntax(error)) => {
-            let msg = bstd::mem::format_in!(frame, "{error}");
+            let msg = blaze_own::text::format(frame, core::format_args!("{error}"));
             return emit_rpc_error(cx, out, "decode_syntax", msg.as_str(), None, Vec::new_in(alloc), alloc);
         }
         Err(blaze_api::ApiDecodeError::Schema(error)) => {
-            let msg = bstd::mem::format_in!(frame, "{error}");
+            let msg = blaze_own::text::format(frame, core::format_args!("{error}"));
             let path = (!error.path.as_str().is_empty()).then_some(error.path.as_str());
             return emit_rpc_error(cx, out, "decode_schema", msg.as_str(), path, Vec::new_in(alloc), alloc);
         }
@@ -3079,6 +2325,11 @@ pub(crate) fn rpc_execute_request<'a>(
             engine_start::command(cx, &synthetic_args, fs, env, net, host, clock, rng, cap_out, cap_err, phases, heap, Command::Test)
         }
         RpcDispatchKind::WhyDirect(query) => {
+            let query = match query {
+                DirectWhyQuery::Summary { limit } => engine_why::WhyQuery::Summary { limit },
+                DirectWhyQuery::Top { limit } => engine_why::WhyQuery::Top { limit },
+                DirectWhyQuery::Wasted { limit } => engine_why::WhyQuery::Wasted { limit },
+            };
             run_package::locate(cx, fs, &checkout::Checkout::Here, frame).and_then(|located| {
                 Ok(engine_why::query_causal(cx, &located.root, query, cap_out)?.unwrap_or(Status::FAILED))
             })
@@ -3133,7 +2384,7 @@ pub(crate) fn rpc_execute_request<'a>(
             (status, response)
         }
         Err(error) => {
-            let msg = bstd::mem::format_in!(frame, "{error}");
+            let msg = blaze_own::text::format(frame, core::format_args!("{error}"));
             let code = rpc_error_code(&error);
             bstd::error::ignored(error, Ignore::SaidInRpc);
             (
@@ -3179,13 +2430,21 @@ fn fix_then_check<'f, W: fix::Writer + Default, R>(
     let shown = print::Shown::new(caps, view, shown_root, frame);
     match fix::apply(cx, root, &W::default(), &first.listed, selectors, frame)? {
         Err(refusal) => {
-            let words = bstd::mem::format_in!(frame, "{refusal}");
+            let words = blaze_own::text::format(frame, core::format_args!("{refusal}"));
             print::refused(cx, words.as_str(), &shown, frame, out)?;
             Ok(Fixed::Refused)
         }
         Ok(applied) => {
             let n = applied.fixed.len();
-            let mut words = bstd::mem::format_in!(frame, "applied {n} {} in {} {}:", if n == 1 { "fix" } else { "fixes" }, applied.files, if applied.files == 1 { "file" } else { "files" });
+            let mut words = blaze_own::text::format(
+                frame,
+                core::format_args!(
+                    "applied {n} {} in {} {}:",
+                    if n == 1 { "fix" } else { "fixes" },
+                    applied.files,
+                    if applied.files == 1 { "file" } else { "files" },
+                ),
+            );
             for id in applied.fixed.iter() {
                 words.push_str(" ");
                 words.push_str(id.as_str());
@@ -3266,7 +2525,16 @@ mod tests {
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
 
-    use super::*;
+    use super::{
+        Args, Choice, CliError, Cx, Dir, DirectWhyQuery, Fixed, Flags, Frame, JsonSpecExpansion,
+        Path, Phases, ReadWrite, RpcDispatchKind, Status, Vec, View, WINDOWS_EXPERIMENTAL_BANNER,
+        build, check_command, command, engine_check, engine_lines, engine_names, engine_ready_edit,
+        engine_store, expand_json_spec_args, explain, extract_manifest_path, extract_packages,
+        fetch, fix, fix_then_check, flags, flags_in, graph, home, journal_sweep, lints, not_checked,
+        parse_flags, parse_json_diagnostics, print, print_blaze_version, print_help, program,
+        rpc_plan, show_windows_banner, toolchain, try_write_cli_parse_error, units, user_home, work,
+        write_program_error,
+    };
 
     const MANIFEST: &str = "[package]\nname = \"wide\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
     /// Smaller than the workspace's outlines together, larger than any one but `big.rs`'s. An
@@ -4557,11 +3825,14 @@ mod tests {
         for sub in ["check", "build", "run", "test"] {
             let spaced = args_of(&["blaze", sub, "--manifest-path", "apps/Cargo.toml"]);
             assert_eq!(flags(&spaced).expect("spaced manifest-path").manifest_path, Some("apps/Cargo.toml"));
-            assert_eq!(extract_manifest_path(&spaced).expect("extract spaced"), Some("apps/Cargo.toml"));
+            assert_eq!(extract_manifest_path(&spaced), Ok(Some("apps/Cargo.toml")));
 
             let eq = args_of(&["blaze", sub, "--manifest-path=apps/Cargo.toml"]);
             assert_eq!(flags(&eq).expect("eq manifest-path").manifest_path, Some("apps/Cargo.toml"));
-            assert_eq!(extract_manifest_path(&eq).expect("extract eq"), Some("apps/Cargo.toml"));
+            assert_eq!(extract_manifest_path(&eq), Ok(Some("apps/Cargo.toml")));
+
+            let missing = args_of(&["blaze", sub, "--manifest-path"]);
+            assert_eq!(extract_manifest_path(&missing), Err("--manifest-path requires a path to a `Cargo.toml` file"));
 
             let bad_alias = args_of(&["blaze", sub, "--manifest", "apps/Cargo.toml"]);
             match bstd::test::expect_err(flags(&bad_alias)) {
@@ -4571,7 +3842,7 @@ mod tests {
         }
 
         let after_passthrough = args_of(&["blaze", "run", "--", "--manifest-path", "child/Cargo.toml"]);
-        assert_eq!(extract_manifest_path(&after_passthrough).expect("ignore after --"), None);
+        assert_eq!(extract_manifest_path(&after_passthrough), Ok(None));
         let parsed = flags(&after_passthrough).expect("run passthrough");
         assert_eq!(parsed.manifest_path, None);
         assert_eq!(parsed.program, ["--manifest-path", "child/Cargo.toml"]);
@@ -4675,7 +3946,7 @@ mod tests {
         )
         .expect("decode why summary");
         let plan = rpc_plan(&why_summary, alloc).expect("plan why summary");
-        assert_eq!(plan.kind, RpcDispatchKind::WhyDirect(engine_why::WhyQuery::Summary { limit: 7 }));
+        assert_eq!(plan.kind, RpcDispatchKind::WhyDirect(DirectWhyQuery::Summary { limit: 7 }));
 
         let why_target = blaze_api::decode_request_json(
             r#"{"cmd":"why","query":{"kind":"target","target":"src/lib.rs::f"}}"#,

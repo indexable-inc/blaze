@@ -1767,7 +1767,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         if !self.bins.iter().any(|b| b.package == package) {
             return Ok(None);
         }
-        let rel_name = bstd::mem::format_in!(frame, "bzb-{:016x}-r{suite}-{row}", self.sock_nonce);
+        let rel_name = blaze_own::text::format(frame, core::format_args!("bzb-{:016x}-r{suite}-{row}", self.sock_nonce));
         let mut guard = create_private_bins_dir(rel_name.as_str(), self.tables)?;
         let mut env_pairs: Scratch<'f, (&'f str, &'f str)> = with alloc = row_alloc { Scratch::new() };
         let mut boot_images: Scratch<'f, &'f str> = with alloc = row_alloc { Scratch::new() };
@@ -1800,7 +1800,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                 imgs.last().map(|img| {
                     let p = crate::work::held_str(img.path.as_str(), frame);
                     let h = crate::work::held_str(img.path_hex.as_str(), frame);
-                    let d = bstd::mem::format_in!(frame, "{}", blaze_hex::Hex(&img.rec_key.0.0));
+                    let d = blaze_own::text::format(frame, core::format_args!("{}", blaze_hex::Hex(&img.rec_key.0.0)));
                     let d = crate::work::held_str(d.as_str(), frame);
                     (p, h, d, img.generation)
                 })
@@ -2734,13 +2734,13 @@ fn prepare_shared_row_stub_files<'a, 'f>(
     if !shared_path_existing {
         if shared_stubs.dir_guard.is_none() {
             let sguard = create_private_shared_stubs_dir(sock_nonce, tables)?;
-            let srel_name = bstd::mem::format_in!(frame, "bzb-{sock_nonce:016x}-s");
+            let srel_name = blaze_own::text::format(frame, core::format_args!("bzb-{sock_nonce:016x}-s"));
             let srel = Path::new(srel_name.as_str()).map_err(BinStubError::Path)?;
             let shandle = fs.home(cx, "/tmp", &srel).map_err(BinStubError::Home)?;
             shared_stubs.dir_guard = Some(sguard);
             shared_stubs.dir_handle = Some(shandle);
         }
-        let shared_name = bstd::mem::format_in!(frame, "b{bin_id}");
+        let shared_name = blaze_own::text::format(frame, core::format_args!("b{bin_id}"));
         let shared_rel = Path::new(shared_name.as_str()).map_err(BinStubError::Path)?;
         let (shared_abs, dir_handle) = match (shared_stubs.dir_guard.as_mut(), shared_stubs.dir_handle.as_ref()) {
             (Some(sguard), Some(shandle)) => {
@@ -2798,7 +2798,7 @@ fn prepare_shared_row_stub_files<'a, 'f>(
     }
     link_path(shared_path, host_path.as_str(), tables)?;
 
-    let sidecar_path = bstd::mem::format_in!(frame, "{}.blaze-program", host_path.as_str());
+    let sidecar_path = blaze_own::text::format(frame, core::format_args!("{}.blaze-program", host_path.as_str()));
     with alloc = tables {
         guard.files.push(owned_text(sidecar_path.as_str(), tables));
     }
@@ -2895,7 +2895,20 @@ fn chmod_path(path: &str, mode: blaze_sys::posix::types::mode_t, tables: Alloc<'
 
 #[cfg(test)]
 mod dst_tests {
-    use super::*;
+    use super::{
+        Alloc, BinBackend, BinProtocol, BinServeError, BinServeWhy, BinStubError, Child, ChildSent, Covariant,
+        EnteredFn, Errno, HANDSHAKE_LEN, LauncherTemplate, ListenerPoll, MultiSuiteError, Needs, NotKept,
+        ParentError, Reply, STUB_SLOT_HEADER, STUB_SLOT_MAGIC, STUB_SLOT_PATCHED, STUB_SLOT_SIZE,
+        STUB_SLOT_UNPATCHED, Scratch, String, Vec, WireOut, dedup_sorted, find_stub_slot, format_covariant,
+        owned_boot_err, owned_text, patch_stub_slot, read_be32, read_le32, resign_macho_after_patch,
+        should_build_warm_boot_image, wire_out,
+    };
+    #[cfg(unix)]
+    use super::{
+        SharedStubsPool, chmod_path, create_private_bins_dir, create_private_socket_dir,
+        interpret_listener_poll, prepare_shared_row_stub_files, read_file_posix, with_cstr,
+        write_small_file_posix,
+    };
     use blaze_hash::{FixedState, Set, SetOpts};
     use blaze_launch::wire::run::{Down, Needed, Symbol, Up};
     use blaze_launch::wire::{RecordId, split};
@@ -4346,9 +4359,9 @@ mod dst_tests {
         let mut nonce_bytes = [0u8; 8];
         bstd::test::expect_ok(blaze_sys::posix::io::getentropy(&mut nonce_bytes));
         let nonce = u64::from_le_bytes(nonce_bytes);
-        let tpl_dir_name = bstd::mem::format_in!(&frame, "bzb-{nonce:016x}-tpl");
+        let tpl_dir_name = blaze_own::text::format(&frame, core::format_args!("bzb-{nonce:016x}-tpl"));
         let mut tpl_guard = ok_stub(create_private_bins_dir(tpl_dir_name.as_str(), alloc), "tpl dir");
-        let launcher_path = bstd::mem::format_in!(&frame, "{}/blaze-launcher", tpl_guard.dir.as_str());
+        let launcher_path = blaze_own::text::format(&frame, core::format_args!("{}/blaze-launcher", tpl_guard.dir.as_str()));
         with alloc = alloc {
             tpl_guard.files.push(owned_text(launcher_path.as_str(), alloc));
         }
@@ -4366,7 +4379,7 @@ mod dst_tests {
         // 2. Prepare 16 rows (first 4 cold without BZEX01, next 12 warm with BZEX01 gen=1).
         for row in 0..16u32 {
             let suite = row / 8;
-            let rel_name = bstd::mem::format_in!(&frame, "bzb-{nonce:016x}-r{suite}-{row}");
+            let rel_name = blaze_own::text::format(&frame, core::format_args!("bzb-{nonce:016x}-r{suite}-{row}"));
             let mut row_guard = ok_stub(create_private_bins_dir(rel_name.as_str(), alloc), "row dir");
             let boot_arg = (row >= 4).then_some((boot_hex.as_str(), boot_digest, 1u32));
             let host_path = ok_stub(
@@ -4409,20 +4422,22 @@ mod dst_tests {
             assert_eq!(st.st_mode & 0o777, 0o755, "shared stub inode stays executable (0o755)");
 
             // Verify per-row `.blaze-program` sidecar has exact `owner=<suite>:<row>` and boot coords.
-            let sidecar_path = bstd::mem::format_in!(&frame, "{}.blaze-program", host_path.as_str());
+            let sidecar_path = blaze_own::text::format(&frame, core::format_args!("{}.blaze-program", host_path.as_str()));
             let sidecar_bytes = ok_stub(read_file_posix(sidecar_path.as_str(), alloc, alloc), "read sidecar");
             let sidecar_text = core::str::from_utf8(sidecar_bytes.as_slice()).expect("utf8 sidecar");
-            let expected_owner = bstd::mem::format_in!(&frame, "owner={suite}:{row}\n");
+            let expected_owner = blaze_own::text::format(&frame, core::format_args!("owner={suite}:{row}\n"));
             assert!(
                 sidecar_text.contains(expected_owner.as_str()),
                 "row {row} sidecar missing `{}`: `{sidecar_text}`",
                 expected_owner.as_str()
             );
             if row >= 4 {
-                let expected_img = bstd::mem::format_in!(
+                let expected_img = blaze_own::text::format(
                     &frame,
-                    "image_hex={}\nimage_digest={boot_digest}\nimage_gen=1\n",
-                    boot_hex.as_str()
+                    core::format_args!(
+                        "image_hex={}\nimage_digest={boot_digest}\nimage_gen=1\n",
+                        boot_hex.as_str()
+                    ),
                 );
                 assert!(
                     sidecar_text.contains(expected_img.as_str()),

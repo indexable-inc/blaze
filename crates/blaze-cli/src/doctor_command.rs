@@ -406,7 +406,7 @@ fn store_facts(cx: &Cx, home: &Dir<ReadOnly>, now_ns: u64, verify: bool) -> Resu
                 for id in summary.active_segments() {
                     active += 1;
                     if verify {
-                        let name = bstd::mem::format_in!(cx.frame(), "seg-{id:016x}");
+                        let name = blaze_own::text::format(cx.frame(), core::format_args!("seg-{id:016x}"));
                         if entries.find(name.as_str()).is_none() {
                             counts.unreadable_segments += 1;
                         }
@@ -760,7 +760,12 @@ pub(crate) fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BLAZE_APP, BinsFacts, Caps, CheckStatus, Committed, DoctorReport, DoctorSnapshot, Erased,
+        Frame, HEADER, Looked, ParseOutcome, SHELF_GC, SHELF_LIST, STORE_CLEAN, STORE_VERIFY,
+        Status, StoreFacts, TOOLCHAIN_WARM, Value, Vec, Verification, evaluate_doctor, parse_in,
+        plain, render_doctor_human, render_doctor_json, verify_segment,
+    };
     use blaze_ids::ContentId;
     use blaze_keyed::exec::RecordRef;
 

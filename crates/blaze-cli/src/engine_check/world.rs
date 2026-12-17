@@ -198,7 +198,7 @@ impl<'a, Image> World<'a, Image> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Builder, Key, Kind, Name, Stage, Task, World, item_key_from_content_id};
     use blaze_engine::{Phase, Planned};
     use blaze_ids::ContentId;
 

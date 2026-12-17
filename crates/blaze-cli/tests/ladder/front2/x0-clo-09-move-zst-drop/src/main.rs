@@ -19,7 +19,7 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
+use prelude::{Drop, drop};
 
 static mut LOG: i32 = 0;
 

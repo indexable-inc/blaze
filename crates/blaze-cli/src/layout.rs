@@ -245,7 +245,9 @@ pub fn kept_at_home() -> impl Iterator<Item = (&'static Row, Why)> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        LAYOUT, OWN_PATH, Place, ROSTER_PATH, Row, SHARED_PATH, Scope, Why, at_or_beneath, of,
+    };
 
     /// The row `path` (beneath `place`'s root) is, or is beneath.
     fn row_of(place: Place, path: &str) -> Option<&'static Row> {

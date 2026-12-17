@@ -945,7 +945,7 @@ fn open_located<'f>(
         home: Some(owned_str(home, alloc)),
         why: format_owned(format_args!("opening `{checkout_rel}`: {home_err}"), alloc),
     })?;
-    let abs_at = bstd::mem::format_in!(frame, "{}/{}", home.trim_end_matches('/'), checkout_rel);
+    let abs_at = blaze_own::text::format(frame, core::format_args!("{}/{}", home.trim_end_matches('/'), checkout_rel));
     let at = crate::work::held_str(abs_at.as_str(), frame);
     Ok(Located { root, at, member: "", manifest: None, source_tree: None })
 }
@@ -1001,7 +1001,7 @@ fn materialize_tarball(
         }
     };
     let stage_dir = checkouts_dir.subdir(&stage_leaf_path);
-    let abs_stage = bstd::mem::format_in!(frame, "{}/{}", home.trim_end_matches('/'), stage_rel.0.as_str());
+    let abs_stage = blaze_own::text::format(frame, core::format_args!("{}/{}", home.trim_end_matches('/'), stage_rel.0.as_str()));
 
     let unpack_res = unpack_tarball_into_stage(
         cx,
@@ -1525,7 +1525,15 @@ mod tests {
     use bstd::mem::{TASK_FRAME, Tag};
     use bstd::test::BUDGET;
 
-    use super::*;
+    #[cfg(feature = "fetch")]
+    use super::Duration;
+    use super::{
+        COMPLETE_SENTINEL, CliError, Content, Durable, Frame, GitRequest, HttpClient, Path,
+        REF_TTL_NS, REMOTE_CHECKOUTS, RemoteCheckoutError, RemoteResolveError, Unsynced,
+        checkout_rel_dir, ensure_dir_chain, fetch_github_pack_v2_into_source_tree, format_owned,
+        has_cached_source, make_path, map_resolve_error, owned_str, pack_leaf, parse_remote_spec,
+        prepare_inner, publish_ref, read_ref, ref_record, stage_rel_dir, tree_leaf,
+    };
 
     const SHA_40: &str = "0123456789abcdef0123456789abcdef01234567";
     const TEST_HOME: &str = "/h";
@@ -1781,7 +1789,7 @@ mod tests {
             )
             .expect("write sentinel");
 
-        let spec_raw = bstd::mem::format_in!(&frame, "github:acme/demo@{SHA_40}");
+        let spec_raw = blaze_own::text::format(&frame, core::format_args!("github:acme/demo@{SHA_40}"));
         let located = prepare_inner(
             &cx,
             &fs,

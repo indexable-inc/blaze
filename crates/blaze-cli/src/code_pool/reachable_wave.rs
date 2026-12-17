@@ -617,7 +617,11 @@ impl<'a, Tail> ReachableWave<'a, Tail> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CLUSTER_ITEMS, COLD_SPEC_MAX_DEPTH, ItemKey, JitConfig, JitEffect, JitEvent, JitScheduler,
+        JitWorkerId, Locality, Module, Nanos, Phase, ReachableWave, RunId, Symbol, cold_path,
+        wave_capacity,
+    };
     use blaze_own::testing::heap;
     use blaze_run::ThreadId;
     use blaze_run::jit_sched::{JobClass, Waiter};

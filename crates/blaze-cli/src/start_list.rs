@@ -79,6 +79,7 @@ use core::alloc::Allocator;
 
 use blaze_cas::Key as CasKey;
 use blaze_cas::plain::{Lent, LentError, Namespace};
+pub(crate) use blaze_cli_core::list_name::ListName;
 use blaze_keyed::kind::ReservedTag;
 use blaze_core::Driver;
 use blaze_hash::ByHashSet;
@@ -229,9 +230,6 @@ pub(crate) const LONGEST: usize = HEAD + MOST_ROWS * ROW;
 // (blaze-keyed's registry of reserved tags). A pointer of the list's name naming a record of
 // another tag is refused by the store (`LentError::TargetTag`), never read as a list.
 
-/// The domain of a list name's key.
-const NAME_DOMAIN: &str = "blaze-cli start list name 1";
-
 /// The domain of a list record's content key.
 const RECORD_DOMAIN: &str = "blaze-cli start list record 1";
 
@@ -276,39 +274,9 @@ impl Certificate {
     }
 }
 
-/// A launch descriptor's store name, also used for its program root.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct ListName(ContentId);
-
-impl ListName {
-    /// Bind the checked answer and code-generation inputs before PgoKeyBundle
-    /// specializes the name. A different generation cannot replace this list.
-    pub(crate) fn for_launch(
-        program_root: &str,
-        certificate: &Certificate,
-        builder: &blaze_ladder::code_records::Builder,
-    ) -> ListName {
-        let mut launch = blaze_ids::Hasher::new("blaze run launch descriptor 1");
-        launch.part(program_root.as_bytes());
-        launch.part(certificate.bytes());
-        launch.id(&crate::producers::semantic_producer(builder));
-        Self::of(&launch.finish())
-    }
-
-    /// Name an already-derived shape, including a witness-specialized descriptor.
-    pub(crate) fn of(shape: &ContentId) -> ListName {
-        ListName(ContentId::of(NAME_DOMAIN, &shape.0))
-    }
-
-    /// Recover a previous descriptor's name from a hint. Its certificate
-    /// still has to be checked by `ListView::under` before placement.
-    pub(crate) fn from_id(id: ContentId) -> ListName {
-        ListName(id)
-    }
-
-    /// The name's key: what the program root's name is made from (store/roots.rs).
-    pub(crate) fn id(&self) -> ContentId {
-        self.0
+impl AsRef<[u8; 32]> for Certificate {
+    fn as_ref(&self) -> &[u8; 32] {
+        self.bytes()
     }
 }
 
@@ -606,7 +574,10 @@ pub(crate) fn encode_lines<L: Copy + Into<Line>>(certificate: &Certificate, head
     };
     if rows.len() > MOST_ROWS {
         let past = rows[MOST_ROWS..].iter().find_map(|past| Into::<Line>::into(*past).symbol());
-        return Err(CapError::Full { symbol: past.expect("a test's rows past the cap hold a row with a symbol") });
+        let Some(symbol) = past else {
+            panic!("a test's rows past the cap must hold a row with a symbol");
+        };
+        return Err(CapError::Full { symbol });
     }
     put_head(certificate.bytes(), head, rows.len(), &mut out);
     for row in rows {

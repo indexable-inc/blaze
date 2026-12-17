@@ -11,7 +11,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 fn shl(x: u32, n: u32) -> u32 {
     x << n

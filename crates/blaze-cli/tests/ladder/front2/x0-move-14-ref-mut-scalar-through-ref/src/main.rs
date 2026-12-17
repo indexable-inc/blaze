@@ -16,7 +16,6 @@
 #![allow(internal_features)]
 
 mod prelude;
-use prelude::*;
 
 fn set(r: &mut u32) {
     match *r {

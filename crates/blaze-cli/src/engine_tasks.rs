@@ -396,7 +396,10 @@ pub(crate) fn failed_with<'a>(task: &Task, reads: SVec<'a, (CellId, ContentId)>,
 
 #[cfg(test)]
 mod item_text_tests {
-    use super::*;
+    use super::{
+        ContentId, SVec, definition_cell, edition_source, item_cells, member_entry, outline_source,
+        signature_cell,
+    };
     use blaze_surface::{Edition, FileItemsView, ItemIndex};
 
     #[test]

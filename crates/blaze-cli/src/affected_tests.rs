@@ -929,7 +929,14 @@ pub(crate) const fn skipped_unaffected(outcome: Outcome) -> bool {
 mod tests {
     use blaze_sim::{Broke, Config, Tape, check as sim_check, control};
 
-    use super::*;
+    use blaze_keyed::kind::Kind as _;
+    use super::{
+        AffectedPlant, CasKey, CheckoutHash, ConeCodecError, ConfigDigest, ContentId, Hasher,
+        ItemDigest, ItemKey, LentError, Namespace, PassDigest, TestConeBuilder, TestConeEntry,
+        TestId, TestIndex, TestPassState, TestReachabilityMap, TestSelectionMode,
+        compute_affected_tests, compute_test_pass_digest, cone_ptr_key, cone_record_key,
+        load_suite_cone, save_suite_cone,
+    };
 
     fn make_item(id: u128) -> ItemKey {
         ItemKey(id + 1)

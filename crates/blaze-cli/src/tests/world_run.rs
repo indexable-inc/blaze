@@ -47,7 +47,7 @@ use blaze_lir::{Builder, Flags, Full, Func, Ty, VerifyError, View};
 use blaze_own::Alloc;
 use blaze_typeck::ItemKey;
 
-use super::*;
+use super::{BUDGET, Content, Durable, Io, Limits, Path, SimWorld, TASK_FRAME, lang_shelf, stdout, write};
 
 use crate::engine_run_answer::EngineAnswer;
 use crate::run_ids::{Answer, BodyScratch, Checked as Verdict, NotRunnable};

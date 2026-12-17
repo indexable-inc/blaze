@@ -58,11 +58,30 @@ use blaze_world::crate_list::{CrateGraph, CrateList};
 use bstd::mem::Frame;
 use std::alloc::Global;
 
-use crate::engine_bodies::reported_path;
 use crate::engine_plan_cfg::{Cut, PlanCuts, file_cuts, part_cut};
 use crate::engine_tasks::{CELLS, Outlined, WHOLE};
 use crate::guarded::{Scratch, dedup_sorted};
 use blaze_expand::Tri;
+
+/// Planner slices are sorted. A report over a reordered subset still resolves by name.
+pub(crate) fn outline_for<'o, 'h>(outlined: &'o [Outlined<'h>], file: Name) -> Option<&'o Outlined<'h>> {
+    match outlined.binary_search_by_key(&file, |one| one.name) {
+        Ok(at) => outlined.get(at),
+        Err(_) => outlined.iter().find(|one| one.name == file),
+    }
+}
+
+/// Profile and test reports cannot return placement errors. Keep the identity and the
+/// failure in the report when the final outline or its checkout path is unavailable.
+pub(crate) fn reported_path<'o>(outlined: &'o [Outlined<'_>], name: Name) -> std::borrow::Cow<'o, str> {
+    let Some(file) = outline_for(outlined, name) else {
+        return std::borrow::Cow::Owned(std::format!("<missing outline for {name:?}>"));
+    };
+    match core::str::from_utf8(&file.path) {
+        Ok(path) => std::borrow::Cow::Borrowed(path),
+        Err(error) => std::borrow::Cow::Owned(std::format!("<invalid UTF-8 path for {name:?}: {error}, bytes {:?}>", file.path.as_slice())),
+    }
+}
 
 /// Where the rule is (rule 19).
 const RULE: &str = "engine_body_plan.rs";
@@ -1720,7 +1739,12 @@ impl<'a> OpenedHeldBodies<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ContentId, CrateD189Parts, FoundEdge, GuardedVec, HeldBodiesLoadError, Kind, LazyReach, Locate,
+        Name, OpenedHeldBodies, OutlineReachMode, Outlined, Reach, ReachFiles, Reacher, Scratch, Tri, Unit,
+        Unoutlined, ViewKey, checked_references, d189_parts_of, found_edges, reached_in_mode,
+        reached_with_found, slice_ranks,
+    };
     use blaze_engine::pages::FilePlace;
     use crate::engine_members_record as rec;
 

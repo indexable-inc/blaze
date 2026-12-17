@@ -3849,7 +3849,25 @@ fn load_suite_state<'a, 'm, D: Driver>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Address, Alloc, Answers, Ask, AtAddress, BuildKeyHasher, Builder, CacheError, CasKey, CheckoutHash,
+        CodeKey, CodeSymbol, ContentId, Covariant, EMPTY_READ_SOURCE, EnteredFn, FN_FLAG_CLOSED,
+        FN_FLAG_INDEXED_IN_CSR, Filed, FixedState, FnEntry, FnName, Head, ItemKey, Last,
+        MOST_EXTRA_RESULT_KEYS, Map, MapOpts, Namespace, NotKept, OpenOpts, PURE_OUTSIDE_SYMBOLS,
+        PurityDetail, ReadDigest, ReadEntry, ReadKind, ReadSource, RecordedRead, RelocKind, RunError, RunIds,
+        STATE_MAGIC, Scratch, Set, ShouldPanic, Slot, StatKind, StdPurityGrant, String, SuiteDigests, SuiteId,
+        SuiteSlot, TestCache, TestCachePlant, TestId, TestIndex, TestRow, TestRun, TestUnit, VERIFIED_MAGIC,
+        VERIFIED_STATE_DOMAIN, Verdict, VerifiedCache, VerifiedDecode, VerifiedRead, build_item_to_fns_csr,
+        check_datum_purity, check_datum_purity_detail, check_record_purity, check_record_purity_detail,
+        check_record_purity_with_grant, checkout_suite_root_id, classify_outside_symbol, compute_address,
+        compute_changed_items, decode_suite_state, decode_verified_status, digest_dir_listing, digest_env_var,
+        digest_file_bytes, digest_file_stat, digest_workspace_bin, encode_pass_output, encode_suite_state,
+        encode_verified, execution_digest, format_purity_detail, grants_digest, instance_key,
+        load_suite_state, pass_output_key, prior_suite_certificate, prune_result_keys, read_pass, read_record,
+        read_verified, result, result_slot_key, roots, suite_head_name, suite_head_ptr_key, suite_id, test_id,
+        test_suite_digests, tools_digest, verified_ptr_key,
+    };
+    use blaze_keyed::kind::Kind as _;
 
     #[test]
     fn outside_symbol_classification_separates_pure_and_impure() {

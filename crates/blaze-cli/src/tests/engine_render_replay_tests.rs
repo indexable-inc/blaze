@@ -2,7 +2,10 @@
 //! command. The oracle is the semantic printer over the current text, plus independent
 //! expectations for the moved line, the fix command, the grouped heads and the tally.
 
-use super::*;
+use super::{
+    Class, CliError, ContentId, Frame, Key, Kind, Lines, Name, RenderWrite, Rendered, Rendering, Sources, Tail,
+    ViewSlot, decode, print, print_all,
+};
 use blaze_report::frame::Caps;
 use blaze_report::frame::plain::View;
 use blaze_sim::{Broke, Config, Tape, check, control};

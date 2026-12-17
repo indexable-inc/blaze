@@ -250,7 +250,7 @@ pub(crate) fn refuse_not_taken(flags: &crate::Flags<'_>) -> Result<(), CliError>
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CliError, refuse_not_taken};
 
     #[test]
     fn refuse_not_taken_refuses_compile_all_pointing_to_blaze_build() {

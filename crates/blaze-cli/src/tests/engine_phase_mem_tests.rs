@@ -22,7 +22,9 @@
 //! at the same time adds to it. Run these alone: `-p blaze-cli --bin blaze -- engine_phase_mem
 //! --test-threads=1`.
 
-use super::*;
+use core::fmt::Write as _;
+
+use super::{CliError, Io, Limits, SimWorld, engine_check};
 
 
 use blaze_own::FixedString;

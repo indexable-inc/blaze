@@ -976,7 +976,12 @@ pub(crate) fn compile_blzlir_to_opt_in<'t>(
 mod tests {
     use blaze_own::testing::heap;
 
-    use super::*;
+    use super::{
+        Alloc, Arc, AtomicUsize, BUILT_LIR_CACHE_MAGIC, BlzlirBodyCache, BuiltCallee, BuiltLir,
+        CodeSymbol, DeclaredList, DepBodyIrPool, ItemKey, L1TileArena, Ordering, Scratch, Vec,
+        compile_blzlir_to_opt_with_cache_in, decode_built_lir_in, encode_built_lir_in, read_record,
+        scan_blzlir_direct_callees,
+    };
 
     #[test]
     fn sharded_dep_pool_and_blzlir_cache_handle_concurrent_access_and_exact_caps() {

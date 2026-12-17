@@ -319,7 +319,7 @@ impl<'o, 'h, 'g> PlanCuts<'o, 'h, 'g> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Hasher, hash_cfg_tokens};
 
     #[test]
     fn hash_cfg_tokens_ignores_comments_and_whitespace() {

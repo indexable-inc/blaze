@@ -9,7 +9,7 @@
 //! keeps it in its `seen` memo), so the stage's demands are one per opening of the member's
 //! records that reads the text, never one per body.
 
-use super::*;
+use super::{Io, Limits, SimWorld, write};
 
 fn library(io: &Io, source: &str) {
     write(io, "Cargo.toml", "[package]\nname = \"lazy\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ntest = false\n");
