@@ -85,7 +85,7 @@ pub(super) fn check(
 }
 
 const fn bit(check: Check) -> u128 {
-    1 << check as u8
+    1 << core::intrinsics::discriminant_value(&check)
 }
 
 const TYPE_PAIRS: u128 =
@@ -392,7 +392,8 @@ impl<'a> State<'a> {
 }
 
 fn emit(out: &mut Vec<SyntaxFinding>, check: Check, range: Span) using alloc: Alloc<'_> {
-    out.push(SyntaxFinding { lint: IDS[check as usize], range });
+    let id = usize::from(core::intrinsics::discriminant_value(&check));
+    out.push(SyntaxFinding { lint: IDS[id], range });
 }
 
 fn impl_path<'t>(v: Tokens<'t>, first: usize) -> Option<(&'t str, &'t str, usize)> {

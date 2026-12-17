@@ -43,7 +43,7 @@ impl<'u> Stream<'u> {
     pub(crate) fn new(saw: u64, active: Option<&RuleSet>) -> Self using alloc: Alloc<'_> {
         Self {
             // A result-only walk needs no module finding buckets.
-            modules: if active.is_some_and(rules::Stream::enabled) { Some(rules::Stream::new(saw, true)) } else { None },
+            modules: if active.is_some_and(rules::Stream::enabled) { Some(rules::Stream::new(saw)) } else { None },
             scopes: Vec::new(),
             definitions: BTreeMap::new(),
             errors: Vec::new(),
@@ -97,7 +97,7 @@ impl<'u> Stream<'u> {
                             // Duplicate names (e.g. cfg alternatives) cannot be resolved reliably.
                             def.set(Definition::Unknown);
                         } else {
-                            let _ = self.definitions.insert(key, Cell::new(Definition::At(i)));
+                            let _previous = self.definitions.insert(key, Cell::new(Definition::At(i)));
                         }
                         if t.word() == W_ENUM && error_name(name) {
                             self.errors.push((scope, i));

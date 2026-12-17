@@ -1605,7 +1605,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     deferred.push(cand);
                 }
             }
-            let map_call = run_map_err && t.after_dot() && !t.in_attr()
+            let map_call = run_map_err && !t.in_attr()
                 && (t.word() == crate::sequences::W_MAP_ERR || (t.k == K::Raw && self.str_of(t) == "r#map_err"));
             let error_class = if t.k == K::Ident && t.word() != NO_WORD {
                 WORD_CLASS[usize::from(t.word())]
@@ -5851,7 +5851,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                                 state.names.insert(name, previous);
                             } else {
                                 // No shadowed binding to restore. Only absence matters.
-                                let _ = state.names.remove(name);
+                                let _removed = state.names.remove(name);
                             }
                             self.finish_mut_borrow(binding);
                         }

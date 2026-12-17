@@ -8,7 +8,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::UnwrapExpectInProd,
     name: "unwrap-expect-in-prod",
     lint: "unwrap_expect_in_prod",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "unwrap-expect-in-prod",
@@ -16,8 +16,42 @@ pub(crate) const RULE: Module = Module {
     }],
 };
 
-/// The caller has already established the single dot before the method.
 pub(super) fn is_call(view: &View<'_, '_>, i: usize) -> bool {
-    view.punct(i + 1, b'(')
-        && matches!(view.path_ident(i), Some("unwrap" | "expect" | "unwrap_err" | "expect_err"))
+    if !matches!(view.path_ident(i), Some("unwrap" | "expect" | "unwrap_err" | "expect_err")) {
+        return false;
+    }
+    // A bare pipe target is itself a call. Elsewhere require parentheses,
+    // so taking Result::unwrap as a function value stays quiet.
+    let owner = i.checked_sub(2).filter(|&at| view.colons(at))
+        .and_then(|at| super::discarded_error::segment_before(view, at))
+        .filter(|&at| matches!(view.path_ident(at), Some("Option" | "Result")));
+    let piped = owner.map_or_else(|| view.after_pipe(i), |at| super::scope_track::piped_path(view, at));
+    (piped && !view.colons(i + 1) && super::macro_input_end(view, i + 1).is_none())
+        || (view.punct(i + 1, b'(') && (owner.is_some() || view.tok(i).is_some_and(|t| t.after_dot())))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Rule;
+    use crate::rules::tests::{FILE, found};
+
+    #[test]
+    fn extraction_in_pipe_chains_and_match_arms() {
+        let rule = Rule::UnwrapExpectInProd;
+        let scope = FILE.in_blaze_edition();
+        let text = "pub comptime fn f() -> type {
+            x.match { Ok(r) => r |> map(f) |> unwrap(), Err(e) => e |> expect_err(msg) }
+        } fn g() { r |> Option::unwrap; Result::unwrap_err(s); }";
+        assert_eq!(found(rule, text, scope).len(), 4);
+        assert_eq!(found(rule, "fn g() { r |> unwrap != 0; r |> unwrap!(); }", scope),
+            [(rule.name(), "unwrap")]);
+        let generic = "fn g() { r |> core::result::Result::<Vec<u8>, E>::unwrap; Option::<T>::expect(o, msg); }";
+        assert_eq!(found(rule, generic, scope), [(rule.name(), "unwrap"), (rule.name(), "expect")]);
+        assert_eq!(found(rule, "fn g() { r |> ::core::result::Result::unwrap; }", scope),
+            [(rule.name(), "unwrap")]);
+        assert!(found(rule, text, FILE).is_empty());
+        let safe = "fn f() { r.match { Ok(x) => x, Err(e) => report(e) };
+            xs |> get(i) |> unwrap_or(0); let f = Result::unwrap; helper::expect(x); x |> unwrap::safe(); }";
+        assert!(found(rule, safe, scope).is_empty());
+    }
 }

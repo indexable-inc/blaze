@@ -46,7 +46,7 @@ fn none(rule: Rule, texts: &[&str]) {
     }
 }
 
-fn fixture_text(args: Arguments<'_>) -> FixedString<4096> {
+pub(crate) fn fixture_text(args: Arguments<'_>) -> FixedString<4096> {
     let mut text = FixedString::new();
     text.write_fmt(args).expect("fixture text fits its buffer");
     text
@@ -988,9 +988,7 @@ fn edition_module_rules_follow_step_and_file_levels() {
         assert_eq!(Rule::from_lint(lint_name), Some(rule));
         let safety = matches!(rule, Rule::UncheckedAlignRound | Rule::BrandedAllocNew | Rule::UncheckedSliceCopyCast
             | Rule::UnboundedWithCapacity | Rule::Stage0UnsupportedStd);
-        let version_one = matches!(rule, Rule::UncheckedNanPartialCmpSort | Rule::UnboundedWithCapacity
-            | Rule::Stage0UnsupportedStd | Rule::UnorderedMapIterInCodegen);
-        let version = if version_one { 1 } else if rule == Rule::LossyIoInDigest { 3 } else { 2 };
+        let version = if rule == Rule::LossyIoInDigest { 3 } else { 2 };
         assert_eq!(rule.version(), version);
         assert_eq!(rule.exempt(), if safety { TestBits::NONE } else { TestBits::ANY });
         assert!(!rule.typed());
@@ -1132,6 +1130,9 @@ fn strict_module_rules_are_registered_with_deny_defaults() {
 #[test]
 fn lossy_map_err_denies_discarded_bindings() {
     let rule = Rule::LossyMapErr;
+    assert_eq!(rule.version(), 4);
+    assert_eq!(Rule::SwallowedErrorCause.version(), 4);
+    assert_eq!(Rule::DiscardedError.version(), 5);
     assert_eq!(rule.id(), 135);
     assert_eq!(Template::LossyMapErr.id(), crate::TEMPLATE_BASE + rule.id());
     assert_eq!(Template::LossyMapErr.rule(), rule);
@@ -1148,6 +1149,11 @@ fn lossy_map_err_denies_discarded_bindings() {
 
     let only = RuleSet::only(&[rule]);
     for (text, binding) in [
+        ("pub comptime fn f() -> type { r |> map_err(|_| Bad) }", "_"),
+        ("fn f() { r |> Result::map_err(|_| Bad) }", "_"),
+        ("fn f() { r |> core::result::Result::map_err(|_| Bad) }", "_"),
+        ("fn f() { r |> normalize() |> map_err(_, move |_e: Error| Bad) }", "_e"),
+        ("fn f() { r.match { Ok(v) => v, Err(e) => retry(e) |> map_err(|_| Bad) } }", "_"),
         ("fn f() { read().map_err(|_| ()) }", "_"),
         ("fn f() { read().map_err(|_| { () }) }", "_"),
         ("fn f() { read().map_err(move |_e: Foo| { /* ignored */ }) }", "_e"),
@@ -1368,6 +1374,11 @@ fn lossy_map_err_skips_preserved_causes_and_tests() {
     let rule = Rule::LossyMapErr;
     none(rule, &[
         "fn f() { read().map_err(|e| MyErr::Io(e)) }",
+        "fn f() { r |> map_err(|_e| _e |> wrap()) }",
+        "fn f() { r |> helper::map_err(|_| Bad) }",
+        "fn f() { xs.binary_search(key) |> map_err(|_| Missing) }",
+        "fn f() { quote! { r |> map_err(|_| Bad) } }",
+        "fn f() { r |> map_err(|_e| _e.match { E(x) => x }) }",
         "fn f() { read().map_err(MyErr::from) }",
         "fn f() { read().map_err(move |_e: Foo| MyErr::Io { source: _e }) }",
         "fn f() { read().map_err(|_e| format!(\"read failed: {_e:?}\")) }",
@@ -5108,6 +5119,24 @@ fn blaze_edition_as_cast_errors_on_blaze_edition_and_is_noop_on_rust() {
 }
 
 #[test]
+fn edition_expectations_end_at_the_annotated_construct() {
+    let scope = FILE.in_blaze_edition();
+    let rule = Rule::UnwrapExpectInProd;
+    let only = RuleSet::only(&[rule]);
+    for text in [
+        "#[expect(blaze::unwrap_expect_in_prod)] #[blaze::reflect] pub comptime fn a() -> type { r |> unwrap() }
+         fn b() { s.expect(msg) }",
+        "fn f() { #[expect(blaze::unwrap_expect_in_prod)] comptime { r |> unwrap() } s.expect(msg) }",
+        "fn f() { #[expect(blaze::unwrap_expect_in_prod)] r.match { A => { r |> unwrap() } } s.expect(msg) }",
+    ] {
+        assert_eq!(found(&only, text, scope), [(rule.name(), "expect")], "{text}");
+    }
+    let macros = RuleSet::only(&[Rule::NoMacrosInBlazeEdition]);
+    let text = "#[expect(blaze::no_macros_in_blaze_edition)] macro a() {} macro b() {}";
+    assert_eq!(found(&macros, text, scope), [("no-macros-in-blaze-edition", "macro b")]);
+}
+
+#[test]
 fn safety_defaults_follow_the_package_edition_and_explicit_levels() {
     let safety = [
         (Rule::BlazeEditionAsCast, Template::BlazeEditionAsCast, 106, "blaze_edition_as_cast"),
@@ -5119,6 +5148,9 @@ fn safety_defaults_follow_the_package_edition_and_explicit_levels() {
         (Rule::LegacyVecInBlazeEdition, Template::LegacyVecInBlazeEdition, 138, "legacy_vec_in_blaze_edition"),
     ];
     for (rule, template, id, short) in safety {
+        if id >= 131 {
+            assert_eq!(rule.version(), 2, "{short}");
+        }
         assert_eq!(rule.id(), id);
         assert_eq!(template.id(), crate::TEMPLATE_BASE + id);
         assert_eq!(template.rule(), rule);
@@ -5389,6 +5421,7 @@ fn macro_policy_owns_definitions_once_and_leaves_imports_to_the_gate() {
 
 #[test]
 fn error_defaults_are_production_only_in_both_package_families() {
+    assert_eq!(Rule::IgnoredFallibleResult.version(), 2);
     for (rule, id, expr) in [
         (Rule::LossyMapErr, 135, "r.map_err(|_: E| Other);"),
         (Rule::IgnoredFallibleResult, 136, "let _ = w.write_all(bytes);"),

@@ -81,10 +81,34 @@ pub(crate) const NO_MACROS: Module = Module {
     template: Template::NoMacrosInBlazeEdition,
     name: "no-macros-in-blaze-edition",
     lint: "no_macros_in_blaze_edition",
-    version: 1,
+    version: 2,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "no-macros-in-blaze-edition",
         message: "Blaze editions deny macro definitions. Use `#[blaze::reflect]`, `inline for` and `comptime` instead.",
     }],
 };
+
+#[cfg(test)]
+mod tests {
+    use crate::Rule;
+    use crate::rules::tests::{FILE, found};
+
+    #[test]
+    fn definitions_in_comptime_and_reflection_attributes() {
+        let rule = Rule::NoMacrosInBlazeEdition;
+        let scope = FILE.in_blaze_edition();
+        let text = "comptime fn f() -> type { macro_rules! m { () => {} } T }
+            fn g() { comptime { macro build(x) { macro_rules! nested {} } } }";
+        assert_eq!(found(rule, text, scope).len(), 2);
+        let attrs = "#[derive(Clone)] #[blaze::reflect] #[blaze::linear] #[blaze::soa] struct S;
+            #[blaze::pure] comptime fn ty() -> type { T }";
+        assert!(found(rule, attrs, scope).is_empty());
+        let local = r#"#[proc_macro_attribute] #[expect(blaze::no_macros_in_blaze_edition, reason = "migration")]
+            pub fn a() {} #[blaze::reflect] #[proc_macro_derive(B)] pub fn b() {}"#;
+        assert_eq!(found(rule, local, scope).len(), 1);
+        let sibling = r#"#[expect(blaze::no_macros_in_blaze_edition, reason = "migration")]
+            macro build(x) { x } macro other(x) { x }"#;
+        assert_eq!(found(rule, sibling, scope), [(rule.name(), "macro other")]);
+    }
+}

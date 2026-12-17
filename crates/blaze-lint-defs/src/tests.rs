@@ -552,7 +552,10 @@ fn clippy_cli_and_attributes_resolve_in_order() {
     let store = Store::default();
     let args = ["-Dclippy::all", "-Wclippy::eq-op"].map(str::to_owned);
     let cli = LintOptions::parse(&args).unwrap();
-    let mut levels: Vec<Level> = all().iter().map(|lint| lint.default_level).collect();
+    let mut levels = [Level::Allow; index::LINT_COUNT];
+    for (level, lint) in levels.iter_mut().zip(all()) {
+        *level = lint.default_level;
+    }
     for (name, level) in cli.opts {
         for lint in store.find_lints(&name).unwrap() {
             levels[lint.id().index()] = level;
@@ -1038,6 +1041,9 @@ fn joined_names_are_the_bytes_of_the_format() {
         assert_eq!(index::Joined::new(tool, name).bytes(), format!("{tool}::{name}").as_bytes());
     }
     let long = "x".repeat(index::LONGEST);
+    let exact = "x".repeat(index::LONGEST - 3);
+    assert_eq!(index::Joined::new("t", &exact).bytes(), format!("t::{exact}").as_bytes());
+    assert!(index::Joined::new("tt", &exact).bytes().is_empty());
     assert_eq!(index::Joined::new("t", &long).bytes(), b"");
     let tools = [long.as_str()];
     let store = Store { internal: false, registered_tools: &tools };
@@ -1091,26 +1097,20 @@ fn lint_sets_are_as_sets() {
         let id = LintId(u16::try_from(rng.index(index::LINT_COUNT)).expect("lint index fits u16"));
         match rng.below(3) {
             0 => {
-                set.remove(id);
-                reference.remove(&id);
+                assert_eq!(set.remove(id), reference.remove(&id));
             }
             _ => {
-                set.insert(id);
-                reference.insert(id);
+                assert_eq!(set.insert(id), reference.insert(id));
             }
         }
         assert_eq!(set.contains(id), reference.contains(&id));
     }
-    assert_eq!(set.iter().collect::<Vec<_>>(), reference.iter().copied().collect::<Vec<_>>());
+    assert!(set.iter().eq(reference.iter().copied()));
     assert_eq!(set.is_empty(), reference.is_empty());
     assert_eq!(reference.iter().copied().collect::<LintSet>(), set);
     let last = LintId(u16::try_from(index::LINT_COUNT - 1).expect("lint index fits u16"));
-    let mut edges = LintSet::EMPTY;
-    edges.insert(LintId(0));
-    edges.insert(LintId(63));
-    edges.insert(LintId(64));
-    edges.insert(last);
-    assert_eq!(edges.iter().collect::<Vec<_>>(), [LintId(0), LintId(63), LintId(64), last]);
+    let edges = LintSet::of(&[LintId(0), LintId(63), LintId(64), last, last]);
+    assert!(edges.iter().eq([LintId(0), LintId(63), LintId(64), last]));
     assert!(LintSet::EMPTY.is_empty());
 }
 
@@ -1229,6 +1229,9 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
         "unbounded_with_capacity",
         "stage0_unsupported_std",
         "unordered_map_iter_in_codegen",
+        // These two also run on Rust packages at Edition and Strict.
+        "lossy_map_err",
+        "ignored_fallible_result",
     ] {
         let full = format!("blaze::{short}");
         let entry = lint(&full).unwrap_or_else(|| panic!("missing lint `{full}`"));
@@ -1269,6 +1272,7 @@ fn correctness_lint_ids_round_trip_through_the_store() {
     for id in IDS {
         let entry = id.lint();
         assert_eq!(LintId::of(entry), id);
+        assert!(entry.is_externally_loaded && !entry.desc.is_empty(), "{}", entry.name);
         assert_eq!(store.find_lints(entry.name), Some(id.alone()));
         assert_eq!(blaze_lints().iter().filter(|lint| lint.id() == id).count(), 1);
     }

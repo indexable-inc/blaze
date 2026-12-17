@@ -13,7 +13,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::LossyMapErr,
     name: "lossy-map-err",
     lint: "lossy_map_err",
-    version: 3,
+    version: 4,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "map-err",
@@ -65,9 +65,16 @@ impl<'u> Bindings<'u> {
     }
 
     pub(crate) fn check(&mut self, v: &View<'u, '_>, i: usize, rules: &RuleSet) using alloc: Alloc<'_> {
-        if i < 2 {
+        let target = pipe_target(v, i);
+        let piped = target.is_some();
+        let receiver = if let Some(root) = target {
+            let Some(last) = root.checked_sub(3) else { return };
+            last
+        } else if i >= 2 && super::scope_track::is_method_at(v, i) {
+            i - 2
+        } else {
             return;
-        }
+        };
         let mut open = i + 1;
         if v.colons(open) && v.punct(open + 2, b'<') {
             let Some(last) = super::scope_track::matching_angle_close(v, open + 2) else { return };
@@ -78,6 +85,9 @@ impl<'u> Bindings<'u> {
         }
         let Some(close) = v.closing(open) else { return };
         let mut start = open + 1;
+        if piped && v.is_ident(start, "_") && v.punct(start + 1, b',') {
+            start += 2;
+        }
         let mut end = close - usize::from(v.punct(close - 1, b','));
         // Parentheses around the entire closure preserve its parameter.
         while start < end && v.punct(start, b'(') && v.closing(start) == Some(end - 1) {
@@ -102,7 +112,7 @@ impl<'u> Bindings<'u> {
             return;
         };
         let Some(body) = body_start(v, param + 1, end) else { return };
-        if body >= end || not_an_error(v, i - 2) || diverges(v, body, end) {
+        if body >= end || not_an_error(v, receiver) || diverges(v, body, end) {
             return;
         }
         self.track(name, v.span(param, param), template, 0, body, close);
@@ -145,9 +155,9 @@ impl<'u> Bindings<'u> {
         }) {
             let Some(binding) = self.stack.pop() else { break };
             if let Some(previous) = binding.previous {
-                let _ = self.names.insert(binding.name, previous);
+                let _shadow = self.names.insert(binding.name, previous);
             } else {
-                let _ = self.names.remove(binding.name);
+                let _expired = self.names.remove(binding.name);
             }
         }
         if !self.active() {
@@ -223,6 +233,32 @@ impl<'u> Bindings<'u> {
     }
 }
 
+/// Recognize only bare `map_err` and the standard Result paths.
+pub(super) fn pipe_target(v: &View<'_, '_>, i: usize) -> Option<usize> {
+    if v.after_pipe(i) {
+        return Some(i);
+    }
+    let sep = i.checked_sub(2)?;
+    if !v.colons(sep) {
+        return None;
+    }
+    let result = super::discarded_error::segment_before(v, sep)?;
+    if !v.is_ident(result, "Result") {
+        return None;
+    }
+    if v.after_pipe(result) {
+        return Some(result);
+    }
+    let root = result.checked_sub(6)?;
+    if !matches!(v.ident(root), Some("core" | "std")) || !v.colons(root + 1)
+        || !v.is_ident(root + 3, "result") || !v.colons(root + 4)
+    {
+        return None;
+    }
+    let start = if root >= 2 && v.colons(root - 2) { root - 2 } else { root };
+    v.after_pipe(start).then_some(start)
+}
+
 /// A single binding, optionally typed. Jump over delimited type components
 /// (including const expressions) so each header token is examined at most once.
 fn body_start(v: &View<'_, '_>, mut at: usize, close: usize) -> Option<usize> {
@@ -273,12 +309,17 @@ mod tests {
         for src in [
             "fn f() { x.map_err::<E, _>(|_| E::Bad) }",
             "fn f() { x.map_err((move |_| E::Bad),) }",
+            "fn f() { x |> core::result::Result::map_err(_, |_| E::Bad) }",
+            "fn f() { x |> Result::<T, E>::map_err(|_| E::Bad) }",
+            "fn f() { x |> ::std::result::Result::map_err(|_| E::Bad) }",
             "fn f() { x.map_err::<E<A>, _>((|_| -> E<A> { E::Bad })) }",
         ] {
             assert_eq!(found(rule, src, FILE), [("map-err", "_")]);
         }
         none(rule, &[
             "fn f() { x.map_err::<E, _>(|_e| E::Io(_e)) }",
+            "fn f() { x |> other::Result::map_err(|_| E::Bad) }",
+            "fn f() { xs.binary_search(k) |> core::result::Result::map_err(|_| Missing) }",
             "fn f() { (xs.binary_search(k)).map_err(|_| E::Missing) }",
             "fn f() { x.map_err(|_| -> E { panic!() }) }",
             "fn f() { x.map_err((|_e| -> E { E::Io(_e) })) }",

@@ -1310,7 +1310,7 @@ mod tests {
                     && (at == 0
                         || view.item_kind
                             .get(at - 1)
-                            .is_some_and(|&kind| kind == ItemKind::Mod as u8))
+                            .is_some_and(|&kind| kind == ItemKind::Mod.byte()))
                 {
                     let extra = module_bindings_zir(view, at);
                     scope = scope.with_module_bindings(extra, at != 0);
@@ -1329,7 +1329,7 @@ mod tests {
                     for (&child, &given) in
                         units.children_of(at).iter().zip(walked.children.iter())
                     {
-                        scopes[child as usize] = given;
+                        scopes[crate::index(child)] = given;
                     }
                 }
                 out.clear();
@@ -1337,7 +1337,7 @@ mod tests {
                     .expect("item lint");
                 for finding in out.list.iter() {
                     let range = real_range(geom.holes, finding.range).expect("finding range in source");
-                    hits.push(range.of(&src[plan.base as usize..plan.end as usize]));
+                    hits.push(range.of(&src[crate::index(plan.base)..crate::index(plan.end)]));
                 }
             }
             with alloc = alloc { scopes.free() };

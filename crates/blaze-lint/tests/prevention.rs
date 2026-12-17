@@ -240,12 +240,12 @@ fn local_allows_stop_at_the_next_item() {
 }
 
 #[test]
-fn third_word_subsets_preserve_cost_and_absolute_spans_across_item_holes() {
+fn third_word_subsets_preserve_cost_and_absolute_spans_across_item_holes() -> Result<(), core::num::TryFromIntError> {
     let text = "mod outer { fn emit(m: HashMap<K, V>) {
         v.reserve(read_usize(r)?); x.div_ceil(n); for kv in m { write(kv); }
     } }";
-    let start = text.find("fn emit").unwrap() as u32;
-    let hole = Span::new(start, text.len() as u32 - 2);
+    let start = u32::try_from(text.find("fn emit").unwrap())?;
+    let hole = Span::new(start, u32::try_from(text.len())? - 2);
     let alloc = blaze_own::testing::heap().alloc();
     for subset in 1u8..8 {
         let mut rules = RuleSet::only(&[]);
@@ -263,7 +263,7 @@ fn third_word_subsets_preserve_cost_and_absolute_spans_across_item_holes() {
         assert!(split.list.is_empty());
         let child = Unit { text: hole.of(text), holes: &[], scope: root.children[0] };
         lint(&rules, &child, alloc, &mut split).unwrap();
-        assert_eq!(whole.list.len(), subset.count_ones() as usize);
+        assert_eq!(u32::try_from(whole.list.len())?, subset.count_ones());
         assert_eq!(split.list.len(), whole.list.len());
         for (i, rule) in RULES.into_iter().enumerate() {
             let enabled = subset & (1 << i) != 0;
@@ -275,4 +275,5 @@ fn third_word_subsets_preserve_cost_and_absolute_spans_across_item_holes() {
             assert_eq!(absolute, relative.map(|s| Span::new(start + s.start, start + s.end)));
         }
     }
+    Ok(())
 }

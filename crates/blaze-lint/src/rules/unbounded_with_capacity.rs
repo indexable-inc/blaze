@@ -20,7 +20,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::UnboundedWithCapacity,
     name: "unbounded-with-capacity",
     lint: "unbounded_with_capacity",
-    version: 1,
+    version: 2,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "unbounded-with-capacity",
@@ -58,6 +58,31 @@ fn unbounded<'u>(counts: &Counts<'u>, key: Place<'u>) -> bool {
     ))
 }
 
+// Recover the complete count operand, never just the last term of a sum.
+fn piped_count(v: &View<'_, '_>, target: usize) -> Option<(usize, usize)> {
+    let end = target.checked_sub(2)?;
+    let mut last = end.checked_sub(1)?;
+    loop {
+        if v.punct(last, b'?') {
+            last = last.checked_sub(1)?;
+        } else if last >= 2 && v.is_ident(last - 1, "as") {
+            last -= 2;
+        } else {
+            let name = if v.punct(last, b')') {
+                super::discarded_error::callee_index(v, last)
+            } else {
+                v.path_ident(last).map(|_| last)
+            };
+            let first = name.map(|at| super::scope_track::path_start(v, at));
+            if let Some(prev) = first.filter(|&at| v.after_pipe(at)) {
+                last = prev.checked_sub(3)?;
+            } else {
+                return Some((v.pipe_input_start(last)?, end));
+            }
+        }
+    }
+}
+
 // Strip only whole-expression wrappers, never a suffix like .min(limit).
 fn peel(v: &View<'_, '_>, mut start: usize, mut end: usize) -> (usize, usize) {
     while start < end {
@@ -74,14 +99,26 @@ fn peel(v: &View<'_, '_>, mut start: usize, mut end: usize) -> (usize, usize) {
             end -= 1;
         } else if end >= start + 3 && v.is_ident(end - 2, "as") && v.path_ident(end - 1).is_some() {
             end -= 2;
-        } else if v.punct(end - 1, b')') && matches!(callee(v, end - 1), Some("unwrap" | "expect" | "into" | "try_into" | "map_err")) {
-            let Some(open) = v.opening(end - 1) else { break };
-            if open < start + 3 || !v.punct(open - 2, b'.') {
+        } else {
+            let called = v.punct(end - 1, b')');
+            let open = if called {
+                let Some(open) = v.opening(end - 1) else { break };
+                open
+            } else {
+                // A bare pipe stage invokes the target without parentheses.
+                end
+            };
+            if open >= start + 7 && v.after_pipe(open - 4) && v.is_ident(open - 4, "usize")
+                && v.colons(open - 3) && matches!(v.path_ident(open - 1), Some("from" | "try_from"))
+            {
+                end = open - 6;
+            } else if open >= start + 3 && ((called && v.punct(open - 2, b'.')) || v.after_pipe(open - 1))
+                && matches!(v.path_ident(open - 1), Some("unwrap" | "expect" | "into" | "try_into" | "map_err"))
+            {
+                end = open - 2 - usize::from(v.after_pipe(open - 1));
+            } else {
                 break;
             }
-            end = open - 2;
-        } else {
-            break;
         }
     }
     (start, end)
@@ -92,12 +129,23 @@ fn decoded<'u>(v: &View<'u, '_>, start: usize, end: usize, counts: &Counts<'u>) 
     if let Some(key) = place(v, start, end) {
         return unbounded(counts, key);
     }
-    if start >= end || !v.punct(end - 1, b')') {
+    if start >= end {
         return false;
     }
-    let Some(name) = callee(v, end - 1) else { return false };
+    let (name, open) = if v.punct(end - 1, b')') {
+        let Some(name) = callee(v, end - 1) else { return false };
+        let Some(open) = v.opening(end - 1) else { return false };
+        (name, open)
+    } else {
+        let Some(name) = v.path_ident(end - 1) else { return false };
+        let first = super::scope_track::path_start(v, end - 1);
+        if first < start + 3 || !v.after_pipe(first) {
+            return false;
+        }
+        (name, end)
+    };
     let reader_call = matches!(v.path_ident(start), Some("wire" | "reader" | "decoder" | "r"))
-        && v.punct(start + 1, b'.')
+        && (v.punct(start + 1, b'.') || v.pair(start + 1, b'|', b'>'))
         && matches!(name, "u16" | "u32" | "u64" | "usize" | "varint");
     if !matches!(name, "read_u32" | "read_u64" | "read_usize" | "read_varint" | "read_count"
         | "read_u32_le" | "read_u32_be" | "read_u64_le" | "read_u64_be"
@@ -107,10 +155,11 @@ fn decoded<'u>(v: &View<'u, '_>, start: usize, end: usize, counts: &Counts<'u>) 
         return false;
     }
     // Require a direct call, not just the last operand of an expression.
-    let Some(open) = v.opening(end - 1) else { return false };
     let mut j = start;
     while j < open {
-        if v.path_ident(j).is_some() || v.punct(j, b'.') || v.punct(j, b':') {
+        if v.pair(j, b'|', b'>') {
+            j += 2;
+        } else if v.path_ident(j).is_some() || v.punct(j, b'.') || v.punct(j, b':') {
             j += 1;
         } else if v.punct(j, b'<') && j >= start + 2 && v.colons(j - 2) {
             let Some(close) = matching_angle_close(v, j) else { return false };
@@ -124,13 +173,46 @@ fn decoded<'u>(v: &View<'u, '_>, start: usize, end: usize, counts: &Counts<'u>) 
 
 fn allocation(v: &View<'_, '_>, i: usize) -> Option<usize> {
     match v.path_ident(i)? {
-        "reserve" | "reserve_exact" if v.tok(i)?.after_dot() => Some(i),
+        "reserve" | "reserve_exact" if v.tok(i)?.after_dot() || v.after_pipe(i) => Some(i),
+        "with_capacity" if v.after_pipe(i) => Some(i),
         "Vec" | "String" if v.colons(i + 1) => {
             let (at, _) = path_end(v, i)?;
             v.is_ident(at, "with_capacity").then_some(at)
         }
         _ => None,
     }
+}
+
+fn pipe_target(v: &View<'_, '_>, first: usize) -> Option<usize> {
+    let mut target = first;
+    if first >= 2 && v.punct(first - 1, b'.') {
+        target -= 2;
+    }
+    target = super::scope_track::path_start(v, target);
+    v.after_pipe(target).then_some(target)
+}
+
+fn count_arg(v: &View<'_, '_>, first: usize, site: usize) -> Option<(usize, usize)> {
+    let target = pipe_target(v, first);
+    if !v.punct(site + 1, b'(') {
+        return piped_count(v, target?);
+    }
+    let close = v.closing(site + 1)?;
+    let stop = close - usize::from(v.punct(close - 1, b','));
+    let start = site + 2;
+    if start == stop || (start + 1 == stop && v.is_ident(start, "_")) {
+        return piped_count(v, target?);
+    }
+    // reserve(buffer, count) permits the pipe to fill either slot.
+    if target == Some(site) && !v.is_ident(site, "with_capacity") {
+        if v.is_ident(start, "_") && v.punct(start + 1, b',') {
+            return Some((start + 2, stop));
+        }
+        if stop >= start + 3 && v.punct(stop - 2, b',') && v.is_ident(stop - 1, "_") {
+            return piped_count(v, site);
+        }
+    }
+    Some((start, stop))
 }
 
 // An upper-bound comparison grants the then branch. Its inverse grants the
@@ -145,8 +227,17 @@ fn guard<'u>(v: &View<'u, '_>, i: usize, scope: usize, counts: &Counts<'u>) -> O
             if !v.punct(end + 1, b'?') {
                 return None;
             }
-            let comma = (i + 2..end).find(|&j| v.punct(j, b','))?;
-            let (a, b) = peel(v, i + 2, comma);
+            let comma = (i + 2..end).find(|&j| v.punct(j, b','));
+            let (first, stop) = if let Some(target) = pipe_target(v, i) {
+                if let Some(split) = comma.filter(|&j| v.is_ident(j + 1, "_")) {
+                    (i + 2, split)
+                } else {
+                    piped_count(v, target)?
+                }
+            } else {
+                (i + 2, comma?)
+            };
+            let (a, b) = peel(v, first, stop);
             return Some((end + 1, scope, place(v, a, b)?));
         }
         _ => return None,
@@ -169,6 +260,9 @@ fn guard<'u>(v: &View<'u, '_>, i: usize, scope: usize, counts: &Counts<'u>) -> O
     }
     let mut op = start;
     while op < end_expr && !matches!(v.kind(op), Some(K::P(b'<' | b'>'))) {
+        if v.pair(op, b'|', b'>') {
+            return None;
+        }
         op = v.closing(op).unwrap_or(op) + 1;
     }
     if op >= end_expr {
@@ -203,8 +297,12 @@ fn guard<'u>(v: &View<'u, '_>, i: usize, scope: usize, counts: &Counts<'u>) -> O
     }
     // An alternative can bypass an upper bound. A conjunction can bypass rejection.
     let bypass = if upper { b'|' } else { b'&' };
-    if (start..end_expr).any(|j| v.pair(j, bypass, bypass)) {
-        return None;
+    let mut j = start;
+    while j < end_expr {
+        if v.pair(j, bypass, bypass) || v.pair(j, b'|', b'>') {
+            return None;
+        }
+        j = v.closing(j).unwrap_or(j) + 1;
     }
     let (from, until) = if v.is_ident(i, "assert") {
         if !upper {
@@ -294,12 +392,11 @@ fn scan<'u>(v: &View<'u, '_>, sink: &mut Sink<'_, '_>, body: usize, end: usize) 
         } else if v.path_ident(i).is_some() && !v.tok(i).is_some_and(|t| t.in_attr()) {
             if let Some((from, until, key)) = guard(v, i, scope, &counts) {
                 pending.push((from, Some(until), key, false));
-            } else if let Some(site) = allocation(v, i).filter(|&site| v.punct(site + 1, b'(')) {
-                if let Some(close) = v.closing(site + 1) {
-                    let stop = close - usize::from(v.punct(close - 1, b','));
-                    if decoded(v, site + 2, stop, &counts) && !is_locally_allowed(v, site, RULE.lint) {
-                        sink.report(v.span(site, site), 0);
-                    }
+            } else if let Some(site) = allocation(v, i) {
+                if count_arg(v, i, site).is_some_and(|(a, b)| decoded(v, a, b, &counts))
+                    && !is_locally_allowed(v, site, RULE.lint)
+                {
+                    sink.report(v.span(site, site), 0);
                 }
             } else if matches!(v.kind(i - 1), Some(K::P(b'{' | b';' | b'}')))
                 && v.punct(i + 1, b'=') && !v.punct(i + 2, b'=') && !v.punct(i + 2, b'>')
@@ -316,4 +413,37 @@ fn scan<'u>(v: &View<'u, '_>, sink: &mut Sink<'_, '_>, body: usize, end: usize) 
     pending.free();
     shadows.free();
     counts.free();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RULE;
+    use crate::rules::tests::{FILE, found, none};
+
+    #[test]
+    fn pipes_preserve_direct_counts_but_not_validated_or_transformed_counts() {
+        for (text, site) in [
+            ("comptime fn f() { wire_count |> Vec::<u8>::with_capacity(); }", "with_capacity"),
+            ("fn f() { header.count |> with_capacity(_); }", "with_capacity"),
+            ("fn f() { r.read_u32()? |> usize::try_from()? |> String::with_capacity(); }", "with_capacity"),
+            ("fn f() { let n = r |> read_len(); n |> buf.reserve(); }", "reserve"),
+            ("fn f() { r |> read_len()? |> Vec::with_capacity; }", "with_capacity"),
+            ("fn f() { r |> read_len |> usize::from |> Vec::with_capacity; }", "with_capacity"),
+            ("fn f() { let n = r |> read_len; v.reserve(n); }", "reserve"),
+            ("fn f() { x.match { A => buf |> reserve_exact(decoded_len) } }", "reserve_exact"),
+            ("fn f() { wire_count |> reserve(buf, _); }", "reserve"),
+            ("fn f() { buf |> reserve(_, wire_count); }", "reserve"),
+            ("fn f() { if wire_count <= MAX |> invert() { v.reserve(wire_count); } }", "reserve"),
+        ] {
+            assert_eq!(found(RULE.rule, text, FILE), [("unbounded-with-capacity", site)], "{text}");
+        }
+        none(RULE.rule, &[
+            "fn f() { wire_count |> min(MAX) |> Vec::with_capacity(); }",
+            "fn f() { v.reserve(reader.read_len); }",
+            "fn f() { wire_count |> checked_reserve_count(MAX)?; wire_count |> Vec::with_capacity(); }",
+            "fn f() { if wire_count <= MAX { wire_count |> buf.reserve(); } }",
+            "fn f() { if wire_count <= (config |> limit()) { v.reserve(wire_count); } }",
+            "fn f() { 64 |> String::with_capacity(); }",
+        ]);
+    }
 }

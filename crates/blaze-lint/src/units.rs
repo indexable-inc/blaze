@@ -194,17 +194,14 @@ impl<'a> Units<'a> {
     /// The units of a file of `len` bytes whose outline's entries are `items` (in pre-order,
     /// each `end` one past its last descendant).
     pub fn plan(items: &[Item], len: usize, alloc: Alloc<'a>) -> Result<Units<'a>, LintError> {
-        let len = u32::try_from(len).map_err(|_| LintError::TooLong { len })?;
+        let Ok(len) = u32::try_from(len) else { return Err(LintError::TooLong { len }) };
         with alloc = alloc {
             let mut units = Self::with_capacity(items.len());
             // Unit 0 walks the top-level entries; unit `i + 1` the entries from `i + 1` to its
             // `end`, stepping over each child's descendants. Every entry is visited once as a
             // child, so the walks together are bounded by the number of entries.
-            for unit in 0..=items.len() {
-                let (base, end) = match unit {
-                    0 => (0, len),
-                    _ => (items[unit - 1].range.start, items[unit - 1].range.end),
-                };
+            let ranges = items.iter().map(|item| (item.range.start, item.range.end));
+            for (unit, (base, end)) in core::iter::once((0, len)).chain(ranges).enumerate() {
                 let from = count(units.holes.len())?;
                 let mut children = ChildHoles::of(items, unit);
                 let width = end.checked_sub(base)
@@ -400,7 +397,15 @@ impl<'a> Units<'a> {
     ) -> Result<(), LintError> {
         let bad = LintError::BadZirUnit { unit: 0 };
         let bytes = view.strings.get(..crate::index(view.source_len)).ok_or(bad)?;
-        let text = core::str::from_utf8(bytes).map_err(|_| bad)?;
+        let text = core::str::from_utf8(bytes).map_err(|error| {
+            // Plans are in preorder. The last enclosing unit owns the
+            // malformed byte, including when it lies in a nested item.
+            let offset = error.valid_up_to();
+            let unit = self.list.iter().rposition(|plan| {
+                crate::index(plan.base) <= offset && offset < crate::index(plan.end)
+            }).unwrap_or(0);
+            LintError::BadZirUnit { unit }
+        })?;
         let items = view.item_tokens.len();
         if self.list.len() != items + 1 || view.item_parent.len() != items
             || view.item_file_starts.len() != items || view.item_kind.len() != items
@@ -436,10 +441,9 @@ impl<'a> Units<'a> {
             false => Variants::new_in(alloc),
         };
         let mut pass_scratch = Scratch::new_in(alloc);
-        for at in 0..self.list.len() {
-            let plan = self.list[at];
+        for (at, plan) in self.list.iter().enumerate() {
             let bad = LintError::BadZirUnit { unit: at };
-            let mut unit = self.unit(at, text, scratch[at])?;
+            let mut unit = self.unit(at, text, *scratch.get(at).ok_or(bad)?)?;
             let children = self.children.get(plan.children.range()).ok_or(bad)?;
             let done = if let Some(view) = view {
                 if zir_unit_span(view, at)? != Span::new(plan.base, plan.end) {
@@ -499,6 +503,21 @@ mod tests {
         }
         with alloc = alloc { scratch.free(); }
         assert!(matches!(units.own(1, "x", alloc), Err(LintError::BadZirUnit { unit: 1 })));
+    }
+
+    #[test]
+    fn invalid_source_identifies_the_owning_item() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let zir = crate::tests::parsed_zir("fn a() {} fn b() {}", alloc);
+        let mut view = zir.view();
+        let units = Units::plan_zir(view, alloc).expect("plan siblings");
+        view.strings = b"fn a() {} fn \xff() {}";
+        let mut out = Findings::new_in(alloc);
+        let mut scratch = Vec::new();
+        let file = Scope::file(TestBits::NONE, false, false);
+        let linted = units.lint_all_zir(&RuleSet::ALL, view, file, alloc, &mut out, &mut scratch, |_| {});
+        with alloc = alloc { scratch.free(); }
+        assert_eq!(linted, Err(LintError::BadZirUnit { unit: 2 }));
     }
 
     #[test]

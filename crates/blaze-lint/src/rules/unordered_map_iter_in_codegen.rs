@@ -19,7 +19,7 @@ pub(crate) const RULE: Module = Module {
     template: Template::UnorderedMapIterInCodegen,
     name: "unordered-map-iter-in-codegen",
     lint: "unordered_map_iter_in_codegen",
-    version: 1,
+    version: 2,
     exempt: TestBits::ANY,
     kinds: &[Kind {
         name: "unordered-map-iter-in-codegen",
@@ -44,6 +44,17 @@ fn typed(v: &View<'_, '_>, mut at: usize, end: usize) -> bool {
 /// Require the entire initializer to be a constructor, excluding conversions
 /// like `HashMap::from(xs).into_keys().collect()`.
 fn constructor(v: &View<'_, '_>, mut at: usize, semi: usize) -> bool {
+    // A final piped constructor determines the binding's outer type too.
+    let mut piped = false;
+    if let Some(name) = semi.checked_sub(1).and_then(|last| {
+        if v.path_ident(last).is_some() { Some(last) } else { super::discarded_error::callee_index(v, last) }
+    }) {
+        let first = super::scope_track::path_start(v, name);
+        if first >= at + 3 && v.after_pipe(first) && v.pipe_input_start(first - 3) == Some(at) {
+            at = first;
+            piped = true;
+        }
+    }
     if v.colons(at) {
         at += 2;
     }
@@ -63,7 +74,8 @@ fn constructor(v: &View<'_, '_>, mut at: usize, semi: usize) -> bool {
     }
     matches!(v.path_ident(at), Some("new" | "default" | "from" | "from_iter" | "with_capacity"
         | "with_hasher" | "with_capacity_and_hasher"))
-        && v.punct(at + 1, b'(') && v.closing(at + 1).is_some_and(|close| close + 1 == semi)
+        && ((piped && at + 1 == semi)
+            || (v.punct(at + 1, b'(') && v.closing(at + 1).is_some_and(|close| close + 1 == semi)))
 }
 
 /// Recognize direct traversal only. A chain that sorts or collects the entries
@@ -83,10 +95,12 @@ fn receiver(v: &View<'_, '_>, mut at: usize, mut body: usize) -> Option<usize> {
     v.path_ident(name)?;
     at += 1;
     while at < body {
-        if !v.punct(at, b'.') || !v.punct(at + 2, b'(') || !v.punct(at + 3, b')') {
+        let piped = v.pair(at, b'|', b'>');
+        let target = at + 1 + usize::from(piped);
+        if !(piped || v.punct(at, b'.')) {
             return None;
         }
-        let method = v.path_ident(at + 1)?;
+        let method = v.path_ident(target)?;
         if at == name + 1 {
             if !matches!(method, "iter" | "iter_mut" | "into_iter" | "keys" | "values" | "values_mut"
                 | "into_keys" | "into_values" | "drain")
@@ -96,7 +110,21 @@ fn receiver(v: &View<'_, '_>, mut at: usize, mut body: usize) -> Option<usize> {
         } else if !matches!(method, "copied" | "cloned" | "enumerate" | "fuse") {
             return None;
         }
-        at += 4;
+        if piped && !v.punct(target + 1, b'(') {
+            at = target + 1;
+            continue;
+        }
+        if !v.punct(target + 1, b'(') {
+            return None;
+        }
+        at = target + 2;
+        if piped && v.is_ident(at, "_") {
+            at += 1 + usize::from(v.punct(at + 1, b','));
+        }
+        if !v.punct(at, b')') {
+            return None;
+        }
+        at += 1;
     }
     (at == body).then_some(name)
 }
@@ -218,4 +246,31 @@ fn scan<'u>(
     }
     pending.free();
     undo.free();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RULE;
+    use crate::rules::tests::{FILE, found, none};
+
+    #[test]
+    fn piped_traversal_keeps_the_source_and_emission_context() {
+        for text in [
+            "comptime fn emit(m: HashMap<K,V>) { for (k,v) in m {} }",
+            "fn emit(m: HashMap<K,V>) { for (k,v) in m |> iter() {} }",
+            "fn emit(m: HashMap<K,V>) { for (k,v) in m |> iter {} }",
+            "fn emit() { let m = pairs |> HashMap::from(); for (k,v) in m |> iter() {} }",
+            "fn emit() { let m = pairs |> HashMap::from; for (k,v) in m |> iter {} }",
+            "fn codegen(m: HashMap<K,V>) { x.match { A => { for k in m |> keys(_) |> copied() {} } } }",
+        ] {
+            assert_eq!(found(RULE.rule, text, FILE), [("unordered-map-iter-in-codegen", "m")], "{text}");
+        }
+        none(RULE.rule, &[
+            "fn emit(m: HashMap<K,V>) { for k in m |> keys() |> sorted() {} }",
+            "fn emit(m: OrderMap<K,V>) { for k in m |> keys() {} }",
+            "fn inspect(m: HashMap<K,V>) { for k in m |> keys() {} }",
+            "fn emit() { let m = pairs |> HashMap::from() |> sorted(); for k in m {} }",
+            "fn emit() { let m = HashMap::from; for k in m {} }",
+        ]);
+    }
 }

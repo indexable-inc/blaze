@@ -1,6 +1,7 @@
 {
   "crate": "blaze-lint",
-  "status": "clean",
+  "status": "dirty",
+  "edition_2026_11_ready": false,
   "wave": 2,
   "last_pr": 4110,
   "fixed": [
@@ -233,13 +234,83 @@
         "crates/blaze-lint/src/wave2_rustc.rs",
         "crates/blaze-lint/tests/prevention.rs"
       ]
+    },
+    {
+      "lane": "H450",
+      "severity": "P1",
+      "summary": "Audit Rules 127–138 for pipes, postfix matches, comptime and attribute scope. Remove production stream expect and test-only alloc dependencies.",
+      "mechanism": "RuleSet cache v13. Rules 127–134 and 136–138 are v2, LossyMapErr and SwallowedErrorCause v4, DiscardedError v5. Shared scans distinguish |> from closure bars and generic closers. Recognize qualified and generic pipe calls, bare count conversions and map constructors. Preserve grouped bounds and keep expectations scoped across postfix matches. Check sort receiver placeholders and composite inputs. Distinguish macro invocations from Stage-0 and extraction calls. Follow nested import prefixes for legacy vectors. Added fixtures for indexing, unsafe qualifiers, macro declarations, error conversions and discarded final pipe stages. Resolve streaming slots at compile time and use fixed buckets. Identify the ZIR unit containing invalid UTF-8. Remove non-PHF numeric casts and test-only alloc containers. Static review only, no Rust builds or tests.",
+      "files": [
+        "crates/blaze-lint/src/autofix.rs",
+        "crates/blaze-lint/src/complexity_lint.rs",
+        "crates/blaze-lint/src/engine.rs",
+        "crates/blaze-lint/src/large_result.rs",
+        "crates/blaze-lint/src/lib.rs",
+        "crates/blaze-lint/src/linear_in_loop.rs",
+        "crates/blaze-lint/src/pgo.rs",
+        "crates/blaze-lint/src/redundant_auto_derive.rs",
+        "crates/blaze-lint/src/rules.rs",
+        "crates/blaze-lint/src/rules/blaze_edition_proc_macro.rs",
+        "crates/blaze-lint/src/rules/bool_state_across_try.rs",
+        "crates/blaze-lint/src/rules/discarded_error.rs",
+        "crates/blaze-lint/src/rules/fail_open_budget_break.rs",
+        "crates/blaze-lint/src/rules/forbid_unsafe_by_default.rs",
+        "crates/blaze-lint/src/rules/func_scan.rs",
+        "crates/blaze-lint/src/rules/ignored_fallible_result.rs",
+        "crates/blaze-lint/src/rules/legacy_vec_in_blaze_edition.rs",
+        "crates/blaze-lint/src/rules/lossy_map_err.rs",
+        "crates/blaze-lint/src/rules/nested_linear_scan.rs",
+        "crates/blaze-lint/src/rules/prefer_bstd_battery.rs",
+        "crates/blaze-lint/src/rules/scope_track.rs",
+        "crates/blaze-lint/src/rules/silent_store_error_drop.rs",
+        "crates/blaze-lint/src/rules/stage0_unsupported_std.rs",
+        "crates/blaze-lint/src/rules/swallowed_error_cause.rs",
+        "crates/blaze-lint/src/rules/unbounded_with_capacity.rs",
+        "crates/blaze-lint/src/rules/unchecked_index_in_prod.rs",
+        "crates/blaze-lint/src/rules/unchecked_nan_partial_cmp_sort.rs",
+        "crates/blaze-lint/src/rules/unordered_map_iter_in_codegen.rs",
+        "crates/blaze-lint/src/rules/unused_non_unit_return.rs",
+        "crates/blaze-lint/src/rules/unwrap_expect_in_prod.rs",
+        "crates/blaze-lint/src/tests.rs",
+        "crates/blaze-lint/src/units.rs",
+        "crates/blaze-lint/src/wave1.rs",
+        "crates/blaze-lint/src/wave1_tests.rs",
+        "crates/blaze-lint/src/wave2_correctness.rs",
+        "crates/blaze-lint/tests/prevention.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "lane": "H450",
+      "severity": "P2",
+      "summary": "The workspace manifest selects Rust 2024. Stage-0 syntax_checks! emits enum variants, IDs and masks for five registries. Four cases! generators keep individual test identities. Replacing them requires typed generation or duplicate tables. Frozen sequence PHF helpers retain four const numeric casts. Token, range and table indexing still relies on internal bounds. Compiler built-ins and test assertions are distinct from user macro definitions.",
+      "files": [
+        "crates/blaze-lint/src/lib.rs",
+        "crates/blaze-lint/src/sequences.rs",
+        "crates/blaze-lint/src/engine.rs",
+        "crates/blaze-lint/src/rules.rs",
+        "crates/blaze-lint/src/wave1_tests.rs",
+        "crates/blaze-lint/src/wave2_attr_tests.rs",
+        "crates/blaze-lint/src/wave2_expr_tests.rs",
+        "crates/blaze-lint/src/wave2_rustc_tests.rs"
+      ]
+    },
+    {
+      "lane": "H450",
+      "severity": "P2",
+      "summary": "Token rules cannot resolve arbitrary user return types, aliases, or macro expansion. Rules 136–137 classify known final calls. Rule 138 leaves ambiguous bare Vec untouched and limits backward grouped-import lookup to 128 tokens. Full coverage needs resolved names and signatures without reading sibling bodies.",
+      "files": [
+        "crates/blaze-lint/src/rules/ignored_fallible_result.rs",
+        "crates/blaze-lint/src/rules/unused_non_unit_return.rs",
+        "crates/blaze-lint/src/rules/legacy_vec_in_blaze_edition.rs"
+      ]
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "H421 keeps syntax handling in the token scans and leaves wildcard diagnostics in the existing typed enum pass. Public APIs are unchanged. RuleSet cache v12 invalidates partial rule sets affected by shared qualifier and suppression handling. Rust verification was static only."
+    "notes": "H450 retains item-local syntax scans and typed wildcard diagnostics. RuleSet cache v13 invalidates partial rule sets affected by shared pipe and suppression handling. Public APIs, LINT_COUNT and PHF tables are unchanged."
   },
   "conclusions": [
     "Wave-2 H22 audit cleared all P0/P1 panic guards, anti-bypass mark verification, rule soundness, finite-enum wildcards, and Theta(N^2) complexity cliffs (#3885).",

@@ -782,12 +782,12 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::forbid_unsafe_by_default", Deny, "denies unsafe code without an explicit opt-in in Blaze editions")
         .externally_loaded(),
-    l("blaze::no_macros_in_blaze_edition", Deny, "denies `macro_rules!` and procedural macro definitions in Blaze editions")
+    l("blaze::no_macros_in_blaze_edition", Deny, "denies `macro_rules!`, `macro` and procedural macro definitions in Blaze editions")
         .externally_loaded(),
     l("blaze::ignored_fallible_result", Deny, "detects production `let _ =` statements that discard a fallible call's result")
         .externally_loaded(),
-    l("blaze::unused_non_unit_return", Deny, "detects discarded non-unit return values in Blaze production code")
+    l("blaze::unused_non_unit_return", Deny, "detects discarded non-unit values, including known calls at the end of a production pipeline")
         .externally_loaded(),
-    l("blaze::legacy_vec_in_blaze_edition", Deny, "denies legacy container names outside `blaze-own` in Blaze editions")
+    l("blaze::legacy_vec_in_blaze_edition", Deny, "denies legacy container names and explicit `blaze_own::Vec`, `alloc::vec::Vec` and `std::vec::Vec` paths outside `blaze-own` in Blaze editions")
         .externally_loaded(),
 ];

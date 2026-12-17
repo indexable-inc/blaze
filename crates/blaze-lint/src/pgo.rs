@@ -850,12 +850,12 @@ mod tests {
     }
 
     #[test]
-    fn call_ranges_start_at_identifier_across_utf8_trivia() {
+    fn call_ranges_start_at_identifier_across_utf8_trivia() -> Result<(), crate::LintError> {
         let src = "fn f() { xs.binary_search/*é1234567890*/(k); Vec::r#new (); }";
+        let spans = [FnSpan::for_symbol(Span::new(0, crate::count(src.len())?), "f")];
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
             let hints = PgoHints::from_sites(&[HotSite::for_symbol("f", 1, 100_000)]);
-            let spans = [FnSpan::for_symbol(Span::new(0, src.len() as u32), "f")];
             let advice = suggest_from_pgo(src, &spans, &hints, Heat::Hot);
             assert_eq!(advice.len(), 2);
             assert_eq!(advice[0].range.of(src), "binary_search/*é1234567890*/(");
@@ -863,5 +863,6 @@ mod tests {
             advice.free();
             hints.free();
         }
+        Ok(())
     }
 }

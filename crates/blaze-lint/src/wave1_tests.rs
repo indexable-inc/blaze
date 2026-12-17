@@ -136,33 +136,40 @@ cases! {
             "if x {} if x {} if x {} if x {} if x {} if x {} if x {} if x {} }"),
         ["fn f() { if x {} }", "m!(if x {});"];
     excessive_precision: "clippy::excessive_precision", "const X: f32 = 1.234567890123f32;",
-        ["const X: f32 = 1.234f32;", "const X: f64 = 1.234567890123f64;"];
+        ["const X: f32 = 1.234f32;", "const X: f64 = 1.234567890123f64;",
+         "const X: f32 = 3.4028235678e38f32;"];
     use_self: "clippy::use_self", "impl Widget { fn new() -> Widget { Self {} } }",
         ["impl Widget { fn new() -> Self { Self {} } }", "impl Widget { fn new() -> Other { Other {} } }"];
 }
 
 #[test]
-fn all_lints_share_the_walk() {
+fn precision_includes_values_that_round_down_to_f32_max() {
+    check("clippy::excessive_precision", "const X: f32 = 3.4028235677e38f32;", &[]);
+}
+
+#[test]
+fn all_lints_share_the_walk() -> Result<(), crate::LintError> {
     let alloc = blaze_own::testing::heap().alloc();
     let mut scratch = Scratch::new_in(alloc);
     let mut findings = Findings::new_in(alloc);
     let mut syntax = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
     let text = "fn Child() {} fn demo() { while true { todo!(); } println!(\"{}\", x.to_string()); }";
-    let holes = [Span::new(0, "fn Child() {}".len() as u32)];
+    let holes = [Span::new(0, crate::count("fn Child() {}".len())?)];
     let unit = Unit { text, holes: &holes, scope: FILE };
     let variants = Variants::new_in(alloc);
     let mut stream = Stream::new(ActiveLintMask::ALL, true, &mut syntax, alloc);
     let done = crate::lint_in_scratch_with_wave1(
         &RuleSet::ALL, &unit, &variants, 0, &mut scratch, &mut findings, &mut stream,
-    ).unwrap();
+    )?;
     assert!(done.tokens > 0);
-    assert_eq!(done.walk_visits, done.tokens as usize + holes.len());
+    assert_eq!(done.walk_visits, crate::index(done.tokens) + holes.len());
     assert!(stream.handlers > 0);
     drop(stream);
     assert_eq!(syntax.len(), 2);
     assert_eq!(syntax[0].lint, LintId::named("while_true"));
     assert_eq!(syntax[1].lint, LintId::named("clippy::to_string_in_format_args"));
     assert!(findings.list.iter().any(|f| f.template.rule() == Rule::LeftUndone));
+    Ok(())
 }
 
 #[test]
@@ -177,7 +184,7 @@ fn empty_mask_runs_no_handlers() {
     let done = crate::lint_in_scratch_with_wave1(
         &RuleSet::ALL, &unit, &variants, 0, &mut scratch, &mut findings, &mut stream,
     ).unwrap();
-    assert_eq!(done.walk_visits, done.tokens as usize);
+    assert_eq!(done.walk_visits, crate::index(done.tokens));
     assert!(done.tokens > 0);
     assert_eq!(stream.handlers, 0);
     drop(stream);

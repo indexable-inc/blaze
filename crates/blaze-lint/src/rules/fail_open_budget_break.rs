@@ -133,7 +133,7 @@ pub(crate) fn check_fn(v: &View<'_, '_>, sink: &mut Sink<'_, '_>, at: usize) {
                     if let Some(target) = previous {
                         labels.insert(label, target);
                     } else {
-                        let _ = labels.remove(label);
+                        let _removed = labels.remove(label);
                     }
                 }
                 if closed.validated {

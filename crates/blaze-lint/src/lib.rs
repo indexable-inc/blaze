@@ -49,10 +49,6 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-// The tests' own collections and `format!` are Rust's `alloc`.
-#[cfg(test)]
-extern crate alloc;
-
 mod allowed;
 mod autofix;
 pub mod complexity_lint;
@@ -2308,7 +2304,7 @@ impl RuleSet {
     /// the wrong width (rule 21).
     pub fn id(&self) -> [u8; 32] {
         // Shared token and suppression semantics affect partial rule sets too.
-        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 12");
+        let mut hasher = blaze_blake3::Hasher::new_derive_key("blaze-lint rule set 13");
         hasher.update(&low_u32(Rule::COUNT).to_le_bytes());
         for rule in Rule::ALL {
             if self.runs(rule) {
@@ -2689,7 +2685,7 @@ pub enum LintError {
     /// A hole is out of order, overlaps the one before, ends past the text, or splits a
     /// character.
     BadHole { index: usize, hole: Span },
-    /// A ZIR item's range is absent or escapes its source, or a plan has no matching ZIR unit.
+    /// A ZIR unit has invalid source bytes or ranges, or a plan has no matching ZIR unit.
     BadZirUnit { unit: usize },
     /// A column would hold more entries than a `u32` counts.
     TooMany,
@@ -2702,7 +2698,10 @@ pub enum LintError {
 
 #[inline]
 fn count(n: usize) -> Result<u32, LintError> {
-    u32::try_from(n).map_err(|_| LintError::TooMany)
+    if n > index(u32::MAX) {
+        return Err(LintError::TooMany);
+    }
+    Ok(low_u32(n))
 }
 
 /// Lints one item that is its whole file (a test's text, a one-item file): [`lint_in`] with the
