@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 #
 # Multi-stage Docker build for a Rust service built with Blaze.
 #
@@ -16,7 +16,7 @@
 # reuses cached records on the next build. The runtime stage copies ONLY the
 # standalone executable (`/out/app`) with no Blaze binary or toolchain.
 
-FROM debian:bookworm-slim AS install
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS install
 
 ARG BLAZE_VERSION=0.2
 ARG TARGETARCH
@@ -32,7 +32,7 @@ RUN apt-get update \
 
 ENV BLAZE_HOME=/opt/blaze
 ENV PATH="/opt/blaze/bin:${PATH}"
-RUN curl --proto '=https' --proto-redir '=https' -fsSL https://ix.dev/blaze -o /tmp/install.sh \
+RUN curl -q --tlsv1.2 --proto '=https' --proto-redir '=https' -fsSL https://ix.dev/blaze -o /tmp/install.sh \
  && sh /tmp/install.sh --version "${BLAZE_VERSION}" --no-completions --no-man \
  && mkdir -p /opt/blaze/store \
  && rm /tmp/install.sh
@@ -59,7 +59,7 @@ RUN --mount=type=cache,id=blaze-store-${TARGETARCH}-${BLAZE_VERSION},from=instal
       -o /out/app
 
 # Minimal runtime stage: glibc + libgcc_s only, no shell, no Blaze, no toolchain.
-FROM gcr.io/distroless/cc-debian12:nonroot AS runtime
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS runtime
 
 COPY --from=build /out/app /usr/local/bin/app
 

@@ -411,7 +411,13 @@ fi
 # ---------------------------------------------------------------------------------------------
 # Installing
 
-blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
+if [ -n "${BLAZE_HOME:-}" ]; then
+    blaze_home="$BLAZE_HOME"
+elif [ -n "${HOME:-}" ]; then
+    blaze_home="$HOME/.blaze"
+else
+    fail "could not determine installation directory: BLAZE_HOME and HOME are both unset."
+fi
 case "$blaze_home" in /*) ;; *) blaze_home="$PWD/$blaze_home" ;; esac
 bin="$blaze_home/bin"
 mkdir -p "$bin" 2>"$tmp/error" || fail "blaze's folder could not be made." "$(cat "$tmp/error")"
@@ -472,7 +478,13 @@ if [ "$promoted" -eq 0 ]; then
     done
 fi
 if [ "$install_mode" = archive ]; then
-    for program in "$staged"/*; do
+    # Expand once in byte order, then restore the caller's locale before installing.
+    locale_set=${LC_ALL+x}
+    saved_locale=${LC_ALL-}
+    LC_ALL=C
+    set -- "$staged"/*
+    if [ "$locale_set" = x ]; then LC_ALL=$saved_locale; else unset LC_ALL; fi
+    for program do
         base=$(basename "$program")
         case "$base" in
             blaze | blaze-[0-9]* | blaze-launcher | blaze-fact-shim) continue ;;
@@ -576,7 +588,7 @@ fi
 
 if [ -z "$NO_MAN" ]; then
     if "$bin/blaze" man --install >/dev/null 2>&1; then
-        step "installed man pages in ${XDG_DATA_HOME:-$HOME/.local/share}/man/man1"
+        step "installed man pages in ${XDG_DATA_HOME:-${HOME:-}/.local/share}/man/man1"
     fi
 fi
 if [ -z "$NO_COMPLETIONS" ]; then
@@ -603,33 +615,47 @@ fi
 # What to do next
 
 run="blaze run"
-case ":${PATH}:" in
-    *":$bin:"*) path_note="" ;;
+# Only print commands when the path is literal in all three shell dialects.
+case "$bin" in
+    *:*) path_note="A colon separates PATH entries. Choose a BLAZE_HOME without a colon to use blaze on PATH." ;;
     *)
-        # Under $HOME show $HOME/... for POSIX/fish and `$env.HOME | path join` for nushell.
-        case "$bin" in
-            "$HOME"/*)
-                rel_bin="${bin#"$HOME"/}"
-                shown_bin="\$HOME/$rel_bin"
-                fish_bin="\$HOME/$rel_bin"
-                nu_bin="(\$env.HOME | path join '$rel_bin')"
-                ;;
+        case ":${PATH:-}:" in
+            *":$bin:"*) path_note="" ;;
             *)
-                shown_bin="$bin"
-                fish_bin="$bin"
-                nu_bin="'$bin'"
-                ;;
-        esac
-        path_note="Your shell finds blaze once your PATH has $shown_bin, which it does not yet. Add it to your shell:
+                case "$bin" in
+                    *[[:cntrl:]]*) path_note="Choose a BLAZE_HOME without control characters for shell setup." ;;
+                    *[!a-zA-Z0-9_./+@' '-]*)
+                        path_note="Add the following directory to PATH using your shell's path settings:
+
+    $bin"
+                        ;;
+                    *)
+                        # Under $HOME show $HOME/... for POSIX/fish and `$env.HOME | path join` for nushell.
+                        case "${HOME:+x}:$bin" in
+                            x:"${HOME:-}"/*)
+                                rel_bin="${bin#"$HOME"/}"
+                                shown_bin="\$HOME/$rel_bin"
+                                nu_bin="(\$env.HOME | path join '$rel_bin')"
+                                ;;
+                            *)
+                                shown_bin="$bin"
+                                nu_bin="'$bin'"
+                                ;;
+                        esac
+                        path_note="Your shell finds blaze once your PATH has $shown_bin, which it does not yet. Add it to your shell:
 
     zsh / bash (~/.zshrc, ~/.bashrc):
         export PATH=\"$shown_bin:\$PATH\"
 
     fish (~/.config/fish/config.fish):
-        fish_add_path $fish_bin
+        fish_add_path \"$shown_bin\"
 
     nushell (~/.config/nushell/env.nu):
         \$env.PATH = (\$env.PATH | prepend $nu_bin)"
+                        ;;
+                esac
+                ;;
+        esac
         ;;
 esac
 
