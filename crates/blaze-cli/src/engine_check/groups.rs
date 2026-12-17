@@ -46,9 +46,10 @@ pub(super) fn publish(
         parts.extend(group.iter().filter_map(|entry| entry.2));
         let listed = Listed { parts: &parts, paths: &[], findings: &[] };
         let name = Name::new(Kind::Signature, shard.0);
-        let record = write_listed(name, shard.0, shard.0, &[], &listed, trailer, alloc);
-        let key = record_key(&record);
-        store.put(cx, key, &record)?;
+        let encoded = write_listed(name, shard.0, shard.0, &[], &listed, trailer, alloc);
+        let record = encoded.try_as_slice().map_err(CliError::RecordEncode)?;
+        let key = record_key(record);
+        store.put(cx, key, record)?;
         count = count.saturating_add(1);
         for &(_, member, _) in group {
             filed(member, key);

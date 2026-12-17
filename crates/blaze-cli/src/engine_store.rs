@@ -220,7 +220,7 @@ pub(crate) fn put_all(cx: &Cx, store: &mut CommandStore<'_, '_, impl blaze_core:
             PutHead::Prepared(bytes) => bytes,
             PutHead::Build(None) => {
                 built = blaze_drive::record::write_plain_head(put.name, put.source, put.out, put.reads, put.payload.len(), alloc);
-                &built
+                built.try_as_slice().map_err(CliError::RecordEncode)?
             }
             PutHead::Build(Some(listing)) => {
                 let mut paths = std::vec::Vec::with_capacity_in(listing.paths.len(), alloc);
@@ -237,7 +237,7 @@ pub(crate) fn put_all(cx: &Cx, store: &mut CommandStore<'_, '_, impl blaze_core:
                 }
                 let listed = blaze_drive::record::Listed { parts: listing.parts, paths: &paths, findings: &findings };
                 built = blaze_drive::record::write_listed_head(put.name, put.source, put.out, put.reads, &listed, put.payload.len(), alloc);
-                &built
+                built.try_as_slice().map_err(CliError::RecordEncode)?
             }
         };
         let parts = [head, put.payload];

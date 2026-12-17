@@ -594,7 +594,8 @@ fn scope_record(krate: Name, expansions: &[Key], alloc: blaze_own::Alloc<'_>) ->
     let payload = crate::names::sections::write(0, [empty, empty, empty, empty, empty, directory.as_slice(), empty, empty]);
     let head = blaze_drive::record::write_plain_head(krate, krate.subject, ContentId::default(), &[], payload.len(), alloc);
     let mut record: List<u8> = List::new();
-    record.extend_from_slice(&head);
+    let Ok(head) = head.try_as_slice() else { panic!("encode crate scope header") };
+    record.extend_from_slice(head);
     record.extend_from_slice(&payload);
     record
 }

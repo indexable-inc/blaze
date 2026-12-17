@@ -158,6 +158,8 @@ fn usage_message<T>(result: Result<T, CliError>) -> &'static str {
         | CliError::RemoteCheckout(_)
         | CliError::Remote(_)
         | CliError::Store(_)
+        | CliError::RecordEncode(_)
+        | CliError::NotRun(_)
         | CliError::BuildId(_)
         | CliError::Pool(_)
         | CliError::EngineCheck(_)

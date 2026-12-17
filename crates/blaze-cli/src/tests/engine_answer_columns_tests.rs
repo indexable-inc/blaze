@@ -649,7 +649,10 @@ fn twin(io: &Io, worlds: &[World], how: Handed, print: bool, plant: blaze_engine
             for &(name, key) in effects.row_records() {
                 let payload = if name.kind == Kind::Signature { &facts[..] } else { &facts[..len] };
                 let bytes = blaze_drive::record::write_plain(name, name.subject, key.0, &[], payload, alloc);
-                crate::store::Store::put(store, cx, key, &bytes).expect("put row payload");
+                let Ok(bytes) = bytes.try_as_slice() else { panic!("encode row payload for {name}") };
+                if let Err(error) = crate::store::Store::put(store, cx, key, bytes) {
+                    panic!("put row payload: {error}");
+                }
             }
             write_effects(&mut StoreSink { cx, store: &mut *store, lent, toolchain: opts.toolchain }, &names, &effects, alloc).expect("the store takes the writes");
             let entered = with alloc = alloc {

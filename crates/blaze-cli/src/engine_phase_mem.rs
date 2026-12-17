@@ -282,7 +282,7 @@ impl Drop for PhaseMem<'_> {
 }
 
 #[test]
-fn drive_record_buffers_return_to_the_query_root_before_phase_end() -> Result<(), PhaseMemError> {
+fn drive_record_buffers_return_to_the_query_root_before_phase_end() -> Result<(), crate::CliError> {
     use blaze_drive::{Locate, Name, Part, record};
     use blaze_ids::ContentId;
 
@@ -298,15 +298,17 @@ fn drive_record_buffers_return_to_the_query_root_before_phase_end() -> Result<()
     let reads = [(member, source)];
     // Both a single listed member (130 + 70) and a single read (130 + 65)
     // round up to the reported 208 bytes. Each temporary ends at its call.
-    let check = |bytes: &[u8]| {
+    let check = |encoded: record::Encoded<'_>| -> Result<(), crate::CliError> {
+        let bytes = encoded.try_as_slice().map_err(crate::CliError::RecordEncode)?;
         assert_eq!(bytes.len(), 208);
         let used = phase.root().used();
         assert_eq!((used.live_blocks, used.live_bytes), (1, 208));
+        Ok(())
     };
-    check(&record::write_listed_head(name, source, out, &[], &listed, 0, alloc));
-    check(&record::write_plain_head(name, source, out, &reads, 0, alloc));
-    check(&record::write_listed(name, source, out, &[], &listed, &[], alloc));
-    check(&record::write_plain(name, source, out, &reads, &[], alloc));
+    check(record::write_listed_head(name, source, out, &[], &listed, 0, alloc))?;
+    check(record::write_plain_head(name, source, out, &reads, 0, alloc))?;
+    check(record::write_listed(name, source, out, &[], &listed, &[], alloc))?;
+    check(record::write_plain(name, source, out, &reads, &[], alloc))?;
     let used = phase.root().used();
     assert_eq!((used.live_blocks, used.live_bytes), (0, 0));
     assert_eq!(phase.end().live_at_end, 0);

@@ -1595,7 +1595,8 @@ fn image_in_with_payload<'s, 'w>(
         .map_err(|why| NativeError::Link { what: "compressing the program's native image", words: held(blaze_own::text::format(scratch, core::format_args!("{why}")).as_str(), ask) })?;
     let stored_payload = encoded.as_slice();
     let head = blaze_drive::record::write_plain_head(record_name, key.0, out, &reads, stored_payload.len(), alloc);
-    store.put_parts(&cx, key, &[head.as_slice(), stored_payload]).map_err(NativeError::Store)?;
+    let head = head.try_as_slice().map_err(|error| NativeError::Store(CliError::RecordEncode(error)))?;
+    store.put_parts(&cx, key, &[head, stored_payload]).map_err(NativeError::Store)?;
     let payload: Option<&'s [u8]> = need_payload.then(|| &*scratch.alloc_slice_copy(image.as_slice()));
     Ok((Image { key, made: true, bytes: image.len() }, payload))
 }

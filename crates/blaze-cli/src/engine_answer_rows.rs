@@ -1704,7 +1704,7 @@ mod d189_sidecar_reach_tests {
         d189: Option<(Key, Key, Key)>,
         semantic_deps: Key,
         alloc: Alloc<'a>,
-    ) -> Vec<u8, Alloc<'a>> {
+    ) -> Result<Vec<u8, Alloc<'a>>, blaze_drive::record::EncodeError> {
         let count = u32::try_from(expansions.len()).expect("u32 expansion count");
         let mut directory = Vec::new_in(alloc);
         directory.extend_from_slice(&count.to_le_bytes());
@@ -1737,11 +1737,12 @@ mod d189_sidecar_reach_tests {
             parts.push(Part { name: crate::engine_names::effect_items_part_name(krate), locate: Locate::Source(fx.0), place: 0 });
         }
         let listed = blaze_drive::record::Listed { parts: parts.as_slice(), paths: &[], findings: &[] };
-        let head = blaze_drive::record::write_listed_head(krate, krate.subject, ContentId::default(), &[], &listed, payload.len(), alloc);
+        let encoded = blaze_drive::record::write_listed_head(krate, krate.subject, ContentId::default(), &[], &listed, payload.len(), alloc);
+        let head = encoded.try_as_slice()?;
         let mut record = Vec::with_capacity_in(head.len() + payload.len(), alloc);
-        record.extend_from_slice(&head);
+        record.extend_from_slice(head);
         record.extend_from_slice(&payload);
-        record
+        Ok(record)
     }
 
     fn beside_of<'a, D: Driver>(
@@ -1768,7 +1769,7 @@ mod d189_sidecar_reach_tests {
     /// `names_record` (expansions + 3 D189 sidecars, excluding `Name::links_of`), both when
     /// macro expansions are present and when there are zero macro expansions.
     #[test]
-    fn scope_index_rows_includes_d189_sidecars_matching_put_all_without_two_values() {
+    fn scope_index_rows_includes_d189_sidecars_matching_put_all_without_two_values() -> Result<(), blaze_drive::record::EncodeError> {
         let io = Io::simulated(SimWorld::new(91, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
         let fs = io.need_fs().expect("fs");
@@ -1796,7 +1797,7 @@ mod d189_sidecar_reach_tests {
         let fx_a = test_key(7);
         let deps = crate::unused_deps::encode_semantic_deps(&[], alloc);
         let deps_key = crate::unused_deps::semantic_deps_key(&deps);
-        let bytes_a = listed_scope_record(krate_a, &[exp_1, exp_2], Some((hb_a, tree_a, fx_a)), deps_key, alloc);
+        let bytes_a = listed_scope_record(krate_a, &[exp_1, exp_2], Some((hb_a, tree_a, fx_a)), deps_key, alloc)?;
         let mut partial = bytes_a.clone();
         let tree_name = crate::engine_names::tree_record_part_name(krate_a);
         let at = partial.windows(32).position(|bytes| bytes == tree_name.subject.0).expect("tree part");
@@ -1829,7 +1830,7 @@ mod d189_sidecar_reach_tests {
         let hb_b = test_key(15);
         let tree_b = test_key(16);
         let fx_b = test_key(17);
-        let bytes_b = listed_scope_record(krate_b, &[], Some((hb_b, tree_b, fx_b)), deps_key, alloc);
+        let bytes_b = listed_scope_record(krate_b, &[], Some((hb_b, tree_b, fx_b)), deps_key, alloc)?;
         for (k, b) in [
             (page_b, b"page_b".as_slice()),
             (scope_b, bytes_b.as_slice()),
@@ -1868,5 +1869,6 @@ mod d189_sidecar_reach_tests {
         expected_page_b.sort_unstable();
         assert_eq!(beside_of(&lent, scope_b, alloc), expected_scope_b);
         assert_eq!(beside_of(&lent, page_b, alloc), expected_page_b);
+        Ok(())
     }
 }

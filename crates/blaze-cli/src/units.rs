@@ -354,7 +354,7 @@ impl<'a> WorkspaceUnits<'a> {
             }
             let listed = blaze_drive::record::Listed { parts: &made.parts, paths: &[], findings: &findings };
             let record = blaze_drive::record::write_listed(*name, source, made.out, &made.reads, &listed, made.payload_bytes()?, alloc);
-            bytes.extend_from_slice(&record);
+            bytes.extend_from_slice(record.try_as_slice().map_err(CliError::RecordEncode)?);
             let end = u32::try_from(bytes.len() - directory_end).map_err(|_| overflow())?;
             let row = bytes.get_mut(8 + i * Self::ROW..8 + (i + 1) * Self::ROW).ok_or_else(overflow)?;
             row[..32].copy_from_slice(&name.subject.0);

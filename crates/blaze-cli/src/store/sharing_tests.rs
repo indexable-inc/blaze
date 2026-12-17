@@ -11,7 +11,7 @@
 
 use super::{Sharing, ToolchainCrates};
 use crate::scripts::{self, RanAs};
-use blaze_drive::record::write_plain;
+use blaze_drive::record::{EncodeError, write_plain};
 use blaze_drive::{Kind, Name};
 use blaze_ids::ContentId;
 
@@ -30,7 +30,7 @@ fn sharing_for(crate_public: bool, ran_as: RanAs, crate_subject: ContentId, scri
 }
 
 #[test]
-fn a_native_script_record_and_its_reader_stay_local() {
+fn a_native_script_record_and_its_reader_stay_local() -> Result<(), EncodeError> {
     // The test's one frame, made at its top (its memory the OS's), handed down as a handle.
     let frame = bstd::mem::Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("the test's frame");
     let erased = blaze_own::Erased::new(&frame);
@@ -44,19 +44,23 @@ fn a_native_script_record_and_its_reader_stay_local() {
     let script_out = ContentId([4; 32]);
     // The `Script` record (its payload's first byte says how it ran: a fact for `--stats`, which
     // sharing does not read) and the crate's `CrateScope` reading it and a public dependency.
-    let record_of = |ran_as: RanAs| write_plain(script, ContentId([6; 32]), script_out, &[], &[ran_as.wire_byte()], alloc);
+    let script_record = write_plain(script, ContentId([6; 32]), script_out, &[], &[RanAs::Native.wire_byte()], alloc);
     let reader_record = write_plain(reader, ContentId([7; 32]), ContentId([8; 32]), &[(dep, ContentId([5; 32])), (script, script_out)], &[], alloc);
+
+    let script_bytes = script_record.try_as_slice()?;
+    let reader_bytes = reader_record.try_as_slice()?;
 
     // A natively placed `Script` record and its reader stay local even for a public crate.
     let native = sharing_for(true, RanAs::Native, crate_subject, script_subject, dep_subject);
-    assert!(!native.all_names_public(&[&record_of(RanAs::Native)]), "a natively placed `Script` record was public");
-    assert!(!native.all_names_public(&[&reader_record]), "the reader of a natively placed `Script` was public");
+    assert!(!native.all_names_public(&[script_bytes]), "a natively placed `Script` record was public");
+    assert!(!native.all_names_public(&[reader_bytes]), "the reader of a natively placed `Script` was public");
 
     // A private (workspace) crate: local as well.
     let private = sharing_for(false, RanAs::Native, crate_subject, script_subject, dep_subject);
-    assert!(!private.all_names_public(&[&record_of(RanAs::Native)]), "a private crate's `Script` record was public");
-    assert!(!private.all_names_public(&[&reader_record]), "a private crate's `CrateScope` was public");
+    assert!(!private.all_names_public(&[script_bytes]), "a private crate's `Script` record was public");
+    assert!(!private.all_names_public(&[reader_bytes]), "a private crate's `CrateScope` was public");
     std::println!("native local, private local");
+    Ok(())
 }
 
 #[test]
@@ -75,7 +79,7 @@ fn native_placement_with_different_sdk_ids_are_two_keys() {
 }
 
 #[test]
-fn public_impl_bucket_record_is_publishable_and_private_stays_local() {
+fn public_impl_bucket_record_is_publishable_and_private_stays_local() -> Result<(), EncodeError> {
     let frame = bstd::mem::Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("the test's frame");
     let erased = blaze_own::Erased::new(&frame);
     let alloc = erased.handle();
@@ -91,6 +95,7 @@ fn public_impl_bucket_record_is_publishable_and_private_stays_local() {
 
     let mut sharing = ToolchainCrates::new();
     sharing.add_public(&[scope_subject, tables_subject]);
-    assert!(sharing.all_names_public(&[&public_tables]), "closed public `ImplBucket` record must be publishable");
-    assert!(!sharing.all_names_public(&[&tainted_tables]), "`ImplBucket` reading a private crate must stay local");
+    assert!(sharing.all_names_public(&[public_tables.try_as_slice()?]), "closed public `ImplBucket` record must be publishable");
+    assert!(!sharing.all_names_public(&[tainted_tables.try_as_slice()?]), "`ImplBucket` reading a private crate must stay local");
+    Ok(())
 }

@@ -3,7 +3,7 @@
   "status": "dirty",
   "edition_2026_11_ready": false,
   "edition_2026_11_blockers": [
-    "Encoded implements Deref in record.rs for blaze-cli callers in front_load.rs and engine_answer.rs. Migrate those callers to Encoded::try_as_slice before removing Deref."
+    "All non-HC12 blaze-cli callers use Encoded::try_as_slice. Only HC12 test fixtures in engine_answer.rs:7153/7180/7502/7673/7686 and store/published.rs:1421 still require Deref. Remove Encoded's Deref implementation after migrating those fixtures."
   ],
   "wave": 4,
   "last_pr": 4077,
@@ -151,24 +151,38 @@
         "crates/blaze-drive/src/unit_graph_task.rs",
         "crates/blaze-drive/src/wire.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H564d",
+      "severity": "P1",
+      "summary": "Report record encoding refusals and migrate checked reads outside HC12.",
+      "mechanism": "Implement Display for every EncodeError variant. Use Encoded::try_as_slice throughout head_tests, including the oversized head refusal check.",
+      "files": [
+        "crates/blaze-drive/src/record.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H564d",
+      "severity": "P2",
+      "summary": "Distinguish task grouping allocation failure from a wait cycle in CLI diagnostics.",
+      "mechanism": "Pass by_cause errors through CliError::NotRun so NotRunError::Alloc and NotRunError::Cycle retain distinct diagnostics and the cycle identifies the repeated task.",
+      "files": [
+        "crates/blaze-cli/src/main.rs",
+        "crates/blaze-cli/src/not_checked.rs",
+        "crates/blaze-cli/src/not_checked_tests.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P1",
-      "summary": "Migrate CLI callers to Encoded::try_as_slice and remove Encoded's Deref implementation before enabling blaze-2026.11.",
+      "summary": "Migrate the remaining HC12 test fixtures and remove Encoded's Deref implementation before enabling blaze-2026.11.",
       "files": [
         "crates/blaze-drive/src/record.rs"
       ],
-      "blocked_by": "blaze-cli/src/front_load.rs:393 requires Deref<Target = [u8]> and engine_answer.rs:7154 coerces &Encoded to a slice. units.rs and engine_store.rs also consume record bytes. The edition gate on Deref implementations cannot be suppressed."
-    },
-    {
-      "severity": "P2",
-      "summary": "Distinguish task grouping allocation failure from a wait cycle in CLI diagnostics.",
-      "files": [
-        "crates/blaze-drive/src/not_run.rs"
-      ],
-      "blocked_by": "crates/blaze-cli/src/not_checked.rs:57 reports every by_cause error as a cycle, including NotRunError::Alloc."
+      "blocked_by": "All non-HC12 blaze-cli callers use Encoded::try_as_slice. Only HC12 test fixtures in engine_answer.rs:7153/7180/7502/7673/7686 and store/published.rs:1421 still require Deref."
     }
   ],
   "placement": {
@@ -188,7 +202,8 @@
     "H204 gated Plant::SkipContentCompare to test builds, hardened unit_graph_task/not_run/profile/view invariants, and verified zero Stage-0 traps or finite-enum wildcards.",
     "H246 static review found no dependency signature mismatches or listed Stage-0 traps. Table and session updates require exclusive access. No atomic publication or worker parking occurs in this crate. No builds or tests ran.",
     "H523 LLM-first whole-port: glob imports 4->0, unwrap/expect 51->0, finite-enum wildcards ->0 (preserving Encoded as_slice/Deref public API for blaze-cli). Static review only; no builds or tests run.",
-    "H557 Encoded owns its cap::Vec and releases it through DropWith. Grouping and graph validation use fewer guards while public task fields retain their existing types. Static review only."
+    "H557 Encoded owns its cap::Vec and releases it through DropWith. Grouping and graph validation use fewer guards while public task fields retain their existing types. Static review only.",
+    "H564d added EncodeError formatting and checked head tests. The CLI preserves allocation failures and wait cycles separately. All non-HC12 blaze-cli callers use Encoded::try_as_slice. Only HC12 test fixtures in engine_answer.rs:7153/7180/7502/7673/7686 and store/published.rs:1421 still require Deref. Static review only."
   ],
   "fixes": [
     {
@@ -202,6 +217,14 @@
     {
       "lane": "H468",
       "summary": "Reject ambiguous BDR4 records, hidden wait cycles and conflicting lock bindings"
+    },
+    {
+      "lane": "H564d",
+      "summary": "Report record encoding refusals and migrate checked reads outside HC12."
+    },
+    {
+      "lane": "H564d",
+      "summary": "Distinguish task grouping allocation failure from a wait cycle in CLI diagnostics."
     }
   ]
 }
