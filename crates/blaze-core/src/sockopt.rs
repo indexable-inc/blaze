@@ -24,9 +24,7 @@
 //! [`Buffers`] is what the kernel says after every option is set, read back with
 //! `getsockopt`: a datagram socket's arrives in [`crate::Done::Bound`].
 //!
-//! Production `setsockopt`/`getsockopt` paths are 100% safe via [`crate::pod::bytes_of`] and
-//! [`crate::pod::bytes_of_mut`]. The remaining `unsafe` blocks are strictly in socket bind/connect
-//! helpers that pass a `sockaddr_storage` written by [`crate::net::sockaddr`].
+//! Bind and connect pass the address prepared by [`crate::net::sockaddr`] to blaze-sys.
 
 use std::{alloc::Global, fmt};
 
@@ -1157,13 +1155,25 @@ pub(crate) mod native {
 
     /// A TCP connection to `at` with `options` set before it connects, blocking until it is:
     /// the threads driver's, which connects on a thread of its own as std's
-    /// `TcpStream::connect` did. An interrupted connect fails (rule no-fallback: no retry).
+    /// `TcpStream::connect` did. After EINTR the connection can still be in progress.
     pub(crate) fn connect_tcp(at: SocketAddr, options: &Tcp) -> io::Result<TcpStream> {
         let address = sockaddr(at)?;
         let fd = crate::net::stream_socket(address.domain)?;
         apply_tcp(fd.as_raw_fd(), at.is_ipv6(), options.get(), Side::Connect)?;
-        net::connect(Fd::new(fd.as_raw_fd()), &address.storage, address.len)
-            .map_err(|errno| os("connect", io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
+        let socket = Fd::new(fd.as_raw_fd());
+        let result = match net::connect(socket, &address.storage, address.len) {
+            Err(blaze_sys::Errno::Intr) => {
+                use blaze_sys::posix::io::{PollEvents, PollFd};
+
+                // Retry the wait, never connect twice on the same socket. Writability
+                // signals completion, and SO_ERROR distinguishes success from refusal.
+                let mut fds = [PollFd::new(socket, PollEvents::OUT)];
+                crate::raw::retry_intr(|| blaze_sys::posix::io::poll(&mut fds, None))
+                    .and_then(|_| crate::net::connect_result(socket))
+            }
+            result => result,
+        };
+        result.map_err(|errno| os("connect", io::Error::from_raw_os_error(i32::from(errno.raw()))))?;
         Ok(TcpStream::from(fd))
     }
 

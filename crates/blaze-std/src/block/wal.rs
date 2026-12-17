@@ -51,7 +51,7 @@ pub const DEFAULT_WAL_BLOCKS: Blocks = Blocks(4096);
 
 #[inline]
 const fn align8(n: u64) -> Option<u64> {
-    n.checked_next_multiple_of(8)
+    blaze_mem::align::checked_align_up_u64(n, 8)
 }
 
 #[inline]

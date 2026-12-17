@@ -18,6 +18,9 @@ use super::{
     *,
 };
 
+/// After an interrupted connect, wait for writability instead of connecting twice.
+const CONNECT_POLL: u8 = 1;
+
 /// Validate the entire transfer before opening a file or queuing its first SQE.
 /// Only append may use the current-position sentinel.
 pub(super) fn positional(at: u64, len: usize) -> io::Result<()> {
@@ -123,6 +126,22 @@ fn on_path(kind: Kind) -> bool {
     )
 }
 
+/// Reissue only the interrupted link and its cancelled suffix. A completed
+/// prefix can include a rename. Link numbers may skip entries.
+fn remaining_chain(sqes: &mut [Sqe], results: &[i32; LINKS]) -> usize {
+    let n = sqes.len();
+    if n <= 1 {
+        return n;
+    }
+    let Some(start) = sqes.iter().position(|sqe| {
+        results[(sqe.user_data & LINK_MASK) as usize] == -i32::from(Errno::Intr.raw())
+    }) else {
+        return n;
+    };
+    sqes.copy_within(start.., 0);
+    n - start
+}
+
 impl Uring {
     /// Where the listen `listen` listens, while it does: the port a TCP listen of port 0 was
     /// given. `None` for a Unix socket's.
@@ -217,7 +236,8 @@ impl Uring {
     fn sqes(&mut self, id: Id, sqes: &mut [Sqe; LINKS]) -> usize {
         let hot = self.ops.get(id).expect("a request in flight");
         if on_path(hot.kind) {
-            return self.path_sqes(id, sqes);
+            let n = self.path_sqes(id, sqes);
+            return remaining_chain(&mut sqes[..n], &self.ops.cold(id).results);
         }
         let (cold, buf) = (self.ops.cold(id), self.ops.buf(id));
         let user_data = data(id, 0);
@@ -391,6 +411,17 @@ impl Uring {
                     .get(Handle::from_bits(hot.of))
                     .expect("a connect's connecting");
                 let (fd, flags) = connecting.socket.as_ref().expect("a connect's socket").target();
+                if hot.phase == CONNECT_POLL {
+                    sqes[0] = Sqe {
+                        opcode: OP_POLL_ADD,
+                        flags,
+                        fd,
+                        op_flags: PollEvents::OUT.bits() as u32,
+                        user_data,
+                        ..Sqe::default()
+                    };
+                    return 1;
+                }
                 Sqe {
                     opcode: OP_CONNECT,
                     flags,
@@ -702,6 +733,17 @@ impl Uring {
     /// What the result `res` of link `link` of the request `id` means for it.
     fn step(&mut self, id: Id, link: usize, res: i32, flags: u32) -> Step {
         let hot = *self.ops.get(id).expect("a request in flight");
+        // These one-shot requests made no progress on EINTR. Linked operations,
+        // cancellation and requests with outstanding notifications step separately.
+        if res == -i32::from(Errno::Intr.raw())
+            && matches!(
+                hot.kind,
+                Kind::Read | Kind::Append | Kind::ReadInto | Kind::WriteFrom | Kind::Sync
+                | Kind::Exit | Kind::Input | Kind::Output | Kind::Wake
+            )
+        {
+            return Step::Again;
+        }
         match hot.kind {
             Kind::Cancel => Step::Ends(None),
             Kind::Read => {
@@ -823,6 +865,12 @@ impl Uring {
             }
             Kind::Accept => self.accepted(hot, res, flags & CQE_F_MORE != 0),
             Kind::Connect => {
+                if res == -i32::from(Errno::Intr.raw())
+                    || (hot.phase != CONNECT_POLL && res == -i32::from(Errno::InProgress.raw()))
+                {
+                    self.ops.get_mut(id).expect("a live connect").phase = CONNECT_POLL;
+                    return Step::Again;
+                }
                 if res < 0 {
                     return Step::Ends(failed(res));
                 }
@@ -831,6 +879,11 @@ impl Uring {
                     .get_mut(Handle::from_bits(hot.of))
                     .expect("a connect's connecting");
                 let socket = connecting.socket.take().expect("a connect's socket");
+                if hot.phase == CONNECT_POLL {
+                    if let Err(errno) = crate::net::connect_result(Fd::new(socket.fd())) {
+                        return Step::Ends(failed(-i32::from(errno.raw())));
+                    }
+                }
                 let tcp = connecting.tcp;
                 let conn = self.add(socket, tcp);
                 Step::Ends(Some(Done::Connected { conn }))
@@ -868,8 +921,10 @@ impl Uring {
         let Watching { tree, buffer, stopping, flushes, journal, .. } =
             watchings.get_mut(Handle::from_bits(hot.of)).expect("a watch's read's watching");
         match res {
-            // Cancelled for a flush, or by a flush's cancel that came after the read it was for.
-            _ if res == -i32::from(Errno::Canceled.raw()) && !*stopping => {
+            // Interrupted or cancelled for a flush. Drain any pending flush before rearming.
+            _ if !*stopping
+                && (res == -i32::from(Errno::Canceled.raw()) || res == -i32::from(Errno::Intr.raw())) =>
+            {
                 flushed(ready, tag, tree, buffer, flushes, journal.as_ref());
                 Step::Again
             }
@@ -1025,8 +1080,11 @@ impl Uring {
                 // The peer hung up, or reset it: as good as hung up, for a reader.
                 0 => connection.ended = Some(Ok(())),
                 _ if res == -i32::from(Errno::ConnReset.raw()) => connection.ended = Some(Ok(())),
-                // Out of buffers, or paused: armed again once it is wanted.
-                _ if res == -i32::from(Errno::NoBufs.raw()) || res == -i32::from(Errno::Canceled.raw()) || res > 0 => {}
+                // Interrupted, out of buffers, or paused: armed again once it is wanted.
+                _ if res == -i32::from(Errno::Intr.raw())
+                    || res == -i32::from(Errno::NoBufs.raw())
+                    || res == -i32::from(Errno::Canceled.raw())
+                    || res > 0 => {}
                 _ => connection.ended = Some(Err(error(res))),
             }
             return Step::Ends(None);
@@ -1074,6 +1132,8 @@ impl Uring {
                 hot.done += res as u64;
             }
             errno = match res {
+                // No bytes sent. Keep any outstanding notification obligations below.
+                _ if res == -i32::from(Errno::Intr.raw()) => 0,
                 _ if res < 0 => -res,
                 0 if hot.done < len => i32::from(Errno::Io.raw()),
                 _ => 0,
@@ -1557,6 +1617,9 @@ impl Uring {
             self.watches.remove(&hot.tag);
             return Step::Ends(Some(Done::Unwatched));
         }
+        if res == -i32::from(Errno::Intr.raw()) {
+            return Step::Again;
+        }
         let gone = i32::from((PollEvents::ERR | PollEvents::HUP | PollEvents::NVAL).bits());
         if res < 0 || res & gone != 0 {
             self.watches.remove(&hot.tag);
@@ -1688,6 +1751,25 @@ impl Drop for Uring {
 mod completion_tests {
     use super::*;
     use std::{io::Read as _, os::fd::IntoRawFd as _, os::unix::net::UnixStream};
+
+    #[test]
+    fn an_interrupted_directory_sync_never_replays_the_rename() {
+        // A rename within a directory skips the second open (link 1).
+        let chain = [0, 2, 3].map(|user_data| Sqe { user_data, ..Sqe::default() });
+        for first in 0..chain.len() {
+            let mut results = [0; LINKS];
+            results[chain[first].user_data as usize] = -i32::from(Errno::Intr.raw());
+            for sqe in &chain[first + 1..] {
+                results[sqe.user_data as usize] = -i32::from(Errno::Canceled.raw());
+            }
+            let mut retry = chain;
+            let n = remaining_chain(&mut retry, &results);
+            assert_eq!(n, chain.len() - first);
+            for (actual, expected) in retry[..n].iter().zip(&chain[first..]) {
+                assert_eq!(actual.user_data, expected.user_data);
+            }
+        }
+    }
 
     #[test]
     fn reads_write_only_the_remaining_spare_capacity() {

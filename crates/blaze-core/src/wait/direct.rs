@@ -607,14 +607,14 @@ mod tests {
 
     #[test]
     fn a_poll_ends_at_its_deadline_and_is_ready_once_written() {
-        let (read, write) = linux::pipe2(linux::PipeFlags::CLOSE_ON_EXEC).expect("create test pipe");
+        let (read, write) = crate::raw::retry_intr(|| linux::pipe2(linux::PipeFlags::CLOSE_ON_EXEC)).expect("create test pipe");
         let clock = Monotonic::new();
         let deadline = Deadline::after(clock.now(), ms(30));
         let events = linux::PollEvents::IN.bits();
         let polled = poll("a test's pipe", read.fd().raw(), events, Some(deadline), &clock);
         assert_eq!(polled.unwrap(), Waited::Deadline);
         assert!(deadline.passed(clock.now()));
-        assert_eq!(linux::write(write.fd(), &[1]), Ok(1));
+        assert_eq!(crate::raw::retry_intr(|| linux::write(write.fd(), &[1])), Ok(1));
         let deadline = Some(Deadline::after(clock.now(), LONG));
         match poll("a test's pipe", read.fd().raw(), events, deadline, &clock).unwrap() {
             Waited::Ready(revents) => assert_ne!(revents & events, 0),

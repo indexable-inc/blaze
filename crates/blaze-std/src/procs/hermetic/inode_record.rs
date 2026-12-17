@@ -147,7 +147,7 @@ impl InodeStamp {
     /// Stats the already-opened live descriptor `fd`. Returns `Ok(None)` for non-regular files.
     #[cfg(target_os = "linux")]
     pub fn from_fd(fd: blaze_sys::Fd) -> Result<Option<Self>, Fault> {
-        let st = blaze_sys::linux::task::fstat(fd)
+        let st = super::retry_intr(|| blaze_sys::linux::task::fstat(fd))
             .map_err(|errno| Fault::Host { call: "fstat (nix runtime closure)", code: errno.raw() })?;
         if (st.st_mode & Self::S_IFMT) != Self::S_IFREG || st.st_size < 0 {
             return Ok(None);
@@ -377,7 +377,8 @@ pub fn decode_record_with_parser(
         return Err(RecordCorrupt::Truncated);
     }
     let body_len = bytes.len().checked_sub(CHECKSUM_LEN).ok_or(RecordCorrupt::Truncated)?;
-    let (body, trailing) = bytes.split_at_checked(body_len).ok_or(RecordCorrupt::Truncated)?;
+    // Subtracting the checksum above proves body_len <= bytes.len().
+    let (body, trailing) = bytes.split_at(body_len);
     if plant != InodeRecordPlant::SkipChecksum {
         let mut seal = crate::digest::Blake3::new();
         seal.update(RECORD_SEAL_DOMAIN);

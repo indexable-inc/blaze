@@ -529,7 +529,7 @@ fn split_pair(segment: &str) -> Result<(&str, &str), CookieError> {
     let Some(eq_idx) = segment.as_bytes().iter().position(|&b| b == b'=') else {
         return Err(CookieError::MissingEquals);
     };
-    let Some((name, rest)) = segment.split_at_checked(eq_idx) else {
+    let Some((name, rest)) = crate::strx::split_str_at(segment, eq_idx) else {
         return Err(CookieError::MissingEquals);
     };
     let Some(value) = rest.strip_prefix('=') else {
@@ -542,7 +542,7 @@ fn split_optional_pair(segment: &str) -> (&str, Option<&str>) {
     let Some(eq_idx) = segment.as_bytes().iter().position(|&b| b == b'=') else {
         return (segment, None);
     };
-    let Some((name, rest)) = segment.split_at_checked(eq_idx) else {
+    let Some((name, rest)) = crate::strx::split_str_at(segment, eq_idx) else {
         return (segment, None);
     };
     let value = rest.strip_prefix('=');

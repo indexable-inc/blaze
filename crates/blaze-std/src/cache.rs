@@ -525,8 +525,10 @@ fn take_field<'a>(raw: &mut &'a [u8]) -> Result<&'a [u8], CodecError> {
         .ok_or(CodecError::Length { expected: 4, actual: raw.len() })?;
     let len = usize::try_from(u32::from_le_bytes(prefix))
         .map_err(|_| CodecError::Invalid("cache field length exceeds host capacity"))?;
-    let (field, tail) = rest.split_at_checked(len)
-        .ok_or(CodecError::Length { expected: len, actual: rest.len() })?;
+    if len > rest.len() {
+        return Err(CodecError::Length { expected: len, actual: rest.len() });
+    }
+    let (field, tail) = rest.split_at(len);
     *raw = tail;
     Ok(field)
 }

@@ -320,12 +320,12 @@ fn write_via_temporary(path: &Path, temporary: &Path, bytes: &[u8], sync: bool) 
             #[cfg(target_os = "macos")]
             {
                 use std::os::fd::AsRawFd as _;
-                sys_io::barrier_fsync(Fd::new(file.as_raw_fd()))
+                crate::raw::retry_intr(|| sys_io::barrier_fsync(Fd::new(file.as_raw_fd())))
                     .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
             }
             #[cfg(not(target_os = "macos"))]
             {
-                file.sync_all()
+                crate::raw::retry_io(|| file.sync_all())
             }
         } else {
             Ok(())
@@ -399,7 +399,7 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
             if was != is && !was.as_os_str().is_empty() {
                 use std::os::fd::AsRawFd as _;
                 let dir = File::open(was)?;
-                sys_io::barrier_fsync(Fd::new(dir.as_raw_fd()))
+                crate::raw::retry_intr(|| sys_io::barrier_fsync(Fd::new(dir.as_raw_fd())))
                     .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
             }
         }
@@ -595,7 +595,12 @@ pub(crate) fn read_whole_into<'b>(
     };
     let stated = file.metadata()?.len();
     let Some(into) = room(stated) else { return Ok(LentRead::NoRoom { len: stated }) };
-    read_stated(stated, into, |dst, at| read_at(&file, dst, at))
+    read_stated(stated, into, |dst, at| {
+        #[cfg(unix)]
+        return crate::raw::retry_io(|| read_at(&file, dst, at));
+        #[cfg(not(unix))]
+        return read_at(&file, dst, at);
+    })
 }
 
 /// [`crate::Effect::Append`]: `bytes` at the end of the file at `path`, made with its
@@ -617,7 +622,13 @@ pub(crate) fn append(path: &Path, bytes: &[u8]) -> io::Result<()> {
 pub(crate) fn sync(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     return linux::sync(path);
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let file = to_sync(path)?;
+        // durable: retry on the same open file even if the name is replaced.
+        return crate::raw::retry_io(|| file.sync_all());
+    }
+    #[cfg(not(unix))]
     // durable: the effect is the sync its caller asked for.
     return to_sync(path)?.sync_all();
 }
@@ -627,8 +638,11 @@ pub(crate) fn sync_existing(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     return linux::sync_existing(path);
     #[cfg(all(unix, not(target_os = "linux")))]
-    // durable: the caller requested a full sync.
-    return File::open(path)?.sync_all();
+    {
+        let file = File::open(path)?;
+        // durable: the caller requested a full sync.
+        return crate::raw::retry_io(|| file.sync_all());
+    }
     #[cfg(not(unix))]
     // durable: Windows and WASI need write access for the requested full sync.
     return OpenOptions::new().append(true).open(path)?.sync_all();
@@ -677,7 +691,7 @@ pub(crate) fn barrier(path: &Path) -> io::Result<()> {
 pub(crate) fn barrier(path: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
     let file = to_sync(path)?;
-    sys_io::barrier_fsync(Fd::new(file.as_raw_fd()))
+    crate::raw::retry_intr(|| sys_io::barrier_fsync(Fd::new(file.as_raw_fd())))
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
 }
 
@@ -704,7 +718,7 @@ pub(crate) fn write_back(path: &Path) -> io::Result<()> {
 pub(crate) fn write_back(path: &Path) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
     let file = File::open(path)?;
-    sys_io::fsync(Fd::new(file.as_raw_fd()))
+    crate::raw::retry_intr(|| sys_io::fsync(Fd::new(file.as_raw_fd())))
         .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
 }
 
@@ -803,8 +817,7 @@ pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
 /// is `F_FULLFSYNC` on Apple's systems).
 #[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
-    // durable: the effect is the sync its caller asked for.
-    File::open(path)?.sync_all()
+    sync_existing(path)
 }
 
 /// [`crate::Effect::SyncDir`] on Windows: not built. A directory's names are flushed there
@@ -858,7 +871,7 @@ pub(crate) fn allocate_fd(file: &File, len: u64) -> io::Result<()> {
             length,
             bytes_alloc: 0,
         };
-        sys_io::preallocate(Fd::new(file.as_raw_fd()), &mut store)
+        crate::raw::retry_intr(|| sys_io::preallocate(Fd::new(file.as_raw_fd()), &mut store))
             .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
         file.set_len(len)?;
     }
@@ -874,7 +887,7 @@ pub(crate) fn allocate_fd(file: &File, len: u64) -> io::Result<()> {
     if len == 0 {
         return Ok(());
     }
-    sys_io::fallocate(Fd::new(file.as_raw_fd()), sys_io::FallocateFlags::NONE, 0, len)
+    crate::raw::retry_intr(|| sys_io::fallocate(Fd::new(file.as_raw_fd()), sys_io::FallocateFlags::NONE, 0, len))
         .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
 }
 
@@ -904,7 +917,7 @@ pub(crate) fn discard_fd(file: &File, offset: u64, len: u64) -> io::Result<()> {
     if len == 0 {
         return Ok(());
     }
-    sys_io::punch_hole(Fd::new(file.as_raw_fd()), offset, len)
+    crate::raw::retry_intr(|| sys_io::punch_hole(Fd::new(file.as_raw_fd()), offset, len))
         .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
 }
 
@@ -917,7 +930,7 @@ pub(crate) fn discard_fd(file: &File, offset: u64, len: u64) -> io::Result<()> {
         return Ok(());
     }
     let flags = sys_io::FallocateFlags::PUNCH_HOLE | sys_io::FallocateFlags::KEEP_SIZE;
-    sys_io::fallocate(Fd::new(file.as_raw_fd()), flags, offset, len)
+    crate::raw::retry_intr(|| sys_io::fallocate(Fd::new(file.as_raw_fd()), flags, offset, len))
         .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
 }
 
@@ -949,7 +962,7 @@ pub(crate) fn read_advise_fd(file: &File, offset: u64, len: u64) -> io::Result<(
         let at = offset.checked_add(done).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "read_advise offset overflow")
         })?;
-        sys_io::read_advise(fd, at, chunk as u32)
+        crate::raw::retry_intr(|| sys_io::read_advise(fd, at, chunk as u32))
             .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
         done += chunk;
     }
@@ -1153,6 +1166,9 @@ pub(crate) fn open_positional(path: &Path, write: bool, cache: crate::Cache) -> 
 /// How many times one read or write at an offset is asked again after the system cut it short
 /// with `EINTR` before it fails: a bound on the loop (rule bounded-progress), far past what a
 /// signal storm makes of a regular file's read.
+#[cfg(unix)]
+pub(crate) use crate::raw::INTERRUPTS_MOST as INTERRUPTS;
+#[cfg(not(unix))]
 pub(crate) const INTERRUPTS: u32 = 64;
 
 /// `into` filled from `at` of `file` (opened by [`open_positional`]): how many bytes were read,
@@ -1315,7 +1331,7 @@ pub use crate::iocp::files::write_unsynced;
 fn sync_dir_of(path: &Path) -> io::Result<()> {
     match path.parent() {
         // durable: the directory's sync of `Effect::Write` and `Effect::Rename`: the new name survives a crash
-        Some(parent) if !parent.as_os_str().is_empty() => File::open(parent)?.sync_all(),
+        Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent),
         Some(_) | None => Ok(()),
     }
 }

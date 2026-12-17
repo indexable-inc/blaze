@@ -9,13 +9,13 @@ use crate::{
 };
 
 #[derive(Clone, Copy)]
-#[allow(dead_code, reason = "a shape for the walk to decide, never built")]
+#[expect(dead_code, reason = "a shape for the walk to decide, never built")]
 enum Kind {
     Read,
     Write { len: u64 },
 }
 
-#[allow(dead_code, reason = "a shape for the walk to decide, never built")]
+#[expect(dead_code, reason = "a shape for the walk to decide, never built")]
 struct Job {
     key: [u8; 32],
     size: u64,
@@ -24,7 +24,7 @@ struct Job {
     next: Option<(u16, char, bool)>,
 }
 
-#[allow(dead_code, reason = "shapes for the walk to decide, never built")]
+#[expect(dead_code, reason = "shapes for the walk to decide, never built")]
 mod refused {
     use std::{alloc::Global, cell::Cell, sync::Arc};
 
@@ -101,7 +101,7 @@ const REFUSED: [bool; 11] = [
 ];
 
 /// A type with drop glue is not flat, though nothing in it is an address.
-#[allow(dead_code, reason = "a shape for the walk to decide, never built")]
+#[expect(dead_code, reason = "a shape for the walk to decide, never built")]
 struct Logged(u32);
 
 impl Drop for Logged {

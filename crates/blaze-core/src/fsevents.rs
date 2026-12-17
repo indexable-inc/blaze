@@ -41,7 +41,7 @@ use std::{
 };
 
 use blaze_own::FixedVec;
-use blaze_sys::posix::{proc, thread::{self, RtldFlags}, types::dev_t};
+use blaze_sys::posix::{proc, thread, types::dev_t};
 use crate::lock::{Lock, LockGuard};
 
 use crate::{Completion, Cursor, DirName, Done, FileName, Journaled, Lost, Tag};
@@ -160,6 +160,7 @@ const ROOM: Duration = Duration::from_millis(1);
 /// `FSEventStreamCreateFlags` is `UInt32`, `dev_t` is `__darwin_dev_t`, an `int32_t`); a
 /// mismatch would be UB at every call.
 struct Frameworks {
+    _images: [crate::raw::FrameworkImage; 2],
     /// `kCFTypeArrayCallBacks`: a constant of CoreFoundation's, never written.
     type_array_callbacks: *const CFArrayCallBacks,
     string_create_with_file_system_representation:
@@ -239,8 +240,10 @@ impl Frameworks {
     }
 
     fn load() -> Result<Frameworks, Missing> {
-        let cf = open(CORE_FOUNDATION)?;
-        let cs = open(CORE_SERVICES)?;
+        let foundation = open(CORE_FOUNDATION)?;
+        let services = open(CORE_SERVICES)?;
+        let cf = foundation.handle();
+        let cs = services.handle();
         // SAFETY: each type is the symbol's as the header declares it (the struct's doc).
         unsafe {
             Ok(Frameworks {
@@ -267,19 +270,14 @@ impl Frameworks {
                 stream_release: symbol(cs, CORE_SERVICES, c"FSEventStreamRelease")?,
                 get_current_event_id: symbol(cs, CORE_SERVICES, c"FSEventsGetCurrentEventId")?,
                 copy_uuid_for_device: symbol(cs, CORE_SERVICES, c"FSEventsCopyUUIDForDevice")?,
+                _images: [services, foundation],
             })
         }
     }
 }
 
-/// The framework at `path`, loaded for the life of the process.
-fn open(path: &'static CStr) -> Result<*mut c_void, Missing> {
-    // SAFETY: a NUL-terminated path; the handle is never closed, so what it gives stays valid.
-    let handle = unsafe { thread::dlopen(path.as_ptr(), (RtldFlags::LAZY | RtldFlags::LOCAL).bits()) };
-    match handle.is_null() {
-        true => Err(Missing { framework: path, symbol: None }),
-        false => Ok(handle),
-    }
+fn open(path: &'static CStr) -> Result<crate::raw::FrameworkImage, Missing> {
+    crate::raw::FrameworkImage::open(path).ok_or(Missing { framework: path, symbol: None })
 }
 
 /// The symbol `name` of the framework `handle` loaded, as an `F`.
@@ -297,7 +295,7 @@ unsafe fn symbol<F: Copy>(
         assert!(size_of::<F>() == size_of::<*mut c_void>(), "a symbol is one address");
         assert!(align_of::<F>() == align_of::<*mut c_void>(), "a symbol has pointer alignment");
     }
-    // SAFETY: a handle `open` returned, never closed, and a NUL-terminated name.
+    // SAFETY: a live framework handle, and a NUL-terminated name.
     let found = unsafe { thread::dlsym(handle, name.as_ptr()) };
     if found.is_null() {
         return Err(Missing { framework, symbol: Some(name) });
@@ -846,22 +844,6 @@ impl<S: Tell> Watch<S> {
         // alloc: setup, once per watch: room for the paths it names to the system.
         let mut c_path = Vec::with_capacity(256);
         c_string(&cookies, &mut c_path)?;
-        // SAFETY: a NUL-terminated path; the string is released in `Drop`.
-        let cookie_string = unsafe {
-            (fw.string_create_with_file_system_representation)(core::ptr::null(), c_path.as_ptr().cast())
-        };
-        if cookie_string.is_null() {
-            _ = std::fs::remove_dir_all(&cookies);
-            return Err(io::Error::other("CoreFoundation made no string of the cookies' path"));
-        }
-        // SAFETY: a NUL-terminated label; no attributes is a serial queue.
-        let queue = unsafe { dispatch_queue_create(c"blaze-fsevents".as_ptr(), core::ptr::null()) };
-        if queue.is_null() {
-            // SAFETY: made above, released once, not used after.
-            unsafe { (fw.release)(cookie_string) };
-            _ = std::fs::remove_dir_all(&cookies);
-            return Err(io::Error::other("libdispatch made no queue"));
-        }
         let shared = Shared {
             tag: Tag(0),
             dir: DirName::Root,
@@ -892,9 +874,26 @@ impl<S: Tell> Watch<S> {
             #[cfg(test)]
             trace: Lock::new("core.fsevents.trace", Vec::new()),
         };
+        let shared = Owned::new(shared);
+        // SAFETY: a NUL-terminated path; the string is released in `Drop`.
+        let cookie_string = unsafe {
+            (fw.string_create_with_file_system_representation)(core::ptr::null(), c_path.as_ptr().cast())
+        };
+        if cookie_string.is_null() {
+            _ = std::fs::remove_dir_all(&shared.get().cookies);
+            return Err(io::Error::other("CoreFoundation made no string of the cookies' path"));
+        }
+        // SAFETY: a NUL-terminated label; no attributes is a serial queue.
+        let queue = unsafe { dispatch_queue_create(c"blaze-fsevents".as_ptr(), core::ptr::null()) };
+        if queue.is_null() {
+            // SAFETY: made above, released once, not used after.
+            unsafe { (fw.release)(cookie_string) };
+            _ = std::fs::remove_dir_all(&shared.get().cookies);
+            return Err(io::Error::other("libdispatch made no queue"));
+        }
         Ok(Watch {
             fw,
-            shared: Owned::new(shared),
+            shared,
             queue,
             cookie_string,
             stream: core::ptr::null_mut(),
@@ -1059,7 +1058,6 @@ impl<S: Tell> Watch<S> {
         if paths.is_null() {
             return Err(failed(self.shared.get(), "CoreFoundation made no array of the path"));
         }
-        self.shared.get().stopped.store(false, Ordering::Release);
         let context = Context {
             version: 0,
             info: self.shared.as_ptr().cast(),
@@ -1084,11 +1082,12 @@ impl<S: Tell> Watch<S> {
         // SAFETY: the stream holds its own reference to the paths.
         unsafe { (fw.release)(paths) };
         if stream.is_null() {
-            self.shared.get().stopped.store(true, Ordering::Release);
             return Err(failed(self.shared.get(), "FSEventStreamCreate made no stream"));
         }
         // SAFETY: a stream not yet started and the watch's queue, which outlives it.
         unsafe { (fw.stream_set_dispatch_queue)(stream, self.queue) };
+        // The journal's first-batch callback can unwind before the watch owns the stream.
+        let mut pending = PendingStream { fw, stream };
         if let Some(set_exclusions) = fw.stream_set_exclusion_paths {
             let excluded = collect_exclusion_paths(
                 &self.shared.get().real_dir,
@@ -1097,16 +1096,13 @@ impl<S: Tell> Watch<S> {
             self.apply_exclusion_paths(set_exclusions, stream, &excluded);
         }
         before();
+        self.shared.get().stopped.store(false, Ordering::Release);
         // SAFETY: the stream is scheduled on the queue.
         if unsafe { (fw.stream_start)(stream) } == 0 {
-            // SAFETY: the stream did not start, so no callback runs during or after this.
-            unsafe { (fw.stream_invalidate)(stream) };
-            // SAFETY: the stream made above, released once and not used after.
-            unsafe { (fw.stream_release)(stream) };
             self.shared.get().stopped.store(true, Ordering::Release);
             return Err(failed(self.shared.get(), "FSEventStreamStart refused it"));
         }
-        self.stream = stream;
+        self.stream = core::mem::replace(&mut pending.stream, core::ptr::null_mut());
         Ok(())
     }
 
@@ -1121,7 +1117,22 @@ impl<S: Tell> Watch<S> {
         if excluded.is_empty() {
             return;
         }
-        let mut cf_strings: [CFRef; MAX_FSEVENTS_EXCLUSIONS] = [core::ptr::null(); MAX_FSEVENTS_EXCLUSIONS];
+        // Path conversion can allocate while earlier strings are still live.
+        struct Strings {
+            fw: &'static Frameworks,
+            values: [CFRef; MAX_FSEVENTS_EXCLUSIONS],
+        }
+        impl Drop for Strings {
+            fn drop(&mut self) {
+                for &value in &self.values {
+                    if !value.is_null() {
+                        // SAFETY: each populated slot owns a single CFString reference.
+                        unsafe { (self.fw.release)(value) };
+                    }
+                }
+            }
+        }
+        let mut strings = Strings { fw: self.fw, values: [core::ptr::null(); MAX_FSEVENTS_EXCLUSIONS] };
         let mut count = 0usize;
         for path in excluded.iter().take(MAX_FSEVENTS_EXCLUSIONS) {
             if !path.exists() {
@@ -1138,7 +1149,7 @@ impl<S: Tell> Watch<S> {
                 )
             };
             if !s.is_null() {
-                cf_strings[count] = s;
+                strings.values[count] = s;
                 count += 1;
             }
         }
@@ -1147,7 +1158,7 @@ impl<S: Tell> Watch<S> {
             let array = unsafe {
                 (self.fw.array_create)(
                     core::ptr::null(),
-                    cf_strings.as_ptr(),
+                    strings.values.as_ptr(),
                     count as CFIndex,
                     self.fw.type_array_callbacks,
                 )
@@ -1157,10 +1168,6 @@ impl<S: Tell> Watch<S> {
                 let _ok = unsafe { (set_exclusions)(stream, array) };
                 // SAFETY: `array` was created above; FSEvents retained its own copy of the paths.
                 unsafe { (self.fw.release)(array) };
-            }
-            for &s in &cf_strings[..count] {
-                // SAFETY: each non-null CFString was created above and is released once.
-                unsafe { (self.fw.release)(s) };
             }
         }
     }
@@ -1316,6 +1323,23 @@ fn collect_exclusion_paths(real_dir: &Path, cookies: &Path) -> FixedVec<PathBuf,
         }
     }
     out
+}
+
+/// A scheduled stream until startup transfers ownership to the watch.
+struct PendingStream {
+    fw: &'static Frameworks,
+    stream: FSEventStreamRef,
+}
+
+impl Drop for PendingStream {
+    fn drop(&mut self) {
+        if !self.stream.is_null() {
+            // SAFETY: the stream never started, so no callback runs during or after this.
+            unsafe { (self.fw.stream_invalidate)(self.stream) };
+            // SAFETY: sole ownership was retained on failed or unwound startup.
+            unsafe { (self.fw.stream_release)(self.stream) };
+        }
+    }
 }
 
 /// What [`end_on_queue`] is handed: the stream to end, and the frameworks to end it with.
@@ -1709,7 +1733,7 @@ mod tests {
     fn a_missing_symbol_is_named() {
         let fw = open(CORE_FOUNDATION).unwrap_or_else(|missing| panic!("{}", missing.to_error()));
         // SAFETY: never called: the symbol is not there.
-        let found = unsafe { symbol::<unsafe extern "C" fn()>(fw, CORE_FOUNDATION, c"CFNoSuchFunction") };
+        let found = unsafe { symbol::<unsafe extern "C" fn()>(fw.handle(), CORE_FOUNDATION, c"CFNoSuchFunction") };
         let error = found.map(|_| ()).unwrap_err().to_error().to_string();
         assert!(error.contains("CFNoSuchFunction") && error.contains("CoreFoundation"), "{error}");
     }

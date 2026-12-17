@@ -12,6 +12,7 @@ use std::{
 };
 
 use blaze_sys::windows::{
+    Handle,
     foundation::{ERROR_ALREADY_EXISTS, ERROR_PATH_NOT_FOUND},
     fs::{
         CreateDirectoryW, DeleteFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
@@ -26,6 +27,16 @@ use super::sys;
 const KEPT: usize = 256;
 
 const BACKSLASH: u16 = b'\\' as u16;
+
+/// A directory search needs FindClose, not the CloseHandle used by OwnedHandle.
+struct Search(Handle);
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        // SAFETY: the successful FindFirstFileW call transferred its search to us.
+        unsafe { FindClose(self.0) };
+    }
+}
 
 pub(super) struct RunDirs {
     /// `root/.blaze-spawn`, as the confine is given each run's under it.
@@ -130,6 +141,7 @@ impl RunDirs {
         let find = unsafe { FindFirstFileW(self.wide.as_ptr(), &mut found) };
         self.wide.truncate(at);
         if !find.is_invalid() {
+            let search = Search(find);
             loop {
                 let len =
                     found.cFileName.iter().position(|&it| it == 0).unwrap_or(found.cFileName.len());
@@ -162,12 +174,10 @@ impl RunDirs {
                     self.wide.truncate(at);
                 }
                 // SAFETY: the search `FindFirstFileW` opened, and a buffer to fill.
-                if !unsafe { FindNextFileW(find, &mut found) }.is_true() {
+                if !unsafe { FindNextFileW(search.0, &mut found) }.is_true() {
                     break;
                 }
             }
-            // SAFETY: the search opened above, closed once.
-            unsafe { FindClose(find) };
         }
         self.with_nul(|wide| {
             // SAFETY: a NUL-terminated path.

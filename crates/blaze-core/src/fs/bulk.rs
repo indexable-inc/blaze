@@ -247,8 +247,8 @@ pub(crate) fn each_fd(
         for _ in 0..count {
             let len = rest.first_chunk::<4>().map(|it| u32::from_ne_bytes(*it) as usize);
             let packed = len
-                .filter(|len| *len >= 4 && len % 4 == 0)
-                .and_then(|len| rest.split_at_checked(len));
+                .filter(|&len| len >= 4 && len <= rest.len() && len % 4 == 0)
+                .map(|len| rest.split_at(len));
             let Some((one, after)) = packed else {
                 return Err(failed("an entry that is longer than what the call filled"));
             };

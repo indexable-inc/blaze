@@ -59,6 +59,60 @@ mod unix {
         os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd},
     };
 
+    /// Preserve the filesystem driver's bound on consecutive interruptions.
+    pub(crate) const INTERRUPTS_MOST: u32 = 64;
+
+    fn retry<T, E>(
+        mut call: impl FnMut() -> Result<T, E>,
+        interrupted: impl Fn(&E) -> bool,
+    ) -> Result<T, E> {
+        for _ in 0..INTERRUPTS_MOST {
+            match call() {
+                Err(error) if interrupted(&error) => {}
+                done => return done,
+            }
+        }
+        call()
+    }
+
+    /// For restartable calls only. Never replay close, a partial transfer or a timed wait.
+    pub(crate) fn retry_intr<T>(
+        call: impl FnMut() -> Result<T, blaze_sys::Errno>,
+    ) -> Result<T, blaze_sys::Errno> {
+        retry(call, |error| *error == blaze_sys::Errno::Intr)
+    }
+
+    /// As in `retry_intr`, for calls returning std I/O errors.
+    pub(crate) fn retry_io<T>(call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        retry(call, |error| error.kind() == io::ErrorKind::Interrupted)
+    }
+
+    /// One dlopen reference. Keep it with the resolved symbols, including during setup.
+    #[cfg(target_os = "macos")]
+    pub(crate) struct FrameworkImage(*mut core::ffi::c_void);
+
+    #[cfg(target_os = "macos")]
+    impl FrameworkImage {
+        pub(crate) fn open(path: &'static CStr) -> Option<Self> {
+            use blaze_sys::posix::thread::{self, RtldFlags};
+            // SAFETY: the path is NUL-terminated and the loader flags are valid.
+            let handle = unsafe { thread::dlopen(path.as_ptr(), (RtldFlags::LAZY | RtldFlags::LOCAL).bits()) };
+            if handle.is_null() { None } else { Some(Self(handle)) }
+        }
+
+        pub(crate) fn handle(&self) -> *mut core::ffi::c_void {
+            self.0
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for FrameworkImage {
+        fn drop(&mut self) {
+            // SAFETY: this object owns exactly one successful dlopen reference.
+            unsafe { blaze_sys::posix::thread::dlclose(self.0) };
+        }
+    }
+
     /// `n` of a call that returns -1 and sets `errno` on failure.
     #[cfg(target_os = "macos")]
     fn checked(n: c_int) -> io::Result<c_int> {
@@ -109,7 +163,7 @@ mod unix {
     /// unreaped either way. `ECHILD` (no child `pid`: reaped already) is the caller's to read.
     pub(crate) fn has_exited(pid: pid_t) -> io::Result<bool> {
         let options = proc::WaitFlags::EXITED | proc::WaitFlags::NO_HANG | proc::WaitFlags::NO_WAIT;
-        proc::wait_id(pid, options)
+        retry_intr(|| proc::wait_id(pid, options))
             .map(|child| child.is_some())
             .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
     }
@@ -117,9 +171,9 @@ mod unix {
     /// `O_NONBLOCK` added to `fd`'s status flags.
     pub(crate) fn set_nonblocking(fd: BorrowedFd<'_>) -> io::Result<()> {
         let fd = Fd::new(fd.as_raw_fd());
-        let flags = sys_io::status_flags(fd)
+        let flags = retry_intr(|| sys_io::status_flags(fd))
             .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
-        sys_io::set_status_flags(fd, flags | sys_io::OpenFlags::NONBLOCK)
+        retry_intr(|| sys_io::set_status_flags(fd, flags | sys_io::OpenFlags::NONBLOCK))
             .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
     }
 
@@ -149,13 +203,13 @@ mod unix {
     fn ready_now(fds: &mut [sys_io::PollFd]) -> io::Result<usize> {
         nfds_t::try_from(fds.len())
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        sys_io::poll(fds, Some(blaze_sys::Timespec::ZERO))
+        retry_intr(|| sys_io::poll(fds, Some(blaze_sys::Timespec::ZERO)))
             .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
     }
 
     /// One `read` of `fd` into `into`: how many bytes, 0 at its end.
     pub(crate) fn read(fd: BorrowedFd<'_>, into: &mut [u8]) -> io::Result<usize> {
-        sys_io::read(Fd::new(fd.as_raw_fd()), into)
+        retry_intr(|| sys_io::read(Fd::new(fd.as_raw_fd()), into))
             .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))
     }
 
@@ -176,7 +230,7 @@ mod unix {
         // every descriptor and its writable buffer for this call, which retains neither.
         let slices =
             unsafe { core::slice::from_raw_parts_mut(into.as_mut_ptr().cast(), into.len()) };
-        blaze_sys::posix::io::preadv(blaze_sys::Fd::new(fd.as_raw_fd()), slices, at)
+        retry_intr(|| blaze_sys::posix::io::preadv(blaze_sys::Fd::new(fd.as_raw_fd()), slices, at))
             .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
     }
 
@@ -194,8 +248,15 @@ mod unix {
 
     /// One `write` of `bytes` to `fd`: how many it took.
     pub(crate) fn write(fd: BorrowedFd<'_>, bytes: &[u8]) -> io::Result<usize> {
-        blaze_sys::posix::io::write(blaze_sys::Fd::new(fd.as_raw_fd()), bytes)
-            .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
+        // Stop pipes and eventfds can have a single writer and no later wake.
+        // Retry until a byte was accepted or the error is definitive.
+        loop {
+            match sys_io::write(Fd::new(fd.as_raw_fd()), bytes) {
+                Err(blaze_sys::Errno::Intr) => {}
+                Err(error) => return Err(io::Error::from_raw_os_error(i32::from(error.raw()))),
+                Ok(written) => return Ok(written),
+            }
+        }
     }
 
     /// The `timespec` of `seconds` and `nanos` (below 10^9).
@@ -231,7 +292,7 @@ mod unix {
     pub(crate) fn open_dir(path: &CStr) -> io::Result<OwnedFd> {
         use blaze_sys::posix::io::OpenFlags;
         let flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
-        let fd = blaze_sys::posix::io::open(blaze_sys::Path::new(path), flags, 0)
+        let fd = retry_intr(|| blaze_sys::posix::io::open(blaze_sys::Path::new(path), flags, 0))
             .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))?;
         // SAFETY: into_raw transfers sole ownership of the newly opened directory.
         Ok(unsafe { OwnedFd::from_raw_fd(fd.into_raw()) })
@@ -244,9 +305,9 @@ mod unix {
         let flags = blaze_sys::linux::AtFlags::NO_FOLLOW.bits() as i32;
         #[cfg(target_os = "macos")]
         let flags = blaze_sys::posix::thread::AT_SYMLINK_NOFOLLOW;
-        proc::stat_at(
+        retry_intr(|| proc::stat_at(
             blaze_sys::Fd::new(dir.as_raw_fd()), blaze_sys::Path::new(name), flags,
-        )
+        ))
         .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
     }
 
@@ -345,18 +406,18 @@ mod unix {
         // SAFETY: `dir` is borrowed open, `list` a live `attrlist` the call reads, and `into`
         // room for `into.len()` bytes the call writes and does not keep. No option is set:
         // an entry holds only the attributes its returned set names.
-        let count = checked(unsafe {
+        let count = retry_io(|| checked(unsafe {
             proc::getattrlistbulk(
                 dir.as_raw_fd(), (&raw mut list).cast(), into.as_mut_ptr().cast(), into.len(), 0,
             )
-        })?;
+        }))?;
         usize::try_from(count).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
     }
 
     /// `F_NOCACHE` on `fd`: its reads and writes stay out of the unified buffer cache.
     #[cfg(target_os = "macos")]
     pub(crate) fn no_cache(fd: BorrowedFd<'_>) -> io::Result<()> {
-        blaze_sys::posix::io::set_no_cache(blaze_sys::Fd::new(fd.as_raw_fd()), true)
+        retry_intr(|| blaze_sys::posix::io::set_no_cache(blaze_sys::Fd::new(fd.as_raw_fd()), true))
             .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))
     }
 
@@ -406,13 +467,13 @@ mod unix {
     /// not given).
     pub(crate) fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
         #[cfg(target_os = "linux")]
-        let ends = blaze_sys::linux::pipe2(blaze_sys::linux::PipeFlags::CLOSE_ON_EXEC);
+        let ends = retry_intr(|| blaze_sys::linux::pipe2(blaze_sys::linux::PipeFlags::CLOSE_ON_EXEC));
         #[cfg(not(target_os = "linux"))]
-        let ends = blaze_sys::posix::io::pipe();
+        let ends = retry_intr(sys_io::pipe);
         let (read, write) = ends.map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))?;
         #[cfg(not(target_os = "linux"))]
         for fd in [&read, &write] {
-            blaze_sys::posix::io::set_close_on_exec(fd.fd(), true)
+            retry_intr(|| blaze_sys::posix::io::set_close_on_exec(fd.fd(), true))
                 .map_err(|e| io::Error::from_raw_os_error(i32::from(e.raw())))?;
         }
         // SAFETY: each into_raw transfers sole ownership of one open pipe end.
@@ -452,7 +513,8 @@ mod unix {
         use std::io::Read as _;
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
         let mut bytes = [0u8; 256];
-        let read = std::fs::File::open("/proc/self/statm")?.read(&mut bytes)?;
+        let mut file = std::fs::File::open("/proc/self/statm")?;
+        let read = retry_io(|| file.read(&mut bytes))?;
         let text = core::str::from_utf8(&bytes[..read]).map_err(|_| invalid())?;
         let pages: u64 = text.split_ascii_whitespace().nth(1).and_then(|n| n.parse().ok()).ok_or_else(invalid)?;
         let page = blaze_mem::page_size() as u64;

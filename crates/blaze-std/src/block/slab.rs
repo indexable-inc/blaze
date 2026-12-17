@@ -69,7 +69,7 @@ impl SlabConfig {
 
 #[inline]
 const fn align8(n: u64) -> Option<u64> {
-    n.checked_next_multiple_of(8)
+    blaze_mem::align::checked_align_up_u64(n, 8)
 }
 
 /// Append-only 8-byte-aligned content slab with 4 KiB page-tail buffering.

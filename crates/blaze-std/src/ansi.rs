@@ -48,12 +48,12 @@ impl<'a> Iterator for Segments<'a> {
         let first = *self.rest.as_bytes().first()?;
         if first == 0x1b {
             let len = scan_escape_len(self.rest.as_bytes());
-            let (esc, tail) = self.rest.split_at_checked(len).unwrap_or((self.rest, ""));
+            let (esc, tail) = crate::strx::split_str_at(self.rest, len).unwrap_or((self.rest, ""));
             self.rest = tail;
             return Some(Segment::Escape(esc));
         }
         let next_esc = self.rest.as_bytes().iter().position(|&b| b == 0x1b).unwrap_or(self.rest.len());
-        let (txt, tail) = self.rest.split_at_checked(next_esc).unwrap_or((self.rest, ""));
+        let (txt, tail) = crate::strx::split_str_at(self.rest, next_esc).unwrap_or((self.rest, ""));
         self.rest = tail;
         Some(Segment::Text(txt))
     }

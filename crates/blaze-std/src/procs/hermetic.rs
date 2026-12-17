@@ -41,6 +41,8 @@ use blaze_roots::{Checked, Digest, Full, Mount, Mounts, Outside, RelPath, RootId
 
 use super::{Exit, Spawner};
 use crate::cx::Cx;
+#[cfg(target_os = "linux")]
+use crate::rt::retry_intr;
 
 mod execution;
 pub(crate) mod inode_record;
@@ -485,7 +487,7 @@ impl VerifiedExec {
                 let Some(rem) = chunk.get(written..) else {
                     break;
                 };
-                let w = blaze_sys::linux::write(memfd.fd(), rem)
+                let w = retry_intr(|| blaze_sys::linux::write(memfd.fd(), rem))
                     .map_err(|errno| VerifiedExecError::Os { call: "write (memfd)", errno })?;
                 if w == 0 {
                     return Err(VerifiedExecError::Os { call: "write (memfd short)", errno: blaze_sys::Errno::Io });
@@ -523,7 +525,7 @@ impl VerifiedExec {
     /// Attempts a write directly against the sealed `memfd` (always rejected by the kernel with
     /// `EPERM` once `F_SEAL_WRITE` is installed; exposed for verification tests).
     pub fn try_write_for_test(&self, bytes: &[u8]) -> Result<usize, VerifiedExecError> {
-        blaze_sys::linux::write(self.fd.fd(), bytes)
+        retry_intr(|| blaze_sys::linux::write(self.fd.fd(), bytes))
             .map_err(|errno| VerifiedExecError::Os { call: "write (sealed memfd)", errno })
     }
 

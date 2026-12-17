@@ -305,15 +305,9 @@ impl InterruptGlobal {
         let _writing = self.wake_writers.enter();
         let fd = self.wake_write_fd.load(Ordering::SeqCst);
         if fd >= 0 {
-            let byte = [1u8; 1];
-            // Bounded retry on EINTR only; pipe is O_NONBLOCK so EAGAIN/EPIPE returns immediately.
-            for _ in 0..8 {
-                match blaze_sys::posix::io::write(blaze_sys::Fd::new(fd), &byte) {
-                    Ok(_) | Err(blaze_sys::Errno::Again | blaze_sys::Errno::Pipe) => break,
-                    Err(blaze_sys::Errno::Intr) => continue,
-                    Err(_) => break,
-                }
-            }
+            // EINTR leaves no byte behind. A retry limit can lose the only wake.
+            // The pipe is nonblocking, so a full (already readable) pipe ends the loop.
+            native::write_all_async_safe(blaze_sys::Fd::new(fd), &[1]);
         }
     }
 
@@ -693,11 +687,10 @@ mod native {
         sigaction(signal, Some(&caught)).map(Some)
     }
 
-    /// Async-signal-safe write of all `bytes` to `fd` (bounded retries on `EINTR` / partial write).
+    /// Async-signal-safe write of all `bytes` to `fd`, retrying interruptions and short writes.
     pub(super) fn write_all_async_safe(fd: Fd, bytes: &[u8]) {
         let mut at = 0usize;
-        for _ in 0..32 {
-            let Some(rest) = bytes.get(at..) else { break };
+        while let Some(rest) = bytes.get(at..) {
             if rest.is_empty() {
                 break;
             }
@@ -849,14 +842,15 @@ mod native {
                     });
                 }
             };
-            if let Err(errno) = blaze_sys::posix::io::set_nonblocking(Fd::new(read_fd.as_raw_fd()), true)
-                .and_then(|()| blaze_sys::posix::io::set_nonblocking(Fd::new(write_fd.as_raw_fd()), true))
-            {
-                run_signals::release_holder();
-                return Err(SignalError::Sigaction {
-                    signal: sig::SIGINT,
-                    os: i32::from(errno.raw()),
-                });
+            for end in [&read_fd, &write_fd] {
+                let fd = Fd::new(end.as_raw_fd());
+                if let Err(errno) = crate::raw::retry_intr(|| blaze_sys::posix::io::set_nonblocking(fd, true)) {
+                    run_signals::release_holder();
+                    return Err(SignalError::Sigaction {
+                        signal: sig::SIGINT,
+                        os: i32::from(errno.raw()),
+                    });
+                }
             }
 
             let tty_restore = opts.tty_restore.unwrap_or_else(stderr_is_tty);
@@ -1158,6 +1152,8 @@ pub use self::fault::{
 mod tests {
     use super::*;
     #[cfg(unix)]
+    use crate::raw::retry_intr;
+    #[cfg(unix)]
     use crate::run_signals::{ParentSignals, SignalError};
 
     #[test]
@@ -1175,13 +1171,13 @@ mod tests {
         let state = InterruptGlobal::new();
         let (read, write) = crate::raw::pipe().expect("self-pipe");
         let reader = Fd::new(read.as_raw_fd());
-        io::set_nonblocking(reader, true).expect("nonblocking reader");
+        retry_intr(|| io::set_nonblocking(reader, true)).expect("nonblocking reader");
         state.wake_write_fd.store(write.as_raw_fd(), Ordering::SeqCst);
         state.ring_wake();
-        assert_eq!(io::read(reader, &mut [0]), Ok(1));
+        assert_eq!(retry_intr(|| io::read(reader, &mut [0])), Ok(1));
         state.wake_write_fd.store(-1, Ordering::SeqCst);
         state.ring_wake();
-        assert_eq!(io::read(reader, &mut [0]), Err(Errno::Again));
+        assert_eq!(retry_intr(|| io::read(reader, &mut [0])), Err(Errno::Again));
     }
 
     // Exercise process-global installations within the existing signal test
@@ -1189,8 +1185,7 @@ mod tests {
     #[cfg(unix)]
     fn wake_pin_expires_at_reinstall() {
         use blaze_sys::posix::io::{self, PollEvents, PollFd};
-        use blaze_sys::{Fd, Timespec};
-        use core::time::Duration;
+        use blaze_sys::Fd;
 
         let command = CommandInterrupt::install().expect("install for pin");
         let token = command.token();
@@ -1203,10 +1198,9 @@ mod tests {
         let poller = std::thread::spawn(move || {
             let reader = Fd::new(pin.fd());
             let mut fds = [PollFd::new(reader, PollEvents::IN)];
-            let timeout = Timespec::from_duration(Duration::from_secs(2));
-            assert_eq!(io::poll(&mut fds, Some(timeout)), Ok(1));
+            assert_eq!(crate::raw::poll(&mut fds, 2000).expect("poll wake pipe"), 1);
             assert!(fds[0].found().contains(PollEvents::HUP));
-            assert_eq!(io::read(reader, &mut [0]), Ok(0));
+            assert_eq!(retry_intr(|| io::read(reader, &mut [0])), Ok(0));
             drop(pin);
         });
         drop(command);
@@ -1227,7 +1221,7 @@ mod tests {
         assert!(token.register_child_pid(42).slot.is_none());
         assert!(token.register_child_pgid(42).slot.is_none());
         token.drain_wake();
-        assert_eq!(io::read(Fd::new(next.wake_fd()), &mut [0]), Ok(1));
+        assert_eq!(retry_intr(|| io::read(Fd::new(next.wake_fd()), &mut [0])), Ok(1));
     }
 
     #[cfg(target_os = "macos")]
@@ -1243,7 +1237,7 @@ mod tests {
             loop {
                 match io::write(writer, bytes) {
                     Ok(0) => panic!("zero-length wake write"),
-                    Ok(_) => {}
+                    Ok(_) | Err(Errno::Intr) => {}
                     Err(Errno::Again) => break,
                     Err(error) => panic!("fill wake pipe: {error:?}"),
                 }
@@ -1273,8 +1267,8 @@ mod tests {
         let state = InterruptGlobal::new();
         let (read, write) = crate::raw::pipe().unwrap();
         let reader = Fd::new(read.as_raw_fd());
-        io::set_nonblocking(reader, true).unwrap();
-        io::set_nonblocking(Fd::new(write.as_raw_fd()), true).unwrap();
+        retry_intr(|| io::set_nonblocking(reader, true)).unwrap();
+        retry_intr(|| io::set_nonblocking(Fd::new(write.as_raw_fd()), true)).unwrap();
         state.wake_read_fd.store(read.as_raw_fd(), Ordering::SeqCst);
         state.wake_write_fd.store(write.as_raw_fd(), Ordering::SeqCst);
         assert!(!state.request_foreground(InterruptGlobal::TERMINATE));
@@ -1282,7 +1276,7 @@ mod tests {
         assert!(state.request_foreground(InterruptGlobal::TERMINATE));
         state.ring_wake();
         state.drain_wake();
-        assert_eq!(io::read(reader, &mut [0u8; 1]), Ok(1));
+        assert_eq!(retry_intr(|| io::read(reader, &mut [0u8; 1])), Ok(1));
         assert_eq!(state.wake_readers.0.load(Ordering::SeqCst), 0);
         assert_eq!(state.wake_writers.0.load(Ordering::SeqCst), 0);
         state.mode.store(SignalMode::Command as u8, Ordering::SeqCst);
@@ -1625,12 +1619,21 @@ mod tests {
             if forked_pid == 0 {
                 // Child process: redirect stderr -> err_w, tell parent ready, then spin ignoring
                 // 1st SIGINT cancellation to prove 2nd SIGINT force-aborts!
-                let _ = blaze_sys::posix::io::dup2(Fd::new(err_w.as_raw_fd()), Fd::new(2));
-                let ready_byte = [b'R'; 1];
-                let _ = blaze_sys::posix::io::write(Fd::new(ready_w.as_raw_fd()), &ready_byte);
+                loop {
+                    match blaze_sys::posix::io::dup2(Fd::new(err_w.as_raw_fd()), Fd::new(2)) {
+                        Ok(_) => break,
+                        Err(blaze_sys::Errno::Intr) => continue,
+                        Err(_) => sig::exit_now(1),
+                    }
+                }
+                native::write_all_async_safe(Fd::new(ready_w.as_raw_fd()), b"R");
                 loop {
                     let mut p = [PollFd::new(Fd::new(ready_r.as_raw_fd()), PollEvents::IN)];
-                    let _ = blaze_sys::posix::io::poll(&mut p, Some(child_poll_timeout));
+                    match blaze_sys::posix::io::poll(&mut p, Some(child_poll_timeout)) {
+                        Ok(0) | Err(blaze_sys::Errno::Intr) => {}
+                        Ok(_) if p[0].found() == PollEvents::IN => {}
+                        Ok(_) | Err(_) => sig::exit_now(1),
+                    }
                 }
             }
 
@@ -1640,7 +1643,8 @@ mod tests {
             drop(ready_w);
             drop(err_w);
             let mut rb = [0u8; 1];
-            let got = blaze_sys::posix::io::read(Fd::new(ready_r.as_raw_fd()), &mut rb).expect("read ready");
+            let got = retry_intr(|| blaze_sys::posix::io::read(Fd::new(ready_r.as_raw_fd()), &mut rb))
+                .expect("read ready");
             assert_eq!(got, 1);
             assert_eq!(rb[0], b'R');
 
@@ -1653,9 +1657,11 @@ mod tests {
             let t_abort = Instant::now();
             sig::kill(forked_pid, sig::SIGINT).expect("2nd SIGINT");
 
-            let (_, status) = blaze_sys::posix::proc::wait_pid(forked_pid, blaze_sys::posix::proc::WaitFlags::NONE)
-                .expect("waitpid forked child")
-                .expect("child exited");
+            let (_, status) = retry_intr(|| {
+                blaze_sys::posix::proc::wait_pid(forked_pid, blaze_sys::posix::proc::WaitFlags::NONE)
+            })
+            .expect("waitpid forked child")
+            .expect("child exited");
             let abort_elapsed = t_abort.elapsed();
             assert!(
                 abort_elapsed < Duration::from_secs(2),
@@ -1663,7 +1669,8 @@ mod tests {
             );
             // Read stderr pipe BEFORE asserting so any child diagnostic is visible on failure.
             let mut err_buf = [0u8; 512];
-            let n = blaze_sys::posix::io::read(Fd::new(err_r.as_raw_fd()), &mut err_buf).unwrap_or(0);
+            let n = retry_intr(|| blaze_sys::posix::io::read(Fd::new(err_r.as_raw_fd()), &mut err_buf))
+                .expect("read child's stderr");
             let err_bytes = &err_buf[..n];
             assert_eq!(
                 status.signal(),

@@ -10,8 +10,10 @@
 //! Busy | Searching -W-> Parked           nothing found: going to sleep
 //! Parked -W-> Busy                       woke (deadline, or work seen at the re-check)
 //! Parked -O-> Searching                  a spawn's wake: the waker counts it as a searcher
-//! Parked | Searching -O-> Reserved       `must_overlap` handed it a task (its mailbox)
-//! Reserved -W-> Busy                     it took its mailbox
+//! Parked -O-> Busy -W-> Searching        a pinned wake: the worker counts itself on return
+//! Parked -O-> Reserved                   `must_overlap` handed it a task (its mailbox)
+//! Searching -O-> ReservedSearching       same, with a search count still to give back
+//! Reserved | ReservedSearching -W-> Busy it took its mailbox
 //! ```
 //!
 //! **A worker whose thread has not started is parked** ([`Idle::unstarted`]): the pool starts
@@ -21,7 +23,7 @@
 //! has none (`Pool::rouse`, once a worker by a compare-and-swap); the thread's first act is
 //! [`Idle::back`], the step after a park. A wake's order puts the started workers first
 //! (`Pool::wake_order`), so a new thread starts only when no started worker is parked. So a task published before the worker's thread exists is found
-//! as one published while it slept: no wake is lost and the protocol has no fifth state.
+//! as one published while it slept.
 //!
 //! Every move out of `Searching` or `Parked` is a compare-and-swap, since another thread may
 //! move it to `Reserved` at the same moment; a move out of `Busy` or `Reserved` is the worker's
@@ -66,6 +68,7 @@ const BUSY: u32 = 0;
 const SEARCHING: u32 = 1;
 const PARKED: u32 = 2;
 const RESERVED: u32 = 3;
+const RESERVED_SEARCHING: u32 = 4;
 
 /// A planted bug for the model's control (rule 53).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,7 +113,7 @@ impl Mark {
     /// Whether `must_overlap` handed it a task. `Acquire`: the mailbox was written before the
     /// reservation's compare-and-swap.
     pub(crate) fn reserved(&self) -> bool {
-        self.state.load(Ordering::Acquire) == RESERVED
+        matches!(self.state.load(Ordering::Acquire), RESERVED | RESERVED_SEARCHING)
     }
 
     /// The worker took its mailbox: busy again. Its own move, out of `Reserved`.
@@ -270,7 +273,15 @@ impl Idle {
                 self.parked.0.fetch_sub(1, Ordering::SeqCst);
                 if restore_search { Woke::Searching } else { Woke::Itself }
             }
-            Err(SEARCHING) => Woke::Searching,
+            // A reservation can race a wake before the worker returns from park.
+            // Keep its search count until the worker sees the mailbox and leaves search.
+            Err(SEARCHING | RESERVED_SEARCHING) => Woke::Searching,
+            Err(BUSY) => {
+                // A pinned wake. Count before publishing SEARCHING, as in begin_search.
+                self.searching.0.fetch_add(1, Ordering::SeqCst);
+                mark.state.store(SEARCHING, Ordering::SeqCst);
+                Woke::Searching
+            }
             Err(RESERVED) => Woke::Reserved,
             Err(other) => unreachable!("bstd::task::idle: a parked worker's mark was moved to {other}"),
         };
@@ -452,15 +463,15 @@ impl Idle {
     }
 
     /// The second half of a spawn onto one worker's own queue (its pinned queue): the fence,
-    /// then whether to unpark it, its mark moved `Parked -> Searching` and counted a searcher.
+    /// then whether to unpark it. Claim it as busy until it counts itself in leave_park_at.
+    /// A worker can return before this waker finishes, even without an unpark.
     /// A worker that is busy or searching looks at its pinned queue before anything else.
     pub(crate) fn wake_this(&self, mark: &Mark) -> bool {
         fence(Ordering::SeqCst);
-        if mark.state.compare_exchange(PARKED, SEARCHING, Ordering::SeqCst, Ordering::Relaxed).is_err() {
+        if mark.state.compare_exchange(PARKED, BUSY, Ordering::SeqCst, Ordering::Relaxed).is_err() {
             return false;
         }
         self.parked.0.fetch_sub(1, Ordering::SeqCst);
-        self.searching.0.fetch_add(1, Ordering::SeqCst);
         true
     }
 
@@ -473,7 +484,7 @@ impl Idle {
             self.parked.0.fetch_sub(1, Ordering::SeqCst);
             return true;
         }
-        mark.state.compare_exchange(SEARCHING, RESERVED, Ordering::SeqCst, Ordering::Relaxed).is_ok()
+        mark.state.compare_exchange(SEARCHING, RESERVED_SEARCHING, Ordering::SeqCst, Ordering::Relaxed).is_ok()
     }
 
     /// Whether the mark is free to reserve now: searching or parked (one look).
@@ -1142,6 +1153,25 @@ mod bitmap_tests {
         assert!(planted.to_park_at(0, &mark_p, true));
         assert_eq!(planted.abort_park_at(0, &mark_p, true), Woke::Itself);
         assert_eq!(planted.counts(), (0, 0));
+    }
+
+    #[test]
+    fn reservation_between_wake_and_return_preserves_search_count() {
+        let idle = Idle::unstarted_for(1, 1, IdlePlant::None);
+        let mark = Mark::unstarted();
+        assert_eq!(idle.wake_one_bitmap(1, 0, 1, |_| 0, |_| Some(&mark)), Some(0));
+        assert!(idle.reserve(&mark));
+        assert_eq!(idle.back_at(0, &mark), Woke::Searching);
+        assert!(mark.reserved());
+        assert!(idle.leave_search());
+        mark.took_mailbox();
+        assert_eq!(idle.counts(), (0, 0));
+        assert!(idle.to_park_at(0, &mark, false));
+        assert!(idle.wake_this(&mark));
+        assert_eq!(idle.counts(), (0, 0));
+        assert_eq!(idle.back_at(0, &mark), Woke::Searching);
+        assert_eq!(idle.found(&mark), (true, true));
+        assert_eq!(idle.counts(), (0, 0));
     }
 
     #[test]

@@ -214,8 +214,8 @@ mod os {
     use std::{ffi::OsString, os::windows::ffi::OsStringExt as _, path::PathBuf};
 
     use blaze_sys::windows::{
-        Handle,
-        foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_OUTOFMEMORY, GetLastError},
+        Handle, OwnedHandle,
+        foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_OUTOFMEMORY, GetLastError},
         security::{GetUserProfileDirectoryW, TOKEN_QUERY},
         threading::{GetCurrentProcess, OpenProcessToken},
     };
@@ -233,36 +233,33 @@ mod os {
         if !unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) }.is_true() {
             return Err(failed("OpenProcessToken"));
         }
-        let dir = (|| {
-            let mut len: u32 = 0;
-            // SAFETY: a null buffer with a zero length is the documented way to ask for the
-            // length: the call fails with ERROR_INSUFFICIENT_BUFFER and writes it to `len`.
-            let asked = unsafe { GetUserProfileDirectoryW(token, core::ptr::null_mut(), &raw mut len) };
-            // SAFETY: as in `failed`.
-            if asked.is_true() || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || len == 0 {
-                return Err(failed("GetUserProfileDirectoryW"));
-            }
-            let no_room = || NoRecord::Profile { call: "GetUserProfileDirectoryW", code: ERROR_OUTOFMEMORY };
-            let units = usize::try_from(len).map_err(|_| no_room())?;
-            // alloc: once per ask, only when no variable names the home
-            let mut buffer = Vec::new();
-            buffer.try_reserve_exact(units).map_err(|_| no_room())?;
-            buffer.resize(units, 0u16);
-            // SAFETY: `buffer` has `len` units, which the call is told; it writes at most that
-            // many, NUL-terminated.
-            if !unsafe { GetUserProfileDirectoryW(token, buffer.as_mut_ptr(), &raw mut len) }
-                .is_true()
-            {
-                return Err(failed("GetUserProfileDirectoryW"));
-            }
-            let Some(end) = buffer.iter().position(|&it| it == 0).filter(|&end| end > 0) else {
-                return Err(NoRecord::Profile { call: "GetUserProfileDirectoryW", code: 0 });
-            };
-            Ok(PathBuf::from(OsString::from_wide(&buffer[..end])))
-        })();
-        // SAFETY: `token` was opened above and is closed once, here.
-        unsafe { CloseHandle(token) };
-        dir
+        // SAFETY: OpenProcessToken transferred a new, exclusively owned kernel handle.
+        let token = unsafe { OwnedHandle::from_raw(token) };
+        let mut len: u32 = 0;
+        // SAFETY: a null buffer with a zero length is the documented way to ask for the
+        // length: the call fails with ERROR_INSUFFICIENT_BUFFER and writes it to `len`.
+        let asked = unsafe { GetUserProfileDirectoryW(token.handle(), core::ptr::null_mut(), &raw mut len) };
+        // SAFETY: as in `failed`.
+        if asked.is_true() || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || len == 0 {
+            return Err(failed("GetUserProfileDirectoryW"));
+        }
+        let no_room = || NoRecord::Profile { call: "GetUserProfileDirectoryW", code: ERROR_OUTOFMEMORY };
+        let units = usize::try_from(len).map_err(|_| no_room())?;
+        // alloc: once per ask, only when no variable names the home
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(units).map_err(|_| no_room())?;
+        buffer.resize(units, 0u16);
+        // SAFETY: `buffer` has `len` units, which the call is told; it writes at most that
+        // many, NUL-terminated.
+        if !unsafe { GetUserProfileDirectoryW(token.handle(), buffer.as_mut_ptr(), &raw mut len) }
+            .is_true()
+        {
+            return Err(failed("GetUserProfileDirectoryW"));
+        }
+        let Some(end) = buffer.iter().position(|&it| it == 0).filter(|&end| end > 0) else {
+            return Err(NoRecord::Profile { call: "GetUserProfileDirectoryW", code: 0 });
+        };
+        Ok(PathBuf::from(OsString::from_wide(&buffer[..end])))
     }
 }
 

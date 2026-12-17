@@ -43,19 +43,25 @@ fn command() -> Command {
 /// A connected pair of Unix stream sockets, both closed on exec.
 fn socket_pair() -> (OwnedFd, OwnedFd) {
     use blaze_sys::posix::net::{AF_UNIX, SOCK_STREAM, socketpair};
-    let ends = socketpair(AF_UNIX, SOCK_STREAM, 0).expect("socketpair");
-    for end in ends {
-        crate::net::set_cloexec(end.raw()).expect("FD_CLOEXEC on a socket end");
+    #[cfg(target_os = "linux")]
+    let kind = SOCK_STREAM | blaze_sys::posix::net::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let kind = SOCK_STREAM;
+    let ends = crate::raw::retry_intr(|| socketpair(AF_UNIX, kind, 0)).expect("socketpair");
+    // SAFETY: both descriptors are freshly returned and each is adopted once before any assertion.
+    let pair = unsafe { (OwnedFd::from_raw_fd(ends[0].raw()), OwnedFd::from_raw_fd(ends[1].raw())) };
+    #[cfg(not(target_os = "linux"))]
+    for end in [&pair.0, &pair.1] {
+        crate::net::set_cloexec(end.as_raw_fd()).expect("FD_CLOEXEC on a socket end");
     }
-    // SAFETY: the call made both; each owned once from here.
-    unsafe { (OwnedFd::from_raw_fd(ends[0].raw()), OwnedFd::from_raw_fd(ends[1].raw())) }
+    pair
 }
 
 /// `bytes` written whole to `fd`.
 fn write_all(fd: &OwnedFd, bytes: &[u8]) {
     let mut at = 0;
     while at < bytes.len() {
-        let wrote = blaze_sys::posix::io::write(Fd::new(fd.as_raw_fd()), &bytes[at..]).expect("write");
+        let wrote = crate::raw::retry_intr(|| blaze_sys::posix::io::write(Fd::new(fd.as_raw_fd()), &bytes[at..])).expect("write");
         assert!(wrote > 0, "write took nothing");
         at += wrote;
     }
@@ -73,7 +79,7 @@ fn read_line(fd: &OwnedFd) -> Vec<u8> {
             other => panic!("no echo from the child by 5 s: {other:?}"),
         }
         let mut chunk = [0u8; 64];
-        let got = blaze_sys::posix::io::read(Fd::new(fd.as_raw_fd()), &mut chunk);
+        let got = crate::raw::retry_intr(|| blaze_sys::posix::io::read(Fd::new(fd.as_raw_fd()), &mut chunk));
         let got = got.unwrap_or_else(|errno| panic!("read: the socket failed ({errno:?})"));
         assert!(got > 0, "read: the socket ended");
         line.extend_from_slice(&chunk[..got]);

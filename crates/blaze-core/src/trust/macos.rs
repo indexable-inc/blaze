@@ -19,7 +19,8 @@ use core::{
     ffi::{CStr, c_char, c_void},
 };
 
-use blaze_sys::posix::thread::{self, RtldFlags};
+use blaze_sys::posix::thread;
+use crate::raw::FrameworkImage;
 
 use super::{Looked, Place, Roots, TrustError, Why};
 
@@ -43,6 +44,8 @@ const RESULT_DENY: i32 = 3;
 /// The calls, found once ([`Frameworks::get`]); each type is the symbol's as its header
 /// declares it.
 struct Frameworks {
+    /// Keep the loaded images alive for as long as their symbols.
+    _images: [FrameworkImage; 2],
     array_get_count: unsafe extern "C" fn(CfRef) -> isize,
     array_get_value_at_index: unsafe extern "C" fn(CfRef, isize) -> CfRef,
     dictionary_get_value: unsafe extern "C" fn(CfRef, CfRef) -> CfRef,
@@ -63,7 +66,7 @@ struct Frameworks {
 }
 
 // SAFETY: function pointers and the addresses of two constants the frameworks never write;
-// both frameworks stay loaded for the life of the process (never `dlclose`d).
+// the static cache owns both images for the life of the process.
 unsafe impl Send for Frameworks {}
 // SAFETY: as above.
 unsafe impl Sync for Frameworks {}
@@ -75,8 +78,10 @@ impl Frameworks {
     }
 
     fn load() -> Result<Frameworks, Looked> {
-        let cf = open(CORE_FOUNDATION, "CoreFoundation.framework")?;
-        let sec = open(SECURITY, "Security.framework")?;
+        let foundation = open(CORE_FOUNDATION, "CoreFoundation.framework")?;
+        let security = open(SECURITY, "Security.framework")?;
+        let cf = foundation.handle();
+        let sec = security.handle();
         let cfs = "CoreFoundation.framework";
         let secs = "Security.framework";
         // SAFETY: each type is the symbol's as the header declares it (the struct's doc).
@@ -98,6 +103,7 @@ impl Frameworks {
                 policy_copy_properties: symbol(sec, secs, c"SecPolicyCopyProperties")?,
                 policy_oid: symbol(sec, secs, c"kSecPolicyOid")?,
                 policy_apple_ssl: symbol(sec, secs, c"kSecPolicyAppleSSL")?,
+                _images: [security, foundation],
             })
         }
     }
@@ -153,13 +159,8 @@ impl Drop for Owned<'_> {
     }
 }
 
-fn open(path: &'static CStr, name: &'static str) -> Result<*mut c_void, Looked> {
-    // SAFETY: a NUL-terminated path; the handle is never closed, so what it gives stays valid.
-    let handle = unsafe { thread::dlopen(path.as_ptr(), (RtldFlags::LAZY | RtldFlags::LOCAL).bits()) };
-    match handle.is_null() {
-        true => Err(Looked { place: Place::System(name), why: Why::Missing { symbol: None } }),
-        false => Ok(handle),
-    }
+fn open(path: &'static CStr, name: &'static str) -> Result<FrameworkImage, Looked> {
+    FrameworkImage::open(path).ok_or(Looked { place: Place::System(name), why: Why::Missing { symbol: None } })
 }
 
 /// # Safety
@@ -170,7 +171,7 @@ unsafe fn symbol<F: Copy>(handle: *mut c_void, framework: &'static str, name: &'
         assert!(size_of::<F>() == size_of::<*mut c_void>(), "a symbol is one address");
         assert!(align_of::<F>() == align_of::<*mut c_void>(), "a symbol has pointer alignment");
     }
-    // SAFETY: a handle `open` returned, never closed, and a NUL-terminated name.
+    // SAFETY: a live image from `open` and a NUL-terminated name.
     let found = unsafe { thread::dlsym(handle, name.as_ptr()) };
     if found.is_null() {
         let symbol = name.to_str().ok();

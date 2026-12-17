@@ -197,7 +197,7 @@ pub(super) struct Hot {
     pub flags: u8,
     /// The links asked of the kernel whose last completion is not in yet, a bit each.
     pub links: u8,
-    /// Which of its steps a request on a path is at (`super::files`); 0 for any other.
+    /// The step of a path request, or the writability wait after an interrupted connect.
     pub phase: u8,
     /// Notifications of zero-copy sends the kernel still owes it: one per send asked, so a
     /// send cut short many times owes many at once.

@@ -24,6 +24,7 @@ use blaze_sys::{Errno, Fd, Path as SysPath};
 use super::io::{BlockIo, BlockIoExt, PAGE_BYTES, check_page_buffer};
 use super::raw::{Cache, RawFacts};
 use super::{Aligned, AlignedMut, BlockError, BlockKind, BlockOp, Blocks, DeviceFacts, Lba, Range};
+use crate::rt::retry_intr;
 
 /// `IORING_OP_FSYNC` (linux/io_uring.h).
 const IORING_OP_FSYNC: u8 = 3;
@@ -140,7 +141,7 @@ extern "C" fn abort_dma_inflight(raw_errno: u16) -> ! {
 
 /// Probes optional kernel `STATX_WRITE_ATOMIC` bounds without swallowing unexpected I/O errors.
 fn probe_atomic_bounds(fd: Fd, device: &DirName) -> Result<Option<(u32, u32)>, BlockError> {
-    match atomic_write_bounds(fd) {
+    match retry_intr(|| atomic_write_bounds(fd)) {
         Ok(bounds) => Ok(bounds),
         Err(Errno::NoSys | Errno::OpNotSupp | Errno::Perm) => Ok(None),
         Err(e) => Err(sys_err(device, BlockOp::Open, None, "statx(STATX_WRITE_ATOMIC)", e)),
@@ -171,10 +172,10 @@ impl DirectIo {
             });
         }
         let flags = OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::DIRECT | OpenFlags::CLOSE_ON_EXEC;
-        let data_fd = openat(linux::CWD, path, flags, 0o644)
+        let data_fd = retry_intr(|| openat(linux::CWD, path, flags, 0o644))
             .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "openat(O_DIRECT)", e))?;
 
-        let st = linux::task::fstat(data_fd.fd())
+        let st = retry_intr(|| linux::task::fstat(data_fd.fd()))
             .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "fstat", e))?;
         let current_bytes = u64::try_from(st.st_size).map_err(|_| BlockError {
             device: DirName::Root,
@@ -190,11 +191,11 @@ impl DirectIo {
         })?;
         let target_bytes = current_bytes.max(min_bytes);
         if target_bytes > current_bytes {
-            fallocate(data_fd.fd(), FallocateFlags::NONE, current_bytes, target_bytes - current_bytes)
+            retry_intr(|| fallocate(data_fd.fd(), FallocateFlags::NONE, current_bytes, target_bytes - current_bytes))
                 .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "fallocate", e))?;
-            ftruncate(data_fd.fd(), target_bytes)
+            retry_intr(|| ftruncate(data_fd.fd(), target_bytes))
                 .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "ftruncate", e))?;
-            linux::fdatasync(data_fd.fd())
+            retry_intr(|| linux::fdatasync(data_fd.fd()))
                 .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "fdatasync", e))?;
         }
 
@@ -221,7 +222,7 @@ impl DirectIo {
     /// via `BLKSSZGET`/`BLKPBSZGET`/`BLKGETSIZE64`/`statx`/`sysfs`, and attaches an `io_uring`.
     pub fn open_block_device(path: SysPath<'_>) -> Result<Self, BlockError> {
         let flags = OpenFlags::READ_WRITE | OpenFlags::DIRECT | OpenFlags::CLOSE_ON_EXEC;
-        let data_fd = openat(linux::CWD, path, flags, 0)
+        let data_fd = retry_intr(|| openat(linux::CWD, path, flags, 0))
             .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "openat(O_DIRECT raw)", e))?;
         let (raw_facts, atomic_bounds): (RawFacts, Option<(u32, u32)>) = query_raw_facts(data_fd.fd())?;
         let facts = raw_facts.facts(Cache::Direct).map_err(|kind| BlockError {
@@ -535,20 +536,22 @@ impl BlockIoExt for DirectIo {
 }
 
 fn query_raw_facts(fd: Fd) -> Result<(RawFacts, Option<(u32, u32)>), BlockError> {
-    let logical = block_logical(fd).map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "BLKSSZGET", e))?;
-    let physical = block_physical(fd).ok();
-    let bytes = block_size(fd).map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "BLKGETSIZE64", e))?;
+    let logical = retry_intr(|| block_logical(fd))
+        .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "BLKSSZGET", e))?;
+    let physical = retry_intr(|| block_physical(fd)).ok();
+    let bytes = retry_intr(|| block_size(fd))
+        .map_err(|e| sys_err(&DirName::Root, BlockOp::Open, None, "BLKGETSIZE64", e))?;
     let atomic_bounds: Option<(u32, u32)> = probe_atomic_bounds(fd, &DirName::Root)?;
     let atomic_max: Option<u32> = atomic_bounds.map(|(_, max)| max);
 
     let mut queue = None;
     let mut write_back = None;
-    if let Ok(nums) = block_numbers(fd) {
+    if let Ok(nums) = retry_intr(|| block_numbers(fd)) {
         let mut buf = [0u8; 64];
-        if let Ok(n) = sysfs_queue(nums, QueueFact::Requests, &mut buf) {
+        if let Ok(n) = retry_intr(|| sysfs_queue(nums, QueueFact::Requests, &mut buf)) {
             queue = parse_ascii_u32(&buf[..n]);
         }
-        if let Ok(n) = sysfs_queue(nums, QueueFact::WriteCache, &mut buf) {
+        if let Ok(n) = retry_intr(|| sysfs_queue(nums, QueueFact::WriteCache, &mut buf)) {
             let line = &buf[..n];
             if line == b"write through" {
                 write_back = Some(false);

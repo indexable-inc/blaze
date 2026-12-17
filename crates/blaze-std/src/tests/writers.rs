@@ -190,23 +190,23 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
             Step::Read => {
                 // Invariant 3.
                 for (name, path_of) in NAMED.iter().enumerate() {
-                    if let Some(got) = read(&cx, &dir, path_of)?
-                        && got != content(name)
-                    {
-                        return Err(format!(
-                            "step {at}: a reader found {path_of} holding {} bytes, not its {}",
-                            got.len(),
-                            content(name).len()
-                        ));
+                    if let Some(got) = read(&cx, &dir, path_of)? {
+                        if got != content(name) {
+                            return Err(format!(
+                                "step {at}: a reader found {path_of} holding {} bytes, not its {}",
+                                got.len(),
+                                content(name).len()
+                            ));
+                        }
                     }
                 }
-                if let Some(got) = read(&cx, &dir, BOOT)?
-                    && !mutables.contains(&got)
-                {
-                    return Err(format!(
-                        "step {at}: a reader found {BOOT} holding {} bytes that no writer published whole",
-                        got.len()
-                    ));
+                if let Some(got) = read(&cx, &dir, BOOT)? {
+                    if !mutables.contains(&got) {
+                        return Err(format!(
+                            "step {at}: a reader found {BOOT} holding {} bytes that no writer published whole",
+                            got.len()
+                        ));
+                    }
                 }
             }
             Step::Cut => {

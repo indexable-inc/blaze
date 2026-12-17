@@ -1870,29 +1870,37 @@ pub(crate) struct NativeRootDir {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const ROOT_PATH_MAX: usize = 4096;
 
+/// Match the filesystem driver's bound on consecutive interruptions. Only for
+/// restartable calls. Never replay close, timed waits or partial transfers.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn retry_intr<T>(mut call: impl FnMut() -> Result<T, blaze_sys::Errno>) -> Result<T, blaze_sys::Errno> {
+    for _ in 0..64 {
+        match call() {
+            Err(blaze_sys::Errno::Intr) => {}
+            result => return result,
+        }
+    }
+    call()
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn fd_dev_ino(fd: blaze_sys::Fd) -> Result<(u64, u64), blaze_sys::Errno> {
+    let st = retry_intr(|| blaze_sys::posix::proc::stat_fd(fd))?;
     #[cfg(target_os = "linux")]
-    {
-        let st = blaze_sys::linux::task::fstat(fd)?;
-        Ok((st.st_dev, st.st_ino))
-    }
+    let dev = st.st_dev;
     #[cfg(target_os = "macos")]
-    #[expect(unsafe_code, reason = "POSIX `fstat` FFI on an open descriptor with its SAFETY comment")]
-    {
-        let mut st = blaze_sys::posix::proc::stat::zeroed();
-        // SAFETY: `fstat` writes to valid mutable `stat` buffer for open descriptor `fd`.
-        let rc = unsafe { blaze_sys::posix::proc::fstat(fd.raw(), core::ptr::addr_of_mut!(st)) };
-        if rc != 0 {
-            return Err(blaze_sys::Errno::Io);
-        }
-        let dev = u64::try_from(st.st_dev).map_err(|_| blaze_sys::Errno::Overflow)?;
-        Ok((dev, st.st_ino))
-    }
+    let dev = u64::try_from(st.st_dev).map_err(|_| blaze_sys::Errno::Overflow)?;
+    Ok((dev, st.st_ino))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl NativeRootDir {
+    fn open_root(cstr: &core::ffi::CStr) -> Result<blaze_sys::posix::io::OwnedFd, blaze_sys::Errno> {
+        use blaze_sys::posix::io::{CWD, OpenFlags, openat};
+        let flags = OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
+        retry_intr(|| openat(CWD, blaze_sys::Path::new(cstr), flags, 0))
+    }
+
     /// Pins `root` (if it exists yet) for the world being made; `alloc` is that world's heap
     /// (its shared handle), what every lock's shared state over this root is made in.
     pub(crate) fn open(root: &RootPath, alloc: blaze_own::SharedAlloc<'static>) -> Result<Self, blaze_sys::Errno> {
@@ -1909,9 +1917,8 @@ impl NativeRootDir {
         cpath.get_mut(..raw.len()).ok_or(blaze_sys::Errno::NameTooLong)?.copy_from_slice(raw);
         let cstr = core::ffi::CStr::from_bytes_with_nul(cpath.get(..cpath_len).ok_or(blaze_sys::Errno::NameTooLong)?)
             .map_err(|_| blaze_sys::Errno::Inval)?;
-        let flags = blaze_sys::posix::io::OpenFlags::DIRECTORY | blaze_sys::posix::io::OpenFlags::CLOSE_ON_EXEC;
         let opened = self::std::sync::OnceLock::new();
-        match blaze_sys::posix::io::openat(blaze_sys::posix::io::CWD, blaze_sys::Path::new(cstr), flags, 0) {
+        match Self::open_root(cstr) {
             Ok(fd) => {
                 let (dev, ino) = fd_dev_ino(fd.fd())?;
                 // A fresh cell: the set cannot find it set.
@@ -1951,8 +1958,7 @@ impl NativeRootDir {
 
     fn verify_unchanged_against(&self, expected: &OpenedRootDir) -> Result<(), LockFault> {
         let cstr = self.cpath()?;
-        let flags = blaze_sys::posix::io::OpenFlags::DIRECTORY | blaze_sys::posix::io::OpenFlags::CLOSE_ON_EXEC;
-        let cur = blaze_sys::posix::io::openat(blaze_sys::posix::io::CWD, blaze_sys::Path::new(cstr), flags, 0)
+        let cur = Self::open_root(cstr)
             .map_err(|e| lock_err_errno(LockStep::VerifyRootOpen, e))?;
         let (cur_dev, cur_ino) = fd_dev_ino(cur.fd()).map_err(|e| lock_err_errno(LockStep::VerifyRootStat, e))?;
         if cur_dev != expected.dev || cur_ino != expected.ino {
@@ -1970,8 +1976,7 @@ impl NativeRootDir {
             return Ok(opened);
         }
         let cstr = self.cpath()?;
-        let flags = blaze_sys::posix::io::OpenFlags::DIRECTORY | blaze_sys::posix::io::OpenFlags::CLOSE_ON_EXEC;
-        let fd = blaze_sys::posix::io::openat(blaze_sys::posix::io::CWD, blaze_sys::Path::new(cstr), flags, 0)
+        let fd = Self::open_root(cstr)
             .map_err(|e| lock_err_errno(LockStep::OpenRoot, e))?;
         let (dev, ino) = fd_dev_ino(fd.fd()).map_err(|e| lock_err_errno(LockStep::StatRoot, e))?;
         // Another lock may have pinned it between the `get` and here: its pin stands, ours
@@ -2436,7 +2441,7 @@ impl LockBackend<blaze_sys::posix::io::OwnedFd> for RealRetireBackend {
     }
 
     fn unlock_and_close(&self, fd: blaze_sys::posix::io::OwnedFd) -> Result<(), LockFault> {
-        let res = blaze_sys::posix::io::flock(fd.fd(), blaze_sys::posix::io::LockOp::UNLOCK)
+        let res = retry_intr(|| blaze_sys::posix::io::flock(fd.fd(), blaze_sys::posix::io::LockOp::UNLOCK))
             .map_err(|e| lock_err_errno(LockStep::Unlock, e));
         drop(fd);
         res
@@ -2735,14 +2740,14 @@ fn open_dir_beneath_no_symlink(
     use blaze_sys::linux::{OpenFlags, OpenHow, Resolve, mkdirat, openat2};
     let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
     let how = OpenHow::new(OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC, 0, resolve);
-    with_component_cstr(part, |cpath| match openat2(parent, cpath, &how) {
+    with_component_cstr(part, |cpath| match retry_intr(|| openat2(parent, cpath, &how)) {
         Ok(fd) => Ok(fd),
         Err(blaze_sys::Errno::NoEnt) => {
-            match mkdirat(parent, cpath, 0o755) {
+            match retry_intr(|| mkdirat(parent, cpath, 0o755)) {
                 Ok(()) | Err(blaze_sys::Errno::Exist) => {}
                 Err(errno) => return Err(lock_err_errno(LockStep::MakeParent, errno)),
             }
-            openat2(parent, cpath, &how).map_err(|e| lock_err_errno(LockStep::OpenParent,e))
+            retry_intr(|| openat2(parent, cpath, &how)).map_err(|e| lock_err_errno(LockStep::OpenParent, e))
         }
         Err(errno) => Err(lock_err_errno(LockStep::OpenParent,errno)),
     })
@@ -2763,14 +2768,14 @@ fn open_dir_beneath_no_symlink(
 ) -> Result<blaze_sys::posix::io::OwnedFd, LockFault> {
     use blaze_sys::posix::io::{OpenFlags, mkdirat, openat};
     let flags = locked_open_flags() | OpenFlags::DIRECTORY;
-    with_component_cstr(part, |cpath| match openat(parent, cpath, flags, 0) {
+    with_component_cstr(part, |cpath| match retry_intr(|| openat(parent, cpath, flags, 0)) {
         Ok(fd) => Ok(fd),
         Err(blaze_sys::Errno::NoEnt) => {
-            match mkdirat(parent, cpath, 0o755) {
+            match retry_intr(|| mkdirat(parent, cpath, 0o755)) {
                 Ok(()) | Err(blaze_sys::Errno::Exist) => {}
                 Err(errno) => return Err(lock_err_errno(LockStep::MakeParent, errno)),
             }
-            openat(parent, cpath, flags, 0).map_err(|e| lock_err_errno(LockStep::OpenParent,e))
+            retry_intr(|| openat(parent, cpath, flags, 0)).map_err(|e| lock_err_errno(LockStep::OpenParent, e))
         }
         Err(errno) => Err(lock_err_errno(LockStep::OpenParent,errno)),
     })
@@ -2786,7 +2791,7 @@ fn open_leaf_beneath_no_symlink(
     let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
     let how = OpenHow::new(flags, 0o600, resolve);
     with_component_cstr(leaf, |cpath| {
-        openat2(parent, cpath, &how).map_err(|e| lock_err_errno(LockStep::OpenLockFile, e))
+        retry_intr(|| openat2(parent, cpath, &how)).map_err(|e| lock_err_errno(LockStep::OpenLockFile, e))
     })
 }
 
@@ -2798,7 +2803,7 @@ fn open_leaf_beneath_no_symlink(
     use blaze_sys::posix::io::{OpenFlags, openat};
     let flags = locked_open_flags() | OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::NONBLOCK;
     with_component_cstr(leaf, |cpath| {
-        openat(parent, cpath, flags, 0o600).map_err(|e| lock_err_errno(LockStep::OpenLockFile, e))
+        retry_intr(|| openat(parent, cpath, flags, 0o600)).map_err(|e| lock_err_errno(LockStep::OpenLockFile, e))
     })
 }
 
@@ -2831,10 +2836,10 @@ fn open_and_try_lock_beneath(
     let cur = owned_dir.as_ref().map_or(root_fd, |d| d.fd());
     let fd = open_leaf_beneath_no_symlink(cur, leaf_name)?;
     use blaze_sys::posix::io::{LockOp, flock};
-    match flock(fd.fd(), LockOp::EXCLUSIVE | LockOp::NONBLOCK) {
+    match retry_intr(|| flock(fd.fd(), LockOp::EXCLUSIVE | LockOp::NONBLOCK)) {
         Ok(()) => {
             if let Err(err) = root_dir.verify_unchanged_against(opened) {
-                let _ = flock(fd.fd(), LockOp::UNLOCK);
+                let _ = retry_intr(|| flock(fd.fd(), LockOp::UNLOCK));
                 drop(fd);
                 return Err(err);
             }
@@ -2867,7 +2872,7 @@ impl LockBackend<blaze_sys::posix::io::OwnedFd> for RealOpBackend {
     }
 
     fn unlock_and_close(&self, fd: blaze_sys::posix::io::OwnedFd) -> Result<(), LockFault> {
-        let res = blaze_sys::posix::io::flock(fd.fd(), blaze_sys::posix::io::LockOp::UNLOCK)
+        let res = retry_intr(|| blaze_sys::posix::io::flock(fd.fd(), blaze_sys::posix::io::LockOp::UNLOCK))
             .map_err(|e| lock_err_errno(LockStep::Unlock, e));
         drop(fd);
         res
@@ -2962,22 +2967,8 @@ enum SharedBoundedRead {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn fd_len_u64(fd: blaze_sys::Fd) -> Result<u64, blaze_sys::Errno> {
-    #[cfg(target_os = "linux")]
-    {
-        let st = blaze_sys::linux::task::fstat(fd)?;
-        u64::try_from(st.st_size).map_err(|_| blaze_sys::Errno::Overflow)
-    }
-    #[cfg(target_os = "macos")]
-    #[expect(unsafe_code, reason = "POSIX `fstat` FFI on an open descriptor with its SAFETY comment")]
-    {
-        let mut st = blaze_sys::posix::proc::stat::zeroed();
-        // SAFETY: `fstat` writes to valid mutable `stat` buffer for open descriptor `fd`.
-        let rc = unsafe { blaze_sys::posix::proc::fstat(fd.raw(), core::ptr::addr_of_mut!(st)) };
-        if rc != 0 {
-            return Err(blaze_sys::Errno::Io);
-        }
-        u64::try_from(st.st_size).map_err(|_| blaze_sys::Errno::Overflow)
-    }
+    let st = retry_intr(|| blaze_sys::posix::proc::stat_fd(fd))?;
+    u64::try_from(st.st_size).map_err(|_| blaze_sys::Errno::Overflow)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2994,7 +2985,7 @@ fn open_existing_dir_beneath_no_symlink(
     let flags = OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
     let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
     let how = OpenHow::new(flags, 0, resolve);
-    with_component_cstr(part, |cpath| match openat2(parent, cpath, &how) {
+    with_component_cstr(part, |cpath| match retry_intr(|| openat2(parent, cpath, &how)) {
         Ok(fd) => Ok(Some(fd)),
         Err(blaze_sys::Errno::NoEnt) => Ok(None),
         Err(errno) => Err(lock_err_errno(LockStep::OpenReadParent, errno)),
@@ -3008,7 +2999,7 @@ fn open_existing_dir_beneath_no_symlink(
 ) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
     use blaze_sys::posix::io::{OpenFlags, openat};
     let flags = locked_open_flags() | OpenFlags::DIRECTORY;
-    with_component_cstr(part, |cpath| match openat(parent, cpath, flags, 0) {
+    with_component_cstr(part, |cpath| match retry_intr(|| openat(parent, cpath, flags, 0)) {
         Ok(fd) => Ok(Some(fd)),
         Err(blaze_sys::Errno::NoEnt) => Ok(None),
         Err(errno) => Err(lock_err_errno(LockStep::OpenReadParent, errno)),
@@ -3024,7 +3015,7 @@ fn open_existing_file_beneath_no_symlink(
     let flags = OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NONBLOCK;
     let resolve = Resolve::BENEATH.with(Resolve::NO_SYMLINKS).with(Resolve::NO_MAGICLINKS);
     let how = OpenHow::new(flags, 0, resolve);
-    with_component_cstr(leaf, |cpath| match openat2(parent, cpath, &how) {
+    with_component_cstr(leaf, |cpath| match retry_intr(|| openat2(parent, cpath, &how)) {
         Ok(fd) => Ok(Some(fd)),
         Err(blaze_sys::Errno::NoEnt) => Ok(None),
         Err(errno) => Err(lock_err_errno(LockStep::OpenReadFile, errno)),
@@ -3038,7 +3029,7 @@ fn open_existing_file_beneath_no_symlink(
 ) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
     use blaze_sys::posix::io::{OpenFlags, openat};
     let flags = locked_open_flags() | OpenFlags::READ | OpenFlags::NONBLOCK;
-    with_component_cstr(leaf, |cpath| match openat(parent, cpath, flags, 0) {
+    with_component_cstr(leaf, |cpath| match retry_intr(|| openat(parent, cpath, flags, 0)) {
         Ok(fd) => Ok(Some(fd)),
         Err(blaze_sys::Errno::NoEnt) => Ok(None),
         Err(errno) => Err(lock_err_errno(LockStep::OpenReadFile, errno)),
@@ -3069,7 +3060,7 @@ fn create_exclusive_file_beneath_no_symlink(
     let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(slice) else {
         return Err(blaze_sys::Errno::Inval);
     };
-    openat2(parent, blaze_sys::Path::new(cstr), &how)
+    retry_intr(|| openat2(parent, blaze_sys::Path::new(cstr), &how))
 }
 
 #[cfg(target_os = "macos")]
@@ -3094,7 +3085,7 @@ fn create_exclusive_file_beneath_no_symlink(
     let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(slice) else {
         return Err(blaze_sys::Errno::Inval);
     };
-    openat(parent, blaze_sys::Path::new(cstr), flags, 0o600)
+    retry_intr(|| openat(parent, blaze_sys::Path::new(cstr), flags, 0o600))
 }
 
 /// Planted bug for deterministic interleaving tests of [`LockedIoHandshake`].
@@ -3380,11 +3371,11 @@ fn sync_file_for_publish(
     }
     #[cfg(target_os = "linux")]
     {
-        blaze_sys::posix::io::fsync(fd).map_err(|e| lock_err_errno(LockStep::SyncFile, e))
+        retry_intr(|| blaze_sys::posix::io::fsync(fd)).map_err(|e| lock_err_errno(LockStep::SyncFile, e))
     }
     #[cfg(target_os = "macos")]
     {
-        blaze_sys::posix::io::full_fsync(fd).map_err(|e| lock_err_errno(LockStep::SyncFile, e))
+        retry_intr(|| blaze_sys::posix::io::full_fsync(fd)).map_err(|e| lock_err_errno(LockStep::SyncFile, e))
     }
 }
 
@@ -3398,11 +3389,11 @@ fn sync_dir_for_publish(
     }
     #[cfg(target_os = "linux")]
     {
-        blaze_sys::posix::io::fsync(parent_fd).map_err(|e| lock_err_errno(LockStep::SyncDir, e))
+        retry_intr(|| blaze_sys::posix::io::fsync(parent_fd)).map_err(|e| lock_err_errno(LockStep::SyncDir, e))
     }
     #[cfg(target_os = "macos")]
     {
-        blaze_sys::posix::io::full_fsync(parent_fd)
+        retry_intr(|| blaze_sys::posix::io::full_fsync(parent_fd))
             .map_err(|e| lock_err_errno(LockStep::SyncDir, e))
     }
 }

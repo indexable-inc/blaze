@@ -576,7 +576,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
     /// tests' controls).
     pub fn made(root: impl Into<PathBuf>, threads: usize) -> io::Result<Kqueue<S, O>> {
         let root: Arc<Path> = root.into().into();
-        let kq = sys_io::kqueue()
+        let kq = crate::raw::retry_intr(sys_io::kqueue)
             .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
         // SAFETY: into_raw transfers sole ownership of the new kqueue descriptor.
         let kq = unsafe { OwnedFd::from_raw_fd(kq.into_raw()) };
@@ -1325,7 +1325,9 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         let Some(Connecting { tag, fd, at, unix }) = self.connecting.remove(connecting) else {
             return;
         };
-        let made = socket_error(fd.as_raw_fd()).and_then(|()| self.connected(tag, fd, unix));
+        let made = net::connect_result(Fd::new(fd.as_raw_fd()))
+            .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
+            .and_then(|()| self.connected(tag, fd, unix));
         if let Err(error) = made {
             // alloc: an error path.
             let done = Done::Failed(IoError(format!("connecting to {at:?}: {error}")));
@@ -1892,7 +1894,7 @@ fn no_connection(conn: Conn) -> io::Error {
 /// `O_NONBLOCK` set on `fd`: one `FIONBIO`, which sets the flag `fcntl`'s `F_SETFL` would,
 /// where a read-modify-write of the flags is two calls.
 fn set_nonblocking(fd: RawFd) -> io::Result<()> {
-    sys_io::fionbio(Fd::new(fd), true)
+    crate::raw::retry_intr(|| sys_io::fionbio(Fd::new(fd), true))
         .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))
 }
 
@@ -1922,14 +1924,6 @@ fn accept_setup_peer_gone(error: &io::Error, allow_einval: bool) -> bool {
                 || code == i32::from(Errno::Pipe.raw())
                 || (allow_einval && code == i32::from(Errno::Inval.raw()))
     )
-}
-
-/// How a nonblocking connect of `fd` ended.
-fn socket_error(fd: RawFd) -> io::Result<()> {
-    match sys_net::pending_error(Fd::new(fd)) {
-        Ok(None) => Ok(()),
-        Ok(Some(errno)) | Err(errno) => Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
-    }
 }
 
 #[cfg(test)]
@@ -2603,15 +2597,15 @@ mod tests {
         let (read, write) = std::io::pipe().unwrap();
         for fd in [read.as_raw_fd(), write.as_raw_fd()] {
             let nonblocking = || {
-                sys_io::status_flags(Fd::new(fd))
+                crate::raw::retry_intr(|| sys_io::status_flags(Fd::new(fd)))
                     .map(|flags| flags.contains(sys_io::OpenFlags::NONBLOCK))
             };
             assert_eq!(nonblocking(), Ok(false));
             set_nonblocking(fd).unwrap();
-            assert_ne!(nonblocking(), Ok(false));
+            assert_eq!(nonblocking(), Ok(true));
         }
         let mut byte = [0u8; 1];
-        let n = sys_io::read(Fd::new(read.as_raw_fd()), &mut byte)
+        let n = crate::raw::retry_intr(|| sys_io::read(Fd::new(read.as_raw_fd()), &mut byte))
             .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())).kind());
         assert_eq!(n, Err(io::ErrorKind::WouldBlock));
         drop(write);

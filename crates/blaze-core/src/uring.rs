@@ -55,7 +55,7 @@ use std::{
     io,
     mem::ManuallyDrop,
     os::{
-        fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
+        fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
         unix::ffi::OsStrExt as _,
     },
     path::{Path, PathBuf},
@@ -1728,13 +1728,9 @@ fn open_path(dir: RawFd, name: &[u8]) -> Result<OwnedFd, i32> {
 
     debug_assert_eq!(name.last(), Some(&0));
     let name = CStr::from_bytes_until_nul(name).map_err(|_| -i32::from(blaze_sys::Errno::Inval.raw()))?;
-    let fd = blaze_sys::linux::openat(
-        blaze_sys::Fd::new(dir),
-        blaze_sys::Path::new(name),
-        OpenFlags::PATH | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC,
-        0,
-    )
-    .map_err(|error| -i32::from(error.raw()))?;
+    let flags = OpenFlags::PATH | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
+    let fd = crate::raw::retry_intr(|| linux::openat(Fd::new(dir), blaze_sys::Path::new(name), flags, 0))
+        .map_err(|error| -i32::from(error.raw()))?;
     // SAFETY: into_raw transfers sole ownership of the open directory.
     Ok(unsafe { OwnedFd::from_raw_fd(fd.into_raw()) })
 }
@@ -1807,7 +1803,8 @@ fn wake_ring(wake: &Wake) {
         return;
     }
     let one = 1u64.to_ne_bytes();
-    let _ = blaze_sys::linux::write(blaze_sys::Fd::new(wake.fd.as_raw_fd()), &one);
+    // We consumed the parked bit. No other writer will wake this wait if interrupted.
+    let _ = crate::raw::write(wake.fd.as_fd(), &one);
 }
 
 pub struct Uring {
@@ -2699,24 +2696,9 @@ fn with_c<R>(path: &Path, f: impl FnOnce(&CStr) -> io::Result<R>) -> io::Result<
     })
 }
 
-/// `path` opened with `flags`, made `0o644` where they make it.
-fn open_c(path: &CStr, flags: core::ffi::c_int) -> io::Result<OwnedFd> {
-    let fd = blaze_sys::linux::openat(
-        blaze_sys::linux::CWD,
-        blaze_sys::Path::new(path),
-        blaze_sys::linux::OpenFlags::from_bits(flags as u32),
-        0o644,
-    )
-    .map_err(|error| io::Error::from_raw_os_error(i32::from(error.raw())))?;
-    // SAFETY: into_raw transfers sole ownership of the open descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd.into_raw()) })
-}
-
 /// The directory `dir`, opened on a stamper's thread for calls relative to it.
 fn open_dir(dir: &Path) -> io::Result<OwnedFd> {
-    use blaze_sys::linux::OpenFlags;
-    let flags = OpenFlags::READ | OpenFlags::DIRECTORY | OpenFlags::CLOSE_ON_EXEC;
-    with_c(dir, |dir| open_c(dir, flags.bits() as i32))
+    with_c(dir, crate::raw::open_dir)
 }
 
 /// How many names the file open as `fd` has: 0 once it was removed.

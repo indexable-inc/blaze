@@ -23,6 +23,17 @@ use blaze_unicode::{combining_class, nfd_chars};
 
 use crate::ansi::{Segment, char_width, has_ansi, segments, visible_width};
 
+/// Split at a byte offset only when both halves are valid UTF-8.
+#[inline]
+#[blaze::pure]
+pub(crate) fn split_str_at(s: &str, mid: usize) -> Option<(&str, &str)> {
+    if mid <= s.len() && s.is_char_boundary(mid) {
+        Some(s.split_at(mid))
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Word splitting & case conversions
 // ---------------------------------------------------------------------------
@@ -59,7 +70,7 @@ impl<'a> Iterator for Words<'a> {
                 }
             }
         };
-        let (_, tail) = self.rest.split_at_checked(start)?;
+        let (_, tail) = split_str_at(self.rest, start)?;
         self.rest = tail;
 
         let mut chars = self.rest.char_indices().peekable();
@@ -85,7 +96,7 @@ impl<'a> Iterator for Words<'a> {
             end = idx + curr.len_utf8();
         }
 
-        let (word, rest) = self.rest.split_at_checked(end)?;
+        let (word, rest) = split_str_at(self.rest, end)?;
         self.rest = rest;
         Some(word)
     }
@@ -293,17 +304,17 @@ enum NaturalToken<'a> {
 }
 
 fn next_natural_token(bytes: &[u8]) -> Option<(NaturalToken<'_>, &[u8])> {
-    let first = *bytes.first()?;
+    let (&first, tail) = bytes.split_first()?;
     if first.is_ascii_digit() {
         let mut end = 1usize;
         while bytes.get(end).is_some_and(u8::is_ascii_digit) {
             end += 1;
         }
-        let (run, rest) = bytes.split_at_checked(end)?;
+        // The first byte exists and each increment follows a successful get.
+        let (run, rest) = bytes.split_at(end);
         Some((NaturalToken::Digits(run), rest))
     } else {
-        let (_, rest) = bytes.split_at_checked(1)?;
-        Some((NaturalToken::Byte(first), rest))
+        Some((NaturalToken::Byte(first), tail))
     }
 }
 
@@ -405,7 +416,7 @@ impl<'a> Iterator for LinesWithEndings<'a> {
             return None;
         }
         if let Some(nl) = self.rest.as_bytes().iter().position(|&b| b == b'\n') {
-            let (line_with_nl, after) = self.rest.split_at_checked(nl + 1)?;
+            let (line_with_nl, after) = split_str_at(self.rest, nl + 1)?;
             self.rest = after;
             if let Some(content) = line_with_nl.strip_suffix("\r\n") {
                 Some((content, "\r\n"))
@@ -434,7 +445,7 @@ fn leading_ws(content: &str) -> &str {
     while bytes.get(n).is_some_and(|&b| b == b' ' || b == b'\t') {
         n += 1;
     }
-    content.split_at_checked(n).map_or("", |(ws, _)| ws)
+    content.get(..n).unwrap_or("")
 }
 
 #[inline]
@@ -447,7 +458,7 @@ fn common_ws_prefix<'a>(a: &'a str, b: &str) -> &'a str {
             break;
         }
     }
-    a.split_at_checked(n).map_or("", |(p, _)| p)
+    a.get(..n).unwrap_or("")
 }
 
 /// Strip the common leading space/tab indentation across all non-empty lines in `alloc`.
@@ -473,7 +484,7 @@ pub fn dedent_in<A: Allocator + Copy>(
     let mut out = String::try_with_capacity_in(input.len(), alloc)?;
     for (content, ending) in lines_with_endings(input) {
         if !is_blank_line(content) {
-            let trimmed = content.split_at_checked(strip_len).map_or(content, |(_, tail)| tail);
+            let trimmed = content.get(strip_len..).unwrap_or(content);
             out.try_push_str(trimmed)?;
         }
         out.try_push_str(ending)?;

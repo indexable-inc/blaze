@@ -403,7 +403,7 @@ fn wait_empty(events: &Path, deadline: Deadline, clock: &crate::wait::Monotonic)
     let mut bytes = [0u8; 256];
     loop {
         // A read also arms the poll below: kernfs wakes a poller of a file changed since it read.
-        let Ok(n) = file.read_at(&mut bytes, 0) else { return };
+        let Ok(n) = crate::raw::retry_io(|| file.read_at(&mut bytes, 0)) else { return };
         // alloc: none: the kernel writes ASCII, which is borrowed.
         if !populated(&String::from_utf8_lossy(&bytes[..n])) {
             return;
@@ -711,7 +711,7 @@ fn read_into<'a>(path: &Path, bytes: &'a mut [u8]) -> io::Result<&'a [u8]> {
     let mut file = std::fs::File::open(path)?;
     let mut n = 0;
     while n < bytes.len() {
-        match file.read(&mut bytes[n..])? {
+        match crate::raw::retry_io(|| file.read(&mut bytes[n..]))? {
             0 => return Ok(&bytes[..n]),
             read => n += read,
         }

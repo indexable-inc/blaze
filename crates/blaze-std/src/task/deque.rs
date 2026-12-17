@@ -6,7 +6,7 @@
 //!
 //! - **push** (owner): the slot at `bottom` is written (`Relaxed`), then `bottom + 1` stored
 //!   with `Release`. A thief that loads that `bottom` with `Acquire` sees the slot's write.
-//! - **pop** (owner): `bottom - 1` is stored (`Relaxed`), then a `SeqCst` fence, then `top` is
+//! - **pop** (owner): `bottom - 1` is stored (`Release`), then a `SeqCst` fence, then `top` is
 //!   loaded. The fence and the thief's own fence between its loads of `top` and `bottom` order
 //!   the owner's claim on the last slot against every thief's (a Dekker pair): the owner sees a
 //!   thief's advance of `top`, or the thief sees the lowered `bottom`. With more than one task
@@ -98,7 +98,9 @@ impl<H> Deque<H> {
     /// The owner's pop of its newest task.
     pub(crate) fn pop(&self) -> Option<NonNull<H>> {
         let b = self.bottom.0.load(Ordering::Relaxed).wrapping_sub(1);
-        self.bottom.0.store(b, Ordering::Relaxed);
+        // A thief may acquire this lower bound while older tasks remain. A plain store
+        // breaks the push's release sequence, so publish those slots again here.
+        self.bottom.0.store(b, Ordering::Release);
         fence(Ordering::SeqCst);
         let t = self.top.0.load(Ordering::Relaxed);
         if t > b {

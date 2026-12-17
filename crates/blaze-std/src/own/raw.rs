@@ -210,9 +210,10 @@ pub fn name(id: TypeId) -> &'static str {
 #[blaze::noalloc]
 #[blaze::nonblocking]
 pub const fn text(bytes: &[u8], len: usize) -> &str {
-    let Some((prefix, _)) = bytes.split_at_checked(len) else {
+    if len > bytes.len() {
         return "reflection text length exceeds buffer";
-    };
+    }
+    let (prefix, _) = bytes.split_at(len);
     match core::str::from_utf8(prefix) {
         Ok(text) => text,
         Err(_) => "reflection text is not valid UTF-8",

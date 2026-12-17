@@ -30,7 +30,7 @@ use blaze_sys::{
     },
 };
 use core::ffi::c_int;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::wait::{Clock, Deadline, Waited};
 
@@ -81,60 +81,76 @@ pub struct DeadlineFd {
 /// polling tick.
 ///
 /// N concurrent worker [`WakePipe::notify`] calls coalesce to a single 1-byte non-blocking pipe
-/// write guarded by `armed`; the coordinator calls [`WakePipe::clear_if_armed`] before `poll()`
-/// and re-drains worker completion channels whenever `clear_if_armed` returned `true` (zero
-/// missed wakeups).
+/// write guarded by `state`. The coordinator calls [`WakePipe::clear_if_armed`] before `poll()`
+/// and re-drains worker completion channels whenever `clear_if_armed` returned `true`.
 pub struct WakePipe {
     read: OwnedFd,
     write: OwnedFd,
-    armed: AtomicBool,
+    state: AtomicU8,
 }
 
 impl WakePipe {
+    const IDLE: u8 = 0;
+    const ARMED: u8 = 1;
+    const WRITE_FAILED: u8 = 2;
+
     /// Allocates a new non-blocking, close-on-exec wake pipe.
     pub fn new() -> Result<WakePipe, ChannelError> {
         let (read, write) = crate::raw::pipe().map_err(|error| io_os(ChannelOp::Pair, &error))?;
-        blaze_sys::posix::io::set_nonblocking(Fd::new(read.as_raw_fd()), true)
+        crate::raw::retry_intr(|| blaze_sys::posix::io::set_nonblocking(Fd::new(read.as_raw_fd()), true))
             .map_err(|errno| sys(ChannelOp::Flags, errno))?;
-        blaze_sys::posix::io::set_nonblocking(Fd::new(write.as_raw_fd()), true)
+        crate::raw::retry_intr(|| blaze_sys::posix::io::set_nonblocking(Fd::new(write.as_raw_fd()), true))
             .map_err(|errno| sys(ChannelOp::Flags, errno))?;
-        Ok(WakePipe { read, write, armed: AtomicBool::new(false) })
+        Ok(WakePipe { read, write, state: AtomicU8::new(Self::IDLE) })
     }
 
     /// Signals the waiting coordinator thread. Coalesces N concurrent calls into at most one
-    /// 1-byte non-blocking pipe write while `armed` is set.
+    /// 1-byte non-blocking pipe write while armed.
     #[inline]
     pub fn notify(&self) {
-        if !self.armed.swap(true, Ordering::SeqCst) {
+        if self.state.swap(Self::ARMED, Ordering::SeqCst) != Self::ARMED {
             let byte = [1u8; 1];
             loop {
                 match blaze_sys::posix::io::write(Fd::new(self.write.as_raw_fd()), &byte) {
-                    Ok(_) | Err(Errno::Again | Errno::Pipe) => break,
+                    Ok(1) | Err(Errno::Again) => break,
                     Err(Errno::Intr) => continue,
-                    Err(_) => break,
+                    Ok(_) | Err(_) => {
+                        // No byte to consume. Preserve coalesced completions for the
+                        // coordinator and let the next notifier attempt a fresh write.
+                        self.state.swap(Self::WRITE_FAILED, Ordering::SeqCst);
+                        break;
+                    }
                 }
             }
         }
     }
 
-    /// If armed, drains all pending wake bytes and clears `armed` with `SeqCst` ordering,
-    /// returning `true` so the coordinator re-checks completion channels before sleeping in
-    /// `poll()` (guaranteeing zero missed wakeups).
+    /// Consume the single wake byte before disarming. If the writer has only set the bit,
+    /// leave it armed so the pending write wakes poll and can still be consumed.
     #[inline]
     pub fn clear_if_armed(&self) -> bool {
-        if !self.armed.load(Ordering::Acquire) {
+        let state = self.state.load(Ordering::Acquire);
+        if state == Self::IDLE {
             return false;
         }
-        let mut buf = [0u8; 64];
+        if state == Self::WRITE_FAILED {
+            // A concurrent notifier may already have taken responsibility for the byte.
+            return self.state.compare_exchange(
+                Self::WRITE_FAILED, Self::IDLE, Ordering::SeqCst, Ordering::SeqCst,
+            ).is_ok();
+        }
+        let mut buf = [0u8; 1];
         loop {
             match blaze_sys::posix::io::read(Fd::new(self.read.as_raw_fd()), &mut buf) {
-                Ok(0) | Err(Errno::Again) => break,
-                Ok(_) | Err(Errno::Intr) => continue,
-                Err(_) => break,
+                Ok(0) => return false,
+                Ok(_) => break,
+                Err(Errno::Intr) => continue,
+                Err(_) => return false,
             }
         }
-        self.armed.store(false, Ordering::SeqCst);
-        true
+        // Acquire every coalesced notification, including those between the initial
+        // load and this exchange. Later notifiers see IDLE and write a fresh byte.
+        self.state.swap(Self::IDLE, Ordering::SeqCst) != Self::IDLE
     }
 }
 
@@ -149,7 +165,8 @@ pub fn pair() -> Result<(Channel, ChildEnd), ChannelError> {
     let kind = SOCK_STREAM | blaze_sys::posix::net::SOCK_CLOEXEC;
     #[cfg(not(target_os = "linux"))]
     let kind = SOCK_STREAM;
-    let ends = blaze_sys::posix::net::socketpair(AF_UNIX, kind, 0).map_err(|errno| sys(ChannelOp::Pair, errno))?;
+    let ends = crate::raw::retry_intr(|| blaze_sys::posix::net::socketpair(AF_UNIX, kind, 0))
+        .map_err(|errno| sys(ChannelOp::Pair, errno))?;
     // SAFETY: the call made both; each is owned once from here.
     let parent = unsafe { OwnedFd::from_raw_fd(ends[0].raw()) };
     // SAFETY: as above.
@@ -187,7 +204,7 @@ impl DeadlineFd {
     /// `fd` made non-blocking (and close-on-exec), read by deadline from here on; `what` names
     /// its waits.
     pub fn new(fd: OwnedFd, what: &'static str) -> io::Result<DeadlineFd> {
-        blaze_sys::posix::io::set_nonblocking(Fd::new(fd.as_raw_fd()), true)
+        crate::raw::retry_intr(|| blaze_sys::posix::io::set_nonblocking(Fd::new(fd.as_raw_fd()), true))
             .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
         crate::net::set_cloexec(fd.as_raw_fd())?;
         Ok(DeadlineFd { fd, what })
@@ -615,7 +632,7 @@ mod tests {
 
     fn raw_write(end: &ChildEnd, bytes: &[u8]) {
         // The child's end, a blocking socket.
-        let put = blaze_sys::posix::io::write(Fd::new(end.0.as_raw_fd()), bytes);
+        let put = crate::raw::retry_intr(|| blaze_sys::posix::io::write(Fd::new(end.0.as_raw_fd()), bytes));
         assert_eq!(put, Ok(bytes.len()), "the test's write went whole");
     }
 
@@ -624,9 +641,9 @@ mod tests {
     /// (`ENOTSOCK`). Fails with `set_socket_buf`'s `rc != 0` arm removed.
     #[test]
     fn a_refused_buffer_size_is_named() {
-        let (read, write) = blaze_sys::posix::io::pipe().expect("a pipe");
+        let (read, write) = crate::raw::pipe().expect("a pipe");
         assert_eq!(
-            set_socket_buf(read.fd().raw()),
+            set_socket_buf(read.as_raw_fd()),
             Err(ChannelError::Os { op: ChannelOp::Buffers, os: i32::from(Errno::NotSock.raw()) })
         );
         drop(write);
@@ -791,6 +808,30 @@ mod tests {
         assert!(saw_backpressure, "8 KiB socket must exercise partial-write backpressure");
         assert_eq!(&child_got[..], &parent_out[..], "all 512 KiB arrived intact");
         assert_eq!(&parent_got[..], &child_out[..], "all 256 KiB received intact");
+    }
+
+    #[test]
+    fn clearing_during_notify_cannot_strand_a_wake_byte() {
+        let wake = WakePipe::new().expect("wake pipe");
+        assert_eq!(wake.state.swap(WakePipe::ARMED, Ordering::SeqCst), WakePipe::IDLE);
+        assert!(!wake.clear_if_armed());
+        let fd = Fd::new(wake.write.as_raw_fd());
+        assert_eq!(crate::raw::retry_intr(|| blaze_sys::posix::io::write(fd, &[1])), Ok(1));
+        assert!(wake.clear_if_armed());
+        assert!(!wake.clear_if_armed());
+    }
+
+    #[test]
+    fn failed_write_allows_a_clear_or_a_fresh_notification() {
+        let wake = WakePipe::new().expect("wake pipe");
+        wake.state.store(WakePipe::WRITE_FAILED, Ordering::SeqCst);
+        assert!(wake.clear_if_armed());
+        assert!(!wake.clear_if_armed());
+        wake.state.store(WakePipe::WRITE_FAILED, Ordering::SeqCst);
+        wake.notify();
+        assert_eq!(wake.state.load(Ordering::Acquire), WakePipe::ARMED);
+        assert!(wake.clear_if_armed());
+        assert!(!wake.clear_if_armed());
     }
 
     #[test]

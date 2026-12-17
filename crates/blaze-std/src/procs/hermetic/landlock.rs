@@ -45,13 +45,22 @@ use super::inode_record::{
 use super::{
     Access, Budget, Fault, HermeticError, HermeticRun, HermeticSpec, Plan, Program, RootFiles, StartView, Usage, Why,
     native::{Confiner, NativePort, run_spec},
-    run_through,
+    retry_intr, run_through,
 };
 use crate::{
     clock::Clock,
     cx::Cx,
     procs::{Run, Spawner, Started, Streams},
 };
+
+fn open_input(path: &CStr, flags: OpenFlags) -> Result<OwnedFd, blaze_sys::Errno> {
+    retry_intr(|| openat(CWD, blaze_sys::Path::new(path), flags, 0))
+}
+
+fn link_target<'a>(path: &CStr, out: &'a mut [u8]) -> Result<&'a [u8], blaze_sys::Errno> {
+    let len = retry_intr(|| readlinkat(CWD, blaze_sys::Path::new(path), out).map(|target| target.len()))?;
+    out.get(..len).ok_or(blaze_sys::Errno::NameTooLong)
+}
 
 /// The loader and the system libraries: read whole (and the loader run: see `prepare`).
 /// `/lib64` holds x86-64's loader (`/lib64/ld-linux-x86-64.so.2`).
@@ -159,9 +168,9 @@ pub(super) fn prepare_with_exec(
         // file, as `/etc/ld.so.cache`) is then a file rule: the kernel takes only file rights
         // on a file. The kind is asked of the kernel, never guessed from the spelling.
         let flags = OpenFlags::PATH.with(OpenFlags::CLOSE_ON_EXEC);
-        let (fd, folder) = match openat(CWD, blaze_sys::Path::new(path), flags.with(OpenFlags::DIRECTORY), 0) {
+        let (fd, folder) = match open_input(path, flags.with(OpenFlags::DIRECTORY)) {
             Ok(fd) => (fd, true),
-            Err(blaze_sys::Errno::NotDir) => match openat(CWD, blaze_sys::Path::new(path), flags, 0) {
+            Err(blaze_sys::Errno::NotDir) => match open_input(path, flags) {
                 Ok(fd) => (fd, false),
                 Err(blaze_sys::Errno::NoEnt) if rule.why == Why::System => continue,
                 Err(errno) => return Err(Fault::Host { call: "openat (a plan file, O_PATH)", code: errno.raw() }),
@@ -276,7 +285,7 @@ fn read_nix_at(
             let Some(dst) = out.get_mut(filled..) else {
                 break;
             };
-            let n = pread(fd, dst, step_off).map_err(|errno| Fault::Host { call, code: errno.raw() })?;
+            let n = retry_intr(|| pread(fd, dst, step_off)).map_err(|errno| Fault::Host { call, code: errno.raw() })?;
             if n == 0 {
                 break;
             }
@@ -511,7 +520,7 @@ fn walk_nix_elf_closure(
 
     let opened_prog = match verified_exec_fd {
         Some(_) => None,
-        None => match openat(CWD, blaze_sys::Path::new(program), OpenFlags::CLOSE_ON_EXEC, 0) {
+        None => match open_input(program, OpenFlags::CLOSE_ON_EXEC) {
             Ok(fd) => Some(fd),
             Err(blaze_sys::Errno::NoEnt) if ruleset.is_none() => return Ok(false),
             Err(errno) if ruleset.is_none() => {
@@ -547,7 +556,7 @@ fn walk_nix_elf_closure(
     // (`/nix/store/<hash>-glibc-.../lib/ld-linux-*.so.*`, where `readlinkat` returns `EINVAL`).
     // Propagate all other filesystem/permission errors on `readlinkat` loudly (rule 3).
     let mut link_buf = [0u8; 512];
-    let interp_kind = match readlinkat(CWD, blaze_sys::Path::new(interp_cstr), &mut link_buf) {
+    let interp_kind = match link_target(interp_cstr, &mut link_buf) {
         Ok(target) => classify_nix_interp(interp_cstr.to_bytes(), Some(target)),
         Err(blaze_sys::Errno::Inval) => classify_nix_interp(interp_cstr.to_bytes(), None),
         Err(errno) => {
@@ -571,7 +580,7 @@ fn walk_nix_elf_closure(
     // Landlock or alter compiler behavior outside the keyed ELF closure. Stream through EOF up to
     // `MAX_PRELOAD_SCAN` bytes so entries past byte 4096 (after long comment headers) are never
     // truncated or misclassified as empty.
-    match openat(CWD, blaze_sys::Path::new(c"/etc/ld.so.preload"), OpenFlags::CLOSE_ON_EXEC, 0) {
+    match open_input(c"/etc/ld.so.preload", OpenFlags::CLOSE_ON_EXEC) {
         Ok(preload_fd) => {
             const MAX_PRELOAD_SCAN: u64 = 64 << 10;
             let mut preload_buf = [0u8; 4096];
@@ -626,7 +635,7 @@ fn walk_nix_elf_closure(
             feed_nix_file_by_path(reader, record_io, cx, now_sec, NIX_LD_SO, f)?;
         }
         if !is_nix {
-            match openat(CWD, blaze_sys::Path::new(c"/etc/ld.so.cache"), OpenFlags::CLOSE_ON_EXEC, 0) {
+            match open_input(c"/etc/ld.so.cache", OpenFlags::CLOSE_ON_EXEC) {
                 Ok(cache_fd) => {
                     if alloc.is_some() {
                         let raw = read_ld_cache_bounded(reader, cx, cache_fd.fd())?;
@@ -646,7 +655,7 @@ fn walk_nix_elf_closure(
             }
         }
     } else if !is_nix && alloc.is_some() {
-        match openat(CWD, blaze_sys::Path::new(c"/etc/ld.so.cache"), OpenFlags::CLOSE_ON_EXEC, 0) {
+        match open_input(c"/etc/ld.so.cache", OpenFlags::CLOSE_ON_EXEC) {
             Ok(cache_fd) => {
                 ld_cache_raw = Some(read_ld_cache_bounded(None, None, cache_fd.fd())?);
             }
@@ -736,7 +745,7 @@ fn walk_nix_elf_closure(
             let Ok(cur_cstr) = CStr::from_bytes_until_nul(cur_path.get(..=cur_len).unwrap_or(&[0])) else {
                 return Err(Fault::Host { call: "landlock (NixOS ELF invalid queued path)", code: 22 });
             };
-            let opened_cur = openat(CWD, blaze_sys::Path::new(cur_cstr), OpenFlags::CLOSE_ON_EXEC, 0)
+            let opened_cur = open_input(cur_cstr, OpenFlags::CLOSE_ON_EXEC)
                 .map_err(|errno| Fault::Host { call: "openat (nix ELF closure object)", code: errno.raw() })?;
             let Some(summary) = load_or_compute_elf_record(reader, record_io, cx, now_sec, opened_cur.fd(), false)? else {
                 continue;
@@ -1284,7 +1293,7 @@ fn resolve_symlink_path(path: &[u8], out: &mut [u8; 320]) -> Option<usize> {
     let mut link = [0u8; 320];
     for _ in 0..8 {
         let cstr = CStr::from_bytes_until_nul(out.get(..=cur_len)?).ok()?;
-        let Ok(target) = readlinkat(CWD, blaze_sys::Path::new(cstr), &mut link) else {
+        let Ok(target) = link_target(cstr, &mut link) else {
             break;
         };
         if target.is_empty() {
@@ -1476,7 +1485,7 @@ impl HostLdCaps {
 }
 
 fn read_proc_auxv_hwcap() -> Result<u64, Fault> {
-    let fd = openat(CWD, blaze_sys::Path::new(c"/proc/self/auxv"), OpenFlags::CLOSE_ON_EXEC, 0)
+    let fd = open_input(c"/proc/self/auxv", OpenFlags::CLOSE_ON_EXEC)
         .map_err(|errno| Fault::Host { call: "openat (/proc/self/auxv for ld.so.cache hwcap)", code: errno.raw() })?;
     let mut buf = [0u8; 2048];
     let mut filled = 0usize;
@@ -1487,7 +1496,7 @@ fn read_proc_auxv_hwcap() -> Result<u64, Fault> {
         let Some(dst) = buf.get_mut(filled..) else {
             break;
         };
-        let n = pread(fd.fd(), dst, off)
+        let n = retry_intr(|| pread(fd.fd(), dst, off))
             .map_err(|errno| Fault::Host { call: "pread (/proc/self/auxv for ld.so.cache hwcap)", code: errno.raw() })?;
         if n == 0 {
             break;
@@ -1512,7 +1521,7 @@ fn read_proc_auxv_hwcap() -> Result<u64, Fault> {
 
 #[cfg(target_arch = "x86_64")]
 fn read_proc_cpuinfo_x86_64_level() -> Result<u8, Fault> {
-    let fd = openat(CWD, blaze_sys::Path::new(c"/proc/cpuinfo"), OpenFlags::CLOSE_ON_EXEC, 0)
+    let fd = open_input(c"/proc/cpuinfo", OpenFlags::CLOSE_ON_EXEC)
         .map_err(|errno| Fault::Host { call: "openat (/proc/cpuinfo for x86-64 glibc-hwcaps)", code: errno.raw() })?;
     let mut buf = [0u8; 8192];
     let mut filled = 0usize;
@@ -1523,7 +1532,7 @@ fn read_proc_cpuinfo_x86_64_level() -> Result<u8, Fault> {
         let Some(dst) = buf.get_mut(filled..) else {
             break;
         };
-        let n = pread(fd.fd(), dst, off)
+        let n = retry_intr(|| pread(fd.fd(), dst, off))
             .map_err(|errno| Fault::Host { call: "pread (/proc/cpuinfo for x86-64 glibc-hwcaps)", code: errno.raw() })?;
         if n == 0 {
             break;
@@ -1968,7 +1977,7 @@ fn try_grant_and_enqueue_lib<const N: usize>(
     let Ok(cstr) = CStr::from_bytes_until_nul(candidate.get(..=total).unwrap_or(&[0])) else {
         return Ok(false);
     };
-    let fd = match openat(CWD, blaze_sys::Path::new(cstr), OpenFlags::CLOSE_ON_EXEC, 0) {
+    let fd = match open_input(cstr, OpenFlags::CLOSE_ON_EXEC) {
         Ok(fd) => fd,
         Err(blaze_sys::Errno::NoEnt) => return Ok(false),
         Err(errno) => return Err(Fault::Host { call: "openat (nix runtime file)", code: errno.raw() }),
@@ -2056,7 +2065,7 @@ fn feed_nix_file_by_path(
     feed: &mut dyn FnMut(&[u8]),
 ) -> Result<(), Fault> {
     check_nix_cx(cx)?;
-    let fd = openat(CWD, blaze_sys::Path::new(path), OpenFlags::CLOSE_ON_EXEC, 0)
+    let fd = open_input(path, OpenFlags::CLOSE_ON_EXEC)
         .map_err(|errno| Fault::Host { call: "openat (nix runtime loader)", code: errno.raw() })?;
     let mut resolved = [0u8; 320];
     let res_len = readlink_fd_path(fd.fd(), &mut resolved)?;
@@ -2096,7 +2105,7 @@ fn read_ld_cache_bounded(
         let mut off = 0u64;
         loop {
             check_nix_cx(cx)?;
-            let n = pread(fd, &mut buf, off)
+            let n = retry_intr(|| pread(fd, &mut buf, off))
                 .map_err(|errno| Fault::Host { call: "pread (/etc/ld.so.cache)", code: errno.raw() })?;
             if n == 0 {
                 break;
@@ -2136,7 +2145,7 @@ fn stream_fd_sha256(
         let mut offset = 0u64;
         loop {
             check_nix_cx(cx)?;
-            let n = pread(fd, &mut buf, offset)
+            let n = retry_intr(|| pread(fd, &mut buf, offset))
                 .map_err(|errno| Fault::Host { call: "pread (nix runtime closure hash)", code: errno.raw() })?;
             if n == 0 {
                 break;
@@ -2205,7 +2214,7 @@ fn readlink_fd_path(fd: Fd, out: &mut [u8; 320]) -> Result<usize, Fault> {
         return Err(Fault::Host { call: "readlinkat (/proc/self/fd)", code: 22 });
     };
     let cap = out.len();
-    let len = readlinkat(CWD, blaze_sys::Path::new(proc_cstr), out)
+    let len = link_target(proc_cstr, out)
         .map_err(|errno| Fault::Host { call: "readlinkat (/proc/self/fd)", code: errno.raw() })?
         .len();
     if len >= cap {
@@ -2216,7 +2225,7 @@ fn readlink_fd_path(fd: Fd, out: &mut [u8; 320]) -> Result<usize, Fault> {
 
 fn add_nix_loader_rule(ruleset: Fd, path: &CStr) -> Result<(), Fault> {
     let flags = OpenFlags::PATH.with(OpenFlags::CLOSE_ON_EXEC);
-    let fd = match openat(CWD, blaze_sys::Path::new(path), flags, 0) {
+    let fd = match open_input(path, flags) {
         Ok(fd) => fd,
         Err(blaze_sys::Errno::NoEnt) => return Ok(()),
         Err(errno) => return Err(Fault::Host { call: "openat (nix runtime loader, O_PATH)", code: errno.raw() }),

@@ -29,6 +29,7 @@ use core::{
     ptr::{self, NonNull},
 };
 
+use blaze_mem::align::checked_align_up;
 use blaze_mem::{Region, Tag};
 use blaze_own::{Alloc, Bump, BumpAlloc, Headed, Header, Provide};
 
@@ -402,7 +403,7 @@ unsafe impl OversizePolicy for SliceOversize<'_> {
         let cur = self.cursor.get();
         let base_addr = self.backing.base().addr().get();
         let cur_addr = base_addr.checked_add(cur).ok_or(AllocError)?;
-        let aligned_addr = cur_addr.checked_next_multiple_of(layout.align()).ok_or(AllocError)?;
+        let aligned_addr = checked_align_up(cur_addr, layout.align()).ok_or(AllocError)?;
         let start = cur.checked_add(aligned_addr - cur_addr).ok_or(AllocError)?;
         let end = start.checked_add(layout.size()).ok_or(AllocError)?;
         if end > self.backing.len() {
@@ -484,7 +485,7 @@ unsafe impl OversizePolicy for RegionOversize {
         let cur = self.cursor.get();
         let base_addr = self.region.base().addr().get();
         let cur_addr = base_addr.checked_add(cur).ok_or(AllocError)?;
-        let aligned_addr = cur_addr.checked_next_multiple_of(layout.align()).ok_or(AllocError)?;
+        let aligned_addr = checked_align_up(cur_addr, layout.align()).ok_or(AllocError)?;
         let start = cur.checked_add(aligned_addr - cur_addr).ok_or(AllocError)?;
         let end = start.checked_add(layout.size()).ok_or(AllocError)?;
         if end > self.region.reserved() {
@@ -843,7 +844,7 @@ impl<'buf, O: OversizePolicy> SizeClassAlloc<'buf, O> {
         let cur = self.backing_cursor.get();
         let base_addr = self.backing.base().addr().get();
         let cur_addr = base_addr.checked_add(cur).ok_or(AllocError)?;
-        let aligned_addr = cur_addr.checked_next_multiple_of(slot_size).ok_or(AllocError)?;
+        let aligned_addr = checked_align_up(cur_addr, slot_size).ok_or(AllocError)?;
         let aligned_off = cur.checked_add(aligned_addr - cur_addr).ok_or(AllocError)?;
         let avail = self.backing.len().checked_sub(aligned_off).ok_or(AllocError)?;
         if avail < slot_size {
@@ -1289,7 +1290,7 @@ impl<'buf> DualStackAlloc<'buf> {
         let out = self.out_cursor.get();
         let base_addr = self.backing.base().addr().get();
         let cur_addr = base_addr.checked_add(out).ok_or(AllocError)?;
-        let aligned_addr = cur_addr.checked_next_multiple_of(layout.align()).ok_or(AllocError)?;
+        let aligned_addr = checked_align_up(cur_addr, layout.align()).ok_or(AllocError)?;
         let start = out.checked_add(aligned_addr - cur_addr).ok_or(AllocError)?;
         let end = start.checked_add(layout.size()).ok_or(AllocError)?;
         if end > self.scratch_cursor.get() {
@@ -2205,8 +2206,7 @@ unsafe impl VirtualPageDriver for SimVirtualDriver<'_> {
         if needed_bytes <= current {
             return Ok(());
         }
-        let target = needed_bytes
-            .checked_next_multiple_of(self.page_size)
+        let target = checked_align_up(needed_bytes, self.page_size)
             .ok_or(VirtualMemError::ReservationExhausted {
                 reserved: self.reserved_bytes,
                 wanted: needed_bytes,
@@ -2227,8 +2227,7 @@ unsafe impl VirtualPageDriver for SimVirtualDriver<'_> {
 
     #[inline]
     fn decommit_after(&mut self, keep_bytes: usize) -> Result<usize, VirtualMemError> {
-        let keep_aligned = keep_bytes
-            .checked_next_multiple_of(self.page_size)
+        let keep_aligned = checked_align_up(keep_bytes, self.page_size)
             .unwrap_or(self.reserved_bytes)
             .min(self.reserved_bytes);
         let before = self.committed_bytes.get();
@@ -2454,7 +2453,7 @@ impl<D: VirtualPageDriver> VirtualStackAlloc<D> {
         let cur = self.cursor.get();
         let base_addr = self.driver.base().addr().get();
         let cur_addr = base_addr.checked_add(cur).ok_or(AllocError)?;
-        let aligned_addr = cur_addr.checked_next_multiple_of(layout.align()).ok_or(AllocError)?;
+        let aligned_addr = checked_align_up(cur_addr, layout.align()).ok_or(AllocError)?;
         let start = cur.checked_add(aligned_addr - cur_addr).ok_or(AllocError)?;
         let end = start.checked_add(layout.size()).ok_or(AllocError)?;
         self.driver.commit_to(end).map_err(|_| AllocError)?;

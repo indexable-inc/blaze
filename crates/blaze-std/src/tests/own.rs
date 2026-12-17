@@ -19,7 +19,7 @@ struct Tree {
     name: String,
 }
 
-#[allow(dead_code, reason = "a shape for the walk to decide, never built")]
+#[expect(dead_code, reason = "a shape for the walk to decide, never built")]
 struct Counted {
     hits: LocalLock<u32>,
     last: LocalShared<List>,

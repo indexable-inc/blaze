@@ -737,6 +737,7 @@ fn start<'scope, 'env, T: Send + 'scope>(
     let member = Member { run: Arc::clone(run), who };
     let name = if who == 1 { "threads.two.first" } else { "threads.two.second" };
     Builder::new()
+        // alloc: Builder owns one std String for the thread name.
         .name(String::from(name))
         .spawn_scoped(scope, move || member.top(body))
         .unwrap_or_else(|error| {

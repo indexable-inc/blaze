@@ -303,7 +303,7 @@ impl Drop for LinkedChild {
 /// `fd` copied to the lowest free descriptor at `lowest` or above, closed on exec.
 fn copy_past(fd: BorrowedFd<'_>, lowest: RawFd) -> io::Result<OwnedFd> {
     // An open descriptor (borrowed for this call); the copy is a descriptor of its own.
-    let copied = blaze_sys::posix::io::dup_at_least(Fd::new(fd.as_raw_fd()), lowest, true)
+    let copied = crate::raw::retry_intr(|| blaze_sys::posix::io::dup_at_least(Fd::new(fd.as_raw_fd()), lowest, true))
         .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
     // SAFETY: `into_raw` hands over the call's new descriptor, owned once from here.
     Ok(unsafe { OwnedFd::from_raw_fd(copied.into_raw()) })
@@ -316,7 +316,7 @@ fn copy_past(fd: BorrowedFd<'_>, lowest: RawFd) -> io::Result<OwnedFd> {
 #[cfg(target_os = "macos")]
 fn watch_exit(pid: pid_t) -> io::Result<OwnedFd> {
     use blaze_sys::posix::io::{Filter, Kevent, KeventFlags, NoteFlags, kevent, kqueue};
-    let made = kqueue().map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
+    let made = crate::raw::retry_intr(kqueue).map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
     // SAFETY: `into_raw` hands over the new kqueue, owned once from here.
     let kq = unsafe { OwnedFd::from_raw_fd(made.into_raw()) };
     crate::net::set_cloexec(kq.as_raw_fd())?;
@@ -329,7 +329,7 @@ fn watch_exit(pid: pid_t) -> io::Result<OwnedFd> {
         udata: 0,
     };
     // The kqueue made above; one change; no events asked.
-    match kevent(Fd::new(kq.as_raw_fd()), &[change], &mut [], None) {
+    match crate::raw::retry_intr(|| kevent(Fd::new(kq.as_raw_fd()), &[change], &mut [], None)) {
         Ok(_) | Err(Errno::Srch) => {}
         Err(errno) => return Err(io::Error::from_raw_os_error(i32::from(errno.raw()))),
     }

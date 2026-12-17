@@ -92,7 +92,6 @@ pub mod decimal;
 mod descriptors;
 pub mod dgram;
 pub mod exit;
-#[allow(unsafe_code, reason = "setsockopt and getsockopt of values on the stack; bind, listen and connect of a sockaddr")]
 pub mod sockopt;
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code, reason = "the fanotify driver: its system calls and the events it reads")]
