@@ -1,8 +1,8 @@
 {
   "crate": "blaze-preview",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3914,
+  "wave": 3,
+  "last_pr": 4055,
   "fixed": [
     {
       "pr": 3914,
@@ -18,7 +18,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4055,
       "lane": "H202",
       "severity": "P2",
       "summary": "Bound initial allocations for Markdown and table previews",
@@ -29,7 +29,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4055,
       "lane": "H202",
       "severity": "P1",
       "summary": "Apply the HTML URL policy to Markdown previews",

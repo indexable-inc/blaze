@@ -1,8 +1,8 @@
 {
   "crate": "blaze-site",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3894,
+  "wave": 3,
+  "last_pr": 4055,
   "fixed": [
     {
       "pr": 3894,
@@ -30,7 +30,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4055,
       "lane": "H202",
       "severity": "P1",
       "summary": "Migrate the site and Open Graph renderer to the lifetime-based ECS API",
@@ -44,7 +44,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4055,
       "lane": "H202",
       "severity": "P2",
       "summary": "Propagate Open Graph shaping allocation errors",

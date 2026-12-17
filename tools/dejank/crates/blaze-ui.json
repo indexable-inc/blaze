@@ -1,8 +1,8 @@
 {
   "crate": "blaze-ui",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3949,
+  "wave": 3,
+  "last_pr": 4055,
   "fixed": [
     {
       "pr": 3894,
@@ -58,7 +58,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4055,
       "lane": "H202",
       "severity": "P1",
       "summary": "Align UI ownership and borrowing with World<'a> and ReactiveGraph<'a>",

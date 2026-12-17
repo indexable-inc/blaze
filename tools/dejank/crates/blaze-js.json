@@ -1,8 +1,8 @@
 {
   "crate": "blaze-js",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3894,
+  "wave": 3,
+  "last_pr": 4055,
   "fixed": [
     {
       "pr": 3894,
@@ -32,7 +32,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4055,
       "lane": "H202",
       "severity": "P2",
       "summary": "Bound the initial reservation for decoding string literals",

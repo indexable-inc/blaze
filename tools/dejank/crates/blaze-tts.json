@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tts",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3916,
+  "wave": 2,
+  "last_pr": 4055,
   "fixed": [
     {
       "pr": 3916,

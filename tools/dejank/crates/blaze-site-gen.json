@@ -1,8 +1,8 @@
 {
   "crate": "blaze-site-gen",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3894,
+  "wave": 3,
+  "last_pr": 4055,
   "fixed": [
     {
       "pr": 3894,
@@ -31,7 +31,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4055,
       "lane": "H202",
       "severity": "P1",
       "summary": "Use Stage-0 string slicing and escape HTML quotes and CSS angle brackets",
