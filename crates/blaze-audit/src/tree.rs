@@ -2,10 +2,11 @@
 //! commit id cannot. Git names commits by SHA-1 or SHA-256. In either case, blaze hashes
 //! the checked-out tree independently using blaze-fetch's canonical listing.
 //!
-//! **What is hashed, exactly.** The listing `blaze tree 2` ([`blaze_fetch::tree`]) of the
+//! **What is hashed, exactly.** The listing `blaze tree 3` ([`blaze_fetch::tree`]) of the
 //! tree's files: one line a file, sorted by the path's bytes, each `<kind> <BLAKE3 of its
 //! bytes> <length> <path>`, where kind is `file`, `exec` (any executable bit) or `link` (a
-//! symlink, its bytes where it points); paths `/`-separated UTF-8 relative to the tree's root.
+//! symlink, its bytes where it points) or `submodule` (a gitlink's commit bytes);
+//! paths `/`-separated UTF-8 relative to the tree's root.
 //! Directories are not listed; nothing of a `.git` (the repository's own, not the tree's) is
 //! listed, nor the files at the root a fetcher writes ([`MARKERS`]). The digest is the pin's
 //! algorithm over the listing's bytes: BLAKE3 for what blaze records, SHA-256 or SHA-512 where
@@ -210,15 +211,15 @@ pub fn digest(files: &[TreeFile<'_>], algo: Algo) -> Result<Digest, TreeRefused>
     if files.len() > MOST_FILES {
         return Err(TreeRefused::TooMany { files: files.len() });
     }
+    let names = files.iter().fold(0usize, |total, file| total.saturating_add(file.path.len()));
+    if names > MOST_NAMES_BYTES {
+        return Err(TreeRefused::Listing("tree paths exceed 128 MiB in total".to_owned()));
+    }
+    // Check totals before hashing. A prefix crossing the budget depends on directory order.
     let mut bytes = 0u64;
-    let mut names = 0usize;
-    let mut entries: Vec<Entry, Global> = Vec::with_capacity_in(files.len(), Global);
-    let mut links = Vec::new_in(Global);
+    let mut included = Vec::new_in(Global);
+    let mut targets = Vec::new_in(Global);
     for file in files {
-        names = names.saturating_add(file.path.len());
-        if names > MOST_NAMES_BYTES {
-            return Err(TreeRefused::Listing("tree paths exceed 128 MiB in total".to_owned()));
-        }
         if file.path.len() > MOST_PATH_BYTES || file.path.split('/').nth(MOST_COMPONENTS).is_some() {
             return Err(TreeRefused::Listing("tree path exceeds 4096 bytes or 256 components".to_owned()));
         }
@@ -227,22 +228,32 @@ pub fn digest(files: &[TreeFile<'_>], algo: Algo) -> Result<Digest, TreeRefused>
         }
         let len = u64::try_from(file.bytes.len()).map_err(|_| TreeRefused::TooBig { bytes: u64::MAX })?;
         bytes = bytes.saturating_add(len);
-        if bytes > MOST_BYTES {
-            return Err(TreeRefused::TooBig { bytes });
-        }
+        included.push((file, len));
         if file.kind == Kind::Link {
-            if file.bytes.len() > MOST_PATH_BYTES {
-                return Err(TreeRefused::Listing("symlink target exceeds 4096 bytes".to_owned()));
-            }
-            let target = core::str::from_utf8(file.bytes).map_err(|why| TreeRefused::Escapes {
-                path: file.path.to_owned(),
-                target: why.to_string(),
-            })?;
-            if bad_target(target) {
-                return Err(TreeRefused::Escapes { path: file.path.to_owned(), target: target.to_owned() });
-            }
-            links.push((file.path, target));
+            targets.push((file.path, file.bytes));
         }
+    }
+    if bytes > MOST_BYTES {
+        return Err(TreeRefused::TooBig { bytes });
+    }
+    // Check symlinks in path order before hashing. Compare contents only for duplicate links.
+    if targets.iter().any(|(_, target)| target.len() > MOST_PATH_BYTES) {
+        return Err(TreeRefused::Listing("symlink target exceeds 4096 bytes".to_owned()));
+    }
+    targets.sort_unstable_by(|a, b| link_order(a.0, b.0).then_with(|| a.cmp(b)));
+    let mut links = Vec::with_capacity_in(targets.len(), Global);
+    for (path, raw) in targets {
+        let target = core::str::from_utf8(raw).map_err(|why| TreeRefused::Escapes {
+            path: path.to_owned(),
+            target: why.to_string(),
+        })?;
+        if bad_target(target) {
+            return Err(TreeRefused::Escapes { path: path.to_owned(), target: target.to_owned() });
+        }
+        links.push((path, target));
+    }
+    let mut entries: Vec<Entry, Global> = Vec::with_capacity_in(included.len(), Global);
+    for (file, len) in included {
         entries.push(Entry {
             path: file.path.to_owned(),
             kind: file.kind,
@@ -251,7 +262,6 @@ pub fn digest(files: &[TreeFile<'_>], algo: Algo) -> Result<Digest, TreeRefused>
         });
     }
     let listed = listing(&mut entries).map_err(|it| TreeRefused::Listing(it.to_string()))?;
-    links.sort_unstable_by(|a, b| link_order(a.0, b.0));
     for &(path, target) in &links {
         if resolves_outside(path, target, &links) {
             return Err(TreeRefused::Escapes { path: path.to_owned(), target: target.to_owned() });

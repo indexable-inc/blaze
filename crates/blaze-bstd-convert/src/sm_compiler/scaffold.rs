@@ -198,9 +198,13 @@ pub fn generate_blaze_c_toml_section(info: &CInteropInfo) -> String {
         let _ = writeln!(out, "include = [{}]", items.join(", "));
     }
     if !info.defines.is_empty() {
+        // Callers may construct CInteropInfo directly. Match the analyzer's
+        // first-definition rule so inline TOML keys remain unique.
+        let mut seen = BTreeSet::new();
         let pairs: Vec<String> = info
             .defines
             .iter()
+            .filter(|(key, _)| seen.insert(key.as_str()))
             .map(|(k, v)| {
                 let val = v.as_deref().unwrap_or("1");
                 format!("{} = {}", toml_string(k), toml_string(val))

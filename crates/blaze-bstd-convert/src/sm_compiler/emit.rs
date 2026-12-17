@@ -352,8 +352,14 @@ pub(super) fn emit_sans_io_machine(
                     (Some(b), UnwrapMode::UnwrapOrPanic) => {
                         let _ = writeln!(out, "                let {mkw}{b} = __res.expect(\"effect failed\");");
                     }
-                    (Some(b), UnwrapMode::UnwrapOrDefault) => {
-                        let _ = writeln!(out, "                let {mkw}{b} = __res.unwrap_or_default();");
+                    (binding, UnwrapMode::UnwrapOrDefault) => {
+                        let target = binding.as_deref().unwrap_or("_");
+                        let init = match (alloc_mode, effect.kind.ok_payload_type()) {
+                            (SmAllocMode::BstdExplicitAlloc, "String") => "unwrap_or_else(|_| bstd::mem::String::new_in(alloc))",
+                            (SmAllocMode::BstdExplicitAlloc, "Vec<u8>") => "unwrap_or_else(|_| bstd::vec::Vec::new_in(alloc))",
+                            (SmAllocMode::PlainAlloc | SmAllocMode::BstdExplicitAlloc, _) => "unwrap_or_default()",
+                        };
+                        let _ = writeln!(out, "                let {mkw}{target} = __res.{init};");
                     }
                     (Some(b), UnwrapMode::Raw) => {
                         let _ = writeln!(out, "                let {mkw}{b} = __res;");
@@ -366,9 +372,6 @@ pub(super) fn emit_sans_io_machine(
                     }
                     (None, UnwrapMode::UnwrapOrPanic) => {
                         let _ = writeln!(out, "                __res.expect(\"effect failed\");");
-                    }
-                    (None, UnwrapMode::UnwrapOrDefault) => {
-                        let _ = writeln!(out, "                let _ = __res.unwrap_or_default();");
                     }
                     (Some(_) | None, UnwrapMode::TryPropagate) => {
                         return None;
@@ -724,9 +727,10 @@ pub(super) fn emit_bstd_driver(
     for cap in caps.values() {
         let _ = write!(out, ", {cap}");
     }
-    for (k, ty) in &cfg.params {
+    // Source parameters may share names with driver capabilities (e.g. err).
+    for (index, (_, ty)) in cfg.params.iter().enumerate() {
         let mapped = alloc_type(ty, alloc_mode);
-        let _ = write!(out, ", {k}: {mapped}");
+        let _ = write!(out, ", arg{index}: {mapped}");
     }
     let _ = writeln!(out, ") -> {ret_ty} {{");
     let _ = writeln!(out, "    const MAX_STEPS: usize = 10_000;");
@@ -736,12 +740,12 @@ pub(super) fn emit_bstd_driver(
         let _ = write!(out, "alloc");
         first = false;
     }
-    for (k, _) in &cfg.params {
+    for index in 0..cfg.params.len() {
         if !first {
             let _ = write!(out, ", ");
         }
         first = false;
-        let _ = write!(out, "{k}");
+        let _ = write!(out, "arg{index}");
     }
     let _ = writeln!(out, ");");
     let _ = writeln!(out, "    let mut event = {p}Event::Start;");
@@ -782,26 +786,26 @@ pub(super) fn emit_bstd_driver(
                 let ok_s = str_in("s");
                 let _ = writeln!(
                     out,
-                    "                    {p}Effect::ReadFileString {{ path }} => {{ let r = bstd::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| fs.read_all(cx, &p, cx.frame()).map_err(|e| {ef})).and_then(|b| core::str::from_utf8(&b).map(|s| {ok_s}).map_err(|e| {ef})); {p}Event::ReadFileStringDone(r) }}"
+                    "                    {p}Effect::ReadFileString {{ path }} => {{ let mut b = cx.bytes(); let r = bstd::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| fs.read_all(cx, &p, &mut b).map_err(|e| {ef})).and_then(|_| core::str::from_utf8(b.as_slice()).map(|s| {ok_s}).map_err(|e| {ef})); {p}Event::ReadFileStringDone(r) }}"
                 );
             }
             EffectKind::ReadFileBytes => {
                 let ef = err_fmt("\"{e}\"");
                 let ok_b = if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-                    "bstd::vec::Vec::from_slice_in(&b, alloc)"
+                    "bstd::vec::Vec::from_slice_in(b.as_slice(), alloc)"
                 } else {
-                    "b.to_vec()"
+                    "b.as_slice().to_vec()"
                 };
                 let _ = writeln!(
                     out,
-                    "                    {p}Effect::ReadFileBytes {{ path }} => {{ let r = bstd::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| fs.read_all(cx, &p, cx.frame()).map(|b| {ok_b}).map_err(|e| {ef})); {p}Event::ReadFileBytesDone(r) }}"
+                    "                    {p}Effect::ReadFileBytes {{ path }} => {{ let mut b = cx.bytes(); let r = bstd::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| fs.read_all(cx, &p, &mut b).map(|_| {ok_b}).map_err(|e| {ef})); {p}Event::ReadFileBytesDone(r) }}"
                 );
             }
             EffectKind::WriteFile => {
                 let ef = err_fmt("\"{e}\"");
                 let _ = writeln!(
                     out,
-                    "                    {p}Effect::WriteFile {{ path, data }} => {{ let r = bstd::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| fs.publish_unsynced(cx, &p, bstd::fs::Content::Bytes(data.as_bytes()), bstd::fs::Unsynced::No).map(|_| ()).map_err(|e| {ef})); {p}Event::WriteFileDone(r) }}"
+                    "                    {p}Effect::WriteFile {{ path, data }} => {{ let r = bstd::Path::new(path.as_str()).map_err(|e| {ef}).and_then(|p| fs.publish_unsynced(cx, &p, bstd::fs::Content::bytes(data.as_bytes()), bstd::fs::Unsynced::No).map(|_| ()).map_err(|e| {ef})); {p}Event::WriteFileDone(r) }}"
                 );
             }
             EffectKind::ReadEnv => {
@@ -810,7 +814,7 @@ pub(super) fn emit_bstd_driver(
                 let ok_s = str_in("s");
                 let _ = writeln!(
                     out,
-                    "                    {p}Effect::ReadEnv {{ name }} => {{ let r = bstd::VarName::new(name.as_str()).map_err(|e| {ef}).and_then(|v| env.get(&v).map(|s| {ok_s}).ok_or_else(|| {miss})); {p}Event::ReadEnvDone(r) }}"
+                    "                    {p}Effect::ReadEnv {{ name }} => {{ let r = bstd::VarName::new(name.as_str()).map_err(|e| {ef}).and_then(|v| env.get(&v).map_err(|e| {ef})).and_then(|value| value.map(|s| {ok_s}).ok_or_else(|| {miss})); {p}Event::ReadEnvDone(r) }}"
                 );
             }
             EffectKind::ReadClock => {
@@ -844,7 +848,7 @@ pub(super) fn emit_bstd_driver(
                 let fail = failed("write to err");
                 let _ = writeln!(
                     out,
-                    "                    {p}Effect::WriteErr {{ text }} => {{ if let Err(e) = out.err_line(cx, text.as_str()) {{ {fail} }} {p}Event::WriteErrDone }}"
+                    "                    {p}Effect::WriteErr {{ text }} => {{ if let Err(e) = err.line(cx, text.as_str()) {{ {fail} }} {p}Event::WriteErrDone }}"
                 );
             }
             EffectKind::HttpGet => {
@@ -902,9 +906,13 @@ pub(super) fn emit_sim_test(
     let test_fn = to_snake_case(p);
     let mut out = String::new();
     let _ = writeln!(out, "#[cfg(test)]");
-    let _ = writeln!(out, "fn {test_fn}_machine_sim_smoke() {{");
     if alloc_mode == SmAllocMode::BstdExplicitAlloc {
-        let _ = writeln!(out, "    let alloc = bstd::mem::Heap::testing().alloc();");
+        let _ = writeln!(out, "#[bstd::test]");
+        let _ = writeln!(out, "fn {test_fn}_machine_sim_smoke(_cx: &bstd::Cx, heap: bstd::mem::Heap) {{");
+        let _ = writeln!(out, "    let alloc = heap.alloc();");
+    } else {
+        let _ = writeln!(out, "#[test]");
+        let _ = writeln!(out, "fn {test_fn}_machine_sim_smoke() {{");
     }
     let _ = write!(out, "    let mut m = {p}Machine::new(");
     let mut first = true;
@@ -912,12 +920,17 @@ pub(super) fn emit_sim_test(
         let _ = write!(out, "alloc");
         first = false;
     }
-    for _ in &cfg.params {
+    for (_, ty) in &cfg.params {
         if !first {
             let _ = write!(out, ", ");
         }
         first = false;
-        let _ = write!(out, "Default::default()");
+        let init = match (alloc_mode, ty.as_str()) {
+            (SmAllocMode::BstdExplicitAlloc, "String") => "bstd::mem::String::new_in(alloc)",
+            (SmAllocMode::BstdExplicitAlloc, t) if t.starts_with("Vec<") => "bstd::vec::Vec::new_in(alloc)",
+            (SmAllocMode::PlainAlloc | SmAllocMode::BstdExplicitAlloc, _) => "Default::default()",
+        };
+        out.push_str(init);
     }
     let _ = writeln!(out, ");");
     let _ = writeln!(out, "    let mut step = m.step({p}Event::Start);");

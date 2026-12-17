@@ -2,7 +2,7 @@
   "crate": "blaze-alloc-count",
   "status": "clean",
   "wave": 3,
-  "last_pr": 4058,
+  "last_pr": 4088,
   "fixed": [
     {
       "pr": 3914,
@@ -45,6 +45,7 @@
     "Allocator arguments/layouts pass through to System with thread-local accounting; backtrace capture at measurement entry eliminates recursive std backtrace mutex deadlock (#3914).",
     "Wave-3 panic-free sweep (#4058, H177) converted TLS access, trace buffer growth, slicing, and panic reporting to fallible non-unwinding paths.",
     "H226 static review: production counters are thread-local Cells. Reset, updates, snapshots and restoration require no cross-thread fences on AArch64. OnceLock and Once publish shared configuration and hook state. The test-only relaxed atomic is read after join.",
-    "H226 documented request accounting and added a regression for nested saturation, recursive suppression and reset. Deallocation never subtracts, realloc counts the new size, and System receives the caller's valid layout unchanged. No stage-0 replacements were needed. Tests were not run."
+    "H226 documented request accounting and added a regression for nested saturation, recursive suppression and reset. Deallocation never subtracts, realloc counts the new size, and System receives the caller's valid layout unchanged. No stage-0 replacements were needed. Tests were not run.",
+    "H253 static review only. Checked all four GlobalAlloc methods, System forwarding, Layout, thread-local cells, OnceLock, Once and test APIs. Saturating counters and fallible TLS access keep accounting non-panicking. A caught trace panic aborts before its payload can unwind through the allocator. No signature changes or stage-0 replacements were needed. No compilation or runtime tests were run."
   ]
 }

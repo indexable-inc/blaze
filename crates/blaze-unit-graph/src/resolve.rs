@@ -54,20 +54,6 @@ impl<'s> V<'s> {
             FeatureValue::DepFeature { dep, feature, weak } => V::DepFeature(dep, feature, *weak),
         }
     }
-
-    /// A dependency's `features = [..]` entry or a command line's: the same spelling.
-    fn parse(text: &'s str) -> V<'s> {
-        if let Some(dep) = text.strip_prefix("dep:") {
-            return V::Dep(dep);
-        }
-        match text.split_once('/') {
-            Some((dep, feature)) => match dep.strip_suffix('?') {
-                Some(dep) => V::DepFeature(dep, feature, true),
-                None => V::DepFeature(dep, feature, false),
-            },
-            None => V::Feature(text),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -532,6 +518,10 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 return Err(UnitError::RootUnanswered { root: child });
             }
         }
+        // Unit keys use target indices. Give explicit [[bin]] tables and
+        // directly supplied targets the same order as discovered targets.
+        package.bins.as_mut_slice().sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        package.extras.as_mut_slice().sort_unstable_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
         let mut holds = LinearGuard::new(CompactVec::with_capacity(package.deps.len()), move |v: CompactVec<(bool, bool)>| v.drop_with(alloc));
         for dep in package.deps.iter_mut() {
             if let DepSource::Git { url } = &mut dep.source {
@@ -931,9 +921,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 let (root, package) = roots[at];
                 let value = match parts {
                     Some((p, f)) if p == package.name.as_str() => Some(V::Feature(f)),
-                    Some((p, _)) => {
+                    Some((p, f)) => {
                         let dep = p.strip_suffix('?').unwrap_or(p);
-                        (!self.entries(root, package, dep).is_empty()).then(|| V::parse(text))
+                        (!self.entries(root, package, dep).is_empty()).then_some(V::DepFeature(dep, f, dep != p))
                     }
                     None => package.feature(text).map(|_| V::Feature(text)),
                 };
@@ -993,7 +983,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     st.work.push(Work::Value(cn, V::Feature("default"), &package.name));
                 }
                 for feature in dep.features.iter() {
-                    st.work.push(Work::Value(cn, V::parse(feature), &package.name));
+                    // A dependency's features list names only features of that child.
+                    st.work.push(Work::Value(cn, V::Feature(feature), &package.name));
                 }
                 st.work.push(Work::Visit(cn));
             }

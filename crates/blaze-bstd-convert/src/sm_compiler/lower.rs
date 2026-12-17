@@ -455,7 +455,9 @@ impl<'a> CfgBuilder<'a> {
                 self.iter_counter = idx.checked_add(1)?;
                 let items_var = format!("__for_items_{idx}");
                 let pos_var = format!("__for_idx_{idx}");
-                let items_init = format!("let {items_var} = ({iter_expr}).into_iter().collect::<Vec<_>>();");
+                // supported_effects admits only an owned Vec<String>. Moving
+                // it preserves its allocator and avoids a second collection.
+                let items_init = format!("let {items_var} = {iter_expr};");
                 let pos_init = format!("let mut {pos_var}: usize = 0;");
                 let loop_cond = format!("{pos_var} < {items_var}.len()");
                 let elem_bind = format!("let {pat} = {items_var}[{pos_var}].clone();");

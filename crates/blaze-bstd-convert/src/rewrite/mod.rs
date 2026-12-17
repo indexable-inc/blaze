@@ -2,7 +2,7 @@
 //!
 //! Every Rust source edit is computed from exact `syntax::TextRange` byte spans, validated to be
 //! non-overlapping, and emitted in source order so untouched code, comments, and formatting are
-//! preserved byte-for-byte. Every `Cargo.toml` edit uses `blaze-toml::Document` + `Edit`.
+//! preserved byte-for-byte. Manifest edits use validated byte spans from `blaze_toml::Document`.
 //!
 //! Features:
 //! - Grouped `use std::{...}` splitting into `core::{...}`, `bstd::{...}`, and remaining `std::{...}`.
@@ -143,7 +143,7 @@ pub fn convert_workspace(
             }
         }
         let summary_idx = crate_summaries.len();
-        manifests.push(krate.manifest_path.as_str());
+        manifests.push(krate);
         let summary = convert_one_crate(krate, decisions, &mut out_files, alloc);
         let crate_ident = krate.name.replace('-', "_");
         for rs_path in &krate.rs_files {
@@ -210,12 +210,16 @@ pub fn convert_workspace(
     let Some(total_cross_crate_call_rewrites) = propagate_and_rewrite_workspace_capabilities(
         &mut ws_files,
         alloc_strategy,
-        &mut |summary_idx, edits| {
+        &mut |summary_idx, edits, needs_std_bridge| {
             if edits != 0 {
                 late_bstd.insert(summary_idx);
             }
             if let Some(summary) = crate_summaries.get_mut(summary_idx) {
                 summary.ast_edits_applied = summary.ast_edits_applied.saturating_add(edits);
+                if needs_std_bridge && !summary.bstd_features.iter().any(|name| name == "std-bridge") {
+                    summary.bstd_features.push("std-bridge".to_owned());
+                    summary.bstd_features.sort();
+                }
             }
         },
     ) else {
@@ -227,14 +231,14 @@ pub fn convert_workspace(
     // A caller may first mention bstd when it forwards a capability to a
     // different crate. The original per-crate pass cannot see that edge.
     for index in late_bstd {
-        let (Some(summary), Some(&path)) = (crate_summaries.get_mut(index), manifests.get(index))
+        let (Some(summary), Some(&krate)) = (crate_summaries.get_mut(index), manifests.get(index))
         else { return ConversionResult { files: snapshot.files.clone(), ..ConversionResult::default() } };
-        if !summary.added_bstd {
-            if let Some(manifest) = out_files.get_mut(path) {
+        if !summary.added_bstd || summary.bstd_features.iter().any(|name| name == "std-bridge") {
+            if let Some(manifest) = out_files.get_mut(&krate.manifest_path) {
                 let updated = rewrite_manifest(
-                    manifest, &[], &[], true, decisions.bstd_path.as_deref(), &[], &[], None, alloc,
+                    manifest, &[], &[], true, decisions.bstd_path.as_deref(), &summary.bstd_features, &[], None, alloc,
                 );
-                summary.added_bstd = *manifest != updated;
+                summary.added_bstd |= *manifest != updated && !has_bstd(krate);
                 *manifest = updated;
             }
         }
@@ -290,6 +294,11 @@ fn is_build_script(krate: &CrateAnalysis, path: &str) -> bool {
     path.strip_suffix("build.rs").is_some_and(|prefix| {
         if krate.dir.is_empty() { prefix.is_empty() } else { prefix.strip_suffix('/') == Some(krate.dir.as_str()) }
     })
+}
+
+fn has_bstd(krate: &CrateAnalysis) -> bool {
+    krate.deps.iter().any(|dep| dep.section == DepSection::Normal
+        && matches!(dep.package.as_str(), "blaze-std" | "bstd"))
 }
 
 fn convert_one_crate(
@@ -601,9 +610,7 @@ fn convert_one_crate(
             kept_deps.append(&mut removed_deps);
             complete = false;
         }
-        added_bstd = needs_bstd && updated != *manifest_src
-            && !krate.deps.iter().any(|dep| dep.section == DepSection::Normal
-                && matches!(dep.package.as_str(), "blaze-std" | "bstd"));
+        added_bstd = needs_bstd && updated != *manifest_src && !has_bstd(krate);
         *manifest_src = updated;
     }
 
@@ -694,7 +701,7 @@ pub fn rewrite_rust_source(
     let Some(cross_crate) = propagate_and_rewrite_workspace_capabilities(
         &mut bufs,
         alloc_strategy,
-        &mut |_, edits| count_b = count_b.saturating_add(edits),
+        &mut |_, edits, _| count_b = count_b.saturating_add(edits),
     ) else {
         return (src.to_owned(), 0, true);
     };

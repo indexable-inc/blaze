@@ -1034,7 +1034,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                 for &(src, patch) in sources.iter() {
                     // Aliases from one source are adjacent. Validate every declaration before deduplicating.
                     local.validate(patch, alloc)?;
-                    if pkg.patched_from.last().is_none_or(|existing| existing.as_str() != src.as_str()) {
+                    if pkg.patched_from.last().map_or(true, |existing| existing.as_str() != src.as_str()) {
                         pkg.patched_from.push(src.clone_in(alloc));
                     }
                 }
@@ -1312,7 +1312,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             if role == MemberRole::PathPackage && dep.kind == DepKind::Dev {
                 continue;
             }
-            dependencies.push(self.dependency(dep, ws, root_dir, &found.dir, locals)?);
+            dependencies.push(self.dependency(dep, ws, root_dir, &found.dir, locals, edition)?);
         }
         // cargo's implicit features: an optional dependency no feature names as `dep:<name>`
         // is a feature of its own name that turns it on, placed on the dependency's line (the
@@ -1321,23 +1321,36 @@ impl<'l, 'a> Passing<'l, 'a> {
         // (`tempo-dkg-onchain-artifacts`'s `commonware-consensus`).
         let mut features = Vec::with_capacity_in(package.features.len(), alloc);
         {
-            let mut taken = BTreeMap::new_in(alloc);
+            // A suppressed implicit name is unavailable unless explicitly declared.
+            let mut available = BTreeMap::new_in(alloc);
             for feature in package.features.iter() {
-                taken.insert(feature.name.as_str(), ());
+                available.insert(feature.name.as_str(), true);
                 for value in feature.enables.iter() {
                     if let Some(name) = value.strip_prefix("dep:") {
-                        taken.insert(name, ());
+                        if !available.contains_key(name) {
+                            available.insert(name, false);
+                        }
                     }
                 }
                 features.push(feature.clone_in(alloc));
             }
             for dep in dependencies.iter().filter(|dep| dep.optional) {
-                if taken.insert(dep.name.as_str(), ()).is_none() {
+                if !available.contains_key(dep.name.as_str()) {
+                    available.insert(dep.name.as_str(), true);
                     let mut enables = Vec::with_capacity_in(1, alloc);
                     let mut turn_on = String::from_str_in("dep:", alloc);
                     turn_on.push_str(&dep.name);
                     enables.push(turn_on);
                     features.push(Feature { name: dep.name.clone_in(alloc), enables, span: dep.span });
+                }
+            }
+            // Resolve local names only after every declaration, including forward and
+            // cyclic references, and every implicit feature has been accounted for.
+            for feature in package.features.iter() {
+                for edge in feature.enables.iter() {
+                    if !edge.starts_with("dep:") && !edge.contains('/') && available.get(edge.as_str()) != Some(&true) {
+                        return Err(LayoutError::Expected { at: feature.span, key: "features", kind: "a declared or implicit feature" });
+                    }
                 }
             }
         }
@@ -1679,6 +1692,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         root_dir: &str,
         dir: &str,
         locals: &BTreeMap<&str, LocalPackage<'l, 'a>, Alloc<'a>>,
+        edition: PackageEdition,
     ) -> Result<Dependency<'a>, LayoutError<'a>> {
         let alloc = self.alloc();
         // An inherited one takes the root's entry, with this one's features added and its
@@ -1690,6 +1704,11 @@ impl<'l, 'a> Passing<'l, 'a> {
                 None => return Err(LayoutError::NotInherited { at: dep.span, key: "dependencies" }),
             },
         };
+        if edition.syntax >= edition::Edition::Edition2024 {
+            if let Some(at) = dep.underscored_defaults.or(from.underscored_defaults) {
+                return Err(LayoutError::Expected { at, key: "default_features", kind: "spelled `default-features` from edition 2024 on" });
+            }
+        }
         let package = from.package.as_ref().unwrap_or(&dep.key);
         let source = match (&from.path, &from.git) {
             (Some(path), _) => {

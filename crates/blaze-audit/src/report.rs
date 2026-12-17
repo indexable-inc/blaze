@@ -196,9 +196,9 @@ impl Finding {
     }
 
     /// The order findings are reported in: errors first, then by package, version, rule and
-    /// advisory, then the sentence, so no two findings tie unless they are the same.
-    fn key(&self) -> (Severity, &str, &str, &str, Option<&str>, &str) {
-        (self.severity, &self.package, &self.version, self.rule, self.advisory.as_deref(), &self.said)
+    /// advisory and sentence. Alternate index URLs can yield distinct chains for the same advisory.
+    fn key(&self) -> (Severity, &str, &str, &str, Option<&str>, &str, &[String]) {
+        (self.severity, &self.package, &self.version, self.rule, self.advisory.as_deref(), &self.said, &self.chain)
     }
 }
 

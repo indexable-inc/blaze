@@ -309,6 +309,7 @@ pub fn audit_batteries(lock: &Lock<'_>, members: &[&str]) -> BatteryAuditReport 
             .then_with(|| b.exclusive_transitive_count.cmp(&a.exclusive_transitive_count))
             .then_with(|| a.package_name.cmp(&b.package_name))
             .then_with(|| a.version.cmp(&b.version))
+            .then_with(|| a.required_by.cmp(&b.required_by))
     });
 
     BatteryAuditReport {

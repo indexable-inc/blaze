@@ -4,50 +4,54 @@ use alloc::{borrow::ToOwned, collections::BTreeSet, format, string::String, vec:
 use core::fmt::Write as _;
 
 use blaze_own::Alloc;
-use blaze_toml::{Document, Edit, Limits};
+use blaze_toml::{Document, Item, Limits, Origin};
+
+use super::{SpanEdit, try_apply_span_edits};
 
 /// Aliases and optional dependencies have independent local names and feature
 /// edges. A package-level path mapping cannot discharge those obligations.
 pub(super) fn protected_packages(src: &str, alloc: Alloc<'_>) -> Result<BTreeSet<String>, blaze_toml::Error> {
-    Document::with_parsed(src, Limits::CARGO, alloc, |doc| {
-        let mut protected = BTreeSet::new();
-        let mut feature_deps = BTreeSet::new();
-        if let Some(features) = doc.root().get("features") {
-            for feature in features.children() {
-                for entry in feature.children() {
-                    if let Some(value) = entry.as_str() {
-                        let dep = value.split('/').next().unwrap_or(value).trim_end_matches('?');
-                        feature_deps.insert(dep.strip_prefix("dep:").unwrap_or(dep).to_owned());
-                    }
+    Document::with_parsed(src, Limits::CARGO, alloc, |doc| protected_in(doc.root(), "dependencies"))
+}
+
+fn protected_in(root: Item<'_, '_, '_>, section: &str) -> BTreeSet<String> {
+    let mut protected = BTreeSet::new();
+    let mut feature_deps = BTreeSet::new();
+    if let Some(features) = root.get("features") {
+        for feature in features.children() {
+            for entry in feature.children() {
+                if let Some(value) = entry.as_str() {
+                    let dep = value.split('/').next().unwrap_or(value).trim_end_matches('?');
+                    feature_deps.insert(dep.strip_prefix("dep:").unwrap_or(dep).to_owned());
                 }
             }
         }
-        if let Some(targets) = doc.root().get("target") {
-            for target in targets.children() {
-                if let Some(deps) = target.get("dependencies") {
-                    for item in deps.children() {
-                        let package = item.get("package").and_then(|p| p.as_str()).unwrap_or(item.key());
-                        protected.insert(package.to_owned());
-                    }
-                }
-            }
-        }
-        if let Some(deps) = doc.root().get("dependencies") {
-            for item in deps.children() {
-                let package = item.get("package").and_then(|p| p.as_str()).unwrap_or(item.key());
-                if package != item.key() || feature_deps.contains(item.key())
-                    || item.get("workspace").and_then(|p| p.as_bool()) == Some(true)
-                    || item.get("optional").and_then(|p| p.as_bool()) == Some(true)
-                {
+    }
+    if let Some(targets) = root.get("target") {
+        for target in targets.children() {
+            if let Some(deps) = target.get(section) {
+                for item in deps.children() {
+                    let package = item.get("package").and_then(|p| p.as_str()).unwrap_or(item.key());
                     protected.insert(package.to_owned());
                 }
             }
         }
-        protected
-    })
+    }
+    if let Some(deps) = root.get(section) {
+        for item in deps.children() {
+            let package = item.get("package").and_then(|p| p.as_str()).unwrap_or(item.key());
+            if package != item.key() || feature_deps.contains(item.key())
+                || item.get("workspace").and_then(|p| p.as_bool()) == Some(true)
+                || item.get("optional").and_then(|p| p.as_bool()) == Some(true)
+            {
+                protected.insert(package.to_owned());
+            }
+        }
+    }
+    protected
 }
 
-/// Losslessly rewrite a crate's `Cargo.toml` using `blaze-toml::Document` + `Edit`, the
+/// Losslessly rewrite a crate's `Cargo.toml` using `blaze_toml::Document` spans, the
 /// document parsed and edited in `alloc` (scratch: nothing made in it outlives the call).
 #[expect(
     clippy::too_many_arguments,
@@ -84,13 +88,19 @@ pub fn rewrite_manifest(
     }
     // Finish removals first. Their spans belong to the original document only.
     let Ok(Some(mut current)) = Document::with_parsed(src, Limits::CARGO, alloc, |doc| {
-        let mut edit = Edit::new_in(doc, alloc);
+        let mut edits = Vec::new();
         for (section, names) in [("dependencies", remove_deps), ("build-dependencies", remove_build_deps)] {
             let Some(table) = doc.root().get(section) else { continue };
             if !table.is_table() {
                 return None;
             }
-            let packages: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+            let mut packages: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+            if !packages.is_empty() {
+                for package in protected_in(doc.root(), section) {
+                    packages.remove(package.as_str());
+                }
+            }
+            let mut inline = Vec::new();
             for item in table.children() {
                 if !item.is_table() && item.as_str().is_none() {
                     return None;
@@ -101,15 +111,18 @@ pub fn rewrite_manifest(
                 // Decisions are keyed by package. An unrelated package can reuse a
                 // removed package's name as its local alias.
                 let package = item.get("package").and_then(|p| p.as_str()).unwrap_or(item.key());
-                if packages.contains(package) && edit.remove(item).is_err() {
-                    return None;
+                let remove = packages.contains(package);
+                if table.origin() == Origin::Inline {
+                    inline.push((item, remove));
+                } else if remove {
+                    remove_dependency_lines(src, item, &mut edits)?;
                 }
             }
+            if inline.iter().any(|&(_, remove)| remove) {
+                remove_inline_dependencies(src, table, &inline, &mut edits)?;
+            }
         }
-        match edit.finish() {
-            Ok(text) => Some(text.as_str().to_owned()),
-            Err(_) => None,
-        }
+        try_apply_span_edits(src, edits)
     }) else {
         return src.to_owned();
     };
@@ -129,7 +142,8 @@ pub fn rewrite_manifest(
                         && items.children().all(|item| item.as_str().is_some());
                     (valid, items.span(), items.is_empty())
                 });
-                (dep.origin(), dep.span(), dep.is_empty(), array, present)
+                let in_inline = dep.parent().is_some_and(|p| p.origin() == Origin::Inline);
+                (dep.origin(), dep.span(), dep.is_empty(), in_inline, array, present)
             });
         let has_c = doc.root().get("package")
             .and_then(|item| item.get("metadata"))
@@ -141,15 +155,15 @@ pub fn rewrite_manifest(
         return src.to_owned();
     };
 
+    let requested: BTreeSet<&str> = bstd_features.iter().map(String::as_str).collect();
     // Add only missing features, retaining comments and the spelling of
     // existing entries. Subtables can precede their parent's header.
-    if let Some((kind, range, empty, array, mut present)) = features {
-        let missing: Vec<String> = bstd_features.iter()
-            .filter(|name| add_bstd && present.insert((*name).clone()))
-            .map(|name| toml_string(name))
+    if let Some((kind, range, empty, in_inline, array, present)) = features {
+        let missing: Vec<String> = requested.iter().copied()
+            .filter(|name| add_bstd && !present.contains(*name))
+            .map(toml_string)
             .collect();
         if !missing.is_empty() {
-            use blaze_toml::Origin;
             let values = missing.join(", ");
             if let Some((valid, span, empty)) = array {
                 if !valid {
@@ -171,6 +185,11 @@ pub fn rewrite_manifest(
                             return src.to_owned();
                         }
                     }
+                    Origin::Dotted if in_inline => {
+                        let Some(key) = current.get(range.clone()) else { return src.to_owned() };
+                        let addition = format!("{key}.{entry}, ");
+                        current.insert_str(range.start, &addition);
+                    }
                     Origin::Dotted => {
                         let Some(prefix) = current.get(..range.end) else { return src.to_owned() };
                         let line = prefix.rsplit_once('\n').map_or(prefix, |(_, tail)| tail);
@@ -190,42 +209,51 @@ pub fn rewrite_manifest(
         }
     }
 
-    let Ok((origin, span, mut keys)) = Document::with_parsed(&current, Limits::CARGO, alloc, |doc| {
+    let Ok((origin, span, mut keys, bstd_key)) = Document::with_parsed(&current, Limits::CARGO, alloc, |doc| {
+        // A workspace root can itself be a package. Inheritance uses the
+        // workspace dependency key, even when the library is named bstd.
+        let workspace = doc.root().get("workspace").and_then(|ws| ws.get("dependencies"));
+        let bstd_key = if bstd_path.is_none() && workspace.is_some_and(|deps| {
+            deps.get("blaze-std").is_some() && deps.get("bstd").is_none()
+        }) {
+            "blaze-std"
+        } else {
+            "bstd"
+        };
         if let Some(table) = doc.root().get("dependencies") {
             let keys: BTreeSet<String> = table.children().map(|item| item.key().to_owned()).collect();
-            (table.origin(), table.span(), keys)
+            (table.origin(), table.span(), keys, bstd_key)
         } else {
-            (blaze_toml::Origin::Implicit, 0..0, BTreeSet::new())
+            (Origin::Implicit, 0..0, BTreeSet::new(), bstd_key)
         }
     }) else {
         return src.to_owned();
     };
     let had_entries = !keys.is_empty();
     let mut additions = Vec::new();
-    if add_bstd && !keys.contains("blaze-std") && keys.insert("bstd".to_owned()) {
+    if add_bstd && !keys.contains("blaze-std") && !keys.contains("bstd") {
+        keys.insert(bstd_key.to_owned());
         let mut spec = match bstd_path {
             Some(path) => format!("package = \"blaze-std\", path = {}", toml_string(path)),
             None => "workspace = true".to_owned(),
         };
-        if !bstd_features.is_empty() {
-            let mut seen = BTreeSet::new();
-            let features: Vec<String> = bstd_features.iter()
-                .filter(|name| seen.insert(name.as_str()))
-                .map(|name| toml_string(name))
-                .collect();
+        if !requested.is_empty() {
+            let features: Vec<String> = requested.into_iter().map(toml_string).collect();
             let _ = write!(spec, ", features = [{}]", features.join(", "));
         }
-        additions.push(format!("bstd = {{ {spec} }}"));
+        additions.push(format!("{bstd_key} = {{ {spec} }}"));
     }
-    for extra in extra_blaze_crates {
+    for extra in extra_blaze_crates.iter().collect::<BTreeSet<_>>() {
         if keys.insert(extra.clone()) {
-            let mut key = blaze_own::String::new_in(alloc);
-            blaze_toml::write_key(extra, &mut key);
-            additions.push(format!("{} = {{ workspace = true }}", key.as_str()));
+            let key = if !extra.is_empty() && extra.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+                extra.clone()
+            } else {
+                toml_string(extra)
+            };
+            additions.push(format!("{key} = {{ workspace = true }}"));
         }
     }
     if !additions.is_empty() {
-        use blaze_toml::Origin;
         match origin {
             Origin::Header => {
                 // Only the parser can tell a header from text in a multiline value.
@@ -270,6 +298,78 @@ pub fn rewrite_manifest(
         Ok(()) => current,
         Err(_) => src.to_owned(),
     }
+}
+
+// The apps workspace uses blaze-toml's reader without the optional data/editor feature.
+// A dotted dependency can have unrelated assignments between its fields. Delete only
+// physical headers and assignments, using the value end to skip multiline content.
+fn remove_dependency_lines(src: &str, item: Item<'_, '_, '_>, edits: &mut Vec<SpanEdit>) -> Option<()> {
+    let mut pending = Vec::from([item]);
+    while let Some(node) = pending.pop() {
+        match node.origin() {
+            Origin::Header | Origin::Dotted | Origin::Implicit => {
+                pending.extend(node.children());
+                if node.origin() != Origin::Header || node.is_array() {
+                    continue;
+                }
+            }
+            Origin::Inline | Origin::Value => {}
+        }
+        // A subtable may have introduced the key before its own header.
+        // Only the header span moves when an implicit table becomes explicit.
+        let anchor = if node.origin() == Origin::Header { node.span().start } else { node.key_span().start };
+        let prefix = src.get(..anchor)?;
+        let start = match prefix.rfind('\n') {
+            Some(pos) => pos + 1,
+            None if src.starts_with('\u{feff}') => '\u{feff}'.len_utf8(),
+            None => 0,
+        };
+        let after = node.span().end;
+        let end = src.get(after..)?.find('\n').map_or(src.len(), |pos| after + pos + 1);
+        edits.push(SpanEdit { start, end, replacement: String::new() });
+    }
+    Some(())
+}
+
+// Give each separator to the entry on its left. A kept entry needs its comma
+// only if another kept entry follows. Adjacent removals never share a comma.
+fn remove_inline_dependencies(
+    src: &str,
+    table: Item<'_, '_, '_>,
+    entries: &[(Item<'_, '_, '_>, bool)],
+    edits: &mut Vec<SpanEdit>,
+) -> Option<()> {
+    let mut next = table.span().end.checked_sub(1)?;
+    let mut kept_after = false;
+    for &(item, remove) in entries.iter().rev() {
+        // Dotted siblings may be interleaved and have no single assignment span.
+        if item.origin() == Origin::Dotted {
+            return None;
+        }
+        let start = item.key_span().start;
+        let end = item.span().end;
+        if remove {
+            edits.push(SpanEdit { start, end, replacement: String::new() });
+        }
+        if remove || !kept_after {
+            let mut comment = false;
+            for (offset, byte) in src.get(end..next)?.bytes().enumerate() {
+                match byte {
+                    b'#' => comment = true,
+                    b'\n' => comment = false,
+                    b',' if !comment => {
+                        let comma = end + offset;
+                        edits.push(SpanEdit { start: comma, end: comma + 1, replacement: String::new() });
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        kept_after |= !remove;
+        next = start;
+    }
+    Some(())
 }
 
 fn after_open(text: &str, span: core::ops::Range<usize>, open: char) -> Option<usize> {

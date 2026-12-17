@@ -12,6 +12,14 @@ use super::{DepKind, ExtraKind, Feature, LayoutError, ManifestId, Span, Text};
 
 type It<'d, 't, 'id> = Item<'d, 't, 'id>;
 
+/// A single Cargo feature name, without dependency activation or forwarding syntax.
+fn feature_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else { return false };
+    (first == '_' || first.is_ascii_digit() || blaze_unicode::is_xid_start(first))
+        && chars.all(|ch| matches!(ch, '-' | '+' | '.') || blaze_unicode::is_xid_continue(ch))
+}
+
 /// What a manifest's `[workspace]` says.
 pub(super) struct RawWorkspace<'a> {
     /// `members`, each with the range of its entry; `None` when the key is absent.
@@ -309,6 +317,8 @@ pub(super) struct RawDep<'a> {
     pub workspace: bool,
     pub optional: bool,
     pub default_features: Option<bool>,
+    /// The member's edition may itself be inherited, so check this spelling at resolution.
+    pub underscored_defaults: Option<Span>,
     pub features: Vec<Text<'a>, Alloc<'a>>,
     pub artifact: Option<Vec<ArtifactKind<'a>, Alloc<'a>>>,
     pub artifact_lib: Option<bool>,
@@ -677,10 +687,37 @@ impl<'s, 'a> Reader<'s, 'a> {
         let mut features = Vec::new_in(self.alloc);
         if let Some(table) = root.get("features") {
             self.table(table, "features")?;
+            // A key can be optional on one platform and mandatory on another. Validate
+            // against all declarations before target filtering or pruning dev dependencies.
+            let mut aliases = BTreeMap::new_in(self.alloc);
+            for dep in dependencies.iter() {
+                if dep.optional || !aliases.contains_key(dep.key.as_str()) {
+                    aliases.insert(dep.key.as_str(), dep.optional);
+                }
+            }
             for feature in table.children() {
+                if !feature_name(feature.key()) {
+                    return Err(self.expected(feature, "features", "a valid feature name"));
+                }
+                let enables = self.texts(feature, "features")?;
+                for edge in enables.iter() {
+                    let valid = if let Some(alias) = edge.strip_prefix("dep:") {
+                        aliases.get(alias) == Some(&true)
+                    } else if let Some((alias, child)) = edge.split_once('/') {
+                        feature_name(child) && match alias.strip_suffix('?') {
+                            Some(name) => aliases.get(name) == Some(&true),
+                            None => aliases.contains_key(alias),
+                        }
+                    } else {
+                        feature_name(edge)
+                    };
+                    if !valid {
+                        return Err(self.expected(feature, "features", "a feature, dependency/feature, or optional dep:name or name?/feature"));
+                    }
+                }
                 features.push(Feature {
                     name: String::from_str_in(feature.key(), self.alloc),
-                    enables: self.texts(feature, "features")?,
+                    enables,
                     span: self.line(feature),
                 });
             }
@@ -849,6 +886,7 @@ impl<'s, 'a> Reader<'s, 'a> {
             workspace: false,
             optional: false,
             default_features: None,
+            underscored_defaults: None,
             features: Vec::new_in(self.alloc),
             artifact: None,
             artifact_lib: None,
@@ -883,12 +921,16 @@ impl<'s, 'a> Reader<'s, 'a> {
         if raw.optional && (key == "workspace.dependencies" || kind == DepKind::Dev) {
             return Err(self.expected(dep, "optional", "false for workspace and dev dependencies"));
         }
+        raw.underscored_defaults = dep.get("default_features").map(|item| self.line(item));
         raw.default_features = match self.opt_bool(dep, "default-features")? {
             Some(it) => Some(it),
             None => self.opt_bool(dep, "default_features")?,
         };
         if let Some(features) = dep.get("features") {
             raw.features = self.texts(features, key)?;
+            if raw.features.iter().any(|name| !feature_name(name)) {
+                return Err(self.expected(features, "features", "an array of child feature names"));
+            }
         }
         raw.artifact = self.opt_artifact(dep)?;
         raw.artifact_lib = self.opt_bool(dep, "lib")?;

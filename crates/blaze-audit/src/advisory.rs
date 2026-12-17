@@ -512,6 +512,14 @@ impl Database {
         if bytes > MOST_DATABASE_BYTES {
             return Err(AdvisoryRefused::DatabaseTooBig { bytes });
         }
+        // Bound path comparisons, then make even the first refusal independent of directory order.
+        if let Some(len) = ours.iter().map(|(path, _)| path.len()).max().filter(|&n| n > crate::tree::MOST_PATH_BYTES) {
+            return Err(AdvisoryRefused::Bad {
+                file: format!("<{len} byte path>"),
+                why: "has an oversized path".to_owned(),
+            });
+        }
+        ours.sort_unstable();
         let mut advisories = Vec::with_capacity_in(ours.len(), Global);
         let mut withdrawn_entries = Vec::new_in(Global);
         let mut newest = None;

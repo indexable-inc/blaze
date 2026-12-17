@@ -18,7 +18,7 @@ use crate::date::Date;
 use crate::pins::SourcePins;
 use crate::policy::{Settings, Severity, judged};
 use crate::report::{DatabaseFacts, Finding, PinnedFacts, Report};
-use crate::source::{OutsidePath, PinRefused, Pinned, Trees, check};
+use crate::source::{OutsidePath, PinRefused, Pinned, Trees, check_packages, ordered_packages, package_order};
 use crate::version::{affected, fix};
 use crate::yanked::{Yanked, inspect};
 use crate::{NOTICE, STALE_ACCEPTANCE, UNMAINTAINED, UNSOUND, VULNERABLE, WEAK_SOURCE_PIN, YANKED};
@@ -95,23 +95,26 @@ fn named(package: &Package) -> String {
 /// The shortest chain from a member to each package: for each, its parent on that chain.
 /// Breadth first from the members in name order over dependencies in (name, version,
 /// source) order, so the chain does not depend on the order of the lock's packages.
-fn parents(lock: &Lock<'_>, members: &[String], not_checked: &mut Vec<String>) -> Vec<Option<usize>, Global> {
+fn parents<'a>(
+    lock: &Lock<'a>,
+    packages: &[(usize, &Package<'a>)],
+    members: &[String],
+    not_checked: &mut Vec<String>,
+) -> Vec<Option<usize>, Global> {
     let mut parent: Vec<Option<usize>, Global> = Vec::with_capacity_in(lock.packages.len(), Global);
     parent.resize(lock.packages.len(), None);
     let mut seen: Vec<bool, Global> = Vec::with_capacity_in(lock.packages.len(), Global);
     seen.resize(lock.packages.len(), false);
-    let mut roots: Vec<_, Global> = Vec::new_in(Global);
-    for ((at, it), marked) in lock.packages.iter().enumerate().zip(seen.iter_mut()) {
+    let mut queue = VecDeque::new_in(Global);
+    for &(at, it) in packages {
         if it.source == Source::Path && (members.is_empty() || members.iter().any(|m| m.as_str() == it.name.as_str())) {
-            *marked = true;
-            roots.push((at, it));
+            if let Some(marked) = seen.get_mut(at) {
+                *marked = true;
+                queue.push_back((at, it));
+            }
         }
     }
-    roots.sort_by(|(_, a), (_, b)| {
-        (a.name.as_str(), &a.version).cmp(&(b.name.as_str(), &b.version))
-    });
-    let mut queue = VecDeque::new_in(Global);
-    queue.extend(roots);
+    let mut children = Vec::new_in(Global);
     // Bounded: each package enters the queue once.
     while let Some((at, package)) = queue.pop_front() {
         for dep in package.deps.iter() {
@@ -125,9 +128,11 @@ fn parents(lock: &Lock<'_>, members: &[String], not_checked: &mut Vec<String>) -
             if !*marked {
                 *marked = true;
                 *slot = Some(at);
-                queue.push_back((dep, child));
+                children.push((dep, child));
             }
         }
+        children.sort_by(|(_, a), (_, b)| package_order(a, b));
+        queue.extend(children.drain(..));
     }
     parent
 }
@@ -154,7 +159,8 @@ pub fn audit(input: Input<'_>) -> Report {
     let Input { lock, members, outside, pins, settings, database, trees, index, today } = input;
     let mut findings: Vec<Finding, Global> = Vec::new_in(Global);
     let mut not_checked: Vec<String, Global> = Vec::new_in(Global);
-    let parent = parents(lock, members, &mut not_checked);
+    let packages = ordered_packages(lock);
+    let parent = parents(lock, &packages, members, &mut not_checked);
     let mut pinned_facts: Vec<PinnedFacts, Global> = Vec::new_in(Global);
     // The locked package a refusal is about: the least version of that name from that source,
     // so it does not depend on the order of the lock's packages.
@@ -175,13 +181,14 @@ pub fn audit(input: Input<'_>) -> Report {
             },
             PinRefused::OutsidePath { .. } => false,
         };
-        lock.packages.iter().enumerate()
-            .filter(|(_, it)| it.name.as_str() == why.package() && from(it))
-            .min_by(|(_, a), (_, b)| a.version.cmp(&b.version))
+        let start = packages.partition_point(|(_, it)| it.name.as_str() < why.package());
+        packages.get(start..)?.iter().copied()
+            .take_while(|(_, it)| it.name.as_str() == why.package())
+            .find(|(_, it)| from(it))
     };
 
     // Sources.
-    let (refused, pinned) = check(lock, outside, pins, settings, trees);
+    let (refused, pinned) = check_packages(&packages, outside, pins, settings, trees);
     for why in refused {
         let at = find(&why);
         let version = at.map(|(_, it)| it.version.to_string()).unwrap_or_default();
@@ -240,7 +247,7 @@ pub fn audit(input: Input<'_>) -> Report {
         }
         DatabaseInput::Read { path, tree, database } => {
             let mut elsewhere = 0usize;
-            for (at, package) in lock.packages.iter().enumerate() {
+            for &(at, package) in &packages {
                 if !package.source.is_crates_io() {
                     elsewhere += usize::from(!database.of(&package.name).is_empty() && package.source != Source::Path);
                     continue;
@@ -349,7 +356,7 @@ pub fn audit(input: Input<'_>) -> Report {
         Some(index) => {
             let mut missing = 0usize;
             let mut first_why = None;
-            for (at, package) in lock.packages.iter().enumerate() {
+            for &(at, package) in &packages {
                 let Source::Registry { .. } = &package.source else {
                     continue;
                 };
