@@ -39,7 +39,7 @@
 #![blaze::sans_io]
 
 use blaze_id::ContentId;
-use blaze_own::{SharedAlloc, VecDeque};
+use blaze_own::{SharedAlloc, VecDeque, cap::Vec as CapVec};
 
 use super::{Action, Affinity, Cause, Child, CodeKey, CodePool, Error as PoolError, Event, Finished, Options as PoolOptions, Record, Thread, Time, Wait as PoolWait, Worker};
 use crate::{SMap, SSet, SVec};
@@ -210,21 +210,31 @@ struct Entry<E, M> {
 pub struct Relay<'a, J, E, M = SVec<'a, u8>> {
     opts: Options<'a>,
     pool: CodePool<'a>,
-    askers: SVec<'a, Asker>,
+    askers: CapVec<Asker>,
     /// Each ask's deadline, earliest first: (due, child).
     due: SSet<'a, (u64, usize)>,
     /// The order of each key the pool has not given a worker yet (the first asker's).
     orders: SMap<'a, CodeKey, J>,
     /// The key each worker makes after the driver takes its job.
-    building: SVec<'a, Option<CodeKey>>,
+    building: CapVec<Option<CodeKey>>,
     jobs: VecDeque<(Worker, CodeKey, J), SharedAlloc<'a>>,
     entries: SMap<'a, CodeKey, Entry<E, M>>,
     /// FIFO order of keyed made entries, for evicting idle entries under `most_bytes`.
     kept_order: VecDeque<CodeKey, SharedAlloc<'a>>,
     held: usize,
-    actions: SVec<'a, Action>,
+    actions: CapVec<Action>,
     #[cfg(test)]
     plant: Plant,
+}
+
+impl<J, E, M> Drop for Relay<'_, J, E, M> {
+    fn drop(&mut self) {
+        with alloc = self.opts.alloc.local() {
+            self.askers.clear_and_free();
+            self.building.clear_and_free();
+            self.actions.clear_and_free();
+        }
+    }
 }
 
 impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
@@ -234,17 +244,20 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
             alloc: a, hash_seed: opts.hash_seed, children: opts.children, workers: opts.workers, frontier: 0, demands: opts.asks, deadline: opts.deadline,
         })
         .map_err(RelayError::Pool)?;
-        let mut askers = SVec::new_in(a);
-        askers.try_reserve_exact(opts.children).map_err(|_| RelayError::Pool(PoolError::Capacity("askers")))?;
-        askers.resize_with(opts.children, || Asker { end: End::Live, asked: None, got: None });
-        let mut building = SVec::new_in(a);
-        building.try_reserve_exact(opts.workers).map_err(|_| RelayError::Pool(PoolError::Capacity("building")))?;
-        building.resize(opts.workers, None);
         let mut relay = Relay {
-            opts, pool, askers, due: SSet::new_in(a), orders: SMap::new_in(a), building, jobs: VecDeque::new_in(a), entries: SMap::new_in(a), kept_order: VecDeque::new_in(a), held: 0,
-            actions: SVec::new_in(a),
+            opts, pool, askers: CapVec::new(), due: SSet::new_in(a), orders: SMap::new_in(a),
+            building: CapVec::new(), jobs: VecDeque::new_in(a), entries: SMap::new_in(a),
+            kept_order: VecDeque::new_in(a), held: 0, actions: CapVec::new(),
             #[cfg(test)]
             plant: Plant::None,
+        };
+        with alloc = a.local() {
+            relay.askers.try_reserve_exact(opts.children).map_err(|_| RelayError::Pool(PoolError::Capacity("askers")))?;
+            for _ in 0..opts.children {
+                relay.askers.push(Asker { end: End::Live, asked: None, got: None });
+            }
+            relay.building.try_reserve_exact(opts.workers).map_err(|_| RelayError::Pool(PoolError::Capacity("building")))?;
+            relay.building.resize(opts.workers, None);
         };
         for worker in 0..opts.workers {
             relay.feed(now, Event::Free(Worker(worker)))?;
@@ -528,22 +541,20 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
     }
 
     fn feed(&mut self, now: Time, event: Event<'_>) -> Result<(), RelayError> {
-        let mut actions = core::mem::replace(&mut self.actions, SVec::new_in(self.opts.alloc));
-        actions.clear();
-        let fed = self.feed_in(now, event, &mut actions);
-        actions.clear();
-        self.actions = actions;
-        fed
+        let result = self.feed_in(now, event);
+        self.actions.clear();
+        result
     }
 
-    fn feed_in(&mut self, now: Time, event: Event<'_>, actions: &mut SVec<'a, Action>) -> Result<(), RelayError> {
-        self.pool.step(now, event, actions).map_err(RelayError::Pool)?;
+    fn feed_in(&mut self, now: Time, event: Event<'_>) -> Result<(), RelayError> {
+        self.actions.clear();
+        self.append_actions(now, event)?;
         let mut at = 0;
-        while let Some(&action) = actions.get(at) {
+        while let Some(&action) = self.actions.get(at) {
             at += 1;
             match action {
                 // The child's walk missed it in the store before it asked: made, never looked up again.
-                Action::Lookup(key) => self.pool.step(now, Event::Looked { key, result: Ok(None) }, actions).map_err(RelayError::Pool)?,
+                Action::Lookup(key) => self.append_actions(now, Event::Looked { key, result: Ok(None) })?,
                 Action::Build { worker, key, .. } => {
                     let order = self.orders.remove(&key).ok_or(RelayError::NoOrder(key))?;
                     self.jobs.push_back((worker, key, order));
@@ -556,6 +567,14 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
             }
         }
         Ok(())
+    }
+
+    fn append_actions(&mut self, now: Time, event: Event<'_>) -> Result<(), RelayError> {
+        let alloc = self.opts.alloc.local();
+        let actions = &mut self.actions;
+        self.pool.step_into(now, event, &mut |action| {
+            with alloc = alloc { actions.push(action) };
+        }).map_err(RelayError::Pool)
     }
 
     fn set(&mut self, child: Child, got: Got) -> Result<(), RelayError> {

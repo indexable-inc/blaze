@@ -84,14 +84,14 @@ blaze_sim::plants! {
 }
 
 fn key_of(i: usize) -> CodeKey {
-    CodeKey(ContentId::of("blaze code relay sim key", &[i as u8]))
+    CodeKey(ContentId::of("blaze code relay sim key", &[i.to_le_bytes()[0]]))
 }
 
 /// What a make of `order` gives, on any worker (the serial driver's bytes too).
 fn bytes_of(order: Order) -> Vec<u8> {
     match order.key {
-        Some(i) => ::alloc::vec![i as u8; 1 + i],
-        None => ::alloc::vec![0xa0, order.child as u8, order.epoch as u8, order.at as u8],
+        Some(i) => ::alloc::vec![i.to_le_bytes()[0]; 1 + i],
+        None => ::alloc::vec![0xa0, order.child.to_le_bytes()[0], order.epoch.to_le_bytes()[0], order.at.to_le_bytes()[0]],
     }
 }
 
@@ -254,17 +254,17 @@ impl Sim {
 }
 
 fn scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
-    let children = tape.range(2..5, "children") as usize;
-    let workers = tape.range(1..5, "workers") as usize;
+    let children = 2 + tape.index(3, "children");
+    let workers = 1 + tape.index(4, "workers");
     let mut refuses = [false; KEYS];
     for refused in refuses.iter_mut() {
         *refused = tape.one_in(4, "an instance's make refuses");
     }
     let mut kids = Vec::new();
     for _ in 0..children {
-        let asks = tape.range(1..7, "a child's asks") as usize;
-        let script = (0..asks).map(|_| (!tape.one_in(5, "an unkeyed ask")).then(|| tape.range(0..KEYS as u64, "the instance asked") as usize)).collect();
-        let reopens_left = tape.range(0..3, "a child's slot reopens") as usize;
+        let asks = 1 + tape.index(6, "a child's asks");
+        let script = (0..asks).map(|_| (!tape.one_in(5, "an unkeyed ask")).then(|| tape.index(KEYS, "the instance asked"))).collect();
+        let reopens_left = tape.index(3, "a child's slot reopens");
         kids.push(Kid { script, next: 0, open: None, epoch: 0, reopens_left, live: true });
     }
     let opts = Options { alloc: alloc(), hash_seed: tape.next_u64("hash seed"), children, workers, asks: 256, deadline: DEADLINE, code_wait: CODE_WAIT, most_bytes: 1 << 20 };
@@ -277,7 +277,7 @@ fn scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
         if moves.is_empty() {
             break;
         }
-        let step = moves[tape.range(0..moves.len() as u64, "the next move") as usize];
+        let step = moves[tape.index(moves.len(), "the next move")];
         sim.play(step)?;
     }
     if !moves.is_empty() {
@@ -507,10 +507,10 @@ struct ChurnSlot {
 /// completions arriving after exit/reuse.
 fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
     const CHURN_KEYS: usize = 12;
-    let slots_count = tape.range(1..65, "child slots") as usize;
-    let workers = tape.range(1..9, "workers") as usize;
+    let slots_count = 1 + tape.index(64, "child slots");
+    let workers = 1 + tape.index(8, "workers");
     let code_wait = tape.range(3..24, "code wait");
-    let total_spawns = tape.range(8..80, "total spawns") as usize;
+    let total_spawns = 8 + tape.index(72, "total spawns");
     let mut refuses = [false; CHURN_KEYS];
     for r in refuses.iter_mut() {
         *r = tape.one_in(5, "churn key refuses");
@@ -630,14 +630,14 @@ fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
             break;
         }
 
-        let kind = kinds[tape.range(0..kinds.len() as u64, "churn move kind") as usize];
+        let kind = kinds[tape.index(kinds.len(), "churn move kind")];
         match kind {
             0 => {
-                let s = idle_slots[tape.range(0..idle_slots.len() as u64, "reopen slot") as usize];
+                let s = idle_slots[tape.index(idle_slots.len(), "reopen slot")];
                 spawns_left -= 1;
-                let asks = tape.range(0..5, "incarnation asks") as usize;
+                let asks = tape.index(5, "incarnation asks");
                 let script: Vec<Option<usize>> = (0..asks)
-                    .map(|_| (!tape.one_in(4, "unkeyed churn ask")).then(|| tape.range(0..CHURN_KEYS as u64, "churn key") as usize))
+                    .map(|_| (!tape.one_in(4, "unkeyed churn ask")).then(|| tape.index(CHURN_KEYS, "churn key")))
                     .collect();
                 let had_inflight_for_slot = inflight.iter().any(|(_, _, o)| o.child == s);
                 if had_inflight_for_slot {
@@ -654,7 +654,7 @@ fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
                 sync_late(&relay, &mut slots, now);
             }
             1 => {
-                let s = askable[tape.range(0..askable.len() as u64, "ask slot") as usize];
+                let s = askable[tape.index(askable.len(), "ask slot")];
                 now += 1;
                 let slot = &mut slots[s];
                 let at = slot.next;
@@ -672,7 +672,7 @@ fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
                 sync_late(&relay, &mut slots, now);
             }
             2 => {
-                let j = tape.range(0..inflight.len() as u64, "finish job") as usize;
+                let j = tape.index(inflight.len(), "finish job");
                 let (worker, _, order) = inflight.swap_remove(j);
                 now += 1;
                 match order.key {
@@ -686,7 +686,7 @@ fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
                 sync_late(&relay, &mut slots, now);
             }
             3 => {
-                let s = ready_slots[tape.range(0..ready_slots.len() as u64, "take slot") as usize];
+                let s = ready_slots[tape.index(ready_slots.len(), "take slot")];
                 let seen = relayed(relay.answer(Child(s), |reply| match reply {
                     Reply::Made(bytes) => Seen::Made(bytes.to_vec()),
                     Reply::Refused(Refusal(i)) => Seen::Refused(*i),
@@ -719,7 +719,7 @@ fn churn_scenario(tape: &Tape, plant: Plant) -> Result<(), Broken<Invariant>> {
                 }
             }
             4 => {
-                let s = live_slots[tape.range(0..live_slots.len() as u64, "exit slot") as usize];
+                let s = live_slots[tape.index(live_slots.len(), "exit slot")];
                 let was_late = slots[s].phase == SlotPhase::Late;
                 slots[s].phase = SlotPhase::Idle;
                 slots[s].open = None;

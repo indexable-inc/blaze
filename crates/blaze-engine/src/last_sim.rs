@@ -28,6 +28,7 @@ use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 use crate::engine::{Answer, CellId, EngineError, Gen, Phase, Plant, Planned, Row};
 use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched, guarded_column, search};
 use crate::overlay::{Fold, Work};
+use crate::pages::bep7::{sat_u64, sat_usize};
 use crate::sim::{Crates, Item, POISON, Pools, World, alloc, edit, first_world, oracle, request};
 
 /// One row as the sorted form keeps it: dense handles, reads in read order with what each saw,
@@ -121,8 +122,8 @@ impl SimLast {
         }
         let names: StdVec<Name> = names.into_iter().collect();
         let cells: StdVec<CellId> = cells.into_iter().collect();
-        let task = |name: &Name| names.binary_search(name).map(|at| at as u32).expect("every name is in the dictionary");
-        let cell = |id: &CellId| cells.binary_search(id).map(|at| at as u32).expect("every cell is in the dictionary");
+        let task = |name: &Name| names.binary_search(name).map(|at| u32::try_from(at).expect("dictionary index fits u32")).expect("every name is in the dictionary");
+        let cell = |id: &CellId| cells.binary_search(id).map(|at| u32::try_from(at).expect("dictionary index fits u32")).expect("every cell is in the dictionary");
         let rows = answer
             .rows
             .iter()
@@ -176,14 +177,14 @@ impl SimLast {
         let mut answer = Answer::new_in(alloc);
         answer.serial = Gen(self.serial);
         for (task, row) in self.rows.iter() {
-            let name = self.names[*task as usize];
+            let name = self.names[sat_usize(*task)];
             let mut reads = Vec::with_capacity_in(row.reads.len(), alloc);
             for (cell, seen) in row.reads.iter() {
-                reads.push((self.cells[*cell as usize], *seen));
+                reads.push((self.cells[sat_usize(*cell)], *seen));
             }
             let mut defines = Vec::with_capacity_in(row.defines.len(), alloc);
             for (cell, digest) in row.defines.iter() {
-                defines.push((self.cells[*cell as usize].cell, *digest));
+                defines.push((self.cells[sat_usize(*cell)].cell, *digest));
             }
             let mut by_cell = Vec::with_capacity_in(row.by_cell.len(), alloc);
             by_cell.extend(row.by_cell.iter().copied());
@@ -204,24 +205,24 @@ impl SimLast {
             answer.rows.insert(name, kept);
         }
         for (cell, digest, at) in self.digests.iter() {
-            answer.cells.insert(self.cells[*cell as usize], (*digest, Gen(*at)));
+            answer.cells.insert(self.cells[sat_usize(*cell)], (*digest, Gen(*at)));
         }
         let mut reader_pairs = Vec::with_capacity_in(self.readers.len(), alloc);
         for (cell, reader) in self.readers.iter() {
-            reader_pairs.push((self.cells[*cell as usize], self.names[*reader as usize]));
+            reader_pairs.push((self.cells[sat_usize(*cell)], self.names[sat_usize(*reader)]));
         }
         answer.readers = crate::engine::Readers::from_pairs(reader_pairs, alloc);
         for (file, one) in self.by_file.iter() {
-            answer.by_file.entry(self.names[*file as usize]).or_insert_with(|| Vec::new_in(alloc)).push(self.names[*one as usize]);
+            answer.by_file.entry(self.names[sat_usize(*file)]).or_insert_with(|| Vec::new_in(alloc)).push(self.names[sat_usize(*one)]);
         }
         for planned in self.owed.iter() {
             answer.owed_tasks.insert(planned.name, *planned);
         }
         for (cell, at) in self.owed_cells.iter() {
-            answer.owed_cells.insert(self.cells[*cell as usize], Gen(*at));
+            answer.owed_cells.insert(self.cells[sat_usize(*cell)], Gen(*at));
         }
         for task in self.findings.iter() {
-            answer.with_findings.insert(self.names[*task as usize]);
+            answer.with_findings.insert(self.names[sat_usize(*task)]);
         }
         answer
     }
@@ -235,7 +236,7 @@ impl SimLast {
     }
 
     fn owed_of(&self, task: u32) -> Option<&Planned> {
-        let name = self.names.get(task as usize)?;
+        let name = self.names.get(sat_usize(task))?;
         self.owed.binary_search_by_key(name, |planned| planned.name).ok().map(|at| &self.owed[at])
     }
 
@@ -245,7 +246,7 @@ impl SimLast {
         match self.found_row(task) {
             Some(row) => {
                 let list = of(row);
-                self.touched_reads.fetch_add(list.len() as u64, Ordering::Relaxed);
+                self.touched_reads.fetch_add(sat_u64(list.len()), Ordering::Relaxed);
                 Some(list)
             }
             None => self.owed_of(task).map(|_| &[][..]),
@@ -296,19 +297,19 @@ impl LastAnswer for SimLast {
     }
 
     fn task(&self, name: &Name) -> Option<u32> {
-        self.names.binary_search(name).ok().map(|at| at as u32)
+        self.names.binary_search(name).ok().map(|at| u32::try_from(at).expect("dictionary index fits u32"))
     }
 
     fn name(&self, task: u32) -> Option<Name> {
-        self.names.get(task as usize).copied()
+        self.names.get(sat_usize(task)).copied()
     }
 
     fn cell(&self, id: &CellId) -> Option<u32> {
-        self.cells.binary_search(id).ok().map(|at| at as u32)
+        self.cells.binary_search(id).ok().map(|at| u32::try_from(at).expect("dictionary index fits u32"))
     }
 
     fn cell_id(&self, cell: u32) -> Option<CellId> {
-        self.cells.get(cell as usize).copied()
+        self.cells.get(sat_usize(cell)).copied()
     }
 
     fn row(&self, task: u32) -> Result<Option<LastRow>, LastError> {
@@ -348,8 +349,8 @@ impl LastAnswer for SimLast {
             source,
             flags: Flags(flags),
             findings: row.findings,
-            reads: row.reads.len() as u32,
-            defines: row.defines.len() as u32,
+            reads: u32::try_from(row.reads.len()).expect("row count fits u32"),
+            defines: u32::try_from(row.defines.len()).expect("row count fits u32"),
         }))
     }
 
@@ -391,8 +392,8 @@ impl LastAnswer for SimLast {
         self.touch(task);
         Ok(match self.found_row(task) {
             Some(row) => {
-                let (at, compared) = search(row.by_cell.len(), |i| row.reads[row.by_cell[i] as usize].0.cmp(&cell));
-                ReadOf { found: at.map_or(Found::NotRead, |i| Found::Saw(row.reads[row.by_cell[i] as usize].1)), compared }
+                let (at, compared) = search(row.by_cell.len(), |i| row.reads[sat_usize(row.by_cell[i])].0.cmp(&cell));
+                ReadOf { found: at.map_or(Found::NotRead, |i| Found::Saw(row.reads[sat_usize(row.by_cell[i])].1)), compared }
             }
             None => ReadOf { found: Found::NotRead, compared: 0 },
         })
@@ -421,7 +422,7 @@ impl LastAnswer for SimLast {
 
     fn readers(&self, cell: u32) -> Result<cap::Vec<u32>, LastError> using alloc: Alloc<'_> {
         let found = SimLast::range(&self.readers, cell);
-        self.touched_readers.fetch_add(found.len() as u64, Ordering::Relaxed);
+        self.touched_readers.fetch_add(sat_u64(found.len()), Ordering::Relaxed);
         let mut out = guarded_column(found.len(), alloc);
         for (_, reader) in found.iter() {
             out.push(*reader);
@@ -463,7 +464,7 @@ impl LastAnswer for SimLast {
     }
 
     fn touched(&self) -> Touched {
-        let rows = self.touched_rows.lock().expect("touched-row accounting poisoned").len() as u64;
+        let rows = sat_u64(self.touched_rows.lock().expect("touched-row accounting poisoned").len());
         Touched { rows, reads: self.touched_reads.load(Ordering::Relaxed), readers: self.touched_readers.load(Ordering::Relaxed), bytes: 0 }
     }
 }
@@ -506,7 +507,7 @@ fn twin(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     let mut mem = Answer::new_in(alloc());
     let mut sim = Answer::new_in(alloc());
     let mut last_plans: BTreeMap<Name, StdVec<Planned>> = BTreeMap::new();
-    for serial in 0..2 + tape.below(9, "requests") as u32 {
+    for serial in 0..2 + u32::try_from(tape.below(9, "requests")).expect("fewer than nine requests") {
         if serial > 0 {
             world = edit(tape, &world);
         }
@@ -599,12 +600,12 @@ const SELECTORS: usize = 5;
 fn dag_cell(of: Name, selector: usize) -> CellId {
     // WHOLE is zero. Fine selectors share their first fifteen bytes.
     let mut bytes = [0; 16];
-    bytes[15] = selector as u8;
+    bytes[15] = selector.to_le_bytes()[0];
     CellId { of, cell: blaze_drive::cells::Cell(bytes) }
 }
 
 fn dag_body(i: usize) -> Name {
-    Name::new(blaze_drive::Kind::BodyCheck, ContentId([i as u8; 32]))
+    Name::new(blaze_drive::Kind::BodyCheck, ContentId([i.to_le_bytes()[0]; 32]))
 }
 
 fn dag_outline_source(revision: u8, values: &[ContentId; SELECTORS]) -> ContentId {
@@ -617,7 +618,7 @@ fn dag_outline_source(revision: u8, values: &[ContentId; SELECTORS]) -> ContentI
 
 fn dag_body_source(revision: u8, selectors: &[usize]) -> ContentId {
     let mut source = StdVec::from([revision]);
-    source.extend(selectors.iter().map(|&s| s as u8));
+    source.extend(selectors.iter().map(|&s| s.to_le_bytes()[0]));
     ContentId::of("DAG body source", &source)
 }
 
@@ -678,7 +679,7 @@ fn paged_dag(tape: &Tape) -> Result<(), Broke> {
     plans.extend(readers.iter().enumerate().map(|(i, selectors)| Planned {
         source: dag_body_source(0, selectors), ..plan(dag_body(i), Stage::Bodies)
     }));
-    let mut values: [ContentId; SELECTORS] = core::array::from_fn(|i| ContentId([10 + i as u8; 32]));
+    let mut values: [ContentId; SELECTORS] = core::array::from_fn(|i| ContentId([10 + i.to_le_bytes()[0]; 32]));
     plans[0].source = dag_outline_source(0, &values);
     let cold = dag_request(Answer::new_in(alloc()), &[(outline, &plans)], outline, scope, &values, &readers)
         .map_err(|e| Broke::Harness(format!("cold DAG: {e}")))?;
@@ -702,7 +703,7 @@ fn paged_dag(tape: &Tape) -> Result<(), Broke> {
                 digest.0[31] ^= 1;
             }
         }
-        plans[0].source = dag_outline_source(1 + step as u8, &values);
+        plans[0].source = dag_outline_source(1 + step.to_le_bytes()[0], &values);
         // A prior edit can replace a body's read list while the names outputs stand.
         // Give that reader a changed source so its new memberships get published.
         if step == 0 {
@@ -848,7 +849,7 @@ fn rows_touched_by_one_edit() {
     let touched = after.touched.rows;
     println!("rows touched {touched} of {total} (entered {}, reads walked {}, readers {})", after.report.entered, after.touched.reads, after.touched.readers);
     assert_eq!(after.report.entered, 2, "one body edit enters its outline and its body: {:?}", &after.entered[..]);
-    assert!(touched * 20 < total as u64, "rows touched {touched} of {total}: one edit asked for a twentieth of the answer or more");
+    assert!(touched * 20 < sat_u64(total), "rows touched {touched} of {total}: one edit asked for a twentieth of the answer or more");
 }
 
 /// Growing from a tiny `bits = 1` base (like `tool-base`) to a large workspace must re-page

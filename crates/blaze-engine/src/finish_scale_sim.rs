@@ -37,6 +37,7 @@ use blaze_sim::Broke;
 use crate::engine::{Buffer, CellId, Done, Edit, Engine, EngineError, Finished, Phase, Plant, Planned, SVec, Scope, Stage, Task, Tools, View, drive};
 use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched, guard_column, guarded_column, search};
 use crate::overlay::{Fold, Work};
+use crate::pages::bep7::sat_usize;
 use crate::sim::{Pools, alloc, oracle};
 
 /// The cell every definer defines.
@@ -130,20 +131,20 @@ impl ScaleLast {
         let mut by_name: StdVec<(Name, u32)> = names.iter().copied().zip(0u32..).collect();
         by_name.sort_unstable();
         let keys = names.iter().zip(0u32..).map(|(name, t)| tools.key(*name, &subject(95, t))).collect();
-        let ids: StdVec<CellId> = (0..shape.cells()).map(|c| CellId { of: names[(shape.rows + c) as usize], cell: HELD }).collect();
+        let ids: StdVec<CellId> = (0..shape.cells()).map(|c| CellId { of: names[sat_usize(shape.rows + c)], cell: HELD }).collect();
         let mut by_id: StdVec<(CellId, u32)> = ids.iter().copied().zip(0u32..).collect();
         by_id.sort_unstable();
-        let stride = shape.reads() as usize;
-        let mut reads: StdVec<u16> = StdVec::with_capacity(shape.rows as usize * stride);
-        let mut sorted: StdVec<u16> = StdVec::with_capacity(shape.rows as usize * stride);
+        let stride = sat_usize(shape.reads());
+        let mut reads: StdVec<u16> = StdVec::with_capacity(sat_usize(shape.rows) * stride);
+        let mut sorted: StdVec<u16> = StdVec::with_capacity(sat_usize(shape.rows) * stride);
         let mut one: StdVec<u16> = StdVec::with_capacity(stride);
         for r in 0..shape.rows {
             one.clear();
             for k in 0..shape.quiet_reads {
-                one.push((shape.owed_cells + (r + 37 * k) % shape.quiet_cells) as u16);
+                one.push(u16::try_from(shape.owed_cells + (r + 37 * k) % shape.quiet_cells).expect("shape fits u16"));
             }
             for j in (0..shape.owed_reads()).rev() {
-                one.push((r % shape.classes + shape.classes * j) as u16);
+                one.push(u16::try_from(r % shape.classes + shape.classes * j).expect("shape fits u16"));
             }
             reads.extend_from_slice(&one);
             one.sort_unstable();
@@ -162,13 +163,13 @@ impl ScaleLast {
     }
 
     fn row_reads(&self, r: u32) -> &[u16] {
-        let stride = self.shape.reads() as usize;
-        &self.reads[r as usize * stride..(r as usize + 1) * stride]
+        let stride = sat_usize(self.shape.reads());
+        &self.reads[sat_usize(r) * stride..(sat_usize(r) + 1) * stride]
     }
 
     fn row_sorted(&self, r: u32) -> &[u16] {
-        let stride = self.shape.reads() as usize;
-        &self.sorted[r as usize * stride..(r as usize + 1) * stride]
+        let stride = sat_usize(self.shape.reads());
+        &self.sorted[sat_usize(r) * stride..(sat_usize(r) + 1) * stride]
     }
 
     fn source(t: u32) -> ContentId {
@@ -211,7 +212,7 @@ impl<'s> LastAnswer for &'s ScaleLast {
     }
 
     fn name(&self, task: u32) -> Option<Name> {
-        self.names.get(task as usize).copied()
+        self.names.get(sat_usize(task)).copied()
     }
 
     fn cell(&self, id: &CellId) -> Option<u32> {
@@ -219,7 +220,7 @@ impl<'s> LastAnswer for &'s ScaleLast {
     }
 
     fn cell_id(&self, cell: u32) -> Option<CellId> {
-        self.ids.get(cell as usize).copied()
+        self.ids.get(sat_usize(cell)).copied()
     }
 
     fn row(&self, task: u32) -> Result<Option<LastRow>, LastError> {
@@ -228,7 +229,7 @@ impl<'s> LastAnswer for &'s ScaleLast {
             return Ok(None);
         }
         Ok(Some(LastRow {
-            key: self.keys[task as usize],
+            key: self.keys[sat_usize(task)],
             out: subject(96, task),
             serial: Serial(if reader { 1 } else { 2 }),
             phase: Phase::new(if reader { Stage::Bodies } else { Stage::Heads }, 0),
@@ -296,7 +297,11 @@ impl<'s> LastAnswer for &'s ScaleLast {
         let mut out = guarded_column(0, alloc);
         match cell < self.shape.owed_cells {
             true => out.extend_from_iter((0..self.shape.readers_of_owed()).map(|i| cell % self.shape.classes + self.shape.classes * i)),
-            false => out.extend_from_iter((0..self.shape.rows).filter(|r| self.row_sorted(*r).binary_search(&(cell as u16)).is_ok())),
+            false => {
+                let [lo, hi, ..] = cell.to_le_bytes();
+                let cell = u16::from_le_bytes([lo, hi]);
+                out.extend_from_iter((0..self.shape.rows).filter(|r| self.row_sorted(*r).binary_search(&cell).is_ok()));
+            }
         }
         Ok(LinearGuard::dismiss(out))
     }
@@ -356,7 +361,7 @@ impl Scope for ClassZero {
 fn scale_work(last: &ScaleLast, view: View<'_, 'static, &ScaleLast>, task: &Task, buffer: &mut Buffer<'static>) {
     let a = alloc();
     let r = handle_of(task.planned.name);
-    let mut reads: SVec<'static, (CellId, ContentId)> = Vec::with_capacity_in(last.shape.reads() as usize, a);
+    let mut reads: SVec<'static, (CellId, ContentId)> = Vec::with_capacity_in(sat_usize(last.shape.reads()), a);
     for cell in last.row_reads(r).iter() {
         let id = last.ids[usize::from(*cell)];
         reads.push((id, view.cell(&id)));
@@ -384,7 +389,7 @@ fn judge(last: &ScaleLast, finished: &Finished<'static, Work<'static>>, bounded:
         let readers = guard_column(readers, cap);
         let every = readers.iter().all(|r| scope.runs_reader(*r));
         want_settled += u32::from(every);
-        let owed = finished.answer.owed_cells.contains_key(&last.ids[cell as usize]);
+        let owed = finished.answer.owed_cells.contains_key(&last.ids[sat_usize(cell)]);
         oracle(owed != every, || format!("owed cell {cell}: owed at the end {owed}, every reader ran {every}"))?;
     }
     let settle = finished.report.settle;

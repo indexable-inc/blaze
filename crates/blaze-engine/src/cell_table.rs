@@ -1,9 +1,10 @@
 //! The cell index shared by a phase's workers. A view borrows it immutably. Insertion,
 //! replacement, removal and growth all require an exclusive borrow on the engine thread.
 
-use blaze_own::SharedAlloc;
+use blaze_own::{LinearGuard, SharedAlloc, brand::replace_linear, cap::Vec};
 
-use crate::engine::{CellId, SVec};
+use crate::engine::CellId;
+use crate::last::{guard_column, guarded_column};
 
 /// Fold whole little-endian words of a subject or selector in wire order.
 #[inline(always)]
@@ -78,14 +79,25 @@ fn place(slots: &mut [Slot], entry: Slot) {
 /// digest and value occupy space only for live rows. Iteration uses a separate index in
 /// ascending CellId order, shared across a finished working set's traversals.
 pub struct CellTable<'a, V> {
-    slots: SVec<'a, Slot>,
-    rows: SVec<'a, (CellId, V)>,
-    order: SVec<'a, usize>,
+    alloc: SharedAlloc<'a>,
+    slots: Vec<Slot>,
+    rows: Vec<(CellId, V)>,
+    order: Vec<usize>,
+}
+
+impl<V> Drop for CellTable<'_, V> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.local() {
+            self.order.clear_and_free();
+            self.slots.clear_and_free();
+            self.rows.clear_and_free();
+        }
+    }
 }
 
 impl<'a, V> CellTable<'a, V> {
     pub fn new_in(alloc: SharedAlloc<'a>) -> Self {
-        Self { slots: SVec::new_in(alloc), rows: SVec::new_in(alloc), order: SVec::new_in(alloc) }
+        Self { alloc, slots: Vec::new(), rows: Vec::new(), order: Vec::new() }
     }
 
     pub fn len(&self) -> usize {
@@ -142,11 +154,12 @@ impl<'a, V> CellTable<'a, V> {
     fn grow(&mut self) {
         // Slot size bounds any allocated length well below usize::MAX / 2.
         let size = self.slots.len().saturating_mul(2).max(2);
-        let mut slots = SVec::from_elem_in(Slot::EMPTY, size, *self.slots.allocator());
+        let cap = self.alloc.local();
+        let mut slots = guard_column(with alloc = cap { Vec::from_elem(Slot::EMPTY, size) }, cap);
         for slot in self.slots.iter().filter(|slot| slot.row != usize::MAX) {
             place(&mut slots, *slot);
         }
-        self.slots = slots;
+        with alloc = cap { replace_linear(&mut self.slots, LinearGuard::dismiss(slots)).free() };
     }
 
     pub fn insert(&mut self, id: CellId, value: V) -> Option<V> {
@@ -165,13 +178,13 @@ impl<'a, V> CellTable<'a, V> {
         // Commit the row and slot together. If growing the optional order index
         // unwinds, its shorter length makes iter rebuild it from the live rows.
         let slot = self.slots.get_mut(at)?;
-        self.rows.push((id, value));
+        with alloc = self.alloc.local() { self.rows.push((id, value)) };
         *slot = Slot { tag, row };
         // A cold answer is filled by the sorted fold. Keep its order as we append, so
         // encoding it needs no second sort. Unordered writes are sorted together at fold.
         if self.order.len() == row {
             if self.order.last().map_or(true, |&last| self.rows.get(last).map_or(false, |prev| prev.0 < id)) {
-                self.order.push(row);
+                with alloc = self.alloc.local() { self.order.push(row) };
             } else {
                 self.order.clear();
             }
@@ -215,16 +228,18 @@ impl<'a, V> CellTable<'a, V> {
         Some(self.rows.remove_swap(row).1)
     }
 
-    fn sorted_index(&self) -> SVec<'a, usize> {
-        let mut order = SVec::with_capacity_in(self.len(), *self.rows.allocator());
-        order.extend(0..self.len());
+    fn sorted_index(&self) -> Vec<usize> {
+        let cap = self.alloc.local();
+        let mut order = guarded_column(self.len(), cap);
+        with alloc = cap { order.extend_from_iter(0..self.len()) };
         order.sort_unstable_by_key(|&at| self.rows.get(at).map(|row| &row.0));
-        order
+        LinearGuard::dismiss(order)
     }
 
     pub(crate) fn finish_order(&mut self) {
         if self.order.len() != self.len() {
-            self.order = self.sorted_index();
+            let order = self.sorted_index();
+            with alloc = self.alloc.local() { replace_linear(&mut self.order, order).free() };
         }
     }
 
@@ -249,8 +264,16 @@ impl<'a, V> CellTable<'a, V> {
 // prevents mutation while either end of the range is being consumed.
 struct OrderedRows<'t, 'a, V> {
     table: &'t CellTable<'a, V>,
-    scratch: Option<SVec<'a, usize>>,
+    scratch: Option<Vec<usize>>,
     remaining: core::ops::Range<usize>,
+}
+
+impl<V> Drop for OrderedRows<'_, '_, V> {
+    fn drop(&mut self) {
+        if let Some(order) = self.scratch.as_mut() {
+            with alloc = self.table.alloc.local() { order.clear_and_free() };
+        }
+    }
 }
 
 impl<'t, 'a, V> OrderedRows<'t, 'a, V> {
@@ -291,24 +314,24 @@ impl<'a, V> CellTable<'a, Option<V>> {
     /// - **Tombstone path** (`O(n)`, 1 slot allocation, 0 `grow()`): pre-sizes the power-of-two
     ///   slot array once to `(present * 2).next_power_of_two()` and populates in one pass,
     ///   projecting `order` linearly when already established.
-    pub fn into_present(self) -> CellTable<'a, V> {
-        let alloc = *self.rows.allocator();
+    pub fn into_present(mut self) -> CellTable<'a, V> {
+        let mut dense = CellTable::new_in(self.alloc);
         let old_len = self.rows.len();
-        if old_len == 0 {
-            return CellTable::new_in(alloc);
-        }
         let present = self.rows.iter().filter(|(_, value)| value.is_some()).count();
         if present == 0 {
-            return CellTable::new_in(alloc);
+            return dense;
         }
+        let cap = self.alloc.local();
+        with alloc = cap { dense.rows.reserve_exact(present) };
         if present == old_len {
-            let mut rows = SVec::with_capacity_in(present, alloc);
-            for (id, value) in self.rows.into_iter() {
-                if let Some(value) = value {
-                    rows.push((id, value));
+            for (id, value) in self.rows.iter_mut() {
+                if let Some(value) = value.take() {
+                    with alloc = cap { dense.rows.push((*id, value)) };
                 }
             }
-            return CellTable { slots: self.slots, rows, order: self.order };
+            blaze_own::brand::swap_linear(&mut dense.slots, &mut self.slots);
+            blaze_own::brand::swap_linear(&mut dense.order, &mut self.order);
+            return dense;
         }
         let keep_order = self.order.len() == old_len;
         // Shrink from the existing power of two, keeping at least half the slots empty.
@@ -316,30 +339,29 @@ impl<'a, V> CellTable<'a, Option<V>> {
         while present <= size / 4 {
             size /= 2;
         }
-        let mut slots = SVec::from_elem_in(Slot::EMPTY, size, alloc);
-        let mut rows = SVec::with_capacity_in(present, alloc);
-        let mut remap = if keep_order { SVec::from_elem_in(usize::MAX, old_len, alloc) } else { SVec::new_in(alloc) };
-        for (old_row, (id, value)) in self.rows.into_iter().enumerate() {
-            let Some(value) = value else { continue };
-            let new_row = rows.len();
-            place(&mut slots, Slot { tag: tag(&id), row: new_row });
-            rows.push((id, value));
+        with alloc = cap { dense.slots.resize(size, Slot::EMPTY) };
+        let mut remap = guarded_column(0, cap);
+        if keep_order {
+            with alloc = cap { remap.resize(old_len, usize::MAX) };
+        }
+        for (old_row, (id, value)) in self.rows.iter_mut().enumerate() {
+            let Some(value) = value.take() else { continue };
+            let new_row = dense.rows.len();
+            place(&mut dense.slots, Slot { tag: tag(id), row: new_row });
+            with alloc = cap { dense.rows.push((*id, value)) };
             if let Some(slot) = remap.get_mut(old_row) {
                 *slot = new_row;
             }
         }
-        let order = if keep_order {
-            let mut order = SVec::with_capacity_in(present, alloc);
+        if keep_order {
+            with alloc = cap { dense.order.reserve_exact(present) };
             for &old_row in self.order.iter() {
                 if let Some(&new_row) = remap.get(old_row).filter(|&&row| row != usize::MAX) {
-                    order.push(new_row);
+                    with alloc = cap { dense.order.push(new_row) };
                 }
             }
-            order
-        } else {
-            SVec::new_in(alloc)
-        };
-        CellTable { slots, rows, order }
+        }
+        dense
     }
 }
 
@@ -427,16 +449,16 @@ mod into_present_tests {
             for size in [0usize, 1, 2, 6, 64, 128, 129, 513] {
                 let mut src: CellTable<'_, Option<(ContentId, Gen)>> = CellTable::new_in(alloc);
                 let mut reference: CellTable<'_, (ContentId, Gen)> = CellTable::new_in(alloc);
-                let mut probes = SVec::with_capacity_in(size + 2, alloc);
+                let mut probes = guarded_column(size + 2, alloc.local());
                 let count = u64::try_from(size).expect("simulation size fits u64");
                 for i in 0..count {
                     let id = make_key(seed, i);
                     let val = (ContentId::of("val", &i.to_le_bytes()), Gen(i + 1));
                     src.insert(id, Some(val));
                     reference.insert(id, val);
-                    probes.push(id);
+                    with alloc = alloc.local() { probes.push(id) };
                 }
-                probes.push(make_key(seed, count + 17));
+                with alloc = alloc.local() { probes.push(make_key(seed, count + 17)) };
                 if finish_first {
                     src.finish_order();
                 }
@@ -475,7 +497,7 @@ mod into_present_tests {
             let finish_first = tape.coin("finish order before into_present");
             let mut src: CellTable<'_, Option<(ContentId, Gen)>> = CellTable::new_in(alloc);
             let mut reference: CellTable<'_, (ContentId, Gen)> = CellTable::new_in(alloc);
-            let mut probes = SVec::with_capacity_in(size + 2, alloc);
+            let mut probes = guarded_column(size + 2, alloc.local());
             for i in 0..count {
                 let id = make_key(seed, i);
                 let present = match mode {
@@ -489,9 +511,9 @@ mod into_present_tests {
                 if let Some(val) = entry {
                     reference.insert(id, val);
                 }
-                probes.push(id);
+                with alloc = alloc.local() { probes.push(id) };
             }
-            probes.push(make_key(seed, count + 99));
+            with alloc = alloc.local() { probes.push(make_key(seed, count + 99)) };
             if finish_first {
                 src.finish_order();
             }

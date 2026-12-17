@@ -217,8 +217,8 @@ impl LastAnswer for GenLast {
             source,
             flags: Flags(flags),
             findings: row.findings,
-            reads: row.reads.len() as u32,
-            defines: row.defines.len() as u32,
+            reads: u32::try_from(row.reads.len()).expect("row count fits u32"),
+            defines: u32::try_from(row.defines.len()).expect("row count fits u32"),
         }))
     }
 
@@ -457,7 +457,7 @@ fn same_tables(k: u64, mem: &Answer<'_>, by_gen: &GenLast) -> Result<(), Broke> 
 /// Whether the cell `id` took another digest after request `from` and before request `to` than it
 /// held at the end of `from` (`history[j]`: every cell's digest at the end of request `j`).
 fn moved_back(history: &[BTreeMap<CellId, ContentId>], from: u64, to: u64, id: &CellId) -> bool {
-    let at = |j: u64| history.get(j as usize).and_then(|cells| cells.get(id)).copied().unwrap_or(ABSENT);
+    let at = |j: u64| history.get(usize::try_from(j).expect("request index fits usize")).and_then(|cells| cells.get(id)).copied().unwrap_or(ABSENT);
     let saw = at(from);
     (from + 1..to).any(|j| at(j) != saw)
 }
@@ -533,7 +533,7 @@ fn gen_twin(tape: &Tape, bug: Bug, tally: &mut Tally) -> Result<(), Broke> {
         let theirs = request(&world, by_gen,&changed, scope, bug.plant(), pool).map_err(|error| Broke::Oracle(format!("request {k} by generation failed: {error}")))?;
         last_plans = plans;
         tally.extras += judge(k, &ours, &theirs, &before, &history)?;
-        tally.entered += theirs.entered.len() as u64;
+        tally.entered += crate::pages::bep7::sat_u64(theirs.entered.len());
         same_tables(k, &ours.answer, &theirs.answer)?;
         history.push(digests(&theirs.answer));
         mem = ours.answer;

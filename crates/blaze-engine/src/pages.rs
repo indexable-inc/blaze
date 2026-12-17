@@ -89,7 +89,8 @@ use core::fmt;
 use blaze_drive::cells::Cell;
 use blaze_drive::key::{Key, Kind, Name, content_key};
 use blaze_id::ContentId;
-use blaze_own::{BTreeMap, SharedAlloc, Vec};
+use blaze_own::{Alloc, BTreeMap, DropWith, Erased, LinearGuard, SharedAlloc, Vec, cap::Vec as CapVec};
+use crate::last::{guard_column, guarded_column};
 
 use crate::engine::{Answer, Cause, CellId, Entered, Gen, Phase, Planned, Readers, Row, SMap, SVec, Stage};
 use crate::overlay::ModBloom;
@@ -622,8 +623,61 @@ pub struct Encoded<'a> {
     /// count, so the witness reads are bounded by the edit's own writes. 0 for a whole encode.
     pub changed_entries: u32,
     pub changed_pages: u32,
-    records: SVec<'a, (Key, SVec<'a, (Name, Key)>)>,
+    records: RecordIndex<'a>,
     plant: PagesPlant,
+}
+
+// Worker allocations travel with the page, even when a callback uses a
+// different shared allocator from the one that owns the directory.
+struct PageMetadata<'a> {
+    alloc: SharedAlloc<'a>,
+    rows: CapVec<(Name, Key)>,
+    files: CapVec<(Name, Option<ContentId>)>,
+}
+
+impl<'a> PageMetadata<'a> {
+    fn empty(alloc: SharedAlloc<'a>) -> Self {
+        Self { alloc, rows: CapVec::new(), files: CapVec::new() }
+    }
+}
+
+impl Drop for PageMetadata<'_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.local() {
+            self.rows.clear_and_free();
+            self.files.clear_and_free();
+        }
+    }
+}
+
+// The public Encoded stays partially movable. Its private index owns the
+// transferred row columns, each paired with the worker's original grant.
+struct RecordIndex<'a> {
+    alloc: SharedAlloc<'a>,
+    pages: CapVec<(Key, SharedAlloc<'a>, CapVec<(Name, Key)>)>,
+}
+
+impl<'a> RecordIndex<'a> {
+    fn new_in(capacity: usize, alloc: SharedAlloc<'a>) -> Self {
+        Self { alloc, pages: with alloc = alloc.local() { CapVec::with_capacity(capacity) } }
+    }
+
+    fn push(&mut self, key: Key, mut metadata: PageMetadata<'a>) {
+        with alloc = self.alloc.local() {
+            self.pages.reserve(1);
+            let rows = blaze_own::brand::replace_linear(&mut metadata.rows, CapVec::new());
+            self.pages.push((key, metadata.alloc, rows));
+        }
+    }
+}
+
+impl Drop for RecordIndex<'_> {
+    fn drop(&mut self) {
+        while let Some((_, worker, rows)) = self.pages.pop() {
+            rows.drop_with(worker.local());
+        }
+        with alloc = self.alloc.local() { self.pages.clear_and_free() };
+    }
 }
 
 impl<'a> Encoded<'a> {
@@ -639,7 +693,7 @@ impl<'a> Encoded<'a> {
 
     /// The complete payload index of each newly written page, for CAS reach.
     pub fn page_records(&self) -> impl Iterator<Item = (Key, &[(Name, Key)])> {
-        self.records.iter().map(|(key, rows)| (*key, rows.as_slice()))
+        self.records.pages.iter().map(|(key, _, rows)| (*key, rows.as_slice()))
     }
 
     /// All non-zero auxiliary sub-records referenced by the root (leaf shards, file shards,
@@ -750,14 +804,20 @@ fn row_is_indexed(row: &Row<'_>) -> bool {
     row.by_cell.iter().enumerate().any(|(i, &at)| i != usize::try_from(at).unwrap_or(usize::MAX))
 }
 
-fn put_row(out: &mut SVec<'_, u8>, name: Name, row: &Row<'_>, header: &Header) {
+fn put_flat_name(out: &mut CapVec<u8>, name: Name) using alloc: Alloc<'_> {
+    out.push(name.kind.wire_byte());
+    out.extend_from_slice(&name.subject.0);
+}
+
+fn put_row(out: &mut CapVec<u8>, name: Name, row: &Row<'_>, header: &Header) using alloc: Alloc<'_> {
     let indexed = row_is_indexed(row);
-    put_name(out, name);
-    put_id(out, &row.key.0);
-    put_phase(out, row.phase);
-    put_name(out, row.file);
-    put_id(out, &row.source);
-    put_id(out, &row.out);
+    put_flat_name(out, name);
+    out.extend_from_slice(&row.key.0.0);
+    out.push(row.phase.stage.wire_byte());
+    out.extend_from_slice(&row.phase.wave.to_le_bytes());
+    put_flat_name(out, row.file);
+    out.extend_from_slice(&row.source.0);
+    out.extend_from_slice(&row.out.0);
     out.extend_from_slice(&row.serial.0.to_le_bytes());
     out.extend_from_slice(&row.findings.to_le_bytes());
     // Preserve observation order. Canonically sorted reads are their own index.
@@ -766,11 +826,12 @@ fn put_row(out: &mut SVec<'_, u8>, name: Name, row: &Row<'_>, header: &Header) {
     out.extend_from_slice(&header.reads.to_le_bytes());
     for (cell, digest) in row.defines.iter() {
         out.extend_from_slice(&cell.0);
-        put_id(out, digest);
+        out.extend_from_slice(&digest.0);
     }
     for (id, digest) in row.reads.iter() {
-        put_cell_id(out, id);
-        put_id(out, digest);
+        put_flat_name(out, id.of);
+        out.extend_from_slice(&id.cell.0);
+        out.extend_from_slice(&digest.0);
     }
     if indexed {
         for at in &row.by_cell { out.extend_from_slice(&at.to_le_bytes()); }
@@ -780,43 +841,55 @@ fn put_row(out: &mut SVec<'_, u8>, name: Name, row: &Row<'_>, header: &Header) {
 /// A page being written during re-paging: zero-copy borrowed [`bep7::EntrySource`] entries plus
 /// merged reader slices. Finished via [`PageBuf::finish_in`] into canonical `BEP7` bytes.
 struct PageBuf<'p, 'm, 'a> {
-    entries: [SVec<'a, bep7::EntrySource<'p, 'm>>; SECTIONS],
-    merged_readers: SVec<'a, (CellId, &'p [Name], Option<&'p [ModBloom]>)>,
+    alloc: SharedAlloc<'a>,
+    entries: [CapVec<bep7::EntrySource<'p, 'm>>; SECTIONS],
+    merged_readers: CapVec<(CellId, &'p [Name], Option<&'p [ModBloom]>)>,
+}
+
+impl Drop for PageBuf<'_, '_, '_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.local() {
+            for section in &mut self.entries {
+                section.clear_and_free();
+            }
+            self.merged_readers.clear_and_free();
+        }
+    }
 }
 
 impl<'p, 'm, 'a> PageBuf<'p, 'm, 'a> {
     fn new_in(alloc: SharedAlloc<'a>) -> PageBuf<'p, 'm, 'a> {
         PageBuf {
-            entries: core::array::from_fn(|_| Vec::new_in(alloc)),
-            merged_readers: Vec::new_in(alloc),
+            alloc,
+            entries: core::array::from_fn(|_| CapVec::new()),
+            merged_readers: CapVec::new(),
         }
     }
 
     /// Append a borrowed entry source into `section`.
     fn push_source(&mut self, section: usize, src: bep7::EntrySource<'p, 'm>) {
         if let Some(sec) = self.entries.get_mut(section) {
-            sec.push(src);
+            with alloc = self.alloc.local() { sec.push(src) };
         }
     }
 
     /// Append a freshly merged reader list (sorted ascending by `CellId` across calls).
     fn push_merged_reader(&mut self, id: CellId, names: &'p [Name], blooms: Option<&'p [ModBloom]>) {
-        self.merged_readers.push((id, names, blooms));
+        with alloc = self.alloc.local() { self.merged_readers.push((id, names, blooms)) };
     }
 
     /// The page in its `BEP7` form: its head, start table, sorted dictionaries, and sections.
     /// `None` when it holds nothing (a root names no page there).
-    fn finish_in<'out, A: core::alloc::Allocator + Copy>(
+    fn finish_in<'out>(
         &self,
         bits: u8,
         index: u32,
-        alloc: SharedAlloc<'out>,
-        scratch: A,
-    ) -> Result<Option<(SVec<'out, u8>, SVec<'out, (Name, Key)>)>, PagesError> {
+        out_alloc: SharedAlloc<'out>,
+    ) -> Result<Option<(SVec<'out, u8>, PageMetadata<'out>)>, PagesError> using alloc: Alloc<'_> {
         if self.merged_readers.is_empty() && self.entries.iter().all(|section| section.is_empty()) {
             return Ok(None);
         }
-        let mut combined_readers: Vec<bep7::EntrySource<'_, '_>, A> = Vec::new_in(scratch);
+        let mut combined_readers = guarded_column(0, alloc);
         let [rows, cells, owed_cells, owed_tasks, files, causes, records, readers] = &self.entries;
         let base_readers = readers.as_slice();
         let readers_slice: &[bep7::EntrySource<'_, '_>] = if self.merged_readers.is_empty() {
@@ -865,7 +938,7 @@ impl<'p, 'm, 'a> PageBuf<'p, 'm, 'a> {
         };
         let slices: [&[bep7::EntrySource<'_, '_>]; SECTIONS] =
             [rows, cells, owed_cells, owed_tasks, files, causes, records, readers_slice];
-        let (page, records) = bep7::encode_page_from_sources(bits, index, 0, None, slices, alloc, scratch)?;
+        let (page, records) = bep7::encode_page_from_sources(bits, index, 0, None, slices, out_alloc)?;
         Ok(Some((page, records)))
     }
 }
@@ -954,8 +1027,7 @@ struct PageBuiltOut<'a> {
     key: Key,
     bytes: SVec<'a, u8>,
     crc: Option<u32>,
-    records: SVec<'a, (Name, Key)>,
-    files: SVec<'a, (Name, Option<ContentId>)>,
+    records: PageMetadata<'a>,
     changed: bool,
 }
 
@@ -1002,19 +1074,22 @@ impl WholePageJob<'_, '_, '_> {
             }
             WholeJobKind::Page(page) => WholePageBuilt {
                 batch: self.batch,
-                kind: WholeBuiltKind::Page(page.run_in_with_crc(alloc, scratch, crc_fn)),
+                kind: WholeBuiltKind::Page({
+                    let local = Erased::new(scratch);
+                    let out_alloc = alloc;
+                    with alloc = local.handle() { page.run_in_with_crc(out_alloc, crc_fn) }
+                }),
             },
         }
     }
 }
 
 impl PageEncodeJob<'_, '_, '_> {
-    fn run_in_with_crc<'a, A: core::alloc::Allocator + Copy, C: Fn(&[u8; 32], &[u8]) -> u32>(
+    fn run_in_with_crc<'a, C: Fn(&[u8; 32], &[u8]) -> u32>(
         &self,
-        alloc: SharedAlloc<'a>,
-        scratch: A,
+        out_alloc: SharedAlloc<'a>,
         crc_fn: Option<C>,
-    ) -> Result<PageBuiltOut<'a>, PagesError> {
+    ) -> Result<PageBuiltOut<'a>, PagesError> using alloc: Alloc<'_> {
         let is_compact = (self.page_flags & bep7::PAGE_FLAG_TASK_TABLE) != 0;
         let row_blooms = if self.row_blooms_by_reader.is_empty() {
             bep7::RowBlooms::None
@@ -1036,9 +1111,9 @@ impl PageEncodeJob<'_, '_, '_> {
         let staging_len = self.files.len().checked_mul(NAME + 4)
             .and_then(|head| head.checked_add(total_file_members.checked_mul(FILE_MEMBER)?))
             .filter(|&n| isize::try_from(n).is_ok()).ok_or(too_large)?;
-        let mut file_digests: SVec<'a, (Name, Option<ContentId>)> = Vec::with_capacity_in(self.files.len(), alloc);
-        let mut files_arena: Vec<u8, A> = Vec::with_capacity_in(staging_len, scratch);
-        let mut file_ranges: Vec<(Name, usize, usize), A> = Vec::with_capacity_in(self.files.len(), scratch);
+        let mut file_digests = guarded_column(self.files.len(), out_alloc.local());
+        let mut files_arena = guarded_column(staging_len, alloc);
+        let mut file_ranges = guarded_column(self.files.len(), alloc);
         for &(&file, names) in self.files {
             let start = files_arena.len();
             files_arena.push(file.kind.wire_byte());
@@ -1070,15 +1145,15 @@ impl PageEncodeJob<'_, '_, '_> {
             }
             let end = files_arena.len();
             let flat = files_arena.get(start..end).ok_or(too_large)?;
-            file_digests.push((file, standing.then(|| changes::file_digest(flat))));
+            with alloc = out_alloc.local() { file_digests.push((file, standing.then(|| changes::file_digest(flat)))) };
             file_ranges.push((file, start, end));
         }
 
         // 2. Stage optional per-cell `ModBloom` columns into one contiguous scratch arena ONLY for
         // cells that actually have Bloom readers (zero bytes allocated/written otherwise).
         // Uses ONE `BTreeMap::range` probe per cell instead of `O(|edges| log |blooms|)` point probes!
-        let mut blooms_arena: Vec<ModBloom, A> = Vec::new_in(scratch);
-        let mut reader_bloom_ranges: Vec<Option<(usize, usize)>, A> = Vec::with_capacity_in(self.readers.len(), scratch);
+        let mut blooms_arena = guarded_column(0, alloc);
+        let mut reader_bloom_ranges = guarded_column(self.readers.len(), alloc);
         if self.reader_blooms.is_empty() {
             for _ in 0..self.readers.len() {
                 reader_bloom_ranges.push(None);
@@ -1112,15 +1187,15 @@ impl PageEncodeJob<'_, '_, '_> {
         }
 
         // 3. Assemble borrowed `EntrySource` slices (sorting by `(TaskId, Cell)` in compact mode).
-        let mut sections: [Vec<bep7::EntrySource<'_, '_>, A>; SECTIONS] = [
-            Vec::with_capacity_in(self.rows.len(), scratch),
-            Vec::with_capacity_in(self.cells.len(), scratch),
-            Vec::with_capacity_in(self.owed_cells.len(), scratch),
-            Vec::with_capacity_in(self.owed_tasks.len(), scratch),
-            Vec::with_capacity_in(self.files.len(), scratch),
-            Vec::with_capacity_in(self.causes.len(), scratch),
-            Vec::with_capacity_in(self.records.len(), scratch),
-            Vec::with_capacity_in(self.readers.len(), scratch),
+        let mut sections = [
+            guarded_column(self.rows.len(), alloc),
+            guarded_column(self.cells.len(), alloc),
+            guarded_column(self.owed_cells.len(), alloc),
+            guarded_column(self.owed_tasks.len(), alloc),
+            guarded_column(self.files.len(), alloc),
+            guarded_column(self.causes.len(), alloc),
+            guarded_column(self.records.len(), alloc),
+            guarded_column(self.readers.len(), alloc),
         ];
 
         let invalid_order = PagesError::Total { page: self.index, field: "section order" };
@@ -1162,7 +1237,7 @@ impl PageEncodeJob<'_, '_, '_> {
             let t = self.tasks.ok_or(missing_task)?;
             let tid = |n: Name| t.id_of(n).map(|id| id.0).ok_or(missing_task);
             let cno = |c: &CellId| t.cell_no_of(c).map(|id| id.0).ok_or(missing_cell);
-            let mut order_id: Vec<(u32, usize), A> = Vec::new_in(scratch);
+            let mut order_id = guarded_column(0, alloc);
 
             for (i, &(&name, _)) in self.rows.iter().enumerate() {
                 order_id.push((tid(name)?, i));
@@ -1250,18 +1325,20 @@ impl PageEncodeJob<'_, '_, '_> {
         let slices: [&[bep7::EntrySource<'_, '_>]; SECTIONS] =
             [rows, cells, owed_cells, owed_tasks, files, causes, records, readers];
         let (page, built_records) =
-            bep7::encode_page_from_sources(self.bits, self.index, self.page_flags, self.tasks, slices, alloc, scratch)?;
+            bep7::encode_page_from_sources(self.bits, self.index, self.page_flags, self.tasks, slices, out_alloc)?;
 
         let key = content_key(&page);
         let byte_len = u64::try_from(page.len()).map_err(|_| PagesError::Total { page: self.index, field: "page bytes" })?;
         let changed = self.last_flat_key != Some(key);
         let crc = if changed { crc_fn.map(|f| f(&key.0.0, &page)) } else { None };
-        let (bytes, records) = if changed {
+        let (bytes, mut records) = if changed {
             (page, built_records)
         } else {
-            (Vec::new_in(alloc), Vec::new_in(alloc))
+            (Vec::new_in(out_alloc), PageMetadata::empty(out_alloc))
         };
-        Ok(PageBuiltOut { index: self.index, byte_len, key, bytes, crc, records, files: file_digests, changed })
+        let empty = blaze_own::brand::replace_linear(&mut records.files, LinearGuard::dismiss(file_digests));
+        empty.drop_with(out_alloc.local());
+        Ok(PageBuiltOut { index: self.index, byte_len, key, bytes, crc, records, changed })
     }
 }
 
@@ -1322,13 +1399,23 @@ fn sorted_join_names<'a, V: 'a>(
 /// ascending key order within every page while allocating only one flat `items` buffer plus
 /// `count + 1` offsets (zero intermediate `tagged` buffer; zero allocations for empty sections).
 struct Partitioned<'a, T> {
-    items: SVec<'a, T>,
-    offsets: SVec<'a, usize>,
+    alloc: SharedAlloc<'a>,
+    items: CapVec<T>,
+    offsets: CapVec<usize>,
+}
+
+impl<T> Drop for Partitioned<'_, T> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.local() {
+            self.items.clear_and_free();
+            self.offsets.clear_and_free();
+        }
+    }
 }
 
 impl<'a, T> Partitioned<'a, T> {
     fn empty(alloc: SharedAlloc<'a>) -> Self {
-        Self { items: Vec::new_in(alloc), offsets: Vec::new_in(alloc) }
+        Self { alloc, items: CapVec::new(), offsets: CapVec::new() }
     }
 
     fn slice(&self, page: usize) -> &[T] {
@@ -1347,14 +1434,16 @@ fn partition_by_page<'a, T: Copy>(
     iter: impl Iterator<Item = (u32, T)>,
     alloc: SharedAlloc<'a>,
 ) -> Partitioned<'a, T> {
-    let mut counts: SVec<'a, usize> = Vec::from_elem_in(0usize, count + 1, alloc);
-    let mut tagged: SVec<'a, (u32, T)> = Vec::with_capacity_in(iter.size_hint().0, alloc);
+    let mut result = Partitioned::empty(alloc);
+    with alloc = alloc.local() { result.offsets.resize(count + 1, 0usize) };
+    let counts = &mut result.offsets;
+    let mut tagged = guarded_column(iter.size_hint().0, alloc.local());
     for (page, item) in iter {
         let p = usize::try_from(page).unwrap_or(0);
         if let Some(slot) = counts.get_mut(p + 1) {
             *slot += 1;
         }
-        tagged.push((page, item));
+        with alloc = alloc.local() { tagged.push((page, item)) };
     }
     let Some(&(_, init)) = tagged.first() else {
         return Partitioned::empty(alloc);
@@ -1364,9 +1453,13 @@ fn partition_by_page<'a, T: Copy>(
         sum += *slot;
         *slot = sum;
     }
-    let mut cursors: SVec<'a, usize> = Vec::from_slice_in(counts.get(..count).unwrap_or(&[]), alloc);
-    let mut items: SVec<'a, T> = Vec::from_elem_in(init, tagged.len(), alloc);
-    for (page, item) in tagged {
+    let mut cursors = guard_column(
+        with alloc = alloc.local() { CapVec::from_slice(counts.get(..count).unwrap_or(&[])) },
+        alloc.local(),
+    );
+    with alloc = alloc.local() { result.items.resize(tagged.len(), init) };
+    let items = &mut result.items;
+    for &(page, item) in tagged.iter() {
         let p = usize::try_from(page).unwrap_or(0);
         if let Some(cursor) = cursors.get_mut(p) {
             let at = *cursor;
@@ -1376,7 +1469,7 @@ fn partition_by_page<'a, T: Copy>(
             }
         }
     }
-    Partitioned { items, offsets: counts }
+    result
 }
 
 /// Two-pass CSR partitioner for cheap-to-iterate large sections (`CELLS`) whose page placement is
@@ -1389,7 +1482,9 @@ fn partition_by_page_two_pass<'a, T: Copy, I>(
 where
     I: Iterator<Item = (u32, T)>,
 {
-    let mut counts: SVec<'a, usize> = Vec::from_elem_in(0usize, count + 1, alloc);
+    let mut result = Partitioned::empty(alloc);
+    with alloc = alloc.local() { result.offsets.resize(count + 1, 0usize) };
+    let counts = &mut result.offsets;
     let mut total = 0usize;
     let mut first: Option<T> = None;
     for (page, item) in make_iter() {
@@ -1410,8 +1505,12 @@ where
         sum += *slot;
         *slot = sum;
     }
-    let mut cursors: SVec<'a, usize> = Vec::from_slice_in(counts.get(..count).unwrap_or(&[]), alloc);
-    let mut items: SVec<'a, T> = Vec::from_elem_in(init, total, alloc);
+    let mut cursors = guard_column(
+        with alloc = alloc.local() { CapVec::from_slice(counts.get(..count).unwrap_or(&[])) },
+        alloc.local(),
+    );
+    with alloc = alloc.local() { result.items.resize(total, init) };
+    let items = &mut result.items;
     for (page, item) in make_iter() {
         let p = bep7::sat_usize(page);
         if let Some(cursor) = cursors.get_mut(p) {
@@ -1422,7 +1521,7 @@ where
             }
         }
     }
-    Partitioned { items, offsets: counts }
+    result
 }
 
 /// Minimum edge count before parallel sharded scanning activates for `row.reads` or `readers`.
@@ -1497,8 +1596,8 @@ fn split_weighted_ranges<'a, K: Copy>(
     total_weight: usize,
     shard_count: usize,
     alloc: SharedAlloc<'a>,
-) -> SVec<'a, (K, K)> {
-    let mut shards: SVec<'a, (K, K)> = Vec::with_capacity_in(shard_count, alloc);
+) -> impl core::ops::Deref<Target = CapVec<(K, K)>> {
+    let mut shards = guarded_column(shard_count, alloc.local());
     let target = (total_weight / shard_count.max(1)).max(1);
     let mut cur_lo: Option<K> = None;
     let mut cur_hi: Option<K> = None;
@@ -1513,7 +1612,7 @@ fn split_weighted_ranges<'a, K: Copy>(
             Some(lo) => {
                 if cur_weight >= target && shards.len() + 1 < shard_count {
                     if let Some(hi) = cur_hi {
-                        shards.push((lo, hi));
+                        with alloc = alloc.local() { shards.push((lo, hi)) };
                     }
                     cur_lo = Some(key);
                     cur_hi = Some(key);
@@ -1526,7 +1625,7 @@ fn split_weighted_ranges<'a, K: Copy>(
         }
     }
     if let (Some(lo), Some(hi)) = (cur_lo, cur_hi) {
-        shards.push((lo, hi));
+        with alloc = alloc.local() { shards.push((lo, hi)) };
     }
     shards
 }
@@ -1559,20 +1658,48 @@ enum PartitionedSection<'k, 'm, 'a> {
     Causes(Partitioned<'a, (&'k Name, &'k (Gen, Cause))>),
     Records(Partitioned<'a, (&'k Name, &'k Key)>),
     Readers(Partitioned<'a, (&'k CellId, &'k [Name])>),
-    BaseNames {
-        names: SVec<'a, &'k Name>,
-        extra_names: SVec<'a, Name>,
-    },
-    BaseCells {
-        cells: SVec<'a, &'k CellId>,
-        owners: SVec<'a, &'k Name>,
-        extra_cells: SVec<'a, CellId>,
-        extra_names: SVec<'a, Name>,
-    },
-    ScanExtra {
-        extra_names: SVec<'a, Name>,
-        extra_cells: SVec<'a, CellId>,
-    },
+    BaseNames(Collected<'k, 'a>),
+    BaseCells(Collected<'k, 'a>),
+    ScanExtra(Collected<'k, 'a>),
+}
+
+// Worker results may be allocated by a different grant from the coordinator's.
+struct Collected<'k, 'a> {
+    alloc: SharedAlloc<'a>,
+    names: CapVec<&'k Name>,
+    cells: CapVec<&'k CellId>,
+    extra_names: CapVec<Name>,
+    extra_cells: CapVec<CellId>,
+}
+
+impl<'k, 'a> Collected<'k, 'a> {
+    fn empty(alloc: SharedAlloc<'a>) -> Self {
+        Self {
+            alloc,
+            names: CapVec::new(),
+            cells: CapVec::new(),
+            extra_names: CapVec::new(),
+            extra_cells: CapVec::new(),
+        }
+    }
+
+    fn append_extra(&mut self, from: &Self) {
+        with alloc = self.alloc.local() {
+            self.extra_names.extend_from_slice(&from.extra_names);
+            self.extra_cells.extend_from_slice(&from.extra_cells);
+        }
+    }
+}
+
+impl Drop for Collected<'_, '_> {
+    fn drop(&mut self) {
+        with alloc = self.alloc.local() {
+            self.names.clear_and_free();
+            self.cells.clear_and_free();
+            self.extra_names.clear_and_free();
+            self.extra_cells.clear_and_free();
+        }
+    }
 }
 
 /// The partitioned CSR page buckets or collected `TaskTable` name/cell slice produced by one [`PartitionJob`].
@@ -1645,64 +1772,65 @@ impl<'k, 'm> PartitionJob<'k, 'm> {
                     .len()
                     .saturating_add(answer.by_file.len())
                     .saturating_add(answer.owed_tasks.len());
-                let mut names: SVec<'a, &'k Name> = Vec::with_capacity_in(est, alloc);
+                let mut data = Collected::empty(alloc);
+                with alloc = alloc.local() { data.names.reserve_exact(est) };
                 merge_3_sorted(
                     answer.rows.keys(),
                     answer.by_file.keys(),
                     answer.owed_tasks.keys(),
-                    |n| names.push(n),
+                    |n| with alloc = alloc.local() { data.names.push(n) },
                 );
-                let mut extra_names: SVec<'a, Name> = Vec::new_in(alloc);
                 for plan in answer.owed_tasks.values() {
                     if !answer.by_file.contains_key(&plan.file) {
-                        extra_names.push(plan.file);
+                        with alloc = alloc.local() { data.extra_names.push(plan.file) };
                     }
                 }
                 for members in answer.by_file.values() {
                     for &m in members.iter() {
                         if !answer.rows.contains_key(&m) {
-                            extra_names.push(m);
+                            with alloc = alloc.local() { data.extra_names.push(m) };
                         }
                     }
                 }
-                PartitionedSection::BaseNames { names, extra_names }
+                PartitionedSection::BaseNames(data)
             }
             PartitionJobKind::CollectBaseCells => {
                 let est_cells = answer.cells.len().max(answer.readers.len()).saturating_add(answer.owed_cells.len());
-                let mut cells: SVec<'a, &'k CellId> = Vec::with_capacity_in(est_cells, alloc);
-                let mut owners: SVec<'a, &'k Name> = Vec::with_capacity_in(answer.rows.len(), alloc);
+                let mut data = Collected::empty(alloc);
+                with alloc = alloc.local() {
+                    data.cells.reserve_exact(est_cells);
+                    data.names.reserve_exact(answer.rows.len());
+                }
                 let mut last_owner: Option<&'k Name> = None;
                 merge_3_sorted(
                     answer.cells.keys(),
                     answer.owed_cells.keys(),
                     answer.readers.iter().map(|(id, _)| id),
                     |cid| {
-                        cells.push(cid);
+                        with alloc = alloc.local() { data.cells.push(cid) };
                         if last_owner != Some(&cid.of) {
                             last_owner = Some(&cid.of);
-                            owners.push(&cid.of);
+                            with alloc = alloc.local() { data.names.push(&cid.of) };
                         }
                     },
                 );
-                let mut extra_cells: SVec<'a, CellId> = Vec::new_in(alloc);
-                let mut extra_names: SVec<'a, Name> = Vec::new_in(alloc);
                 for (_, &(_, cause)) in sorted_join_names(self.kept.causes.iter(), answer.rows.keys()) {
                     let Cause::ReadMoved { read, .. } = cause else { continue };
                     if !answer.cells.contains_key(&read)
                         && !answer.owed_cells.contains_key(&read)
                         && answer.readers.get(&read).is_none()
                     {
-                        extra_cells.push(read);
-                        extra_names.push(read.of);
+                        with alloc = alloc.local() { data.extra_cells.push(read) };
+                        with alloc = alloc.local() { data.extra_names.push(read.of) };
                     }
                 }
-                PartitionedSection::BaseCells { cells, owners, extra_cells, extra_names }
+                PartitionedSection::BaseCells(data)
             }
             PartitionJobKind::ScanRowReads { range } => {
-                let mut extra_names: SVec<'a, Name> = Vec::new_in(alloc);
-                let mut extra_cells: SVec<'a, CellId> = Vec::new_in(alloc);
-                let mut cell_cache: Option<SVec<'a, Option<CellId>>> =
-                    range.map(|_| Vec::from_elem_in(None, CELL_CACHE_LEN, alloc));
+                let mut data = Collected::empty(alloc);
+                let mut cell_cache = range.map(|_| {
+                    guard_column(with alloc = alloc.local() { CapVec::from_elem(None, CELL_CACHE_LEN) }, alloc.local())
+                });
                 let mut last_file: Option<Name> = None;
                 let mut last_cell: Option<CellId> = None;
                 let has_owed = !answer.owed_cells.is_empty();
@@ -1710,7 +1838,7 @@ impl<'k, 'm> PartitionJob<'k, 'm> {
                     if last_file != Some(row.file) {
                         last_file = Some(row.file);
                         if !answer.by_file.contains_key(&row.file) {
-                            extra_names.push(row.file);
+                            with alloc = alloc.local() { data.extra_names.push(row.file) };
                         }
                     }
                     for &(cid, _) in row.reads.iter() {
@@ -1737,8 +1865,8 @@ impl<'k, 'm> PartitionJob<'k, 'm> {
                             last_cell = Some(cid);
                             continue;
                         }
-                        extra_cells.push(cid);
-                        extra_names.push(cid.of);
+                        with alloc = alloc.local() { data.extra_cells.push(cid) };
+                        with alloc = alloc.local() { data.extra_names.push(cid.of) };
                     }
                 };
                 match range {
@@ -1753,12 +1881,13 @@ impl<'k, 'm> PartitionJob<'k, 'm> {
                         }
                     }
                 }
-                PartitionedSection::ScanExtra { extra_names, extra_cells }
+                PartitionedSection::ScanExtra(data)
             }
             PartitionJobKind::ScanReaders { range } => {
-                let mut extra_names: SVec<'a, Name> = Vec::new_in(alloc);
-                let mut name_cache: Option<SVec<'a, Option<Name>>> =
-                    range.map(|_| Vec::from_elem_in(None, NAME_CACHE_LEN, alloc));
+                let mut data = Collected::empty(alloc);
+                let mut name_cache = range.map(|_| {
+                    guard_column(with alloc = alloc.local() { CapVec::from_elem(None, NAME_CACHE_LEN) }, alloc.local())
+                });
                 let mut last_name: Option<Name> = None;
                 let mut visit_readers = |readers: &[Name]| {
                     for &r in readers.iter() {
@@ -1779,7 +1908,7 @@ impl<'k, 'm> PartitionJob<'k, 'm> {
                             last_name = Some(r);
                             continue;
                         }
-                        extra_names.push(r);
+                        with alloc = alloc.local() { data.extra_names.push(r) };
                     }
                 };
                 match range {
@@ -1794,7 +1923,7 @@ impl<'k, 'm> PartitionJob<'k, 'm> {
                         }
                     }
                 }
-                PartitionedSection::ScanExtra { extra_names, extra_cells: Vec::new_in(alloc) }
+                PartitionedSection::ScanExtra(data)
             }
         };
         PartitionBuilt { kept: self.kept, job: self.kind, section }
@@ -1839,8 +1968,8 @@ fn verify_page_jobs(
         return Err(incomplete);
     }
     // Sparse page numbers and dense task chunk numbers are distinct namespaces.
-    let mut pages = Vec::from_elem_in(false, count, alloc);
-    let mut chunks = Vec::from_elem_in(false, chunk_count.unwrap_or(0), alloc);
+    let mut pages = guard_column(with alloc = alloc.local() { CapVec::from_elem(false, count) }, alloc.local());
+    let mut chunks = guard_column(with alloc = alloc.local() { CapVec::from_elem(false, chunk_count.unwrap_or(0)) }, alloc.local());
     for job in jobs {
         let pending = match &job.kind {
             WholeJobKind::Page(p) => pages.get_mut(usize::try_from(p.index).map_err(|_| incomplete)?),
@@ -1898,13 +2027,16 @@ fn run_whole_serial<'a>(jobs: &[WholePageJob<'_, '_, '_>], alloc: SharedAlloc<'a
 /// `CellId` so `PageEncodeJob` can skip all per-page `TaskId`/`CellNo` re-sorting!
 fn intern_from_collected<'k, 'a>(
     tasks: &mut crate::task_table::TaskEdit<'_, '_>,
-    base_names: SVec<'a, &'k Name>,
-    cell_owners: SVec<'a, &'k Name>,
-    base_cells: SVec<'a, &'k CellId>,
-    mut extra_names: SVec<'a, Name>,
-    mut extra_cells: SVec<'a, CellId>,
+    names: Collected<'k, 'a>,
+    mut cells: Collected<'k, 'a>,
+    mut extras: Collected<'k, 'a>,
     alloc: SharedAlloc<'a>,
 ) -> Result<bool, PagesError> {
+    let base_names = &names.names;
+    let cell_owners = &cells.names;
+    let base_cells = &cells.cells;
+    let extra_names = &mut extras.extra_names;
+    let extra_cells = &mut extras.extra_cells;
     let old_had_tasks = tasks.total_slots() > 0;
     let old_had_cells = tasks.cell_count() > 0;
     let monotonic = !old_had_tasks && !old_had_cells;
@@ -1913,20 +2045,20 @@ fn intern_from_collected<'k, 'a>(
         extra_names.dedup();
     }
     let est_names = base_names.len().saturating_add(extra_names.len());
-    let mut names_to_intern: SVec<'a, Name> = Vec::with_capacity_in(est_names, alloc);
+    let mut names_to_intern = guarded_column(est_names, alloc.local());
     merge_3_sorted(
         base_names.iter().copied(),
         cell_owners.iter().copied(),
         extra_names.iter(),
         |&n| {
             if !old_had_tasks || tasks.id_of(n).is_none() {
-                names_to_intern.push(n);
+                with alloc = alloc.local() { names_to_intern.push(n) };
             }
         },
     );
-    drop(base_names);
-    drop(cell_owners);
-    drop(extra_names);
+    drop(names);
+    with alloc = cells.alloc.local() { cells.names.clear_and_free() };
+    with alloc = extras.alloc.local() { extras.extra_names.clear_and_free() };
     tasks.intern_sorted_names(&names_to_intern)?;
     drop(names_to_intern);
 
@@ -1938,14 +2070,13 @@ fn intern_from_collected<'k, 'a>(
         // Cold fast path: `TaskId` is strictly monotonic with `Name` and `base_cells` is already
         // strictly ascending and deduplicated by `(Name, Cell)` — O(N + M) two-pointer chunk fill
         // with zero copy, zero sort, zero `id_of` probes, and zero SwissTable construction!
-        tasks.intern_cold_sorted_cell_ids(&base_cells)?;
+        tasks.intern_cold_sorted_cell_ids(base_cells)?;
         return Ok(true);
     }
 
     let mut last_of: Option<(Name, crate::task_table::TaskId)> = None;
     let est_cells = base_cells.len().saturating_add(extra_cells.len());
-    let mut cells_to_intern: SVec<'a, (crate::task_table::TaskId, Cell)> =
-        Vec::with_capacity_in(est_cells, alloc);
+    let mut cells_to_intern = guarded_column(est_cells, alloc.local());
     merge_3_sorted(
         base_cells.iter().copied(),
         extra_cells.iter(),
@@ -1962,7 +2093,7 @@ fn intern_from_collected<'k, 'a>(
             if old_had_cells && tasks.cell_no_of_parts(of, cid.cell).is_some() {
                 return;
             }
-            cells_to_intern.push((of, cid.cell));
+            with alloc = alloc.local() { cells_to_intern.push((of, cid.cell)) };
         },
     );
     if old_had_tasks {
@@ -2034,32 +2165,39 @@ fn estimate_whole_bits(
     (bits, total_row_reads)
 }
 
+// Jobs and their results contain borrows and ordinary Rust owners. The guard
+// drops unconsumed jobs on early return and releases the backing allocation.
+fn job_buffer<J>(capacity: usize, alloc: SharedAlloc<'_>) -> LinearGuard<CapVec<J>, impl FnOnce(CapVec<J>)> {
+    let local = alloc.local();
+    LinearGuard::new(with alloc = local { CapVec::with_capacity(capacity) }, move |v: CapVec<J>| v.drop_with(local))
+}
+
 /// Reorders weighted jobs so heaviest jobs are distributed evenly across binary-split subtrees
 /// (bit-reversal placement of descending-weight order) preventing tail stragglers in divide-and-conquer
 /// parallel pools while keeping output order independent of job order (Rule 100).
-fn balance_weighted_jobs<'a, J>(weighted: SVec<'a, (u64, J)>, alloc: SharedAlloc<'a>) -> SVec<'a, J> {
+fn balance_weighted_jobs<J>(
+    mut weighted: LinearGuard<CapVec<(u64, J)>, impl FnOnce(CapVec<(u64, J)>)>,
+    alloc: SharedAlloc<'_>,
+) -> LinearGuard<CapVec<J>, impl FnOnce(CapVec<J>)> {
     let n = weighted.len();
-    if n < 16 {
-        let mut out = Vec::with_capacity_in(n, alloc);
-        for (_, job) in weighted {
-            out.push(job);
+    let mut out = job_buffer(n, alloc);
+    if n >= 16 {
+        let mut ranked = job_buffer(n, alloc);
+        while let Some((weight, job)) = weighted.pop() {
+            with alloc = alloc.local() { ranked.push((weight, weighted.len(), job)) };
         }
-        return out;
+        // Pop heaviest first, with the lowest original index winning ties.
+        ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        while let Some((_, _, job)) = ranked.pop() {
+            let slot = bep7::sat_u64(weighted.len().reverse_bits());
+            with alloc = alloc.local() { weighted.push((slot, job)) };
+        }
+        weighted.sort_unstable_by_key(|&(slot, _)| core::cmp::Reverse(slot));
+    } else {
+        weighted.reverse();
     }
-    let mut ranked: SVec<'a, (u64, usize, J)> = Vec::with_capacity_in(n, alloc);
-    for (idx, (weight, job)) in weighted.into_iter().enumerate() {
-        ranked.push((weight, idx, job));
-    }
-    // Heaviest first (tie-break by original index for 100% determinism).
-    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let mut spread: SVec<'a, (usize, J)> = Vec::with_capacity_in(n, alloc);
-    for (rank, (_, _, job)) in ranked.into_iter().enumerate() {
-        spread.push((rank.reverse_bits(), job));
-    }
-    spread.sort_unstable_by_key(|&(slot, _)| slot);
-    let mut out = Vec::with_capacity_in(n, alloc);
-    for (_, job) in spread {
-        out.push(job);
+    while let Some((_, job)) = weighted.pop() {
+        with alloc = alloc.local() { out.push(job) };
     }
     out
 }
@@ -2178,8 +2316,7 @@ where
 
     // Fan out CSR section partitioning AND parallel name/cell collection + edge verification in
     // ONE barrier-free `run_parts` wave, balanced across binary-split subtrees (Rule 100).
-    let mut weighted_parts: SVec<'a, (u64, PartitionJob<'k, 'm>)> =
-        Vec::with_capacity_in(SECTIONS + 2 + MAX_SCAN_SHARDS * 2, alloc);
+    let mut weighted_parts = job_buffer(SECTIONS + 2 + MAX_SCAN_SHARDS * 2, alloc);
     let cells_w = bep7::sat_u64(answer.cells.len()).max(1);
     let readers_w = bep7::sat_u64(answer.readers.len()).max(1);
     let rows_w = bep7::sat_u64(answer.rows.len()).max(1);
@@ -2193,29 +2330,29 @@ where
         (OWED_CELLS, !answer.owed_cells.is_empty(), bep7::sat_u64(answer.owed_cells.len()).saturating_mul(4)),
         (OWED_TASKS, !answer.owed_tasks.is_empty(), bep7::sat_u64(answer.owed_tasks.len()).saturating_mul(4)),
     ];
-    weighted_parts.push((
+    with alloc = alloc.local() { weighted_parts.push((
         cells_w.saturating_add(readers_w).saturating_mul(12),
         PartitionJob { kept, kind: PartitionJobKind::CollectBaseCells },
-    ));
-    weighted_parts.push((
+    )) };
+    with alloc = alloc.local() { weighted_parts.push((
         rows_w.saturating_mul(6),
         PartitionJob { kept, kind: PartitionJobKind::CollectBaseNames },
-    ));
+    )) };
     for (section, non_empty, w) in candidates {
         if non_empty {
-            weighted_parts.push((
+            with alloc = alloc.local() { weighted_parts.push((
                 w.max(1),
                 PartitionJob { kept, kind: PartitionJobKind::Section { section, bits, count } },
-            ));
+            )) };
         }
     }
     if !answer.readers.is_empty() {
         let edges = answer.readers.edges();
         if edges < SCAN_PAR_MIN {
-            weighted_parts.push((
+            with alloc = alloc.local() { weighted_parts.push((
                 bep7::sat_u64(edges).max(1),
                 PartitionJob { kept, kind: PartitionJobKind::ScanReaders { range: None } },
-            ));
+            )) };
         } else {
             let shard_count = (edges / SCAN_TARGET_EDGES).clamp(2, MAX_SCAN_SHARDS);
             let total_w = edges.saturating_add(answer.readers.len());
@@ -2226,20 +2363,20 @@ where
                 shard_count,
                 alloc,
             );
-            for (lo, hi) in ranges {
-                weighted_parts.push((
+            for &(lo, hi) in ranges.iter() {
+                with alloc = alloc.local() { weighted_parts.push((
                     per_shard_w,
                     PartitionJob { kept, kind: PartitionJobKind::ScanReaders { range: Some((lo, hi)) } },
-                ));
+                )) };
             }
         }
     }
     if !answer.rows.is_empty() {
         if total_row_reads < SCAN_PAR_MIN {
-            weighted_parts.push((
+            with alloc = alloc.local() { weighted_parts.push((
                 bep7::sat_u64(total_row_reads).max(1),
                 PartitionJob { kept, kind: PartitionJobKind::ScanRowReads { range: None } },
-            ));
+            )) };
         } else {
             let shard_count = (total_row_reads / SCAN_TARGET_EDGES).clamp(2, MAX_SCAN_SHARDS);
             let total_w = total_row_reads.saturating_add(answer.rows.len());
@@ -2250,11 +2387,11 @@ where
                 shard_count,
                 alloc,
             );
-            for (lo, hi) in ranges {
-                weighted_parts.push((
+            for &(lo, hi) in ranges.iter() {
+                with alloc = alloc.local() { weighted_parts.push((
                     per_shard_w,
                     PartitionJob { kept, kind: PartitionJobKind::ScanRowReads { range: Some((lo, hi)) } },
-                ));
+                )) };
             }
         }
     }
@@ -2265,11 +2402,9 @@ where
     drop(part_jobs);
 
     let mut sections = SectionParts::empty(alloc);
-    let mut base_names: SVec<'a, &'k Name> = Vec::new_in(alloc);
-    let mut cell_owners: SVec<'a, &'k Name> = Vec::new_in(alloc);
-    let mut base_cells: SVec<'a, &'k CellId> = Vec::new_in(alloc);
-    let mut extra_names: SVec<'a, Name> = Vec::new_in(alloc);
-    let mut extra_cells: SVec<'a, CellId> = Vec::new_in(alloc);
+    let mut names = Collected::empty(alloc);
+    let mut cells = Collected::empty(alloc);
+    let mut extras = Collected::empty(alloc);
 
     for one in built_parts {
         match one.section {
@@ -2281,25 +2416,20 @@ where
             PartitionedSection::Causes(p) => sections.causes = p,
             PartitionedSection::Records(p) => sections.records = p,
             PartitionedSection::Readers(p) => sections.readers = p,
-            PartitionedSection::BaseNames { names, extra_names: ex } => {
-                base_names = names;
-                extra_names.extend(ex);
+            PartitionedSection::BaseNames(data) => {
+                extras.append_extra(&data);
+                names = data;
             }
-            PartitionedSection::BaseCells { cells, owners, extra_cells: ec, extra_names: en } => {
-                base_cells = cells;
-                cell_owners = owners;
-                extra_cells.extend(ec);
-                extra_names.extend(en);
+            PartitionedSection::BaseCells(data) => {
+                extras.append_extra(&data);
+                cells = data;
             }
-            PartitionedSection::ScanExtra { extra_names: en, extra_cells: ec } => {
-                extra_names.extend(en);
-                extra_cells.extend(ec);
-            }
+            PartitionedSection::ScanExtra(data) => extras.append_extra(&data),
         }
     }
 
     let mut staged = tasks.edit();
-    let tasks_monotonic = intern_from_collected(&mut staged, base_names, cell_owners, base_cells, extra_names, extra_cells, alloc)?;
+    let tasks_monotonic = intern_from_collected(&mut staged, names, cells, extras, alloc)?;
     let out = encode_after_parts(
         kept,
         last,
@@ -2467,7 +2597,7 @@ where
     let files_kept = plant != PagesPlant::FilesDropped;
     let (bits, _) = estimate_whole_bits(kept, last, forced_bits, false, files_kept);
     let count = 1usize << bits;
-    let mut part_jobs: SVec<'a, PartitionJob<'k, 'm>> = Vec::with_capacity_in(SECTIONS, alloc);
+    let mut part_jobs = job_buffer(SECTIONS, alloc);
     let candidates: [(usize, bool); SECTIONS] = [
         (READERS, !answer.readers.is_empty()),
         (ROWS, !answer.rows.is_empty()),
@@ -2480,7 +2610,7 @@ where
     ];
     for (section, non_empty) in candidates {
         if non_empty {
-            part_jobs.push(PartitionJob { kept, kind: PartitionJobKind::Section { section, bits, count } });
+            with alloc = alloc.local() { part_jobs.push(PartitionJob { kept, kind: PartitionJobKind::Section { section, bits, count } }) };
         }
     }
     let mut built_parts = run_parts(&part_jobs);
@@ -2498,9 +2628,9 @@ where
             PartitionedSection::Causes(p) => sections.causes = p,
             PartitionedSection::Records(p) => sections.records = p,
             PartitionedSection::Readers(p) => sections.readers = p,
-            PartitionedSection::BaseNames { .. }
-            | PartitionedSection::BaseCells { .. }
-            | PartitionedSection::ScanExtra { .. } => {}
+            PartitionedSection::BaseNames (_)
+            | PartitionedSection::BaseCells (_)
+            | PartitionedSection::ScanExtra (_) => {}
         }
     }
     encode_after_parts(
@@ -2550,10 +2680,9 @@ where
     }
     let count = 1usize << bits;
 
-    let mut row_blooms_by_reader: SVec<'_, (Name, CellId, ModBloom)> =
-        Vec::with_capacity_in(answer.reader_blooms.len(), alloc);
+    let mut row_blooms_by_reader = guarded_column(answer.reader_blooms.len(), alloc.local());
     for (&(cid, reader), &bloom) in answer.reader_blooms.iter() {
-        row_blooms_by_reader.push((reader, cid, bloom));
+        with alloc = alloc.local() { row_blooms_by_reader.push((reader, cid, bloom)) };
     }
     row_blooms_by_reader.sort_unstable_by_key(|&(reader, cid, _)| (reader, cid));
 
@@ -2566,8 +2695,7 @@ where
     let batch = next_batch()?;
     let radix_same_paging = bits > RADIX_FLAT_MAX_BITS && same_paging.is_some();
     let chunk_jobs_count = tasks.map_or(0, TaskTable::chunk_count);
-    let mut weighted_jobs: SVec<'_, (u64, WholePageJob<'_, '_, '_>)> =
-        Vec::with_capacity_in(count.min(4096).saturating_add(chunk_jobs_count), alloc);
+    let mut weighted_jobs = job_buffer(count.min(4096).saturating_add(chunk_jobs_count), alloc);
 
     if let Some(t) = tasks {
         // A successful encode can still be abandoned before the store commits.
@@ -2579,13 +2707,13 @@ where
                 chunk.count().saturating_mul(33).saturating_add(chunk.cell_count().saturating_mul(20)),
             )
             .max(1);
-            weighted_jobs.push((
+            with alloc = alloc.local() { weighted_jobs.push((
                 weight,
                 WholePageJob {
                     batch,
                     kind: WholeJobKind::TaskChunk { chunk_idx, old_key, chunk },
                 },
-            ));
+            )) };
         }
     }
 
@@ -2625,7 +2753,7 @@ where
                 .saturating_add(files.len().saturating_mul(64)),
         )
         .max(1);
-        weighted_jobs.push((
+        with alloc = alloc.local() { weighted_jobs.push((
             weight,
             WholePageJob {
                 batch,
@@ -2650,7 +2778,7 @@ where
                     readers,
                 }),
             },
-        ));
+        )) };
     }
 
     let jobs = balance_weighted_jobs(weighted_jobs, alloc);
@@ -2658,13 +2786,13 @@ where
     drop(jobs);
     drop(sections);
 
-    let mut built: SVec<'a, PageBuiltOut<'a>> = Vec::with_capacity_in(built_all.len().saturating_sub(chunk_jobs_count), alloc);
-    let mut built_chunks: SVec<'a, (usize, Key, SVec<'a, u8>, bool)> = Vec::with_capacity_in(chunk_jobs_count, alloc);
+    let mut built = job_buffer(built_all.len().saturating_sub(chunk_jobs_count), alloc);
+    let mut built_chunks = job_buffer(chunk_jobs_count, alloc);
     for one in built_all {
         match one.kind {
-            WholeBuiltKind::Page(p) => built.push(p?),
+            WholeBuiltKind::Page(p) => with alloc = alloc.local() { built.push(p?) },
             WholeBuiltKind::TaskChunk { chunk_idx, key, bytes, changed } => {
-                built_chunks.push((chunk_idx, key, bytes, changed));
+                with alloc = alloc.local() { built_chunks.push((chunk_idx, key, bytes, changed)) };
             }
         }
     }
@@ -2674,15 +2802,16 @@ where
         built.sort_unstable_by_key(|one| one.index);
     }
     let mut task_chunks = Vec::with_capacity_in(built_chunks.len(), alloc);
-    let mut chunk_puts = Vec::with_capacity_in(built_chunks.len(), alloc);
+    let mut chunk_puts = job_buffer(built_chunks.len(), alloc);
     if tasks.is_some() {
         if !built_chunks.windows(2).all(|pair| pair.first().map(|a| a.0) < pair.get(1).map(|b| b.0)) {
             built_chunks.sort_unstable_by_key(|one| one.0);
         }
-        for (_, key, bytes, changed) in built_chunks {
+        built_chunks.reverse();
+        while let Some((_, key, bytes, changed)) = built_chunks.pop() {
             task_chunks.push(key);
             if changed {
-                chunk_puts.push((key, bytes));
+                with alloc = alloc.local() { chunk_puts.push((key, bytes)) };
             }
         }
     }
@@ -2691,7 +2820,7 @@ where
     let mut pages: SVec<'a, Key> = Vec::from_elem_in(Key::default(), count, alloc);
     let mut puts: SVec<'a, (Key, SVec<'a, u8>)> = Vec::new_in(alloc);
     let mut page_crcs: SVec<'a, Option<u32>> = Vec::new_in(alloc);
-    let mut records = Vec::new_in(alloc);
+    let mut records = RecordIndex::new_in(0, alloc);
     let mut bytes = 0u64;
     let mut live_pages = 0u32;
 
@@ -2703,13 +2832,13 @@ where
             *pages.get_mut(idx).ok_or(bad_index)? = one.key;
             bytes = bytes.checked_add(one.byte_len).ok_or(bad_size)?;
             live_pages = live_pages.saturating_add(1);
-            for (file, digest) in one.files.drain(..) {
+            for &(file, digest) in one.records.files.iter() {
                 directory.files.insert(file, digest);
             }
         }
         let shard_count = 1usize << (bits - RADIX_LEAF_BITS);
-        let mut shard_unchanged: SVec<'a, bool> = Vec::with_capacity_in(shard_count, alloc);
-        let mut old_shards: SVec<'a, Option<RadixShard<'a>>> = Vec::with_capacity_in(shard_count, alloc);
+        let mut shard_unchanged = guarded_column(shard_count, alloc.local());
+        let mut old_shards = job_buffer(shard_count, alloc);
         let mut all_old_shards_known = true;
         for shard_idx in 0..shard_count {
             let from = shard_idx * RADIX_LEAF_PAGES;
@@ -2723,24 +2852,25 @@ where
                 Some((shard_key, _)) => old_shard_key == shard_key,
                 None => old_shard_key == Key::default(),
             };
-            shard_unchanged.push(unchanged);
+            with alloc = alloc.local() { shard_unchanged.push(unchanged) };
             if unchanged || old_shard_key == Key::default() {
-                old_shards.push(None);
+                with alloc = alloc.local() { old_shards.push(None) };
             } else {
                 // Old shards are optional here. Without an authenticated comparison,
                 // emit every rebuilt page in this shard and omit the delta proof.
                 match requested(get_radix(old_shard_key), old_shard_key, ROOT_PAGE)
                     .and_then(|sealed| decode_radix_shard(sealed, shard_u32, bits, alloc))
                 {
-                    Ok(shard) => old_shards.push(Some(shard)),
+                    Ok(shard) => with alloc = alloc.local() { old_shards.push(Some(shard)) },
                     Err(_) => {
                         all_old_shards_known = false;
-                        old_shards.push(None);
+                        with alloc = alloc.local() { old_shards.push(None) };
                     }
                 }
             }
         }
-        for one in built {
+        built.reverse();
+        while let Some(one) = built.pop() {
             let (shard_idx, slot) = Root::shard_of(usize::try_from(one.index).map_err(|_| bad_index)?);
             let unchanged = *shard_unchanged.get(shard_idx).ok_or(bad_index)?
                 || old_shards
@@ -2748,7 +2878,7 @@ where
                     .and_then(Option::as_ref)
                     .and_then(|shard| shard.keys.get(slot)) == Some(&one.key);
             if !unchanged {
-                records.push((one.key, one.records));
+                records.push(one.key, one.records);
                 puts.push((one.key, one.bytes));
                 page_crcs.push(one.crc);
             }
@@ -2779,16 +2909,17 @@ where
             page_deltas = Some(deltas);
         }
     } else {
-        for one in built {
+        built.reverse();
+        while let Some(one) = built.pop() {
             let idx = usize::try_from(one.index).map_err(|_| bad_index)?;
             *pages.get_mut(idx).ok_or(bad_index)? = one.key;
             bytes = bytes.checked_add(one.byte_len).ok_or(bad_size)?;
             live_pages = live_pages.saturating_add(1);
-            for (file, digest) in one.files {
+            for &(file, digest) in one.records.files.iter() {
                 directory.files.insert(file, digest);
             }
             if one.changed {
-                records.push((one.key, one.records));
+                records.push(one.key, one.records);
                 puts.push((one.key, one.bytes));
                 page_crcs.push(one.crc);
             }
@@ -2796,7 +2927,8 @@ where
     }
     let task_puts = u32::try_from(puts.len()).map_err(|_| bad_index)?;
     // Append any dirty `BEX2` task chunks after task pages and before directory records / root.
-    for put in chunk_puts {
+    chunk_puts.reverse();
+    while let Some(put) = chunk_puts.pop() {
         puts.push(put);
     }
     // Each planned file's place beside its digest; a place of no file the root plans is not kept.
@@ -3148,7 +3280,7 @@ fn restore_pages<'a, 'g>(
     let mut kept = Kept::new_in(alloc);
     kept.answer.serial = root.serial;
     kept.places.extend(root.places.iter().map(|(&file, &place)| (file, place)));
-    let mut reader_pairs = Vec::new_in(alloc);
+    let mut reader_pairs = guarded_column(0, alloc.local());
     let mut live = 0u32;
     let mut bytes = 0u64;
     let mut restore = |index: u32, sealed: Sealed<'g>| -> Result<(), PagesError> {
@@ -3189,7 +3321,7 @@ fn restore_pages<'a, 'g>(
     {
         return Err(PagesError::Base { serial: root.serial });
     }
-    kept.answer.readers = Readers::from_pairs(reader_pairs, alloc);
+    kept.answer.readers = Readers::from_cap_pairs(&mut reader_pairs, alloc);
     Ok(kept)
 }
 

@@ -14,7 +14,9 @@
 use core::alloc::Allocator;
 use core::cell::Cell;
 
-use blaze_own::Vec;
+use blaze_own::brand::{replace_linear, swap_linear};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec};
 
 use crate::key::{Key, Name};
 
@@ -73,12 +75,21 @@ fn h2(hash: u64) -> u8 {
 }
 
 /// Width follows the dense entry count, independent of the number of buckets.
-enum TableIndices<A: Allocator> {
-    U32(Vec<u32, A>),
-    Usize(Vec<usize, A>),
+enum TableIndices {
+    U32(CapVec<u32>),
+    Usize(CapVec<usize>),
 }
 
-impl<A: Allocator + Clone> TableIndices<A> {
+impl DropWith<Alloc<'_>> for TableIndices {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        match self {
+            Self::U32(indices) => indices.drop_with(alloc),
+            Self::Usize(indices) => indices.drop_with(alloc),
+        }
+    }
+}
+
+impl TableIndices {
     fn at(&self, bucket: usize) -> Option<usize> {
         match self {
             Self::U32(indices) => match usize::try_from(*indices.get(bucket)?) {
@@ -89,7 +100,7 @@ impl<A: Allocator + Clone> TableIndices<A> {
         }
     }
 
-    fn set(&mut self, bucket: usize, entry: usize) -> Option<()> {
+    fn set(&mut self, bucket: usize, entry: usize) -> Option<()> using alloc: Alloc<'_> {
         match self {
             Self::U32(indices) => {
                 if let Ok(compact) = u32::try_from(entry) {
@@ -99,13 +110,13 @@ impl<A: Allocator + Clone> TableIndices<A> {
                     }
                 }
                 // Widen before publishing the new control byte.
-                let mut wide = Vec::with_capacity_in(indices.len(), indices.allocator().clone());
+                let mut wide = LinearGuard::new(CapVec::with_capacity(indices.len()), |v: CapVec<usize>| v.drop_with(alloc));
                 for &index in indices.iter() {
                     let Ok(index) = usize::try_from(index) else { return None };
                     wide.push(index);
                 }
                 *wide.get_mut(bucket)? = entry;
-                *self = Self::Usize(wide);
+                replace_linear(self, Self::Usize(LinearGuard::dismiss(wide))).drop_with(alloc);
             }
             Self::Usize(indices) => *indices.get_mut(bucket)? = entry,
         }
@@ -126,27 +137,44 @@ enum Probe {
     Empty { bucket: usize, tag: u8 },
 }
 
-pub struct Table<K, V, A: Allocator + Clone> {
-    /// One byte per bucket: `EMPTY` or the 7-bit H2 fingerprint of the occupant's hash.
-    ctrl: Vec<u8, A>,
-    /// Bucket-to-entry index into `entries` (valid where `ctrl[i] != EMPTY`).
-    indices: TableIndices<A>,
-    /// Densely packed live `(K, V)` entries (zero `Option` discriminant or empty-slot waste).
-    entries: Vec<(K, V), A>,
+/// Borrow one allocator for all bucket storage, even if its clones are distinct.
+struct Buckets<A: Allocator> {
+    /// EMPTY or the 7-bit H2 fingerprint of the occupant's hash.
+    ctrl: CapVec<u8>,
+    /// Dense entry index for each occupied bucket.
+    indices: TableIndices,
     /// Reused list of buckets to shift, so a panicking hash leaves the table intact.
-    shifts: Vec<usize, A>,
+    shifts: CapVec<usize>,
     alloc: A,
+}
+
+impl<A: Allocator> Drop for Buckets<A> {
+    fn drop(&mut self) {
+        let erased = Erased::new(&self.alloc);
+        let alloc = erased.handle();
+        with alloc = alloc { self.ctrl.clear_and_free(); }
+        replace_linear(&mut self.indices, TableIndices::U32(CapVec::new())).drop_with(alloc);
+        with alloc = alloc { self.shifts.clear_and_free(); }
+    }
+}
+
+pub struct Table<K, V, A: Allocator + Clone> {
+    buckets: Buckets<A>,
+    /// These entries become the public `take_all` iterator without copying.
+    entries: Vec<(K, V), A>,
     ops: Cell<u64>,
 }
 
 impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
     pub fn new_in(alloc: A) -> Table<K, V, A> {
         Table {
-            ctrl: Vec::new_in(alloc.clone()),
-            indices: TableIndices::U32(Vec::new_in(alloc.clone())),
             entries: Vec::new_in(alloc.clone()),
-            shifts: Vec::new_in(alloc.clone()),
-            alloc,
+            buckets: Buckets {
+                ctrl: CapVec::new(),
+                indices: TableIndices::U32(CapVec::new()),
+                shifts: CapVec::new(),
+                alloc,
+            },
             ops: Cell::new(0),
         }
     }
@@ -173,16 +201,16 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
     fn find(&self, key: &K) -> Option<Probe> {
         let h = key.hash();
         let tag = h2(h);
-        let mask = self.ctrl.len().checked_sub(1)?;
+        let mask = self.buckets.ctrl.len().checked_sub(1)?;
         let mut at = home(h, mask);
-        for _ in 0..self.ctrl.len() {
+        for _ in 0..self.buckets.ctrl.len() {
             self.tick();
-            let c = *self.ctrl.get(at)?;
+            let c = *self.buckets.ctrl.get(at)?;
             if c == EMPTY {
                 return Some(Probe::Empty { bucket: at, tag });
             }
             if c == tag {
-                let entry = self.indices.at(at)?;
+                let entry = self.buckets.indices.at(at)?;
                 if self.entries.get(entry)?.0 == *key {
                     return Some(Probe::Found { bucket: at, entry });
                 }
@@ -214,14 +242,16 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
 
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         // 75% load factor (`(len + 1) / cap > 3 / 4`).
-        if self.entries.len() >= self.ctrl.len() / 4 * 3 {
+        if self.entries.len() >= self.buckets.ctrl.len() / 4 * 3 {
             self.grow()?;
         }
         match self.find(&key)? {
             Probe::Found { entry, .. } => Some(core::mem::replace(&mut self.entries.get_mut(entry)?.1, value)),
             Probe::Empty { bucket, tag } => {
-                let slot = self.ctrl.get_mut(bucket)?;
-                self.indices.set(bucket, self.entries.len())?;
+                let erased = Erased::new(&self.buckets.alloc);
+                let alloc = erased.handle();
+                let slot = self.buckets.ctrl.get_mut(bucket)?;
+                with alloc = alloc { self.buckets.indices.set(bucket, self.entries.len()) }?;
                 self.entries.push((key, value));
                 *slot = tag;
                 None
@@ -230,16 +260,22 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
     }
 
     fn grow(&mut self) -> Option<()> {
-        let size = self.ctrl.len().checked_mul(2)?.max(16);
+        let size = self.buckets.ctrl.len().checked_mul(2)?.max(16);
         let target_entries = size / 4 * 3;
         if self.entries.capacity() < target_entries {
             self.entries.reserve(target_entries.checked_sub(self.entries.len())?);
         }
-        let mut ctrl = Vec::from_elem_in(EMPTY, size, self.alloc.clone());
-        let mut indices = match &self.indices {
-            TableIndices::U32(_) => TableIndices::U32(Vec::from_elem_in(0, size, self.alloc.clone())),
-            TableIndices::Usize(_) => TableIndices::Usize(Vec::from_elem_in(0, size, self.alloc.clone())),
+        let erased = Erased::new(&self.buckets.alloc);
+        let alloc = erased.handle();
+        let ctrl = with alloc = alloc { CapVec::from_elem(EMPTY, size) };
+        let mut ctrl = LinearGuard::new(ctrl, |v: CapVec<u8>| v.drop_with(alloc));
+        let indices = with alloc = alloc {
+            match &self.buckets.indices {
+                TableIndices::U32(_) => TableIndices::U32(CapVec::from_elem(0, size)),
+                TableIndices::Usize(_) => TableIndices::Usize(CapVec::from_elem(0, size)),
+            }
         };
+        let mut indices = LinearGuard::new(indices, |v: TableIndices| v.drop_with(alloc));
         let mask = size - 1;
         // Re-index existing entries in place without moving any `(K, V)` values.
         for (idx, (key, _)) in self.entries.iter().enumerate() {
@@ -252,11 +288,11 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
                 (ctrl.get(bucket) == Some(&EMPTY)).then_some(bucket)
             })?;
             *ctrl.get_mut(bucket)? = h2(h);
-            indices.set(bucket, idx)?;
+            with alloc = alloc { indices.set(bucket, idx) }?;
         }
-        // Commit both arrays before dropping either old allocator.
-        let _old_ctrl = core::mem::replace(&mut self.ctrl, ctrl);
-        let _old_indices = core::mem::replace(&mut self.indices, indices);
+        // The guards now own the old arrays. Both swaps precede teardown.
+        swap_linear(&mut self.buckets.ctrl, &mut *ctrl);
+        swap_linear(&mut self.buckets.indices, &mut *indices);
         Some(())
     }
 
@@ -275,19 +311,21 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
         // Backward shift over the compact ctrl/index arrays: each later bucket of the run moves
         // into the hole unless its home lies after the hole (cyclically), keeping probe chains
         // unbroken with no tombstones and without moving `(K, V)` payloads.
-        let mask = self.ctrl.len().checked_sub(1)?;
-        self.shifts.clear();
+        let mask = self.buckets.ctrl.len().checked_sub(1)?;
+        let erased = Erased::new(&self.buckets.alloc);
+        let alloc = erased.handle();
+        self.buckets.shifts.clear();
         let mut hole = at;
         let mut next = at.wrapping_add(1) & mask;
         while next != at {
             self.tick();
-            if *self.ctrl.get(next)? == EMPTY {
+            if *self.buckets.ctrl.get(next)? == EMPTY {
                 break;
             }
-            let idx = self.indices.at(next)?;
+            let idx = self.buckets.indices.at(next)?;
             let origin = home(self.entries.get(idx)?.0.hash(), mask);
             if (next.wrapping_sub(origin) & mask) >= (next.wrapping_sub(hole) & mask) {
-                self.shifts.push(next);
+                with alloc = alloc { self.buckets.shifts.push(next); }
                 hole = next;
             }
             next = next.wrapping_add(1) & mask;
@@ -297,15 +335,15 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
         }
         // All slots and dense indices have been checked before mutation.
         if let Some(bucket) = moved {
-            self.indices.copy_bucket(at, bucket)?;
+            self.buckets.indices.copy_bucket(at, bucket)?;
         }
         hole = at;
-        for &next in self.shifts.iter() {
-            *self.ctrl.get_mut(hole)? = *self.ctrl.get(next)?;
-            self.indices.copy_bucket(next, hole)?;
+        for &next in self.buckets.shifts.iter() {
+            *self.buckets.ctrl.get_mut(hole)? = *self.buckets.ctrl.get(next)?;
+            self.buckets.indices.copy_bucket(next, hole)?;
             hole = next;
         }
-        *self.ctrl.get_mut(hole)? = EMPTY;
+        *self.buckets.ctrl.get_mut(hole)? = EMPTY;
         let (_, value) = self.entries.remove_swap(removed_idx);
         Some(value)
     }
@@ -325,13 +363,16 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
 
     /// Every entry, the table left empty.
     pub fn take_all(&mut self) -> <Vec<(K, V), A> as IntoIterator>::IntoIter {
-        // Finish fallible allocator clones before detaching any of the arrays.
-        let ctrl = Vec::new_in(self.alloc.clone());
-        let indices = TableIndices::U32(Vec::new_in(self.alloc.clone()));
-        let entries = Vec::new_in(self.alloc.clone());
-        let _old_ctrl = core::mem::replace(&mut self.ctrl, ctrl);
-        let _old_indices = core::mem::replace(&mut self.indices, indices);
-        core::mem::replace(&mut self.entries, entries).into_iter()
+        // Finish the potentially panicking clone before detaching any array.
+        let entries = Vec::new_in(self.buckets.alloc.clone());
+        let erased = Erased::new(&self.buckets.alloc);
+        let alloc = erased.handle();
+        let ctrl = replace_linear(&mut self.buckets.ctrl, CapVec::new());
+        let indices = replace_linear(&mut self.buckets.indices, TableIndices::U32(CapVec::new()));
+        let old = core::mem::replace(&mut self.entries, entries);
+        ctrl.drop_with(alloc);
+        indices.drop_with(alloc);
+        old.into_iter()
     }
 }
 
@@ -388,19 +429,26 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn widening_preserves_bucket_indices() -> Result<(), core::num::TryFromIntError> {
+        use blaze_own::{DropWith, LinearGuard};
+
         let alloc = blaze_own::testing::heap().alloc();
-        let mut indices = TableIndices::U32(blaze_own::Vec::from_elem_in(0, 3, alloc));
         let limit = usize::try_from(u32::MAX)?;
-        assert_eq!(indices.set(0, limit - 1), Some(()));
-        assert!(matches!(&indices, TableIndices::U32(_)));
-        assert_eq!(indices.set(1, limit), Some(()));
-        assert!(matches!(&indices, TableIndices::Usize(_)));
-        assert_eq!(indices.set(2, limit + 1), Some(()));
-        assert_eq!(indices.at(0), Some(limit - 1));
-        assert_eq!(indices.at(1), Some(limit));
-        assert_eq!(indices.at(2), Some(limit + 1));
-        assert_eq!(indices.copy_bucket(2, 0), Some(()));
-        assert_eq!(indices.at(0), Some(limit + 1));
+        with alloc = alloc {
+            let mut indices = LinearGuard::new(
+                TableIndices::U32(blaze_own::cap::Vec::from_elem(0, 3)),
+                |v: TableIndices| v.drop_with(alloc),
+            );
+            assert_eq!(indices.set(0, limit - 1), Some(()));
+            assert!(matches!(&*indices, TableIndices::U32(_)));
+            assert_eq!(indices.set(1, limit), Some(()));
+            assert!(matches!(&*indices, TableIndices::Usize(_)));
+            assert_eq!(indices.set(2, limit + 1), Some(()));
+            assert_eq!(indices.at(0), Some(limit - 1));
+            assert_eq!(indices.at(1), Some(limit));
+            assert_eq!(indices.at(2), Some(limit + 1));
+            assert_eq!(indices.copy_bucket(2, 0), Some(()));
+            assert_eq!(indices.at(0), Some(limit + 1));
+        }
         Ok(())
     }
 
@@ -411,8 +459,8 @@ mod tests {
         check(SimConfig::cases(500), |tape| {
             let mut table: Table<u32, u32, Alloc<'static>> = Table::new_in(blaze_own::testing::heap().alloc());
             let mut model = BTreeMap::new();
-            for step in 0..tape.index(400, "steps") as u32 {
-                let key = tape.index(64, "key") as u32;
+            for step in 0..u32::try_from(tape.index(400, "steps")).expect("under 400 steps") {
+                let key = u32::try_from(tape.index(64, "key")).expect("under 64 keys");
                 match tape.one_in(3, "remove") {
                     true => {
                         if table.remove(&key) != model.remove(&key) {
@@ -445,11 +493,11 @@ mod tests {
         for i in 0..12u64 {
             assert_eq!(table.insert(i, i * 10), None);
         }
-        assert_eq!(table.ctrl.len(), 16, "12 entries fit at 75% load factor");
+        assert_eq!(table.buckets.ctrl.len(), 16, "12 entries fit at 75% load factor");
         assert_eq!(table.len(), 12);
         // 13th entry grows to 32.
         assert_eq!(table.insert(12, 120), None);
-        assert_eq!(table.ctrl.len(), 32);
+        assert_eq!(table.buckets.ctrl.len(), 32);
         for i in 0..13u64 {
             assert_eq!(table.get(&i), Some(&(i * 10)));
         }

@@ -84,6 +84,22 @@
         "crates/blaze-drive/src/view_tests.rs",
         "crates/blaze-drive/src/wire.rs"
       ]
+    },
+    {
+      "pr": null,
+      "lane": "H347",
+      "severity": "P2",
+      "summary": "Migrate table bucket storage to cap::Vec and remove test casts",
+      "mechanism": "Use the table allocator for control bytes, compact and wide indices and deletion scratch. Guard widening and rehashing until publication and release old storage through the same allocator. Keep dense entries as the concrete take_all iterator backing. Use checked index and byte conversions in test fixtures.",
+      "files": [
+        "crates/blaze-drive/src/condition.rs",
+        "crates/blaze-drive/src/fetch_task.rs",
+        "crates/blaze-drive/src/record.rs",
+        "crates/blaze-drive/src/table.rs",
+        "crates/blaze-drive/src/unit_graph_task.rs",
+        "crates/blaze-drive/src/verified.rs",
+        "crates/blaze-drive/src/view_tests.rs"
+      ]
     }
   ],
   "open": [
@@ -100,6 +116,7 @@
     "notes": "H13 (#3879) and H45 (#3902) fixes landed, Wave-3 clean sign-off recorded (#3943), and H204 hardened verification bypass gating, unit-graph session/lock validation, cycle reporting, saturating profile counters, view holder bounds, and exhaustive Stage-0-clean matches."
   },
   "conclusions": [
+    "H347 found no production numeric or pointer casts. The source scan includes test modules. Public task fields, fetch index and Table::take_all retain their allocator-bearing types. Static review only. No compilation or tests ran.",
     "H301 reserves Base for a present holder at rank zero. A missing rank, including zero in an empty plan, hashes the rank and holder list in a separate domain so lookups miss planned rows. Callers need try_index to distinguish refusal from an empty plan. Static review only. No builds, compiler checks or tests ran.",
     "H273 static audit found no unordered hash or worker collection feeding dependency records, key digests or persisted output. Ordered slice inputs retain caller order. No listed Stage-0 methods were present. No compilation or tests ran.",
     "Condition::and is order-independent (#3879).",

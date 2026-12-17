@@ -14,6 +14,7 @@ use blaze_id::ContentId;
 use blaze_own::{DropWith, LinearGuard, SharedAlloc, Vec};
 use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 
+use crate::pages::bep7::{sat_u32, sat_u64, sat_usize};
 use crate::engine::{
     Answer, Buffer, Cause, CellDigests, CellId, Done, Edit, Engine, EngineError, Everything, Finished, Gen, Made, Phase, Plant, Planned, Pool, SMap, SVec, Scope, Stage,
     Task, View, drive, drive_growing,
@@ -99,13 +100,13 @@ fn derives(sig: u32) -> bool {
 }
 
 fn outline(f: usize) -> Name {
-    Name::new(Kind::FileItems, d("sim engine file", &[f as u64]))
+    Name::new(Kind::FileItems, d("sim engine file", &[sat_u64(f)]))
 }
 fn manifest(c: usize) -> Name {
-    Name::new(Kind::Units, d("sim engine manifest", &[c as u64]))
+    Name::new(Kind::Units, d("sim engine manifest", &[sat_u64(c)]))
 }
 pub(crate) fn names(c: usize) -> Name {
-    Name::new(Kind::CrateScope, d("sim engine names", &[c as u64]))
+    Name::new(Kind::CrateScope, d("sim engine names", &[sat_u64(c)]))
 }
 fn head(id: u32) -> Name {
     Name::new(Kind::Signature, d("sim engine head", &[u64::from(id)]))
@@ -233,7 +234,7 @@ impl World {
     }
 
     fn plan_of_manifest(&self, c: usize) -> StdVec<Planned> {
-        let deps: StdVec<u64> = self.crates[c].iter().map(|dep| *dep as u64).collect();
+        let deps: StdVec<u64> = self.crates[c].iter().map(|dep| sat_u64(*dep)).collect();
         let file = manifest(c);
         StdVec::from([Planned { name: names(c), phase: Phase::new(Stage::Names, self.depth(c)), source: d("sim engine crate", &deps), file }])
     }
@@ -362,7 +363,7 @@ pub(crate) fn work<'a, V: CellDigests + Copy>(world: &World, plant: Plant, view:
                 read(CellId { of: outline(f), cell: cell(LIST, 0) }, &mut reads);
                 read(CellId { of: outline(f), cell: cell(MACROS, 0) }, &mut reads);
                 for item in world.files[f].1.iter() {
-                    defines.push((cell(DECLARED, item.id), d("sim engine declared", &[u64::from(item.id), c as u64])));
+                    defines.push((cell(DECLARED, item.id), d("sim engine declared", &[u64::from(item.id), sat_u64(c)])));
                     all.push(u64::from(item.id));
                     if derives(item.sig) {
                         defines.push((cell(GEN, item.id), d("sim engine expansion", &[u64::from(item.id), u64::from(item.sig)])));
@@ -488,7 +489,7 @@ fn add_item(tape: &Tape, world: &mut World, f: usize) {
     let seen = visible(world, world.files[f].0);
     let refs: StdVec<u32> = seen.into_iter().filter(|_| tape.one_in(3, "a reference")).collect();
     // Signatures 4 to 7 derive (invariant 11): an edit's `sig += 1` adds and removes expansions.
-    let item = Item { id, sig: tape.index(8, "sig") as u32, body: tape.index(16, "body") as u32, refs };
+    let item = Item { id, sig: sat_u32(tape.index(8, "sig")), body: sat_u32(tape.index(16, "body")), refs };
     world.files[f].1.push(item);
 }
 
@@ -504,7 +505,7 @@ pub(crate) fn edit(tape: &Tape, world: &World) -> World {
         }
         2 if len > 0 => {
             let i = tape.index(len, "the item");
-            next.files[f].1[i].body = tape.index(16, "body") as u32;
+            next.files[f].1[i].body = sat_u32(tape.index(16, "body"));
         }
         3 if len > 0 => {
             let i = tape.index(len, "the item");
@@ -1049,7 +1050,7 @@ fn direct(
 /// definer, leaves the plan): `body(2)` is entered for its first read, the walk looks up that
 /// read alone, and its rows keep the reads in read order.
 fn read_order(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let extra = tape.index(4, "reads after the second") as u32;
+    let extra = sat_u32(tape.index(4, "reads after the second"));
     let pool = [Pools::One, Pools::Many(2), Pools::Reversed][tape.index(3, "the pool")];
     let switch = CellId { of: outline(0), cell: cell(SWITCH, 0) };
     let mut answer = Answer::new_in(alloc());
@@ -1059,7 +1060,7 @@ fn read_order(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let finished = direct(answer, &files, plant, pool, &|view, task, buffer| switch_work(a, extra, view, task, buffer))
             .map_err(|error| Broke::Oracle(format!("request {at} failed: {error}")))?;
         let reads: StdVec<(CellId, ContentId)> = finished.answer.rows.get(&body(2)).map(|row| row.reads.to_vec()).unwrap_or_default();
-        let want = 1 + usize::from(a) + extra as usize;
+        let want = 1 + usize::from(a) + sat_usize(extra);
         oracle(reads.len() == want && reads.first().map(|(id, _)| *id) == Some(switch), || {
             format!("request {at}: body(2)'s reads are not its {want} reads in read order: {reads:?}")
         })?;
@@ -1284,7 +1285,7 @@ fn chain_work(sig: u32, n: u32, view: View<'_, 'static>, task: &Task, buffer: &m
 /// every request no row is stale (each read is today's digest); an edit of the outline enters
 /// each head once, after the head it reads, then the body; nothing changed is the certificate.
 fn same_stage(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    let n = 2 + tape.index(3, "heads in the chain") as u32;
+    let n = 2 + sat_u32(tape.index(3, "heads in the chain"));
     let pool = [Pools::One, Pools::Many(2), Pools::Reversed][tape.index(3, "the pool")];
     let mut answer = Answer::new_in(alloc());
     for (at, sig) in [0u32, 1, 1].into_iter().enumerate() {

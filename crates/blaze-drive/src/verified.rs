@@ -76,7 +76,9 @@ mod tests {
     /// grown): the read verifies exactly when the bytes are the swept ones.
     fn read_after_sweep(tape: &Tape, plant: Plant) -> Result<(), Broke> {
         let len = tape.index(16, "file length");
-        let swept: Vec<u8> = (0..len).map(|i| tape.index(256, "byte") as u8 ^ i as u8).collect();
+        let swept: Vec<u8> = (0..len)
+            .map(|i| u8::try_from(tape.index(256, "byte") ^ i).expect("byte XOR a four-bit index"))
+            .collect();
         let mut read = swept.clone();
         match tape.index(4, "edit after the sweep") {
             0 => {}

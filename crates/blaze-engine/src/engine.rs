@@ -159,11 +159,12 @@ use blaze_drive::key::{self, ABSENT, Key, Name, Tool};
 use blaze_hash::hash_map::Entry;
 use blaze_hash::{DigestState, Map, MapOpts, Set, SetOpts};
 use blaze_id::ContentId;
+use blaze_own::brand::{replace_linear, swap_linear};
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, BTreeMap, BTreeSet, DropWith, LinearGuard, SharedAlloc, Vec};
 
 use crate::cell_table::CellTable;
-use crate::last::{LastAnswer, LastError, Touched};
+use crate::last::{LastAnswer, LastError, Touched, guard_column, guarded_column};
 use crate::overlay::{BatchRow, Fold, Overlay, ReadAudit, RowFacts};
 use crate::readers::{IndexCost, NameKey, Paired, ReaderEdits, ReaderIndex, ReaderIndexOverflow, canonicalize, merge_readers, name_order};
 
@@ -614,14 +615,17 @@ pub fn by_cell<'a>(name: Name, reads: &[(CellId, ContentId)], alloc: SharedAlloc
 
 /// End offsets and hash slots choose their widths independently. Only slots reserve MAX.
 #[derive(PartialEq, Eq)]
-enum IndexVec<'a> {
-    U32(SVec<'a, u32>),
-    Usize(SVec<'a, usize>),
+enum IndexVec {
+    U32(CapVec<u32>),
+    Usize(CapVec<usize>),
 }
 
-impl<'a> IndexVec<'a> {
-    fn compact(capacity: usize, alloc: SharedAlloc<'a>) -> Self {
-        Self::U32(Vec::with_capacity_in(capacity, alloc))
+impl IndexVec {
+    fn release(&mut self, alloc: Alloc<'_>) {
+        match self {
+            Self::U32(v) => replace_linear(v, CapVec::new()).drop_with(alloc),
+            Self::Usize(v) => replace_linear(v, CapVec::new()).drop_with(alloc),
+        }
     }
 
     fn len(&self) -> usize {
@@ -643,16 +647,17 @@ impl<'a> IndexVec<'a> {
     }
 
     // Use the actual cumulative edge count, even if a merge overestimated its output.
-    fn push_end(&mut self, end: usize) {
+    fn push_end(&mut self, end: usize) using alloc: Alloc<'_> {
         match self {
             Self::U32(v) => match u32::try_from(end) {
                 Ok(n) => v.push(n),
                 Err(_) => {
                     // Only a host wider than u32 can reach this arm.
-                    let mut wide = Vec::with_capacity_in(v.len().saturating_add(1), *v.allocator());
-                    wide.extend(v.iter().map(|&n| usize::try_from(n).unwrap_or(usize::MAX)));
+                    let mut wide = guarded_column::<usize>(v.len().saturating_add(1), alloc);
+                    wide.extend_from_iter(v.iter().map(|&n| usize::try_from(n).unwrap_or(usize::MAX)));
                     wide.push(end);
-                    *self = Self::Usize(wide);
+                    self.release(alloc);
+                    *self = Self::Usize(LinearGuard::dismiss(wide));
                 }
             },
             Self::Usize(v) => v.push(end),
@@ -662,29 +667,52 @@ impl<'a> IndexVec<'a> {
 
 /// Flat Compressed Sparse Row reverse index of cell readers (`CellId -> sorted unique &[Name]`).
 ///
-/// Replaces `BTreeMap<CellId, BTreeSet<Name>>`: every cell key lives in one sorted `SVec<CellId>`
+/// Replaces `BTreeMap<CellId, BTreeSet<Name>>`: every cell key lives in one sorted `CapVec<CellId>`
 /// and all reader names live contiguously in one flat CSR (`items` + `ends`),
 /// eliminating hundreds of thousands of per-cell `BTreeSet` heap allocations on cold builds while
 /// keeping sorted ranges and expected constant-time point lookup. Slots hold only
 /// row numbers. Equality, iteration and persistence use the canonical columns.
 pub struct Readers<'a> {
-    keys: SVec<'a, CellId>,
-    items: SVec<'a, Name>,
+    keys: CapVec<CellId>,
+    items: CapVec<Name>,
     // Offsets and row numbers are local vector indices, never wire-format counts.
-    ends: IndexVec<'a>,
-    slots: IndexVec<'a>,
+    ends: IndexVec,
+    slots: IndexVec,
     alloc: SharedAlloc<'a>,
+}
+
+impl Drop for Readers<'_> {
+    fn drop(&mut self) {
+        let alloc = self.alloc.local();
+        replace_linear(&mut self.keys, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.items, CapVec::new()).drop_with(alloc);
+        self.ends.release(alloc);
+        self.slots.release(alloc);
+    }
 }
 
 impl<'a> Readers<'a> {
     pub fn new_in(alloc: SharedAlloc<'a>) -> Readers<'a> {
         Readers {
-            keys: Vec::new_in(alloc),
-            items: Vec::new_in(alloc),
-            ends: IndexVec::compact(0, alloc),
-            slots: IndexVec::compact(0, alloc),
+            keys: CapVec::new(),
+            items: CapVec::new(),
+            ends: IndexVec::U32(CapVec::new()),
+            slots: IndexVec::U32(CapVec::new()),
             alloc,
         }
+    }
+
+    fn with_capacity(cells: usize, edges: usize, alloc: SharedAlloc<'a>) -> Self {
+        // Install the owner before the first reservation so every allocation is guarded.
+        let mut out = Self::new_in(alloc);
+        with alloc = alloc.local() {
+            out.keys.reserve_exact(cells);
+            out.items.reserve_exact(edges);
+            if let IndexVec::U32(ends) = &mut out.ends {
+                ends.reserve_exact(cells);
+            }
+        }
+        out
     }
 
     /// At least half the slots stay empty. A CellId occupies more than four
@@ -692,19 +720,21 @@ impl<'a> Readers<'a> {
     fn reindex(&mut self) {
         let compact = u32::try_from(self.keys.len()).map_or(false, |len| len < u32::MAX);
         if compact != matches!(&self.slots, IndexVec::U32(_)) {
+            self.slots.release(self.alloc.local());
             self.slots = if compact {
-                IndexVec::compact(0, self.alloc)
+                IndexVec::U32(CapVec::new())
             } else {
-                IndexVec::Usize(Vec::new_in(self.alloc))
+                IndexVec::Usize(CapVec::new())
             };
         }
+        let alloc = self.alloc.local();
         match &mut self.slots {
-            IndexVec::U32(v) => Self::fill_slots(&self.keys, v, u32::MAX, 0u32..),
-            IndexVec::Usize(v) => Self::fill_slots(&self.keys, v, usize::MAX, 0usize..),
+            IndexVec::U32(v) => Self::fill_slots(&self.keys, v, u32::MAX, 0u32.., alloc),
+            IndexVec::Usize(v) => Self::fill_slots(&self.keys, v, usize::MAX, 0usize.., alloc),
         }
     }
 
-    fn fill_slots<I: Copy + Eq>(keys: &[CellId], slots: &mut SVec<'a, I>, empty: I, rows: impl Iterator<Item = I>) {
+    fn fill_slots<I: Copy + Eq>(keys: &[CellId], slots: &mut CapVec<I>, empty: I, rows: impl Iterator<Item = I>, alloc: Alloc<'_>) {
         slots.clear();
         if keys.is_empty() {
             return;
@@ -712,7 +742,7 @@ impl<'a> Readers<'a> {
         let Some(size) = keys.len().checked_mul(2).and_then(usize::checked_next_power_of_two) else {
             return;
         };
-        slots.resize(size, empty);
+        with alloc = alloc { slots.resize(size, empty) }
         for (id, row) in keys.iter().zip(rows) {
             let home = Self::home(id, size);
             for at in (home..size).chain(0..home) {
@@ -745,9 +775,12 @@ impl<'a> Readers<'a> {
     }
 
     #[inline]
-    fn push_csr_slice(items: &mut SVec<'a, Name>, ends: &mut IndexVec<'a>, slice: &[Name]) {
-        items.extend_from_slice(slice);
-        ends.push_end(items.len());
+    fn push_csr_slice(&mut self, id: CellId, slice: &[Name]) {
+        with alloc = self.alloc.local() {
+            self.keys.push(id);
+            self.items.extend_from_slice(slice);
+            self.ends.push_end(self.items.len());
+        }
     }
 
     #[inline]
@@ -810,26 +843,27 @@ impl<'a> Readers<'a> {
         }
         crate::readers::canonicalize_in_place(&mut pairs);
         pairs.dedup();
+        Self::from_sorted_pairs(&pairs, alloc)
+    }
+
+    fn from_sorted_pairs(pairs: &[(CellId, Name)], alloc: SharedAlloc<'a>) -> Self {
         let distinct_cells = pairs.iter().zip(pairs.iter().skip(1))
-            .filter(|(a, b)| a.0 != b.0).count().saturating_add(1);
-        let mut keys = Vec::with_capacity_in(distinct_cells, alloc);
-        let mut items = Vec::with_capacity_in(pairs.len(), alloc);
-        let mut ends = if u32::try_from(pairs.len()).is_err() {
-            IndexVec::Usize(Vec::with_capacity_in(distinct_cells, alloc))
-        } else {
-            IndexVec::compact(distinct_cells, alloc)
-        };
-        for &(cell, reader) in pairs.iter() {
-            if keys.last() != Some(&cell) {
-                if !keys.is_empty() {
-                    ends.push_end(items.len());
+            .filter(|(a, b)| a.0 != b.0).count().saturating_add(usize::from(!pairs.is_empty()));
+        let mut readers = Self::with_capacity(distinct_cells, pairs.len(), alloc);
+        with alloc = alloc.local() {
+            for &(cell, reader) in pairs {
+                if readers.keys.last() != Some(&cell) {
+                    if !readers.keys.is_empty() {
+                        readers.ends.push_end(readers.items.len());
+                    }
+                    readers.keys.push(cell);
                 }
-                keys.push(cell);
+                readers.items.push(reader);
             }
-            items.push(reader);
+            if !readers.keys.is_empty() {
+                readers.ends.push_end(readers.items.len());
+            }
         }
-        ends.push_end(items.len());
-        let mut readers = Readers { keys, items, ends, slots: IndexVec::compact(0, alloc), alloc };
         readers.reindex();
         readers
     }
@@ -837,13 +871,21 @@ impl<'a> Readers<'a> {
     /// Rebuilds a canonical CSR reverse index from every row's reads in `rows`.
     pub fn from_rows(rows: &SMap<'a, Name, Row<'a>>, alloc: SharedAlloc<'a>) -> Readers<'a> {
         let total = rows.values().fold(0usize, |n, row| n.saturating_add(row.reads.len()));
-        let mut pairs = Vec::with_capacity_in(total, alloc);
-        for (&name, row) in rows.iter() {
-            for &(id, _) in row.reads.iter() {
-                pairs.push((id, name));
+        let mut pairs = guarded_column(total, alloc.local());
+        with alloc = alloc.local() {
+            for (&name, row) in rows.iter() {
+                for &(id, _) in row.reads.iter() {
+                    pairs.push((id, name));
+                }
             }
         }
-        Readers::from_pairs(pairs, alloc)
+        Self::from_cap_pairs(&mut pairs, alloc)
+    }
+
+    pub(crate) fn from_cap_pairs(pairs: &mut CapVec<(CellId, Name)>, alloc: SharedAlloc<'a>) -> Self {
+        crate::readers::canonicalize_in_place(pairs);
+        pairs.dedup();
+        Self::from_sorted_pairs(pairs, alloc)
     }
 
     /// Inserts a single `(cell, reader)` edge while preserving sorted CSR invariants.
@@ -871,26 +913,19 @@ impl<'a> Readers<'a> {
             // column.
             let total = edits.len();
             let est_cells = (total / 4).saturating_add(usize::from(total % 4 != 0));
-            let mut keys = Vec::with_capacity_in(est_cells, alloc);
-            let mut items = Vec::with_capacity_in(total, alloc);
-            let mut ends = IndexVec::compact(est_cells, alloc);
-            let mut scratch: SVec<'a, Name> = Vec::new_in(alloc);
-            for (id, delta) in edits.iter() {
-                scratch.clear();
-                for (reader, added) in delta.iter() {
-                    if added {
-                        scratch.push(reader);
+            let mut next = Self::with_capacity(est_cells, total, alloc);
+            with alloc = alloc.local() {
+                for (id, delta) in edits.iter() {
+                    let start = next.items.len();
+                    next.items.extend_from_iter(delta.iter().filter_map(|(reader, added)| added.then_some(reader)));
+                    if next.items.len() != start {
+                        next.keys.push(id);
+                        next.ends.push_end(next.items.len());
                     }
                 }
-                if !scratch.is_empty() {
-                    keys.push(id);
-                    Self::push_csr_slice(&mut items, &mut ends, &scratch);
-                }
             }
-            self.keys = keys;
-            self.items = items;
-            self.ends = ends;
-            self.reindex();
+            next.reindex();
+            *self = next;
             return;
         }
 
@@ -906,10 +941,8 @@ impl<'a> Readers<'a> {
         }
         let est_cells = self.keys.len().saturating_add(edit_cells);
         let est_edges = self.items.len().saturating_add(added_edges);
-        let mut new_keys = Vec::with_capacity_in(est_cells, alloc);
-        let mut new_items = Vec::with_capacity_in(est_edges, alloc);
-        let mut new_ends = IndexVec::compact(est_cells, alloc);
-        let mut scratch: SVec<'a, Name> = Vec::new_in(alloc);
+        let mut next = Self::with_capacity(est_cells, est_edges, alloc);
+        let mut scratch = guarded_column(0, alloc.local());
 
         let mut old_iter = self.iter().peekable();
         let mut edit_iter = edits.iter().peekable();
@@ -918,8 +951,7 @@ impl<'a> Readers<'a> {
                 (None, None) => break,
                 (Some(_), None) => {
                     if let Some((&id, old_slice)) = old_iter.next() {
-                        new_keys.push(id);
-                        Self::push_csr_slice(&mut new_items, &mut new_ends, old_slice);
+                        next.push_csr_slice(id, old_slice);
                     }
                 }
                 (None, Some(_)) => {
@@ -927,20 +959,18 @@ impl<'a> Readers<'a> {
                         scratch.clear();
                         for (reader, added) in delta.iter() {
                             if added {
-                                scratch.push(reader);
+                                with alloc = alloc.local() { scratch.push(reader) }
                             }
                         }
                         if !scratch.is_empty() {
-                            new_keys.push(id);
-                            Self::push_csr_slice(&mut new_items, &mut new_ends, &scratch);
+                            next.push_csr_slice(id, &scratch);
                         }
                     }
                 }
                 (Some(&(old_id, _)), Some(&(edit_id, _))) => match old_id.cmp(&edit_id) {
                     core::cmp::Ordering::Less => {
                         if let Some((&id, old_slice)) = old_iter.next() {
-                            new_keys.push(id);
-                            Self::push_csr_slice(&mut new_items, &mut new_ends, old_slice);
+                            next.push_csr_slice(id, old_slice);
                         }
                     }
                     core::cmp::Ordering::Greater => {
@@ -948,12 +978,11 @@ impl<'a> Readers<'a> {
                             scratch.clear();
                             for (reader, added) in delta.iter() {
                                 if added {
-                                    scratch.push(reader);
+                                    with alloc = alloc.local() { scratch.push(reader) }
                                 }
                             }
                             if !scratch.is_empty() {
-                                new_keys.push(id);
-                                Self::push_csr_slice(&mut new_items, &mut new_ends, &scratch);
+                                next.push_csr_slice(id, &scratch);
                             }
                         }
                     }
@@ -967,29 +996,29 @@ impl<'a> Readers<'a> {
                             match (oi.peek().copied(), di.peek().copied()) {
                                 (None, None) => break,
                                 (Some(o), None) => {
-                                    scratch.push(o);
+                                    with alloc = alloc.local() { scratch.push(o) }
                                     let _ = oi.next();
                                 }
                                 (None, Some((d, added))) => {
                                     if added {
-                                        scratch.push(d);
+                                        with alloc = alloc.local() { scratch.push(d) }
                                     }
                                     let _ = di.next();
                                 }
                                 (Some(o), Some((d, added))) => match o.cmp(&d) {
                                     core::cmp::Ordering::Less => {
-                                        scratch.push(o);
+                                        with alloc = alloc.local() { scratch.push(o) }
                                         let _ = oi.next();
                                     }
                                     core::cmp::Ordering::Greater => {
                                         if added {
-                                            scratch.push(d);
+                                            with alloc = alloc.local() { scratch.push(d) }
                                         }
                                         let _ = di.next();
                                     }
                                     core::cmp::Ordering::Equal => {
                                         if added {
-                                            scratch.push(o);
+                                            with alloc = alloc.local() { scratch.push(o) }
                                         }
                                         let _ = oi.next();
                                         let _ = di.next();
@@ -998,18 +1027,16 @@ impl<'a> Readers<'a> {
                             }
                         }
                         if !scratch.is_empty() {
-                            new_keys.push(id);
-                            Self::push_csr_slice(&mut new_items, &mut new_ends, &scratch);
+                            next.push_csr_slice(id, &scratch);
                         }
                     }
                 },
             }
         }
         drop(old_iter);
-        self.keys = new_keys;
-        self.items = new_items;
-        self.ends = new_ends;
-        self.reindex();
+        swap_linear(&mut self.slots, &mut next.slots);
+        next.reindex();
+        *self = next;
     }
 }
 
@@ -1652,6 +1679,30 @@ fn removed_members<'s>(old: &'s [Name], mut current: &'s [Name]) -> impl Iterato
     })
 }
 
+/// Reused columns share the allocator of the private membership map.
+/// Keeping their teardown here lets finish move the public result fields out of Engine.
+struct RequestScratch<'a> {
+    edits: SVec<'a, (Name, bool)>,
+    names: CapVec<Name>,
+    found: CapVec<Planned>,
+    tasks: CapVec<Task>,
+    opened: CapVec<Cause>,
+    body_members: SMap<'a, Name, CapVec<Name>>,
+}
+
+impl Drop for RequestScratch<'_> {
+    fn drop(&mut self) {
+        let alloc = self.body_members.allocator().local();
+        replace_linear(&mut self.names, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.found, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.tasks, CapVec::new()).drop_with(alloc);
+        replace_linear(&mut self.opened, CapVec::new()).drop_with(alloc);
+        for members in self.body_members.values_mut() {
+            replace_linear(members, CapVec::new()).drop_with(alloc);
+        }
+    }
+}
+
 /// One request's engine, over the last answer in the form `L` (the module's "The last answer
 /// and this request's writes"), keeping its writes to the reverse index in the strategy `R`
 /// (readers.rs, rule 78: [`Paired`], columns, the engine's; `Mapped`, the old maps, for the
@@ -1662,11 +1713,7 @@ pub struct Engine<'a, S: Scope, L = Answer<'a>, R = Paired<'a>> {
     retire_probes: usize,
     /// This request's writes to the reverse index (shadowing rule 3's "less" and "plus").
     index: R,
-    /// Questions' scratch, kept across them so a question allocates nothing once warm: a cell's
-    /// readers, the index's writes of it, the readers found to enter.
-    names: SVec<'a, Name>,
-    edits: SVec<'a, (Name, bool)>,
-    found: SVec<'a, Planned>,
+    scratch: RequestScratch<'a>,
     tools: Tools,
     plant: Plant,
     scope: S,
@@ -1685,9 +1732,6 @@ pub struct Engine<'a, S: Scope, L = Answer<'a>, R = Paired<'a>> {
     saved: SMap<'a, Phase, SMap<'a, Name, (Task, Cause)>>,
     /// Multiplicity of each file in `saved`, for admission while other files run.
     saved_files: SMap<'a, Name, usize>,
-    tasks: SVec<'a, Task>,
-    /// Why each of the open phase's tasks was entered, in `tasks`' order.
-    opened: SVec<'a, Cause>,
     /// Cells moved this request, stamped with the length of the append-only entered list.
     /// Each nonempty merge extends that list before moving any cells.
     moved: CellTable<'a, usize>,
@@ -1700,8 +1744,6 @@ pub struct Engine<'a, S: Scope, L = Answer<'a>, R = Paired<'a>> {
     passed: Option<Phase>,
     /// Downstream admission seals a file's plan even after the batch has been filed.
     file_passed: SMap<'a, Name, Phase>,
-    /// Additions only. The overlay keeps the sorted original until the final fold.
-    body_members: SMap<'a, Name, SVec<'a, Name>>,
     /// Entry and filing each consume a batch and may fail after partially applying it.
     /// Arm OutOfTurn before calling user code with a transition in progress. A
     /// caught unwind must leave finish closed even when the batch is already gone.
@@ -1755,9 +1797,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             #[cfg(test)]
             retire_probes: 0,
             index: R::new_in(alloc, plant),
-            names: Vec::new_in(alloc),
-            edits: Vec::new_in(alloc),
-            found: Vec::new_in(alloc),
+            scratch: RequestScratch {
+                edits: Vec::new_in(alloc),
+                names: CapVec::new(),
+                found: CapVec::new(),
+                tasks: CapVec::new(),
+                opened: CapVec::new(),
+                body_members: BTreeMap::new_in(alloc),
+            },
             tools,
             plant,
             scope,
@@ -1769,8 +1816,6 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             open: None,
             saved: BTreeMap::new_in(alloc),
             saved_files: BTreeMap::new_in(alloc),
-            tasks: Vec::new_in(alloc),
-            opened: Vec::new_in(alloc),
             moved: CellTable::new_in(alloc),
             entered: Vec::new_in(alloc),
             merged_from: 0,
@@ -1778,7 +1823,6 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             report: Report::default(),
             passed: None,
             file_passed: BTreeMap::new_in(alloc),
-            body_members: BTreeMap::new_in(alloc),
             merge_error: None,
             grew: BTreeSet::new_in(alloc),
             orphans: BTreeSet::new_in(alloc),
@@ -1808,11 +1852,19 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         }
         drop(files);
         // Owed tasks arrive by name. Append to each file in that same order.
-        let mut owed_before: Map<NameKey, SVec<'a, Name>, DigestState, SharedAlloc<'a>> =
-            Map::new(MapOpts { hasher: DigestState, alloc, capacity: None });
+        let mut owed_before = LinearGuard::new(
+            Map::new(MapOpts { hasher: DigestState, alloc, capacity: None }),
+            |mut map: Map<NameKey, CapVec<Name>, DigestState, SharedAlloc<'a>>| {
+                for names in map.values_mut() {
+                    replace_linear(names, CapVec::new()).drop_with(alloc.local());
+                }
+            },
+        );
         for planned in engine.view.owed_tasks() {
             engine.has_prior_rows = true;
-            owed_before.entry(NameKey(planned.file)).or_insert_with(|| Vec::new_in(alloc)).push(planned.name);
+            with alloc = alloc.local() {
+                owed_before.entry(NameKey(planned.file)).or_insert_with(CapVec::new).push(planned.name);
+            }
         }
         let mut cells: SVec<'a, CellId> = engine.view.owed_cells();
         if !cells.is_empty() {
@@ -1820,9 +1872,11 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         }
         let mut batch = ReaderBatch::new_in(alloc);
         if engine.plant == Plant::None {
-            let mut retire_stack: SVec<'a, Name> = Vec::new_in(alloc);
-            let mut file_entries: SVec<'a, (Name, Option<crate::overlay::StandingKeys<'a>>, SVec<'a, Name>, &[Planned])> =
-                Vec::with_capacity_in(edit.files.len(), alloc);
+            let mut retire_stack = guarded_column(0, alloc.local());
+            let mut file_entries = LinearGuard::new(
+                with alloc = alloc.local() { CapVec::with_capacity(edit.files.len()) },
+                |v: CapVec<(Name, Option<crate::overlay::StandingKeys<'a>>, SVec<'a, Name>, &[Planned])>| v.drop_with(alloc.local()),
+            );
             for (file, plan) in edit.files.iter() {
                 let owed: &[Name] = owed_before.get(&NameKey(*file)).map_or(&[], |names| names.as_slice());
                 if plan.is_empty() {
@@ -1831,12 +1885,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                         engine.has_prior_rows = true;
                         for name in old_names.iter() {
                             engine.view.unowe(*name);
-                            retire_stack.push(*name);
+                            with alloc = alloc.local() { retire_stack.push(*name) }
                         }
                     }
                     for &name in owed {
                         engine.view.unowe(name);
-                        retire_stack.push(name);
+                        with alloc = alloc.local() { retire_stack.push(name) }
                     }
                     continue;
                 }
@@ -1851,16 +1905,17 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 canonicalize(&mut names, Alloc::from(alloc), |&name| name_order(name))?;
                 for name in removed_members(&old.names, &names).chain(removed_members(owed, &names)) {
                     engine.view.unowe(name);
-                    retire_stack.push(name);
+                    with alloc = alloc.local() { retire_stack.push(name) }
                 }
-                file_entries.push((*file, old.standing, names, *plan));
+                with alloc = alloc.local() { file_entries.push((*file, old.standing, names, *plan)) }
             }
             batch.detached = Some(Set::new(SetOpts { hasher: DigestState, alloc, capacity: None }));
-            engine.retire_batch(retire_stack, None, Some((&mut batch, &cells)))?;
+            engine.retire_batch(&mut retire_stack, None, Some((&mut batch, &cells)))?;
             // An owed cell retired above already visited the final reader set.
             // Publishing file membership below changes neither rows nor edges.
             cells.retain(|id| !engine.moved.contains_key(id));
-            for (file, standing, names, plan) in file_entries.into_iter() {
+            file_entries.reverse();
+            while let Some((file, standing, names, plan)) = file_entries.pop() {
                 let standing_ref = standing.as_ref();
                 for planned in plan.iter() {
                     let key = tools.key(planned.name, &planned.source);
@@ -1971,7 +2026,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     }
 
     fn in_flight(&self, name: Name) -> bool {
-        (self.open.is_some() && self.tasks.binary_search_by_key(&name, |task| task.planned.name).is_ok())
+        (self.open.is_some() && self.scratch.tasks.binary_search_by_key(&name, |task| task.planned.name).is_ok())
             || self.saved.values().any(|tasks| tasks.contains_key(&name))
     }
 
@@ -1983,8 +2038,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         }
         let mut wave = 0;
         while let Some((&phase, names)) = self.pending.range(Phase::new(stage, wave)..=Phase::new(stage, u16::MAX)).next() {
-            let mut selected = Vec::new_in(self.alloc);
-            selected.extend(names.iter().copied().filter(|name| ready(phase, *name, &|producer| self.unsettled(producer))));
+            let mut selected = guarded_column(0, self.alloc.local());
+            with alloc = self.alloc.local() { selected.extend_from_iter(names.iter().copied().filter(|name| ready(phase, *name, &|producer| self.unsettled(producer)))) }
             let all = selected.len() == names.len();
             if all {
                 self.pending.remove(&phase);
@@ -2013,7 +2068,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.merge_error = Some(EngineError::OutOfTurn);
             let alloc = self.alloc;
             let rows = self.saved.entry(phase).or_insert_with(|| BTreeMap::new_in(alloc));
-            for (task, cause) in self.tasks.drain(..).zip(self.opened.drain(..)) {
+            for (&task, &cause) in self.scratch.tasks.iter().zip(self.scratch.opened.iter()) {
                 if rows.insert(task.planned.name, (task, cause)).is_some() {
                     let error = EngineError::TwoValues { name: task.planned.name };
                     self.merge_error = Some(error);
@@ -2022,6 +2077,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 let count = self.saved_files.entry(task.planned.file).or_insert(0);
                 *count = count.checked_add(1).ok_or(EngineError::OutOfTurn)?;
             }
+            self.scratch.tasks.clear();
+            self.scratch.opened.clear();
             self.merge_error = None;
         }
         Ok(())
@@ -2038,32 +2095,32 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
 
     fn enter_selected(&mut self, phase: Phase, selected: impl Iterator<Item = Name> + Clone) -> Result<bool, EngineError> {
         self.passed = Some(self.passed.map_or(phase, |passed| passed.max(phase)));
-        self.tasks.clear();
-        self.opened.clear();
+        self.scratch.tasks.clear();
+        self.scratch.opened.clear();
         // The made rows to decide once this phase's other tasks are known: those pending, and
         // those a reader was deferred for (`consider`). Track membership in a `BTreeSet` so
         // deduplication stays O(N log N) instead of O(N^2) while preserving insertion order.
-        let mut made_rows: SVec<'a, Name> = Vec::new_in(self.alloc);
+        let mut made_rows = guarded_column(0, self.alloc.local());
         let mut made_seen: SSet<'a, Name> = BTreeSet::new_in(self.alloc);
         for name in selected.clone() {
             if self.plant != Plant::RemakesUnneeded && !self.planned.contains_key(&name) && self.view.made_only(name)? {
                 continue;
             }
             if let Some(stale) = self.consider(phase, name)?.filter(|&stale| made_seen.insert(stale)) {
-                made_rows.push(stale);
+                with alloc = self.alloc.local() { made_rows.push(stale) }
             }
         }
         for name in selected {
             if self.plant != Plant::RemakesUnneeded && !self.planned.contains_key(&name) && self.view.made_only(name)? && made_seen.insert(name) {
-                made_rows.push(name);
+                with alloc = self.alloc.local() { made_rows.push(name) }
             }
         }
         // Revalidate a made row only if another row the scope runs, and this batch does not
         // enter, still needs it. A reader entered here makes its claim again if needed.
-        let mut needed: SVec<'a, Name> = Vec::new_in(self.alloc);
+        let mut needed = guarded_column(0, self.alloc.local());
         for name in made_rows.iter() {
-            if self.still_needed(*name)? && self.tasks.binary_search_by_key(name, |task| task.planned.name).is_err() {
-                needed.push(*name);
+            if self.still_needed(*name)? && self.scratch.tasks.binary_search_by_key(name, |task| task.planned.name).is_err() {
+                with alloc = self.alloc.local() { needed.push(*name) }
             }
         }
         if !needed.is_empty() {
@@ -2071,29 +2128,29 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 // A made row reading a stale made row is deferred to the next wave like any reader.
                 let _deferred_for = self.consider(phase, *name)?;
             }
-            let mut pairs: SVec<'a, (Task, Cause)> = Vec::with_capacity_in(self.tasks.len(), self.alloc);
-            for (task, cause) in self.tasks.iter().zip(self.opened.iter()) {
-                pairs.push((*task, *cause));
+            let mut pairs = guarded_column(self.scratch.tasks.len(), self.alloc.local());
+            for (task, cause) in self.scratch.tasks.iter().zip(self.scratch.opened.iter()) {
+                with alloc = self.alloc.local() { pairs.push((*task, *cause)) }
             }
             pairs.sort_unstable_by_key(|(task, _)| task.planned.name);
-            self.tasks.clear();
-            self.opened.clear();
+            self.scratch.tasks.clear();
+            self.scratch.opened.clear();
             for (task, cause) in pairs.iter() {
-                self.tasks.push(*task);
-                self.opened.push(*cause);
+                with alloc = self.alloc.local() { self.scratch.tasks.push(*task) }
+                with alloc = self.alloc.local() { self.scratch.opened.push(*cause) }
             }
         }
-        if self.tasks.is_empty() {
+        if self.scratch.tasks.is_empty() {
             return Ok(false);
         }
         if phase.stage >= Stage::Heads {
-            for task in self.tasks.iter() {
+            for task in self.scratch.tasks.iter() {
                 let passed = self.file_passed.entry(task.planned.file).or_insert(phase);
                 *passed = (*passed).max(phase);
             }
         }
         self.report.phases = self.report.phases.saturating_add(1);
-        self.report.entered = self.report.entered.saturating_add(u32::try_from(self.tasks.len()).unwrap_or(u32::MAX));
+        self.report.entered = self.report.entered.saturating_add(u32::try_from(self.scratch.tasks.len()).unwrap_or(u32::MAX));
         self.open = Some(phase);
         Ok(true)
     }
@@ -2176,8 +2233,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 return Ok(Some(read.of));
             }
         }
-        self.opened.push(cause);
-        self.tasks.push(Task { planned, key });
+        with alloc = self.alloc.local() { self.scratch.opened.push(cause) }
+        with alloc = self.alloc.local() { self.scratch.tasks.push(Task { planned, key }) }
         Ok(None)
     }
 
@@ -2188,18 +2245,18 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
 
     /// Whether the made row `made` is still needed by the request (invariant 10): a row other
     /// than itself reads one of its cells, the scope runs that row, and the phase being opened
-    /// does not enter it (`self.tasks`, sorted by name, holds the phase's other tasks).
+    /// does not enter it (`self.scratch.tasks`, sorted by name, holds the phase's other tasks).
     fn still_needed(&mut self, made: Name) -> Result<bool, EngineError> {
         if self.view.row(made)?.is_none() {
             return Ok(false);
         }
-        let mut names = core::mem::replace(&mut self.names, Vec::new_in(self.alloc));
+        let mut names = guard_column(replace_linear(&mut self.scratch.names, CapVec::new()), self.alloc.local());
         let mut needed = false;
         for cell in self.view.defines(made)?.iter() {
             self.readers_into(CellId { of: made, cell: *cell }, &mut names)?;
             for reader in names.iter() {
                 if *reader != made
-                    && self.tasks.binary_search_by_key(reader, |task| task.planned.name).is_err()
+                    && self.scratch.tasks.binary_search_by_key(reader, |task| task.planned.name).is_err()
                     && self.planned_of(*reader)?.is_some_and(|planned| self.scope.runs(&planned))
                 {
                     needed = true;
@@ -2210,7 +2267,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 break;
             }
         }
-        self.names = names;
+        swap_linear(&mut self.scratch.names, &mut *names);
         Ok(needed)
     }
 
@@ -2218,18 +2275,19 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// answer's readers less those this request dropped, plus those it added (overlay.rs
     /// shadowing rule 3; `Plant::ReadersStale` drops the "less"). The index's writes are asked
     /// once, sorted by name, and merged with the prior readers in one pass.
-    fn readers_into(&mut self, id: CellId, out: &mut SVec<'a, Name>) -> Result<(), EngineError> {
+    fn readers_into(&mut self, id: CellId, out: &mut CapVec<Name>) -> Result<(), EngineError> {
         self.base_readers_into(id, out)?;
-        self.index.edits_of(id, &mut self.edits)?;
+        self.index.edits_of(id, &mut self.scratch.edits)?;
         let stale = self.plant == Plant::ReadersStale;
-        merge_readers(out, self.edits.iter().copied().filter(|&(_, added)| !stale || added), Vec::resize);
+        merge_readers(out, self.scratch.edits.iter().copied().filter(|&(_, added)| !stale || added),
+            |values, len, fill| with alloc = self.alloc.local() { values.resize(len, fill) });
         Ok(())
     }
 
-    fn base_readers_into(&self, id: CellId, out: &mut SVec<'a, Name>) -> Result<(), EngineError> {
+    fn base_readers_into(&self, id: CellId, out: &mut CapVec<Name>) -> Result<(), EngineError> {
         out.clear();
         if self.has_prior_rows || self.plant != Plant::None {
-            self.view.last_readers_into(id, out)?;
+            self.view.visit_last_readers(id, |name| with alloc = self.alloc.local() { out.push(name) })?;
             // Dense handle order need not be name order.
             canonicalize(out, Alloc::from(self.alloc), |&name| name_order(name))?;
             out.dedup();
@@ -2382,6 +2440,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         self.view.producers_into(name, out)
     }
 
+    pub(crate) fn visit_producers(&self, name: Name, visit: impl FnMut(Name)) -> Result<(), EngineError> {
+        self.view.visit_producers(name, visit)
+    }
+
     /// Whether the made row `made` is read by a row other than itself that the scope runs and
     /// that is not `live` (invariant 10): a live reader runs again and asks for it on demand.
     /// The ready driver asks it of a made row whose read moved, once nothing else can run.
@@ -2390,7 +2452,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             return Ok(false);
         }
         let cells = self.view.defines(made)?;
-        let mut names = core::mem::replace(&mut self.names, Vec::new_in(self.alloc));
+        let mut names = guard_column(replace_linear(&mut self.scratch.names, CapVec::new()), self.alloc.local());
         let mut wanted = false;
         let mut failed = None;
         'cells: for cell in cells.iter() {
@@ -2415,7 +2477,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 }
             }
         }
-        self.names = names;
+        swap_linear(&mut self.scratch.names, &mut *names);
         match failed {
             Some(error) => Err(error),
             None => Ok(wanted),
@@ -2435,10 +2497,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             return Err(EngineError::OutOfTurn);
         }
         let Some(first) = entered.first() else { return Err(EngineError::OutOfTurn) };
-        let mut tasks: SVec<'a, Task> = Vec::with_capacity_in(entered.len(), self.alloc);
-        let mut opened: SVec<'a, Cause> = Vec::with_capacity_in(entered.len(), self.alloc);
         let mut last = first.0.planned.name;
-        for (at, (task, cause)) in entered.iter().enumerate() {
+        for (at, (task, _)) in entered.iter().enumerate() {
             let name = task.planned.name;
             if at > 0 && name == last {
                 return Err(EngineError::TwoValues { name });
@@ -2447,20 +2507,18 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 return Err(EngineError::OutOfTurn);
             }
             last = name;
-            tasks.push(*task);
-            opened.push(*cause);
         }
         self.merge_error = Some(EngineError::OutOfTurn);
         self.report.phases = self.report.phases.saturating_add(1);
-        self.report.entered = self.report.entered.saturating_add(u32::try_from(tasks.len()).unwrap_or(u32::MAX));
-        let result = self.file(None, Some((tasks, opened)), buffers);
+        self.report.entered = self.report.entered.saturating_add(u32::try_from(entered.len()).unwrap_or(u32::MAX));
+        let result = self.file(None, Some(entered), buffers);
         self.merge_error = result.err();
         result
     }
 
     /// The open phase's tasks, sorted by name.
     pub fn tasks(&self) -> &[Task] {
-        &self.tasks
+        &self.scratch.tasks
     }
 
     /// The names the last merge filed, its tasks then its made records: after its merge,
@@ -2487,7 +2545,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         if grower.serial != self.serial {
             return Err(EngineError::GrownByUnmerged { by });
         }
-        if grower.file == by || self.body_members.contains_key(&by) {
+        if grower.file == by || self.scratch.body_members.contains_key(&by) {
             return Err(EngineError::GrownByFile { by });
         }
         let after = match self.passed {
@@ -2506,7 +2564,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             if one.file != by {
                 return Err(EngineError::GrownForeign { by, name: one.name });
             }
-            if self.planned.get(&one.name).is_some_and(|prior| self.body_members.contains_key(&prior.file)) {
+            if self.planned.get(&one.name).is_some_and(|prior| self.scratch.body_members.contains_key(&prior.file)) {
                 return Err(EngineError::TwoValues { name: one.name });
             }
             if one.phase <= after {
@@ -2528,13 +2586,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
 
     fn install_growth(&mut self, by: Name, planned: &[Planned], after: Phase, names: SVec<'a, Name>, old: crate::overlay::TakenFile<'a>) -> Result<(), EngineError> {
         if self.plant == Plant::None {
-            let mut stack: SVec<'a, Name> = Vec::new_in(self.alloc);
+            let mut stack = guarded_column(0, self.alloc.local());
             for name in removed_members(&old.names, &names) {
                 self.view.unowe(name);
                 self.planned.remove(&name);
-                stack.push(name);
+                with alloc = self.alloc.local() { stack.push(name) }
             }
-            self.retire_batch(stack, Some(after), None)?;
+            self.retire_batch(&mut stack, Some(after), None)?;
         } else {
             for name in old.names.iter() {
                 if names.binary_search(name).is_ok() {
@@ -2602,7 +2660,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 return Ok(BodyAdmission::Existing);
             }
         }
-        if !self.body_members.contains_key(&file) {
+        if !self.scratch.body_members.contains_key(&file) {
             if self.planned_of(file)?.is_some_and(|owner| owner.file != file) {
                 return Err(EngineError::FiledUnplanned { file });
             }
@@ -2611,10 +2669,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 return Err(EngineError::FiledUnplanned { file });
             }
             self.view.put_file(file, members);
-            self.body_members.insert(file, Vec::new_in(self.alloc));
+            self.scratch.body_members.insert(file, CapVec::new());
         }
-        let members = self.body_members.get_mut(&file).ok_or(EngineError::FiledUnplanned { file })?;
-        members.push(name);
+        let members = self.scratch.body_members.get_mut(&file).ok_or(EngineError::FiledUnplanned { file })?;
+        with alloc = self.alloc.local() { members.push(name) }
         self.planned.insert(name, body);
         let count = self.edit_counts.entry(phase).or_insert(0);
         *count = count.saturating_add(1);
@@ -2645,7 +2703,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             return Err(error);
         }
         if self.open.is_some()
-            || self.body_members.contains_key(&file)
+            || self.scratch.body_members.contains_key(&file)
             || self.saved_files.contains_key(&file)
         {
             return Err(EngineError::OutOfTurn);
@@ -2673,7 +2731,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             if one.file != file {
                 return Err(EngineError::FiledForeign { file, name: one.name });
             }
-            if self.planned.get(&one.name).is_some_and(|prior| self.body_members.contains_key(&prior.file)) {
+            if self.planned.get(&one.name).is_some_and(|prior| self.scratch.body_members.contains_key(&prior.file)) {
                 return Err(EngineError::TwoValues { name: one.name });
             }
             let passed = if one.phase.stage < Stage::Heads { self.passed } else { self.file_passed.get(&file).copied() };
@@ -2701,13 +2759,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let file = own.name;
         let alloc = self.alloc;
         if self.plant == Plant::None {
-            let mut stack: SVec<'a, Name> = Vec::new_in(alloc);
+            let mut stack = guarded_column(0, alloc.local());
             for name in removed_members(&old.names, &names) {
                 self.view.unowe(name);
                 self.planned.remove(&name);
-                stack.push(name);
+                with alloc = self.alloc.local() { stack.push(name) }
             }
-            self.retire_batch(stack, Some(own.phase), None)?;
+            self.retire_batch(&mut stack, Some(own.phase), None)?;
         } else {
             for name in old.names.iter() {
                 if names.binary_search(name).is_ok() {
@@ -2741,7 +2799,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 Some(_) => Cause::KeyMoved,
                 None => Cause::New,
             };
-            let mut changes: SVec<'a, (CellId, Option<ContentId>)> = Vec::new_in(alloc);
+            let mut changes = guarded_column(0, alloc.local());
             self.report.entered = self.report.entered.saturating_add(1);
             self.report.results = self.report.results.saturating_add(1);
             self.entered.push(file);
@@ -2776,7 +2834,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         if let Some(error) = self.merge_error {
             return Err(error);
         }
-        if self.open.is_some() || !self.saved.is_empty() || self.body_members.contains_key(&file) {
+        if self.open.is_some() || !self.saved.is_empty() || self.scratch.body_members.contains_key(&file) {
             return Err(EngineError::OutOfTurn);
         }
         let old = self.view.take_file(file)?;
@@ -2788,13 +2846,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
 
     fn retire_file(&mut self, old: SVec<'a, Name>) -> Result<(), EngineError> {
         if self.plant == Plant::None {
-            let mut stack: SVec<'a, Name> = Vec::with_capacity_in(old.len(), self.alloc);
+            let mut stack = guarded_column(old.len(), self.alloc.local());
             for name in old.iter() {
                 self.view.unowe(*name);
                 self.planned.remove(name);
-                stack.push(*name);
+                with alloc = self.alloc.local() { stack.push(*name) }
             }
-            return self.retire_batch(stack, self.passed, None);
+            return self.retire_batch(&mut stack, self.passed, None);
         }
         for name in old.iter() {
             self.view.unowe(*name);
@@ -2831,8 +2889,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             // the next wave, so all questions here share one sealed snapshot.
             let alloc = self.alloc;
             while !self.orphans.is_empty() {
-                let mut dead: SVec<'a, Name> = Vec::new_in(alloc);
-                let mut names = core::mem::replace(&mut self.names, Vec::new_in(alloc));
+                let mut dead = guarded_column(0, alloc.local());
+                let mut names = guard_column(replace_linear(&mut self.scratch.names, CapVec::new()), self.alloc.local());
                 while let Some(name) = self.orphans.pop_first() {
                     let Some(row) = self.view.row(name)? else { continue };
                     if !row.inline || self.planned.contains_key(&name) {
@@ -2848,14 +2906,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     }
                     if !read {
                         self.view.unowe(name);
-                        dead.push(name);
+                        with alloc = self.alloc.local() { dead.push(name) }
                     }
                 }
-                self.names = names;
+                swap_linear(&mut self.scratch.names, &mut *names);
                 if dead.is_empty() {
                     break;
                 }
-                self.retire_batch(dead, self.passed, None)?;
+                self.retire_batch(&mut dead, self.passed, None)?;
             }
             return Ok(());
         }
@@ -2865,7 +2923,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 continue;
             }
             let mut read = false;
-            let mut names = core::mem::replace(&mut self.names, Vec::new_in(self.alloc));
+            let mut names = guard_column(replace_linear(&mut self.scratch.names, CapVec::new()), self.alloc.local());
             for cell in self.view.defines(name)?.iter() {
                 self.readers_into(CellId { of: name, cell: *cell }, &mut names)?;
                 if names.iter().any(|reader| *reader != name) {
@@ -2873,7 +2931,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     break;
                 }
             }
-            self.names = names;
+            swap_linear(&mut self.scratch.names, &mut *names);
             if read {
                 continue;
             }
@@ -2902,11 +2960,11 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         self.save_open()?;
         let tasks = self.saved.remove(&phase).ok_or(EngineError::OutOfTurn)?;
         self.merge_error = Some(EngineError::OutOfTurn);
-        self.tasks.clear();
-        self.opened.clear();
+        self.scratch.tasks.clear();
+        self.scratch.opened.clear();
         for (_, (task, cause)) in tasks {
-            self.tasks.push(task);
-            self.opened.push(cause);
+            with alloc = self.alloc.local() { self.scratch.tasks.push(task) }
+            with alloc = self.alloc.local() { self.scratch.opened.push(cause) }
         }
         self.merge_saved(phase, buffers)
     }
@@ -2919,8 +2977,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         if let Some(error) = self.merge_error {
             return Err(error);
         }
-        let mut names = Vec::new_in(self.alloc);
-        names.extend(buffers.iter().flat_map(|buffer| buffer.done.iter().map(|done| done.name)));
+        let mut names = guarded_column(0, self.alloc.local());
+        with alloc = self.alloc.local() { names.extend_from_iter(buffers.iter().flat_map(|buffer| buffer.done.iter().map(|done| done.name))) }
         names.sort_unstable();
         let Some(first) = names.first().copied() else { return Err(EngineError::OutOfTurn) };
         if let Some(name) = repeated_name(&names) {
@@ -2935,12 +2993,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             }
         }
         self.merge_error = Some(EngineError::OutOfTurn);
-        self.tasks.clear();
-        self.opened.clear();
-        for name in names {
+        self.scratch.tasks.clear();
+        self.scratch.opened.clear();
+        for &name in names.iter() {
             let (task, cause) = saved.remove(&name).ok_or(EngineError::Unplanned { name })?;
-            self.tasks.push(task);
-            self.opened.push(cause);
+            with alloc = self.alloc.local() { self.scratch.tasks.push(task) }
+            with alloc = self.alloc.local() { self.scratch.opened.push(cause) }
         }
         if saved.is_empty() {
             self.saved.remove(&phase);
@@ -2949,7 +3007,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     }
 
     fn merge_saved(&mut self, phase: Phase, buffers: &mut [Buffer<'a>]) -> Result<(), EngineError> {
-        for task in self.tasks.iter() {
+        for task in self.scratch.tasks.iter() {
             let file = task.planned.file;
             let count = self.saved_files.get_mut(&file).ok_or(EngineError::OutOfTurn)?;
             *count = count.checked_sub(1).ok_or(EngineError::OutOfTurn)?;
@@ -2978,42 +3036,59 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// The merge's body, shared by the phase path ([`Engine::merge`]: `phase` the open one, the
     /// tasks its own) and the ready path ([`Engine::merge_results`]: no phase, the tasks given).
     /// With no phase a moved cell's readers are candidates by name, with no wave.
-    fn file(&mut self, phase: Option<Phase>, given: Option<(SVec<'a, Task>, SVec<'a, Cause>)>, buffers: &mut [Buffer<'a>]) -> Result<(), EngineError> {
+    fn file(&mut self, phase: Option<Phase>, given: Option<&[(Task, Cause)]>, buffers: &mut [Buffer<'a>]) -> Result<(), EngineError> {
         self.view.check_last()?;
         if self.view.refused() {
             return Err(EngineError::ViewRefused { phase });
         }
         let index_before = self.index.cost().allocations;
-        let mut done: SVec<'a,Done<'a>> = Vec::new_in(self.alloc);
-        let mut made: SVec<'a,Made<'a>> = Vec::new_in(self.alloc);
-        let mut owed: SVec<'a, Name> = Vec::new_in(self.alloc);
-        let mut cell_masks: SVec<'a, (CellId, u128)> = Vec::new_in(self.alloc);
+        let cap = self.alloc.local();
+        let mut done = LinearGuard::new(CapVec::new(), |v: CapVec<Done<'a>>| v.drop_with(cap));
+        let mut made = LinearGuard::new(CapVec::new(), |v: CapVec<Made<'a>>| v.drop_with(cap));
+        let mut owed = guarded_column(0, self.alloc.local());
+        let mut cell_masks = guarded_column(0, self.alloc.local());
         for buffer in buffers.iter_mut() {
-            done.append(&mut buffer.done);
-            made.append(&mut buffer.made);
-            owed.append(&mut buffer.owed);
-            cell_masks.append(&mut buffer.cell_masks);
+            with alloc = cap {
+                done.extend_from_iter(buffer.done.drain(..));
+                made.extend_from_iter(buffer.made.drain(..));
+                owed.extend_from_iter(buffer.owed.drain(..));
+                cell_masks.extend_from_iter(buffer.cell_masks.drain(..));
+            }
         }
-        if !cell_masks.is_empty() {
-            cell_masks.sort_unstable_by_key(|(id, _)| *id);
-            cell_masks.dedup_by(|next, kept| {
-                if next.0 != kept.0 {
-                    return false;
+        cell_masks.sort_unstable_by_key(|(id, _)| *id);
+        let mut count = 0usize;
+        for read in 0..cell_masks.len() {
+            let (id, bits) = cell_masks.get(read).copied().ok_or(EngineError::OutOfTurn)?;
+            if let Some(last) = count.checked_sub(1).and_then(|at| cell_masks.get_mut(at)) {
+                if last.0 == id {
+                    last.1 |= bits;
+                    continue;
                 }
-                kept.1 |= next.1;
-                true
-            });
+            }
+            *cell_masks.get_mut(count).ok_or(EngineError::OutOfTurn)? = (id, bits);
+            count = count.saturating_add(1);
         }
+        cell_masks.truncate(count);
         done.sort_unstable_by_key(|d| d.name);
         made.sort_unstable_by_key(|m| m.planned.name);
         // The owed names whatever the workers' order (rule 25): one sort of their own length.
         self.report.owed_merged = self.report.owed_merged.saturating_add(u32::try_from(owed.len()).unwrap_or(u32::MAX));
         owed.sort_unstable();
         owed.dedup();
-        let (tasks, opened) = match given {
-            Some(given) => given,
-            None => (core::mem::replace(&mut self.tasks, Vec::new_in(self.alloc)), core::mem::replace(&mut self.opened, Vec::new_in(self.alloc))),
+        let (mut tasks, mut opened) = if given.is_some() {
+            (guard_column(CapVec::new(), cap), guard_column(CapVec::new(), cap))
+        } else {
+            (
+                guard_column(replace_linear(&mut self.scratch.tasks, CapVec::new()), cap),
+                guard_column(replace_linear(&mut self.scratch.opened, CapVec::new()), cap),
+            )
         };
+        if let Some(entered) = given {
+            with alloc = cap {
+                tasks.extend_from_iter(entered.iter().map(|&(task, _)| task));
+                opened.extend_from_iter(entered.iter().map(|&(_, cause)| cause));
+            }
+        }
         self.merged_from = self.entered.len();
         self.entered.extend(tasks.iter().map(|task| task.planned.name));
         // Each owed name is a task this phase entered (invariant 13), refused before anything is
@@ -3058,10 +3133,11 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.audit_makers(&done, &made)?;
         }
         // The made records, keyed from their own text, sorted by name, equal duplicates once.
-        let mut kept: SVec<'a, Made<'a>> = Vec::new_in(self.alloc);
+        let mut kept = LinearGuard::new(CapVec::new(), |v: CapVec<Made<'a>>| v.drop_with(cap));
         if self.plant != Plant::MadeDropped {
             let mut last: Option<Name> = None;
-            for one in made.into_iter() {
+            made.reverse();
+            while let Some(one) = made.pop() {
                 if one.done.name != one.planned.name || self.planned.get(&one.planned.name).is_some_and(|plan| *plan != one.planned) {
                     return Err(EngineError::TwoValues { name: one.planned.name });
                 }
@@ -3073,7 +3149,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     continue;
                 }
                 last = Some(one.planned.name);
-                kept.push(one);
+                with alloc = cap { kept.push(one) }
             }
         }
         // A record made under the name of a task of this phase, or of a row merged earlier in
@@ -3099,13 +3175,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         // Results are in task order now: both are sorted by name and matched one to one. Every
         // row goes in before any cell moves, so a reader merged in this phase is seen as it now
         // reads, whatever the order (invariant 2).
-        let mut changes: SVec<'a, (CellId, Option<ContentId>)> = Vec::new_in(self.alloc);
+        let mut changes = guarded_column(0, self.alloc.local());
         self.report.results = self.report.results.saturating_add(u32::try_from(done.len()).unwrap_or(u32::MAX));
-        let mut done_iter = done.into_iter();
+        done.reverse();
         // `owed` and `tasks` are both sorted by name: one walk matches them.
         let mut owed_at = 0usize;
         for (task, cause) in tasks.iter().zip(opened.iter()) {
-            let result = done_iter.next().ok_or(EngineError::NoResult { name: task.planned.name })?;
+            let result = done.pop().ok_or(EngineError::NoResult { name: task.planned.name })?;
             let name = task.planned.name;
             while owed.get(owed_at).is_some_and(|one| *one < name) {
                 owed_at = owed_at.saturating_add(1);
@@ -3136,7 +3212,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             }
             self.count(task.planned, *cause, identical, failed, cells_moved);
         }
-        for one in kept.into_iter() {
+        kept.reverse();
+        while let Some(one) = kept.pop() {
             let name = one.planned.name;
             if tasks.binary_search_by_key(&name, |task| task.planned.name).is_ok() {
                 continue;
@@ -3203,12 +3280,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// read, of the record's result, and so is a make). Group claims by maker so
     /// a single body producing many records scans its reads just once.
     fn audit_makers(&self, done: &[Done<'a>], made: &[Made<'a>]) -> Result<(), EngineError> {
-        let mut claims: SVec<'a, (Name, Name)> = Vec::with_capacity_in(made.len(), self.alloc);
-        claims.extend(made.iter().map(|one| (one.by, one.planned.name)));
+        let mut claims = guarded_column(made.len(), self.alloc.local());
+        with alloc = self.alloc.local() { claims.extend_from_iter(made.iter().map(|one| (one.by, one.planned.name))) }
         claims.sort_unstable();
-        let mut owners: SVec<'a, Name> = Vec::new_in(self.alloc);
+        let mut owners = guarded_column(0, self.alloc.local());
         let mut previous = None;
-        for (reader, record) in claims {
+        for &(reader, record) in claims.iter() {
             if previous != Some(reader) {
                 let reads = match done.binary_search_by_key(&reader, |result| result.name) {
                     Ok(at) => &done.get(at).ok_or(EngineError::Unplanned { name: reader })?.reads,
@@ -3222,7 +3299,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     return Err(EngineError::ReadsTooMany { name: reader, count: reads.len() });
                 }
                 owners.clear();
-                owners.extend(reads.iter().map(|(id, _)| id.of));
+                with alloc = self.alloc.local() { owners.extend_from_iter(reads.iter().map(|(id, _)| id.of)) }
                 owners.sort_unstable();
                 previous = Some(reader);
             }
@@ -3347,13 +3424,13 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         mut batch: Option<&mut ReaderBatch<'a>>,
     ) -> Result<(), EngineError> {
         self.clear_bloom_skipped_for_cell(id);
-        let mut readers = core::mem::replace(&mut self.names, Vec::new_in(self.alloc));
+        let mut readers = guard_column(replace_linear(&mut self.scratch.names, CapVec::new()), self.alloc.local());
         if let Some(detached) = batch.as_ref().and_then(|cache| cache.detached.as_ref()) {
             // Do not seal and then search the removal runs once per cell.
             // The writes remain in the index for later merges and the fold.
             self.base_readers_into(id, &mut readers)?;
             if !detached.is_empty() {
-                readers.retain(|name| !detached.contains(&NameKey(*name)));
+                readers.retain_mut(|name| !detached.contains(&NameKey(*name)));
             }
         } else {
             self.readers_into(id, &mut readers)?;
@@ -3362,7 +3439,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             if self.has_prior_rows || self.plant != Plant::None || self.view.stale_of(&id).is_some() {
                 self.view.count_stale(id, 0);
             }
-            self.names = readers;
+            swap_linear(&mut self.scratch.names, &mut *readers);
             return Ok(());
         }
         let now = match batch.as_ref() {
@@ -3370,18 +3447,19 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             None => self.view.digest(&id),
         };
         let saw_cell = self.view.prepare_saw(id, now);
-        let mut found = core::mem::replace(&mut self.found, Vec::new_in(self.alloc));
+        let mut found = guard_column(replace_linear(&mut self.scratch.found, CapVec::new()), self.alloc.local());
         found.clear();
         let mut stale = 0u32;
         let mut after_merge = None;
 
         // When a non-structural Bloom mask is supplied for `id`, filter candidate readers via
-        // `Overlay::wake_with_mask_from_readers` (which preserves `readers` order, wakes readers
+        // `Overlay::visit_woken_readers` (which preserves `readers` order, wakes readers
         // without a Bloom unconditionally, and applies `Plant::DropBloomBit`).
         let effective_mask = mask.filter(|&bits| bits != u128::MAX);
-        let mut woken: SVec<'a, Name> = Vec::new_in(self.alloc);
+        let mut woken = guarded_column(0, self.alloc.local());
         if let Some(bits) = effective_mask {
-            self.view.wake_with_mask_from_readers(crate::overlay::CellDelta::masked(id, bits), &readers, &mut woken);
+            self.view.visit_woken_readers(crate::overlay::CellDelta::masked(id, bits), &readers,
+                |name| with alloc = self.alloc.local() { woken.push(name) });
         }
         let mut woken_at = 0usize;
         let alloc = self.alloc;
@@ -3457,12 +3535,12 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 self.planned_of(*reader)?
             };
             if let Some(planned) = plan {
-                found.push(planned);
+                with alloc = self.alloc.local() { found.push(planned) }
             }
         }
         if let Some(reader) = after_merge {
-            self.names = readers;
-            self.found = found;
+            swap_linear(&mut self.scratch.names, &mut *readers);
+            swap_linear(&mut self.scratch.found, &mut *found);
             return Err(EngineError::ReadAfterMerge { reader, read: id });
         }
         if let Some(skipped_stale) = skipped_stale {
@@ -3483,11 +3561,11 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         } else if self.has_prior_rows || self.plant != Plant::None || self.view.stale_of(&id).is_some() {
             self.view.count_stale(id, 0);
         }
-        self.names = readers;
+        swap_linear(&mut self.scratch.names, &mut *readers);
         for planned in found.iter() {
             self.candidate(*planned, moved_in.map(|phase| (phase, id)))?;
         }
-        self.found = found;
+        swap_linear(&mut self.scratch.found, &mut *found);
         Ok(())
     }
 
@@ -3510,7 +3588,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// readers. Each shared reader's observations are projected once per batch.
     fn retire_batch(
         &mut self,
-        mut stack: SVec<'a, Name>,
+        stack: &mut CapVec<Name>,
         phase: Option<Phase>,
         opening: Option<(&mut ReaderBatch<'a>, &[CellId])>,
     ) -> Result<(), EngineError> {
@@ -3519,7 +3597,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let (batch, owed) = opening.unwrap_or((&mut local, &[]));
         let detached = &mut batch.detached;
         let mut orphan_candidates = Set::new(SetOpts { hasher: DigestState, alloc, capacity: None });
-        let mut retired_cells: SVec<'a, CellId> = Vec::new_in(alloc);
+        let mut retired_cells = guarded_column(0, alloc.local());
         while let Some(name) = stack.pop() {
             if detached.as_ref().is_some_and(|rows| rows.contains(&NameKey(name))) {
                 continue;
@@ -3540,7 +3618,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 }
             }
             for (cell, _) in row.defines.iter() {
-                retired_cells.push(CellId { of: name, cell: *cell });
+                with alloc = self.alloc.local() { retired_cells.push(CellId { of: name, cell: *cell }) }
             }
             if row.facts.file != name && has_grown {
                 let grown = self.view.take_file(name)?;
@@ -3549,14 +3627,14 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     if self.planned.get(one).is_some_and(|p| p.file == name) {
                         self.planned.remove(one);
                     }
-                    stack.push(*one);
+                    with alloc = self.alloc.local() { stack.push(*one) }
                 }
             }
         }
         if !orphan_candidates.is_empty() {
-            let mut sorted_orphans: SVec<'a, Name> = Vec::with_capacity_in(orphan_candidates.len(), alloc);
+            let mut sorted_orphans = guarded_column(orphan_candidates.len(), alloc.local());
             for key in orphan_candidates.iter() {
-                sorted_orphans.push(key.0);
+                with alloc = self.alloc.local() { sorted_orphans.push(key.0) }
             }
             canonicalize(&mut sorted_orphans, Alloc::from(alloc), |&name| name_order(name))?;
             for &definer in sorted_orphans.iter() {
@@ -3585,8 +3663,8 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// grower's growth goes with it (invariant 11): the tasks listed under it in `by_file`, when
     /// it is not its own file (an outline is its file's namesake, never a grower).
     fn remove_row(&mut self, name: Name, phase: Option<Phase>) -> Result<(), EngineError> {
-        let mut stack: SVec<'a, Name> = Vec::new_in(self.alloc);
-        stack.push(name);
+        let mut stack = guarded_column(0, self.alloc.local());
+        with alloc = self.alloc.local() { stack.push(name) }
         while let Some(name) = stack.pop() {
             let Some(row) = self.view.take_row(name)? else { continue };
             self.clear_bloom_skipped_for_reader(name);
@@ -3604,7 +3682,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     self.view.unowe(*one);
                     self.planned.remove(one);
                     self.report.retired = self.report.retired.saturating_add(u32::from(self.view.row(*one)?.is_some()));
-                    stack.push(*one);
+                    with alloc = self.alloc.local() { stack.push(*one) }
                 }
             }
         }
@@ -3670,7 +3748,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     /// Applies one result; true when it came out the same bytes as the task's last row (`out`
     /// equal), a wasted entry. Its defined cells that moved are pushed on `moved`, for the merge
     /// to move once the phase's rows are all in.
-    fn apply(&mut self, planned: Planned, mut done: Done<'a>, phase: Phase, inline: bool, moved: &mut SVec<'a, (CellId, Option<ContentId>)>) -> Result<bool, EngineError> {
+    fn apply(&mut self, planned: Planned, mut done: Done<'a>, phase: Phase, inline: bool, moved: &mut CapVec<(CellId, Option<ContentId>)>) -> Result<bool, EngineError> {
         let name = planned.name;
         // The two-way diff below must see each selector exactly once in ascending order.
         if !done.defines.iter().zip(done.defines.iter().skip(1)).all(|(a, b)| a.0 < b.0) {
@@ -3698,7 +3776,6 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         // The defined cells: each that moved is recorded and its readers made candidates. The
         // last row's digests are the answer's kept form (`CellDigest`): equal bytes compare
         // equal there too, so a define compares all 32 bytes with CellDigest::of.
-        let mut changes: SVec<'a,(CellId, Option<ContentId>)> = Vec::new_in(alloc);
         let empty: &[(Cell, CellDigest)] = &[];
         let before = old.as_ref().map_or(empty, |old| old.defines.as_slice());
         let old_from_last = old.as_ref().is_some_and(|old| old.from_last);
@@ -3719,21 +3796,21 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                             !self.view.has_cell(&id)
                         };
                     if changed {
-                        changes.push((id, Some(n.1)));
+                        with alloc = alloc.local() { moved.push((id, Some(n.1))) }
                     }
                     let _ = previous.next();
                     let _ = current.next();
                 }
                 (Some(b), Some(n)) if b.0 < n.0 => {
-                    changes.push((CellId { of: name, cell: b.0 }, None));
+                    with alloc = alloc.local() { moved.push((CellId { of: name, cell: b.0 }, None)) }
                     let _ = previous.next();
                 }
                 (Some(b), None) => {
-                    changes.push((CellId { of: name, cell: b.0 }, None));
+                    with alloc = alloc.local() { moved.push((CellId { of: name, cell: b.0 }, None)) }
                     let _ = previous.next();
                 }
                 (Some(_) | None, Some(n)) => {
-                    changes.push((CellId { of: name, cell: n.0 }, Some(n.1)));
+                    with alloc = alloc.local() { moved.push((CellId { of: name, cell: n.0 }, Some(n.1))) }
                     let _ = current.next();
                 }
                 (None, None) => break,
@@ -3757,11 +3834,6 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 failed: done.failed,
             },
         );
-        // Moved by the merge once every row of the phase is in (invariant 2); an inline record's
-        // cells too: its makers saw them as made, and any other reader of them is entered after.
-        for one in changes.iter() {
-            moved.push(*one);
-        }
         Ok(identical)
     }
 }
@@ -3839,7 +3911,7 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 }
             }
             let prior_owed = self.view.owed_cells();
-            let mut settled_prior: SVec<'a, CellId> = Vec::new_in(self.alloc);
+            let mut settled_prior = guarded_column(0, self.alloc.local());
             for id in prior_owed.iter() {
                 if self.moved.contains_key(id) {
                     continue;
@@ -3849,7 +3921,7 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 match self.view.stale_of(id) {
                     Some(count) if count == skipped => {
                         settled_count = settled_count.saturating_add(1);
-                        settled_prior.push(*id);
+                        with alloc = self.alloc.local() { settled_prior.push(*id) }
                     }
                     Some(_) => {}
                     None => return Err(EngineError::StaleCount { cell: *id }),
@@ -3871,11 +3943,11 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             // count equals `bloom_skipped_count(id)` (the exact count of still-untouched readers
             // skipped by Bloom-masked wake).
             let owed = self.view.owed_cells();
-            let mut settled: SVec<'a, CellId> = Vec::new_in(self.alloc);
+            let mut settled = guarded_column(0, self.alloc.local());
             for id in owed.iter() {
                 let skipped = self.bloom_skipped_count(id);
                 match self.view.stale_of(id) {
-                    Some(count) if count == skipped => settled.push(*id),
+                    Some(count) if count == skipped => with alloc = self.alloc.local() { settled.push(*id) },
                     Some(_) => {}
                     None => return Err(EngineError::StaleCount { cell: *id }),
                 }
@@ -3920,7 +3992,7 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let (last, mut work) = self.view.into_parts();
         // Commit file ownership and membership together before the reader
         // writer can observe any change. Sort once per file, never per task.
-        for (file, mut additions) in self.body_members {
+        for (&file, additions) in self.scratch.body_members.iter_mut() {
             additions.sort_unstable();
             for &name in additions.iter() {
                 let Some(Some(row)) = work.rows.get_mut(&name) else {
@@ -3934,7 +4006,7 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             let Some(Some(members)) = work.by_file.get_mut(&file) else {
                 return Err(EngineError::FiledUnplanned { file });
             };
-            members.append(&mut additions);
+            members.extend_from_slice(additions);
             members.sort_unstable();
             members.dedup();
         }
@@ -4296,12 +4368,13 @@ mod readers_csr_tests {
     #[test]
     fn readers_csr_widens_only_past_the_last_compact_end() {
         let alloc = blaze_own::testing::heap().shared();
-        let mut ends = IndexVec::compact(2, alloc);
+        let mut readers = Readers::new_in(alloc);
+        let ends = &mut readers.ends;
         let last = usize::try_from(u32::MAX).expect("64-bit host");
-        ends.push_end(last);
-        assert!(matches!(&ends, IndexVec::U32(_)));
-        ends.push_end(last + 1);
-        assert!(matches!(&ends, IndexVec::Usize(_)));
+        with alloc = alloc.local() { ends.push_end(last) }
+        assert!(matches!(&*ends, IndexVec::U32(_)));
+        with alloc = alloc.local() { ends.push_end(last + 1) }
+        assert!(matches!(&*ends, IndexVec::Usize(_)));
         assert_eq!(ends.get(0), Some(last));
         assert_eq!(ends.get(1), Some(last + 1));
     }
@@ -4665,7 +4738,7 @@ mod readers_csr_tests {
             assert_eq!(engine.pending.get(&heads).map(|set| set.len()), Some(1));
             assert_eq!(engine.next_phase()?, Some(heads));
             assert!(engine.tasks().iter().map(|task| task.planned.name).eq([shared]));
-            assert_eq!(engine.opened.as_slice(), &[Cause::ReadMoved { read: first, was: old, now: ABSENT }]);
+            assert_eq!(engine.scratch.opened.as_slice(), &[Cause::ReadMoved { read: first, was: old, now: ABSENT }]);
 
             // Both are masked on output. The later cell wakes hit, whose cause
             // must still be the first changed read in observation order.
@@ -4680,7 +4753,7 @@ mod readers_csr_tests {
             engine.merge(&mut buffers)?;
             assert_eq!(engine.next_phase()?, Some(bodies));
             assert!(engine.tasks().iter().map(|task| task.planned.name).eq([hit]));
-            assert_eq!(engine.opened.as_slice(), &[Cause::ReadMoved { read: output, was: old, now: new }]);
+            assert_eq!(engine.scratch.opened.as_slice(), &[Cause::ReadMoved { read: output, was: old, now: new }]);
             assert_eq!(engine.bloom_skipped_count(&output), 2);
             buffers[0].push(Done {
                 name: hit, key: tools.key(hit, &old), out: new,

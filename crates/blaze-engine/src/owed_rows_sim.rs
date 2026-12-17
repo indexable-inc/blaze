@@ -302,12 +302,12 @@ impl Model {
 
 fn first_world(tape: &Tape) -> World {
     World {
-        units: tape.below(4, "units") as u8,
-        scripts: [tape.below(4, "script 0") as u8, tape.below(4, "script 1") as u8],
-        git: tape.below(3, "git") as u8,
-        fetch: tape.below(4, "fetch") as u8,
+        units: tape.below(4, "units").to_le_bytes()[0],
+        scripts: [tape.below(4, "script 0").to_le_bytes()[0], tape.below(4, "script 1").to_le_bytes()[0]],
+        git: tape.below(3, "git").to_le_bytes()[0],
+        fetch: tape.below(4, "fetch").to_le_bytes()[0],
         fault: tape.one_in(3, "a fault"),
-        readers: [tape.below(3, "reader 0") as u8, tape.below(3, "reader 1") as u8, tape.below(3, "reader 2") as u8],
+        readers: [tape.below(3, "reader 0").to_le_bytes()[0], tape.below(3, "reader 1").to_le_bytes()[0], tape.below(3, "reader 2").to_le_bytes()[0]],
     }
 }
 
@@ -319,23 +319,23 @@ fn edit(tape: &Tape, world: &World) -> World {
         return next;
     }
     if tape.one_in(4, "units edited") {
-        next.units = tape.below(4, "units") as u8;
+        next.units = tape.below(4, "units").to_le_bytes()[0];
     }
     for i in 0..2 {
         if tape.one_in(4, "a script edited") {
-            next.scripts[i] = tape.below(4, "its text") as u8;
+            next.scripts[i] = tape.below(4, "its text").to_le_bytes()[0];
         }
     }
     if tape.one_in(2, "git moved") {
-        next.git = tape.below(3, "git") as u8;
+        next.git = tape.below(3, "git").to_le_bytes()[0];
     }
     if tape.one_in(5, "fetch edited") {
-        next.fetch = tape.below(4, "fetch") as u8;
+        next.fetch = tape.below(4, "fetch").to_le_bytes()[0];
     }
     next.fault = tape.one_in(3, "a fault");
     for j in 0..3 {
         if tape.one_in(5, "a reader edited") {
-            next.readers[j] = tape.below(3, "its text") as u8;
+            next.readers[j] = tape.below(3, "its text").to_le_bytes()[0];
         }
     }
     next

@@ -301,7 +301,7 @@ mod model {
     }
 
     fn draw(tape: &Tape) -> World {
-        let targets = 1 + tape.index(3, "targets") as u16;
+        let targets = 1 + u16::try_from(tape.index(3, "targets")).expect("under three targets");
         let features = tape.index(4, "features");
         let mut values = Vec::from([targets]);
         values.extend((0..features).map(|_| 2));
@@ -311,7 +311,7 @@ mod model {
         for a in 1..=features {
             for b in a + 1..=features {
                 if tape.one_in(3, "feature dependency") {
-                    implications.push((a as Var, b as Var));
+                    implications.push((Var::try_from(a).expect("feature"), Var::try_from(b).expect("feature")));
                 }
             }
         }
@@ -334,7 +334,7 @@ mod model {
             .map(|i| {
                 (0..tape.index(5, "steps"))
                     .map(|_| match tape.index(if i == 0 { 2 } else { 3 }, "step") {
-                        0 => Step::Atom(tape.index(vars, "variable") as Var),
+                        0 => Step::Atom(Var::try_from(tape.index(vars, "variable")).expect("variable")),
                         1 => Step::SkipIfOdd,
                         _ => Step::Use(tape.index(i, "used item")),
                     })
@@ -355,14 +355,14 @@ mod model {
 
     /// One full configuration, directly.
     fn eval(world: &World, item: usize, config: &[Value]) -> u64 {
-        let mut h = item as u64;
+        let mut h = u64::try_from(item).expect("item index");
         let mut skip = false;
         for step in &world.items[item] {
             if core::mem::take(&mut skip) {
                 continue;
             }
             match *step {
-                Step::Atom(var) => h = mix(h, u64::from(config[var as usize])),
+                Step::Atom(var) => h = mix(h, u64::from(config[usize::from(var)])),
                 Step::Use(j) => h = mix(h, eval(world, j, config)),
                 Step::SkipIfOdd => skip = h % 2 == 1,
             }
@@ -380,7 +380,7 @@ mod model {
     /// One entry of `item` under `under`, using the stored records of earlier items.
     fn run(world: &World, records: &Records, item: usize, under: &Condition) -> Result<Ran, Broke> {
         let harness = |e: ConditionError| Broke::Harness(format!("{e}"));
-        let mut h = item as u64;
+        let mut h = u64::try_from(item).expect("item index");
         let mut read = Condition::ANY;
         let mut skip = false;
         for step in &world.items[item] {
@@ -439,7 +439,7 @@ mod model {
                     Ran::Need(var) => {
                         let forks: Vec<Condition> =
                             space.fork(&under, var).map_err(|e| Broke::Harness(format!("{e}")))?.collect();
-                        conditions = (conditions + forks.len() as u32).saturating_sub(1);
+                        conditions = (conditions + u32::try_from(forks.len()).expect("fork count")).saturating_sub(1);
                         if conditions > MOST_CONDITIONS {
                             return Err(Broke::Harness(format!("{}", ConditionError::OverCap { conditions, vars: under })));
                         }
@@ -461,7 +461,7 @@ mod model {
             .filter(|c| {
                 let mut cond = Condition::ANY;
                 for (var, value) in c.iter().enumerate() {
-                    cond = cond.with(var as Var, *value).ok().flatten().unwrap_or(cond);
+                    cond = cond.with(Var::try_from(var).expect("variable"), *value).ok().flatten().unwrap_or(cond);
                 }
                 space.allows(&cond)
             })
@@ -476,7 +476,8 @@ mod model {
         for (at, config) in configs(&world).iter().enumerate() {
             let mut full = Condition::ANY;
             for (var, value) in config.iter().enumerate() {
-                full = full.with(var as Var, *value).ok().flatten().ok_or(Broke::Harness(String::from("config")))?;
+                let var = Var::try_from(var).expect("variable");
+                full = full.with(var, *value).ok().flatten().ok_or(Broke::Harness(String::from("config")))?;
             }
             for item in 0..world.items.len() {
                 if let Some(f) = finding(eval(&world, item, config)) {

@@ -161,7 +161,7 @@ mod tests {
         let index = index(&units, alloc);
         assert_eq!(unit_of(&[], name(&units[0])), None);
         for (at, unit) in units.iter().enumerate() {
-            assert_eq!(unit_of(&index, name(unit)), Some(at as u32), "unit {at}");
+            assert_eq!(unit_of(&index, name(unit)), Some(u32::try_from(at).expect("unit index")), "unit {at}");
         }
         assert_eq!(unit_of(&index, Name::new(Kind::Units, units[0].key())), None);
         assert_eq!(unit_of(&index, Name::new(Kind::Fetch, Name::units().subject)), None);

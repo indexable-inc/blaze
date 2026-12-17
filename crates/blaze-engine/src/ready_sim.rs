@@ -52,6 +52,7 @@ use crate::engine::{Answer, Buffer, CellDigests, CellId, Edit, Engine, EngineErr
 use crate::LastError;
 use crate::kinds::{Ask, Defines, Failure, KindFacts, KindTable, Kinds, Out, Outcome, Ran, Recorded, Refusal, Source, TaskKind};
 use crate::overlay::RowFacts;
+use crate::pages::bep7::sat_u32;
 use crate::ready::{Action, Error, Event, Host, Learned, Limits, Options, Ready, ReadyPlant, Returned, Stepped};
 use crate::shell;
 use crate::sim::{self, Crates, Item, Pools, World, alloc, oracle};
@@ -295,7 +296,7 @@ pub(crate) fn ready_request(
             let facts = ready.facts();
             let host = Host::new(&facts);
             let mut out = Out::new_in(alloc());
-            let kinds: StdVec<&dyn TaskKind<'static>> = models.iter().map(|model| model as &dyn TaskKind<'static>).collect();
+            let kinds: StdVec<&dyn TaskKind<'static>> = models.iter().map(|model| -> &dyn TaskKind<'static> { model }).collect();
             let kinds = Kinds::new(&kinds).map_err(|error| Stop::Harness(format!("{error}")))?;
             let ran = match kinds.get(name.kind) {
                 Some(kind) => {
@@ -460,7 +461,7 @@ pub(crate) fn biased_edit(tape: &Tape, world: &World) -> World {
         let id = next.next_id;
         next.next_id += 1;
         let body = SHARED[tape.index(SHARED.len(), "the new item's constant")];
-        next.files[f].1.push(Item { id, sig: tape.index(4, "sig") as u32, body, refs: StdVec::new() });
+        next.files[f].1.push(Item { id, sig: sat_u32(tape.index(4, "sig")), body, refs: StdVec::new() });
     }
     let readers: StdVec<(usize, usize)> = next
         .files
@@ -595,7 +596,7 @@ fn histories(tape: &Tape, planted: Planted) -> Result<(), Broken<ReadyBroken>> {
     let mut ready_answer = Some(Answer::new_in(alloc()));
     let mut again_answer = Some(Answer::new_in(alloc()));
     let mut last_plans: BTreeMap<Name, StdVec<Planned>> = BTreeMap::new();
-    for serial in 0..2 + tape.below(7, "requests") as u32 {
+    for serial in 0..2 + sat_u32(tape.index(7, "requests")) {
         if serial > 0 {
             world = biased_edit(tape, &world);
         }

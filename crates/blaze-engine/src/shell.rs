@@ -94,7 +94,7 @@
 
 use blaze_drive::key::{self, Name};
 use blaze_id::ContentId;
-use blaze_own::{SharedAlloc, Vec};
+use blaze_own::{DropWith, LinearGuard, SharedAlloc, Vec, cap::Vec as CapVec};
 
 use crate::code_pool::{Time, Worker};
 use crate::engine::{Answer, CellId, Engine, Planned, SVec, Scope, Task};
@@ -245,7 +245,7 @@ where
     Engine<'a, S, L, R>: Sync,
 {
     let mut actions: SVec<'a, Action> = Vec::new_in(alloc);
-    let mut jobs: SVec<'a, Job<'a>> = Vec::new_in(alloc);
+    let mut jobs = LinearGuard::new(CapVec::new(), |v: CapVec<Job<'a>>| v.drop_with(alloc.local()));
     let mut panicked: SVec<'a, Name> = Vec::new_in(alloc);
     let mut clock = pool.now();
     let mut stepped = ready.step(clock, Event::Start, &mut actions)?;
@@ -260,7 +260,7 @@ where
         let mut grow = None;
         for action in actions.drain(..) {
             match action {
-                Action::Run { worker, task } => jobs.push(Job::new(worker, task)),
+                Action::Run { worker, task } => with alloc = alloc.local() { jobs.push(Job::new(worker, task)) },
                 Action::Grow { by } => grow = Some(by),
             }
         }
@@ -286,11 +286,12 @@ where
         // A job left unrun: the deadline passed before it could start (the core names the wait
         // once the runs that happened are stepped), else the pool broke its contract.
         let unrun = jobs.iter().find(|job| !job.ran()).map(|job| job.task.planned.name);
-        jobs.retain(|job| job.ran());
+        jobs.retain_mut(|job| job.ran());
         // Completion order on the pool's clock; R3 makes it no matter to the answer.
-        jobs.sort_unstable_by(|a, b| (a.ended.0, a.began.0, a.task.planned.name).cmp(&(b.ended.0, b.began.0, b.task.planned.name)));
+        jobs.sort_unstable_by(|b, a| (a.ended.0, a.began.0, a.task.planned.name).cmp(&(b.ended.0, b.began.0, b.task.planned.name)));
         let mut going = Stepped::Going(ready);
-        for job in jobs.drain(..) {
+        // Pop in completion order, leaving unprocessed jobs owned by the guard on error.
+        while let Some(job) = jobs.pop() {
             let Stepped::Going(ready) = going else { return Err(Error::Idle) };
             clock = later(clock, job.ended);
             let returned = job.returned(alloc, &mut panicked)?;

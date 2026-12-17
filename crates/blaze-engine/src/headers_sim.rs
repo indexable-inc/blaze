@@ -46,6 +46,7 @@ use blaze_sim::{Broke, Config as SimConfig, Tape, check, control};
 use crate::StoredPages;
 use crate::engine::{Answer, CellId, Gen, Phase, Plant, Planned, Row};
 use crate::last::LastError;
+use crate::pages::bep7::{sat_u32, sat_u64, sat_usize};
 use crate::pages::{
     Header, Headers, HeadersPlant, IndexedHeaders, Kept, PagesError, ROOT_PAGE, Root, Sealed, VerifiedPage, Writer,
     content_page_of, decode, decode_root, encode, encode_changes, page_for_ask, readers_page_of,
@@ -96,7 +97,7 @@ impl<'b> Reader<'b> {
         for (index, &key) in root.pages.iter().enumerate() {
             pages.push(match key == Key::default() {
                 true => None,
-                false => Some(VerifiedPage::open_whole(sealed(key, index as u32)?, index as u32, root.bits).map_err(|error| harness("a page", error))?),
+                false => Some(VerifiedPage::open_whole(sealed(key, sat_u32(index))?, sat_u32(index), root.bits).map_err(|error| harness("a page", error))?),
             });
         }
         let mut shards = StdVec::new();
@@ -104,7 +105,7 @@ impl<'b> Reader<'b> {
             for (index, &key) in keys.keys.iter().enumerate() {
                 shards.push(match key == Key::default() {
                     true => None,
-                    false => Some(IndexedHeaders::open_whole(sealed(key, index as u32)?, index).map_err(|error| harness("a shard", error))?),
+                    false => Some(IndexedHeaders::open_whole(sealed(key, sat_u32(index))?, index).map_err(|error| harness("a shard", error))?),
                 });
             }
         }
@@ -112,7 +113,7 @@ impl<'b> Reader<'b> {
     }
 
     fn page_at(&self, index: usize) -> Result<Option<&VerifiedPage<'b>>, PagesError> {
-        self.touched.lock().expect("no reader panics holding it").insert(index as u32);
+        self.touched.lock().expect("no reader panics holding it").insert(sat_u32(index));
         Ok(self.pages.get(index).and_then(|page| page.as_ref()))
     }
 
@@ -120,7 +121,7 @@ impl<'b> Reader<'b> {
         self.shard_reads.fetch_add(1, Ordering::Relaxed);
         match &self.headers {
             Headers::Current(_) => Ok(self.shards.get(index).and_then(|shard| shard.as_ref())),
-            Headers::Absent { since } => Err(PagesError::HeadersAbsent { page: index as u32, since: *since }),
+            Headers::Absent { since } => Err(PagesError::HeadersAbsent { page: sat_u32(index), since: *since }),
         }
     }
 
@@ -145,11 +146,11 @@ impl<'b> Reader<'b> {
 
 impl StoredPages for Reader<'_> {
     fn page(&self, name: Name) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
-        self.page_at(content_page_of(name, self.root.bits) as usize)
+        self.page_at(sat_usize(content_page_of(name, self.root.bits)))
     }
 
     fn page_for(&self, name: Name, ask: crate::Ask) -> Result<Option<&VerifiedPage<'_>>, PagesError> {
-        self.page_at(page_for_ask(name, ask, self.root.bits) as usize)
+        self.page_at(sat_usize(page_for_ask(name, ask, self.root.bits)))
     }
 
     fn header(&self, name: Name) -> Result<Option<Header>, PagesError> {
@@ -324,7 +325,7 @@ fn full(name: Name) -> bool {
 fn histories(tape: &Tape, plant: HeadersPlant) -> Result<(), Broke> {
     let mut history = History::new(first_world(tape), plant);
     let mut before: BTreeSet<Name> = BTreeSet::new();
-    for serial in 0..2 + tape.index(9, "requests") as u64 {
+    for serial in 0..2 + sat_u64(tape.index(9, "requests")) {
         if serial > 0 {
             history.world = edit(tape, &history.world);
         }

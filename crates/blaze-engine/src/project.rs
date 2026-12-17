@@ -20,6 +20,7 @@ use blaze_id::ContentId;
 use blaze_own::{BTreeMap, SharedAlloc, Vec};
 
 use crate::engine::{Answer, Cause, CellId, Gen, Planned, Readers, SMap, SVec};
+use crate::last::guarded_column;
 use crate::last_mem::{Ask, StoredPages, compact_digest, compact_tasks};
 use crate::pages::PagesError;
 use crate::readers::NameKey;
@@ -127,8 +128,8 @@ pub fn project_kept_base<'a>(
         return Ok(ProjectedBase { answer, records, causes, stats });
     }
 
-    let mut kept_sorted: SVec<'a, Name> = Vec::with_capacity_in(kept_files.len(), alloc);
-    kept_sorted.extend_from_slice(kept_files);
+    let mut kept_sorted = guarded_column(kept_files.len(), alloc.local());
+    with alloc = alloc.local() { kept_sorted.extend_from_slice(kept_files) };
     kept_sorted.sort_unstable();
     kept_sorted.dedup();
     stats.kept_files = u32::try_from(kept_sorted.len())
@@ -154,7 +155,7 @@ pub fn project_kept_base<'a>(
         alloc,
         capacity: None,
     });
-    let mut worklist: SVec<'a, Name> = Vec::with_capacity_in(kept_sorted.len(), alloc);
+    let mut worklist = guarded_column(kept_sorted.len(), alloc.local());
 
     // 1. Seed from `FILES` entries of every kept file.
     for &file in kept_sorted.iter() {
@@ -176,7 +177,7 @@ pub fn project_kept_base<'a>(
             members.dedup();
             for &member in members.iter() {
                 if visited.insert(NameKey(member)) {
-                    worklist.push(member);
+                    with alloc = alloc.local() { worklist.push(member) };
                 }
             }
             answer.by_file.insert(file, members);
@@ -189,13 +190,13 @@ pub fn project_kept_base<'a>(
         if kept_sorted.binary_search(&planned.file).is_ok() || visited.contains(&NameKey(name)) {
             answer.owed_tasks.insert(name, planned);
             if visited.insert(NameKey(name)) {
-                worklist.push(name);
+                with alloc = alloc.local() { worklist.push(name) };
             }
         }
     }
 
     // 2. Load kept rows, their grown tasks, and transitive surviving inline (`Made`) definers.
-    let mut scan_reads_queue: SVec<'a, Name> = Vec::new_in(alloc);
+    let mut scan_reads_queue = guarded_column(0, alloc.local());
     let mut total_reads = 0usize;
     loop {
         while let Some(name) = worklist.pop() {
@@ -265,7 +266,7 @@ pub fn project_kept_base<'a>(
                         if visited.insert(NameKey(child)) {
                             stats.grown_tasks = stats.grown_tasks.checked_add(1)
                                 .ok_or(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "grown_tasks" })?;
-                            worklist.push(child);
+                            with alloc = alloc.local() { worklist.push(child) };
                         }
                     }
                     answer.by_file.insert(name, grown);
@@ -280,7 +281,7 @@ pub fn project_kept_base<'a>(
             stats.kept_tasks = stats.kept_tasks.checked_add(1)
                 .ok_or(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "kept_tasks" })?;
             answer.rows.insert(name, row);
-            scan_reads_queue.push(name);
+            with alloc = alloc.local() { scan_reads_queue.push(name) };
         }
 
         // Inline (`Made`) closure: pull in any inline row outside `kept_files` read by a kept row.
@@ -311,7 +312,7 @@ pub fn project_kept_base<'a>(
                 if matches!(ext_row, Some(ext) if ext.facts.inline) && visited.insert(def_key) {
                     stats.inline_tasks = stats.inline_tasks.checked_add(1)
                         .ok_or(PagesError::Total { page: crate::pages::ROOT_PAGE, field: "inline_tasks" })?;
-                    worklist.push(cid.of);
+                    with alloc = alloc.local() { worklist.push(cid.of) };
                     found_inline = true;
                 }
             }
@@ -339,7 +340,7 @@ pub fn project_kept_base<'a>(
     //    directly from kept rows' reads (ZERO `READERS` pages read!).
     core::alloc::Layout::array::<(CellId, Name)>(total_reads)
         .map_err(|_| PagesError::Total { page: crate::pages::ROOT_PAGE, field: "projected reader bytes" })?;
-    let mut reader_pairs: SVec<'a, (CellId, Name)> = Vec::with_capacity_in(total_reads, alloc);
+    let mut reader_pairs = guarded_column(total_reads, alloc.local());
     let mut dropped_cell_cache: Map<CellId, Option<(ContentId, Gen)>, DigestState, SharedAlloc<'a>> =
         Map::new(MapOpts { hasher: DigestState, alloc, capacity: None });
     let mut kept_absent_moved_cache: Map<CellId, Gen, DigestState, SharedAlloc<'a>> =
@@ -349,7 +350,7 @@ pub fn project_kept_base<'a>(
         let is_gen = gen_reads_rows.contains(&NameKey(reader_name));
         let mut force_owe_row = false;
         for (cid, seen) in row.reads.iter_mut() {
-            reader_pairs.push((*cid, reader_name));
+            with alloc = alloc.local() { reader_pairs.push((*cid, reader_name)) };
             if is_gen {
                 // Like decode_compact_at, preserve pre-existing debt even if
                 // the stored generation alone would certify the placeholder.
@@ -429,7 +430,8 @@ pub fn project_kept_base<'a>(
         }
     }
 
-    answer.readers = Readers::from_pairs(reader_pairs, alloc);
+    answer.readers = Readers::from_cap_pairs(&mut reader_pairs, alloc);
+    drop(reader_pairs);
     if let Some(error) = stored.refusal() {
         return Err(error);
     }
@@ -529,7 +531,7 @@ mod tests {
                         Key::default()
                     } else {
                         let ss = get(sk).expect("shard").expect("shard hash");
-                        let shard = pages::decode_radix_shard(ss, shard_idx as u32, root.bits, alloc).expect("shard");
+                        let shard = pages::decode_radix_shard(ss, u32::try_from(shard_idx).expect("shard index"), root.bits, alloc).expect("shard");
                         shard.keys[slot_idx]
                     }
                 };
@@ -537,8 +539,9 @@ mod tests {
                     continue;
                 }
                 let sp = get(key).expect("page").expect("page hash");
-                let vp = VerifiedPage::open(sp, idx as u32, root.bits).expect("open page");
-                opened.insert(idx as u32, vp);
+                let idx = u32::try_from(idx).expect("page index");
+                let vp = VerifiedPage::open(sp, idx, root.bits).expect("open page");
+                opened.insert(idx, vp);
             }
             Self {
                 root,
@@ -830,6 +833,7 @@ mod tests {
         let owner_file = file_name(1);
         let owner_sig = sig_name(1, 0);
         let orphan_count = 50_000u32;
+        let orphan_len = usize::try_from(orphan_count).expect("orphan count");
         let selector = CellId { of: owner_sig, cell: cell_tag(4) };
         let defined = cell_tag(3);
 
@@ -843,7 +847,7 @@ mod tests {
             .expect("eng1");
         let fin1 = run_engine(eng1, a, |phase, tasks, buf| {
             for task in tasks {
-                let mut reads = Vec::with_capacity_in(orphan_count as usize, a);
+                let mut reads = Vec::with_capacity_in(orphan_len, a);
                 for i in 0..orphan_count {
                     let m_name = inline_name(i);
                     let digest = src(5000 + i);
@@ -878,9 +882,9 @@ mod tests {
         });
 
         let edges = 2 * u64::from(orphan_count);
-        assert_eq!(fin1.answer.readers.edges() as u64, edges);
+        assert_eq!(u64::try_from(fin1.answer.readers.edges()).expect("edge count"), edges);
         let readers = fin1.answer.readers.get(&selector).expect("shared selector");
-        assert_eq!(readers.len(), orphan_count as usize);
+        assert_eq!(readers.len(), orphan_len);
         assert!(readers.windows(2).all(|pair| pair[0] < pair[1]));
 
         // Retiring the owner must leave no row or reader edge behind.

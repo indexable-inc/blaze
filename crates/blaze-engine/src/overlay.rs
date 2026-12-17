@@ -92,7 +92,7 @@ use blaze_own::{Alloc, BTreeMap, BTreeSet, SharedAlloc, Vec};
 
 use crate::cell_table::CellTable;
 use crate::engine::{Answer, Cause, CellId, EngineError, Gen, Phase, Plant, Planned, Row, SMap, SSet, SVec, Stage};
-use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, Touched, guard_column};
+use crate::last::{BatchReads, Found, LastAnswer, LastError, LastRow, Touched, guard_column, guarded_column};
 use crate::pages::bep7::{sat_u32, sat_u64};
 use crate::readers::{NameKey, ReaderEdits, canonicalize, merge_readers, name_order};
 
@@ -1111,23 +1111,28 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// first); none for no row. The ready driver's same-stage finality walks these (ready.rs R1).
     pub fn producers_into(&self, name: Name, out: &mut SVec<'a, Name>) -> Result<(), EngineError> {
         out.clear();
+        self.visit_producers(name, |producer| out.push(producer))?;
+        out.sort_unstable();
+        out.dedup();
+        Ok(())
+    }
+
+    pub(crate) fn visit_producers(&self, name: Name, mut visit: impl FnMut(Name)) -> Result<(), EngineError> {
         if let Some(slot) = self.work.rows.get(&name) {
             if let Some(row) = slot {
                 for (id, _) in row.reads.iter() {
-                    out.push(id.of);
+                    visit(id.of);
                 }
             }
         } else if let Some(task) = self.last.task(&name) {
             if self.last_facts(task)?.is_some() {
                 if let Some(cells) = self.last.reads(task) {
                     for cell in cells {
-                        out.push(self.id_of(cell, name)?.of);
+                        visit(self.id_of(cell, name)?.of);
                     }
                 }
             }
         }
-        out.sort_unstable();
-        out.dedup();
         Ok(())
     }
 
@@ -1197,13 +1202,13 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         }
         let Some(facts) = self.last_facts(task)? else { return Ok(None) };
         let mut reads = Vec::new_in(alloc);
-        let mut stale_seen: SVec<'a, (CellId, ContentId)> = Vec::new_in(alloc);
+        let mut stale_seen = guarded_column(0, cap);
         let has_seen = if self.plant != Plant::LinearSaw && !self.stale.is_empty() {
             if let Some(seen_iter) = self.last.seen(task) {
                 for (cell, seen) in seen_iter {
                     let id = self.id_of(cell, name)?;
                     if self.stale.contains_key(&id) {
-                        stale_seen.push((id, seen));
+                        with alloc = cap { stale_seen.push((id, seen)) };
                     }
                     reads.push(id);
                 }
@@ -1357,10 +1362,9 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     fn walk<I: Iterator<Item = (L::Cell, Option<ContentId>)>>(&self, name: Name, serial: Gen, reads: I, reverse: bool) -> Result<(Option<Cause>, u32), EngineError> {
         let mut compared = 0u32;
         if reverse {
-            let mut all: SVec<'a, (L::Cell, Option<ContentId>)> = Vec::new_in(self.work.alloc);
-            for one in reads {
-                all.push(one);
-            }
+            let cap = self.work.alloc.local();
+            let mut all = guarded_column(0, cap);
+            with alloc = cap { all.extend_from_iter(reads) };
             for (cell, saw) in all.iter().rev() {
                 compared = compared.saturating_add(1);
                 if let Some(cause) = self.moved_read(name, serial, *cell, *saw)? {
@@ -1611,10 +1615,14 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// half of shadowing rule 3, which the engine completes with this request's writes
     /// (engine.rs `Engine::readers_into`).
     pub fn last_readers_into(&self, id: CellId, out: &mut SVec<'a, Name>) -> Result<(), EngineError> {
+        self.visit_last_readers(id, |name| out.push(name))
+    }
+
+    pub(crate) fn visit_last_readers(&self, id: CellId, mut visit: impl FnMut(Name)) -> Result<(), EngineError> {
         if let Some(cell) = self.last.cell(&id) {
-            let cap = Alloc::from(self.work.alloc);
+            let cap = self.work.alloc.local();
             for task in guard_column(with alloc = cap { self.last.readers(cell)? }, cap).iter() {
-                out.push(self.name_of(*task, id.of)?);
+                visit(self.name_of(*task, id.of)?);
             }
         }
         Ok(())
@@ -1648,26 +1656,32 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// for which `delta.mask.is_none() || (reader_bloom & mask) != 0` (or which has no Bloom
     /// filter attached) onto `out`.
     pub fn wake_with_mask_from_readers(&self, delta: CellDelta, candidates: &[Name], out: &mut SVec<'a, Name>) {
+        self.visit_woken_readers(delta, candidates, |reader| out.push(reader));
+    }
+
+    pub(crate) fn visit_woken_readers(&self, delta: CellDelta, candidates: &[Name], mut visit: impl FnMut(Name)) {
         let effective = delta.with_plant(self.plant);
         if effective.mask.is_none() {
-            out.extend_from_slice(candidates);
+            for &reader in candidates {
+                visit(reader);
+            }
             return;
         }
         if candidates.len() <= 8 {
             for &reader in candidates.iter() {
                 let bloom = self.reader_bloom(&effective.id, reader);
                 if effective.wakes_bloom(bloom) {
-                    out.push(reader);
+                    visit(reader);
                 }
             }
             return;
         }
-        let alloc = self.work.alloc;
-        let mut blooms: SVec<'a, Option<ModBloom>> = Vec::with_capacity_in(candidates.len(), alloc);
-        blooms.resize(candidates.len(), None);
+        let cap = self.work.alloc.local();
+        let mut blooms = guarded_column(candidates.len(), cap);
+        with alloc = cap { blooms.resize(candidates.len(), None) };
         if let Some(cell) = self.last.cell(&effective.id) {
-            let mut query_tasks: SVec<'a, L::Task> = Vec::with_capacity_in(candidates.len(), alloc);
-            let mut query_indices: SVec<'a, usize> = Vec::with_capacity_in(candidates.len(), alloc);
+            let mut query_tasks = guarded_column(candidates.len(), cap);
+            let mut query_indices = guarded_column(candidates.len(), cap);
             for (index, (&reader, slot)) in candidates.iter().zip(blooms.iter_mut()).enumerate() {
                 if let Some(&overridden) = self.work.reader_blooms.get(&(effective.id, reader)) {
                     *slot = overridden;
@@ -1677,8 +1691,8 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                     continue;
                 }
                 if let Some(task) = self.last.task(&reader) {
-                    query_tasks.push(task);
-                    query_indices.push(index);
+                    with alloc = cap { query_tasks.push(task) };
+                    with alloc = cap { query_indices.push(index) };
                 }
             }
             if !query_tasks.is_empty() {
@@ -1697,7 +1711,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         }
         for (&reader, &bloom) in candidates.iter().zip(blooms.iter()) {
             if effective.wakes_bloom(bloom) {
-                out.push(reader);
+                visit(reader);
             }
         }
     }
@@ -1708,13 +1722,16 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// ~96.5% filtering on unrelated module binding changes).
     pub fn wake_with_mask(&self, delta: CellDelta, out: &mut SVec<'a, Name>) -> Result<(), EngineError> {
         let effective = delta.with_plant(self.plant);
-        let mut readers: SVec<'a, Name> = Vec::new_in(self.work.alloc);
-        self.last_readers_into(effective.id, &mut readers)?;
-        canonicalize(&mut readers, Alloc::from(self.work.alloc), |&name| name_order(name))?;
+        let cap = self.work.alloc.local();
+        let mut readers = guarded_column(0, cap);
+        self.visit_last_readers(effective.id, |name| with alloc = cap { readers.push(name) })?;
+        canonicalize(&mut readers, cap, |&name| name_order(name))?;
         readers.dedup();
         if let Some(edits) = self.work.readers.edits_of(effective.id) {
             let stale = self.plant == Plant::ReadersStale;
-            merge_readers(&mut readers, edits.iter().filter(|&(_, added)| !stale || added), Vec::resize);
+            merge_readers(&mut *readers, edits.iter().filter(|&(_, added)| !stale || added), |v, len, name| {
+                with alloc = cap { v.resize(len, name) };
+            });
         }
         self.wake_with_mask_from_readers(delta, &readers, out);
         Ok(())
@@ -2045,7 +2062,7 @@ mod cold_apply_tests {
             file_members.push(reader);
             let mut reads: SVec<'a, (CellId, ContentId)> = Vec::new_in(alloc);
             for (di, &definer) in definers.iter().enumerate() {
-                if ((seed.wrapping_add(u64::from(r) * 7 + di as u64)) & 1) == 0 || di < 4 {
+                if ((seed.wrapping_add(u64::from(r) * 7 + sat_u64(di))) & 1) == 0 || di < 4 {
                     for sel in 0..4u8 {
                         let cid = mk_cell(definer, sel);
                         let seen = cells.get(&cid).and_then(|v| *v).map_or(ABSENT, |(d, _)| d);

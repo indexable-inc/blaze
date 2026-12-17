@@ -2222,7 +2222,7 @@ fn splitmix64(mut x: u64) -> u64 {
 }
 
 #[inline]
-fn u64_to_f64(v: u64) -> f64 {
+pub(crate) fn u64_to_f64(v: u64) -> f64 {
     const TWO_POW_32: f64 = 4_294_967_296.0;
     let [a, b, c, d, e, f, g, h] = v.to_le_bytes();
     let hi = u32::from_le_bytes([e, f, g, h]);
