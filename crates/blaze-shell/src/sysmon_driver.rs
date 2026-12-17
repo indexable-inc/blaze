@@ -248,7 +248,7 @@ pub fn lookup_or_cache_app_icon(app_bundle_path: &str) -> Option<String> {
         }
 
         // Acquire a bounded background worker slot without exceeding MAX_CONCURRENT_ICON_WORKERS.
-        let acquired = ACTIVE_ICON_WORKERS.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let acquired = ACTIVE_ICON_WORKERS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             if cur < MAX_CONCURRENT_ICON_WORKERS {
                 Some(cur + 1)
             } else {
@@ -1494,7 +1494,7 @@ mod tests {
             let mut out = Vec::new();
             out.extend_from_slice(&argc.to_ne_bytes());
             out.extend_from_slice(exec_path.as_bytes());
-            out.extend(core::iter::repeat_n(0u8, pad_nuls.max(1)));
+            out.extend(core::iter::repeat(0u8).take(pad_nuls.max(1)));
             for arg in argv {
                 out.extend_from_slice(arg.as_bytes());
                 out.push(0);
@@ -1540,7 +1540,7 @@ mod tests {
 
         // `argc` above 64 is clamped cleanly without panicking.
         let many_args: Vec<&str> = core::iter::once("/usr/bin/tool")
-            .chain(core::iter::repeat_n("x", 80))
+            .chain(core::iter::repeat("x").take(80))
             .collect();
         let buf_many = build_procargs2(100, "/usr/bin/tool", 2, &many_args, &["ENV=1"]);
         let parsed_many = parse_kern_procargs2(&buf_many);

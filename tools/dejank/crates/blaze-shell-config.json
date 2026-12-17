@@ -40,6 +40,15 @@
       "files": [
         "crates/blaze-shell-config/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H244",
+      "severity": "P1",
+      "summary": "Keep capture deadlines and project matching compatible with Stage-0.",
+      "mechanism": "Cast the range-checked i64 deadline to u64. Replace both is_none_or calls with map_or(true, ...) to keep the first rule on equal scores.",
+      "files": [
+        "crates/blaze-shell-config/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -51,6 +60,7 @@
   "conclusions": [
     "H40 added regression coverage for retained buffers and the distinction between TOML dates and quoted command strings (#3898).",
     "H190 verified the TOML limits of 64 levels and 64 MiB. No P0 or P1 findings remain.",
-    "H217 reviewed decoded TOML text, project matching and Stage-0 syntax by inspection."
+    "H217 reviewed decoded TOML text, project matching and Stage-0 syntax by inspection.",
+    "H244 static review confirmed blaze-own and blaze-toml signatures, including test allocator calls. No direct blaze-data calls or targeted Stage-0 constructs remain."
   ]
 }

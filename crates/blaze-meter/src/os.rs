@@ -7,18 +7,16 @@
 //! | user, system time | the same call, Mach units | `getrusage(RUSAGE_THREAD)` | `getrusage(RUSAGE_SELF)` | `getrusage(RUSAGE_SELF)` |
 //! | page faults | [`Why::NotPerThread`] | `getrusage(RUSAGE_THREAD)` | `getrusage(RUSAGE_SELF)` | `getrusage(RUSAGE_SELF)` |
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use crate::Reading;
-use crate::{Process, System, Why};
+use crate::{Process, Reading, System, Why};
 
 /// Both getrusage ABIs return seconds and microseconds. Clamp at the same
 /// limit as Reading::plus so a large process total cannot roll backwards.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+#[cfg(any(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")), target_os = "macos", test))]
 fn timeval_ns(sec: i64, usec: i64) -> u64 {
     (sec.max(0) as u64).saturating_mul(1_000_000_000).saturating_add((usec.max(0) as u64).saturating_mul(1_000))
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")), test))]
 fn rss_bytes(kib: i64) -> u64 {
     (kib.max(0) as u64).saturating_mul(1024)
 }
@@ -89,7 +87,7 @@ pub(crate) fn process() -> Process {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 mod perf {
     use core::cell::Cell;
 
@@ -133,7 +131,7 @@ mod perf {
 }
 
 /// `getrusage(who)` as readings, and the most resident in bytes.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 fn usage(who: blaze_sys::linux::Who) -> Result<(System, u64), Why> {
     let usage = blaze_sys::linux::getrusage(who).map_err(|errno| Why::Refused(errno.name()))?;
     let ns = |t: [i64; 2]| timeval_ns(t[0], t[1]);
@@ -160,7 +158,7 @@ fn rusage_units_and_limits() {
     assert_eq!(rss_bytes(i64::MAX), u64::MAX);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) fn thread() -> System {
     let (instructions, cycles) = perf::read();
     match usage(blaze_sys::linux::Who::Thread) {
@@ -169,7 +167,7 @@ pub(crate) fn thread() -> System {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
 pub(crate) fn process() -> Process {
     match usage(blaze_sys::linux::Who::Process) {
         Ok((system, most)) => Process { system, most_resident: Reading::Got(most) },
@@ -177,12 +175,12 @@ pub(crate) fn process() -> Process {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")), target_os = "macos")))]
 pub(crate) fn thread() -> System {
     System::none(Why::NotOnThisSystem)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")), target_os = "macos")))]
 pub(crate) fn process() -> Process {
-    Process { system: System::none(Why::NotOnThisSystem), most_resident: crate::Reading::Unavailable(Why::NotOnThisSystem) }
+    Process { system: System::none(Why::NotOnThisSystem), most_resident: Reading::Unavailable(Why::NotOnThisSystem) }
 }

@@ -65,6 +65,15 @@
         "crates/blaze-mcp/src/lib.rs",
         "crates/blaze-mcp/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H244",
+      "severity": "P1",
+      "summary": "Keep diagnostic truncation compatible with Stage-0.",
+      "mechanism": "Replace floor_char_boundary with a reverse byte scan for the last LF within the limit. LF always starts a UTF-8 character, so the slice retains only complete lines.",
+      "files": [
+        "crates/blaze-mcp/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -77,6 +86,7 @@
     "H40 covered complete LF and CRLF frames, deep results and encoding errors in PR #3898.",
     "H108 cross-crate seam audit verified JSON-RPC/MCP framing, _meta handling, nonzero RPC failure fidelity, and diagnostic coordinate parsing across blaze-mcp <-> blaze-api <-> blaze-repl (#3989).",
     "H190 verified RPC framing and JSON depth limits. No P0 or P1 findings remain.",
-    "H217 audited newline framing and Stage-0 syntax in the core. Notifications with control characters in the method remain silent. Requests with the same method receive an error with their valid ID."
+    "H217 audited newline framing and Stage-0 syntax in the core. Notifications with control characters in the method remain silent. Requests with the same method receive an error with their valid ID.",
+    "H244 static review found no signature mismatches in REPL evaluation, API RPC, allocator, data or JSON calls. Diagnostic truncation no longer requires floor_char_boundary."
   ]
 }

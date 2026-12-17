@@ -141,7 +141,7 @@ fn headless_repl() {
     let mut input = stdin.lock();
     // Match the lexer budget, allowing a trailing CRLF. Never execute a partial line.
     const MAX_LINE: usize = 8 << 20;
-    loop {
+    'commands: loop {
         // The byte limit may split a UTF-8 character in an oversized command.
         let mut bytes = Vec::new();
         match input.by_ref().take((MAX_LINE + 2) as u64).read_until(b'\n', &mut bytes) {
@@ -157,10 +157,16 @@ fn headless_repl() {
             .unwrap_or(&bytes);
         if line.len() > MAX_LINE {
             eprintln!("blaze-shell: command exceeds {MAX_LINE} bytes");
-            if !bytes.ends_with(b"\n") {
-                if let Err(error) = input.skip_until(b'\n') {
-                    eprintln!("blaze-shell: skipping oversized command: {error}");
-                    break;
+            // Reuse the bounded buffer until the entire command has been discarded.
+            while !bytes.ends_with(b"\n") {
+                bytes.clear();
+                match input.by_ref().take((MAX_LINE + 2) as u64).read_until(b'\n', &mut bytes) {
+                    Ok(0) => break 'commands,
+                    Ok(_) => {}
+                    Err(error) => {
+                        eprintln!("blaze-shell: skipping oversized command: {error}");
+                        break 'commands;
+                    }
                 }
             }
             continue;
@@ -1315,7 +1321,7 @@ mod macos_app {
     ) -> Option<HoverKind> {
         use blaze_cli_spec::explain::TokenRole;
         let alloc = Alloc::global();
-        let tokens = blaze_cli_spec::explain::tokenize_command_spans(source, alloc);
+        let tokens = blaze_sh::Scoped::new(blaze_cli_spec::explain::tokenize_command_spans(source, alloc), alloc);
         let tok = tokens
             .iter()
             .find(|t| t.start == token_start && t.end == token_end)?;
@@ -6976,7 +6982,7 @@ mod macos_app {
                                     dirty = true;
                                 } else if let Some(reg) = can_hover.then(|| composite_scene.hover_at(x, y)).flatten()
                                 {
-                                    if active_popover.as_ref().is_none_or(|cur| cur.anchor != reg.rect) {
+                                    if active_popover.as_ref().map_or(true, |cur| cur.anchor != reg.rect) {
                                         let hydrated_kind = match &reg.kind {
                                             HoverKind::FileEntry { full_path, name, icon, git_change, .. } => {
                                                 let load = if *git_change {

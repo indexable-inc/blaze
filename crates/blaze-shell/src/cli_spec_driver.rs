@@ -474,7 +474,7 @@ fn run_bounded(program: &Path, args: &[&str], timeout: Duration) -> Option<Strin
         }
         combined.push_str(&String::from_utf8_lossy(&out.stderr));
     }
-    combined.truncate(combined.floor_char_boundary(LIMIT));
+    combined.truncate(crate::editor::clamp_char_boundary(&combined, LIMIT));
     if combined.trim().is_empty() { None } else { Some(combined) }
 }
 

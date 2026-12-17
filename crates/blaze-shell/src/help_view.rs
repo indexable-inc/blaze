@@ -272,8 +272,8 @@ pub fn layout_help_doc(
             let spans = highlight(&cmd_shown, Alloc::global());
             let mut prev_b = 0usize;
             for sp in spans.iter() {
-                let s = cmd_shown.floor_char_boundary(sp.span.start as usize);
-                let e = cmd_shown.floor_char_boundary(sp.span.end as usize);
+                let s = crate::editor::clamp_char_boundary(&cmd_shown, sp.span.start as usize);
+                let e = crate::editor::clamp_char_boundary(&cmd_shown, sp.span.end as usize);
                 if s > prev_b {
                     let gap = &cmd_shown[prev_b..s];
                     scene.text(sx, ty, gap, theme::INK_2, false, false, clip_id);
@@ -515,8 +515,12 @@ pub fn layout_help_doc(
         cur_y += 4.0;
         scene.line(inner_x0, cur_y, inner_x1, cur_y, 1.0, theme::LINE_FAINT, clip_id);
         cur_y += 8.0;
+        let alloc = Alloc::global();
         for note in doc.notes.iter() {
-            let promoted = promote_single_quoted_commands_in(note.as_str(), cmd_str, Alloc::global());
+            let promoted = blaze_sh::Scoped::new(
+                promote_single_quoted_commands_in(note.as_str(), cmd_str, alloc),
+                alloc,
+            );
             let nh = layout_inline_markdown(
                 scene,
                 promoted.as_str(),

@@ -302,7 +302,12 @@ fn trigram_similarity(query_tris: &ABTreeSet<'_, [u8; 3]>, doc_tris: &ABTreeSet<
 
 /// Deterministic LLM token count estimator (`ceil(bytes / 4)`).
 pub fn estimate_tokens(text: &str) -> usize {
-    text.len().div_ceil(4)
+    tokens_for_bytes(text.len())
+}
+
+#[blaze::pure]
+fn tokens_for_bytes(bytes: usize) -> usize {
+    bytes / 4 + usize::from(bytes % 4 != 0)
 }
 
 fn is_stopword(tok: &str) -> bool {
@@ -785,7 +790,7 @@ pub fn search<'a>(
                     } else {
                         false
                     };
-                    if matches && best_seed.is_none_or(|(_, prev)| sscore > prev) {
+                    if matches && best_seed.map_or(true, |(_, prev)| sscore > prev) {
                         best_seed = Some((sid, sscore));
                     }
                 }
@@ -1061,7 +1066,8 @@ fn pack_to_budget<'a>(
         // until writing the count no longer changes its own token estimate.
         loop {
             let extra = usize::try_from(probe.used_tokens.max(1).ilog10()).map_err(|_| SearchError::BudgetRender)?;
-            let actual = rendered.len().checked_add(extra).ok_or(SearchError::BudgetRender)?.div_ceil(4);
+            let bytes = rendered.len().checked_add(extra).ok_or(SearchError::BudgetRender)?;
+            let actual = tokens_for_bytes(bytes);
             if actual == probe.used_tokens {
                 break;
             }
@@ -1126,7 +1132,7 @@ fn merge_ranked_hits<'a>(
     out
 }
 
-fn floor_char_boundary(s: &str, max_len: usize) -> usize {
+pub(crate) fn floor_char_boundary(s: &str, max_len: usize) -> usize {
     let mut idx = max_len.min(s.len());
     while idx > 0 && !s.is_char_boundary(idx) {
         idx -= 1;

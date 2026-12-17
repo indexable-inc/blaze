@@ -17,7 +17,7 @@ use blaze_git::{
     ChangeKind, Divergence, Head, PromptStyle, RepoState, StatusOpts, WorktreeKind, format_status,
 };
 use blaze_own::planted::NoPlant;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 const GIT_CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const MAX_REF_BYTES: u64 = 64 * 1024;
@@ -711,9 +711,12 @@ fn classify_changed_file_kind(abs: &Path, leaf: &str) -> &'static str {
 /// Parse `git diff --numstat` lines (`<added>\t<deleted>\t<path>`) into `path -> (added, deleted)`
 /// via the pure `#![no_std]` parser in `blaze-git-meta`.
 fn parse_git_diff_numstat(stdout: &str) -> std::collections::HashMap<String, (u32, u32)> {
-    blaze_git_meta::parse_git_diff_numstat_in(stdout, Alloc::global())
-        .into_iter()
-        .map(|(path, added, deleted)| (path.as_str().to_owned(), (added, deleted)))
+    let alloc = Alloc::global();
+    let rows = with alloc = alloc { blaze_git_meta::parse_git_diff_numstat_in(stdout) };
+    let rows = LinearGuard::new(rows, |v| v.drop_with_fn(alloc, |(path, _, _)| path.drop_with(alloc)));
+    rows.as_slice()
+        .iter()
+        .map(|(path, added, deleted)| (path.as_str().to_owned(), (*added, *deleted)))
         .collect()
 }
 
@@ -1283,8 +1286,11 @@ fn read_git_log_commits(work_tree: &Path, rev_range: &str, limit: usize) -> Vec<
         return Vec::new();
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    blaze_git_meta::parse_git_log_commits_in(&text, limit, Alloc::global())
-        .into_iter()
+    let alloc = Alloc::global();
+    let commits = with alloc = alloc { blaze_git_meta::parse_git_log_commits_in(&text, limit) };
+    let commits = LinearGuard::new(commits, |v| v.drop_with_alloc_elems(alloc));
+    commits.as_slice()
+        .iter()
         .map(|c| BranchCommit {
             short_sha: c.short_sha.as_str().to_owned(),
             time_secs: c.time_secs,
@@ -1558,7 +1564,8 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
                 return None;
             }
             let raw = String::from_utf8_lossy(&out.stdout);
-            let lines = blaze_git_meta::parse_blame_porcelain_in(&raw, 2000, alloc);
+            let lines = with alloc = alloc { blaze_git_meta::parse_blame_porcelain_in(&raw, 2000) };
+            let lines = LinearGuard::new(lines, |v| v.drop_with_alloc_elems(alloc));
             if lines.is_empty() {
                 return None;
             }
@@ -1575,7 +1582,7 @@ pub fn try_native_git_command(src: &str, cwd: &str) -> Option<blaze_sh::Value<'s
             tbl.default_grid = false;
 
             let mut author_date = commit_authors(cwd);
-            for bl in &lines {
+            for bl in lines.as_slice() {
                 let email = bl.author_email.as_str();
                 let dt_val = author_date(email, bl.full_sha.as_str(), bl.author_time_secs);
                 tbl.push_row_values(&[
@@ -2029,7 +2036,7 @@ pub fn git_ls_entry_statuses(
             for (p, _, tag) in changed {
                 if p == &repo_rel || p.starts_with(&prefix) {
                     let st = GitFileStatus::from_tag(tag);
-                    if best_dirty.is_none_or(|cur| st.severity() > cur.severity()) {
+                    if best_dirty.map_or(true, |cur| st.severity() > cur.severity()) {
                         best_dirty = Some(st);
                     }
                 }
@@ -2038,7 +2045,7 @@ pub fn git_ls_entry_statuses(
             for (p, _, tag) in changed {
                 if p == &repo_rel {
                     let st = GitFileStatus::from_tag(tag);
-                    if best_dirty.is_none_or(|cur| st.severity() > cur.severity()) {
+                    if best_dirty.map_or(true, |cur| st.severity() > cur.severity()) {
                         best_dirty = Some(st);
                     }
                 }

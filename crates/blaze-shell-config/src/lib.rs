@@ -411,7 +411,7 @@ impl<'a> UserConfig<'a> {
                         // The host adds this duration to a monotonic instant after spawning
                         // the child. Keep headroom even on signed nanosecond clocks.
                         if let Some(n) = value.as_integer().filter(|s| (1..=i64::from(u32::MAX)).contains(s)) {
-                            cfg.external_capture_deadline_secs = n.cast_unsigned();
+                            cfg.external_capture_deadline_secs = n as u64;
                         } else {
                             let bad = value.as_str().unwrap_or("<expected whole seconds in 1..=4294967295>");
                             replace_linear(&mut cfg.external_capture_deadline_rejected, Some(String::from_str(bad)))
@@ -466,7 +466,7 @@ impl<'a> UserConfig<'a> {
             if !key.contains('/') && key != "~" {
                 if cwd_leaf == key {
                     let score = 1usize;
-                    if best.is_none_or(|(s, _)| score > s) {
+                    if best.map_or(true, |(s, _)| score > s) {
                         best = Some((score, rule));
                     }
                 }
@@ -474,7 +474,7 @@ impl<'a> UserConfig<'a> {
             }
             if let Some(matched_len) = match_path_prefix(norm_cwd, key, home_trim) {
                 let score = matched_len + 100;
-                if best.is_none_or(|(s, _)| score > s) {
+                if best.map_or(true, |(s, _)| score > s) {
                     best = Some((score, rule));
                 }
             }

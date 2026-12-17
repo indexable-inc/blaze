@@ -110,10 +110,14 @@ fn this_threads_instructions_are_read_or_named() {
     }
     #[cfg(target_os = "macos")]
     assert_eq!(used.system.minor_faults, Reading::Unavailable(Why::NotPerThread));
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
     assert!(used.system.minor_faults.got().is_some());
     let process = Process::now();
-    assert!(process.system.user_ns.got().is_some_and(|ns| ns > 0));
+    if cfg!(any(target_os = "macos", all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))) {
+        assert!(process.system.user_ns.got().is_some_and(|ns| ns > 0));
+    } else {
+        assert_eq!(process.system.user_ns, Reading::Unavailable(Why::NotOnThisSystem));
+    }
 }
 
 /// A worker's tally is seen by a snapshot taken with it and only then: its adds are exactly

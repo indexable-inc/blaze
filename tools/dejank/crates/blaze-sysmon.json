@@ -44,6 +44,7 @@
     "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, and Stage-0 compatibility (#3894).",
     "H190 covered process traversal, disk rates and decimal formatting. No P0 or P1 findings remain.",
     "Known P2 limitation in lib.rs: unknown or identical second-resolution start times can hide PID reuse.",
-    "H217 static audit found no targeted Stage-0 syntax. The monitor consumes snapshots and owns no children or descriptors."
+    "H217 static audit found no targeted Stage-0 syntax. The monitor consumes snapshots and owns no children or descriptors.",
+    "H244 static audit confirmed blaze-own container, allocator, linear ownership and test APIs match. No targeted Stage-0 constructs were found."
   ]
 }

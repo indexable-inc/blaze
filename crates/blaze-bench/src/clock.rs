@@ -97,7 +97,7 @@ impl NativeClock {
                 Ok(v) => v,
                 Err(_) => return Err(ClockError::InvalidFrequency { raw: raw_freq }),
             };
-            let nominal_res = 1_000_000_000u64.div_ceil(qpf_hz).max(1);
+            let nominal_res = 1 + (1_000_000_000u64 - 1) / qpf_hz;
             let mut clock = Self { qpf_hz, resolution_ns: nominal_res };
             // Verify counter works upfront rather than failing mid-benchmark.
             let _ = clock.now_ns()?;
