@@ -117,9 +117,7 @@ impl HeapArena {
     /// `&mut self` shows no block is live.
     pub fn reset(&mut self) {
         let count = self.count.get();
-        for chunk in self.chunks.iter().take(count).skip(1).rev() {
-            self.free_chunk(chunk);
-        }
+        self.release_from(1);
         self.count.set(count.min(1));
         self.before.set(0);
         if count == 0 {
@@ -133,9 +131,18 @@ impl HeapArena {
         self.end.set(base as usize + size);
     }
 
-    /// Gives a live chunk back to the process heap and forgets it.
-    fn free_chunk(&self, chunk: &core::cell::Cell<(*mut u8, usize)>) {
-        let (base, size) = chunk.replace((core::ptr::null_mut(), 0));
+    /// Free overflow chunks first, then all but the retained inline prefix.
+    fn release_from(&mut self, keep: usize) {
+        while let Some((base, size)) = self.overflow.get_mut().pop() {
+            self.free_chunk(base, size);
+        }
+        for chunk in self.chunks.iter().take(self.count.get()).skip(keep) {
+            let (base, size) = chunk.replace((core::ptr::null_mut(), 0));
+            self.free_chunk(base, size);
+        }
+    }
+
+    fn free_chunk(&self, base: *mut u8, size: usize) {
         // SAFETY: the chunk was allocated from the process heap with this layout (`chunk_for`),
         // and no block of it is live: the caller holds `&mut self` (or is the drop).
         unsafe {
@@ -150,15 +157,30 @@ impl HeapArena {
     #[cold]
     fn chunk_for(&self, layout: Layout) -> Result<(), AllocError> {
         let count = self.count.get();
-        let slot = self.chunks.get(count).ok_or(AllocError)?;
-        let live = self.chunks.get(..count).ok_or(AllocError)?;
-        let last = live.last().map_or(self.first / 2, |chunk| chunk.get().1);
-        let need = layout.size().checked_add(layout.align()).ok_or(AllocError)?;
-        let size = last.saturating_mul(2).max(self.first).max(need);
-        let size = crate::raw::checked_align_up(size, CHUNK_ALIGN).ok_or(AllocError)?;
-        let chunk_layout = Layout::from_size_align(size, CHUNK_ALIGN).map_err(|_| AllocError)?;
-        let base = Global.allocate(chunk_layout)?.cast::<u8>().as_ptr();
-        slot.set((base, size));
+        let slot = self.chunks.get(count);
+        if slot.is_none() {
+            self.overflow.borrow_mut().try_reserve(1).map_err(|_| AllocError)?;
+        }
+        let last = self.end.get() - self.floor.get();
+        // The base is already CHUNK_ALIGN-aligned, even for an over-aligned request.
+        let padding = layout.align().saturating_sub(CHUNK_ALIGN);
+        let need = layout.size().checked_add(padding).ok_or(AllocError)?;
+        let take = |bytes: usize| -> Result<(*mut u8, usize), AllocError> {
+            let size = crate::raw::checked_align_up(bytes, CHUNK_ALIGN).ok_or(AllocError)?;
+            let chunk_layout = Layout::from_size_align(size, CHUNK_ALIGN).map_err(|_| AllocError)?;
+            let base = Global.allocate(chunk_layout)?.cast::<u8>().as_ptr();
+            Ok((base, size))
+        };
+        let preferred = preferred_chunk(self.first, last, need);
+        let (base, size) = match take(preferred) {
+            Err(_) if preferred > need => take(need)?,
+            result => result?,
+        };
+        if let Some(slot) = slot {
+            slot.set((base, size));
+        } else {
+            self.overflow.borrow_mut().push((base, size));
+        }
         self.count.set(count + 1);
         self.held.set(self.held.get() + size);
         self.before.set(self.used());
@@ -177,9 +199,7 @@ impl Default for HeapArena {
 
 impl Drop for HeapArena {
     fn drop(&mut self) {
-        for chunk in self.chunks.iter().take(self.count.get()) {
-            self.free_chunk(chunk);
-        }
+        self.release_from(0);
     }
 }
 
