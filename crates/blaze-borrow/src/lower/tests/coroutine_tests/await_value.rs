@@ -295,11 +295,11 @@ fn lowered(written: Option<Region>, opaque_out: Option<Region>, touch: bool) -> 
         }
     };
     let rec = check(&lowered.flow, alloc).expect("bounded");
-    if let Some(coarse) = lowered.coarse
-        && !rec.borrows.is_empty()
-    {
-        std::println!("written {written:?}: a finding under a stricter relation: refused {coarse:?}");
-        return (Err(coarse), w.open);
+    if let Some(coarse) = lowered.coarse {
+        if !rec.borrows.is_empty() {
+            std::println!("written {written:?}: a finding under a stricter relation: refused {coarse:?}");
+            return (Err(coarse), w.open);
+        }
     }
     let mut found: vec::Vec<String> = vec::Vec::new();
     for m in rec.moves.iter() {

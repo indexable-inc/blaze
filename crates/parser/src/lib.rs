@@ -194,7 +194,7 @@ impl TopEntryPoint {
         let _p =
             blaze_trace::info_span!(target: "blaze", "TopEntryPoint::parse", ?self, outline).entered();
         let res = if *self == Self::SourceFile && (par.is_some() || input.len() >= target) {
-            let mut output = Output::with_event_capacity(input.len() * 3);
+            let mut output = Output::with_event_capacity(input.len().saturating_mul(3));
             split::source(input, outline, target, par, &mut output);
             output
         } else {

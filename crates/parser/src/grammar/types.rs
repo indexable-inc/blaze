@@ -387,23 +387,20 @@ fn paren_or_tuple_type<S: Sink>(p: &mut Parser<'_, S>) {
     assert!(p.at(T!['(']));
     let m = p.start();
     p.bump(T!['(']);
-    let mut n_types: u32 = 0;
-    let mut trailing_comma: bool = false;
+    let has_type = !p.at(EOF) && !p.at(T![')']);
+    let mut has_comma = false;
     p.with_unions(true, |p| {
         while !p.at(EOF) && !p.at(T![')']) {
-            n_types += 1;
             type_maybe_refined(p);
-            if p.eat(T![,]) {
-                trailing_comma = true;
-            } else {
-                trailing_comma = false;
+            if !p.eat(T![,]) {
                 break;
             }
+            has_comma = true;
         }
     });
     p.expect(T![')']);
 
-    let kind = if n_types == 1 && !trailing_comma {
+    let kind = if has_type && !has_comma {
         // test paren_type
         // type T = (i32);
         PAREN_TYPE
@@ -873,25 +870,7 @@ fn const_set_arg<S: Sink>(p: &mut Parser<'_, S>) {
 fn const_set_expr<S: Sink>(p: &mut Parser<'_, S>) {
     match p.current() {
         T!['['] => {
-            let m = p.start();
-            let mut n_exprs = 0u32;
-            let mut has_semi = false;
-            p.bump(T!['[']);
-            while !p.at(EOF) && !p.at(T![']']) {
-                n_exprs += 1;
-                if expressions::expr(p).is_none() {
-                    break;
-                }
-                if n_exprs == 1 && p.eat(T![;]) {
-                    has_semi = true;
-                    continue;
-                }
-                if has_semi || (!p.at(T![']']) && !p.expect(T![,])) {
-                    break;
-                }
-            }
-            p.expect(T![']']);
-            m.complete(p, ARRAY_EXPR);
+            expressions::array_expr(p);
         }
         T![const] if p.nth_at(1, T!['{']) => {
             expressions::const_block(p);

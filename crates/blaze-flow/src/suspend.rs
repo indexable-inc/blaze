@@ -55,7 +55,7 @@ pub struct Saved<A: Allocator> {
 impl<A: Allocator> Saved<A> {
     /// Whether local `l` is saved at some suspension; a local the flow does not have is not.
     pub fn is_saved(&self, l: Local) -> bool {
-        l.index() < self.bits.len() * 64 && bits::test(&self.bits, l.index())
+        l.index() / 64 < self.bits.len() && bits::test(&self.bits, l.index())
     }
 }
 
@@ -109,6 +109,7 @@ fn zeroed<A: Allocator>(words: usize, alloc: A) -> Vec<u64, A> {
 }
 
 fn saved_with<A: Allocator + Copy>(flow: &Flow<A>, borrows: bool, want_conflicts: bool, alloc: A) -> Result<SavedPlan<A>, Bound> {
+    flow.validate()?;
     let locals = usize::try_from(flow.locals).unwrap_or(usize::MAX);
     let words = locals.div_ceil(64);
     let mut out = zeroed(words, alloc);
@@ -178,7 +179,7 @@ fn saved_with<A: Allocator + Copy>(flow: &Flow<A>, borrows: bool, want_conflicts
         return Ok(SavedPlan { saved, locals: Vec::new_in(alloc), conflicts: Vec::new_in(alloc) });
     }
     let mut saved_locals = Vec::new_in(alloc);
-    for l in (flow.args + 1)..flow.locals {
+    for l in flow.args.saturating_add(1)..flow.locals {
         let local = Local(l);
         if saved.is_saved(local) {
             saved_locals.push(local);
@@ -287,7 +288,8 @@ fn compute_conflicts<A: Allocator + Copy>(
                 StmtKind::Drop(p) => mark_live(flow.place(p).local, &ordinal, &mut cur, &mut matrix),
                 StmtKind::Activate(l) => mark_live(flow.place(flow.loan(l).place).local, &ordinal, &mut cur, &mut matrix),
                 StmtKind::Switch { on, .. } => mark_live(flow.place(on).local, &ordinal, &mut cur, &mut matrix),
-                _ => {}
+                StmtKind::Mention(_) | StmtKind::Goto(_) | StmtKind::Return
+                | StmtKind::Unreachable | StmtKind::Suspend { .. } => {}
             }
         }
     }
@@ -298,7 +300,10 @@ fn storage_step<A: Allocator>(flow: &Flow<A>, s: Stmt, row: &mut [u64]) {
     match flow.stmt(s).kind {
         StmtKind::StorageLive(l) => bits::put(row, l.index(), true),
         StmtKind::StorageDead(l) => bits::put(row, l.index(), false),
-        _ => {}
+        StmtKind::Assign { .. } | StmtKind::Call { .. } | StmtKind::Drop(_)
+        | StmtKind::Activate(_) | StmtKind::Mention(_) | StmtKind::Goto(_)
+        | StmtKind::Switch { .. } | StmtKind::Return | StmtKind::Unreachable
+        | StmtKind::Suspend { .. } => {}
     }
 }
 
@@ -419,10 +424,10 @@ fn forward<A: Allocator + Copy>(
     let pop_limit = limit.saturating_mul(blocks as u64).saturating_add(blocks as u64 + 1);
     let mut pops = 0u64;
     while let Some(rpo_rank) = worklist.pop_min() {
-        pops += 1;
-        if pops > pop_limit {
+        if pops >= pop_limit {
             return Err(Bound::Passes { what, limit });
         }
+        pops += 1;
         let b = postorder[(blocks - 1) - rpo_rank] as usize;
         let blk = Block(b as u32);
         let range = flow.blocks[b];
@@ -525,24 +530,29 @@ fn live_by_use<A: Allocator + Copy>(
 
     // Build reverse CFG CSR once in `O(B + E)` so backward worklist propagation never scans all blocks.
     let mut pred_off = Vec::with_capacity_in(blocks + 1, alloc);
-    pred_off.resize(blocks + 1, 0u32);
+    pred_off.resize(blocks + 1, 0usize);
     for b in 0..blocks {
         let range = flow.blocks[b];
         if range.end <= range.start {
             continue;
         }
         flow.for_each_succ(Stmt(range.end - 1), |t| {
-            pred_off[flow.stmt_block[t.index()].index()] += 1;
+            let count = &mut pred_off[flow.stmt_block[t.index()].index()];
+            *count = count.saturating_add(1);
         });
     }
-    let mut total_preds = 0u32;
+    let mut total_preds = 0usize;
     for c in pred_off[..blocks].iter_mut() {
-        total_preds += *c;
+        let max_edges = (isize::MAX as usize) / core::mem::size_of::<u32>();
+        total_preds = total_preds.checked_add(*c).filter(|&n| n <= max_edges).ok_or(Bound::Passes {
+            what: "suspend predecessor edges",
+            limit: max_edges as u64,
+        })?;
         *c = total_preds;
     }
     pred_off[blocks] = total_preds;
-    let mut pred_entries = Vec::with_capacity_in(total_preds as usize, alloc);
-    pred_entries.resize(total_preds as usize, 0u32);
+    let mut pred_entries = Vec::with_capacity_in(total_preds, alloc);
+    pred_entries.resize(total_preds, 0u32);
     for b in 0..blocks {
         let range = flow.blocks[b];
         if range.end <= range.start {
@@ -551,7 +561,7 @@ fn live_by_use<A: Allocator + Copy>(
         flow.for_each_succ(Stmt(range.end - 1), |t| {
             let ti = flow.stmt_block[t.index()].index();
             pred_off[ti] -= 1;
-            pred_entries[pred_off[ti] as usize] = b as u32;
+            pred_entries[pred_off[ti]] = b as u32;
         });
     }
 
@@ -582,8 +592,8 @@ fn live_by_use<A: Allocator + Copy>(
         if !rows.row_is_nonempty(blk) {
             continue;
         }
-        let p_lo = pred_off[b] as usize;
-        let p_hi = pred_off[b + 1] as usize;
+        let p_lo = pred_off[b];
+        let p_hi = pred_off[b + 1];
         for &pred in &pred_entries[p_lo..p_hi] {
             let pb = Block(pred);
             if block_live_out.union_from_other(pb, &rows, blk) {
@@ -595,15 +605,15 @@ fn live_by_use<A: Allocator + Copy>(
     let pop_limit = limit.saturating_mul(blocks as u64).saturating_add(blocks as u64 + 1);
     let mut pops = 0u64;
     while let Some(rank) = worklist.pop_min() {
-        pops += 1;
-        if pops > pop_limit {
+        if pops >= pop_limit {
             return Err(Bound::Passes { what: "live-by-use passes", limit });
         }
+        pops += 1;
         let b = postorder[rank] as usize;
         let blk = Block(b as u32);
         if rows.union_and_from(blk, &block_live_out, blk, &block_keep, blk) {
-            let p_lo = pred_off[b] as usize;
-            let p_hi = pred_off[b + 1] as usize;
+            let p_lo = pred_off[b];
+            let p_hi = pred_off[b + 1];
             for &pred in &pred_entries[p_lo..p_hi] {
                 let pb = Block(pred);
                 if block_live_out.union_from_other(pb, &rows, blk) {

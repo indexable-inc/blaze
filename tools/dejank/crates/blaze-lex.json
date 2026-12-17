@@ -43,6 +43,19 @@
         "crates/blaze-lex/src/skip.rs",
         "crates/blaze-lex/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H183",
+      "severity": "P1",
+      "summary": "Preserve token boundaries and delimiter counts across large or malformed input",
+      "mechanism": "Emit oversized tokens as UTF-8-aligned Unknown fragments, guard skip and cursor ranges, validate SIMD disagreements independently, handle prefix variants explicitly and keep unmatched counts wide until the final conversion. Bounded convenience operations saturate on overflow. Checked operations still report it.",
+      "files": [
+        "crates/blaze-lex/src/lexer.rs",
+        "crates/blaze-lex/src/lexer/first.rs",
+        "crates/blaze-lex/src/monoid.rs",
+        "crates/blaze-lex/src/skip.rs",
+        "crates/blaze-lex/src/utf8.rs"
+      ]
     }
   ],
   "open": [],
@@ -57,6 +70,8 @@
     "Downstream follow-up (outside H93 scope): thread crate edition into blaze_lex::skip_body_with (SkipOptions) in crates/blaze-zir/src/split.rs and crates/blaze-zir/src/chunk_split.rs instead of edition-unaware skip_body.",
     "Downstream follow-up (outside H93 scope): update crates/blaze-zir/src/body/fmt.rs interpolation scanning to handle nested f\"...\" and raw re#\"...\"# opaque tokens matching blaze-lex/opaque.rs.",
     "Downstream follow-up (outside H93 scope): migrate crates/blaze-cli/src/print.rs to bounded FileTokens::item_range (#3927) and audit fixed edition table sizing.",
-    "Zero open P0/P1 defects remain inside blaze-lex after Wave-3 cross-crate tuple audit (#3952)."
-  ]
+    "Zero open P0/P1 defects remain inside blaze-lex after Wave-3 cross-crate tuple audit (#3952).",
+    "H183 production-only static review found no remaining source-reachable P0/P1 within the reviewed paths. Syntax parsed with rustfmt. Type checking and runtime validation are pending Horde integration."
+  ],
+  "lane": "H183"
 }

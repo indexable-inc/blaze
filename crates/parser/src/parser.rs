@@ -155,7 +155,7 @@ impl<'t> Parser<'t> {
     }
 
     pub(crate) fn finish(self) -> (crate::scratch::Lent<Events>, Vec<Message>) {
-        (self.sink.events, self.sink.errors)
+        self.sink.into_parts()
     }
 }
 
@@ -193,7 +193,22 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// The index of the next token, as a [`Sink`] is told it.
     #[inline]
     fn at_token(&self) -> u32 {
-        self.pos as u32
+        // A single source fits in u32. A concatenation can be larger; advance
+        // reports the first unrepresentable position and never wraps it to zero.
+        u32::try_from(self.pos).unwrap_or(u32::MAX)
+    }
+
+    #[inline]
+    fn advance(&mut self, count: usize) {
+        // The grammar matched each raw token or a complete lazy block before
+        // recording it. Even the end position fits alongside the EOF padding.
+        let previous = self.pos;
+        self.pos += count;
+        debug_assert!(self.pos <= self.inp.len(), "a bump past the end of the input");
+        self.steps = 0;
+        if previous <= u32::MAX as usize && self.pos > u32::MAX as usize {
+            self.sink.error("parser token position exceeds u32".into(), u32::MAX);
+        }
     }
 
     /// Whether a bare `T is PAT` is a type here (`#![blaze::pattern_types]`).
@@ -428,9 +443,8 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// Skips the next `n_input_tokens` tokens as one lazy node of `kind`.
     pub(crate) fn bump_lazy(&mut self, kind: SyntaxKind, n_input_tokens: u32) {
         let at = self.at_token();
-        self.pos += n_input_tokens as usize;
-        self.steps = 0;
         self.sink.lazy(kind, n_input_tokens, at);
+        self.advance(n_input_tokens as usize);
     }
 
     /// Runs `parse` with every body in it parsed, in an outline too.
@@ -456,8 +470,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// Lookahead operation: returns the kind of the next nth
     /// token.
     pub(crate) fn nth(&self, n: usize) -> SyntaxKind {
-        assert!(n <= 3);
-        self.inp.kind(self.pos + n)
+        if n <= 3 { self.inp.kind(self.pos + n) } else { self.peek_kind(n) }
     }
 
     /// Lookahead for a Rust 2015 trait method parameter (`Flavor::TraitFn2015`): whether the
@@ -483,7 +496,7 @@ impl<'t, S: Sink> Parser<'t, S> {
         }
         let limit = self.inp.len();
         let mut pos = self.pos;
-        let (mut paren, mut brack, mut brace, mut angle) = (0u32, 0u32, 0u32, 0u32);
+        let (mut paren, mut brack, mut brace, mut angle) = (0usize, 0usize, 0usize, 0usize);
         while pos < limit {
             let kind = self.inp.kind(pos);
             let at_top = paren == 0 && brack == 0 && brace == 0 && angle == 0;
@@ -559,7 +572,7 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// the matching `}`. Rejects record types (`{ a: u8 }`) immediately on `:`.
     pub(crate) fn prefix_view_end(&self, brace_offset: usize) -> Option<usize> {
         let limit = self.inp.len();
-        let start = self.pos + brace_offset;
+        let start = self.pos.checked_add(brace_offset)?;
         if start >= limit || self.inp.kind(start) != T!['{'] {
             return None;
         }
@@ -585,13 +598,13 @@ impl<'t, S: Sink> Parser<'t, S> {
 
     /// Bounded token kind lookup at `self.pos + offset` (returns `EOF` past input end).
     pub(crate) fn peek_kind(&self, offset: usize) -> SyntaxKind {
-        let pos = self.pos + offset;
+        let pos = self.pos.saturating_add(offset);
         if pos < self.inp.len() { self.inp.kind(pos) } else { EOF }
     }
 
     /// Whether `self.pos + offset` is an isolated `self` (not followed by `::`).
     pub(crate) fn is_isolated_self_at(&self, offset: usize) -> bool {
-        let pos = self.pos + offset;
+        let pos = self.pos.saturating_add(offset);
         let limit = self.inp.len();
         if pos >= limit || self.inp.kind(pos) != T![self] {
             return false;
@@ -604,9 +617,9 @@ impl<'t, S: Sink> Parser<'t, S> {
 
     /// Whether `self.pos + offset` is `<ident_or_wild> :` (single `:`, not `::`).
     pub(crate) fn is_name_before_colon_at(&self, offset: usize) -> bool {
-        let pos = self.pos + offset;
+        let pos = self.pos.saturating_add(offset);
         let limit = self.inp.len();
-        if pos + 1 >= limit {
+        if pos.saturating_add(1) >= limit {
             return false;
         }
         let name = self.inp.kind(pos);
@@ -621,8 +634,8 @@ impl<'t, S: Sink> Parser<'t, S> {
 
     /// Look past a parenthesized group without rescanning nested `with` calls.
     pub(crate) fn after_paren(&mut self, offset: usize) -> SyntaxKind {
-        let open = self.pos + offset;
-        if open < self.paren_base || self.inp.kind(open) != T!['('] {
+        let open = self.pos.saturating_add(offset);
+        if open < self.paren_base || open >= self.inp.len() || self.inp.kind(open) != T!['('] {
             return EOF;
         }
         if open - self.paren_base >= self.paren_closes.len() {
@@ -765,13 +778,13 @@ impl<'t, S: Sink> Parser<'t, S> {
             T![<<=] => self.at_composite3(n, T![<], T![<], T![=]),
             T![>>=] => self.at_composite3(n, T![>], T![>], T![=]),
 
-            _ => self.inp.kind(self.pos + n) == kind,
+            _ => self.nth(n) == kind,
         }
     }
 
     /// Consume the next token if `kind` matches.
     pub(crate) fn eat(&mut self, kind: SyntaxKind) -> bool {
-        if !self.at(kind) {
+        if kind == EOF || !self.at(kind) {
             return false;
         }
         let n_raw_tokens = match kind {
@@ -820,13 +833,13 @@ impl<'t, S: Sink> Parser<'t, S> {
     }
 
     fn at_composite2(&self, n: usize, k1: SyntaxKind, k2: SyntaxKind) -> bool {
-        self.inp.kind(self.pos + n) == k1
+        self.nth(n) == k1
             && self.inp.kind(self.pos + n + 1) == k2
             && self.inp.is_joint(self.pos + n)
     }
 
     fn at_composite3(&self, n: usize, k1: SyntaxKind, k2: SyntaxKind, k3: SyntaxKind) -> bool {
-        self.inp.kind(self.pos + n) == k1
+        self.nth(n) == k1
             && self.inp.kind(self.pos + n + 1) == k2
             && self.inp.kind(self.pos + n + 2) == k3
             && self.inp.is_joint(self.pos + n)
@@ -891,9 +904,11 @@ impl<'t, S: Sink> Parser<'t, S> {
             // The node opened around `marker`'s is a step, as every started node is.
             self.step();
         }
-        marker.pos = self.sink.split_float(marker.pos, ends_in_dot, self.at_token());
-        self.pos += 1;
-        self.steps = 0;
+        // Emit any position-limit error before the split. The event driver
+        // consumes the field's Finish immediately after FloatSplitHack.
+        let at = self.at_token();
+        self.advance(1);
+        marker.pos = self.sink.split_float(marker.pos, ends_in_dot, at);
         (ends_in_dot, marker)
     }
 
@@ -905,7 +920,6 @@ impl<'t, S: Sink> Parser<'t, S> {
     /// final tree.
     pub(crate) fn bump_remap(&mut self, kind: SyntaxKind) {
         if self.nth(0) == EOF {
-            // FIXME: panic!?
             self.step();
             return;
         }
@@ -1020,10 +1034,8 @@ impl<'t, S: Sink> Parser<'t, S> {
     }
 
     fn do_bump(&mut self, kind: SyntaxKind, n_raw_tokens: u8) {
-        self.pos += n_raw_tokens as usize;
-        debug_assert!(self.pos <= self.inp.len(), "a bump past the end of the input");
-        self.steps = 0;
         self.sink.token(kind, n_raw_tokens);
+        self.advance(usize::from(n_raw_tokens));
     }
 
     pub(crate) fn current_edition(&self) -> Edition {

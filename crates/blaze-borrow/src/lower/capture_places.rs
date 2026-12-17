@@ -74,9 +74,9 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             (CaptureKind::ByValue, ClosureKind::FnOnce) => (None, false),
             (CaptureKind::ByValue, ClosureKind::FnMut) => (Some(Mutbl::Mut), true),
             (CaptureKind::ByValue, ClosureKind::Fn) => (Some(Mutbl::Not), true),
-            (CaptureKind::ByRef, _) => (Some(Mutbl::Not), false),
+            (CaptureKind::ByRef, ClosureKind::Fn | ClosureKind::FnMut | ClosureKind::FnOnce) => (Some(Mutbl::Not), false),
             (CaptureKind::ByMutRef, ClosureKind::FnOnce) => (Some(Mutbl::Mut), false),
-            (CaptureKind::ByMutRef, _) => (Some(Mutbl::Mut), true),
+            (CaptureKind::ByMutRef, ClosureKind::Fn | ClosureKind::FnMut) => (Some(Mutbl::Mut), true),
         }
     }
 
@@ -87,7 +87,8 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         }
         let p = f.base;
         let Some(&pt) = self.ck.local_ty.get(p.ix()) else { return self.refuse_pat(Form::Malformed, p) };
-        let l = Local(1 + k);
+        let Some(id) = k.checked_add(1) else { return self.refuse(Form::Bound, closure) };
+        let l = Local(id);
         let place = self.upvar_local(closure, l, TyD { wrap: through, ty: pt })?;
         if through.is_some() {
             self.upvar_places.entry(p).or_insert((place, TyD::of(pt)));
@@ -109,12 +110,13 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
 
     /// Projected captures live in the field table, indexed by environment position.
     pub(crate) fn place_upvar(&mut self, closure: ExprId, k: u32, f: EnvField, through: Option<Mutbl>) -> Result<(), Refusal> {
-        if f.start.checked_add(f.len).is_none() || self.captures_index.insert(self.ck, f, k as usize).is_none() {
+        let (Ok(index), Some(id)) = (usize::try_from(k), k.checked_add(1)) else { return self.refuse(Form::Bound, closure) };
+        if f.start.checked_add(f.len).is_none() || self.captures_index.insert(self.ck, f, index).is_none() {
             return self.refuse(Form::Malformed, closure);
         }
         let Some(pt) = f.place_ty(self.ck) else { return self.refuse(Form::Malformed, closure) };
-        let place = self.upvar_local(closure, Local(1 + k), TyD { wrap: through, ty: pt })?;
-        while self.field_places.len() < k as usize {
+        let place = self.upvar_local(closure, Local(id), TyD { wrap: through, ty: pt })?;
+        while self.field_places.len() < index {
             // Whole-binding fields before this one reach their place through `upvar_places`;
             // their slot here is never read (`place_capture_use` matches projected fields only).
             self.field_places.push(None);
@@ -133,7 +135,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
     fn projected_cover(&self, root: PatId, steps: impl Iterator<Item = Step>) -> Cover {
         let index = &self.captures_index.0;
         let mut edge = Edge::Root(root);
-        let mut taken = 0;
+        let mut taken = 0u32;
         for step in steps {
             let parent = match index.get(&edge) {
                 Some(&Node::Leaf(j)) => return Cover::Under { j, taken },
@@ -145,7 +147,8 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                 Step::Deref | Step::OverDeref => Edge::Deref(parent),
                 Step::Index => return Cover::NotCaptured,
             };
-            taken += 1;
+            let Some(next) = taken.checked_add(1) else { return Cover::Above };
+            taken = next;
         }
         let parent = match index.get(&edge) {
             Some(&Node::Leaf(j)) => return Cover::Exact(j),
@@ -153,7 +156,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             None => return Cover::NotCaptured,
         };
         if let Some(&Node::Leaf(j)) = index.get(&Edge::Deref(parent)) {
-            let f = self.env_now[j];
+            let Some(&f) = self.env_now.get(j) else { return Cover::Above };
             if let Some(ty) = f.ty_before(self.ck, taken) {
                 if matches!((self.tys.node(ty), f.how),
                     (Ok(PNode::Ref(Mutbl::Not, _)), CaptureKind::ByRef)
@@ -234,7 +237,8 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                 Cover::RefOf(j) => match self.field_places.get(j).copied().flatten() {
                     Some((_, ty, Some(m))) => {
                         let Ok(j32) = u32::try_from(j) else { return self.refuse(Form::Malformed, e) };
-                        let l = Local(1 + j32);
+                        let Some(id) = j32.checked_add(1) else { return self.refuse(Form::Bound, e) };
+                        let l = Local(id);
                         let at = self.place_of(l);
                         self.push_place(at, TyD { wrap: Some(m), ty: ty.ty });
                         return Ok(Some(skip));
@@ -271,14 +275,16 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                     let Some((place, pty, _)) = self.field_places.get(j).copied().flatten() else {
                         return self.refuse(Form::Malformed, e);
                     };
-                    (place, pty, self.env_now[j].len)
+                    let Some(field) = self.env_now.get(j) else { return self.refuse(Form::Malformed, e) };
+                    (place, pty, field.len)
                 }
                 Cover::RefOf(j) => {
                     let Some((_, pty, Some(mutbl))) = self.field_places.get(j).copied().flatten() else {
                         return self.refuse(Form::CapturePlace, e);
                     };
                     let Ok(k) = u32::try_from(j) else { return self.refuse(Form::Bound, e) };
-                    (self.place_of(Local(1 + k)), TyD { wrap: Some(mutbl), ty: pty.ty }, f.len)
+                    let Some(id) = k.checked_add(1) else { return self.refuse(Form::Bound, e) };
+                    (self.place_of(Local(id)), TyD { wrap: Some(mutbl), ty: pty.ty }, f.len)
                 }
                 Cover::Above | Cover::NotCaptured => return self.refuse(Form::CapturePlace, e),
             }

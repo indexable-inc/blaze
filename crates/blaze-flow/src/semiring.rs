@@ -75,9 +75,10 @@ impl<'a> BitMatrixMut<'a> {
     }
 }
 
-/// Number of packed words required by a row-major Boolean matrix.
+/// Number of packed words required by a row-major Boolean matrix, saturating
+/// at `usize::MAX`. No slice of `u64` can have that length.
 pub fn bit_matrix_words(rows: usize, cols: usize) -> usize {
-    rows.checked_mul(cols.div_ceil(64)).expect("bit matrix size overflow")
+    rows.saturating_mul(cols.div_ceil(64))
 }
 
 /// Allocates zeroed backing storage without storing an allocator in a matrix view.
@@ -86,6 +87,7 @@ pub fn alloc_bit_matrix<A: Allocator>(rows: usize, cols: usize, alloc: A) -> Vec
 }
 
 fn zero_words<A: Allocator>(count: usize, alloc: A) -> Vec<u64, A> {
+    assert!(core::alloc::Layout::array::<u64>(count).is_ok(), "matrix exceeds addressable storage");
     let mut words = Vec::with_capacity_in(count, alloc);
     words.resize(count, 0);
     words
@@ -180,8 +182,8 @@ pub fn apply_closure_to_rows<A: Allocator>(
     row_words: usize,
     alloc: A,
 ) -> Vec<u64, A> {
-    assert_eq!(rows.len(), closure.cols * row_words);
-    let mut result = zero_words(closure.rows * row_words, alloc);
+    assert_eq!(closure.cols.checked_mul(row_words), Some(rows.len()));
+    let mut result = zero_words(closure.rows.saturating_mul(row_words), alloc);
     multiply_rows(closure, rows, row_words, &mut result);
     result
 }
@@ -196,8 +198,8 @@ pub fn solve_gen_kill_squaring<A: Allocator + Copy>(
     fact_words: usize,
     alloc: A,
 ) -> (Vec<u64, A>, SquaringStats) {
-    assert_eq!(gen_words.len(), n * fact_words);
-    assert_eq!(trans_words.len(), n * fact_words);
+    assert_eq!(n.checked_mul(fact_words), Some(gen_words.len()));
+    assert_eq!(trans_words.len(), gen_words.len());
     let mut facts = Vec::with_capacity_in(gen_words.len(), alloc);
     facts.extend_from_slice(gen_words);
     let limit = squaring_limit(n);
@@ -206,8 +208,9 @@ pub fn solve_gen_kill_squaring<A: Allocator + Copy>(
         return (facts, SquaringStats { squaring_steps });
     }
 
-    let mut transfers = zero_words(n * n, alloc);
-    let mut next_transfers = zero_words(n * n, alloc);
+    let pairs = n.saturating_mul(n);
+    let mut transfers = zero_words(pairs, alloc);
+    let mut next_transfers = zero_words(pairs, alloc);
     let mut active_data = alloc_bit_matrix(n, n, alloc);
     let mut next_active_data = alloc_bit_matrix(n, n, alloc);
     let mut active = BitMatrixMut::new(n, n, &mut active_data);

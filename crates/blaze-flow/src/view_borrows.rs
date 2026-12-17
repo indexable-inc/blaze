@@ -36,6 +36,7 @@ pub struct ViewLoan {
 /// access violates aliasing rules against an active loan.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ViewLoanConflict {
+    /// An active or missing parent ID, or `u32::MAX` when no further IDs can be issued.
     pub existing_loan: u32,
     pub base_local: u32,
     pub overlap_field: u8,
@@ -43,6 +44,9 @@ pub struct ViewLoanConflict {
 
 impl fmt::Display for ViewLoanConflict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.existing_loan == u32::MAX {
+            return write!(f, "invalid or exhausted view loan ID on local _{}", self.base_local);
+        }
         write!(
             f,
             "view loan conflict on local _{} field {} against active loan L{}",
@@ -69,11 +73,22 @@ impl ViewLoanCounter {
         Self { next: Cell::new(0) }
     }
 
-    /// Allocate a fresh ID, panicking on exhaustion before any ID can be reused.
+    /// Allocate a fresh ID, or return the reserved `u32::MAX` on exhaustion.
     pub fn next_id(&self) -> u32 {
         let id = self.next.get();
-        self.next.set(id.checked_add(1).expect("view loan ID overflow"));
+        self.next.set(id.saturating_add(1));
         id
+    }
+
+    fn issue_id(&self, base_local: u32, mask: FieldMask) -> Result<u32, ViewLoanConflict> {
+        match self.next_id() {
+            u32::MAX => Err(ViewLoanConflict {
+                existing_loan: u32::MAX,
+                base_local,
+                overlap_field: mask.first_set().unwrap_or(0),
+            }),
+            id => Ok(id),
+        }
     }
 }
 
@@ -208,7 +223,7 @@ impl<'c, A: Allocator> ViewLoanSet<'c, A> {
                 }
             }
         }
-        let loan_id = self.counter.next_id();
+        let loan_id = self.counter.issue_id(base_local, mask)?;
         self.active.push(ActiveLoan {
             loan: ViewLoan { loan_id, base_local, mask, kind, point },
             parent: None,
@@ -329,7 +344,7 @@ impl<'c, A: Allocator> ViewLoanSet<'c, A> {
             }
         }
 
-        let loan_id = self.counter.next_id();
+        let loan_id = self.counter.issue_id(base_local, sub_mask)?;
         self.active.push(ActiveLoan {
             loan: ViewLoan { loan_id, base_local, mask: sub_mask, kind, point },
             parent: Some(parent_loan),

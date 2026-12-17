@@ -196,8 +196,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     return Ok(None);
                 }
                 let Some(abs_start) = pos_base.checked_add(start) else { return Ok(None) };
-                for j in 0..len {
-                    out.push(ImplAssocSlot::SelfPos(abs_start + j));
+                let Some(end) = abs_start.checked_add(len) else { return Ok(None) };
+                for pos in abs_start..end {
+                    out.push(ImplAssocSlot::SelfPos(pos));
                 }
             } else if let PNode::Alias { trait_: inner_tr, name: inner_name, .. } = dnode {
                 if inner_name != blaze_typeck::Name::of("Target") {
@@ -231,8 +232,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     if self.npos(inner_ty, e)? != target_len {
                         return Ok(None);
                     }
-                    for j in 0..target_len {
-                        out.push(ImplAssocSlot::SelfPos(abs_start + 1 + j));
+                    let Some(end) = abs_start.checked_add(len) else { return Ok(None) };
+                    for pos in (abs_start..end).skip(1) {
+                        out.push(ImplAssocSlot::SelfPos(pos));
                     }
                 } else if let PNode::Adt(inner_adt, _) = actual {
                     // Verify the forwarding impl's trait before entering its child frame.
@@ -493,9 +495,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             let Ok(n) = usize::try_from(own) else { return Ok(false) };
             let Some((regions, rest)) = dslots.split_at_checked(n) else { return Ok(false) };
             let Some(pos) = pos_off.checked_add(own) else { return Ok(false) };
-            for (i, &r) in regions.iter().enumerate() {
-                let Ok(i) = u32::try_from(i) else { return Ok(false) };
-                bindings.region(r, pos_off + i);
+            for (slot, &r) in (pos_off..pos).zip(regions) {
+                bindings.region(r, slot);
             }
             pos_off = pos;
             dslots = rest;
@@ -647,11 +648,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             };
             if let PNode::Param(ip) = dnode {
                 let &(start, len) = param_span.get(&ip)?;
-                if start.checked_add(len)? > self_pos_count {
+                let end = start.checked_add(len)?;
+                if end > self_pos_count {
                     return None;
                 }
-                for j in 0..len {
-                    out.push(ImplAssocSlot::SelfPos(start + j));
+                for pos in start..end {
+                    out.push(ImplAssocSlot::SelfPos(pos));
                 }
             } else {
                 schedule_output(heads, decl, dnode, &mut slots, &mut ostack, &mut out, map_reg)?;
@@ -665,9 +667,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     pub(crate) fn fmt_args_flow(&mut self, parts: &[Val], dest: Place, e: ExprId) -> Result<(), Refusal> {
         let (places, origins) = (&self.pinfo, &self.origs);
         let slots = |p: Place| {
-            let info = places.get(p.0 as usize)?;
+            let info = places.get(usize::try_from(p.0).ok()?)?;
             let end = info.start.checked_add(info.len)?;
-            origins.get(info.start as usize..end as usize)
+            origins.get(usize::try_from(info.start).ok()?..usize::try_from(end).ok()?)
         };
         let Some(d) = slots(dest) else { return self.refuse(Form::Malformed, e) };
         if d.is_empty() {
@@ -675,8 +677,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         }
         // Keep the usual single lifetime direct. A fresh one-way join for
         // multiple slots preserves reachability without tying outputs together.
-        let into = if d.len() == 1 {
-            d[0]
+        let into = if let [only] = d {
+            *only
         } else {
             let hub = self.b.origin(false);
             for &to in d {

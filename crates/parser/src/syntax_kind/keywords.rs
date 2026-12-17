@@ -215,14 +215,15 @@ const fn window2(bytes: &[u8]) -> (u64, u64) {
 /// [`window2`] of `text[start..start + len]` (`len` 2 to 15) with one 16-byte load when `text`
 /// has 16 bytes at `start`.
 #[inline(always)]
-fn window2_in(text: &[u8], start: usize, len: usize) -> (u64, u64) {
-    match text.get(start..).and_then(<[u8]>::first_chunk::<16>) {
+fn window2_in(text: &[u8], start: usize, len: usize) -> Option<(u64, u64)> {
+    let tail = text.get(start..)?;
+    match tail.first_chunk::<16>() {
         Some(sixteen) => {
             let raw = u128::from_le_bytes(*sixteen);
             let (mask_lo, mask_hi) = WINDOW2_MASKS[len];
-            ((raw as u64) & mask_lo, ((raw >> 64) as u64) & mask_hi)
+            Some(((raw as u64) & mask_lo, ((raw >> 64) as u64) & mask_hi))
         }
-        None => window2(&text[start..start + len]),
+        None => Some(window2(tail.get(..len)?)),
     }
 }
 
@@ -446,7 +447,7 @@ pub(super) fn strict_in(
     len: usize,
     edition: Edition,
 ) -> Option<SyntaxKind> {
-    if len < STRICT_LENGTHS.0 || len > STRICT_LENGTHS.1 {
+    if len < STRICT_LENGTHS.0 || len > STRICT_LENGTHS.1 || len > text.len().saturating_sub(start) {
         return None;
     }
     strict_window(window_in(text, start, len), len, edition)
@@ -530,7 +531,7 @@ pub(super) fn contextual_in(
     if len < CONTEXTUAL_LENGTHS.0 || len > CONTEXTUAL_LENGTHS.1 {
         return None;
     }
-    let (lo, hi) = window2_in(text, start, len);
+    let (lo, hi) = window2_in(text, start, len)?;
     contextual_window(lo, hi, len, edition)
 }
 

@@ -62,8 +62,8 @@ impl<'a> Iterator for Graphemes<'a> {
         let mut chars = self.rest.char_indices();
         let (_, first) = chars.next()?;
         let mut before = break_of(first);
-        // Regional indicators in a row ending at `before` (GB12, GB13).
-        let mut regionals = usize::from(before == Break::Regional);
+        // GB12, GB13 only need the parity of the regional indicator run.
+        let mut odd_regionals = before == Break::Regional;
         // GB11: `before` ends an `Extended_Pictographic Extend*` (Some(false)) or that and a ZWJ
         // (Some(true)).
         let mut pictographic = (before == Break::Pictographic).then_some(false);
@@ -81,7 +81,7 @@ impl<'a> Iterator for Graphemes<'a> {
                     Break::V => matches!(before, Break::L | Break::Lv | Break::V),
                     Break::T => matches!(before, Break::Lv | Break::V | Break::Lvt | Break::T),
                     Break::Pictographic => pictographic == Some(true),
-                    Break::Regional => regionals % 2 == 1,
+                    Break::Regional => odd_regionals,
                     Break::Any | Break::Cr | Break::Lf | Break::Control => false,
                 },
             };
@@ -89,7 +89,7 @@ impl<'a> Iterator for Graphemes<'a> {
                 end = at;
                 break;
             }
-            regionals = if after == Break::Regional { regionals + 1 } else { 0 };
+            odd_regionals = after == Break::Regional && !odd_regionals;
             pictographic = match after {
                 Break::Pictographic => Some(false),
                 Break::Extend | Break::Zwj => (pictographic == Some(false)).then_some(after == Break::Zwj),
@@ -98,7 +98,7 @@ impl<'a> Iterator for Graphemes<'a> {
             };
             before = after;
         }
-        let (cluster, rest) = self.rest.split_at(end);
+        let (cluster, rest) = self.rest.split_at_checked(end)?;
         self.rest = rest;
         Some(cluster)
     }

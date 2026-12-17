@@ -513,29 +513,21 @@ fn is_trusted_arg(text: &str) -> bool {
 /// Whether `s` is a single well-formed double-quoted string literal with at least one
 /// non-whitespace character (matching `front2/fn_attrs.rs`).
 fn is_nonempty_quoted_str(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() < 2 || bytes[0] != b'"' {
+    let mut bytes = s.bytes();
+    if bytes.next() != Some(b'"') {
         return false;
     }
-    let mut i = 1usize;
     let mut has_non_ws = false;
-    while i < bytes.len() {
-        match bytes[i] {
+    while let Some(byte) = bytes.next() {
+        match byte {
             b'\\' => {
-                i += 1;
-                if i >= bytes.len() {
+                if bytes.next().is_none() {
                     return false;
                 }
                 has_non_ws = true;
-                i += 1;
             }
-            b'"' => return i + 1 == bytes.len() && has_non_ws,
-            b => {
-                if !b.is_ascii_whitespace() {
-                    has_non_ws = true;
-                }
-                i += 1;
-            }
+            b'"' => return has_non_ws && bytes.next().is_none(),
+            b => has_non_ws |= !b.is_ascii_whitespace(),
         }
     }
     false

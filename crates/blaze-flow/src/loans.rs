@@ -50,12 +50,13 @@ fn access(place: Place, write: bool, deep: bool) -> Access {
 
 /// Calls `f` on every access statement `s` makes, at its Start.
 pub fn for_each_access<A: Allocator>(flow: &Flow<A>, s: Stmt, mut f: impl FnMut(Access)) {
+    let Some(stmt) = flow.stmts.get(s.index()) else { return };
     let operand = |o: Operand, f: &mut dyn FnMut(Access)| match o {
         Operand::Copy(p) => f(access(p, false, true)),
         Operand::Move(p) => f(access(p, true, true)),
         Operand::Const => {}
     };
-    match flow.stmt(s).kind {
+    match stmt.kind {
         StmtKind::Assign { dest, value } => {
             if let Some((place, _)) = flow.raw_address(s) {
                 for pointer in flow.deref_pointers(place) {
@@ -83,10 +84,16 @@ pub fn for_each_access<A: Allocator>(flow: &Flow<A>, s: Stmt, mut f: impl FnMut(
             }
             f(access(dest, true, false));
         }
-        StmtKind::StorageDead(l) => f(access(flow.local_place(l), true, false)),
+        StmtKind::StorageDead(l) => {
+            if let Some(&place) = flow.local_places.get(l.index()) {
+                f(access(place, true, false));
+            }
+        }
         StmtKind::Drop(p) => f(Access { place: p, write: true, deep: true, drop: true, except: None }),
         StmtKind::Activate(l) => {
-            f(Access { place: flow.loan(l).place, write: true, deep: true, drop: false, except: Some(l) })
+            if let Some(loan) = flow.loans.get(l.index()) {
+                f(Access { place: loan.place, write: true, deep: true, drop: false, except: Some(l) });
+            }
         }
         StmtKind::Switch { on, .. } => f(access(on, false, false)),
         // A `Mention` reads nothing (the Reference, "Wildcard pattern"): no access, so no loan
@@ -127,20 +134,28 @@ fn has_empty_field_mask<A: Allocator>(flow: &Flow<A>, p: Place) -> bool {
         return false;
     }
     let mut cur = p;
-    loop {
-        let row = flow.place(cur);
+    while let Some(row) = flow.places.get(cur.index()) {
         if matches!(row.proj, Some(Proj::Fields(m)) if flow.field_mask(m).is_empty()) {
             return true;
         }
-        let Some(parent) = row.parent else { return false };
+        let Some(parent) = row.parent else { break };
+        if parent.index() >= cur.index() {
+            break;
+        }
         cur = parent;
     }
+    false
 }
 
 /// Places `a` (shallow or not) and `b` (shallow or not) overlap: one is a prefix of the other,
 /// distinct fields and variants are disjoint, a shallow side does not reach through a `Deref`.
 pub fn overlap<A: Allocator>(flow: &Flow<A>, a: Place, a_shallow: bool, b: Place, b_shallow: bool) -> bool {
-    let (ra, rb) = (flow.place(a), flow.place(b));
+    let (Some(ra), Some(rb)) = (flow.places.get(a.index()), flow.places.get(b.index())) else {
+        return true;
+    };
+    if ra.depth as usize > a.index() || rb.depth as usize > b.index() {
+        return true;
+    }
     if ra.local != rb.local {
         return false;
     }
@@ -181,10 +196,16 @@ pub fn overlap<A: Allocator>(flow: &Flow<A>, a: Place, a_shallow: bool, b: Place
 /// is mutable or an activated two-phase loan (RFC 2025: reserved "acts exactly like a shared
 /// borrow").
 pub fn conflicts<A: Allocator>(flow: &Flow<A>, l: Loan, a: Access, activated: bool) -> bool {
+    let Some(row) = flow.loans.get(l.index()) else { return true };
+    let (Some(ra), Some(rb)) = (flow.places.get(row.place.index()), flow.places.get(a.place.index())) else {
+        return true;
+    };
+    if ra.depth as usize > row.place.index() || rb.depth as usize > a.place.index() {
+        return true;
+    }
     if a.except == Some(l) {
         return false;
     }
-    let row = flow.loan(l);
     if !a.write
         && !(row.kind == BorrowKind::Mut
             || row.kind == BorrowKind::Out
@@ -200,7 +221,6 @@ pub fn conflicts<A: Allocator>(flow: &Flow<A>, l: Loan, a: Access, activated: bo
     // 2. Dropping a value without a `Drop` impl (and whose intermediate fields up to the deref
     //    have no `Drop` impl) never accesses behind a `&`/`&mut` `Proj::Deref` (`Proj::DerefBox`
     //    still conflicts because dropping `Box` frees its referent).
-    let (ra, rb) = (flow.place(row.place), flow.place(a.place));
     if ra.local == rb.local && rb.depth < ra.depth
         && overlap(flow, flow.ancestor(row.place, rb.depth), false, a.place, false)
     {
@@ -228,8 +248,11 @@ pub fn conflicts<A: Allocator>(flow: &Flow<A>, l: Loan, a: Access, activated: bo
 /// `loan_killed_at(l, Start(s))`: "a prefix of the path borrowed in loan `loan` is
 /// assigned/overwritten at the point".
 pub fn kills<A: Allocator>(flow: &Flow<A>, s: Stmt, l: Loan) -> bool {
-    if let StmtKind::Assign { dest, .. } | StmtKind::Call { dest, .. } = flow.stmt(s).kind {
-        flow.is_prefix(dest, flow.loan(l).place)
+    let (Some(stmt), Some(loan)) = (flow.stmts.get(s.index()), flow.loans.get(l.index())) else {
+        return false;
+    };
+    if let StmtKind::Assign { dest, .. } | StmtKind::Call { dest, .. } = stmt.kind {
+        flow.is_prefix(dest, loan.place)
     } else {
         false
     }
@@ -378,8 +401,9 @@ impl<A: Allocator> LiveFacts<A> {
     #[inline]
     fn is_ol_live<B: Allocator>(&self, flow: &Flow<B>, p: Point, oi: usize) -> bool {
         let s = p.stmt();
-        let b = flow.stmt_block[s.index()];
-        let block_end = flow.blocks[b.index()].end;
+        let Some(&b) = flow.stmt_block.get(s.index()) else { return true };
+        let Some(block) = flow.blocks.get(b.index()) else { return true };
+        let block_end = block.end;
         let evs = self.ol_events.row(oi);
         let idx = evs.partition_point(|&e| (e & EVENT_STMT_MASK) < s.0);
         let cross_out = || {
@@ -407,8 +431,9 @@ impl<A: Allocator> LiveFacts<A> {
 
     #[inline]
     fn is_dl_live<B: Allocator>(&self, flow: &Flow<B>, init: &Inits<A>, p: Point, di: usize) -> bool {
-        let b = flow.stmt_block[p.stmt().index()];
-        if !init.reached[b.index()] {
+        let Some(&b) = flow.stmt_block.get(p.stmt().index()) else { return true };
+        let Some(&reached) = init.reached.get(b.index()) else { return true };
+        if !reached {
             return false;
         }
         let ci = self.dl_to_cross[di];
@@ -456,11 +481,13 @@ impl<A: Allocator> ActiveFacts<A> {
         if al == u32::MAX {
             return false;
         }
-        let b = flow.stmt_block[s.index()];
-        if !self.reached[b.index()] {
+        let Some(&b) = flow.stmt_block.get(s.index()) else { return true };
+        let Some(&reached) = self.reached.get(b.index()) else { return true };
+        if !reached {
             return false;
         }
-        let start = flow.blocks[b.index()].start;
+        let Some(block) = flow.blocks.get(b.index()) else { return true };
+        let start = block.start;
         if s.0 > start {
             let evs = self.events.row(al as usize);
             let end = evs.partition_point(|&e| (e & EVENT_STMT_MASK) < s.0);
@@ -477,6 +504,7 @@ impl<A: Allocator> ActiveFacts<A> {
 
 /// What both tiers read: origins live at each point, and two-phase loans activated on entry.
 pub struct Facts<A: Allocator> {
+    statements: usize,
     live: LiveFacts<A>,
     active: ActiveFacts<A>,
     liveness_squaring_steps: usize,
@@ -499,6 +527,9 @@ impl<A: Allocator> Facts<A> {
         let oi = origin.index();
         if oi >= flow.placeholder.len() || p.stmt().index() >= flow.stmts.len() {
             return false;
+        }
+        if self.statements != flow.stmts.len() {
+            return true;
         }
         if flow.placeholder[oi] {
             return true;
@@ -531,7 +562,7 @@ impl<A: Allocator> Facts<A> {
     /// `Start(s)`, or `None` if it may be live across block boundaries.
     pub(crate) fn origin_start_bounds<B: Allocator>(&self, flow: &Flow<B>, origin: Origin) -> Option<(u32, u32)> {
         let oi = origin.index();
-        if oi >= flow.placeholder.len() || flow.placeholder[oi] {
+        if self.statements != flow.stmts.len() || oi >= flow.placeholder.len() || flow.placeholder[oi] {
             return None;
         }
         if !self.live.dl_by_origin.row(oi).is_empty() {
@@ -569,7 +600,8 @@ impl<A: Allocator> Facts<A> {
 
 /// Compact CSR grouping of `(row_key, value)` pairs, built in two linear passes.
 struct Csr<T, A: Allocator> {
-    offsets: Vec<u32, A>,
+    // A local can occur at every statement. Total events need not fit in a statement ID.
+    offsets: Vec<usize, A>,
     entries: Vec<T, A>,
 }
 
@@ -584,13 +616,13 @@ impl<T: Copy, A: Allocator + Copy> Csr<T, A> {
         alloc: A,
     ) -> Self {
         let mut offsets = Vec::with_capacity_in(rows + 1, alloc);
-        offsets.resize(rows + 1, 0u32);
+        offsets.resize(rows + 1, 0usize);
         let mut entries = Vec::with_capacity_in(iter.len(), alloc);
         for (k, v) in iter.clone() {
             offsets[k] += 1;
             entries.push(v);
         }
-        let mut end = 0u32;
+        let mut end = 0usize;
         for c in offsets[..rows].iter_mut() {
             end += *c;
             *c = end;
@@ -598,7 +630,7 @@ impl<T: Copy, A: Allocator + Copy> Csr<T, A> {
         offsets[rows] = end;
         for (k, v) in iter {
             offsets[k] -= 1;
-            entries[offsets[k] as usize] = v;
+            entries[offsets[k]] = v;
         }
         Self { offsets, entries }
     }
@@ -607,10 +639,10 @@ impl<T: Copy, A: Allocator + Copy> Csr<T, A> {
 impl<T, A: Allocator> Csr<T, A> {
     #[inline]
     fn row(&self, key: usize) -> &[T] {
-        if key + 1 >= self.offsets.len() {
+        if key >= self.offsets.len().saturating_sub(1) {
             return &[];
         }
-        &self.entries[self.offsets[key] as usize..self.offsets[key + 1] as usize]
+        &self.entries[self.offsets[key]..self.offsets[key + 1]]
     }
 }
 
@@ -620,12 +652,12 @@ impl<T, A: Allocator> Csr<T, A> {
 /// - `mut_words` marks `Mut | Out | TwoPhase` loans so read accesses (`!a.write`) test
 ///   `(active_words[w] & mut_words[w]) != 0` and skip 64 `Shared` loans per CPU instruction.
 pub(super) struct LocalLoanBitTable<A: Allocator> {
-    loan_offsets: Vec<u32, A>,
+    loan_offsets: Vec<usize, A>,
     loans: Vec<Loan, A>,
-    word_offsets: Vec<u32, A>,
+    word_offsets: Vec<usize, A>,
     active_words: Vec<u64, A>,
     mut_words: Vec<u64, A>,
-    issue_events: Vec<(u32, u32, u64), A>,
+    issue_events: Vec<(u32, usize, u64), A>,
 }
 
 impl<A: Allocator + Copy> LocalLoanBitTable<A> {
@@ -638,14 +670,15 @@ impl<A: Allocator + Copy> LocalLoanBitTable<A> {
         let locals = flow.locals as usize;
         let csr = Csr::from_iter(locals, long_loans.iter().copied(), alloc);
         let mut word_offsets = Vec::with_capacity_in(locals + 1, alloc);
-        word_offsets.push(0u32);
-        let mut total_words = 0u32;
+        word_offsets.push(0usize);
+        let mut total_words = 0usize;
         for loc in 0..locals {
             let cnt = csr.row(loc).len();
-            total_words = total_words.saturating_add(cnt.div_ceil(64) as u32);
+            // Each nonempty word accounts for at least one distinct loan slot.
+            total_words += cnt.div_ceil(64);
             word_offsets.push(total_words);
         }
-        let tw = total_words as usize;
+        let tw = total_words;
         let mut active_words = Vec::with_capacity_in(tw, alloc);
         active_words.resize(tw, 0u64);
         let mut mut_words = Vec::with_capacity_in(tw, alloc);
@@ -656,7 +689,7 @@ impl<A: Allocator + Copy> LocalLoanBitTable<A> {
             if row.is_empty() {
                 continue;
             }
-            let wbase = word_offsets[loc] as usize;
+            let wbase = word_offsets[loc];
             for (slot, &loan) in row.iter().enumerate() {
                 let w = wbase + (slot / 64);
                 let bit = 1u64 << (slot % 64);
@@ -665,7 +698,7 @@ impl<A: Allocator + Copy> LocalLoanBitTable<A> {
                     mut_words[w] |= bit;
                 }
                 if increasing {
-                    issue_events.push((lrow.at.0, w as u32, bit));
+                    issue_events.push((lrow.at.0, w, bit));
                 } else {
                     active_words[w] |= bit;
                 }
@@ -690,23 +723,23 @@ impl<A: Allocator + Copy> LocalLoanBitTable<A> {
             if at >= stmt_idx {
                 break;
             }
-            self.active_words[w as usize] |= bit;
+            self.active_words[w] |= bit;
             *cursor += 1;
         }
     }
 
     #[inline]
     pub(super) fn clear_slot(&mut self, local: usize, slot: usize) {
-        let w = self.word_offsets[local] as usize + (slot / 64);
+        let w = self.word_offsets[local] + (slot / 64);
         self.active_words[w] &= !(1u64 << (slot % 64));
     }
 
     #[inline]
     pub(super) fn word_count(&self, local: usize) -> usize {
-        if local + 1 >= self.word_offsets.len() {
+        if local >= self.word_offsets.len().saturating_sub(1) {
             return 0;
         }
-        (self.word_offsets[local + 1] - self.word_offsets[local]) as usize
+        self.word_offsets[local + 1] - self.word_offsets[local]
     }
 
     /// Calls `f(slot, loan)` for every candidate loan on `local` whose bit is set in
@@ -718,15 +751,15 @@ impl<A: Allocator + Copy> LocalLoanBitTable<A> {
         write: bool,
         mut f: impl FnMut(usize, Loan) -> bool,
     ) {
-        if local + 1 >= self.word_offsets.len() {
+        if local >= self.word_offsets.len().saturating_sub(1) {
             return;
         }
-        let wstart = self.word_offsets[local] as usize;
-        let wend = self.word_offsets[local + 1] as usize;
+        let wstart = self.word_offsets[local];
+        let wend = self.word_offsets[local + 1];
         if wstart == wend {
             return;
         }
-        let lbase = self.loan_offsets[local] as usize;
+        let lbase = self.loan_offsets[local];
         let active = &self.active_words[wstart..wend];
         let muts = &self.mut_words[wstart..wend];
         for (wi, &aw) in active.iter().enumerate() {
@@ -814,30 +847,33 @@ fn step_tracked_init<A: Allocator>(
     });
 }
 
-fn build_block_preds<A: Allocator + Copy>(flow: &Flow<A>, nb: usize, alloc: A) -> Csr<u32, A> {
+fn build_block_preds<A: Allocator + Copy>(flow: &Flow<A>, nb: usize, alloc: A) -> Result<Csr<u32, A>, Bound> {
     let mut pred_off = Vec::with_capacity_in(nb + 1, alloc);
-    pred_off.resize(nb + 1, 0u32);
+    pred_off.resize(nb + 1, 0usize);
     for b in 0..nb {
         flow.for_each_block_succ(Block(b as u32), |tb| {
-            pred_off[tb.index()] += 1;
+            let count = &mut pred_off[tb.index()];
+            *count = count.saturating_add(1);
         });
     }
-    let mut total_edges = 0u32;
+    let mut total_edges = 0usize;
+    let limit = isize::MAX as usize / core::mem::size_of::<u32>();
     for c in pred_off[..nb].iter_mut() {
-        total_edges += *c;
+        total_edges = total_edges.checked_add(*c).filter(|&n| n <= limit)
+            .ok_or(Bound::Passes { what: "predecessor entries", limit: limit as u64 })?;
         *c = total_edges;
     }
     pred_off[nb] = total_edges;
-    let mut pred_entries = Vec::with_capacity_in(total_edges as usize, alloc);
-    pred_entries.resize(total_edges as usize, 0u32);
+    let mut pred_entries = Vec::with_capacity_in(total_edges, alloc);
+    pred_entries.resize(total_edges, 0u32);
     for b in 0..nb {
         flow.for_each_block_succ(Block(b as u32), |tb| {
             let ti = tb.index();
             pred_off[ti] -= 1;
-            pred_entries[pred_off[ti] as usize] = b as u32;
+            pred_entries[pred_off[ti]] = b as u32;
         });
     }
-    Csr { offsets: pred_off, entries: pred_entries }
+    Ok(Csr { offsets: pred_off, entries: pred_entries })
 }
 
 /// Backward liveness of cross-block origin-bearing locals, and origin liveness from it (RFC 2094:
@@ -862,6 +898,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
 
     if n == 0 || nb == 0 {
         return Ok(Facts {
+            statements: n,
             live: LiveFacts::empty_in(alloc),
             active: ActiveFacts::empty_in(alloc),
             liveness_squaring_steps: 0,
@@ -876,6 +913,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
     // Fast exit when there are neither origins nor two-phase activations to solve.
     if o == 0 && !has_activate {
         return Ok(Facts {
+            statements: n,
             live: LiveFacts::empty_in(alloc),
             active: ActiveFacts::empty_in(alloc),
             liveness_squaring_steps: 0,
@@ -982,7 +1020,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
             // Build per-`ol` sorted statement event CSR (at most one entry per `(oi, stmt)`,
             // with `EVENT_FLAG` set for Use/UseAndDef and clear for pure Def).
             let mut ev_off = Vec::with_capacity_in(ol + 1, alloc);
-            ev_off.resize(ol + 1, 0u32);
+            ev_off.resize(ol + 1, 0usize);
             let mut seen_stmt = Vec::with_capacity_in(ol, alloc);
             seen_stmt.resize(ol, u32::MAX);
             for s in 0..n {
@@ -1003,14 +1041,16 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                     }
                 }
             }
-            let mut total_ev = 0u32;
+            let mut total_ev = 0usize;
+            let limit = isize::MAX as usize / core::mem::size_of::<u32>();
             for c in ev_off[..ol].iter_mut() {
-                total_ev += *c;
+                total_ev = total_ev.checked_add(*c).filter(|&n| n <= limit)
+                    .ok_or(Bound::Passes { what: "liveness events", limit: limit as u64 })?;
                 *c = total_ev;
             }
             ev_off[ol] = total_ev;
-            let mut ev_entries = Vec::with_capacity_in(total_ev as usize, alloc);
-            ev_entries.resize(total_ev as usize, 0u32);
+            let mut ev_entries = Vec::with_capacity_in(total_ev, alloc);
+            ev_entries.resize(total_ev, 0u32);
             seen_stmt.fill(u32::MAX);
             // Reverse iteration with decrementing offsets keeps each row strictly ascending by `stmt`.
             for s in (0..n).rev() {
@@ -1022,7 +1062,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         let oiu = oi as usize;
                         seen_stmt[oiu] = su;
                         ev_off[oiu] -= 1;
-                        ev_entries[ev_off[oiu] as usize] = su | EVENT_FLAG;
+                        ev_entries[ev_off[oiu]] = su | EVENT_FLAG;
                     }
                 });
                 if let Some(d) = stmt_def(flow, stmt) {
@@ -1031,7 +1071,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         let oiu = oi as usize;
                         seen_stmt[oiu] = su;
                         ev_off[oiu] -= 1;
-                        ev_entries[ev_off[oiu] as usize] = su;
+                        ev_entries[ev_off[oiu]] = su;
                     }
                 }
             }
@@ -1062,7 +1102,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
 
             let mut block_preds: Option<Csr<u32, A>> = None;
             if cross_ol > 0 {
-                let preds = build_block_preds(flow, nb, alloc);
+                let preds = build_block_preds(flow, nb, alloc)?;
                 // Block-grain backward liveness over cross-block origin-bearing locals:
                 // `live_in(b) = block_use(b) | (live_out(b) & block_trans(b))`, where
                 // `live_out(b)` is the union of the successor blocks' `live_in` rows.
@@ -1085,10 +1125,11 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                 }
                 if square {
                     let words = block_live_in.words();
-                    let mut generated = Vec::with_capacity_in(nb * words, alloc);
-                    let mut trans = Vec::with_capacity_in(nb * words, alloc);
-                    generated.resize(nb * words, 0);
-                    trans.resize(nb * words, 0);
+                    let cells = nb.checked_mul(words)
+                        .filter(|&n| n <= isize::MAX as usize / core::mem::size_of::<u64>())
+                        .ok_or(Bound::InvalidFlow { table: "liveness squaring matrix" })?;
+                    let mut generated = Vec::from_elem_in(0, cells, alloc);
+                    let mut trans = Vec::from_elem_in(0, cells, alloc);
                     for b in 0..nb {
                         let blk = Block(b as u32);
                         block_live_in.copy_row_into(blk, &mut generated[b * words..(b + 1) * words]);
@@ -1194,7 +1235,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
 
                 let preds = match block_preds {
                     Some(preds) => preds,
-                    None => build_block_preds(flow, nb, alloc),
+                    None => build_block_preds(flow, nb, alloc)?,
                 };
 
                 let mut block_d_in = BlockBits::new_in(flow, dl, alloc);
@@ -1611,25 +1652,25 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                 (ai != u32::MAX).then_some((ai as usize, active))
             };
             let mut ev_off = Vec::with_capacity_in(al + 1, alloc);
-            ev_off.resize(al + 1, 0u32);
+            ev_off.resize(al + 1, 0usize);
             for s in 0..n {
                 if let Some((ai, _)) = activation_event(Stmt(s as u32)) {
                     ev_off[ai] += 1;
                 }
             }
-            let mut total_ev = 0u32;
+            let mut total_ev = 0usize;
             for c in ev_off[..al].iter_mut() {
                 total_ev += *c;
                 *c = total_ev;
             }
             ev_off[al] = total_ev;
-            let mut ev_entries = Vec::with_capacity_in(total_ev as usize, alloc);
-            ev_entries.resize(total_ev as usize, 0u32);
+            let mut ev_entries = Vec::with_capacity_in(total_ev, alloc);
+            ev_entries.resize(total_ev, 0u32);
             for s in (0..n).rev() {
                 let su = s as u32;
                 if let Some((ai, active)) = activation_event(Stmt(su)) {
                     ev_off[ai] -= 1;
-                    ev_entries[ev_off[ai] as usize] = if active { su | EVENT_FLAG } else { su };
+                    ev_entries[ev_off[ai]] = if active { su | EVENT_FLAG } else { su };
                 }
             }
             let events = Csr { offsets: ev_off, entries: ev_entries };
@@ -1653,10 +1694,11 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
 
                 // Solve for block exits using predecessor edges. Unreachable block generators
                 // must stay zero because the ordinary activation solver starts at entry.
-                let mut generated = Vec::with_capacity_in(nb * words, alloc);
-                let mut trans = Vec::with_capacity_in(nb * words, alloc);
-                generated.resize(nb * words, 0);
-                trans.resize(nb * words, u64::MAX);
+                let cells = nb.checked_mul(words)
+                    .filter(|&n| n <= isize::MAX as usize / core::mem::size_of::<u64>())
+                    .ok_or(Bound::InvalidFlow { table: "activation squaring matrix" })?;
+                let mut generated = Vec::from_elem_in(0, cells, alloc);
+                let mut trans = Vec::from_elem_in(u64::MAX, cells, alloc);
                 for ai in 0..al {
                     for &event in events.row(ai) {
                         let b = flow.stmt_block[(event & EVENT_STMT_MASK) as usize].index();
@@ -1723,7 +1765,7 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
             active = ActiveFacts { loan_to_al, reached, block_active, events };
         }
     }
-    Ok(Facts { live, active, liveness_squaring_steps, activation_squaring_steps, init })
+    Ok(Facts { statements: n, live, active, liveness_squaring_steps, activation_squaring_steps, init })
 }
 
 #[cfg(test)]
@@ -1836,6 +1878,9 @@ fn cyclic_facts_match_worklist_at_every_point() {
 
 /// Statement `s` invalidates loan `l` at its Start.
 pub fn invalidated<A: Allocator>(flow: &Flow<A>, facts: &Facts<A>, s: Stmt, l: Loan) -> bool {
+    if s.index() >= flow.stmts.len() || l.index() >= flow.loans.len() {
+        return true;
+    }
     let activated = facts.is_active(flow, s, l);
     let mut hit = false;
     for_each_access(flow, s, |a| hit |= conflicts(flow, l, a, activated));
@@ -1909,7 +1954,7 @@ pub enum LocalBorrowState {
 /// One index per DropWith flow. Origin reachability and CFG reachability
 /// run consecutively, so they can share a queue and generation marks.
 pub struct LocalBorrowQueries<'f, A: Allocator> {
-    flow: &'f Flow<A>,
+    flow: Option<&'f Flow<A>>,
     by_local: Csr<Loan, A>,
     subsets: Csr<Origin, A>,
     walk: LinearGuard<WalkStorage<A>, fn(WalkStorage<A>)>,
@@ -1922,12 +1967,17 @@ impl<'f, A: Allocator + Copy> LocalBorrowQueries<'f, A> {
     /// Index the immutable flow once. Repeated edges need no sorting or
     /// deduplication because the walk only queues an unseen vertex.
     pub fn new(flow: &'f Flow<A>, alloc: A) -> Self {
-        let by_local = Csr::from_iter(flow.locals as usize, flow.loans.iter().enumerate().map(|(i, row)| {
-            (flow.place(row.place).local.index(), Loan(i as u32))
-        }), alloc);
-        let subsets = Csr::from_iter(flow.origins as usize, flow.subsets.iter().map(|&(_, a, b)| (a.index(), b)), alloc);
+        let (flow, by_local, subsets, len) = match flow.validate() {
+            Ok(()) => {
+                let by_local = Csr::from_iter(flow.locals as usize, flow.loans.iter().enumerate().map(|(i, row)| {
+                    (flow.place(row.place).local.index(), Loan(i as u32))
+                }), alloc);
+                let subsets = Csr::from_iter(flow.origins as usize, flow.subsets.iter().map(|&(_, a, b)| (a.index(), b)), alloc);
+                (Some(flow), by_local, subsets, flow.stmts.len().max(flow.origins as usize))
+            }
+            Err(_) => (None, Csr::empty_in(alloc), Csr::empty_in(alloc), 0),
+        };
         let erased = Erased::new(alloc);
-        let len = flow.stmts.len().max(flow.origins as usize);
         let storage = with alloc = erased.handle() { Soa::from_elem((0u32, 0u32), len) };
         let release: fn(WalkStorage<A>) = |(storage, alloc)| {
             storage.drop_with(Erased::new(alloc).handle());
@@ -1939,9 +1989,10 @@ impl<'f, A: Allocator + Copy> LocalBorrowQueries<'f, A> {
     /// A loan must both reach a live origin and reach the statement without
     /// being killed. Neither walk allocates or retains answers across points.
     pub fn local_borrow_state(&mut self, facts: &Facts<A>, s: Stmt, local: Local) -> LocalBorrowState {
-        let flow = self.flow;
-        if s.index() >= flow.stmts.len() {
-            return LocalBorrowState::Unborrowed;
+        // A malformed query cannot establish unique access for a DropWith binding.
+        let Some(flow) = self.flow else { return LocalBorrowState::MutablyBorrowed };
+        if s.index() >= flow.stmts.len() || local.0 >= flow.locals || facts.statements != flow.stmts.len() {
+            return LocalBorrowState::MutablyBorrowed;
         }
         let at = Point::start(s);
         let mut state = LocalBorrowState::Unborrowed;
@@ -2057,6 +2108,27 @@ impl<'a> Walk<'a> {
 /// finding, one sort of the subset edges' endpoints and one forward walk of the statements per
 /// holding local: findings are few, and nothing is computed for a body without one.
 pub fn loan_parts<A: Allocator + Copy>(
+    flow: &Flow<A>,
+    facts: &Facts<A>,
+    borrows: &[BorrowFinding],
+    alloc: A,
+) -> Vec<LoanParts, A> {
+    // Diagnostic enrichment only. Keep the original findings intact when foreign
+    // IDs cannot be resolved to places or spans in this body.
+    if flow.validate().is_err() || facts.statements != flow.stmts.len()
+        || borrows.iter().any(|finding| match finding {
+            BorrowFinding::Invalidated { at, loan, .. } => {
+                at.stmt().index() >= flow.stmts.len() || loan.index() >= flow.loans.len()
+            }
+            BorrowFinding::UnprovenOutlives { .. } => false,
+        })
+    {
+        return Vec::new_in(alloc);
+    }
+    loan_parts_validated(flow, facts, borrows, alloc)
+}
+
+pub(crate) fn loan_parts_validated<A: Allocator + Copy>(
     flow: &Flow<A>,
     facts: &Facts<A>,
     borrows: &[BorrowFinding],
@@ -2307,6 +2379,10 @@ pub fn tier_one<A: Allocator + Copy>(
     plant: Plant,
     alloc: A,
 ) -> Result<TierOne, Bound> {
+    flow.validate()?;
+    if facts.statements != flow.stmts.len() {
+        return Err(Bound::InvalidFlow { table: "tier one liveness" });
+    }
     tier_one_with_squaring_steps(flow, facts, plant, alloc, &mut 0)
 }
 
@@ -2692,6 +2768,19 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
 
 /// Location-sensitive loan and placeholder findings, in diagnostic order.
 pub fn tier_two<A: Allocator + Copy>(
+    flow: &Flow<A>,
+    facts: &Facts<A>,
+    plant: Plant,
+    alloc: A,
+) -> Result<Vec<BorrowFinding, A>, Bound> {
+    flow.validate()?;
+    if facts.statements != flow.stmts.len() {
+        return Err(Bound::InvalidFlow { table: "tier two liveness" });
+    }
+    tier_two_validated(flow, facts, plant, alloc)
+}
+
+pub(crate) fn tier_two_validated<A: Allocator + Copy>(
     flow: &Flow<A>,
     facts: &Facts<A>,
     plant: Plant,

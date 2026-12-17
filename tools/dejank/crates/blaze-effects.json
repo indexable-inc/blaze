@@ -68,6 +68,15 @@
         "crates/blaze-surface/src/tests.rs",
         "crates/blaze-surface/src/tool_attrs.rs"
       ]
+    },
+    {
+      "lane": "H183",
+      "severity": "P2",
+      "summary": "Remove byte indexing from trusted reason parsing",
+      "mechanism": "Consume the opening quote, escapes and closing quote through a bounded byte iterator. Reject a trailing escape or any bytes after the closing quote.",
+      "files": [
+        "crates/blaze-effects/src/marks.rs"
+      ]
     }
   ],
   "open": [],
@@ -80,6 +89,7 @@
     "Float equality folding respects NaN/-0.0 semantics in scan.rs (#3879).",
     "SubBuf dense indexing removes push_sub quadratic cliff (#3902).",
     "Destructor aliases, external write-backs, foreign FFI effects (BLOCKING/FS/NET), monotonic pure-policy attenuation, deterministic witness/error selection, and sub-quadratic scan/solve/check paths verified with Stage-0/no_std compliance (#3943).",
-    "H110 static audit for blaze-air found only blaze_typeck::typed_body definitions, including macro-generated items in typed_body/mod.rs. No re-exports or other blaze_typeck references remain. Production facts.rs imports AirTy, Callee, ItemId. Production scan.rs imports AggregateKind, AirBodyView, AirTy, BinOp, Block, Callee, CalleeId, CastKind, ConstKind, Local, LocalKind, Operand, PlaceId, PortableTy, Proj, Range, Span, StmtKind, SuspendKind, UnOp, Value, VerifiedAirBody, air_stmt_succs. Test-only tests.rs imports AirBody, AirBodyBuilder, AirBodyView, AirTy, AssertKind, BinOp, Block, BlockDecl, BlockKind, BorrowKind, Callee, CalleeId, CastKind, ClosureKind, ConstDecl, ConstId, ConstKind, ItemId, LoanDecl, Local, LocalDecl, LocalKind, Operand, Place, PlaceId, PortableTy, PortableTys, Proj, Range, RefEntry, Span, Statement, StmtKind, SuspendKind, SwitchCase, Unwind, Value, ref_kind."
+    "H110 static audit for blaze-air found only blaze_typeck::typed_body definitions, including macro-generated items in typed_body/mod.rs. No re-exports or other blaze_typeck references remain. Production facts.rs imports AirTy, Callee, ItemId. Production scan.rs imports AggregateKind, AirBodyView, AirTy, BinOp, Block, Callee, CalleeId, CastKind, ConstKind, Local, LocalKind, Operand, PlaceId, PortableTy, Proj, Range, Span, StmtKind, SuspendKind, UnOp, Value, VerifiedAirBody, air_stmt_succs. Test-only tests.rs imports AirBody, AirBodyBuilder, AirBodyView, AirTy, AssertKind, BinOp, Block, BlockDecl, BlockKind, BorrowKind, Callee, CalleeId, CastKind, ClosureKind, ConstDecl, ConstId, ConstKind, ItemId, LoanDecl, Local, LocalDecl, LocalKind, Operand, Place, PlaceId, PortableTy, PortableTys, Proj, Range, RefEntry, Span, Statement, StmtKind, SuspendKind, SwitchCase, Unwind, Value, ref_kind.",
+    "H183 reviewed all production modules without compilation. AIR validation and private worklist invariants guard remaining indexing and assertions. No Stage-0 syntax traps or finite-enum catchalls found."
   ]
 }

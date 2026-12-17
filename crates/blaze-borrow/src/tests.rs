@@ -2958,9 +2958,7 @@ fn builtin_fn_trait_peels_mut_ref_closure_and_enforces_regions() {
         fn count(&self, t: PTy) -> Result<SlotCount, Unknown> {
             if t == self.closure_ty {
                 Ok(SlotCount::new(1))
-            } else if let Ok(PNode::Ref(_, inner)) = self.inner.node(t)
-                && inner == self.closure_ty
-            {
+            } else if matches!(self.inner.node(t), Ok(PNode::Ref(_, inner)) if inner == self.closure_ty) {
                 Ok(SlotCount::new(2))
             } else {
                 self.inner.count(t)

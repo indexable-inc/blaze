@@ -1,7 +1,7 @@
 {
   "crate": "blaze-unicode",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 3926,
   "fixed": [
     {
@@ -17,6 +17,16 @@
         "crates/blaze-unicode/src/tests.rs",
         "crates/blaze-unicode/src/width.rs"
       ]
+    },
+    {
+      "lane": "H183",
+      "severity": "P2",
+      "summary": "Check grapheme splits and decomposition cursor advances",
+      "mechanism": "Track regional indicator parity directly, split graphemes at checked UTF-8 boundaries, and validate NFD table spans, scalar conversions and cursor increments.",
+      "files": [
+        "crates/blaze-unicode/src/grapheme.rs",
+        "crates/blaze-unicode/src/nfd.rs"
+      ]
     }
   ],
   "open": [],
@@ -26,6 +36,7 @@
     "notes": "Compact #![no_std] Unicode tables/grapheme/NFD/width crate; Wave-3 audit and adversarial review complete."
   },
   "conclusions": [
-    "All 13 generated tables, Hangul/NFD canonical ordering, grapheme segmentation, and display width were audited with zero algorithmic P0/P1 defects and exhaustive enum matching (#3926)."
+    "All 13 generated tables, Hangul/NFD canonical ordering, grapheme segmentation, and display width were audited with zero algorithmic P0/P1 defects and exhaustive enum matching (#3926).",
+    "H183 static review found no remaining P0 or P1 issues. Composition writes stay inside the already read prefix. No compilation or tests ran."
   ]
 }

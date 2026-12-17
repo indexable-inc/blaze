@@ -80,9 +80,9 @@ impl<'a> KeyIndex<'a> {
         crate::column::count(self.rows.len(), "KeyIndex rows")?;
         let mut out = Writer::new(WriterOpts { schema: <KeyIndexRoot as blaze_format::Record>::SCHEMA, alloc: self.alloc, capacity: None });
         let rows = Column::push(&mut out, &self.rows);
-        Ok(finish_with(out, |at| KeyIndexRoot {
+        finish_with(out, "KeyIndex", |at| Ok(KeyIndexRoot {
             module: self.module.0,
-            rows: rows.slice(at, offset_of!(KeyIndexRoot, rows)),
+            rows: rows.try_slice(at, offset_of!(KeyIndexRoot, rows))?,
         }))
     }
 }

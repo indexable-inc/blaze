@@ -429,7 +429,7 @@ impl<'t> FileTokens<'t> {
     /// is inside a key token or a plain comment, where a lex from `item` would make other tokens.
     pub fn item(&self, item: u32) -> Option<ItemTokens<'t>> {
         let first = self.boundary(item)?;
-        Some(ItemTokens { keys: &self.keys[first..], item })
+        Some(ItemTokens { keys: self.keys.get(first..)?, item })
     }
 
     /// Restrict the table to a byte range of the file. Reject reversed ranges and
@@ -441,15 +441,20 @@ impl<'t> FileTokens<'t> {
         }
         let first = self.boundary(range.start)?;
         let end = self.boundary(range.end)?;
-        Some(ItemTokens { keys: &self.keys[first..end], item: range.start })
+        Some(ItemTokens { keys: self.keys.get(first..end)?, item: range.start })
     }
 
     fn boundary(&self, at: u32) -> Option<usize> {
+        // Public columns can bypass file_tokens. A table with more keys than
+        // addressable bytes cannot describe a sequence of nonempty tokens.
+        if u32::try_from(self.keys.len()).is_err() {
+            return None;
+        }
         let index = |column: &[(u32, u32)]| {
             let before = column.partition_point(|&(start, _)| start < at);
             if before > 0 {
-                let (start, len) = column[before - 1];
-                if at - start < len {
+                let &(start, len) = column.get(before - 1)?;
+                if at.checked_sub(start)? < len {
                     return None;
                 }
             }

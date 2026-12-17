@@ -28,8 +28,10 @@ impl SyntaxText {
 
     // All nodes, including expanded lazy parts, index one contiguous source.
     fn as_str(&self) -> &str {
-        let tree = self.node.flat_tree().expect("every syntax node belongs to a flat tree");
-        &tree.text()[self.range]
+        self.node
+            .flat_tree()
+            .and_then(|tree| self.range.checked_slice(tree.text()))
+            .expect("syntax text must span a valid UTF-8 slice of its tree's source")
     }
 
     pub fn contains_char(&self, c: char) -> bool {
@@ -37,8 +39,10 @@ impl SyntaxText {
     }
 
     pub fn find_char(&self, c: char) -> Option<TextSize> {
-        // A match lies strictly inside this TextSize-bounded slice.
-        self.as_str().find(c).map(|pos| TextSize::from(pos as u32))
+        match TextSize::try_from(self.as_str().find(c)?) {
+            Ok(position) => Some(position),
+            Err(_) => None,
+        }
     }
 
     /// Returns None outside the text or inside a UTF-8 scalar.
@@ -56,8 +60,12 @@ impl SyntaxText {
         let (start, end) = range.bounds();
         let start = start.unwrap_or_default();
         let end = end.unwrap_or(self.len());
-        self.as_str().get(usize::from(start)..usize::from(end))?;
-        let range = TextRange::new(start, end).checked_add(self.range.start())?;
+        let relative = TextRange::checked_new(start, end)?;
+        if relative.end() > self.len() {
+            return None;
+        }
+        let range = relative.checked_add(self.range.start())?;
+        range.checked_slice(self.node.flat_tree()?.text())?;
         // clone: the slice holds its node, a count bump
         Some(SyntaxText { node: self.node.clone(), range })
     }
@@ -66,8 +74,11 @@ impl SyntaxText {
     where
         F: FnMut(T, &str) -> Result<T, E>,
     {
-        self.tokens_with_ranges()
-            .try_fold(init, move |acc, (token, range)| f(acc, &token.text()[range]))
+        self.tokens_with_ranges().try_fold(init, move |acc, (token, range)| {
+            let chunk = range.checked_slice(token.text())
+                .expect("a text chunk must span a valid UTF-8 slice of its token");
+            f(acc, chunk)
+        })
     }
 
     pub fn try_for_each_chunk<F: FnMut(&str) -> Result<(), E>, E>(
@@ -91,7 +102,7 @@ impl SyntaxText {
             move |token| {
                 let token_range = token.text_range();
                 let range = text_range.intersect(token_range)?;
-                Some((token, range - token_range.start()))
+                Some((token, range.checked_sub(token_range.start())?))
             },
         )
     }

@@ -36,7 +36,7 @@ use crate::scratch::ScratchVec;
 
 use crate::column::{
     Column, RecordBytes, Strings, Text, at_of, at_of_record, check_text, count,
-    index_of, index_word, text_of, wide,
+    finish_with, index_of, index_word, text_of, wide,
 };
 use crate::error::BuildError;
 // `byte_enum!` names `fmt`, `Portable`, `FormatError` and `at_of` where it is called.
@@ -402,8 +402,7 @@ impl Item {
         self.detail.kind()
     }
 
-    /// `range`, one of this entry's entry-relative ranges, as a range of the file. Panics past
-    /// `u32::MAX`, which no outline of a file under 4 GiB reaches.
+    /// An entry-relative range as a file range, saturating at `u32::MAX`.
     pub const fn in_file(&self, range: Range) -> Range {
         range.shifted(self.range.start)
     }
@@ -415,7 +414,7 @@ impl Item {
 
     /// The text of `range`, one of this entry's entry-relative ranges, in the file's `text`.
     pub fn text<'t>(&self, text: &'t str, range: Range) -> &'t str {
-        self.in_file(range).of(text)
+        self.checked_in_file(range).and_then(|r| r.get(text)).unwrap_or("")
     }
 
     /// Every entry-relative range it holds that a record checks lies inside it.
@@ -912,23 +911,18 @@ impl FileItems<'_> {
         let file = self.file;
         let file_attrs = self.file_attrs;
         let own_flags = self.file_flags;
-        let at = out.next::<FileItemsRoot>();
-        let too_far = |_| BuildError::TooLarge { table: "FileItems column offset" };
-        let root = FileItemsRoot {
+        finish_with(out, "FileItems column offset", |at| Ok(FileItemsRoot {
             file,
-            items: items.try_slice(at, offset_of!(FileItemsRoot, items)).map_err(too_far)?,
-            attrs: attrs.try_slice(at, offset_of!(FileItemsRoot, attrs)).map_err(too_far)?,
-            errors: errors.try_slice(at, offset_of!(FileItemsRoot, errors)).map_err(too_far)?,
-            names: names.try_slice(at, offset_of!(FileItemsRoot, names)).map_err(too_far)?,
-            messages: messages.try_slice(at, offset_of!(FileItemsRoot, messages)).map_err(too_far)?,
+            items: items.try_slice(at, offset_of!(FileItemsRoot, items))?,
+            attrs: attrs.try_slice(at, offset_of!(FileItemsRoot, attrs))?,
+            errors: errors.try_slice(at, offset_of!(FileItemsRoot, errors))?,
+            names: names.try_slice(at, offset_of!(FileItemsRoot, names))?,
+            messages: messages.try_slice(at, offset_of!(FileItemsRoot, messages))?,
             file_attrs,
             own_flags,
             flags,
             pad: [0; 2],
-        };
-        let written = out.push(&root);
-        debug_assert_eq!(written, at);
-        Ok(out.finish(written))
+        }))
     }
 }
 
@@ -969,13 +963,12 @@ pub struct OwnedFileItems(Vec<u128>);
 
 impl OwnedFileItems {
     pub fn copy_from(bytes: &[u8]) -> Result<Self, FormatError> using alloc: Alloc<'_> {
-        if bytes.len() % blaze_format::ALIGN != 0 {
+        let (chunks, tail) = bytes.as_chunks::<16>();
+        if !tail.is_empty() || bytes.len() % blaze_format::ALIGN != 0 {
             return Err(FormatError::Header("a FileItems buffer length that is not aligned"));
         }
         let mut blocks = Vec::new();
-        blocks.extend_from_iter(bytes.chunks_exact(16).map(|block| {
-            u128::from_ne_bytes(block.try_into().expect("a 16-byte record block"))
-        }));
+        blocks.extend_from_iter(chunks.iter().copied().map(u128::from_ne_bytes));
         let owned = Self(blocks);
         if let Err(error) = FileItemsView::read(owned.as_bytes()) {
             owned.drop_with(alloc);
@@ -1135,9 +1128,7 @@ impl<'a> FileItemsView<'a> {
     /// the file sets none.
     pub fn flagged(&self) -> impl Iterator<Item = (ItemIndex, ItemFlags)> + 'a {
         let rows: &'a [ItemRow] = if self.flags.is_empty() { &[] } else { self.items };
-        rows.iter().enumerate().filter(|(_, row)| !row.flags.is_empty()).map(|(at, row)| {
-            (ItemIndex(u32::try_from(at).expect("a record's entries are counted in u32")), row.flags)
-        })
+        rows.iter().zip(0u32..).filter(|(row, _)| !row.flags.is_empty()).map(|(row, at)| (ItemIndex(at), row.flags))
     }
 
     /// How many entries the file has.
@@ -1167,24 +1158,25 @@ impl<'a> FileItemsView<'a> {
     }
 
     /// The entries written directly in `parent` (in the file itself, for `None`), in order.
-    /// Panics when `parent` is not an entry of this file.
+    /// An out-of-range parent has no children.
     pub fn children(&self, parent: Option<ItemIndex>) -> ChildItems<'a> {
         let (at, end) = match parent {
             None => (0, self.items.len()),
-            Some(parent) => (parent.at() + 1, wide(self.items[parent.at()].end)),
+            Some(parent) => match self.items.get(parent.at()) {
+                Some(row) => (parent.0.saturating_add(1), wide(row.end)),
+                None => (0, 0),
+            },
         };
         ChildItems { view: *self, at, end }
     }
 
-    fn span(&self, span: AttrSpan) -> impl ExactSizeIterator<Item = Attr> + 'a {
-        let attrs: &'a [AttrRow] = self.attrs;
-        attrs[span.to_usize()].iter().map(attr_of)
+    fn span(&self, span: AttrSpan) -> &'a [AttrRow] {
+        self.attrs.get(span.to_usize()).unwrap_or(&[])
     }
 
-    /// The attributes and doc comments of `item`, an entry of this file. Panics when its span
-    /// is past this file's attributes, as it is for no entry of this view.
+    /// The attributes and doc comments of `item`. An invalid span yields no attributes.
     pub fn attrs(&self, item: &Item) -> impl ExactSizeIterator<Item = Attr> + 'a {
-        self.span(item.attrs)
+        self.span(item.attrs).iter().map(attr_of)
     }
 
     /// The bytes of `item`'s outer attributes and doc comments, relative to its start; empty
@@ -1199,7 +1191,7 @@ impl<'a> FileItemsView<'a> {
 
     /// The file's own inner attributes and doc comments (`#![..]`, `//!`).
     pub fn file_attrs(&self) -> impl ExactSizeIterator<Item = Attr> + 'a {
-        self.span(self.file_attrs)
+        self.span(self.file_attrs).iter().map(attr_of)
     }
 
     /// Each `#[cfg(..)]` and `#[cfg_attr(..)]` of `item` (of the file itself, its `#![..]`, for
@@ -1208,11 +1200,10 @@ impl<'a> FileItemsView<'a> {
     pub fn cfgs(&self, item: Option<&Item>) -> impl Iterator<Item = (AttrKind, &'a str)> + 'a {
         let span = item.map_or(self.file_attrs, |item| item.attrs);
         let names = self.names;
-        let attrs: &'a [AttrRow] = self.attrs;
-        attrs[span.to_usize()].iter().filter_map(move |row| {
+        self.span(span).iter().filter_map(move |row| {
             let attr = attr_of(row);
             match keeps_text(attr.kind) {
-                true => Some((attr.kind, kept_text(row).get(names).expect("a cfg attribute's text is checked when its view is read"))),
+                true => Some((attr.kind, kept_text(row).get(names)?)),
                 false => None,
             }
         })
@@ -1230,10 +1221,10 @@ impl<'a> FileItemsView<'a> {
         errors.iter().map(error_of)
     }
 
-    /// What `error`, one of [`FileItemsView::errors`], says. Panics for an error of another
-    /// record whose message is past this one's.
+    /// What `error`, one of [`FileItemsView::errors`], says. Reports an invalid range
+    /// when a foreign error points outside the message table or splits a character.
     pub fn message(&self, error: &SyntaxError) -> &'a str {
-        error.message.get(self.messages).expect("an error of this record, its message checked when read")
+        error.message.get(self.messages).unwrap_or("invalid syntax error message range in FileItems")
     }
 }
 
@@ -1241,7 +1232,7 @@ impl<'a> FileItemsView<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct ChildItems<'a> {
     view: FileItemsView<'a>,
-    at: usize,
+    at: u32,
     end: usize,
 }
 
@@ -1249,14 +1240,14 @@ impl<'a> Iterator for ChildItems<'a> {
     type Item = (ItemIndex, FileItem<'a>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.at >= self.end {
+        if wide(self.at) >= self.end {
             return None;
         }
-        let entry = self.view.entry(self.at);
-        let index = ItemIndex(u32::try_from(self.at).expect("a record's entries are counted in u32"));
+        let index = ItemIndex(self.at);
+        let entry = self.view.entry(index.at());
         // A child's descendants follow it: the next child is past them. The view checked that
         // every entry's end is past it, so this always moves on.
-        self.at = entry.end.at();
+        self.at = entry.end.0;
         Some((index, entry))
     }
 }

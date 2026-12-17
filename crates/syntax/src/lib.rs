@@ -352,11 +352,12 @@ impl<T: AstNode> Parse<T> {
     /// Converts from `Parse<T>` to [`Result<T, Vec<SyntaxError>>`].
     pub fn ok(self) -> Result<T, Vec<SyntaxError>> {
         let errors = self.errors();
-        if errors.is_empty() {
-            Ok(self.tree())
-        } else {
-            Err(errors)
+        if !errors.is_empty() {
+            return Err(errors);
         }
+        let root = self.syntax_node();
+        let range = root.text_range();
+        T::cast(root).ok_or_else(|| vec![SyntaxError::new("unexpected syntax root", range)])
     }
 }
 
@@ -475,7 +476,7 @@ impl Parse<SourceFile> {
     pub fn reparse_to(&self, text: impl Into<Text>, edition: Edition) -> Parse<SourceFile> {
         let text = text.into();
         let tree = self.tree.as_ref().unwrap().flat();
-        if self.edition != edition {
+        if self.edition != edition || TextSize::try_from(text.len()).is_err() {
             return self.parse_again(text, edition);
         }
         if tree.source().ptr_eq(&text) {
@@ -589,15 +590,13 @@ impl ast::Expr {
     ) -> Parse<ast::Expr> {
         let _p = blaze_trace::info_span!(target: "blaze", "Expr::parse").entered();
         let entry = parser::TopEntryPoint::Expr;
-        let (tree, errors) =
-            parsing::parse_text_at(&text.into(), entry, edition, extensions, verification);
+        let (tree, mut errors) =
+            parsing::parse_text_at(text, entry, edition, extensions, verification);
         let root = tree.root();
 
-        assert!(
-            ast::Expr::can_cast(root.kind()) || root.kind() == SyntaxKind::ERROR,
-            "{:?} isn't an expression",
-            root.kind()
-        );
+        if !ast::Expr::can_cast(root.kind()) && errors.is_empty() {
+            errors.push(SyntaxError::new("expected an expression", root.text_range()));
+        }
         Parse::with_outline(tree, errors, edition, false, extensions, verification)
     }
 }
@@ -609,7 +608,7 @@ impl ast::MacroStmts {
         let _p = blaze_trace::info_span!(target: "blaze", "MacroStmts::parse").entered();
         let entry = parser::TopEntryPoint::MacroStmts;
         let (tree, errors) = parsing::parse_text_at(
-            &text.into(), entry, edition, Extensions::NONE, VerificationEnabled::Disabled,
+            text, entry, edition, Extensions::NONE, VerificationEnabled::Disabled,
         );
         assert_eq!(tree.root().kind(), SyntaxKind::MACRO_STMTS);
         Parse::with_outline(
@@ -624,6 +623,12 @@ pub use crate::ast::SourceFile;
 impl SourceFile {
     /// A full parse of `text`, over a shared copy of it.
     pub fn parse(text: &str, edition: Edition) -> Parse<SourceFile> {
+        if TextSize::try_from(text.len()).is_err() {
+            let (tree, errors) = parsing::oversized_source(SyntaxKind::SOURCE_FILE);
+            return Parse::with_outline(
+                tree, errors, edition, false, Extensions::NONE, VerificationEnabled::Disabled,
+            );
+        }
         SourceFile::parse_shared(Text::from(text), edition)
     }
 

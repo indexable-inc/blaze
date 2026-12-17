@@ -292,11 +292,15 @@ fn infer_local_layouts<A: Allocator>(flow: &Flow<A>) -> [LocalLayout; MAX_TRACKE
         let mut projs = [Proj::Deref; MAX_PLACE_DEPTH];
         let mut proj_len = 0usize;
         let mut cur = place;
-        while let Some(proj) = flow.place(cur).proj {
-            if proj_len < MAX_PLACE_DEPTH {
-                projs[proj_len] = proj;
-                proj_len += 1;
-            }
+        // The resolver cannot observe deeper places. Their prefixes have
+        // their own rows, so never infer a layout from a truncated suffix.
+        if !matches!(usize::try_from(row.depth), Ok(depth) if depth <= MAX_PLACE_DEPTH) {
+            continue;
+        }
+        for slot in &mut projs {
+            let Some(proj) = flow.place(cur).proj else { break };
+            *slot = proj;
+            proj_len += 1;
             match flow.place(cur).parent {
                 Some(parent) => cur = parent,
                 None => break,
@@ -398,6 +402,7 @@ impl CellRange {
 }
 
 /// Resolves `place` to one or more concrete cell masks inside its [`Local`].
+/// Invalid flows and unknown places have no concrete resolutions.
 ///
 /// - When `runtime_index_choices` is non-empty, each `Proj::Index` consumes the next concrete
 ///   index from `runtime_index_choices`.
@@ -408,6 +413,9 @@ pub fn resolve_cells<A: Allocator>(
     place: Place,
     runtime_index_choices: &[u8],
 ) -> Vec<ResolvedCells> using alloc: Alloc<'_> {
+    if place.index() >= flow.places.len() || flow.validate().is_err() {
+        return Vec::new();
+    }
     let layouts = infer_local_layouts(flow);
     LinearGuard::dismiss(resolve_cells_with_layouts(flow, &layouts, place, runtime_index_choices)).0
 }
@@ -527,35 +535,20 @@ fn resolve_cells_with_layouts<'a, A: Allocator>(
                     }
                 }
                 Proj::Subslice { from, to, from_end } => {
-                    let elem_u32 = u32::from(elem_count);
-                    let bounds_opt = if from_end {
-                        if from.saturating_add(to) <= elem_u32 {
-                            let hi = elem_u32 - to;
-                            match (u8::try_from(from), u8::try_from(hi)) {
-                                (Ok(lo8), Ok(hi8)) if lo8 <= hi8 => Some((lo8, hi8)),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        }
-                    } else if to <= elem_u32 && from <= to {
-                        match (u8::try_from(from), u8::try_from(to)) {
-                            (Ok(lo8), Ok(hi8)) => Some((lo8, hi8)),
-                            _ => None,
-                        }
-                    } else {
-                        None
+                    let (Ok(lo), Ok(end)) = (u8::try_from(from), u8::try_from(to)) else {
+                        continue;
                     };
-                    if let Some((lo8, hi8)) = bounds_opt {
-                        let sub_len = hi8.saturating_sub(lo8).saturating_mul(stride);
-                        if sub_len > 0 {
-                            next_frontier.push(CellRange {
-                                start: range.start.saturating_add(lo8.saturating_mul(stride)),
-                                len: sub_len,
-                                step_index: range.step_index.saturating_add(1),
-                                chosen_index: range.chosen_index,
-                            });
-                        }
+                    if end > elem_count {
+                        continue;
+                    }
+                    let hi = if from_end { elem_count - end } else { end };
+                    if lo < hi {
+                        next_frontier.push(CellRange {
+                            start: range.start.saturating_add(lo.saturating_mul(stride)),
+                            len: (hi - lo).saturating_mul(stride),
+                            step_index: range.step_index.saturating_add(1),
+                            chosen_index: range.chosen_index,
+                        });
                     }
                 }
                 Proj::Index => {
@@ -666,7 +659,8 @@ impl MachineState {
 
     fn clear_cells<A: Allocator>(&mut self, flow: &Flow<A>, place: Place, mask: u8) {
         let li = flow.place(place).local.index();
-        let depth = u8::try_from(flow.last_deref_depth(place)).expect("bounded cell projection");
+        // Only resolved projections (at most MAX_PLACE_DEPTH) reach this point.
+        let depth = u8::try_from(flow.last_deref_depth(place)).unwrap_or(u8::MAX);
         for (cell, live) in self.live_pointers[li].iter_mut().enumerate() {
             let bit = 1u8 << cell;
             if mask & bit != 0 {
@@ -1301,7 +1295,7 @@ fn build_trace<'a>(
 ///
 /// Branches across every successor of `Switch`/`Suspend` AND every concrete runtime index
 /// `i in 0..len` of `Proj::Index`. Returns the first concrete [`ConcreteUbTrace`] discovered,
-/// or `None` if all explored executions are UB-free.
+/// or `None` if no UB was observed. Malformed flows have no executions.
 pub fn explore_concrete_ub<'a, A: Allocator>(
     flow: &Flow<A>,
     max_states: usize,
@@ -1316,11 +1310,7 @@ fn explore<'a, A: Allocator>(
     flow: &Flow<A>,
     max_states: usize,
 ) -> Option<ConcreteUbTrace<'a>> using alloc: Alloc<'a> {
-    if max_states == 0 || flow.blocks.is_empty() || flow.stmts.is_empty() {
-        return None;
-    }
-    let entry_range = flow.blocks[0];
-    if entry_range.end <= entry_range.start {
+    if max_states == 0 || flow.validate().is_err() {
         return None;
     }
 
@@ -1839,10 +1829,14 @@ fn explore<'a, A: Allocator>(
                 }
                 blaze_own::swap_linear(&mut frontier, &mut next_frontier);
 
-                let succ_start = usize::try_from(targets.start).unwrap_or(0);
-                let succ_end = usize::try_from(targets.end).unwrap_or(0);
+                let (Ok(succ_start), Ok(succ_end)) =
+                    (usize::try_from(targets.start), usize::try_from(targets.end))
+                else {
+                    return None;
+                };
+                let successors = flow.succ.get(succ_start..succ_end)?;
                 for br in frontier.iter() {
-                    for &target_blk in &flow.succ[succ_start..succ_end] {
+                    for &target_blk in successors {
                         let Some(blk_range) = flow.blocks.get(target_blk.index()) else {
                             continue;
                         };
@@ -2778,7 +2772,7 @@ pub fn run_soundness_hunter_suite<'a>(
         let oracle_ub = explore_concrete_ub(flow, DEFAULT_MAX_STATES, alloc);
         match oracle_ub {
             Some(trace) if checker_accepted => {
-                summary.soundness_holes += 1;
+                summary.soundness_holes = summary.soundness_holes.saturating_add(1);
                 if summary.first_hole.is_none() {
                     let mut description = HoleDescription { text: guard(String::new()) };
                     write!(description, "gallery[{name}]: {trace}").expect("format gallery witness");
@@ -2809,7 +2803,7 @@ pub fn run_soundness_hunter_suite<'a>(
         let oracle_ub = explore_concrete_ub(&flow, DEFAULT_MAX_STATES, alloc);
         match (checker_accepted, oracle_ub) {
             (true, Some(trace)) => {
-                summary.soundness_holes += 1;
+                summary.soundness_holes = summary.soundness_holes.saturating_add(1);
                 if summary.first_hole.is_none() {
                     let mut description = HoleDescription { text: guard(String::new()) };
                     write!(description, "random[{idx}]: {trace}\n--- FLOW ---\n").expect("format random witness");

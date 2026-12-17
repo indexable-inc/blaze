@@ -68,11 +68,12 @@ impl<'t> AnyComment<'t> {
     /// lets in.
     #[inline]
     pub fn doc_kind(self) -> Option<AttrKind> {
-        match self.syntax.kind() {
-            SyntaxKind::COMMENT => None,
-            SyntaxKind::INNER_DOC_COMMENT => Some(AttrKind::Inner),
-            SyntaxKind::OUTER_DOC_COMMENT => Some(AttrKind::Outer),
-            kind => panic!("{kind:?} at {:?} is not a comment", self.syntax.text_range()),
+        if self.syntax.kind() == SyntaxKind::INNER_DOC_COMMENT {
+            Some(AttrKind::Inner)
+        } else if self.syntax.kind() == SyntaxKind::OUTER_DOC_COMMENT {
+            Some(AttrKind::Outer)
+        } else {
+            None
         }
     }
 
@@ -109,8 +110,7 @@ impl<'t> AnyComment<'t> {
 
 impl<'t> ast::Whitespace<'t> {
     pub fn spans_multiple_lines(self) -> bool {
-        let text = self.text();
-        text.find('\n').is_some_and(|idx| text[idx + 1..].contains('\n'))
+        self.text().split_once('\n').is_some_and(|(_, rest)| rest.contains('\n'))
     }
 }
 
@@ -122,7 +122,7 @@ pub trait IsString<'t>: AstToken<'t> {
     }
     fn quote_offsets(&self) -> Option<QuoteOffsets> {
         let offsets = QuoteOffsets::new(self.text())?;
-        Some(offsets.shifted(self.syntax().text_range().start()))
+        offsets.shifted(self.syntax().text_range().start())
     }
     string_ranges!(&'t str);
 }

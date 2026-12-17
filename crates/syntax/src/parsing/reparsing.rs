@@ -140,7 +140,7 @@ fn reparse_onto(
     let mut remaining = 4 * (tree.source().len() as u64 + new_source.len() as u64);
     let mut unit = edit.unit(&mut remaining)?;
     let merged = merge_errors(errors, core::slice::from_mut(&mut unit))?;
-    let tree = tree.splice_all(&[unit.splice(new_source)], new_source.clone());
+    let tree = tree.try_splice_all(&[unit.splice(new_source)?], new_source.clone())?;
     Some((tree, merged, unit.range))
 }
 
@@ -203,7 +203,7 @@ pub(crate) fn reparse_all(
             )?;
             if units.last().is_some_and(|it: &Unit| it.reach.end() >= reach.start()) {
                 units.pop();
-                group = groups.pop().expect("a group for every unit").joined(group);
+                group = groups.pop()?.joined(group);
                 continue;
             }
             let previous = next;
@@ -222,8 +222,8 @@ pub(crate) fn reparse_all(
     }
     let merged = merge_errors(errors, &mut units)?;
     // alloc: one an edit, as `units`
-    let splices: Vec<(u32, Splice<'_>)> = units.iter().map(|it| it.splice(new_source)).collect();
-    let tree = tree.splice_all(&splices, new_source.clone());
+    let splices = units.iter().map(|it| it.splice(new_source)).collect::<Option<Vec<_>>>()?;
+    let tree = tree.try_splice_all(&splices, new_source.clone())?;
     Some((tree, merged))
 }
 
@@ -289,11 +289,12 @@ struct Unit {
 }
 
 impl Unit {
-    fn splice<'a>(&'a self, new_source: &'a str) -> (u32, Splice<'a>) {
-        match &self.with {
-            Some(with) => (self.at, Splice::Subtree(with)),
-            None => (self.at, Splice::Token(&new_source[self.new_range])),
-        }
+    fn splice<'a>(&'a self, new_source: &'a str) -> Option<(u32, Splice<'a>)> {
+        let splice = match &self.with {
+            Some(with) => Splice::Subtree(with),
+            None => Splice::Token(self.new_range.checked_slice(new_source)?),
+        };
+        Some((self.at, splice))
     }
 }
 
@@ -447,7 +448,7 @@ impl Edit<'_> {
 
     /// The text of the old `range`, which holds the edit, after it.
     fn new_text(&self, range: TextRange) -> Option<&str> {
-        Some(&self.new_source[self.new_range(range)?])
+        self.new_range(range)?.checked_slice(self.new_source)
     }
 
     fn token(&self, at: u32) -> Option<Unit> {
@@ -463,7 +464,7 @@ impl Edit<'_> {
         let old_text = tree.token_text(at);
         if matches!(kind, WHITESPACE | COMMENT)
             // removing a new line may extend the previous token
-            && old_text[self.delete - range.start()].contains('\n')
+            && self.delete.checked_sub(range.start())?.checked_slice(old_text)?.contains('\n')
         {
             return None;
         }
@@ -552,7 +553,7 @@ impl Edit<'_> {
     /// An existing lazy body can remain lazy when its new tokens still permit it.
     fn body(&self, at: u32) -> Option<Unit> {
         let range = self.new_range(self.tree.range(at))?;
-        let text = &self.new_source[range];
+        let text = range.checked_slice(self.new_source)?;
         let lexed = LexedStr::new(self.edition, text);
         if !braced(&lexed, self.edition)
             || !self.same_start(at, &lexed)
@@ -571,7 +572,7 @@ impl Edit<'_> {
     fn block(&self, at: u32, reparser: Reparser, in_full: bool) -> Option<Unit> {
         let kind = self.kind(at);
         let range = self.new_range(self.tree.range(at))?;
-        let lexed = LexedStr::new(self.edition, &self.new_source[range]);
+        let lexed = LexedStr::new(self.edition, range.checked_slice(self.new_source)?);
         // An expression's parse looks into the block or list after it (a `{` after a path is
         // a struct literal's when an identifier and a `:` follow); a list of items, fields or
         // variants is its parent's last part.
@@ -618,7 +619,7 @@ impl Edit<'_> {
         let kind = self.kind(at);
         let range = tree.range(at);
         let new = self.new_range(range)?;
-        let lexed = LexedStr::new(self.edition, &self.new_source[new]);
+        let lexed = LexedStr::new(self.edition, new.checked_slice(self.new_source)?);
         // Trivia after an item are its parent's; a parse of the item alone would take them.
         if lexed.is_empty()
             || lexed.kind(lexed.len() - 1).is_trivia()
@@ -644,9 +645,10 @@ impl Edit<'_> {
         if stray || (unclosed && ahead < tree.source().len()) {
             return None;
         }
-        self.reads(TextRange::new(range.end(), TextSize::try_from(ahead).unwrap()));
+        let Ok(end) = TextSize::try_from(ahead) else { return None };
+        self.reads(TextRange::checked_new(range.end(), end)?);
         // `lexes_alone` showed the lexer ends a token where the item ends.
-        let ahead = LexedStr::new(self.edition, &tree.source()[usize::from(range.end())..ahead]);
+        let ahead = LexedStr::new(self.edition, tree.source().get(usize::from(range.end())..ahead)?);
         let input = lexed.to_input_followed_by(&ahead, self.edition);
         let tokens =
             input.tokens().with_extensions(self.extensions).with_verification(self.verification);
@@ -733,8 +735,12 @@ impl Edit<'_> {
         let context = TextRange::new(before, after);
         self.reads(context);
         let Some(joint) = self.new_text(context) else { return false };
-        let before = &source[TextRange::new(before, range.start())];
-        let after = &source[TextRange::new(range.end(), after)];
+        let Some(before) = source.get(usize::from(before)..usize::from(range.start())) else {
+            return false;
+        };
+        let Some(after) = source.get(usize::from(range.end())..usize::from(after)) else {
+            return false;
+        };
         let joint = LexedStr::new(self.edition, joint);
         let before = LexedStr::new(self.edition, before);
         let after = LexedStr::new(self.edition, after);

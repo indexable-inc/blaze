@@ -9,26 +9,19 @@ use blaze_own::{DropWith, Erased, LinearGuard, Vec, cap::Soa};
 use core::alloc::Allocator;
 
 use super::solver::{Exhausted, Meter};
-use super::{Facts, LocalLoanBitTable, conflicts, for_each_access};
+use super::{Csr, Facts, LocalLoanBitTable, conflicts, for_each_access};
 use crate::flow::{Flow, Loan, Origin, Point, Stmt};
 use crate::record::Plant;
 
 pub(super) struct Candidates<A: Allocator> {
     pub(super) origins: Vec<bool, A>,
     pub(super) loans: Vec<bool, A>,
-    pub(super) places: Rows<Loan, A>,
+    pub(super) places: Csr<Loan, A>,
     pub(super) check_placeholders: bool,
 }
 
-/// Group a relation by its first column in two linear passes. During construction the
-/// offsets are exclusive row ends; filling each row backwards turns them into starts.
-pub(super) struct Rows<T, A: Allocator> {
-    offsets: Vec<usize, A>,
-    entries: Vec<T, A>,
-}
-
-impl<T: Copy, A: Allocator + Copy> Rows<T, A> {
-    fn new(
+impl<T: Copy, A: Allocator + Copy> Csr<T, A> {
+    fn metered(
         rows: usize,
         relation: impl ExactSizeIterator<Item = (usize, T)> + Clone,
         meter: &mut Meter,
@@ -36,27 +29,7 @@ impl<T: Copy, A: Allocator + Copy> Rows<T, A> {
     ) -> Result<Self, Exhausted> {
         meter.charge(rows)?;
         meter.charge(relation.len().saturating_mul(2))?;
-        let mut offsets = Vec::with_capacity_in(rows + 1, alloc);
-        offsets.resize(rows + 1, 0usize);
-        let mut entries = Vec::with_capacity_in(relation.len(), alloc);
-        for (key, value) in relation.clone() {
-            offsets[key] += 1;
-            entries.push(value);
-        }
-        let mut end = 0;
-        for count in offsets.iter_mut() {
-            end += *count;
-            *count = end;
-        }
-        for (key, value) in relation {
-            offsets[key] -= 1;
-            entries[offsets[key]] = value;
-        }
-        Ok(Self { offsets, entries })
-    }
-
-    pub(super) fn row(&self, key: usize) -> &[T] {
-        &self.entries[self.offsets[key]..self.offsets[key + 1]]
+        Ok(Self::from_iter(rows, relation, alloc))
     }
 }
 
@@ -79,7 +52,7 @@ impl<A: Allocator + Copy> Walk<A> {
     fn close(
         &mut self,
         seen: &mut [usize],
-        graph: &Rows<Origin, A>,
+        graph: &Csr<Origin, A>,
         generation: usize,
         restrict_to: Option<usize>,
         meter: &mut Meter,
@@ -122,12 +95,12 @@ pub(super) fn candidates<A: Allocator + Copy>(
     let may_have_placeholders =
         plant != Plant::AllKnown && placeholders.len() >= 2 && !flow.subsets.is_empty();
     if loans.is_empty() && !may_have_placeholders {
-        let places = Rows::new(flow.locals as usize, core::iter::empty(), meter, alloc)?;
+        let places = Csr::metered(flow.locals as usize, core::iter::empty(), meter, alloc)?;
         return Ok(Candidates { origins, loans, places, check_placeholders: false });
     }
 
-    let forward = Rows::new(count, flow.subsets.iter().map(|&(_, a, b)| (a.index(), b)), meter, alloc)?;
-    let backward = Rows::new(count, flow.subsets.iter().map(|&(_, a, b)| (b.index(), a)), meter, alloc)?;
+    let forward = Csr::metered(count, flow.subsets.iter().map(|&(_, a, b)| (a.index(), b)), meter, alloc)?;
+    let backward = Csr::metered(count, flow.subsets.iter().map(|&(_, a, b)| (b.index(), a)), meter, alloc)?;
     let (outgoing, incoming) = if plant == Plant::TierTwoReversed {
         (&backward, &forward)
     } else {
@@ -367,7 +340,7 @@ pub(super) fn candidates<A: Allocator + Copy>(
             kept_places.push((flow.place(row.place).local.index(), Loan(i as u32)));
         }
     }
-    let places = Rows::new(flow.locals as usize, kept_places.iter().copied(), meter, alloc)?;
+    let places = Csr::metered(flow.locals as usize, kept_places.iter().copied(), meter, alloc)?;
 
     // Every intermediate on a path transferring a retained loan is reachable from its
     // issue origin. Independently, placeholder errors can require intermediates that
@@ -392,7 +365,7 @@ pub(super) fn candidates<A: Allocator + Copy>(
     let mut check_placeholders = false;
     if may_have_placeholders {
         let known_out = (plant != Plant::KnownIgnored && !flow.known.is_empty())
-            .then(|| Rows::new(count, flow.known.iter().map(|&(a, b)| (a.index(), b)), meter, alloc))
+            .then(|| Csr::metered(count, flow.known.iter().map(|&(a, b)| (a.index(), b)), meter, alloc))
             .transpose()?;
         let mut unproven_from = Vec::new_in(alloc);
         let mut unproven_into: Vec<Origin, A> = Vec::new_in(alloc);

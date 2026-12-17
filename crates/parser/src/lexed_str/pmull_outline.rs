@@ -25,7 +25,10 @@ impl Depth {
         } else if self.level != 0 {
             self.level -= 1;
             if self.level == 0 {
-                return Some(self.open as u32..(at + 1) as u32);
+                let (Ok(start), Ok(end)) = (u32::try_from(self.open), u32::try_from(at.checked_add(1)?)) else {
+                    return None;
+                };
+                return Some(start..end);
             }
         }
         None
@@ -203,14 +206,16 @@ impl LexedStr<'_> {
 
     /// Visit half-open UTF-8 byte ranges of outermost bodies, including both braces,
     /// in source order without allocating. Ignore stray closes and leave incomplete
-    /// spans unreported. Offsets must fit in u32.
+    /// spans unreported. Sources exceeding the u32 offset domain yield no spans.
     pub fn for_each_top_level_body_span(text: &str, visit: impl FnMut(Range<u32>)) {
         Self::for_each_top_level_body_span_for(Edition::CURRENT, text, visit);
     }
 
     /// Visit outermost bodies using the source edition's literal syntax.
     pub fn for_each_top_level_body_span_for(edition: Edition, text: &str, mut visit: impl FnMut(Range<u32>)) {
-        assert!(text.len() <= u32::MAX as usize, "outline offsets exceed u32");
+        if !super::super::source_len_fits(text.len()) {
+            return;
+        }
         let bytes = text.as_bytes();
         // Only comments need the ring's delimiter searches.
         let mut classes = Classes::new(bytes, false);
@@ -285,7 +290,8 @@ impl LexedStr<'_> {
                             }
                         }
                         b'\\' => at + 1,
-                        _ => unreachable!("unexpected outline event"),
+                        // Ignore non-delimiters if the event mask is widened.
+                        _ => continue,
                     };
                     floor = cursor;
                     inside = false;

@@ -9,7 +9,6 @@ mod raw;
 
 use crate::Edition;
 
-#[allow(unreachable_pub)]
 pub use self::generated::SyntaxKind;
 
 impl From<SyntaxKind> for u16 {

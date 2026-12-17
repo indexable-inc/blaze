@@ -67,10 +67,10 @@ impl<'a> TextualEntry<'a> {
             Writer::new(WriterOpts { schema: <TextualEntryRoot as blaze_format::Record>::SCHEMA, alloc: self.alloc, capacity: None });
         let text = Column::push(&mut out, strings.bytes());
         let macros = Column::push(&mut out, &self.rows);
-        Ok(finish_with(out, |at| TextualEntryRoot {
+        finish_with(out, "TextualEntry", |at| Ok(TextualEntryRoot {
             module: self.module.0,
-            macros: macros.slice(at, offset_of!(TextualEntryRoot, macros)),
-            strings: text.slice(at, offset_of!(TextualEntryRoot, strings)),
+            macros: macros.try_slice(at, offset_of!(TextualEntryRoot, macros))?,
+            strings: text.try_slice(at, offset_of!(TextualEntryRoot, strings))?,
         }))
     }
 }
@@ -167,7 +167,7 @@ impl<'a> ModuleFile<'a> {
 
     pub fn finish(mut self) -> Result<RecordBytes<'a>, BuildError> {
         let staging = &self.staging;
-        self.absent.sort_unstable_by(|a, b| staging.of(*a).cmp(staging.of(*b)));
+        self.absent.sort_unstable_by(|a, b| staging.of(*a).cmp(&staging.of(*b)));
         self.absent.dedup_by(|a, b| staging.of(*a) == staging.of(*b));
         let mut strings = Strings::new_in(self.alloc);
         let path = strings.moved(&self.staging, self.path, "ModuleFile strings")?;
@@ -178,13 +178,13 @@ impl<'a> ModuleFile<'a> {
             Writer::new(WriterOpts { schema: <ModuleFileRoot as blaze_format::Record>::SCHEMA, alloc: self.alloc, capacity: None });
         let text = Column::push(&mut out, strings.bytes());
         let absent = Column::push(&mut out, &self.absent);
-        Ok(finish_with(out, |at| ModuleFileRoot {
+        finish_with(out, "ModuleFile", |at| Ok(ModuleFileRoot {
             module: self.module.0,
             file: self.file,
             path,
             inline: index_word(self.inline),
-            absent: absent.slice(at, offset_of!(ModuleFileRoot, absent)),
-            strings: text.slice(at, offset_of!(ModuleFileRoot, strings)),
+            absent: absent.try_slice(at, offset_of!(ModuleFileRoot, absent))?,
+            strings: text.try_slice(at, offset_of!(ModuleFileRoot, strings))?,
         }))
     }
 }

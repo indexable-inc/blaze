@@ -150,7 +150,7 @@ impl Cursor<'_> {
             };
             return Some(kind);
         }
-        if first == '-' && self.bytes[self.pos + 1..].starts_with(b"--") {
+        if first == '-' && self.starts_with(b"---") {
             self.bump();
             return Some(self.frontmatter(false));
         }
@@ -259,8 +259,9 @@ impl Cursor<'_> {
         let lead = self.pos - 1;
         // `lead` is a character boundary (the cursor steps by whole characters) holding a byte,
         // so a character starts there.
-        let Some(c) = self.text[lead..].chars().next() else {
-            unreachable!("byte {lead} is in the text and a character boundary, so a character starts there")
+        let Some(c) = self.char_at(lead) else {
+            self.pos = self.text.ceil_char_boundary(self.pos);
+            return TokenKind::Unknown;
         };
         self.pos = lead + c.len_utf8();
         if is_whitespace(c) {

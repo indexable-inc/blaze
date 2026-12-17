@@ -278,10 +278,10 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         // The work list pops last first: alternative 1's start, its pattern, its goto, then
         // alternative 2's, .., then the join.
         stack.push(BindItem::Start(join));
-        for (i, &a) in list.iter().enumerate().rev() {
+        for (&a, &block) in list.iter().zip(blocks.iter()).rev() {
             stack.push(BindItem::Goto(join, p));
             stack.push(BindItem::Pat(a, place, ty, mode));
-            stack.push(BindItem::Start(blocks[i]));
+            stack.push(BindItem::Start(block));
         }
         Ok(())
     }
@@ -318,11 +318,10 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             return self.refuse_pat(Form::Malformed, p);
         }
         let fixed = n - u32::from(rest.is_some());
-        for (j, &sp) in es.iter().enumerate() {
+        for (j, &sp) in (0..n).zip(es.iter()) {
             if !binds.contains(&sp) {
                 continue;
             }
-            let j = j as u32;
             let (proj, t) = match rest {
                 Some(r) if j == r => {
                     // `rest @ ..`: its type is the checker's (`[T; N - k]` or `[T]`).

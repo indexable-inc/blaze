@@ -241,6 +241,7 @@ pub fn written_range_of(
         .find(|&(kind, _)| {
             !matches!(kind, SyntaxKind::ATTR | SyntaxKind::DOC_COMMENT) && !kind.is_trivia()
         })
+        .filter(|(_, child)| range.contains_range(*child))
         .map_or(range.start(), |(_, it)| it.start());
     TextRange::new(start, range.end())
 }

@@ -291,7 +291,9 @@ fn builtin_pat<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker> {
         p.expect(T![')']);
         Some(m.complete(p, CFG_PRED_PAT))
     } else {
-        m.abandon(p);
+        // Even a truncated `builtin #` must own its tokens when parsed as a root pattern.
+        p.error("expected `deref` or `cfg`");
+        m.complete(p, ERROR);
         None
     }
 }

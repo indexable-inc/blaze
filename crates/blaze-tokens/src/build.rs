@@ -10,7 +10,7 @@
 
 use core::fmt;
 use core::hash::BuildHasher;
-use core::mem::offset_of;
+use core::mem::{offset_of, size_of_val};
 
 use blaze_format_core::{Own, Placed, Writer, WriterOpts};
 use blaze_hash::{FixedState, FrameMap};
@@ -274,6 +274,29 @@ impl<'b> TokensBuilder<'b> {
         with alloc = arena.alloc() {
             append_column(&mut self.words, &[parser::Tokens::EOF_WORD; PAD]);
         };
+        // The first root field must reach back over every column with an i32.
+        // Reject impossible records before allocating a second copy in the arena.
+        // slice_as below checks the exact distances, including alignment padding.
+        let columns = [
+            size_of_val(self.words.as_slice()),
+            size_of_val(self.lexeme_of.as_slice()),
+            size_of_val(self.ctxs.as_slice()),
+            size_of_val(self.origin_values.as_slice()),
+            size_of_val(self.origin_tags.as_slice()),
+            size_of_val(self.joined.as_slice()),
+            size_of_val(self.lexeme_ends.as_slice()),
+            size_of_val(self.lexeme_bytes.as_slice()),
+            size_of_val(self.nodes.as_slice()),
+            size_of_val(self.groups.as_slice()),
+        ];
+        let payload = columns.iter().copied().fold(0usize, usize::saturating_add);
+        let overhead = blaze_format_core::HEADER_LEN + size_of::<TokensRoot>()
+            + (columns.len() + 1) * (blaze_format_core::ALIGN - 1);
+        if payload > crate::form::at(i32::MIN.unsigned_abs())
+            || isize::try_from(payload.saturating_add(overhead)).is_err()
+        {
+            return Err(BuildError::TooLarge { what: "bytes in a relative column offset" });
+        }
         // `Writer` grows its buffer across calls, so it holds an allocator (unmanaged-conversion
         // step 9): the arena's `Bump` handle, whose buffer `into_bump_slice` hands back for `'b`.
         let mut out = Writer::new(WriterOpts { schema: TOKENS_SCHEMA, alloc: Own(arena.bump()), capacity: None });
@@ -330,6 +353,8 @@ impl<'b> TokensBuilder<'b> {
             .len()
             .checked_add(text.len())
             .and_then(|end| u32::try_from(end).ok())
+            // The first column always contains at least the parser pad.
+            .filter(|&end| end < i32::MIN.unsigned_abs())
             .ok_or(BuildError::TooLarge { what: "lexeme bytes" })?;
         with alloc = arena.alloc() {
             append_column(&mut self.lexeme_bytes, text.as_bytes());

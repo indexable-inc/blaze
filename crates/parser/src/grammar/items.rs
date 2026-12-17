@@ -884,12 +884,15 @@ pub(super) fn macro_call_after_excl<S: Sink>(p: &mut Parser<'_, S>) -> BlockLike
 
 pub(crate) fn token_tree<S: Sink>(p: &mut Parser<'_, S>) {
     let closing = |kind| match kind {
-        T!['{'] => T!['}'],
-        T!['('] => T![')'],
-        T!['['] => T![']'],
-        _ => unreachable!(),
+        T!['{'] => Some(T!['}']),
+        T!['('] => Some(T![')']),
+        T!['['] => Some(T![']']),
+        _ => None,
     };
-    let mut closing_paren_kind = closing(p.current());
+    let Some(mut closing_paren_kind) = closing(p.current()) else {
+        p.error("expected `{`, `[`, `(`");
+        return;
+    };
     let m = p.start();
     p.bump_any();
 
@@ -916,14 +919,15 @@ pub(crate) fn token_tree<S: Sink>(p: &mut Parser<'_, S>) {
     crate::scratch::with_u32s(|stack| {
         loop {
             while !p.at(EOF) && !p.at(closing_paren_kind) {
+                if let Some(close) = closing(p.current()) {
+                    stack.push(current_marker);
+                    stack.push(u32::from(u16::from(closing_paren_kind)));
+                    closing_paren_kind = close;
+                    current_marker = p.start().into_raw();
+                    p.bump_any();
+                    continue;
+                }
                 match p.current() {
-                    T!['{'] | T!['('] | T!['['] => {
-                        stack.push(current_marker);
-                        stack.push(u32::from(u16::from(closing_paren_kind)));
-                        closing_paren_kind = closing(p.current());
-                        current_marker = p.start().into_raw();
-                        p.bump_any();
-                    }
                     // Leave the brace for the nearest enclosing braced group.
                     T!['}'] => break,
                     T![')'] | T![']'] => p.err_and_bump("unmatched brace"),
@@ -936,13 +940,14 @@ pub(crate) fn token_tree<S: Sink>(p: &mut Parser<'_, S>) {
                 p.unwind_closer(closing_paren_kind);
             }
             Marker::from_raw(current_marker).complete(p, TOKEN_TREE);
-            match (stack.pop(), stack.pop()) {
-                (Some(close_raw), Some(marker_raw)) => {
-                    closing_paren_kind = SyntaxKind::from(close_raw as u16);
-                    current_marker = marker_raw;
-                }
-                _ => return,
-            }
+            // Frames are always pushed in pairs, with the closer widened from u16.
+            let Some(close_raw) = stack.pop() else { return };
+            let (Ok(close), Some(marker)) = (u16::try_from(close_raw), stack.pop()) else {
+                p.error("invalid token tree frame");
+                return;
+            };
+            closing_paren_kind = SyntaxKind::from(close);
+            current_marker = marker;
         }
     });
 }

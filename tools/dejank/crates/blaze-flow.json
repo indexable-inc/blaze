@@ -43,6 +43,28 @@
         "crates/blaze-flow/src/record.rs",
         "crates/blaze-flow/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H183",
+      "severity": "P1",
+      "summary": "Reject malformed flow tables before analysis and guard packed indices",
+      "mechanism": "Check root, projection, statement, block, operand, loan and origin references before issuing proofs. Bound builder IDs, matrix products, work counters and view loan issuance. Use native-width sparse offsets, share the loan adjacency representation, propagate traversal errors and match suspension statements exhaustively. Remove the solver dead-code allowance.",
+      "files": [
+        "crates/blaze-flow/src/bits.rs",
+        "crates/blaze-flow/src/cert.rs",
+        "crates/blaze-flow/src/flow.rs",
+        "crates/blaze-flow/src/loans.rs",
+        "crates/blaze-flow/src/loans/components.rs",
+        "crates/blaze-flow/src/loans/filter.rs",
+        "crates/blaze-flow/src/loans/points.rs",
+        "crates/blaze-flow/src/loans/solver.rs",
+        "crates/blaze-flow/src/moves.rs",
+        "crates/blaze-flow/src/record.rs",
+        "crates/blaze-flow/src/semiring.rs",
+        "crates/blaze-flow/src/soundness_oracle.rs",
+        "crates/blaze-flow/src/suspend.rs",
+        "crates/blaze-flow/src/view_borrows.rs"
+      ]
     }
   ],
   "open": [],
@@ -53,6 +75,7 @@
   },
   "conclusions": [
     "OutTargets is O(V+E), &out entry invariant is enforced, and cert uses a forward worklist (#3879).",
-    "ViewLoanSet uses a shared overflow-checked ViewLoanCounter, cert/moves enforce &out definite initialization at Return with flow-sensitive OutTargets, and indirect drop origin liveness is fixed (#3902); Wave-3 clean sign-off recorded (#3943)."
+    "ViewLoanSet uses a shared overflow-checked ViewLoanCounter, cert/moves enforce &out definite initialization at Return with flow-sensitive OutTargets, and indirect drop origin liveness is fixed (#3902); Wave-3 clean sign-off recorded (#3943).",
+    "H183 source review covered production code only. No known open P0/P1 findings. Infallible row accessors and standalone matrix helpers require validated IDs and dimensions. No compilation or runtime checks ran."
   ]
 }

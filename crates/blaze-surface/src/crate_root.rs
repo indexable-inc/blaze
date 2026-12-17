@@ -346,20 +346,20 @@ impl<N: AsRef<str>> CrateRootBuilder<N> {
         let builtin_attrs = Column::push(&mut out, &builtin_attrs);
         let features = Column::push(&mut out, &features);
         let head = self.head;
-        Ok(finish_with(out, |at| CrateRootRoot {
+        finish_with(out, "CrateRootRoot", |at| Ok(CrateRootRoot {
             krate: head.krate.0,
             root_module: head.root_module.0,
             root_file: head.root_file,
             prelude: key_word(head.prelude),
-            externs: externs.slice(at, offset_of!(CrateRootRoot, externs)),
-            deps: deps.slice(at, offset_of!(CrateRootRoot, deps)),
-            macro_use: macro_use.slice(at, offset_of!(CrateRootRoot, macro_use)),
-            macro_use_names: macro_use_names.slice(at, offset_of!(CrateRootRoot, macro_use_names)),
-            macro_exports: macro_exports.slice(at, offset_of!(CrateRootRoot, macro_exports)),
-            tools: tools.slice(at, offset_of!(CrateRootRoot, tools)),
-            builtin_attrs: builtin_attrs.slice(at, offset_of!(CrateRootRoot, builtin_attrs)),
-            features: features.slice(at, offset_of!(CrateRootRoot, features)),
-            strings: text.slice(at, offset_of!(CrateRootRoot, strings)),
+            externs: externs.try_slice(at, offset_of!(CrateRootRoot, externs))?,
+            deps: deps.try_slice(at, offset_of!(CrateRootRoot, deps))?,
+            macro_use: macro_use.try_slice(at, offset_of!(CrateRootRoot, macro_use))?,
+            macro_use_names: macro_use_names.try_slice(at, offset_of!(CrateRootRoot, macro_use_names))?,
+            macro_exports: macro_exports.try_slice(at, offset_of!(CrateRootRoot, macro_exports))?,
+            tools: tools.try_slice(at, offset_of!(CrateRootRoot, tools))?,
+            builtin_attrs: builtin_attrs.try_slice(at, offset_of!(CrateRootRoot, builtin_attrs))?,
+            features: features.try_slice(at, offset_of!(CrateRootRoot, features))?,
+            strings: text.try_slice(at, offset_of!(CrateRootRoot, strings))?,
             edition: head.edition,
             no_std: head.no_std,
             no_core: head.no_core,

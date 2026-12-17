@@ -665,50 +665,57 @@ fn for_each_observed_local<B: Allocator, C: Allocator>(
 /// Compact CSR mapping each `Local` to the sorted (non-decreasing) `Stmt` indices in the body
 /// that initialize or deinitialize any place of that local. Built once in `O(S + ops)`.
 pub(crate) struct LocalMods<A: Allocator> {
-    offsets: Vec<u32, A>,
+    offsets: Vec<usize, A>,
     stmts: Vec<Stmt, A>,
 }
 
 impl<A: Allocator + Copy> LocalMods<A> {
-    fn new_in<B: Allocator, C: Allocator>(flow: &Flow<B>, out_targets: &OutTargets<C>, alloc: A) -> Self {
+    fn new_in<B: Allocator, C: Allocator>(flow: &Flow<B>, out_targets: &OutTargets<C>, alloc: A) -> Result<Self, Bound> {
         let locals = usize::try_from(flow.locals).unwrap_or(0);
         let n = flow.stmts.len();
         let mut offsets = Vec::with_capacity_in(locals + 1, alloc);
-        offsets.resize(locals + 1, 0u32);
+        offsets.resize(locals + 1, 0usize);
         if locals == 0 || n == 0 {
-            return Self { offsets, stmts: Vec::new_in(alloc) };
+            return Ok(Self { offsets, stmts: Vec::new_in(alloc) });
         }
         for s in 0..n {
             for_each_init_effect(flow, out_targets, Stmt(s as u32), |p, _| {
-                offsets[flow.place(p).local.index()] += 1;
+                let count = &mut offsets[flow.place(p).local.index()];
+                *count = count.saturating_add(1);
             });
         }
-        let mut total = 0u32;
+        let mut total = 0usize;
         for c in offsets[..locals].iter_mut() {
-            total += *c;
+            let max_entries = (isize::MAX as usize) / core::mem::size_of::<Stmt>();
+            total = total.checked_add(*c).filter(|&n| n <= max_entries).ok_or(Bound::Passes {
+                what: "move statement entries",
+                limit: max_entries as u64,
+            })?;
             *c = total;
         }
         offsets[locals] = total;
-        let mut stmts = Vec::with_capacity_in(total as usize, alloc);
-        stmts.resize(total as usize, Stmt(0));
+        let mut stmts = Vec::with_capacity_in(total, alloc);
+        stmts.resize(total, Stmt(0));
         // Iterate statements in reverse so decrementing CSR cursors leaves each row sorted ascending.
         for s in (0..n).rev() {
             let stmt = Stmt(s as u32);
             for_each_init_effect(flow, out_targets, stmt, |p, _| {
                 let li = flow.place(p).local.index();
                 offsets[li] -= 1;
-                stmts[offsets[li] as usize] = stmt;
+                stmts[offsets[li]] = stmt;
             });
         }
-        Self { offsets, stmts }
+        Ok(Self { offsets, stmts })
     }
 }
 
 impl<A: Allocator> LocalMods<A> {
     #[inline]
-    fn row(&self, l: Local) -> &[Stmt] {
+    fn row(&self, l: Local) -> Option<&[Stmt]> {
         let i = l.index();
-        &self.stmts[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+        let start = *self.offsets.get(i)?;
+        let end = *self.offsets.get(i.checked_add(1)?)?;
+        self.stmts.get(start..end)
     }
 }
 
@@ -719,7 +726,7 @@ impl<A: Allocator> LocalMods<A> {
 /// - `SLOT_SINGLE_BASE <= slot < SLOT_DEFAULT`: single-block escape place modified only in
 ///   `Block(slot - SLOT_SINGLE_BASE)` and never observed outside that block.
 const SLOT_DEFAULT: u32 = u32::MAX;
-const SLOT_SINGLE_BASE: u32 = 1u32 << 31;
+pub(crate) const SLOT_SINGLE_BASE: u32 = 1u32 << 31;
 
 /// The two dataflows' entry states, one row per basic block, stored in compact delta-from-default
 /// coordinates `(alt, killed)` over only genuinely cross-block places:
@@ -754,6 +761,9 @@ impl<A: Allocator> Inits<A> {
     /// Returns `(maybe_init, maybe_uninit)` for place `q` on entry to basic block `b`.
     #[inline]
     pub fn block_entry_state<B: Allocator>(&self, flow: &Flow<B>, b: Block, q: Place) -> (bool, bool) {
+        if q.index() >= flow.places.len() || q.index() >= self.place_slot.len() {
+            return (true, true);
+        }
         if !self.reached.get(b.index()).copied().unwrap_or(false) {
             return (false, false);
         }
@@ -788,6 +798,9 @@ impl<A: Allocator> Inits<A> {
         is_arg: bool,
     ) -> (bool, bool) {
         let nb = flow.blocks.len();
+        if self.reached.len() != nb || self.eb_blk.index() >= nb || flow.validate().is_err() {
+            return (true, true);
+        }
         let alloc = self.reached.allocator();
         let mut seen = Vec::with_capacity_in(nb, alloc);
         seen.resize(nb, false);
@@ -878,9 +891,13 @@ impl<A: Allocator> Inits<A> {
     /// or `(false, true)`, the latest statement in `block.start..s` whose target or moved operand
     /// is a prefix of `q` determines `q`'s state; if none does, block `b`'s entry state holds.
     pub fn place_state_at<B: Allocator>(&self, flow: &Flow<B>, b: Block, s: Stmt, q: Place) -> (bool, bool) {
-        let start = flow.blocks[b.index()].start;
+        let Some(block) = flow.blocks.get(b.index()) else { return (true, true) };
+        if s.0 < block.start || s.0 > block.end || q.index() >= flow.places.len() || q.index() >= self.place_slot.len() {
+            return (true, true);
+        }
+        let start = block.start;
         if s.0 > start {
-            let mods = self.local_mods.row(flow.place(q).local);
+            let Some(mods) = self.local_mods.row(flow.place(q).local) else { return (true, true) };
             let end = mods.partition_point(|&t| t < s);
             let mut prev = u32::MAX;
             for &t in mods[..end].iter().rev() {
@@ -891,6 +908,9 @@ impl<A: Allocator> Inits<A> {
                     continue;
                 }
                 prev = t.0;
+                if t.index() >= flow.stmts.len() {
+                    return (true, true);
+                }
                 let mut last = None;
                 for_each_init_effect(flow, &self.out_targets, t, |p, on| {
                     if p == q || (self.subtrees.is_prefix(p, q) && !flow.is_out_root(p)) {
@@ -910,7 +930,10 @@ impl<A: Allocator> Inits<A> {
     /// path is no use of it (drop elaboration removes it; RFC 2094, "liveness": a variable is
     /// drop-live only where it may be initialized).
     pub fn drop_may_run<B: Allocator>(&self, flow: &Flow<B>, s: Stmt, p: Place) -> bool {
-        let b = flow.stmt_block[s.index()];
+        let Some(&b) = flow.stmt_block.get(s.index()) else { return true };
+        if p.index() >= flow.places.len() || p.index() >= self.place_slot.len() || b.index() >= self.reached.len() {
+            return true;
+        }
         if !self.reached[b.index()] {
             return false;
         }
@@ -939,6 +962,11 @@ pub fn for_each_operand<A: Allocator>(flow: &Flow<A>, value: Value, mut f: impl 
 
 /// The transfer of one statement on (init, uninit).
 pub fn transfer<A: Allocator>(flow: &Flow<A>, s: Stmt, init: &mut [u64], uninit: &mut [u64]) {
+    if flow.validate().is_err() || s.index() >= flow.stmts.len() {
+        init.fill(u64::MAX);
+        uninit.fill(u64::MAX);
+        return;
+    }
     let out_targets = OutTargets::new_in(flow, flow.stmts.allocator());
     for_each_init_effect(flow, &out_targets, s, |p, on| {
         if flow.is_out_root(p) {
@@ -1065,22 +1093,22 @@ fn compute_in_cycle<A: Allocator + Copy>(
 /// sparse row `(cur_idx, cur_val)`, writing the normalized result into `(next_idx, next_val)` in
 /// `O(cur_idx.len() + effects.len())`.
 fn apply_sorted_effects_sparse<A: Allocator>(
-    cur_idx: &[u32],
+    cur_idx: &[usize],
     cur_val: &[u64],
     effects: &[u32],
-    next_idx: &mut Vec<u32, A>,
+    next_idx: &mut Vec<usize, A>,
     next_val: &mut Vec<u64, A>,
 ) {
     next_idx.clear();
     next_val.clear();
     let (mut i, mut e) = (0usize, 0usize);
     while e < effects.len() {
-        let ew = (effects[e] >> 1) / 64;
+        let ew = ((effects[e] >> 1) / 64) as usize;
         let (mut set_m, mut clr_m) = (0u64, 0u64);
         while e < effects.len() {
             let entry = effects[e];
             let col = entry >> 1;
-            if col / 64 != ew {
+            if (col / 64) as usize != ew {
                 break;
             }
             let bit = 1u64 << (col % 64);
@@ -1129,10 +1157,15 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
     force_sparse: bool,
     alloc: A,
 ) -> Result<Inits<A>, Bound> {
+    flow.validate()?;
     let (nb, n, m) = (flow.blocks.len(), flow.stmts.len(), flow.places.len());
+    // One bit tags single-block slots and sparse effects. Reserve the all-ones sentinel.
+    if nb >= SLOT_SINGLE_BASE as usize || m > SLOT_SINGLE_BASE as usize {
+        return Err(Bound::Passes { what: "move slot encoding", limit: u64::from(SLOT_SINGLE_BASE - 1) });
+    }
     let subtrees = PlaceSubtrees::new_in(flow, alloc);
     let out_targets = OutTargets::new_in(flow, alloc);
-    let local_mods = LocalMods::new_in(flow, &out_targets, alloc);
+    let local_mods = LocalMods::new_in(flow, &out_targets, alloc)?;
     let mut reached = Vec::with_capacity_in(nb, alloc);
     reached.resize(nb, false);
     let mut place_slot = Vec::with_capacity_in(m, alloc);
@@ -1406,10 +1439,10 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
         // Sparse mode: pre-count per-block tracked effects to allocate the CSR once (zero bump
         // growth waste), then solve directly over sorted sparse rows.
         let mut eff_off = Vec::with_capacity_in(nb + 1, alloc);
-        eff_off.resize(nb + 1, 0u32);
+        eff_off.resize(nb + 1, 0usize);
         let mut total_eff = 0usize;
         for b in 0..nb {
-            eff_off[b] = total_eff as u32;
+            eff_off[b] = total_eff;
             if rank[b] == u32::MAX {
                 continue;
             }
@@ -1422,12 +1455,16 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
                 let qi = q as usize;
                 last_eff[qi] = 0;
                 if place_slot[qi] < SLOT_SINGLE_BASE {
-                    total_eff += 1;
+                    let max_entries = (isize::MAX as usize) / core::mem::size_of::<u32>();
+                    total_eff = total_eff.checked_add(1).filter(|&n| n <= max_entries).ok_or(Bound::Passes {
+                        what: "move sparse effects",
+                        limit: max_entries as u64,
+                    })?;
                 }
             }
             touched.clear();
         }
-        eff_off[nb] = total_eff as u32;
+        eff_off[nb] = total_eff;
 
         let mut eff_entries: Vec<u32, A> = Vec::with_capacity_in(total_eff, alloc);
         for b in 0..nb {
@@ -1456,11 +1493,11 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
         drop(last_eff);
         drop(touched);
 
-        let mut cur_alt_idx: Vec<u32, A> = Vec::new_in(alloc);
+        let mut cur_alt_idx: Vec<usize, A> = Vec::new_in(alloc);
         let mut cur_alt_val: Vec<u64, A> = Vec::new_in(alloc);
-        let mut cur_kill_idx: Vec<u32, A> = Vec::new_in(alloc);
+        let mut cur_kill_idx: Vec<usize, A> = Vec::new_in(alloc);
         let mut cur_kill_val: Vec<u64, A> = Vec::new_in(alloc);
-        let mut next_idx: Vec<u32, A> = Vec::new_in(alloc);
+        let mut next_idx: Vec<usize, A> = Vec::new_in(alloc);
         let mut next_val: Vec<u64, A> = Vec::new_in(alloc);
 
         while let Some(r) = worklist.pop_min() {
@@ -1470,7 +1507,7 @@ pub(crate) fn inits_with_sparse<A: Allocator + Copy>(
             }
             let blk = Block(rpo[r]);
             let bi = blk.index();
-            let effects = &eff_entries[eff_off[bi] as usize..eff_off[bi + 1] as usize];
+            let effects = &eff_entries[eff_off[bi]..eff_off[bi + 1]];
 
             cur_alt_idx.clear();
             cur_alt_val.clear();
@@ -1574,6 +1611,9 @@ fn index_slice_sibling_overlap<A: Allocator>(flow: &Flow<A>, a: Place, b: Place)
 /// (e.g., `ConstantIndex` moved out by `let [row] = arr;` vs `Index` in `&mut arr[0]`)
 /// may be uninitialized in `uninit`.
 pub fn maybe_uninit<A: Allocator>(flow: &Flow<A>, uninit: &[u64], q: Place) -> bool {
+    if q.index() >= flow.places.len() || uninit.len() < flow.places.len().div_ceil(64) || flow.validate().is_err() {
+        return true;
+    }
     (0..flow.places.len()).any(|r| {
         let r = Place(r as u32);
         bits::test(uninit, r.index())
@@ -1586,7 +1626,7 @@ pub fn maybe_uninit<A: Allocator>(flow: &Flow<A>, uninit: &[u64], q: Place) -> b
 /// Why `p` may not be moved out of, nearest projection first; `None` if it may.
 pub fn move_out<A: Allocator>(flow: &Flow<A>, mut p: Place) -> Option<MoveOut> {
     loop {
-        let row = flow.place(p);
+        let row = flow.places.get(p.index())?;
         match row.proj {
             Some(Proj::Deref) => return Some(MoveOut::Deref),
             Some(Proj::Index) => return Some(MoveOut::Index),
@@ -1598,7 +1638,11 @@ pub fn move_out<A: Allocator>(flow: &Flow<A>, mut p: Place) -> Option<MoveOut> {
             Some(Proj::Field(_) | Proj::Fields(_) | Proj::ConstantIndex { .. }
                 | Proj::Subslice { .. } | Proj::DerefBox | Proj::Downcast(_)) | None => {}
         }
-        p = row.parent?;
+        let parent = row.parent?;
+        if parent.index() >= p.index() {
+            return None;
+        }
+        p = parent;
     }
 }
 
@@ -1977,7 +2021,10 @@ pub fn check_moves_planted<A: Allocator + Copy>(
 
 /// What drop elaboration does at statement `s` for `p`, from the same dataflows.
 pub fn drop_kind<A: Allocator>(flow: &Flow<A>, st: &Inits<A>, s: Stmt, p: Place) -> DropKind {
-    let b = flow.stmt_block[s.index()];
+    let Some(&b) = flow.stmt_block.get(s.index()) else { return DropKind::Flag };
+    if p.index() >= flow.places.len() || p.index() >= st.place_slot.len() || b.index() >= st.reached.len() {
+        return DropKind::Flag;
+    }
     if !st.reached[b.index()] {
         return DropKind::Nothing;
     }

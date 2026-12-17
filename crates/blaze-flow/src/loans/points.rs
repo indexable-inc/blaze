@@ -94,19 +94,19 @@ impl<A: Allocator + Copy> Ready<A> {
 
 impl<A: Allocator + Copy> Points<A> {
     pub(super) fn new(flow: &Flow<A>, meter: &mut Meter, alloc: A) -> Result<Self, Exhausted> {
-        let points = 2 * flow.stmts.len();
+        let points = flow.stmts.len().checked_mul(2).ok_or(Exhausted)?;
         // Count and fill the CSR rows, initialise marks, and enter and finish each
         // point once. The edges are charged for counting, filling and DFS separately.
         meter.charge(points.saturating_mul(6))?;
         let mut offsets = Vec::with_capacity_in(points + 1, alloc);
         offsets.push(0usize);
-        let mut edge_count = 0;
+        let mut edge_count = 0usize;
         for s in 0..flow.stmts.len() {
             let stmt = Stmt(s as u32);
             let before = edge_count;
             edge_count += 1;
             offsets.push(edge_count);
-            flow.for_each_succ(stmt, |_| edge_count += 1);
+            flow.for_each_succ(stmt, |_| edge_count = edge_count.saturating_add(1));
             meter.charge((edge_count - before).saturating_mul(3))?;
             offsets.push(edge_count);
         }

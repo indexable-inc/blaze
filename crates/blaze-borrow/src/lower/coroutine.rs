@@ -71,7 +71,7 @@ use blaze_own::Vec;
 use core::alloc::Allocator;
 
 use blaze_flow::flow::{Block, BorrowKind, Flow, FlowBuilder, Local, Operand, Origin, Place, StmtKind};
-use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Expr, ExprId, ItemKey, Mutbl, PNode, PTy, PatId, PortableTys, Range};
+use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Expr, ExprId, ItemKey, List, Mutbl, PNode, PTy, PatId, PortableTys, Range};
 
 use crate::lower::identity::{Identity, Role};
 use crate::lower::{At, AwaitUnrelated, BodyOut, External, Facts, Form, Lower, LowerFacts, Refusal, Region, Task, TyD, range_of};
@@ -162,6 +162,19 @@ pub struct LoweredAsync<A: Allocator + Copy> {
     pub coarse: Option<Refusal>,
 }
 
+impl<A: Allocator + Copy> LoweredAsync<A> {
+    /// Both suspension analyses size their bitsets from this public flow's local count.
+    /// Check it against the actual columns before allocating those bitsets.
+    pub(super) fn flow_for_suspension(&self) -> Result<&Flow<A>, Refusal> {
+        let malformed = Refusal { form: Form::Malformed, range: self.range };
+        let locals = usize::try_from(self.flow.locals).map_err(|_| malformed)?;
+        if self.flow.args >= self.flow.locals || self.local_ty.len() != locals || self.local_wrap.len() != locals {
+            return Err(malformed);
+        }
+        Ok(&self.flow)
+    }
+}
+
 /// The body of async block `block` (an `Expr::AsyncBlock` of `body`) as its own flow.
 pub fn lower_async<A: Allocator + Copy, F: LowerFacts>(
     body: &BodyView<'_>,
@@ -193,7 +206,7 @@ fn lower_async_with<A: Allocator + Copy, F: Facts, R: crate::lower::one_call::Ca
         }
         // Async closure witnesses include the call future's parameters as well as its
         // captures so the exact Send/Sync interior only keeps those crossing an await.
-        let params = body.pat_lists.get(params.range()).ok_or(malformed)?;
+        let params = Lower::<F, A, R>::indexed_slice(body.pat_lists, *params).ok_or(malformed)?;
         let row = crate::lower::first_row(ck.closures.column::<0>(), block).ok_or(malformed)?;
         let sig = *ck.closures.column::<2>().get(row).ok_or(malformed)?;
         let tys = ck.types.view();
@@ -406,10 +419,7 @@ fn parts_with<A: Allocator + Copy>(
 ) -> Result<Vec<InteriorPart, A>, Refusal> {
     let range = lowered.range;
     let refuse = |form: Form| Refusal { form, range };
-    let flow = &lowered.flow;
-    if flow.args >= flow.locals || lowered.local_ty.len() != flow.locals as usize || lowered.local_wrap.len() != flow.locals as usize {
-        return Err(refuse(Form::Malformed));
-    }
+    let flow = lowered.flow_for_suspension()?;
     let saved = blaze_flow::suspend::saved(flow, alloc).map_err(|_| refuse(Form::Bound))?;
     let record = ck.types.view();
     let mut parts: Vec<InteriorPart, A> = Vec::new_in(alloc);
@@ -475,7 +485,7 @@ fn interior_with<A: Allocator + Copy>(
         record.children_of(node, &mut todo).map_err(|_| refuse(Form::InteriorTable))?;
         children.clear();
         target.children_of(node, &mut children).map_err(|_| refuse(Form::InteriorTable))?;
-        if todo[start..] != children[..] {
+        if todo.get(start..) != Some(children.as_slice()) {
             return Err(refuse(Form::InteriorTable));
         }
     }
@@ -540,11 +550,12 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         for k in 0..self.env_now.len() {
             let f = self.env_now[k];
             let kind = f.how;
-            let l = Local(1 + k as u32);
+            let Ok(field) = u32::try_from(k) else { return self.refuse(Form::Bound, block) };
+            let l = Local(1 + field); // field < nu and nu + 1 fits.
             let first = self.origs.len();
             // Polling owns the environment just like an FnOnce call.
             let through = Self::field_through(kind, ClosureKind::FnOnce).0;
-            self.bind_upvar(block, k as u32, f, through)?;
+            self.bind_upvar(block, field, f, through)?;
             // Captures are the first locals laid, so their position is the origin row.
             for o in first..self.origs.len() {
                 let Ok(slot) = u32::try_from(o) else { return self.refuse(Form::Bound, block) };
@@ -572,7 +583,8 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         // output. An async fn root uses its written signature in either grain.
         let owner_slots = !is_async_fn_root && <R::Grain as crate::lower::grain::Grain>::SLOTS;
         for (k, o) in (upvar_origins..all).enumerate() {
-            let external = if owner_slots { External::SigOwner(k as u32) } else { External::Sig };
+            let Ok(slot) = u32::try_from(k) else { return self.refuse(Form::Bound, block) };
+            let external = if owner_slots { External::SigOwner(slot) } else { External::Sig };
             externals.push((self.origs[o], external));
         }
         if is_async_fn_root {
@@ -692,8 +704,8 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             let tm = self.scope_temp_mark(d).min(temps);
             next = self.cancel_run(&mut slot, Run::Temporaries(start), tm, next);
             start = tm;
-            let vm = self.scope_marks[d] as usize;
-            let vend = self.scope_marks.get(d + 1).map_or(self.vars.len(), |&m| m as usize);
+            let vm = self.scope_marks[d];
+            let vend = self.scope_marks.get(d + 1).copied().unwrap_or(self.vars.len());
             if vm > vend || vend > self.vars.len() {
                 return self.refuse(Form::Malformed, e);
             }
@@ -766,9 +778,9 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         let fp = self.place_of(fut);
         // The awaited value's positions live while the future does: to the poll.
         if let Ok(w) = shadow {
-            let (start, n) = self.local_origs[w.0 as usize];
-            for k in start..start + n {
-                let o = self.origs[k as usize];
+            let Some(&(start, len)) = self.local_origs.get(w.0 as usize) else { return self.refuse(Form::Malformed, e) };
+            let Some(origins) = Self::indexed_slice(&self.origs, List { start, len }) else { return self.refuse(Form::Malformed, e) };
+            for &o in origins {
                 self.b.mentions(fut.0, o);
             }
         }
@@ -859,7 +871,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             let (fi, ri) = (self.info(fp), self.info(rp));
             if <R::Grain as crate::lower::grain::Grain>::SLOTS && fi.exact && ri.exact && ri.len <= fi.len {
                 let nout = ri.len;
-                let out_start = fi.start + (fi.len - nout);
+                let Some(out_start) = fi.start.checked_add(fi.len - nout) else { return self.refuse(Form::Bound, e) };
                 // A zero-width result must also agree with the declared output.
                 // Otherwise the await would silently drop all output constraints.
                 if nout == 0 {
@@ -869,8 +881,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                     if vs.len() != nout as usize {
                         return this.refuse(Form::Malformed, e);
                     }
-                    this.relate_by(out_start, ri.start, vs);
-                    Ok(())
+                    this.relate_by(out_start, ri.start, vs, e)
                 });
             }
             return self.refuse(Form::SigUnaligned, e);
@@ -908,6 +919,10 @@ impl<'b, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Low
         }
         let body = self.body;
         let facts: &'b F = self.facts;
+        // The return place and one argument per capture must have both rows.
+        if self.local_origs.len() <= self.env_now.len() || self.local_ty.len() <= self.env_now.len() {
+            return self.refuse(Form::Malformed, block);
+        }
         let (out_start, out_n) = self.local_origs[0];
         let sig = match facts.sig(body.owner) {
             Ok(sig) => sig,
@@ -962,23 +977,24 @@ impl<'b, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Low
             let input_index = if ordered { crate::lower::first_row(body.params, p) } else { index.get(&p).copied() };
             let Some(i) = input_index else { return self.refuse_pat(Form::AsyncFnCapture, p) };
             let (start, n) = self.local_origs[1 + k];
-            let Some(slots) = sig.input(i as u32) else {
+            let Ok(i) = u32::try_from(i) else { return self.refuse(Form::Bound, block) };
+            let Some(slots) = sig.input(i) else {
                 return self.refuse(Form::SigUnaligned, block);
             };
-            let declared = self.sig_declared(sig, i as u32, block)?;
+            let declared = self.sig_declared(sig, i, block)?;
             // Laid over the capture's own type in this flow (`lay_over`: a declared projection
             // the body normalized is hidden positions, not a count that differs).
             let capture_ty = self.local_ty[1 + k].ty;
-            let input = Some(i as u32);
+            let input = Some(i);
             if !self.lay_over(declared, capture_ty, slots, &mut laid, block)? {
                 return self.refuse(Form::SigPositionsUnaligned { positions: n as usize, regions: slots.len(), site: crate::lower::SigSite::Unlaid { input } }, block);
             }
             if laid.len() != n as usize {
                 return self.refuse(Form::SigPositionsUnaligned { positions: n as usize, regions: laid.len(), site: crate::lower::SigSite::Count { input } }, block);
             }
-            self.bind_async_regions(start, &laid, false);
+            self.bind_async_regions(start, &laid, false, block)?;
         }
-        self.bind_async_regions(out_start, &written, true);
+        self.bind_async_regions(out_start, &written, true, block)?;
         // The implied bounds of the captures' and the value's types (`&'a T`: `T: 'a`).
         let mut ranges: Vec<(u32, u32), A> = Vec::new_in(self.alloc);
         for l in 0..=self.env_now.len() {
@@ -994,11 +1010,12 @@ impl<'b, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Low
 
     /// Lay each signature region over a slot of a capture or the return place.
     /// A hidden position gets a placeholder of its own, as in `Lower::signature`.
-    fn bind_async_regions(&mut self, start: u32, laid: &[Option<Region>], output: bool) {
+    fn bind_async_regions(&mut self, start: u32, laid: &[Option<Region>], output: bool, block: ExprId) -> Result<(), Refusal> {
+        let origins = self.origin_range(start, laid.len(), block)?;
         // As in signature(), a higher-ranked result is universally quantified.
         // Its bound lifetimes must not share an input's existential with the same index.
         let mut late = blaze_own::BTreeMap::new_in(self.alloc);
-        for (j, &r) in laid.iter().enumerate() {
+        for (j, &r) in origins.zip(laid.iter()) {
             let u = match r {
                 Some(r @ Region::Late { .. }) if output && self.facts.fn_binders() => {
                     if let Some(&o) = late.get(&r) {
@@ -1012,9 +1029,10 @@ impl<'b, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Low
                 Some(r) => self.universal(r),
                 None => self.hidden_placeholder(),
             };
-            let o = self.origs[start as usize + j];
+            let Some(&o) = self.origs.get(j) else { return self.refuse(Form::Malformed, block) };
             self.b.known(o, u);
             self.b.known(u, o);
         }
+        Ok(())
     }
 }

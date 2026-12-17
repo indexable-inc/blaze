@@ -22,9 +22,7 @@ enum Pending {
 /// each range independently can change the result. For grammar-checked cuts,
 /// use [`crate::TopEntryPoint::parse_chunked`] on the full token stream.
 ///
-/// # Panics
-///
-/// Panics if `source` is 4 GiB or larger.
+/// A source too large for the lexer's u32 offsets stays in one range.
 pub fn split_top_level_chunks(source: &str, target_chunk_bytes: usize) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     scan(source, target_chunk_bytes, |range| ranges.push(range));
@@ -34,17 +32,18 @@ pub fn split_top_level_chunks(source: &str, target_chunk_bytes: usize) -> Vec<Ra
 fn scan(source: &str, target: usize, mut emit: impl FnMut(Range<usize>)) {
     use TokenKind::*;
 
-    // The cursor uses u32 byte lengths, just like LexedStr.
-    assert!(source.len() <= u32::MAX as usize, "a text of 4 GiB or more");
     if source.is_empty() {
         return;
     }
-    if source.len() <= target {
+    if source.len() <= target || u32::try_from(source.len()).is_err() {
         emit(0..source.len());
         return;
     }
     let text = source.strip_prefix(BOM).unwrap_or(source);
-    let text = &text[crate::lexed_str::script_prefix(text).1..];
+    let Some(text) = text.get(crate::lexed_str::script_prefix(text).1..) else {
+        emit(0..source.len());
+        return;
+    };
     let mut offset = source.len() - text.len();
     let mut start = 0;
     let mut depth = [0usize; 3];
@@ -52,13 +51,16 @@ fn scan(source: &str, target: usize, mut emit: impl FnMut(Range<usize>)) {
     let mut pending = Pending::None;
     for token in tokenize(text, FrontmatterAllowed::No) {
         let at = offset;
-        offset += token.len as usize;
+        let Ok(len) = usize::try_from(token.len) else { break };
+        let Some(end) = at.checked_add(len) else { break };
+        let Some(lexeme) = source.get(at..end) else { break };
+        offset = end;
         let kind = token.kind;
         match kind {
             Whitespace | LineComment { .. } | BlockComment { .. } => continue,
             // Only the edition-aware lexer understands Blaze interpolation and
             // regex quoting. Leave that suffix whole instead of guessing.
-            UnknownPrefix if matches!(&source[at..offset], "f" | "re") => break,
+            UnknownPrefix if matches!(lexeme, "f" | "re") => break,
             // Re-lexing the name after '#' can expose a literal prefix.
             ForcedKeywordIdent | RawLifetime
                 if matches!(source.as_bytes().get(offset), Some(b'#' | b'"' | b'\'')) => break,
@@ -67,9 +69,11 @@ fn scan(source: &str, target: usize, mut emit: impl FnMut(Range<usize>)) {
             // hash can itself start a new literal in those editions.
             Literal { kind: LiteralKind::RawCStr { n_hashes }, suffix_start } => {
                 let Some(hashes) = n_hashes else { break };
-                let end = at + suffix_start as usize;
-                let body = &source.as_bytes()[at + 3 + hashes as usize..end - 1 - hashes as usize];
-                if (hashes != 0 && end != offset) || body.iter().any(|&b| matches!(b, b'"' | b'\\')) {
+                let hashes = usize::from(hashes);
+                let Ok(end) = usize::try_from(suffix_start) else { break };
+                let Some(close) = end.checked_sub(1 + hashes) else { break };
+                let Some(body) = lexeme.as_bytes().get(3 + hashes..close) else { break };
+                if (hashes != 0 && end != len) || body.iter().any(|&b| matches!(b, b'"' | b'\\')) {
                     break;
                 }
             }
@@ -96,10 +100,10 @@ fn scan(source: &str, target: usize, mut emit: impl FnMut(Range<usize>)) {
         };
         pending = match pending {
             Pending::End(end) if kind == Pound => Pending::Pound(end),
-            Pending::End(end) if kind == Ident && !item_keyword(&source[at..offset]) => {
+            Pending::End(end) if kind == Ident && !item_keyword(lexeme) => {
                 // A macro name may precede '!', but "for !" in an impl
                 // and "where !" in a predicate continue the same item.
-                if crate::SyntaxKind::from_keyword(&source[at..offset], crate::Edition::CURRENT).is_some() {
+                if crate::SyntaxKind::from_keyword(lexeme, crate::Edition::CURRENT).is_some() {
                     Pending::None
                 } else {
                     Pending::Name(end)

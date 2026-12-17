@@ -555,7 +555,9 @@ impl Packer {
     /// The next element's number and its kind's bits.
     #[inline(always)]
     fn start(&mut self, kind: SyntaxKind) -> (u32, u32) {
-        assert!(self.words.len() < NO_PARENT as usize, "a tree of 2^32 - 1 elements or more");
+        // Reserve NO_PARENT even for the end of the tree. This bounds every element
+        // count and preorder index narrowed while constructing the packed columns.
+        assert!(self.words.len() < (NO_PARENT - 1) as usize, "a tree of 2^32 - 1 elements or more");
         let at = self.words.len() as u32;
         let kind = match (kind.0 as u32) < FAR_KIND {
             true => kind.0 as u32,
@@ -932,13 +934,13 @@ impl FlatTree {
 
     #[inline]
     pub fn is_token(&self, at: u32) -> bool {
-        self.words[at as usize] & TAG == TOKEN
+        self.words.get(at as usize).is_some_and(|&word| word & TAG == TOKEN)
     }
 
     /// Whether `at` is a lazy node: a node whose children are in its part, not the arrays.
     #[inline]
     pub fn is_lazy(&self, at: u32) -> bool {
-        self.words[at as usize] & TAG == LAZY
+        self.words.get(at as usize).is_some_and(|&word| word & TAG == LAZY)
     }
 
     /// How many nodes come before element `at`, which is an element.
@@ -957,13 +959,13 @@ impl FlatTree {
 
     #[inline]
     pub fn parent(&self, at: u32) -> Option<u32> {
-        let word = self.words[at as usize];
+        let &word = self.words.get(at as usize)?;
         let parent = match word & TAG {
-            NODE => self.node_parents[self.rank(at)],
+            NODE => *self.node_parents.get(self.rank(at))?,
             _ => match word >> UP {
                 0 => NO_PARENT,
                 FAR => side_value(&self.far, at, "parent"),
-                up => at - up,
+                up => at.checked_sub(up)?,
             },
         };
         (parent != NO_PARENT).then_some(parent)
@@ -1000,8 +1002,8 @@ impl FlatTree {
     /// The children and tokens of `at`, in order.
     #[inline]
     pub fn children_with_tokens(&self, at: u32) -> impl Iterator<Item = u32> + '_ {
-        let end = self.end(at);
-        let mut next = at + 1;
+        let end = if at < self.len() { self.end(at) } else { at };
+        let mut next = at.saturating_add(1);
         core::iter::from_fn(move || {
             let it = next;
             (it < end).then(|| {
@@ -1020,7 +1022,8 @@ impl FlatTree {
     /// `at` and the nodes under it, in preorder.
     #[inline]
     pub fn descendants(&self, at: u32) -> impl Iterator<Item = u32> + '_ {
-        (at..self.end(at)).filter(|&it| !self.is_token(it))
+        let end = if at < self.len() { self.end(at) } else { at };
+        (at..end).filter(|&it| !self.is_token(it))
     }
 
     /// Hashes what the subtree of `at` is made of, as the same subtree is hashed anywhere in
@@ -1374,10 +1377,12 @@ impl FlatTree {
             if let Some(parent) = open.last_mut() {
                 parent.cut |= top.cut;
             }
-            match (top.cut, top.hash) {
-                (true, _) if keeps(offset - top.start, size) => kept.push((top.new, 0)),
-                (false, Some(hash)) => kept.push((top.new, hash)),
-                (true, _) | (false, None) => {}
+            if top.cut {
+                if keeps(offset - top.start, size) {
+                    kept.push((top.new, 0));
+                }
+            } else if let Some(hash) = top.hash {
+                kept.push((top.new, hash));
             }
         }
 
@@ -1473,87 +1478,81 @@ impl FlatTree {
     /// give, made in one pass: its columns are written into its block as they are made, the
     /// copies around the splices with them, and the words that change after.
     pub fn splice_all(&self, splices: &[(u32, Splice<'_>)], source: Text) -> FlatTree {
-        assert!(!splices.is_empty(), "no splices to make");
+        self.try_splice_all(splices, source)
+            .expect("invalid splices or the new text is not the old one with the splices given made")
+    }
+
+    /// Like [`Self::splice_all`], returning `None` for invalid edits, incompatible lazy
+    /// expanders, mismatched source bytes or a result outside the packed tree's limits.
+    pub fn try_splice_all(&self, splices: &[(u32, Splice<'_>)], source: Text) -> Option<FlatTree> {
         let mut buffers = Buffers::take();
-        self.place(splices, &mut buffers.splicing.placed);
-        let last = *buffers.splicing.placed.last().expect("a splice placed");
-        let old_root_end = u32::from(self.range(0).end());
-        let root_end = old_root_end as u64 - last.end as u64 + last.new_end as u64;
-        assert!(
-            root_end <= u32::MAX as u64
-                && root_end <= source.len() as u64
-                && (old_root_end as usize != self.source.len() || root_end == source.len() as u64),
-            "the new text, of {} bytes, is not the root's after the splices, to byte {root_end}",
-            source.len(),
-        );
-        assert!(
-            source.is_char_boundary(usize::from(self.range(0).start()))
-                && source.is_char_boundary(root_end as usize),
-            "the spliced root splits a UTF-8 character",
-        );
-        assert!(
-            self.spliced_text(&buffers.splicing.placed, splices, &source),
-            "the new text is not the old one with the splices given made",
-        );
-        let len = self.len() as u64 - last.hi as u64 + (last.new_lo + last.added) as u64;
-        assert!(len < NO_PARENT as u64, "a tree of 2^32 - 1 elements or more");
-        let tree = match splices.iter().all(|(_, it)| matches!(it, Splice::Token(_))) {
-            true => self.splice_tokens(splices, &mut buffers, source),
-            false => self.splice_subtrees(splices, len as u32, &mut buffers, source),
+        let tree = match self.place(splices, &mut buffers.splicing.placed, &source) {
+            None => None,
+            Some(_) if splices.iter().all(|(_, it)| matches!(it, Splice::Token(_))) => {
+                Some(self.splice_tokens(splices, &mut buffers, source))
+            }
+            Some(len) => self.splice_subtrees(splices, len, &mut buffers, source),
         };
         buffers.give();
         tree
     }
 
     /// Pushes to `placed`, empty, where each of `splices` is in this tree and in the one they
-    /// make.
-    #[expect(
-        blaze::narrowed_len,
-        reason = "a tree's ranges are u32 (TextSize), and a splice's token text is not checked \
-                  under 4 GiB before this: a larger token needs a typed refusal at the splice"
-    )]
-    fn place(&self, splices: &[(u32, Splice<'_>)], placed: &mut Vec<Placed>) {
+    /// make. Return the new element count only after checking the final gap as well.
+    fn place(
+        &self,
+        splices: &[(u32, Splice<'_>)],
+        placed: &mut Vec<Placed>,
+        source: &str,
+    ) -> Option<u32> {
+        if splices.is_empty() || splices.len() > self.words.len() {
+            return None;
+        }
         placed.reserve(splices.len());
+        let root = self.range(0);
+        let (mut old_at, mut new_at) = (0, 0u32);
+        let (mut old_byte, mut new_byte) = (u32::from(root.start()), u32::from(root.start()));
         for &(at, splice) in splices {
-            let kind = self.kind(at);
+            if at < old_at || at >= self.len() {
+                return None;
+            }
             let (hi, added, len) = match splice {
                 Splice::Subtree(with) => {
-                    assert!(
-                        !self.is_token(at) && !with.is_token(0) && with.kind(0) == kind,
-                        "element {at} is replaced by a {:?} that is not a node of its kind, {kind:?}",
-                        with.kind(0),
-                    );
+                    if self.is_token(at) || with.is_token(0) || with.kind(0) != self.kind(at) {
+                        return None;
+                    }
                     (self.end(at), with.len(), u32::from(with.range(0).len()))
                 }
                 Splice::Token(text) => {
-                    assert!(self.is_token(at), "element {at} ({kind:?}) is not a token");
-                    (at + 1, 1, u32::try_from(text.len()).expect("a token of under 4 GiB"))
+                    if !self.is_token(at) {
+                        return None;
+                    }
+                    let Ok(len) = u32::try_from(text.len()) else { return None };
+                    (at.checked_add(1)?, 1, len)
                 }
             };
             let old = self.range(at);
             let (start, end) = (u32::from(old.start()), u32::from(old.end()));
-            let (new_lo, new_start) = match placed.last() {
-                None => (at as u64, start as u64),
-                Some(before) => {
-                    assert!(
-                        before.hi <= at,
-                        "the splice of element {at} is in or before that of element {}",
-                        before.lo,
-                    );
-                    let new_lo =
-                        at as u64 - before.hi as u64 + (before.new_lo + before.added) as u64;
-                    (new_lo, start as u64 - before.end as u64 + before.new_end as u64)
-                }
-            };
-            let new_end = new_start + len as u64;
-            assert!(
-                new_lo + (added as u64) < NO_PARENT as u64,
-                "a tree of 2^32 - 1 elements or more"
-            );
-            assert!(new_end <= u32::MAX as u64, "a text of 4 GiB or more");
-            let (new_lo, new_start, new_end) = (new_lo as u32, new_start as u32, new_end as u32);
+            let new_lo = new_at.checked_add(at - old_at)?;
+            let new_start = new_byte.checked_add(start.checked_sub(old_byte)?)?;
+            let new_end = new_start.checked_add(len)?;
+            new_at = new_lo.checked_add(added)?;
+            old_at = hi;
+            old_byte = end;
+            new_byte = new_end;
             placed.push(Placed { lo: at, hi, added, new_lo, start, end, new_start, new_end });
         }
+        let old_end = u32::from(root.end());
+        let new_end = new_byte.checked_add(old_end.checked_sub(old_byte)?)?;
+        let len = new_at.checked_add(self.len().checked_sub(old_at)?)?;
+        if len == NO_PARENT
+            || (usize::from(root.end()) == self.source.len() && new_end as usize != source.len())
+            || source.get(usize::from(root.start())..new_end as usize).is_none()
+            || !self.spliced_text(placed, splices, source)
+        {
+            return None;
+        }
+        Some(len)
     }
 
     /// Whether `source` is this tree's text with `placed`'s `splices` made: the text around
@@ -1563,7 +1562,10 @@ impl FlatTree {
             text.as_bytes().get(from as usize..to as usize)
         }
         let same = |new: u32, old: u32, to: u32| {
-            let it = bytes(source, new, new + (to - old));
+            let Some(end) = to.checked_sub(old).and_then(|gap| new.checked_add(gap)) else {
+                return false;
+            };
+            let it = bytes(source, new, end);
             it.is_some() && it == bytes(&self.source, old, to)
         };
         let root = self.range(0);
@@ -1744,7 +1746,7 @@ impl FlatTree {
         len: u32,
         buffers: &mut Buffers,
         source: Text,
-    ) -> FlatTree {
+    ) -> Option<FlatTree> {
         let Buffers { packer, splicing, kept, spare, .. } = buffers;
         let Splicing { placed, ancestors, patches } = splicing;
         let (placed, far, big) = (&placed[..], &mut packer.far, &mut packer.big);
@@ -1783,7 +1785,7 @@ impl FlatTree {
                 let word = match (spliced, subtree(g)) {
                     (Some(_), Some(with)) => with.words[0],
                     (Some(it), None) => self.token_word(it, big),
-                    (None, _) => self.words[next as usize],
+                    (None, Some(_) | None) => self.words[next as usize],
                 };
                 if word & TAG != NODE {
                     let it = spliced.map_or_else(|| moved(placed, g, next), |it| it.new_lo);
@@ -1815,17 +1817,17 @@ impl FlatTree {
         let kept_ours: usize =
             ours.map_or(0, |lazy| splices_and_gaps().map(|g| lazy.indices(gaps(g)).len()).sum());
         let mut expander = ours.filter(|_| kept_ours > 0).map(|it| (it.expand, it.data));
-        for (g, it) in placed.iter().enumerate() {
+        for g in 0..placed.len() {
             let theirs =
                 subtree(g).and_then(|with| with.lazy.as_ref()).filter(|it| !it.nodes.is_empty());
             match (expander, theirs) {
-                (Some((expand, data)), Some(theirs)) => assert!(
-                    data == theirs.data && core::ptr::fn_addr_eq(expand, theirs.expand),
-                    "a tree's lazy nodes and those replacing element {} have different expanders",
-                    it.lo,
-                ),
+                (Some((expand, data)), Some(theirs)) => {
+                    if data != theirs.data || !core::ptr::fn_addr_eq(expand, theirs.expand) {
+                        return None;
+                    }
+                }
                 (None, Some(theirs)) => expander = Some((theirs.expand, theirs.data)),
-                (_, None) => (),
+                (Some(_) | None, None) => (),
             }
         }
         let lazy = expander.map(|(expand, data)| {
@@ -1919,7 +1921,7 @@ impl FlatTree {
                     with.offset(at - it.new_lo) - u32::from(with.range(0).start()) + it.new_start
                 }
                 (Some(it), None) => it.new_start,
-                (None, _) => {
+                (None, Some(_) | None) => {
                     let old = match g {
                         0 => at,
                         g => at - (placed[g - 1].new_lo + placed[g - 1].added) + placed[g - 1].hi,
@@ -1943,7 +1945,7 @@ impl FlatTree {
         for &(at, word) in patches.iter() {
             words[at as usize] = word;
         }
-        tree
+        Some(tree)
     }
 
     /// The tree with token `at`'s text replaced by `text` (its kind stays), over `source`, the
@@ -1972,7 +1974,7 @@ impl FlatTree {
     fn slot(&self, at: u32) -> &OnceLock<Part> {
         let lazy = match (self.is_lazy(at), &self.lazy) {
             (true, Some(lazy)) => lazy,
-            (false, _) | (true, None) => {
+            (false, Some(_) | None) | (true, None) => {
                 panic!("element {at} ({:?}) is not a lazy node", self.kind(at))
             }
         };

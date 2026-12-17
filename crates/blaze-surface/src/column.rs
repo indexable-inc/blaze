@@ -5,7 +5,8 @@ use core::mem::{align_of, size_of, size_of_val};
 use core::ops::Range;
 
 use blaze_format::{FormatError, Record, Slice, Writer};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, Int};
+pub(crate) use blaze_own::blaze_int::idx as wide;
 
 use crate::error::BuildError;
 use crate::scratch::{ScratchString, scratch_string};
@@ -96,19 +97,15 @@ blaze_format::record! {
 
 impl Text {
     pub(crate) fn range(self) -> Range<usize> {
-        wide(self.at)..wide(self.at) + wide(self.len)
+        let start = wide(self.at);
+        start..start.saturating_add(wide(self.len))
     }
-}
-
-/// `value` as a `usize`: every target blaze runs on has a `usize` of 64 bits.
-pub(crate) fn wide(value: u32) -> usize {
-    usize::try_from(value).expect("a u32 fits a usize on every target blaze runs on")
 }
 
 /// How far `bytes`, a part of `buffer`, are from its start: what a [`FormatError`] names.
 pub(crate) fn at_of(bytes: &[u8], buffer: &[u8]) -> u64 {
     let at = bytes.as_ptr().addr().wrapping_sub(buffer.as_ptr().addr());
-    u64::try_from(at).expect("a byte offset fits a u64 on every target blaze runs on")
+    at.widen_to::<u64>()
 }
 
 /// [`at_of`] of a record read from `buffer`.
@@ -118,7 +115,7 @@ pub(crate) fn at_of_record<T: Record>(record: &T, buffer: &[u8]) -> u64 {
 
 /// Where the field `offset` bytes into a record written at `at` is.
 pub(crate) fn field_at(at: u64, offset: usize) -> u64 {
-    at + u64::try_from(offset).expect("a field's offset fits a u64")
+    at.saturating_add(offset.widen_to::<u64>())
 }
 
 /// A count of `table`'s rows as the `u32` a record holds, refused past `u32::MAX`.
@@ -144,10 +141,6 @@ impl Column {
     }
 
     /// The slice of this column for the field `offset` bytes into a record written at `at`.
-    pub(crate) fn slice<T>(self, at: u64, offset: usize) -> Slice<T> {
-        self.try_slice(at, offset).unwrap_or_else(|unfit| panic!("{unfit}"))
-    }
-
     pub(crate) fn try_slice<T>(self, at: u64, offset: usize) -> Result<Slice<T>, blaze_format::Unfit> {
         match self.len {
             0 => Ok(Slice::EMPTY),
@@ -169,13 +162,17 @@ fn column_distance_includes_the_root_field_offset() {
 /// `make` builds the root from where it will be written, so its slices can be made.
 pub(crate) fn finish_with<'a, R: Record>(
     mut out: Writer<Alloc<'a>>,
-    make: impl FnOnce(u64) -> R,
-) -> RecordBytes<'a> {
+    table: &'static str,
+    make: impl FnOnce(u64) -> Result<R, blaze_format::Unfit>,
+) -> Result<RecordBytes<'a>, BuildError> {
     let at = out.next::<R>();
-    let root = make(at);
+    let root = make(at).map_err(|unfit| match unfit {
+        blaze_format::Unfit::Far { .. } | blaze_format::Unfit::Long { .. } => BuildError::TooLarge { table },
+        blaze_format::Unfit::Forward { .. } => BuildError::Disagrees { table, what: "column follows its root" },
+    })?;
     let written = out.push(&root);
     debug_assert_eq!(written, at);
-    out.finish(at)
+    Ok(out.finish(at))
 }
 
 /// A string table while it is built: each pushed text is appended whole, so the table is UTF-8
@@ -205,8 +202,8 @@ impl<'a> Strings<'a> {
     }
 
     /// The text `text` names, a [`Text`] this table gave.
-    pub(crate) fn of(&self, text: Text) -> &str {
-        &self.text.0.as_str()[text.range()]
+    pub(crate) fn of(&self, text: Text) -> Option<&str> {
+        text_in(self.text.0.as_str(), text)
     }
 
     /// Appends the text `text` names in `staging` to this table.
@@ -216,7 +213,8 @@ impl<'a> Strings<'a> {
         text: Text,
         table: &'static str,
     ) -> Result<Text, BuildError> {
-        self.push(staging.of(text), table)
+        let name = staging.of(text).ok_or(BuildError::BadIndex { table, index: text.at })?;
+        self.push(name, table)
     }
 
     pub(crate) fn bytes(&self) -> &[u8] {

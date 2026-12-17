@@ -106,7 +106,8 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, options: SkipOptions, plant: Pl
             }
         }
         let q = scan.next(from).ok_or(SkipError::Unclosed)?;
-        pos = match bytes[q] {
+        let byte = *bytes.get(q).ok_or(SkipError::Unclosed)?;
+        pos = match byte {
             b'{' => {
                 depth += 1;
                 q + 1
@@ -131,8 +132,8 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, options: SkipOptions, plant: Pl
                 Some(_) | None => q + 1,
             },
             b'"' | b'#' => {
-                let quote = bytes[q] == b'"';
-                let before = &bytes[pos..q];
+                let quote = byte == b'"';
+                let before = bytes.get(pos..q).ok_or(SkipError::Unclosed)?;
                 // LexedStr splits k#ident after k in every edition. As for an
                 // ordinary identifier, the hash starts a new token here.
                 if before.ends_with(b"r")
@@ -317,15 +318,19 @@ fn exact(cpu: Cpu, text: &str, start: usize, q: usize, options: SkipOptions, pla
         // extension necessarily contains it. Fatal errors consume to EOF,
         // leaving the body unclosed rather than exposing an inner brace.
         let at = cursor.pos();
-        if !options.c_strings && matches!(&text.as_bytes()[at..], [b'c', b'"', ..] | [b'c', b'r', b'"' | b'#', ..]) {
+        let Some(rest) = text.get(at..) else {
+            return text.len();
+        };
+        let Some(&first) = rest.as_bytes().first() else {
+            return text.len();
+        };
+        if !options.c_strings && matches!(rest.as_bytes(), [b'c', b'"', ..] | [b'c', b'r', b'"' | b'#', ..]) {
             // Before 2021 the identifier ends before the hash or ordinary string.
             cursor.eat_identifier();
             continue;
         }
-        if (options.f_strings && text.as_bytes()[at] == b'f')
-            || (options.regex_literals && text.as_bytes()[at] == b'r')
-        {
-            if let Some(literal) = opaque::scan(&text[at..], options.regex_literals, |rest| {
+        if (options.f_strings && first == b'f') || (options.regex_literals && first == b'r') {
+            if let Some(literal) = opaque::scan(rest, options.regex_literals, |rest| {
                 Cursor::new(rest, 0, false, cpu, plant).next_end()
             }) {
                 return at + literal.len;

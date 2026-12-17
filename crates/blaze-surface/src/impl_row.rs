@@ -5,6 +5,8 @@ use core::fmt;
 use blaze_id::{ContentId, ItemKey, Portable};
 use blaze_own::Alloc;
 
+use crate::column::{count, wide};
+use crate::error::BuildError;
 use crate::impl_index::BucketKey;
 use crate::scratch::ScratchVec;
 use crate::shape::SelfShape;
@@ -153,7 +155,7 @@ unsafe impl Portable for ImplRow {}
 
 impl ImplRow {
     /// Build a transient index over the caller's cold rows. All IDs are local to this table.
-    pub fn compact_table<'a>(rows: &'a [Self], alloc: Alloc<'a>) -> CompactImplTable<'a> {
+    pub fn compact_table<'a>(rows: &'a [Self], alloc: Alloc<'a>) -> Result<CompactImplTable<'a>, BuildError> {
         CompactImplTable::from_rows(rows, alloc)
     }
 
@@ -251,19 +253,24 @@ pub struct CompactImplTable<'a> {
 const _: () = assert!(core::mem::size_of::<CompactImplTable<'static>>() == 7 * core::mem::size_of::<usize>());
 
 impl<'a> CompactImplTable<'a> {
-    /// Panics if the input exceeds the 26-bit header address space.
-    pub fn from_rows(headers: &'a [ImplRow], alloc: Alloc<'a>) -> Self {
-        assert!(headers.len() <= CompactImplRow::MAX_HEADER_OFF as usize + 1, "compact impl header offset overflow");
+    /// Refuse input exceeding the 26-bit header address space before allocating.
+    pub fn from_rows(headers: &'a [ImplRow], alloc: Alloc<'a>) -> Result<Self, BuildError> {
+        let table = "compact impl headers";
+        if headers.len() > wide(CompactImplRow::MAX_HEADER_OFF) + 1 {
+            return Err(BuildError::TooLarge { table });
+        }
         let mut rows = ScratchVec::with_capacity_in(headers.len(), alloc);
         with alloc = alloc {
             for (i, header) in headers.iter().enumerate() {
                 let flags = header.flags.intersect(ImplFlags::HEADER);
-                rows.push(CompactImplRow::new(0, 0, 0, i as u32, flags).expect("checked header offset and flags"));
+                let offset = count(i, table)?;
+                let row = CompactImplRow::new(0, 0, 0, offset, flags).ok_or(BuildError::TooLarge { table })?;
+                rows.push(row);
             }
         }
 
         // Assign collision-free IDs in place. Never sort or copy the large cold rows.
-        let item = |r: &CompactImplRow| headers[r.header_off() as usize].impl_;
+        let item = |r: &CompactImplRow| headers[wide(r.header_off())].impl_;
         rows.sort_unstable_by_key(item);
         let mut impl_id = 0u32;
         for i in 0..rows.len() {
@@ -272,7 +279,7 @@ impl<'a> CompactImplTable<'a> {
             }
             rows[i].impl_id = impl_id;
         }
-        let order = |r: &CompactImplRow| bucket_order(BucketKey::of(&headers[r.header_off() as usize]));
+        let order = |r: &CompactImplRow| bucket_order(BucketKey::of(&headers[wide(r.header_off())]));
         rows.sort_unstable_by_key(|r| order(r).2);
         let mut head = 0;
         for i in 0..rows.len() {
@@ -299,7 +306,7 @@ impl<'a> CompactImplTable<'a> {
                 TraitGroup::Inherent => ImplRow::INHERENT_TRAIT_ID,
             };
         }
-        Self { rows, headers }
+        Ok(Self { rows, headers })
     }
 
     pub fn rows(&self) -> &[CompactImplRow] {
@@ -308,7 +315,7 @@ impl<'a> CompactImplTable<'a> {
 
     /// Original row at the given header offset, including all filing flags.
     pub fn header(&self, offset: u32) -> Option<&'a ImplRow> {
-        self.headers.get(offset as usize)
+        self.headers.get(wide(offset))
     }
 
     /// Exact range only. Query head zero separately for blanket candidates.
@@ -323,7 +330,7 @@ impl<'a> CompactImplTable<'a> {
     /// Translate a portable bucket once. Repeated probes can use the returned IDs.
     pub fn by_bucket(&self, key: BucketKey) -> &[CompactImplRow] {
         let hit = self.rows.binary_search_by_key(&bucket_order(key), |r| {
-            bucket_order(BucketKey::of(&self.headers[r.header_off() as usize]))
+            bucket_order(BucketKey::of(&self.headers[wide(r.header_off())]))
         });
         let Ok(at) = hit else { return &[] };
         let row = self.rows[at];
@@ -363,7 +370,7 @@ mod tests {
             row(5, None, SelfShape::BLANKET, ImplFlags::BLIND.with_why(17)),
             row(2, Some(key(2)), rigid, ImplFlags::CONST),
         ];
-        let table = ImplRow::compact_table(&rows, alloc);
+        let table = ImplRow::compact_table(&rows, alloc).unwrap();
         assert_eq!(table.rows().len(), rows.len());
         for cold in &rows {
             let bucket = BucketKey::of(cold);
@@ -387,6 +394,6 @@ mod tests {
         assert!(table.by_bucket(BucketKey::Inherent { shape: other }).is_empty());
         assert!(table.by_trait_and_head(u32::MAX, u32::MAX).is_empty());
         assert!(table.header(u32::MAX).is_none());
-        assert!(ImplRow::compact_table(&[], alloc).rows().is_empty());
+        assert!(ImplRow::compact_table(&[], alloc).unwrap().rows().is_empty());
     }
 }

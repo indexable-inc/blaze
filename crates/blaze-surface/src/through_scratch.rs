@@ -143,7 +143,7 @@ impl<'a> ThroughScratch<'a> {
     /// world's edges and chains through it, and gives the block back, empty, when it ends.
     fn walk<'s, 'w>(&'s mut self) -> Walk<'s, 'a, 'w> {
         self.clear();
-        self.walks += 1;
+        self.walks = self.walks.saturating_add(1);
         let mut walk = Walk { reached: ScratchVec::new_in(self.alloc), edges: 0, scratch: self };
         walk.swap_empty_nodes();
         walk
@@ -196,7 +196,7 @@ impl<'w> Walk<'_, '_, 'w> {
     /// The slot of `key`, if the walk has reached it.
     fn find(&mut self, key: ItemKey) -> Option<u32> {
         let scratch = &mut *self.scratch;
-        scratch.finds += 1;
+        scratch.finds = scratch.finds.saturating_add(1);
         if scratch.keys.len() <= LINEAR {
             let at = scratch.keys.iter().position(|k| *k == key)?;
             // Below MAX_REACHED, so it fits.
@@ -370,7 +370,7 @@ fn walk_sources<'w, W: Sources<'w>>(
             }
             let row = &reached[i];
             let Node::Edges { edges, krate, chain } = row.node else {
-                unreachable!("only importers enter the frontier")
+                return Err(Through::Unbounded);
             };
             let asker = Asker { krate, chain };
             let mut acc = None;

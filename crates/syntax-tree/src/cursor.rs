@@ -635,18 +635,11 @@ impl SyntaxNode {
     }
 
     pub fn token_at_offset(&self, offset: TextSize) -> TokenAtOffset<SyntaxToken> {
-        <TokenAtOffset<SyntaxToken>>::at::<SyntaxElement>(
-            self.text_range(),
-            offset,
-            // The last element starting at or before a covered byte is its
-            // token or a lazy leaf. Only the latter needs one more search.
-            |range| {
-                let (root, at) = inner(self.0.root, self.0.at);
-                let leaf = flat(&root).tree.last_starting(at, range.start())?;
-                Some(flat_element(root, leaf))
-            },
-            |it, offset| it.token_at_offset(offset),
-        )
+        TokenAtOffset::at(self, self.text_range(), offset, |node, byte| {
+            let (root, at) = inner(node.0.root, node.0.at);
+            let leaf = flat(&root).tree.last_starting(at, byte)?;
+            Some(flat_element(root, leaf))
+        })
     }
 
     pub fn covering_element(&self, range: TextRange) -> SyntaxElement {
@@ -761,15 +754,6 @@ impl SyntaxElement {
 
     pub fn prev_sibling_or_token(&self) -> Option<SyntaxElement> {
         self.dispatch(SyntaxNode::prev_sibling_or_token, SyntaxToken::prev_sibling_or_token)
-    }
-
-    fn token_at_offset(&self, offset: TextSize) -> TokenAtOffset<SyntaxToken> {
-        assert!(self.text_range().start() <= offset && offset <= self.text_range().end());
-        match self {
-            // clone: the owned token the signature returns, a count bump
-            NodeOrToken::Token(token) => TokenAtOffset::Single(token.clone()),
-            NodeOrToken::Node(node) => node.token_at_offset(offset),
-        }
     }
 }
 

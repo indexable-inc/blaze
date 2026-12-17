@@ -1,5 +1,7 @@
 //! Ordered summaries of delimiters after cancelling matching open/close pairs.
 
+use blaze_int::idx;
+
 use crate::lexer::{Cursor, Plant};
 use crate::{Cpu, TokenKind};
 
@@ -30,11 +32,12 @@ impl StackMonoid {
         Ok(Self { close, open })
     }
 
-    /// For bounded inputs. Panics if either unmatched count exceeds u32::MAX.
+    /// Saturate unmatched counts. Use checked_combine when composing
+    /// unbounded inputs, since saturation loses associativity.
     pub const fn combine(self, rhs: Self) -> Self {
-        match self.checked_combine(rhs) {
-            Ok(summary) => summary,
-            Err(StackOverflow) => panic!("unmatched delimiter count exceeds u32::MAX"),
+        Self {
+            close: self.close.saturating_add(rhs.close.saturating_sub(self.open)),
+            open: rhs.open.saturating_add(self.open.saturating_sub(rhs.close)),
         }
     }
 
@@ -44,20 +47,20 @@ impl StackMonoid {
 
     /// A close reaches depth zero exactly when the result is Ok(None).
     pub const fn checked_apply_depth(self, depth: usize) -> Result<Option<usize>, StackOverflow> {
-        if depth <= self.close as usize {
+        if depth <= idx(self.close) {
             return Ok(None);
         }
-        match (depth - self.close as usize).checked_add(self.open as usize) {
+        match (depth - idx(self.close)).checked_add(idx(self.open)) {
             Some(after) => Ok(Some(after)),
             None => Err(StackOverflow),
         }
     }
 
-    /// Apply to a bounded depth. Panics if the resulting depth exceeds usize::MAX.
+    /// Saturate positive depth at usize::MAX. None still means a close reached zero.
     pub const fn apply_depth(self, depth: usize) -> Option<usize> {
         match self.checked_apply_depth(depth) {
             Ok(after) => after,
-            Err(StackOverflow) => panic!("delimiter depth exceeds usize::MAX"),
+            Err(StackOverflow) => Some(usize::MAX),
         }
     }
 
@@ -190,9 +193,23 @@ pub fn checked_reduce_braces_chunks(bytes: &[u8]) -> Result<StackMonoid, StackOv
 }
 
 /// Summarize raw bytes, including delimiters inside literals or comments.
-/// Panics if an intermediate unmatched count exceeds u32::MAX.
+/// Saturate only the final unmatched counts. Use checked_reduce_braces_chunks
+/// to detect overflow of any intermediate summary.
 pub fn reduce_braces_chunks(bytes: &[u8]) -> StackMonoid {
-    checked_reduce_braces_chunks(bytes).expect("unmatched brace count exceeds u32::MAX")
+    // Both counters are bounded by the number of bytes consumed. A later
+    // close can still cancel an open beyond u32::MAX.
+    let mut open = 0usize;
+    let mut close = 0usize;
+    for chunk in bytes.chunks(16) {
+        let summary = fold_braces(chunk);
+        let closes = idx(summary.close);
+        close += closes.saturating_sub(open);
+        open = open.saturating_sub(closes) + idx(summary.open);
+    }
+    StackMonoid {
+        close: u32::try_from(close).unwrap_or(u32::MAX),
+        open: u32::try_from(open).unwrap_or(u32::MAX),
+    }
 }
 
 /// The summary is meaningful when the chunk has no lexical hazard.
@@ -240,8 +257,7 @@ pub(crate) fn advance_brace_chunks(bytes: &[u8], boundary: &mut usize, depth: &m
     // Track the last chunk that contains braces. Net cancellation can make
     // a pair's summary the identity, so use the classification counts.
     let mut last_brace_chunk = None;
-    for chunk in bytes[at..].chunks_exact(16) {
-        let chunk = <&[u8; 16]>::try_from(chunk).expect("exact chunk");
+    for chunk in bytes[at..].as_chunks::<16>().0 {
         let (summary, has_braces) = summarize_braces(chunk);
         if summary.hazard {
             break;
@@ -251,10 +267,13 @@ pub(crate) fn advance_brace_chunks(bytes: &[u8], boundary: &mut usize, depth: &m
                 *depth = after;
                 last_brace_chunk = Some((at, chunk));
             } else {
-                let index = prefix_scan_braces_16(chunk)
+                let Some(index) = prefix_scan_braces_16(chunk)
                     .iter()
-                    .position(|prefix| *depth <= prefix.close as usize)
-                    .expect("chunk summary reaches the closing depth");
+                    .position(|prefix| *depth <= idx(prefix.close))
+                else {
+                    // Leave this chunk for the exact scanner.
+                    break;
+                };
                 *depth = 0;
                 return at + index;
             }
@@ -387,7 +406,7 @@ pub fn scan_brackets_checked(cpu: Cpu, text: &str) -> CheckedBracketScan {
         },
     };
     // Each token length and each per-kind summary is bounded by the source.
-    if bytes.len() > u32::MAX as usize {
+    if u32::try_from(bytes.len()).is_err() {
         scan.error = Some(BracketScanError::SourceTooLong);
         return scan;
     }
@@ -395,7 +414,7 @@ pub fn scan_brackets_checked(cpu: Cpu, text: &str) -> CheckedBracketScan {
     let mut at = 0;
     let mut boundary = 0;
     while at < bytes.len() {
-        if let Some(chunk) = bytes.get(at..at + 16).and_then(|chunk| <&[u8; 16]>::try_from(chunk).ok()) {
+        if let Some(chunk) = bytes.get(at..).and_then(<[u8]>::first_chunk::<16>) {
             let (hazard, summary) = summarize_brackets(chunk, |index, kind, open| {
                 nesting.observe(&mut scan, at + index, kind, open);
                 boundary = at + index + 1;

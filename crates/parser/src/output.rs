@@ -65,7 +65,7 @@ impl Output {
     /// during `event::process`.
     pub(crate) fn with_event_capacity(cap: usize) -> Self {
         let mut event = crate::scratch::lend::<Words>();
-        event.reserve(cap);
+        crate::event::reserve_hint::<u32>(&mut event, cap);
         Output { event, error: Vec::new() } // alloc: empty until the first syntax error
     }
 
@@ -116,32 +116,34 @@ impl Output {
             if event & Self::EVENT_MASK == 0 {
                 return Some((
                     OutlineStep::Step(Step::Error {
-                        msg: &self.error[(event as usize) >> Self::ERROR_SHIFT],
+                        msg: self.error.get((event >> Self::ERROR_SHIFT) as usize)?.as_ref(),
                     }),
                     at,
                 ));
             }
             let tag = ((event & Self::TAG_MASK) >> Self::TAG_SHIFT) as u8;
-            let kind = || -> SyntaxKind {
-                (((event & Self::KIND_MASK) >> Self::KIND_SHIFT) as u16).into()
-            };
+            // A caller can supply any word index, including the length word of a lazy node.
+            let raw = ((event & Self::KIND_MASK) >> Self::KIND_SHIFT) as u16;
+            if raw > SyntaxKind::__LAST as u16 {
+                return None;
+            }
             let step = match tag {
                 Self::TOKEN_EVENT => {
                     let n_input_tokens =
                         ((event & Self::N_INPUT_TOKEN_MASK) >> Self::N_INPUT_TOKEN_SHIFT) as u8;
-                    Step::Token { kind: kind(), n_input_tokens }
+                    Step::Token { kind: raw.into(), n_input_tokens }
                 }
-                Self::ENTER_EVENT => Step::Enter { kind: kind() },
+                Self::ENTER_EVENT => Step::Enter { kind: raw.into() },
                 Self::EXIT_EVENT => Step::Exit,
                 Self::SPLIT_EVENT => {
                     Step::FloatSplit { ends_in_dot: event & Self::N_INPUT_TOKEN_MASK != 0 }
                 }
                 Self::LAZY_EVENT => {
-                    let n_input_tokens = self.event[at];
+                    let n_input_tokens = *self.event.get(at)?;
                     at += 1;
-                    return Some((OutlineStep::Lazy { kind: kind(), n_input_tokens }, at));
+                    return Some((OutlineStep::Lazy { kind: raw.into(), n_input_tokens }, at));
                 }
-                _ => unreachable!(),
+                _ => return None,
             };
             Some((OutlineStep::Step(step), at))
         }
@@ -155,45 +157,27 @@ impl Output {
         let mut depth = 0usize;
         let mut tokens = 0usize;
         let mut at = 0;
-        while at < self.event.len() {
-            let event = self.event[at];
-            at += 1;
-            if event & Self::EVENT_MASK == 0 {
-                if depth == 0 {
-                    return None;
-                }
-                continue;
-            }
-            match ((event & Self::TAG_MASK) >> Self::TAG_SHIFT) as u8 {
-                Self::TOKEN_EVENT => {
+        while let Some((step, next)) = self.step(at) {
+            at = next;
+            match step {
+                OutlineStep::Step(Step::Enter { kind }) => {
                     if depth == 0 {
-                        return None;
-                    }
-                    tokens +=
-                        ((event & Self::N_INPUT_TOKEN_MASK) >> Self::N_INPUT_TOKEN_SHIFT) as usize;
-                }
-                Self::ENTER_EVENT => {
-                    if depth == 0 {
-                        let kind: SyntaxKind =
-                            (((event & Self::KIND_MASK) >> Self::KIND_SHIFT) as u16).into();
                         root = Some(kind);
                     }
                     depth += 1;
                 }
-                Self::EXIT_EVENT => depth = depth.checked_sub(1)?,
-                Self::SPLIT_EVENT => {
-                    let ends_in_dot = event & Self::N_INPUT_TOKEN_MASK != 0;
-                    tokens += 1;
+                OutlineStep::Step(Step::Exit) => depth = depth.checked_sub(1)?,
+                OutlineStep::Step(Step::FloatSplit { ends_in_dot }) => {
+                    tokens = tokens.checked_add(1)?;
                     depth = depth.checked_sub(1 + usize::from(!ends_in_dot))?;
                 }
-                Self::LAZY_EVENT => {
-                    if depth == 0 {
-                        return None;
-                    }
-                    tokens += self.event[at] as usize;
-                    at += 1;
+                OutlineStep::Step(Step::Token { n_input_tokens, .. }) => {
+                    tokens = tokens.checked_add(usize::from(n_input_tokens))?;
                 }
-                _ => unreachable!(),
+                OutlineStep::Lazy { n_input_tokens, .. } => {
+                    tokens = tokens.checked_add(n_input_tokens as usize)?;
+                }
+                OutlineStep::Step(Step::Error { .. }) => {}
             }
             if depth == 0 {
                 self.event.truncate(at);
@@ -246,8 +230,14 @@ impl Output {
     }
 
     pub(crate) fn error(&mut self, error: Message) {
-        let e = Self::error_word(self.error.len()).expect("parser error index exceeds packed output");
-        self.error.push(error);
+        // Reserve the last encodable slot for a single limit diagnostic. Keep
+        // processing tokens and nodes so even this output is a balanced tree.
+        let Some(e) = Self::error_word(self.error.len()) else { return };
+        self.error.push(if e == !Self::EVENT_MASK {
+            "too many parser errors to encode further diagnostics".into()
+        } else {
+            error
+        });
         self.event.push(e);
     }
 }

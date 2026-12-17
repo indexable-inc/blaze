@@ -1,7 +1,6 @@
 // Copied from https://github.com/rust-lang/cargo/blob/367fd9f213750cd40317803dd0a5a3ce3f0c676d/src/cargo/util/frontmatter.rs
 #![expect(dead_code)] // avoid editing
 #![expect(unreachable_pub)] // avoid editing
-#![expect(clippy::useless_format)] // avoid editing
 
 type Span = core::ops::Range<usize>;
 
@@ -238,7 +237,7 @@ impl<'s> ScriptSource<'s> {
                 let after_end = after_start + after_closing_fence.len();
                 return Err(E::build(|| FrontmatterError::new(
                     // alloc: the error path.
-                    format!("unexpected characters after frontmatter close"),
+                    "unexpected characters after frontmatter close",
                     after_start..after_end,
                 )
                 .push_visible_span(open_start..open_end)));
@@ -260,7 +259,7 @@ impl<'s> ScriptSource<'s> {
             let fence_end = fence_start + fence_length;
             return Err(E::build(|| FrontmatterError::new(
                 // alloc: the error path.
-                format!("only one frontmatter is supported"),
+                "only one frontmatter is supported",
                 fence_start..fence_end,
             )
             .push_visible_span(open_start..open_end)
@@ -272,7 +271,7 @@ impl<'s> ScriptSource<'s> {
 
     pub fn shebang(&self) -> Option<&'s str> {
         // clone: a range, two words and no heap.
-        self.shebang.clone().map(|span| &self.raw[span])
+        self.raw.get(self.shebang.clone()?)
     }
 
     pub fn shebang_span(&self) -> Option<Span> {
@@ -287,7 +286,7 @@ impl<'s> ScriptSource<'s> {
 
     pub fn info(&self) -> Option<&'s str> {
         // clone: a range, two words and no heap.
-        self.info.clone().map(|span| &self.raw[span])
+        self.raw.get(self.info.clone()?)
     }
 
     pub fn info_span(&self) -> Option<Span> {
@@ -297,7 +296,7 @@ impl<'s> ScriptSource<'s> {
 
     pub fn frontmatter(&self) -> Option<&'s str> {
         // clone: a range, two words and no heap.
-        self.frontmatter.clone().map(|span| &self.raw[span])
+        self.raw.get(self.frontmatter.clone()?)
     }
 
     pub fn frontmatter_span(&self) -> Option<Span> {
@@ -336,7 +335,7 @@ pub fn strip_ws_lines(input: &str) -> Option<usize> {
         return None;
     }
 
-    let nl_start = input[0..ws_end].rfind('\n')?;
+    let nl_start = input.get(..ws_end)?.rfind('\n')?;
     let nl_end = nl_start + 1;
     Some(nl_end)
 }

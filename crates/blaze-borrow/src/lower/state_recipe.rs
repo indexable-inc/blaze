@@ -75,7 +75,10 @@ pub struct StateRecipe<A: Allocator> {
 /// at the expression: the builder could not tell which one a slot holds).
 pub fn state_recipe<A: Allocator + Copy, B: Allocator + Clone>(body: &BodyView<'_>, lowered: &LoweredAsync<A>, alloc: B) -> Result<StateRecipe<B>, Refusal> {
     let range = lowered.range;
-    let flow = &lowered.flow;
+    let flow = lowered.flow_for_suspension()?;
+    if lowered.identity.len() != lowered.local_ty.len() {
+        return Err(Refusal { form: Form::Malformed, range });
+    }
     // `saved_plan` takes the flow's own allocator `A` (its answer is read here and dropped).
     let plan = blaze_flow::saved_plan(flow, *flow.stmts.allocator()).map_err(|_| Refusal { form: Form::Bound, range })?;
     let mut out = Vec::with_capacity_in(plan.locals.len(), alloc);

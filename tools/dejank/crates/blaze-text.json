@@ -1,7 +1,7 @@
 {
   "crate": "blaze-text",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 3926,
   "fixed": [
     {
@@ -33,6 +33,18 @@
         "crates/blaze-text/src/tests.rs",
         "crates/blaze-text/src/write.rs"
       ]
+    },
+    {
+      "lane": "H183",
+      "severity": "P2",
+      "summary": "Check parser and scanner bounds and saturate output counts",
+      "mechanism": "Invalid integer radices now return ParseError. Decimal and SIMD loads require complete chunks, scans reject invalid starts, and quoted escapes use checked UTF-8 slices. Count saturates bytes and characters independently, and ASCII output uses char encoding.",
+      "files": [
+        "crates/blaze-text/src/parse.rs",
+        "crates/blaze-text/src/parse/quoted.rs",
+        "crates/blaze-text/src/put.rs",
+        "crates/blaze-text/src/simd.rs"
+      ]
     }
   ],
   "open": [],
@@ -43,6 +55,7 @@
   },
   "conclusions": [
     "Reflected Debug formatting in debug.rs is alignment-safe, avoids UnsafeCell/ManuallyDrop UB, bounds recursion to 64 frames, and propagates errors (#3926).",
-    "Float/separator parsing, bounded edit distance, radix/padding formatting, and big-int arithmetic are overflow-safe and free of quadratic rescans (#3926)."
+    "Float/separator parsing, bounded edit distance, radix/padding formatting, and big-int arithmetic are overflow-safe and free of quadratic rescans (#3926).",
+    "H183 static review found no remaining P0 or P1 issues. Infallible writers retain their ASCII and allocation preconditions. No compilation or tests ran."
   ]
 }

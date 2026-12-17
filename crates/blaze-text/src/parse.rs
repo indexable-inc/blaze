@@ -93,9 +93,7 @@ pub trait ParseInt: Sized + crate::int::Integer {
 
 /// An integer written as `syntax` says, from the front of `text`.
 ///
-/// # Panics
-///
-/// When `syntax.radix` is outside 2 to 36: a bug at the caller.
+/// A radix outside 2 to 36 returns a parse error at the start of the input.
 #[inline]
 pub fn parse_int<T: ParseInt>(text: &str, syntax: IntSyntax) -> Result<(T, &str), ParseError> {
     T::parse_with(text, syntax)
@@ -116,10 +114,8 @@ fn digit_value(b: u8, radix: u8) -> Option<u8> {
 /// when one is not a digit. The SWAR form of simdjson and fast_float: one mask test for all
 /// eight, then three multiplies that fold pairs, quads and the two halves.
 #[inline(always)]
-fn eight_digits(chunk: &[u8]) -> Option<u64> {
-    let mut word = [0u8; 8];
-    word.copy_from_slice(chunk);
-    let w = u64::from_le_bytes(word);
+fn eight_digits(chunk: &[u8; 8]) -> Option<u64> {
+    let w = u64::from_le_bytes(*chunk);
     // A byte below '0' borrows into its high bit; one above '9' carries into it.
     let below = w.wrapping_sub(0x3030_3030_3030_3030);
     let above = w.wrapping_add(0x4646_4646_4646_4646);
@@ -166,7 +162,7 @@ pub(crate) fn decimal_u64(bytes: &[u8]) -> Decimal64 {
             }
         }
     }
-    while let Some(chunk) = bytes.get(i..i + 8) {
+    while let Some(chunk) = bytes.get(i..).and_then(|tail| tail.first_chunk::<8>()) {
         match eight_digits(chunk) {
             Some(v) => acc = acc.wrapping_mul(100_000_000).wrapping_add(v),
             None => break,
@@ -197,11 +193,9 @@ macro_rules! parse_ints {
         impl ParseInt for $t {
             #[inline]
             fn parse_with(text: &str, syntax: IntSyntax) -> Result<($t, &str), ParseError> {
-                assert!(
-                    (2..=36).contains(&syntax.radix),
-                    "blaze_text::parse_int: radix {} is not 2 to 36",
-                    syntax.radix
-                );
+                if !(2..=36).contains(&syntax.radix) {
+                    return Err(ParseError { at: 0, expected: "a radix from 2 to 36" });
+                }
                 const OVER: ParseError =
                     ParseError { at: 0, expected: concat!("an integer that fits in ", stringify!($t)) };
                 let bytes = text.as_bytes();

@@ -120,8 +120,6 @@ pub enum MixedUnit {
 trait Unit: Sized {
     /// `\0`.
     const ZERO: Result<Self, EscapeError>;
-    /// `\n`, `\t`, `\\` and the other simple escapes, and an ASCII `\x` where it is one.
-    fn ascii(byte: NonZero<u8>) -> Self;
     fn char(c: char) -> Result<Self, EscapeError>;
     fn hex(byte: u8) -> Result<Self, EscapeError>;
     fn unicode(c: Result<char, EscapeError>) -> Result<Self, EscapeError>;
@@ -129,10 +127,6 @@ trait Unit: Sized {
 
 impl Unit for char {
     const ZERO: Result<char, EscapeError> = Ok('\0');
-
-    fn ascii(byte: NonZero<u8>) -> char {
-        char::from(byte.get())
-    }
 
     fn char(c: char) -> Result<char, EscapeError> {
         Ok(c)
@@ -150,10 +144,6 @@ impl Unit for char {
 impl Unit for u8 {
     const ZERO: Result<u8, EscapeError> = Ok(0);
 
-    fn ascii(byte: NonZero<u8>) -> u8 {
-        byte.get()
-    }
-
     fn char(c: char) -> Result<u8, EscapeError> {
         ascii_byte(c)
     }
@@ -170,17 +160,17 @@ impl Unit for u8 {
 impl Unit for MixedUnit {
     const ZERO: Result<MixedUnit, EscapeError> = Err(EscapeError::NulInCStr);
 
-    fn ascii(byte: NonZero<u8>) -> MixedUnit {
-        MixedUnit::Char(NonZero::new(char::from(byte.get())).expect("a byte that is not zero is a char that is not"))
-    }
-
     fn char(c: char) -> Result<MixedUnit, EscapeError> {
         NonZero::new(c).map(MixedUnit::Char).ok_or(EscapeError::NulInCStr)
     }
 
     fn hex(byte: u8) -> Result<MixedUnit, EscapeError> {
         let byte = NonZero::new(byte).ok_or(EscapeError::NulInCStr)?;
-        Ok(if byte.get().is_ascii() { MixedUnit::ascii(byte) } else { MixedUnit::HighByte(byte) })
+        if byte.get().is_ascii() {
+            MixedUnit::char(char::from(byte.get()))
+        } else {
+            Ok(MixedUnit::HighByte(byte))
+        }
     }
 
     fn unicode(c: Result<char, EscapeError>) -> Result<MixedUnit, EscapeError> {
@@ -335,7 +325,7 @@ fn escape<T: Unit>(chars: &mut Chars<'_>) -> Result<T, EscapeError> {
         }
         _ => return Err(EscapeError::InvalidEscape),
     };
-    Ok(T::ascii(NonZero::new(simple).expect("a simple escape is not zero")))
+    T::char(char::from(simple))
 }
 
 /// The byte of `\x`'s two hex digits.
@@ -345,7 +335,7 @@ fn hex_escape(chars: &mut Chars<'_>) -> Result<u8, EscapeError> {
         c.to_digit(16).ok_or(EscapeError::InvalidCharInHexEscape)
     };
     let (high, low) = (digit()?, digit()?);
-    Ok(u8::try_from(high * 16 + low).expect("two hex digits are a byte"))
+    u8::try_from(high * 16 + low).map_err(|_| EscapeError::InvalidCharInHexEscape)
 }
 
 /// The number of `\u{..}`: up to six hex digits, `_` anywhere but first; digits past the sixth
@@ -391,14 +381,16 @@ fn quoted<T: Unit>(
         let start = src.len() - chars.as_str().len() - c.len_utf8();
         let value = match c {
             // `\` before a line break, LF or CR LF (crate::line_break): a continuation.
-            '\\' if let Some(brk) = line_break(chars.as_str().as_bytes()) => {
-                for _ in 0..brk {
-                    chars.next();
+            '\\' => {
+                if let Some(brk) = line_break(chars.as_str().as_bytes()) {
+                    for _ in 0..brk {
+                        chars.next();
+                    }
+                    skip_whitespace(&mut chars, start, 1 + brk, &mut callback);
+                    continue;
                 }
-                skip_whitespace(&mut chars, start, 1 + brk, &mut callback);
-                continue;
+                escape(&mut chars)
             }
-            '\\' => escape(&mut chars),
             '"' => Err(EscapeError::EscapeOnlyChar),
             // A CR LF is one line break, whose value is LF.
             '\r' if chars.as_str().starts_with('\n') => {
@@ -421,14 +413,21 @@ fn skip_whitespace<T>(
     callback: &mut impl FnMut(Range<usize>, Result<T, EscapeError>),
 ) {
     let rest = chars.as_str();
-    let skipped = rest.bytes().position(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r')).unwrap_or(rest.len());
-    let (space, rest) = rest.split_at(skipped);
+    let mut skipped = 0;
+    let mut newline = false;
+    for byte in rest.bytes() {
+        if !matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
+            break;
+        }
+        newline |= byte == b'\n';
+        skipped += 1;
+        chars.next();
+    }
     let end = start + taken + skipped;
-    if space.contains('\n') {
+    if newline {
         callback(start..end, Err(EscapeError::MultipleSkippedLinesWarning));
     }
-    *chars = rest.chars();
-    if let Some(c) = rest.chars().next().filter(|c| c.is_whitespace()) {
+    if let Some(c) = chars.as_str().chars().next().filter(|c| c.is_whitespace()) {
         callback(start..end + c.len_utf8(), Err(EscapeError::UnskippedWhitespaceWarning));
     }
 }

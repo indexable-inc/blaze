@@ -651,31 +651,27 @@ fn parse_reg<S: Sink>(p: &mut Parser<'_, S>) {
 //     [1, 2,];
 //     [1; 2];
 // }
-fn array_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
+pub(in crate::grammar) fn array_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     assert!(p.at(T!['[']));
     let m = p.start();
 
-    let mut n_exprs = 0u32;
+    let mut first = true;
     let mut has_semi = false;
 
     p.bump(T!['[']);
     while !p.at(EOF) && !p.at(T![']']) {
-        n_exprs += 1;
-
         // test array_attrs
         // const A: &[i64] = &[1, #[cfg(test)] 2];
         if expr(p).is_none() {
             break;
         }
 
-        if n_exprs == 1 && p.eat(T![;]) {
+        if first && p.eat(T![;]) {
             has_semi = true;
-            continue;
-        }
-
-        if has_semi || !p.at(T![']']) && !p.expect(T![,]) {
+        } else if has_semi || (!p.at(T![']']) && !p.expect(T![,])) {
             break;
         }
+        first = false;
     }
     p.expect(T![']']);
 

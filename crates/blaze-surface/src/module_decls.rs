@@ -463,21 +463,21 @@ impl<N: AsRef<str>> DeclsBuilder<N> {
         let path_rows = Column::push(&mut out, &paths.rows);
         let segments = Column::push(&mut out, &paths.segments);
         let macro_use_names = Column::push(&mut out, &macro_use_names);
-        Ok(finish_with(out, |at| ModuleDeclsRoot {
+        finish_with(out, "ModuleDeclsRoot", |at| Ok(ModuleDeclsRoot {
             module: module.0,
             krate: info.krate.0,
             parent: key_word(info.parent),
             name,
-            items: items.slice(at, offset_of!(ModuleDeclsRoot, items)),
-            mods: mods.slice(at, offset_of!(ModuleDeclsRoot, mods)),
-            uses: uses.slice(at, offset_of!(ModuleDeclsRoot, uses)),
-            externs: externs.slice(at, offset_of!(ModuleDeclsRoot, externs)),
-            rules: rules.slice(at, offset_of!(ModuleDeclsRoot, rules)),
-            calls: calls.slice(at, offset_of!(ModuleDeclsRoot, calls)),
-            paths: path_rows.slice(at, offset_of!(ModuleDeclsRoot, paths)),
-            segments: segments.slice(at, offset_of!(ModuleDeclsRoot, segments)),
-            macro_use_names: macro_use_names.slice(at, offset_of!(ModuleDeclsRoot, macro_use_names)),
-            strings: text.slice(at, offset_of!(ModuleDeclsRoot, strings)),
+            items: items.try_slice(at, offset_of!(ModuleDeclsRoot, items))?,
+            mods: mods.try_slice(at, offset_of!(ModuleDeclsRoot, mods))?,
+            uses: uses.try_slice(at, offset_of!(ModuleDeclsRoot, uses))?,
+            externs: externs.try_slice(at, offset_of!(ModuleDeclsRoot, externs))?,
+            rules: rules.try_slice(at, offset_of!(ModuleDeclsRoot, rules))?,
+            calls: calls.try_slice(at, offset_of!(ModuleDeclsRoot, calls))?,
+            paths: path_rows.try_slice(at, offset_of!(ModuleDeclsRoot, paths))?,
+            segments: segments.try_slice(at, offset_of!(ModuleDeclsRoot, segments))?,
+            macro_use_names: macro_use_names.try_slice(at, offset_of!(ModuleDeclsRoot, macro_use_names))?,
+            strings: text.try_slice(at, offset_of!(ModuleDeclsRoot, strings))?,
             has_name: info.name.is_some(),
             no_implicit_prelude: info.no_implicit_prelude,
             pad: 0,

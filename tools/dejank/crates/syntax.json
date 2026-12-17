@@ -1,7 +1,7 @@
 {
   "crate": "syntax",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 3963,
   "fixed": [
     {
@@ -77,6 +77,25 @@
         "crates/syntax/src/parsing/reparsing.rs",
         "crates/syntax/src/view/token_ext.rs"
       ]
+    },
+    {
+      "lane": "H183",
+      "severity": "P1",
+      "summary": "Reject malformed stored trees and guard source, reparse and literal offsets",
+      "mechanism": "Report oversized sources and invalid expression roots, check lazy body recovery and splice placement, validate stored grammar edges and image offsets, and bound diagnostic shifts and UTF-8 slices in both owned and borrowed AST accessors.",
+      "files": [
+        "crates/syntax/src/ast/node_ext.rs",
+        "crates/syntax/src/ast/token_ext.rs",
+        "crates/syntax/src/ast/traits.rs",
+        "crates/syntax/src/image.rs",
+        "crates/syntax/src/lib.rs",
+        "crates/syntax/src/parsing.rs",
+        "crates/syntax/src/parsing/reparsing.rs",
+        "crates/syntax/src/validation.rs",
+        "crates/syntax/src/view.rs",
+        "crates/syntax/src/view/node_ext.rs",
+        "crates/syntax/src/view/token_ext.rs"
+      ]
     }
   ],
   "open": [],
@@ -89,6 +108,7 @@
     "LiteralKind::FString and RegexString are exhaustively handled in AST/view literal helpers and validation (#3866).",
     "Embedded syntax images validate bounds, alignment, UTF-8, SyntaxKind discriminants, lazy blocks, structural invariants, and checked error-table allocations; covering() is O(log N) (#3881, #3926).",
     "Incremental reparsing handles frontmatter fences, token jointness, outline bodies, and coalesced edits without quadratic rescanning; AST/view metadata and precedence walks are iterative (#3926).",
-    "Cross-crate seam audit across syntax, syntax-tree, blaze-tokens, blaze-text, blaze-text-size, blaze-unicode, and blaze-proc-macro verified 7-bit extension masks, checked TextSize/TextRange bounds, eager contract reparsing, stored image tag/lazy-body/brace invariants, and Unicode numeric suffix boundaries (#3963)."
+    "Cross-crate seam audit across syntax, syntax-tree, blaze-tokens, blaze-text, blaze-text-size, blaze-unicode, and blaze-proc-macro verified 7-bit extension masks, checked TextSize/TextRange bounds, eager contract reparsing, stored image tag/lazy-body/brace invariants, and Unicode numeric suffix boundaries (#3963).",
+    "H183 static review found no remaining P0 or P1 issues. Direct infallible AST accessors still require the documented root, parent and token shapes. No compilation or tests ran."
   ]
 }

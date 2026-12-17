@@ -278,7 +278,10 @@ impl<'t, L: Language> Node<'t, L> {
     /// The node's text: one slice of the source its tree shares.
     #[inline]
     pub fn text(self) -> &'t str {
-        &self.tree.text()[self.tree.range(self.at)]
+        self.tree
+            .range(self.at)
+            .checked_slice(self.tree.text())
+            .expect("a node must span a valid UTF-8 slice of its tree's source")
     }
 
     /// Whether this is a lazy node whose part is not parsed yet. Never parses.
@@ -443,21 +446,14 @@ impl<'t, L: Language> Node<'t, L> {
     }
 
     pub fn token_at_offset(self, offset: TextSize) -> TokenAtOffset<Token<'t, L>> {
-        <TokenAtOffset<Token<'t, L>>>::at::<Element<'t, L>>(
-            self.text_range(),
-            offset,
-            // Jump to the leaf covering the byte. Only a lazy leaf needs
-            // another search, in its part, which has no lazy nodes.
-            |range| {
-                let (place, at) = self.inner();
-                let leaf = place.tree.last_starting(at, range.start())?;
-                Some(place.element(leaf))
-            },
-            |it, offset| it.token_at_offset(offset),
-        )
+        TokenAtOffset::at(&self, self.text_range(), offset, |node, byte| {
+            let (place, at) = node.inner();
+            let leaf = place.tree.last_starting(at, byte)?;
+            Some(place.element(leaf))
+        })
     }
 
-    /// The deepest node or token under this one that holds `range`, which this node holds.
+    /// The deepest element holding `range`, or this node for an outside range.
     pub fn covering_element(self, range: TextRange) -> Element<'t, L> {
         let start: Element<'t, L> = NodeOrToken::Node(self);
         start.covering(
@@ -646,14 +642,6 @@ impl<'t, L: Language> NodeOrToken<Node<'t, L>, Token<'t, L>> {
     pub fn prev_sibling_or_token(self) -> Option<Element<'t, L>> {
         self.dispatch(|it| it.prev_sibling_or_token(), |it| it.prev_sibling_or_token())
     }
-
-    fn token_at_offset(self, offset: TextSize) -> TokenAtOffset<Token<'t, L>> {
-        assert!(self.text_range().start() <= offset && offset <= self.text_range().end());
-        match self {
-            NodeOrToken::Token(token) => TokenAtOffset::Single(token),
-            NodeOrToken::Node(node) => node.token_at_offset(offset),
-        }
-    }
 }
 
 impl FlatTreeBuilder {
@@ -832,11 +820,11 @@ impl<'t, L: Language> Iterator for DescendantsWithRanges<'t, L> {
         let tree = place.tree;
         let start = self.offset;
         let end = if tree.is_token(it) {
-            self.offset += tree.text_len(it);
+            self.offset = start.checked_add(tree.text_len(it))?;
             self.offset
         } else if tree.is_lazy(it) {
             // A part's elements index the file's source, so its children start where it does.
-            self.after_part = start + tree.text_len(it);
+            self.after_part = start.checked_add(tree.text_len(it))?;
             self.after_part
         } else {
             tree.node_end(it, start)
