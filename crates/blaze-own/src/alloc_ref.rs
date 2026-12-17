@@ -44,7 +44,7 @@ use core::{
     ptr::NonNull,
 };
 
-use crate::{BTreeMap, BTreeSet, Box, Rc, brand::Arena};
+use crate::{BTreeMap, BTreeSet, Rc, brand::Arena};
 #[cfg(test)]
 use crate::plant::{self, Plant};
 
@@ -1144,13 +1144,6 @@ impl<'a, A: BumpAlloc> Provide<'a, Arena<'a>> for Erased<A> {
         self.arena()
     }
 }
-
-/// A [`Box`] over the handle (`ABox<'a, str>`, `ABox<'a, [T]>` too).
-///
-/// Legacy alias. For sized values, [`crate::cap::Box`] stores no allocator.
-/// Use `DropWith<Alloc<'_>>` with the original allocator before leaving the lexical
-/// `region`. This alias will be removed once external callers migrate.
-pub type ABox<'a, T> = Box<T, Alloc<'a>>;
 
 /// An [`Rc`] over the handle.
 ///

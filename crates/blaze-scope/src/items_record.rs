@@ -55,7 +55,7 @@ use blaze_hash::cap::Map;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::blaze_int::idx;
 use blaze_own::cap::{Soa, Vec};
-use blaze_own::{ABTreeMap, ABox, ARc, Alloc, Box, Bump, Rc};
+use blaze_own::{ABTreeMap, ARc, Alloc, Box, Bump, Rc};
 use blaze_surface::{CallShape, Edition, FileItemsView, ImplFlags, ItemDetail, ItemIndex, ItemKind, ProcKind, RecordBytes};
 
 use crate::guarded::{Guarded, GuardedVec, dedup_sorted, guard};
@@ -3397,7 +3397,7 @@ pub struct ItemsRecord<'a> {
     // Different calls can share one expansion record. Retain the verified bytes
     // so a loader serving different text for the same expected id is still checked.
     verified_expansions: RefCell<Guarded<'a, Map<ContentId, &'a str>>>,
-    source: Option<ABox<'a, FileSource<'a>>>,
+    source: Option<Box<FileSource<'a>, Alloc<'a>>>,
     current: RefCell<FileMemo<'a>>,
     decoded: Cell<ItemsDecoded>,
     alloc: Alloc<'a>,

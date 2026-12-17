@@ -34,7 +34,7 @@
 
 use core::ffi::{CStr, c_char, c_int, c_void};
 
-use blaze_own::{ABox, Alloc, AllocFailure, Box, DropWith, FixedVec, LinearGuard, OsStr, blaze_int::idx, cap::Vec, take_option};
+use blaze_own::{Alloc, AllocFailure, Box, DropWith, FixedVec, LinearGuard, OsStr, blaze_int::idx, cap::Vec, take_option};
 use blaze_text::{Put, Show, Writes};
 
 pub mod codec;
@@ -506,7 +506,7 @@ unsafe extern "C" {
 
 /// What a [`Source`] hands each message to, or the error that ended its port; boxed in the source's `Alloc<'static>`
 /// (dispatch frees the context after the [`Source`] is dropped, so the allocator must outlive any borrow).
-pub type Handler = ABox<'static, dyn for<'a> FnMut(Result<Msg<&'a [u8]>, Error>)>;
+pub type Handler = Box<dyn for<'a> FnMut(Result<Msg<&'a [u8]>, Error>), Alloc<'static>>;
 
 struct Ctx {
     port: RecvPort,
