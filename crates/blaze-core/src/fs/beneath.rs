@@ -901,7 +901,7 @@ mod tests {
         let dir_name = DirName::Named(rel.clone());
         let listing = super::entries_confined(&root_dir, root.path(), &rel, &dir_name).unwrap();
 
-        let ns = |s: i64, n: i64| (s as u64).wrapping_mul(1_000_000_000).wrapping_add(n as u64);
+        let ns = crate::fs::stamp_ns;
         let mut expected: Vec<(FileName, Stamp)> = std::fs::read_dir(&sub)
             .unwrap()
             .map(|e| {

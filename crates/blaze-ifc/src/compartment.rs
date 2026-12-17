@@ -207,45 +207,132 @@ pub trait CompartmentPod: sealed::Sealed + Copy + Sized {
     fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError>;
 }
 
-macro_rules! impl_pod_int {
-    ($ty:ty, $size:expr, $name:literal) => {
-        impl sealed::Sealed for $ty {}
-        impl CompartmentPod for $ty {
-            const WIRE_SIZE: usize = $size;
-
-            #[inline]
-            fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
-                if dst.len() != $size {
-                    return Err(CompartmentError::InvalidPodEncoding {
-                        type_name: $name,
-                        detail: "destination slice length mismatch",
-                    });
-                }
-                dst.copy_from_slice(&self.to_le_bytes());
-                Ok(())
-            }
-
-            #[inline]
-            fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
-                let arr: [u8; $size] =
-                    src.try_into().map_err(|_| CompartmentError::InvalidPodEncoding {
-                        type_name: $name,
-                        detail: "source slice length mismatch",
-                    })?;
-                Ok(<$ty>::from_le_bytes(arr))
-            }
-        }
-    };
+fn write_integer<const N: usize>(
+    dst: &mut [u8],
+    bytes: [u8; N],
+    type_name: &'static str,
+) -> Result<(), CompartmentError> {
+    let dst: &mut [u8; N] = dst.try_into().map_err(|_| CompartmentError::InvalidPodEncoding {
+        type_name,
+        detail: "destination slice length mismatch",
+    })?;
+    *dst = bytes;
+    Ok(())
 }
 
-impl_pod_int!(u8, 1, "u8");
-impl_pod_int!(u16, 2, "u16");
-impl_pod_int!(u32, 4, "u32");
-impl_pod_int!(u64, 8, "u64");
-impl_pod_int!(i8, 1, "i8");
-impl_pod_int!(i16, 2, "i16");
-impl_pod_int!(i32, 4, "i32");
-impl_pod_int!(i64, 8, "i64");
+fn read_integer<const N: usize>(
+    src: &[u8],
+    type_name: &'static str,
+) -> Result<[u8; N], CompartmentError> {
+    src.try_into().map_err(|_| CompartmentError::InvalidPodEncoding {
+        type_name,
+        detail: "source slice length mismatch",
+    })
+}
+
+impl sealed::Sealed for u8 {}
+impl CompartmentPod for u8 {
+    const WIRE_SIZE: usize = core::mem::size_of::<Self>();
+
+    fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
+        write_integer(dst, self.to_le_bytes(), "u8")
+    }
+
+    fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
+        read_integer(src, "u8").map(Self::from_le_bytes)
+    }
+}
+
+impl sealed::Sealed for u16 {}
+impl CompartmentPod for u16 {
+    const WIRE_SIZE: usize = core::mem::size_of::<Self>();
+
+    fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
+        write_integer(dst, self.to_le_bytes(), "u16")
+    }
+
+    fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
+        read_integer(src, "u16").map(Self::from_le_bytes)
+    }
+}
+
+impl sealed::Sealed for u32 {}
+impl CompartmentPod for u32 {
+    const WIRE_SIZE: usize = core::mem::size_of::<Self>();
+
+    fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
+        write_integer(dst, self.to_le_bytes(), "u32")
+    }
+
+    fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
+        read_integer(src, "u32").map(Self::from_le_bytes)
+    }
+}
+
+impl sealed::Sealed for u64 {}
+impl CompartmentPod for u64 {
+    const WIRE_SIZE: usize = core::mem::size_of::<Self>();
+
+    fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
+        write_integer(dst, self.to_le_bytes(), "u64")
+    }
+
+    fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
+        read_integer(src, "u64").map(Self::from_le_bytes)
+    }
+}
+
+impl sealed::Sealed for i8 {}
+impl CompartmentPod for i8 {
+    const WIRE_SIZE: usize = core::mem::size_of::<Self>();
+
+    fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
+        write_integer(dst, self.to_le_bytes(), "i8")
+    }
+
+    fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
+        read_integer(src, "i8").map(Self::from_le_bytes)
+    }
+}
+
+impl sealed::Sealed for i16 {}
+impl CompartmentPod for i16 {
+    const WIRE_SIZE: usize = core::mem::size_of::<Self>();
+
+    fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
+        write_integer(dst, self.to_le_bytes(), "i16")
+    }
+
+    fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
+        read_integer(src, "i16").map(Self::from_le_bytes)
+    }
+}
+
+impl sealed::Sealed for i32 {}
+impl CompartmentPod for i32 {
+    const WIRE_SIZE: usize = core::mem::size_of::<Self>();
+
+    fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
+        write_integer(dst, self.to_le_bytes(), "i32")
+    }
+
+    fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
+        read_integer(src, "i32").map(Self::from_le_bytes)
+    }
+}
+
+impl sealed::Sealed for i64 {}
+impl CompartmentPod for i64 {
+    const WIRE_SIZE: usize = core::mem::size_of::<Self>();
+
+    fn write_le_bytes(&self, dst: &mut [u8]) -> Result<(), CompartmentError> {
+        write_integer(dst, self.to_le_bytes(), "i64")
+    }
+
+    fn read_le_bytes(src: &[u8]) -> Result<Self, CompartmentError> {
+        read_integer(src, "i64").map(Self::from_le_bytes)
+    }
+}
 
 impl sealed::Sealed for bool {}
 impl CompartmentPod for bool {

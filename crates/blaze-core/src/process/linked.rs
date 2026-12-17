@@ -306,6 +306,7 @@ impl Drop for LinkedChild {
 }
 
 /// `fd` copied to the lowest free descriptor at `lowest` or above, closed on exec.
+#[expect(unsafe_code, reason = "take ownership of the new descriptor returned by dup_at_least")]
 fn copy_past(fd: BorrowedFd<'_>, lowest: RawFd) -> io::Result<OwnedFd> {
     // An open descriptor (borrowed for this call); the copy is a descriptor of its own.
     let copied = crate::raw::retry_intr(|| blaze_sys::posix::io::dup_at_least(Fd::new(fd.as_raw_fd()), lowest, true))
@@ -319,6 +320,7 @@ fn copy_past(fd: BorrowedFd<'_>, lowest: RawFd) -> io::Result<OwnedFd> {
 /// sees the exit by its first look (TO VERIFY BY A TEST: which of the two macOS does for a
 /// zombie; both are handled).
 #[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "take ownership of the new kqueue descriptor")]
 fn watch_exit(pid: pid_t) -> io::Result<OwnedFd> {
     use blaze_sys::posix::io::{Filter, Kevent, KeventFlags, NoteFlags, kevent, kqueue};
     let made = crate::raw::retry_intr(kqueue).map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;

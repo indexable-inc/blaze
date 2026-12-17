@@ -31,61 +31,12 @@
 #![feature(const_convert, const_trait_impl, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 
-// Only for types where every bit pattern of the specified length is valid.
-macro_rules! wire_codec {
-    ($len:ident, $error:ident) => {
-        wire_codec!($len, $error, from_bytes);
-    };
-    ($len:ident, $error:ident, $decode:ident) => {
-        /// Decode the fixed-size wire representation, rejecting any other length.
-        pub fn $decode(bytes: &[u8]) -> Result<Self, $error> {
-            let bytes = bytes.try_into().map_err(|_| $error::InvalidLength {
-                expected: $len,
-                got: bytes.len(),
-            })?;
-            Ok(Self { bytes })
-        }
-
-        /// Borrow the wire representation.
-        #[inline]
-        #[must_use]
-        pub const fn as_bytes(&self) -> &[u8; $len] {
-            &self.bytes
-        }
-    };
-}
-
-// Never format secret contents. For byte-backed secrets, list each field to wipe on drop.
-macro_rules! redacted_debug {
-    ($name:ident $(, wipe $($field:tt),+)?) => {
-        impl core::fmt::Debug for $name {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.write_str(concat!(stringify!($name), "([REDACTED])"))
-            }
-        }
-
-        $(
-            impl Drop for $name {
-                fn drop(&mut self) {
-                    $($crate::zeroize_bytes(&mut self.$field);)+
-                }
-            }
-        )?
-    };
-}
-
-// Only the public field is read. The secret label need not name a field.
-macro_rules! keypair_debug {
-    ($name:ident, $public:ident, $secret:ident) => {
-        impl core::fmt::Debug for $name {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                f.debug_struct(stringify!($name))
-                    .field(stringify!($public), &self.$public)
-                    .field(stringify!($secret), &"[REDACTED]")
-                    .finish()
-            }
-        }
-    };
+// Used only by wire types for which every bit pattern of the right length is valid.
+fn wire_bytes<const N: usize, E>(
+    bytes: &[u8],
+    invalid_length: impl FnOnce(usize, usize) -> E,
+) -> Result<[u8; N], E> {
+    bytes.try_into().map_err(|_| invalid_length(N, bytes.len()))
 }
 
 pub mod aes_gcm;

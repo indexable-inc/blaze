@@ -10,7 +10,7 @@
 )]
 
 use core::fmt;
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::catch_unwind;
 
 use crate::check::{check_given, search};
 use crate::control::{NoPlant, Planted, controls};
@@ -273,12 +273,9 @@ fn a_draw_that_never_varied_fails_an_enforced_run_by_its_label() {
         let _cap = tape.limit(16u32, 1, "cap");
         tape.assume(tape.below(2, "pinned") == 1);
     };
-    check_given(Config::cases(200), Given::NOTHING, pinned);
-    let payload = catch_unwind(AssertUnwindSafe(|| {
-        check_given(Config::cases(200).observe(ObserveMode::Enforce), Given::NOTHING, pinned);
-    }))
-    .expect_err("a draw that never varied fails an enforced run");
-    let said = payload.downcast_ref::<String>().cloned().unwrap_or_default();
+    check_given(Config::cases(200), Given::NOTHING, pinned).expect("observe only");
+    let said = check_given(Config::cases(200).observe(ObserveMode::Enforce), Given::NOTHING, pinned)
+        .expect_err("a draw that never varied fails an enforced run");
     assert!(said.contains("under `ObserveMode::Enforce`"), "{said}");
     assert!(said.contains("  `pinned` never varied ("), "{said}");
     assert!(!said.contains("`cap` never varied"), "{said}");
@@ -341,12 +338,14 @@ fn tiny_cap_biases_to_hostile_boundaries_and_log_scales() {
 #[test]
 fn tiny_cap_or_shipped_hammers_hostile_range_for_4gib_cap() {
     const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
-    assert_eq!(Tape::calm().tiny_cap_or_shipped(FOUR_GIB, 64, 4096, "seg"), 64);
+    assert_eq!(Tape::calm().tiny_cap_or_shipped(FOUR_GIB, 64, 4096, "seg"), Some(64));
+    assert_eq!(Tape::calm().tiny_cap_or_shipped(64, 65, 64, "seg"), None);
+    assert_eq!(Tape::calm().tiny_cap_or_shipped(64, 1, 65, "seg"), None);
 
     let mut hostile = 0usize;
     let mut shipped = 0usize;
     for seed in 0..256 {
-        let cap = Tape::seeded(seed).tiny_cap_or_shipped(FOUR_GIB, 64, 4096, "seg");
+        let cap = Tape::seeded(seed).tiny_cap_or_shipped(FOUR_GIB, 64, 4096, "seg").expect("ordered limits");
         if (64..=4096).contains(&cap) {
             hostile += 1;
         } else if cap == FOUR_GIB {

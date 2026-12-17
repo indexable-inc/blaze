@@ -146,8 +146,8 @@ pub(super) fn start(
     let launch = match &confined {
         Some(confined) => Launch {
             program: &confined.program,
-            args: &confined.args,
-            env: &confined.env,
+            args: confined.args.as_slice(),
+            env: confined.env.as_slice(),
             dir: &confined.dir,
         },
         None => Launch {
@@ -256,8 +256,13 @@ pub(super) fn create(
 ) -> io::Result<(OwnedHandle, OwnedHandle)> {
     // alloc: what the process is started with, made once as it starts.
     let program = sys::wide(launch.program.as_os_str())?;
-    let mut line = crate::create_process::command_line(launch.program, launch.args)?;
-    let env = crate::create_process::environment(launch.env)?;
+    let encoded = blaze_mem::Frame::new(blaze_mem::Tag::Frames).map_err(io::Error::other)?;
+    let (mut line, env) = with alloc = blaze_own::Alloc::of(&encoded) {
+        (
+            crate::create_process::command_line(launch.program, launch.args)?,
+            crate::create_process::environment(launch.env)?,
+        )
+    };
     let dir = sys::wide(launch.dir.as_os_str())?;
     let mut attributes = Attributes::new(inherited)?;
     // SAFETY: all zeros is a valid `STARTUPINFOEXW` before its fields are set.

@@ -122,9 +122,9 @@ impl WorkSample {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ScalingCheck {
     /// Smaller input size (at least 1).
-    pub n_small: usize,
+    n_small: usize,
     /// Larger input size (at least `4 * n_small`).
-    pub n_large: usize,
+    n_large: usize,
     /// Allowed multiplicative slack above the theoretical growth ratio, in percent (e.g. `50`
     /// allows up to `1.50x` the theoretical ratio).
     pub slack_pct: u32,
@@ -140,17 +140,15 @@ impl ScalingCheck {
     pub const DEFAULT_SLACK_PCT: u32 = 50;
 
     /// Construct a scaling check with [`Self::DEFAULT_SLACK_PCT`] (50% slack).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `n_small == 0` or `n_large < 4 * n_small`.
+    /// Returns `None` unless the smaller sample is positive and the larger is at least fourfold.
     #[blaze::pure]
     #[blaze::noalloc]
     #[blaze::nonblocking]
-    pub const fn new(n_small: usize, n_large: usize) -> ScalingCheck {
-        let cfg = ScalingCheck { n_small, n_large, slack_pct: Self::DEFAULT_SLACK_PCT };
-        cfg.validate();
-        cfg
+    pub const fn new(n_small: usize, n_large: usize) -> Option<ScalingCheck> {
+        if n_small == 0 || n_small > n_large / Self::MIN_SEPARATION {
+            return None;
+        }
+        Some(ScalingCheck { n_small, n_large, slack_pct: Self::DEFAULT_SLACK_PCT })
     }
 
     /// Override the constant-factor slack percentage.
@@ -162,22 +160,13 @@ impl ScalingCheck {
         self.slack_pct = slack_pct;
         self
     }
+}
 
-    /// Validate that `n_small >= 1` and `n_large >= 4 * n_small`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `n_small == 0` or `n_large < 4 * n_small`.
-    #[blaze::pure]
-    #[blaze::noalloc]
-    #[blaze::nonblocking]
-    pub const fn validate(self) {
-        assert!(self.n_small >= 1, "blaze-sim scaling: `n_small` must be at least 1");
-        assert!(
-            self.n_small <= self.n_large / Self::MIN_SEPARATION,
-            "blaze-sim scaling: `n_large` must be at least `4 * n_small`"
-        );
-    }
+/// Raw single-axis samples may be invalid independently of their measured growth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AxisError {
+    InvalidSizes { n_small: usize, n_large: usize },
+    Violation(ScalingViolation),
 }
 
 /// Detailed failure returned when measured growth exceeds the allowed bound on an axis.
@@ -338,20 +327,19 @@ fn quadratic_violation_keeps_the_scaled_remainder() {
     let unit = 1usize << 60;
     let err = check_scaling(ScalingBound::ON2, 3 * unit, 13 * unit, 1, 19, 0)
         .expect_err("19 exceeds 169/9");
+    let AxisError::Violation(err) = err else { panic!("valid sample sizes") };
     assert_eq!(err.max_allowed_ratio_x100, 1877);
 }
 
 /// Check one measurement axis against `bound` using exact integer ratio arithmetic.
 ///
 /// Returns `Ok(())` when `large / small <= theoretical_growth(bound, n_small, n_large) * (100 + slack_pct) / 100`,
-/// or `Err(ScalingViolation)` with exact observed and allowed ratios.
+/// or `Err(AxisError::Violation(_))` with exact observed and allowed ratios.
 ///
 /// Zero-to-zero growth (`small == 0 && large == 0`) always passes; zero-to-nonzero growth
 /// (`small == 0 && large > 0`) always fails with `observed_ratio_x100 == u64::MAX`.
 ///
-/// # Panics
-///
-/// Panics if `n_small == 0` or `n_large <= n_small`.
+/// Invalid sample sizes return `AxisError::InvalidSizes`.
 #[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -363,11 +351,26 @@ pub fn check_axis(
     small: u64,
     large: u64,
     slack_pct: u32,
+) -> Result<(), AxisError> {
+    if n_small == 0 || n_large <= n_small {
+        return Err(AxisError::InvalidSizes { n_small, n_large });
+    }
+    measure_axis(axis, bound, n_small, n_large, small, large, slack_pct)
+        .map_err(AxisError::Violation)
+}
+
+#[blaze::pure]
+#[blaze::noalloc]
+#[blaze::nonblocking]
+fn measure_axis(
+    axis: Axis,
+    bound: ScalingBound,
+    n_small: usize,
+    n_large: usize,
+    small: u64,
+    large: u64,
+    slack_pct: u32,
 ) -> Result<(), ScalingViolation> {
-    assert!(
-        n_small >= 1 && n_large > n_small,
-        "blaze-sim scaling: expected 1 <= n_small < n_large, got n_small={n_small}, n_large={n_large}"
-    );
     if small == 0 {
         if large == 0 {
             return Ok(());
@@ -418,9 +421,7 @@ pub fn check_axis(
 ///
 /// Equivalent to [`check_axis`] with [`Axis::Time`].
 ///
-/// # Panics
-///
-/// Panics if `n_small == 0` or `n_large <= n_small`.
+/// Invalid sample sizes return `AxisError::InvalidSizes`.
 #[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -431,16 +432,12 @@ pub fn check_scaling(
     small: u64,
     large: u64,
     slack_pct: u32,
-) -> Result<(), ScalingViolation> {
+) -> Result<(), AxisError> {
     check_axis(Axis::Time, bound, n_small, n_large, small, large, slack_pct)
 }
 
 /// Check both `steps` (`Axis::Time`) and `bytes` (`Axis::Space`) of two [`WorkSample`]s against
 /// their independent bounds under `cfg`.
-///
-/// # Panics
-///
-/// Panics if `cfg` fails [`ScalingCheck::validate`].
 #[blaze::pure]
 #[blaze::noalloc]
 #[blaze::nonblocking]
@@ -451,8 +448,7 @@ pub fn check_work_scaling(
     small: WorkSample,
     large: WorkSample,
 ) -> Result<(), ScalingViolation> {
-    cfg.validate();
-    check_axis(
+    measure_axis(
         Axis::Time,
         time_bound,
         cfg.n_small,
@@ -461,7 +457,7 @@ pub fn check_work_scaling(
         large.steps,
         cfg.slack_pct,
     )?;
-    check_axis(
+    measure_axis(
         Axis::Space,
         space_bound,
         cfg.n_small,
@@ -477,10 +473,6 @@ pub fn check_work_scaling(
 ///
 /// Returns `Err(ScalingViolation)` instead of panicking so planted-bug controls can assert the
 /// exact violation axis and bound without catching unwinds.
-///
-/// # Panics
-///
-/// Panics if `cfg` fails [`ScalingCheck::validate`].
 pub fn verify_scaling<F>(
     time_bound: ScalingBound,
     space_bound: ScalingBound,
@@ -490,28 +482,7 @@ pub fn verify_scaling<F>(
 where
     F: FnMut(usize) -> WorkSample,
 {
-    cfg.validate();
     let small = measure(cfg.n_small);
     let large = measure(cfg.n_large);
     check_work_scaling(time_bound, space_bound, cfg, small, large)
-}
-
-/// Run `measure` at `cfg.n_small` and `cfg.n_large`, asserting that `steps` satisfies `time_bound`
-/// and `bytes` satisfies `space_bound`.
-///
-/// # Panics
-///
-/// Panics with a formatted [`ScalingViolation`] if either axis exceeds its bound, or if `cfg`
-/// fails [`ScalingCheck::validate`].
-pub fn assert_scaling<F>(
-    time_bound: ScalingBound,
-    space_bound: ScalingBound,
-    cfg: ScalingCheck,
-    measure: F,
-) where
-    F: FnMut(usize) -> WorkSample,
-{
-    if let Err(violation) = verify_scaling(time_bound, space_bound, cfg, measure) {
-        panic!("{violation}");
-    }
 }

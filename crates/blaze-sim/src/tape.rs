@@ -822,21 +822,37 @@ impl Tape {
         &self,
         sizes: core::ops::RangeInclusive<usize>,
         label: &'static str,
-        mut element: impl FnMut(&Tape) -> T,
+        element: impl FnMut(&Tape) -> T,
     ) -> Vec<T> {
+        let mut out = Vec::with_capacity((*sizes.start()).min(4096));
+        let result = self.try_list(sizes, label, element, |item| {
+            out.push(item);
+            Ok::<(), core::convert::Infallible>(())
+        });
+        match result {
+            Ok(()) => out,
+            Err(never) => match never {},
+        }
+    }
+
+    #[cfg(not(feature = "edge-first"))]
+    pub(crate) fn try_list<T, E>(
+        &self,
+        sizes: core::ops::RangeInclusive<usize>,
+        label: &'static str,
+        mut element: impl FnMut(&Tape) -> T,
+        mut emit: impl FnMut(T) -> Result<(), E>,
+    ) -> Result<(), E> {
         let (min, max) = (*sizes.start(), *sizes.end());
         assert!(min <= max, "the list `{label}` has no size: {min}..={max} is empty");
         let stop = list_stop_one_in(min, max);
-        // std's `Vec`: what `vec` hands the test (the crate's `implicit_allocator` note).
-        let mut out = Vec::with_capacity(min.min(4096));
-        // Bounded by `max`, and past `min` each turn draws, so a recorded tape's bound holds it.
-        while out.len() < max {
-            if out.len() >= min && !self.more(stop, label) {
+        for len in 0..max {
+            if len >= min && !self.more(stop, label) {
                 break;
             }
-            out.push(self.span(label, &mut element));
+            emit(self.span(label, &mut element))?;
         }
-        out
+        Ok(())
     }
 
     /// Any `T`, small values and the ends more often than a uniform draw gives; calm is 0.
@@ -1024,27 +1040,15 @@ impl Tape {
     /// [`Tape::tiny_cap`]) and 1/8 of the time at `shipped`, so production-sized limits (such as a
     /// 4 GiB segment cap) cross rollovers on nearly every seed while `shipped` is still exercised.
     ///
-    /// Calm (`0`) lands on `min`. Panics naming `label` unless `min <= hostile_max <= shipped`.
+    /// Calm (`0`) lands on `min`. Returns `None` unless `min <= hostile_max <= shipped`.
     pub fn tiny_cap_or_shipped<T: Int>(
         &self,
         shipped: T,
         min: T,
         hostile_max: T,
         label: &'static str,
-    ) -> T {
-        let (low, cap_hi, prod) = (min.to_ordered(), hostile_max.to_ordered(), shipped.to_ordered());
-        assert!(
-            low <= cap_hi && cap_hi <= prod,
-            "the limit `{label}`: expected min <= hostile_max <= shipped"
-        );
-        if low == prod {
-            return shipped;
-        }
-        if self.below(8, label) == 7 {
-            shipped
-        } else {
-            self.tiny_cap(min, hostile_max, label)
-        }
+    ) -> Option<T> {
+        crate::limits::CapRange::new(shipped, min, hostile_max).map(|range| range.draw(self, label))
     }
 
     /// Ends the case as not counted: sets `discarded` and panics.
@@ -1091,68 +1095,252 @@ pub trait Int: Copy + sealed::Sealed {
 /// the ordered line of a signed type (`edge_ints` places the table's values from it).
 pub(crate) const SIGN: u128 = 1 << 127;
 
-macro_rules! unsigned {
-    ($($t:ty),*) => {$(
-        impl sealed::Sealed for $t {}
-
-        impl Int for $t {
-            const BITS: u32 = <$t>::BITS;
-            const SIGNED: bool = false;
-
-            fn to_ordered(self) -> u128 {
-                u128::try_from(self).unwrap_or(u128::MAX)
-            }
-
-            fn from_ordered(ordered: u128) -> $t {
-                <$t>::try_from(ordered & <$t>::MAX.to_ordered()).unwrap_or(<$t>::MAX)
-            }
-
-            /// `int_in` over the whole type, which with `edge-first` reads the table first.
-            fn draw_int(tape: &Tape, label: &'static str) -> $t {
-                tape.int_in(0..=<$t>::MAX, label)
-            }
+/// Draw the unsigned width without a second edge draw, then decode zigzag.
+fn draw_signed<T: Int>(tape: &Tape, label: &'static str) -> T {
+    let mask = u128::MAX >> (u128::BITS - T::BITS);
+    #[cfg(feature = "edge-first")]
+    {
+        let half = mask >> 1;
+        if let Some(edge) = crate::edge_ints::in_range(
+            tape,
+            SIGN - half - 1,
+            SIGN + half,
+            crate::edge_ints::Width::of::<T>(),
+            label,
+        ) {
+            return T::from_ordered(edge);
         }
-    )*};
+    }
+    let zigzag = tape.ordered_in(0, mask, label);
+    let magnitude = zigzag >> 1;
+    let bits = if zigzag & 1 == 0 { magnitude } else { !magnitude };
+    T::from_ordered(bits ^ SIGN)
 }
 
-macro_rules! signed {
-    ($($t:ty => $u:ty),*) => {$(
-        impl sealed::Sealed for $t {}
+impl sealed::Sealed for u8 {}
 
-        impl Int for $t {
-            const BITS: u32 = <$t>::BITS;
-            const SIGNED: bool = true;
+impl Int for u8 {
+    const BITS: u32 = u8::BITS;
+    const SIGNED: bool = false;
 
-            fn to_ordered(self) -> u128 {
-                u128::from_ne_bytes(i128::try_from(self).unwrap_or(i128::MAX).to_ne_bytes()) ^ SIGN
-            }
+    fn to_ordered(self) -> u128 {
+        u128::from(self)
+    }
 
-            fn from_ordered(ordered: u128) -> $t {
-                <$t>::from_ne_bytes(<$u>::from_ordered(ordered ^ SIGN).to_ne_bytes())
-            }
+    fn from_ordered(ordered: u128) -> Self {
+        Self::try_from(ordered & Self::MAX.to_ordered()).unwrap_or(Self::MAX)
+    }
 
-            /// With `edge-first`, an edge value of the whole signed type first (about one draw in
-            /// four: 0, -1, MIN, -129, 2^k-1, ..); then, as always, the unsigned draw of the same
-            /// width without its own edge values, zigzag-decoded (0, -1, 1, -2, ..), so calm is 0
-            /// and small magnitudes are common. With the feature off it draws exactly what it drew.
-            fn draw_int(tape: &Tape, label: &'static str) -> $t {
-                #[cfg(feature = "edge-first")]
-                if let Some(edge) = crate::edge_ints::in_range(
-                    tape,
-                    <$t>::MIN.to_ordered(),
-                    <$t>::MAX.to_ordered(),
-                    crate::edge_ints::Width::of::<$t>(),
-                    label,
-                ) {
-                    return <$t>::from_ordered(edge);
-                }
-                let zigzag = <$u>::from_ordered(tape.ordered_in(0, <$u>::MAX.to_ordered(), label));
-                let magnitude = <$t>::from_ne_bytes((zigzag >> 1).to_ne_bytes());
-                if zigzag & 1 == 0 { magnitude } else { !magnitude }
-            }
-        }
-    )*};
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        tape.int_in(0..=Self::MAX, label)
+    }
 }
 
-unsigned!(u8, u16, u32, u64, u128, usize);
-signed!(i8 => u8, i16 => u16, i32 => u32, i64 => u64, i128 => u128, isize => usize);
+impl sealed::Sealed for i8 {}
+
+impl Int for i8 {
+    const BITS: u32 = i8::BITS;
+    const SIGNED: bool = true;
+
+    fn to_ordered(self) -> u128 {
+        u128::from_ne_bytes(i128::from(self).to_ne_bytes()) ^ SIGN
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::from_ne_bytes(u8::from_ordered(ordered ^ SIGN).to_ne_bytes())
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        draw_signed(tape, label)
+    }
+}
+
+impl sealed::Sealed for u16 {}
+
+impl Int for u16 {
+    const BITS: u32 = u16::BITS;
+    const SIGNED: bool = false;
+
+    fn to_ordered(self) -> u128 {
+        u128::from(self)
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::try_from(ordered & Self::MAX.to_ordered()).unwrap_or(Self::MAX)
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        tape.int_in(0..=Self::MAX, label)
+    }
+}
+
+impl sealed::Sealed for i16 {}
+
+impl Int for i16 {
+    const BITS: u32 = i16::BITS;
+    const SIGNED: bool = true;
+
+    fn to_ordered(self) -> u128 {
+        u128::from_ne_bytes(i128::from(self).to_ne_bytes()) ^ SIGN
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::from_ne_bytes(u16::from_ordered(ordered ^ SIGN).to_ne_bytes())
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        draw_signed(tape, label)
+    }
+}
+
+impl sealed::Sealed for u32 {}
+
+impl Int for u32 {
+    const BITS: u32 = u32::BITS;
+    const SIGNED: bool = false;
+
+    fn to_ordered(self) -> u128 {
+        u128::from(self)
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::try_from(ordered & Self::MAX.to_ordered()).unwrap_or(Self::MAX)
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        tape.int_in(0..=Self::MAX, label)
+    }
+}
+
+impl sealed::Sealed for i32 {}
+
+impl Int for i32 {
+    const BITS: u32 = i32::BITS;
+    const SIGNED: bool = true;
+
+    fn to_ordered(self) -> u128 {
+        u128::from_ne_bytes(i128::from(self).to_ne_bytes()) ^ SIGN
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::from_ne_bytes(u32::from_ordered(ordered ^ SIGN).to_ne_bytes())
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        draw_signed(tape, label)
+    }
+}
+
+impl sealed::Sealed for u64 {}
+
+impl Int for u64 {
+    const BITS: u32 = u64::BITS;
+    const SIGNED: bool = false;
+
+    fn to_ordered(self) -> u128 {
+        u128::from(self)
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::try_from(ordered & Self::MAX.to_ordered()).unwrap_or(Self::MAX)
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        tape.int_in(0..=Self::MAX, label)
+    }
+}
+
+impl sealed::Sealed for i64 {}
+
+impl Int for i64 {
+    const BITS: u32 = i64::BITS;
+    const SIGNED: bool = true;
+
+    fn to_ordered(self) -> u128 {
+        u128::from_ne_bytes(i128::from(self).to_ne_bytes()) ^ SIGN
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::from_ne_bytes(u64::from_ordered(ordered ^ SIGN).to_ne_bytes())
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        draw_signed(tape, label)
+    }
+}
+
+impl sealed::Sealed for u128 {}
+
+impl Int for u128 {
+    const BITS: u32 = u128::BITS;
+    const SIGNED: bool = false;
+
+    fn to_ordered(self) -> u128 {
+        self
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        ordered
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        tape.int_in(0..=Self::MAX, label)
+    }
+}
+
+impl sealed::Sealed for i128 {}
+
+impl Int for i128 {
+    const BITS: u32 = i128::BITS;
+    const SIGNED: bool = true;
+
+    fn to_ordered(self) -> u128 {
+        u128::from_ne_bytes(self.to_ne_bytes()) ^ SIGN
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::from_ne_bytes(u128::from_ordered(ordered ^ SIGN).to_ne_bytes())
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        draw_signed(tape, label)
+    }
+}
+
+impl sealed::Sealed for usize {}
+
+impl Int for usize {
+    const BITS: u32 = usize::BITS;
+    const SIGNED: bool = false;
+
+    fn to_ordered(self) -> u128 {
+        u128::try_from(self).unwrap_or(u128::MAX)
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::try_from(ordered & Self::MAX.to_ordered()).unwrap_or(Self::MAX)
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        tape.int_in(0..=Self::MAX, label)
+    }
+}
+
+impl sealed::Sealed for isize {}
+
+impl Int for isize {
+    const BITS: u32 = isize::BITS;
+    const SIGNED: bool = true;
+
+    fn to_ordered(self) -> u128 {
+        u128::from_ne_bytes(i128::try_from(self).unwrap_or(i128::MAX).to_ne_bytes()) ^ SIGN
+    }
+
+    fn from_ordered(ordered: u128) -> Self {
+        Self::from_ne_bytes(usize::from_ordered(ordered ^ SIGN).to_ne_bytes())
+    }
+
+    fn draw_int(tape: &Tape, label: &'static str) -> Self {
+        draw_signed(tape, label)
+    }
+}

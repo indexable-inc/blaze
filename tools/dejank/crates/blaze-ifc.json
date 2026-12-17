@@ -1,5 +1,6 @@
 {
   "crate": "blaze-ifc",
+  "edition_2026_11_ready": true,
   "status": "clean",
   "wave": 2,
   "last_pr": 3932,
@@ -43,6 +44,16 @@
       "summary": "Audited container, cast and macro usage without source changes.",
       "mechanism": "Found no legacy vectors, numeric or pointer casts or allow attributes. Kept impl_pod_int! for the per-integer Pod implementations and retained the public domain error mappings. Static review only. No builds, checks or tests ran.",
       "files": []
+    },
+    {
+      "lane": "H441",
+      "summary": "Made seal_once fallible and removed the integer Pod macro.",
+      "mechanism": "Propagated AesGcmAuthError from CascadedAead::try_seal_in_place and updated all three local callers. Kept the eight sealed integer codecs with shared checked array conversions. Static review only. No builds, checks or tests ran.",
+      "files": [
+        "crates/blaze-ifc/src/compartment.rs",
+        "crates/blaze-ifc/src/lib.rs",
+        "crates/blaze-ifc/src/linear_proofs.rs"
+      ]
     }
   ],
   "open": [],
@@ -58,6 +69,7 @@
     "H240 static audit of all six source files found no signature mismatches against origin/main in blaze-blake3 hashing and XOF, blaze-pqc constant-time operations, AEAD and X-Wing, or blaze-sfi-verify policies, proof tokens and constants. No listed Stage-0 methods, let-chains, precise captures or allow attributes were present. No source changes, builds or tests.",
     "H274. Reviewed all source and inline test code for the listed Stage-0 operations. No replacements or source changes. Static review only. No builds, checks or tests ran.",
     "H312 safe-by-default audit hardened tenant.rs with zero Stage-0 traps (static review only).",
-    "H373 found no migration needed and retained the integer codec generator."
+    "H373 found no migration needed and retained the integer codec generator.",
+    "H441 found no remaining edition blockers in the no_std sources. No outside seal_once callers or public stored Vec APIs were found."
   ]
 }

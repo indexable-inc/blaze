@@ -317,7 +317,7 @@ fn a_line_of_the_other_primitives_version_is_refused_not_replayed() {
         "blaze-sim: line 1 of `blaze-sim`'s sim-kept.tapes kept under v{other}, not replayed by this v{PRIMITIVES} build: the search re-finds it"
     );
     assert_eq!(said, expected);
-    all_known(file, &[test.as_str()]);
+    all_known(file, &[test.as_str()]).expect("all kept tests are known");
 
     let (calls, first_failed) = (Cell::new(0u32), Cell::new(None));
     let planted = kept_then_search_with(
@@ -345,7 +345,7 @@ fn a_line_of_the_other_primitives_version_is_refused_not_replayed() {
 fn the_crates_kept_file_is_compiled_in_and_every_line_is_known() {
     const KEPT: File = sim_kept!();
     assert_eq!(KEPT.krate, KRATE);
-    all_known(KEPT, &[]);
+    all_known(KEPT, &[]).expect("all kept tests are known");
     assert_eq!(paths(KEPT).count(), 0);
     println!("blaze-sim keeps 0 lines");
 }

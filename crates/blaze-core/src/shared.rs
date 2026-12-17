@@ -297,7 +297,7 @@ mod tests {
         let words: Vec<u64> = first.words().iter().map(|word| word.load(SeqCst)).collect();
         assert_eq!(&words[..4], &HEADER);
         assert!(words[4..].iter().all(|&word| word == 0), "{words:?}");
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), (LEN * 8) as u64);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), u64::try_from(LEN * 8).unwrap());
         // Another header asked: the file's stays, as only its identity is checked.
         let second = Shared::open_or_create(&path, &[HEADER[0], HEADER[1], 1, 1], LEN, 2)
             .expect("the file opens");
@@ -312,7 +312,7 @@ mod tests {
     fn invalid_array_lengths_fail_before_file_creation() {
         let held = dir("oversize");
         let path = held.join("machine.1");
-        for len in [isize::MAX as usize / super::WORD + 1, usize::MAX / super::WORD + 2] {
+        for len in [(usize::MAX >> 1) / super::WORD + 1, usize::MAX / super::WORD + 2] {
             let Err(error) = Shared::open_or_create(&path, &HEADER, len, 2) else {
                 panic!("mapped an invalid array of {len} words");
             };

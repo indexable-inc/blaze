@@ -329,7 +329,7 @@ fn run(tape: &Tape, plan: &Plan, plant: Plant, name: &'static str) -> Result<(),
                 )));
             }
             let due = actors.iter().filter(|it| it.ready == Some(at)).count();
-            let pick = picks.next().unwrap_or(0) as usize % due;
+            let pick = usize::try_from(picks.next().unwrap_or(0)).expect("bounded worker index") % due;
             let (i, _) = actors
                 .iter()
                 .enumerate()
@@ -671,7 +671,8 @@ fn a_stalled_holder_with_waiters(tape: &Tape) {
     let [Stall::Convoy { head, head_wait, holds, waiters, oldest }] = stalls.as_slice() else {
         panic!("not one convoy: {stalls:?}");
     };
-    assert_eq!((*head, *head_wait, *waiters), (HEAD, None, n as usize), "{stalls:?}");
+    let count = usize::try_from(n).expect("bounded waiters");
+    assert_eq!((*head, *head_wait, *waiters), (HEAD, None, count), "{stalls:?}");
     assert!(matches!(holds, Blocked::Lock { name: CONVOY, mode: Mode::Lock, .. }), "{holds:?}");
     assert_eq!(oldest.thread, 1, "{oldest:?}");
     // The head lets go; each waiter takes the lock and lets go in turn, all at `now`.
@@ -686,10 +687,10 @@ fn a_stalled_holder_with_waiters(tape: &Tape) {
     }
     assert!(rows_of(&names).is_empty(), "a wait outlived its end");
     let recorded = probe.recorded();
-    assert_eq!(recorded.len(), n as usize, "{recorded:?}");
+    assert_eq!(recorded.len(), count, "{recorded:?}");
     let first_since = recorded[0].start_ns;
     for (k, wait) in recorded.iter().enumerate() {
-        let id = k as u64 + 1;
+        let id = u64::try_from(k).expect("bounded waiter ID") + 1;
         let behind = match k {
             0 => HEAD,
             _ => id - 1,
@@ -842,7 +843,7 @@ fn a_healthy_run(tape: &Tape) {
         }
     }
     assert!(rows_of(&names).is_empty(), "a wait outlived its end");
-    assert_eq!(probe.recorded().len(), n as usize);
+    assert_eq!(probe.recorded().len(), usize::try_from(n).expect("bounded waiters"));
 }
 
 // --- Real threads --------------------------------------------------------------------------

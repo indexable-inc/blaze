@@ -94,7 +94,11 @@ impl Choice {
     }
 }
 
-redacted_debug!(Choice);
+impl core::fmt::Debug for Choice {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Choice([REDACTED])")
+    }
+}
 
 /// Values that support branchless constant-time selection inside [`Secret<T>`].
 pub trait CtSelectable: Sized {
@@ -128,111 +132,393 @@ pub trait CtInt: Copy {
 }
 
 // The top bit of a double-width wrapping difference is the unsigned borrow.
-macro_rules! ct_int {
-    ($word:ident, $wide:ident, $nz:ident, $eq:ident, $lt:ident, $gt:ident, $mask:ident, $select:ident) => {
-        impl Choice {
-            /// Returns `Choice::TRUE` iff `x != 0`, without branching.
-            #[inline]
-            #[must_use]
-            pub fn $nz(x: $word) -> Self {
-                let x = black_box(x);
-                let [bit, ..] = ((x | x.wrapping_neg()) >> ($word::BITS - 1)).to_le_bytes();
-                Self(black_box(bit))
-            }
+impl Choice {
+    /// Returns `Choice::TRUE` iff `x != 0`, without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u8_nz(x: u8) -> Self {
+        let x = black_box(x);
+        let [bit, ..] = ((x | x.wrapping_neg()) >> (u8::BITS - 1)).to_le_bytes();
+        Self(black_box(bit))
+    }
 
-            /// Returns `Choice::TRUE` iff `a == b`, without branching.
-            #[inline]
-            #[must_use]
-            pub fn $eq(a: $word, b: $word) -> Self {
-                Self::$nz(a ^ b).not()
-            }
+    /// Returns `Choice::TRUE` iff `a == b`, without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u8_eq(a: u8, b: u8) -> Self {
+        Self::from_u8_nz(a ^ b).not()
+    }
 
-            /// Returns `Choice::TRUE` iff `a < b` (unsigned), without branching.
-            #[inline]
-            #[must_use]
-            pub fn $lt(a: $word, b: $word) -> Self {
-                let diff = $wide::from(black_box(a)).wrapping_sub($wide::from(black_box(b)));
-                let [bit, ..] = (diff >> ($wide::BITS - 1)).to_le_bytes();
-                Self(black_box(bit))
-            }
+    /// Returns `Choice::TRUE` iff `a < b` (unsigned), without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u8_lt(a: u8, b: u8) -> Self {
+        let diff = u16::from(black_box(a)).wrapping_sub(u16::from(black_box(b)));
+        let [bit, ..] = (diff >> (u16::BITS - 1)).to_le_bytes();
+        Self(black_box(bit))
+    }
 
-            /// Returns `Choice::TRUE` iff `a > b` (unsigned), without branching.
-            #[inline]
-            #[must_use]
-            pub fn $gt(a: $word, b: $word) -> Self {
-                Self::$lt(b, a)
-            }
+    /// Returns `Choice::TRUE` iff `a > b` (unsigned), without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u8_gt(a: u8, b: u8) -> Self {
+        Self::from_u8_lt(b, a)
+    }
 
-            /// Expand `self` to `all ones` (`TRUE`) or `0` (`FALSE`) behind an optimization barrier.
-            #[inline]
-            #[must_use]
-            pub fn $mask(self) -> $word {
-                black_box($word::MIN.wrapping_sub($word::from(black_box(self.0))))
-            }
+    /// Expand `self` to `all ones` (`TRUE`) or `0` (`FALSE`) behind an optimization barrier.
+    #[inline]
+    #[must_use]
+    pub fn mask_u8(self) -> u8 {
+        black_box(u8::MIN.wrapping_sub(u8::from(black_box(self.0))))
+    }
 
-            /// Constant-time selection: returns `if_true` when `self` is `TRUE`, else `if_false`.
-            #[inline]
-            #[must_use]
-            pub fn $select(self, if_true: $word, if_false: $word) -> $word {
-                let m = self.$mask();
-                // Mirror ct_select_bytes: obscure the relation between the masks.
-                let inv = black_box(!m);
-                (if_true & m) | (if_false & inv)
-            }
-        }
-
-        impl CtSelectable for $word {
-            #[inline]
-            fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
-                cond.$select(if_true, if_false)
-            }
-        }
-
-        impl CtInt for $word {
-            #[inline]
-            fn ct_add(self, rhs: Self) -> Self {
-                self.wrapping_add(rhs)
-            }
-            #[inline]
-            fn ct_sub(self, rhs: Self) -> Self {
-                self.wrapping_sub(rhs)
-            }
-            #[inline]
-            fn ct_mul(self, rhs: Self) -> Self {
-                self.wrapping_mul(rhs)
-            }
-            #[inline]
-            fn ct_bitand(self, rhs: Self) -> Self {
-                self & rhs
-            }
-            #[inline]
-            fn ct_bitor(self, rhs: Self) -> Self {
-                self | rhs
-            }
-            #[inline]
-            fn ct_bitxor(self, rhs: Self) -> Self {
-                self ^ rhs
-            }
-            #[inline]
-            fn ct_eq(self, rhs: Self) -> Choice {
-                Choice::$eq(self, rhs)
-            }
-            #[inline]
-            fn ct_lt(self, rhs: Self) -> Choice {
-                Choice::$lt(self, rhs)
-            }
-            #[inline]
-            fn ct_gt(self, rhs: Self) -> Choice {
-                Choice::$gt(self, rhs)
-            }
-        }
-    };
+    /// Constant-time selection: returns `if_true` when `self` is `TRUE`, else `if_false`.
+    #[inline]
+    #[must_use]
+    pub fn select_u8(self, if_true: u8, if_false: u8) -> u8 {
+        let m = self.mask_u8();
+        // Mirror ct_select_bytes: obscure the relation between the masks.
+        let inv = black_box(!m);
+        (if_true & m) | (if_false & inv)
+    }
 }
 
-ct_int!(u8, u16, from_u8_nz, from_u8_eq, from_u8_lt, from_u8_gt, mask_u8, select_u8);
-ct_int!(u16, u32, from_u16_nz, from_u16_eq, from_u16_lt, from_u16_gt, mask_u16, select_u16);
-ct_int!(u32, u64, from_u32_nz, from_u32_eq, from_u32_lt, from_u32_gt, mask_u32, select_u32);
-ct_int!(u64, u128, from_u64_nz, from_u64_eq, from_u64_lt, from_u64_gt, mask_u64, select_u64);
+impl CtSelectable for u8 {
+    #[inline]
+    fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
+        cond.select_u8(if_true, if_false)
+    }
+}
+
+impl CtInt for u8 {
+    #[inline]
+    fn ct_add(self, rhs: Self) -> Self {
+        self.wrapping_add(rhs)
+    }
+    #[inline]
+    fn ct_sub(self, rhs: Self) -> Self {
+        self.wrapping_sub(rhs)
+    }
+    #[inline]
+    fn ct_mul(self, rhs: Self) -> Self {
+        self.wrapping_mul(rhs)
+    }
+    #[inline]
+    fn ct_bitand(self, rhs: Self) -> Self {
+        self & rhs
+    }
+    #[inline]
+    fn ct_bitor(self, rhs: Self) -> Self {
+        self | rhs
+    }
+    #[inline]
+    fn ct_bitxor(self, rhs: Self) -> Self {
+        self ^ rhs
+    }
+    #[inline]
+    fn ct_eq(self, rhs: Self) -> Choice {
+        Choice::from_u8_eq(self, rhs)
+    }
+    #[inline]
+    fn ct_lt(self, rhs: Self) -> Choice {
+        Choice::from_u8_lt(self, rhs)
+    }
+    #[inline]
+    fn ct_gt(self, rhs: Self) -> Choice {
+        Choice::from_u8_gt(self, rhs)
+    }
+}
+
+impl Choice {
+    /// Returns `Choice::TRUE` iff `x != 0`, without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u16_nz(x: u16) -> Self {
+        let x = black_box(x);
+        let [bit, ..] = ((x | x.wrapping_neg()) >> (u16::BITS - 1)).to_le_bytes();
+        Self(black_box(bit))
+    }
+
+    /// Returns `Choice::TRUE` iff `a == b`, without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u16_eq(a: u16, b: u16) -> Self {
+        Self::from_u16_nz(a ^ b).not()
+    }
+
+    /// Returns `Choice::TRUE` iff `a < b` (unsigned), without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u16_lt(a: u16, b: u16) -> Self {
+        let diff = u32::from(black_box(a)).wrapping_sub(u32::from(black_box(b)));
+        let [bit, ..] = (diff >> (u32::BITS - 1)).to_le_bytes();
+        Self(black_box(bit))
+    }
+
+    /// Returns `Choice::TRUE` iff `a > b` (unsigned), without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u16_gt(a: u16, b: u16) -> Self {
+        Self::from_u16_lt(b, a)
+    }
+
+    /// Expand `self` to `all ones` (`TRUE`) or `0` (`FALSE`) behind an optimization barrier.
+    #[inline]
+    #[must_use]
+    pub fn mask_u16(self) -> u16 {
+        black_box(u16::MIN.wrapping_sub(u16::from(black_box(self.0))))
+    }
+
+    /// Constant-time selection: returns `if_true` when `self` is `TRUE`, else `if_false`.
+    #[inline]
+    #[must_use]
+    pub fn select_u16(self, if_true: u16, if_false: u16) -> u16 {
+        let m = self.mask_u16();
+        // Mirror ct_select_bytes: obscure the relation between the masks.
+        let inv = black_box(!m);
+        (if_true & m) | (if_false & inv)
+    }
+}
+
+impl CtSelectable for u16 {
+    #[inline]
+    fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
+        cond.select_u16(if_true, if_false)
+    }
+}
+
+impl CtInt for u16 {
+    #[inline]
+    fn ct_add(self, rhs: Self) -> Self {
+        self.wrapping_add(rhs)
+    }
+    #[inline]
+    fn ct_sub(self, rhs: Self) -> Self {
+        self.wrapping_sub(rhs)
+    }
+    #[inline]
+    fn ct_mul(self, rhs: Self) -> Self {
+        self.wrapping_mul(rhs)
+    }
+    #[inline]
+    fn ct_bitand(self, rhs: Self) -> Self {
+        self & rhs
+    }
+    #[inline]
+    fn ct_bitor(self, rhs: Self) -> Self {
+        self | rhs
+    }
+    #[inline]
+    fn ct_bitxor(self, rhs: Self) -> Self {
+        self ^ rhs
+    }
+    #[inline]
+    fn ct_eq(self, rhs: Self) -> Choice {
+        Choice::from_u16_eq(self, rhs)
+    }
+    #[inline]
+    fn ct_lt(self, rhs: Self) -> Choice {
+        Choice::from_u16_lt(self, rhs)
+    }
+    #[inline]
+    fn ct_gt(self, rhs: Self) -> Choice {
+        Choice::from_u16_gt(self, rhs)
+    }
+}
+
+impl Choice {
+    /// Returns `Choice::TRUE` iff `x != 0`, without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u32_nz(x: u32) -> Self {
+        let x = black_box(x);
+        let [bit, ..] = ((x | x.wrapping_neg()) >> (u32::BITS - 1)).to_le_bytes();
+        Self(black_box(bit))
+    }
+
+    /// Returns `Choice::TRUE` iff `a == b`, without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u32_eq(a: u32, b: u32) -> Self {
+        Self::from_u32_nz(a ^ b).not()
+    }
+
+    /// Returns `Choice::TRUE` iff `a < b` (unsigned), without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u32_lt(a: u32, b: u32) -> Self {
+        let diff = u64::from(black_box(a)).wrapping_sub(u64::from(black_box(b)));
+        let [bit, ..] = (diff >> (u64::BITS - 1)).to_le_bytes();
+        Self(black_box(bit))
+    }
+
+    /// Returns `Choice::TRUE` iff `a > b` (unsigned), without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u32_gt(a: u32, b: u32) -> Self {
+        Self::from_u32_lt(b, a)
+    }
+
+    /// Expand `self` to `all ones` (`TRUE`) or `0` (`FALSE`) behind an optimization barrier.
+    #[inline]
+    #[must_use]
+    pub fn mask_u32(self) -> u32 {
+        black_box(u32::MIN.wrapping_sub(u32::from(black_box(self.0))))
+    }
+
+    /// Constant-time selection: returns `if_true` when `self` is `TRUE`, else `if_false`.
+    #[inline]
+    #[must_use]
+    pub fn select_u32(self, if_true: u32, if_false: u32) -> u32 {
+        let m = self.mask_u32();
+        // Mirror ct_select_bytes: obscure the relation between the masks.
+        let inv = black_box(!m);
+        (if_true & m) | (if_false & inv)
+    }
+}
+
+impl CtSelectable for u32 {
+    #[inline]
+    fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
+        cond.select_u32(if_true, if_false)
+    }
+}
+
+impl CtInt for u32 {
+    #[inline]
+    fn ct_add(self, rhs: Self) -> Self {
+        self.wrapping_add(rhs)
+    }
+    #[inline]
+    fn ct_sub(self, rhs: Self) -> Self {
+        self.wrapping_sub(rhs)
+    }
+    #[inline]
+    fn ct_mul(self, rhs: Self) -> Self {
+        self.wrapping_mul(rhs)
+    }
+    #[inline]
+    fn ct_bitand(self, rhs: Self) -> Self {
+        self & rhs
+    }
+    #[inline]
+    fn ct_bitor(self, rhs: Self) -> Self {
+        self | rhs
+    }
+    #[inline]
+    fn ct_bitxor(self, rhs: Self) -> Self {
+        self ^ rhs
+    }
+    #[inline]
+    fn ct_eq(self, rhs: Self) -> Choice {
+        Choice::from_u32_eq(self, rhs)
+    }
+    #[inline]
+    fn ct_lt(self, rhs: Self) -> Choice {
+        Choice::from_u32_lt(self, rhs)
+    }
+    #[inline]
+    fn ct_gt(self, rhs: Self) -> Choice {
+        Choice::from_u32_gt(self, rhs)
+    }
+}
+
+impl Choice {
+    /// Returns `Choice::TRUE` iff `x != 0`, without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u64_nz(x: u64) -> Self {
+        let x = black_box(x);
+        let [bit, ..] = ((x | x.wrapping_neg()) >> (u64::BITS - 1)).to_le_bytes();
+        Self(black_box(bit))
+    }
+
+    /// Returns `Choice::TRUE` iff `a == b`, without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u64_eq(a: u64, b: u64) -> Self {
+        Self::from_u64_nz(a ^ b).not()
+    }
+
+    /// Returns `Choice::TRUE` iff `a < b` (unsigned), without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u64_lt(a: u64, b: u64) -> Self {
+        let diff = u128::from(black_box(a)).wrapping_sub(u128::from(black_box(b)));
+        let [bit, ..] = (diff >> (u128::BITS - 1)).to_le_bytes();
+        Self(black_box(bit))
+    }
+
+    /// Returns `Choice::TRUE` iff `a > b` (unsigned), without branching.
+    #[inline]
+    #[must_use]
+    pub fn from_u64_gt(a: u64, b: u64) -> Self {
+        Self::from_u64_lt(b, a)
+    }
+
+    /// Expand `self` to `all ones` (`TRUE`) or `0` (`FALSE`) behind an optimization barrier.
+    #[inline]
+    #[must_use]
+    pub fn mask_u64(self) -> u64 {
+        black_box(u64::MIN.wrapping_sub(u64::from(black_box(self.0))))
+    }
+
+    /// Constant-time selection: returns `if_true` when `self` is `TRUE`, else `if_false`.
+    #[inline]
+    #[must_use]
+    pub fn select_u64(self, if_true: u64, if_false: u64) -> u64 {
+        let m = self.mask_u64();
+        // Mirror ct_select_bytes: obscure the relation between the masks.
+        let inv = black_box(!m);
+        (if_true & m) | (if_false & inv)
+    }
+}
+
+impl CtSelectable for u64 {
+    #[inline]
+    fn ct_select(cond: Choice, if_true: Self, if_false: Self) -> Self {
+        cond.select_u64(if_true, if_false)
+    }
+}
+
+impl CtInt for u64 {
+    #[inline]
+    fn ct_add(self, rhs: Self) -> Self {
+        self.wrapping_add(rhs)
+    }
+    #[inline]
+    fn ct_sub(self, rhs: Self) -> Self {
+        self.wrapping_sub(rhs)
+    }
+    #[inline]
+    fn ct_mul(self, rhs: Self) -> Self {
+        self.wrapping_mul(rhs)
+    }
+    #[inline]
+    fn ct_bitand(self, rhs: Self) -> Self {
+        self & rhs
+    }
+    #[inline]
+    fn ct_bitor(self, rhs: Self) -> Self {
+        self | rhs
+    }
+    #[inline]
+    fn ct_bitxor(self, rhs: Self) -> Self {
+        self ^ rhs
+    }
+    #[inline]
+    fn ct_eq(self, rhs: Self) -> Choice {
+        Choice::from_u64_eq(self, rhs)
+    }
+    #[inline]
+    fn ct_lt(self, rhs: Self) -> Choice {
+        Choice::from_u64_lt(self, rhs)
+    }
+    #[inline]
+    fn ct_gt(self, rhs: Self) -> Choice {
+        Choice::from_u64_gt(self, rhs)
+    }
+}
 
 /// Type-level Information-Flow Control wrapper for classified secret values.
 ///

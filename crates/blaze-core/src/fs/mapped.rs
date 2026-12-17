@@ -86,14 +86,7 @@ pub enum Advice {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct MapOptions {
     populate: bool,
-    #[cfg_attr(
-        not(target_os = "linux"),
-        allow(dead_code, reason = "huge pages of files are Linux's")
-    )]
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(blaze::unwired, reason = "wired on Linux, the one kernel with huge pages of files")
-    )]
+    #[cfg(target_os = "linux")]
     huge: bool,
     advice: Advice,
 }
@@ -108,7 +101,12 @@ impl MapOptions {
     /// Huge pages where the system makes them for a file, nothing faulted in ahead, the
     /// system's own read-ahead.
     pub const fn new() -> MapOptions {
-        MapOptions { populate: false, huge: true, advice: Advice::Normal }
+        MapOptions {
+            populate: false,
+            #[cfg(target_os = "linux")]
+            huge: true,
+            advice: Advice::Normal,
+        }
     }
 
     /// Every page faulted in before the map returns (`MAP_POPULATE` on Linux; elsewhere the
@@ -122,7 +120,15 @@ impl MapOptions {
     /// file system makes them: the TLB then covers a pack in hundreds of entries rather than
     /// hundreds of thousands. Nothing elsewhere. On by default.
     pub const fn huge_pages(self, huge: bool) -> MapOptions {
-        MapOptions { huge, ..self }
+        #[cfg(target_os = "linux")]
+        {
+            MapOptions { huge, ..self }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = huge;
+            self
+        }
     }
 
     /// How the mapping will be read (`madvise` on Linux and macOS; on Windows only

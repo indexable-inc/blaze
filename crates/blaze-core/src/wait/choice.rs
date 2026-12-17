@@ -75,10 +75,6 @@ impl core::error::Error for MarkRefused {}
 /// Ambient (rule 75): reads this process's environment from nowhere. The capability form is
 /// [`choose_from`] of the value its caller read from its `Env`. Deleted by batch P5-choice once
 /// its callers have moved.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the launcher's mark, read once at the entry point, typed, with no default for another value"
-)]
 pub fn choose_from_env() -> Result<Waits, MarkRefused> {
     match env::var_os(SANDBOXED) {
         None => choose_from(None),

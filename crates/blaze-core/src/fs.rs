@@ -507,15 +507,15 @@ fn read_stated<T>(
 #[test]
 fn whole_read_probes_after_the_syscall_limit() {
     // Unit elements exercise the actual chunk boundary without allocating payload bytes.
-    let stated = i32::MAX as u64;
-    let mut room = [(); i32::MAX as usize + 1];
+    let stated = u64::try_from(i32::MAX).unwrap();
+    let mut room = [(); 1_usize << 31];
     for extra in [0_usize, 1] {
         let mut calls = 0;
         let outcome = read_stated(stated, &mut room, |dst, at| {
             calls += 1;
             if calls == 1 {
                 assert_eq!(at, 0);
-                assert_eq!(dst.len(), i32::MAX as usize);
+                assert_eq!(u64::try_from(dst.len()).unwrap(), stated);
                 return Ok(dst.len());
             }
             assert_eq!(at, stated);
@@ -543,16 +543,17 @@ fn whole_read_probes_after_exact_and_short_chunks() {
             let mut probes = 0;
             let outcome = read_stated(stated, &mut room, |dst, at| {
                 assert_eq!(at, offset);
-                assert_eq!(dst.len() as u64, stated + 1 - at);
+                assert_eq!(u64::try_from(dst.len()).unwrap(), stated + 1 - at);
                 if at == stated {
                     probes += 1;
                     dst[..extra].fill(2);
                     return Ok(extra);
                 }
                 let n = (stated - at).min(4);
-                dst[..n as usize].fill(1);
                 offset += n;
-                Ok(n as usize)
+                let n = usize::try_from(n).unwrap();
+                dst[..n].fill(1);
+                Ok(n)
             }).unwrap();
             assert_eq!(probes, 1);
             let expected = if extra == 0 {
@@ -568,7 +569,7 @@ fn whole_read_probes_after_exact_and_short_chunks() {
 #[cfg(test)]
 #[test]
 fn whole_read_requires_probe_room_and_propagates_probe_errors() {
-    assert_eq!(whole_read_len(isize::MAX as u64), None);
+    assert_eq!(whole_read_len(u64::try_from(isize::MAX).unwrap()), None);
     assert_eq!(whole_read_len(u64::MAX), None);
     let mut room = [0_u8; 5];
     for stated in [5, u64::MAX] {
@@ -2283,10 +2284,10 @@ mod tests {
     fn a_prewarm_asks_for_what_the_cache_holds_up_to_its_most() {
         let root = dir("prewarm");
         let (like, file) = (root.join("like"), root.join("file"));
-        let bytes: Vec<u8> = (0..1u32 << 20).map(|n| (n % 251) as u8).collect();
+        let bytes: Vec<u8> = (0..251).cycle().take(1 << 20).collect();
         std::fs::write(&like, &bytes).unwrap();
         std::fs::write(&file, &bytes).unwrap();
-        assert_eq!(prewarm(&like, &file, u64::MAX).unwrap(), bytes.len() as u64);
+        assert_eq!(prewarm(&like, &file, u64::MAX).unwrap(), u64::try_from(bytes.len()).unwrap());
         assert_eq!(prewarm(&like, &file, 4096).unwrap(), 4096);
         // What both hold: a shorter `file` is asked for no more than its length.
         std::fs::write(&file, &bytes[..12345]).unwrap();
@@ -2347,7 +2348,7 @@ mod tests {
         let link = root.join("link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let own = stat(&link, false).unwrap().expect("there");
-        assert_eq!(own.len, target.as_os_str().len() as u64, "the link's own length");
+        assert_eq!(own.len, u64::try_from(target.as_os_str().len()).unwrap(), "the link's own length");
         assert!(!own.dir);
         assert_eq!(stat(&link, true).unwrap().expect("there").len, 100_000);
         std::fs::remove_dir_all(root).unwrap();
@@ -2440,7 +2441,7 @@ mod tests {
         for (at, stamp) in swept.iter().enumerate() {
             assert_eq!(*stamp, stamp_at(one.as_fd(), names.c_str(at)), "name {at}");
             match at % 3 {
-                0 => assert_eq!(stamp.size, (at % 7) as u64, "name {at}"),
+                0 => assert_eq!(stamp.size, u64::try_from(at % 7).unwrap(), "name {at}"),
                 _ => assert_eq!(*stamp, Stamp::GONE, "name {at}"),
             }
         }

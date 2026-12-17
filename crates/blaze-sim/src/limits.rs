@@ -276,35 +276,56 @@ impl SimLimits {
     }
 }
 
+/// A validated range, or one of the fixed ranges in `SimLimits` below.
+pub(crate) struct CapRange<T> {
+    shipped: T,
+    min: T,
+    hostile_max: T,
+}
+
+impl<T: crate::tape::Int> CapRange<T> {
+    pub(crate) fn new(shipped: T, min: T, hostile_max: T) -> Option<Self> {
+        let hi = hostile_max.to_ordered();
+        if min.to_ordered() > hi || hi > shipped.to_ordered() {
+            return None;
+        }
+        Some(Self { shipped, min, hostile_max })
+    }
+
+    pub(crate) fn draw(self, tape: &Tape, label: &'static str) -> T {
+        if self.min.to_ordered() == self.shipped.to_ordered() || tape.below(8, label) == 7 {
+            self.shipped
+        } else {
+            tape.tiny_cap(self.min, self.hostile_max, label)
+        }
+    }
+}
+
 impl Limits for SimLimits {
     const SHIPPED: SimLimits = SimLimits::SHIPPED;
 
     fn draw(tape: &Tape) -> SimLimits {
         SimLimits {
-            segment_bytes: tape.tiny_cap_or_shipped(
-                SimLimits::SHIPPED.segment_bytes,
-                SimLimits::HOSTILE_MIN.segment_bytes,
-                SimLimits::HOSTILE_MAX.segment_bytes,
-                "segment bytes",
-            ),
-            max_segments: tape.tiny_cap_or_shipped(
-                SimLimits::SHIPPED.max_segments,
-                SimLimits::HOSTILE_MIN.max_segments,
-                SimLimits::HOSTILE_MAX.max_segments,
-                "max segments",
-            ),
-            batch_items: tape.tiny_cap_or_shipped(
-                SimLimits::SHIPPED.batch_items,
-                SimLimits::HOSTILE_MIN.batch_items,
-                SimLimits::HOSTILE_MAX.batch_items,
-                "batch items",
-            ),
-            cache_slots: tape.tiny_cap_or_shipped(
-                SimLimits::SHIPPED.cache_slots,
-                SimLimits::HOSTILE_MIN.cache_slots,
-                SimLimits::HOSTILE_MAX.cache_slots,
-                "cache slots",
-            ),
+            segment_bytes: CapRange {
+                shipped: SimLimits::SHIPPED.segment_bytes,
+                min: SimLimits::HOSTILE_MIN.segment_bytes,
+                hostile_max: SimLimits::HOSTILE_MAX.segment_bytes,
+            }.draw(tape, "segment bytes"),
+            max_segments: CapRange {
+                shipped: SimLimits::SHIPPED.max_segments,
+                min: SimLimits::HOSTILE_MIN.max_segments,
+                hostile_max: SimLimits::HOSTILE_MAX.max_segments,
+            }.draw(tape, "max segments"),
+            batch_items: CapRange {
+                shipped: SimLimits::SHIPPED.batch_items,
+                min: SimLimits::HOSTILE_MIN.batch_items,
+                hostile_max: SimLimits::HOSTILE_MAX.batch_items,
+            }.draw(tape, "batch items"),
+            cache_slots: CapRange {
+                shipped: SimLimits::SHIPPED.cache_slots,
+                min: SimLimits::HOSTILE_MIN.cache_slots,
+                hostile_max: SimLimits::HOSTILE_MAX.cache_slots,
+            }.draw(tape, "cache slots"),
         }
     }
 }

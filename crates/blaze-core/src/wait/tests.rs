@@ -240,7 +240,7 @@ fn a_sim_under_interruption(tape: &Tape) {
         let file = FileName::new(&format!("f{n}")).unwrap();
         effects.push(Effect::Write { file, bytes: b"x".to_vec(), tag: Tag(100 + n) });
     }
-    let wanted = (timers + writes) as usize;
+    let wanted = effects.len();
     sim.submit(&mut effects);
     let mut seen: Vec<Completion> = Vec::new(); // alloc: a test's record
     let mut log = String::new();
@@ -387,7 +387,7 @@ impl FutexSim<'_> {
     ) -> io::Result<Once<()>> {
         let t0 = self.now.get();
         let latency = Duration::from_nanos(
-            1 + self.tape.below(self.faults.max_latency.as_nanos() as u64 + 1, "latency ns"),
+            1 + self.tape.below(crate::wheel::ticks(self.faults.max_latency) + 1, "latency ns"),
         );
         let eintr = self.fault_at(self.faults.eintr_one_in, t0, "eintr");
         let spurious = self.fault_at(self.faults.spurious_one_in, t0, "spurious");
@@ -458,7 +458,7 @@ impl FutexCalls for FutexSim<'_> {
         if self.in_unpark.get() {
             return;
         }
-        let step = Duration::from_nanos(1 + self.tape.below(self.faults.max_step.as_nanos() as u64, "step ns"));
+        let step = Duration::from_nanos(1 + self.tape.below(crate::wheel::ticks(self.faults.max_step), "step ns"));
         self.now.set(self.now.get() + step);
         while let Some(at) = self.next_unpark() {
             if at > self.now.get() {
@@ -642,7 +642,7 @@ struct ChildSim<'a> {
 #[cfg(target_os = "linux")]
 impl ChildSim<'_> {
     fn latency(&self) -> Duration {
-        Duration::from_nanos(1 + self.tape.below(self.faults.max_latency.as_nanos() as u64 + 1, "latency ns"))
+        Duration::from_nanos(1 + self.tape.below(crate::wheel::ticks(self.faults.max_latency) + 1, "latency ns"))
     }
 
     /// Children whose exit has come are zombies.
@@ -794,7 +794,7 @@ fn run_reaps(tape: &Tape, plan: &ReapPlan, plant: ReapPlant) -> Result<(), Strin
     let bound = plan.faults.bound();
     let what = "a simulated child's exit";
     for (n, kid) in plan.kids.iter().enumerate() {
-        let pid = 100 + n as i32;
+        let pid = 100 + i32::try_from(n).expect("simulated child index");
         let start = now.get();
         let exits = start + kid.exits;
         sim.kids

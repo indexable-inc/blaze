@@ -10,6 +10,8 @@ use super::{Handle, Wheel};
 
 /// The queue's wheel as it was, unchanged but for its names.
 mod queue {
+    use blaze_own::LenIdx as _;
+
     const LEVELS: usize = 11;
     const SLOTS: usize = 64;
     const NONE: u32 = u32::MAX;
@@ -60,27 +62,27 @@ mod queue {
                     self.prev.push(NONE);
                     self.generation.push(0);
                     self.place.push(NOWHERE);
-                    (self.due.len() - 1) as u32
+                    u32::try_from(self.due.len() - 1).expect("timer index")
                 }
                 free => {
-                    self.free = self.next[free as usize];
+                    self.free = self.next[free.to_usize()];
                     free
                 }
             };
-            self.due[id as usize] = due.max(self.now + 1);
-            self.what[id as usize] = Some(what);
+            self.due[id.to_usize()] = due.max(self.now + 1);
+            self.what[id.to_usize()] = Some(what);
             self.len += 1;
             self.link(id);
-            (u64::from(self.generation[id as usize]) << 32) | u64::from(id)
+            (u64::from(self.generation[id.to_usize()]) << 32) | u64::from(id)
         }
 
         pub(super) fn remove(&mut self, handle: u64) {
-            let id = handle as u32;
-            let at = id as usize;
+            let id = u32::try_from(handle & u64::from(u32::MAX)).expect("low 32 bits");
+            let at = id.to_usize();
             if handle == UNSET
                 || at >= self.place.len()
                 || self.what[at].is_none()
-                || self.generation[at] != (handle >> 32) as u32
+                || u64::from(self.generation[at]) != handle >> 32
             {
                 return;
             }
@@ -96,8 +98,8 @@ mod queue {
                 if bits == 0 {
                     continue;
                 }
-                let slot = bits.trailing_zeros() as u64;
-                let shift = 6 * level as u32;
+                let slot = u64::from(bits.trailing_zeros());
+                let shift = 6 * level;
                 let above = shift + 6;
                 let base = match above {
                     64.. => 0,
@@ -115,17 +117,17 @@ mod queue {
                 }
                 let level =
                     (0..LEVELS).find(|it| self.occupied[*it] != 0).expect("an occupied level");
-                let slot = self.occupied[level].trailing_zeros() as usize;
+                let slot = self.occupied[level].trailing_zeros().to_usize();
                 self.now = at;
                 let mut id = self.heads[level][slot];
                 self.heads[level][slot] = NONE;
                 self.occupied[level] &= !(1 << slot);
                 while id != NONE {
-                    let next = self.next[id as usize];
-                    self.place[id as usize] = NOWHERE;
-                    match self.due[id as usize] <= self.now {
+                    let next = self.next[id.to_usize()];
+                    self.place[id.to_usize()] = NOWHERE;
+                    match self.due[id.to_usize()] <= self.now {
                         true => {
-                            fired.push(self.what[id as usize].expect("a set timer"));
+                            fired.push(self.what[id.to_usize()].expect("a set timer"));
                             self.release(id);
                         }
                         false => self.link(id),
@@ -137,42 +139,42 @@ mod queue {
         }
 
         fn link(&mut self, id: u32) {
-            let due = self.due[id as usize];
+            let due = self.due[id.to_usize()];
             let differ = due ^ self.now;
-            let level = ((63 - differ.leading_zeros()) / 6) as usize;
-            let slot = ((due >> (6 * level as u32)) & 63) as usize;
+            let level = ((63 - differ.leading_zeros()) / 6).to_usize();
+            let slot = usize::try_from((due >> (6 * level)) & 63).expect("six-bit slot");
             let head = self.heads[level][slot];
-            self.next[id as usize] = head;
-            self.prev[id as usize] = NONE;
+            self.next[id.to_usize()] = head;
+            self.prev[id.to_usize()] = NONE;
             if head != NONE {
-                self.prev[head as usize] = id;
+                self.prev[head.to_usize()] = id;
             }
             self.heads[level][slot] = id;
             self.occupied[level] |= 1 << slot;
-            self.place[id as usize] = (level * SLOTS + slot) as u16;
+            self.place[id.to_usize()] = u16::try_from(level * SLOTS + slot).expect("eleven levels of 64 slots");
         }
 
         fn unlink(&mut self, id: u32) {
-            let place = self.place[id as usize] as usize;
+            let place = usize::from(self.place[id.to_usize()]);
             let (level, slot) = (place / SLOTS, place % SLOTS);
-            let (prev, next) = (self.prev[id as usize], self.next[id as usize]);
+            let (prev, next) = (self.prev[id.to_usize()], self.next[id.to_usize()]);
             match prev {
                 NONE => self.heads[level][slot] = next,
-                prev => self.next[prev as usize] = next,
+                prev => self.next[prev.to_usize()] = next,
             }
             if next != NONE {
-                self.prev[next as usize] = prev;
+                self.prev[next.to_usize()] = prev;
             }
             if self.heads[level][slot] == NONE {
                 self.occupied[level] &= !(1 << slot);
             }
-            self.place[id as usize] = NOWHERE;
+            self.place[id.to_usize()] = NOWHERE;
         }
 
         fn release(&mut self, id: u32) {
-            self.what[id as usize] = None;
-            self.generation[id as usize] = self.generation[id as usize].wrapping_add(1);
-            self.next[id as usize] = self.free;
+            self.what[id.to_usize()] = None;
+            self.generation[id.to_usize()] = self.generation[id.to_usize()].wrapping_add(1);
+            self.next[id.to_usize()] = self.free;
             self.free = id;
             self.len -= 1;
         }
@@ -227,7 +229,7 @@ fn the_wheels_fire_alike(tape: &Tape) {
     let mut now = start;
     let mut set: Vec<(Handle, u64, u64, u64)> = Vec::new();
     for (step, op) in ops.into_iter().enumerate() {
-        let step = step as u64;
+        let step = u64::try_from(step).expect("at most 299 steps");
         match op {
             Op::Insert(after) => {
                 let due = now.saturating_add(1).saturating_add(after);
@@ -284,8 +286,10 @@ fn a_wheel_in_its_steady_state_allocates_nothing() {
     let mut wheel: Wheel<u32> = Wheel::new();
     let mut fired = Vec::with_capacity(8);
     let round = |wheel: &mut Wheel<u32>, fired: &mut Vec<u32>, now: u64| {
-        let handles: [Handle; 8] =
-            core::array::from_fn(|k| wheel.insert(now + 1 + 1_000 * k as u64, k as u32));
+        let handles: [Handle; 8] = core::array::from_fn(|k| {
+            let k = u32::try_from(k).expect("eight timers");
+            wheel.insert(now + 1 + 1_000 * u64::from(k), k)
+        });
         for handle in &handles[..4] {
             wheel.cancel(*handle);
         }

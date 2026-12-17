@@ -309,6 +309,17 @@ fn refuse_command(command: &Command, op: LinkOp, os: i32) -> LinkError {
     LinkError { program: PathBuf::from(command.program.as_os_str()), op, os }
 }
 
+fn encoding_error(command: &Command, error: io::Error) -> LinkError {
+    let code = match error.raw_os_error() {
+        Some(os) => os,
+        None if error.kind() == io::ErrorKind::OutOfMemory => {
+            i32::from_ne_bytes(ERROR_NOT_ENOUGH_MEMORY.to_ne_bytes())
+        }
+        None => i32::from_ne_bytes(ERROR_INVALID_PARAMETER.to_ne_bytes()),
+    };
+    refuse_command(command, LinkOp::Spawn, code)
+}
+
 /// Encodes `os` as a NUL-terminated UTF-16 sequence into `out`, refusing embedded NULs.
 fn encode_wide_nul_into(os: &OsStr, out: &mut cap::Vec<u16>) -> Result<(), WinError>
 using alloc: Alloc<'_>
@@ -493,13 +504,7 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
     let _ = link.parent_death;
 
     let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, i32::from_ne_bytes(err.code().to_ne_bytes()));
-    let map_io = |err: io::Error| {
-        refuse_command(
-            command,
-            LinkOp::Spawn,
-            err.raw_os_error().unwrap_or(i32::from_ne_bytes(ERROR_INVALID_PARAMETER.to_ne_bytes())),
-        )
-    };
+    let map_io = |err| encoding_error(command, err);
 
     let frame = Frame::with_reserve(SPAWN_FRAME_BYTES, MemTag::Frames)
         .map_err(|_| map_win(WinError(ERROR_NOT_ENOUGH_MEMORY)))?;
@@ -513,8 +518,14 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
         Some(arg0) => Path::new(arg0),
         None => command.program.as_path(),
     };
-    let mut cmd_line = crate::create_process::command_line(argv0, &command.args).map_err(map_io)?;
-    let env_block = crate::create_process::environment(&command.env).map_err(map_io)?;
+    // The environment can exceed the PATH scratch frame's bound.
+    let encoded = Frame::new(MemTag::Frames).map_err(|_| map_win(WinError(ERROR_NOT_ENOUGH_MEMORY)))?;
+    let (mut cmd_line, env_block) = with alloc = Alloc::of(&encoded) {
+        (
+            crate::create_process::command_line(argv0, &command.args).map_err(map_io)?,
+            crate::create_process::environment(&command.env).map_err(map_io)?,
+        )
+    };
     let mut dir_wide = wide_buf(alloc);
     let has_dir = !command.dir.as_os_str().is_empty();
     if has_dir {
@@ -615,13 +626,7 @@ pub fn start_run(command: &Command, link: &RunLink<'_>) -> Result<Started, LinkE
 pub fn start_detached(command: &Command) -> Result<u32, LinkError> {
     validate_command(command)?;
     let map_win = |err: WinError| refuse_command(command, LinkOp::Spawn, i32::from_ne_bytes(err.code().to_ne_bytes()));
-    let map_io = |err: io::Error| {
-        refuse_command(
-            command,
-            LinkOp::Spawn,
-            err.raw_os_error().unwrap_or(i32::from_ne_bytes(ERROR_INVALID_PARAMETER.to_ne_bytes())),
-        )
-    };
+    let map_io = |err| encoding_error(command, err);
 
     let frame = Frame::with_reserve(SPAWN_FRAME_BYTES, MemTag::Frames)
         .map_err(|_| map_win(WinError(ERROR_NOT_ENOUGH_MEMORY)))?;
@@ -631,9 +636,13 @@ pub fn start_detached(command: &Command) -> Result<u32, LinkError> {
     let has_app = with alloc = alloc {
         resolve_program_into(&command.program, &command.env, &command.dir, &mut app_wide)
     }.map_err(map_win)?;
-    let mut cmd_line =
-        crate::create_process::command_line(&command.program, &command.args).map_err(map_io)?;
-    let env_block = crate::create_process::environment(&command.env).map_err(map_io)?;
+    let encoded = Frame::new(MemTag::Frames).map_err(|_| map_win(WinError(ERROR_NOT_ENOUGH_MEMORY)))?;
+    let (mut cmd_line, env_block) = with alloc = Alloc::of(&encoded) {
+        (
+            crate::create_process::command_line(&command.program, &command.args).map_err(map_io)?,
+            crate::create_process::environment(&command.env).map_err(map_io)?,
+        )
+    };
     let mut dir_wide = wide_buf(alloc);
     let has_dir = !command.dir.as_os_str().is_empty();
     if has_dir {

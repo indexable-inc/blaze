@@ -1,5 +1,6 @@
 //! One script of effects on every driver: they must end the same.
 
+use blaze_own::LenIdx as _;
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -353,7 +354,11 @@ fn entries_script(driver: &mut impl Driver) -> Vec<String> {
     let mut effects: Vec<Effect> = files
         .iter()
         .enumerate()
-        .map(|(at, it)| Effect::Write { file: name(it), bytes: vec![b'x'; at], tag: Tag(at as u64) })
+        .map(|(at, it)| Effect::Write {
+            file: name(it),
+            bytes: vec![b'x'; at],
+            tag: Tag(u64::try_from(at).expect("file number")),
+        })
         .collect();
     run_until_idle(&mut *driver, &mut effects, |_, _| {}).unwrap();
     let mut seen = Vec::new();
@@ -571,7 +576,7 @@ fn the_native_driver_runs_the_shared_script_as_threads_does() {
 /// What a pack of the store's pool holds in the script below: three whole blocks, then a tail
 /// past the last whole one.
 fn pack_bytes() -> Vec<u8> {
-    let block = crate::DIRECT_ALIGN as usize;
+    let block = usize::try_from(crate::DIRECT_ALIGN).expect("block size");
     let mut bytes = Vec::new();
     for fill in [b'a', b'b', b'c'] {
         bytes.extend(core::iter::repeat(fill).take(block));
@@ -581,12 +586,12 @@ fn pack_bytes() -> Vec<u8> {
 }
 
 /// Memory for the script below, 8 blocks, registered for reads into and writes from it.
-#[allow(unsafe_code, reason = "test memory: the script reads it only between effects, once each completed")]
+#[expect(unsafe_code, reason = "test memory: the script reads it only between effects, once each completed")]
 fn script_memory() -> crate::Memory {
+    let size = usize::try_from(8 * crate::DIRECT_ALIGN).expect("eight blocks");
     // SAFETY: `memory_script` reads and writes the memory only while no effect on it is in
     // flight: each step runs to its completion before the next.
-    unsafe { crate::Memory::new("the drivers' memory script", 8 * crate::DIRECT_ALIGN as usize) }
-        .expect("a free region")
+    unsafe { crate::Memory::new("the drivers' memory script", size) }.expect("a free region")
 }
 
 /// Reads into memory of the asker's and writes from it, each step run to its end before the
@@ -601,6 +606,7 @@ fn script_memory() -> crate::Memory {
 fn memory_script(driver: &mut impl Driver) -> Vec<String> {
     use crate::{Cache, Priority};
     let block = crate::DIRECT_ALIGN;
+    let span_len = u32::try_from(block).expect("block size");
     let mut memory = script_memory();
     let pack = name("pool/pack-1");
     let missing = name("pool/missing");
@@ -622,30 +628,31 @@ fn memory_script(driver: &mut impl Driver) -> Vec<String> {
     };
     let steps = [
         Effect::Write { file: pack.clone(), bytes: pack_bytes(), tag: Tag(0) },
-        read(&pack, 0, memory.span(0, 2 * block as u32), Cache::Kept),
-        read(&pack, 2 * block, memory.span(2 * block, 2 * block as u32), Cache::Kept),
+        read(&pack, 0, memory.span(0, 2 * span_len), Cache::Kept),
+        read(&pack, 2 * block, memory.span(2 * block, 2 * span_len), Cache::Kept),
         read(&pack, 1, memory.span(5 * block + 3, 10), Cache::Kept),
         // Memory written with `w` first, below.
-        write(&pack, block, memory.span(4 * block, block as u32)),
+        write(&pack, block, memory.span(4 * block, span_len)),
         Effect::Sync { file: pack.clone(), tag: Tag(3) },
-        write(&pack, pack_bytes().len() as u64, memory.span(4 * block, 100)),
+        write(&pack, u64::try_from(pack_bytes().len()).expect("pack length"), memory.span(4 * block, 100)),
         Effect::ReadAll { file: pack.clone(), tag: Tag(4) },
         read(&missing, 0, memory.span(0, 16), Cache::Kept),
         write(&missing, 0, memory.span(0, 16)),
         read(&pack, 0, memory.span(8 * block - 10, 100), Cache::Kept),
-        read(&pack, 1, memory.span(0, block as u32), Cache::Bypassed),
-        read(&pack, 0, memory.span(1, block as u32), Cache::Bypassed),
+        read(&pack, 1, memory.span(0, span_len), Cache::Bypassed),
+        read(&pack, 0, memory.span(1, span_len), Cache::Bypassed),
         // A file sealed read-only before anything read it, as a store opened after the place
         // reads a placed file: read, made writable again so the directory can go.
         Effect::Write { file: placed.clone(), bytes: pack_bytes(), tag: Tag(5) },
         Effect::Seal { file: placed.clone(), mode: 0o444, tag: Tag(6) },
-        read(&placed, block, memory.span(0, block as u32), Cache::Kept),
+        read(&placed, block, memory.span(0, span_len), Cache::Kept),
         Effect::Mode { file: placed.clone(), mode: 0o644, tag: Tag(7) },
     ];
     let mut seen = Vec::new();
     for (n, effect) in steps.into_iter().enumerate() {
         if n == 4 {
-            memory.write(4 * block as usize, &vec![b'w'; block as usize]);
+            let size = span_len.to_usize();
+            memory.write(4 * size, &vec![b'w'; size]).expect("seed the block at offset four");
         }
         let into = match &effect {
             Effect::ReadInto { into, .. } => Some(*into),
@@ -660,9 +667,10 @@ fn memory_script(driver: &mut impl Driver) -> Vec<String> {
                 Done::ReadInto { len } => u64::from(len),
                 _ => 0,
             };
-            let left = (u64::from(into.len) - read) as usize;
-            if (into.end() as usize) <= memory.len() {
-                memory.fill((into.offset + read) as usize, left, 0);
+            let left = usize::try_from(u64::from(into.len) - read).expect("unread span");
+            let end = usize::try_from(into.end()).expect("span end");
+            if end <= memory.len() {
+                memory.fill(end - left, left, 0).expect("clear the unread span");
             }
         }
         let shown = match ended {
@@ -675,7 +683,7 @@ fn memory_script(driver: &mut impl Driver) -> Vec<String> {
             other => format!("{other:?}"),
         };
         let mut held = vec![0; memory.len()];
-        memory.read(0, &mut held);
+        memory.read(0, &mut held).expect("read script memory");
         seen.push(format!("{shown}; memory {:?}", digest(&held)));
     }
     seen
@@ -703,13 +711,14 @@ fn every_driver_reads_into_and_writes_from_memory_the_same() {
         assert_eq!(simulated, native);
     }
     // The read cut at the end of the file says how far it read.
-    let tail = format!("{:?}", Done::ReadInto { len: crate::DIRECT_ALIGN as u32 + 100 });
+    let block = u32::try_from(crate::DIRECT_ALIGN).expect("block size");
+    let tail = format!("{:?}", Done::ReadInto { len: block + 100 });
     assert!(simulated[2].starts_with(&tail), "{simulated:?}");
     assert!(simulated[8].starts_with("failed") && simulated[9].starts_with("failed"));
     assert!(simulated[10].starts_with("refused: past the region"), "{simulated:?}");
     assert!(simulated[11].starts_with("refused: alignment"), "{simulated:?}");
     assert!(simulated[12].starts_with("refused: alignment"), "{simulated:?}");
-    let sealed = format!("{:?}", Done::ReadInto { len: crate::DIRECT_ALIGN as u32 });
+    let sealed = format!("{:?}", Done::ReadInto { len: block });
     assert!(simulated[15].starts_with(&sealed), "{simulated:?}");
 }
 
@@ -725,7 +734,7 @@ fn a_read_around_the_page_cache_reads_the_file() {
     let root = dir("memory-bypassed");
     let mut driver = crate::native(root.path(), 2).unwrap();
     let mut memory = script_memory();
-    memory.fill(0, memory.len(), 0xEE);
+    memory.fill(0, memory.len(), 0xEE).expect("initialize script memory");
     let pack = name("pool/pack-2");
     run_until_idle(
         &mut driver,
@@ -737,7 +746,7 @@ fn a_read_around_the_page_cache_reads_the_file() {
     let mut effects = vec![Effect::ReadInto {
         file: pack.clone(),
         at: 0,
-        into: memory.span(0, 4 * block as u32),
+        into: memory.span(0, u32::try_from(4 * block).expect("four blocks")),
         cache: Cache::Bypassed,
         priority: Priority::Demand,
         tag: Tag(1),
@@ -748,8 +757,8 @@ fn a_read_around_the_page_cache_reads_the_file() {
         Done::ReadInto { len } => {
             // Three whole blocks, and the tail of 100 bytes, which ends short of a block.
             assert_eq!(u64::from(len), 3 * block + 100);
-            let mut held = vec![0; len as usize];
-            memory.read(0, &mut held);
+            let mut held = vec![0; len.to_usize()];
+            memory.read(0, &mut held).expect("read script memory");
             assert_eq!(held, pack_bytes());
         }
         Done::Failed(why) => {
@@ -1013,7 +1022,7 @@ fn every_driver_fires_timers_in_their_order() {
             .enumerate()
             .map(|(n, it)| Effect::Timer {
                 after: Duration::from_millis(3 * it),
-                tag: Tag(n as u64),
+                tag: Tag(u64::try_from(n).expect("timer number")),
             })
             .collect();
         effects.push(Effect::Timer { after: Duration::from_secs(1 << 40), tag: Tag(99) });
@@ -1410,17 +1419,17 @@ fn a_sandbox_is_made_by_the_confine_or_refused() {
             let mut args = vec!["-c".into(), "printf confined; \"$0\" \"$@\"".into()];
             args.push(command.program.clone().into_os_string());
             args.extend(command.args.iter().cloned());
-            Ok(Confined {
-                program: "/bin/sh".into(),
+            Confined::try_new(
+                "/bin/sh".into(),
                 args,
-                env: command.env.clone(),
-                dir: command.dir.clone(),
-            })
+                command.env.iter().cloned(),
+                command.dir.clone(),
+            )
         }
         fn traced(&self, _: &Command, scratch: &std::path::Path) -> Result<Traced, crate::ConfineError> {
             assert!(scratch.is_dir());
             let env = vec![("HOME".into(), None)];
-            Ok(Traced { env, ..Traced::default() })
+            Traced::try_new([], [], env, [])
         }
     }
     fn command() -> Box<Command> {
@@ -1452,7 +1461,7 @@ fn a_sandbox_is_made_by_the_confine_or_refused() {
         let Done::Exited(exit) = confined else { panic!("{confined:?}") };
         assert_eq!((exit.code, exit.stdout.as_slice()), (Some(0), &b"confined ok\n"[..]));
         assert_eq!(
-            exit.traced.expect("traced").env,
+            exit.traced.expect("traced").env(),
             vec![(std::ffi::OsString::from("HOME"), None)],
         );
         assert!(!root.join(".blaze-spawn").read_dir().is_ok_and(|mut it| it.next().is_some()));
@@ -1524,7 +1533,15 @@ fn an_answer_is_its_bytes_and_a_confine_hands_nothing_unless_it_says() {
     };
     assert!(Cold.warm().is_none());
     let handed = Handed { run: 1, stdin: 0, stdout: 0, stderr: 0, job: 0 };
-    assert!(Cold.hand(&command, std::path::Path::new("."), &handed).is_err());
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut frame = blaze_own::LinearGuard::new(blaze_own::cap::Vec::<u8>::new(), move |v| {
+        blaze_own::DropWith::drop_with(v, alloc)
+    });
+    assert_eq!(
+        Cold.hand(&command, std::path::Path::new("."), &handed, &mut frame, alloc),
+        Err(crate::ConfineError::NoWarmLauncher)
+    );
+    assert!(frame.is_empty());
 }
 
 #[test]
@@ -1567,14 +1584,14 @@ fn a_mapping_is_the_file() {
 /// a read of `want` bytes.
 fn read_often(driver: &mut impl Driver, memory: &crate::Memory, file: &FileName, n: usize, want: u32) {
     use crate::{Cache, Priority};
-    for at in 0..n {
+    for at in 0..u64::try_from(n).expect("read count") {
         let mut effects = vec![Effect::ReadInto {
             file: file.clone(),
-            at: (at % 4) as u64,
+            at: at % 4,
             into: memory.span(0, 16),
             cache: Cache::Kept,
             priority: Priority::Demand,
-            tag: Tag(at as u64),
+            tag: Tag(at),
         }];
         let mut ended = None;
         run_until_idle(driver, &mut effects, |done, _| ended = Some(done.done))
@@ -1635,6 +1652,7 @@ fn a_thousand_reads_open_a_file_once() {
 fn batch_script(driver: &mut impl Driver) -> Vec<String> {
     use crate::{Cache, Got, Priority, ReadPart};
     let block = crate::DIRECT_ALIGN;
+    let span_len = u32::try_from(block).expect("block size");
     let memory = script_memory();
     let pack = name("pool/pack-3");
     let missing = name("pool/missing");
@@ -1645,8 +1663,8 @@ fn batch_script(driver: &mut impl Driver) -> Vec<String> {
     )
     .expect("the effects end");
     let parts = vec![
-        ReadPart::asked(pack.clone(), 0, memory.span(0, block as u32)),
-        ReadPart::asked(pack.clone(), block, memory.span(3 * block, block as u32)),
+        ReadPart::asked(pack.clone(), 0, memory.span(0, span_len)),
+        ReadPart::asked(pack.clone(), block, memory.span(3 * block, span_len)),
         ReadPart::asked(missing.clone(), 0, memory.span(5 * block, 16)),
         ReadPart::asked(pack.clone(), 1, memory.span(6 * block + 3, 10)),
         ReadPart::asked(pack.clone(), 2 * block, memory.span(8 * block - 10, 100)),
@@ -1666,10 +1684,12 @@ fn batch_script(driver: &mut impl Driver) -> Vec<String> {
         .map(|part| match &part.got {
             Got::Read(len) => {
                 // The bytes landed where the part asked, and are the file's at its offset.
-                let mut held = vec![0; *len as usize];
-                memory.read(part.into.offset as usize, &mut held);
-                let at = part.at as usize;
-                assert_eq!(held, file[at..at + *len as usize], "{} at {}", part.file, part.at);
+                let len = len.to_usize();
+                let mut held = vec![0; len];
+                let offset = usize::try_from(part.into.offset).expect("span offset");
+                memory.read(offset, &mut held).expect("read the completed part");
+                let at = usize::try_from(part.at).expect("file offset");
+                assert_eq!(held, file[at..at + len], "{} at {}", part.file, part.at);
                 format!("read {len}")
             }
             Got::Failed(why) => {
@@ -1733,7 +1753,7 @@ fn the_simulated_table_closes_past_its_bound_and_never_fails_a_read() {
     sim.delete(&files[4]);
     read_often(&mut sim, &memory, &files[4], 1, 16);
     let mut held = vec![0; 16];
-    memory.read(0, &mut held);
+    memory.read(0, &mut held).expect("read script memory");
     assert_eq!(held, pack_bytes()[..16], "the unlinked file's bytes, through its descriptor");
 
     // The driver's own Remove closes its descriptor: a read after finds no file.
@@ -2133,13 +2153,13 @@ fn a_copied_mapping_reads_as_the_file_mapped() {
     let root = dir("mapping");
     let root = root.path();
     for len in [0usize, 1, 15, 16, 17, 31, 4097] {
-        let bytes: Vec<u8> = (0..len).map(|at| (at * 7 + 3) as u8).collect();
+        let bytes: Vec<u8> = (0..len).map(|at| (at * 7 + 3).to_le_bytes()[0]).collect();
         let path = root.join(len.to_string());
         std::fs::write(&path, &bytes).unwrap();
         let file = crate::fs::map(&path).unwrap();
         let copied = crate::Mapping::copy(&bytes);
         assert_eq!((file.bytes(), copied.bytes()), (&bytes[..], &bytes[..]), "{len} bytes");
-        assert!((copied.bytes().as_ptr() as usize) % 16 == 0, "{len} bytes");
+        assert!(copied.bytes().as_ptr().align_offset(16) == 0, "{len} bytes");
         assert_eq!(file, copied, "{len} bytes");
         assert!(!file.same(&copied) && file.same(&file.clone()) && copied.same(&copied.clone()));
         assert!(!copied.same(&crate::Mapping::copy(&bytes)));
@@ -2199,7 +2219,7 @@ fn host(driver: &mut impl Driver, real: bool) -> BTreeMap<u64, String> {
         for Completion { tag, done } in out.drain(..) {
             let shown = match done {
                 Done::Bound { sock, local, .. } => {
-                    bound[tag.0 as usize - 1] = Some((sock, local));
+                    bound[usize::try_from(tag.0).expect("bind tag") - 1] = Some((sock, local));
                     "bound".to_owned()
                 }
                 Done::Datagrams(batch) => match batch.each().next() {

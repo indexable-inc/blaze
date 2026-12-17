@@ -160,6 +160,7 @@ pub struct Channel {
 }
 
 /// A connected pair: the parent's [`Channel`] and the [`ChildEnd`] to give as [`CHILD_FD`].
+#[expect(unsafe_code, reason = "adopt both socketpair descriptors exactly once")]
 pub fn pair() -> Result<(Channel, ChildEnd), ChannelError> {
     #[cfg(target_os = "linux")]
     let kind = SOCK_STREAM | blaze_sys::posix::net::SOCK_CLOEXEC;
@@ -687,17 +688,18 @@ mod tests {
         println!("channel: split frame joined, deadline kept the half, torn named, hangup named");
     }
 
-    const BATCH_BODY: u32 = 64 * 1024;
-    const BATCH_MESSAGE: usize = PREFIX + BATCH_BODY as usize;
+    const BATCH_BODY: usize = 64 * 1024;
+    const BATCH_MESSAGE: usize = PREFIX + BATCH_BODY;
 
     fn message_batch<'a>(count: u8, first: u8) -> LinearGuard<cap::Vec<u8>, impl FnOnce(cap::Vec<u8>) + 'a>
     using alloc: Alloc<'a>
     {
         let capacity = usize::from(count) * BATCH_MESSAGE;
         let mut bytes = LinearGuard::new(cap::Vec::<u8>::with_capacity(capacity), move |v| v.drop_with(alloc));
+        let prefix = u32::try_from(BATCH_BODY).unwrap().to_be_bytes();
         for idx in 0..count {
-            bytes.extend_from_slice(&BATCH_BODY.to_be_bytes());
-            let end = bytes.len() + BATCH_BODY as usize;
+            bytes.extend_from_slice(&prefix);
+            let end = bytes.len() + BATCH_BODY;
             bytes.resize(end, idx.wrapping_add(first));
         }
         bytes

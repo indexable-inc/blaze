@@ -259,6 +259,10 @@ enum Why {
     Outside { real: u64, newest: u64 },
 }
 
+// The scheduler's world crosses worker threads and is dropped after both join. Its
+// private columns all grow and release through this one process-lifetime provider.
+pub(super) static WORLD_ALLOC: blaze_own::Erased<Global> = blaze_own::Erased::new(Global);
+
 /// The weak world of a run of [`two_weak`], and the word each of its cells is.
 struct Weakly {
     world: weak::World,
@@ -412,7 +416,7 @@ impl Run {
             Memory::Sequential => (script, None),
             Memory::Weak => {
                 let mut world = weak::World::new();
-                world.readings = script;
+                world.install_readings(&script);
                 (Vec::new_in(Global), Some(Weakly { world, words: Vec::new_in(Global) }))
             }
         };
@@ -505,9 +509,7 @@ impl Member {
                 match access {
                     Access::Load(order) => world.load(who, pick, cell, order),
                     Access::Store(value, order) => world.store(who, pick, cell, value, order),
-                    Access::Update { change, weak, success, failure } => {
-                        world.update(who, pick, cell, change, weak, success, failure)
-                    }
+                    Access::Update(update) => world.update(who, pick, cell, update),
                 }
             })
         });
@@ -747,10 +749,6 @@ impl Drop for Stopper<'_> {
 }
 
 /// Thread `who` of the run, running `body`.
-#[allow(
-    blaze::implicit_allocator,
-    reason = "a thread's name is std's `String`, which takes no allocator; once per thread of a test's run"
-)]
 fn start<'scope, 'env, T: Send + 'scope>(
     scope: &'scope Scope<'scope, 'env>,
     run: &Arc<Run, Global>,
@@ -939,10 +937,6 @@ pub fn two_weak<A: Send, B: Send>(
 }
 
 /// The run of [`two`] or [`two_weak`], by `memory`.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the run's two threads borrow the caller's closures: they are scoped, and are the world's, not parallel work for the pool"
-)]
 fn run_threads<A: Send, B: Send>(
     memory: Memory,
     schedule: &[Step],
@@ -1194,7 +1188,7 @@ enum Access<'a> {
     Store(u64, Ordering),
     /// A read-modify-write (`Op.update`): `change` of what it read is what it writes, or
     /// `None` for nothing; `weak`: a `compare_exchange_weak`.
-    Update { change: &'a dyn Fn(u64) -> Option<u64>, weak: bool, success: Ordering, failure: Ordering },
+    Update(weak::Update<'a>),
 }
 
 /// A value of a scheduled atomic as the weak world holds it: a `u64`, a `bool` 0 or 1.
@@ -1268,27 +1262,61 @@ trait Real {
     fn write(&self, value: u64);
 }
 
-macro_rules! real {
-    ($($atomic:ident: $int:ty),*) => {
-        $(
-            impl Real for core::sync::atomic::$atomic {
-                fn address(&self) -> usize {
-                    self.as_ptr().addr()
-                }
+impl Real for core::sync::atomic::AtomicU32 {
+    fn address(&self) -> usize {
+        self.as_ptr().addr()
+    }
 
-                fn read(&self) -> u64 {
-                    self.load(Ordering::SeqCst).to_world()
-                }
+    fn read(&self) -> u64 {
+        self.load(Ordering::SeqCst).to_world()
+    }
 
-                fn write(&self, value: u64) {
-                    self.store(<$int>::of_world(value), Ordering::SeqCst);
-                }
-            }
-        )*
-    };
+    fn write(&self, value: u64) {
+        self.store(u32::of_world(value), Ordering::SeqCst);
+    }
 }
 
-real!(AtomicU32: u32, AtomicU64: u64, AtomicUsize: usize, AtomicBool: bool);
+impl Real for core::sync::atomic::AtomicU64 {
+    fn address(&self) -> usize {
+        self.as_ptr().addr()
+    }
+
+    fn read(&self) -> u64 {
+        self.load(Ordering::SeqCst).to_world()
+    }
+
+    fn write(&self, value: u64) {
+        self.store(u64::of_world(value), Ordering::SeqCst);
+    }
+}
+
+impl Real for core::sync::atomic::AtomicUsize {
+    fn address(&self) -> usize {
+        self.as_ptr().addr()
+    }
+
+    fn read(&self) -> u64 {
+        self.load(Ordering::SeqCst).to_world()
+    }
+
+    fn write(&self, value: u64) {
+        self.store(usize::of_world(value), Ordering::SeqCst);
+    }
+}
+
+impl Real for core::sync::atomic::AtomicBool {
+    fn address(&self) -> usize {
+        self.as_ptr().addr()
+    }
+
+    fn read(&self) -> u64 {
+        self.load(Ordering::SeqCst).to_world()
+    }
+
+    fn write(&self, value: u64) {
+        self.store(bool::of_world(value), Ordering::SeqCst);
+    }
+}
 
 /// Whether `order` is one a load takes (`Ordering.loads`): a load, and a failed compare,
 /// panic on `Release` and `AcqRel`.
@@ -1322,226 +1350,516 @@ pub mod scheduled {
 
     use super::{Access, Value, here, loads, stores};
 
-    macro_rules! scheduled_atomic {
-        ($(#[$doc:meta])* $vis:vis $name:ident, $int:ident) => {
-            $(#[$doc])*
-            #[repr(transparent)]
-            pub struct $name($vis core::sync::atomic::$name);
-
-            impl $name {
-                pub const fn new(value: $int) -> $name {
-                    $name(core::sync::atomic::$name::new(value))
-                }
-
-                pub const fn as_ptr(&self) -> *mut $int {
-                    self.0.as_ptr()
-                }
-
-                pub fn get_mut(&mut self) -> &mut $int {
-                    self.0.get_mut()
-                }
-
-                pub fn into_inner(self) -> $int {
-                    self.0.into_inner()
-                }
-
-                pub fn load(&self, order: Ordering) -> $int {
-                    match here() {
-                        Some(member) if loads(order) => member.op(
-                            &self.0,
-                            &[order],
-                            Access::Load(order),
-                            |_| self.0.load(order),
-                            |got| <$int>::of_world(got.value),
-                        ),
-                        Some(_) | None => self.0.load(order),
-                    }
-                }
-
-                pub fn store(&self, value: $int, order: Ordering) {
-                    match here() {
-                        Some(member) if stores(order) => member.op(
-                            &self.0,
-                            &[order],
-                            Access::Store(value.to_world(), order),
-                            |_| self.0.store(value, order),
-                            |_| (),
-                        ),
-                        Some(_) | None => self.0.store(value, order),
-                    }
-                }
-
-                pub fn swap(&self, value: $int, order: Ordering) -> $int {
-                    match here() {
-                        Some(member) => member.op(
-                            &self.0,
-                            &[order],
-                            Access::Update {
-                                change: &|_| Some(value.to_world()),
-                                weak: false,
-                                success: order,
-                                failure: order,
-                            },
-                            |_| self.0.swap(value, order),
-                            |got| <$int>::of_world(got.value),
-                        ),
-                        None => self.0.swap(value, order),
-                    }
-                }
-
-                pub fn compare_exchange(
-                    &self,
-                    current: $int,
-                    new: $int,
-                    success: Ordering,
-                    failure: Ordering,
-                ) -> Result<$int, $int> {
-                    match here() {
-                        Some(member) if loads(failure) => member.op(
-                            &self.0,
-                            &[success, failure],
-                            Access::Update {
-                                change: &|old| (old == current.to_world()).then(|| new.to_world()),
-                                weak: false,
-                                success,
-                                failure,
-                            },
-                            |_| self.0.compare_exchange(current, new, success, failure),
-                            |got| compared(got),
-                        ),
-                        Some(_) | None => self.0.compare_exchange(current, new, success, failure),
-                    }
-                }
-
-                /// On a run's thread of [`super::two`]: pick 1 fails it without writing, `Err`
-                /// of the value it read; any other pick makes it a strong compare, so no run
-                /// depends on the hardware's own spurious failures. Of [`super::two_weak`]: pick
-                /// 2k reads the message k back and pick 2k+1 fails for nothing having read it.
-                pub fn compare_exchange_weak(
-                    &self,
-                    current: $int,
-                    new: $int,
-                    success: Ordering,
-                    failure: Ordering,
-                ) -> Result<$int, $int> {
-                    match here() {
-                        Some(member) if loads(failure) => member.op(
-                            &self.0,
-                            &[success, failure],
-                            Access::Update {
-                                change: &|old| (old == current.to_world()).then(|| new.to_world()),
-                                weak: true,
-                                success,
-                                failure,
-                            },
-                            |pick| {
-                                if pick == 1 {
-                                    Err(self.0.load(failure))
-                                } else {
-                                    self.0.compare_exchange(current, new, success, failure)
-                                }
-                            },
-                            |got| compared(got),
-                        ),
-                        Some(_) | None => self.0.compare_exchange_weak(current, new, success, failure),
-                    }
-                }
-
-                scheduled_atomic!(@fetch fetch_and, $int, |old, value| old & value);
-                scheduled_atomic!(@fetch fetch_or, $int, |old, value| old | value);
-                scheduled_atomic!(@fetch fetch_xor, $int, |old, value| old ^ value);
-                scheduled_atomic!(@fetch fetch_nand, $int, |old, value| !(old & value));
-                scheduled_atomic!(@extra $int);
+    fn load<T: Value>(word: &dyn super::Real, order: Ordering, read: impl FnOnce() -> T) -> T {
+        match here() {
+            Some(member) if loads(order) => {
+                member.op(word, &[order], Access::Load(order), |_| read(), |got| T::of_world(got.value))
             }
-
-            impl Default for $name {
-                fn default() -> $name {
-                    $name::new(<$int>::default())
-                }
-            }
-
-            impl From<$int> for $name {
-                fn from(value: $int) -> $name {
-                    $name::new(value)
-                }
-            }
-
-            impl fmt::Debug for $name {
-                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    fmt::Debug::fmt(&self.0, f)
-                }
-            }
-        };
-        (@extra bool) => {};
-        (@extra $int:ty) => {
-            scheduled_atomic!(@fetch fetch_add, $int, |old, value| old.wrapping_add(value));
-            scheduled_atomic!(@fetch fetch_sub, $int, |old, value| old.wrapping_sub(value));
-            scheduled_atomic!(@fetch fetch_max, $int, |old, value| old.max(value));
-            scheduled_atomic!(@fetch fetch_min, $int, |old, value| old.min(value));
-        };
-        (@fetch $op:ident, $int:ty, |$old:ident, $value:ident| $new:expr) => {
-            pub fn $op(&self, value: $int, order: Ordering) -> $int {
-                match here() {
-                    Some(member) => member.op(
-                        &self.0,
-                        &[order],
-                        Access::Update {
-                            change: &|old| {
-                                let ($old, $value) = (<$int>::of_world(old), value);
-                                Some(($new).to_world())
-                            },
-                            weak: false,
-                            success: order,
-                            failure: order,
-                        },
-                        |_| self.0.$op(value, order),
-                        |got| <$int>::of_world(got.value),
-                    ),
-                    None => self.0.$op(value, order),
-                }
-            }
-        };
+            Some(_) | None => read(),
+        }
     }
 
-    /// A compare's answer in the weak world: `Ok` of what it read where it wrote, else `Err`.
-    fn compared<T: Value>(got: crate::world::weak::Got) -> Result<T, T> {
-        if got.flag { Ok(T::of_world(got.value)) } else { Err(T::of_world(got.value)) }
+    fn store<T: Value>(word: &dyn super::Real, value: T, order: Ordering, write: impl FnOnce()) {
+        match here() {
+            Some(member) if stores(order) => {
+                member.op(word, &[order], Access::Store(value.to_world(), order), |_| write(), |_| ())
+            }
+            Some(_) | None => write(),
+        }
     }
 
-    scheduled_atomic!(
-        /// `AtomicU32`, scheduled.
-        pub(super) AtomicU32,
-        u32
-    );
-    scheduled_atomic!(
-        /// `AtomicU64`, scheduled.
-        pub(super) AtomicU64,
-        u64
-    );
-    scheduled_atomic!(
-        /// `AtomicUsize`, scheduled.
-        pub(super) AtomicUsize,
-        usize
-    );
+    fn fetch<T: Value>(
+        word: &dyn super::Real,
+        order: Ordering,
+        change: impl Fn(T) -> T,
+        real: impl FnOnce() -> T,
+    ) -> T {
+        match here() {
+            Some(member) => member.op(
+                word,
+                &[order],
+                Access::Update(super::weak::Update {
+                    change: &|old| Some(change(T::of_world(old)).to_world()),
+                    weak: false,
+                    success: order,
+                    failure: order,
+                }),
+                |_| real(),
+                |got| T::of_world(got.value),
+            ),
+            None => real(),
+        }
+    }
 
-    scheduled_atomic!(
-        /// `AtomicBool`, scheduled.
-        AtomicBool,
-        bool
-    );
+    /// A scheduled weak compare fails on pick 1 under `two`, otherwise using a strong
+    /// compare. Under `two_weak`, pick 2k reads k back and pick 2k+1 fails after reading it.
+    fn compare<T: Value>(
+        word: &dyn super::Real,
+        current: T,
+        new: T,
+        [success, failure]: [Ordering; 2],
+        weak: bool,
+        scheduled: impl FnOnce(u8) -> Result<T, T>,
+        real: impl FnOnce() -> Result<T, T>,
+    ) -> Result<T, T> {
+        match here() {
+            Some(member) if loads(failure) => member.op(
+                word,
+                &[success, failure],
+                Access::Update(super::weak::Update {
+                    change: &|old| (old == current.to_world()).then(|| new.to_world()),
+                    weak,
+                    success,
+                    failure,
+                }),
+                scheduled,
+                |got| if got.flag { Ok(T::of_world(got.value)) } else { Err(T::of_world(got.value)) },
+            ),
+            Some(_) | None => real(),
+        }
+    }
+
+    /// `AtomicU32`, scheduled.
+    #[repr(transparent)]
+    #[derive(Default)]
+    pub struct AtomicU32(pub(super) core::sync::atomic::AtomicU32);
+
+    impl AtomicU32 {
+        pub const fn new(value: u32) -> Self {
+            Self(core::sync::atomic::AtomicU32::new(value))
+        }
+
+        pub const fn as_ptr(&self) -> *mut u32 {
+            self.0.as_ptr()
+        }
+
+        pub fn get_mut(&mut self) -> &mut u32 {
+            self.0.get_mut()
+        }
+
+        pub fn into_inner(self) -> u32 {
+            self.0.into_inner()
+        }
+
+        pub fn load(&self, order: Ordering) -> u32 {
+            load(&self.0, order, || self.0.load(order))
+        }
+
+        pub fn store(&self, value: u32, order: Ordering) {
+            store(&self.0, value, order, || self.0.store(value, order))
+        }
+
+        pub fn compare_exchange(
+            &self,
+            current: u32,
+            new: u32,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<u32, u32> {
+            let real = || self.0.compare_exchange(current, new, success, failure);
+            compare(&self.0, current, new, [success, failure], false, |_| real(), real)
+        }
+
+        pub fn compare_exchange_weak(
+            &self,
+            current: u32,
+            new: u32,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<u32, u32> {
+            compare(
+                &self.0,
+                current,
+                new,
+                [success, failure],
+                true,
+                |pick| {
+                    if pick == 1 {
+                        Err(self.0.load(failure))
+                    } else {
+                        self.0.compare_exchange(current, new, success, failure)
+                    }
+                },
+                || self.0.compare_exchange_weak(current, new, success, failure),
+            )
+        }
+
+        pub fn swap(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |_| value, || self.0.swap(value, order))
+        }
+
+        pub fn fetch_and(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |old: u32| old & value, || self.0.fetch_and(value, order))
+        }
+
+        pub fn fetch_or(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |old: u32| old | value, || self.0.fetch_or(value, order))
+        }
+
+        pub fn fetch_xor(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |old: u32| old ^ value, || self.0.fetch_xor(value, order))
+        }
+
+        pub fn fetch_nand(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |old: u32| !(old & value), || self.0.fetch_nand(value, order))
+        }
+
+        pub fn fetch_add(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |old: u32| old.wrapping_add(value), || self.0.fetch_add(value, order))
+        }
+
+        pub fn fetch_sub(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |old: u32| old.wrapping_sub(value), || self.0.fetch_sub(value, order))
+        }
+
+        pub fn fetch_max(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |old: u32| old.max(value), || self.0.fetch_max(value, order))
+        }
+
+        pub fn fetch_min(&self, value: u32, order: Ordering) -> u32 {
+            fetch(&self.0, order, |old: u32| old.min(value), || self.0.fetch_min(value, order))
+        }
+    }
+
+    impl From<u32> for AtomicU32 {
+        fn from(value: u32) -> Self {
+            Self::new(value)
+        }
+    }
+
+    impl fmt::Debug for AtomicU32 {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Debug::fmt(&self.0, f)
+        }
+    }
+
+    /// `AtomicU64`, scheduled.
+    #[repr(transparent)]
+    #[derive(Default)]
+    pub struct AtomicU64(pub(super) core::sync::atomic::AtomicU64);
+
+    impl AtomicU64 {
+        pub const fn new(value: u64) -> Self {
+            Self(core::sync::atomic::AtomicU64::new(value))
+        }
+
+        pub const fn as_ptr(&self) -> *mut u64 {
+            self.0.as_ptr()
+        }
+
+        pub fn get_mut(&mut self) -> &mut u64 {
+            self.0.get_mut()
+        }
+
+        pub fn into_inner(self) -> u64 {
+            self.0.into_inner()
+        }
+
+        pub fn load(&self, order: Ordering) -> u64 {
+            load(&self.0, order, || self.0.load(order))
+        }
+
+        pub fn store(&self, value: u64, order: Ordering) {
+            store(&self.0, value, order, || self.0.store(value, order))
+        }
+
+        pub fn compare_exchange(
+            &self,
+            current: u64,
+            new: u64,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<u64, u64> {
+            let real = || self.0.compare_exchange(current, new, success, failure);
+            compare(&self.0, current, new, [success, failure], false, |_| real(), real)
+        }
+
+        pub fn compare_exchange_weak(
+            &self,
+            current: u64,
+            new: u64,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<u64, u64> {
+            compare(
+                &self.0,
+                current,
+                new,
+                [success, failure],
+                true,
+                |pick| {
+                    if pick == 1 {
+                        Err(self.0.load(failure))
+                    } else {
+                        self.0.compare_exchange(current, new, success, failure)
+                    }
+                },
+                || self.0.compare_exchange_weak(current, new, success, failure),
+            )
+        }
+
+        pub fn swap(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |_| value, || self.0.swap(value, order))
+        }
+
+        pub fn fetch_and(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |old: u64| old & value, || self.0.fetch_and(value, order))
+        }
+
+        pub fn fetch_or(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |old: u64| old | value, || self.0.fetch_or(value, order))
+        }
+
+        pub fn fetch_xor(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |old: u64| old ^ value, || self.0.fetch_xor(value, order))
+        }
+
+        pub fn fetch_nand(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |old: u64| !(old & value), || self.0.fetch_nand(value, order))
+        }
+
+        pub fn fetch_add(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |old: u64| old.wrapping_add(value), || self.0.fetch_add(value, order))
+        }
+
+        pub fn fetch_sub(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |old: u64| old.wrapping_sub(value), || self.0.fetch_sub(value, order))
+        }
+
+        pub fn fetch_max(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |old: u64| old.max(value), || self.0.fetch_max(value, order))
+        }
+
+        pub fn fetch_min(&self, value: u64, order: Ordering) -> u64 {
+            fetch(&self.0, order, |old: u64| old.min(value), || self.0.fetch_min(value, order))
+        }
+    }
+
+    impl From<u64> for AtomicU64 {
+        fn from(value: u64) -> Self {
+            Self::new(value)
+        }
+    }
+
+    impl fmt::Debug for AtomicU64 {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Debug::fmt(&self.0, f)
+        }
+    }
+
+    /// `AtomicUsize`, scheduled.
+    #[repr(transparent)]
+    #[derive(Default)]
+    pub struct AtomicUsize(pub(super) core::sync::atomic::AtomicUsize);
+
+    impl AtomicUsize {
+        pub const fn new(value: usize) -> Self {
+            Self(core::sync::atomic::AtomicUsize::new(value))
+        }
+
+        pub const fn as_ptr(&self) -> *mut usize {
+            self.0.as_ptr()
+        }
+
+        pub fn get_mut(&mut self) -> &mut usize {
+            self.0.get_mut()
+        }
+
+        pub fn into_inner(self) -> usize {
+            self.0.into_inner()
+        }
+
+        pub fn load(&self, order: Ordering) -> usize {
+            load(&self.0, order, || self.0.load(order))
+        }
+
+        pub fn store(&self, value: usize, order: Ordering) {
+            store(&self.0, value, order, || self.0.store(value, order))
+        }
+
+        pub fn compare_exchange(
+            &self,
+            current: usize,
+            new: usize,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<usize, usize> {
+            let real = || self.0.compare_exchange(current, new, success, failure);
+            compare(&self.0, current, new, [success, failure], false, |_| real(), real)
+        }
+
+        pub fn compare_exchange_weak(
+            &self,
+            current: usize,
+            new: usize,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<usize, usize> {
+            compare(
+                &self.0,
+                current,
+                new,
+                [success, failure],
+                true,
+                |pick| {
+                    if pick == 1 {
+                        Err(self.0.load(failure))
+                    } else {
+                        self.0.compare_exchange(current, new, success, failure)
+                    }
+                },
+                || self.0.compare_exchange_weak(current, new, success, failure),
+            )
+        }
+
+        pub fn swap(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |_| value, || self.0.swap(value, order))
+        }
+
+        pub fn fetch_and(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |old: usize| old & value, || self.0.fetch_and(value, order))
+        }
+
+        pub fn fetch_or(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |old: usize| old | value, || self.0.fetch_or(value, order))
+        }
+
+        pub fn fetch_xor(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |old: usize| old ^ value, || self.0.fetch_xor(value, order))
+        }
+
+        pub fn fetch_nand(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |old: usize| !(old & value), || self.0.fetch_nand(value, order))
+        }
+
+        pub fn fetch_add(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |old: usize| old.wrapping_add(value), || self.0.fetch_add(value, order))
+        }
+
+        pub fn fetch_sub(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |old: usize| old.wrapping_sub(value), || self.0.fetch_sub(value, order))
+        }
+
+        pub fn fetch_max(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |old: usize| old.max(value), || self.0.fetch_max(value, order))
+        }
+
+        pub fn fetch_min(&self, value: usize, order: Ordering) -> usize {
+            fetch(&self.0, order, |old: usize| old.min(value), || self.0.fetch_min(value, order))
+        }
+    }
+
+    impl From<usize> for AtomicUsize {
+        fn from(value: usize) -> Self {
+            Self::new(value)
+        }
+    }
+
+    impl fmt::Debug for AtomicUsize {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Debug::fmt(&self.0, f)
+        }
+    }
+
+    /// `AtomicBool`, scheduled.
+    #[repr(transparent)]
+    #[derive(Default)]
+    pub struct AtomicBool(core::sync::atomic::AtomicBool);
 
     impl AtomicBool {
+        pub const fn new(value: bool) -> Self {
+            Self(core::sync::atomic::AtomicBool::new(value))
+        }
+
+        pub const fn as_ptr(&self) -> *mut bool {
+            self.0.as_ptr()
+        }
+
+        pub fn get_mut(&mut self) -> &mut bool {
+            self.0.get_mut()
+        }
+
+        pub fn into_inner(self) -> bool {
+            self.0.into_inner()
+        }
+
+        pub fn load(&self, order: Ordering) -> bool {
+            load(&self.0, order, || self.0.load(order))
+        }
+
+        pub fn store(&self, value: bool, order: Ordering) {
+            store(&self.0, value, order, || self.0.store(value, order))
+        }
+
+        pub fn compare_exchange(
+            &self,
+            current: bool,
+            new: bool,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<bool, bool> {
+            let real = || self.0.compare_exchange(current, new, success, failure);
+            compare(&self.0, current, new, [success, failure], false, |_| real(), real)
+        }
+
+        pub fn compare_exchange_weak(
+            &self,
+            current: bool,
+            new: bool,
+            success: Ordering,
+            failure: Ordering,
+        ) -> Result<bool, bool> {
+            compare(
+                &self.0,
+                current,
+                new,
+                [success, failure],
+                true,
+                |pick| {
+                    if pick == 1 {
+                        Err(self.0.load(failure))
+                    } else {
+                        self.0.compare_exchange(current, new, success, failure)
+                    }
+                },
+                || self.0.compare_exchange_weak(current, new, success, failure),
+            )
+        }
+
+        pub fn swap(&self, value: bool, order: Ordering) -> bool {
+            fetch(&self.0, order, |_| value, || self.0.swap(value, order))
+        }
+
+        pub fn fetch_and(&self, value: bool, order: Ordering) -> bool {
+            fetch(&self.0, order, |old: bool| old & value, || self.0.fetch_and(value, order))
+        }
+
+        pub fn fetch_or(&self, value: bool, order: Ordering) -> bool {
+            fetch(&self.0, order, |old: bool| old | value, || self.0.fetch_or(value, order))
+        }
+
+        pub fn fetch_xor(&self, value: bool, order: Ordering) -> bool {
+            fetch(&self.0, order, |old: bool| old ^ value, || self.0.fetch_xor(value, order))
+        }
+
+        pub fn fetch_nand(&self, value: bool, order: Ordering) -> bool {
+            fetch(&self.0, order, |old: bool| !(old & value), || self.0.fetch_nand(value, order))
+        }
+
         pub fn fetch_not(&self, order: Ordering) -> bool {
-            match here() {
-                Some(member) => member.op(
-                    &self.0,
-                    &[order],
-                    Access::Update { change: &|old| Some((!bool::of_world(old)).to_world()), weak: false, success: order, failure: order },
-                    |_| self.0.fetch_not(order),
-                    |got| bool::of_world(got.value),
-                ),
-                None => self.0.fetch_not(order),
-            }
+            fetch(&self.0, order, |old: bool| !old, || self.0.fetch_not(order))
+        }
+    }
+
+    impl From<bool> for AtomicBool {
+        fn from(value: bool) -> Self {
+            Self::new(value)
+        }
+    }
+
+    impl fmt::Debug for AtomicBool {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Debug::fmt(&self.0, f)
         }
     }
 }

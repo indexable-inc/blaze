@@ -715,19 +715,19 @@ impl SealedPacket {
 /// Seal `buf` in place under `aead` (`CascadedAead`), **consuming `nonce: FreshNonce<12>` by
 /// value** so nonce reuse is a compile-time error!
 ///
-/// # Panics
+/// # Errors
 /// The cascaded cipher rejects payloads over 2^36 − 32 bytes or AAD over
-/// 2^36 − 48 bytes before encryption. Check both lengths before minting a nonce.
+/// 2^36 − 48 bytes before encryption. The nonce is consumed even on error.
 pub fn seal_once(
     aead: &CascadedAead,
     nonce: FreshNonce<AES_GCM_NONCE_LEN>,
     aad: &[u8],
     buf: &mut [u8],
-) -> SealedPacket {
+) -> Result<SealedPacket, AesGcmAuthError> {
     let sequence = nonce.sequence();
     let nonce_wire = nonce.consume_bytes();
-    let tag = aead.seal_in_place(nonce_wire, aad, buf);
-    SealedPacket { nonce_wire, tag, sequence }
+    let tag = aead.try_seal_in_place(nonce_wire, aad, buf)?;
+    Ok(SealedPacket { nonce_wire, tag, sequence })
 }
 
 /// Authenticate and decrypt `buf` in place using the [`SealedPacket`] metadata from [`seal_once`].
@@ -843,8 +843,8 @@ mod tests {
 
         let mut msg0 = *b"blaze-2040-secret-payload";
         let mut msg1 = *b"blaze-2040-secret-payload";
-        let pkt0 = seal_once(&aead, n0, b"aad-0", &mut msg0);
-        let pkt1 = seal_once(&aead, n1, b"aad-1", &mut msg1);
+        let pkt0 = seal_once(&aead, n0, b"aad-0", &mut msg0).expect("seal packet 0");
+        let pkt1 = seal_once(&aead, n1, b"aad-1", &mut msg1).expect("seal packet 1");
         // Note: `seal_once(&aead, n0, ...)` cannot compile because `FreshNonce` is non-Copy/non-Clone.
 
         assert_ne!(pkt0.nonce_wire(), pkt1.nonce_wire());

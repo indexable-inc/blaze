@@ -62,7 +62,6 @@ pub enum Ended {
 /// `io_uring_setup` with `ENOSYS` and allows every other call.
 ///
 /// Ends the test subprocess with failure if the filter cannot be installed.
-#[allow(clippy::disallowed_methods, reason = "the test subprocess must not run unfiltered")]
 pub fn refuse_io_uring() {
     if let Err(why) = install_filter() {
         use std::io::Write as _;
@@ -114,17 +113,13 @@ fn message(panic: &(dyn core::any::Any + Send)) -> &str {
 /// what the case returned, 3 having said its panic, 4 for a name that is no case of `cases`.
 /// In any other process it returns at once. Called from an entry of the test binary's
 /// `.init_array`, before any other thread exists.
-#[allow(
-    clippy::disallowed_methods,
-    clippy::print_stdout,
-    clippy::print_stderr,
-    reason = "a test binary run again as another process: told so by a variable, speaking on its own output, and \
-              ended here, before libtest's `main`"
-)]
 pub fn take_over(cases: &[Case]) {
+    use std::io::Write as _;
+
     let Some(name) = std::env::var_os(CASE) else { return };
     let Some(case) = cases.iter().find(|it| *it.name == *name.to_string_lossy()) else {
-        eprintln!(
+        _ = writeln!(
+            std::io::stderr(),
             "failed: `{CASE}={}` names no case of this test binary (it has {})",
             name.to_string_lossy(),
             cases.iter().map(|it| it.name).collect::<Vec<_>>().join(", ") // alloc: an error, once
@@ -139,12 +134,15 @@ pub fn take_over(cases: &[Case]) {
         let waits = super::choose_from_env().map_err(|refused| refused.to_string())?;
         Ok((case.run)(waits))
     }) {
-        Ok(said) => {
-            println!("{said}");
-            0
-        }
+        Ok(said) => match writeln!(std::io::stdout(), "{said}") {
+            Ok(()) => 0,
+            Err(why) => {
+                _ = writeln!(std::io::stderr(), "failed writing case output: {why}");
+                3
+            }
+        },
         Err(why) => {
-            eprintln!("failed: {why}");
+            _ = writeln!(std::io::stderr(), "failed: {why}");
             3
         }
     };
@@ -161,7 +159,6 @@ fn run_case(case: impl FnOnce() -> Result<String, String> + UnwindSafe) -> Resul
 /// within `within`. A process still running then is killed and is [`Ended::Hung`].
 ///
 /// Reports launch and wait errors as [`Ended::Failed`].
-#[allow(clippy::disallowed_methods, reason = "a test's child: this test binary, run again")]
 pub fn run(case: &'static str, marked: bool, within: Duration) -> Ended {
     let failed = |said| Ended::Failed { code: None, said };
     let exe = match std::env::current_exe() {
@@ -227,7 +224,6 @@ mod tests {
     /// Every wait `blaze_core::wait` gives its callers, made once against the real kernel on
     /// the driver the process chose: a sleep, a poll that times out and one that is ready, a
     /// child's exit, and a park another thread ends.
-    #[allow(clippy::disallowed_methods, reason = "a test's child and a test's thread")]
     #[expect(
         blaze::untied_child,
         reason = "blaze-core is below stdx and cannot name `stdx::JodChild`; the child is `exit 7` and waited for at the end; moves to the guard once it lives in blaze-core"

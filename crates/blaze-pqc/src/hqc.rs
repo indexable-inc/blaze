@@ -1090,7 +1090,17 @@ impl Hqc128SecretKey {
     }
 }
 
-redacted_debug!(Hqc128SecretKey, wipe bytes);
+impl core::fmt::Debug for Hqc128SecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Hqc128SecretKey([REDACTED])")
+    }
+}
+
+impl Drop for Hqc128SecretKey {
+    fn drop(&mut self) {
+        crate::zeroize_bytes(&mut self.bytes);
+    }
+}
 
 impl PartialEq for Hqc128SecretKey {
     fn eq(&self, other: &Self) -> bool {
@@ -1199,7 +1209,14 @@ impl Hqc128KeyPair {
     }
 }
 
-keypair_debug!(Hqc128KeyPair, pk, sk);
+impl core::fmt::Debug for Hqc128KeyPair {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Hqc128KeyPair")
+            .field("pk", &self.pk)
+            .field("sk", &"[REDACTED]")
+            .finish()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Unit tests

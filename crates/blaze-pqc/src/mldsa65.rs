@@ -875,7 +875,20 @@ impl PartialEq for MlDsa65PublicKey {
 }
 
 impl MlDsa65PublicKey {
-    wire_codec!(ML_DSA_65_PK_LEN, MlDsaError);
+    /// Decode the fixed-size wire representation, rejecting any other length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlDsaError> {
+        let bytes = crate::wire_bytes(bytes, |expected, got| {
+            MlDsaError::InvalidLength { expected, got }
+        })?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; ML_DSA_65_PK_LEN] {
+        &self.bytes
+    }
 
     /// Verify a pure FIPS 204 `ML-DSA-65` signature over `(msg, ctx)` (`ctx.len() <= 255`).
     pub fn verify(
@@ -984,7 +997,17 @@ impl MlDsa65SecretKey {
     }
 }
 
-redacted_debug!(MlDsa65SecretKey, wipe bytes);
+impl core::fmt::Debug for MlDsa65SecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("MlDsa65SecretKey([REDACTED])")
+    }
+}
+
+impl Drop for MlDsa65SecretKey {
+    fn drop(&mut self) {
+        crate::zeroize_bytes(&mut self.bytes);
+    }
+}
 
 /// FIPS 204 `ML-DSA-65` signature (`3309` bytes).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -993,7 +1016,20 @@ pub struct MlDsa65Signature {
 }
 
 impl MlDsa65Signature {
-    wire_codec!(ML_DSA_65_SIG_LEN, MlDsaError);
+    /// Decode the fixed-size wire representation, rejecting any other length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MlDsaError> {
+        let bytes = crate::wire_bytes(bytes, |expected, got| {
+            MlDsaError::InvalidLength { expected, got }
+        })?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; ML_DSA_65_SIG_LEN] {
+        &self.bytes
+    }
 }
 
 /// FIPS 204 `ML-DSA-65` key pair.
@@ -1032,7 +1068,14 @@ impl MlDsa65KeyPair {
     }
 }
 
-keypair_debug!(MlDsa65KeyPair, pk, sk);
+impl core::fmt::Debug for MlDsa65KeyPair {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MlDsa65KeyPair")
+            .field("pk", &self.pk)
+            .field("sk", &"[REDACTED]")
+            .finish()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Core FIPS 204 Algorithms 2, 3, 6, 7, 8

@@ -494,13 +494,13 @@ mod tests {
     #[test]
     fn a_listing_is_sorted_by_bytes_with_its_columns_beside() {
         blaze_sim::check(blaze_sim::Config::DEFAULT, |tape| {
-            let count = tape.below(40, "entries") as usize;
+            let count = tape.index(40, "entries");
             let mut names: Vec<String> = Vec::new();
             for _ in 0..count {
-                let len = 1 + tape.below(4, "length") as usize;
+                let len = 1 + tape.index(4, "length");
                 // Letters of both cases, punctuation that sorts between them, a two-byte letter.
                 let name: String = (0..len)
-                    .map(|_| ['a', 'B', '-', '.', '_', '0', 'é'][tape.below(7, "letter") as usize])
+                    .map(|_| ['a', 'B', '-', '.', '_', '0', 'é'][tape.index(7, "letter")])
                     .collect();
                 if !names.contains(&name) && name != "." && name != ".." {
                     names.push(name);
@@ -508,13 +508,13 @@ mod tests {
             }
             let mut builder = ListingBuilder::new(dir());
             builder.push(b".", file(0)).unwrap();
-            for (at, name) in names.iter().enumerate() {
-                builder.push(name.as_bytes(), file(at as u64)).unwrap();
+            for (at, name) in (0u64..).zip(&names) {
+                builder.push(name.as_bytes(), file(at)).unwrap();
             }
             builder.push(b"..", file(0)).unwrap();
             let listing = builder.finish().unwrap();
             let mut sorted: Vec<(&str, u64)> =
-                names.iter().enumerate().map(|(at, it)| (it.as_str(), at as u64)).collect();
+                (0u64..).zip(&names).map(|(at, it)| (it.as_str(), at)).collect();
             sorted.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
             let got: Vec<(&str, u64)> = listing.iter().map(|(leaf, stamp)| (leaf.as_str(), stamp.size)).collect();
             assert_eq!(got, sorted);
@@ -576,8 +576,8 @@ mod tests {
     #[test]
     fn retain_keeps_the_columns_together() {
         let mut builder = ListingBuilder::new(dir());
-        for (at, name) in ["d", "a", "c", "b"].iter().enumerate() {
-            builder.push(name.as_bytes(), file(at as u64)).unwrap();
+        for (at, name) in (0u64..).zip(["d", "a", "c", "b"]) {
+            builder.push(name.as_bytes(), file(at)).unwrap();
         }
         let mut listing = builder.finish().unwrap();
         listing.retain(|leaf, _| leaf.as_str() != "b");

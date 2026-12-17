@@ -106,7 +106,7 @@ mod e2e_tests {
         let mut nonces = NonceGenerator::<12>::new(9, *server_ss.as_bytes(), 16).expect("nonces");
         let nonce = nonces.next_nonce().expect("fresh nonce");
         let mut frame = *b"tenant-42-verified-payload";
-        let sealed = seal_once(&session_aead, nonce, b"tenant-42", &mut frame);
+        let sealed = seal_once(&session_aead, nonce, b"tenant-42", &mut frame).expect("seal frame");
         open_sealed(&session_aead, &sealed, b"tenant-42", &mut frame).expect("open sealed");
         assert_eq!(&frame, b"tenant-42-verified-payload");
 

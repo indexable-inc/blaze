@@ -157,7 +157,11 @@ impl Default for KeygenScratch {
     }
 }
 
-redacted_debug!(KeygenScratch);
+impl core::fmt::Debug for KeygenScratch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("KeygenScratch([REDACTED])")
+    }
+}
 
 impl Drop for KeygenScratch {
     fn drop(&mut self) {
@@ -217,7 +221,17 @@ impl Default for McEliece348864SecretKey {
     }
 }
 
-redacted_debug!(McEliece348864SecretKey, wipe bytes);
+impl core::fmt::Debug for McEliece348864SecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("McEliece348864SecretKey([REDACTED])")
+    }
+}
+
+impl Drop for McEliece348864SecretKey {
+    fn drop(&mut self) {
+        crate::zeroize_bytes(&mut self.bytes);
+    }
+}
 
 /// Classic McEliece `mceliece348864` ciphertext (`96` bytes — the 768-bit syndrome `C = H * e`).
 #[derive(Clone, Copy, Eq, Debug)]

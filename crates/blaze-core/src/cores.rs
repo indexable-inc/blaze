@@ -401,6 +401,7 @@ fn nice_at_least(nice: i32) -> Result<(), PriorityError> {
     // `nice`, so the set below decides, and its own error is the one reported.
     // SAFETY: one system call on the calling process, no memory passed.
     #[cfg(target_os = "macos")]
+    #[expect(unsafe_code, reason = "macOS getpriority on the calling process takes no pointers")]
     let now = unsafe { proc::getpriority(proc::PRIO_PROCESS, 0) };
     if now >= nice {
         return Ok(());

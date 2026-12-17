@@ -39,7 +39,7 @@ use core::cmp::Ordering;
 #[cfg(feature = "edge-first")]
 use core::ops::{Range, RangeInclusive};
 #[cfg(feature = "edge-first")]
-use blaze_own::{DropWith, LinearGuard, cap::Vec as CapVec, replace_linear};
+use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec as CapVec, replace_linear};
 #[cfg(feature = "edge-first")]
 use crate::board::u64_of;
 #[cfg(feature = "edge-first")]
@@ -326,17 +326,36 @@ pub(crate) fn vec_shaped<T>(
     tape: &Tape,
     sizes: RangeInclusive<usize>,
     label: &'static str,
-    mut element: impl FnMut(&Tape) -> T,
+    element: impl FnMut(&Tape) -> T,
     elements: Elements,
     repetition: Repetition,
 ) -> Vec<T> {
+    let mut out = Vec::with_capacity((*sizes.start()).min(1024));
+    let result = try_shaped(tape, sizes, label, element, elements, repetition, |item| {
+        out.push(item);
+        Ok::<(), core::convert::Infallible>(())
+    });
+    match result {
+        Ok(()) => out,
+        Err(never) => match never {},
+    }
+}
+
+#[cfg(feature = "edge-first")]
+pub(crate) fn try_shaped<T, E>(
+    tape: &Tape,
+    sizes: RangeInclusive<usize>,
+    label: &'static str,
+    mut element: impl FnMut(&Tape) -> T,
+    elements: Elements,
+    repetition: Repetition,
+    mut emit: impl FnMut(T) -> Result<(), E>,
+) -> Result<(), E> {
     let (min, max) = (*sizes.start(), *sizes.end());
     assert!(min <= max, "the list `{label}` has no size: {min}..={max} is empty");
     let edge = crate::edge_ints::size(tape, min, max, label);
     let stop = list_stop_one_in(min, max);
-    // std's `Vec`: what `Tape::vec` hands the test (the crate's `implicit_allocator` note).
     let initial = edge.unwrap_or(min).min(1024);
-    let mut out = Vec::with_capacity(initial);
     // Where each element's own choices lie in the shaping's `taken`.
     let alloc = crate::root_alloc();
     let mut owns = LinearGuard::new(
@@ -347,7 +366,7 @@ pub(crate) fn vec_shaped<T>(
     // Bounded by the edge size or by `max`, and past `min` each turn draws, so a recorded
     // tape's bound holds it.
     loop {
-        let len = out.len();
+        let len = owns.len();
         // Decisions are drawn in a free list only; an all-one list counts no earlier element.
         let earlier = if elements == Elements::Free { len } else { 0 };
         let decided = match edge {
@@ -368,14 +387,17 @@ pub(crate) fn vec_shaped<T>(
             Elements::AllLikeFirst => owns.first().map(|first| (first.clone(), Last::Same)),
         };
         let (item, own) = one_element(tape, label, source, &mut element, repetition);
-        out.push(item);
+        if let Err(error) = emit(item) {
+            tape.with_shaping(label, Shaping::close_list);
+            return Err(error);
+        }
         with alloc = alloc {
             owns.push(own);
         }
     }
     // A panic in an element leaves the list open: the next case's `reset` clears it.
     tape.with_shaping(label, Shaping::close_list);
-    out
+    Ok(())
 }
 
 /// One element, its decision already drawn: `element` in its span over the copy of `source`
@@ -460,36 +482,45 @@ impl Tape {
     /// equally often sorted by `cmp`, sorted against it (reversed), or all one element (every
     /// element after the first replays the first's choices: equal with no `Clone`); else, and
     /// calm, as `vec` draws it. The shape is one choice drawn before the list.
+    /// Empty size ranges return `None`. Release the list with the same allocator.
     pub fn vec_ordered<T>(
         &self,
         sizes: RangeInclusive<usize>,
         label: &'static str,
         element: impl FnMut(&Tape) -> T,
         mut cmp: impl FnMut(&T, &T) -> Ordering,
-    ) -> Vec<T> {
+    ) -> Option<CapVec<T>> using alloc: Alloc<'_> {
+        if sizes.is_empty() {
+            return None;
+        }
         let order = self.below(ORDER_KINDS, ORDER);
         let elements = if order == ALL_ONE { Elements::AllLikeFirst } else { Elements::Free };
-        let mut list = vec_shaped(self, sizes, label, element, elements, Repetition::On);
+        let mut list = LinearGuard::new(CapVec::<T>::new(), move |v| v.drop_with(alloc));
+        let result = try_shaped(self, sizes, label, element, elements, Repetition::On, |item| {
+            with alloc = alloc { list.push(item); }
+            Ok::<(), core::convert::Infallible>(())
+        });
+        match result {
+            Ok(()) => {}
+            Err(never) => match never {},
+        }
         // Unstable sorts: no buffer allocated, and the same input gives the same order.
         if order == SORTED {
-            list.sort_unstable_by(|a, b| cmp(a, b));
+            list.as_mut_slice().sort_unstable_by(|a, b| cmp(a, b));
         } else if order == REVERSED {
-            list.sort_unstable_by(|a, b| cmp(b, a));
+            list.as_mut_slice().sort_unstable_by(|a, b| cmp(b, a));
         }
-        list
+        Some(LinearGuard::dismiss(list))
     }
 
     /// Which of `kinds` are on this case: each off with chance one half (calm: on), and when
     /// every one came off, one drawn to stay on, so never none. Each kind that is off is noted
     /// (`swarm `<label>`: `<kind>` is off this case`), so a failure's notes show what the case
-    /// could not do. More than 64 kinds, or none, is refused naming the label.
-    pub fn swarm(&self, kinds: &[&'static str], label: &'static str) -> Swarm {
-        assert!(!kinds.is_empty(), "the swarm `{label}` has no kinds: it needs one at least");
-        assert!(
-            kinds.len() <= MOST_KINDS,
-            "the swarm `{label}` has {} kinds, more than the {MOST_KINDS} its mask holds",
-            kinds.len()
-        );
+    /// could not do. More than 64 kinds, or none, returns `None`.
+    pub fn swarm(&self, kinds: &[&'static str], label: &'static str) -> Option<Swarm> {
+        if kinds.is_empty() || kinds.len() > MOST_KINDS {
+            return None;
+        }
         let mut on = 0u64;
         for kind in 0..kinds.len() {
             if !self.coin(label) {
@@ -507,7 +538,7 @@ impl Tape {
                 count += 1;
             }
         }
-        Swarm { on, kinds: kinds.len(), count, previous: Cell::new(None) }
+        Some(Swarm { on, kinds: kinds.len(), count, previous: Cell::new(None) })
     }
 
     /// The next operation: the position in `swarm`'s kinds of one that is on. About one in four,

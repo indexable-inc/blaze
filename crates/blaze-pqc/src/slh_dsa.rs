@@ -649,7 +649,20 @@ impl PartialEq for SlhDsaShake128sPublicKey {
 }
 
 impl SlhDsaShake128sPublicKey {
-    wire_codec!(SLH_DSA_SHAKE_128S_PK_LEN, SlhDsaError);
+    /// Decode the fixed-size wire representation, rejecting any other length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SlhDsaError> {
+        let bytes = crate::wire_bytes(bytes, |expected, got| {
+            SlhDsaError::InvalidLength { expected, got }
+        })?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; SLH_DSA_SHAKE_128S_PK_LEN] {
+        &self.bytes
+    }
 
     fn parts(&self) -> ([u8; N], [u8; N]) {
         let mut pk_seed = [0u8; N];
@@ -717,7 +730,20 @@ pub struct SlhDsaShake128sSecretKey {
 }
 
 impl SlhDsaShake128sSecretKey {
-    wire_codec!(SLH_DSA_SHAKE_128S_SK_LEN, SlhDsaError);
+    /// Decode the fixed-size wire representation, rejecting any other length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SlhDsaError> {
+        let bytes = crate::wire_bytes(bytes, |expected, got| {
+            SlhDsaError::InvalidLength { expected, got }
+        })?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; SLH_DSA_SHAKE_128S_SK_LEN] {
+        &self.bytes
+    }
 
     /// Extract the embedded 32-byte public key.
     #[must_use]
@@ -806,7 +832,17 @@ impl SlhDsaShake128sSecretKey {
     }
 }
 
-redacted_debug!(SlhDsaShake128sSecretKey, wipe bytes);
+impl core::fmt::Debug for SlhDsaShake128sSecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SlhDsaShake128sSecretKey([REDACTED])")
+    }
+}
+
+impl Drop for SlhDsaShake128sSecretKey {
+    fn drop(&mut self) {
+        crate::zeroize_bytes(&mut self.bytes);
+    }
+}
 
 /// FIPS 205 `SLH-DSA-SHAKE-128s` signature (`7856` bytes).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -815,7 +851,20 @@ pub struct SlhDsaShake128sSignature {
 }
 
 impl SlhDsaShake128sSignature {
-    wire_codec!(SLH_DSA_SHAKE_128S_SIG_LEN, SlhDsaError);
+    /// Decode the fixed-size wire representation, rejecting any other length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SlhDsaError> {
+        let bytes = crate::wire_bytes(bytes, |expected, got| {
+            SlhDsaError::InvalidLength { expected, got }
+        })?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; SLH_DSA_SHAKE_128S_SIG_LEN] {
+        &self.bytes
+    }
 }
 
 /// FIPS 205 `SLH-DSA-SHAKE-128s` key pair.
@@ -878,7 +927,14 @@ impl SlhDsaShake128sKeyPair {
     }
 }
 
-keypair_debug!(SlhDsaShake128sKeyPair, pk, sk);
+impl core::fmt::Debug for SlhDsaShake128sKeyPair {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SlhDsaShake128sKeyPair")
+            .field("pk", &self.pk)
+            .field("sk", &"[REDACTED]")
+            .finish()
+    }
+}
 
 #[cfg(test)]
 mod tests {

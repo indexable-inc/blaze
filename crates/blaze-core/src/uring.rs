@@ -338,10 +338,10 @@ fn statx_field_offsets() {
     let base = stat.as_ptr();
     // SAFETY: each field is inside the allocation. Taking its address reads no bytes.
     unsafe {
-        assert_eq!(core::ptr::addr_of!((*base).mode) as usize - base as usize, 28);
-        assert_eq!(core::ptr::addr_of!((*base).ino) as usize - base as usize, 32);
-        assert_eq!(core::ptr::addr_of!((*base).ctime) as usize - base as usize, 96);
-        assert_eq!(core::ptr::addr_of!((*base).mtime) as usize - base as usize, 112);
+        assert_eq!(core::ptr::addr_of!((*base).mode).cast::<u8>(), base.cast::<u8>().wrapping_add(28));
+        assert_eq!(core::ptr::addr_of!((*base).ino).cast::<u8>(), base.cast::<u8>().wrapping_add(32));
+        assert_eq!(core::ptr::addr_of!((*base).ctime).cast::<u8>(), base.cast::<u8>().wrapping_add(96));
+        assert_eq!(core::ptr::addr_of!((*base).mtime).cast::<u8>(), base.cast::<u8>().wrapping_add(112));
     }
 }
 
@@ -3234,7 +3234,7 @@ mod tests {
     fn a_ring_offset_past_its_mapping_is_refused() {
         let map = anonymous(4096).unwrap();
         let last: *mut u32 = map.checked_at(4092).unwrap();
-        assert_eq!(last as usize - map.at as usize, 4092);
+        assert_eq!(last.cast::<u8>(), map.at.wrapping_add(4092));
         assert!(map.checked_at::<u32>(4096).is_err());
         assert!(map.checked_at::<u32>(1).is_err());
     }
@@ -3386,7 +3386,7 @@ mod tests {
     fn more_than_the_ring_holds() {
         let root = dir("uring-many");
         let mut driver = Uring::new(&root).unwrap();
-        let count = ENTRIES as u64 * 4;
+        let count = u64::from(ENTRIES) * 4;
         let mut effects: Vec<Effect> = (0..count)
             .map(|n| Effect::Append {
                 file: FileName::new(&format!("f/{}", n % 64)).unwrap(),
@@ -3410,7 +3410,7 @@ mod tests {
         for n in 0..64 {
             total += std::fs::read(root.join(format!("f/{n}"))).unwrap().len();
         }
-        assert_eq!(total as u64, count * 8);
+        assert_eq!(crate::wide_len(total), count * 8);
         drop(driver);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3581,23 +3581,23 @@ mod tests {
     struct Fake;
 
     fn fake_trace() -> Traced {
-        Traced {
-            files: vec![("/etc/hostname".into(), Some([7; 32])), ("/missing".into(), None)],
-            dirs: vec![("/usr".into(), [1; 32])],
-            env: vec![("HOME".into(), None)],
-            untraceable: vec![Untraceable::Clock],
-        }
+        Traced::try_new(
+            [("/etc/hostname".into(), Some([7; 32])), ("/missing".into(), None)],
+            [("/usr".into(), [1; 32])],
+            [("HOME".into(), None)],
+            [Untraceable::Clock],
+        ).expect("trace")
     }
 
     impl Confine for Fake {
         fn confine(&self, command: &Command, scratch: &Path) -> Result<Confined, crate::ConfineError> {
             assert!(scratch.is_dir(), "{}", scratch.display());
-            Ok(Confined {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), format!("echo confined {}", command.args.len()).into()],
-                env: Vec::new(),
-                dir: "/".into(),
-            })
+            Confined::try_new(
+                "/bin/sh".into(),
+                ["-c".into(), format!("echo confined {}", command.args.len()).into()],
+                [],
+                "/".into(),
+            )
         }
 
         fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, crate::ConfineError> {
@@ -4127,17 +4127,17 @@ mod tests {
         let mut driver = Uring::new(&root).unwrap();
         let image = FileName::new("build/image").unwrap();
         let count = 3;
-        let bytes = |n: usize| -> Vec<u8> { (0..RUN).map(|at| (at * 31 + n * 7) as u8).collect() };
+        let bytes = |n: usize| -> Vec<u8> { (0..RUN).map(|at| (at * 31 + n * 7).to_le_bytes()[0]).collect() };
         std::fs::write(root.join("build/image"), b"").unwrap();
         let mut effects: Vec<Effect> = (0..count)
             .map(|n| Effect::WriteAt {
                 file: image.clone(),
-                at: (n * RUN) as u64,
+                at: crate::wide_len(n * RUN),
                 bytes: bytes(n),
-                tag: Tag(n as u64),
+                tag: Tag(crate::wide_len(n)),
             })
             .collect();
-        let odd = (count * RUN) as u64 + 7;
+        let odd = crate::wide_len(count * RUN) + 7;
         effects.push(Effect::WriteAt {
             file: image.clone(),
             at: odd,
@@ -4163,7 +4163,7 @@ mod tests {
         for n in 0..count {
             assert!(file[n * RUN..(n + 1) * RUN] == bytes(n), "run {n}");
         }
-        assert!(file[odd as usize..].iter().all(|&it| it == 9));
+        assert!(file[usize::try_from(odd).unwrap()..].iter().all(|&it| it == 9));
         drop(driver);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -4206,8 +4206,8 @@ mod tests {
         let root = dir("uring-multishot");
         let mut ring = Uring::new(&root).unwrap();
         let at = Address::Unix(FileName::new("s.sock").unwrap());
-        let message = |n: usize| -> Vec<u8> { (0..4096).map(|at| (at + n) as u8).collect() };
-        let messages = 4 * RECV_BUFFERS as usize * RECV_BUFFER / 4096;
+        let message = |n: usize| -> Vec<u8> { (0..4096).map(|at| (at + n).to_le_bytes()[0]).collect() };
+        let messages = 4 * usize::from(RECV_BUFFERS) * RECV_BUFFER / 4096;
         let mut effects = vec![
             Effect::Listen { at: at.clone(), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(1) },
             Effect::Connect { at, options: crate::sockopt::Tcp::DEFAULT, tag: Tag(2) },
@@ -4334,7 +4334,7 @@ mod tests {
                 std::fs::create_dir_all(root.join(format!("src/d{}", n / 100))).unwrap();
             }
             let name = format!("src/d{}/f{n}.rs", n / 100);
-            std::fs::write(root.join(&name), (n as u64).to_le_bytes()).unwrap();
+            std::fs::write(root.join(&name), crate::wide_len(n).to_le_bytes()).unwrap();
             assert!(names.push_str(&name));
         }
         std::os::unix::fs::symlink("d0/f0.rs", root.join("src/link")).unwrap();
@@ -4479,7 +4479,7 @@ mod tests {
         let root = dir("uring-stamp-alloc");
         let names = sweep_tree(&root, 2_000);
         let fd = open_dir(&root).unwrap();
-        let mut parent = Vec::with_capacity(blaze_sys::posix::proc::PATH_MAX as usize);
+        let mut parent = Vec::with_capacity(blaze_sys::posix::proc::PATH_MAX.unsigned_abs().to_usize());
         let mut stamps = vec![Stamp::UNKNOWN; names.len()];
         blaze_alloc_count::assert_at_most(0, "stamp_names", || {
             stamp_names(fd.as_raw_fd(), &names, 0..names.len(), &mut parent, |at, stamp| {
@@ -4621,7 +4621,7 @@ mod tests {
             one = one.min(began.elapsed());
         }
         let cores = std::thread::available_parallelism().map_or(1, |it| it.get());
-        let light = one / cores as u32;
+        let light = one / u32::try_from(cores).unwrap();
         eprintln!(
             "100 000 names: the stampers {best:?}, the speed of light {light:?} ({one:?} on one \
              core of {cores}), the reference on threads {threads:?}"
@@ -4711,7 +4711,7 @@ mod tests {
         driver.walker = Some(Walker { inbox, done });
         for n in 0..starts {
             driver.starting.insert(
-                Tag(n as u64),
+                Tag(crate::wide_len(n)),
                 Starting {
                     dir: FileName::new("starting").unwrap(),
                     first: None,
@@ -5020,19 +5020,19 @@ mod tests {
                     }
                     // A completion of a request in flight, by its `user_data`: its progress moves.
                     0 | 1 => {
-                        let (key, id) = live[rng.below(live.len() as u64) as usize];
-                        let link = rng.below(4) as usize;
+                        let (key, id) = live[rng.index(live.len())];
+                        let link = rng.index(4);
                         let (found, at) = of_data(data(id, link));
                         assert_eq!((found, at), (id, link));
                         let got = rng.below(100);
                         ours.get_mut(found).expect("in flight").done += got;
-                        ours.buf_mut(found).expect("in flight").push(got as u8);
+                        ours.buf_mut(found).expect("in flight").push(u8::try_from(got).unwrap());
                         let model = theirs.get_mut(&key).expect("in flight");
                         model.2 += got;
-                        model.3.push(got as u8);
+                        model.3.push(u8::try_from(got).unwrap());
                     }
                     _ => {
-                        let (key, id) = live.swap_remove(rng.below(live.len() as u64) as usize);
+                        let (key, id) = live.swap_remove(rng.index(live.len()));
                         let (hot, buf, cold) = ours.remove(id).expect("in flight");
                         let model = theirs.remove(&key).expect("in flight");
                         assert_eq!((hot.tag, hot.of, hot.done, buf, cold.at), model);
@@ -5041,8 +5041,8 @@ mod tests {
                 }
                 assert_eq!(ours.len(), theirs.len());
                 if !ended.is_empty() {
-                    let id = ended[rng.below(ended.len() as u64) as usize];
-                    let link = rng.below(4) as usize;
+                    let id = ended[rng.index(ended.len())];
+                    let link = rng.index(4);
                     assert!(ours.get(of_data(data(id, link)).0).is_none(), "{id:?} ended");
                 }
                 assert!(ours.get(of_data(NOBODY).0).is_none());
@@ -5281,7 +5281,7 @@ mod tests {
                 .map(|it| {
                     if let Done::Changed { files, .. } = &it.done {
                         if !files.is_empty() {
-                            return 1 + files.len() as u64;
+                            return 1 + crate::wide_len(files.len());
                         }
                     }
                     0
@@ -5468,13 +5468,14 @@ mod tests {
             // call trapped; the register written is the one the call returns in.
             #[cfg(target_arch = "x86_64")]
             unsafe {
-                (*context).uc_mcontext.gregs[blaze_sys::posix::signal::REG_RAX as usize] =
-                    -i64::from(blaze_sys::Errno::Perm.raw())
+                use blaze_own::LenIdx as _;
+                let reg = blaze_sys::posix::signal::REG_RAX.unsigned_abs().to_usize();
+                (*context).uc_mcontext.gregs[reg] = -i64::from(blaze_sys::Errno::Perm.raw())
             };
             // SAFETY: as above.
             #[cfg(target_arch = "aarch64")]
             unsafe {
-                (*context).uc_mcontext.regs[0] = (-i64::from(blaze_sys::Errno::Perm.raw())) as u64
+                (*context).uc_mcontext.regs[0] = u64::from_ne_bytes((-i64::from(blaze_sys::Errno::Perm.raw())).to_ne_bytes())
             };
         }
 
@@ -5493,7 +5494,7 @@ mod tests {
                 };
                 // SAFETY: the three-argument handler lives for the process's lifetime and
                 // touches only a lock-free atomic and its own signal context.
-                assert!(unsafe { set_action(SIGSYS as u32, &action) }.is_ok());
+                assert!(unsafe { set_action(SIGSYS.unsigned_abs(), &action) }.is_ok());
             });
             const LD_W_ABS: u16 = 0x20;
             const JEQ_K: u16 = 0x15;
@@ -5508,7 +5509,7 @@ mod tests {
                 insn(LD_W_ABS, 0, 0, 0), // the call
             ];
             for &call in CALLS {
-                program.extend([insn(JEQ_K, 0, 1, call as u32), insn(RET_K, 0, 0, TRAP)]);
+                program.extend([insn(JEQ_K, 0, 1, u32::try_from(call).unwrap()), insn(RET_K, 0, 0, TRAP)]);
             }
             program.push(insn(RET_K, 0, 0, ALLOW));
             assert!(linux::prctl(linux::Prctl::NoNewPrivs).is_ok());
@@ -5592,10 +5593,10 @@ mod tests {
         let last = 2 * WARM - 1;
         assert_eq!(std::fs::read(root.join("d/moved")).unwrap(), last.to_le_bytes());
         assert_eq!(
-            std::fs::read(root.join("d/block")).unwrap()[8 * last as usize..][..8],
+            std::fs::read(root.join("d/block")).unwrap()[8 * usize::try_from(last).unwrap()..][..8],
             last.to_le_bytes()
         );
-        assert_eq!(std::fs::read(root.join("d/log")).unwrap().len(), 5 * 2 * WARM as usize);
+        assert_eq!(std::fs::read(root.join("d/log")).unwrap().len(), 5 * 2 * usize::try_from(WARM).unwrap());
         assert!(!root.join("d/whole").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -5725,7 +5726,7 @@ mod tests {
         let mut effects: Vec<Effect> = (0..count)
             .map(|n| Effect::ReadAll {
                 file: FileName::new(&format!("f/{n}")).unwrap(),
-                tag: Tag(n as u64),
+                tag: Tag(crate::wide_len(n)),
             })
             .collect();
         driver.submit(&mut effects);
@@ -5742,7 +5743,7 @@ mod tests {
         while driver.in_flight() > 0 && Instant::now() < deadline {
             driver.poll(&mut out, Deadline::after(driver.now(), Duration::from_millis(50)));
             assert!(driver.loading <= most, "{} reads open of {most}", driver.loading);
-            seen.extend(out.drain(..).map(|it| (it.tag.0 as usize, it.done)));
+            seen.extend(out.drain(..).map(|it| (usize::try_from(it.tag.0).unwrap(), it.done)));
         }
         assert_eq!(seen.len(), count);
         for (n, done) in seen {
@@ -5826,10 +5827,10 @@ mod tests {
             signal::{SigAction, set_action, tgkill},
         };
         extern "C" fn nothing(_: core::ffi::c_int) {}
-        let signal = blaze_sys::posix::signal::sigrtmin() + 5;
+        let signal = u32::try_from(blaze_sys::posix::signal::sigrtmin() + 5).unwrap();
         let action = SigAction { sa_sigaction: nothing as usize, ..SigAction::DEFAULT };
         // SAFETY: this process-lifetime handler takes one argument and does nothing.
-        assert!(unsafe { set_action(signal as u32, &action) }.is_ok());
+        assert!(unsafe { set_action(signal, &action) }.is_ok());
         let root = dir("uring-eintr");
         let mut ring = Uring::new(&root).unwrap();
         let at = Address::Unix(FileName::new("s.sock").unwrap());
@@ -5852,7 +5853,7 @@ mod tests {
             let stop = stop.clone();
             move || {
                 while !stop.load(core::sync::atomic::Ordering::Relaxed) {
-                    let _ = tgkill(process, me, signal as u32);
+                    let _ = tgkill(process, me, signal);
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
@@ -5880,9 +5881,9 @@ mod tests {
             ReservedCheck::Upstream => ReservedCheck::Inverted,
             ReservedCheck::Inverted => ReservedCheck::Upstream,
         };
-        let map = anonymous(RECV_BUFFERS as usize * size_of::<ProvidedBuf>()).unwrap();
+        let map = anonymous(usize::from(RECV_BUFFERS) * size_of::<ProvidedBuf>()).unwrap();
         let reg = |bgid: u16, check: ReservedCheck| linux::BufReg {
-            ring_addr: map.at as u64,
+            ring_addr: kernel_addr(map.at),
             ring_entries: RECV_BUFFERS.into(),
             bgid,
             flags: 0,
@@ -5941,7 +5942,7 @@ mod tests {
                 let (user_data, res, flags) = ring.ring.cqe(head);
                 head = head.wrapping_add(1);
                 if flags & CQE_F_BUFFER != 0 && res > 0 {
-                    received += res as usize;
+                    received += usize::try_from(res).unwrap();
                     given += 1;
                 }
                 ring.completed(user_data, res, flags);
@@ -6008,7 +6009,7 @@ mod tests {
                 .clamp(ZERO_COPY_LEAST, 128 << 10)
         };
         let recv_most = (large_len / 4).clamp(8 << 10, 64 << 10);
-        let large: Vec<u8> = (0..large_len).map(|at: usize| (at * 13) as u8).collect();
+        let large: Vec<u8> = (0..large_len).map(|at: usize| (at * 13).to_le_bytes()[0]).collect();
         let whole = large.len() + 4;
         // The small send only once the large one ended: sends in flight together may interleave.
         let mut effects = vec![
@@ -6141,7 +6142,7 @@ mod tests {
             let stat_sqe = super::sqe_from_plan(&plan_stat(&stat_req));
             assert_eq!(stat_sqe.opcode, super::OP_STATX);
             assert_eq!(stat_sqe.flags, super::SQE_FIXED_FILE);
-            assert_eq!(stat_sqe.fd, dir_slot.0 as i32);
+            assert_eq!(stat_sqe.fd, i32::try_from(dir_slot.0).unwrap());
             assert_eq!(stat_sqe.buf_index, 0);
             assert_eq!(stat_sqe.off, 0);
             assert_eq!(stat_sqe.len, 0);
@@ -6175,7 +6176,7 @@ mod tests {
             let write_sqe = super::sqe_from_plan(&plan_write_from(&write_req));
             assert_eq!(write_sqe.opcode, super::OP_WRITE);
             assert_eq!(write_sqe.flags, super::SQE_FIXED_FILE);
-            assert_eq!(write_sqe.fd, file_slot.0 as i32);
+            assert_eq!(write_sqe.fd, i32::try_from(file_slot.0).unwrap());
             assert_eq!(write_sqe.buf_index, 0);
             assert_eq!(write_sqe.off, 16);
             assert_eq!(write_sqe.len, 11);
@@ -6197,7 +6198,7 @@ mod tests {
             let read_sqe = super::sqe_from_plan(&plan_read_into(&read_req));
             assert_eq!(read_sqe.opcode, super::OP_READ_FIXED);
             assert_eq!(read_sqe.flags, super::SQE_FIXED_FILE);
-            assert_eq!(read_sqe.fd, file_slot.0 as i32);
+            assert_eq!(read_sqe.fd, i32::try_from(file_slot.0).unwrap());
             assert_eq!(read_sqe.buf_index, 7);
             assert_eq!(read_sqe.off, 16);
             assert_eq!(read_sqe.len, 64);
@@ -6227,14 +6228,14 @@ mod tests {
 
             assert_eq!(chain_write_sqe.opcode, super::OP_WRITE_FIXED);
             assert_eq!(chain_write_sqe.flags, super::SQE_FIXED_FILE | super::SQE_IO_LINK);
-            assert_eq!(chain_write_sqe.fd, file_slot.0 as i32);
+            assert_eq!(chain_write_sqe.fd, i32::try_from(file_slot.0).unwrap());
             assert_eq!(chain_write_sqe.buf_index, 3);
             assert_eq!(chain_write_sqe.off, 0);
             assert_eq!(chain_write_sqe.len, 16);
 
             assert_eq!(chain_flush_sqe.opcode, super::OP_FSYNC);
             assert_eq!(chain_flush_sqe.flags, super::SQE_FIXED_FILE);
-            assert_eq!(chain_flush_sqe.fd, file_slot.0 as i32);
+            assert_eq!(chain_flush_sqe.fd, i32::try_from(file_slot.0).unwrap());
             assert_eq!(chain_flush_sqe.buf_index, 0);
             assert_eq!(chain_flush_sqe.off, 0);
             assert_eq!(chain_flush_sqe.len, 0);

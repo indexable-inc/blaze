@@ -304,6 +304,7 @@ pub(crate) use self::native::{catch, put_back, release_holder, try_acquire_holde
 pub use self::native::{Asked, Held};
 
 #[cfg(unix)]
+#[expect(unsafe_code, reason = "installing sigaction and encoding a handler address on Unix")]
 mod native {
     use blaze_sys::posix::{signal as sig, types::sighandler_t};
     use core::ffi::c_int;

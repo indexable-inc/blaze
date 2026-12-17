@@ -682,8 +682,8 @@ mod tests {
         }
         let place = journal_of(&mut sim, DirName::Root, Cursor::None).last().expect("a first batch").cursor;
         let before = model.clone();
-        let pick = |why: &'static str| ROOT_FILES[tape.below(ROOT_FILES.len() as u64, why) as usize];
-        for step in 1..=tape.below(9, "the history's length") as u8 {
+        let pick = |why: &'static str| ROOT_FILES[tape.index(ROOT_FILES.len(), why)];
+        for step in 1..=tape.below(9, "the history's length").to_le_bytes()[0] {
             let file = pick("the file");
             match tape.below(3, "write, remove or rename") {
                 0 => {

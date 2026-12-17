@@ -301,14 +301,14 @@ mod tests {
         let root = crate::temp::TempDir::for_test("blaze-core-reserve-");
         std::fs::create_dir_all(root.path().join("records")).expect("records/");
         let mut driver = crate::native(root.path(), 2).expect("the native driver");
-        let record: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let record: Vec<u8> = (0..300_000u32).map(|i| u8::try_from(i % 251).unwrap()).collect();
         let (mut reserve, first) = Reserve::new(name("records/k9"), 1 << 20, Tag(3));
         let mut next = ask(&mut driver, first);
         loop {
             next = match reserve.answer(next) {
                 Ok(Next::Write(mut mapping)) => {
                     mapping.bytes_mut()[..record.len()].copy_from_slice(&record);
-                    let effect = reserve.finish(mapping, record.len() as u64).expect("finish");
+                    let effect = reserve.finish(mapping, u64::try_from(record.len()).unwrap()).expect("finish");
                     ask(&mut driver, effect)
                 }
                 Ok(Next::Ask(effect)) => ask(&mut driver, effect),
@@ -339,8 +339,8 @@ mod tests {
         // Rooms around a sector and a page, and up to a few of them.
         let room = 1 + sim.rng().below(40_000);
         let len = sim.rng().below(room + 1);
-        let fill = sim.rng().below(255) as u8 + 1;
-        let record: Vec<u8> = (0..len).map(|i| fill.wrapping_add(i as u8)).collect();
+        let fill = u8::try_from(sim.rng().below(255)).unwrap() + 1;
+        let record: Vec<u8> = (0..len).map(|i| fill.wrapping_add(i.to_le_bytes()[0])).collect();
         let crash_after = sim.rng().below(8);
         let (mut reserve, first) = Reserve::new(key.share(), room, Tag(7));
         if let Some(plant) = plant {
@@ -358,7 +358,7 @@ mod tests {
             next = match reserve.answer(done) {
                 Ok(Next::Ask(effect)) => Some(effect),
                 Ok(Next::Write(mut mapping)) => {
-                    mapping.bytes_mut()[..len as usize].copy_from_slice(&record);
+                    mapping.bytes_mut()[..record.len()].copy_from_slice(&record);
                     match reserve.finish(mapping, len) {
                         Ok(effect) => Some(effect),
                         Err(error) => panic!("{error}"),

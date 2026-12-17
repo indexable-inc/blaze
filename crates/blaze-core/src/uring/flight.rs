@@ -896,7 +896,13 @@ impl Uring {
             | Kind::Clone
             | Kind::Map
             | Kind::Stat
-            | Kind::Load => self.path_step(id, link, res),
+            | Kind::Load => match self.path_step(id, link, res) {
+                Ok(step) => step,
+                // alloc: only malformed completion state needs a diagnostic.
+                Err(field) => Step::Ends(Some(Done::Failed(IoError(format!(
+                    "invalid io_uring path request: {field}"
+                ))))),
+            },
             Kind::Watch => self.watched(hot, res),
             Kind::Pressure => self.pressed(id, hot, res),
             Kind::Exit => {
@@ -1911,9 +1917,9 @@ mod completion_tests {
         let chain = [0, 2, 3].map(|user_data| Sqe { user_data, ..Sqe::default() });
         for first in 0..chain.len() {
             let mut results = [0; LINKS];
-            results[chain[first].user_data as usize] = -i32::from(Errno::Intr.raw());
+            results[usize::try_from(chain[first].user_data).unwrap()] = -i32::from(Errno::Intr.raw());
             for sqe in &chain[first + 1..] {
-                results[sqe.user_data as usize] = -i32::from(Errno::Canceled.raw());
+                results[usize::try_from(sqe.user_data).unwrap()] = -i32::from(Errno::Canceled.raw());
             }
             let mut retry = chain;
             let n = remaining_chain(&mut retry, &results);
@@ -1931,7 +1937,7 @@ mod completion_tests {
         for byte in [1u8, 2, 3] {
             let remaining = bytes.capacity() - bytes.len();
             let (addr, len) = spare_of(&mut bytes);
-            assert_eq!(len as usize, remaining);
+            assert_eq!(usize::try_from(len).unwrap(), remaining);
             assert!(len > 0);
             // SAFETY: simulate the kernel initializing the first byte of the spare
             // region just lent, with no intervening access or reallocation.

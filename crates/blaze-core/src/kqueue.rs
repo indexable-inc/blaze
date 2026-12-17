@@ -167,6 +167,7 @@ struct Notify {
 }
 
 impl Notify {
+    #[expect(unsafe_code, reason = "submit one Kevent to kevent with no output buffer")]
     fn change(
         &self,
         ident: usize,
@@ -577,6 +578,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
 
     /// [`Kqueue::new`] of the lanes `S` and the opening `O`: for a choice not the default (the
     /// tests' controls).
+    #[expect(unsafe_code, reason = "transfer the new kqueue descriptor into std's OwnedFd")]
     pub fn made(root: impl Into<PathBuf>, threads: usize) -> io::Result<Kqueue<S, O>> {
         let root: Arc<Path> = root.into().into();
         let kq = crate::raw::retry_intr(sys_io::kqueue)
@@ -1519,6 +1521,7 @@ impl<S: Split, O: Opening> Kqueue<S, O> {
         waited
     }
 
+    #[expect(unsafe_code, reason = "lend kevent the change list and publish the returned events")]
     fn wait_events(&mut self, until: Option<Deadline>) -> bool {
         let clock = Monotonic::since(self.start);
         let mut changes = core::mem::take(&mut self.changes);
@@ -2217,7 +2220,7 @@ mod tests {
     fn processes_end_with_their_output_code_and_signal() {
         let root = dir("spawn");
         let mut driver = Kqueue::new(&root, 1).unwrap();
-        let big: Vec<u8> = (0..1u32 << 20).map(|n| n as u8).collect();
+        let big: Vec<u8> = (0..1u32 << 20).map(|n| n.to_le_bytes()[0]).collect();
         let script = "cat; echo err >&2; exit 7";
         let limited =
             Box::new(Command { memory: Some(1 << 30), ..*command("/bin/echo", &["hi"], b"") });
@@ -2286,20 +2289,17 @@ mod tests {
                 command.program.clone().into(),
             ];
             args.extend(command.args.iter().cloned());
-            Ok(Confined {
-                program: "/bin/sh".into(),
+            Confined::try_new(
+                "/bin/sh".into(),
                 args,
-                env: command.env.clone(),
-                dir: command.dir.clone(),
-            })
+                command.env.iter().cloned(),
+                command.dir.clone(),
+            )
         }
 
         fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, crate::ConfineError> {
             match std::fs::read(scratch.join("record")) {
-                Ok(record) if record == b"read" => Ok(Traced {
-                    files: vec![(PathBuf::from("/etc/hosts"), None)],
-                    ..Traced::default()
-                }),
+                Ok(record) if record == b"read" => Traced::try_new([(PathBuf::from("/etc/hosts"), None)], [], [], []),
                 other => Err(crate::ConfineError::NoRecord {
                     code: other.err().and_then(|error| error.raw_os_error()).map(crate::OsCode),
                 }),
@@ -2323,7 +2323,7 @@ mod tests {
         let exit = exit(&seen[&1]);
         assert_eq!((exit.code, exit.stdout.as_slice()), (Some(0), &b"hi\n"[..]));
         let wanted =
-            Traced { files: vec![(PathBuf::from("/etc/hosts"), None)], ..Traced::default() };
+            Traced::try_new([(PathBuf::from("/etc/hosts"), None)], [], [], []).expect("trace");
         assert_eq!(exit.traced, Some(wanted));
         // Its scratch directory is gone.
         let left = std::fs::read_dir(root.join(".blaze-spawn")).unwrap().count();
@@ -2426,7 +2426,7 @@ mod tests {
         let root = dir("backlog");
         let mut driver = Kqueue::new(&root, 1).unwrap();
         let file = name("log");
-        let n = 3 * FILES as u64 + 7;
+        let n = 3 * crate::wide_len(FILES) + 7;
         let effects = (0..n)
             .map(|at| Effect::Append {
                 file: file.clone(),
@@ -2435,7 +2435,7 @@ mod tests {
             })
             .collect();
         let seen = run(&mut driver, effects);
-        assert_eq!(seen.len() as u64, n);
+        assert_eq!(crate::wide_len(seen.len()), n);
         assert!(seen.values().all(|it| *it == Done::Appended));
         assert!(driver.backlog.iter().all(VecDeque::is_empty));
         assert_eq!((driver.dispatch.held(Lane::Fast), driver.dispatch.held(Lane::Device)), ((0, 0), (0, 0)));
@@ -2452,6 +2452,7 @@ mod tests {
     #[test]
     fn a_barrier_runs_on_the_device_lane_and_a_stat_on_the_fast_lane() {
         use std::os::unix::thread::JoinHandleExt as _;
+        #[expect(unsafe_code, reason = "query a live worker's QoS through pthread_get_qos_class_np")]
         fn class_of(handle: &JoinHandle<()>) -> crate::threads::qos::Qos {
             let mut class = blaze_sys::posix::proc::QOS_CLASS_UNSPECIFIED;
             let mut relative = 0;
@@ -2666,7 +2667,7 @@ mod tests {
         let file = name("f");
         for batch in 1..=3u64 {
             let mut effects: Vec<Effect> =
-                (0..N as u64).map(|at| Effect::Stat { file: file.clone(), tag: Tag(at) }).collect();
+                (0..crate::wide_len(N)).map(|at| Effect::Stat { file: file.clone(), tag: Tag(at) }).collect();
             driver.submit(&mut effects);
             let deadline = Instant::now() + Duration::from_secs(10);
             while driver.files.len() < N {
@@ -3051,7 +3052,7 @@ mod tests {
                         made.push((id, old_id, true));
                     }
                     3 | 4 if !made.is_empty() => {
-                        let at = rng.below(made.len() as u64) as usize;
+                        let at = rng.index(made.len());
                         let (id, old_id, live) = made[at];
                         let ended = owners.disown(id);
                         assert_eq!(ended, old.disown(old_id), "seed {seed}");
@@ -3060,7 +3061,7 @@ mod tests {
                         made[at].2 = false;
                     }
                     5 if !made.is_empty() => {
-                        let (id, old_id, live) = made[rng.below(made.len() as u64) as usize];
+                        let (id, old_id, live) = made[rng.index(made.len())];
                         assert_eq!(owners.get(id), old.get(old_id), "seed {seed}");
                         assert_eq!(owners.get(id).is_some(), live, "seed {seed}");
                     }

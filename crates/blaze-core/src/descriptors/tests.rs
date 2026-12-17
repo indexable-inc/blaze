@@ -284,7 +284,8 @@ mod threads {
                         rng ^= rng << 13;
                         rng ^= rng >> 7;
                         rng ^= rng << 17;
-                        let name = FileName::new(NAMES[(rng % NAMES.len() as u64) as usize]).unwrap();
+                        let index = rng % u64::try_from(NAMES.len()).unwrap();
+                        let name = FileName::new(NAMES[usize::try_from(index).unwrap()]).unwrap();
                         match (rng >> 8) % 8 {
                             0 => table.forget(&name),
                             1 | 2 => drop(holds.pop()),

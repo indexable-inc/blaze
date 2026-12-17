@@ -197,20 +197,8 @@ fn invalid_number(error: core::num::TryFromIntError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
-#[cold]
-fn missing_request(expression: &'static str) -> Step {
-    Step::Ends(Some(Done::Failed(IoError(format!("invalid io_uring path request: {expression}")))))
-}
-
-// A missing request column or an invalid link must fail the completion.
-macro_rules! required {
-    ($value:expr) => {
-        match $value {
-            Some(value) => value,
-            None => return missing_request(stringify!($value)),
-        }
-    };
-}
+/// Malformed completion state is reported at the ring boundary, with the missing field.
+pub(super) type PathStep = Result<Step, &'static str>;
 
 /// `bytes`, a path, NUL-terminated at the end of `into`; where it starts.
 fn push_c(into: &mut PathsArena<'_>, bytes: &[u8]) -> io::Result<u32> {
@@ -330,10 +318,10 @@ impl Uring {
     }
 
     /// Why the request `id` failed with `res` doing `what` to its name `n`.
-    fn failed_on(&self, id: Id, what: &str, n: usize, res: i32) -> Step {
-        let name = required!(self.name_of(id, n)).to_string_lossy();
+    fn failed_on(&self, id: Id, what: &str, n: usize, res: i32) -> PathStep {
+        let name = self.name_of(id, n).ok_or("path name")?.to_string_lossy();
         // alloc: an error path.
-        Step::Ends(Some(Done::Failed(IoError(format!("{what} {name}: {}", error(res))))))
+        Ok(Step::Ends(Some(Done::Failed(IoError(format!("{what} {name}: {}", error(res)))))))
     }
 
     /// Starts [`Effect::WriteAt`] `tag` of `bytes` at `at` of `file`: the open into a slot
@@ -592,12 +580,12 @@ impl Uring {
 
     /// The read of a file no request keeps `id` (`hot`): its open completed with `res`, or
     /// its read did.
-    fn loaded(&mut self, id: Id, hot: Hot, res: i32) -> Step {
+    fn loaded(&mut self, id: Id, hot: Hot, res: i32) -> PathStep {
         let whole = hot.flags & WHOLE != 0;
         if hot.phase == OPENING {
             // A file that is not there reads as empty, as a journal not yet written does.
             if res == -i32::from(Errno::NoEnt.raw()) && whole {
-                return Step::Ends(Some(Done::Read(ops::NO_BYTES)));
+                return Ok(Step::Ends(Some(Done::Read(ops::NO_BYTES))));
             }
             if res < 0 {
                 return self.failed_on(id, "opening", 0, res);
@@ -611,27 +599,29 @@ impl Uring {
                     whole_file_buffer(fd.as_raw_fd())
                 });
                 match bytes {
-                    Ok(bytes) => *required!(self.ops.buf_mut(id)) = bytes,
+                    Ok(bytes) => *self.ops.buf_mut(id).ok_or("request buffer")? = bytes,
                     Err(error) => {
-                        return Step::Ends(Some(Done::Failed(IoError(error.to_string()))));
+                        return Ok(Step::Ends(Some(Done::Failed(IoError(error.to_string())))));
                     } // alloc: an error.
                 }
             }
-            *required!(self.ops.cold_mut(id).and_then(|cold| cold.fds.first_mut())) = Some(fd);
-            if required!(self.ops.buf(id)).capacity() == 0 {
-                return Step::Ends(Some(Done::Read(mem::take(required!(self.ops.buf_mut(id))))));
+            let cold = self.ops.cold_mut(id).ok_or("request detail")?;
+            *cold.fds.first_mut().ok_or("file descriptor")? = Some(fd);
+            let bytes = self.ops.buf_mut(id).ok_or("request buffer")?;
+            if bytes.capacity() == 0 {
+                return Ok(Step::Ends(Some(Done::Read(mem::take(bytes)))));
             }
-            required!(self.ops.get_mut(id)).phase = READING;
-            return Step::Again;
+            self.ops.get_mut(id).ok_or("request header")?.phase = READING;
+            return Ok(Step::Again);
         }
         if res < 0 {
-            return Step::Ends(failed(res));
+            return Ok(Step::Ends(failed(res)));
         }
-        let bytes = required!(self.ops.buf_mut(id));
+        let bytes = self.ops.buf_mut(id).ok_or("request buffer")?;
         if res > 0 && filled(bytes, res) {
-            return Step::Again;
+            return Ok(Step::Again);
         }
-        Step::Ends(Some(Done::Read(mem::take(bytes))))
+        Ok(Step::Ends(Some(Done::Read(mem::take(bytes)))))
     }
 
     /// Starts the open of the kept file `file`, named `name`, made if missing with `make`. A
@@ -1076,18 +1066,18 @@ impl Uring {
 
     /// The result `res` of link `link` of the request on a path `id` (or a close); once every
     /// link asked is in, what they mean for it.
-    pub(super) fn path_step(&mut self, id: Id, link: usize, res: i32) -> Step {
-        let hot = *required!(self.ops.get(id));
-        let cold = required!(self.ops.cold_mut(id));
-        *required!(cold.results.get_mut(link)) = res;
+    pub(super) fn path_step(&mut self, id: Id, link: usize, res: i32) -> PathStep {
+        let hot = *self.ops.get(id).ok_or("request header")?;
+        let cold = self.ops.cold_mut(id).ok_or("request detail")?;
+        *cold.results.get_mut(link).ok_or("completion link")? = res;
         if hot.kind == Kind::Clone && hot.phase == OPENING && res >= 0 {
             // Own each descriptor immediately. Drop can intervene between the two opens.
             // SAFETY: both links are NO_SLOT opens, each yielding its own fresh descriptor.
             let fd = unsafe { OwnedFd::from_raw_fd(res) };
-            *required!(cold.fds.get_mut(link)) = Some(fd);
+            *cold.fds.get_mut(link).ok_or("descriptor link")? = Some(fd);
         }
         if hot.links != 0 {
-            return Step::Held;
+            return Ok(Step::Held);
         }
         // A soft link cancels its suffix on failure. Keep the successful prefix (and
         // its descriptors) until the interrupted link and its suffix have completed.
@@ -1096,7 +1086,7 @@ impl Uring {
             && hot.phase != CLOSING
             && cold.results.contains(&-i32::from(Errno::Intr.raw()))
         {
-            return Step::Again;
+            return Ok(Step::Again);
         }
         let results = mem::take(&mut cold.results);
         let [first, ..] = results;
@@ -1106,35 +1096,35 @@ impl Uring {
         match hot.kind {
             Kind::Close => {
                 self.closes -= 1;
-                let slot = required!(u32::try_from(hot.of).ok());
+                let slot = u32::try_from(hot.of).map_err(|_| "close slot out of range")?;
                 if slot < self.table.ours {
                     self.table.free.borrow_mut().push(slot);
                 }
                 self.unslot();
-                Step::Ends(None)
+                Ok(Step::Ends(None))
             }
             Kind::WriteAt => self.wrote_at(id, hot, results),
             Kind::Write => self.wrote(id, hot, results),
             Kind::Rename => self.renamed(id, hot, results),
             Kind::Open => self.opened(id, hot, first),
             Kind::Remove => match (first, hot.phase) {
-                (0, _) => Step::Ends(Some(Done::Removed)),
+                (0, _) => Ok(Step::Ends(Some(Done::Removed))),
                 (res, _) if res == -i32::from(Errno::NoEnt.raw()) => {
-                    Step::Ends(Some(Done::Removed))
+                    Ok(Step::Ends(Some(Done::Removed)))
                 }
                 // Linux's `unlink` of a directory.
                 (res, OPENING) if res == -i32::from(Errno::IsDir.raw()) => {
-                    required!(self.ops.get_mut(id)).phase = EMPTYING;
-                    Step::Again
+                    self.ops.get_mut(id).ok_or("request header")?.phase = EMPTYING;
+                    Ok(Step::Again)
                 }
-                (res, _) => Step::Ends(failed(res)),
+                (res, _) => Ok(Step::Ends(failed(res))),
             },
             Kind::Link => match first {
-                0 => Step::Ends(Some(Done::Linked)),
+                0 => Ok(Step::Ends(Some(Done::Linked))),
                 res if res == -i32::from(Errno::NoEnt.raw()) && hot.flags & MADE == 0 => {
-                    self.make_parents(id).unwrap_or_else(|| Step::Ends(failed(res)))
+                    Ok(self.make_parents(id).unwrap_or_else(|| Step::Ends(failed(res))))
                 }
-                res => Step::Ends(failed(res)),
+                res => Ok(Step::Ends(failed(res))),
             },
             Kind::Clone => self.cloned(id, hot, results),
             Kind::Map => self.mapped(id, first),
@@ -1156,7 +1146,7 @@ impl Uring {
             | Kind::Recv
             | Kind::Send
             | Kind::Shutdown
-            | Kind::Wake => Step::Ends(failed(-i32::from(Errno::Inval.raw()))),
+            | Kind::Wake => Ok(Step::Ends(failed(-i32::from(Errno::Inval.raw())))),
         }
     }
 
@@ -1170,34 +1160,35 @@ impl Uring {
         opened
     }
 
-    fn wrote_at(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> Step {
+    fn wrote_at(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> PathStep {
         let [first, second, ..] = results;
         if hot.phase == CLOSING {
             // Release the slot exactly once. Retrying a failed close through path_end
             // could close a different file after slot reuse.
-            *required!(self.ops.cold_mut(id).and_then(|cold| cold.opened.first_mut())) = false;
+            let cold = self.ops.cold_mut(id).ok_or("request detail")?;
+            *cold.opened.first_mut().ok_or("opened flag")? = false;
             if first < 0 {
                 return self.failed_on(id, "closing", 0, first);
             }
-            return Step::Ends(Some(Done::Written));
+            return Ok(Step::Ends(Some(Done::Written)));
         }
         if hot.phase == OPENING && !self.opened_slot(id, 0, first) {
             return self.failed_on(id, "opening", 0, first);
         }
-        let len = required!(self.ops.buf(id)).len();
+        let len = self.ops.buf(id).ok_or("request buffer")?.len();
         if len == 0 {
             return self.close_written(id);
         }
         let res = second;
         if res < 0 {
-            return Step::Ends(failed(res));
+            return Ok(Step::Ends(failed(res)));
         }
         let put = self.progress(id, res);
-        required!(self.ops.get_mut(id)).phase = OPENED;
+        self.ops.get_mut(id).ok_or("request header")?.phase = OPENED;
         match (put < len, res) {
             (false, _) => self.close_written(id),
-            (true, 0) => Step::Ends(failed(-i32::from(Errno::Io.raw()))),
-            (true, _) => Step::Again,
+            (true, 0) => Ok(Step::Ends(failed(-i32::from(Errno::Io.raw())))),
+            (true, _) => Ok(Step::Again),
         }
     }
 
@@ -1209,26 +1200,26 @@ impl Uring {
     /// as the write ended, with the close left to follow, a build script placed from its
     /// maker's runs (a write a run) was run with slots still open, 3.4 to 4.1 s of retries a
     /// run (2026-11-10).
-    fn close_written(&mut self, id: Id) -> Step {
-        let hot = required!(self.ops.get_mut(id));
+    fn close_written(&mut self, id: Id) -> PathStep {
+        let hot = self.ops.get_mut(id).ok_or("request header")?;
         hot.phase = CLOSING;
-        Step::Again
+        Ok(Step::Again)
     }
 
-    fn wrote(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> Step {
+    fn wrote(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> PathStep {
         let [first, second, ..] = results;
         if hot.phase == UNLINKING {
             // The temporary is gone, or never renamed: the old file is as it was.
-            return Step::Ends(failed(-required!(
-                i32::try_from(required!(self.ops.cold(id)).at).ok()
-            )));
+            let at = self.ops.cold(id).ok_or("request detail")?.at;
+            let errno = i32::try_from(at).map_err(|_| "saved errno out of range")?;
+            return Ok(Step::Ends(failed(-errno)));
         }
         if hot.phase == OPENING {
             let dir = first;
             if !self.opened_slot(id, 1, dir) {
                 if dir == -i32::from(Errno::NoEnt.raw()) && hot.flags & MADE == 0 {
                     if let Some(step) = self.make_parents(id) {
-                        return step;
+                        return Ok(step);
                     }
                 }
                 return self.failed_on(id, "opening", 2, dir);
@@ -1238,27 +1229,27 @@ impl Uring {
             }
         }
         let [_, _, wrote, synced, renamed, dir] = results;
-        let len = required!(self.ops.buf(id)).len();
-        let put = required!(usize::try_from(hot.done).ok());
+        let len = self.ops.buf(id).ok_or("request buffer")?.len();
+        let put = usize::try_from(hot.done).map_err(|_| "write offset out of range")?;
         // A short write breaks the chain; the rest is asked again, with the links after it.
-        if wrote > 0 && required!(usize::try_from(wrote).ok()) < len.saturating_sub(put) {
+        if wrote > 0 && wrote.unsigned_abs().to_usize() < len.saturating_sub(put) {
             self.progress(id, wrote);
-            required!(self.ops.get_mut(id)).phase = OPENED;
-            return Step::Again;
+            self.ops.get_mut(id).ok_or("request header")?.phase = OPENED;
+            return Ok(Step::Again);
         }
         let wrote = if wrote == 0 && put < len { -i32::from(Errno::Io.raw()) } else { wrote };
         if let Some(res) = [wrote, synced, renamed].into_iter().find(|it| *it < 0) {
-            required!(self.ops.get_mut(id)).phase = UNLINKING;
-            required!(self.ops.cold_mut(id)).at = u64::from(res.unsigned_abs());
-            return Step::Again;
+            self.ops.get_mut(id).ok_or("request header")?.phase = UNLINKING;
+            self.ops.cold_mut(id).ok_or("request detail")?.at = u64::from(res.unsigned_abs());
+            return Ok(Step::Again);
         }
-        if dir < 0 { Step::Ends(failed(dir)) } else { Step::Ends(Some(Done::Written)) }
+        if dir < 0 { Ok(Step::Ends(failed(dir))) } else { Ok(Step::Ends(Some(Done::Written))) }
     }
 
-    fn renamed(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> Step {
+    fn renamed(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> PathStep {
         let [first, second, ..] = results;
         let two = {
-            let cold = required!(self.ops.cold(id));
+            let cold = self.ops.cold(id).ok_or("request detail")?;
             cold.names.get(3) != cold.names.get(2)
         };
         if !self.opened_slot(id, 0, first) {
@@ -1266,14 +1257,14 @@ impl Uring {
                 // A rename of nothing makes nothing (`Effect::Rename`): the source looked at
                 // (an `lstat` on the driver thread, on this error path only) before any
                 // directory of the target is made.
-                let from = required!(self.name_of(id, 0));
+                let from = self.name_of(id, 0).ok_or("source name")?;
                 let there = crate::fs::source_there(std::path::Path::new(
                     std::ffi::OsStr::from_bytes(from.to_bytes()),
                 ));
                 match there {
                     Ok(true) => {
                         if let Some(step) = self.make_parents(id) {
-                            return step;
+                            return Ok(step);
                         }
                     }
                     Ok(false) => {
@@ -1281,7 +1272,7 @@ impl Uring {
                     }
                     // alloc: an error.
                     Err(error) => {
-                        return Step::Ends(Some(Done::Failed(IoError(error.to_string()))));
+                        return Ok(Step::Ends(Some(Done::Failed(IoError(error.to_string())))));
                     }
                 }
             }
@@ -1291,37 +1282,37 @@ impl Uring {
             return self.failed_on(id, "opening", 3, second);
         }
         match results.iter().skip(2).find(|it| **it < 0) {
-            Some(&res) => Step::Ends(failed(res)),
-            None => Step::Ends(Some(Done::Renamed)),
+            Some(&res) => Ok(Step::Ends(failed(res))),
+            None => Ok(Step::Ends(Some(Done::Renamed))),
         }
     }
 
     /// The open of the kept file `hot.of` completed with `res`.
-    fn opened(&mut self, id: Id, hot: Hot, res: i32) -> Step {
+    fn opened(&mut self, id: Id, hot: Hot, res: i32) -> PathStep {
         let file: Handle<Kept> = Handle::from_bits(hot.of);
         if hot.phase == INSTALLING {
             if res < 0 {
                 // alloc: an error.
                 let why = format!(
                     "putting {} in the ring's table of files: {}",
-                    required!(self.name_of(id, 0)).to_string_lossy(),
+                    self.name_of(id, 0).ok_or("source name")?.to_string_lossy(),
                     error(res)
                 );
                 self.unkept(file, res, &why);
-                return Step::Ends(None);
+                return Ok(Step::Ends(None));
             }
-            let cold = required!(self.ops.cold_mut(id));
+            let cold = self.ops.cold_mut(id).ok_or("request detail")?;
             let (fd, slot) = (
-                required!(cold.fds.first_mut()).take(),
-                mem::replace(required!(cold.slots.first_mut()), NO_SLOT),
+                cold.fds.first_mut().ok_or("file descriptor")?.take(),
+                mem::replace(cold.slots.first_mut().ok_or("file slot")?, NO_SLOT),
             );
             self.slots_held -= 1;
-            let kept = required!(self.kept.get_mut(file));
+            let kept = self.kept.get_mut(file).ok_or("kept file")?;
             kept.fixed.fd = fd;
             kept.fixed.slot = Some(slot);
             kept.open = true;
             self.wake(file, None, false);
-            return Step::Ends(None);
+            return Ok(Step::Ends(None));
         }
         if res >= 0 {
             // SAFETY: the open's completion: a descriptor of the driver's, owned by no other.
@@ -1329,53 +1320,53 @@ impl Uring {
             // The descriptor the kernel reads as an `__s32`, at an offset it may read as one.
             let mut names = self.paths.arena(arena_of(&hot));
             let pad = (4 - names.len() % 4) % 4;
-            let at = required!(u32::try_from(names.len() + pad).ok());
-            let at = put(&mut names, required!([0; 3].get(..pad)))
+            let at = u32::try_from(names.len() + pad).map_err(|_| "descriptor offset out of range")?;
+            let at = put(&mut names, [0; 3].get(..pad).ok_or("descriptor padding")?)
                 .and_then(|()| put(&mut names, &res.to_ne_bytes()))
                 .map(|()| at);
-            let cold = required!(self.ops.cold_mut(id));
-            *required!(cold.fds.first_mut()) = Some(fd);
+            let cold = self.ops.cold_mut(id).ok_or("request detail")?;
+            *cold.fds.first_mut().ok_or("file descriptor")? = Some(fd);
             match at {
-                Ok(at) => *required!(cold.names.last_mut()) = at,
+                Ok(at) => *cold.names.last_mut().ok_or("descriptor offset")? = at,
                 Err(error) => {
                     // The padding may fit even when the descriptor does not.
                     names.rollback();
                     // alloc: an error.
                     let why = error.to_string();
                     self.unkept(file, -i32::from(Errno::NoMem.raw()), &why);
-                    return Step::Ends(None);
+                    return Ok(Step::Ends(None));
                 }
             }
-            required!(self.ops.get_mut(id)).phase = INSTALLING;
-            return Step::Again;
+            self.ops.get_mut(id).ok_or("request header")?.phase = INSTALLING;
+            return Ok(Step::Again);
         }
-        let make = required!(self.kept.get(file)).make;
+        let make = self.kept.get(file).ok_or("kept file")?.make;
         if res == -i32::from(Errno::NoEnt.raw()) && hot.flags & MAKE == 0 && make {
             // A read asked before the first request that makes it: the reads fail as the
             // file is missing, and it is opened again to be made.
             // alloc: an error.
             let why = format!(
                 "opening {}: {}",
-                required!(self.name_of(id, 0)).to_string_lossy(),
+                self.name_of(id, 0).ok_or("source name")?.to_string_lossy(),
                 error(res)
             );
             self.wake(file, Some((res, &why)), true);
             // Made, it is opened to append: no longer read-only (`Kept::read_only`).
-            required!(self.kept.get_mut(file)).read_only = false;
-            let open = required!(self.ops.get_mut(id));
+            self.kept.get_mut(file).ok_or("kept file")?.read_only = false;
+            let open = self.ops.get_mut(id).ok_or("request header")?;
             open.flags = open.flags & !READ_ONLY | MAKE;
-            return Step::Again;
+            return Ok(Step::Again);
         }
         if res == -i32::from(Errno::NoEnt.raw()) && hot.flags & MAKE != 0 && hot.flags & MADE == 0 {
             if let Some(step) = self.make_parents(id) {
-                return step;
+                return Ok(step);
             }
         }
         // alloc: an error.
-        let why =
-            format!("opening {}: {}", required!(self.name_of(id, 0)).to_string_lossy(), error(res));
+        let name = self.name_of(id, 0).ok_or("source name")?.to_string_lossy();
+        let why = format!("opening {name}: {}", error(res));
         self.unkept(file, res, &why);
-        Step::Ends(None)
+        Ok(Step::Ends(None))
     }
 
     /// The kept file `file` failed to open with `res`: every request waiting for it ends
@@ -1436,23 +1427,24 @@ impl Uring {
         }
     }
 
-    fn cloned(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> Step {
+    fn cloned(&mut self, id: Id, hot: Hot, results: [i32; LINKS]) -> PathStep {
         if hot.phase == UNLINKING {
             // The errno in the low half; for a source that is no regular file, its `S_IFMT` bits
             // in the high half.
-            let at = required!(self.ops.cold(id)).at;
-            let res = -required!(i32::try_from(at & u64::from(u32::MAX)).ok());
+            let at = self.ops.cold(id).ok_or("request detail")?.at;
+            let res = -i32::try_from(at & u64::from(u32::MAX)).map_err(|_| "clone errno out of range")?;
             let (from, to) = (
-                required!(self.name_of(id, 0)).to_string_lossy(),
-                required!(self.name_of(id, 1)).to_string_lossy(),
+                self.name_of(id, 0).ok_or("source name")?.to_string_lossy(),
+                self.name_of(id, 1).ok_or("target name")?.to_string_lossy(),
             );
             if hot.flags & NOT_REGULAR != 0 {
-                let kind = crate::fs::kind_of_mode(required!(u32::try_from(at >> 32).ok()));
+                let mode = u32::try_from(at >> 32).map_err(|_| "file mode out of range")?;
+                let kind = crate::fs::kind_of_mode(mode);
                 // alloc: an error path.
-                return Step::Ends(Some(Done::Failed(IoError(format!(
+                return Ok(Step::Ends(Some(Done::Failed(IoError(format!(
                     "{from} ({kind}) {}",
                     crate::CLONE_OF_NO_FILE
-                )))));
+                ))))));
             }
             let errno = u16::try_from(-res).map(Errno::from_raw);
             let why = match matches!(errno, Ok(Errno::OpNotSupp | Errno::XDev | Errno::Inval)) {
@@ -1468,32 +1460,32 @@ impl Uring {
                 ),
                 false => error(res),
             };
-            return Step::Ends(Some(Done::Failed(IoError(why))));
+            return Ok(Step::Ends(Some(Done::Failed(IoError(why)))));
         }
         let [from, to, ..] = results;
-        let [source, target] = mem::take(&mut required!(self.ops.cold_mut(id)).fds);
+        let [source, target] = mem::take(&mut self.ops.cold_mut(id).ok_or("request detail")?.fds);
         // A failed first open cancels the second: nothing was made.
         let Some(source) = source else {
             if from == -i32::from(Errno::Loop.raw()) {
-                let name = required!(self.name_of(id, 0)).to_string_lossy();
+                let name = self.name_of(id, 0).ok_or("source name")?.to_string_lossy();
                 // alloc: an error path.
-                return Step::Ends(Some(Done::Failed(IoError(format!(
+                return Ok(Step::Ends(Some(Done::Failed(IoError(format!(
                     "{name} {}",
                     crate::CLONE_THROUGH_A_LINK
-                )))));
+                ))))));
             }
             // A socket or a device with no driver fails its open before any `fstat`: looked at
             // here (an `lstat` on the driver thread, on this error path only), it is refused as
             // no regular file and written again, never reported as the open's error.
-            let name = required!(self.name_of(id, 0));
+            let name = self.name_of(id, 0).ok_or("source name")?;
             let path = std::path::Path::new(std::ffi::OsStr::from_bytes(name.to_bytes()));
             if let Some(kind) = crate::fs::no_file_after_open(path, from.saturating_neg()) {
                 let name = name.to_string_lossy();
                 // alloc: an error path.
-                return Step::Ends(Some(Done::Failed(IoError(format!(
+                return Ok(Step::Ends(Some(Done::Failed(IoError(format!(
                     "{name} ({kind}) {}",
                     crate::CLONE_OF_NO_FILE
-                )))));
+                ))))));
             }
             return self.failed_on(id, "opening", 0, from);
         };
@@ -1501,7 +1493,7 @@ impl Uring {
             drop(source);
             if to == -i32::from(Errno::NoEnt.raw()) && hot.flags & MADE == 0 {
                 if let Some(step) = self.make_parents(id) {
-                    return step;
+                    return Ok(step);
                 }
             }
             return self.failed_on(id, "making", 1, to);
@@ -1529,9 +1521,9 @@ impl Uring {
                 // The request ends here with no completion of its own; the thread's is the
                 // effect's, taken in at a poll once it wakes the ring.
                 // alloc: clone: the two names, for the thread's span and its errors; once a clone
-                let from = required!(self.name_of(id, 0)).to_string_lossy().into_owned();
+                let from = self.name_of(id, 0).ok_or("source name")?.to_string_lossy().into_owned();
                 // alloc: clone: as above
-                let to = required!(self.name_of(id, 1)).to_string_lossy().into_owned();
+                let to = self.name_of(id, 1).ok_or("target name")?.to_string_lossy().into_owned();
                 // alloc: clone: the name of what the opens made, removed here if no thread starts
                 let unmade = to.clone();
                 let started = self.off_ring_with(hot.tag, move |_| {
@@ -1540,38 +1532,38 @@ impl Uring {
                     }))
                 });
                 return match started {
-                    Ok(()) => Step::Ends(None),
+                    Ok(()) => Ok(Step::Ends(None)),
                     Err(error) => {
                         // The closure went with the thread that did not start, and the two
                         // files with it: the empty file the open made is removed by name.
                         _ = std::fs::remove_file(&unmade);
                         // alloc: an error path.
-                        Step::Ends(Some(Done::Failed(IoError(format!(
+                        Ok(Step::Ends(Some(Done::Failed(IoError(format!(
                             "{unmade}: starting the thread that clones it: {error}"
-                        )))))
+                        ))))))
                     }
                 };
             }
         };
         drop((source, target));
-        let hot = required!(self.ops.get_mut(id));
+        let hot = self.ops.get_mut(id).ok_or("request header")?;
         hot.phase = UNLINKING;
         if not_regular {
             hot.flags |= NOT_REGULAR;
         }
-        required!(self.ops.cold_mut(id)).at =
+        self.ops.cold_mut(id).ok_or("request detail")?.at =
             u64::from(kind_bits) << 32 | u64::from(errno.unsigned_abs());
-        Step::Again
+        Ok(Step::Again)
     }
 
-    fn mapped(&mut self, id: Id, res: i32) -> Step {
+    fn mapped(&mut self, id: Id, res: i32) -> PathStep {
         if res < 0 {
             return self.failed_on(id, "opening", 0, res);
         }
         // SAFETY: the open's completion: a descriptor of the driver's, owned by no other.
         let file = File::from(unsafe { OwnedFd::from_raw_fd(res) });
-        let hot = *required!(self.ops.get(id));
-        let cold = required!(self.ops.cold(id));
+        let hot = *self.ops.get(id).ok_or("request header")?;
+        let cold = self.ops.cold(id).ok_or("request detail")?;
         let [_, _, _, low, high] = cold.names;
         let range = (hot.flags & ops::RANGE != 0)
             .then(|| (cold.at, u64::from(low) | u64::from(high) << 32));
@@ -1589,26 +1581,27 @@ impl Uring {
             Ok(mapped) => Done::Mapped(crate::Mapping::file(mapped)),
             Err(error) => {
                 // alloc: an error.
-                let path = required!(self.name_of(id, 0)).to_string_lossy().into_owned();
+                let path = self.name_of(id, 0).ok_or("source name")?.to_string_lossy().into_owned();
                 Done::Failed(IoError(format!("{path}: {error}")))
             }
         };
-        Step::Ends(Some(done))
+        Ok(Step::Ends(Some(done)))
     }
 
-    fn statted(&mut self, id: Id, hot: Hot, res: i32) -> Step {
+    fn statted(&mut self, id: Id, hot: Hot, res: i32) -> PathStep {
         if res == -i32::from(Errno::NoEnt.raw()) {
-            return Step::Ends(Some(Done::Stat(None)));
+            return Ok(Step::Ends(Some(Done::Stat(None))));
         }
         if res < 0 {
-            return Step::Ends(failed(res));
+            return Ok(Step::Ends(failed(res)));
         }
-        let statx = required!(self.statx_of(id, &hot));
+        let statx = self.statx_of(id, &hot).ok_or("statx record")?;
         let wide = |at: usize| -> Option<u64> {
             Some(u64::from(word(&statx, at)?) | u64::from(word(&statx, at.checked_add(4)?)?) << 32)
         };
-        let (mask, mode, size) =
-            (required!(word(&statx, 0)), required!(word(&statx, 28)) & 0xffff, required!(wide(40)));
+        let mask = word(&statx, 0).ok_or("statx mask")?;
+        let mode = word(&statx, 28).ok_or("statx mode")? & 0xffff;
+        let size = wide(40).ok_or("statx size")?;
         // Linux timestamps before the epoch have the sign bit set.
         let time = |at: usize, bit: u32| -> Option<u64> {
             let seconds = wide(at)?;
@@ -1622,13 +1615,16 @@ impl Uring {
             )
         };
         let (modified_ns, changed_ns) =
-            (required!(time(112, STATX_MTIME)), required!(time(96, STATX_CTIME)));
-        let ino = if mask & STATX_INO != 0 { required!(wide(32)) } else { 0 };
+            (time(112, STATX_MTIME).ok_or("statx mtime")?, time(96, STATX_CTIME).ok_or("statx ctime")?);
+        let ino = if mask & STATX_INO != 0 { wide(32).ok_or("statx inode")? } else { 0 };
         // stx_dev_major and stx_dev_minor.
-        let dev = proc::makedev(required!(word(&statx, 136)), required!(word(&statx, 140)));
+        let dev = proc::makedev(
+            word(&statx, 136).ok_or("statx device major")?,
+            word(&statx, 140).ok_or("statx device minor")?,
+        );
         let dir = mode & proc::S_IFMT == proc::S_IFDIR;
         let meta = crate::Meta { len: size, dir, modified_ns, changed_ns, ino, dev };
-        Step::Ends(Some(Done::Stat(Some(meta))))
+        Ok(Step::Ends(Some(Done::Stat(Some(meta)))))
     }
 
     /// The request `id`, whose path's directory was missing, makes the directories its path
@@ -1650,23 +1646,23 @@ impl Uring {
     }
 
     /// A directory of the request `id`'s path made with `res`.
-    fn made(&mut self, id: Id, res: i32) -> Step {
+    fn made(&mut self, id: Id, res: i32) -> PathStep {
         if res < 0 && res != -i32::from(Errno::Exist.raw()) {
             return self.failed_on(id, "making", 4, res);
         }
         if res == 0 {
             if let Err(error) = self.sync_made(id) {
-                return Step::Ends(Some(Done::Failed(IoError(error.to_string())))); // alloc: an error.
+                return Ok(Step::Ends(Some(Done::Failed(IoError(error.to_string()))))); // alloc: an error.
             }
         }
         match self.next_parent(id) {
-            Ok(true) => Step::Again,
+            Ok(true) => Ok(Step::Again),
             Ok(false) => {
                 // Every directory made: the request from its start.
-                required!(self.ops.get_mut(id)).phase = OPENING;
-                Step::Again
+                self.ops.get_mut(id).ok_or("request header")?.phase = OPENING;
+                Ok(Step::Again)
             }
-            Err(error) => Step::Ends(Some(Done::Failed(IoError(error.to_string())))), // alloc: an error.
+            Err(error) => Ok(Step::Ends(Some(Done::Failed(IoError(error.to_string()))))), // alloc: an error.
         }
     }
 

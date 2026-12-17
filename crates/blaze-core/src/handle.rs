@@ -218,74 +218,168 @@ impl<'io, Mode> Dir<'io, Mode> {
     }
 }
 
-// Only network handles in this group expose a registered file slot.
-macro_rules! linear_handle {
-    ($(#[$doc:meta])* $handle:ident($id:ident $(, $slot:ident)?)) => {
-        $(#[$doc])*
-        #[blaze::handle]
-        #[blaze::linear]
-        #[derive(Debug)]
-        pub struct $handle<'io> {
-            id: $id<'io>,
-        }
-
-        const _: () = assert!(size_of::<$handle<'_>>() == 8);
-        const _: () = assert!(size_of::<Option<$handle<'_>>>() == 8);
-
-        impl<'io> $handle<'io> {
-            #[inline]
-            pub(crate) const fn from_id(id: $id<'io>) -> Self {
-                Self { id }
-            }
-
-            #[inline]
-            pub const fn id(&self) -> $id<'io> {
-                self.id
-            }
-
-            $(
-                #[inline]
-                pub const fn $slot(&self) -> FixedFileSlot {
-                    self.id.fixed_file_slot()
-                }
-            )?
-
-            #[blaze::consumes]
-            #[inline]
-            pub(crate) const fn into_id(self) -> $id<'io> {
-                self.id
-            }
-        }
-    };
+/// Linear handle to an open stream connection in driver scope `'io`.
+#[blaze::handle]
+#[blaze::linear]
+#[derive(Debug)]
+pub struct Conn<'io> {
+    id: ConnId<'io>,
 }
 
-linear_handle! {
-    /// Linear handle to an open stream connection in driver scope `'io`.
-    Conn(ConnId, fixed_file_slot)
+const _: () = assert!(size_of::<Conn<'_>>() == 8);
+const _: () = assert!(size_of::<Option<Conn<'_>>>() == 8);
+
+impl<'io> Conn<'io> {
+    #[inline]
+    pub(crate) const fn from_id(id: ConnId<'io>) -> Self {
+        Self { id }
+    }
+
+    #[inline]
+    pub const fn id(&self) -> ConnId<'io> {
+        self.id
+    }
+
+    #[inline]
+    pub const fn fixed_file_slot(&self) -> FixedFileSlot {
+        self.id.fixed_file_slot()
+    }
+
+    #[blaze::consumes]
+    #[inline]
+    pub(crate) const fn into_id(self) -> ConnId<'io> {
+        self.id
+    }
 }
 
-linear_handle! {
-    /// Linear handle to a bound stream listener in driver scope `'io`.
-    ///
-    /// Must be consumed via `listener.unlisten()` (emitting [`crate::request::Unlisten`]).
-    Listener(ListenerId, fixed_file_slot)
+/// Linear handle to a bound stream listener in driver scope `'io`.
+///
+/// Must be consumed via `listener.unlisten()` (emitting [`crate::request::Unlisten`]).
+#[blaze::handle]
+#[blaze::linear]
+#[derive(Debug)]
+pub struct Listener<'io> {
+    id: ListenerId<'io>,
 }
 
-linear_handle! {
-    /// Linear handle to a bound datagram socket in driver scope `'io`.
-    Socket(SocketId, fixed_file_slot)
+const _: () = assert!(size_of::<Listener<'_>>() == 8);
+const _: () = assert!(size_of::<Option<Listener<'_>>>() == 8);
+
+impl<'io> Listener<'io> {
+    #[inline]
+    pub(crate) const fn from_id(id: ListenerId<'io>) -> Self {
+        Self { id }
+    }
+
+    #[inline]
+    pub const fn id(&self) -> ListenerId<'io> {
+        self.id
+    }
+
+    #[inline]
+    pub const fn fixed_file_slot(&self) -> FixedFileSlot {
+        self.id.fixed_file_slot()
+    }
+
+    #[blaze::consumes]
+    #[inline]
+    pub(crate) const fn into_id(self) -> ListenerId<'io> {
+        self.id
+    }
 }
 
-linear_handle! {
-    /// Linear handle to a held advisory file lock in driver scope `'io`.
-    ///
-    /// Must be consumed via `lock.unlock()` (emitting [`crate::request::Unlock`]).
-    Lock(LockId)
+/// Linear handle to a bound datagram socket in driver scope `'io`.
+#[blaze::handle]
+#[blaze::linear]
+#[derive(Debug)]
+pub struct Socket<'io> {
+    id: SocketId<'io>,
 }
 
-linear_handle! {
-    /// Linear handle to a spawned child process in driver scope `'io`.
-    Child(ChildId)
+const _: () = assert!(size_of::<Socket<'_>>() == 8);
+const _: () = assert!(size_of::<Option<Socket<'_>>>() == 8);
+
+impl<'io> Socket<'io> {
+    #[inline]
+    pub(crate) const fn from_id(id: SocketId<'io>) -> Self {
+        Self { id }
+    }
+
+    #[inline]
+    pub const fn id(&self) -> SocketId<'io> {
+        self.id
+    }
+
+    #[inline]
+    pub const fn fixed_file_slot(&self) -> FixedFileSlot {
+        self.id.fixed_file_slot()
+    }
+
+    #[blaze::consumes]
+    #[inline]
+    pub(crate) const fn into_id(self) -> SocketId<'io> {
+        self.id
+    }
+}
+
+/// Linear handle to a held advisory file lock in driver scope `'io`.
+///
+/// Must be consumed via `lock.unlock()` (emitting [`crate::request::Unlock`]).
+#[blaze::handle]
+#[blaze::linear]
+#[derive(Debug)]
+pub struct Lock<'io> {
+    id: LockId<'io>,
+}
+
+const _: () = assert!(size_of::<Lock<'_>>() == 8);
+const _: () = assert!(size_of::<Option<Lock<'_>>>() == 8);
+
+impl<'io> Lock<'io> {
+    #[inline]
+    pub(crate) const fn from_id(id: LockId<'io>) -> Self {
+        Self { id }
+    }
+
+    #[inline]
+    pub const fn id(&self) -> LockId<'io> {
+        self.id
+    }
+
+    #[blaze::consumes]
+    #[inline]
+    pub(crate) const fn into_id(self) -> LockId<'io> {
+        self.id
+    }
+}
+
+/// Linear handle to a spawned child process in driver scope `'io`.
+#[blaze::handle]
+#[blaze::linear]
+#[derive(Debug)]
+pub struct Child<'io> {
+    id: ChildId<'io>,
+}
+
+const _: () = assert!(size_of::<Child<'_>>() == 8);
+const _: () = assert!(size_of::<Option<Child<'_>>>() == 8);
+
+impl<'io> Child<'io> {
+    #[inline]
+    pub(crate) const fn from_id(id: ChildId<'io>) -> Self {
+        Self { id }
+    }
+
+    #[inline]
+    pub const fn id(&self) -> ChildId<'io> {
+        self.id
+    }
+
+    #[blaze::consumes]
+    #[inline]
+    pub(crate) const fn into_id(self) -> ChildId<'io> {
+        self.id
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -546,7 +640,7 @@ impl<'io, K, V, P: Planted<HandleTablePlant>> HandleTable<'io, K, V, P> {
     pub(crate) fn fast_forward_gen_to_max(&mut self, handle: Handle<'io, K>) -> Option<Handle<'io, K>> {
         let entry = self.slots.get_mut(slot_index(handle.slot)?)?;
         if matches!(entry.state, SlotState::Live { .. }) && entry.generation == handle.generation {
-            let max = NonZeroU32::new(u32::MAX).unwrap();
+            let max = NonZeroU32::MAX;
             entry.generation = max;
             return Some(Handle::new(handle.slot, max, self.brand));
         }
@@ -732,7 +826,8 @@ mod tests {
 
                 let ops = tape.below(48, "ops");
                 for _ in 0..ops {
-                    let task = TaskId(tape.below(4, "task") as u32);
+                    let [task, ..] = tape.below(4, "task").to_le_bytes();
+                    let task = TaskId(u32::from(task));
                     match tape.below(6, "op") {
                         0 => {
                             // Open a handle for `task`.
@@ -759,8 +854,7 @@ mod tests {
                         1 => {
                             // Close one live handle properly by its owner.
                             if !live.is_empty() {
-                                let idx = (tape.below(live.len() as u64, "close_idx") as usize)
-                                    .min(live.len() - 1);
+                                let idx = tape.index(live.len(), "close_idx");
                                 let (owner, hdl, val) = live.remove_swap(idx);
                                 match table.remove(hdl, owner) {
                                     Ok(got) if got == val => with alloc = alloc { dead.push(hdl) },
@@ -830,8 +924,7 @@ mod tests {
                             // Fast-forward one live slot to u32::MAX (simulating 4B reuses after
                             // earlier generations are already in `dead`) to test slot retirement.
                             if !live.is_empty() {
-                                let idx = (tape.below(live.len() as u64, "ff_idx") as usize)
-                                    .min(live.len() - 1);
+                                let idx = tape.index(live.len(), "ff_idx");
                                 let (owner, hdl, val) = live[idx];
                                 if let Some(max_hdl) = table.fast_forward_gen_to_max(hdl) {
                                     live[idx] = (owner, max_hdl, val);
@@ -860,7 +953,7 @@ mod tests {
                         }
                     }
                 }
-                if table.live_count() != live.len() as u32 {
+                if u32::try_from(live.len()) != Ok(table.live_count()) {
                     result = Err(Broke::Oracle(format!(
                         "live_count {} != model {}",
                         table.live_count(),

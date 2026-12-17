@@ -326,7 +326,7 @@ mod tests {
         }
         let timers = tape.vec(0..=4, "timers", |tape| Duration::from_micros(tape.int_in(0..=40_000u64, "timer us")));
         let mut effects = Vec::new_in(Global);
-        effects.extend(timers.iter().enumerate().map(|(i, after)| Effect::Timer { after: *after, tag: Tag(i as u64) }));
+        effects.extend(timers.iter().enumerate().map(|(i, after)| Effect::Timer { after: *after, tag: Tag(crate::wide_len(i)) }));
         sim.submit(&mut effects);
         let mut taken = Vec::new_in(Global);
         let mut done = Vec::new_in(Global);

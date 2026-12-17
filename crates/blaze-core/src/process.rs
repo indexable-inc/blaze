@@ -12,21 +12,18 @@
 //! driver's loop stuck in a turn, as the daemon's was inside a maintain pass on 72e9a0dd; or its
 //! [`Finish`] dropped unreaped) is named, with what waits for its exit, by whoever asks.
 
-#[allow(
-    unsafe_code,
-    reason = "fork, exec and the calls the child makes before exec, which std cannot make"
+#[cfg_attr(
+    any(target_os = "linux", target_os = "macos"),
+    expect(unsafe_code, reason = "adopt descriptors and pass live argument buffers to vfork or posix_spawn")
 )]
 mod spawn;
 
-#[allow(
-    unsafe_code,
-    reason = "a linked child: copies of inherited descriptors, the group's kill, the macOS exit watch (kqueue)"
-)]
 pub mod linked;
 
 #[cfg(test)]
 mod tests;
 
+use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, cap};
 use blaze_sys::{Errno, Fd, posix::{io::{PollEvents, PollFd}, proc, types::pid_t}};
 use std::{
     fmt, io,
@@ -201,25 +198,26 @@ impl fmt::Display for Unreaped {
 /// Every child started and not yet reaped, oldest first, each with what waits for it and
 /// whether it already exited: a zombie whose waiter is an effect says its driver's loop
 /// stopped polling. Reads each child's state without reaping it.
-pub fn unreaped() -> Vec<Unreaped> {
+/// Release the report with the same allocator that created it.
+pub fn unreaped() -> Result<cap::Vec<Unreaped>, AllocFailure> using alloc: Alloc<'_> {
     let now = Instant::now();
     let listed: Vec<(pid_t, PathBuf, Waiter, Duration)> = (CHILDREN.lock().iter())
         .map(|it| {
             (it.pid, it.program.clone(), it.waiter, now.saturating_duration_since(it.started))
         }) // clone: the program's path, out of the lock, once per report
         .collect(); // alloc: a stall report's list, once per report
-    listed
-        .into_iter()
-        .map(|(pid, program, waiter, age)| {
-            let state = match crate::raw::has_exited(pid) {
-                Ok(true) => State::Exited,
-                Ok(false) => State::Running,
-                Err(error) if error.raw_os_error() == Some(i32::from(Errno::Child.raw())) => State::Gone,
-                Err(error) => State::Unknown(error.raw_os_error().unwrap_or(0)),
-            };
-            Unreaped { pid, program, waiter, age, state }
-        })
-        .collect() // alloc: as above
+    // Query the kernel and call the report allocator only after releasing the list lock.
+    let mut report = LinearGuard::new(cap::Vec::new(), move |v| v.drop_with(alloc));
+    report.try_extend_from_iter(listed.into_iter().map(|(pid, program, waiter, age)| {
+        let state = match crate::raw::has_exited(pid) {
+            Ok(true) => State::Exited,
+            Ok(false) => State::Running,
+            Err(error) if error.raw_os_error() == Some(i32::from(Errno::Child.raw())) => State::Gone,
+            Err(error) => State::Unknown(error.raw_os_error().unwrap_or(0)),
+        };
+        Unreaped { pid, program, waiter, age, state }
+    }))?;
+    Ok(LinearGuard::dismiss(report))
 }
 
 /// A child's place in [`CHILDREN`], held by its [`Finish`]: dropped once [`reap`] took the

@@ -137,7 +137,7 @@ pub(crate) enum Access {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum TablePlant {
     /// The table as it is.
-    #[cfg_attr(not(test), allow(dead_code, reason = "the clean run of descriptors/tests.rs's controls"))]
+    #[cfg(test)]
     None,
     /// A keep compares no forget: a descriptor opened before a forget of its name is kept after
     /// it, so a read after the driver's change reads the file the change replaced.

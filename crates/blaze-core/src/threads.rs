@@ -60,36 +60,6 @@ const CONNECTIONS: u32 = 1 << 20;
 #[cfg(windows)]
 const UNIX_ONLY: &str = "processes and sockets are built on Unix only; Windows' are lane usercode's (AppContainer and job objects)";
 
-// The driver handles these directly. Shared by both file dispatch paths.
-macro_rules! driver_effects {
-    () => {
-        Effect::Timer { .. }
-        | Effect::Watch { .. }
-        | Effect::Journal { .. }
-        | Effect::Unwatch { .. }
-        | Effect::Flush { .. }
-        | Effect::Spawn { .. }
-        | Effect::Kill { .. }
-        | Effect::Listen { .. }
-        | Effect::Unlisten { .. }
-        | Effect::Connect { .. }
-        | Effect::Recv { .. }
-        | Effect::Send { .. }
-        | Effect::Hangup { .. }
-        | Effect::Pressure { .. }
-        | Effect::Bind { .. }
-        | Effect::SendTo { .. }
-        | Effect::RecvFrom { .. }
-        | Effect::Unbind { .. }
-        | Effect::Resolve { .. }
-        | Effect::ReadStdin { .. }
-        | Effect::WriteOut { .. }
-        | Effect::Now { .. }
-        | Effect::Random { .. }
-        | Effect::Roots { .. }
-    };
-}
-
 /// Values in slots of their own, each named by a [`Tag`] and by a generational handle: what a
 /// driver keeps of the spawns, watches and listens in flight. A handle of one removed, or
 /// replaced by another of its tag, names nothing.
@@ -248,7 +218,7 @@ pub(crate) mod tagged {
                             "seed {seed} step {step}"
                         ),
                         _ if !ids.is_empty() => {
-                            let id = ids[rng.below(ids.len() as u64) as usize];
+                            let id = ids[rng.index(ids.len())];
                             let live = tagged.by_id(id).map(|(tag, &value)| (tag, value));
                             if let Some((tag, value)) = live {
                                 assert_eq!(
@@ -1211,72 +1181,6 @@ pub(crate) fn run(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result
     done
 }
 
-// Shared by the dispatcher and the outlined handlers so that a new effect
-// must be assigned explicitly and cannot silently fall through a handler.
-macro_rules! read_effects {
-    () => {
-        Effect::ReadAll { .. }
-        | Effect::ReadLink { .. }
-        | Effect::Read { .. }
-        | Effect::ReadInto { .. }
-        | Effect::ReadMany { .. }
-    };
-}
-
-macro_rules! write_effects {
-    () => {
-        Effect::WriteFrom { .. }
-        | Effect::Append { .. }
-        | Effect::Sync { .. }
-        | Effect::SyncExisting { .. }
-        | Effect::SyncDir { .. }
-        | Effect::Barrier { .. }
-        | Effect::WriteBack { .. }
-        | Effect::Truncate { .. }
-        | Effect::TruncateExisting { .. }
-        | Effect::Allocate { .. }
-        | Effect::Discard { .. }
-        | Effect::Write { .. }
-        | Effect::WriteUnsynced { .. }
-        | Effect::WriteAt { .. }
-        | Effect::WriteMany { .. }
-    };
-}
-
-macro_rules! metadata_effects {
-    () => {
-        Effect::Rename { .. }
-        | Effect::RenameUnsynced { .. }
-        | Effect::Swap { .. }
-        | Effect::Mode { .. }
-        | Effect::Seal { .. }
-        | Effect::Private { .. }
-        | Effect::Times { .. }
-        | Effect::Clone { .. }
-        | Effect::CopyData { .. }
-        | Effect::Prewarm { .. }
-        | Effect::ReadAdvise { .. }
-        | Effect::Link { .. }
-        | Effect::Stat { .. }
-        | Effect::Lstat { .. }
-    };
-}
-
-macro_rules! directory_effects {
-    () => {
-        Effect::Stamp { .. }
-        | Effect::Entries { .. }
-        | Effect::List { .. }
-        | Effect::Remove { .. }
-        | Effect::MakeDir { .. }
-        | Effect::RemoveDir { .. }
-        | Effect::Ancestors { .. }
-        | Effect::Above { .. }
-        | Effect::Map { .. }
-        | Effect::MapWrite { .. }
-    };
-}
-
 /// The names `effect` changes what is under: whose kept descriptors no longer read what the
 /// name holds. A write in place (`WriteAt`, `WriteFrom`) changes the bytes of the inode a
 /// descriptor reads, which it then reads too, so it closes none.
@@ -1299,8 +1203,35 @@ pub(crate) fn changes(effect: &Effect) -> [Option<crate::FileName>; 2] {
         Effect::Clone { to, .. } | Effect::CopyData { to, .. } | Effect::Link { to, .. } => {
             [Some(to.share()), None]
         }
-        read_effects!()
-        | driver_effects!()
+        Effect::ReadAll { .. }
+        | Effect::ReadLink { .. }
+        | Effect::Read { .. }
+        | Effect::ReadInto { .. }
+        | Effect::ReadMany { .. }
+        | Effect::Timer { .. }
+        | Effect::Watch { .. }
+        | Effect::Journal { .. }
+        | Effect::Unwatch { .. }
+        | Effect::Flush { .. }
+        | Effect::Spawn { .. }
+        | Effect::Kill { .. }
+        | Effect::Listen { .. }
+        | Effect::Unlisten { .. }
+        | Effect::Connect { .. }
+        | Effect::Recv { .. }
+        | Effect::Send { .. }
+        | Effect::Hangup { .. }
+        | Effect::Pressure { .. }
+        | Effect::Bind { .. }
+        | Effect::SendTo { .. }
+        | Effect::RecvFrom { .. }
+        | Effect::Unbind { .. }
+        | Effect::Resolve { .. }
+        | Effect::ReadStdin { .. }
+        | Effect::WriteOut { .. }
+        | Effect::Now { .. }
+        | Effect::Random { .. }
+        | Effect::Roots { .. }
         | Effect::Lock { .. }
         | Effect::Unlock { .. }
         | Effect::WriteFrom { .. }
@@ -1476,27 +1407,6 @@ fn part_error(part: &crate::ReadPart, error: &io::Error) -> IoError {
 
 fn run_kept(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done> {
     match effect {
-        read_effects!() => run_kept_read(root, kept, effect),
-
-        write_effects!() => run_kept_write(root, effect),
-
-        metadata_effects!() => run_kept_meta(root, effect),
-
-        directory_effects!() => run_kept_dir_map(root, effect),
-
-        Effect::Lock { .. } | Effect::Unlock { .. } => {
-            Err(io::Error::other("file locks are kept by the driver, which takes each as it is asked for"))
-        }
-        driver_effects!() => Err(io::Error::other(
-            "timers, watches, processes, sockets, the standard streams, the clock and \
-             randomness are kept by the driver",
-        )),
-    }
-}
-
-#[inline(never)]
-fn run_kept_read(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<Done> {
-    match effect {
         Effect::ReadAll { file, .. } => match at(root, &file, |path| std::fs::read(path)) {
             Ok(bytes) => Ok(Done::Read(bytes)),
             // alloc: none, an empty read.
@@ -1528,18 +1438,6 @@ fn run_kept_read(root: &Path, kept: &Descriptors, effect: Effect) -> io::Result<
             })?;
             Ok(Done::ReadMany(parts))
         }
-        write_effects!()
-        | metadata_effects!()
-        | directory_effects!()
-        | driver_effects!()
-        | Effect::Lock { .. }
-        | Effect::Unlock { .. } => Err(io::Error::other("unexpected effect dispatched to run_kept_read")),
-    }
-}
-
-#[inline(never)]
-fn run_kept_write(root: &Path, effect: Effect) -> io::Result<Done> {
-    match effect {
         Effect::WriteFrom { file, at: offset, from, cache, .. } => {
             let span = crate::spans::resolve(&from, &file, offset, cache, "a write from memory to")
                 // alloc: an error path.
@@ -1615,18 +1513,6 @@ fn run_kept_write(root: &Path, effect: Effect) -> io::Result<Done> {
             Ok(Done::WrittenMany { bytes })
         })
         .map_err(|error| named(&file, &error)),
-        read_effects!()
-        | metadata_effects!()
-        | directory_effects!()
-        | driver_effects!()
-        | Effect::Lock { .. }
-        | Effect::Unlock { .. } => Err(io::Error::other("unexpected effect dispatched to run_kept_write")),
-    }
-}
-
-#[inline(never)]
-fn run_kept_meta(root: &Path, effect: Effect) -> io::Result<Done> {
-    match effect {
         Effect::Rename { from, to, .. } => at(root, &from, |from| {
             at(root, &to, |to| fs::rename(from, to))?;
             Ok(Done::Renamed)
@@ -1680,18 +1566,6 @@ fn run_kept_meta(root: &Path, effect: Effect) -> io::Result<Done> {
         Effect::Lstat { file, .. } => {
             Ok(Done::Stat(at(root, &file, |path| fs::stat(path, false))?))
         }
-        read_effects!()
-        | write_effects!()
-        | directory_effects!()
-        | driver_effects!()
-        | Effect::Lock { .. }
-        | Effect::Unlock { .. } => Err(io::Error::other("unexpected effect dispatched to run_kept_meta")),
-    }
-}
-
-#[inline(never)]
-fn run_kept_dir_map(root: &Path, effect: Effect) -> io::Result<Done> {
-    match effect {
         #[cfg(unix)]
         Effect::Stamp { files, .. } => {
             crate::journal::stamp_rows(&files)?;
@@ -1735,12 +1609,36 @@ fn run_kept_dir_map(root: &Path, effect: Effect) -> io::Result<Done> {
         Effect::Stamp { .. } | Effect::Entries { .. } => {
             Err(io::Error::other("stamps and entries require Unix or Windows"))
         }
-        read_effects!()
-        | write_effects!()
-        | metadata_effects!()
-        | driver_effects!()
-        | Effect::Lock { .. }
-        | Effect::Unlock { .. } => Err(io::Error::other("unexpected effect dispatched to run_kept_dir_map")),
+        Effect::Lock { .. } | Effect::Unlock { .. } => {
+            Err(io::Error::other("file locks are kept by the driver, which takes each as it is asked for"))
+        }
+        Effect::Timer { .. }
+        | Effect::Watch { .. }
+        | Effect::Journal { .. }
+        | Effect::Unwatch { .. }
+        | Effect::Flush { .. }
+        | Effect::Spawn { .. }
+        | Effect::Kill { .. }
+        | Effect::Listen { .. }
+        | Effect::Unlisten { .. }
+        | Effect::Connect { .. }
+        | Effect::Recv { .. }
+        | Effect::Send { .. }
+        | Effect::Hangup { .. }
+        | Effect::Pressure { .. }
+        | Effect::Bind { .. }
+        | Effect::SendTo { .. }
+        | Effect::RecvFrom { .. }
+        | Effect::Unbind { .. }
+        | Effect::Resolve { .. }
+        | Effect::ReadStdin { .. }
+        | Effect::WriteOut { .. }
+        | Effect::Now { .. }
+        | Effect::Random { .. }
+        | Effect::Roots { .. } => Err(io::Error::other(
+            "timers, watches, processes, sockets, the standard streams, the clock and \
+             randomness are kept by the driver",
+        )),
     }
 }
 

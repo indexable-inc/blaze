@@ -206,7 +206,7 @@ mod tests {
     fn spawn(script: &str) -> pid_t {
         let mut command = std::process::Command::new("/bin/sh");
         command.args(["-c", script]).env_clear().stdout(std::process::Stdio::piped());
-        command.spawn().unwrap().id() as pid_t
+        pid_t::try_from(command.spawn().unwrap().id()).expect("macOS child PID fits pid_t")
     }
 
     /// Waits for it to exit, stops the watch, then reaps it, as a driver does.

@@ -36,7 +36,7 @@ use std::{
     sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
 };
 
-use blaze_own::LenIdx as _;
+use blaze_own::{Alloc, LenIdx as _, cap};
 
 use crate::{Cache, FileName, IoError};
 
@@ -547,10 +547,13 @@ pub fn written_from(
     file: &FileName,
     at: u64,
     cache: Cache,
-) -> Result<Vec<u8>, IoError> {
+) -> Result<cap::Vec<u8>, IoError>
+using alloc: Alloc<'_>
+{
     let resolved = resolve(span, file, at, cache, "writing")?;
     // alloc: a model's driver keeps the bytes as its file's change; never a build's path.
-    Ok(resolved.with(<[u8]>::to_vec))
+    resolved.with(|bytes| with alloc = alloc { cap::Vec::try_from_slice(bytes) })
+        .map_err(|why| refusal(span, file, at, "writing", format_args!("copying span: {why:?}")))
 }
 
 /// Why [`resolve`] refused `span` of the effect `what` of `file` at `at`.
@@ -622,31 +625,40 @@ impl Memory {
         offset <= self.len() && len <= self.len() - offset
     }
 
-    /// Copy into `into`. Panics if the range is outside this memory.
-    pub fn read(&self, offset: usize, into: &mut [u8]) {
-        assert!(self.contains(offset, into.len()), "a read past the memory's end");
+    /// Copy into `into`, refusing a range outside this memory before touching either buffer.
+    pub fn read(&self, offset: usize, into: &mut [u8]) -> Result<(), IoError> {
+        if !self.contains(offset, into.len()) {
+            return Err(IoError(format!("read {} bytes at {offset} outside {self:?}", into.len())));
+        }
         // SAFETY: inside the allocation (checked), and by `Memory::new`'s contract no driver
         // writes these bytes during the call; the slice ends with it.
         let bytes = unsafe { core::slice::from_raw_parts(self.allocation.at.as_ptr().add(offset), into.len()) };
         into.copy_from_slice(bytes);
+        Ok(())
     }
 
-    /// Copy `bytes` at `offset`. Panics if the range is outside this memory.
-    pub fn write(&mut self, offset: usize, bytes: &[u8]) {
-        assert!(self.contains(offset, bytes.len()), "a write past the memory's end");
+    /// Copy `bytes` at `offset`, refusing a range outside this memory before writing.
+    pub fn write(&mut self, offset: usize, bytes: &[u8]) -> Result<(), IoError> {
+        if !self.contains(offset, bytes.len()) {
+            return Err(IoError(format!("write {} bytes at {offset} outside {self:?}", bytes.len())));
+        }
         // SAFETY: as in `read`, and `&mut self` is the one borrow of the memory here.
         let into =
             unsafe { core::slice::from_raw_parts_mut(self.allocation.at.as_ptr().add(offset), bytes.len()) };
         into.copy_from_slice(bytes);
+        Ok(())
     }
 
     /// `len` bytes at `offset` set to `byte`: memory given back to the system and not to be read
-    /// (the pool's DST poisons evicted pages with `0xDB`). Panics if the range is outside this memory.
-    pub fn fill(&mut self, offset: usize, len: usize, byte: u8) {
-        assert!(self.contains(offset, len), "a fill past the memory's end");
+    /// (the pool's DST poisons evicted pages with `0xDB`). Refuses a range outside this memory.
+    pub fn fill(&mut self, offset: usize, len: usize, byte: u8) -> Result<(), IoError> {
+        if !self.contains(offset, len) {
+            return Err(IoError(format!("fill {len} bytes at {offset} outside {self:?}")));
+        }
         // SAFETY: as in `write`.
         let into = unsafe { core::slice::from_raw_parts_mut(self.allocation.at.as_ptr().add(offset), len) };
         into.fill(byte);
+        Ok(())
     }
 }
 
@@ -673,7 +685,7 @@ mod tests {
 
     #[test]
     fn positional_ranges_include_the_exclusive_end() {
-        let max = i64::MAX as u64;
+        let max = u64::try_from(i64::MAX).unwrap();
         assert!(crate::valid_positional_span(max, 0));
         assert!(crate::valid_positional_span(max - 1, 1));
         assert!(!crate::valid_positional_span(max, 1));
@@ -701,14 +713,28 @@ mod tests {
 
     #[test]
     fn wrapping_byte_ranges_are_refused_before_pointer_arithmetic() {
+        use blaze_own::{DropWith, LinearGuard, testing::heap};
+
         // SAFETY: no effect touches the memory.
-        let memory = unsafe { Memory::new("small", 8) }.unwrap();
+        let mut memory = unsafe { Memory::new("small", 8) }.unwrap();
         let span = memory.span(u64::MAX, 2);
         let why = resolve(&span, &name("pool/file"), 0, Cache::Kept, "read").unwrap_err();
         assert!(why.0.contains("past the region's end"), "{why}");
-        assert!(!memory.contains(usize::MAX, 2));
-        assert!(!memory.contains(2, usize::MAX));
-        assert!(memory.contains(8, 0));
+        let mut into = [1; 2];
+        assert!(memory.read(usize::MAX, &mut into).is_err());
+        assert_eq!(into, [1; 2]);
+        assert!(memory.write(7, &into).is_err());
+        assert!(memory.fill(2, usize::MAX, 1).is_err());
+        memory.fill(8, 0, 1).unwrap();
+        memory.read(6, &mut into).unwrap();
+        assert_eq!(into, [0; 2]);
+        memory.write(6, &[3, 4]).unwrap();
+        let alloc = heap().alloc();
+        let copied = with alloc = alloc {
+            written_from(&memory.span(6, 2), &name("pool/file"), 0, Cache::Kept).unwrap()
+        };
+        let copied = LinearGuard::new(copied, move |v| v.drop_with(alloc));
+        assert_eq!(copied.as_slice(), &[3, 4]);
     }
 
     /// A span resolves only while its region is registered and only inside it; one given back
@@ -717,25 +743,27 @@ mod tests {
     #[test]
     fn a_span_resolves_only_inside_a_live_region() {
         let file = name("pool/pack-1");
+        let block = usize::try_from(DIRECT_ALIGN).unwrap();
+        let len = u32::try_from(DIRECT_ALIGN).unwrap();
         // SAFETY: no effect is asked on its spans.
-        let memory = unsafe { Memory::new("test memory", 3 * DIRECT_ALIGN as usize) }.unwrap();
-        let span = memory.span(DIRECT_ALIGN, DIRECT_ALIGN as u32);
+        let memory = unsafe { Memory::new("test memory", 3 * block) }.unwrap();
+        let span = memory.span(DIRECT_ALIGN, len);
         let resolved = resolve(&span, &file, 0, Cache::Kept, "read into").unwrap();
-        assert_eq!(resolved.len(), DIRECT_ALIGN as usize);
+        assert_eq!(resolved.len(), block);
         assert!(resolve(&span, &file, 0, Cache::Bypassed, "read into").is_ok());
-        let odd = memory.span(1, DIRECT_ALIGN as u32);
+        let odd = memory.span(1, len);
         assert!(resolve(&odd, &file, 0, Cache::Kept, "read into").is_ok());
         let why = resolve(&odd, &file, 0, Cache::Bypassed, "read into").unwrap_err();
         assert!(why.0.contains("DIRECT_ALIGN") && why.0.contains("pool/pack-1"), "{why}");
         assert!(resolve(&span, &file, 1, Cache::Bypassed, "read into").is_err());
-        let past = memory.span(2 * DIRECT_ALIGN, DIRECT_ALIGN as u32 + 1);
+        let past = memory.span(2 * DIRECT_ALIGN, len + 1);
         let why = resolve(&past, &file, 0, Cache::Kept, "read into").unwrap_err();
         assert!(why.0.contains("past the region's end") && why.0.contains("test memory"), "{why}");
         drop(memory);
         let why = resolve(&span, &file, 0, Cache::Kept, "read into").unwrap_err();
         assert!(why.0.contains("not registered"), "{why}");
         // SAFETY: as above.
-        let again = unsafe { Memory::new("another", DIRECT_ALIGN as usize * 4) }.unwrap();
+        let again = unsafe { Memory::new("another", block * 4) }.unwrap();
         assert!(resolve(&span, &file, 0, Cache::Kept, "read into").is_err());
         drop(again);
     }
@@ -757,13 +785,14 @@ mod tests {
     #[test]
     fn two_hundred_regions_register_at_once() {
         let file = name("pool/pack-1");
-        let block = DIRECT_ALIGN as usize;
+        let block = usize::try_from(DIRECT_ALIGN).unwrap();
+        let len = u32::try_from(DIRECT_ALIGN).unwrap();
         // SAFETY: no effect is asked on their spans.
         let held: Vec<Memory> =
             (0..200).map(|_| unsafe { Memory::new("one of many", block) }.unwrap()).collect();
         assert!(Spans::registered() >= 200);
-        assert!(held.iter().any(|it| it.region().slot as usize >= CHUNK), "none past a chunk");
-        let spans: Vec<Span> = held.iter().map(|it| it.span(0, block as u32)).collect();
+        assert!(held.iter().any(|it| usize::try_from(it.region().slot).unwrap() >= CHUNK), "none past a chunk");
+        let spans: Vec<Span> = held.iter().map(|it| it.span(0, len)).collect();
         let mut addrs: Vec<u64> = spans
             .iter()
             .map(|span| resolve(span, &file, 0, Cache::Kept, "read into").unwrap().addr())

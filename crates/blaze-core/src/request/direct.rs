@@ -15,14 +15,14 @@
 use core::fmt;
 use core::ops::{BitAnd, BitOr};
 
-use blaze_machine::{Batch, BatchReady, Chain, ChainOutcome, Handler, Perform};
+use blaze_machine::{Batch, BatchReady, Chain, Handler, Perform, Request};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{Alloc, Brand, DropWith, FixedVec, LinearGuard, Share, cap::Vec, replace_linear};
 
-use super::{OpenFileEntry, OsError, OsErrorKind, Path, PathBuf, fmt_into, resolve_path};
+use super::{FileOps, OpenFileEntry, OsError, OsErrorKind, Path, PathBuf, fmt_into, resolve_path};
 
 use crate::handle::{
-    Dir, DirKind, ExitKind, File, FileKind, FixedFileSlot, Flushed, HandleError, HandleTable,
+    Dir, DirKind, ExitKind, File, FileId, FileKind, FixedFileSlot, Flushed, HandleError, HandleTable,
     HandleTableOpts, LeakedHandles, ReadOnly, ReadWrite, TaskId, Unflushed,
 };
 use crate::request::{
@@ -1164,6 +1164,47 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
     }
 
     #[inline(never)]
+    fn exec_stat(
+        &mut self,
+        req: Stat<'io>,
+    ) -> Result<Result<Option<Meta>, FsError>, DirectFsHandlerError> {
+        let Stat { dir, path } = req;
+        let base = match self.dirs.get(dir.id()) {
+            Ok(d) => d.share(),
+            Err(e) => return Ok(Err(FsError::StaleHandle(e))),
+        };
+        let full_path = resolve_path(&base, &path);
+        Ok(self.backend.stat(&full_path))
+    }
+
+    #[inline(never)]
+    fn exec_batch_stat<const CAP: usize>(
+        &mut self,
+        batch: Batch<Stat<'io>, CAP>,
+    ) -> Result<
+        blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP>,
+        DirectFsHandlerError,
+    > {
+        let mut ready: blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP> =
+            blaze_machine::FixedVec::new();
+        let items = super::handler::indexed_stats(batch).map_err(DirectFsHandlerError::TableFull)?;
+        for (index, req) in items {
+            let answer = self.exec_stat(req)?;
+            ready.push(BatchReady { index, answer })
+                .map_err(super::handler::batch_full).map_err(DirectFsHandlerError::TableFull)?;
+        }
+        Ok(ready)
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend> FileOps<'io> for DirectFsHandler<'io, 'b, B> {
+    type Failure = DirectFsHandlerError;
+
+    fn remove_file(&mut self, file: FileId<'io>) -> Result<(), HandleError> {
+        self.files.remove(file, self.task).map(|_| ())
+    }
+
+    #[inline(never)]
     fn exec_write_from<'a>(
         &mut self,
         req: WriteFrom<'io, 'a>,
@@ -1236,41 +1277,227 @@ impl<'io, 'b, B: DirectFsBackend> DirectFsHandler<'io, 'b, B> {
         };
         Ok(self.backend.sync_dir(&dir_name))
     }
+}
 
-    #[inline(never)]
-    fn exec_stat(
+// Keep these impls concrete. Other crates implement Handler for their own
+// requests on this handler, including blaze-world's StoredFileFetchReq.
+impl<'io, 'b, B: DirectFsBackend> Handler<OpenWrite<'io>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
         &mut self,
-        req: Stat<'io>,
-    ) -> Result<Result<Option<Meta>, FsError>, DirectFsHandlerError> {
-        let Stat { dir, path } = req;
-        let base = match self.dirs.get(dir.id()) {
-            Ok(d) => d.share(),
-            Err(e) => return Ok(Err(FsError::StaleHandle(e))),
-        };
-        let full_path = resolve_path(&base, &path);
-        Ok(self.backend.stat(&full_path))
-    }
-
-    fs_chain_methods!('io, DirectFsHandlerError);
-
-    #[inline(never)]
-    fn exec_batch_stat<const CAP: usize>(
-        &mut self,
-        batch: Batch<Stat<'io>, CAP>,
-    ) -> Result<
-        blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP>,
-        DirectFsHandlerError,
-    > {
-        let mut ready: blaze_machine::FixedVec<BatchReady<Result<Option<Meta>, FsError>>, CAP> =
-            blaze_machine::FixedVec::new();
-        let items = super::handler::indexed_stats(batch).map_err(DirectFsHandlerError::TableFull)?;
-        for (index, req) in items {
-            let answer = self.exec_stat(req)?;
-            ready.push(BatchReady { index, answer })
-                .map_err(super::handler::batch_full).map_err(DirectFsHandlerError::TableFull)?;
-        }
-        Ok(ready)
+        #[blaze::consumes] request: OpenWrite<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<OpenWrite<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_open_write(request)?;
+        Ok(deliver(Perform::Answered(answer)))
     }
 }
 
-impl_fs_handlers!(DirectFsHandler, 'b, B: DirectFsBackend, DirectFsHandlerError);
+impl<'io, 'b, B: DirectFsBackend> Handler<OpenRead<'io>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: OpenRead<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<OpenRead<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_open_read(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend> Handler<Close<'io>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: Close<'io>) -> Result<(), Self::Error> {
+        self.remove_file(req.into_file()).map_err(Self::Error::TableFull)
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Close<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Close<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_close(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'b, B: DirectFsBackend> Handler<ReadInto<'io, 'a>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: ReadInto<'io, 'a>) -> Result<(), Self::Error> {
+        req.into_parts().2.release();
+        Ok(())
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: ReadInto<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<ReadInto<'io, 'a> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_read_into(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'b, B: DirectFsBackend> Handler<WriteFrom<'io, 'a>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: WriteFrom<'io, 'a>) -> Result<(), Self::Error> {
+        let WriteFrom { buf, .. } = req;
+        buf.release();
+        Ok(())
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: WriteFrom<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<WriteFrom<'io, 'a> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_write_from(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend> Handler<Flush<'io>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: Flush<'io>) -> Result<(), Self::Error> {
+        let Flush { file } = req;
+        self.discard(file.close())
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Flush<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Flush<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_flush(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend> Handler<RenameFlushed<'io>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: RenameFlushed<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<RenameFlushed<'io> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_rename_flushed(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend> Handler<SyncDir<'io>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: SyncDir<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<SyncDir<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_sync_dir(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend> Handler<Stat<'io>> for DirectFsHandler<'io, 'b, B> {
+    type Error = DirectFsHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Stat<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Stat<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_stat(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'b, B: DirectFsBackend> Handler<Chain<WriteFrom<'io, 'a>, Flush<'io>>>
+    for DirectFsHandler<'io, 'b, B>
+{
+    type Error = DirectFsHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: Chain<WriteFrom<'io, 'a>, Flush<'io>>) -> Result<(), Self::Error> {
+        let (WriteFrom { buf, .. }, flush) = req.split();
+        buf.release();
+        self.discard(flush)
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Chain<WriteFrom<'io, 'a>, Flush<'io>>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<Chain<WriteFrom<'io, 'a>, Flush<'io>> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_chain_write_flush(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend> Handler<Chain<Flush<'io>, SyncDir<'io>>>
+    for DirectFsHandler<'io, 'b, B>
+{
+    type Error = DirectFsHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: Chain<Flush<'io>, SyncDir<'io>>) -> Result<(), Self::Error> {
+        let (flush, sync) = req.split();
+        let _ = sync.into_dir();
+        self.discard(flush)
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Chain<Flush<'io>, SyncDir<'io>>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<Chain<Flush<'io>, SyncDir<'io>> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_chain_flush_sync_dir(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend> Handler<Chain<RenameFlushed<'io>, SyncDir<'io>>>
+    for DirectFsHandler<'io, 'b, B>
+{
+    type Error = DirectFsHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Chain<RenameFlushed<'io>, SyncDir<'io>>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<Chain<RenameFlushed<'io>, SyncDir<'io>> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_chain_rename_sync_dir(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'b, B: DirectFsBackend, const CAP: usize> Handler<Batch<Stat<'io>, CAP>>
+    for DirectFsHandler<'io, 'b, B>
+{
+    type Error = DirectFsHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Batch<Stat<'io>, CAP>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<Batch<Stat<'io>, CAP> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_batch_stat(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}

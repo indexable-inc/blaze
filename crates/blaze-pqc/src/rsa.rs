@@ -654,7 +654,11 @@ pub struct RsaSigningKey {
     pub_key_der_len: usize,
 }
 
-redacted_debug!(RsaSigningKey);
+impl core::fmt::Debug for RsaSigningKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("RsaSigningKey([REDACTED])")
+    }
+}
 
 impl RsaSigningKey {
     /// Parse a PKCS#1 DER `RSAPrivateKey`.

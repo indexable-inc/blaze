@@ -9,12 +9,12 @@
 
 use core::fmt;
 
-use blaze_machine::{Batch, BatchReady, Chain, ChainOutcome, Handler, Perform};
+use blaze_machine::{Batch, BatchReady, Chain, Handler, Perform, Request};
 use blaze_own::{Alloc, Brand, DropWith, FixedVec, LinearGuard, Share, cap::Vec, replace_linear};
 
-use super::{DriverVec, OpenFileEntry, fmt_into, resolve_path};
+use super::{DriverVec, FileOps, OpenFileEntry, fmt_into, resolve_path};
 use crate::handle::{
-    Conn as ConnHandle, ConnKind, Dir, DirKind, ExitKind, File, FileKind, Flushed, HandleError,
+    Conn as ConnHandle, ConnKind, Dir, DirKind, ExitKind, File, FileId, FileKind, Flushed, HandleError,
     HandleTable, HandleTableOpts, LeakedHandles, Listener, ListenerKind, Lock as LockHandle,
     LockKind, ReadOnly, ReadWrite, SocketKind, TaskId, Unflushed,
 };
@@ -584,88 +584,6 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     }
 
     #[inline(never)]
-    fn exec_write_from<'a>(
-        &mut self,
-        req: WriteFrom<'io, 'a>,
-    ) -> Result<Result<DmaBuf<'a>, BufError<'a, FsError>>, DriverHandlerError> {
-        let WriteFrom { file, at, buf } = req;
-        let path = match self.files.get(file) {
-            Ok(entry) if entry.writable => entry.path.share(),
-            Ok(entry) => {
-                return Ok(Err(BufError {
-                    buf,
-                    error: FsError::Io {
-                        path: Some(entry.path.share()),
-                        message: "file handle is read-only".into(),
-                    },
-                }));
-            }
-            Err(e) => return Ok(Err(BufError { buf, error: FsError::StaleHandle(e) })),
-        };
-        let tag = self.alloc_tag();
-        let mut payload = DriverVec::default();
-        payload.extend_from_slice(buf.as_slice());
-        let effect = Effect::WriteAt { file: path.share(), at: at.0, bytes: payload, tag };
-        let done = match self.run_effect(effect) {
-            Ok(done) => done,
-            Err(e) => {
-                buf.release();
-                return Err(e);
-            }
-        };
-        match done {
-            Done::Written => Ok(Ok(buf)),
-            Done::Failed(e) => Ok(Err(BufError { buf, error: Self::map_io_err(path, e) })),
-            other => Ok(Err(BufError {
-                buf,
-                error: FsError::Io {
-                    path: Some(path),
-                    message: fmt_into(format_args!("unexpected WriteFrom completion: {other:?}")),
-                },
-            })),
-        }
-    }
-
-    #[inline(never)]
-    fn exec_flush(
-        &mut self,
-        req: Flush<'io>,
-    ) -> Result<
-        Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
-        DriverHandlerError,
-    > {
-        let Flush { file } = req;
-        let path = match self.files.get(file.id()) {
-            Ok(entry) => entry.path.share(),
-            Err(e) => return Ok(Err((file, FsError::StaleHandle(e)))),
-        };
-        let tag = self.alloc_tag();
-        let done = match self.run_effect(Effect::SyncExisting { file: path.share(), tag }) {
-            Ok(done) => done,
-            Err(e) => {
-                let _ = self.files.remove(file.into_id(), self.task);
-                return Err(e);
-            }
-        };
-        match done {
-            Done::Synced => {
-                let id = file.into_id();
-                let flushed = File::<Flushed>::from_id(id);
-                let proof = FlushedProof { path };
-                Ok(Ok((flushed, proof)))
-            }
-            Done::Failed(e) => Ok(Err((file, Self::map_io_err(path, e)))),
-            other => Ok(Err((
-                file,
-                FsError::Io {
-                    path: Some(path),
-                    message: fmt_into(format_args!("unexpected SyncExisting completion: {other:?}")),
-                },
-            ))),
-        }
-    }
-
-    #[inline(never)]
     fn exec_read_all<'a>(
         &mut self,
         req: ReadAll<'io, 'a>,
@@ -745,28 +663,6 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
     }
 
     #[inline(never)]
-    fn exec_rename_flushed(
-        &mut self,
-        req: RenameFlushed<'io>,
-    ) -> Result<Result<(), FsError>, DriverHandlerError> {
-        let RenameFlushed { dir, flushed, to } = req;
-        let base = match self.dirs.get(dir.id()) {
-            Ok(d) => d.share(),
-            Err(e) => return Ok(Err(FsError::StaleHandle(e))),
-        };
-        let to_full = resolve_path(&base, &to);
-        let tag = self.alloc_tag();
-        match self.run_effect(Effect::Rename { from: flushed.path, to: to_full.share(), tag })? {
-            Done::Renamed => Ok(Ok(())),
-            Done::Failed(e) => Ok(Err(Self::map_io_err(to_full, e))),
-            other => Ok(Err(FsError::Io {
-                path: Some(to_full),
-                message: fmt_into(format_args!("unexpected Rename completion: {other:?}")),
-            })),
-        }
-    }
-
-    #[inline(never)]
     fn exec_rename_unsynced(
         &mut self,
         req: RenameUnsynced<'io>,
@@ -789,27 +685,6 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
             other => Ok(Err(FsError::Io {
                 path: Some(to_full),
                 message: fmt_into(format_args!("unexpected RenameUnsynced completion: {other:?}")),
-            })),
-        }
-    }
-
-    #[inline(never)]
-    fn exec_sync_dir(
-        &mut self,
-        req: SyncDir<'io>,
-    ) -> Result<Result<(), FsError>, DriverHandlerError> {
-        let dir = req.into_dir();
-        let dir_name = match self.dirs.get(dir.id()) {
-            Ok(d) => d.share(),
-            Err(e) => return Ok(Err(FsError::StaleHandle(e))),
-        };
-        let tag = self.alloc_tag();
-        match self.run_effect(Effect::SyncDir { dir: dir_name.share(), tag })? {
-            Done::Synced => Ok(Ok(())),
-            Done::Failed(e) => Ok(Err(Self::map_dir_err(dir_name, e))),
-            other => Ok(Err(FsError::Io {
-                path: dir_name.name().map(Share::share),
-                message: fmt_into(format_args!("unexpected SyncDir completion: {other:?}")),
             })),
         }
     }
@@ -1368,8 +1243,6 @@ impl<'io, 'd, D: Driver> DriverHandler<'io, 'd, D> {
         }
     }
 
-    fs_chain_methods!('io, DriverHandlerError);
-
     #[inline(never)]
     fn exec_batch_stat<const CAP: usize>(
         &mut self,
@@ -1524,27 +1397,663 @@ impl<'io, 'sim> DriverHandler<'io, 'sim, Sim> {
     }
 }
 
-impl_fs_handlers!(DriverHandler, 'd, D: Driver, DriverHandlerError);
-impl_net_handlers!(DriverHandler, 'd, D: Driver, DriverHandlerError);
+impl<'io, 'd, D: Driver> FileOps<'io> for DriverHandler<'io, 'd, D> {
+    type Failure = DriverHandlerError;
 
-impl_request_handlers! {
-    DriverHandler, 'd, D: Driver, DriverHandlerError;
-    [] Read<'io> => Result<&'_ [u8], FsError>, exec_read;
-    ['a] ReadAll<'io, 'a> => Result<FilledBuf<'a>, BufError<'a, FsError>>, exec_read_all;
-    [] RenameUnsynced<'io> => Result<(), FsError>, exec_rename_unsynced;
-    [] List<'io> => Result<Listing, FsError>, exec_list;
-    [] Remove<'io> => Result<(), FsError>, exec_remove;
-    [] MakeDir<'io> => Result<(), FsError>, exec_make_dir;
-    [] RemoveDir<'io> => Result<(), FsError>, exec_remove_dir;
-    [] Truncate<'io> => Result<(), FsError>, exec_truncate;
-    [] Lock<'io> => Result<LockOutcome<'io>, FsError>, exec_lock;
-    [] Unlock<'io> => Result<(), FsError>, exec_unlock;
-    [] CopyData<'io> => Result<ByteOffset, FsError>, exec_copy_data;
-    ['a] WriteDurable<'io, 'a> => Result<DmaBuf<'a>, BufError<'a, FsError>>, exec_write_durable;
-    [] Sleep => (), exec_sleep;
-    ['a] FillRandom<'a> => Result<DmaBuf<'a>, BufError<'a, FsError>>, exec_fill_random;
-    ['a] FsRequest<'io, 'a> => FsAnswer<'io, 'a, '_>, exec_fs;
-    ['a] IoRequest<'io, 'a> => IoAnswer<'io, 'a, '_>, exec_io;
+    fn remove_file(&mut self, file: FileId<'io>) -> Result<(), HandleError> {
+        self.files.remove(file, self.task).map(|_| ())
+    }
+
+    #[inline(never)]
+    fn exec_write_from<'a>(
+        &mut self,
+        req: WriteFrom<'io, 'a>,
+    ) -> Result<Result<DmaBuf<'a>, BufError<'a, FsError>>, DriverHandlerError> {
+        let WriteFrom { file, at, buf } = req;
+        let path = match self.files.get(file) {
+            Ok(entry) if entry.writable => entry.path.share(),
+            Ok(entry) => {
+                return Ok(Err(BufError {
+                    buf,
+                    error: FsError::Io {
+                        path: Some(entry.path.share()),
+                        message: "file handle is read-only".into(),
+                    },
+                }));
+            }
+            Err(e) => return Ok(Err(BufError { buf, error: FsError::StaleHandle(e) })),
+        };
+        let tag = self.alloc_tag();
+        let mut payload = DriverVec::default();
+        payload.extend_from_slice(buf.as_slice());
+        let effect = Effect::WriteAt { file: path.share(), at: at.0, bytes: payload, tag };
+        let done = match self.run_effect(effect) {
+            Ok(done) => done,
+            Err(e) => {
+                buf.release();
+                return Err(e);
+            }
+        };
+        match done {
+            Done::Written => Ok(Ok(buf)),
+            Done::Failed(e) => Ok(Err(BufError { buf, error: Self::map_io_err(path, e) })),
+            other => Ok(Err(BufError {
+                buf,
+                error: FsError::Io {
+                    path: Some(path),
+                    message: fmt_into(format_args!("unexpected WriteFrom completion: {other:?}")),
+                },
+            })),
+        }
+    }
+
+    #[inline(never)]
+    fn exec_flush(
+        &mut self,
+        req: Flush<'io>,
+    ) -> Result<
+        Result<(File<'io, Flushed>, FlushedProof), (File<'io, Unflushed>, FsError)>,
+        DriverHandlerError,
+    > {
+        let Flush { file } = req;
+        let path = match self.files.get(file.id()) {
+            Ok(entry) => entry.path.share(),
+            Err(e) => return Ok(Err((file, FsError::StaleHandle(e)))),
+        };
+        let tag = self.alloc_tag();
+        let done = match self.run_effect(Effect::SyncExisting { file: path.share(), tag }) {
+            Ok(done) => done,
+            Err(e) => {
+                let _ = self.files.remove(file.into_id(), self.task);
+                return Err(e);
+            }
+        };
+        match done {
+            Done::Synced => {
+                let id = file.into_id();
+                let flushed = File::<Flushed>::from_id(id);
+                let proof = FlushedProof { path };
+                Ok(Ok((flushed, proof)))
+            }
+            Done::Failed(e) => Ok(Err((file, Self::map_io_err(path, e)))),
+            other => Ok(Err((
+                file,
+                FsError::Io {
+                    path: Some(path),
+                    message: fmt_into(format_args!("unexpected SyncExisting completion: {other:?}")),
+                },
+            ))),
+        }
+    }
+
+    #[inline(never)]
+    fn exec_rename_flushed(
+        &mut self,
+        req: RenameFlushed<'io>,
+    ) -> Result<Result<(), FsError>, DriverHandlerError> {
+        let RenameFlushed { dir, flushed, to } = req;
+        let base = match self.dirs.get(dir.id()) {
+            Ok(d) => d.share(),
+            Err(e) => return Ok(Err(FsError::StaleHandle(e))),
+        };
+        let to_full = resolve_path(&base, &to);
+        let tag = self.alloc_tag();
+        match self.run_effect(Effect::Rename { from: flushed.path, to: to_full.share(), tag })? {
+            Done::Renamed => Ok(Ok(())),
+            Done::Failed(e) => Ok(Err(Self::map_io_err(to_full, e))),
+            other => Ok(Err(FsError::Io {
+                path: Some(to_full),
+                message: fmt_into(format_args!("unexpected Rename completion: {other:?}")),
+            })),
+        }
+    }
+
+    #[inline(never)]
+    fn exec_sync_dir(
+        &mut self,
+        req: SyncDir<'io>,
+    ) -> Result<Result<(), FsError>, DriverHandlerError> {
+        let dir = req.into_dir();
+        let dir_name = match self.dirs.get(dir.id()) {
+            Ok(d) => d.share(),
+            Err(e) => return Ok(Err(FsError::StaleHandle(e))),
+        };
+        let tag = self.alloc_tag();
+        match self.run_effect(Effect::SyncDir { dir: dir_name.share(), tag })? {
+            Done::Synced => Ok(Ok(())),
+            Done::Failed(e) => Ok(Err(Self::map_dir_err(dir_name, e))),
+            other => Ok(Err(FsError::Io {
+                path: dir_name.name().map(Share::share),
+                message: fmt_into(format_args!("unexpected SyncDir completion: {other:?}")),
+            })),
+        }
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<OpenWrite<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: OpenWrite<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<OpenWrite<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_open_write(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<OpenRead<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: OpenRead<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<OpenRead<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_open_read(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<Close<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: Close<'io>) -> Result<(), Self::Error> {
+        self.remove_file(req.into_file()).map_err(Self::Error::TableFull)
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Close<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Close<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_close(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'd, D: Driver> Handler<ReadInto<'io, 'a>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: ReadInto<'io, 'a>) -> Result<(), Self::Error> {
+        req.into_parts().2.release();
+        Ok(())
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: ReadInto<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<ReadInto<'io, 'a> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_read_into(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'd, D: Driver> Handler<WriteFrom<'io, 'a>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: WriteFrom<'io, 'a>) -> Result<(), Self::Error> {
+        let WriteFrom { buf, .. } = req;
+        buf.release();
+        Ok(())
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: WriteFrom<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<WriteFrom<'io, 'a> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_write_from(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<Flush<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: Flush<'io>) -> Result<(), Self::Error> {
+        let Flush { file } = req;
+        self.discard(file.close())
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Flush<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Flush<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_flush(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<RenameFlushed<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: RenameFlushed<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<RenameFlushed<'io> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_rename_flushed(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<SyncDir<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: SyncDir<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<SyncDir<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_sync_dir(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<Stat<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Stat<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Stat<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_stat(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'd, D: Driver> Handler<Chain<WriteFrom<'io, 'a>, Flush<'io>>>
+    for DriverHandler<'io, 'd, D>
+{
+    type Error = DriverHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: Chain<WriteFrom<'io, 'a>, Flush<'io>>) -> Result<(), Self::Error> {
+        let (WriteFrom { buf, .. }, flush) = req.split();
+        buf.release();
+        self.discard(flush)
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Chain<WriteFrom<'io, 'a>, Flush<'io>>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<Chain<WriteFrom<'io, 'a>, Flush<'io>> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_chain_write_flush(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<Chain<Flush<'io>, SyncDir<'io>>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn discard(&mut self, #[blaze::consumes] req: Chain<Flush<'io>, SyncDir<'io>>) -> Result<(), Self::Error> {
+        let (flush, sync) = req.split();
+        let _ = sync.into_dir();
+        self.discard(flush)
+    }
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Chain<Flush<'io>, SyncDir<'io>>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<Chain<Flush<'io>, SyncDir<'io>> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_chain_flush_sync_dir(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<Chain<RenameFlushed<'io>, SyncDir<'io>>>
+    for DriverHandler<'io, 'd, D>
+{
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Chain<RenameFlushed<'io>, SyncDir<'io>>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<Chain<RenameFlushed<'io>, SyncDir<'io>> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_chain_rename_sync_dir(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver, const CAP: usize> Handler<Batch<Stat<'io>, CAP>>
+    for DriverHandler<'io, 'd, D>
+{
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Batch<Stat<'io>, CAP>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<Batch<Stat<'io>, CAP> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_batch_stat(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<Listen<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Listen<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Listen<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_listen(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<Accept<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Accept<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Accept<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_accept(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<Connect<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Connect<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Connect<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_connect(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'd, D: Driver> Handler<SendFrom<'io, 'a>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: SendFrom<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<SendFrom<'io, 'a> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_send_from(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'd, D: Driver> Handler<RecvInto<'io, 'a>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: RecvInto<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<RecvInto<'io, 'a> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_recv_into(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<CloseConn<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: CloseConn<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<CloseConn<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_close_conn(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<Unlisten<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Unlisten<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Unlisten<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_unlisten(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<Read<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Read<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Read<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_read(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'd, D: Driver> Handler<ReadAll<'io, 'a>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: ReadAll<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<ReadAll<'io, 'a> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_read_all(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<RenameUnsynced<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: RenameUnsynced<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<RenameUnsynced<'io> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_rename_unsynced(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<List<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: List<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<List<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_list(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<Remove<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Remove<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Remove<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_remove(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<MakeDir<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: MakeDir<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<MakeDir<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_make_dir(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<RemoveDir<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: RemoveDir<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<RemoveDir<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_remove_dir(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<Truncate<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Truncate<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Truncate<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_truncate(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<Lock<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Lock<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Lock<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_lock(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<Unlock<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Unlock<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Unlock<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_unlock(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<CopyData<'io>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: CopyData<'io>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<CopyData<'io> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_copy_data(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'd, D: Driver> Handler<WriteDurable<'io, 'a>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: WriteDurable<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<WriteDurable<'io, 'a> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_write_durable(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'io, 'd, D: Driver> Handler<Sleep> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: Sleep,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<Sleep as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_sleep(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'd, D: Driver> Handler<FillRandom<'a>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: FillRandom<'a>,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<<FillRandom<'a> as Request>::Answer<'_>>) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_fill_random(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'd, D: Driver> Handler<FsRequest<'io, 'a>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: FsRequest<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<FsRequest<'io, 'a> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_fs(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
+}
+
+impl<'a, 'io, 'd, D: Driver> Handler<IoRequest<'io, 'a>> for DriverHandler<'io, 'd, D> {
+    type Error = DriverHandlerError;
+
+    fn perform<#[blaze::linear] Out>(
+        &mut self,
+        #[blaze::consumes] request: IoRequest<'io, 'a>,
+        #[blaze::consumes] deliver: impl FnOnce(
+            Perform<<IoRequest<'io, 'a> as Request>::Answer<'_>>,
+        ) -> Out,
+    ) -> Result<Out, Self::Error> {
+        let answer = self.exec_io(request)?;
+        Ok(deliver(Perform::Answered(answer)))
+    }
 }
 
 #[cfg(test)]

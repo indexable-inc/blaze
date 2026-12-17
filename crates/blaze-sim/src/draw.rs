@@ -39,6 +39,13 @@ const SCALAR_COUNT: u64 = 0x11_0000 - SURROGATE_COUNT;
 /// How many draws in a row may give a key a map already holds before `btree_map` refuses.
 const SAME_KEYS: u32 = 64;
 
+/// Why a map draw could not produce the requested number of entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapError {
+    EmptyRange { label: &'static str, least: usize, most: usize },
+    DuplicateKeys { label: &'static str, entries: usize, attempts: u32 },
+}
+
 /// The kinds `option` picks among: kind 0 (the calm one) is `None` and the other three are
 /// `Some`, so a seeded `option` is `Some` three times in four, enough to reach the inner draw
 /// often while `None` still turns up in every few cases.
@@ -548,34 +555,37 @@ impl Tape {
 
     /// A map of `sizes` entries, each entry's draws a span (a key that is already in the map is
     /// drawn again in the same span): keys are drawn until they are distinct, or 64 draws in a
-    /// row gave a key already there, which panics naming the label.
+    /// row gave a key already there. Invalid sizes and duplicate exhaustion return `MapError`.
     pub fn btree_map<K: Ord, V>(
         &self,
         sizes: RangeInclusive<usize>,
         label: &'static str,
         mut key: impl FnMut(&Tape) -> K,
         mut value: impl FnMut(&Tape) -> V,
-    ) -> BTreeMap<K, V> {
-        let (least, most) = (*sizes.start(), *sizes.end());
+    ) -> Result<BTreeMap<K, V>, MapError> {
+        if sizes.is_empty() {
+            let (least, most) = sizes.into_inner();
+            return Err(MapError::EmptyRange { label, least, most });
+        }
         let mut map = BTreeMap::new();
-        // `vec` decides how many entries and opens each one's span; the entries go straight in,
-        // so its own list holds only `()`, which allocates nothing.
-        let _drawn: Vec<()> = self.vec(sizes, label, |tape| {
+        let entry = |tape: &Tape| {
             for _ in 0..SAME_KEYS {
                 let drawn = key(tape);
                 if !map.contains_key(&drawn) {
-                    let drawn_value = value(tape);
-                    map.insert(drawn, drawn_value);
-                    return;
+                    map.insert(drawn, value(tape));
+                    return Ok(());
                 }
             }
-            panic!(
-                "`{label}`: btree_map drew a key already in the map {SAME_KEYS} times in a row, with {} of \
-                 {least}..={most} entries: the key draw does not give enough distinct keys",
-                map.len()
-            );
-        });
-        map
+            Err(MapError::DuplicateKeys { label, entries: map.len(), attempts: SAME_KEYS })
+        };
+        #[cfg(feature = "edge-first")]
+        crate::shape::try_shaped(
+            self, sizes, label, entry, crate::shape::Elements::Free,
+            crate::shape::Repetition::On, core::convert::identity,
+        )?;
+        #[cfg(not(feature = "edge-first"))]
+        self.try_list(sizes, label, entry, core::convert::identity)?;
+        Ok(map)
     }
 
     /// A `T` by its own rule.
@@ -611,19 +621,65 @@ impl Any for char {
 }
 
 /// The integers `Tape::int` draws.
-macro_rules! any_int {
-    ($($int:ty),+) => {
-        $(
-            impl Any for $int {
-                fn any(tape: &Tape, label: &'static str) -> $int {
-                    tape.int::<$int>(label)
-                }
-            }
-        )+
-    };
+impl Any for u8 {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
 }
 
-any_int!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
+impl Any for u16 {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
+
+impl Any for u32 {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
+
+impl Any for u64 {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
+
+impl Any for usize {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
+
+impl Any for i8 {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
+
+impl Any for i16 {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
+
+impl Any for i32 {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
+
+impl Any for i64 {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
+
+impl Any for isize {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        tape.int(label)
+    }
+}
 
 impl Any for u128 {
     fn any(tape: &Tape, label: &'static str) -> u128 {
@@ -657,22 +713,68 @@ impl Any for () {
 }
 
 /// Tuples: each element by its own rule, in order.
-macro_rules! any_tuple {
-    ($($element:ident),+) => {
-        impl<$($element: Any),+> Any for ($($element,)+) {
-            fn any(tape: &Tape, label: &'static str) -> Self {
-                ($($element::any(tape, label),)+)
-            }
-        }
-    };
+impl<A: Any> Any for (A,) {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        (
+            A::any(tape, label),
+        )
+    }
 }
 
-any_tuple!(A);
-any_tuple!(A, B);
-any_tuple!(A, B, C);
-any_tuple!(A, B, C, D);
-any_tuple!(A, B, C, D, E);
-any_tuple!(A, B, C, D, E, F);
+impl<A: Any, B: Any> Any for (A, B) {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        (
+            A::any(tape, label),
+            B::any(tape, label),
+        )
+    }
+}
+
+impl<A: Any, B: Any, C: Any> Any for (A, B, C) {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        (
+            A::any(tape, label),
+            B::any(tape, label),
+            C::any(tape, label),
+        )
+    }
+}
+
+impl<A: Any, B: Any, C: Any, D: Any> Any for (A, B, C, D) {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        (
+            A::any(tape, label),
+            B::any(tape, label),
+            C::any(tape, label),
+            D::any(tape, label),
+        )
+    }
+}
+
+impl<A: Any, B: Any, C: Any, D: Any, E: Any> Any for (A, B, C, D, E) {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        (
+            A::any(tape, label),
+            B::any(tape, label),
+            C::any(tape, label),
+            D::any(tape, label),
+            E::any(tape, label),
+        )
+    }
+}
+
+impl<A: Any, B: Any, C: Any, D: Any, E: Any, F: Any> Any for (A, B, C, D, E, F) {
+    fn any(tape: &Tape, label: &'static str) -> Self {
+        (
+            A::any(tape, label),
+            B::any(tape, label),
+            C::any(tape, label),
+            D::any(tape, label),
+            E::any(tape, label),
+            F::any(tape, label),
+        )
+    }
+}
 
 impl<T: Any, const N: usize> Any for [T; N] {
     fn any(tape: &Tape, label: &'static str) -> [T; N] {

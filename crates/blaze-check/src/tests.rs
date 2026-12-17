@@ -913,7 +913,7 @@ fn a_history_outside_a_model_checks_too() {
         });
     }
     history.check(Counter::default());
-    history.clear();
+    assert_eq!(history.clear(), Ok(()));
     history.record((), |()| 5);
     assert!(catch_unwind(AssertUnwindSafe(|| history.check(Counter::default()))).is_err());
 }
@@ -1531,6 +1531,7 @@ fn first_set_skips_tls_initializer() {
 fn history_rejects_pending_calls() {
     let history = History::<Counter>::new();
     history.record((), |_| {
+        assert_eq!(history.clear(), Err(crate::linear::PendingOperations));
         history.check(Counter::default());
         1
     });

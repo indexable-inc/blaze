@@ -206,7 +206,17 @@ impl XWingSecretKey {
     }
 }
 
-redacted_debug!(XWingSecretKey, wipe seed);
+impl core::fmt::Debug for XWingSecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("XWingSecretKey([REDACTED])")
+    }
+}
+
+impl Drop for XWingSecretKey {
+    fn drop(&mut self) {
+        crate::zeroize_bytes(&mut self.seed);
+    }
+}
 
 /// X-Wing ciphertext (`1120` bytes: `ML-KEM-768 ct || X25519 ephemeral pk`).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -215,7 +225,20 @@ pub struct XWingCiphertext {
 }
 
 impl XWingCiphertext {
-    wire_codec!(XWING_CT_LEN, XWingError);
+    /// Decode the fixed-size wire representation, rejecting any other length.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, XWingError> {
+        let bytes = crate::wire_bytes(bytes, |expected, got| {
+            XWingError::InvalidLength { expected, got }
+        })?;
+        Ok(Self { bytes })
+    }
+
+    /// Borrow the wire representation.
+    #[inline]
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; XWING_CT_LEN] {
+        &self.bytes
+    }
 }
 
 /// X-Wing hybrid KEM key pair (`ML-KEM-768 + X25519`).
@@ -253,7 +276,14 @@ impl XWingKeyPair {
     }
 }
 
-keypair_debug!(XWingKeyPair, pk, sk);
+impl core::fmt::Debug for XWingKeyPair {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("XWingKeyPair")
+            .field("pk", &self.pk)
+            .field("sk", &"[REDACTED]")
+            .finish()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Pre-Shared Key (PSK) defense-in-depth mixer
@@ -280,7 +310,17 @@ impl Psk {
     }
 }
 
-redacted_debug!(Psk, wipe 0);
+impl core::fmt::Debug for Psk {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("Psk([REDACTED])")
+    }
+}
+
+impl Drop for Psk {
+    fn drop(&mut self) {
+        crate::zeroize_bytes(&mut self.0);
+    }
+}
 
 /// Mix a 256-bit pre-shared key `psk` and explicit `domain` into `shared_secret`:
 /// `SHA3-256("blaze-psk-mix-v1\0" || le64(domain.len()) || domain || shared_secret || psk)`.

@@ -119,7 +119,7 @@ pub use any_in::AnyIn;
 pub use draw::Any;
 pub use flight::{Flight, Nanos};
 pub use scaling::{
-    Axis, ScalingBound, ScalingCheck, ScalingViolation, WorkSample, assert_scaling, check_axis,
+    Axis, AxisError, ScalingBound, ScalingCheck, ScalingViolation, WorkSample, check_axis,
     check_scaling, check_work_scaling, verify_scaling,
 };
 pub use search::{

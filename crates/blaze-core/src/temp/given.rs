@@ -28,7 +28,7 @@ pub fn base_in(tmpdir: Option<&Path>, platform: &Path) -> PathBuf {
 /// If macOS cannot name a private directory, return a path containing a NUL so every
 /// filesystem operation fails with InvalidInput, without entering a shared directory.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code, reason = "confstr into a stack buffer it is told the length of")]
+#[expect(unsafe_code, reason = "confstr into a stack buffer it is told the length of")]
 pub fn platform() -> PathBuf {
     use blaze_sys::posix::thread::{_CS_DARWIN_USER_TEMP_DIR, confstr};
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};

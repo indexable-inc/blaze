@@ -182,7 +182,7 @@ enum Op {
     Frames {
         warm: WarmId,
         pipe: OwnedHandle,
-        frame: Vec<u8>,
+        frame: warm::Frame,
         put: usize,
     },
     /// The warm launcher's answers, read into `buffer`: one read always in flight while it runs.
@@ -249,6 +249,22 @@ impl Request {
     /// success (`Port::associate_skipping`): no packet comes, and the caller ends it now.
     fn ask(&mut self) -> io::Result<bool> {
         let Request { head, op, .. } = self;
+        let write_pipe = |pipe: &OwnedHandle, bytes: &[u8], put: usize| -> io::Result<()> {
+            let rest = bytes.get(put..)
+                .ok_or_else(|| io::Error::other("invalid write position"))?;
+            let overlapped = head.reset(0);
+            // SAFETY: both call sites use the request's own pipe and storage. Neither
+            // the input nor a queued frame is replaced before the write completes.
+            sys::pending(unsafe {
+                WriteFile(
+                    handle_of(pipe),
+                    rest.as_ptr(),
+                    len(rest.len()),
+                    core::ptr::null_mut(),
+                    overlapped,
+                )
+            })
+        };
         let pending = match op {
             Op::Read { raw, bytes, at, want, .. } => {
                 let filled = bytes.len();
@@ -306,21 +322,8 @@ impl Request {
                     )
                 })
             }
-            Op::Input { pipe, bytes, put, .. } | Op::Frames { pipe, frame: bytes, put, .. } => {
-                let rest = bytes.get(*put..)
-                    .ok_or_else(|| io::Error::other("invalid write position"))?;
-                let overlapped = head.reset(0);
-                // SAFETY: as for a write.
-                sys::pending(unsafe {
-                    WriteFile(
-                        handle_of(pipe),
-                        rest.as_ptr(),
-                        len(rest.len()),
-                        core::ptr::null_mut(),
-                        overlapped,
-                    )
-                })
-            }
+            Op::Input { pipe, bytes, put, .. } => write_pipe(pipe, bytes, *put),
+            Op::Frames { pipe, frame, put, .. } => write_pipe(pipe, frame.bytes(), *put),
             // SAFETY: as above, the `Accepting` with its address buffer.
             Op::Accept(accepting) => unsafe { accepting.accept(head.reset(0)) },
             Op::Recv { socket, bytes, most, flags, .. } => {
@@ -571,7 +574,7 @@ pub struct Iocp {
     /// The last run handed.
     run: u64,
     /// Frames not yet written to the launcher, in the order of their spawns.
-    frames: VecDeque<Vec<u8>>,
+    frames: VecDeque<warm::Frame>,
     /// The runs a launcher's end fails, gathered as it ends.
     failing: Vec<SpawnId>,
     dirs: RunDirs,
@@ -1900,7 +1903,7 @@ impl Iocp {
                     match result {
                         Ok(got) if got > 0 => {
                             *put += got;
-                            if *put < frame.len() {
+                            if *put < frame.bytes().len() {
                                 break 'step After::Again;
                             }
                             match self.frames.pop_front() {
@@ -2874,7 +2877,7 @@ mod tests {
             (Some(7), &b""[..], &b"err\r\n"[..])
         );
         let three = exit(&seen[&3]);
-        assert_eq!((three.code, three.signal), (Some(process::KILLED as i32), None));
+        assert_eq!((three.code, three.signal), (Some(i32::from_ne_bytes(process::KILLED.to_ne_bytes())), None));
         assert!(
             matches!(&seen[&4], Done::Failed(why) if why.0.contains("Confine")),
             "{:?}",
@@ -2902,12 +2905,12 @@ mod tests {
                 line.push(' ');
                 line.push_str(&arg.to_string_lossy());
             }
-            Ok(Confined {
-                program: system().join("cmd.exe"),
-                args: vec!["/d".into(), "/c".into(), line.into()],
-                env: command.env.clone(),
-                dir: scratch.to_owned(),
-            })
+            Confined::try_new(
+                system().join("cmd.exe"),
+                ["/d".into(), "/c".into(), line.into()],
+                command.env.iter().cloned(),
+                scratch.to_owned(),
+            )
         }
 
         fn traced(&self, _: &Command, scratch: &Path) -> Result<Traced, crate::ConfineError> {
@@ -2923,10 +2926,7 @@ mod tests {
                 bytes
             }
             match std::fs::read(scratch.join("record")) {
-                Ok(record) if trimmed(&record) == b"read" => Ok(Traced {
-                    files: vec![(PathBuf::from(r"C:\Windows\win.ini"), None)],
-                    ..Traced::default()
-                }),
+                Ok(record) if trimmed(&record) == b"read" => Traced::try_new([(PathBuf::from(r"C:\Windows\win.ini"), None)], [], [], []),
                 other => Err(crate::ConfineError::NoRecord {
                     code: other.err().and_then(|error| error.raw_os_error()).map(crate::OsCode),
                 }),
@@ -2949,10 +2949,7 @@ mod tests {
         let seen = run(&mut driver, vec![Effect::Spawn { command: traced, tag: Tag(1) }]);
         let exit = exit(&seen[&1]);
         assert_eq!((exit.code, exit.stdout.as_slice()), (Some(0), &b"hi\r\n"[..]));
-        let wanted = Traced {
-            files: vec![(PathBuf::from(r"C:\Windows\win.ini"), None)],
-            ..Traced::default()
-        };
+        let wanted = Traced::try_new([(PathBuf::from(r"C:\Windows\win.ini"), None)], [], [], []).expect("trace");
         assert_eq!(exit.traced, Some(wanted));
         let left = std::fs::read_dir(root.join(".blaze-spawn")).unwrap().count();
         assert_eq!(left, 0);
@@ -2988,18 +2985,25 @@ mod tests {
         }
 
         fn warm(&self) -> Option<Confined> {
-            Some(Confined {
-                program: std::env::current_exe().unwrap(),
-                args: Vec::new(),
-                env: vec![
+            Some(Confined::try_new(
+                std::env::current_exe().unwrap(),
+                [],
+                [
                     (TINY.into(), "1".into()),
                     ("SystemRoot".into(), std::env::var_os("SystemRoot").unwrap()),
                 ],
-                dir: crate::temp::base(),
-            })
+                crate::temp::base(),
+            ).expect("launcher arguments"))
         }
 
-        fn hand(&self, command: &Command, _: &Path, handed: &Handed) -> Result<Vec<u8>, crate::ConfineError> {
+        fn hand(
+            &self,
+            command: &Command,
+            _: &Path,
+            handed: &Handed,
+            frame: &mut blaze_own::cap::Vec<u8>,
+            alloc: blaze_own::Alloc<'_>,
+        ) -> Result<(), crate::ConfineError> {
             let arg = |at: usize| {
                 command
                     .args
@@ -3008,14 +3012,19 @@ mod tests {
                     .and_then(|it| it.parse::<i64>().ok())
                     .unwrap_or(0)
             };
-            let mut frame = Vec::with_capacity(TINY_FRAME);
-            frame.extend_from_slice(&((TINY_FRAME - 4) as u32).to_le_bytes());
-            for field in [handed.run, handed.stdin, handed.stdout, handed.stderr, handed.job] {
-                frame.extend_from_slice(&field.to_le_bytes());
+            with alloc = alloc {
+                frame.try_reserve_exact(TINY_FRAME).map_err(crate::ConfineError::Allocation)?;
+                let mut append = |bytes: &[u8]| {
+                    frame.try_extend_from_slice(bytes).map_err(crate::ConfineError::Allocation)
+                };
+                append(&u32::try_from(TINY_FRAME - 4).unwrap().to_le_bytes())?;
+                for field in [handed.run, handed.stdin, handed.stdout, handed.stderr, handed.job] {
+                    append(&field.to_le_bytes())?;
+                }
+                append(&arg(0).to_le_bytes()[..4])?;
+                append(&arg(1).to_le_bytes()[..4])?;
             }
-            frame.extend_from_slice(&(arg(0) as i32).to_le_bytes());
-            frame.extend_from_slice(&(arg(1) as u32).to_le_bytes());
-            Ok(frame)
+            Ok(())
         }
     }
 
@@ -3043,7 +3052,7 @@ mod tests {
             // SAFETY: the driver duplicated each into this process for this run alone, and named
             // it in this frame only, so each is adopted once.
             let [stdin, stdout, stderr, job] = handles.map(|it| {
-                (it != 0).then(|| unsafe { OwnedHandle::from_raw_handle(it as usize as RawHandle) })
+                (it != 0).then(|| unsafe { OwnedHandle::from_raw_handle(it as RawHandle) })
             });
             std::thread::spawn(move || {
                 drop((stdin, stderr));
@@ -3181,7 +3190,7 @@ mod tests {
         // Ended as it ran (the kill's code), or refused its start (the launcher's could-not).
         let could_not = crate::exit::Exit::CouldNot.code();
         assert!(
-            [Some(process::KILLED as i32), Some(could_not)].contains(&killed.code),
+            [Some(i32::from_ne_bytes(process::KILLED.to_ne_bytes())), Some(could_not)].contains(&killed.code),
             "{killed:?}"
         );
         let seen = run(&mut driver, vec![Effect::Spawn { command: tiny(4, 0, b""), tag: Tag(2) }]);
@@ -3211,7 +3220,7 @@ mod tests {
         }
         assert!(driver.warm_now.is_none() && !driver.warms.contains(first));
         // The end of the launcher let go, posted late: a stale handle, dropped.
-        driver.port.post(KEY_WARM, 0, first.to_bits() as usize).unwrap();
+        driver.port.post(KEY_WARM, 0, usize::try_from(first.to_bits()).unwrap()).unwrap();
         let seen = run(&mut driver, vec![Effect::Spawn { command: tiny(5, 0, b""), tag: Tag(3) }]);
         assert_eq!(exit(&seen[&3]).code, Some(5));
         let second = driver.warm_now.expect("another launcher");
@@ -3232,7 +3241,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// A warm handed run: on the polling thread it allocates the frame `Tiny::hand` returns,
+    /// A warm handed run: on the polling thread it allocates the frame `Tiny::hand` fills,
     /// the `Exit` its completion boxes and its output's bytes, and nothing of the driver's.
     #[test]
     fn a_warm_handed_run_allocates_only_its_frame_exit_and_output() {
@@ -3700,12 +3709,12 @@ mod tests {
                         next += 1;
                     }
                     2 if !live.is_empty() => {
-                        let (id, handle) = live.swap_remove(rng.below(live.len() as u64) as usize);
+                        let (id, handle) = live.swap_remove(rng.index(live.len()));
                         assert_eq!(slab.remove(handle).map(|it| it.tag), map.remove(&id));
                         ended.push((id, handle));
                     }
                     _ if !live.is_empty() => {
-                        let (id, handle) = live[rng.below(live.len() as u64) as usize];
+                        let (id, handle) = live[rng.index(live.len())];
                         let model = slab.get(handle).expect("a live request");
                         assert_eq!(Some(&model.tag), map.get(&id));
                         // SAFETY: the head of a model in the slab, which is alive.
@@ -3715,7 +3724,7 @@ mod tests {
                     _ => {}
                 }
                 if !ended.is_empty() {
-                    let (id, handle) = ended[rng.below(ended.len() as u64) as usize];
+                    let (id, handle) = ended[rng.index(ended.len())];
                     assert!(slab.get(handle).is_none() && !slab.contains(handle));
                     assert!(!map.contains_key(&id));
                 }
@@ -3820,14 +3829,14 @@ mod tests {
         let (id, connection) = driver.connection(conn).unwrap();
         const COUNT: usize = 4096;
         for n in 0..COUNT {
-            connection.sends.push_back((Tag(n as u64), vec![1]));
+            connection.sends.push_back((Tag(u64::try_from(n).unwrap()), vec![1]));
         }
         let first = driver.serve_sends(id).unwrap();
         driver.put(first);
         assert!(driver.requests.is_empty());
         assert_eq!(driver.ready.len(), COUNT);
         for (n, completion) in driver.ready.iter().enumerate() {
-            assert_eq!(completion.tag, Tag(n as u64));
+            assert_eq!(completion.tag, Tag(u64::try_from(n).unwrap()));
             assert!(matches!(completion.done, Done::Broken { .. }));
         }
     }
@@ -3846,7 +3855,7 @@ mod tests {
                     bytes: vec![1],
                     tag: Tag(1),
                 },
-                Effect::Read { file: name("file"), at: i64::MAX as u64, len: 1, tag: Tag(2) },
+                Effect::Read { file: name("file"), at: i64::MAX.unsigned_abs(), len: 1, tag: Tag(2) },
             ],
         );
         assert!(matches!(&seen[&1], Done::Failed(_)));
@@ -3895,7 +3904,12 @@ mod tests {
     }
 
     fn patterned(size: usize, salt: u8) -> Vec<u8> {
-        (0..size).map(|n| (n as u8).wrapping_mul(31) ^ (n >> 8) as u8 ^ salt).collect()
+        (0..size)
+            .map(|n| {
+                let [lo, hi, ..] = n.to_le_bytes();
+                lo.wrapping_mul(31) ^ hi ^ salt
+            })
+            .collect()
     }
 
     /// Whole reads, which run on the driver's threads, each opening the file it reads: every
@@ -3910,12 +3924,12 @@ mod tests {
         }
         let mut driver = Iocp::new(&root, 2).unwrap();
         let mut asked: Vec<_> = (0..sizes.len())
-            .map(|n| Effect::ReadAll { file: name(&format!("f{n}")), tag: Tag(n as u64) })
+            .map(|n| Effect::ReadAll { file: name(&format!("f{n}")), tag: Tag(u64::try_from(n).unwrap()) })
             .collect();
         asked.push(Effect::ReadAll { file: name("missing"), tag: Tag(99) });
         let seen = run(&mut driver, asked);
         for (n, &size) in sizes.iter().enumerate() {
-            assert_eq!(seen[&(n as u64)], Done::Read(patterned(size, 0)), "{size} bytes");
+            assert_eq!(seen[&u64::try_from(n).unwrap()], Done::Read(patterned(size, 0)), "{size} bytes");
         }
         assert_eq!(seen[&99], Done::Read(Vec::new()));
         let last = name(&format!("f{}", sizes.len() - 1));
@@ -3938,7 +3952,7 @@ mod tests {
         let root = dir("budget-whole");
         const FILES: usize = 64;
         for n in 0..FILES {
-            std::fs::write(root.join(format!("f{n}")), patterned(20 << 10, n as u8)).unwrap();
+            std::fs::write(root.join(format!("f{n}")), patterned(20 << 10, u8::try_from(n).unwrap())).unwrap();
         }
         let files: Vec<_> = (0..FILES).map(|n| name(&format!("f{n}"))).collect();
         let mut driver = Iocp::new(&root, 4).unwrap();
@@ -3948,7 +3962,7 @@ mod tests {
             let mut asked: Vec<_> = files
                 .iter()
                 .enumerate()
-                .map(|(n, file)| Effect::ReadAll { file: file.clone(), tag: Tag(n as u64) })
+                .map(|(n, file)| Effect::ReadAll { file: file.clone(), tag: Tag(u64::try_from(n).unwrap()) })
                 .collect();
             out.clear();
             let before = driver.thread_allocations.load(core::sync::atomic::Ordering::Relaxed);
@@ -3960,12 +3974,12 @@ mod tests {
             let threads =
                 driver.thread_allocations.load(core::sync::atomic::Ordering::Relaxed) - before;
             for done in &out {
-                assert_eq!(done.done, Done::Read(patterned(20 << 10, done.tag.0 as u8)));
+                assert_eq!(done.done, Done::Read(patterned(20 << 10, u8::try_from(done.tag.0).unwrap())));
             }
             if round > 0 {
                 assert_eq!(used.allocations, 0, "the polling thread, for {FILES} whole reads");
                 assert!(
-                    threads <= FILES as u64,
+                    threads <= u64::try_from(FILES).unwrap(),
                     "the threads made {threads} allocations for {FILES} whole reads"
                 );
             }
@@ -3990,7 +4004,7 @@ mod tests {
         let packets = driver.packets;
         let seen = run(&mut driver, asked);
         for n in 0..READS {
-            let at = (n * 61) as usize;
+            let at = usize::try_from(n * 61).unwrap();
             assert_eq!(seen[&n], Done::Read(whole[at..at + 16].to_vec()), "read {n}");
         }
         let posted = driver.packets - packets;
@@ -4030,7 +4044,7 @@ mod tests {
         out.iter()
             .map(|it| {
                 if let Done::Changed { files, .. } = &it.done {
-                    u64::from(files.capacity() > 0) + files.len() as u64
+                    u64::from(files.capacity() > 0) + u64::try_from(files.len()).unwrap()
                 } else {
                     0
                 }

@@ -541,46 +541,73 @@ impl<T> Shared<T> {
 }
 
 // Cloning either end adds one owner to that end's count.
-macro_rules! channel_end {
-    ($end:ident, $count:ident) => {
-        impl<T> $end<T> {
-            pub fn len(&self) -> usize {
-                self.shared.len()
-            }
+impl<T> Sender<T> {
+    pub fn len(&self) -> usize {
+        self.shared.len()
+    }
 
-            pub fn is_empty(&self) -> bool {
-                self.len() == 0
-            }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 
-            pub fn is_full(&self) -> bool {
-                self.shared.is_full()
-            }
+    pub fn is_full(&self) -> bool {
+        self.shared.is_full()
+    }
 
-            /// Its bound: `None` for an unbounded channel.
-            pub fn capacity(&self) -> Option<usize> {
-                self.shared.capacity()
-            }
-        }
-
-        impl<T> Clone for $end<T> {
-            fn clone(&self) -> $end<T> {
-                self.shared.$count.fetch_add(1, Ordering::SeqCst);
-                $end { shared: Arc::clone(&self.shared) }
-            }
-        }
-
-        impl<T> blaze_own::Share for $end<T> {}
-
-        impl<T> fmt::Debug for $end<T> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.pad(concat!(stringify!($end), " { .. }"))
-            }
-        }
-    };
+    /// Its bound: `None` for an unbounded channel.
+    pub fn capacity(&self) -> Option<usize> {
+        self.shared.capacity()
+    }
 }
 
-channel_end!(Sender, senders);
-channel_end!(Receiver, receivers);
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Sender<T> {
+        self.shared.senders.fetch_add(1, Ordering::SeqCst);
+        Sender { shared: Arc::clone(&self.shared) }
+    }
+}
+
+impl<T> blaze_own::Share for Sender<T> {}
+
+impl<T> fmt::Debug for Sender<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad("Sender { .. }")
+    }
+}
+
+impl<T> Receiver<T> {
+    pub fn len(&self) -> usize {
+        self.shared.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.shared.is_full()
+    }
+
+    /// Its bound: `None` for an unbounded channel.
+    pub fn capacity(&self) -> Option<usize> {
+        self.shared.capacity()
+    }
+}
+
+impl<T> Clone for Receiver<T> {
+    fn clone(&self) -> Receiver<T> {
+        self.shared.receivers.fetch_add(1, Ordering::SeqCst);
+        Receiver { shared: Arc::clone(&self.shared) }
+    }
+}
+
+impl<T> blaze_own::Share for Receiver<T> {}
+
+impl<T> fmt::Debug for Receiver<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad("Receiver { .. }")
+    }
+}
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
@@ -786,85 +813,140 @@ impl<T> core::error::Error for SendError<T> {}
 impl core::error::Error for RecvError {}
 
 // A failed try or timed send returns the value without imposing Debug on it.
-macro_rules! send_error {
-    ($error:ident, $reason:ident, $predicate:ident, $message:literal) => {
-        impl<T> $error<T> {
-            pub fn into_inner(self) -> T {
-                match self {
-                    Self::$reason(it) | Self::Disconnected(it) => it,
-                }
-            }
-
-            pub fn $predicate(&self) -> bool {
-                matches!(self, Self::$reason(_))
-            }
-
-            pub fn is_disconnected(&self) -> bool {
-                matches!(self, Self::Disconnected(_))
-            }
+impl<T> TrySendError<T> {
+    pub fn into_inner(self) -> T {
+        match self {
+            Self::Full(it) | Self::Disconnected(it) => it,
         }
+    }
 
-        impl<T> fmt::Debug for $error<T> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                match self {
-                    Self::$reason(_) => f.pad(concat!(stringify!($reason), "(..)")),
-                    Self::Disconnected(_) => f.pad("Disconnected(..)"),
-                }
-            }
-        }
+    pub fn is_full(&self) -> bool {
+        matches!(self, Self::Full(_))
+    }
 
-        impl<T> fmt::Display for $error<T> {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                match self {
-                    Self::$reason(_) => f.pad($message),
-                    Self::Disconnected(_) => f.pad(NO_RECEIVERS),
-                }
-            }
-        }
-
-        impl<T> core::error::Error for $error<T> {}
-
-        impl<T> From<SendError<T>> for $error<T> {
-            fn from(error: SendError<T>) -> $error<T> {
-                Self::Disconnected(error.0)
-            }
-        }
-    };
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self, Self::Disconnected(_))
+    }
 }
 
-send_error!(TrySendError, Full, is_full, "sending on a full channel");
-send_error!(SendTimeoutError, Timeout, is_timeout, "a send timed out waiting for room");
-
-macro_rules! recv_error {
-    ($error:ident, $reason:ident, $predicate:ident, $message:literal) => {
-        impl $error {
-            pub fn $predicate(&self) -> bool {
-                matches!(self, Self::$reason)
-            }
-
-            pub fn is_disconnected(&self) -> bool {
-                matches!(self, Self::Disconnected)
-            }
+impl<T> fmt::Debug for TrySendError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full(_) => f.pad("Full(..)"),
+            Self::Disconnected(_) => f.pad("Disconnected(..)"),
         }
-
-        impl fmt::Display for $error {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                match self {
-                    Self::$reason => f.pad($message),
-                    Self::Disconnected => f.pad(NO_SENDERS),
-                }
-            }
-        }
-
-        impl core::error::Error for $error {}
-
-        impl From<RecvError> for $error {
-            fn from(_: RecvError) -> $error {
-                Self::Disconnected
-            }
-        }
-    };
+    }
 }
 
-recv_error!(TryRecvError, Empty, is_empty, "receiving on an empty channel");
-recv_error!(RecvTimeoutError, Timeout, is_timeout, "a receive timed out waiting for a value");
+impl<T> fmt::Display for TrySendError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Full(_) => f.pad("sending on a full channel"),
+            Self::Disconnected(_) => f.pad(NO_RECEIVERS),
+        }
+    }
+}
+
+impl<T> core::error::Error for TrySendError<T> {}
+
+impl<T> From<SendError<T>> for TrySendError<T> {
+    fn from(error: SendError<T>) -> TrySendError<T> {
+        Self::Disconnected(error.0)
+    }
+}
+
+impl<T> SendTimeoutError<T> {
+    pub fn into_inner(self) -> T {
+        match self {
+            Self::Timeout(it) | Self::Disconnected(it) => it,
+        }
+    }
+
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout(_))
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self, Self::Disconnected(_))
+    }
+}
+
+impl<T> fmt::Debug for SendTimeoutError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout(_) => f.pad("Timeout(..)"),
+            Self::Disconnected(_) => f.pad("Disconnected(..)"),
+        }
+    }
+}
+
+impl<T> fmt::Display for SendTimeoutError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout(_) => f.pad("a send timed out waiting for room"),
+            Self::Disconnected(_) => f.pad(NO_RECEIVERS),
+        }
+    }
+}
+
+impl<T> core::error::Error for SendTimeoutError<T> {}
+
+impl<T> From<SendError<T>> for SendTimeoutError<T> {
+    fn from(error: SendError<T>) -> SendTimeoutError<T> {
+        Self::Disconnected(error.0)
+    }
+}
+
+impl TryRecvError {
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self, Self::Disconnected)
+    }
+}
+
+impl fmt::Display for TryRecvError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.pad("receiving on an empty channel"),
+            Self::Disconnected => f.pad(NO_SENDERS),
+        }
+    }
+}
+
+impl core::error::Error for TryRecvError {}
+
+impl From<RecvError> for TryRecvError {
+    fn from(_: RecvError) -> TryRecvError {
+        Self::Disconnected
+    }
+}
+
+impl RecvTimeoutError {
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout)
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self, Self::Disconnected)
+    }
+}
+
+impl fmt::Display for RecvTimeoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout => f.pad("a receive timed out waiting for a value"),
+            Self::Disconnected => f.pad(NO_SENDERS),
+        }
+    }
+}
+
+impl core::error::Error for RecvTimeoutError {}
+
+impl From<RecvError> for RecvTimeoutError {
+    fn from(_: RecvError) -> RecvTimeoutError {
+        Self::Disconnected
+    }
+}

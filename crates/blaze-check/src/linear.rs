@@ -60,6 +60,18 @@ pub struct History<S: Spec> {
     log: crate::held::Mutex<Log<S>>,
 }
 
+/// An operation has started and its result has yet to be published.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PendingOperations;
+
+impl fmt::Display for PendingOperations {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("blaze-check: history has unfinished operations")
+    }
+}
+
+impl core::error::Error for PendingOperations {}
+
 struct Log<S: Spec> {
     events: Vec<Event<S>>,
     epoch: Option<u64>,
@@ -73,11 +85,11 @@ impl<S: Spec> Log<S> {
         at
     }
 
-    fn complete(&self) -> Result<(), &'static str> {
+    fn complete(&self) -> Result<(), PendingOperations> {
         // Each published operation contributes two ticks. A pending call contributes
         // one, or two if its result is still being cloned for publication.
         if self.events.len().checked_mul(2) != Some(crate::index(self.clock)) {
-            return Err("blaze-check: history has unfinished operations");
+            return Err(PendingOperations);
         }
         Ok(())
     }
@@ -153,7 +165,7 @@ impl<S: Spec> History<S> {
     #[track_caller]
     fn try_check(&self, init: S) -> Result<(), String> {
         let mut log = self.log.lock();
-        log.complete()?;
+        log.complete().map_err(|error| error.to_string())?;
         let events = &mut log.events;
         if events.len() > MAX_OPS {
             return Err(format!(
@@ -189,12 +201,13 @@ impl<S: Spec> History<S> {
     }
 
     /// Forgets the recorded operations, for a history reused across calls.
-    /// Requires all recorded operations to have finished.
-    pub fn clear(&self) {
+    /// Returns [`PendingOperations`] without modifying the log if a call is in progress.
+    pub fn clear(&self) -> Result<(), PendingOperations> {
         let mut log = self.log.lock();
-        log.complete().unwrap_or_else(|why| crate::fail(why));
+        log.complete()?;
         log.events.clear();
         log.clock = 0;
+        Ok(())
     }
 }
 

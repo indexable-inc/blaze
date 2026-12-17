@@ -399,7 +399,11 @@ pub struct ClientHandshakeState {
     server_slh_pk: SlhDsaShake128sPublicKey,
 }
 
-redacted_debug!(ClientHandshakeState);
+impl core::fmt::Debug for ClientHandshakeState {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ClientHandshakeState([REDACTED])")
+    }
+}
 
 impl ClientHandshakeState {
     /// Complete the client side of the 5-family handshake using `server_resp_frame` and optional

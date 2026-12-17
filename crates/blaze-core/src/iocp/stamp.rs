@@ -365,11 +365,11 @@ mod tests {
         let wide: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let mut bytes = vec![0u8; 104];
         bytes[0..4].copy_from_slice(&next.to_le_bytes());
-        bytes[24..32].copy_from_slice(&(EPOCH as i64 + 30).to_le_bytes());
-        bytes[32..40].copy_from_slice(&(EPOCH as i64 + 40).to_le_bytes());
+        bytes[24..32].copy_from_slice(&(i64::try_from(EPOCH).unwrap() + 30).to_le_bytes());
+        bytes[32..40].copy_from_slice(&(i64::try_from(EPOCH).unwrap() + 40).to_le_bytes());
         bytes[40..48].copy_from_slice(&7i64.to_le_bytes());
         bytes[56..60].copy_from_slice(&attributes.to_le_bytes());
-        bytes[60..64].copy_from_slice(&(wide.len() as u32).to_le_bytes());
+        bytes[60..64].copy_from_slice(&u32::try_from(wide.len()).unwrap().to_le_bytes());
         bytes[64..68].copy_from_slice(&tag.to_le_bytes());
         bytes[96..104].copy_from_slice(&id.to_le_bytes());
         bytes.extend(wide);
