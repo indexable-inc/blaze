@@ -12,11 +12,32 @@ use std::{
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{Why, counted, ensure, no_leaks, planted, small, step, under_every_failure};
-use crate::{Id, Table, TableMap, TableSet, plant::Plant};
+use crate::{Id, Newtype, NonMax, Table, TableMap, TableSet, TypedId, plant::Plant};
 
-id! {
-    /// A row of the tables under test.
-    struct Row;
+struct RowTag;
+type Row = TypedId<RowTag>;
+
+#[test]
+fn tags_preserve_layout_and_id_bounds() {
+    use core::mem::{align_of, size_of};
+
+    type Weight = Newtype<u64, RowTag>;
+    const WEIGHT: Weight = Weight::new(42);
+    assert_eq!(size_of::<Weight>(), size_of::<u64>());
+    assert_eq!(align_of::<Weight>(), align_of::<u64>());
+    assert_eq!(WEIGHT.get(), 42);
+    assert_eq!(*WEIGHT.inner(), WEIGHT.into_inner());
+
+    assert_eq!(size_of::<Row>(), 4);
+    assert_eq!(size_of::<Option<Row>>(), 4);
+    assert_eq!(Row::new(u32::MAX), None);
+    let last = Row::from_u32(NonMax::MAX);
+    assert_eq!(Row::new(NonMax::MAX), Some(last));
+    assert_eq!(Row::from_non_max(last.non_max()), last);
+    assert_eq!(last.get(), NonMax::MAX);
+    let first = Row::from_u32_or_stop(0, "row");
+    assert!(first < last);
+    assert_eq!(format!("{first:?}"), "Id#0");
 }
 
 #[test]

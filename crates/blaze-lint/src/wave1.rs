@@ -8,6 +8,7 @@ use crate::sequences::{byte_index, word_index};
 use crate::engine::{K, NO_MATCH_POS, Tok};
 use crate::{Findings, LintError, Linted, Rule, RuleSet, Scratch, Span, Unit, Variants};
 
+#[derive(Clone, Copy)]
 pub(crate) enum Anchor {
     Punct(u8),
     Word(&'static str),
@@ -20,46 +21,146 @@ pub(crate) enum Anchor {
 
 use Anchor::{AnyWord, Float, Punct, Word};
 
-syntax_checks! {
-    WhileTrue => "while_true" @ Word("while"),
-    DoubleNegations => "double_negations" @ Punct(b'-'),
-    RedundantSemicolons => "redundant_semicolons" @ Punct(b';'),
-    UnusedParens => "unused_parens" @ Punct(b'('),
-    UnusedBraces => "unused_braces" @ Punct(b'{'),
-    SnakeCase => "non_snake_case" @ Word("fn"),
-    CamelCase => "non_camel_case_types" @ Word("struct"),
-    UpperCase => "non_upper_case_globals" @ Word("const"),
-    AlmostSwapped => "clippy::almost_swapped" @ Punct(b';'),
-    EmptyRanges => "clippy::reversed_empty_ranges" @ Punct(b'.'),
-    ApproxConstant => "clippy::approx_constant" @ Float,
-    ZeroDivided => "clippy::zero_divided_by_zero" @ Punct(b'/'),
-    BadMask => "clippy::bad_bit_mask" @ Punct(b'&'),
-    AssignmentFormatting => "clippy::suspicious_assignment_formatting" @ Punct(b'='),
-    DuplicateArgument => "clippy::duplicate_underscore_argument" @ Word("fn"),
-    DoubleComparisons => "clippy::double_comparisons" @ Punct(b'|'),
-    SameCondition => "clippy::ifs_same_cond" @ Word("if"),
-    MutRangeBound => "clippy::mut_range_bound" @ Word("for"),
-    NeedlessBool => "clippy::needless_bool" @ Word("if"),
-    IdentityOp => "clippy::identity_op" @ Punct(b'+'),
-    ClosureCall => "clippy::redundant_closure_call" @ Punct(b'('),
-    NeedlessElse => "clippy::needless_else" @ Word("else"),
-    NeedlessReturn => "clippy::needless_return" @ Word("return"),
-    CollapseIf => "clippy::collapsible_if" @ Word("if"),
-    CollapseElseIf => "clippy::collapsible_else_if" @ Word("else"),
-    RedundantField => "clippy::redundant_field_names" @ Punct(b':'),
-    UnneededField => "clippy::unneeded_field_pattern" @ Punct(b':'),
-    LetAndReturn => "clippy::let_and_return" @ Word("let"),
-    RangeContains => "clippy::manual_range_contains" @ Punct(b'&'),
-    AsciiCheck => "clippy::manual_is_ascii_check" @ Punct(b'&'),
-    VecPush => "clippy::vec_init_then_push" @ Word("let"),
-    FormatString => "clippy::to_string_in_format_args" @ Word("to_string"),
-    RedundantVisibility => "clippy::redundant_pub_crate" @ Word("pub"),
-    SharedBranches => "clippy::branches_sharing_code" @ Word("if"),
-    DebugMut => "clippy::debug_assert_with_mut_call" @ Word("mut"),
-    CognitiveComplexity => "clippy::cognitive_complexity" @ Word("fn"),
-    ExcessivePrecision => "clippy::excessive_precision" @ Float,
-    UseSelf => "clippy::use_self" @ AnyWord,
+/// Each spec's position is also its activation bit and the discriminant of its check.
+#[derive(Clone, Copy)]
+pub(super) struct CheckSpec<C: Copy> {
+    pub(super) check: C,
+    pub(super) name: &'static str,
+    pub(super) anchor: Anchor,
 }
+
+pub(super) const fn check_spec<C: Copy>(
+    check: C,
+    name: &'static str,
+    anchor: Anchor,
+) -> CheckSpec<C> {
+    CheckSpec { check, name, anchor }
+}
+
+pub(super) const fn spec_checks<C: Copy, const N: usize>(specs: &[CheckSpec<C>; N]) -> [C; N] {
+    assert!(N > 0);
+    let mut checks = [specs[0].check; N];
+    let mut i = 1;
+    while i < N {
+        checks[i] = specs[i].check;
+        i += 1;
+    }
+    checks
+}
+
+pub(super) const fn spec_ids<C: Copy, const N: usize>(specs: &[CheckSpec<C>; N]) -> [LintId; N] {
+    assert!(N > 0);
+    let mut ids = [LintId::named(specs[0].name); N];
+    let mut i = 1;
+    while i < N {
+        ids[i] = LintId::named(specs[i].name);
+        i += 1;
+    }
+    ids
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Check {
+    WhileTrue,
+    DoubleNegations,
+    RedundantSemicolons,
+    UnusedParens,
+    UnusedBraces,
+    SnakeCase,
+    CamelCase,
+    UpperCase,
+    AlmostSwapped,
+    EmptyRanges,
+    ApproxConstant,
+    ZeroDivided,
+    BadMask,
+    AssignmentFormatting,
+    DuplicateArgument,
+    DoubleComparisons,
+    SameCondition,
+    MutRangeBound,
+    NeedlessBool,
+    IdentityOp,
+    ClosureCall,
+    NeedlessElse,
+    NeedlessReturn,
+    CollapseIf,
+    CollapseElseIf,
+    RedundantField,
+    UnneededField,
+    LetAndReturn,
+    RangeContains,
+    AsciiCheck,
+    VecPush,
+    FormatString,
+    RedundantVisibility,
+    SharedBranches,
+    DebugMut,
+    CognitiveComplexity,
+    ExcessivePrecision,
+    UseSelf,
+}
+
+const SPECS: [CheckSpec<Check>; 38] = [
+    check_spec(Check::WhileTrue, "while_true", Word("while")),
+    check_spec(Check::DoubleNegations, "double_negations", Punct(b'-')),
+    check_spec(Check::RedundantSemicolons, "redundant_semicolons", Punct(b';')),
+    check_spec(Check::UnusedParens, "unused_parens", Punct(b'(')),
+    check_spec(Check::UnusedBraces, "unused_braces", Punct(b'{')),
+    check_spec(Check::SnakeCase, "non_snake_case", Word("fn")),
+    check_spec(Check::CamelCase, "non_camel_case_types", Word("struct")),
+    check_spec(Check::UpperCase, "non_upper_case_globals", Word("const")),
+    check_spec(Check::AlmostSwapped, "clippy::almost_swapped", Punct(b';')),
+    check_spec(Check::EmptyRanges, "clippy::reversed_empty_ranges", Punct(b'.')),
+    check_spec(Check::ApproxConstant, "clippy::approx_constant", Float),
+    check_spec(Check::ZeroDivided, "clippy::zero_divided_by_zero", Punct(b'/')),
+    check_spec(Check::BadMask, "clippy::bad_bit_mask", Punct(b'&')),
+    check_spec(
+        Check::AssignmentFormatting,
+        "clippy::suspicious_assignment_formatting",
+        Punct(b'='),
+    ),
+    check_spec(Check::DuplicateArgument, "clippy::duplicate_underscore_argument", Word("fn")),
+    check_spec(Check::DoubleComparisons, "clippy::double_comparisons", Punct(b'|')),
+    check_spec(Check::SameCondition, "clippy::ifs_same_cond", Word("if")),
+    check_spec(Check::MutRangeBound, "clippy::mut_range_bound", Word("for")),
+    check_spec(Check::NeedlessBool, "clippy::needless_bool", Word("if")),
+    check_spec(Check::IdentityOp, "clippy::identity_op", Punct(b'+')),
+    check_spec(Check::ClosureCall, "clippy::redundant_closure_call", Punct(b'(')),
+    check_spec(Check::NeedlessElse, "clippy::needless_else", Word("else")),
+    check_spec(Check::NeedlessReturn, "clippy::needless_return", Word("return")),
+    check_spec(Check::CollapseIf, "clippy::collapsible_if", Word("if")),
+    check_spec(Check::CollapseElseIf, "clippy::collapsible_else_if", Word("else")),
+    check_spec(Check::RedundantField, "clippy::redundant_field_names", Punct(b':')),
+    check_spec(Check::UnneededField, "clippy::unneeded_field_pattern", Punct(b':')),
+    check_spec(Check::LetAndReturn, "clippy::let_and_return", Word("let")),
+    check_spec(Check::RangeContains, "clippy::manual_range_contains", Punct(b'&')),
+    check_spec(Check::AsciiCheck, "clippy::manual_is_ascii_check", Punct(b'&')),
+    check_spec(Check::VecPush, "clippy::vec_init_then_push", Word("let")),
+    check_spec(Check::FormatString, "clippy::to_string_in_format_args", Word("to_string")),
+    check_spec(Check::RedundantVisibility, "clippy::redundant_pub_crate", Word("pub")),
+    check_spec(Check::SharedBranches, "clippy::branches_sharing_code", Word("if")),
+    check_spec(Check::DebugMut, "clippy::debug_assert_with_mut_call", Word("mut")),
+    check_spec(Check::CognitiveComplexity, "clippy::cognitive_complexity", Word("fn")),
+    check_spec(Check::ExcessivePrecision, "clippy::excessive_precision", Float),
+    check_spec(Check::UseSelf, "clippy::use_self", AnyWord),
+];
+
+const _: () = {
+    let mut i = 0;
+    while i < SPECS.len() {
+        let tag = core::intrinsics::discriminant_value(&SPECS[i].check);
+        assert!(crate::sequences::byte_index(tag) == i);
+        i += 1;
+    }
+};
+
+const CHECK_LIST: [Check; SPECS.len()] = crate::wave1::spec_checks(&SPECS);
+const ID_LIST: [blaze_lint_defs::LintId; SPECS.len()] = crate::wave1::spec_ids(&SPECS);
+pub(super) const CHECKS: &[Check] = &CHECK_LIST;
+pub(super) const IDS: &[blaze_lint_defs::LintId] = &ID_LIST;
+pub(super) const MASKS: [u128; crate::wave1::OTHER_CLASS + 1] = crate::wave1::spec_masks(&SPECS);
 
 const fn bit(check: Check) -> u128 {
     1 << core::intrinsics::discriminant_value(&check)
@@ -169,13 +270,20 @@ pub(crate) const WORD_BASE: usize = LIFE_CLASS + 1;
 pub(crate) const OTHER_WORD: usize = WORD_BASE + crate::sequences::WORDS.len();
 pub(crate) const OTHER_CLASS: usize = OTHER_WORD + 1;
 
-pub(crate) const fn class_masks(anchors: &[Anchor]) -> [u128; OTHER_CLASS + 1] {
+pub(super) const fn spec_masks<C: Copy, const N: usize>(
+    specs: &[CheckSpec<C>; N],
+) -> [u128; OTHER_CLASS + 1] {
+    assert!(N <= 128);
     let mut masks = [0; OTHER_CLASS + 1];
     let mut i = 0;
-    while i < anchors.len() {
+    while i < N {
         let bits = 1u128 << i;
-        match anchors[i] {
-            Anchor::Punct(p) => masks[byte_index(p)] |= bits,
+        match specs[i].anchor {
+            Anchor::Punct(p) => {
+                let class = byte_index(p);
+                assert!(class < PUNCT_CLASSES);
+                masks[class] |= bits;
+            }
             Anchor::Word(w) => masks[WORD_BASE + word_index(w)] |= bits,
             Anchor::Int => masks[INT_CLASS] |= bits,
             Anchor::Float => masks[FLOAT_CLASS] |= bits,

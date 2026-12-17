@@ -1,39 +1,29 @@
-//! `bitflags!`: a set of named bits over an unsigned integer.
+//! A set of named bits over an unsigned integer.
 //!
-//! Two forms, those of the crates.io `bitflags` 2 this replaces:
+//! Define a marker for each set and list its flags in display order. Deriving the
+//! mask from that table also excludes any entries disabled by configuration.
 //!
-//! ```ignore
-//! bitflags! {
-//!     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-//!     pub struct Flags: u8 {
-//!         const A = 1 << 0;
-//!         const B = 1 << 1;
-//!         const AB = Flags::A.bits() | Flags::B.bits();
-//!     }
+//! ```
+//! use blaze_bitflags::{FlagBits, FlagSet};
+//!
+//! struct Permission;
+//! type Perm = FlagSet<Permission, u8>;
+//! const READ: Perm = Perm::bit(1);
+//! const WRITE: Perm = Perm::bit(2);
+//!
+//! impl FlagBits for Permission {
+//!     type Repr = u8;
+//!     const TYPE_NAME: &'static str = "Perm";
+//!     const FLAGS: &'static [(&'static str, Perm)] = &[("READ", READ), ("WRITE", WRITE)];
+//!     const ALL: u8 = Perm::mask_of(Self::FLAGS);
 //! }
 //!
-//! #[derive(Clone, Copy, PartialEq, Eq)]
-//! pub struct Mine(u16);
-//! bitflags! {
-//!     impl Mine: u16 {
-//!         const X = 1;
-//!     }
-//! }
+//! assert_eq!(READ.union(WRITE), Perm::ALL);
 //! ```
 //!
-//! The first declares the struct, over a hidden [`__private::Raw`] whose `Debug` prints the set
-//! as bitflags does (`Flags(A | B)`, `Flags(A | 0x10)`, `Flags(0x0)`); the second adds the flags
-//! to the caller's own one-field struct, which writes its own `Debug` (usually with
-//! [`parser::to_writer`]). Both give each flag as an associated `const`, the set operations as
-//! `const fn`s (`empty`, `all`, `bits`, `from_bits`, `from_bits_truncate`, `from_bits_retain`,
-//! `contains`, `intersects`, `union`, `intersection`, `difference`, `symmetric_difference`,
-//! `complement`, `insert`, `remove`, `toggle`, `set`, `is_empty`, `is_all`), `from_name`,
-//! `iter`, `iter_names`, the operators `| & ^ - !` and their assignments, `Extend`,
-//! `FromIterator` and `IntoIterator`, and [`Flags`].
-//!
-//! `all` is every declared flag OR-ed together; `complement` and `!` keep only those bits;
-//! `from_bits` refuses a bit no flag declares, `from_bits_truncate` drops it, and
-//! `from_bits_retain` keeps it.
+//! `from_bits_checked` rejects unknown bits, `from_bits_truncate` drops them,
+//! and `from_bits_retain` preserves them. Complement keeps only declared bits.
+//! Custom representations can implement [`Flags`] directly to use [`iter`] and [`parser`].
 
 #![no_std]
 #![feature(register_tool)]
@@ -45,8 +35,11 @@
 mod tests;
 
 use core::{
+    cmp::Ordering,
     fmt,
-    ops::{BitAnd, BitOr, Not},
+    hash::{Hash, Hasher},
+    marker::PhantomData,
+    ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Not, Sub, SubAssign},
 };
 
 /// The integers a set of flags can be over.
@@ -80,7 +73,7 @@ impl Bits for usize {
     const EMPTY: Self = 0;
 }
 
-/// A type `bitflags!` made: its integer and its named flags, in declaration order.
+/// A set's integer and named flags, in declaration order.
 pub trait Flags: Sized + 'static {
     type Bits: Bits;
     const FLAGS: &'static [(&'static str, Self)];
@@ -191,361 +184,752 @@ pub mod parser {
     }
 }
 
-/// What the macro's expansion names; not for callers.
-#[doc(hidden)]
-pub mod __private {
-    use core::{fmt, marker::PhantomData};
+/// The declaration shared by every set with marker `Self`.
+pub trait FlagBits: Sized + 'static {
+    type Repr: Bits + 'static;
+    const TYPE_NAME: &'static str;
+    /// Union of the entries in `FLAGS`. Use the set's `mask_of` to compute this.
+    const ALL: Self::Repr;
+    const FLAGS: &'static [(&'static str, FlagSet<Self, Self::Repr>)];
+}
 
-    use crate::{Bits, Flags, parser};
+/// A transparent bit mask. Only the representation contributes to layout and traits.
+#[repr(transparent)]
+pub struct FlagSet<E, R = u32> {
+    bits: R,
+    _marker: PhantomData<fn(E) -> E>,
+}
 
-    /// The bits of a struct `bitflags!` declares. `F` is that struct, held only to print the
-    /// set by its flags' names; `fn() -> F` keeps `Raw` free of `F`'s size and auto traits.
-    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-    pub struct Raw<B, F> {
-        pub bits: B,
-        flags: PhantomData<fn() -> F>,
+impl<E, R: Clone> Clone for FlagSet<E, R> {
+    fn clone(&self) -> Self {
+        Self { bits: self.bits.clone(), _marker: PhantomData }
+    }
+}
+
+impl<E, R: Copy> Copy for FlagSet<E, R> {}
+
+impl<E, R: PartialEq> PartialEq for FlagSet<E, R> {
+    fn eq(&self, other: &Self) -> bool {
+        self.bits == other.bits
+    }
+}
+
+impl<E, R: Eq> Eq for FlagSet<E, R> {}
+
+impl<E, R: PartialOrd> PartialOrd for FlagSet<E, R> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.bits.partial_cmp(&other.bits)
+    }
+}
+
+impl<E, R: Ord> Ord for FlagSet<E, R> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.bits.cmp(&other.bits)
+    }
+}
+
+impl<E, R: Hash> Hash for FlagSet<E, R> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.bits.hash(state);
+    }
+}
+
+impl<E, R: Default> Default for FlagSet<E, R> {
+    fn default() -> Self {
+        Self { bits: R::default(), _marker: PhantomData }
+    }
+}
+
+impl<E: FlagBits<Repr = R>, R: Bits + 'static> FlagSet<E, R> {
+    pub const EMPTY: Self = Self::from_bits_retain(R::EMPTY);
+    pub const ALL: Self = Self::from_bits_retain(E::ALL);
+
+    pub const fn empty() -> Self {
+        Self::EMPTY
     }
 
-    impl<B, F> Raw<B, F> {
-        #[inline]
-        pub const fn new(bits: B) -> Raw<B, F> {
-            Raw { bits, flags: PhantomData }
-        }
+    pub const fn all() -> Self {
+        Self::ALL
     }
 
-    impl<B: Bits, F: Flags<Bits = B>> fmt::Debug for Raw<B, F> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            if self.bits == B::EMPTY {
-                write!(f, "{:#x}", self.bits)
-            } else {
-                parser::to_writer(&F::from_bits_retain(self.bits), f)
+    /// Declare a flag, including a composite, without consulting the set's mask.
+    pub const fn bit(bits: R) -> Self {
+        Self::from_bits_retain(bits)
+    }
+
+    pub const fn bits(&self) -> R {
+        self.bits
+    }
+
+    pub const fn from_bits_retain(bits: R) -> Self {
+        Self { bits, _marker: PhantomData }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        for (declared, flag) in E::FLAGS {
+            if name == *declared {
+                return Some(*flag);
             }
+        }
+        None
+    }
+
+    pub fn iter(&self) -> iter::Iter<Self> {
+        iter::Iter::new(self)
+    }
+
+    pub fn iter_names(&self) -> iter::IterNames<Self> {
+        iter::IterNames::new(self)
+    }
+}
+
+impl<E: FlagBits<Repr = R>, R: Bits + 'static> Flags for FlagSet<E, R> {
+    type Bits = R;
+    const FLAGS: &'static [(&'static str, Self)] = E::FLAGS;
+
+    fn bits(&self) -> R {
+        self.bits
+    }
+
+    fn from_bits_retain(bits: R) -> Self {
+        Self::from_bits_retain(bits)
+    }
+}
+
+impl<E: FlagBits<Repr = R>, R: Bits + 'static> fmt::Debug for FlagSet<E, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(E::TYPE_NAME)?;
+        f.write_str("(")?;
+        if self.bits == R::EMPTY {
+            f.write_str("0x0")?;
+        } else {
+            parser::to_writer(self, &mut *f)?;
+        }
+        f.write_str(")")
+    }
+}
+
+impl<E: FlagBits<Repr = R>, R: Bits + 'static> BitOr for FlagSet<E, R> {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits | other.bits)
+    }
+}
+
+impl<E: FlagBits<Repr = R>, R: Bits + 'static> BitOrAssign for FlagSet<E, R> {
+    fn bitor_assign(&mut self, other: Self) {
+        *self = *self | other;
+    }
+}
+
+impl<E: FlagBits<Repr = R>, R: Bits + 'static> BitAnd for FlagSet<E, R> {
+    type Output = Self;
+
+    fn bitand(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits & other.bits)
+    }
+}
+
+impl<E: FlagBits<Repr = R>, R: Bits + 'static> BitAndAssign for FlagSet<E, R> {
+    fn bitand_assign(&mut self, other: Self) {
+        *self = *self & other;
+    }
+}
+
+impl<E: FlagBits<Repr = R>, R: Bits + BitXor<Output = R> + 'static> BitXor for FlagSet<E, R> {
+    type Output = Self;
+
+    fn bitxor(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits ^ other.bits)
+    }
+}
+
+impl<E: FlagBits<Repr = R>, R: Bits + BitXor<Output = R> + 'static> BitXorAssign for FlagSet<E, R> {
+    fn bitxor_assign(&mut self, other: Self) {
+        *self = *self ^ other;
+    }
+}
+
+impl<E: FlagBits<Repr = R>, R: Bits + 'static> Sub for FlagSet<E, R> {
+    type Output = Self;
+
+    fn sub(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits & !other.bits)
+    }
+}
+
+impl<E: FlagBits<Repr = R>, R: Bits + 'static> SubAssign for FlagSet<E, R> {
+    fn sub_assign(&mut self, other: Self) {
+        *self = *self - other;
+    }
+}
+
+impl<E: FlagBits<Repr = R>, R: Bits + 'static> Not for FlagSet<E, R> {
+    type Output = Self;
+
+    fn not(self) -> Self {
+        Self::from_bits_retain(!self.bits & E::ALL)
+    }
+}
+
+impl<E: FlagBits<Repr = R>, R: Bits + 'static> Extend<Self> for FlagSet<E, R> {
+    fn extend<I: IntoIterator<Item = Self>>(&mut self, flags: I) {
+        for flag in flags {
+            *self |= flag;
         }
     }
 }
 
-/// Declares a set of flags: see the crate's documentation.
-#[macro_export]
-macro_rules! bitflags {
-    (
-        $(#[$outer:meta])*
-        $vis:vis struct $Name:ident: $T:ty {
-            $(
-                $(#[$inner:meta])*
-                const $Flag:ident = $value:expr;
-            )*
+impl<E: FlagBits<Repr = R>, R: Bits + 'static> FromIterator<Self> for FlagSet<E, R> {
+    fn from_iter<I: IntoIterator<Item = Self>>(flags: I) -> Self {
+        let mut set = Self::EMPTY;
+        set.extend(flags);
+        set
+    }
+}
+
+impl<E: FlagBits<Repr = R>, R: Bits + 'static> IntoIterator for FlagSet<E, R> {
+    type Item = Self;
+    type IntoIter = iter::Iter<Self>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+// The built-in integer operators are const even on Stage-0, where the generic
+// BitAnd, BitOr, BitXor and Not trait methods cannot be called in const fns.
+impl<E: FlagBits<Repr = u8>> FlagSet<E, u8> {
+    pub const fn mask_of(mut flags: &[(&str, Self)]) -> u8 {
+        let mut mask = 0;
+        while let [(_, flag), rest @ ..] = flags {
+            mask |= flag.bits;
+            flags = rest;
         }
-        $($rest:tt)*
-    ) => {
-        $(#[$outer])*
-        $vis struct $Name($crate::__private::Raw<$T, $Name>);
+        mask
+    }
 
-        impl $Name {
-            /// The set's bits.
-            #[inline]
-            pub const fn bits(&self) -> $T {
-                self.0.bits
-            }
+    pub const fn from_bits_checked(bits: u8) -> Option<Self> {
+        if bits & !E::ALL == 0 { Some(Self::from_bits_retain(bits)) } else { None }
+    }
 
-            /// The set of exactly `bits`, named by a flag or not.
-            #[inline]
-            pub const fn from_bits_retain(bits: $T) -> Self {
-                Self($crate::__private::Raw::new(bits))
-            }
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        Self::from_bits_checked(bits)
+    }
+
+    pub const fn from_bits_truncate(bits: u8) -> Self {
+        Self::from_bits_retain(bits & E::ALL)
+    }
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits | other.bits)
+    }
+
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits & other.bits)
+    }
+
+    #[must_use]
+    pub const fn without(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits & !other.bits)
+    }
+
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        self.without(other)
+    }
+
+    #[must_use]
+    pub const fn symmetric_difference(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits ^ other.bits)
+    }
+
+    #[must_use]
+    pub const fn complement(self) -> Self {
+        Self::from_bits_truncate(!self.bits)
+    }
+
+    pub const fn contains(&self, other: Self) -> bool {
+        self.bits & other.bits == other.bits
+    }
+
+    pub const fn intersects(&self, other: Self) -> bool {
+        self.bits & other.bits != 0
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.bits == 0
+    }
+
+    pub const fn is_all(&self) -> bool {
+        self.contains(Self::ALL)
+    }
+
+    pub const fn insert(&mut self, other: Self) {
+        *self = self.union(other);
+    }
+
+    pub const fn remove(&mut self, other: Self) {
+        *self = self.without(other);
+    }
+
+    pub const fn toggle(&mut self, other: Self) {
+        *self = self.symmetric_difference(other);
+    }
+
+    pub const fn set(&mut self, other: Self, value: bool) {
+        if value {
+            self.insert(other);
+        } else {
+            self.remove(other);
         }
+    }
+}
 
-        $crate::bitflags! { @flags $Name: $T { $($(#[$inner])* const $Flag = $value;)* } }
-
-        $crate::bitflags! { $($rest)* }
-    };
-    (
-        $(#[$outer:meta])*
-        impl $Name:ident: $T:ty {
-            $(
-                $(#[$inner:meta])*
-                const $Flag:ident = $value:expr;
-            )*
+impl<E: FlagBits<Repr = u16>> FlagSet<E, u16> {
+    pub const fn mask_of(mut flags: &[(&str, Self)]) -> u16 {
+        let mut mask = 0;
+        while let [(_, flag), rest @ ..] = flags {
+            mask |= flag.bits;
+            flags = rest;
         }
-        $($rest:tt)*
-    ) => {
-        $(#[$outer])*
-        impl $Name {
-            /// The set's bits.
-            #[inline]
-            pub const fn bits(&self) -> $T {
-                self.0
-            }
+        mask
+    }
 
-            /// The set of exactly `bits`, named by a flag or not.
-            #[inline]
-            pub const fn from_bits_retain(bits: $T) -> Self {
-                Self(bits)
-            }
+    pub const fn from_bits_checked(bits: u16) -> Option<Self> {
+        if bits & !E::ALL == 0 { Some(Self::from_bits_retain(bits)) } else { None }
+    }
+
+    pub const fn from_bits(bits: u16) -> Option<Self> {
+        Self::from_bits_checked(bits)
+    }
+
+    pub const fn from_bits_truncate(bits: u16) -> Self {
+        Self::from_bits_retain(bits & E::ALL)
+    }
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits | other.bits)
+    }
+
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits & other.bits)
+    }
+
+    #[must_use]
+    pub const fn without(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits & !other.bits)
+    }
+
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        self.without(other)
+    }
+
+    #[must_use]
+    pub const fn symmetric_difference(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits ^ other.bits)
+    }
+
+    #[must_use]
+    pub const fn complement(self) -> Self {
+        Self::from_bits_truncate(!self.bits)
+    }
+
+    pub const fn contains(&self, other: Self) -> bool {
+        self.bits & other.bits == other.bits
+    }
+
+    pub const fn intersects(&self, other: Self) -> bool {
+        self.bits & other.bits != 0
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.bits == 0
+    }
+
+    pub const fn is_all(&self) -> bool {
+        self.contains(Self::ALL)
+    }
+
+    pub const fn insert(&mut self, other: Self) {
+        *self = self.union(other);
+    }
+
+    pub const fn remove(&mut self, other: Self) {
+        *self = self.without(other);
+    }
+
+    pub const fn toggle(&mut self, other: Self) {
+        *self = self.symmetric_difference(other);
+    }
+
+    pub const fn set(&mut self, other: Self, value: bool) {
+        if value {
+            self.insert(other);
+        } else {
+            self.remove(other);
         }
+    }
+}
 
-        $crate::bitflags! { @flags $Name: $T { $($(#[$inner])* const $Flag = $value;)* } }
-
-        $crate::bitflags! { $($rest)* }
-    };
-    () => {};
-    // Shared implementations over the two forms' bits and from_bits_retain.
-    (@flags $Name:ident: $T:ty { $($(#[$inner:meta])* const $Flag:ident = $value:expr;)* }) => {
-        impl $Name {
-            $(
-                $(#[$inner])*
-                pub const $Flag: Self = Self::from_bits_retain($value);
-            )*
-
-            #[inline]
-            pub const fn empty() -> Self {
-                Self::from_bits_retain(0)
-            }
-
-            /// Every declared flag.
-            #[inline]
-            pub const fn all() -> Self {
-                // Compute the mask once from the same enabled flags as iter_names.
-                const MASK: $T = {
-                    let mut flags = <$Name as $crate::Flags>::FLAGS;
-                    let mut bits: $T = 0;
-                    while let [(_, flag), rest @ ..] = flags {
-                        bits |= $Name::bits(flag);
-                        flags = rest;
-                    }
-                    bits
-                };
-                Self::from_bits_retain(MASK)
-            }
-
-            /// `bits`, or `None` when it has a bit no flag declares.
-            #[inline]
-            pub const fn from_bits(bits: $T) -> ::core::option::Option<Self> {
-                if bits & !Self::bits(&Self::all()) == 0 {
-                    ::core::option::Option::Some(Self::from_bits_retain(bits))
-                } else {
-                    ::core::option::Option::None
-                }
-            }
-
-            /// `bits` without the bits no flag declares.
-            #[inline]
-            pub const fn from_bits_truncate(bits: $T) -> Self {
-                Self::from_bits_retain(bits & Self::bits(&Self::all()))
-            }
-
-            /// The flag declared as `name`.
-            pub fn from_name(name: &str) -> ::core::option::Option<Self> {
-                for (declared, flag) in <Self as $crate::Flags>::FLAGS {
-                    if name == *declared {
-                        return ::core::option::Option::Some(Self::from_bits_retain(Self::bits(flag)));
-                    }
-                }
-                ::core::option::Option::None
-            }
-
-            #[inline]
-            pub const fn is_empty(&self) -> bool {
-                Self::bits(self) == 0
-            }
-
-            /// Whether every declared flag is in the set.
-            #[inline]
-            pub const fn is_all(&self) -> bool {
-                let all = Self::bits(&Self::all());
-                all & Self::bits(self) == all
-            }
-
-            #[inline]
-            pub const fn intersects(&self, other: Self) -> bool {
-                Self::bits(self) & Self::bits(&other) != 0
-            }
-
-            #[inline]
-            pub const fn contains(&self, other: Self) -> bool {
-                Self::bits(self) & Self::bits(&other) == Self::bits(&other)
-            }
-
-            #[inline]
-            pub const fn insert(&mut self, other: Self) {
-                *self = Self::from_bits_retain(Self::bits(self) | Self::bits(&other));
-            }
-
-            #[inline]
-            pub const fn remove(&mut self, other: Self) {
-                *self = Self::from_bits_retain(Self::bits(self) & !Self::bits(&other));
-            }
-
-            #[inline]
-            pub const fn toggle(&mut self, other: Self) {
-                *self = Self::from_bits_retain(Self::bits(self) ^ Self::bits(&other));
-            }
-
-            /// Inserts `other` when `value`, else removes it.
-            #[inline]
-            pub const fn set(&mut self, other: Self, value: bool) {
-                if value {
-                    Self::insert(self, other);
-                } else {
-                    Self::remove(self, other);
-                }
-            }
-
-            #[inline]
-            #[must_use]
-            pub const fn intersection(self, other: Self) -> Self {
-                Self::from_bits_retain(Self::bits(&self) & Self::bits(&other))
-            }
-
-            #[inline]
-            #[must_use]
-            pub const fn union(self, other: Self) -> Self {
-                Self::from_bits_retain(Self::bits(&self) | Self::bits(&other))
-            }
-
-            #[inline]
-            #[must_use]
-            pub const fn difference(self, other: Self) -> Self {
-                Self::from_bits_retain(Self::bits(&self) & !Self::bits(&other))
-            }
-
-            #[inline]
-            #[must_use]
-            pub const fn symmetric_difference(self, other: Self) -> Self {
-                Self::from_bits_retain(Self::bits(&self) ^ Self::bits(&other))
-            }
-
-            /// The declared flags not in the set.
-            #[inline]
-            #[must_use]
-            pub const fn complement(self) -> Self {
-                Self::from_bits_truncate(!Self::bits(&self))
-            }
-
-            /// The named flags, then the bits no flag names as one value.
-            #[inline]
-            pub fn iter(&self) -> $crate::iter::Iter<Self> {
-                $crate::iter::Iter::new(self)
-            }
-
-            /// The named flags with their names.
-            #[inline]
-            pub fn iter_names(&self) -> $crate::iter::IterNames<Self> {
-                $crate::iter::IterNames::new(self)
-            }
+impl<E: FlagBits<Repr = u32>> FlagSet<E, u32> {
+    pub const fn mask_of(mut flags: &[(&str, Self)]) -> u32 {
+        let mut mask = 0;
+        while let [(_, flag), rest @ ..] = flags {
+            mask |= flag.bits;
+            flags = rest;
         }
+        mask
+    }
 
-        impl $crate::Flags for $Name {
-            type Bits = $T;
-            // A cfg-disabled constant must also disappear from its table entry.
-            #[allow(unused_doc_comments)]
-            const FLAGS: &'static [(&'static str, Self)] = &[
-                $(
-                    $(#[$inner])*
-                    (::core::stringify!($Flag), Self::$Flag),
-                )*
-            ];
+    pub const fn from_bits_checked(bits: u32) -> Option<Self> {
+        if bits & !E::ALL == 0 { Some(Self::from_bits_retain(bits)) } else { None }
+    }
 
-            #[inline]
-            fn bits(&self) -> $T {
-                $Name::bits(self)
-            }
+    pub const fn from_bits(bits: u32) -> Option<Self> {
+        Self::from_bits_checked(bits)
+    }
 
-            #[inline]
-            fn from_bits_retain(bits: $T) -> Self {
-                $Name::from_bits_retain(bits)
-            }
+    pub const fn from_bits_truncate(bits: u32) -> Self {
+        Self::from_bits_retain(bits & E::ALL)
+    }
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits | other.bits)
+    }
+
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits & other.bits)
+    }
+
+    #[must_use]
+    pub const fn without(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits & !other.bits)
+    }
+
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        self.without(other)
+    }
+
+    #[must_use]
+    pub const fn symmetric_difference(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits ^ other.bits)
+    }
+
+    #[must_use]
+    pub const fn complement(self) -> Self {
+        Self::from_bits_truncate(!self.bits)
+    }
+
+    pub const fn contains(&self, other: Self) -> bool {
+        self.bits & other.bits == other.bits
+    }
+
+    pub const fn intersects(&self, other: Self) -> bool {
+        self.bits & other.bits != 0
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.bits == 0
+    }
+
+    pub const fn is_all(&self) -> bool {
+        self.contains(Self::ALL)
+    }
+
+    pub const fn insert(&mut self, other: Self) {
+        *self = self.union(other);
+    }
+
+    pub const fn remove(&mut self, other: Self) {
+        *self = self.without(other);
+    }
+
+    pub const fn toggle(&mut self, other: Self) {
+        *self = self.symmetric_difference(other);
+    }
+
+    pub const fn set(&mut self, other: Self, value: bool) {
+        if value {
+            self.insert(other);
+        } else {
+            self.remove(other);
         }
+    }
+}
 
-        impl ::core::ops::BitOr for $Name {
-            type Output = Self;
-            #[inline]
-            fn bitor(self, other: Self) -> Self {
-                Self::union(self, other)
-            }
+impl<E: FlagBits<Repr = u64>> FlagSet<E, u64> {
+    pub const fn mask_of(mut flags: &[(&str, Self)]) -> u64 {
+        let mut mask = 0;
+        while let [(_, flag), rest @ ..] = flags {
+            mask |= flag.bits;
+            flags = rest;
         }
+        mask
+    }
 
-        impl ::core::ops::BitOrAssign for $Name {
-            #[inline]
-            fn bitor_assign(&mut self, other: Self) {
-                Self::insert(self, other);
-            }
-        }
+    pub const fn from_bits_checked(bits: u64) -> Option<Self> {
+        if bits & !E::ALL == 0 { Some(Self::from_bits_retain(bits)) } else { None }
+    }
 
-        impl ::core::ops::BitAnd for $Name {
-            type Output = Self;
-            #[inline]
-            fn bitand(self, other: Self) -> Self {
-                Self::intersection(self, other)
-            }
-        }
+    pub const fn from_bits(bits: u64) -> Option<Self> {
+        Self::from_bits_checked(bits)
+    }
 
-        impl ::core::ops::BitAndAssign for $Name {
-            #[inline]
-            fn bitand_assign(&mut self, other: Self) {
-                *self = Self::from_bits_retain(Self::bits(self) & Self::bits(&other));
-            }
-        }
+    pub const fn from_bits_truncate(bits: u64) -> Self {
+        Self::from_bits_retain(bits & E::ALL)
+    }
 
-        impl ::core::ops::BitXor for $Name {
-            type Output = Self;
-            #[inline]
-            fn bitxor(self, other: Self) -> Self {
-                Self::symmetric_difference(self, other)
-            }
-        }
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits | other.bits)
+    }
 
-        impl ::core::ops::BitXorAssign for $Name {
-            #[inline]
-            fn bitxor_assign(&mut self, other: Self) {
-                Self::toggle(self, other);
-            }
-        }
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits & other.bits)
+    }
 
-        impl ::core::ops::Sub for $Name {
-            type Output = Self;
-            #[inline]
-            fn sub(self, other: Self) -> Self {
-                Self::difference(self, other)
-            }
-        }
+    #[must_use]
+    pub const fn without(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits & !other.bits)
+    }
 
-        impl ::core::ops::SubAssign for $Name {
-            #[inline]
-            fn sub_assign(&mut self, other: Self) {
-                Self::remove(self, other);
-            }
-        }
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        self.without(other)
+    }
 
-        impl ::core::ops::Not for $Name {
-            type Output = Self;
-            #[inline]
-            fn not(self) -> Self {
-                Self::complement(self)
-            }
-        }
+    #[must_use]
+    pub const fn symmetric_difference(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits ^ other.bits)
+    }
 
-        impl ::core::iter::Extend<$Name> for $Name {
-            fn extend<I: ::core::iter::IntoIterator<Item = Self>>(&mut self, flags: I) {
-                for flag in flags {
-                    Self::insert(self, flag);
-                }
-            }
-        }
+    #[must_use]
+    pub const fn complement(self) -> Self {
+        Self::from_bits_truncate(!self.bits)
+    }
 
-        impl ::core::iter::FromIterator<$Name> for $Name {
-            fn from_iter<I: ::core::iter::IntoIterator<Item = Self>>(flags: I) -> Self {
-                let mut set = Self::empty();
-                ::core::iter::Extend::extend(&mut set, flags);
-                set
-            }
-        }
+    pub const fn contains(&self, other: Self) -> bool {
+        self.bits & other.bits == other.bits
+    }
 
-        impl ::core::iter::IntoIterator for $Name {
-            type Item = Self;
-            type IntoIter = $crate::iter::Iter<Self>;
-            fn into_iter(self) -> $crate::iter::Iter<Self> {
-                $crate::iter::Iter::new(&self)
-            }
+    pub const fn intersects(&self, other: Self) -> bool {
+        self.bits & other.bits != 0
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.bits == 0
+    }
+
+    pub const fn is_all(&self) -> bool {
+        self.contains(Self::ALL)
+    }
+
+    pub const fn insert(&mut self, other: Self) {
+        *self = self.union(other);
+    }
+
+    pub const fn remove(&mut self, other: Self) {
+        *self = self.without(other);
+    }
+
+    pub const fn toggle(&mut self, other: Self) {
+        *self = self.symmetric_difference(other);
+    }
+
+    pub const fn set(&mut self, other: Self, value: bool) {
+        if value {
+            self.insert(other);
+        } else {
+            self.remove(other);
         }
-    };
+    }
+}
+
+impl<E: FlagBits<Repr = u128>> FlagSet<E, u128> {
+    pub const fn mask_of(mut flags: &[(&str, Self)]) -> u128 {
+        let mut mask = 0;
+        while let [(_, flag), rest @ ..] = flags {
+            mask |= flag.bits;
+            flags = rest;
+        }
+        mask
+    }
+
+    pub const fn from_bits_checked(bits: u128) -> Option<Self> {
+        if bits & !E::ALL == 0 { Some(Self::from_bits_retain(bits)) } else { None }
+    }
+
+    pub const fn from_bits(bits: u128) -> Option<Self> {
+        Self::from_bits_checked(bits)
+    }
+
+    pub const fn from_bits_truncate(bits: u128) -> Self {
+        Self::from_bits_retain(bits & E::ALL)
+    }
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits | other.bits)
+    }
+
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits & other.bits)
+    }
+
+    #[must_use]
+    pub const fn without(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits & !other.bits)
+    }
+
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        self.without(other)
+    }
+
+    #[must_use]
+    pub const fn symmetric_difference(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits ^ other.bits)
+    }
+
+    #[must_use]
+    pub const fn complement(self) -> Self {
+        Self::from_bits_truncate(!self.bits)
+    }
+
+    pub const fn contains(&self, other: Self) -> bool {
+        self.bits & other.bits == other.bits
+    }
+
+    pub const fn intersects(&self, other: Self) -> bool {
+        self.bits & other.bits != 0
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.bits == 0
+    }
+
+    pub const fn is_all(&self) -> bool {
+        self.contains(Self::ALL)
+    }
+
+    pub const fn insert(&mut self, other: Self) {
+        *self = self.union(other);
+    }
+
+    pub const fn remove(&mut self, other: Self) {
+        *self = self.without(other);
+    }
+
+    pub const fn toggle(&mut self, other: Self) {
+        *self = self.symmetric_difference(other);
+    }
+
+    pub const fn set(&mut self, other: Self, value: bool) {
+        if value {
+            self.insert(other);
+        } else {
+            self.remove(other);
+        }
+    }
+}
+
+impl<E: FlagBits<Repr = usize>> FlagSet<E, usize> {
+    pub const fn mask_of(mut flags: &[(&str, Self)]) -> usize {
+        let mut mask = 0;
+        while let [(_, flag), rest @ ..] = flags {
+            mask |= flag.bits;
+            flags = rest;
+        }
+        mask
+    }
+
+    pub const fn from_bits_checked(bits: usize) -> Option<Self> {
+        if bits & !E::ALL == 0 { Some(Self::from_bits_retain(bits)) } else { None }
+    }
+
+    pub const fn from_bits(bits: usize) -> Option<Self> {
+        Self::from_bits_checked(bits)
+    }
+
+    pub const fn from_bits_truncate(bits: usize) -> Self {
+        Self::from_bits_retain(bits & E::ALL)
+    }
+
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits | other.bits)
+    }
+
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits & other.bits)
+    }
+
+    #[must_use]
+    pub const fn without(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits & !other.bits)
+    }
+
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        self.without(other)
+    }
+
+    #[must_use]
+    pub const fn symmetric_difference(self, other: Self) -> Self {
+        Self::from_bits_retain(self.bits ^ other.bits)
+    }
+
+    #[must_use]
+    pub const fn complement(self) -> Self {
+        Self::from_bits_truncate(!self.bits)
+    }
+
+    pub const fn contains(&self, other: Self) -> bool {
+        self.bits & other.bits == other.bits
+    }
+
+    pub const fn intersects(&self, other: Self) -> bool {
+        self.bits & other.bits != 0
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.bits == 0
+    }
+
+    pub const fn is_all(&self) -> bool {
+        self.contains(Self::ALL)
+    }
+
+    pub const fn insert(&mut self, other: Self) {
+        *self = self.union(other);
+    }
+
+    pub const fn remove(&mut self, other: Self) {
+        *self = self.without(other);
+    }
+
+    pub const fn toggle(&mut self, other: Self) {
+        *self = self.symmetric_difference(other);
+    }
+
+    pub const fn set(&mut self, other: Self, value: bool) {
+        if value {
+            self.insert(other);
+        } else {
+            self.remove(other);
+        }
+    }
 }

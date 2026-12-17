@@ -2,46 +2,135 @@
 
 use super::Anchor;
 use crate::engine::{K, NO_MATCH_POS};
-use crate::wave1::Tokens;
+use crate::wave1::{CheckSpec, Tokens, check_spec};
 use blaze_hash::{FixedState, cap::Map};
 use blaze_own::{Alloc, cap::Vec};
 use crate::{Span, SyntaxFinding};
 
-syntax_checks! {
-    AsyncYieldsAsync => "clippy::async_yields_async" @ Anchor::Word("async"),
-    OptionEnvUnwrap => "clippy::option_env_unwrap" @ Anchor::Word("option_env"),
-    UninitAssumedInit => "clippy::uninit_assumed_init" @ Anchor::Word("MaybeUninit"),
-    MemReplaceWithUninit => "clippy::mem_replace_with_uninit" @ Anchor::Word("replace"),
-    NonOctalUnixPermissions => "clippy::non_octal_unix_permissions" @ Anchor::Word("from_mode"),
-    MistypedLiteralSuffixes => "clippy::mistyped_literal_suffixes" @ Anchor::Int,
-    ModuloOne => "clippy::modulo_one" @ Anchor::Punct(b'%'),
-    UnitCmp => "clippy::unit_cmp" @ Anchor::Punct(b'='),
-    SuspiciousSplitn => "clippy::suspicious_splitn" @ Anchor::Word("splitn"),
-    IteratorStepByZero => "clippy::iterator_step_by_zero" @ Anchor::Word("step_by"),
-    IterSkipZero => "clippy::iter_skip_zero" @ Anchor::Word("skip"),
-    PossibleMissingComma => "clippy::possible_missing_comma" @ Anchor::Punct(b'['),
-    MinMax => "clippy::min_max" @ Anchor::Word("min"),
-    PanickingOverflowChecks => "clippy::panicking_overflow_checks" @ Anchor::Punct(b'<'),
-    NonsensicalOpenOptions => "clippy::nonsensical_open_options" @ Anchor::Word("OpenOptions"),
-    VecResizeToZero => "clippy::vec_resize_to_zero" @ Anchor::Word("resize"),
-    MutFromRef => "clippy::mut_from_ref" @ Anchor::Word("unsafe"),
-    MatchStrCaseMismatch => "clippy::match_str_case_mismatch" @ Anchor::Word("match"),
-    TransmutingNull => "clippy::transmuting_null" @ Anchor::Word("transmute"),
-    TransmuteNullToFn => "clippy::transmute_null_to_fn" @ Anchor::Word("transmute"),
-    WrongTransmute => "clippy::wrong_transmute" @ Anchor::Word("transmute"),
-    InvisibleCharacters => "clippy::invisible_characters" @ Anchor::Lit,
-    EagerTransmute => "clippy::eager_transmute" @ Anchor::Word("transmute"),
-    UnitHash => "clippy::unit_hash" @ Anchor::Word("hash"),
-    InvalidRegex => "clippy::invalid_regex" @ Anchor::Word("Regex"),
-    DeriveOrd => "clippy::derive_ord_xor_partial_ord" @ Anchor::Word("impl"),
-    DeriveHash => "clippy::derived_hash_with_manual_eq" @ Anchor::Word("impl"),
-    UnportableVariant => "clippy::enum_clike_unportable_variant" @ Anchor::Punct(b'='),
-    HashBorrow => "clippy::impl_hash_borrow_with_str_and_bytes" @ Anchor::Word("impl"),
-    ShadowDisplay => "clippy::inherent_to_string_shadow_display" @ Anchor::Word("impl"),
-    RecursiveFormat => "clippy::recursive_format_impl" @ Anchor::Punct(b'!'),
-    SerdeVisitor => "clippy::serde_api_misuse" @ Anchor::Word("impl"),
-    PrintInFormat => "clippy::print_in_format_impl" @ Anchor::Punct(b'!'),
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum Check {
+    AsyncYieldsAsync,
+    OptionEnvUnwrap,
+    UninitAssumedInit,
+    MemReplaceWithUninit,
+    NonOctalUnixPermissions,
+    MistypedLiteralSuffixes,
+    ModuloOne,
+    UnitCmp,
+    SuspiciousSplitn,
+    IteratorStepByZero,
+    IterSkipZero,
+    PossibleMissingComma,
+    MinMax,
+    PanickingOverflowChecks,
+    NonsensicalOpenOptions,
+    VecResizeToZero,
+    MutFromRef,
+    MatchStrCaseMismatch,
+    TransmutingNull,
+    TransmuteNullToFn,
+    WrongTransmute,
+    InvisibleCharacters,
+    EagerTransmute,
+    UnitHash,
+    InvalidRegex,
+    DeriveOrd,
+    DeriveHash,
+    UnportableVariant,
+    HashBorrow,
+    ShadowDisplay,
+    RecursiveFormat,
+    SerdeVisitor,
+    PrintInFormat,
 }
+
+const SPECS: [CheckSpec<Check>; 33] = [
+    check_spec(Check::AsyncYieldsAsync, "clippy::async_yields_async", Anchor::Word("async")),
+    check_spec(Check::OptionEnvUnwrap, "clippy::option_env_unwrap", Anchor::Word("option_env")),
+    check_spec(
+        Check::UninitAssumedInit,
+        "clippy::uninit_assumed_init",
+        Anchor::Word("MaybeUninit"),
+    ),
+    check_spec(
+        Check::MemReplaceWithUninit,
+        "clippy::mem_replace_with_uninit",
+        Anchor::Word("replace"),
+    ),
+    check_spec(
+        Check::NonOctalUnixPermissions,
+        "clippy::non_octal_unix_permissions",
+        Anchor::Word("from_mode"),
+    ),
+    check_spec(Check::MistypedLiteralSuffixes, "clippy::mistyped_literal_suffixes", Anchor::Int),
+    check_spec(Check::ModuloOne, "clippy::modulo_one", Anchor::Punct(b'%')),
+    check_spec(Check::UnitCmp, "clippy::unit_cmp", Anchor::Punct(b'=')),
+    check_spec(Check::SuspiciousSplitn, "clippy::suspicious_splitn", Anchor::Word("splitn")),
+    check_spec(Check::IteratorStepByZero, "clippy::iterator_step_by_zero", Anchor::Word("step_by")),
+    check_spec(Check::IterSkipZero, "clippy::iter_skip_zero", Anchor::Word("skip")),
+    check_spec(Check::PossibleMissingComma, "clippy::possible_missing_comma", Anchor::Punct(b'[')),
+    check_spec(Check::MinMax, "clippy::min_max", Anchor::Word("min")),
+    check_spec(
+        Check::PanickingOverflowChecks,
+        "clippy::panicking_overflow_checks",
+        Anchor::Punct(b'<'),
+    ),
+    check_spec(
+        Check::NonsensicalOpenOptions,
+        "clippy::nonsensical_open_options",
+        Anchor::Word("OpenOptions"),
+    ),
+    check_spec(Check::VecResizeToZero, "clippy::vec_resize_to_zero", Anchor::Word("resize")),
+    check_spec(Check::MutFromRef, "clippy::mut_from_ref", Anchor::Word("unsafe")),
+    check_spec(
+        Check::MatchStrCaseMismatch,
+        "clippy::match_str_case_mismatch",
+        Anchor::Word("match"),
+    ),
+    check_spec(Check::TransmutingNull, "clippy::transmuting_null", Anchor::Word("transmute")),
+    check_spec(Check::TransmuteNullToFn, "clippy::transmute_null_to_fn", Anchor::Word("transmute")),
+    check_spec(Check::WrongTransmute, "clippy::wrong_transmute", Anchor::Word("transmute")),
+    check_spec(Check::InvisibleCharacters, "clippy::invisible_characters", Anchor::Lit),
+    check_spec(Check::EagerTransmute, "clippy::eager_transmute", Anchor::Word("transmute")),
+    check_spec(Check::UnitHash, "clippy::unit_hash", Anchor::Word("hash")),
+    check_spec(Check::InvalidRegex, "clippy::invalid_regex", Anchor::Word("Regex")),
+    check_spec(Check::DeriveOrd, "clippy::derive_ord_xor_partial_ord", Anchor::Word("impl")),
+    check_spec(Check::DeriveHash, "clippy::derived_hash_with_manual_eq", Anchor::Word("impl")),
+    check_spec(
+        Check::UnportableVariant,
+        "clippy::enum_clike_unportable_variant",
+        Anchor::Punct(b'='),
+    ),
+    check_spec(
+        Check::HashBorrow,
+        "clippy::impl_hash_borrow_with_str_and_bytes",
+        Anchor::Word("impl"),
+    ),
+    check_spec(
+        Check::ShadowDisplay,
+        "clippy::inherent_to_string_shadow_display",
+        Anchor::Word("impl"),
+    ),
+    check_spec(Check::RecursiveFormat, "clippy::recursive_format_impl", Anchor::Punct(b'!')),
+    check_spec(Check::SerdeVisitor, "clippy::serde_api_misuse", Anchor::Word("impl")),
+    check_spec(Check::PrintInFormat, "clippy::print_in_format_impl", Anchor::Punct(b'!')),
+];
+
+const _: () = {
+    let mut i = 0;
+    while i < SPECS.len() {
+        let tag = core::intrinsics::discriminant_value(&SPECS[i].check);
+        assert!(crate::sequences::byte_index(tag) == i);
+        i += 1;
+    }
+};
+
+const CHECK_LIST: [Check; SPECS.len()] = crate::wave1::spec_checks(&SPECS);
+const ID_LIST: [blaze_lint_defs::LintId; SPECS.len()] = crate::wave1::spec_ids(&SPECS);
+pub(super) const CHECKS: &[Check] = &CHECK_LIST;
+pub(super) const IDS: &[blaze_lint_defs::LintId] = &ID_LIST;
+pub(super) const MASKS: [u128; crate::wave1::OTHER_CLASS + 1] = crate::wave1::spec_masks(&SPECS);
 
 pub(super) fn check(
     check: Check,

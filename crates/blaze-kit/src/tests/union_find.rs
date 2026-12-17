@@ -9,15 +9,13 @@ use blaze_sim::{Broke, Config, Tape};
 
 use super::{Failing, Why, counted, ensure, no_leaks, planted, step, under_every_failure};
 use crate::{
-    Id, UnionFind,
+    Id, TypedId, UnionFind,
     plant::Plant,
     union_find::Snapshot,
 };
 
-id! {
-    /// A variable under test.
-    struct Var;
-}
+struct VarTag;
+type Var = TypedId<VarTag>;
 
 /// The slow form: a parent per key, a value per root.
 #[derive(Clone, Debug, PartialEq)]

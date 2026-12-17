@@ -77,10 +77,11 @@ const LINT_NAMES: [&str; LINT_COUNT] = {
 
 pub(super) const LINT_KEYS: &[&str] = &LINT_NAMES;
 
-blaze_phf::phf_table!(
-    /// Every lint's name to its [`LintId`]: the index of a key is the id.
-    pub(super) static LINTS_BY_NAME = LINT_KEYS;
-);
+/// Every lint's name to its [`LintId`]: the index of a key is the id.
+pub(super) static LINTS_BY_NAME: blaze_phf::Phf<
+    { blaze_phf::slots(LINT_KEYS.len()) },
+    { blaze_phf::buckets(LINT_KEYS.len()) },
+> = blaze_phf::Phf::new(LINT_KEYS);
 
 /// What a name of rustc's store that is not a lint's stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,10 +241,11 @@ pub(super) const OTHER_KEYS: &[&str] = &OTHERS.0;
 /// What each of [`OTHER_KEYS`] stands for, by its index.
 pub(super) static OTHER_ENTRIES: [Entry; OTHER_COUNT] = OTHERS.1;
 
-blaze_phf::phf_table!(
-    /// The names of [`OTHER_KEYS`] to their index.
-    pub(super) static OTHERS_BY_NAME = OTHER_KEYS;
-);
+/// The names of [`OTHER_KEYS`] to their index.
+pub(super) static OTHERS_BY_NAME: blaze_phf::Phf<
+    { blaze_phf::slots(OTHER_KEYS.len()) },
+    { blaze_phf::buckets(OTHER_KEYS.len()) },
+> = blaze_phf::Phf::new(OTHER_KEYS);
 
 /// What `name` stands for in the store if it is no lint's.
 #[inline]
@@ -426,7 +428,8 @@ const KNOWN_TOOL_NAMES: [&str; 3 + super::PREDEFINED_TOOLS.len()] = {
 
 const KNOWN_TOOL_KEYS: &[&str] = &KNOWN_TOOL_NAMES;
 
-blaze_phf::phf_table!(
-    /// [`KNOWN_TOOL_NAMES`].
-    pub(super) static KNOWN_TOOLS = KNOWN_TOOL_KEYS;
-);
+/// [`KNOWN_TOOL_NAMES`].
+pub(super) static KNOWN_TOOLS: blaze_phf::Phf<
+    { blaze_phf::slots(KNOWN_TOOL_KEYS.len()) },
+    { blaze_phf::buckets(KNOWN_TOOL_KEYS.len()) },
+> = blaze_phf::Phf::new(KNOWN_TOOL_KEYS);

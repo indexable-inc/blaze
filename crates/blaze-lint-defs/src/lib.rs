@@ -136,7 +136,10 @@ const LEVEL_ATTR_NAMES: &[&str] = &["allow", "expect", "warn", "deny", "forbid"]
 const ATTR_LEVELS: [Level; 5] =
     [Level::Allow, Level::Expect, Level::Warn, Level::Deny, Level::Forbid];
 
-blaze_phf::phf_table!(static LEVEL_ATTRS = LEVEL_ATTR_NAMES;);
+static LEVEL_ATTRS: blaze_phf::Phf<
+    { blaze_phf::slots(LEVEL_ATTR_NAMES.len()) },
+    { blaze_phf::buckets(LEVEL_ATTR_NAMES.len()) },
+> = blaze_phf::Phf::new(LEVEL_ATTR_NAMES);
 
 /// Why a lint is future-incompatible: rustc's `FutureIncompatibilityReason`, with its issue or
 /// the edition guide's page.

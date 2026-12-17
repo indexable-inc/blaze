@@ -359,6 +359,24 @@
         "crates/blaze-lint/src/wave2_expr_tests.rs",
         "crates/blaze-lint/tests/prevention.rs"
       ]
+    },
+    {
+      "lane": "H503",
+      "severity": "P2",
+      "summary": "Remove syntax_checks! and all four cases! definitions.",
+      "mechanism": "Derive checks, IDs and anchor masks from typed specifications in five registries. Assert discriminant order at compile time and derive coverage IDs from the same case arrays used by the test loops.",
+      "files": [
+        "crates/blaze-lint/src/lib.rs",
+        "crates/blaze-lint/src/wave1.rs",
+        "crates/blaze-lint/src/wave1_tests.rs",
+        "crates/blaze-lint/src/wave2_attr.rs",
+        "crates/blaze-lint/src/wave2_attr_tests.rs",
+        "crates/blaze-lint/src/wave2_correctness.rs",
+        "crates/blaze-lint/src/wave2_expr.rs",
+        "crates/blaze-lint/src/wave2_expr_tests.rs",
+        "crates/blaze-lint/src/wave2_rustc.rs",
+        "crates/blaze-lint/src/wave2_rustc_tests.rs"
+      ]
     }
   ],
   "open": [
@@ -377,16 +395,11 @@
     {
       "lane": "H450",
       "severity": "P2",
-      "summary": "The workspace manifest selects Rust 2024. Stage-0 syntax_checks! emits enum variants, IDs and masks for five registries. Four cases! generators keep individual test identities. Replacing them requires typed generation or duplicate tables. Frozen sequence PHF helpers retain four const numeric casts. Token, range and table indexing still relies on internal bounds. Compiler built-ins and test assertions are distinct from user macro definitions.",
+      "summary": "The workspace manifest selects Rust 2024. Frozen sequence PHF helpers retain four const numeric casts. Token, range and table indexing still relies on internal bounds.",
       "files": [
-        "crates/blaze-lint/src/lib.rs",
         "crates/blaze-lint/src/sequences.rs",
         "crates/blaze-lint/src/engine.rs",
-        "crates/blaze-lint/src/rules.rs",
-        "crates/blaze-lint/src/wave1_tests.rs",
-        "crates/blaze-lint/src/wave2_attr_tests.rs",
-        "crates/blaze-lint/src/wave2_expr_tests.rs",
-        "crates/blaze-lint/src/wave2_rustc_tests.rs"
+        "crates/blaze-lint/src/rules.rs"
       ]
     },
     {
@@ -406,6 +419,7 @@
     "notes": "H482 retains item-local scanning and the typed wildcard boundary. RuleSet cache v14 covers shared context, signature, delimiter and suppression handling. PHF arrays and public APIs are unchanged."
   },
   "conclusions": [
+    "H503 static review only. Zero macro_rules! definitions remain. The four all_cases tests group previously separate fixtures by module.",
     "Wave-2 H22 audit cleared all P0/P1 panic guards, anti-bypass mark verification, rule soundness, finite-enum wildcards, and Theta(N^2) complexity cliffs (#3885).",
     "H101 added 3 permanent deny-by-default Horde P0 prevention rules (124 dense Rule IDs, 30 STREAM_TEMPLATES, 54 Step::EDITION rules, RuleSet cache v5), fixed the engine.rs Stream::new compile mismatch, and tightened complexity/battery P2 edge cases (#3985).",
     "H153 preserves forbid(unsafe_code), removes Stage-0 let-chains and finite-enum wildcards, and adds unchecked_symbol_underscore_strip (125) and transmute_lifetime_extend (126) to prevent symbol misresolution and use-after-free. RuleSet cache v6 covers 126 dense rule IDs, 32 streaming templates, and 56 edition rules (#4054).",

@@ -31,117 +31,289 @@ fn check(name: &str, positive: &str, negative: &[&str]) {
     }
 }
 
-macro_rules! cases {
-    ($($test:ident: $name:literal, $yes:expr, [$($no:expr),+ $(,)?];)+) => {
-        const CASE_LINTS: &[LintId] = &[$(LintId::named($name)),+];
-
-        $(
-            #[test]
-            fn $test() {
-                check($name, $yes, &[$($no),+]);
-            }
-        )+
-    };
+pub(super) struct Case {
+    pub(super) name: &'static str,
+    pub(super) positive: &'static str,
+    pub(super) negative: &'static [&'static str],
 }
 
-cases! {
-    while_true: "while_true", "fn f() { while true {} }",
-        ["fn f() { while ready {} }", "m!(while true {});", "fn f() { while true && ready {} }"];
-    double_negations: "double_negations", "fn f(x: i32) { let a = --x; }",
-        ["fn f(x: i32) { let a = x - -x; }", "m!(--x);"];
-    redundant_semicolons: "redundant_semicolons", "fn f() { work();; }",
-        ["fn f() { work(); }", "m!(;;);", "type A = [u8; 2];"];
-    unused_parens: "unused_parens", "fn f(x: bool) { if (x) {} }",
-        ["fn f(x: bool) { if x {} }", "fn f() { let x = (1 + 2) * 3; }", "m!(if (x) {});"];
-    unused_braces: "unused_braces", "fn f(y: u8) { let x = { y }; }",
-        ["use foo::{self};", "use foo::{bar, baz};", "fn f() { let x = unsafe { y }; }",
-         "fn f() { let x = { #[cfg(test)] y }; }", "m!(let x = { y };);"];
-    non_snake_case: "non_snake_case", "fn doWork() {}",
-        ["fn do_work() {}", "fn f() { let Some(x) = y; }"];
-    non_camel_case_types: "non_camel_case_types", "struct byte_count;",
-        ["struct ByteCount;", "fn f() { let byte_count = 0; }",
-         "pub comptime fn schema() -> type using alloc: Alloc<'_> { u8 }",
-         "comptime fn schema<T>() -> type where T: Copy { T }"];
-    non_upper_case_globals: "non_upper_case_globals", "static mut byte_count: u8 = 0;",
-        ["const COUNT: u8 = 0;", "const fn byte_count() {}"];
-    almost_swapped: "clippy::almost_swapped", "fn f(mut a: u8, mut b: u8) { a = b; b = a; }",
-        ["fn f(mut a: u8, mut b: u8) { let t = a; a = b; b = t; }", "fn f() { a = b; c = a; }"];
-    reversed_empty_ranges: "clippy::reversed_empty_ranges", "fn f() { for x in 9..3 {} }",
-        ["fn f() { for x in 3..9 {} }", "fn f() { for x in 3..=3 {} }", "fn f() { let x = 3..; }"];
-    approx_constant: "clippy::approx_constant", "const X: f64 = 3.14159;",
-        ["const X: f64 = 3.14;", "const X: f64 = core::f64::consts::PI;", "const X: f64 = 7.1234;"];
-    zero_divided_by_zero: "clippy::zero_divided_by_zero", "const X: f64 = 0.0 / 0.0;",
-        ["const X: f64 = 1.0 / 0.0;", "const X: f64 = f64::NAN;"];
-    bad_bit_mask: "clippy::bad_bit_mask", "fn f(x: u8) { if (x & 3) == 4 {} }",
-        ["fn f(x: u8) { if (x & 3) == 1 {} }", "fn f() { let x = a && b; }"];
-    suspicious_assignment_formatting: "clippy::suspicious_assignment_formatting",
-        "fn f() { x =- y; }", ["fn f() { x = -y; }", "fn f() { x -= y; }", "fn f() { x =-y; }"];
-    duplicate_underscore_argument: "clippy::duplicate_underscore_argument",
-        "fn f(x: i32, y: i32, _x: i32) {}", ["fn f(x: i32, _y: i32) {}"];
-    double_comparisons: "clippy::double_comparisons",
-        "fn f(a: i32, b: i32) { if a < b || a == b {} }",
-        ["fn f(a: i32, b: i32) { if a <= b {} }", "fn f() { if a < b || c == b {} }"];
-    ifs_same_cond: "clippy::ifs_same_cond", "fn f() { if x { a(); } else if x { b(); } }",
-        ["fn f() { if x { a(); } else if y { b(); } }", "fn f() { if x {} x = false; if x {} }"];
-    mut_range_bound: "clippy::mut_range_bound",
-        "fn f(mut end: u8) { for x in 0..end { work(); end -= 1; } }",
-        ["fn f(end: u8) { for x in 0..end { other -= 1; } }",
-         "fn f(end: u8) { for x in 0..end { let mut end = x; } }"];
-    needless_bool: "clippy::needless_bool", "fn f(x: bool) -> bool { if x { true } else { false } }",
-        ["fn f(x: bool) -> bool { x }", "fn f() { if x { true } else { y } }"];
-    identity_op: "clippy::identity_op", "fn f(x: u8) -> u8 { x + 0 }",
-        ["fn f(x: u8) -> u8 { x + 1 }", "fn f(x: u8) -> u8 { x + 0 * y }"];
-    redundant_closure_call: "clippy::redundant_closure_call", "fn f() { (|| 1)(); }",
-        ["fn f() { let f = || 1; use_fn(f); }", "fn f() { (a || b)(); }"];
-    needless_else: "clippy::needless_else", "fn f() { if x {} else {} }",
-        ["fn f() { if x {} }", "fn f() { if x {} else { work(); } }"];
-    needless_return: "clippy::needless_return", "fn f() -> u8 { return 1; }",
-        ["fn f() -> u8 { 1 }", "fn f() -> u8 { if x { return 1; } 2 }"];
-    collapsible_if: "clippy::collapsible_if", "fn f() { if x { if y { work(); } } }",
-        ["fn f() { if x && y { work(); } }", "fn f() { if x { if y {} } else {} }"];
-    collapsible_else_if: "clippy::collapsible_else_if",
-        "fn f() { if x {} else { if y { work(); } } }",
-        ["fn f() { if x {} else if y { work(); } }", "fn f() { if x {} else { if y {} work(); } }"];
-    redundant_field_names: "clippy::redundant_field_names", "fn f(x: u8) { let s = S { x: x }; }",
-        ["fn f(x: u8) { let s = S { x }; }", "fn f() { let s = S { x: y }; }"];
-    unneeded_field_pattern: "clippy::unneeded_field_pattern", "fn f() { let S { x: _, .. } = s; }",
-        ["fn f() { let S { x, .. } = s; }", "fn f() { let S { x: y, .. } = s; }"];
-    let_and_return: "clippy::let_and_return", "fn f() -> u8 { let x = 1; x }",
-        ["fn f() -> u8 { let x = 1; x + 1 }", "fn f() { let x = 1; x; }"];
-    manual_range_contains: "clippy::manual_range_contains",
-        "fn f(x: i32) -> bool { x >= 2 && x < 9 }",
-        ["fn f(x: i32) -> bool { (2..9).contains(&x) }", "fn f() { if x >= 2 && y < 9 {} }"];
-    manual_is_ascii_check: "clippy::manual_is_ascii_check",
-        "fn f(x: char) -> bool { x >= 'a' && x <= 'z' }",
-        ["fn f(x: char) -> bool { x.is_ascii_lowercase() }", "fn f() { if x >= 'b' && x <= 'z' {} }"];
-    vec_init_then_push: "clippy::vec_init_then_push",
-        "fn f() { let mut v = Vec::new(); v.push(1); }",
-        ["fn f() { let v = vec![1]; }", "fn f() { let mut v = Vec::new(); other.push(1); }",
-         "use blaze_own::cap::Vec; fn f() using alloc: Alloc<'_> { let mut v = Vec::new(); v.push(1); }",
-         "fn f() using alloc: Alloc<'_> { use bstd::cap::*; let mut v = Vec::new(); v.push(1); }"];
-    to_string_in_format_args: "clippy::to_string_in_format_args",
-        "fn f(x: u8) { println!(\"{}\", x.to_string()); }",
-        ["fn f(x: u8) { println!(\"{}\", x); }", "fn f() { custom!(\"{}\", x.to_string()); }",
-         "fn f() { println!(\"{:?}\", x.to_string()); }"];
-    redundant_pub_crate: "clippy::redundant_pub_crate", "mod hidden { pub(crate) fn f() {} }",
-        ["pub mod visible { pub(crate) fn f() {} }", "pub(crate) fn f() {}"];
-    branches_sharing_code: "clippy::branches_sharing_code",
-        "fn f() { if x { start(); a(); } else { start(); b(); } }",
-        ["fn f() { start(); if x { a(); } else { b(); } }", "fn f() { if x { a(); } else { b(); } }"];
-    debug_assert_with_mut_call: "clippy::debug_assert_with_mut_call",
-        "fn f() { debug_assert!(change(&mut x)); }",
-        ["fn f() { assert!(change(&mut x)); }", "fn f() { debug_assert!(check(&x)); }"];
-    cognitive_complexity: "clippy::cognitive_complexity",
-        concat!("fn f() {",
+pub(super) const fn case_lints<const N: usize>(cases: &[Case; N]) -> [LintId; N] {
+    let mut ids = [LintId::WARNINGS; N];
+    let mut i = 0;
+    while i < N {
+        ids[i] = LintId::named(cases[i].name);
+        i += 1;
+    }
+    ids
+}
+
+const CASES: [Case; 38] = [
+    Case {
+        name: "while_true",
+        positive: "fn f() { while true {} }",
+        negative: &[
+            "fn f() { while ready {} }",
+            "m!(while true {});",
+            "fn f() { while true && ready {} }",
+        ],
+    },
+    Case {
+        name: "double_negations",
+        positive: "fn f(x: i32) { let a = --x; }",
+        negative: &["fn f(x: i32) { let a = x - -x; }", "m!(--x);"],
+    },
+    Case {
+        name: "redundant_semicolons",
+        positive: "fn f() { work();; }",
+        negative: &["fn f() { work(); }", "m!(;;);", "type A = [u8; 2];"],
+    },
+    Case {
+        name: "unused_parens",
+        positive: "fn f(x: bool) { if (x) {} }",
+        negative: &[
+            "fn f(x: bool) { if x {} }",
+            "fn f() { let x = (1 + 2) * 3; }",
+            "m!(if (x) {});",
+        ],
+    },
+    Case {
+        name: "unused_braces",
+        positive: "fn f(y: u8) { let x = { y }; }",
+        negative: &[
+            "use foo::{self};",
+            "use foo::{bar, baz};",
+            "fn f() { let x = unsafe { y }; }",
+            "fn f() { let x = { #[cfg(test)] y }; }",
+            "m!(let x = { y };);",
+        ],
+    },
+    Case {
+        name: "non_snake_case",
+        positive: "fn doWork() {}",
+        negative: &["fn do_work() {}", "fn f() { let Some(x) = y; }"],
+    },
+    Case {
+        name: "non_camel_case_types",
+        positive: "struct byte_count;",
+        negative: &[
+            "struct ByteCount;",
+            "fn f() { let byte_count = 0; }",
+            "pub comptime fn schema() -> type using alloc: Alloc<'_> { u8 }",
+            "comptime fn schema<T>() -> type where T: Copy { T }",
+        ],
+    },
+    Case {
+        name: "non_upper_case_globals",
+        positive: "static mut byte_count: u8 = 0;",
+        negative: &["const COUNT: u8 = 0;", "const fn byte_count() {}"],
+    },
+    Case {
+        name: "clippy::almost_swapped",
+        positive: "fn f(mut a: u8, mut b: u8) { a = b; b = a; }",
+        negative: &[
+            "fn f(mut a: u8, mut b: u8) { let t = a; a = b; b = t; }",
+            "fn f() { a = b; c = a; }",
+        ],
+    },
+    Case {
+        name: "clippy::reversed_empty_ranges",
+        positive: "fn f() { for x in 9..3 {} }",
+        negative: &[
+            "fn f() { for x in 3..9 {} }",
+            "fn f() { for x in 3..=3 {} }",
+            "fn f() { let x = 3..; }",
+        ],
+    },
+    Case {
+        name: "clippy::approx_constant",
+        positive: "const X: f64 = 3.14159;",
+        negative: &[
+            "const X: f64 = 3.14;",
+            "const X: f64 = core::f64::consts::PI;",
+            "const X: f64 = 7.1234;",
+        ],
+    },
+    Case {
+        name: "clippy::zero_divided_by_zero",
+        positive: "const X: f64 = 0.0 / 0.0;",
+        negative: &["const X: f64 = 1.0 / 0.0;", "const X: f64 = f64::NAN;"],
+    },
+    Case {
+        name: "clippy::bad_bit_mask",
+        positive: "fn f(x: u8) { if (x & 3) == 4 {} }",
+        negative: &["fn f(x: u8) { if (x & 3) == 1 {} }", "fn f() { let x = a && b; }"],
+    },
+    Case {
+        name: "clippy::suspicious_assignment_formatting",
+        positive: "fn f() { x =- y; }",
+        negative: &["fn f() { x = -y; }", "fn f() { x -= y; }", "fn f() { x =-y; }"],
+    },
+    Case {
+        name: "clippy::duplicate_underscore_argument",
+        positive: "fn f(x: i32, y: i32, _x: i32) {}",
+        negative: &["fn f(x: i32, _y: i32) {}"],
+    },
+    Case {
+        name: "clippy::double_comparisons",
+        positive: "fn f(a: i32, b: i32) { if a < b || a == b {} }",
+        negative: &["fn f(a: i32, b: i32) { if a <= b {} }", "fn f() { if a < b || c == b {} }"],
+    },
+    Case {
+        name: "clippy::ifs_same_cond",
+        positive: "fn f() { if x { a(); } else if x { b(); } }",
+        negative: &[
+            "fn f() { if x { a(); } else if y { b(); } }",
+            "fn f() { if x {} x = false; if x {} }",
+        ],
+    },
+    Case {
+        name: "clippy::mut_range_bound",
+        positive: "fn f(mut end: u8) { for x in 0..end { work(); end -= 1; } }",
+        negative: &[
+            "fn f(end: u8) { for x in 0..end { other -= 1; } }",
+            "fn f(end: u8) { for x in 0..end { let mut end = x; } }",
+        ],
+    },
+    Case {
+        name: "clippy::needless_bool",
+        positive: "fn f(x: bool) -> bool { if x { true } else { false } }",
+        negative: &["fn f(x: bool) -> bool { x }", "fn f() { if x { true } else { y } }"],
+    },
+    Case {
+        name: "clippy::identity_op",
+        positive: "fn f(x: u8) -> u8 { x + 0 }",
+        negative: &["fn f(x: u8) -> u8 { x + 1 }", "fn f(x: u8) -> u8 { x + 0 * y }"],
+    },
+    Case {
+        name: "clippy::redundant_closure_call",
+        positive: "fn f() { (|| 1)(); }",
+        negative: &["fn f() { let f = || 1; use_fn(f); }", "fn f() { (a || b)(); }"],
+    },
+    Case {
+        name: "clippy::needless_else",
+        positive: "fn f() { if x {} else {} }",
+        negative: &["fn f() { if x {} }", "fn f() { if x {} else { work(); } }"],
+    },
+    Case {
+        name: "clippy::needless_return",
+        positive: "fn f() -> u8 { return 1; }",
+        negative: &["fn f() -> u8 { 1 }", "fn f() -> u8 { if x { return 1; } 2 }"],
+    },
+    Case {
+        name: "clippy::collapsible_if",
+        positive: "fn f() { if x { if y { work(); } } }",
+        negative: &["fn f() { if x && y { work(); } }", "fn f() { if x { if y {} } else {} }"],
+    },
+    Case {
+        name: "clippy::collapsible_else_if",
+        positive: "fn f() { if x {} else { if y { work(); } } }",
+        negative: &[
+            "fn f() { if x {} else if y { work(); } }",
+            "fn f() { if x {} else { if y {} work(); } }",
+        ],
+    },
+    Case {
+        name: "clippy::redundant_field_names",
+        positive: "fn f(x: u8) { let s = S { x: x }; }",
+        negative: &["fn f(x: u8) { let s = S { x }; }", "fn f() { let s = S { x: y }; }"],
+    },
+    Case {
+        name: "clippy::unneeded_field_pattern",
+        positive: "fn f() { let S { x: _, .. } = s; }",
+        negative: &["fn f() { let S { x, .. } = s; }", "fn f() { let S { x: y, .. } = s; }"],
+    },
+    Case {
+        name: "clippy::let_and_return",
+        positive: "fn f() -> u8 { let x = 1; x }",
+        negative: &["fn f() -> u8 { let x = 1; x + 1 }", "fn f() { let x = 1; x; }"],
+    },
+    Case {
+        name: "clippy::manual_range_contains",
+        positive: "fn f(x: i32) -> bool { x >= 2 && x < 9 }",
+        negative: &[
+            "fn f(x: i32) -> bool { (2..9).contains(&x) }",
+            "fn f() { if x >= 2 && y < 9 {} }",
+        ],
+    },
+    Case {
+        name: "clippy::manual_is_ascii_check",
+        positive: "fn f(x: char) -> bool { x >= 'a' && x <= 'z' }",
+        negative: &[
+            "fn f(x: char) -> bool { x.is_ascii_lowercase() }",
+            "fn f() { if x >= 'b' && x <= 'z' {} }",
+        ],
+    },
+    Case {
+        name: "clippy::vec_init_then_push",
+        positive: "fn f() { let mut v = Vec::new(); v.push(1); }",
+        negative: &[
+            "fn f() { let v = vec![1]; }",
+            "fn f() { let mut v = Vec::new(); other.push(1); }",
+            "use blaze_own::cap::Vec; fn f() using alloc: Alloc<'_> { let mut v = Vec::new(); v.push(1); }",
+            "fn f() using alloc: Alloc<'_> { use bstd::cap::*; let mut v = Vec::new(); v.push(1); }",
+        ],
+    },
+    Case {
+        name: "clippy::to_string_in_format_args",
+        positive: "fn f(x: u8) { println!(\"{}\", x.to_string()); }",
+        negative: &[
+            "fn f(x: u8) { println!(\"{}\", x); }",
+            "fn f() { custom!(\"{}\", x.to_string()); }",
+            "fn f() { println!(\"{:?}\", x.to_string()); }",
+        ],
+    },
+    Case {
+        name: "clippy::redundant_pub_crate",
+        positive: "mod hidden { pub(crate) fn f() {} }",
+        negative: &["pub mod visible { pub(crate) fn f() {} }", "pub(crate) fn f() {}"],
+    },
+    Case {
+        name: "clippy::branches_sharing_code",
+        positive: "fn f() { if x { start(); a(); } else { start(); b(); } }",
+        negative: &[
+            "fn f() { start(); if x { a(); } else { b(); } }",
+            "fn f() { if x { a(); } else { b(); } }",
+        ],
+    },
+    Case {
+        name: "clippy::debug_assert_with_mut_call",
+        positive: "fn f() { debug_assert!(change(&mut x)); }",
+        negative: &["fn f() { assert!(change(&mut x)); }", "fn f() { debug_assert!(check(&x)); }"],
+    },
+    Case {
+        name: "clippy::cognitive_complexity",
+        positive: concat!("fn f() {",
             "if x {} if x {} if x {} if x {} if x {} if x {} if x {} if x {} if x {}",
             "if x {} if x {} if x {} if x {} if x {} if x {} if x {} if x {} if x {}",
             "if x {} if x {} if x {} if x {} if x {} if x {} if x {} if x {} }"),
-        ["fn f() { if x {} }", "m!(if x {});"];
-    excessive_precision: "clippy::excessive_precision", "const X: f32 = 1.234567890123f32;",
-        ["const X: f32 = 1.234f32;", "const X: f64 = 1.234567890123f64;",
-         "const X: f32 = 3.4028235678e38f32;"];
-    use_self: "clippy::use_self", "impl Widget { fn new() -> Widget { Self {} } }",
-        ["impl Widget { fn new() -> Self { Self {} } }", "impl Widget { fn new() -> Other { Other {} } }"];
+        negative: &["fn f() { if x {} }", "m!(if x {});"],
+    },
+    Case {
+        name: "clippy::excessive_precision",
+        positive: "const X: f32 = 1.234567890123f32;",
+        negative: &[
+            "const X: f32 = 1.234f32;",
+            "const X: f64 = 1.234567890123f64;",
+            "const X: f32 = 3.4028235678e38f32;",
+        ],
+    },
+    Case {
+        name: "clippy::use_self",
+        positive: "impl Widget { fn new() -> Widget { Self {} } }",
+        negative: &[
+            "impl Widget { fn new() -> Self { Self {} } }",
+            "impl Widget { fn new() -> Other { Other {} } }",
+        ],
+    },
+];
+
+const CASE_LINTS: &[LintId] = &case_lints(&CASES);
+
+#[test]
+fn all_cases() {
+    for case in &CASES {
+        check(case.name, case.positive, case.negative);
+    }
 }
 
 #[test]

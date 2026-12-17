@@ -99,6 +99,21 @@
       "files": [
         "crates/blaze-kit/src/search.rs"
       ]
+    },
+    {
+      "lane": "H503",
+      "severity": "P2",
+      "summary": "Add TypedId<Tag> and Newtype<T, Tag> and remove production calls to id! and newtype!.",
+      "mechanism": "Make both transparent wrappers invariant in Tag without requiring tag traits. Migrate table, codec, set and union-find tests to TypedId and define the built-in domain types directly.",
+      "files": [
+        "crates/blaze-kit/src/lib.rs",
+        "crates/blaze-kit/src/id.rs",
+        "crates/blaze-kit/src/newtype.rs",
+        "crates/blaze-kit/src/tests/codec.rs",
+        "crates/blaze-kit/src/tests/sets.rs",
+        "crates/blaze-kit/src/tests/table.rs",
+        "crates/blaze-kit/src/tests/union_find.rs"
+      ]
     }
   ],
   "open": [
@@ -116,7 +131,7 @@
         "crates/blaze-kit/src/plant.rs",
         "crates/blaze-kit/src/tests/sets.rs"
       ],
-      "blocked_by": "blaze-std re-exports both macros, blaze-bstd-convert generates both calls, and examples/inline_vec.rs uses slice iteration through Deref."
+      "blocked_by": "crates/blaze-std/src/lib.rs:772 and crates/blaze-std/src/newtype.rs:3 re-export the macros. crates/blaze-std/src/tests/forms.rs:18 invokes id! via that re-export. crates/blaze-kit/examples/table.rs:14 imports id! for line 16. crates/blaze-bstd-convert/src/{sm_compiler/scaffold.rs,analyze.rs,questions.rs,report.rs,tests.rs} generate, recommend, report or test both macros. examples/inline_vec.rs uses slice iteration through Deref."
     }
   ],
   "placement": {
@@ -125,6 +140,7 @@
     "notes": "Live #![no_std] data-structure kit consumed by blaze-std, blaze-sort, blaze-parquet, and blaze-columns."
   },
   "conclusions": [
+    "H503 static review only. Two test-only newtype! calls retain mixed-width affine coverage. No id! calls remain in blaze-kit/src. Keep both exported definitions until the external users listed under open migrate.",
     "H442 static audit found no internal macro definitions or numeric/pointer casts. No stale #4274 callers found in blaze-columns, blaze-parquet, blaze-std, the examples or other workspace sources. No compilation or tests.",
     "H405 static audit migrated Dict hash slots to cap::Vec via TableWords with exact allocator teardown, and write_uleb128 to caller-owned cap::Vec. Made dictionary and union-find reads, snapshot commit and inline removals fallible. Removed redundant panicking mutation and growth APIs and updated source tests. Generic element vectors retain dropck-safe ownership. Out-of-scope kit examples require delta_encode and panicking helpers including rollback_to. blaze-std/src/tests/forms.rs requires push and insert APIs including TableSet and TableMap. Replaced is_some_and in interval and chunked bit set lookups for Stage-0.",
     "All 23 source files audited and cleared of P0/P1 defects; #![no_std] preserved and prohibited let-chains, + use<...>, lint allowances, and finite-enum wildcards removed (#3914).",
