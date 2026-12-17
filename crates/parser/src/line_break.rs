@@ -86,9 +86,9 @@ pub(crate) fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
 pub fn has_bare_cr(text: &[u8], range: core::ops::Range<usize>) -> bool {
     #[cfg(test)]
     counts::BARE_CR_ASKS.with(|n| n.set(n.get() + 1));
-    let (mut at, end) = (range.start, range.end);
-    while let Some(i) = find_byte(&text[at..end], b'\r') {
-        if is_bare_cr(&text[at + i..]) {
+    let (mut at, end) = (range.start, range.end.min(text.len()));
+    while let Some(i) = text.get(at..end).and_then(|bytes| find_byte(bytes, b'\r')) {
+        if text.get(at + i..).is_some_and(is_bare_cr) {
             return true;
         }
         at += i + 1;

@@ -12,6 +12,7 @@ use blaze_format::FormatError;
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
 
 use crate::column::at_of;
+pub(crate) use crate::column::wide as usize_of;
 
 /// A fieldless `#[repr(u8)]` enum that is a record field: one byte, checked when a buffer is
 /// opened, so a byte no variant has is refused by name there and never read as a value.
@@ -42,9 +43,10 @@ macro_rules! byte_enum {
             }
 
             /// Its byte, as a record holds it.
-            #[expect(blaze::as_cast, reason = "a fieldless `#[repr(u8)]` enum's discriminant is its byte; the one cast of the type")]
             $vis const fn byte(self) -> u8 {
-                self as u8
+                match self {
+                    $( $name::$variant => $byte, )*
+                }
             }
 
             /// Its name, as an error or a report prints it.
@@ -736,11 +738,6 @@ impl fmt::Display for ItemIndex {
     }
 }
 
-/// `u32` to `usize`: every target blaze builds has a `usize` of at least 32 bits.
-pub(crate) fn usize_of(at: u32) -> usize {
-    usize::try_from(at).expect("a u32 fits a usize on every target blaze builds")
-}
-
 blaze_format::record! {
     /// A byte range, `start..end`: of a file, of an item (counted from the item's first byte,
     /// rule 71), of a call's tokens, ... as the field holding it says.
@@ -757,14 +754,14 @@ impl Range {
         Range { start, end }
     }
 
-    /// The number of bytes.
+    /// The number of bytes, zero for a reversed range.
     pub const fn len(self) -> u32 {
-        self.end - self.start
+        self.end.saturating_sub(self.start)
     }
 
     /// Whether it holds no byte.
     pub const fn is_empty(self) -> bool {
-        self.start == self.end
+        self.start >= self.end
     }
 
     /// Whether `at` is in it.
@@ -772,16 +769,17 @@ impl Range {
         self.start <= at && at < self.end
     }
 
-    /// The range moved `by` bytes on.
+    /// Move both endpoints forward, saturating at `u32::MAX`. Use
+    /// [`Self::checked_shifted`] when overflow must be distinguished.
     pub const fn shifted(self, by: u32) -> Range {
-        Range { start: self.start + by, end: self.end + by }
+        Range { start: self.start.saturating_add(by), end: self.end.saturating_add(by) }
     }
 
     /// The range moved `by` bytes on; `None` past `u32::MAX`.
     pub const fn checked_shifted(self, by: u32) -> Option<Range> {
         match (self.start.checked_add(by), self.end.checked_add(by)) {
             (Some(start), Some(end)) => Some(Range { start, end }),
-            _ => None,
+            (None, None) | (None, Some(_)) | (Some(_), None) => None,
         }
     }
 
@@ -790,9 +788,10 @@ impl Range {
         usize_of(self.start)..usize_of(self.end)
     }
 
-    /// The bytes of `text` it covers, as `text[start..end]`; panics as that does.
+    /// The covered text, empty if the range is reversed, out of bounds or splits
+    /// a character. Use [`Self::get`] to distinguish invalid spans from empty ones.
     pub fn of(self, text: &str) -> &str {
-        &text[self.to_usize()]
+        self.get(text).unwrap_or("")
     }
 
     /// The bytes of `text` it covers; `None` where that is out of `text` or cuts a character.

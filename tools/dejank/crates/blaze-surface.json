@@ -41,6 +41,31 @@
         "crates/blaze-surface/src/lang_items.rs",
         "crates/blaze-surface/src/tests/file_items.rs"
       ]
+    },
+    {
+      "lane": "H183",
+      "severity": "P1",
+      "summary": "Handle invalid source spans and unrepresentable record offsets",
+      "mechanism": "Use checked UTF-8 lookups, saturating range math, checked record alignment and fallible column construction. Propagate BuildError for oversized compact impl tables, guard graph and attribute indices, and enumerate scope errors explicitly.",
+      "files": [
+        "crates/blaze-surface/src/column.rs",
+        "crates/blaze-surface/src/crate_graph.rs",
+        "crates/blaze-surface/src/crate_root.rs",
+        "crates/blaze-surface/src/error.rs",
+        "crates/blaze-surface/src/file_items.rs",
+        "crates/blaze-surface/src/impl_index.rs",
+        "crates/blaze-surface/src/impl_row.rs",
+        "crates/blaze-surface/src/key_index.rs",
+        "crates/blaze-surface/src/kind.rs",
+        "crates/blaze-surface/src/macro_def.rs",
+        "crates/blaze-surface/src/module_decls.rs",
+        "crates/blaze-surface/src/module_scope.rs",
+        "crates/blaze-surface/src/module_scope/in_place.rs",
+        "crates/blaze-surface/src/names.rs",
+        "crates/blaze-surface/src/shape.rs",
+        "crates/blaze-surface/src/through_scratch.rs",
+        "crates/blaze-surface/src/tool_attrs.rs"
+      ]
     }
   ],
   "open": [],
@@ -51,6 +76,7 @@
   },
   "conclusions": [
     "through::merge and Visibility lattice ops are order-independent and ThroughScratch runs in O(N+E) via reverse-CSR worklist (#3902).",
-    "crate_graph, file_items, impl_index, and lang_items readers enforce fail-closed checked bounds, non-overlapping layouts, strict ordering, and valid invariants up front (#3943)."
+    "crate_graph, file_items, impl_index, and lang_items readers enforce fail-closed checked bounds, non-overlapping layouts, strict ordering, and valid invariants up front (#3943).",
+    "H183 source review found no remaining P0/P1 issues. Compact table constructors now return Result. A crates-wide search found only internal test callers, which were adapted. Infallible graph accessors require indices from the same validated graph. No compilation or runtime checks ran."
   ]
 }

@@ -354,7 +354,7 @@ pub(crate) fn check_word(word: u32, edition: Edition) -> Result<SyntaxKind, &'st
         Ok(_) => {}
     }
     let extensions = u8::try_from((word & EXTENSION_BITS) >> EXTENSIONS_SHIFT)
-        .expect("the parser extension field fits a byte");
+        .map_err(|_| "the parser extension field exceeds a byte")?;
     if parser::Extensions::from_bits(extensions).is_none() {
         return Err("a word marked with syntax extensions that are none");
     }
@@ -447,7 +447,7 @@ pub(crate) fn check_delimiters(words: &[u32], groups: &[TokenRange]) -> Result<(
     let mut next = 0;
     for (i, &word) in words.iter().enumerate() {
         let kind = parser::word_kind(word);
-        let token = u32::try_from(i).expect("below MAX_TOKENS");
+        let token = u32::try_from(i).map_err(|_| (u32::MAX, "too many tokens"))?;
         // words_range marks the next emitted word after any invisible opener.
         // Even an empty group marks it, unless the group is at EOF.
         let first = next;
@@ -509,7 +509,7 @@ pub(crate) fn check_groups(words: &[u32], groups: &[TokenRange]) -> Result<(), (
             if at(group.start) != pos {
                 break;
             }
-            let row = u32::try_from(next).expect("group count fits u32");
+            let row = u32::try_from(next).map_err(|_| (u32::MAX, "too many groups"))?;
             if depth != 0 && group.end > groups[at(stack[depth - 1].0)].end {
                 return Err((row, "an invisible group crosses its parent"));
             }

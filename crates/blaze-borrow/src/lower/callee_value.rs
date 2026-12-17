@@ -24,7 +24,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
     /// an `Fn`/`FnMut` callee): relates the value's positions with `dest`'s (the module doc)
     /// and answers `true`; any other callee answers `false`, untouched.
     pub(crate) fn call_of_closure_value(&mut self, e: ExprId, vs: &[Val], dest: Place) -> Result<bool, Refusal> {
-        let Some(&c) = vs.first() else { return self.refuse(Form::Malformed, e) };
+        let Some((&c, args)) = vs.split_first() else { return self.refuse(Form::Malformed, e) };
         // How many leading positions of the callee's place are references to the closure (the
         // borrow `call_done` made, or a `&c` written), not the closure's own.
         let mut skip = u32::from(c.ty.wrap.is_some());
@@ -58,10 +58,12 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                 let (Some(ce), Some(de)) = (ci.start.checked_add(ci.len), di.start.checked_add(di.len)) else {
                     return self.refuse(Form::Bound, e);
                 };
-                let (Some(captures), Some(results)) = (
-                    self.origs.get((ce - held) as usize..ce as usize),
-                    self.origs.get(di.start as usize..de as usize),
-                ) else { return self.refuse(Form::Malformed, e) };
+                let (Ok(c_start), Ok(c_end), Ok(d_start), Ok(d_end)) = (
+                    usize::try_from(ce - held), usize::try_from(ce), usize::try_from(di.start), usize::try_from(de),
+                ) else { return self.refuse(Form::Bound, e) };
+                let (Some(captures), Some(results)) = (self.origs.get(c_start..c_end), self.origs.get(d_start..d_end)) else {
+                    return self.refuse(Form::Malformed, e);
+                };
                 // Bidirectional subset makes one equivalence class. The first
                 // capture connects all remaining slots at this same point.
                 let Some((&first, rest)) = captures.split_first() else { return self.refuse(Form::Malformed, e) };
@@ -71,7 +73,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                 }
             }
         }
-        self.closure_call_sig(t, cp, skip, &vs[1..], dest, e)?;
+        self.closure_call_sig(t, cp, skip, args, dest, e)?;
         Ok(true)
     }
 }

@@ -6,7 +6,10 @@ use core::alloc::Allocator;
 
 use crate::cert::{FlowCertError, FlowSafetyProof, certify_flow};
 use crate::flow::{Bound, Flow};
-use crate::loans::{BorrowFinding, LoanParts, TierOne, facts_with_inits, loan_parts, tier_one, tier_two};
+use crate::loans::{
+    BorrowFinding, LoanParts, TierOne, facts_with_inits, loan_parts_validated,
+    tier_one_with_squaring_steps, tier_two_validated,
+};
 use crate::moves::{MoveFinding, check_moves_planted, check_moves_with_inits, inits};
 
 /// Maximum word count of the dense TCB safety witness (`~2 MiB`) audited inline by [`check`].
@@ -117,6 +120,7 @@ pub fn check_planted<A: Allocator + Copy>(
     // full dataflow/Polonius/witness structures (100% sound per Rule 4; any violation or
     // non-trivial CFG falls through to full `moves` + `tier_one`/`tier_two` + `certify_flow`).
     if plant == Plant::None {
+        flow.validate()?;
         if let Some(tcb_proof) = crate::cert::try_certify_linear_flow(flow) {
             return Ok(Record {
                 moves: Vec::new_in(alloc),
@@ -139,11 +143,12 @@ pub fn check_planted<A: Allocator + Copy>(
         let facts = facts_with_inits(flow, st, plant, alloc)?;
         (moves, facts)
     };
-    let (borrows, tier) = match tier_one(flow, &facts, plant, alloc)? {
+    // Inits already validated these same immutable tables for both branches.
+    let (borrows, tier) = match tier_one_with_squaring_steps(flow, &facts, plant, alloc, &mut 0)? {
         TierOne::Accepted => (Vec::new_in(alloc), 1),
-        TierOne::Refused => (tier_two(flow, &facts, plant, alloc)?, 2),
+        TierOne::Refused => (tier_two_validated(flow, &facts, plant, alloc)?, 2),
     };
-    let loan_parts = loan_parts(flow, &facts, &borrows, alloc);
+    let loan_parts = loan_parts_validated(flow, &facts, &borrows, alloc);
     let mut cert_error = None;
     let proof = if moves.is_empty() && borrows.is_empty() {
         if plant == Plant::None && within_tcb_witness_budget(flow) {

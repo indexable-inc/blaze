@@ -85,6 +85,43 @@
         "crates/parser/src/token_key.rs",
         "crates/parser/src/token_key_tests.rs"
       ]
+    },
+    {
+      "lane": "H183",
+      "severity": "P1",
+      "summary": "Recover from malformed spans, incomplete patterns and event overflow without losing source coverage",
+      "mechanism": "Check keyword, literal, trivia, line, chunk and token bounds. Preserve oversized sources as an error token. Bound lookahead, layout hints, packed diagnostics and event handles. Flatten exhausted event batches into an error node retaining tokens. Share array parsing, remove redundant allowances and duplicate keyword arms, and match member states explicitly.",
+      "files": [
+        "crates/parser/src/cook.rs",
+        "crates/parser/src/event.rs",
+        "crates/parser/src/frontmatter.rs",
+        "crates/parser/src/grammar/expressions.rs",
+        "crates/parser/src/grammar/expressions/atom.rs",
+        "crates/parser/src/grammar/items.rs",
+        "crates/parser/src/grammar/patterns.rs",
+        "crates/parser/src/grammar/types.rs",
+        "crates/parser/src/input.rs",
+        "crates/parser/src/lexed_str.rs",
+        "crates/parser/src/lexed_str/classify.rs",
+        "crates/parser/src/lexed_str/members.rs",
+        "crates/parser/src/lexed_str/pmull_outline.rs",
+        "crates/parser/src/lexed_str/scan.rs",
+        "crates/parser/src/lib.rs",
+        "crates/parser/src/line_break.rs",
+        "crates/parser/src/output.rs",
+        "crates/parser/src/parser.rs",
+        "crates/parser/src/scratch.rs",
+        "crates/parser/src/shortcuts.rs",
+        "crates/parser/src/sink.rs",
+        "crates/parser/src/split.rs",
+        "crates/parser/src/split/lexical.rs",
+        "crates/parser/src/syntax_kind.rs",
+        "crates/parser/src/syntax_kind/generated.rs",
+        "crates/parser/src/syntax_kind/keywords.rs",
+        "crates/parser/src/token_key.rs",
+        "crates/parser/src/token_set.rs",
+        "crates/parser/src/unescape.rs"
+      ]
     }
   ],
   "open": [],
@@ -99,6 +136,8 @@
     "Downstream follow-up (outside H93 scope): migrate crates/blaze-cli/src/print.rs from file_tokens.item(place) + unbounded text[place..] to bounded FileTokens::item_range (#3927) and audit fixed 4-slot edition table sizing when Blaze editions propagate.",
     "Downstream follow-up (outside H93 scope): thread crate edition into blaze_lex::skip_body_with (SkipOptions) in crates/blaze-zir/src/split.rs and crates/blaze-zir/src/chunk_split.rs instead of edition-unaware skip_body.",
     "Downstream follow-up (outside H93 scope): update crates/blaze-zir/src/body/fmt.rs interpolation scanning to handle nested f\"...\" and raw re#\"...\"# opaque literals and review ZIR's independent token-digest encoding for malformed-source parity with parser::token_key.",
-    "Zero open P0/P1 defects remain inside parser after Wave-3 cross-crate tuple audit (#3952)."
-  ]
+    "Zero open P0/P1 defects remain inside parser after Wave-3 cross-crate tuple audit (#3952).",
+    "H183 production-only static review found no remaining source-reachable P0/P1 within the reviewed paths. Syntax parsed with rustfmt. Type checking and runtime validation are pending Horde integration."
+  ],
+  "lane": "H183"
 }

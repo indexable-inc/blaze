@@ -182,7 +182,7 @@ impl<A: Allocator + Copy> Components<A> {
                     let first = self.members.len();
                     loop {
                         meter.charge(1)?;
-                        let member = self.pending.pop().expect("a Tarjan root is on its pending stack");
+                        let member = self.pending.pop().ok_or(Exhausted)?;
                         let v = &mut self.vertices[member];
                         v.component = self.groups.len();
                         self.members.push(v.origin);

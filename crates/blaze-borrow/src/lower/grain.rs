@@ -394,10 +394,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             let local = matches!(node, PNode::Closure { owner, .. } if owner == self.body.owner);
             let (expr, row, future_out) = if local {
                 let PNode::Closure { ordinal, .. } = node else { return self.refuse(Form::Malformed, e) };
-                let Some(&ce) = self.ck.closures.column::<0>().get(ordinal as usize) else {
+                let Ok(row) = usize::try_from(ordinal) else { return self.refuse(Form::Bound, e) };
+                let Some(&ce) = self.ck.closures.column::<0>().get(row) else {
                     return self.refuse(Form::Malformed, e);
                 };
-                (ce, Some(ordinal as usize), None)
+                (ce, Some(row), None)
             } else if let PNode::Future(fe, out, _) = node {
                 (fe, None, Some(out))
             } else {
@@ -847,7 +848,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         // itself a concrete outer projection like `Self::Parameters<'a>`, normalize it one step
         // so both `sig_impl` disambiguation and impl-header matching see its normalized head).
         let mut arg_tys: Vec<PTy, A> = Vec::with_capacity_in(raw_args.len(), self.alloc);
-        let mut arg_spans: Vec<(usize, usize), A> = Vec::with_capacity_in(raw_args.len(), self.alloc);
+        let mut arg_spans: Vec<core::ops::Range<usize>, A> = Vec::with_capacity_in(raw_args.len(), self.alloc);
         let mut arg_slots: Vec<Option<Region>, A> = Vec::new_in(self.alloc);
         let mut cursor = 0usize;
         for &raw_arg in raw_args {
@@ -862,14 +863,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             };
             let (mut cur_ty, initial) = substitution.unwrap_or((raw_arg, raw_slice));
             let mut cur_start = arg_slots.len();
-            let mut cur_len = initial.len();
             arg_slots.extend_from_slice(initial);
             // Normalize an outer `Alias` argument (e.g. `<Call as SolCall>::Parameters<'a>` ->
             // `(sol_data::Address, ...)`) so selecting the outer trait sees the concrete tuple.
             let mut norm_steps = 0usize;
             while depth + norm_steps + 1 < MAX_IMPL_PROJ_DEPTH {
                 let Ok(PNode::Alias { trait_: at, name: an, .. }) = heads.node(cur_ty) else { break };
-                let Some(slice) = arg_slots.get(cur_start..cur_start + cur_len) else { break };
+                let Some(slice) = arg_slots.get(cur_start..) else { return note(ProjectionUnbound::SelfTypeUnread) };
                 match self.through_impl_quiet(heads, at, an, cur_ty, slice, e)? {
                     Some((nty, nslots, nbinds)) => {
                         let s = arg_slots.len();
@@ -879,14 +879,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                         }
                         cur_ty = nty;
                         cur_start = s;
-                        cur_len = nlen;
                         norm_steps += 1;
                     }
                     None => break,
                 }
             }
             arg_tys.push(cur_ty);
-            arg_spans.push((cur_start, cur_len));
+            arg_spans.push(cur_start..arg_slots.len());
         }
         if cursor != after_own.len() {
             return note(ProjectionUnbound::SelfTypeUnread);
@@ -897,8 +896,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         let owner_equality = || {
             let mut normalized = Vec::new_in(self.alloc);
             normalized.extend_from_slice(mine.get(..own_len)?);
-            for &(start, len) in arg_spans.iter() {
-                normalized.extend_from_slice(arg_slots.get(start..start.checked_add(len)?)?);
+            for span in arg_spans.iter() {
+                normalized.extend_from_slice(arg_slots.get(span.clone())?);
             }
             self.through_owner_exproj(heads, trait_, name, &arg_tys, own_len, &normalized)
         };
@@ -928,8 +927,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
         // Bind `Self` (`self_col` against `arg_tys[0]`), structurally so generic impls like
         // `impl<T0, T1> SolType for (T0, T1)` bind both lifetimes and type parameters `T0, T1`.
         let Some(&self_ty) = arg_tys.first() else { return note(ProjectionUnbound::SelfTypeUnread) };
-        let Some(&(s_start, s_len)) = arg_spans.first() else { return note(ProjectionUnbound::SelfTypeUnread) };
-        let Some(decl_self) = arg_slots.get(s_start..s_start + s_len) else { return note(ProjectionUnbound::SelfTypeUnread) };
+        let Some(decl_self) = arg_spans.first().and_then(|span| arg_slots.get(span.clone())) else {
+            return note(ProjectionUnbound::SelfTypeUnread);
+        };
         {
             let Some(param_regs) = regs.get_mut(..gat_base) else { return note(ProjectionUnbound::SelfRegionUnnumbered) };
             if let Err(why) = self.bind_header_ty(heads, self_col.ty(), self_col.as_slice(), self_ty, decl_self, param_regs, &mut ty_binds, &mut ty_slots, e)? {
@@ -944,8 +944,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     let Ok(k32) = u32::try_from(k) else { break };
                     let Some(h_slots) = tc.child(k32) else { break };
                     let Some(&a_ty) = arg_tys.get(k) else { break };
-                    let Some(&(a_start, a_len)) = arg_spans.get(k) else { break };
-                    let Some(a_slots) = arg_slots.get(a_start..a_start + a_len) else { break };
+                    let Some(a_slots) = arg_spans.get(k).and_then(|span| arg_slots.get(span.clone())) else {
+                        return note(ProjectionUnbound::SelfTypeUnread);
+                    };
                     if let Err(why) = self.bind_header_ty(heads, h_arg, h_slots, a_ty, a_slots, param_regs, &mut ty_binds, &mut ty_slots, e)? {
                         return note(why);
                     }

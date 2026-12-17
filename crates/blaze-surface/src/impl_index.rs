@@ -42,7 +42,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::scratch::ScratchVec;
 
-use crate::column::{Layout, RecordBytes, at_of_record, check_increasing};
+use crate::column::{Layout, RecordBytes, at_of_record, check_increasing, wide};
 use crate::crate_graph::slice_field;
 use crate::impl_row::{ImplFlags, ImplRow};
 use crate::shape::SelfShape;
@@ -561,7 +561,7 @@ fn build_impl_records<'a, 'b>(
                 Err(error) => refused.push(error),
             },
             [row, ..] => refused.push(ImplIndexError::DuplicateImpl { impl_: row.impl_ }),
-            [] => unreachable!("`chunk_by` yields no empty group"),
+            [] => {}
         }
     }
     drop(sorted);
@@ -629,9 +629,9 @@ fn build_impl_records<'a, 'b>(
             kept_reused[ri].rows
         } else {
             let (_, _, start, end) = groups[gi];
-            (end - start) as u32
+            u32::try_from(end - start).map_err(|_| ImplIndexError::TooManyRows { krate, count: end - start })?
         };
-        total_rows = total_rows.checked_add(count as usize)
+        total_rows = total_rows.checked_add(wide(count))
             .ok_or(ImplIndexError::TooManyRows { krate, count: usize::MAX })?;
         if total_rows > MAX_ROWS {
             return Err(ImplIndexError::TooManyRows { krate, count: total_rows });
@@ -780,7 +780,7 @@ impl<'a> DirectoryView<'a> {
             {
                 return Err(bad("invalid impl directory bucket kind or blind hash"));
             }
-            total = total.checked_add(entry.rows as usize)
+            total = total.checked_add(wide(entry.rows))
                 .filter(|&n| entry.rows != 0 && n <= MAX_ROWS)
                 .ok_or_else(|| bad("empty impl bucket or too many impl rows"))?;
         }
@@ -951,13 +951,13 @@ impl<'a> NoImplsOfView<'a> {
         let at = blaze_format::Verified::at(root) as u64;
         let bad = |what| FormatError::Invalid { at, what };
         let unread = view.unread_trait.checked_add(view.blind)
-            .filter(|&count| count as usize <= MAX_ROWS)
+            .filter(|&count| wide(count) <= MAX_ROWS)
             .ok_or_else(|| bad("too many unread impl rows"))?;
         // Trait marks may collide, as may bucket marks. Each distinct trait needs at
         // least one read row. All blind rows share one bucket.
         if view.krate.prefix() == [0; 8]
-            || view.traits.len() > MAX_ROWS - unread as usize
-            || view.buckets.len() > MAX_ROWS - view.blind as usize + usize::from(view.blind != 0)
+            || view.traits.len() > MAX_ROWS - wide(unread)
+            || view.buckets.len() > MAX_ROWS - wide(view.blind) + usize::from(view.blind != 0)
             || (view.buckets.is_empty() && (!view.traits.is_empty() || unread != 0))
         {
             return Err(bad("invalid impl filter crate or mark counts"));

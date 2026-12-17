@@ -118,11 +118,60 @@ pub struct EventSink {
     pub(crate) errors: Vec<Message>,
     /// The last token before this batch, including any grammar remapping.
     pub(crate) previous: Option<SyntaxKind>,
+    /// Once a handle would overflow, the batch is a single error node. No
+    /// grammar marker (even one opened before the limit) indexes it anymore.
+    overflowed: bool,
 }
 
 impl EventSink {
+    /// Keep the full token coverage, including any literal whose split normally
+    /// depends on a pair of field nodes that are being discarded.
+    fn keep_leaf(event: &mut Event) -> bool {
+        match event {
+            Event::Token { .. } | Event::Lazy { .. } => true,
+            Event::FloatSplitHack { .. } => {
+                *event = Event::Token { kind: SyntaxKind::FLOAT_NUMBER, n_raw_tokens: 1 };
+                true
+            }
+            Event::Start { .. } | Event::Finish | Event::Error { .. } => false,
+        }
+    }
+
+    #[cold]
+    fn begin_overflow(&mut self) {
+        self.overflowed = true;
+        self.errors.clear();
+        self.errors.push("parser event count exceeds u32".into());
+        self.events.retain_mut(Self::keep_leaf);
+        self.events.push(Event::Start { kind: SyntaxKind::ERROR, forward_parent: None });
+        self.events.push(Event::Error { err: 0 });
+        self.events.rotate_right(2);
+    }
+
+    fn close_overflow(&mut self) {
+        if self.overflowed {
+            self.events.push(Event::Finish);
+            self.overflowed = false;
+        }
+    }
+
+    pub(crate) fn into_parts(mut self) -> (crate::scratch::Lent<Events>, Vec<Message>) {
+        self.close_overflow();
+        (self.events, self.errors)
+    }
+
     #[inline]
-    fn push(&mut self, event: Event) -> u32 {
+    fn push(&mut self, mut event: Event) -> u32 {
+        if self.overflowed || self.events.len() >= u32::MAX as usize {
+            if !self.overflowed {
+                self.begin_overflow();
+            }
+            if Self::keep_leaf(&mut event) {
+                self.events.push(event);
+            }
+            // No valid exclusive end is zero.
+            return 0;
+        }
         let end = next_event_end(self.events.len());
         self.events.push(event);
         end
@@ -134,11 +183,13 @@ impl EventSink {
             events: event::lend_events(tokens),
             errors: Vec::new(), // alloc: empty until the first syntax error, an error path
             previous: None,
+            overflowed: false,
         }
     }
 
     /// Resolve a batch of complete items, retaining the buffer and token context.
     pub(crate) fn flush(&mut self, drive: &mut impl event::EventDrive) {
+        self.close_overflow();
         self.previous = self.last_token_before(self.events.len());
         event::process_into(&mut self.events, core::mem::take(&mut self.errors), drive);
         self.events.clear();
@@ -175,7 +226,7 @@ impl EventSink {
 impl Sink for EventSink {
     #[inline]
     fn start(&mut self, _at: u32) -> u32 {
-        self.push(Event::tombstone()) - 1
+        self.push(Event::tombstone()).checked_sub(1).unwrap_or(u32::MAX)
     }
 
     #[inline]
@@ -185,26 +236,34 @@ impl Sink for EventSink {
 
     #[inline]
     fn complete(&mut self, mark: u32, kind: SyntaxKind, _at: u32) -> Done {
-        *self.start_event(mark as usize).0 = kind;
+        if !self.overflowed {
+            *self.start_event(mark as usize).0 = kind;
+        }
         Done { start: mark, end: self.push(Event::Finish) }
     }
 
-    fn abandon(&mut self, mark: u32, _at: u32) { if mark as usize == self.events.len() - 1 {
-        assert!(matches!(
-            self.events.pop(),
-            Some(Event::Start { kind: TOMBSTONE, forward_parent: None })
-        ));
-    } }
+    fn abandon(&mut self, mark: u32, _at: u32) {
+        if !self.overflowed && self.events.len().checked_sub(1) == Some(mark as usize) {
+            assert!(matches!(
+                self.events.pop(),
+                Some(Event::Start { kind: TOMBSTONE, forward_parent: None })
+            ));
+        }
+    }
 
     #[inline]
     fn precede(&mut self, done: u32, at: u32) -> u32 {
         let new = self.start(at);
-        *self.start_event(done as usize).1 = Some(fwd_parent(done, new));
+        if !self.overflowed {
+            *self.start_event(done as usize).1 = Some(fwd_parent(done, new));
+        }
         new
     }
 
     fn extend_to(&mut self, done: u32, mark: u32) -> u32 {
-        *self.start_event(mark as usize).1 = Some(fwd_parent(mark, done));
+        if !self.overflowed {
+            *self.start_event(mark as usize).1 = Some(fwd_parent(mark, done));
+        }
         done
     }
 
@@ -219,9 +278,11 @@ impl Sink for EventSink {
         let mut open = mark;
         if !ends_in_dot {
             let new = self.start(at);
-            let (kind, forward_parent) = self.start_event(mark as usize);
-            *kind = SyntaxKind::FIELD_EXPR;
-            *forward_parent = Some(fwd_parent(mark, new));
+            if !self.overflowed {
+                let (kind, forward_parent) = self.start_event(mark as usize);
+                *kind = SyntaxKind::FIELD_EXPR;
+                *forward_parent = Some(fwd_parent(mark, new));
+            }
             open = new;
         }
         self.push(Event::FloatSplitHack { ends_in_dot });
@@ -229,7 +290,13 @@ impl Sink for EventSink {
     }
 
     fn error(&mut self, message: Message, _at: u32) {
-        let err = u32::try_from(self.errors.len()).expect("parser error count exceeds u32");
+        if self.overflowed {
+            return;
+        }
+        let Ok(err) = u32::try_from(self.errors.len()) else {
+            self.begin_overflow();
+            return;
+        };
         self.errors.push(message);
         self.push(Event::Error { err });
     }
@@ -239,6 +306,9 @@ impl Sink for EventSink {
     }
 
     fn last_token(&self, end: u32, _input: Tokens<'_>) -> Option<SyntaxKind> {
+        if self.overflowed {
+            return None;
+        }
         let end = end as usize;
         debug_assert_eq!(self.events[end - 1], Event::Finish);
         self.last_token_before(end)
@@ -254,18 +324,24 @@ event::per_thread_buffer! {
 pub(crate) struct EventMirror<S> {
     events: EventSink,
     starts: crate::scratch::Lent<MirroredStarts>,
+    /// End of the flattened child if its parent must be abandoned by extend_to.
+    flattened_end: u32,
     sink: S,
 }
 
-impl<S> EventMirror<S> {
+impl<S: Sink> EventMirror<S> {
     pub(crate) fn new(tokens: usize, sink: S) -> Self {
         let mut starts: crate::scratch::Lent<MirroredStarts> = crate::scratch::lend();
-        starts.reserve((tokens * 13).div_ceil(4));
-        Self { events: EventSink::for_tokens(tokens), starts, sink }
+        event::reserve_hint::<u32>(&mut starts, event::event_capacity(tokens));
+        Self { events: EventSink::for_tokens(tokens), starts, flattened_end: 0, sink }
     }
 
-    pub(crate) fn finish(self) -> (crate::Output, S) {
-        (event::process(self.events.events, self.events.errors), self.sink)
+    pub(crate) fn finish(mut self) -> (crate::Output, S) {
+        if self.events.overflowed {
+            self.sink.error("parser event count exceeds u32".into(), self.flattened_end);
+        }
+        let (events, errors) = self.events.into_parts();
+        (event::process(events, errors), self.sink)
     }
 
     #[inline]
@@ -280,9 +356,14 @@ impl<S> EventMirror<S> {
 }
 
 impl<S: Sink> Sink for EventMirror<S> {
+    // After exhaustion, flatten new nodes but still resolve every open projection
+    // frame. MAX is never an index: even the exclusive event end must fit in u32.
     #[inline]
     fn start(&mut self, at: u32) -> u32 {
         let event = self.events.start(at);
+        if event == u32::MAX {
+            return event;
+        }
         let start = self.sink.start(at);
         self.remember(event, start)
     }
@@ -290,6 +371,9 @@ impl<S: Sink> Sink for EventMirror<S> {
     #[inline]
     fn start_list(&mut self, kind: SyntaxKind, at: u32) -> u32 {
         let event = self.events.start_list(kind, at);
+        if event == u32::MAX {
+            return event;
+        }
         let start = self.sink.start_list(kind, at);
         self.remember(event, start)
     }
@@ -308,23 +392,40 @@ impl<S: Sink> Sink for EventMirror<S> {
     #[inline]
     fn complete(&mut self, mark: u32, kind: SyntaxKind, at: u32) -> Done {
         let event = self.events.complete(mark, kind, at);
+        if self.events.overflowed {
+            self.flattened_end = at;
+        }
+        if mark == u32::MAX {
+            return event;
+        }
         let done = self.sink.complete(self.starts[mark as usize], kind, at);
         // Only `last_token` reads `end`, so it can retain the sink's native handle.
-        Done { start: self.remember(event.start, done.start), end: done.end }
+        Done { start: self.remember(mark, done.start), end: done.end }
     }
 
     fn abandon(&mut self, mark: u32, at: u32) {
         self.events.abandon(mark, at);
-        self.sink.abandon(self.starts[mark as usize], at);
+        if mark != u32::MAX {
+            self.sink.abandon(self.starts[mark as usize], at);
+        }
     }
 
     fn precede(&mut self, done: u32, at: u32) -> u32 {
         let event = self.events.precede(done, at);
+        if event == u32::MAX {
+            return event;
+        }
         let start = self.sink.precede(self.starts[done as usize], at);
         self.remember(event, start)
     }
 
     fn extend_to(&mut self, done: u32, mark: u32) -> u32 {
+        if done == u32::MAX || mark == u32::MAX {
+            if mark != u32::MAX {
+                self.sink.abandon(self.starts[mark as usize], self.flattened_end);
+            }
+            return done;
+        }
         let event = self.events.extend_to(done, mark);
         let start = self.sink.extend_to(self.starts[done as usize], self.starts[mark as usize]);
         self.remember(event, start)
@@ -332,8 +433,12 @@ impl<S: Sink> Sink for EventMirror<S> {
 
     fn split_float(&mut self, mark: u32, ends_in_dot: bool, at: u32) -> u32 {
         let event = self.events.split_float(mark, ends_in_dot, at);
+        if mark == u32::MAX {
+            self.sink.token(SyntaxKind::FLOAT_NUMBER, 1);
+            return mark;
+        }
         let start = self.sink.split_float(self.starts[mark as usize], ends_in_dot, at);
-        self.remember(event, start)
+        self.remember(if self.events.overflowed { mark } else { event }, start)
     }
 
     fn error(&mut self, message: Message, at: u32) {
@@ -347,7 +452,7 @@ impl<S: Sink> Sink for EventMirror<S> {
     }
 
     fn last_token(&self, end: u32, input: Tokens<'_>) -> Option<SyntaxKind> {
-        self.sink.last_token(end, input)
+        if self.events.overflowed { None } else { self.sink.last_token(end, input) }
     }
 }
 

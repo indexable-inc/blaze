@@ -82,8 +82,9 @@ impl fmt::Display for OpenError {
 impl core::error::Error for OpenError {}
 
 /// A token record, or a range of one, read in place. Everything [`Tokens::open`] checked holds
-/// for every view of the record, so no accessor checks a column again; an index past the
-/// view's tokens panics, as a slice's does.
+/// for every view of the record. Lookahead past a view yields EOF, with no spelling,
+/// join or mark. Context, edition and origin require an actual token and panic for
+/// out-of-bounds indexes. Slicing, word ranges and digests require valid ranges.
 ///
 /// Indexes are the view's own: token 0 is the first of its range, so a nested call's input is
 /// a view whose token `n` is the call's input token `n` ([`Origin::Input`]); [`Tokens::offset`]
@@ -201,9 +202,9 @@ impl<'a> Tokens<'a> {
 
         // The next lexeme number a token may introduce: first-seen order.
         let mut fresh = 0u32;
-        for i in 0..n {
-            let row = wide(i);
-            let token = u32::try_from(i).expect("below MAX_TOKENS");
+        for token in 0..tokens {
+            let i = at(token);
+            let row = u64::from(token);
             let ctx = Ctx::checked(ctxs[i], nodes.len()).ok_or(OpenError::Invalid {
                 column: Column::Contexts,
                 row,
@@ -390,26 +391,28 @@ impl<'a> Tokens<'a> {
         input.extend_from_words(&self.padded[..self.len]);
     }
 
-    /// The parser's word of token `i`.
+    /// The parser's word of token `i`, or EOF past the view, even for an interior slice.
     pub fn word(self, i: usize) -> u32 {
-        self.padded[..self.len][i]
+        self.padded[..self.len].get(i).copied().unwrap_or(parser::Tokens::EOF_WORD)
     }
 
-    /// The kind of token `i`.
+    /// The kind of token `i`, or EOF past the view.
     pub fn kind(self, i: usize) -> SyntaxKind {
         parser::word_kind(self.word(i))
     }
 
-    /// Whether token `i` is written right against the next token.
+    /// Whether token `i` is written right against the next token. False past the view.
     pub fn is_joined(self, i: usize) -> bool {
-        assert!(i < self.len, "token {i} of a view of {} tokens", self.len);
+        if i >= self.len {
+            return false;
+        }
         let bit = self.offset + i;
         (self.joined[bit / 64] >> (bit % 64)) & 1 == 1
     }
 
-    /// The lexeme of token `i`; `None` for a kind whose text is fixed.
+    /// The lexeme of token `i`; `None` for fixed text or a position past the view.
     pub fn lexeme_of(self, i: usize) -> Option<Lexeme> {
-        match self.lexeme_of[i] {
+        match *self.lexeme_of.get(i)? {
             NO_LEXEME => None,
             k => Some(Lexeme(k)),
         }
@@ -420,9 +423,14 @@ impl<'a> Tokens<'a> {
         self.lexeme_ends.len()
     }
 
-    /// The text of `lexeme`, a lexeme of this record.
+    /// The text of `lexeme`, empty if the index belongs outside this record.
     pub fn lexeme_text(self, lexeme: Lexeme) -> &'a str {
-        &self.lexeme_bytes[lexeme_span(self.lexeme_ends, at(lexeme.0))]
+        let index = at(lexeme.0);
+        if index >= self.lexeme_ends.len() {
+            return "";
+        }
+        // open checked every end for ordering, bounds and UTF-8 alignment.
+        &self.lexeme_bytes[lexeme_span(self.lexeme_ends, index)]
     }
 
     /// The lexeme bytes of token `i`: its text as a lexer reads it from source (an identifier
@@ -432,15 +440,14 @@ impl<'a> Tokens<'a> {
         self.lexeme_of(i).map(|lexeme| self.lexeme_text(lexeme))
     }
 
-    /// The text of token `i`: its lexeme, or its kind's fixed text.
+    /// The text of token `i`: its lexeme, its kind's fixed text, or empty at EOF.
     pub fn text(self, i: usize) -> &'a str {
-        match self.lexeme(i) {
-            Some(text) => text,
-            None => self
-                .kind(i)
-                .fixed_text()
-                .expect("a token with no lexeme is of a kind with a fixed text (checked at open)"),
+        if i >= self.len {
+            return "";
         }
+        self.lexeme(i)
+            .or_else(|| self.kind(i).fixed_text())
+            .expect("Tokens::open checked that every token has a lexeme or fixed text")
     }
 
     /// The hygiene context of token `i`.
@@ -461,7 +468,7 @@ impl<'a> Tokens<'a> {
     /// The innermost mark of token `i`: `None` for a token no expansion made, which resolves
     /// where the reader places the record. A path is resolved by its first segment's.
     pub fn mark(self, i: usize) -> Option<Mark> {
-        self.node(self.ctx(i)).map(|node| node.mark)
+        self.node(Ctx::from_raw(*self.ctxs.get(i)?)).map(|node| node.mark)
     }
 
     /// The edition token `i` is read in: its root's, or its innermost mark's.
@@ -477,6 +484,7 @@ impl<'a> Tokens<'a> {
 
     /// The invisible groups wholly inside the view, as ranges of it, outer first.
     pub fn groups(self) -> impl Iterator<Item = TokenRange> + 'a {
+        let base = self.offset();
         let start = self.offset;
         let end = self.offset + self.len;
         let first = self.groups.partition_point(|group| at(group.start) < start);
@@ -485,7 +493,6 @@ impl<'a> Tokens<'a> {
             .take_while(move |group| at(group.start) <= end)
             .filter(move |group| at(group.end) <= end)
             .map(move |group| {
-                let base = u32::try_from(start).expect("a record's tokens fit a u32");
                 TokenRange::new(group.start - base, group.end - base)
             })
     }
@@ -537,7 +544,10 @@ impl<'a> Tokens<'a> {
     /// always between an integer and a `.` after it, so `999` `.` `try_into` reads as no float
     /// to a person either: `999 .try_into()` when the `.` is joined, `999 . try_into()` when not.
     pub fn shown(self, range: TokenRange, out: &mut impl fmt::Write) -> fmt::Result {
-        let (start, end) = self.bounds(range);
+        if !self.all().contains(range) {
+            return Err(fmt::Error);
+        }
+        let (start, end) = (at(range.start), at(range.end));
         for i in start..end {
             if i > start {
                 let before = i - 1;

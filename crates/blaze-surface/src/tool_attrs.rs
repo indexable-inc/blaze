@@ -16,6 +16,8 @@
 //! in one [`State`]: unchecked (recorded, and the commands say so with one counted note, never
 //! as if it were checked), checked by a stage, or removed (an error whose fix deletes it).
 
+use blaze_own::Int;
+
 /// The tool namespaces, sorted: an attribute path of two or more segments whose first segment
 /// is one of these is inert.
 pub const TOOLS: [&str; 7] = ["blaze", "clippy", "diagnostic", "miri", "rust_analyzer", "rustdoc", "rustfmt"];
@@ -224,6 +226,9 @@ pub const KNOWN: [KnownAttr; 76] = {
     ]
 };
 
+// Both indices in BlazeAttr come from KNOWN. Every index must fit without clipping.
+const _: () = assert!(KNOWN.len() <= 65_536);
+
 /// What the name after `blaze::` is to this build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlazeAttr {
@@ -241,15 +246,15 @@ pub const NEAREST_DISTANCE: usize = 2;
 /// known name equals).
 pub fn classify(name: &str) -> BlazeAttr {
     if let Ok(i) = KNOWN.binary_search_by(|k| k.name.cmp(name)) {
-        return BlazeAttr::Known(i as u16);
+        return BlazeAttr::Known(i.saturate::<u16>());
     }
     let mut nearest: Option<(usize, u16)> = None;
-    for (i, k) in KNOWN.iter().enumerate() {
+    for (i, k) in (0u16..=u16::MAX).zip(KNOWN.iter()) {
         let Some(d) = distance_within(name.as_bytes(), k.name.as_bytes(), NEAREST_DISTANCE) else {
             continue;
         };
         if nearest.is_none_or(|(best, _)| d < best) {
-            nearest = Some((d, i as u16));
+            nearest = Some((d, i));
         }
     }
     BlazeAttr::Unknown { nearest: nearest.map(|(_, i)| i) }

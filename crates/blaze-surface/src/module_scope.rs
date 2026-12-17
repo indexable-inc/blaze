@@ -22,7 +22,7 @@ use core::mem::{align_of, offset_of, size_of};
 use blaze_format::{ALIGN, FormatError, HEADER_LEN, Record, Slice, Writer};
 use blaze_id::{ContentId, CrateItemKey, ItemKey, Portable};
 use blaze_own::cap::Vec;
-use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_own::{Alloc, DropWith, Int, LinearGuard};
 
 use crate::scratch::ScratchVec;
 
@@ -568,7 +568,7 @@ fn digest_textual<N: AsRef<str>>(defs: &[TextualDef<N>]) -> ContentId using allo
     let mut bytes = ScratchVec::new_in(alloc);
     for d in defs {
         let name = d.name.as_ref();
-        bytes.extend_from_slice(&u64::try_from(name.len()).expect("a name fits a u64").to_le_bytes());
+        bytes.extend_from_slice(&name.len().widen_to::<u64>().to_le_bytes());
         bytes.extend_from_slice(name.as_bytes());
         bytes.extend_from_slice(&d.def.0.0);
         bytes.extend_from_slice(&d.expansion.to_le_bytes());
@@ -585,7 +585,8 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<N> {
             if len == 0 {
                 return pos;
             }
-            pos.next_multiple_of(align_of::<T>())
+            pos.checked_next_multiple_of(align_of::<T>())
+                .unwrap_or(usize::MAX)
                 .saturating_add(len.saturating_mul(size_of::<T>()))
         }
         let mut str_bytes = 0usize;
@@ -663,10 +664,8 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<N> {
         pos = push_col::<PathRow>(pos, path_rows);
         pos = push_col::<Text>(pos, path_segments);
         pos = push_col::<ContentId>(pos, vis_keys_bound);
-        pos = pos
-            .next_multiple_of(align_of::<ModuleScopeRoot>())
-            .saturating_add(size_of::<ModuleScopeRoot>());
-        pos.next_multiple_of(ALIGN)
+        pos = push_col::<ModuleScopeRoot>(pos, 1);
+        pos.checked_next_multiple_of(ALIGN).unwrap_or(usize::MAX)
     }
 
     /// The [`ModuleScope`] record of this scope, in `alloc`. The bindings are sorted by
@@ -824,20 +823,20 @@ impl<N: AsRef<str> + Copy> ScopeBuilder<N> {
         let path_rows = Column::push(&mut out, &paths.rows);
         let segments = Column::push(&mut out, &paths.segments);
         let vis_keys = Column::push(&mut out, &vis_keys);
-        *buf = finish_with(out, |at| ModuleScopeRoot {
+        *buf = finish_with(out, "ModuleScopeRoot", |at| Ok(ModuleScopeRoot {
             module: self.module.0,
-            bindings: bindings.slice(at, offset_of!(ModuleScopeRoot, bindings)),
-            globs: globs.slice(at, offset_of!(ModuleScopeRoot, globs)),
-            errors: errors.slice(at, offset_of!(ModuleScopeRoot, errors)),
-            textual: textual.slice(at, offset_of!(ModuleScopeRoot, textual)),
-            marks: marks.slice(at, offset_of!(ModuleScopeRoot, marks)),
-            traits: traits.slice(at, offset_of!(ModuleScopeRoot, traits)),
-            macro_exports: macro_exports.slice(at, offset_of!(ModuleScopeRoot, macro_exports)),
-            paths: path_rows.slice(at, offset_of!(ModuleScopeRoot, paths)),
-            segments: segments.slice(at, offset_of!(ModuleScopeRoot, segments)),
-            strings: text.slice(at, offset_of!(ModuleScopeRoot, strings)),
-            vis_keys: vis_keys.slice(at, offset_of!(ModuleScopeRoot, vis_keys)),
-        });
+            bindings: bindings.try_slice(at, offset_of!(ModuleScopeRoot, bindings))?,
+            globs: globs.try_slice(at, offset_of!(ModuleScopeRoot, globs))?,
+            errors: errors.try_slice(at, offset_of!(ModuleScopeRoot, errors))?,
+            textual: textual.try_slice(at, offset_of!(ModuleScopeRoot, textual))?,
+            marks: marks.try_slice(at, offset_of!(ModuleScopeRoot, marks))?,
+            traits: traits.try_slice(at, offset_of!(ModuleScopeRoot, traits))?,
+            macro_exports: macro_exports.try_slice(at, offset_of!(ModuleScopeRoot, macro_exports))?,
+            paths: path_rows.try_slice(at, offset_of!(ModuleScopeRoot, paths))?,
+            segments: segments.try_slice(at, offset_of!(ModuleScopeRoot, segments))?,
+            strings: text.try_slice(at, offset_of!(ModuleScopeRoot, strings))?,
+            vis_keys: vis_keys.try_slice(at, offset_of!(ModuleScopeRoot, vis_keys))?,
+        }))?;
         Ok(())
     }
 }
@@ -888,7 +887,14 @@ fn error_row<N: AsRef<str>>(
     };
     let segment = match error {
         E::Import { segment, .. } | E::Macro { segment, .. } => *segment,
-        _ => 0,
+        E::ExternCrate { .. }
+        | E::RestrictedNotAncestor { .. }
+        | E::Duplicate { .. }
+        | E::WiderReexport { .. }
+        | E::Ambiguous { .. }
+        | E::Inconsistent { .. }
+        | E::RecursionLimit { .. }
+        | E::Refused { .. } => 0,
     };
     let (why, why_kind) = why.map_or((UnresolvedTag::NotFound, AmbiguityKind::GlobVsGlob), Unresolved::to_record);
     let ambiguity = ambiguity.unwrap_or(why_kind);

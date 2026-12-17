@@ -147,7 +147,7 @@ const EXACT: u8 = 128;
 fn bit_width(bits: u8) -> Result<NonZeroU8, ShapeError> {
     match NonZeroU8::new(bits) {
         Some(width) if bits < EXACT && !matches!(bits, 8 | 16 | 32 | 64) => Ok(width),
-        _ => Err(ShapeError::Bytes { what: "invalid or noncanonical integer bit count" }),
+        Some(_) | None => Err(ShapeError::Bytes { what: "invalid or noncanonical integer bit count" }),
     }
 }
 

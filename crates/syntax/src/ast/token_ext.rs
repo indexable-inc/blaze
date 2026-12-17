@@ -165,8 +165,7 @@ impl AnyComment {
 
 impl ast::Whitespace {
     pub fn spans_multiple_lines(&self) -> bool {
-        let text = self.text();
-        text.find('\n').is_some_and(|idx| text[idx + 1..].contains('\n'))
+        self.text().split_once('\n').is_some_and(|(_, rest)| rest.contains('\n'))
     }
 }
 
@@ -184,13 +183,13 @@ impl QuoteOffsets {
             return None;
         }
         // A quote in an unfinished raw string is content unless all hashes match.
-        let prefix = &literal[..left];
+        let prefix = literal.get(..left)?;
         let hashes = prefix.trim_start_matches(['b', 'c', 'r']);
-        if hashes.len() > usize::from(u8::MAX) || !literal[right + 1..].starts_with(hashes) {
+        if hashes.len() > usize::from(u8::MAX) || !literal.get(right + 1..)?.starts_with(hashes) {
             return None;
         }
         if !prefix.contains('r') {
-            let body = &literal[left + 1..right];
+            let body = literal.get(left + 1..right)?;
             let slashes = body.as_bytes().iter().rev().take_while(|&&b| b == b'\\').count();
             if slashes % 2 != 0 {
                 return None;
@@ -209,11 +208,11 @@ impl QuoteOffsets {
         })
     }
 
-    pub(crate) fn shifted(self, start: TextSize) -> QuoteOffsets {
-        QuoteOffsets {
-            quotes: (self.quotes.0 + start, self.quotes.1 + start),
-            contents: self.contents + start,
-        }
+    pub(crate) fn shifted(self, start: TextSize) -> Option<QuoteOffsets> {
+        Some(QuoteOffsets {
+            quotes: (self.quotes.0.checked_add(start)?, self.quotes.1.checked_add(start)?),
+            contents: self.contents.checked_add(start)?,
+        })
     }
 }
 
@@ -225,7 +224,9 @@ macro_rules! string_ranges {
         fn text_without_quotes(&self) -> $text {
             let text = self.text();
             let Some(offsets) = self.text_range_between_quotes() else { return text };
-            &text[offsets - self.syntax().text_range().start()]
+            offsets.checked_sub(self.syntax().text_range().start())
+                .and_then(|range| range.checked_slice(text))
+                .unwrap_or(text)
         }
         fn open_quote_text_range(&self) -> Option<TextRange> {
             self.quote_offsets().map(|it| it.quotes.0)
@@ -237,12 +238,15 @@ macro_rules! string_ranges {
             let Some(text_range_no_quotes) = self.text_range_between_quotes() else { return };
 
             let start = self.syntax().text_range().start();
-            let text = &self.text()[text_range_no_quotes - start];
-            let offset = text_range_no_quotes.start() - start;
+            let Some(relative) = text_range_no_quotes.checked_sub(start) else { return };
+            let Some(text) = relative.checked_slice(self.text()) else { return };
 
             let mut emit = |range: Range<usize>, unescaped_char| {
-                if let Some((s, e)) = range.start.try_into().ok().zip(range.end.try_into().ok()) {
-                    cb(TextRange::new(s, e) + offset, unescaped_char);
+                let (Ok(s), Ok(e)) = (TextSize::try_from(range.start), TextSize::try_from(range.end))
+                else { return };
+                let Some(range) = TextRange::checked_new(s, e) else { return };
+                if let Some(escaped) = range.checked_add(relative.start()) {
+                    cb(escaped, unescaped_char);
                 }
             };
             if !self.is_raw() {
@@ -258,7 +262,7 @@ macro_rules! string_ranges {
         fn map_range_up(&self, range: TextRange) -> Option<TextRange> {
             let contents_range = self.text_range_between_quotes()?;
             if TextRange::up_to(contents_range.len()).contains_range(range) {
-                Some(range + contents_range.start())
+                range.checked_add(contents_range.start())
             } else {
                 None
             }
@@ -282,7 +286,7 @@ pub trait IsString: AstToken {
     }
     fn quote_offsets(&self) -> Option<QuoteOffsets> {
         let offsets = QuoteOffsets::new(self.text())?;
-        Some(offsets.shifted(self.syntax().text_range().start()))
+        offsets.shifted(self.syntax().text_range().start())
     }
     string_ranges!(&str);
 }
@@ -302,7 +306,10 @@ macro_rules! decoded_value {
         pub fn value($($borrow)? self) -> Result<$value, EscapeError> {
             let text = self.text();
             let range = self.text_range_between_quotes().ok_or(EscapeError::LoneSlash)?;
-            $decode(&text[range - self.syntax.text_range().start()], self.is_raw())
+            let contents = range.checked_sub(self.syntax.text_range().start())
+                .and_then(|relative| relative.checked_slice(text))
+                .ok_or(EscapeError::LoneSlash)?;
+            $decode(contents, self.is_raw())
         }
     };
 }
@@ -322,8 +329,12 @@ pub(crate) fn string_value(text: &str, raw: bool) -> Result<Cow<'_, str>, Escape
             prev_end = char_range.end
         }
         (Ok(c), true) => {
+            let Some(prefix) = text.get(..prev_end) else {
+                has_error = Some(EscapeError::LoneSlash);
+                return;
+            };
             buf.reserve_exact(text.len());
-            buf.push_str(&text[..prev_end]);
+            buf.push_str(prefix);
             buf.push(c);
         }
         (Err(e), _) if e.is_fatal() => has_error = Some(e),
@@ -338,7 +349,7 @@ pub(crate) fn string_value(text: &str, raw: bool) -> Result<Cow<'_, str>, Escape
 
     match (has_error, buf.capacity() == 0) {
         (Some(e), _) => Err(e),
-        (None, true) => Ok(Cow::Borrowed(&text[..prev_end])),
+        (None, true) => text.get(..prev_end).map(Cow::Borrowed).ok_or(EscapeError::LoneSlash),
         (None, false) => Ok(Cow::Owned(buf)),
     }
 }
@@ -367,8 +378,12 @@ pub(crate) fn byte_string_value(text: &str, raw: bool) -> Result<Cow<'_, [u8]>, 
                 prev_end = char_range.end
             }
             (Ok(b), true) => {
+                let Some(prefix) = text.as_bytes().get(..prev_end) else {
+                    has_error = Some(EscapeError::LoneSlash);
+                    return;
+                };
                 buf.reserve_exact(text.len());
-                buf.extend_from_slice(&text.as_bytes()[..prev_end]);
+                buf.extend_from_slice(prefix);
                 buf.push(b);
             }
             (Err(e), _) if e.is_fatal() => has_error = Some(e),
@@ -384,7 +399,7 @@ pub(crate) fn byte_string_value(text: &str, raw: bool) -> Result<Cow<'_, [u8]>, 
 
     match (has_error, buf.capacity() == 0) {
         (Some(e), _) => Err(e),
-        (None, true) => Ok(Cow::Borrowed(&text.as_bytes()[..prev_end])),
+        (None, true) => text.as_bytes().get(..prev_end).map(Cow::Borrowed).ok_or(EscapeError::LoneSlash),
         (None, false) => Ok(Cow::Owned(buf)),
     }
 }
@@ -404,7 +419,8 @@ impl ast::CString {
 
 pub(crate) fn split_integer(text: &str) -> (&str, &str, &str) {
     let (number, suffix) = split_number(text);
-    let (prefix, digits) = number.split_at(Radix::from_text(number).prefix_len());
+    let (prefix, digits) = number.split_at_checked(Radix::from_text(number).prefix_len())
+        .unwrap_or(("", number));
     (prefix, digits, suffix)
 }
 
@@ -421,10 +437,11 @@ pub(crate) fn split_number(text: &str) -> (&str, &str) {
     }) = rustc_lexer::tokenize(text, FrontmatterAllowed::No).next() else {
         return (text, "");
     };
-    if len as usize != text.len() {
+    if u32::try_from(text.len()) != Ok(len) {
         return (text, "");
     }
-    text.split_at(suffix_start as usize)
+    let Ok(at) = usize::try_from(suffix_start) else { return (text, "") };
+    text.split_at_checked(at).unwrap_or((text, ""))
 }
 
 impl ast::IntNumber {

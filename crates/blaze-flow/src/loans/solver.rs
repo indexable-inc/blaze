@@ -61,7 +61,6 @@ impl Meter {
 
 /// Telemetry from the Polonius Alpha lazy unified-graph traversal.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) struct LazyTraversalStats {
     /// Number of unique `(origin, point)` states visited across all on-demand loan traversals.
     pub(super) visited_states: u64,
@@ -213,14 +212,13 @@ struct LocalizedSubsets<A: Allocator> {
 
 impl<A: Allocator + Copy> LocalizedSubsets<A> {
     #[inline]
-    fn edges_at(&self, point: usize) -> &[Edge] {
-        match self.point_edges.get(point) {
-            Some(r) if r.start < r.end => match self.edge_pool.get(r.start..r.end) {
-                Some(slice) => slice,
-                None => &[],
-            },
-            _ => &[],
+    fn edges_at(&self, point: usize) -> Result<&[Edge], Exhausted> {
+        // No seed means the solver elided the entire point table.
+        if self.point_edges.is_empty() {
+            return Ok(&[]);
         }
+        let r = self.point_edges.get(point).ok_or(Exhausted)?;
+        self.edge_pool.get(r.start..r.end).ok_or(Exhausted)
     }
 
     fn record_pool_slice(
@@ -293,7 +291,7 @@ impl<A: Allocator + Copy> LocalizedSubsets<A> {
             });
         }
 
-        let points = flow.stmts.len() * 2;
+        let points = flow.stmts.len().checked_mul(2).ok_or(Exhausted)?;
         let mut in_degree = Vec::from_elem_in(0u8, points, alloc);
         for p in 0..points {
             for &q in cfg.successors(p) {
@@ -567,7 +565,11 @@ impl<A: Allocator + Copy> VisitedStates<A> {
     }
 
     fn grow(&mut self, meter: &mut Meter) -> Result<(), Exhausted> {
-        let new_cap = if self.slots.is_empty() { 64 } else { self.slots.len() * 2 };
+        let new_cap = if self.slots.is_empty() {
+            64
+        } else {
+            self.slots.len().checked_mul(2).ok_or(Exhausted)?
+        };
         meter.charge(1 + self.len)?;
         let alloc = *self.slots.allocator();
         let mut new_slots = Vec::from_elem_in(EMPTY_STATE, new_cap, alloc);
@@ -590,7 +592,8 @@ impl<A: Allocator + Copy> VisitedStates<A> {
     }
 
     fn insert(&mut self, p: Point, o: Origin, meter: &mut Meter) -> Result<bool, Exhausted> {
-        if self.slots.is_empty() || (self.len + 1) * 4 >= self.slots.len() * 3 {
+        let capacity = self.slots.len();
+        if self.len + 1 >= capacity - capacity / 4 {
             self.grow(meter)?;
         }
         let key = pack_state(p, o);
@@ -718,7 +721,7 @@ fn lazy_traverse_loans<A: Allocator + Copy>(
             // 2. Intra-point localized outlives transitions at `p` (unfiltered by liveness so
             //    dead intermediate bridges and opaque/escaping return targets at `Mid(s)` are
             //    never dropped).
-            let edges = localized.edges_at(p.index());
+            let edges = localized.edges_at(p.index())?;
             if !edges.is_empty() {
                 if !reversed {
                     let start = edges.partition_point(|&(from, _)| from < o);
@@ -803,7 +806,7 @@ pub(super) fn solve_with_stats<A: Allocator + Copy, N>(
 ) -> Result<(Vec<BorrowFinding, A>, LazyTraversalStats), Bound<N>> {
     run(flow, facts, plant, alloc, meter).map_err(|Exhausted| Bound::TierTwo {
         function,
-        points: 2 * flow.stmts.len(),
+        points: flow.stmts.len().saturating_mul(2),
         origins: flow.origins as usize,
         loans: flow.loans.len(),
         budget: meter.limit,

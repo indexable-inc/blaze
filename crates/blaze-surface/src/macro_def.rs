@@ -348,7 +348,7 @@ impl<'a, 'b> MacroDef<'a, 'b> {
             None => (PlaceTag::File, none, NONE),
         };
         let (kind, which, krate) = head.kind.to_record();
-        Ok(finish_with(out, |at| MacroDefRoot {
+        finish_with(out, "MacroDef", |at| Ok(MacroDefRoot {
             item: head.item.0,
             content: head.content,
             body: head.body.unwrap_or(none),
@@ -360,8 +360,8 @@ impl<'a, 'b> MacroDef<'a, 'b> {
             dollar_crate: head.dollar_crate.map_or(none, |k| k.0),
             name,
             index,
-            helpers: helpers.slice(at, offset_of!(MacroDefRoot, helpers)),
-            strings: text.slice(at, offset_of!(MacroDefRoot, strings)),
+            helpers: helpers.try_slice(at, offset_of!(MacroDefRoot, helpers))?,
+            strings: text.try_slice(at, offset_of!(MacroDefRoot, strings))?,
             kind,
             which,
             place,

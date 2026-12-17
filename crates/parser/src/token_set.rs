@@ -37,11 +37,7 @@ impl TokenSet {
 
     pub(crate) const fn contains(&self, kind: SyntaxKind) -> bool {
         let discriminant = kind as usize;
-        debug_assert!(
-            discriminant <= LAST_TOKEN_KIND_DISCRIMINANT,
-            "Expected a token `SyntaxKind`"
-        );
-        self.0.has_bit(discriminant)
+        discriminant <= LAST_TOKEN_KIND_DISCRIMINANT && self.0.has_bit(discriminant)
     }
 }
 

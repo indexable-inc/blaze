@@ -218,7 +218,7 @@ impl Members {
     fn open_curly(&mut self, at_member: bool) {
         let mut members = false;
         let next = match self.state {
-            _ if !at_member => self.state,
+            State::Start | State::Fn | State::Container | State::Other if !at_member => self.state,
             State::Fn | State::Container if self.angles > 0 => self.state,
             State::Container if self.member == 0 => {
                 members = true;

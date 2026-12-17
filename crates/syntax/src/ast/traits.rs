@@ -123,8 +123,9 @@ pub trait HasAttrs: AstNode {
 /// Whether a lazy block's text may start with an inner attribute:
 /// [`crate::view::block_may_start_with_inner_attr`].
 fn may_start_with_inner_attr(block: &SyntaxNode) -> bool {
-    let (tree, at) = block.flat().expect("a lazy block belongs to a flat tree");
-    crate::view::block_may_start_with_inner_attr(&tree.text()[tree.range(at)], true)
+    block.flat()
+        .and_then(|(tree, at)| tree.range(at).checked_slice(tree.text()))
+        .is_none_or(|text| crate::view::block_may_start_with_inner_attr(text, true))
 }
 
 /// Returns all attributes of this node, including inner attributes that may not be directly under this node

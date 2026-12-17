@@ -115,6 +115,8 @@ pub enum FrontmatterAllowed {
 }
 
 /// The tokens of `input`, as `rustc_lexer::tokenize(input, frontmatter)` gives them.
+/// A token longer than u32::MAX bytes is emitted as UTF-8-aligned Unknown
+/// fragments. Its contents are never reinterpreted as fresh tokens.
 pub fn tokenize(input: &str, frontmatter: FrontmatterAllowed, cpu: Cpu) -> Tokens<'_> {
     Tokens { cursor: Cursor::new(input, 0, frontmatter == FrontmatterAllowed::Yes, cpu, Plant::Clean) }
 }
@@ -129,8 +131,23 @@ impl Iterator for Tokens<'_> {
 
     #[inline]
     fn next(&mut self) -> Option<Token> {
-        let token = self.cursor.advance_token();
-        if token.kind == TokenKind::Eof { None } else { Some(token) }
+        // While draining an oversized token, start marks the unreported
+        // suffix and pos stays at the end of the entire token.
+        let start = self.cursor.start;
+        if start == self.cursor.pos {
+            let token = self.cursor.advance_token();
+            if token.kind == TokenKind::Eof {
+                return None;
+            }
+            if self.cursor.pos - start <= u32::MAX.widen_to::<usize>() {
+                return Some(token);
+            }
+        }
+        let limit = start.saturating_add(u32::MAX.widen_to::<usize>()).min(self.cursor.pos);
+        let end = self.cursor.text.floor_char_boundary(limit);
+        let len = u32::try_from(end - start).unwrap_or(u32::MAX);
+        self.cursor.start = end;
+        Some(Token { kind: TokenKind::Unknown, len })
     }
 }
 
@@ -298,7 +315,7 @@ impl<'a> Cursor<'a> {
             return Some(char::from(byte));
         }
         // `at` is a character boundary: every step of the cursor is a whole character.
-        self.text[at..].chars().next()
+        self.text.get(at..)?.chars().next()
     }
 
     /// The `n`th character from the cursor (0 is the next), `'\0'` past the end.
@@ -331,8 +348,9 @@ impl<'a> Cursor<'a> {
 
     #[inline(always)]
     fn pos_within_token(&self) -> u32 {
-        // rustc_lexer's lengths are `u32` too; a token of 4 GiB is past every source file.
-        (self.pos - self.start).narrow_or_stop::<u32>()
+        // Tokens::next discards the kind and suffix of oversized tokens.
+        // Structural scans always use the full-width cursor position.
+        u32::try_from(self.pos - self.start).unwrap_or(u32::MAX)
     }
 
     #[inline(always)]
@@ -521,7 +539,7 @@ impl<'a> Cursor<'a> {
                 }
                 TokenKind::Literal { kind: LiteralKind::Byte { terminated }, suffix_start }
             }
-            (Some(b'"'), _) => {
+            (Some(b'"'), Prefix::Byte | Prefix::C) => {
                 self.pos += 1;
                 let terminated = self.double_quoted_string();
                 let suffix_start = self.pos_within_token();
@@ -534,7 +552,7 @@ impl<'a> Cursor<'a> {
                 };
                 TokenKind::Literal { kind, suffix_start }
             }
-            (Some(b'r'), _) if matches!(self.bytes.get(self.pos + 1), Some(b'"' | b'#')) => {
+            (Some(b'r'), Prefix::Byte | Prefix::C) if matches!(self.bytes.get(self.pos + 1), Some(b'"' | b'#')) => {
                 self.pos += 1;
                 let n_hashes = self.raw_double_quoted_string();
                 let suffix_start = self.pos_within_token();
@@ -547,7 +565,7 @@ impl<'a> Cursor<'a> {
                 };
                 TokenKind::Literal { kind, suffix_start }
             }
-            _ => self.ident_or_unknown_prefix(),
+            (_, Prefix::Byte | Prefix::C) => self.ident_or_unknown_prefix(),
         }
     }
 

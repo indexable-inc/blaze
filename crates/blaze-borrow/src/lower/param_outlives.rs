@@ -64,7 +64,10 @@ impl ArgumentSlots<'_> {
     fn skip(self, count: u32) -> Option<Self> {
         match self {
             Self::Body(at) => at.checked_add(count).map(Self::Body),
-            Self::Clause(rs) => rs.get(count as usize..).map(Self::Clause),
+            Self::Clause(rs) => {
+                let Ok(n) = usize::try_from(count) else { return None };
+                rs.get(n..).map(Self::Clause)
+            }
         }
     }
 }
@@ -241,7 +244,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             match self.node(t, e)? {
                 PNode::Param(u) => params.push(u),
                 PNode::Closure { owner, ordinal, .. } if owner == self.body.owner => {
-                    let Some(upvars) = self.ck.closures.column::<3>().get(ordinal as usize) else {
+                    let Ok(row) = usize::try_from(ordinal) else { return self.refuse(Form::Bound, e) };
+                    let Some(upvars) = self.ck.closures.column::<3>().get(row) else {
                         return self.refuse(Form::Malformed, e);
                     };
                     let Some(tuple) = *upvars else { return Ok(true) };
@@ -338,7 +342,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     // `param_unsure` preserves refusal on unproven bounds from the ADT itself.
                     if under != u32::MAX {
                         let Some(ix) = start.checked_add(under) else { return self.refuse(Form::Bound, e) };
-                        let Some(&outer) = self.origs.get(ix as usize) else { return self.refuse(Form::SigUnaligned, e) };
+                        let Ok(ix) = usize::try_from(ix) else { return self.refuse(Form::Bound, e) };
+                        let Some(&outer) = self.origs.get(ix) else { return self.refuse(Form::SigUnaligned, e) };
                         if self.inner_bound_origs.binary_search(&outer).is_err() {
                             self.param_implied.insert(u, outer);
                         }
@@ -348,7 +353,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     // Never let a higher-ranked binder (`for<'x> fn(&'x U)` or
                     // `dyn for<'x> Fn(&'x U)`) overwrite an outer free reference or imply `U: 'x`.
                     let Some(ix) = start.checked_add(at) else { return self.refuse(Form::Bound, e) };
-                    let Some(o) = self.origs.get(ix as usize) else { return self.refuse(Form::SigUnaligned, e) };
+                    let Ok(ix) = usize::try_from(ix) else { return self.refuse(Form::Bound, e) };
+                    let Some(o) = self.origs.get(ix) else { return self.refuse(Form::SigUnaligned, e) };
                     let next_under = if self.inner_bound_origs.binary_search(o).is_err() { at } else { under };
                     let Some(child) = at.checked_add(1) else { return self.refuse(Form::Bound, e) };
                     stack.push((i, child, next_under, in_adt));
@@ -466,7 +472,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 PNode::Alias { .. } => {
                     if under != u32::MAX {
                         let Some(ix) = start.checked_add(under) else { return self.refuse(Form::Bound, e) };
-                        let Some(&outer) = self.origs.get(ix as usize) else { return self.refuse(Form::SigUnaligned, e) };
+                        let Ok(ix) = usize::try_from(ix) else { return self.refuse(Form::Bound, e) };
+                        let Some(&outer) = self.origs.get(ix) else { return self.refuse(Form::SigUnaligned, e) };
                         if self.inner_bound_origs.binary_search(&outer).is_err() {
                             let Some(first) = start.checked_add(at) else { return self.refuse(Form::Bound, e) };
                             self.push_param_outlives_of_arg(t, first, outer, e)?;
@@ -690,7 +697,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     return self.refuse(Form::SigUnaligned, e);
                 }
                 for &(p, r) in non_self_outs.iter() {
-                    let Some(&ty) = args.get(p as usize) else { return self.refuse(Form::SigUnaligned, e) };
+                    let Ok(i) = usize::try_from(p) else { return self.refuse(Form::Bound, e) };
+                    let Some(&ty) = args.get(i) else { return self.refuse(Form::SigUnaligned, e) };
                     let Some(slice) = cv.col.child(p) else { return self.refuse(Form::SigUnaligned, e) };
                     if decompose_type_outlives(tys, &arity, ty, slice, r, &mut stack, &mut regs, &mut params).is_ok() {
                         self.record_components(r, &regs, &params);
@@ -778,12 +786,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             next = end;
         }
         for &(p, r) in extracted {
-            let Some(i) = p.checked_sub(first_param).and_then(|i| usize::try_from(i).ok()) else { continue };
+            let Some(offset) = p.checked_sub(first_param) else { continue };
+            let Ok(i) = usize::try_from(offset) else { return self.refuse(Form::Bound, e) };
             let Some(&arg) = args.get(i) else { continue };
+            let Some(&start) = starts.get(i) else { return self.refuse(Form::SigUnaligned, e) };
             let outer = match r {
                 Region::Static => self.universal(Region::Static),
                 Region::Param(li) if li < lifetimes => {
-                    let Some(&o) = self.origs.get((lt_start + li) as usize) else { return self.refuse(Form::SigUnaligned, e) };
+                    let Some(index) = lt_start.checked_add(li) else { return self.refuse(Form::Bound, e) };
+                    let Ok(index) = usize::try_from(index) else { return self.refuse(Form::Bound, e) };
+                    let Some(&o) = self.origs.get(index) else { return self.refuse(Form::SigUnaligned, e) };
                     if self.inner_bound_origs.binary_search(&o).is_ok() {
                         continue;
                     }
@@ -791,7 +803,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 }
                 Region::Param(_) | Region::Late { .. } => continue,
             };
-            self.push_param_outlives_of_arg(arg, starts[i], outer, e)?;
+            self.push_param_outlives_of_arg(arg, start, outer, e)?;
         }
         Ok(())
     }
@@ -851,7 +863,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                                 let Ok(n) = blaze_typeck::regions::slots(head_tys, x, &arity, self.alloc) else {
                                     return self.refuse(Form::SigColumnType, e);
                                 };
-                                let Some((child, rest)) = rs.split_at_checked(n as usize) else { return self.refuse(Form::SigUnaligned, e) };
+                                let Ok(n) = usize::try_from(n) else { return self.refuse(Form::Bound, e) };
+                                let Some((child, rest)) = rs.split_at_checked(n) else { return self.refuse(Form::SigUnaligned, e) };
                                 stack.push((x, ArgumentSlots::Clause(child)));
                                 children = ArgumentSlots::Clause(rest);
                             }
@@ -877,7 +890,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         ArgumentSlots::Body(_) if !<R::Grain as crate::lower::grain::Grain>::SLOTS => (region_key(core::iter::empty()), None),
                         ArgumentSlots::Body(at) => {
                             let Some(end) = at.checked_add(self.npos(t, e)?) else { return self.refuse(Form::Bound, e) };
-                            let Some(actual) = self.origs.get(at as usize..end as usize) else { return self.refuse(Form::SigUnaligned, e) };
+                            let (Ok(at), Ok(end)) = (usize::try_from(at), usize::try_from(end)) else { return self.refuse(Form::Bound, e) };
+                            let Some(actual) = self.origs.get(at..end) else { return self.refuse(Form::SigUnaligned, e) };
                             // universal() appends freshly allocated origins in increasing order.
                             let hash = region_key(actual.iter().map(|o| match self.uni.binary_search_by_key(o, |pair| pair.1) {
                                 Ok(i) => Some(self.uni[i].0),
@@ -1302,7 +1316,7 @@ pub(crate) fn collect_supertrait_self_outlives<A: Allocator + Copy>(
     };
     let mut init_map: LtMap = [None; MAX_TRAIT_LTS];
     let init_len = own_lts.len().min(MAX_TRAIT_LTS);
-    for (slot, &r) in init_map[..init_len].iter_mut().zip(own_lts[..init_len].iter()) {
+    for (slot, &r) in init_map.iter_mut().zip(own_lts.iter()) {
         *slot = match r {
             Region::Static | Region::Param(_) => Some(r),
             Region::Late { .. } => None,
@@ -1346,7 +1360,7 @@ pub(crate) fn collect_supertrait_self_outlives<A: Allocator + Copy>(
             let super_own = scv.col.own();
             let next_len = super_own.len().min(MAX_TRAIT_LTS);
             let mut next_map: LtMap = [None; MAX_TRAIT_LTS];
-            for (slot, &r) in next_map[..next_len].iter_mut().zip(super_own[..next_len].iter()) {
+            for (slot, &r) in next_map.iter_mut().zip(super_own.iter()) {
                 *slot = map_region(r, &cur_map, cur_len);
             }
             let entry = (super_tr, next_map, next_len);

@@ -163,12 +163,25 @@ per_thread_buffer! {
     ForwardParents, FORWARD_PARENTS: SyntaxKind
 }
 
-/// The thread's event list, empty, with room for `tokens` tokens' events: one `Token` each,
+/// Reserve only representable hints. A speculative estimate can exceed the maximum
+/// vector layout even when the actual events fit, especially on 32-bit hosts.
+pub(crate) fn reserve_hint<T>(buffer: &mut Vec<T>, additional: usize) {
+    let total = buffer.len().saturating_add(additional);
+    if core::alloc::Layout::array::<T>(total).is_ok() {
+        buffer.reserve(additional);
+    }
+}
+
+/// The event list and its mirror each need one slot per event: one `Token` each,
 /// and a `Start` and a `Finish` for each of the 1.05 nodes a token, about 3.1 events, so a
 /// cold list sized at 3.25 seldom doubles. Warm, this allocates nothing.
+pub(crate) fn event_capacity(tokens: usize) -> usize {
+    tokens.saturating_mul(13).div_ceil(4)
+}
+
 pub(crate) fn lend_events(tokens: usize) -> scratch::Lent<Events> {
     let mut events = scratch::lend::<Events>();
-    events.reserve((tokens * 13).div_ceil(4));
+    reserve_hint::<Event>(&mut events, event_capacity(tokens));
     events
 }
 

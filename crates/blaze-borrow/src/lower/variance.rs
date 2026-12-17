@@ -115,7 +115,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                     let af = self.adt_facts(k, e)?;
                     let given: &[Variance] = facts.adt_variances(k).unwrap_or(&[]);
                     let args = self.list(l, e)?;
-                    let lifetimes = af.lifetimes as usize;
+                    let Ok(lifetimes) = usize::try_from(af.lifetimes) else { return self.refuse(Form::Bound, e) };
+                    if lifetimes > MOST_POSITIONS as usize || lifetimes.checked_add(args.len()).is_none() {
+                        return self.refuse(Form::Bound, e);
+                    }
                     // `Box<T>`: covariant (the Reference's table); its head's fields hold a
                     // `Unique<T>` the front end does not compute through.
                     let of = |j: usize| -> Variance {
@@ -171,7 +174,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
             Ok(())
         })?;
-        if out.len() != n as usize {
+        if u32::try_from(out.len()) != Ok(n) {
             return self.refuse(Form::Malformed, e);
         }
         Ok(())
@@ -259,7 +262,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
                         break;
                     }
                     let Some(c) = kids.get(j) else { return self.refuse(Form::Malformed, e) };
-                    if unknown(own.len() + j as usize) {
+                    let Ok(index) = usize::try_from(j) else { return self.refuse(Form::Bound, e) };
+                    let Some(position) = own.len().checked_add(index) else { return self.refuse(Form::Bound, e) };
+                    if unknown(position) {
                         noted = match types.count(c) {
                             Ok(count) => count.get() > 0,
                             Err(u) => return self.uncounted(u, e),
@@ -279,7 +284,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
             }
             Ok(())
         })?;
-        if out.len() != n as usize {
+        if u32::try_from(out.len()) != Ok(n) {
             return self.refuse(Form::Malformed, e);
         }
         Ok(())
@@ -361,11 +366,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: CallRule> Lower<'b, 'c, F, A, R> 
 
     /// `src`'s positions related into `dst`'s, one by one at `vs`: covariant `src: dst`,
     /// contravariant `dst: src`, invariant both (the module's HOW A RELATION USES IT).
-    pub(crate) fn relate_by(&mut self, src_start: u32, dst_start: u32, vs: &[Variance]) {
-        for (k, &v) in vs.iter().enumerate() {
-            let (a, b) = (self.origs[src_start as usize + k], self.origs[dst_start as usize + k]);
+    pub(crate) fn relate_by(&mut self, src_start: u32, dst_start: u32, vs: &[Variance], e: ExprId) -> Result<(), Refusal> {
+        if vs.is_empty() {
+            return Ok(());
+        }
+        // Validate both spans before emitting any edges.
+        let src = self.origin_range(src_start, vs.len(), e)?;
+        let dst = self.origin_range(dst_start, vs.len(), e)?;
+        for ((i, j), &v) in src.zip(dst).zip(vs) {
+            let (Some(&a), Some(&b)) = (self.origs.get(i), self.origs.get(j)) else { return self.refuse(Form::Malformed, e) };
             self.relate_one(a, b, v);
         }
+        Ok(())
     }
 }
 

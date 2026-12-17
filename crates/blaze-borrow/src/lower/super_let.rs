@@ -67,10 +67,10 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             return Ok(());
         }
         let e = self.body.root;
-        if from > self.vars.len() {
+        let Some(bindings) = self.vars.get(from..) else {
             return self.refuse(Form::Malformed, e);
-        }
-        let n = self.vars.len() - from;
+        };
+        let n = bindings.len();
         if n == 0 {
             return Ok(());
         }
@@ -89,15 +89,16 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         match self.super_ext.get(&block).copied() {
             Some(d) => {
                 let Some(&m) = self.scope_marks.get(d) else { return self.refuse(Form::Malformed, block) };
-                let m = m as usize;
                 if m > from {
                     return self.refuse(Form::Malformed, block);
                 }
                 // The parent cannot bind another ordinary local before its
                 // child closes. Queue only these bindings, leaving every
                 // physical scope boundary and younger binding in place.
-                self.var_tails[d].extend_from_slice(&self.vars[from..]);
-                self.var_tail_count += n;
+                let Some(tail) = self.var_tails.get_mut(d) else { return self.refuse(Form::Malformed, block) };
+                let Some(total) = self.var_tail_count.checked_add(n) else { return self.refuse(Form::Bound, block) };
+                tail.extend_from_slice(bindings);
+                self.var_tail_count = total;
                 self.vars.truncate(from);
             }
             None => {
@@ -108,21 +109,22 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                 let depth = if init.is_some() {
                     // CloseTemps follows LetInit. Move only the initializer's
                     // mark past the bindings, keeping its temporaries above it.
-                    let m = self.temp_marks[k - 1] as usize;
+                    let Some(mark) = self.temp_marks.last_mut() else { return self.refuse(Form::Malformed, block) };
+                    let m = *mark as usize;
                     if m > self.temps.len() || self.temps.insertions.last().is_some_and(|x| x.logical >= m) {
                         return self.refuse(Form::Malformed, block);
                     }
                     let Ok(count) = u32::try_from(n) else { return self.refuse(Form::Bound, block) };
-                    let Some(next) = self.temp_marks[k - 1].checked_add(count) else {
+                    let Some(next) = mark.checked_add(count) else {
                         return self.refuse(Form::Bound, block);
                     };
-                    self.temps.insert_before_temps(k, m, &self.vars[from..]);
-                    self.temp_marks[k - 1] = next;
+                    self.temps.insert_before_temps(k, m, bindings);
+                    *mark = next;
                     k - 1
                 } else {
                     // The top mark already belongs to the enclosing statement.
                     // Append inside it so CloseTemps ends these bindings too.
-                    self.temps.extend_from_slice(&self.vars[from..]);
+                    self.temps.extend_from_slice(bindings);
                     k
                 };
                 self.vars.truncate(from);
@@ -132,7 +134,8 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                     self.temp_growth.resize(k + 1, 0);
                 }
                 for d in depth..=k {
-                    self.temp_growth[d] += n;
+                    let Some(next) = self.temp_growth[d].checked_add(n) else { return self.refuse(Form::Bound, block) };
+                    self.temp_growth[d] = next;
                 }
             }
         }

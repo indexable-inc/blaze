@@ -116,7 +116,6 @@ const RECTANGLES: [(u16, u16, usize, u8); 15] = [
 ];
 
 /// The tables: A by low nibble, A by high nibble, B by low nibble, B by high nibble.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 const NIBBLES: [[u8; 16]; 4] = {
     let mut tables = [[0u8; 16]; 4];
     let mut r = 0;
@@ -138,7 +137,6 @@ const NIBBLES: [[u8; 16]; 4] = {
 };
 
 /// The bits of tables A and B that make each class, in [`Raw`] order.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 const NIBBLE_CLASSES: [(u8, u8); 6] =
     [(0x0F, 0), (0x30, 0), (0x40, 0), (0x80, 0x01), (0, 0x02), (0x01, 0x7D)];
 
@@ -466,25 +464,28 @@ impl<'a> Classes<'a> {
     }
 }
 
-/// Every x86-64 kernel, built whatever the target features, so the tests run each the CPU has;
-/// a build uses one.
-#[cfg(target_arch = "x86_64")]
-#[cfg_attr(not(test), allow(dead_code))]
+/// Build only the selected kernel in production and all raw kernels for differential tests.
+#[cfg(all(target_arch = "x86_64", any(test, target_feature = "sse2")))]
 mod x86 {
     use core::arch::x86_64::*;
 
-    use super::{
-        Block, CLASS, NIBBLE_CLASSES, NIBBLES, R_IDENT, R_NEWLINE, R_QUOTE, R_SLASH_STAR, R_SPACE,
-        R_SPECIAL, RING_BLOCKS, Raw, SPECIAL_BIT, finish,
-    };
+    use super::Raw;
+    #[cfg(target_feature = "avx2")]
+    use super::{Block, RING_BLOCKS, finish};
+    #[cfg(any(test, all(target_feature = "avx2", not(all(target_feature = "avx512bw", target_feature = "avx512vbmi")))))]
+    use super::{NIBBLE_CLASSES, NIBBLES};
+    #[cfg(any(test, all(target_feature = "avx512bw", target_feature = "avx512vbmi")))]
+    use super::{CLASS, R_IDENT, R_NEWLINE, R_QUOTE, R_SLASH_STAR, R_SPACE, R_SPECIAL, SPECIAL_BIT};
 
     /// `x <= k` per unsigned byte, as 0xFF or 0.
+    #[cfg(any(test, all(target_feature = "sse2", not(target_feature = "avx2"))))]
     #[target_feature(enable = "sse2")]
     #[inline]
     fn le_sse2(x: __m128i, k: u8) -> __m128i {
         _mm_cmpeq_epi8(_mm_min_epu8(x, _mm_set1_epi8(k as i8)), x)
     }
 
+    #[cfg(any(test, all(target_feature = "sse2", not(target_feature = "avx2"))))]
     #[target_feature(enable = "sse2")]
     #[inline]
     fn eq_sse2(x: __m128i, k: u8) -> __m128i {
@@ -492,6 +493,7 @@ mod x86 {
     }
 
     /// The six classes of 16 bytes, a bit per byte.
+    #[cfg(any(test, all(target_feature = "sse2", not(target_feature = "avx2"))))]
     #[target_feature(enable = "sse2")]
     #[inline]
     fn quarter_sse2(v: __m128i) -> [u32; 6] {
@@ -524,6 +526,7 @@ mod x86 {
     }
 
     /// [`super::raw_scalar`] on SSE2, 16 bytes per compare.
+    #[cfg(any(test, all(target_feature = "sse2", not(target_feature = "avx2"))))]
     #[target_feature(enable = "sse2")]
     pub(super) fn raw_sse2(chunk: &[u8; 64]) -> Raw {
         let mut out = [0u64; 6];
@@ -539,6 +542,7 @@ mod x86 {
     }
 
     /// A nibble table in both 128-bit lanes, as `pshufb` looks up within a lane.
+    #[cfg(any(test, all(target_feature = "avx2", not(all(target_feature = "avx512bw", target_feature = "avx512vbmi")))))]
     #[target_feature(enable = "avx2")]
     #[inline]
     fn table_avx2(table: &[u8; 16]) -> __m256i {
@@ -548,6 +552,7 @@ mod x86 {
     }
 
     /// The bytes with a bit of `in_a` in `a` or of `in_b` in `b`, a bit per byte.
+    #[cfg(any(test, all(target_feature = "avx2", not(all(target_feature = "avx512bw", target_feature = "avx512vbmi")))))]
     #[target_feature(enable = "avx2")]
     #[inline]
     fn any_avx2(a: __m256i, b: __m256i, (in_a, in_b): (u8, u8)) -> u32 {
@@ -559,6 +564,7 @@ mod x86 {
     }
 
     /// The six classes of 32 bytes, a bit per byte: tables A and B by each byte's two nibbles.
+    #[cfg(any(test, all(target_feature = "avx2", not(all(target_feature = "avx512bw", target_feature = "avx512vbmi")))))]
     #[target_feature(enable = "avx2")]
     #[inline]
     fn half_avx2(v: __m256i, tables: &[__m256i; 4]) -> [u32; 6] {
@@ -581,6 +587,7 @@ mod x86 {
     }
 
     /// [`super::raw_scalar`] on AVX2 by [`NIBBLES`], 32 bytes per lookup.
+    #[cfg(any(test, all(target_feature = "avx2", not(all(target_feature = "avx512bw", target_feature = "avx512vbmi")))))]
     #[target_feature(enable = "avx2")]
     pub(super) fn raw_avx2(chunk: &[u8; 64]) -> Raw {
         let tables = [
@@ -603,6 +610,7 @@ mod x86 {
     }
 
     /// [`raw_avx2`] over 4 consecutive 64-byte blocks (256 B), loading the nibble tables once.
+    #[cfg(all(target_feature = "avx2", not(all(target_feature = "avx512bw", target_feature = "avx512vbmi"))))]
     #[target_feature(enable = "avx2")]
     pub(super) fn fill_batch4_avx2(
         batch: &[u8; 256],
@@ -634,6 +642,7 @@ mod x86 {
     /// [`super::raw_scalar`] on AVX-512 VBMI: [`CLASS`]'s first 128 entries are two registers,
     /// and one two-table permute looks up all 64 bytes; a byte of 0x80 or more is
     /// [`SPECIAL_BIT`] alone, as in the table. Each class is then one `vptestmb`.
+    #[cfg(any(test, all(target_feature = "avx512bw", target_feature = "avx512vbmi")))]
     #[target_feature(enable = "avx512bw,avx512vbmi")]
     pub(super) fn raw_avx512(chunk: &[u8; 64]) -> Raw {
         let (table, _) = CLASS.as_chunks::<64>();
@@ -664,6 +673,7 @@ mod x86 {
     }
 
     /// [`raw_avx512`] over 4 consecutive 64-byte blocks (256 B), loading the class tables once.
+    #[cfg(all(target_feature = "avx512bw", target_feature = "avx512vbmi"))]
     #[target_feature(enable = "avx512bw,avx512vbmi")]
     pub(super) fn fill_batch4_avx512(
         batch: &[u8; 256],
@@ -698,6 +708,7 @@ mod x86 {
     }
 
     /// The bytes of `class` with bit `1 << k`.
+    #[cfg(any(test, all(target_feature = "avx512bw", target_feature = "avx512vbmi")))]
     #[target_feature(enable = "avx512bw")]
     #[inline]
     fn test_avx512(class: __m512i, k: usize) -> u64 {

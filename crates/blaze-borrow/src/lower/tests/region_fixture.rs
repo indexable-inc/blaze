@@ -713,10 +713,10 @@ pub(crate) fn lower<F: LowerFacts>(fx: &Fx, view: &BodyView<'_>, c: &mut Checked
     // STRICT RELATIONS REFUSE ONLY ON A FINDING (`Lowered::coarse`), as blaze-ladder's
     // borrows.rs applies it: a region finding (any borrow finding; a move reads no region)
     // under a stricter relation refuses the body by that relation's name.
-    if let Some(coarse) = lowered.coarse
-        && !rec.borrows.is_empty()
-    {
-        return Err(coarse);
+    if let Some(coarse) = lowered.coarse {
+        if !rec.borrows.is_empty() {
+            return Err(coarse);
+        }
     }
     let mut lines = vec::Vec::new();
     for m in rec.moves.iter() {

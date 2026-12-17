@@ -52,8 +52,9 @@ impl<N, T> NodeOrToken<N, T> {
         child: impl Fn(&N, TextRange) -> Option<Self>,
     ) -> Self {
         loop {
-            let here = range_of(&self);
-            assert!(here.contains_range(range), "Bad range: node range {here:?}, range {range:?}");
+            if !range_of(&self).contains_range(range) {
+                return self;
+            }
             match self.as_node().and_then(|node| child(node, range)) {
                 Some(it) => self = it,
                 None => return self,
@@ -211,42 +212,29 @@ impl<T: Clone + Eq> WalkEvent<T> {
     }
 }
 
-impl<T> TokenAtOffset<T> {
-    pub(crate) fn at<E: Eq>(
+impl<T: Eq> TokenAtOffset<T> {
+    pub(crate) fn at<N>(
+        node: &N,
         range: TextRange,
         offset: TextSize,
-        child: impl Fn(TextRange) -> Option<E>,
-        descend: impl Fn(&E, TextSize) -> Self,
+        leaf: impl Fn(&N, TextSize) -> Option<NodeOrToken<N, T>>,
     ) -> Self {
-        assert!(
-            range.start() <= offset && offset <= range.end(),
-            "Bad offset: range {range:?} offset {offset:?}",
-        );
-        if range.is_empty() {
+        if range.is_empty() || !range.contains_inclusive(offset) {
             return Self::None;
         }
 
-        // Binary search for the children on either side of the offset. At a boundary
-        // they differ and each contributes exactly one leaf.
-        let one = TextSize::from(1);
-        let left = (offset > range.start())
-            .then(|| child(TextRange::new(offset - one, offset)))
-            .flatten();
-        let right = (offset < range.end())
-            .then(|| child(TextRange::new(offset, offset + one)))
-            .flatten();
+        // Binary search jumps directly to a token or a lazy leaf. A parsed
+        // part has no lazy nodes, so there is at most one more search.
+        let token = |byte| match leaf(node, byte)? {
+            NodeOrToken::Token(it) => Some(it),
+            NodeOrToken::Node(lazy) => leaf(&lazy, byte)?.into_token(),
+        };
+        let left = (offset > range.start()).then(|| token(offset - TextSize::from(1))).flatten();
+        let right = (offset < range.end()).then(|| token(offset)).flatten();
         match (left, right) {
-            (Some(left), Some(right)) if left != right => {
-                match (descend(&left, offset), descend(&right, offset)) {
-                    (Self::Single(left), Self::Single(right)) => Self::Between(left, right),
-                    (Self::None | Self::Between(..), _)
-                    | (Self::Single(_), Self::None | Self::Between(..)) => {
-                        unreachable!("each side of a child boundary contributes one token")
-                    }
-                }
-            }
-            (Some(it), _) | (None, Some(it)) => descend(&it, offset),
-            (None, None) => unreachable!("a node that is not empty has a child at {offset:?}"),
+            (Some(left), Some(right)) if left != right => Self::Between(left, right),
+            (Some(it), Some(_) | None) | (None, Some(it)) => Self::Single(it),
+            (None, None) => Self::None,
         }
     }
 }
@@ -255,7 +243,7 @@ pub(crate) fn debug_tree<N: fmt::Debug, T: fmt::Debug>(
     f: &mut fmt::Formatter<'_>,
     events: impl Iterator<Item = WalkEvent<NodeOrToken<N, T>>>,
 ) -> fmt::Result {
-    let mut level = 0;
+    let mut level = 0usize;
     for event in events {
         match event {
             WalkEvent::Enter(element) => {
@@ -268,11 +256,10 @@ pub(crate) fn debug_tree<N: fmt::Debug, T: fmt::Debug>(
                 }
                 level += 1;
             }
-            WalkEvent::Leave(_) => level -= 1,
+            WalkEvent::Leave(_) => level = level.checked_sub(1).ok_or(fmt::Error)?,
         }
     }
-    assert_eq!(level, 0);
-    Ok(())
+    if level == 0 { Ok(()) } else { Err(fmt::Error) }
 }
 
 pub(crate) fn debug_token(
@@ -285,8 +272,8 @@ pub(crate) fn debug_token(
     if text.len() < 25 {
         return write!(f, " {text:?}");
     }
-    let cut = (21..25).find(|&it| text.is_char_boundary(it)).expect("a char is 4 bytes at most");
+    let prefix = (21..25).find_map(|cut| text.get(..cut)).ok_or(fmt::Error)?;
     // alloc: debug output only, quote the truncated text together with the ellipsis
-    let text = std::format!("{} ...", &text[..cut]);
+    let text = std::format!("{prefix} ...");
     write!(f, " {text:?}")
 }

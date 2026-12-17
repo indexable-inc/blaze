@@ -1,7 +1,7 @@
 {
   "crate": "blaze-tokens",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 3963,
   "fixed": [
     {
@@ -29,6 +29,17 @@
         "crates/blaze-tokens/src/tests.rs",
         "crates/blaze-tokens/src/view.rs"
       ]
+    },
+    {
+      "lane": "H183",
+      "severity": "P2",
+      "summary": "Reject oversized token records and bound lookahead to its view",
+      "mechanism": "Check total column bytes before serialization, cap lexeme offsets, and propagate field and row conversion errors. Return EOF for lookahead past interior slices, bound lexeme and mark queries, and reject invalid display ranges.",
+      "files": [
+        "crates/blaze-tokens/src/build.rs",
+        "crates/blaze-tokens/src/form.rs",
+        "crates/blaze-tokens/src/view.rs"
+      ]
     }
   ],
   "open": [],
@@ -39,6 +50,7 @@
   },
   "conclusions": [
     "Token record construction and view decoding enforce bounded iterative delimiter/invisible-group/hygiene validation, full 7-bit syntax-extension masks, checked offsets, and O(1) context interning (#3926).",
-    "Cross-crate seam audit verified 7-bit extension mask parity across both parser views, edition agreement between words and contexts, balanced visible delimiters across invisible groups, and fragment-bit consistency on empty invisible groups (#3963)."
+    "Cross-crate seam audit verified 7-bit extension mask parity across both parser views, edition agreement between words and contexts, balanced visible delimiters across invisible groups, and fragment-bit consistency on empty invisible groups (#3963).",
+    "H183 static review found no remaining P0 or P1 issues. Hygiene and origin indexing and infallible range operations still require valid positions. No compilation or tests ran."
   ]
 }

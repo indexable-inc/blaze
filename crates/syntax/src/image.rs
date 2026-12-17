@@ -50,7 +50,8 @@ const ERROR: usize = 4;
 pub fn write(parse: &Parse<SourceFile>, out: &mut Vec<u8>) -> Range<usize> {
     pad(out);
     let start = out.len();
-    out.resize(start + HEAD * 4, 0);
+    let header_end = start.checked_add(HEAD * 4).expect("parse header exceeds address space");
+    out.resize(header_end, 0);
     let mut head = [0u32; HEAD];
     let errors = parse.errors.as_deref().unwrap_or(&[]);
     // alloc: the errors' messages, once per parse stored
@@ -79,8 +80,8 @@ pub fn write(parse: &Parse<SourceFile>, out: &mut Vec<u8>) -> Range<usize> {
     head[4] = to_u32(errors.len());
     head[8] = to_u32(tree.start - start);
     head[9] = to_u32(tree.len());
-    for (n, word) in head.iter().enumerate() {
-        out[start + 4 * n..start + 4 * n + 4].copy_from_slice(&word.to_le_bytes());
+    for (slot, word) in out[start..header_end].chunks_exact_mut(4).zip(head) {
+        slot.copy_from_slice(&word.to_le_bytes());
     }
     start..out.len()
 }
@@ -153,18 +154,19 @@ pub fn read_with_verification(
     // These sections are consecutive. Independently bounding them permits aliases into
     // the header or tree, and an inner tree could extend into the next parse.
     if head[10] != 0 || head[11] != 0 || rows != HEAD * 4 || rows_end != Some(messages)
-        || messages_end > len || messages_end.next_multiple_of(8) != tree_at
+        || messages_end.checked_next_multiple_of(8) != Some(tree_at)
         || tree_at.checked_add(tree_len) != Some(len) || len % 8 != 0
     {
         return Err(wrong("invalid parse record layout"));
     }
-    if record[messages_end..tree_at].iter().any(|&byte| byte != 0) {
+    let padding = record.get(messages_end..tree_at).ok_or(wrong("invalid parse padding range"))?;
+    if padding.iter().any(|&byte| byte != 0) {
         return Err(wrong("nonzero parse record padding"));
     }
     // Only the enclosing record length and expander settings are parse-specific.
     // FlatTree checks all columns and nested records before exposing any element.
     const _: () = assert!(syntax_tree::IMAGE_LAYOUT == 1);
-    let stored = &record[tree_at..];
+    let stored = record.get(tree_at..).ok_or(wrong("invalid embedded tree offset"))?;
     if u32_at(stored, 4) != Some(head[9]) {
         return Err(wrong("invalid embedded tree length"));
     }
@@ -175,8 +177,8 @@ pub fn read_with_verification(
     }
     let text_len = TextSize::try_from(text.len()).map_err(|_| wrong("source too long"))?;
     let whole = TextRange::up_to(text_len);
-    let rows = &record[rows..messages];
-    let messages = &record[messages..messages_end];
+    let rows = record.get(rows..messages).ok_or(wrong("invalid parse error rows"))?;
+    let messages = record.get(messages..messages_end).ok_or(wrong("invalid parse messages"))?;
     core::alloc::Layout::array::<SyntaxError>(count)
         .map_err(|_| wrong("too many parse errors"))?;
     // alloc: the parse's errors, as parsing makes them
@@ -203,7 +205,7 @@ pub fn read_with_verification(
     }
     let tree = FlatTree::from_image(
         bytes,
-        at + tree_at,
+        at.checked_add(tree_at).ok_or(wrong("embedded tree offset overflow"))?,
         text.clone(), // clone: a count of the file's text, which the tree shares
         parsing::expand_lazy,
     )?;
@@ -239,20 +241,55 @@ pub fn read_with_verification(
                 return Err(wrong("nested stored source file"));
             }
         }
+        // The flat reader already checked every parent index. Check the grammar
+        // edges locally so even a deep chain of nested records takes linear work.
+        let kind_of = |at| SyntaxKind::from(flat.kind(at).0);
         for node in 0..flat.len() {
-            let raw = flat.kind(node).0;
-            if raw == SyntaxKind::PATH_SEGMENT as u16 {
-                let parent = flat.parent(node).filter(|&p| p < node);
-                if parent.is_none_or(|p| flat.kind(p).0 != SyntaxKind::PATH as u16) {
-                    return Err(wrong("stored path segment outside a path"));
+            let kind = kind_of(node);
+            let parent_is = |expected| flat.parent(node).map(kind_of) == Some(expected);
+            let in_list = |list, owner| {
+                flat.parent(node).is_some_and(|p| {
+                    kind_of(p) == list && flat.parent(p).map(kind_of) == Some(owner)
+                })
+            };
+            if kind == SyntaxKind::PATH_SEGMENT && !parent_is(SyntaxKind::PATH) {
+                return Err(wrong("stored path segment outside a path"));
+            } else if kind == SyntaxKind::USE_TREE_LIST && !parent_is(SyntaxKind::USE_TREE) {
+                return Err(wrong("stored use tree list outside a use tree"));
+            } else if kind == SyntaxKind::VARIANT
+                && !in_list(SyntaxKind::VARIANT_LIST, SyntaxKind::ENUM)
+            {
+                return Err(wrong("stored variant outside an enum"));
+            } else if kind == SyntaxKind::MATCH_ARM
+                && !in_list(SyntaxKind::MATCH_ARM_LIST, SyntaxKind::MATCH_EXPR)
+            {
+                return Err(wrong("stored match arm outside a match expression"));
+            } else if kind == SyntaxKind::RECORD_EXPR_FIELD
+                && !in_list(SyntaxKind::RECORD_EXPR_FIELD_LIST, SyntaxKind::RECORD_EXPR)
+            {
+                return Err(wrong("stored record field outside a record expression"));
+            } else if kind == SyntaxKind::RECORD_PAT_FIELD
+                && !in_list(SyntaxKind::RECORD_PAT_FIELD_LIST, SyntaxKind::RECORD_PAT)
+            {
+                return Err(wrong("stored pattern field outside a record pattern"));
+            } else if kind == SyntaxKind::DOC_COMMENT {
+                let valid = flat.children_with_tokens(node).next().is_some_and(|child| {
+                    flat.is_token(child)
+                        && matches!(
+                            kind_of(child),
+                            SyntaxKind::INNER_DOC_COMMENT | SyntaxKind::OUTER_DOC_COMMENT
+                        )
+                });
+                if !valid {
+                    return Err(wrong("stored doc comment lacks a doc token"));
                 }
-            } else if raw == SyntaxKind::LITERAL as u16 {
+            } else if kind == SyntaxKind::LITERAL {
                 let leading = flat.children_with_tokens(node).find(|&child| {
-                    let kind = SyntaxKind::from(flat.kind(child).0);
+                    let kind = kind_of(child);
                     !AnyAttr::can_cast(kind) && !kind.is_trivia()
                 });
                 let valid = leading.is_some_and(|child| {
-                    let kind = SyntaxKind::from(flat.kind(child).0);
+                    let kind = kind_of(child);
                     flat.is_token(child)
                         && (kind.is_literal()
                             || matches!(kind, TRUE_KW | FALSE_KW | F_STRING | REGEX_STRING))
@@ -301,7 +338,8 @@ pub fn read_with_verification(
 }
 
 fn pad(out: &mut Vec<u8>) {
-    out.resize(out.len().next_multiple_of(8), 0);
+    let end = out.len().checked_next_multiple_of(8).expect("parse padding exceeds address space");
+    out.resize(end, 0);
 }
 
 fn to_u32(n: usize) -> u32 {

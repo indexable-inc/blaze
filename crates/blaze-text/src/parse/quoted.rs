@@ -85,17 +85,19 @@ impl<'a> DropWith<Arena<'a>> for Unquoted<'_> {
 fn unescape_into(body: &str, first: usize, out: &mut CapString) -> Result<(), ParseIn<ParseError>>
 using alloc: Alloc<'_>
 {
-    out.try_push_str(&body[1..first]).map_err(ParseIn::Refused)?;
+    let bad = |at: usize| ParseIn::Invalid(ParseError { at, expected: "an escape (`\\n \\r \\t \\\\ \\0 \\\" \\' \\xNN \\u{N}`)" });
+    let prefix = body.get(1..first).ok_or_else(|| bad(first))?;
+    out.try_push_str(prefix).map_err(ParseIn::Refused)?;
     let mut i = first;
     let bytes = body.as_bytes();
     while i < body.len() {
-        if bytes[i] != b'\\' {
-            let next = body[i..].find('\\').map_or(body.len(), |at| i + at);
-            out.try_push_str(&body[i..next]).map_err(ParseIn::Refused)?;
-            i = next;
+        if bytes.get(i) != Some(&b'\\') {
+            let tail = body.get(i..).ok_or_else(|| bad(i))?;
+            let run = tail.split_once('\\').map_or(tail, |(run, _)| run);
+            out.try_push_str(run).map_err(ParseIn::Refused)?;
+            i += run.len();
             continue;
         }
-        let bad = |at: usize| ParseIn::Invalid(ParseError { at, expected: "an escape (`\\n \\r \\t \\\\ \\0 \\\" \\' \\xNN \\u{N}`)" });
         let simple = match bytes.get(i + 1) {
             Some(b'n') => Some('\n'),
             Some(b'r') => Some('\r'),
@@ -119,8 +121,7 @@ using alloc: Alloc<'_>
                 i += 4;
             }
             Some(b'u') if bytes.get(i + 2) == Some(&b'{') => {
-                let close = body[i + 3..].find('}').ok_or_else(|| bad(i))?;
-                let hex = &body[i + 3..i + 3 + close];
+                let (hex, tail) = body.get(i + 3..).and_then(|s| s.split_once('}')).ok_or_else(|| bad(i))?;
                 if hex.is_empty() || hex.len() > 6 {
                     return Err(bad(i));
                 }
@@ -130,7 +131,7 @@ using alloc: Alloc<'_>
                     false => return Err(bad(i)),
                 };
                 out.try_push(c).map_err(ParseIn::Refused)?;
-                i += 4 + close;
+                i = body.len() - tail.len();
             }
             Some(_) | None => return Err(bad(i)),
         }

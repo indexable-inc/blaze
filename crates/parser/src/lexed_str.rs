@@ -10,7 +10,10 @@
 
 // Match the x86 and arm module gates in classify.rs. Scalar builds have no unsafe code.
 #[cfg_attr(
-    any(target_arch = "x86_64", all(target_arch = "aarch64", any(test, target_feature = "neon"))),
+    any(
+        all(target_arch = "x86_64", any(test, target_feature = "sse2")),
+        all(target_arch = "aarch64", any(test, target_feature = "neon"))
+    ),
     expect(unsafe_code, reason = "feature-gated SIMD calls and unaligned loads of full chunks")
 )]
 mod classify;
@@ -65,7 +68,7 @@ pub struct LexedStr<'a> {
     /// With [`LexedStr::new_hashed`], the [`blaze_phf::name_hash`] of each token
     /// [`LexedStr::has_name_hash`] is true of, in order: the worker's `u64` scratch.
     names: Option<Lent<Vec<u64>>>,
-    long: Vec<(u32, u32)>,
+    long: Vec<(usize, usize)>,
     error: Vec<LexError>,
 }
 
@@ -84,7 +87,7 @@ const _: () = assert!((SyntaxKind::__LAST as u32) <= KIND_MASK, "a kind fits in 
 /// a bad raw name's are formatted, so a valid token allocates nothing.
 struct LexError {
     msg: Message,
-    token: u32,
+    token: usize,
 }
 
 impl<'a> LexedStr<'a> {
@@ -162,7 +165,15 @@ impl<'a> LexedStr<'a> {
         const { assert!(FAST || !OUTLINE, "an outline lex reads the byte classes") };
         #[cfg(feature = "trace")]
         let _p = blaze_trace::info_span!(target: "blaze", "LexedStr::new").entered();
-        assert!(source_len_fits(text.len()), "a text of 4 GiB or more");
+        if !source_len_fits(text.len()) {
+            // The source end cannot fit in rustc_lexer offsets or checkpoints.
+            // Preserve the full text in one long error token without preallocating columns.
+            let mut conv = Converter::new(edition, "");
+            conv.res.text = text;
+            conv.error("Source exceeds the 32-bit lexer offset limit");
+            conv.push(ERROR, text.len());
+            return conv.finalize_with_eof();
+        }
         let mut conv = Converter::new(edition, text);
         if HASH {
             let mut names = scratch::lend_u64s();
@@ -222,43 +233,43 @@ impl<'a> LexedStr<'a> {
     }
 
     pub fn kind(&self, i: usize) -> SyntaxKind {
-        assert!(i < self.len());
-        self.raw_kind(i)
+        if i < self.len() { self.raw_kind(i) } else { EOF }
     }
 
     pub fn text(&self, i: usize) -> &str {
-        self.range_text(i..i + 1)
+        self.range_text(i..i.saturating_add(1))
     }
 
     pub fn range_text(&self, r: ops::Range<usize>) -> &str {
-        assert!(r.start < r.end && r.end <= self.len());
+        if r.start >= r.end || r.end > self.len() {
+            return "";
+        }
         let lo = self.text_start(r.start);
         let hi = lo + (r.start..r.end).map(|i| self.raw_len(i)).sum::<usize>();
-        &self.text[lo..hi]
+        self.text.get(lo..hi).unwrap_or("")
     }
 
     // Naming is hard.
     pub fn text_range(&self, i: usize) -> ops::Range<usize> {
-        assert!(i < self.len());
         let lo = self.text_start(i);
-        lo..lo + self.raw_len(i)
+        lo..lo + self.text_len(i)
     }
     pub fn text_start(&self, i: usize) -> usize {
-        assert!(i <= self.len());
+        if i >= self.len() {
+            return self.text.len();
+        }
         let checkpoint = i / CHECKPOINT;
         let from = checkpoint * CHECKPOINT;
         self.checkpoints[checkpoint] as usize + (from..i).map(|i| self.raw_len(i)).sum::<usize>()
     }
     pub fn text_len(&self, i: usize) -> usize {
-        assert!(i < self.len());
-        self.raw_len(i)
+        if i < self.len() { self.raw_len(i) } else { 0 }
     }
 
     /// The length of token `i`, for walks that keep their own offset.
     #[inline]
     pub(crate) fn token_len(&self, i: usize) -> usize {
-        debug_assert!(i < self.len());
-        self.raw_len(i)
+        self.text_len(i)
     }
 
     /// Each token's kind and length, but the closing `EOF`, in order: one pass over the
@@ -283,21 +294,24 @@ impl<'a> LexedStr<'a> {
         if len < LONG {
             return len as usize;
         }
+        // Both packers append the side entry whenever they emit LONG. A missing
+        // entry is an internal representation error, independent of token spelling.
         let at = self
             .long
-            .binary_search_by_key(&(i as u32), |&(token, _)| token)
+            .binary_search_by_key(&i, |&(token, _)| token)
             .expect("a long token's length is in the side table");
-        self.long[at].1 as usize
+        self.long[at].1
     }
 
     pub fn error(&self, i: usize) -> Option<&str> {
-        assert!(i < self.len());
-        let err = self.error.binary_search_by_key(&(i as u32), |i| i.token).ok()?;
-        Some(&*self.error[err].msg)
+        let Ok(err) = self.error.binary_search_by_key(&i, |i| i.token) else {
+            return None;
+        };
+        Some(&*self.error.get(err)?.msg)
     }
 
     pub fn errors(&self) -> impl Iterator<Item = (usize, &str)> + '_ {
-        self.error.iter().map(|it| (it.token as usize, &*it.msg))
+        self.error.iter().map(|it| (it.token, &*it.msg))
     }
 
     fn push(&mut self, kind: SyntaxKind, start: usize, len: usize) {
@@ -309,15 +323,15 @@ impl<'a> LexedStr<'a> {
         }
         let at = self.tokens.len();
         if at.is_multiple_of(CHECKPOINT) {
+            // lex_with bounds the source. An oversized error has only checkpoint zero.
             self.checkpoints.push(start as u32);
         }
         let kind = kind as u16 as u32;
-        let len = u32::try_from(len).expect("a token fits in the bounded source");
-        if len < LONG {
-            self.tokens.push(kind | (len << KIND_BITS));
+        if len < LONG as usize {
+            self.tokens.push(kind | ((len as u32) << KIND_BITS));
         } else {
             self.tokens.push(kind | (LONG << KIND_BITS));
-            self.long.push((at as u32, len));
+            self.long.push((at, len));
         }
     }
 }
@@ -455,10 +469,16 @@ impl<'a> Converter<'a> {
             if self.try_lex_opaque() {
                 continue;
             }
-            let token = rustc_lexer::tokenize(rest, rustc_lexer::FrontmatterAllowed::No)
-                .next()
-                .expect("a token where text is left");
-            self.extend_token(&token.kind, &rest[..token.len as usize]);
+            let token = rustc_lexer::tokenize(rest, rustc_lexer::FrontmatterAllowed::No).next();
+            match token {
+                Some(token) if token.len > 0 && rest.is_char_boundary(token.len as usize) => {
+                    self.extend_token(&token.kind, &rest[..token.len as usize]);
+                }
+                Some(_) | None => {
+                    self.error("Lexer did not advance to a valid character boundary");
+                    self.push(ERROR, rest.len());
+                }
+            }
         }
     }
 
@@ -504,7 +524,7 @@ impl<'a> Converter<'a> {
     fn error(&mut self, msg: impl Into<Message>) {
         let msg = msg.into();
         if !msg.is_empty() {
-            self.res.error.push(LexError { msg, token: self.res.tokens.len() as u32 });
+            self.res.error.push(LexError { msg, token: self.res.tokens.len() });
         }
     }
 
@@ -550,7 +570,8 @@ impl<'a> Converter<'a> {
                 // the language does; rustc_lexer's flags would call the CR an infostring
                 // (crate::line_break).
                 rustc_lexer::TokenKind::Frontmatter { .. } => {
-                    unreachable!("rustc_lexer lexes the parser's text with frontmatter not allowed")
+                    self.error("Unexpected frontmatter after the script prefix");
+                    ERROR
                 }
 
                 rustc_lexer::TokenKind::Whitespace => WHITESPACE,
@@ -594,7 +615,12 @@ impl<'a> Converter<'a> {
                 }
 
                 rustc_lexer::TokenKind::Literal { kind, suffix_start } => {
-                    self.extend_literal(token_text.len(), kind, &token_text[..*suffix_start as usize]);
+                    let Some(literal) = token_text.get(..*suffix_start as usize) else {
+                        self.error("Invalid literal suffix boundary");
+                        self.push(ERROR, token_text.len());
+                        return;
+                    };
+                    self.extend_literal(token_text.len(), kind, literal);
                     return;
                 }
 
@@ -686,13 +712,20 @@ impl<'a> Converter<'a> {
             return;
         }
         let delimiter = 1 + usize::from(hashes);
-        let content = &literal[2 + delimiter..literal.len() - delimiter];
+        let end = literal.len().saturating_sub(delimiter);
+        let Some(content) = literal.get(2 + delimiter..end) else {
+            self.error("Invalid raw string literal");
+            return;
+        };
         crate::unescape::check_for_errors(content, mode, |_, error| {
             self.error(err_to_msg(&error, mode));
         });
     }
 
     fn extend_literal(&mut self, len: usize, kind: &rustc_lexer::LiteralKind, literal: &str) {
+        let contents = |terminated: bool, start: usize| {
+            if terminated { literal.get(start..literal.len().saturating_sub(1)) } else { None }
+        };
         let no_end_quote = |this: &mut Self, c: char, kind: &str| {
             // alloc: the error path (an unterminated literal).
             this.error(format!("Missing trailing `{c}` symbol to terminate the {kind} literal"));
@@ -712,8 +745,13 @@ impl<'a> Converter<'a> {
                 // Use the cooker's radix and float diagnostics, excluding the suffix.
                 let source = self.res.text;
                 let rest = &source[self.offset..];
+                let (Ok(bytes), Ok(suffix)) = (u32::try_from(len), u32::try_from(literal.len())) else {
+                    self.error("Literal exceeds the 32-bit lexer offset limit");
+                    self.push(ERROR, len);
+                    return;
+                };
                 if let Err(error) = crate::cook::cook_lexer_literal(
-                    rest, len as u32, literal.len() as u32, *kind, |error| self.error(error.message),
+                    rest, bytes, suffix, *kind, |error| self.error(error.message),
                 ) {
                     self.error(error.message);
                 }
@@ -724,63 +762,58 @@ impl<'a> Converter<'a> {
                 }
             }
             rustc_lexer::LiteralKind::Char { terminated } => {
-                if !terminated {
-                    no_end_quote(self, '\'', "character");
-                } else {
-                    let text = &literal[1..literal.len() - 1];
+                if let Some(text) = contents(terminated, 1) {
                     if let Err(e) = unescape_char(text) {
                         self.error(err_to_msg(&e, Mode::Char));
                     }
+                } else {
+                    no_end_quote(self, '\'', "character");
                 }
                 CHAR
             }
             rustc_lexer::LiteralKind::Byte { terminated } => {
-                if !terminated {
-                    no_end_quote(self, '\'', "byte");
-                } else {
-                    let text = &literal[2..literal.len() - 1];
+                if let Some(text) = contents(terminated, 2) {
                     if let Err(e) = unescape_byte(text) {
                         self.error(err_to_msg(&e, Mode::Byte));
                     }
+                } else {
+                    no_end_quote(self, '\'', "byte");
                 }
                 BYTE
             }
             rustc_lexer::LiteralKind::Str { terminated } => {
-                if !terminated {
-                    no_end_quote(self, '"', "string");
-                } else {
-                    let text = &literal[1..literal.len() - 1];
+                if let Some(text) = contents(terminated, 1) {
                     unescape_str(text, |_, res| {
                         if let Err(e) = res {
                             self.error(err_to_msg(&e, Mode::Str));
                         }
                     });
+                } else {
+                    no_end_quote(self, '"', "string");
                 }
                 STRING
             }
             rustc_lexer::LiteralKind::ByteStr { terminated } => {
-                if !terminated {
-                    no_end_quote(self, '"', "byte string");
-                } else {
-                    let text = &literal[2..literal.len() - 1];
+                if let Some(text) = contents(terminated, 2) {
                     unescape_byte_str(text, |_, res| {
                         if let Err(e) = res {
                             self.error(err_to_msg(&e, Mode::ByteStr));
                         }
                     });
+                } else {
+                    no_end_quote(self, '"', "byte string");
                 }
                 BYTE_STRING
             }
             rustc_lexer::LiteralKind::CStr { terminated } => {
-                if !terminated {
-                    no_end_quote(self, '"', "C string")
-                } else {
-                    let text = &literal[2..literal.len() - 1];
+                if let Some(text) = contents(terminated, 2) {
                     unescape_c_str(text, |_, res| {
                         if let Err(e) = res {
                             self.error(err_to_msg(&e, Mode::CStr));
                         }
                     });
+                } else {
+                    no_end_quote(self, '"', "C string")
                 }
                 C_STRING
             }

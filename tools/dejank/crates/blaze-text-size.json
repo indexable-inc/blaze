@@ -1,7 +1,7 @@
 {
   "crate": "blaze-text-size",
   "status": "clean",
-  "wave": 3,
+  "wave": 4,
   "last_pr": 3926,
   "fixed": [
     {
@@ -13,6 +13,13 @@
       "files": [
         "crates/blaze-text-size/src/lib.rs"
       ]
+    },
+    {
+      "lane": "H183",
+      "severity": "P3",
+      "summary": "Audit text arithmetic and UTF-8 range contracts",
+      "mechanism": "Reviewed crates/blaze-text-size/src/lib.rs. Existing checked constructors, arithmetic and UTF-8 slicing already cover invalid input. No production change was needed.",
+      "files": []
     }
   ],
   "open": [],
@@ -22,6 +29,7 @@
     "notes": "Minimal #![no_std] text-offset/range primitive crate; Wave-3 audit and adversarial review complete."
   },
   "conclusions": [
-    "TextSize and TextRange arithmetic is wrap-safe in release builds and exposes fallible UTF-8-safe slicing helpers (#3926)."
+    "TextSize and TextRange arithmetic is wrap-safe in release builds and exposes fallible UTF-8-safe slicing helpers (#3926).",
+    "H183 static review found no remaining P0 or P1 issues. Infallible constructors, conversions, operators and indexing preserve their documented bounds. No compilation or tests ran."
   ]
 }

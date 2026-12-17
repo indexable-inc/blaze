@@ -42,9 +42,10 @@ impl<B: Shelved> Shelf<B> {
             return;
         }
         let held = |slot: &Option<B>| slot.as_ref().map_or(0, Shelved::held);
-        let smallest = (0..DEPTH).min_by_key(|&at| held(&self.buffers[at])).expect("the shelf has slots");
-        if buffer.held() > held(&self.buffers[smallest]) {
-            self.buffers[smallest] = Some(buffer);
+        if let Some(smallest) = self.buffers.iter_mut().min_by_key(|slot| held(slot)) {
+            if buffer.held() > held(smallest) {
+                *smallest = Some(buffer);
+            }
         }
     }
 }

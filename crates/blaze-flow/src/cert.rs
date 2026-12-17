@@ -736,6 +736,7 @@ pub fn verify_safety_witness<F: Allocator>(
     flow: &Flow<F>,
     witness: &FlowSafetyWitness,
 ) -> Result<FlowSafetyProof, FlowCertError> {
+    flow.validate().map_err(|_| FlowCertError::DimensionMismatch)?;
     let num_points = flow.stmts.len();
     let num_places = flow.places.len();
     let num_loans = flow.loans.len();
@@ -1019,7 +1020,7 @@ pub fn verify_safety_witness<F: Allocator>(
             if edge_err.is_some() {
                 return;
             }
-            edges_checked += 1;
+            edges_checked = edges_checked.saturating_add(1);
             if let Err(e) = check_edge(
                 flow, witness, s, q, &out_targets, local_origins_sorted, subsets_sorted, &mut loans_checked,
             ) {
@@ -1358,7 +1359,7 @@ fn build_candidate_witness_counted<'a, F: Allocator>(
     CandidateError,
 >
 using alloc: Alloc<'a> {
-    let mut subset_closures = 0;
+    let mut subset_closures = 0usize;
     let num_points = flow.stmts.len();
     let num_places = flow.places.len();
     let num_loans = flow.loans.len();
@@ -1377,18 +1378,33 @@ using alloc: Alloc<'a> {
     let lw_loan = num_loans.div_ceil(64);
     let lw_pt = num_points.div_ceil(64);
 
-    let mut uninit_bits = guarded(Vec::from_elem(0u64, num_points * lw_plc));
-    let mut live_loans_at_point = guarded(Vec::from_elem(0u64, num_points * lw_loan));
-    let mut linear_live_at_point = guarded(Vec::from_elem(0u64, num_points * lw_loc));
+    flow.validate().map_err(|_| CandidateError::Emit(EmitWitnessError::UnsafeFlow))?;
+    let max_words = (isize::MAX as usize) / core::mem::size_of::<u64>();
+    let matrix_len = |rows: usize, stride: usize| {
+        rows.checked_mul(stride).filter(|&n| n <= max_words).ok_or(
+            CandidateError::Emit(EmitWitnessError::BoundExceeded {
+                what: "certificate matrix words",
+                limit: max_words as u64,
+            }),
+        )
+    };
+    let place_len = matrix_len(num_points, lw_plc)?;
+    let loan_len = matrix_len(num_points, lw_loan)?;
+    let local_len = matrix_len(num_points, lw_loc)?;
+    let ol_stride = matrix_len(num_origins, lw_loan)?;
+    let origin_len = matrix_len(num_points, ol_stride)?;
+    let mut uninit_bits = guarded(Vec::from_elem(0u64, place_len));
+    let mut live_loans_at_point = guarded(Vec::from_elem(0u64, loan_len));
+    let mut linear_live_at_point = guarded(Vec::from_elem(0u64, local_len));
     let mut linear_mask = guarded(Vec::from_elem(0u64, lw_loc));
     for &l in linear_locals {
         if l.index() < num_locals {
             bit_put(&mut linear_mask, l.index(), true);
         }
     }
-    let mut live_locals_at_point = guarded(Vec::from_elem(0u64, num_points * lw_loc));
-    let mut active_loans_at_point = guarded(Vec::from_elem(0u64, num_points * lw_loan));
-    let mut origin_loans_at_point = guarded(Vec::from_elem(0u64, num_points * num_origins * lw_loan));
+    let mut live_locals_at_point = guarded(Vec::from_elem(0u64, local_len));
+    let mut active_loans_at_point = guarded(Vec::from_elem(0u64, loan_len));
+    let mut origin_loans_at_point = guarded(Vec::from_elem(0u64, origin_len));
     let mut reachable_at_point = guarded(Vec::from_elem(0u64, lw_pt));
 
     // Pass 1: Reachability + DFS postorder from entry (reverse = RPO for 1-pass acyclic forward flow).
@@ -1477,20 +1493,20 @@ using alloc: Alloc<'a> {
     }
     let fwd_limit = u64::try_from(num_points)
         .unwrap_or(u64::MAX)
-        .saturating_mul(u64::try_from(num_places + num_locals + 2).unwrap_or(u64::MAX))
+        .saturating_mul((num_places as u64).saturating_add(num_locals as u64).saturating_add(2))
         .saturating_mul(4)
         .saturating_add(64);
     let mut steps = 0u64;
     while let Some(rpo_r) = worklist.pop_min() {
         let s = postorder[num_reach - 1 - rpo_r];
         let si = s.index();
-        steps += 1;
-        if steps > fwd_limit {
+        if steps >= fwd_limit {
             return Err(CandidateError::Emit(EmitWitnessError::BoundExceeded {
                 what: "cert forward uninit/linear dataflow",
                 limit: fwd_limit,
             }));
         }
+        steps += 1;
         if let Some(r) = row_slice(&uninit_bits, si, lw_plc) {
             post_u.copy_from_slice(r);
         }
@@ -1541,7 +1557,8 @@ using alloc: Alloc<'a> {
     for &s in postorder.as_slice() {
         flow.for_each_succ(s, |q| {
             if q.index() < num_points {
-                pred_counts[q.index()] += 1;
+                let count = &mut pred_counts[q.index()];
+                *count = count.saturating_add(1);
             }
         });
     }
@@ -1549,7 +1566,13 @@ using alloc: Alloc<'a> {
     for c in pred_counts[..num_points].iter_mut() {
         let v = *c;
         *c = total_edges;
-        total_edges += v;
+        let max_edges = (isize::MAX as usize) / core::mem::size_of::<Stmt>();
+        total_edges = total_edges.checked_add(v).filter(|&n| n <= max_edges).ok_or(
+            CandidateError::Emit(EmitWitnessError::BoundExceeded {
+                what: "certificate predecessor edges",
+                limit: max_edges as u64,
+            }),
+        )?;
     }
     pred_counts[num_points] = total_edges;
     let mut pred_cursor = guarded(Vec::from_slice(&pred_counts[..num_points]));
@@ -1583,20 +1606,20 @@ using alloc: Alloc<'a> {
     let mut needed = guarded(Vec::from_elem(0u64, lw_loc));
     let bwd_limit = u64::try_from(num_points)
         .unwrap_or(u64::MAX)
-        .saturating_mul(u64::try_from(num_locals + 2).unwrap_or(u64::MAX))
+        .saturating_mul((num_locals as u64).saturating_add(2))
         .saturating_mul(4)
         .saturating_add(64);
     steps = 0;
     while let Some(pr) = worklist.pop_min() {
         let q = postorder[pr];
         let qi = q.index();
-        steps += 1;
-        if steps > bwd_limit {
+        if steps >= bwd_limit {
             return Err(CandidateError::Emit(EmitWitnessError::BoundExceeded {
                 what: "cert backward local liveness",
                 limit: bwd_limit,
             }));
         }
+        steps += 1;
         let preds = &pred_list[pred_counts[qi]..pred_counts[qi + 1]];
         for &p in preds {
             let pi = p.index();
@@ -1695,7 +1718,7 @@ using alloc: Alloc<'a> {
             }
         }
 
-        let mut post_ol = guarded(Vec::from_elem(0u64, num_origins * lw_loan));
+        let mut post_ol = guarded(Vec::from_elem(0u64, ol_stride));
         let mut post_act = guarded(Vec::from_elem(0u64, lw_loan));
         let mut kill_mask = guarded(Vec::from_elem(0u64, lw_loan));
         let mut live_for_q = guarded(Vec::from_elem(0u64, lw_loan));
@@ -1719,21 +1742,21 @@ using alloc: Alloc<'a> {
         }
         let loan_limit = u64::try_from(num_points)
             .unwrap_or(u64::MAX)
-            .saturating_mul(u64::try_from(num_origins * num_loans + num_loans + 2).unwrap_or(u64::MAX))
+            .saturating_mul((num_origins as u64).saturating_mul(num_loans as u64)
+                .saturating_add(num_loans as u64).saturating_add(2))
             .saturating_mul(4)
             .saturating_add(64);
         steps = 0;
         while let Some(rpo_r) = worklist.pop_min() {
             let s = postorder[num_reach - 1 - rpo_r];
             let si = s.index();
-            steps += 1;
-            if steps > loan_limit {
+            if steps >= loan_limit {
                 return Err(CandidateError::Emit(EmitWitnessError::BoundExceeded {
                     what: "cert loan/origin dataflow",
                     limit: loan_limit,
                 }));
             }
-            let ol_stride = num_origins * lw_loan;
+            steps += 1;
             if let Some(src) = row_slice(&origin_loans_at_point, si, ol_stride) {
                 post_ol.copy_from_slice(src);
             }
@@ -1806,7 +1829,7 @@ using alloc: Alloc<'a> {
                     lw_loan,
                     alloc,
                 ));
-                subset_closures += 1;
+                subset_closures = subset_closures.saturating_add(1);
             } else if !s_subs.is_empty() {
                 sub_next.clear();
                 sub_next.resize(s_subs.len(), u32::MAX);

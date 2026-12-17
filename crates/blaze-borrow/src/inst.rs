@@ -33,6 +33,7 @@ use blaze_typeck::region_facts::{ClauseView, ColView, Outlives, ParamsView, Regi
 use blaze_typeck::regions::Region;
 use blaze_typeck::{ItemKey, Name, PTy};
 
+use crate::relate::MOST_WALK_STEPS;
 use crate::types::{RegionTypes, SlotCount, SlotRange};
 use crate::{Bad, Refused, Reg};
 
@@ -191,25 +192,17 @@ impl<'c> Slots<'c> {
         match self {
             Slots::Caller(r) => r.split(n).map(|(a, b)| (Slots::Caller(a), Slots::Caller(b))),
             Slots::Sig { col, env } => {
-                if n.len() > col.len() {
-                    return None;
-                }
-                let (a, b) = col.split_at(n.len());
+                let (a, b) = (col.get(..n.len())?, col.get(n.len()..)?);
                 Some((Slots::Sig { col: a, env }, Slots::Sig { col: b, env }))
             }
             Slots::CallerEnv { col, env } => {
-                if n.len() > col.len() {
-                    return None;
-                }
-                let (a, b) = col.split_at(n.len());
+                let (a, b) = (col.get(..n.len())?, col.get(n.len()..)?);
                 Some((Slots::CallerEnv { col: a, env }, Slots::CallerEnv { col: b, env }))
             }
             Slots::CallerFresh { env, start, len } => {
-                if n.get() > len.get() {
-                    return None;
-                }
+                start.checked_add(len.get())?;
                 let mid = start.checked_add(n.get())?;
-                let rem = SlotCount::new(len.get() - n.get());
+                let rem = len.checked_sub(n)?;
                 Some((Slots::CallerFresh { env, start, len: n }, Slots::CallerFresh { env, start: mid, len: rem }))
             }
         }
@@ -397,7 +390,7 @@ impl<T, const N: usize, A: Allocator + Copy> SmallBuf<T, N, A> {
     fn spill(&mut self, extra: usize) {
         let Self::Inline { buf, alloc } = self else { return };
         let alloc = *alloc;
-        let cap = (N * 2).max(buf.len().saturating_add(extra));
+        let cap = N.saturating_mul(2).max(buf.len().saturating_add(extra));
         let mut v = Vec::with_capacity_in(cap, alloc);
         while !buf.is_empty() {
             v.push(buf.remove_shift(0));
@@ -501,21 +494,30 @@ impl<A: Allocator + Copy> EnvPools<A> {
 pub const MOST_ENVS: usize = 65536;
 
 #[inline]
-fn range_of(start: u32, len: u32) -> core::ops::Range<usize> {
-    let lo = start as usize;
-    lo..lo + (len as usize)
+fn range_of(start: u32, len: u32) -> Option<core::ops::Range<usize>> {
+    Some(usize::try_from(start).ok()?..usize::try_from(start.checked_add(len)?).ok()?)
+}
+
+// A single scalar in malformed IR must not allocate billions of slots before
+// the relation walk gets to charge any steps. Bound each live pool by its fuel.
+fn pool_end(start: u32, len: u32) -> Option<usize> {
+    let end = start.checked_add(len)?;
+    if end > MOST_WALK_STEPS {
+        return None;
+    }
+    usize::try_from(end).ok()
 }
 
 /// Each environment's slice is sorted by (binder, variable). Dense binders also
 /// store variable i at i, so the common case needs just one probe.
 fn late_origin(late: &[(u32, u32, Origin)], binder: u32, var: u32) -> Option<Origin> {
-    if let Some(&(b, v, o)) = late.get(var as usize) {
+    if let Some(&(b, v, o)) = late.get(usize::try_from(var).ok()?) {
         if (b, v) == (binder, var) {
             return Some(o);
         }
     }
     match late.binary_search_by_key(&(binder, var), |&(b, v, _)| (b, v)) {
-        Ok(i) => Some(late[i].2),
+        Ok(i) => late.get(i).map(|entry| entry.2),
         Err(_) => None,
     }
 }
@@ -581,7 +583,7 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
         if meta.delta.is_some_and(|d| d.parent.is_some()) {
             return None;
         }
-        self.regs.get(range_of(meta.regs_start, meta.regs_len))
+        self.regs.get(range_of(meta.regs_start, meta.regs_len)?)
     }
 
     pub(crate) fn env_types(&self, env: EnvId) -> Option<&[Option<Side<'c>>]> {
@@ -589,7 +591,7 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
         if meta.delta.is_some_and(|d| d.parent.is_some()) {
             return None;
         }
-        self.types.get(range_of(meta.types_start, meta.types_len))
+        self.types.get(range_of(meta.types_start, meta.types_len)?)
     }
 
     pub(crate) fn all_types_bound(&self, env: EnvId) -> bool {
@@ -605,7 +607,7 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
             return true;
         }
         // GAT lifetimes may still be unbound beyond the requested impl prefix.
-        lifetimes < meta.regs_len && (0..lifetimes).all(|i| self.region_binding(meta, i).is_some())
+        lifetimes < meta.regs_len && (0..lifetimes).all(|i| matches!(self.region_binding(meta, i), Ok(Some(_))))
     }
 
     pub(crate) fn truncate(&mut self, len: usize) {
@@ -615,7 +617,7 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
             self.types.truncate(first_dropped.types_mark as usize);
             // A committed parent write may follow a discarded child write
             // in the pool. Reclaim by ownership, never by allocation time.
-            for env in &self.envs[len..] {
+            for env in self.envs.iter().skip(len) {
                 if let Some(delta) = env.delta {
                     let mut at = delta.last;
                     while at != END_CHANGE {
@@ -628,7 +630,7 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
                 }
             }
         }
-        if self.owner.is_some_and(|id| (id.0 as usize) >= len) {
+        if self.owner.is_some_and(|id| id.index() >= len) {
             self.owner = None;
         }
         self.envs.truncate(len);
@@ -651,10 +653,10 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
         let regs_start = u32::try_from(self.regs.len()).ok()?;
         let late_start = u32::try_from(self.late.len()).ok()?;
         let types_start = u32::try_from(self.types.len()).ok()?;
-        let regs_end = regs_start.checked_add(total)?;
-        let types_end = types_start.checked_add(types)?;
-        self.regs.resize(regs_end as usize, None);
-        self.types.resize(types_end as usize, None);
+        let regs_end = pool_end(regs_start, total)?;
+        let types_end = pool_end(types_start, types)?;
+        self.regs.resize(regs_end, None);
+        self.types.resize(types_end, None);
         self.envs.push(EnvMeta {
             mode: Mode::Item { bindable: true, gat_base: impl_lifetimes },
             delta: None,
@@ -724,17 +726,17 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
         let regs_mark = u32::try_from(self.regs.len()).ok()?;
         let late_start = u32::try_from(self.late.len()).ok()?;
         let types_mark = u32::try_from(self.types.len()).ok()?;
-        late_start.checked_add(binders)?;
+        let additional = pool_end(late_start, binders)?.checked_sub(self.late.len())?;
         let delta = if src.open_regs != 0 || src.open_types != 0 || src.delta.is_some() {
             self.epoch = self.epoch.checked_add(1)?;
-            self.envs[base.index()].delta.get_or_insert(Delta::EMPTY);
+            self.envs.get_mut(base.index())?.delta.get_or_insert(Delta::EMPTY);
             Some(Delta { parent: Some((base, self.epoch)), ..Delta::EMPTY })
         } else {
             None
         };
         // Binder zero is local. Any other binder is read directly from the
         // original environment, even when this is a fork of another fork.
-        self.late.reserve(binders as usize);
+        self.late.reserve(additional);
         for var in 0..binders {
             self.late.push((0, var, make()));
         }
@@ -780,7 +782,7 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
             if change.binding.key() == key {
                 return Some(*change);
             }
-            at = change.child[(bits & 1) as usize];
+            at = change.child[usize::from(bits & 1 != 0)];
             bits >>= 1;
         }
         None
@@ -804,21 +806,23 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
         }
     }
 
-    fn region_binding(&self, env: &EnvMeta, i: u32) -> Option<Reg> {
-        let dense = self.regs[env.regs_start as usize + i as usize].map(|r| Binding::Region(i, r));
+    fn region_binding(&self, env: &EnvMeta, i: u32) -> Result<Option<Reg>, Bad> {
+        let slot = pool_end(env.regs_start, i).ok_or(Bad::StepBound)?;
+        let dense = self.regs.get(slot).copied().ok_or(Bad::LifetimePast { index: i })?.map(|r| Binding::Region(i, r));
         match self.lookup(env, u64::from(i) << 1, dense) {
-            Some(Binding::Region(_, r)) => Some(r),
-            Some(Binding::Type(..)) => unreachable!("region key selected a type"),
-            None => None,
+            Some(Binding::Region(_, r)) => Ok(Some(r)),
+            Some(Binding::Type(..)) => Err(Bad::NotOfKind),
+            None => Ok(None),
         }
     }
 
-    fn type_binding(&self, env: &EnvMeta, i: u32) -> Option<Side<'c>> {
-        let dense = self.types.as_slice()[env.types_start as usize + i as usize].map(|t| Binding::Type(i, t));
+    fn type_binding(&self, env: &EnvMeta, i: u32) -> Result<Option<Side<'c>>, Bad> {
+        let slot = pool_end(env.types_start, i).ok_or(Bad::StepBound)?;
+        let dense = self.types.get(slot).copied().ok_or(Bad::TypeArg { index: i })?.map(|t| Binding::Type(i, t));
         match self.lookup(env, (u64::from(i) << 1) | 1, dense) {
-            Some(Binding::Type(_, t)) => Some(t),
-            Some(Binding::Region(..)) => unreachable!("type key selected a region"),
-            None => None,
+            Some(Binding::Type(_, t)) => Ok(Some(t)),
+            Some(Binding::Region(..)) => Err(Bad::NotOfKind),
+            None => Ok(None),
         }
     }
 
@@ -861,7 +865,7 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
         let mut bits = binding.key();
         let changes = self.changes.as_mut_slice();
         loop {
-            let branch = (bits & 1) as usize;
+            let branch = usize::from(bits & 1 != 0);
             let next = changes[at].child[branch];
             if next == END_CHANGE {
                 changes[at].child[branch] = delta.last;
@@ -873,7 +877,7 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
     }
 
     fn meta(&self, e: EnvId) -> Result<EnvMeta, Bad> {
-        self.envs.get(e.0 as usize).copied().ok_or(Bad::StepBound)
+        self.envs.get(e.index()).copied().ok_or(Bad::StepBound)
     }
 
     /// Region `r` of a column read in `env`.
@@ -883,7 +887,7 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
             if i >= env.regs_len {
                 return Err(Bad::LifetimePast { index: i });
             }
-            Ok(match self.region_binding(&env, i) {
+            Ok(match self.region_binding(&env, i)? {
                 Some(reg) => RegAt::Known(reg),
                 None => RegAt::Unbound { env: e, param: i },
             })
@@ -900,7 +904,8 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
                     Some(parent) if binder != 0 => self.meta(parent)?,
                     Some(_) | None => env,
                 };
-                let late = self.late.get(range_of(source.late_start, source.late_len)).ok_or(Bad::StepBound)?;
+                let range = range_of(source.late_start, source.late_len).ok_or(Bad::StepBound)?;
+                let late = self.late.get(range).ok_or(Bad::StepBound)?;
                 match late_origin(late, binder, var) {
                     Some(o) => RegAt::Known(Reg::Origin(o)),
                     None if matches!(env.mode, Mode::Owner { binder: Some(b) } if b == binder)
@@ -923,7 +928,7 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
         if t >= env.types_len {
             return Err(Bad::TypeArg { index: t });
         }
-        match self.type_binding(&env, t) {
+        match self.type_binding(&env, t)? {
             Some(side) => Ok(TypeAt::Bound(side)),
             None if matches!(env.mode, Mode::Item { bindable: true, .. }) => Ok(TypeAt::Unbound { env: e, param: t }),
             None => Err(Bad::TypeArg { index: t }),
@@ -935,7 +940,7 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
         if param >= env.regs_len {
             return Err(Bad::LifetimePast { index: param });
         }
-        if self.region_binding(env, param).is_some() {
+        if self.region_binding(env, param)?.is_some() {
             return Err(Bad::Unconstrained { index: param });
         }
         self.record(e, Binding::Region(param, to));
@@ -944,7 +949,7 @@ impl<'c, A: Allocator + Copy> Envs<'c, A> {
 
     pub(crate) fn bind_type(&mut self, e: EnvId, param: u32, to: Side<'c>) -> Result<(), Bad> {
         let env = self.envs.get(e.index()).ok_or(Bad::StepBound)?;
-        if param >= env.types_len || self.type_binding(env, param).is_some() {
+        if param >= env.types_len || self.type_binding(env, param)?.is_some() {
             return Err(Bad::TypeArg { index: param });
         }
         self.record(e, Binding::Type(param, to));
@@ -1041,6 +1046,11 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
         Callee::Closure { inputs, output, .. } | Callee::Value { inputs, output, .. } => (inputs, output, &[], None),
     };
     let malformed = |node: PTy, what: Bad| Refused::Malformed { item, node, what };
+    let step_bound = || malformed(output.ty, Bad::StepBound);
+    let types_len = u32::try_from(generics.types.len()).map_err(|_| step_bound())?;
+    pool_end(0, types_len).ok_or_else(step_bound)?;
+    // This is the first environment after clear. No pool has a prefix.
+    let (regs_start, late_start, types_start) = (0, 0, 0);
     let e0 = match lifetimes {
         Some(l) => {
             let count = match l {
@@ -1053,11 +1063,7 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
                     n
                 }
             };
-            let regs_start = u32::try_from(envs.regs.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
-            let late_start = u32::try_from(envs.late.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
-            let types_start = u32::try_from(envs.types.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
-            let types_len = u32::try_from(generics.types.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
-            envs.regs.reserve(count as usize);
+            envs.regs.reserve(pool_end(0, count).ok_or_else(step_bound)?);
             let mut early = 0u32;
             for i in 0..count {
                 let late = match l {
@@ -1067,9 +1073,10 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
                 if late {
                     envs.regs.push(Some(Reg::Origin(fresh(Late::Param(i)))));
                 } else {
-                    let slot = generics.lifetimes.nth(early).ok_or(malformed(output.ty, Bad::LifetimeArgs { want: early + 1, got: generics.lifetimes.count().get() }))?;
+                    let next = early.checked_add(1).ok_or_else(step_bound)?;
+                    let slot = generics.lifetimes.nth(early).ok_or(malformed(output.ty, Bad::LifetimeArgs { want: next, got: generics.lifetimes.count().get() }))?;
                     envs.regs.push(Some(Reg::Slot(slot)));
-                    early += 1;
+                    early = next;
                 }
             }
             if early != generics.lifetimes.count().get() {
@@ -1104,10 +1111,6 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
                     return Err(malformed(output.ty, Bad::NotOfKind));
                 }
             };
-            let regs_start = u32::try_from(envs.regs.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
-            let late_start = u32::try_from(envs.late.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
-            let types_start = u32::try_from(envs.types.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
-            let types_len = u32::try_from(generics.types.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?;
             envs.types.reserve(generics.types.len());
             for a in generics.types {
                 envs.types.push(Some(Side::caller(*a)));
@@ -1119,11 +1122,18 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
             for t in inputs.iter().chain(core::iter::once(&output)) {
                 for r in t.col {
                     if let Region::Late { binder: b, var } = *r {
-                        let dense = envs.late.len() - late_start as usize;
-                        if b != binder || (var as usize) < dense {
+                        let dense = u32::try_from(envs.late.len()).map_err(|_| step_bound())?;
+                        if b != binder || var < dense {
                             continue;
                         }
-                        if sparse.is_empty() && var as usize == dense {
+                        let suffix = u32::try_from(sparse.len()).map_err(|_| step_bound())?;
+                        if dense.saturating_add(suffix) >= MOST_WALK_STEPS {
+                            if sparse.contains_key(&var) {
+                                continue;
+                            }
+                            return Err(step_bound());
+                        }
+                        if sparse.is_empty() && var == dense {
                             envs.late.push((binder, var, fresh(Late::Bound { binder, var })));
                         } else {
                             sparse.entry(var).or_insert_with(|| fresh(Late::Bound { binder, var }));
@@ -1134,7 +1144,7 @@ pub(crate) fn instantiate_into_buf<'c, A: Allocator + Copy>(
             for (var, origin) in sparse {
                 envs.late.push((binder, var, origin));
             }
-            let late_len = u32::try_from(envs.late.len() - (late_start as usize)).map_err(|_| malformed(output.ty, Bad::StepBound))?;
+            let late_len = u32::try_from(envs.late.len()).map_err(|_| step_bound())?;
             let id = EnvId(u32::try_from(envs.envs.len()).map_err(|_| malformed(output.ty, Bad::StepBound))?);
             envs.envs.push(EnvMeta {
                 mode: Mode::Owner { binder: Some(binder) },
@@ -1221,11 +1231,13 @@ pub fn split_fn_col_into<'c, A: Allocator>(
         let slots = col.child(k).ok_or(Refused::Malformed { item, node: root, what: Bad::NotOfKind })?;
         Ok(Typed { ty, col: slots })
     };
-    inputs_out.reserve((n - 1) as usize);
-    for k in 0..n - 1 {
+    let output = n - 1;
+    let capacity = pool_end(0, output).ok_or(Refused::Malformed { item, node: root, what: Bad::StepBound })?;
+    inputs_out.reserve(capacity);
+    for k in 0..output {
         inputs_out.push(typed(k)?);
     }
-    typed(n - 1)
+    typed(output)
 }
 
 /// A fn's signature column (laid over `fn(inputs..) -> output`, D148) split into its inputs and

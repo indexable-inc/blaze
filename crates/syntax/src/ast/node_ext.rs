@@ -47,8 +47,9 @@ impl ast::NameRef {
 }
 
 fn node_text(node: &SyntaxNode) -> &str {
-    let (tree, at) = node.flat().expect("syntax nodes belong to a flat tree");
-    &tree.text()[tree.range(at)]
+    node.flat()
+        .and_then(|(tree, at)| tree.range(at).checked_slice(tree.text()))
+        .expect("a node must span a valid UTF-8 slice of its tree's source")
 }
 
 fn into_comma(it: NodeOrToken<SyntaxNode, SyntaxToken>) -> Option<SyntaxToken> {
@@ -436,7 +437,7 @@ impl ast::Path {
     }
 
     pub fn first_qualifier_or_self(&self) -> ast::Path {
-        successors(Some(self.clone()), ast::Path::qualifier).last().unwrap()
+        self.first_qualifier().unwrap_or_else(|| self.clone())
     }
 
     pub fn first_qualifier(&self) -> Option<ast::Path> {
@@ -450,7 +451,7 @@ impl ast::Path {
     pub fn segments(&self) -> impl Iterator<Item = ast::PathSegment> + Clone {
         let path_range = self.syntax().text_range();
         successors(self.first_segment(), move |p| {
-            p.parent_path().parent_path().and_then(|p| {
+            ast::Path::cast(p.syntax().parent()?)?.parent_path().and_then(|p| {
                 if path_range.contains_range(p.syntax().text_range()) { p.segment() } else { None }
             })
         })
@@ -489,7 +490,10 @@ impl ast::UseTree {
     pub fn top_use_tree(&self) -> ast::UseTree {
         let mut this = self.clone();
         while let Some(use_tree_list) = this.parent_use_tree_list() {
-            this = use_tree_list.parent_use_tree();
+            let Some(parent) = use_tree_list.syntax().parent().and_then(ast::UseTree::cast) else {
+                break;
+            };
+            this = parent;
         }
         this
     }

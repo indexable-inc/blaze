@@ -366,7 +366,7 @@ impl<'t> ast::Path<'t> {
     pub fn segments(self) -> impl Iterator<Item = ast::PathSegment<'t>> + Clone {
         let path_range = self.syntax.text_range();
         successors(self.first_segment(), move |p| {
-            p.parent_path().parent_path().and_then(|p| {
+            ast::Path::cast(p.syntax.parent()?)?.parent_path().and_then(|p| {
                 if path_range.contains_range(p.syntax.text_range()) { p.segment() } else { None }
             })
         })
@@ -405,7 +405,10 @@ impl<'t> ast::UseTree<'t> {
     pub fn top_use_tree(self) -> ast::UseTree<'t> {
         let mut this = self;
         while let Some(use_tree_list) = this.parent_use_tree_list() {
-            this = use_tree_list.parent_use_tree();
+            let Some(parent) = use_tree_list.syntax.parent().and_then(ast::UseTree::cast) else {
+                break;
+            };
+            this = parent;
         }
         this
     }

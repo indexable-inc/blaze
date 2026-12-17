@@ -22,11 +22,7 @@ pub trait Put {
     #[inline]
     fn put_byte(&mut self, byte: u8) {
         assert!(byte.is_ascii(), "blaze_text::Put::put_byte: 0x{byte:02x} is not ASCII");
-        let one = [byte];
-        match core::str::from_utf8(&one) {
-            Ok(text) => self.put_str(text),
-            Err(_) => unreachable!("an ASCII byte is UTF-8"),
-        }
+        self.put_str(char::from(byte).encode_utf8(&mut [0; 4]));
     }
 
     /// Room for `additional` more bytes, where the sink has a notion of room; a hint.
@@ -148,6 +144,7 @@ impl<const N: usize> Put for FixedString<N> {
 }
 
 /// Counts what would be written: bytes (to size a buffer) and characters (to pad a column).
+/// Both counts saturate independently at `usize::MAX`, beyond any allocatable string.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Count {
     pub bytes: usize,
@@ -163,15 +160,15 @@ impl Count {
 impl Put for Count {
     #[inline]
     fn put_str(&mut self, text: &str) {
-        self.bytes = self.bytes.checked_add(text.len()).expect("text byte count overflow");
-        self.chars = self.chars.checked_add(text.chars().count()).expect("text character count overflow");
+        self.bytes = self.bytes.saturating_add(text.len());
+        self.chars = self.chars.saturating_add(text.chars().count());
     }
 
     #[inline]
     fn put_byte(&mut self, byte: u8) {
         assert!(byte.is_ascii(), "Put::put_byte requires ASCII");
-        self.bytes = self.bytes.checked_add(1).expect("text byte count overflow");
-        self.chars = self.chars.checked_add(1).expect("text character count overflow");
+        self.bytes = self.bytes.saturating_add(1);
+        self.chars = self.chars.saturating_add(1);
     }
 }
 

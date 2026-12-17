@@ -89,15 +89,15 @@ pub fn validate(cpu: Cpu, bytes: &[u8]) -> Result<Utf8<'_>, Invalid> {
 /// well-formed byte sequences), or `None`.
 pub(crate) fn first_invalid_scalar(bytes: &[u8]) -> Option<usize> {
     let mut at = 0;
-    while at < bytes.len() {
-        let lead = bytes[at];
+    while let Some(&lead) = bytes.get(at) {
         if lead < 0x80 {
             // Skip only complete ASCII characters. Resume at the first high bit
             // so the sequence checks below still see every non-ASCII lead.
             at += 1;
             while let Some(word) = ByteChunk::load_unaligned(&bytes[at..]) {
                 if word.any_non_ascii() {
-                    at += word.to_mask().first_set().expect("non-ASCII word has a high bit");
+                    // A zero offset resumes byte-wise validation at this word.
+                    at += word.to_mask().first_set().unwrap_or(0);
                     break;
                 }
                 at += ByteChunk::WIDTH;
@@ -295,11 +295,11 @@ fn first_invalid<L: Lookup<N>, const N: usize>(lookup: L, bytes: &[u8]) -> Optio
             }
         }
         if !error.simd_eq_zero() {
-            return Some(exact(bytes, index * 64));
+            return exact(bytes, index * 64);
         }
     }
     if !incomplete(&tables, prev).simd_eq_zero() {
-        return Some(exact(bytes, bytes.len()));
+        return exact(bytes, bytes.len());
     }
     None
 }
@@ -314,7 +314,7 @@ fn first_invalid_avx2(avx2: Avx2, bytes: &[u8]) -> Option<usize> {
 /// an error in the block at `block` (or, at the end, an incomplete sequence): the bytes before
 /// the character that may straddle into the block are valid, so the scalar twin, started at
 /// that character, finds the first invalid sequence.
-fn exact(bytes: &[u8], block: usize) -> usize {
+fn exact(bytes: &[u8], block: usize) -> Option<usize> {
     let mut start = block;
     let mut stepped = 0;
     while stepped < 3 && start > 0 {
@@ -330,10 +330,10 @@ fn exact(bytes: &[u8], block: usize) -> usize {
         }
     }
     match first_invalid_scalar(&bytes[start..]) {
-        Some(offset) => start + offset,
-        None => panic!(
-            "blaze_lex::utf8: the vector check found an error in the block at byte {block} that the scalar check, from byte {start}, does not (a bug in one of them)"
-        ),
+        Some(offset) => Some(start + offset),
+        // On disagreement validate the whole input independently before
+        // allowing the unchecked conversion in validate.
+        None => core::str::from_utf8(bytes).err().map(|err| err.valid_up_to()),
     }
 }
 

@@ -167,14 +167,14 @@ fn pack<const HASH: bool>(
     (p, e): (usize, usize),
     edition: Edition,
     index: usize,
-    (long, names): (&mut Vec<(u32, u32)>, &mut Names),
+    (long, names): (&mut Vec<(usize, usize)>, &mut Names),
 ) -> u32 {
     let len = e - p;
     let kind = kind_of::<HASH>(text, p, len, edition, names) as u16 as u32;
     if len < LONG as usize {
         kind | (len as u32) << KIND_BITS
     } else {
-        long.push((index as u32, len as u32));
+        long.push((index, len));
         kind | LONG << KIND_BITS
     }
 }
@@ -220,6 +220,8 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
 ) -> usize {
     let text: &str = res.text;
     let bytes = text.as_bytes();
+    // lex_with bounds the source to u32::MAX bytes before scanning. Each start
+    // is strictly below its end, so the checkpoint casts below are lossless.
     let mut starts = [0u32; 64];
     let mut block = p / 64;
     let blk = *classes.block(block);
@@ -316,9 +318,10 @@ pub(super) fn simple<const HASH: bool, const OUTLINE: bool>(
             bits = cur_start & ((!0u64 << (p % 64)) << 1);
         };
         tokens.truncate(base + n);
-        let mut i = base.next_multiple_of(CHECKPOINT);
-        while i < base + n {
-            checkpoints.push(starts[(i - base) & 63]);
+        // Walk checkpoint positions relative to this window without rounding base up.
+        let mut i = base.wrapping_neg() % CHECKPOINT;
+        while i < n {
+            checkpoints.push(starts[i & 63]);
             i += CHECKPOINT;
         }
         match closed {
@@ -364,24 +367,24 @@ pub(super) fn special(
                 let kind = match byte(at + 2) {
                     Some(b'!') => SyntaxKind::INNER_DOC_COMMENT,
                     Some(b'/') if byte(at + 3) != Some(b'/') => SyntaxKind::OUTER_DOC_COMMENT,
-                    _ => SyntaxKind::COMMENT,
+                    Some(_) | None => SyntaxKind::COMMENT,
                 };
                 let end = classes.next_bit(NEWLINE, at + 2);
                 // A doc comment's bare CR is the converter's error to report.
                 (kind == SyntaxKind::COMMENT || !classes.bare_cr(bytes, at..end)).then_some((kind, end - at))
             }
             Some(b'*') => block_comment(bytes, at, classes),
-            _ => Some((T![/], 1)),
+            Some(_) | None => Some((T![/], 1)),
         },
         b'#' => match byte(at + 1) {
             Some(b'"' | b'#') => None,
-            _ => Some((T![#], 1)),
+            Some(_) | None => Some((T![#], 1)),
         },
         b'"' => {
             let (close, escaped) = close_quote(bytes, at + 1, classes)?;
             let end = suffix_end(bytes, close + 1, classes)?;
             let clean = match escaped {
-                true => clean_str(&text[at + 1..close], Mode::Str),
+                true => clean_str(text.get(at + 1..close)?, Mode::Str),
                 // A bare CR is the converter's error to report; a CR LF is a line break.
                 false => !classes.bare_cr(bytes, at + 1..close),
             };
@@ -622,7 +625,7 @@ fn suffix_end(bytes: &[u8], i: usize, classes: &mut Classes<'_>) -> Option<usize
             bytes.get(end).is_none_or(|&b| b < 0x80).then_some(end)
         }
         Some(b) if b >= 0x80 => None,
-        _ => Some(i),
+        Some(_) | None => Some(i),
     }
 }
 
@@ -634,7 +637,7 @@ fn block_comment(bytes: &[u8], at: usize, classes: &mut Classes<'_>) -> Option<(
         Some(b'!') => SyntaxKind::INNER_DOC_COMMENT,
         // `/***` and `/**/` are not doc comments.
         Some(b'*') if !matches!(byte(at + 3), Some(b'*' | b'/')) => SyntaxKind::OUTER_DOC_COMMENT,
-        _ => SyntaxKind::COMMENT,
+        Some(_) | None => SyntaxKind::COMMENT,
     };
     let end = block_end(bytes, at, classes)?;
     (kind == SyntaxKind::COMMENT || !classes.bare_cr(bytes, at..end)).then_some((kind, end - at))
@@ -675,7 +678,7 @@ fn close_quote(bytes: &[u8], mut from: usize, classes: &mut Classes<'_>) -> Opti
             // A `\`: the byte after it is never the end (a byte, so a UTF-8 lead at most; the
             // rest of its character has no quote bit).
             Some(_) if found + 1 < bytes.len() => (from, escaped) = (found + 2, true),
-            _ => return None,
+            Some(_) | None => return None,
         }
     }
 }
@@ -745,13 +748,13 @@ fn lifetime_or_char(
                 // A char of more than one character, an unknown prefix, or a longer name.
                 Some(b'\'' | b'#') => None,
                 Some(b) if b >= 0x80 => None,
-                _ => Some((SyntaxKind::LIFETIME_IDENT, end - at)),
+                Some(_) | None => Some((SyntaxKind::LIFETIME_IDENT, end - at)),
             };
         }
     }
     let close = close_single(bytes, at + 1)?;
     let end = suffix_end(bytes, close + 1, classes)?;
-    unescape_char(&text[at + 1..close])
+    unescape_char(text.get(at + 1..close)?)
         .err()
         .is_none_or(|e| err_to_msg(&e, Mode::Char).is_empty())
         .then_some((SyntaxKind::CHAR, end - at))
@@ -767,26 +770,26 @@ fn prefixed(text: &str, at: usize, classes: &mut Classes<'_>) -> Option<(SyntaxK
         (b"r", Some(b'#')) => match bytes.get(run + 1).copied() {
             Some(b) if b.is_ascii_alphabetic() || b == b'_' => {
                 let end = classes.next_start(run + 1);
-                let name = &text[run + 1..end];
+                let name = text.get(run + 1..end)?;
                 (bytes.get(end).is_none_or(|&b| b < 0x80) && can_be_raw(name))
                     .then_some((SyntaxKind::IDENT, end - at))
             }
             // Whether it is a raw identifier is Unicode's `XID_Start`.
             Some(b) if b >= 0x80 => None,
-            _ => raw_string(bytes, at, run, SyntaxKind::STRING, classes),
+            Some(_) | None => raw_string(bytes, at, run, SyntaxKind::STRING, classes),
         },
         (b"r", Some(b'"')) => raw_string(bytes, at, run, SyntaxKind::STRING, classes),
         (b"br", Some(b'#' | b'"')) => raw_string(bytes, at, run, SyntaxKind::BYTE_STRING, classes),
         (b"b", Some(b'"')) => {
             let (close, _) = close_quote(bytes, run + 1, classes)?;
             let end = suffix_end(bytes, close + 1, classes)?;
-            clean_str(&text[run + 1..close], Mode::ByteStr)
+            clean_str(text.get(run + 1..close)?, Mode::ByteStr)
                 .then_some((SyntaxKind::BYTE_STRING, end - at))
         }
         (b"b", Some(b'\'')) => {
             let close = close_single(bytes, run + 1)?;
             let end = suffix_end(bytes, close + 1, classes)?;
-            unescape_byte(&text[run + 1..close])
+            unescape_byte(text.get(run + 1..close)?)
                 .err()
                 .is_none_or(|e| err_to_msg(&e, Mode::Byte).is_empty())
                 .then_some((SyntaxKind::BYTE, end - at))

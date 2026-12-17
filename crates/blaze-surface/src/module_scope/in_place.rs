@@ -11,7 +11,7 @@ use blaze_format::field;
 use blaze_id::{ContentId, ItemKey};
 
 use super::{ErrorTag, GlobEdge, GlobRow, ModuleScopeRoot, RefusedWhy, ScopeView, TextualDef, def_of, vis_of};
-use crate::column::text_of;
+use crate::column::{text_of, wide};
 
 /// A scope's glob edges as a lookup through globs walks them: the working form's slice
 /// ([`Globs::of`]) or a record's rows read in place ([`ScopeView::edges`]). Each edge is made
@@ -129,7 +129,15 @@ impl<'a> ScopeView<'a> {
             ErrorTag::RefusedScript => Some((ItemKey(row.site_key), RefusedWhy::BuildScriptOutputs)),
             ErrorTag::RefusedEnv => Some((ItemKey(row.site_key), RefusedWhy::UnknownEnv)),
             ErrorTag::RefusedExpansion => Some((ItemKey(row.site_key), RefusedWhy::Expansion)),
-            _ => None,
+            ErrorTag::Import
+            | ErrorTag::Macro
+            | ErrorTag::ExternCrate
+            | ErrorTag::RestrictedNotAncestor
+            | ErrorTag::Duplicate
+            | ErrorTag::WiderReexport
+            | ErrorTag::Ambiguous
+            | ErrorTag::Inconsistent
+            | ErrorTag::RecursionLimit => None,
         })
     }
 
@@ -139,10 +147,11 @@ impl<'a> ScopeView<'a> {
         let textual = field!(self.root, ModuleScopeRoot, textual).items().as_slice();
         let end = match child {
             None => textual.len(),
-            Some(c) => self.mark(c).map_or(0, |len| len as usize),
+            Some(c) => self.mark(c).map_or(0, wide),
         };
         let strings = self.strings;
-        textual[..end.min(textual.len())].iter().rev().find(|row| text_of(strings, row.name) == name).map(|row| TextualDef {
+        let row = textual.iter().take(end).rev().find(|row| text_of(strings, row.name) == name)?;
+        Some(TextualDef {
             name: text_of(strings, row.name),
             def: ItemKey(row.def),
             expansion: row.expansion,

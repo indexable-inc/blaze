@@ -178,10 +178,10 @@ pub struct Point(pub u32);
 
 impl Point {
     pub fn start(s: Stmt) -> Point {
-        Point(s.0 * 2)
+        Point(s.0.saturating_mul(2))
     }
     pub fn mid(s: Stmt) -> Point {
-        Point(s.0 * 2 + 1)
+        Point(s.0.saturating_mul(2).saturating_add(1))
     }
     pub fn stmt(self) -> Stmt {
         Stmt(self.0 / 2)
@@ -346,14 +346,20 @@ pub enum StmtKind {
 
 impl StmtKind {
     pub fn is_terminator(self) -> bool {
-        matches!(
-            self,
+        match self {
             StmtKind::Goto(_)
-                | StmtKind::Switch { .. }
-                | StmtKind::Return
-                | StmtKind::Unreachable
-                | StmtKind::Suspend { .. }
-        )
+            | StmtKind::Switch { .. }
+            | StmtKind::Return
+            | StmtKind::Unreachable
+            | StmtKind::Suspend { .. } => true,
+            StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::StorageLive(_)
+            | StmtKind::StorageDead(_)
+            | StmtKind::Drop(_)
+            | StmtKind::Activate(_)
+            | StmtKind::Mention(_) => false,
+        }
     }
 }
 
@@ -371,9 +377,10 @@ pub struct LoanRow {
     pub at: Stmt,
 }
 
-/// A dataflow exceeded its convergence bound or tier two exhausted its work budget.
+/// A dataflow was refused because a table, convergence or work bound failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Bound<N = ()> {
+    InvalidFlow { table: &'static str },
     Passes { what: &'static str, limit: u64 },
     TierTwo { function: N, points: usize, origins: usize, loans: usize, budget: u64 },
 }
@@ -383,6 +390,7 @@ impl<F> Bound<F> {
     /// can attach it without copying, truncating, or interning diagnostic text.
     pub fn in_function<N>(self, name: N) -> Bound<N> {
         match self {
+            Self::InvalidFlow { table } => Bound::InvalidFlow { table },
             Self::Passes { what, limit } => Bound::Passes { what, limit },
             Self::TierTwo { points, origins, loans, budget, .. } => {
                 Bound::TierTwo { function: name, points, origins, loans, budget }
@@ -394,6 +402,7 @@ impl<F> Bound<F> {
 impl<N: fmt::Display> fmt::Display for Bound<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidFlow { table } => write!(f, "invalid flow {table}"),
             Self::Passes { what, limit } => write!(f, "{what} exceeded the limit of {limit}"),
             Self::TierTwo { function, points, origins, loans, budget } => {
                 write!(f, "tier two exceeded {budget} steps in function `")?;
@@ -458,6 +467,136 @@ pub struct Flow<A: Allocator> {
 }
 
 impl<A: Allocator> Flow<A> {
+    // Tables remain publicly mutable. Recheck the references at analysis boundaries,
+    // including before the fast verifier can issue a proof. No graph traversal is needed:
+    // parents precede children and each statement names its unique containing block.
+    pub(crate) fn validate(&self) -> Result<(), Bound> {
+        let max = u32::MAX as usize;
+        if self.locals <= self.args || self.local_places.len() != self.locals as usize
+            || self.placeholder.len() != self.origins as usize
+            || self.stmts.len() > max / 2 || self.stmt_block.len() != self.stmts.len()
+            || self.blocks.is_empty() || self.blocks.len() > self.stmts.len()
+            || [self.places.len(), self.operands.len(), self.succ.len(), self.loans.len(),
+                self.subsets.len(), self.local_origins.len(), self.local_no_drop_origins.len(),
+                self.known.len(), self.out_params.len(), self.field_masks.len()]
+                .iter().any(|&len| len > max)
+            || (self.origins as usize).checked_mul(self.loans.len().div_ceil(64))
+                .is_none_or(|words| words > isize::MAX as usize / 8)
+        {
+            return Err(Bound::InvalidFlow { table: "dimensions" });
+        }
+        let place = |p: Place| p.index() < self.places.len();
+        let block = |b: Block| b.index() < self.blocks.len();
+        let operand = |op: Operand| match op {
+            Operand::Const => true,
+            Operand::Copy(p) | Operand::Move(p) => place(p),
+        };
+        let range = |ops: Ops, len: usize| ops.start <= ops.end && ops.end as usize <= len;
+        for (i, &p) in self.local_places.iter().enumerate() {
+            if !self.places.get(p.index()).is_some_and(|r| r.local.index() == i && r.parent.is_none()) {
+                return Err(Bound::InvalidFlow { table: "local roots" });
+            }
+        }
+        for (i, row) in self.places.iter().enumerate() {
+            let valid = match row.parent {
+                None => row.depth == 0 && row.proj.is_none()
+                    && self.local_places.get(row.local.index()).is_some_and(|p| p.index() == i),
+                Some(p) => p.index() < i && row.proj.is_some()
+                    && self.places.get(p.index()).is_some_and(|up| {
+                        up.local == row.local && up.depth.checked_add(1) == Some(row.depth)
+                    }),
+            };
+            if !valid || matches!(row.proj, Some(Proj::Fields(m)) if m as usize >= self.field_masks.len()) {
+                return Err(Bound::InvalidFlow { table: "places" });
+            }
+        }
+        if !self.operands.iter().copied().all(operand) || !self.succ.iter().copied().all(block)
+        {
+            return Err(Bound::InvalidFlow { table: "operands or successors" });
+        }
+        for &(s, p, _) in self.raw_addresses.iter() {
+            let Some(StmtKind::Assign { value: Value::Aggregate(args), .. }) =
+                self.stmts.get(s.index()).map(|row| row.kind)
+            else {
+                return Err(Bound::InvalidFlow { table: "raw addresses" });
+            };
+            if !matches!(self.ops(args), [Operand::Copy(src)] if *src == p) {
+                return Err(Bound::InvalidFlow { table: "raw addresses" });
+            }
+        }
+        for (i, &ops) in self.blocks.iter().enumerate() {
+            if !range(ops, self.stmts.len()) || ops.start == ops.end
+                || !self.stmt_block.get(ops.start as usize).is_some_and(|b| b.index() == i)
+                || !self.stmt_block.get(ops.end as usize - 1).is_some_and(|b| b.index() == i)
+            {
+                return Err(Bound::InvalidFlow { table: "blocks" });
+            }
+        }
+        // Raw statements may reuse ranges. Bound the expanded edge and operand
+        // counts as well as their backing storage before building CSR offsets.
+        let mut edges = 0u32;
+        let mut operands = 0u32;
+        let count = |total: &mut u32, n: u32| {
+            let Some(next) = total.checked_add(n) else { return false };
+            *total = next;
+            true
+        };
+        for (i, (stmt, b)) in self.stmts.iter().zip(self.stmt_block.iter()).enumerate() {
+            let Some(ops) = self.blocks.get(b.index()) else {
+                return Err(Bound::InvalidFlow { table: "statement owners" });
+            };
+            if !(ops.start as usize..ops.end as usize).contains(&i)
+                || (i > ops.start as usize && self.stmt_block.get(i - 1) != Some(b))
+                || stmt.kind.is_terminator() != (i + 1 == ops.end as usize)
+            {
+                return Err(Bound::InvalidFlow { table: "statement ranges" });
+            }
+            let valid = match stmt.kind {
+                StmtKind::Assign { dest, value } => place(dest) && match value {
+                    Value::Use(op) => operand(op) && count(&mut operands, 1),
+                    Value::Aggregate(args) => range(args, self.operands.len())
+                        && count(&mut operands, args.end - args.start),
+                    Value::Borrow { kind, place, loan } => self.loans.get(loan.index())
+                        .is_some_and(|l| l.at.index() == i && l.kind == kind && l.place == place),
+                },
+                StmtKind::Call { args, dest } => place(dest) && range(args, self.operands.len())
+                    && count(&mut operands, args.end - args.start),
+                StmtKind::StorageLive(l) | StmtKind::StorageDead(l) => l.0 < self.locals,
+                StmtKind::Drop(p) | StmtKind::Mention(p) => place(p),
+                StmtKind::Activate(l) => l.index() < self.loans.len(),
+                StmtKind::Goto(t) => block(t) && count(&mut edges, 1),
+                StmtKind::Switch { on, targets } => place(on) && range(targets, self.succ.len())
+                    && count(&mut edges, targets.end - targets.start),
+                StmtKind::Suspend { resume, cancel } => block(resume) && block(cancel) && count(&mut edges, 2),
+                StmtKind::Return | StmtKind::Unreachable => true,
+            };
+            if !valid {
+                return Err(Bound::InvalidFlow { table: "statements" });
+            }
+        }
+        for (i, l) in self.loans.iter().enumerate() {
+            if !place(l.place) || l.origin.0 >= self.origins
+                || !matches!(self.stmts.get(l.at.index()).map(|r| r.kind),
+                    Some(StmtKind::Assign { value: Value::Borrow { loan, .. }, .. }) if loan.index() == i)
+            {
+                return Err(Bound::InvalidFlow { table: "loans" });
+            }
+        }
+        if self.out_params.iter().any(|l| l.0 == 0 || l.0 > self.args)
+            || self.local_origins.iter().chain(self.local_no_drop_origins.iter())
+                .any(|&(l, o)| l.0 >= self.locals || o.0 >= self.origins)
+            || self.known.iter().any(|&(a, b)| a.0 >= self.origins || b.0 >= self.origins)
+            || self.subsets.iter().any(|&(s, a, b)| {
+                s.index() >= self.stmts.len() || a.0 >= self.origins || b.0 >= self.origins
+            })
+            || !self.local_origins.is_sorted() || !self.local_no_drop_origins.is_sorted()
+            || !self.subsets.is_sorted_by_key(|row| row.0)
+        {
+            return Err(Bound::InvalidFlow { table: "local and origin relations" });
+        }
+        Ok(())
+    }
+
     /// Source place and mutability of a raw address assignment, if any.
     pub fn raw_address(&self, s: Stmt) -> Option<(Place, bool)> {
         match self.raw_addresses.binary_search_by_key(&s, |row| row.0) {
@@ -482,11 +621,12 @@ impl<A: Allocator> Flow<A> {
     pub fn field_mask(&self, idx: u32) -> FieldMask {
         self.field_masks.get(idx as usize).copied().unwrap_or(FieldMask::ALL)
     }
+    /// Direct table access requires a place ID from this validated body.
     pub fn place(&self, p: Place) -> PlaceRow {
         self.places[p.index()]
     }
 
-    /// The place that is local `l` itself.
+    /// The place that is local `l` itself. Requires a local from this validated body.
     pub fn local_place(&self, l: Local) -> Place {
         self.local_places[l.index()]
     }
@@ -507,42 +647,50 @@ impl<A: Allocator> Flow<A> {
     /// Arguments arrive initialized, except for projections through an `&out` parameter.
     #[inline]
     pub fn is_entry_initialized(&self, place: Place) -> bool {
-        let row = self.place(place);
+        let Some(row) = self.places.get(place.index()) else { return false };
         let l = row.local.0;
         l >= 1 && l <= self.args && !(row.parent.is_some() && self.is_out_param(row.local))
     }
 
+    /// Direct table access requires a statement ID from this validated body.
     pub fn stmt(&self, s: Stmt) -> StmtRow {
         self.stmts[s.index()]
     }
 
+    /// Direct table access requires a loan ID from this validated body.
     pub fn loan(&self, l: Loan) -> LoanRow {
         self.loans[l.index()]
     }
 
     pub fn ops(&self, o: Ops) -> &[Operand] {
-        &self.operands[o.start as usize..o.end as usize]
+        self.operands.get(o.start as usize..o.end as usize).unwrap_or_default()
     }
 
     /// The prefix of `p` at `depth` (0 is the local's place).
     pub fn ancestor(&self, mut p: Place, depth: u32) -> Place {
-        while self.place(p).depth > depth {
-            p = self.place(p).parent.unwrap_or(p);
+        while let Some(row) = self.places.get(p.index()) {
+            if row.depth <= depth {
+                break;
+            }
+            let Some(parent) = row.parent.filter(|&up| up < p) else { break };
+            p = parent;
         }
         p
     }
 
     /// `a` is `b` or a prefix of `b`.
     pub fn is_prefix(&self, a: Place, b: Place) -> bool {
-        let (ra, rb) = (self.place(a), self.place(b));
+        let (Some(ra), Some(rb)) = (self.places.get(a.index()), self.places.get(b.index())) else {
+            return false;
+        };
         ra.local == rb.local && ra.depth <= rb.depth && self.ancestor(b, ra.depth) == a
     }
 
     /// Only the inputs of dereferences are loaded to compute a raw address.
     pub(crate) fn deref_pointers(&self, mut p: Place) -> impl Iterator<Item = Place> + '_ {
         core::iter::from_fn(move || loop {
-            let row = self.place(p);
-            p = row.parent?;
+            let row = self.places.get(p.index())?;
+            p = row.parent.filter(|&up| up < p)?;
             if matches!(row.proj, Some(Proj::Deref | Proj::DerefBox)) {
                 return Some(p);
             }
@@ -552,16 +700,20 @@ impl<A: Allocator> Flow<A> {
     /// Depth of the innermost dereference, or zero for inline storage.
     /// A shallower pointer load cannot observe a move behind this boundary.
     pub(crate) fn last_deref_depth(&self, p: Place) -> u32 {
-        self.deref_pointers(p).next().map_or(0, |parent| self.place(parent).depth + 1)
+        self.deref_pointers(p).next().map_or(0, |parent| self.place(parent).depth.saturating_add(1))
     }
 
     /// Whether the projections of `p` below depth `from` include a `Deref`.
     pub fn deref_below(&self, mut p: Place, from: u32) -> bool {
-        while self.place(p).depth > from {
-            if self.place(p).proj == Some(Proj::Deref) {
+        while let Some(row) = self.places.get(p.index()) {
+            if row.depth <= from {
+                break;
+            }
+            if row.proj == Some(Proj::Deref) {
                 return true;
             }
-            p = self.place(p).parent.unwrap_or(p);
+            let Some(parent) = row.parent.filter(|&up| up < p) else { break };
+            p = parent;
         }
         false
     }
@@ -580,39 +732,35 @@ impl<A: Allocator> Flow<A> {
 
     /// Calls `f` on each successor statement of `s`.
     pub fn for_each_succ(&self, s: Stmt, mut f: impl FnMut(Stmt)) {
-        match self.stmt(s).kind {
-            StmtKind::Goto(b) => f(Stmt(self.blocks[b.index()].start)),
-            StmtKind::Switch { targets, .. } => {
-                for b in &self.succ[targets.start as usize..targets.end as usize] {
-                    f(Stmt(self.blocks[b.index()].start));
+        let Some(row) = self.stmts.get(s.index()) else { return };
+        if row.kind.is_terminator() {
+            let Some(&b) = self.stmt_block.get(s.index()) else { return };
+            self.for_each_block_succ(b, |next| {
+                if let Some(range) = self.blocks.get(next.index()) {
+                    if (range.start as usize) < self.stmts.len() {
+                        f(Stmt(range.start));
+                    }
                 }
+            });
+        } else if let Some(next) = s.0.checked_add(1) {
+            if (next as usize) < self.stmts.len() {
+                f(Stmt(next));
             }
-            StmtKind::Suspend { resume, cancel } => {
-                f(Stmt(self.blocks[resume.index()].start));
-                f(Stmt(self.blocks[cancel.index()].start));
-            }
-            StmtKind::Return | StmtKind::Unreachable => {}
-            StmtKind::Assign { .. }
-            | StmtKind::Call { .. }
-            | StmtKind::StorageLive(_)
-            | StmtKind::StorageDead(_)
-            | StmtKind::Drop(_)
-            | StmtKind::Activate(_)
-            | StmtKind::Mention(_) => f(Stmt(s.0 + 1)),
         }
     }
 
     /// Calls `f` on each successor block of block `b`.
     #[inline]
     pub fn for_each_block_succ(&self, b: Block, mut f: impl FnMut(Block)) {
-        let range = self.blocks[b.index()];
-        if range.end <= range.start {
+        let Some(range) = self.blocks.get(b.index()) else { return };
+        if range.end <= range.start || range.end as usize > self.stmts.len() {
             return;
         }
         match self.stmt(Stmt(range.end - 1)).kind {
             StmtKind::Goto(t) => f(t),
             StmtKind::Switch { targets, .. } => {
-                for &t in &self.succ[targets.start as usize..targets.end as usize] {
+                let Some(targets) = self.succ.get(targets.start as usize..targets.end as usize) else { return };
+                for &t in targets {
                     f(t);
                 }
             }
@@ -638,15 +786,14 @@ impl<A: Allocator> Flow<A> {
     /// Returns the `idx`-th successor block of block `b`, or `None`.
     #[inline]
     pub fn nth_block_succ(&self, b: Block, idx: u32) -> Option<Block> {
-        let range = self.blocks[b.index()];
-        if range.end <= range.start {
+        let range = self.blocks.get(b.index())?;
+        if range.end <= range.start || range.end as usize > self.stmts.len() {
             return None;
         }
         match self.stmt(Stmt(range.end - 1)).kind {
             StmtKind::Goto(t) => (idx == 0).then_some(t),
             StmtKind::Switch { targets, .. } => {
-                let i = targets.start.checked_add(idx)?;
-                (i < targets.end).then(|| self.succ[i as usize])
+                self.succ.get(targets.start as usize..targets.end as usize)?.get(idx as usize).copied()
             }
             StmtKind::Suspend { resume, cancel } => match idx {
                 0 => Some(resume),
@@ -672,10 +819,17 @@ impl<A: Allocator> Flow<A> {
 
     /// Writes `p` in the stable text form: `_1.0.*[_].box as 2`.
     pub fn write_place(&self, p: Place, f: &mut impl fmt::Write) -> fmt::Result {
-        let row = self.place(p);
+        let row = self.places.get(p.index()).ok_or(fmt::Error)?;
+        if row.depth as usize > p.index() {
+            return Err(fmt::Error);
+        }
         write!(f, "{}", row.local)?;
         for d in 1..=row.depth {
-            match self.place(self.ancestor(p, d)).proj {
+            let at = self.places.get(self.ancestor(p, d).index()).ok_or(fmt::Error)?;
+            if at.depth != d {
+                return Err(fmt::Error);
+            }
+            match at.proj {
                 Some(Proj::Field(i)) => write!(f, ".{i}")?,
                 Some(Proj::Fields(m)) => {
                     let words = self.field_mask(m).words();
@@ -730,6 +884,7 @@ impl<A: Allocator> Flow<A> {
 
     /// The whole flow in the stable text form test expectations use.
     pub fn print(&self, f: &mut impl fmt::Write) -> fmt::Result {
+        self.validate().map_err(|_| fmt::Error)?;
         for (b, range) in self.blocks.iter().enumerate() {
             writeln!(f, "bb{b}:")?;
             for s in range.start..range.end {
@@ -824,9 +979,51 @@ pub struct FlowBuilder<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> FlowBuilder<A> {
+    // Infallible emitters defer errors to finish. Reserve MAX as a non-row so a
+    // failed allocation of an ID cannot alias an earlier declaration.
+    fn next_id(&mut self, len: usize) -> u32 {
+        match u32::try_from(len) {
+            Ok(id) if id < u32::MAX => id,
+            Ok(_) | Err(_) => {
+                self.error.get_or_insert(FlowError::InvalidStageA);
+                u32::MAX
+            }
+        }
+    }
+
+    fn append<T: Copy>(dst: &mut Vec<T, A>, rows: &[T], error: &mut Option<FlowError>) -> Ops {
+        let end = dst.len().checked_add(rows.len());
+        if let (Ok(start), Some(Ok(end))) = (u32::try_from(dst.len()), end.map(u32::try_from)) {
+            if dst.try_extend_from_slice(rows).is_ok() {
+                return Ops { start, end };
+            }
+        }
+        error.get_or_insert(FlowError::InvalidStageA);
+        Ops { start: 0, end: 0 }
+    }
+
     /// A body of `locals` locals, of which `1..=args` are arguments (`Local(0)` returns).
     pub fn new_in(locals: u32, args: u32, alloc: A) -> FlowBuilder<A> {
+        use core::alloc::Layout;
+
+        // Refuse unencodable move slots and impossible initial layouts before
+        // allocating any column. Keep the error sticky through later emissions.
         let cap = locals as usize;
+        let stmt_cap = cap.saturating_mul(2).max(16);
+        let block_cap = (cap / 2).max(8);
+        let invalid = locals > crate::moves::SLOT_SINGLE_BASE
+            || Layout::array::<PlaceRow>(cap).is_err()
+            || Layout::array::<Place>(cap).is_err()
+            || Layout::array::<StmtRow>(stmt_cap).is_err()
+            || Layout::array::<Block>(stmt_cap).is_err()
+            || Layout::array::<Operand>(stmt_cap).is_err()
+            || Layout::array::<Ops>(block_cap).is_err()
+            || Layout::array::<Block>(block_cap.saturating_mul(2)).is_err();
+        let (locals, cap, stmt_cap, block_cap) = if invalid {
+            (0, 0, 0, 0)
+        } else {
+            (locals, cap, stmt_cap, block_cap)
+        };
         let mut places = Vec::with_capacity_in(cap, alloc);
         let mut local_places = Vec::with_capacity_in(cap, alloc);
         for l in 0..locals {
@@ -841,8 +1038,6 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
                 of_shared_ref: false,
             });
         }
-        let stmt_cap = cap.saturating_mul(2).max(16);
-        let block_cap = (cap / 2).max(8);
         FlowBuilder {
             flow: Flow {
                 locals,
@@ -870,12 +1065,13 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
             local_origins_dirty: false,
             subsets_dirty: false,
             open: None,
-            error: None,
+            error: invalid.then_some(FlowError::InvalidStageA),
         }
     }
 
     pub fn local(&self, l: u32) -> Place {
-        self.flow.local_places[l as usize]
+        // An invalid root cannot name a row, so any use is rejected at finish.
+        self.flow.local_places.get(l as usize).copied().unwrap_or(Place(u32::MAX))
     }
 
     /// Marks parameter `l` as an `&out T` reference whose pointee `(*l)` starts uninitialized.
@@ -894,7 +1090,12 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
     /// A new local (a temporary or a binding found while lowering): its place is a new row.
     pub fn add_local(&mut self) -> Local {
         let l = Local(self.flow.locals);
-        self.flow.locals += 1;
+        let place = Place(self.next_id(self.flow.places.len()));
+        let Some(locals) = self.flow.locals.checked_add(1) else {
+            self.error.get_or_insert(FlowError::InvalidStageA);
+            return l;
+        };
+        self.flow.locals = locals;
         self.flow.places.push(PlaceRow {
             local: l,
             parent: None,
@@ -904,7 +1105,7 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
             of_slice: false,
             of_shared_ref: false,
         });
-        self.flow.local_places.push(Place(self.flow.places.len() as u32 - 1));
+        self.flow.local_places.push(place);
         l
     }
 
@@ -917,9 +1118,9 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
     /// interning `mask` in [`Flow::field_masks`].
     pub fn project_fields(&mut self, parent: Place, mask: FieldMask) -> Place {
         let idx = match self.flow.field_masks.iter().position(|&m| m == mask) {
-            Some(i) => i as u32,
+            Some(i) => self.next_id(i),
             None => {
-                let i = self.flow.field_masks.len() as u32;
+                let i = self.next_id(self.flow.field_masks.len());
                 self.flow.field_masks.push(mask);
                 i
             }
@@ -939,15 +1140,18 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
     /// As [`Self::project`], the new row marked `mark` (a place is interned by its parent and
     /// projection: the mark is a fact of those, so a second ask finds the first row).
     pub fn project_in(&mut self, parent: Place, proj: Proj, mark: PlaceMark) -> Place {
+        let Some(&up) = self.flow.places.get(parent.index()) else {
+            self.error.get_or_insert(FlowError::InvalidStageA);
+            return Place(u32::MAX);
+        };
+        let id = Place(self.next_id(self.flow.places.len()));
         let flow = &mut self.flow;
         *self.projections.entry((parent, proj)).or_insert_with(|| {
-            let up = flow.place(parent);
-            let id = Place(u32::try_from(flow.places.len()).expect("flow place ID exceeds u32"));
             flow.places.push(PlaceRow {
                 local: up.local,
                 parent: Some(parent),
                 proj: Some(proj),
-                depth: up.depth + 1,
+                depth: up.depth.saturating_add(1),
                 of_drop_type: mark == PlaceMark::DropField,
                 of_slice: mark == PlaceMark::SliceElement,
                 of_shared_ref: mark == PlaceMark::SharedDeref,
@@ -957,9 +1161,14 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
     }
 
     pub fn origin(&mut self, placeholder: bool) -> Origin {
-        self.flow.origins += 1;
+        let origin = Origin(self.flow.origins);
+        let Some(origins) = self.flow.origins.checked_add(1) else {
+            self.error.get_or_insert(FlowError::InvalidStageA);
+            return origin;
+        };
+        self.flow.origins = origins;
         self.flow.placeholder.push(placeholder);
-        Origin(self.flow.origins - 1)
+        origin
     }
 
     /// The type of `local` mentions `origin`, which is drop-live at `StmtKind::Drop`.
@@ -1009,18 +1218,20 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
     }
 
     pub fn block(&mut self) -> Block {
+        let block = Block(self.next_id(self.flow.blocks.len()));
         self.flow.blocks.push(Ops { start: 0, end: 0 });
         self.filled.push(false);
-        Block(self.flow.blocks.len() as u32 - 1)
+        block
     }
 
     /// Starts filling `b`: every statement until its terminator goes into it.
     pub fn start(&mut self, b: Block) {
-        if self.open.is_some() || self.filled[b.index()] {
+        if self.open.is_some() || self.filled.get(b.index()) != Some(&false) {
             self.error.get_or_insert(FlowError::NotInBlock);
+            return;
         }
         self.open = Some(b);
-        let at = self.flow.stmts.len() as u32;
+        let at = self.next_id(self.flow.stmts.len());
         self.flow.blocks[b.index()] = Ops { start: at, end: at };
     }
 
@@ -1029,21 +1240,23 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
             self.error.get_or_insert(FlowError::NotInBlock);
             return Stmt(0);
         };
+        let s = self.next_id(self.flow.stmts.len());
+        if s >= u32::MAX / 2 {
+            self.error.get_or_insert(FlowError::InvalidStageA);
+            return Stmt(u32::MAX);
+        }
         self.flow.stmts.push(StmtRow { kind, span });
         self.flow.stmt_block.push(b);
-        let s = self.flow.stmts.len() as u32;
-        self.flow.blocks[b.index()].end = s;
+        self.flow.blocks[b.index()].end = s + 1;
         if kind.is_terminator() {
             self.filled[b.index()] = true;
             self.open = None;
         }
-        Stmt(s - 1)
+        Stmt(s)
     }
 
     fn ops(&mut self, ops: &[Operand]) -> Ops {
-        let start = self.flow.operands.len() as u32;
-        self.flow.operands.extend_from_slice(ops);
-        Ops { start, end: self.flow.operands.len() as u32 }
+        Self::append(&mut self.flow.operands, ops, &mut self.error)
     }
 
     pub fn assign(&mut self, dest: Place, op: Operand, span: Span) -> Stmt {
@@ -1074,10 +1287,9 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
         origin: Origin,
         span: Span,
     ) -> Loan {
-        let loan = Loan(self.flow.loans.len() as u32);
-        let at = Stmt(self.flow.stmts.len() as u32);
+        let loan = Loan(self.next_id(self.flow.loans.len()));
+        let at = self.push(StmtKind::Assign { dest, value: Value::Borrow { kind, place, loan } }, span);
         self.flow.loans.push(LoanRow { place, kind, origin, at });
-        self.push(StmtKind::Assign { dest, value: Value::Borrow { kind, place, loan } }, span);
         loan
     }
 
@@ -1098,7 +1310,10 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
     /// `subset_base(from, into)` at the Mid of the statement added last: `from` outlives `into`.
     pub fn subset(&mut self, from: Origin, into: Origin) {
         match self.flow.stmts.len().checked_sub(1) {
-            Some(s) => self.subset_at(Stmt(s as u32), from, into),
+            Some(s) => {
+                let stmt = Stmt(self.next_id(s));
+                self.subset_at(stmt, from, into);
+            }
             None => {
                 self.error.get_or_insert(FlowError::NotInBlock);
             }
@@ -1124,9 +1339,7 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
     }
 
     pub fn switch(&mut self, on: Place, targets: &[Block], span: Span) -> Stmt {
-        let start = self.flow.succ.len() as u32;
-        self.flow.succ.extend_from_slice(targets);
-        let targets = Ops { start, end: self.flow.succ.len() as u32 };
+        let targets = Self::append(&mut self.flow.succ, targets, &mut self.error);
         self.push(StmtKind::Switch { on, targets }, span)
     }
 
@@ -1151,7 +1364,8 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
             return Err(FlowError::Empty);
         }
         if let Some(b) = self.filled.iter().position(|f| !f) {
-            return Err(FlowError::UnfilledBlock(Block(b as u32)));
+            let id = u32::try_from(b).map_err(|_| FlowError::InvalidStageA)?;
+            return Err(FlowError::UnfilledBlock(Block(id)));
         }
         // Even an unused or forwarded parameter owes the caller an initialized pointee.
         // Intern it last so explicit projections retain their marks and place IDs.
@@ -1183,6 +1397,10 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
             self.flow.local_no_drop_origins.sort_unstable();
             self.flow.local_no_drop_origins.dedup();
         }
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        self.flow.validate().map_err(|_| FlowError::InvalidStageA)?;
         Ok(self.flow)
     }
 }

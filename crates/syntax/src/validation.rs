@@ -210,8 +210,14 @@ fn validate_literal(literal: ast::Literal<'_>, acc: &mut Vec<SyntaxError>) {
     check_for_errors(contents, mode, |range, err| {
         let (message, is_err) = rustc_unescape_error_to_string(&err);
         if is_err {
-            let off = token.text_range().start() + TextSize::try_from(start + range.start).unwrap();
-            acc.push(SyntaxError::new_at_offset(message, off));
+            let span = token.text_range();
+            let off = start.checked_add(range.start).and_then(|n| {
+                let Ok(relative) = TextSize::try_from(n) else { return None };
+                span.start().checked_add(relative)
+            });
+            // Keep the diagnostic on the whole literal if its precise location is invalid.
+            let location = off.filter(|&at| at <= span.end()).map_or(span, TextRange::empty);
+            acc.push(SyntaxError::new(message, location));
         }
     });
 }

@@ -251,10 +251,8 @@ fn lower_closure_with_override<A: Allocator + Copy, F: LowerFacts>(
     let range = range_of(body, closure);
     let (mut l, mut externals) = closure_walk(body, ck, closure, kind_override, facts, facts.from_trait(), false, alloc)?;
     l.export_universals(&mut externals);
-    for (idx, &o) in l.dyn_bound_placeholders.iter().enumerate() {
-        if let Ok(ord) = u32::try_from(idx) {
-            externals.push((o, External::DynPlaceholder(ord)));
-        }
+    for (&ord, &o) in l.dyn_bound_placeholders.iter() {
+        externals.push((o, External::DynPlaceholder(ord)));
     }
     let stats = l.stats;
     let flow = l.take_flow(range)?;
@@ -301,7 +299,7 @@ fn closure_walk<'b, 'c, A: Allocator + Copy, F: Facts>(
     if is_async {
         return Err(Refusal { form: Form::AsyncClosure, range });
     }
-    let params: &[PatId] = match body.pat_lists.get(params.range()) {
+    let params: &[PatId] = match Lower::<F, A, Production>::indexed_slice(body.pat_lists, params) {
         Some(p) => p,
         None => return Err(Refusal { form: Form::Malformed, range }),
     };
@@ -455,9 +453,9 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             let cap = f.how;
             let l = Local(1 + to_u32(k));
             let (through, env) = Self::field_through(cap, kind);
-            let first = to_u32(self.origs.len());
+            let Ok(first) = u32::try_from(self.origs.len()) else { return self.refuse(Form::Bound, closure) };
             self.bind_upvar(closure, to_u32(k), f, through)?;
-            let made = to_u32(self.origs.len());
+            let Ok(made) = u32::try_from(self.origs.len()) else { return self.refuse(Form::Bound, closure) };
             // A by-value capture reached through `&'env self` has the environment's reference
             // first and no position of the value for it; a `&mut` capture of an `FnMut` has its
             // reference at the value's position, but reaches it only for `'env`: neither is a
@@ -467,7 +465,9 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                 let what = if env && o == first {
                     External::Env
                 } else {
-                    External::Capture(value_at + (o - first) - u32::from(by_value_env))
+                    let Some(offset) = (o - first).checked_sub(u32::from(by_value_env)) else { return self.refuse(Form::Malformed, closure) };
+                    let Some(index) = value_at.checked_add(offset) else { return self.refuse(Form::Bound, closure) };
+                    External::Capture(index)
                 };
                 externals.push((self.origs[to_usize(o)], what));
             }
@@ -477,35 +477,39 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             // the owner's proven outlives bounds (e.g. `T: 'a` on `OutlivesToken<'a, T>`).
             // Every borrowed access wraps T. Even when the wrapper is a Capture rather
             // than Env it belongs to the closure, never to the owner's input type.
-            let val_start = first + u32::from(through.is_some());
-            let val_len = made - val_start;
-            let t = self.local_ty[1 + k].ty;
-            if val_len != 0 && f.is_whole()
-                && self.local_is_immutable(f.base)
-                && let Some(param_ix) = self.owner_param(f.base)
-                && let Ok(param32) = u32::try_from(param_ix)
-                && let Ok(own_sig) = self.facts.sig(self.body.owner)
-                && let Some(in_slots) = own_sig.input(param32)
-                && in_slots.len() == to_usize(val_len)
-                && self.npos(t, closure)? == val_len
-                && self.capture_input_matches(self.sig_declared(own_sig, param32, closure)?, t, closure)?
-            {
-                for (j, &reg) in in_slots.iter().enumerate() {
-                    if matches!(reg, Region::Static | Region::Param(_)) {
-                        let cap_o = self.origs[to_usize(val_start) + j];
-                        let u = self.universal(reg);
-                        self.b.known(cap_o, u);
-                        self.b.known(u, cap_o);
+            let Some(val_start) = first.checked_add(u32::from(through.is_some())) else { return self.refuse(Form::Bound, closure) };
+            let Some(val_len) = made.checked_sub(val_start) else { return self.refuse(Form::Malformed, closure) };
+            let Some(t) = self.local_ty.get(1 + k).map(|local| local.ty) else { return self.refuse(Form::Malformed, closure) };
+            let direct = val_len != 0 && f.is_whole() && self.local_is_immutable(f.base);
+            let owner_input = direct.then(|| self.owner_param(f.base)).flatten().and_then(|ix| {
+                let Ok(param) = u32::try_from(ix) else { return None };
+                let Ok(sig) = self.facts.sig(self.body.owner) else { return None };
+                Some((param, sig, sig.input(param)?))
+            });
+            if let Some((param32, own_sig, in_slots)) = owner_input {
+                if in_slots.len() == to_usize(val_len)
+                    && self.npos(t, closure)? == val_len
+                    && self.capture_input_matches(self.sig_declared(own_sig, param32, closure)?, t, closure)?
+                {
+                    for (j, &reg) in in_slots.iter().enumerate() {
+                        if matches!(reg, Region::Static | Region::Param(_)) {
+                            let cap_o = self.origs[to_usize(val_start) + j];
+                            let u = self.universal(reg);
+                            self.b.known(cap_o, u);
+                            self.b.known(u, cap_o);
+                        }
                     }
                 }
             }
-            value_at += (made - first) - u32::from(by_value_env);
+            let Some(width) = (made - first).checked_sub(u32::from(by_value_env)) else { return self.refuse(Form::Malformed, closure) };
+            let Some(next) = value_at.checked_add(width) else { return self.refuse(Form::Bound, closure) };
+            value_at = next;
             self.vars.push(l);
         }
         if let Ok(outlives) = self.facts.regions().outlives(self.body.owner) {
             for &ov in outlives {
-                if let blaze_typeck::region_facts::Outlives::Region { long, short } = ov
-                    && matches!(long, Region::Static | Region::Param(_))
+                let blaze_typeck::region_facts::Outlives::Region { long, short } = ov else { continue };
+                if matches!(long, Region::Static | Region::Param(_))
                     && matches!(short, Region::Static | Region::Param(_))
                 {
                     let ol = self.universal(long);
@@ -605,8 +609,9 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         };
         let mut ranges: Vec<(u32, u32), A> = Vec::new_in(self.alloc);
         for l in 0..=self.nargs {
-            let (start, len) = self.local_origs[to_usize(l)];
-            let t = self.local_ty[to_usize(l)];
+            let (Some(&(start, len)), Some(&t)) = (self.local_origs.get(to_usize(l)), self.local_ty.get(to_usize(l))) else {
+                return self.refuse(Form::Malformed, closure);
+            };
             self.ref_ranges(t, closure, &mut ranges)?;
             self.signature_record_ref_ranges(start, len, &mut ranges, is_inner_bound, closure)?;
             self.ref_param_implied(t, start, closure)?;
@@ -614,7 +619,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         // The parameters' patterns, bound as a fn body's are.
         for (i, &p) in params.iter().enumerate() {
             let l = Local(1 + nu + to_u32(i));
-            let ty = self.local_ty[to_usize(l.0)];
+            let Some(&ty) = self.local_ty.get(to_usize(l.0)) else { return self.refuse(Form::Malformed, closure) };
             self.bind_argument(p, l, ty)?;
         }
         self.tasks.push(Task::RootEnd(inner));
@@ -911,11 +916,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             SigFrom::Written | SigFrom::Inferred => (None, None),
         };
         let mut owner = 0u32;
-        if matches!(from, SigFrom::FnPtr | SigFrom::Object)
-            && ins.is_none()
-            && outs.is_none()
-            && let Some(ce) = ck.closures.column::<0>().get(row).copied()
-        {
+        let expectation = ck.closures.column::<0>().get(row).copied().filter(|_| {
+            matches!(from, SigFrom::FnPtr | SigFrom::Object) && ins.is_none() && outs.is_none()
+        });
+        if let Some(ce) = expectation {
             if self.let_sig_recorded(ce, from, e) {
                 // `let f: fn(..) -> .. = |..| ..;` or `let f: &dyn Fn*(..) -> .. = &|..| ..;`
                 // (through a type alias, `&mut`, `Box::new`): `blaze-typeck::zir` recorded the
@@ -938,13 +942,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 }
                 return Ok(());
             }
-        }
-        if from == SigFrom::FnPtr
-            && ins.is_none()
-            && outs.is_none()
-            && let Some(ce) = ck.closures.column::<0>().get(row).copied()
-        {
-            if nin == 1 && nout > 0 && self.local_closure_fn_ptr_elided(ce) {
+            if from == SigFrom::FnPtr && nin == 1 && nout > 0 && self.local_closure_fn_ptr_elided(ce) {
                 // A closure coerced to an elided `fn(&T) -> &U` parameter of a local closure
                 // (`let count = |pick: fn(&Tally) -> &AtomicU64| ..; count(|t| &t.field)`): Rust's
                 // lifetime elision binds the single elided input lifetime and every elided output
@@ -963,17 +961,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 // The declared `Args` tuple's elements (or expecting `fn` pointer's input types)
                 // beside the closure's inputs.
                 pairs.clear();
-                if let Some(ds) = declared_list
-                    && ds.len() == inputs.len()
-                {
-                    for (&dk, &ik) in ds.iter().zip(inputs.iter()) {
-                        pairs.push((dk, ik));
-                    }
-                } else if let Some(d) = declared_tuple
-                    && let Ok(PNode::Tuple(_)) = crate::RegionTypes::node(&heads, d)
-                    && let Ok(crate::Kids::List(ds)) = crate::RegionTypes::kids(&heads, d)
-                    && ds.len() == inputs.len()
-                {
+                let declared = declared_list.filter(|ds| ds.len() == inputs.len()).or_else(|| {
+                    let d = declared_tuple?;
+                    let Ok(PNode::Tuple(_)) = crate::RegionTypes::node(&heads, d) else { return None };
+                    let Ok(crate::Kids::List(ds)) = crate::RegionTypes::kids(&heads, d) else { return None };
+                    (ds.len() == inputs.len()).then_some(ds)
+                });
+                if let Some(ds) = declared {
                     for (&dk, &ik) in ds.iter().zip(inputs.iter()) {
                         pairs.push((dk, ik));
                     }
@@ -984,7 +978,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 let ce = ck.closures.column::<0>().get(row).copied();
                 let written_tys = ce.and_then(|ce| {
                     let Expr::Closure { param_tys, .. } = self.body.exprs.get(ce.ix())? else { return None };
-                    self.body.opt_types.get(param_tys.range())
+                    Self::indexed_slice(self.body.opt_types, *param_tys)
                 });
                 for (pi, &t) in inputs.iter().enumerate() {
                     let param_written = written_tys.and_then(|l| l.get(pi)).is_some_and(Option::is_some);
@@ -1065,13 +1059,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             let mut parent = None;
             let (first, extra) = self.expr_parents_of(cur);
             for pe in first.into_iter().chain(extra.iter().map(|&(_, id)| id)) {
-                let expr = &self.body.exprs[pe.ix()];
-                if let Expr::Paren(inner) | Expr::Ref { operand: inner, .. } = *expr
-                    && inner == cur {
+                let Some(&expr) = self.body.exprs.get(pe.ix()) else { return false };
+                if matches!(expr, Expr::Paren(inner) | Expr::Ref { operand: inner, .. } if inner == cur) {
                     parent = Some(pe);
                     break;
-                } else if let Expr::Call { args, .. } = *expr
-                    && self.body.expr_lists.get(args.range()).is_some_and(|es| matches!(es, &[a] if a == cur)) {
+                } else if let Expr::Call { args, .. } = expr {
+                    if !Self::indexed_slice(self.body.expr_lists, args).is_some_and(|es| matches!(es, &[a] if a == cur)) {
+                        continue;
+                    }
                     let boxed = self.expr_ty(pe).is_ok_and(|t| matches!(self.node(t, e), Ok(PNode::Adt(k, _)) if facts.adt(k).is_some_and(|a| a.is_box)));
                     if !boxed {
                         return false;
@@ -1103,7 +1098,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         };
         for expr in self.body.exprs.iter() {
             let Expr::Call { callee, args } = *expr else { continue };
-            let Some(es) = self.body.expr_lists.get(args.range()) else { continue };
+            let Some(es) = Self::indexed_slice(self.body.expr_lists, args) else { continue };
             let Some(arg_i) = es.iter().position(|&a| unwrap_parens(a) == ce) else { continue };
             let Some(&Expr::Local(pat)) = self.body.exprs.get(unwrap_parens(callee).ix()) else { continue };
             for stmt in self.body.stmts.iter() {
@@ -1114,7 +1109,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 }
                 let init = unwrap_parens(init);
                 let Some(Expr::Closure { param_tys, .. }) = self.body.exprs.get(init.ix()) else { continue };
-                let Some(written) = self.body.opt_types.get(param_tys.range()) else { continue };
+                let Some(written) = Self::indexed_slice(self.body.opt_types, *param_tys) else { continue };
                 if written.get(arg_i).and_then(|o| *o).is_none() {
                     continue;
                 }
@@ -1221,19 +1216,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
 
         let facts: &'b F = self.facts;
         let mut found: Option<(PTy, &'b [Region], u32)> = None;
-        if let Some((pe, operand)) = site
-            && let Some(expr) = self.body.exprs.get(pe.ix())
-        {
+        if let Some((pe, operand)) = site {
+            let expr = self.body.exprs.get(pe.ix())?;
             match *expr {
                 Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
-                    if let Some(fs) = self.body.field_inits.get(fields.range())
-                        && let Some(f) = self.operand_index(operand).and_then(|i| fs.get(i))
-                        && let Some((adt, variant)) = self.struct_variant(pe)
-                        && let Some(fi) = self.facts.field(adt, variant, f.name)
-                        && let Ok(col) = facts.regions().field(adt, variant, fi)
-                    {
-                        found = Some((col.ty(), col.as_slice(), 0));
-                    }
+                    let fs = Self::indexed_slice(self.body.field_inits, fields)?;
+                    let f = fs.get(self.operand_index(operand)?)?;
+                    let (adt, variant) = self.struct_variant(pe)?;
+                    let fi = self.facts.field(adt, variant, f.name)?;
+                    let Ok(col) = facts.regions().field(adt, variant, fi) else { return None };
+                    found = Some((col.ty(), col.as_slice(), 0));
                 }
                 Expr::Call { callee, .. } => {
                     if let Some(arg_i) = self.operand_index(operand) {
@@ -1244,13 +1236,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                                 }
                             }
                             Some(Def::Fn(item)) => {
-                                if let Ok(sig) = facts.sig(item)
-                                    && let Some(in_slots) = sig.input(to_u32(arg_i))
-                                    && let Ok(in_ty) = self.sig_declared(sig, to_u32(arg_i), e)
-                                {
-                                    let binder = self.fn_sig_param_binder(sig, to_u32(arg_i), heads);
-                                    found = Some((in_ty, in_slots, binder));
-                                }
+                                let Ok(sig) = facts.sig(item) else { return None };
+                                let Ok(param_i) = u32::try_from(arg_i) else { return None };
+                                let in_slots = sig.input(param_i)?;
+                                let Ok(in_ty) = self.sig_declared(sig, param_i, e) else { return None };
+                                let binder = self.fn_sig_param_binder(sig, param_i, heads);
+                                found = Some((in_ty, in_slots, binder));
                             }
                             Some(Def::Const(_) | Def::Static(..) | Def::Adt(_) | Def::Trait(_) | Def::TyParam(_)
                             | Def::Prim(_) | Def::SelfTy | Def::Alias(_)) | None => {}
@@ -1259,15 +1250,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 }
                 Expr::MethodCall { .. } => {
                     if let Some(arg_i) = self.operand_index(operand) {
-                        let param_i = to_u32(arg_i + 1);
-                        if let Some((item, _)) = self.callee_of(pe)
-                            && let Ok(sig) = facts.sig(item)
-                            && let Some(in_slots) = sig.input(param_i)
-                            && let Ok(in_ty) = self.sig_declared(sig, param_i, e)
-                        {
-                            let binder = self.fn_sig_param_binder(sig, param_i, heads);
-                            found = Some((in_ty, in_slots, binder));
-                        }
+                        let Ok(param_i) = u32::try_from(arg_i.checked_add(1)?) else { return None };
+                        let (item, _) = self.callee_of(pe)?;
+                        let Ok(sig) = facts.sig(item) else { return None };
+                        let in_slots = sig.input(param_i)?;
+                        let Ok(in_ty) = self.sig_declared(sig, param_i, e) else { return None };
+                        let binder = self.fn_sig_param_binder(sig, param_i, heads);
+                        found = Some((in_ty, in_slots, binder));
                     }
                 }
                 Expr::Missing | Expr::Lit(..) | Expr::Local(..) | Expr::Path(..) | Expr::Paren(..)
@@ -1292,10 +1281,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let mut in_len = 0usize;
         for &k in in_kids {
             let Ok(c) = heads.count(k) else { return None };
-            in_len += c.len();
+            in_len = in_len.checked_add(c.len())?;
         }
         let Ok(out_c) = heads.count(out_kid) else { return None };
-        if in_len + out_c.len() != fn_slots.len() {
+        if in_len.checked_add(out_c.len())? != fn_slots.len() {
             return None;
         }
         let (in_slots, out_slots) = fn_slots.split_at_checked(in_len)?;
@@ -1307,8 +1296,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let def = self.expr_def(expr)?;
         if let Def::Ctor { adt, variant, .. } = def {
             Some((adt, variant))
-        } else if let Def::Adt(adt) = def && self.facts.adt(adt).is_some_and(|a| !a.is_enum) {
-            Some((adt, 0))
+        } else if let Def::Adt(adt) = def {
+            (!self.facts.adt(adt)?.is_enum).then_some((adt, 0))
         } else {
             None
         }
@@ -1357,39 +1346,37 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             if !visited_wrap.insert(cur) {
                 break;
             }
-            if let Ok(adj) = self.adjusted_ty(cur)
-                && let Ok(Some(d)) = self.peel_body_dyn_path(adj, &mut path, e)
-            {
-                want_dyn = Some(d);
-                break;
+            if let Ok(adj) = self.adjusted_ty(cur) {
+                if let Ok(Some(d)) = self.peel_body_dyn_path(adj, &mut path, e) {
+                    want_dyn = Some(d);
+                    break;
+                }
             }
             // Start at the first parent. Shared expressions may have a later parent that
             // qualifies as a wrapper even when their first parent does not.
             let (first, extra) = self.expr_parents_of(cur);
             let mut next = None;
             for pe in first.into_iter().chain(extra.iter().map(|&(_, id)| id)) {
-                let expr = self.body.exprs[pe.ix()];
-                if let Expr::Paren(inner) | Expr::Ref { operand: inner, .. } | Expr::Cast { operand: inner, .. } = expr
-                    && inner == cur
-                {
+                let expr = *self.body.exprs.get(pe.ix())?;
+                if matches!(expr, Expr::Paren(inner) | Expr::Ref { operand: inner, .. } | Expr::Cast { operand: inner, .. } if inner == cur) {
                     next = Some(pe);
                     break;
                 }
                 let Expr::Call { callee, args } = expr else { continue };
-                if self.body.expr_lists.get(args.range()) != Some(&[cur][..]) {
+                if Self::indexed_slice(self.body.expr_lists, args) != Some(&[cur][..]) {
                     continue;
                 }
                 if matches!(self.expr_def(callee), Some(Def::Ctor { .. })) {
                     next = Some(pe);
                     break;
                 }
-                if let Some(item) = self.call_item(pe, callee)
-                    && let Ok(sig) = facts.sig(item)
-                    && let Ok(in_ty) = self.sig_declared(sig, 0, e)
-                    && let Ok(PNode::Param(p)) = self.head_node(in_ty, e)
-                    && let Ok(out_ty) = self.sig_declared(sig, sig.inputs(), e)
-                    && let Ok(PNode::Adt(k, _)) = self.head_node(out_ty, e)
-                    && facts.adt(k).is_some_and(|a| a.is_box || a.lifetimes == 0)
+                let Some(item) = self.call_item(pe, callee) else { continue };
+                let Ok(sig) = facts.sig(item) else { continue };
+                let Ok(in_ty) = self.sig_declared(sig, 0, e) else { continue };
+                let Ok(PNode::Param(p)) = self.head_node(in_ty, e) else { continue };
+                let Ok(out_ty) = self.sig_declared(sig, sig.inputs(), e) else { continue };
+                let Ok(PNode::Adt(k, _)) = self.head_node(out_ty, e) else { continue };
+                if facts.adt(k).is_some_and(|a| a.is_box || a.lifetimes == 0)
                     && self.find_unique_param_path(out_ty, p, heads, &mut path, e)
                 {
                     next = Some(pe);
@@ -1435,7 +1422,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             let (pe, expr) = parent?;
             match expr {
                 Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
-                    let f = self.body.field_inits.get(fields.range())?.get(self.operand_index(walk_cur)?)?;
+                    let f = Self::indexed_slice(self.body.field_inits, fields)?.get(self.operand_index(walk_cur)?)?;
                     let (adt, variant) = self.struct_variant(pe)?;
                     let fi = facts.field(adt, variant, f.name)?;
                     let col = facts.regions().field(adt, variant, fi).ok()?;
@@ -1447,7 +1434,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     Self::replace_path_prefix(&mut path, &[DynPathStep::AdtArg(param)], rem);
                 }
                 Expr::Call { args, .. } | Expr::MethodCall { args, .. } => {
-                    let es = self.body.expr_lists.get(args.range())?;
+                    let es = Self::indexed_slice(self.body.expr_lists, args)?;
                     let arg_i = self.operand_index(walk_cur)?;
                     let (item, receiver) = if let Expr::Call { callee, .. } = expr {
                         if let Some(Def::Ctor { adt, variant, .. }) = self.expr_def(callee) {
@@ -1468,7 +1455,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         return None;
                     };
                     let sig = facts.sig(item).ok()?;
-                    let param_i = arg_i + usize::from(receiver.is_some());
+                    let param_i = arg_i.checked_add(usize::from(receiver.is_some()))?;
                     let input = to_u32(param_i);
                     let in_slots = sig.input(input)?;
                     let in_ty = self.sig_declared(sig, input, e).ok()?;
@@ -1490,7 +1477,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             continue;
                         }
                         let keep = path.len().saturating_sub(rem);
-                        let mut sibling = Vec::with_capacity_in(keep + prefix.len(), self.alloc);
+                        let mut sibling = Vec::with_capacity_in(keep.checked_add(prefix.len())?, self.alloc);
                         sibling.extend_from_slice(&path[..keep]);
                         Self::replace_path_prefix(&mut sibling, &prefix, 0);
                         if let Ok(Some(m)) = self.trace_dyn_path(other, sibling, None, heads, want_dyn, e) {
@@ -1553,7 +1540,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             let Some((bslots, after)) = rest.split_at_checked(bc.len()) else { return None };
             rest = after;
             let Ok(node) = heads.node(bound) else { continue };
-            if let PNode::ExTrait(tr, _) = node && facts.is_fn_trait(tr) {
+            if let PNode::ExTrait(tr, _) = node {
+                if !facts.is_fn_trait(tr) { continue }
                 let Ok(kids) = heads.kids(bound) else { continue };
                 let Some(tup) = kids.get(0) else { continue };
                 let Ok(PNode::Tuple(_)) = heads.node(tup) else { continue };
@@ -1566,7 +1554,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     return None;
                 }
                 args_match = Some((tup, bslots));
-            } else if let PNode::ExProj { trait_: tr, name, term, .. } = node && facts.is_fn_trait(tr) && name == out_name {
+            } else if let PNode::ExProj { trait_: tr, name, term, .. } = node {
+                if !facts.is_fn_trait(tr) || name != out_name { continue }
                 let Ok(tc) = heads.count(term) else { return None };
                 let tn = tc.len();
                 let Some(oslots) = bslots.get(bslots.len().saturating_sub(tn)..) else { return None };
@@ -1645,7 +1634,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         }
         let Ok(unadjusted) = self.expr_ty(expr) else { return false };
         let targets = self.ck.adjusts.column::<2>();
-        for offset in 0..hi - lo {
+        let Some(width) = hi.checked_sub(lo) else { return false };
+        for offset in 0..width {
             let idx = if reverse { hi - 1 - offset } else { lo + offset };
             let (Some(&kind), Some(&after)) = (self.ck.adjusts.column::<1>().get(idx), targets.get(idx)) else {
                 return false;
@@ -1673,7 +1663,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         DynPathStep::RefInner
                     } else if let PNode::Ptr(..) = node {
                         DynPathStep::PtrInner
-                    } else if let PNode::Adt(k, _) = node && self.facts.adt(k).is_some_and(|a| a.is_box) {
+                    } else if matches!(node, PNode::Adt(k, _) if self.facts.adt(k).is_some_and(|a| a.is_box)) {
                         DynPathStep::AdtArg(0)
                     } else {
                         return false;
@@ -1696,18 +1686,19 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     } else {
                         (DynPathStep::ArrayElem, DynPathStep::SliceElem)
                     };
-                    if let (Ok(PNode::Ref(_, bi)), Ok(PNode::Ref(_, ai))) = (self.node(before, e), self.node(after, e))
-                        && matches!(self.node(bi, e), Ok(PNode::Array(..)))
-                        && matches!(self.node(ai, e), Ok(PNode::Slice(_)))
-                        && path.last() == Some(&DynPathStep::RefInner)
-                        && let Some(index) = path.len().checked_sub(2)
-                        && let Some(slot) = path.get_mut(index)
-                        && *slot == from
+                    let (Ok(PNode::Ref(_, bi)), Ok(PNode::Ref(_, ai))) = (self.node(before, e), self.node(after, e)) else {
+                        return false;
+                    };
+                    if !matches!(self.node(bi, e), Ok(PNode::Array(..)))
+                        || !matches!(self.node(ai, e), Ok(PNode::Slice(_)))
+                        || path.last() != Some(&DynPathStep::RefInner)
                     {
-                        *slot = to;
-                    } else {
                         return false;
                     }
+                    let Some(index) = path.len().checked_sub(2) else { return false };
+                    let Some(slot) = path.get_mut(index) else { return false };
+                    if *slot != from { return false }
+                    *slot = to;
                 }
                 AdjustKind::NeverToAny | AdjustKind::ReifyFnPointer | AdjustKind::ClosureFnPointer
                 | AdjustKind::UnsafeFnPointer | AdjustKind::UnionInject { .. } | AdjustKind::UnionWiden
@@ -1809,35 +1800,34 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             stack.push(Work::Enter(inner, Some(PatStep::Ref)));
                         }
                         Pat::Tuple { elems, .. } => {
-                            if let Some(es) = self.body.pat_lists.get(elems.range()) {
+                            if let Some(es) = Self::indexed_slice(self.body.pat_lists, elems) {
                                 for (j, &sp) in es.iter().enumerate().rev() {
                                     stack.push(Work::Enter(sp, Some(PatStep::Tuple(to_u32(j)))));
                                 }
                             }
                         }
                         Pat::Slice { elems, .. } => {
-                            if let Some(es) = self.body.pat_lists.get(elems.range()) {
+                            if let Some(es) = Self::indexed_slice(self.body.pat_lists, elems) {
                                 for &sp in es.iter().rev() {
                                     stack.push(Work::Enter(sp, Some(PatStep::Slice(pid))));
                                 }
                             }
                         }
                         Pat::TupleStruct { elems, rest, .. } => {
-                            let Some(es) = self.body.pat_lists.get(elems.range()) else { return self.refuse_pat(Form::Malformed, pid) };
+                            let Some(es) = Self::indexed_slice(self.body.pat_lists, elems) else { return self.refuse_pat(Form::Malformed, pid) };
                             let Ok((adt, variant)) = self.variant_of(pid) else { return Ok(None) };
                             let Some(n) = self.facts.field_count(adt, variant) else { return Ok(None) };
                             if es.len() > to_usize(n) {
                                 return self.refuse_pat(Form::Malformed, pid);
                             }
                             for (j, &sp) in es.iter().enumerate().rev() {
-                                let fi = crate::lower::field_index(j, es.len(), to_usize(n), rest);
+                                let Some(fi) = crate::lower::field_index(j, es.len(), to_usize(n), rest) else { return self.refuse_pat(Form::Malformed, pid) };
                                 stack.push(Work::Enter(sp, Some(PatStep::AdtField { pat: pid, adt, variant, field: fi })));
                             }
                         }
                         Pat::Struct { fields, .. } => {
-                            if let Some(fs) = self.body.field_pats.get(fields.range())
-                                && let Ok((adt, variant)) = self.variant_of(pid)
-                            {
+                            if let Some(fs) = Self::indexed_slice(self.body.field_pats, fields) {
+                                let Ok((adt, variant)) = self.variant_of(pid) else { continue };
                                 for f in fs.iter().rev() {
                                     if let Some(fi) = self.facts.field(adt, variant, f.name) {
                                         stack.push(Work::Enter(f.pat, Some(PatStep::AdtField { pat: pid, adt, variant, field: fi })));
@@ -1921,8 +1911,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         let mut reached = false;
                         for _ in 0..MOST_POSITIONS {
                             let node = self.node(bt, e)?;
-                            if let PNode::Adt(k, _) = node
-                                && k == adt {
+                            if matches!(node, PNode::Adt(k, _) if k == adt) {
                                 reached = true;
                                 break;
                             } else if let PNode::Ref(_, inner) = node {
@@ -1968,17 +1957,17 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 | Expr::TupleField { base: i, .. }
                 | Expr::Index { base: i, .. } => stack.push(i),
                 Expr::Tuple { elems } | Expr::Array { elems } => {
-                    if let Some(es) = self.body.expr_lists.get(elems.range()) {
+                    if let Some(es) = Self::indexed_slice(self.body.expr_lists, elems) {
                         stack.extend_from_slice(es);
                     }
                 }
                 Expr::Call { args, .. } => {
-                    if let Some(es) = self.body.expr_lists.get(args.range()) {
+                    if let Some(es) = Self::indexed_slice(self.body.expr_lists, args) {
                         stack.extend_from_slice(es);
                     }
                 }
                 Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
-                    if let Some(fs) = self.body.field_inits.get(fields.range()) {
+                    if let Some(fs) = Self::indexed_slice(self.body.field_inits, fields) {
                         for f in fs {
                             stack.push(f.expr);
                         }
@@ -2031,18 +2020,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 }
             }
             let Some(&ex) = self.body.exprs.get(cur.ix()) else { continue };
-            if let Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. } = ex
-                && skip_assign != Some(cur) && self.assign_lhs_writes_local(lhs, target)
+            if matches!(ex, Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. }
+                if skip_assign != Some(cur) && self.assign_lhs_writes_local(lhs, target))
             {
                 return true;
             }
-            if let Expr::Ref { mutbl: Mutbl::Mut, operand } = ex
-                && self.assign_lhs_writes_local(operand, target) && !self.mut_ref_expr_is_read_only(cur)
+            if matches!(ex, Expr::Ref { mutbl: Mutbl::Mut, operand }
+                if self.assign_lhs_writes_local(operand, target) && !self.mut_ref_expr_is_read_only(cur))
             {
                 return true;
             }
-            if let Expr::RawRef { mutbl: Mutbl::Mut, operand } = ex
-                && self.assign_lhs_writes_local(operand, target)
+            if matches!(ex, Expr::RawRef { mutbl: Mutbl::Mut, operand }
+                if self.assign_lhs_writes_local(operand, target))
             {
                 return true;
             }
@@ -2077,7 +2066,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             let mut rows = Vec::new_in(self.alloc);
             for (ix, &expr) in self.body.exprs.iter().enumerate() {
                 let Expr::Block { stmts, .. } = expr else { continue };
-                let Some(ss) = self.body.stmt_lists.get(stmts.range()) else { continue };
+                let Some(ss) = Self::indexed_slice(self.body.stmt_lists, stmts) else { continue };
                 for (i, &s) in ss.iter().enumerate() {
                     let Some(&st) = self.body.stmts.get(s.ix()) else { continue };
                     let child = match st {
@@ -2100,7 +2089,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     fn discarded_in_block(&self, top: ExprId) -> bool {
         use blaze_typeck::{Pat, Stmt};
         for &(_, _, s) in self.block_uses(top) {
-            match self.body.stmts[s.ix()] {
+            let Some(&stmt) = self.body.stmts.get(s.ix()) else { return false };
+            match stmt {
                 Stmt::Expr { .. } => return true,
                 Stmt::Let { pat, .. } if matches!(self.body.pats.get(pat.ix()), Some(Pat::Wild)) => return true,
                 Stmt::Let { .. } | Stmt::Item => {}
@@ -2112,7 +2102,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     fn block_binding(&self, top: ExprId) -> Option<PatId> {
         use blaze_typeck::{Pat, Stmt};
         for &(_, _, s) in self.block_uses(top) {
-            if let Stmt::Let { pat, .. } = self.body.stmts[s.ix()] {
+            if let Stmt::Let { pat, .. } = *self.body.stmts.get(s.ix())? {
                 return matches!(self.body.pats.get(pat.ix()), Some(Pat::Bind { .. })).then_some(pat);
             }
         }
@@ -2256,11 +2246,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     /// poll the deferred body.
     fn deferred_use_never_executes(&self, use_e: ExprId) -> bool {
         let Some((top, parent, pex)) = self.enclosing_use(use_e) else { return false };
-        if let Expr::Block { tail, .. } = pex && tail != Some(top) {
+        if matches!(pex, Expr::Block { tail, .. } if tail != Some(top)) {
             self.discarded_in_block(top)
-        } else if let Expr::Call { callee, args } = pex
-            && self.body.expr_lists.get(args.range()) == Some(&[top]) {
-            self.call_is_parametric_sink(parent, callee, use_e, top)
+        } else if let Expr::Call { callee, args } = pex {
+            Self::indexed_slice(self.body.expr_lists, args) == Some(&[top])
+                && self.call_is_parametric_sink(parent, callee, use_e, top)
         } else {
             false
         }
@@ -2385,13 +2375,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     if let Expr::Call { callee, .. } | Expr::MethodCall { receiver: callee, .. } = ex {
                         set(callee, u32::MAX);
                     }
-                    if let Some(es) = body.expr_lists.get(args.range()) {
+                    if let Some(es) = Self::indexed_slice(body.expr_lists, args) {
                         for (i, &arg) in es.iter().enumerate() {
                             set(arg, to_u32(i));
                         }
                     }
                 } else if let Expr::Struct { fields, base, .. } | Expr::Record { fields, base } = ex {
-                    if let Some(fs) = body.field_inits.get(fields.range()) {
+                    if let Some(fs) = Self::indexed_slice(body.field_inits, fields) {
                         for (i, f) in fs.iter().enumerate() {
                             set(f.expr, to_u32(i));
                         }
@@ -2401,7 +2391,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     }
                 } else if let Expr::Match { scrutinee, arms } = ex {
                     set(scrutinee, u32::MAX);
-                    if let Some(rows) = body.arms.get(arms.range()) {
+                    if let Some(rows) = Self::indexed_slice(body.arms, arms) {
                         for (i, arm) in rows.iter().enumerate() {
                             if let Some(g) = arm.guard {
                                 set(g, u32::MAX);
@@ -2490,7 +2480,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     return self.expr_subtree_writes_local(self.body.root, target, skip_assign, skip_use);
                 }
                 Expr::Block { stmts, tail, .. } => {
-                    if let Some(ss) = self.body.stmt_lists.get(stmts.range()) {
+                    if let Some(ss) = Self::indexed_slice(self.body.stmt_lists, stmts) {
                         if tail == Some(child) {
                             for &s in ss {
                                 if self.stmt_writes_local(s, target, skip_assign, skip_use) {
@@ -2565,7 +2555,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             return true;
                         }
                     }
-                    if let Some(es) = self.body.expr_lists.get(elems.range()) {
+                    if let Some(es) = Self::indexed_slice(self.body.expr_lists, elems) {
                         for &el in es {
                             if el == child {
                                 break;
@@ -2577,7 +2567,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     }
                 }
                 Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
-                    if let Some(fs) = self.body.field_inits.get(fields.range()) {
+                    if let Some(fs) = Self::indexed_slice(self.body.field_inits, fields) {
                         for f in fs {
                             if f.expr == child {
                                 break;
@@ -2597,11 +2587,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     if self.expr_subtree_writes_local(scrutinee, target, skip_assign, skip_use) {
                         return true;
                     }
-                    if let Some(as_) = self.body.arms.get(arms.range()) {
+                    if let Some(as_) = Self::indexed_slice(self.body.arms, arms) {
                         for arm in as_ {
                             if arm.body == child
-                                && let Some(g) = arm.guard
-                                && self.expr_subtree_writes_local(g, target, skip_assign, skip_use)
+                                && arm.guard.is_some_and(|g| self.expr_subtree_writes_local(g, target, skip_assign, skip_use))
                             {
                                 return true;
                             }
@@ -2696,14 +2685,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 }
                 Expr::Path(_) => match self.expr_def(cur) {
                     Some(Def::Static(item, _) | Def::Const(item)) => {
-                        if let Ok(sig) = facts.sig(item)
-                            && let Some(out_slots) = sig.output()
-                            && let Ok(out_ty) = self.sig_declared(sig, sig.inputs(), e)
-                        {
-                            let base = self.fn_sig_param_binder(sig, sig.inputs(), heads);
-                            return self.project_head_path(out_ty, out_slots, base, &path, heads, want_dyn, e);
-                        }
-                        return Ok(None);
+                        let Ok(sig) = facts.sig(item) else { return Ok(None) };
+                        let Some(out_slots) = sig.output() else { return Ok(None) };
+                        let Ok(out_ty) = self.sig_declared(sig, sig.inputs(), e) else { return Ok(None) };
+                        let base = self.fn_sig_param_binder(sig, sig.inputs(), heads);
+                        return self.project_head_path(out_ty, out_slots, base, &path, heads, want_dyn, e);
                     }
                     Some(Def::Fn(_) | Def::Ctor { .. } | Def::Adt(_) | Def::Trait(_) | Def::TyParam(_)
                     | Def::Prim(_) | Def::SelfTy | Def::Alias(_)) | None => return Ok(None),
@@ -2763,7 +2749,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
                     let Some(&DynPathStep::AdtArg(param_p)) = path.last() else { return Ok(None) };
                     let Some((adt, variant)) = self.struct_variant(cur) else { return Ok(None) };
-                    let Some(fs) = self.body.field_inits.get(fields.range()) else { return Ok(None) };
+                    let Some(fs) = Self::indexed_slice(self.body.field_inits, fields) else { return Ok(None) };
                     let mut chosen: Option<(ExprId, Vec<DynPathStep, A>)> = None;
                     let mut prefix: Vec<DynPathStep, A> = Vec::new_in(self.alloc);
                     for f in fs {
@@ -2784,7 +2770,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     let (item, source) = if let Expr::Call { callee, args } = expr {
                         if let Some(Def::Ctor { adt, variant, .. }) = self.expr_def(callee) {
                             let Some(&DynPathStep::AdtArg(param_p)) = path.last() else { return Ok(None) };
-                            let Some(es) = self.body.expr_lists.get(args.range()) else { return Ok(None) };
+                            let Some(es) = Self::indexed_slice(self.body.expr_lists, args) else { return Ok(None) };
                             let mut chosen: Option<(ExprId, Vec<DynPathStep, A>)> = None;
                             let mut prefix: Vec<DynPathStep, A> = Vec::new_in(self.alloc);
                             for (j, &arg_e) in es.iter().enumerate() {
@@ -2801,7 +2787,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                             cur = arg_e;
                             continue;
                         }
-                        let only = if let Some(&[arg]) = self.body.expr_lists.get(args.range()) { Some(arg) } else { None };
+                        let only = if let Some(&[arg]) = Self::indexed_slice(self.body.expr_lists, args) { Some(arg) } else { None };
                         (self.call_item(cur, callee), only)
                     } else if let Expr::MethodCall { receiver, .. } = expr {
                         (self.callee_of(cur).map(|(k, _)| k), Some(receiver))
@@ -2827,12 +2813,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     cur = input;
                 }
                 Expr::Match { scrutinee, arms } => {
-                    let Some(arm_list) = self.body.arms.get(arms.range()) else { return Ok(None) };
+                    let Some(arm_list) = Self::indexed_slice(self.body.arms, arms) else { return Ok(None) };
                     let mut live_arm: Option<&blaze_typeck::Arm> = None;
                     for arm in arm_list.iter() {
-                        if let Ok(bt) = self.expr_ty(arm.body)
-                            && matches!(self.node(bt, e), Ok(PNode::Never))
-                        {
+                        if self.expr_ty(arm.body).is_ok_and(|bt| matches!(self.node(bt, e), Ok(PNode::Never))) {
                             continue;
                         }
                         if live_arm.is_some() {
@@ -2841,16 +2825,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         live_arm = Some(arm);
                     }
                     let Some(arm) = live_arm else { return Ok(None) };
-                    if let Expr::Local(v) = self.expr(arm.body)?
-                        && self.pat_contains(arm.pat, v)?
-                    {
-                        match self.trace_pat_bind(arm.pat, v, &mut path, heads, want_dyn, e)? {
-                            Some(Some(m)) => return Ok(Some(m)),
-                            Some(None) => {
-                                cur = scrutinee;
-                                continue;
+                    if let Expr::Local(v) = self.expr(arm.body)? {
+                        if self.pat_contains(arm.pat, v)? {
+                            match self.trace_pat_bind(arm.pat, v, &mut path, heads, want_dyn, e)? {
+                                Some(Some(m)) => return Ok(Some(m)),
+                                Some(None) => {
+                                    cur = scrutinee;
+                                    continue;
+                                }
+                                None => return Ok(None),
                             }
-                            None => return Ok(None),
                         }
                     }
                     cur = arm.body;
@@ -2868,15 +2852,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         match self.trace_pat_bind(param_pat, p, &mut path, heads, want_dyn, e)? {
                             Some(Some(m)) => return Ok(Some(m)),
                             Some(None) => {
-                                if let Ok(param32) = u32::try_from(param_ix)
-                                    && let Ok(own_sig) = facts.sig(self.body.owner)
-                                    && let Some(in_slots) = own_sig.input(param32)
-                                    && let Ok(in_ty) = self.sig_declared(own_sig, param32, e)
-                                {
-                                    let base = self.fn_sig_param_binder(own_sig, param32, heads);
-                                    return self.project_head_path(in_ty, in_slots, base, &path, heads, want_dyn, e);
-                                }
-                                return Ok(None);
+                                let Ok(param32) = u32::try_from(param_ix) else { return Ok(None) };
+                                let Ok(own_sig) = facts.sig(self.body.owner) else { return Ok(None) };
+                                let Some(in_slots) = own_sig.input(param32) else { return Ok(None) };
+                                let Ok(in_ty) = self.sig_declared(own_sig, param32, e) else { return Ok(None) };
+                                let base = self.fn_sig_param_binder(own_sig, param32, heads);
+                                return self.project_head_path(in_ty, in_slots, base, &path, heads, want_dyn, e);
                             }
                             None => return Ok(None),
                         }
@@ -2889,9 +2870,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     }
                     let mut source: Option<(PatId, ExprId)> = None;
                     for stmt in self.body.stmts.iter() {
-                        if let Stmt::Let { pat, ty, init: Some(i), .. } = *stmt
-                            && self.pat_contains(pat, p)?
-                        {
+                        if let Stmt::Let { pat, ty, init: Some(i), .. } = *stmt {
+                            if !self.pat_contains(pat, p)? { continue }
                             if ty.is_some() || source.is_some() {
                                 return Ok(None);
                             }
@@ -2899,14 +2879,14 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         }
                     }
                     for expr in self.body.exprs.iter() {
-                        if let Expr::Let { pat, init } = *expr
-                            && self.pat_contains(pat, p)? {
+                        if let Expr::Let { pat, init } = *expr {
+                            if !self.pat_contains(pat, p)? { continue }
                             if source.is_some() {
                                 return Ok(None);
                             }
                             source = Some((pat, init));
                         } else if let Expr::Match { scrutinee, arms } = *expr {
-                            if let Some(arm_list) = self.body.arms.get(arms.range()) {
+                            if let Some(arm_list) = Self::indexed_slice(self.body.arms, arms) {
                                 for arm in arm_list.iter() {
                                     if self.pat_contains(arm.pat, p)? {
                                         if source.is_some() {
@@ -3026,13 +3006,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 | DynPathStep::ArrayElem | DynPathStep::TupleElem(_) | DynPathStep::AdtArg(_), _) => return Ok(None),
             }
         }
-        if let Ok(PNode::Dynamic(h_preds)) = self.head_node(cur, e)
-            && self.dyn_preds_match(h_preds, want_list, e)?
-        {
-            Ok(Some((cur, cur_slots, cur_binder)))
-        } else {
-            Ok(None)
+        if let Ok(PNode::Dynamic(h_preds)) = self.head_node(cur, e) {
+            if self.dyn_preds_match(h_preds, want_list, e)? {
+                return Ok(Some((cur, cur_slots, cur_binder)));
+            }
         }
+        Ok(None)
     }
 
     /// Walks head-table `head_ty` along outer-to-inner `path`. If a prefix `0..k` lands on
@@ -3465,10 +3444,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 if row.trait_ != trait_ || row.name.is_some() {
                     continue;
                 }
-                if let Some(&first) = self.list(row.args, e)?.first()
-                    && matches!(self.node(first, e)?, PNode::Closure { owner, ordinal: o, .. } if owner == self.body.owner && o == ordinal)
-                {
-                    return Ok(Some(row.args));
+                if let Some(&first) = self.list(row.args, e)?.first() {
+                    if matches!(self.node(first, e)?, PNode::Closure { owner, ordinal: o, .. } if owner == self.body.owner && o == ordinal) {
+                        return Ok(Some(row.args));
+                    }
                 }
                 if fallback.is_none() && row.expr == call_expr {
                     fallback = Some(row.args);
@@ -3606,9 +3585,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         if ambiguous {
             return Ok(None);
         }
-        if let Some((imp, impl_args, _)) = selected_impl
-            && let Ok(assoc_col) = facts.regions().impl_assoc(imp, dn_name)
-        {
+        let selected = selected_impl.and_then(|(imp, args, _)| {
+            let Ok(col) = facts.regions().impl_assoc(imp, dn_name) else { return None };
+            Some((imp, args, col))
+        });
+        if let Some((imp, impl_args, assoc_col)) = selected {
             // Build `Param(p) -> Region` substitution for the impl's own lifetime parameters from
             // `impl_header(imp)` matched against `under` (in case a `Late` region sits in a trait
             // lifetime or Self type argument).
@@ -3801,7 +3782,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             } else {
                 self.node(x, e)?
             };
-            if x_in_heads && let PNode::Param(p) = xn {
+            if let (true, PNode::Param(p)) = (x_in_heads, xn) {
                 match env_args {
                     SigEnv::List(args) => {
                         let Some(&inst) = self.list(args, e)?.get(to_usize(p)) else { return Ok(false) };
@@ -3837,11 +3818,11 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 (PNode::Tuple(xl), PNode::Tuple(yl))
                 | (PNode::Adt(_, xl), PNode::Adt(_, yl))
                 | (PNode::Alias { args: xl, .. }, PNode::Alias { args: yl, .. }) => {
-                    if let (PNode::Adt(a, _), PNode::Adt(b, _)) = (xn, yn) && a != b {
+                    if matches!((xn, yn), (PNode::Adt(a, _), PNode::Adt(b, _)) if a != b) {
                         return Ok(false);
                     }
-                    if let (PNode::Alias { trait_: a, name: an, .. }, PNode::Alias { trait_: b, name: bn, .. }) = (xn, yn)
-                        && (!owner_head || a != b || an != bn)
+                    if matches!((xn, yn), (PNode::Alias { trait_: a, name: an, .. }, PNode::Alias { trait_: b, name: bn, .. })
+                        if (!owner_head || a != b || an != bn))
                     {
                         return Ok(false);
                     }
@@ -3925,7 +3906,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let mut cursor = 0usize;
         for &(d, a) in pairs {
             let Ok(c) = heads.count(d) else { return self.refuse(unaligned(ClosureSigWhy::ColumnUnread), e) };
-            let next = cursor + c.len();
+            let Some(next) = cursor.checked_add(c.len()) else { return self.refuse(Form::Bound, e) };
             if next > s.len() {
                 return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
             }
@@ -3958,7 +3939,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     if ds.len() != as_.len() || self.facts.alias_lifetimes(at_, an_name) != Some(own.get()) {
                         return self.refuse(unaligned(ClosureSigWhy::AdtDiffers), e);
                     }
-                    let own_end = s_lo + own.len();
+                    let Some(own_end) = s_lo.checked_add(own.len()) else { return self.refuse(Form::Bound, e) };
                     let Some(own_slice) = slot_buf.get(s_lo..own_end) else {
                         return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
                     };
@@ -3972,7 +3953,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     let mut pos = own_end;
                     for (&dk, &ak) in ds.iter().zip(as_.iter()) {
                         let Ok(kc) = heads.count(dk) else { return self.refuse(unaligned(ClosureSigWhy::ColumnUnread), e) };
-                        let next = pos + kc.len();
+                        let Some(next) = pos.checked_add(kc.len()) else { return self.refuse(Form::Bound, e) };
                         if next > s_hi {
                             return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
                         }
@@ -4045,7 +4026,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     let Some(&r) = slot_buf.get(s_lo) else {
                         return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
                     };
-                    if s_lo + 1 > s_hi {
+                    if s_lo >= s_hi {
                         return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
                     }
                     out.push(Self::region_sig_slot(r, outer_binder, static_as_static, owner));
@@ -4071,13 +4052,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 | (PNode::Record(..), PNode::Record(_, al))
                 | (PNode::Union(_), PNode::Union(al))
                 | (PNode::Adt(..), PNode::Adt(_, al)) => {
-                    if let (PNode::Adt(dk, _), PNode::Adt(ak, _)) = (dn, an)
-                        && dk != ak
+                    if matches!((dn, an), (PNode::Adt(dk, _), PNode::Adt(ak, _))
+                        if dk != ak)
                     {
                         return self.refuse(unaligned(ClosureSigWhy::AdtDiffers), e);
                     }
-                    if let (PNode::Record(ds, _), PNode::Record(as_, _)) = (dn, an)
-                        && ds != as_
+                    if matches!((dn, an), (PNode::Record(ds, _), PNode::Record(as_, _))
+                        if ds != as_)
                     {
                         return self.refuse(unaligned(ClosureSigWhy::AdtDiffers), e);
                     }
@@ -4088,12 +4069,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     if ds.len() != as_.len() {
                         return self.refuse(unaligned(ClosureSigWhy::AdtDiffers), e);
                     }
-                    if let PNode::Adt(ak, _) = an
-                        && self.adt_facts(ak, e)?.lifetimes != own.get()
+                    if matches!(an, PNode::Adt(ak, _)
+                        if self.adt_facts(ak, e)?.lifetimes != own.get())
                     {
                         return self.refuse(unaligned(ClosureSigWhy::AdtDiffers), e);
                     }
-                    let own_end = s_lo + own.len();
+                    let Some(own_end) = s_lo.checked_add(own.len()) else { return self.refuse(Form::Bound, e) };
                     let Some(own_slice) = slot_buf.get(s_lo..own_end) else {
                         return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
                     };
@@ -4107,7 +4088,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     let mut pos = own_end;
                     for (&dk, &ak) in ds.iter().zip(as_.iter()) {
                         let Ok(kc) = heads.count(dk) else { return self.refuse(unaligned(ClosureSigWhy::ColumnUnread), e) };
-                        let next = pos + kc.len();
+                        let Some(next) = pos.checked_add(kc.len()) else { return self.refuse(Form::Bound, e) };
                         if next > s_hi {
                             return self.refuse(unaligned(ClosureSigWhy::SlotsShort), e);
                         }
@@ -4152,9 +4133,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let Some(blaze_typeck::Def::Fn(k)) = self.expr_def(expr) else {
             return self.refuse(Form::ClosureClauseUnread { nth }, e);
         };
-        let g = if let Ok(t) = self.expr_ty(expr)
-            && let Ok(PNode::FnDef(_, args)) = self.node(t, e)
-        {
+        let g = if let Ok(PNode::FnDef(_, args)) = self.expr_ty(expr).and_then(|t| self.node(t, e)) {
             Some(args)
         } else {
             None
@@ -4307,15 +4286,16 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             } else {
                 (Some(dest), to_usize(self.npos(output, e)?))
             };
-            let Some(part) = slots.get(at..at + n) else { return self.refuse(Form::Malformed, e) };
+            let Some(next) = at.checked_add(n) else { return self.refuse(Form::Bound, e) };
+            let Some(part) = slots.get(at..next) else { return self.refuse(Form::Malformed, e) };
             let binds = part.iter().any(|s| !matches!(s, SigSlot::Late(None)));
             if let (Some(p), true) = (place, binds) {
                 let s = self.info(p);
                 if !s.exact || to_usize(s.len) != n || s.start.checked_add(s.len).is_none_or(|end| to_usize(end) > self.origs.len()) {
                     return self.refuse(Form::ClosureCallUnaligned { arg: to_u32(i) }, e);
                 }
-                for j in 0..n {
-                    let target = match slots[at + j] {
+                for (j, &slot) in part.iter().enumerate() {
+                    let target = match slot {
                         SigSlot::Owner(k) if k < nsig => self.origs[to_usize(base + k)],
                         SigSlot::Owner(_) => return self.refuse(Form::Malformed, e),
                         SigSlot::Static => self.universal(Region::Static),
@@ -4337,7 +4317,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     self.b.subset(target, here);
                 }
             }
-            at += n;
+            at = next;
         }
         if at != slots.len() {
             return self.refuse(Form::Malformed, e);
@@ -4439,7 +4419,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         for r in written {
             targets.push(self.instance(inst, r));
         }
-        let Some(&anchor) = targets.first() else { return Ok(()) };
+        let Some((&anchor, rest)) = targets.split_first() else { return Ok(()) };
         if targets.len() > 1 || (multiple && ncap + nsig > 1) {
             self.coarse_step(Form::Unified { why: crate::lower::Unified::ClosureSigTies }, e);
         }
@@ -4449,7 +4429,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             self.b.subset(anchor, o);
             self.b.subset(o, anchor);
         }
-        for &t in &targets[1..] {
+        for &t in rest {
             self.b.subset(anchor, t);
             self.b.subset(t, anchor);
         }
@@ -4549,11 +4529,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
             let Some(dk) = tkids.get(to_u32(i)) else { return Ok(false) };
             let Ok(dc) = crate::RegionTypes::count(&heads, dk) else { return Ok(false) };
             let dn = to_usize(dc.get());
-            let Some(dslice) = decl_tup_slots.get(d_off..d_off + dn) else { return Ok(false) };
-            d_off += dn;
+            let Some(d_end) = d_off.checked_add(dn) else { return Ok(false) };
+            let Some(dslice) = decl_tup_slots.get(d_off..d_end) else { return Ok(false) };
+            d_off = d_end;
             let cn = to_usize(self.npos(act_in, e)?);
-            work.push((dk, dslice, act_in, c_off, c_off + cn));
-            c_off += cn;
+            let Some(c_end) = c_off.checked_add(cn) else { return Ok(false) };
+            work.push((dk, dslice, act_in, c_off, c_end));
+            c_off = c_end;
         }
         if d_off != decl_tup_slots.len() || c_off != to_usize(nin) {
             return Ok(false);
@@ -4603,7 +4585,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                     }
                 }
                 (PNode::Ref(_, di), PNode::Ref(_, ai)) => {
-                    let Some(&r0) = dslots.first() else { return Ok(false) };
+                    let Some((&r0, rest)) = dslots.split_first() else { return Ok(false) };
                     if let Some(&SigSlot::Owner(k)) = slice.first() {
                         if k >= nsig {
                             return Ok(false);
@@ -4616,7 +4598,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         pairs.push((k, t));
                         seen[to_usize(k)] = seen[to_usize(k)].saturating_add(1);
                     }
-                    work.push((di, &dslots[1..], ai, clo + 1, chi));
+                    work.push((di, rest, ai, clo + 1, chi));
                 }
                 (PNode::Ptr(_, di), PNode::Ptr(_, ai))
                 | (PNode::Slice(di), PNode::Slice(ai))
@@ -4636,11 +4618,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         let Some(dk) = dkids.get(to_u32(i)) else { return Ok(false) };
                         let Ok(dc) = crate::RegionTypes::count(&heads, dk) else { return Ok(false) };
                         let dn = to_usize(dc.get());
-                        let Some(ds) = dslots.get(doff..doff + dn) else { return Ok(false) };
-                        doff += dn;
+                        let Some(d_end) = doff.checked_add(dn) else { return Ok(false) };
+                        let Some(ds) = dslots.get(doff..d_end) else { return Ok(false) };
+                        doff = d_end;
                         let cn = to_usize(self.npos(ak, e)?);
-                        work.push((dk, ds, ak, coff, coff + cn));
-                        coff += cn;
+                        let Some(c_end) = coff.checked_add(cn) else { return Ok(false) };
+                        work.push((dk, ds, ak, coff, c_end));
+                        coff = c_end;
                     }
                     if doff != dslots.len() || coff != chi {
                         return Ok(false);
@@ -4676,11 +4660,13 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         let Some(dk_ty) = dkids.get(to_u32(i)) else { return Ok(false) };
                         let Ok(dc) = crate::RegionTypes::count(&heads, dk_ty) else { return Ok(false) };
                         let dn = to_usize(dc.get());
-                        let Some(ds) = dslots.get(doff..doff + dn) else { return Ok(false) };
-                        doff += dn;
+                        let Some(d_end) = doff.checked_add(dn) else { return Ok(false) };
+                        let Some(ds) = dslots.get(doff..d_end) else { return Ok(false) };
+                        doff = d_end;
                         let cn = to_usize(self.npos(ak_ty, e)?);
-                        work.push((dk_ty, ds, ak_ty, coff, coff + cn));
-                        coff += cn;
+                        let Some(c_end) = coff.checked_add(cn) else { return Ok(false) };
+                        work.push((dk_ty, ds, ak_ty, coff, c_end));
+                        coff = c_end;
                     }
                     if doff != dslots.len() || coff != chi {
                         return Ok(false);

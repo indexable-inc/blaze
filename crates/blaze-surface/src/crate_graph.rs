@@ -37,7 +37,7 @@ use blaze_own::Alloc;
 
 use crate::scratch::ScratchVec;
 
-use crate::column::RecordBytes;
+use crate::column::{RecordBytes, field_at};
 use crate::kind::Edition;
 
 /// The most crates a graph holds: each bit matrix is `n * n` bits, 8 MiB at this bound.
@@ -48,6 +48,11 @@ pub const MAX_EXTERN_NAME: usize = 255;
 
 /// The most edges a graph holds.
 const MAX_EDGES: usize = 1 << 20;
+
+// The builder checks these limits before packing crate ranks, edge runs and
+// name offsets. The reader's decreasing stack stores crate ranks in u16.
+const _: () = assert!(MAX_CRATES <= u16::MAX as usize);
+const _: () = assert!(MAX_EDGES <= u32::MAX as usize / MAX_EXTERN_NAME);
 
 /// An edition's year, as a crate row holds it.
 const fn year_of(edition: Edition) -> u16 {
@@ -87,8 +92,9 @@ impl CrateIndex {
 
     /// The index at bit `at` of a row of this graph's ([`CrateGraphView::closure_row`],
     /// [`CrateGraphView::dependents_row`]): what a walk over a row gives.
+    /// Positions beyond u32 stay out of range instead of aliasing a valid bit.
     pub const fn of_bit(at: usize) -> CrateIndex {
-        CrateIndex(at as u32)
+        CrateIndex(if at > u32::MAX as usize { u32::MAX } else { at as u32 })
     }
 }
 
@@ -311,7 +317,7 @@ pub(crate) const fn words_for(bits: usize) -> usize {
 /// The slice a field `offset` bytes into a record at `record_at` holds of `len` values at
 /// `target`.
 pub(crate) fn slice_field<T>(record_at: u64, offset: usize, target: u64, len: usize) -> Slice<T> {
-    Slice::between(record_at + offset as u64, target, len)
+    Slice::between(field_at(record_at, offset), target, len)
 }
 
 /// The graph of `crates`, in any order, as one buffer in `alloc`: equal bytes for every order
