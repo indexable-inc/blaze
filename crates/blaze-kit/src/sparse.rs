@@ -93,8 +93,9 @@ impl<I: Id, A: Allocator + Clone> SparseSet<I, A> {
             return Err(overflow(type_name::<Self>(), 0, blaze_int::idx(domain)));
         }
         let ids = blaze_int::idx(domain);
-        let mut bits = Vec::try_with_capacity_in(ids.div_ceil(64), alloc.clone())?;
-        bits.resize(ids.div_ceil(64), 0);
+        let words = ids / 64 + usize::from(ids % 64 != 0);
+        let mut bits = Vec::try_with_capacity_in(words, alloc.clone())?;
+        bits.resize(words, 0);
         let mut pos = Vec::try_with_capacity_in(ids, alloc.clone())?;
         pos.resize(ids, 0);
         Ok(SparseSet { dense: Vec::new_in(alloc), bits, pos, head: 0, live: 0, _id: PhantomData })

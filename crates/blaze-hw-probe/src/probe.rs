@@ -566,7 +566,7 @@ fn median_ps(slice: &[(u64, u64)]) -> u64 {
     vals.sort_unstable();
     let Some(&upper) = vals.get(n / 2) else { return 1 };
     let lower = vals.get(n.saturating_sub(1) / 2).copied().unwrap_or(upper);
-    lower.midpoint(upper)
+    lower + (upper - lower) / 2
 }
 
 fn dedup_by_first_min<K: Copy + Eq>(sorted: &mut [(K, u64)]) -> usize {
@@ -691,9 +691,9 @@ using alloc: blaze_own::Alloc<'_> {
             ProbeKind::BandwidthSweep { working_set_bytes, stride_bytes } => {
                 let words = ((working_set_bytes / 8) as usize).clamp(8, buf.len());
                 let step = ((stride_bytes / 8) as usize).max(1);
-                let touches_per_pass = words.div_ceil(step).max(1);
+                let touches_per_pass = crate::ceil_div(words, step);
                 let target_touches: usize = 262_144;
-                let passes = target_touches.div_ceil(touches_per_pass).clamp(1, 1024);
+                let passes = crate::ceil_div(target_touches, touches_per_pass).clamp(1, 1024);
 
                 let mut acc: u64 = 0;
                 let start = Instant::now();

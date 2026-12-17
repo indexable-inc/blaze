@@ -283,6 +283,60 @@ fn unmatched_openers_preserve_text_and_allow_other_inline_styles() {
 }
 
 #[test]
+fn manifest_previews_share_layout_and_keep_toml_value_types() {
+    let toml = r#"
+[package]
+name = "app"
+released = 2026-10-01
+tags = ["a", "b"]
+revision = -2
+ratio = 1.5
+publish = false
+[dependencies]
+local = { path = "../lib" }
+pinned = { version = "2" }
+shared = { workspace = true }
+"#;
+    let json = r#"{
+        "package": {"name":"app","released":"2026-10-01","tags":["a","b"],
+                    "revision":-2,"ratio":1.5,"publish":false},
+        "dependencies": {"local":{"path":"../lib"},"pinned":{"version":"2"},"shared":{"workspace":true}}
+    }"#;
+    for (name, text) in [("Cargo.toml", toml), ("package.json", json)] {
+        let doc = preview(name, text.as_bytes());
+        let PreviewBody::KeyValues(kv) = &doc.body else { panic!("expected manifest") };
+        assert!(kv.pairs.iter().map(|(_, value)| value.as_str()).eq([
+            "app", "2026-10-01", "[2 items]", "-2", "1.5", "false",
+        ]));
+        let table = kv.table.as_ref().expect("dependencies");
+        assert_eq!(table.total_rows, 3);
+        assert!(table.rows.iter().map(|row| row[1].as_str()).eq(["path: ../lib", "2", "workspace"]));
+    }
+}
+
+#[test]
+fn toml_dependency_cells_bound_retained_capacity() {
+    let long = "λ".repeat(4096);
+    let text = std::format!(
+        "[dependencies]\na = {{ path = \"{long}\" }}\nb = {{ version = \"{long}\" }}"
+    );
+    let heap = blaze_own::testing::heap().alloc();
+    for (width, path, version) in [(0, "", ""), (3, "pa…", "λλ…"), (8, "path: λ…", "λλλλλλλ…")] {
+        let limits = PreviewLimits { max_cell_chars: width, ..PreviewLimits::SHIPPED };
+        let raw = with alloc = heap {
+            build_preview("Cargo.toml", text.as_bytes(), text.len() as u64, limits)
+        };
+        let doc = LinearGuard::new(raw, |doc| doc.drop_with(heap));
+        let PreviewBody::KeyValues(kv) = &doc.body else { panic!("expected manifest") };
+        let rows = &kv.table.as_ref().expect("dependencies").rows;
+        for (cell, expected) in [(&rows[0][1], path), (&rows[1][1], version)] {
+            assert_eq!(cell.as_str(), expected);
+            assert!(cell.capacity() < long.len());
+        }
+    }
+}
+
+#[test]
 fn release_nested_previews_and_rejected_tables() {
     let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
     let erased = blaze_own::Erased::new(&counting);

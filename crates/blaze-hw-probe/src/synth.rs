@@ -10,6 +10,7 @@ use core::fmt;
 
 use blaze_own::{Alloc, cap::Vec};
 
+use crate::ceil_div;
 use crate::profile::{HardwareProfile, MemLevel, NeuralAccelerator};
 
 /// Optimization objective guiding candidate ranking in [`synthesize_schedule`].
@@ -207,7 +208,7 @@ pub fn verify_tile_swizzle(
     swizzle_shift: u8,
 ) -> u16 {
     if bank_count == 0 || word_bytes == 0 || tile_rows == 0 || vec_bytes == 0
-        || !row_bytes.is_multiple_of(vec_bytes) || row_bytes == 0
+        || row_bytes % vec_bytes != 0 || row_bytes == 0
     {
         return u16::MAX;
     }
@@ -237,7 +238,7 @@ pub fn verify_tile_swizzle(
             return u16::MAX;
         }
         let span = 1u64 << target_hi;
-        if tile_bytes < span || !tile_bytes.is_multiple_of(span) {
+        if tile_bytes < span || tile_bytes % span != 0 {
             return u16::MAX;
         }
     }
@@ -350,7 +351,7 @@ impl<'a> SynthContext<'a> {
         let l2 = profile.l2_cache();
         if sram.bandwidth_gb_s == 0 || main_mem.bandwidth_gb_s == 0
             || sram.bank_count == 0 || sram.word_bytes == 0
-            || l2.is_some_and(|cache| cache.bandwidth_gb_s == 0 || cache.capacity_bytes == 0)
+            || matches!(l2, Some(cache) if cache.bandwidth_gb_s == 0 || cache.capacity_bytes == 0)
         {
             return Err(SynthError::InvalidProfile);
         }
@@ -422,7 +423,7 @@ fn build_tile_candidates(align: u32, is_k: bool, preferred: Option<u32>) -> ([u3
         .chain(pool.iter().copied())
         .chain(preferred.filter(|_| !is_k));
     for c in candidates {
-        if align != 0 && c >= align && c.is_multiple_of(align) && !out.contains(&c) {
+        if align != 0 && c >= align && c % align == 0 && !out.contains(&c) {
             let Some(slot) = out.get_mut(len) else { break };
             *slot = c;
             len += 1;
@@ -467,8 +468,8 @@ fn choose_vector_width(tile_k: u32, tile_n: u32, elem_bytes: u8, sram: &MemLevel
     while vec_bytes >= eb {
         if vec_bytes <= max_vec_bytes
             && vec_bytes.is_power_of_two()
-            && row_a.is_multiple_of(vec_bytes)
-            && row_b.is_multiple_of(vec_bytes)
+            && row_a % vec_bytes == 0
+            && row_b % vec_bytes == 0
         {
             return (vec_bytes / eb) as u8;
         }
@@ -558,7 +559,7 @@ fn enumerate_verified(ctx: &SynthContext<'_>, mut visit: impl FnMut(u128, Synthe
                     continue;
                 }
 
-                let max_stages = ctx.problem.k.div_ceil(tk).clamp(1, 4) as u8;
+                let max_stages = ceil_div(ctx.problem.k, tk).clamp(1, 4) as u8;
 
                 for stages in 1u8..=max_stages {
                     let shared_bytes_used = stage_bytes * u64::from(stages);
@@ -596,7 +597,7 @@ fn enumerate_verified(ctx: &SynthContext<'_>, mut visit: impl FnMut(u128, Synthe
                                 // Check per-thread register file capacity for C accumulators + scratch.
                                 let consumer_threads =
                                     u64::from(consumer_warps) * u64::from(ctx.profile.warp_lanes);
-                                let accum_regs = (u64::from(tm) * u64::from(tn)).div_ceil(consumer_threads);
+                                let accum_regs = ceil_div(u64::from(tm) * u64::from(tn), consumer_threads);
                                 if accum_regs + 16 > u64::from(ctx.profile.max_regs_per_thread) {
                                     continue;
                                 }
@@ -669,9 +670,9 @@ fn evaluate_candidate(
     let p = ctx.problem;
     let eb = u64::from(p.elem_bytes);
 
-    let grid_m = u64::from(p.m.div_ceil(tm));
-    let grid_n = u64::from(p.n.div_ceil(tn));
-    let k_iters = u64::from(p.k.div_ceil(tk));
+    let grid_m = u64::from(ceil_div(p.m, tm));
+    let grid_n = u64::from(ceil_div(p.n, tn));
+    let k_iters = u64::from(ceil_div(p.k, tk));
     let num_tiles = grid_m.saturating_mul(grid_n).max(1);
 
     // Padded compute work vs true problem work (penalizes oversized tiles on small-M decode).
@@ -700,7 +701,7 @@ fn evaluate_candidate(
 
     // Wave quantization efficiency across chip compute units.
     let chip_slots = ctx.est_cus.saturating_mul(resident_ctas).max(1);
-    let waves = num_tiles.div_ceil(chip_slots).max(1);
+    let waves = ceil_div(num_tiles, chip_slots).max(1);
     let wave_eff_pct =
         (u128::from(num_tiles).saturating_mul(100) / u128::from(waves.saturating_mul(chip_slots)))
             .clamp(1, 100) as u64;
@@ -742,7 +743,7 @@ fn evaluate_candidate(
         * u128::from(na_tile_eff))
         / 100_000_000)
         .max(1);
-    let compute_ns = total_flops.div_ceil(eff_gflops).max(1);
+    let compute_ns = ceil_div(total_flops, eff_gflops).max(1);
 
     // Memory traffic model: compulsory footprint + tiled re-fetch filtered by L2 cache
     // and boosted by 2D threadgroup L2 tile swizzling across adjacent M-row groups.
@@ -786,12 +787,12 @@ fn evaluate_candidate(
         125
     };
 
-    let main_mem_ns = main_mem_bytes.div_ceil(u128::from(ctx.main_mem.bandwidth_gb_s));
+    let main_mem_ns = ceil_div(main_mem_bytes, u128::from(ctx.main_mem.bandwidth_gb_s));
     let l2_ns = match ctx.l2 {
-        Some(l2) => l2_bytes.div_ceil(u128::from(l2.bandwidth_gb_s)),
+        Some(l2) => ceil_div(l2_bytes, u128::from(l2.bandwidth_gb_s)),
         None => 0,
     };
-    let sram_ns = sram_bytes.div_ceil(u128::from(ctx.sram.bandwidth_gb_s));
+    let sram_ns = ceil_div(sram_bytes, u128::from(ctx.sram.bandwidth_gb_s));
     let mem_ns = ((main_mem_ns + l2_ns / 2 + sram_ns / 4) * vec_penalty_pct) / 100;
 
     // Software pipeline overlap, latency hiding, and prologue/epilogue drain.

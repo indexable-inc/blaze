@@ -1,8 +1,8 @@
 {
   "crate": "blaze-site-gen",
   "status": "clean",
-  "wave": 4,
-  "last_pr": 4079,
+  "wave": 5,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3894,
@@ -41,6 +41,17 @@
         "crates/blaze-site-gen/src/highlight.rs",
         "crates/blaze-site-gen/src/html.rs"
       ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Propagate ECS lookup errors and replace Stage-0-incompatible div_ceil",
+      "mechanism": "Propagated blaze-ecs lookup errors in world/mod.rs and replaced .div_ceil(2) in pages/mod.rs with overflow-safe ceiling division.",
+      "files": [
+        "crates/blaze-site-gen/src/pages/mod.rs",
+        "crates/blaze-site-gen/src/world/mod.rs"
+      ]
     }
   ],
   "open": [
@@ -65,6 +76,7 @@
     "H202 static review only. The generator retains the 32-level inline markup limit and the URL policy for links and font sources. Added HTML and CSS escaping assertions.",
     "H221 static review only. No unordered map or set contributes to output. Pages use declaration order, children use ECS slices, relation targets follow archetype and sparse vector order, and asset hashes consume a fixed input order. No listed Stage-0 traps or finite-enum catchalls remain.",
     "H221 href.rs rejects control encodings, entities and malformed web authorities. html.rs and pages/mod.rs constrain mounts, routes and output names to canonical segments. main.rs validates output directories separately from relative files, skips static links, sorts static files by path, refuses unexpected walk prefixes and reports invalid UTF-8. Filesystem resolution remains delegated to bstd.",
-    "H221 pages/docs.rs escapes status labels and classes, propagates picker lookup errors and refuses document recursion beyond 32 calls. Inline markup already has a 32-level bound. Film JSON escapes HTML delimiters, executable scripts and CSS are external, and custom SVG stays percent-encoded in an image context. Added URL and path assertions without running them."
+    "H221 pages/docs.rs escapes status labels and classes, propagates picker lookup errors and refuses document recursion beyond 32 calls. Inline markup already has a 32-level bound. Film JSON escapes HTML delimiters, executable scripts and CSS are external, and custom SVG stays percent-encoded in an image context. Added URL and path assertions without running them.",
+    "H249 (#4127) aligned blaze-ecs lookup error propagation and removed Stage-0-incompatible div_ceil (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

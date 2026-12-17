@@ -18,6 +18,7 @@
 //! String calls return 0 on success, -1 for a rejected handle, -2 for a bad span, -3 for
 //! invalid UTF-8, -4 for an invalid index or event code, and -5 for allocation failure.
 //! Tick returns 1 to continue, 0 to stop, -1 for a rejected handle or -5 for allocation failure.
+//! Dispatch and tick return -6 for other ECS errors.
 //! Only consume output on success, before the next query, dispatch, tick or free.
 //! Handles are opaque tokens. A host must serialize calls, never reenter, and write
 //! only to live input buffers between calls. Free invalidates every associated span.
@@ -46,6 +47,7 @@ use core::alloc::{AllocError, Allocator, Layout};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
+use blaze_ecs::EcsError;
 use blaze_own::{Alloc, Box as OwnBox, Erased, String as OwnString, Vec as OwnVec};
 
 use crate::state::{EventKind, SearchError, SiteClient};
@@ -258,8 +260,8 @@ unsafe impl Allocator for WasmAlloc {
             if st.bump_end.checked_sub(st.bump_ptr).ok_or(AllocError)? < bytes {
                 // The new range begins on a page boundary. Both the initial
                 // bump pointer and every block size are HEADER_BYTES aligned.
-                let pages = bytes.div_ceil(WASM_PAGE_BYTES).max(4);
-                let (base, end) = grow_pages(pages, bytes).ok_or(AllocError)?;
+                let pages = bytes / WASM_PAGE_BYTES + usize::from(bytes % WASM_PAGE_BYTES != 0);
+                let (base, end) = grow_pages(pages.max(4), bytes).ok_or(AllocError)?;
                 st.bump_ptr = base;
                 st.bump_end = end;
             }
@@ -363,6 +365,11 @@ struct Handle {
 }
 
 impl Handle {
+    fn patch_error(&mut self, error: EcsError) -> i32 {
+        self.output.clear();
+        if let EcsError::Alloc(_) = error { -5 } else { -6 }
+    }
+
     fn dispose(self) {
         let Self { client, output, inputs, erased, .. } = self;
         client.free();
@@ -607,11 +614,10 @@ pub unsafe extern "C" fn site_wasm_dispatch(handle: u32, event_code: u32, ptr_u3
     let Ok(arg) = core::str::from_utf8(bytes) else { return -3 };
     let Some(kind) = EventKind::from_code(event_code) else { return -4 };
     h.output.clear();
-    if h.client.dispatch(kind, arg, &mut h.output).is_err() {
-        h.output.clear();
-        return -5;
+    match h.client.dispatch(kind, arg, &mut h.output) {
+        Ok(()) => 0,
+        Err(error) => h.patch_error(error),
     }
-    0
 }
 
 /// # Safety
@@ -625,9 +631,6 @@ pub unsafe extern "C" fn site_wasm_tick(handle: u32, now_ms: u32) -> i32 {
     match h.client.tick(now_ms, &mut h.output) {
         Ok(true) => 1,
         Ok(false) => 0,
-        Err(_) => {
-            h.output.clear();
-            -5
-        }
+        Err(error) => h.patch_error(error),
     }
 }

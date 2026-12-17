@@ -67,13 +67,13 @@ impl fmt::Display for CodecError {
 /// `0, -1, 1, -2, ..` to `0, 1, 2, 3, ..`.
 #[inline]
 pub const fn zigzag(value: i64) -> u64 {
-    (value.cast_unsigned() << 1) ^ (value >> 63).cast_unsigned()
+    (u64::from_ne_bytes(value.to_ne_bytes()) << 1) ^ u64::from_ne_bytes((value >> 63).to_ne_bytes())
 }
 
 /// The inverse of [`zigzag`].
 #[inline]
 pub const fn unzigzag(value: u64) -> i64 {
-    (value >> 1).cast_signed() ^ (value & 1).cast_signed().wrapping_neg()
+    i64::from_ne_bytes((value >> 1).to_ne_bytes()) ^ i64::from_ne_bytes((value & 1).to_ne_bytes()).wrapping_neg()
 }
 
 /// `value` as LEB128 into `buf` (blaze-leb128, the one home); the bytes written.

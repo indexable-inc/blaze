@@ -889,8 +889,8 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
             return Ok(false);
         }
         let _ = self.reactive.set(self.sig_hover_link, next)?;
-        let prev_ent = prev.and_then(|id| self.handles.as_ref()?.link_entities.get(usize::try_from(id).ok()?).copied());
-        let next_ent = next.and_then(|id| self.handles.as_ref()?.link_entities.get(usize::try_from(id).ok()?).copied());
+        let prev_ent = prev.and_then(|id| self.handles.as_ref()?.link_entities.get(blaze_int::idx(id)).copied());
+        let next_ent = next.and_then(|id| self.handles.as_ref()?.link_entities.get(blaze_int::idx(id)).copied());
         if let Some(e) = prev_ent {
             self.sync_tag_hovered(e, false)?;
         }
@@ -907,8 +907,8 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
             return Ok(false);
         }
         let _ = self.reactive.set(self.sig_hover_part, next)?;
-        let prev_ent = prev.and_then(|id| self.handles.as_ref()?.part_entities.get(usize::try_from(id).ok()?).copied());
-        let next_ent = next.and_then(|id| self.handles.as_ref()?.part_entities.get(usize::try_from(id).ok()?).copied());
+        let prev_ent = prev.and_then(|id| self.handles.as_ref()?.part_entities.get(blaze_int::idx(id)).copied());
+        let next_ent = next.and_then(|id| self.handles.as_ref()?.part_entities.get(blaze_int::idx(id)).copied());
         if let Some(e) = prev_ent {
             self.sync_tag_hovered(e, false)?;
         }
@@ -1078,7 +1078,7 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
             let _ = self.set_hover_link(None)?;
             let _ = self.set_hover_part(Some(pid))?;
             let mut key_buf = OwnString::new_in(self.alloc);
-            let _ = write!(&mut key_buf, "part:{pid}");
+            crate::html::try_write_fmt(&mut key_buf, format_args!("part:{pid}"))?;
             if self.model.find_tip(key_buf.as_str()).is_none() {
                 key_buf.clear();
                 if let Some(k) = self.command_part_tip_key(pid) {
@@ -1706,7 +1706,7 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
     }
 
     fn command_part_tip_key(&self, pid: u32) -> Option<&str> {
-        let idx = usize::try_from(pid).ok()?;
+        let idx = blaze_int::idx(pid);
         for blk in self.model.blocks.as_slice() {
             if let Block::Command { parts, .. } = blk {
                 return parts.get(idx).map(|s| s.as_str());
@@ -2508,12 +2508,13 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
 
         // Match count `"2 of 3"` or `"0 of 0"`
         if !q_copy.is_empty() {
-            let mut cnt = gpu::emit::StackWriter::<32>::new();
+            // Two 20-digit usize values and " of " on a 64-bit host.
+            let mut cnt = gpu::emit::StackWriter::<44>::new();
             let total = self.find_matches.len();
             if total == 0 {
-                let _ = write!(&mut cnt, "0/0");
+                write!(&mut cnt, "0/0")?;
             } else {
-                let _ = write!(&mut cnt, "{} of {}", self.find_current + 1, total);
+                write!(&mut cnt, "{} of {}", self.find_current + 1, total)?;
             }
             let cnt_x = g.prev_btn.x - 46.0;
             let _ = self.emit_ui_slug_text(
@@ -2599,7 +2600,7 @@ impl<'a, A: Allocator + Copy + 'static> BlazeSite<'a, A> {
 
         let pct = f32_to_u32_wrap(gpu::math::round(self.zoom() * 100.0));
         let mut label = gpu::emit::StackWriter::<24>::new();
-        let _ = write!(&mut label, "{}%  Reset", pct);
+        write!(&mut label, "{}%  Reset", pct)?;
         let _ = self.emit_ui_slug_text(
             label.as_str(),
             zr.x + 13.0,

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-env",
   "status": "clean",
-  "wave": 6,
-  "last_pr": 4079,
+  "wave": 7,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3914,
@@ -46,6 +46,16 @@
         "crates/blaze-env/src/dsl/parse.rs",
         "crates/blaze-env/src/dsl/eval.rs"
       ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Replace Stage-0-incompatible is_none_or in DSL parser",
+      "mechanism": "Replaced .is_none_or in dsl/parse.rs with Stage-0-compatible Option handling and verified workspace signature parity.",
+      "files": [
+        "crates/blaze-env/src/dsl/parse.rs"
+      ]
     }
   ],
   "open": [],
@@ -58,6 +68,7 @@
     "All source files audited and cleared of in-crate P0/P1 defects; #![no_std] and #![forbid(unsafe_code)] preserved and Stage-0 incompatibilities removed (#3914, #3955, #3971).",
     "External blaze-tool-env provenance seam closed in #3924 and #3948 (blaze-tool-env.json is clean); dsl.rs split into models/digest/parse/eval submodules (#3971).",
     "H202 static audit replaced split_at_checked in crates/blaze-env/src/freshness.rs with checked prefix and suffix access for Stage-0. DSL scopes remain iterative and bounded by token and step budgets. No unchecked wire-length preallocation or finite-enum wildcard found.",
-    "H221 static audit. Validated PATH entries, CAS mounts, package paths, prior variable keys, shell control names and manifest digests. Switch actions are read-only. Commit and decode share generation ancestry, layer and digest checks. Reviewed bounded eager DSL bindings, literal shell quoting, sorted serialization, freshness arithmetic and artifact verification. Filesystem symlink checks belong to the host driver."
+    "H221 static audit. Validated PATH entries, CAS mounts, package paths, prior variable keys, shell control names and manifest digests. Switch actions are read-only. Commit and decode share generation ancestry, layer and digest checks. Reviewed bounded eager DSL bindings, literal shell quoting, sorted serialization, freshness arithmetic and artifact verification. Filesystem symlink checks belong to the host driver.",
+    "H249 (#4127) replaced Stage-0-incompatible is_none_or in dsl/parse.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

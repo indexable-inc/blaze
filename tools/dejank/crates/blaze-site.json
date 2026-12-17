@@ -1,8 +1,8 @@
 {
   "crate": "blaze-site",
   "status": "clean",
-  "wave": 4,
-  "last_pr": 4079,
+  "wave": 5,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3894,
@@ -52,6 +52,19 @@
       "files": [
         "crates/blaze-site/src/og.rs"
       ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Propagate ECS and fallible formatting errors and align JSON integer conversions",
+      "mechanism": "Added fallible try_push_str formatting adapter in html.rs/site.rs preserving SiteError::Alloc, propagated blaze-ecs errors in model.rs/site.rs, and checked JSON integer conversions and index handling.",
+      "files": [
+        "crates/blaze-site/src/error.rs",
+        "crates/blaze-site/src/html.rs",
+        "crates/blaze-site/src/model.rs",
+        "crates/blaze-site/src/site.rs"
+      ]
     }
   ],
   "open": [
@@ -77,6 +90,7 @@
     "Termination, cycle rejection, index bounds, and URL scheme filtering verified by static diff review (#3894).",
     "H202 static review only. BlazeSite now separates ECS lifetimes from the allocator type of owned page data. Compilation and test execution remain unverified.",
     "H221. href.rs rejects encoded controls, encoded backslashes, entity references and malformed HTTP(S) authorities for navigation and HTML. html.rs uses the external .ico sizing rule and SVG presentation attributes for compiled artwork. Text and attributes remain escaped. This projection emits no scripts or JSON and resolves no filesystem paths.",
-    "H221. Ordered vectors and ECS children drive output with no unordered map or set iteration. Signals have no computed dependency edges. Item validation precedes mount and layout. HTML now bounds list traversal by the live entity count. Production wildcard arms cover strings and integers only. No listed Stage-0 traps found. Static review only, including new link and projection tests. No compilation or test execution."
+    "H221. Ordered vectors and ECS children drive output with no unordered map or set iteration. Signals have no computed dependency edges. Item validation precedes mount and layout. HTML now bounds list traversal by the live entity count. Production wildcard arms cover strings and integers only. No listed Stage-0 traps found. Static review only, including new link and projection tests. No compilation or test execution.",
+    "H249 (#4127) aligned blaze-ecs/blaze-json/blaze-own signature parity, added FallibleWriter preserving SiteError::Alloc, and verified Stage-0 compatibility (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

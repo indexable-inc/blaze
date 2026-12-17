@@ -274,7 +274,7 @@ impl HardwareProfile {
             Some(lvl) if lvl.bandwidth_gb_s > 0 => u64::from(lvl.bandwidth_gb_s),
             Some(_) | None => return 0,
         };
-        let ridge = peak_gflops.div_ceil(bw_gb_s);
+        let ridge = crate::ceil_div(peak_gflops, bw_gb_s);
         if ridge > u64::from(u32::MAX) { u32::MAX } else { ridge as u32 }
     }
 }

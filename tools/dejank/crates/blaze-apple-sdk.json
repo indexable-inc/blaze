@@ -2,7 +2,7 @@
   "crate": "blaze-apple-sdk",
   "status": "clean",
   "wave": 3,
-  "last_pr": 4055,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3914,
@@ -24,6 +24,7 @@
   },
   "conclusions": [
     "No unsafe operations or direct filesystem I/O occur inside blaze-apple-sdk; symlink resolution and directory pinning remain caller responsibilities (#3914).",
-    "H202 static audit replaced split_at_checked in crates/blaze-apple-sdk/src/lib.rs with checked UTF-8 slices for Stage-0. JSON and plist nesting remain capped at 64 containers. Neither parser reserves memory from input lengths."
+    "H202 static audit replaced split_at_checked in crates/blaze-apple-sdk/src/lib.rs with checked UTF-8 slices for Stage-0. JSON and plist nesting remain capped at 64 containers. Neither parser reserves memory from input lengths.",
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tts",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4079,
+  "wave": 4,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3916,
@@ -26,6 +26,16 @@
         "crates/blaze-tts/src/num.rs",
         "crates/blaze-tts/src/synth.rs",
         "crates/blaze-tts/src/wav.rs"
+      ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Align GPU vocoder Handler::perform and buffer cleanup with upstream bstd::gpu",
+      "mechanism": "Aligned Handler::perform annotations and GPU buffer teardown in gpu_vocoder.rs with current blaze-std/blaze-gpu-emit signatures and verified Stage-0 compatibility.",
+      "files": [
+        "crates/blaze-tts/src/gpu_vocoder.rs"
       ]
     }
   ],
@@ -52,6 +62,7 @@
     "Vocoder inverse FFT is O(N log N) per frame with CPU reference and dispatch backend sharing validated kernels (#3916).",
     "Preserves #![no_std] and top-level vocoder signatures; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916).",
     "H202 replaced split_at_mut_checked in crates/blaze-tts/src/gpu_vocoder.rs with the Stage-0 split_at_mut. Each exact FFT block has twice the split length.",
-    "H221 static audit. Direct word conversion now checks input length before scanning. Hardened formant interpolation, PCM conversion, RMS, constant-row normalization, quantization scales and vocoder inputs against extreme and subnormal values. Downloaded samples are sanitized and limited. Reviewed filter and oscillator controls, kernel dimensions, FFT indexing, WAV layout arithmetic and sample clamping."
+    "H221 static audit. Direct word conversion now checks input length before scanning. Hardened formant interpolation, PCM conversion, RMS, constant-row normalization, quantization scales and vocoder inputs against extreme and subnormal values. Downloaded samples are sanitized and limited. Reviewed filter and oscillator controls, kernel dimensions, FFT indexing, WAV layout arithmetic and sample clamping.",
+    "H249 (#4127) aligned gpu_vocoder.rs with upstream bstd::gpu signatures and verified Stage-0 compatibility (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

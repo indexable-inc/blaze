@@ -188,7 +188,7 @@ impl<'a> PureBlazeEval<'a> {
 
     pub(super) fn skip_balanced(&mut self, open: TokenKind, close: TokenKind) -> Result<(), EnvError> {
         let start_line = self.current_line();
-        if self.peek().is_none_or(|t| t.kind != open) {
+        if !self.peek().is_some_and(|t| t.kind == open) {
             return Err(EnvError::PureEvalSyntax {
                 line: start_line,
                 what: "expected opening delimiter",

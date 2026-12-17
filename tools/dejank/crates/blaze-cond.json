@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cond",
   "status": "clean",
-  "wave": 5,
-  "last_pr": 4079,
+  "wave": 6,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3914,
@@ -33,6 +33,16 @@
         "crates/blaze-cond/src/tests/mod.rs",
         "crates/blaze-cond/src/tests/space.rs"
       ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Replace Stage-0-incompatible div_ceil in BDD word-count calculation",
+      "mechanism": "Replaced .div_ceil(64) in bdd.rs with overflow-safe ceiling division and verified workspace signature parity.",
+      "files": [
+        "crates/blaze-cond/src/bdd.rs"
+      ]
     }
   ],
   "open": [
@@ -54,6 +64,7 @@
     "H202 static audit: replaced checked splits and first_chunk in cfg.rs, space.rs and portable.rs with bounded slices. Portable import checks the row count against complete records before allocation. The cfg reader enforces MOST_DEPTH and BDD traversal uses explicit stacks.",
     "All 10 source files audited with zero remaining P0/P1 defects; finite VarKind matching is explicit and portable encoding is preserved (#3914).",
     "Escaped cfg string literal P1 from #3890 closed in blaze-cond (#3955); blaze-unit-graph/src/cfg_matrix.rs can migrate from cfg::parse to cfg::parse_cfg in a follow-up lane.",
-    "H221 static audit. The cfg reader rejects malformed identifiers and bare CR after line continuations. Core alphabetic and alphanumeric checks approximate Unicode identifiers because full XID tables are unavailable in the current dependencies. Failed ISOP construction clears partial cubes. Target lookup rejects contradictory and out-of-domain witnesses. Reviewed empty folds, negation arity, nesting limits, BDD collision checks, variable ordering and canonical import."
+    "H221 static audit. The cfg reader rejects malformed identifiers and bare CR after line continuations. Core alphabetic and alphanumeric checks approximate Unicode identifiers because full XID tables are unavailable in the current dependencies. Failed ISOP construction clears partial cubes. Target lookup rejects contradictory and out-of-domain witnesses. Reviewed empty folds, negation arity, nesting limits, BDD collision checks, variable ordering and canonical import.",
+    "H249 (#4127) replaced Stage-0-incompatible div_ceil in bdd.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

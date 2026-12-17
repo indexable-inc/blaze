@@ -350,7 +350,7 @@ pub fn pack_outline_into<A: Allocator + Copy>(
     if count == 0 || !outline.curves.as_slice().iter().all(Quad::valid) {
         return Err(UiError::InvalidGlyphTable);
     }
-    let n = outline.curves.len().div_ceil(4).min(MAX_BANDS);
+    let n = outline.curves.as_slice().chunks(4).len().min(MAX_BANDS);
     let meta = glyph_meta(outline.bbox, n, n, band_base)?;
     let [x0, y0, x1, y1] = outline.bbox;
     let horizontal = assign_bands(outline.curves.as_slice(), 1, n, y0, y1, alloc)?;

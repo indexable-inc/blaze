@@ -1,8 +1,8 @@
 {
   "crate": "blaze-impls",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3914,
+  "wave": 3,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3914,
@@ -15,6 +15,16 @@
         "crates/blaze-impls/src/lib.rs",
         "crates/blaze-impls/src/lookup.rs"
       ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Replace Stage-0-incompatible is_none_or in bitset lookup",
+      "mechanism": "Replaced .is_none_or in lib.rs with Stage-0-compatible match/map_or and verified workspace signature parity.",
+      "files": [
+        "crates/blaze-impls/src/lib.rs"
+      ]
     }
   ],
   "open": [],
@@ -24,6 +34,7 @@
     "notes": "Clean live impl/lang-item lookup layer over blaze-surface records, consumed by blaze-ladder and blaze-bootstrap."
   },
   "conclusions": [
-    "All 3 source files audited and cleared of P0/P1 defects; candidate iteration remains lazy and terminates on errors (#3914)."
+    "All 3 source files audited and cleared of P0/P1 defects; candidate iteration remains lazy and terminates on errors (#3914).",
+    "H249 (#4127) replaced Stage-0-incompatible is_none_or in lib.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

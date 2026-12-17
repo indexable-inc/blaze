@@ -2,7 +2,7 @@
   "crate": "blaze-sniff",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3914,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3914,
@@ -23,6 +23,7 @@
     "notes": "Clean shared file-type sniffer consumed by blaze-preview, blaze-shell, and blaze-sh."
   },
   "conclusions": [
-    "All 2 source files audited with zero remaining P0/P1 defects; header inspection is bounded and filename matching operates on byte slices without UTF-8 slicing panics (#3914)."
+    "All 2 source files audited with zero remaining P0/P1 defects; header inspection is bounded and filename matching operates on byte slices without UTF-8 slicing panics (#3914).",
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

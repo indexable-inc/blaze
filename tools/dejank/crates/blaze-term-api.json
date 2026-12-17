@@ -1,8 +1,8 @@
 {
   "crate": "blaze-term-api",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 4055,
+  "wave": 4,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3914,
@@ -12,6 +12,18 @@
       "mechanism": "Escaped control and non-ASCII OSC payload units with JSON-compatible escapes and enforced raw inbound byte limits (protocol.rs); rejected duplicate compact keys, conflicting aliases, and contradictory file selectors while preserving opaque file IDs (protocol.rs); checked aggregate encoded snapshot size and revision consistency/exhaustion before mutation (registry.rs); sorted compact fields before insertion and bounded large unsorted JSON objects to eliminate quadratic map insertion (lib.rs, protocol.rs).",
       "files": [
         "crates/blaze-term-api/src/lib.rs",
+        "crates/blaze-term-api/src/protocol.rs",
+        "crates/blaze-term-api/src/registry.rs",
+        "crates/blaze-term-api/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Replace Stage-0-incompatible const div_ceil and is_none_or and align test allocation",
+      "mechanism": "Replaced const .div_ceil in registry.rs and .is_none_or in protocol.rs/registry.rs with Stage-0-compatible forms, and aligned stack-backed test input in tests.rs.",
+      "files": [
         "crates/blaze-term-api/src/protocol.rs",
         "crates/blaze-term-api/src/registry.rs",
         "crates/blaze-term-api/src/tests.rs"
@@ -28,6 +40,7 @@
   },
   "conclusions": [
     "All 4 source files audited and cleared of P0/P1 framing, protocol-ambiguity, persistence, and quadratic-cliff defects (#3914).",
-    "H202 static audit simplified the final base64 quartet split in crates/blaze-term-api/src/registry.rs for Stage-0 using the existing nonempty and alignment checks. JSON input retains the 4 MiB message limit and 128-level depth limit."
+    "H202 static audit simplified the final base64 quartet split in crates/blaze-term-api/src/registry.rs for Stage-0 using the existing nonempty and alignment checks. JSON input retains the 4 MiB message limit and 128-level depth limit.",
+    "H249 (#4127) removed Stage-0-incompatible div_ceil/is_none_or and aligned test input signatures (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

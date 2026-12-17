@@ -594,7 +594,7 @@ fn sorted_entities_list<'a>(
 ) -> Value<Alloc<'a>> using alloc: Alloc<'a> {
     let mut sorted = Vec::with_capacity(entities.len());
     for ent in entities {
-        if filter_kind.is_none_or(|k| ent.id.kind == k) {
+        if filter_kind.map_or(true, |k| ent.id.kind == k) {
             sorted.push(ent);
         }
     }

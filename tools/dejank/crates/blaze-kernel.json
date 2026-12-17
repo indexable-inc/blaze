@@ -1,8 +1,8 @@
 {
   "crate": "blaze-kernel",
   "status": "dirty",
-  "wave": 5,
-  "last_pr": 4078,
+  "wave": 6,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3914,
@@ -70,6 +70,19 @@
         "crates/blaze-kernel/src/egglog.rs"
       ],
       "pr": 4078
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Propagate fallible FixedVec/Vec push signatures and replace Stage-0-incompatible is_sorted",
+      "mechanism": "Handled fallible push Result returns across games.rs, resource.rs, and tests.rs against current blaze-own/blaze-qtt signatures, and replaced slice::is_sorted in kernel.rs with Stage-0-compatible comparison.",
+      "files": [
+        "crates/blaze-kernel/src/games.rs",
+        "crates/blaze-kernel/src/kernel.rs",
+        "crates/blaze-kernel/src/resource.rs",
+        "crates/blaze-kernel/src/tests.rs"
+      ]
     }
   ],
   "open": [
@@ -102,6 +115,7 @@
     "All 8 source files audited and cleared of in-crate P0/P1 soundness, overflow, and complexity defects while preserving #![no_std] (#3914).",
     "H225 static audit covered all eight source files. The crate retains #![no_std] and #![forbid(unsafe_code)]. No build or test execution was performed.",
     "Unsorted external facts or rules require scans per proof step. Unsorted outlives pairs require scans per cross-scope binding. Both can become quadratic. Supply sorted facts, strictly increasing rule IDs and sorted scope pairs for binary search. Preserving arbitrary input order without repeated scans would require caller-provided indexes or scratch allocation in the allocation-free APIs.",
-    "BorrowProgram.uses records only (place, point). Direct access and use through a mutable loan are indistinguishable. Rejecting every use during a loan would reject valid programs. Require explicit access origin and loan ID plus proof of validity on every incoming path before production use. May-live CFG facts alone cannot establish that."
+    "BorrowProgram.uses records only (place, point). Direct access and use through a mutable loan are indistinguishable. Rejecting every use during a loan would reject valid programs. Require explicit access origin and loan ID plus proof of validity on every incoming path before production use. May-live CFG facts alone cannot establish that.",
+    "H249 (#4127) aligned fallible push signatures with blaze-own/blaze-qtt and removed Stage-0-incompatible is_sorted (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

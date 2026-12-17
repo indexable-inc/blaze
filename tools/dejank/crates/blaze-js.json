@@ -2,7 +2,7 @@
   "crate": "blaze-js",
   "status": "clean",
   "wave": 3,
-  "last_pr": 4055,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3894,
@@ -64,6 +64,7 @@
     "H111 source review. Strings and templates escape angle-open, control and line-separator characters. Numeric emission normalizes Rust separators and leading zeros, rejects invalid float suffixes, nonfinite floats and inexact integer Number literals and emits explicit 128-bit integers as BigInt. No URL rendering sink.",
     "Deterministic declaration ordering and indexed symbol lookup verified clean (#3894).",
     "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, zero as casts, and Stage-0 compatibility (#3894).",
-    "H202 static review only. Syntax tree and emission depth remain capped at 128. Added a regression assertion for a lower limit of 2. The initial reservation cap does not bound total temporary output storage."
+    "H202 static review only. Syntax tree and emission depth remain capped at 128. Added a regression assertion for a lower limit of 2. The initial reservation cap does not bound total temporary output storage.",
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

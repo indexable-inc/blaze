@@ -1,8 +1,8 @@
 {
   "crate": "blaze-preview",
   "status": "clean",
-  "wave": 4,
-  "last_pr": 4079,
+  "wave": 5,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3914,
@@ -38,6 +38,17 @@
         "crates/blaze-preview/src/markdown.rs",
         "crates/blaze-preview/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Align TOML preview with native blaze-toml API without unavailable data feature",
+      "mechanism": "Replaced unavailable blaze-toml data-feature calls in lib.rs with direct blaze-toml AST traversal using bounded version/path display cells before allocation and added JSON/TOML parity and Unicode truncation regression tests in tests.rs.",
+      "files": [
+        "crates/blaze-preview/src/lib.rs",
+        "crates/blaze-preview/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -50,6 +61,7 @@
     "All 4 source files audited and cleared of P0/P1 defects; Stage-0 let-chains and finite-enum wildcards removed (#3914).",
     "H202 static review only. Markdown processing is iterative. Standalone and embedded HTML use HtmlLimits::SHIPPED. Added URL policy assertions without running them.",
     "H221 applied a common 8 KiB destination limit and URL checks in markdown.rs to Markdown and HTML links and images. Reject whitespace, parent path segments, path entities, malformed percent escapes, encoded controls and encoded path delimiters. Preserve labels, query separators and quoted image titles. Added regression cases in tests.rs.",
-    "H221 static review of production sources and the manifest only. No compilation or tests ran. blaze_data::Map iterates in insertion order, so table and field selection preserves source order. Markdown processing is iterative and HTML rendering uses HtmlLimits::SHIPPED. Preview produces structured GPU data and performs no filesystem resolution or browser markup emission. No listed Stage-0 traps or finite-enum wildcard arms remain."
+    "H221 static review of production sources and the manifest only. No compilation or tests ran. blaze_data::Map iterates in insertion order, so table and field selection preserves source order. Markdown processing is iterative and HTML rendering uses HtmlLimits::SHIPPED. Preview produces structured GPU data and performs no filesystem resolution or browser markup emission. No listed Stage-0 traps or finite-enum wildcard arms remain.",
+    "H249 (#4127) aligned TOML preview with upstream blaze-toml without the unavailable data feature, bounded version/path allocations, and verified Stage-0 compatibility (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

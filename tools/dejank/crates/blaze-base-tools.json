@@ -2,7 +2,7 @@
   "crate": "blaze-base-tools",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3914,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3914,
@@ -26,6 +26,7 @@
     "notes": "Clean live base-tools/sandbox pin crate consumed by blaze-proc-macro."
   },
   "conclusions": [
-    "All 6 source files audited and cleared of P0/P1 row-validation, sandbox-path, diagnostic-escaping, and finite-enum wildcard defects (#3914)."
+    "All 6 source files audited and cleared of P0/P1 row-validation, sandbox-path, diagnostic-escaping, and finite-enum wildcard defects (#3914).",
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

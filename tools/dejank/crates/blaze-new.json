@@ -2,7 +2,7 @@
   "crate": "blaze-new",
   "status": "dirty",
   "wave": 4,
-  "last_pr": 4078,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3914,
@@ -56,6 +56,7 @@
   "conclusions": [
     "Full audit of src/lib.rs cleared all P0/P1 path-safety, manifest-corruption, and template-generation defects (#3914).",
     "H202 static audit of crates/blaze-new/src/lib.rs removed the workspace member count pass and proportional scratch allocation. Member validation now computes the stable insertion index in one pass. Only the P2 integration question remains open.",
-    "H225 static review found forbid(unsafe_code) already present, no unsafe code, listed Stage-0 traps, narrowing casts, alignment rounding or reachable direct panic sites. The remaining wildcard rejects unknown VCS strings. PackageEdition::of_manifest returns Result<PackageEdition, NoEdition> and rejects invalid Rust years. BlazeEdition::of_manifest returns Result<Option<BlazeEdition>, NoEdition> and accepts any non-Blaze string as Ok(None). No deprecated caller exists here. Builds and tests were not run."
+    "H225 static review found forbid(unsafe_code) already present, no unsafe code, listed Stage-0 traps, narrowing casts, alignment rounding or reachable direct panic sites. The remaining wildcard rejects unknown VCS strings. PackageEdition::of_manifest returns Result<PackageEdition, NoEdition> and rejects invalid Rust years. BlazeEdition::of_manifest returns Result<Option<BlazeEdition>, NoEdition> and accepts any non-Blaze string as Ok(None). No deprecated caller exists here. Builds and tests were not run.",
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

@@ -1,8 +1,8 @@
 {
   "crate": "blaze-frost",
   "status": "dirty",
-  "wave": 3,
-  "last_pr": 4079,
+  "wave": 4,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3914,
@@ -39,6 +39,16 @@
         "crates/blaze-frost/src/lib.rs",
         "crates/blaze-frost/src/signing.rs"
       ]
+    },
+    {
+      "pr": 4127,
+      "lane": "H249",
+      "severity": "P1",
+      "summary": "Replace Stage-0-incompatible as_chunks in FROST signing",
+      "mechanism": "Replaced .as_chunks in signing.rs with Stage-0-compatible split_at and checked array conversions and verified workspace signature parity.",
+      "files": [
+        "crates/blaze-frost/src/signing.rs"
+      ]
     }
   ],
   "open": [
@@ -60,6 +70,7 @@
     "All 8 source files audited with zero remaining confirmed P0/P1 defects (#3914). Constant-time execution, secret zeroization, and external RFC/test-vector execution remain unverified statically.",
     "H221 reviewed nonzero and distinct identifiers, DKG peer and commitment counts, interpolation, signing thresholds, exact share alignment and nonce ownership. DKG is a separate extension to RFC 9591.",
     "H221 compared H1 through H5 and transcript encodings with RFC 9591. The strict Ed25519 verification equation is equivalent to the cofactored equation for the prime-order group key and commitment produced here.",
-    "H221 was static only. Compilation, Appendix E.1 execution, constant-time behavior and complete erasure of compiler-generated copies remain unverified."
+    "H221 was static only. Compilation, Appendix E.1 execution, constant-time behavior and complete erasure of compiler-generated copies remain unverified.",
+    "H249 (#4127) replaced Stage-0-incompatible as_chunks in signing.rs and verified workspace signature parity (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

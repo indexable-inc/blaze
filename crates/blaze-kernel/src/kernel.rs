@@ -1287,7 +1287,7 @@ impl ProofKernel {
             return Err(KernelError::GoalMismatch);
         }
 
-        let sorted_facts = base_facts.is_sorted();
+        let sorted_facts = base_facts.iter().zip(base_facts.iter().skip(1)).all(|(a, b)| a <= b);
         let sorted_rules = rules.iter().zip(rules.iter().skip(1)).all(|(a, b)| a.id < b.id);
         for (step_u32, step) in (0..steps_checked).zip(steps.iter()) {
             match step.derivation {
@@ -1956,7 +1956,9 @@ impl ProofKernel {
         h.update(caller.proof.proof_digest.as_bytes());
         let callee_count = u32::try_from(calls.len())
             .map_err(|_| KernelError::InvalidBoundaryContract)?;
-        let sorted_outlives = verified_outlives.is_sorted();
+        let sorted_outlives = verified_outlives.iter()
+            .zip(verified_outlives.iter().skip(1))
+            .all(|(a, b)| a <= b);
         h.update(&callee_count.to_le_bytes());
 
         for call in calls {

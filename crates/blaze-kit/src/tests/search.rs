@@ -37,8 +37,8 @@ fn case(tape: &Tape) -> Result<(), Broke> {
                 _ => tape.next_u32("x") >> tape.below(32, "scale"),
             });
         }
-        let (eights, _) = probes.as_chunks::<8>();
-        for xs in eights {
+        for chunk in probes.chunks_exact(8) {
+            let xs: &[u32; 8] = chunk.try_into().map_err(|e| Broke::Harness(format!("eight probes: {e}")))?;
             let want: [usize; 8] = xs.map(|x| keys.partition_point(|&k| k < x));
             let got = set.lower_bounds(xs);
             ensure(got == want, || format!("the lower bounds of {xs:?} are {got:?}, the sorted keys' {want:?} of {}", keys.len()))?;

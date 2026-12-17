@@ -1724,10 +1724,10 @@ impl GpuBackend for VocoderComputeBackend {
 impl Handler<GpuDispatchNeed> for VocoderComputeBackend {
     type Error = GpuError;
 
-    fn perform<Out>(
+    fn perform<#[blaze::linear] Out>(
         &mut self,
         #[blaze::consumes] request: GpuDispatchNeed,
-        deliver: impl FnOnce(Perform<GpuDispatchOutcome>) -> Out,
+        #[blaze::consumes] deliver: impl FnOnce(Perform<GpuDispatchOutcome>) -> Out,
     ) -> Result<Out, Self::Error> {
         let outcome = self.execute_need(request)?;
         Ok(deliver(Perform::Answered(outcome)))
@@ -1893,30 +1893,25 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
     let ln_beta =
         LinearGuard::new(weights.dequantize_tensor("layernorm.beta")?, |v| v.drop_with(alloc));
 
+    // Guards release buffers on early returns. Normal releases propagate backend errors.
+    let release = |buf: bstd::gpu::GpuBuf<f32>| buf.drop_with((gpu, backend));
+
     // Stage 1: Conv1D on GPU
     let buf_in = LinearGuard::new(
         gpu.alloc_buf_from_slice(backend, feats.as_slice()).map_err(TtsError::Gpu)?,
-        |b| {
-            let _ = b.free(gpu, backend);
-        },
+        release,
     );
     let buf_cw = LinearGuard::new(
         gpu.alloc_buf_from_slice(backend, conv_w.as_slice()).map_err(TtsError::Gpu)?,
-        |b| {
-            let _ = b.free(gpu, backend);
-        },
+        release,
     );
     let buf_cb = LinearGuard::new(
         gpu.alloc_buf_from_slice(backend, conv_b.as_slice()).map_err(TtsError::Gpu)?,
-        |b| {
-            let _ = b.free(gpu, backend);
-        },
+        release,
     );
     let mut buf_conv_out = LinearGuard::new(
         gpu.alloc_buf::<f32, B>(backend, hidden_len).map_err(TtsError::Gpu)?,
-        |b| {
-            let _ = b.free(gpu, backend);
-        },
+        release,
     );
 
     let u_conv = Conv1DUniform {
@@ -1960,21 +1955,15 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
     // Stage 2: LayerNorm on GPU
     let buf_lg = LinearGuard::new(
         gpu.alloc_buf_from_slice(backend, ln_gamma.as_slice()).map_err(TtsError::Gpu)?,
-        |b| {
-            let _ = b.free(gpu, backend);
-        },
+        release,
     );
     let buf_lb = LinearGuard::new(
         gpu.alloc_buf_from_slice(backend, ln_beta.as_slice()).map_err(TtsError::Gpu)?,
-        |b| {
-            let _ = b.free(gpu, backend);
-        },
+        release,
     );
     let mut buf_ln_out = LinearGuard::new(
         gpu.alloc_buf::<f32, B>(backend, hidden_len).map_err(TtsError::Gpu)?,
-        |b| {
-            let _ = b.free(gpu, backend);
-        },
+        release,
     );
 
     let u_ln = LayerNormUniform {
@@ -2012,9 +2001,7 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
     // Stage 3: GELU + Residual on GPU
     let mut buf_gelu_out = LinearGuard::new(
         gpu.alloc_buf::<f32, B>(backend, hidden_len).map_err(TtsError::Gpu)?,
-        |b| {
-            let _ = b.free(gpu, backend);
-        },
+        release,
     );
     let u_gelu = GeluUniform {
         len: hidden_len_u32,
@@ -2061,20 +2048,14 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
     // Stage 4: HarmonicOscillatorBank on GPU
     let buf_f0 = LinearGuard::new(
         gpu.alloc_buf_from_slice(backend, f0s.as_slice()).map_err(TtsError::Gpu)?,
-        |b| {
-            let _ = b.free(gpu, backend);
-        },
+        release,
     );
     let buf_amps = LinearGuard::new(
         gpu.alloc_buf_from_slice(backend, harm_amps.as_slice()).map_err(TtsError::Gpu)?,
-        |b| {
-            let _ = b.free(gpu, backend);
-        },
+        release,
     );
     let mut buf_exc =
-        LinearGuard::new(gpu.alloc_buf::<f32, B>(backend, exc_len).map_err(TtsError::Gpu)?, |b| {
-            let _ = b.free(gpu, backend);
-        });
+        LinearGuard::new(gpu.alloc_buf::<f32, B>(backend, exc_len).map_err(TtsError::Gpu)?, release);
     let u_harm = HarmonicOscUniform {
         seq_len: seq_u32,
         hop_len: cfg.hop_len,
@@ -2115,20 +2096,14 @@ pub fn run_vocoder_gpu<B: GpuBackend>(
     // Stage 5: OverlapAddIstft on GPU
     let buf_mag = LinearGuard::new(
         gpu.alloc_buf_from_slice(backend, log_mag.as_slice()).map_err(TtsError::Gpu)?,
-        |b| {
-            let _ = b.free(gpu, backend);
-        },
+        release,
     );
     let buf_ph = LinearGuard::new(
         gpu.alloc_buf_from_slice(backend, phase.as_slice()).map_err(TtsError::Gpu)?,
-        |b| {
-            let _ = b.free(gpu, backend);
-        },
+        release,
     );
     let mut buf_audio =
-        LinearGuard::new(gpu.alloc_buf::<f32, B>(backend, out_len).map_err(TtsError::Gpu)?, |b| {
-            let _ = b.free(gpu, backend);
-        });
+        LinearGuard::new(gpu.alloc_buf::<f32, B>(backend, out_len).map_err(TtsError::Gpu)?, release);
     let u_istft = IstftUniform {
         seq_len: seq_u32,
         n_fft: cfg.n_fft,

@@ -2,7 +2,7 @@
   "crate": "blaze-dust",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3914,
+  "last_pr": 4127,
   "fixed": [
     {
       "pr": 3914,
@@ -22,6 +22,7 @@
     "notes": "Clean live progressive disk-usage traversal engine consumed by blaze-shell."
   },
   "conclusions": [
-    "All P0/P1 traversal, budget, hardlink-dedup, and cap-reporting defects fixed by construction; symlinks are never queued for descent (#3914)."
+    "All P0/P1 traversal, budget, hardlink-dedup, and cap-reporting defects fixed by construction; symlinks are never queued for descent (#3914).",
+    "H249 (#4127) cross-crate workspace signature parity and Stage-0 mblaze std-method sweep verified clean across src/** (source-only audit; compilation and tests deferred per Horde directive)."
   ]
 }

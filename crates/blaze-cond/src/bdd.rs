@@ -837,7 +837,7 @@ impl<'a, P: Planted<CondPlant>> PlantedBdd<'a, P> {
     {
         out.clear();
         self.post_order(arena, f)?;
-        let words = idx(u32::from(self.vars)).div_ceil(64);
+        let words = idx((u32::from(self.vars) + 63) / 64);
         let mut seen = LinearGuard::new(
             CompactVec::try_from_elem(0u64, words)?,
             move |v: CompactVec<u64>| v.drop_with(alloc),

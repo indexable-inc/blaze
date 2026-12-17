@@ -19,7 +19,7 @@ pub(crate) fn sha256_hex_prefix<'a>(bytes: &[u8], hex_len: usize, alloc: Alloc<'
     let digest = blaze_sha256::digest(bytes);
     let len = hex_len.min(64);
     let mut out = OwnString::with_capacity_in(len, alloc);
-    for &b in digest.iter().take(len.div_ceil(2)) {
+    for &b in digest.iter().take(len / 2 + len % 2) {
         for digit in [b >> 4, b & 0x0f] {
             if out.len() == len {
                 break;
