@@ -1,11 +1,11 @@
-//! Every pair of the table, made from the same rows as the impls, at its edges: the source's
+//! Exercise each pair at its edges: the source's
 //! minimum and maximum and one inside each, 0, 1 and its wrap of -1, its middle, and the
 //! target's minimum and maximum and one past each where the source holds them. Against core as
 //! the oracle: `narrow` and `widen` agree with `TryFrom`, `truncate` takes the low bytes, a widening
 //! round-trips through `TryFrom`, `saturate` is `TryFrom` clamped, `narrow_or_stop` is
 //! `narrow` where it fits, and a narrowing of two
-//! fixed-width types fails at some edge (else it would be a widening the table missed). The
-//! table names each other type once per source, and `truncate`'s targets are `narrow`'s with
+//! fixed-width types fails at some edge (else it would be a widening). The
+//! checks cover each other type once per source, and `truncate`'s targets are `narrow`'s with
 //! no more bits.
 
 use core::fmt::{self, Write};
@@ -37,7 +37,7 @@ fn edges<S: Primitive + TryFrom<T>, T: Primitive>() -> impl Iterator<Item = S> {
     )
 }
 
-pub(super) fn check_widen<S, T>(widen: fn(S) -> T)
+pub(super) fn check_widen<S, T>(widen: fn(S) -> T) -> &'static str
 where
     S: Primitive + TryFrom<T> + crate::Widen<T>,
     T: Primitive + TryFrom<S>,
@@ -49,9 +49,14 @@ where
         assert_eq!(S::try_from(wide).ok(), Some(v), "{} -> {} lost {v:?}", S::NAME, T::NAME);
         assert_eq!(v.widen_to::<T>(), wide);
     }
+    T::NAME
 }
 
-pub(super) fn check_narrow<S, T>(narrow: fn(S) -> Result<T, Narrowed>, saturate: fn(S) -> T, stop: fn(S) -> T)
+pub(super) fn check_narrow<S, T>(
+    narrow: fn(S) -> Result<T, Narrowed>,
+    saturate: fn(S) -> T,
+    stop: fn(S) -> T,
+) -> &'static str
 where
     S: Primitive + TryFrom<T> + crate::Narrow<T> + crate::Saturate<T>,
     T: Primitive + TryFrom<S>,
@@ -65,7 +70,11 @@ where
         let oracle = T::try_from(v).ok();
         assert_eq!(got.ok(), oracle, "{from} -> {to} narrow of {v:?}");
         assert_eq!(v.narrow::<T>(), got);
-        let clamped = oracle.unwrap_or(if v < S::ZERO { T::MIN } else { T::MAX });
+        let clamped = match oracle {
+            Some(it) => it,
+            None if v < S::ZERO => T::MIN,
+            None => T::MAX,
+        };
         assert_eq!(saturate(v), clamped, "{from} -> {to} saturate of {v:?}");
         assert_eq!(v.saturate::<T>(), clamped);
         match got {
@@ -89,9 +98,10 @@ where
     // Pointer-sized pairs can fail only on the other supported width.
     let pointer = [from, to].iter().any(|it| *it == "usize" || *it == "isize");
     assert!(failed || pointer, "{from} -> {to} never fails at its edges: it is a widening");
+    T::NAME
 }
 
-pub(super) fn check_truncate<S, T>(truncate: fn(S) -> T)
+pub(super) fn check_truncate<S, T>(truncate: fn(S) -> T) -> &'static str
 where
     S: Primitive + TryFrom<T> + crate::Truncate<T>,
     T: Primitive,
@@ -107,16 +117,20 @@ where
         );
         assert_eq!(v.truncate_to::<T>(), low);
     }
+    T::NAME
 }
 
-/// `named`, a source's targets, are the 11 other types, each once.
-pub(super) fn each_other_once(source: &str, named: &[&str]) {
+/// Count the targets returned by the edge checks themselves.
+pub(super) fn each_other_once(source: &str, widened: &[&str], narrowed: &[&str], truncated: &[&str]) {
     for it in TYPES {
-        let times = named.iter().filter(|n| **n == it).count();
+        let times = widened.iter().chain(narrowed).filter(|n| **n == it).count();
         let want = usize::from(it != source);
-        assert_eq!(times, want, "the table's row {source} names {it} {times} times");
+        assert_eq!(times, want, "{source} names {it} {times} times");
     }
-    assert_eq!(named.len(), TYPES.len() - 1, "the table's row {source}: {named:?}");
+    assert_eq!(widened.len() + narrowed.len(), TYPES.len() - 1, "{source}: {widened:?} {narrowed:?}");
+    for it in truncated {
+        assert!(narrowed.contains(it), "{source} -> {it} truncates but is no narrowing");
+    }
 }
 
 #[test]
@@ -159,16 +173,19 @@ fn conversions_are_const() {
     const MAX_LEN: Result<u32, Narrowed> = len32(usize::MAX);
     #[cfg(target_pointer_width = "64")]
     {
-        let e = MAX_LEN.expect_err("usize::MAX is longer than u32::MAX");
+        let Err(e) = MAX_LEN else { panic!("usize::MAX is longer than u32::MAX") };
         assert_eq!(e, Narrowed { value: Value::Unsigned(u128::from(u64::MAX)), from: "usize", to: "u32" });
         assert_message(e, "the usize 18446744073709551615 does not fit in u32");
     }
     #[cfg(not(target_pointer_width = "64"))]
-    assert_eq!(MAX_LEN, Ok(u32::try_from(usize::MAX).unwrap()));
+    {
+        let Ok(max_u32) = u32::try_from(usize::MAX) else { panic!("usize::MAX should fit in u32") };
+        assert_eq!(MAX_LEN, Ok(max_u32));
+    }
     assert_eq!(len32(5), Ok(5));
-    let negative = (-3i64).narrow::<u16>().expect_err("-3 is not a u16");
+    let Err(negative) = (-3i64).narrow::<u16>() else { panic!("-3 is not a u16") };
     assert_message(negative, "the i64 -3 does not fit in u16");
-    let min = i64::MIN.narrow::<u64>().expect_err("i64::MIN is negative");
+    let Err(min) = i64::MIN.narrow::<u64>() else { panic!("i64::MIN is negative") };
     assert_message(min, "the i64 -9223372036854775808 does not fit in u64");
 }
 

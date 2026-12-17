@@ -258,6 +258,16 @@
         "crates/blaze-sh/src/machine.rs",
         "crates/blaze-sh/src/tests.rs"
       ]
+    },
+    {
+      "lane": "H504",
+      "severity": "P2",
+      "summary": "Build shell error records without macros and remove test unwrap and expect calls.",
+      "mechanism": "Encode kind and message with Value::record. Use caller-tracked test helpers for expected results, errors and optional values, and iterate over table columns directly.",
+      "files": [
+        "crates/blaze-sh/src/tests.rs",
+        "crates/blaze-sh/src/value.rs"
+      ]
     }
   ],
   "open": [],
@@ -281,6 +291,7 @@
     "H392 improved conversion diagnostics and bounded formatting. Static review found no production panic calls or macro definitions. Kept scoped cap containers and the allocator-bearing blaze_data and blaze_toml wire buffers. No public signature changes or blaze-std dependency.",
     "H413 Rust operators stay inside explicit cells. Ordinary shell | and > retain their Pipe and Gt tokens.",
     "H444 Static review. No external consumer of Scoped auto-deref beyond blaze-shell was found. The edition flag covers source gates. Independently, standalone builds need blaze-toml/data for builtins.rs (Document::to_value_in, write_document and DocumentOptions). The apps workspace dependency does not request it. Remaining formatting discards use infallible in-memory writers and do not match ignored_fallible_result. No direct blaze-std dependency.",
-    "H465 Static review covered tokenization, highlighting and host replay. Regression cases cover multiline type functions, invalid host paths, wrong lookup replies and recovery after truncated Rust output."
+    "H465 Static review covered tokenization, highlighting and host replay. Regression cases cover multiline type functions, invalid host paths, wrong lookup replies and recovery after truncated Rust output.",
+    "H504 Static review found no remaining value or fields macros or unwrap or expect calls. Shell error fields retain their names and order. Edition readiness stays true."
   ]
 }

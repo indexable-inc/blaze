@@ -94,6 +94,7 @@ mod path {
 #[cfg(test)]
 mod tests {
     use super::{StdString, StdVec, std::string::ToString};
+    use crate::test_support::{err, ok};
     use crate::{Cursor, ToValue, Value, tests::{Heap, heap}};
     #[cfg(unix)]
     use crate::{Kind, Shape};
@@ -103,9 +104,9 @@ mod tests {
         let read = |value: &Value<Heap>| Cursor::root(value, heap()).get::<StdVec<StdString>>();
         let names: StdVec<StdString> = StdVec::from(["a".to_string(), "b".to_string()]);
         let value = names.to_value(heap());
-        assert_eq!(value, value!(in heap(); ["a", "b"]));
-        assert_eq!(read(&value).unwrap(), names);
-        let error = read(&value!(in heap(); ["a", 1])).unwrap_err();
+        assert_eq!(value, Value::array(heap()).item("a").item("b").build());
+        assert_eq!(ok(read(&value)), names);
+        let error = err(read(&Value::array(heap()).item("a").item(&1i64).build()));
         assert_eq!(error.to_string(), "[1]: expected text, found integer");
     }
 
@@ -117,13 +118,14 @@ mod tests {
         let path = PathBuf::from("/tmp/x y");
         let value = path.to_value(heap());
         assert_eq!(value.as_str(), Some("/tmp/x y"));
-        assert_eq!(Cursor::root(&value, heap()).get::<PathBuf>().unwrap(), path);
+        assert_eq!(ok(Cursor::root(&value, heap()).get::<PathBuf>()), path);
         let raw = PathBuf::from(OsStr::from_bytes(b"/tmp/\xff"));
         let value = raw.to_value(heap());
         assert_eq!(value.as_bytes(), Some(&b"/tmp/\xff"[..]));
-        assert_eq!(Cursor::root(&value, heap()).get::<PathBuf>().unwrap(), raw);
+        assert_eq!(ok(Cursor::root(&value, heap()).get::<PathBuf>()), raw);
+        let integer = Value::from_in(&1i64, heap());
         assert!(matches!(
-            Cursor::root(&value!(in heap(); 1), heap()).get::<PathBuf>().unwrap_err().shape,
+            err(Cursor::root(&integer, heap()).get::<PathBuf>()).shape,
             Shape::Expected { expected: Kind::Text, found: Kind::Int }
         ));
     }
@@ -131,5 +133,10 @@ mod tests {
 
 #[cfg(test)]
 pub(crate) fn on_small_stack(body: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new().stack_size(64 << 10).spawn(body).unwrap().join().unwrap();
+    use crate::test_support::ok;
+
+    let thread = ok(std::thread::Builder::new().stack_size(64 << 10).spawn(body));
+    if let Err(payload) = thread.join() {
+        std::panic::resume_unwind(payload);
+    }
 }

@@ -1366,12 +1366,17 @@ fn typed_records_are_single_tab_maps_inside_records_and_lists() {
         });
         let record = PipelineValue::Record { type_tag: None, fields };
         let text = render_pipeline_value(&record, &catalog, OutputFormat::Tab);
-        let parsed = blaze_tab::read(text.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, alloc)
-            .expect("nested records must form valid Tab");
-        let specs = parsed.get("specs").unwrap().as_list().unwrap();
-        assert_eq!(specs.len(), 1);
-        for value in [parsed.get("spec").unwrap(), &specs[0]] {
-            assert_eq!(value.get("profile").unwrap().as_str(), Some("Release"));
+        let Ok(parsed) = blaze_tab::read(text.as_str().as_bytes(), blaze_tab::Limits::SHIPPED, alloc) else {
+            panic!("nested records must form valid Tab: {}", text.as_str());
+        };
+        let Some([listed]) = parsed.get("specs").and_then(|v| v.as_list()) else {
+            panic!("expected exactly one entry in specs");
+        };
+        let Some(spec) = parsed.get("spec") else {
+            panic!("missing spec record");
+        };
+        for value in [spec, listed] {
+            assert_eq!(value.get("profile").and_then(|v| v.as_str()), Some("Release"));
         }
         text.free();
         record.free();

@@ -7,7 +7,7 @@
 use core::fmt;
 
 use blaze_cbor::{Decoder, Event, Limits as CborLimits};
-use blaze_data::{Map, ToValue, Value};
+use blaze_data::{Map, RecordBuilder, ToValue, Value};
 use blaze_own::cap::{BTreeMap, BTreeSet};
 use blaze_own::{Alloc, DropWith, LinearGuard, Vec as DataVec};
 use blaze_tool_rt::guarded::{Guarded, Scratch, guard};
@@ -2291,35 +2291,35 @@ fn hash_to_value<'a>(hash: &[u8; 32], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
 
 impl<'a> ToValue<Alloc<'a>> for GraphEdge<'_> {
     fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-        blaze_data::value!(in alloc; {
-            "from": self.from.as_str(),
-            "to": self.to.as_str(),
-            "kind": self.kind.as_str(),
-        })
+        RecordBuilder::with_capacity(3, alloc)
+            .field("from", self.from.as_str())
+            .field("to", self.to.as_str())
+            .field("kind", self.kind.as_str())
+            .build()
     }
 }
 
 impl<'a> ToValue<Alloc<'a>> for ExportItem<'_> {
     fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-        blaze_data::value!(in alloc; {
-            "kind": self.kind.as_str(),
-            "name": self.name.as_str(),
-            "line": self.line,
-            "end_line": self.end_line,
-            "signature": self.signature.as_str(),
-        })
+        RecordBuilder::with_capacity(5, alloc)
+            .field("kind", self.kind.as_str())
+            .field("name", self.name.as_str())
+            .field("line", &self.line)
+            .field("end_line", &self.end_line)
+            .field("signature", self.signature.as_str())
+            .build()
     }
 }
 
 impl<'a> ToValue<Alloc<'a>> for HeadingSlice<'_> {
     fn to_value(&self, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
-        blaze_data::value!(in alloc; {
-            "level": self.level,
-            "title": self.title.as_str(),
-            "start_line": self.start_line,
-            "end_line": self.end_line,
-            "excerpt": self.excerpt.as_str(),
-        })
+        RecordBuilder::with_capacity(5, alloc)
+            .field("level", &self.level)
+            .field("title", self.title.as_str())
+            .field("start_line", &self.start_line)
+            .field("end_line", &self.end_line)
+            .field("excerpt", self.excerpt.as_str())
+            .build()
     }
 }
 
@@ -2603,12 +2603,13 @@ fn note_from_value<'a>(v: &Value<Alloc<'a>>) -> Result<AgentNoteNode<'a>, CacheE
 #[cfg(test)]
 mod cache_tests {
     use super::{CacheError, CrateSnapshot, CtxIndex, FileSnapshot, NoteKind, RepoSnapshot};
+    use crate::tests::ok;
     use crate::{QueryOpts, SearchError, search};
 
     #[test]
     fn incremental_dense_search_only_reuses_unchanged_nodes() {
         let a = blaze_own::testing::heap().alloc();
-        let legacy = blaze_data::value!(in a; {"schema_version": 2u64});
+        let legacy = blaze_data::Value::record(a).field("schema_version", &2u64).build();
         assert!(matches!(CtxIndex::from_value(&legacy, a), Err(CacheError::SchemaVersionMismatch { found: 2, .. })));
 
         let before = [
@@ -2631,11 +2632,11 @@ mod cache_tests {
         };
         let (mut old, _) = CtxIndex::build_incremental(None, &snapshot, a);
         for id in ["doc:keep.md", "doc:edit.md", "doc:gone.md"] {
-            old.embeddings.insert(id, &[1.0, 0.0]).unwrap();
+            ok(old.embeddings.insert(id, &[1.0, 0.0]));
         }
         snapshot.docs = &after;
         let (next, _) = CtxIndex::build_incremental(Some(&old), &snapshot, a);
-        let restored = CtxIndex::from_cbor(next.to_cbor().as_slice(), a).unwrap();
+        let restored = ok(CtxIndex::from_cbor(next.to_cbor().as_slice(), a));
         assert_eq!(restored.embeddings.len(), 1);
         assert_eq!(restored.embeddings.get("doc:keep.md"), Some(&[1.0f32, 0.0][..]));
 
@@ -2664,13 +2665,13 @@ mod cache_tests {
             anchor_sha256: &[],
         };
         let (mut unique, _) = CtxIndex::build_incremental(None, &snapshot, a);
-        unique.embeddings.insert("doc:same.md", &[1.0]).unwrap();
+        ok(unique.embeddings.insert("doc:same.md", &[1.0]));
         snapshot.docs = &docs;
         let (mut duplicate, _) = CtxIndex::build_incremental(Some(&unique), &snapshot, a);
         assert!(duplicate.embeddings.is_empty());
         assert!(matches!(CtxIndex::from_value(&duplicate.to_value(a), a), Err(CacheError::Malformed(_))));
 
-        duplicate.embeddings.insert("doc:same.md", &[2.0]).unwrap();
+        ok(duplicate.embeddings.insert("doc:same.md", &[2.0]));
         snapshot.docs = &docs[1..];
         let (unique_again, _) = CtxIndex::build_incremental(Some(&duplicate), &snapshot, a);
         assert!(unique_again.embeddings.is_empty());
@@ -2693,8 +2694,8 @@ mod cache_tests {
             anchor_sha256: &[],
         };
         let (mut old, _) = CtxIndex::build_incremental(None, &snapshot, a);
-        old.embeddings.insert("note:invariant:keep", &[1.0]).unwrap();
-        old.embeddings.insert("note:invariant:edit", &[2.0]).unwrap();
+        ok(old.embeddings.insert("note:invariant:keep", &[1.0]));
+        ok(old.embeddings.insert("note:invariant:edit", &[2.0]));
         snapshot.kb_facts = Some(FileSnapshot {
             path: "facts.jsonl",
             bytes: br#"{"id":"edit","summary":"Same","detail":"New"}

@@ -1,7 +1,6 @@
 //! [`ToValue`] and [`FromValue`], written by hand for the standard shapes.
 //!
-//! A struct implements them as reflection will (docs/plan/design/std.md, `bstd::data`), and
-//! as [`fields!`](crate::fields) writes them for a plain struct. Reading is strict by default:
+//! Pair [`Cursor::fields`] with [`Value::record`] for a struct. Reading is strict by default:
 //! [`Cursor::fields`] refuses every key the closure did not take, after it returns, so a reader
 //! cannot leave the check out; [`Cursor::fields_allowing_extra`] is the opt-out, visible at the
 //! call and handing the extra keys back. No kind is read as another (`1` is no `true`, `"1"` no
@@ -17,10 +16,10 @@
 //! }
 //! impl<A: Allocator + Clone> ToValue<A> for Run<A> {
 //!     fn to_value(&self, alloc: A) -> Value<A> {
-//!         let mut map = Map::new_in(alloc.clone());
-//!         map.insert(String::from_str_in("suite", alloc.clone()), self.suite.to_value(alloc.clone()));
-//!         map.insert(String::from_str_in("ids", alloc.clone()), self.ids.to_value(alloc));
-//!         Value::Map(map)
+//!         Value::record(alloc)
+//!             .field("suite", &self.suite)
+//!             .opt_field("ids", &self.ids)
+//!             .build()
 //!     }
 //! }
 //! ```

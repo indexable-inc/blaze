@@ -20,11 +20,33 @@ fn alloc() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
+#[track_caller]
+fn ok<T, E: core::fmt::Debug>(result: Result<T, E>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => panic!("unexpected error: {error:?}"),
+    }
+}
+
+#[track_caller]
+fn err<T: core::fmt::Debug, E>(result: Result<T, E>) -> E {
+    match result {
+        Err(error) => error,
+        Ok(value) => panic!("unexpected success: {value:?}"),
+    }
+}
+
+#[track_caller]
+fn some<T>(option: Option<T>) -> T {
+    let Some(value) = option else { panic!("expected Some, got None") };
+    value
+}
+
 #[test]
 fn rust_raw_string_delimiters_keep_braces_inside_cell() {
     let hashes = "#".repeat(66);
     let src = alloc::format!("rust {{ r{hashes}\"a\" }}; echo hidden \"{hashes} }}");
-    let tokens = crate::lex::tokenize(&src, alloc()).unwrap();
+    let tokens = ok(crate::lex::tokenize(&src, alloc()));
     let tokens = tokens.as_slice();
     assert_eq!(tokens.len(), 2);
     assert!(matches!(&tokens[0].kind, crate::lex::TokKind::RustCell(_)));
@@ -34,7 +56,7 @@ fn rust_raw_string_delimiters_keep_braces_inside_cell() {
 #[test]
 fn invalid_unicode_escape_has_whole_scalar_spans() {
     let src = r#""\🦀ok""#;
-    let err = crate::lex::tokenize(src, alloc()).unwrap_err();
+    let err = err(crate::lex::tokenize(src, alloc()));
     assert_eq!(err.span, Span::new(1, 6));
     let spans = highlight(src, alloc());
     let spans = spans.as_slice();
@@ -46,7 +68,7 @@ fn invalid_unicode_escape_has_whole_scalar_spans() {
 #[test]
 fn unquoted_c1_control_has_a_whole_scalar_span() {
     let src = "echo \u{9b}31m";
-    let err = crate::lex::tokenize(src, alloc()).unwrap_err();
+    let err = err(crate::lex::tokenize(src, alloc()));
     assert_eq!(err.kind, ErrorKind::Lex);
     assert_eq!(err.span, Span::new(5, 7));
     assert!(highlight(src, alloc()).as_slice().iter().any(|s| {
@@ -59,8 +81,8 @@ fn interpolation_shares_submission_budget() {
     use crate::lex::tokenize_with_limit;
     let src = r#""(1)(2)""#;
     assert!(tokenize_with_limit(src, 5, alloc()).is_ok());
-    assert_eq!(tokenize_with_limit(src, 4, alloc()).unwrap_err().kind, ErrorKind::Budget);
-    assert_eq!(tokenize_with_limit(r#""()()""#, 2, alloc()).unwrap_err().kind, ErrorKind::Budget);
+    assert_eq!(err(tokenize_with_limit(src, 4, alloc())).kind, ErrorKind::Budget);
+    assert_eq!(err(tokenize_with_limit(r#""()()""#, 2, alloc())).kind, ErrorKind::Budget);
 }
 
 #[test]
@@ -74,7 +96,7 @@ fn chained_path_highlights_stop_at_token_budget() {
 
 #[test]
 fn floating_unit_rejects_two_to_the_63rd() {
-    let err = crate::lex::tokenize("9223372036854775808.0ns", alloc()).unwrap_err();
+    let err = err(crate::lex::tokenize("9223372036854775808.0ns", alloc()));
     assert_eq!(err.kind, ErrorKind::Overflow);
     assert!(crate::lex::tokenize("9223372036854775807ns", alloc()).is_ok());
 }
@@ -85,7 +107,7 @@ fn nested_shell_owners_release_on_error_clone_and_cancellation() {
     let erased = blaze_own::Erased::new(&counting);
     let a = erased.handle();
     {
-        let block = crate::parse("1 + 2 * 3", a).unwrap();
+        let block = ok(crate::parse("1 + 2 * 3", a));
         let mut copy = block.clone();
         copy.stmts.inner_mut().clear();
         assert_eq!(block.stmts.as_slice().len(), 1);
@@ -93,7 +115,7 @@ fn nested_shell_owners_release_on_error_clone_and_cancellation() {
         let err = ShellError::new(ErrorKind::User, Span::ZERO, "failed", a)
             .with_help("first", a)
             .with_help("second", a);
-        assert_eq!(err.help.as_ref().unwrap().as_str(), "second");
+        assert_eq!(some(err.help.as_ref()).as_str(), "second");
 
         let mut machine = Machine::new("open hello.txt", EngineState::new("/work", &[], a));
         assert!(matches!(machine.step(), Step::Need(_)));
@@ -193,7 +215,7 @@ impl FakeHost {
                         name: Scoped::new(String::from_str(p), alloc),
                         kind: FileKind::File,
                         analysis: None,
-                        size: Bytes(i64::try_from(bytes.len()).expect("fixture length fits i64")),
+                        size: Bytes(ok(i64::try_from(bytes.len()))),
                         modified: self.now,
                         readonly: false,
                     })
@@ -649,7 +671,7 @@ fn cow_fork_and_transactional_rollback() {
     assert_eq!(branch_b.value, Value::Int(999));
     assert_eq!(branch_b.state.cwd.as_ref(), "/work");
     // Original snapshot untouched!
-    assert_eq!(r1.state.get_var("y").unwrap().value, Value::Int(25));
+    assert_eq!(some(r1.state.get_var("y")).value, Value::Int(25));
     assert_eq!(r1.state.cwd.as_ref(), "/work");
 
     // Immutability check + transactional rollback on error.
@@ -657,7 +679,7 @@ fn cow_fork_and_transactional_rollback() {
     assert_ne!(err.exit_code, 0);
     assert!(matches!(err.value, Value::Error(ref e) if e.kind == ErrorKind::Immutable));
     // `$y` rolled back to 25 because the line failed!
-    assert_eq!(err.state.get_var("y").unwrap().value, Value::Int(25));
+    assert_eq!(some(err.state.get_var("y")).value, Value::Int(25));
 }
 
 #[test]
@@ -808,7 +830,7 @@ fn automatic_tables_bound_padding_and_preserve_column_order() {
         row.insert_str(&alloc::format!("k{i}"), Value::Int(i));
         rows.push(Value::Record(row));
         if i == 1 {
-            let table = crate::Table::try_from_list(&rows, alloc()).unwrap();
+            let table = some(crate::Table::try_from_list(&rows, alloc()));
             assert_eq!(table.cell(0, 1), Some(&Value::Nothing));
             assert_eq!(table.cell(1, 1), Some(&Value::Int(1)));
         }
@@ -883,7 +905,7 @@ fn rust_operators_reach_the_host_as_one_cell() {
             let result = host.run(&src, base_state());
             assert_eq!(result.exit_code, 0, "{src}: {:?}", result.value);
             assert_eq!(host.rust_calls.len(), before + 1);
-            assert_eq!(host.rust_calls.last().unwrap().1, code);
+            assert_eq!(some(host.rust_calls.last()).1, code);
             assert!(highlight(&src, alloc()).as_slice().iter().any(|part| {
                 part.kind == crate::lex::HighlightKind::RustCode && part.span.slice(&src).trim() == code
             }), "{src}");
@@ -901,17 +923,17 @@ fn comptime_header_waits_for_body_without_swallowing_the_next_command() {
         ":rs comptime fn Partial(T: Type) -> Type\n { T |> f.match { x =>",
     ] {
         assert!(is_incomplete(src), "{src}");
-        assert_eq!(crate::lex::tokenize(src, alloc()).unwrap_err().kind, ErrorKind::Lex);
+        assert_eq!(err(crate::lex::tokenize(src, alloc())).kind, ErrorKind::Lex);
     }
     for src in [":rs comptime fn_name()", ":rs notcomptime fn", ":rs \"comptime fn\"", ":rs // comptime fn"] {
         assert!(!is_incomplete(src), "{src}");
     }
     let src = ":rs comptime fn Partial(T: Type) -> Type\r\n { T }\r\necho 1";
-    let tokens = crate::lex::tokenize(src, alloc()).unwrap();
+    let tokens = ok(crate::lex::tokenize(src, alloc()));
     assert!(matches!(&tokens.as_slice()[0].kind, TokKind::RustCell(code)
         if code.as_str() == "comptime fn Partial(T: Type) -> Type\r\n { T }"));
     assert!(matches!(&tokens.as_slice()[1].kind, TokKind::Newline));
-    let tokens = crate::lex::tokenize(":rs comptime\n //bin/echo hello", alloc()).unwrap();
+    let tokens = ok(crate::lex::tokenize(":rs comptime\n //bin/echo hello", alloc()));
     assert!(matches!(&tokens.as_slice()[0].kind, TokKind::RustCell(code)
         if code.as_str() == "comptime"));
     assert!(matches!(&tokens.as_slice()[1].kind, TokKind::Newline));
@@ -959,7 +981,7 @@ fn shorthand_continuation_stops_before_the_next_shell_command() {
     }
     for src in [":rs [x)", ":rs x }", "rust { (x }", "rust { [x) }"] {
         assert!(!is_incomplete(src), "{src}");
-        let err = crate::lex::tokenize(src, alloc()).unwrap_err();
+        let err = err(crate::lex::tokenize(src, alloc()));
         assert_eq!(err.kind, ErrorKind::Lex);
         let spans = highlight(src, alloc());
         assert!(spans.as_slice().windows(2).any(|pair| {
@@ -978,7 +1000,7 @@ fn shorthand_continuation_stops_before_the_next_shell_command() {
         let at = src.len();
         src.push_str(opener);
         src.push_str("trailing text");
-        let err = crate::lex::tokenize(&src, alloc()).unwrap_err();
+        let err = err(crate::lex::tokenize(&src, alloc()));
         assert_eq!(err.kind, ErrorKind::Budget);
         assert_eq!(err.span, Span::from_usize(at, at + opener.len()));
         let spans = highlight(&src, alloc());
@@ -990,11 +1012,11 @@ fn shorthand_continuation_stops_before_the_next_shell_command() {
         }), "{src}");
     }
     for src in [":rs x // |>\recho 1", ":rs x\n.match.name", ":rs x\n.match_foo"] {
-        let tokens = crate::lex::tokenize(src, alloc()).unwrap();
+        let tokens = ok(crate::lex::tokenize(src, alloc()));
         assert!(matches!(&tokens.as_slice()[1].kind, TokKind::Newline), "{src}");
     }
     let src = ":rs x |>\n f\necho 1 | where $it > 0";
-    let tokens = crate::lex::tokenize(src, alloc()).unwrap();
+    let tokens = ok(crate::lex::tokenize(src, alloc()));
     let tokens = tokens.as_slice();
     assert!(matches!(&tokens[0].kind, TokKind::RustCell(code) if code.as_str() == "x |>\n f"));
     assert!(matches!(&tokens[1].kind, TokKind::Newline));
@@ -1168,7 +1190,7 @@ fn external_argv_preserves_attached_flag_values_and_separate_words() {
 #[test]
 fn external_argv_rejects_adjacent_fragments_and_embedded_nul_before_spawn() {
     for src in ["^tool 'path'--flag", "^tool prefix'path'"] {
-        assert_eq!(crate::parse(src, alloc()).unwrap_err().kind, ErrorKind::Parse);
+        assert_eq!(err(crate::parse(src, alloc())).kind, ErrorKind::Parse);
     }
     let mut machine = Machine::new(r#"^tool "a\0b""#, base_state());
     let Step::Done(out) = machine.step() else { panic!("unexpected host effect") };
@@ -1253,7 +1275,7 @@ fn rm_defaults_to_trash_and_parses_permanent_flag() {
     );
 
     // Spec documents `-P` and `--permanent`.
-    let spec = crate::builtins::find_spec("rm").expect("rm spec");
+    let Some(spec) = crate::builtins::find_spec("rm") else { panic!("missing rm spec") };
     assert!(spec.flags.contains(&"-P"));
     assert!(spec.flags.contains(&"--permanent"));
 }
@@ -1276,7 +1298,7 @@ fn tree_builtin_builds_hierarchical_dataframe() {
     let st = base_state();
 
     // Spec registered with all documented flags.
-    let spec = crate::builtins::find_spec("tree").expect("tree spec");
+    let Some(spec) = crate::builtins::find_spec("tree") else { panic!("missing tree spec") };
     assert!(spec.flags.contains(&"-L"));
     assert!(spec.flags.contains(&"--depth"));
     assert!(spec.flags.contains(&"-a"));
@@ -1294,8 +1316,7 @@ fn tree_builtin_builds_hierarchical_dataframe() {
         panic!("expected table from `tree`, got {:?}", res.value);
     };
     assert!(!tbl.default_grid);
-    let col_names: StdVec<&str> =
-        (0..tbl.ncols()).map(|c| tbl.columns.get(c).unwrap().as_ref()).collect();
+    let col_names: StdVec<&str> = tbl.columns.iter().map(|name| name.as_ref()).collect();
     assert_eq!(
         col_names,
         alloc::vec!["name", "size", "modified", "type", "path", "tree_prefix", "depth"]
@@ -1313,9 +1334,9 @@ fn tree_builtin_builds_hierarchical_dataframe() {
 
     let rows: StdVec<(&str, &str, &str, i64)> = (0..tbl.nrows())
         .map(|r| {
-            let name = tbl.get_by_name(r, "name").and_then(Value::as_str).unwrap();
-            let path = tbl.get_by_name(r, "path").and_then(Value::as_str).unwrap();
-            let prefix = tbl.get_by_name(r, "tree_prefix").and_then(Value::as_str).unwrap();
+            let name = some(tbl.get_by_name(r, "name").and_then(Value::as_str));
+            let path = some(tbl.get_by_name(r, "path").and_then(Value::as_str));
+            let prefix = some(tbl.get_by_name(r, "tree_prefix").and_then(Value::as_str));
             let depth = match tbl.get_by_name(r, "depth") {
                 Some(Value::Int(d)) => *d,
                 other => panic!("expected int depth, got {other:?}"),
@@ -1622,7 +1643,7 @@ fn parse_bounds_folded_expression_depth_but_allows_wide_lists() {
         for _ in 0..crate::parse::MAX_PARSE_DEPTH {
             src.push_str(suffix);
         }
-        assert_eq!(crate::parse(&src, alloc()).unwrap_err().kind, ErrorKind::Budget);
+        assert_eq!(err(crate::parse(&src, alloc())).kind, ErrorKind::Budget);
     }
     let mut wide = StdString::from("[");
     for _ in 0..crate::parse::MAX_PARSE_DEPTH {
@@ -1635,6 +1656,6 @@ fn parse_bounds_folded_expression_depth_but_allows_wide_lists() {
 #[test]
 fn truncated_negative_match_patterns_report_parse_errors() {
     for src in ["match 1 { -", "match 1 { 0..-"] {
-        assert_eq!(crate::parse(src, alloc()).unwrap_err().kind, ErrorKind::Parse);
+        assert_eq!(err(crate::parse(src, alloc())).kind, ErrorKind::Parse);
     }
 }

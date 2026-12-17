@@ -1,5 +1,6 @@
 {
   "crate": "blaze-ctx",
+  "edition_2026_11_ready": false,
   "status": "clean",
   "wave": 3,
   "last_pr": 4278,
@@ -151,6 +152,16 @@
         "crates/blaze-ctx/src/tests.rs",
         "crates/blaze-ctx/src/tree.rs"
       ]
+    },
+    {
+      "lane": "H504",
+      "severity": "P2",
+      "summary": "Replace cache value macros and remove unwrap and expect calls from tests.",
+      "mechanism": "Preallocate records for graph edges, exports and headings in the existing field order. Build schema fixtures with Value::record and share a caller-tracked Result helper across test modules.",
+      "files": [
+        "crates/blaze-ctx/src/tests.rs",
+        "crates/blaze-ctx/src/tree.rs"
+      ]
     }
   ],
   "open": [
@@ -187,6 +198,7 @@
     "H414 static review found no macro definitions, allow attributes or production casts. Added coverage for |> and .match queries, signatures, cache round trips, teardown and the old export cutoff. The scanner covers the existing lib.rs or main.rs snapshot, without macro expansion. Cache publication already uses non-durable atomic replacement. No hand-written retry, cleanup guard or sorted run scan matched Pack 3–4. Codec keys, bytes and writer outputs follow the external allocator-bearing signatures. Tests await CI.",
     "H446 edition_2026_11_ready=true (static review only). Text reads the guarded string directly and uses its stored allocator for growth. Tests use borrowed iterators and arrays without std or alloc imports.",
     "H466 P1 (embed.rs, source.rs, tests.rs, tree.rs). Reject malformed v4 cache graphs and exclude fake inner documentation from source metadata. Stream CBOR before allocating the value tree. Validate node identities, edge order and endpoints, embedding dimensions and references. Use the source lexer to recognize inner docs outside literals and nested comments.",
-    "H466 edition_2026_11_ready=true (static review only). Added unrun tests for hostile CBOR, invalid graph references and vector payloads, deep comments and multi-hash literals."
+    "H466 edition_2026_11_ready=true (static review only). Added unrun tests for hostile CBOR, invalid graph references and vector payloads, deep comments and multi-hash literals.",
+    "H504 Static review found no local macro definitions, value or fields macros, or unwrap or expect calls. The CLI still invokes bstd::path!, a declarative macro defined in blaze-std, so edition readiness remains unconfirmed."
   ]
 }

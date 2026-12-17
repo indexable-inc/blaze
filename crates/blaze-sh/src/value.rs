@@ -1360,10 +1360,10 @@ impl<'a> Value<'a> {
     }
 
     fn encode_error(error: &ShellError<'a>, alloc: Alloc<'a>) -> blaze_data::Value<Alloc<'a>> {
-        blaze_data::value!(in alloc; {
-            "kind": error.kind.as_str(),
-            "message": error.message.as_str(),
-        })
+        blaze_data::Value::record(alloc)
+            .field("kind", error.kind.as_str())
+            .field("message", error.message.as_str())
+            .build()
     }
 
     fn encode_data(&self, alloc: Alloc<'a>) -> Result<blaze_data::Value<Alloc<'a>>, fmt::Error> {

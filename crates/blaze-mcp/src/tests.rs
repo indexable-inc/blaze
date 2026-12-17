@@ -59,7 +59,9 @@ fn initialize_notification_and_ping_lifecycle() {
         );
         assert!(core.is_initialized());
         let Step::Reply(reply) = step else { panic!("expected Reply, got {step:?}") };
-        let val = read_in(reply.as_bytes(), JsonLimits::SHIPPED, &counting).expect("valid JSON");
+        let Ok(val) = read_in(reply.as_bytes(), JsonLimits::SHIPPED, &counting) else {
+            panic!("invalid initialize reply: {}", reply.as_str());
+        };
         reply.free();
 
         let Value::Map(ref env) = val else { panic!("expected object") };
@@ -151,7 +153,9 @@ fn tools_list_exposes_exactly_two_tools() {
         let step =
             core.step(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#);
         let Step::Reply(reply) = step else { panic!("expected Reply") };
-        let parsed = read_in(reply.as_bytes(), JsonLimits::SHIPPED, &counting).expect("valid JSON");
+        let Ok(parsed) = read_in(reply.as_bytes(), JsonLimits::SHIPPED, &counting) else {
+            panic!("invalid tools/list reply: {}", reply.as_str());
+        };
         let Value::Map(ref env) = parsed else {
             panic!("expected map")
         };
@@ -306,7 +310,10 @@ fn tools_call_blaze_rpc_delegates_strictly_to_blaze_api() {
                 expected_id.free();
                 match request {
                     Request::Build { target, mode, .. } => {
-                        assert_eq!(target, Target::package("blaze-mcp", &counting).expect("wire text"));
+                        let Ok(expected) = Target::package("blaze-mcp", &counting) else {
+                            panic!("failed to allocate the blaze-mcp package target");
+                        };
+                        assert_eq!(target, expected);
                         assert_eq!(mode, CompileMode::Jit { eager: true });
                     }
                     Request::Check { .. } | Request::Run { .. } | Request::Test { .. }
@@ -457,8 +464,9 @@ fn assert_error_code(
     let Step::Reply(reply) = &*step else {
         panic!("expected Reply with error {expected_code}, got {:?}", &*step);
     };
-    let parsed =
-        read_in(reply.as_bytes(), JsonLimits::SHIPPED, alloc).expect("valid JSON");
+    let Ok(parsed) = read_in(reply.as_bytes(), JsonLimits::SHIPPED, alloc) else {
+        panic!("invalid JSON error reply: {}", reply.as_str());
+    };
     let Value::Map(ref env) = parsed else {
         panic!("reply was not a JSON object: {}", reply.as_str());
     };
@@ -609,10 +617,12 @@ fn rpc_failure_summary_surfaces_diagnostic_code_despite_stdout() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
     with alloc = erased.handle() {
-        let response = blaze_api::decode_response_json(
+        let Ok(response) = blaze_api::decode_response_json(
             r#"{"status":"ok","exit_code":1,"stdout":"partial","diagnostics":[{"severity":"error","code":"E0308","message":"mismatch"}]}"#,
             &counting,
-        ).expect("typed RPC response");
+        ) else {
+            panic!("expected a typed RPC response with an error diagnostic");
+        };
         let summary = format_rpc_summary_in(&response);
         assert_eq!(summary.as_str(), "failed (exit_code=1)\nerror[E0308]: mismatch");
         summary.free();
@@ -625,10 +635,12 @@ fn rpc_failure_without_error_keeps_output_before_diagnostics() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
     with alloc = erased.handle() {
-        let response = blaze_api::decode_response_json(
+        let Ok(response) = blaze_api::decode_response_json(
             r#"{"status":"ok","exit_code":2,"stderr":"link failed","stdout":"partial","diagnostics":[{"severity":"warning","message":"unused"},{"severity":"note","message":"details"}]}"#,
             &counting,
-        ).expect("typed RPC response");
+        ) else {
+            panic!("expected a typed RPC response with link failure output");
+        };
         let summary = format_rpc_summary_in(&response);
         assert_eq!(
             summary.as_str(),

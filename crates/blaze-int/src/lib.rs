@@ -60,8 +60,11 @@
 
 use core::{fmt, marker::PhantomData};
 
-/// The conversions from `S` to `T` as `const fn`s, one inherent impl per pair the table has:
-/// `Cast::<u64, u32>::narrow(x)`. Never made: it only names the pair.
+mod narrow;
+mod truncate;
+mod widen;
+
+/// Names a source and target for const conversions such as `Cast::<u64, u32>::narrow(x)`.
 pub struct Cast<S, T>(PhantomData<fn(S) -> T>);
 
 /// A value that did not fit, as wide as any integer: unsigned when its type is.
@@ -183,6 +186,19 @@ pub trait Int: Copy {
     }
 }
 
+impl Int for u8 {}
+impl Int for u16 {}
+impl Int for u32 {}
+impl Int for u64 {}
+impl Int for u128 {}
+impl Int for usize {}
+impl Int for i8 {}
+impl Int for i16 {}
+impl Int for i32 {}
+impl Int for i64 {}
+impl Int for i128 {}
+impl Int for isize {}
+
 /// An id as an index: `u32` to `usize`, which loses nothing where `usize` has 32 bits or more.
 #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
 #[inline(always)]
@@ -197,73 +213,6 @@ pub const fn len32(len: usize) -> Result<u32, Narrowed> {
     Cast::<usize, u32>::narrow(len)
 }
 
-// Emit the const methods, trait impls and edge tests from the same rows.
-macro_rules! impls {
-    ($(
-        $s:ident $sign:ident: widen [$($w:ident),*] widen_ptr [$($p:ident),*]
-            narrow [$($n:ident),*] truncate [$($t:ident),*];
-    )*) => {
-        $(
-            impl Int for $s {}
-            $( widen! { $s $sign => $w } )*
-            $(
-                #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
-                widen! { $s $sign => $p }
-            )*
-            $( narrow! { $s $sign => $n } )*
-            $( truncate! { $s => $t } )*
-        )*
-
-        #[cfg(test)]
-        mod pair_tests {
-            use super::Cast;
-            use super::tests::{Primitive, check_narrow, check_truncate, check_widen, each_other_once};
-
-            $(
-                impl Primitive for $s {
-                    type Bytes = [u8; core::mem::size_of::<$s>()];
-                    const NAME: &'static str = stringify!($s);
-                    const MIN: Self = <$s>::MIN;
-                    const MAX: Self = <$s>::MAX;
-                    const ZERO: Self = 0;
-                    const CASES: [Self; 9] = [
-                        Self::MIN, Self::MIN + 1, Self::MAX - 1, Self::MAX,
-                        0, 1, Self::wrapping_sub(0, 1), Self::MAX / 2, Self::MAX / 2 + 1,
-                    ];
-
-                    fn big_endian(self) -> Self::Bytes {
-                        self.to_be_bytes()
-                    }
-
-                    fn neighbors(self) -> [Self; 3] {
-                        [self, self.wrapping_add(1), self.wrapping_sub(1)]
-                    }
-                }
-            )*
-
-            #[test]
-            fn every_pair_at_its_edges() {
-                $(
-                    $( check_widen(Cast::<$s, $w>::widen); )*
-                    $(
-                        #[cfg(any(target_pointer_width = "32", target_pointer_width = "64"))]
-                        check_widen(Cast::<$s, $p>::widen);
-                    )*
-                    $( check_narrow(Cast::<$s, $n>::narrow, Cast::<$s, $n>::saturate, Cast::<$s, $n>::narrow_or_stop); )*
-                    $( check_truncate(Cast::<$s, $t>::truncate); )*
-                    let named: &[&str] = &[$(stringify!($w),)* $(stringify!($p),)* $(stringify!($n),)*];
-                    let narrowed: &[&str] = &[$(stringify!($n),)*];
-                    let truncated: &[&str] = &[$(stringify!($t),)*];
-                    each_other_once(stringify!($s), named);
-                    for it in truncated {
-                        assert!(narrowed.contains(it), "{} -> {it} truncates but is no narrowing", stringify!($s));
-                    }
-                )*
-            }
-        }
-    };
-}
-
 // Copy the low bytes in significance order, extending with the source sign
 // byte when needed. Both lengths are constants fixed by integer types.
 #[inline(always)]
@@ -276,198 +225,6 @@ const fn resize_le<const N: usize>(mut src: &[u8], extension: u8) -> [u8; N] {
         dst = tail;
     }
     bytes
-}
-
-macro_rules! widen {
-    (@extension unsigned, $x:ident) => { 0 };
-    (@extension signed, $x:ident) => { if $x < 0 { u8::MAX } else { 0 } };
-    ($s:ident $sign:ident => $t:ident) => {
-        impl Cast<$s, $t> {
-            /// The same value: every value of the source fits.
-            #[inline(always)]
-            pub const fn widen(x: $s) -> $t {
-                <$t>::from_le_bytes(resize_le(&x.to_le_bytes(), widen!(@extension $sign, x)))
-            }
-        }
-
-        impl Widen<$t> for $s {
-            #[inline(always)]
-            fn widened(self) -> $t {
-                Cast::<$s, $t>::widen(self)
-            }
-        }
-    };
-}
-
-macro_rules! narrow {
-    (@wide u128 => u128, $x:ident) => { $x };
-    (@wide i128 => i128, $x:ident) => { $x };
-    (@wide $s:ident => $w:ident, $x:ident) => { Cast::<$s, $w>::widen($x) };
-    // Every nonnegative signed integer fits in u128.
-    (@signed_fits $wide:ident => u128) => { $wide >= 0 };
-    (@signed_fits $wide:ident => $t:ident) => {
-        {
-            let min = <$t>::MIN;
-            let max = <$t>::MAX;
-            $wide >= narrow!(@wide $t => i128, min) && $wide <= narrow!(@wide $t => i128, max)
-        }
-    };
-    ($s:ident unsigned => $t:ident) => {
-        impl Cast<$s, $t> {
-            /// Range-checked conversion returning `Err(wide)` without constructing [`Narrowed`].
-            #[inline(always)]
-            const fn try_cast(x: $s) -> Result<$t, u128> {
-                let wide = narrow!(@wide $s => u128, x);
-                let max = u128::from_le_bytes(resize_le(&<$t>::MAX.to_le_bytes(), 0));
-                if wide <= max {
-                    Ok(<$t>::from_le_bytes(resize_le(&wide.to_le_bytes(), 0)))
-                } else {
-                    Err(wide)
-                }
-            }
-
-            /// The same value, or a [`Narrowed`] naming it.
-            #[inline(always)]
-            pub const fn narrow(x: $s) -> Result<$t, Narrowed> {
-                match Self::try_cast(x) {
-                    Ok(it) => Ok(it),
-                    Err(wide) => Err(Narrowed { value: Value::Unsigned(wide), from: stringify!($s), to: stringify!($t) }),
-                }
-            }
-
-            /// The value clamped to the target's range.
-            #[inline(always)]
-            pub const fn saturate(x: $s) -> $t {
-                match Self::try_cast(x) {
-                    Ok(it) => it,
-                    Err(_) => <$t>::MAX,
-                }
-            }
-        }
-        narrow! { @common $s => $t }
-    };
-    ($s:ident signed => $t:ident) => {
-        impl Cast<$s, $t> {
-            /// Range-checked conversion returning `Err(wide)` without constructing [`Narrowed`].
-            #[inline(always)]
-            const fn try_cast(x: $s) -> Result<$t, i128> {
-                let wide = narrow!(@wide $s => i128, x);
-                let fits = narrow!(@signed_fits wide => $t);
-                if fits {
-                    Ok(<$t>::from_le_bytes(resize_le(&wide.to_le_bytes(), 0)))
-                } else {
-                    Err(wide)
-                }
-            }
-
-            /// The same value, or a [`Narrowed`] naming it.
-            #[inline(always)]
-            pub const fn narrow(x: $s) -> Result<$t, Narrowed> {
-                match Self::try_cast(x) {
-                    Ok(it) => Ok(it),
-                    Err(wide) => Err(Narrowed { value: Value::Signed(wide), from: stringify!($s), to: stringify!($t) }),
-                }
-            }
-
-            /// The value clamped to the target's range.
-            #[inline(always)]
-            pub const fn saturate(x: $s) -> $t {
-                match Self::try_cast(x) {
-                    Ok(it) => it,
-                    Err(_) if x < 0 => <$t>::MIN,
-                    Err(_) => <$t>::MAX,
-                }
-            }
-        }
-        narrow! { @common $s => $t }
-    };
-    (@common $s:ident => $t:ident) => {
-        impl Cast<$s, $t> {
-            /// The same value; one that does not fit is a bug. The panic names both types (a
-            /// `const fn` cannot format the value; [`Int::narrow_or_stop`] names it too).
-            #[inline(always)]
-            #[track_caller]
-            pub const fn narrow_or_stop(x: $s) -> $t {
-                match Self::try_cast(x) {
-                    Ok(it) => it,
-                    Err(_) => panic!(concat!(
-                        "blaze_int: narrow_or_stop: a ",
-                        stringify!($s),
-                        " value does not fit in ",
-                        stringify!($t),
-                        " (an invariant the caller states was broken)"
-                    )),
-                }
-            }
-        }
-
-        impl Narrow<$t> for $s {
-            #[inline(always)]
-            fn narrowed(self) -> Result<$t, Narrowed> {
-                Cast::<$s, $t>::narrow(self)
-            }
-        }
-
-        impl Saturate<$t> for $s {
-            #[inline(always)]
-            fn saturated(self) -> $t {
-                Cast::<$s, $t>::saturate(self)
-            }
-        }
-    };
-}
-
-macro_rules! truncate {
-    ($s:ident => $t:ident) => {
-        impl Cast<$s, $t> {
-            /// The low bits of the source, on purpose.
-            #[inline(always)]
-            pub const fn truncate(x: $s) -> $t {
-                <$t>::from_le_bytes(resize_le(&x.to_le_bytes(), 0))
-            }
-        }
-
-        impl Truncate<$t> for $s {
-            #[inline(always)]
-            fn truncated(self) -> $t {
-                Cast::<$s, $t>::truncate(self)
-            }
-        }
-    };
-}
-
-// For each source, widen, widen_ptr and narrow name every other integer once.
-// widen_ptr requires at least 32 pointer bits. Truncation targets are narrowing
-// targets with no more bits than the source on both supported pointer widths.
-impls! {
-    u8 unsigned: widen [u16, u32, u64, u128, usize, i16, i32, i64, i128, isize] widen_ptr []
-        narrow [i8] truncate [];
-    u16 unsigned: widen [u32, u64, u128, usize, i32, i64, i128] widen_ptr [isize]
-        narrow [u8, i8, i16] truncate [u8, i8];
-    u32 unsigned: widen [u64, u128, i64, i128] widen_ptr [usize]
-        narrow [u8, u16, i8, i16, i32, isize] truncate [u8, u16, i8, i16];
-    u64 unsigned: widen [u128, i128] widen_ptr []
-        narrow [u8, u16, u32, usize, i8, i16, i32, i64, isize]
-        truncate [u8, u16, u32, usize, i8, i16, i32, isize];
-    u128 unsigned: widen [] widen_ptr []
-        narrow [u8, u16, u32, u64, usize, i8, i16, i32, i64, i128, isize]
-        truncate [u8, u16, u32, u64, usize, i8, i16, i32, i64, isize];
-    usize unsigned: widen [u64, u128, i128] widen_ptr []
-        narrow [u8, u16, u32, i8, i16, i32, i64, isize] truncate [u8, u16, u32, i8, i16, i32];
-    i8 signed: widen [i16, i32, i64, i128, isize] widen_ptr []
-        narrow [u8, u16, u32, u64, u128, usize] truncate [];
-    i16 signed: widen [i32, i64, i128, isize] widen_ptr []
-        narrow [u8, u16, u32, u64, u128, usize, i8] truncate [u8, i8];
-    i32 signed: widen [i64, i128] widen_ptr [isize]
-        narrow [u8, u16, u32, u64, u128, usize, i8, i16] truncate [u8, u16, i8, i16];
-    i64 signed: widen [i128] widen_ptr []
-        narrow [u8, u16, u32, u64, u128, usize, i8, i16, i32, isize]
-        truncate [u8, u16, u32, usize, i8, i16, i32, isize];
-    i128 signed: widen [] widen_ptr []
-        narrow [u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, isize]
-        truncate [u8, u16, u32, u64, usize, i8, i16, i32, i64, isize];
-    isize signed: widen [i64, i128] widen_ptr []
-        narrow [u8, u16, u32, u64, u128, usize, i8, i16, i32] truncate [u8, u16, u32, i8, i16, i32];
 }
 
 /// A `usize` statically proved strictly less than `N` (checked once at construction,
@@ -518,6 +275,9 @@ impl<const N: usize> Idx<N> {
 pub mod time;
 
 pub use time::{Clock, Deadline, Nanos};
+
+#[cfg(test)]
+mod pair_tests;
 
 #[cfg(test)]
 mod tests;

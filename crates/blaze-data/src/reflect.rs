@@ -425,6 +425,7 @@ mod tests {
     use blaze_own::testing::heap;
 
     use super::{FieldDesc, ReflectType, TypeReflect, TypeTag};
+    use crate::test_support::{ok, some};
 
     #[repr(C)]
     struct Particle {
@@ -461,10 +462,9 @@ mod tests {
 
     #[test]
     fn schema_propagates_every_allocation_failure() {
-        let events = blaze_own::testing::every_failure(&heap().alloc(), |alloc| {
+        let events = ok(blaze_own::testing::every_failure(&heap().alloc(), |alloc| {
             Particle::TYPE_REFLECT.to_schema_value(alloc).map(drop)
-        })
-        .expect("schema allocation failure must reach the caller");
+        }));
         assert!(events > 0);
     }
 
@@ -480,10 +480,10 @@ mod tests {
         assert_eq!(tr.field_count(), 4);
         assert_eq!(tr.total_field_bytes(), 4 + 4 + 1 + 8);
 
-        let fx = tr.field_by_name("x").expect("x");
-        let fy = tr.field_by_name("y").expect("y");
-        let fa = tr.field_by_name("active").expect("active");
-        let fid = tr.field_by_name("id").expect("id");
+        let fx = some(tr.field_by_name("x"));
+        let fy = some(tr.field_by_name("y"));
+        let fa = some(tr.field_by_name("active"));
+        let fid = some(tr.field_by_name("id"));
         assert_eq!(fx.offset, core::mem::offset_of!(Particle, x));
         assert_eq!(fy.offset, core::mem::offset_of!(Particle, y));
         assert_eq!(fa.offset, core::mem::offset_of!(Particle, active));
@@ -493,14 +493,14 @@ mod tests {
         assert!(TypeTag::from_tag_str("bool") == TypeTag::Bool);
         assert!(TypeTag::from_tag_str("u64") == TypeTag::U64);
 
-        let schema = tr.to_schema_value(a).expect("schema");
+        let schema = ok(tr.to_schema_value(a));
         assert_eq!(schema.get("kind").and_then(|v| v.as_str()), Some("struct"));
         assert_eq!(schema.get("name").and_then(|v| v.as_str()), Some("Particle"));
-        let fields = schema.get("fields").and_then(|v| v.as_list()).expect("fields");
+        let fields = some(schema.get("fields").and_then(|v| v.as_list()));
         assert_eq!(fields.len(), 4);
         assert_eq!(
             fields.get(3).and_then(|f| f.get("offset")).and_then(|v| v.as_int()).and_then(|n| n.as_u64()),
-            Some(u64::try_from(core::mem::offset_of!(Particle, id)).unwrap()),
+            Some(ok(u64::try_from(core::mem::offset_of!(Particle, id)))),
         );
         assert_eq!(
             fields.get(2).and_then(|f| f.get("tag")).and_then(|v| v.as_str()),
