@@ -13,10 +13,10 @@
 //! - Every guest RAM mapping is validated by the 4 KiB WHPX [`HypervisorMemoryPolicy`] and
 //!   backed exclusively by `AnonymousPrivateGuestRam` (`VirtualAlloc(..., PAGE_READWRITE)`).
 //! - [`WhpxGuestMemoryVm`] drops `WhvPartition` strictly before `VirtualFree`.
+//! - [`WhpxLinuxDriver::run`] borrows the driver exclusively, so host RAM views cannot
+//!   overlap vCPU execution, even through a network callback.
 
 #![forbid(unsafe_code)]
-
-use core::cell::Cell;
 
 use blaze_sys::hv_pure::{
     HV_PAGE_SIZE_4K, HvAarch64Regs, HvExit, HvMemoryAccess, HvStepControl,
@@ -90,7 +90,6 @@ pub struct WhpxLinuxDriver {
     policy: HypervisorMemoryPolicy,
     // The driver has no allocator. Retain proofs for every live mapping, including slot zero.
     regions: [Option<VerifiedGuestMemoryRegion>; MAX_REGIONS],
-    host_view: Cell<bool>,
 }
 
 impl WhpxLinuxDriver {
@@ -128,7 +127,6 @@ impl WhpxLinuxDriver {
             vm,
             policy,
             regions: [None; MAX_REGIONS],
-            host_view: Cell::new(false),
         };
         driver.map_guest_region(0, 0, EL1_STUB_GPA, stub_len, GuestStage2Access::ReadExec)?;
         Ok(driver)
@@ -190,21 +188,17 @@ impl WhpxLinuxDriver {
         };
         self.vm.map_guest_ram(host_offset, guest_gpa, size_bytes, access)?;
         *slot = Some(proof);
-        self.host_view.set(false);
         Ok(())
     }
 
     /// Borrows the host view of guest RAM mutably for populating ELF segments / initial stack
     /// before calling [`Self::run`]. The first page is reserved for the EL1 stub.
     pub fn ram_mut(&mut self) -> &mut [u8] {
-        self.host_view.set(false);
         self.vm.ram_mut()
     }
 
-    /// Borrows the host view of guest RAM read-only. Before running again, call
-    /// `ram_mut()` to prove that every shared view has expired.
-    pub fn ram(&self) -> &[u8] {
-        self.host_view.set(true);
+    /// Borrows guest RAM read-only. End this borrow before calling [`Self::run`].
+    pub fn ram(&mut self) -> &[u8] {
         self.vm.ram()
     }
 
@@ -244,7 +238,7 @@ impl WhpxLinuxDriver {
     /// Boots the EL1 trampoline into EL0 and drives [`LinuxSentry::step`] until guest exit,
     /// fault, shutdown, or `max_exits`.
     pub fn run<'a, N>(
-        &self,
+        &mut self,
         sentry: &mut LinuxSentry<'a>,
         max_exits: u64,
         mut on_net: N,
@@ -257,9 +251,6 @@ impl WhpxLinuxDriver {
             return Err(WhpxDriverError::ExitLimitExceeded);
         }
         // ram_mut exposes the full backing, including the boot instructions.
-        if self.host_view.get() {
-            return Err(WhpxDriverError::WhpxFailed);
-        }
         if !self.mapped_entry(&initial_el0)
             || self.vm.ram().get(..EL1_STUB_PAGE_SIZE) != Some(build_el1_stub_page().as_slice())
         {
@@ -324,10 +315,6 @@ impl WhpxLinuxDriver {
                         }
                         SentryEffect::Net { tid, op } => {
                             let reply = on_net(tid, op);
-                            // The callback can borrow ram() via another shared driver reference.
-                            if self.host_view.get() {
-                                return HvStepControl::Stop(-1);
-                            }
                             effect = sentry.complete_net_op(tid, reply);
                         }
                         SentryEffect::Exited { pid, exit_code, signal } => {

@@ -70,7 +70,7 @@ impl<A: Allocator> PageAlignedSegment<A> {
             what: "page-aligned BLPS segment", len: bytes.len(), additional: PAGE_SIZE - 1,
         })?;
         let mut storage = OwnVec::<u8, A>::try_with_capacity_in(capacity, alloc)?;
-        let prefix = storage.as_ptr().addr().wrapping_neg() & (PAGE_SIZE - 1);
+        let prefix = (storage.as_ptr() as usize).wrapping_neg() & (PAGE_SIZE - 1);
         storage.resize(prefix, 0);
         storage.try_extend_from_slice(bytes)?;
         Ok(Self { storage, prefix })
@@ -91,7 +91,7 @@ impl<A: Allocator> PageAlignedSegment<A> {
     /// Number of 16 KiB page blocks backing this segment.
     #[inline]
     pub fn page_count(&self) -> usize {
-        self.len().div_ceil(PAGE_SIZE)
+        self.chunks().pages.len()
     }
 
     /// Iterates over 16 KiB page-aligned `(file_offset, bytes)` slices whose concatenation is the
@@ -1326,7 +1326,7 @@ mod tests {
                             );
                             assert_eq!(offset, expected_off, "chunk offsets must be contiguous");
                             assert_eq!(
-                                bytes.as_ptr().addr() % PAGE_SIZE,
+                                (bytes.as_ptr() as usize) % PAGE_SIZE,
                                 0,
                                 "segment chunk backing memory must be 16 KiB page-aligned"
                             );
@@ -1516,7 +1516,7 @@ mod tests {
             for (i, expected) in bytes.chunks(PAGE_SIZE).enumerate() {
                 let (offset, chunk) = chunks.next().expect("missing page");
                 assert_eq!(offset, u64::try_from(i * PAGE_SIZE).expect("file offset"));
-                assert_eq!(chunk.as_ptr().addr() % PAGE_SIZE, 0);
+                assert_eq!((chunk.as_ptr() as usize) % PAGE_SIZE, 0);
                 assert_eq!(chunk, expected);
             }
             assert!(chunks.next().is_none());

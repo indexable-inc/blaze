@@ -961,7 +961,7 @@ fn function_keys_keys() {
         for e in entries {
             // A modifier run's widest parameter (16) replaces the two-byte hole.
             assert!(e.sequence.len() <= 38, "{key:?}");
-            assert!(e.decbkm.is_none_or(|d| d.len() <= 38), "{key:?}");
+            assert!(e.decbkm.map_or(true, |d| d.len() <= 38), "{key:?}");
             let hole = e.sequence.windows(2).any(|w| w == b"{}");
             assert_eq!(hole, e.mods == function_keys::ModsMatch::EachModifier, "{key:?}");
         }

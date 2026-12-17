@@ -93,7 +93,7 @@ impl<'a> Handler<'a> {
             Protocol::Kitty => (&mut self.opts.kitty, matches!(self.state, State::Kitty(_))),
             Protocol::Glyph => (&mut self.opts.glyph, matches!(self.state, State::Glyph(_))),
         };
-        if active && limit.is_some_and(|old| max_bytes.is_none_or(|new| new.0 < old.0)) {
+        if active && limit.is_some_and(|old| max_bytes.map_or(true, |new| new.0 < old.0)) {
             self.state = State::Ignore(Dropped::Unrecognized);
         }
         *limit = max_bytes;

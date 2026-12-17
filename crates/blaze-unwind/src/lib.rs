@@ -81,7 +81,7 @@ struct Shape {
 
 impl Shape {
     fn pages(&self) -> usize {
-        self.entries.div_ceil(PAGE_ENTRIES)
+        self.entries / PAGE_ENTRIES + usize::from(self.entries % PAGE_ENTRIES != 0)
     }
 
     fn lsda_base(&self) -> usize {

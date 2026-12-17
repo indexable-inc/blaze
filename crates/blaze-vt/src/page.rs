@@ -70,6 +70,10 @@ const MAX_ACTIVE_BYTES: usize = 64 << 20;
 const MAX_PAGE_BYTES: usize = 2 * MAX_ACTIVE_BYTES;
 const MAX_PAGES: usize = 1 << 18;
 
+fn page_count(rows: usize, page_rows: usize) -> usize {
+    rows / page_rows + usize::from(rows % page_rows != 0)
+}
+
 impl Cell {
     /// The empty cell: no text, default style, narrow.
     pub const BLANK: Cell = Cell(0);
@@ -342,20 +346,24 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     ) -> Result<(), AllocFailure> {
         // Reject impossible active areas before attempting a page-at-a-time
         // allocation that can never finish. Count the last partial page too.
+        let overflow = AllocFailure::CapacityOverflow {
+            what: "blaze_vt::page::PageList",
+            len: rows,
+            additional: cols,
+        };
+        if cols == 0 || rows == 0 || page_rows == 0 {
+            return Err(overflow);
+        }
+        let pages = page_count(rows, page_rows);
         let bytes = cols.checked_mul(size_of::<Cell>())
             .and_then(|n| n.checked_add(size_of::<Row>()))
-            .and_then(|n| n.checked_mul(page_rows));
-        if cols == 0 || rows == 0 || page_rows == 0
-            || cols > u32::MAX as usize / page_rows
-            || rows.div_ceil(page_rows) >= MAX_PAGES
-            || bytes.and_then(|n| n.checked_mul(rows.div_ceil(page_rows)))
-                .is_none_or(|n| n > MAX_ACTIVE_BYTES)
+            .and_then(|n| n.checked_mul(page_rows))
+            .and_then(|n| n.checked_mul(pages));
+        if cols > u32::MAX as usize / page_rows
+            || pages >= MAX_PAGES
+            || bytes.map_or(true, |n| n > MAX_ACTIVE_BYTES)
         {
-            return Err(AllocFailure::CapacityOverflow {
-                what: "blaze_vt::page::PageList",
-                len: rows,
-                additional: cols,
-            });
+            return Err(overflow);
         }
         Ok(())
     }
@@ -405,7 +413,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
     /// The byte cap in force: the caller's, or enough for the active area and one page more
     /// (ghostty's `maxSize`, `minMaxSize`, PageList.zig:491).
     fn max_size(&self) -> usize {
-        let pages = self.rows.div_ceil(self.page_rows).saturating_add(1);
+        let pages = page_count(self.rows, self.page_rows).saturating_add(1);
         self.max_bytes.min(MAX_PAGE_BYTES).max(pages.saturating_mul(self.page_bytes()))
     }
 
@@ -601,7 +609,7 @@ impl<'a, P: Planted<VtPlant>> PageList<'a, P> {
             return;
         }
         self.total -= n;
-        let need = (self.start + self.total).div_ceil(self.page_rows).max(1);
+        let need = page_count(self.start + self.total, self.page_rows).max(1);
         while self.pages.len() > need {
             self.pages.pop_back();
         }

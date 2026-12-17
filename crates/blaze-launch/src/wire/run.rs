@@ -721,7 +721,7 @@ pub(super) fn position_values<'a>(from: &mut Reader<'a>) -> Result<&'a [u8], Wir
     from.key("values")?;
     let at = from.at();
     let values = from.bytes()?;
-    if !values.len().is_multiple_of(4) {
+    if values.len() % 4 != 0 {
         return Err(WireError::Range { at, what: "source positions must be whole u32 values" });
     }
     Ok(values)

@@ -424,14 +424,14 @@ pub fn restore<A: Allocator, P: Planted<VtPlant>>(
         });
     }
 
-    let visible = term.rows().div_ceil(2);
+    let visible = row_flags_len(term.rows());
     let &flags = snap.primary_soft_wraps.first()
         .ok_or(RestoreError::InvalidSnapshot("missing primary row metadata"))?;
     // Each extra history row requires at least one input byte. Reject
     // impossible lengths before walking attacker-supplied metadata.
     let max_rows = term.rows().saturating_add(snap.primary_vt.len().min(MAX_STREAM_BYTES));
     if snap.primary_soft_wraps.len() < visible
-        || snap.primary_soft_wraps.len() > max_rows.div_ceil(2)
+        || snap.primary_soft_wraps.len() > row_flags_len(max_rows)
         || snap.alt_soft_wraps.len() > visible
         || flags & 0x80 != 0
         || snap.primary_soft_wraps.iter().skip(1).chain(snap.alt_soft_wraps.iter()).any(|&b| b & 0x88 != 0)
@@ -527,7 +527,7 @@ fn replay<A: Allocator, P: Planted<VtPlant>>(
     }
     term.primary_mut().untrack_pin(oldest);
     let total = term.primary().pages.total();
-    if snap.primary_soft_wraps.len() != total.div_ceil(2)
+    if snap.primary_soft_wraps.len() != row_flags_len(total)
         || (total % 2 != 0 && row_flags_get(&snap.primary_soft_wraps, total) != 0)
         || (term.rows() % 2 != 0 && row_flags_get(&snap.alt_soft_wraps, term.rows()) != 0)
     {
@@ -555,6 +555,10 @@ fn replay<A: Allocator, P: Planted<VtPlant>>(
 
 // ---- bit-packed soft-wrap metadata -------------------------------------------------------------
 
+fn row_flags_len(rows: usize) -> usize {
+    rows / 2 + rows % 2
+}
+
 fn row_flags_get(bytes: &[u8], r: usize) -> u8 {
     let shift = (r & 1) * 4;
     bytes.get(r / 2).map_or(0, |&b| (b >> shift) & 0x0F)
@@ -566,7 +570,7 @@ fn row_flags_set(bytes: &mut [u8], r: usize, flags: u8) {
 }
 
 fn pack_zero_wraps<A: Allocator>(total_rows: usize, alloc: A) -> Result<Vec<u8, A>, AllocFailure> {
-    let byte_len = total_rows.div_ceil(2);
+    let byte_len = row_flags_len(total_rows);
     let mut out = Vec::try_with_capacity_in(byte_len, alloc)?;
     out.resize(byte_len, 0);
     Ok(out)

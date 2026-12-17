@@ -2804,7 +2804,7 @@ impl<'a> LinuxSentry<'a> {
             st_size: i64::try_from(size).unwrap_or(i64::MAX),
             st_blksize: 4096,
             _pad2: 0,
-            st_blocks: i64::try_from(size.div_ceil(512)).unwrap_or(0),
+            st_blocks: i64::try_from(size / 512 + u64::from(size % 512 != 0)).unwrap_or(0),
             st_atime: sec,
             st_atime_nsec: nsec,
             st_mtime: sec,
@@ -4501,7 +4501,7 @@ impl<'a> LinuxSentry<'a> {
         let mut after: Option<u32> = None;
         loop {
             let waiter = self.threads.iter().find_map(|(&id, t)| {
-                if t.pid == parent_pid && after.is_none_or(|last| id > last) {
+                if t.pid == parent_pid && after.map_or(true, |last| id > last) {
                     if let ThreadState::WaitChild { target_pid, status_ptr, .. } = t.state {
                         if self.processes.values().any(|p| p.vfork_parent_tid == Some(id)) {
                             return None;
@@ -5031,11 +5031,14 @@ impl<'a> LinuxSentry<'a> {
         }
         // Linux copies whole 64-bit words on AArch64. Read every set before
         // writing any of them, as guest pointers may alias.
-        let bytes_len = n.div_ceil(64) * 8;
+        const fn fd_set_bytes(count: usize) -> usize {
+            (count / 64 + (count % 64 != 0) as usize) * 8
+        }
+        let bytes_len = fd_set_bytes(n);
         let mut sets = [
-            (readfds_va, EPOLLIN | EPOLLHUP | EPOLLERR, [0u8; MAX_FDS_PER_PROC.div_ceil(64) * 8]),
-            (writefds_va, EPOLLOUT | EPOLLERR, [0u8; MAX_FDS_PER_PROC.div_ceil(64) * 8]),
-            (exceptfds_va, 0, [0u8; MAX_FDS_PER_PROC.div_ceil(64) * 8]),
+            (readfds_va, EPOLLIN | EPOLLHUP | EPOLLERR, [0u8; fd_set_bytes(MAX_FDS_PER_PROC)]),
+            (writefds_va, EPOLLOUT | EPOLLERR, [0u8; fd_set_bytes(MAX_FDS_PER_PROC)]),
+            (exceptfds_va, 0, [0u8; fd_set_bytes(MAX_FDS_PER_PROC)]),
         ];
         let mut total = 0u64;
         for (addr, interest, buf) in &mut sets {
@@ -5435,7 +5438,7 @@ impl<'a> LinuxSentry<'a> {
         let Ok(target_u32) = u32::try_from(target_id) else {
             return self.resume_with_x0(caller_tid, neg_errno(ESRCH));
         };
-        if self.threads.get(&target_u32).is_none_or(|t| matches!(t.state, ThreadState::Exited { .. })) {
+        if self.threads.get(&target_u32).map_or(true, |t| matches!(t.state, ThreadState::Exited { .. })) {
             return self.resume_with_x0(caller_tid, neg_errno(ESRCH));
         }
         if sig == 0 {
@@ -6275,7 +6278,7 @@ impl<'a> LinuxSentry<'a> {
                 if let ThreadState::PollWait { epoll, deadline_ns, saved_mask } = t.state {
                     let mut regs = t.regs;
                     let result = self.scan_poll(tid, t.pid, &regs, epoll, &mut earliest);
-                    if result == 0 && deadline_ns.is_none_or(|ns| ns > self.virtual_ns) {
+                    if result == 0 && deadline_ns.map_or(true, |ns| ns > self.virtual_ns) {
                         if let Some(ns) = deadline_ns {
                             earliest = Some(earliest.map_or(ns, |prev| prev.min(ns)));
                         }

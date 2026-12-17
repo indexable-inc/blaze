@@ -38,6 +38,7 @@
   "conclusions": [
     "Checkpoint/trailer verification, partial-write/overflow bounds, reverse/event-0 divergence probes, and closed-recorder isolation were hardened in H39 (#3920).",
     "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt confirmed zero framing, version, or serialization mismatches (#3966).",
-    "H218 static review covered all production modules. BZRL01 rejects zero and oversized bodies, checks frame and trailer availability, and borrows payloads without preallocation. The checkpoint ring uses exclusive mutation. No atomics, process or descriptor operations, or incompatible Stage-0 constructs were found."
+    "H218 static review covered all production modules. BZRL01 rejects zero and oversized bodies, checks frame and trailer availability, and borrows payloads without preallocation. The checkpoint ring uses exclusive mutation. No atomics, process or descriptor operations, or incompatible Stage-0 constructs were found.",
+    "H264 static audit. Reviewed all six source files against origin/main, including BLAKE3 hashing and key derivation, Ed25519 verification and refusal handling, hex encoding and SplitMix64. No workspace signature mismatches or listed Stage-0 constructs found. No builds or tests ran."
   ]
 }

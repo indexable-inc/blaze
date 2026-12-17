@@ -498,8 +498,8 @@ impl<'a> Record<'a> {
         }
         if let Some(unwind) = unwind {
             let function = |place: u32| places.iter().nth(place as usize) == Some(Place::Function);
-            if !unwind.personality.is_none_or(function)
-                || !unwind.lsda.is_none_or(|datum| u64::from(datum) < data_count)
+            if !unwind.personality.map_or(true, function)
+                || !unwind.lsda.map_or(true, |datum| u64::from(datum) < data_count)
                 || what != What::Code
             {
                 let what = "an unwind entry of no function, or whose personality is no \

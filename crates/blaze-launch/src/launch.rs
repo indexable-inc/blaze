@@ -387,8 +387,9 @@ impl<A: Allocator + Copy, P: Planted<LaunchPlant>> Launch<A, P> {
         let mut end = self.area.end();
         let start = end;
         let full = |end: u64, len: u64, align: u64| {
-            // The page-aligned limit is also aligned to every accepted alignment.
-            let padded = end.next_multiple_of(align) - start;
+            // For power-of-two alignment the low bits of -end give the padding.
+            let padding = end.wrapping_neg() & (align - 1);
+            let padded = (end - start).saturating_add(padding);
             Error::Full { need: padded.saturating_add(len), room: self.area.room() }
         };
         for bind in edit.binds {
