@@ -5,7 +5,7 @@
 //!
 //! Parallel hash tables keyed by the same key multiply hash probes, cache misses, allocator
 //! bookkeeping, and invariant drift. Consolidate into 1 `blaze_hash::cap::Map<K, u32>` index +
-//! 1 `blaze_own::cap::Soa<Cols>` (and `bstd::packed_flags!` for boolean sets).
+//! 1 `blaze_own::cap::Soa<Cols>` (and `bstd::bitflags` for boolean sets).
 //!
 //! Also exports the shared zero-alloc struct-field scanning and type-normalization helpers used by
 //! `rules/parallel_buckets.rs` (one concept, one home).
@@ -29,11 +29,11 @@ pub(crate) const RULE: Module = Module {
     kinds: &[
         Kind {
             name: "struct-fields",
-            message: "3 or more map/set fields share the same key type: consolidate into 1 `blaze_hash::cap::Map<K, u32>` index + 1 `blaze_own::cap::Soa<Cols>` (and `bstd::packed_flags!` for boolean sets)",
+            message: "3 or more map/set fields share the same key type: consolidate into 1 `blaze_hash::cap::Map<K, u32>` index + 1 `blaze_own::cap::Soa<Cols>` (and `bstd::bitflags` for boolean sets)",
         },
         Kind {
             name: "fn-params",
-            message: "3 or more map/set parameters share the same key type: consolidate into 1 `blaze_hash::cap::Map<K, u32>` index + 1 `blaze_own::cap::Soa<Cols>` (and `bstd::packed_flags!` for boolean sets)",
+            message: "3 or more map/set parameters share the same key type: consolidate into 1 `blaze_hash::cap::Map<K, u32>` index + 1 `blaze_own::cap::Soa<Cols>` (and `bstd::bitflags` for boolean sets)",
         },
     ],
 };

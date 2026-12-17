@@ -961,8 +961,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             at = end;
         }
         self.read_run(at, len, &mut st, tokens.as_mut())?;
-        // Lexing is complete. The type rules can now reuse the stack's storage.
         self.delim_stack.clear();
+        self.index_angles();
         if self.saw_allow_attr {
             let view = crate::rules::View {
                 text: self.text,
@@ -1394,11 +1394,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     b']' => b'[',
                     _ => b'{',
                 };
-                if let Some(&open) = self.delim_stack.last() {
+                if let Some(open) = self.delim_stack.pop() {
+                    // A stray closer invalidates the group even if a matching closer follows.
                     if self.toks[crate::index(open)].k == K::P(want_open) {
-                        self.delim_stack.pop();
                         self.match_pos[crate::index(open)] = low_u32(tok_idx);
                         self.match_pos[tok_idx] = open;
+                    } else {
+                        self.delim_stack.clear();
                     }
                 }
             }
@@ -2804,7 +2806,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         }
                     }
                 }
-                W_UNWRAP | W_EXPECT if rules.runs(Rule::Stops)
+                W_UNWRAP | W_EXPECT if i >= quoted_until && rules.runs(Rule::Stops)
                     && !(self.scope.blaze_edition && rules.runs(Rule::UnwrapExpectInProd)) =>
                 {
                     self.cost.add(Rule::Stops);
@@ -3442,9 +3444,6 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 || rules.runs(Rule::AnonTupleReturn);
             let params = if needs_sig { self.fn_param_parens(i) } else { None };
             let close = params.and_then(|(_, right)| self.fn_tail_end(right + 1));
-            if let Some(end) = close.filter(|_| rules.runs(Rule::Allocs) || rules.runs(Rule::Untyped)) {
-                self.index_angles(i + 1, end);
-            }
             if rules.runs(Rule::Allocs) && name != "main" {
                 if let Some(ty) = close.and_then(|end| self.fixes_allocator(i + 1, end)) {
                     self.push(Template::AllocSignature, t.start, name_tok.end, Some(Arg::Span(ty)));
@@ -3509,7 +3508,6 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
         let Some(close) = self.signature_end(i + 1) else { return };
         let Some(eq) = self.alias_eq(i + 1, close) else { return };
-        self.index_angles(eq + 1, close);
         if self.untyped_errors(eq + 1, close).iter().any(Option::is_some) {
             let (Some(first), Some(last)) = (self.tok(eq + 1), self.back(close, 1)) else { return };
             let name_end = self.tok(i + 1).map_or(t.end, |n| n.end);
@@ -4052,41 +4050,59 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         to > from && self.is_word(self.tok(to - 1), "Global") && (to - 1 == from || self.colons_before(to - 1))
     }
 
-    /// Lazily pair type angles in one pass. A pending opener points backwards
-    /// to the enclosing opener until its closer replaces the link. Ordinary
-    /// groups isolate comparisons inside const expressions from outer types.
-    fn index_angles(&mut self, from: usize, end: usize) using alloc: Alloc<'_> {
-        if !self.delim_stack.is_empty() || !self.toks[from..end].iter().any(|t| t.k == K::P(b'<')) {
-            return;
+    /// An unfinished type cannot borrow a closing angle from the next item.
+    /// Keep function pointer types and qualified names inside their generic.
+    fn starts_item_in_angles(&self, i: usize, tok: Tok) -> bool {
+        if tok.after_dot() || tok.after_colons() {
+            return false;
         }
-        self.delim_stack.resize(self.toks.len(), NO_MATCH_POS);
-        let mut pending = NO_MATCH_POS;
-        for (i, tok) in self.toks.iter().enumerate() {
+        let word = self.str_of(tok);
+        matches!(word, "trait" | "struct" | "enum" | "mod" | "static" | "pub" | "macro")
+            || (word == "impl" && self.token_view().punct(i + 1, b'<'))
+            || (matches!(word, "law" | "fn" | "quotient")
+                && crate::rules::decl_ident(&self.token_view(), i + 1).is_some())
+    }
+
+    /// Pair candidate type angles once for every rule. Ordinary groups isolate
+    /// comparisons from outer types. Only '<' needs a forward link, so reuse
+    /// its vacant delimiter slot and the lexer's stack.
+    fn index_angles(&mut self) using alloc: Alloc<'_> {
+        let Some(first) = self.toks.iter().position(|t| t.k == K::P(b'<')) else { return };
+        for (i, tok) in self.toks.iter().enumerate().skip(first) {
             match tok.k {
-                K::P(b'<') => {
-                    self.delim_stack[i] = pending;
-                    pending = low_u32(i);
+                K::P(b'<') => self.delim_stack.push(low_u32(i)),
+                K::P(b'>') if !self.after_pipe(i + 1) && !self.arrow(i)
+                    && !self.token_view().pair(i - 1, b'=', b'>') =>
+                {
+                    if let Some(&open) = self.delim_stack.last().filter(|&&pos| pos != NO_MATCH_POS) {
+                        let _ = self.delim_stack.pop();
+                        if let Some(slot) = self.match_pos.get_mut(crate::index(open)) {
+                            *slot = low_u32(i);
+                        }
+                    }
                 }
-                K::P(b'>') if pending != NO_MATCH_POS && !self.arrow(i) => {
-                    pending = core::mem::replace(&mut self.delim_stack[crate::index(pending)], low_u32(i));
+                K::P(b'(' | b'[' | b'{') => self.delim_stack.push(NO_MATCH_POS),
+                // A generic default uses a single '='. The first '=' of
+                // '==' or '=>' invalidates pending angles at this depth.
+                K::P(b'=') if !self.token_view().pair(i, b'=', b'=') && !self.token_view().pair(i, b'=', b'>') => {}
+                K::Ident if matches!(self.delim_stack.last(), None | Some(&NO_MATCH_POS))
+                    || !self.starts_item_in_angles(i, *tok) => {}
+                K::P(b')' | b']' | b'}' | b';' | b'=') | K::Hole | K::Ident => {
+                    while self.delim_stack.last().is_some_and(|&pos| pos != NO_MATCH_POS) {
+                        let _ = self.delim_stack.pop();
+                    }
+                    if matches!(tok.k, K::P(b')' | b']' | b'}')) {
+                        let _ = self.delim_stack.pop();
+                    }
                 }
-                K::P(b'(' | b'[' | b'{') => {
-                    self.delim_stack[i] = pending;
-                    pending = NO_MATCH_POS;
-                }
-                K::P(b')' | b']' | b'}') => {
-                    let open = self.match_pos[i];
-                    pending = if open != NO_MATCH_POS { self.delim_stack[crate::index(open)] } else { NO_MATCH_POS };
-                }
-                K::P(b';') | K::Hole => pending = NO_MATCH_POS,
-                K::Ident | K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Other | K::P(_) => {}
+                K::Raw | K::Life | K::Int | K::Float | K::Lit | K::Other | K::P(_) => {}
             }
         }
+        self.delim_stack.clear();
     }
 
     fn closing_angle(&self, open: usize, limit: usize) -> Option<usize> {
-        let close = crate::index(*self.delim_stack.get(open)?);
-        (open < close && close < limit).then_some(close)
+        crate::rules::scope_track::matching_angle_close(&self.token_view(), open).filter(|&end| end < limit)
     }
 
     /// untyped.rs's `untyped_errors` over tokens `from..to`: per kind (string, str, boxed,
@@ -4835,7 +4851,6 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         }
         let mut at = i + 3;
         if matches!(self.tok(at), Some(lt) if lt.k == K::P(b'<')) {
-            self.index_angles(at, at + 1);
             let Some(gt) = self.closing_angle(at, self.toks.len()) else { return };
             if !self.colons_at(gt + 1) {
                 return;

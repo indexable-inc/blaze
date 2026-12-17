@@ -821,10 +821,10 @@ fn new_rules_are_off_until_named() {
     }
     assert!(Rule::HOUSE.iter().all(|rule| Step::Strict.rules().runs(*rule)));
     assert_eq!(Rule::from_name("no_async"), None);
-    assert_eq!(Rule::COUNT, 144);
-    assert_eq!(crate::rules::MODULES.len(), 81);
-    assert_eq!(RuleSet::ALL.enabled_bits(), RuleMask([u64::MAX - 1, u64::MAX, 131_071, 0]));
-    assert_eq!(Step::EDITION.len(), 73);
+    assert_eq!(Rule::COUNT, 147);
+    assert_eq!(crate::rules::MODULES.len(), 84);
+    assert_eq!(RuleSet::ALL.enabled_bits(), RuleMask([u64::MAX - 1, u64::MAX, 1_048_575, 0]));
+    assert_eq!(Step::EDITION.len(), 76);
     assert_eq!(Rule::UncheckedSymbolUnderscoreStrip.bit(), RuleMask::bit(125));
     assert_eq!(Rule::TransmuteLifetimeExtend.bit(), RuleMask::bit(126));
     assert_eq!(Rule::UncheckedNanPartialCmpSort.bit(), RuleMask::bit(127));
@@ -834,7 +834,10 @@ fn new_rules_are_off_until_named() {
 
 #[test]
 fn rule_masks_cross_every_word_boundary() {
-    let ids = [0, 63, 64, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 255];
+    let ids = [
+        0, 63, 64, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144,
+        145, 146, 147, 255,
+    ];
     let mut mask = RuleMask::EMPTY;
     for id in ids {
         let bit = RuleMask::bit(id);
@@ -844,7 +847,7 @@ fn rule_masks_cross_every_word_boundary() {
         assert!(mask.without(bit).intersect(bit).is_empty());
     }
     let ends = (1u64 << 63) | 1;
-    assert_eq!(mask, RuleMask([ends, ends, 131_071, 1u64 << 63]));
+    assert_eq!(mask, RuleMask([ends, ends, 1_048_575, 1u64 << 63]));
     for id in ids {
         assert_eq!(mask.pop_first(), Some(id));
     }
@@ -863,6 +866,7 @@ fn high_rule_bits_survive_level_keys_and_forbid() {
         Rule::NoMacrosInBlazeEdition, Rule::LossyMapErr, Rule::IgnoredFallibleResult, Rule::UnusedNonUnitReturn,
         Rule::LegacyVecInBlazeEdition, Rule::GlobImport, Rule::LegacyEffectAttr, Rule::ReversedSyntaxSugar,
         Rule::AmbiguousPositionalArgs, Rule::UncheckedIntArith, Rule::LegacyContainerWrapper,
+        Rule::AsyncAwaitInEdition, Rule::LegacyProofSyntax, Rule::AdHocConstOrSafePrefix,
     ];
     for (offset, rule) in rules.into_iter().enumerate() {
         let set = RuleSet::only(&[rule]);
@@ -5186,15 +5190,18 @@ fn safety_defaults_follow_the_package_edition_and_explicit_levels() {
         (Rule::AmbiguousPositionalArgs, Template::AmbiguousPositionalArgs, 142, "ambiguous_positional_args"),
         (Rule::UncheckedIntArith, Template::UncheckedIntArith, 143, "unchecked_int_arith"),
         (Rule::LegacyContainerWrapper, Template::LegacyContainerWrapper, 144, "legacy_container_wrapper"),
+        (Rule::AsyncAwaitInEdition, Template::AsyncAwaitInEdition, 145, "async_await_in_edition"),
+        (Rule::LegacyProofSyntax, Template::LegacyProofSyntax, 146, "legacy_proof_syntax"),
+        (Rule::AdHocConstOrSafePrefix, Template::AdHocConstOrSafePrefix, 147, "ad_hoc_const_or_safe_prefix"),
     ];
     for (rule, template, id, short) in safety {
         if id >= 131 {
-            let expected = if rule == Rule::LegacyContainerWrapper {
+            let expected = if id >= 145 {
+                1
+            } else if matches!(rule, Rule::LegacyContainerWrapper | Rule::AmbiguousPositionalArgs) {
                 8
-            } else if rule == Rule::AmbiguousPositionalArgs {
-                7
             } else if rule == Rule::UncheckedIntArith {
-                6
+                7
             } else if rule == Rule::LegacyEffectAttr {
                 4
             } else if rule == Rule::UnwrapExpectInProd {
@@ -5241,6 +5248,7 @@ fn safety_defaults_follow_the_package_edition_and_explicit_levels() {
             Rule::NoMacrosInBlazeEdition, Rule::LossyMapErr, Rule::IgnoredFallibleResult, Rule::UnusedNonUnitReturn,
             Rule::LegacyVecInBlazeEdition, Rule::GlobImport, Rule::LegacyEffectAttr, Rule::ReversedSyntaxSugar,
             Rule::AmbiguousPositionalArgs, Rule::UncheckedIntArith, Rule::LegacyContainerWrapper,
+            Rule::AsyncAwaitInEdition, Rule::LegacyProofSyntax, Rule::AdHocConstOrSafePrefix,
         ] {
             assert_eq!(marks.rules(base.rules()).runs(rule), !rule.typed());
             assert_eq!(marks.levels(base.levels()).of(rule), Level::Error);
@@ -5248,6 +5256,41 @@ fn safety_defaults_follow_the_package_edition_and_explicit_levels() {
             let attr = fixture_text(format_args!(r#"#![expect(blaze::{name}, reason = "generated")]"#));
             let local = marks.inherited().under(RootMarks::read(&attr));
             assert_eq!(local.levels(Step::Strict.levels()).of(rule), Level::Off);
+        }
+    }
+}
+
+#[test]
+fn edition_syntax_allows_stop_at_siblings_and_survive_crate_inheritance() {
+    for (rule, bit, item, sibling) in [
+        (Rule::AsyncAwaitInEdition, 11, "async fn f() { work().await; }", "async fn g() {}"),
+        (Rule::LegacyProofSyntax, 12, "pub spec fn f() {}", "spec fn g() {}"),
+        (Rule::AdHocConstOrSafePrefix, 13, "pub const fn const_new() {}", "struct SafeUrl;"),
+    ] {
+        let only = RuleSet::only(&[rule]);
+        let Some(name) = rule.lint() else { panic!("unregistered rule") };
+        let text = fixture_text(format_args!("#[allow(blaze::{name})] {item} {sibling}"));
+        let blaze = FILE.in_blaze_edition();
+        for scope in [blaze, Scope { test: TestBits::CFG, ..blaze }] {
+            assert!(!found(&only, item, scope).is_empty(), "{item}");
+            let remaining = found(&only, &text, scope);
+            assert_eq!(remaining.len(), 1, "{text}");
+            assert_eq!(remaining.first(), found(&only, sibling, scope).first(), "{text}");
+        }
+        let inherited = crate::rules::inherited_safety(rule.bit());
+        assert_eq!(inherited, FileMarks(1u32 << bit));
+        assert!(found(&only, item, blaze.with_marks(inherited)).is_empty(), "{item}");
+        let attr = fixture_text(format_args!("#![allow(blaze::{name})]"));
+        let root = RootMarks::read(&attr).with_blaze_edition(true);
+        for marks in [root, root.inherited().under(RootMarks::NONE)] {
+            assert!(!marks.rules(only).runs(rule));
+            assert_eq!(marks.levels(Step::Strict.levels()).of(rule), Level::Off);
+        }
+        for written in ["2018", "2021", "2024"] {
+            let Ok(package) = edition::PackageEdition::of_manifest(written) else { panic!("unknown edition {written}") };
+            let rust = RootMarks::NONE.with_blaze_edition(package.is_blaze()).scope(FILE);
+            assert!(found(&only, item, rust).is_empty(), "{written} {item}");
+            assert!(found(&only, sibling, rust).is_empty(), "{written} {sibling}");
         }
     }
 }
@@ -5350,9 +5393,9 @@ fn unsafe_opt_ins_are_scoped_and_allow_unsafe_is_a_distinct_attribute() {
 
 #[test]
 fn edition_fixes_compose_across_signatures_and_calls() {
-    let text = "use bstd::prelude::*;\n#[blaze::expect(io)] fn f(x: ABox<T>, y: ABox<T>) { f(a, b); f\"ok\"; }\n\
+    let text = "use bstd::prelude::*;\n#[blaze::expect(io)] fn f(src: ABox<T>, dst: ABox<T>) { f(a, b); f\"ok\"; }\n\
         fn next(len: usize) -> Option<usize> { Some(len + 1) }";
-    let expected = "use bstd::prelude::*;\nfn f(x: bstd::cap::Box<T>, y: bstd::cap::Box<T>) / { io } { f(x: a, y: b); f\"ok\"; }\n\
+    let expected = "use bstd::prelude::*;\nfn f(src: bstd::cap::Box<T>, dst: bstd::cap::Box<T>) / { io } { f(src: a, dst: b); f\"ok\"; }\n\
         fn next(len: usize) -> Option<usize> { Some(len + 1) }";
     let rules = RuleSet::only(&[
         Rule::GlobImport, Rule::LegacyEffectAttr, Rule::ReversedSyntaxSugar,
@@ -5370,6 +5413,226 @@ fn edition_fixes_compose_across_signatures_and_calls() {
     assert!(remaining.contains(&(Rule::ReversedSyntaxSugar.name(), "f\"ok\"")));
     assert!(remaining.contains(&(Rule::UncheckedIntArith.name(), "len + 1")));
     with alloc = alloc { fixed.free(); }
+}
+
+#[test]
+fn qualified_macro_arguments_follow_the_entire_path() {
+    let scope = FILE.in_blaze_edition();
+    let rule = Rule::AmbiguousPositionalArgs;
+    let calls = RuleSet::only(&[rule]);
+    let text = "fn f(offset: u8, len: u8) {} fn g() { crate::vec![f(1, 2)] }";
+    assert_eq!(found(&calls, text, scope), [(rule.name(), "1"), (rule.name(), "2")]);
+    let shadowed = fixture_text(format_args!("macro vec() {{}} {text}"));
+    assert!(found(&calls, &shadowed, scope).is_empty());
+
+    let safety = RuleSet::only(&[Rule::UnwrapExpectInProd]);
+    for path in [
+        "core::assert_eq", "core::assert_ne", "std::assert_eq", "std::assert_ne",
+        "bstd::test::assert_eq", "bstd::test::assert_ne", "::blaze_std::test::assert_eq",
+    ] {
+        let text = fixture_text(format_args!(
+            "macro assert_eq() {{}} macro assert_ne() {{}} fn g() {{ {path}!(x.unwrap (), y); }}"
+        ));
+        assert_eq!(found(&safety, &text, scope), [("unwrap-expect-in-prod", "unwrap")], "{path}");
+    }
+    for text in [
+        "fn g() { core::assert!(x.unwrap ()); }",
+        "fn g() { core::r#assert!(x.unwrap ()); }",
+        "fn g() { std::assert!(x.unwrap ()); }",
+        "fn g() { alloc::vec![x.unwrap ()]; }",
+        "fn g() { std::vec![x.unwrap ()]; }",
+    ] {
+        assert_eq!(found(&safety, text, scope), [("unwrap-expect-in-prod", "unwrap")], "{text}");
+    }
+    for path in ["external::assert", "external::test::assert_eq", "crate::bstd::test::assert_ne", "bstd::test::vec"] {
+        let text = fixture_text(format_args!("fn g() {{ {path}!(x.unwrap ()); }}"));
+        assert!(found(&safety, &text, scope).is_empty(), "{path}");
+    }
+    let migrations = RuleSet::only(&[
+        Rule::AsyncAwaitInEdition, Rule::LegacyProofSyntax, Rule::AdHocConstOrSafePrefix,
+    ]);
+    let quoted = "external::assert! { async fn f() { x.await } spec fn g() {} struct SafeUrl; }";
+    assert!(found(&migrations, quoted, scope).is_empty());
+}
+
+#[test]
+fn canonical_library_imports_preserve_evaluated_macro_arguments() {
+    let scope = FILE.in_blaze_edition();
+    let rules = RuleSet::only(&[Rule::UnwrapExpectInProd]);
+    for text in [
+        "use ::core as core; fn f(x: Option<bool>) { core::assert!(x.unwrap ()); }",
+        "use core; fn f() { core::assert!(x.unwrap ()); }",
+        "use ::std as std; fn f() { std::assert!(x.unwrap ()); }",
+        "use ::alloc as alloc; fn f() { alloc::vec![x.unwrap ()]; }",
+        "use ::bstd as bstd; fn f() { bstd::test::assert_eq!(x.unwrap (), y); }",
+        "use ::blaze_std as blaze_std; fn f() { blaze_std::vec![x.unwrap ()]; }",
+    ] {
+        assert_eq!(found(&rules, text, scope), [("unwrap-expect-in-prod", "unwrap")], "{text}");
+    }
+    for text in [
+        "use other::core; fn f() { core::assert!(x.unwrap ()); }",
+        "use other as core; fn f() { core::assert!(x.unwrap ()); }",
+        "use ::other::core as core; fn f() { core::assert!(x.unwrap ()); }",
+        "struct core; fn f() { core::assert!(x.unwrap ()); }",
+    ] {
+        assert!(found(&rules, text, scope).is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn grouped_imports_resolve_self_and_aliases_against_their_prefix() {
+    let scope = FILE.in_blaze_edition();
+    let rule = Rule::UncheckedIndexInProd;
+    let rules = RuleSet::only(&[rule]);
+    for import in [
+        "use ::core::{self};",
+        "use core::{self, fmt};",
+        "use ::core::{self as core};",
+        "use ::core::{self, fmt};",
+        "use {core::{fmt::{Debug, Display}, self}, other};",
+        "use ::core::{self as std};",
+    ] {
+        let text = fixture_text(format_args!("{import} fn f() {{ core::assert!(xs[i]); }}"));
+        assert_eq!(found(&rules, &text, scope), [(rule.name(), "[i]")], "{import}");
+    }
+    for text in [
+        "use other::core::{self}; fn f() { core::assert!(xs[i]); }",
+        "use other::{core}; fn f() { core::assert!(xs[i]); }",
+        "use other::{core::{self, fmt}}; fn f() { core::assert!(xs[i]); }",
+        "use ::core::{self as std}; fn f() { std::assert!(xs[i]); }",
+    ] {
+        assert!(found(&rules, text, scope).is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn imported_macro_names_are_scoped_to_their_module() {
+    let scope = FILE.in_blaze_edition();
+    let rule = Rule::UncheckedIndexInProd;
+    let rules = RuleSet::only(&[rule]);
+    for text in [
+        "use other::assert; fn f() { r#assert!(xs[i]); }",
+        "fn f() { assert!(xs[i]); } use other::{nested::{check as r#assert}};",
+        "use other::assert::{self}; fn f() { assert!(xs[i]); }",
+    ] {
+        assert!(found(&rules, text, scope).is_empty(), "{text}");
+    }
+    for text in [
+        "use ::core::assert; fn f() { r#assert!(xs[i]); }",
+        "use std::{assert}; fn f() { assert!(xs[i]); }",
+        "use other::assert; mod m { fn f() { assert!(xs[i]); } }",
+        "mod m { use other::assert; } fn f() { assert!(xs[i]); }",
+        "use other::assert; fn f() { ::core::assert!(xs[i]); }",
+    ] {
+        assert_eq!(found(&rules, text, scope), [(rule.name(), "[i]")], "{text}");
+    }
+}
+
+#[test]
+fn imported_macros_require_an_evaluated_leaf_and_visible_library_root() {
+    let scope = FILE.in_blaze_edition();
+    let rule = Rule::UncheckedIndexInProd;
+    let rules = RuleSet::only(&[rule]);
+    for text in [
+        "use core::stringify as assert; fn f() { assert!(xs[i]); }",
+        "use ::core::{stringify as r#assert}; fn f() { r#assert!(xs[i]); }",
+        "use other::foo as assert; fn f() { assert!(xs[i]); }",
+        "mod core {} use core::assert; fn f() { assert!(xs[i]); }",
+        "use core::assert; mod core {} fn f() { assert!(xs[i]); }",
+        "fn f() { use core::assert; assert!(xs[i]); } mod core {}",
+        "extern crate other as core; use ::core::assert; fn f() { assert!(xs[i]); }",
+    ] {
+        assert!(found(&rules, text, scope).is_empty(), "{text}");
+    }
+    for text in [
+        "use core::assert; fn f() { assert!(xs[i]); }",
+        "mod core {} use ::core::assert as assert; fn f() { assert!(xs[i]); }",
+        "mod core {} mod m { use core::{assert}; fn f() { assert!(xs[i]); } }",
+        "use std::vec; fn f() { vec![xs[i]]; }",
+    ] {
+        assert_eq!(found(&rules, text, scope), [(rule.name(), "[i]")], "{text}");
+    }
+}
+
+#[test]
+fn import_depth_cap_skips_only_the_excess_group() {
+    let mut src = fixture_text(format_args!("use other::"));
+    for _ in 0..128 {
+        assert_eq!(src.write_str("{"), Ok(()));
+    }
+    assert_eq!(src.write_str("{assert}, vec"), Ok(()));
+    for _ in 0..128 {
+        assert_eq!(src.write_str("}"), Ok(()));
+    }
+    assert_eq!(src.write_str("; fn f() { assert!(xs[i]); vec![xs[j]]; }"), Ok(()));
+    let rule = Rule::UncheckedIndexInProd;
+    let rules = RuleSet::only(&[rule]);
+    assert_eq!(found(&rules, &src, FILE.in_blaze_edition()), [(rule.name(), "[i]")]);
+}
+
+#[test]
+fn nested_imports_restore_the_outer_macro_prefix() {
+    let mut src = fixture_text(format_args!("use other::{{"));
+    for _ in 0..65 {
+        assert_eq!(src.write_str("{"), Ok(()));
+    }
+    assert_eq!(src.write_str("assert"), Ok(()));
+    for _ in 0..65 {
+        assert_eq!(src.write_str("}"), Ok(()));
+    }
+    assert_eq!(src.write_str(", vec}; fn f() { assert!(xs[i]); vec![xs[j]]; core::assert!(xs[k]); }"), Ok(()));
+    let rule = Rule::UncheckedIndexInProd;
+    let rules = RuleSet::only(&[rule]);
+    assert_eq!(found(&rules, &src, FILE.in_blaze_edition()), [(rule.name(), "[k]")]);
+}
+
+#[test]
+fn extern_crate_aliases_shadow_library_roots() {
+    let scope = FILE.in_blaze_edition();
+    let rule = Rule::UncheckedIndexInProd;
+    let rules = RuleSet::only(&[rule]);
+    for text in [
+        "extern crate other as core; fn f() { core::assert!(xs[i]); }",
+        "extern crate other as core; fn f() { ::core::assert!(xs[i]); }",
+        "extern crate other as core; mod m { fn f() { core::assert!(xs[i]); } }",
+    ] {
+        assert!(found(&rules, text, scope).is_empty(), "{text}");
+    }
+    for text in [
+        "extern crate core; fn f() { core::assert!(xs[i]); }",
+        "extern crate core as core; fn f() { core::assert!(xs[i]); }",
+        "mod m { extern crate other as core; fn f() { ::core::assert!(xs[i]); } }",
+        "mod m { extern crate other as core; fn f() { core::assert!(xs[j]); } }
+         fn g() { core::assert!(xs[i]); }",
+    ] {
+        assert_eq!(found(&rules, text, scope), [(rule.name(), "[i]")], "{text}");
+    }
+}
+
+#[test]
+fn library_macro_roots_respect_module_and_import_scope() {
+    let scope = FILE.in_blaze_edition();
+    let rules = RuleSet::only(&[Rule::UnwrapExpectInProd]);
+    for text in [
+        "extern crate other as bstd; mod m { fn f() { ::bstd::vec![x.unwrap ()]; } }",
+        "mod core { macro assert() {} } fn f() { core::assert!(x.unwrap ()); }",
+        "fn f() { std::r#assert!(x.unwrap ()); } mod r#std {}",
+        "use crate::other::alloc; fn f() { alloc::vec![x.unwrap ()]; }",
+        "use crate::other::{bstd, foo}; fn f() { bstd::test::assert_eq!(x.unwrap (), y); }",
+        "use crate::other::blaze_std::{self}; fn f() { blaze_std::vec![x.unwrap ()]; }",
+        "macro r#assert() {} fn f() { assert!(x.unwrap ()); r#assert!(x.unwrap ()); }",
+    ] {
+        assert!(found(&rules, text, scope).is_empty(), "{text}");
+    }
+    for text in [
+        "mod core { macro assert() {} } fn f() { ::core::assert!(x.unwrap ()); }",
+        "use crate::other::bstd; fn f() { ::bstd::vec![x.unwrap ()]; }",
+        "mod core {} mod child { fn f() { core::assert!(x.unwrap ()); } }",
+        "fn f() { { use crate::core; core::assert!(x.unwrap ()); } core::assert!(x.unwrap ()); }",
+        "use core::fmt; fn f() { core::assert!(x.unwrap ()); }",
+    ] {
+        assert_eq!(found(&rules, text, scope), [("unwrap-expect-in-prod", "unwrap")], "{text}");
+    }
 }
 
 #[test]
@@ -5423,7 +5686,7 @@ fn effect_rows_before_contracts_and_capabilities_preserve_parameter_scope() {
     for header in ["/ { io } requires(true)", "! { io } ensures(true)", "/ { io } using { alloc }"] {
         // Only the call outside f resolves to the named declaration of g.
         let text = fixture_text(format_args!(
-            "fn g(a: u8, b: u8) {{}} fn f(g: fn(u8, u8)) {header} {{ g(1, 2); }} fn h() {{ g(3, 4); }}"
+            "fn g(offset: u8, len: u8) {{}} fn f(g: fn(u8, u8)) {header} {{ g(1, 2); }} fn h() {{ g(3, 4); }}"
         ));
         let kind = Rule::AmbiguousPositionalArgs.name();
         assert_eq!(found(&rules, &text, scope), [(kind, "3"), (kind, "4")], "{header}");
@@ -5453,7 +5716,7 @@ fn inherited_suppressions_cover_unit_local_syntax() {
     let scope = FILE.in_blaze_edition();
     for (rule, text) in [
         (Rule::ReversedSyntaxSugar, "fn f() { return .Ready; }"),
-        (Rule::AmbiguousPositionalArgs, "fn f(a: u32, b: u32) {} fn g() { f(1, 2); }"),
+        (Rule::AmbiguousPositionalArgs, "fn f(offset: u32, len: u32) {} fn g() { f(1, 2); }"),
     ] {
         let rules = RuleSet::only(&[rule]);
         assert!(!found(&rules, text, scope).is_empty());
@@ -5481,6 +5744,9 @@ fn safety_findings_and_suppressions_survive_item_partitioning() {
         (Template::LegacyEffectAttr, "#[blaze::pure] fn f() {}"),
         (Template::UncheckedIntArith, "fn f(len: usize) -> usize { len + 1 }"),
         (Template::LegacyContainerWrapper, "struct Rows { values: CapVec<u8> }"),
+        (Template::AsyncAwaitInEdition, "async fn f() {}"),
+        (Template::LegacyProofSyntax, "spec fn f() {}"),
+        (Template::AdHocConstOrSafePrefix, "struct SafeUrl;"),
         (Template::PreferExpectOverAllow, "#[allow(dead_code)] fn f() {}"),
     ] {
         let text = fixture_text(format_args!("mod m {{ {child} }}"));

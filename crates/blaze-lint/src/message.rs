@@ -3,6 +3,7 @@
 
 use blaze_text::{Put, Writes};
 
+use crate::rules::ad_hoc_const_or_safe_prefix::strip_safe_prefix;
 use crate::{Arg, Finding, Findings, RuleSet, Template};
 
 /// Writes `finding`'s message to `out`. `item` is the text of the item it was found in (its
@@ -439,9 +440,21 @@ pub fn show_message<P: Put + ?Sized>(rules: &RuleSet, item: &str, findings: &Fin
         | Template::UnusedNonUnitReturn | Template::LegacyVecInBlazeEdition
         | Template::GlobImport | Template::LegacyEffectAttr | Template::ReversedSyntaxSugar
         | Template::AmbiguousPositionalArgs | Template::UncheckedIntArith
-        | Template::LegacyContainerWrapper => match crate::rules::by_template(finding.template) {
+        | Template::LegacyContainerWrapper | Template::AsyncAwaitInEdition
+        | Template::LegacyProofSyntax | Template::AdHocConstOrSafePrefix => match crate::rules::by_template(finding.template) {
             Some(module) => {
                 crate::rules::show(module, range, args, out);
+                if finding.template == Template::AdHocConstOrSafePrefix {
+                    // Updating references and checking for name collisions requires resolution.
+                    let name = range.strip_prefix("r#").or_else(|| range.strip_prefix("k#")).unwrap_or(range);
+                    let mut short = name.strip_prefix("const_").unwrap_or(name);
+                    while let Some(rest) = strip_safe_prefix(short) {
+                        short = rest;
+                    }
+                    if short != name && short != "Self" && !short.is_empty() {
+                        out.str(" Rename the declaration and its uses to `").str(short).str("`.");
+                    }
+                }
                 if finding.template == Template::AmbiguousPositionalArgs {
                     if let Some(edit) = findings.fixes_of(finding).first()
                         .and_then(|fix| findings.edits_of(fix).first())

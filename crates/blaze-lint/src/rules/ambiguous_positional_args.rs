@@ -19,11 +19,11 @@ pub(crate) const RULE: Module = Module {
     template: Template::AmbiguousPositionalArgs,
     name: "ambiguous-positional-args",
     lint: "ambiguous_positional_args",
-    version: 7,
+    version: 8,
     exempt: TestBits::NONE,
     kinds: &[Kind {
         name: "ambiguous-positional-args",
-        message: "Swapping this positional argument with its neighbor still type-checks because their parameter types are identical. Blaze 2026.11 requires explicit `name: value` labels for both.",
+        message: "Swapping adjacent arguments of the same type still type-checks. Label this argument with `name: value`.",
     }],
 };
 
@@ -539,11 +539,32 @@ fn normalized<'a, 'u>(view: &'a View<'u, '_>, ty: core::ops::Range<usize>) -> im
     })
 }
 
+/// Classify the complete run so an exempt pair cannot hide a third argument.
+fn mark_run(view: &View<'_, '_>, run: &mut [Parameter]) -> Option<()> {
+    if let [first, second] = run {
+        let a = view.path_ident(first.name)?;
+        let b = view.path_ident(second.name)?;
+        let natural = matches!(
+            (a, b),
+            ("a", "b") | ("lhs", "rhs") | ("left", "right") | ("x", "y")
+                | ("lo", "hi") | ("min", "max") | ("first", "second")
+        );
+        first.ambiguous = !natural && !a.starts_with('_') && !b.starts_with('_');
+        second.ambiguous = first.ambiguous;
+    } else if run.len() >= 3 {
+        for param in run {
+            param.ambiguous = !view.path_ident(param.name)?.starts_with('_');
+        }
+    }
+    Some(())
+}
+
 fn parameters(
     view: &View<'_, '_>, open: usize, close: usize, params: &mut Vec<Parameter>,
 ) -> Option<bool> using alloc: Alloc<'_> {
     let mut at = open + 1;
     let mut receiver = false;
+    let mut run_start = params.len();
     let mut previous: Option<core::ops::Range<usize>> = None;
     while at < close {
         let end = field_separator(view, at, close, b',')?;
@@ -558,19 +579,20 @@ fn parameters(
         } else {
             let name = at + usize::from(matches!(view.ident(at), Some("mut" | "uniq")));
             view.path_ident(name)?;
-            if view.is_ident(name, "_") || !view.punct(name + 1, b':') || name + 2 >= end {
+            if !view.punct(name + 1, b':') || name + 2 >= end {
                 return None;
             }
             let ty = name + 2..end;
-            let ambiguous = previous.is_some_and(|prev| normalized(view, prev).eq(normalized(view, ty.clone())));
-            if ambiguous {
-                params.last_mut()?.ambiguous = true;
+            if previous.is_some_and(|prev| normalized(view, prev).ne(normalized(view, ty.clone()))) {
+                mark_run(view, params.get_mut(run_start..)?)?;
+                run_start = params.len();
             }
-            params.push(Parameter { name, ambiguous });
+            params.push(Parameter { name, ambiguous: false });
             previous = Some(ty);
         }
         at = end + 1;
     }
+    mark_run(view, params.get_mut(run_start..)?)?;
     Some(receiver)
 }
 
@@ -621,52 +643,113 @@ mod tests {
     use crate::{Scope, TestBits};
 
     #[test]
+    fn natural_pairs_are_positional_only_in_runs_of_two() {
+        let rule = RULE.rule;
+        let scope = FILE.in_blaze_edition();
+        for text in [
+            "fn f(a: T, b: T) { f(1, 2) }",
+            "fn f(lhs: T, rhs: T) { f(1, 2) }",
+            "fn f(left: T, right: T) { f(1, 2) }",
+            "fn f(x: T, y: T) { f(1, 2) }",
+            "fn f(lo: T, hi: T) { f(1, 2) }",
+            "fn f(min: T, max: T) { f(1, 2) }",
+            "fn f(first: T, second: T) { f(1, 2) }",
+        ] {
+            assert!(found(rule, text, scope).is_empty(), "{text}");
+        }
+        for text in [
+            "fn f(a: T, b: T, c: T) { f(1, 2, 3) }",
+            "fn f(x: T, y: T, z: T) { f(1, 2, 3) }",
+        ] {
+            assert_eq!(found(rule, text, scope), [(rule.name(), "1"), (rule.name(), "2"), (rule.name(), "3")], "{text}");
+        }
+        assert_fix(rule,
+            "fn f(x: T, y: T, src: U, dst: U) { f(1, 2, 3, 4) }",
+            "fn f(x: T, y: T, src: U, dst: U) { f(1, 2, src: 3, dst: 4) }",
+        );
+    }
+
+    #[test]
+    fn underscore_opt_out_preserves_argument_positions() {
+        for text in [
+            "fn f(_offset: T, _len: T) { f(1, 2) }",
+            "fn f(_a: T, _b: T) { f(1, 2) }",
+            "fn f(mut _offset: T, len: T) { f(1, 2) }",
+            "fn f(src: T, r#_dst: T) { f(1, 2) }",
+        ] {
+            assert!(found(RULE.rule, text, FILE.in_blaze_edition()).is_empty(), "{text}");
+        }
+        assert_fix(RULE.rule,
+            "fn f(a: T, _skip: T, b: T, _: T) { f(1, 2, 3, 4) }",
+            "fn f(a: T, _skip: T, b: T, _: T) { f(a: 1, 2, b: 3, 4) }",
+        );
+    }
+
+    #[test]
+    fn distinct_roles_require_both_labels() {
+        let rule = RULE.rule;
+        for text in [
+            "fn f(offset: T, len: T) { f(1, 2) }",
+            "fn f(src: T, dst: T) { f(1, 2) }",
+            "fn f(start: T, end: T) { f(1, 2) }",
+            "fn f(width: T, height: T) { f(1, 2) }",
+            "fn f(row: T, col: T) { f(1, 2) }",
+            "fn f(key: T, val: T) { f(1, 2) }",
+            "fn f(from: T, to: T) { f(1, 2) }",
+            "fn f(old: T, new: T) { f(1, 2) }",
+            "fn f(y: T, x: T) { f(1, 2) }",
+        ] {
+            assert_eq!(found(rule, text, FILE.in_blaze_edition()), [(rule.name(), "1"), (rule.name(), "2")], "{text}");
+        }
+    }
+
+    #[test]
     fn fixes_only_the_ambiguous_unlabeled_positions() {
         for (text, expected) in [
-            ("fn Pair(x: T, y: T) { match e { Pair(a, b) => { let Pair(c, d) = Pair(a, b); } Pair(e, f) => () } }",
-             "fn Pair(x: T, y: T) { match e { Pair(a, b) => { let Pair(c, d) = Pair(x: a, y: b); } Pair(e, f) => () } }"),
-            ("fn Pair(a: u8, b: u8) {} enum E<T> { Pair(T, T) } fn f() { Pair(1, 2) }",
-             "fn Pair(a: u8, b: u8) {} enum E<T> { Pair(T, T) } fn f() { Pair(a: 1, b: 2) }"),
+            ("fn Pair(src: T, dst: T) { match e { Pair(a, b) => { let Pair(c, d) = Pair(a, b); } Pair(e, f) => () } }",
+             "fn Pair(src: T, dst: T) { match e { Pair(a, b) => { let Pair(c, d) = Pair(src: a, dst: b); } Pair(e, f) => () } }"),
+            ("fn Pair(offset: u8, len: u8) {} enum E<T> { Pair(T, T) } fn f() { Pair(1, 2) }",
+             "fn Pair(offset: u8, len: u8) {} enum E<T> { Pair(T, T) } fn f() { Pair(offset: 1, len: 2) }"),
             ("fn rect(width: u32, height: u32) {} fn f() { rect(10, 20) }",
              "fn rect(width: u32, height: u32) {} fn f() { rect(width: 10, height: 20) }"),
-            ("fn f(a: u8, b: u8) {} fn g() { f(<Pair<u8, u16> as Trait>::VALUE, 0); }",
-             "fn f(a: u8, b: u8) {} fn g() { f(a: <Pair<u8, u16> as Trait>::VALUE, b: 0); }"),
-            ("fn f(a: T, b: T) {} fn g() { f(&x, &<Pair<A, B> as Trait>::VALUE); }",
-             "fn f(a: T, b: T) {} fn g() { f(a: &x, b: &<Pair<A, B> as Trait>::VALUE); }"),
+            ("fn f(offset: u8, len: u8) {} fn g() { f(<Pair<u8, u16> as Trait>::VALUE, 0); }",
+             "fn f(offset: u8, len: u8) {} fn g() { f(offset: <Pair<u8, u16> as Trait>::VALUE, len: 0); }"),
+            ("fn f(offset: T, len: T) {} fn g() { f(&x, &<Pair<A, B> as Trait>::VALUE); }",
+             "fn f(offset: T, len: T) {} fn g() { f(offset: &x, len: &<Pair<A, B> as Trait>::VALUE); }"),
             ("impl S { fn connect(&uniq self, host: &str, path: &str) {} fn run(&uniq self) { self.connect(h, Path::ROOT); } }",
              "impl S { fn connect(&uniq self, host: &str, path: &str) {} fn run(&uniq self) { self.connect(host: h, path: Path::ROOT); } }"),
             ("fn f() { copy(x, pair(a,b), true) } fn copy(src: usize, dst: usize, ok: bool) {}",
              "fn f() { copy(src: x, dst: pair(a,b), true) } fn copy(src: usize, dst: usize, ok: bool) {}"),
-            ("fn f(x: u8, y: u8) { f(a | b, c); f(a || b, c) }",
-             "fn f(x: u8, y: u8) { f(x: a | b, y: c); f(x: a || b, y: c) }"),
-            ("fn f(x: T, y: T) { f(move |a,b| a | b, |c,d| c + d) }",
-             "fn f(x: T, y: T) { f(x: move |a,b| a | b, y: |c,d| c + d) }"),
-            ("fn f(x: T, y: T) { f(|g| |a,b| g(a,b), h) }",
-             "fn f(x: T, y: T) { f(x: |g| |a,b| g(a,b), y: h) }"),
-            ("fn f(a: T,b: T) { { f(1,2); fn f(x: T,y: T) {} } f(3,4) }",
-             "fn f(a: T,b: T) { { f(x: 1,y: 2); fn f(x: T,y: T) {} } f(a: 3,b: 4) }"),
-            ("mod m { fn f(a: T,b: T) { f(1,2) } } mod n { fn f(x: T,y: T) { f(3,4) } }",
-             "mod m { fn f(a: T,b: T) { f(a: 1,b: 2) } } mod n { fn f(x: T,y: T) { f(x: 3,y: 4) } }"),
-            ("fn f(a: T,b: T) { if let Some(f) = f(1,2) && f(3,4) { f(5,6) } f(7,8) }",
-             "fn f(a: T,b: T) { if let Some(f) = f(a: 1,b: 2) && f(3,4) { f(5,6) } f(a: 7,b: 8) }"),
-            ("fn f(a: T,b: T) { call(|f| move |x,y| f(x,y), f(1,2)) }",
-             "fn f(a: T,b: T) { call(|f| move |x,y| f(x,y), f(a: 1,b: 2)) }"),
-            ("fn f(x:T,y:T) { { f(1,2); use E::{A,*}; } f(3,4) }",
-             "fn f(x:T,y:T) { { f(1,2); use E::{A,*}; } f(x: 3,y: 4) }"),
-            ("fn g() { use E::*; f(1,2); fn f(x:T,y:T) {} }",
-             "fn g() { use E::*; f(x: 1,y: 2); fn f(x:T,y:T) {} }"),
-            ("impl S { fn m(&self, x: u32, y: u32) { self.m(x: 1, 2) } }",
-             "impl S { fn m(&self, x: u32, y: u32) { self.m(x: 1, y: 2) } }"),
-            ("impl S { fn m<T>(&self, x: T, y: T) { self.m::<T>(1,2); m(1,2) } } fn m(a: T, b: T) {}",
-             "impl S { fn m<T>(&self, x: T, y: T) { self.m::<T>(x: 1,y: 2); m(a: 1,b: 2) } } fn m(a: T, b: T) {}"),
-            ("fn f(x: &'a str, y: &str, a: &mut T, b: &'b uniq T) { f(p,q,r,s) }",
-             "fn f(x: &'a str, y: &str, a: &mut T, b: &'b uniq T) { f(x: p,y: q,a: r,b: s) }"),
-            ("fn f(x: T,y: T) { { let f = f(a,b); f(a,b) } f(a,b) }",
-             "fn f(x: T,y: T) { { let f = f(x: a,y: b); f(a,b) } f(x: a,y: b) }"),
-            ("fn add(a: T,b: T) { add(add(x,y),z) }",
-             "fn add(a: T,b: T) { add(a: add(a: x,b: y),b: z) }"),
-            ("fn f(a: T,b: T) {} fn g() { let c = |f| f(1,2); if let Some(f) = opt { f(1,2) } f(1,2) }",
-             "fn f(a: T,b: T) {} fn g() { let c = |f| f(1,2); if let Some(f) = opt { f(1,2) } f(a: 1,b: 2) }"),
+            ("fn f(src: u8, dst: u8) { f(a | b, c); f(a || b, c) }",
+             "fn f(src: u8, dst: u8) { f(src: a | b, dst: c); f(src: a || b, dst: c) }"),
+            ("fn f(src: T, dst: T) { f(move |a,b| a | b, |c,d| c + d) }",
+             "fn f(src: T, dst: T) { f(src: move |a,b| a | b, dst: |c,d| c + d) }"),
+            ("fn f(src: T, dst: T) { f(|g| |a,b| g(a,b), h) }",
+             "fn f(src: T, dst: T) { f(src: |g| |a,b| g(a,b), dst: h) }"),
+            ("fn f(offset: T,len: T) { { f(1,2); fn f(src: T,dst: T) {} } f(3,4) }",
+             "fn f(offset: T,len: T) { { f(src: 1,dst: 2); fn f(src: T,dst: T) {} } f(offset: 3,len: 4) }"),
+            ("mod m { fn f(offset: T,len: T) { f(1,2) } } mod n { fn f(src: T,dst: T) { f(3,4) } }",
+             "mod m { fn f(offset: T,len: T) { f(offset: 1,len: 2) } } mod n { fn f(src: T,dst: T) { f(src: 3,dst: 4) } }"),
+            ("fn f(offset: T,len: T) { if let Some(f) = f(1,2) && f(3,4) { f(5,6) } f(7,8) }",
+             "fn f(offset: T,len: T) { if let Some(f) = f(offset: 1,len: 2) && f(3,4) { f(5,6) } f(offset: 7,len: 8) }"),
+            ("fn f(offset: T,len: T) { call(|f| move |x,y| f(x,y), f(1,2)) }",
+             "fn f(offset: T,len: T) { call(|f| move |x,y| f(x,y), f(offset: 1,len: 2)) }"),
+            ("fn f(src:T,dst:T) { { f(1,2); use E::{A,*}; } f(3,4) }",
+             "fn f(src:T,dst:T) { { f(1,2); use E::{A,*}; } f(src: 3,dst: 4) }"),
+            ("fn g() { use E::{*}; f(1,2); fn f(src:T,dst:T) {} }",
+             "fn g() { use E::{*}; f(src: 1,dst: 2); fn f(src:T,dst:T) {} }"),
+            ("impl S { fn m(&self, src: u32, dst: u32) { self.m(src: 1, 2) } }",
+             "impl S { fn m(&self, src: u32, dst: u32) { self.m(src: 1, dst: 2) } }"),
+            ("impl S { fn m<T>(&self, src: T, dst: T) { self.m::<T>(1,2); m(1,2) } } fn m(offset: T, len: T) {}",
+             "impl S { fn m<T>(&self, src: T, dst: T) { self.m::<T>(src: 1,dst: 2); m(offset: 1,len: 2) } } fn m(offset: T, len: T) {}"),
+            ("fn f(src: &'a str, dst: &str, offset: &mut T, len: &'b uniq T) { f(p,q,r,s) }",
+             "fn f(src: &'a str, dst: &str, offset: &mut T, len: &'b uniq T) { f(src: p,dst: q,offset: r,len: s) }"),
+            ("fn f(src: T,dst: T) { { let f = f(a,b); f(a,b) } f(a,b) }",
+             "fn f(src: T,dst: T) { { let f = f(src: a,dst: b); f(a,b) } f(src: a,dst: b) }"),
+            ("fn add(offset: T,len: T) { add(add(x,y),z) }",
+             "fn add(offset: T,len: T) { add(offset: add(offset: x,len: y),len: z) }"),
+            ("fn f(offset: T,len: T) {} fn g() { let c = |f| f(1,2); if let Some(f) = opt { f(1,2) } f(1,2) }",
+             "fn f(offset: T,len: T) {} fn g() { let c = |f| f(1,2); if let Some(f) = opt { f(1,2) } f(offset: 1,len: 2) }"),
         ] {
             assert!(found(RULE.rule, text, FILE).is_empty());
             let test = Scope::file(TestBits::ATTR, false, false).in_blaze_edition();
@@ -681,9 +764,9 @@ mod tests {
         for text in [
             "impl S { fn insert(&self, row: usize, col: usize) {} } fn g(s: &mut String) { s.insert(0, 'x'); }",
             "impl S { fn insert(&self, row: usize, col: usize) { other.insert(0, 'x'); } }",
-            "impl S { fn m(&self,x:T,y:T) {} } impl U { fn g(&self) { self.m(1,2) } }",
-            "impl S { fn m(&self,x:T,y:T) { impl U { fn g(&self) { self.m(1,2) } } } }",
-            "trait T { fn m(&self,x:T,y:T); fn g(&self) { self.m(1,2) } }",
+            "impl S { fn m(&self,src:T,dst:T) {} } impl U { fn g(&self) { self.m(1,2) } }",
+            "impl S { fn m(&self,src:T,dst:T) { impl U { fn g(&self) { self.m(1,2) } } } }",
+            "trait T { fn m(&self,src:T,dst:T); fn g(&self) { self.m(1,2) } }",
             "trait T { fn m(&self, row: usize, col: usize); } impl T for S { fn m(&self, row: usize, col: usize) { self.m(0, 'x'); } }",
         ] {
             assert!(found(RULE.rule, text, FILE.in_blaze_edition()).is_empty(), "{text}");
@@ -694,17 +777,17 @@ mod tests {
     fn evaluated_macro_inputs_are_diagnostic_only() {
         let rule = RULE.rule;
         for text in [
-            "fn f(x: u8, y: u8) { vec![f(1, 2)] }",
-            "fn f(x: u8, y: u8) { crate::vec![f(1, 2)] }",
-            "fn f(x: u8, y: u8) { assert_eq!(dbg!(0), f(1, 2)) }",
+            "fn f(src: u8, dst: u8) { vec![f(1, 2)] }",
+            "fn f(src: u8, dst: u8) { crate::vec![f(1, 2)] }",
+            "fn f(src: u8, dst: u8) { assert_eq!(dbg!(0), f(1, 2)) }",
         ] {
             assert_eq!(found(rule, text, FILE.in_blaze_edition()), [(rule.name(), "1"), (rule.name(), "2")]);
             assert_fix(rule, text, text);
         }
         assert_fix(
             rule,
-            "fn f(x:T,y:T) { vec![f(1,2)]; f(3,4) }",
-            "fn f(x:T,y:T) { vec![f(1,2)]; f(x: 3,y: 4) }",
+            "fn f(src:T,dst:T) { vec![f(1,2)]; f(3,4) }",
+            "fn f(src:T,dst:T) { vec![f(1,2)]; f(src: 3,dst: 4) }",
         );
     }
 
@@ -712,122 +795,122 @@ mod tests {
     fn nearest_item_wins_inside_an_outer_binding() {
         assert_fix(
             RULE.rule,
-            "fn f(a:T,b:T) { { f(1,2); struct f<T>(T,T); } f(3,4) }",
-            "fn f(a:T,b:T) { { f(1,2); struct f<T>(T,T); } f(a: 3,b: 4) }",
+            "fn f(offset:T,len:T) { { f(1,2); struct f<T>(T,T); } f(3,4) }",
+            "fn f(offset:T,len:T) { { f(1,2); struct f<T>(T,T); } f(offset: 3,len: 4) }",
         );
         assert_fix(
             RULE.rule,
-            "fn f(a:T,b:T) { match x { true if let Some(f) = f(1,2) && f(3,4) => f(5,6), false => f(7,8) } }",
-            "fn f(a:T,b:T) { match x { true if let Some(f) = f(a: 1,b: 2) && f(3,4) => f(5,6), false => f(a: 7,b: 8) } }",
+            "fn f(offset:T,len:T) { match x { true if let Some(f) = f(1,2) && f(3,4) => f(5,6), false => f(7,8) } }",
+            "fn f(offset:T,len:T) { match x { true if let Some(f) = f(offset: 1,len: 2) && f(3,4) => f(5,6), false => f(offset: 7,len: 8) } }",
         );
         assert_fix(
             RULE.rule,
-            "fn f(a:T,b:T) { { f(1,2); const f: fn(T,T) = other; } f(3,4) }",
-            "fn f(a:T,b:T) { { f(1,2); const f: fn(T,T) = other; } f(a: 3,b: 4) }",
+            "fn f(offset:T,len:T) { { f(1,2); const f: fn(T,T) = other; } f(3,4) }",
+            "fn f(offset:T,len:T) { { f(1,2); const f: fn(T,T) = other; } f(offset: 3,len: 4) }",
         );
         assert_fix(
             RULE.rule,
-            "fn f(x:T,y:T) { let f = g; { f(1,2); fn f(a:u8,b:u8) {} { let f = h; f(3,4) } f(5,6) } f(7,8) }",
-            "fn f(x:T,y:T) { let f = g; { f(a: 1,b: 2); fn f(a:u8,b:u8) {} { let f = h; f(3,4) } f(a: 5,b: 6) } f(7,8) }",
+            "fn f(src:T,dst:T) { let f = g; { f(1,2); fn f(offset:u8,len:u8) {} { let f = h; f(3,4) } f(5,6) } f(7,8) }",
+            "fn f(src:T,dst:T) { let f = g; { f(offset: 1,len: 2); fn f(offset:u8,len:u8) {} { let f = h; f(3,4) } f(offset: 5,len: 6) } f(7,8) }",
         );
         assert_fix(
             RULE.rule,
-            "fn f(x:T,y:T) { { f(1,2); use other::{g as f}; } { use other::f as g; f(3,4) } }",
-            "fn f(x:T,y:T) { { f(1,2); use other::{g as f}; } { use other::f as g; f(x: 3,y: 4) } }",
+            "fn f(src:T,dst:T) { { f(1,2); use other::{g as f}; } { use other::f as g; f(3,4) } }",
+            "fn f(src:T,dst:T) { { f(1,2); use other::{g as f}; } { use other::f as g; f(src: 3,dst: 4) } }",
         );
         assert_fix(
             RULE.rule,
-            "fn f(x:T,y:T) { if let Some(f) = { f(1,2) } && f(3,4) { f(5,6) } f(7,8) }",
-            "fn f(x:T,y:T) { if let Some(f) = { f(x: 1,y: 2) } && f(3,4) { f(5,6) } f(x: 7,y: 8) }",
+            "fn f(src:T,dst:T) { if let Some(f) = { f(1,2) } && f(3,4) { f(5,6) } f(7,8) }",
+            "fn f(src:T,dst:T) { if let Some(f) = { f(src: 1,dst: 2) } && f(3,4) { f(5,6) } f(src: 7,dst: 8) }",
         );
         assert_fix(
             RULE.rule,
-            "fn f(x:T,y:T) { call(|f| { value }?.map::<A,B>(|_| f(1,2)), f(3,4)) }",
-            "fn f(x:T,y:T) { call(|f| { value }?.map::<A,B>(|_| f(1,2)), f(x: 3,y: 4)) }",
+            "fn f(src:T,dst:T) { call(|f| { value }?.map::<A,B>(|_| f(1,2)), f(3,4)) }",
+            "fn f(src:T,dst:T) { call(|f| { value }?.map::<A,B>(|_| f(1,2)), f(src: 3,dst: 4)) }",
         );
     }
 
     #[test]
     fn parenthesized_bounds_are_not_calls() {
         for text in [
-            "fn Fn(a: u8, b: u8) {} fn g<T: Fn(u8, u8)>(_: T) {}",
-            "fn FnMut(a: T,b: T) {} fn g<T>() where T: FnMut(u8,u8) {}",
-            "fn FnOnce(a: T,b: T) {} fn g(_: impl FnOnce(u8,u8)) -> impl FnOnce(u8,u8) {}",
-            "fn Name(a: T,b: T) {} trait A: Name(T,T) { fn g<T>() where T: Name(T,T); }",
-            "fn Name(a: T,b: T) {} impl<T: Name(T,T)> A for S<T> where T: Name(T,T) {}",
-            "fn Name(a: T,b: T) {} type A = Box<dyn Name(T,T)>;",
-            "fn Name(a: T,b: T) {} fn g() { let f: &dyn Name(T,T) = x; }",
-            "fn Fn(a: u8, b: u8) {} static S: &dyn Sync + Fn(u8, u8) = &g;",
-            "fn Fn(a: u8, b: u8) {} const C: Box<dyn Iterator<Item = Box<dyn Sync + Fn(u8, u8)>>> = g;",
-            "fn Fn(a: u8, b: u8) {} type F = impl Sync + Fn(u8, u8);",
-            "fn Fn(a: u8, b: u8) {} fn g() { let f: &dyn Sync + Fn(u8, u8); }",
-            "fn Fn(a: u8, b: u8) {} fn g() { if let f: [u8; Fn(1, 2)] = x {} }",
-            "fn Fn(a: u8, b: u8) {} fn g() { h::<Box<dyn Sync + Fn(u8, u8)>>(); }",
+            "fn Fn(offset: u8, len: u8) {} fn g<T: Fn(u8, u8)>(_: T) {}",
+            "fn FnMut(offset: T,len: T) {} fn g<T>() where T: FnMut(u8,u8) {}",
+            "fn FnOnce(offset: T,len: T) {} fn g(_: impl FnOnce(u8,u8)) -> impl FnOnce(u8,u8) {}",
+            "fn Name(offset: T,len: T) {} trait A: Name(T,T) { fn g<T>() where T: Name(T,T); }",
+            "fn Name(offset: T,len: T) {} impl<T: Name(T,T)> A for S<T> where T: Name(T,T) {}",
+            "fn Name(offset: T,len: T) {} type A = Box<dyn Name(T,T)>;",
+            "fn Name(offset: T,len: T) {} fn g() { let f: &dyn Name(T,T) = x; }",
+            "fn Fn(offset: u8, len: u8) {} static S: &dyn Sync + Fn(u8, u8) = &g;",
+            "fn Fn(offset: u8, len: u8) {} const C: Box<dyn Iterator<Item = Box<dyn Sync + Fn(u8, u8)>>> = g;",
+            "fn Fn(offset: u8, len: u8) {} type F = impl Sync + Fn(u8, u8);",
+            "fn Fn(offset: u8, len: u8) {} fn g() { let f: &dyn Sync + Fn(u8, u8); }",
+            "fn Fn(offset: u8, len: u8) {} fn g() { if let f: [u8; Fn(1, 2)] = x {} }",
+            "fn Fn(offset: u8, len: u8) {} fn g() { h::<Box<dyn Sync + Fn(u8, u8)>>(); }",
         ] {
             assert!(found(RULE.rule, text, FILE.in_blaze_edition()).is_empty(), "{text}");
         }
         assert_fix(
             RULE.rule,
-            "fn Fn(a:T,b:T) {} static mut S: &dyn Sync + Fn(T,T) = Fn(1,2);",
-            "fn Fn(a:T,b:T) {} static mut S: &dyn Sync + Fn(T,T) = Fn(a: 1,b: 2);",
+            "fn Fn(offset:T,len:T) {} static mut S: &dyn Sync + Fn(T,T) = Fn(1,2);",
+            "fn Fn(offset:T,len:T) {} static mut S: &dyn Sync + Fn(T,T) = Fn(offset: 1,len: 2);",
         );
         assert_fix(
             RULE.rule,
-            "fn Name(a:T,b:T) {} impl S { fn g<T: Name(T,T)>() { Name(1,2) } }",
-            "fn Name(a:T,b:T) {} impl S { fn g<T: Name(T,T)>() { Name(a: 1,b: 2) } }",
+            "fn Name(offset:T,len:T) {} impl S { fn g<T: Name(T,T)>() { Name(1,2) } }",
+            "fn Name(offset:T,len:T) {} impl S { fn g<T: Name(T,T)>() { Name(offset: 1,len: 2) } }",
         );
     }
 
     #[test]
     fn module_import_and_pattern_boundaries() {
         for text in [
-            "fn Pair(a: u8, b: u8) {} fn g() { use E::*; let _ = Pair(1, 2); }",
-            "fn Pair(a: u8, b: u8) {} fn g(e: E) { use E::*; let Pair(a, b) = e; }",
-            "fn Pair(a: u8, b: u8) {} fn g(Pair(a, b): E) {}",
-            "fn Pair(a: u8, b: u8) {} trait T { fn g(Pair(a, b): E); }",
-            "fn Pair(a: u8, b: u8) {} fn g(e: E) { if let Some(Pair(a, b)) = e {} }",
-            "fn Pair(a: u8, b: u8) {} fn g(e: E) { while let Pair(a, b) = e {} }",
-            "fn Pair(a: u8, b: u8) {} fn g(es: E) { for Pair(a, b) in es {} }",
-            "fn Pair(a: u8, b: u8) {} fn g(e: E) { match e { Pair(a, b) => (), } }",
-            "fn Pair(a: u8, b: u8) {} enum E { Pair(u8, u8) }",
-            "fn Pair(a: u8, b: u8) {} struct Pair(u8, u8);",
-            "fn Pair(a: u8, b: u8) {} struct S { field: [u8; Pair(1, 2)] }",
-            "fn Pair(a: u8, b: u8) {} union U { field: [u8; Pair(1, 2)] }",
-            "fn f(a: u8, b: u8) {} fn g() { struct f(u8, u8); let _ = f(1, 2); }",
-            "fn f(a: u8, b: u8) {} fn g(x: bool, y: Option<fn(u8, u8)>) { match x { true if let Some(f) = y => f(1, 2), _ => {} } }",
-            "fn f(a: u8, b: u8) {} fn g() { const f: fn(u8, u8) = other; f(1, 2); }",
-            "fn f(a: u8, b: u8) {} fn g() { static f: fn(u8, u8) = other; f(1, 2); }",
-            "fn f(a: u8, b: u8) {} fn g(f: fn(u8, u8)) {} fn h(ok: bool) { for f in if ok { xs } else { ys } { f(1, 2); } }",
-            "fn f(x:T,y:T) { for f in if ok { xs } else if alt { ys } else { zs } { f(1,2) } }",
-            "fn f(x:T,y:T) { for f in match ok { true => xs, false => ys } { f(1,2) } }",
-            "fn g() { let f = |a, b| a + b; f(1, 2); fn f(a: u8, b: u8) {} }",
-            "fn f(x:T,y:T) {} mod child { fn g() { f(1,2) } }",
-            "fn f(x:T,y:T) { use other::g as f; f(1,2) }",
-            "fn g() { use other::f; f(1,2) } fn f(x:T,y:T) {}",
-            "fn f(x:T,y:T) {} fn f(_:T,b:T) {} fn g() { f(1,2) }",
-            "fn f(x:T,y:T) { use other::{a, nested::{f, b}}; f(1,2) }",
-            "fn f(x:T,y:T) { if let Some(f) = { opt } { f(1,2) } }",
-            "fn f(x:T,y:T) { let c = |f| { Some(()) }.map(|_| f(1,2)); }",
-            "fn f(x:T,y:T) { let c = |f| { values }[f(1,2)]; let d = |f| { g }(f(3,4)); }",
-            "fn f(x:T,y:T) { match x { None => if ready {} Some(f) => f(1,2) } }",
-            "fn f(x:T,y:T) { match x { None => if ready {} else {} Some(f) => f(1,2) } }",
-            "fn f(x:T,y:T) { match x { None => match y {} Some(f) => f(1,2) } }",
-            "fn f(x:T,y:T) { match x { None => loop {} Some(f) => f(1,2) } }",
-            "fn f(x:T,y:T) { match x { None => 'a: loop {} Some(f) => f(1, 2) } }",
-            "fn f(x:T,y:T) { match x { None => while ready {} Some(f) => f(1,2) } }",
-            "fn f(x:T,y:T) { match x { None => for y in ys {} Some(f) => f(1,2) } }",
-            "fn f(x:T,y:T) { match x { None => unsafe {} Some(f) => f(1, 2) } }",
-            "fn f(x:T,y:T) { match x { None => const {} Some(f) => f(1, 2) } }",
-            "fn f(x:T,y:T) { match x { None => async {} Some(f) => f(1, 2) } }",
-            "fn f(x:T,y:T) { match x { None => async move {} Some(f) => f(1, 2) } }",
-            "fn f(x:T,y:T) { match x { None => async gen {} Some(f) => f(1, 2) } }",
-            "fn f(x:T,y:T) { match x { None => async gen move {} Some(f) => f(1, 2) } }",
-            "fn f(x:T,y:T) { match x { None => gen {} Some(f) => f(1, 2) } }",
-            "fn f(x:T,y:T) { match x { None => gen move {} Some(f) => f(1, 2) } }",
-            "fn f(x:T,y:T) { match x { None => try {} Some(f) => f(1, 2) } }",
-            "fn f(x:T,y:T) { match x { None => {} Some(f) => f(1,2) } }",
-            "fn r#if(x:T,y:T) { let r#if = g; r#if(1,2) }",
-            "fn r#match(x:T,y:T) { let r#match = g; r#match(1,2) }",
+            "fn Pair(offset: u8, len: u8) {} fn g() { use E::{*}; let _ = Pair(1, 2); }",
+            "fn Pair(offset: u8, len: u8) {} fn g(e: E) { use E::{*}; let Pair(a, b) = e; }",
+            "fn Pair(offset: u8, len: u8) {} fn g(Pair(a, b): E) {}",
+            "fn Pair(offset: u8, len: u8) {} trait T { fn g(Pair(a, b): E); }",
+            "fn Pair(offset: u8, len: u8) {} fn g(e: E) { if let Some(Pair(a, b)) = e {} }",
+            "fn Pair(offset: u8, len: u8) {} fn g(e: E) { while let Pair(a, b) = e {} }",
+            "fn Pair(offset: u8, len: u8) {} fn g(es: E) { for Pair(a, b) in es {} }",
+            "fn Pair(offset: u8, len: u8) {} fn g(e: E) { match e { Pair(a, b) => (), } }",
+            "fn Pair(offset: u8, len: u8) {} enum E { Pair(u8, u8) }",
+            "fn Pair(offset: u8, len: u8) {} struct Pair(u8, u8);",
+            "fn Pair(offset: u8, len: u8) {} struct S { field: [u8; Pair(1, 2)] }",
+            "fn Pair(offset: u8, len: u8) {} union U { field: [u8; Pair(1, 2)] }",
+            "fn f(offset: u8, len: u8) {} fn g() { struct f(u8, u8); let _ = f(1, 2); }",
+            "fn f(offset: u8, len: u8) {} fn g(x: bool, y: Option<fn(u8, u8)>) { match x { true if let Some(f) = y => f(1, 2), true | false => {} } }",
+            "fn f(offset: u8, len: u8) {} fn g() { const f: fn(u8, u8) = other; f(1, 2); }",
+            "fn f(offset: u8, len: u8) {} fn g() { static f: fn(u8, u8) = other; f(1, 2); }",
+            "fn f(offset: u8, len: u8) {} fn g(f: fn(u8, u8)) {} fn h(ok: bool) { for f in if ok { xs } else { ys } { f(1, 2); } }",
+            "fn f(src:T,dst:T) { for f in if ok { xs } else if alt { ys } else { zs } { f(1,2) } }",
+            "fn f(src:T,dst:T) { for f in match ok { true => xs, false => ys } { f(1,2) } }",
+            "fn g() { let f = |a, b| a + b; f(1, 2); fn f(offset: u8, len: u8) {} }",
+            "fn f(src:T,dst:T) {} mod child { fn g() { f(1,2) } }",
+            "fn f(src:T,dst:T) { use other::g as f; f(1,2) }",
+            "fn g() { use other::f; f(1,2) } fn f(src:T,dst:T) {}",
+            "fn f(src:T,dst:T) {} fn f(_:T,b:T) {} fn g() { f(1,2) }",
+            "fn f(src:T,dst:T) { use other::{a, nested::{f, b}}; f(1,2) }",
+            "fn f(src:T,dst:T) { if let Some(f) = { opt } { f(1,2) } }",
+            "fn f(src:T,dst:T) { let c = |f| { Some(()) }.map(|_| f(1,2)); }",
+            "fn f(src:T,dst:T) { let c = |f| { values }[f(1,2)]; let d = |f| { g }(f(3,4)); }",
+            "fn f(src:T,dst:T) { match src { None => if ready {} Some(f) => f(1,2) } }",
+            "fn f(src:T,dst:T) { match src { None => if ready {} else {} Some(f) => f(1,2) } }",
+            "fn f(src:T,dst:T) { match src { None => match dst {} Some(f) => f(1,2) } }",
+            "fn f(src:T,dst:T) { match src { None => loop {} Some(f) => f(1,2) } }",
+            "fn f(src:T,dst:T) { match src { None => 'a: loop {} Some(f) => f(1, 2) } }",
+            "fn f(src:T,dst:T) { match src { None => while ready {} Some(f) => f(1,2) } }",
+            "fn f(src:T,dst:T) { match src { None => for y in ys {} Some(f) => f(1,2) } }",
+            "fn f(src:T,dst:T) { match src { None => unsafe {} Some(f) => f(1, 2) } }",
+            "fn f(src:T,dst:T) { match src { None => const {} Some(f) => f(1, 2) } }",
+            "fn f(src:T,dst:T) { match src { None => async {} Some(f) => f(1, 2) } }",
+            "fn f(src:T,dst:T) { match src { None => async move {} Some(f) => f(1, 2) } }",
+            "fn f(src:T,dst:T) { match src { None => async gen {} Some(f) => f(1, 2) } }",
+            "fn f(src:T,dst:T) { match src { None => async gen move {} Some(f) => f(1, 2) } }",
+            "fn f(src:T,dst:T) { match src { None => gen {} Some(f) => f(1, 2) } }",
+            "fn f(src:T,dst:T) { match src { None => gen move {} Some(f) => f(1, 2) } }",
+            "fn f(src:T,dst:T) { match src { None => try {} Some(f) => f(1, 2) } }",
+            "fn f(src:T,dst:T) { match src { None => {} Some(f) => f(1,2) } }",
+            "fn r#if(src:T,dst:T) { let r#if = g; r#if(1,2) }",
+            "fn r#match(src:T,dst:T) { let r#match = g; r#match(1,2) }",
         ] {
             assert!(found(RULE.rule, text, FILE.in_blaze_edition()).is_empty(), "{text}");
         }
@@ -836,43 +919,43 @@ mod tests {
     #[test]
     fn associated_unit_does_not_export_bare_functions() {
         let scope = Scope { assoc: true, ..FILE.in_blaze_edition() };
-        assert!(found(RULE.rule, "fn f(a: u8,b: u8) { f(1,2) }", scope).is_empty());
-        assert!(!found(RULE.rule, "fn g() { fn f(a: u8,b: u8) {} f(1,2) }", scope).is_empty());
+        assert!(found(RULE.rule, "fn f(offset: u8,len: u8) { f(1,2) }", scope).is_empty());
+        assert!(!found(RULE.rule, "fn g() { fn f(offset: u8,len: u8) {} f(1,2) }", scope).is_empty());
     }
 
     #[test]
     fn requires_one_matching_signature_and_respects_local_expectations() {
         for text in [
-            "mod m { fn f(a: u8, b: u8) {} } fn g() { f(1, 2); }",
-            "mod m { fn f(a: u8, b: u8) {} } mod n { fn g() { f(1, 2); } }",
-            "fn g() { { fn f(a: u8, b: u8) {} } f(1, 2); }",
-            "fn f(a: u8,b: u8) { if let Some(f) = opt && f(1, 2) {} }",
-            "fn f(a: u8,b: u8) { if ready && let Some(f) = opt { f(1, 2) } }",
-            "fn f(a: u8,b: u8) { while ready && let Some(f) = opt && f(1, 2) { f(3, 4) } }",
-            "fn f(a: u8,b: u8) { inline for f in xs { f(1, 2); } }",
-            "fn f(a: u8,b: u8) { match opt { Some(f) => pair::<A, B>(f(1, 2)), None => () } }",
-            "fn f(a: u8,b: u8) { let c = |f| move |a, b| f(a, b); }",
-            "fn f(a: u8,b: u8) { let c = |f| |a, b| f(a, b); }",
+            "mod m { fn f(offset: u8, len: u8) {} } fn g() { f(1, 2); }",
+            "mod m { fn f(offset: u8, len: u8) {} } mod n { fn g() { f(1, 2); } }",
+            "fn g() { { fn f(offset: u8, len: u8) {} } f(1, 2); }",
+            "fn f(offset: u8,len: u8) { if let Some(f) = opt && f(1, 2) {} }",
+            "fn f(offset: u8,len: u8) { if ready && let Some(f) = opt { f(1, 2) } }",
+            "fn f(offset: u8,len: u8) { while ready && let Some(f) = opt && f(1, 2) { f(3, 4) } }",
+            "fn f(offset: u8,len: u8) { inline for f in xs { f(1, 2); } }",
+            "fn f(offset: u8,len: u8) { match opt { Some(f) => pair::<A, B>(f(1, 2)), None => () } }",
+            "fn f(offset: u8,len: u8) { let c = |f| move |a, b| f(a, b); }",
+            "fn f(offset: u8,len: u8) { let c = |f| |a, b| f(a, b); }",
             "fn f() { unknown(1,2) }",
             "fn f(a: u8,b: u32,c: u8) { f(1,2,3) }",
-            "fn f(a: u8,b: u8) { f(1) }",
-            "fn f(a: u8,b: u8) { other::f(1, 2); ::f(1, 2); obj.f(3, 4) }",
-            "fn f(a: u8,b: u8) { let f = other::f; f(1, 2) }",
-            "fn f(a: u8,b: u8) {} fn g(f: fn(u8, u8)) { f(1, 2) }",
-            "fn f(a: u8,b: u8) {} fn g(f: impl Fn(u8, u8)) { f(1, 2) }",
-            "fn f(a: u8,b: u8) {} fn g() { let (f, _) = pair; f(1, 2) }",
-            "fn f(a: u8,b: u8) {} fn g() { let S { f, .. } = s; f(1, 2) }",
-            "fn f(a: u8,b: u8) {} fn g() { let c = |f| f(1, 2); }",
-            "fn f(a: u8,b: u8) {} fn g() { 'out: loop { break 'out |f| f(1, 2) } }",
-            "fn f(a: u8,b: u8) {} fn g() { for f in fs { f(1, 2) } }",
-            "fn f(a: u8,b: u8) {} fn g() { match opt { Some(f) if f(1, 2) => f(1, 2), None => () } }",
-            "impl Foo { fn f(a: u8, b: u8) {} } fn g() { f(1, 2); }",
-            "trait Foo { fn f(a: u8, b: u8); } fn g() { f(1, 2); }",
-            "fn f(&mut self,a: u8,b: u8) { f(1, 2); T::f(self, 1, 2) }",
-            "impl A { fn f(self,x: T,y: T) {} } impl B { fn f(&self,a: T,b: T) {} } fn g() { s.f(1,2) }",
-            "impl A { fn f(self,x: T,y: T) {} } impl B { fn f(&self,_: T,b: T) {} } fn g() { s.f(1,2) }",
-            "fn f(a: u8,b: u8) { quote! { f(x,y) } }",
-            "impl T { fn f(a: u8,b: u8) {} } impl U { fn f(x: T,y: U) {} } fn g() { T::f(x,y) }",
+            "fn f(offset: u8,len: u8) { f(1) }",
+            "fn f(offset: u8,len: u8) { other::f(1, 2); ::f(1, 2); obj.f(3, 4) }",
+            "fn f(offset: u8,len: u8) { let f = other::f; f(1, 2) }",
+            "fn f(offset: u8,len: u8) {} fn g(f: fn(u8, u8)) { f(1, 2) }",
+            "fn f(offset: u8,len: u8) {} fn g(f: impl Fn(u8, u8)) { f(1, 2) }",
+            "fn f(offset: u8,len: u8) {} fn g() { let (f, _) = pair; f(1, 2) }",
+            "fn f(offset: u8,len: u8) {} fn g() { let S { f, .. } = s; f(1, 2) }",
+            "fn f(offset: u8,len: u8) {} fn g() { let c = |f| f(1, 2); }",
+            "fn f(offset: u8,len: u8) {} fn g() { 'out: loop { break 'out |f| f(1, 2) } }",
+            "fn f(offset: u8,len: u8) {} fn g() { for f in fs { f(1, 2) } }",
+            "fn f(offset: u8,len: u8) {} fn g() { match opt { Some(f) if f(1, 2) => f(1, 2), None => () } }",
+            "impl Foo { fn f(offset: u8, len: u8) {} } fn g() { f(1, 2); }",
+            "trait Foo { fn f(offset: u8, len: u8); } fn g() { f(1, 2); }",
+            "fn f(&mut self,offset: u8,len: u8) { f(1, 2); T::f(self, 1, 2) }",
+            "impl A { fn f(self,src: T,dst: T) {} } impl B { fn f(&self,offset: T,len: T) {} } fn g() { s.f(1,2) }",
+            "impl A { fn f(self,src: T,dst: T) {} } impl B { fn f(&self,_: T,b: T) {} } fn g() { s.f(1,2) }",
+            "fn f(offset: u8,len: u8) { quote! { f(x,y) } }",
+            "impl T { fn f(offset: u8,len: u8) {} } impl U { fn f(x: T,y: U) {} } fn g() { T::f(x,y) }",
             r#"fn rect(w: u8,h: u8) {} #[expect(blaze::ambiguous_positional_args, reason = "test")] fn f() { rect(x,y) }"#,
         ] {
             assert!(found(RULE.rule, text, FILE.in_blaze_edition()).is_empty(), "{text}");

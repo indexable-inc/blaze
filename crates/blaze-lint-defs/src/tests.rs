@@ -25,8 +25,11 @@ fn lint_ids_are_dense_and_round_trip() {
         .chain(internal_lints())
         .chain(unregistered());
     let mut count = 0;
+    let mut registered = LintSet::EMPTY;
     for (at, lint) in all.enumerate() {
         let id = LintId::of(lint);
+        assert_eq!(index::LINTS_BY_NAME.get(lint.name), Some(at), "{}", lint.name);
+        assert!(registered.insert(id), "{}", lint.name);
         assert_eq!(usize::from(id.0), at, "{}", lint.name);
         assert_eq!(id.index(), at, "{}", lint.name);
         assert_eq!(LintId::from_bit(at), Some(id), "{}", lint.name);
@@ -40,6 +43,7 @@ fn lint_ids_are_dense_and_round_trip() {
         count += 1;
     }
     assert_eq!(count, index::LINT_COUNT);
+    assert!(registered.iter().eq(ALL.iter().map(Lint::id)));
     // The tables are the declared ones, in their order: only the ids were added.
     let declared =
         [lints::BUILTIN, lints::BLAZE, lints::CLIPPY, lints::INTERNAL, lints::UNREGISTERED].concat();
@@ -74,11 +78,11 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     let Some(lint) = lint("blaze::const_impure") else { panic!("blaze's lint") };
     assert_eq!(lint.default_level, Level::Warn);
     // Pin the registered tool lint count independently of the generated index.
-    assert_eq!(blaze_lints().len(), 365);
-    assert_eq!(index::LINT_COUNT, 1478);
+    assert_eq!(blaze_lints().len(), 368);
+    assert_eq!(index::LINT_COUNT, 1481);
     assert_eq!(core::mem::size_of::<LintSet>(), 24 * 8);
     assert_eq!(blaze_phf::slots(index::LINT_COUNT), 4096);
-    assert_eq!(blaze_phf::buckets(index::LINT_COUNT), 370);
+    assert_eq!(blaze_phf::buckets(index::LINT_COUNT), 371);
     assert_eq!(groups().len(), 32);
     assert_eq!(crate::lint("blaze::redundant_auto_derive").map(|it| it.default_level), Some(Level::Warn));
     assert_eq!(crate::lint("blaze::duplicate_container").map(|it| it.default_level), Some(Level::Allow));
@@ -145,6 +149,9 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         ("blaze::ambiguous_positional_args", false),
         ("blaze::unchecked_int_arith", false),
         ("blaze::legacy_container_wrapper", false),
+        ("blaze::async_await_in_edition", false),
+        ("blaze::legacy_proof_syntax", false),
+        ("blaze::ad_hoc_const_or_safe_prefix", false),
     ];
     assert_eq!(edition.lints.len(), warns.len());
     for it in edition.lints.iter() {
@@ -160,6 +167,9 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         "blaze::ambiguous_positional_args",
         "blaze::unchecked_int_arith",
         "blaze::legacy_container_wrapper",
+        "blaze::async_await_in_edition",
+        "blaze::legacy_proof_syntax",
+        "blaze::ad_hoc_const_or_safe_prefix",
         "blaze::blaze_edition_as_cast",
         "blaze::unwrap_expect_in_prod",
         "blaze::unchecked_index_in_prod",

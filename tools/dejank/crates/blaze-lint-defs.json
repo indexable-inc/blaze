@@ -201,6 +201,8 @@
     "H421 found no runtime uses of FrameSortedMap or FrameVecIdx in either crate. All hits in blaze-lint are rule name tables or test fixtures. LINT_COUNT and the PHF tables are unchanged.",
     "H482 keeps registry and lookup layout unchanged. Four help strings now describe the new syntax coverage and test-wide unwrap denial. H450 Stage-0 limitations remain open.",
     "H510 source review of Pre-HC13 blaze-2026.11 production violations 4 -> 0. H503 (#4365) cleared all four sites. H450 remains open.",
-    "H514 moves glob_import to blaze::edition and adds five deny-by-default lints. The registry holds 1,478 lints in 4,096 PHF slots and 370 buckets. A BigInt simulation confirmed every key maps to its original table index at seed zero. The revised unchecked_int_arith description distinguishes token patterns from refinement proofs in blaze-typeck. This wording change received static review only."
+    "H514 moves glob_import to blaze::edition and adds five deny-by-default lints. The registry holds 1,478 lints in 4,096 PHF slots and 370 buckets. A BigInt simulation confirmed every key maps to its original table index at seed zero. The revised unchecked_int_arith description distinguishes token patterns from refinement proofs in blaze-typeck. This wording change received static review only.",
+    "H542 adds async_await_in_edition, legacy_proof_syntax and ad_hoc_const_or_safe_prefix to blaze::edition at Deny. The 368 Blaze lints bring the registry to 1,481 entries within the existing 24-word LintSet. A seed-zero BigInt simulation of 371 buckets and 4,096 slots verified every index and rejected each key with an appended underscore. Static review only.",
+    "H542 updates the descriptions of ambiguous_positional_args and unchecked_int_arith for natural pairs, underscore opt-outs, release overflow traps and the panic effect. Registry names and levels are unchanged. Static checks only."
   ]
 }
