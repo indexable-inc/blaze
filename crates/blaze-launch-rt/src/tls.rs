@@ -72,7 +72,7 @@ unsafe extern "C" fn ended(table: *mut c_void) {
         // Not yet: the program's own thread-local destructors may still run and read a
         // copy. Setting the value again has the system call this again in its next round
         // (POSIX: up to PTHREAD_DESTRUCTOR_ITERATIONS, at least 4).
-        let key = (KEY.load(Ordering::Acquire) - 1) as pthread_key_t;
+        let key = crate::threads::published_key(KEY.load(Ordering::Acquire));
         // SAFETY: the published key never changes and this thread owns its table.
         unsafe { crate::threads::bind_key(key, table.cast()) };
         return;
@@ -103,7 +103,7 @@ unsafe extern "C" fn get(var: *const Var) -> *mut u8 {
     };
     // SAFETY: the descriptor contains the aligned, initialized, immutable Var above.
     let var = unsafe { &*var };
-    let key = (KEY.load(Ordering::Acquire) - 1) as pthread_key_t;
+    let key = crate::threads::published_key(KEY.load(Ordering::Acquire));
     // SAFETY: the caller guarantees the key has been created and it is never deleted.
     let mut table = unsafe { thread::pthread_getspecific(key) }.cast::<Table>();
     if table.is_null() {
@@ -125,7 +125,10 @@ unsafe extern "C" fn get(var: *const Var) -> *mut u8 {
         let none = (core::ptr::null(), core::ptr::null_mut(), core::alloc::Layout::new::<u8>());
         table.copies.resize(len, none);
     }
-    let (owner, copy, _) = table.copies[var.index];
+    let Some(slot) = table.copies.get_mut(var.index) else {
+        stop("thread-local index outside the resized table");
+    };
+    let (owner, copy, _) = *slot;
     if !copy.is_null() {
         if !core::ptr::eq(owner, var) {
             stop("thread-local index reused by a different descriptor");
@@ -148,7 +151,7 @@ unsafe extern "C" fn get(var: *const Var) -> *mut u8 {
         // above by size. The fresh allocation is disjoint and holds at least size bytes.
         unsafe { core::ptr::copy_nonoverlapping(var.init, copy, var.init_len) };
     }
-    table.copies[var.index] = (var, copy, layout);
+    *slot = (var, copy, layout);
     copy
 }
 

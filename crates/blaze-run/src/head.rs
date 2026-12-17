@@ -142,16 +142,16 @@ impl fmt::Display for HeadError {
                 write!(f, "suite head read {read} is not after the read before it: sorted by name and each once (rule 25)")
             }
             HeadError::TwoRows { test } => {
-                write!(f, "two suite head rows for test {} (rule 21: two values under one key)", Hex(&test.0[..8]))
+                write!(f, "two suite head rows for test {} (rule 21: two values under one key)", Hex(test.0.first_chunk::<8>().ok_or(fmt::Error)?))
             }
             HeadError::TwoDigests { read } => {
-                write!(f, "two digests for read {} in one suite head (rule 21: two values under one key)", Hex(&read.0[..8]))
+                write!(f, "two digests for read {} in one suite head (rule 21: two values under one key)", Hex(read.0.first_chunk::<8>().ok_or(fmt::Error)?))
             }
             HeadError::Unanswered { test, read } => write!(
                 f,
                 "test {} asks read {}, which the suite head's reads do not answer",
-                Hex(&test.0[..8]),
-                Hex(&read.0[..8])
+                Hex(test.0.first_chunk::<8>().ok_or(fmt::Error)?),
+                Hex(read.0.first_chunk::<8>().ok_or(fmt::Error)?)
             ),
             HeadError::TooMany { what, count } => write!(f, "suite head too large to encode ({count} {what})"),
         }
@@ -174,35 +174,35 @@ fn encode_rows<'b>(
 ) -> Result<GuardedVec<'b, u8>, HeadError> using alloc: Alloc<'b> {
     let tests = count(rows.len(), "rows")?;
     let mut order = LinearGuard::new(CapVec::with_capacity(rows.len()), |v| v.drop_with(alloc));
-    for (at, row) in rows.iter().enumerate() {
-        order.push((row.test, at));
+    for row in rows {
+        order.push(row);
     }
-    order.as_mut_slice().sort_unstable();
-    for pair in order.as_slice().windows(2) {
-        if pair[0].0 == pair[1].0 {
-            return Err(HeadError::TwoRows { test: pair[0].0 });
+    order.as_mut_slice().sort_unstable_by_key(|row| row.test);
+    for (left, right) in order.as_slice().iter().zip(order.as_slice().iter().skip(1)) {
+        if left.test == right.test {
+            return Err(HeadError::TwoRows { test: left.test });
         }
     }
     let mut table = GuardedVec::from_slice(reads);
     table.sort_unstable();
     table.dedup();
-    for pair in table.windows(2) {
-        if pair[0].0 == pair[1].0 {
-            return Err(HeadError::TwoDigests { read: pair[0].0 });
+    for (left, right) in table.iter().zip(table.iter().skip(1)) {
+        if left.0 == right.0 {
+            return Err(HeadError::TwoDigests { read: left.0 });
         }
     }
     let mut asks = LinearGuard::new(CapVec::new(), |v| v.drop_with(alloc));
     let mut ranges = LinearGuard::new(CapVec::with_capacity(order.len()), |v| v.drop_with(alloc));
     let mut scratch = GuardedVec::new();
-    for (test, at) in order.as_slice() {
+    for row in order.as_slice() {
         scratch.clear();
-        scratch.extend_from_slice(rows[*at].asks);
+        scratch.extend_from_slice(row.asks);
         scratch.sort_unstable();
         scratch.dedup();
         for ask in scratch.iter() {
             let Ask::Read(read) = ask else { continue };
             if table.binary_search_by(|(name, _)| name.cmp(read)).is_err() {
-                return Err(HeadError::Unanswered { test: *test, read: *read });
+                return Err(HeadError::Unanswered { test: row.test, read: *read });
             }
         }
         let start = count(asks.len(), "asks")?;
@@ -224,14 +224,14 @@ fn encode_rows<'b>(
     out.extend_from_slice(&ask_count.to_le_bytes());
     out.extend_from_slice(&read_count.to_le_bytes());
     out.extend_from_slice(&[0; 4]);
-    for ((test, at), (start, n)) in order.as_slice().iter().zip(ranges.as_slice()) {
-        let (tag, reason, address) = outcome_bytes(rows[*at].last);
-        out.extend_from_slice(&test.0);
+    for (row, (start, n)) in order.as_slice().iter().zip(ranges.as_slice()) {
+        let (tag, reason, address) = outcome_bytes(row.last);
+        out.extend_from_slice(&row.test.0);
         out.push(tag);
         out.push(reason);
         out.extend_from_slice(&[0; 6]);
         out.extend_from_slice(&address);
-        out.extend_from_slice(&rows[*at].micros.to_le_bytes());
+        out.extend_from_slice(&row.micros.to_le_bytes());
         out.extend_from_slice(&start.to_le_bytes());
         out.extend_from_slice(&n.to_le_bytes());
     }
@@ -283,7 +283,7 @@ impl<'r> Head<'r> {
     /// padding, and that a read it names is in the read table; then every row's outcome, its
     /// order and its ask range, and each range's order. Nothing is checked again on a lookup.
     pub fn open(bytes: &'r [u8]) -> Result<Head<'r>, HeadError> {
-        if bytes.len() < HEADER || bytes[..4] != MAGIC || le32(bytes, 4) != VERSION {
+        if bytes.len() < HEADER || !bytes.starts_with(&MAGIC) || le32(bytes, 4) != VERSION {
             return Err(HeadError::NotThisRecord);
         }
         let (tests, asks, reads) = (le32(bytes, 8) as usize, le32(bytes, 12) as usize, le32(bytes, 16) as usize);
@@ -293,19 +293,23 @@ impl<'r> Head<'r> {
         if len != bytes.len() || le32(bytes, 20) != 0 {
             return Err(HeadError::Length { tests, asks, reads, len: bytes.len() });
         }
+        let bad_length = HeadError::Length { tests, asks, reads, len: bytes.len() };
         let head = Head {
-            rows: &bytes[HEADER..rows_end],
-            asks: &bytes[rows_end..asks_end],
-            reads: &bytes[asks_end..],
+            rows: bytes.get(HEADER..rows_end).ok_or(bad_length)?,
+            asks: bytes.get(rows_end..asks_end).ok_or(bad_length)?,
+            reads: bytes.get(asks_end..).ok_or(bad_length)?,
             tests,
         };
-        for read in 1..reads {
-            if head.reads[(read - 1) * READ..(read - 1) * READ + 32] >= head.reads[read * READ..read * READ + 32] {
+        let mut previous = None;
+        for (read, entry) in head.reads.as_chunks::<READ>().0.iter().enumerate() {
+            let name = &entry[..32];
+            if previous.is_some_and(|last| last >= name) {
                 return Err(HeadError::ReadOrder { read });
             }
+            previous = Some(name);
         }
-        for ask in 0..asks {
-            let entry = &head.asks[ask * ASK..(ask + 1) * ASK];
+        let entries = head.asks.as_chunks::<ASK>().0;
+        for (ask, entry) in entries.iter().enumerate() {
             if entry[0] > 1 || entry[1..8].iter().any(|b| *b != 0) {
                 return Err(HeadError::AskTag { ask });
             }
@@ -314,22 +318,23 @@ impl<'r> Head<'r> {
             }
         }
         let mut next = 0;
-        for row in 0..tests {
-            let bytes = &head.rows[row * ROW..(row + 1) * ROW];
+        let mut previous = None;
+        for (row, bytes) in head.rows.as_chunks::<ROW>().0.iter().enumerate() {
             if last_of(bytes).is_none() {
                 return Err(HeadError::Outcome { row });
             }
-            if row > 0 && head.rows[(row - 1) * ROW..(row - 1) * ROW + 32] >= bytes[..32] {
+            let test = &bytes[..32];
+            if previous.is_some_and(|last| last >= test) {
                 return Err(HeadError::Order { row });
             }
+            previous = Some(test);
             let (start, n) = (le32(bytes, START_AT) as usize, le32(bytes, COUNT_AT) as usize);
             if start != next || n > asks - next {
                 return Err(HeadError::AsksRange { row });
             }
-            for ask in start + 1..start + n {
-                if head.asks[(ask - 1) * ASK..ask * ASK] >= head.asks[ask * ASK..(ask + 1) * ASK] {
-                    return Err(HeadError::AskOrder { ask });
-                }
+            let range = entries.get(start..start + n).ok_or(HeadError::AsksRange { row })?;
+            if let Some(i) = range.iter().zip(range.iter().skip(1)).position(|(a, b)| a >= b) {
+                return Err(HeadError::AskOrder { ask: start + i + 1 });
             }
             next = start + n;
         }
@@ -353,7 +358,7 @@ impl<'r> Head<'r> {
         let (mut low, mut high) = (0, self.tests);
         while low < high {
             let mid = low + (high - low) / 2;
-            match self.rows[mid * ROW..mid * ROW + 32].cmp(&test.0[..]) {
+            match self.rows.get(mid * ROW..mid * ROW + 32)?.cmp(&test.0) {
                 core::cmp::Ordering::Less => low = mid + 1,
                 core::cmp::Ordering::Greater => high = mid,
                 core::cmp::Ordering::Equal => return self.row_at(mid),
@@ -376,7 +381,7 @@ impl<'r> Head<'r> {
         if row.start > entries || row.count > entries - row.start {
             return Asks { bytes: &[] };
         }
-        Asks { bytes: &asks[row.start * ASK..(row.start + row.count) * ASK] }
+        Asks { bytes: asks.get(row.start * ASK..(row.start + row.count) * ASK).unwrap_or_default() }
     }
 
     /// Pushes every row's [`Kept`] to `out` in test id order: the `kept` that
@@ -419,7 +424,7 @@ impl<'r> Head<'r> {
         let (mut low, mut high) = (0, self.reads.len() / READ);
         while low < high {
             let mid = low + (high - low) / 2;
-            match self.reads[mid * READ..mid * READ + 32].cmp(name) {
+            match self.reads.get(mid * READ..mid * READ + 32)?.cmp(name) {
                 core::cmp::Ordering::Less => low = mid + 1,
                 core::cmp::Ordering::Greater => high = mid,
                 core::cmp::Ordering::Equal => return Some(mid),
@@ -439,10 +444,7 @@ impl Iterator for Asks<'_> {
     type Item = Ask;
 
     fn next(&mut self) -> Option<Ask> {
-        if self.bytes.len() < ASK {
-            return None;
-        }
-        let (entry, rest) = self.bytes.split_at(ASK);
+        let (entry, rest) = self.bytes.split_first_chunk::<ASK>()?;
         self.bytes = rest;
         let name = word(entry, 8);
         // `Head::open` refused every tag but 0 and 1 (rule 74).
@@ -508,6 +510,7 @@ const fn reason_of(byte: u8) -> Option<NotKept> {
 
 /// A row's outcome, or `None` when its tag, reason, padding or address is not this form's.
 fn last_of(row: &[u8]) -> Option<Last> {
+    let row = row.first_chunk::<ROW>()?;
     if row[REASON_AT + 1..ADDRESS_AT].iter().any(|b| *b != 0) {
         return None;
     }

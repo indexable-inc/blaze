@@ -569,20 +569,24 @@ fn fill_from_record(record: &mut Record, from: &CaseRecord<'_>) -> Result<(), Pr
 /// text.rs gives a `Display` form of its own (one home for the form, rule 30).
 pub fn write_tape(out: &mut impl fmt::Write, values: &[u64]) -> fmt::Result {
     let kept = values.iter().rposition(|&value| value != 0).map_or(0, |last| last + 1);
-    let values = &values[..kept];
-    let mut at = 0;
-    while at < values.len() {
-        if at > 0 {
+    let mut values = values.iter().copied().take(kept).peekable();
+    let mut first = true;
+    while let Some(value) = values.next() {
+        if !first {
             out.write_char(' ')?;
         }
-        let zeros = values[at..].iter().take_while(|&&value| value == 0).count();
-        if zeros >= 2 {
-            write!(out, "0*{zeros}")?;
-            at += zeros;
-        } else {
-            write!(out, "{}", values[at])?;
-            at += 1;
+        first = false;
+        if value == 0 {
+            let mut zeros = 1usize;
+            while values.next_if_eq(&0).is_some() {
+                zeros += 1;
+            }
+            if zeros > 1 {
+                write!(out, "0*{zeros}")?;
+                continue;
+            }
         }
+        write!(out, "{value}")?;
     }
     Ok(())
 }

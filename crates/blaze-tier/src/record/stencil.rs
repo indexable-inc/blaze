@@ -163,18 +163,23 @@ fn hash_word_slot(h: &mut Hasher, offset: u32, local: &[u8], addend: i64) {
 }
 
 /// A stencil or binding table with its own teardown capability. Only teardown takes the value.
-pub struct StencilGuard<'a, T: DropWith<Alloc<'a>>>(Option<T>, Alloc<'a>);
+pub struct StencilGuard<'a, T: DropWith<Alloc<'a>>> {
+    inner: LinearGuard<(T, Alloc<'a>), for<'b> fn((T, Alloc<'b>))>,
+}
+
+impl<'a, T: for<'b> DropWith<Alloc<'b>>> StencilGuard<'a, T> {
+    fn new(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self {
+        fn release<T: for<'b> DropWith<Alloc<'b>>>(#[blaze::consumes] (value, alloc): (T, Alloc<'_>)) {
+            value.drop_with(alloc);
+        }
+        Self { inner: LinearGuard::new((value, alloc), release::<T>) }
+    }
+}
 
 impl<'a, T: DropWith<Alloc<'a>>> StencilGuard<'a, T> {
     /// Borrow the extracted table while keeping its cleanup grant in the guard.
     pub fn get(&self) -> &T {
-        self.0.as_ref().expect("live stencil guard")
-    }
-}
-
-impl<'a, T: DropWith<Alloc<'a>>> Drop for StencilGuard<'a, T> {
-    fn drop(&mut self) {
-        blaze_own::take_option(&mut self.0).drop_with(self.1);
+        &self.inner.0
     }
 }
 
@@ -186,14 +191,14 @@ impl<'a, T: DropWith<Alloc<'a>>> Drop for StencilGuard<'a, T> {
 pub fn extract_stencil<'a>(
     view: RecordView<'_>,
 ) -> Result<(StencilGuard<'a, FunctionStencil>, StencilGuard<'a, RelocParams>), FormError> using alloc: Alloc<'a> {
-    let mut stencil_guard = StencilGuard(Some(FunctionStencil {
+    let mut stencil_guard = StencilGuard::new(FunctionStencil {
         code: cap::Vec::new(),
         relro: cap::Vec::new(),
         relocs: cap::Vec::new(),
         relro_words: cap::Vec::new(),
         is_x86_64: view.is_x86_64(),
-    }), alloc);
-    let stencil = stencil_guard.0.as_mut().expect("new stencil guard");
+    }, alloc);
+    let stencil = &mut stencil_guard.inner.0;
     stencil.code.reserve_exact(view.code().len());
     stencil.code.extend_from_slice(view.code());
     stencil.relro.reserve_exact(view.relro().len());
@@ -203,8 +208,8 @@ pub fn extract_stencil<'a>(
     stencil.relocs.reserve_exact(n_relocs);
     stencil.relro_words.reserve_exact(n_words);
     let mut remap = LinearGuard::new(cap::Vec::from_elem(LOCAL_OWN_CODE, view.targets()), move |v| v.drop_with(alloc));
-    let mut params_guard = StencilGuard(Some(RelocParams { targets: cap::Vec::new() }), alloc);
-    let params = params_guard.0.as_mut().expect("new binding guard");
+    let mut params_guard = StencilGuard::new(RelocParams { targets: cap::Vec::new() }, alloc);
+    let params = &mut params_guard.inner.0;
 
     let mut intern_target = |at: u32, raw_target: u32| -> Result<u16, FormError> {
         match raw_target {
@@ -296,9 +301,10 @@ pub fn stencil_digest(view: RecordView<'_>) -> StencilDigest using alloc: Alloc<
     };
     if targets <= 1024 {
         let mut remap = [LOCAL_OWN_CODE; 1024];
-        return narrow(&mut remap[..targets]).expect("1024 local targets fit in u16");
-    }
-    {
+        if let Some(digest) = narrow(&mut remap) {
+            return digest;
+        }
+    } else {
         let mut remap = LinearGuard::new(cap::Vec::from_elem(LOCAL_OWN_CODE, targets), move |v| v.drop_with(alloc));
         if let Some(digest) = narrow(remap.as_mut_slice()) {
             return digest;

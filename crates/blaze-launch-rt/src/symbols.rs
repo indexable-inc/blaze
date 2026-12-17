@@ -79,17 +79,16 @@ pub fn add(base: usize, mapping: usize, offset: u64, len: u64, name: &str) {
 }
 
 /// One section header.
-fn section(name: u32, kind: u32, offset: u64, size: u64, link: u32, info: u32, entry: u64) -> [u8; 64] {
-    let mut out = [0u8; 64];
-    out[0..4].copy_from_slice(&name.to_le_bytes());
-    out[4..8].copy_from_slice(&kind.to_le_bytes());
-    out[24..32].copy_from_slice(&offset.to_le_bytes());
-    out[32..40].copy_from_slice(&size.to_le_bytes());
-    out[40..44].copy_from_slice(&link.to_le_bytes());
-    out[44..48].copy_from_slice(&info.to_le_bytes());
-    out[48..56].copy_from_slice(&1u64.to_le_bytes());
-    out[56..64].copy_from_slice(&entry.to_le_bytes());
-    out
+fn section(out: &mut Vec<u8>, name: u32, kind: u32, offset: u64, size: u64, link: u32, info: u32, entry: u64) {
+    out.extend_from_slice(&name.to_le_bytes());
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&[0; 16]); // flags and virtual address
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&link.to_le_bytes());
+    out.extend_from_slice(&info.to_le_bytes());
+    out.extend_from_slice(&1u64.to_le_bytes());
+    out.extend_from_slice(&entry.to_le_bytes());
 }
 
 /// The ELF file of `bodies`: a header, four section headers (null, `.symtab`, `.strtab`,
@@ -105,37 +104,36 @@ pub fn file(bodies: &[(u64, u64, Box<str>)]) -> Vec<u8> {
     let mut strings = vec![0u8]; // alloc: the file's bytes, once a file
     let mut table = vec![0u8; SYMBOL]; // alloc: as above; the first symbol is null
     for (offset, len, name) in bodies {
-        let mut symbol = [0u8; SYMBOL];
         let Ok(name_at) = u32::try_from(strings.len()) else { return Vec::new() };
         let Some(next) = strings.len().checked_add(name.len()).and_then(|n| n.checked_add(1))
         else { return Vec::new() };
         if next > isize::MAX as usize - names {
             return Vec::new();
         }
-        symbol[0..4].copy_from_slice(&name_at.to_le_bytes());
-        symbol[4] = 0x12; // a global function
-        symbol[6..8].copy_from_slice(&0xfff1u16.to_le_bytes()); // defined: SHN_ABS
-        symbol[8..16].copy_from_slice(&offset.to_le_bytes());
-        symbol[16..24].copy_from_slice(&len.to_le_bytes());
-        table.extend_from_slice(&symbol);
+        table.extend_from_slice(&name_at.to_le_bytes());
+        table.extend_from_slice(&[0x12, 0]); // global function, default visibility
+        table.extend_from_slice(&0xfff1u16.to_le_bytes()); // SHN_ABS
+        table.extend_from_slice(&offset.to_le_bytes());
+        table.extend_from_slice(&len.to_le_bytes());
         strings.extend_from_slice(name.as_bytes());
         strings.push(0);
     }
-    let mut out = vec![0u8; 64]; // alloc: as above
-    out[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
-    out[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
-    out[18..20].copy_from_slice(&MACHINE.to_le_bytes());
-    out[20..24].copy_from_slice(&1u32.to_le_bytes());
-    out[40..48].copy_from_slice(&64u64.to_le_bytes()); // the section headers
-    out[52..54].copy_from_slice(&64u16.to_le_bytes());
-    out[54..56].copy_from_slice(&56u16.to_le_bytes());
-    out[58..60].copy_from_slice(&64u16.to_le_bytes());
-    out[60..62].copy_from_slice(&4u16.to_le_bytes());
-    out[62..64].copy_from_slice(&3u16.to_le_bytes());
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    out.extend_from_slice(&MACHINE.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&[0; 16]); // entry and program headers
+    out.extend_from_slice(&64u64.to_le_bytes()); // the section headers
+    out.extend_from_slice(&[0; 4]); // flags
+    for field in [64u16, 56, 0, 64, 4, 3] {
+        out.extend_from_slice(&field.to_le_bytes());
+    }
     out.extend_from_slice(&[0; 64]);
-    out.extend_from_slice(&section(1, 2, symbols as u64, table.len() as u64, 2, 1, SYMBOL as u64));
-    out.extend_from_slice(&section(9, 3, names as u64, strings.len() as u64, 0, 0, 0));
-    out.extend_from_slice(&section(17, 3, (64 + 4 * 64) as u64, 27, 0, 0, 0));
+    section(&mut out, 1, 2, symbols as u64, table.len() as u64, 2, 1, SYMBOL as u64);
+    section(&mut out, 9, 3, names as u64, strings.len() as u64, 0, 0, 0);
+    section(&mut out, 17, 3, 64 + 4 * 64, 27, 0, 0, 0);
     out.extend_from_slice(NAMES);
     out.extend_from_slice(&table);
     out.extend_from_slice(&strings);
@@ -179,14 +177,15 @@ fn kept(bytes: &[u8]) -> Result<i32, SymbolsError> {
     }
     let file = memfd_create(blaze_sys::Path::new(c"blaze-launch-symbols"), MemfdFlags::CLOSE_ON_EXEC)
         .map_err(|errno| SymbolsError::Create { errno })?;
-    let mut done = 0;
-    while done < bytes.len() {
-        let wrote = blaze_sys::linux::write(file.fd(), &bytes[done..])
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let done = bytes.len() - rest.len();
+        let wrote = blaze_sys::linux::write(file.fd(), rest)
             .map_err(|errno| SymbolsError::Write { done, of: bytes.len(), errno })?;
         if wrote == 0 {
             return Err(SymbolsError::Stalled { done, of: bytes.len() });
         }
-        done += wrote;
+        rest = rest.get(wrote..).ok_or(SymbolsError::Write { done, of: bytes.len(), errno: Errno::Overflow })?;
     }
     Ok(file.into_raw())
 }
@@ -244,7 +243,10 @@ pub unsafe extern "C" fn iterate(
     };
     // The image's name, on the stack for the length of the callback (which copies it).
     let mut path = [0u8; FD_PATH];
-    let name = fd_path(fd, &mut path);
+    let Ok(name) = fd_path(fd, &mut path) else {
+        Line::new().text("blaze: could not encode symbol descriptor path\n").say();
+        return 0;
+    };
     // The memfd contains symbols only. No code bytes are backed by that file.
     let segment = Elf64_Phdr {
         p_type: PT_LOAD,
@@ -261,32 +263,13 @@ pub unsafe extern "C" fn iterate(
     unsafe { callback(&mut info, core::mem::size_of::<dl_phdr_info>(), data) }
 }
 
-/// Room for `/proc/self/fd/` (14 bytes), a descriptor's at most 10 digits and the NUL.
-const FD_PATH: usize = 32;
+/// Same scratch buffer as the native loader, with room for the terminal NUL.
+const FD_PATH: usize = 48;
 
-/// `/proc/self/fd/<fd>` as a C string in `room`: no allocation.
-fn fd_path(fd: i32, room: &mut [u8; FD_PATH]) -> &CStr {
-    const HEAD: &[u8] = b"/proc/self/fd/";
-    room[..HEAD.len()].copy_from_slice(HEAD);
-    let mut digits = [0u8; 10];
-    let mut at = digits.len();
-    let mut left = fd.unsigned_abs();
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (left % 10) as u8;
-        left /= 10;
-        if left == 0 {
-            break;
-        }
-    }
-    let end = HEAD.len() + digits.len() - at;
-    room[HEAD.len()..end].copy_from_slice(&digits[at..]);
-    room[end] = 0;
-    // The bytes up to `end` hold no NUL (a path head and digits) and `room[end]` is one.
-    match CStr::from_bytes_until_nul(&room[..=end]) {
-        Ok(name) => name,
-        Err(_) => unreachable!("fd_path writes one NUL, at its end"),
-    }
+fn fd_path(fd: i32, room: &mut [u8; FD_PATH]) -> Result<&CStr, Errno> {
+    let end = crate::native_lib::format_proc_fd_path(fd, room).ok_or(Errno::Overflow)?.len();
+    *room.get_mut(end).ok_or(Errno::Overflow)? = 0;
+    CStr::from_bytes_with_nul(room.get(..=end).ok_or(Errno::Overflow)?).map_err(|_| Errno::Inval)
 }
 
 #[cfg(test)]
@@ -296,8 +279,8 @@ mod tests {
     #[test]
     fn a_descriptor_path_is_its_decimal_number() {
         let mut room = [0u8; FD_PATH];
-        assert_eq!(fd_path(7, &mut room).to_bytes(), b"/proc/self/fd/7");
-        assert_eq!(fd_path(i32::MAX, &mut room).to_bytes(), b"/proc/self/fd/2147483647");
+        assert_eq!(fd_path(7, &mut room).expect("descriptor path").to_bytes(), b"/proc/self/fd/7");
+        assert_eq!(fd_path(i32::MAX, &mut room).expect("descriptor path").to_bytes(), b"/proc/self/fd/2147483647");
     }
 
     fn word(bytes: &[u8], at: usize) -> u64 {

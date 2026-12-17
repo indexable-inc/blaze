@@ -233,9 +233,10 @@ fn read_batch(buffer: &[u8], out: &mut GuardedVec<'_, RunEvent>) -> Result<(), B
         what: "cannot reserve space for decoded events",
     }))?;
     let mut next_checkout = checkouts.iter();
-    for row in 0..rows {
-        let (time, value, key) = (Nanos(at[row]), values[row], keys[row]);
-        out.push(match kinds[row] {
+    let columns = kinds.iter().zip(at).zip(values).zip(keys);
+    for (row, (((&kind, &timestamp), value_ref), &key)) in columns.enumerate() {
+        let (time, value) = (Nanos(timestamp), *value_ref);
+        out.push(match kind {
             BEGAN => {
                 let Some(checkout) = next_checkout.next() else {
                     return Err(Bad::Checkouts { len: checkouts.len(), began });
@@ -251,7 +252,7 @@ fn read_batch(buffer: &[u8], out: &mut GuardedVec<'_, RunEvent>) -> Result<(), B
             MEMORY => RunEvent::Memory { at: time, bytes: value },
             ENDED => {
                 let bits = u32::try_from(value).map_err(|_| Bad::Format(FormatError::Bound {
-                    at: (core::ptr::from_ref(&values[row]).addr() - buffer.as_ptr().addr()) as u64,
+                    at: (core::ptr::from_ref(value_ref).addr() - buffer.as_ptr().addr()) as u64,
                     what: "event exit status",
                     found: value,
                     bound: u64::from(u32::MAX),

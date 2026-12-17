@@ -17,6 +17,7 @@ use core::fmt;
 use blaze_own::Alloc;
 
 use crate::guarded::GuardedVec;
+use crate::head::le32;
 use crate::{Hex, TestId};
 
 /// A function instance by its stable name: its item and type arguments, never its code. An edit
@@ -124,54 +125,45 @@ pub fn encode<'b>(pairs: &[(Ask, TestId)], alloc: Alloc<'b>) -> Result<GuardedVe
 /// A postings record, open: checked once, read in place.
 #[derive(Clone, Copy, Debug)]
 pub struct Postings<'r> {
-    rows: &'r [u8],
-    count: usize,
+    rows: &'r [[u8; ROW]],
 }
 
 impl<'r> Postings<'r> {
     /// No postings: a suite with no kept result yet.
-    pub const EMPTY: Postings<'static> = Postings { rows: &[], count: 0 };
+    pub const EMPTY: Postings<'static> = Postings { rows: &[] };
 
     /// Checks the header, the length, every row's tag and padding, and that the rows are sorted
     /// and each once. Nothing is checked again on a lookup.
     pub fn open(bytes: &'r [u8]) -> Result<Postings<'r>, PostingsError> {
-        if bytes.len() < HEADER || bytes[..4] != MAGIC || le32(bytes, 4) != VERSION {
+        let (header, body) = bytes.split_first_chunk::<HEADER>().ok_or(PostingsError::NotThisRecord)?;
+        if !header.starts_with(&MAGIC) || le32(header, 4) != VERSION {
             return Err(PostingsError::NotThisRecord);
         }
-        let count = le32(bytes, 8) as usize;
-        let rows = &bytes[HEADER..];
-        if count.checked_mul(ROW) != Some(rows.len()) || le32(bytes, 12) != 0 {
+        let count = le32(header, 8) as usize;
+        let (rows, rest) = body.as_chunks::<ROW>();
+        if count != rows.len() || !rest.is_empty() || le32(header, 12) != 0 {
             return Err(PostingsError::Length { rows: count, len: bytes.len() });
         }
-        for row in 0..count {
-            let at = row * ROW;
-            if rows[at] > 1 || rows[at + 1..at + NAME_AT].iter().any(|b| *b != 0) {
+        let mut previous = None;
+        for (row, entry) in rows.iter().enumerate() {
+            if entry[0] > 1 || entry[1..NAME_AT].iter().any(|b| *b != 0) {
                 return Err(PostingsError::Tag { row });
             }
-            if row > 0 && rows[at - ROW..at] >= rows[at..at + ROW] {
+            if previous.is_some_and(|last| last >= entry) {
                 return Err(PostingsError::Order { row });
             }
+            previous = Some(entry);
         }
-        Ok(Postings { rows, count })
+        Ok(Postings { rows })
     }
 
     /// How many (ask, test) rows.
     pub const fn len(&self) -> usize {
-        self.count
+        self.rows.len()
     }
 
     pub const fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    /// The `row`th row's ask key (tag and name, 33 bytes compared as the record orders them) and
-    /// test.
-    fn row(&self, row: usize) -> (u8, &'r [u8], TestId) {
-        let rows: &'r [u8] = self.rows;
-        let at = row * ROW;
-        let mut test = [0; 32];
-        test.copy_from_slice(&rows[at + TEST_AT..at + TEST_AT + 32]);
-        (rows[at], &rows[at + NAME_AT..at + NAME_AT + 32], TestId(test))
+        self.rows.is_empty()
     }
 
     /// Pushes to `out` every test whose kept result asked `ask`, in id order. One binary search
@@ -181,37 +173,22 @@ impl<'r> Postings<'r> {
     }
 
     pub(crate) fn for_each_test(&self, ask: Ask, mut emit: impl FnMut(TestId)) {
-        let (tag, name) = (ask.tag(), &ask.name()[..]);
-        // The first row whose (tag, name) is not below the ask's.
-        let (mut low, mut high) = (0, self.count);
-        while low < high {
-            let mid = low + (high - low) / 2;
-            let (row_tag, row_name, _) = self.row(mid);
-            if (row_tag, row_name) < (tag, name) {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-        for row in low..self.count {
-            let (row_tag, row_name, test) = self.row(row);
-            if (row_tag, row_name) != (tag, name) {
+        let key = (ask.tag(), ask.name().as_slice());
+        let low = self.rows.partition_point(|row| (row[0], &row[NAME_AT..TEST_AT]) < key);
+        for row in self.rows.iter().skip(low) {
+            if (row[0], &row[NAME_AT..TEST_AT]) != key {
                 break;
             }
-            emit(test);
+            emit(TestId(crate::head::word(row, TEST_AT)));
         }
     }
-}
-
-fn le32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
 }
 
 impl fmt::Display for Ask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Ask::Fn(FnName(name)) => write!(f, "function {}", Hex(&name[..8])),
-            Ask::Read(ReadName(name)) => write!(f, "read {}", Hex(&name[..8])),
+            Ask::Fn(FnName(name)) => write!(f, "function {}", Hex(name.first_chunk::<8>().ok_or(fmt::Error)?)),
+            Ask::Read(ReadName(name)) => write!(f, "read {}", Hex(name.first_chunk::<8>().ok_or(fmt::Error)?)),
         }
     }
 }

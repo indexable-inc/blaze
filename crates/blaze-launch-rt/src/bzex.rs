@@ -479,8 +479,9 @@ impl fmt::Display for BzexError {
 
 impl core::error::Error for BzexError {}
 
-fn read_u32_le(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("fixed-width field"))
+fn read_u32_le<const AT: usize, const N: usize>(bytes: &[u8; N]) -> u32 {
+    const { assert!(AT + 4 <= N) };
+    u32::from_le_bytes([bytes[AT], bytes[AT + 1], bytes[AT + 2], bytes[AT + 3]])
 }
 
 fn check_size(len: usize) -> Result<(), BzexError> {
@@ -514,7 +515,9 @@ pub fn image_header(bytes: &[u8]) -> Result<(u32, [u8; 32]), BzexError> {
 }
 
 fn entry(contract: &[u8]) -> Result<(u32, [u8; 32]), BzexError> {
-    let flags = read_u32_le(contract, 0);
+    let contract = contract.first_chunk::<CONTRACT_LEN>()
+        .ok_or(BzexError::BadSection { what: "short boot contract" })?;
+    let flags = read_u32_le::<0, _>(contract);
     let bundle_entry_flags =
         blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG;
     let known = FLAG_HAS_TLS
@@ -543,14 +546,14 @@ pub fn seal_image(bytes: &mut [u8]) -> Result<(), BzexError> {
 /// One checked inline extent paired with its destination in manifest order.
 pub struct ExtentJob<'a> {
     input: InlineExtent<'a>,
-    output: &'a mut Option<ExtentEntry>,
+    output: Option<&'a mut Option<ExtentEntry>>,
 }
 
 impl ExtentJob<'_> {
     /// Hash the complete typed, aligned extent, including its canonical framing.
     pub fn hash(&mut self) {
-        if self.output.is_none() {
-            *self.output = Some(self.input.entry());
+        if let Some(output) = self.output.take() {
+            *output = Some(self.input.entry());
         }
     }
 }
@@ -588,7 +591,7 @@ pub fn seal_image_with(
     let mut outputs = entries.iter_mut();
     let mut jobs = view.extents().map(|input| ExtentJob {
         input,
-        output: outputs.next().expect("one output per inline extent"),
+        output: outputs.next(),
     });
     hash(&mut jobs);
     if entries.contains(&None) {
@@ -652,39 +655,41 @@ impl<'b> BzexView<'b> {
     }
 
     fn parse_sections(bytes: &'b [u8], content_digest: [u8; 32]) -> Result<(Self, u64), BzexError> {
-        let contract = &bytes[MANIFEST_HEADER_LEN..TABLE_START];
+        let contract = bytes.get(MANIFEST_HEADER_LEN..)
+            .and_then(|tail| tail.first_chunk::<CONTRACT_LEN>())
+            .ok_or(BzexError::BadSection { what: "short boot contract" })?;
         let (flags, entry_symbol) = entry(contract)?;
-        let page_size = read_u32_le(contract, 36);
-        let area_start = read_u32_le(contract, 40);
-        let personality_slot = read_u32_le(contract, 44);
-        let tls_ender_slot = read_u32_le(contract, 48);
-        let tls_desc_static_index = read_u32_le(contract, 52);
-        let tls_desc_area_off = read_u32_le(contract, 56);
-        let code_exec_len = read_u32_le(contract, 60);
-        let area_bytes_len = read_u32_le(contract, 64);
-        let area_reserved_len = read_u32_le(contract, 68);
-        let data_bytes_len = read_u32_le(contract, 72);
-        let data_reserved_len = read_u32_le(contract, 76);
-        let slot_count = read_u32_le(contract, 80);
-        let static_count = read_u32_le(contract, 84);
-        let outside_count = read_u32_le(contract, 88);
-        let outside_text_len = read_u32_le(contract, 92);
-        let tls_var_count = read_u32_le(contract, 96);
-        let fix_count = read_u32_le(contract, 100);
-        let unwind_count = read_u32_le(contract, 104);
+        let page_size = read_u32_le::<36, _>(contract);
+        let area_start = read_u32_le::<40, _>(contract);
+        let personality_slot = read_u32_le::<44, _>(contract);
+        let tls_ender_slot = read_u32_le::<48, _>(contract);
+        let tls_desc_static_index = read_u32_le::<52, _>(contract);
+        let tls_desc_area_off = read_u32_le::<56, _>(contract);
+        let code_exec_len = read_u32_le::<60, _>(contract);
+        let area_bytes_len = read_u32_le::<64, _>(contract);
+        let area_reserved_len = read_u32_le::<68, _>(contract);
+        let data_bytes_len = read_u32_le::<72, _>(contract);
+        let data_reserved_len = read_u32_le::<76, _>(contract);
+        let slot_count = read_u32_le::<80, _>(contract);
+        let static_count = read_u32_le::<84, _>(contract);
+        let outside_count = read_u32_le::<88, _>(contract);
+        let outside_text_len = read_u32_le::<92, _>(contract);
+        let tls_var_count = read_u32_le::<96, _>(contract);
+        let fix_count = read_u32_le::<100, _>(contract);
+        let unwind_count = read_u32_le::<104, _>(contract);
 
         let geometry = Geometry {
             page_size,
-            words: read_u32_le(contract, 108),
-            address_words: read_u32_le(contract, 112),
-            outside: read_u32_le(contract, 116),
-            statics: read_u32_le(contract, 120),
-            stubs: read_u32_le(contract, 124),
-            thunks: read_u32_le(contract, 128),
+            words: read_u32_le::<108, _>(contract),
+            address_words: read_u32_le::<112, _>(contract),
+            outside: read_u32_le::<116, _>(contract),
+            statics: read_u32_le::<120, _>(contract),
+            stubs: read_u32_le::<124, _>(contract),
+            thunks: read_u32_le::<128, _>(contract),
             area_start,
         };
-        let opt_slot_count = read_u32_le(contract, 132);
-        let reserved_opt = read_u32_le(contract, 136);
+        let opt_slot_count = read_u32_le::<132, _>(contract);
+        let reserved_opt = read_u32_le::<136, _>(contract);
         if reserved_opt != 0 || contract[172..180] != [0u8; 8] {
             return Err(BzexError::BadSection { what: "non-zero reserved header bytes" });
         }
@@ -931,10 +936,9 @@ impl<'b> BzexView<'b> {
             });
         }
         let mut counted_opt_slots = 0u32;
-        for i in 0..self.slot_count() {
+        for (i, row) in self.slots.as_chunks::<SLOT_ROW_LEN>().0.iter().enumerate() {
             let s = self.slot(i);
-            let row_base = i * SLOT_ROW_LEN;
-            if read_u32_le(self.slots, row_base + 84) != 0 {
+            if read_u32_le::<84, _>(row) != 0 {
                 return Err(BzexError::BadSection { what: "non-zero slot row padding" });
             }
             if s.flags & !SLOT_FLAGS_KNOWN != 0 {
@@ -1188,11 +1192,11 @@ impl<'b> BzexView<'b> {
         SlotEntry {
             symbol,
             record_id,
-            code_off: read_u32_le(row, 64),
-            code_len: read_u32_le(row, 68),
-            relro_off: read_u32_le(row, 72),
-            relro_len: read_u32_le(row, 76),
-            flags: read_u32_le(row, 80),
+            code_off: read_u32_le::<64, _>(row),
+            code_len: read_u32_le::<68, _>(row),
+            relro_off: read_u32_le::<72, _>(row),
+            relro_len: read_u32_le::<76, _>(row),
+            flags: read_u32_le::<80, _>(row),
         }
     }
 
@@ -1209,9 +1213,9 @@ impl<'b> BzexView<'b> {
             .ok_or(BzexError::BadSection { what: "invalid static room byte" })?;
         Ok(StaticEntry {
             symbol,
-            off: read_u32_le(row, 32),
-            len: read_u32_le(row, 36),
-            align: read_u32_le(row, 40),
+            off: read_u32_le::<32, _>(row),
+            len: read_u32_le::<36, _>(row),
+            align: read_u32_le::<40, _>(row),
             room,
         })
     }
@@ -1232,8 +1236,8 @@ impl<'b> BzexView<'b> {
         };
         Ok(OutsideEntry {
             symbol,
-            name_off: read_u32_le(row, 32),
-            name_len: read_u32_le(row, 36),
+            name_off: read_u32_le::<32, _>(row),
+            name_len: read_u32_le::<36, _>(row),
             weak,
         })
     }
@@ -1262,9 +1266,9 @@ impl<'b> BzexView<'b> {
         symbol.copy_from_slice(&row[0..32]);
         TlsVarEntry {
             symbol,
-            template_static_index: read_u32_le(row, 32),
-            index_word_off: read_u32_le(row, 36),
-            var_index: read_u32_le(row, 40),
+            template_static_index: read_u32_le::<32, _>(row),
+            index_word_off: read_u32_le::<36, _>(row),
+            var_index: read_u32_le::<40, _>(row),
         }
     }
 
@@ -1279,7 +1283,7 @@ impl<'b> BzexView<'b> {
             Slab::from_byte(row[8]).ok_or(BzexError::BadSection { what: "invalid fix slab" })?;
         let kind =
             FixKind::from_byte(row[9]).ok_or(BzexError::BadSection { what: "invalid fix kind" })?;
-        Ok(FixEntry { offset: read_u32_le(row, 0), index: read_u32_le(row, 4), slab, kind })
+        Ok(FixEntry { offset: read_u32_le::<0, _>(row), index: read_u32_le::<4, _>(row), slab, kind })
     }
 
     pub const fn unwind_count(&self) -> usize {
@@ -1297,11 +1301,11 @@ impl<'b> BzexView<'b> {
             };
         };
         UnwindSpanEntry {
-            code_lo_off: read_u32_le(row, 0),
-            code_hi_off: read_u32_le(row, 4),
-            eh_at_off: read_u32_le(row, 8),
-            eh_len: read_u32_le(row, 12),
-            slot: read_u32_le(row, 16),
+            code_lo_off: read_u32_le::<0, _>(row),
+            code_hi_off: read_u32_le::<4, _>(row),
+            eh_at_off: read_u32_le::<8, _>(row),
+            eh_len: read_u32_le::<12, _>(row),
+            slot: read_u32_le::<16, _>(row),
         }
     }
 }
@@ -1497,7 +1501,7 @@ mod sealed {
                 Err(_) | Ok(0) => return Err(BzexError::BadSection { what: "pwrite image extent" }),
                 Ok(n) => {
                     offset += n;
-                    bytes = &bytes[n..];
+                    bytes = bytes.get(n..).ok_or(BzexError::BadSection { what: "pwrite count" })?;
                 }
             }
         }
@@ -2056,7 +2060,7 @@ mod extent_tests {
     fn patch_pages_include_both_sides_of_a_crossing_only_once() {
         let page = crate::sys::page().expect("page size");
         let mut bytes = image(page);
-        let start = read_u32_le(&bytes, MANIFEST_HEADER_LEN + 40) as usize;
+        let start = BzexView::read(&bytes).expect("test image").header.geometry.area_start as usize;
         let edge = (start + 2 * page).next_multiple_of(page);
         bytes[MANIFEST_HEADER_LEN + 100..MANIFEST_HEADER_LEN + 104].copy_from_slice(&3u32.to_le_bytes());
         for (at, slab) in [

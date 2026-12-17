@@ -84,7 +84,7 @@ impl fmt::Display for OfferError {
             OfferError::NoBody { instance } => write!(
                 f,
                 "offer set: a call edge names instance {}, which has no body (offer.rs refuses an edge without a body; rule 3: never skipped)",
-                Hex(&instance.0[..8])
+                Hex(instance.0.split_at(8).0)
             ),
         }
     }
@@ -209,7 +209,7 @@ fn push(heap: &mut Vec<Candidate>, candidate: Candidate) using alloc: Alloc<'_> 
     let mut at = heap.len() - 1;
     while at > 0 {
         let parent = (at - 1) / 2;
-        if !before(&heap[at], &heap[parent]) {
+        if !heap.get(parent).is_some_and(|above| before(&candidate, above)) {
             break;
         }
         heap.swap(at, parent);
@@ -220,23 +220,18 @@ fn push(heap: &mut Vec<Candidate>, candidate: Candidate) using alloc: Alloc<'_> 
 /// Takes the best candidate off the binary heap.
 fn pop(heap: &mut Vec<Candidate>) -> Option<Candidate> {
     let last = heap.pop()?;
-    if heap.is_empty() {
-        return Some(last);
-    }
-    let best = core::mem::replace(&mut heap[0], last);
-    let len = heap.len();
+    let Some(first) = heap.first_mut() else { return Some(last) };
+    let best = core::mem::replace(first, last);
     let mut at = 0;
     loop {
         let left = 2 * at + 1;
         let right = left + 1;
-        let mut best_child = at;
-        if left < len && before(&heap[left], &heap[best_child]) {
-            best_child = left;
-        }
-        if right < len && before(&heap[right], &heap[best_child]) {
-            best_child = right;
-        }
-        if best_child == at {
+        let Some(left_child) = heap.get(left) else { break };
+        let (best_child, child) = match heap.get(right) {
+            Some(other) if before(other, left_child) => (right, other),
+            Some(_) | None => (left, left_child),
+        };
+        if !before(child, &last) {
             break;
         }
         heap.swap(at, best_child);

@@ -92,7 +92,7 @@ impl<'a> Names<'a> {
     /// Slots survive refusal. Only declarations staged by this call failed
     /// to reach the child, so a retry must tell those pairs again.
     fn discard_declarations(&mut self, out: &mut GuardedVec<'_, Effect>, first: usize) {
-        for effect in &out[first..] {
+        for effect in out.iter().skip(first) {
             if let Effect::Declare { symbol, .. } = effect {
                 self.told.remove(symbol);
             }
@@ -144,7 +144,8 @@ impl<'id, 'a> Parent<'id, 'a> {
         #[cfg(not(test))]
         let known = self.names.by_instance.get(&function.instance).copied();
         if let Some(slot) = known {
-            if self.table.functions()[slot.index()].code != function.code {
+            let known = self.function(slot).ok_or(Error::NoSlot { slot, slots: self.slots() })?;
+            if known.code != function.code {
                 return Err(Error::TwoCodes { instance: function.instance, slot });
             }
             return Ok(slot);

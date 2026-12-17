@@ -178,22 +178,10 @@ pub unsafe fn apply_overlay_from_paths(
     use std::io::Read as _;
 
     let exe_path = std::env::current_exe().map_err(StartupOverlayError::CurrentExe)?;
-    let mut exe_file = std::fs::File::open(&exe_path).map_err(|error| {
-        StartupOverlayError::ReadCurrentExe { path: exe_path.clone(), error }
-    })?;
-    let mut exe_head = std::vec![0u8; 64 * 1024];
-    let mut head_read = 0usize;
-    while head_read < exe_head.len() {
-        match exe_file.read(&mut exe_head[head_read..]) {
-            Ok(0) => break,
-            Ok(n) => head_read += n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => {
-                return Err(StartupOverlayError::ReadCurrentExe { path: exe_path, error });
-            }
-        }
-    }
-    exe_head.truncate(head_read);
+    let mut exe_head = std::vec::Vec::with_capacity(64 * 1024);
+    std::fs::File::open(&exe_path)
+        .and_then(|file| file.take(64 * 1024).read_to_end(&mut exe_head))
+        .map_err(|error| StartupOverlayError::ReadCurrentExe { path: exe_path.clone(), error })?;
 
     let overlay_bytes = std::fs::read(overlay_path).map_err(|error| {
         StartupOverlayError::ReadOverlay { path: overlay_path.to_path_buf(), error }

@@ -38,14 +38,17 @@ pub fn entry(
 /// What [`register`] takes of an entry at `at` whose FDE is `fde` bytes in.
 fn handle(at: usize, fde: usize) -> *const u8 {
     // Apple's libunwind is told of one FDE; the ELF unwinders of a run of entries.
+    let base = core::ptr::with_exposed_provenance::<u8>(at);
     #[cfg(target_os = "macos")]
-    let entry = at.checked_add(fde).expect("unwind FDE address overflow");
+    {
+        // The registration contract places the FDE inside this live allocation.
+        base.wrapping_add(fde)
+    }
     #[cfg(not(target_os = "macos"))]
-    let entry = {
+    {
         let _ = fde;
-        at
-    };
-    core::ptr::with_exposed_provenance(entry)
+        base
+    }
 }
 
 /// Tells the unwinder of the entry at address `at` ([`entry`]'s bytes, copied there), whose

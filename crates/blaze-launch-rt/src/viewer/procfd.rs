@@ -184,14 +184,7 @@ fn gather_os<'a>(raw: i32, facts: &mut Resources<'a>, alloc: Alloc<'a>) -> Resul
             }
         }
         wanted.sort_unstable();
-        let mut kept = usize::from(!wanted.is_empty());
-        for at in 1..wanted.len() {
-            if wanted[kept - 1] != wanted[at] {
-                wanted.swap(kept, at);
-                kept += 1;
-            }
-        }
-        wanted.truncate(kept);
+        wanted.dedup();
         let mut sockets = guard(Vec::new(), alloc);
         if !wanted.is_empty() {
             let tables: [(&str, &'static str, Proto, bool); 4] = [

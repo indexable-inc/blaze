@@ -308,8 +308,9 @@ impl<'r> Telemetry<'r> {
         unsafe { self.header.as_ref() }
     }
 
-    fn cell(&self, index: usize) -> (&AtomicU64, &[AtomicU64; 8]) {
-        assert!(index < self.cap as usize);
+    fn cell(&self, pos: u64) -> (&AtomicU64, &[AtomicU64; 8]) {
+        // Both constructors validate the local mask as cap - 1 for a power-of-two cap.
+        let index = usize::from_ne_bytes((pos & self.mask).to_ne_bytes());
         // SAFETY: the checked region covers cap aligned cells for 'r. Project
         // only initialized atomic fields, without borrowing the enclosing slot.
         unsafe {
@@ -331,7 +332,7 @@ impl<'r> Telemetry<'r> {
         for _ in 0..MAX_CAS_TRIES {
             let idx = pos & self.mask;
             let expected = pos.wrapping_sub(idx);
-            let (seq, payload) = self.cell(idx as usize);
+            let (seq, payload) = self.cell(pos);
             let turn = seq.load(Ordering::Acquire);
             let diff = turn.wrapping_sub(expected).cast_signed();
             if diff == 0 || matches!(plant, RingPlant::SkipTurnCheck) {
@@ -372,7 +373,7 @@ impl<'r> Telemetry<'r> {
         let pos = h.head.load(Ordering::Relaxed);
         let idx = pos & self.mask;
         let expected = pos.wrapping_sub(idx);
-        let (seq, payload) = self.cell(idx as usize);
+        let (seq, payload) = self.cell(pos);
         let turn = seq.load(Ordering::Acquire);
         let diff = turn.wrapping_sub(expected.wrapping_add(1)).cast_signed();
         if diff != 0 {
@@ -384,7 +385,10 @@ impl<'r> Telemetry<'r> {
         if h.head.compare_exchange(pos, pos.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed).is_err() {
             return None;
         }
-        let words = core::array::from_fn(|i| payload[i].load(Ordering::Relaxed));
+        let mut words = [0u64; 8];
+        for (word, source) in words.iter_mut().zip(payload) {
+            *word = source.load(Ordering::Relaxed);
+        }
         // SAFETY: every bit pattern is valid for Event's integer fields. The
         // snapshot is local and has exactly the native 64-byte wire layout.
         let event = unsafe { core::mem::transmute::<[u64; 8], Event>(words) };
@@ -699,7 +703,10 @@ pub fn now_ns() -> u64 {
     #[cfg(not(target_arch = "aarch64"))]
     {
         match blaze_sys::posix::io::clock_gettime(blaze_sys::posix::io::ClockId::Monotonic) {
-            Ok(ts) => (ts.sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.nsec as u64),
+            Ok(ts) => match ts.to_duration() {
+                Some(time) => u64::try_from(time.as_nanos()).unwrap_or(u64::MAX),
+                None => 0,
+            },
             Err(_) => 0,
         }
     }
@@ -718,9 +725,13 @@ pub fn current_thread_id() -> u32 {
     if cached != 0 {
         return cached;
     }
-    let raw = blaze_sys::posix::thread::pthread_self() as usize as u64;
+    #[cfg(target_os = "macos")]
+    let raw = blaze_sys::posix::thread::pthread_self().addr() as u64;
+    #[cfg(target_os = "linux")]
+    let raw = blaze_sys::posix::thread::pthread_self();
     let mixed = ((raw >> 32) ^ raw).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let id = ((mixed >> 32) as u32) | 1;
+    let [_, _, _, _, a, b, c, d] = mixed.to_le_bytes();
+    let id = u32::from_le_bytes([a, b, c, d]) | 1;
     cell.set(id);
     id
 }
@@ -838,7 +849,8 @@ pub fn capture_caller_frames(skip: usize) -> [u64; 3] {
                 break;
             }
             if depth >= skip {
-                out[depth - skip] = ret;
+                let Some(slot) = out.get_mut(depth - skip) else { break };
+                *slot = ret;
             }
             if next_fp < end {
                 break;

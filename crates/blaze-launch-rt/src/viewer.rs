@@ -483,18 +483,12 @@ impl<'a> Loop<'a> {
             }
             let pump = &mut self.pump;
             let conns = &mut self.conns.get_mut().0;
-            let mut kept = 0;
-            for at in 0..conns.len() {
-                let conn = &conns[at];
+            conns.retain_mut(|conn| {
                 if conn.gone && conn.phase == Phase::Ws {
                     pump.viewer_left(conn.id);
                 }
-                if !conn.gone {
-                    conns.swap(kept, at);
-                    kept += 1;
-                }
-            }
-            conns.truncate(kept);
+                !conn.gone
+            });
             if !self.pump.has_actions() {
                 break;
             }
@@ -739,7 +733,11 @@ fn read_conn<'a>(conn: &mut Conn<'a>, pump: &mut Pump<'a, Mapped>, alloc: Alloc<
             break;
         }
         let available = chunk.len().min(room - conn.inbox.get().0.len());
-        match conn.stream.read(&mut chunk[..available]) {
+        let Some(buffer) = chunk.get_mut(..available) else {
+            conn.gone = true;
+            return;
+        };
+        match conn.stream.read(buffer) {
             Ok(0) => {
                 conn.gone = true;
                 return;
@@ -747,8 +745,12 @@ fn read_conn<'a>(conn: &mut Conn<'a>, pump: &mut Pump<'a, Mapped>, alloc: Alloc<
             Ok(got) => {
                 // A closing connection's bytes are read only to see its close.
                 if !matches!(conn.phase, Phase::Closing { .. }) {
+                    let Some(bytes) = buffer.get(..got) else {
+                        conn.gone = true;
+                        return;
+                    };
                     with alloc = alloc {
-                        conn.inbox.get_mut().0.extend_from_slice(chunk.get(..got).unwrap_or(&[]));
+                        conn.inbox.get_mut().0.extend_from_slice(bytes);
                     }
                 }
             }
@@ -809,6 +811,10 @@ fn answer<'a>(conn: &mut Conn<'a>, pump: &mut Pump<'a, Mapped>, alloc: Alloc<'a>
         match ws_key {
             Some(key) if pump.viewers() < MAX_CLIENTS => {
                 let accept = ws_accept_key(key);
+                if accept.is_empty() {
+                    conn.gone = true;
+                    return;
+                }
                 let reply = format_guarded(alloc, format_args!(
                     "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
                 ));
@@ -925,8 +931,16 @@ fn take_frames<'a>(conn: &mut Conn<'a>, pump: &mut Pump<'a, Mapped>, now: Durati
             }
             0x9 => {
                 let mut pong = [0u8; 125];
-                let wrote = unmask(rest.get(start..start.saturating_add(len)).unwrap_or(&[]), mask, &mut pong);
-                queue_frame(conn, 0x8a, &pong[..wrote]);
+                let Some(masked) = rest.get(start..size).filter(|bytes| bytes.len() == len) else {
+                    conn.gone = true;
+                    return;
+                };
+                let wrote = unmask(masked, mask, &mut pong);
+                let Some(payload) = pong.get(..wrote) else {
+                    conn.gone = true;
+                    return;
+                };
+                queue_frame(conn, 0x8a, payload);
                 if conn.gone {
                     return;
                 }
@@ -1186,8 +1200,8 @@ pub fn host_topology_json() -> String {
             match sysctl_bytes(name, &mut buf) {
                 Ok(Some(len)) => {
                     if let Some(bytes) = buf.get(..len).filter(|bytes| !bytes.is_empty()) {
-                        let end = bytes.iter().position(|&b| b == 0).unwrap_or(len);
-                        return String::from_utf8_lossy(&bytes[..end]).into_owned();
+                        let text = bytes.split(|&b| b == 0).next().unwrap_or(bytes);
+                        return String::from_utf8_lossy(text).into_owned();
                     }
                     report(format_args!("blaze viewer: sysctl {name:?} returned invalid length {len}"));
                 }
@@ -1327,14 +1341,17 @@ pub fn open_browser_url(url: &str) -> bool {
 }
 
 /// RFC 6455 `Sec-WebSocket-Accept = base64(SHA-1(key || GUID))`.
+/// Reports an unexpected encoder result and returns an empty key to refuse the upgrade.
 pub fn ws_accept_key(key: &str) -> String {
     let mut sha1 = blaze_sha1::Sha1::new();
     sha1.update(key.as_bytes());
     sha1.update(WS_GUID.as_bytes());
     // A 20-byte digest is 28 symbols, padded (base64's one home, blaze-base64).
     let mut out = [0u8; 28];
-    let Ok(28) = blaze_base64::STANDARD.encode_into(&sha1.finish(), &mut out) else {
-        unreachable!("a SHA-1 digest is 28 base64 symbols")
+    let encoded = blaze_base64::STANDARD.encode_into(&sha1.finish(), &mut out);
+    let Ok(28) = encoded else {
+        report(format_args!("blaze viewer: expected a 28-byte WebSocket accept key, got {encoded:?}"));
+        return String::new();
     };
     out.iter().map(|&b| char::from(b)).collect()
 }

@@ -208,8 +208,9 @@ impl<'a> Promote<'a> {
             self.check(edge.callee)?;
         }
         let bound = u64::from(self.heat.bound());
+        let slots = u32::try_from(self.samples.len()).unwrap_or(u32::MAX);
         for row in rows {
-            let count = &mut self.samples[row.slot.index()];
+            let count = self.samples.get_mut(row.slot.index()).ok_or(Error::NoSlot { slot: row.slot, slots })?;
             *count = count.saturating_add(u64::from(row.samples));
             if *count >= bound {
                 // Heat queues the slot the first time only.
@@ -230,11 +231,13 @@ impl<'a> Promote<'a> {
         if len == 0 {
             return Err(Error::Empty { slot });
         }
-        if self.admitted[slot.index()] {
+        let slots = u32::try_from(self.admitted.len()).unwrap_or(u32::MAX);
+        let admitted = self.admitted.get_mut(slot.index()).ok_or(Error::NoSlot { slot, slots })?;
+        if *admitted {
             return Err(Error::Twice { slot });
         }
         self.ready.push(Ready { slot, code, len });
-        self.admitted[slot.index()] = true;
+        *admitted = true;
         Ok(())
     }
 
@@ -242,12 +245,13 @@ impl<'a> Promote<'a> {
     /// [`Placement`] to `out`, in the order to publish them. All or nothing: a batch that does not
     /// fit is refused whole and stays ready.
     pub fn place(&mut self, out: &mut GuardedVec<'_, Placement>) -> Result<(), Error> {
-        let order = with alloc = self.alloc { self.order() };
+        let invalid = Error::Config { what: "invalid promotion cluster for batch size", value: self.ready.len() as u64 };
+        let order = with alloc = self.alloc { self.order().ok_or(invalid)? };
         // Offsets first, committed only once the whole batch fits.
         let mut next = self.next;
-        let mut laid: GuardedVec<'a, (usize, u64)> = GuardedVec::with_capacity_in(order.len(), self.alloc);
+        let mut laid = GuardedVec::with_capacity_in(order.len(), self.alloc);
         for &at in order.iter() {
-            let len = self.ready[at].len;
+            let &Ready { slot, code, len } = self.ready.get(at).ok_or(invalid)?;
             let end = next.checked_next_multiple_of(self.config.align)
                 .and_then(|start| start.checked_add(len))
                 .filter(|&end| end <= self.config.hot_bytes);
@@ -255,13 +259,10 @@ impl<'a> Promote<'a> {
                 let want = self.ready.iter().fold(0u64, |sum, it| sum.saturating_add(it.len));
                 return Err(Error::HotFull { want, left: self.config.hot_bytes.saturating_sub(self.next) });
             };
-            laid.push((at, end - len));
+            laid.push(Placement { slot, code, at: end - len, len });
             next = end;
         }
-        for &(at, start) in laid.iter() {
-            let Ready { slot, code, len } = self.ready[at];
-            out.push(Placement { slot, code, at: start, len });
-        }
+        out.extend_from_slice(laid.as_slice());
         self.next = next;
         #[cfg(test)]
         let promote_twice = self.plant == Plant::PromoteTwice;
@@ -274,34 +275,37 @@ impl<'a> Promote<'a> {
     }
 
     /// The ready batch's order, as indices into `ready` (see the module's documentation).
-    fn order(&self) -> GuardedVec<'a, usize> using alloc: Alloc<'a> {
+    fn order(&self) -> Option<GuardedVec<'a, usize>> using alloc: Alloc<'a> {
         let count = self.ready.len();
-        let weight = |at: usize| self.samples[self.ready[at].slot.index()];
         // The batch's slots, sorted: an edge's caller is found in the batch by a search.
         let mut by_slot = LinearGuard::new(Vec::with_capacity(count), |v: Vec<(SlotId, usize)>| v.drop_with(alloc));
         by_slot.extend_from_iter(self.ready.iter().enumerate().map(|(at, it)| (it.slot, at)));
         by_slot.sort_unstable();
-        let mut nodes = LinearGuard::new(Vec::with_capacity(count), |v: Vec<usize>| v.drop_with(alloc));
-        nodes.extend_from_iter(0..count);
-        nodes.sort_unstable_by(|&a, &b| {
-            denser((weight(b), self.ready[b].len), (weight(a), self.ready[a].len))
-                .then(self.ready[a].slot.cmp(&self.ready[b].slot))
-        });
-        // Each node's cluster: its leader, and per leader the members as a list (head, tail, next)
-        // with the cluster's bytes and weight.
+        // The head stays at its leader's original index. Keep each cluster's
+        // density with its tail so sorting never dereferences a table index.
+        #[derive(Clone, Copy)]
+        struct Cluster {
+            head: usize,
+            tail: usize,
+            slot: SlotId,
+            weight: u64,
+            bytes: u64,
+        }
+        let densest_first = |a: &Cluster, b: &Cluster| {
+            denser((b.weight, b.bytes), (a.weight, a.bytes)).then(a.slot.cmp(&b.slot))
+        };
+        let mut clusters = GuardedVec::with_capacity(count);
+        for (at, record) in self.ready.iter().enumerate() {
+            let weight = self.samples(record.slot)?;
+            clusters.push(Cluster { head: at, tail: at, slot: record.slot, weight, bytes: record.len });
+        }
+        let mut nodes = GuardedVec::from_slice(clusters.as_slice());
+        nodes.sort_unstable_by(densest_first);
         let mut leader = LinearGuard::new(Vec::with_capacity(count), |v: Vec<usize>| v.drop_with(alloc));
         leader.extend_from_iter(0..count);
-        let mut head = LinearGuard::new(Vec::with_capacity(count), |v: Vec<usize>| v.drop_with(alloc));
-        head.extend_from_iter(0..count);
-        let mut tail = LinearGuard::new(Vec::with_capacity(count), |v: Vec<usize>| v.drop_with(alloc));
-        tail.extend_from_iter(0..count);
         let mut next = LinearGuard::new(Vec::from_elem(None, count), |v: Vec<Option<usize>>| v.drop_with(alloc));
-        let mut bytes = LinearGuard::new(Vec::with_capacity(count), |v: Vec<u64>| v.drop_with(alloc));
-        bytes.extend_from_iter(self.ready.iter().map(|it| it.len));
-        let mut weights = LinearGuard::new(Vec::with_capacity(count), |v: Vec<u64>| v.drop_with(alloc));
-        weights.extend_from_iter((0..count).map(weight));
-        for &node in nodes.iter() {
-            let callee = self.ready[node].slot;
+        for node in nodes.iter() {
+            let callee = node.slot;
             // The heaviest caller in the batch; ties to the lower slot (the range is by caller).
             let mut best: Option<(u64, usize)> = None;
             for (&(_, caller), &samples) in self.edges.range((callee, SlotId(0))..=(callee, SlotId(u32::MAX))) {
@@ -309,55 +313,58 @@ impl<'a> Promote<'a> {
                     continue;
                 }
                 let Ok(found) = by_slot.binary_search_by_key(&caller, |&(slot, _)| slot) else { continue };
-                let at = by_slot[found].1;
+                let at = by_slot.get(found)?.1;
                 if best.is_none_or(|(most, _)| samples > most) {
                     best = Some((samples, at));
                 }
             }
             let Some((call, caller)) = best else { continue };
             // A call no more than a tenth of the callee's own weight does not pull it.
-            if u128::from(call) * 10 <= u128::from(weight(node)) {
+            if u128::from(call) * 10 <= u128::from(node.weight) {
                 continue;
             }
-            let into = leader_of(&mut leader, caller);
-            let from = leader_of(&mut leader, node);
+            let into = leader_of(&mut leader, caller)?;
+            let from = leader_of(&mut leader, node.head)?;
             if into == from {
                 continue;
             }
-            let Some(merged) = bytes[into].checked_add(bytes[from]) else { continue };
+            let source = *clusters.get(from)?;
+            let target = clusters.get_mut(into)?;
+            let Some(merged) = target.bytes.checked_add(source.bytes) else { continue };
             if merged > self.config.max_cluster {
                 continue;
             }
             // The merged density under an eighth of the caller cluster's: (Wc + Wm) / (Sc + Sm) <
             // Wc / (8 Sc), compared as exact products.
-            let merged_weight = u128::from(weights[into]) + u128::from(weights[from]);
+            let merged_weight = u128::from(target.weight) + u128::from(source.weight);
             // Round the right side up before comparing. An overflowing left product
             // necessarily exceeds any right product of two u64 values.
-            let threshold = (u128::from(weights[into]) * u128::from(merged)).div_ceil(8);
-            if merged_weight.saturating_mul(u128::from(bytes[into])) < threshold {
+            let threshold = (u128::from(target.weight) * u128::from(merged)).div_ceil(8);
+            if merged_weight.saturating_mul(u128::from(target.bytes)) < threshold {
                 continue;
             }
-            next[tail[into]] = Some(head[from]);
-            tail[into] = tail[from];
-            bytes[into] = merged;
-            weights[into] = weights[into].saturating_add(weights[from]);
-            leader[from] = into;
+            *next.get_mut(target.tail)? = Some(source.head);
+            target.tail = source.tail;
+            target.bytes = merged;
+            target.weight = target.weight.saturating_add(source.weight);
+            *leader.get_mut(from)? = into;
         }
-        let mut clusters = LinearGuard::new(Vec::with_capacity(count), |v: Vec<usize>| v.drop_with(alloc));
-        clusters.extend_from_iter((0..count).filter(|&at| leader[at] == at));
-        clusters.sort_unstable_by(|&a, &b| {
-            denser((weights[b], bytes[b]), (weights[a], bytes[a]))
-                .then(self.ready[head[a]].slot.cmp(&self.ready[head[b]].slot))
-        });
-        let mut order = GuardedVec::with_capacity(count);
-        for &cluster in clusters.iter() {
-            let mut at = Some(head[cluster]);
-            while let Some(member) = at {
-                order.push(member);
-                at = next[member];
+        nodes.clear();
+        for (&cluster, &root) in clusters.iter().zip(leader.iter()) {
+            if cluster.head == root {
+                nodes.push(cluster);
             }
         }
-        order
+        nodes.sort_unstable_by(densest_first);
+        let mut order = GuardedVec::with_capacity(count);
+        for cluster in nodes.iter() {
+            let mut at = Some(cluster.head);
+            while let Some(member) = at {
+                order.push(member);
+                at = *next.get(member)?;
+            }
+        }
+        (order.len() == count).then_some(order)
     }
 }
 
@@ -368,17 +375,22 @@ fn denser(a: (u64, u64), b: (u64, u64)) -> core::cmp::Ordering {
 
 /// The leader of `at`'s cluster: a merged leader points at the cluster it joined, compressed on
 /// lookup so repeated unions stay effectively O(1) amortized.
-fn leader_of(leader: &mut [usize], mut at: usize) -> usize {
+fn leader_of(leader: &mut [usize], mut at: usize) -> Option<usize> {
     let mut root = at;
-    while leader[root] != root {
-        root = leader[root];
+    loop {
+        let parent = *leader.get(root)?;
+        if parent == root {
+            break;
+        }
+        root = parent;
     }
-    while leader[at] != root {
-        let next = leader[at];
-        leader[at] = root;
-        at = next;
+    loop {
+        let parent = leader.get_mut(at)?;
+        if *parent == root {
+            return Some(root);
+        }
+        at = core::mem::replace(parent, root);
     }
-    root
 }
 
 #[cfg(test)]

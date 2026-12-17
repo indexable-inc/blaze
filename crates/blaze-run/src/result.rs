@@ -36,6 +36,7 @@ use core::fmt;
 use blaze_own::Alloc;
 
 use crate::guarded::GuardedVec;
+use crate::head::{le32, le64, word as key};
 use crate::plan::{Address, Failure, NotKept};
 use crate::postings::FnName;
 use crate::{CheckoutKey, Hex, Nanos, TestId};
@@ -160,8 +161,11 @@ impl<'r> Captured<'r> {
 
     /// All of a run's output, kept as its last [`OUTPUT_CAP`] bytes.
     pub fn of(digest: [u8; 32], all: &'r [u8]) -> Captured<'r> {
-        let from = all.len().saturating_sub(OUTPUT_CAP);
-        Captured { digest, total: all.len() as u64, tail: &all[from..] }
+        let tail = match all.last_chunk::<OUTPUT_CAP>() {
+            Some(tail) => tail.as_slice(),
+            None => all,
+        };
+        Captured { digest, total: all.len() as u64, tail }
     }
 
     /// How many of the first bytes are not kept here.
@@ -408,14 +412,12 @@ impl<'r> Verdict<'r> {
 /// A result record, checked once and read in place. Truncated records are refused.
 pub fn open(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
     let len = bytes.len();
-    if len < HEADER {
-        return Err(ResultError::Short { len, least: HEADER });
-    }
-    if bytes[..4] != MAGIC || le32(bytes, 4) != VERSION {
+    let header = bytes.first_chunk::<HEADER>().ok_or(ResultError::Short { len, least: HEADER })?;
+    if !header.starts_with(&MAGIC) || le32(header, 4) != VERSION {
         return Err(ResultError::NotThisRecord);
     }
-    match bytes[8] {
-        PASS => open_pass(bytes),
+    match header[8] {
+        PASS => open_pass(bytes, header),
         FAIL => {
             zero(bytes, 9, HEADER)?;
             open_fail(bytes)
@@ -424,11 +426,11 @@ pub fn open(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
     }
 }
 
-fn open_pass(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
+fn open_pass<'a>(bytes: &'a [u8], header: &[u8; HEADER]) -> Result<Verdict<'a>, ResultError> {
     let len = bytes.len();
     zero(bytes, 11, PASS_LEN)?;
-    let Some(kept) = not_kept_of(bytes[9]) else { return Err(ResultError::Tag { at: 9, byte: bytes[9] }) };
-    let output = match bytes[10] {
+    let Some(kept) = not_kept_of(header[9]) else { return Err(ResultError::Tag { at: 9, byte: header[9] }) };
+    let output = match header[10] {
         0 if len == PASS_LEN => None,
         0 => return Err(ResultError::Length { want: PASS_LEN, len }),
         1 if len == PASS_OUTPUT_LEN => Some(key(bytes, PASS_LEN)),
@@ -440,9 +442,7 @@ fn open_pass(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
 
 fn open_fail(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
     let len = bytes.len();
-    if len < FAIL_FIXED {
-        return Err(ResultError::Short { len, least: FAIL_FIXED });
-    }
+    let (bytes, payload) = bytes.split_first_chunk::<FAIL_FIXED>().ok_or(ResultError::Short { len, least: FAIL_FIXED })?;
     let text_len = le32(bytes, 108) as usize;
     let tail_len = le32(bytes, 152) as usize;
     let total = le64(bytes, 144);
@@ -495,7 +495,8 @@ fn open_fail(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
     if !uses_text && text_len != 0 {
         return Err(ResultError::NotZero { at: 108 });
     }
-    let text = core::str::from_utf8(&bytes[FAIL_FIXED..FAIL_FIXED + text_len])
+    let (text, tail) = payload.split_at_checked(text_len).ok_or(ResultError::Length { want, len })?;
+    let text = core::str::from_utf8(text)
         .map_err(|_| ResultError::NotUtf8 { at: FAIL_FIXED })?;
     let ended = match tag {
         0 => Ended::Panicked { message: text, at: place },
@@ -506,31 +507,16 @@ fn open_fail(bytes: &[u8]) -> Result<Verdict<'_>, ResultError> {
         5 => Ended::Refused { refusal, what: text },
         _ => Ended::NoReport { code: i32::from_le_bytes(le32(bytes, 60).to_le_bytes()), torn: le64(bytes, 64) },
     };
-    let output = Captured { digest: key(bytes, 112), total, tail: &bytes[FAIL_FIXED + text_len..] };
+    let output = Captured { digest: key(bytes, 112), total, tail };
     Ok(Verdict::Fail(Failed { run: CheckoutKey(key(bytes, 16)), micros: le64(bytes, 48), ended, output }))
 }
 
 fn zero(bytes: &[u8], from: usize, to: usize) -> Result<(), ResultError> {
-    match bytes[from..to].iter().position(|byte| *byte != 0) {
+    let padding = bytes.get(from..to).ok_or(ResultError::Short { len: bytes.len(), least: to })?;
+    match padding.iter().position(|byte| *byte != 0) {
         None => Ok(()),
         Some(at) => Err(ResultError::NotZero { at: from + at }),
     }
-}
-
-fn key(bytes: &[u8], at: usize) -> [u8; 32] {
-    let mut out = [0; 32];
-    out.copy_from_slice(&bytes[at..at + 32]);
-    out
-}
-
-fn le32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
-}
-
-fn le64(bytes: &[u8], at: usize) -> u64 {
-    let mut out = [0; 8];
-    out.copy_from_slice(&bytes[at..at + 8]);
-    u64::from_le_bytes(out)
 }
 
 /// An address's two slots. Each is written once; neither is written over the other.
@@ -590,7 +576,7 @@ impl fmt::Display for FileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             FileError::NotKept { test, why } => {
-                write!(f, "test {}'s pass is not kept ({}), so it is not filed", Hex(&test.0[..8]), NotKeptWords(why))
+                write!(f, "test {}'s pass is not kept ({}), so it is not filed", Hex(test.0.first_chunk::<8>().ok_or(fmt::Error)?), NotKeptWords(why))
             }
         }
     }
@@ -658,11 +644,11 @@ impl Finding {
         write!(
             out,
             "test {} passed and failed at address {}: it passed on checkout {} and {} on checkout {}, so its result rests on something its asks do not name",
-            Hex(&flaky.test.0[..8]),
-            Hex(&flaky.address.0[..8]),
-            Hex(&flaky.passed.0[..8]),
+            Hex(flaky.test.0.first_chunk::<8>().ok_or(fmt::Error)?),
+            Hex(flaky.address.0.first_chunk::<8>().ok_or(fmt::Error)?),
+            Hex(flaky.passed.0.first_chunk::<8>().ok_or(fmt::Error)?),
             Why(flaky.why),
-            Hex(&flaky.failed.0[..8]),
+            Hex(flaky.failed.0.first_chunk::<8>().ok_or(fmt::Error)?),
         )
     }
 }

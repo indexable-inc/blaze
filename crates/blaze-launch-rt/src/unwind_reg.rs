@@ -270,6 +270,12 @@ fn wrap_side<T>(#[blaze::consumes] value: T) -> core::mem::ManuallyDrop<T> {
     core::mem::ManuallyDrop::new(value)
 }
 
+// Both selectors start at zero and only toggle the low bit.
+#[inline]
+fn side_of<T>([left, right]: &[T; 2], index: usize) -> &T {
+    if index == 0 { left } else { right }
+}
+
 impl Registry {
     /// A registry for at most `cap` records, its two arrays in `alloc`.
     pub fn new_in(cap: usize, alloc: SharedAlloc<'static>) -> Result<Registry, RegError> {
@@ -311,17 +317,18 @@ impl Registry {
     pub fn lookup(&self, pc: u64) -> Option<Span> {
         for _ in 0..READ_TRIES {
             let side = self.current.load(Ordering::SeqCst) & 1;
-            self.readers[side].fetch_add(1, Ordering::SeqCst);
+            let readers = side_of(&self.readers, side);
+            readers.fetch_add(1, Ordering::SeqCst);
             if self.current.load(Ordering::SeqCst) == side {
                 // SAFETY: counted on `side` and `current` still names it, so the writer's drain
                 // of `side` (before any edit of it) waits for this count: nothing writes the
                 // array while it is read here.
-                let spans = unsafe { &*self.sides[side].get() };
+                let spans = unsafe { &*side_of(&self.sides, side).get() };
                 let found = find(spans.as_slice(), pc);
-                self.readers[side].fetch_sub(1, Ordering::SeqCst);
+                readers.fetch_sub(1, Ordering::SeqCst);
                 return found;
             }
-            self.readers[side].fetch_sub(1, Ordering::SeqCst);
+            readers.fetch_sub(1, Ordering::SeqCst);
         }
         self.missed.fetch_add(1, Ordering::Relaxed);
         None
@@ -370,7 +377,7 @@ impl Drop for RunRegistry {
         let live = registry.current.load(Ordering::SeqCst);
         // SAFETY: the last owner has no writer and detach drained all finder readers.
         // Only successfully registered spans remain on the published side.
-        let spans = unsafe { &*registry.sides[live].get() };
+        let spans = unsafe { &*side_of(&registry.sides, live).get() };
         for &span in spans.as_slice() {
             // SAFETY: the run has ended and its mappings are still live. Each live row
             // had one os_add and has not been individually removed.
@@ -426,7 +433,7 @@ impl<'r> Writer<'r> {
         let live = registry.current.load(Ordering::SeqCst) & 1;
         let spare = live ^ 1;
         for spin in 0..DRAIN_SPINS {
-            if registry.readers[spare].load(Ordering::SeqCst) == 0 {
+            if side_of(&registry.readers, spare).load(Ordering::SeqCst) == 0 {
                 break;
             }
             if spin + 1 == DRAIN_SPINS {
@@ -438,7 +445,7 @@ impl<'r> Writer<'r> {
         // A reader that counts itself on it now sees `current == live` on
         // its second load and backs off without reading. So nothing reads it, and this writer is
         // the one writer.
-        let next = unsafe { &mut *registry.sides[spare].get() };
+        let next = unsafe { &mut *side_of(&registry.sides, spare).get() };
         // SAFETY: `spare_state` is owned exclusively by the one writer while `writer` is true.
         let spare_state = unsafe { &mut *registry.spare_state.get() };
         match *spare_state {
@@ -447,11 +454,10 @@ impl<'r> Writer<'r> {
             // last edit, and that edit succeeded on `live`, so replaying it here cannot be
             // refused; a refusal means the two sides drifted apart, a registry bug.
             SpareState::Behind(PendingEdit::Add(span)) => {
-                insert(next, span).expect("unwind_reg spare-is-live-minus-one-edit: replaying an add the live side took");
+                insert(next, span)?;
             }
             SpareState::Behind(PendingEdit::Remove(prev_lo)) => {
-                remove(next, prev_lo)
-                    .expect("unwind_reg spare-is-live-minus-one-edit: replaying a remove the live side took");
+                remove(next, prev_lo)?;
             }
         }
         *spare_state = SpareState::Synced;
@@ -460,7 +466,7 @@ impl<'r> Writer<'r> {
         registry.current.store(spare, Ordering::SeqCst);
         if matches!(next_state, SpareState::Behind(PendingEdit::Remove(_))) {
             // A removed entry cannot be deregistered until pre-flip readers finish.
-            drain(&registry.readers[live]);
+            drain(side_of(&registry.readers, live));
         }
         Ok(out)
         }
@@ -587,18 +593,17 @@ mod active {
     pub(super) fn detach(registry: &Registry) {
         let _edit = EDIT.lock();
         let mut link = &HEAD;
-        loop {
-            let node = link.load(SeqCst);
-            if core::ptr::eq(node, registry) {
+        // Ensure the node is absent, then drain even if already unlinked.
+        while let Some(node) = core::ptr::NonNull::new(link.load(SeqCst)) {
+            if core::ptr::eq(node.as_ptr(), registry) {
                 link.store(registry.next.load(SeqCst), SeqCst);
                 break;
             }
-            assert!(!node.is_null(), "unwind run missing during teardown");
             // SAFETY: every linked node is boxed until detach finishes under EDIT.
-            link = unsafe { &(*node).next };
+            link = unsafe { &node.as_ref().next };
         }
         let old = EPOCH.fetch_xor(1, SeqCst);
-        drain(&READERS[old]);
+        drain(super::side_of(&READERS, old));
     }
 
     pub(super) struct Reader(&'static AtomicUsize);
@@ -607,7 +612,7 @@ mod active {
         pub(super) fn pin() -> Self {
             loop {
                 let epoch = EPOCH.load(SeqCst);
-                let count = &READERS[epoch];
+                let count = super::side_of(&READERS, epoch);
                 count.fetch_add(1, SeqCst);
                 if EPOCH.load(SeqCst) == epoch {
                     return Self(count);
@@ -663,12 +668,8 @@ mod macos {
 
     /// libunwind.h's `unw_dynamic_unwind_sections` (LLVM libunwind, the form Apple's has): five
     /// words (`unw_word_t` and `size_t` are both 64 bits on arm64 macOS), as an array so that
-    /// the fields only C reads are no dead fields here. Indexed by the constants below.
+    /// the fields only C reads are no dead fields here.
     pub(super) type DynamicSections = [usize; 5];
-    pub(super) const DSO_BASE: usize = 0;
-    pub(super) const DWARF_SECTION: usize = 1;
-    pub(super) const DWARF_SECTION_LENGTH: usize = 2;
-    // 3 and 4: `compact_unwind_section` and its length, always 0 (the entries are DWARF).
 
     /// libunwind.h's `unw_find_dynamic_unwind_sections`.
     type Find = unsafe extern "C" fn(addr: usize, info: *mut DynamicSections) -> c_int;
@@ -717,10 +718,8 @@ mod macos {
         let Some(span) = reader.lookup(addr as u64) else {
             return 0;
         };
-        let mut sections: DynamicSections = [0; 5];
-        sections[DSO_BASE] = span.code_lo as usize;
-        sections[DWARF_SECTION] = span.eh_at as usize;
-        sections[DWARF_SECTION_LENGTH] = span.eh_len as usize;
+        // DSO base, DWARF section and length, empty compact-unwind section.
+        let sections: DynamicSections = [span.code_lo as usize, span.eh_at as usize, span.eh_len as usize, 0, 0];
         // SAFETY: libunwind passes its own `unw_dynamic_unwind_sections` to fill (non-null:
         // checked above), writable and aligned as the C struct `DynamicSections` mirrors.
         unsafe { info.write(sections) };

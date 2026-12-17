@@ -241,7 +241,7 @@ impl fmt::Display for Error {
                 write!(f, "the compile of slot {} lacked nothing and returned no record", slot.0)
             }
             Error::NotNeeded { key } => {
-                write!(f, "record {:02x?} was made and no compile lacked it", &key.0[..8])
+                write!(f, "record {:02x?} was made and no compile lacked it", key.0.first_chunk::<8>().ok_or(fmt::Error)?)
             }
             Error::NotReady { slot } => {
                 write!(f, "slot {} was tiered before it had fast code", slot.0)
@@ -257,7 +257,7 @@ impl fmt::Display for Error {
             Error::TwoCodes { instance, slot } => write!(
                 f,
                 "instance {:02x?} was declared again with another code identity than slot {} runs (rule 21)",
-                &instance.0[..8],
+                instance.0.first_chunk::<8>().ok_or(fmt::Error)?,
                 slot.0
             ),
         }
@@ -353,7 +353,7 @@ impl<'id, 'a> Parent<'id, 'a> {
         let mut pairs = LinearGuard::new(Vec::with_capacity(functions.len()), |v| v.drop_with(alloc));
         pairs.extend_from_iter(functions.iter().map(|function| (function.instance, function.code)));
         pairs.sort_unstable_by_key(|(instance, _)| *instance);
-        if let Some(at) = pairs.windows(2).position(|pair| pair[0].0 >= pair[1].0) {
+        if let Some(at) = pairs.iter().zip(pairs.iter().skip(1)).position(|(a, b)| a.0 >= b.0) {
             return Err(Error::Config {
                 what: "two slots run one instance",
                 value: u64::try_from(at + 1).unwrap_or(u64::MAX),
@@ -419,6 +419,8 @@ impl<'id, 'a> Parent<'id, 'a> {
         u32::try_from(self.table.len()).unwrap_or(u32::MAX)
     }
 
+    // Input slots pass check before dispatch. Internal queues and deadlines
+    // retain only those slots, and the table grows without removing rows.
     fn instance(&self, slot: SlotId) -> InstanceKey {
         self.table.functions()[slot.index()].instance
     }
@@ -435,7 +437,8 @@ impl<'id, 'a> Parent<'id, 'a> {
     }
 
     fn set(&mut self, slot: SlotId, state: State) {
-        let old = self.state(slot).deadline();
+        let current = &mut self.table.states_mut()[slot.index()];
+        let old = current.deadline();
         let new = state.deadline();
         if old != new {
             if let Some(deadline) = old {
@@ -445,7 +448,7 @@ impl<'id, 'a> Parent<'id, 'a> {
                 self.deadlines.insert((deadline, slot));
             }
         }
-        self.table.states_mut()[slot.index()] = state;
+        *current = state;
     }
 
     fn key(&self, slot: SlotId) -> CodeKey {
@@ -606,8 +609,11 @@ impl<'id, 'a> Parent<'id, 'a> {
         for slot in slots {
             self.check(*slot)?;
         }
+        let count = self.slots();
         for slot in slots {
-            let was = self.table.hooks()[slot.index()];
+            let current = self.table.hooks_mut().get_mut(slot.index())
+                .ok_or(Error::NoSlot { slot: *slot, slots: count })?;
+            let was = *current;
             let now = was.with(hooks, on);
             #[cfg(test)]
             let off_keeps_hooks = self.plant == Plant::OffKeepsHooks;
@@ -616,7 +622,7 @@ impl<'id, 'a> Parent<'id, 'a> {
             if now == was || (now.is_none() && off_keeps_hooks) {
                 continue;
             }
-            self.table.hooks_mut()[slot.index()] = now;
+            *current = now;
             out.push(Effect::Hooks { slot: *slot, hooks: now });
         }
         Ok(())
@@ -642,6 +648,15 @@ impl<'id, 'a> Parent<'id, 'a> {
         Ok(())
     }
 
+    fn queue(&mut self, priority: Priority) -> &mut ADeque<'a, SlotId> {
+        let [asked, callee, history] = &mut self.queues;
+        match priority {
+            Priority::Asked => asked,
+            Priority::Callee => callee,
+            Priority::History => history,
+        }
+    }
+
     /// Wants `slot` at `priority`: looked up first, or moved up in its queue.
     fn want(&mut self, slot: SlotId, priority: Priority, out: &mut GuardedVec<'_, Effect>) {
         match self.state(slot) {
@@ -655,7 +670,7 @@ impl<'id, 'a> Parent<'id, 'a> {
             }
             State::Queued { priority: was, deadline } if priority < was => {
                 self.set(slot, State::Queued { priority, deadline });
-                self.queues[priority as usize].push_back(slot);
+                self.queue(priority).push_back(slot);
             }
             State::Blocked { priority: was, deadline, left } if priority < was => {
                 self.set(slot, State::Blocked { priority, deadline, left });
@@ -700,7 +715,7 @@ impl<'id, 'a> Parent<'id, 'a> {
             }
             None => {
                 self.set(slot, State::Queued { priority, deadline: None });
-                self.queues[priority as usize].push_back(slot);
+                self.queue(priority).push_back(slot);
             }
         }
         self.pump(out);
@@ -789,7 +804,7 @@ impl<'id, 'a> Parent<'id, 'a> {
                 }
                 Ok(()) => {
                     self.set(slot, State::Queued { priority, deadline: Some(deadline) });
-                    self.queues[priority as usize].push_front(slot);
+                    self.queue(priority).push_front(slot);
                 }
             }
         }
@@ -902,7 +917,7 @@ impl<'id, 'a> Parent<'id, 'a> {
                 {
                     break;
                 }
-                let Some(slot) = self.queues[priority as usize].pop_front() else { break };
+                let Some(slot) = self.queue(priority).pop_front() else { break };
                 let State::Queued { priority: at, deadline } = self.state(slot) else { continue };
                 if at != priority {
                     continue;

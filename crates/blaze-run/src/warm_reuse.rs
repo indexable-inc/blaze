@@ -82,16 +82,19 @@ impl<'a> WarmSlotIndex<'a> {
 
     pub fn row(symbol: [u8; 32], slot: u32, key: [u8; 32]) -> [u8; 68] {
         let mut row = [0; 68];
-        row[..32].copy_from_slice(&symbol);
-        row[32..36].copy_from_slice(&slot.to_le_bytes());
-        row[36..].copy_from_slice(&key);
+        let (name, rest) = row.split_at_mut(32);
+        let (number, digest) = rest.split_at_mut(4);
+        name.copy_from_slice(&symbol);
+        number.copy_from_slice(&slot.to_le_bytes());
+        digest.copy_from_slice(&key);
         row
     }
 
     pub fn lookup(self, symbol: &[u8; 32]) -> Option<(u32, [u8; 32])> {
-        let pos = self.0.binary_search_by(|row| row[..32].cmp(symbol)).ok()?;
-        let row = self.0.get(pos)?;
-        Some((u32::from_le_bytes(row[32..36].try_into().ok()?), row[36..].try_into().ok()?))
+        let Ok(pos) = self.0.binary_search_by(|row| row.split_at(32).0.cmp(symbol)) else { return None };
+        let (_, rest) = self.0.get(pos)?.split_first_chunk::<32>()?;
+        let (slot, key) = rest.split_first_chunk::<4>()?;
+        Some((u32::from_le_bytes(*slot), *key.first_chunk::<32>()?))
     }
 
     /// The index records base keys only. Never infer optimized code from an index hit.

@@ -129,8 +129,9 @@ static AREA_END: AtomicUsize = AtomicUsize::new(0);
 static LAUNCHER: [AtomicUsize; LAUNCHER_THREADS] = [const { AtomicUsize::new(0) }; LAUNCHER_THREADS];
 
 /// The row of `sig`, if the launcher owns it.
-fn slot(sig: c_int) -> Option<usize> {
-    OWNED.iter().position(|&owned| owned == sig)
+fn slot(sig: c_int) -> Option<(&'static Row<MASK_WORDS>, &'static Row<MASK_WORDS>)> {
+    OWNED.iter().zip(PROGRAM.iter().zip(&PREVIOUS))
+        .find_map(|(&owned, rows)| (owned == sig).then_some(rows))
 }
 
 /// Installs [`on_fault`] for SIGSEGV and SIGBUS, chained to whatever was there before, with
@@ -158,7 +159,7 @@ pub unsafe fn install<const N: usize>(table: &'static Table<N>, area: Range<usiz
     AREA_END.store(area.end, Ordering::Release);
     RETIRED_AT.store(retired_at::<N> as *const () as *mut (), Ordering::Release);
     alternate_stack()?;
-    for (slot, &sig) in OWNED.iter().enumerate() {
+    for (&sig, previous) in OWNED.iter().zip(&PREVIOUS) {
         let before = os::get_action(sig)
             .map_err(|error| failed("sigaction (reading the launcher's own SIGSEGV/SIGBUS action)", error))?;
         let mut mask = [0; MASK_WORDS];
@@ -167,7 +168,7 @@ pub unsafe fn install<const N: usize>(table: &'static Table<N>, area: Range<usiz
         #[cfg(target_os = "macos")]
         { mask[0] = u64::from(before.sa_mask); }
         let value = Value { handler: before.sa_sigaction, flags: flags_word(before.sa_flags), mask };
-        if PREVIOUS[slot].replace(&value, TRIES, Plant::None).is_err() {
+        if previous.replace(&value, TRIES, Plant::None).is_err() {
             // Only this call writes `PREVIOUS`, once: a busy row is a second writer.
             return Err(failed("signals::install (the previous-action row was busy)", Errno::Busy));
         }
@@ -187,7 +188,7 @@ pub unsafe fn install<const N: usize>(table: &'static Table<N>, area: Range<usiz
 /// `previous` (the launcher's std handler, which names the launcher's thread) instead of the
 /// default. Called first thing by each launcher thread (the control thread).
 pub fn launcher_thread() -> Result<(), SysError> {
-    let me = blaze_sys::posix::thread::pthread_self() as usize;
+    let me = launcher_thread_key();
     for row in LAUNCHER.iter() {
         // AcqRel: the claim of an empty row; a handler's Acquire load then sees `me`.
         match row.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire) {
@@ -217,7 +218,7 @@ pub fn launcher_thread() -> Result<(), SysError> {
 /// signals a SIG_ERR input is also permitted and returns EINVAL.
 // SAFETY: the caller supplies the platform action layout and keeps recorded code live.
 pub unsafe extern "C" fn sigaction(sig: c_int, act: *const ProgramAction, old: *mut ProgramAction) -> c_int {
-    let Some(slot) = slot(sig) else {
+    let Some((program, _)) = slot(sig) else {
         #[cfg(target_os = "macos")]
         // SAFETY: macOS uses the same C action layout. Both pointers satisfy the caller's contract.
         return unsafe { os::sigaction(sig, act, old) };
@@ -226,7 +227,7 @@ pub unsafe extern "C" fn sigaction(sig: c_int, act: *const ProgramAction, old: *
         return unsafe { crate::libc_interpose::sigaction(sig, act, old) };
     };
     let current = if act.is_null() {
-        match PROGRAM[slot].read(TRIES) {
+        match program.read(TRIES) {
             Ok(current) => current,
             Err(Busy) => stuck(sig),
         }
@@ -243,7 +244,7 @@ pub unsafe extern "C" fn sigaction(sig: c_int, act: *const ProgramAction, old: *
             set_errno(i32::from(Errno::Inval.raw()));
             return -1;
         }
-        match record(slot, &value) {
+        match record(sig, program, &value) {
             Ok(before) => before,
             Err(Busy) => stuck(sig),
         }
@@ -265,7 +266,7 @@ pub unsafe extern "C" fn sigaction(sig: c_int, act: *const ProgramAction, old: *
 /// taking the signal number that stays live through every in-flight delivery.
 // SAFETY: the caller owns the handler's ABI and lifetime across concurrent delivery.
 pub unsafe extern "C" fn signal(sig: c_int, handler: sighandler_t) -> sighandler_t {
-    let Some(slot) = slot(sig) else {
+    let Some((program, _)) = slot(sig) else {
         #[cfg(target_os = "macos")]
         // SAFETY: the caller supplies SIG_DFL, SIG_IGN or a live one-argument C handler.
         return unsafe { os::signal(sig, handler) };
@@ -278,7 +279,7 @@ pub unsafe extern "C" fn signal(sig: c_int, handler: sighandler_t) -> sighandler
         return os::SIG_ERR;
     }
     let value = Value { handler, flags: flags_word(os::SA_RESTART), mask: [0; MASK_WORDS] };
-    match record(slot, &value) {
+    match record(sig, program, &value) {
         Ok(before) => before.handler,
         Err(Busy) => stuck(sig),
     }
@@ -301,7 +302,7 @@ unsafe extern "C" fn on_fault(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_
 /// [`on_fault`]'s body.
 // SAFETY: the caller must supply the kernel's live SA_SIGINFO arguments for this thread.
 unsafe fn dispatch(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
-    let Some(slot) = slot(sig) else {
+    let Some((program, previous)) = slot(sig) else {
         // Installed for the owned signals only.
         return;
     };
@@ -309,7 +310,7 @@ unsafe fn dispatch(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
     let from_fault = is_fault(unsafe { (*info).si_code });
     if from_fault {
         // SAFETY: this kernel delivery of SIGSEGV or SIGBUS carries a fault address.
-        let address = unsafe { (*info).si_addr() } as usize;
+        let address = unsafe { (*info).si_addr() }.addr();
         if crate::poll::is_poll_page_addr(address) {
             // SAFETY: this delivery owns the live kernel context until sigreturn.
             unsafe { handle_osr_poll_fault(ctx) };
@@ -329,7 +330,7 @@ unsafe fn dispatch(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
             in_area(sig, address);
         }
     }
-    let program = match PROGRAM[slot].read(TRIES) {
+    let program = match program.read(TRIES) {
         Ok(program) => program,
         Err(Busy) => stuck(sig),
     };
@@ -340,7 +341,7 @@ unsafe fn dispatch(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void) {
         return;
     }
     if is_launcher_thread() {
-        let previous = match PREVIOUS[slot].read(TRIES) {
+        let previous = match previous.read(TRIES) {
             Ok(previous) => previous,
             Err(Busy) => stuck(sig),
         };
@@ -489,7 +490,7 @@ pub(crate) unsafe fn handle_osr_poll_fault(ctx: *mut c_void) {
                 regs.sp = (*mc).__ss.__sp;
                 regs.pc = (*mc).__ss.__pc;
                 for (d, v) in regs.d.iter_mut().zip(&(*mc).__ns.__v) {
-                    *d = *v as u64;
+                    *d = (*v & u128::from(u64::MAX)) as u64;
                 }
             }
             (mc, crate::poll::RegisterSet::Full)
@@ -649,11 +650,19 @@ unsafe fn retired_at<const N: usize>(address: usize) {
     }
 }
 
+// pthread_self is a register or TSD read on macOS and glibc, safe in a signal handler
+// though POSIX does not list it. Only compare the identity, never dereference it.
+fn launcher_thread_key() -> usize {
+    #[cfg(target_os = "macos")]
+    let key = blaze_sys::posix::thread::pthread_self().addr();
+    #[cfg(target_os = "linux")]
+    let key = blaze_sys::posix::thread::pthread_self() as usize;
+    key
+}
+
 /// Whether the calling thread is one [`launcher_thread`] marked.
 fn is_launcher_thread() -> bool {
-    // `pthread_self` is a register or TSD read on macOS and glibc, safe in a signal handler
-    // though POSIX does not list it.
-    let me = blaze_sys::posix::thread::pthread_self() as usize;
+    let me = launcher_thread_key();
     LAUNCHER.iter().any(|row| row.load(Ordering::Acquire) == me)
 }
 
@@ -674,8 +683,8 @@ pub(crate) fn is_fault(code: c_int) -> bool {
 
 /// Any guest signal handler can call sigaction and spin on this thread's
 /// own odd sequence. Block all catchable signals until publication.
-fn record(slot: usize, value: &Value<MASK_WORDS>) -> Result<Value<MASK_WORDS>, Busy> {
-    with_blocked(OWNED[slot], &os::full_set(), || PROGRAM[slot].replace(value, TRIES, Plant::None))
+fn record(sig: c_int, program: &Row<MASK_WORDS>, value: &Value<MASK_WORDS>) -> Result<Value<MASK_WORDS>, Busy> {
+    with_blocked(sig, &os::full_set(), || program.replace(value, TRIES, Plant::None))
 }
 
 fn with_blocked<T>(sig: c_int, mask: &os::sigset_t, body: impl FnOnce() -> T) -> T {
@@ -852,7 +861,7 @@ impl Line {
 
     /// Writes the line to descriptor 2.
     fn write(&self) {
-        let _ = io::write(Fd::STDERR, &self.bytes[..self.at]);
+        let _ = io::write(Fd::STDERR, self.bytes.get(..self.at).unwrap_or(&self.bytes));
     }
 }
 

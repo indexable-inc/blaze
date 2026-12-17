@@ -256,8 +256,9 @@ impl<'id, 'a> Tier<'id, 'a> {
         })
     }
 
-    fn state(&mut self, slot: SlotId) -> &mut State {
-        &mut self.slots.states_mut()[slot.index()]
+    fn state(&mut self, slot: SlotId) -> Result<&mut State, Error> {
+        let slots = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
+        self.slots.states_mut().get_mut(slot.index()).ok_or(Error::NoSlot { slot, slots })
     }
 
     /// The instance a slot past `Fast` runs: [`Tier::hot`] set it before the state left `Fast`.
@@ -275,14 +276,15 @@ impl<'id, 'a> Tier<'id, 'a> {
     ) -> Result<(), Error> {
         let slots = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
         let snapshot = self.snapshot;
-        let Some(state) = self.slots.states_mut().get_mut(slot.index()) else {
+        let (states, instances) = self.slots.columns_mut();
+        let Some((state, current)) = states.get_mut(slot.index()).zip(instances.get_mut(slot.index())) else {
             return Err(Error::NoSlot { slot, slots });
         };
         if *state != State::Fast {
             return Err(Error::Twice { slot });
         }
         *state = State::Queued { snapshot };
-        self.slots.instances_mut()[slot.index()] = Some(instance);
+        *current = Some(instance);
         self.queue.push_back(slot);
         self.pump(out)
     }
@@ -290,14 +292,14 @@ impl<'id, 'a> Tier<'id, 'a> {
     fn pump(&mut self, out: &mut GuardedVec<'_, Effect>) -> Result<(), Error> {
         while self.running < self.workers {
             let Some(slot) = self.queue.pop_front() else { break };
-            let State::Queued { snapshot } = *self.state(slot) else { continue };
+            let State::Queued { snapshot } = *self.state(slot)? else { continue };
             if snapshot < self.snapshot {
-                *self.state(slot) = State::Dropped;
+                *self.state(slot)? = State::Dropped;
                 out.push(Effect::Dropped { slot, snapshot });
                 continue;
             }
             let instance = self.instance(slot)?;
-            *self.state(slot) = State::Optimizing { snapshot };
+            *self.state(slot)? = State::Optimizing { snapshot };
             self.running += 1;
             out.push(Effect::Optimize(Job { slot, instance, snapshot }));
         }
@@ -314,7 +316,7 @@ impl<'id, 'a> Tier<'id, 'a> {
         }
         self.running -= 1;
         if snapshot < self.snapshot {
-            *self.state(slot) = State::Dropped;
+            *self.state(slot)? = State::Dropped;
             out.push(Effect::Dropped { slot, snapshot });
             return self.pump(out);
         }
@@ -333,13 +335,13 @@ impl<'id, 'a> Tier<'id, 'a> {
                 }
                 let code = optimized.code;
                 self.records.insert(slot, optimized);
-                *self.state(slot) = State::Optimized;
+                *self.state(slot)? = State::Optimized;
                 out.push(Effect::File { slot });
                 out.push(Effect::Publish { slot, code });
             }
             Ended::Need(keys) => {
                 if keys.is_empty() {
-                    *self.state(slot) = State::Failed;
+                    *self.state(slot)? = State::Failed;
                     self.pump(out)?;
                     return Err(Error::EmptyNeed { slot });
                 }
@@ -359,10 +361,10 @@ impl<'id, 'a> Tier<'id, 'a> {
                     }
                     left += 1;
                 }
-                *self.state(slot) = State::Blocked { snapshot, left };
+                *self.state(slot)? = State::Blocked { snapshot, left };
             }
             Ended::Failed(why) => {
-                *self.state(slot) = State::Failed;
+                *self.state(slot)? = State::Failed;
                 let error = CompileError { function: instance, slot, why };
                 out.push(Effect::Failed { slot, error });
             }
@@ -377,18 +379,18 @@ impl<'id, 'a> Tier<'id, 'a> {
             return Err(Error::NotNeeded { key });
         };
         for &slot in &jobs {
-            let State::Blocked { snapshot, left } = *self.state(slot) else { continue };
+            let State::Blocked { snapshot, left } = *self.state(slot)? else { continue };
             match result {
                 Err(why) => {
-                    *self.state(slot) = State::Failed;
+                    *self.state(slot)? = State::Failed;
                     let error = CompileError { function: self.instance(slot)?, slot, why };
                     out.push(Effect::Failed { slot, error });
                 }
                 Ok(()) if left > 1 => {
-                    *self.state(slot) = State::Blocked { snapshot, left: left - 1 };
+                    *self.state(slot)? = State::Blocked { snapshot, left: left - 1 };
                 }
                 Ok(()) => {
-                    *self.state(slot) = State::Queued { snapshot };
+                    *self.state(slot)? = State::Queued { snapshot };
                     self.queue.push_front(slot);
                 }
             }
@@ -403,10 +405,12 @@ impl<'id, 'a> Tier<'id, 'a> {
             return Err(Error::NotNewer { asked: snapshot, at: self.snapshot });
         }
         self.snapshot = snapshot;
+        let slots = u32::try_from(self.slots.len()).unwrap_or(u32::MAX);
         let states = self.slots.states_mut();
         for slot in self.queue.drain(..) {
-            if let State::Queued { .. } = states[slot.index()] {
-                states[slot.index()] = State::Dropped;
+            let state = states.get_mut(slot.index()).ok_or(Error::NoSlot { slot, slots })?;
+            if let State::Queued { .. } = *state {
+                *state = State::Dropped;
             }
         }
         Ok(())

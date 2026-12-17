@@ -176,20 +176,16 @@ impl SeedRange {
     /// The entry bytes of the range: `first`, then `end`, each a little-endian u64.
     pub fn to_bytes(self) -> [u8; SEARCHED_BYTES] {
         let mut out = [0; SEARCHED_BYTES];
-        out[..8].copy_from_slice(&self.first.to_le_bytes());
-        out[8..].copy_from_slice(&self.end.to_le_bytes());
+        let (first, end) = out.split_at_mut(8);
+        first.copy_from_slice(&self.first.to_le_bytes());
+        end.copy_from_slice(&self.end.to_le_bytes());
         out
     }
 
     fn of_bytes(bytes: &[u8]) -> Option<SeedRange> {
-        if bytes.len() != SEARCHED_BYTES {
-            return None;
-        }
-        let mut first = [0; 8];
-        let mut end = [0; 8];
-        first.copy_from_slice(&bytes[..8]);
-        end.copy_from_slice(&bytes[8..]);
-        let range = SeedRange { first: u64::from_le_bytes(first), end: u64::from_le_bytes(end) };
+        let (first, end) = bytes.split_first_chunk::<8>()?;
+        let (end, []) = end.split_first_chunk::<8>()? else { return None };
+        let range = SeedRange { first: u64::from_le_bytes(*first), end: u64::from_le_bytes(*end) };
         (range.first < range.end).then_some(range)
     }
 }
@@ -314,6 +310,8 @@ pub fn encode<A: Allocator>(rec: &TapesRecord<'_>, out: &mut Vec<u8, A>) -> Resu
     if path.len() > MOST_PATH {
         return Err(TapesError::Path { problem: PathProblem::TooLong { len: path.len() } });
     }
+    let count = u32::try_from(rec.tapes.len()).map_err(|_| TapesError::Count { kind: rec.kind, count: rec.tapes.len() })?;
+    let path_len = u32::try_from(path.len()).map_err(|_| TapesError::Path { problem: PathProblem::TooLong { len: path.len() } })?;
     let mut size = HEADER + path.len();
     for (tape, entry) in rec.tapes.iter().enumerate() {
         if entry.tape.len() > MOST_TAPE_BYTES {
@@ -329,18 +327,23 @@ pub fn encode<A: Allocator>(rec: &TapesRecord<'_>, out: &mut Vec<u8, A>) -> Resu
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.push(rec.kind.byte());
     out.extend_from_slice(&[0; 3]);
-    out.extend_from_slice(&(rec.tapes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(&rec.test.0);
     out.extend_from_slice(&rec.address.0);
-    out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+    out.extend_from_slice(&path_len.to_le_bytes());
     out.extend_from_slice(&[0; 4]);
     out.extend_from_slice(path);
-    for entry in rec.tapes {
+    for (tape, entry) in rec.tapes.iter().enumerate() {
+        let Ok(len) = u32::try_from(entry.tape.len()) else {
+            out.truncate(start);
+            return Err(TapesError::TapeTooLong { tape, len: entry.tape.len() });
+        };
         out.extend_from_slice(&entry.primitives.to_le_bytes());
-        out.extend_from_slice(&(entry.tape.len() as u32).to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(entry.tape);
     }
-    if let Err(error) = open(&out[start..]) {
+    let appended = out.as_slice().get(start..).ok_or(TapesError::Cut { field: Field::Header, len: out.len() });
+    if let Err(error) = appended.and_then(open) {
         out.truncate(start);
         return Err(error);
     }
@@ -362,57 +365,45 @@ pub struct TapesView<'r> {
 /// Checks the header, the path, every entry's length, its bytes against its kind and the order
 /// of the entries, ONCE; every read of the view then checks nothing (rule 74).
 pub fn open(bytes: &[u8]) -> Result<TapesView<'_>, TapesError> {
-    if bytes.len() < MAGIC.len() || bytes[..MAGIC.len()] != MAGIC {
+    if !bytes.starts_with(&MAGIC) {
         return Err(TapesError::NotThisRecord);
     }
-    if bytes.len() < HEADER {
-        return Err(TapesError::Cut { field: Field::Header, len: bytes.len() });
-    }
-    let version = le32(bytes, 4);
+    let cut = |field| TapesError::Cut { field, len: bytes.len() };
+    let (header, payload) = bytes.split_first_chunk::<HEADER>().ok_or_else(|| cut(Field::Header))?;
+    let version = le32(header, 4);
     if version != VERSION {
         return Err(TapesError::Version { found: version });
     }
-    let Some(kind) = TapeKind::of_byte(bytes[KIND_AT]) else {
-        return Err(TapesError::Kind { byte: bytes[KIND_AT] });
-    };
+    let &byte = header.get(KIND_AT).ok_or_else(|| cut(Field::Header))?;
+    let kind = TapeKind::of_byte(byte).ok_or(TapesError::Kind { byte })?;
     for at in (KIND_AT + 1..COUNT_AT).chain(PATH_LEN_AT + 4..HEADER) {
-        if bytes[at] != 0 {
+        if *header.get(at).ok_or_else(|| cut(Field::Header))? != 0 {
             return Err(TapesError::Padding { at });
         }
     }
-    let count = le32(bytes, COUNT_AT) as usize;
+    let count = le32(header, COUNT_AT) as usize;
     let (least, most) = kind.counts();
     if !(least..=most).contains(&count) {
         return Err(TapesError::Count { kind, count });
     }
-    let mut test = [0; 32];
-    test.copy_from_slice(&bytes[TEST_AT..TEST_AT + 32]);
-    let mut address = [0; 32];
-    address.copy_from_slice(&bytes[ADDRESS_AT..ADDRESS_AT + 32]);
-    let path_len = le32(bytes, PATH_LEN_AT) as usize;
+    let test = crate::head::word(header, TEST_AT);
+    let address = crate::head::word(header, ADDRESS_AT);
+    let path_len = le32(header, PATH_LEN_AT) as usize;
     if path_len > MOST_PATH {
         return Err(TapesError::Path { problem: PathProblem::TooLong { len: path_len } });
     }
-    if bytes.len() - HEADER < path_len {
-        return Err(TapesError::Cut { field: Field::Path, len: bytes.len() });
-    }
-    let path = test_path(&bytes[HEADER..HEADER + path_len])?;
-    let entries_at = HEADER + path_len;
-    let mut at = entries_at;
+    let (path_bytes, entries) = payload.split_at_checked(path_len).ok_or_else(|| cut(Field::Path))?;
+    let path = test_path(path_bytes)?;
+    let mut rest = entries;
     let mut before: Option<&[u8]> = None;
     for tape in 0..count {
-        if bytes.len() - at < ENTRY_HEAD {
-            return Err(TapesError::Cut { field: Field::EntryHead { tape }, len: bytes.len() });
-        }
-        let len = le32(bytes, at + 4) as usize;
+        let (entry, tail) = rest.split_first_chunk::<ENTRY_HEAD>().ok_or_else(|| cut(Field::EntryHead { tape }))?;
+        let len = le32(entry, 4) as usize;
         if len > MOST_TAPE_BYTES {
             return Err(TapesError::TapeTooLong { tape, len });
         }
-        at += ENTRY_HEAD;
-        if bytes.len() - at < len {
-            return Err(TapesError::Cut { field: Field::EntryBytes { tape }, len: bytes.len() });
-        }
-        let body = &bytes[at..at + len];
+        let (body, next) = tail.split_at_checked(len).ok_or_else(|| cut(Field::EntryBytes { tape }))?;
+        rest = next;
         match kind {
             TapeKind::Searched => {
                 if SeedRange::of_bytes(body).is_none() {
@@ -427,12 +418,11 @@ pub fn open(bytes: &[u8]) -> Result<TapesView<'_>, TapesError> {
             return Err(TapesError::Order { tape });
         }
         before = Some(body);
-        at += len;
     }
-    if at != bytes.len() {
-        return Err(TapesError::Trailing { end: at, len: bytes.len() });
+    if !rest.is_empty() {
+        return Err(TapesError::Trailing { end: bytes.len() - rest.len(), len: bytes.len() });
     }
-    Ok(TapesView { kind, test: TestId(test), address: Address(address), path, count, entries: &bytes[entries_at..] })
+    Ok(TapesView { kind, test: TestId(test), address: Address(address), path, count, entries })
 }
 
 impl<'r> TapesView<'r> {
@@ -508,11 +498,12 @@ impl<'r> Iterator for Entries<'r> {
         if self.left == 0 {
             return None;
         }
+        let (entry, tail) = self.bytes.split_first_chunk::<ENTRY_HEAD>()?;
+        let primitives = le32(entry, 0);
+        let len = le32(entry, 4) as usize;
+        let (tape, next) = tail.split_at_checked(len)?;
+        self.bytes = next;
         self.left -= 1;
-        let primitives = le32(self.bytes, 0);
-        let len = le32(self.bytes, 4) as usize;
-        let tape = &self.bytes[ENTRY_HEAD..ENTRY_HEAD + len];
-        self.bytes = &self.bytes[ENTRY_HEAD + len..];
         Some(Entry { primitives, tape })
     }
 
@@ -525,8 +516,8 @@ impl ExactSizeIterator for Entries<'_> {}
 
 /// `Ok` when every byte is in text.rs's alphabet; else the first other byte and where it is.
 fn tape_text(bytes: &[u8]) -> Result<(), (usize, u8)> {
-    match bytes.iter().position(|b| !(b.is_ascii_digit() || *b == b' ' || *b == b'*')) {
-        Some(at) => Err((at, bytes[at])),
+    match bytes.iter().copied().enumerate().find(|&(_, b)| !(b.is_ascii_digit() || b == b' ' || b == b'*')) {
+        Some((at, byte)) => Err((at, byte)),
         None => Ok(()),
     }
 }

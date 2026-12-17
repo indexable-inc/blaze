@@ -68,18 +68,22 @@ mod encode {
     pub(super) const ADR_X16_HERE: u32 = 0x1000_0010;
 
     /// `ldr x<reg>, <this instruction + delta>`: `delta` is a multiple of 4 within 1 MiB.
-    pub(super) const fn ldr_literal(reg: u32, delta: i64) -> u32 {
-        0x5800_0000 | ((((delta >> 2) as u32) & 0x7_ffff) << 5) | reg
+    pub(super) const fn ldr_literal(reg: u32, delta: u32) -> u32 {
+        0x5800_0000 | (((delta >> 2) & 0x7_ffff) << 5) | reg
     }
 
     /// `cbnz x<reg>, <this instruction + delta>`.
-    pub(super) const fn cbnz(reg: u32, delta: i64) -> u32 {
-        0xb500_0000 | ((((delta >> 2) as u32) & 0x7_ffff) << 5) | reg
+    pub(super) const fn cbnz(reg: u32, delta: u32) -> u32 {
+        0xb500_0000 | (((delta >> 2) & 0x7_ffff) << 5) | reg
     }
+}
 
-    /// `b <this instruction + delta>`: `delta` is a multiple of 4 within 128 MiB.
-    pub(super) const fn b(delta: i64) -> u32 {
-        0x1400_0000 | (((delta >> 2) as u32) & 0x03ff_ffff)
+/// Emit complete AArch64 words before any inline literals.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn emit<const N: usize, const M: usize>(code: &[u32; N], into: &mut [u8; M]) {
+    const { assert!(N <= M / 4) };
+    for (chunk, word) in into.chunks_exact_mut(4).zip(code) {
+        chunk.copy_from_slice(&word.to_le_bytes());
     }
 }
 
@@ -105,9 +109,7 @@ pub fn gate_entry(at: u64, flag: u64, old: u64, new: u64) -> Result<[u8; 40], Ou
         BR_X16,                                     // 20: br   x16
     ];
     let mut bytes = [0; 40];
-    for (index, word) in code.iter().enumerate() {
-        bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
-    }
+    emit(&code, &mut bytes);
     bytes[24..32].copy_from_slice(&old.to_le_bytes());
     bytes[32..40].copy_from_slice(&new.to_le_bytes());
     Ok(bytes)
@@ -160,9 +162,7 @@ pub fn thunk(at: u64, word: u64) -> Result<[u8; THUNK], OutOfReach> {
     let address = add_lo12(ADD_X16_X16, word);
     let code = [page, address, LDAR_X16_X16, BR_X16];
     let mut bytes = [0; THUNK];
-    for (index, instruction) in code.iter().enumerate() {
-        bytes[index * 4..index * 4 + 4].copy_from_slice(&instruction.to_le_bytes());
-    }
+    emit(&code, &mut bytes);
     Ok(bytes)
 }
 
@@ -196,9 +196,7 @@ pub fn stub_head(context: u64, entry: u64) -> [u8; STUB_HEAD] {
         BR_X15,              // 12: br  x15
     ];
     let mut bytes = [0; STUB_HEAD];
-    for (index, word) in code.iter().enumerate() {
-        bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
-    }
+    emit(&code, &mut bytes);
     bytes[16..24].copy_from_slice(&context.to_le_bytes());
     bytes[24..32].copy_from_slice(&entry.to_le_bytes());
     bytes
@@ -208,7 +206,7 @@ pub fn stub_head(context: u64, entry: u64) -> [u8; STUB_HEAD] {
 /// `adr x16, .; b head`.
 #[cfg(target_arch = "aarch64")]
 pub fn stub(slot: u32) -> Result<[u8; STUB], OutOfReach> {
-    use encode::{ADR_X16_HERE, b};
+    use encode::ADR_X16_HERE;
 
     let at = STUB_HEAD as u64 + u64::from(slot) * STUB as u64;
     if at + 4 >= 1 << 27 {
@@ -216,7 +214,7 @@ pub fn stub(slot: u32) -> Result<[u8; STUB], OutOfReach> {
     }
     let mut bytes = [0; STUB];
     bytes[0..4].copy_from_slice(&ADR_X16_HERE.to_le_bytes());
-    bytes[4..8].copy_from_slice(&b(-(at as i64 + 4)).to_le_bytes());
+    bytes[4..8].copy_from_slice(&blaze_code::a64::b(at + 4, 0)?.to_le_bytes());
     Ok(bytes)
 }
 

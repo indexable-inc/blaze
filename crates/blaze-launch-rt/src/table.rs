@@ -242,8 +242,9 @@ impl Shared {
     #[cfg(unix)]
     pub(crate) fn add_bundle_cold(&mut self, slot: Slot, symbol: [u8; 32]) -> Result<(), RunModeError> {
         let cold = self.bundle_cold.as_mut().ok_or(RunModeError::BootImage { why: "missing bundle resolver context" })?;
-        cold.push((slot, symbol));
-        Ok(())
+        cold.try_push((slot, symbol)).map_err(|_| RunModeError::BootImage {
+            why: "cannot grow the bundle cold symbol table",
+        })
     }
 
     #[cfg(unix)]
@@ -264,13 +265,18 @@ impl Shared {
 
     /// Publishes a lazily loaded native library's initializer list so the waking mutator thread
     /// runs it once before executing the newly bound foreign function.
-    pub(crate) fn publish_lazy_inits(&self, loaded: crate::native_lib::Loaded) {
+    pub(crate) fn publish_lazy_inits(
+        &self,
+        loaded: crate::native_lib::Loaded,
+    ) -> Result<(), crate::native_lib::NativeError> {
         if loaded.inits == 0 {
-            return;
+            return Ok(());
         }
         // The launch protocol names one native library. Never mix a previous
         // list's count with a new address or lose the loader's record identity.
-        self.native_inits.set(loaded).expect("duplicate lazy native library publication");
+        self.native_inits.set(loaded).map_err(|duplicate| crate::native_lib::NativeError::Twice {
+            record: duplicate.record,
+        })
     }
 
     /// Only the initializer itself may resolve another stub before completion.
@@ -311,7 +317,7 @@ impl Shared {
             if observed == INIT_FAILED {
                 stop(slot, "a lazily loaded native library initializer failed");
             }
-            match stub_wait::wait_word("lazy native initializers", state, observed as u32, deadline, &clock) {
+            match stub_wait::wait_word("lazy native initializers", state, observed, deadline, &clock) {
                 Ok(Waited::Ready(())) => {}
                 Ok(Waited::Deadline) => {
                     if state.load(Ordering::Acquire) == observed {
@@ -428,7 +434,7 @@ impl Shared {
             let waited = stub_wait::wait_word(
                 "the launcher's control thread: its next event (table::Shared::wait)",
                 &self.bell,
-                rung as u32,
+                rung,
                 deadline,
                 &clock,
             );
@@ -452,7 +458,7 @@ impl Shared {
             match stub_wait::wait_word(
                 "the launcher's in-process control thread: its next event (table::Shared::wait_timeout)",
                 &self.bell,
-                rung as u32,
+                rung,
                 deadline,
                 &clock,
             ) {
@@ -502,7 +508,7 @@ impl Shared {
         let clock = Monotonic::new();
         let deadline = Deadline::after(clock.now(), timeout);
         while word.load(Ordering::Acquire) == before {
-            match stub_wait::wait_word(what, word, before as u32, deadline, &clock) {
+            match stub_wait::wait_word(what, word, before, deadline, &clock) {
                 Ok(Waited::Ready(())) => {}
                 Ok(Waited::Deadline) => return word.load(Ordering::Acquire) != before,
                 Err(err) => {
@@ -583,7 +589,7 @@ impl Shared {
         let epoch = self.epoch();
         let thread = Thread(self.threads.fetch_add(1, Ordering::Relaxed) + 1);
         self.send(Event::Thread(Told::Began { thread, epoch }));
-        Birth { shared: Some(Arc::clone(self)), thread }
+        Birth { shared: Arc::clone(self), thread }
     }
 }
 
@@ -743,37 +749,30 @@ impl Drop for ExitQuiesceGuard<'_> {
 
 /// A thread announced and not yet running. Dropped unused, it says the thread ended.
 pub struct Birth {
-    /// `None` once the thread began.
-    shared: Option<Arc<Shared>>,
+    shared: Arc<Shared>,
     thread: Thread,
 }
 
 impl Birth {
     /// Called on the new thread, first thing.
-    pub fn begin(mut self) -> Mutator {
+    pub fn begin(self) -> Mutator {
         let thread = self.thread;
         CURRENT.set(thread.0);
-        match self.shared.take() {
-            Some(shared) => Mutator { shared, thread, clear: Cell::new(None), here: PhantomData },
-            // `shared` is `Some` from `Shared::birth` until this call, which consumes `self`.
-            None => unreachable!("a birth begins once"),
-        }
+        Mutator { birth: self, clear: Cell::new(None), here: PhantomData }
     }
 }
 
 impl Drop for Birth {
     fn drop(&mut self) {
-        if let Some(shared) = self.shared.take() {
-            shared.send(Event::Thread(Told::Ended { thread: self.thread }));
-        }
+        self.shared.send(Event::Thread(Told::Ended { thread: self.thread }));
     }
 }
 
 /// A running program thread's side of the launcher. Not `Send`: a report is of the stack of
 /// the thread that makes it.
 pub struct Mutator {
-    shared: Arc<Shared>,
-    thread: Thread,
+    // Keep the announcement alive until after CURRENT is cleared.
+    birth: Birth,
     /// The epoch of the last report that was complete and had no frame in the area: until the
     /// epoch moves, another report could clear nothing more.
     clear: Cell<Option<u64>>,
@@ -782,34 +781,34 @@ pub struct Mutator {
 
 impl Mutator {
     pub fn thread(&self) -> Thread {
-        self.thread
+        self.birth.thread
     }
 
     pub fn shared(&self) -> &Arc<Shared> {
-        &self.shared
+        &self.birth.shared
     }
 
     /// A safepoint: when a batch waits, loads the epoch, walks this thread's stack and
     /// reports the frames in the code area. One load and a branch when nothing waits.
     pub fn safepoint(&self) {
-        if self.shared.waiting.load(Ordering::Relaxed) == 0 {
+        if self.birth.shared.waiting.load(Ordering::Relaxed) == 0 {
             return;
         }
         // The epoch first, the walk after: the report is of a stack as it was once every
         // store that unlinked what the epoch stamps was done.
-        let epoch = self.shared.epoch();
+        let epoch = self.birth.shared.epoch();
         if self.clear.get() == Some(epoch) {
             return;
         }
         // alloc: the frames found in the area, handed to the control thread; few, and only
         // while a batch waits.
         let mut frames = Vec::new();
-        let complete = walk(&self.shared.area, &mut frames);
+        let complete = walk(&self.birth.shared.area, &mut frames);
         if complete && frames.is_empty() {
             self.clear.set(Some(epoch));
         }
-        let thread = self.thread;
-        self.shared.send(Event::Thread(Told::Report { thread, epoch, frames, complete }));
+        let thread = self.birth.thread;
+        self.birth.shared.send(Event::Thread(Told::Report { thread, epoch, frames, complete }));
     }
 }
 
@@ -818,7 +817,6 @@ impl Drop for Mutator {
         // This may run in a destructor of the dying thread, after its thread-locals are
         // gone: nothing here may need one (`sys::Handoff`).
         CURRENT.set(0);
-        self.shared.send(Event::Thread(Told::Ended { thread: self.thread }));
     }
 }
 

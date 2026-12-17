@@ -260,7 +260,9 @@ impl<'a> Resources<'a> {
         match fd_link(target) {
             FdLink::Socket(inode) => {
                 if let Ok(at) = sockets.binary_search_by_key(&inode, |&(of, _)| of) {
-                    self.push_socket(sockets[at].1);
+                    if let Some((_, socket)) = sockets.get(at) {
+                        self.push_socket(*socket);
+                    }
                 }
             }
             FdLink::Path(path) => self.push_file(path),

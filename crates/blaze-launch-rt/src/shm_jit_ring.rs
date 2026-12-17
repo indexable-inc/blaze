@@ -176,7 +176,7 @@ pub struct ShmRingConfig {
     pub req_capacity: u32,
     /// Completion ring cell count (must be a power of two >= 2).
     pub done_capacity: u32,
-    /// Number of function slots tracked in the atomic pending bitset (`>= 1`).
+    /// Number of function slots tracked in the atomic pending bitset (1 to MOST_SLOTS).
     pub slot_count: u32,
 }
 
@@ -192,7 +192,7 @@ impl ShmRingConfig {
 /// Typed failure returned when creating, validating, or attaching a [`ShmPromoteRing`] (Rule 19).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ShmRingError {
-    /// Capacity must be a power of two >= 2.
+    /// Capacity exceeds the launcher slot limit or a ring length is not a power of two >= 2.
     InvalidCapacity { what: &'static str, value: u32 },
     /// `slot_count` must be >= 1.
     ZeroSlots,
@@ -218,7 +218,11 @@ impl fmt::Display for ShmRingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             ShmRingError::InvalidCapacity { what, value } => {
-                write!(f, "shm_jit_ring: {what} ({value}) must be a power of two >= 2")
+                if value > crate::run_mode::MOST_SLOTS {
+                    write!(f, "shm_jit_ring: {what} ({value}) exceeds {} launcher slots", crate::run_mode::MOST_SLOTS)
+                } else {
+                    write!(f, "shm_jit_ring: {what} ({value}) must be a power of two >= 2")
+                }
             }
             ShmRingError::ZeroSlots => {
                 write!(f, "shm_jit_ring: slot_count must be >= 1")
@@ -386,26 +390,9 @@ impl ReqFields<'_> {
     #[inline]
     fn write_req(&self, req: PromoteReq) {
         let slot_and_kind = u64::from(req.slot_idx) | (u64::from(req.kind.to_u8()) << 32);
-        let key_lo = u64::from_le_bytes([
-            req.item_key[0],
-            req.item_key[1],
-            req.item_key[2],
-            req.item_key[3],
-            req.item_key[4],
-            req.item_key[5],
-            req.item_key[6],
-            req.item_key[7],
-        ]);
-        let key_hi = u64::from_le_bytes([
-            req.item_key[8],
-            req.item_key[9],
-            req.item_key[10],
-            req.item_key[11],
-            req.item_key[12],
-            req.item_key[13],
-            req.item_key[14],
-            req.item_key[15],
-        ]);
+        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = req.item_key;
+        let key_lo = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+        let key_hi = u64::from_le_bytes([i, j, k, l, m, n, o, p]);
         self.slot_and_kind.store(slot_and_kind, Ordering::Relaxed);
         self.key_lo.store(key_lo, Ordering::Relaxed);
         self.key_hi.store(key_hi, Ordering::Relaxed);
@@ -414,15 +401,12 @@ impl ReqFields<'_> {
 
     #[inline]
     fn read_req(&self) -> Option<PromoteReq> {
-        let packed = self.slot_and_kind.load(Ordering::Relaxed).to_le_bytes();
-        let slot_idx = u32::from_le_bytes([packed[0], packed[1], packed[2], packed[3]]);
-        let kind = PromoteKind::from_u8(packed[4])?;
-        let lo = self.key_lo.load(Ordering::Relaxed).to_le_bytes();
-        let hi = self.key_hi.load(Ordering::Relaxed).to_le_bytes();
-        let item_key = [
-            lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7],
-            hi[0], hi[1], hi[2], hi[3], hi[4], hi[5], hi[6], hi[7],
-        ];
+        let [s0, s1, s2, s3, tag, ..] = self.slot_and_kind.load(Ordering::Relaxed).to_le_bytes();
+        let slot_idx = u32::from_le_bytes([s0, s1, s2, s3]);
+        let kind = PromoteKind::from_u8(tag)?;
+        let lo = u128::from(self.key_lo.load(Ordering::Relaxed));
+        let hi = u128::from(self.key_hi.load(Ordering::Relaxed));
+        let item_key = (lo | (hi << 64)).to_le_bytes();
         let priority_hits = self.priority_hits.load(Ordering::Relaxed);
         Some(PromoteReq { slot_idx, item_key, priority_hits, kind })
     }
@@ -470,9 +454,9 @@ impl DoneFields<'_> {
 
     #[inline]
     fn read_done(&self) -> PromoteDone {
-        let packed = self.slot_and_len.load(Ordering::Relaxed).to_le_bytes();
-        let slot_idx = u32::from_le_bytes([packed[0], packed[1], packed[2], packed[3]]);
-        let code_len = u32::from_le_bytes([packed[4], packed[5], packed[6], packed[7]]);
+        let [a, b, c, d, e, f, g, h] = self.slot_and_len.load(Ordering::Relaxed).to_le_bytes();
+        let slot_idx = u32::from_le_bytes([a, b, c, d]);
+        let code_len = u32::from_le_bytes([e, f, g, h]);
         let native_offset = self.native_offset.load(Ordering::Relaxed);
         let epoch = self.epoch.load(Ordering::Relaxed);
         PromoteDone { slot_idx, native_offset, code_len, epoch }
@@ -518,6 +502,17 @@ fn align_up_64(value: usize) -> Option<usize> {
 
 impl ShmRingLayout {
     fn compute(config: ShmRingConfig) -> Result<Self, ShmRingError> {
+        // There can be only one pending promotion per launcher slot. Bound both
+        // cell arrays and any dispatch tables derived from attached metadata.
+        for (what, value) in [
+            ("req_capacity", config.req_capacity),
+            ("done_capacity", config.done_capacity),
+            ("slot_count", config.slot_count),
+        ] {
+            if value > crate::run_mode::MOST_SLOTS {
+                return Err(ShmRingError::InvalidCapacity { what, value });
+            }
+        }
         if config.req_capacity < 2 || !config.req_capacity.is_power_of_two() {
             return Err(ShmRingError::InvalidCapacity {
                 what: "req_capacity",
@@ -710,8 +705,7 @@ impl ShmPromoteRing {
 
     #[inline]
     fn req_fields(&self, pos: u64) -> ReqFields<'_> {
-        let index = usize::try_from(pos & u64::from(self.req_capacity() - 1))
-            .expect("request index bounded by mapped capacity");
+        let index = usize::from_ne_bytes((pos & u64::from(self.req_capacity() - 1)).to_ne_bytes());
         // SAFETY: The mask bounds index below the checked capacity. The aligned
         // array fits the live mapping, and publication initialized each atomic.
         // Project directly from the raw pointer to borrow only individual atomics.
@@ -730,8 +724,7 @@ impl ShmPromoteRing {
 
     #[inline]
     fn done_fields(&self, pos: u64) -> DoneFields<'_> {
-        let index = usize::try_from(pos & u64::from(self.done_capacity() - 1))
-            .expect("completion index bounded by mapped capacity");
+        let index = usize::from_ne_bytes((pos & u64::from(self.done_capacity() - 1)).to_ne_bytes());
         // SAFETY: The mask bounds index below the checked capacity. The aligned
         // array fits the live mapping, and publication initialized each atomic.
         // Project directly from the raw pointer to borrow only individual atomics.
@@ -1064,6 +1057,21 @@ impl ShmPromoteRing {
         native_base: usize,
         max_drain: usize,
         mut before_swap: impl FnMut(PromoteDone, usize),
+        after_swap: impl FnMut(PromoteDone, usize),
+    ) -> DrainReport {
+        self.drain_checked(slot_table, native_base, max_drain, |done, addr| {
+            before_swap(done, addr);
+            true
+        }, after_swap)
+    }
+
+    /// Reject completions without publishing an address if metadata cannot be installed.
+    pub(crate) fn drain_checked(
+        &self,
+        slot_table: &[AtomicUsize],
+        native_base: usize,
+        max_drain: usize,
+        mut before_swap: impl FnMut(PromoteDone, usize) -> bool,
         mut after_swap: impl FnMut(PromoteDone, usize),
     ) -> DrainReport {
         let header = self.header();
@@ -1081,8 +1089,8 @@ impl ShmPromoteRing {
             });
 
             match (slot, native_addr) {
-                (Some(slot_word), Some(addr)) if done.slot_idx < self.slot_count() && addr != 0 && done.code_len > 0 => {
-                    before_swap(done, addr);
+                (Some(slot_word), Some(addr)) if done.slot_idx < self.slot_count()
+                    && addr != 0 && done.code_len > 0 && before_swap(done, addr) => {
                     // Release (`STLR` on AArch64): publishes the compiled native machine code
                     // (synchronized via `Acquire` on `DoneCell::seq`) and `before_swap` metadata
                     // before any mutator thread's `Acquire` load of `slot_word` observes `addr`.

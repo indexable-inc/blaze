@@ -44,7 +44,7 @@ const LIVE: u32 = 2;
 const NO_TIMER: u64 = u64::MAX;
 
 fn encode_timer(timer: TimerId) -> u64 {
-    u64::from(timer.0 as u32)
+    u64::from(timer.0.cast_unsigned())
 }
 
 /// The started table, its type erased; set once by [`Table::start`] from a `&'static Table<A>`,
@@ -152,7 +152,7 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
         let me = ptr::from_ref(self).cast_mut().cast::<()>();
         let handler: unsafe extern "C" fn(c_int, *mut signal::siginfo_t, *mut c_void) = on_tick::<A>;
         let action = signal::sigaction {
-            sa_sigaction: handler as usize,
+            sa_sigaction: (handler as *const ()).expose_provenance(),
             sa_flags: signal::SA_SIGINFO | signal::SA_RESTART | signal::SA_ONSTACK,
             ..signal::sigaction::DEFAULT
         };
@@ -189,7 +189,7 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
             }
             true
         }) else {
-            return Err(SampleError::Full { capacity: self.slots.len() as u32 });
+            return Err(self.slots.full());
         };
         let generation = slot.generation.load(Ordering::Relaxed) + 1;
         slot.generation.store(generation, Ordering::Relaxed);
@@ -212,7 +212,7 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
     /// Makes and arms the calling thread's timer for this registration.
     fn arm(&self, payload: usize, slot: &Slot<A>, tid: u32) -> Result<bool, SampleError> {
         let index = slot.index.load(Ordering::Relaxed);
-        let timer = timer_create_thread_cpu(self.signal as u32, tid as i32, payload)
+        let timer = timer_create_thread_cpu(self.signal.cast_unsigned(), tid.cast_signed(), payload)
             .map_err(|error| SampleError::Kernel { call: "timer_create", code: i32::from(error.raw()), thread: index })?;
         let period = Timespec::from_duration(core::time::Duration::from_nanos(self.plan.period_ns));
         self.arm_with(slot, timer, |id| timer_settime(id, period), timer_delete)
@@ -310,7 +310,10 @@ fn take_and_delete_with<A: Allocator>(
         return Ok(());
     }
     let index = slot.index.load(Ordering::Relaxed);
-    delete_with(TimerId(timer as i32), index, delete)
+    let id = u32::try_from(timer).map_err(|_| SampleError::Kernel {
+        call: "invalid timer id", code: i32::from(Errno::Inval.raw()), thread: index,
+    })?;
+    delete_with(TimerId(id.cast_signed()), index, delete)
 }
 
 fn delete_with(
@@ -324,7 +327,7 @@ fn delete_with(
 
 /// The calling thread's kernel id. A system call: async-signal-safe.
 fn gettid() -> u32 {
-    blaze_sys::linux::sample::gettid() as u32
+    blaze_sys::linux::sample::gettid().cast_unsigned()
 }
 
 // SAFETY: only the kernel calls this handler, registered by Table<A>::start
@@ -358,7 +361,7 @@ unsafe extern "C" fn on_tick<A: Allocator + Clone + Sync + 'static>(
         // End either sees our pin and drains it or we see the changed
         // phase/generation. Never spend a new registration's budget.
         if slot.phase.load(Ordering::SeqCst) != LIVE
-            || slot.generation.load(Ordering::Relaxed) != (payload >> 32) as u32
+            || u64::from(slot.generation.load(Ordering::Relaxed)) != (payload >> 32) as u64
             || slot.tid.load(Ordering::Relaxed) != gettid()
             || slot.budget.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_err()
         {

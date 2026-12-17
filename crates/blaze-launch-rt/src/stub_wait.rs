@@ -45,10 +45,8 @@ use blaze_check::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use core::{num::NonZeroU32, ptr, time::Duration};
 
-use blaze_core::wait::{Clock, Deadline};
-#[cfg(not(blaze_check))]
-use blaze_core::wait::Waited;
-#[cfg(all(unix, not(blaze_check)))]
+use blaze_core::wait::{Clock, Deadline, Waited};
+#[cfg(unix)]
 use blaze_core::wait::{wait_shared, wake_shared};
 #[cfg(unix)]
 use blaze_sys::Fd;
@@ -60,7 +58,6 @@ use blaze_sys::posix::signal::exit_now;
 use crate::sys::SysError;
 
 /// The error of [`wait_word`] on Unix (`blaze_core::wait::WaitError`) or Windows (`WinError`).
-#[cfg(not(blaze_check))]
 pub(crate) struct WordWaitError {
     #[cfg(unix)]
     inner: blaze_core::wait::WaitError,
@@ -70,7 +67,6 @@ pub(crate) struct WordWaitError {
     win: blaze_sys::windows::WinError,
 }
 
-#[cfg(not(blaze_check))]
 impl WordWaitError {
     pub(crate) fn raw_os_error(&self) -> Option<i32> {
         #[cfg(unix)]
@@ -84,7 +80,6 @@ impl WordWaitError {
     }
 }
 
-#[cfg(not(blaze_check))]
 impl core::fmt::Display for WordWaitError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         #[cfg(unix)]
@@ -98,26 +93,27 @@ impl core::fmt::Display for WordWaitError {
     }
 }
 
-/// Waits on the low 32 bits of `word` while equal to `expected`, bounded by `deadline` on `clock`.
-/// Unix delegates to `blaze_core::wait::wait_shared`; Windows uses `WaitOnAddress`.
-#[cfg(not(blaze_check))]
+/// Unix compares the low 32 bits in `wait_shared`. Windows compares the full word in
+/// `WaitOnAddress`. Table bells remain native atomics even when modelling the ring.
 pub(crate) fn wait_word(
     what: &'static str,
-    word: &AtomicU64,
-    expected: u32,
+    word: &core::sync::atomic::AtomicU64,
+    expected: u64,
     deadline: Deadline,
     clock: &impl Clock,
 ) -> Result<Waited<()>, WordWaitError> {
     #[cfg(unix)]
     {
+        let [a, b, c, d, ..] = expected.to_le_bytes();
+        let expected = u32::from_le_bytes([a, b, c, d]);
         wait_shared(what, word, expected, deadline, clock).map_err(|inner| WordWaitError { inner })
     }
     #[cfg(windows)]
     {
         // Match the width of concurrent atomic stores. A change in either half between
         // this load and the kernel comparison is a valid early wake.
-        let observed = word.load(Ordering::Acquire);
-        if observed as u32 != expected {
+        let observed = word.load(core::sync::atomic::Ordering::Acquire);
+        if observed != expected {
             return Ok(Waited::Ready(()));
         }
         let left = deadline.left(clock.now());
@@ -149,8 +145,7 @@ pub(crate) fn wait_word(
 }
 
 /// Wakes threads parked in [`wait_word`] on `word`.
-#[cfg(not(blaze_check))]
-pub(crate) fn wake_word(word: &AtomicU64) {
+pub(crate) fn wake_word(word: &core::sync::atomic::AtomicU64) {
     #[cfg(unix)]
     wake_shared(word);
     #[cfg(windows)]
@@ -278,7 +273,10 @@ impl Ring {
     /// The cell of position `pos`.
     fn cell(&self, pos: u64) -> &Cell {
         // `capacity` is not zero (a `NonZeroU32` of rows), and the remainder is below it.
-        &self.cells[(pos % self.capacity()) as usize]
+        match self.cells.get((pos % self.capacity()) as usize) {
+            Some(cell) => cell,
+            None => Line::new().text("blaze: invalid waiter ring position ").number(pos).text("\n").stop(),
+        }
     }
 
     fn push(&self, row: u32) -> Result<(), RingRefused> {
@@ -291,7 +289,7 @@ impl Ring {
             }
             let cell = self.cell(pos);
             let seq = cell.confirm_sequence(pos, cell.seq.load(Ordering::Acquire));
-            match (seq as i64).wrapping_sub(pos as i64) {
+            match seq.wrapping_sub(pos).cast_signed() {
                 0 => match self.tail.compare_exchange_weak(pos, pos + 1, Ordering::Relaxed, Ordering::Relaxed) {
                     Ok(_) => {
                         cell.row.store(row, Ordering::Relaxed);
@@ -320,7 +318,7 @@ impl Ring {
             }
             let cell = self.cell(pos);
             let seq = cell.seq.load(Ordering::Acquire);
-            match (seq as i64).wrapping_sub(pos.wrapping_add(1) as i64) {
+            match seq.wrapping_sub(pos.wrapping_add(1)).cast_signed() {
                 0 => match self.head.compare_exchange_weak(pos, pos + 1, Ordering::Relaxed, Ordering::Relaxed) {
                     Ok(_) => {
                         let row = cell.row.load(Ordering::Relaxed);
@@ -437,6 +435,7 @@ pub(crate) enum Plant {
 
 /// The rows and the ring: see the module's documentation.
 pub struct Waiters {
+    most: NonZeroU32,
     rows: Mapped<Row>,
     next_probe: AtomicU32,
     ring: Ring,
@@ -507,6 +506,7 @@ impl Waiters {
         let rows = Mapped(ptr::NonNull::slice_from_raw_parts(rows, count));
         let cells = Mapped(ptr::NonNull::slice_from_raw_parts(cells, count));
         Ok(Waiters {
+            most,
             rows,
             next_probe: AtomicU32::new(0),
             ring: Ring { cells, head: AtomicU64::new(0), tail: AtomicU64::new(0) },
@@ -516,7 +516,7 @@ impl Waiters {
     /// How many rows there are: `most_waiters`.
     pub fn most(&self) -> u32 {
         // At most a `NonZeroU32`'s value (`reserve`).
-        self.rows.len() as u32
+        self.most.get()
     }
 
     /// Claims a free row for a thread that waits for `slot`'s code, writes the slot and the
@@ -535,15 +535,13 @@ impl Waiters {
         let full = Full { slot, most: self.most() };
         // Spread a burst across distinct cache lines instead of contending on
         // every occupied prefix. The ticket is only a hint, even when it wraps.
-        let start = self.next_probe.fetch_add(1, Ordering::Relaxed) as usize % self.rows.len();
-        for index in (start..self.rows.len()).chain(0..start) {
-            let row = &self.rows[index];
+        let start = self.next_probe.fetch_add(1, Ordering::Relaxed) % full.most;
+        for index in (start..full.most).chain(0..start) {
+            let row = self.row(index);
             // Acquire: the row's last holder released it after reading its answer.
             if row.state.compare_exchange(FREE, WAITING, Ordering::Acquire, Ordering::Relaxed).is_err() {
                 continue;
             }
-            // Below `most`, a `u32`.
-            let index = index as u32;
             let pushed = match plant {
                 Plant::None => {
                     row.slot.store(slot, Ordering::Relaxed);
@@ -600,9 +598,7 @@ impl Waiters {
             if state != WAITING {
                 return Ok(answered(row, state));
             }
-            const WAITING_U32: u32 = 1;
-            const { assert!(WAITING == 1); }
-            match wait_word(WHAT, &at.state, WAITING_U32, deadline, clock) {
+            match wait_word(WHAT, &at.state, WAITING, deadline, clock) {
                 // Woken, or the word moved: look again.
                 Ok(Waited::Ready(())) => {}
                 Ok(Waited::Deadline) => {
@@ -759,12 +755,13 @@ impl Line {
 
     pub(crate) fn text(&mut self, text: &str) -> &mut Line {
         for &byte in text.as_bytes() {
-            if self.len == self.bytes.len() {
-                let end = self.bytes.len() - 4;
-                self.bytes[end..].copy_from_slice(b"...\n");
+            let Some(out) = self.bytes.get_mut(self.len) else {
+                if let Some(end) = self.bytes.last_chunk_mut::<4>() {
+                    *end = *b"...\n";
+                }
                 break;
-            }
-            self.bytes[self.len] = byte;
+            };
+            *out = byte;
             self.len += 1;
         }
         self
@@ -772,19 +769,19 @@ impl Line {
 
     pub(crate) fn number(&mut self, value: u64) -> &mut Line {
         let mut digits = [0u8; 20];
-        let mut at = digits.len();
         let mut left = value;
-        loop {
-            at -= 1;
-            digits[at] = b'0' + (left % 10) as u8;
+        for digit in digits.iter_mut().rev() {
+            let [units, ..] = (left % 10).to_le_bytes();
+            *digit = b'0' + units;
             left /= 10;
             if left == 0 {
                 break;
             }
         }
-        // The digits are ASCII.
-        let text = core::str::from_utf8(&digits[at..]).unwrap_or("?");
-        self.text(text)
+        for &digit in digits.iter().skip_while(|&&d| d == 0) {
+            self.text(char::from(digit).encode_utf8(&mut [0; 4]));
+        }
+        self
     }
 
     /// Writes the line to descriptor 2 and ends the process with status 101.

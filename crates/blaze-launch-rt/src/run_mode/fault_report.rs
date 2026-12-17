@@ -127,7 +127,9 @@ pub(crate) fn note_in_reservation(row: Row, is_hot: bool) {
         crate::symbolize::JitCodeTier::Tier1
     };
     let mut item_key = [0u8; 16];
-    item_key.copy_from_slice(&row.symbol[..16]);
+    for (dest, &byte) in item_key.iter_mut().zip(&row.symbol) {
+        *dest = byte;
+    }
     let sym = crate::symbolize::fallback_symbol_name(&row.symbol);
 
     let entry = crate::symbolize::JitCodeEntry {
@@ -190,8 +192,8 @@ static WRITER: blaze_core::lock::Lock<()> = blaze_core::lock::Lock::unrecorded("
 // SAFETY: the control thread supplies the initial region boundaries before guest execution.
 pub unsafe fn install(regions: Regions) -> Result<(), RunModeError> {
     let _writer = WRITER.lock();
-    for (i, edge) in regions.edges.iter().enumerate() {
-        EDGES[i].store(*edge, Ordering::Relaxed);
+    for (dest, &edge) in EDGES.iter().zip(&regions.edges) {
+        dest.store(edge, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -278,8 +280,8 @@ static DROPPED: AtomicUsize = AtomicUsize::new(0);
 /// The signals reported, and the action each had before [`install`]: its handler word and
 /// flags. A one-shot handler is consumed atomically on the first forwarded delivery.
 const SIGNALS: [c_int; 4] = [os::SIGSEGV, os::SIGBUS, os::SIGILL, os::SIGTRAP];
-static PREVIOUS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
-static PREVIOUS_FLAGS: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+static PREVIOUS: [AtomicUsize; SIGNALS.len()] = [const { AtomicUsize::new(0) }; SIGNALS.len()];
+static PREVIOUS_FLAGS: [AtomicI32; SIGNALS.len()] = [const { AtomicI32::new(0) }; SIGNALS.len()];
 
 /// Initializes one off-stack [`Scratch`] in place at `ptr` (caller guarantees `ptr` points to
 /// properly aligned, writable, unaliased memory of at least `size_of::<Scratch>()` bytes).
@@ -320,8 +322,8 @@ pub unsafe fn install(regions: Regions) -> Result<(), RunModeError> {
     let seq = EDGE_SEQ.load(Ordering::Relaxed);
     EDGE_SEQ.store(seq.wrapping_add(1), Ordering::Relaxed);
     fence(Ordering::Release);
-    for (i, edge) in regions.edges.iter().enumerate() {
-        EDGES[i].store(*edge, Ordering::Relaxed);
+    for (dest, &edge) in EDGES.iter().zip(&regions.edges) {
+        dest.store(edge, Ordering::Relaxed);
     }
     EDGE_SEQ.store(seq.wrapping_add(2), Ordering::Release);
     // Never chain on_signal to itself or pair an old COUNT with a fresh mapping. Retain
@@ -342,12 +344,12 @@ fn install_once() -> Result<(), RunModeError> {
     unsafe { init_scratch(rows.as_ptr().add(SCRATCH_OFFSET).cast::<Scratch>()) };
     // Release: a handler that acquires the table's pointer sees the edges and initialized scratch.
     ROWS.store(rows.as_ptr().cast(), Ordering::Release);
-    for (i, &sig) in SIGNALS.iter().enumerate() {
+    for ((&sig, previous), flags) in SIGNALS.iter().zip(&PREVIOUS).zip(&PREVIOUS_FLAGS) {
         let before = os::get_action(sig).map_err(|error| RunModeError::Sys(crate::sys::SysError {
             call: "sigaction (reading an action before the crash report)", errno: i32::from(error.raw()), at: 0, len: 0,
         }))?;
-        PREVIOUS_FLAGS[i].store(before.sa_flags as usize, Ordering::Relaxed);
-        PREVIOUS[i].store(before.sa_sigaction, Ordering::Release);
+        flags.store(before.sa_flags, Ordering::Relaxed);
+        previous.store(before.sa_sigaction, Ordering::Release);
         let mut ours = os::sigaction::DEFAULT;
         ours.sa_sigaction = on_signal as unsafe extern "C" fn(c_int, *mut SignalInfo, *mut c_void) as sighandler_t;
         // SA_ONSTACK: a thread with an alternate stack (the launcher's std gives its threads
@@ -445,8 +447,8 @@ fn report_fault(struck: Struck, state: Option<Regs>) {
 fn write_fallback(struck: Struck, state: Option<Regs>, placed: &[Row], why: &'static str) {
     let seq = EDGE_SEQ.load(Ordering::Acquire);
     let mut edges = [0u64; REGION_NAMES.len() + 1];
-    for (i, edge) in EDGES.iter().enumerate() {
-        edges[i] = edge.load(Ordering::Relaxed);
+    for (dest, edge) in edges.iter_mut().zip(&EDGES) {
+        *dest = edge.load(Ordering::Relaxed);
     }
     // Reading any new edge pairs the fences, forcing the recheck to see at
     // least the odd claim. Never wait for an interrupted writer to resume.
@@ -456,13 +458,13 @@ fn write_fallback(struck: Struck, state: Option<Regs>, placed: &[Row], why: &'st
     }
     let mut line = Line::new();
     report_with_regs(&mut line, struck, state, placed, &Regions { edges }, DROPPED.load(Ordering::Relaxed));
-    let _ = io::write(Fd::STDERR, &line.bytes[..line.at]);
+    let _ = io::write(Fd::STDERR, line.text());
     write_symbolized_fallback(struck, state.as_ref());
     line.at = 0;
     line.put(b"blaze run: (the parent was not told where: ");
     line.put(why.as_bytes());
     line.put(b")\n");
-    let _ = io::write(Fd::STDERR, &line.bytes[..line.at]);
+    let _ = io::write(Fd::STDERR, line.text());
 }
 
 /// Signal-safe symbolized backtrace, fault classification, and stack-overflow root-cause blame
@@ -513,8 +515,9 @@ fn write_symbolized_fallback(struck: Struck, state: Option<&Regs>) {
         fault_sp,
         stack_bounds: classify_bounds,
     };
-    let analysis = analyze_crash_frames(&frames[..walked.len], walked.stop, table, classify);
-    emit_symbolized_report(&frames[..walked.len], &analysis, table);
+    let walked_frames = frames.get(..walked.len).unwrap_or(&frames);
+    let analysis = analyze_crash_frames(walked_frames, walked.stop, table, classify);
+    emit_symbolized_report(walked_frames, &analysis, table);
 }
 
 /// Separate `#[inline(never)]` frame for formatting the 2 KiB stderr buffer so it never overlaps
@@ -529,7 +532,7 @@ fn emit_symbolized_report(
     let mut out = [0u8; SIGNAL_REPORT_BUF];
     let n = crate::symbolize::format_crash_report(frames, analysis, table, &mut out);
     if n > 0 {
-        _ = io::write(Fd::STDERR, &out[..n]);
+        _ = io::write(Fd::STDERR, out.get(..n).unwrap_or(&out));
     }
 }
 
@@ -646,6 +649,9 @@ pub fn hold_channel() -> Result<ChannelHeld, RunModeError> {
 /// An interrupted owner cannot release the socket until its handler returns.
 /// Only wait for a different writer, which can still make progress.
 fn take_channel() -> Result<ChannelHeld, (&'static str, Errno)> {
+    #[cfg(target_os = "macos")]
+    let me = blaze_sys::posix::thread::pthread_self().addr();
+    #[cfg(target_os = "linux")]
     let me = blaze_sys::posix::thread::pthread_self() as usize;
     if me == 0 {
         return Err(("no thread identity for the parent socket", Errno::Busy));
@@ -706,14 +712,13 @@ pub fn walk_frames(fp: u64, bounds: Option<(u64, u64)>, read: &mut dyn FnMut(u64
     let mut fp = fp;
     let mut next_min = lo;
     let mask = crate::symbolize::FrameArch::NATIVE.fp_align_mask();
-    let mut n = 0usize;
+    const { assert!(MOST_CALLERS <= u8::MAX as usize) };
+    let mut n = 0u8;
     let end = loop {
         if fp == 0 {
             break WalkEnd::Top;
         }
-        if n == MOST_CALLERS {
-            break WalkEnd::Cap;
-        }
+        let Some(dest) = rets.get_mut(usize::from(n)) else { break WalkEnd::Cap };
         let Ok(addr) = usize::try_from(fp) else { break WalkEnd::OutOfStack };
         if addr & mask != 0 {
             break WalkEnd::Unaligned;
@@ -729,12 +734,12 @@ pub fn walk_frames(fp: u64, bounds: Option<(u64, u64)>, read: &mut dyn FnMut(u64
         if ret == 0 {
             break WalkEnd::Top;
         }
-        rets[n] = ret;
+        *dest = ret;
         n += 1;
         next_min = record_end;
         fp = next;
     };
-    (n as u8, rets, end)
+    (n, rets, end)
 }
 
 /// The spot of return address `ret`: the placed code holding its call, the byte before it (a
@@ -749,8 +754,8 @@ pub fn return_spot(ret: u64, rows: &[Row]) -> Option<Spot> {
 pub fn callers_from(walked: (u8, [u64; MOST_CALLERS], WalkEnd), rows: &[Row]) -> Callers {
     let (len, ret, end) = walked;
     let mut callers = Callers { len, ret, at: [None; NAMED_CALLERS], end };
-    for (i, spot) in callers.at.iter_mut().enumerate().take(usize::from(len)) {
-        *spot = return_spot(ret[i], rows);
+    for (spot, &address) in callers.at.iter_mut().zip(ret.iter()).take(usize::from(len)) {
+        *spot = return_spot(address, rows);
     }
     callers
 }
@@ -836,7 +841,7 @@ pub fn code_window(struck: Struck, rows: &[Row]) -> Option<(u64, usize)> {
     // Measure the suffix by subtraction. Neither a page nor a row ending at 2^64
     // has a representable exclusive end.
     let suffix = half.min(row.len - (pc - row.at)).min(SMALLEST_PAGE - (pc - page));
-    Some((start, (pc - start + suffix) as usize))
+    Some((start, usize::try_from(pc - start + suffix).ok()?))
 }
 
 /// A published row describes addresses, not a lease on a mapping. A placement can
@@ -850,10 +855,11 @@ fn code_around(struck: Struck, rows: &[Row]) -> Option<Around> {
         bytes = crate::sample::read_word::<AROUND>(start)?;
     } else {
         for (i, byte) in bytes.get_mut(..len)?.iter_mut().enumerate() {
-            *byte = crate::sample::read_word::<1>(start.checked_add(i as u64)?)?[0];
+            let [value] = crate::sample::read_word::<1>(start.checked_add(i as u64)?)?;
+            *byte = value;
         }
     }
-    Some(Around { start, len: len as u8, bytes })
+    Some(Around { start, len: u8::try_from(len).ok()?, bytes })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1031,7 +1037,7 @@ fn tell_parent_in_scratch(
         }
         // Keep the whole report within the shutdown wait even on a blocking socket.
         match send(fd, bytes, MsgFlags::DONT_WAIT | MsgFlags::NO_SIGNAL) {
-            Ok(n) if n > 0 => bytes = &bytes[n..],
+            Ok(n) if n > 0 => bytes = bytes.get(n..).ok_or(TellError::WriteRefused)?,
             Err(Errno::Again) => {
                 let mut poll = [io::PollFd::new(fd, io::PollEvents::OUT)];
                 let _ = io::poll(&mut poll, Some(Timespec { sec: 0, nsec: 10_000_000 }));
@@ -1046,15 +1052,16 @@ fn tell_parent_in_scratch(
 /// under it and the process ends by the signal.
 // SAFETY: pass the original siginfo and writable context, valid for the entire chained call.
 unsafe fn hand_on(sig: c_int, info: *mut os::siginfo_t, ctx: *mut c_void, from_fault: bool) {
-    let Some(i) = SIGNALS.iter().position(|&s| s == sig) else { return };
-    let handler = PREVIOUS[i].load(Ordering::Acquire);
-    let flags = PREVIOUS_FLAGS[i].load(Ordering::Relaxed) as c_int;
+    let Some(((_, previous), flags)) = SIGNALS.iter().zip(&PREVIOUS).zip(&PREVIOUS_FLAGS)
+        .find(|&((&s, _), _)| s == sig) else { return };
+    let handler = previous.load(Ordering::Acquire);
+    let flags = flags.load(Ordering::Relaxed);
     if handler == os::SIG_IGN && !from_fault {
         return;
     }
     if handler != os::SIG_DFL && handler != os::SIG_IGN
         && (flags & os::SA_RESETHAND == 0
-            || PREVIOUS[i].compare_exchange(handler, os::SIG_DFL, Ordering::AcqRel, Ordering::Acquire).is_ok())
+            || previous.compare_exchange(handler, os::SIG_DFL, Ordering::AcqRel, Ordering::Acquire).is_ok())
     {
         // sigaction returns an exposed function address. Both sentinel values
         // are excluded and the acquire load pairs it with the installed ABI.
@@ -1180,12 +1187,12 @@ pub fn describe(line: &mut Line, at: u64, rows: &[Row], regions: &Regions) {
         line.put(b")");
         return;
     }
-    for (i, name) in REGION_NAMES.iter().enumerate() {
-        if regions.edges[i] <= at && at < regions.edges[i + 1] {
+    for (name, (&lo, &hi)) in REGION_NAMES.iter().zip(regions.edges.iter().zip(regions.edges.iter().skip(1))) {
+        if lo <= at && at < hi {
             line.put(b"in ");
             line.put(name.as_bytes());
             line.put(b" (+");
-            line.hex(at - regions.edges[i]);
+            line.hex(at - lo);
             line.put(b")");
             return;
         }
@@ -1221,7 +1228,7 @@ impl Line {
     }
 
     pub fn text(&self) -> &[u8] {
-        &self.bytes[..self.at]
+        self.bytes.get(..self.at).unwrap_or(&self.bytes)
     }
 
     fn put(&mut self, text: &[u8]) {
@@ -1237,10 +1244,10 @@ impl Line {
         self.put(b"0x");
         let mut started = false;
         for shift in (0..u64::BITS).step_by(4).rev() {
-            let digit = ((value >> shift) & 0xf) as usize;
+            let digit = ((value >> shift) & 0xf) as u8;
             if digit != 0 || started || shift == 0 {
                 started = true;
-                self.put(&[blaze_hex::digit(digit as u8)]);
+                self.put(&[blaze_hex::digit(digit)]);
             }
         }
     }
@@ -1248,23 +1255,22 @@ impl Line {
     fn dec(&mut self, mut value: u64) {
         let mut digits = [0u8; 20];
         let mut n = 0;
-        loop {
-            digits[n] = b'0' + (value % 10) as u8;
+        for digit in &mut digits {
+            *digit = b'0' + (value % 10) as u8;
             n += 1;
             value /= 10;
             if value == 0 {
                 break;
             }
         }
-        while n > 0 {
-            n -= 1;
-            self.put(&[digits[n]]);
+        for &digit in digits.iter().take(n).rev() {
+            self.put(&[digit]);
         }
     }
 
     /// The first eight bytes of `id` in hex, then `..`.
     fn short(&mut self, id: &[u8; 32]) {
-        for &byte in &id[..8] {
+        for &byte in id.iter().take(8) {
             self.put(&blaze_hex::byte(byte));
         }
         self.put(b"..");

@@ -390,11 +390,9 @@ impl<'o> Iterator for Lines<'o> {
             return None;
         }
         self.count -= 1;
-        let (line, rest) = match self.rest.iter().position(|byte| *byte == b'\n') {
-            Some(at) => (&self.rest[..at], &self.rest[at + 1..]),
-            None => (self.rest, &self.rest[self.rest.len()..]),
-        };
-        self.rest = rest;
+        let mut parts = self.rest.splitn(2, |byte| *byte == b'\n');
+        let line = parts.next()?;
+        self.rest = parts.next().unwrap_or_default();
         Some(line.strip_suffix(b"\r").unwrap_or(line))
     }
 }

@@ -40,7 +40,7 @@ use blaze_code::record::{Space, Symbol, Target};
 use blaze_own::Alloc;
 
 use super::Emitted;
-use super::form::FormError;
+use super::form::{FormError, bytes16, bytes32, get32};
 
 /// A declared row's size in bytes.
 pub(super) const ROW_BYTES: usize = 64;
@@ -171,8 +171,7 @@ pub(super) fn text_range(at: usize, len: usize) -> Result<(u32, u32), FormError>
 /// sorts the rows, merges equal ones and checks them). Refuses a target `by` has no row for, or
 /// a row whose kind is of another space, by name.
 pub fn declare(e: &mut Emitted<'_>, by: &dyn Declares) -> Result<(), FormError> {
-    for i in 0..e.targets.len() {
-        let target = e.targets[i];
+    for &target in e.targets.iter() {
         if target.space.is_outside() {
             continue;
         }
@@ -198,26 +197,25 @@ pub(super) fn seal_rows(e: &mut Emitted<'_>, old: &[u8]) -> Result<(), FormError
     let rows = &mut e.declared;
     // Only the symbol orders the output. Compare variable-length names once per duplicate.
     rows.sort_unstable_by_key(|r| r.symbol);
-    let mut kept = 0;
     let mut last: Option<(DeclaredRow, &[u8])> = None;
-    for i in 0..rows.len() {
-        let r = rows[i];
-        let bytes = name_in(old, &r)?;
+    for r in rows.iter_mut() {
+        let bytes = name_in(old, r)?;
         if let Some((prev, prev_bytes)) = last {
             if prev.symbol == r.symbol {
                 if prev.kind == r.kind && prev.item == r.item && prev_bytes == bytes {
+                    // Equal names may originally have occupied different text offsets.
+                    *r = prev;
                     continue;
                 }
                 return Err(FormError::DeclaredTwice { symbol: r.symbol });
             }
         }
-        last = Some((r, bytes));
         let (at, _) = text_range(e.text.len(), bytes.len())?;
         e.text.extend_from_slice(bytes);
-        rows[kept] = DeclaredRow { at, ..r };
-        kept += 1;
+        r.at = at;
+        last = Some((*r, bytes));
     }
-    rows.truncate(kept);
+    rows.dedup();
     Ok(())
 }
 
@@ -238,10 +236,11 @@ pub(super) fn put_row(out: &mut impl super::form::RecordSink, r: &DeclaredRow) {
 /// Checks one encoded row's tag and zero bytes: `Err(byte)` names the first wrong byte.
 /// `b` is exactly [`ROW_BYTES`] long (the read sliced it so).
 pub(super) fn check_row_bytes(b: &[u8]) -> Result<(), u8> {
-    if DeclaredKind::of_byte(b[48]).is_none() {
-        return Err(b[48]);
+    let [kind, pad0, pad1, pad2] = get32(b, 48).to_le_bytes();
+    if DeclaredKind::of_byte(kind).is_none() {
+        return Err(kind);
     }
-    for &z in b[49..52].iter().chain(b[60..64].iter()) {
+    for z in [pad0, pad1, pad2].into_iter().chain(get32(b, 60).to_le_bytes()) {
         if z != 0 {
             return Err(z);
         }
@@ -251,15 +250,17 @@ pub(super) fn check_row_bytes(b: &[u8]) -> Result<(), u8> {
 
 /// Row `b` (checked by [`check_row_bytes`]) in memory.
 pub(super) fn row_of_bytes(b: &[u8]) -> DeclaredRow {
-    let mut symbol = [0u8; 32];
-    symbol.copy_from_slice(&b[0..32]);
-    let mut item = [0u8; 16];
-    item.copy_from_slice(&b[32..48]);
-    let Some(kind) = DeclaredKind::of_byte(b[48]) else {
+    let [tag, ..] = get32(b, 48).to_le_bytes();
+    let Some(kind) = DeclaredKind::of_byte(tag) else {
         unreachable!("read checked every declared row's kind byte");
     };
-    let word = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
-    DeclaredRow { symbol: Symbol(symbol), kind, item: u128::from_le_bytes(item), at: word(52), len: word(56) }
+    DeclaredRow {
+        symbol: Symbol(bytes32(b, 0)),
+        kind,
+        item: u128::from_le_bytes(bytes16(b, 32)),
+        at: get32(b, 52),
+        len: get32(b, 56),
+    }
 }
 
 /// Row `r` with its name borrowed from `text`; the check proved the range is inside it.

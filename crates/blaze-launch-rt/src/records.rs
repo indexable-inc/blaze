@@ -91,12 +91,8 @@ unsafe impl Send for Loaded {}
 
 /// The hex of an id's first bytes, as a refusal names a record.
 fn short(id: &[u8; 32]) -> String {
-    use core::fmt::Write;
-
-    let mut out = String::new(); // alloc: an error's text
-    // A `String` takes every write.
-    let _ = write!(out, "{}", blaze_hex::Hex(&id[..6]));
-    out
+    let [a, b, c, d, e, f, ..] = *id;
+    blaze_hex::Hex(&[a, b, c, d, e, f]).to_string()
 }
 
 impl Loaded {
@@ -193,13 +189,15 @@ impl Loaded {
         }
         let mut refs = refs.iter();
         // alloc: one function's places, for the length of its placement
-        let mut bounds = Vec::with_capacity(record.places.len());
+        let mut bounds = Vec::new();
+        bounds.try_reserve_exact(record.places.len())
+            .map_err(|why| format!("places of `{}`: {why}", record.name))?;
         for named in record.places.iter() {
             // The count was checked above: each numbered place has its number.
-            let mut number = || refs.next().unwrap_or(u32::MAX);
+            let mut number = || refs.next().ok_or_else(|| format!("`{}`: missing numbered reference", record.name));
             bounds.push(match named {
                 Named::Function => {
-                    let slot = Slot(number());
+                    let slot = Slot(number()?);
                     match (place.word(slot), place.thunk(slot)) {
                         (Some(word), Some(thunk)) => Bound::Function { word, thunk },
                         (None, _) | (Some(_), None) => {
@@ -212,7 +210,7 @@ impl Loaded {
                     }
                 }
                 Named::Static => {
-                    let number = number();
+                    let number = number()?;
                     match statics.get(&number).copied() {
                         Some(Static::At(address)) => Bound::At(address),
                         #[cfg(target_arch = "aarch64")]
@@ -263,7 +261,9 @@ impl Loaded {
         scratch: &mut Vec<u8>,
     ) -> Result<Vec<u64>, String> {
         // alloc: one record's data addresses, for the length of its placement
-        let mut addresses = Vec::with_capacity(record.data.len());
+        let mut addresses = Vec::new();
+        addresses.try_reserve_exact(record.data.len())
+            .map_err(|why| format!("data addresses of `{}`: {why}", record.name))?;
         for datum in record.data.iter() {
             if let Some(address) = placed.get(&datum.id) {
                 addresses.push(*address);
@@ -595,6 +595,10 @@ impl Records for Loaded {
             return Err(format!("body at {at:#x} needs {} bytes, placed {len}", body.len));
         }
         if let (Some((entry, fde)), false) = (body.frame, body.registered) {
+            #[cfg(target_os = "macos")]
+            if entry.checked_add(fde).is_none() {
+                return Err(format!("unwind FDE at {entry:#x} + {fde:#x} overflows for body {at:#x}"));
+            }
             // SAFETY: code and image reserve private aligned entries, retained
             // through deregistration. Driver places the matching trusted guest
             // body before publication. The flag prevents duplicate registration.

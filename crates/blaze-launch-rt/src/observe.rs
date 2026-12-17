@@ -464,24 +464,7 @@ pub fn count(at: u64, counter: u64, body: u64) -> Result<[u8; COUNT_STUB], OutOf
 
 #[cfg(target_arch = "aarch64")]
 mod a64 {
-    pub(super) const fn movz(rd: u32, imm16: u16, shift: u32) -> u32 {
-        0xD280_0000 | (shift << 21) | ((imm16 as u32) << 5) | rd
-    }
-    pub(super) const fn movk(rd: u32, imm16: u16, shift: u32) -> u32 {
-        0xF280_0000 | (shift << 21) | ((imm16 as u32) << 5) | rd
-    }
-    /// `movz w<rd>, #imm16`.
-    pub(super) const fn movz_w(rd: u32, imm16: u16) -> u32 {
-        0x5280_0000 | ((imm16 as u32) << 5) | rd
-    }
-    pub(super) const fn mov_abs(rd: u32, value: u64) -> [u32; 4] {
-        [
-            movz(rd, value as u16, 0),
-            movk(rd, (value >> 16) as u16, 1),
-            movk(rd, (value >> 32) as u16, 2),
-            movk(rd, (value >> 48) as u16, 3),
-        ]
-    }
+    pub(super) use blaze_code::a64::{Reg, movz_w};
     /// `ldr w<rt>, [x<rn>, #<off>]`: `off` a multiple of 4 below 16384.
     pub(super) const fn ldr_w(rt: u32, rn: u32, off: u32) -> u32 {
         0xB940_0000 | ((off / 4) << 10) | (rn << 5) | rt
@@ -515,19 +498,16 @@ mod a64 {
         0x9240_0000 | (61 << 16) | (60 << 10) | (rn << 5) | rd
     }
     /// `cbz w<rt>, .+delta`: `delta` a multiple of 4 within 1 MiB. Reads no flags.
-    pub(super) const fn cbz_w(rt: u32, delta: i64) -> u32 {
-        0x3400_0000 | ((((delta >> 2) as u32) & 0x7_ffff) << 5) | rt
+    pub(super) const fn cbz_w(rt: u32, delta: u32) -> u32 {
+        0x3400_0000 | (((delta >> 2) & 0x7_ffff) << 5) | rt
     }
     /// `ldr x<rt>, .+delta` (a literal load).
     #[cfg(unix)]
-    pub(super) const fn ldr_lit(rt: u32, delta: i64) -> u32 {
-        0x5800_0000 | ((((delta >> 2) as u32) & 0x7_ffff) << 5) | rt
+    pub(super) const fn ldr_lit(rt: u32, delta: u32) -> u32 {
+        0x5800_0000 | (((delta >> 2) & 0x7_ffff) << 5) | rt
     }
     pub(super) const fn br(rn: u32) -> u32 {
         0xD61F_0000 | (rn << 5)
-    }
-    pub(super) const fn b(delta: i64) -> u32 {
-        0x1400_0000 | (((delta >> 2) as u32) & 0x03ff_ffff)
     }
     #[cfg(unix)]
     pub(super) const fn adr_here(rd: u32) -> u32 {
@@ -550,11 +530,7 @@ mod a64 {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn emit(code: &[u32], into: &mut [u8]) {
-    for (i, word) in code.iter().enumerate() {
-        into[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
-    }
-}
+use crate::arch::emit;
 
 /// A count stub at `at`, counting down the 16-byte [`Counter`] at `counter` (in the data
 /// region). `body` is the initial plain body the control thread also stores at the body word
@@ -584,18 +560,18 @@ pub fn count(at: u64, counter: u64, body: u64) -> Result<[u8; COUNT_STUB], OutOf
     // 48 ldar x16, [x16]
     // 52 br   x16
     // 56 .quad body
-    let ci = mov_abs(16, counter);
+    let [lo, mid_lo, mid_hi, hi] = blaze_code::a64::mov_u64_fixed(Reg::X16, counter);
     let code: [u32; 14] = [
-        ci[0],
-        ci[1],
-        ci[2],
-        ci[3],
+        lo,
+        mid_lo,
+        mid_hi,
+        hi,
         ldr_w(17, 16, 0),
         cbz_w(17, 16),
         sub_imm_w(17, 17, 1),
         str_w(17, 16, 0),
-        b(12),
-        movz_w(17, 1),
+        blaze_code::a64::b(32, 44)?,
+        movz_w(Reg::X17, 1, 0),
         str_w(17, 16, u32::from(QUEUED)),
         ADR_X16_BODY,
         crate::arch::LDAR_X16_X16,
@@ -650,7 +626,7 @@ pub fn mark(at: u64, tp_off: u32, slot: u32, body: u64) -> Result<[u8; MARK_STUB
         ldr_x(16, 16, tp_off),
         add_imm(16, 16, slot & 0xfff, false),
         add_imm(16, 16, (slot >> 12) & 0xfff, true),
-        movz_w(17, 1),
+        movz_w(Reg::X17, 1, 0),
         strb(17, 16),
         ADR_X16_BODY,
         crate::arch::LDAR_X16_X16,
@@ -677,12 +653,10 @@ pub fn hook_stub_slot(at: u64, entry: u64, slot: u32, body: u64) -> Result<[u8; 
     if at % 8 != 0 || at.checked_add(HOOK_STUB as u64).is_none() {
         return Err(OutOfReach { what: "an aligned hook stub extent", from: at, to: entry });
     }
-    let delta = i128::from(entry) - i128::from(at + 4);
-    if delta % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&delta) {
-        return Err(OutOfReach { what: "a hook stub's branch to the hook entry", from: at + 4, to: entry });
-    }
-    let delta = delta as i64;
-    let code: [u32; 2] = [adr_here(16), b(delta)];
+    let branch = blaze_code::a64::b(at + 4, entry).map_err(|_| OutOfReach {
+        what: "a hook stub's branch to the hook entry", from: at + 4, to: entry,
+    })?;
+    let code: [u32; 2] = [adr_here(16), branch];
     let mut bytes = [0u8; HOOK_STUB];
     emit(&code, &mut bytes);
     bytes[TAGGED_TAG..TAGGED_BODY].copy_from_slice(&u64::from(slot).to_le_bytes());
@@ -743,7 +717,7 @@ unsafe extern "C" fn alloc_dispatch(
     a2: core::mem::MaybeUninit<usize>,
     a3: core::mem::MaybeUninit<usize>,
     stub: usize,
-) -> usize {
+) -> *mut u8 {
     use blaze_launch::telemetry::{AllocHookKind, AllocOp, Event};
     // SAFETY: the live allocator stub contains an immutable, aligned kind word.
     let kind_raw = unsafe { *((stub + TAGGED_TAG) as *const u64) };
@@ -772,12 +746,12 @@ unsafe extern "C" fn alloc_dispatch(
                     crate::telemetry::current_thread_id(),
                     kind.alloc_op(),
                     crate::telemetry::now_ns(),
-                    ptr as usize as u64,
+                    ptr.addr() as u64,
                     a0 as u64,
                     frames,
                 ));
             }
-            ptr as usize
+            ptr
         }
         AllocHookKind::Dealloc => {
             // SAFETY: `__rust_dealloc(ptr, size, align)`.
@@ -795,7 +769,7 @@ unsafe extern "C" fn alloc_dispatch(
                     frames,
                 ));
             }
-            0
+            core::ptr::null_mut()
         }
         AllocHookKind::Realloc => {
             // SAFETY: `__rust_realloc(ptr, old_size, align, new_size) -> *mut u8`.
@@ -811,12 +785,12 @@ unsafe extern "C" fn alloc_dispatch(
                     crate::telemetry::current_thread_id(),
                     AllocOp::RustRealloc,
                     crate::telemetry::now_ns(),
-                    ptr as usize as u64,
+                    ptr.addr() as u64,
                     new_size as u64,
                     frames,
                 ));
             }
-            ptr as usize
+            ptr
         }
     }
 }
@@ -905,7 +879,7 @@ static HOOKED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::ne
 // SAFETY: only the entry assembly passes a live 8-aligned stub with an immutable tag.
 unsafe extern "C" fn hook_resolve(stub: usize, retaddr: usize) {
     // SAFETY: the live hook stub contains an immutable, aligned slot id at TAGGED_TAG.
-    let slot = unsafe { ((stub + TAGGED_TAG) as *const u64).read() } as u32;
+    let slot = u32::from_le(unsafe { ((stub + TAGGED_TAG) as *const u32).read() });
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
     crate::telemetry::emit_lossy(crate::telemetry::Event::hook_hit(
@@ -1033,7 +1007,7 @@ static SHADOW: core::cell::RefCell<blaze_launch::telemetry::ShadowStack> =
 // SAFETY: only the entry assembly passes a live 8-aligned stub with an immutable tag.
 unsafe extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -> usize {
     // SAFETY: the live span stub contains an immutable, aligned slot id at TAGGED_TAG.
-    let slot = blaze_launch::Slot(unsafe { ((stub + TAGGED_TAG) as *const u64).read() } as u32);
+    let slot = blaze_launch::Slot(u32::from_le(unsafe { ((stub + TAGGED_TAG) as *const u32).read() }));
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
     let outcome = {
@@ -1063,7 +1037,7 @@ unsafe extern "C" fn span_enter(stub: usize, real_lr: usize, caller_sp: usize) -
                 span,
                 parent,
             ));
-            span_exit as *const () as usize
+            (span_exit as *const ()).addr()
         }
         blaze_launch::telemetry::EnterOutcome::Overflow => {
             crate::telemetry::record_shadow_overflow();
@@ -1077,7 +1051,7 @@ extern "C" fn span_leave(current_sp: usize) -> usize {
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
     let left = {
-        let mut stack = SHADOW.borrow_mut();
+        let Ok(mut stack) = SHADOW.try_borrow_mut() else { abort_process() };
         stack.leave(current_sp as u64, ts, |unwound| {
             crate::telemetry::record_unwound_span();
             crate::telemetry::emit_lossy(crate::telemetry::Event::span_unwound(
@@ -1141,7 +1115,7 @@ pub unsafe fn restore_unwind_frames() -> usize {
     let Ok((low, high)) = crate::sys::stack() else {
         abort_process();
     };
-    let exit_addr = span_exit as *const () as usize as u64;
+    let exit_addr = (span_exit as *const ()).addr() as u64;
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
     let mut restored = 0usize;
@@ -1206,7 +1180,7 @@ pub unsafe fn restore_unwind_frames() -> usize {
         return 0;
     }
     let Ok((low, high)) = crate::sys::stack() else { abort_process() };
-    let exit_addr = span_exit as *const () as usize as u64;
+    let exit_addr = (span_exit as *const ()).addr() as u64;
     let tid = crate::telemetry::current_thread_id();
     let ts = crate::telemetry::now_ns();
     let mut fp: usize;
@@ -1639,8 +1613,8 @@ pub mod test_reads {
 
     fn access_of_oflag(oflag: c_int) -> Access {
         let mode = oflag & io::O_ACCMODE;
-        let write_bits = (io::OpenFlags::TRUNCATE | io::OpenFlags::APPEND).bits() as c_int;
-        let writes = mode != (io::OpenFlags::READ.bits() as c_int)
+        let write_bits = (io::OpenFlags::TRUNCATE | io::OpenFlags::APPEND).bits().cast_signed();
+        let writes = mode != io::OpenFlags::READ.bits().cast_signed()
             || needs_open_mode(oflag)
             || (oflag & write_bits) != 0;
         if writes { Access::Write } else { Access::Read }
@@ -1677,12 +1651,12 @@ pub mod test_reads {
     pub(super) fn needs_open_mode(flags: c_int) -> bool {
         #[cfg(target_os = "linux")]
         {
-            let tmpfile = 0o20000000 | io::OpenFlags::DIRECTORY.bits() as c_int;
+            let tmpfile = 0o20000000 | io::OpenFlags::DIRECTORY.bits().cast_signed();
             if flags & tmpfile == tmpfile {
                 return true;
             }
         }
-        flags & io::OpenFlags::CREATE.bits() as c_int != 0
+        flags & io::OpenFlags::CREATE.bits().cast_signed() != 0
     }
 
     /// Recording wrapper for `open(2)`.

@@ -199,18 +199,18 @@ impl<const N: usize> JitTelemetryLog<N> {
 
     /// Appends `rec` into the log; returns `false` and increments `dropped` if full.
     pub fn record(&mut self, rec: JitFnRecord) -> bool {
-        if self.len >= N {
+        let Some(slot) = self.records.get_mut(self.len) else {
             self.dropped = self.dropped.saturating_add(1);
             return false;
-        }
-        self.records[self.len] = rec;
+        };
+        *slot = rec;
         self.len += 1;
         true
     }
 
     /// Slice of recorded entries.
     pub fn records(&self) -> &[JitFnRecord] {
-        &self.records[..self.len]
+        self.records.split_at(self.len).0
     }
 
     /// Number of recorded entries.
@@ -633,12 +633,12 @@ impl JitTelemetryReport {
 
     /// Active slice of ranked cold-compile waste offenders.
     pub fn cold_waste_items(&self) -> &[ColdWasteItem] {
-        &self.top_cold_waste[..self.top_cold_waste_len.min(TOP_COLD_WASTE_CAP)]
+        self.top_cold_waste.split_at(self.top_cold_waste_len.min(TOP_COLD_WASTE_CAP)).0
     }
 
     /// Active slice of top-10 largest stack frames.
     pub fn top_stack_frames(&self) -> &[StackFrameRank] {
-        &self.top_frames[..self.top_frames_len.min(TOP_FRAMES_CAP)]
+        self.top_frames.split_at(self.top_frames_len.min(TOP_FRAMES_CAP)).0
     }
 
     /// Renders a compact, deterministic `blaze-tab` report into `out`.
@@ -823,26 +823,16 @@ fn insert_top_cold_waste(
     len: &mut usize,
     item: ColdWasteItem,
 ) {
-    let mut pos = *len;
-    while pos > 0 {
-        let prev = &top[pos - 1];
-        let higher = item.compile_ns > prev.compile_ns
-            || (item.compile_ns == prev.compile_ns
-                && item.symbol.as_str() < prev.symbol.as_str());
-        if !higher {
-            break;
-        }
-        if pos < TOP_COLD_WASTE_CAP {
-            top[pos] = top[pos - 1];
-        }
-        pos -= 1;
+    let pos = top.split_at(*len).0.partition_point(|prev| {
+        prev.compile_ns > item.compile_ns
+            || (prev.compile_ns == item.compile_ns
+                && prev.symbol.as_str() <= item.symbol.as_str())
+    });
+    let mut carry = item;
+    for slot in top.iter_mut().take(*len + 1).skip(pos) {
+        core::mem::swap(slot, &mut carry);
     }
-    if pos < TOP_COLD_WASTE_CAP {
-        top[pos] = item;
-        if *len < TOP_COLD_WASTE_CAP {
-            *len += 1;
-        }
-    }
+    *len = (*len + 1).min(top.len());
 }
 
 fn insert_top_frame(
@@ -850,26 +840,16 @@ fn insert_top_frame(
     len: &mut usize,
     item: StackFrameRank,
 ) {
-    let mut pos = *len;
-    while pos > 0 {
-        let prev = &top[pos - 1];
-        let higher = item.frame_bytes > prev.frame_bytes
-            || (item.frame_bytes == prev.frame_bytes
-                && item.symbol.as_str() < prev.symbol.as_str());
-        if !higher {
-            break;
-        }
-        if pos < TOP_FRAMES_CAP {
-            top[pos] = top[pos - 1];
-        }
-        pos -= 1;
+    let pos = top.split_at(*len).0.partition_point(|prev| {
+        prev.frame_bytes > item.frame_bytes
+            || (prev.frame_bytes == item.frame_bytes
+                && prev.symbol.as_str() <= item.symbol.as_str())
+    });
+    let mut carry = item;
+    for slot in top.iter_mut().take(*len + 1).skip(pos) {
+        core::mem::swap(slot, &mut carry);
     }
-    if pos < TOP_FRAMES_CAP {
-        top[pos] = item;
-        if *len < TOP_FRAMES_CAP {
-            *len += 1;
-        }
-    }
+    *len = (*len + 1).min(top.len());
 }
 
 fn write_ns_as_ms(ns: u64, out: &mut impl Write) -> fmt::Result {
@@ -1133,7 +1113,7 @@ pub fn flush_global_to_path(path_bytes: &[u8]) -> Result<usize, i32> {
 
     impl BufferedFdWriter {
         fn flush(&mut self) -> fmt::Result {
-            let mut rest = &self.buf[..self.pos];
+            let mut rest = self.buf.get(..self.pos).ok_or(fmt::Error)?;
             while !rest.is_empty() {
                 match io::write(self.fd, rest) {
                     Ok(0) => {
@@ -1141,8 +1121,8 @@ pub fn flush_global_to_path(path_bytes: &[u8]) -> Result<usize, i32> {
                         return Err(fmt::Error);
                     }
                     Ok(n) => {
-                        self.written += n;
-                        rest = &rest[n..];
+                        self.written = self.written.checked_add(n).ok_or(fmt::Error)?;
+                        rest = rest.get(n..).ok_or(fmt::Error)?;
                     }
                     Err(Errno::Intr) => continue,
                     Err(e) => {
@@ -1160,15 +1140,16 @@ pub fn flush_global_to_path(path_bytes: &[u8]) -> Result<usize, i32> {
         fn write_str(&mut self, s: &str) -> fmt::Result {
             let mut rest = s.as_bytes();
             while !rest.is_empty() {
-                let space = self.buf.len() - self.pos;
+                let space = self.buf.len().checked_sub(self.pos).ok_or(fmt::Error)?;
                 if space == 0 {
                     self.flush()?;
                     continue;
                 }
                 let take = rest.len().min(space);
-                self.buf[self.pos..self.pos + take].copy_from_slice(&rest[..take]);
+                let (chunk, tail) = rest.split_at(take);
+                self.buf.get_mut(self.pos..self.pos + take).ok_or(fmt::Error)?.copy_from_slice(chunk);
                 self.pos += take;
-                rest = &rest[take..];
+                rest = tail;
             }
             Ok(())
         }
@@ -1185,13 +1166,14 @@ pub fn flush_global_to_path(path_bytes: &[u8]) -> Result<usize, i32> {
     let fmt_res = unsafe { (*ptr).encode_tab_lines(&mut writer) };
     let flush_res = if fmt_res.is_ok() { writer.flush() } else { Ok(()) };
     GLOBAL_LOG_LOCK.store(false, Ordering::Release);
+    let close = io::close(file);
     if let Some(errno) = writer.err {
         return Err(errno);
     }
     if fmt_res.is_err() || flush_res.is_err() {
         return Err(i32::from(Errno::Io.raw()));
     }
-    io::close(file).map_err(|e| i32::from(e.raw()))?;
+    close.map_err(|e| i32::from(e.raw()))?;
     Ok(writer.written)
 }
 

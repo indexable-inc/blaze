@@ -702,7 +702,7 @@ pub const fn kind_name(kind: Kind) -> &'static str {
 /// The more telling of two not-kept reasons, so a run's reason does not depend on the order
 /// its calls came in: the lesser by [`NotKept`]'s declaration order.
 pub const fn first_reason(a: NotKept, b: NotKept) -> NotKept {
-    match (a as u8) <= (b as u8) {
+    match crate::result::not_kept_number(a) <= crate::result::not_kept_number(b) {
         true => a,
         false => b,
     }

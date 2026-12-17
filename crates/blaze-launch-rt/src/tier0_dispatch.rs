@@ -138,6 +138,8 @@ pub enum DispatchInitError {
     ZeroNativeBase,
     /// Underlying shared-memory promotion ring creation failed.
     Ring(ShmRingError),
+    /// Reserving a per-slot dispatch array failed.
+    Allocation { what: &'static str, slots: usize },
 }
 
 impl fmt::Display for DispatchInitError {
@@ -150,6 +152,9 @@ impl fmt::Display for DispatchInitError {
                 write!(f, "tier0_dispatch: native_base address must be non-zero")
             }
             DispatchInitError::Ring(err) => write!(f, "tier0_dispatch: {err}"),
+            DispatchInitError::Allocation { what, slots } => {
+                write!(f, "tier0_dispatch: could not reserve {what} for {slots} slots")
+            }
         }
     }
 }
@@ -350,8 +355,13 @@ impl Tier0DispatchRuntime {
         }
         let slot_count = usize::try_from(ring.slot_count())
             .map_err(|_| DispatchInitError::Ring(ShmRingError::LayoutOverflow))?;
-        let mut words = Vec::with_capacity(slot_count);
-        let mut meta = Vec::with_capacity(slot_count);
+        // The validated ring bounds this count by the launcher slot limit.
+        let mut words = Vec::new();
+        let mut meta = Vec::new();
+        words.try_reserve_exact(slot_count)
+            .map_err(|_| DispatchInitError::Allocation { what: "dispatch words", slots: slot_count })?;
+        meta.try_reserve_exact(slot_count)
+            .map_err(|_| DispatchInitError::Allocation { what: "promotion metadata", slots: slot_count })?;
         for _ in 0..slot_count {
             words.push(AtomicUsize::new(0));
             meta.push(SlotPromoteMeta::cold());
@@ -447,16 +457,17 @@ impl Tier0DispatchRuntime {
     /// `slot_words[slot_idx]` with `Ordering::Release`, and transitions slot metadata to `Native`.
     #[must_use]
     pub fn drain_ready_slots(&self) -> DrainReport {
-        let report = self.ring.drain_ready_slots_with_hooks(
+        let report = self.ring.drain_checked(
             &self.slot_words,
             self.native_base,
             self.config.drain_batch_limit,
             |done, _native_addr| {
                 // Written BEFORE `slot_words[slot_idx].store(addr, Release)` so any reader
                 // observing `slot_word != 0` via `Acquire` is guaranteed to see `done.epoch`.
-                // The ring checked this index against slot_words. Both arrays
-                // are allocated together at the same length in try_from_ring.
-                self.slot_meta[done.slot_idx as usize].epoch.store(done.epoch, Ordering::Relaxed);
+                let Ok(idx) = usize::try_from(done.slot_idx) else { return false };
+                let Some(meta) = self.slot_meta.get(idx) else { return false };
+                meta.epoch.store(done.epoch, Ordering::Relaxed);
+                true
             },
             |_, _| {},
         );

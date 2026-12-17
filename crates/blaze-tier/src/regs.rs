@@ -189,7 +189,12 @@ impl RegSet {
 
     /// The lowest-numbered register in the set.
     pub const fn first(self) -> Option<Reg> {
-        if self.0 == 0 { None } else { Some(Reg(self.0.trailing_zeros().to_le_bytes()[0])) }
+        if self.0 == 0 {
+            return None;
+        }
+        // A nonempty set has at most 63 trailing zeros.
+        let [first, ..] = self.0.trailing_zeros().to_le_bytes();
+        Some(Reg(first))
     }
 }
 
@@ -225,10 +230,12 @@ pub struct RegDesc {
 
 const fn regs<const N: usize>(from: u8) -> [Reg; N] {
     let mut out = [Reg(0); N];
-    let mut i = 0usize;
-    while i < N {
-        out[i] = Reg(from + i.to_le_bytes()[0]);
-        i += 1;
+    let mut remaining: &mut [Reg] = &mut out;
+    let mut next = from;
+    while let [slot, tail @ ..] = remaining {
+        *slot = Reg(next);
+        remaining = tail;
+        next += 1;
     }
     out
 }

@@ -223,27 +223,25 @@ impl InProcessBridge {
 
     /// Drains any pending [`PromoteReq`] entries from [`Self::promote_ring`] and appends their
     /// in-memory `TierUpUp::Request` frames directly into `out`, returning the number of bytes
-    /// appended.
-    fn drain_promote_reqs_into(&self, out: &mut impl blaze_launch::sink::Bytes) -> usize {
+    /// appended. On encoding failure, roll back this batch, record the fault and stop the guest.
+    fn drain_promote_reqs_into(&self, out: &mut impl blaze_launch::sink::Bytes) -> Option<usize> {
         let mut popped: [Option<PromoteReq>; 32] = [None; 32];
         let mut count = 0usize;
-        while count < popped.len() {
+        for dest in &mut popped {
             let Some(req) = self.promote_ring.try_pop_request() else {
                 break;
             };
-            popped[count] = Some(req);
+            *dest = Some(req);
             count += 1;
         }
         if count == 0 {
-            return 0;
+            return Some(0);
         }
         // Look up full 32-byte symbols under `slot_symbols` (never nested with `parent_inbox`).
         let mut resolved: [Option<(u32, [u8; 32])>; 32] = [None; 32];
         if let Ok(map) = self.slot_symbols.lock() {
-            for idx in 0..count {
-                if let Some(req) = popped[idx] {
-                    resolved[idx] = map.get(&req.slot_idx).map(|&sym| (req.slot_idx, sym));
-                }
+            for (dest, req) in resolved.iter_mut().zip(popped.iter().flatten()) {
+                *dest = map.get(&req.slot_idx).map(|&sym| (req.slot_idx, sym));
             }
         }
         let before = out.as_mut_slice().len();
@@ -256,9 +254,14 @@ impl InProcessBridge {
                 slot: Slot(slot_idx),
                 symbol: WireSymbol(sym),
             });
-            req_msg.encode_into(msg_id, out).expect("a fixed-size tier-up request fits one frame");
+            if let Err(why) = req_msg.encode_into(msg_id, out) {
+                out.truncate(before);
+                self.record_runtime_error(format!("encoding tier-up request for slot {slot_idx} failed: {why:?}"));
+                self.request_stop();
+                return None;
+            }
         }
-        out.as_mut_slice().len() - before
+        Some(out.as_mut_slice().len() - before)
     }
 
     /// Waits up to `timeout` until guest bytes, a [`ShmPromoteRing`] hot-promotion request, or
@@ -272,7 +275,7 @@ impl InProcessBridge {
     }
 
     fn recv_into_sink(&self, into: &mut impl blaze_launch::sink::Bytes, timeout: Duration) -> InProcessRecv {
-        let promoted_bytes = self.drain_promote_reqs_into(into);
+        let Some(promoted_bytes) = self.drain_promote_reqs_into(into) else { return InProcessRecv::Closed };
         if promoted_bytes > 0 {
             // Also sweep any immediately queued inbox bytes so a single turn sees both.
             if let Ok(mut inbox) = self.parent_inbox.lock() {
@@ -294,7 +297,7 @@ impl InProcessBridge {
         // lost wakeup between the initial drain and entering `wait_timeout`.
         if self.promote_ring.has_ready_request() {
             drop(inbox);
-            let extra = self.drain_promote_reqs_into(into);
+            let Some(extra) = self.drain_promote_reqs_into(into) else { return InProcessRecv::Closed };
             if extra > 0 {
                 return InProcessRecv::Bytes(extra);
             }
@@ -315,7 +318,9 @@ impl InProcessBridge {
         drop(inbox);
 
         // Drain any `ShmPromoteRing` requests that triggered the wakeup (strict lock hierarchy).
-        let promoted_after = self.drain_promote_reqs_into(into);
+        let Some(promoted_after) = self.drain_promote_reqs_into(into) else {
+            return if from_inbox == 0 { InProcessRecv::Closed } else { InProcessRecv::Bytes(from_inbox) };
+        };
         let total = from_inbox + promoted_after;
         if total > 0 {
             InProcessRecv::Bytes(total)
@@ -436,7 +441,8 @@ pub(super) fn build_guest_args(guest_args: &[&str]) -> Result<(c_int, *const *co
     }
     let mut args = std::vec::Vec::with_capacity_in(guest_args.len() + 1, blaze_launch::KEPT);
     for arg in guest_args {
-        let cstr = CString::new(arg.as_bytes()).expect("validated guest arguments");
+        let cstr = CString::new(arg.as_bytes())
+            .map_err(|_| RunModeError::BootImage { why: "guest argument contains a NUL byte" })?;
         args.push(cstr.into_raw().cast_const());
     }
     args.push(core::ptr::null());
@@ -606,7 +612,7 @@ where
             drop(host_table);
             drop(host_owner);
 
-            Ok(exit)
+            exit
         };
 
         let entry_args = SendEntry { handed, argv };
@@ -725,8 +731,8 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         }
     } else {
         memory.begin_code_batch();
-        for index in 0..acts.len() {
-            let Act::Stub { slot } = acts[index] else { continue };
+        for &act in acts.as_slice() {
+            let Act::Stub { slot } = act else { continue };
             if let Err(why) = memory.stub(slot) {
                 drop(memory.finish_code_batch());
                 return ready.send(Err(why));
@@ -804,11 +810,10 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         mode.drain_cleared_promote_slots(|wire| bridge.promote_ring().clear_pending(wire.0));
 
         let mut next = 0;
-        while next < acts.len() {
+        while let Some(&act) = acts.as_slice().get(next) {
             if shared.is_stopping() {
                 return;
             }
-            let act = acts[next];
             next += 1;
             let carried = match act {
                 Act::Stub { slot } => memory.stub(slot),
@@ -884,13 +889,8 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
                         }
                     }
                     NativeExpect::Lazy { record: named } if named == record => {
-                        match load_lazy_native(&mut mode, source, &mut memory) {
-                            Ok(loaded) => {
-                                shared.publish_lazy_inits(loaded);
-                                Ok(())
-                            }
-                            Err(why) => Err(why),
-                        }
+                        load_lazy_native(&mut mode, source, &mut memory)
+                            .and_then(|loaded| shared.publish_lazy_inits(loaded).map_err(RunModeError::Native))
                     }
                     NativeExpect::None | NativeExpect::Eager { .. } | NativeExpect::Lazy { .. } => {
                         let mut msg = String::new();

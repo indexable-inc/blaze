@@ -34,9 +34,11 @@ fn pread_exact(fd: Fd, bytes: &mut [u8], offset: u64) -> Result<(), Errno> {
         let at = offset.checked_add(done as u64).ok_or(Errno::Inval)?;
         // Darwin limits a single read to INT_MAX bytes.
         let count = (bytes.len() - done).min(i32::MAX as usize);
-        match io::pread(fd, &mut bytes[done..done + count], at) {
+        let chunk = bytes.get_mut(done..done + count).ok_or(Errno::Inval)?;
+        match io::pread(fd, chunk, at) {
             Ok(0) => return Err(Errno::Io),
-            Ok(n) => done += n,
+            Ok(n) if n <= count => done += n,
+            Ok(_) => return Err(Errno::Io),
             Err(Errno::Intr) => continue,
             Err(err) => return Err(err),
         }
@@ -286,7 +288,7 @@ fn check_boot_marker(
     if (st.st_mode & proc::S_IFMT) != proc::S_IFREG
         || st.st_uid != thread::geteuid()
         || (st.st_mode & 0o077) != 0
-        || st.st_size != MARKER_LEN as i64
+        || usize::try_from(st.st_size) != Ok(MARKER_LEN)
     {
         return false;
     }
@@ -308,22 +310,20 @@ fn write_boot_marker(
     };
     let pid = thread::getpid();
     let mut tmp_bytes = [0u8; 64];
-    let prefix = b".tmp-";
-    if prefix.len() + filename.len() + 12 >= tmp_bytes.len() {
-        return false;
+    use std::io::Write as _;
+    let mut dst = tmp_bytes.as_mut_slice();
+    let pid_hex = blaze_hex::encode_array::<4, 8>(&pid.to_be_bytes());
+    for part in [b".tmp-".as_slice(), filename, b"-", &pid_hex] {
+        if dst.write_all(part).is_err() {
+            return false;
+        }
     }
-    let mut at = 0usize;
-    tmp_bytes[at..at + prefix.len()].copy_from_slice(prefix);
-    at += prefix.len();
-    tmp_bytes[at..at + filename.len()].copy_from_slice(filename);
-    at += filename.len();
-    tmp_bytes[at] = b'-';
-    at += 1;
-    let pid_bytes = u32::try_from(pid).unwrap_or(0).to_be_bytes();
-    let _ = blaze_hex::encode_into(&pid_bytes, &mut tmp_bytes[at..at + 8]);
-    at += 8;
+    let len = 64 - dst.len();
+    let Some(tmp_name) = tmp_bytes.get(..len) else {
+        return false;
+    };
     let mut tmp_buf = [0u8; 80];
-    let Ok(tmp_path) = SysPath::in_buffer(&tmp_bytes[..at], &mut tmp_buf) else {
+    let Ok(tmp_path) = SysPath::in_buffer(tmp_name, &mut tmp_buf) else {
         return false;
     };
     let flags = io::OpenFlags::WRITE
@@ -334,22 +334,21 @@ fn write_boot_marker(
     let Ok(tmp_file) = io::openat(dir_fd.fd(), tmp_path, flags, 0o600) else {
         return false;
     };
-    let mut written = 0usize;
-    while written < marker.len() {
-        match io::write(tmp_file.fd(), &marker[written..]) {
-            Ok(0) => {
-                drop(tmp_file);
-                let _ = proc::unlink_at(dir_fd.fd(), tmp_path, proc::Unlink::File);
-                return false;
-            }
-            Ok(n) => written += n,
+    let mut remaining = marker.as_slice();
+    while !remaining.is_empty() {
+        match io::write(tmp_file.fd(), remaining) {
             Err(Errno::Intr) => continue,
-            Err(_) => {
-                drop(tmp_file);
-                let _ = proc::unlink_at(dir_fd.fd(), tmp_path, proc::Unlink::File);
-                return false;
+            Ok(n) if n > 0 => {
+                if let Some(tail) = remaining.get(n..) {
+                    remaining = tail;
+                    continue;
+                }
             }
+            Ok(_) | Err(_) => {}
         }
+        drop(tmp_file);
+        let _ = proc::unlink_at(dir_fd.fd(), tmp_path, proc::Unlink::File);
+        return false;
     }
     drop(tmp_file);
     if proc::rename_at(dir_fd.fd(), tmp_path, dir_fd.fd(), target_path).is_err() {

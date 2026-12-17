@@ -220,6 +220,9 @@ pub struct ThreadKey {
 /// Owns an unpublished native key until its descriptor becomes visible.
 pub struct PendingThreadKey {
     value: ThreadKey,
+    #[cfg(target_os = "linux")]
+    native: Option<blaze_sys::posix::thread::pthread_key_t>,
+    #[cfg(not(target_os = "linux"))]
     native: Option<u64>,
 }
 
@@ -243,8 +246,8 @@ impl Drop for PendingThreadKey {
             let _ = blaze_sys::posix::thread::key_delete(key);
             #[cfg(not(target_os = "macos"))]
             {
-                // SAFETY: this is the unpublished key widened at creation, still owned here.
-                let _ = unsafe { blaze_sys::posix::thread::pthread_key_delete(key as blaze_sys::posix::thread::pthread_key_t) };
+                // SAFETY: this is the unpublished key returned at creation, still owned here.
+                let _ = unsafe { blaze_sys::posix::thread::pthread_key_delete(key) };
             }
         }
     }
@@ -289,10 +292,10 @@ pub(super) fn native_thread_key(ender: u64) -> Result<PendingThreadKey, RunModeE
         if errno != 0 {
             return Err(RunModeError::ThreadKey { errno });
         }
-        u64::from(key)
+        key
     };
-    let mut pending = PendingThreadKey { value: ThreadKey { key, root: 0 }, native: Some(key) };
-    pending.value.root = root_word(key)?;
+    let mut pending = PendingThreadKey { value: ThreadKey { key: u64::from(key), root: 0 }, native: Some(key) };
+    pending.value.root = root_word(pending.value.key)?;
     Ok(pending)
 }
 
