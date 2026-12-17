@@ -2,7 +2,7 @@
   "crate": "blaze-world",
   "status": "clean",
   "wave": 6,
-  "last_pr": 4094,
+  "last_pr": 4126,
   "fixed": [
     {
       "pr": 3950,
@@ -84,7 +84,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4126,
       "lane": "H262",
       "severity": "P1",
       "summary": "Stabilize proc-macro identity diagnostics and remove Stage-0 calls",
@@ -109,6 +109,7 @@
     "H181 (#4043) eliminated the sole unsafe in checkout.rs via SharedSegs, enforced #![forbid(unsafe_code)], and hardened all untrusted index/table/manifest/lockfile paths with zero Stage-0 traps or finite-enum wildcards.",
     "H212 (#4064) replaced the remaining wildcard error arm in Checkout::source with explicit guarded arms and re-verified SHA-256 publication, bounded capacities, path checks, and Stage-0 cleanliness.",
     "H232 (#4094) aligned perform with the linear fetch contract and closed package-root and proc-macro validation gaps. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps.",
-    "H262 reviewed source only. Listing and toolchain keys use ordered indexes and sorted dependency, feature and cfg inputs. The directory change affects diagnostic precedence. Both unsafe_code forbids remain intact. No compilation or tests ran."
+    "H262 reviewed source only. Listing and toolchain keys use ordered indexes and sorted dependency, feature and cfg inputs. The directory change affects diagnostic precedence. Both unsafe_code forbids remain intact. No compilation or tests ran.",
+    "H292 reviewed source through #4144, including tests in src. The serial names_record and items_record encoders remain valid after #4122. Strings support split_once. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran."
   ]
 }

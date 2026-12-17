@@ -2,7 +2,7 @@
   "crate": "blaze-toolchain",
   "status": "clean",
   "wave": 6,
-  "last_pr": 4094,
+  "last_pr": 4126,
   "fixed": [
     {
       "pr": 3950,
@@ -54,7 +54,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4126,
       "lane": "H262",
       "severity": "P1",
       "summary": "Read manifests and pack footers with Stage-0 slice APIs",
@@ -77,6 +77,7 @@
     "H181 (#4043) enforced #![forbid(unsafe_code)], hardened implied.rs/record.rs/shelf.rs/side.rs against panics and narrowing casts, and verified zero Stage-0 traps or finite-enum wildcards.",
     "H212 (#4064) re-verified manifest/pack size caps and BLAKE3/footer verification before trust in shelf.rs, #[path] normalization & backslash/escape rejection in implied.rs, fallible try_reserve allocations, #![forbid(unsafe_code)], and zero Stage-0 traps.",
     "H232 (#4094) corrected item and parameter cfg scope in implied dependency scanning. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps.",
-    "H262 reviewed source only. Manifest targets and cfg rows have validated order. Implied dependency traversal uses ordered sets for membership and follows the source queue. The allow attribute occurs only in fixture text. The unsafe_code forbid remains intact. No compilation or tests ran."
+    "H262 reviewed source only. Manifest targets and cfg rows have validated order. Implied dependency traversal uses ordered sets for membership and follows the source queue. The allow attribute occurs only in fixture text. The unsafe_code forbid remains intact. No compilation or tests ran.",
+    "H292 reviewed source through #4144, including tests in src. ToolchainUnit and Sysroot fields match #4125. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No source edits. No compilation or tests ran."
   ]
 }

@@ -2,7 +2,7 @@
   "crate": "blaze-build",
   "status": "dirty",
   "wave": 6,
-  "last_pr": 4094,
+  "last_pr": 4126,
   "fixed": [
     {
       "pr": 3865,
@@ -210,7 +210,7 @@
       ]
     },
     {
-      "pr": null,
+      "pr": 4126,
       "lane": "H262",
       "severity": "P1",
       "summary": "Replace Stage-0 calls in ABI lowering, discriminants, SIMD, bitsets and world readers",
@@ -248,6 +248,18 @@
         "crates/blaze-build/src/sink_bridge.rs",
         "crates/blaze-build/src/tests.rs",
         "crates/blaze-build/src/vtable.rs"
+      ]
+    },
+    {
+      "pr": null,
+      "lane": "H292",
+      "severity": "P1",
+      "summary": "Replace three Stage-0 chunk_by calls",
+      "mechanism": "key_runs returns a concrete, allocation-free KeyRuns iterator to size and write impl groups and to group sorted shard edits. Its explicit slice lifetime avoids Stage-0 return-position impl Trait capture.",
+      "files": [
+        "crates/blaze-build/src/compiled_world/mod.rs",
+        "crates/blaze-build/src/compiled_world/reloc_image.rs",
+        "crates/blaze-build/src/compiled_world/shards.rs"
       ]
     }
   ],
@@ -416,6 +428,7 @@
     "H212 (#4064) closed deep AIR->LIR lowering, 32-bit niche/trait-object metadata/vtable word width, packed alignment, scrutinee temporary-lifetime & branch cleanup-link, coroutine niche/flag, narrow-cast/fill, read-back, hot_schema, and fallible-reservation bugs across 23 files while preserving all #4043 decoupling and Stage-0 invariants.",
     "Downstream adoption follow-ups (outside blaze-build): blaze-ladder (H82) can adopt VerifiedAbiProjection in front2/poly_canon.rs and accept u128 discriminants > i128::MAX in front2/heads.rs; blaze-consteval can update signed discriminant successor arithmetic in machine.rs; blaze-cli (H98) can adopt SealedShardView::classify_dependency_heads / SealedShardView<'a, DependencyHeads>::from_bytes_with in engine_check/global.rs.",
     "H232 (#4094) aligned call lowering with typeck and tightened ABI, layout, and cleanup checks. The soundness audit verified cross-crate signature parity and found no Stage-0 split_at_checked traps.",
-    "H262 reviewed source only. Instance and shape tables use probe slots for lookup. Outlines hash ordered live-ins, vtables follow slot order and shims use structural keys. Shard edits and deltas sort by stable keys, dense writes use phase and item slots, and scheduler ties use node IDs. lower_lir.rs has zero crate:: dependencies. The crate deny and module forbid unsafe_code gates remain intact. No compilation or tests ran."
+    "H262 reviewed source only. Instance and shape tables use probe slots for lookup. Outlines hash ordered live-ins, vtables follow slot order and shims use structural keys. Shard edits and deltas sort by stable keys, dense writes use phase and item slots, and scheduler ties use node IDs. lower_lir.rs has zero crate:: dependencies. The crate deny and module forbid unsafe_code gates remain intact. No compilation or tests ran.",
+    "H292 reviewed source through #4144, including tests in src. The typed_body and regex_dfa reexports remain intact after #4114. LIR and emit signatures match. lower_lir.rs has no crate:: dependencies. All three chunk_by callers use key_runs, which returns KeyRuns without from_fn or an opaque return type. C literal syntax occurs only in comments. Found no API mismatch or remaining requested Stage-0 calls. The unsafe_code gates remain intact. No compilation or tests ran."
   ]
 }
