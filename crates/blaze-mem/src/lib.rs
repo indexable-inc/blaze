@@ -11,7 +11,7 @@
 //! | objects one owner names by ID (plane tasks, I/O operations, timers, watch slots) | [`Slab`] with generational [`Handle`]s: a stale handle is detected, not dereferenced |
 //! | chunks shared by several owners, copied on write | [`pool::Shared`]: a pooled `Arc`, the last owner returns the slot |
 //! | objects retired while readers may hold them | [`pool::Limbo`]: kept in their slots until their grace passes, then back to the pool |
-//! | tables, interners and columns | [`RegionVec`] (one owner), [`AppendVec`] (one writer, lock-free readers) and [`Column`] (any number of appenders): address space reserved up front, pages committed as they grow, never moved; the big, randomly read ones on huge pages ([`huge`]) |
+//! | tables, interners and columns | [`Frame::table`] (one frame), [`AppendVec`] (one writer, lock-free readers) and [`Column`] (any number of appenders): address space reserved up front, pages committed as they grow, never moved; the big, randomly read ones on huge pages ([`huge`]) |
 //! | per-call scratch | [`scratch`]: buffers per worker, grown once to their high-water mark, lent for a closure or until dropped |
 //! | values kept past every request, each dying when its owner drops it (a parsed tree, a file's bytes in the VFS, a query's token tree) | [`Kept`]: an `Allocator` over [`blocks`], counted to the tag it names |
 //! | a whole program or test: the root every handle is borrowed from | [`Root`]: one reservation in size classes with free lists, made at the entry's or the test's top and handed down as `Alloc<'_>`/`SharedAlloc<'_>` (D102: no ambient heap) |
@@ -92,7 +92,7 @@ mod os;
 pub mod pool;
 pub mod racy;
 pub mod region;
-pub mod region_vec;
+mod region_column;
 pub mod revision;
 pub mod root;
 pub mod scratch;
@@ -125,7 +125,6 @@ pub use host::HostMemory;
 pub use handle::{Handle, Slab};
 pub use pool::{Cache, Pool, Pooled, Shared};
 pub use region::Region;
-pub use region_vec::RegionVec;
 pub use revision::{Built, Revisions};
 pub use root::{LiveAtDrop, Root, RootOpts, RootUsed};
 pub use tag::Tag;

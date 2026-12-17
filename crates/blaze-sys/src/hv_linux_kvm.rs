@@ -150,12 +150,12 @@ const _: () = {
     assert!(size_of::<KvmUserspaceMemoryRegion>() == 32 && align_of::<KvmUserspaceMemoryRegion>() == 8);
     assert!(size_of::<KvmVcpuInit>() == 32);
     assert!(size_of::<KvmOneReg>() == 16);
-    assert!(abi_offset!(KvmRunHeader, exit_reason) == 8);
-    assert!(abi_offset!(KvmRunHeader, mmio) == 32);
-    assert!(abi_offset!(KvmRunMmio, phys_addr) == 0);
-    assert!(abi_offset!(KvmRunMmio, data) == 8);
-    assert!(abi_offset!(KvmRunMmio, len) == 16);
-    assert!(abi_offset!(KvmRunMmio, is_write) == 20);
+    assert!(core::mem::offset_of!(KvmRunHeader, exit_reason) == 8);
+    assert!(core::mem::offset_of!(KvmRunHeader, mmio) == 32);
+    assert!(core::mem::offset_of!(KvmRunMmio, phys_addr) == 0);
+    assert!(core::mem::offset_of!(KvmRunMmio, data) == 8);
+    assert!(core::mem::offset_of!(KvmRunMmio, len) == 16);
+    assert!(core::mem::offset_of!(KvmRunMmio, is_write) == 20);
 };
 
 // ---- Typed Errors & `AnonymousPrivateGuestRam` Proof Type ------------------------------------

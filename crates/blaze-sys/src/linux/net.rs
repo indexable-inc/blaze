@@ -44,15 +44,23 @@ pub enum SockKind {
     SeqPacket,
 }
 
-flag_set! {
-    /// The flags a new socket's descriptor gets (`socket`, `accept4`).
-    /// replaces libc::SOCK_NONBLOCK (blaze_sys::linux::SockFlags::NONBLOCK in the typed calls; or `blaze_sys::posix::net::SOCK_STREAM | SockFlags::NONBLOCK.bits() as c_int` with posix::net::socket; Linux only)
-    SockFlags: u32 {
-        /// `SOCK_NONBLOCK`.
-        NONBLOCK = 0o4000;
-        /// `SOCK_CLOEXEC`.
-        CLOSE_ON_EXEC = 0o2000000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SockFlagsDomain {}
+
+impl crate::flags::Domain for SockFlagsDomain {
+    const NAME: &'static str = "SockFlags";
+}
+
+/// The flags a new socket's descriptor gets (`socket`, `accept4`).
+/// replaces libc::SOCK_NONBLOCK (blaze_sys::linux::SockFlags::NONBLOCK in the typed calls; or `blaze_sys::posix::net::SOCK_STREAM | SockFlags::NONBLOCK.bits() as c_int` with posix::net::socket; Linux only)
+pub type SockFlags = crate::flags::Flags<u32, SockFlagsDomain>;
+
+impl SockFlags {
+    /// `SOCK_NONBLOCK`.
+    pub const NONBLOCK: Self = Self::from_bits(0o4000);
+    /// `SOCK_CLOEXEC`.
+    pub const CLOSE_ON_EXEC: Self = Self::from_bits(0o2000000);
 }
 
 /// `socket`: a new socket of `family` and `kind`, of the family's default protocol.
@@ -201,23 +209,31 @@ pub fn accept4(socket: Fd, flags: SockFlags) -> Result<OwnedFd, Errno> {
     owned(unsafe { raw::syscall4(nr::ACCEPT4, arg(socket), 0, 0, raw::unsigned(flags.bits())) })
 }
 
-flag_set! {
-    /// `sendmsg`'s and `recvmsg`'s flags.
-    /// replaces libc::MSG_PEEK (blaze_sys::posix::net::MsgFlags::PEEK; both systems)
-    /// replaces libc::MSG_WAITALL (blaze_sys::posix::net::MsgFlags::WAIT_ALL; both systems)
-    /// replaces libc::MSG_DONTWAIT (blaze_sys::posix::net::MsgFlags::DONT_WAIT; both systems)
-    MsgFlags: u32 {
-        /// `MSG_PEEK`.
-        PEEK = 0x02;
-        /// `MSG_DONTWAIT`.
-        DONT_WAIT = 0x40;
-        /// `MSG_WAITALL`.
-        WAIT_ALL = 0x100;
-        /// `MSG_NOSIGNAL`: a send to a closed peer is [`Errno::Pipe`] and no `SIGPIPE`.
-        NO_SIGNAL = 0x4000;
-        /// `MSG_CMSG_CLOEXEC`.
-        CMSG_CLOSE_ON_EXEC = 0x4000_0000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MsgFlagsDomain {}
+
+impl crate::flags::Domain for MsgFlagsDomain {
+    const NAME: &'static str = "MsgFlags";
+}
+
+/// `sendmsg`'s and `recvmsg`'s flags.
+/// replaces libc::MSG_PEEK (blaze_sys::posix::net::MsgFlags::PEEK; both systems)
+/// replaces libc::MSG_WAITALL (blaze_sys::posix::net::MsgFlags::WAIT_ALL; both systems)
+/// replaces libc::MSG_DONTWAIT (blaze_sys::posix::net::MsgFlags::DONT_WAIT; both systems)
+pub type MsgFlags = crate::flags::Flags<u32, MsgFlagsDomain>;
+
+impl MsgFlags {
+    /// `MSG_PEEK`.
+    pub const PEEK: Self = Self::from_bits(0x02);
+    /// `MSG_DONTWAIT`.
+    pub const DONT_WAIT: Self = Self::from_bits(0x40);
+    /// `MSG_WAITALL`.
+    pub const WAIT_ALL: Self = Self::from_bits(0x100);
+    /// `MSG_NOSIGNAL`: a send to a closed peer is [`Errno::Pipe`] and no `SIGPIPE`.
+    pub const NO_SIGNAL: Self = Self::from_bits(0x4000);
+    /// `MSG_CMSG_CLOEXEC`.
+    pub const CMSG_CLOSE_ON_EXEC: Self = Self::from_bits(0x4000_0000);
 }
 
 // A borrowed send has no completion token to keep payloads alive past the syscall.

@@ -18,20 +18,6 @@
 //! alignment and the offsets the tree reads; `tests` in each area compares them, and every
 //! constant, with the `libc` crate's own, once, and goes with that dev-dependency.
 
-// The same POSIX name often has different numbers in the two ABIs.
-macro_rules! posix_int {
-    ($( $(#[$doc:meta])* $name:ident = { linux: $linux:expr, macos: $macos:expr }; )+) => {
-        $(
-            $(#[$doc])*
-            #[cfg(target_os = "linux")]
-            pub const $name: core::ffi::c_int = $linux;
-            $(#[$doc])*
-            #[cfg(target_os = "macos")]
-            pub const $name: core::ffi::c_int = $macos;
-        )+
-    };
-}
-
 pub mod io;
 pub mod net;
 pub mod proc;

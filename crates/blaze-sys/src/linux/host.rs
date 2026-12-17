@@ -181,12 +181,12 @@ impl Utsname {
 const _: () = {
     assert!(size_of::<Utsname>() == 390);
     assert!(align_of::<Utsname>() == 1);
-    assert!(abi_offset!(Utsname, sysname) == 0);
-    assert!(abi_offset!(Utsname, nodename) == 65);
-    assert!(abi_offset!(Utsname, release) == 130);
-    assert!(abi_offset!(Utsname, version) == 195);
-    assert!(abi_offset!(Utsname, machine) == 260);
-    assert!(abi_offset!(Utsname, domainname) == 325);
+    assert!(core::mem::offset_of!(Utsname, sysname) == 0);
+    assert!(core::mem::offset_of!(Utsname, nodename) == 65);
+    assert!(core::mem::offset_of!(Utsname, release) == 130);
+    assert!(core::mem::offset_of!(Utsname, version) == 195);
+    assert!(core::mem::offset_of!(Utsname, machine) == 260);
+    assert!(core::mem::offset_of!(Utsname, domainname) == 325);
 };
 
 /// `uname`: the system's names (the kernel's `newuname` on both architectures).
@@ -273,8 +273,8 @@ pub struct Rlimit {
 const _: () = {
     assert!(size_of::<Rlimit>() == 16);
     assert!(align_of::<Rlimit>() == 8);
-    assert!(abi_offset!(Rlimit, rlim_cur) == 0);
-    assert!(abi_offset!(Rlimit, rlim_max) == 8);
+    assert!(core::mem::offset_of!(Rlimit, rlim_cur) == 0);
+    assert!(core::mem::offset_of!(Rlimit, rlim_max) == 8);
 };
 
 /// `prlimit64(pid, resource, new, old)`: the limits of `resource` for process `pid` (0: this

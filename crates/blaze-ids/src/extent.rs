@@ -412,7 +412,10 @@ impl<'a> UnifiedExtentManifest<'a> {
 
     pub fn entries(&self) -> impl ExactSizeIterator<Item = ExtentEntry> + 'a {
         self.table.chunks_exact(EXTENT_ENTRY_LEN)
-            .map(|row| ExtentEntry::decode(row).expect("validated immutable extent table"))
+            .map(|row| match ExtentEntry::decode(row) {
+                Ok(entry) => entry,
+                Err(error) => panic!("validated immutable extent table: {error:?}"),
+            })
     }
 }
 

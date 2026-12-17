@@ -83,8 +83,8 @@ pub struct HvVcpuExit {
 const _: () = {
     assert!(size_of::<HvVcpuExitException>() == 24 && align_of::<HvVcpuExitException>() == 8);
     assert!(size_of::<HvVcpuExit>() == 32 && align_of::<HvVcpuExit>() == 8);
-    assert!(abi_offset!(HvVcpuExit, reason) == 0);
-    assert!(abi_offset!(HvVcpuExit, exception) == 8);
+    assert!(core::mem::offset_of!(HvVcpuExit, reason) == 0);
+    assert!(core::mem::offset_of!(HvVcpuExit, exception) == 8);
 };
 
 // ---- Typed Errors ----------------------------------------------------------------------------
@@ -163,7 +163,7 @@ struct HvApi {
     vcpu_set_vtimer_mask: FnVcpuSetVtimerMask,
 }
 
-const HV_FRAMEWORK_PATH: &CStr = cstr!("/System/Library/Frameworks/Hypervisor.framework/Hypervisor");
+const HV_FRAMEWORK_PATH: &CStr = crate::cstr_from_nul(b"/System/Library/Frameworks/Hypervisor.framework/Hypervisor\0");
 
 impl HvApi {
     #[blaze::noalloc]
@@ -179,19 +179,19 @@ impl HvApi {
         // keeps the image loaded through the final VM call.
         Ok(unsafe {
             HvApi {
-                vm_create: transmute::<*mut c_void, FnVmCreate>(resolve(cstr!("hv_vm_create"))?),
-                vm_destroy: transmute::<*mut c_void, FnVmDestroy>(resolve(cstr!("hv_vm_destroy"))?),
-                vm_map: transmute::<*mut c_void, FnVmMap>(resolve(cstr!("hv_vm_map"))?),
-                vm_unmap: transmute::<*mut c_void, FnVmUnmap>(resolve(cstr!("hv_vm_unmap"))?),
-                vm_protect: transmute::<*mut c_void, FnVmProtect>(resolve(cstr!("hv_vm_protect"))?),
-                vcpu_create: transmute::<*mut c_void, FnVcpuCreate>(resolve(cstr!("hv_vcpu_create"))?),
-                vcpu_destroy: transmute::<*mut c_void, FnVcpuDestroy>(resolve(cstr!("hv_vcpu_destroy"))?),
-                vcpu_run: transmute::<*mut c_void, FnVcpuRun>(resolve(cstr!("hv_vcpu_run"))?),
-                vcpu_get_reg: transmute::<*mut c_void, FnVcpuGetReg>(resolve(cstr!("hv_vcpu_get_reg"))?),
-                vcpu_set_reg: transmute::<*mut c_void, FnVcpuSetReg>(resolve(cstr!("hv_vcpu_set_reg"))?),
-                vcpu_get_sys_reg: transmute::<*mut c_void, FnVcpuGetSysReg>(resolve(cstr!("hv_vcpu_get_sys_reg"))?),
-                vcpu_set_sys_reg: transmute::<*mut c_void, FnVcpuSetSysReg>(resolve(cstr!("hv_vcpu_set_sys_reg"))?),
-                vcpu_set_vtimer_mask: transmute::<*mut c_void, FnVcpuSetVtimerMask>(resolve(cstr!("hv_vcpu_set_vtimer_mask"))?),
+                vm_create: transmute::<*mut c_void, FnVmCreate>(resolve(const { crate::cstr_from_nul(b"hv_vm_create\0") })?),
+                vm_destroy: transmute::<*mut c_void, FnVmDestroy>(resolve(const { crate::cstr_from_nul(b"hv_vm_destroy\0") })?),
+                vm_map: transmute::<*mut c_void, FnVmMap>(resolve(const { crate::cstr_from_nul(b"hv_vm_map\0") })?),
+                vm_unmap: transmute::<*mut c_void, FnVmUnmap>(resolve(const { crate::cstr_from_nul(b"hv_vm_unmap\0") })?),
+                vm_protect: transmute::<*mut c_void, FnVmProtect>(resolve(const { crate::cstr_from_nul(b"hv_vm_protect\0") })?),
+                vcpu_create: transmute::<*mut c_void, FnVcpuCreate>(resolve(const { crate::cstr_from_nul(b"hv_vcpu_create\0") })?),
+                vcpu_destroy: transmute::<*mut c_void, FnVcpuDestroy>(resolve(const { crate::cstr_from_nul(b"hv_vcpu_destroy\0") })?),
+                vcpu_run: transmute::<*mut c_void, FnVcpuRun>(resolve(const { crate::cstr_from_nul(b"hv_vcpu_run\0") })?),
+                vcpu_get_reg: transmute::<*mut c_void, FnVcpuGetReg>(resolve(const { crate::cstr_from_nul(b"hv_vcpu_get_reg\0") })?),
+                vcpu_set_reg: transmute::<*mut c_void, FnVcpuSetReg>(resolve(const { crate::cstr_from_nul(b"hv_vcpu_set_reg\0") })?),
+                vcpu_get_sys_reg: transmute::<*mut c_void, FnVcpuGetSysReg>(resolve(const { crate::cstr_from_nul(b"hv_vcpu_get_sys_reg\0") })?),
+                vcpu_set_sys_reg: transmute::<*mut c_void, FnVcpuSetSysReg>(resolve(const { crate::cstr_from_nul(b"hv_vcpu_set_sys_reg\0") })?),
+                vcpu_set_vtimer_mask: transmute::<*mut c_void, FnVcpuSetVtimerMask>(resolve(const { crate::cstr_from_nul(b"hv_vcpu_set_vtimer_mask\0") })?),
                 _framework: framework,
             }
         })

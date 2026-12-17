@@ -687,35 +687,29 @@ pub enum InsertCapped<'g, V> {
 }
 
 // Pinned maps and both set views report counts through their backing map.
-macro_rules! map_counts {
-    ($field:tt) => {
-        pub fn len(&self) -> usize {
-            self.$field.len()
-        }
-
-        /// O(1) approximate entry count ([`Map::approx_len`]).
-        #[inline]
-        pub fn approx_len(&self) -> usize {
-            self.$field.approx_len()
-        }
-
-        /// O(1) per-shard cap check ([`Map::shard_len_exceeds`]).
-        #[inline]
-        pub fn shard_len_exceeds<Q: ?Sized>(&self, key: &Q, total_cap: usize) -> bool
-        where
-            S: KeyHash<Q>,
-        {
-            self.$field.shard_len_exceeds(key, total_cap)
-        }
-
-        pub fn is_empty(&self) -> bool {
-            self.$field.is_empty()
-        }
-    };
-}
-
 impl<K, V, S, A: Allocator + Clone, L: ShardLock> Pinned<'_, K, V, S, A, L> {
-    map_counts!(map);
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// O(1) approximate entry count ([`Map::approx_len`]).
+    #[inline]
+    pub fn approx_len(&self) -> usize {
+        self.map.approx_len()
+    }
+
+    /// O(1) per-shard cap check ([`Map::shard_len_exceeds`]).
+    #[inline]
+    pub fn shard_len_exceeds<Q: ?Sized>(&self, key: &Q, total_cap: usize) -> bool
+    where
+        S: KeyHash<Q>,
+    {
+        self.map.shard_len_exceeds(key, total_cap)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
 
     /// Cap check matching [`Pinned::insert_if_under_cap`] ([`Map::is_at_cap`]).
     #[inline]
@@ -1350,7 +1344,28 @@ impl<K, S, A: Allocator + Clone, L: ShardLock> Set<K, S, A, L> {
         PinnedSet(self.0.pin())
     }
 
-    map_counts!(0);
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// O(1) approximate entry count ([`Map::approx_len`]).
+    #[inline]
+    pub fn approx_len(&self) -> usize {
+        self.0.approx_len()
+    }
+
+    /// O(1) per-shard cap check ([`Map::shard_len_exceeds`]).
+    #[inline]
+    pub fn shard_len_exceeds<Q: ?Sized>(&self, key: &Q, total_cap: usize) -> bool
+    where
+        S: KeyHash<Q>,
+    {
+        self.0.shard_len_exceeds(key, total_cap)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 impl<K: fmt::Debug, S, A: Allocator + Clone, L: ShardLock> fmt::Debug for Set<K, S, A, L> {
@@ -1364,7 +1379,28 @@ impl<K: fmt::Debug, S, A: Allocator + Clone, L: ShardLock> fmt::Debug for Set<K,
 pub struct PinnedSet<'m, K, S, A: Allocator + Clone, L: ShardLock>(Pinned<'m, K, (), S, A, L>);
 
 impl<K, S, A: Allocator + Clone, L: ShardLock> PinnedSet<'_, K, S, A, L> {
-    map_counts!(0);
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// O(1) approximate entry count ([`Map::approx_len`]).
+    #[inline]
+    pub fn approx_len(&self) -> usize {
+        self.0.approx_len()
+    }
+
+    /// O(1) per-shard cap check ([`Map::shard_len_exceeds`]).
+    #[inline]
+    pub fn shard_len_exceeds<Q: ?Sized>(&self, key: &Q, total_cap: usize) -> bool
+    where
+        S: KeyHash<Q>,
+    {
+        self.0.shard_len_exceeds(key, total_cap)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 
     pub fn iter(&self) -> impl Iterator<Item = &K> + '_ {
         self.0.keys()

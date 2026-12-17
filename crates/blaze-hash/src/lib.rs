@@ -171,9 +171,7 @@ mod guard {
 }
 
 pub mod adaptive;
-#[macro_use]
 mod blake3;
-#[macro_use]
 pub mod cap;
 mod digest;
 pub mod fnv;

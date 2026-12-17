@@ -569,12 +569,12 @@ fn open_tree_clone(which: &'static str, path: &CStr) -> Result<OwnedFd, TestConf
 #[blaze::nopanic]
 fn move_mount_empty(which: &'static str, tree: &OwnedFd, target: &CStr) -> Result<(), TestConfineError> {
     const MOVE_MOUNT_F_EMPTY_PATH: usize = 4;
-    // SAFETY: `cstr!("")` and `target` are live NUL-terminated C strings; `tree` is an open detached mount fd.
+    // SAFETY: `const { crate::cstr_from_nul(b"\0") }` and `target` are live NUL-terminated C strings; `tree` is an open detached mount fd.
     raw::check(unsafe {
         raw::syscall5(
             MOVE_MOUNT,
             super::fs::arg(tree.fd()),
-            cstr!("").as_ptr().expose_provenance(),
+            const { crate::cstr_from_nul(b"\0") }.as_ptr().expose_provenance(),
             super::fs::arg(CWD),
             target.as_ptr().expose_provenance(),
             MOVE_MOUNT_F_EMPTY_PATH,
@@ -611,10 +611,10 @@ fn mount_setattr_ro(which: &'static str, path: &CStr, recursive: bool) -> Result
 /// pathname UNIX sockets (e.g. `/run/user/$UID/*`, `/tmp/*`) and stale host scratch files are
 /// invisible inside the test sandbox (docs/plan/design/test.md).
 const MASKED_DIRS: [(&CStr, &[u8]); 4] = [
-    (cstr!("/run"), b"/run/"),
-    (cstr!("/var/tmp"), b"/var/tmp/"),
-    (cstr!("/dev/shm"), b"/dev/shm/"),
-    (cstr!("/tmp"), b"/tmp/"),
+    (crate::cstr_from_nul(b"/run\0"), b"/run/"),
+    (crate::cstr_from_nul(b"/var/tmp\0"), b"/var/tmp/"),
+    (crate::cstr_from_nul(b"/dev/shm\0"), b"/dev/shm/"),
+    (crate::cstr_from_nul(b"/tmp\0"), b"/tmp/"),
 ];
 
 #[blaze::noalloc]
@@ -699,7 +699,7 @@ struct CapHeader {
 const _: () = {
     assert!(size_of::<Rlimit>() == 16);
     assert!(size_of::<IfReqFlags>() == 40);
-    assert!(abi_offset!(IfReqFlags, flags) == 16);
+    assert!(core::mem::offset_of!(IfReqFlags, flags) == 16);
     assert!(size_of::<MountAttr>() == 32);
     assert!(size_of::<CapHeader>() == 8);
 };
@@ -723,13 +723,13 @@ fn drop_all_capabilities() -> Result<(), TestConfineError> {
 /// (6 bytes each, leaving ample headroom for pathname `AF_UNIX` sockets under Linux's 108-byte
 /// `sun_path` limit). Chosen to avoid colliding with any `keep_ro` path under `/tmp`.
 const TEMP_MOUNTS: [&CStr; 7] = [
-    cstr!("/tmp/t"),
-    cstr!("/tmp/u"),
-    cstr!("/tmp/v"),
-    cstr!("/tmp/w"),
-    cstr!("/tmp/x"),
-    cstr!("/tmp/y"),
-    cstr!("/tmp/z"),
+    crate::cstr_from_nul(b"/tmp/t\0"),
+    crate::cstr_from_nul(b"/tmp/u\0"),
+    crate::cstr_from_nul(b"/tmp/v\0"),
+    crate::cstr_from_nul(b"/tmp/w\0"),
+    crate::cstr_from_nul(b"/tmp/x\0"),
+    crate::cstr_from_nul(b"/tmp/y\0"),
+    crate::cstr_from_nul(b"/tmp/z\0"),
 ];
 
 #[blaze::noalloc]
@@ -891,51 +891,51 @@ fn mirror_dir_into(
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn pivot_root_with_bins(bins_tree: OwnedFd) -> Result<(), TestConfineError> {
-    let tmpfs = Some(Path::new(cstr!("tmpfs")));
+    let tmpfs = Some(Path::new(const { crate::cstr_from_nul(b"tmpfs\0") }));
     let tmpfs_flags = MountFlags::NO_SUID.with(MountFlags::NO_DEV);
-    mount(tmpfs, Path::new(cstr!("/tmp")), tmpfs, tmpfs_flags, Some(cstr!("size=4m,mode=0755")))
+    mount(tmpfs, Path::new(const { crate::cstr_from_nul(b"/tmp\0") }), tmpfs, tmpfs_flags, Some(const { crate::cstr_from_nul(b"size=4m,mode=0755\0") }))
         .map_err(|errno| TestConfineError::Mount { which: "mount staging /tmp", errno })?;
-    mkdirat(CWD, Path::new(cstr!("/tmp/nr")), 0o755)
+    mkdirat(CWD, Path::new(const { crate::cstr_from_nul(b"/tmp/nr\0") }), 0o755)
         .map_err(|errno| TestConfineError::Mount { which: "mkdir /tmp/nr", errno })?;
-    mount(tmpfs, Path::new(cstr!("/tmp/nr")), tmpfs, tmpfs_flags, Some(cstr!("size=4m,mode=0755")))
+    mount(tmpfs, Path::new(const { crate::cstr_from_nul(b"/tmp/nr\0") }), tmpfs, tmpfs_flags, Some(const { crate::cstr_from_nul(b"size=4m,mode=0755\0") }))
         .map_err(|errno| TestConfineError::Mount { which: "mount newroot", errno })?;
-    mkdirat(CWD, Path::new(cstr!("/tmp/nr/.old")), 0o755)
+    mkdirat(CWD, Path::new(const { crate::cstr_from_nul(b"/tmp/nr/.old\0") }), 0o755)
         .map_err(|errno| TestConfineError::Mount { which: "mkdir /tmp/nr/.old", errno })?;
 
-    let had_target = mirror_dir_into(cstr!("/"), b"/", cstr!("/tmp/nr"), b"/tmp/nr/", b"target", b".old", b"tmp")?;
-    mkdirat(CWD, Path::new(cstr!("/tmp/nr/target")), 0o755)
+    let had_target = mirror_dir_into(const { crate::cstr_from_nul(b"/\0") }, b"/", const { crate::cstr_from_nul(b"/tmp/nr\0") }, b"/tmp/nr/", b"target", b".old", b"tmp")?;
+    mkdirat(CWD, Path::new(const { crate::cstr_from_nul(b"/tmp/nr/target\0") }), 0o755)
         .map_err(|errno| TestConfineError::Mount { which: "mkdir /target", errno })?;
     let had_debug = if had_target {
-        mirror_dir_into(cstr!("/target"), b"/target/", cstr!("/tmp/nr/target"), b"/tmp/nr/target/", b"debug", b"", b"")?
+        mirror_dir_into(const { crate::cstr_from_nul(b"/target\0") }, b"/target/", const { crate::cstr_from_nul(b"/tmp/nr/target\0") }, b"/tmp/nr/target/", b"debug", b"", b"")?
     } else {
         false
     };
-    mkdirat(CWD, Path::new(cstr!("/tmp/nr/target/debug")), 0o755)
+    mkdirat(CWD, Path::new(const { crate::cstr_from_nul(b"/tmp/nr/target/debug\0") }), 0o755)
         .map_err(|errno| TestConfineError::Mount { which: "mkdir /target/debug", errno })?;
     if had_debug {
         mirror_dir_into(
-            cstr!("/target/debug"),
+            const { crate::cstr_from_nul(b"/target/debug\0") },
             b"/target/debug/",
-            cstr!("/tmp/nr/target/debug"),
+            const { crate::cstr_from_nul(b"/tmp/nr/target/debug\0") },
             b"/tmp/nr/target/debug/",
             b"bin",
             b"",
             b"",
         )?;
     }
-    mkdirat(CWD, Path::new(cstr!("/tmp/nr/target/debug/bin")), 0o755)
+    mkdirat(CWD, Path::new(const { crate::cstr_from_nul(b"/tmp/nr/target/debug/bin\0") }), 0o755)
         .map_err(|errno| TestConfineError::Mount { which: "mkdir /target/debug/bin", errno })?;
-    move_mount_empty("move_mount /target/debug/bin", &bins_tree, cstr!("/tmp/nr/target/debug/bin"))?;
+    move_mount_empty("move_mount /target/debug/bin", &bins_tree, const { crate::cstr_from_nul(b"/tmp/nr/target/debug/bin\0") })?;
     drop(bins_tree);
-    mount_setattr_ro("mount_setattr /target/debug/bin ro", cstr!("/tmp/nr/target/debug/bin"), true)?;
+    mount_setattr_ro("mount_setattr /target/debug/bin ro", const { crate::cstr_from_nul(b"/tmp/nr/target/debug/bin\0") }, true)?;
 
-    pivot_root(Path::new(cstr!("/tmp/nr")), Path::new(cstr!("/tmp/nr/.old")))
+    pivot_root(Path::new(const { crate::cstr_from_nul(b"/tmp/nr\0") }), Path::new(const { crate::cstr_from_nul(b"/tmp/nr/.old\0") }))
         .map_err(|errno| TestConfineError::Mount { which: "pivot_root", errno })?;
-    chdir(Path::new(cstr!("/"))).map_err(|errno| TestConfineError::Mount { which: "chdir /", errno })?;
-    umount2(Path::new(cstr!("/.old")), UnmountFlags::DETACH)
+    chdir(Path::new(const { crate::cstr_from_nul(b"/\0") })).map_err(|errno| TestConfineError::Mount { which: "chdir /", errno })?;
+    umount2(Path::new(const { crate::cstr_from_nul(b"/.old\0") }), UnmountFlags::DETACH)
         .map_err(|errno| TestConfineError::Mount { which: "umount2 /.old", errno })?;
     // The old root is detached above; its mount point must not stay behind in the sandbox's `/`.
-    unlinkat(CWD, Path::new(cstr!("/.old")), Unlink::Dir)
+    unlinkat(CWD, Path::new(const { crate::cstr_from_nul(b"/.old\0") }), Unlink::Dir)
         .map_err(|errno| TestConfineError::Mount { which: "rmdir /.old", errno })?;
     Ok(())
 }
@@ -976,9 +976,9 @@ pub fn enter_test_sandbox(
     // 1. Enter private user, net, IPC, and mount namespaces.
     unshare(Namespaces::USER.with(Namespaces::NET).with(Namespaces::IPC).with(Namespaces::NS))
         .map_err(TestConfineError::Unshare)?;
-    write_proc_bytes("setgroups", cstr!("/proc/self/setgroups"), b"deny")?;
-    write_id_map("uid_map", cstr!("/proc/self/uid_map"), uid)?;
-    write_id_map("gid_map", cstr!("/proc/self/gid_map"), gid)?;
+    write_proc_bytes("setgroups", const { crate::cstr_from_nul(b"/proc/self/setgroups\0") }, b"deny")?;
+    write_id_map("uid_map", const { crate::cstr_from_nul(b"/proc/self/uid_map\0") }, uid)?;
+    write_id_map("gid_map", const { crate::cstr_from_nul(b"/proc/self/gid_map\0") }, gid)?;
 
     // 2. Enable loopback (`lo`) inside the private network namespace.
     bring_up_loopback()?;
@@ -986,7 +986,7 @@ pub fn enter_test_sandbox(
     // 3. Isolate mount namespace: `/` recursively read-only, host `/run` & temp dirs masked with
     //    empty read-only tmpfs, `keep_ro` preserved read-only, optional `bins_dir` mounted RO at
     //    `/target/debug/bin`, and `temp` (`$TMPDIR`) mounted RW at `temp_mount`.
-    mount(None, Path::new(cstr!("/")), None, MountFlags::RECURSIVE.with(MountFlags::PRIVATE), None)
+    mount(None, Path::new(const { crate::cstr_from_nul(b"/\0") }), None, MountFlags::RECURSIVE.with(MountFlags::PRIVATE), None)
         .map_err(|errno| TestConfineError::Mount { which: "MS_PRIVATE /", errno })?;
     let temp_tree = open_tree_clone("open_tree temp", temp)?;
     let bins_tree = match bins_dir {
@@ -1013,15 +1013,15 @@ pub fn enter_test_sandbox(
 
     // Lock all mounts recursively read-only BEFORE overmounting masked dirs so any hidden
     // mounts underneath them are read-only too.
-    mount_setattr_ro("mount_setattr / ro", cstr!("/"), true)?;
+    mount_setattr_ro("mount_setattr / ro", const { crate::cstr_from_nul(b"/\0") }, true)?;
 
     // Mount fresh empty tmpfs over host runtime/temp directories.
     let mut masked_mounted = [false; 4];
-    let tmpfs = Some(Path::new(cstr!("tmpfs")));
+    let tmpfs = Some(Path::new(const { crate::cstr_from_nul(b"tmpfs\0") }));
     let tmpfs_flags = MountFlags::NO_SUID.with(MountFlags::NO_DEV);
     let mut i = 0usize;
     while let (Some(&(dir, _)), Some(mounted)) = (MASKED_DIRS.get(i), masked_mounted.get_mut(i)) {
-        match mount(tmpfs, Path::new(dir), tmpfs, tmpfs_flags, Some(cstr!("size=16m,mode=0755"))) {
+        match mount(tmpfs, Path::new(dir), tmpfs, tmpfs_flags, Some(const { crate::cstr_from_nul(b"size=16m,mode=0755\0") })) {
             Ok(()) => *mounted = true,
             Err(Errno::NoEnt) | Err(Errno::NotDir) => {}
             Err(errno) => return Err(TestConfineError::Mount { which: "mount tmpfs mask", errno }),
@@ -1089,7 +1089,7 @@ pub fn enter_test_sandbox(
     };
 
     let read_exec = AccessFs::READ_FILE.with(AccessFs::READ_DIR).with(AccessFs::EXECUTE);
-    add_path("/", cstr!("/"), dir_flags, read_exec)?;
+    add_path("/", const { crate::cstr_from_nul(b"/\0") }, dir_flags, read_exec)?;
     let temp_access = AccessFs::from_bits(
         base_fs.bits() & !(AccessFs::MAKE_CHAR.with(AccessFs::MAKE_BLOCK).bits()),
     );
@@ -1098,7 +1098,7 @@ pub fn enter_test_sandbox(
         .with(AccessFs::WRITE_FILE)
         .with(AccessFs::TRUNCATE)
         .with(AccessFs::IOCTL_DEV);
-    add_path("/dev/null", cstr!("/dev/null"), path_flags, null_access)?;
+    add_path("/dev/null", const { crate::cstr_from_nul(b"/dev/null\0") }, path_flags, null_access)?;
 
     // 5. Drop all capabilities in the new user namespace before installing no_new_privs/seccomp.
     drop_all_capabilities()?;

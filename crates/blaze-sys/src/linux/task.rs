@@ -173,18 +173,26 @@ pub fn pause() -> Errno {
     }
 }
 
-flag_set! {
-    /// The namespaces an [`unshare`] makes new (`CLONE_NEW*`, sched.h).
-    Namespaces: u32 {
-        /// `CLONE_NEWNS`: a new mount namespace.
-        NS = 0x0002_0000;
-        /// `CLONE_NEWIPC`: a new System V IPC and POSIX message queue namespace.
-        IPC = 0x0800_0000;
-        /// `CLONE_NEWUSER`: a new user namespace.
-        USER = 0x1000_0000;
-        /// `CLONE_NEWNET`: a new network namespace.
-        NET = 0x4000_0000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum NamespacesDomain {}
+
+impl crate::flags::Domain for NamespacesDomain {
+    const NAME: &'static str = "Namespaces";
+}
+
+/// The namespaces an [`unshare`] makes new (`CLONE_NEW*`, sched.h).
+pub type Namespaces = crate::flags::Flags<u32, NamespacesDomain>;
+
+impl Namespaces {
+    /// `CLONE_NEWNS`: a new mount namespace.
+    pub const NS: Self = Self::from_bits(0x0002_0000);
+    /// `CLONE_NEWIPC`: a new System V IPC and POSIX message queue namespace.
+    pub const IPC: Self = Self::from_bits(0x0800_0000);
+    /// `CLONE_NEWUSER`: a new user namespace.
+    pub const USER: Self = Self::from_bits(0x1000_0000);
+    /// `CLONE_NEWNET`: a new network namespace.
+    pub const NET: Self = Self::from_bits(0x4000_0000);
 }
 
 /// `unshare(namespaces)`: the calling thread put in new namespaces of these kinds.
@@ -213,8 +221,8 @@ pub struct RemoteSlice {
 const _: () = {
     assert!(size_of::<RemoteSlice>() == 16);
     assert!(align_of::<RemoteSlice>() == 8);
-    assert!(abi_offset!(RemoteSlice, base) == 0);
-    assert!(abi_offset!(RemoteSlice, len) == 8);
+    assert!(core::mem::offset_of!(RemoteSlice, base) == 0);
+    assert!(core::mem::offset_of!(RemoteSlice, len) == 8);
 };
 
 /// `process_vm_readv(pid, local, remote, 0)`: bytes of process `pid` (this one too) at
@@ -294,22 +302,22 @@ pub struct Stat {
 const _: () = {
     assert!(size_of::<Stat>() == 144);
     assert!(align_of::<Stat>() == 8);
-    assert!(abi_offset!(Stat, st_dev) == 0);
-    assert!(abi_offset!(Stat, st_ino) == 8);
-    assert!(abi_offset!(Stat, st_nlink) == 16);
-    assert!(abi_offset!(Stat, st_mode) == 24);
-    assert!(abi_offset!(Stat, st_uid) == 28);
-    assert!(abi_offset!(Stat, st_gid) == 32);
-    assert!(abi_offset!(Stat, st_rdev) == 40);
-    assert!(abi_offset!(Stat, st_size) == 48);
-    assert!(abi_offset!(Stat, st_blksize) == 56);
-    assert!(abi_offset!(Stat, st_blocks) == 64);
-    assert!(abi_offset!(Stat, st_atime) == 72);
-    assert!(abi_offset!(Stat, st_atime_nsec) == 80);
-    assert!(abi_offset!(Stat, st_mtime) == 88);
-    assert!(abi_offset!(Stat, st_mtime_nsec) == 96);
-    assert!(abi_offset!(Stat, st_ctime) == 104);
-    assert!(abi_offset!(Stat, st_ctime_nsec) == 112);
+    assert!(core::mem::offset_of!(Stat, st_dev) == 0);
+    assert!(core::mem::offset_of!(Stat, st_ino) == 8);
+    assert!(core::mem::offset_of!(Stat, st_nlink) == 16);
+    assert!(core::mem::offset_of!(Stat, st_mode) == 24);
+    assert!(core::mem::offset_of!(Stat, st_uid) == 28);
+    assert!(core::mem::offset_of!(Stat, st_gid) == 32);
+    assert!(core::mem::offset_of!(Stat, st_rdev) == 40);
+    assert!(core::mem::offset_of!(Stat, st_size) == 48);
+    assert!(core::mem::offset_of!(Stat, st_blksize) == 56);
+    assert!(core::mem::offset_of!(Stat, st_blocks) == 64);
+    assert!(core::mem::offset_of!(Stat, st_atime) == 72);
+    assert!(core::mem::offset_of!(Stat, st_atime_nsec) == 80);
+    assert!(core::mem::offset_of!(Stat, st_mtime) == 88);
+    assert!(core::mem::offset_of!(Stat, st_mtime_nsec) == 96);
+    assert!(core::mem::offset_of!(Stat, st_ctime) == 104);
+    assert!(core::mem::offset_of!(Stat, st_ctime_nsec) == 112);
 };
 
 /// The kernel's `struct stat` (include/uapi/asm-generic/stat.h, aarch64): what `newfstatat`
@@ -362,22 +370,22 @@ pub struct Stat {
 const _: () = {
     assert!(size_of::<Stat>() == 128);
     assert!(align_of::<Stat>() == 8);
-    assert!(abi_offset!(Stat, st_dev) == 0);
-    assert!(abi_offset!(Stat, st_ino) == 8);
-    assert!(abi_offset!(Stat, st_mode) == 16);
-    assert!(abi_offset!(Stat, st_nlink) == 20);
-    assert!(abi_offset!(Stat, st_uid) == 24);
-    assert!(abi_offset!(Stat, st_gid) == 28);
-    assert!(abi_offset!(Stat, st_rdev) == 32);
-    assert!(abi_offset!(Stat, st_size) == 48);
-    assert!(abi_offset!(Stat, st_blksize) == 56);
-    assert!(abi_offset!(Stat, st_blocks) == 64);
-    assert!(abi_offset!(Stat, st_atime) == 72);
-    assert!(abi_offset!(Stat, st_atime_nsec) == 80);
-    assert!(abi_offset!(Stat, st_mtime) == 88);
-    assert!(abi_offset!(Stat, st_mtime_nsec) == 96);
-    assert!(abi_offset!(Stat, st_ctime) == 104);
-    assert!(abi_offset!(Stat, st_ctime_nsec) == 112);
+    assert!(core::mem::offset_of!(Stat, st_dev) == 0);
+    assert!(core::mem::offset_of!(Stat, st_ino) == 8);
+    assert!(core::mem::offset_of!(Stat, st_mode) == 16);
+    assert!(core::mem::offset_of!(Stat, st_nlink) == 20);
+    assert!(core::mem::offset_of!(Stat, st_uid) == 24);
+    assert!(core::mem::offset_of!(Stat, st_gid) == 28);
+    assert!(core::mem::offset_of!(Stat, st_rdev) == 32);
+    assert!(core::mem::offset_of!(Stat, st_size) == 48);
+    assert!(core::mem::offset_of!(Stat, st_blksize) == 56);
+    assert!(core::mem::offset_of!(Stat, st_blocks) == 64);
+    assert!(core::mem::offset_of!(Stat, st_atime) == 72);
+    assert!(core::mem::offset_of!(Stat, st_atime_nsec) == 80);
+    assert!(core::mem::offset_of!(Stat, st_mtime) == 88);
+    assert!(core::mem::offset_of!(Stat, st_mtime_nsec) == 96);
+    assert!(core::mem::offset_of!(Stat, st_ctime) == 104);
+    assert!(core::mem::offset_of!(Stat, st_ctime_nsec) == 112);
 };
 
 impl Stat {
@@ -602,14 +610,22 @@ fn proc_fd_name(fd: u32, into: &mut [u8; PROC_FD_ROOM]) -> usize {
 
 // ---- extended attributes ----------------------------------------------------------------
 
-flag_set! {
-    /// `setxattr`'s flags (linux/xattr.h).
-    XattrFlags: u32 {
-        /// `XATTR_CREATE`: refused ([`Errno::Exist`]) where the attribute is there.
-        CREATE = 0x1;
-        /// `XATTR_REPLACE`: refused ([`Errno::NoData`]) where it is not.
-        REPLACE = 0x2;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum XattrFlagsDomain {}
+
+impl crate::flags::Domain for XattrFlagsDomain {
+    const NAME: &'static str = "XattrFlags";
+}
+
+/// `setxattr`'s flags (linux/xattr.h).
+pub type XattrFlags = crate::flags::Flags<u32, XattrFlagsDomain>;
+
+impl XattrFlags {
+    /// `XATTR_CREATE`: refused ([`Errno::Exist`]) where the attribute is there.
+    pub const CREATE: Self = Self::from_bits(0x1);
+    /// `XATTR_REPLACE`: refused ([`Errno::NoData`]) where it is not.
+    pub const REPLACE: Self = Self::from_bits(0x2);
 }
 
 /// `setxattr(path, name, value, flags)`: the extended attribute `name` of `path` set to
@@ -711,26 +727,34 @@ pub fn fadvise64(fd: Fd, offset: i64, len: i64, advice: FileAdvice) -> Result<()
     .map(|_| ())
 }
 
-flag_set! {
-    /// `mount`'s flags (`MS_*`, linux/mount.h).
-    MountFlags: u64 {
-        /// `MS_RDONLY`.
-        READ_ONLY = 0x1;
-        /// `MS_NOSUID`.
-        NO_SUID = 0x2;
-        /// `MS_NODEV`.
-        NO_DEV = 0x4;
-        /// `MS_NOEXEC`.
-        NO_EXEC = 0x8;
-        /// `MS_REMOUNT`.
-        REMOUNT = 0x20;
-        /// `MS_BIND`.
-        BIND = 0x1000;
-        /// `MS_REC`.
-        RECURSIVE = 0x4000;
-        /// `MS_PRIVATE`.
-        PRIVATE = 0x4_0000;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MountFlagsDomain {}
+
+impl crate::flags::Domain for MountFlagsDomain {
+    const NAME: &'static str = "MountFlags";
+}
+
+/// `mount`'s flags (`MS_*`, linux/mount.h).
+pub type MountFlags = crate::flags::Flags<u64, MountFlagsDomain>;
+
+impl MountFlags {
+    /// `MS_RDONLY`.
+    pub const READ_ONLY: Self = Self::from_bits(0x1);
+    /// `MS_NOSUID`.
+    pub const NO_SUID: Self = Self::from_bits(0x2);
+    /// `MS_NODEV`.
+    pub const NO_DEV: Self = Self::from_bits(0x4);
+    /// `MS_NOEXEC`.
+    pub const NO_EXEC: Self = Self::from_bits(0x8);
+    /// `MS_REMOUNT`.
+    pub const REMOUNT: Self = Self::from_bits(0x20);
+    /// `MS_BIND`.
+    pub const BIND: Self = Self::from_bits(0x1000);
+    /// `MS_REC`.
+    pub const RECURSIVE: Self = Self::from_bits(0x4000);
+    /// `MS_PRIVATE`.
+    pub const PRIVATE: Self = Self::from_bits(0x4_0000);
 }
 
 /// `mount(source, target, fstype, flags, data)`: a file system mounted on `target` (`None`
@@ -777,18 +801,26 @@ pub fn mount(
     .map(|_| ())
 }
 
-flag_set! {
-    /// `umount2`'s flags (linux/fs.h).
-    UnmountFlags: u32 {
-        /// `MNT_FORCE`.
-        FORCE = 0x1;
-        /// `MNT_DETACH`: detached now, freed once unused.
-        DETACH = 0x2;
-        /// `MNT_EXPIRE`.
-        EXPIRE = 0x4;
-        /// `UMOUNT_NOFOLLOW`: `target` a link is refused.
-        NO_FOLLOW = 0x8;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum UnmountFlagsDomain {}
+
+impl crate::flags::Domain for UnmountFlagsDomain {
+    const NAME: &'static str = "UnmountFlags";
+}
+
+/// `umount2`'s flags (linux/fs.h).
+pub type UnmountFlags = crate::flags::Flags<u32, UnmountFlagsDomain>;
+
+impl UnmountFlags {
+    /// `MNT_FORCE`.
+    pub const FORCE: Self = Self::from_bits(0x1);
+    /// `MNT_DETACH`: detached now, freed once unused.
+    pub const DETACH: Self = Self::from_bits(0x2);
+    /// `MNT_EXPIRE`.
+    pub const EXPIRE: Self = Self::from_bits(0x4);
+    /// `UMOUNT_NOFOLLOW`: `target` a link is refused.
+    pub const NO_FOLLOW: Self = Self::from_bits(0x8);
 }
 
 /// `umount2(target, flags)`: the mount on `target` taken away. [`Errno::Busy`] in use without
@@ -1022,13 +1054,13 @@ pub struct Sysinfo {
 const _: () = {
     assert!(size_of::<Sysinfo>() == 112);
     assert!(align_of::<Sysinfo>() == 8);
-    assert!(abi_offset!(Sysinfo, uptime) == 0);
-    assert!(abi_offset!(Sysinfo, loads) == 8);
-    assert!(abi_offset!(Sysinfo, totalram) == 32);
-    assert!(abi_offset!(Sysinfo, freeswap) == 72);
-    assert!(abi_offset!(Sysinfo, procs) == 80);
-    assert!(abi_offset!(Sysinfo, totalhigh) == 88);
-    assert!(abi_offset!(Sysinfo, mem_unit) == 104);
+    assert!(core::mem::offset_of!(Sysinfo, uptime) == 0);
+    assert!(core::mem::offset_of!(Sysinfo, loads) == 8);
+    assert!(core::mem::offset_of!(Sysinfo, totalram) == 32);
+    assert!(core::mem::offset_of!(Sysinfo, freeswap) == 72);
+    assert!(core::mem::offset_of!(Sysinfo, procs) == 80);
+    assert!(core::mem::offset_of!(Sysinfo, totalhigh) == 88);
+    assert!(core::mem::offset_of!(Sysinfo, mem_unit) == 104);
 };
 
 impl Sysinfo {

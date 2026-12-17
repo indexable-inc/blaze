@@ -37,24 +37,32 @@ pub const MAX_DEBOUNCE_TOKENS: usize = 256;
 #[repr(transparent)]
 pub struct WatchToken(pub u32);
 
-flag_set! {
-    /// OS-independent file change flags delivered by [`FsWatcher::wait`].
-    WatchEventKind: u32 {
-        /// File data was written or modified (or directory entry added/removed).
-        WRITE = 0x01;
-        /// File was renamed or moved (often part of an editor's atomic save).
-        RENAME = 0x02;
-        /// File metadata/attributes changed (`chmod`, `utimes`, etc.).
-        ATTRIB = 0x04;
-        /// File size extended.
-        EXTEND = 0x08;
-        /// File was unlinked or removed.
-        DELETE = 0x10;
-        /// New entry created inside a watched directory.
-        CREATE = 0x20;
-        /// Access to the watched vnode was revoked / unmounted or watch invalidated.
-        REVOKE = 0x40;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum WatchEventKindDomain {}
+
+impl crate::flags::Domain for WatchEventKindDomain {
+    const NAME: &'static str = "WatchEventKind";
+}
+
+/// OS-independent file change flags delivered by [`FsWatcher::wait`].
+pub type WatchEventKind = crate::flags::Flags<u32, WatchEventKindDomain>;
+
+impl WatchEventKind {
+    /// File data was written or modified (or directory entry added/removed).
+    pub const WRITE: Self = Self::from_bits(0x01);
+    /// File was renamed or moved (often part of an editor's atomic save).
+    pub const RENAME: Self = Self::from_bits(0x02);
+    /// File metadata/attributes changed (`chmod`, `utimes`, etc.).
+    pub const ATTRIB: Self = Self::from_bits(0x04);
+    /// File size extended.
+    pub const EXTEND: Self = Self::from_bits(0x08);
+    /// File was unlinked or removed.
+    pub const DELETE: Self = Self::from_bits(0x10);
+    /// New entry created inside a watched directory.
+    pub const CREATE: Self = Self::from_bits(0x20);
+    /// Access to the watched vnode was revoked / unmounted or watch invalidated.
+    pub const REVOKE: Self = Self::from_bits(0x40);
 }
 
 /// One raw file-change event delivered by [`FsWatcher::wait`].
@@ -334,85 +342,83 @@ pub use debounce::{ChangedToken, DebounceOpts, WatchDebouncer};
 // All three native watchers use the same bounded token table. Keep the
 // platform entry types local so their descriptors retain native ownership.
 #[cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), windows))]
-macro_rules! watch_table_methods {
-    () => {
-        /// Number of currently watched paths.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub const fn len(&self) -> usize {
-            self.len
-        }
+impl imp::FsWatcher {
+    /// Number of currently watched paths.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
 
-        /// Whether no paths are currently watched.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub const fn is_empty(&self) -> bool {
-            self.len == 0
-        }
+    /// Whether no paths are currently watched.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 
-        // A rearm keeps its slot even if a lower index has become vacant.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        fn watch_slot(&self, token: WatchToken) -> Result<usize, WatchError> {
-            let mut free = None;
-            let mut idx = 0usize;
-            while let Some(slot) = self.entries.get(idx) {
-                match slot {
-                    Some(entry) if entry.token == token => return Ok(idx),
-                    None if free.is_none() => free = Some(idx),
-                    Some(_) | None => {}
-                }
-                idx = idx.wrapping_add(1);
+    // A rearm keeps its slot even if a lower index has become vacant.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn watch_slot(&self, token: WatchToken) -> Result<usize, WatchError> {
+        let mut free = None;
+        let mut idx = 0usize;
+        while let Some(slot) = self.entries.get(idx) {
+            match slot {
+                Some(entry) if entry.token == token => return Ok(idx),
+                None if free.is_none() => free = Some(idx),
+                Some(_) | None => {}
             }
-            free.ok_or(WatchError::TableFull { capacity: self.entries.len() })
+            idx = idx.wrapping_add(1);
         }
+        free.ok_or(WatchError::TableFull { capacity: self.entries.len() })
+    }
 
-        // Replacing an owned descriptor closes it (also removing EVFILT_VNODE).
-        // inotify IDs need explicit removal, unless rearming reused the same ID.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        fn install_watch(&mut self, index: usize, entry: WatchedEntry) -> Result<(), WatchError> {
-            let slot = self.entries.get_mut(index)
-                .ok_or(WatchError::Sys { op: "watch slot", errno: Errno::Inval })?;
-            #[cfg(target_os = "linux")]
-            if let Some(old) = slot.as_ref() {
-                if old.wd != entry.wd {
-                    if let Err(errno) = remove_watch(self.inotify.fd(), old.wd) {
-                        // Keep the old registration on failure and roll back the new ID.
-                        remove_watch(self.inotify.fd(), entry.wd)
-                            .map_err(|errno| WatchError::Sys { op: "inotify_rm_watch(rollback)", errno })?;
-                        return Err(WatchError::Sys { op: "inotify_rm_watch(rearm)", errno });
-                    }
+    // Replacing an owned descriptor closes it (also removing EVFILT_VNODE).
+    // inotify IDs need explicit removal, unless rearming reused the same ID.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    fn install_watch(&mut self, index: usize, entry: imp::WatchedEntry) -> Result<(), WatchError> {
+        let slot = self.entries.get_mut(index)
+            .ok_or(WatchError::Sys { op: "watch slot", errno: Errno::Inval })?;
+        #[cfg(target_os = "linux")]
+        if let Some(old) = slot.as_ref() {
+            if old.wd != entry.wd {
+                if let Err(errno) = imp::remove_watch(self.inotify.fd(), old.wd) {
+                    // Keep the old registration on failure and roll back the new ID.
+                    imp::remove_watch(self.inotify.fd(), entry.wd)
+                        .map_err(|errno| WatchError::Sys { op: "inotify_rm_watch(rollback)", errno })?;
+                    return Err(WatchError::Sys { op: "inotify_rm_watch(rearm)", errno });
                 }
             }
-            if slot.is_none() {
-                self.len = self.len.saturating_add(1);
-            }
-            *slot = Some(entry);
-            Ok(())
         }
+        if slot.is_none() {
+            self.len = self.len.saturating_add(1);
+        }
+        *slot = Some(entry);
+        Ok(())
+    }
 
-        /// Removes the watch for `token` and releases its native resources.
-        #[blaze::noalloc]
-        #[blaze::nopanic]
-        pub fn unwatch(&mut self, token: WatchToken) -> bool {
-            let mut idx = 0usize;
-            while let Some(slot) = self.entries.get_mut(idx) {
-                idx = idx.wrapping_add(1);
-                let Some(entry) = slot.as_ref() else { continue };
-                if entry.token == token {
-                    #[cfg(target_os = "linux")]
-                    if remove_watch(self.inotify.fd(), entry.wd).is_err() {
-                        return false;
-                    }
-                    *slot = None;
-                    self.len = self.len.saturating_sub(1);
-                    return true;
+    /// Removes the watch for `token` and releases its native resources.
+    #[blaze::noalloc]
+    #[blaze::nopanic]
+    pub fn unwatch(&mut self, token: WatchToken) -> bool {
+        let mut idx = 0usize;
+        while let Some(slot) = self.entries.get_mut(idx) {
+            idx = idx.wrapping_add(1);
+            let Some(entry) = slot.as_ref() else { continue };
+            if entry.token == token {
+                #[cfg(target_os = "linux")]
+                if imp::remove_watch(self.inotify.fd(), entry.wd).is_err() {
+                    return false;
                 }
+                *slot = None;
+                self.len = self.len.saturating_sub(1);
+                return true;
             }
-            false
         }
-    };
+        false
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -424,17 +430,17 @@ mod imp {
         WatchToken, io,
     };
 
-    struct WatchedEntry {
+    pub(super) struct WatchedEntry {
         // Keeping the descriptor open keeps the EVFILT_VNODE registration alive.
         _fd: io::OwnedFd,
-        token: WatchToken,
+        pub(super) token: WatchToken,
     }
 
     /// macOS `kqueue` + `EVFILT_VNODE` file watcher with bounded descriptor table and clean `Drop`.
     pub struct FsWatcher {
         kq: io::OwnedFd,
-        entries: [Option<WatchedEntry>; MAX_WATCHED_FDS],
-        len: usize,
+        pub(super) entries: [Option<WatchedEntry>; MAX_WATCHED_FDS],
+        pub(super) len: usize,
     }
 
     const VNODE_NOTES: io::NoteFlags = io::NoteFlags::WRITE
@@ -467,8 +473,6 @@ mod imp {
         pub fn poll_fd(&self) -> Fd {
             self.kq.fd()
         }
-
-        watch_table_methods!();
 
         /// Registers or re-arms `path` under `token` using `O_EVTONLY | O_CLOEXEC` and `EVFILT_VNODE`.
         #[blaze::noalloc]
@@ -593,16 +597,16 @@ mod imp {
     };
 
     #[derive(Clone, Copy)]
-    struct WatchedEntry {
-        wd: io::Watch,
-        token: WatchToken,
+    pub(super) struct WatchedEntry {
+        pub(super) wd: io::Watch,
+        pub(super) token: WatchToken,
     }
 
     /// Linux `inotify` + `poll`. Closing the owned descriptor drops every watch.
     pub struct FsWatcher {
-        inotify: io::OwnedFd,
-        entries: [Option<WatchedEntry>; MAX_WATCHED_FDS],
-        len: usize,
+        pub(super) inotify: io::OwnedFd,
+        pub(super) entries: [Option<WatchedEntry>; MAX_WATCHED_FDS],
+        pub(super) len: usize,
     }
 
     const INOTIFY_MASK: io::InotifyMask = io::InotifyMask::MODIFY
@@ -626,7 +630,7 @@ mod imp {
 
     #[blaze::noalloc]
     #[blaze::nopanic]
-    fn remove_watch(fd: Fd, wd: io::Watch) -> Result<(), Errno> {
+    pub(super) fn remove_watch(fd: Fd, wd: io::Watch) -> Result<(), Errno> {
         // The kernel may have already removed the old inode after DELETE_SELF.
         match io::inotify_rm_watch(fd, wd) {
             Ok(()) | Err(Errno::Inval) => Ok(()),
@@ -656,8 +660,6 @@ mod imp {
         pub fn poll_fd(&self) -> Fd {
             self.inotify.fd()
         }
-
-        watch_table_methods!();
 
         /// Registers or re-arms `path` under `token`.
         #[blaze::noalloc]
@@ -810,16 +812,16 @@ mod imp {
         | FILE_NOTIFY_CHANGE_LAST_WRITE
         | FILE_NOTIFY_CHANGE_CREATION;
 
-    struct WatchedEntry {
+    pub(super) struct WatchedEntry {
         dir: OwnedHandle,
         event: OwnedHandle,
-        token: WatchToken,
+        pub(super) token: WatchToken,
     }
 
     /// One manual-reset event per directory. No completion packets can outlive a wait.
     pub struct FsWatcher {
-        entries: [Option<WatchedEntry>; MAX_WATCHED_FDS],
-        len: usize,
+        pub(super) entries: [Option<WatchedEntry>; MAX_WATCHED_FDS],
+        pub(super) len: usize,
     }
 
     #[blaze::noalloc]
@@ -873,8 +875,6 @@ mod imp {
         pub fn poll_fd(&self) -> Fd {
             Fd::new(-1)
         }
-
-        watch_table_methods!();
 
         /// Opens directory `path` for overlapped `ReadDirectoryChangesW` monitoring under `token`.
         #[blaze::noalloc]

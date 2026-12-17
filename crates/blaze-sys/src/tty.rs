@@ -549,7 +549,7 @@ pub fn openpty(initial: WindowSize) -> Result<PtyPair, TtyError> {
         let open_flags = OpenFlags::READ_WRITE
             .with(OpenFlags::NO_CONTROLLING_TTY)
             .with(OpenFlags::CLOSE_ON_EXEC);
-        let master = openat(CWD, crate::Path::new(cstr!("/dev/ptmx")), open_flags, 0)
+        let master = openat(CWD, crate::Path::new(const { crate::cstr_from_nul(b"/dev/ptmx\0") }), open_flags, 0)
             .map_err(|errno| TtyError::Os { op: "open(/dev/ptmx)", errno })?;
 
         // SAFETY: `TIOCPTYGRANT` takes no argument pointer on a valid ptmx master fd.
@@ -600,7 +600,7 @@ pub fn openpty(initial: WindowSize) -> Result<PtyPair, TtyError> {
         let open_flags = OpenFlags::READ_WRITE
             .with(OpenFlags::NO_CONTROLLING_TTY)
             .with(OpenFlags::CLOSE_ON_EXEC);
-        let master = openat(CWD, crate::Path::new(cstr!("/dev/ptmx")), open_flags, 0)
+        let master = openat(CWD, crate::Path::new(const { crate::cstr_from_nul(b"/dev/ptmx\0") }), open_flags, 0)
             .map_err(|errno| TtyError::Os { op: "open(/dev/ptmx)", errno })?;
 
         let mut unlock: core::ffi::c_int = 0;

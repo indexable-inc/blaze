@@ -65,8 +65,6 @@ mod std_hash;
 #[cfg(feature = "data")]
 mod data;
 
-pub use blaze_hash::fixed_width_writes;
-
 /// Borrow a fixed-width prefix and its remainder without copying or advancing on short input.
 #[inline]
 fn split_prefix<const N: usize>(bytes: &[u8]) -> Option<(&[u8; N], &[u8])> {
@@ -635,17 +633,23 @@ impl<T: Send + Sync, A: Allocator + Clone> Sharded<T, A> {
     #[track_caller]
     fn slot(&self, raw: u32) -> &(ContentId, T) {
         let (chunk, at) = chunk_of(raw);
-        self.slots.get(chunk)
+        let Some(value) = self.slots.get(chunk)
             .and_then(|slot| slot.get())
             .and_then(|slots| slots.get(at))
             .and_then(|slot| slot.get())
-            .expect("interner index has no published value")
+        else {
+            panic!("interner index has no published value");
+        };
+        value
     }
 
     fn shard(&self, id: &ContentId) -> &Shard<A> {
         let [a, b, c, d, ..] = id.0;
         let at = u32::from_le_bytes([a, b, c, d]).widen_to::<usize>() & self.mask;
-        self.shards.get(at).expect("shard mask exceeds allocated table")
+        let Some(shard) = self.shards.get(at) else {
+            panic!("shard mask exceeds allocated table");
+        };
+        shard
     }
 
     /// The index of `id` in `shard`, taking no lock.
@@ -706,19 +710,24 @@ impl<T: Send + Sync, A: Allocator + Clone + Send + Sync> Interner<T> for Sharded
                 }
             };
             if claimed.next == claimed.end {
-                let start = self.next
-                    .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_add(BLOCK))
-                    .expect("interner exhausted its u32 index blocks");
+                let start = match self.next.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+                    n.checked_add(BLOCK)
+                }) {
+                    Ok(start) => start,
+                    Err(at) => panic!("interner exhausted its u32 index blocks: {at}"),
+                };
                 *claimed = Claimed { next: start, end: start + BLOCK };
             }
             let raw = claimed.next;
             let (chunk, at) = chunk_of(raw);
-            let slots = self.slots.get(chunk).expect("interner chunk outside u32 space")
-                // alloc: once per chunk of slots, each twice the last: amortized, never per intern
-                .get_or_init(|| {
-                    boxed_table(FIRST << chunk, self.alloc.clone(), Once::new)
-                });
-            let slot = slots.get(at).expect("index outside allocated interner chunk");
+            let Some(cell) = self.slots.get(chunk) else {
+                panic!("interner chunk outside u32 space");
+            };
+            // alloc: once per chunk of slots, each twice the last: amortized, never per intern
+            let slots = cell.get_or_init(|| boxed_table(FIRST << chunk, self.alloc.clone(), Once::new));
+            let Some(slot) = slots.get(at) else {
+                panic!("index outside allocated interner chunk");
+            };
             assert!(slot.set((id, value)).is_ok(), "index {raw} handed out twice");
             claimed.next += 1;
             let grow = vacancy.fill(probe_hash(&id), raw);

@@ -191,43 +191,100 @@ mod sealed {
     pub trait Sealed {}
 }
 
-macro_rules! markers {
-    ($($(#[$doc:meta])* $name:ident => $row:ident;)*) => {$(
-        $(#[$doc])*
-        #[derive(Debug)]
-        pub enum $name {}
-        impl sealed::Sealed for $name {}
-        impl Producer for $name {
-            const ROW: Row = Row::$row;
-        }
-    )*};
+/// The expander's marker ([`Row::Expander`]).
+#[derive(Debug)]
+pub enum Expander {}
+impl sealed::Sealed for Expander {}
+impl Producer for Expander {
+    const ROW: Row = Row::Expander;
 }
 
-markers! {
-    /// The expander's marker ([`Row::Expander`]).
-    Expander => Expander;
-    /// The lowering's marker ([`Row::Lowering`]).
-    Lowering => Lowering;
-    /// The body checker's marker ([`Row::BodyChecker`]).
-    BodyChecker => BodyChecker;
-    /// The names solver's marker ([`Row::Names`]).
-    Names => Names;
-    /// The code builder's marker ([`Row::CodeBuilder`]).
-    CodeBuilder => CodeBuilder;
-    /// The whole binary's marker ([`Row::Whole`]).
-    Whole => Whole;
-    /// The file outliner's marker ([`Row::FileItems`]).
-    FileItems => FileItems;
-    /// The heads/impl-bucket stage's marker ([`Row::Heads`]).
-    Heads => Heads;
-    /// The units/graph/fetch stage's marker ([`Row::Units`]).
-    Units => Units;
-    /// The scripts/proc-macros stage's marker ([`Row::Scripts`]).
-    Scripts => Scripts;
-    /// The lint stage's marker ([`Row::Lint`]).
-    Lint => Lint;
-    /// The native linker stage's marker ([`Row::Native`]).
-    Native => Native;
+/// The lowering's marker ([`Row::Lowering`]).
+#[derive(Debug)]
+pub enum Lowering {}
+impl sealed::Sealed for Lowering {}
+impl Producer for Lowering {
+    const ROW: Row = Row::Lowering;
+}
+
+/// The body checker's marker ([`Row::BodyChecker`]).
+#[derive(Debug)]
+pub enum BodyChecker {}
+impl sealed::Sealed for BodyChecker {}
+impl Producer for BodyChecker {
+    const ROW: Row = Row::BodyChecker;
+}
+
+/// The names solver's marker ([`Row::Names`]).
+#[derive(Debug)]
+pub enum Names {}
+impl sealed::Sealed for Names {}
+impl Producer for Names {
+    const ROW: Row = Row::Names;
+}
+
+/// The code builder's marker ([`Row::CodeBuilder`]).
+#[derive(Debug)]
+pub enum CodeBuilder {}
+impl sealed::Sealed for CodeBuilder {}
+impl Producer for CodeBuilder {
+    const ROW: Row = Row::CodeBuilder;
+}
+
+/// The whole binary's marker ([`Row::Whole`]).
+#[derive(Debug)]
+pub enum Whole {}
+impl sealed::Sealed for Whole {}
+impl Producer for Whole {
+    const ROW: Row = Row::Whole;
+}
+
+/// The file outliner's marker ([`Row::FileItems`]).
+#[derive(Debug)]
+pub enum FileItems {}
+impl sealed::Sealed for FileItems {}
+impl Producer for FileItems {
+    const ROW: Row = Row::FileItems;
+}
+
+/// The heads/impl-bucket stage's marker ([`Row::Heads`]).
+#[derive(Debug)]
+pub enum Heads {}
+impl sealed::Sealed for Heads {}
+impl Producer for Heads {
+    const ROW: Row = Row::Heads;
+}
+
+/// The units/graph/fetch stage's marker ([`Row::Units`]).
+#[derive(Debug)]
+pub enum Units {}
+impl sealed::Sealed for Units {}
+impl Producer for Units {
+    const ROW: Row = Row::Units;
+}
+
+/// The scripts/proc-macros stage's marker ([`Row::Scripts`]).
+#[derive(Debug)]
+pub enum Scripts {}
+impl sealed::Sealed for Scripts {}
+impl Producer for Scripts {
+    const ROW: Row = Row::Scripts;
+}
+
+/// The lint stage's marker ([`Row::Lint`]).
+#[derive(Debug)]
+pub enum Lint {}
+impl sealed::Sealed for Lint {}
+impl Producer for Lint {
+    const ROW: Row = Row::Lint;
+}
+
+/// The native linker stage's marker ([`Row::Native`]).
+#[derive(Debug)]
+pub enum Native {}
+impl sealed::Sealed for Native {}
+impl Producer for Native {
+    const ROW: Row = Row::Native;
 }
 
 /// The id of producer `P`: the digest of its code, from [`Producers::get`] alone.
@@ -388,11 +445,11 @@ impl Producers {
     /// covers the row's entire behavior, including transitive callees and configuration.
     /// [`Row::Whole`] stays keyed by `build_id` unless explicitly overridden in `entries`.
     pub fn of_code(build_id: &[u8], entries: &[(Row, [u8; 32])]) -> Producers {
-        let mut rows = Row::ALL.map(|row| row_digest(BUILD_DOMAIN, row, build_id));
+        let mut producers = Producers { rows: Row::ALL.map(|row| row_digest(BUILD_DOMAIN, row, build_id)) };
         for &(row, code_id) in entries {
-            rows[row.index()] = row_digest(CODE_DOMAIN, row, &code_id);
+            *producers.row_mut(row) = row_digest(CODE_DOMAIN, row, &code_id);
         }
-        Producers { rows }
+        producers
     }
 
     /// A fixed table for a test: every row from `seed`. Two tests with one seed agree; nothing
@@ -402,10 +459,16 @@ impl Producers {
     }
 
     /// This table with `row` alone made from `seed`: the causal test's one moved producer.
-    pub fn planted_for_tests(self, row: Row, seed: &[u8]) -> Producers {
-        let mut rows = self.rows;
-        rows[row.index()] = row_digest(TEST_DOMAIN, row, seed);
-        Producers { rows }
+    pub fn planted_for_tests(mut self, row: Row, seed: &[u8]) -> Producers {
+        *self.row_mut(row) = row_digest(TEST_DOMAIN, row, seed);
+        self
+    }
+
+    fn row_mut(&mut self, row: Row) -> &mut ContentId {
+        let Some(id) = self.rows.get_mut(row.index()) else {
+            panic!("missing producer row {row:?}");
+        };
+        id
     }
 
     /// Producer `P`'s id.
@@ -416,7 +479,10 @@ impl Producers {
     /// The id of `row`, untyped: for a table that maps another key space onto rows (the drive's
     /// kinds), never for a key of one producer (take [`Producers::get`] there).
     pub fn row(&self, row: Row) -> &ContentId {
-        &self.rows[row.index()]
+        let Some(id) = self.rows.get(row.index()) else {
+            panic!("missing producer row {row:?}");
+        };
+        id
     }
 
     /// The whole table as one digest, rows in order: for a key that every producer's change

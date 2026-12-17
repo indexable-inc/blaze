@@ -217,51 +217,59 @@ mod on_macos {
     /// directory. replaces libc::AT_FDCWD.
     pub const CWD: Fd = Fd::new(-2);
 
-    flag_set! {
-        /// `open`'s flags (fcntl.h, macOS's numbers). macOS has no `O_DIRECT` (an uncached
-        /// file is [`set_no_cache`]) and no `O_PATH`.
-        OpenFlags: u32 {
-            /// `O_RDONLY`. replaces libc::O_RDONLY.
-            READ = 0x0000;
-            /// `O_WRONLY`. replaces libc::O_WRONLY.
-            WRITE = 0x0001;
-            /// `O_RDWR`. replaces libc::O_RDWR.
-            READ_WRITE = 0x0002;
-            /// `O_NONBLOCK`. replaces libc::O_NONBLOCK.
-            NONBLOCK = 0x0004;
-            /// `O_APPEND`. replaces libc::O_APPEND.
-            APPEND = 0x0008;
-            /// `O_SHLOCK`: atomically obtain a shared lock on open. replaces libc::O_SHLOCK.
-            SHLOCK = 0x0000_0010;
-            /// `O_EXLOCK`: atomically obtain an exclusive lock on open. replaces libc::O_EXLOCK.
-            EXLOCK = 0x0000_0020;
-            /// `O_NOFOLLOW`. replaces libc::O_NOFOLLOW.
-            NO_FOLLOW = 0x0100;
-            /// `O_CREAT`. replaces libc::O_CREAT.
-            CREATE = 0x0200;
-            /// `O_TRUNC`.
-            TRUNCATE = 0x0400;
-            /// `O_EXCL`. replaces libc::O_EXCL.
-            EXCLUSIVE = 0x0800;
-            /// `O_RESOLVE_BENEATH`: refuse paths escaping the directory descriptor (macOS 15+).
-            RESOLVE_BENEATH = 0x0000_1000;
-            /// `O_EVTONLY`: open for event notifications only (`EVFILT_VNODE`), without blocking
-            /// volume unmount or updating access time. replaces libc::O_EVTONLY.
-            EVTONLY = 0x8000;
-            /// `O_NOCTTY`. replaces libc::O_NOCTTY.
-            NO_CONTROLLING_TTY = 0x0002_0000;
-            /// `O_DIRECTORY`. replaces libc::O_DIRECTORY.
-            DIRECTORY = 0x0010_0000;
-            /// `O_SYMLINK`: open the symbolic link itself rather than its target.
-            /// replaces libc::O_SYMLINK.
-            SYMLINK = 0x0020_0000;
-            /// `O_DSYNC`.
-            DATA_SYNC = 0x0040_0000;
-            /// `O_CLOEXEC`. replaces libc::O_CLOEXEC.
-            CLOSE_ON_EXEC = 0x0100_0000;
-            /// `O_NOFOLLOW_ANY`: no component of the path may be a symbolic link.
-            NO_FOLLOW_ANY = 0x2000_0000;
-        }
+    #[doc(hidden)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum OpenFlagsDomain {}
+
+    impl crate::flags::Domain for OpenFlagsDomain {
+        const NAME: &'static str = "OpenFlags";
+    }
+
+    /// `open`'s flags (fcntl.h, macOS's numbers). macOS has no `O_DIRECT` (an uncached
+    /// file is [`set_no_cache`]) and no `O_PATH`.
+    pub type OpenFlags = crate::flags::Flags<u32, OpenFlagsDomain>;
+
+    impl OpenFlags {
+        /// `O_RDONLY`. replaces libc::O_RDONLY.
+        pub const READ: Self = Self::from_bits(0x0000);
+        /// `O_WRONLY`. replaces libc::O_WRONLY.
+        pub const WRITE: Self = Self::from_bits(0x0001);
+        /// `O_RDWR`. replaces libc::O_RDWR.
+        pub const READ_WRITE: Self = Self::from_bits(0x0002);
+        /// `O_NONBLOCK`. replaces libc::O_NONBLOCK.
+        pub const NONBLOCK: Self = Self::from_bits(0x0004);
+        /// `O_APPEND`. replaces libc::O_APPEND.
+        pub const APPEND: Self = Self::from_bits(0x0008);
+        /// `O_SHLOCK`: atomically obtain a shared lock on open. replaces libc::O_SHLOCK.
+        pub const SHLOCK: Self = Self::from_bits(0x0000_0010);
+        /// `O_EXLOCK`: atomically obtain an exclusive lock on open. replaces libc::O_EXLOCK.
+        pub const EXLOCK: Self = Self::from_bits(0x0000_0020);
+        /// `O_NOFOLLOW`. replaces libc::O_NOFOLLOW.
+        pub const NO_FOLLOW: Self = Self::from_bits(0x0100);
+        /// `O_CREAT`. replaces libc::O_CREAT.
+        pub const CREATE: Self = Self::from_bits(0x0200);
+        /// `O_TRUNC`.
+        pub const TRUNCATE: Self = Self::from_bits(0x0400);
+        /// `O_EXCL`. replaces libc::O_EXCL.
+        pub const EXCLUSIVE: Self = Self::from_bits(0x0800);
+        /// `O_RESOLVE_BENEATH`: refuse paths escaping the directory descriptor (macOS 15+).
+        pub const RESOLVE_BENEATH: Self = Self::from_bits(0x0000_1000);
+        /// `O_EVTONLY`: open for event notifications only (`EVFILT_VNODE`), without blocking
+        /// volume unmount or updating access time. replaces libc::O_EVTONLY.
+        pub const EVTONLY: Self = Self::from_bits(0x8000);
+        /// `O_NOCTTY`. replaces libc::O_NOCTTY.
+        pub const NO_CONTROLLING_TTY: Self = Self::from_bits(0x0002_0000);
+        /// `O_DIRECTORY`. replaces libc::O_DIRECTORY.
+        pub const DIRECTORY: Self = Self::from_bits(0x0010_0000);
+        /// `O_SYMLINK`: open the symbolic link itself rather than its target.
+        /// replaces libc::O_SYMLINK.
+        pub const SYMLINK: Self = Self::from_bits(0x0020_0000);
+        /// `O_DSYNC`.
+        pub const DATA_SYNC: Self = Self::from_bits(0x0040_0000);
+        /// `O_CLOEXEC`. replaces libc::O_CLOEXEC.
+        pub const CLOSE_ON_EXEC: Self = Self::from_bits(0x0100_0000);
+        /// `O_NOFOLLOW_ANY`: no component of the path may be a symbolic link.
+        pub const NO_FOLLOW_ANY: Self = Self::from_bits(0x2000_0000);
     }
 
     /// `openat`: `path` opened from `dir`, through the cold table; `mode` is passed for a
@@ -414,10 +422,10 @@ mod on_macos {
     const _: () = {
         assert!(size_of::<IoSlice<'_>>() == 16);
         assert!(align_of::<IoSlice<'_>>() == 8);
-        assert!(abi_offset!(IoSlice<'_>, len) == 8);
+        assert!(core::mem::offset_of!(IoSlice<'_>, len) == 8);
         assert!(size_of::<IoSliceMut<'_>>() == 16);
         assert!(align_of::<IoSliceMut<'_>>() == 8);
-        assert!(abi_offset!(IoSliceMut<'_>, len) == 8);
+        assert!(core::mem::offset_of!(IoSliceMut<'_>, len) == 8);
     };
 
     /// `F_PREALLOCATE` (sys/fcntl.h).
@@ -511,8 +519,8 @@ mod on_macos {
     const _: () = {
         assert!(size_of::<Radvisory>() == 16);
         assert!(align_of::<Radvisory>() == 8);
-        assert!(abi_offset!(Radvisory, offset) == 0);
-        assert!(abi_offset!(Radvisory, count) == 8);
+        assert!(core::mem::offset_of!(Radvisory, offset) == 0);
+        assert!(core::mem::offset_of!(Radvisory, count) == 8);
     };
 
     /// `fcntl(F_RDADVISE)`: the system's read-ahead of `count` bytes of `fd` at `at` begun,
@@ -531,17 +539,25 @@ mod on_macos {
         said(unsafe { fcntl(fd.raw(), F_RDADVISE, advice.as_mut_ptr().cast::<c_void>()) }).map(|_| ())
     }
 
-    flag_set! {
-        /// `fstore_t`'s `fst_flags` (sys/fcntl.h).
-        AllocateFlags: u32 {
-            /// `F_ALLOCATECONTIG`: one contiguous run, or nothing. replaces libc::F_ALLOCATECONTIG.
-            CONTIGUOUS = 0x0000_0002;
-            /// `F_ALLOCATEALL`: all of it, or nothing. replaces libc::F_ALLOCATEALL.
-            ALL = 0x0000_0004;
-            /// `F_ALLOCATEPERSIST`: do not free allocated space upon `close(2)`.
-            /// replaces libc::F_ALLOCATEPERSIST.
-            PERSIST = 0x0000_0008;
-        }
+    #[doc(hidden)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum AllocateFlagsDomain {}
+
+    impl crate::flags::Domain for AllocateFlagsDomain {
+        const NAME: &'static str = "AllocateFlags";
+    }
+
+    /// `fstore_t`'s `fst_flags` (sys/fcntl.h).
+    pub type AllocateFlags = crate::flags::Flags<u32, AllocateFlagsDomain>;
+
+    impl AllocateFlags {
+        /// `F_ALLOCATECONTIG`: one contiguous run, or nothing. replaces libc::F_ALLOCATECONTIG.
+        pub const CONTIGUOUS: Self = Self::from_bits(0x0000_0002);
+        /// `F_ALLOCATEALL`: all of it, or nothing. replaces libc::F_ALLOCATEALL.
+        pub const ALL: Self = Self::from_bits(0x0000_0004);
+        /// `F_ALLOCATEPERSIST`: do not free allocated space upon `close(2)`.
+        /// replaces libc::F_ALLOCATEPERSIST.
+        pub const PERSIST: Self = Self::from_bits(0x0000_0008);
     }
 
     /// `fstore_t`'s `fst_posmode` (sys/fcntl.h): where the range's offset counts from.
@@ -575,11 +591,11 @@ mod on_macos {
     const _: () = {
         assert!(size_of::<Fstore>() == 32);
         assert!(align_of::<Fstore>() == 8);
-        assert!(abi_offset!(Fstore, flags) == 0);
-        assert!(abi_offset!(Fstore, posmode) == 4);
-        assert!(abi_offset!(Fstore, offset) == 8);
-        assert!(abi_offset!(Fstore, length) == 16);
-        assert!(abi_offset!(Fstore, bytes_alloc) == 24);
+        assert!(core::mem::offset_of!(Fstore, flags) == 0);
+        assert!(core::mem::offset_of!(Fstore, posmode) == 4);
+        assert!(core::mem::offset_of!(Fstore, offset) == 8);
+        assert!(core::mem::offset_of!(Fstore, length) == 16);
+        assert!(core::mem::offset_of!(Fstore, bytes_alloc) == 24);
     };
 
     /// `fcntl(F_PREALLOCATE)`: the blocks `store` asks for allocated to `fd` without changing
@@ -609,10 +625,10 @@ mod on_macos {
     const _: () = {
         assert!(size_of::<Fpunchhole>() == 24);
         assert!(align_of::<Fpunchhole>() == 8);
-        assert!(abi_offset!(Fpunchhole, flags) == 0);
-        assert!(abi_offset!(Fpunchhole, reserved) == 4);
-        assert!(abi_offset!(Fpunchhole, offset) == 8);
-        assert!(abi_offset!(Fpunchhole, length) == 16);
+        assert!(core::mem::offset_of!(Fpunchhole, flags) == 0);
+        assert!(core::mem::offset_of!(Fpunchhole, reserved) == 4);
+        assert!(core::mem::offset_of!(Fpunchhole, offset) == 8);
+        assert!(core::mem::offset_of!(Fpunchhole, length) == 16);
     };
 
     /// `fcntl(F_PUNCHHOLE)`: deallocate `len` bytes starting at `at`, reading back as zeros;
@@ -741,14 +757,25 @@ pub fn open(path: Path<'_>, flags: OpenFlags, mode: u32) -> Result<OwnedFd, Errn
 pub use crate::linux::{LockOp, flock};
 
 #[cfg(target_os = "macos")]
-flag_set! {
-    /// Advisory file lock operations (sys/file.h).
-    LockOp: c_int {
-        SHARED = 1;
-        EXCLUSIVE = 2;
-        NONBLOCK = 4;
-        UNLOCK = 8;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum LockOpDomain {}
+
+#[cfg(target_os = "macos")]
+impl crate::flags::Domain for LockOpDomain {
+    const NAME: &'static str = "LockOp";
+}
+
+#[cfg(target_os = "macos")]
+/// Advisory file lock operations (sys/file.h).
+pub type LockOp = crate::flags::Flags<c_int, LockOpDomain>;
+
+#[cfg(target_os = "macos")]
+impl LockOp {
+    pub const SHARED: Self = Self::from_bits(1);
+    pub const EXCLUSIVE: Self = Self::from_bits(2);
+    pub const NONBLOCK: Self = Self::from_bits(4);
+    pub const UNLOCK: Self = Self::from_bits(8);
 }
 
 /// Takes or releases an advisory file lock. Use `NONBLOCK` for bounded waits.

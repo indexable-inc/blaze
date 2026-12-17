@@ -4,17 +4,17 @@
 //! scope backed by a compile-time invariant lifetime `'r`:
 //!
 //! - [`LexicalRegion<'r>`]: invariant-lifetime bump handle handing out [`Alloc`], [`Bump`],
-//!   [`BBox`], and typed frame allocations that cannot escape the closure.
+//!   guarded [`cap::Box`], and typed frame allocations that cannot escape the closure.
 //! - [`with_region`]: runs a `for<'r>` closure over a [`Frame`], resetting and trimming committed
 //!   memory down to `keep_committed` on exit or panic unwind via [`Frame::reset_guard`].
 //! - [`with_nested_region`] & [`LexicalRegion::nested`]: exclusive sub-regions that roll back
 //!   only inner allocations on exit or unwind.
-//! - [`region!`]: bind `with alloc = r.alloc() { ... }` inside the region to grow
+//! - Bind `with alloc = r.alloc() { ... }` inside the region to grow
 //!   [`blaze_own::cap::Vec`] and [`blaze_own::cap::String`] in its frame.
 
 use core::{fmt, marker::PhantomData};
 
-use blaze_own::{Alloc, BBox, Box as OwnBox, Bump};
+use blaze_own::{Alloc, Bump, DropWith, LinearGuard, cap};
 
 use crate::frame::{Frame, Marker};
 
@@ -35,7 +35,7 @@ impl Drop for RegionResetGuard<'_> {
 /// A lexically scoped bump region with invariant lifetime `'r`.
 ///
 /// Created only inside higher-ranked closures ([`with_region`], [`with_nested_region`],
-/// [`LexicalRegion::nested`], or [`region!`]): the invariant `'r` parameter and `for<'r>` bound
+/// or [`LexicalRegion::nested`]): the invariant `'r` parameter and `for<'r>` bound
 /// prove at compile time that nothing allocated through [`LexicalRegion::alloc`],
 /// [`LexicalRegion::bump`], or any container helper can escape the lexical region.
 pub struct LexicalRegion<'r> {
@@ -115,10 +115,14 @@ impl LexicalRegion<'_> {
         self.frame.alloc_str(text)
     }
 
-    /// Boxes `value` in this region as a [`BBox`].
+    /// Boxes `value` in this region as a guarded [`cap::Box`].
     #[inline]
-    pub fn boxed<T>(&self, value: T) -> BBox<'_, T> {
-        OwnBox::new_in(value, self.bump())
+    pub fn boxed<T>(&self, value: T) -> LinearGuard<cap::Box<T>, impl FnOnce(cap::Box<T>) + '_> {
+        let bump = self.bump();
+        let boxed = with alloc = self.alloc() {
+            cap::Box::new(value)
+        };
+        LinearGuard::new(boxed, move |boxed| boxed.drop_with(bump))
     }
 
     /// Bytes currently in use in the underlying frame.
@@ -197,118 +201,6 @@ pub fn with_nested_region<R>(
     f(region)
 }
 
-/// Adapter trait powering [`region!`] so the same macro opens a resetting top-level region on a
-/// [`Frame`] and a marker-rollback sub-region on an enclosing [`LexicalRegion`].
-pub trait RegionOwner {
-    /// Opens a lexical region (top-level reset + trim on [`Frame`], marker rollback on [`LexicalRegion`]).
-    fn enter_lexical_region<R>(
-        &mut self,
-        keep_committed: usize,
-        f: impl for<'r> FnOnce(LexicalRegion<'r>) -> R,
-    ) -> R;
-
-    /// Opens a marker-rollback nested sub-region without resetting earlier allocations.
-    fn enter_nested_region<R>(
-        &mut self,
-        f: impl for<'r> FnOnce(LexicalRegion<'r>) -> R,
-    ) -> R;
-}
-
-impl RegionOwner for Frame {
-    #[inline]
-    fn enter_lexical_region<R>(
-        &mut self,
-        keep_committed: usize,
-        f: impl for<'r> FnOnce(LexicalRegion<'r>) -> R,
-    ) -> R {
-        with_region(self, keep_committed, f)
-    }
-
-    #[inline]
-    fn enter_nested_region<R>(
-        &mut self,
-        f: impl for<'r> FnOnce(LexicalRegion<'r>) -> R,
-    ) -> R {
-        with_nested_region(self, f)
-    }
-}
-
-impl RegionOwner for LexicalRegion<'_> {
-    #[inline]
-    fn enter_lexical_region<R>(
-        &mut self,
-        _keep_committed: usize,
-        f: impl for<'r> FnOnce(LexicalRegion<'r>) -> R,
-    ) -> R {
-        self.nested(f)
-    }
-
-    #[inline]
-    fn enter_nested_region<R>(
-        &mut self,
-        f: impl for<'r> FnOnce(LexicalRegion<'r>) -> R,
-    ) -> R {
-        self.nested(f)
-    }
-}
-
-/// Zero-boilerplate lexical bump region macro.
-///
-/// # Forms
-/// - `region!(frame => r { ... })`: top-level region resetting `frame` and keeping one warm
-///   [`CHUNK`](crate::chunks::CHUNK) on drop/unwind; when given an enclosing `LexicalRegion`,
-///   automatically opens a marker-rollback nested sub-region.
-/// - `region!(frame, keep_committed => r { ... })`: top-level region with explicit
-///   `keep_committed` trim watermark.
-/// - `region!(nested frame => r { ... })`: explicit marker-rollback sub-region on a [`Frame`].
-/// - Add `mut` before `r` (`region!(frame => mut r { ... })`) when opening inner `region!(r => ...)`
-///   sub-regions inside the block.
-#[macro_export]
-macro_rules! region {
-    (nested $owner:expr => mut $r:ident { $($body:tt)* }) => {{
-        use $crate::lexical_region::RegionOwner as _;
-        $owner.enter_nested_region(|mut $r: $crate::lexical_region::LexicalRegion<'_>| {
-            $($body)*
-        })
-    }};
-    (nested $owner:expr => $r:ident { $($body:tt)* }) => {{
-        use $crate::lexical_region::RegionOwner as _;
-        $owner.enter_nested_region(|$r: $crate::lexical_region::LexicalRegion<'_>| {
-            $($body)*
-        })
-    }};
-    ($owner:expr, $keep:expr => mut $r:ident { $($body:tt)* }) => {{
-        use $crate::lexical_region::RegionOwner as _;
-        $owner.enter_lexical_region($keep, |mut $r: $crate::lexical_region::LexicalRegion<'_>| {
-            $($body)*
-        })
-    }};
-    ($owner:expr, $keep:expr => $r:ident { $($body:tt)* }) => {{
-        use $crate::lexical_region::RegionOwner as _;
-        $owner.enter_lexical_region($keep, |$r: $crate::lexical_region::LexicalRegion<'_>| {
-            $($body)*
-        })
-    }};
-    ($owner:expr => mut $r:ident { $($body:tt)* }) => {{
-        use $crate::lexical_region::RegionOwner as _;
-        $owner.enter_lexical_region(
-            $crate::chunks::CHUNK,
-            |mut $r: $crate::lexical_region::LexicalRegion<'_>| {
-                $($body)*
-            },
-        )
-    }};
-    ($owner:expr => $r:ident { $($body:tt)* }) => {{
-        use $crate::lexical_region::RegionOwner as _;
-        $owner.enter_lexical_region(
-            $crate::chunks::CHUNK,
-            |$r: $crate::lexical_region::LexicalRegion<'_>| {
-                $($body)*
-            },
-        )
-    }};
-}
-
 #[cfg(test)]
 mod tests {
     use std::panic;
@@ -321,19 +213,18 @@ mod tests {
     use crate::frame::Frame;
 
     #[test]
-    fn nested_region_macro_rolls_back_to_marker_preserving_outer_bytes() {
+    fn nested_region_rolls_back_to_marker_preserving_outer_bytes() {
         let Ok(mut frame) = Frame::with_reserve(16 << 20, Tag::Other) else {
             panic!("failed to reserve test frame");
         };
 
-        let total = region!(frame => mut outer {
+        let total = with_region(&mut frame, CHUNK, |mut outer| {
             let outer_vals = outer.alloc_slice_copy(&[10u64, 20, 30]);
             let outer_sum: u64 = outer_vals.iter().sum();
             let used_after_outer = outer.used();
             assert!(used_after_outer > 0);
 
-            // Inner `region!` over `outer` uses the exclusive rollback guard.
-            let inner_sum = region!(outer => inner {
+            let inner_sum = outer.nested(|inner| {
                 with alloc = inner.alloc() {
                     let bump = inner.bump();
                     let mut v = LinearGuard::new(cap::Vec::with_capacity(64), |v| v.drop_with(bump));
@@ -354,7 +245,7 @@ mod tests {
             let second_inner = outer.nested(|inner2| {
                 let b = inner2.boxed(7u64);
                 assert!(inner2.used() > used_after_outer);
-                *b
+                **b
             });
             assert_eq!(outer.used(), used_after_outer);
 
@@ -408,8 +299,7 @@ mod tests {
         assert_eq!(sum, 45);
         assert_eq!(frame.used(), before);
 
-        // Explicit `region!(nested frame => ...)` form also rolls back to `before`.
-        let extra = region!(nested frame => inner {
+        let extra = with_nested_region(&mut frame, |inner| {
             let s = inner.alloc_str("ephemeral");
             assert!(inner.used() > before);
             s.len()
@@ -425,7 +315,7 @@ mod tests {
         };
 
         // Allocate 3 MiB burst (> 2 MiB CHUNK), then verify `keep_committed = CHUNK` trims back.
-        let len = region!(frame, CHUNK => r {
+        let len = with_region(&mut frame, CHUNK, |r| {
             let big = r.alloc_slice_fill_with(3 << 20, |i| u8::try_from(i & 0xff).unwrap_or(0));
             assert!(r.committed() > CHUNK);
             big.len()
@@ -456,13 +346,13 @@ mod tests {
         };
 
         // 1. Panic inside a nested region rolls back only to the inner marker; outer stays alive.
-        let survived = region!(frame, CHUNK => mut outer {
+        let survived = with_region(&mut frame, CHUNK, |mut outer| {
             let _ = outer.alloc_slice_copy(&[0xaau8; 256]);
             let before_inner = outer.used();
             assert!(before_inner >= 256);
 
             let caught = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-                region!(outer => inner {
+                outer.nested(|inner| {
                     let _ = inner.alloc_slice_fill_with(4096, |_| 0xbbu8);
                     assert!(inner.used() > before_inner);
                     panic!("simulated panic inside nested lexical region");
@@ -477,7 +367,7 @@ mod tests {
 
         // 2. Panic inside a top-level region with `keep_committed = 0` resets and trims to 0.
         let top_unwound = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            region!(frame, 0 => r {
+            with_region(&mut frame, 0, |r| {
                 let _ = r.alloc_slice_fill_with(3 << 20, |_| 0xccu8);
                 assert!(r.used() > 0);
                 assert!(r.committed() > CHUNK);
@@ -495,7 +385,7 @@ mod tests {
             panic!("failed to reserve test frame");
         };
 
-        let total = region!(frame, 0 => r {
+        let total = with_region(&mut frame, 0, |r| {
             let arena = r.arena();
             with alloc = arena.alloc() {
                 let mut v = LinearGuard::new(cap::Vec::new(), |v| v.drop_with(arena));

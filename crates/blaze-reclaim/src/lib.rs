@@ -228,7 +228,10 @@ pub fn enter() -> Guard {
             Some(slot) if depth != 0 => slot,
             Some(_) | None => begin(local),
         };
-        local.depth.set(depth.checked_add(1).expect("reclaim guard depth exhausted"));
+        let Some(next) = depth.checked_add(1) else {
+            panic!("reclaim guard depth exhausted");
+        };
+        local.depth.set(next);
         Guard { slot, _thread: PhantomData }
     })
 }
@@ -589,7 +592,9 @@ impl Limbo {
         self.held.retain_mut(|(grace, value)| {
             if horizon.passed(*grace) {
                 // Only the empty entry is dropped here, while the caller holds the lock.
-                values.push(value.take().expect("a held retirement owns its value"));
+                if let Some(v) = value.take() {
+                    values.push(v);
+                }
                 return false;
             }
             grace.include_in_min(&mut next_min);

@@ -557,19 +557,64 @@ impl KeyPart for bool {
     }
 }
 
-macro_rules! fixed_width {
-    ($($ty:ty => $tag:ident,)*) => {$(
-        impl KeyPart for $ty {
-            fn put(&self, w: &mut PartWriter<'_>) {
-                w.scalar(tag::$tag, self.to_le_bytes());
-            }
-        }
-    )*};
+impl KeyPart for u8 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::U8, self.to_le_bytes());
+    }
 }
 
-fixed_width! {
-    u8 => U8, u16 => U16, u32 => U32, u64 => U64, u128 => U128,
-    i8 => I8, i16 => I16, i32 => I32, i64 => I64, i128 => I128,
+impl KeyPart for u16 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::U16, self.to_le_bytes());
+    }
+}
+
+impl KeyPart for u32 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::U32, self.to_le_bytes());
+    }
+}
+
+impl KeyPart for u64 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::U64, self.to_le_bytes());
+    }
+}
+
+impl KeyPart for u128 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::U128, self.to_le_bytes());
+    }
+}
+
+impl KeyPart for i8 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::I8, self.to_le_bytes());
+    }
+}
+
+impl KeyPart for i16 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::I16, self.to_le_bytes());
+    }
+}
+
+impl KeyPart for i32 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::I32, self.to_le_bytes());
+    }
+}
+
+impl KeyPart for i64 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::I64, self.to_le_bytes());
+    }
+}
+
+impl KeyPart for i128 {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.scalar(tag::I128, self.to_le_bytes());
+    }
 }
 
 impl KeyPart for char {
@@ -651,27 +696,98 @@ impl<T: KeyPart> KeyPart for Option<T> {
     }
 }
 
-macro_rules! tuples {
-    ($(($arity:literal $(, $t:ident $i:tt)*))*) => {$(
-        impl<$($t: KeyPart),*> KeyPart for ($($t,)*) {
-            fn put(&self, w: &mut PartWriter<'_>) {
-                w.feed(&[tag::TUPLE, $arity]);
-                $(self.$i.put(w);)*
-            }
-        }
-    )*};
+impl KeyPart for () {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 0]);
+    }
 }
 
-tuples! {
-    (0)
-    (1, A 0)
-    (2, A 0, B 1)
-    (3, A 0, B 1, C 2)
-    (4, A 0, B 1, C 2, D 3)
-    (5, A 0, B 1, C 2, D 3, E 4)
-    (6, A 0, B 1, C 2, D 3, E 4, F 5)
-    (7, A 0, B 1, C 2, D 3, E 4, F 5, G 6)
-    (8, A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7)
+impl<A: KeyPart> KeyPart for (A,) {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 1]);
+        self.0.put(w);
+    }
+}
+
+impl<A: KeyPart, B: KeyPart> KeyPart for (A, B) {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 2]);
+        self.0.put(w);
+        self.1.put(w);
+    }
+}
+
+impl<A: KeyPart, B: KeyPart, C: KeyPart> KeyPart for (A, B, C) {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 3]);
+        self.0.put(w);
+        self.1.put(w);
+        self.2.put(w);
+    }
+}
+
+impl<A: KeyPart, B: KeyPart, C: KeyPart, D: KeyPart> KeyPart for (A, B, C, D) {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 4]);
+        self.0.put(w);
+        self.1.put(w);
+        self.2.put(w);
+        self.3.put(w);
+    }
+}
+
+impl<A: KeyPart, B: KeyPart, C: KeyPart, D: KeyPart, E: KeyPart> KeyPart for (A, B, C, D, E) {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 5]);
+        self.0.put(w);
+        self.1.put(w);
+        self.2.put(w);
+        self.3.put(w);
+        self.4.put(w);
+    }
+}
+
+impl<A: KeyPart, B: KeyPart, C: KeyPart, D: KeyPart, E: KeyPart, F: KeyPart> KeyPart for (A, B, C, D, E, F) {
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 6]);
+        self.0.put(w);
+        self.1.put(w);
+        self.2.put(w);
+        self.3.put(w);
+        self.4.put(w);
+        self.5.put(w);
+    }
+}
+
+impl<A: KeyPart, B: KeyPart, C: KeyPart, D: KeyPart, E: KeyPart, F: KeyPart, G: KeyPart>
+    KeyPart for (A, B, C, D, E, F, G)
+{
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 7]);
+        self.0.put(w);
+        self.1.put(w);
+        self.2.put(w);
+        self.3.put(w);
+        self.4.put(w);
+        self.5.put(w);
+        self.6.put(w);
+    }
+}
+
+impl<A: KeyPart, B: KeyPart, C: KeyPart, D: KeyPart, E: KeyPart, F: KeyPart, G: KeyPart, H: KeyPart>
+    KeyPart for (A, B, C, D, E, F, G, H)
+{
+    fn put(&self, w: &mut PartWriter<'_>) {
+        w.feed(&[tag::TUPLE, 8]);
+        self.0.put(w);
+        self.1.put(w);
+        self.2.put(w);
+        self.3.put(w);
+        self.4.put(w);
+        self.5.put(w);
+        self.6.put(w);
+        self.7.put(w);
+    }
 }
 
 #[cfg(test)]

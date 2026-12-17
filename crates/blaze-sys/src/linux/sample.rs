@@ -78,9 +78,9 @@ struct SigEvent {
 
 const _: () = {
     assert!(size_of::<SigEvent>() == 64);
-    assert!(abi_offset!(SigEvent, tid) == 16);
+    assert!(core::mem::offset_of!(SigEvent, tid) == 16);
     assert!(size_of::<ItimerSpec>() == 32);
-    assert!(abi_offset!(ItimerSpec, value) == 16);
+    assert!(core::mem::offset_of!(ItimerSpec, value) == 16);
 };
 
 /// A CPU-time timer of the calling thread that, on each expiry, sends `signal` to thread `tid`
@@ -213,10 +213,16 @@ static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// `si_code` of a POSIX timer's signal.
 const SI_TIMER: i32 = -2;
 
-/// Null → RESERVED → a static slot → null. RESERVED is deliberately misaligned for Slot.
-/// Only a committed pointer is readable by the signal handler.
-// Stage-0 can emit this integer cast in a constant, but only lowers without_provenance_mut at runtime.
-const RESERVED: *mut Slot = 1usize as *mut Slot;
+/// Null → reserved → a static slot → null. Only a committed pointer is readable
+/// by the signal handler. Address 1 is deliberately misaligned for Slot.
+#[inline]
+#[blaze::noalloc]
+#[blaze::nopanic]
+fn reserved_slot() -> *mut Slot {
+    // Stage-0 lowers without_provenance_mut only at runtime.
+    core::ptr::without_provenance_mut(1)
+}
+
 static REGISTERED: [AtomicPtr<Slot>; SLOTS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; SLOTS];
 
 // Linux kernel timer IDs are nonnegative. Serialize registration and teardown without
@@ -310,7 +316,7 @@ fn register<
         return if recorded { Ok(()) } else { Err(SampleError::Entered) };
     }
     for (index, cell) in registry.iter().enumerate() {
-        if cell.compare_exchange(core::ptr::null_mut(), RESERVED, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        if cell.compare_exchange(core::ptr::null_mut(), reserved_slot(), Ordering::AcqRel, Ordering::Acquire).is_err() {
             continue;
         }
         // Only uniqueness is required here. The cell's release store publishes the slot.
@@ -407,7 +413,7 @@ fn unregister<#[blaze::noalloc] #[blaze::nopanic] D: FnOnce(TimerId) -> Result<(
 #[blaze::noalloc]
 fn mapping_of(address: u64) -> Result<Option<(u64, u64)>, SampleError> {
     let flags = super::OpenFlags::READ | super::OpenFlags::CLOSE_ON_EXEC;
-    let path = Path::new(cstr!("/proc/self/maps"));
+    let path = Path::new(const { crate::cstr_from_nul(b"/proc/self/maps\0") });
     let file = super::retry_intr(|| super::openat(super::CWD, path, flags, 0))
         .map_err(|errno| SampleError::Call { call: "openat /proc/self/maps", errno })?;
     let mut buf = [0u8; 4096];
@@ -485,7 +491,7 @@ extern "C" fn on_tick(signal: i32, info: *mut c_void, context: *mut c_void) {
         return;
     };
     let registered = cell.load(Ordering::Acquire);
-    if registered.is_null() || registered == RESERVED {
+    if registered.is_null() || registered == reserved_slot() {
         return;
     }
     // SAFETY: the acquire load saw a released pointer derived from a static
@@ -545,7 +551,7 @@ mod tests {
         assert!(!SLOT.entered());
         assert!(registry[0].load(Ordering::Acquire).is_null());
         let fail_arm = |_, _| {
-            reserved = registry[0].load(Ordering::Acquire) == RESERVED && !SLOT.entered();
+            reserved = registry[0].load(Ordering::Acquire) == reserved_slot() && !SLOT.entered();
             Err(Errno::Inval)
         };
         assert_eq!(
@@ -574,7 +580,7 @@ mod tests {
     #[test]
     fn full_registry_and_failed_rollback_do_not_lose_ownership() {
         static SLOT: Slot = Slot::new();
-        let registry = [AtomicPtr::new(RESERVED)];
+        let registry = [AtomicPtr::new(reserved_slot())];
         let create = |_, _, _| Ok(TimerId(0));
         let arm = |_, _| Err(Errno::Inval);
         let delete = |_| Err(Errno::Perm);

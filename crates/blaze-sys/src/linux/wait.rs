@@ -142,22 +142,30 @@ pub fn futex_wake_shared(word: &AtomicU32, most: u32) -> Result<u32, Errno> {
     .and_then(|woken| u32::try_from(woken).map_err(raw::overflow))
 }
 
-flag_set! {
-    /// What a poll waits for and what it found (`POLL*`).
-    PollEvents: i16 {
-        /// `POLLIN`.
-        IN = 0x01;
-        /// `POLLPRI`.
-        PRI = 0x02;
-        /// `POLLOUT`.
-        OUT = 0x04;
-        /// `POLLERR`.
-        ERR = 0x08;
-        /// `POLLHUP`.
-        HUP = 0x10;
-        /// `POLLNVAL`.
-        NVAL = 0x20;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PollEventsDomain {}
+
+impl crate::flags::Domain for PollEventsDomain {
+    const NAME: &'static str = "PollEvents";
+}
+
+/// What a poll waits for and what it found (`POLL*`).
+pub type PollEvents = crate::flags::Flags<i16, PollEventsDomain>;
+
+impl PollEvents {
+    /// `POLLIN`.
+    pub const IN: Self = Self::from_bits(0x01);
+    /// `POLLPRI`.
+    pub const PRI: Self = Self::from_bits(0x02);
+    /// `POLLOUT`.
+    pub const OUT: Self = Self::from_bits(0x04);
+    /// `POLLERR`.
+    pub const ERR: Self = Self::from_bits(0x08);
+    /// `POLLHUP`.
+    pub const HUP: Self = Self::from_bits(0x10);
+    /// `POLLNVAL`.
+    pub const NVAL: Self = Self::from_bits(0x20);
 }
 
 /// `struct pollfd`.

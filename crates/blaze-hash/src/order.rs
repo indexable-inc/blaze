@@ -43,6 +43,23 @@ struct Slot<K, V> {
     value: V,
 }
 
+impl<K, V> Slot<K, V> {
+    #[inline]
+    fn pair(&self) -> (&K, &V) {
+        (&self.key, &self.value)
+    }
+
+    #[inline]
+    fn pair_mut(&mut self) -> (&K, &mut V) {
+        (&self.key, &mut self.value)
+    }
+
+    #[inline]
+    fn into_pair(self) -> (K, V) {
+        (self.key, self.value)
+    }
+}
+
 /// A map that iterates in the order its keys were first inserted, on the hasher `S`, in the
 /// allocator `A`.
 pub struct OrderMap<K, V, S, A: Allocator + Clone> {
@@ -229,13 +246,13 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
     /// The entry at `index` in insertion order.
     #[inline]
     pub fn get_index(&self, index: usize) -> Option<(&K, &V)> {
-        self.entries.get(index).map(|it| (&it.key, &it.value))
+        self.entries.get(index).map(Slot::pair)
     }
 
     /// The entry at `index`, its value to change.
     #[inline]
     pub fn get_index_mut(&mut self, index: usize) -> Option<(&K, &mut V)> {
-        self.entries.get_mut(index).map(|it| (&it.key, &mut it.value))
+        self.entries.get_mut(index).map(Slot::pair_mut)
     }
 
     /// The entry inserted first of those held.
@@ -247,7 +264,7 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
     /// The entry inserted last of those held.
     #[inline]
     pub fn last(&self) -> Option<(&K, &V)> {
-        self.entries.last().map(|it| (&it.key, &it.value))
+        self.entries.last().map(Slot::pair)
     }
 
     /// The entries in insertion order.
@@ -285,7 +302,7 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
         let at = self.entries.len().checked_sub(1)?;
         self.unlink(at)?;
         let last = self.entries.pop()?;
-        Some((last.key, last.value))
+        Some(last.into_pair())
     }
 
     /// Removes the entry at `index` by moving the last entry into its place: O(1), and the
@@ -302,7 +319,7 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
         self.unlink(index)?;
         let removed = self.entries.remove_swap(index);
         *self.table.get_mut(slot) = held(index);
-        Some((removed.key, removed.value))
+        Some(removed.into_pair())
     }
 
     /// Removes the entry at `index` and moves every later entry one index down: O(n), and the
@@ -316,7 +333,7 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
                 *at -= 1;
             }
         }
-        Some((removed.key, removed.value))
+        Some(removed.into_pair())
     }
 
     /// Keeps the entries `keep` says to, in their order.
@@ -502,36 +519,74 @@ pub struct IterMut<'a, K, V>(core::slice::IterMut<'a, Slot<K, V>>);
 pub struct IntoIter<K, V, A: Allocator>(blaze_own::vec::IntoIter<Slot<K, V>, A>);
 
 // Both directions expose the same entry without its cached hash.
-macro_rules! order_iter {
-    ([$($params:tt)*] $iter:ty, $item:ty, $project:expr) => {
-        impl<$($params)*> Iterator for $iter {
-            type Item = $item;
+impl<'a, K, V> Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
 
-            #[inline]
-            fn next(&mut self) -> Option<Self::Item> {
-                self.0.next().map($project)
-            }
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(Slot::pair)
+    }
 
-            #[inline]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                self.0.size_hint()
-            }
-        }
-
-        impl<$($params)*> DoubleEndedIterator for $iter {
-            #[inline]
-            fn next_back(&mut self) -> Option<Self::Item> {
-                self.0.next_back().map($project)
-            }
-        }
-
-        impl<$($params)*> ExactSizeIterator for $iter {}
-    };
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
 }
 
-order_iter!(['a, K, V] Iter<'a, K, V>, (&'a K, &'a V), |it| (&it.key, &it.value));
-order_iter!(['a, K, V] IterMut<'a, K, V>, (&'a K, &'a mut V), |it| (&it.key, &mut it.value));
-order_iter!([K, V, A: Allocator] IntoIter<K, V, A>, (K, V), |it| (it.key, it.value));
+impl<'a, K, V> DoubleEndedIterator for Iter<'a, K, V> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(Slot::pair)
+    }
+}
+
+impl<'a, K, V> ExactSizeIterator for Iter<'a, K, V> {}
+
+impl<'a, K, V> Iterator for IterMut<'a, K, V> {
+    type Item = (&'a K, &'a mut V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(Slot::pair_mut)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<'a, K, V> DoubleEndedIterator for IterMut<'a, K, V> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(Slot::pair_mut)
+    }
+}
+
+impl<'a, K, V> ExactSizeIterator for IterMut<'a, K, V> {}
+
+impl<K, V, A: Allocator> Iterator for IntoIter<K, V, A> {
+    type Item = (K, V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(Slot::into_pair)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<K, V, A: Allocator> DoubleEndedIterator for IntoIter<K, V, A> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(Slot::into_pair)
+    }
+}
+
+impl<K, V, A: Allocator> ExactSizeIterator for IntoIter<K, V, A> {}
 
 impl<K, V, S, A: Allocator + Clone> IntoIterator for OrderMap<K, V, S, A> {
     type Item = (K, V);

@@ -294,16 +294,21 @@ mod native {
     #[target_feature(enable = "avx2")]
     fn round<const R: usize>(state: &mut [Word; 16], m: &[Word; 16]) {
         // Constant indices keep the permutation out of the register data path.
-        let t = const { permutation(R) };
+        let [i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, i14, i15] =
+            const { permutation(R) };
+        let word = |index: usize| match m.get(index) {
+            Some(&value) => value,
+            None => panic!("invalid BLAKE3 message index {index} in round {R}"),
+        };
         let [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15] = state;
-        mix(s0, s4, s8, s12, m[t[0]], m[t[1]]);
-        mix(s1, s5, s9, s13, m[t[2]], m[t[3]]);
-        mix(s2, s6, s10, s14, m[t[4]], m[t[5]]);
-        mix(s3, s7, s11, s15, m[t[6]], m[t[7]]);
-        mix(s0, s5, s10, s15, m[t[8]], m[t[9]]);
-        mix(s1, s6, s11, s12, m[t[10]], m[t[11]]);
-        mix(s2, s7, s8, s13, m[t[12]], m[t[13]]);
-        mix(s3, s4, s9, s14, m[t[14]], m[t[15]]);
+        mix(s0, s4, s8, s12, word(i0), word(i1));
+        mix(s1, s5, s9, s13, word(i2), word(i3));
+        mix(s2, s6, s10, s14, word(i4), word(i5));
+        mix(s3, s7, s11, s15, word(i6), word(i7));
+        mix(s0, s5, s10, s15, word(i8), word(i9));
+        mix(s1, s6, s11, s12, word(i10), word(i11));
+        mix(s2, s7, s8, s13, word(i12), word(i13));
+        mix(s3, s4, s9, s14, word(i14), word(i15));
     }
 
     #[inline]

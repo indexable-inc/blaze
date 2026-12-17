@@ -1,6 +1,7 @@
 {
   "crate": "blaze-mem",
   "status": "clean",
+  "edition_2026_11_ready": false,
   "wave": 3,
   "last_pr": 3884,
   "fixed": [
@@ -180,6 +181,26 @@
         "crates/blaze-mem/src/text.rs",
         "crates/blaze-mem/src/text/unix.rs"
       ]
+    },
+    {
+      "lane": "H437",
+      "severity": "P2",
+      "summary": "Replace the public RegionVec with private RegionColumn storage for Slab, Limbo and FrameTable, migrate lexical_region::boxed from BBox to guarded cap::Box, expand alignment functions and scratch shelves, and use lexical closures directly.",
+      "mechanism": "Source including tests: RegionVec occurrences 42→0 (one type, three storage fields), BBox occurrences 4→0 (migrated LexicalRegion::boxed to LinearGuard<cap::Box<T>, _>), macro_rules! definitions 3→0, as casts 0→0, production expect calls 1→0. Keep Region reservation, lazy commitment, tag accounting and slice drop on unwind. Added a destructor panic test.",
+      "files": [
+        "crates/blaze-mem/src/align.rs",
+        "crates/blaze-mem/src/frame.rs",
+        "crates/blaze-mem/src/frame/grow.rs",
+        "crates/blaze-mem/src/frame/table.rs",
+        "crates/blaze-mem/src/handle.rs",
+        "crates/blaze-mem/src/lexical_region.rs",
+        "crates/blaze-mem/src/lib.rs",
+        "crates/blaze-mem/src/pool.rs",
+        "crates/blaze-mem/src/region_column.rs",
+        "crates/blaze-mem/src/region_vec.rs",
+        "crates/blaze-mem/src/scratch.rs",
+        "crates/blaze-mem/src/tests.rs"
+      ]
     }
   ],
   "open": [],
@@ -197,6 +218,7 @@
     "Stage-0, alignment, narrowing-cast, and panic-free sweep (H186): 15 files hardened (1 Stage-0 trap, 0 finite-enum wildcards, 8 alignment checks, 10 narrowing casts, 39 panic/indexing hazards eliminated); zero open P0/P1 defects.",
     "H254 static audit of #4086 found no broken callers. Frame and Marker IDs are private u64 values. TableRefused stays u32. Checked relaxed CAS reserves disjoint ranges without wrap. TLS issuance need not follow global order. Replaced try_update, six div_ceil calls and one is_none_or. Added zero and maximum-size rounding assertions. Remaining Stage-0 patterns clear. No D180 or libSystem changes.",
     "H269 static audit. Replaced pointer address APIs for Stage-0. Reservations release mappings on unwind. Linux fixed moves use raw mremap. Frame growth commits before attachment and failed refill preserves the old tail. Child header refusal returns MemError. Unix push and push_host share reservation before mutation. Frame and ArenaLocal bulk-copy slices even for zero-sized elements. D180 and the 89-row libSystem ratchet unchanged. Compilation, tests and linked parity unchecked.",
-    "H313 static six-rule audit. Reworked arena, frame, chunk, pool and root accesses with bounded traversal and checked conversions. Replaced newer pointer, layout and unwind APIs for Stage-0. The setting_path guard checks NUL termination at compile time only for constant Linux path literals. Kept fail-closed guards for infallible allocation, invalid ownership or frame use, exhausted identities, corrupt allocator state, stalled locks and OS failures without an error channel. Zero production #[allow( attributes remain. No compilation or tests run."
+    "H313 static six-rule audit. Reworked arena, frame, chunk, pool and root accesses with bounded traversal and checked conversions. Replaced newer pointer, layout and unwind APIs for Stage-0. The setting_path guard checks NUL termination at compile time only for constant Linux path literals. Kept fail-closed guards for infallible allocation, invalid ownership or frame use, exhausted identities, corrupt allocator state, stalled locks and OS failures without an error channel. Zero production #[allow( attributes remain. No compilation or tests run.",
+    "H437 static audit: RegionVec 42→0, BBox 4→0 (last caller migrated to guarded cap::Box), macro_rules! 3→0 and as casts 0→0. Edition readiness remains false. RedundantAutoDerive covers 97 trait entries in 19 derives on all-public-field structs. Keep these for the current Rust edition until the edition switch. No compilation or tests run."
   ]
 }

@@ -349,7 +349,7 @@ impl Entry {
 /// [`MacFacts`] and a typed refusal, never a failed load.
 pub const KERNEL_ENTRIES: [Symbol; 10] = [
     Symbol {
-        name: cstr!("__open_nocancel"),
+        name: crate::cstr_from_nul(b"__open_nocancel\0"),
         api: Api::Private,
         why: "the `open_nocancel` system call stub (398) with the mode always in a register: \
               `open` is a variadic C wrapper that reads the mode by `va_arg` and calls `__open`, \
@@ -358,7 +358,7 @@ pub const KERNEL_ENTRIES: [Symbol; 10] = [
               is what `open$NOCANCEL` reaches",
     },
     Symbol {
-        name: cstr!("__read_nocancel"),
+        name: crate::cstr_from_nul(b"__read_nocancel\0"),
         api: Api::Private,
         why: "the `read_nocancel` system call stub (396), what `read$NOCANCEL` is: the plain \
               `read` is the cancellable call (3), whose kernel side tests pthread cancellation \
@@ -366,40 +366,40 @@ pub const KERNEL_ENTRIES: [Symbol; 10] = [
               private, in no SDK header",
     },
     Symbol {
-        name: cstr!("__write_nocancel"),
+        name: crate::cstr_from_nul(b"__write_nocancel\0"),
         api: Api::Private,
         why: "the `write_nocancel` system call stub (397), what `write$NOCANCEL` is; no \
               cancellation test. Apple: private, in no SDK header",
     },
     Symbol {
-        name: cstr!("__close_nocancel"),
+        name: crate::cstr_from_nul(b"__close_nocancel\0"),
         api: Api::Private,
         why: "the `close_nocancel` system call stub (399), what `close$NOCANCEL` is; a close \
               that is a cancellation point can be cancelled after the descriptor is freed, \
               which no caller of blaze's wants. Apple: private, in no SDK header",
     },
     Symbol {
-        name: cstr!("__pread_nocancel"),
+        name: crate::cstr_from_nul(b"__pread_nocancel\0"),
         api: Api::Private,
         why: "the `pread_nocancel` system call stub, what `pread$NOCANCEL` is, without the cold \
               table's hop: the store's small-record read. Apple: private, in no SDK header",
     },
     Symbol {
-        name: cstr!("__fcntl_nocancel"),
+        name: crate::cstr_from_nul(b"__fcntl_nocancel\0"),
         api: Api::Private,
         why: "the `fcntl_nocancel` system call stub (406), its argument a `long` in a register: \
               `fcntl` is a variadic C wrapper that switches on the command to read its argument. \
               Apple: private, in no SDK header",
     },
     Symbol {
-        name: cstr!("__getpid"),
+        name: crate::cstr_from_nul(b"__getpid\0"),
         api: Api::Private,
         why: "the `getpid` system call stub under its own name, so the call skips the cold \
               table's `getpid` definition (on 27.2.1 `getpid` and `__getpid` are one address: \
               the only saving is the table's hop). Apple: private, in no SDK header",
     },
     Symbol {
-        name: cstr!("__ulock_wait2"),
+        name: crate::cstr_from_nul(b"__ulock_wait2\0"),
         api: Api::Private,
         why: "the compare-and-wait under `os_sync_wait_on_address`, called with \
               `ULF_NO_ERRNO` so an error is the return value and `errno` is never written; a \
@@ -408,14 +408,14 @@ pub const KERNEL_ENTRIES: [Symbol; 10] = [
               `macos::ffi`; looked up here by name so no import is added",
     },
     Symbol {
-        name: cstr!("__ulock_wake"),
+        name: crate::cstr_from_nul(b"__ulock_wake\0"),
         api: Api::Private,
         why: "the wake under `os_sync_wake_by_address_any`, with `ULF_NO_ERRNO`. Apple: \
               private; the documented face is os_sync_wake_by_address_any (macOS 14.4). Already \
               declared in `macos::ffi`; looked up here by name so no import is added",
     },
     Symbol {
-        name: cstr!("mach_continuous_time"),
+        name: crate::cstr_from_nul(b"mach_continuous_time\0"),
         api: Api::Public,
         why: "the clock that counts sleep as a commpage read, scaled here by the timebase: \
               `clock_gettime(CLOCK_MONOTONIC_RAW)` reads the same clock behind a switch on the \

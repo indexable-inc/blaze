@@ -244,52 +244,52 @@ struct RawKinfoProc([u8; KINFO_PROC_SIZE]);
 const _: () = {
     assert!(size_of::<RawMachTimebaseInfo>() == 8);
     assert!(align_of::<RawMachTimebaseInfo>() == 4);
-    assert!(abi_offset!(RawMachTimebaseInfo, numer) == 0);
-    assert!(abi_offset!(RawMachTimebaseInfo, denom) == 4);
+    assert!(core::mem::offset_of!(RawMachTimebaseInfo, numer) == 0);
+    assert!(core::mem::offset_of!(RawMachTimebaseInfo, denom) == 4);
 
     assert!(size_of::<RawVmStatistics64Rev1>() == 152);
     assert!(size_of::<RawVmStatistics64Rev1>() == crate::u32_to_usize(HOST_VM_INFO64_REV1_COUNT) * 4);
-    assert!(abi_offset!(RawVmStatistics64Rev1, wire_count) == 12);
-    assert!(abi_offset!(RawVmStatistics64Rev1, purgeable_count) == 88);
-    assert!(abi_offset!(RawVmStatistics64Rev1, compressor_page_count) == 128);
-    assert!(abi_offset!(RawVmStatistics64Rev1, external_page_count) == 136);
-    assert!(abi_offset!(RawVmStatistics64Rev1, internal_page_count) == 140);
+    assert!(core::mem::offset_of!(RawVmStatistics64Rev1, wire_count) == 12);
+    assert!(core::mem::offset_of!(RawVmStatistics64Rev1, purgeable_count) == 88);
+    assert!(core::mem::offset_of!(RawVmStatistics64Rev1, compressor_page_count) == 128);
+    assert!(core::mem::offset_of!(RawVmStatistics64Rev1, external_page_count) == 136);
+    assert!(core::mem::offset_of!(RawVmStatistics64Rev1, internal_page_count) == 140);
 
     assert!(size_of::<RawXswUsage>() == 32);
-    assert!(abi_offset!(RawXswUsage, xsu_total) == 0);
-    assert!(abi_offset!(RawXswUsage, xsu_used) == 16);
+    assert!(core::mem::offset_of!(RawXswUsage, xsu_total) == 0);
+    assert!(core::mem::offset_of!(RawXswUsage, xsu_used) == 16);
 
     assert!(size_of::<RawTimeval>() == 16);
-    assert!(abi_offset!(RawTimeval, tv_sec) == 0);
-    assert!(abi_offset!(RawTimeval, tv_usec) == 8);
+    assert!(core::mem::offset_of!(RawTimeval, tv_sec) == 0);
+    assert!(core::mem::offset_of!(RawTimeval, tv_usec) == 8);
 
     assert!(size_of::<RawProcBsdInfo>() == 136);
-    assert!(abi_offset!(RawProcBsdInfo, pbi_pid) == 12);
-    assert!(abi_offset!(RawProcBsdInfo, pbi_ppid) == 16);
-    assert!(abi_offset!(RawProcBsdInfo, pbi_uid) == 20);
-    assert!(abi_offset!(RawProcBsdInfo, pbi_comm) == 48);
-    assert!(abi_offset!(RawProcBsdInfo, pbi_name) == 64);
-    assert!(abi_offset!(RawProcBsdInfo, pbi_start_tvsec) == 120);
+    assert!(core::mem::offset_of!(RawProcBsdInfo, pbi_pid) == 12);
+    assert!(core::mem::offset_of!(RawProcBsdInfo, pbi_ppid) == 16);
+    assert!(core::mem::offset_of!(RawProcBsdInfo, pbi_uid) == 20);
+    assert!(core::mem::offset_of!(RawProcBsdInfo, pbi_comm) == 48);
+    assert!(core::mem::offset_of!(RawProcBsdInfo, pbi_name) == 64);
+    assert!(core::mem::offset_of!(RawProcBsdInfo, pbi_start_tvsec) == 120);
 
     assert!(size_of::<RawProcTaskInfo>() == 96);
-    assert!(abi_offset!(RawProcTaskInfo, pti_resident_size) == 8);
-    assert!(abi_offset!(RawProcTaskInfo, pti_total_user) == 16);
-    assert!(abi_offset!(RawProcTaskInfo, pti_total_system) == 24);
-    assert!(abi_offset!(RawProcTaskInfo, pti_threadnum) == 84);
+    assert!(core::mem::offset_of!(RawProcTaskInfo, pti_resident_size) == 8);
+    assert!(core::mem::offset_of!(RawProcTaskInfo, pti_total_user) == 16);
+    assert!(core::mem::offset_of!(RawProcTaskInfo, pti_total_system) == 24);
+    assert!(core::mem::offset_of!(RawProcTaskInfo, pti_threadnum) == 84);
 
     assert!(size_of::<RawRusageInfoV4>() == 296);
-    assert!(abi_offset!(RawRusageInfoV4, ri_user_time) == 16);
-    assert!(abi_offset!(RawRusageInfoV4, ri_system_time) == 24);
-    assert!(abi_offset!(RawRusageInfoV4, ri_phys_footprint) == 72);
-    assert!(abi_offset!(RawRusageInfoV4, ri_diskio_bytesread) == 144);
-    assert!(abi_offset!(RawRusageInfoV4, ri_diskio_byteswritten) == 152);
+    assert!(core::mem::offset_of!(RawRusageInfoV4, ri_user_time) == 16);
+    assert!(core::mem::offset_of!(RawRusageInfoV4, ri_system_time) == 24);
+    assert!(core::mem::offset_of!(RawRusageInfoV4, ri_phys_footprint) == 72);
+    assert!(core::mem::offset_of!(RawRusageInfoV4, ri_diskio_bytesread) == 144);
+    assert!(core::mem::offset_of!(RawRusageInfoV4, ri_diskio_byteswritten) == 152);
 
     assert!(size_of::<RawVnodeInfoPath>() == 1176);
-    assert!(abi_offset!(RawVnodeInfoPath, vip_path) == 152);
+    assert!(core::mem::offset_of!(RawVnodeInfoPath, vip_path) == 152);
 
     assert!(size_of::<RawProcVnodePathInfo>() == 2352);
-    assert!(abi_offset!(RawProcVnodePathInfo, pvi_cdir) == 0);
-    assert!(abi_offset!(RawProcVnodePathInfo, pvi_rdir) == 1176);
+    assert!(core::mem::offset_of!(RawProcVnodePathInfo, pvi_cdir) == 0);
+    assert!(core::mem::offset_of!(RawProcVnodePathInfo, pvi_rdir) == 1176);
 
     assert!(size_of::<RawKinfoProc>() == KINFO_PROC_SIZE);
     assert!(align_of::<RawKinfoProc>() == 8);
@@ -448,10 +448,13 @@ enum SysctlOutput<'a> {
 #[blaze::noalloc]
 #[blaze::nopanic]
 fn sysctl_pod(output: SysctlOutput<'_>) -> Result<(), Errno> {
+    const MEMORY: &CStr = crate::cstr_from_nul(b"hw.memsize\0");
+    const SWAP: &CStr = crate::cstr_from_nul(b"vm.swapusage\0");
+    const BOOT: &CStr = crate::cstr_from_nul(b"kern.boottime\0");
     let (name, ptr, expected): (&CStr, *mut c_void, usize) = match output {
-        SysctlOutput::Memory(v) => (cstr!("hw.memsize"), core::ptr::addr_of_mut!(*v).cast(), size_of::<u64>()),
-        SysctlOutput::Swap(v) => (cstr!("vm.swapusage"), core::ptr::addr_of_mut!(*v).cast(), size_of::<RawXswUsage>()),
-        SysctlOutput::Boot(v) => (cstr!("kern.boottime"), core::ptr::addr_of_mut!(*v).cast(), size_of::<RawTimeval>()),
+        SysctlOutput::Memory(v) => (MEMORY, core::ptr::addr_of_mut!(*v).cast(), size_of::<u64>()),
+        SysctlOutput::Swap(v) => (SWAP, core::ptr::addr_of_mut!(*v).cast(), size_of::<RawXswUsage>()),
+        SysctlOutput::Boot(v) => (BOOT, core::ptr::addr_of_mut!(*v).cast(), size_of::<RawTimeval>()),
     };
     let mut size = expected;
     crate::posix::signal::set_errno(Errno::from_raw(0));

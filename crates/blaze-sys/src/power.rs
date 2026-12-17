@@ -14,7 +14,7 @@ pub enum PowerSource {
 pub fn performance_cores() -> Option<u32> {
     #[cfg(target_os = "macos")]
     {
-        match crate::macos::sysctl_u32(cstr!("hw.perflevel0.physicalcpu")) {
+        match crate::macos::sysctl_u32(const { crate::cstr_from_nul(b"hw.perflevel0.physicalcpu\0") }) {
             Ok(count) => count.filter(|&n| n > 0),
             Err(_unavailable) => None,
         }
@@ -64,15 +64,15 @@ mod image {
 
     impl Image {
         pub(crate) fn open(path: &CStr) -> Option<Self> {
-            if path != cstr!("/System/Library/Frameworks/IOKit.framework/IOKit")
-                && path != cstr!("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
-                && path != cstr!("/System/Library/Frameworks/Hypervisor.framework/Hypervisor")
+            if path != const { crate::cstr_from_nul(b"/System/Library/Frameworks/IOKit.framework/IOKit\0") }
+                && path != const { crate::cstr_from_nul(b"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation\0") }
+                && path != const { crate::cstr_from_nul(b"/System/Library/Frameworks/Hypervisor.framework/Hypervisor\0") }
             {
                 return None;
             }
             // Keep the function pointer valid through Drop even if a plugin that
             // also exports dlclose unloads. The cold table holds libSystem for life.
-            let close = NonNull::new(crate::macos::cold::lookup(cstr!("dlclose")))?;
+            let close = NonNull::new(crate::macos::cold::lookup(const { crate::cstr_from_nul(b"dlclose\0") }))?;
             // SAFETY: the resolved POSIX dlclose function has the Close signature.
             let close = unsafe { core::mem::transmute::<*mut c_void, Close>(close.as_ptr()) };
             // SAFETY: path is a NUL-terminated system framework path.
@@ -100,18 +100,18 @@ mod image {
 fn macos_power_source() -> Option<PowerSource> {
     use core::ffi::{CStr, c_char, c_void};
 
-    let io = Image::open(cstr!("/System/Library/Frameworks/IOKit.framework/IOKit"))?;
+    let io = Image::open(const { crate::cstr_from_nul(b"/System/Library/Frameworks/IOKit.framework/IOKit\0") })?;
     let cf =
-        Image::open(cstr!("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"))?;
+        Image::open(const { crate::cstr_from_nul(b"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation\0") })?;
 
     type CopyInfo = unsafe extern "C" fn() -> *const c_void;
     type ProvidingType = unsafe extern "C" fn(*const c_void) -> *const c_void;
     type GetCString = unsafe extern "C" fn(*const c_void, *mut c_char, isize, u32) -> u8;
     type Release = unsafe extern "C" fn(*const c_void);
-    let copy_info = io.symbol(cstr!("IOPSCopyPowerSourcesInfo"))?;
-    let providing_type = io.symbol(cstr!("IOPSGetProvidingPowerSourceType"))?;
-    let get_c_string = cf.symbol(cstr!("CFStringGetCString"))?;
-    let release = cf.symbol(cstr!("CFRelease"))?;
+    let copy_info = io.symbol(const { crate::cstr_from_nul(b"IOPSCopyPowerSourcesInfo\0") })?;
+    let providing_type = io.symbol(const { crate::cstr_from_nul(b"IOPSGetProvidingPowerSourceType\0") })?;
+    let get_c_string = cf.symbol(const { crate::cstr_from_nul(b"CFStringGetCString\0") })?;
+    let release = cf.symbol(const { crate::cstr_from_nul(b"CFRelease\0") })?;
     // SAFETY: the system symbols have the declared C ABI and both images remain open.
     // Copy returns owned info or null. The borrowed string is copied into a live buffer
     // with its exact capacity before the single release of non-null info.
@@ -186,10 +186,10 @@ fn linux_power_source() -> PowerSource {
     let mut buffer = [0; 32];
     let mut offline = false;
     for path in [
-        cstr!("/sys/class/power_supply/AC/online"),
-        cstr!("/sys/class/power_supply/ACAD/online"),
-        cstr!("/sys/class/power_supply/ADP0/online"),
-        cstr!("/sys/class/power_supply/ADP1/online"),
+        const { crate::cstr_from_nul(b"/sys/class/power_supply/AC/online\0") },
+        const { crate::cstr_from_nul(b"/sys/class/power_supply/ACAD/online\0") },
+        const { crate::cstr_from_nul(b"/sys/class/power_supply/ADP0/online\0") },
+        const { crate::cstr_from_nul(b"/sys/class/power_supply/ADP1/online\0") },
     ] {
         match probe(path, &mut buffer) {
             Ok(b"1") => return PowerSource::Ac,
@@ -201,7 +201,7 @@ fn linux_power_source() -> PowerSource {
     if offline {
         return PowerSource::Battery;
     }
-    for path in [cstr!("/sys/class/power_supply/BAT0/status"), cstr!("/sys/class/power_supply/BAT1/status")] {
+    for path in [const { crate::cstr_from_nul(b"/sys/class/power_supply/BAT0/status\0") }, const { crate::cstr_from_nul(b"/sys/class/power_supply/BAT1/status\0") }] {
         match probe(path, &mut buffer) {
             Ok(status) if status.starts_with(b"Discharging") => return PowerSource::Battery,
             Ok(b"Charging" | b"Full") => return PowerSource::Ac,

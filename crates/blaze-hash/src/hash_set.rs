@@ -449,20 +449,38 @@ impl<T: fmt::Debug, A: Allocator> fmt::Debug for Drain<'_, T, A> {
     }
 }
 
-/// The elements a set operation has not yet yielded, listed from a copy of it, as hashbrown's.
-macro_rules! debug_by_clone {
-    ($($name:ident),* $(,)?) => {$(
-        impl<T: fmt::Debug + Eq, S: KeyHash<T>, A: Allocator> fmt::Debug
-            for $name<'_, T, S, A>
-        {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_list().entries(self.clone()).finish()
-            }
-        }
-    )*};
+// List the remaining elements by walking a clone of each set operation.
+impl<T: fmt::Debug + Eq, S: KeyHash<T>, A: Allocator> fmt::Debug
+    for Difference<'_, T, S, A>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
 }
 
-debug_by_clone!(Difference, Intersection, Union, SymmetricDifference);
+impl<T: fmt::Debug + Eq, S: KeyHash<T>, A: Allocator> fmt::Debug
+    for Intersection<'_, T, S, A>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+impl<T: fmt::Debug + Eq, S: KeyHash<T>, A: Allocator> fmt::Debug
+    for Union<'_, T, S, A>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
+
+impl<T: fmt::Debug + Eq, S: KeyHash<T>, A: Allocator> fmt::Debug
+    for SymmetricDifference<'_, T, S, A>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.clone()).finish()
+    }
+}
 
 /// The elements of one set not in another: [`Set::difference`].
 pub struct Difference<'a, T, S, A: Allocator> {
@@ -476,36 +494,53 @@ pub struct Intersection<'a, T, S, A: Allocator> {
     other: &'a Set<T, S, A>,
 }
 
-macro_rules! filter_set {
-    ($name:ident, $present:literal) => {
-        impl<T, S, A: Allocator> Clone for $name<'_, T, S, A> {
-            #[inline]
-            fn clone(&self) -> Self {
-                Self { walk: self.walk.clone(), other: self.other }
-            }
-        }
-
-        impl<'a, T: Eq, S: KeyHash<T>, A: Allocator> Iterator for $name<'a, T, S, A> {
-            type Item = &'a T;
-
-            #[inline]
-            fn next(&mut self) -> Option<&'a T> {
-                let other = self.other;
-                self.walk.find(|it| other.contains(*it) == $present)
-            }
-
-            #[inline]
-            fn size_hint(&self) -> (usize, Option<usize>) {
-                (0, self.walk.size_hint().1)
-            }
-        }
-
-        impl<T: Eq, S: KeyHash<T>, A: Allocator> FusedIterator for $name<'_, T, S, A> {}
-    };
+impl<T, S, A: Allocator> Clone for Difference<'_, T, S, A> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { walk: self.walk.clone(), other: self.other }
+    }
 }
 
-filter_set!(Difference, false);
-filter_set!(Intersection, true);
+impl<'a, T: Eq, S: KeyHash<T>, A: Allocator> Iterator for Difference<'a, T, S, A> {
+    type Item = &'a T;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a T> {
+        let other = self.other;
+        self.walk.find(|it| !other.contains(*it))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.walk.size_hint().1)
+    }
+}
+
+impl<T: Eq, S: KeyHash<T>, A: Allocator> FusedIterator for Difference<'_, T, S, A> {}
+
+impl<T, S, A: Allocator> Clone for Intersection<'_, T, S, A> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { walk: self.walk.clone(), other: self.other }
+    }
+}
+
+impl<'a, T: Eq, S: KeyHash<T>, A: Allocator> Iterator for Intersection<'a, T, S, A> {
+    type Item = &'a T;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a T> {
+        let other = self.other;
+        self.walk.find(|it| other.contains(*it))
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, self.walk.size_hint().1)
+    }
+}
+
+impl<T: Eq, S: KeyHash<T>, A: Allocator> FusedIterator for Intersection<'_, T, S, A> {}
 
 /// The elements of either set, each once: [`Set::union`].
 pub struct Union<'a, T, S, A: Allocator> {
@@ -642,31 +677,62 @@ impl<'a, T: 'a + Eq + Copy, S: KeyHash<T>, A: Allocator> Extend<&'a T> for Set<T
     }
 }
 
-/// The set operators make a new set in `A::default()`, so only for an allocator that has one.
-macro_rules! set_operator {
-    ($($trait:ident $method:ident $walk:ident),*) => {$(
-        impl<T, S, A> $trait<&Set<T, S, A>> for &Set<T, S, A>
-        where
-            T: Eq + Clone,
-            S: KeyHash<T> + Default,
-            A: Allocator + Default,
-        {
-            type Output = Set<T, S, A>;
+// Set operators collect into a new set in `A::default()`.
+impl<T, S, A> BitOr<&Set<T, S, A>> for &Set<T, S, A>
+where
+    T: Eq + Clone,
+    S: KeyHash<T> + Default,
+    A: Allocator + Default,
+{
+    type Output = Set<T, S, A>;
 
-            #[inline]
-            fn $method(self, rhs: &Set<T, S, A>) -> Set<T, S, A> {
-                self.$walk(rhs).cloned().collect()
-            }
-        }
-    )*};
+    #[inline]
+    fn bitor(self, rhs: &Set<T, S, A>) -> Set<T, S, A> {
+        self.union(rhs).cloned().collect()
+    }
 }
 
-set_operator!(
-    BitOr bitor union,
-    BitAnd bitand intersection,
-    BitXor bitxor symmetric_difference,
-    Sub sub difference
-);
+impl<T, S, A> BitAnd<&Set<T, S, A>> for &Set<T, S, A>
+where
+    T: Eq + Clone,
+    S: KeyHash<T> + Default,
+    A: Allocator + Default,
+{
+    type Output = Set<T, S, A>;
+
+    #[inline]
+    fn bitand(self, rhs: &Set<T, S, A>) -> Set<T, S, A> {
+        self.intersection(rhs).cloned().collect()
+    }
+}
+
+impl<T, S, A> BitXor<&Set<T, S, A>> for &Set<T, S, A>
+where
+    T: Eq + Clone,
+    S: KeyHash<T> + Default,
+    A: Allocator + Default,
+{
+    type Output = Set<T, S, A>;
+
+    #[inline]
+    fn bitxor(self, rhs: &Set<T, S, A>) -> Set<T, S, A> {
+        self.symmetric_difference(rhs).cloned().collect()
+    }
+}
+
+impl<T, S, A> Sub<&Set<T, S, A>> for &Set<T, S, A>
+where
+    T: Eq + Clone,
+    S: KeyHash<T> + Default,
+    A: Allocator + Default,
+{
+    type Output = Set<T, S, A>;
+
+    #[inline]
+    fn sub(self, rhs: &Set<T, S, A>) -> Set<T, S, A> {
+        self.difference(rhs).cloned().collect()
+    }
+}
 
 // No serde forms: the `serde` feature (hand-written `Serialize`/`Deserialize`, the second on
 // an allocator that is `Default`, so `Global`) was removed on 2026-11-20 (D170 C7). blaze's own

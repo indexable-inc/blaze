@@ -150,168 +150,450 @@
 //! replaces libc::SYS_link: nr::LINK (x86-64 only, as data); a call: linux::linkat with linux::CWD
 //! replaces libc::SYS_rename: nr::RENAME (x86-64 only, as data); a call: linux::renameat2 with linux::CWD and no RenameFlags
 
-macro_rules! numbers {
-    ($($name:ident = $x86_64:literal, $aarch64:literal;)*) => {
-        $(
-            #[doc = concat!("`", stringify!($name), "`.")]
-            #[cfg(target_arch = "x86_64")]
-            pub const $name: usize = $x86_64;
-            #[doc = concat!("`", stringify!($name), "`.")]
-            #[cfg(target_arch = "aarch64")]
-            pub const $name: usize = $aarch64;
-        )*
-
-        /// Every call with its name and its number on this architecture.
-        pub const TABLE: &[(&str, usize)] = &[$((stringify!($name), $name),)*];
-    };
+// The two columns follow syscall_64.tbl and asm-generic/unistd.h respectively.
+#[cfg(target_arch = "x86_64")]
+const fn number(x86_64: usize, _aarch64: usize) -> usize {
+    x86_64
 }
 
-numbers! {
-    //                    x86-64  aarch64
-    READ                = 0,      63;
-    WRITE               = 1,      64;
-    CLOSE               = 3,      57;
-    PREAD64             = 17,     67;
-    PWRITE64            = 18,     68;
-    OPENAT              = 257,    56;
-    OPENAT2             = 437,    437;
-    FSYNC               = 74,     82;
-    FDATASYNC           = 75,     83;
-    SYNC_FILE_RANGE     = 277,    84;
-    FTRUNCATE           = 77,     46;
-    LSEEK               = 8,      62;
-    COPY_FILE_RANGE     = 326,    285;
-    RENAMEAT2           = 316,    276;
-    UNLINKAT            = 263,    35;
-    MKDIRAT             = 258,    34;
-    STATX               = 332,    291;
-    GETDENTS64          = 217,    61;
-    IOCTL               = 16,     29;
-    MMAP                = 9,      222;
-    MREMAP              = 25,     216;
-    MUNMAP              = 11,     215;
-    MADVISE             = 28,     233;
-    MPROTECT            = 10,     226;
-    FUTEX               = 202,    98;
-    PPOLL               = 271,    73;
-    PIDFD_OPEN          = 434,    434;
-    WAITID              = 247,    95;
-    WAIT4               = 61,     260;
-    CLOCK_GETTIME       = 228,    113;
-    CLOCK_NANOSLEEP     = 230,    115;
-    CLONE3              = 435,    435;
-    EXIT                = 60,     93;
-    EXIT_GROUP          = 231,    94;
-    GETRANDOM           = 318,    278;
-    IO_URING_SETUP      = 425,    425;
-    IO_URING_ENTER      = 426,    426;
-    IO_URING_REGISTER   = 427,    427;
-    SOCKET              = 41,     198;
-    CONNECT             = 42,     203;
-    BIND                = 49,     200;
-    LISTEN              = 50,     201;
-    ACCEPT4             = 288,    242;
-    SENDMSG             = 46,     211;
-    RECVMSG             = 47,     212;
-    SHUTDOWN            = 48,     210;
-    PIPE2               = 293,    59;
-    EVENTFD2            = 290,    19;
-    PRCTL               = 157,    167;
-    SECCOMP             = 317,    277;
-    RT_SIGACTION        = 13,     134;
-    RT_SIGPROCMASK      = 14,     135;
-    GETPID              = 39,     172;
-    KILL                = 62,     129;
-    GETRUSAGE           = 98,     165;
-    PERF_EVENT_OPEN     = 298,    241;
-    SCHED_YIELD         = 24,     124;
-    INOTIFY_INIT1       = 294,    26;
-    INOTIFY_ADD_WATCH   = 254,    27;
-    INOTIFY_RM_WATCH    = 255,    28;
-    FANOTIFY_INIT       = 300,    262;
-    FANOTIFY_MARK       = 301,    263;
-    LINKAT              = 265,    37;
-    SYMLINKAT           = 266,    36;
-    READLINKAT          = 267,    78;
-    FCHMOD              = 91,     52;
-    FCHMODAT            = 268,    53;
-    UTIMENSAT           = 280,    88;
-    FSTATFS             = 138,    44;
-    FLOCK               = 73,     32;
-    EXECVEAT            = 322,    281;
-    SETSOCKOPT          = 54,     208;
-    LANDLOCK_CREATE_RULESET = 444, 444;
-    LANDLOCK_ADD_RULE   = 445,    445;
-    LANDLOCK_RESTRICT_SELF = 446, 446;
-    PRLIMIT64           = 302,    261;
-    IOPRIO_SET          = 251,    30;
-    IOPRIO_GET          = 252,    31;
-    RENAMEAT            = 264,    38;
-    NAME_TO_HANDLE_AT   = 303,    264;
-    OPEN_BY_HANDLE_AT   = 304,    265;
-    PIDFD_SEND_SIGNAL   = 424,    424;
-    GETTID              = 186,    178;
-    MEMBARRIER          = 324,    283;
-    CLOSE_RANGE         = 436,    436;
-    MBIND               = 237,    235;
-    PROCESS_MADVISE     = 440,    440;
-    SOCKETPAIR          = 53,     199;
-    GETSOCKNAME         = 51,     204;
-    GETSOCKOPT          = 55,     209;
-    SENDMMSG            = 307,    269;
-    RECVMMSG            = 299,    243;
-    FCNTL               = 72,     25;
-    DUP                 = 32,     23;
-    DUP3                = 292,    24;
-    PREADV              = 295,    69;
-    PWRITEV             = 296,    70;
-    FALLOCATE           = 285,    47;
-    MEMFD_CREATE        = 319,    279;
-    MINCORE             = 27,     232;
-    MSYNC               = 26,     227;
-    UNAME               = 63,     160;
-    GETUID              = 102,    174;
-    GETEUID             = 107,    175;
-    GETPPID             = 110,    173;
-    GETPGID             = 121,    155;
-    SETPGID             = 109,    154;
-    SETSID              = 112,    157;
-    TGKILL              = 234,    131;
-    SCHED_SETAFFINITY   = 203,    122;
-    SCHED_GETAFFINITY   = 204,    123;
-    SIGALTSTACK         = 131,    132;
-    RT_SIGRETURN        = 15,     139;
-    CLONE               = 56,     220;
-    CHDIR               = 80,     49;
-    UNSHARE             = 272,    97;
-    PROCESS_VM_READV    = 310,    270;
-    NEWFSTATAT          = 262,    79;
-    STATFS              = 137,    43;
-    MKNODAT             = 259,    33;
-    FCHOWNAT            = 260,    54;
-    SETXATTR            = 188,    5;
-    REMOVEXATTR         = 197,    14;
-    FGETXATTR           = 193,    10;
-    FADVISE64           = 221,    223;
-    MOUNT               = 165,    40;
-    UMOUNT2             = 166,    39;
-    GETPRIORITY         = 140,    141;
-    SETPRIORITY         = 141,    140;
-    SYSINFO             = 99,     179;
-    PWRITEV2            = 328,    287;
-    FUTEX_WAITV         = 449,    449;
-    MEMFD_SECRET        = 447,    447;
-    CACHESTAT           = 451,    451;
-    MSEAL               = 462,    462;
-    GETEGID             = 108,    177;
-    CAPSET              = 126,    91;
-    OPEN_TREE           = 428,    428;
-    MOVE_MOUNT          = 429,    429;
-    MOUNT_SETATTR       = 442,    442;
-    PIVOT_ROOT          = 155,    41;
-    GETSID              = 124,    156;
-    GETCPU              = 309,    168;
+#[cfg(target_arch = "aarch64")]
+const fn number(_x86_64: usize, aarch64: usize) -> usize {
+    aarch64
 }
+
+/// `READ`.
+pub const READ: usize = number(0, 63);
+/// `WRITE`.
+pub const WRITE: usize = number(1, 64);
+/// `CLOSE`.
+pub const CLOSE: usize = number(3, 57);
+/// `PREAD64`.
+pub const PREAD64: usize = number(17, 67);
+/// `PWRITE64`.
+pub const PWRITE64: usize = number(18, 68);
+/// `OPENAT`.
+pub const OPENAT: usize = number(257, 56);
+/// `OPENAT2`.
+pub const OPENAT2: usize = number(437, 437);
+/// `FSYNC`.
+pub const FSYNC: usize = number(74, 82);
+/// `FDATASYNC`.
+pub const FDATASYNC: usize = number(75, 83);
+/// `SYNC_FILE_RANGE`.
+pub const SYNC_FILE_RANGE: usize = number(277, 84);
+/// `FTRUNCATE`.
+pub const FTRUNCATE: usize = number(77, 46);
+/// `LSEEK`.
+pub const LSEEK: usize = number(8, 62);
+/// `COPY_FILE_RANGE`.
+pub const COPY_FILE_RANGE: usize = number(326, 285);
+/// `RENAMEAT2`.
+pub const RENAMEAT2: usize = number(316, 276);
+/// `UNLINKAT`.
+pub const UNLINKAT: usize = number(263, 35);
+/// `MKDIRAT`.
+pub const MKDIRAT: usize = number(258, 34);
+/// `STATX`.
+pub const STATX: usize = number(332, 291);
+/// `GETDENTS64`.
+pub const GETDENTS64: usize = number(217, 61);
+/// `IOCTL`.
+pub const IOCTL: usize = number(16, 29);
+/// `MMAP`.
+pub const MMAP: usize = number(9, 222);
+/// `MREMAP`.
+pub const MREMAP: usize = number(25, 216);
+/// `MUNMAP`.
+pub const MUNMAP: usize = number(11, 215);
+/// `MADVISE`.
+pub const MADVISE: usize = number(28, 233);
+/// `MPROTECT`.
+pub const MPROTECT: usize = number(10, 226);
+/// `FUTEX`.
+pub const FUTEX: usize = number(202, 98);
+/// `PPOLL`.
+pub const PPOLL: usize = number(271, 73);
+/// `PIDFD_OPEN`.
+pub const PIDFD_OPEN: usize = number(434, 434);
+/// `WAITID`.
+pub const WAITID: usize = number(247, 95);
+/// `WAIT4`.
+pub const WAIT4: usize = number(61, 260);
+/// `CLOCK_GETTIME`.
+pub const CLOCK_GETTIME: usize = number(228, 113);
+/// `CLOCK_NANOSLEEP`.
+pub const CLOCK_NANOSLEEP: usize = number(230, 115);
+/// `CLONE3`.
+pub const CLONE3: usize = number(435, 435);
+/// `EXIT`.
+pub const EXIT: usize = number(60, 93);
+/// `EXIT_GROUP`.
+pub const EXIT_GROUP: usize = number(231, 94);
+/// `GETRANDOM`.
+pub const GETRANDOM: usize = number(318, 278);
+/// `IO_URING_SETUP`.
+pub const IO_URING_SETUP: usize = number(425, 425);
+/// `IO_URING_ENTER`.
+pub const IO_URING_ENTER: usize = number(426, 426);
+/// `IO_URING_REGISTER`.
+pub const IO_URING_REGISTER: usize = number(427, 427);
+/// `SOCKET`.
+pub const SOCKET: usize = number(41, 198);
+/// `CONNECT`.
+pub const CONNECT: usize = number(42, 203);
+/// `BIND`.
+pub const BIND: usize = number(49, 200);
+/// `LISTEN`.
+pub const LISTEN: usize = number(50, 201);
+/// `ACCEPT4`.
+pub const ACCEPT4: usize = number(288, 242);
+/// `SENDMSG`.
+pub const SENDMSG: usize = number(46, 211);
+/// `RECVMSG`.
+pub const RECVMSG: usize = number(47, 212);
+/// `SHUTDOWN`.
+pub const SHUTDOWN: usize = number(48, 210);
+/// `PIPE2`.
+pub const PIPE2: usize = number(293, 59);
+/// `EVENTFD2`.
+pub const EVENTFD2: usize = number(290, 19);
+/// `PRCTL`.
+pub const PRCTL: usize = number(157, 167);
+/// `SECCOMP`.
+pub const SECCOMP: usize = number(317, 277);
+/// `RT_SIGACTION`.
+pub const RT_SIGACTION: usize = number(13, 134);
+/// `RT_SIGPROCMASK`.
+pub const RT_SIGPROCMASK: usize = number(14, 135);
+/// `GETPID`.
+pub const GETPID: usize = number(39, 172);
+/// `KILL`.
+pub const KILL: usize = number(62, 129);
+/// `GETRUSAGE`.
+pub const GETRUSAGE: usize = number(98, 165);
+/// `PERF_EVENT_OPEN`.
+pub const PERF_EVENT_OPEN: usize = number(298, 241);
+/// `SCHED_YIELD`.
+pub const SCHED_YIELD: usize = number(24, 124);
+/// `INOTIFY_INIT1`.
+pub const INOTIFY_INIT1: usize = number(294, 26);
+/// `INOTIFY_ADD_WATCH`.
+pub const INOTIFY_ADD_WATCH: usize = number(254, 27);
+/// `INOTIFY_RM_WATCH`.
+pub const INOTIFY_RM_WATCH: usize = number(255, 28);
+/// `FANOTIFY_INIT`.
+pub const FANOTIFY_INIT: usize = number(300, 262);
+/// `FANOTIFY_MARK`.
+pub const FANOTIFY_MARK: usize = number(301, 263);
+/// `LINKAT`.
+pub const LINKAT: usize = number(265, 37);
+/// `SYMLINKAT`.
+pub const SYMLINKAT: usize = number(266, 36);
+/// `READLINKAT`.
+pub const READLINKAT: usize = number(267, 78);
+/// `FCHMOD`.
+pub const FCHMOD: usize = number(91, 52);
+/// `FCHMODAT`.
+pub const FCHMODAT: usize = number(268, 53);
+/// `UTIMENSAT`.
+pub const UTIMENSAT: usize = number(280, 88);
+/// `FSTATFS`.
+pub const FSTATFS: usize = number(138, 44);
+/// `FLOCK`.
+pub const FLOCK: usize = number(73, 32);
+/// `EXECVEAT`.
+pub const EXECVEAT: usize = number(322, 281);
+/// `SETSOCKOPT`.
+pub const SETSOCKOPT: usize = number(54, 208);
+/// `LANDLOCK_CREATE_RULESET`.
+pub const LANDLOCK_CREATE_RULESET: usize = number(444, 444);
+/// `LANDLOCK_ADD_RULE`.
+pub const LANDLOCK_ADD_RULE: usize = number(445, 445);
+/// `LANDLOCK_RESTRICT_SELF`.
+pub const LANDLOCK_RESTRICT_SELF: usize = number(446, 446);
+/// `PRLIMIT64`.
+pub const PRLIMIT64: usize = number(302, 261);
+/// `IOPRIO_SET`.
+pub const IOPRIO_SET: usize = number(251, 30);
+/// `IOPRIO_GET`.
+pub const IOPRIO_GET: usize = number(252, 31);
+/// `RENAMEAT`.
+pub const RENAMEAT: usize = number(264, 38);
+/// `NAME_TO_HANDLE_AT`.
+pub const NAME_TO_HANDLE_AT: usize = number(303, 264);
+/// `OPEN_BY_HANDLE_AT`.
+pub const OPEN_BY_HANDLE_AT: usize = number(304, 265);
+/// `PIDFD_SEND_SIGNAL`.
+pub const PIDFD_SEND_SIGNAL: usize = number(424, 424);
+/// `GETTID`.
+pub const GETTID: usize = number(186, 178);
+/// `MEMBARRIER`.
+pub const MEMBARRIER: usize = number(324, 283);
+/// `CLOSE_RANGE`.
+pub const CLOSE_RANGE: usize = number(436, 436);
+/// `MBIND`.
+pub const MBIND: usize = number(237, 235);
+/// `PROCESS_MADVISE`.
+pub const PROCESS_MADVISE: usize = number(440, 440);
+/// `SOCKETPAIR`.
+pub const SOCKETPAIR: usize = number(53, 199);
+/// `GETSOCKNAME`.
+pub const GETSOCKNAME: usize = number(51, 204);
+/// `GETSOCKOPT`.
+pub const GETSOCKOPT: usize = number(55, 209);
+/// `SENDMMSG`.
+pub const SENDMMSG: usize = number(307, 269);
+/// `RECVMMSG`.
+pub const RECVMMSG: usize = number(299, 243);
+/// `FCNTL`.
+pub const FCNTL: usize = number(72, 25);
+/// `DUP`.
+pub const DUP: usize = number(32, 23);
+/// `DUP3`.
+pub const DUP3: usize = number(292, 24);
+/// `PREADV`.
+pub const PREADV: usize = number(295, 69);
+/// `PWRITEV`.
+pub const PWRITEV: usize = number(296, 70);
+/// `FALLOCATE`.
+pub const FALLOCATE: usize = number(285, 47);
+/// `MEMFD_CREATE`.
+pub const MEMFD_CREATE: usize = number(319, 279);
+/// `MINCORE`.
+pub const MINCORE: usize = number(27, 232);
+/// `MSYNC`.
+pub const MSYNC: usize = number(26, 227);
+/// `UNAME`.
+pub const UNAME: usize = number(63, 160);
+/// `GETUID`.
+pub const GETUID: usize = number(102, 174);
+/// `GETEUID`.
+pub const GETEUID: usize = number(107, 175);
+/// `GETPPID`.
+pub const GETPPID: usize = number(110, 173);
+/// `GETPGID`.
+pub const GETPGID: usize = number(121, 155);
+/// `SETPGID`.
+pub const SETPGID: usize = number(109, 154);
+/// `SETSID`.
+pub const SETSID: usize = number(112, 157);
+/// `TGKILL`.
+pub const TGKILL: usize = number(234, 131);
+/// `SCHED_SETAFFINITY`.
+pub const SCHED_SETAFFINITY: usize = number(203, 122);
+/// `SCHED_GETAFFINITY`.
+pub const SCHED_GETAFFINITY: usize = number(204, 123);
+/// `SIGALTSTACK`.
+pub const SIGALTSTACK: usize = number(131, 132);
+/// `RT_SIGRETURN`.
+pub const RT_SIGRETURN: usize = number(15, 139);
+/// `CLONE`.
+pub const CLONE: usize = number(56, 220);
+/// `CHDIR`.
+pub const CHDIR: usize = number(80, 49);
+/// `UNSHARE`.
+pub const UNSHARE: usize = number(272, 97);
+/// `PROCESS_VM_READV`.
+pub const PROCESS_VM_READV: usize = number(310, 270);
+/// `NEWFSTATAT`.
+pub const NEWFSTATAT: usize = number(262, 79);
+/// `STATFS`.
+pub const STATFS: usize = number(137, 43);
+/// `MKNODAT`.
+pub const MKNODAT: usize = number(259, 33);
+/// `FCHOWNAT`.
+pub const FCHOWNAT: usize = number(260, 54);
+/// `SETXATTR`.
+pub const SETXATTR: usize = number(188, 5);
+/// `REMOVEXATTR`.
+pub const REMOVEXATTR: usize = number(197, 14);
+/// `FGETXATTR`.
+pub const FGETXATTR: usize = number(193, 10);
+/// `FADVISE64`.
+pub const FADVISE64: usize = number(221, 223);
+/// `MOUNT`.
+pub const MOUNT: usize = number(165, 40);
+/// `UMOUNT2`.
+pub const UMOUNT2: usize = number(166, 39);
+/// `GETPRIORITY`.
+pub const GETPRIORITY: usize = number(140, 141);
+/// `SETPRIORITY`.
+pub const SETPRIORITY: usize = number(141, 140);
+/// `SYSINFO`.
+pub const SYSINFO: usize = number(99, 179);
+/// `PWRITEV2`.
+pub const PWRITEV2: usize = number(328, 287);
+/// `FUTEX_WAITV`.
+pub const FUTEX_WAITV: usize = number(449, 449);
+/// `MEMFD_SECRET`.
+pub const MEMFD_SECRET: usize = number(447, 447);
+/// `CACHESTAT`.
+pub const CACHESTAT: usize = number(451, 451);
+/// `MSEAL`.
+pub const MSEAL: usize = number(462, 462);
+/// `GETEGID`.
+pub const GETEGID: usize = number(108, 177);
+/// `CAPSET`.
+pub const CAPSET: usize = number(126, 91);
+/// `OPEN_TREE`.
+pub const OPEN_TREE: usize = number(428, 428);
+/// `MOVE_MOUNT`.
+pub const MOVE_MOUNT: usize = number(429, 429);
+/// `MOUNT_SETATTR`.
+pub const MOUNT_SETATTR: usize = number(442, 442);
+/// `PIVOT_ROOT`.
+pub const PIVOT_ROOT: usize = number(155, 41);
+/// `GETSID`.
+pub const GETSID: usize = number(124, 156);
+/// `GETCPU`.
+pub const GETCPU: usize = number(309, 168);
+
+/// Every call with its name and its number on this architecture.
+pub const TABLE: &[(&str, usize)] = &[
+    ("READ", READ),
+    ("WRITE", WRITE),
+    ("CLOSE", CLOSE),
+    ("PREAD64", PREAD64),
+    ("PWRITE64", PWRITE64),
+    ("OPENAT", OPENAT),
+    ("OPENAT2", OPENAT2),
+    ("FSYNC", FSYNC),
+    ("FDATASYNC", FDATASYNC),
+    ("SYNC_FILE_RANGE", SYNC_FILE_RANGE),
+    ("FTRUNCATE", FTRUNCATE),
+    ("LSEEK", LSEEK),
+    ("COPY_FILE_RANGE", COPY_FILE_RANGE),
+    ("RENAMEAT2", RENAMEAT2),
+    ("UNLINKAT", UNLINKAT),
+    ("MKDIRAT", MKDIRAT),
+    ("STATX", STATX),
+    ("GETDENTS64", GETDENTS64),
+    ("IOCTL", IOCTL),
+    ("MMAP", MMAP),
+    ("MREMAP", MREMAP),
+    ("MUNMAP", MUNMAP),
+    ("MADVISE", MADVISE),
+    ("MPROTECT", MPROTECT),
+    ("FUTEX", FUTEX),
+    ("PPOLL", PPOLL),
+    ("PIDFD_OPEN", PIDFD_OPEN),
+    ("WAITID", WAITID),
+    ("WAIT4", WAIT4),
+    ("CLOCK_GETTIME", CLOCK_GETTIME),
+    ("CLOCK_NANOSLEEP", CLOCK_NANOSLEEP),
+    ("CLONE3", CLONE3),
+    ("EXIT", EXIT),
+    ("EXIT_GROUP", EXIT_GROUP),
+    ("GETRANDOM", GETRANDOM),
+    ("IO_URING_SETUP", IO_URING_SETUP),
+    ("IO_URING_ENTER", IO_URING_ENTER),
+    ("IO_URING_REGISTER", IO_URING_REGISTER),
+    ("SOCKET", SOCKET),
+    ("CONNECT", CONNECT),
+    ("BIND", BIND),
+    ("LISTEN", LISTEN),
+    ("ACCEPT4", ACCEPT4),
+    ("SENDMSG", SENDMSG),
+    ("RECVMSG", RECVMSG),
+    ("SHUTDOWN", SHUTDOWN),
+    ("PIPE2", PIPE2),
+    ("EVENTFD2", EVENTFD2),
+    ("PRCTL", PRCTL),
+    ("SECCOMP", SECCOMP),
+    ("RT_SIGACTION", RT_SIGACTION),
+    ("RT_SIGPROCMASK", RT_SIGPROCMASK),
+    ("GETPID", GETPID),
+    ("KILL", KILL),
+    ("GETRUSAGE", GETRUSAGE),
+    ("PERF_EVENT_OPEN", PERF_EVENT_OPEN),
+    ("SCHED_YIELD", SCHED_YIELD),
+    ("INOTIFY_INIT1", INOTIFY_INIT1),
+    ("INOTIFY_ADD_WATCH", INOTIFY_ADD_WATCH),
+    ("INOTIFY_RM_WATCH", INOTIFY_RM_WATCH),
+    ("FANOTIFY_INIT", FANOTIFY_INIT),
+    ("FANOTIFY_MARK", FANOTIFY_MARK),
+    ("LINKAT", LINKAT),
+    ("SYMLINKAT", SYMLINKAT),
+    ("READLINKAT", READLINKAT),
+    ("FCHMOD", FCHMOD),
+    ("FCHMODAT", FCHMODAT),
+    ("UTIMENSAT", UTIMENSAT),
+    ("FSTATFS", FSTATFS),
+    ("FLOCK", FLOCK),
+    ("EXECVEAT", EXECVEAT),
+    ("SETSOCKOPT", SETSOCKOPT),
+    ("LANDLOCK_CREATE_RULESET", LANDLOCK_CREATE_RULESET),
+    ("LANDLOCK_ADD_RULE", LANDLOCK_ADD_RULE),
+    ("LANDLOCK_RESTRICT_SELF", LANDLOCK_RESTRICT_SELF),
+    ("PRLIMIT64", PRLIMIT64),
+    ("IOPRIO_SET", IOPRIO_SET),
+    ("IOPRIO_GET", IOPRIO_GET),
+    ("RENAMEAT", RENAMEAT),
+    ("NAME_TO_HANDLE_AT", NAME_TO_HANDLE_AT),
+    ("OPEN_BY_HANDLE_AT", OPEN_BY_HANDLE_AT),
+    ("PIDFD_SEND_SIGNAL", PIDFD_SEND_SIGNAL),
+    ("GETTID", GETTID),
+    ("MEMBARRIER", MEMBARRIER),
+    ("CLOSE_RANGE", CLOSE_RANGE),
+    ("MBIND", MBIND),
+    ("PROCESS_MADVISE", PROCESS_MADVISE),
+    ("SOCKETPAIR", SOCKETPAIR),
+    ("GETSOCKNAME", GETSOCKNAME),
+    ("GETSOCKOPT", GETSOCKOPT),
+    ("SENDMMSG", SENDMMSG),
+    ("RECVMMSG", RECVMMSG),
+    ("FCNTL", FCNTL),
+    ("DUP", DUP),
+    ("DUP3", DUP3),
+    ("PREADV", PREADV),
+    ("PWRITEV", PWRITEV),
+    ("FALLOCATE", FALLOCATE),
+    ("MEMFD_CREATE", MEMFD_CREATE),
+    ("MINCORE", MINCORE),
+    ("MSYNC", MSYNC),
+    ("UNAME", UNAME),
+    ("GETUID", GETUID),
+    ("GETEUID", GETEUID),
+    ("GETPPID", GETPPID),
+    ("GETPGID", GETPGID),
+    ("SETPGID", SETPGID),
+    ("SETSID", SETSID),
+    ("TGKILL", TGKILL),
+    ("SCHED_SETAFFINITY", SCHED_SETAFFINITY),
+    ("SCHED_GETAFFINITY", SCHED_GETAFFINITY),
+    ("SIGALTSTACK", SIGALTSTACK),
+    ("RT_SIGRETURN", RT_SIGRETURN),
+    ("CLONE", CLONE),
+    ("CHDIR", CHDIR),
+    ("UNSHARE", UNSHARE),
+    ("PROCESS_VM_READV", PROCESS_VM_READV),
+    ("NEWFSTATAT", NEWFSTATAT),
+    ("STATFS", STATFS),
+    ("MKNODAT", MKNODAT),
+    ("FCHOWNAT", FCHOWNAT),
+    ("SETXATTR", SETXATTR),
+    ("REMOVEXATTR", REMOVEXATTR),
+    ("FGETXATTR", FGETXATTR),
+    ("FADVISE64", FADVISE64),
+    ("MOUNT", MOUNT),
+    ("UMOUNT2", UMOUNT2),
+    ("GETPRIORITY", GETPRIORITY),
+    ("SETPRIORITY", SETPRIORITY),
+    ("SYSINFO", SYSINFO),
+    ("PWRITEV2", PWRITEV2),
+    ("FUTEX_WAITV", FUTEX_WAITV),
+    ("MEMFD_SECRET", MEMFD_SECRET),
+    ("CACHESTAT", CACHESTAT),
+    ("MSEAL", MSEAL),
+    ("GETEGID", GETEGID),
+    ("CAPSET", CAPSET),
+    ("OPEN_TREE", OPEN_TREE),
+    ("MOVE_MOUNT", MOVE_MOUNT),
+    ("MOUNT_SETATTR", MOUNT_SETATTR),
+    ("PIVOT_ROOT", PIVOT_ROOT),
+    ("GETSID", GETSID),
+    ("GETCPU", GETCPU),
+];
 
 /// The x86-64 calls on a path from the current directory, which aarch64 never had (it has
 /// only the `*at` forms). Numbers as data only: a seccomp filter that must refuse every way

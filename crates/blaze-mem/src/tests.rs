@@ -17,9 +17,10 @@ use blaze_rng::SplitMix64;
 
 use crate::{
     AppendVec, Arena, Block, Built, Column, Frame, HUGE_PAGE, Handle, MemError, Pool, Region,
-    RegionVec, Revisions, Slab, Tag, chunks, counted, frame,
+    Revisions, Slab, Tag, chunks, counted, frame,
     huge::{self, Pages},
     pool,
+    region_column::RegionColumn,
     revision::PublishError,
     format_in, scratch, tag, text,
 };
@@ -516,21 +517,24 @@ fn apple_silicon_has_no_superpages_for_anonymous_memory() {
     assert_eq!(huge::choose(None).expect("the default"), Pages::Base);
 }
 
-// RegionVec
+// RegionColumn
 
 #[test]
-fn region_vec_matches_vec_on_random_operations() {
+fn region_column_matches_vec_on_random_operations() {
     let mut rng = SplitMix64::new(1);
-    let mut column = RegionVec::<u64>::new(1 << 20, Tag::Other).expect("reserve");
+    let mut column = RegionColumn::<u64>::new(1 << 20, Tag::Other).expect("reserve");
     let mut model = Vec::new();
     for _ in 0..200_000 {
         match rng.below(10) {
             0..=5 => {
                 let value = rng.next_u64();
-                assert_eq!(column.push(value), model.len());
+                assert_eq!(column.try_push(value).expect("room"), model.len());
                 model.push(value);
             }
-            6 => assert_eq!(column.pop(), model.pop()),
+            6 => {
+                assert_eq!(column.last().copied(), model.pop());
+                column.truncate(model.len());
+            }
             7 => {
                 let len = rng.index(model.len() + 1);
                 column.truncate(len);
@@ -538,7 +542,7 @@ fn region_vec_matches_vec_on_random_operations() {
             }
             8 => {
                 let values: Vec<u64> = (0..rng.below(100)).map(|_| rng.next_u64()).collect();
-                column.extend_from_slice(&values);
+                column.try_extend_from_slice(&values).expect("room");
                 model.extend_from_slice(&values);
             }
             _ => {
@@ -556,37 +560,62 @@ fn region_vec_matches_vec_on_random_operations() {
 }
 
 #[test]
-fn region_vec_addresses_are_stable_across_growth() {
-    let mut column = RegionVec::<[u8; 24]>::new(1 << 22, Tag::Other).expect("reserve");
+fn region_column_addresses_are_stable_across_growth() {
+    let mut column = RegionColumn::<[u8; 24]>::new(1 << 22, Tag::Other).expect("reserve");
     column.push([1; 24]);
-    let first = column.as_ptr_at(0).expect("pushed");
+    let first = column.as_slice().as_ptr();
     for i in 0..1_000_000u32 {
         column.push([i.to_le_bytes()[0]; 24]);
     }
-    assert_eq!(column.as_ptr_at(0), Some(first), "growth never moves an element");
+    assert_eq!(column.as_slice().as_ptr(), first, "growth never moves an element");
     assert_eq!(column[0], [1; 24]);
 }
 
 #[test]
-fn region_vec_drops_each_value_once() {
+fn region_column_drops_each_value_once() {
     let drops = Rc::new(Cell::new(0));
-    let mut column = RegionVec::new(1000, Tag::Other).expect("reserve");
+    let mut column = RegionColumn::new(1000, Tag::Other).expect("reserve");
     for value in 0..100 {
         column.push(Counted { value, drops: Rc::clone(&drops) });
     }
     column.truncate(60);
     assert_eq!(drops.get(), 40);
-    let last = column.pop().expect("one");
-    assert_eq!(last.value, 59);
-    drop(last);
+    assert_eq!(column.last().expect("one").value, 59);
+    column.truncate(59);
     assert_eq!(drops.get(), 41);
     drop(column);
     assert_eq!(drops.get(), 100);
 }
 
 #[test]
-fn region_vec_full_is_an_error() {
-    let mut column = RegionVec::<u64>::new(8, Tag::Other).expect("reserve");
+fn region_column_truncate_drops_the_tail_once_on_unwind() {
+    struct Item<'a>(&'a Cell<u32>, bool);
+
+    impl Drop for Item<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+            if self.1 {
+                panic!("simulated destructor failure");
+            }
+        }
+    }
+
+    let drops = Cell::new(0);
+    let mut column = RegionColumn::new(3, Tag::Other).expect("reserve");
+    column.push(Item(&drops, false));
+    column.push(Item(&drops, true));
+    column.push(Item(&drops, false));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| column.truncate(1)));
+    assert!(caught.is_err());
+    assert_eq!(column.len(), 1);
+    assert_eq!(drops.get(), 2);
+    drop(column);
+    assert_eq!(drops.get(), 3);
+}
+
+#[test]
+fn region_column_full_is_an_error() {
+    let mut column = RegionColumn::<u64>::new(8, Tag::Other).expect("reserve");
     let max = column.max_len();
     for i in 0..max {
         column.try_push(u64::try_from(i).expect("fits u64")).expect("room");
@@ -595,8 +624,8 @@ fn region_vec_full_is_an_error() {
 }
 
 #[test]
-fn region_vec_push_allocates_nothing() {
-    let mut column = RegionVec::<u64>::new(1 << 24, Tag::Other).expect("reserve");
+fn region_column_push_allocates_nothing() {
+    let mut column = RegionColumn::<u64>::new(1 << 24, Tag::Other).expect("reserve");
     let (_, used) = measure(|| {
         for i in 0..1_000_000 {
             column.push(i);

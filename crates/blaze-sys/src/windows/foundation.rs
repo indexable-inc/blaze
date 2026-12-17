@@ -306,18 +306,18 @@ pub union IO_STATUS_BLOCK_0 {
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 const _: () = {
     assert!(size_of::<UNICODE_STRING>() == 16 && align_of::<UNICODE_STRING>() == 8);
-    assert!(abi_offset!(UNICODE_STRING, Length) == 0);
-    assert!(abi_offset!(UNICODE_STRING, MaximumLength) == 2);
-    assert!(abi_offset!(UNICODE_STRING, Buffer) == 8);
+    assert!(core::mem::offset_of!(UNICODE_STRING, Length) == 0);
+    assert!(core::mem::offset_of!(UNICODE_STRING, MaximumLength) == 2);
+    assert!(core::mem::offset_of!(UNICODE_STRING, Buffer) == 8);
     assert!(size_of::<OBJECT_ATTRIBUTES>() == 48 && align_of::<OBJECT_ATTRIBUTES>() == 8);
-    assert!(abi_offset!(OBJECT_ATTRIBUTES, Length) == 0);
-    assert!(abi_offset!(OBJECT_ATTRIBUTES, RootDirectory) == 8);
-    assert!(abi_offset!(OBJECT_ATTRIBUTES, ObjectName) == 16);
-    assert!(abi_offset!(OBJECT_ATTRIBUTES, Attributes) == 24);
-    assert!(abi_offset!(OBJECT_ATTRIBUTES, SecurityDescriptor) == 32);
-    assert!(abi_offset!(OBJECT_ATTRIBUTES, SecurityQualityOfService) == 40);
+    assert!(core::mem::offset_of!(OBJECT_ATTRIBUTES, Length) == 0);
+    assert!(core::mem::offset_of!(OBJECT_ATTRIBUTES, RootDirectory) == 8);
+    assert!(core::mem::offset_of!(OBJECT_ATTRIBUTES, ObjectName) == 16);
+    assert!(core::mem::offset_of!(OBJECT_ATTRIBUTES, Attributes) == 24);
+    assert!(core::mem::offset_of!(OBJECT_ATTRIBUTES, SecurityDescriptor) == 32);
+    assert!(core::mem::offset_of!(OBJECT_ATTRIBUTES, SecurityQualityOfService) == 40);
     assert!(size_of::<IO_STATUS_BLOCK>() == 16 && align_of::<IO_STATUS_BLOCK>() == 8);
-    assert!(abi_offset!(IO_STATUS_BLOCK, Information) == 8);
+    assert!(core::mem::offset_of!(IO_STATUS_BLOCK, Information) == 8);
 };
 
 /// `WAIT_OBJECT_0` (0): the object is signaled.
@@ -370,8 +370,8 @@ pub struct FILETIME {
 const _: () = {
     assert!(size_of::<FILETIME>() == 8);
     assert!(align_of::<FILETIME>() == 4);
-    assert!(abi_offset!(FILETIME, dwLowDateTime) == 0);
-    assert!(abi_offset!(FILETIME, dwHighDateTime) == 4);
+    assert!(core::mem::offset_of!(FILETIME, dwLowDateTime) == 0);
+    assert!(core::mem::offset_of!(FILETIME, dwHighDateTime) == 4);
 };
 
 // SAFETY: kernel32 uses WINAPI, pointer-sized HANDLE/HLOCAL, and 32-bit BOOL/DWORD.

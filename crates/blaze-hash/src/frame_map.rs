@@ -3,10 +3,10 @@
 //! parameter whose default is the tree's fixed-seed [`FixedState`].
 //!
 //! **One path.** The table is [`raw`](crate::raw)'s SwissTable: groups of [`SLOTS`] slots,
-//! each group's tags in one control word, probed by `blaze_swiss`'s [`find`],
-//! [`find_or_vacant`] and [`vacant`], laid out and allocated by `raw`'s `layout` and `allocate`
-//! and walked by its [`Live`]. Placing an entry, the removal rule (a slot is left [`EMPTY`]
-//! only if its group has an empty slot, else [`DEAD`]), the growth plan (the same size again
+//! each group's tags in one control word, probed by `blaze_swiss`'s [`blaze_swiss::find`],
+//! [`blaze_swiss::find_or_vacant`] and [`vacant`], laid out and allocated by `raw`'s `layout` and `allocate`
+//! and walked by its [`raw::Live`]. Placing an entry, the removal rule (a slot is left [`blaze_swiss::EMPTY`]
+//! only if its group has an empty slot, else [`blaze_swiss::DEAD`]), the growth plan (the same size again
 //! when at most half the limit is live, else at least twice) and the move into a grown table
 //! are `raw`'s allocator-free core (`fill`, `removal`, `growth_plan`, `rehash`), the functions
 //! `RawTable` calls too. What differs is only where the memory goes: growth is a fresh table
@@ -31,36 +31,28 @@ use core::{
     iter::FusedIterator,
     marker::PhantomData,
     mem,
-    ptr::NonNull,
 };
 
 use blaze_own::{AllocFailure, Arena, Refused};
-use blaze_swiss::{Ctrl, DEAD, EMPTY, find, find_or_vacant, live_tag, vacant};
+use blaze_swiss::vacant;
 
 use crate::{
     Equivalent, FixedState, KeyHash,
-    cap::u32_usize,
-    raw::{self, Live, SLOTS, WHAT, limit},
+    cap::{Compact, u32_usize},
+    raw::{self, SLOTS, WHAT, limit},
 };
-
-type Word = Ctrl<SLOTS>;
 
 /// A hash map of `K` to `V` in the arena borrowed for `'a`, hashed by `S`.
 ///
 /// Invariants: `groups` is 0 (then `ctrl` is dangling, nothing is allocated, `items` and
 /// `growth_left` are 0) or a power of two whose `limit` fits a `u32`; then `ctrl` is a block of
 /// the arena, live for `'a`, made by `raw::allocate::<(K, V), _>` for `groups` groups: the
-/// control words, then the slots at [`FrameMap::slots`]; a slot is initialized exactly where its
+/// control words, then the slots at `table.slots()`; a slot is initialized exactly where its
 /// tag is live; `items + growth_left + dead slots == limit(groups)`.
 pub struct FrameMap<'a, K, V, S = FixedState> {
-    ctrl: NonNull<u64>,
-    groups: u32,
-    items: u32,
-    growth_left: u32,
-    hasher: S,
+    table: Compact<K, V, S, true>,
     /// Invariant in `'a`, as blaze-own's `Brand`: the map never outlives the arena borrow.
     _brand: PhantomData<fn(&'a ()) -> &'a ()>,
-    _owns: PhantomData<(K, V)>,
 }
 
 // SAFETY: moving transfers exclusive ownership of the Send entries and hasher.
@@ -104,45 +96,50 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
     #[inline]
     pub const fn with_hasher(hasher: S) -> FrameMap<'a, K, V, S> {
         FrameMap {
-            ctrl: NonNull::dangling(),
-            groups: 0,
-            items: 0,
-            growth_left: 0,
-            hasher,
+            table: Compact::new(hasher),
             _brand: PhantomData,
-            _owns: PhantomData,
         }
     }
 
     /// The entries held.
     #[inline]
     pub fn len(&self) -> usize {
-        u32_usize(self.items)
+        u32_usize(self.table.items)
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.items == 0
+        self.table.items == 0
     }
 
     /// The entries it holds before it is made again.
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.len() + u32_usize(self.growth_left)
+        self.len() + u32_usize(self.table.growth_left)
     }
 
     #[inline]
     pub fn hasher(&self) -> &S {
-        &self.hasher
+        &self.table.hasher
     }
 
-    compact_map_methods!({
-        #[cfg(test)]
-        let planted = plant::on(plant::FrameMapPlant::RemoveLeavesEmpty);
-        #[cfg(not(test))]
-        let planted = false;
-        planted
-    });
+    /// Iterates live entries in slot order.
+    #[inline]
+    pub fn iter(&self) -> Iter<'_, K, V> {
+        Iter(self.table.iter())
+    }
+
+    /// Drops every entry, keeping the allocation.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.table.clear();
+    }
+
+    /// Keeps entries where `keep(&k, &mut v)` returns `true`, dropping the rest.
+    #[inline]
+    pub fn retain(&mut self, keep: impl FnMut(&K, &mut V) -> bool) {
+        self.table.retain(keep);
+    }
 
     /// The keys, in slot order.
     #[inline]
@@ -167,28 +164,28 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
         V: Clone,
         S: Clone,
     {
-        let mut copy = FrameMap::with_hasher(self.hasher.clone());
-        let groups = self.groups_usize();
+        let mut copy = FrameMap::with_hasher(self.table.hasher.clone());
+        let groups = self.table.groups_usize();
         if groups == 0 {
             return Ok(copy);
         }
         let (ctrl, slots) = raw::allocate::<(K, V), _>(&arena.bump(), groups)?;
-        copy.ctrl = ctrl;
-        copy.groups = self.groups;
-        debug_assert_eq!(slots, copy.slots(), "the slots' offset is `raw::layout`'s");
+        copy.table.ctrl = ctrl;
+        copy.table.groups = self.table.groups;
+        debug_assert_eq!(slots, copy.table.slots(), "the slots' offset is `raw::layout`'s");
         // Each slot is tagged once its entry is written (the words start empty), so the copy
         // owns exactly the entries cloned so far, which a panicking clone has it drop.
-        let mut live = self.live();
-        while let Some(index) = live.next_in(self.ctrl, groups) {
-            let (key, value) = self.slot_entry(index);
+        let mut live = self.table.live();
+        while let Some(index) = live.next_in(self.table.ctrl, groups) {
+            let (key, value) = self.table.slot_entry(index);
             let entry = (key.clone(), value.clone());
             // SAFETY: `index` is a slot of the copy's block, which has the source's groups, and
             // is EMPTY in it (not yet tagged), holding nothing to overwrite.
-            unsafe { copy.slot_ptr(index).write(entry) };
+            unsafe { copy.table.slot_ptr(index).write(entry) };
             let (group, slot) = (index / SLOTS, index % SLOTS);
-            let word = copy.word(group).with(slot, self.word(group).tag_at(slot));
-            copy.set_word(group, word);
-            copy.items += 1;
+            let word = copy.table.word(group).with(slot, self.table.word(group).tag_at(slot));
+            copy.table.set_word(group, word);
+            copy.table.items += 1;
         }
         // The planted bug of the clone control: the dead tags left out, so the copy's probes
         // stop at an EMPTY slot where the source's go on.
@@ -199,10 +196,10 @@ impl<'a, K, V, S> FrameMap<'a, K, V, S> {
         if !planted {
             // Every live tag is the source's now; the source's words add its dead ones.
             for group in 0..groups {
-                copy.set_word(group, self.word(group));
+                copy.table.set_word(group, self.table.word(group));
             }
         }
-        copy.growth_left = self.growth_left;
+        copy.table.growth_left = self.table.growth_left;
         Ok(copy)
     }
 
@@ -243,12 +240,37 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         }
     }
 
-    compact_lookup!();
+    /// Looks up `key` without requiring an allocator.
+    #[inline]
+    pub fn get<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> Option<&V>
+    where
+        S: KeyHash<Q>,
+    {
+        self.table.get(key)
+    }
+
+    /// Looks up `key` mutably without requiring an allocator.
+    #[inline]
+    pub fn get_mut<Q: ?Sized + Equivalent<K>>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        S: KeyHash<Q>,
+    {
+        self.table.get_mut(key)
+    }
+
+    /// Returns `true` if `key` is present.
+    #[inline]
+    pub fn contains_key<Q: ?Sized + Equivalent<K>>(&self, key: &Q) -> bool
+    where
+        S: KeyHash<Q>,
+    {
+        self.table.contains_key(key)
+    }
 
     /// Room for `additional` more entries without making the table again; a refusal leaves
     /// the map as it was.
     pub fn try_reserve(&mut self, arena: &Arena<'a>, additional: usize) -> Result<(), AllocFailure> {
-        match raw::growth_plan(self.len(), u32_usize(self.growth_left), self.groups_usize(), additional)? {
+        match raw::growth_plan(self.len(), u32_usize(self.table.growth_left), self.table.groups_usize(), additional)? {
             None => Ok(()),
             Some(capacity) => self.try_resize(arena, capacity),
         }
@@ -280,20 +302,20 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         let (Ok(groups32), Ok(room)) = (u32::try_from(groups), u32::try_from(limit(groups))) else {
             return Err(overflow);
         };
-        let growth_left = room.checked_sub(self.items).ok_or(overflow)?;
+        let growth_left = room.checked_sub(self.table.items).ok_or(overflow)?;
         let (ctrl, slots) = raw::allocate::<(K, V), _>(&arena.bump(), groups)?;
         // SAFETY: this block was just allocated for these groups of pairs.
         debug_assert_eq!(slots, unsafe { crate::cap::slots_of::<(K, V)>(ctrl, groups) });
-        // SAFETY: `self.parts()` is the map's table with `self.len()` live; the fresh block was
+        // SAFETY: `self.table.parts()` is the map's table with `self.len()` live; the fresh block was
         // just made by `allocate` for `groups` groups (words empty, `limit(groups) >= capacity
         // > len`), apart from the map's; the map takes it below only once every entry moved.
         let moved = unsafe {
-            raw::rehash(self.parts(), self.len(), raw::Parts { ctrl, slots, groups }, |entry: &(K, V)| self.hash_of(&entry.0))
+            raw::rehash(self.table.parts(), self.len(), raw::Parts { ctrl, slots, groups }, |entry: &(K, V)| self.table.hash_of(&entry.0))
         };
         debug_assert_eq!(moved, self.len());
-        self.ctrl = ctrl;
-        self.groups = groups32;
-        self.growth_left = growth_left;
+        self.table.ctrl = ctrl;
+        self.table.groups = groups32;
+        self.table.growth_left = growth_left;
         Ok(())
     }
 
@@ -301,24 +323,24 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     /// there is room, a find and a growth first when there is not. A refused growth gives the
     /// key back.
     fn slot_for(&mut self, arena: &Arena<'a>, hash: u64, key: &K) -> Result<Result<usize, blaze_swiss::At<SLOTS>>, AllocFailure> {
-        if self.growth_left > 0 {
-            return Ok(self.probe(hash, key));
+        if self.table.growth_left > 0 {
+            return Ok(self.table.probe(hash, key));
         }
-        if let Some(index) = self.find(hash, key) {
+        if let Some(index) = self.table.find(hash, key) {
             return Ok(Ok(index));
         }
         self.try_reserve(arena, 1)?;
-        Ok(Err(vacant(hash, self.groups_usize(), |group| self.word(group))))
+        Ok(Err(vacant(hash, self.table.groups_usize(), |group| self.table.word(group))))
     }
 
     /// Maps `key` to `value`, giving back the value it had; a refused growth gives both back
     /// with why, the map as it was.
     pub fn try_insert(&mut self, arena: &Arena<'a>, key: K, value: V) -> Result<Option<V>, Refused<(K, V)>> {
-        let hash = self.hash_of(&key);
+        let hash = self.table.hash_of(&key);
         match self.slot_for(arena, hash, &key) {
-            Ok(Ok(index)) => Ok(Some(mem::replace(&mut self.slot_entry_mut(index).1, value))),
+            Ok(Ok(index)) => Ok(Some(mem::replace(&mut self.table.slot_entry_mut(index).1, value))),
             Ok(Err(at)) => {
-                self.put(at, hash, (key, value));
+                self.table.put(at, hash, (key, value));
                 Ok(None)
             }
             Err(why) => Err(Refused { value: (key, value), why }),
@@ -368,13 +390,13 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
         key: K,
         make: impl FnOnce() -> V,
     ) -> Result<&mut V, Refused<K>> {
-        let hash = self.hash_of(&key);
+        let hash = self.table.hash_of(&key);
         let index = match self.slot_for(arena, hash, &key) {
             Ok(Ok(index)) => index,
-            Ok(Err(at)) => self.put(at, hash, (key, make())),
+            Ok(Err(at)) => self.table.put(at, hash, (key, make())),
             Err(why) => return Err(Refused { value: key, why }),
         };
-        Ok(&mut self.slot_entry_mut(index).1)
+        Ok(&mut self.table.slot_entry_mut(index).1)
     }
 
     /// [`FrameMap::try_get_or_insert_with`], panicking with the refusal, naming the arena.
@@ -392,8 +414,8 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     where
         S: KeyHash<Q>,
     {
-        self.find_key(key).map(|index| {
-            let (key, value) = self.slot_entry(index);
+        self.table.find_key(key).map(|index| {
+            let (key, value) = self.table.slot_entry(index);
             (key, value)
         })
     }
@@ -413,8 +435,8 @@ impl<'a, K: Eq, V, S: KeyHash<K>> FrameMap<'a, K, V, S> {
     where
         S: KeyHash<Q>,
     {
-        let index = self.find_key(key)?;
-        Some(self.take(index))
+        let index = self.table.find_key(key)?;
+        Some(self.table.take(index))
     }
 }
 
@@ -429,10 +451,10 @@ impl<K, V, S: Default> Default for FrameMap<'_, K, V, S> {
 // `_owns` retains dropck for owned entries with destructors, and 'a stays live.
 unsafe impl<'a, #[may_dangle] K, #[may_dangle] V, S> Drop for FrameMap<'a, K, V, S> {
     fn drop(&mut self) {
-        let items = crate::cap::u32_usize(mem::replace(&mut self.items, 0));
+        let items = crate::cap::u32_usize(mem::replace(&mut self.table.items, 0));
         // SAFETY: the arena outlives this drop. Exactly the saved count of tagged
         // pairs remains initialized, exclusively owned and never accessed afterward.
-        unsafe { crate::cap::drop_live_entries::<K, V>(self.ctrl, self.groups_usize(), items) };
+        unsafe { crate::cap::drop_live_entries::<K, V>(self.table.ctrl, self.table.groups_usize(), items) };
     }
 }
 
@@ -453,17 +475,11 @@ impl<'r, K, V, S> IntoIterator for &'r FrameMap<'_, K, V, S> {
 }
 
 /// The entries of a [`FrameMap`] by reference, in slot order ([`FrameMap::iter`]).
-pub struct Iter<'r, K, V> {
-    live: Live,
-    ctrl: NonNull<u64>,
-    groups: usize,
-    slots: NonNull<(K, V)>,
-    marker: PhantomData<&'r (K, V)>,
-}
+pub struct Iter<'a, K, V>(crate::cap::Iter<'a, K, V>);
 
 impl<K, V> Clone for Iter<'_, K, V> {
     fn clone(&self) -> Self {
-        Iter { live: self.live.clone(), ctrl: self.ctrl, groups: self.groups, slots: self.slots, marker: PhantomData }
+        Self(self.0.snapshot())
     }
 }
 
@@ -474,7 +490,22 @@ unsafe impl<K: Sync, V: Sync> Send for Iter<'_, K, V> {}
 // borrowed controls and Sync pairs, each with its own cursor.
 unsafe impl<K: Sync, V: Sync> Sync for Iter<'_, K, V> {}
 
-compact_iter!();
+impl<'a, K, V> Iterator for Iter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next()
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<K, V> ExactSizeIterator for Iter<'_, K, V> {}
+impl<K, V> FusedIterator for Iter<'_, K, V> {}
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
@@ -490,7 +521,7 @@ pub(crate) mod plant {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum FrameMapPlant {
         Clean,
-        /// `FrameMap::take` leaves `EMPTY` in a full group, where it must leave `DEAD`.
+        /// `FrameMap::remove_entry` leaves `EMPTY` in a full group, where it must leave `DEAD`.
         RemoveLeavesEmpty,
         /// `cap::Map::try_entry` skips the probe for a held key when there is room: a held key
         /// comes back vacant and is put in a second slot.

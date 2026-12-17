@@ -29,38 +29,19 @@ impl Hasher {
 #[cfg(test)]
 mod tests {
     use blaze_int::Int;
-    use std::hash::{Hash, Hasher as _};
+    use std::hash::Hasher as _;
 
     use blaze_sim::Config;
 
     use crate::Hasher;
 
-    /// Bytes written through [`fixed_width_writes!`](crate::fixed_width_writes), to compare.
-    struct Bytes(Vec<u8>);
-
-    impl std::hash::Hasher for Bytes {
-        fn finish(&self) -> u64 {
-            0
-        }
-
-        fn write(&mut self, bytes: &[u8]) {
-            self.0.extend_from_slice(bytes);
-        }
-
-        crate::fixed_width_writes!();
-    }
-
-    fn bytes<T: Hash + ?Sized>(value: &T) -> Vec<u8> {
-        let mut out = Bytes(Vec::new());
-        value.hash(&mut out);
-        out.0
-    }
+    const DOMAIN: &str = "blaze v2 ids test std 1";
 
     #[test]
     fn std_writes_fixed_width_little_endian() {
-        let mut fed = Hasher::new("blaze v2 ids test std 1");
+        let mut fed = Hasher::new(DOMAIN);
         fed.std(&(7usize, -2isize, "ab", 3u16));
-        let mut expected = Hasher::new("blaze v2 ids test std 1");
+        let mut expected = Hasher::new(DOMAIN);
         expected
             .update(&7u64.to_le_bytes())
             .update(&(-2i64).to_le_bytes())
@@ -72,7 +53,8 @@ mod tests {
 
     #[test]
     fn every_width() {
-        let mut out = Bytes(Vec::new());
+        let mut fed = Hasher::new(DOMAIN);
+        let mut out = blaze_hash::Blake3Hasher(&mut fed);
         out.write_u8(1);
         out.write_i8(-1);
         out.write_u16(0x0302);
@@ -95,7 +77,7 @@ mod tests {
         want.extend((-5i128).to_le_bytes());
         want.extend(10u64.to_le_bytes());
         want.extend((-6i64).to_le_bytes());
-        assert_eq!(out.0, want);
+        assert_eq!(fed.finish(), crate::ContentId::of(DOMAIN, &want));
     }
 
     /// Against the reference: the hand-written forwarders `blaze-hashcons`, `hir-ty-share`,
@@ -120,7 +102,9 @@ mod tests {
             want.extend(g.widen_to::<i64>().to_le_bytes());
             want.extend(s.as_bytes());
             want.push(0xff);
-            assert_eq!(bytes(&(a, b, c, d, e, f, g, s.as_str())), want);
+            let mut fed = Hasher::new(DOMAIN);
+            fed.std(&(a, b, c, d, e, f, g, s.as_str()));
+            assert_eq!(fed.finish(), crate::ContentId::of(DOMAIN, &want));
         });
     }
 }

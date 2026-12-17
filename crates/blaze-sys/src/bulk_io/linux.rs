@@ -76,19 +76,19 @@ const _: () = {
     // The read-batch disjointness bitmap has two words. This also bounds u16 slot IDs.
     assert!(MAX_RING_BATCH <= 128);
     assert!(size_of::<Sqe>() == 64);
-    assert!(abi_offset!(Sqe, flags) == 1);
-    assert!(abi_offset!(Sqe, fd) == 4);
-    assert!(abi_offset!(Sqe, off) == 8);
-    assert!(abi_offset!(Sqe, addr) == 16);
-    assert!(abi_offset!(Sqe, len) == 24);
-    assert!(abi_offset!(Sqe, op_flags) == 28);
-    assert!(abi_offset!(Sqe, user_data) == 32);
-    assert!(abi_offset!(Sqe, buf_index) == 40);
-    assert!(abi_offset!(Sqe, file_index) == 44);
-    assert!(abi_offset!(Sqe, addr3) == 48);
+    assert!(core::mem::offset_of!(Sqe, flags) == 1);
+    assert!(core::mem::offset_of!(Sqe, fd) == 4);
+    assert!(core::mem::offset_of!(Sqe, off) == 8);
+    assert!(core::mem::offset_of!(Sqe, addr) == 16);
+    assert!(core::mem::offset_of!(Sqe, len) == 24);
+    assert!(core::mem::offset_of!(Sqe, op_flags) == 28);
+    assert!(core::mem::offset_of!(Sqe, user_data) == 32);
+    assert!(core::mem::offset_of!(Sqe, buf_index) == 40);
+    assert!(core::mem::offset_of!(Sqe, file_index) == 44);
+    assert!(core::mem::offset_of!(Sqe, addr3) == 48);
     assert!(size_of::<Cqe>() == 16);
-    assert!(abi_offset!(Cqe, res) == 8);
-    assert!(abi_offset!(Cqe, flags) == 12);
+    assert!(core::mem::offset_of!(Cqe, res) == 8);
+    assert!(core::mem::offset_of!(Cqe, flags) == 12);
 };
 
 impl Sqe {

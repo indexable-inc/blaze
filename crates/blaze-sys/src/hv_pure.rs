@@ -54,16 +54,24 @@ pub const fn hv_validate_gpa_mapping(
     Ok(())
 }
 
-flag_set! {
-    /// Stage-2 guest physical access permissions shared across macOS `hv_vm_map` and Linux KVM.
-    HvMemoryAccess: u64 {
-        /// Guest may read from the mapped IPA range.
-        READ = 1 << 0;
-        /// Guest may write to the mapped IPA range.
-        WRITE = 1 << 1;
-        /// Guest may execute from the mapped IPA range (host backing pages stay non-executable!).
-        EXEC = 1 << 2;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum HvMemoryAccessDomain {}
+
+impl crate::flags::Domain for HvMemoryAccessDomain {
+    const NAME: &'static str = "HvMemoryAccess";
+}
+
+/// Stage-2 guest physical access permissions shared across macOS `hv_vm_map` and Linux KVM.
+pub type HvMemoryAccess = crate::flags::Flags<u64, HvMemoryAccessDomain>;
+
+impl HvMemoryAccess {
+    /// Guest may read from the mapped IPA range.
+    pub const READ: Self = Self::from_bits(1 << 0);
+    /// Guest may write to the mapped IPA range.
+    pub const WRITE: Self = Self::from_bits(1 << 1);
+    /// Guest may execute from the mapped IPA range (host backing pages stay non-executable!).
+    pub const EXEC: Self = Self::from_bits(1 << 2);
 }
 
 /// AArch64 EL0/EL1 register snapshot exchanged across the thin hypervisor driver loop.

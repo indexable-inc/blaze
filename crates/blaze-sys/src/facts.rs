@@ -238,7 +238,7 @@ impl Aux {
         use crate::linux::{CWD, OpenFlags, OpenHow, Resolve, fstatfs, openat, openat2, read, retry_intr, task};
         // The table supplies addresses used as data and code. Pin the procfs root.
         let flags = OpenFlags::PATH.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC);
-        let proc_dir = crate::Path::new(cstr!("/proc"));
+        let proc_dir = crate::Path::new(const { crate::cstr_from_nul(b"/proc\0") });
         let root = retry_intr(|| openat(CWD, proc_dir, flags, 0)).map_err(AuxError::Proc)?;
         const PROC_SUPER_MAGIC: i64 = 0x9fa0;
         let root_stat = retry_intr(|| task::fstat(root.fd())).map_err(AuxError::Proc)?;
@@ -246,7 +246,7 @@ impl Aux {
             return Err(AuxError::Invalid { field: "procfs root" });
         }
         let flags = OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC).with(OpenFlags::NO_FOLLOW);
-        let path = crate::Path::new(cstr!("self/auxv"));
+        let path = crate::Path::new(const { crate::cstr_from_nul(b"self/auxv\0") });
         let how = OpenHow::new(flags, 0, Resolve::NO_XDEV);
         let file = match retry_intr(|| openat2(root.fd(), path, &how)) {
             Ok(file) => file,

@@ -46,10 +46,10 @@ impl Dl_info {
 const _: () = {
     assert!(size_of::<Dl_info>() == 32);
     assert!(align_of::<Dl_info>() == 8);
-    assert!(abi_offset!(Dl_info, dli_fname) == 0);
-    assert!(abi_offset!(Dl_info, dli_fbase) == 8);
-    assert!(abi_offset!(Dl_info, dli_sname) == 16);
-    assert!(abi_offset!(Dl_info, dli_saddr) == 24);
+    assert!(core::mem::offset_of!(Dl_info, dli_fname) == 0);
+    assert!(core::mem::offset_of!(Dl_info, dli_fbase) == 8);
+    assert!(core::mem::offset_of!(Dl_info, dli_sname) == 16);
+    assert!(core::mem::offset_of!(Dl_info, dli_saddr) == 24);
 };
 
 /// `RTLD_DEFAULT` (dlfcn.h): the handle that searches every image in load order. -2 on macOS.
@@ -135,14 +135,14 @@ impl dl_phdr_info {
 const _: () = {
     assert!(size_of::<dl_phdr_info>() == 64);
     assert!(align_of::<dl_phdr_info>() == 8);
-    assert!(abi_offset!(dl_phdr_info, dlpi_addr) == 0);
-    assert!(abi_offset!(dl_phdr_info, dlpi_name) == 8);
-    assert!(abi_offset!(dl_phdr_info, dlpi_phdr) == 16);
-    assert!(abi_offset!(dl_phdr_info, dlpi_phnum) == 24);
-    assert!(abi_offset!(dl_phdr_info, dlpi_adds) == 32);
-    assert!(abi_offset!(dl_phdr_info, dlpi_subs) == 40);
-    assert!(abi_offset!(dl_phdr_info, dlpi_tls_modid) == 48);
-    assert!(abi_offset!(dl_phdr_info, dlpi_tls_data) == 56);
+    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_addr) == 0);
+    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_name) == 8);
+    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_phdr) == 16);
+    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_phnum) == 24);
+    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_adds) == 32);
+    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_subs) == 40);
+    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_tls_modid) == 48);
+    assert!(core::mem::offset_of!(dl_phdr_info, dlpi_tls_data) == 56);
 };
 
 #[cfg(target_os = "linux")]
@@ -213,31 +213,39 @@ unsafe extern "C" {
 mod macos_dl {
     use super::*;
 
-    flag_set! {
-        /// `dlopen`'s mode (dlfcn.h, macOS): when symbols are bound and who else sees them.
-        RtldFlags: c_int {
-            /// `RTLD_LAZY`: functions bound at their first call.
-            ///
-            /// replaces libc::RTLD_LAZY
-            LAZY = 0x1;
-            /// `RTLD_NOW`: everything bound before `dlopen` returns; a missing symbol fails it.
-            ///
-            /// replaces libc::RTLD_NOW
-            NOW = 0x2;
-            /// `RTLD_LOCAL`: the image's symbols are not used to bind later images.
-            ///
-            /// replaces libc::RTLD_LOCAL
-            LOCAL = 0x4;
-            /// `RTLD_GLOBAL`: they are.
-            ///
-            /// replaces libc::RTLD_GLOBAL
-            GLOBAL = 0x8;
-            /// `RTLD_NOLOAD`: nothing loaded; the handle of an image already loaded, or null
-            /// (a test for whether it is).
-            ///
-            /// replaces libc::RTLD_NOLOAD
-            NOLOAD = 0x10;
-        }
+    #[doc(hidden)]
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum RtldFlagsDomain {}
+
+    impl crate::flags::Domain for RtldFlagsDomain {
+        const NAME: &'static str = "RtldFlags";
+    }
+
+    /// `dlopen`'s mode (dlfcn.h, macOS): when symbols are bound and who else sees them.
+    pub type RtldFlags = crate::flags::Flags<c_int, RtldFlagsDomain>;
+
+    impl RtldFlags {
+        /// `RTLD_LAZY`: functions bound at their first call.
+        ///
+        /// replaces libc::RTLD_LAZY
+        pub const LAZY: Self = Self::from_bits(0x1);
+        /// `RTLD_NOW`: everything bound before `dlopen` returns; a missing symbol fails it.
+        ///
+        /// replaces libc::RTLD_NOW
+        pub const NOW: Self = Self::from_bits(0x2);
+        /// `RTLD_LOCAL`: the image's symbols are not used to bind later images.
+        ///
+        /// replaces libc::RTLD_LOCAL
+        pub const LOCAL: Self = Self::from_bits(0x4);
+        /// `RTLD_GLOBAL`: they are.
+        ///
+        /// replaces libc::RTLD_GLOBAL
+        pub const GLOBAL: Self = Self::from_bits(0x8);
+        /// `RTLD_NOLOAD`: nothing loaded; the handle of an image already loaded, or null
+        /// (a test for whether it is).
+        ///
+        /// replaces libc::RTLD_NOLOAD
+        pub const NOLOAD: Self = Self::from_bits(0x10);
     }
 
     // SAFETY: Darwin dlfcn.h uses pointer handles and the checked Dl_info layout. Callers

@@ -42,64 +42,64 @@ const fn private(name: &'static CStr, why: &'static str) -> Symbol {
 /// Every symbol declared in [`ffi`], which the symbol test looks up.
 pub const SYMBOLS: &[Symbol] = &[
     private(
-        cstr!("__ulock_wait2"),
+        crate::cstr_from_nul(b"__ulock_wait2\0"),
         "parking: a compare-and-wait on a 32-bit word with a nanosecond timeout, the futex of \
          macOS; the public `os_sync_wait_on_address_with_timeout` is macOS 14.4 and later, and \
          a pthread condition variable costs a mutex and two calls a park",
     ),
     private(
-        cstr!("__ulock_wait"),
+        crate::cstr_from_nul(b"__ulock_wait\0"),
         "parking before macOS 11, which has no `__ulock_wait2`: the same wait with a \
          microsecond timeout",
     ),
-    private(cstr!("__ulock_wake"), "the wake of `__ulock_wait2`: one waiter or all, by address"),
+    private(crate::cstr_from_nul(b"__ulock_wake\0"), "the wake of `__ulock_wait2`: one waiter or all, by address"),
     private(
-        cstr!("kevent_qos"),
+        crate::cstr_from_nul(b"kevent_qos\0"),
         "the kqueue driver's submit and wait: `kevent64` with a QoS per event and \
          `KEVENT_FLAG_*` (no allocation in the kernel for the error path, a workloop's events); \
          `kevent` has neither",
     ),
     private(
-        cstr!("kevent_id"),
+        crate::cstr_from_nul(b"kevent_id\0"),
         "workloops: a kqueue the kernel schedules a thread for by id, so a completion wakes \
          the worker that owns it and not a shared poller",
     ),
     private(
-        cstr!("memorystatus_control"),
+        crate::cstr_from_nul(b"memorystatus_control\0"),
         "the process's footprint limit and pressure level, the number the kernel enforces \
          (rule one-memory-measure); no public call reads the limit",
     ),
     private(
-        cstr!("os_unfair_lock_lock_with_options"),
+        crate::cstr_from_nul(b"os_unfair_lock_lock_with_options\0"),
         "a lock's slow path with `OS_UNFAIR_LOCK_ADAPTIVE_SPIN`: spins while the owner runs; \
          the public `os_unfair_lock_lock` parks at once",
     ),
-    public(cstr!("os_unfair_lock_lock"), "the lock under `blaze_core::lock`'s named locks"),
-    public(cstr!("os_unfair_lock_trylock"), "its try"),
-    public(cstr!("os_unfair_lock_unlock"), "its unlock"),
-    public(cstr!("clonefile"), "`Effect::Clone` by path: a copy-on-write clone on APFS"),
-    public(cstr!("fclonefileat"), "`Effect::Clone` from an open file to a name beneath a directory"),
-    public(cstr!("lseek"), "`Effect::CopyData` and `Effect::Prewarm`: `SEEK_DATA` (4) and `SEEK_HOLE` (3) find the data extents"),
-    public(cstr!("pread"), "`Effect::CopyData`: one extent read into the driver's one bounded buffer"),
-    public(cstr!("pwrite"), "`Effect::CopyData`: that buffer written at the same offset of the new file"),
+    public(crate::cstr_from_nul(b"os_unfair_lock_lock\0"), "the lock under `blaze_core::lock`'s named locks"),
+    public(crate::cstr_from_nul(b"os_unfair_lock_trylock\0"), "its try"),
+    public(crate::cstr_from_nul(b"os_unfair_lock_unlock\0"), "its unlock"),
+    public(crate::cstr_from_nul(b"clonefile\0"), "`Effect::Clone` by path: a copy-on-write clone on APFS"),
+    public(crate::cstr_from_nul(b"fclonefileat\0"), "`Effect::Clone` from an open file to a name beneath a directory"),
+    public(crate::cstr_from_nul(b"lseek\0"), "`Effect::CopyData` and `Effect::Prewarm`: `SEEK_DATA` (4) and `SEEK_HOLE` (3) find the data extents"),
+    public(crate::cstr_from_nul(b"pread\0"), "`Effect::CopyData`: one extent read into the driver's one bounded buffer"),
+    public(crate::cstr_from_nul(b"pwrite\0"), "`Effect::CopyData`: that buffer written at the same offset of the new file"),
     public(
-        cstr!("fcopyfile"),
+        crate::cstr_from_nul(b"fcopyfile\0"),
         "`copy_to` between open files (`COPYFILE_DATA`); never where a clone was asked for",
     ),
     public(
-        cstr!("fcntl"),
+        crate::cstr_from_nul(b"fcntl\0"),
         "`F_BARRIERFSYNC` (85: the file's bytes ordered before later writes, no drive-cache \
          flush) for `Durable::Started` and the journal's barrier, `F_FULLFSYNC` (51: through \
          the drive's cache) for `Durable::Yes`, `F_NOCACHE` (48) for large aligned writes",
     ),
-    public(cstr!("renameatx_np"), "`Effect::Rename` with `RENAME_EXCL` and `RENAME_SWAP`"),
-    public(cstr!("openat"), "opens, with `O_RESOLVE_BENEATH` (macOS 15) for a handle's"),
-    public(cstr!("mach_absolute_time"), "the monotonic clock: one read of the commpage, no call"),
-    public(cstr!("mach_continuous_time"), "the clock that counts sleep, for deadlines across it"),
-    public(cstr!("getentropy"), "the seed of `Io::rng` and of the maps' hasher"),
-    public(cstr!("__error"), "the thread's `errno`, read after a call that returned -1"),
-    public(cstr!("dlsym"), "the symbol test itself, and optional symbols by name"),
-    public(cstr!("dlopen"), "opening already-loaded libSystem for the cold symbol table in both AOT and JIT"),
+    public(crate::cstr_from_nul(b"renameatx_np\0"), "`Effect::Rename` with `RENAME_EXCL` and `RENAME_SWAP`"),
+    public(crate::cstr_from_nul(b"openat\0"), "opens, with `O_RESOLVE_BENEATH` (macOS 15) for a handle's"),
+    public(crate::cstr_from_nul(b"mach_absolute_time\0"), "the monotonic clock: one read of the commpage, no call"),
+    public(crate::cstr_from_nul(b"mach_continuous_time\0"), "the clock that counts sleep, for deadlines across it"),
+    public(crate::cstr_from_nul(b"getentropy\0"), "the seed of `Io::rng` and of the maps' hasher"),
+    public(crate::cstr_from_nul(b"__error\0"), "the thread's `errno`, read after a call that returned -1"),
+    public(crate::cstr_from_nul(b"dlsym\0"), "the symbol test itself, and optional symbols by name"),
+    public(crate::cstr_from_nul(b"dlopen\0"), "opening already-loaded libSystem for the cold symbol table in both AOT and JIT"),
 ];
 
 /// The private symbols of the [`cold`] table, each with why it and not a public call (rule
@@ -107,7 +107,7 @@ pub const SYMBOLS: &[Symbol] = &[
 /// with `RTLD_DEFAULT`, which finds the cold table's own definition first; `every_cold_symbol_exists`
 /// looks each up directly in `libSystem.B.dylib`, and `every_private_symbol_says_why` reads this list too.
 pub const COLD_PRIVATE: &[Symbol] = &[private(
-    cstr!("thread_selfcounts"),
+    crate::cstr_from_nul(b"thread_selfcounts\0"),
     "the meter (blaze-meter, D169): this thread's instructions, cycles and user and system time \
      in one call (`THSC_TIME_CPI`, 3), read without a lock at every stretch's two ends; the \
      public `thread_info(THREAD_BASIC_INFO)` gives the times alone, microsecond-grained and \
@@ -265,7 +265,7 @@ pub mod cold {
     pub fn ioctl() -> unsafe extern "C" fn(c_int, core::ffi::c_ulong, ...) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         // SAFETY: libSystem remains loaded and sys/ioctl.h declares exactly this ABI.
-        unsafe { core::mem::transmute(resolve(&SLOT, cstr!("ioctl"))) }
+        unsafe { core::mem::transmute(resolve(&SLOT, names::IOCTL)) }
     }
 
     // Keep these bindings private. Exporting the C names would interpose on
@@ -275,7 +275,7 @@ pub mod cold {
     pub(crate) fn fork() -> unsafe extern "C" fn() -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         // SAFETY: Darwin unistd.h declares pid_t fork(void), pid_t is int.
-        unsafe { core::mem::transmute(resolve(&SLOT, cstr!("fork"))) }
+        unsafe { core::mem::transmute(resolve(&SLOT, names::FORK)) }
     }
 
     #[blaze::noalloc(trusted = "libSystem lookup uses no Rust allocator")]
@@ -283,7 +283,7 @@ pub mod cold {
     pub(crate) fn getppid() -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         // SAFETY: Darwin unistd.h declares pid_t getppid(void), pid_t is int.
-        let call: unsafe extern "C" fn() -> c_int = unsafe { core::mem::transmute(resolve(&SLOT, cstr!("getppid"))) };
+        let call: unsafe extern "C" fn() -> c_int = unsafe { core::mem::transmute(resolve(&SLOT, names::GETPPID)) };
         // SAFETY: getppid has no preconditions and libSystem stays loaded.
         unsafe { call() }
     }
@@ -294,7 +294,7 @@ pub mod cold {
     pub(crate) fn mach_vm_read_overwrite() -> unsafe extern "C" fn(u32, u64, u64, u64, *mut u64) -> c_int {
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
         // SAFETY: libSystem remains loaded and mach/mach_vm.h declares this ABI.
-        unsafe { core::mem::transmute(resolve(&SLOT, cstr!("mach_vm_read_overwrite"))) }
+        unsafe { core::mem::transmute(resolve(&SLOT, names::MACH_VM_READ_OVERWRITE)) }
     }
 
     /// `RTLD_LAZY` (`<dlfcn.h>`): standard lazy binding flag for `dlopen`.
@@ -302,7 +302,9 @@ pub mod cold {
     /// `RTLD_NOLOAD` (`<dlfcn.h>`): return the handle of an already-loaded image without loading.
     const RTLD_NOLOAD: c_int = 0x10;
     /// Public umbrella library always loaded in every macOS process.
-    const LIBSYSTEM_PATH: &CStr = cstr!("/usr/lib/libSystem.B.dylib");
+    const LIBSYSTEM_PATH: &CStr = crate::cstr_from_nul(b"/usr/lib/libSystem.B.dylib\0");
+    const DLCLOSE: &CStr = crate::cstr_from_nul(b"dlclose\0");
+    const EXTRA_REFERENCE: &CStr = crate::cstr_from_nul(b"dlclose (extra libSystem reference)\0");
 
     /// Look up `/usr/lib/libSystem.B.dylib` (already loaded in every macOS process). Using
     /// libSystem's handle directly skips this file's `#[unsafe(no_mangle)]` definitions in AOT
@@ -327,9 +329,9 @@ pub mod cold {
             Err(winner) => {
                 // RTLD_NOLOAD increments the reference count even on concurrent opens.
                 // SAFETY: our successful dlopen owns this handle and the literal has a NUL.
-                let close = unsafe { super::ffi::dlsym(handle, cstr!("dlclose").as_ptr()) };
+                let close = unsafe { super::ffi::dlsym(handle, DLCLOSE.as_ptr()) };
                 if close.is_null() {
-                    binding_failed(cstr!("dlclose"));
+                    binding_failed(DLCLOSE);
                 }
                 // SAFETY: dyld returned libSystem's non-null int dlclose(void *). Release
                 // only this thread's extra reference, leaving the published handle live.
@@ -338,7 +340,7 @@ pub mod cold {
                     call(handle)
                 };
                 if status != 0 {
-                    binding_failed(cstr!("dlclose (extra libSystem reference)"));
+                    binding_failed(EXTRA_REFERENCE);
                 }
                 winner
             }
@@ -386,58 +388,226 @@ pub mod cold {
         crate::posix::signal::abort()
     }
 
-    // sys/cdefs.h __DARWIN_INODE64 and __DARWIN_ALIAS_I. Redirecting only the lookup
-    // would still export a legacy ABI name that accepts smaller destination buffers.
-    #[cfg(target_arch = "x86_64")]
-    macro_rules! symbol {
-        (fdopendir) => { "fdopendir$INODE64" };
-        (readdir) => { "readdir$INODE64" };
-        (lstat) => { "lstat$INODE64" };
-        (stat) => { "stat$INODE64" };
-        (fstatat) => { "fstatat$INODE64" };
-        (statfs) => { "statfs$INODE64" };
-        ($name:ident) => { stringify!($name) };
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    macro_rules! symbol {
-        ($name:ident) => { stringify!($name) };
+    // sys/cdefs.h __DARWIN_INODE64 and __DARWIN_ALIAS_I. Export and lookup
+    // must agree on buffer sizes. Tests probe the very same names as the wrappers.
+    mod names {
+        use super::CStr;
+
+        pub(super) const IOCTL: &CStr = crate::cstr_from_nul(b"ioctl\0");
+        pub(super) const FORK: &CStr = crate::cstr_from_nul(b"fork\0");
+        pub(super) const GETPPID: &CStr = crate::cstr_from_nul(b"getppid\0");
+        pub(super) const MACH_VM_READ_OVERWRITE: &CStr = crate::cstr_from_nul(b"mach_vm_read_overwrite\0");
+        pub(super) const OPENAT: &CStr = crate::cstr_from_nul(b"openat\0");
+        pub(super) const _NSGETARGC: &CStr = crate::cstr_from_nul(b"_NSGetArgc\0");
+        pub(super) const _NSGETARGV: &CStr = crate::cstr_from_nul(b"_NSGetArgv\0");
+        pub(super) const _NSGETENVIRON: &CStr = crate::cstr_from_nul(b"_NSGetEnviron\0");
+        pub(super) const ACCEPT: &CStr = crate::cstr_from_nul(b"accept\0");
+        pub(super) const ACL_FREE: &CStr = crate::cstr_from_nul(b"acl_free\0");
+        pub(super) const ACL_GET_ENTRY: &CStr = crate::cstr_from_nul(b"acl_get_entry\0");
+        pub(super) const ACL_GET_FD_NP: &CStr = crate::cstr_from_nul(b"acl_get_fd_np\0");
+        pub(super) const ACL_GET_FILE: &CStr = crate::cstr_from_nul(b"acl_get_file\0");
+        pub(super) const CHMOD: &CStr = crate::cstr_from_nul(b"chmod\0");
+        pub(super) const CLOCK_GETTIME: &CStr = crate::cstr_from_nul(b"clock_gettime\0");
+        pub(super) const CONFSTR: &CStr = crate::cstr_from_nul(b"confstr\0");
+        pub(super) const DISPATCH_TIME: &CStr = crate::cstr_from_nul(b"dispatch_time\0");
+        pub(super) const EXIT: &CStr = crate::cstr_from_nul(b"exit\0");
+        pub(super) const FFLUSH: &CStr = crate::cstr_from_nul(b"fflush\0");
+        pub(super) const FCHMOD: &CStr = crate::cstr_from_nul(b"fchmod\0");
+        #[cfg(target_arch = "x86_64")]
+        pub(super) const FDOPENDIR: &CStr = crate::cstr_from_nul(b"fdopendir$INODE64\0");
+        #[cfg(not(target_arch = "x86_64"))]
+        pub(super) const FDOPENDIR: &CStr = crate::cstr_from_nul(b"fdopendir\0");
+        pub(super) const FLOCK: &CStr = crate::cstr_from_nul(b"flock\0");
+        pub(super) const FTRUNCATE: &CStr = crate::cstr_from_nul(b"ftruncate\0");
+        pub(super) const GETENV: &CStr = crate::cstr_from_nul(b"getenv\0");
+        pub(super) const GETPID: &CStr = crate::cstr_from_nul(b"getpid\0");
+        pub(super) const ISATTY: &CStr = crate::cstr_from_nul(b"isatty\0");
+        pub(super) const GETRLIMIT: &CStr = crate::cstr_from_nul(b"getrlimit\0");
+        pub(super) const GETRUSAGE: &CStr = crate::cstr_from_nul(b"getrusage\0");
+        pub(super) const THREAD_SELFCOUNTS: &CStr = crate::cstr_from_nul(b"thread_selfcounts\0");
+        pub(super) const KEVENT: &CStr = crate::cstr_from_nul(b"kevent\0");
+        pub(super) const KQUEUE: &CStr = crate::cstr_from_nul(b"kqueue\0");
+        pub(super) const LINKAT: &CStr = crate::cstr_from_nul(b"linkat\0");
+        #[cfg(target_arch = "x86_64")]
+        pub(super) const LSTAT: &CStr = crate::cstr_from_nul(b"lstat$INODE64\0");
+        #[cfg(not(target_arch = "x86_64"))]
+        pub(super) const LSTAT: &CStr = crate::cstr_from_nul(b"lstat\0");
+        pub(super) const MACH_ABSOLUTE_TIME: &CStr = crate::cstr_from_nul(b"mach_absolute_time\0");
+        pub(super) const MACH_TIMEBASE_INFO: &CStr = crate::cstr_from_nul(b"mach_timebase_info\0");
+        pub(super) const MKDIR: &CStr = crate::cstr_from_nul(b"mkdir\0");
+        pub(super) const MKDIRAT: &CStr = crate::cstr_from_nul(b"mkdirat\0");
+        pub(super) const PREAD: &CStr = crate::cstr_from_nul(b"pread\0");
+        pub(super) const PROC_LISTPGRPPIDS: &CStr = crate::cstr_from_nul(b"proc_listpgrppids\0");
+        pub(super) const PROC_PID_RUSAGE: &CStr = crate::cstr_from_nul(b"proc_pid_rusage\0");
+        pub(super) const PTHREAD_ATTR_DESTROY: &CStr = crate::cstr_from_nul(b"pthread_attr_destroy\0");
+        pub(super) const PTHREAD_ATTR_INIT: &CStr = crate::cstr_from_nul(b"pthread_attr_init\0");
+        pub(super) const PTHREAD_ATTR_SETSTACKSIZE: &CStr = crate::cstr_from_nul(b"pthread_attr_setstacksize\0");
+        pub(super) const PTHREAD_CREATE: &CStr = crate::cstr_from_nul(b"pthread_create\0");
+        pub(super) const PTHREAD_DETACH: &CStr = crate::cstr_from_nul(b"pthread_detach\0");
+        pub(super) const PTHREAD_JOIN: &CStr = crate::cstr_from_nul(b"pthread_join\0");
+        pub(super) const PWRITE: &CStr = crate::cstr_from_nul(b"pwrite\0");
+        pub(super) const READLINK: &CStr = crate::cstr_from_nul(b"readlink\0");
+        pub(super) const RENAME: &CStr = crate::cstr_from_nul(b"rename\0");
+        pub(super) const RMDIR: &CStr = crate::cstr_from_nul(b"rmdir\0");
+        pub(super) const SCHED_YIELD: &CStr = crate::cstr_from_nul(b"sched_yield\0");
+        pub(super) const SEND: &CStr = crate::cstr_from_nul(b"send\0");
+        #[cfg(target_arch = "x86_64")]
+        pub(super) const STAT: &CStr = crate::cstr_from_nul(b"stat$INODE64\0");
+        #[cfg(not(target_arch = "x86_64"))]
+        pub(super) const STAT: &CStr = crate::cstr_from_nul(b"stat\0");
+        pub(super) const UNLINK: &CStr = crate::cstr_from_nul(b"unlink\0");
+        pub(super) const UNLINKAT: &CStr = crate::cstr_from_nul(b"unlinkat\0");
+        pub(super) const DISPATCH_QUEUE_CREATE: &CStr = crate::cstr_from_nul(b"dispatch_queue_create\0");
+        pub(super) const DISPATCH_SYNC_F: &CStr = crate::cstr_from_nul(b"dispatch_sync_f\0");
+        pub(super) const DISPATCH_RELEASE: &CStr = crate::cstr_from_nul(b"dispatch_release\0");
+        pub(super) const FCHMODAT: &CStr = crate::cstr_from_nul(b"fchmodat\0");
+        pub(super) const FCLONEFILEAT: &CStr = crate::cstr_from_nul(b"fclonefileat\0");
+        #[cfg(target_arch = "x86_64")]
+        pub(super) const FSTATAT: &CStr = crate::cstr_from_nul(b"fstatat$INODE64\0");
+        #[cfg(not(target_arch = "x86_64"))]
+        pub(super) const FSTATAT: &CStr = crate::cstr_from_nul(b"fstatat\0");
+        pub(super) const FSYNC: &CStr = crate::cstr_from_nul(b"fsync\0");
+        pub(super) const GETATTRLISTBULK: &CStr = crate::cstr_from_nul(b"getattrlistbulk\0");
+        pub(super) const GETEUID: &CStr = crate::cstr_from_nul(b"geteuid\0");
+        pub(super) const GETIOPOLICY_NP: &CStr = crate::cstr_from_nul(b"getiopolicy_np\0");
+        pub(super) const SETIOPOLICY_NP: &CStr = crate::cstr_from_nul(b"setiopolicy_np\0");
+        pub(super) const GETSOCKOPT: &CStr = crate::cstr_from_nul(b"getsockopt\0");
+        pub(super) const SETSOCKOPT: &CStr = crate::cstr_from_nul(b"setsockopt\0");
+        pub(super) const KILL: &CStr = crate::cstr_from_nul(b"kill\0");
+        pub(super) const LSEEK: &CStr = crate::cstr_from_nul(b"lseek\0");
+        pub(super) const MADVISE: &CStr = crate::cstr_from_nul(b"madvise\0");
+        pub(super) const MINCORE: &CStr = crate::cstr_from_nul(b"mincore\0");
+        pub(super) const OS_SYNC_WAIT_ON_ADDRESS: &CStr = crate::cstr_from_nul(b"os_sync_wait_on_address\0");
+        pub(super) const OS_SYNC_WAIT_ON_ADDRESS_WITH_DEADLINE: &CStr = crate::cstr_from_nul(b"os_sync_wait_on_address_with_deadline\0");
+        pub(super) const OS_SYNC_WAKE_BY_ADDRESS_ALL: &CStr = crate::cstr_from_nul(b"os_sync_wake_by_address_all\0");
+        pub(super) const OS_SYNC_WAKE_BY_ADDRESS_ANY: &CStr = crate::cstr_from_nul(b"os_sync_wake_by_address_any\0");
+        pub(super) const PREADV: &CStr = crate::cstr_from_nul(b"preadv\0");
+        pub(super) const PWRITEV: &CStr = crate::cstr_from_nul(b"pwritev\0");
+        pub(super) const RENAMEATX_NP: &CStr = crate::cstr_from_nul(b"renameatx_np\0");
+        pub(super) const READ: &CStr = crate::cstr_from_nul(b"read\0");
+        pub(super) const RECV: &CStr = crate::cstr_from_nul(b"recv\0");
+        #[cfg(target_arch = "x86_64")]
+        pub(super) const STATFS: &CStr = crate::cstr_from_nul(b"statfs$INODE64\0");
+        #[cfg(not(target_arch = "x86_64"))]
+        pub(super) const STATFS: &CStr = crate::cstr_from_nul(b"statfs\0");
+        pub(super) const SYSCTLBYNAME: &CStr = crate::cstr_from_nul(b"sysctlbyname\0");
+        pub(super) const UTIMENSAT: &CStr = crate::cstr_from_nul(b"utimensat\0");
+        pub(super) const WAIT4: &CStr = crate::cstr_from_nul(b"wait4\0");
+        pub(super) const WAITID: &CStr = crate::cstr_from_nul(b"waitid\0");
+        pub(super) const PTHREAD_SET_QOS_CLASS_SELF_NP: &CStr = crate::cstr_from_nul(b"pthread_set_qos_class_self_np\0");
+        pub(super) const PTHREAD_SETNAME_NP: &CStr = crate::cstr_from_nul(b"pthread_setname_np\0");
+        pub(super) const SETPROGNAME: &CStr = crate::cstr_from_nul(b"setprogname\0");
+        pub(super) const GETPROGNAME: &CStr = crate::cstr_from_nul(b"getprogname\0");
+        pub(super) const PROC_NAME: &CStr = crate::cstr_from_nul(b"proc_name\0");
+        pub(super) const GETSID: &CStr = crate::cstr_from_nul(b"getsid\0");
+        pub(super) const UNSETENV: &CStr = crate::cstr_from_nul(b"unsetenv\0");
+        #[cfg(target_arch = "x86_64")]
+        pub(super) const READDIR: &CStr = crate::cstr_from_nul(b"readdir$INODE64\0");
+        #[cfg(not(target_arch = "x86_64"))]
+        pub(super) const READDIR: &CStr = crate::cstr_from_nul(b"readdir\0");
+        pub(super) const CLOSEDIR: &CStr = crate::cstr_from_nul(b"closedir\0");
+        pub(super) const DIRFD: &CStr = crate::cstr_from_nul(b"dirfd\0");
     }
 
-    macro_rules! cold {
-        ($(
-            $(#[$meta:meta])*
-            fn $name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?;
-        )*) => {
-            $(
-                $(#[$meta])*
-                ///
-                /// # Safety
-                ///
-                /// Meet the named C header's argument, lifetime and ownership contract.
-                /// First use requires a context where dyld may run.
-                #[cfg_attr(target_arch = "x86_64", unsafe(export_name = symbol!($name)))]
-                #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
-                #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
-                #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
-                pub unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
-                    static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-                    const SYMBOL: &CStr = cstr!(symbol!($name));
-                    let found = resolve(&SLOT, SYMBOL);
-                    // SAFETY: `found` is the address of libSystem's symbol of this name, whose C
-                    // type is the one declared here (each entry's header).
-                    let call: unsafe extern "C" fn($($ty),*) $(-> $ret)? = unsafe { core::mem::transmute(found) };
-                    // SAFETY: arguments pass unchanged under the same C contract.
-                    // The handle stays open even if the call retains caller pointers.
-                    unsafe { call($($arg),*) }
-                }
-            )*
-            /// Every symbol of the table, for `every_cold_symbol_exists`.
-            pub const SYMBOLS: &[&CStr] = &[
-                $(cstr!(symbol!($name))),*,
-                cstr!("openat"), cstr!("ioctl"), cstr!("mach_vm_read_overwrite"), cstr!("fork"), cstr!("getppid"),
-            ];
-        };
-    }
+    /// Every symbol of the table, for `every_cold_symbol_exists`.
+    pub const SYMBOLS: &[&CStr] = &[
+        names::_NSGETARGC,
+        names::_NSGETARGV,
+        names::_NSGETENVIRON,
+        names::ACCEPT,
+        names::ACL_FREE,
+        names::ACL_GET_ENTRY,
+        names::ACL_GET_FD_NP,
+        names::ACL_GET_FILE,
+        names::CHMOD,
+        names::CLOCK_GETTIME,
+        names::CONFSTR,
+        names::DISPATCH_TIME,
+        names::EXIT,
+        names::FFLUSH,
+        names::FCHMOD,
+        names::FDOPENDIR,
+        names::FLOCK,
+        names::FTRUNCATE,
+        names::GETENV,
+        names::GETPID,
+        names::ISATTY,
+        names::GETRLIMIT,
+        names::GETRUSAGE,
+        names::THREAD_SELFCOUNTS,
+        names::KEVENT,
+        names::KQUEUE,
+        names::LINKAT,
+        names::LSTAT,
+        names::MACH_ABSOLUTE_TIME,
+        names::MACH_TIMEBASE_INFO,
+        names::MKDIR,
+        names::MKDIRAT,
+        names::PREAD,
+        names::PROC_LISTPGRPPIDS,
+        names::PROC_PID_RUSAGE,
+        names::PTHREAD_ATTR_DESTROY,
+        names::PTHREAD_ATTR_INIT,
+        names::PTHREAD_ATTR_SETSTACKSIZE,
+        names::PTHREAD_CREATE,
+        names::PTHREAD_DETACH,
+        names::PTHREAD_JOIN,
+        names::PWRITE,
+        names::READLINK,
+        names::RENAME,
+        names::RMDIR,
+        names::SCHED_YIELD,
+        names::SEND,
+        names::STAT,
+        names::UNLINK,
+        names::UNLINKAT,
+        names::DISPATCH_QUEUE_CREATE,
+        names::DISPATCH_SYNC_F,
+        names::DISPATCH_RELEASE,
+        names::FCHMODAT,
+        names::FCLONEFILEAT,
+        names::FSTATAT,
+        names::FSYNC,
+        names::GETATTRLISTBULK,
+        names::GETEUID,
+        names::GETIOPOLICY_NP,
+        names::SETIOPOLICY_NP,
+        names::GETSOCKOPT,
+        names::SETSOCKOPT,
+        names::KILL,
+        names::LSEEK,
+        names::MADVISE,
+        names::MINCORE,
+        names::OS_SYNC_WAIT_ON_ADDRESS,
+        names::OS_SYNC_WAIT_ON_ADDRESS_WITH_DEADLINE,
+        names::OS_SYNC_WAKE_BY_ADDRESS_ALL,
+        names::OS_SYNC_WAKE_BY_ADDRESS_ANY,
+        names::PREADV,
+        names::PWRITEV,
+        names::RENAMEATX_NP,
+        names::READ,
+        names::RECV,
+        names::STATFS,
+        names::SYSCTLBYNAME,
+        names::UTIMENSAT,
+        names::WAIT4,
+        names::WAITID,
+        names::PTHREAD_SET_QOS_CLASS_SELF_NP,
+        names::PTHREAD_SETNAME_NP,
+        names::SETPROGNAME,
+        names::GETPROGNAME,
+        names::PROC_NAME,
+        names::GETSID,
+        names::UNSETENV,
+        names::READDIR,
+        names::CLOSEDIR,
+        names::DIRFD,
+        names::OPENAT,
+        names::IOCTL,
+        names::MACH_VM_READ_OVERWRITE,
+        names::FORK,
+        names::GETPPID,
+    ];
 
     /// `openat` (fcntl.h), variadic: its mode is read, and passed on, only when `flags` create
     /// a file (`O_CREAT`), as the header's contract says the caller passes it then.
@@ -453,7 +623,7 @@ pub mod cold {
         /// `O_CREAT` (fcntl.h).
         const O_CREAT: c_int = 0x200;
         static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-        let found = resolve(&SLOT, cstr!("openat"));
+        let found = resolve(&SLOT, names::OPENAT);
         // SAFETY: resolved non-null openat has this variadic ABI. Read the caller's
         // mode only with O_CREAT. Darwin's unsigned 16-bit mode_t promotes to int.
         unsafe {
@@ -465,194 +635,1647 @@ pub mod cold {
         }
     }
 
-    cold! {
-        /// crt_externs.h.
-        fn _NSGetArgc() -> *mut c_int;
-        /// crt_externs.h.
-        fn _NSGetArgv() -> *mut *mut *mut c_char;
-        /// crt_externs.h.
-        fn _NSGetEnviron() -> *mut *mut *mut c_char;
-        /// sys/socket.h; `addr` is a `struct sockaddr`.
-        fn accept(fd: c_int, addr: *mut c_void, len: *mut u32) -> c_int;
-        /// sys/acl.h: free an `acl_t` returned by `acl_get_file` / `acl_get_fd_np`.
-        fn acl_free(obj_p: *mut c_void) -> c_int;
-        /// sys/acl.h: iterate entries in an `acl_t` (returns 0 if found, -1 when none).
-        fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry_p: *mut *mut c_void) -> c_int;
-        /// sys/acl.h: query extended ACL on an open file descriptor.
-        fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
-        /// sys/acl.h: query extended ACL on a path (`ACL_TYPE_EXTENDED`).
-        fn acl_get_file(path: *const c_char, kind: c_int) -> *mut c_void;
-        /// sys/stat.h.
-        fn chmod(path: *const c_char, mode: u16) -> c_int;
-        /// time.h; `clockid_t` is a `c_uint`, `at` a `struct timespec`.
-        fn clock_gettime(clock: c_uint, at: *mut c_void) -> c_int;
-        /// unistd.h.
-        fn confstr(name: c_int, into: *mut c_char, len: usize) -> usize;
-        /// dispatch/time.h; `dispatch_time_t` is a `u64`.
-        fn dispatch_time(when: u64, delta: i64) -> u64;
-        /// stdlib.h. Called once, at the end; its first call is that one.
-        fn exit(status: c_int) -> !;
-        /// stdio.h; `stream` is a `FILE *` (null flushes every open output stream).
-        fn fflush(stream: *mut c_void) -> c_int;
-        /// sys/stat.h.
-        fn fchmod(fd: c_int, mode: u16) -> c_int;
-        /// dirent.h; returns a `DIR`.
-        fn fdopendir(fd: c_int) -> *mut c_void;
-        /// sys/file.h.
-        fn flock(fd: c_int, operation: c_int) -> c_int;
-        /// unistd.h.
-        fn ftruncate(fd: c_int, len: i64) -> c_int;
-        /// stdlib.h.
-        fn getenv(name: *const c_char) -> *mut c_char;
-        /// unistd.h.
-        #[blaze::nonblocking(trusted = "getpid is a non-blocking process id query")]
-        fn getpid() -> i32;
-        /// unistd.h: whether a descriptor is a terminal.
-        fn isatty(fd: c_int) -> c_int;
-        /// sys/resource.h; `limit` is a `struct rlimit`.
-        fn getrlimit(resource: c_int, limit: *mut c_void) -> c_int;
-        /// sys/resource.h; `usage` is a `struct rusage`. The meter's process totals
-        /// ([`super::process_usage`]).
-        fn getrusage(who: c_int, usage: *mut c_void) -> c_int;
-        /// Private (Kernel.framework's sys/resource_private.h; no SDK header declares it):
-        /// `kind` a `thread_selfcounts_kind_t`, `into` the struct of that kind
-        /// ([`super::COLD_PRIVATE`] says why).
-        fn thread_selfcounts(kind: c_int, into: *mut c_void, len: usize) -> c_int;
-        /// sys/event.h; `changes` and `events` are `struct kevent`s, `timeout` a `timespec`.
-        fn kevent(kq: c_int, changes: *const c_void, nchanges: c_int, events: *mut c_void, nevents: c_int, timeout: *const c_void) -> c_int;
-        /// sys/event.h.
-        fn kqueue() -> c_int;
-        /// unistd.h.
-        fn linkat(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_int) -> c_int;
-        /// sys/stat.h.
-        fn lstat(path: *const c_char, stat: *mut c_void) -> c_int;
-        /// mach/mach_time.h.
-        fn mach_absolute_time() -> u64;
-        /// mach/mach_time.h; `info` is a `mach_timebase_info_data_t`.
-        fn mach_timebase_info(info: *mut c_void) -> c_int;
-        /// sys/stat.h.
-        fn mkdir(path: *const c_char, mode: u16) -> c_int;
-        /// sys/stat.h.
-        fn mkdirat(dir: c_int, path: *const c_char, mode: u16) -> c_int;
-        /// unistd.h.
-        fn pread(fd: c_int, into: *mut c_void, len: usize, at: i64) -> isize;
-        /// libproc.h; `buffer` is an array of `pid_t` (`i32`), `buffersize` in bytes; returns
-        /// the count of PIDs written or -1 on error.
-        fn proc_listpgrppids(pgrpid: i32, buffer: *mut c_void, buffersize: c_int) -> c_int;
-        /// libproc.h; `info` is a `rusage_info_*`.
-        fn proc_pid_rusage(pid: c_int, flavor: c_int, info: *mut c_void) -> c_int;
-        /// pthread.h; `attr` is a `pthread_attr_t`.
-        fn pthread_attr_destroy(attr: *mut c_void) -> c_int;
-        /// pthread.h.
-        fn pthread_attr_init(attr: *mut c_void) -> c_int;
-        /// pthread.h.
-        fn pthread_attr_setstacksize(attr: *mut c_void, size: usize) -> c_int;
-        /// pthread.h; `thread` is a `pthread_t`, an address.
-        fn pthread_create(thread: *mut *mut c_void, attr: *const c_void, start: extern "C" fn(*mut c_void) -> *mut c_void, arg: *mut c_void) -> c_int;
-        /// pthread.h.
-        fn pthread_detach(thread: *mut c_void) -> c_int;
-        /// pthread.h.
-        fn pthread_join(thread: *mut c_void, value: *mut *mut c_void) -> c_int;
-        /// unistd.h.
-        fn pwrite(fd: c_int, from: *const c_void, len: usize, at: i64) -> isize;
-        /// unistd.h.
-        fn readlink(path: *const c_char, into: *mut c_char, len: usize) -> isize;
-        /// stdio.h.
-        fn rename(from: *const c_char, to: *const c_char) -> c_int;
-        /// unistd.h.
-        fn rmdir(path: *const c_char) -> c_int;
-        /// sched.h.
-        fn sched_yield() -> c_int;
-        /// sys/socket.h.
-        fn send(fd: c_int, from: *const c_void, len: usize, flags: c_int) -> isize;
-        /// sys/stat.h.
-        fn stat(path: *const c_char, stat: *mut c_void) -> c_int;
-        /// unistd.h.
-        fn unlink(path: *const c_char) -> c_int;
-        /// unistd.h.
-        fn unlinkat(dir: c_int, path: *const c_char, flags: c_int) -> c_int;
-        /// dispatch/queue.h.
-        fn dispatch_queue_create(label: *const c_char, attributes: *const c_void) -> *mut c_void;
-        /// dispatch/queue.h.
-        fn dispatch_sync_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
-        /// dispatch/object.h.
-        fn dispatch_release(object: *mut c_void);
-        /// sys/stat.h; `mode_t` is `u16`.
-        fn fchmodat(dir: c_int, path: *const c_char, mode: u16, flags: c_int) -> c_int;
-        /// sys/clonefile.h.
-        fn fclonefileat(from: c_int, to_dir: c_int, to: *const c_char, flags: u32) -> c_int;
-        /// sys/stat.h; `stat` is `struct stat`.
-        fn fstatat(dir: c_int, path: *const c_char, stat: *mut c_void, flags: c_int) -> c_int;
-        /// unistd.h.
-        fn fsync(fd: c_int) -> c_int;
-        /// sys/attr.h; `attrs` is `struct attrlist`.
-        fn getattrlistbulk(dir: c_int, attrs: *mut c_void, buffer: *mut c_void, size: usize, options: u64) -> c_int;
-        /// unistd.h; `uid_t` is `u32`.
-        fn geteuid() -> u32;
-        /// sys/resource.h.
-        fn getiopolicy_np(iotype: c_int, scope: c_int) -> c_int;
-        /// sys/resource.h.
-        fn setiopolicy_np(iotype: c_int, scope: c_int, policy: c_int) -> c_int;
-        /// sys/socket.h; `socklen_t` is `u32`.
-        fn getsockopt(fd: c_int, level: c_int, name: c_int, value: *mut c_void, len: *mut u32) -> c_int;
-        /// sys/socket.h.
-        fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int;
-        /// signal.h. Warm with kill(getpid(), 0) before installing handlers.
-        fn kill(pid: i32, signal: c_int) -> c_int;
-        /// unistd.h; `off_t` is `i64`.
-        fn lseek(fd: c_int, at: i64, whence: c_int) -> i64;
-        /// sys/mman.h.
-        fn madvise(at: *mut c_void, len: usize, advice: c_int) -> c_int;
-        /// sys/mman.h.
-        fn mincore(at: *const c_void, len: usize, held: *mut c_char) -> c_int;
-        /// os/os_sync_wait_on_address.h (macOS 14.4).
-        fn os_sync_wait_on_address(addr: *mut c_void, value: u64, size: usize, flags: u32) -> c_int;
-        /// os/os_sync_wait_on_address.h; `clockid` is `os_clockid_t`, a `u32`.
-        fn os_sync_wait_on_address_with_deadline(addr: *mut c_void, value: u64, size: usize, flags: u32, clockid: u32, deadline: u64) -> c_int;
-        /// os/os_sync_wait_on_address.h.
-        fn os_sync_wake_by_address_all(addr: *mut c_void, size: usize, flags: u32) -> c_int;
-        /// os/os_sync_wait_on_address.h.
-        fn os_sync_wake_by_address_any(addr: *mut c_void, size: usize, flags: u32) -> c_int;
-        /// sys/uio.h; `iov` is `struct iovec`.
-        fn preadv(fd: c_int, iov: *const c_void, count: c_int, at: i64) -> isize;
-        /// sys/uio.h; `iov` is `struct iovec`.
-        fn pwritev(fd: c_int, iov: *const c_void, count: c_int, at: i64) -> isize;
-        /// sys/stdio.h.
-        fn renameatx_np(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_uint) -> c_int;
-        /// unistd.h.
-        fn read(fd: c_int, into: *mut c_void, len: usize) -> isize;
-        /// sys/socket.h.
-        fn recv(fd: c_int, into: *mut c_void, len: usize, flags: c_int) -> isize;
-        /// sys/mount.h; `stat` is `struct statfs`.
-        fn statfs(path: *const c_char, stat: *mut c_void) -> c_int;
-        /// sys/sysctl.h.
-        fn sysctlbyname(name: *const c_char, old: *mut c_void, old_len: *mut usize, new: *mut c_void, new_len: usize) -> c_int;
-        /// sys/stat.h; `times` is `struct timespec[2]`.
-        fn utimensat(dir: c_int, path: *const c_char, times: *const c_void, flags: c_int) -> c_int;
-        /// sys/wait.h; `usage` is `struct rusage`.
-        fn wait4(pid: i32, status: *mut c_int, options: c_int, usage: *mut c_void) -> i32;
-        /// sys/wait.h; `idtype_t` is a `c_uint`, `id_t` a `u32`, `info` a `siginfo_t`.
-        fn waitid(idtype: c_uint, id: u32, info: *mut c_void, options: c_int) -> c_int;
-        /// pthread/qos.h; `qos_class_t` is a `c_uint`.
-        fn pthread_set_qos_class_self_np(class: c_uint, relative: c_int) -> c_int;
-        /// pthread.h; sets the calling thread's name (shown in `sample`, Instruments, crash reports).
-        fn pthread_setname_np(name: *const c_char) -> c_int;
-        /// stdlib.h; updates the process's BSD progname and XNU `proc_name` (`pbi_name`, up to 31 bytes).
-        fn setprogname(progname: *const c_char);
-        /// stdlib.h; returns the process's current BSD progname.
-        fn getprogname() -> *const c_char;
-        /// libproc.h; reads XNU `pbi_name` for `pid`.
-        fn proc_name(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
-        /// unistd.h; `pid_t` is `i32`.
-        fn getsid(pid: i32) -> i32;
-        /// stdlib.h.
-        fn unsetenv(name: *const c_char) -> c_int;
-        /// dirent.h; `dir` is a `DIR *`, returns a `struct dirent *`.
-        fn readdir(dir: *mut c_void) -> *mut c_void;
-        /// dirent.h; `dir` is a `DIR *`.
-        fn closedir(dir: *mut c_void) -> c_int;
-        /// dirent.h; `dir` is a `DIR *`.
-        fn dirfd(dir: *mut c_void) -> c_int;
+    /// crt_externs.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "_NSGetArgc"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn _NSGetArgc() -> *mut c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::_NSGETARGC);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn() -> *mut c_int = core::mem::transmute(found);
+            call()
+        }
+    }
+
+    /// crt_externs.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "_NSGetArgv"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn _NSGetArgv() -> *mut *mut *mut c_char {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::_NSGETARGV);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn() -> *mut *mut *mut c_char = core::mem::transmute(found);
+            call()
+        }
+    }
+
+    /// crt_externs.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "_NSGetEnviron"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn _NSGetEnviron() -> *mut *mut *mut c_char {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::_NSGETENVIRON);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn() -> *mut *mut *mut c_char = core::mem::transmute(found);
+            call()
+        }
+    }
+
+    /// sys/socket.h; `addr` is a `struct sockaddr`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "accept"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn accept(fd: c_int, addr: *mut c_void, len: *mut u32) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::ACCEPT);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *mut c_void, *mut u32) -> c_int = core::mem::transmute(found);
+            call(fd, addr, len)
+        }
+    }
+
+    /// sys/acl.h: free an `acl_t` returned by `acl_get_file` / `acl_get_fd_np`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "acl_free"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn acl_free(obj_p: *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::ACL_FREE);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void) -> c_int = core::mem::transmute(found);
+            call(obj_p)
+        }
+    }
+
+    /// sys/acl.h: iterate entries in an `acl_t` (returns 0 if found, -1 when none).
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "acl_get_entry"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry_p: *mut *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::ACL_GET_ENTRY);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_void) -> c_int = core::mem::transmute(found);
+            call(acl, entry_id, entry_p)
+        }
+    }
+
+    /// sys/acl.h: query extended ACL on an open file descriptor.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "acl_get_fd_np"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::ACL_GET_FD_NP);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, c_int) -> *mut c_void = core::mem::transmute(found);
+            call(fd, kind)
+        }
+    }
+
+    /// sys/acl.h: query extended ACL on a path (`ACL_TYPE_EXTENDED`).
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "acl_get_file"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn acl_get_file(path: *const c_char, kind: c_int) -> *mut c_void {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::ACL_GET_FILE);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_char, c_int) -> *mut c_void = core::mem::transmute(found);
+            call(path, kind)
+        }
+    }
+
+    /// sys/stat.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "chmod"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn chmod(path: *const c_char, mode: u16) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::CHMOD);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_char, u16) -> c_int = core::mem::transmute(found);
+            call(path, mode)
+        }
+    }
+
+    /// time.h; `clockid_t` is a `c_uint`, `at` a `struct timespec`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "clock_gettime"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn clock_gettime(clock: c_uint, at: *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::CLOCK_GETTIME);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_uint, *mut c_void) -> c_int = core::mem::transmute(found);
+            call(clock, at)
+        }
+    }
+
+    /// unistd.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "confstr"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn confstr(name: c_int, into: *mut c_char, len: usize) -> usize {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::CONFSTR);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *mut c_char, usize) -> usize = core::mem::transmute(found);
+            call(name, into, len)
+        }
+    }
+
+    /// dispatch/time.h; `dispatch_time_t` is a `u64`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "dispatch_time"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn dispatch_time(when: u64, delta: i64) -> u64 {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::DISPATCH_TIME);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(u64, i64) -> u64 = core::mem::transmute(found);
+            call(when, delta)
+        }
+    }
+
+    /// stdlib.h. Called once, at the end; its first call is that one.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "exit"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn exit(status: c_int) -> ! {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::EXIT);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int) -> ! = core::mem::transmute(found);
+            call(status)
+        }
+    }
+
+    /// stdio.h; `stream` is a `FILE *` (null flushes every open output stream).
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "fflush"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn fflush(stream: *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::FFLUSH);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void) -> c_int = core::mem::transmute(found);
+            call(stream)
+        }
+    }
+
+    /// sys/stat.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "fchmod"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn fchmod(fd: c_int, mode: u16) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::FCHMOD);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, u16) -> c_int = core::mem::transmute(found);
+            call(fd, mode)
+        }
+    }
+
+    /// dirent.h; returns a `DIR`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "fdopendir$INODE64"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn fdopendir(fd: c_int) -> *mut c_void {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::FDOPENDIR);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int) -> *mut c_void = core::mem::transmute(found);
+            call(fd)
+        }
+    }
+
+    /// sys/file.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "flock"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn flock(fd: c_int, operation: c_int) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::FLOCK);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, c_int) -> c_int = core::mem::transmute(found);
+            call(fd, operation)
+        }
+    }
+
+    /// unistd.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "ftruncate"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn ftruncate(fd: c_int, len: i64) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::FTRUNCATE);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, i64) -> c_int = core::mem::transmute(found);
+            call(fd, len)
+        }
+    }
+
+    /// stdlib.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getenv"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::GETENV);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_char) -> *mut c_char = core::mem::transmute(found);
+            call(name)
+        }
+    }
+
+    /// unistd.h.
+    #[blaze::nonblocking(trusted = "getpid is a non-blocking process id query")]
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getpid"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn getpid() -> i32 {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::GETPID);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn() -> i32 = core::mem::transmute(found);
+            call()
+        }
+    }
+
+    /// unistd.h: whether a descriptor is a terminal.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "isatty"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn isatty(fd: c_int) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::ISATTY);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int) -> c_int = core::mem::transmute(found);
+            call(fd)
+        }
+    }
+
+    /// sys/resource.h; `limit` is a `struct rlimit`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getrlimit"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn getrlimit(resource: c_int, limit: *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::GETRLIMIT);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *mut c_void) -> c_int = core::mem::transmute(found);
+            call(resource, limit)
+        }
+    }
+
+    /// sys/resource.h; `usage` is a `struct rusage`. The meter's process totals
+    /// ([`super::process_usage`]).
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getrusage"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn getrusage(who: c_int, usage: *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::GETRUSAGE);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *mut c_void) -> c_int = core::mem::transmute(found);
+            call(who, usage)
+        }
+    }
+
+    /// Private (Kernel.framework's sys/resource_private.h; no SDK header declares it):
+    /// `kind` a `thread_selfcounts_kind_t`, `into` the struct of that kind
+    /// ([`super::COLD_PRIVATE`] says why).
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "thread_selfcounts"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn thread_selfcounts(kind: c_int, into: *mut c_void, len: usize) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::THREAD_SELFCOUNTS);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *mut c_void, usize) -> c_int = core::mem::transmute(found);
+            call(kind, into, len)
+        }
+    }
+
+    /// sys/event.h; `changes` and `events` are `struct kevent`s, `timeout` a `timespec`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "kevent"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn kevent(kq: c_int, changes: *const c_void, nchanges: c_int, events: *mut c_void, nevents: c_int, timeout: *const c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::KEVENT);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *const c_void, c_int, *mut c_void, c_int, *const c_void) -> c_int = core::mem::transmute(found);
+            call(kq, changes, nchanges, events, nevents, timeout)
+        }
+    }
+
+    /// sys/event.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "kqueue"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn kqueue() -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::KQUEUE);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn() -> c_int = core::mem::transmute(found);
+            call()
+        }
+    }
+
+    /// unistd.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "linkat"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn linkat(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_int) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::LINKAT);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *const c_char, c_int, *const c_char, c_int) -> c_int = core::mem::transmute(found);
+            call(from_dir, from, to_dir, to, flags)
+        }
+    }
+
+    /// sys/stat.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "lstat$INODE64"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn lstat(path: *const c_char, stat: *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::LSTAT);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int = core::mem::transmute(found);
+            call(path, stat)
+        }
+    }
+
+    /// mach/mach_time.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "mach_absolute_time"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn mach_absolute_time() -> u64 {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::MACH_ABSOLUTE_TIME);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn() -> u64 = core::mem::transmute(found);
+            call()
+        }
+    }
+
+    /// mach/mach_time.h; `info` is a `mach_timebase_info_data_t`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "mach_timebase_info"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn mach_timebase_info(info: *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::MACH_TIMEBASE_INFO);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void) -> c_int = core::mem::transmute(found);
+            call(info)
+        }
+    }
+
+    /// sys/stat.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "mkdir"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn mkdir(path: *const c_char, mode: u16) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::MKDIR);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_char, u16) -> c_int = core::mem::transmute(found);
+            call(path, mode)
+        }
+    }
+
+    /// sys/stat.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "mkdirat"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn mkdirat(dir: c_int, path: *const c_char, mode: u16) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::MKDIRAT);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *const c_char, u16) -> c_int = core::mem::transmute(found);
+            call(dir, path, mode)
+        }
+    }
+
+    /// unistd.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pread"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn pread(fd: c_int, into: *mut c_void, len: usize, at: i64) -> isize {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::PREAD);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *mut c_void, usize, i64) -> isize = core::mem::transmute(found);
+            call(fd, into, len, at)
+        }
+    }
+
+    /// libproc.h; `buffer` is an array of `pid_t` (`i32`), `buffersize` in bytes; returns
+    /// the count of PIDs written or -1 on error.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "proc_listpgrppids"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn proc_listpgrppids(pgrpid: i32, buffer: *mut c_void, buffersize: c_int) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::PROC_LISTPGRPPIDS);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(i32, *mut c_void, c_int) -> c_int = core::mem::transmute(found);
+            call(pgrpid, buffer, buffersize)
+        }
+    }
+
+    /// libproc.h; `info` is a `rusage_info_*`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "proc_pid_rusage"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn proc_pid_rusage(pid: c_int, flavor: c_int, info: *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::PROC_PID_RUSAGE);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, c_int, *mut c_void) -> c_int = core::mem::transmute(found);
+            call(pid, flavor, info)
+        }
+    }
+
+    /// pthread.h; `attr` is a `pthread_attr_t`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pthread_attr_destroy"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn pthread_attr_destroy(attr: *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::PTHREAD_ATTR_DESTROY);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void) -> c_int = core::mem::transmute(found);
+            call(attr)
+        }
+    }
+
+    /// pthread.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pthread_attr_init"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn pthread_attr_init(attr: *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::PTHREAD_ATTR_INIT);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void) -> c_int = core::mem::transmute(found);
+            call(attr)
+        }
+    }
+
+    /// pthread.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pthread_attr_setstacksize"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn pthread_attr_setstacksize(attr: *mut c_void, size: usize) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::PTHREAD_ATTR_SETSTACKSIZE);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void, usize) -> c_int = core::mem::transmute(found);
+            call(attr, size)
+        }
+    }
+
+    /// pthread.h; `thread` is a `pthread_t`, an address.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pthread_create"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn pthread_create(thread: *mut *mut c_void, attr: *const c_void, start: extern "C" fn(*mut c_void) -> *mut c_void, arg: *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::PTHREAD_CREATE);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut *mut c_void, *const c_void, extern "C" fn(*mut c_void) -> *mut c_void, *mut c_void) -> c_int = core::mem::transmute(found);
+            call(thread, attr, start, arg)
+        }
+    }
+
+    /// pthread.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pthread_detach"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn pthread_detach(thread: *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::PTHREAD_DETACH);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void) -> c_int = core::mem::transmute(found);
+            call(thread)
+        }
+    }
+
+    /// pthread.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pthread_join"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn pthread_join(thread: *mut c_void, value: *mut *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::PTHREAD_JOIN);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> c_int = core::mem::transmute(found);
+            call(thread, value)
+        }
+    }
+
+    /// unistd.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pwrite"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn pwrite(fd: c_int, from: *const c_void, len: usize, at: i64) -> isize {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::PWRITE);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *const c_void, usize, i64) -> isize = core::mem::transmute(found);
+            call(fd, from, len, at)
+        }
+    }
+
+    /// unistd.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "readlink"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn readlink(path: *const c_char, into: *mut c_char, len: usize) -> isize {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::READLINK);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> isize = core::mem::transmute(found);
+            call(path, into, len)
+        }
+    }
+
+    /// stdio.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "rename"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::RENAME);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_char, *const c_char) -> c_int = core::mem::transmute(found);
+            call(from, to)
+        }
+    }
+
+    /// unistd.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "rmdir"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::RMDIR);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_char) -> c_int = core::mem::transmute(found);
+            call(path)
+        }
+    }
+
+    /// sched.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "sched_yield"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn sched_yield() -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::SCHED_YIELD);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn() -> c_int = core::mem::transmute(found);
+            call()
+        }
+    }
+
+    /// sys/socket.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "send"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn send(fd: c_int, from: *const c_void, len: usize, flags: c_int) -> isize {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::SEND);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *const c_void, usize, c_int) -> isize = core::mem::transmute(found);
+            call(fd, from, len, flags)
+        }
+    }
+
+    /// sys/stat.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "stat$INODE64"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn stat(path: *const c_char, stat: *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::STAT);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int = core::mem::transmute(found);
+            call(path, stat)
+        }
+    }
+
+    /// unistd.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "unlink"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::UNLINK);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_char) -> c_int = core::mem::transmute(found);
+            call(path)
+        }
+    }
+
+    /// unistd.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "unlinkat"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn unlinkat(dir: c_int, path: *const c_char, flags: c_int) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::UNLINKAT);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *const c_char, c_int) -> c_int = core::mem::transmute(found);
+            call(dir, path, flags)
+        }
+    }
+
+    /// dispatch/queue.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "dispatch_queue_create"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn dispatch_queue_create(label: *const c_char, attributes: *const c_void) -> *mut c_void {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::DISPATCH_QUEUE_CREATE);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_char, *const c_void) -> *mut c_void = core::mem::transmute(found);
+            call(label, attributes)
+        }
+    }
+
+    /// dispatch/queue.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "dispatch_sync_f"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn dispatch_sync_f(queue: *mut c_void, context: *mut c_void, work: extern "C" fn(*mut c_void)) {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::DISPATCH_SYNC_F);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void, *mut c_void, extern "C" fn(*mut c_void)) = core::mem::transmute(found);
+            call(queue, context, work)
+        }
+    }
+
+    /// dispatch/object.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "dispatch_release"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn dispatch_release(object: *mut c_void) {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::DISPATCH_RELEASE);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void) = core::mem::transmute(found);
+            call(object)
+        }
+    }
+
+    /// sys/stat.h; `mode_t` is `u16`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "fchmodat"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn fchmodat(dir: c_int, path: *const c_char, mode: u16, flags: c_int) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::FCHMODAT);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *const c_char, u16, c_int) -> c_int = core::mem::transmute(found);
+            call(dir, path, mode, flags)
+        }
+    }
+
+    /// sys/clonefile.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "fclonefileat"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn fclonefileat(from: c_int, to_dir: c_int, to: *const c_char, flags: u32) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::FCLONEFILEAT);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, c_int, *const c_char, u32) -> c_int = core::mem::transmute(found);
+            call(from, to_dir, to, flags)
+        }
+    }
+
+    /// sys/stat.h; `stat` is `struct stat`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "fstatat$INODE64"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn fstatat(dir: c_int, path: *const c_char, stat: *mut c_void, flags: c_int) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::FSTATAT);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *const c_char, *mut c_void, c_int) -> c_int = core::mem::transmute(found);
+            call(dir, path, stat, flags)
+        }
+    }
+
+    /// unistd.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "fsync"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn fsync(fd: c_int) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::FSYNC);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int) -> c_int = core::mem::transmute(found);
+            call(fd)
+        }
+    }
+
+    /// sys/attr.h; `attrs` is `struct attrlist`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getattrlistbulk"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn getattrlistbulk(dir: c_int, attrs: *mut c_void, buffer: *mut c_void, size: usize, options: u64) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::GETATTRLISTBULK);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *mut c_void, *mut c_void, usize, u64) -> c_int = core::mem::transmute(found);
+            call(dir, attrs, buffer, size, options)
+        }
+    }
+
+    /// unistd.h; `uid_t` is `u32`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "geteuid"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn geteuid() -> u32 {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::GETEUID);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn() -> u32 = core::mem::transmute(found);
+            call()
+        }
+    }
+
+    /// sys/resource.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getiopolicy_np"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn getiopolicy_np(iotype: c_int, scope: c_int) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::GETIOPOLICY_NP);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, c_int) -> c_int = core::mem::transmute(found);
+            call(iotype, scope)
+        }
+    }
+
+    /// sys/resource.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "setiopolicy_np"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn setiopolicy_np(iotype: c_int, scope: c_int, policy: c_int) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::SETIOPOLICY_NP);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, c_int, c_int) -> c_int = core::mem::transmute(found);
+            call(iotype, scope, policy)
+        }
+    }
+
+    /// sys/socket.h; `socklen_t` is `u32`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getsockopt"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn getsockopt(fd: c_int, level: c_int, name: c_int, value: *mut c_void, len: *mut u32) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::GETSOCKOPT);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, c_int, c_int, *mut c_void, *mut u32) -> c_int = core::mem::transmute(found);
+            call(fd, level, name, value, len)
+        }
+    }
+
+    /// sys/socket.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "setsockopt"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::SETSOCKOPT);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, c_int, c_int, *const c_void, u32) -> c_int = core::mem::transmute(found);
+            call(fd, level, name, value, len)
+        }
+    }
+
+    /// signal.h. Warm with kill(getpid(), 0) before installing handlers.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "kill"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn kill(pid: i32, signal: c_int) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::KILL);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(i32, c_int) -> c_int = core::mem::transmute(found);
+            call(pid, signal)
+        }
+    }
+
+    /// unistd.h; `off_t` is `i64`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "lseek"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn lseek(fd: c_int, at: i64, whence: c_int) -> i64 {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::LSEEK);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, i64, c_int) -> i64 = core::mem::transmute(found);
+            call(fd, at, whence)
+        }
+    }
+
+    /// sys/mman.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "madvise"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn madvise(at: *mut c_void, len: usize, advice: c_int) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::MADVISE);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void, usize, c_int) -> c_int = core::mem::transmute(found);
+            call(at, len, advice)
+        }
+    }
+
+    /// sys/mman.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "mincore"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn mincore(at: *const c_void, len: usize, held: *mut c_char) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::MINCORE);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_void, usize, *mut c_char) -> c_int = core::mem::transmute(found);
+            call(at, len, held)
+        }
+    }
+
+    /// os/os_sync_wait_on_address.h (macOS 14.4).
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "os_sync_wait_on_address"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn os_sync_wait_on_address(addr: *mut c_void, value: u64, size: usize, flags: u32) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::OS_SYNC_WAIT_ON_ADDRESS);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void, u64, usize, u32) -> c_int = core::mem::transmute(found);
+            call(addr, value, size, flags)
+        }
+    }
+
+    /// os/os_sync_wait_on_address.h; `clockid` is `os_clockid_t`, a `u32`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "os_sync_wait_on_address_with_deadline"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn os_sync_wait_on_address_with_deadline(addr: *mut c_void, value: u64, size: usize, flags: u32, clockid: u32, deadline: u64) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::OS_SYNC_WAIT_ON_ADDRESS_WITH_DEADLINE);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void, u64, usize, u32, u32, u64) -> c_int = core::mem::transmute(found);
+            call(addr, value, size, flags, clockid, deadline)
+        }
+    }
+
+    /// os/os_sync_wait_on_address.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "os_sync_wake_by_address_all"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn os_sync_wake_by_address_all(addr: *mut c_void, size: usize, flags: u32) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::OS_SYNC_WAKE_BY_ADDRESS_ALL);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void, usize, u32) -> c_int = core::mem::transmute(found);
+            call(addr, size, flags)
+        }
+    }
+
+    /// os/os_sync_wait_on_address.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "os_sync_wake_by_address_any"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn os_sync_wake_by_address_any(addr: *mut c_void, size: usize, flags: u32) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::OS_SYNC_WAKE_BY_ADDRESS_ANY);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void, usize, u32) -> c_int = core::mem::transmute(found);
+            call(addr, size, flags)
+        }
+    }
+
+    /// sys/uio.h; `iov` is `struct iovec`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "preadv"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn preadv(fd: c_int, iov: *const c_void, count: c_int, at: i64) -> isize {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::PREADV);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *const c_void, c_int, i64) -> isize = core::mem::transmute(found);
+            call(fd, iov, count, at)
+        }
+    }
+
+    /// sys/uio.h; `iov` is `struct iovec`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pwritev"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn pwritev(fd: c_int, iov: *const c_void, count: c_int, at: i64) -> isize {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::PWRITEV);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *const c_void, c_int, i64) -> isize = core::mem::transmute(found);
+            call(fd, iov, count, at)
+        }
+    }
+
+    /// sys/stdio.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "renameatx_np"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn renameatx_np(from_dir: c_int, from: *const c_char, to_dir: c_int, to: *const c_char, flags: c_uint) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::RENAMEATX_NP);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *const c_char, c_int, *const c_char, c_uint) -> c_int = core::mem::transmute(found);
+            call(from_dir, from, to_dir, to, flags)
+        }
+    }
+
+    /// unistd.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "read"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn read(fd: c_int, into: *mut c_void, len: usize) -> isize {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::READ);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *mut c_void, usize) -> isize = core::mem::transmute(found);
+            call(fd, into, len)
+        }
+    }
+
+    /// sys/socket.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "recv"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn recv(fd: c_int, into: *mut c_void, len: usize, flags: c_int) -> isize {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::RECV);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *mut c_void, usize, c_int) -> isize = core::mem::transmute(found);
+            call(fd, into, len, flags)
+        }
+    }
+
+    /// sys/mount.h; `stat` is `struct statfs`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "statfs$INODE64"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn statfs(path: *const c_char, stat: *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::STATFS);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_char, *mut c_void) -> c_int = core::mem::transmute(found);
+            call(path, stat)
+        }
+    }
+
+    /// sys/sysctl.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "sysctlbyname"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn sysctlbyname(name: *const c_char, old: *mut c_void, old_len: *mut usize, new: *mut c_void, new_len: usize) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::SYSCTLBYNAME);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_char, *mut c_void, *mut usize, *mut c_void, usize) -> c_int = core::mem::transmute(found);
+            call(name, old, old_len, new, new_len)
+        }
+    }
+
+    /// sys/stat.h; `times` is `struct timespec[2]`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "utimensat"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn utimensat(dir: c_int, path: *const c_char, times: *const c_void, flags: c_int) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::UTIMENSAT);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *const c_char, *const c_void, c_int) -> c_int = core::mem::transmute(found);
+            call(dir, path, times, flags)
+        }
+    }
+
+    /// sys/wait.h; `usage` is `struct rusage`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "wait4"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn wait4(pid: i32, status: *mut c_int, options: c_int, usage: *mut c_void) -> i32 {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::WAIT4);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(i32, *mut c_int, c_int, *mut c_void) -> i32 = core::mem::transmute(found);
+            call(pid, status, options, usage)
+        }
+    }
+
+    /// sys/wait.h; `idtype_t` is a `c_uint`, `id_t` a `u32`, `info` a `siginfo_t`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "waitid"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn waitid(idtype: c_uint, id: u32, info: *mut c_void, options: c_int) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::WAITID);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_uint, u32, *mut c_void, c_int) -> c_int = core::mem::transmute(found);
+            call(idtype, id, info, options)
+        }
+    }
+
+    /// pthread/qos.h; `qos_class_t` is a `c_uint`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pthread_set_qos_class_self_np"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn pthread_set_qos_class_self_np(class: c_uint, relative: c_int) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::PTHREAD_SET_QOS_CLASS_SELF_NP);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_uint, c_int) -> c_int = core::mem::transmute(found);
+            call(class, relative)
+        }
+    }
+
+    /// pthread.h; sets the calling thread's name (shown in `sample`, Instruments, crash reports).
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "pthread_setname_np"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn pthread_setname_np(name: *const c_char) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::PTHREAD_SETNAME_NP);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_char) -> c_int = core::mem::transmute(found);
+            call(name)
+        }
+    }
+
+    /// stdlib.h; updates the process's BSD progname and XNU `proc_name` (`pbi_name`, up to 31 bytes).
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "setprogname"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn setprogname(progname: *const c_char) {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::SETPROGNAME);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_char) = core::mem::transmute(found);
+            call(progname)
+        }
+    }
+
+    /// stdlib.h; returns the process's current BSD progname.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getprogname"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn getprogname() -> *const c_char {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::GETPROGNAME);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn() -> *const c_char = core::mem::transmute(found);
+            call()
+        }
+    }
+
+    /// libproc.h; reads XNU `pbi_name` for `pid`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "proc_name"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn proc_name(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::PROC_NAME);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(c_int, *mut c_void, u32) -> c_int = core::mem::transmute(found);
+            call(pid, buffer, buffersize)
+        }
+    }
+
+    /// unistd.h; `pid_t` is `i32`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "getsid"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn getsid(pid: i32) -> i32 {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::GETSID);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(i32) -> i32 = core::mem::transmute(found);
+            call(pid)
+        }
+    }
+
+    /// stdlib.h.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "unsetenv"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn unsetenv(name: *const c_char) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::UNSETENV);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*const c_char) -> c_int = core::mem::transmute(found);
+            call(name)
+        }
+    }
+
+    /// dirent.h; `dir` is a `DIR *`, returns a `struct dirent *`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "readdir$INODE64"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn readdir(dir: *mut c_void) -> *mut c_void {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::READDIR);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void) -> *mut c_void = core::mem::transmute(found);
+            call(dir)
+        }
+    }
+
+    /// dirent.h; `dir` is a `DIR *`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "closedir"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn closedir(dir: *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::CLOSEDIR);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void) -> c_int = core::mem::transmute(found);
+            call(dir)
+        }
+    }
+
+    /// dirent.h; `dir` is a `DIR *`.
+    ///
+    /// # Safety
+    /// Meet the header's contract and allow dyld to run on first use.
+    #[cfg_attr(target_arch = "x86_64", unsafe(export_name = "dirfd"))]
+    #[cfg_attr(not(target_arch = "x86_64"), unsafe(no_mangle))]
+    #[blaze::noalloc(trusted = "libSystem C symbol does not use Rust allocator")]
+    #[blaze::nopanic(trusted = "libSystem C symbol is verified present and never Rust-panics")]
+    pub unsafe extern "C" fn dirfd(dir: *mut c_void) -> c_int {
+        static SLOT: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+        let found = resolve(&SLOT, names::DIRFD);
+        // SAFETY: libSystem stays loaded. The header ABI and arguments match exactly.
+        unsafe {
+            let call: unsafe extern "C" fn(*mut c_void) -> c_int = core::mem::transmute(found);
+            call(dir)
+        }
     }
 }
 
@@ -960,12 +2583,306 @@ pub fn sysctl_u32(name: &CStr) -> Result<Option<u32>, crate::Errno> {
     Ok(Some(value))
 }
 
-crate::unbuilt! {
-    "macOS":
-    open_beneath, openat, close, read, pread, write, pwrite, sync_barrier, sync_full, ftruncate,
-    rename, unlink, mkdir, stat, list, clone_file, copy_file, map, unmap, advise, protect,
-    park, unpark, poll, kevent, workloop, child_exit, clock, sleep_until, spawn, exit, random,
-    socket, connect, bind, listen, accept, send, receive, shutdown, pipe, footprint_limit,
+/// Every operation this target refuses, by name.
+pub const UNBUILT: &[&str] = &[
+    "open_beneath", "openat", "close", "read", "pread", "write", "pwrite", "sync_barrier", "sync_full", "ftruncate",
+    "rename", "unlink", "mkdir", "stat", "list", "clone_file", "copy_file", "map", "unmap", "advise", "protect",
+    "park", "unpark", "poll", "kevent", "workloop", "child_exit", "clock", "sleep_until", "spawn", "exit", "random",
+    "socket", "connect", "bind", "listen", "accept", "send", "receive", "shutdown", "pipe", "footprint_limit",
+];
+
+/// `open_beneath` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn open_beneath() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "open_beneath", target: "macOS" }
+}
+
+/// `openat` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn openat() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "openat", target: "macOS" }
+}
+
+/// `close` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn close() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "close", target: "macOS" }
+}
+
+/// `read` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn read() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "read", target: "macOS" }
+}
+
+/// `pread` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn pread() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "pread", target: "macOS" }
+}
+
+/// `write` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn write() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "write", target: "macOS" }
+}
+
+/// `pwrite` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn pwrite() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "pwrite", target: "macOS" }
+}
+
+/// `sync_barrier` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn sync_barrier() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "sync_barrier", target: "macOS" }
+}
+
+/// `sync_full` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn sync_full() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "sync_full", target: "macOS" }
+}
+
+/// `ftruncate` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn ftruncate() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "ftruncate", target: "macOS" }
+}
+
+/// `rename` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn rename() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "rename", target: "macOS" }
+}
+
+/// `unlink` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn unlink() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "unlink", target: "macOS" }
+}
+
+/// `mkdir` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn mkdir() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "mkdir", target: "macOS" }
+}
+
+/// `stat` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn stat() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "stat", target: "macOS" }
+}
+
+/// `list` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn list() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "list", target: "macOS" }
+}
+
+/// `clone_file` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn clone_file() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "clone_file", target: "macOS" }
+}
+
+/// `copy_file` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn copy_file() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "copy_file", target: "macOS" }
+}
+
+/// `map` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn map() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "map", target: "macOS" }
+}
+
+/// `unmap` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn unmap() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "unmap", target: "macOS" }
+}
+
+/// `advise` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn advise() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "advise", target: "macOS" }
+}
+
+/// `protect` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn protect() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "protect", target: "macOS" }
+}
+
+/// `park` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn park() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "park", target: "macOS" }
+}
+
+/// `unpark` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn unpark() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "unpark", target: "macOS" }
+}
+
+/// `poll` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn poll() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "poll", target: "macOS" }
+}
+
+/// `kevent` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn kevent() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "kevent", target: "macOS" }
+}
+
+/// `workloop` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn workloop() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "workloop", target: "macOS" }
+}
+
+/// `child_exit` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn child_exit() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "child_exit", target: "macOS" }
+}
+
+/// `clock` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn clock() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "clock", target: "macOS" }
+}
+
+/// `sleep_until` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn sleep_until() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "sleep_until", target: "macOS" }
+}
+
+/// `spawn` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn spawn() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "spawn", target: "macOS" }
+}
+
+/// `exit` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn exit() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "exit", target: "macOS" }
+}
+
+/// `random` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn random() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "random", target: "macOS" }
+}
+
+/// `socket` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn socket() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "socket", target: "macOS" }
+}
+
+/// `connect` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn connect() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "connect", target: "macOS" }
+}
+
+/// `bind` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn bind() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "bind", target: "macOS" }
+}
+
+/// `listen` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn listen() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "listen", target: "macOS" }
+}
+
+/// `accept` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn accept() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "accept", target: "macOS" }
+}
+
+/// `send` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn send() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "send", target: "macOS" }
+}
+
+/// `receive` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn receive() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "receive", target: "macOS" }
+}
+
+/// `shutdown` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn shutdown() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "shutdown", target: "macOS" }
+}
+
+/// `pipe` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn pipe() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "pipe", target: "macOS" }
+}
+
+/// `footprint_limit` is specified but unbuilt on macOS.
+#[blaze::noalloc]
+#[blaze::nopanic]
+pub const fn footprint_limit() -> crate::Unbuilt {
+    crate::Unbuilt { operation: "footprint_limit", target: "macOS" }
 }
 
 #[cfg(test)]
@@ -1009,12 +2926,15 @@ mod tests {
     /// through `libc::`, which links to it) answers as libSystem's own does.
     #[test]
     fn the_programs_calls_reach_the_table() {
-        let ours = cold::geteuid as *mut c_void;
+        let ours: unsafe extern "C" fn() -> u32 = cold::geteuid;
         // SAFETY: RTLD_DEFAULT is a Darwin lookup scope and the literal is NUL-terminated.
         let first = unsafe { ffi::dlsym(RTLD_DEFAULT, c"geteuid".as_ptr()) };
         let system = cold::lookup(c"geteuid");
-        assert_eq!(first, ours, "the executable's `geteuid` is the table's");
-        assert_ne!(system, ours);
+        assert!(!first.is_null());
+        assert_ne!(system, first);
+        // SAFETY: RTLD_DEFAULT found a non-null Darwin uid_t geteuid(void) entry.
+        let first: unsafe extern "C" fn() -> u32 = unsafe { core::mem::transmute(first) };
+        assert!(core::ptr::fn_addr_eq(first, ours), "the executable's `geteuid` is the table's");
         assert!(!system.is_null());
         // SAFETY: non-null libSystem geteuid address, with Darwin's uid_t geteuid(void) ABI.
         let system: unsafe extern "C" fn() -> u32 = unsafe { core::mem::transmute(system) };

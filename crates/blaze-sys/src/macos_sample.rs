@@ -200,18 +200,18 @@ pub fn main_image_slide() -> u64 {
 
 /// Every symbol this sampler uses, for the test.
 pub const SAMPLE_SYMBOLS: &[&core::ffi::CStr] = &[
-    cstr!("mach_task_self_"),
-    cstr!("pthread_self"),
-    cstr!("pthread_mach_thread_np"),
-    cstr!("pthread_get_stackaddr_np"),
-    cstr!("pthread_get_stacksize_np"),
-    cstr!("mach_port_mod_refs"),
-    cstr!("mach_port_deallocate"),
-    cstr!("mach_vm_read_overwrite"),
-    cstr!("thread_suspend"),
-    cstr!("thread_resume"),
-    cstr!("thread_get_state"),
-    cstr!("_dyld_get_image_vmaddr_slide"),
+    crate::cstr_from_nul(b"mach_task_self_\0"),
+    crate::cstr_from_nul(b"pthread_self\0"),
+    crate::cstr_from_nul(b"pthread_mach_thread_np\0"),
+    crate::cstr_from_nul(b"pthread_get_stackaddr_np\0"),
+    crate::cstr_from_nul(b"pthread_get_stacksize_np\0"),
+    crate::cstr_from_nul(b"mach_port_mod_refs\0"),
+    crate::cstr_from_nul(b"mach_port_deallocate\0"),
+    crate::cstr_from_nul(b"mach_vm_read_overwrite\0"),
+    crate::cstr_from_nul(b"thread_suspend\0"),
+    crate::cstr_from_nul(b"thread_resume\0"),
+    crate::cstr_from_nul(b"thread_get_state\0"),
+    crate::cstr_from_nul(b"_dyld_get_image_vmaddr_slide\0"),
 ];
 
 #[cfg(test)]

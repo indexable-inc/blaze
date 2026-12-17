@@ -75,16 +75,24 @@ pub const fn WTERMSIG(status: c_int) -> c_int {
     status & 0x7f
 }
 
-flag_set! {
-    /// A wait's options: the bits of `waitpid`, `waitid` and `wait4` on this system.
-    WaitFlags: c_int {
-        /// `WNOHANG`.
-        NO_HANG = WNOHANG;
-        /// `WEXITED` (`waitid` only).
-        EXITED = WEXITED;
-        /// `WNOWAIT` (`waitid` only).
-        NO_WAIT = WNOWAIT;
-    }
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum WaitFlagsDomain {}
+
+impl crate::flags::Domain for WaitFlagsDomain {
+    const NAME: &'static str = "WaitFlags";
+}
+
+/// A wait's options: the bits of `waitpid`, `waitid` and `wait4` on this system.
+pub type WaitFlags = crate::flags::Flags<c_int, WaitFlagsDomain>;
+
+impl WaitFlags {
+    /// `WNOHANG`.
+    pub const NO_HANG: Self = Self::from_bits(WNOHANG);
+    /// `WEXITED` (`waitid` only).
+    pub const EXITED: Self = Self::from_bits(WEXITED);
+    /// `WNOWAIT` (`waitid` only).
+    pub const NO_WAIT: Self = Self::from_bits(WNOWAIT);
 }
 
 /// A wait status as `waitpid` and `wait4` write it, read by the macros above.
