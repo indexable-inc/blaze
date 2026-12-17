@@ -84,7 +84,7 @@ pub(super) fn type_maybe_refined<S: Sink>(p: &mut Parser<'_, S>) {
 
 /// Keep `pure` and `comptime` as ordinary type names unless a function pointer follows.
 pub(super) fn fn_ptr_modifier<S: Sink>(p: &Parser<'_, S>) -> Option<SyntaxKind> {
-    let modifier = p.contextual_fn_modifier(0)?;
+    let (modifier, _) = p.contextual_fn_modifier(0)?;
     if !matches!(modifier, PURE_KW | COMPTIME_KW) {
         return None;
     }

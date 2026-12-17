@@ -413,11 +413,19 @@ fn item_word(word: &str) -> Option<NestedKind> {
 }
 
 fn lead_word(word: &str) -> Lead {
+    use parser::FnQualifier;
+    // This scan covers all editions, including async and generator items.
+    if let Some(qualifier) = FnQualifier::from_word(word, parser::Edition::CURRENT) {
+        return match qualifier {
+            FnQualifier::Extern => Lead::Extern,
+            FnQualifier::Const => Lead::Const,
+            FnQualifier::Ghost | FnQualifier::Proof | FnQualifier::Spec | FnQualifier::Pure
+            | FnQualifier::Comptime | FnQualifier::Default | FnQualifier::Final | FnQualifier::Async
+            | FnQualifier::Gen | FnQualifier::Unsafe | FnQualifier::Safe => Lead::Qualifier,
+        };
+    }
     match word {
-        "unsafe" | "default" | "async" | "gen" | "auto" | "safe"
-        | "comptime" | "pure" | "spec" | "proof" => Lead::Qualifier,
-        "extern" => Lead::Extern,
-        "const" => Lead::Const,
+        "auto" => Lead::Qualifier,
         "static" => Lead::Static,
         "union" => Lead::Union,
         "macro_rules" => Lead::MacroRules,
@@ -3338,6 +3346,7 @@ fn scan_one<'a>(text: &str, scratch: &mut ScanScratch<'a>) -> Nested<'a> using a
                         continue;
                     }
                     (Lead::Const, Some("extern")) => Lead::Extern,
+                    (Lead::Extern, Some(name)) if lead_word(name) == Lead::Qualifier => Lead::Qualifier,
                     (Lead::None | Lead::Qualifier, name) => name.map_or(Lead::None, lead_word),
                     (
                         Lead::Const | Lead::Static | Lead::Union | Lead::MacroRules | Lead::Extern,
@@ -5137,6 +5146,8 @@ mod tests {
         let text = "fn outer() {
             #[inline] pub comptime fn Id(T: type) -> type { T }
             const comptime /* gap */ fn Other(U: type) -> type { U }
+            #[cfg_attr(any(), marker(fn))] ghost fn hidden() {}
+            extern \"C\" proof fn lemma() {}
             type::struct_from(.{ value: T });
             const comptime: usize = 0;
             const safe: usize = 1;
@@ -5154,6 +5165,11 @@ mod tests {
             items.next(),
             Some((super::NestedKind::Fn, "const comptime /* gap */ fn Other(U: type) -> type { U }"))
         );
+        assert_eq!(
+            items.next(),
+            Some((super::NestedKind::Fn, "#[cfg_attr(any(), marker(fn))] ghost fn hidden() {}"))
+        );
+        assert_eq!(items.next(), Some((super::NestedKind::Fn, "extern \"C\" proof fn lemma() {}")));
         assert_eq!(items.next(), Some((super::NestedKind::Const, "const comptime: usize = 0;")));
         assert_eq!(items.next(), Some((super::NestedKind::Const, "const safe: usize = 1;")));
         assert_eq!(items.next(), Some((super::NestedKind::Const, "const auto: usize = 2;")));

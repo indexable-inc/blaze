@@ -341,6 +341,8 @@ impl Scan {
                     Some(After::Extern { rust: Some(text == "\"Rust\"") })
                 } else if kind == FN_KW {
                     Some(After::ExternFn { foreign: rust != Some(true) })
+                } else if kind == IDENT && parser::FnQualifier::from_word(text, parser::Edition::CURRENT).is_some() {
+                    Some(After::Extern { rust })
                 } else {
                     if kind == L_CURLY {
                         flags |= ItemFlags::FOREIGN;
@@ -378,7 +380,7 @@ impl Scan {
         } else if kind == UNSAFE_KW {
             flags |= ItemFlags::UNSAFE;
             After::Nothing
-        } else if kind == EXTERN_KW {
+        } else if kind == EXTERN_KW && self.attr.is_none() {
             After::Extern { rust: None }
         } else if kind == STATIC_KW && self.attr.is_none() {
             After::Static

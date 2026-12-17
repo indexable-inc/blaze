@@ -34,7 +34,7 @@ use parser::SyntaxKind::{
     CONST_PARAM, CONTINUE_EXPR, CRATE_KW, DECREASES_KW, DEFAULT_KW, DEFER_EXPR, DEREF_PAT,
     DOC_COMMENT, DOT, DOT2, DOT2EQ, DOT3, DO_EXPR, DYN_TRAIT_TYPE, EFFECT_ROW, ENSURES_KW, EQ, EQ2,
     ERRDEFER_EXPR, ERROR, EXPR_STMT, EXTERN_ITEM_LIST, FALSE_KW, FAT_ARROW, FIELD_EXPR,
-    FLOAT_NUMBER, FN, FN_PTR_TYPE, FORMAT_ARGS_ARG, FORMAT_ARGS_EXPR, FOR_BINDER, FOR_EXPR, FOR_KW,
+    FLOAT_NUMBER, FN, FN_KW, FN_PTR_TYPE, FORMAT_ARGS_ARG, FORMAT_ARGS_EXPR, FOR_BINDER, FOR_EXPR, FOR_KW,
     FOR_TYPE, F_STRING, GENERIC_ARG_LIST, GENERIC_PARAM_LIST, GEN_KW, GHOST_KW, GTEQ, GUARD_PAT,
     IDENT, IDENT_PAT, IF_EXPR, IF_KW, IMPL_DELEGATE, IMPL_TRAIT_TYPE, INCLUDE_BYTES_EXPR,
     INDEX_EXPR, INFER_TYPE, INLINE_KW, INT_NUMBER, IN_KW, IN_REGION_TYPE, ITEM_LIST, KEY_VALUE_META,
@@ -51,7 +51,7 @@ use parser::SyntaxKind::{
     RECORD_PAT_FIELD_LIST, RECORD_TYPE, REFINED_TYPE, REF_EXPR, REF_KW, REF_PAT, REF_TYPE,
     REGEX_PAT, REGEX_STRING, REGION_STMT, REQUIRES_KW, REST_PAT, RETURN_EXPR, RETURN_TYPE_SYNTAX,
     RET_TYPE, R_ANGLE, R_CURLY, SAFE_KW, SELF_KW, SELF_PARAM, SELF_TYPE_KW, SEMICOLON, SHL, SHLEQ,
-    SHR, SHREQ, SLASH, SLASHEQ, SLICE_PAT, SLICE_TYPE, SOURCE_FILE, SPEC_CLAUSE, SPEC_KW, STAR,
+    SHR, SHREQ, SLASH, SLASHEQ, SLICE_PAT, SLICE_TYPE, SOURCE_FILE, SPEC_CLAUSE, STAR,
     STAREQ, STATIC, STATIC_KW, STMT_LIST, STRING, SUPER_KW, THIN_ARROW, TILDE, TOKEN_TREE,
     TOKEN_TREE_META, TRUE_KW, TRY_BLOCK_MODIFIER, TRY_EXPR, TUPLE_EXPR, TUPLE_FIELD,
     TUPLE_FIELD_LIST, TUPLE_PAT, TUPLE_STRUCT_PAT, TUPLE_TYPE, TYPE_ANCHOR, TYPE_ARG, TYPE_BOUND,
@@ -227,12 +227,13 @@ pub mod sig {
     }
 
     pub const fn fn_mode(flags: u32) -> FnMode {
-        match (flags & FN_MODE_MASK) >> FN_MODE_SHIFT {
-            0 => FnMode::Exec,
-            1 => FnMode::Proof,
-            2 => FnMode::Spec,
-            // Reserved wire code: do not treat it as verification-only code.
-            _ => FnMode::Exec,
+        let code = (flags & FN_MODE_MASK) >> FN_MODE_SHIFT;
+        match (code & 2 != 0, code & 1 != 0) {
+            (false, false) => FnMode::Exec,
+            (false, true) => FnMode::Proof,
+            (true, false) => FnMode::Spec,
+            // Preserve the reserved wire code's existing interpretation.
+            (true, true) => FnMode::Exec,
         }
     }
 }
@@ -264,10 +265,8 @@ const F_ATTRS: u32 = 1 << 19;
 /// Comptime field-unrolling `inline for pat in iter { body }` / `for const pat in iter { body }`:
 /// preserved as `Expr::InlineFor` instead of desugared to `IntoIterator`.
 const F_INLINE: u32 = 1 << 20;
-/// `pure fn` modifier on a root function.
-const F_PURE: u32 = 1 << 21;
-/// `comptime fn` modifier on a root function.
-const F_COMPTIME: u32 = 1 << 22;
+/// The root FN has consumed its direct `fn` keyword.
+const F_SEEN_FN_KW: u32 = 1 << 21;
 /// Past `where` in `REFINED_TYPE`/`PATTERN_TYPE`/`SPEC_CLAUSE`, or past `if` before `=>`/`->` in `MACHINE_TRANSITION`.
 const F_WHERE: u32 = 1 << 23;
 const F_BLAZE_ROW: u32 = 1 << 24;
@@ -1076,17 +1075,13 @@ fn bin_op(kind: SyntaxKind) -> Option<(BinOp, bool)> {
 
 static SIG_FLAGS: [u32; SYNTAX_KINDS] = syntax_table(0, &[
     (CONST_KW, sig::CONST),
-    (ASYNC_KW, sig::ASYNC),
     (UNSAFE_KW, sig::UNSAFE),
     (DEFAULT_KW, sig::DEFAULT),
     (SAFE_KW, sig::SAFE),
-    (GEN_KW, sig::GEN),
     (AUTO_KW, sig::AUTO),
     (BANG, sig::NEGATIVE),
     (MUT_KW, sig::MUT),
     (UNDERSCORE, sig::UNDERSCORE),
-    (PURE_KW, sig::PURE),
-    (COMPTIME_KW, sig::COMPTIME),
 ]);
 
 impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
@@ -1999,23 +1994,31 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             if parent == STATIC {
                 set_word(&mut self.out.head, head::FN_TEXT_PREFIX, range.start);
             }
-        } else if matches!(parent, BLOCK_EXPR | CLOSURE_EXPR) || (parent == FN && depth == root) {
+        } else if parent == FN && depth == root && top.flags & F_SEEN_FN_KW == 0 {
+            // Coroutine scope must be known before entering the return type and body.
+            if kind == FN_KW {
+                top.flags |= F_SEEN_FN_KW;
+            } else {
+                let qualifier = parser::FnQualifier::from_kind(kind);
+                if qualifier == Some(parser::FnQualifier::Async) {
+                    top.flags |= F_ASYNC;
+                } else if qualifier == Some(parser::FnQualifier::Gen) {
+                    top.flags |= F_GEN;
+                }
+            }
+        } else if matches!(parent, BLOCK_EXPR | CLOSURE_EXPR) {
             if kind == ASYNC_KW {
                 top.flags |= F_ASYNC;
             } else if kind == GEN_KW {
                 top.flags |= F_GEN;
-            } else if kind == CONST_KW && parent != FN {
+            } else if kind == CONST_KW {
                 top.flags |= F_CONST;
             } else if kind == UNSAFE_KW && parent == BLOCK_EXPR {
                 top.flags |= F_UNSAFE;
-            } else if kind == MOVE_KW && parent != FN {
+            } else if kind == MOVE_KW {
                 top.flags |= F_MOVE;
             } else if kind == STATIC_KW && parent == CLOSURE_EXPR {
                 top.flags |= F_STATIC;
-            } else if kind == PURE_KW && parent == FN {
-                top.flags |= F_PURE;
-            } else if kind == COMPTIME_KW && parent == FN {
-                top.flags |= F_COMPTIME;
             }
         } else if kind == WHERE_KW && matches!(parent, REFINED_TYPE | PATTERN_TYPE | SPEC_CLAUSE) {
             top.flags |= F_WHERE;
@@ -2070,6 +2073,13 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }
         let depth = self.buffers.0.frames.len();
         let parent_is_root = depth == self.root_depth.saturating_add(1);
+        // Preserve the kind of every other header subtree for fold_header.
+        // Normal recovery can discard ERROR entirely or flatten its children.
+        if p.kind == ABI || (parent_is_root && p.kind == FN && p.flags & F_SEEN_FN_KW == 0
+            && !matches!(kind, ATTR | VISIBILITY | ABI))
+        {
+            return true;
+        }
         match self.mode {
             Mode::Signature => {
                 parent_is_root
@@ -2085,7 +2095,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                     if kind == RET_TYPE && p.kind == FN {
                         return false;
                     }
-                    return matches!(kind, GENERIC_PARAM_LIST | WHERE_CLAUSE | RET_TYPE | VISIBILITY | ABI | EFFECT_ROW)
+                    return matches!(kind, GENERIC_PARAM_LIST | WHERE_CLAUSE | RET_TYPE | VISIBILITY | EFFECT_ROW)
+                        || kind == ABI && p.kind != FN
                         || matches!(p.kind, CONST | STATIC) && is_type(kind);
                 }
                 if p.kind == RET_TYPE
@@ -2847,6 +2858,12 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 self.push(V::Type, t.0, r);
             }
             NodeDispatch::Abi => {
+                // Validate before reducing the subtree to its optional string span.
+                if self.parent_kind() == Some(FN) && !self.valid_fn_abi(f) {
+                    self.done(f);
+                    self.push(V::Skipped(ERROR), NONE, r);
+                    return;
+                }
                 let s = self.kid(f, 0, |v| matches!(v, V::Tok(STRING)));
                 self.done(f);
                 let mut node = Node::of(0);
@@ -3078,7 +3095,18 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             }
             NodeDispatch::SelfParam => self.self_param(f, r),
             // Attributes.
-            NodeDispatch::Attr => self.attr(f, r),
+            NodeDispatch::Attr => {
+                // Attribute rows keep only the meta span, and cfg can erase them
+                // entirely. Check the complete header attribute before reduction.
+                if self.buffers.0.frames.last().is_some_and(|p| p.kind == FN && p.flags & F_SEEN_FN_KW == 0)
+                    && self.fn_decoration(ATTR, r) == ERROR
+                {
+                    self.done(f);
+                    self.push(V::Skipped(ERROR), NONE, r);
+                    return;
+                }
+                self.attr(f, r);
+            }
             NodeDispatch::PathMeta => self.attr_meta(f, r, AttrMeta::Path),
             NodeDispatch::KeyValueMeta => self.attr_meta(f, r, AttrMeta::KeyValue),
             NodeDispatch::TokenTreeMeta => self.attr_meta(f, r, AttrMeta::Tokens),
@@ -5332,14 +5360,69 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         names.iter().copied().find(|it| *it == name)
     }
 
-    fn fn_mode(&self, f: &Frame) -> FnMode {
-        if self.has_tok(f, GHOST_KW) || self.has_tok(f, SPEC_KW) {
-            FnMode::Spec
-        } else if self.has_tok(f, PROOF_KW) {
-            FnMode::Proof
-        } else {
-            FnMode::Exec
+    fn valid_fn_abi(&self, f: &Frame) -> bool {
+        let Some((keyword, tail)) = self.vals.0.get(u32_to_usize(f.base)..).and_then(|vs| vs.split_first()) else {
+            return false;
+        };
+        if keyword.v != V::Tok(SyntaxKind::EXTERN_KW) || keyword.range.get(self.text()) != Some("extern") {
+            return false;
         }
+        let [abi] = tail else { return tail.is_empty() };
+        abi.v == V::Tok(STRING) && abi.range.start >= keyword.range.end
+            && abi.range.get(self.text()).is_some_and(|text| {
+                matches!(parser::LexedStr::single_token(crate::parser_edition(self.edition), text), Some((STRING, None)))
+            })
+    }
+
+    fn fn_decoration(&self, kind: SyntaxKind, range: Range) -> SyntaxKind {
+        if range.get(self.text()).is_some_and(|text| {
+            parser::valid_fn_decoration(kind, crate::parser_edition(self.edition), text)
+        }) {
+            kind
+        } else {
+            ERROR
+        }
+    }
+
+    fn fn_header_flags(&self, f: &Frame) -> Option<u32> {
+        use parser::FnQualifier;
+        let children = self.vals.0.get(u32_to_usize(f.base)..)?.iter().map(|v| {
+            if let V::Skipped(kind @ (ATTR | VISIBILITY | DOC_COMMENT | SyntaxKind::IMPL_RESTRICTION)) = v.v {
+                self.fn_decoration(kind, v.range)
+            } else if v.v == V::Abi {
+                ABI
+            } else if v.v == V::Vis {
+                self.fn_decoration(VISIBILITY, v.range)
+            } else if v.v == V::Row(ROW_ATTR) {
+                ATTR
+            } else if let V::Tok(kind) = v.v {
+                if FnQualifier::is_header_keyword(kind)
+                    && kind.fixed_text().is_some_and(|word| v.range.get(self.text()) == Some(word))
+                {
+                    kind
+                } else {
+                    ERROR
+                }
+            } else {
+                ERROR
+            }
+        });
+        FnQualifier::fold_header(children, sig::with_fn_mode(0, FnMode::Exec), |flags, q| {
+            match q {
+                FnQualifier::Ghost | FnQualifier::Spec => sig::with_fn_mode(flags, FnMode::Spec),
+                FnQualifier::Proof => sig::with_fn_mode(flags, FnMode::Proof),
+                FnQualifier::Pure => flags | sig::PURE,
+                FnQualifier::Comptime => flags | sig::COMPTIME,
+                FnQualifier::Default => flags | sig::DEFAULT,
+                FnQualifier::Final => flags,
+                FnQualifier::Const => flags | sig::CONST,
+                FnQualifier::Async => flags | sig::ASYNC,
+                FnQualifier::Gen => flags | sig::GEN,
+                FnQualifier::Unsafe => flags | sig::UNSAFE,
+                FnQualifier::Safe => flags | sig::SAFE,
+                FnQualifier::Extern => flags | sig::EXTERN,
+            }
+        })
     }
 
     fn signature_root(&mut self, f: &Frame, item: ItemKind) {
@@ -5389,7 +5472,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 V::EmptyUsing => root.flags |= sig::EXPLICIT_EMPTY_USING,
                 V::Tok(FOR_KW) => root.has_for = true,
                 V::Tok(k) => {
-                    root.flags |= if k == EQ && item == ItemKind::Trait {
+                    root.flags |= if item == ItemKind::Fn {
+                        0
+                    } else if k == EQ && item == ItemKind::Trait {
                         sig::TRAIT_ALIAS
                     } else {
                         SIG_FLAGS.get(usize::from(u16::from(k))).copied().unwrap_or(0)
@@ -5431,9 +5516,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }
         let mut flags = root.flags;
         if item == ItemKind::Fn {
-            flags = sig::with_fn_mode(flags, self.fn_mode(f));
-        }
-        if root.abi.is_some() {
+            let Some(header) = self.fn_header_flags(f) else { self.parse_error(); return };
+            flags |= header;
+        } else if root.abi.is_some() {
             flags |= sig::EXTERN;
         }
         let delegate = if item == ItemKind::Impl {
@@ -5617,22 +5702,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                         set_pair(&mut self.out.head, word, v.id, v.node.a);
                     }
                 }
-                let mut body_flags = sig::with_fn_mode(0, self.fn_mode(f));
+                let Some(header) = self.fn_header_flags(f) else { self.parse_error(); return };
+                let body_flags = header & (sig::FN_MODE_MASK | sig::ASYNC | sig::GEN | sig::PURE | sig::COMPTIME);
                 self.done(f);
-                if f.flags & F_ASYNC != 0 {
-                    body_flags |= sig::ASYNC;
-                }
-                if f.flags & F_GEN != 0 {
-                    body_flags |= sig::GEN;
-                }
                 if f.flags & (F_ASYNC | F_GEN) != 0 {
                     set_word(&mut self.out.head, head::TY, ret);
-                }
-                if f.flags & F_PURE != 0 {
-                    body_flags |= sig::PURE;
-                }
-                if f.flags & F_COMPTIME != 0 {
-                    body_flags |= sig::COMPTIME;
                 }
                 set_word(&mut self.out.head, head::FLAGS, body_flags);
                 let ensures_ret = if f.aux != NONE { f.aux } else { ret_pat };
@@ -5904,22 +5978,183 @@ mod verification_tests {
     }
 
     #[test]
+    fn recovered_verification_header_rejects_both_roots() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = "ghost proof fn f() {}";
+        let signature = lower_signature(src, Edition::E2024, &mut Verify, alloc).map_err(|_| "signature")?;
+        let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).map_err(|_| "body")?;
+        for view in [signature.view(), body.view()] {
+            assert!(!view.diags.is_empty());
+            assert_eq!(view.fn_mode(), FnMode::Exec);
+        }
+        assert!(body.view().body().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_rejects_decorations_absorbing_proof() -> Result<(), &'static str> {
+        use super::DiagKind;
+        use crate::{ZirFile, scratch::guard};
+        use parser::SyntaxKind::{ATTR, DOC_COMMENT, IMPL_RESTRICTION, PROOF_KW, VISIBILITY};
+        let alloc = blaze_own::testing::heap().alloc();
+        for (source, kind) in [
+            ("/// doc\nproof fn f() {}", DOC_COMMENT),
+            ("#[inline] proof fn f() {}", ATTR),
+            ("pub proof fn f() {}", VISIBILITY),
+            ("pub(crate) proof fn f() {}", VISIBILITY),
+            ("impl(in super::m) proof fn f() {}", IMPL_RESTRICTION),
+        ] {
+            let mut file = guard(with alloc = alloc { ZirFile::parse(source) }.map_err(|_| "parse")?, alloc);
+            {
+                let signature = file.lower_item_signature(0, &mut Verify, alloc).map_err(|_| "signature")?;
+                let body = file.lower_item_body(0, &mut Verify, &mut NoModule, alloc).map_err(|_| "body")?;
+                for view in [signature.view(), body.view()] {
+                    assert!(view.diags.is_empty(), "{source}");
+                    assert_eq!(view.fn_mode(), FnMode::Proof, "{source}");
+                }
+            }
+            let signature = file.item_sig_range.first().ok_or("missing signature")?;
+            let row = signature.as_range().nth(1).ok_or("missing decoration")?;
+            let packed = *file.data.get(row).ok_or("missing subtree size")?;
+            assert_eq!(packed & 0xffff, u64::from(u16::from(kind)), "{source}");
+            let size = usize::try_from(packed >> 32).map_err(|_| "subtree too large")?;
+            let proof = row.checked_add(size).ok_or("instruction overflow")?;
+            assert_eq!(file.data.get(proof).copied(), Some(u64::from(u16::from(PROOF_KW))), "{source}");
+            *file.data.get_mut(row).ok_or("missing decoration")? =
+                packed.checked_add(1u64 << 32).ok_or("size overflow")?;
+            let tokens = file.inst_tokens.get_mut(row).ok_or("missing decoration span")?;
+            tokens.end = tokens.end.checked_add(1).ok_or("span overflow")?;
+
+            let signature = file.lower_item_signature(0, &mut Verify, alloc).map_err(|_| "signature")?;
+            let body = file.lower_item_body(0, &mut Verify, &mut NoModule, alloc).map_err(|_| "body")?;
+            for view in [signature.view(), body.view()] {
+                assert!(view.diags().any(|d| matches!(d, Ok(diag) if diag.kind == DiagKind::Syntax)), "{source}");
+            }
+            assert!(body.view().body().is_none(), "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_rejects_misspelled_header_tokens() -> Result<(), &'static str> {
+        use super::DiagKind;
+        use crate::{ZirFile, scratch::guard};
+        use parser::SyntaxKind::{ASYNC_KW, EXTERN_KW, FN_KW, PROOF_KW, STRING};
+        let alloc = blaze_own::testing::heap().alloc();
+        for (source, original, forged) in [
+            ("async fn f() {}", ASYNC_KW, PROOF_KW),
+            ("fn f() {}", FN_KW, ASYNC_KW),
+            ("extern \"C\" fn f() {}", EXTERN_KW, ASYNC_KW),
+            ("extern \"C\" fn f() {}", STRING, EXTERN_KW),
+        ] {
+            let mut file = guard(with alloc = alloc { ZirFile::parse(source) }.map_err(|_| "parse")?, alloc);
+            let row = file.data.iter().position(|&data| data == u64::from(u16::from(original)))
+                .ok_or("missing header token")?;
+            *file.data.get_mut(row).ok_or("missing token payload")? = u64::from(u16::from(forged));
+            let signature = file.lower_item_signature(0, &mut Verify, alloc).map_err(|_| "signature")?;
+            let body = file.lower_item_body(0, &mut Verify, &mut NoModule, alloc).map_err(|_| "body")?;
+            for view in [signature.view(), body.view()] {
+                assert!(view.diags().any(|d| matches!(d, Ok(diag) if diag.kind == DiagKind::Syntax)), "{source}");
+                assert_eq!(view.fn_mode(), FnMode::Exec);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn late_coroutine_keywords_do_not_open_a_coroutine_scope() -> Result<(), &'static str> {
+        use super::{Machine, Mode, Range};
+        use parser::SyntaxKind::{ASYNC_KW, BLOCK_EXPR, FN, FN_KW, GEN_KW};
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cfg = Verify;
+        let mut machine = Machine::new(
+            "fn async gen {}", Mode::Body, Edition::E2024, parser::Extensions::ALL_BLAZE,
+            &mut cfg, None, alloc,
+        );
+        machine.enter(FN);
+        machine.token(FN_KW, Range::new(0, 2), None);
+        machine.token(ASYNC_KW, Range::new(3, 8), None);
+        machine.token(GEN_KW, Range::new(9, 12), None);
+        let frame = machine.buffers.0.frames.last().ok_or("missing FN frame")?;
+        assert_eq!(machine.fn_header_flags(frame), Some(0));
+        machine.enter(BLOCK_EXPR);
+        assert!(machine.buffers.0.coros.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn replay_keeps_each_function_mode_local_to_its_header() -> Result<(), &'static str> {
+        use crate::{ZirFile, scratch::guard};
+        let alloc = blaze_own::testing::heap().alloc();
+        let source = r#"
+            trait T { #[cfg_attr(any(), marker(fn))] ghost fn read(); }
+            impl T for S { default proof fn check() {} }
+            extern "C" { safe fn foreign(); }
+            #[attr(ghost)] fn outer() { #[attr(fn)] spec fn inner() {} }
+        "#;
+        let file = guard(with alloc = alloc { ZirFile::parse(source) }.map_err(|_| "parse")?, alloc);
+        for (name, mode) in [
+            ("read", FnMode::Spec),
+            ("check", FnMode::Proof),
+            ("foreign", FnMode::Exec),
+            ("outer", FnMode::Exec),
+            ("inner", FnMode::Spec),
+        ] {
+            let index = (0..file.item_count()).find(|&i| file.item_name_text(i) == name).ok_or(name)?;
+            let signature = file.lower_item_signature(index, &mut Verify, alloc).map_err(|_| name)?;
+            let body = file.lower_item_body(index, &mut Verify, &mut NoModule, alloc).map_err(|_| name)?;
+            assert_eq!(signature.view().fn_mode(), mode, "{name}");
+            assert_eq!(body.view().fn_mode(), mode, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn modes_agree_between_signature_and_body() -> Result<(), &'static str> {
         let alloc = blaze_own::testing::heap().alloc();
+        assert_eq!(sig::fn_mode(sig::FN_MODE_MASK), FnMode::Exec);
         let other = sig::COMPTIME | sig::CONST | sig::PURE | sig::HAS_BODY;
-        for (src, mode, bits) in [
-            ("fn f() {}", FnMode::Exec, 0u32),
-            ("proof fn f() {}", FnMode::Proof, 1 << 17),
-            ("ghost fn f() {}", FnMode::Spec, 2 << 17),
-            ("spec fn f() {}", FnMode::Spec, 2 << 17),
+        let body_mask = sig::ASYNC | sig::GEN | sig::PURE | sig::COMPTIME;
+        let signature_mask = body_mask | sig::CONST | sig::UNSAFE | sig::EXTERN | sig::DEFAULT | sig::SAFE;
+        for (src, mode, bits, modifiers) in [
+            ("fn f() {}", FnMode::Exec, 0u32, 0),
+            ("proof fn f() {}", FnMode::Proof, 1 << 17, 0),
+            ("ghost fn f() {}", FnMode::Spec, 2 << 17, 0),
+            ("spec fn f() {}", FnMode::Spec, 2 << 17, 0),
+            ("#[cfg_attr(any(), marker(fn))] ghost fn f() {}", FnMode::Spec, 2 << 17, 0),
+            ("#[cfg_attr(any(), marker(ghost))] fn f() {}", FnMode::Exec, 0, 0),
+            ("#[doc = \"fn\"] pub(crate) proof /* ghost */ fn f() {}", FnMode::Proof, 1 << 17, 0),
+            (
+                "#[attr(ghost)] #[other([{proof spec fn async const unsafe extern \"C\"}])]
+                 pub(in crate::fn_mod) fn f() { ghost fn nested() {} }",
+                FnMode::Exec,
+                0,
+                0,
+            ),
+            (
+                "pub(crate) async unsafe extern \"C\" ghost fn f() { proof fn nested() {} }",
+                FnMode::Spec,
+                2 << 17,
+                sig::ASYNC | sig::UNSAFE | sig::EXTERN,
+            ),
+            ("const pure spec fn f() {}", FnMode::Spec, 2 << 17, sig::CONST | sig::PURE),
+            ("default async proof fn f() {}", FnMode::Proof, 1 << 17, sig::DEFAULT | sig::ASYNC),
+            ("final proof fn f();", FnMode::Proof, 1 << 17, 0),
+            ("safe fn f();", FnMode::Exec, 0, sig::SAFE),
+            ("extern fn f() {}", FnMode::Exec, 0, sig::EXTERN),
+            ("gen ghost fn f() {}", FnMode::Spec, 2 << 17, sig::GEN),
+            ("comptime proof fn f() {}", FnMode::Proof, 1 << 17, sig::COMPTIME),
         ] {
             let flags = sig::with_fn_mode(other | sig::FN_MODE_MASK, mode);
             assert_eq!(flags, other | bits);
             assert_eq!(sig::fn_mode(flags), mode);
             let signature = lower_signature(src, Edition::E2024, &mut Verify, alloc).map_err(|_| "signature")?;
             let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).map_err(|_| "body")?;
-            assert_eq!(signature.view().fn_mode(), mode);
-            assert_eq!(body.view().fn_mode(), mode);
+            for (view, mask) in [(signature.view(), signature_mask), (body.view(), body_mask)] {
+                assert_eq!(view.fn_mode(), mode, "{src}");
+                let actual = view.head_opt(super::head::FLAGS).ok_or("missing flags")?;
+                assert_eq!(actual & mask, modifiers & mask, "{src}");
+            }
         }
         Ok(())
     }

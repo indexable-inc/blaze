@@ -6,6 +6,7 @@ use blaze_own::{Alloc, DropWith, cap::Vec};
 use parser::SyntaxKind as K;
 
 use crate::file_items::INITIAL_ROWS;
+use crate::record::opaque::{ENDS_IN_DOT, FLOAT_SPLIT};
 use crate::scratch::{Guarded, guard};
 use crate::syntax::{edition_byte, wide};
 use crate::{Edition, ItemIdx, ItemKind, ItemSpan, NONE, RangeU32, ZirFile, ZirTag, ZirView,
@@ -58,44 +59,338 @@ fn kind(view: ZirView<'_>, item: usize) -> ItemKind {
     view.item_kind.get(item).copied().and_then(ItemKind::from_byte).unwrap_or(ItemKind::MacroCall)
 }
 
-fn signature_nodes<'a>(view: ZirView<'a>, item: usize) -> impl Iterator<Item = usize> + 'a {
-    let range = view.item_sig_range.get(item).copied().unwrap_or_default().as_range();
-    let end = range.end;
-    let mut pointer_end = 0;
-    range.take_while(move |&inst| inst < view.tags.len()).filter(move |&inst| {
-        view.inst_item.get(inst).is_some_and(|&owner| wide(owner) == item)
-            && view.tags.get(inst).is_some_and(|&tag| {
-                let tag = ZirTag::from_byte(tag);
-                if tag != Some(ZirTag::Token) {
-                    // A function pointer can qualify both itself and its own
-                    // parameters. Neither qualifier belongs to the outer body.
-                    if inst >= pointer_end && tag != Some(ZirTag::MacroCall) {
-                        if let Some(&data) = view.data.get(inst) {
-                            if data & 0xffff == u64::from(u16::from(K::FN_PTR_TYPE)) {
-                                let size = usize::try_from(data >> 32).unwrap_or(usize::MAX);
-                                pointer_end = inst.saturating_add(size);
-                            }
-                        }
-                    }
-                    return tag != Some(ZirTag::MacroCall);
+/// Type and attribute facts can occur at any depth. Check even the rows
+/// skipped by direct-child walks before reporting a negative result.
+fn signature_nodes(
+    view: ZirView<'_>, item: usize, mut matches_node: impl FnMut(usize, ZirTag, K) -> bool,
+) -> Option<bool> {
+    let range = *view.item_sig_range.get(item)?;
+    let body = *view.item_body_range.get(item)?;
+    if range.is_empty() || range.end != body.start || body.start > body.end
+        || wide(body.end) > view.tags.len()
+    {
+        return None;
+    }
+    let mut found = false;
+    for row in range.start..range.end {
+        let inst = wide(row);
+        let tag = ZirTag::from_byte(*view.tags.get(inst)?)?;
+        let data = *view.data.get(inst)?;
+        let flags = *view.flags.get(inst)?;
+        let owner = wide(*view.inst_item.get(inst)?);
+        let tokens = *view.inst_tokens.get(inst)?;
+        let &[lo, len, ..] = view.inst_span_delta.get(inst.checked_mul(2)?..)? else { return None };
+        if lo == u16::MAX {
+            let overflow = view.span_overflow_inst.binary_search(&row).ok()?;
+            view.span_overflow.get(overflow)?;
+        }
+        if (lo == u16::MAX) != (len == u16::MAX)
+            || tokens.start > tokens.end || wide(tokens.end) > view.raw_tokens.len()
+            || (tag == ZirTag::Token) != (flags & inst_flags::TOKEN != 0)
+        {
+            return None;
+        }
+        if owner != item {
+            // An item defined inside a const expression has its own signature.
+            let start = view.item_sig_range.get(owner)?.start;
+            let end = view.item_body_range.get(owner)?.end;
+            if start <= range.start || start > row || row >= end || end > range.end {
+                return None;
+            }
+        }
+        // Macro payloads store an event count, not a subtree size.
+        if tag == ZirTag::MacroCall {
+            let call = view.macro_call(crate::ZirInst(row))?;
+            if call.path_inst.0 != row { return None; }
+            view.macro_events(inst)?;
+            continue;
+        }
+        if tag == ZirTag::Token {
+            let kind = data & 0xffff;
+            if tokens.is_empty() || flags != inst_flags::TOKEN
+                || kind >= u64::from(u16::from(K::__LAST))
+            {
+                return None;
+            }
+            if data != kind {
+                let &[word] = view.raw_tokens.get(tokens.as_range())? else { return None };
+                let split = FLOAT_SPLIT | if word & parser::JOINT == 0 { ENDS_IN_DOT } else { 0 };
+                if !crate::body::valid_word(word) || parser::word_kind(word) != K::FLOAT_NUMBER
+                    || data != (u64::from(u16::from(K::FLOAT_NUMBER)) | split)
+                {
+                    return None;
                 }
-                if view.data.get(inst) == Some(&u64::from(u16::from(K::COMPTIME_KW))) {
-                    return inst >= pointer_end;
-                }
-                // Unlike async, gen has no instruction flag. The parser emits
-                // the modifier and fn as adjacent tokens, even across trivia.
-                view.data.get(inst) == Some(&u64::from(u16::from(K::GEN_KW)))
-                    && inst + 1 < end
-                    && view.tags.get(inst + 1).copied().and_then(ZirTag::from_byte) == Some(ZirTag::Token)
-                    && view.data.get(inst + 1) == Some(&u64::from(u16::from(K::FN_KW)))
-                    && view.inst_item.get(inst + 1) == view.inst_item.get(inst)
-            })
-    })
+            }
+            continue;
+        }
+        let kind = crate::syntax_kind(u16::try_from(data & u64::from(u32::MAX)).ok()?);
+        if kind == K::ERROR { return None; }
+        let size = u32::try_from(data >> 32).ok()?;
+        let end = row.checked_add(size)?;
+        // Only the item root spans the body as well as the signature.
+        if size == 0 || (row == range.start && end != body.end)
+            || (row != range.start && end > range.end)
+        {
+            return None;
+        }
+        found |= owner == item && matches_node(inst, tag, kind);
+    }
+    Some(found)
 }
 
-/// A deferred block is parsed without the tokens that enabled its syntax.
+/// Check the raw extent independently of the packed subtree size. The outer
+/// group must close on the last token, never before a following qualifier.
+fn header_decoration(kind: K, words: &[u32]) -> Option<()> {
+    let (&first, rest) = words.split_first()?;
+    if !words.iter().copied().all(crate::body::valid_word) {
+        return None;
+    }
+    let head = parser::word_kind(first);
+    if kind == K::DOC_COMMENT {
+        return (head == K::OUTER_DOC_COMMENT && rest.is_empty()).then_some(());
+    }
+    if kind == K::ABI {
+        return (head == K::EXTERN_KW && (rest.is_empty()
+            || matches!(rest, [word] if parser::word_kind(*word) == K::STRING))).then_some(());
+    }
+    let (open, close) = if kind == K::ATTR && head == K::POUND {
+        (K::L_BRACK, K::R_BRACK)
+    } else if kind == K::VISIBILITY && head == K::PUB_KW {
+        if rest.is_empty() {
+            return Some(());
+        }
+        (K::L_PAREN, K::R_PAREN)
+    } else if kind == K::IMPL_RESTRICTION && head == K::IMPL_KW {
+        (K::L_PAREN, K::R_PAREN)
+    } else {
+        return None;
+    };
+    let [left, inner @ .., right] = rest else { return None };
+    if inner.is_empty() || parser::word_kind(*left) != open || parser::word_kind(*right) != close {
+        return None;
+    }
+    let mut depth = 0usize;
+    for &word in inner {
+        let token = parser::word_kind(word);
+        if token == open {
+            depth = depth.checked_add(1)?;
+        } else if token == close {
+            depth = depth.checked_sub(1)?;
+        }
+    }
+    (depth == 0).then_some(())
+}
+
+/// Direct children tile the signature's raw token prefix. Cross-check each
+/// jump in the preorder instruction stream against that independent coordinate.
+fn generator_header(view: ZirView<'_>, item: usize) -> Option<bool> {
+    let range = view.item_sig_range.get(item)?.as_range();
+    let signature = *view.item_sig_tokens.get(item)?;
+    if view.tags.get(range.start) != Some(&ZirTag::FnSig.byte())
+        || wide(*view.inst_item.get(range.start)?) != item
+        || view.inst_tokens.get(range.start)?.start != signature.start
+    {
+        return None;
+    }
+    let mut at = range.start.checked_add(1)?;
+    let mut next = signature.start;
+    let children = core::iter::from_fn(|| {
+        if at >= range.end || wide(*view.inst_item.get(at)?) != item {
+            return None;
+        }
+        let tokens = *view.inst_tokens.get(at)?;
+        if tokens.start != next || tokens.is_empty() || tokens.end > signature.end {
+            return None;
+        }
+        next = tokens.end;
+        let words = view.raw_tokens.get(tokens.as_range())?;
+        let tag = ZirTag::from_byte(*view.tags.get(at)?)?;
+        let data = *view.data.get(at)?;
+        if tag == ZirTag::MacroCall {
+            let call = view.macro_call(crate::ZirInst(u32::try_from(at).ok()?))?;
+            if !matches!(call.place, crate::MacroPlace::Attribute | crate::MacroPlace::Derive)
+                || call.tok_start != tokens.start || call.tok_len != tokens.len()
+            {
+                return None;
+            }
+            header_decoration(K::ATTR, words)?;
+            at = at.checked_add(1)?;
+            return Some(K::ATTR);
+        }
+        if tag == ZirTag::Token {
+            // Tokens store just the remapped kind. In particular, no structural
+            // row (even a leaf with a keyword kind) can end the header.
+            let kind = crate::syntax_kind(u16::try_from(data).ok()?);
+            let &[raw] = words else { return None };
+            if *view.flags.get(at)? != inst_flags::TOKEN || !crate::body::valid_word(raw) {
+                return None;
+            }
+            let raw_kind = parser::word_kind(raw);
+            let expected = if raw_kind == K::IDENT {
+                K::from_contextual_keyword(view.raw_token_text(wide(tokens.start)), view.edition)?
+            } else {
+                raw_kind
+            };
+            if kind != expected || !parser::FnQualifier::is_header_keyword(kind) {
+                return None;
+            }
+            at = at.checked_add(1)?;
+            return Some(kind);
+        }
+        let kind = crate::syntax_kind(u16::try_from(data & u64::from(u32::MAX)).ok()?);
+        if !matches!((tag, kind),
+            (ZirTag::Attr | ZirTag::CfgGate, K::ATTR)
+            | (ZirTag::Syntax, K::ABI | K::DOC_COMMENT | K::VISIBILITY | K::IMPL_RESTRICTION))
+        {
+            return None;
+        }
+        header_decoration(kind, words)?;
+        let size = usize::try_from(data >> 32).ok()?;
+        let end = at.checked_add(size).filter(|&end| end <= range.end)?;
+        let first = at.checked_add(1)?;
+        if first >= end {
+            return None;
+        }
+        // The boundary leaves cover the entire ABI, doc comment or bare pub.
+        if (kind == K::ABI || words.len() == 1) && end.checked_sub(first)? != words.len() {
+            return None;
+        }
+        for (inst, token) in [(first, tokens.start), (end.checked_sub(1)?, tokens.end.checked_sub(1)?)] {
+            let span = view.inst_tokens.get(inst)?;
+            let raw = *view.raw_tokens.get(wide(token))?;
+            if view.tags.get(inst) != Some(&ZirTag::Token.byte())
+                || wide(*view.inst_item.get(inst)?) != item
+                || span.start != token || span.len() != 1
+                || *view.flags.get(inst)? != inst_flags::TOKEN
+                || *view.data.get(inst)? != u64::from(u16::from(parser::word_kind(raw)))
+            {
+                return None;
+            }
+        }
+        at = end;
+        Some(kind)
+    });
+    let (generator, modifiers) = parser::FnQualifier::fold_header(
+        children, (false, 0u8), |(generator, flags), q| {
+            (generator || q == parser::FnQualifier::Gen, flags | crate::lower::fn_modifier_flag(q))
+        },
+    )?;
+    // An omitted root bit must never conceal a body dependency.
+    let mask = inst_flags::COMPTIME | inst_flags::CONST | inst_flags::ASYNC;
+    ((modifiers & mask) == (*view.flags.get(range.start)? & mask)).then_some(generator)
+}
+
+/// A negative qualifier query needs a complete walk. Each packed jump must
+/// agree with the next sibling in both instruction and raw token coordinates.
+fn signature_children(
+    view: ZirView<'_>, item: usize, nodes: RangeU32, tokens: RangeU32,
+    mut visit: impl FnMut(ZirTag, K, RangeU32, RangeU32) -> Option<()>,
+) -> Option<()> {
+    let mut start = nodes.start.checked_add(1)?;
+    let mut next = tokens.start;
+    while start < nodes.end {
+        let row = wide(start);
+        let span = *view.inst_tokens.get(row)?;
+        if wide(*view.inst_item.get(row)?) != item || span.start != next
+            || span.is_empty() || span.end > tokens.end
+        {
+            return None;
+        }
+        let tag = ZirTag::from_byte(*view.tags.get(row)?)?;
+        let data = *view.data.get(row)?;
+        let (kind, size) = if tag == ZirTag::MacroCall {
+            // Opaque calls encode an extra-pool offset and event count.
+            (K::MACRO_CALL, 1)
+        } else if tag == ZirTag::Token {
+            (crate::syntax_kind(u16::try_from(data).ok()?), 1)
+        } else {
+            let kind = crate::syntax_kind(u16::try_from(data & u64::from(u32::MAX)).ok()?);
+            let size = u32::try_from(data >> 32).ok()?;
+            if size <= 1 { return None; }
+            (kind, size)
+        };
+        let end = start.checked_add(size).filter(|&end| end <= nodes.end)?;
+        if kind == K::ERROR || view.inst_tokens.get(wide(end.checked_sub(1)?))?.end != span.end {
+            return None;
+        }
+        visit(tag, kind, RangeU32 { start, end }, span)?;
+        start = end;
+        next = span.end;
+    }
+    (start == nodes.end && next == tokens.end).then_some(())
+}
+
+/// Check the header once for both generator and comptime queries. Only direct
+/// parameters qualify the function, never nested closures or function pointers.
+fn function_qualifiers(view: ZirView<'_>, item: usize) -> Option<(bool, bool)> {
+    let generator = generator_header(view, item)?;
+    let signature = *view.item_sig_range.get(item)?;
+    let tokens = *view.item_sig_tokens.get(item)?;
+    let body = *view.item_body_range.get(item)?;
+    let root = wide(signature.start);
+    let data = *view.data.get(root)?;
+    let extent = *view.inst_tokens.get(root)?;
+    let body_token = if body.is_empty() { extent.end } else { view.inst_tokens.get(wide(body.start))?.start };
+    if view.tags.get(root) != Some(&ZirTag::FnSig.byte()) || wide(*view.inst_item.get(root)?) != item
+        || data & u64::from(u32::MAX) != u64::from(u16::from(K::FN))
+        || extent.start != tokens.start || tokens.end != body_token || tokens.end > extent.end
+        || signature.end != body.start || body.end < body.start
+        || signature.start.checked_add(u32::try_from(data >> 32).ok()?)? != body.end
+        || wide(body.end) > view.tags.len() || wide(tokens.end) > view.raw_tokens.len()
+    {
+        return None;
+    }
+    let mut qualified = *view.flags.get(root)? & inst_flags::COMPTIME != 0;
+    let mut found = false;
+    signature_children(view, item, signature, tokens, |tag, kind, list, span| {
+        if kind != K::PARAM_LIST { return Some(()); }
+        if found || tag != ZirTag::Syntax || span.len() < 2 { return None; }
+        found = true;
+        let mut after_param = false;
+        signature_children(view, item, list, span, |tag, kind, child, raw| {
+            let row = wide(child.start);
+            if raw.start == span.start || raw.end == span.end || tag == ZirTag::Token {
+                let expected = if raw.start == span.start { K::L_PAREN }
+                    else if raw.end == span.end { K::R_PAREN } else { K::COMMA };
+                let word = *view.raw_tokens.get(wide(raw.start))?;
+                if tag != ZirTag::Token || kind != expected || raw.len() != 1
+                    || (kind == K::COMMA && !after_param)
+                    || *view.flags.get(row)? != inst_flags::TOKEN
+                    || !crate::body::valid_word(word) || parser::word_kind(word) != expected
+                {
+                    return None;
+                }
+            } else if after_param {
+                return None;
+            } else if tag == ZirTag::Syntax && kind == K::PARAM {
+                let mut comptime = false;
+                signature_children(view, item, child, raw, |tag, kind, _, _| {
+                    comptime |= tag == ZirTag::Token && kind == K::COMPTIME_KW;
+                    Some(())
+                })?;
+                if comptime != (*view.flags.get(row)? & inst_flags::COMPTIME != 0) {
+                    return None;
+                }
+                qualified |= comptime;
+            } else if tag != ZirTag::Receiver || kind != K::SELF_PARAM {
+                return None;
+            }
+            after_param = tag != ZirTag::Token;
+            Some(())
+        })
+    })?;
+    found.then_some((generator, qualified))
+}
+
+fn comptime_qualifier(view: ZirView<'_>, item: usize) -> Option<bool> {
+    function_qualifiers(view, item).map(|(_, comptime)| comptime)
+}
+
+/// Deferred parsing enables syntax only on positive evidence. The cutoff
+/// query below also exports the body when the evidence is incomplete.
 pub(crate) fn has_comptime_qualifier(view: ZirView<'_>, item: usize) -> bool {
-    signature_nodes(view, item).any(|i| view.data.get(i) == Some(&u64::from(u16::from(K::COMPTIME_KW))))
+    comptime_qualifier(view, item) == Some(true)
+        && signature_nodes(view, item, |_, _, _| false).is_some()
 }
 
 const MAX_CFG_ATTR_DEPTH: usize = 16;
@@ -159,17 +454,25 @@ fn cfg_attr_contains_inline<'a, I: Iterator<Item = &'a str>>(
     false
 }
 
-fn is_inline_attr(view: ZirView<'_>, inst: usize) -> bool {
+fn is_inline_attr(mut view: ZirView<'_>, inst: usize) -> bool {
     let Some(range) = view.inst_tokens.get(inst) else { return true };
-    let tokens = range.as_range().take_while(|&index| index < view.raw_tokens.len());
-    let mut text = tokens
-        .filter(|&token| {
-            let Some(&word) = view.raw_tokens.get(token) else { return false };
-            if !crate::body::valid_word(word) { return false; }
+    let Some(words) = view.raw_tokens.get(range.as_range()) else { return true };
+    // The string pool can contain interned bytes beyond the source.
+    let Some(source) = view.strings.get(..wide(view.source_len)) else { return true };
+    view.strings = source;
+    // Raw tokens are nonempty. Missing ranges, truncated bytes and invalid UTF-8
+    // all yield an empty slice from raw_token_text.
+    if words.is_empty() || !words.iter().copied().all(crate::body::valid_word)
+        || range.as_range().any(|token| view.raw_token_text(token).is_empty())
+    {
+        return true;
+    }
+    let mut text = range.as_range().zip(words.iter().copied())
+        .filter(|&(_, word)| {
             let kind = parser::word_kind(word);
             !kind.is_trivia() && !is_doc_comment(kind)
         })
-        .map(|token| {
+        .map(|(token, _)| {
             let text = view.raw_token_text(token);
             text.strip_prefix("r#").unwrap_or(text)
         });
@@ -208,14 +511,12 @@ fn item_exports_body_with_cache(
             let Some(&flags) = view.flags.get(wide(range.start)) else { return true };
             // `IMPL_TRAIT_TYPE` covers both APIT generics (`fn f(_: impl T)`) and RPIT opaque
             // return types (`fn f() -> impl T`), whose hidden concrete type is inferred from the body.
-            if flags & (inst_flags::CONST | inst_flags::ASYNC | inst_flags::COMPTIME) != 0
-                || signature_nodes(view, item).any(|inst| {
-                    [K::TYPE_PARAM, K::CONST_PARAM, K::IMPL_TRAIT_TYPE, K::GEN_KW, K::COMPTIME_KW]
-                        .map(|kind| u64::from(u16::from(kind)))
-                        .contains(&view.data.get(inst).map_or(0, |&data| data & 0xffff))
-                        || (matches!(view.tags.get(inst).copied().and_then(ZirTag::from_byte),
-                            Some(ZirTag::Attr | ZirTag::CfgGate)) && is_inline_attr(view, inst))
-                })
+            if flags & (inst_flags::CONST | inst_flags::ASYNC) != 0
+                || function_qualifiers(view, item) != Some((false, false))
+                || signature_nodes(view, item, |inst, tag, kind| {
+                    matches!(kind, K::TYPE_PARAM | K::CONST_PARAM | K::IMPL_TRAIT_TYPE)
+                        || (matches!(tag, ZirTag::Attr | ZirTag::CfgGate) && is_inline_attr(view, inst))
+                }) != Some(false)
             {
                 return true;
             }
@@ -245,10 +546,8 @@ fn item_exports_body_with_cache(
 }
 
 fn declares_generics(view: ZirView<'_>, owner: usize) -> bool {
-    signature_nodes(view, owner).any(|inst| {
-        [u64::from(u16::from(K::TYPE_PARAM)), u64::from(u16::from(K::CONST_PARAM))]
-            .contains(&view.data.get(inst).map_or(0, |&data| data & 0xffff))
-    })
+    signature_nodes(view, owner, |_, _, kind| matches!(kind, K::TYPE_PARAM | K::CONST_PARAM))
+        != Some(false)
 }
 
 fn is_doc_comment(kind: K) -> bool {
@@ -985,6 +1284,308 @@ mod tests {
     }
 
     #[test]
+    fn closure_parameter_in_array_length_does_not_qualify_the_function() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let file = guard(crate::lower_file(
+                b"fn f(_: [u8; { let _ = |comptime x: u32| x; 1 }]) { type::make(); }",
+                Edition::CURRENT, crate::Extensions::NONE,
+            ).map_err(|_| "outline function with closure")?, alloc);
+            let view = file.view();
+            assert_eq!(super::signature_nodes(view, 0, |inst, _, _| {
+                view.flags.get(inst).is_some_and(|&flags| flags & crate::inst_flags::COMPTIME != 0)
+            }), Some(true));
+            assert!(!super::has_comptime_qualifier(view, 0));
+            assert!(!view.item_exports_body(0));
+            let body = guard(file.lower_body(crate::ItemIdx(0)), alloc);
+            assert!(matches!(&*body, Err(crate::ParseError::Syntax { .. })));
+
+            for (source, comptime) in [
+                ("comptime fn f() {}", true),
+                ("fn f(comptime T: type) {}", true),
+                ("const fn f() {}", false),
+            ] {
+                let file = guard(crate::lower_file(
+                    source.as_bytes(), Edition::CURRENT, crate::Extensions::NONE,
+                ).map_err(|_| "outline qualified function")?, alloc);
+                assert_eq!(super::has_comptime_qualifier(file.view(), 0), comptime, "{source}");
+                assert!(file.view().item_exports_body(0), "{source}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_attribute_keeps_body_dependencies() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let file = guard(crate::lower_file(
+                b"#[inline] fn f() {}", Edition::CURRENT, crate::Extensions::NONE,
+            ).map_err(|_| "lower inline function")?, alloc);
+            let view = file.view();
+            assert!(view.item_exports_body(0));
+            let mut short = view;
+            short.token_ranges = view.token_ranges.get(..2).ok_or("missing attribute prefix")?;
+            assert!(short.item_exports_body(0));
+            short = view;
+            short.strings = view.strings.get(..4).ok_or("missing attribute text")?;
+            assert!(short.item_exports_body(0));
+
+            let ordinary = guard(crate::lower_file(
+                b"#[doc = \"text\"] fn f() {}", Edition::CURRENT, crate::Extensions::NONE,
+            ).map_err(|_| "lower documented function")?, alloc);
+            let mut short = ordinary.view();
+            assert!(!short.item_exports_body(0));
+            short.source_len = 4;
+            assert!(short.item_exports_body(0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_function_qualifier_flag_keeps_body_dependencies() -> Result<(), &'static str> {
+        use crate::inst_flags;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for (source, flag, comptime) in [
+                ("comptime fn f() {}", inst_flags::COMPTIME, true),
+                ("const fn f() {}", inst_flags::CONST, false),
+                ("async fn f() {}", inst_flags::ASYNC, false),
+            ] {
+                let mut file = guard(crate::lower_file(
+                    source.as_bytes(), Edition::Edition2024, crate::Extensions::ALL_BLAZE,
+                ).map_err(|_| "lower qualified function")?, alloc);
+                assert_eq!(super::comptime_qualifier(file.view(), 0), Some(comptime), "{source}");
+                let root = file.item_sig_range.first().ok_or("missing signature")?.start;
+                let flags = file.flags.get_mut(super::wide(root)).ok_or("missing function flags")?;
+                assert_ne!(*flags & flag, 0, "{source}");
+                *flags &= !flag;
+                assert_eq!(super::comptime_qualifier(file.view(), 0), None, "{source}");
+                assert!(file.view().item_exports_body(0), "{source}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn missing_comptime_parameter_flag_keeps_body_dependencies() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut file = guard(crate::lower_file(
+                b"fn f(comptime x: u32) {}", Edition::CURRENT, crate::Extensions::NONE,
+            ).map_err(|_| "lower comptime parameter")?, alloc);
+            assert_eq!(super::comptime_qualifier(file.view(), 0), Some(true));
+            let row = file.data.iter().position(|&data| data & 0xffff == u64::from(u16::from(super::K::PARAM)))
+                .ok_or("missing parameter")?;
+            *file.flags.get_mut(row).ok_or("missing parameter flags")? &= !crate::inst_flags::COMPTIME;
+            assert_eq!(super::comptime_qualifier(file.view(), 0), None);
+            assert!(file.view().item_exports_body(0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn split_payload_on_a_name_keeps_body_dependencies() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut file = guard(crate::lower_file(
+                b"fn f() {}", Edition::CURRENT, crate::Extensions::NONE,
+            ).map_err(|_| "lower ordinary function")?, alloc);
+            assert!(!file.view().item_exports_body(0));
+            let row = file.data.iter().position(|&data| data == u64::from(u16::from(super::K::IDENT)))
+                .ok_or("missing name token")?;
+            *file.data.get_mut(row).ok_or("missing name payload")? |= super::FLOAT_SPLIT;
+            assert_eq!(super::signature_nodes(file.view(), 0, |_, _, _| false), None);
+            assert!(file.view().item_exports_body(0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_parameter_or_signature_walk_keeps_body_dependencies() -> Result<(), &'static str> {
+        use super::K;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for (source, kind, qualified) in [
+                ("fn f(comptime x: u32) {}", K::PARAM_LIST, true),
+                ("fn f(x: u32) {}", K::PARAM, false),
+                ("fn f() -> u32 { 0 }", K::RET_TYPE, false),
+            ] {
+                let mut file = guard(crate::lower_file(
+                    source.as_bytes(), Edition::CURRENT, crate::Extensions::NONE,
+                ).map_err(|_| "lower function signature")?, alloc);
+                assert_eq!(super::comptime_qualifier(file.view(), 0), Some(qualified), "{source}");
+                assert_eq!(file.view().item_exports_body(0), qualified, "{source}");
+                let syntax = u64::from(u16::from(kind));
+                let row = file.item_sig_range.first().ok_or("missing signature")?.as_range()
+                    .find(|&row| file.data.get(row).is_some_and(|&data| data & 0xffff == syntax))
+                    .ok_or("missing signature subtree")?;
+                let packed = file.data.get_mut(row).ok_or("missing subtree size")?;
+                assert!(*packed >> 32 > 1);
+                *packed = syntax | (1u64 << 32);
+                assert_eq!(super::comptime_qualifier(file.view(), 0), None, "{source}");
+                assert!(file.view().item_exports_body(0), "{source}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_nested_signature_rows_keep_body_dependencies() -> Result<(), &'static str> {
+        use super::{K, ZirTag, signature_nodes};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut file = guard(crate::lower_file(
+                b"fn f<T>() {}", Edition::CURRENT, crate::Extensions::NONE,
+            ).map_err(|_| "lower generic function")?, alloc);
+            let signature = file.item_sig_range.first().ok_or("missing signature")?;
+            let row = signature.as_range().find(|&inst| file.data.get(inst)
+                .is_some_and(|&data| data & 0xffff == u64::from(u16::from(K::TYPE_PARAM))))
+                .ok_or("missing nested type parameter")?;
+            let generic = |view: ZirView<'_>| signature_nodes(view, 0, |_, _, kind| kind == K::TYPE_PARAM);
+            let damaged = |view: ZirView<'_>| {
+                assert_eq!(generic(view), None);
+                assert!(view.item_exports_body(0));
+            };
+            let view = file.view();
+            assert_eq!(generic(view), Some(true));
+            assert!(view.item_exports_body(0));
+            let mut short = view;
+            short.inst_span_delta = view.inst_span_delta.get(..row.checked_mul(2)
+                .and_then(|n| n.checked_add(1)).ok_or("span offset overflow")?).ok_or("missing span")?;
+            damaged(short);
+            short = view;
+            short.flags = view.flags.get(..row).ok_or("missing flags")?;
+            damaged(short);
+            short = view;
+            short.data = view.data.get(..row).ok_or("missing kind")?;
+            damaged(short);
+            short = view;
+            short.inst_tokens = view.inst_tokens.get(..row).ok_or("missing tokens")?;
+            damaged(short);
+            short = view;
+            short.inst_item = view.inst_item.get(..row).ok_or("missing owner")?;
+            damaged(short);
+            short = view;
+            short.tags = view.tags.get(..row).ok_or("missing tags")?;
+            damaged(short);
+
+            let packed = *file.data.get(row).ok_or("missing type parameter")?;
+            for size in [0, u32::MAX] {
+                *file.data.get_mut(row).ok_or("missing size")? = (packed & 0xffff) | (u64::from(size) << 32);
+                damaged(file.view());
+            }
+            *file.data.get_mut(row).ok_or("missing size")? = packed;
+            assert_eq!(ZirTag::from_byte(u8::MAX), None);
+            *file.tags.get_mut(row).ok_or("missing tag")? = u8::MAX;
+            damaged(file.view());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_duplicate_qualifier_keeps_body_dependencies() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let file = guard(crate::lower_file(
+                b"ghost proof fn f() {}", Edition::Edition2024, crate::Extensions::ALL_BLAZE,
+            ).map_err(|_| "lower recovered function")?, alloc);
+            let view = file.view();
+            assert_eq!(view.item_kind, &[crate::ItemKind::Fn.byte()]);
+            assert_eq!(super::generator_header(view, 0), None);
+            assert!(view.item_exports_body(0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn header_subtrees_cannot_hide_qualifiers() -> Result<(), &'static str> {
+        use super::K;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for (source, kind, generator) in [
+                ("pub gen fn f() {}", K::VISIBILITY, true),
+                ("pub(crate) gen fn f() {}", K::VISIBILITY, true),
+                ("#[inline] gen fn f() {}", K::ATTR, true),
+                ("extern fn f() {}", K::ABI, false),
+                ("extern \"C\" fn f() {}", K::ABI, false),
+            ] {
+                let mut file = guard(crate::lower_file(
+                    source.as_bytes(), Edition::Edition2024, crate::Extensions::NONE,
+                ).map_err(|_| "lower function")?, alloc);
+                assert_eq!(super::generator_header(file.view(), 0), Some(generator), "{source}");
+                assert_eq!(file.view().item_exports_body(0), generator, "{source}");
+                let syntax = u64::from(u16::from(kind));
+                let signature = file.item_sig_range.first().ok_or("missing function")?;
+                let row = signature.as_range().nth(1).ok_or("missing decoration")?;
+                let packed = *file.data.get(row).ok_or("missing subtree size")?;
+                assert_eq!(packed & 0xffff, syntax);
+                *file.data.get_mut(row).ok_or("missing decoration")? = syntax | (1u64 << 32);
+                assert_eq!(super::generator_header(file.view(), 0), None, "{source}");
+                *file.data.get_mut(row).ok_or("missing decoration")? =
+                    packed.checked_add(1u64 << 32).ok_or("size overflow")?;
+                assert_eq!(super::generator_header(file.view(), 0), None, "{source}");
+                let tokens = file.inst_tokens.get_mut(row).ok_or("missing decoration span")?;
+                tokens.end = tokens.end.checked_add(1).ok_or("span overflow")?;
+                assert_eq!(super::generator_header(file.view(), 0), None, "{source}");
+                assert!(file.view().item_exports_body(0), "{source}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_unit_fn_token_can_end_a_source_header() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut file = guard(crate::lower_file(
+                b"fn f() {}", Edition::Edition2024, crate::Extensions::NONE,
+            ).map_err(|_| "lower function")?, alloc);
+            let keyword = file.tags.iter().position(|&tag| tag == crate::ZirTag::Token.byte())
+                .ok_or("missing fn token")?;
+            assert_eq!(super::generator_header(file.view(), 0), Some(false));
+            assert!(!file.view().item_exports_body(0));
+            let token = *file.inst_tokens.get(keyword).ok_or("missing token range")?;
+            *file.inst_tokens.get_mut(keyword).ok_or("missing token range")? = RangeU32 {
+                start: token.start, end: token.end.checked_add(1).ok_or("token range overflow")?,
+            };
+            assert_eq!(super::generator_header(file.view(), 0), None);
+            *file.inst_tokens.get_mut(keyword).ok_or("missing token range")? = token;
+            *file.data.get_mut(keyword).ok_or("missing fn data")? |= 1u64 << 32;
+            assert_eq!(super::generator_header(file.view(), 0), None);
+            *file.tags.get_mut(keyword).ok_or("missing fn tag")? = crate::ZirTag::Syntax.byte();
+            *file.flags.get_mut(keyword).ok_or("missing fn flags")? = 0;
+            assert_eq!(super::generator_header(file.view(), 0), None);
+            assert!(file.view().item_exports_body(0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn truncated_source_function_header_keeps_body_dependencies() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let file = guard(crate::lower_file(
+                b"impl S { fn f() {} }", Edition::Edition2024, crate::Extensions::NONE,
+            ).map_err(|_| "lower associated function")?, alloc);
+            let mut view = file.view();
+            assert!(!view.item_exports_body(1));
+            let [owner, method] = view.item_sig_range else { return Err("expected impl and method") };
+            let ranges = [*owner, RangeU32 {
+                start: method.start,
+                end: method.start.checked_add(1).ok_or("method range overflow")?,
+            }];
+            view.item_sig_range = &ranges;
+            assert!(view.item_exports_body(1));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn expansion_fingerprints_follow_parent_marks_and_ignore_context_numbers() -> Result<(), std::string::String> {
         let alloc = blaze_own::testing::heap().alloc();
         with alloc = alloc {
@@ -1062,6 +1663,7 @@ mod tests {
             for (before, after) in [
                 ("async fn f() { a(); }", "async fn f() { b(); }"),
                 ("gen fn f() -> u8 { yield 1; }", "gen fn f() -> u8 { yield 2; }"),
+                ("gen unsafe fn f() -> u8 { yield 1; }", "gen unsafe fn f() -> u8 { yield 2; }"),
                 ("async gen fn f() -> u8 { yield 1; }", "async gen fn f() -> u8 { yield 2; }"),
             ] {
                 let old = guard(ZirFile::parse(before)?, alloc);

@@ -43,10 +43,11 @@ pub use edition::{
 };
 
 pub use crate::{
+    grammar::valid_fn_decoration,
     input::{FRAGMENT, Input, JOINT, MissingToken, Tokens, WordRefused, token_word, word, word_kind},
     lexed_str::LexedStr,
     outline::lazy_block_len,
-    output::{OutlineStep, Output, Step},
+    output::{FnQualifier, OutlineStep, Output, Step},
     shortcuts::{Joiner, Joins, OutlineStrStep, StrStep, TreeSink, has_blank_line},
     sink::{Done, Message, Sink},
     split::{ChunkPar, SerialChunkPar, split_top_level_chunks},
@@ -336,6 +337,11 @@ impl Reparser {
     /// alone with [`Output::into_first_node`].
     pub fn top_level_item() -> Reparser {
         Reparser(grammar::top_level_item)
+    }
+
+    /// One associated item inside an impl's `comptime for` block.
+    pub fn comptime_for_item() -> Reparser {
+        Reparser(grammar::comptime_for_item)
     }
 
     /// One associated item of a `trait` block, parsed as `trait_item_list` parses it (so Rust

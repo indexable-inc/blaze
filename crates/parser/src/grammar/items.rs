@@ -6,7 +6,7 @@ mod use_item;
 pub(crate) use self::{
     adt::{record_field_list, variant_list},
     expressions::{match_arm_list, record_expr_field_list},
-    traits::{trait_item, trait_item_list},
+    traits::{impl_item, trait_item, trait_item_list},
     use_item::use_tree_list,
 };
 use super::{
@@ -19,11 +19,11 @@ use crate::SyntaxKind::{
     self, ARRAY_EXPR, ASYNC_KW, AUTO_KW, BANG, BLOCK_EXPR, BUILTIN_KW, COLON, COLON2, COMMA,
     COMPTIME_KW, CONST_KW, CRATE_KW, DEFAULT_KW, DOT2, ENUM_KW, EOF, EQ, ERROR, EXTERN_BLOCK,
     EXTERN_CRATE, EXTERN_ITEM_LIST, EXTERN_KW, FAT_ARROW, FINAL_KW, FN, FN_KW, FOR_EXPR, FOR_KW,
-    GEN_KW, GHOST_KW, GLOBAL_ASM_KW, IDENT, IF_KW, IMPL_KW, IMPL_RESTRICTION, IN_KW, ITEM_LIST,
+    GEN_KW, GLOBAL_ASM_KW, IDENT, IF_KW, IMPL_KW, IMPL_RESTRICTION, IN_KW, ITEM_LIST,
     LAZY_BODY, LET_KW, L_ANGLE, L_BRACK, L_CURLY, L_PAREN, MACHINE_DEF, MACHINE_KW, MACHINE_STATE,
     MACHINE_TRANSITION, MACRO_CALL, MACRO_DEF, MACRO_KW, MACRO_RULES, MACRO_RULES_KW, MINUS, MODULE,
-    MOD_KW, MOVE_KW, MUT_KW, ON_KW, PIPE, PIPE2, POUND, PROOF_KW, PUB_KW, R_ANGLE, R_BRACK, R_CURLY,
-    R_PAREN, SAFE_KW, SELF_KW, SEMICOLON, SPEC_KW, STATE_KW, STATIC_KW, STRUCT_KW, SUPER_KW,
+    MOD_KW, MOVE_KW, MUT_KW, ON_KW, PIPE, PIPE2, POUND, PUB_KW, R_ANGLE, R_BRACK, R_CURLY,
+    R_PAREN, SAFE_KW, SELF_KW, SEMICOLON, STATE_KW, STATIC_KW, STRUCT_KW, SUPER_KW,
     THIN_ARROW, TOKEN_TREE, TRAIT_KW, TUPLE_PAT, TYPE_ALIAS, TYPE_KW, UNDERSCORE, UNION_KW,
     UNSAFE_KW, USE_KW, USING_CLAUSE, USING_KW, USING_PARAM, WHERE_KW,
 };
@@ -168,6 +168,30 @@ fn item_or_macro_here<S: Sink>(
     }
 }
 
+/// Distinguish a restriction from an impl whose type starts with parentheses.
+pub(super) fn opt_impl_restriction<S: Sink>(p: &mut Parser<'_, S>) -> bool {
+    // test impl_restrictions
+    // pub impl(crate) unsafe trait Foo {}
+    // impl(in super::bar) trait Bar {}
+    // impl () {}
+    // impl (i32) {}
+    if !p.at(IMPL_KW) || p.nth(1) != L_PAREN {
+        return false;
+    }
+    if p.nth(2) != IN_KW
+        && !(matches!(p.nth(2), CRATE_KW | SUPER_KW | SELF_KW) && p.nth(3) == R_PAREN)
+    {
+        return false;
+    }
+    let m = p.start();
+    p.bump(IMPL_KW);
+    if !opt_visibility_inner(p, false) {
+        p.error("expected an impl restriction");
+    }
+    m.complete(p, IMPL_RESTRICTION);
+    true
+}
+
 /// Try to parse an item, completing `m` in case of success.
 pub(super) fn opt_item<S: Sink>(
     p: &mut Parser<'_, S>,
@@ -184,27 +208,8 @@ pub(super) fn opt_item<S: Sink>(
         Err(m) => m,
     };
 
-    let mut has_mods = false;
+    let mut has_mods = opt_impl_restriction(p);
     let mut has_extern = false;
-
-    if p.at(IMPL_KW)
-        && p.nth(1) == L_PAREN
-        && ((matches!(p.nth(2), CRATE_KW | SUPER_KW | SELF_KW) && p.nth(3) == R_PAREN)
-            || p.nth(2) == IN_KW)
-    {
-        // test impl_restrictions
-        // pub impl(crate) unsafe trait Foo {}
-        // impl(in super::bar) trait Bar {}
-        // impl () {}
-        // impl (i32) {}
-        let m = p.start();
-        p.bump(IMPL_KW);
-        if !opt_visibility_inner(p, false) {
-            p.error("expected an impl restriction");
-        }
-        m.complete(p, IMPL_RESTRICTION);
-        has_mods = true;
-    }
 
     // A const closure (`const move |x| ..`, `const || ..`) is an expression, not an item.
     if at_const_closure(p) {
@@ -703,8 +708,8 @@ fn eat_fn_contextual_mods<S: Sink>(
         return;
     }
     *has_mods = true;
-    while let Some(kind) = p.contextual_fn_modifier(0) {
-        let qualifier = matches!(kind, GHOST_KW | SPEC_KW | PROOF_KW);
+    while let Some((kind, modifier)) = p.contextual_fn_modifier(0) {
+        let qualifier = modifier.is_verification();
         if qualifier && *has_qualifier {
             p.err_and_bump("expected at most one verification qualifier (`ghost`, `spec` or `proof`)");
         } else {

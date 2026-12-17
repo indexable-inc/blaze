@@ -221,6 +221,11 @@ pub(crate) fn top_level_item<S: Sink>(p: &mut Parser<'_, S>) {
     items::item_or_macro(p, false, true, false);
 }
 
+/// One isolated associated item with the name interpolation of a `comptime for` block.
+pub(crate) fn comptime_for_item<S: Sink>(p: &mut Parser<'_, S>) {
+    p.with_comptime_for(|p| items::impl_item(p, false));
+}
+
 /// One trait item in isolation, with no enclosing brace to preserve during recovery.
 pub(crate) fn trait_item<S: Sink>(p: &mut Parser<'_, S>) {
     items::trait_item(p, false);
@@ -289,6 +294,41 @@ impl BlockLike {
 }
 
 const VISIBILITY_FIRST: TokenSet = TokenSet::new(&[PUB_KW]);
+
+/// Check that a skipped function header node covers exactly one decoration.
+/// Attribute contents are opaque, but their delimiters must balance.
+pub fn valid_fn_decoration(kind: SyntaxKind, edition: crate::Edition, text: &str) -> bool {
+    use crate::SyntaxKind::{
+        ATTR, DOC_COMMENT, IMPL_RESTRICTION, INNER_DOC_COMMENT, OUTER_DOC_COMMENT, POUND, R_BRACK,
+    };
+
+    if kind == DOC_COMMENT {
+        return matches!(
+            crate::LexedStr::single_token(edition, text),
+            Some((OUTER_DOC_COMMENT | INNER_DOC_COMMENT, None))
+        );
+    }
+    let lexed = crate::LexedStr::new(edition, text);
+    if lexed.errors().next().is_some() {
+        return false;
+    }
+    let input = lexed.to_input(edition);
+    let mut p = Parser::new_fragment(input.tokens());
+    let parsed = if kind == ATTR {
+        if !p.eat(POUND) || !p.at(L_BRACK) || matches!(p.nth(1), R_BRACK | EOF) {
+            return false;
+        }
+        items::token_tree(&mut p);
+        true
+    } else if kind == VISIBILITY {
+        opt_visibility(&mut p, false)
+    } else if kind == IMPL_RESTRICTION {
+        items::opt_impl_restriction(&mut p)
+    } else {
+        false
+    };
+    parsed && p.at(EOF) && p.finish().1.is_empty()
+}
 
 fn opt_visibility<S: Sink>(p: &mut Parser<'_, S>, in_tuple_field: bool) -> bool {
     if !p.at(PUB_KW) {

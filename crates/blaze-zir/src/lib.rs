@@ -54,6 +54,7 @@ pub use blaze_tokens::{Ctx, CtxNode, NodeRow};
 pub use bp_tree::{BpTree, BpTreeBuilder, BpTreeError, BpTreeView};
 pub use comptime::{
     ComptimeTypeCall, ZirComptimeForBlock, ZirComptimeForTemplateItem, expand_impl_for_to_slab,
+    expand_impl_for_to_slab_with_verification,
     extract_comptime_for_blocks, extract_comptime_for_template_items, extract_comptime_type_alias,
     extract_explicit_impl_items, extract_impl_receiver_name, struct_repr_to_zir_metadata,
     synthesize_struct_slab, synthesized_item_detail_text,
