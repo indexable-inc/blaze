@@ -17,7 +17,7 @@ use blaze_expand::{
 };
 use blaze_ids::ContentId;
 use blaze_own::{Alloc, DropWith, FixedString, cap};
-use blaze_surface::Edition;
+use blaze_surface::{CrateItemKey, Edition};
 
 use crate::body::expand::{BodyCall, BodyOut, CallInput, Expand, Expansion, InputMarks, LocalForm, LocalMacro, MacroLookupError};
 use crate::scratch::{Guarded, guard, string, vector};
@@ -1048,6 +1048,10 @@ impl<C: ExpandCx> ExpandCx for BodyCx<'_, '_, '_, C> {
 
     fn blaze_edition(&self) -> Option<blaze_expand::BlazeEdition> {
         self.host.blaze_edition()
+    }
+
+    fn allows_library_macros(&self, krate: CrateItemKey) -> bool {
+        self.host.allows_library_macros(krate)
     }
 
     fn include(&self, path: &str, how: blaze_expand::IncludeAs) -> Result<blaze_expand::Included<'_>, blaze_expand::HostError> {
