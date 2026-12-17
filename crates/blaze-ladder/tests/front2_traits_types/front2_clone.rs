@@ -304,7 +304,7 @@ fn unit_struct_patterns_through_front2() {
         let right = match (&got, want) {
             (Ok(b), Ok(w)) => *b == w,
             (Err(e), Err(())) => e.contains("PatternShadows"),
-            _ => false,
+            (Ok(_), Err(())) | (Err(_), Ok(_)) => false,
         };
         if !right {
             outcomes.push(line);

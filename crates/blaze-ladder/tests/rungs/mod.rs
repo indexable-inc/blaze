@@ -58,8 +58,8 @@ pub fn wanted(dir: &Path) -> (Want, Vec<u8>) {
     let first = lines.next().and_then(|l| std::str::from_utf8(l).ok()).map(str::trim).unwrap_or("");
     let want = match (first.strip_prefix("status "), first.strip_prefix("panicked ")) {
         (Some(n), _) => Want::Status(n.trim().parse().expect("line 1: `status <n>` with n of 0..=255")),
-        (_, Some(path)) if !path.trim().is_empty() => Want::Panicked(path.trim().to_string()),
-        _ => panic!("line 1 of {}: `status <n>` or `panicked <fn path>`", dir.display()),
+        (None, Some(path)) if !path.trim().is_empty() => Want::Panicked(path.trim().to_string()),
+        (None, Some(_) | None) => panic!("line 1 of {}: `status <n>` or `panicked <fn path>`", dir.display()),
     };
     assert_eq!(lines.next(), Some(&b"stdout"[..]), "line 2 of {}: `stdout`", dir.display());
     (want, lines.next().unwrap_or(&[]).to_vec())

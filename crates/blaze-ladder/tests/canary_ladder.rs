@@ -64,7 +64,7 @@ fn solve_std_library() -> Result<&'static Library<'static>, String> {
         Ok(blaze_home) if !blaze_home.is_empty() => {
             format!("{blaze_home}/{}", blaze_paths::home::names::TOOLCHAIN)
         }
-        _ => {
+        Ok(_) | Err(_) => {
             let home = std::env::var(blaze_paths::env_vars::HOME)
                 .map_err(|e| format!("HOME is not set: {e}"))?;
             format!("{home}/{}", blaze_paths::home::TOOLCHAIN)

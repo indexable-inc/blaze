@@ -460,7 +460,7 @@ fn check<'n, S: BodySource<'n>>(world: &mut ProjectWorld<'n, S>, provider: Provi
                         assert_eq!(shown.as_deref(), Some("STRINGS"));
                         "MISSING_BYTES"
                     }
-                    _ => unreachable!(),
+                    Case::Valid | Case::Longer | Case::MissingInput => unreachable!(),
                 };
                 assert_eq!(needed, owner);
                 assert!(diags.iter().any(|(code, _, _)| code.code() == "E0425"), "{label} {name}: {error}");

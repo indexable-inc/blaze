@@ -222,15 +222,13 @@ fn reach(label: &str, main: &str) {
                     if !seen.insert(t) {
                         continue;
                     }
-                    if let Some(&(sk, sg)) = at.get(&t)
-                        && !reached[sk][sg]
-                    {
-                        reached[sk][sg] = true;
-                        todo.push_back((sk, sg));
+                    if let Some(&(sk, sg)) = at.get(&t) {
+                        if !reached[sk][sg] {
+                            reached[sk][sg] = true;
+                            todo.push_back((sk, sg));
+                        }
                     }
-                    if let Some(sk) = names.crate_of(t)
-                        && let Some(r) = all[sk].done.get(&t)
-                    {
+                    if let Some(r) = names.crate_of(t).and_then(|sk| all[sk].done.get(&t)) {
                         walk.extend(r.scope.globs.iter().map(|e| e.source.key));
                     }
                 }
@@ -283,9 +281,7 @@ fn reach(label: &str, main: &str) {
     let mut rows: Vec<Row> = Vec::new();
     for (k, c) in all.iter().enumerate() {
         let mut row = Row { name: c.name.to_string(), modules: c.done.len(), groups: c.groups.len(), ..Row::default() };
-        if k != root
-            && let Some(lazy) = lazy.as_ref()
-        {
+        if let Some(lazy) = lazy.as_ref().filter(|_| k != root) {
             let got = &lazy.demanded[k];
             row.on_demand = got.groups.len();
             row.walks = lazy.walks[k];
@@ -296,7 +292,7 @@ fn reach(label: &str, main: &str) {
                             row.outside += 1;
                         }
                     }
-                    _ => mismatched.push(format!("{}: {:?}", c.name, c.path_of(grp.members[0]))),
+                    Some(_) | None => mismatched.push(format!("{}: {:?}", c.name, c.path_of(grp.members[0]))),
                 }
             }
         }

@@ -1,7 +1,7 @@
 {
   "crate": "blaze-ladder",
-  "status": "dirty",
-  "wave": 5,
+  "status": "clean",
+  "wave": 6,
   "last_pr": 4029,
   "fixed": [
     {
@@ -177,23 +177,13 @@
       ]
     }
   ],
-  "open": [
-    {
-      "severity": "P1",
-      "summary": "Safe hosted runs accept an arbitrary NonNull<c_void> with no proof that the host table and its backing state remain live. Migrate the hosted caller and run APIs together to a borrowed host capability.",
-      "files": [
-        "crates/blaze-ladder/src/run.rs",
-        "crates/blaze-ladder/tests/ladder_rungs/hosted.rs"
-      ],
-      "blocked_by": null
-    }
-  ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [
       "crates/blaze-ladder/src/toolchain_image.rs (self-contained #![blaze::sans_io] #![forbid(unsafe_code)] BZTI01 pre-compiled toolchain image codec candidate for a dedicated blaze-toolchain-image sub-crate)"
     ],
-    "notes": "H169 (#4029) closes the two P2 follow-ups (NamesSource::traits_exported removal, front2/locals.rs #![forbid(unsafe_code)] and tls_index/place/trap/stub/argv hardening). One cross-file P1 remains for hosted run NonNull<c_void> lifetime coupling with tests/ladder_rungs/hosted.rs. The BZTI01 codec remains a candidate for extraction."
+    "notes": "H197 closes the hosted-run P1 in run.rs and tests/ladder_rungs/hosted.rs. The BZTI01 codec remains a candidate for extraction."
   },
   "conclusions": [
     "body_ids::record_key and code_records::code_key share KEY_DOMAIN v4 hash_builder_with_producer (#3874).",
@@ -202,6 +192,10 @@
     "front2 calls caller-aware traits_exported_for, HeldBody::cut body_macro_path, explicit ModuleOrigin::AnonBlock, cfg-aware Wasm import attrs (#3928), and threads ScopedBy::with_owner with block-local macro preservation for anonymous constants and signature/member type macros (#4000).",
     "export_lto_all::has_wide_abi_args shares blaze_emit::opt::abi::count_sig_arg_classes (i128/u128 = 2 GPRs), vtable slot indexing/placement uses canonical blaze_lir::VtableSlotOffset/VtableMethodOffset, and front2/consts::int_of validates ConstRecord::init_masks (#4000).",
     "H169 (#4029) removed NamesSource::traits_exported and its default lookup (all six impls supply traits_exported_for), replaced the front2/locals.rs raw arena with frame-backed storage under #![forbid(unsafe_code)], made raw placement/trap/stub/TLS-key boundaries unsafe with explicit caller obligations, guarded Argv::c with CArgsGuard, and checked layout/row/symbol/offset bounds plus finite-enum dispatch.",
-    "H169 source audit found no external NamesSource implementations or calls to the removed method or tls_index::create_key. Local-item data can outlive scratch maps and is retained until the command frame is released. The four precise capture sites still exclude shorter borrows. Compilation and runtime tests were outside this lane."
+    "H169 source audit found no external NamesSource implementations or calls to the removed method or tls_index::create_key. Local-item data can outlive scratch maps and is retained until the command frame is released. The four precise capture sites still exclude shorter borrows. Compilation and runtime tests were outside this lane.",
+    "H197 P1: run, run_built, ran_built and Given now carry HostTable<'a>. Its unsafe constructor borrows the wire table and its owner together. Only the hosted rung supplies a table. ran_built_given borrows the capability while selecting the entry.",
+    "H197 (#4006 adoption): SurfaceNames resolves owner cuts and surface_of keys and walks the same PlacedBodyAt slice. Body lowering tracks the physical origin of package and generated OUT_DIR token includes by expansion parent for nested relative reads, eager file!(), line!() and column!() queries, and outside-package findings. Solved held bodies use checked physical slices. The record-backed regression covers nested and sibling reads. Bootstrap is separate.",
+    "H197 (#4014 adoption): heads preserves repr(u128) bit patterns through u128::MAX and checks unsigned successors and duplicate diagnostics. VerifiedAbiProjection remains deferred because poly_arg_info receives a generic LayoutArch::Other table and ArgInfo::from_layout has no target ABI or LayoutId.",
+    "H197 audited 347 test files, removed harness let chains and finite-enum catch-alls, consolidated owned pipe descriptors, checked witness thunk signatures and counter pointer provenance, and documented allocator and JIT safety. The rung capture guard flushes stdout and restores fd 1 before closing the saved descriptor and pipe ends on both return and panic unwind. Intentional compiler input strings retain precise capture and lint syntax. Source review only, with no compilation or test execution."
   ]
 }

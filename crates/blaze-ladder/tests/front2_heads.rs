@@ -518,7 +518,7 @@ fn census_crate<'n>(names: &'n Names<'n>, front: &mut Front2<'n>, krate: usize, 
             let text = match (base_text(names, x), x.range) {
                 (Some(t), Some(rg)) if rg.end == 0 => format!("(no range; item: {})", short(t, 60)),
                 (Some(t), Some(rg)) => t.get(rg.start as usize..rg.end as usize).map_or_else(|| format!("(range {}..{} past the item's text)", rg.start, rg.end), |s| format!("`{}`", short(s, 80))),
-                _ => "(no range)".to_string(),
+                (None, _) | (Some(_), None) => "(no range)".to_string(),
             };
             slot.2.push(format!("{} [{}] at {}: {text}", r.path, r.kind, r.at));
         }

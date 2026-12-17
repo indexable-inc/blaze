@@ -40,6 +40,10 @@ pub struct BodyPlace<'p> {
 pub fn body_place<'p, 'n: 'p, S: NamesSource<'n>>(
     names: S, krate: usize, item: LibKey, len: usize, calling: impl FnOnce() -> Option<&'p str>,
 ) -> Option<BodyPlace<'p>> {
+    if let Some(loc) = super::body_host::included_body(names, krate, item) {
+        let from = names.solved()?.crates().get(krate)?.files.get(loc.file as usize)?.path;
+        return Some(BodyPlace { from, start: loc.offset, len: u32::try_from(len).ok()? });
+    }
     let place = names.place_of(item)?;
     if place.krate != krate {
         return None;
@@ -88,7 +92,8 @@ pub fn file_body_left_reads(sources: &dyn BodySources, krate: usize, body: Optio
 /// `None`: the body has no file, and its host refused every include (`HostAsk::Include`):
 /// nothing to tell.
 pub fn file_body_left_includes<'p>(
-    sources: &dyn BodySources, krate: usize, body: Option<BodyPlace<'_>>, calling: impl Fn() -> Option<&'p str>, calls: &[CallReads<'_>], reads: &Reads<'_>,
+    sources: &dyn BodySources, krate: usize, body: Option<BodyPlace<'_>>, calling: impl Fn() -> Option<&'p str>,
+    included: &blaze_hash::cap::Map<u32, (&str, u32)>, calls: &[CallReads<'_>], reads: &Reads<'_>,
     alloc: Alloc<'_>,
 ) -> u32 {
     use blaze_expand::ReadKind;
@@ -113,7 +118,16 @@ pub fn file_body_left_includes<'p>(
             if !matches!(read.answer, blaze_expand::ReadAnswer::Digest(_)) {
                 continue;
             }
-            let Some(calling) = calling() else { return filed };
+            // An include in a token expansion is relative to that expansion's
+            // physical file, even when its caller is in another package.
+            let nested = c.at.and_then(|range| included.get(&range.start).copied());
+            let (from, at, calling) = match nested {
+                Some((path, byte)) => (path, byte, path),
+                None => {
+                    let Some(path) = calling() else { return filed };
+                    (from, at, path)
+                }
+            };
             let Some(place) = blaze_scope::include_place::include_place(package, seen, calling, reads.subject(read), alloc) else { continue };
             if place.outside_package {
                 sources.left_package(krate, blaze_scope::include_place::LeftPackage { from, at, call: c.path.as_str(), shape: c.shape, path: &place.path });

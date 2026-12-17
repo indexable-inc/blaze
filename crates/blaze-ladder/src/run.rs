@@ -1651,26 +1651,46 @@ pub struct NewFront<'a> {
     pub overflow: OverflowChecks,
 }
 
+/// A single hosted entry call borrows both the wire table and its callback state.
+#[derive(Debug)]
+pub struct HostTable<'a> {
+    raw: NonNull<c_void>,
+    _borrow: core::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> HostTable<'a> {
+    /// Erase the host types at the wire ABI boundary.
+    ///
+    /// # Safety
+    /// `table` must be a compatible bstd `wire::HostTable` for `owner`. Its callbacks,
+    /// state and exchange buffer must remain valid at stable addresses for 'a.
+    /// Reserve the exchange buffer for this run and ensure all guest access ends
+    /// before the entry returns, including on traps and on other threads.
+    pub unsafe fn new<T, H>(table: &'a T, _owner: &'a H) -> Self {
+        Self { raw: NonNull::from(table).cast(), _borrow: core::marker::PhantomData }
+    }
+}
+
 /// Runs the program of `files` (crate root `root`, package `new`) in this process: its status.
 /// `host` is the host's table (bstd's `wire::HostTable`, built by bstd's `Hosting`): a program
 /// that starts at bstd's hosted entry is called with it, and refused without one; any other
 /// program does not read it.
 /// `alloc` holds what the run keeps past the program (a trap's names): the caller's.
-pub fn run(files: &[SourceFile<'_>], root: &str, host: Option<NonNull<c_void>>, new: NewFront<'_>, alloc: blaze_own::SharedAlloc<'static>) -> Result<u8, RunError> {
+pub fn run(files: &[SourceFile<'_>], root: &str, host: Option<HostTable<'_>>, new: NewFront<'_>, alloc: blaze_own::SharedAlloc<'static>) -> Result<u8, RunError> {
     let built = build_new(files, root, new, alloc.local())?;
     run_built(built, host, alloc)
 }
 
 /// The last stage of [`run`]: `built` placed in this process and its entry called; the
 /// program's status.
-pub fn run_built(built: Built, host: Option<NonNull<c_void>>, alloc: blaze_own::SharedAlloc<'static>) -> Result<u8, RunError> {
+pub fn run_built(built: Built, host: Option<HostTable<'_>>, alloc: blaze_own::SharedAlloc<'static>) -> Result<u8, RunError> {
     ran_built(built, host, alloc).map(|ran| ran.status)
 }
 
 /// [`run_built`], with the count of instances not built; a called stub is
 /// [`RunError::NotBuilt`] with that instance's refusal. A trap's names are kept in `alloc`, the
 /// caller's (D102: no allocator is fetched here).
-pub fn ran_built(built: Built, host: Option<NonNull<c_void>>, alloc: blaze_own::SharedAlloc<'static>) -> Result<Ran, RunError> {
+pub fn ran_built(built: Built, host: Option<HostTable<'_>>, alloc: blaze_own::SharedAlloc<'static>) -> Result<Ran, RunError> {
     ran_built_given(built, Given { host, args: None }, alloc)
 }
 
@@ -1682,21 +1702,21 @@ pub fn ran_built(built: Built, host: Option<NonNull<c_void>>, alloc: blaze_own::
 #[derive(Debug)]
 pub struct Given<'a> {
     /// bstd's `wire::HostTable`, alive until the run returns (the caller holds its `Hosting`).
-    pub host: Option<NonNull<c_void>>,
+    pub host: Option<HostTable<'a>>,
     /// Keeps the program's argument storage borrowed through the entry call.
     pub args: Option<crate::argv::CArgsGuard<'a>>,
 }
 
 /// [`ran_built`], given the host's table and the command line ([`Given`]).
 pub fn ran_built_given(mut built: Built, given: Given<'_>, alloc: blaze_own::SharedAlloc<'static>) -> Result<Ran, RunError> {
-    let entry = match (built.start, given.host, given.args.as_deref().copied()) {
+    let entry = match (built.start, given.host.as_ref(), given.args.as_deref().copied()) {
         // L1b: a Rust-edition program never runs inside blaze's process (its `process::exit`
         // would end blaze, and its argv would be blaze's own): run.md piece 6. `blaze run`
         // decides that before building ([`entry_start`]) and never hands one here; a caller
         // that does is refused by name, never placed.
         (Start::Plain(Entry::CMainShim), _, _) => return Err(RunError::OwnProcess { start: built.start_fn }),
         (Start::Plain(entry), _, _) => entry,
-        (Start::Hosted, Some(table), _) => Entry::Hosted(table),
+        (Start::Hosted, Some(table), _) => Entry::Hosted(table.raw),
         (Start::Hosted, None, _) => return Err(RunError::NoHost { start: built.start_fn }),
         (Start::Main, _, Some(args)) => Entry::Main(args),
         (Start::Main, _, None) => return Err(RunError::NoArgs { start: built.start_fn }),

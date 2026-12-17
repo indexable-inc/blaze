@@ -1650,9 +1650,7 @@ impl blaze_ladder::code_records::CodeStore for OnlyEntry<'_, '_> {
         self.extra.put(class, key, bytes)
     }
     fn pointed(&self, key: blaze_ladder::code_records::CodeKey) -> Result<Option<blaze_ladder::code_records::CodeKey>, blaze_ladder::code_records::StoreError> {
-        if let Some(target) = self.seed.pointed(key)?
-            && target == self.keep
-        {
+        if let Some(target) = self.seed.pointed(key)?.filter(|target| *target == self.keep) {
             return Ok(Some(target));
         }
         self.extra.pointed(key)

@@ -5,10 +5,8 @@
 
 use super::rungs;
 
-use core::ffi::c_void;
-use core::ptr::NonNull;
-
 use blaze_ladder::refusal::SourceFile;
+use blaze_ladder::run::HostTable;
 use bstd::hosting::{Call, Hold, Holding, Hosting};
 use bstd::io::Io;
 
@@ -28,7 +26,10 @@ fn every_hosted_rung_writes_its_expected_output_through_the_table() {
         let shared = blaze_own::testing::heap().shared();
         let hosting = Hosting::holding(Io::sim(1), Vec::new(), Vec::new(), 4096, Holding::of(Hold::Record), shared);
         let table = hosting.table();
-        let host = NonNull::from(&table).cast::<c_void>();
+        // SAFETY: Hosting built this wire table from its own boxed state. Only
+        // this synchronous rung uses the exchange buffer. It writes stdout
+        // and returns without starting threads or retaining the table.
+        let host = unsafe { HostTable::new(&table, &*hosting) };
         let edition = rungs::x::edition_of(&dir);
         let shelf = rungs::x::on_shelf(&edition).then(rungs::x::shelf);
         let new = blaze_ladder::run::NewFront { package: "ladder", edition: &edition, shelf: shelf.as_deref(), overflow: rungs::x::overflow_of(&dir) };

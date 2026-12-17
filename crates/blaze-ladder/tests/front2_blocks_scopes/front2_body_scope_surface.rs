@@ -23,7 +23,7 @@ use blaze_scope::prepares::Prepares;
 use blaze_scope::resolve::{BodyDeps, CrateInput, Names, SourceTexts, resolve_crates};
 use blaze_scope::surface::{BlockScopes, BodyAt, Plant};
 use blaze_scope::task::{Par, Serial};
-use blaze_surface::Range;
+use blaze_surface::{Namespace, PathKind, Range};
 
 /// The library: `emits_impl!` writes an impl (through its `$crate` callee), `plain!` an
 /// expression. The callee is called with braces: an item-position call needs no `;` that way,
@@ -154,7 +154,11 @@ fn oracle(modules: &'static Names<'static>, bodies: &'static Names<'static>, cra
     let (c_mod, c_bod) = (modules.crates()[0], bodies.crates()[0]);
     let root = bodies.root(0);
     let spans = [line_of(USER, "pub fn g"), line_of(USER, "pub fn h")];
-    let at = [BodyAt { range: spans[0], module: root }, BodyAt { range: spans[1], module: root }];
+    let at = [("g", spans[0]), ("h", spans[1])].map(|(name, range)| {
+        let path = blaze_scope::names::Written { kind: PathKind::Plain, segments: &[name] };
+        let owner = bodies.path(root, Namespace::Values, path, alloc).expect("resolve body").whole(1).expect("root function").key;
+        BodyAt { range, module: root }.with_owner(owner)
+    });
     let (_, record) = surface_of(bodies, 0, USER, &at, plant, alloc).unwrap_or_else(|e| panic!("{e}"));
 
     // Each held body of the user crate whose text is in a surface body's span gets its task.

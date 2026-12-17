@@ -275,7 +275,7 @@ impl SourceTexts<'static> for TransparentEditionRunner {
                 Edition::E2024,
                 "match x { Cmd::Check(ref mut arg) => *arg }",
             ),
-            _ => return Err(refused),
+            (_, ProcKind::Derive | ProcKind::Attr | ProcKind::FnLike, Some(_) | None) => return Err(refused),
         };
         let tokens = lex(text, edition, alloc).map_err(|_| refused)?;
         let mut produced = crate::proc_macro_fixture::produced(tokens, alloc, Transparency::Transparent);

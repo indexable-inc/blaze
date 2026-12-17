@@ -404,11 +404,10 @@ fn run_body(records: &'static Records<'static>, key: ItemKey) -> BodyOut<'static
 
 fn fn_key(names: &'static Names<'static>, records: &'static Records<'static>, name: &str) -> ItemKey {
     for listed in list_with(records, Listing::FnsAndInitializers, a()).iter() {
-        if let BodyRef::Free(k) = listed.body
-            && let Some(item) = names.item_text(k)
-            && item.name == Some(name)
-        {
-            return k;
+        if let BodyRef::Free(k) = listed.body {
+            if names.item_text(k).is_some_and(|item| item.name == Some(name)) {
+                return k;
+            }
         }
     }
     panic!("function `{name}` not found in app");

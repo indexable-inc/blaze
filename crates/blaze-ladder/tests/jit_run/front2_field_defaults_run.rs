@@ -2289,6 +2289,8 @@ fn exec_bzcode10_walk(
         memory.write((slot - base) as usize, &val.to_le_bytes()).expect("write got");
     }
     let addr = table.homes[&Target { space: Space::Func, symbol: walk.symbol(0) }];
+    // SAFETY: row zero is the fixture’s no-argument i32 entry. Its code and
+    // resolved imports remain mapped in memory through the call.
     let main_fn: extern "C-unwind" fn() -> i32 = unsafe { core::mem::transmute(addr as usize) };
     main_fn()
 }
@@ -3597,9 +3599,7 @@ pub extern "C" fn main() -> i32 {
         for &imp in &impl_items {
             let mut member_names = Covariant::new(CapVec::new(), alloc);
             (&names).each_member(imp, &mut |m| {
-                if m.kind == blaze_surface::ItemKind::Function
-                    && let Some(n) = m.name
-                {
+                if let (blaze_surface::ItemKind::Function, Some(n)) = (m.kind, m.name) {
                     with alloc = alloc { member_names.push(n) };
                 }
             });

@@ -470,7 +470,7 @@ enum Copies<'n> {
 
 /// Local-item maps are disposable. Their borrowed contents live in the command frame.
 pub struct Locals<'n> {
-    frame: &'n Frame,
+    pub(super) frame: &'n Frame,
     bodies: Covariant<'static, Map<ItemKey, BodyLocals<'n>>>,
     heads: Covariant<'static, Map<ItemKey, LocalHead<'n>>>,
     /// The fns and statics of `extern` blocks declared in bodies, by checker key: each one's
