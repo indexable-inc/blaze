@@ -3600,7 +3600,7 @@ mod freeze_scratch {
             let guard = SlotGuard {
                 reset: FreezeReset { cell: &cell, slot, keep: self.keep },
             };
-            slot.backing.store(ptr::from_ref(&cell).cast_mut().cast(), Release);
+            slot.backing.store(ptr::addr_of!(cell).cast_mut().cast(), Release);
             slot.owner_tid.store(current_thread_tag(), Release);
             f(erased.handle(), &guard.reset)
         }
@@ -3628,7 +3628,7 @@ mod freeze_scratch {
                 assert_eq!(reset.cell.borrow().as_ref().expect("replacement frame").used(), 0);
                 let _ = reset.reset_and_trim();
                 let other = Box::new_in(29u64, alloc);
-                assert_ne!(core::ptr::from_ref(&*value), core::ptr::from_ref(&*other));
+                assert!(!core::ptr::eq(&*value, &*other));
             });
             drop(scratch);
             assert_eq!(*value, 73);

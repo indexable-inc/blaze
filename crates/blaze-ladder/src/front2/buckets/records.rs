@@ -1534,7 +1534,7 @@ impl<'a> FramedView<'a> {
             return Err(ShelfError::Malformed { krate, at: 20 });
         }
         let dir_end = dir_off.checked_add(dir_len).filter(|&e| e <= bytes.len()).ok_or(ShelfError::Malformed { krate, at: 20 })?;
-        let dir_padded_end = dir_end.next_multiple_of(FRAMED_ALIGN);
+        let dir_padded_end = align_up(dir_end, FRAMED_ALIGN).map_err(|_| ShelfError::Malformed { krate, at: dir_end })?;
         if dir_padded_end > bytes.len() || !all_zeros(bytes, dir_end, dir_padded_end) {
             return Err(ShelfError::Malformed { krate, at: dir_end });
         }
@@ -1545,7 +1545,7 @@ impl<'a> FramedView<'a> {
             return Err(ShelfError::Malformed { krate, at: 28 });
         }
         let no_end = no_impls_off.checked_add(no_impls_len).filter(|&e| e <= bytes.len()).ok_or(ShelfError::Malformed { krate, at: 28 })?;
-        let no_padded_end = no_end.next_multiple_of(FRAMED_ALIGN);
+        let no_padded_end = align_up(no_end, FRAMED_ALIGN).map_err(|_| ShelfError::Malformed { krate, at: no_end })?;
         if no_padded_end > bytes.len() || !all_zeros(bytes, no_end, no_padded_end) {
             return Err(ShelfError::Malformed { krate, at: no_end });
         }
@@ -1589,7 +1589,8 @@ impl<'a> FramedView<'a> {
             return Err(ShelfError::Malformed { krate, at: FRAMED_PREFIX_OFF + 256 * 4 });
         }
         let ids = self.toc.ids(bytes);
-        let mut cursor = (self.no_impls_off + self.no_impls_len).next_multiple_of(FRAMED_ALIGN);
+        let no_end = self.no_impls_off.checked_add(self.no_impls_len).ok_or(ShelfError::Malformed { krate, at: 28 })?;
+        let mut cursor = align_up(no_end, FRAMED_ALIGN).map_err(|_| ShelfError::Malformed { krate, at: no_end })?;
         for i in 0..self.toc.count {
             if i > 0 && ids[i - 1] >= ids[i] {
                 return Err(ShelfError::Malformed { krate, at: FRAMED_TOC_OFF + i * 32 });
@@ -1609,7 +1610,7 @@ impl<'a> FramedView<'a> {
                 return Err(ShelfError::Malformed { krate, at: self.toc.lengths + i * 4 });
             }
             let end = off.checked_add(len).filter(|&e| e <= bytes.len()).ok_or(ShelfError::Malformed { krate, at: self.toc.lengths + i * 4 })?;
-            let padded = end.next_multiple_of(FRAMED_ALIGN);
+            let padded = align_up(end, FRAMED_ALIGN).map_err(|_| ShelfError::Malformed { krate, at: end })?;
             if padded > bytes.len() || !all_zeros(bytes, end, padded) {
                 return Err(ShelfError::Malformed { krate, at: end });
             }

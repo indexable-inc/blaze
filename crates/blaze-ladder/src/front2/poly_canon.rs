@@ -3799,8 +3799,7 @@ fn is_zero_arg_intrinsic_of_param(
     allowed_names: &[&str],
     t_name: &str,
 ) -> bool {
-    let Some((prefix, [(t0, _), (t1, _), (t2, _), (t3, _), (t4, _), (t5, _), (t6, _)])) = toks.split_last_chunk::<7>()
-    else {
+    let [prefix @ .., (t0, _), (t1, _), (t2, _), (t3, _), (t4, _), (t5, _), (t6, _)] = toks else {
         return false;
     };
     if *t0 != ":" || *t1 != ":" || *t2 != "<" || *t3 != t_name || *t4 != ">" || *t5 != "(" || *t6 != ")" {

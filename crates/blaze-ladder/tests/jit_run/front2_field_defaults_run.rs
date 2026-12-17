@@ -2209,6 +2209,7 @@ fn exec_bzcode10_walk(
     use blaze_ladder::body_ids::RowKind;
     use blaze_ladder::code_records::{CodeStore, EntryView};
     use blaze_launch_rt::sys::{Code, page};
+    use blaze_mem::align::align_up;
 
     struct Table {
         homes: HashMap<Target, u64>,
@@ -2242,17 +2243,17 @@ fn exec_bzcode10_walk(
         members.push((walk.symbol(row), EntryView::read(bytes).expect("entry").record));
     }
     let pg = page().expect("page size");
-    let got_cap = members.len().max(16) * 4;
-    let mut off = (got_cap * 8).next_multiple_of(64);
+    let got_cap = members.len().max(16).checked_mul(4).expect("fixture GOT capacity");
+    let mut off = align_up(got_cap.checked_mul(8).expect("fixture GOT size"), 64);
     let mut layout = Vec::with_capacity(members.len());
     for &(_, view) in &members {
-        let c_off = off.next_multiple_of(1usize << view.code_align());
-        off = c_off + view.code().len();
-        let r_off = off.next_multiple_of(1usize << view.relro_align());
-        off = r_off + view.relro().len();
+        let c_off = align_up(off, 1usize << view.code_align());
+        off = c_off.checked_add(view.code().len()).expect("fixture code end");
+        let r_off = align_up(off, 1usize << view.relro_align());
+        off = r_off.checked_add(view.relro().len()).expect("fixture relro end");
         layout.push((c_off, r_off));
     }
-    let mut memory = Code::map(off.next_multiple_of(pg)).expect("map");
+    let mut memory = Code::map(align_up(off, pg)).expect("map");
     let base = memory.base() as u64;
     let mut homes = HashMap::new();
     for (i, &(symbol, _)) in members.iter().enumerate() {

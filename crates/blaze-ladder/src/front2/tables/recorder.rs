@@ -610,7 +610,8 @@ pub(super) struct RecorderFilters<'a> {
 // control bytes. Filters only insert and clear, so capacity has no tombstones.
 fn filter_bytes<T>(capacity: usize) -> usize {
     let slots = capacity / 7 * 8;
-    slots.next_multiple_of(core::mem::align_of::<T>()) + slots * core::mem::size_of::<T>()
+    // The live table's allocation already fits this layout (blaze_hash::raw::layout).
+    blaze_mem::align::align_up(slots, core::mem::align_of::<T>()) + slots * core::mem::size_of::<T>()
 }
 
 impl<'a> RecorderFilters<'a> {

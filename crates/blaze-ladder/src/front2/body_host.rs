@@ -31,7 +31,7 @@
 //! Every answer is a function of the crate, the body's file and the question: no machine path,
 //! no ambient environment (rule 75).
 
-use core::cell::{Cell, LazyCell};
+use core::cell::{Cell, OnceCell};
 
 pub use blaze_consteval::code_id::{CrateInputs, HashedEnvironment};
 use blaze_expand::seen::SeenRoot;
@@ -378,17 +378,38 @@ impl<E: Expand> Expand for Tracking<'_, '_, E> {
     }
 }
 
+/// Cache both a successful body lookup and a refusal. Like LazyCell, panic on
+/// recursive access or if the initializer previously panicked.
+struct Lookup<T, F> {
+    init: Cell<Option<F>>,
+    answer: OnceCell<Option<T>>,
+}
+
+impl<T: Copy, F: FnOnce() -> Option<T>> Lookup<T, F> {
+    fn new(init: F) -> Self {
+        Self { init: Cell::new(Some(init)), answer: OnceCell::new() }
+    }
+
+    fn get(&self) -> Option<T> {
+        if let Some(answer) = self.answer.get() {
+            return *answer;
+        }
+        let init = self.init.take().expect("recursive or poisoned body lookup initialization");
+        *self.answer.get_or_init(init)
+    }
+}
+
 /// The expansion host of one body: see the module's doc.
 pub struct BodyHost<'h, F = fn() -> Option<FilePaths<'h>>, G = fn() -> Option<Placed<'h>>> {
     includes: Option<&'h IncludeFiles<'h>>,
     sources: Option<&'h dyn BodySources>,
     krate: usize,
     /// Only includes and file-place queries depend on the items record's file row.
-    file: LazyCell<Option<FilePaths<'h>>, F>,
+    file: Lookup<FilePaths<'h>, F>,
     /// [`Placed`], read at the first `line!()`/`column!()` a call asks.
-    placed: LazyCell<Option<Placed<'h>>, G>,
+    placed: Lookup<Placed<'h>, G>,
     /// `file!()`'s answer, made on the first ask; `None` inside: refused.
-    shown_file: core::cell::OnceCell<Option<Covariant<'h, String>>>,
+    shown_file: OnceCell<Option<Covariant<'h, String>>>,
     module_path: Option<&'h str>,
     cfg: CrateCfg<'h>,
     alloc: Alloc<'h>,
@@ -438,9 +459,9 @@ impl<'h> BodyHost<'h> {
             includes: None,
             sources,
             krate,
-            file: LazyCell::new(file),
-            placed: LazyCell::new(placed),
-            shown_file: core::cell::OnceCell::new(),
+            file: Lookup::new(file),
+            placed: Lookup::new(placed),
+            shown_file: OnceCell::new(),
             module_path: names.module_path(module),
             cfg: CrateCfg::of(names, krate, names.cfg_atoms(krate).unwrap_or(&[])),
             alloc,
@@ -521,7 +542,7 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
         let from = match current {
             Some(site) => site.path,
             None => {
-                let file = (*self.file).ok_or(refused(HostAsk::Include))?;
+                let file = self.file.get().ok_or(refused(HostAsk::Include))?;
                 root = file.package.in_package(package, self.alloc).ok_or(refused(HostAsk::Include))?;
                 root.as_str()
             }
@@ -551,7 +572,7 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
                         IncludeOrigin::Package(shown) => shown.map(Place::Text).ok_or(refused(HostAsk::Place)),
                     };
                 }
-                let file = (*self.file).ok_or(refused(HostAsk::Place))?;
+                let file = self.file.get().ok_or(refused(HostAsk::Place))?;
                 let shown = self.shown_file.get_or_init(|| {
                     self.sources?.shown_file(self.krate, file.shown, self.alloc)
                 });
@@ -580,7 +601,7 @@ impl<'h, F: FnOnce() -> Option<FilePaths<'h>>, G: FnOnce() -> Option<Placed<'h>>
                     let byte = site.byte.ok_or(refused(HostAsk::Place))?;
                     return what.counted(site.text, byte as usize).map(Place::Number).ok_or(refused(HostAsk::Place));
                 }
-                let Placed { text, start, sub, fixed, edits } = (*self.placed).ok_or(refused(HostAsk::Place))?;
+                let Placed { text, start, sub, fixed, edits } = self.placed.get().ok_or(refused(HostAsk::Place))?;
                 let unreadable = HostError { ask: HostAsk::Place, why: HostWhy::Unreadable };
                 let at = if fixed {
                     start
@@ -605,7 +626,7 @@ mod tests {
     use blaze_expand::{ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf, ProcCall, Produced};
     use blaze_own::Alloc;
 
-    use super::{BodyHost, BodySources, FilePaths, LazyCell, Placed};
+    use super::{BodyHost, BodySources, FilePaths, Lookup, OnceCell, Placed};
 
     /// One crate (index 0) of package `/package/3/`: `CARGO_PKG_NAME` is `tempo-node`,
     /// `CARGO_PKG_AUTHORS` is cargo's but not known, and one file besides the body's.
@@ -671,9 +692,9 @@ mod tests {
             includes: None,
             sources,
             krate: 0,
-            file: LazyCell::new(|| Some(FilePaths { package: blaze_scope::package_path::PackagePath::new("src/lib.rs").unwrap(), shown: "src/lib.rs" })),
-            placed: LazyCell::new(placed),
-            shown_file: core::cell::OnceCell::new(),
+            file: Lookup::new(|| Some(FilePaths { package: blaze_scope::package_path::PackagePath::new("src/lib.rs").unwrap(), shown: "src/lib.rs" })),
+            placed: Lookup::new(placed),
+            shown_file: OnceCell::new(),
             module_path: Some("tempo_node::rpc"),
             cfg: super::CrateCfg::atoms_only(&[("unix", None)]),
             alloc: blaze_own::testing::heap().alloc(),
